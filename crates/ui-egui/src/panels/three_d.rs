@@ -80,6 +80,9 @@ pub(crate) struct Model {
     frames: Option<(FrameKey, Arc<Option<vectorcraft_effects::GraphicFrame>>)>,
     /// The mapped graphic the Materials page edits.
     graphic: usize,
+    /// The graphic selected among the Materials page's thumbnails, with the document (its uid and
+    /// revert generation) it belongs to.
+    picked: Option<((u64, u64), String)>,
     /// Whether a graphic handle on the canvas is being dragged: the handles end that drag when
     /// they go away, and leave a drag of one of the panel's controls running.
     grabbing: bool,
@@ -591,6 +594,7 @@ pub(crate) fn opened_material(app: &mut VectorcraftApp, name: &str) -> Result<Va
 
 /// The 3D and Materials panel.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
+    drop_stale_pick(app);
     let target = target(app);
     let selected = app.session.active().is_some_and(|st| !st.selection.objects.is_empty());
     let current = target.as_ref().and_then(|t| type_of(&t.effect));
@@ -622,7 +626,12 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         // The Graphics stay at hand, so art can be added before the 3D object is picked.
         let data = Arc::new(RwLock::new(host::data(app, None, &Map::new())));
         let params = [materials::row(data)];
-        let out = ParamRows::new(tl!("Graphics"), &params, Bind::given(DialogFields::new())).show(ui);
+        let mut fields = DialogFields::new();
+        fields.set(materials::PICKED, picked_graphic(app));
+        let out = ParamRows::new(tl!("Graphics"), &params, Bind::given(fields)).show(ui);
+        if let Some(values) = &out.values {
+            pick_graphic(app, values.text(materials::PICKED));
+        }
         if let Some(action) = out.values.as_ref().and_then(action_of) {
             run_action(app, action);
         }
@@ -646,6 +655,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         if let Some(graphic) = values.int(materials::SELECTED) {
             app.three_d.graphic = usize::try_from(graphic).unwrap_or(0);
         }
+        pick_graphic(app, values.text(materials::PICKED));
         edit_bevels = values.contains(EDIT_BEVELS);
         action = action_of(values);
     }
@@ -690,6 +700,7 @@ fn rows(app: &VectorcraftApp, t: &Target) -> (Vec<Param>, DialogFields) {
     json.insert(PAGE.into(), json!(app.three_d.page));
     json.insert(LIGHT.into(), json!(app.three_d.light));
     json.insert(materials::SELECTED.into(), json!(app.three_d.graphic));
+    json.insert(materials::PICKED.into(), json!(picked_graphic(app)));
     // The rows depend on the values (the page, which settings the selected effects disagree on) and the values' types
     // on the rows, so the first pass over the bare values only fixes the rows.
     let mut bare = form::fields_of(&[], &json);
@@ -698,6 +709,29 @@ fn rows(app: &VectorcraftApp, t: &Target) -> (Vec<Param>, DialogFields) {
     let mut fields = form::fields_of(&params, &json);
     mark_mixed(app, &mut fields);
     (params, fields)
+}
+
+/// The graphic selected among the thumbnails, or an empty name: none is selected in another document,
+/// after a revert, or once its symbol is gone.
+fn picked_graphic(app: &VectorcraftApp) -> String {
+    let Some((of, name)) = &app.three_d.picked else { return String::new() };
+    let here = app.session.active().is_some_and(|st| (st.uid, st.reverts) == *of && st.doc.symbols.iter().any(|symbol| symbol.name == *name));
+    if here { name.clone() } else { String::new() }
+}
+
+/// Forgets the selected graphic once [`picked_graphic`] gives none, so a graphic added later under
+/// the name of a deleted one starts unselected. Runs around commands and once per frame, with the
+/// panel closed too.
+pub(crate) fn drop_stale_pick(app: &mut VectorcraftApp) {
+    if app.three_d.picked.is_some() && picked_graphic(app).is_empty() {
+        app.three_d.picked = None;
+    }
+}
+
+/// Keeps `name` as the graphic selected among the active document's thumbnails; none for an empty name.
+fn pick_graphic(app: &mut VectorcraftApp, name: Option<&str>) {
+    let name = name.filter(|name| !name.is_empty());
+    app.three_d.picked = app.session.active().zip(name).map(|(st, name)| ((st.uid, st.reverts), name.to_string()));
 }
 
 /// What the Materials row asked for in `fields`, if anything.
@@ -893,13 +927,16 @@ pub(crate) fn rendered_warnings<'a>(app: &'a VectorcraftApp, ids: &'a [u64]) -> 
 }
 
 /// Runs what a click in the Materials page's Graphics asked for: maps the graphic onto the selected
-/// objects, its row then selected, or keeps art as a new graphic. An error goes to the status bar.
+/// objects, its row then selected, keeps art as a new graphic, or asks to delete one. An error goes to
+/// the status bar.
 fn run_action(app: &mut VectorcraftApp, action: materials::Action) {
     finish(app);
     let result = match &action {
         materials::Action::Map(name) => app.run("threeD.mapGraphic", json!({"symbol": name})),
         materials::Action::Add(Some(ids)) => app.run("threeD.addGraphic", json!({"ids": ids})),
         materials::Action::Add(None) => app.run("threeD.addGraphic", json!({})),
+        // The Symbols panel's question, which also asks what becomes of the symbol's instances.
+        materials::Action::Delete(name) => return crate::dialogs::symbol_delete::ask(app, name, false),
     };
     match result {
         Ok(_) => {

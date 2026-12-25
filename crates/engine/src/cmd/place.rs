@@ -63,7 +63,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, Homography, Point, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::{Appearance, Document, ImageObject, LinkInfo, Node, NodeId, NodeKind, PageBox, Scaling, SliceOptions, SymbolBoxes};
+use vectorcraft_doc::{Appearance, Document, ImageObject, Knockout, LinkInfo, Node, NodeId, NodeKind, PageBox, Scaling, SliceOptions, SymbolBoxes};
 use vectorcraft_pdf::CropTo;
 
 use super::fileio::{self, Format, RasterImage};
@@ -493,7 +493,7 @@ fn load_into(
         return Ok(Loaded { name, format, art: Art::Document(s, link.clone(), !crop), natural, warnings, link: Some(link), board: None });
     }
     let anchored = (format.id == "dxf" || fileio::reads_as_dwg(format.id)) && (opts.dxf.fit || !opts.dxf.center);
-    let (mut doc, warnings, format) = if format.id == "hpgl" {
+    let (mut doc, mut warnings, format) = if format.id == "hpgl" {
         // Every page of a plot in its own place. With `rect`, which scales the placed group to fit,
         // or with Replace, every page; else the pages whose art stays on the canvas where `apply`
         // places it.
@@ -537,6 +537,9 @@ fn load_into(
         doc = filled;
     }
     let board = doc.artboards.first().map(|a| a.rect).filter(|_| anchored);
+    if matches!(format.id, "svg" | "svgz") {
+        group_knockout_layers(&mut doc, true, &mut warnings);
+    }
     let layers = std::mem::take(&mut doc.layers);
     let drawn = doc.without_template_sublayers();
     let symbols = drawn.symbol_boxes();
@@ -882,8 +885,8 @@ pub fn pdf_preview_document(name: &str, bytes: &[u8], path: Option<&str>, page: 
     })
 }
 
-/// The bounds of what `nodes` draw, as an export measures art
-/// ([`vectorcraft_render::encode::drawn_bounds`]): hidden objects, guides and template layers
+/// The bounds of what `nodes` draw, with type measured by its layout box
+/// ([`vectorcraft_render::encode::drawn_layout_bounds`]): hidden objects, guides and template layers
 /// left out, symbol instances measured by their art in `symbols`, the boxes of a document without
 /// template sublayers ([`Document::without_template_sublayers`]).
 pub(crate) fn shown_bounds(symbols: &SymbolBoxes, nodes: &[Node]) -> Option<Rect> {
@@ -895,7 +898,7 @@ fn exported_bounds(symbols: &SymbolBoxes, n: Arc<Node>) -> Option<Rect> {
     let mut drawn = [n];
     Document::empty_template_sublayers(&mut drawn);
     let [n] = drawn;
-    vectorcraft_render::encode::drawn_bounds(symbols, &n)
+    vectorcraft_render::encode::drawn_layout_bounds(symbols, &n)
 }
 
 /// The placeable art of `layers` that lies on `board`: each object whose drawn bounds
@@ -934,6 +937,67 @@ fn has_look(n: &Node) -> bool {
         || !n.appearance.items.is_empty()
         || !n.appearance.effects.is_empty()
         || n.extras().mask.is_some()
+}
+
+/// Puts the art of each knockout layer of `doc` in one group with the layer's look, for the readers
+/// that leave the layers out: the objects alone would no longer knock each other out. `placed`: for
+/// Place, which leaves hidden layers out and puts the art in one more group; pasting takes the art
+/// of every layer, visible. The group is unlocked, as the objects of other layers arrive. That of a
+/// clipping layer clips in its place, and hidden sublayers become hidden groups. Guides and
+/// template sublayers are left out, as [`art_of`] does with those of other layers. What the added
+/// levels nest too deep in the group is merged, and symbol instances and pattern paints they draw too
+/// deep are left out, as importers do, with a warning.
+pub(crate) fn group_knockout_layers(doc: &mut Document, placed: bool, warnings: &mut Vec<String>) {
+    /// Turns layer `n` into a group, and its sublayers into groups in it.
+    fn into_group(n: &mut Node) {
+        let NodeKind::Layer { children, clip, .. } = &mut n.kind else { return };
+        let mut children = std::mem::take(children);
+        // The clipping path of a clipping layer stays, whatever it is.
+        let mut clips = *clip;
+        children.retain(|c| std::mem::take(&mut clips) || !(c.is_guide() || c.is_template()));
+        for c in children.iter_mut().filter(|c| c.is_layer()) {
+            into_group(Arc::make_mut(c));
+        }
+        n.kind = NodeKind::Group { children, clip: *clip };
+    }
+    for i in 0..doc.layers.len() {
+        if doc.layers[i].knockout != Knockout::On || (placed && !placeable(&doc.layers[i])) {
+            continue;
+        }
+        let mut group = (*doc.layers[i]).clone();
+        group.id = doc.alloc_id();
+        (group.visible, group.locked) = (true, false);
+        group.strip_ruler_guides();
+        into_group(&mut group);
+        // A layer without art makes no group.
+        if group.children().is_none_or(Vec::is_empty) {
+            continue;
+        }
+        // A layer is 1 deep, what it holds 2.
+        let mut art = vec![Arc::new(group)];
+        doc.limit_art_noting(&mut art, 2 + usize::from(placed), warnings);
+        let layer = Arc::make_mut(&mut doc.layers[i]);
+        layer.set_clips(false);
+        if let Some(children) = layer.children_mut() {
+            *children = art;
+        }
+    }
+}
+
+/// Brings the art of `group`, placed `depth` deep in `d`, within the caps, with a warning: inside a
+/// group it nests deeper than in the file. Where nothing the group holds can be that deep it stays
+/// as it is, and the edit refuses it.
+fn limit_placed(d: &Document, group: &mut Node, depth: usize, warnings: &mut Vec<String>) -> Result<()> {
+    /// Does `n` hold a visible object besides clipping paths?
+    fn holds_art(n: &Node) -> bool {
+        n.visible && n.children().is_none_or(|held| held.iter().skip(usize::from(n.clips())).any(|c| holds_art(c)))
+    }
+    let Some(children) = group.children_mut().filter(|_| depth < vectorcraft_doc::MAX_DEPTH) else { return Ok(()) };
+    // Placing only empty groups, or the frame that clips the art, is no use.
+    if d.limit_art_noting(children, depth + 1, warnings) && !holds_art(group) {
+        return Err(EngineError::Other(crate::TOO_DEEP.into()));
+    }
+    Ok(())
 }
 
 /// A clipping path of rectangle `r`, with id `id`.
@@ -1725,18 +1789,12 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
     if let Art::Vector { src, nodes, .. } = &mut loaded.art {
         symbols::fit(src, nodes, m, PLACE)?;
     }
+    let vector = matches!(loaded.art, Art::Vector { .. });
     let (id, size, slice_ids) = s.edit("Place", |d, sel| {
         let mut node = placed(build(d, loaded, link)?, m);
         if let Some((old_image, (_, q, _))) = distorted {
             node = with_corners(node, q).ok_or_else(|| super::xform::distorted_image_error(PLACE, old_image))?;
         }
-        let symbols = d.symbol_boxes();
-        let size = if measure_svg_art {
-            svg_measurement_art(&node, false).and_then(|art| art.transform_bounds_in(&symbols, Affine::IDENTITY, false))
-        } else {
-            node.geometric_bounds_with(&symbols)
-        }
-        .unwrap_or_default();
         let (into, index) = match old {
             Some(old) => {
                 let (par, idx, _) = d.position(old).ok_or(EngineError::NoNode(old))?;
@@ -1746,6 +1804,17 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
             None if template => (Some(template_layer(d, below, &name)?), usize::MAX),
             None => (parent, usize::MAX),
         };
+        if vector {
+            let depth = into.and_then(|p| d.ancestry(p)).map_or(1, |up| up.len() + 1);
+            limit_placed(d, &mut node, depth, &mut warnings)?;
+        }
+        let symbols = d.symbol_boxes();
+        let size = if measure_svg_art {
+            svg_measurement_art(&node, false).and_then(|art| art.transform_bounds_in(&symbols, Affine::IDENTITY, false))
+        } else {
+            node.geometric_bounds_with(&symbols)
+        }
+        .unwrap_or_default();
         let id = d.insert(into, index, node)?;
         super::links::note_new_links(d, id);
         // `parent` is no tracing before the art goes in (`placed_parent`); an image first in an

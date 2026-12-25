@@ -433,12 +433,11 @@ impl SeriesStrokeStyle {
         stroke.dash = series_dash(self.dash.as_ref());
     }
 
-    /// Whether a series can draw the line of `stroke` again: it is centered on its path and does not overprint, has no
-    /// arrowheads, width profile, brush or gradient along or across it, and draws no dashes a series doesn't keep
-    /// ([`keeps_dash`]). The stroke's opacity, blend mode and effects are not looked at.
+    /// Whether a series can draw the line of `stroke` again: it is centered on its path, has no arrowheads, width
+    /// profile, brush or gradient along or across it, and draws no dashes a series doesn't keep ([`keeps_dash`]). The
+    /// stroke's overprint, opacity, blend mode and effects are not looked at.
     pub fn holds(stroke: &StrokeLayer) -> bool {
         stroke.align == StrokeAlign::Center
-            && !stroke.overprint
             && stroke.start_arrow.is_none()
             && stroke.end_arrow.is_none()
             && stroke.profile.is_none()
@@ -478,6 +477,14 @@ pub struct SeriesPaint {
     /// Normal.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stroke_blend: Option<vectorcraft_color::BlendMode>,
+    /// The topmost fill of each path directly in the series group overprints, as [`Self::fill_opacity`]. Absent: it knocks
+    /// out.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub fill_overprint: bool,
+    /// The topmost stroke of each path directly in the series group overprints, as [`Self::fill_opacity`]. Absent: it
+    /// knocks out.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub stroke_overprint: bool,
     /// Object opacity (0..1) of each path directly in the series group, taken from the object opacity set on one of them.
     /// Absent: fully opaque.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -519,9 +526,9 @@ pub struct SeriesPaint {
     pub no_line: bool,
 }
 
-/// The object rows one kind of graph label keeps ([`LabelStyles::values_rows`]): the paint, weight, opacity and blend mode
-/// of a label's topmost visible fill and stroke row (an absent paint: no row of that kind), the label's object opacity and
-/// blend mode, and where the two rows paint relative to each other and to the characters.
+/// The object rows one kind of graph label keeps ([`LabelStyles::values_rows`]): the paint, weight, opacity, blend mode
+/// and overprint of a label's topmost visible fill and stroke row (an absent paint: no row of that kind), the label's
+/// object opacity and blend mode, and where the two rows paint relative to each other and to the characters.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct LabelRows {

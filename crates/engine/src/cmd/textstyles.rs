@@ -5,18 +5,45 @@
 //! (Clear Overrides first resets to the Normal style). Redefining a style updates its users but keeps
 //! their local overrides: an attribute changes only where it still had the old style's value, or,
 //! for a font's version, PostScript name and settings, where the text changes to the style's font.
+//!
+//! A paragraph style can also set character attributes. They lie over the Normal character style's
+//! and under those of the character's own style and its overrides ([`TypeStyles`]), so applying a
+//! paragraph style changes only the characters that follow the paragraph's old style.
+
+use std::collections::HashMap;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
-use vectorcraft_doc::{CharStyle, Document, Node, NodeId, NodeKind, ParaStyle, TabStop, TextStyleDef};
+pub use vectorcraft_doc::text::{NORMAL_CHAR, NORMAL_PARA};
+use vectorcraft_doc::text::{TypeChanges, TypeStyles, font_change, same_attr, same_attrs};
+use vectorcraft_doc::{CharStyle, Document, Node, NodeId, NodeKind, ParaStyle, TabStop, TextObject, TextStyleDef};
+use vectorcraft_text::edit::restyle_paragraphs;
 
 use super::clipboard::resources::import_text_styles;
 use super::typecmd::{refresh_bounds, text_targets};
 use super::{CommandSpec, Result, Run, Session, bad, bool_or, has_doc, index, object_param, ok, str_param};
 
-pub const NORMAL_CHAR: &str = "[Normal Character Style]";
-pub const NORMAL_PARA: &str = "[Normal Paragraph Style]";
+/// What a style sets: a character style's character attributes or a paragraph style's paragraph
+/// attributes in `attrs`, and the character attributes a paragraph style gives its characters in
+/// `chars` (always empty for a character style).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StyleAttrs {
+    pub attrs: Map<String, Value>,
+    pub chars: Map<String, Value>,
+}
+
+impl StyleAttrs {
+    pub(crate) fn def(self, name: impl Into<String>) -> TextStyleDef {
+        TextStyleDef { name: name.into(), attrs: self.attrs, char_attrs: self.chars }
+    }
+
+    /// Is a character (`para`: paragraph) style that stores `self` already the style `style` gives,
+    /// the character attributes of a paragraph style included ([`same_style`])?
+    pub(crate) fn same(&self, para: bool, style: &Self) -> bool {
+        same_style(para, &self.attrs, &style.attrs) && same_style(false, &self.chars, &style.chars)
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -52,6 +79,12 @@ impl Kind {
             None => None,
         }
     }
+    /// [`Self::attrs`] with the character attributes of a paragraph style.
+    fn style(self, d: &Document, name: &str) -> Option<StyleAttrs> {
+        let attrs = self.attrs(d, name)?;
+        let def = self.defs(d).iter().find(|s| self == Kind::Para && s.name == name);
+        Some(StyleAttrs { attrs, chars: def.map(|s| s.char_attrs.clone()).unwrap_or_default() })
+    }
 }
 
 /// The two keys of Kinsoku Set: a built-in set (`kinsoku`) and a custom set (`kinsoku_set`), which
@@ -66,9 +99,18 @@ const FONT_POSTSCRIPT: &str = "font_postscript";
 /// The keys that name a font: its family and style.
 const FONT: [&str; 2] = ["font_family", "font_style"];
 
+/// The pattern that character attribute `key` (`fill` or `stroke`) of `attrs` paints with.
+pub(crate) fn attr_pattern(attrs: &Map<String, Value>, key: &str) -> Option<String> {
+    let paint = attrs.get(key).filter(|_| matches!(key, "fill" | "stroke"))?;
+    match serde_json::from_value(paint.clone()) {
+        Ok(vectorcraft_color::Paint::Pattern { pattern, .. }) => Some(pattern),
+        _ => None,
+    }
+}
+
 /// The keys of the attributes that go with one font, each with its value for none: the version, the
 /// PostScript name and the Variable Font settings.
-fn font_selectors() -> [(&'static str, Value); 3] {
+pub(crate) fn font_selectors() -> [(&'static str, Value); 3] {
     [("font_version", Value::Null), (FONT_POSTSCRIPT, Value::Null), ("fontAxes", json!({}))]
 }
 
@@ -106,14 +148,14 @@ const fn spec(id: &'static str, label: &'static str, menu: &'static [&'static st
 }
 
 macro_rules! style_cmds {
-    ($kind:expr, $p:literal, $menu:literal, $what:literal, $fonts:literal, $bounds:literal) => {
+    ($kind:expr, $p:literal, $menu:literal, $what:literal, $fonts:literal, $bounds:literal, list: $list:literal, apply: $apply:literal, new: $new:literal, redefine: $redefine:literal, set: $set:literal) => {
         vec![
-            spec(concat!($p, ".list"), concat!($what, " Styles"), &[], "{} → {styles: [{name, attrs, uses}]}", |s, _| list(s, $kind), false),
+            spec(concat!($p, ".list"), concat!($what, " Styles"), &[], $list, |s, _| list(s, $kind), false),
             spec(
                 concat!($p, ".new"),
                 concat!("New ", $what, " Style"),
                 &["Window", "Type", $menu],
-                concat!("{name? (trimmed, as rename trims `to`), attrs?: {…} (default: selected text), id?, start?: byte, end?: byte} → {name}; a nonempty character range samples its first selected character; start alone keeps insertion affinity; paragraph styles sample start", $bounds),
+                concat!("{name? (trimmed, as rename trims `to`), attrs?: {…} (default: selected text), id?, start?: byte, end?: byte", $new, "} → {name}; a nonempty character range samples its first selected character; start alone keeps insertion affinity; paragraph styles sample start", $bounds),
                 |s, p| new(s, p, $kind),
                 true,
             ),
@@ -121,7 +163,7 @@ macro_rules! style_cmds {
                 concat!($p, ".apply"),
                 concat!("Apply ", $what, " Style"),
                 &[],
-                "{name, clearOverrides?, ids?|id?, start?, end? (id with start and end: a Type tool range; character styles style it, paragraph styles apply to the paragraphs it touches)} → {count}",
+                concat!("{name, clearOverrides?, ids?|id?, start?, end? (id with start and end: a Type tool range; character styles style it, paragraph styles apply to the paragraphs it touches)} → {count}", $apply),
                 |s, p| apply(s, p, $kind),
                 true,
             ),
@@ -129,7 +171,7 @@ macro_rules! style_cmds {
                 concat!($p, ".redefine"),
                 concat!("Redefine ", $what, " Style"),
                 &["Window", "Type", $menu],
-                concat!("{name, id?, start?: byte, end?: byte} from selected text; nonempty character ranges sample their first selected character, start alone keeps insertion affinity, paragraph styles sample start; users keep their overrides", $fonts),
+                concat!("{name, id?, start?: byte, end?: byte", $redefine, "} from selected text; nonempty character ranges sample their first selected character, start alone keeps insertion affinity, paragraph styles sample start, with the character attributes of the text there ([Normal Paragraph Style] takes only those that differ from what [Normal Character Style] gives new type; charAlign, for a paragraph style, as text.create takes it: the alignment new type has where no style sets one, default the interface's); users keep their overrides", $fonts),
                 |s, p| redefine(s, p, $kind),
                 true,
             ),
@@ -137,7 +179,7 @@ macro_rules! style_cmds {
                 concat!($p, ".setAttrs"),
                 concat!($what, " Style Options"),
                 &[],
-                concat!("{name, attrs: {…}} replace the style's attributes; users keep their overrides", $fonts, $bounds),
+                concat!("{name, ", $set, "} replace the style's attributes; users keep their overrides", $fonts, $bounds),
                 |s, p| set_attrs(s, p, $kind),
                 true,
             ),
@@ -190,8 +232,13 @@ pub fn specs() -> Vec<CommandSpec> {
         "charStyle",
         "Character Styles",
         "Character",
-        "; text that changes to the style's font takes the font version, PostScript name and fontAxes the style gives, or Normal's in the Normal style's font, in place of its own",
-        "; changed numeric attrs: size 0.1..=1296 pt, explicit leading 0.1..=5000 pt, h/v scale 1..=10000%, baseline shift and Tate-chu-yoko offsets -1296..=1296 pt, tracking and kerning -1000..=10000, rotation -360..=360°, stroke miter limit 1..=500, Small Caps 1..=200%, finite stroke dashes and variable font axis settings"
+        "; text that changes to the style's font takes the font version, PostScript name and fontAxes the style gives, or those that Normal or the paragraph's style gives that font, in place of its own",
+        "; changed numeric attrs: size 0.1..=1296 pt, explicit leading 0.1..=5000 pt, h/v scale 1..=10000%, baseline shift and Tate-chu-yoko offsets -1296..=1296 pt, tracking and kerning -1000..=10000, rotation -360..=360°, stroke miter limit 1..=500, Small Caps 1..=200%, finite stroke dashes and variable font axis settings",
+        list: "{} → {styles: [{name, attrs, uses}]}",
+        apply: "; a value the character style does not set stays, or with clearOverrides becomes what [Normal Character Style] and the paragraph's style give; [Normal Character Style] leaves the character attributes that the paragraph's style sets at that style's values",
+        new: "",
+        redefine: "",
+        set: "attrs: {…}"
     );
     v.push(spec(
         "charStyle.edit",
@@ -207,13 +254,18 @@ pub fn specs() -> Vec<CommandSpec> {
         "Paragraph Styles",
         "Paragraph",
         "",
-        "; changed numeric attrs: indents, space_before and space_after -1296..=1296 pt; hyphenation words_longer_than 1..=25, after_first and before_last 1..=15, hyphen_limit 0..=25, zone 0..=1296 pt; justification word_spacing 0..=1000%, letter_spacing -100..=500%, glyph_scaling 50..=200% (each [min, desired, max] in order), auto_leading 0..=500%; changed tabs: at most 256 stops, each changed stop's position 0..=100000 pt and leader at most 8 characters, sorted by position keeping the first of stops at one position"
+        "; changed numeric attrs: indents, space_before and space_after -1296..=1296 pt; hyphenation words_longer_than 1..=25, after_first and before_last 1..=15, hyphen_limit 0..=25, zone 0..=1296 pt; justification word_spacing 0..=1000%, letter_spacing -100..=500%, glyph_scaling 50..=200% (each [min, desired, max] in order), auto_leading 0..=500%; changed tabs: at most 256 stops, each changed stop's position 0..=100000 pt and leader at most 8 characters, sorted by position keeping the first of stops at one position; charAttrs: the character attributes the style gives its paragraphs' characters, taken as charStyle.new takes attrs (new: the selected text's when neither is given, else none, with charAlign as paraStyle.redefine takes it; setAttrs: left out, the style keeps its own, and attrs can then be left out instead)",
+        list: "{} → {styles: [{name, attrs, charAttrs, uses}]} (charAttrs: the character attributes the style gives its paragraphs' characters)",
+        apply: "; characters take the style's charAttrs, over [Normal Character Style] and under their own character style, where they still had what their paragraph's old style gave them; with clearOverrides, every character attribute that the old or the new style sets becomes what the new style and the character's own style give",
+        new: ", charAttrs?: {…}, charAlign?",
+        redefine: ", charAlign?",
+        set: "attrs?: {…}, charAttrs?: {…}"
     ));
     v.push(spec(
         "paraStyle.edit",
         "Edit Paragraph Style",
         &[],
-        "{name, to, attrs: {…}} replace name and sparse attributes in one undo step; [Normal Paragraph Style] takes only `to` equal to `name`; users keep local overrides; changed numeric attrs: indents, space_before and space_after -1296..=1296 pt; hyphenation words_longer_than 1..=25, after_first and before_last 1..=15, hyphen_limit 0..=25, zone 0..=1296 pt; justification word_spacing 0..=1000%, letter_spacing -100..=500%, glyph_scaling 50..=200% (each [min, desired, max] in order), auto_leading 0..=500%; changed tabs: at most 256 stops, each changed stop's position 0..=100000 pt and leader at most 8 characters, sorted by position keeping the first of stops at one position",
+        "{name, to, attrs?: {…}, charAttrs?: {…}} (at least one of the two; one left out keeps what the style has) replace name and sparse attributes, charAttrs those the style gives its paragraphs' characters, taken as charStyle.edit takes attrs, in one undo step; [Normal Paragraph Style] takes only `to` equal to `name`; users keep local overrides; changed numeric attrs: indents, space_before and space_after -1296..=1296 pt; hyphenation words_longer_than 1..=25, after_first and before_last 1..=15, hyphen_limit 0..=25, zone 0..=1296 pt; justification word_spacing 0..=1000%, letter_spacing -100..=500%, glyph_scaling 50..=200% (each [min, desired, max] in order), auto_leading 0..=500%; changed tabs: at most 256 stops, each changed stop's position 0..=100000 pt and leader at most 8 characters, sorted by position keeping the first of stops at one position",
         |s, p| edit_style(s, p, Kind::Para),
         true,
     ));
@@ -360,6 +412,22 @@ pub(crate) fn with_attrs<T: Serialize + DeserializeOwned>(base: &T, attrs: &Map<
     serde_json::from_value(Value::Object(m)).map_err(|e| bad(cmd, e.to_string()))
 }
 
+/// Is a character (`para`: paragraph) style that stores the attributes `stored` already the style
+/// `attrs` gives ([`same_attrs`])? One whose attributes do not read (a file's `6.0` for a count) is
+/// not, so that `attrs` can take its place.
+pub(crate) fn same_style(para: bool, stored: &Map<String, Value>, attrs: &Map<String, Value>) -> bool {
+    let reads = || match para {
+        true => with_attrs(&ParaStyle::default(), stored, "").is_ok(),
+        false => with_attrs(&CharStyle::default(), stored, "").is_ok(),
+    };
+    stored == attrs || (same_attrs(stored, attrs) && reads())
+}
+
+/// [`StyleAttrs::same`] for the definitions of two styles, whatever their names.
+pub(crate) fn same_def(para: bool, stored: &TextStyleDef, def: &TextStyleDef) -> bool {
+    same_style(para, &stored.attrs, &def.attrs) && same_style(false, &stored.char_attrs, &def.char_attrs)
+}
+
 /// `cur` after its style changed from `old` to `new`: attributes still equal to the old style's
 /// value (for one the old style does not set, the value of `old_base`, what the text had under
 /// it) take the new value, and removed attributes return to `base`; overrides stay. `attrs`
@@ -381,13 +449,13 @@ fn restyle<T: Serialize + DeserializeOwned + Clone>(
     let (own_font, own_postscript) = (FONT.map(|k| m.get(k).cloned()), m.get(FONT_POSTSCRIPT).cloned());
     let own_selectors = font_selectors().map(|(k, _)| m.get(k).cloned());
     for (k, v) in new {
-        if m.get(k) == old.get(k).or_else(|| old_base.get(k)) {
+        if same_attr(k, m.get(k), old.get(k).or_else(|| old_base.get(k))) {
             m.insert(k.clone(), v.clone());
         }
     }
     for (k, v) in old {
         if !new.contains_key(k)
-            && m.get(k) == Some(v)
+            && same_attr(k, m.get(k), Some(v))
             && let Some(base_value) = base.get(k)
         {
             m.insert(k.clone(), base_value.clone());
@@ -404,7 +472,7 @@ fn restyle<T: Serialize + DeserializeOwned + Clone>(
             if let Some(v) = new.get(k).or_else(|| base.get(k)) {
                 m.insert(k.into(), v.clone());
             }
-        } else if !fits && !new.contains_key(k) && own.as_ref() == old.get(k) {
+        } else if !fits && !new.contains_key(k) && same_attr(k, own.as_ref(), old.get(k)) {
             // Also one the old style gave with the base's own value.
             m.insert(k.into(), none);
         }
@@ -423,7 +491,8 @@ fn restyle<T: Serialize + DeserializeOwned + Clone>(
         if !has(old) && !has(new) {
             continue;
         }
-        let follows = pair(if has(old) { old } else { old_base }, keys) == own;
+        let was = if has(old) { old } else { old_base };
+        let follows = keys.iter().zip(&own).all(|(&k, own)| same_attr(k, own.as_ref(), was.get(k)));
         let to = if !follows {
             own
         } else if has(new) {
@@ -441,22 +510,114 @@ fn restyle<T: Serialize + DeserializeOwned + Clone>(
     serde_json::from_value(Value::Object(m)).unwrap_or_else(|_| cur.clone())
 }
 
-/// `st`, written over `before` by a character style's `attrs`: when its font or style changed,
-/// it keeps none of the old one's versions or Variable Font settings unless the style sets them.
-fn font_change(before: &CharStyle, mut st: CharStyle, attrs: &Map<String, Value>) -> CharStyle {
-    if st.font_family == before.font_family && st.font_style == before.font_style {
-        return st;
+/// For area type with Block on, the line gap and the smallest leading (in text space) that Block
+/// sets the leading of a line from: its size with the gap, or the smallest.
+fn block_leading(t: &TextObject) -> Option<(f64, f64)> {
+    if !(t.dynamic_text && matches!(t.kind, vectorcraft_doc::TextKind::Area { .. })) {
+        return None;
     }
-    if st.font_version.as_ref().is_some_and(|v| attrs.get("font_version") != Some(&json!(v))) {
-        st.font_version = None;
+    super::typecmd::block_fit_metrics(t).map(|(points, gap, _)| (gap / points, super::typecmd::BLOCK_SIZES.0 / points))
+}
+
+/// Did Block (`block`: [`block_leading`]) set the leading of `st`, rather than its styles?
+fn generated_leading(st: &CharStyle, block: Option<(f64, f64)>) -> bool {
+    block.is_some_and(|(gap, minimum)| st.leading == Some((st.size + gap).max(minimum)))
+}
+
+/// Under a style (`attrs`) in another font, text does not have what the styles under it (`under`)
+/// give their own font: a version, a PostScript name and Variable Font settings.
+fn without_other_font(mut under: Map<String, Value>, attrs: &Map<String, Value>) -> Map<String, Value> {
+    if FONT.iter().any(|k| attrs.get(*k).is_some_and(|v| under.get(*k) != Some(v))) {
+        for (k, none) in font_selectors() {
+            under.insert(k.into(), none);
+        }
     }
-    if st.font_postscript.as_ref().is_some_and(|v| attrs.get("font_postscript") != Some(&json!(v))) {
-        st.font_postscript = None;
+    under
+}
+
+/// A run's `cur` after its character style changed from `old` to `new` ([`restyle`]), and whether
+/// that gave it another leading. `given` is what text following the new definition has: `new` over
+/// `base`.
+fn restyle_run(cur: &CharStyle, block: Option<(f64, f64)>, [old, new, base, old_base, given]: [&Map<String, Value>; 5]) -> (CharStyle, bool) {
+    let mut st = cur.clone();
+    // The old definition stands in only for a leading generated by Block. A leading it does not set
+    // is the one the text had under it.
+    if !same_attr("leading", old.get("leading"), new.get("leading"))
+        && generated_leading(cur, block)
+        && let Some(v) = old.get("leading").or_else(|| old_base.get("leading"))
+        && let Ok(l) = serde_json::from_value::<Option<f64>>(v.clone())
+    {
+        st.leading = l;
     }
-    if !st.font_axes.is_empty() && attrs.get("fontAxes") != Some(&json!(st.font_axes)) {
-        st.font_axes.clear();
+    let styled = restyle(&st, char_run_attrs, old, new, base, old_base);
+    // Text that ends up in another font takes only what the definition itself gives.
+    let fits = [&styled.font_family, &styled.font_style] == FONT.map(|k| given.get(k).and_then(Value::as_str).unwrap_or_default());
+    let next = font_change(&st, styled, if fits { given } else { new });
+    let leading = next.leading != st.leading;
+    (next, leading)
+}
+
+/// A paragraph's old style and its new one (`None`: `[Normal Paragraph Style]`).
+type StyleMove = (Option<String>, Option<String>);
+
+/// Give the characters of the paragraphs of `t` that change style (`moves`, by paragraph) what the
+/// new ones set ([`TypeChanges::follow`], or [`TypeChanges::clear`] with `clear`). Returns whether a
+/// character changed, and the first one that got another leading.
+fn restyle_chars(t: &mut TextObject, changes: &mut TypeChanges, clear: bool, moves: &[Option<StyleMove>]) -> (bool, Option<usize>) {
+    if !changes.holds_chars() {
+        return (false, None);
     }
-    st
+    let block = block_leading(t);
+    let mut leading_at = None;
+    let changed = restyle_paragraphs(
+        &mut t.runs,
+        0,
+        usize::MAX,
+        |i| moves.get(i).and_then(Option::as_ref),
+        |at, to, cur| {
+            let (from, to) = to.map(|(a, b)| (a.as_deref(), b.as_deref()))?;
+            let mut st = cur.clone();
+            if generated_leading(cur, block)
+                && let Some(l) = changes.old_leading(from, to, cur)
+            {
+                st.leading = l;
+            }
+            let next = if clear { changes.clear(from, to, &st) } else { changes.follow(from, to, &st) }?;
+            if next.leading != st.leading {
+                leading_at.get_or_insert(at);
+            }
+            Some(next)
+        },
+    );
+    (changed, leading_at)
+}
+
+/// Give the characters of the paragraphs `paras` of `t` what paragraph style `to` sets where they
+/// follow the style they are in ([`TypeChanges::follow`]), before those paragraphs are put in `to`.
+/// Returns the first character that got another leading.
+pub(crate) fn follow_paragraph_style(
+    t: &mut TextObject,
+    changes: &mut TypeChanges,
+    paras: std::ops::Range<usize>,
+    to: &Option<String>,
+) -> Option<usize> {
+    if !changes.holds_chars() {
+        return None;
+    }
+    let moves: Vec<Option<StyleMove>> =
+        para_names(t).into_iter().enumerate().map(|(i, from)| paras.contains(&i).then(|| (from, to.clone()))).collect();
+    restyle_chars(t, changes, false, &moves).1
+}
+
+/// The style name of each paragraph of `t`.
+fn para_names(t: &TextObject) -> Vec<Option<String>> {
+    (0..t.paragraph_count()).map(|i| t.para_at(i).style_name.clone()).collect()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread went through a document's type ([`each_node_with_text_mut`]).
+    static PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Change text in layers, symbols, graph designs, pattern tiles, saved pattern tiles restored by
@@ -469,13 +630,14 @@ pub(crate) fn each_text_mut(d: &mut Document, f: &mut impl FnMut(&mut vectorcraf
 }
 
 /// Change the nodes [`each_text_mut`] reaches: each type object and each node holding one, and each
-/// graph keeping paragraph attributes for its labels, with or without labels drawn.
+/// graph keeping character or paragraph attributes for its labels, with or without labels drawn.
 pub(crate) fn each_node_with_text_mut(d: &mut Document, f: &mut impl FnMut(&mut Node) -> Result<()>) -> Result<()> {
     fn has_text(n: &Node) -> bool {
         matches!(n.kind, NodeKind::Text(_))
             || n.extras().graph.as_deref().is_some_and(|g| {
                 let l = &g.label_styles;
-                l.values_para.is_some() || l.categories_para.is_some() || l.legend_para.is_some()
+                let chars = [&l.values, &l.categories, &l.legend].into_iter().any(Option::is_some);
+                chars || l.values_para.is_some() || l.categories_para.is_some() || l.legend_para.is_some()
             })
             || n.extras().mask.as_ref().is_some_and(|mask| has_text(&mask.art))
             || n.children().is_some_and(|children| children.iter().any(|child| has_text(child)))
@@ -495,6 +657,8 @@ pub(crate) fn each_node_with_text_mut(d: &mut Document, f: &mut impl FnMut(&mut 
         }
         Ok(())
     }
+    #[cfg(test)]
+    PASSES.with(|n| n.set(n.get() + 1));
     let trees = d.layers.iter_mut().chain(d.symbols.iter_mut().map(|s| &mut s.art)).chain(d.graph_designs.iter_mut().map(|g| &mut g.art));
     let patterns = d.patterns.iter_mut().chain(d.pattern_edit.iter_mut().filter_map(|pe| pe.original.as_mut()));
     for root in trees.chain(patterns.flat_map(|p| &mut p.art)) {
@@ -524,10 +688,16 @@ fn text_mut(d: &mut Document, id: NodeId) -> Option<&mut vectorcraft_doc::TextOb
 /// style). Type in the art (opacity masks included), symbols, graph designs, pattern tiles and the
 /// art of brushes counts.
 fn uses(d: &Document, kind: Kind) -> std::collections::HashMap<Option<String>, usize> {
-    uses_where(d, kind, |_| true)
+    uses_where(d, kind, |_, _, _| true)
 }
 
-fn uses_where(d: &Document, kind: Kind, include_run: impl Fn(&vectorcraft_doc::TextRun) -> bool) -> std::collections::HashMap<Option<String>, usize> {
+/// [`uses`] of the runs that `include_run` takes, given the type object, the run and the index of
+/// the paragraph the run starts in.
+fn uses_where(
+    d: &Document,
+    kind: Kind,
+    include_run: impl Fn(&TextObject, &vectorcraft_doc::TextRun, usize) -> bool,
+) -> std::collections::HashMap<Option<String>, usize> {
     let mut n = std::collections::HashMap::new();
     let mut count = |name: &Option<String>| *n.entry(name.clone()).or_insert(0) += 1;
     let brushes = vectorcraft_brush::library(d);
@@ -537,7 +707,15 @@ fn uses_where(d: &Document, kind: Kind, include_run: impl Fn(&vectorcraft_doc::T
         vectorcraft_doc::swatches::walk_with_masks(tree, &mut |node| {
             if let NodeKind::Text(t) = &node.kind {
                 match kind {
-                    Kind::Char => t.runs.iter().filter(|r| include_run(r)).for_each(|r| count(&r.style.style_name)),
+                    Kind::Char => {
+                        let mut para = 0;
+                        for r in &t.runs {
+                            if include_run(t, r, para) {
+                                count(&r.style.style_name);
+                            }
+                            para += r.text.matches('\n').count();
+                        }
+                    }
                     Kind::Para => (0..t.paragraph_count()).for_each(|i| count(&t.para_at(i).style_name)),
                 }
             }
@@ -546,7 +724,8 @@ fn uses_where(d: &Document, kind: Kind, include_run: impl Fn(&vectorcraft_doc::T
     n
 }
 
-/// Whether any stored character run uses the supplied implicit Normal fill.
+/// Whether any stored character run uses the supplied implicit Normal fill, which neither its
+/// character style nor the style of its paragraph gives it.
 pub(crate) fn has_implicit_character_fill(d: &Document, color: Option<vectorcraft_color::Color>) -> bool {
     if Kind::Char.attrs(d, NORMAL_CHAR).is_some_and(|attrs| attrs.contains_key("fill")) {
         return false;
@@ -554,8 +733,15 @@ pub(crate) fn has_implicit_character_fill(d: &Document, color: Option<vectorcraf
     let explicit_styles: std::collections::HashSet<_> =
         d.char_styles.iter().filter(|style| style.attrs.contains_key("fill")).map(|style| style.name.as_str()).collect();
     let fill = vectorcraft_color::Paint::solid(color.unwrap_or(vectorcraft_color::Color::BLACK));
-    !uses_where(d, Kind::Char, |run| {
-        run.inline.is_none() && run.style.fill == fill && run.style.style_name.as_deref().is_none_or(|name| !explicit_styles.contains(name))
+    let filled = |para: Option<&str>| {
+        d.para_styles.iter().any(|s| (s.name == NORMAL_PARA || Some(s.name.as_str()) == para) && s.char_attrs.contains_key("fill"))
+    };
+    !uses_where(d, Kind::Char, |t, run, para| {
+        run.inline.is_none()
+            && run.style.fill == fill
+            && run.style.style_name.as_deref().is_none_or(|name| !explicit_styles.contains(name))
+            // A break at the run's end is in the paragraph before it.
+            && (0..run.text.split_inclusive('\n').count().max(1)).any(|i| !filled(t.para_at(para + i).style_name.as_deref()))
     })
     .is_empty()
 }
@@ -565,14 +751,27 @@ fn uses_of(uses: &std::collections::HashMap<Option<String>, usize>, kind: Kind, 
     uses.get(&(name != kind.normal()).then(|| name.to_string())).copied().unwrap_or(0)
 }
 
-/// Update every user of `name` from `old` to `new` attributes (overrides kept).
-fn update_users(d: &mut Document, kind: Kind, name: &str, old: &Map<String, Value>, new: &Map<String, Value>) -> Result<()> {
+/// Update every user of `name` from `old` to `new` attributes (overrides kept), in one pass over the
+/// document's type. The definition already holds `new`, under `name` or a new name.
+fn update_users(d: &mut Document, kind: Kind, name: &str, old: &StyleAttrs, new: &StyleAttrs) -> Result<()> {
+    let styles = TypeStyles::of(d);
+    let (was, now) = match kind {
+        Kind::Char => (styles.with_char(name, &old.attrs), styles.with_char(name, &new.attrs)),
+        Kind::Para => (styles.with_para(name, &old.chars), styles.with_para(name, &new.chars)),
+    };
+    // The characters of its paragraphs change only when a paragraph style's character attributes do.
+    let mut chars = (kind == Kind::Para && old.chars != new.chars).then(|| TypeChanges::new(was.clone(), now.clone()));
+    // What Normal's attributes change under a paragraph style's character attributes, and what the
+    // text has where the redefined style sets nothing, by the paragraph's style and the text's font.
+    type LayerOf = (Option<String>, [String; 2]);
+    let mut layers: HashMap<LayerOf, [Map<String, Value>; 5]> = HashMap::new();
+    let (old, new) = (&old.attrs, &new.attrs);
     let target = (name != kind.normal()).then_some(name.to_string());
     let normal = kind.attrs(d, kind.normal()).unwrap_or_default();
     // What the text had under the old definition where it sets nothing: Normal's (its old
     // definition when Normal is the style redefined) over the defaults.
     let old_normal = if target.is_none() { old } else { &normal };
-    let char_default = default_char_style(d);
+    let char_default = d.default_char_style();
     let over_defaults = |attrs: &Map<String, Value>| -> Result<Map<String, Value>> {
         Ok(match kind {
             Kind::Char => char_run_attrs(&with_attrs(&char_default, attrs, &kind.cmd("edit"))?),
@@ -580,52 +779,84 @@ fn update_users(d: &mut Document, kind: Kind, name: &str, old: &Map<String, Valu
         })
     };
     let (mut base, mut old_base) = (over_defaults(&normal)?, over_defaults(old_normal)?);
-    // Under a style in another font, text does not have what Normal gives its own font: a version,
-    // a PostScript name and Variable Font settings.
     if kind == Kind::Char {
-        for (under, attrs) in [(&mut base, new), (&mut old_base, old)] {
-            if FONT.iter().any(|k| attrs.get(*k).is_some_and(|v| under.get(*k) != Some(v))) {
-                for (k, none) in font_selectors() {
-                    under.insert(k.into(), none);
-                }
-            }
-        }
+        (base, old_base) = (without_other_font(base, new), without_other_font(old_base, old));
     }
-    // What text following the new definition has: its attributes over Normal's.
-    let mut given = base.clone();
-    given.extend(new.clone());
+    let given_over = |base: &Map<String, Value>, new: &Map<String, Value>| {
+        let mut given = base.clone();
+        given.extend(new.clone());
+        given
+    };
+    let given = given_over(&base, new);
     each_text_mut(d, &mut |t| {
         let mut changed = false;
         // The first character whose leading the new definition changed.
         let mut leading_at = None;
-        // Substitute the old definition only for leading generated by Block.
-        let block = t.dynamic_text && matches!(t.kind, vectorcraft_doc::TextKind::Area { .. });
-        let block_metrics = super::typecmd::block_fit_metrics(t).map(|(points, gap, _)| (gap / points, super::typecmd::BLOCK_SIZES.0 / points));
-        // A leading the old definition does not set is the one the text had under it.
-        let old_leading = old
-            .get("leading")
-            .or_else(|| old_base.get("leading"))
-            .filter(|_| block && old.get("leading") != new.get("leading"))
-            .and_then(|v| serde_json::from_value::<Option<f64>>(v.clone()).ok());
         match kind {
+            Kind::Char if now.holds_chars() => {
+                let (block, names) = (block_leading(t), para_names(t));
+                changed = restyle_paragraphs(
+                    &mut t.runs,
+                    0,
+                    usize::MAX,
+                    |i| names.get(i),
+                    |at, para, cur| {
+                        if cur.style_name != target {
+                            return None;
+                        }
+                        let para = (*para)?;
+                        let own_font = [&cur.font_family, &cur.font_style].map(|v| v.to_string());
+                        let layer = layers.entry((para.clone(), own_font)).or_insert_with_key(|(_, own_font)| {
+                            let (mut old, mut new) = (old.clone(), new.clone());
+                            let [base, old_base] = [&now, &was].map(|s| char_run_attrs(&s.base(para.as_deref())));
+                            if target.is_none() {
+                                let over = now.para_attrs(para.as_deref());
+                                for (attrs, look) in [(&mut old, &old_base), (&mut new, &base)] {
+                                    attrs.retain(|k, _| !over.contains_key(k));
+                                    // Normal's settings of its font are not those of the paragraph style's font.
+                                    for (k, _) in font_selectors() {
+                                        if let (Some(v), Some(given)) = (attrs.get_mut(k), look.get(k)) {
+                                            v.clone_from(given);
+                                        }
+                                    }
+                                }
+                                // Whether the settings of `[Normal Paragraph Style]` reach a paragraph
+                                // style that names a font follows the font Normal gives too. Text in a
+                                // font of its own does not take them.
+                                let font = |look: &Map<String, Value>| FONT.map(|k| look.get(k).and_then(Value::as_str).map(str::to_string));
+                                if font(&old_base) == font(&base) && font(&base) == own_font.clone().map(Some) {
+                                    for (k, _) in font_selectors() {
+                                        if let (Some(was), Some(now)) = (old_base.get(k), base.get(k))
+                                            && was != now
+                                        {
+                                            old.insert(k.into(), was.clone());
+                                            new.insert(k.into(), now.clone());
+                                        }
+                                    }
+                                }
+                            }
+                            let (base, old_base) = (without_other_font(base, &new), without_other_font(old_base, &old));
+                            let given = given_over(&base, &new);
+                            [old, new, base, old_base, given]
+                        });
+                        let (st, leading) = restyle_run(cur, block, layer.each_ref());
+                        if leading {
+                            leading_at.get_or_insert(at);
+                        }
+                        Some(st)
+                    },
+                );
+            }
             Kind::Char => {
+                let block = block_leading(t);
                 let mut off = 0;
                 for r in &mut t.runs {
                     if r.style.style_name == target {
-                        if let Some(l) = old_leading
-                            .filter(|_| block_metrics.is_some_and(|(gap, minimum)| r.style.leading == Some((r.style.size + gap).max(minimum))))
-                        {
-                            r.style.leading = l;
-                        }
-                        let was = r.style.leading;
-                        let styled = restyle(&r.style, char_run_attrs, old, new, &base, &old_base);
-                        // Text that ends up in another font takes only what the definition itself gives.
-                        let fits =
-                            [&styled.font_family, &styled.font_style] == FONT.map(|k| given.get(k).and_then(Value::as_str).unwrap_or_default());
-                        r.style = font_change(&r.style, styled, if fits { &given } else { new });
+                        let leading;
+                        (r.style, leading) = restyle_run(&r.style, block, [old, new, &base, &old_base, &given]);
                         changed = true;
-                        if r.style.leading != was && leading_at.is_none() {
-                            leading_at = Some(off);
+                        if leading {
+                            leading_at.get_or_insert(off);
                         }
                     }
                     off += r.text.len();
@@ -637,6 +868,14 @@ fn update_users(d: &mut Document, kind: Kind, name: &str, old: &Map<String, Valu
                         *pa = restyle(pa, para_attrs, old, new, &base, &old_base);
                         changed = true;
                     }
+                }
+                if let Some(changes) = &mut chars {
+                    // Every paragraph is in [Normal Paragraph Style] under its own style.
+                    let moves: Vec<Option<StyleMove>> =
+                        para_names(t).into_iter().map(|n| (target.is_none() || n == target).then(|| (n.clone(), n))).collect();
+                    let (restyled, at) = restyle_chars(t, changes, false, &moves);
+                    changed |= restyled;
+                    leading_at = at;
                 }
             }
         }
@@ -653,20 +892,34 @@ fn update_users(d: &mut Document, kind: Kind, name: &str, old: &Map<String, Valu
 
 /// The selected text's attributes: the first selected character for a nonempty range,
 /// the insertion style at a lone `start`, or the first selected text object's first run.
-/// Paragraph capture always samples the paragraph at `start`. An `id` that isn't an object id is
-/// an error under the `verb` command of `kind`.
-fn selection_attrs(s: &Session, p: &Value, kind: Kind, verb: &str) -> Result<Option<Map<String, Value>>> {
-    selection_attrs_as(s, p, kind, verb, char_attrs)
+/// Paragraph capture always samples the paragraph at `start`, with the character attributes of the
+/// text there ([`paragraph_chars`]). An `id` that isn't an object id is an error under the `verb`
+/// command of `kind`.
+fn selection_attrs(s: &Session, p: &Value, kind: Kind, verb: &str) -> Result<Option<StyleAttrs>> {
+    selection_attrs_as(s, p, kind, verb, char_attrs, new_type_align(s, p, kind, verb)?)
 }
 
-/// [`selection_attrs`] with a character's attributes read by `char_map`.
+/// The Character Alignment new type has where no style sets one, for a paragraph style made from
+/// type: `charAlign` of `p`, else the interface's. `None` when `[Normal Character Style]` sets it,
+/// and for a character style.
+fn new_type_align(s: &Session, p: &Value, kind: Kind, verb: &str) -> Result<Option<vectorcraft_doc::CharAlign>> {
+    if kind == Kind::Char || Kind::Char.attrs(&s.doc()?.doc, NORMAL_CHAR).is_some_and(|a| a.contains_key("charAlign")) {
+        return Ok(None);
+    }
+    let given = super::textedit::char_align_param(p, &kind.cmd(verb))?;
+    Ok(Some(given.unwrap_or_else(|| super::create::interface_char_align(s))))
+}
+
+/// [`selection_attrs`] with a character's attributes read by `char_map`. `align`: the Character
+/// Alignment new type has where no style sets one.
 fn selection_attrs_as(
     s: &Session,
     p: &Value,
     kind: Kind,
     verb: &str,
     char_map: fn(&CharStyle) -> Map<String, Value>,
-) -> Result<Option<Map<String, Value>>> {
+    align: Option<vectorcraft_doc::CharAlign>,
+) -> Result<Option<StyleAttrs>> {
     let d = &s.doc()?.doc;
     let id = match object_param(p, "id", &kind.cmd(verb))? {
         Some(id) => Some(id),
@@ -680,7 +933,7 @@ fn selection_attrs_as(
                 Some(end) => vectorcraft_text::edit::insertion_style(&t.runs, at.min(end), at.max(end)),
                 None => vectorcraft_text::edit::insertion_style(&t.runs, at, at),
             };
-            char_map(&style)
+            StyleAttrs { attrs: char_map(&style), chars: Map::new() }
         }
         // The paragraph at `start`, without the number its list gives that paragraph alone.
         Kind::Para => {
@@ -688,32 +941,85 @@ fn selection_attrs_as(
             if let Some(l) = para.list.as_mut() {
                 l.start = None;
             }
-            para_attrs(&para)
+            let end = p.get("end").and_then(Value::as_u64).map(index);
+            let (styles, name) = (TypeStyles::of(d), para.style_name.as_deref());
+            // As `super::create::new_type_style` and `new_type_alignment` give new type them.
+            let without = || {
+                let (mut st, given) = (styles.new_type_in(name), styles.para_attrs(name));
+                if st.language.is_none() && !given.contains_key("language") {
+                    st.language = super::create::new_type_language(s);
+                }
+                if let Some(a) = align.filter(|_| !given.contains_key("charAlign")) {
+                    st.char_align = a;
+                }
+                st
+            };
+            let chars = paragraph_chars(&styles, t, (at, end), without, char_map);
+            StyleAttrs { attrs: para_attrs(&para), chars }
         }
     }))
 }
 
-/// The selected text's character (`para`: paragraph) attributes, every one of them: what a
-/// library keeps of a text style. `None` without text selected.
-pub(crate) fn selected_style_attrs(s: &Session, para: bool) -> Result<Option<Map<String, Value>>> {
+/// The character attributes that a paragraph style made from the text of `t` at `at` gives its
+/// characters: those of the first character of `at..end` when it holds any, else of the character
+/// before `at`, or of the first one when `at` starts a paragraph. An `end` before `at` leaves `at`
+/// where it is, as the paragraph's attributes are those at `at`. An attribute that the character's
+/// own style sets stays with that style, so it takes the value it has without it in that paragraph,
+/// that of `without`. `char_map` reads a character's attributes.
+fn paragraph_chars(
+    styles: &TypeStyles,
+    t: &TextObject,
+    (at, end): (usize, Option<usize>),
+    without: impl FnOnce() -> CharStyle,
+    char_map: fn(&CharStyle) -> Map<String, Value>,
+) -> Map<String, Value> {
+    let text = t.plain_text();
+    let end = end.unwrap_or(at);
+    let at = vectorcraft_text::edit::floor_char(&text, at);
+    let starts = at == 0 || text.as_bytes().get(at - 1) == Some(&b'\n');
+    let style = vectorcraft_text::edit::insertion_style(&t.runs, at, if starts { end.max(at + 1) } else { end });
+    let mut attrs = char_map(&style);
+    if style.style_name.is_none() {
+        return attrs;
+    }
+    let own = |k: &str| styles.char_style_sets(&style, k);
+    let face = own("font_family") || own("font_style");
+    for (k, v) in char_map(&without()) {
+        // A version, a PostScript name and Variable Font settings are those of the face.
+        if own(&k) || (face && matches!(k.as_str(), "font_family" | "font_style" | "font_version" | "fontAxes" | FONT_POSTSCRIPT)) {
+            attrs.insert(k, v);
+        }
+    }
+    attrs
+}
+
+/// The selected text's character (`para`: paragraph, with the character attributes of its text)
+/// attributes, every one of them: what a library keeps of a text style. `None` without text
+/// selected.
+pub(crate) fn selected_style_attrs(s: &Session, para: bool) -> Result<Option<StyleAttrs>> {
     selection_attrs(s, &json!({}), if para { Kind::Para } else { Kind::Char }, "new")
 }
 
 /// The attributes `charStyle.new` (`para`: `paraStyle.new`) would give a style made now from
 /// `target` (its `id`, `start` and `end`; empty for the selected objects). `None` without text
 /// there.
-pub fn target_style_attrs(s: &Session, target: &Value, para: bool) -> Option<Map<String, Value>> {
+pub fn target_style_attrs(s: &Session, target: &Value, para: bool) -> Option<StyleAttrs> {
     selection_attrs(s, target, if para { Kind::Para } else { Kind::Char }, "new").ok().flatten()
 }
 
 /// The attributes a new character or paragraph style receives when no text is selected.
-pub fn default_new_style_attrs(s: &Session, para: bool) -> Map<String, Value> {
-    new_style_attrs(s, if para { Kind::Para } else { Kind::Char })
+pub fn default_new_style_attrs(s: &Session, para: bool) -> StyleAttrs {
+    StyleAttrs { attrs: new_style_attrs(s, if para { Kind::Para } else { Kind::Char }), chars: Map::new() }
 }
 
 /// Whether the document has a character (`para`: paragraph) style `name`, and its attributes.
 pub(crate) fn style_attrs(d: &Document, para: bool, name: &str) -> Option<Map<String, Value>> {
     if para { Kind::Para } else { Kind::Char }.attrs(d, name)
+}
+
+/// [`style_attrs`] with the character attributes of a paragraph style.
+pub(crate) fn style_definition(d: &Document, para: bool, name: &str) -> Option<StyleAttrs> {
+    if para { Kind::Para } else { Kind::Char }.style(d, name)
 }
 
 /// `[Normal Character Style]` in `d`: the defaults, with whatever a redefinition gave it (font,
@@ -722,29 +1028,75 @@ pub(crate) fn style_attrs(d: &Document, para: bool, name: &str) -> Option<Map<St
 /// and [Change the default font](https://helpx.adobe.com/illustrator/desktop/design-with-text/fonts-and-scripts/change-the-default-font-in-illustrator.html):
 /// new type's defaults, its font included, are changed by editing it), so it takes this style's
 /// font and fill, not the current fill left from the last shape (#7975). Attributes that don't
-/// pass its checks leave the defaults.
+/// pass its checks leave the defaults. The character attributes of a redefined
+/// `[Normal Paragraph Style]`, which new type is in too, lie over them.
 pub(crate) fn normal_char_style(d: &Document) -> CharStyle {
+    let styles = TypeStyles::of(d);
+    if styles.holds_chars() {
+        return styles.base(None);
+    }
     let normal = Kind::Char.attrs(d, NORMAL_CHAR).unwrap_or_default();
-    let base = default_char_style(d);
+    let base = d.default_char_style();
     if normal.is_empty() {
         return base;
     }
     with_attrs(&base, &normal, "text.create").unwrap_or(base)
 }
 
-/// The implicit Normal character defaults, preserving the RGB baseline of older documents.
-fn default_char_style(d: &Document) -> CharStyle {
-    CharStyle {
-        fill: vectorcraft_color::Paint::solid(d.normal_char_default_color.unwrap_or(vectorcraft_color::Color::BLACK)),
-        ..CharStyle::default()
+/// Does `[Normal Character Style]`, or a character attribute of `[Normal Paragraph Style]`, give new
+/// type one of `keys`?
+pub(crate) fn normal_type_sets(d: &Document, keys: &[&str]) -> bool {
+    let sets = |m: &Map<String, Value>| keys.iter().any(|k| m.contains_key(*k));
+    d.char_styles.iter().any(|s| s.name == NORMAL_CHAR && sets(&s.attrs))
+        || d.para_styles.iter().any(|s| s.name == NORMAL_PARA && sets(&s.char_attrs))
+}
+
+/// Does `[Normal Paragraph Style]` set character attribute `key`?
+pub(crate) fn normal_para_sets(d: &Document, key: &str) -> bool {
+    d.para_styles.iter().any(|s| s.name == NORMAL_PARA && s.char_attrs.contains_key(key))
+}
+
+/// `style` in the form `charStyle.new` (`para`: `paraStyle.new`) stores it in `d`, or `None` when
+/// it doesn't pass its checks.
+pub(crate) fn stored_style_attrs(d: &Document, para: bool, style: &StyleAttrs) -> Option<StyleAttrs> {
+    let kind = if para { Kind::Para } else { Kind::Char };
+    style_param(d, &style_params(kind, style), kind, "new", None).ok().flatten()
+}
+
+/// The params of `charStyle.new` or `paraStyle.new` that give `style`.
+fn style_params(kind: Kind, style: &StyleAttrs) -> Value {
+    match kind {
+        Kind::Char => json!({ "attrs": style.attrs }),
+        Kind::Para => json!({ "attrs": style.attrs, "charAttrs": style.chars }),
     }
 }
 
-/// `attrs` in the form `charStyle.new` (`para`: `paraStyle.new`) stores them in `d`, or `None`
-/// when they don't pass its checks.
-pub(crate) fn stored_style_attrs(d: &Document, para: bool, attrs: &Map<String, Value>) -> Option<Map<String, Value>> {
-    let kind = if para { Kind::Para } else { Kind::Char };
-    attrs_param(d, &json!({ "attrs": attrs }), kind, "new", None).ok().flatten()
+/// The `attrs` and `charAttrs` of `p`, each validated ([`attrs_param`], [`checked_chars`]) against
+/// the same one of `kept`. One that is left out is `kept`'s with `verb` `edit` or `setAttrs`, which
+/// change a style that has both, and empty otherwise. `None` when `p` gives neither.
+fn style_param(d: &Document, p: &Value, kind: Kind, verb: &str, kept: Option<&StyleAttrs>) -> Result<Option<StyleAttrs>> {
+    let attrs = attrs_param(d, p, kind, verb, kept.map(|k| &k.attrs))?;
+    let c = kind.cmd(verb);
+    let chars = match p.get("charAttrs") {
+        None | Some(Value::Null) => None,
+        Some(_) if kind == Kind::Char => return Err(bad(&c, "`charAttrs` goes with a paragraph style: a character style's attributes are `attrs`")),
+        Some(Value::Object(m)) => Some(checked_chars(d, m, kept.map(|k| &k.chars), &c)?),
+        Some(_) => return Err(bad(&c, "charAttrs must be an object")),
+    };
+    if attrs.is_none() && chars.is_none() {
+        return Ok(None);
+    }
+    let rest = kept.filter(|_| matches!(verb, "edit" | "setAttrs")).cloned().unwrap_or_default();
+    Ok(Some(StyleAttrs { attrs: attrs.unwrap_or(rest.attrs), chars: chars.unwrap_or(rest.chars) }))
+}
+
+/// The character attributes `m` of a style, validated and in the form a style stores them. Those
+/// that `kept` holds stay as they are ([`attrs_param`]).
+fn checked_chars(d: &Document, m: &Map<String, Value>, kept: Option<&Map<String, Value>>, c: &str) -> Result<Map<String, Value>> {
+    // Explicit imported selectors survive definition editing and loading. Capturing a style from
+    // selected text still omits the file's selector.
+    let full = char_run_attrs(&checked_char_style(d, m, kept, c)?);
+    Ok(m.keys().filter_map(|k| full.get(k).map(|v| (k.clone(), v.clone()))).collect())
 }
 
 /// The name `charStyle.new` (`para`: `paraStyle.new`) gives a style when it is given none: the
@@ -770,7 +1122,7 @@ fn checked_char_style(d: &Document, m: &Map<String, Value>, kept: Option<&Map<St
         return Err(bad(c, "`kerningBefore` belongs to a line's first character, not to a character style (text.setRangeStyle sets it)"));
     }
     CharStyle::check_whole_numbers(m).map_err(|e| bad(c, e.message))?;
-    let mut st = with_attrs(&default_char_style(d), m, c)?;
+    let mut st = with_attrs(&d.default_char_style(), m, c)?;
     let changed = |key: &str| m.contains_key(key) && kept.and_then(|k| k.get(key)) != m.get(key);
     st.check_ranges(changed).map_err(|e| bad(c, e.message))?;
     // A language of the list, stored as its tag (as text.setFormat takes it).
@@ -826,16 +1178,7 @@ fn attrs_param(d: &Document, p: &Value, kind: Kind, verb: &str, kept: Option<&Ma
             // form (so comparing a style with its text's attributes is exact).
             let c = kind.cmd(verb);
             let full = match kind {
-                Kind::Char => {
-                    let st = checked_char_style(d, m, kept, &c)?;
-                    let mut canonical = char_attrs(&st);
-                    // Explicit imported selectors survive definition editing and loading.
-                    // Capturing a style from selected text still omits the file's selector.
-                    if m.contains_key(FONT_POSTSCRIPT) {
-                        canonical.insert(FONT_POSTSCRIPT.into(), json!(st.font_postscript));
-                    }
-                    canonical
-                }
+                Kind::Char => return checked_chars(d, m, kept, &c).map(Some),
                 Kind::Para => {
                     let mut st = with_attrs(&ParaStyle::default(), m, &c)?;
                     // A list's number belongs to one paragraph, not to a style.
@@ -880,11 +1223,9 @@ fn attrs_param(d: &Document, p: &Value, kind: Kind, verb: &str, kept: Option<&Ma
             };
             let mut out: Map<String, Value> = m.keys().filter_map(|k| full.get(k).map(|v| (k.clone(), v.clone()))).collect();
             // A style giving one key of a set keeps both, so application replaces the active set.
-            if kind == Kind::Para {
-                for keys in PARAGRAPH_SETS {
-                    if keys.iter().any(|&key| m.contains_key(key)) {
-                        out.extend(keys.into_iter().filter_map(|key| full.get(key).map(|value| (key.into(), value.clone()))));
-                    }
+            for keys in PARAGRAPH_SETS {
+                if keys.iter().any(|&key| m.contains_key(key)) {
+                    out.extend(keys.into_iter().filter_map(|key| full.get(key).map(|value| (key.into(), value.clone()))));
                 }
             }
             Ok(Some(out))
@@ -996,8 +1337,15 @@ fn list(s: &mut Session, kind: Kind) -> Result<Value> {
     let mut names = vec![kind.normal().to_string()];
     names.extend(kind.defs(d).iter().map(|s| s.name.clone()).filter(|n| n != kind.normal()));
     let uses = uses(d, kind);
-    let styles: Vec<Value> = names.iter().map(|n| json!({ "name": n, "attrs": kind.attrs(d, n), "uses": uses_of(&uses, kind, n) })).collect();
-    Ok(json!({ "styles": styles }))
+    let styles = names.iter().map(|n| {
+        let style = kind.style(d, n).unwrap_or_default();
+        let mut v = json!({ "name": n, "attrs": style.attrs, "uses": uses_of(&uses, kind, n) });
+        if kind == Kind::Para {
+            v["charAttrs"] = Value::Object(style.chars);
+        }
+        v
+    });
+    Ok(json!({ "styles": styles.collect::<Vec<_>>() }))
 }
 
 fn new(s: &mut Session, p: &Value, kind: Kind) -> Result<Value> {
@@ -1006,17 +1354,22 @@ fn new(s: &mut Session, p: &Value, kind: Kind) -> Result<Value> {
 
 /// `charStyle.new`, `paraStyle.new`: `copied` holds the attributes of the style a copy is made of
 /// (`charStyle.duplicate`), which `attrs` keeps as [`attrs_param`] keeps the target text's.
-fn new_from(s: &mut Session, p: &Value, kind: Kind, copied: Option<&Map<String, Value>>) -> Result<Value> {
+fn new_from(s: &mut Session, p: &Value, kind: Kind, copied: Option<&StyleAttrs>) -> Result<Value> {
     let c = kind.cmd("new");
     let target = selection_attrs(s, p, kind, "new")?;
-    let attrs = match attrs_param(&s.doc()?.doc, p, kind, "new", copied.or(target.as_ref()))? {
+    let style = match style_param(&s.doc()?.doc, p, kind, "new", copied.or(target.as_ref()))? {
         Some(a) => a,
         None => match target {
-            Some(a) => a,
+            Some(a) => {
+                if let Some(align) = new_type_align(s, p, kind, "new")? {
+                    s.note_journal("charAlign", json!(align));
+                }
+                a
+            }
             None => {
                 let a = new_style_attrs(s, kind);
                 s.note_journal("attrs", Value::Object(a.clone()));
-                a
+                StyleAttrs { attrs: a, chars: Map::new() }
             }
         },
     };
@@ -1033,7 +1386,7 @@ fn new_from(s: &mut Session, p: &Value, kind: Kind, copied: Option<&Map<String, 
     }
     let n2 = name.clone();
     s.edit(if kind == Kind::Char { "New Character Style" } else { "New Paragraph Style" }, |d, _| {
-        kind.defs_mut(d).push(TextStyleDef { name: n2, attrs });
+        kind.defs_mut(d).push(style.def(n2));
         Ok(())
     })?;
     Ok(json!({ "name": name }))
@@ -1057,11 +1410,82 @@ fn apply(s: &mut Session, p: &Value, kind: Kind) -> Result<Value> {
         Some(id) => vec![id],
         None => text_targets(s, p, &c)?,
     };
-    // Characters: Normal then the style over the defaults (clear) or over the current attributes.
-    let char_default = default_char_style(d);
-    let char_fn = |cur: &CharStyle| -> Result<CharStyle> {
-        let base = if clear { with_attrs(&char_default, &normal, &c)? } else { cur.clone() };
-        let mut st = font_change(&base, with_attrs(&base, &attrs, &c)?, &attrs);
+    // Characters: Normal and the character attributes of the paragraph's style, then the style, over
+    // the defaults (clear) or over the current attributes.
+    let char_default = d.default_char_style();
+    let styles = TypeStyles::of(d);
+    struct Layer {
+        base: CharStyle,
+        attrs: Map<String, Value>,
+        /// For Normal under a paragraph style that sets a font or its settings: text in that font has
+        /// the base's settings.
+        own_font: bool,
+        /// Does clearing overrides give the leading that the paragraph's style sets?
+        leading: bool,
+    }
+    let layer = |para: Option<&str>| -> Result<Layer> {
+        if !styles.holds_chars() {
+            let base = match with_attrs(&char_default, &normal, &c) {
+                Err(e) if clear => return Err(e),
+                base => base.unwrap_or_else(|_| char_default.clone()),
+            };
+            return Ok(Layer { base, attrs: attrs.clone(), own_font: false, leading: false });
+        }
+        let (over, mut attrs) = (styles.para_attrs(para), attrs.clone());
+        let leading = clear && over.contains_key("leading");
+        let own_font = style_name.is_none() && FONT.into_iter().chain(font_selectors().map(|(k, _)| k)).any(|k| over.contains_key(k));
+        if style_name.is_none() {
+            // The paragraph's style lies over Normal.
+            for (k, over) in over {
+                if let Some(v) = attrs.get_mut(&k) {
+                    *v = over;
+                }
+            }
+        }
+        Ok(Layer { base: styles.base(para), attrs, own_font, leading })
+    };
+    let char_fn = |cur: &CharStyle, layer: &Layer| -> Result<CharStyle> {
+        let base = if clear { &layer.base } else { cur };
+        let mut st = font_change(base, with_attrs(base, &layer.attrs, &c)?, &layer.attrs);
+        let font = |st: &CharStyle| (st.font_family.clone(), st.font_style.clone());
+        // Normal's settings are those of its own font.
+        let normal_font =
+            [("font_family", &st.font_family), ("font_style", &st.font_style)].iter().all(|(k, v)| attrs.get(*k).is_none_or(|n| *n == json!(v)));
+        if layer.own_font && (font(&st) == font(&layer.base) || !normal_font) {
+            // Text that goes to the paragraph style's font takes that font's settings; text already
+            // in it, those that Normal sets too. Text in a third font keeps its own.
+            let moved = font(&st) != font(cur);
+            let none = CharStyle::default();
+            let from = if font(&st) == font(&layer.base) {
+                &layer.base
+            } else if moved {
+                &none
+            } else {
+                cur
+            };
+            if moved || attrs.contains_key("fontAxes") {
+                st.font_axes.clone_from(&from.font_axes);
+            }
+            if moved || attrs.contains_key("font_version") {
+                st.font_version.clone_from(&from.font_version);
+            }
+            if moved || attrs.contains_key(FONT_POSTSCRIPT) {
+                st.font_postscript.clone_from(&from.font_postscript);
+            }
+        }
+        // A named style that brings text back to the font under it brings that font's settings too,
+        // but those it sets itself.
+        if style_name.is_some() && font(&st) != font(cur) && font(&st) == font(&layer.base) {
+            if !layer.attrs.contains_key("fontAxes") {
+                st.font_axes.clone_from(&layer.base.font_axes);
+            }
+            if !layer.attrs.contains_key("font_version") {
+                st.font_version.clone_from(&layer.base.font_version);
+            }
+            if !layer.attrs.contains_key(FONT_POSTSCRIPT) {
+                st.font_postscript.clone_from(&layer.base.font_postscript);
+            }
+        }
         st.style_name = style_name.clone();
         Ok(st)
     };
@@ -1073,6 +1497,11 @@ fn apply(s: &mut Session, p: &Value, kind: Kind) -> Result<Value> {
     };
     let count = ids.len();
     s.edit_named("Apply {name}", &name, name == kind.normal(), |d, _| {
+        // By the paragraph's style.
+        let mut layers: HashMap<Option<String>, Layer> = HashMap::new();
+        let mut changes = TypeChanges::new(styles.clone(), styles.clone());
+        // The frames whose first and whose last paragraph get the style.
+        let mut ends: HashMap<NodeId, (bool, bool)> = HashMap::new();
         for id in &ids {
             let Some(t) = text_mut(d, *id) else { continue };
             // The first character given the style's leading.
@@ -1084,20 +1513,37 @@ fn apply(s: &mut Session, p: &Value, kind: Kind) -> Result<Value> {
                         (Some(_), Some(r)) => r.bytes(t),
                         _ => (0, len),
                     };
+                    let names = if styles.holds_chars() { para_names(t) } else { vec![] };
                     let mut err = None;
-                    vectorcraft_text::edit::style_range(&mut t.runs, a.min(b), a.max(b), |st| match char_fn(st) {
-                        Ok(n) => *st = n,
-                        Err(e) => err = Some(e),
-                    });
-                    if len == 0 {
-                        for r in &mut t.runs {
-                            r.style = char_fn(&r.style)?;
-                        }
-                    }
+                    restyle_paragraphs(
+                        &mut t.runs,
+                        a.min(b),
+                        a.max(b),
+                        |i| names.get(i).and_then(Option::as_ref),
+                        |at, para, cur| {
+                            use std::collections::hash_map::Entry;
+                            let layer = match layers.entry(para.cloned()) {
+                                Entry::Occupied(e) => e.into_mut(),
+                                Entry::Vacant(e) => match layer(para.map(String::as_str)) {
+                                    Ok(l) => e.insert(l),
+                                    Err(e) => {
+                                        err = Some(e);
+                                        return None;
+                                    }
+                                },
+                            };
+                            if layer.leading {
+                                leading_at.get_or_insert(at);
+                            }
+                            char_fn(cur, layer).map_err(|e| err = Some(e)).ok()
+                        },
+                    );
                     if let Some(e) = err {
                         return Err(e);
                     }
-                    leading_at = sets_leading.then(|| super::typecmd::styled_start(t, a.min(b), a.max(b))).flatten();
+                    if sets_leading {
+                        leading_at = super::typecmd::styled_start(t, a.min(b), a.max(b));
+                    }
                 }
                 Kind::Para => {
                     let mut v = t.paragraph_styles();
@@ -1105,10 +1551,16 @@ fn apply(s: &mut Session, p: &Value, kind: Kind) -> Result<Value> {
                         (Some(_), Some(r)) => r.paras(t),
                         _ => 0..v.len(),
                     };
-                    for st in v.iter_mut().take(span.end).skip(span.start) {
+                    ends.insert(*id, (span.start == 0, span.end >= v.len()));
+                    let mut moves: Vec<Option<StyleMove>> = vec![None; v.len()];
+                    for (st, to) in v.iter_mut().zip(&mut moves).take(span.end).skip(span.start) {
+                        *to = Some((st.style_name.clone(), style_name.clone()));
                         *st = para_fn(st)?;
                     }
                     t.set_paragraph_styles(v);
+                    // The characters follow, keeping their own styles and, without
+                    // `clearOverrides`, their overrides.
+                    (_, leading_at) = restyle_chars(t, &mut changes, clear, &moves);
                 }
             }
             // With Block on, a leading the style sets goes to the frame's line gap.
@@ -1117,15 +1569,31 @@ fn apply(s: &mut Session, p: &Value, kind: Kind) -> Result<Value> {
                 None => refresh_bounds(t),
             }
         }
+        // The rest of a paragraph that a threaded frame shares with the frames beside it is cleared
+        // too. The re-flow then puts it in the style.
+        if clear && changes.holds_chars() {
+            for (id, first) in super::threads::paragraphs_shared(d, &ends) {
+                let Some(t) = text_mut(d, id) else { continue };
+                let mut moves: Vec<Option<StyleMove>> = para_names(t).into_iter().map(|from| Some((from, style_name.clone()))).collect();
+                let shared = if first { 0 } else { moves.len() - 1 };
+                moves.iter_mut().enumerate().filter(|(i, _)| *i != shared).for_each(|(_, m)| *m = None);
+                // The re-flow measures a frame again only when it gives it other text or styles.
+                match restyle_chars(t, &mut changes, true, &moves) {
+                    (_, Some(at)) => super::typecmd::refresh_with_given_leading(t, at),
+                    (true, None) => refresh_bounds(t),
+                    (false, None) => {}
+                }
+            }
+        }
         Ok(())
     })?;
     Ok(json!({ "count": count }))
 }
 
-fn redefine_to(s: &mut Session, kind: Kind, name: &str, new_attrs: Map<String, Value>, verb: &str) -> Result<Value> {
+fn redefine_to(s: &mut Session, kind: Kind, name: &str, new_attrs: StyleAttrs, verb: &str) -> Result<Value> {
     let d = &s.doc()?.doc;
-    let old = kind.attrs(d, name).ok_or_else(|| bad(&kind.cmd(verb), format!("no style `{name}`")))?;
-    if new_attrs == old {
+    let old = kind.style(d, name).ok_or_else(|| bad(&kind.cmd(verb), format!("no style `{name}`")))?;
+    if old.same(kind == Kind::Para, &new_attrs) {
         return ok();
     }
     let name = name.to_string();
@@ -1135,40 +1603,75 @@ fn redefine_to(s: &mut Session, kind: Kind, name: &str, new_attrs: Map<String, V
 
 /// Give style `name` of `d` the attributes `new_attrs` (it had `old`), and the text in it that
 /// follows the old definition the new one (users keep their overrides).
-fn set_definition(d: &mut Document, kind: Kind, name: &str, old: &Map<String, Value>, new_attrs: &Map<String, Value>) -> Result<()> {
-    match kind.defs_mut(d).iter_mut().find(|s| s.name == name) {
-        Some(def) => def.attrs = new_attrs.clone(),
-        None => kind.defs_mut(d).push(TextStyleDef { name: name.to_string(), attrs: new_attrs.clone() }),
-    }
+fn set_definition(d: &mut Document, kind: Kind, name: &str, old: &StyleAttrs, new_attrs: &StyleAttrs) -> Result<()> {
+    define(d, kind, name, name, new_attrs);
     update_users(d, kind, name, old, new_attrs)
+}
+
+/// Give style `name` of `d` the name `to` and the attributes `style`. A Normal style that was
+/// never redefined has no definition yet, and gets one.
+fn define(d: &mut Document, kind: Kind, name: &str, to: &str, style: &StyleAttrs) {
+    let new = style.clone().def(to);
+    match kind.defs_mut(d).iter_mut().find(|def| def.name == name) {
+        Some(def) => *def = new,
+        None => kind.defs_mut(d).push(new),
+    }
 }
 
 /// Redefine `[Normal Character Style]` of `d` with `attrs` (attributes as `charStyle.new` stores
 /// them), as Redefine Character Style does: the type in it takes the new attributes and keeps its
 /// overrides. Nothing changes when `attrs` is the current definition.
 pub(crate) fn redefine_normal_char(d: &mut Document, attrs: &Map<String, Value>) -> Result<()> {
-    let old = Kind::Char.attrs(d, NORMAL_CHAR).unwrap_or_default();
-    if *attrs == old {
+    let old = Kind::Char.style(d, NORMAL_CHAR).unwrap_or_default();
+    if same_style(false, &old.attrs, attrs) {
         return Ok(());
     }
-    set_definition(d, Kind::Char, NORMAL_CHAR, &old, attrs)
+    set_definition(d, Kind::Char, NORMAL_CHAR, &old, &StyleAttrs { attrs: attrs.clone(), chars: Map::new() })
+}
+
+/// Those of the character attributes `chars` that differ from `normal`, what `[Normal Character
+/// Style]` gives: `[Normal Paragraph Style]`, which lies over it for all type, leaves it the others.
+/// A font of its own keeps its family, style and settings together.
+fn differing_chars(mut chars: Map<String, Value>, normal: &Map<String, Value>) -> Map<String, Value> {
+    let font: Vec<&str> = FONT.into_iter().chain(font_selectors().map(|(k, _)| k)).collect();
+    let own_font = font.iter().any(|k| chars.get(*k) != normal.get(*k));
+    chars.retain(|k, v| (own_font && font.contains(&k.as_str())) || !same_attr(k, Some(v), normal.get(k)));
+    chars
 }
 
 fn redefine(s: &mut Session, p: &Value, kind: Kind) -> Result<Value> {
     let name = name_param(p, kind, "redefine")?.to_string();
     // A style that gives a font's PostScript name takes the text's, so its users keep theirs.
-    let named = kind == Kind::Char && kind.attrs(&s.doc()?.doc, &name).is_some_and(|a| a.contains_key(FONT_POSTSCRIPT));
+    let named = kind.style(&s.doc()?.doc, &name).is_some_and(|a| [&a.attrs, &a.chars].iter().any(|m| m.contains_key(FONT_POSTSCRIPT)));
     let char_map = if named { char_run_attrs } else { char_attrs };
-    let attrs =
-        selection_attrs_as(s, p, kind, "redefine", char_map)?.ok_or_else(|| bad(&kind.cmd("redefine"), "select text to redefine the style from"))?;
+    let normal_para = kind == Kind::Para && name == NORMAL_PARA;
+    // Where no style sets them, new type takes its language from the document or the preferences,
+    // and its Character Alignment from the interface language.
+    let align = new_type_align(s, p, kind, "redefine")?;
+    let mut attrs = selection_attrs_as(s, p, kind, "redefine", char_map, align)?
+        .ok_or_else(|| bad(&kind.cmd("redefine"), "select text to redefine the style from"))?;
+    // A replay takes the same alignment whatever its interface.
+    if let Some(a) = align {
+        s.note_journal("charAlign", json!(a));
+    }
+    if normal_para {
+        let mut normal = TypeStyles::of(&s.doc()?.doc).new_type();
+        if normal.language.is_none() {
+            normal.language = super::create::new_type_language(s);
+        }
+        if let Some(a) = align {
+            normal.char_align = a;
+        }
+        attrs.chars = differing_chars(attrs.chars, &char_map(&normal));
+    }
     redefine_to(s, kind, &name, attrs, "redefine")
 }
 
 fn set_attrs(s: &mut Session, p: &Value, kind: Kind) -> Result<Value> {
     let name = name_param(p, kind, "setAttrs")?.to_string();
     let d = &s.doc()?.doc;
-    let old = kind.attrs(d, &name);
-    let attrs = attrs_param(d, p, kind, "setAttrs", old.as_ref())?.ok_or_else(|| bad(&kind.cmd("setAttrs"), "missing `attrs`"))?;
+    let old = kind.style(d, &name);
+    let attrs = style_param(d, p, kind, "setAttrs", old.as_ref())?.ok_or_else(|| bad(&kind.cmd("setAttrs"), "missing `attrs`"))?;
     redefine_to(s, kind, &name, attrs, "setAttrs")
 }
 
@@ -1177,8 +1680,8 @@ fn edit_style(s: &mut Session, p: &Value, kind: Kind) -> Result<Value> {
     let name = name_param(p, kind, "edit")?.to_string();
     let to = str_param(p, "to").ok_or_else(|| bad(&c, "missing `to`"))?.trim().to_string();
     let d = &s.doc()?.doc;
-    let old = kind.attrs(d, &name).ok_or_else(|| bad(&c, format!("no style `{name}`")))?;
-    let attrs = attrs_param(d, p, kind, "edit", Some(&old))?.ok_or_else(|| bad(&c, "missing `attrs`"))?;
+    let old = kind.style(d, &name).ok_or_else(|| bad(&c, format!("no style `{name}`")))?;
+    let attrs = style_param(d, p, kind, "edit", Some(&old))?.ok_or_else(|| bad(&c, "missing `attrs`"))?;
     // The Normal style takes new attributes but keeps its name.
     if name == kind.normal() && to != name {
         return Err(bad(&c, format!("`{name}` can't be renamed")));
@@ -1189,18 +1692,11 @@ fn edit_style(s: &mut Session, p: &Value, kind: Kind) -> Result<Value> {
     if to != name && kind.attrs(d, &to).is_some() {
         return Err(bad(&c, format!("a style named `{to}` already exists")));
     }
-    if to == name && attrs == old {
+    if to == name && old.same(kind == Kind::Para, &attrs) {
         return ok();
     }
     s.edit(if kind == Kind::Char { "Character Style Options" } else { "Paragraph Style Options" }, |d, _| {
-        // A Normal style that was never redefined has no definition yet.
-        match kind.defs_mut(d).iter_mut().find(|def| def.name == name) {
-            Some(def) => {
-                def.name = to.clone();
-                def.attrs = attrs.clone();
-            }
-            None => kind.defs_mut(d).push(TextStyleDef { name: to.clone(), attrs: attrs.clone() }),
-        }
+        define(d, kind, &name, &to, &attrs);
         update_users(d, kind, &name, &old, &attrs)?;
         if to != name {
             each_text_mut(d, &mut |t| {
@@ -1224,14 +1720,16 @@ fn edit_style(s: &mut Session, p: &Value, kind: Kind) -> Result<Value> {
 fn duplicate(s: &mut Session, p: &Value, kind: Kind) -> Result<Value> {
     let name = name_param(p, kind, "duplicate")?.to_string();
     let d = &s.doc()?.doc;
-    let attrs = kind.attrs(d, &name).ok_or_else(|| bad(&kind.cmd("duplicate"), format!("no style `{name}`")))?;
+    let style = kind.style(d, &name).ok_or_else(|| bad(&kind.cmd("duplicate"), format!("no style `{name}`")))?;
     // `new` trims the name, so the copy is named from the trimmed one.
     let stem = name.trim();
     let copy = (1..)
         .map(|i| if i == 1 { format!("{stem} copy") } else { format!("{stem} copy {i}") })
         .find(|n| kind.attrs(d, n).is_none())
         .unwrap_or_else(|| format!("{stem} copy"));
-    new_from(s, &json!({ "name": copy, "attrs": attrs }), kind, Some(&attrs))
+    let mut params = style_params(kind, &style);
+    params["name"] = json!(copy);
+    new_from(s, &params, kind, Some(&style))
 }
 
 fn rename(s: &mut Session, p: &Value, kind: Kind) -> Result<Value> {
@@ -1315,7 +1813,8 @@ fn unused(s: &mut Session, kind: Kind) -> Result<Value> {
 /// scales, leading, tracking, kerning, shifts, rotation, Insert Aki, Tsume, diacritic positions, Warichu Settings, Small Caps,
 /// variable font axes or stroke weight, miter limit or dashes are out of the range `charStyle.new` takes ([`CharStyle::check_ranges`]), whose
 /// indents, spacing, Hyphenation or Justification options or tab stops are out of the range
-/// `paraStyle.new` takes, or whose name is empty, which are skipped. → (the styles, the names in
+/// `paraStyle.new` takes, or whose name is empty, which are skipped. The character attributes of a
+/// paragraph style are checked as those of a character style. → (the styles, the names in
 /// `src` of those skipped)
 fn loadable(src: &Document, kind: Kind) -> (Vec<TextStyleDef>, Vec<String>) {
     const RANGED: [&str; 34] = [
@@ -1361,10 +1860,13 @@ fn loadable(src: &Document, kind: Kind) -> (Vec<TextStyleDef>, Vec<String>) {
             continue;
         }
         // Paints, features and language are taken as the file stores them; the ranged values are checked.
-        let mut kept = def.attrs.clone();
-        kept.retain(|k, _| !RANGED.contains(&k.as_str()));
-        match attrs_param(src, &json!({ "attrs": def.attrs }), kind, "load", Some(&kept)).ok().flatten().filter(|_| !name.trim().is_empty()) {
-            Some(attrs) => defs.push(TextStyleDef { name: name.to_string(), attrs }),
+        let style = StyleAttrs { attrs: def.attrs.clone(), chars: if kind == Kind::Para { def.char_attrs.clone() } else { Map::new() } };
+        let mut kept = style.clone();
+        for m in [&mut kept.attrs, &mut kept.chars] {
+            m.retain(|k, _| !RANGED.contains(&k.as_str()));
+        }
+        match style_param(src, &style_params(kind, &style), kind, "load", Some(&kept)).ok().flatten().filter(|_| !name.trim().is_empty()) {
+            Some(style) => defs.push(style.def(name)),
             None => skipped.push(def.name.clone()),
         }
     }

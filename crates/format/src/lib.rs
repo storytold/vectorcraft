@@ -1419,16 +1419,18 @@ mod tests {
         assert_eq!(styles.values.as_ref().unwrap().small_caps, Some(200.0));
 
         let mut char_doc = Document::new(200.0, 200.0);
-        char_doc
-            .char_styles
-            .push(TextStyleDef { name: "C".into(), attrs: serde_json::json!({"akiLeft":5000.0,"small_caps":500.0}).as_object().unwrap().clone() });
+        char_doc.char_styles.push(TextStyleDef::new("C", serde_json::json!({"akiLeft":5000.0,"small_caps":500.0}).as_object().unwrap().clone()));
         let loaded = load_with_type_checks(&char_doc);
         assert_eq!(loaded.char_styles[0].attrs["akiLeft"].as_f64(), Some(vectorcraft_doc::text::MAX_AKI));
         assert_eq!(loaded.char_styles[0].attrs["small_caps"].as_f64(), Some(200.0));
 
         let mut para_doc = Document::new(200.0, 200.0);
-        para_doc.para_styles.push(TextStyleDef { name: "P".into(), attrs: serde_json::json!({"left_indent":1.0e10}).as_object().unwrap().clone() });
+        let mut para = TextStyleDef::new("P", serde_json::json!({"left_indent":1.0e10}).as_object().unwrap().clone());
+        para.char_attrs = serde_json::json!({"akiLeft":5000.0,"small_caps":500.0}).as_object().unwrap().clone();
+        para_doc.para_styles.push(para);
         let loaded = load_with_type_checks(&para_doc);
+        assert_eq!(loaded.para_styles[0].char_attrs["akiLeft"].as_f64(), Some(vectorcraft_doc::text::MAX_AKI));
+        assert_eq!(loaded.para_styles[0].char_attrs["small_caps"].as_f64(), Some(200.0));
         assert_eq!(loaded.para_styles[0].attrs["left_indent"].as_f64(), Some(vectorcraft_doc::MAX_COORD));
     }
 

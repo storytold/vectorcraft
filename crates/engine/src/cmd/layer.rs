@@ -9,9 +9,10 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use craft_geom::{Affine, Rect};
+use craft_geom::{Affine, PathData, Rect};
 use serde_json::{Value, json};
-use vectorcraft_doc::{Artboard, ArtboardSide, Document, LAYER_COLORS, LayerColor, Node, NodeId, NodeKind, Scaling};
+use vectorcraft_doc::{Artboard, ArtboardSide, Document, LAYER_COLORS, LayerColor, Node, NodeId, NodeKind, Scaling, Selection};
+use vectorcraft_tools::builder::{is_live_paint, node_outline, sources};
 
 use super::buildcmds::LivePaintMove;
 use super::{
@@ -93,8 +94,8 @@ pub fn specs() -> Vec<CommandSpec> {
             "Collect in New Layer",
             ["Window", "Layers"],
             None,
-            "{ids?} move rows (default: the highlighted rows, else the selected objects) into a new layer where the topmost of them was (a sublayer when they are in a layer), deselecting every selected object left hidden or locked (the key object too) → {id}",
-            has_doc,
+            "{ids?} move rows (default: the highlighted rows, else the selected objects) into a new layer where the topmost of them was (a sublayer when they are in a layer), deselecting every selected object left hidden or locked (the key object too). Rows that leave a Live Paint group's paths or an Intertwine group change that group as layer.move does. Refused for a clipping path, for the sources group of a Live Paint group or a Shaper Group, and while an opacity mask is edited → {id}",
+            super::maskedit::outside_mask_editing,
             collect
         ),
         cmd!(
@@ -120,7 +121,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Rows",
             [],
             None,
-            "{ids|id, target, place?: \"above\"|\"below\"|\"inside\" (default inside), copy?: bool} drag rows in the Layers panel: above or below the target row (beside it, in its layer or group), or inside a layer, group or Intertwine group (on top of its contents). Layers go only in layers or at the top level, objects in layers, groups and Intertwine groups; an object placed beside a top-level layer goes inside it. An object placed in an Intertwine group becomes a member drawn in its row's order, with no arranged areas, and one placed in a group that is a member becomes part of that member; one that is or holds an Intertwine group, a Repeat, a graph or a Live Paint group is refused. A member moved out of its Intertwine group drops its arranged areas, and a group left with one member is replaced by that member, or becomes a plain group of it when the group has an opacity, blending, appearance, mask, lock or hidden state of its own (with no member, it is removed). A row never goes into itself; a locked layer or group takes nothing. `copy` (Alt-drag) moves copies, which may also go above or below a row they copy (the target among `ids`). A row that goes into a Live Paint group from elsewhere joins its paths as livePaint.merge adds them, and the group is selected (paths, compound paths, groups of them and Live Paint groups; anything else is refused and nothing moves); a row that goes into or leaves a Live Paint group's paths makes the group's faces and edges again, keeping the paint of those that stay. Every selected object left hidden or locked, such as one moved into a hidden layer or group, is deselected (the key object too). One undo step → {ids} (a row that joined a Live Paint group is listed as the group)",
+            "{ids|id, target, place?: \"above\"|\"below\"|\"inside\" (default inside), copy?: bool} drag rows in the Layers panel: above or below the target row (beside it, in its layer or group), or inside a layer, group or Intertwine group (on top of its contents). Layers go only in layers or at the top level, objects in layers, groups and Intertwine groups; an object placed beside a top-level layer goes inside it. An object placed in an Intertwine group becomes a member drawn in its row's order, with no arranged areas, and one placed in a group that is a member becomes part of that member; one that is or holds an Intertwine group, a Repeat, a graph or a Live Paint group is refused. A member moved out of its Intertwine group drops its arranged areas, and a group left with one member is replaced by that member, or becomes a plain group of it when the group has an opacity, blending, appearance, mask, lock or hidden state of its own (with no member, it is removed). A row never goes into itself; a locked layer or group takes nothing; the sources group of a Live Paint group or a Shaper Group stays in the group. `copy` (Alt-drag) moves copies, which may also go above or below a row they copy (the target among `ids`). A row that goes into a Live Paint group from elsewhere joins its paths as livePaint.merge adds them, and the group is selected (paths, compound paths, groups of them and Live Paint groups; anything else is refused and nothing moves); a row that goes into or leaves a Live Paint group's paths makes the group's faces and edges again, keeping the paint of those that stay. Every selected object left hidden or locked, such as one moved into a hidden layer or group, is deselected (the key object too). One undo step → {ids} (a row that joined a Live Paint group is listed as the group)",
             has_doc,
             move_rows
         ),
@@ -799,29 +800,9 @@ fn collect(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let ids = row_roots(&s.doc()?.doc, &ids);
     let Some(top) = ids.last().copied() else { return Err(bad(C, "select rows or objects to collect")) };
+    let live_paint = collect_plan(&s.doc()?.doc, &ids, top)?;
     let lid = s.edit("Collect in New Layer", |d, sel| {
-        // Where the topmost of them is: beside it in its layer, or on top of the layer holding
-        // its group.
-        let beside = d.position(top).is_some_and(|(par, _, _)| par.is_none_or(|p| d.node(p).is_some_and(Node::is_layer)));
-        let holder = d.layer_containing(top);
-        let mut layer = make_layer(d, None);
-        let lid = layer.id;
-        if beside {
-            d.wrap(&ids, |rows| {
-                if let Some(ch) = layer.children_mut() {
-                    *ch = rows;
-                }
-                layer
-            })?;
-        } else {
-            d.keep_template_sources(&ids, |d| {
-                let rows = d.remove_many(&ids)?;
-                if let Some(ch) = layer.children_mut() {
-                    *ch = rows;
-                }
-                d.insert(holder, usize::MAX, layer)
-            })?;
-        }
+        let lid = collect_rows(d, sel, &ids, top, live_paint)?;
         sel.prune(d);
         sel.deselect_uneditable(d);
         Ok(lid)
@@ -830,6 +811,152 @@ fn collect(s: &mut Session, p: &Value) -> Result<Value> {
     st.active_layer = Some(lid);
     st.layer_rows = vec![lid];
     Ok(json!({ "id": lid.0 }))
+}
+
+/// Plan [`collect_rows`] for `ids` and `top`, before anything changes. Refuses the clipping path of a
+/// clip group or a clipping layer, without which the next object up would become the clipping path,
+/// and the sources group of a Shaper Group or a Live Paint group
+/// ([`super::shaper::keep_source_groups`], [`LivePaintMove::plan`]).
+fn collect_plan(d: &Document, ids: &[NodeId], top: NodeId) -> Result<LivePaintMove> {
+    let clips = |id: &NodeId| {
+        let holder = d.parent_of(*id).and_then(|p| d.node(p)).filter(|p| p.clips());
+        holder.and_then(Node::children).and_then(|c| c.first()).is_some_and(|c| c.id == *id)
+    };
+    if ids.iter().any(clips) {
+        return Err(bad("layer.collectInNew", "a clipping path stays at the bottom of its layer or clip group; release the clipping mask first"));
+    }
+    super::shaper::keep_source_groups(d, ids)?;
+    LivePaintMove::plan(d, ids, d.layer_containing(top), false)
+}
+
+/// Move the rows `ids` ([`row_roots`]), of which `top` is the topmost, into a new layer. It goes where
+/// `top` is: beside it in its layer, or on top of the layer holding its group. The Live Paint groups
+/// and Intertwine groups the rows leave are settled as `layer.move` settles them. Returns its id.
+fn collect_rows(d: &mut Document, sel: &mut Selection, ids: &[NodeId], top: NodeId, live_paint: LivePaintMove) -> Result<NodeId> {
+    let from: Vec<(NodeId, Option<NodeId>)> = ids.iter().map(|id| (*id, d.parent_of(*id))).collect();
+    let left = super::intertwine::groups_of(d, ids);
+    let beside = d.position(top).is_some_and(|(par, _, _)| par.is_none_or(|p| d.node(p).is_some_and(Node::is_layer)));
+    let holder = d.layer_containing(top);
+    let mut layer = make_layer(d, None);
+    let lid = layer.id;
+    if beside {
+        d.wrap(ids, |rows| {
+            if let Some(ch) = layer.children_mut() {
+                *ch = rows;
+            }
+            layer
+        })?;
+    } else {
+        d.keep_template_sources(ids, |d| {
+            let rows = d.remove_many(ids)?;
+            if let Some(ch) = layer.children_mut() {
+                *ch = rows;
+            }
+            d.insert(holder, usize::MAX, layer)
+        })?;
+    }
+    super::intertwine::settle_members(d, &from, &left)?;
+    live_paint.finish(d, sel, ids)?;
+    Ok(lid)
+}
+
+/// Whether the Layers panel offers Collect in New Layer for the rows `ids`: `layer.collectInNew`
+/// takes them, and in isolation mode they and the new layer are inside the isolated art, the only
+/// art the panel lists.
+///
+/// The last answer is kept on this thread for its document version, isolation and rows, as the
+/// menus ask each frame.
+pub fn can_collect_in_new(st: &crate::DocState, ids: &[NodeId]) -> bool {
+    COLLECTS.with_borrow_mut(|kept| {
+        if let Some((doc, isolation, rows, collects)) = kept.as_ref()
+            && doc.as_ptr() == Arc::as_ptr(&st.doc)
+            && *isolation == st.isolation
+            && rows == ids
+        {
+            return *collects;
+        }
+        let collects = find_can_collect(st, ids);
+        *kept = Some((Arc::downgrade(&st.doc), st.isolation, ids.to_vec(), collects));
+        collects
+    })
+}
+
+/// [`can_collect_in_new`] for the selected objects, which `layer.collectInNew` takes when no row is
+/// highlighted.
+pub fn can_collect_selection(st: &crate::DocState) -> bool {
+    st.selection.symbol_part.is_none() && st.highlighted_rows().is_empty() && can_collect_in_new(st, &super::edit::selection_roots(st))
+}
+
+/// The document version, isolation and rows of the last [`can_collect_in_new`], and its answer. The
+/// document is held weakly, so its address is not reused while it is kept, and an edit in place
+/// moves it.
+type KeptCollects = Option<(std::sync::Weak<Document>, Option<NodeId>, Vec<NodeId>, bool)>;
+
+thread_local! {
+    static COLLECTS: std::cell::RefCell<KeptCollects> = const { std::cell::RefCell::new(None) };
+}
+
+fn find_can_collect(st: &crate::DocState, ids: &[NodeId]) -> bool {
+    let d = &st.doc;
+    let roots = row_roots(d, ids);
+    let Some(&top) = roots.last() else { return false };
+    if d.mask_edit.is_some() {
+        return false;
+    }
+    if let Some(root) = st.isolation.filter(|i| d.node(*i).is_some()) {
+        // The layer the new layer goes in; none for a top-level layer's row.
+        let place = d.parent_of(top).and_then(|p| d.layer_containing(p));
+        let inside = place.and_then(|p| d.ancestry(p)).is_some_and(|a| a.contains(&root));
+        if !inside || !roots.iter().all(|id| in_isolation(d, Some(root), *id)) {
+            return false;
+        }
+    }
+    let Ok(live_paint) = collect_plan(d, &roots, top) else { return false };
+    // Layers and plain groups give up any other row. For a row inside another kind of object, such as
+    // a Repeater, the move is tried on a copy of the document. So it is for a row inside a Shaper
+    // Group or a Live Paint group that may have nothing left to be made again from
+    // ([`draws_without`]). A Shaper Group left with no original shape is removed there too, which
+    // can take a Template Repeater's last source.
+    let moved: HashSet<NodeId> = roots.iter().copied().collect();
+    let gives_up =
+        |id: &NodeId| d.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) && draws_without(n, &moved));
+    let mut above: HashSet<NodeId> = roots.iter().filter_map(|id| d.ancestry(*id)).flatten().collect();
+    above.retain(|id| !moved.contains(id));
+    if above.iter().all(gives_up) {
+        return true;
+    }
+    let mut copy = Document::clone(d);
+    copy.clear_checked_templates();
+    collect_rows(&mut copy, &mut Selection::default(), &roots, top, live_paint).is_ok()
+        && super::shaper::refresh(d, &mut copy).is_ok()
+        && copy.recheck_template_sources().is_ok()
+}
+
+/// Whether the layer or group `n` surely stays drawable without the rows `moved`. A Shaper Group and
+/// a Live Paint group are made again from their original paths, which works when a visible one at
+/// least a point wide or high stays. Without one it can fail: for either when shown ones with no size
+/// stay, and for a Shaper Group also when only hidden ones do, where a Live Paint group is left with
+/// no faces or edges. Others always stay drawable.
+fn draws_without(n: &Node, moved: &HashSet<NodeId>) -> bool {
+    fn sized(n: &Node, moved: &HashSet<NodeId>) -> bool {
+        if !n.visible || n.is_guide() || moved.contains(&n.id) {
+            return false;
+        }
+        match &n.kind {
+            // A lone anchor draws nothing, so each subpath with a segment is measured alone.
+            NodeKind::Path { .. } | NodeKind::Compound { .. } => node_outline(n).is_some_and(|(path, _)| {
+                let mut lines = path.subpaths.into_iter().filter(|sp| sp.segment_count() > 0);
+                lines.any(|sp| PathData::new(vec![sp]).bounds().is_some_and(|b| b.width().max(b.height()) >= 1.0))
+            }),
+            NodeKind::Group { children, clip: false } => children.iter().any(|c| sized(c, moved)),
+            _ => false,
+        }
+    }
+    let originals = if is_live_paint(n) { sources(n).map(AsRef::as_ref) } else { super::shaper::source_group(n) };
+    match originals {
+        Some(g) => g.children().into_iter().flatten().any(|c| sized(c, moved)),
+        None => n.extras().shaper.is_none(),
+    }
 }
 
 /// Whether `id` lies inside the isolated group or layer (always, outside isolation mode).
@@ -986,6 +1113,9 @@ fn move_rows(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if parent.is_some_and(|p| locked_within(d, p)) {
         return Err(EngineError::Other("the layer or group is locked".into()));
+    }
+    if !copy {
+        super::shaper::keep_source_groups(d, &ids)?;
     }
     // Rows that go into a Live Paint group join its paths, as Live Paint › Merge adds them.
     let live_paint = LivePaintMove::plan(d, &ids, parent, copy)?;
