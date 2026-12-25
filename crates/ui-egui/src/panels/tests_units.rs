@@ -141,7 +141,8 @@ fn a_recorded_steps_distances_show_in_their_units() {
     let each = |relative: bool| action("Each", &[("object.transformEach", json!({"relative": relative, "scaleH": 53, "moveH": 43}))]);
     // A command with a dialog of its own, which shows its distances in the General unit.
     let dashes = action("Dashes", &[("addon.pathtools.divideDashes", json!({"dash": 47, "gap": 59}))]);
-    push_set(&mut app, "Set", vec![rectangle, action("Stroke", &[("stroke.set", json!({"weight": 7}))]), each(false), each(true), dashes]);
+    let gear = action("Gear", &[("shape.gear", json!({"x": 0, "y": 0, "width": 61, "height": 67}))]);
+    push_set(&mut app, "Set", vec![rectangle, action("Stroke", &[("stroke.set", json!({"weight": 7}))]), each(false), each(true), dashes, gear]);
     app.run(actions::STEP_DIALOGS, json!({"set": 0, "dialog": true})).unwrap();
     let mut window = Panel::new(app, |app, ui| app.ui(ui));
     window.room(egui::vec2(1440.0, 900.0));
@@ -153,6 +154,7 @@ fn a_recorded_steps_distances_show_in_their_units() {
         (2, mm, [43.0, 53.0], true),
         (3, mm, [43.0, 53.0], false),
         (4, mm, [47.0, 59.0], true),
+        (5, mm, [61.0, 67.0], true),
     ];
     for (at, unit, distances, second) in cases {
         actions::play(&mut window.app(), 0, at).unwrap();

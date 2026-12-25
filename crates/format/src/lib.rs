@@ -27,10 +27,11 @@
 //! [`INLINE_MAX`] bytes) after the JSON instead of in it: the JSON is followed by [`BLOB_MAGIC`] and
 //! the bytes, and such an entry says where they are (`"blob": [offset, length]`) instead of giving
 //! `data`; v5 may hold live stars; v6 may hold a document on an infinite canvas
-//! (`document.canvas`, [`INFINITE_CANVAS_SINCE`]), which no older version is written for. A save
-//! writes [`version_for`] the document unless told a version: 6 for an infinite canvas, 5 for a
-//! standard one, so apps that read version 5 open it. Every
-//! version loads, and [`save_with`] writes any of them for older apps (under the
+//! (`document.canvas`, [`INFINITE_CANVAS_SINCE`]), which no older version is written for; v7
+//! may hold live hearts, arrows and gears ([`LIVE_FIGURE_SINCE`]), which versions 1 to 6 get as
+//! plain paths. A save writes [`version_for`] the document unless told a version: 7 for one with a
+//! live heart, arrow or gear, else 6 for an infinite canvas and 5 for a standard one, so apps that
+//! read version 5 open it. Every version loads, and [`save_with`] writes any of them for older apps (under the
 //! format name `drawcraft`, which every version reads). Readers reject files whose `version` is
 //! newer than they support.
 //!
