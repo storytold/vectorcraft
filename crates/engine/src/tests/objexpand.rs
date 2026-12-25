@@ -676,6 +676,8 @@ fn a_groups_effects_after_its_symbol_instances_own_expand_as_the_canvas_draws_th
     run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
     run(&mut s, "paint.setStroke", json!({"none": true}));
     run(&mut s, "symbol.new", json!({"name": "Square"}));
+    let symbol_art = |s: &Session| s.doc().unwrap().doc.symbols.iter().find(|symbol| symbol.name == "Square").unwrap().art.clone();
+    let art = symbol_art(&s);
     run(&mut s, "effect.apply", json!({"effect": "path.offsetPath", "params": {"offset": 10}}));
     run(&mut s, "object.group", json!({}));
     run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": {"scaleH": 50, "scaleV": 50}}));
@@ -690,8 +692,7 @@ fn a_groups_effects_after_its_symbol_instances_own_expand_as_the_canvas_draws_th
     let doc = &s.doc().unwrap().doc;
     let w = doc.node(doc.layers[0].id).and_then(|l| l.geometric_bounds()).unwrap().width();
     assert!((w - 60.0).abs() < 1e-6, "{w}");
-    let symbol = doc.symbols.iter().find(|s| s.name == "Square").unwrap();
-    assert!((symbol.art.geometric_bounds().unwrap().width() - 100.0).abs() < 1e-6);
+    assert_eq!(symbol_art(&s), art, "the symbol keeps its art");
 }
 
 /// A group's Transform effect runs after the own Offset Path of a member with a linked opacity mask
