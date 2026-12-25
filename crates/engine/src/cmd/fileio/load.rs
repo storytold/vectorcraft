@@ -11,6 +11,7 @@ use vectorcraft_text::{FontDb, FontFace, cased_chars, shaped_texts};
 
 use super::super::fileinfo::imported_title;
 use super::super::{Result, Session, bad, bool_or, clipboard, parse_range, str_param};
+use super::imagepolicy::{ImageAnswer, ImageProfile};
 use super::pdfimport::LoadOptions;
 use super::{Format, ImagePolicies, SAVE_FORMATS, absolute_path, file_stamp, format, jxlread, psdread, read_file};
 use crate::cmd::links::Resolved;
@@ -50,6 +51,8 @@ pub struct Loaded {
     pub(crate) native_editable_eps: bool,
     /// [`RasterImage::icc_left_out`] of the image a raster image file opened as.
     pub(crate) icc_left_out: bool,
+    /// What a raster image file says about its image's profile, which the profile question is about.
+    pub(crate) image_profile: Option<ImageProfile>,
     /// The placeholders SVG import made for linked images it didn't read, whose warnings
     /// [`Self::clear_resolved_link_warnings`] drops once their files are read.
     pub(crate) svg_placeholders: Vec<vectorcraft_svg::LinkPlaceholder>,
@@ -1272,6 +1275,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
     warnings.extend(crate::cmd::plugin_generated::open_notes(&doc));
     warnings.extend(crate::cmd::compositefonts::installed_names_note(&doc));
     let native_editable_eps = format.id == "eps" && restored && vectorcraft_eps::has_editable_eps_data(bytes);
+    let image_profile = if format.raster { ImageProfile::of(&doc, format.id, bytes) } else { None };
     Ok(Loaded {
         visual_mismatch,
         doc,
@@ -1288,6 +1292,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
         svg_physical_size,
         native_editable_eps,
         icc_left_out,
+        image_profile,
         svg_placeholders,
     })
 }
@@ -1481,7 +1486,7 @@ fn apply_policies(loaded: &mut Loaded) -> Result<bool> {
     let (notes, changed) = crate::cmd::colormgmt::apply_open_policies(&mut loaded.doc);
     loaded.warnings.extend(notes);
     let working = vectorcraft_color::cms::working_settings();
-    let notes = show_embedded_cmyk_profiles(loaded.format.id, working.cmyk_policy, &mut loaded.doc);
+    let notes = show_embedded_cmyk_profiles(loaded.format.id, working.cmyk_policy, false, &mut loaded.doc);
     loaded.warnings.extend(notes);
     let Some(policies) = image_policies(loaded, &working) else { return Ok(changed) };
     let (notes, images_changed) = policies.open(&mut loaded.doc, loaded.icc_left_out)?;
@@ -1536,6 +1541,7 @@ fn text_or_load(name: &str, bytes: &[u8], p: &Value, opts: &LoadOptions) -> Resu
         svg_physical_size: false,
         native_editable_eps: false,
         icc_left_out: false,
+        image_profile: None,
         svg_placeholders: vec![],
     })
 }
@@ -1638,8 +1644,18 @@ impl ReadFile {
         if self.choice.is_some() {
             return None;
         }
-        let st = vectorcraft_color::cms::working_settings();
-        crate::cmd::colormgmt::ProfileQuestion::of(&self.loaded.doc, &st).filter(|q| q.asked(&st))
+        let working = vectorcraft_color::cms::working();
+        self.profile_question(&working).filter(|q| q.asked(working.settings()))
+    }
+
+    /// The profile question of this file under the working settings `working`, whether or not they
+    /// ask it: about its image's profile for a raster image file that holds an image, about the
+    /// document's own for every other file.
+    fn profile_question(&self, working: &vectorcraft_color::cms::Cms) -> Option<crate::cmd::colormgmt::ProfileQuestion> {
+        match &self.loaded.image_profile {
+            Some(image) => image.question(working),
+            None => crate::cmd::colormgmt::ProfileQuestion::of(&self.loaded.doc, working.settings()),
+        }
     }
 
     /// [`Self::question`], kept as the question asked: [`Self::answer`] takes an answer only while
@@ -1650,16 +1666,16 @@ impl ReadFile {
     }
 
     /// Answer the profile question with `choice` and apply it: the policies (the answer in place of
-    /// the one of the document's color mode) and the color mode. The colors of a raster image file,
-    /// the linked files and the type are left for [`Self::finish_read`] or [`open_read`]. An error
-    /// leaves the file waiting: a profile to assign that is not one of that model, or Color Settings
-    /// changed since the question was asked ([`Self::ask`]) so that the question, its model, the
-    /// profile it is about or the working space differ.
+    /// the one of the question's model, for this file only) and the color mode. The colors of a
+    /// raster image file, the linked files and the type are left for [`Self::finish_read`] or
+    /// [`open_read`]. An error leaves the file waiting: a profile to assign that is not one of that
+    /// model, or Color Settings changed since the question was asked ([`Self::ask`]) so that the
+    /// question, its model, the profile it is about or the working space differ.
     pub fn answer(&mut self, choice: crate::cmd::colormgmt::ProfileChoice) -> Result<()> {
         if let Some(asked) = &self.asked
             && self.rest.is_some()
         {
-            let now = crate::cmd::colormgmt::ProfileQuestion::of(&self.loaded.doc, &vectorcraft_color::cms::working_settings());
+            let now = self.profile_question(&vectorcraft_color::cms::working());
             let key = |q: &crate::cmd::colormgmt::ProfileQuestion| (q.issue, q.model, q.profile.clone(), q.working.clone());
             if now.as_ref().map(key) != Some(key(asked)) {
                 return Err(bad("document.open", "the profile question changed since it was asked: answer the question it asks now"));
@@ -1741,13 +1757,14 @@ impl ReadFile {
     fn take_images_again(&mut self) -> Result<()> {
         let Some(TakenImages { policies, mut doc, notes: before, policy_changed }) = self.taken.take() else { return Ok(()) };
         let working = vectorcraft_color::cms::working_settings();
-        let now = ImagePolicies::of_settings(&doc, &working);
+        // The profile answer still stands.
+        let now = ImagePolicies::of_settings(&doc, &working).answered(policies.answer());
         if !now.differ_from(&policies) {
             return Ok(());
         }
         // The kept document shows its images as the CMYK policy it was read with says.
         doc.edit_nodes_where(|n| n.extras().embedded_profile, |n| n.extras_mut().embedded_profile = false);
-        let mut notes = show_embedded_cmyk_profiles(self.loaded.format.id, working.cmyk_policy, &mut doc);
+        let mut notes = show_embedded_cmyk_profiles(self.loaded.format.id, now.cmyk_policy(), now.chosen(true), &mut doc);
         let (images, changed) = now.open(&mut doc, self.loaded.icc_left_out)?;
         notes.extend(images);
         self.loaded.doc = doc;
@@ -1766,20 +1783,25 @@ impl ReadFile {
         }
         // One snapshot of the working settings serves the reply and the policies, those of the
         // images included.
-        let working = vectorcraft_color::cms::working_settings();
+        let context = vectorcraft_color::cms::working();
+        let working = context.settings().clone();
         // The question the answer was given to, for the reply's `profileChoice`.
-        let question = crate::cmd::colormgmt::ProfileQuestion::of(&self.loaded.doc, &working);
+        let question = self.profile_question(&context);
         let answered = match (&self.choice, &question) {
             (Some(c), Some(q)) if c.issue() == q.issue => Some(json!({ "issue": q.issue.id(), "model": q.to_json()["model"], "choice": c.id() })),
             _ => None,
         };
         // A failure leaves the file waiting, unchanged.
-        let (notes, changed) = crate::cmd::colormgmt::apply_open_policies_choosing(&mut self.loaded.doc, self.choice.as_ref(), &working)?;
+        let (notes, changed) =
+            crate::cmd::colormgmt::apply_open_policies_choosing(&mut self.loaded.doc, question.as_ref(), self.choice.as_ref(), &working)?;
         let Some(rest) = self.rest.take() else { return Ok(()) };
         self.answered = answered;
         self.loaded.warnings.extend(notes);
         self.policy_changed = changed;
-        let shown_notes = show_embedded_cmyk_profiles(self.loaded.format.id, working.cmyk_policy, &mut self.loaded.doc);
+        // The images of a raster image file, with the answer in the place of the policy it is about.
+        let images = image_policies(&self.loaded, &working).map(|policies| policies.answered(ImageAnswer::of(question.as_ref(), self.choice.as_ref())));
+        let (cmyk_policy, chosen) = images.as_ref().map_or((working.cmyk_policy, false), |images| (images.cmyk_policy(), images.chosen(true)));
+        let shown_notes = show_embedded_cmyk_profiles(self.loaded.format.id, cmyk_policy, chosen, &mut self.loaded.doc);
         self.loaded.warnings.extend(shown_notes.iter().cloned());
         if let Some(mode) = rest.color_mode.filter(|m| *m != self.loaded.doc.color_mode) {
             let doc = &mut self.loaded.doc;
@@ -1788,24 +1810,32 @@ impl ReadFile {
                 super::super::colormgmt::set_color_mode(doc, mode, true, None, grays);
             });
         }
-        let images = image_policies(&self.loaded, &working);
         self.left = Some(Left { update_links: rest.update_links, low_res_proxy_eps: rest.low_res_proxy_eps, images, shown_notes });
         Ok(())
     }
 }
+
+/// The note for the answer to use the CMYK profile of a file that is not a TIFF.
+const KEPT_NOT_SHOWN: &str = "the CMYK profile the image embeds was kept, and its inks show through the working CMYK profile";
 
 /// When `d` was read from a file of format `format` that is a TIFF and Color Settings' CMYK policy
 /// is `policy` Preserve Embedded Profiles (File › Open and File › New from Template): its CMYK
 /// images set to show their inks through the CMYK profile their file embeds
 /// ([`vectorcraft_doc::NodeExtras::embedded_profile`]); their inks and profile stay as the file
 /// has them, and the document is not assigned the profile. An image whose embedded profile can't
-/// convert keeps showing its inks through the working CMYK profile, with a note saying so → the
-/// notes. Other formats and policies are left as they are.
-fn show_embedded_cmyk_profiles(format: &str, policy: vectorcraft_color::cms::Policy, d: &mut Document) -> Vec<String> {
-    if format != "tiff" || policy != vectorcraft_color::cms::Policy::PreserveEmbedded {
+/// convert keeps showing its inks through the working CMYK profile, or the one the document is
+/// assigned, with a note saying so → the notes. Other formats and policies are left as they are, with
+/// a note for a file of another format when the policy is `chosen`, the answer to its question.
+fn show_embedded_cmyk_profiles(format: &str, policy: vectorcraft_color::cms::Policy, chosen: bool, d: &mut Document) -> Vec<String> {
+    if policy != vectorcraft_color::cms::Policy::PreserveEmbedded {
         return Vec::new();
     }
+    if format != "tiff" {
+        let kept = chosen && d.images.values().any(|blob| blob.cmyk_icc_profile().is_some());
+        return if kept { vec![KEPT_NOT_SHOWN.to_owned()] } else { Vec::new() };
+    }
     let working = vectorcraft_color::cms::working();
+    let shown = if d.color_profiles.cmyk.is_some() { "the document's" } else { "the working" };
     let mut notes = Vec::new();
     let mut keys = std::collections::HashSet::new();
     for (key, blob) in &d.images {
@@ -1814,7 +1844,7 @@ fn show_embedded_cmyk_profiles(format: &str, policy: vectorcraft_color::cms::Pol
             Ok(_) => {
                 keys.insert(key.clone());
             }
-            Err(e) => notes.push(format!("the CMYK profile the image embeds can't be used ({e}), so its inks show through the working CMYK profile")),
+            Err(e) => notes.push(format!("the CMYK profile the image embeds can't be used ({e}), so its inks show through {shown} CMYK profile")),
         }
     }
     if !keys.is_empty() {
@@ -1845,6 +1875,7 @@ fn linked_pages(name: &str, bytes: &[u8], path: Option<&str>, opts: &LoadOptions
         svg_physical_size: false,
         native_editable_eps: false,
         icc_left_out: false,
+        image_profile: None,
         svg_placeholders: vec![],
     })
 }

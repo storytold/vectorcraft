@@ -1491,6 +1491,24 @@ fn damaged_clipping_paths_are_read_without_a_panic() {
     assert_eq!(path.subpaths.iter().map(|s| s.anchors.len()).collect::<Vec<_>>(), [2]);
 }
 
+/// For the question File › Open asks, an RGB file's image is missing a profile only when the file has
+/// none that can be used: the profile of a tagged file isn't taken for a missing one, and there is
+/// nothing to ask about grays.
+#[test]
+fn an_rgb_psd_is_missing_a_profile_only_when_the_file_has_none() {
+    use super::imagepolicy::ImageProfile;
+    use vectorcraft_doc::ColorMode;
+    let profile = vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::WIDE_GAMUT_RGB).unwrap();
+    let rgb = |resources: &[u8]| psd(1, 3, (2, 1), 8, 3, &[], resources, &[], &raw(&[&[10; 2], &[20; 2], &[30; 2]]));
+    let gray = psd(1, 1, (2, 1), 8, 1, &[], &[], &[], &raw(&[&[90; 2]]));
+    let says = |file: &[u8]| super::load::load_with("a.psd", file, &super::pdfimport::LoadOptions::default()).unwrap().image_profile;
+    let missing = |file: &[u8]| matches!(says(file), Some(ImageProfile::Missing(ColorMode::Rgb)));
+    assert!(missing(&rgb(&[])), "no profile");
+    assert!(missing(&rgb(&resource(1039, b"", &[7; 200]))), "a damaged one");
+    assert!(!missing(&rgb(&resource(1039, b"", &profile))), "a profile");
+    assert!(matches!(says(&gray), Some(ImageProfile::Unasked)), "grays");
+}
+
 #[test]
 fn damaged_and_unsupported_files_are_refused_without_a_panic() {
     let good = psd(2, 4, (3, 2), 8, 3, &[], &[], &layer_count(-1, true), &raw(&[&[1; 6], &[2; 6], &[3; 6], &[4; 6]]));

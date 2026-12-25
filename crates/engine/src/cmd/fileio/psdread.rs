@@ -180,6 +180,16 @@ pub(super) fn is_gray(bytes: &[u8]) -> bool {
     })
 }
 
+/// Whether a Photoshop document stores its merged image as 8- or 16-bit RGB samples or in a palette
+/// of RGB colors, with no ICC profile (image resource 1039) of RGB colors for them.
+pub(super) fn untagged_rgb(bytes: &[u8]) -> bool {
+    header(&mut Reader::new(bytes)).is_ok_and(|h| {
+        let rgb = matches!(h.mode, Mode::Rgb | Mode::Indexed) && h.depth != 32;
+        let tagged = || resources(h.resources, false).any(|(id, _, icc)| id == 1039 && vectorcraft_doc::cmyk::valid_icc(icc, *b"RGB "));
+        rgb && !tagged()
+    })
+}
+
 /// The resolution a Photoshop document declares (pixels per inch, across and down), from its
 /// ResolutionInfo resource (1005).
 pub fn resolution(bytes: &[u8]) -> Option<(f64, f64)> {
