@@ -9,8 +9,8 @@ use super::super::rasterfx;
 use super::super::variablecmds::settle_typing;
 use super::analysis::{draws_image, reach};
 use super::apply::{
-    apply, apply_with_repeat_placement, group_clip_layers, needs_selected_repeat_placement, place_selected_repeat_sources, plan, plan_placed_sources,
-    see_through_clip_layers,
+    LeftArt, apply, apply_with_repeat_placement, group_clip_layers, needs_selected_repeat_placement, place_selected_repeat_sources, plan,
+    plan_placed_sources, see_through_clip_layers,
 };
 use super::files::unread_warning;
 use super::presets::{FlattenerPreset, saved_preset};
@@ -347,8 +347,8 @@ pub(super) fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
     settle_typing(s)?;
     let targets = target_roots(s, p)?;
     let revision = s.doc()?.revision;
-    let mut unread = 0;
-    let mut out = with_trim_param(s, p, C, |s| flatten_targets(s, targets, o, &mut unread))?;
+    let mut left = LeftArt::default();
+    let mut out = with_trim_param(s, p, C, |s| flatten_targets(s, targets, o, &mut left))?;
     // Planning can encounter a fallback even when there is no edit to apply.
     if s.doc()?.revision == revision
         && let Some(fields) = out.as_object_mut()
@@ -357,7 +357,7 @@ pub(super) fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
         fields.remove("warningDetails");
     }
     // A placed document whose file can't be read stays linked, also when nothing else changes.
-    if let Some(warning) = unread_warning(unread) {
+    if let Some(warning) = unread_warning(left.unread) {
         let mut details = out["warningDetails"].as_array().cloned().unwrap_or_default();
         details.push(json!(warning));
         out["warning"] = json!(details.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("; "));
@@ -366,9 +366,9 @@ pub(super) fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(out)
 }
 
-/// Plan and apply the flattening using the current trimming setting. `unread` takes how many
-/// placed documents an outline option could not look into.
-fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targets, mut o: FlattenOptions, unread: &mut usize) -> Result<Value> {
+/// Plan and apply the flattening using the current trimming setting. `left` takes what the outline
+/// options leave as it is.
+fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targets, mut o: FlattenOptions, left: &mut LeftArt) -> Result<Value> {
     let mut src = s.doc()?.doc.clone();
     let clip_layers = see_through_clip_layers(&src, &clip_layers, &o)?;
     let mut roots = named.clone();
@@ -395,7 +395,7 @@ fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targe
     };
     let mut warnings = if place_sources { vec![] } else { planning_warnings() };
     // For a plan that changes nothing; applying one counts what the opened files leave.
-    *unread = planned.iter().flat_map(|p| &p.work).fold(0, |sum: usize, k| sum.saturating_add(k.unread));
+    left.unread = planned.iter().flat_map(|p| &p.work).fold(0, |sum: usize, k| sum.saturating_add(k.unread));
     let options = serde_json::to_value(&o).unwrap_or_default();
     if planned.as_ref().is_some_and(|p| p.flat.is_empty() && !p.work.iter().any(|k| k.changes)) {
         return Ok(json!({ "ids": named.iter().map(|i| i.0).collect::<Vec<_>>(), "rasterized": 0, "vector": 0, "options": options }));
@@ -405,7 +405,7 @@ fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targe
         // The same groups, with the same ids, as in `src`, which the plan is made of.
         group_clip_layers(d, vec![], &clip_layers);
         let out = if let Some(planned) = planned {
-            apply(d, sel, planned, &o, placed, unread)?
+            apply(d, sel, planned, &o, placed, left)?
         } else {
             // The selected source roots become their placed copies before the plan measures or
             // replaces artwork. Keep all placements in the same bounded expansion operation.
@@ -413,7 +413,7 @@ fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targe
             let roots = place_selected_repeat_sources(d, roots, &o, &mut expansion)?;
             let planned = plan_placed_sources(d, &roots, &o, true)?;
             warnings = planning_warnings();
-            let (ids, vector, rasterized) = apply_with_repeat_placement(d, sel, planned, &o, &mut expansion, unread)?;
+            let (ids, vector, rasterized) = apply_with_repeat_placement(d, sel, planned, &o, &mut expansion, left)?;
             let mut linked = expansion.into_linked();
             if !linked.is_empty() {
                 let mut surviving = HashSet::new();

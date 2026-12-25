@@ -11707,9 +11707,12 @@ still has the contents that were placed, which the page then shows and the comma
 instance in perspective, or with effects on its fills or strokes, stays as it is, type and strokes
 included, when its symbol or its opacity mask holds a placed document. When either option is on and one of these
 two cases leaves art as it is, the result carries a `warning` that counts the placed documents that can still hold type
-or strokes, each one in such a symbol instance included; PDF, EPS and print output write such a symbol instance as it is
-without that warning. Files placed inside one another are looked into eight deep, as the page reads them: type and
-strokes only in a deeper file, which the page shows as its saved preview, change nothing and give no warning. The
+or strokes, each one in such a symbol instance included. PDF 1.3, EPS and print output leave such a symbol instance out
+of the conversion too, and one of their `warnings` names what may stay in it: type, strokes or both. They warn when the
+bounds of the instance, or of the placed document or live object that still holds it, reach a page they write. EPS files,
+and PDF files with `advanced.outlineText`, write all type as outlines, so there the warning is on strokes alone. Files
+placed inside one another are looked into eight deep, as the page reads them: type and strokes only in a deeper file,
+which the page shows as its saved preview, change nothing and give no warning. The
 command fails without changes when the art of the files and of the symbol instances it replaces comes to more than
 1,000,000 objects. The definitions of symbols that stay join the document once each and do not count, and the copies of
 a live Repeat in the art count toward the limit of 4,000,000 objects that the command has for the copies it places. The

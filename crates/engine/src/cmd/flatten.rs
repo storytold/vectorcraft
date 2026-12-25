@@ -80,6 +80,7 @@ pub(crate) fn scratch_constructions() -> usize {
 pub use commands::specs;
 #[cfg(test)]
 pub(crate) use compose::with_source_preparations;
+pub(crate) use files::live_instance_warning;
 pub use options::FlattenOptions;
 pub use presets::{FlattenerPreset, PRESET_EXTS, PRESET_FORMAT};
 pub use report::{FlattenReport, Highlight, Overprints, report};

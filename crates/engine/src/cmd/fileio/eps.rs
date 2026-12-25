@@ -15,7 +15,7 @@ use vectorcraft_render::{RenderOptions, Rendered};
 
 use super::super::flatten::{
     FlattenOptions, GRADIENTS_RASTERIZED, brush_art_shows_transparency, expand_transparent_tile_images, flatten_expanded_noting_in,
-    placed_art_shows_transparency, symbol_art_shows_transparency,
+    live_instance_warning, placed_art_shows_transparency, symbol_art_shows_transparency,
 };
 use super::super::{CommandSpec, EngineError, Result, Session, bad, bool_or, cmd, has_doc, str_param, switch_or};
 use super::{ArtboardPick, Encoded, FormatOption};
@@ -467,6 +467,8 @@ fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Enco
     if flat_notes.undecoded {
         enc.warnings.push(crate::cmd::rasterfx::UNDECODED.into());
     }
+    // The file's type is always written as outlines, so only strokes can stay.
+    enc.warnings.extend(live_instance_warning(false, flat_notes.live_strokes));
     let preview_limit = if saving { SAVE_PREVIEW } else { MAX_PREVIEW };
     let created = vectorcraft_doc::metadata::output_time();
     let mut renderer = vectorcraft_render::Renderer::new();

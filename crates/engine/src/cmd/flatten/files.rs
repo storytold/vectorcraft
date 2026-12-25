@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use vectorcraft_doc::placed_document::MAX_DEPTH;
 use vectorcraft_doc::symbol_overrides::dynamic_art;
 
-use super::apply::stroked;
+use super::apply::{paints_stroke, stroked};
 use super::{Document, EngineError, Node, NodeId, NodeKind, PlacedDocument, Result};
 use crate::cmd::brushsym::{MAX_EXPAND_NODES, expand_drawn_instance, expands_as_drawn};
 use crate::cmd::place::document::{box_nodes, expand_read};
@@ -31,6 +31,16 @@ pub(super) struct Holds {
     /// a file placed in it, can't be read or changed since it was read, and those in the instances
     /// [`Files::instance`] leaves.
     pub(super) unread: usize,
+    /// Strokes of type, those of its inline graphics included.
+    pub(super) text_strokes: bool,
+    /// Type and strokes, as [`Self::text`] and [`Self::strokes`] count them, in the instances
+    /// [`Files::instance`] leaves: the outline options do not reach them.
+    pub(super) live_text: bool,
+    pub(super) live_strokes: bool,
+    /// Such an instance holds type, and strokes of type or strokes in live objects: the two outline
+    /// options together also turn the strokes of type, and those of live objects with type, into
+    /// fills.
+    pub(super) live_strokes_with_text: bool,
 }
 
 /// What the symbols of one document hold, by name. An instance that changes strokes of its symbol
@@ -152,7 +162,15 @@ impl Files {
             // The type and strokes can also be the symbol's own: then the warning still says that
             // art stays.
             let unread = self.files_with_art(d, n, false, &mut HashMap::new()).max(1);
-            return Holds { any_text: h.any_text, any_strokes: h.any_strokes, unread, ..Holds::default() };
+            return Holds {
+                any_text: h.any_text,
+                any_strokes: h.any_strokes,
+                unread,
+                live_text: h.text || h.live_text,
+                live_strokes: h.strokes || h.live_strokes,
+                live_strokes_with_text: h.text && (h.any_strokes || h.text_strokes) || h.live_strokes_with_text,
+                ..Holds::default()
+            };
         }
         h
     }
@@ -224,8 +242,14 @@ impl Files {
     fn shown_art(&mut self, d: &Document, n: &Node, (leaf, clipping): (bool, bool), symbols: &mut Symbols, h: &mut Holds) {
         let clipping = clipping || n.is_clipping_path();
         let inner = match &n.kind {
-            NodeKind::Text(_) => {
+            NodeKind::Text(t) => {
                 (h.text, h.any_text) = (true, true);
+                let frame = t.type_path_appearance().is_some_and(paints_stroke);
+                h.text_strokes |= frame || paints_stroke(&n.appearance) || t.runs.iter().any(|r| r.style.has_stroke());
+                for inline in t.runs.iter().filter_map(|r| r.inline.as_ref()) {
+                    let graphic = self.symbol_in(d, n, &inline.symbol, symbols);
+                    h.text_strokes |= graphic.any_strokes || graphic.text_strokes;
+                }
                 return;
             }
             NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. } => {
@@ -242,6 +266,10 @@ impl Files {
         h.any_text |= inner.any_text;
         h.any_strokes |= inner.any_strokes;
         h.strokes |= leaf && inner.strokes;
+        h.live_text |= inner.live_text;
+        h.live_strokes |= leaf && inner.live_strokes;
+        h.text_strokes |= inner.text_strokes;
+        h.live_strokes_with_text |= inner.live_strokes_with_text;
         h.unread = h.unread.saturating_add(inner.unread);
         let leaf = leaf && matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
         for (i, c) in n.children().into_iter().flatten().enumerate() {
@@ -353,6 +381,21 @@ pub(super) fn unread_warning(count: usize) -> Option<String> {
     }
 }
 
+/// The warning an output gives when the outline options left type (`text`) or strokes as they are
+/// in symbol instances of placed documents ([`Holds::live_text`], [`Holds::live_strokes`]). It says
+/// what may stay: a writer that applies the instance's perspective or effects outlines some of it.
+pub(crate) fn live_instance_warning(text: bool, strokes: bool) -> Option<String> {
+    let what = match (text, strokes) {
+        (false, false) => return None,
+        (true, false) => "type",
+        (false, true) => "strokes",
+        (true, true) => "type and strokes",
+    };
+    Some(format!(
+        "{what} may not be converted to outlines in a placed document's symbol instance that is in perspective or has effects on its fills or strokes: its symbol or opacity mask holds another placed document"
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -363,7 +406,7 @@ mod tests {
     use vectorcraft_doc::{Appearance, Effect, Symbol};
 
     use super::super::FlattenOptions;
-    use super::super::apply::{apply, plan};
+    use super::super::apply::{LeftArt, apply, plan};
     use super::*;
     use crate::tests_links::{Folder, session, write};
 
@@ -469,10 +512,10 @@ mod tests {
         let plan = plan(&d, &[id], &o, true, None).unwrap();
         assert!(plan.work.iter().any(|k| k.changes) && plan.work.iter().all(|k| k.unread == 0), "the file is read for the plan");
         d.images.clear();
-        let mut unread = 0;
-        apply(&mut d, &mut Default::default(), plan, &o, &mut HashSet::new(), &mut unread).unwrap();
+        let mut left = LeftArt::default();
+        apply(&mut d, &mut Default::default(), plan, &o, &mut HashSet::new(), &mut left).unwrap();
         assert!(matches!(d.node(id).unwrap().kind, NodeKind::PlacedDocument(_)));
-        assert_eq!(unread, 1);
+        assert_eq!((left.unread, left.live.len()), (1, 0));
     }
 
     /// A placed document without a height draws nothing: nothing in its file is outlined, and it
@@ -565,5 +608,13 @@ mod tests {
         assert_eq!(unread_warning(0), None);
         assert!(unread_warning(1).unwrap().starts_with("1 placed document can"));
         assert!(unread_warning(3).unwrap().starts_with("3 placed documents can"));
+    }
+
+    #[test]
+    fn the_live_instance_warning_names_what_stays() {
+        assert_eq!(live_instance_warning(false, false), None);
+        for (text, strokes, what) in [(true, false, "type"), (false, true, "strokes"), (true, true, "type and strokes")] {
+            assert!(live_instance_warning(text, strokes).unwrap().starts_with(&format!("{what} may not be converted to outlines")), "{what}");
+        }
     }
 }
