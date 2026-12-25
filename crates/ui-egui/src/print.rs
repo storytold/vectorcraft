@@ -921,9 +921,7 @@ pub(crate) fn run_with_preview(app: &mut VectorcraftApp, p: &Value, preview: Opt
     // The driver options go to the queue as the printer offers them.
     let mut chosen = match &job {
         SpoolJob::Prepared(task) => task.printer_options().iter().map(|(key, choice)| (key.clone(), json!(choice))).collect(),
-        SpoolJob::Composed(_) => {
-            v.as_object_mut().and_then(|o| o.remove("printerOptions")).and_then(|o| o.as_object().cloned()).unwrap_or_default()
-        }
+        SpoolJob::Composed(_) => v.as_object_mut().and_then(|o| o.remove("printerOptions")).and_then(|o| o.as_object().cloned()).unwrap_or_default(),
     };
     chosen.retain(|_, value| value.as_str() != Some(""));
     let shared_options = service.shared_printer_options();

@@ -1063,7 +1063,8 @@ fn a_page_of_the_arts_bounds_measures_no_template_sublayers() {
     for look in LOOKS {
         let page = |sublayer| {
             let doc = dressed_layer(look, sublayer).0;
-            super::encode::art_page("document.export", "ai", &doc, &json!({"useArtboards": false}), false, |_| false).unwrap().unwrap().0.artboards[0].rect
+            super::encode::art_page("document.export", "ai", &doc, &json!({"useArtboards": false}), false, |_| false).unwrap().unwrap().0.artboards[0]
+                .rect
         };
         assert_eq!(page(Sublayer::Template), page(Sublayer::EmptyTemplate), "{look}: a template sublayer is left out");
         assert_ne!(page(Sublayer::Template), page(Sublayer::Art), "{look}: an ordinary sublayer counts");

@@ -541,10 +541,7 @@ fn startup_presets_list_names_presets_add_document_takes() {
 #[test]
 fn members_not_built_yet_say_so() {
     let mut s = doc();
-    for (owner, member) in [
-        ("app", "loadColorSettings"),
-        ("app", "showPresets"),
-    ] {
+    for (owner, member) in [("app", "loadColorSettings"), ("app", "showPresets")] {
         let e = failure(&mut s, &format!("{owner}.{member}('x');"));
         assert!(e.contains(&format!("{member} is not available yet")), "{member}: {e}");
     }
