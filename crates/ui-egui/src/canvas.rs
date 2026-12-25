@@ -133,13 +133,9 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     app.ui.trace_pick_stale = (ended || app.ui.trace_pick_stale) && ui.input(|i| i.pointer.primary_pressed());
     end_released_trace_hold(app, ui.ctx());
     app.clear_stale_home();
-    // Release the closed document's marks before drawing Home or the empty window.
+    // Before drawing Home or the empty window.
     if app.session.active().is_none() {
-        app.canvas.selection_marks = None;
-        app.canvas.pane_memos.clear();
-        app.canvas.window_memos.clear();
-        marks::release_text_marks(app);
-        crate::panels::retain_task_bar_paint_popover(app, ui, false, false);
+        release_document_marks(app, ui);
     }
     let full = ui.available_rect_before_wrap();
     if crate::menus::home_showing(app) {
@@ -164,6 +160,15 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         return;
     };
     show_document(app, ui, win, BodyKind::Live);
+}
+
+/// Releases the marks of the closed document, for a pass with no document open.
+pub(crate) fn release_document_marks(app: &mut VectorcraftApp, ui: &Ui) {
+    app.canvas.selection_marks = None;
+    app.canvas.pane_memos.clear();
+    app.canvas.window_memos.clear();
+    marks::release_text_marks(app);
+    crate::panels::retain_task_bar_paint_popover(app, ui, false, false);
 }
 
 /// End the Image Trace panel's eye-button hold once the primary button is up, also when the panel
