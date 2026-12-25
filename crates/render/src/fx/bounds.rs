@@ -1841,17 +1841,19 @@ mod tests {
     }
 
     /// An instance is measured by its symbol's art without its overrides, so a 20 pt stroke that an
-    /// override paints on the art adds 10 points to the 200 that the Intertwine group's effect moves
-    /// it. The same boxes keep the reaches with and without the override apart.
+    /// override paints on the square beside the Intertwine group adds 10 points to the 200 that the
+    /// Intertwine group's effect moves it. (An override can't name a member of the Intertwine group.)
+    /// The same boxes keep the reaches with and without the override apart.
     #[test]
     fn an_overridden_stroke_adds_to_the_reach_of_an_intertwine_group_in_symbol_art() {
         use vectorcraft_color::{Color, Paint};
         let unpainted = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 20.0);
         let square = Arc::new(Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), unpainted));
-        let mut woven = Node::new(NodeId(2), NodeKind::Intertwine { children: vec![square.clone(), square] });
+        let mut woven = Node::new(NodeId(2), NodeKind::Intertwine { children: vec![square.clone(), square.clone()] });
         woven.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 200}), visible: true });
+        let art = Node::group(NodeId(4), vec![square, Arc::new(woven)]);
         let mut doc = Document::new(200.0, 200.0);
-        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: "Woven".into(), art: Arc::new(woven) });
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: "Woven".into(), art: Arc::new(art) });
         let plain = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Woven".into(), xf: Affine::IDENTITY });
         let mut stroked = plain.clone();
         stroked.extras_mut().symbol_overrides =

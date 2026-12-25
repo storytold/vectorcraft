@@ -31,7 +31,7 @@ fn usable(r: Option<Rect>) -> Option<Rect> {
 }
 
 /// Whether `art` holds a symbol instance, the art of its opacity masks included.
-fn holds_instances(art: &Node) -> bool {
+pub(crate) fn holds_instances(art: &Node) -> bool {
     matches!(art.kind, NodeKind::SymbolInstance { .. })
         || art.extras().mask.as_deref().is_some_and(|m| holds_instances(&m.art))
         || art.children().into_iter().flatten().any(|c| holds_instances(c))
