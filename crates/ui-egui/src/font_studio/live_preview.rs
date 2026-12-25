@@ -548,6 +548,8 @@ mod tests {
         if let Some(studio) = panel.app().ui.font_studio.as_mut() {
             studio.open = false;
         }
+        // The letters were asked for while the window was open.
+        crate::background::wait_lookups(&mut panel.app());
         for _ in 0..3 {
             panel.advance(1.);
             panel.frame();

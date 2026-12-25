@@ -67,7 +67,7 @@ pub(super) fn show(ui: &mut egui::Ui, name: &str, sample: Option<&live_preview::
 
 /// The pixels of a picture `size` points across and its pixels per point: those of the screen, or the most that keep each side
 /// within the largest texture side.
-fn raster(ctx: &egui::Context, size: egui::Vec2) -> ([u32; 2], f32) {
+pub(super) fn raster(ctx: &egui::Context, size: egui::Vec2) -> ([u32; 2], f32) {
     let density = crate::canvas::frame_ppp(size, ctx.pixels_per_point(), texture_side(ctx) as usize);
     let pixels = |points: f32| (points * density).round().max(0.) as u32;
     ([pixels(size.x), pixels(size.y)], density)
@@ -140,13 +140,18 @@ fn sample_picture(
 }
 
 /// `art` in `ink` on a transparent picture of `size` pixels with `density` pixels per point.
-fn draw(art: &SampleArt, [width, height]: [u32; 2], density: f32, ink: egui::Color32) -> Result<egui::ColorImage, String> {
-    let density = f64::from(density);
+fn draw(art: &SampleArt, size: [u32; 2], density: f32, ink: egui::Color32) -> Result<egui::ColorImage, String> {
+    let [width, height] = size.map(|side| f64::from(side) / f64::from(density));
     let [r, g, b, _] = ink.to_normalized_gamma_f32();
-    let doc = art.fit(f64::from(width) / density, f64::from(height) / density, f64::from(LARGEST_SAMPLE), Color::from_display_rgb([r, g, b]))?;
+    let doc = art.fit(width, height, f64::from(LARGEST_SAMPLE), Color::from_display_rgb([r, g, b]))?;
+    Ok(render(&doc, size, density))
+}
+
+/// `doc` on a transparent picture of `size` pixels with `density` pixels per point.
+pub(super) fn render(doc: &vectorcraft_doc::Document, [width, height]: [u32; 2], density: f32) -> egui::ColorImage {
     let options = vectorcraft_render::RenderOptions { background: None, artboards: false, ..Default::default() };
-    let image = vectorcraft_render::Renderer::new().render_words(&doc, width, height, Affine::scale(density), &options);
-    Ok(crate::canvas::color_image_owned(image))
+    let image = vectorcraft_render::Renderer::new().render_words(doc, width, height, Affine::scale(f64::from(density)), &options);
+    crate::canvas::color_image_owned(image)
 }
 
 #[cfg(test)]

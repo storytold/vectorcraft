@@ -4,7 +4,6 @@ use craft::behavior::IconId;
 use craft::theme::variant::{Emphasis, Variant};
 use craft::ui::buttons::{IconButton, SplitButton};
 use craft::ui::contract::{FieldLayout, Gap, PopupKind, Trigger};
-use craft::ui::display::Text;
 use craft::ui::layout::RowAlign;
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::primitives::IconSpec;
@@ -52,13 +51,16 @@ pub(crate) struct View {
     pub(crate) tab: Tab,
     /// Whether the last frame showed a choice for a font being imported.
     choosing: bool,
+    /// Whether the import choices still have to scroll into view.
+    reveal_choices: bool,
 }
 
 impl View {
     /// Shows the tab with the import choices when one starts to wait for an answer.
     pub(super) fn follow_import(&mut self, choosing: bool) {
-        if choosing && !std::mem::replace(&mut self.choosing, choosing) {
+        if choosing && !self.choosing {
             self.tab = Tab::Glyphs;
+            self.reveal_choices = true;
         }
         self.choosing = choosing;
     }
@@ -145,7 +147,7 @@ pub(super) struct Contents<'a> {
 }
 
 /// Whether this pass draws, and does not only measure.
-fn painted(ui: &egui::Ui) -> bool {
+pub(super) fn painted(ui: &egui::Ui) -> bool {
     !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx())
 }
 
@@ -241,7 +243,8 @@ impl Contents<'_> {
 
     /// Create Font without a drawing: how to start, and the import of a font's outlines.
     fn no_drawing(&mut self, ui: &mut egui::Ui) {
-        Text::new(self.tr("Open a drawing with one artboard for each glyph, or import the outlines of a font.")).show(ui);
+        self.import_choices(ui);
+        self.first_letter(ui);
         self.import(ui);
         self.panel_error(ui, true);
         self.messages(ui, true);
@@ -338,17 +341,24 @@ impl Contents<'_> {
         })
     }
 
-    /// The Glyphs tab: the family, and the characters its artboards draw. → whether a setting changed.
+    /// The Glyphs tab: the letters of the font, its family, and the characters its artboards draw. → whether a setting
+    /// changed.
     fn glyphs(&mut self, ui: &mut egui::Ui, st: &vectorcraft_engine::DocState) -> bool {
         let lang = self.lang;
         let tr = |text: &'static str| crate::i18n::tr(lang, text);
-        ui.label(tr("Use closed paths on one artboard per glyph. The artboard width sets the default advance."));
-        ui.label(tr("Name each artboard A, B, U+0043, etc. or enter the characters in order."));
+        self.import_choices(ui);
+        self.letters(ui, st);
         let mut changed = false;
         let s = &mut *self.s;
-        FieldGroup::new(tr("Glyphs")).show(ui, |ui, _| {
-            changed |= text_row(ui, tr("Family"), &mut s.family);
-            changed |= text_row(ui, tr("Characters"), &mut s.sequence);
+        // A font needs a name, so the section with the field is open until it has one.
+        let unnamed = s.family.trim().is_empty();
+        section_header(ui, tr("Family and characters")).default_open(unnamed).show(ui, |ui| {
+            ui.label(tr("Use closed paths on one artboard per glyph. The artboard width sets the default advance."));
+            ui.label(tr("Name each artboard A, B, U+0043, etc. or enter the characters in order."));
+            FieldGroup::new(tr("Glyphs")).show(ui, |ui, _| {
+                changed |= text_row(ui, tr("Family"), &mut s.family);
+                changed |= text_row(ui, tr("Characters"), &mut s.sequence);
+            });
         });
         self.assign_artboards(ui, st);
         if changed {
@@ -377,14 +387,38 @@ impl Contents<'_> {
         changed
     }
 
-    /// The import of a font's outlines, with the face or character choice a picked font waits for.
+    /// Whether a picked font waits for a face or for characters to import.
+    pub(super) fn choosing(&self) -> bool {
+        self.state.font_import_collection.is_some() || self.state.font_import_coverage.is_some()
+    }
+
+    /// The face or character choice a picked font waits for. A new one scrolls into view.
+    fn import_choices(&mut self, ui: &mut egui::Ui) {
+        if !self.choosing() {
+            return;
+        }
+        let lang = self.lang;
+        let shown = ui.scope(|ui| {
+            if let Some(pending) = self.state.font_import_collection.as_mut() {
+                self.asked.collection = choose_collection_face(ui, pending, lang);
+            }
+            if let Some(pending) = self.state.font_import_coverage.as_mut() {
+                self.asked.coverage = choose_font_characters(ui, pending, lang);
+            }
+        });
+        if painted(ui) && std::mem::take(&mut self.state.font_studio_view.reveal_choices) {
+            self.scroll_to_message(ui, shown.response.rect);
+        }
+    }
+
+    /// The import of a font's outlines by their characters.
     fn import(&mut self, ui: &mut egui::Ui) {
         let lang = self.lang;
         let tr = |text: &'static str| crate::i18n::tr(lang, text);
-        section_header(ui, tr("Import font outlines")).default_open(self.st.is_none()).show(ui, |ui| {
+        section(ui, tr("Import font outlines"), |ui| {
             let label = tr("Characters to import");
             ui.label(label);
-            let choosing = self.state.font_import_collection.is_some() || self.state.font_import_coverage.is_some();
+            let choosing = self.choosing();
             TextField::new(label, Bind::bound(&mut self.s.import_characters)).enabled(!choosing).show(ui);
             if Button::new(tr("Choose TTF, OTF, WOFF, WOFF2, TTC, or OTC")).enabled(!choosing).show(ui).clicked() {
                 self.asked.action = Some("import");
@@ -393,12 +427,6 @@ impl Contents<'_> {
                 self.asked.action = Some("browse");
             }
         });
-        if let Some(pending) = self.state.font_import_collection.as_mut() {
-            self.asked.collection = choose_collection_face(ui, pending, lang);
-        }
-        if let Some(pending) = self.state.font_import_coverage.as_mut() {
-            self.asked.coverage = choose_font_characters(ui, pending, lang);
-        }
     }
 
     /// Shows the controls for assigning glyph artboards.
@@ -1481,18 +1509,33 @@ mod tests {
         assert!(visible(&panel, "Spacing proof ready."), "the new proof is inside the settings' view");
     }
 
-    /// Without a drawing, the window shows the font import and what to do, and no tab, sample or export.
+    /// The choice a picked font waits for shows above the letters, and scrolls into view from the import below them.
     #[test]
-    fn without_a_drawing_the_window_offers_the_import() {
-        crate::i18n::set_current(crate::i18n::Lang::EN);
-        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        app.ui.font_studio = Some(Studio { open: true, ..Default::default() });
-        let mut panel = Panel::showing(app, show);
-        panel.room(egui::vec2(800., 1000.)).frame();
-        assert!(panel.shows("Open a drawing with one artboard for each glyph, or import the outlines of a font."));
-        assert!(panel.shows("Choose TTF, OTF, WOFF, WOFF2, TTC, or OTC"), "the import is open");
-        assert!(!panel.shows_role("Glyphs", Role::TAB));
-        assert!(!panel.shows("Sample") && !panel.shows("Export TTF"));
+    fn an_import_choice_scrolls_into_view_above_the_letters() -> Result<(), String> {
+        let font = super::super::tests::coverage_fixture("AB")?;
+        let mut panel = studio_with_a_clean_glyph();
+        let picker = crate::tests::picks::scripted_browser(&mut panel.app());
+        panel.exact_window(egui::vec2(800., 700.)).frame();
+        let settle = |panel: &mut Panel| {
+            for _ in 0..5 {
+                panel.advance(1.);
+                panel.frame();
+            }
+        };
+        for control in ["Import font outlines", "Browse font characters"] {
+            panel.focus(control);
+            settle(&mut panel);
+            panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+            settle(&mut panel);
+        }
+        assert!(!in_sight(&panel, "Import Letters…"), "the import is below the letters");
+        picker.answer_contents(&[("Browse.ttf", &font)]);
+        file_asks::poll(&mut panel.app());
+        settle(&mut panel);
+        assert!(in_sight(&panel, "Browse.ttf"));
+        assert!(panel.rect("Import selected characters").bottom() <= panel.rect("Letters").top());
+        assert!(!panel.enabled("Import Letters…"), "a second font waits for the answer");
+        Ok(())
     }
 
     /// Selecting art shows the Contextual Task Bar below Create Font in the window order, though the bar opens later.
