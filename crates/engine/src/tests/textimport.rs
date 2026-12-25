@@ -1243,6 +1243,20 @@ struct Word97 {
     note_refs: [Vec<(u32, u16)>; 2],
     /// The character positions of the PlcffndTxt and of the PlcfendTxt.
     note_cps: [Vec<u32>; 2],
+    /// The Plcfhdd's character positions.
+    header_cps: Vec<u32>,
+    /// The sections' properties, one section or more when the document has headers; None: the
+    /// default ones (`fcSepx` 0xFFFFFFFF).
+    sections: Vec<Option<Vec<u8>>>,
+    /// A place of every section's properties to write instead of theirs.
+    fc_sepx: Option<u32>,
+    /// Even pages have their own headers and footers.
+    facing: bool,
+    /// The PlcfHdrtxbxTxt's character positions, `fReusable` and `lid` of its FTXBXSs, and the
+    /// header document's PlcfSpa.
+    header_box_cps: Vec<u32>,
+    header_boxes: Vec<(u16, u32)>,
+    header_anchors: Vec<(u32, u32)>,
     /// Characters `ccpText` gives beyond the pieces.
     ccp_extra: u32,
     /// A Clx to write instead of the pieces'.
@@ -1294,6 +1308,66 @@ impl Word97 {
                 [(index, list), (index + 1, cps.iter().flat_map(|cp| cp.to_le_bytes()).collect())]
             })
             .collect()
+    }
+
+    /// The lists of the text boxes and of their anchors, the main text's and the headers' and
+    /// footers', for the ones the document has, by the FIB pairs that locate them.
+    fn box_lists(&self, ccp_text: u32) -> Vec<(usize, Vec<u8>)> {
+        let boxes = [(56, &self.box_cps, &self.boxes), (58, &self.header_box_cps, &self.header_boxes)];
+        let boxes = boxes.into_iter().filter(|(_, cps, _)| !cps.is_empty()).map(|(index, cps, boxes)| {
+            let mut part: Vec<u8> = cps.iter().flat_map(|cp| cp.to_le_bytes()).collect();
+            for (reusable, shape) in boxes {
+                part.extend([&[0; 8][..], &reusable.to_le_bytes(), &[0; 4], &shape.to_le_bytes(), &[0; 4]].concat());
+            }
+            (index, part)
+        });
+        let none = vec![];
+        let anchors = [(40, &self.anchors, ccp_text, &self.anchors_tail), (41, &self.header_anchors, self.stories[1], &none)];
+        let anchors = anchors.into_iter().filter(|(_, anchors, _, tail)| !anchors.is_empty() || !tail.is_empty());
+        let anchors = anchors.map(|(index, anchors, end, tail)| {
+            let last = (!anchors.is_empty()).then_some(end);
+            let mut part: Vec<u8> = anchors.iter().map(|a| a.0).chain(last).flat_map(u32::to_le_bytes).collect();
+            for (_, shape) in anchors {
+                part.extend([&shape.to_le_bytes()[..], &[0; 22]].concat());
+            }
+            part.extend(tail);
+            (index, part)
+        });
+        boxes.chain(anchors).collect()
+    }
+
+    /// The Plcfhdd, the PlcfSed and the Dop, for the ones the document has, by the FIB pairs that
+    /// locate them; the sections' properties are written to `wd`.
+    fn header_lists(&self, ccp_text: u32, wd: &mut Vec<u8>) -> Vec<(usize, Vec<u8>)> {
+        let mut lists = vec![];
+        if !self.header_cps.is_empty() {
+            lists.push((11, self.header_cps.iter().flat_map(|cp| cp.to_le_bytes()).collect()));
+        }
+        if !self.sections.is_empty() {
+            let starts = (0..self.sections.len() as u32).chain([ccp_text]);
+            let mut sections: Vec<u8> = starts.flat_map(u32::to_le_bytes).collect();
+            let mut last: Option<(&Vec<u8>, u32)> = None;
+            for properties in &self.sections {
+                let at = match (properties, last) {
+                    (None, _) => u32::MAX,
+                    // The same properties as the last ones are stored once.
+                    (Some(properties), Some((p, at))) if p == properties => at,
+                    (Some(properties), _) => {
+                        let at = wd.len() as u32;
+                        wd.extend((properties.len() as u16).to_le_bytes());
+                        wd.extend(properties);
+                        last = Some((properties, at));
+                        at
+                    }
+                };
+                sections.extend([&[0; 2][..], &self.fc_sepx.unwrap_or(at).to_le_bytes(), &[0; 6]].concat());
+            }
+            lists.push((6, sections));
+        }
+        if self.facing {
+            lists.push((31, vec![1, 0, 0, 0]));
+        }
+        lists
     }
 
     fn build(&self) -> Vec<u8> {
@@ -1406,26 +1480,8 @@ impl Word97 {
             table.extend(part);
         }
         let ccp_text = self.ccp_text.unwrap_or(chars.len() as u32) + self.ccp_extra;
-        let dwords = |v: &mut dyn Iterator<Item = u32>| v.flat_map(u32::to_le_bytes).collect::<Vec<u8>>();
-        if !self.box_cps.is_empty() {
-            let mut part = dwords(&mut self.box_cps.iter().copied());
-            for (reusable, shape) in &self.boxes {
-                part.extend([&[0; 8][..], &reusable.to_le_bytes(), &[0; 4], &shape.to_le_bytes(), &[0; 4]].concat());
-            }
-            pairs[56] = (table.len() as u32, part.len() as u32);
-            table.extend(part);
-        }
-        if !self.anchors.is_empty() || !self.anchors_tail.is_empty() {
-            let last = (!self.anchors.is_empty()).then_some(ccp_text);
-            let mut part = dwords(&mut self.anchors.iter().map(|a| a.0).chain(last));
-            for (_, shape) in &self.anchors {
-                part.extend([&shape.to_le_bytes()[..], &[0; 22]].concat());
-            }
-            part.extend(&self.anchors_tail);
-            pairs[40] = (table.len() as u32, part.len() as u32);
-            table.extend(part);
-        }
-        for (index, part) in self.note_lists(ccp_text) {
+        let lists = [self.box_lists(ccp_text), self.header_lists(ccp_text, &mut wd), self.note_lists(ccp_text)];
+        for (index, part) in lists.into_iter().flatten() {
             pairs[index] = (table.len() as u32, part.len() as u32);
             table.extend(part);
         }
@@ -1993,7 +2049,7 @@ fn a_doc_whose_text_boxes_are_damaged_places_its_main_text() {
             },
             boxes,
         ),
-        ("text boxes of headers alone", Word97 { stories: [0, 0, 0, 0, 0, 6], ..doc() }, "headers and footers"),
+        ("text boxes of headers alone", Word97 { stories: [0, 0, 0, 0, 0, 6], ..doc() }, "text boxes in headers and footers"),
     ] {
         assert_eq!(place(&doc), ("Main".into(), json!([format!("the Word document's {left_out} were left out")])), "{case}");
     }
@@ -2326,6 +2382,295 @@ fn doc_notes_count_toward_the_limits_of_the_main_text() {
     let e = place_doc(&mut s, &paragraphs(40_001)).unwrap_err();
     assert!(e.contains("at most 100000 paragraphs"), "{e}");
     assert_eq!(place_doc(&mut s, &paragraphs(40_000)).map(|r| r.0), Ok("x1\ny".into()));
+}
+
+/// The section property that gives a first page its own header and footer (`sprmSFTitlePage`).
+fn title_page() -> Option<Vec<u8>> {
+    Some(prls(&[(0x300A, &[1])]))
+}
+
+/// A document of the main text `main` whose sections, with the default properties, have the headers
+/// and footers `sections`: each section's in the order the file stores them, the headers of even and
+/// of odd pages, the footers of even and of odd pages, and the header and the footer of the first
+/// page. The text of the footnotes' separator comes before them, in characters 0 to 4 of the header
+/// document.
+fn with_headers(main: &str, sections: &[[&str; 6]]) -> Word97 {
+    let len = |s: &str| s.encode_utf16().count() as u32;
+    let (mut text, mut cps) = (String::new(), vec![]);
+    for story in ["sep\r", "", "", "", "", ""].iter().chain(sections.iter().flatten()) {
+        cps.push(len(&text));
+        text.push_str(story);
+        // The mark that guards a story with text.
+        text.push_str(if story.is_empty() { "" } else { "\r" });
+    }
+    let end = len(&text);
+    // The last position is ignored.
+    cps.extend([end, 0]);
+    Word97 {
+        pieces: vec![(format!("{main}{text}\r").leak(), false)],
+        ccp_text: Some(len(main)),
+        stories: [0, end + 1, 0, 0, 0, 0],
+        header_cps: cps,
+        sections: vec![None; sections.len()],
+        ..Word97::default()
+    }
+}
+
+const HEADERS_PLACED: &str = "the Word document's headers and footers were placed after its text, each one once";
+const HEADERS_UNUSED: &str = "the Word document's headers and footers for first or even pages that no section uses were left out";
+
+#[test]
+fn doc_headers_and_footers_place_once_after_the_text_with_their_formatting() {
+    // The second section has an odd page header of its own and takes its other headers and footers
+    // from the first.
+    let sections = [["e1\r", "o1\r", "E1\r", "O1\r", "f1\r", "F1\r"], ["", "o2\r", "", "", "", ""]];
+    // The header document starts at 5: "e1" is 10 to 13 and "o1" 14 to 17.
+    let doc = Word97 {
+        sections: vec![title_page(), None],
+        facing: true,
+        chpx: vec![(14, 16, prls(&[(0x0835, &[1])]))],
+        papx: vec![(13, 0, vec![]), (16, 0, prls(&[(0x2403, &[1])]))],
+        ..with_headers("Main\r", &sections)
+    };
+    let mut s = session();
+    let r = s.execute("file.place", &json!({"name": "a.doc", "dataBase64": vectorcraft_format::base64_encode(&doc.build())})).unwrap();
+    let n = s.doc().unwrap().doc.node(NodeId(r["ids"][0].as_u64().unwrap())).unwrap().clone();
+    let NodeKind::Text(t) = &n.kind else { panic!("not type") };
+    let runs: Vec<_> = t.runs.iter().map(|r| (r.text.as_str(), r.style.font_style.as_str())).collect();
+    assert_eq!(runs, [("Main\nf1\n", "Regular"), ("o1", "Bold"), ("\ne1\nF1\nO1\nE1\no2", "Regular")]);
+    let justify: Vec<_> = t.paragraph_styles().iter().map(|p| p.justify).collect();
+    let (left, center) = (vectorcraft_doc::Justify::Left, vectorcraft_doc::Justify::Center);
+    assert_eq!(justify, [left, left, center, left, left, left, left, left]);
+    assert_eq!(r["warnings"], json!([HEADERS_PLACED]));
+}
+
+#[test]
+fn doc_headers_of_first_and_even_pages_place_only_when_a_section_uses_them() {
+    let mut s = session();
+    let one = [["e1\r", "o1\r", "", "O1\r", "f1\r", ""], [""; 6]];
+    let two = [["", "o1\r", "", "", "f1\r", ""], ["", "", "", "", "f2\r", ""]];
+    let off = || Some(prls(&[(0x300A, &[1]), (0x300A, &[0])]));
+    let (all, some) = (json!([HEADERS_PLACED]), json!([HEADERS_PLACED, HEADERS_UNUSED]));
+    for (case, stories, sections, facing, text, warnings) in [
+        ("neither", one, [None, None], false, "Main\no1\nO1", &some),
+        ("even pages", one, [None, None], true, "Main\no1\ne1\nO1", &some),
+        ("both", one, [title_page(), None], true, "Main\nf1\no1\ne1\nO1", &all),
+        ("a later section's first page", one, [None, title_page()], true, "Main\nf1\no1\ne1\nO1", &all),
+        ("a first page turned off again", one, [off(), None], true, "Main\no1\ne1\nO1", &some),
+        ("a first page header only the second section uses", two, [None, title_page()], false, "Main\no1\nf2", &some),
+        ("a first page header for each section", two, [title_page(), title_page()], false, "Main\nf1\no1\nf2", &all),
+    ] {
+        let doc = Word97 { sections: sections.to_vec(), facing, ..with_headers("Main\r", &stories) };
+        assert_eq!(place_doc(&mut s, &doc), Ok((text.into(), warnings.clone())), "{case}");
+    }
+    // A blank header that no section uses is not named, and neither are separators.
+    let blank = with_headers("Main\r", &[["", "o1\r", "", "", " \r", ""]]);
+    assert_eq!(place_doc(&mut s, &blank), Ok(("Main\no1".into(), all)));
+    let separators = with_headers("Main\r", &[[""; 6]]);
+    assert_eq!(place_doc(&mut s, &separators), Ok(("Main".into(), json!([]))));
+}
+
+#[test]
+fn a_doc_header_places_its_page_number_and_ends_its_own_fields_and_table_cells() {
+    // A page number with the result 7, one that never ends, a table cell whose row never ends, then
+    // text a tab left over from the cell would come before.
+    let sections = [["", "Page \u{13} PAGE \u{14}7\u{15}\r", "", "x\u{13} PAGE \r", "", ""], ["", "b\u{7}", "", "c\r", "", ""]];
+    let warnings = json!([
+        "the Word document's fields were placed as the text of their results",
+        "the Word document's fields without a result that could be read were left out",
+        "the Word document's tables were placed as paragraphs with their cells separated by tabs",
+        HEADERS_PLACED,
+    ]);
+    assert_eq!(place_doc(&mut session(), &with_headers("Main\r", &sections)), Ok(("Main\nPage 7\nx\nb\nc".into(), warnings)));
+}
+
+#[test]
+fn text_boxes_of_doc_headers_place_after_them_in_the_order_of_their_anchors() {
+    let mut s = session();
+    let shown = "the Word document's text boxes were placed after its text";
+    let hidden = "the Word document's text boxes anchored in hidden or deleted text or in a field's instructions were left out";
+    let pictures = "the Word document's floating pictures and drawn shapes were left out";
+    let doc = || {
+        // In the header document, the odd page header is 5 to 8 with an anchor at 6, the footer 9 to
+        // 14 with anchors at 10 and, in hidden text, 12, and the first page's header 15 to 18 with
+        // one at 16. The header document starts at 6 in the text.
+        let mut doc = with_headers("Ma\u{8}in\r", &[["", "o\u{8}\r", "", "O\u{8}h\u{8}\r", "f\u{8}\r", ""]]);
+        // The main text's text box, then the headers' and footers'; shape 5 has no anchor.
+        doc.pieces.push(("M\r\rB3\rB1\rB2\rB4\rB5\r\r", true));
+        doc.stories[4] = 3;
+        doc.stories[5] = 16;
+        Word97 {
+            box_cps: vec![0, 2, 3],
+            boxes: vec![(0, 9), (1, 0)],
+            anchors: vec![(2, 9)],
+            header_box_cps: vec![0, 3, 6, 9, 12, 15, 16],
+            header_boxes: vec![(0, 3), (0, 1), (0, 2), (0, 4), (0, 5), (1, 0)],
+            header_anchors: vec![(6, 1), (10, 3), (12, 2), (16, 4)],
+            chpx: vec![(18, 19, prls(&[(0x083C, &[1])]))],
+            ..doc
+        }
+    };
+    // The first page's header is not used, and its text box is left out with it.
+    let warnings = json!([shown, hidden, HEADERS_PLACED, HEADERS_UNUSED]);
+    assert_eq!(place_doc(&mut s, &doc()), Ok(("Main\nM\no\nOh\nB1\nB3\nB5".into(), warnings)));
+    // Entries whose positions, 7 and 9, hold no anchor don't count for shapes that have one elsewhere:
+    // B4 is still left out with the first page's header, and B3 is still placed at its anchor.
+    let twice = Word97 { header_anchors: vec![(6, 1), (7, 4), (9, 3), (10, 3), (12, 2), (16, 4)], ..doc() };
+    let warnings = json!([shown, hidden, HEADERS_PLACED, HEADERS_UNUSED]);
+    assert_eq!(place_doc(&mut s, &twice), Ok(("Main\nM\no\nOh\nB1\nB3\nB5".into(), warnings)));
+    // It is placed before the odd pages' header, and so is its text box.
+    let first = Word97 { sections: vec![title_page()], ..doc() };
+    let warnings = json!([shown, hidden, HEADERS_PLACED]);
+    assert_eq!(place_doc(&mut s, &first), Ok(("Main\nM\nf\no\nOh\nB4\nB1\nB3\nB5".into(), warnings)));
+    // Without a list of the headers' anchors, their text boxes place in the order they are listed.
+    let unread = "the Word document's text boxes whose anchors can't be read were placed, hidden or deleted ones included";
+    let warnings = json!([pictures, shown, unread, HEADERS_PLACED, HEADERS_UNUSED]);
+    let no_anchors = Word97 { header_anchors: vec![], ..doc() };
+    assert_eq!(place_doc(&mut s, &no_anchors), Ok(("Main\nM\no\nOh\nB3\nB1\nB2\nB4\nB5".into(), warnings)));
+    // Damaged text boxes leave the headers and footers, and the main text's text box.
+    let damaged = Word97 { header_box_cps: vec![1, 3, 6, 9, 12, 15, 16], ..doc() };
+    let left_out = "the Word document's text boxes in headers and footers were left out";
+    let warnings = json!([pictures, shown, HEADERS_PLACED, HEADERS_UNUSED, left_out]);
+    assert_eq!(place_doc(&mut s, &damaged), Ok(("Main\nM\no\nOh".into(), warnings.clone())));
+    // So does damage in the text of B4, which is anchored in the header that is not used.
+    let mut unused = doc();
+    *unused.pieces.last_mut().unwrap() = ("M\r\rB3\rB1\rB2\rB\u{FFFF}\rB5\r\r", false);
+    assert_eq!(place_doc(&mut s, &unused), Ok(("Main\nM\no\nOh".into(), warnings)));
+    // Damaged headers and footers take their text boxes with them.
+    let no_headers = Word97 { header_cps: vec![], ..doc() };
+    let warnings = json!([shown, "the Word document's headers and footers were left out"]);
+    assert_eq!(place_doc(&mut s, &no_headers), Ok(("Main\nM".into(), warnings)));
+}
+
+#[test]
+fn a_doc_whose_headers_are_damaged_places_its_other_text() {
+    let mut s = session();
+    let headers = |text| with_headers("Main\r", &[["", text, "", "", "", ""]]);
+    let doc = || headers("Top\r");
+    assert_eq!(place_doc(&mut s, &doc()), Ok(("Main\nTop".into(), json!([HEADERS_PLACED]))));
+    // The separator is 0 to 4 of the header document and the header 5 to 9.
+    assert_eq!(doc().header_cps, [0, 5, 5, 5, 5, 5, 5, 5, 10, 10, 10, 10, 10, 0]);
+    let cps = |edit: fn(&mut Vec<u32>)| {
+        let mut cps = doc().header_cps;
+        edit(&mut cps);
+        cps
+    };
+    let mut cut_short = doc().header_cps;
+    cut_short.remove(7);
+    for (case, doc) in [
+        ("no list of stories", Word97 { header_cps: vec![], ..doc() }),
+        ("a list that starts late", Word97 { header_cps: cps(|c| c[0] = 1), ..doc() }),
+        ("a list that falls", Word97 { header_cps: cps(|c| c[6] = 4), ..doc() }),
+        ("a list that ends early", Word97 { header_cps: cps(|c| c[8..13].fill(9)), ..doc() }),
+        ("a list that ends past the headers", Word97 { header_cps: cps(|c| c[12] = 12), ..doc() }),
+        ("a list that is cut short", Word97 { header_cps: cut_short, ..doc() }),
+        (
+            "a list of more sections than the document has",
+            Word97 { sections: vec![None], ..with_headers("Main\r", &[[""; 6], ["", "Top\r", "", "", "", ""]]) },
+        ),
+        ("no list of sections", Word97 { sections: vec![], ..doc() }),
+        ("section properties outside the file", Word97 { fc_sepx: Some(0x00FF_0000), ..doc() }),
+        ("section properties of a negative size", Word97 { sections: vec![Some(vec![0; 0x8000])], ..doc() }),
+        ("headers past the last piece", Word97 { stories: [0, 60, 0, 0, 0, 0], header_cps: cps(|c| c[12] = 59), ..doc() }),
+        ("half of a surrogate pair", headers("T\u{FFFF}p\r")),
+        ("a header that starts inside a surrogate pair", Word97 { header_cps: cps(|c| c[8] = 6), ..headers("\u{1D11E}x\r") }),
+    ] {
+        assert_eq!(place_doc(&mut s, &doc), Ok(("Main".into(), json!(["the Word document's headers and footers were left out"]))), "{case}");
+    }
+}
+
+#[test]
+fn doc_headers_count_toward_the_limits_of_the_main_text() {
+    let mut s = session();
+    // The list of stories of a document whose only one with text is an odd page header of `len`
+    // characters.
+    let cps = |len: u32| [vec![0; 8], vec![len; 5], vec![0]].concat();
+    // The main text's 5 characters and a header whose piece lies outside the stream.
+    let long = |len: u32| {
+        let ends = [0, 5, 5 + len + 1].map(u32::to_le_bytes).concat();
+        let pcd = |fc: u32| [&[0, 0][..], &fc.to_le_bytes(), &[0, 0]].concat();
+        // The builder stores the first piece at 900, compressed.
+        let plc = [ends, pcd((900 * 2) | 0x4000_0000), pcd(0x00FF_0000)].concat();
+        Word97 {
+            pieces: vec![("Main\r", true)],
+            ccp_text: Some(5),
+            stories: [0, len + 1, 0, 0, 0, 0],
+            header_cps: cps(len),
+            sections: vec![None],
+            clx: Some([&[0x02][..], &(plc.len() as u32).to_le_bytes(), &plc].concat()),
+            ..Word97::default()
+        }
+    };
+    let most = 4 << 20;
+    let e = place_doc(&mut s, &long(most - 4)).unwrap_err();
+    assert!(e.contains("too much text to place as type (at most 4 MB)"), "{e}");
+    let left_out = json!(["the Word document's headers and footers were left out"]);
+    let within = place_doc(&mut s, &long(most - 5));
+    assert_eq!(within, Ok(("Main".into(), left_out)), "one character less is within the limit, and this header can't be read");
+    // A header that no section uses counts too, and so does the footnotes' separator: 12 characters
+    // of a header document that places nothing, then a text box of `len` in it, whose piece lies
+    // outside the stream.
+    let boxed = |len: u32| {
+        let doc = with_headers("Main\r", &[["", "", "", "", "First\r", ""]]);
+        let ends = [0, 18, 18 + len + 1].map(u32::to_le_bytes).concat();
+        let pcd = |fc: u32| [&[0, 0][..], &fc.to_le_bytes(), &[0, 0]].concat();
+        // The builder stores the first piece at 900, in 16-bit text.
+        let plc = [ends, pcd(900), pcd(0x00FF_0000)].concat();
+        Word97 {
+            stories: [0, 13, 0, 0, 0, len + 1],
+            header_box_cps: vec![0, len, len + 1],
+            header_boxes: vec![(0, 9), (1, 0)],
+            clx: Some([&[0x02][..], &(plc.len() as u32).to_le_bytes(), &plc].concat()),
+            ..doc
+        }
+    };
+    let e = place_doc(&mut s, &boxed(most - 16)).unwrap_err();
+    assert!(e.contains("too much text to place as type (at most 4 MB)"), "{e}");
+    let left_out = json!([HEADERS_UNUSED, "the Word document's text boxes in headers and footers were left out"]);
+    let within = place_doc(&mut s, &boxed(most - 17));
+    assert_eq!(within, Ok(("Main".into(), left_out)), "one character less is within the limit, and this text box can't be read");
+    // 60,000 paragraphs in the main text and 40,000 or 40,001 in a header, all but the last of each
+    // hidden. The mark that guards the header is not a paragraph of it, and it ends the last one when
+    // that has no mark of its own.
+    let hidden = prls(&[(0x083C, &[1])]);
+    let paragraphs = |in_header: u32, last: &str| {
+        let text = format!("{}x\r{}{last}\r\r", "\r".repeat(59_999), "\r".repeat(in_header as usize - 1));
+        let len = in_header + last.len() as u32;
+        Word97 {
+            pieces: vec![(text.leak(), true)],
+            ccp_text: Some(60_001),
+            stories: [0, len + 1, 0, 0, 0, 0],
+            header_cps: cps(len),
+            sections: vec![None],
+            chpx: vec![(0, 59_999, hidden.clone()), (60_001, 60_000 + in_header, hidden.clone())],
+            ..Word97::default()
+        }
+    };
+    for last in ["y\r", "y"] {
+        let e = place_doc(&mut s, &paragraphs(40_001, last)).unwrap_err();
+        assert!(e.contains("at most 100000 paragraphs"), "{last:?}: {e}");
+        assert_eq!(place_doc(&mut s, &paragraphs(40_000, last)).map(|r| r.0), Ok("x\ny".into()), "{last:?}");
+    }
+    // The headers and footers of up to 100,000 sections are read.
+    let sections = |sections: usize| {
+        let mut stories = vec![[""; 6]; sections];
+        stories[0][1] = "Top\r";
+        with_headers("Main\r", &stories)
+    };
+    let left_out = json!(["the Word document's headers and footers were left out"]);
+    assert_eq!(place_doc(&mut s, &sections(100_001)), Ok(("Main".into(), left_out)));
+    assert_eq!(place_doc(&mut s, &sections(100_000)), Ok(("Main\nTop".into(), json!([HEADERS_PLACED]))));
+    // Sections that share one list of 32,767 bytes of properties, which counts for each of them: 512
+    // of them are within 16 MB. The list is one property the reader doesn't use (sprmTDefTable).
+    let properties = [&[0x08, 0xD6, 0xFC, 0x7F][..], &[0; 32_763]].concat();
+    let shared = |sections: usize| {
+        let mut stories = vec![[""; 6]; sections];
+        stories[0][1] = "Top\r";
+        Word97 { sections: vec![Some(properties.clone()); sections], ..with_headers("Main\r", &stories) }
+    };
+    let e = place_doc(&mut s, &shared(513)).unwrap_err();
+    assert!(e.contains("more than 16 MB of formatting properties"), "{e}");
+    assert_eq!(place_doc(&mut s, &shared(512)), Ok(("Main\nTop".into(), json!([HEADERS_PLACED]))));
 }
 
 #[test]

@@ -148,6 +148,7 @@ proptest! {
         ffn in prop::collection::vec(any::<u8>(), 0..80),
         boxes in prop::option::of(arb_text_boxes()),
         notes in prop::option::of(arb_notes()),
+        headers in prop::option::of(arb_headers()),
         changes in prop_oneof![
             3 => Just(vec![]),
             1 => prop::collection::vec((any::<bool>(), any::<prop::sample::Index>(), any::<u8>()), 1..4),
@@ -160,6 +161,10 @@ proptest! {
         let (mut wd, mut table) = word97((&text, compressed, prm), &prcs, &chpx, istd, &papx, &stsh, &ffn);
         if let Some(boxes) = &boxes {
             boxes.add(&mut wd, &mut table, text.encode_utf16().count());
+        }
+        // Before the notes, which take their characters from what is left of the main text.
+        if let Some(headers) = &headers {
+            headers.add(&mut wd, &mut table);
         }
         if let Some(notes) = &notes {
             let main: Vec<u16> = text.encode_utf16().collect();
@@ -671,6 +676,95 @@ fn arb_notes() -> impl Strategy<Value = Notes> {
         (refs, cps, prop::bool::weighted(0.8)).prop_map(|(refs, cps, whole)| NoteList { refs, cps, whole })
     };
     (any::<[prop::sample::Index; 2]>(), [list(), list()]).prop_map(|(split, kinds)| Notes { split, kinds })
+}
+
+/// Headers and footers, and their text boxes, that take characters of a [`word97`] document's main
+/// text.
+#[derive(Debug)]
+struct Headers {
+    /// How many characters are left to the main text, and then to the headers and footers.
+    split: [prop::sample::Index; 2],
+    /// Each section's properties: whether its first page has its own headers and footers, or None
+    /// for the default ones.
+    sections: Vec<Option<bool>>,
+    /// The CPs the stories start at.
+    cps: Vec<u32>,
+    /// A CP starts each story of every section, and the last one ends where the stories do.
+    whole: bool,
+    /// Even pages have their own.
+    facing: bool,
+    /// The PlcfHdrtxbxTxt's CPs, its last one replaced with the text boxes' end, and the shapes.
+    box_cps: Vec<u32>,
+    shapes: Vec<u32>,
+    /// The PlcfSpa's anchors: a CP and a shape's identifier each.
+    anchors: Vec<(u32, u32)>,
+}
+
+impl Headers {
+    /// Writes them into the streams of a document before its notes are.
+    fn add(&self, wd: &mut Vec<u8>, table: &mut Vec<u8>) {
+        let main = u32::from_le_bytes(wd[76..80].try_into().unwrap()) as usize;
+        let left = self.split[0].index(main + 1);
+        let headers = self.split[1].index(main - left + 1);
+        let boxes = main - left - headers;
+        let dwords = |v: &[u32]| v.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+        // The sections, and their properties: a Sepx with sprmSFTitlePage.
+        let mut sections = dwords(&(0..=self.sections.len() as u32).collect::<Vec<_>>());
+        for title_page in &self.sections {
+            let at = title_page.map_or(u32::MAX, |_| wd.len() as u32);
+            if let Some(on) = title_page {
+                wd.extend([3, 0, 0x0A, 0x30, u8::from(*on)]);
+            }
+            sections.extend([&[0; 2][..], &at.to_le_bytes(), &[0; 6]].concat());
+        }
+        let mut cps = self.cps.clone();
+        if self.whole {
+            cps.resize(6 * (self.sections.len() + 1), 0);
+            cps.iter_mut().for_each(|cp| *cp %= headers as u32 + 1);
+            cps.sort_unstable();
+            cps[0] = 0;
+            cps.extend([headers as u32, 0]);
+        }
+        let mut box_cps = self.box_cps.clone();
+        box_cps.retain(|cp| (*cp as usize) < boxes);
+        box_cps.push(boxes as u32);
+        let mut texts = dwords(&box_cps);
+        for shape in self.shapes.iter().take(box_cps.len() - 1) {
+            texts.extend([&[0; 14][..], &shape.to_le_bytes(), &[0; 4]].concat());
+        }
+        let mut anchors = dwords(&self.anchors.iter().map(|a| a.0).chain([headers as u32]).collect::<Vec<_>>());
+        for (_, shape) in &self.anchors {
+            anchors.extend([&shape.to_le_bytes()[..], &[0; 22]].concat());
+        }
+        let mut put = |at: usize, v: u32| wd[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        // ccpText, ccpFtn, ccpHdd and ccpHdrTxbx.
+        put(76, left as u32);
+        put(80, 0);
+        put(84, headers as u32);
+        put(104, boxes as u32);
+        for (index, part) in [(6, sections), (11, dwords(&cps)), (31, vec![u8::from(self.facing); 4]), (41, anchors), (58, texts)] {
+            put(154 + 8 * index, table.len() as u32);
+            put(158 + 8 * index, part.len() as u32);
+            table.extend(part);
+        }
+    }
+}
+
+/// Headers and footers of up to three sections, with CPs mostly in order.
+fn arb_headers() -> impl Strategy<Value = Headers> {
+    let sections = prop::collection::vec(prop::option::of(any::<bool>()), 1..4);
+    let stories = (prop::collection::vec(0u32..60, 1..26), prop::bool::weighted(0.8), any::<bool>());
+    let box_cps = prop::collection::vec(0u32..30, 1..6).prop_map(|mut cps| {
+        cps.sort_unstable();
+        cps.dedup();
+        // The first text box starts the text boxes' text.
+        cps[0] = 0;
+        cps
+    });
+    let boxes = (box_cps, prop::collection::vec(0u32..4, 6), prop::collection::vec((0u32..30, 0u32..4), 0..4));
+    (any::<[prop::sample::Index; 2]>(), sections, stories, boxes).prop_map(|(split, sections, (cps, whole, facing), (box_cps, shapes, anchors))| {
+        Headers { split, sections, cps, whole, facing, box_cps, shapes, anchors }
+    })
 }
 
 /// A well-formed paragraph, or a table row of two such paragraphs.

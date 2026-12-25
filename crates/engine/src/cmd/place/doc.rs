@@ -33,6 +33,15 @@
 //!   referred to in hidden or deleted text or in a field's instructions is left out with that
 //!   reference. When the notes of one kind can't be read, the rest is placed without them. This
 //!   order and numbering are VectorCraft's own.
+//! - Headers and footers: the text of each header and footer the document's sections use is placed
+//!   once after the notes, each from a new paragraph ([`headers`]): section after section, first the
+//!   headers and then the footers, of the first page, of odd pages (every page, when even pages have
+//!   none of their own) and of even pages. One that a section takes from the section before is not
+//!   placed again, and one for first or even pages that no section uses is left out, with its text
+//!   boxes. A section whose text is hidden or deleted counts like any other. The text of the headers'
+//!   and footers' text boxes follows, by the rules of the main text's text boxes. A page number is a
+//!   field and is placed as its result, as other fields are. When the headers and footers can't be
+//!   read, the rest is placed without them. These rules are VectorCraft's own.
 //! - Character formatting: the font (`sprmCRgFtc0`, named by the font table SttbfFfn), the size,
 //!   bold, italic, underline (every style but none), strikethrough and double strikethrough, all
 //!   caps, small caps, superscript and subscript, raised and lowered text (`sprmCHpsPos`) and the
@@ -58,24 +67,26 @@
 //!   an inline graphic where it is in the text, and so is the picture an embedded object shows.
 //!
 //! Hidden text, deleted revisions, field instructions, floating pictures and shapes (whose anchor
-//! is U+0008), shapes drawn in the text, symbols, comment references and the other stories (headers,
-//! footers, their text boxes, and comments) are left out. The reply's warnings name the kinds of
-//! content that were left out or changed: floating pictures and shapes, symbols, fields, fields left
-//! out (no result, or nested too deep), the other stories, text boxes, notes, tracked changes and
-//! tables, and the inline pictures left out for each reason. Each warning comes once; text boxes or
-//! notes of one kind that were partly placed and partly left out have a warning for each. A stream
-//! larger than [`MAX_STREAM`] bytes (the `Data` stream, which holds the pictures, has their limits
-//! instead), a main text, text boxes and notes that together are longer than [`text::MAX_TEXT`]
-//! characters, more than [`MAX_PIECES`] pieces or
+//! is U+0008), shapes drawn in the text, symbols, comment references and the comments are left out.
+//! The reply's warnings name the kinds of content that were left out or changed: floating pictures
+//! and shapes, symbols, fields, fields left out (no result, or nested too deep), text boxes, notes,
+//! headers and footers, comments, tracked changes and tables, and the inline pictures left out for
+//! each reason. Each warning comes once; content of one kind that was partly placed and partly left
+//! out has a warning for each. The headers and footers of more than 100,000 sections are left out as
+//! ones that can't be read are. A stream larger than [`MAX_STREAM`] bytes (the `Data` stream, which
+//! holds the pictures, has their limits instead), a main text, text boxes, notes, headers and
+//! footers that together are longer than [`text::MAX_TEXT`] characters, more than [`MAX_PIECES`]
+//! pieces or
 //! [`MAX_PAGES`] property pages, more than [`MAX_RUNS`] runs of character or of paragraph
-//! properties, more than [`MAX_PRL_BYTES`] bytes of properties in the styles, the property runs and
-//! the pieces' lists (some of which count each time they are applied),
+//! properties, more than [`MAX_PRL_BYTES`] bytes of properties in the styles, the sections, the
+//! property runs and the pieces' lists (some of which count each time they are applied),
 //! more than [`MAX_PARAGRAPHS`] paragraphs (hidden and deleted ones and those in field
 //! instructions included), and placed type of more than [`MAX_RUNS`] runs are refused, and so are
 //! a structure that lies outside its stream, property pages whose runs are listed twice or
-//! overlap, and styles based on each other in a loop. Text boxes or notes of one kind whose own
-//! structures or text are damaged are left out instead, and ones whose lists are missing or damaged
-//! don't count toward the characters.
+//! overlap, and styles based on each other in a loop. Text boxes or notes of one kind, or headers
+//! and footers, whose own structures or text are damaged are left out instead, and ones whose lists
+//! are missing or damaged don't count toward the characters. A header or footer that no section uses
+//! does.
 
 use std::borrow::Cow;
 
@@ -89,6 +100,7 @@ use super::text::{self, Story};
 use super::{EngineError, Paint, Result, bad, fileio};
 
 mod boxes;
+mod headers;
 mod notes;
 mod pictures;
 
@@ -121,9 +133,10 @@ const MAX_PARAGRAPHS: usize = 100_000;
 /// The most runs of one character formatting placed type takes from one Word document, and the
 /// most runs of character or of paragraph properties read from its property pages.
 const MAX_RUNS: usize = 100_000;
-/// The most bytes of properties (Prls) read from the style sheet's styles, the property runs and
-/// the piece table's lists; each is read once, and a list's paragraph properties, and a list whose
-/// character properties depend on the text's formatting, count again each time they are applied.
+/// The most bytes of properties (Prls) read from the style sheet's styles, the sections, the
+/// property runs and the piece table's lists; each is read once, and a list's paragraph properties,
+/// and a list whose character properties depend on the text's formatting, count again each time they
+/// are applied.
 const MAX_PRL_BYTES: usize = 16 << 20;
 /// The lists of properties a piece can name (`Prm1.igrpprl` has 15 bits); later ones are not read.
 const MAX_PRCS: usize = 0x8000;
@@ -151,8 +164,9 @@ pub(super) fn is_doc(name: &str, bytes: &[u8]) -> bool {
 }
 
 /// The main text of a Word 97-2003 document's `bytes` (a compound file), then the text of its text
-/// boxes, footnotes and endnotes, with their character and paragraph formatting and inline pictures,
-/// and a warning for each kind of content left out or changed.
+/// boxes, footnotes and endnotes, then its headers and footers and the text of their text boxes, with
+/// their character and paragraph formatting and inline pictures, and a warning for each kind of
+/// content left out or changed.
 pub(super) fn import(bytes: &[u8], cmd: &str) -> Result<(Story, Vec<String>)> {
     let file = CompoundFile::open(bytes).map_err(|_| damaged(cmd, "its compound file structure is damaged"))?;
     let wd = stream(&file, "WordDocument", cmd)?.ok_or_else(|| bad(cmd, "not a Word document: its compound file has no WordDocument stream"))?;
@@ -164,8 +178,15 @@ pub(super) fn import(bytes: &[u8], cmd: &str) -> Result<(Story, Vec<String>)> {
     let (pieces, modifiers) = pieces(clx, &mut prl_left, cmd)?;
     let mut text = main_text(&wd, &pieces, fib.ccp_text, cmd)?;
     let main = text.len();
-    let boxes = boxes::append(&mut text, &wd, &table, &pieces, &fib, cmd)?;
+    let anchors = boxes::anchor_places(&text, boxes::Owner::MainText, &fib);
+    let boxes = boxes::append(&mut text, (boxes::Owner::MainText, &anchors, 0), (&wd, &table), &pieces, &fib, cmd)?;
     let notes = notes::append(&mut text, main, (&wd, &table), &pieces, &fib, cmd)?;
+    let headers = headers::append(&mut text, (&wd, &table), &pieces, &fib, &mut prl_left, cmd)?;
+    // Without the headers and footers, their text boxes are left out with them.
+    let header_boxes = match &headers {
+        Some(h) => boxes::append(&mut text, (boxes::Owner::Headers, &h.anchors, h.left_out), (&wd, &table), &pieces, &fib, cmd)?,
+        None => Some(vec![]),
+    };
     let chpx = match fib.part(&table, PLCF_BTE_CHPX, cmd)? {
         Some(plc) => runs(&wd, plc, Fkp::Chpx, &mut prl_left, cmd)?,
         None => vec![],
@@ -183,10 +204,15 @@ pub(super) fn import(bytes: &[u8], cmd: &str) -> Result<(Story, Vec<String>)> {
         None => vec![],
     };
     let mut r = Reader::new(&sheet, &fonts, &modifiers);
-    r.seen.unread_boxes = boxes.is_none();
-    r.boxes = boxes.unwrap_or_default();
+    let boxes = [boxes, header_boxes];
+    r.seen.unread_boxes = boxes.each_ref().map(Option::is_none);
+    r.boxes = boxes.map(Option::unwrap_or_default);
     r.seen.unread_notes = notes.each_ref().map(Option::is_none);
     r.notes = notes.map(Option::unwrap_or_default);
+    r.seen.unread_headers = headers.is_none();
+    let headers = headers.unwrap_or_default();
+    r.seen.unused_headers = headers.unused;
+    r.headers = headers.starts;
     r.pictures = pictures::Inline::new(&file, Limits::default());
     r.read(&text, &chpx, &papx, &mut prl_left, cmd)?;
     // Pictures aren't read after Cancel.
@@ -1304,13 +1330,18 @@ struct Seen {
     hidden_boxes: bool,
     /// Text boxes whose text was placed though their anchor could not be read.
     unread_anchors: bool,
-    /// Text boxes that could not be read.
-    unread_boxes: bool,
+    /// Text boxes of the main text, and of headers and footers, that could not be read.
+    unread_boxes: [bool; 2],
     /// Footnotes and endnotes whose text was placed, ones whose references are in text that is left
     /// out, and ones that could not be read.
     notes: [bool; 2],
     hidden_notes: [bool; 2],
     unread_notes: [bool; 2],
+    /// Headers and footers whose text was placed, ones that no section uses, and ones that could not
+    /// be read.
+    headers: bool,
+    unused_headers: bool,
+    unread_headers: bool,
 }
 
 /// Sets the flag of the notes of `kind` in `flags`, the footnotes' and the endnotes'.
@@ -1325,13 +1356,17 @@ fn set(flags: &mut [bool; 2], kind: usize) {
 enum Part {
     #[default]
     Main,
-    /// The text box at this index of the reader's.
-    TextBox(usize),
+    /// Text box `index` of the main text (`kind` 0) or of the headers and footers (1), in the
+    /// reader's lists.
+    TextBox { kind: usize, index: usize },
     /// Footnote (`kind` 0) or endnote (1) `index` of the reader's.
     Note { kind: usize, index: usize },
+    /// A header or footer.
+    Header,
 }
 
-/// Where a story (the main text, a text box or a note) starts in what a [`Reader`] has read.
+/// Where a story (the main text, a text box, a note, a header or a footer) starts in what a
+/// [`Reader`] has read.
 #[derive(Default)]
 struct StoryStart {
     /// The runs before it, and the bytes of text in the last of them.
@@ -1374,10 +1409,13 @@ struct Reader<'a> {
     /// Past [`MAX_PARAGRAPHS`], [`MAX_RUNS`] or [`text::MAX_TEXT`].
     full: bool,
     seen: Seen,
-    /// The text boxes in the text to read; the main text is before the first.
-    boxes: Vec<boxes::Start>,
-    /// The footnotes, then the endnotes in the text to read, after the text boxes.
+    /// The text boxes in the text to read: the main text's, right after it, and the headers' and
+    /// footers', after everything else.
+    boxes: [Vec<boxes::Start>; 2],
+    /// The footnotes, then the endnotes in the text to read, after the main text's text boxes.
     notes: [notes::Notes; 2],
+    /// Where the headers and footers start in the text to read, after the notes.
+    headers: Vec<usize>,
     /// The character of the text being read.
     at: usize,
     /// The story being read, and its start.
@@ -1406,8 +1444,9 @@ impl<'a> Reader<'a> {
             paras: vec![],
             full: false,
             seen: Seen::default(),
-            boxes: vec![],
+            boxes: Default::default(),
             notes: Default::default(),
+            headers: vec![],
             at: 0,
             part: Part::Main,
             story: StoryStart::default(),
@@ -1423,7 +1462,7 @@ impl<'a> Reader<'a> {
         let mut directs: Vec<Option<Direct>> = vec![None; chpx.len()];
         // The paragraphs read, shown or not: each paragraph's segment and each line break.
         let mut paragraphs_read = 0usize;
-        // The text boxes and notes whose start has been reached.
+        // The stories after the main text whose start has been reached.
         let mut parts_read = 0;
         let mut start = 0;
         while start < text.len() && !self.full {
@@ -1453,6 +1492,12 @@ impl<'a> Reader<'a> {
             };
             let end = text.get(start..story_end).and_then(|rest| rest.iter().position(ends)).map_or(story_end, |at| start + at + 1);
             let segment = text.get(start..end).unwrap_or_default();
+            // The mark that guards a header or footer, after the mark of its last paragraph.
+            if matches!(self.part, Part::Header) && end == story_end && matches!(segment, [('\r', ..)]) {
+                start = end;
+                self.at = start;
+                continue;
+            }
             paragraphs_read += 1 + segment.iter().filter(|&&(c, ..)| c == '\u{B}').count();
             if paragraphs_read > MAX_PARAGRAPHS {
                 self.full = true;
@@ -1503,20 +1548,25 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
-    /// The story after the main text and the first `n` text boxes and notes: where it starts,
+    /// The story after the main text and the first `n` stories that follow it: where it starts,
     /// whether it is placed, and which one it is.
     fn part_after(&self, n: usize) -> Option<(usize, bool, Part)> {
-        if let Some(b) = self.boxes.get(n) {
-            return Some((b.at, b.shown, Part::TextBox(n)));
+        let [boxes, header_boxes] = &self.boxes;
+        if let Some(b) = boxes.get(n) {
+            return Some((b.at, b.shown, Part::TextBox { kind: 0, index: n }));
         }
-        let mut index = n - self.boxes.len();
+        let mut index = n - boxes.len();
         for (kind, notes) in self.notes.iter().enumerate() {
             if let Some(note) = notes.get(index) {
                 return Some((note.at, note.shown, Part::Note { kind, index }));
             }
             index -= notes.len();
         }
-        None
+        if let Some(&at) = self.headers.get(index) {
+            return Some((at, true, Part::Header));
+        }
+        index -= self.headers.len();
+        header_boxes.get(index).map(|b| (b.at, b.shown, Part::TextBox { kind: 1, index }))
     }
 
     /// The properties the Prm `prm` gives its piece; None when it gives none.
@@ -1599,11 +1649,12 @@ impl<'a> Reader<'a> {
             self.pending = Some(last);
         }
         match self.part {
-            Part::TextBox(index) if !blank => {
+            Part::TextBox { kind, index } if !blank => {
                 self.seen.text_boxes = true;
-                self.seen.unread_anchors |= self.boxes.get(index).is_some_and(|b| b.unread_anchor);
+                self.seen.unread_anchors |= self.boxes.get(kind).and_then(|b| b.get(index)).is_some_and(|b| b.unread_anchor);
             }
             Part::Note { kind, .. } if !blank => set(&mut self.seen.notes, kind),
+            Part::Header if !blank => self.seen.headers = true,
             _ => {}
         }
         // The stories read so far, without the blank paragraphs dropped at their ends.
@@ -1738,7 +1789,7 @@ impl<'a> Reader<'a> {
             '\u{7}' => self.cell(para, chars),
             '\u{C}' if mark => self.end_paragraph(para, chars),
             '\u{B}' => self.end_paragraph(para, chars),
-            '\u{8}' if boxes::show(&mut self.boxes, self.at) => {}
+            '\u{8}' if self.boxes.iter_mut().any(|b| boxes::show(b, self.at)) => {}
             // The data of a form field or a hyperlink, which shows nothing.
             '\u{1}' if data => {}
             '\u{1}' => {
@@ -1867,11 +1918,17 @@ impl<'a> Reader<'a> {
         for (name, _) in NOTE_NAMES.iter().zip(self.seen.hidden_notes).filter(|(_, hidden)| *hidden) {
             out.push(format!("the Word document's {name} referred to in hidden or deleted text or in a field's instructions were left out"));
         }
-        let names = ["footnotes", "headers and footers", "comments", "endnotes", "text boxes"];
-        let [_, hdd, atn, _, _, hdr_txbx] = fib.stories;
+        if self.seen.headers {
+            out.push("the Word document's headers and footers were placed after its text, each one once".to_string());
+        }
+        if self.seen.unused_headers {
+            out.push("the Word document's headers and footers for first or even pages that no section uses were left out".to_string());
+        }
+        let names = ["footnotes", "headers and footers", "comments", "endnotes", "text boxes", "text boxes in headers and footers"];
+        let [_, _, atn, ..] = fib.stories;
         let [footnotes, endnotes] = self.seen.unread_notes;
-        // The headers and footers take their text boxes with them.
-        let present = [footnotes, hdd.max(hdr_txbx) > 0, atn > 0, endnotes, self.seen.unread_boxes];
+        let [boxes, header_boxes] = self.seen.unread_boxes;
+        let present = [footnotes, self.seen.unread_headers, atn > 0, endnotes, boxes, header_boxes];
         let stories: Vec<&str> = names.iter().zip(present).filter(|(_, left_out)| *left_out).map(|(name, _)| *name).collect();
         if let Some((last, rest)) = stories.split_last() {
             let list = if rest.is_empty() { (*last).to_string() } else { format!("{} and {last}", rest.join(", ")) };

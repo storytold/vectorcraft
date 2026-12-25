@@ -185,7 +185,7 @@ fn listed(main: &[Char], refs: &[u8], txt: &[u8], len: u32) -> Option<Listed> {
 
 /// Where in `text` the characters at the character positions `cps` are; None when the positions
 /// don't rise, or no character starts at one of them.
-fn places(text: &[Char], cps: &[u32]) -> Option<Vec<usize>> {
+pub(super) fn places(text: &[Char], cps: &[u32]) -> Option<Vec<usize>> {
     let mut out = Vec::with_capacity(cps.len());
     let mut cp = 0u32;
     for (at, ch) in text.iter().enumerate() {
