@@ -1734,31 +1734,50 @@ pub(super) fn same_ink(have: &Swatch, ink: &Swatch) -> bool {
 /// The swatch of `doc` in the color of the spot swatch `ink`, whose name another swatch has: one with
 /// that name and a number, or a new one.
 fn numbered_ink(doc: &mut Document, ink: &Swatch) -> String {
-    let numbered = |s: &&Swatch| s.name.strip_prefix(&ink.name).and_then(|n| n.strip_prefix(' ')).is_some_and(|n| n.parse::<usize>().is_ok());
+    let number = |s: &Swatch| s.name.rsplit_once(' ').and_then(|(_, n)| n.parse::<usize>().ok());
+    let numbered = |s: &&Swatch| number(s).is_some_and(|n| s.name == ai::plates::numbered(&ink.name, n));
     if let Some(have) = doc.swatches_iter().filter(numbered).find(|s| same_ink(s, ink)) {
         return have.name.clone();
     }
-    let name = doc.free_swatch_name(&ink.name);
+    let name = ai::plates::free_name(&ink.name, |n| doc.swatch_name_taken(n));
     doc.swatches.push(Swatch { name: name.clone(), ..ink.clone() });
     name
 }
 
-/// Links the colors of `n` and what it holds to the names in `renamed`.
-fn relink_inks(n: &mut Node, renamed: &HashMap<String, String>) {
-    if renamed.is_empty() {
-        return;
-    }
-    vectorcraft_doc::swatches::map_node_solid_paints(n, &mut |_, link, _| {
-        let Some(name) = link.as_ref().and_then(|l| renamed.get(l)) else { return false };
-        *link = Some(name.clone());
-        true
-    });
+/// What the page art copied so far is called in the document it comes into, by its names on the page,
+/// where the two differ.
+#[derive(Debug, Default)]
+struct PageNames {
+    /// The names of its spot inks.
+    inks: HashMap<String, String>,
+    /// The keys of its separated images that have plates for those inks.
+    images: HashMap<String, String>,
+    /// The keys on the page of all its images: each is copied, and its plates named, once.
+    copied: BTreeSet<String>,
 }
 
-/// Bring document resources used by page art across before reassigning its node IDs. A spot ink whose
-/// name has another color in `doc` gets a swatch with a number: the result is the names such inks have
-/// in `doc` by those the art links to.
-fn copy_page_resources(doc: &mut Document, page: &Document, nodes: &[&Node]) -> Result<HashMap<String, String>, String> {
+impl PageNames {
+    /// Links the colors of `n` and what it holds to these inks, and makes its images show these.
+    fn relink(&self, n: &mut Node) {
+        // An image is under a new key only when its ink got another name.
+        if self.inks.is_empty() {
+            return;
+        }
+        vectorcraft_doc::swatches::map_node_solid_paints(n, &mut |_, link, _| {
+            let Some(name) = link.as_ref().and_then(|l| self.inks.get(l)) else { return false };
+            *link = Some(name.clone());
+            true
+        });
+        ai::plates::show(n, &self.images);
+    }
+}
+
+/// Bring document resources used by page art across before reassigning its node IDs, the swatches of
+/// the inks its separated images have plates for too. A spot ink whose name has another color in `doc`
+/// gets a swatch with a number, and the copies of its images name their plates after that swatch:
+/// `names` takes the names such inks and images have in `doc`. Pass the same `names` for all the art
+/// copied from `page` to `doc`.
+fn copy_page_resources(doc: &mut Document, page: &Document, nodes: &[&Node], names: &mut PageNames) -> Result<(), String> {
     fn collect(node: &Node, images: &mut BTreeSet<String>, patterns: &mut BTreeSet<String>, swatches: &mut BTreeSet<String>) {
         if let NodeKind::Image(im) = &node.kind {
             images.insert(im.key.clone());
@@ -1812,31 +1831,42 @@ fn copy_page_resources(doc: &mut Document, page: &Document, nodes: &[&Node]) -> 
         }
         sources.push(source);
     }
-    for key in images {
+    let mut copies = std::collections::BTreeMap::new();
+    for key in images.into_iter().filter(|key| !names.copied.contains(key)) {
         let Some(blob) = page.images.get(&key) else { return Err(format!("page art is missing image data for {key}")) };
-        if doc.images.get(&key).is_some_and(|existing| existing.bytes != blob.bytes) {
-            return Err(format!("page art conflicts with image data for {key}"));
-        }
-        doc.images.entry(key).or_insert_with(|| blob.clone());
+        swatches.extend(blob.spot_plates().into_iter().map(|(ink, _)| ink).filter(|ink| page.swatch(ink).is_some_and(|s| s.spot)));
+        copies.insert(key, blob.clone());
     }
-    let mut renamed = HashMap::new();
-    for name in swatches {
+    let copied: Vec<String> = copies.keys().cloned().collect();
+    // An ink keeps the name it got first: images and tiles copied before have it.
+    for name in swatches.into_iter().filter(|name| !names.inks.contains_key(name)).collect::<Vec<_>>() {
         let Some(source) = page.swatch(&name) else { return Err(format!("page art is missing swatch {name}")) };
         match doc.swatch(&name) {
             None => doc.swatches.push(source.clone()),
             Some(existing) if existing == source || same_ink(existing, source) => {}
             Some(_) if source.spot => {
                 let numbered = numbered_ink(doc, source);
-                renamed.insert(name, numbered);
+                names.inks.insert(name, numbered);
             }
             Some(_) => return Err(format!("page art conflicts with swatch {name}")),
         }
     }
+    if !names.inks.is_empty() {
+        let plates = copied.iter().map(|key| (key.clone(), names.inks.clone()));
+        names.images.extend(ai::plates::rename(&mut copies, plates));
+    }
+    for (key, blob) in copies {
+        if doc.images.get(&key).is_some_and(|existing| existing.bytes != blob.bytes) {
+            return Err(format!("page art conflicts with image data for {key}"));
+        }
+        doc.images.entry(key).or_insert(blob);
+    }
+    names.copied.extend(copied);
     for source in sources {
         let mut pattern = source.clone();
-        if !renamed.is_empty() {
+        if !names.inks.is_empty() {
             for n in &mut pattern.art {
-                relink_inks(Arc::make_mut(n), &renamed);
+                names.relink(Arc::make_mut(n));
             }
         }
         match doc.pattern(&pattern.name) {
@@ -1849,7 +1879,7 @@ fn copy_page_resources(doc: &mut Document, page: &Document, nodes: &[&Node]) -> 
             }
         }
     }
-    Ok(renamed)
+    Ok(())
 }
 
 /// The PDF importer keeps group transparency on a group, or folds it into its only child.
@@ -1983,6 +2013,7 @@ fn replace_unread(
     by_x.sort_by(|a, b| art[*a].bounds.x0.total_cmp(&art[*b].bounds.x0));
     let mut claimed = std::collections::BTreeMap::<usize, usize>::new();
     let mut counts = std::collections::BTreeMap::<String, usize>::new();
+    let mut names = PageNames::default();
     for (id, kinds) in unread {
         let Some((bounds, name, visible, locked, editing)) =
             doc.node(*id).and_then(|n| n.visual_bounds().map(|b| (b, n.name.clone(), n.visible, n.locked, n.clone())))
@@ -2056,14 +2087,14 @@ fn replace_unread(
         if holds_threaded_frame(&editing, threaded_frames) {
             return Err("an unread object holds a frame of threaded type".into());
         }
-        let renamed = copy_page_resources(doc, frame.page, &selected.iter().map(|&i| art[i].node.as_ref()).collect::<Vec<_>>())?;
+        copy_page_resources(doc, frame.page, &selected.iter().map(|&i| art[i].node.as_ref()).collect::<Vec<_>>(), &mut names)?;
         let [mut found, over] = undrawn_in(doc, &editing, frame.non_printing);
         for &i in &selected {
             let mut copy = Node::clone(&art[i].node);
             if let Some(shift) = moves.get(page) {
                 copy.transform(*shift, PAGE_MOVE);
             }
-            relink_inks(&mut copy, &renamed);
+            names.relink(&mut copy);
             found.push(Arc::new(reid_page_art(doc, &copy)));
             claimed.insert(i, art[i].end);
             subtree(&art[i].node, copied);
@@ -3963,16 +3994,92 @@ mod candidate_tests {
         let tiled = filled(1, Paint::Pattern { pattern: "Dots".into(), xf: Affine::IDENTITY });
         let mut solid = filled(2, inked);
         for node in [&tiled, &solid] {
-            let renamed = copy_page_resources(&mut doc, &page, &[node]).unwrap();
-            assert_eq!(renamed.get("Harbor").map(String::as_str), Some("Harbor 2"));
+            let mut names = PageNames::default();
+            copy_page_resources(&mut doc, &page, &[node], &mut names).unwrap();
+            assert_eq!(names.inks.get("Harbor").map(String::as_str), Some("Harbor 2"));
         }
-        let renamed = copy_page_resources(&mut doc, &page, &[&tiled, &solid]).unwrap();
-        relink_inks(&mut solid, &renamed);
+        let mut names = PageNames::default();
+        copy_page_resources(&mut doc, &page, &[&tiled, &solid], &mut names).unwrap();
+        names.relink(&mut solid);
         assert_eq!(doc.swatches.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Harbor", "Harbor 2"]);
         assert_eq!(doc.patterns.len(), 1);
         for n in doc.patterns.iter().flat_map(|p| p.art.iter().map(Arc::as_ref)).chain([&solid]) {
             let fill = n.appearance.fill().map(|f| &f.paint);
             assert!(matches!(fill, Some(Paint::Solid { swatch: Some(link), .. }) if link == "Harbor 2"), "{fill:?}");
+        }
+    }
+
+    /// An ink of page art keeps the numbered swatch it got first for all the art copied from the page,
+    /// also when the document gets another numbered swatch in its color before that one.
+    #[test]
+    fn page_art_keeps_the_first_numbered_swatch_of_an_ink() {
+        use vectorcraft_color::swatch::SwatchGroup;
+        use vectorcraft_color::{Color, Paint};
+
+        let cyan = Color::cmyk(1.0, 0.0, 0.0, 0.0);
+        let spot = |name: &str, color: Color| Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: true };
+        let (mut doc, mut page) = (Document::new(10.0, 10.0), Document::new(10.0, 10.0));
+        doc.swatches = vec![spot("Harbor", Color::cmyk(0.0, 1.0, 0.0, 0.0))].into();
+        doc.swatch_groups = vec![SwatchGroup { name: "Inks".into(), swatches: vec![spot("Harbor 5", cyan)] }].into();
+        page.swatches = vec![spot("Harbor", cyan)].into();
+        let inked = Paint::Solid { color: cyan, swatch: Some("Harbor".into()), tint: 1.0 };
+        let art = Node::path(NodeId(1), PathData::default(), Appearance::basic(inked, Paint::None, 1.0));
+        let mut names = PageNames::default();
+        for _ in 0..2 {
+            copy_page_resources(&mut doc, &page, &[&art], &mut names).unwrap();
+            assert_eq!(names.inks.get("Harbor").map(String::as_str), Some("Harbor 5"));
+            doc.swatches.push(spot("Harbor 3", cyan));
+        }
+    }
+
+    /// A separated image in page art, alone or in a tile, names its plate after the numbered swatch its
+    /// ink gets, which it brings though no paint links to it, also when the ink's name is as long as a
+    /// plate's can be. The document's own image with the same plates keeps its ink. Art copied later
+    /// takes the same image, tile and swatch, without reading the page's image again.
+    #[test]
+    fn page_art_with_a_separated_image_names_its_plate_after_the_numbered_ink() {
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::PatternDef;
+        use vectorcraft_doc::separated::{InkPlate, MAX_NAME, Separated};
+
+        for ink in ["Harbor".to_string(), "x".repeat(MAX_NAME)] {
+            let spot = |color: Color| Swatch { name: ink.clone(), paint: Paint::solid(color), global: true, spot: true };
+            let plate = |name: &str, cmyk: [f32; 4]| InkPlate { name: name.into(), cmyk, data: vec![100] };
+            let plates = vec![plate("Black", [0.0, 0.0, 0.0, 1.0]), plate(&ink, [1.0, 0.0, 0.0, 0.0])];
+            let blob = ImageBlob::separated_tiff(&Separated::new(1, 1, plates).unwrap(), None, &[]).unwrap();
+            let key = blob.content_key();
+            let image = |id: u64| {
+                let xf = Affine::IDENTITY;
+                let im = ImageObject { key: key.clone(), width: 1, height: 1, xf, link: None, placement: Default::default(), pixels: None };
+                Node::new(NodeId(id), NodeKind::Image(Box::new(im)))
+            };
+            let (mut doc, mut page) = (Document::new(10.0, 10.0), Document::new(10.0, 10.0));
+            doc.swatches = vec![spot(Color::cmyk(0.0, 1.0, 0.0, 0.0))].into();
+            page.swatches = vec![spot(Color::cmyk(1.0, 0.0, 0.0, 0.0))].into();
+            doc.images.insert(key.clone(), blob.clone());
+            page.images.insert(key.clone(), blob);
+            page.patterns = vec![PatternDef::new("Dots", vec![Arc::new(image(7))])];
+            let paint = Paint::Pattern { pattern: "Dots".into(), xf: Affine::IDENTITY };
+            let tiled = Node::path(NodeId(1), PathData::default(), Appearance::basic(paint, Paint::None, 1.0));
+            let mut alone = image(2);
+            copy_page_resources(&mut doc, &page, &[&tiled], &mut PageNames::default()).unwrap();
+            let mut names = PageNames::default();
+            copy_page_resources(&mut doc, &page, &[&alone], &mut names).unwrap();
+            page.images.clear();
+            copy_page_resources(&mut doc, &page, &[&tiled, &alone], &mut names).unwrap();
+            names.relink(&mut alone);
+
+            let swatches: Vec<&str> = doc.swatches.iter().map(|s| s.name.as_str()).collect();
+            let [own, numbered] = swatches.as_slice() else { panic!("{swatches:?}") };
+            assert_eq!(*own, ink);
+            assert!(numbered.ends_with(" 2") && numbered.len() <= MAX_NAME, "{numbered}");
+            let inks = |key: &str| doc.images[key].ink_plates().into_iter().map(|(name, _)| name).collect::<Vec<_>>();
+            assert_eq!(inks(&key), ["Black", *own], "the document's own image");
+            assert_eq!((doc.images.len(), doc.patterns.len()), (2, 1));
+            for n in [&alone, doc.patterns[0].art[0].as_ref()] {
+                let NodeKind::Image(im) = &n.kind else { panic!("{n:?}") };
+                assert_eq!(inks(&im.key), ["Black", *numbered]);
+            }
         }
     }
 

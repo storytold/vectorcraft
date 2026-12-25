@@ -3,9 +3,32 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use vectorcraft_doc::separated::Separated;
+use vectorcraft_doc::separated::{MAX_NAME, Separated};
 use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{Document, ImageBlob, Node, NodeKind};
+
+use super::obj;
+
+/// `base` with the number `i`: "base 2". A name that a plate can have still fits one with its number:
+/// where the two are longer than [`MAX_NAME`], the name is shortened and ends with a hash of the whole
+/// one, so two long names that start alike stay apart.
+pub(crate) fn numbered(base: &str, i: usize) -> String {
+    let name = format!("{base} {i}");
+    if base.len() > MAX_NAME || name.len() <= MAX_NAME {
+        return name;
+    }
+    let end = format!(" {:016x} {i}", obj::hash(base));
+    let start = base.floor_char_boundary(MAX_NAME.saturating_sub(end.len()));
+    format!("{}{end}", &base[..start])
+}
+
+/// `base`, or the first of its [`numbered`] names from 2 that isn't `taken`.
+pub(crate) fn free_name(base: &str, taken: impl Fn(&str) -> bool) -> String {
+    if !taken(base) {
+        return base.to_string();
+    }
+    (2..).map(|i| numbered(base, i)).find(|name| !taken(name)).unwrap_or_else(|| base.to_string())
+}
 
 /// Gives the spot plates of images of `images` other ink names: `names` has an image's key and the
 /// new names by those its plates have. A renamed image is under a new key: the result is the new
@@ -102,6 +125,26 @@ mod tests {
 
     fn inks(image: &ImageBlob) -> Vec<String> {
         image.ink_plates().into_iter().map(|(name, _)| name).collect()
+    }
+
+    /// The number of a long name fits a plate's name with it, the name shortened between characters,
+    /// and long names that differ only at the end get different ones. A name no plate can have, and
+    /// one that fits with its number, stay whole.
+    #[test]
+    fn a_numbered_name_fits_a_plate() {
+        let (a, b) = (format!("{}a", "é".repeat(127)), format!("{}b", "é".repeat(127)));
+        assert_eq!((a.len(), b.len()), (MAX_NAME, MAX_NAME));
+        for i in [2, 10, usize::MAX] {
+            let (first, second) = (numbered(&a, i), numbered(&b, i));
+            assert!(first.len() <= MAX_NAME && first.ends_with(&format!(" {i}")), "{first}");
+            assert!(first.starts_with("éé"), "{first}");
+            assert_ne!(first, second);
+        }
+        let second = numbered(&a, 2);
+        assert_eq!(free_name(&a, |name| name == a || name == second), numbered(&a, 3));
+        assert_eq!(free_name(&a, |_| false), a);
+        let (fits, past) = ("x".repeat(MAX_NAME - 2), "x".repeat(MAX_NAME + 1));
+        assert_eq!((numbered(&fits, 2), numbered(&past, 2)), (format!("{fits} 2"), format!("{past} 2")));
     }
 
     /// Two images whose inks change names with each other both keep their plates, each under the

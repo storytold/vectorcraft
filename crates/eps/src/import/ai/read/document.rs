@@ -40,15 +40,10 @@ fn take_envelope_properties(drawn: &mut [(NodeId, Node)], doc: &Document) {
     }
 }
 
-/// `base`, or the first of "base 2", "base 3"… not in `taken`, as [`Document::free_swatch_name`]
-/// gives it when `taken` holds the document's swatch and colour group names; `taken` takes the
-/// name returned.
+/// `base`, or the first of "base 2", "base 3"… not in `taken` ([`plates::free_name`]), which holds
+/// the document's swatch and colour group names and takes the name returned.
 fn free_swatch_name(taken: &mut std::collections::HashSet<String>, base: &str) -> String {
-    let name = if taken.contains(base) {
-        (2..).map(|i| format!("{base} {i}")).find(|n| !taken.contains(n)).unwrap_or_else(|| base.to_string())
-    } else {
-        base.to_string()
-    };
+    let name = plates::free_name(base, |n| taken.contains(n));
     taken.insert(name.clone());
     name
 }
@@ -1683,7 +1678,7 @@ impl<'a> Reader<'a> {
     /// reserved name in brackets, such as `[None]`, keeps its swatch). Then each pattern gets a
     /// swatch. A color whose name a gradient or pattern swatch of the palette has, and a pattern
     /// whose name another swatch has, take the first free "Name 2", "Name 3"…
-    /// ([`Document::free_swatch_name`]) once the other colors and the patterns have their swatches;
+    /// ([`free_swatch_name`]) once the other colors and the patterns have their swatches;
     /// a pattern a swatch already paints with gets no other.
     ///
     /// The spot inks of placed PDFs (`placed`) come last, each new under its link: an ink takes the

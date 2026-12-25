@@ -10886,10 +10886,15 @@ fn a_placed_pdfs_spot_ink_takes_the_swatch_of_its_color() {
 
 /// A PDF whose art is one image in two inks, black and the spot ink Harbor (magenta and yellow).
 pub(crate) fn separated_image_pdf() -> Vec<u8> {
+    separated_image_pdf_in("Harbor")
+}
+
+/// [`separated_image_pdf`] with the spot ink named `ink`.
+pub(crate) fn separated_image_pdf_in(ink: &str) -> Vec<u8> {
     use vectorcraft_testkit::pdf::first_extra;
 
     // The first component is black, and the second the spot ink.
-    let space = format!("[/DeviceN [/Black /Harbor] /DeviceCMYK {} 0 R]", first_extra(1) + 1);
+    let space = format!("[/DeviceN [/Black /{ink}] /DeviceCMYK {} 0 R]", first_extra(1) + 1);
     let code = "{ dup 3 -1 roll 0 4 1 roll }";
     let tint = format!("<< /FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1 0 1] /Length {} >>\nstream\n{code}\nendstream", code.len());
     let image =
@@ -10931,6 +10936,24 @@ fn a_placed_pdfs_separated_image_names_its_plate_after_its_swatch() {
         }
     });
     assert_eq!(shown, [["Harbor 2"]]);
+}
+
+/// An ink whose name is as long as a plate's can be gets a numbered swatch whose name fits its plate.
+#[test]
+fn a_placed_pdfs_separated_image_fits_the_number_of_a_long_ink_name() {
+    use vectorcraft_doc::separated::MAX_NAME;
+
+    let long = "x".repeat(MAX_NAME);
+    let resources = harbor("0 1 0 0").replace("/Harbor", &format!("/{long}"));
+    let square = patterned_pdf(&[], &resources, "/CS0 cs 1 scn 1 2 4 6 re f");
+    let r = read_ok(&layer(&(placed_pdf(&square, 0.0, 50.0) + &placed_pdf(&separated_image_pdf_in(&long), 0.0, 50.0))));
+    let spots = spot_names(&r.doc);
+    let [first, second] = spots.as_slice() else { panic!("{spots:?}") };
+    assert_eq!(*first, long);
+    assert!(second.ends_with(" 2") && second.len() <= MAX_NAME, "{second}");
+    let mut plates = vec![];
+    r.doc.visit_images(|_, image| plates.extend(r.doc.images[&image.key].spot_plates().into_iter().map(|(name, _)| name)));
+    assert_eq!(plates, [*second]);
 }
 
 /// The objects in the tiles of a placed PDF's patterns count toward the objects an import reads,

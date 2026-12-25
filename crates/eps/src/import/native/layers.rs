@@ -1006,7 +1006,7 @@ fn merge_file_inks(
                 }
             }
             _ => {
-                let name = doc.free_swatch_name(&s.name);
+                let name = ai::plates::free_name(&s.name, |n| doc.swatch_name_taken(n));
                 renamed.insert(s.name.clone(), name.clone());
                 doc.swatches.push(vectorcraft_color::Swatch { name, ..s });
             }

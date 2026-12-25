@@ -2282,25 +2282,30 @@ fn an_ai_symbol_librarys_placed_ink_takes_the_pages_swatch_of_its_color() {
 }
 
 /// A separated image of a placed PDF in a symbol library names its plate after the swatch its ink gets
-/// beside the page's swatch of that name in another color.
+/// beside the page's swatch of that name in another color, also when the ink's name is as long as a
+/// plate's can be.
 #[test]
 fn an_ai_symbol_librarys_separated_image_names_its_plate_after_its_swatch() {
-    use super::ai::tests::{placed_pdf, separated_image_pdf};
+    use super::ai::tests::{placed_pdf, separated_image_pdf_in};
     use vectorcraft_color::{Color, Paint, Swatch};
+    use vectorcraft_doc::separated::MAX_NAME;
 
-    let defs = symbol_def("Placed", &placed_pdf(&separated_image_pdf(), -8154.5, 8256.5), 5);
-    let library = format!(
-        "%!PS-Adobe-3.0 \n%%BoundingBox: 0 0 100 100\n%%BeginSetup\n%AI3_TemplateBox: 50 50 50 50\n%AI5_Begin_NonPrinting\n{defs}%AI5_End_NonPrinting--\n%%EndSetup\n%%PageTrailer\n%%Trailer\n"
-    );
-    let mut page = pdf_part(10.0, 86.0);
-    page.swatches.push(Swatch { name: "Harbor".into(), paint: Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)), global: true, spot: true });
-    let (d, warnings, _) = crate::layered_ai(&private(&library), page, vec![], false, true, 1.0).unwrap();
-    assert_eq!(symbol_names(&d), ["Placed"], "{warnings:?}");
-    let spots: Vec<&str> = d.swatches_iter().filter(|s| s.spot).map(|s| s.name.as_str()).collect();
-    assert_eq!(spots, ["Harbor", "Harbor 2"]);
-    let mut plates = vec![];
-    d.visit_images(|_, image| plates.extend(d.images[&image.key].spot_plates().into_iter().map(|(name, _)| name)));
-    assert_eq!(plates, ["Harbor 2"]);
+    let long = "x".repeat(MAX_NAME);
+    for (ink, number) in [("Harbor", "Harbor 2".to_string()), (long.as_str(), super::ai::plates::numbered(&long, 2))] {
+        let defs = symbol_def("Placed", &placed_pdf(&separated_image_pdf_in(ink), -8154.5, 8256.5), 5);
+        let library = format!(
+            "%!PS-Adobe-3.0 \n%%BoundingBox: 0 0 100 100\n%%BeginSetup\n%AI3_TemplateBox: 50 50 50 50\n%AI5_Begin_NonPrinting\n{defs}%AI5_End_NonPrinting--\n%%EndSetup\n%%PageTrailer\n%%Trailer\n"
+        );
+        let mut page = pdf_part(10.0, 86.0);
+        page.swatches.push(Swatch { name: ink.into(), paint: Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)), global: true, spot: true });
+        let (d, warnings, _) = crate::layered_ai(&private(&library), page, vec![], false, true, 1.0).unwrap();
+        assert_eq!(symbol_names(&d), ["Placed"], "{warnings:?}");
+        let spots: Vec<&str> = d.swatches_iter().filter(|s| s.spot).map(|s| s.name.as_str()).collect();
+        assert_eq!(spots, [ink, number.as_str()]);
+        let mut plates = vec![];
+        d.visit_images(|_, image| plates.extend(d.images[&image.key].spot_plates().into_iter().map(|(name, _)| name)));
+        assert_eq!(plates, [number]);
+    }
 }
 
 /// An EPS whose editing copy has symbols and no layers comes in as its page with those symbols.
