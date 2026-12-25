@@ -6102,7 +6102,7 @@ fn a_press_on_type_in_a_missing_font_keeps_an_open_dialog() {
     };
     window(&mut app);
     let doc = app.session.active().unwrap().uid;
-    crate::dialogs::confirm::ask_replace_files(&mut app, doc, &["/tmp/a.svg".to_string()], &[], "file.export", json!({}));
+    crate::dialogs::confirm::ask_replace_files(&mut app, doc, &["/tmp/a.svg".to_string()], &[], "", "file.export", json!({}));
     window(&mut app);
     let replacing = |app: &VectorcraftApp| crate::dialogs::confirm::open_replace_files(app).is_some();
     assert!(replacing(&app), "the question about replacing files is open");
@@ -11303,7 +11303,7 @@ fn direct_selection_clears_the_anchor_highlight_when_the_pointer_leaves_the_canv
     assert!(app.hover_doc.is_some() && marked(&mut app), "hovering the anchor shows its ring");
 
     let doc = app.session.active().unwrap().uid;
-    ask_replace_files(&mut app, doc, &["/tmp/a.svg".to_string()], &[], "file.export", json!({}));
+    ask_replace_files(&mut app, doc, &["/tmp/a.svg".to_string()], &[], "", "file.export", json!({}));
     for _ in 0..3 {
         app_step(&mut app, &ctx, vec![]);
     }

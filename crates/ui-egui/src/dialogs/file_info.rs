@@ -583,15 +583,11 @@ fn save_template(app: &mut VectorcraftApp, picked: PathBuf, fields: Info) -> Res
     }
     // The save pick does not ask about the completed name.
     app.session.execute("file.info.templates", &json!({ "create": true })).map_err(|e| e.to_string())?;
-    let save = {
-        let path = path.clone();
-        move |app: &mut VectorcraftApp| app.run("file.info.saveTemplate", json!({ "path": path, "fields": fields }))
-    };
-    if path != picked && std::path::Path::new(&path).exists() {
-        file_asks::ask_replace(app, &path, &picked, save);
-        return Ok(());
-    }
-    save(app).map(|_| ())
+    let there = std::path::Path::new(&path).exists();
+    crate::io::save::replaces_found(app, &picked, &path, there, move |app, path| {
+        app.run("file.info.saveTemplate", json!({ "path": path, "fields": fields }))
+    })
+    .map(|_| ())
 }
 
 /// A save pick for a metadata template, suggesting `name`.

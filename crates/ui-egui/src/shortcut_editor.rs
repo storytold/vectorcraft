@@ -2054,11 +2054,8 @@ fn ask_text_file(
         if let Some(again) = crate::io::save::portal_ask_again(app, &answer, &path) {
             return Ok(ask_text_file(app, Some(picked), again, km, set, page));
         }
-        if path != answer && std::path::Path::new(&path).exists() {
-            let to = path.clone();
-            return Ok(file_asks::ask_replace(app, &path, &answer, move |app| write_text_file(app, &km, &set, picked, page, Some(to))));
-        }
-        write_text_file(app, &km, &set, picked, page, Some(path))
+        let there = std::path::Path::new(&path).exists();
+        crate::io::save::replaces_found(app, &answer, &path, there, move |app, path| write_text_file(app, &km, &set, picked, page, Some(path)))
     })
 }
 

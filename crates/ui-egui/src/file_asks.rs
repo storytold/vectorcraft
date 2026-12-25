@@ -77,6 +77,26 @@ pub(crate) struct FileAsks {
     /// Numbers the replace questions so each is its own dialog.
     next_question: u64,
     automated: bool,
+    /// The names picked in a save panel while no file was there, until [`settle_picked`].
+    pub(crate) picked_free: Vec<String>,
+}
+
+/// Once per frame, after every dialog's answer has run: when nothing that was asked for is left to
+/// write a picked name (its options dialog was canceled, say), the names no longer count as free
+/// ([`vectorcraft_engine::cmd::fileio::expect_new`]).
+pub(crate) fn settle_picked(app: &mut VectorcraftApp) {
+    if app.file_asks.picked_free.is_empty()
+        || app.file_asks.asking()
+        || app.dialogs().is_some_and(|d| d.with(|host| !host.is_empty()))
+        || !app.background.idle()
+        || app.background.looking_up()
+        || app.saves.in_progress()
+    {
+        return;
+    }
+    for path in std::mem::take(&mut app.file_asks.picked_free) {
+        vectorcraft_engine::cmd::fileio::settle_new(&path);
+    }
 }
 
 impl FileAsks {

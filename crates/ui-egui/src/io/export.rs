@@ -4,9 +4,9 @@ use vectorcraft_engine::cmd::fileio::ScreenExport;
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
 
 use super::save::{
-    Losing, ReplaceAsk, ReplaceRules, WriteContext, ask_before_losing_with, checks_replaced, export_path, is_web, loss_allowed, notes_of,
-    remember_active_artboard, report_saved, report_write_error, saved_status, show_with_notes, target_path, target_path_keeping, view_file,
-    with_path, write_named_for, write_reporting,
+    FreeNames, Losing, ReplaceAsk, ReplaceRules, WriteContext, ask_before_losing_with, checks_replaced, export_path, is_web, loss_allowed,
+    notes_of, remember_active_artboard, report_saved, report_write_error, saved_status, show_with_notes, target_path, target_path_keeping,
+    view_file, with_path, write_named_for, write_reporting,
 };
 use super::{EngineError, Progress, Value, VectorcraftApp, Writer, background, cancel, fileio, json, progress};
 use crate::background::Waits;
@@ -266,13 +266,17 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
             if !replaced.is_empty() {
                 return Ok(json!({ "replaces": replaced }));
             }
+            // The other files of the export are created only while no file is there.
+            let _free = FreeNames::note(exists.as_ref(), &path, &allowed, named.iter().map(|(p, _)| p.as_str()));
+            let taken = |p: &str| fileio::expects_new(p) && exists.as_ref().is_some_and(|exists| exists(p));
             let mut late = None;
             let ((), written) = crate::dialogs::export_as::record_write(export_as_scope, || {
                 for (at, (p, bytes)) in named.iter().enumerate() {
                     cancel::check().map_err(|e| e.to_string())?;
                     // Checked again right before it is written: it may have come to lead to the file
-                    // the document was read from while the ones before it were written.
-                    if asks.loses(p) {
+                    // the document was read from while the ones before it were written, or another
+                    // program may have created it.
+                    if asks.loses(p) || taken(p) {
                         late = Some((at, p));
                         break;
                     }
@@ -299,6 +303,9 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
                 }
                 *stage.lock().unwrap_or_else(PoisonError::into_inner) = Some(batch);
                 out["replaces"] = json!([p]);
+            } else {
+                // A file per artboard leaves the picked name itself unwritten.
+                fileio::settle_new(&path);
             }
             Ok(out)
         })

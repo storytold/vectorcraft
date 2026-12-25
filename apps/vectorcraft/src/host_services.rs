@@ -895,8 +895,12 @@ fn read_file_head_reads_no_more_than_it_is_asked_for() {
     assert!(read_file_head(&std::env::temp_dir().to_string_lossy(), 4).is_err(), "a folder is not read");
 }
 
-/// Write a file the safe way: a failed write keeps the old file ([`fileio::write_atomic`]).
+/// Write a file the safe way: a failed write keeps the old file ([`fileio::write_atomic`]). A name
+/// that was free when it was picked is only created ([`fileio::expect_new`]).
 fn write_file(path: &str, bytes: &[u8]) -> Result<(), String> {
+    if fileio::expects_new(path) {
+        return fileio::write_file_with(path, &mut |f| f.write_all(bytes)).map_err(|e| e.to_string());
+    }
     fileio::write_atomic(std::path::Path::new(path), bytes).map_err(|e| e.to_string())
 }
 
@@ -1671,6 +1675,23 @@ fn exclusive_export_writes_preserve_existing_files_and_report_failures() {
     let missing = dir.path().join("missing").join("export.svg");
     assert!(write_new_file(&missing.to_string_lossy(), b"new export").is_err());
     assert!(!missing.exists());
+}
+
+/// The writer behind Save and Export keeps a file that appeared at a name that was free when it was picked.
+#[cfg(test)]
+#[test]
+fn a_name_picked_while_free_is_only_created() {
+    let dir = tempfile::tempdir().unwrap();
+    let (taken, free) = (dir.path().join("taken.svg"), dir.path().join("free.svg"));
+    for path in [&taken, &free] {
+        fileio::expect_new(&path.to_string_lossy());
+    }
+    std::fs::write(&taken, b"theirs").unwrap();
+    assert!(write_file(&taken.to_string_lossy(), b"ours").is_err());
+    assert_eq!(std::fs::read(&taken).unwrap(), b"theirs");
+    write_file(&free.to_string_lossy(), b"first").unwrap();
+    write_file(&free.to_string_lossy(), b"second").unwrap();
+    assert_eq!(std::fs::read(&free).unwrap(), b"second", "once written, the name is replaced as usual");
 }
 
 #[cfg(test)]

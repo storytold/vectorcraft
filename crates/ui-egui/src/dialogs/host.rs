@@ -311,6 +311,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     kept.retain(|record| !app.held.reopened(record.id));
     kept.append(&mut app.held.0);
     app.held.0 = kept;
+    crate::file_asks::settle_picked(app);
 }
 
 #[cfg(test)]

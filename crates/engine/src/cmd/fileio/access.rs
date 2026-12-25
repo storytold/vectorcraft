@@ -585,9 +585,19 @@ pub(crate) fn write_export_file(
 /// checked again as it is opened, and the file goes into that open folder
 /// ([`vectorcraft_format::write_atomic_checked`]): a folder on the path that is replaced after the
 /// check does not redirect the write. A file put in place is given to the thread's write record
-/// ([`crate::file_access::with_write_record`]).
+/// ([`crate::file_access::with_write_record`]). A name noted as free ([`super::expect_new`]) is only
+/// created: a file there by now is kept, and the write after that refusal replaces it.
 #[cfg(not(target_arch = "wasm32"))]
 fn write_checked(path: &str, fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
+    if super::expects_new(path) {
+        return create_checked(path, fill).map_err(|e| {
+            if e.kind() != std::io::ErrorKind::AlreadyExists {
+                return e;
+            }
+            super::settle_new(path);
+            std::io::Error::new(e.kind(), super::new_names::NAME_TAKEN)
+        });
+    }
     let path = std::path::Path::new(path);
     let committed = std::cell::RefCell::new(None);
     let written = if !crate::file_access::writes_checked() {
@@ -730,6 +740,14 @@ pub(crate) fn write_new_file(path: &str, bytes: &[u8]) -> Result<()> {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn write_new_file_with(path: &str, fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
     crate::file_access::check_write(path).map_err(std::io::Error::other)?;
+    create_checked(path, fill)
+}
+
+/// [`write_new_file_with`] for `path`, which [`may_write`] allowed. A file put in place settles its
+/// name ([`super::settle_new`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn create_checked(path: &str, fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
+    let name = path;
     let path = std::path::Path::new(path);
     let committed = std::cell::RefCell::new(None);
     let written = if !crate::file_access::writes_checked() {
@@ -745,6 +763,9 @@ pub fn write_new_file_with(path: &str, fill: impl FnOnce(&mut std::fs::File) -> 
         })
     };
     note_in_place(committed.into_inner().as_deref().unwrap_or(path), &written);
+    if written.as_ref().map_or_else(vectorcraft_format::put_in_place, |()| true) {
+        super::settle_new(name);
+    }
     written
 }
 

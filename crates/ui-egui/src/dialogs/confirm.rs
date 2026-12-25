@@ -344,18 +344,23 @@ fn open_or_wait<D: StackDialog>(host: &mut DialogHost, dialog: D) {
 /// Ask whether to replace `files`, files that are there beside the one a save or export of the
 /// document `doc` (its uid) writes, which the save panel did not ask about (a file per artboard, a
 /// linked image). OK runs `command` with `params` again on that document, now replacing those
-/// files and `allowed` (those an earlier OK allowed); Cancel writes nothing.
-pub(crate) fn ask_replace_files(app: &mut VectorcraftApp, doc: u64, files: &[String], allowed: &[String], command: &str, params: Value) {
+/// files and `allowed` (those an earlier OK allowed); Cancel writes nothing. `note` says more under
+/// the question, unless it is empty. A PDF saved with View PDF after Saving opens once OK wrote it.
+pub(crate) fn ask_replace_files(app: &mut VectorcraftApp, doc: u64, files: &[String], allowed: &[String], note: &str, command: &str, params: Value) {
     let command = command.to_string();
-    ask_replace_files_then(app, doc, files, allowed, Box::new(move |app| app.run(&command, params)));
+    let view = params["options"]["viewAfterSaving"] == true;
+    let then = move |app: &mut VectorcraftApp| {
+        let r = app.run(&command, params)?;
+        if view {
+            crate::io::save::view_written(app, &r);
+        }
+        Ok(r)
+    };
+    ask_replace_files_noting(app, doc, files, allowed, note, Box::new(then));
 }
 
 /// Ask before replacing `files`. OK runs `then` on document `doc` and allows replacing those files and `allowed`.
-pub(crate) fn ask_replace_files_then(app: &mut VectorcraftApp, doc: u64, files: &[String], allowed: &[String], then: Then) {
-    ask_replace_files_noting(app, doc, files, allowed, "", then);
-}
-
-/// A late collision can follow completed output files. Explain what Cancel still skips.
+/// A late collision can follow completed output files: `note` explains what Cancel still skips.
 pub(crate) fn ask_replace_files_noting(app: &mut VectorcraftApp, doc: u64, files: &[String], allowed: &[String], note: &str, then: Then) {
     let Some(dialogs) = app.dialogs() else {
         return;
