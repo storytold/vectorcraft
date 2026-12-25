@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use craft_geom::{Affine, Point};
 use serde_json::{Value, json};
+use vectorcraft_color::cms;
 use vectorcraft_doc::{Document, ImageBlob, ImageObject, Node, NodeId, NodeKind, TextObject};
 
 use crate::EngineError;
@@ -368,10 +369,11 @@ impl Clipboard {
     /// [`fileio::encode_with_warnings`] gives); `None` when there are none.
     pub fn png(&self, scale: f64) -> Result<Option<Png>> {
         let Some(b) = self.bounds().filter(|b| b.width() > 0.0 && b.height() > 0.0) else { return Ok(None) };
-        self.png_over(b, scale).map(Some)
+        cms::with_active(self.source_settings.color_spaces(), || self.png_over(b, scale)).map(Some)
     }
 
-    /// A PNG of the objects over `b` at `scale` pixels per point, as [`Self::png`].
+    /// A PNG of the objects over `b` at `scale` pixels per point, as [`Self::png`], its colors
+    /// converted through the active color spaces.
     pub(super) fn png_over(&self, b: craft_geom::Rect, scale: f64) -> Result<Png> {
         const C: &str = "clipboard.exportPng";
         let doc = fileio::with_single_artboard(self.shown_document(), b, "Clipboard");
@@ -384,14 +386,15 @@ impl Clipboard {
     /// warnings); `None` when there are none.
     pub fn pdf(&self) -> Result<Option<(Vec<u8>, Vec<String>)>> {
         let Some((doc, _)) = self.cropped() else { return Ok(None) };
-        fileio::encode_with_warnings(&doc, "pdf", &json!({ "preserveEditing": false })).map(Some)
+        let made = || fileio::encode_with_warnings(&doc, "pdf", &json!({ "preserveEditing": false }));
+        cms::with_active(self.source_settings.color_spaces(), made).map(Some)
     }
 
     /// An enhanced metafile (EMF) of the objects, its frame their visual bounds, with the encoder's
     /// warnings; `None` when there are none.
     pub fn emf(&self) -> Result<Option<vectorcraft_metafile::Output>> {
         let Some((doc, _)) = self.cropped() else { return Ok(None) };
-        let made = fileio::encode_all(&doc, "emf", &json!({}))?;
+        let made = cms::with_active(self.source_settings.color_spaces(), || fileio::encode_all(&doc, "emf", &json!({})))?;
         let (warnings, changes_look) = (made.notes(), made.metafile_changes_look);
         Ok(made.files.into_iter().next().map(|(_, bytes)| vectorcraft_metafile::Output { bytes, warnings, changes_look }))
     }

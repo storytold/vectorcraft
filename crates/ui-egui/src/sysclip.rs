@@ -1110,7 +1110,7 @@ impl VectorcraftApp {
         if !self.clipboard.readable_any_time() {
             if self.session.prefs.copy_as_svg
                 && !svg_refused
-                && let Some(svg) = snapshot.svg()
+                && let Some(svg) = snapshot.quick_svg()
             {
                 // A failed or fenced write leaves the clipboard as it was, and there is no worker to tell.
                 let _ = self.clipboard.copy(ClipCopy::new([Flavor::text(&svg).into()]).local(snapshot));

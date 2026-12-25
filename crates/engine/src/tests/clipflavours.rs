@@ -171,6 +171,51 @@ fn a_copied_pdf_has_the_documents_color_mode_and_effect_resolution() {
     assert_eq!((doc.color_mode, doc.raster_effects_ppi), (vectorcraft_doc::ColorMode::Rgb, 72.0));
 }
 
+/// The PNG and SVG of a copy show its colors through the profile assigned to the document it came
+/// from, whichever document is in front while they are made.
+#[test]
+fn a_copys_png_and_svg_show_colors_through_the_documents_own_profile() {
+    use vectorcraft_color::cms;
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 200, "height": 100, "colorMode": "cmyk"}));
+    run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20}));
+    run(&mut s, "paint.setFill", json!({"color": {"c": 0.9, "m": 0.2, "y": 0.1, "k": 0.1}}));
+    run(&mut s, "edit.copy", json!({}));
+    s.clipboard.source_settings.color_profiles.cmyk = Some(cms::FOGRA51_CMYK.into());
+    let made = |front: &str| {
+        cms::with_active(cms::for_document(None, Some(front)), || {
+            let (png, ..) = s.clipboard.png(1.0).unwrap().unwrap();
+            (png, s.clipboard.svg().unwrap())
+        })
+    };
+    let own = made(cms::FOGRA51_CMYK);
+    assert_eq!(made(cms::GENERIC_CMYK), own);
+    let hex = |name: &str| cms::with_active(cms::for_document(None, Some(name)), || vectorcraft_color::Color::cmyk(0.9, 0.2, 0.1, 0.1).to_hex());
+    assert_ne!(hex(cms::FOGRA51_CMYK), hex(cms::GENERIC_CMYK), "the profiles show the color differently");
+    assert!(own.1.contains(&hex(cms::FOGRA51_CMYK)), "{}", own.1);
+}
+
+/// The image an effect draws in the PDF of a copy has its colors converted through the profile of
+/// the document it came from too, not the front document's.
+#[test]
+fn an_effects_image_in_a_copied_pdf_ignores_the_front_documents_profile() {
+    use vectorcraft_color::cms;
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 200, "height": 100, "colorMode": "cmyk"}));
+    run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20}));
+    run(&mut s, "paint.setFill", json!({"color": {"c": 0.9, "m": 0.2, "y": 0.1, "k": 0.1}}));
+    run(&mut s, "effect.apply", json!({"effect": "sharpen.unsharpMask"}));
+    run(&mut s, "edit.copy", json!({}));
+    let images = |front: &str| -> Vec<String> {
+        let (pdf, _) = cms::with_active(cms::for_document(None, Some(front)), || s.clipboard.pdf()).unwrap().unwrap();
+        let text = String::from_utf8_lossy(&pdf).into_owned();
+        text.split("/Subtype/Image").skip(1).map(|t| t.split("endstream").next().unwrap_or(t).to_string()).collect()
+    };
+    let generic = images(cms::GENERIC_CMYK);
+    assert!(!generic.is_empty(), "the effect is an image");
+    assert_eq!(images(cms::FOGRA51_CMYK), generic);
+}
+
 #[test]
 fn the_png_and_pdf_say_when_an_image_or_a_font_is_missing() {
     const NOTE: &str = "an image couldn't be decoded and is missing from the picture";

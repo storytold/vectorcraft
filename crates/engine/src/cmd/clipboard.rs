@@ -213,6 +213,11 @@ impl SourceSettings {
         }
     }
 
+    /// The color spaces the document draws through, whichever document is in front.
+    pub(super) fn color_spaces(&self) -> Arc<vectorcraft_color::cms::Cms> {
+        vectorcraft_color::cms::for_document(self.color_profiles.rgb.as_deref(), self.color_profiles.cmyk.as_deref())
+    }
+
     /// Settings read from another process, within the limits a document's file is held to.
     fn within_limits(mut self) -> Self {
         let around = self.raster_effects.add_around;
@@ -732,10 +737,26 @@ impl Clipboard {
 
     /// The objects as standalone SVG (`None` when there are none).
     pub fn svg(&self) -> Option<String> {
+        self.svg_of(self.shown_document())
+    }
+
+    /// [`Self::svg`] with the effects drawn as pixels at 72 ppi, for a Copy that has to make the
+    /// markup at once and has no other format to offer.
+    pub fn quick_svg(&self) -> Option<String> {
+        let mut d = self.shown_document();
+        d.raster_effects_ppi = 72.0;
+        self.svg_of(d)
+    }
+
+    /// `d`, the clipboard's document, as SVG, its colors converted through its own profiles.
+    fn svg_of(&self, d: Document) -> Option<String> {
         if !self.has_art() {
             return None;
         }
-        let mut d = self.shown_document();
+        vectorcraft_color::cms::with_active(self.source_settings.color_spaces(), || self.svg_in_active_spaces(d))
+    }
+
+    fn svg_in_active_spaces(&self, mut d: Document) -> Option<String> {
         // Sized in the source document's units, so SVG readers that treat unitless lengths as
         // CSS pixels (96 per inch) read a millimeter document's art at its size.
         d.units = self.units;

@@ -108,9 +108,14 @@ pub(super) struct Writer<'a> {
 impl<'a> Writer<'a> {
     pub(super) fn new(clip: &'a Clipboard, offer_limit: usize) -> Self {
         let generator = Generator { app: "VectorCraft".into(), version: env!("CARGO_PKG_VERSION").into() };
+        // Colors convert through [`Self::color_spaces`], not through the profiles assigned to it.
+        let mut doc = clip.shown_document();
+        doc.color_profiles = Default::default();
+        // Expanded fallbacks hold their effects as images: at most as fine as [`Self::rendered`]'s.
+        doc.raster_effects_ppi = doc.raster_effects_ppi.min(FALLBACK_SCALE * 72.0);
         let mut w = Self {
             clip,
-            doc: clip.to_document(),
+            doc,
             payload: Payload::new(generator),
             next_id: 0,
             text_frames: HashMap::new(),
