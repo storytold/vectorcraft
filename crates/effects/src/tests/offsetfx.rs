@@ -45,6 +45,12 @@ fn a_hole_stays_beside_a_subpath_that_winds_the_other_way() {
 }
 
 #[test]
+fn a_small_hole_stays_in_a_large_shape() {
+    let out = effect("M0 0h12000v12000h-12000zM100 100h.2v.2h-.2z", FillRule::EvenOdd, 0.05);
+    assert_eq!(out.winding(Point::new(100.1, 100.1)), 0);
+}
+
+#[test]
 fn an_inset_is_not_cut_along_edges_inside_the_fill() {
     // The second square touches the first: the edge they share doesn't show.
     for (d, area) in [(NESTED, 74.0 * 74.0), ("M10 10h40v40h-40zM50 10h40v40h-40z", 74.0 * 34.0)] {

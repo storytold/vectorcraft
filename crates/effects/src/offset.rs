@@ -1,7 +1,7 @@
 //! Offset Path of the area a path fills.
 
 use craft_geom::{FillRule, PathData, SubPath};
-use craft_pathops::{Join, PathOpsError, try_area, try_normalize, try_offset_path};
+use craft_pathops::{DEFAULT_PRECISION, Join, PathOpsError, try_area, try_normalize, try_offset_path};
 
 /// [`try_offset_path`] of the area that `rule` fills on the page. That function fills the closed
 /// subpaths by the non-zero rule and insets from every one of their edges. Where that isn't what
@@ -32,7 +32,9 @@ fn fill_outline(path: &PathData, rule: FillRule, inset: bool) -> Result<Option<P
     }
     let same_area = rule == FillRule::NonZero || {
         let filled = try_area(&closed, rule)?;
-        (try_area(&closed, FillRule::NonZero)? - filled).abs() <= 1e-9 * filled
+        // At most the area of the smallest hole that path operations keep, however large the path is.
+        let rounding = (1e-9 * filled).min(DEFAULT_PRECISION * DEFAULT_PRECISION);
+        (try_area(&closed, FillRule::NonZero)? - filled).abs() <= rounding
     };
     if same_area && !inset {
         return Ok(None);
