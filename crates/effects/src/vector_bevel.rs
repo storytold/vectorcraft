@@ -172,7 +172,9 @@ pub fn vector_bevel_art(d: &Document, n: &Node) -> Option<Node> {
     let fx = &n.appearance.effects[at];
     let opts = VectorBevel::from_params(&fx.params);
     let before_geom: Vec<Effect> = n.appearance.effects[..at].iter().filter(|e| e.visible && crate::is_geometry(&e.id)).cloned().collect();
-    let kept_after: Vec<Effect> = n.appearance.effects[at + 1..].iter().filter(|e| e.visible && e.id != VECTOR_BEVEL).cloned().collect();
+    let after_geom: Vec<Effect> = n.appearance.effects[at + 1..].iter().filter(|e| e.visible && crate::is_geometry(&e.id)).cloned().collect();
+    let after_non_geom: Vec<Effect> =
+        n.appearance.effects[at + 1..].iter().filter(|e| e.visible && e.id != VECTOR_BEVEL && !crate::is_geometry(&e.id)).cloned().collect();
     let before_raster: Vec<Effect> = n.appearance.effects[..at].iter().filter(|e| e.visible && crate::is_raster(&e.id)).cloned().collect();
     let mut base_node = n.clone();
     base_node.appearance.effects.clear();
@@ -186,7 +188,8 @@ pub fn vector_bevel_art(d: &Document, n: &Node) -> Option<Node> {
                 path.clone()
             } else {
                 let bounds = path.bounds().unwrap_or_default();
-                crate::apply_geometry(&before_geom, path, bounds)
+                let ctx = source_geom_ctx(&base_node, *rule);
+                crate::apply_geometry_with(&before_geom, path, bounds, &ctx)
             };
             let mut cap_source = base_node.clone();
             if let NodeKind::Path { path: cp, .. } = &mut cap_source.kind {
@@ -206,7 +209,8 @@ pub fn vector_bevel_art(d: &Document, n: &Node) -> Option<Node> {
                 merged
             } else {
                 let bounds = merged.bounds().unwrap_or_default();
-                crate::apply_geometry(&before_geom, &merged, bounds)
+                let ctx = source_geom_ctx(&base_node, *rule);
+                crate::apply_geometry_with(&before_geom, &merged, bounds, &ctx)
             };
             let mut cap_source = solid_node(NodeId(0), geom.clone(), *rule, color);
             cap_source.appearance = base_node.appearance.clone();
@@ -234,6 +238,7 @@ pub fn vector_bevel_art(d: &Document, n: &Node) -> Option<Node> {
                 let mut sub = outlined;
                 sub.appearance.effects.extend(before_geom);
                 sub.appearance.effects.push(fx.clone());
+                sub.appearance.effects.extend(after_geom);
                 if let Some(mut art) = vector_bevel_art(d, &sub) {
                     art.id = n.id;
                     art.opacity = n.opacity;
@@ -245,7 +250,7 @@ pub fn vector_bevel_art(d: &Document, n: &Node) -> Option<Node> {
                     art.knockout_shape = n.knockout_shape;
                     art.name = n.name.clone();
                     art.extras_mut().mask = n.extras().mask.clone();
-                    art.appearance.effects = before_raster.into_iter().chain(kept_after).collect();
+                    art.appearance.effects = before_raster.into_iter().chain(after_non_geom).collect();
                     return Some(art);
                 }
             }
@@ -256,6 +261,10 @@ pub fn vector_bevel_art(d: &Document, n: &Node) -> Option<Node> {
         return None;
     }
     let mut g = Node::new(n.id, NodeKind::Group { children, clip: is_clip });
+    if !after_geom.is_empty() {
+        let bounds = g.visual_bounds().unwrap_or_default();
+        apply_after_geometry(&mut g, &after_geom, bounds, n.id.0);
+    }
     g.opacity = n.opacity;
     g.blend = n.blend;
     g.visible = n.visible;
@@ -265,8 +274,31 @@ pub fn vector_bevel_art(d: &Document, n: &Node) -> Option<Node> {
     g.knockout_shape = n.knockout_shape;
     g.name = n.name.clone();
     g.extras_mut().mask = n.extras().mask.clone();
-    g.appearance.effects = before_raster.into_iter().chain(kept_after).collect();
+    g.appearance.effects = before_raster.into_iter().chain(after_non_geom).collect();
     Some(g)
+}
+
+fn source_geom_ctx(n: &Node, rule: FillRule) -> crate::GeomContext<'_> {
+    let stroke = n.appearance.items.iter().rev().find_map(|item| match item {
+        vectorcraft_doc::AppearanceItem::Stroke(s) if s.visible && !s.paint.is_none() => Some(s),
+        _ => None,
+    });
+    crate::GeomContext { stroke, rule, seed: n.id.0, appearance: Some(&n.appearance), ..crate::GeomContext::default() }
+}
+
+fn apply_after_geometry(node: &mut Node, effects: &[Effect], bounds: craft_geom::Rect, seed: u64) {
+    let ctx = crate::GeomContext { seed, ..crate::GeomContext::default() };
+    match &mut node.kind {
+        NodeKind::Path { path, .. } => {
+            *path = crate::apply_geometry_with(effects, path, bounds, &ctx);
+        }
+        NodeKind::Group { children, .. } => {
+            for c in children {
+                apply_after_geometry(Arc::make_mut(c), effects, bounds, seed);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Extract the solid RGB-convertible base color from `n`'s topmost visible fill (resolving linked

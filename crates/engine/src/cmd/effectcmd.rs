@@ -2388,10 +2388,22 @@ fn expanded_art(
         return Some(m);
     }
     // Vector Bevel: the object becomes its shaded bevel facet group with fresh ids of its own.
-    if let Some(mut m) = effects::vector_bevel_art(d, &n) {
+    // Wrapped in `try_complete` so unavailable preceding plug-in effects leave the object untouched.
+    let Some(bevel) = raster.try_complete(|_| effects::vector_bevel_art(d, &n)) else {
+        leave(d, out, raster);
+        return None;
+    };
+    if let Some(mut m) = bevel {
         let mut seen = std::collections::HashSet::from([id]);
         for c in m.children_mut().into_iter().flatten() {
             effects::fresh_ids(d, Arc::make_mut(c), &mut seen);
+        }
+        if !m.appearance.effects.is_empty() {
+            let expanded = expanded_art(d, m, brushes, skip, out, raster);
+            if expanded.is_none() {
+                leave(d, out, raster);
+            }
+            return expanded;
         }
         return Some(m);
     }
