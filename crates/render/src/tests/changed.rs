@@ -757,6 +757,55 @@ fn moving_an_anchor_changes_all_of_the_curve_its_segment_runs_on_into() {
     redraw(&old, &new);
 }
 
+/// All of a stroke thinner than a pixel is outlined another way when its path gets its first curve or
+/// loses its last one, when a closed subpath becomes as narrow as the stroke, and, with inner lobes
+/// trimmed, when a curve turns tightly. Such an edit changes the whole path, and any other one only
+/// what is round the anchors that moved.
+#[test]
+fn a_moved_anchor_that_outlines_all_of_a_thin_stroke_another_way_changes_the_whole_path() {
+    use crate::effects::stroke::with_trim_inner_lobes;
+    // The path runs down through this point, away from its curve and its triangle.
+    let far = Point::new(100.0, 60.0);
+    // Its second segment has the handles `handles`, and its closed triangle is `tall` points tall.
+    let shape = |d: &Document, id: NodeId, handles: [(f64, f64); 2], tall: f64| {
+        let mut d = d.clone();
+        if let NodeKind::Path { path, .. } = &mut d.node_mut(id).unwrap().kind {
+            let [out, back] = handles.map(Point::from);
+            (path.subpaths[0].anchors[1].h_out, path.subpaths[0].anchors[2].h_in) = (out, back);
+            path.subpaths[1].anchors[2] = Anchor::corner(Point::new(45.0, 50.0 + tall));
+        }
+        d
+    };
+    let gentle = [(23.0, 24.0), (27.0, 24.0)];
+    // A line has its handles on its ends.
+    let line = [(20.0, 20.0), (30.0, 20.0)];
+    let start = [(10.0, 20.0), line[0], line[1]];
+    for (what, weight, handles, tall, whole, whole_trimmed) in [
+        ("the last curve becomes a line", 0.75, line, 8.0, true, true),
+        ("the last curve of a wider stroke becomes a line", 2.0, line, 8.0, false, false),
+        ("a curve stays a curve", 0.75, [(23.0, 25.0), (27.0, 24.0)], 8.0, false, false),
+        ("the triangle becomes flat", 0.75, gentle, 0.5, true, true),
+        ("the triangle becomes lower", 0.75, gentle, 6.0, false, false),
+        ("a curve turns tightly", 0.75, [(45.0, 24.0), (27.0, 24.0)], 8.0, false, true),
+    ] {
+        let (mut base, id) = path_with_a_run(&start, [(100.0, 25.0), (100.0, 70.0)], false, |st| st.width = weight);
+        if let NodeKind::Path { path, .. } = &mut base.node_mut(id).unwrap().kind {
+            let triangle = [(40.0, 50.0), (50.0, 50.0), (45.0, 58.0)].map(|p| Anchor::corner(Point::from(p)));
+            path.subpaths.push(SubPath::new(triangle.to_vec(), true));
+        }
+        let (old, new) = (shape(&base, id, gentle, 8.0), shape(&base, id, handles, tall));
+        for (trim, whole) in [(false, whole), (true, whole_trimmed)] {
+            with_trim_inner_lobes(trim, || {
+                for (from, to) in [(&old, &new), (&new, &old)] {
+                    let a = area(Renderer::new().changed_at(from, to, &RenderOptions::default(), 1.0));
+                    assert_eq!(a.contains(far), whole, "{what}, trimmed {trim}: {a:?}");
+                    redraw(from, to);
+                }
+            });
+        }
+    }
+}
+
 /// A corner whose handle lies closer to it than a millionth of a point, so that its direction can be
 /// read in two ways, gets all the room the miter limit allows, and one with a longer handle no more
 /// than its miter.

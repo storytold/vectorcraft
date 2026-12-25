@@ -520,11 +520,62 @@ pub(crate) fn widened_box(n: &Node, px: f64) -> Option<Rect> {
     let painted = n.appearance.stroked_bounds_by(bounds, |st| {
         let width = drawn_width(st, px, closed);
         let align = if closed && st.align == StrokeAlign::Inside { StrokeAlign::Inside } else { StrokeAlign::Center };
+        // A stroke thinner than a pixel, whose curves are drawn as lines, has the miters of the curves
+        // too ([`crate::stroke::outline`]).
         StrokeLayer { width, align, ..st.clone() }.bounds_on(&path, bounds)
     });
     // A stroke that does not need the path's shape is measured at its own weight, up to half an
     // output pixel less than it draws.
     Some(painted.inflate(px, px))
+}
+
+/// `bounds`, the cull bounds of `n`, grown by what its paths and compound paths with curves
+/// ([`members`]) paint past them with strokes drawn thinner than a pixel at `px` points per output
+/// pixel. The lines such a stroke's curves are drawn with can lie a little outside the curves, which
+/// the cull bounds are measured along. The same bounds when `px` is 0: nothing is known of the lines.
+fn grown_by_thin_curves(n: &Node, bounds: Rect, px: f64) -> Rect {
+    let (mut past, mut painted) = (0.0, None);
+    thin_curves(n, px, &mut past, &mut painted);
+    let grown = bounds.inflate(past, past);
+    painted.map_or(grown, |p| grown.union(p))
+}
+
+/// Measure the thin strokes along curves in `n` for [`grown_by_thin_curves`]: the farthest that those
+/// with a short reach ([`is_long_reach`]) can paint past their paths, which costs no measurement
+/// along them, into `past`, and the box of the paths with a longer one ([`widened_box`]) into
+/// `painted`.
+fn thin_curves(n: &Node, px: f64, past: &mut f64, painted: &mut Option<Rect>) {
+    if px <= 0.0 {
+        return;
+    }
+    if let Some(children) = members(n) {
+        for c in children.iter().filter(|c| c.visible) {
+            let _mode = enter_layer(c);
+            // A layer in Outline view draws no strokes.
+            if !LayerMode::now().is_some_and(|m| m.outline) {
+                thin_curves(c, px, past, painted);
+            }
+        }
+        return;
+    }
+    let closed = ends_closed(n);
+    let drawn = n.appearance.painted_strokes().filter(|st| st.width > 0.0).map(|st| (st, drawn_width(st, px, closed)));
+    let reaches = drawn.filter(|(_, width)| *width < px).map(|(st, width)| StrokeLayer { width, align: StrokeAlign::Center, ..st.clone() }.reach());
+    let Some(reach) = reaches.reduce(f64::max) else { return };
+    let curved = |p: &craft_geom::PathData| p.subpaths.iter().any(|s| (0..s.segment_count()).any(|k| !s.segment_is_line(k)));
+    let curved = match &n.kind {
+        NodeKind::Path { path, .. } => curved(path),
+        NodeKind::Compound { children, .. } => children.iter().filter_map(|c| c.path_data()).any(curved),
+        _ => false,
+    };
+    if !curved {
+        return;
+    }
+    if !is_long_reach(reach, px) {
+        *past = past.max(reach);
+    } else if let (Some(drawn), Some(path)) = (widened_box(n, px), n.geometric_bounds()) {
+        *painted = craft_geom::union_opt(*painted, Some(drawn.intersect(path.inflate(LONGEST_SPIKE, LONGEST_SPIKE))));
+    }
 }
 
 /// The width that stroke `st` of a path or compound path is drawn with, centered on its path, at `px`
@@ -992,7 +1043,10 @@ impl Diff<'_, '_> {
             && !within_a_pixel(old, self.px)
             && !within_a_pixel(new, self.px)
         {
-            if m.moved <= FEW_MOVED && m.anchors >= MANY_ANCHORS {
+            if m.whole {
+                self.add_old(Some(old));
+                self.add_new(Some(new));
+            } else if m.moved <= FEW_MOVED && m.anchors >= MANY_ANCHORS {
                 self.add(m.area());
             } else {
                 // The object's box before and after holds every pixel that changed too, and so
@@ -1038,15 +1092,22 @@ impl Diff<'_, '_> {
         (self.reach.past_bounds(symbols, n).0 - 2.0 * self.px).max(0.0)
     }
 
-    /// The cull bounds of `n` of the `side` version, through the renderer when there is one, with
-    /// what its strokes drawn wider than their weight paint past them ([`Self::past`]); `None` when
-    /// it draws nothing ([`Self::unseen`]), as nothing is measured to draw it.
+    /// The cull bounds of `n` of the `side` version, with what its strokes drawn wider than their
+    /// weight ([`Self::drawn_bounds`]) and those thinner than a pixel ([`grown_by_thin_curves`]) paint
+    /// past them; `None` when it draws nothing ([`Self::unseen`]), as nothing is measured to draw it.
     fn bounds(&mut self, side: Side, n: &Arc<Node>) -> Option<Rect> {
         if self.unseen(side, n) {
             return None;
         }
         // A layer is measured in the mode its Layer Options draw it in.
         let _mode = enter_layer(n);
+        let b = self.drawn_bounds(side, n)?;
+        Some(grown_by_thin_curves(n, b, self.stroke_px()))
+    }
+
+    /// The cull bounds of `n` of the `side` version, through the renderer when there is one, with
+    /// what its strokes drawn wider than their weight paint past them ([`Self::past`]).
+    fn drawn_bounds(&mut self, side: Side, n: &Arc<Node>) -> Option<Rect> {
         let Diff { old, new, renderer, px, .. } = self;
         let symbols = match side {
             Side::Old => old,
@@ -1192,11 +1253,12 @@ fn within_a_pixel(n: &Node, px: f64) -> bool {
 /// place, with as many anchors in each subpath, each closed or open as before), its strokes drawn as
 /// wide as at `px` points per output pixel (0: at their own weight). Outside [`MovedAnchors::area`]
 /// and [`MovedAnchors::room`] the path's segments, their fill and their strokes' joints stay as they
-/// were. None when anything else changed, when it paints with something its whole shape decides
-/// (effects, an opacity mask, a paint other than a solid color, dashes, a width profile, arrowheads
-/// or a brush), when more than [`FEW_MOVED`] anchors that span most of it moved ([`MOST_SPANNED`]),
-/// when a coordinate measured is not finite or larger in size than [`MOVED_LIMIT`], or when more than
-/// [`MOST_PASSED`] segments without length lie beside a moved anchor.
+/// were, unless [`MovedAnchors::whole`] is set. None when anything else changed, when it paints with
+/// something its whole shape decides (effects, an opacity mask, a paint other than a solid color,
+/// dashes, a width profile, arrowheads or a brush), when more than [`FEW_MOVED`] anchors that span
+/// most of it moved ([`MOST_SPANNED`]), when a coordinate measured is not finite or larger in size
+/// than [`MOVED_LIMIT`], or when more than [`MOST_PASSED`] segments without length lie beside a moved
+/// anchor.
 fn moved_anchors(old: &Node, new: &Node, px: f64) -> Option<MovedAnchors> {
     if !same_but_anchors(old, new) || !local_paint(old) {
         return None;
@@ -1243,7 +1305,7 @@ fn moved_anchors(old: &Node, new: &Node, px: f64) -> Option<MovedAnchors> {
     let closed = ends_closed(old);
     let drawn = |st: &StrokeLayer| StrokeLayer { width: drawn_width(st, px, closed), align: StrokeAlign::Center, ..st.clone() };
     let strokes = old.appearance.painted_strokes().filter(|st| st.width > 0.0).map(drawn).collect();
-    let mut m = MovedAnchors { px, strokes, points: None, spikes: None, room: None, moved, anchors };
+    let mut m = MovedAnchors { px, strokes, points: None, spikes: None, room: None, whole: false, moved, anchors };
     for (a, b) in paths {
         m.add(a, b)?;
     }
@@ -1339,6 +1401,9 @@ struct MovedAnchors {
     spikes: Option<Rect>,
     /// Room for the spikes that were not measured, as far as the miter limit lets them reach.
     room: Option<Rect>,
+    /// Whether all of a thin stroke can draw differently, not only near those anchors
+    /// ([`Self::outlined_anew`]).
+    whole: bool,
     /// How many anchors moved, and how many the path has.
     moved: usize,
     anchors: usize,
@@ -1359,6 +1424,7 @@ impl MovedAnchors {
     /// [`MOVED_LIMIT`], or when [`Self::joints`] gives None.
     fn add(&mut self, a: &craft_geom::PathData, b: &craft_geom::PathData) -> Option<()> {
         for (x, y) in a.subpaths.iter().zip(&b.subpaths) {
+            self.whole |= self.outlined_anew(x, y);
             let n = x.anchors.len();
             for i in (0..n).filter(|&i| x.anchors[i] != y.anchors[i]) {
                 // The anchors before and after it, round the end of an open subpath too: its fill
@@ -1374,6 +1440,30 @@ impl MovedAnchors {
             }
         }
         Some(())
+    }
+
+    /// Can the anchors that moved from subpath `x` to `y` change how the whole of a stroke thinner than
+    /// a pixel is outlined ([`crate::stroke::outline`])? Its curves are drawn as lines when it has some,
+    /// unless a closed subpath is no wider or taller than the stroke or trimming removes an inner lobe.
+    /// Otherwise the stroke is fitted along its curves, and its joins differ slightly everywhere. So a
+    /// segment that turns from a line into a curve or back counts, and so do a narrow subpath and, with
+    /// trimming on, a tight turn that moved.
+    fn outlined_anew(&self, x: &craft_geom::SubPath, y: &craft_geom::SubPath) -> bool {
+        let thin = self.strokes.iter().map(|st| st.width).filter(|&w| self.px <= 0.0 || w < self.px);
+        let Some(width) = thin.reduce(f64::max) else { return false };
+        if x.anchors == y.anchors {
+            return false;
+        }
+        let trims = crate::effects::stroke::trims_inner_lobes();
+        let tight = |sp: &craft_geom::SubPath, k: usize| {
+            trims && !sp.segment_is_line(k) && crate::effects::stroke::curve_may_have_inner_lobe(sp.segment(k), width / 2.0)
+        };
+        let n = x.anchors.len();
+        (0..x.segment_count())
+            .filter(|&k| [k, (k + 1) % n].iter().any(|&i| x.anchors[i] != y.anchors[i]))
+            .any(|k| x.segment_is_line(k) != y.segment_is_line(k) || tight(x, k) || tight(y, k))
+            || narrow(x, width)
+            || narrow(y, width)
     }
 
     fn point(&mut self, p: Point) -> Option<()> {
@@ -1443,6 +1533,14 @@ impl MovedAnchors {
         }
         if joined { Some(()) } else { self.whole(b) }
     }
+}
+
+/// Can the lines that draw `sp` for a stroke `width` wide span no more than `width` across or down
+/// when it is closed, or no length when it is open? They come within a third of `width` of the box
+/// of its anchors, so a closed subpath counts up to half as much again as `width`.
+fn narrow(sp: &craft_geom::SubPath, width: f64) -> bool {
+    let all = sp.anchors.iter().map(|a| Rect::from_points(a.p, a.p)).reduce(|a, b| a.union(b));
+    all.is_some_and(|r| if sp.closed { r.width().min(r.height()) <= width * 1.5 } else { r.width().max(r.height()) <= 0.0 })
 }
 
 /// The segment of `sp`, which has some, before segment `k`, or the one that ends at anchor `k`: round

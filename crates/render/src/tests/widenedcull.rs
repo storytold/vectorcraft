@@ -135,6 +135,67 @@ fn a_miter_from_an_object_outside_the_view_is_drawn() {
     }
 }
 
+/// The corner with a second segment that curves from it, toward (62, `toward`), back over the first.
+fn curved_corner(d: &mut Document, miter_limit: f64, toward: f64) -> Node {
+    let mut n = corner(d, miter_limit);
+    if let NodeKind::Path { path, .. } = &mut n.kind {
+        path.subpaths[0].anchors[1].h_out = Point::new(62.0, toward);
+        path.subpaths[0].anchors[2] = Anchor { h_in: Point::new(68.0, 49.0), ..Anchor::corner(Point::new(72.0, 38.0)) };
+    }
+    n
+}
+
+/// An edit of a curved path whose stroke is thinner than a pixel, but not drawn wider, redraws the
+/// miter at its corner: when the path or its group is deleted, and when its curve becomes a line. At
+/// 0.75 pt that miter ends at x 39.6. In the blunter corner, with a miter limit that keeps its reach
+/// under 16 pixels, it ends at x 46.8.
+#[test]
+fn an_edit_of_a_thin_curve_redraws_the_miter_at_its_corner() {
+    for (limit, toward, grouped) in [(150.0, 50.7, false), (150.0, 50.7, true), (42.0, 51.0, false), (42.0, 51.0, true)] {
+        let old = page(|d| {
+            let mut n = curved_corner(d, limit, toward);
+            n.appearance.stroke_mut().unwrap().width = 0.75;
+            if grouped { Node::group(d.alloc_id(), vec![Arc::new(n)]) } else { n }
+        });
+        let top = &old.layers[0].children().unwrap()[0];
+        let path_id = top.children().map_or(top.id, |c| c[0].id);
+        let mut deleted = old.clone();
+        deleted.remove(top.id).unwrap();
+        let mut straight = old.clone();
+        if let NodeKind::Path { path, .. } = &mut straight.node_mut(path_id).unwrap().kind {
+            for a in &mut path.subpaths[0].anchors {
+                (a.h_in, a.h_out) = (a.p, a.p);
+            }
+        }
+        for (what, new) in [("deleted", &deleted), ("made straight", &straight)] {
+            assert_covers_the_change(&old, new, Affine::IDENTITY, &on_white(), &format!("{what}, miter limit {limit}, in a group: {grouped}"));
+        }
+    }
+}
+
+/// A thin stroke's curves are drawn as lines, which can meet at a sharper corner than the curves do.
+/// The stroke has the miter of the curves there. Its box holds that miter, and a tile that only the
+/// miter reaches into draws it.
+#[test]
+fn a_thin_curves_miter_is_the_one_its_box_holds() {
+    let opts = on_white();
+    let d = page(|d| curved_corner(d, 150.0, 50.7));
+    let n = &d.layers[0].children().unwrap()[0];
+    let drawn = vectorcraft_doc::StrokeLayer { width: 0.5, ..n.appearance.stroke().unwrap().clone() };
+    let curves = n.stroke_path().unwrap();
+    let outline = crate::stroke::outline(&curves, &drawn, 0.5, 0.25).bounding_box();
+    // The miter of the curves ends at x 44.7. One at the angle of the lines would end at x 31.6.
+    let of_curves = drawn.bounds_on(&curves, n.geometric_bounds().unwrap());
+    assert!(of_curves.x0 > 44.0 && outline.x0 > 44.0 && outline.x0 < 46.0, "{of_curves:?}, drawn {outline:?}");
+    let measured = crate::changed::widened_box(n, 1.0).unwrap();
+    assert!(measured.contains_rect(outline), "{measured:?} holds {outline:?}");
+
+    let whole = Renderer::new().render(&d, PAGE, PAGE, Affine::IDENTITY, &opts);
+    assert!(whole.pixel(49, 50)[0] < 230, "the miter reaches pixel (49, 50): {:?}", whole.pixel(49, 50));
+    assert_eq!(whole.pixel(39, 50), [255; 4], "past the miter");
+    assert_tiles_match(&mut Renderer::new(), &d, Affine::IDENTITY, &opts, &whole, "a thin curve's corner");
+}
+
 /// `count` black squares, 8 pt wide and 10 pt apart, below the corner in the one layer.
 fn with_squares(count: u32) -> Document {
     let mut d = page(|d| corner(d, 100.0));
@@ -401,7 +462,7 @@ fn moving_an_object_redraws_its_whole_miter() {
 
 /// Two curves that meet at (55, 50.5) and bend toward each other, each leaving that point `rise` up or
 /// down for every 20 points to the right, stroked `width` pt wide with a miter limit of 500.
-fn curved_corner(d: &mut Document, rise: f64, width: f64) -> Node {
+fn corner_of_two_curves(d: &mut Document, rise: f64, width: f64) -> Node {
     let (corner, end) = (Point::new(55.0, 50.5), Vec2::new(40.0, 8.0 - 2.0 * rise));
     let anchors = vec![
         Anchor::corner(corner + end),
@@ -424,7 +485,7 @@ fn the_miter_at_a_corner_of_thin_curves_is_drawn_no_longer_than_its_box() {
     for (what, rise, miter) in [("curves that touch", 0.0, false), ("curves that cross", 0.4, true)] {
         for width in [0.01, 0.5] {
             let what = format!("{what}, {width} pt wide");
-            let old = page(|d| curved_corner(d, rise, width));
+            let old = page(|d| corner_of_two_curves(d, rise, width));
             let whole = Renderer::new().render(&old, PAGE, PAGE, Affine::IDENTITY, &opts);
             assert_eq!(whole.pixel(48, 50)[0] < 230, miter, "{what}: a miter reaches pixel (48, 50): {:?}", whole.pixel(48, 50));
             assert_eq!(whole.pixel(38, 50), [255; 4], "{what}: past the miter");

@@ -5,9 +5,9 @@ use vectorcraft_doc::stroke_geometry::stretched::STROKED_FILL;
 use super::entry::{INTENT_KEY, INVISIBLE_TEXT_NOTE, MAX_NESTED, OUTLINED_TEXT_NOTE, UNSORTED, WHITE_KEY};
 use super::state::{
     Builder, Decoded, Frame, FrameKind, GlyphRun, blend, fill_rule, gray_png, line_width, mean_scale, opacity_in_range, resize_alpha, rgba_png,
-    same_outline, same_stroke, samples_png, stroke_layer, stroke_outline,
+    same_outline, samples_png, stroke_layer, stroke_outline,
 };
-use super::stretched::{DrawnLine, same_ctm};
+use super::stretched::DrawnLine;
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, BlendMode, ClipPath, Device, FillLayer, FillRule, Glyph, GlyphDrawMode, Image, ImageBlob,
     ImageData, Node, NodeKind, PathData, PathDrawMode, Pattern, Shape, SoftMask, clipped, extend_clip, is_rectangle, mesh_shading, tag_key,
@@ -166,7 +166,6 @@ impl<'a> Device<'a> for Builder<'_> {
     fn set_blend_mode(&mut self, blend_mode: craft::pdf::interpret::BlendMode) {
         let b = blend(blend_mode);
         if b != self.blend {
-            self.flush_glyphs();
             self.flush_text();
             self.blend = b;
         }
@@ -177,7 +176,7 @@ impl<'a> Device<'a> for Builder<'_> {
     }
 
     fn draw_path(&mut self, path: &BezPath, transform: Affine, paint: &craft::pdf::interpret::Paint<'a>, draw_mode: &PathDrawMode) {
-        self.flush_glyphs();
+        self.settle_strokes();
         self.flush_type3();
         let walked = self.walked(false);
         let mut bp = path.clone();
@@ -402,25 +401,12 @@ impl<'a> Device<'a> for Builder<'_> {
                 if self.type_glyph(o, transform * glyph_transform, transform, Some(paint), stroke.as_ref(), overprint) {
                     return;
                 }
-                // A line kept as outlines leaves them open: this glyph joins them.
+                // A line kept as outlines leaves them open: this glyph can join them.
                 self.end_text();
-                let mut bp = o.outline();
-                bp.apply_affine(transform * glyph_transform);
+                let mut path = o.outline();
+                path.apply_affine(transform * glyph_transform);
                 let (paint, opacity) = self.paint(paint, stroke.is_some(), self.walked(true));
-                let same = self.glyphs.as_ref().is_some_and(|r| {
-                    r.paint == paint
-                        && r.opacity == opacity
-                        && r.overprint == overprint
-                        && same_stroke(r.stroke.as_ref(), stroke.as_ref())
-                        && same_ctm(r.ctm, transform, stroke.is_some())
-                });
-                if !same {
-                    self.flush_glyphs();
-                    self.glyphs = Some(GlyphRun { path: BezPath::new(), paint, opacity, stroke, ctm: transform, overprint });
-                }
-                if let Some(r) = &mut self.glyphs {
-                    r.path.extend(bp.iter());
-                }
+                self.outline_glyph(GlyphRun { path, paint, opacity, stroke, ctm: transform, overprint, text: self.glyph_text(opacity) });
                 self.warn(OUTLINED_TEXT_NOTE);
             }
             Glyph::Type3(t3) => {
@@ -432,7 +418,6 @@ impl<'a> Device<'a> for Builder<'_> {
                 if self.type_type3_glyph(t3, transform * glyph_transform, transform, Some(paint), stroke.as_ref(), overprint) {
                     return;
                 }
-                self.flush_glyphs();
                 self.flush_text();
                 let cache_key = craft::pdf::interpret::CacheKey::cache_key(t3.as_ref());
                 let scope = Some(ImageScope::Type3(cache_key));
@@ -447,7 +432,6 @@ impl<'a> Device<'a> for Builder<'_> {
     }
 
     fn draw_image(&mut self, image: Image<'a, '_>, transform: Affine) {
-        self.flush_glyphs();
         self.flush_type3();
         self.flush_text();
         match image {
