@@ -1750,6 +1750,48 @@ fn review6_clip_frame_paint_splits_once() {
     assert!(n.clip_paint().stroke.is_none());
 }
 
+/// The fills of a clipping path or of clipping type hold its strokes as hidden strokes only when an
+/// Outline Stroke effect takes its settings from them.
+#[test]
+fn the_fills_of_a_clipping_object_keep_the_strokes_that_outline_stroke_takes() {
+    let outline = || crate::Effect { id: "path.outlineStroke".into(), params: serde_json::json!({}), visible: true };
+    let look = Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 8.0);
+    let plain = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), look);
+    assert!(plain.clip_paint().fill.unwrap().appearance.stroke().is_none(), "no effect takes the stroke");
+    let mut on_path = plain.clone();
+    on_path.appearance.effects.push(outline());
+    let mut on_fill = plain;
+    on_fill.appearance.items[0].effects_mut().push(outline());
+    for (what, path) in [("the path", on_path), ("the fill", on_fill)] {
+        let fill = path.clip_paint().fill.unwrap();
+        let stroke = fill.appearance.stroke().unwrap();
+        assert_eq!((stroke.visible, stroke.width), (false, 8.0), "{what}");
+        let again = fill.clip_paint();
+        assert!(again.stroke.is_none(), "{what}: the hidden stroke paints nothing");
+        assert_eq!(again.fill.unwrap(), fill, "{what}: the fills of the fills");
+    }
+
+    let mut t = crate::TextObject::point(Point::ZERO, "H", crate::CharStyle::default());
+    t.runs[0].style.stroke_width = 4.0;
+    t.runs.push(t.runs[0].clone());
+    t.runs[0].style.stroke = Paint::solid(Color::BLACK);
+    let weights = |n: &Node| {
+        let NodeKind::Text(t) = &n.kind else { panic!("expected text") };
+        assert!(t.runs.iter().all(|r| r.style.stroke.is_none()), "the fills paint no stroke");
+        t.runs.iter().map(|r| r.style.stroke_width).collect::<Vec<_>>()
+    };
+    let mut text = Node::new(NodeId(2), NodeKind::Text(Box::new(t)));
+    assert!(!text.clip_paint().fill.unwrap().extras().hidden_text_strokes);
+    text.appearance.effects.push(outline());
+    let fill = text.clip_paint().fill.unwrap();
+    assert!(fill.extras().hidden_text_strokes);
+    assert_eq!(weights(&fill), [4.0, 0.0], "only the first run has a stroke");
+    assert_eq!(fill.clip_paint().fill.unwrap(), fill, "the fills of the fills");
+    let NodeKind::Text(t) = &mut text.kind else { panic!("expected text") };
+    t.xf = Affine::scale_non_uniform(1.0, 2.0);
+    assert!(!text.clip_paint().fill.unwrap().extras().hidden_text_strokes, "type placed unevenly");
+}
+
 /// The groups made of type's frame, as a clipping path's background and apart from the characters,
 /// carry the type's effects but for its visible Pathfinder effects, which do nothing on type without
 /// 3D faces.
@@ -1772,22 +1814,29 @@ fn groups_of_a_type_path_leave_out_the_types_pathfinder_effects() {
     let background = n.clip_paint().background.unwrap();
     assert!(matches!(background.kind, NodeKind::Path { .. }), "the frame alone, in no group");
 
-    // The faces of a visible 3D effect are combined.
+    // The faces of a visible 3D effect are combined by a Pathfinder effect after it or before it,
+    // and the groups are marked to leave their flat pieces apart until then.
     let extrude = effect("threeD.extrude", true);
-    let faces = [extrude.clone(), add.clone()];
-    n.appearance.effects = faces.to_vec();
-    assert_eq!(n.separate_type_path().unwrap().appearance.effects, faces);
-    assert_eq!(n.clip_paint().background.unwrap().appearance.effects, faces);
+    for faces in [[extrude.clone(), add.clone()], [add.clone(), extrude.clone()]] {
+        n.appearance.effects = faces.to_vec();
+        for group in [n.separate_type_path().unwrap(), n.clip_paint().background.unwrap()] {
+            assert_eq!(group.appearance.effects, faces);
+            assert!(group.awaits_faces());
+        }
+    }
 
-    // An effect before the 3D effect would combine the flat type instead.
-    n.appearance.effects = vec![add, extrude.clone()];
-    assert_eq!(n.separate_type_path().unwrap().appearance.effects, [extrude]);
+    // A 3D effect on a fill of the type builds no faces from the frame.
+    n.appearance = Appearance::default_art().into();
+    n.appearance.items[0].effects_mut().push(extrude);
+    n.appearance.effects = vec![add];
+    assert!(n.separate_type_path().unwrap().appearance.effects.is_empty());
+    assert!(matches!(n.clip_paint().background.unwrap().kind, NodeKind::Path { .. }), "the flat frame, in no group");
 }
 
 /// The group that takes the place of one object leaves out its visible Pathfinder effects, unless a
-/// visible 3D effect builds faces for them to combine: from a path, a compound path, type, a symbol
-/// instance or a blend, but not from the other live objects. On a visible fill or stroke it does so
-/// only for the first three.
+/// visible 3D effect builds faces for them to combine: from a path, a compound path, type, a blend,
+/// an envelope or a repeat, but not from the other live objects. On a visible fill or stroke it does
+/// so only for the first three. The Pathfinder effects of a symbol instance do nothing on its faces either.
 #[test]
 fn effects_as_group_leave_out_pathfinder_effects_without_faces() {
     let effect = |id: &str, visible| crate::Effect { id: id.into(), params: serde_json::json!({}), visible };
@@ -1795,14 +1844,24 @@ fn effects_as_group_leave_out_pathfinder_effects_without_faces() {
     let (extrude, flat, shadow) = (effect("threeD.extrude", true), effect("threeD.extrude", false), effect("stylize.dropShadow", true));
     let square = || Arc::new(Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art()));
     let text = crate::TextObject::point(Point::ZERO, "H", crate::CharStyle::default());
+    let warp = crate::EnvelopeKind::Warp { style: "arc".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
+    let envelope = NodeKind::Envelope {
+        content: vec![square()],
+        kind: Box::new(warp),
+        fidelity: 100.0,
+        editing: false,
+        options: Default::default(),
+        frame: Box::new(Affine::IDENTITY),
+    };
     // Whether a 3D effect on the object, and one on its fill, build faces.
     let kinds = [
         ("path", square().kind.clone(), true, true),
         ("compound path", NodeKind::Compound { children: vec![square()], rule: FillRule::NonZero }, true, true),
         ("type", NodeKind::Text(Box::new(text)), true, true),
-        ("instance", NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY }, true, false),
+        ("instance", NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY }, false, false),
         ("blend", NodeKind::Blend { children: vec![square(), square()], spec: Box::default() }, true, false),
-        ("repeat", NodeKind::Repeat(RepeatSpec::grid(vec![square()], 2.0, 2.0)), false, false),
+        ("envelope", envelope, true, false),
+        ("repeat", NodeKind::Repeat(RepeatSpec::grid(vec![square()], 2.0, 2.0)), true, false),
         ("Intertwine group", NodeKind::Intertwine { children: vec![square(), square()] }, false, false),
     ];
     for (what, kind, on_object, on_fill) in kinds {
@@ -1824,6 +1883,43 @@ fn effects_as_group_leave_out_pathfinder_effects_without_faces() {
         fill.visible = false;
         assert!(n.effects_as_group().is_empty(), "{what}: a hidden fill has no faces");
     }
+}
+
+/// The group that takes an object's effects is marked as its flat pieces exactly when the object
+/// itself has a visible 3D effect and a visible Pathfinder effect is among those taken.
+#[test]
+fn a_group_that_takes_effects_is_marked_when_it_waits_for_faces() {
+    let effect = |id: &str, visible| crate::Effect { id: id.into(), params: serde_json::json!({}), visible };
+    let (add, extrude, hidden) = (effect("pathfinder.add", true), effect("threeD.extrude", true), effect("threeD.extrude", false));
+    let square = || Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    let taken = |from: &Node| {
+        let mut group = Node::group(NodeId(1), vec![Arc::new(square())]);
+        group.appearance.effects.push(effect("stylize.dropShadow", true));
+        // The mark of what it was made from is replaced.
+        group.extras_mut().object_pieces = true;
+        group.take_effects_as_group(from);
+        assert_eq!(group.appearance.effects, from.effects_as_group());
+        group.extras().object_pieces
+    };
+    for (effects, marked) in [
+        (vec![extrude.clone(), add.clone()], true),
+        (vec![add.clone(), extrude.clone()], true),
+        (vec![extrude.clone()], false),
+        (vec![add.clone()], false),
+        (vec![hidden, add.clone()], false),
+        (vec![], false),
+    ] {
+        let mut from = square();
+        from.appearance.effects = effects.clone();
+        assert_eq!(taken(&from), marked, "{effects:?}");
+    }
+
+    // The faces of a 3D effect on a fill are built from the object, not from the pieces.
+    let mut from = square();
+    from.appearance.effects = vec![add];
+    from.appearance.items[0].effects_mut().push(extrude);
+    assert_eq!(from.effects_as_group().len(), 1);
+    assert!(!taken(&from));
 }
 
 /// A translucent frame stroke is detected while character paint is opaque and object rows are empty.

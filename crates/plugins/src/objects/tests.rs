@@ -577,6 +577,22 @@ fn declared_type_input_has_bounded_runs_and_paragraph_styles() {
     }
 }
 
+/// The pixels of an image in an embedded RGB profile are the colors it shows, in sRGB.
+#[test]
+fn an_image_with_a_profile_gives_its_pixels_in_srgb() {
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image};
+    use vectorcraft_color::cms;
+    let (mut d, _, _, [_, embedded, ..]) = mixed();
+    let icc = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap().to_vec();
+    let numbers = [200u8, 40, 90, 128].repeat(2);
+    let img = Image::from_u8(2, 1, ChannelLayout::Rgba, numbers.clone()).unwrap().with_icc(Some(icc));
+    let shown = vectorcraft_doc::source_icc::shown_rgba8(&img);
+    assert_ne!(shown, numbers);
+    d.images.insert("e".into(), ImageBlob::png(craft_image_codecs::encode(&img, Format::Png, &EncodeOptions::default()).unwrap()));
+    let e = encode_read_only(&d, d.node(embedded).unwrap()).unwrap();
+    assert_eq!(craft_vectorcraft_format::base64::decode(e["pixelsBase64"].as_str().unwrap()).unwrap(), shown);
+}
+
 /// An embedded image comes with its pixels when they are small; a linked image never does, and
 /// nothing of its file's path is given. The color mode is read from the image.
 #[test]

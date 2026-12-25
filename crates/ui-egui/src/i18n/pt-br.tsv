@@ -1489,6 +1489,16 @@ antiAlias	Sharp	Nítido
 	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	Uma fonte instalada fora do repositório de fontes tem este nome. Remova-a com as ferramentas de fontes do sistema para instalar esta.
 	Sample Text	Texto de amostra
 @id	fontsBrowse.script	Escrita
+	Browse	Procurar
+	Category	Categoria
+	Install	Instalar
+	Installed	Instalada
+@id	fontsBrowse.tabInstalled	Instaladas
+	Source	Origem
+	Sample	Amostra
+@id	fontsPanel.display	Display
+@id	fontPicker.scriptFilter	Escrita
+@id	fontPicker.classScript	Cursiva
 	Search fonts	Pesquisar fontes
 	Search installed fonts	Pesquisar fontes instaladas
 	Selected text	Texto selecionado
@@ -4244,7 +4254,7 @@ lighting	Light	Luz
 	Sumi-e…	Sumi-e…
 	Vertical Guide	Guia vertical
 	Horizontal Guide	Guia horizontal
-	All Scripts	Todos os scripts
+	All Scripts	Todas as escritas
 	Anchors:	Âncoras:
 	Any Kind	Qualquer tipo
 	Font Technology	Tecnologia da fonte
