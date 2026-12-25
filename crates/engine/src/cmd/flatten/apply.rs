@@ -1891,6 +1891,14 @@ fn raster_region(rect: Rect, scale: f64) -> Rect {
     Rect::new(rect.x0, rect.y0, rect.x0 + (rect.width() * scale).ceil().max(1.0) / scale, rect.y0 + (rect.height() * scale).ceil().max(1.0) / scale)
 }
 
+/// The bounds of the pixels that the art can paint in `r`, within what the image is clipped to: all
+/// but the clear pixel that [`raster_region`] adds on each side.
+fn raster_bounds(r: &Raster) -> Rect {
+    let pixels = Rect::new(1.0, 1.0, f64::from(r.width.saturating_sub(1)), f64::from(r.height.saturating_sub(1)));
+    let image = r.xf.transform_rect_bbox(pixels);
+    [&r.painted, &r.clip].into_iter().flatten().filter_map(PathData::bounds).fold(image, |b, clip| b.intersect(clip))
+}
+
 /// The outline of the pixels `art` paints in its image of `rect` at `ppi` ([`painted_outline`]),
 /// `None` when it has too many corners. `coverage_bands` is how [`draw_image`] drew that image. Fails on
 /// cancellation.
@@ -2527,7 +2535,7 @@ pub(crate) fn flatten_document_noting(doc: &Document, o: &FlattenOptions) -> Res
 }
 
 /// Notes on the images flattening makes, including decode failures on and off the output pages.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct OutputNotes {
     /// Transparent art was flattened, not only type, strokes or overprints changed.
     pub(crate) flattened: bool,
@@ -2542,11 +2550,19 @@ pub(crate) struct OutputNotes {
     pub(crate) undecoded: bool,
     /// An image in the art couldn't be decoded and is missing from an image, wherever that image is.
     pub(crate) undecoded_anywhere: bool,
-    /// An image that was to hold ink amounts ([`FlattenOptions::ink_images`]) is in RGB: its painted
-    /// pixels have too many corners to clip to, or it is past the size of a CMYK image.
-    pub(crate) lost_inks: bool,
-    /// [`Self::lost_inks`], wherever that image is.
-    pub(crate) lost_inks_anywhere: bool,
+    /// Where the images are that were to hold ink amounts ([`FlattenOptions::ink_images`]) and are
+    /// in RGB, on and off the output pages: their painted pixels have too many corners to clip to,
+    /// or they are past the size of a CMYK image.
+    pub(crate) lost_inks: Vec<Rect>,
+}
+
+impl OutputNotes {
+    /// The warning when an image of [`Self::lost_inks`] is on one of `pages` (`None`: anywhere).
+    pub(crate) fn lost_inks_warning(&self, pages: Option<&[Rect]>) -> Option<&'static str> {
+        // By its bounds: an outline this detailed can be too complex to intersect with a page.
+        let shows = |r: &Rect| pages.is_none_or(|ps| ps.iter().any(|p| r.intersect(*p).area() > 0.0));
+        self.lost_inks.iter().any(shows).then_some(super::INKS_IN_RGB)
+    }
 }
 
 /// The part of a page that the clipping around an object leaves visible.
@@ -3532,8 +3548,7 @@ fn shows_on(path: &PathData, regions: Option<&[Rect]>) -> bool {
 }
 
 /// The flattening of `doc`, with outline failures and the gradient and gap notes limited to `regions`
-/// and the page-specific undecoded-image note and the lost-inks note limited to `note_regions` (each
-/// anywhere when `None`).
+/// and the page-specific undecoded-image note limited to `note_regions` (each anywhere when `None`).
 fn flatten_expanded_with(
     doc: &Document,
     o: &FlattenOptions,
@@ -3570,12 +3585,7 @@ fn flatten_expanded_with(
     notes.undecoded = areas().flat_map(|a| &a.undecoded).any(|path| shows_on(path, note_regions));
     notes.undecoded_anywhere = areas().any(|a| a.undecoded_anywhere);
     if o.makes_ink_images(&d) {
-        let in_rgb = |f: &&Flat| f.raster.as_ref().is_some_and(|r| r.blob.mime == "image/png");
-        // By its bounds: an outline this detailed can be too complex to intersect with a page.
-        for rect in plan.flat.iter().filter(in_rgb).filter_map(|f| f.area.as_ref()).map(|a| a.rect) {
-            notes.lost_inks_anywhere = true;
-            notes.lost_inks |= note_regions.is_none_or(|rs| rs.iter().any(|r| rect.intersect(*r).area() > 0.0));
-        }
+        notes.lost_inks = plan.flat.iter().filter_map(|f| f.raster.as_ref()).filter(|r| r.blob.mime == "image/png").map(raster_bounds).collect();
     }
     if plan.flat.is_empty() && !plan.work.iter().any(|k| k.changes) {
         if changed {

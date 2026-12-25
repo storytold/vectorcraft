@@ -158,6 +158,7 @@ pub(crate) fn prepare_noting(
                     || brush_art_shows_transparency(&printed, &o))));
     let undecoded = if matches!(set.artboards, vectorcraft_pdf::PrintArtboards::Ignore) {
         let after = vectorcraft_pdf::preview(flat.as_ref().unwrap_or(&printed), set).ok().map(|pv| super::print::areas(&pv));
+        output.losses.extend(output_notes.lost_inks_warning(after.as_deref()).map(str::to_owned));
         match (pages.as_deref(), after.as_deref()) {
             (Some(before), Some(after))
                 if before.len() == after.len()
@@ -172,13 +173,9 @@ pub(crate) fn prepare_noting(
             _ => flatten_document_noting_undecoded(&printed, &o, after.as_deref())?.1.undecoded,
         }
     } else {
+        output.losses.extend(output_notes.lost_inks_warning(pages.as_deref()).map(str::to_owned));
         output_notes.undecoded
     };
-    // With artboards ignored, the sheets are laid over all of the art.
-    let ignored = matches!(set.artboards, vectorcraft_pdf::PrintArtboards::Ignore);
-    if output_notes.lost_inks || (ignored && output_notes.lost_inks_anywhere) {
-        output.losses.push(super::flatten::INKS_IN_RGB.to_owned());
-    }
     if undecoded {
         output.losses.push(super::rasterfx::UNDECODED.to_owned());
     }
