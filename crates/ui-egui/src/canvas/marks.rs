@@ -73,13 +73,12 @@ const MISSING_BADGE_TEXT: f32 = 11.0;
 
 /// The marks Show Hidden Characters drew on each text object in the last pass
 /// ([`crate::CanvasCache::hidden_chars`]). Each is kept with the node it was laid out from: an edited
-/// object is a new `Arc` and is laid out again, and all type is laid out again when the fonts or the
-/// hyphenation exceptions change.
+/// object is a new `Arc` and is laid out again, and all type is laid out again when the fonts, the
+/// hyphenation exceptions or the Language packs change.
 #[derive(Default)]
 pub struct HiddenChars {
-    /// The fonts' generation ([`vectorcraft_text::FontDb::generation`]) and the hyphenation
-    /// exceptions the marks were laid out with.
-    pub(super) inputs: (u64, String),
+    /// The [`vectorcraft_text::layout_inputs`] the marks were laid out with.
+    pub(super) inputs: u64,
     /// Each text object shown, by id: the node it was laid out from and its marks in document space.
     pub(super) marks: HashMap<NodeId, (Arc<Node>, Arc<Vec<PlacedMark>>)>,
 }
@@ -534,7 +533,7 @@ fn collect_hidden(texts: &[Arc<Node>], view: &CanvasView, kept: &mut HiddenChars
     let mut last = std::mem::take(&mut kept.marks);
     // The inputs are read before any layout: when fonts load during this pass, the next pass lays
     // all type out again.
-    let inputs = (vectorcraft_text::FontDb::global().generation(), vectorcraft_text::hyphenation_exceptions());
+    let inputs = vectorcraft_text::layout_inputs();
     if kept.inputs != inputs {
         last.clear();
         kept.inputs = inputs;
