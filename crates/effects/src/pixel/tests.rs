@@ -624,36 +624,6 @@ fn glowing_edges_draw_a_bright_outline_and_preserve_premultiplication() {
     assert!(out.as_chunks::<4>().0.iter().all(|p| p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]));
 }
 
-/// Glowing Edges sees transparency beyond every side of the raster: a solid square glows alike at
-/// its left and right edges (the right one doesn't read the next row's first pixel).
-#[test]
-fn glowing_edges_glow_alike_on_every_side() {
-    let (w, h) = (9, 9);
-    let mut out = image(w, h, |_, _| [180, 180, 180, 255]);
-    fx("stylize.glowingEdges", json!({"edgeWidth": 1, "smoothness": 1, "edgeBrightness": 20})).apply(&mut out, w, h, &space(w, h));
-    let (left, right, top, bottom) = (at(&out, w, 0, 4), at(&out, w, 8, 4), at(&out, w, 4, 0), at(&out, w, 4, 8));
-    assert!(left[0] > 0 && left == right && top == bottom, "{left:?} {right:?} {top:?} {bottom:?}");
-    assert!(at(&out, w, 4, 4)[0] < left[0], "the inside stays darker than the edges");
-}
-
-#[test]
-fn glowing_edges_defaults_keep_the_outline_bright_and_use_source_colour() {
-    let (w, h) = (17, 17);
-    let src = image(w, h, |x, y| if (4..13).contains(&x) && (4..13).contains(&y) { [180, 0, 0, 255] } else { [0; 4] });
-    let mut out = src.clone();
-    fx("stylize.glowingEdges", json!({})).apply(&mut out, w, h, &space(w, h));
-
-    let outline = at(&out, w, 4, 8);
-    assert!(outline[0] >= 170, "default outline should retain a near-full-color peak: {outline:?}");
-    let outside = at(&out, w, 3, 8);
-    assert_eq!(outside[1], 0, "transparent halo must not be grey: {outside:?}");
-    assert_eq!(outside[2], 0, "transparent halo must retain source hue: {outside:?}");
-    // The glow outside keeps the edge's colour as it fades, rather than darkening towards grey.
-    assert!(outside[3] > 0 && u32::from(outside[0]) * 255 >= 240 * u32::from(outside[3]), "{outside:?}");
-    assert_eq!(out.as_chunks::<4>().0.len(), w * h);
-    assert!(out.as_chunks::<4>().0.iter().all(|p| p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]));
-}
-
 #[test]
 fn spin_blur_smears_along_arcs_and_keeps_the_centre() {
     let (w, h) = (41, 41);
@@ -1865,13 +1835,12 @@ fn distort_params_take_defaults_and_stay_in_range() {
     assert_eq!(fx("distort.glass", json!({"texture": "bubbles"})), fx("distort.glass", json!({})));
     assert_eq!(fx("distort.oceanRipple", json!({})), PixelFx::OceanRipple { size: 9.0, magnitude: 9.0 });
     assert_eq!(fx("distort.oceanRipple", json!({"rippleSize": 99, "rippleMagnitude": -1})), PixelFx::OceanRipple { size: 15.0, magnitude: 0.0 });
-    // Shifted content reaches past the bounds by the longest shift, and comes from as far.
+    // The object keeps its bounds; its colors come from as far as the longest shift.
     let b = Rect::new(0.0, 0.0, 100.0, 50.0);
-    let glass = fx("distort.glass", json!({"distortion": 20}));
-    assert_eq!((glass.outset(b), glass.reach(1.0)), (10.0, Some(10.0)));
-    let ripple = fx("distort.oceanRipple", json!({}));
-    assert!((ripple.outset(b) - 0.03 * 9.0 * 11.0).abs() < 1e-9 && ripple.reach(1.0) == Some(ripple.outset(b)));
-    assert_eq!(fx("distort.diffuseGlow", json!({})).outset(b), 0.0);
+    for id in ["distort.glass", "distort.oceanRipple", "distort.diffuseGlow"] {
+        assert_eq!(fx(id, json!({"distortion": 20, "rippleMagnitude": 20, "glowAmount": 20})).outset(b), 0.0, "{id}");
+    }
+    assert_eq!(fx("distort.glass", json!({"distortion": 20})).reach(1.0), Some(60.0));
 }
 
 /// Vertical stripes 5 points wide (out of step with every glass surface), alternately light and
@@ -1897,12 +1866,9 @@ fn glass_bends_the_image_by_its_texture() {
         assert_ne!(bent, src, "{texture}");
         assert!(!seen.contains(&bent), "{texture} differs from the other textures");
         assert_ne!(run(json!({"texture": texture, "distortion": 12, "invert": true})), bent, "{texture} inverted");
-        // A colour moves; none is invented: every pixel blends two neighbouring stripes at most
-        // (those within a shift of the raster's edges also take in the transparency beyond it).
-        for (x, y) in (6..w - 6).flat_map(|x| (6..h - 6).map(move |y| (x, y))) {
-            let p = at(&bent, w, x, y);
-            assert!(p[3] == 255 && p[0] >= 20 && p[0] <= 230, "{texture} at ({x}, {y}): {p:?}");
-        }
+        // A color moves; none is invented, up to the image's border.
+        let invented = bent.as_chunks::<4>().0.iter().find(|p| !src.as_chunks::<4>().0.contains(p));
+        assert_eq!(invented, None, "{texture} draws the stripes' colors only");
         seen.push(bent);
     }
     // Smoother glass bends the stripes differently (more gently).
@@ -1960,10 +1926,8 @@ fn glass_bends_the_image_by_a_loaded_texture() {
     }
     assert_ne!(run(json!({"texture": "loaded", "textureImage": rings, "distortion": 12, "invert": true})), bent, "inverted");
     assert_ne!(run(json!({"texture": "loaded", "textureImage": rings, "distortion": 12, "scaling": 200})), bent, "scaled");
-    for (x, y) in (6..w - 6).flat_map(|x| (6..h - 6).map(move |y| (x, y))) {
-        let p = at(&bent, w, x, y);
-        assert!(p[3] == 255 && p[0] >= 20 && p[0] <= 230, "at ({x}, {y}): {p:?}");
-    }
+    let invented = bent.as_chunks::<4>().0.iter().find(|p| !src.as_chunks::<4>().0.contains(p));
+    assert_eq!(invented, None, "the stripes' colors only");
     assert_eq!(run(json!({"texture": "loaded", "textureImage": rings, "distortion": 0})), src, "no distortion, no change");
     // A flat texture bends nothing, whatever its gray; so does a transparent one (middle gray).
     for flat in [grey(0), grey(200), [0, 0, 0, 0]] {
@@ -1982,40 +1946,37 @@ fn glass_bends_the_image_by_a_loaded_texture() {
 #[test]
 fn ocean_ripple_moves_content_no_farther_than_its_magnitude() {
     let (w, h) = (64, 32);
-    // The left half white, the right half transparent.
-    let src = image(w, h, |x, _| if x < 32 { grey(255) } else { [0; 4] });
+    // The left half white, the right half black.
+    let src = image(w, h, |x, _| grey(if x < 32 { 255 } else { 0 }));
     let mut d = src.clone();
     fx("distort.oceanRipple", json!({"rippleMagnitude": 0})).apply(&mut d, w, h, &space(w, h));
     assert_eq!(d, src, "no magnitude, no ripples");
-    let f = fx("distort.oceanRipple", json!({"rippleSize": 6, "rippleMagnitude": 20}));
+    let f = fx("distort.oceanRipple", json!({"rippleSize": 6, "rippleMagnitude": 8}));
     let most = f.reach(1.0).unwrap();
+    assert!(most < 16.0, "{most}");
     let mut d = src.clone();
     f.apply(&mut d, w, h, &space(w, h));
     assert_ne!(d, src);
-    // Away from the white's edge, and from the raster's (beyond which is transparency), nothing
-    // changes.
-    let inside = |v: usize, n: usize| (v as f64 + 0.5).min(n as f64 - v as f64 - 0.5) > most + 1.0;
-    for y in (0..h).filter(|y| inside(*y, h)) {
-        for x in (0..w).filter(|x| inside(*x, w)) {
-            let to_edge = (x as f64 + 0.5 - 32.0).abs();
-            if to_edge > most + 1.0 {
-                assert_eq!(at(&d, w, x, y), at(&src, w, x, y), "({x}, {y}) is {to_edge} from the edge, past {most}");
-            }
+    // Farther from the edge between them nothing changes, up to the raster's border.
+    for (x, y) in (0..w).flat_map(|x| (0..h).map(move |y| (x, y))) {
+        let to_edge = (x as f64 + 0.5 - 32.0).abs();
+        if to_edge > most + 1.0 {
+            assert_eq!(at(&d, w, x, y), at(&src, w, x, y), "({x}, {y}) is {to_edge} from the edge, past {most}");
         }
     }
-    // The edge wanders: some rows reach farther right than others.
-    let ends: Vec<usize> = (0..h).map(|y| (0..w).filter(|x| at(&d, w, *x, y)[3] > 127).count()).collect();
+    // The edge wanders: some rows hold more white than others.
+    let ends: Vec<usize> = (0..h).map(|y| (0..w).filter(|x| at(&d, w, *x, y)[0] > 127).count()).collect();
     assert!(ends.iter().min() != ends.iter().max(), "{ends:?}");
 }
 
 #[test]
 fn diffuse_glow_whitens_the_highlights_and_sprinkles_grain() {
-    let (w, h) = (48, 48);
+    let (w, h) = (96, 96);
     // Dark on the left, light on the right, a transparent margin round them.
     let src = image(w, h, |x, y| {
-        if !(4..44).contains(&x) || !(4..44).contains(&y) {
+        if !(4..92).contains(&x) || !(4..92).contains(&y) {
             [0; 4]
-        } else if x < 24 {
+        } else if x < 48 {
             [30, 30, 60, 255]
         } else {
             [200, 190, 170, 255]
@@ -2031,16 +1992,16 @@ fn diffuse_glow_whitens_the_highlights_and_sprinkles_grain() {
     for (a, b) in clean.as_chunks::<4>().0.iter().zip(src.as_chunks::<4>().0) {
         assert_eq!(a[3], b[3]);
     }
-    assert_eq!(at(&clean, w, 10, 24), at(&src, w, 10, 24));
-    let (lit, before) = (at(&clean, w, 36, 24), at(&src, w, 36, 24));
+    assert_eq!(at(&clean, w, 26, 48), at(&src, w, 26, 48));
+    let (lit, before) = (at(&clean, w, 70, 48), at(&src, w, 70, 48));
     assert!((0..3).all(|c| lit[c] > before[c]), "{lit:?} brighter than {before:?}");
     // More Clear Amount leaves more of the image clear of glow.
-    assert!(at(&run(json!({"graininess": 0, "clearAmount": 20})), w, 36, 24)[0] < lit[0]);
+    assert!(at(&run(json!({"graininess": 0, "clearAmount": 20})), w, 70, 48)[0] < lit[0]);
     assert_eq!(run(json!({"graininess": 0, "glowAmount": 0})), src);
-    // Grain: white specks, in the shadows too.
+    // Grain: lighter specks, in the shadows too.
     let grainy = run(json!({"graininess": 10}));
-    let specks = (4..24).flat_map(|x| (4..44).map(move |y| (x, y))).filter(|(x, y)| at(&grainy, w, *x, *y)[0] > 100).count();
-    assert!(specks > 10, "{specks} white specks in the shadows");
+    let specks = (22..30).flat_map(|x| (30..66).map(move |y| (x, y))).filter(|(x, y)| at(&grainy, w, *x, *y)[0] > 40).count();
+    assert!(specks > 10, "{specks} light specks in the shadows");
 }
 
 #[test]

@@ -20,6 +20,30 @@ pub const RASTERIZE: &str = "rasterize";
 /// The largest Gaussian Blur radius drawn, in points; a larger stored radius is drawn as this one.
 pub const GAUSSIAN_BLUR_MAX_RADIUS: f64 = 1000.0;
 
+/// The pixels effects run on, in document units (a point each by default).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PixelGrid {
+    /// The size of a pixel of the raster.
+    pub px: f64,
+    /// The height of a line of the document's raster grid ([`PixelSpace::line`]).
+    pub line: f64,
+}
+
+impl Default for PixelGrid {
+    fn default() -> Self {
+        Self { px: 1.0, line: 1.0 }
+    }
+}
+
+impl PixelGrid {
+    /// The largest pixels that what the effects `after` run on is drawn in: a Rasterize draws it in
+    /// its image's.
+    pub fn before(self, after: &[RasterFx]) -> Self {
+        let cells = after.iter().filter_map(|fx| if let RasterFx::Rasterize(r) = fx { Some(r.cell(self.line)) } else { None });
+        Self { px: cells.fold(self.px, f64::max), ..self }
+    }
+}
+
 /// A painted effect, in document units. `blur` is Illustrator's blur distance; the renderer uses
 /// a Gaussian with σ = blur / 2 (so the visible spread is about 1.5 × blur).
 #[derive(Clone, Debug, PartialEq)]
@@ -105,6 +129,12 @@ impl RasterFx {
             RasterFx::Pixel(p) => p.pixels_around(),
             _ => 0.0,
         }
+    }
+    /// [`Self::carries`] when the effect runs on `grid`: with the pixels it looks across, and one
+    /// more for the one that the art's edge covers in part.
+    pub fn carries_on(&self, bounds: Rect, grid: PixelGrid) -> f64 {
+        let pixels = self.pixels_around();
+        self.carries(bounds) + if pixels > 0.0 { (pixels + 1.0) * grid.px } else { 0.0 }
     }
     /// This effect with a Rasterize that takes the document's resolution at `ppi` ([`Rasterize::at_document_ppi`]).
     pub fn at_document_ppi(&self, ppi: f64) -> RasterFx {
