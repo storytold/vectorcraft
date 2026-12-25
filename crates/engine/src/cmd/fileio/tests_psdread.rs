@@ -653,6 +653,58 @@ fn transparency_comes_back_straight_and_extra_channels_without_it_stay_out() {
     assert!(r == 255 && g <= 1 && a == 128, "{:?}", pixels(&deep));
 }
 
+/// The one-pixel, 8-bit planes of an RGB file with `channels` channels (4 or more): half-transparent
+/// red stored on white, its transparency, then saved selections.
+fn red_and_selections(channels: usize) -> Vec<&'static [u8]> {
+    let mut planes: Vec<&[u8]> = vec![&[255], &[127], &[127], &[128]];
+    planes.resize(channels, &[9]);
+    planes
+}
+
+#[test]
+fn a_document_with_56_channels_keeps_its_transparency_in_a_57th() {
+    let planes = red_and_selections(57);
+    // PackBits: every row's byte count, then each row as one literal byte.
+    let packed = |count_bytes: usize| {
+        let mut d: Vec<u8> = vec![0, 1];
+        planes.iter().for_each(|_| d.extend(&2u32.to_be_bytes()[4 - count_bytes..]));
+        planes.iter().for_each(|p| d.extend([0, p[0]]));
+        d
+    };
+    let files = [
+        ("raw", psd(1, 57, (1, 1), 8, 3, &[], &[], &layer_count(-1, false), &raw(&planes))),
+        ("PackBits", psd(1, 57, (1, 1), 8, 3, &[], &[], &layer_count(-1, false), &packed(2))),
+        ("PSB", psd(2, 57, (1, 1), 8, 3, &[], &[], &layer_count(-1, true), &packed(4))),
+    ];
+    for (name, f) in files {
+        let [r, g, b, a] = pixels(&f)[0];
+        assert!(r == 255 && g <= 1 && b <= 1 && a == 128, "{name}: {:?}", [r, g, b, a]);
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 20, "height": 20})).unwrap();
+        s.execute("file.place", &json!({"name": "full.psd", "dataBase64": vectorcraft_format::base64_encode(&f)})).unwrap();
+    }
+}
+
+#[test]
+fn a_57th_channel_that_is_not_transparency_and_a_58th_are_refused() {
+    let planes = red_and_selections(57);
+    let transparent = layer_count(-1, false);
+    let files = [
+        ("no layers", psd(1, 57, (1, 1), 8, 3, &[], &[], &[], &raw(&planes))),
+        ("a positive layer count", psd(1, 57, (1, 1), 8, 3, &[], &[], &layer_count(1, false), &raw(&planes))),
+        // Multichannel mode has no transparency.
+        ("Multichannel", psd(1, 57, (1, 1), 8, 7, &[], &[], &transparent, &raw(&planes))),
+        ("58 channels", psd(1, 58, (1, 1), 8, 3, &[], &[], &transparent, &raw(&red_and_selections(58)))),
+    ];
+    for (name, f) in files {
+        let e = decode(&f, 1 << 30, naive).unwrap_err();
+        assert!(e.contains("header is damaged"), "{name}: {e}");
+    }
+    // 56 channels need no transparency.
+    let full = psd(1, 56, (1, 1), 8, 3, &[], &[], &[], &raw(&planes[..56]));
+    assert_eq!(pixels(&full), [[255, 127, 127, 255]]);
+}
+
 #[test]
 fn packbits_zip_and_psb_files_read() {
     // PackBits in a PSB: 4-byte row counts, transparency from a negative layer count.

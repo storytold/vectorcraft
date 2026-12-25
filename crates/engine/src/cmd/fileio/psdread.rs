@@ -65,6 +65,9 @@ pub fn is_psb(bytes: &[u8]) -> bool {
 
 pub(super) const TRUNCATED: &str = "the PSD file is cut short";
 const DAMAGED: &str = "the PSD file's header is damaged";
+/// Most channels a document has. A file with this many whose merged image has transparency stores
+/// that transparency as one channel more.
+const MAX_CHANNELS: usize = 56;
 
 /// Is `error` the one the channel readers give when there isn't enough memory, rather than one about
 /// the file's data?
@@ -153,7 +156,11 @@ pub(super) fn header<'a>(r: &mut Reader<'a>) -> Result<Header<'a>, String> {
         m => return Err(format!("the PSD file has an unknown colour mode ({m})")),
     };
     let max_side = if psb { 300_000 } else { 30_000 };
-    if !(1..=56).contains(&channels) || channels < mode.colors() || !(1..=max_side).contains(&width) || !(1..=max_side).contains(&height) {
+    if !(1..=MAX_CHANNELS + 1).contains(&channels)
+        || channels < mode.colors()
+        || !(1..=max_side).contains(&width)
+        || !(1..=max_side).contains(&height)
+    {
         return Err(DAMAGED.into());
     }
     let depth_ok = match mode {
@@ -170,6 +177,9 @@ pub(super) fn header<'a>(r: &mut Reader<'a>) -> Result<Header<'a>, String> {
     let layers = r.section(psb)?;
     // Multichannel mode has no layers and no transparency: the merged image is all of the document.
     let layers = if mode == Mode::Multichannel { &[] } else { layers };
+    if channels > MAX_CHANNELS && !merged_alpha(layers, psb) {
+        return Err(DAMAGED.into());
+    }
     Ok(Header { psb, channels, width, height, depth, mode, palette, resources, layers })
 }
 
