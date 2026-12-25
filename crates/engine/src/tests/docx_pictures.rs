@@ -11,7 +11,7 @@ use crate::*;
 const RED: [u8; 3] = [220, 30, 30];
 const BLUE: [u8; 3] = [30, 60, 220];
 /// An inline graphic's character.
-const ART: char = '\u{FFFC}';
+pub(super) const ART: char = '\u{FFFC}';
 /// The warning about a document's text boxes.
 const BOXES: &str = "the Word document's text boxes were placed after its text";
 
@@ -146,24 +146,24 @@ fn place_in(s: &mut Session, docx: &[u8], side: u32) -> TextObject {
 }
 
 /// The symbol each inline graphic of `t` shows.
-fn shown(t: &TextObject) -> Vec<&str> {
+pub(super) fn shown(t: &TextObject) -> Vec<&str> {
     t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|i| i.symbol.as_str()).collect()
 }
 
 /// The size and position of `t`'s inline graphics as they are drawn, and the baseline each is on.
-fn drawn(t: &TextObject) -> Vec<(Rect, f64)> {
+pub(super) fn drawn(t: &TextObject) -> Vec<(Rect, f64)> {
     let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
     layout.inlines.iter().map(|i| (i.bounds, layout.glyphs[i.glyph].origin.y)).collect()
 }
 
 /// The art of the symbol `name`.
-fn symbol(s: &Session, name: &str) -> Node {
+pub(super) fn symbol(s: &Session, name: &str) -> Node {
     let doc = &s.doc().unwrap().doc;
     (*doc.symbols.iter().find(|s| s.name == name).unwrap_or_else(|| panic!("no symbol {name}")).art).clone()
 }
 
 /// The images in `node`.
-fn images(node: &Node) -> Vec<ImageObject> {
+pub(super) fn images(node: &Node) -> Vec<ImageObject> {
     let mut found = vec![];
     node.walk(&mut |n| {
         if let NodeKind::Image(im) = &n.kind {
@@ -174,17 +174,17 @@ fn images(node: &Node) -> Vec<ImageObject> {
 }
 
 /// The symbols whose names start with "Picture".
-fn picture_symbols(s: &Session) -> usize {
+pub(super) fn picture_symbols(s: &Session) -> usize {
     s.doc().unwrap().doc.symbols.iter().filter(|s| s.name.starts_with("Picture")).count()
 }
 
 #[track_caller]
-fn assert_size(r: Rect, (w, h): (f64, f64)) {
+pub(super) fn assert_size(r: Rect, (w, h): (f64, f64)) {
     assert!((r.width() - w).abs() < 0.01 && (r.height() - h).abs() < 0.01, "{r:?} is not {w} by {h}");
 }
 
 #[track_caller]
-fn assert_near(a: f64, b: f64) {
+pub(super) fn assert_near(a: f64, b: f64) {
     assert!((a - b).abs() < 0.01, "{a} is not {b}");
 }
 

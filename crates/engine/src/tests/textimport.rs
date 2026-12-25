@@ -7,6 +7,8 @@ use vectorcraft_doc::{NodeKind, TextKind};
 
 use crate::*;
 
+pub(crate) mod doc_pictures;
+
 fn session() -> Session {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
@@ -1173,6 +1175,8 @@ struct Word97 {
     clx: Option<Vec<u8>>,
     /// Changes the character properties' bin table: its file positions, then its page numbers.
     chpx_bin: Option<fn(&mut Vec<u32>)>,
+    /// The `Data` stream, which holds the pictures; empty: there is none.
+    data: Vec<u8>,
 }
 
 /// One 512-byte property page of `runs` (file positions and properties), written to `wd`; its
@@ -1328,12 +1332,16 @@ impl Word97 {
         for (i, (fc, lcb)) in pairs.iter().enumerate() {
             put(154 + 8 * i, &[fc.to_le_bytes(), lcb.to_le_bytes()].concat());
         }
-        compound_file(&[("WordDocument", &wd), (if self.zero_table { "0Table" } else { "1Table" }, &table)])
+        let mut streams = vec![("WordDocument", wd.as_slice()), (if self.zero_table { "0Table" } else { "1Table" }, &table)];
+        if !self.data.is_empty() {
+            streams.push(("Data", &self.data));
+        }
+        compound_file(&streams)
     }
 }
 
 /// A compound file holding `streams`.
-fn compound_file(streams: &[(&str, &[u8])]) -> Vec<u8> {
+pub(crate) fn compound_file(streams: &[(&str, &[u8])]) -> Vec<u8> {
     let mut cf = cfb::CompoundFile::create(std::io::Cursor::new(Vec::new())).unwrap();
     for (name, bytes) in streams {
         std::io::Write::write_all(&mut cf.create_stream(name).unwrap(), bytes).unwrap();
@@ -1646,7 +1654,8 @@ fn doc_indents_set_later_hold_over_the_styles_physical_or_logical_ones() {
 fn doc_tables_breaks_and_other_stories_place_as_paragraphs_and_tabs_with_warnings() {
     let in_table = prls(&[(0x2416, &[1])]);
     // A line break; a table row of two cells; a page break inside a paragraph and a section break
-    // that ends one; a picture, a tab and a nonbreaking hyphen; right-to-left justified text.
+    // that ends one; a picture that names no picture data, a tab and a nonbreaking hyphen;
+    // right-to-left justified text.
     let text = "Line one\u{B}line two\ra\u{7}b\u{7}\u{7}x\u{C}y\rsec\u{C}next\rpic\u{1}ture\tend\u{1E}ok\rrtl\r";
     let doc = Word97 {
         pieces: vec![(text, true)],
@@ -1680,9 +1689,9 @@ fn doc_tables_breaks_and_other_stories_place_as_paragraphs_and_tabs_with_warning
     assert_eq!(
         r["warnings"],
         json!([
-            "the Word document's pictures and embedded objects were left out",
             "the Word document's tables were placed as paragraphs with their cells separated by tabs",
             "the Word document's footnotes and comments were left out",
+            "1 picture in the Word document was left out: missing from the document or damaged",
         ])
     );
 }
