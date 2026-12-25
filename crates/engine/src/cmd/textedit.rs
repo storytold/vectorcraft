@@ -263,7 +263,7 @@ fn offset_or(p: &Value, k: &str, default: usize, cmd: &str) -> Result<usize> {
 
 /// The byte offset that `p` gives for `k`, or `None` when `p` leaves it out. Any
 /// other value that is not a whole number of at least 0, such as `"2"`, `-1` or `1.5`, is an error.
-fn offset_given(p: &Value, k: &str, cmd: &str) -> Result<Option<usize>> {
+pub(crate) fn offset_given(p: &Value, k: &str, cmd: &str) -> Result<Option<usize>> {
     match crate::cmd::given(p, k) {
         None => Ok(None),
         Some(_) => Ok(Some(index(whole_or(p, k, 0, cmd)?))),
@@ -340,7 +340,7 @@ pub(crate) fn edit_range(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// The `clear` param of `text.editRange`: other type objects whose text the edit removes, each
 /// once. An error when it is not a list of ids of type objects other than `id`.
-fn clear_param(s: &Session, p: &Value, id: NodeId, c: &str) -> Result<Vec<NodeId>> {
+pub(crate) fn clear_param(s: &Session, p: &Value, id: NodeId, c: &str) -> Result<Vec<NodeId>> {
     let ids = match crate::cmd::given(p, "clear") {
         None => return Ok(vec![]),
         Some(Value::Array(ids)) => ids,

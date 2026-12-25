@@ -263,6 +263,13 @@ impl<'a> SessionTool<'a> {
         ev
     }
 
+    /// `ev` with Alt held where art this gesture carried off the canvas keeps the copy it has shown
+    /// ([`crate::caches::CanvasCache::kept_copy`]): back on the canvas, its move goes on as a copy.
+    fn keeping_copy(&self, mut ev: PointerEvent) -> PointerEvent {
+        ev.mods.alt |= self.app().canvas.kept_copy;
+        ev
+    }
+
     /// Whether another window covers the canvas at `pointer`, so art moved there leaves the canvas: a floating
     /// document's or a floating panel's OS window.
     fn covered(&self, pointer: &ToolPointer) -> bool {
@@ -448,6 +455,7 @@ impl CanvasTool for SessionTool<'_> {
             run_clicks(&mut app, pointer.clicks);
             // Where the art was grabbed, should a move carry it off the canvas.
             app.canvas.grab = Some(ev.pos);
+            app.canvas.kept_copy = false;
             app.canvas.last_drag = None;
         }
         if sampler || !intercepted {
@@ -489,7 +497,7 @@ impl CanvasTool for SessionTool<'_> {
         let carried = super::drops::carry_out(&mut self.app(), cx, pointer, covered);
         if !carried {
             // The moves of the pass that releases the press came before its release, with the keys held then.
-            let ev = self.at_release(pointer, pointer_event(PointerKind::Drag, pointer, cx));
+            let ev = self.keeping_copy(self.at_release(pointer, pointer_event(PointerKind::Drag, pointer, cx)));
             self.send_sample(ev);
             self.app().canvas.last_drag = Some((pointer.pos, ev));
         }
@@ -508,7 +516,7 @@ impl CanvasTool for SessionTool<'_> {
         }
         drop(app);
         // The press ends where it went up, with the keys held at its release.
-        let up = self.at_release(pointer, pointer_event(PointerKind::Up, pointer, cx));
+        let up = self.keeping_copy(self.at_release(pointer, pointer_event(PointerKind::Up, pointer, cx)));
         let covered = self.covered(pointer);
         // Carried art released off the canvas goes to the target the drag session resolves in this pass, a pane drawn
         // later in the pass included: the session delivers the drop in the next pass.
@@ -1230,6 +1238,10 @@ fn host_run_session(tool: &mut SessionTool<'_>, ui: &Ui, pass: &ToolPass) -> Too
     drop(app);
     let response = ToolHost::new().momentary(&mut momentary).navigates(crate::touch::finger_navigates_only()).run(ui, pass, tool);
     tool.app().canvas.momentary = Some(momentary);
+    if tool.carrying.get() {
+        // The art goes to the window in front at the pointer: a panel or tab in a window behind it takes nothing.
+        craft::ui::runtime::drag::front_window_only(ui.ctx());
+    }
     response
 }
 
@@ -1316,6 +1328,9 @@ pub fn dispatch(app: &mut VectorcraftApp, ev: &PointerEvent, view: ViewInfo) {
     if ev.kind == PointerKind::Down && crate::panels::image_trace::discard_stale_ignore_click(app) {
         return;
     }
+    if ev.kind == PointerKind::Down {
+        crate::panels::settle_corner_edit_before_press(app);
+    }
     // A press lent to a selection tool (Cmd/Ctrl held) does not use the tool of a held key.
     if ev.kind == PointerKind::Down && !app.session.press_lends_tool(ev, view) {
         crate::shortcuts::note_tool_use(app);
@@ -1386,7 +1401,8 @@ fn pressed_with(app: &mut VectorcraftApp, index: Option<usize>, pos: Point, tool
 
 /// Act on what a tool event asked the UI for (dialogs, tool switches), or show its error. When an edit the tool
 /// committed or ran no longer fits in the action being recorded, the edit stays and the status bar names the limit
-/// ([`crate::panels::actions::after_journaled_edit`]).
+/// ([`crate::panels::actions::after_journaled_edit`]). An event that left another selection ends the Color panel's
+/// picked mode, also when a later event of the same `ui.pointer` request selects the objects again.
 pub fn apply_requests(app: &mut VectorcraftApp, r: vectorcraft_engine::Result<Vec<vectorcraft_engine::UiRequest>>) {
     match r {
         Ok(reqs) => {
@@ -1429,6 +1445,7 @@ pub fn apply_requests(app: &mut VectorcraftApp, r: vectorcraft_engine::Result<Ve
         }
         Err(e) => app.status(e.to_string()),
     }
+    crate::panels::color::forget_passed_view(app);
 }
 
 /// Show and select `panel` where it is (`window.panel.activate`): a panel already on show stays on show, and a dock

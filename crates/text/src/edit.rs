@@ -596,6 +596,13 @@ pub fn next_cluster(s: &str, i: usize) -> usize {
     GraphemeCursor::new(i, s.len(), true).next_boundary(s, 0).ok().flatten().unwrap_or(s.len())
 }
 
+/// Where each grapheme cluster of `s` starts, in order: the places [`next_cluster`] stops at, read in
+/// one pass.
+pub fn cluster_starts(s: &str) -> impl Iterator<Item = usize> + '_ {
+    use unicode_segmentation::UnicodeSegmentation;
+    s.grapheme_indices(true).map(|(i, _)| i)
+}
+
 /// Part of a word: a letter, digit or mark (Thai vowel and tone marks, combining accents), an
 /// underscore or an apostrophe.
 fn is_word_char(c: char) -> bool {

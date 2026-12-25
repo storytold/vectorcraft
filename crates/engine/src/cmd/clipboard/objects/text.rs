@@ -787,6 +787,7 @@ fn char_style(r: &mut Reader, a: &co::CharAttrs) -> CharStyle {
         r.report.drop_feature(Feature::Opacity);
     }
     s.stroke_width = a.stroke_width;
+    s.keep_stroke_in_range();
     s.underline = a.underline;
     s.strikethrough = a.strikethrough;
     match a.caps {
