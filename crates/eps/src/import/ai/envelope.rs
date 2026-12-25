@@ -1242,11 +1242,11 @@ impl WarpedType {
     /// place, except where the text object in the group has an opacity mask of its own, which doesn't
     /// mask the frame: there the look takes the place of the text object alone. The file writes the
     /// opacity mask of what the look replaces on that and not on the look, so the two are compared
-    /// without it, and a look without a mask, on it or in it, takes it with the place. A text object in `threaded` stays type, since the frames of a thread share one
-    /// story. A replaced object's box goes back into the comparisons with the page (out of
-    /// `restyled`), and only what `doc` shows counts against the share of the budget of each page it
-    /// is on. Text objects in the art of opacity masks are settled the same way, in the order they were
-    /// read among the others and within the same budget: those in the masks of `doc`'s layers, and
+    /// without it, and a look without a mask, on it or in it, takes it with the place. A text object in
+    /// `threaded` stays type, since the frames of a thread share one story. A replaced object's box
+    /// goes back into the comparisons with the page (out of `restyled`), and only what `doc` shows
+    /// counts against the share of the budget of each page it is on. Text objects in the art of
+    /// opacity masks are settled the same way, in the order they were read among the others and within the same budget: those in the masks of `doc`'s layers, and
     /// those in the masks of the art kept `aside`, which can take its place in `doc` again (each with
     /// how deep it would be). There a look that would nest past the depth limit, which would take the
     /// whole mask out, doesn't take the type's place, and nowhere does a look take the place of type
