@@ -448,11 +448,12 @@ pub struct VectorcraftApp {
     /// `ui.dialog.set` writes.
     pub(crate) pending_plugin_install: Option<dialogs::plugin::PendingInstall>,
     /// The file File › Open read that waits for the answer to its profile question
-    /// ([`dialogs::profile_mismatch`]), kept out of the dialog's fields.
-    pub(crate) pending_profile_open: Option<dialogs::profile_mismatch::PendingOpen>,
+    /// ([`dialogs::profile_mismatch`]), kept out of the dialog's fields. Boxed: it holds a whole
+    /// document, and this struct can lie on the stack.
+    pub(crate) pending_profile_open: Option<Box<dialogs::profile_mismatch::PendingOpen>>,
     /// Files File › Open read while another one's profile question was open, each asking its own
     /// question in turn.
-    pub(crate) queued_profile_opens: std::collections::VecDeque<dialogs::profile_mismatch::PendingOpen>,
+    pub(crate) queued_profile_opens: std::collections::VecDeque<Box<dialogs::profile_mismatch::PendingOpen>>,
     /// The pen end the canvas saw last and the tool its eraser end stands in for
     /// ([`stylus::sync_eraser_tool`]).
     pub(crate) pen_end: stylus::PenEnd,

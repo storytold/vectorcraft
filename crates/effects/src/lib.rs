@@ -79,9 +79,9 @@ pub use adjust::{
 pub use bake::with_repeater_allowance;
 pub use bake::{
     GROUP_EFFECTS_LEFT_OUT, REPEATER_UNDISTORTED, StrokeArt, UndistortedCopies, WrittenArt, WrittenLayers, bake_appearance, bake_art, bake_document,
-    bake_document_placing_symbols, bake_type_appearance, bake_whole_appearance, expand_art, expand_leaf, expand_with_undistorted_copies, fresh_ids,
-    fresh_ids_with, group_effects_left_out, holds_distorted_repeater, is_undistorted_group, needs_bake, separate_type_path, settle_object_pieces,
-    take_group_effects, take_live_effects, try_bake_appearance,
+    bake_document_placing_symbols, bake_type_appearance, bake_whole_appearance, builds_faces, expand_art, expand_leaf,
+    expand_with_undistorted_copies, fresh_ids, fresh_ids_with, group_effects_left_out, holds_distorted_repeater, in_faces, is_undistorted_group,
+    needs_bake, separate_type_path, settle_object_pieces, settle_object_pieces_in, take_group_effects, take_live_effects, try_bake_appearance,
 };
 pub use clip::{
     PieceAlpha, WarpSeams, clip_has_effects, clip_members, clip_outline, clip_outline_for_output, clip_paint_effects, clip_paints, expand_clipping,
@@ -124,9 +124,9 @@ pub use reshape::{
     geometry_makes_copies, gives_image_shape, has_copied_row_raster, has_gradient_copies, has_instance_row_raster, has_item_geometry,
     has_painted_effects, has_transform_art, has_transform_copies, has_transform_options, image_paint, instance_as_art, needs_outline, outer_effects,
     outline_art, outline_art_with_complete_inlines, outline_text, outline_text_with_complete_graphics, outline_text_with_graphics,
-    outline_text_with_inlines, outline_text_with_instances, paint_type_piece, placed_image_group, project_leaves, project_leaves_reserving, reshape,
-    reshape_type_checked, reshape_type_with_inline_art_checked, reshape_with_complete_inlines, separate_clipping_text_paint, separate_type_clip,
-    try_separate_type_clip, try_separate_type_clip_reserving, unmark_inlines,
+    outline_text_with_inlines, outline_text_with_instances, paint_run_piece, paint_type_piece, placed_image_group, project_leaves,
+    project_leaves_reserving, reshape, reshape_type_checked, reshape_type_with_inline_art_checked, reshape_with_complete_inlines,
+    separate_clipping_text_paint, separate_type_clip, try_separate_type_clip, try_separate_type_clip_reserving, unmark_inlines,
 };
 pub use revolve::{
     CLASSIC_REVOLVE, REVOLVE, has_revolve, is_revolve, revolve_art, revolve_art_draft_in, revolve_art_drawn_in, revolve_art_in, revolve_options,
