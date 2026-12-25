@@ -1581,6 +1581,46 @@ fn a_shaper_groups_original_shapes_take_no_part_in_a_three_d_effect() {
     }
 }
 
+/// [`takes_three_d_art`] tells whether each effect draws solids or leaves the object flat.
+#[test]
+fn the_art_a_three_d_effect_takes_is_the_art_it_draws() {
+    let d = document();
+    let square = |id: u64| rect(id, 0.0, 0.0, 10.0, 10.0, 0.0);
+    let spaces = vectorcraft_doc::TextObject::point(craft_geom::Point::new(20.0, 60.0), "  ", Default::default());
+    let cases = [
+        ("a rectangle", square(2), true),
+        ("a gradient mesh", mesh(2, 2, 2, |_| 0.5), true),
+        ("an image", image(2), false),
+        ("type without outlines", Node::new(NodeId(2), NodeKind::Text(Box::new(spaces))), false),
+        ("a missing symbol", instance(2, "Gone", Affine::IDENTITY), false),
+        ("too many objects", plain_group(2, vec![square(3); MAX_MEMBERS]), false),
+    ];
+    for (what, member, takes) in cases {
+        let group = plain_group(90, vec![square(1), member]);
+        assert!(!takes_three_d_art(Some(&d), &group), "{what}, no 3D effect");
+        for id in TYPES {
+            let n = with(group.clone(), id, json!({}));
+            assert_eq!(takes_three_d_art(Some(&d), &n), takes, "{id}: {what}");
+            assert_eq!(art(&d, &n, id).is_some(), takes, "{id}: {what}, drawn");
+        }
+    }
+    // Rotate turns every fill, each counted; Revolve takes the top fill, beside a Rotate too.
+    let mut many = square(12);
+    many.appearance =
+        Appearance { items: vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK))); MAX_MEMBERS + 1], ..Default::default() }.into();
+    let rotated = with(clip_group(10, Rect::new(0.0, 0.0, 400.0, 400.0), many), ROTATE, front());
+    assert!(!takes_three_d_art(Some(&d), &rotated));
+    assert!(takes_three_d_art(Some(&d), &with(rotated.clone(), crate::REVOLVE, json!({}))));
+    // A Revolve on a fill of the clipping group draws nothing, with the Rotate or alone.
+    let few = clip_group(10, Rect::new(0.0, 0.0, 400.0, 400.0), square(12));
+    for mut n in [rotated, few] {
+        let effects = vec![crate::new_effect(crate::REVOLVE, &json!({})).unwrap()];
+        n.appearance.items.push(AppearanceItem::Fill(FillLayer { effects, ..FillLayer::new(Paint::solid(Color::BLACK)) }));
+        assert!(!takes_three_d_art(Some(&d), &n));
+        assert!(TYPES.iter().all(|id| art(&d, &n, id).is_none()));
+    }
+}
+
 #[test]
 fn a_shaper_groups_original_shapes_do_not_refuse_a_three_d_effect() {
     let d = document();

@@ -268,13 +268,13 @@ fn pointer(app: &mut VectorcraftApp, events: &[(PointerKind, f64, f64)]) {
 }
 
 /// A radius typed for one corner is what the Corner Tool's next click cuts another with, only while
-/// Corner Tool Uses Last Corner Radius is on.
+/// the tool's Use Last Corner Radius is on.
 #[test]
-fn the_corner_tools_next_click_uses_the_radius_typed_with_the_preference_on() {
+fn the_corner_tools_next_click_uses_the_radius_typed_with_the_option_on() {
     let _language = Language::english();
     for on in [false, true] {
         let (mut app, id) = ordinary_corner();
-        app.run("prefs.set", json!({"key": "cornerToolUsesLastRadius", "value": on})).unwrap();
+        app.run("tool.setOption", json!({"tool": "cornerTool", "key": "useLastRadius", "value": on})).unwrap();
         app.select_tool("cornerTool");
         picked_corner(&mut app, id, 1, "set");
         let own = tool_radius(&app);
@@ -283,17 +283,17 @@ fn the_corner_tools_next_click_uses_the_radius_typed_with_the_preference_on() {
         assert!(close(radius(&app, id, 1), 24.0));
         assert_eq!(app.session.doc().unwrap().history.undo.len(), depth + 1, "the corner's edit is the only undo step");
         pointer(&mut app, &[(PointerKind::Down, 220.0, 180.0), (PointerKind::Up, 220.0, 180.0)]);
-        assert!(close(radius(&app, id, 2), if on { 24.0 } else { own }), "preference {on}: {}", radius(&app, id, 2));
+        assert!(close(radius(&app, id, 2), if on { 24.0 } else { own }), "option {on}: {}", radius(&app, id, 2));
     }
 }
 
-/// With the preference on, a radius of 0 and a radius typed with another tool active leave the Corner
-/// Tool's radius alone, and a drag with the tool sets it.
+/// With Use Last Corner Radius on, a radius of 0 and a radius typed with another tool active leave
+/// the Corner Tool's radius alone, and a drag with the tool sets it.
 #[test]
 fn the_corner_tool_keeps_its_radius_after_a_zero_or_another_tools_edit() {
     let _language = Language::english();
     let (mut app, id) = ordinary_corner();
-    app.run("prefs.set", json!({"key": "cornerToolUsesLastRadius", "value": true})).unwrap();
+    app.run("tool.setOption", json!({"tool": "cornerTool", "key": "useLastRadius", "value": true})).unwrap();
     app.run("object.setLiveShape", json!({"id": id.0, "corners": [1], "radius": 6})).unwrap();
     let own = tool_radius(&app);
     let mut frames = Frames::new(1800.0);
