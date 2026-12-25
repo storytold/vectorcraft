@@ -2539,9 +2539,10 @@ fn read_raster(bytes: &[u8], shared: Option<&std::sync::Arc<Vec<u8>>>) -> Result
                     vectorcraft_doc::decode::decode_image(kind, bytes, MAX_RASTER_ALLOC).map_err(err)?
                 };
                 // A profile the decoder can't read leaves the image without one. A TIFF's profile is
-                // read by the TIFF reader, as before, which reads the first page only; that of a
-                // later page, shown when the first is a reduced copy, is the decoder's.
-                let first_page = || craft_image_codecs::tiff_info(bytes).is_ok_and(|info| info.default_page() == Some(0));
+                // read by the TIFF reader, as before, which reads the first page of a file that is not
+                // a BigTIFF. That of a BigTIFF, or of a later page, shown when the first is a reduced
+                // copy, is the decoder's.
+                let first_page = || craft_image_codecs::tiff_info(bytes).is_ok_and(|info| !info.big_tiff && info.default_page() == Some(0));
                 icc = if f.id == "tiff" && first_page() { vectorcraft_doc::cmyk::tiff_icc_profile(bytes) } else { profile };
                 img
             }

@@ -4328,6 +4328,35 @@ fn the_question_about_an_image_file_is_about_its_image() {
         page.extend(next);
         page
     };
+    // A BigTIFF file of one RGB pixel, with the profile `icc` when it is not empty.
+    let big_tiff = |icc: &[u8]| {
+        let mut file = b"II+\0\x08\0\0\0".to_vec();
+        let directory = (20 + icc.len()).next_multiple_of(2);
+        file.extend((directory as u64).to_le_bytes());
+        file.extend(GREEN);
+        file.push(0);
+        file.extend(icc);
+        file.resize(directory, 0);
+        let mut entries: Vec<(u16, u16, u64, u64)> = vec![
+            (256, 3, 1, 1),
+            (257, 3, 1, 1),
+            (258, 3, 3, 0x0008_0008_0008),
+            (259, 3, 1, 1),
+            (262, 3, 1, 2),
+            (273, 4, 1, 16),
+            (277, 3, 1, 3),
+            (278, 3, 1, 1),
+            (279, 4, 1, 3),
+        ];
+        entries.extend((!icc.is_empty()).then_some((34675, 7, icc.len() as u64, 20)));
+        file.extend((entries.len() as u64).to_le_bytes());
+        for (tag, kind, count, value) in entries {
+            file.extend([tag.to_le_bytes(), kind.to_le_bytes()].concat());
+            file.extend([count, value].map(u64::to_le_bytes).concat());
+        }
+        file.extend([0; 8]);
+        file
+    };
     let green = GREEN.repeat(16);
     let green = Image { width: 4, height: 4, data: &green, photometric: Photometric::Rgb, samples: 3, bits: 8, alpha: false };
     let untagged_tiff = write(&green, &layout).unwrap();
@@ -4364,6 +4393,8 @@ fn the_question_about_an_image_file_is_about_its_image() {
         ("see-through.tif", see_through, None),
         ("thumbnail.tif", after_a_thumbnail(untagged_tiff), Some((missing, Rgb, None, "assignWorking"))),
         ("wide-thumbnail.tif", after_a_thumbnail(green_tiff(&wide)), Some((mismatch, Rgb, name_of(&wide), "convert"))),
+        ("big.tif", big_tiff(&[]), Some((missing, Rgb, None, "assignWorking"))),
+        ("wide-big.tif", big_tiff(&wide), Some((mismatch, Rgb, name_of(&wide), "convert"))),
         ("swapped.jp2", jpeg_2000, Some((mismatch, Rgb, name_of(&swapped), "convert"))),
         ("plain.jp2", include_bytes!("fixtures/jpeg2000/checker.jp2").to_vec(), None),
     ] {
