@@ -23376,8 +23376,8 @@ a pack's exception words. The desktop app and `vectorcraft-cli` read the install
   French, Spanish, Dutch, Danish, Finnish, Hindi, Marathi, Gujarati, Bengali, Punjabi, Tamil, Telugu, Kannada,
   Malayalam, Odia and Assamese keep the break points VectorCraft has for them, with or without a pack. So do
   Sanskrit, Nepali, Konkani, Maithili, Bhojpuri and Kashmiri, written in Devanagari, except in a word that the pack
-  lists as an exception: it breaks only where the pack marks it. `locale` is
-  the pack's tag, like `nl` or `pt-br` (`pt_BR` reads as `pt-br`). Type tagged with a region reads that region's pack
+  lists as an exception: it breaks only where the pack marks it. The Preferences exceptions come first in every
+  language: a word listed there breaks only where that list marks it, whatever the pack says. `locale` is the pack's tag, like `nl` or `pt-br` (`pt_BR` reads as `pt-br`). Type tagged with a region reads that region's pack
   first (`de-AT` reads `de-at`), then the one for the language. Text in linked frames flows between them again, and the
   Type tool's caret or selected characters are followed into the frame they moved to. When the characters cannot be
   selected there, because they are split between two frames or moved into a locked or hidden one, nothing stays selected.

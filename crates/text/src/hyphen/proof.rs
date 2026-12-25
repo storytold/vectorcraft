@@ -182,7 +182,8 @@ fn pack_points(part: &str, lang: ProofLang) -> Option<Vec<usize>> {
     })
 }
 
-/// The break points craft-proof gives `part` from one of the sources in `own`.
+/// The break points craft-proof gives `part` from one of the sources in `own`. Between aksharas, those
+/// before a dead consonant are left out; a break that a pack marks there ([`pack_points`]) stays.
 fn own_points(part: &str, lang: ProofLang, own: &[Source]) -> Vec<usize> {
     if own.is_empty() {
         return vec![];

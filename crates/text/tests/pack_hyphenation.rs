@@ -231,6 +231,11 @@ fn a_packs_exception_words_come_before_the_akshara_rules() {
     for tag in ["sa", "sa-IN"] {
         assert_eq!(points(qa, tag), [4], "{tag}: the pack's exception, which no pack of the region has");
     }
+    // A consonant whose virama a non-joiner shows starts no line by the rules, but where the pack marks it.
+    let dead = "श्रीमान्\u{200c}को";
+    assert_eq!(points(dead, "sa"), [4], "a word the pack doesn't list");
+    packs.install("sa", Some(&lists("श्रीमा-न्\u{200c}को")));
+    assert_eq!(points(dead, "sa"), [6], "the pack marks the break");
 }
 
 /// The paragraph's limits, the exceptions and the rule for capitals apply to a pack's points, and
