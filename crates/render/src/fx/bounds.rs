@@ -1234,7 +1234,7 @@ fn output_bounds(symbols: &SymbolBoxes, n: &Node, work: &OutputWork) -> Option<R
 
 /// [`effect_cull_bounds`] of what an export draws of `n`, with type measured by its letters and
 /// their strokes, wherever `n` holds it ([`letters_bounds`]). Type keeps its layout box, with room
-/// for miters, in Outline view, under an effect that makes an image over that box ([`sizes_image`]),
+/// for miters, in Outline view, under an effect that paints by the size of that box ([`sizes_image`]),
 /// and in placements past the limit on expanded art.
 pub(crate) fn export_cull_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     let work = OutputWork::new(OUTPUT_PLACEMENTS);
@@ -1280,15 +1280,20 @@ fn outline_view() -> bool {
     crate::placed_document::LayerMode::now().is_some_and(|m| m.outline)
 }
 
-/// Does an effect of `n` or of one of its visible fills and strokes make an image over `n`'s box,
-/// whose background can paint where the art in it paints nothing: Rasterize and SVG filters?
+/// Does an effect of `n` or of one of its visible fills and strokes paint by the size of `n`'s box,
+/// also where the art in it paints nothing: Rasterize and SVG filters, which make an image over the
+/// box, Radial Blur, whose center is a place in the box, and an inverted Vector Halftone without Clip
+/// to Art, which fills the box with dots?
 fn sizes_image(n: &Node) -> bool {
+    use effects::pixel::PixelFx;
     let images = |fx: &[Effect]| {
         effects::raster_effects(fx)
             .iter()
-            .any(|e| matches!(e, effects::RasterFx::Rasterize(_) | effects::RasterFx::Pixel(effects::pixel::PixelFx::Svg(_))))
+            .any(|e| matches!(e, effects::RasterFx::Rasterize(_) | effects::RasterFx::Pixel(PixelFx::Svg(_) | PixelFx::RadialBlur { .. })))
     };
-    images(&n.appearance.effects) || n.appearance.items.iter().any(|i| i.visible() && images(i.effects()))
+    images(&n.appearance.effects)
+        || n.appearance.items.iter().any(|i| i.visible() && images(i.effects()))
+        || effects::addons::halftone::Halftone::of(n).is_some_and(|h| h.invert && !h.clip)
 }
 
 /// Does the art of the symbol named `name` hold an object that draws type and [`sizes_image`], in it
@@ -1679,7 +1684,8 @@ fn letters_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, painted_
     let add = |acc: Option<Rect>, c: &Node| if c.visible { craft_geom::union_opt(acc, piece(c)) } else { acc };
     match &n.kind {
         NodeKind::Text(t) if n.projection().is_none() => {
-            let art = effects::outline_art_with_complete_inlines(Some(doc), n, None)?;
+            // Live type leaves out the raster effects on its own fills and strokes.
+            let art = effects::outline_art_with_complete_inlines(Some(doc), &without_type_rows(n, TypeArt::Live), None)?;
             let images = inline_image_bounds(symbols, n, t, after_reshape, work);
             Some(art.children()?.iter().fold(images, |acc, c| add(acc, c)))
         }

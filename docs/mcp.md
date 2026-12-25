@@ -2978,8 +2978,9 @@ Export As goes through `options` too: for PNG, JPEG and WebP `useArtboards: true
 or `range`), named `<file>-<artboard>.<ext>`, and returns `{path, files}` (a PDF keeps them as pages of one file; an
 SVG writes one file per artboard of a `range`); `useArtboards: false` exports the bounds of the visible art with what
 its effects paint, the effects of groups, type and images included. Type is measured by the outlines of its letters
-with the joins and caps of their strokes, and blank type adds nothing. Type under a Rasterize or SVG filter effect
-keeps its layout box, the size of the image that the effect makes. `artboard.fitToArt` measures the art the same
+with the joins and caps of their strokes, and blank type adds nothing. Type keeps its layout box under an effect that
+paints by the size of that box: Rasterize, an SVG filter, Radial Blur, and an inverted Vector Halftone without Clip to
+Art. `artboard.fitToArt` measures the art the same
 way. `document.exportPdf {useArtboards: false}` writes that one page as well, and ignores `artboard`, `artboards` and
 `range`. A PDF or `.ai` page of the art's bounds is measured without the non-printing layers that the file leaves out
 (unless `includeNonPrinting` or `createLayers` keeps them; a `.ai` file keeps layers by default). An HP-GL plot of the

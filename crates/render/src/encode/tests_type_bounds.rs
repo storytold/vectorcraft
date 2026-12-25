@@ -250,6 +250,43 @@ fn rasterized_type_keeps_the_box_of_its_image() {
     assert!(b.inflate(1.0, 1.0).contains_rect(ink), "{b:?} holds the image {ink:?}");
 }
 
+/// Radial Blur turns or scales the paint about a place in the layout box, and an inverted Vector
+/// Halftone without Clip to Art fills the layout box with dots, on type and on a group that holds it.
+#[test]
+fn effects_placed_by_the_layout_box_of_type_keep_their_paint() {
+    let _fonts = fonts_steady();
+    let cases = [
+        (".", "blur.radial", serde_json::json!({"method": "spin", "amount": 50})),
+        (".", "blur.radial", serde_json::json!({"method": "zoom", "amount": 50})),
+        ("HOME", vectorcraft_effects::addons::halftone::HALFTONE, serde_json::json!({"invert": true, "clip": false})),
+    ];
+    for (text, id, params) in cases {
+        for grouped in [false, true] {
+            let mut d = page();
+            let n = type_at(&mut d, 60.0, text, letters(None));
+            let mut n = if grouped { Node::group(d.alloc_id(), vec![Arc::new(n)]) } else { n };
+            let letters_only = holding(d.clone(), n.clone());
+            n.appearance.effects.push(Effect { id: id.into(), params: params.clone(), visible: true });
+            let d = holding(d, n);
+            let (plain, b, ink) = with_fonts_unchanged(|| (art_bounds(&letters_only).unwrap(), art_bounds(&d).unwrap(), painted(&d)));
+            assert!(ink.height() > plain.height(), "{id} {params}, in a group: {grouped}: it paints past the letters: {ink:?}, {plain:?}");
+            assert!(b.inflate(1.0, 1.0).contains_rect(ink), "{id} {params}, in a group: {grouped}: {b:?} holds the paint {ink:?}");
+        }
+    }
+}
+
+/// Live type leaves out the raster effects on its own fills, so their reach adds nothing.
+#[test]
+fn a_shadow_on_a_fill_of_live_type_adds_nothing() {
+    let _fonts = fonts_steady();
+    let mut d = page();
+    let mut n = type_at(&mut d, 60.0, "HOME", letters(None));
+    let mut fill = FillLayer::new(Paint::solid(Color::BLACK));
+    fill.effects.push(Effect { id: "stylize.dropShadow".into(), params: serde_json::json!({"x": 100, "y": 0, "blur": 0}), visible: true });
+    n.appearance.items.push(AppearanceItem::Fill(fill));
+    ends_with_the_paint(&holding(d, n), "type with a shadow on an added fill");
+}
+
 /// The image of rasterized type keeps its layout box where a symbol instance or an inline graphic
 /// shows the type, also in a symbol that the inline graphic's art shows.
 #[test]
