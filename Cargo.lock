@@ -323,9 +323,9 @@ checksum = "76a2e8124351fda1ef8aaaa3bbd7ebbcb486bbcd4225aca0aa0d84bb2db8fecb"
 
 [[package]]
 name = "arrayvec"
-version = "0.7.8"
+version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
+checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 dependencies = [
  "serde",
 ]
@@ -1382,7 +1382,7 @@ dependencies = [
  "craft-tracked",
  "craft-ui-macros",
  "emath",
- "kurbo 0.13.1",
+ "kurbo 0.13.2",
  "serde",
  "smallvec",
 ]
@@ -1402,7 +1402,7 @@ dependencies = [
  "craft-theme",
  "craft-ui",
  "egui",
- "kurbo 0.13.1",
+ "kurbo 0.13.2",
  "serde",
 ]
 
@@ -1614,7 +1614,7 @@ dependencies = [
  "craft-theme",
  "craft-ui",
  "egui",
- "kurbo 0.13.1",
+ "kurbo 0.13.2",
  "serde",
  "serde_json",
 ]
@@ -1636,7 +1636,7 @@ source = "git+https://github.com/storytold/craft-libs?rev=51c346373498e786688a43
 dependencies = [
  "craft-codepage",
  "encoding_rs",
- "kurbo 0.13.1",
+ "kurbo 0.13.2",
  "log",
  "thiserror 2.0.21",
 ]
@@ -1679,7 +1679,7 @@ dependencies = [
  "encoding_rs",
  "fontique",
  "harfrust 0.13.3",
- "kurbo 0.13.1",
+ "kurbo 0.13.2",
  "rustix 1.1.6",
  "serde_json",
  "skrifa 0.47.0",
@@ -1842,7 +1842,7 @@ name = "craft-geom"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=51c346373498e786688a4385e3f177c2660ac418#51c346373498e786688a4385e3f177c2660ac418"
 dependencies = [
- "kurbo 0.13.1",
+ "kurbo 0.13.2",
  "serde",
 ]
 
@@ -1962,7 +1962,7 @@ dependencies = [
  "craft-theme",
  "craft-ui",
  "egui",
- "kurbo 0.13.1",
+ "kurbo 0.13.2",
  "serde",
  "serde_json",
 ]
@@ -2121,7 +2121,7 @@ dependencies = [
  "craft-pathops",
  "encoding_rs",
  "image",
- "kurbo 0.13.1",
+ "kurbo 0.13.2",
  "thiserror 2.0.21",
 ]
 
@@ -2159,7 +2159,7 @@ source = "git+https://github.com/storytold/craft-libs?rev=51c346373498e786688a43
 dependencies = [
  "craft-document-bundle",
  "craft-geom",
- "kurbo 0.13.1",
+ "kurbo 0.13.2",
  "serde",
  "serde_json",
 ]
@@ -2175,7 +2175,7 @@ dependencies = [
  "craft-theme",
  "craft-ui",
  "egui",
- "kurbo 0.13.1",
+ "kurbo 0.13.2",
  "serde",
  "serde_json",
 ]
@@ -2186,7 +2186,7 @@ version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=51c346373498e786688a4385e3f177c2660ac418#51c346373498e786688a4385e3f177c2660ac418"
 dependencies = [
  "craft-geom",
- "kurbo 0.13.1",
+ "kurbo 0.13.2",
  "linesweeper",
  "thiserror 2.0.21",
 ]
@@ -2300,7 +2300,7 @@ name = "craft-plotter"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=51c346373498e786688a4385e3f177c2660ac418#51c346373498e786688a4385e3f177c2660ac418"
 dependencies = [
- "kurbo 0.13.1",
+ "kurbo 0.13.2",
  "thiserror 2.0.21",
 ]
 
@@ -2360,7 +2360,7 @@ dependencies = [
  "craft-eps",
  "craft-font-instructions",
  "flate2",
- "kurbo 0.13.1",
+ "kurbo 0.13.2",
  "miniz_oxide 0.8.9",
  "pdf-writer",
  "skrifa 0.47.0",
@@ -2415,7 +2415,7 @@ dependencies = [
  "craft-ui",
  "egui",
  "image",
- "kurbo 0.13.1",
+ "kurbo 0.13.2",
  "serde",
 ]
 
@@ -2462,7 +2462,7 @@ version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=51c346373498e786688a4385e3f177c2660ac418#51c346373498e786688a4385e3f177c2660ac418"
 dependencies = [
  "fax",
- "hayro-ccitt",
+ "hayro-ccitt 0.3.0",
  "hayro-jbig2",
  "thiserror 2.0.21",
 ]
@@ -2496,7 +2496,7 @@ dependencies = [
  "flate2",
  "gif",
  "image-webp",
- "kurbo 0.13.1",
+ "kurbo 0.13.2",
  "quick-xml 0.41.0",
  "resvg 0.48.1",
  "roxmltree 0.21.2",
@@ -2542,7 +2542,7 @@ version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=51c346373498e786688a4385e3f177c2660ac418#51c346373498e786688a4385e3f177c2660ac418"
 dependencies = [
  "craft-geom",
- "kurbo 0.13.1",
+ "kurbo 0.13.2",
  "process-wrap",
  "proptest",
  "rustix 1.1.6",
@@ -3578,7 +3578,7 @@ dependencies = [
  "unicode-general-category",
  "unicode-properties",
  "unicode-segmentation",
- "vello_cpu",
+ "vello_cpu 0.2.0",
 ]
 
 [[package]]
@@ -3611,6 +3611,15 @@ name = "error-code"
 version = "3.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b5343afd4a8365a643ac588dab4cf234a190c7f6c88c9f6dd6ffe00837661b7"
+
+[[package]]
+name = "etagere"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "482e9b9608874cd691324c61fcc7cc796cf3f7d309b4a6ba4291e240e158fc6f"
+dependencies = [
+ "euclid",
+]
 
 [[package]]
 name = "euclid"
@@ -3685,6 +3694,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b97b65636e5b9ef369943878ac74335ba1c55c1cb6adbf1e2c293c624248d693"
 
 [[package]]
+name = "fearless_simd"
+version = "1.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f01f72121f35ff82c86494a151be666e9f76c6614e4b30a98db901247630d908"
+
+[[package]]
+name = "fearless_simd_macros"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3e91d94c6885390b81782d7ee60fd6583b33907333a8b340de25ccf468353315"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.9",
+]
+
+[[package]]
 name = "fiat-crypto"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3699,6 +3725,12 @@ dependencies = [
  "cfg-if",
  "libc",
 ]
+
+[[package]]
+name = "filtra_types"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "41f1c187a92e1ee39a2e70ca7c569d53302c13ed721cce8deefe834595263d9f"
 
 [[package]]
 name = "find-msvc-tools"
@@ -4093,10 +4125,26 @@ dependencies = [
  "hashbrown 0.17.1",
  "log",
  "peniko",
- "png 0.18.1",
  "skrifa 0.44.0",
  "smallvec",
- "vello_common",
+ "vello_common 0.2.0",
+]
+
+[[package]]
+name = "glifo"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8f12d45bbb0eaf85805a439703c636124b4e70d7a5b5ca97affac0171189c603"
+dependencies = [
+ "bytemuck",
+ "foldhash 0.2.0",
+ "hashbrown 0.17.1",
+ "log",
+ "peniko",
+ "png 0.18.1",
+ "skrifa 0.50.0",
+ "smallvec",
+ "vello_common 0.5.0",
 ]
 
 [[package]]
@@ -4279,6 +4327,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f4d0e94ddd48749f06bbe4e5389fb9799a0c45bcaf00495042076ef05e3241a"
 
 [[package]]
+name = "hayro-ccitt"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7386a71562102ab9cdf8c0d48b30112f0fcd44660539c6b671a1d48a91c58833"
+
+[[package]]
 name = "hayro-cmap"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=51c346373498e786688a4385e3f177c2660ac418#51c346373498e786688a4385e3f177c2660ac418"
@@ -4295,7 +4349,7 @@ dependencies = [
  "bitflags 2.13.2",
  "hayro-cmap",
  "hayro-syntax",
- "kurbo 0.13.1",
+ "kurbo 0.13.2",
  "moxcms",
  "phf 0.13.1",
  "rustc-hash 2.1.3",
@@ -4310,8 +4364,8 @@ name = "hayro-jbig2"
 version = "0.3.0"
 source = "git+https://github.com/storytold/craft-libs?rev=51c346373498e786688a4385e3f177c2660ac418#51c346373498e786688a4385e3f177c2660ac418"
 dependencies = [
- "fearless_simd",
- "hayro-ccitt",
+ "fearless_simd 0.4.1",
+ "hayro-ccitt 0.3.0",
 ]
 
 [[package]]
@@ -4320,7 +4374,7 @@ version = "0.3.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c75ab947623ef4ccaa7acf0579edf7cbb5a73838e3839a7be73335e522f433a1"
 dependencies = [
- "fearless_simd",
+ "fearless_simd 0.4.1",
 ]
 
 [[package]]
@@ -4334,7 +4388,7 @@ version = "0.7.2"
 source = "git+https://github.com/storytold/craft-libs?rev=51c346373498e786688a4385e3f177c2660ac418#51c346373498e786688a4385e3f177c2660ac418"
 dependencies = [
  "flate2",
- "hayro-ccitt",
+ "hayro-ccitt 0.3.0",
  "hayro-jbig2",
  "hayro-jpeg2000",
  "memchr",
@@ -5377,9 +5431,9 @@ dependencies = [
 
 [[package]]
 name = "kurbo"
-version = "0.13.1"
+version = "0.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4b60dfc32f652b926df6192e55525b16d186c69d47876c3ead4da5cc9f8450e2"
+checksum = "d81955189231c3ba88324091588384f55ff31b2b651958892675a852cc0237ed"
 dependencies = [
  "arrayvec",
  "euclid",
@@ -5512,7 +5566,7 @@ version = "0.5.0"
 source = "git+https://github.com/storytold/craft-libs?rev=51c346373498e786688a4385e3f177c2660ac418#51c346373498e786688a4385e3f177c2660ac418"
 dependencies = [
  "arrayvec",
- "kurbo 0.13.1",
+ "kurbo 0.13.2",
  "polycool",
  "rustc-hash 2.1.3",
  "smallvec",
@@ -6721,7 +6775,7 @@ checksum = "839c8299360d2e998bdb106dc0a6cd71dcc5f4df51df1b620361bf50e283cca6"
 dependencies = [
  "bytemuck",
  "color",
- "kurbo 0.13.1",
+ "kurbo 0.13.2",
  "linebender_resource_handle",
  "smallvec",
 ]
@@ -7333,6 +7387,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "read-fonts"
+version = "0.47.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a39d2f8f681030a7bcbbcf3e8568775ac2393afd51401a2e2133ee89e3953897"
+dependencies = [
+ "bytemuck",
+ "foldhash 0.2.0",
+ "font-types 0.12.7",
+ "once_cell",
+ "smallvec",
+ "yoke",
+]
+
+[[package]]
 name = "redox_syscall"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7794,9 +7862,9 @@ checksum = "cd0b0ec5f1c1ca621c432a25813d8d60c88abe6d3e08a3eb9cf37d97a0fe3d73"
 
 [[package]]
 name = "serde"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
@@ -7804,18 +7872,18 @@ dependencies = [
 
 [[package]]
 name = "serde_core"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
+checksum = "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
 dependencies = [
  "serde_derive",
 ]
 
 [[package]]
 name = "serde_derive"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -8003,6 +8071,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "skrifa"
+version = "0.50.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e85ba678a6023a063d0a78c8770f1c166674ef46af13523d05eff67430f79dfe"
+dependencies = [
+ "bytemuck",
+ "once_cell",
+ "read-fonts 0.47.0",
+ "smallvec",
+ "yoke",
+]
+
+[[package]]
 name = "slab"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8038,9 +8119,9 @@ dependencies = [
 
 [[package]]
 name = "smallvec"
-version = "1.16.4"
+version = "1.16.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d0d5d4b1981b8bbbb7aed204cae5726d683d5d6ac7e74ec54122ea28f315e7c8"
+checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 dependencies = [
  "serde",
 ]
@@ -8227,7 +8308,7 @@ version = "0.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "38803281d1c23166c5ebcb455439a5d2afe711cc909cf88af72448c297756ad6"
 dependencies = [
- "kurbo 0.13.1",
+ "kurbo 0.13.2",
  "rustc-hash 2.1.3",
  "skrifa 0.42.1",
  "write-fonts 0.48.1",
@@ -8255,7 +8336,7 @@ version = "0.16.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f12b12995e3638c70618c1facb1ce65302f6a6f706b675f07c58a5d7391120e"
 dependencies = [
- "kurbo 0.13.1",
+ "kurbo 0.13.2",
  "siphasher",
 ]
 
@@ -8870,11 +8951,10 @@ checksum = "977d0a4abdef933f424a99fe09f95576e089b90aebc6f016a3bc813762493e91"
 dependencies = [
  "base64 0.23.1",
  "data-url",
- "flate2",
  "fontdb",
  "harfrust 0.12.0",
  "imagesize 0.15.0",
- "kurbo 0.13.1",
+ "kurbo 0.13.2",
  "log",
  "pico-args",
  "roxmltree 0.21.2",
@@ -8888,6 +8968,27 @@ dependencies = [
  "unicode-script",
  "unicode-vo",
  "xmlwriter",
+]
+
+[[package]]
+name = "usvg"
+version = "0.51.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df9fda038c83cfdaa2e872e0ca3256df6e5c31961285e316e642520c66d72074"
+dependencies = [
+ "data-url",
+ "filtra_types",
+ "flate2",
+ "imagesize 0.15.0",
+ "kurbo 0.13.2",
+ "log",
+ "pico-args",
+ "roxmltree 0.21.2",
+ "simplecss",
+ "siphasher",
+ "strict-num",
+ "svgtypes 0.16.2",
+ "tiny-skia-path 0.12.0",
 ]
 
 [[package]]
@@ -9003,7 +9104,7 @@ name = "vectorcraft-brush"
 version = "0.25.3"
 dependencies = [
  "craft-geom",
- "kurbo 0.13.1",
+ "kurbo 0.13.2",
  "serde",
  "serde_json",
  "vectorcraft-color",
@@ -9023,7 +9124,7 @@ dependencies = [
  "craft-pathops",
  "craft-plotter",
  "image",
- "kurbo 0.13.1",
+ "kurbo 0.13.2",
  "serde_json",
  "vectorcraft-brush",
  "vectorcraft-color",
@@ -9066,7 +9167,7 @@ dependencies = [
  "craft-cms",
  "craft-color-ui",
  "craft-theme",
- "kurbo 0.13.1",
+ "kurbo 0.13.2",
  "proptest",
  "rustix 1.1.6",
  "serde",
@@ -9082,7 +9183,7 @@ version = "0.25.3"
 dependencies = [
  "craft-geom",
  "craft-plotter",
- "kurbo 0.13.1",
+ "kurbo 0.13.2",
  "nusb",
  "rusb",
  "serde_json",
@@ -9107,7 +9208,7 @@ dependencies = [
  "flate2",
  "image",
  "jpeg-encoder 0.6.1",
- "kurbo 0.13.1",
+ "kurbo 0.13.2",
  "proptest",
  "serde",
  "serde_json",
@@ -9131,7 +9232,7 @@ dependencies = [
  "craft-svg",
  "craft-texture",
  "image",
- "kurbo 0.13.1",
+ "kurbo 0.13.2",
  "proptest",
  "serde_json",
  "svgtypes 0.16.2",
@@ -9187,7 +9288,7 @@ dependencies = [
  "flate2",
  "getrandom 0.4.3",
  "harfrust 0.13.3",
- "hayro-ccitt",
+ "hayro-ccitt 0.6.0",
  "heic-rs",
  "hmac 0.12.1",
  "image",
@@ -9195,7 +9296,7 @@ dependencies = [
  "jxl-grid",
  "jxl-oxide",
  "keyring-core",
- "kurbo 0.13.1",
+ "kurbo 0.13.2",
  "log",
  "md-5 0.10.6",
  "proptest",
@@ -9263,7 +9364,7 @@ dependencies = [
  "fax",
  "flate2",
  "image",
- "kurbo 0.13.1",
+ "kurbo 0.13.2",
  "memchr",
  "ruzstd",
  "serde_json",
@@ -9304,7 +9405,7 @@ name = "vectorcraft-freehand"
 version = "0.25.3"
 dependencies = [
  "flate2",
- "kurbo 0.13.1",
+ "kurbo 0.13.2",
  "proptest",
  "vectorcraft-freehand",
 ]
@@ -9352,7 +9453,7 @@ dependencies = [
  "craft-metafile",
  "craft-pathops",
  "image",
- "kurbo 0.13.1",
+ "kurbo 0.13.2",
  "vectorcraft-brush",
  "vectorcraft-color",
  "vectorcraft-doc",
@@ -9386,7 +9487,7 @@ dependencies = [
  "image",
  "jpeg-encoder 0.6.1",
  "krilla",
- "kurbo 0.13.1",
+ "kurbo 0.13.2",
  "log",
  "md-5 0.10.6",
  "objc2-core-foundation",
@@ -9497,8 +9598,8 @@ dependencies = [
  "vectorcraft-plugins",
  "vectorcraft-testkit",
  "vectorcraft-text",
- "vello_common",
- "vello_cpu",
+ "vello_common 0.5.0",
+ "vello_cpu 0.5.0",
  "wat",
  "weezl 0.2.1",
  "winsafe",
@@ -9526,7 +9627,7 @@ dependencies = [
  "data-url",
  "flate2",
  "image",
- "kurbo 0.13.1",
+ "kurbo 0.13.2",
  "proptest",
  "serde",
  "serde_json",
@@ -9535,7 +9636,7 @@ dependencies = [
  "svgtypes 0.16.2",
  "thiserror 2.0.21",
  "unicode-bidi",
- "usvg 0.48.1",
+ "usvg 0.51.0",
  "vectorcraft-brush",
  "vectorcraft-color",
  "vectorcraft-doc",
@@ -9553,7 +9654,7 @@ dependencies = [
  "craft-image-codecs",
  "craft-testkit",
  "fax",
- "kurbo 0.13.1",
+ "kurbo 0.13.2",
  "proptest",
  "serde_json",
  "vectorcraft-color",
@@ -9578,7 +9679,7 @@ dependencies = [
  "fontique",
  "harfrust 0.13.3",
  "icu_segmenter",
- "kurbo 0.13.1",
+ "kurbo 0.13.2",
  "log",
  "rustix 1.1.6",
  "serde_json",
@@ -9592,7 +9693,7 @@ dependencies = [
  "unicode-script",
  "unicode-segmentation",
  "vectorcraft-doc",
- "vello_cpu",
+ "vello_cpu 0.5.0",
  "write-fonts 0.48.1",
 ]
 
@@ -9622,7 +9723,7 @@ dependencies = [
  "craft-geom",
  "craft-image-codecs",
  "craft-pathops",
- "kurbo 0.13.1",
+ "kurbo 0.13.2",
  "serde",
  "serde_json",
  "vectorcraft-brush",
@@ -9642,7 +9743,7 @@ dependencies = [
  "craft-geom",
  "craft-image-codecs",
  "image",
- "kurbo 0.13.1",
+ "kurbo 0.13.2",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -9730,7 +9831,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bbb2141a2bca6e6d598e471fd4d1d7eed8e020aad6a28187edda07f091a325dd"
 dependencies = [
  "bytemuck",
- "fearless_simd",
+ "fearless_simd 0.4.1",
+ "guillotiere",
+ "log",
+ "peniko",
+ "smallvec",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "vello_common"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "174bb29766b3db7ed643b6355331752d1efc22c196f809120a963dd9d4ec0764"
+dependencies = [
+ "bytemuck",
+ "etagere",
+ "fearless_simd 1.4.0",
+ "fearless_simd_macros",
  "guillotiere",
  "log",
  "peniko",
@@ -9746,14 +9864,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ace506ca414548966fcf3c283be94eb1cad8254de488791ee698bf438b0890a9"
 dependencies = [
  "bytemuck",
+ "glifo 0.3.0",
+ "hashbrown 0.17.1",
+ "vello_common 0.2.0",
+]
+
+[[package]]
+name = "vello_cpu"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4ae9fbd409e3130cedb84ba0ffbd473e41d2031698520faa053bcafd2bfe4fe5"
+dependencies = [
+ "bytemuck",
  "crossbeam-channel",
- "glifo",
+ "fearless_simd 1.4.0",
+ "fearless_simd_macros",
+ "glifo 0.6.0",
  "hashbrown 0.17.1",
  "ordered-channel",
  "png 0.18.1",
  "rayon",
  "thread_local",
- "vello_common",
+ "vello_common 0.5.0",
 ]
 
 [[package]]
@@ -10801,7 +10933,7 @@ checksum = "cb731d4c4d93eacc69a1ad2f270f905788a98e4a3438267bcafbe08d3431c8d8"
 dependencies = [
  "font-types 0.11.3",
  "indexmap",
- "kurbo 0.13.1",
+ "kurbo 0.13.2",
  "log",
  "read-fonts 0.39.2",
 ]
@@ -10814,7 +10946,7 @@ checksum = "3e91ad74b39f48f456560ed1ccc75959efa19bf6f0817d1560751bb49db84f6c"
 dependencies = [
  "font-types 0.12.7",
  "indexmap",
- "kurbo 0.13.1",
+ "kurbo 0.13.2",
  "log",
  "read-fonts 0.46.0",
 ]
