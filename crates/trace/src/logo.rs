@@ -23,6 +23,7 @@ mod sharp;
 mod tests;
 #[cfg(test)]
 mod testutil;
+mod thin;
 mod unmix;
 
 pub(crate) use bezier::{fit_cubics, tangent};

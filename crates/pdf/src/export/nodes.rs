@@ -201,13 +201,13 @@ impl Exporter<'_> {
         let overprint = std::mem::take(&mut self.overprint);
         let darken = std::mem::take(&mut self.darken_overprints);
         let image_left_out = self.image_left_out.replace(false);
-        let brush_plate = self.brush_plate.take();
+        let (brush_plate, brush_colors) = (self.brush_plate.take(), self.brush_colors.take());
         let shared_masks = std::mem::take(&mut self.shared_masks);
         self.node(&mut ms, &m.art, page, true);
         (self.ink_colors, self.rich_black) = (ink_colors, rich_black);
         self.tagging = tagging;
         self.shared_masks = shared_masks;
-        self.brush_plate = brush_plate;
+        (self.brush_plate, self.brush_colors) = (brush_plate, brush_colors);
         let incomplete = self.image_left_out.unwrap_or(false);
         self.image_left_out = image_left_out.map(|outer| outer || incomplete);
         (self.knockout, self.overprint, self.darken_overprints) = (knockout, overprint, darken);
@@ -1398,6 +1398,54 @@ impl Exporter<'_> {
         });
     }
 
+    /// Paint character stroke `st` of the glyphs `bp`, whose text space `text_xf` places, in a space
+    /// enlarged to about the size the stroke is shown at ([`stroke::enlarged_for_writer`]).
+    /// `bounds` places its unplaced gradients. False, with nothing painted, for a stroke that
+    /// [`Self::stroke`] writes in text space.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn enlarged_stroke(
+        &mut self,
+        s: &mut Surface,
+        bp: &BezPath,
+        st: &StrokeLayer,
+        page: Rect,
+        bounds: Rect,
+        overprint: PaintOverprint,
+        text_xf: Affine,
+    ) -> bool {
+        let area = self.area_paint(&st.paint, false) && st.path_gradient().is_none();
+        let Some((enlarged, region)) = stroke::enlarged_for_writer(bp, FillRule::NonZero, st, text_xf, area) else { return false };
+        let (bp, st) = (&enlarged.path, &enlarged.stroke);
+        // Tiles written one by one take only their placement from the paint's transform, so enlarging
+        // it would thin the strokes in them.
+        if let Paint::Pattern { pattern, xf } = &st.paint
+            && self.doc.pattern(pattern).is_some_and(|def| !super::paint::writes_tiling(def, *xf, self.pattern_depth))
+        {
+            return false;
+        }
+        let bounds = Affine::scale(enlarged.scale).transform_rect_bbox(bounds);
+        let space = text_xf * Affine::scale(enlarged.scale.recip());
+        let transform = xf(space);
+        let Some(region) = region else {
+            s.push_transform(&transform);
+            let path = to_path(s, bp);
+            s.pop();
+            let Some(path) = path else { return false };
+            enlarged.outlined(|| {
+                self.stroke(s, (bp, None), &path, FillRule::NonZero, st, page, bounds, overprint, Some(&transform));
+            });
+            return true;
+        };
+        // The page in the enlarged space. A transform that draws nothing has none.
+        let page = if space.determinant().abs() > 0.0 { space.inverse().transform_rect_bbox(page) } else { page };
+        overprint.draw_non_contour(self, s, &st.paint, |ex, s| {
+            s.push_transform(&transform);
+            ex.stroke_area(s, bp, FillRule::NonZero, st, bounds, overprint, page, Some(region));
+            s.pop();
+        });
+        true
+    }
+
     fn contour_stroke_left_out(&mut self) {
         if let Some(incomplete) = &mut self.image_left_out {
             *incomplete = true;
@@ -1407,8 +1455,19 @@ impl Exporter<'_> {
         }
     }
 
+    /// Paint the area of stroke `st` along `bp`: `outlined`, when the caller has it.
     #[allow(clippy::too_many_arguments)]
-    fn stroke_area(&mut self, s: &mut Surface, bp: &BezPath, rule: FillRule, st: &StrokeLayer, bounds: Rect, overprint: PaintOverprint, page: Rect) {
+    fn stroke_area(
+        &mut self,
+        s: &mut Surface,
+        bp: &BezPath,
+        rule: FillRule,
+        st: &StrokeLayer,
+        bounds: Rect,
+        overprint: PaintOverprint,
+        page: Rect,
+        outlined: Option<craft_geom::PathData>,
+    ) {
         // The area the stroke paints (dashes, caps, joins, profile, arrowheads, alignment), as
         // Outline Stroke makes it, painted with the pattern's tiles or the gradient's image (a
         // gradient along or across the stroke is written as slices below).
@@ -1423,7 +1482,9 @@ impl Exporter<'_> {
         } else {
             false
         };
-        let region = if contour {
+        let region = if let Some(region) = outlined {
+            region
+        } else if contour {
             match stroke::contour_region(&geometry, rule, st, 0.0) {
                 Ok(region) => region,
                 Err(_) => {
@@ -1468,7 +1529,7 @@ impl Exporter<'_> {
         page: Rect,
     ) {
         if self.area_paint(&st.paint, false) && st.path_gradient().is_none() {
-            self.stroke_area(s, bp, r, st, bounds, overprint, page);
+            self.stroke_area(s, bp, r, st, bounds, overprint, page, None);
             return;
         }
         let Some(paint) = self.paint(s, &st.paint, st.paint_bounds(bounds)) else { return };
@@ -1590,8 +1651,14 @@ impl Exporter<'_> {
         let doc = self.doc;
         let Some(b) = self.brushes.stroke(doc, st) else { return false };
         let mut budget = vectorcraft_brush::BrushSymbolBudget::new(&mut self.symbol_nodes, self.symbol_limit);
-        let (art, blend_mode) =
-            vectorcraft_brush::drawing_pieces_with_budget(doc, &b, bp, st, self.brush_plate, (self.mounted_origin, source), &mut budget);
+        // Brush colors converted here convert once, from the paint the stroke was given.
+        let given = self.brush_colors.and(st.plate_source.as_deref()).map(|p| StrokeLayer { paint: p.clone(), ..st.clone() });
+        let drawn = given.as_ref().unwrap_or(st);
+        let (mut art, blend_mode) =
+            vectorcraft_brush::drawing_pieces_with_budget(doc, &b, bp, drawn, self.brush_plate, (self.mounted_origin, source), &mut budget);
+        if let Some(colors) = self.brush_colors {
+            art.iter_mut().for_each(|piece| colors.convert(piece));
+        }
         self.mask_art_left_out |= self.in_knockout_mask && budget.left_out;
         overprint.draw(self, s, &st.paint, |ex, s| {
             let mut pushes = 0;
