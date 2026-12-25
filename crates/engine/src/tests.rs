@@ -208,6 +208,7 @@ mod prefs_roots;
 mod previewbounds;
 mod print;
 mod printadvanced;
+mod printplates;
 mod printppd;
 mod printpresets;
 mod printpreview;

@@ -1654,7 +1654,8 @@ fn an_isolating_key_of_a_blend_covers_the_plate_below_and_a_key_with_its_pattern
 }
 
 /// A colorized image that overprints as a whole and has no ink on the plates that print is left out,
-/// with the setting of its own too, and is drawn inside another object that isolates blending.
+/// with the setting of its own too, and is drawn inside another object that isolates blending. The
+/// plates of PostScript have no transparency groups, so they leave it out there too.
 #[test]
 fn an_inkless_image_is_drawn_inside_an_isolating_object() {
     let image = |isolate: bool| {
@@ -1688,21 +1689,26 @@ fn an_inkless_image_is_drawn_inside_an_isolating_object() {
         let d = over_cyan(vec![n]);
         let inks = ["Magenta", "Yellow", "Black", "Ink"].map(|name| json!({"name": name, "print": false}));
         let set = settings(json!({"output": {"mode": "separations", "inks": inks}}));
-        let images = InklessImages::new(&d, &set);
-        let mut omitted = vec![];
-        d.walk(|n| {
-            if matches!(n.kind, NodeKind::Image(_)) {
-                omitted.push(images.omits(n));
+        for (postscript, left_out) in [(false, left_out), (true, true)] {
+            let images = InklessImages::new(&d, &set, postscript);
+            let mut omitted = vec![];
+            d.walk(|n| {
+                if matches!(n.kind, NodeKind::Image(_)) {
+                    omitted.push(images.omits(n));
+                }
+            });
+            assert_eq!(omitted, [left_out], "{case}, PostScript: {postscript}");
+            let opts = PrintOptions { settings: set.clone(), postscript, ..Default::default() };
+            let mut hidden = vec![];
+            for plate in &plan(&d, &opts).unwrap().plates {
+                plate.walk(|n| {
+                    if matches!(n.kind, NodeKind::Image(_)) {
+                        hidden.push(!n.visible);
+                    }
+                });
             }
-        });
-        assert_eq!(omitted, [left_out], "{case}");
-        let mut hidden = vec![];
-        plate_document(&d, &set, "Cyan").walk(|n| {
-            if matches!(n.kind, NodeKind::Image(_)) {
-                hidden.push(!n.visible);
-            }
-        });
-        assert_eq!(hidden, [left_out], "{case}: on the cyan plate");
+            assert_eq!(hidden, [left_out], "{case}, PostScript: {postscript}: on the cyan plate");
+        }
     }
 }
 

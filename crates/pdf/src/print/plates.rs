@@ -518,7 +518,7 @@ pub(super) struct Separator<'a> {
     postscript: bool,
 }
 
-/// Finds the colorized images that a PDF separation hides on every plate it prints.
+/// Finds the colorized images that separations hide on every plate they print.
 pub struct InklessImages<'a> {
     separator: Separator<'a>,
     discard_white: DiscardWhite,
@@ -529,24 +529,26 @@ pub struct InklessImages<'a> {
     /// The images that are a symbol's art or an object of a pattern's tile by themselves: the
     /// writer draws those hidden too.
     drawn_hidden: HashSet<*const Node>,
-    /// The images inside an object that isolates blending, which cover the art below it.
+    /// The images inside an object that isolates blending, which cover the art below it. None on
+    /// PostScript plates, which have no transparency groups.
     isolated: HashSet<*const Node>,
 }
 
 impl<'a> InklessImages<'a> {
-    pub fn new(doc: &'a Document, set: &PrintSettings) -> Self {
-        let separator = Separator::new(doc, set, false);
+    /// `postscript`: the plates are written as PostScript.
+    pub fn new(doc: &'a Document, set: &PrintSettings, postscript: bool) -> Self {
+        let separator = Separator::new(doc, set, postscript);
         let discard_white = DiscardWhite::printing(doc, |n| !separator.colors.converts(n));
         let inks = print_inks(doc, set).0.into_iter().filter(|ink| ink.print).map(|ink| ink.name).collect();
         let overprint_black_spots = (set.output.mode == OutputMode::Separations && set.output.overprint_black).then(|| overprint_black_spots(doc));
         let roots = doc.symbols.iter().map(|s| &s.art).chain(doc.patterns.iter().flat_map(|p| &p.art));
         let drawn_hidden = roots.filter(|n| is_colorized_image(n)).map(Arc::as_ptr).collect();
-        let isolated = IsolatedArt::of(doc).images;
+        let isolated = if postscript { HashSet::new() } else { IsolatedArt::of(doc).images };
         Self { separator, discard_white, inks, overprint_black_spots, brushes: BrushLookup::default(), drawn_hidden, isolated }
     }
 
     /// Whether image `n` of the document overprints as a whole, puts down none of the inks that
-    /// print, is not drawn hidden and is not inside an object that isolates blending.
+    /// print, is not drawn hidden and, in a PDF, is not inside an object that isolates blending.
     pub fn omits(&self, n: &Node) -> bool {
         if [&self.drawn_hidden, &self.isolated].iter().any(|kept| kept.contains(&std::ptr::from_ref(n))) {
             return false;
@@ -792,7 +794,9 @@ impl<'a> Separator<'a> {
 
     /// The document as plate `plate`: art, symbols, pattern tiles and images in the grey of the
     /// ink's coverage. Opacity masks keep their source pixels. Overprinting fills and strokes
-    /// darken so the underlying plate shows through where they have none of this ink.
+    /// darken so the underlying plate shows through where they have none of this ink. On a
+    /// PostScript plate they keep their overprint setting and blending mode: those with none of
+    /// this ink are cleared already.
     pub fn plate(&self, plate: &str) -> Document {
         self.plate_inner(plate, false)
     }
@@ -844,7 +848,9 @@ impl<'a> Separator<'a> {
             }
             keep_brush_paints(Arc::make_mut(n), false);
             self.clear_inkless_overprints(plate, Arc::make_mut(n), &discard_white, &defer_stroke, tile, inside);
-            darken_overprints_except(n, &discard_white, &d.images, &defer_stroke);
+            if !self.postscript {
+                darken_overprints_except(n, &discard_white, &d.images, &defer_stroke);
+            }
             self.node(plate, Arc::make_mut(n));
             keep_colorized_pixels(n, &d.images, &mut colorized, &mut masks.taken);
         }

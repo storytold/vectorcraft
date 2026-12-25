@@ -298,6 +298,55 @@ pub fn darken_overprints_except(
     images: &BTreeMap<String, ImageBlob>,
     defer_stroke: &impl Fn(&crate::StrokeLayer) -> bool,
 ) {
+    darken_where(a, discard_white, images, &|_| true, defer_stroke);
+}
+
+/// On the plate of one ink, prepared for PostScript, draw with Darken the overprinting art that
+/// can leave the ink below it as it is in one part and print in another: gradients that are paper
+/// white somewhere and colorized images. Another paint that overprints there has some of the ink
+/// everywhere, which replaces the ink below it, so it stays as it is, and so do the strokes for
+/// which `defer_stroke` is true. Characters darken as they are drawn when they overprint, so those
+/// with such a paint stop overprinting.
+pub fn darken_uneven_overprints(a: &mut Arc<Node>, images: &BTreeMap<String, ImageBlob>, defer_stroke: &impl Fn(&crate::StrokeLayer) -> bool) {
+    darken_where(a, &DiscardWhite::new(false), images, &uneven, defer_stroke);
+    knock_out_even_characters(a);
+}
+
+/// Whether paint `p` of a plate has no ink in some part: a gradient with a paper white stop, or a
+/// freeform one with a paper white point.
+fn uneven(p: &Paint) -> bool {
+    let Paint::Gradient(g) = p else { return false };
+    let paper = |color: &Color| is_white(&Paint::solid(*color));
+    match g.freeform.as_ref().filter(|f| g.gradient.kind == GradientKind::Freeform && !f.points.is_empty()) {
+        Some(f) => f.points.iter().any(|pt| paper(&pt.color)),
+        None => g.gradient.stops.iter().any(|s| paper(&s.color)),
+    }
+}
+
+/// Stop the characters of `a`'s subtree overprinting where their paint isn't [`uneven`].
+fn knock_out_even_characters(a: &mut Arc<Node>) {
+    if !overprints_anywhere(a, false, true) {
+        return;
+    }
+    let n = Arc::make_mut(a);
+    if let NodeKind::Text(t) = &mut n.kind {
+        for style in t.runs.iter_mut().map(|r| &mut r.style) {
+            style.overprint_fill &= uneven(&style.fill);
+            style.overprint_stroke &= uneven(&style.stroke);
+        }
+    }
+    n.children_mut().into_iter().flatten().for_each(knock_out_even_characters);
+}
+
+/// Darken the overprinting images of `a`'s subtree, and its overprinting fills and strokes whose
+/// paint `darkened` accepts, but for the strokes `defer_stroke` accepts.
+fn darken_where(
+    a: &mut Arc<Node>,
+    discard_white: &DiscardWhite,
+    images: &BTreeMap<String, ImageBlob>,
+    darkened: &impl Fn(&Paint) -> bool,
+    defer_stroke: &impl Fn(&crate::StrokeLayer) -> bool,
+) {
     if !a.has_overprint() {
         return;
     }
@@ -308,6 +357,9 @@ pub fn darken_overprints_except(
         _ => None,
     };
     for it in n.appearance.items.iter_mut().chain(frame.into_iter().flat_map(|appearance| &mut appearance.items)) {
+        if !darkened(it.paint()) {
+            continue;
+        }
         match it {
             crate::AppearanceItem::Fill(l) if darkens(l.overprint, l.blend, &l.paint, discard_white) => l.blend = BlendMode::Darken,
             crate::AppearanceItem::Stroke(l) if darkens(l.overprint, l.blend, &l.paint, discard_white) && !defer_stroke(l) => {
@@ -320,7 +372,7 @@ pub fn darken_overprints_except(
         n.blend = BlendMode::Darken;
     }
     for c in n.children_mut().into_iter().flatten() {
-        darken_overprints_except(c, discard_white, images, defer_stroke);
+        darken_where(c, discard_white, images, darkened, defer_stroke);
     }
 }
 
@@ -452,6 +504,7 @@ impl Document {
 /// Whether any requested kind of paint overprints within `n`'s subtree.
 fn overprints_anywhere(n: &Node, images: bool, characters: bool) -> bool {
     n.appearance.items.iter().any(|i| i.overprint())
+        || matches!(&n.kind, NodeKind::Text(t) if t.type_path_paint.as_deref().is_some_and(|a| a.items.iter().any(|i| i.overprint())))
         || (images && n.extras().colorize_overprint)
         || (characters && matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.style.overprint_fill || r.style.overprint_stroke)))
         || n.children().is_some_and(|c| c.iter().any(|c| overprints_anywhere(c, images, characters)))
@@ -479,7 +532,11 @@ fn clear(a: &mut Arc<Node>, images: bool, characters: bool) {
         return;
     }
     let n = Arc::make_mut(a);
-    for it in &mut n.appearance.items {
+    let frame = match &mut n.kind {
+        NodeKind::Text(t) => t.type_path_paint.as_deref_mut(),
+        _ => None,
+    };
+    for it in n.appearance.items.iter_mut().chain(frame.into_iter().flat_map(|a| &mut a.items)) {
         *it.overprint_mut() = false;
     }
     if characters && let NodeKind::Text(t) = &mut n.kind {
@@ -834,6 +891,40 @@ mod tests {
         clear_overprints(&mut a);
         Arc::make_mut(&mut a).extras_mut().colorize = Some(Box::new(cmyk(0.0, 0.0, 0.0, 1.0)));
         assert!(!a.colorize_overprints(), "a color given later knocks out");
+    }
+
+    #[test]
+    fn clearing_overprints_clears_the_paint_of_a_type_path() {
+        let mut text = TextObject::point(Point::ZERO, "Hi", CharStyle::default());
+        let mut frame = Appearance::basic(cmyk(0.0, 0.0, 0.0, 1.0), Paint::None, 0.0);
+        frame.fill_mut().unwrap().overprint = true;
+        text.type_path_paint = Some(Box::new(frame));
+        let mut a = Arc::new(Node::new(NodeId(1), NodeKind::Text(Box::new(text))));
+        clear_overprints(&mut a);
+        let NodeKind::Text(text) = &a.kind else { panic!("text") };
+        assert!(!text.type_path_paint.as_deref().unwrap().fill().unwrap().overprint);
+    }
+
+    #[test]
+    fn only_uneven_overprints_darken_on_a_postscript_plate() {
+        let gradient = |first: f32| {
+            let mut g = vectorcraft_color::GradientPaint::new(Default::default());
+            g.gradient.stops.iter_mut().for_each(|s| s.color = Color::Gray { k: 0.6 });
+            g.gradient.stops[0].color = Color::Gray { k: first };
+            Paint::Gradient(Box::new(g))
+        };
+        for (paint, uneven) in [(cmyk(0.0, 0.0, 0.0, 0.4), false), (gradient(0.2), false), (gradient(0.0), true)] {
+            let mut n = Node::path(NodeId(1), Default::default(), Appearance::basic(paint.clone(), Paint::None, 0.0));
+            n.appearance.fill_mut().unwrap().overprint = true;
+            let style = CharStyle { fill: paint, overprint_fill: true, ..Default::default() };
+            let text = Node::new(NodeId(2), NodeKind::Text(Box::new(TextObject::point(Point::ZERO, "Hi", style))));
+            let mut a = Arc::new(Node::group(NodeId(3), vec![Arc::new(n), Arc::new(text)]));
+            darken_uneven_overprints(&mut a, &BTreeMap::new(), &|_| false);
+            let [path, text] = a.children().unwrap().as_slice() else { panic!("a path and type") };
+            assert_eq!(path.appearance.fill().unwrap().blend == BlendMode::Darken, uneven);
+            let NodeKind::Text(text) = &text.kind else { panic!("type") };
+            assert_eq!(text.runs[0].style.overprint_fill, uneven);
+        }
     }
 
     #[test]

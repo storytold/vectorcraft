@@ -614,9 +614,11 @@ fn an_undecodable_overprinting_image_is_named_on_its_ink_plate() {
         masked.execute("transparency.makeOpacityMask", &json!({"ids": [art.0, cut.0]})).unwrap();
         assert_eq!(notes(&mut masked), [[1, 1], [0, 0]], "damaged mask");
     }
-    // PostScript flattens the image, which is see-through, before the plates are made.
+    // PostScript flattens each plate once it is made, so the plates without the ink leave the image out too.
     let magenta = json!({"output": {"mode": "separations", "inks": inks}});
-    assert_eq!(preview_and_print_notes(&mut s, &postscript, &magenta), [1, 1], "PostScript");
+    assert_eq!(preview_and_print_notes(&mut s, &postscript, &magenta), [0, 0], "PostScript without its plate");
+    let all = json!({"output": {"mode": "separations"}});
+    assert_eq!(preview_and_print_notes(&mut s, &postscript, &all), [1, 1], "PostScript with its plate");
     let show = |s: &mut Session, images| {
         let state = s.doc_mut().unwrap();
         state.revision += 1;
