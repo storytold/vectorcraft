@@ -1,0 +1,1 @@
+When an edit's preview shows the selected gradient stop past its neighbor, opening the gradient stop popover keeps the preview as one undo step and selects the stop the popover opens on. Its color, opacity, location, Eyedropper and Color Picker act on that stop, and its edits keep the move.

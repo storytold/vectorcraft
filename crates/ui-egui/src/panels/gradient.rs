@@ -2284,10 +2284,8 @@ fn gradient_eyedropper(app: &mut VectorcraftApp, option: &str) {
     app.session.set_tool_option(option, &json!(back));
 }
 
-/// Open the stop popover for stop `i` under `opener`, the screen rect of the control that opened it, the stop selected
-/// first.
+/// Open the stop popover for stop `i`, which it selects, under `opener`, the screen rect of the control that opened it.
 fn open_popover(app: &mut VectorcraftApp, i: usize, opener: egui::Rect) {
-    select_stop(app, Some(i));
     gradient_stop::open_at(app, i, Anchor::Opener(opener));
 }
 
