@@ -418,6 +418,9 @@ pub(super) struct Writer<'a> {
     /// An object's drawn look is being written: no object in it is written with a style, and its
     /// effects are the style's.
     in_look: bool,
+    /// How many objects with an art style hold the art being written on their `%_` lines, after their
+    /// drawn looks ([`Self::styled_object`]).
+    styled_around: usize,
     /// How many parts of art drawn for an object (a live object's art, a symbol instance's art, a
     /// brushed stroke's pieces) the art being written is in. Text wrap options are written only
     /// outside them, since only the document's own objects wrap type.
@@ -434,7 +437,7 @@ pub(super) struct Writer<'a> {
     /// baking, which copies them ([`meshes::own_meshes`]), in each place one is written
     /// ([`Self::mesh_place`]). Each counts as one object, and every other mesh as its patches
     /// ([`Self::write_mesh`]).
-    pub(super) own_meshes: HashMap<NodeId, [usize; 4]>,
+    pub(super) own_meshes: HashMap<NodeId, [usize; 2 * meshes::PLACES]>,
     /// The meshes taken from [`Self::own_meshes`], in the order written, so art taken back out puts
     /// them back ([`Self::give_back`]). Those of a definition that stays are not among them
     /// ([`Self::keep_since`]).
@@ -584,6 +587,7 @@ impl<'a> Writer<'a> {
             pattern_styled: HashMap::new(),
             styles: styles::Styles::default(),
             in_look: false,
+            styled_around: 0,
             drawn: 0,
             wrap_moved: false,
             brush_set: brushes::Brushes::default(),

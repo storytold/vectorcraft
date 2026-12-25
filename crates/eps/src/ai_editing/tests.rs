@@ -24939,6 +24939,24 @@ fn a_mesh_in_a_styled_group_and_its_look_counts_as_one_object_in_each() {
     assert!(!out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT), "{:?}", out.warnings);
 }
 
+/// A mesh with a Drop Shadow in two groups with one each is written in the drawn looks of both groups,
+/// in its own and after them, and counts as one object in each: all fit where its 256 patches don't.
+#[test]
+fn a_shadowed_mesh_in_two_shadowed_groups_counts_as_one_object_in_each_look() {
+    let mut doc = Document::new(200.0, 100.0);
+    let mesh = grid_mesh(Rect::new(0.0, 0.0, 40.0, 30.0), 16, 16, |r, c| Color::rgb(c as f32 / 16.0, 0.2, r as f32 / 16.0));
+    let mut n = with_effects(mesh_node(&mut doc, mesh), &[drop_shadow()]);
+    for _ in 0..2 {
+        n = with_effects(group(&mut doc, vec![n], false), &[drop_shadow()]);
+    }
+    put(&mut doc, n);
+    let out = export_within(&doc, &opts(), 16 * 16).unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.program).matches("/Mesh X!").count(), 4);
+    for warning in [writer::OBJECT_LIMIT, writer::EFFECTS] {
+        assert!(!out.warnings.iter().any(|w| w == warning), "{:?}", out.warnings);
+    }
+}
+
 /// A symbol whose definition runs out of room in an opacity mask, after its mesh of 256 patches, is
 /// defined for a later instance once the mask is left out: its mesh counts as one object again.
 #[test]

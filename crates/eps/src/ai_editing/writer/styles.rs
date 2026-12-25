@@ -1595,6 +1595,7 @@ impl Writer<'_> {
         // opacity mask's art, it is embedded, as other linked images there are.
         let on_layers = self.hidden == 0 || self.at_styled_copy();
         self.hidden += 1;
+        self.styled_around += 1;
         let places = on_layers && (group || matches!(orig.kind, NodeKind::Image(_)));
         let copy = std::mem::replace(&mut self.styled_copy, places.then_some((self.hidden, self.nest)));
         self.group_level = group.then_some((self.hidden, self.nest));
@@ -1660,6 +1661,7 @@ impl Writer<'_> {
             self.line(&super::envelopes::plugin_line());
         }
         self.own_level = around;
+        self.styled_around -= 1;
         self.hidden -= 1;
         self.shown = shown_by;
         let part = std::mem::replace(&mut self.body, saved);
