@@ -220,7 +220,8 @@ filled area after rounding to font units.
    whole font in one step. **Margin on each side** sets the space around each
    glyph. A glyph with custom metrics keeps them. Combining marks, right-to-left
    characters, Han, kana, Hangul, private-use characters and the underscore get no
-   automatic pairs; enter the pairs that they need yourself. The run shows its
+   automatic pairs; enter the pairs that they need yourself. Glyphs on `glyph:`
+   artboards take the margin and get no pairs. The run shows its
    progress and has a **Cancel** button. Pairs that you added, changed or deleted
    stay that way in the next run unless you turn off **Keep pairs set by hand**.
    One undo step takes the result back.

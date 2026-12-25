@@ -191,8 +191,12 @@ impl Font {
     fn collect(doc: &Document, settings: &Settings) -> Result<Self, String> {
         let features = &settings.features;
         let mapped: String = crate::font_export::glyph_artboards(doc, &settings.sequence)?.into_iter().map(|(ch, _)| ch).collect();
-        let kerning = OutlineUse::Kerning(&mapped);
-        let mut letters = crate::font_export::collect_outlines(doc, &settings.sequence, settings.baseline, true, settings.margin, kerning, features)?;
+        // A font of glyphs that have only a name gets the margin and no pairs. Its artboards can still be empty, as in a preview.
+        let use_for = if mapped.is_empty() { OutlineUse::Preview } else { OutlineUse::Kerning(&mapped) };
+        let mut letters = crate::font_export::collect_outlines(doc, &settings.sequence, settings.baseline, true, settings.margin, use_for, features)?;
+        if mapped.is_empty() {
+            return Ok(Self { letters, kerned: Vec::new(), italic_angle: features.italic_angle });
+        }
         // An artboard without artwork has nothing to kern yet, and neither has a glyph composed of one.
         let recipes = crate::font_components::sources_by_target(&features.components)?;
         let drawn: String = mapped.chars().filter(|&ch| is_drawn(ch, &letters, &recipes)).collect();
@@ -329,7 +333,13 @@ fn sides(outline: &BezPath, advance: u16, margin: u16, italic_angle: i8) -> (Sid
         let (p, q) = if p.y <= q.y { (p, q) } else { (q, p) };
         for i in band(p.y)..=band(q.y) {
             let at = |edge: usize| {
-                let y = (LOWEST + BAND * edge as f64).clamp(p.y, q.y);
+                // The first and the last band also hold the ink below and above them.
+                let height = match edge {
+                    0 => f64::NEG_INFINITY,
+                    BANDS => f64::INFINITY,
+                    _ => LOWEST + BAND * edge as f64,
+                };
+                let y = height.clamp(p.y, q.y);
                 let t = if q.y > p.y { (y - p.y) / (q.y - p.y) } else { 0. };
                 p.x + t * (q.x - p.x) + y * slant
             };
@@ -562,6 +572,48 @@ mod tests {
         session.execute("document.setFontSettings", &settings).unwrap();
         run(&mut session, json!({}));
         assert_eq!(kern_of(&session, "AẄ"), kern_of(&session, "AV"));
+    }
+
+    #[test]
+    fn a_font_of_named_glyphs_alone_takes_the_margin_and_gets_no_pairs() {
+        // Artboards called `name` and 1, 2, ... with the artwork `glyphs`.
+        let renamed = |name: &str, glyphs: &[&[(f64, f64)]]| {
+            let glyphs: Vec<_> = ('A'..='Z').zip(glyphs.iter().copied()).collect();
+            let mut doc = (*session(&glyphs).active().unwrap().doc).clone();
+            for (index, board) in doc.artboards.iter_mut().enumerate() {
+                board.name = format!("{name}{index}");
+            }
+            let mut session = Session::new();
+            session.add_document(doc, None);
+            session
+        };
+        let mut named = renamed("glyph:A.alt", &[TRIANGLE, WEDGE, &[]]);
+        let result = run(&mut named, json!({"family": "Proof", "margin": 70}));
+        assert_eq!(result, json!({"changed": true, "pairs": 0, "byHand": 0, "leftOut": 0}));
+        assert_eq!((&saved(&named)["autoSpace"], &saved(&named)["margin"]), (&json!(true), &json!(70)));
+
+        // A bar that leaves no room for the margin is an error, and so is a drawing without any glyph.
+        let bar: &[(f64, f64)] = &[(-7450., 100.), (8050., 100.), (8050., 800.), (-7450., 800.)];
+        for (name, glyph, message) in [("glyph:bar", bar, "16,000-unit advance.\nbar0"), ("Cover", TRIANGLE, "Name each glyph artboard")] {
+            let mut session = renamed(name, &[glyph]);
+            let error = session.execute(COMMAND, &json!({"family": "Proof", "margin": 500})).unwrap_err().to_string();
+            assert!(error.contains(message), "{error}");
+            assert_eq!(saved(&session), Value::Null);
+        }
+    }
+
+    #[test]
+    fn ink_past_the_first_and_the_last_band_counts_in_them() {
+        // The tip on the right is above or below all bands, 300 units past the stem.
+        for (foot, shoulder, tip, outer) in [(0., 1900., 2500., BANDS - 1), (800., -900., -1500., 0)] {
+            let mut outline = BezPath::new();
+            outline.move_to((0., foot));
+            [(100., foot), (100., shoulder), (400., tip), (0., shoulder)].into_iter().for_each(|point| outline.line_to(point));
+            outline.close_path();
+            let (_, Side(right)) = sides(&outline, 460, 60, 0);
+            // Band 140 starts at a height of 400, beside the stem.
+            assert_eq!((right[outer], right[140]), (0, DEEPEST), "tip at {tip}");
+        }
     }
 
     #[test]
