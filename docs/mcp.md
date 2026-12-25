@@ -12627,7 +12627,7 @@ outlines while the open document keeps its links. The options are described in
 that they also reach a linked file without transparency is VectorCraft's own rule.
 The image leaves out the part of such art that the clipping path of a clip group or clipping layer hides, so art under
 the hidden part of a cropped picture stays as it is. Transparent art that such a clipping path hides entirely is
-removed. A group that holds art from inside and outside a clipping layer goes in the place of the topmost art outside
+removed, unless that art or the path has a geometry effect that can't be applied in full (see below). A group that holds art from inside and outside a clipping layer goes in the place of the topmost art outside
 it. When that layer prints, shows or is a template where the clipping layer differs, the clipping layer or a group
 around the art has opacity, a blend mode or isolation, or the clipping path has a fill,
 the group holds only the art inside the clipping layer, drawn over the fill and over the art below in the same kind of
@@ -12751,7 +12751,8 @@ Expand Appearance, the command fails without changes: "Flatten Transparency: a g
 full". This covers a live-effect plug-in that is missing, fails or is off in Safe Mode, and effects in the symbols,
 pattern tiles, opacity masks and placed documents of that art and on the clipping paths around it. Transparent art that
 a clipping path hides entirely counts too, since the effect could have drawn it inside the path. A clipping path in that
-art does not count when it paints nothing and everything it clips is hidden or at 0% opacity. `textToOutlines` also
+art does not count when it paints nothing and everything it clips is hidden or at 0% opacity, unless a knockout group or
+a fill, stroke or effect of a group around it uses its shape. `textToOutlines` also
 fails with this message for such an effect on type on a perspective plane or in a clipping path, and `strokesToOutlines`
 for one on a path whose strokes it outlines. An object that the command leaves as it is keeps its effects. Exports that flatten transparency draw the art as the canvas does, without the effect.
 The result reports `{ids, vector, rasterized, options}`. When an image in the art

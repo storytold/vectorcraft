@@ -2849,6 +2849,23 @@ fn a_group_with_a_hidden_member_is_measured_once_a_pass() {
     }
 }
 
+/// A geometry effect that can't be applied on the art of an opacity mask fails a render that requires
+/// whole effects, also when that art is hidden, which the mask still draws, but not at 0% opacity.
+#[test]
+fn mask_art_at_no_opacity_does_not_fail_a_render_that_requires_whole_effects() {
+    for (visible, opacity, fails) in [(true, 1.0, true), (false, 1.0, true), (true, 0.0, false), (false, 0.0, false)] {
+        let mut d = doc_with(Rect::new(10.0, 10.0, 40.0, 40.0), Color::BLACK, vec![]);
+        let n = d.layers[0].children().unwrap()[0].clone();
+        let mut art = Node { id: d.alloc_id(), visible, opacity, ..(*n).clone() };
+        art.appearance.effects.push(Effect { id: "plugin.test.render.absent".into(), params: json!({}), visible: true });
+        let mut mask = vectorcraft_doc::OpacityMask::new(art, false);
+        mask.invert = true;
+        d.node_mut(n.id).unwrap().extras_mut().mask = Some(Box::new(mask));
+        let drawn = crate::effects::try_whole_effects(|| Renderer::new().render_region(&d, Rect::new(0.0, 0.0, 50.0, 50.0), 1.0, false).pixels.len());
+        assert_eq!(drawn.is_err(), fails, "visible: {visible}, opacity: {opacity}");
+    }
+}
+
 /// Art made again for an object, after what it read from outside it changed, takes the place of
 /// the art held for it, and of its bytes.
 #[test]

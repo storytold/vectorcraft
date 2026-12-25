@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use vectorcraft_doc::placed_document::MAX_DEPTH;
 use vectorcraft_doc::symbol_overrides::dynamic_art;
 
-use super::analysis::{fully_transparent, instance_group_as_drawn, shows_faces};
+use super::analysis::fully_transparent;
 use super::apply::{EFFECT_INCOMPLETE, stroked};
 use super::options::FlattenOptions;
 use super::{Document, EngineError, Node, NodeId, NodeKind, PlacedDocument, Result, effects};
@@ -281,18 +281,12 @@ impl Files {
     /// [`FlattenOptions::whole_effects`]; an instance that does not show then stays.
     pub(super) fn open_symbol(&mut self, d: &mut Document, id: NodeId, o: &FlattenOptions) -> Result<()> {
         vectorcraft_doc::cancel::check()?;
-        if o.whole_effects
-            && let Some(inst) = d.node(id).filter(|n| expands_as_drawn(n))
-            && effects::noting_incomplete_effects(|| instance_group_as_drawn(d, inst, shows_faces(d, inst))).1
-        {
-            if d.is_visible(id) && !fully_transparent(d, id) {
-                return Err(EngineError::Other(EFFECT_INCOMPLETE.into()));
-            }
-            self.stay.insert(id);
-            return Ok(());
+        let (mut left, mut incomplete) = (self.left, false);
+        let expanded = expand_drawn_instance(d, id, &mut left, o.whole_effects.then_some(&mut incomplete))?;
+        if incomplete && d.is_visible(id) && !fully_transparent(d, id) {
+            return Err(EngineError::Other(EFFECT_INCOMPLETE.into()));
         }
-        let mut left = self.left;
-        if expand_drawn_instance(d, id, &mut left)?.ok_or_else(too_many)? {
+        if expanded.ok_or_else(too_many)? {
             self.left = left;
         } else {
             self.stay.insert(id);
@@ -593,6 +587,48 @@ mod tests {
         let mut files = Files { left: made - 1, ..Files::new() };
         assert!(files.open_symbol(&mut d, id, &FlattenOptions::default()).unwrap_err().to_string().contains("too many objects"));
         assert!(d == before, "a refused symbol changes nothing");
+    }
+
+    /// A symbol instance whose art has an effect that can't be applied, here in an envelope that the
+    /// effect on the instance's fill evaluates, is refused where it shows. A hidden one stays an
+    /// instance and takes nothing off the limit. Without [`FlattenOptions::whole_effects`] the art
+    /// drawn for it takes its place.
+    #[test]
+    fn an_instance_with_an_incomplete_effect_is_refused_or_stays() {
+        let mut s = session();
+        let tile = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 9, "height": 9})).unwrap()["id"].as_u64().unwrap();
+        s.edit("Set up", |d, _| {
+            let missing = Effect { id: "plugin.test.engine.absent".into(), params: json!({}), visible: true };
+            d.node_mut(NodeId(tile)).unwrap().appearance.effects.push(missing);
+            Ok(())
+        })
+        .unwrap();
+        let envelope = s.execute("object.envelope.makeWithWarp", &json!({"style": "arch", "bend": 20})).unwrap()["id"].as_u64().unwrap();
+        s.execute("object.envelope.options", &json!({"distortAppearance": true})).unwrap();
+        let mut d = Document::clone(&s.doc().unwrap().doc);
+        let art = d.remove(NodeId(envelope)).unwrap();
+        d.symbols.push(Symbol { dynamic: false, name: "Bent".into(), art });
+        let id = d.alloc_id();
+        let mut n = Node::new(id, NodeKind::SymbolInstance { symbol: "Bent".into(), xf: Affine::IDENTITY });
+        *n.appearance = Appearance::basic(Paint::None, Paint::None, 0.0);
+        n.appearance.items[0].effects_mut().push(Effect { id: "path.offsetPath".into(), params: json!({"offset": 3}), visible: true });
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+        let whole = FlattenOptions { whole_effects: true, ..FlattenOptions::default() };
+
+        let shown = d.clone();
+        let error = Files::new().open_symbol(&mut d, id, &whole).unwrap_err().to_string();
+        assert!(error.contains(EFFECT_INCOMPLETE), "{error}");
+        assert!(d == shown, "a refused symbol changes nothing");
+
+        d.node_mut(id).unwrap().visible = false;
+        let hidden = d.clone();
+        let mut files = Files { left: 100, ..Files::new() };
+        files.open_symbol(&mut d, id, &whole).unwrap();
+        assert!(d == hidden, "a hidden instance stays");
+        assert_eq!(files.left, 100);
+
+        files.open_symbol(&mut d, id, &FlattenOptions::default()).unwrap();
+        assert!(matches!(d.node(id).unwrap().kind, NodeKind::Group { .. }), "the drawn art");
     }
 
     /// A file looked at as the deepest one read is looked into again when it is placed directly.

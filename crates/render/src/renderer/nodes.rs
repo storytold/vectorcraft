@@ -735,9 +735,7 @@ impl Renderer {
         {
             return self.draw_arc(ctx, f, &plain);
         }
-        // Art at 0% opacity adds nothing, so what it can't draw in full does not count.
-        let strict = effects::requires_complete_outlines() || effects::requires_whole_effects();
-        if !f.opts.outline && !self.knockout && strict && self.object_composite(f, a).0 <= 0.0 {
+        if self.adds_nothing_strictly(f, a) {
             return;
         }
         if f.patch_rejected() || self.skipped(f, a) {
@@ -764,6 +762,14 @@ impl Renderer {
             return;
         }
         self.draw_arc_body(ctx, f, a);
+    }
+
+    /// Whether `a` is at 0% opacity, where it adds nothing, in a render that requires complete outlines
+    /// or whole effects: what `a` can't draw in full does not count then. In a knockout group it still
+    /// removes the art below it.
+    fn adds_nothing_strictly(&self, f: &Frame, a: &Node) -> bool {
+        let strict = effects::requires_complete_outlines() || effects::requires_whole_effects();
+        strict && !f.opts.outline && !self.knockout && self.object_composite(f, a).0 <= 0.0
     }
 
     /// Draw `a` through its opacity mask when it has one. Forced roots draw regardless of their
@@ -806,6 +812,9 @@ impl Renderer {
     pub(crate) fn draw_forced_arc(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>) {
         if let Some(plain) = self.plain_in(self.outline_for(f, a), a) {
             return self.draw_forced_arc(ctx, f, &plain);
+        }
+        if self.adds_nothing_strictly(f, a) {
+            return;
         }
         if !self.draw_masked_arc(ctx, f, a, true) {
             self.draw_node(ctx, f, a, true);

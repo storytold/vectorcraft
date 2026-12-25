@@ -632,34 +632,47 @@ fn flatten_transparency_keeps_art_outside_its_clipping_path_with_an_incomplete_e
 }
 
 /// An effect of a clipping path in a see-through group or in the art of a symbol counts when the path
-/// clips art that shows or paints something itself. One that does neither keeps nothing from
-/// flattening.
+/// clips art that shows, removes art below it in a knockout group or paints something itself. One that
+/// does none of these keeps nothing from flattening.
 #[test]
 fn flatten_transparency_counts_an_incomplete_effect_of_a_clipping_path_only_where_it_shows() {
     use vectorcraft_color::{Color, Paint};
-    use vectorcraft_doc::Appearance;
+    use vectorcraft_doc::{Appearance, Knockout};
 
+    let cases = [
+        ("shown art", true),
+        ("a painted path around hidden art", true),
+        ("hidden art", false),
+        ("art at 0% opacity", false),
+        ("art at 0% opacity in a knockout group", true),
+    ];
     for in_symbol in [false, true] {
-        for (clipped_shows, clip_paints) in [(true, false), (false, true), (false, false)] {
-            let case = format!("in a symbol: {in_symbol}, clipped art shows: {clipped_shows}, the path paints: {clip_paints}");
+        for (clipped, refused) in cases {
+            let case = format!("{clipped}, in a symbol: {in_symbol}");
             let mut s = session();
             let (shown, art, clip) = (rect(&mut s, 20), rect(&mut s, 60), rect(&mut s, 65));
             let mask = id_of(&s.execute("object.clippingMask.make", &json!({"ids": [art.0, clip.0]})).unwrap());
-            edit(&mut s, art, |n| n.visible = clipped_shows);
+            edit(&mut s, art, |n| {
+                n.visible = !clipped.ends_with("hidden art");
+                n.opacity = if clipped.contains("0% opacity") { 0.0 } else { 1.0 };
+            });
             edit(&mut s, clip, |n| {
-                if clip_paints {
+                if clipped.starts_with("a painted path") {
                     n.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
                 }
                 n.appearance.effects.push(missing_plugin());
             });
             select(&mut s, &[shown, mask]);
             let mut id = id_of(&s.execute("object.group", &json!({})).unwrap());
+            if clipped.ends_with("knockout group") {
+                edit(&mut s, id, |n| n.knockout = Knockout::On);
+            }
             if in_symbol {
                 s.execute("symbol.new", &json!({"name": "Clip"})).unwrap();
                 id = id_of(&s.execute("symbol.place", &json!({"name": "Clip", "x": 100, "y": 100})).unwrap());
             }
             set_opacity(&mut s, id, 50);
-            if clipped_shows || clip_paints {
+            if refused {
                 refuses(&mut s, FLATTEN, json!({"ids": [id.0]}), FLATTEN_ERROR, &case);
             } else {
                 let out = s.execute(FLATTEN, &json!({"ids": [id.0]})).unwrap();
@@ -789,12 +802,16 @@ fn flatten_transparency_refuses_an_incomplete_effect_of_an_envelope_of_type_that
     select(&mut s, &[dot]);
     s.execute("symbol.new", &json!({"name": "Dot"})).unwrap();
     s.execute("edit.clear", &json!({})).unwrap();
-    let art = rect(&mut s, 20);
     let text = id_of(&s.execute("text.create", &json!({"x": 20, "y": 60, "text": "AB", "size": 24})).unwrap());
     s.execute("text.insertInline", &json!({"id": text.0, "at": 1, "symbol": "Dot"})).unwrap();
     select(&mut s, &[text]);
     let envelope = id_of(&s.execute("object.envelope.makeWithWarp", &json!({"style": "arch", "bend": 20})).unwrap());
-    let mask = id_of(&s.execute("object.clippingMask.make", &json!({"ids": [art.0, envelope.0]})).unwrap());
+    let art = rect(&mut s, 20);
+    select(&mut s, &[envelope, art]);
+    let mask = id_of(&s.execute("object.group", &json!({})).unwrap());
+    // Make Clipping Mask takes no envelope, which a file can hold as a clipping path.
+    edit(&mut s, mask, |n| n.set_clips(true));
+    edit(&mut s, envelope, |n| n.set_clipping_path(true));
     add_effect(&mut s, envelope, missing_plugin());
     let params = json!({"ids": [mask.0], "textToOutlines": true});
     refuses(&mut s, FLATTEN, params.clone(), FLATTEN_ERROR, "envelope");

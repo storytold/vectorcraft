@@ -2202,7 +2202,8 @@ pub(super) fn drop_hidden_art(n: &mut Node, keep_clear: bool) {
 
 /// [`effects::bake_art`], where an effect that could not be applied in full fails the enclosing
 /// evaluation that requires whole effects ([`effects::try_whole_effects`]) only in art that shows
-/// ([`drop_hidden_art`], which takes `keep_clear`). The other art is left out of the result then.
+/// ([`drop_hidden_art`], which takes `keep_clear`). The other art in `n` is left out of the result
+/// then, and `n` loses its effects when it does not show itself.
 fn bake_shown(d: &mut Document, n: &Node, keep_clear: bool) -> Option<Node> {
     if !effects::requires_whole_effects() {
         return effects::bake_art(d, n);
