@@ -8574,6 +8574,11 @@ values that are drawn. The exception is a blend whose keys have such an effect a
 limit on generated objects: the part of it drawn over others can then take other values than the blend, and
 `object.expand` fails with "Expand: the blends would make too many objects" and changes nothing.
 
+In a compound shape, or in a group or layer with a Pathfinder effect, an Intertwine group takes part as its members in
+their stacking order, and the parts drawn over others add no shape. `object.expand` keeps that: each such part becomes a
+clip group that adds no shape there. It is drawn only where the operation leaves the members as they are, as Trap does.
+Once an edit leaves no compound shape and no Pathfinder effect around the clip group, it is a clip group like any other.
+
 `layer.move` and `node.move` add objects to an Intertwine group: an object placed inside the group or beside one of its
 members becomes a member, drawn in its row's order, with no arranged areas; the other members keep theirs. An object
 placed in a group that is a member becomes part of that member and is drawn with it. An object that is or holds an Intertwine group, a Repeat, a graph or a Live Paint group is refused, as
