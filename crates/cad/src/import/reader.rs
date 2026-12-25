@@ -177,7 +177,7 @@ impl<'a> Drawing<'a> {
                 d.images.entry(h).or_insert(ImageFile { path: def.file, size: def.size });
             }
         }
-        d.refs = Rc::new(Refs::read(&doc));
+        d.refs = Rc::new(Refs::read(&doc, &d.styles));
         for b in doc.blocks {
             if b.name.is_empty() {
                 continue;

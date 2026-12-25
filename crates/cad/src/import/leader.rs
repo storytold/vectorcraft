@@ -14,10 +14,10 @@ use kurbo::BezPath;
 use super::curve;
 use super::entity::{Converter, Geom, InsertItem, Item, Lines, Lw, Props, Shade, TextItem, line, multiline, polygon};
 use super::reader::point;
-use super::refs::{NO_ARROW, Refs};
+use super::refs::{NO_ARROW, Refs, stored_width};
 
 const SHORT_LEADERS: &str = "leaders without two different points are left out";
-const NO_TEXT_WIDTH: &str = "leaders that don't store the width of their text come in without the line along it";
+const NO_TEXT_WIDTH: &str = "leaders whose text gives no width come in without the line along it";
 const LEADER_BREAKS: &str = "breaks in multileader lines are drawn through";
 const LINE_LOOKS: &str = "multileader lines with a look of their own take their multileader's";
 const LEADER_BLOCKS: &str = "multileaders whose block is missing come in without it";
@@ -165,14 +165,15 @@ impl Converter {
         let mut hook = None;
         // The hook line under (or over) the text, which the file does not store.
         let g = e.groups();
-        let text_width = g.f_or(41, 0.0);
         if l.annotation_type == 0
             && dim.position.is_some_and(|p| p != 0)
             && g.i_or(75, 1) != 0
             && pts.len() > 1
             && let Some(last) = pts.last().copied()
         {
-            if text_width > 0.0 {
+            // A DWG of 2010 or later doesn't store the text's width with the leader.
+            let text_width = stored_width(&g, 41).or_else(|| refs.text_width(l.annotation?));
+            if let Some(text_width) = text_width {
                 let along = g.point_opt(211).map_or(Vec2::new(1.0, 0.0), |p| point(p).to_vec2());
                 let along = if g.i(74) == Some(1) { -along } else { along };
                 hook = Some(last + along * (dim.scaled(dim.gap).abs() + text_width));
@@ -245,7 +246,7 @@ impl Converter {
         if more.frame {
             self.warn(TEXT_FRAMES);
         }
-        if m.leader_type != Some(0) && m.roots.iter().any(|r| underlined(m, r, along.unwrap_or(Vec2::new(1.0, 0.0)))) {
+        if m.leader_type != Some(0) && m.roots.iter().any(|r| underlined(m, r, along.unwrap_or(Vec2::from_angle(lines.angle)))) {
             self.warn(TEXT_UNDERLINES);
         }
         Some(Item::new(&Props { color: own.color.of_part(more.text_color), ..own.clone() }, Geom::Text(text)))

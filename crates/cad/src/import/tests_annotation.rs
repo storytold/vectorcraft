@@ -279,14 +279,13 @@ fn a_leader_takes_its_look_and_hook_line_from_its_dimension_style() {
         let Some(PathEl::LineTo(at)) = last else { panic!("{last:?}") };
         assert!((at.x - if back { 86.0 } else { end }).abs() < 1e-9, "{at:?} with {more:?}");
     }
-    // Without the text's width (as DWG files from 2010 on convert) the line ends at the last point,
-    // and the import says so.
+    // Without the text's width or the text, the line ends at the last point, and the import says so.
     let mut p = Parts::entities(LEADER);
     p.entities.extend([(73, "0"), (75, "1"), (41, "0")]);
     p.tables = notes_style();
     let r = p.open();
     assert_extent(&r.document, &parts(&r.document)[0], (10.0, 120.0), (0.0, 20.0));
-    assert!(warned(&r, "width of their text"), "{:?}", r.warnings);
+    assert!(warned(&r, "gives no width"), "{:?}", r.warnings);
     // Text beside the line (position 0) has no hook line; a box around the text (a gap below 0)
     // keeps the gap's size.
     for (code, value, end) in [("77", (1070, "0"), 120.0), ("147", (1040, "-2"), 154.0)] {
@@ -297,6 +296,103 @@ fn a_leader_takes_its_look_and_hook_line_from_its_dimension_style() {
         let r = p.open();
         assert_extent(&r.document, &parts(&r.document)[0], (10.0, end), (0.0, 20.0));
     }
+}
+
+/// [`LEADER`] in style `Notes`, storing `width` for its text, which is the entity of handle `to`;
+/// then multiline text `B7`, with `more`.
+fn leader_to_text(to: &'static str, width: &'static str, more: &[(i32, &'static str)]) -> Parts {
+    let mut p = Parts::entities(LEADER);
+    p.entities.extend([(73, "0"), (75, "1"), (41, width), (340, to)]);
+    p.entities.extend([(0, "MTEXT"), (5, "B7"), (8, "0"), (10, "124"), (20, "30"), (40, "7"), (1, "Drill two holes")]);
+    p.entities.extend(more.iter().copied());
+    p.tables = notes_style();
+    p
+}
+
+/// Where the line of the drawing's leader ends: its art is a group, its line first.
+fn leader_end(doc: &Document) -> f64 {
+    let art = art(doc);
+    let line = art.iter().find_map(|n| match &n.kind {
+        NodeKind::Group { children, .. } => children.first(),
+        _ => None,
+    });
+    extent(doc, line.unwrap()).x1
+}
+
+#[test]
+fn a_leader_without_the_width_of_its_text_takes_it_from_the_text() {
+    // From (120, 20) the line runs the gap (2 × 2) and the width on.
+    for (width, more, end) in [
+        // The width the text's lines take up, not that of the column they are set in.
+        ("0", vec![(41, "80"), (42, "50")], 174.0),
+        // The leader's own width comes first.
+        ("30", vec![(41, "80"), (42, "50")], 154.0),
+    ] {
+        let r = leader_to_text("B7", width, &more).open();
+        let got = leader_end(&r.document);
+        assert!((got - end).abs() < 1e-9, "{got}, not {end}, with {width} and {more:?}");
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    }
+    // A leader that points to no text of the drawing, or to one that can't be measured: it shows
+    // nothing, holds a tab (which reaches as far at every type size), or is too long.
+    let long: &'static str = "x".repeat(5 << 10).leak();
+    for (to, height, more) in [
+        ("B8", "7", vec![(42, "50")]),
+        ("0", "7", vec![(42, "50")]),
+        ("B7", "0", vec![]),
+        ("B7", "7", vec![(3, "1^I")]),
+        ("B7", "7", vec![(3, long)]),
+    ] {
+        let mut p = leader_to_text(to, "0", &more);
+        p.entities.iter_mut().filter(|t| t.0 == 40).for_each(|t| t.1 = height);
+        let r = p.open();
+        let got = leader_end(&r.document);
+        assert!((got - 120.0).abs() < 1e-9, "{got} for {to}");
+        assert!(warned(&r, "gives no width"), "{:?}", r.warnings);
+    }
+}
+
+#[test]
+fn a_leader_to_text_that_stores_no_width_is_as_long_as_the_text_comes_in() {
+    // In the default font, the font of the text's style and one the text names; two lines count as
+    // their longer one. Neither the column nor the groups of an embedded object give the width.
+    let style = [(0, "TABLE"), (2, "STYLE"), (0, "STYLE"), (2, "Mono"), (1001, "ACAD"), (1000, "JetBrains Mono"), (0, "ENDTAB")];
+    let plain = vec![(41, "500"), (42, "0"), (101, "Embedded Object"), (42, "50")];
+    let widths = [plain, vec![(3, "Hole\\P")], vec![(7, "Mono")], vec![(3, "\\fJetBrains Mono;")]].map(|more| {
+        let mut p = leader_to_text("B7", "0", &more);
+        p.tables.extend(style);
+        let r = p.open();
+        let art = art(&r.document);
+        let text = art.iter().find_map(|n| match &n.kind {
+            NodeKind::Text(t) => Some(t),
+            _ => None,
+        });
+        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), text.unwrap());
+        // The text comes in at one point per drawing unit.
+        let width = layout.lines.iter().map(|l| l.x1 - l.x0).fold(0.0, f64::max);
+        let got = leader_end(&r.document);
+        assert!((got - (124.0 + width)).abs() < 1e-3, "{got}, not {}, with {more:?}", 124.0 + width);
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        width
+    });
+    let [plain, two_lines, styled, named] = widths;
+    assert!(plain > 7.0 && (plain - two_lines).abs() < 1e-3, "{widths:?}");
+    assert!((styled - plain).abs() > 1.0 && (styled - named).abs() < 1e-3, "the fonts differ in width: {widths:?}");
+}
+
+#[test]
+fn a_leader_in_a_block_takes_the_width_of_the_text_in_the_block() {
+    let mut p = leader_to_text("B7", "0", &[(42, "50")]);
+    p.blocks = vec![(0, "BLOCK"), (8, "0"), (2, "Note"), (70, "0"), (10, "0"), (20, "0")];
+    p.blocks.append(&mut p.entities);
+    p.blocks.push((0, "ENDBLK"));
+    p.entities = vec![(0, "INSERT"), (8, "0"), (2, "Note"), (10, "0"), (20, "0")];
+    let r = p.open();
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let [note] = &r.document.symbols[..] else { panic!("{} symbols", r.document.symbols.len()) };
+    let leader = &note.art.children().unwrap()[0];
+    let line = leader.children().unwrap()[0].geometric_bounds().unwrap();
+    assert!((line.x1 - 174.0).abs() < 1e-9, "{line:?}");
 }
 
 #[test]
@@ -522,6 +618,14 @@ fn multileaders_report_what_is_left_out() {
     // The leader is on the text's left: that side's attachment underlines it.
     assert!(warned(&with((173, "6")), "lines under"));
     assert!(!warned(&with((95, "6")), "lines under"));
+    // Text that stores only its angle, a quarter turn, with the leader below it.
+    let up = NOTE.iter().filter(|t| t.0 != 23).map(|t| if t.0 == 13 { (42, "1.5707963267948966") } else { *t });
+    let mut e: Tags = up.chain(TWO_LINES.iter().copied()).chain([(170, "1"), (172, "2"), (173, "6")]).collect();
+    let direction = NOTE.len() - 1 + 5;
+    assert_eq!(e[direction..direction + 2], [(11, "1"), (21, "0")]);
+    (e[direction].1, e[direction + 1].1) = ("0", "1");
+    let r = Parts::entities(&e).open();
+    assert!(warned(&r, "lines under"), "{:?}", r.warnings);
     let r = note(&[(170, "1"), (172, "3")]).open();
     assert!(warned(&r, "tolerances"), "{:?}", r.warnings);
     // A line that overrides the multileader's color (2), and one with a break.
@@ -729,6 +833,21 @@ fn cuts_in_a_multilines_lines_stay_open() {
     assert_extent(&r.document, before, (0.0, 30.0), (5.0, 5.0));
     assert_extent(&r.document, after, (60.0, 200.0), (5.0, 5.0));
     assert_extent(&r.document, &rails[1], (0.0, 200.0), (-5.0, -5.0));
+}
+
+#[test]
+fn a_multilines_cut_fill_is_reported() {
+    // The parameters of the first line's fill, without a cut and from 30 to 60.
+    let own = [vec![(75, "1"), (42, "0")], vec![(75, "3"), (42, "0"), (42, "30"), (42, "60")]];
+    for (params, cut) in own.into_iter().zip([false, true]) {
+        let mut e = wall(false, "1");
+        let at = e.iter().position(|t| t.0 == 75).unwrap();
+        e.splice(at..=at, params);
+        let mut p = Parts::entities(&e);
+        p.objects = wall_style("1");
+        let r = p.open();
+        assert_eq!(warned(&r, "come in uncut"), cut, "{:?}", r.warnings);
+    }
 }
 
 #[test]

@@ -52,7 +52,7 @@ impl Converter {
         let refs = self.refs.clone();
         let style = refs.mline(m);
         // Its fill, lines, joints and caps are at most twice the lines and one more.
-        let linetypes = style.into_iter().flat_map(|s| &s.elements).map(|e| e.linetype.len());
+        let linetypes = style.into_iter().flat_map(|s| s.elements.iter().take(count)).map(|e| e.linetype.len());
         let names = own.layer.len().saturating_add(linetypes.fold(own.linetype.len(), usize::max));
         let names = self.mline_names.saturating_add(names.saturating_mul(2 * count + 1));
         if names > MAX_NAME_BYTES {
@@ -74,7 +74,9 @@ impl Converter {
         if let Some(style) = style.filter(|s| s.flags & FILLED != 0)
             && let Some(bp) = fill(&across, closed, &ends)
         {
-            if vertices.iter().any(|v| v.element_params.iter().any(|p| is_cut(p))) {
+            // The fill's own parameters have no offset before the distances.
+            let fill_cut = |p: &Vec<f64>| p.iter().any(|d| *d > 0.0);
+            if vertices.iter().any(|v| v.element_params.iter().any(|p| is_cut(p)) || v.fill_params.iter().any(fill_cut)) {
                 self.warn(CUT_FILLS);
             }
             let props = Props { color: part_color(own, style.fill), ..own.clone() };

@@ -1066,7 +1066,7 @@ fn placed_text(t: &model::Text, s: String, v: i64, ocs: Affine) -> Option<TextIt
 }
 
 /// MTEXT. The contents are read from groups 3 and 1 as written, as for [`text`].
-fn mtext(t: &model::MText, tags: &[craft_dxf::Tag]) -> Option<TextItem> {
+pub(super) fn mtext(t: &model::MText, tags: &[craft_dxf::Tag]) -> Option<TextItem> {
     // The text comes in 250-character chunks (3) before the last (1), up to an embedded object.
     let (own, _) = model::text::split_embedded(tags);
     let g = Groups(own);

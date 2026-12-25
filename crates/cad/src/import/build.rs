@@ -1159,20 +1159,11 @@ impl<'d, 'a> Build<'d, 'a> {
             return None;
         }
         let d = self.d;
-        let family = t.family.as_deref().or_else(|| d.styles.get(&t.style).map(String::as_str).filter(|f| !f.is_empty()));
-        let family = family.filter(|f| f.len() <= MAX_FAMILY_BYTES);
+        let family = family_of(t, &d.styles);
         if !self.charge_text(t.text.len().saturating_add(family.map_or(0, str::len))) {
             return None;
         }
-        let default = CharStyle::default();
-        let style = CharStyle {
-            font_family: family.map_or_else(|| default.font_family.clone(), str::to_string),
-            size: t.height / CAP_HEIGHT * s,
-            h_scale: t.width * 100.0,
-            leading: t.leading.map(|l| l * s),
-            fill: Paint::solid(rgb_color(self.rgb(p, inh))),
-            ..default
-        };
+        let style = CharStyle { fill: Paint::solid(rgb_color(self.rgb(p, inh))), ..char_style(t, family, s) };
         let mut obj = TextObject::point(Point::ZERO, &t.text, style);
         obj.xf = m * Affine::scale(1.0 / s);
         obj.para.justify = t.justify;
@@ -1818,12 +1809,47 @@ fn symbol_scale(placed: Affine, symbol_map: Affine) -> f64 {
     if r.is_finite() && r > 0.0 { r } else { 1.0 }
 }
 
+/// The font family `t` is set in: the one it names itself, else the one of its style in `styles`
+/// (families by upper-case style name). `None`: the default font.
+pub(super) fn family_of<'t>(t: &'t TextItem, styles: &'t HashMap<String, String>) -> Option<&'t str> {
+    let family = t.family.as_deref().or_else(|| styles.get(&t.style).map(String::as_str).filter(|f| !f.is_empty()));
+    family.filter(|f| f.len() <= MAX_FAMILY_BYTES)
+}
+
+/// The type `t` is set in, in the font `family`, at `s` points per drawing unit; its fill is the
+/// default.
+fn char_style(t: &TextItem, family: Option<&str>, s: f64) -> CharStyle {
+    let default = CharStyle::default();
+    CharStyle {
+        font_family: family.map_or_else(|| default.font_family.clone(), str::to_string),
+        size: t.height / CAP_HEIGHT * s,
+        h_scale: t.width * 100.0,
+        leading: t.leading.map(|l| l * s),
+        ..default
+    }
+}
+
+/// The length of `obj`'s longest line in its own space, laid out in its font.
+fn longest_line(obj: &TextObject) -> f64 {
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), obj);
+    layout.lines.iter().map(|l| l.x1 - l.x0).fold(0.0, f64::max)
+}
+
+/// The width in drawing units that `t`, set in the font `family`, comes in at; 0 for a height that
+/// is out of range.
+pub(super) fn text_width(t: &TextItem, family: Option<&str>) -> f64 {
+    // Measured at 10 pt, whatever the size of the drawing's units.
+    let s = 10.0 * CAP_HEIGHT / t.height;
+    if !(s > 0.0 && s.is_finite()) {
+        return 0.0;
+    }
+    longest_line(&TextObject::point(Point::ZERO, &t.text, char_style(t, family, s))) / s
+}
+
 /// Fit text stretched or squeezed across, aligned text scaled as a whole, to run its span
 /// (`s`: points per drawing unit), measured in the font it is set in.
 fn fill_span(obj: &mut TextObject, span: Span, s: f64) {
-    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), obj);
-    let natural = layout.lines.iter().map(|l| l.x1 - l.x0).fold(0.0, f64::max);
-    let Some(k) = span.scale(natural / s) else { return };
+    let Some(k) = span.scale(longest_line(obj) / s) else { return };
     for r in &mut obj.runs {
         match span {
             Span::Fit(_) => r.style.h_scale *= k,

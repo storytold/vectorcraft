@@ -1,20 +1,25 @@
 //! What entities look up in the drawing they belong to: blocks, text styles and linetypes by handle,
-//! dimension and multiline styles, attribute definitions, region data, and how points are drawn.
+//! dimension and multiline styles, attribute definitions, region data, the widths of leaders' texts,
+//! and how points are drawn.
 
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use craft_dxf::Tag;
-use craft_dxf::model;
 use craft_dxf::model::objects::MLineStyle;
+use craft_dxf::model::{self, EntityRecord, Groups};
 use craft_geom::Point;
 
-use super::entity::{Props, TextItem, attribute_definition};
+use super::build::{family_of, text_width};
+use super::entity::{Props, TextItem, attribute_definition, mtext};
 use super::reader::point;
 
 /// The longest name a lookup keeps, in bytes: every entity using it copies it. CAD apps allow 255
 /// characters.
 const MAX_NAME: usize = 1024;
+/// The most bytes of leaders' texts that are measured for want of a stored width.
+const MAX_MEASURED_BYTES: usize = if cfg!(test) { 4 << 10 } else { 1 << 20 };
 /// The block that names no arrowhead.
 pub(super) const NO_ARROW: &str = "_NONE";
 /// The size of a point whose `$PDSIZE` is 0, in percent of the view's height.
@@ -40,6 +45,70 @@ pub(crate) struct Refs {
     mlines: Vec<MLineStyle>,
     mline_handles: HashMap<u64, usize>,
     mline_names: HashMap<String, usize>,
+    /// The widths of the multiline texts of leaders that don't store them, by the text's handle.
+    text_widths: HashMap<u64, TextWidth>,
+}
+
+/// The width of a multiline text, in drawing units.
+#[derive(Debug)]
+enum TextWidth {
+    /// As the text stores it.
+    Stored(f64),
+    /// The text stores none: the one it comes in at, measured when a leader first needs it.
+    /// `text` names its font family itself.
+    Drawn { text: Box<TextItem>, width: OnceCell<f64> },
+}
+
+impl TextWidth {
+    /// The width of MTEXT `e`: the one its lines take up (group 42), else the one it comes in at
+    /// with the font families of `styles`. The column it is set in (41) says nothing about its
+    /// lines, which come in unwrapped. `None` when the text shows nothing, holds a tab (whose width
+    /// depends on the size the text is drawn at) or is longer than the `bytes` left to measure.
+    fn read(e: &EntityRecord<'_>, styles: &HashMap<String, String>, bytes: &mut usize) -> Option<Self> {
+        // An embedded object uses the same codes.
+        let (own, _) = model::text::split_embedded(e.tags);
+        if let Some(width) = stored_width(&Groups(own), 42) {
+            return Some(Self::Stored(width));
+        }
+        let mut text = mtext(&model::MText::read(e.tags), e.tags).filter(|t| !t.text.contains('\t'))?;
+        *bytes = bytes.checked_sub(text.text.len())?;
+        text.family = family_of(&text, styles).map(str::to_string);
+        Some(Self::Drawn { text: Box::new(text), width: OnceCell::new() })
+    }
+
+    fn get(&self) -> f64 {
+        match self {
+            Self::Stored(width) => *width,
+            Self::Drawn { text, width } => *width.get_or_init(|| text_width(text, text.family.as_deref())),
+        }
+    }
+}
+
+/// The width in group `code`: `None` when it is missing or 0, as where the file stores none.
+pub(super) fn stored_width(g: &Groups<'_>, code: i32) -> Option<f64> {
+    g.f(code).filter(|w| is_width(*w))
+}
+
+fn is_width(w: f64) -> bool {
+    w > 0.0 && w.is_finite()
+}
+
+/// The widths of the texts that the leaders of `doc` point to and don't store the width of.
+fn text_widths(doc: &model::Document<'_>, styles: &HashMap<String, String>) -> HashMap<u64, TextWidth> {
+    let entities = || doc.entities.iter().chain(doc.blocks.iter().flat_map(|b| &b.entities));
+    let wanted: HashSet<u64> =
+        entities().filter(|e| e.kind == "LEADER" && stored_width(&e.groups(), 41).is_none()).filter_map(|e| e.groups().handle(340)).collect();
+    if wanted.is_empty() {
+        return HashMap::new();
+    }
+    let mut bytes = MAX_MEASURED_BYTES;
+    entities()
+        .filter(|e| e.kind == "MTEXT")
+        .filter_map(|e| {
+            let handle = e.record().handle().filter(|h| wanted.contains(h))?;
+            Some((handle, TextWidth::read(e, styles, &mut bytes)?))
+        })
+        .collect()
 }
 
 /// How the drawing shows its points.
@@ -141,8 +210,10 @@ fn upper(name: &str) -> Option<String> {
 }
 
 impl Refs {
-    pub fn read(doc: &model::Document<'_>) -> Self {
-        let mut refs = Refs { regions: craft_dxf::acis::binary_data(doc), points: points(doc), ..Refs::default() };
+    /// The lookups of `doc`, whose text styles have the font families `styles` (by upper-case name).
+    pub fn read(doc: &model::Document<'_>, styles: &HashMap<String, String>) -> Self {
+        let mut refs =
+            Refs { regions: craft_dxf::acis::binary_data(doc), points: points(doc), text_widths: text_widths(doc, styles), ..Refs::default() };
         let defined: HashSet<String> = doc.blocks.iter().filter(|b| !b.name.is_empty()).filter_map(|b| upper(b.name)).collect();
         for (handle, name) in doc.block_names() {
             // The block of the arrowhead "none" is empty: a file may name it without defining it.
@@ -192,6 +263,12 @@ impl Refs {
     /// The variables of dimension style `name` (any case), or of a style that sets nothing.
     pub fn dim(&self, name: &str) -> Dim {
         self.dims.get(&name.to_uppercase()).copied().unwrap_or_else(Dim::new)
+    }
+
+    /// The width of the multiline text `handle` that a leader without a width of its own points to;
+    /// `None` when the drawing has no such text.
+    pub fn text_width(&self, handle: u64) -> Option<f64> {
+        self.text_widths.get(&handle).map(TextWidth::get).filter(|w| is_width(*w))
     }
 
     /// The style of a multiline: the one its handle names, else the one of its name.
