@@ -9536,6 +9536,44 @@ fn image_trace_ignore_background_keeps_the_color_inside_the_art() {
     assert!(find_command("imageTrace.make").unwrap().params.contains("ignoreBackground: false"));
 }
 
+#[test]
+fn image_trace_variable_width_gives_strokes_width_profiles() {
+    // A bar that tapers from 10 px wide to 2 along 160 px, with soft edges.
+    let art = vectorcraft_trace::Raster::from_fn(200, 80, |x, y| {
+        let (x, y) = (f64::from(x) + 0.5, f64::from(y) + 0.5);
+        let inside = (5.0 - 4.0 * (x - 20.0) / 160.0 - (y - 40.0).abs()).min(x - 20.0).min(180.0 - x);
+        let v = (255.0 * (0.5 - inside).clamp(0.0, 1.0)).round() as u8;
+        [v, v, v, 255]
+    });
+    let stroke = |settings: serde_json::Value| {
+        let mut s = session();
+        // Two points for each pixel.
+        add_image(&mut s, &art, Affine::scale(2.0));
+        let r = s.execute("imageTrace.makeAndExpand", &json!({"params": settings})).unwrap();
+        let paths = traced_paths(&node(&s, NodeId(r["id"].as_u64().unwrap())));
+        let strokes: Vec<_> = paths.iter().filter_map(|n| n.appearance.stroke().cloned()).collect();
+        assert_eq!((paths.len(), strokes.len()), (1, 1), "{paths:?}");
+        strokes[0].clone()
+    };
+    let one = stroke(json!({"ignoreWhite": true, "strokes": true, "strokeWidth": 12}));
+    assert!(one.profile.is_none() && (10.0..=14.0).contains(&one.width), "{one:?}");
+
+    let varies = stroke(json!({"ignoreWhite": true, "strokes": true, "strokeWidth": 12, "variableWidth": true}));
+    assert!((17.6..=20.4).contains(&varies.width), "{varies:?}");
+    let profile = varies.profile.unwrap();
+    assert!(profile.points.len() <= 12, "few enough points to edit: {}", profile.points.len());
+    let ends = [profile.at(0.0), profile.at(1.0)].map(|(left, right)| {
+        assert_eq!(left, right, "the path runs along the middle");
+        varies.width * left
+    });
+    assert!(ends[0].max(ends[1]) > 17.6 && ends[0].min(ends[1]) < 5.6, "{ends:?}");
+
+    let mut s = session();
+    add_image(&mut s, &art, Affine::IDENTITY);
+    assert!(s.execute("imageTrace.make", &json!({"params": {"strokes": true, "variableWidth": "yes"}})).is_err());
+    assert!(find_command("imageTrace.make").unwrap().params.contains("variableWidth: false"));
+}
+
 /// A Document Library trace made away from its command no longer applies once the library's
 /// colours change: the settings' JSON leaves them out (#4605 review).
 #[test]
