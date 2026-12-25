@@ -2232,6 +2232,16 @@ type FolderRecord = (String, Option<std::path::PathBuf>, Value, u64, bool);
 /// The [`FolderRecord`] of the plug-in folder last loaded.
 static FOLDER: Mutex<Option<FolderRecord>> = Mutex::new(None);
 
+/// How many times [`set_folder`] replaced or cleared [`FOLDER`]. Changed only while that is locked.
+static FOLDER_WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Replaces the locked [`FOLDER`] `last` → the number of this write, which the session that made it
+/// keeps ([`Session::plugin_folder_write`]) to tell its own record from another session's.
+fn set_folder(last: &mut Option<FolderRecord>, record: Option<FolderRecord>) -> u64 {
+    *last = record;
+    FOLDER_WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+}
+
 /// The number of the last folder load [`sync_prefs`] or `plugin.reload` started. [`sync_prefs`]
 /// keeps it in [`FOLDER`] while its load runs, so only that load replaces or clears the record, and
 /// a `plugin.reload` keeps its report only when no load started after it.
@@ -2275,7 +2285,8 @@ pub(crate) fn sync_prefs(s: &mut Session) {
             return;
         }
         let token = FOLDER_LOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        *last = Some((folder.clone(), s.plugin_dir.clone(), json!({"folder": folder, "loading": true}), token, false));
+        let record = (folder.clone(), s.plugin_dir.clone(), json!({"folder": folder, "loading": true}), token, false);
+        s.plugin_folder_write = Some(set_folder(&mut last, Some(record)));
         FOLDERS_LOADING.lock().unwrap_or_else(|e| e.into_inner()).insert(token);
         token
     };
@@ -2283,12 +2294,12 @@ pub(crate) fn sync_prefs(s: &mut Session) {
     s.queue_plugin_load(PluginLoad::Folder(load));
 }
 
-/// The Additional Plug-ins Folder preference was cleared from `old`: when `old` is the folder last
-/// loaded, it is forgotten, so setting the preference to it again loads it again.
-pub(crate) fn forget_prefs_folder(old: &str) {
+/// The Additional Plug-ins Folder preference of `s` is about to be cleared: when it is the folder last
+/// loaded, that is forgotten, so setting the preference to it again loads it again.
+pub(crate) fn forget_prefs_folder(s: &mut Session) {
     let mut last = FOLDER.lock().unwrap_or_else(|e| e.into_inner());
-    if last.as_ref().is_some_and(|(f, _, _, _, _)| f == old.trim()) {
-        *last = None;
+    if last.as_ref().is_some_and(|(f, _, _, _, _)| f == s.prefs.plugins_folder.trim()) {
+        s.plugin_folder_write = Some(set_folder(&mut last, None));
     }
 }
 
@@ -2299,6 +2310,8 @@ pub(crate) struct SavedFolder {
     loads: u64,
     /// Whether the session itself was still loading that folder then.
     own: bool,
+    /// The last write of the record that the session had made by then.
+    write: Option<u64>,
 }
 
 impl SavedFolder {
@@ -2307,22 +2320,19 @@ impl SavedFolder {
         let own = last
             .as_ref()
             .is_some_and(|(_, _, _, token, _)| s.plugin_loads.iter().any(|l| matches!(l, PluginLoad::Folder(f) if f.record == Some(*token))));
-        Self { last, loads: FOLDER_LOADS.load(std::sync::atomic::Ordering::Relaxed), own }
+        Self { last, loads: FOLDER_LOADS.load(std::sync::atomic::Ordering::Relaxed), own, write: s.plugin_folder_write }
     }
 
     /// The Additional Plug-ins Folder preference of `s` is back as it was: so is the folder last loaded, without
     /// loading it again, which would install plug-ins removed since it loaded. The loads `s` started since end without
-    /// installing more. When the preference did not change (`changed`) and `s` ended no load, the folder last loaded
-    /// stays as it is now, as it does when no load replaced it. A folder that `s` was still loading, and whose load
-    /// ended since, is loaded again. Automation roots can refuse it, and then it is loaded when the preferences are
-    /// next applied. A folder that another session was loading is not loaded for it.
-    pub(crate) fn put_back(self, s: &mut Session, changed: bool) {
+    /// installing more. The folder last loaded stays as it is now when `s` did not replace it since, and when another
+    /// session replaced it after `s` did. A folder that `s` was still loading, and whose load ended since, is loaded
+    /// again. Automation roots can refuse it, and then it is loaded when the preferences are next applied. A folder that
+    /// another session was loading is not loaded for it.
+    pub(crate) fn put_back(self, s: &mut Session) {
         let started_since = |l: &PluginLoad| matches!(l, PluginLoad::Folder(f) if f.record.is_some_and(|token| token > self.loads));
         let (since, before) = std::mem::take(&mut s.plugin_loads).into_iter().partition::<Vec<_>, _>(started_since);
         s.plugin_loads = before.into();
-        if since.is_empty() && !changed {
-            return;
-        }
         for load in since {
             if let PluginLoad::Folder(mut folder) = load {
                 folder.cancel();
@@ -2331,6 +2341,10 @@ impl SavedFolder {
         }
         let ended = {
             let mut last = FOLDER.lock().unwrap_or_else(|e| e.into_inner());
+            let written = FOLDER_WRITES.load(std::sync::atomic::Ordering::Relaxed);
+            if s.plugin_folder_write == self.write || s.plugin_folder_write != Some(written) {
+                return;
+            }
             let token = |record: &Option<FolderRecord>| record.as_ref().map(|(_, _, _, token, _)| *token);
             // The same load's record, which holds the report when the load ended meanwhile.
             if last.is_some() && token(&last) == token(&self.last) {
@@ -2339,7 +2353,7 @@ impl SavedFolder {
             // The report of a load that ended while the record was another load's is not known.
             let running = FOLDERS_LOADING.lock().unwrap_or_else(|e| e.into_inner());
             let ended = self.last.as_ref().is_some_and(|(_, _, report, token, _)| report["loading"] == true && !running.contains(token));
-            *last = if ended { None } else { self.last };
+            s.plugin_folder_write = Some(set_folder(&mut last, if ended { None } else { self.last }));
             ended
         };
         if ended && self.own && crate::file_access::current().is_none() {
@@ -2359,7 +2373,7 @@ pub fn start_in_safe_mode() {
 /// turns Safe Mode off first.
 pub fn load_prefs_folder(s: &mut Session) {
     s.load_stored_plugins();
-    *FOLDER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    s.plugin_folder_write = Some(set_folder(&mut FOLDER.lock().unwrap_or_else(|e| e.into_inner()), None));
     sync_prefs(s);
 }
 
@@ -2473,7 +2487,8 @@ impl Drop for FolderPending {
             let mut last = FOLDER.lock().unwrap_or_else(|e| e.into_inner());
             folder_load_ended(token);
             if last.as_ref().is_some_and(|(_, _, _, t, _)| *t == token) {
-                *last = None;
+                // No session keeps this write as its own: the one that loaded the folder is gone.
+                let _ = set_folder(&mut last, None);
             }
         }
     }
@@ -2608,7 +2623,7 @@ pub(crate) fn install_folder(s: &mut Session, load: &mut FolderPending, turn: &S
 pub(crate) fn end_folder(s: &mut Session, mut load: FolderPending, turn: &StoreTurn) -> Value {
     // Only native builds load modules, so only they save the disabled list.
     #[cfg(target_arch = "wasm32")]
-    let _ = (s, turn);
+    let _ = turn;
     let (mut report, retry) = match load.load.take() {
         #[cfg(not(target_arch = "wasm32"))]
         Some(Ok(modules)) => {
@@ -2637,7 +2652,7 @@ pub(crate) fn end_folder(s: &mut Session, mut load: FolderPending, turn: &StoreT
             last.as_ref().is_some_and(|(_, _, _, t, _)| *t == token)
         };
         if current {
-            *last = if load.canceled {
+            let record = if load.canceled {
                 None
             } else {
                 let mut recorded = report.clone();
@@ -2647,6 +2662,7 @@ pub(crate) fn end_folder(s: &mut Session, mut load: FolderPending, turn: &StoreT
                 }
                 Some((load.folder.clone(), load.store.clone(), recorded, token, retry))
             };
+            s.plugin_folder_write = Some(set_folder(&mut last, record));
         }
     }
     // A file retry sanitizes its rows before updating the shared report.

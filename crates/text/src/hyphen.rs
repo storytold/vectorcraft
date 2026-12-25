@@ -113,18 +113,35 @@ fn parse_list(source: &str) -> Exceptions {
 /// hyphenated; hyphens mark the only allowed break points (`ty-pog-ra-phy`). Matching is
 /// case-insensitive. Empty clears the list. With the `test-fonts` feature, the change waits while
 /// another thread holds `test_fonts::steady_fonts`.
-pub fn set_hyphenation_exceptions(source: &str) {
+///
+/// Returns the number of this write, which [`put_back_hyphenation_exceptions`] takes.
+pub fn set_hyphenation_exceptions(source: &str) -> u64 {
     let list = parse_list(source);
     #[cfg(any(test, feature = "test-fonts"))]
     let _change = crate::test_fonts::font_change();
-    *store() = list;
-    EXCEPTIONS_SET.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    write_exceptions(&mut store(), list)
 }
 
-/// How many times [`set_hyphenation_exceptions`] has run.
+/// [`set_hyphenation_exceptions`], only while the write numbered `write` is the last one → the
+/// number of this write, or `None` when the exceptions were set since and stay.
+pub fn put_back_hyphenation_exceptions(source: &str, write: u64) -> Option<u64> {
+    let list = parse_list(source);
+    #[cfg(any(test, feature = "test-fonts"))]
+    let _change = crate::test_fonts::font_change();
+    let mut held = store();
+    (exceptions_generation() == write).then(|| write_exceptions(&mut held, list))
+}
+
+/// Replaces the locked exceptions `held` → the number of this write.
+fn write_exceptions(held: &mut Exceptions, list: Exceptions) -> u64 {
+    *held = list;
+    EXCEPTIONS_SET.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+}
+
+/// How many times the exceptions were set. Changed only while [`store`] is locked.
 static EXCEPTIONS_SET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// A number that changes whenever [`set_hyphenation_exceptions`] runs.
+/// A number that changes whenever the exceptions are set ([`set_hyphenation_exceptions`]).
 pub(crate) fn exceptions_generation() -> u64 {
     EXCEPTIONS_SET.load(std::sync::atomic::Ordering::Relaxed)
 }

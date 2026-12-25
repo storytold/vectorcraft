@@ -253,6 +253,15 @@ pub struct Session {
     /// The number of the last write of the process-wide render thread count that this session made
     /// ([`vectorcraft_render::set_default_threads`]).
     render_threads_write: Option<u64>,
+    /// The number of the last write of the process-wide Additional Fonts Folder that this session made
+    /// ([`vectorcraft_text::set_user_font_dirs_confined`]).
+    fonts_folder_write: Option<u64>,
+    /// The number of the last write of the process-wide hyphenation exceptions that this session made
+    /// ([`vectorcraft_text::set_hyphenation_exceptions`]).
+    hyphenation_write: Option<u64>,
+    /// The number of the last write of the plug-in folder last loaded that this session made
+    /// ([`cmd::plugin::SavedFolder`]).
+    plugin_folder_write: Option<u64>,
     /// The saved export presets deleted since the last [`Session::take_deleted_export_presets`].
     pub(crate) deleted_export_presets: std::collections::BTreeSet<String>,
     /// The last file each open document was saved to as its own ([`Session::take_saved_files`]).

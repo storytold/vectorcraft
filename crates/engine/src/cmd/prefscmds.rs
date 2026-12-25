@@ -1004,7 +1004,7 @@ impl Session {
         let history_changed = p.history_states != self.prefs.history_states;
         let tile_edge_changed = p.pattern_tile_edge_color != self.prefs.pattern_tile_edge_color;
         if p.plugins_folder.trim().is_empty() && !self.prefs.plugins_folder.trim().is_empty() {
-            super::plugin::forget_prefs_folder(&self.prefs.plugins_folder);
+            super::plugin::forget_prefs_folder(self);
         }
         let lock_guides_changed = p.lock_guides_by_default != self.prefs.lock_guides_by_default;
         if publish {
@@ -1028,7 +1028,8 @@ impl Session {
             self.guide_locks_by_default += 1;
             self.set_guides_locked(self.prefs.lock_guides_by_default);
         }
-        self.publish_prefs(&was);
+        self.follow_prefs(&was);
+        self.publish_type_prefs(&was);
         self.render_threads_write = Some(vectorcraft_render::set_default_threads(u16::try_from(self.prefs.render_threads).ok()));
         for st in &mut self.docs {
             if history_changed {
@@ -1052,9 +1053,9 @@ impl Session {
         super::plugin::sync_prefs(self);
     }
 
-    /// Hand the preferences that replaced `was` to what reads its own copy of them: the Rounded
-    /// Rectangle tool, the font catalog and the hyphenation.
-    fn publish_prefs(&mut self, was: &Prefs) {
+    /// Hand the preferences that replaced `was` to what this session keeps its own copy of them in:
+    /// the outline a drag previews and the Rounded Rectangle tool.
+    fn follow_prefs(&mut self, was: &Prefs) {
         // A shape a drag previews with Real-time Drawing off can depend on preferences its params
         // leave out (`shape.arc`'s `easeEnds`), so the outline measured under the old ones is
         // measured again.
@@ -1076,6 +1077,11 @@ impl Session {
                 saved.insert("cornerRadius".into(), r);
             }
         }
+    }
+
+    /// Hand the fonts folder and the hyphenation exceptions that replaced those of `was` to the font
+    /// catalog and the layout, which the whole process shares.
+    fn publish_type_prefs(&mut self, was: &Prefs) {
         // The record of who chose the folder can change alone: who set it last decides whether its links are followed.
         if self.prefs.fonts_folder != was.fonts_folder || self.prefs.fonts_folder_confined != was.fonts_folder_confined {
             let folder = self.prefs.fonts_folder.trim();
@@ -1088,21 +1094,67 @@ impl Session {
                 log::warn!("the Additional Fonts Folder is not read: {e}");
             }
             let dirs = if folder.is_empty() || moved.is_some() { vec![] } else { vec![folder.into()] };
-            vectorcraft_text::set_user_font_dirs_confined(dirs, confined.is_some());
-            // Once the fonts were scanned, scan again now: the folder's fonts appear (or go) in the
-            // font menus, and type in them lays out again. The first scan reads it anyway.
-            if vectorcraft_text::FontDb::global().installed_fonts_changed() {
-                // Its result only counts the faces cataloged.
-                let _ = super::fonts::rescan(self, &serde_json::Value::Null);
-            }
+            self.fonts_folder_write = Some(vectorcraft_text::set_user_font_dirs_confined(dirs, confined.is_some()));
+            self.fonts_folder_changed();
         }
         if self.prefs.hyphenation_exceptions != was.hyphenation_exceptions {
-            // Preferences › Hyphenation › Exceptions (#394): the layout reads the process-wide list,
-            // which changes every text object's line breaks.
-            vectorcraft_text::set_hyphenation_exceptions(&self.prefs.hyphenation_exceptions);
-            for st in &mut self.docs {
-                st.revision += 1;
-            }
+            // Preferences › Hyphenation › Exceptions (#394): the layout reads the process-wide list.
+            self.hyphenation_write = Some(vectorcraft_text::set_hyphenation_exceptions(&self.prefs.hyphenation_exceptions));
+            self.hyphenation_changed();
+        }
+    }
+
+    /// Once the fonts were scanned, scan again now: the fonts of the folder set last appear (or go) in
+    /// the font menus, and type in them lays out again. The first scan reads it anyway.
+    fn fonts_folder_changed(&mut self) {
+        if vectorcraft_text::FontDb::global().installed_fonts_changed() {
+            // Its result only counts the faces cataloged.
+            let _ = super::fonts::rescan(self, &serde_json::Value::Null);
+        }
+    }
+
+    /// The hyphenation exceptions changed, and with them every text object's line breaks.
+    fn hyphenation_changed(&mut self) {
+        for st in &mut self.docs {
+            st.revision += 1;
+        }
+    }
+}
+
+/// The process-wide fonts folder and hyphenation exceptions before commands that may be taken back.
+/// Another session can have set them since this one read its own copy.
+struct SavedType {
+    fonts_folder: vectorcraft_text::SavedFontDirs,
+    fonts_folder_write: Option<u64>,
+    hyphenation_exceptions: String,
+    hyphenation_write: Option<u64>,
+}
+
+impl SavedType {
+    fn now(s: &Session) -> Self {
+        Self {
+            fonts_folder: vectorcraft_text::saved_user_font_dirs(),
+            fonts_folder_write: s.fonts_folder_write,
+            hyphenation_exceptions: vectorcraft_text::hyphenation_exceptions(),
+            hyphenation_write: s.hyphenation_write,
+        }
+    }
+
+    /// Each goes back only when `s` set it meanwhile, and one that another session set after that stays.
+    fn put_back(self, s: &mut Session) {
+        if s.fonts_folder_write != self.fonts_folder_write
+            && let Some(write) = s.fonts_folder_write
+            && let Some(back) = vectorcraft_text::put_back_user_font_dirs(self.fonts_folder, write)
+        {
+            s.fonts_folder_write = Some(back);
+            s.fonts_folder_changed();
+        }
+        if s.hyphenation_write != self.hyphenation_write
+            && let Some(write) = s.hyphenation_write
+            && let Some(back) = vectorcraft_text::put_back_hyphenation_exceptions(&self.hyphenation_exceptions, write)
+        {
+            s.hyphenation_write = Some(back);
+            s.hyphenation_changed();
         }
     }
 }
@@ -1133,6 +1185,7 @@ pub(crate) struct SavedPrefs {
     /// The process-wide render thread count, as the trimming.
     render_threads: Option<u16>,
     render_threads_write: Option<u64>,
+    type_settings: SavedType,
     /// The plug-in folder last loaded.
     plugin_folder: super::plugin::SavedFolder,
     trace_presets_revision: u64,
@@ -1152,6 +1205,7 @@ impl SavedPrefs {
             stroke_trimming_write: s.stroke_trimming_write,
             render_threads: vectorcraft_render::default_threads_override(),
             render_threads_write: s.render_threads_write,
+            type_settings: SavedType::now(s),
             plugin_folder: super::plugin::SavedFolder::now(s),
             trace_presets_revision: s.trace_presets_revision(),
         }
@@ -1193,7 +1247,8 @@ impl SavedPrefs {
             (s.press_options, s.press_options_stored) = self.press_options;
         }
         if s.prefs == self.prefs {
-            self.plugin_folder.put_back(s, false);
+            self.type_settings.put_back(s);
+            self.plugin_folder.put_back(s);
             return None;
         }
         s.note_export_presets(&self.prefs);
@@ -1209,9 +1264,9 @@ impl SavedPrefs {
         for preset in s.prefs.pdf_presets.iter().filter(|q| !was.pdf_presets.contains(q)) {
             s.store_pdf_preset(None, preset);
         }
-        s.publish_prefs(&was);
-        let folder_changed = s.prefs.plugins_folder != was.plugins_folder;
-        self.plugin_folder.put_back(s, folder_changed);
+        s.follow_prefs(&was);
+        self.type_settings.put_back(s);
+        self.plugin_folder.put_back(s);
         Some(ReplacedPrefs { prefs: was, tool_options: self.tool_options })
     }
 }

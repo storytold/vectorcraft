@@ -163,6 +163,27 @@ fn a_link_made_in_the_place_of_a_missing_confined_folder_gives_no_font() {
     assert_eq!(db.catalog().styles(FAMILY).len(), 1);
 }
 
+/// Font folders put back later ([`put_back_user_font_dirs`]) leave out a confined one whose place a
+/// link took meanwhile, and keep one that is where it was. Ordinary folders are not looked up.
+#[test]
+fn a_confined_folder_put_back_is_left_out_once_it_is_elsewhere() {
+    for (swapped, kept) in [(Swapped::Nothing, true), (Swapped::Folder, false)] {
+        let root = TempDir::new(&format!("put-back-{swapped:?}"));
+        let (picked, missing) = (root.0.join("picked"), root.0.join("missing"));
+        for dir in [&picked, &root.0.join("outside")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let confined = UserFontDirs::new(vec![picked.clone(), missing.clone()], true);
+        let ordinary = UserFontDirs::new(vec![picked.clone()], false);
+        swap(&root, swapped);
+        let back = confined.still_there();
+        let expected = if kept { vec![picked.clone(), missing] } else { vec![missing] };
+        assert_eq!((&back.dirs, back.confined), (&expected, true), "{swapped:?}");
+        assert_eq!((back.real.len(), back.place.len()), (expected.len(), expected.len()), "{swapped:?}");
+        assert_eq!(ordinary.still_there().dirs, [picked], "{swapped:?}");
+    }
+}
+
 /// A scan that runs while the font folders change reads neither the folders set before nor the ones
 /// set now without their confinement.
 #[test]

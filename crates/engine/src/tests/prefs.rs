@@ -3862,6 +3862,53 @@ fn a_failed_batch_puts_back_the_hyphenation_and_the_fonts_folder() {
     assert_eq!(vectorcraft_text::user_font_dirs(), dirs);
 }
 
+/// The hyphenation exceptions and the Additional Fonts Folder that a failed batch puts back are the process's from
+/// before it, which another session set, not this session's own older ones, also when its steps leave its preferences as
+/// they were.
+#[test]
+fn a_failed_batch_puts_back_the_hyphenation_and_the_fonts_folder_of_another_session() {
+    // Both are the whole process's: other tests lay out type through them.
+    if !crate::tests::in_own_process("tests::prefs::a_failed_batch_puts_back_the_hyphenation_and_the_fonts_folder_of_another_session") {
+        return;
+    }
+    let (theirs, own) = (crate::tests_links::Folder::new("batch-fonts-theirs"), crate::tests_links::Folder::new("batch-fonts-own"));
+    let values = |exceptions: &str, folder: &str| json!({"values": {"hyphenationExceptions": exceptions, "fontsFolder": folder}});
+    let (mut s, mut other) = (new_doc(), new_doc());
+    other.execute("prefs.set", &values("hap-pen", &theirs.0.display().to_string())).unwrap();
+    let set = json!({"command": "prefs.set", "params": values("ty-pog", &own.0.display().to_string())});
+    let clear = json!({"command": "prefs.set", "params": values("", "")});
+    let fails = json!({"command": "select.set", "params": {"ids": [999_999]}});
+    for steps in [json!([set, fails]), json!([set, clear, fails])] {
+        s.execute("command.batch", &json!({ "commands": steps })).unwrap_err();
+        assert_eq!((s.prefs.hyphenation_exceptions.as_str(), s.prefs.fonts_folder.as_str()), ("", ""), "{steps}");
+        assert_eq!(vectorcraft_text::hyphenation_exceptions(), "hap-pen", "{steps}");
+        assert_eq!(vectorcraft_text::user_font_dirs(), std::slice::from_ref(&theirs.0), "{steps}");
+    }
+}
+
+/// Taking the preferences back leaves the hyphenation exceptions and the Additional Fonts Folder that another session
+/// set after this one did.
+#[test]
+fn preferences_taken_back_leave_the_type_settings_another_session_set_since() {
+    // Both are the whole process's: other tests lay out type through them.
+    if !crate::tests::in_own_process("tests::prefs::preferences_taken_back_leave_the_type_settings_another_session_set_since") {
+        return;
+    }
+    let (theirs, own) = (crate::tests_links::Folder::new("since-fonts-theirs"), crate::tests_links::Folder::new("since-fonts-own"));
+    let set = |s: &mut Session, exceptions: &str, folder: &std::path::Path| {
+        let values = json!({"hyphenationExceptions": exceptions, "fontsFolder": folder.display().to_string()});
+        s.execute("prefs.set", &json!({ "values": values })).unwrap();
+    };
+    let (mut s, mut other) = (new_doc(), new_doc());
+    let saved = SavedPrefs::of(&s);
+    set(&mut s, "ty-pog", &own.0);
+    set(&mut other, "hap-pen", &theirs.0);
+    saved.restore(&mut s);
+    assert_eq!((s.prefs.hyphenation_exceptions.as_str(), s.prefs.fonts_folder.as_str()), ("", ""));
+    assert_eq!(vectorcraft_text::hyphenation_exceptions(), "hap-pen");
+    assert_eq!(vectorcraft_text::user_font_dirs(), std::slice::from_ref(&theirs.0));
+}
+
 /// A failed batch leaves the render thread count that another session set, whether its steps changed no
 /// preference that is applied, applied another one, which publishes this session's own count, or set the count.
 #[test]

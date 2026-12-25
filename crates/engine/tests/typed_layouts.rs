@@ -194,8 +194,10 @@ fn fonts_and_hyphenation_exceptions_changed_after_the_edit_are_not_missed() {
     let fonts = || {
         FontDb::global().add_font(vectorcraft_text::test_fonts::variable_font().unwrap());
     };
-    let changes: [(&str, fn()); 2] =
-        [("fonts", fonts), ("hyphenation exceptions", || vectorcraft_text::set_hyphenation_exceptions(&vectorcraft_text::hyphenation_exceptions()))];
+    let exceptions = || {
+        vectorcraft_text::set_hyphenation_exceptions(&vectorcraft_text::hyphenation_exceptions());
+    };
+    let changes: [(&str, fn()); 2] = [("fonts", fonts), ("hyphenation exceptions", exceptions)];
     for (name, change) in changes {
         let mut canvas = Canvas::editing(&area(), 4);
         canvas.session.tool_typed_text("a", view()).unwrap();
