@@ -145,6 +145,9 @@ fn filters_of_stops_at_the_room_left_and_skips_taken_and_styled_filters() {
         "<svg xmlns=\"http://www.w3.org/2000/svg\"><style>feFlood[data-t=\\;] { flood-color: red }</style><filter id=\"a\"><feFlood/></filter></svg>",
         // The quote is in the comment, so it starts no string.
         "<svg xmlns=\"http://www.w3.org/2000/svg\"><style>/*/ \" */ feFlood { flood-color: red }</style><filter id=\"a\"><feFlood/></filter></svg>",
+        // A comment and a string that a sheet leaves open end with that sheet.
+        "<svg xmlns=\"http://www.w3.org/2000/svg\"><style>/* open</style><style>feFlood { flood-color: red }</style><filter id=\"a\"><feFlood/></filter></svg>",
+        "<svg xmlns=\"http://www.w3.org/2000/svg\"><style>.s { content: 'open</style><style>feFlood { flood-color: red }</style><filter id=\"a\"><feFlood/></filter></svg>",
     ] {
         let doc = roxmltree::Document::parse(styled).unwrap();
         assert_eq!(filters_of(&doc, styled, usize::MAX, |_| false), (vec![], 1), "{styled}");

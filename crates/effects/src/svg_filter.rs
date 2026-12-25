@@ -909,30 +909,31 @@ pub struct Styles {
 impl Styles {
     /// The style sheets (`<style>` elements) of `doc`.
     pub fn of(doc: &roxmltree::Document) -> Self {
-        let sheets: String = doc
+        // Each sheet is read on its own: a comment, string or block it leaves open ends with it.
+        let sheets: Vec<String> = doc
             .descendants()
             .filter(|e| e.is_element() && e.tag_name().name() == "style")
-            .flat_map(|e| e.descendants().filter_map(|t| t.text()))
+            .map(|e| e.descendants().filter(|t| t.is_text()).filter_map(|t| t.text()).collect())
             .collect();
-        let selectors = selectors_of(&sheets);
+        let selectors: Vec<String> = sheets.iter().map(|sheet| selectors_of(sheet)).collect();
         let ids = selectors
-            .split('#')
-            .skip(1)
+            .iter()
+            .flat_map(|sheet| sheet.split('#').skip(1))
             .filter_map(|t| t.split(|c: char| !(c.is_alphanumeric() || matches!(c, '-' | '_'))).next())
             .filter(|t| !t.is_empty())
             .map(str::to_string)
             .collect();
         // A filter inherits `color-interpolation-filters` from whatever a sheet sets it on.
-        let inherited = sheets.contains("color-interpolation-filters");
+        let inherited = sheets.iter().any(|sheet| sheet.contains("color-interpolation-filters"));
         let attrs = selectors
-            .split('[')
-            .skip(1)
+            .iter()
+            .flat_map(|sheet| sheet.split('[').skip(1))
             .filter_map(|t| t.split(|c: char| matches!(c, ']' | '=' | '~' | '^' | '$' | '*') || c.is_whitespace()).next())
             .map(|name| name.rsplit('|').next().unwrap_or(name).trim())
             .filter(|t| !t.is_empty())
             .map(str::to_string)
             .collect();
-        Self { reach_filters: inherited || selects_filter_elements(&selectors), ids, attrs }
+        Self { reach_filters: inherited || selectors.iter().any(|sheet| selects_filter_elements(sheet)), ids, attrs }
     }
 }
 
