@@ -41,7 +41,8 @@ pub(super) use folds::FOLD_LIMIT;
 #[cfg(test)]
 pub(super) use meshes::MESHES;
 pub(super) use styles::{
-    LARGE_CANVAS_STYLES, StyledMap, WARPED_PATHS, style_links, styled_definitions, styled_objects, unstyled_warps, warped_patterns,
+    LARGE_CANVAS_STYLES, StyledMap, WARPED_PATHS, baked_copies_lose_warp, style_links, styled_definitions, styled_objects, unstyled_warps,
+    warped_patterns,
 };
 #[cfg(test)]
 pub(super) use styles::{OUTLINES_READ, PANEL_EMPTY, PANEL_STYLES, REPARSE, STYLE_LINKS, TYPE_STYLES_TRIED, WARPED_IMAGES, same_appearance};
@@ -387,7 +388,8 @@ pub(super) struct Writer<'a> {
     /// a definition's art with its own as [`Self::styled`].
     pub(super) symbol_styled: BTreeMap<String, styles::StyledMap>,
     pub(super) pattern_styled: BTreeMap<String, styles::StyledMap>,
-    /// The patterns whose tile art loses the Warp of a path ([`styles::warped_patterns`]).
+    /// The patterns whose tile art loses the Warp of a path ([`styles::warped_patterns`]), and those
+    /// defined by one repeat of their tiling whose opacity masks do ([`styles::copy_loses_warp`]).
     pub(super) warped_patterns: HashSet<String>,
     /// The art styles written ([`styles`]).
     styles: styles::Styles,
@@ -898,6 +900,14 @@ impl<'a> Writer<'a> {
         self.block_end = self.body.len();
     }
 
+    /// Warn when a copy of symbol `name`'s art loses the Warp of a path in its opacity masks
+    /// ([`styles::copy_loses_warp`]).
+    fn warn_symbol_copy(&mut self, name: &str) {
+        if styles::copy_loses_warp(self.symbol_styled.get(name)) {
+            self.warn(WARPED_PATHS);
+        }
+    }
+
     /// Warn when `n` has effects the data leaves out.
     fn effects(&mut self, n: &Node) {
         if self.in_look {
@@ -1065,6 +1075,7 @@ impl<'a> Writer<'a> {
                         self.nest += 1;
                         self.drawn += 1;
                         let expanded_mask_art = std::mem::replace(&mut self.expanded_mask_art, true);
+                        self.warn_symbol_copy(symbol);
                         self.node(&art);
                         self.expanded_mask_art = expanded_mask_art;
                         self.drawn -= 1;
@@ -1833,7 +1844,7 @@ impl<'a> Writer<'a> {
                 self.nest += 1;
                 self.drawn += 1;
                 let pattern_mask_art = std::mem::replace(&mut self.pattern_mask_art, true);
-                if self.warped_patterns.contains(pattern) {
+                if self.warped_patterns.contains(pattern) || styles::copy_loses_warp(self.pattern_styled.get(pattern)) {
                     self.warn(WARPED_PATHS);
                 }
                 for t in &tiles {
@@ -2074,6 +2085,7 @@ impl<'a> Writer<'a> {
                 self.nest += 1;
                 self.drawn += 1;
                 let expanded_mask_art = std::mem::replace(&mut self.expanded_mask_art, true);
+                self.warn_symbol_copy(&art.symbol);
                 self.node(&art_node);
                 self.expanded_mask_art = expanded_mask_art;
                 self.drawn -= 1;

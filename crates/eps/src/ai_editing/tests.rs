@@ -14804,8 +14804,9 @@ fn a_warped_path_no_style_holds_is_its_drawn_look() {
 /// A path with a Warp on its fill gives the warning where the save writes no object with an art style:
 /// in art cut to type, as the clipping object, with Define Knockout Shape, in the art of a symbol or a
 /// pattern, in a group whose Pathfinder effect joins its members (also in the opacity mask of a member)
-/// and in a repeat. The same art without
-/// the Warp doesn't give it, and on a large canvas the warning is that no object has an art style.
+/// in a repeat, and in the opacity mask of a pattern's or symbol's art that is written as a copy. The
+/// same art without the Warp doesn't give it, and on a large canvas the warning is that no object has
+/// an art style.
 #[test]
 fn a_warped_path_where_no_object_has_a_style_gives_the_warning() {
     // GUARDS: a path lost its Warp without a warning in these places.
@@ -14907,6 +14908,119 @@ fn a_warped_path_where_no_object_has_a_style_gives_the_warning() {
     }
 }
 
+/// A path with a Warp on its fill in the opacity mask of a pattern's or symbol's art gives the warning
+/// where the save writes a copy of that art, which has no art styles: one repeat of a pattern of
+/// bricks, a pattern written as its tiles, an instance written as its symbol's art, instances and type
+/// with an effect (also in a pattern's tile, in a blend, and of a symbol that places the masked one)
+/// and an inline graphic. The same art without the Warp doesn't give it.
+#[test]
+fn a_warped_path_in_a_copied_mask_gives_the_warning() {
+    // GUARDS: the copies were written without the Warp and without a warning.
+    fn masked(doc: &mut Document, art: Node) {
+        doc.symbols.push(Symbol { dynamic: false, name: "Masked".into(), art: Arc::new(art) });
+    }
+    fn twist(mut n: Node) -> Node {
+        n.appearance.effects = vec![fx("distort.twist", serde_json::json!({"angle": 30.0}))];
+        n
+    }
+    // Each gives the warning named too.
+    type Copied = (&'static str, fn(&mut Document, Node), bool, Option<&'static str>);
+    let bricks = |doc: &mut Document, art: Node| {
+        let mut def = vectorcraft_doc::PatternDef::new("Bent", vec![Arc::new(art)]);
+        def.tile = Rect::new(0.0, 0.0, 80.0, 60.0);
+        def.tile_type = vectorcraft_doc::TileType::BrickByRow { offset: 0.5 };
+        doc.patterns.push(def);
+        let n = painted(doc, shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0)), vec![tiled_fill("Bent", Affine::IDENTITY)]);
+        put(doc, n);
+    };
+    let isolated = |doc: &mut Document, art: Node| {
+        masked(doc, art);
+        let mut n = instance(doc, "Masked", Affine::IDENTITY);
+        n.isolate = true;
+        put(doc, n);
+    };
+    let twisted = |doc: &mut Document, art: Node| {
+        masked(doc, art);
+        let n = twist(instance(doc, "Masked", Affine::IDENTITY));
+        put(doc, n);
+    };
+    let nested = |doc: &mut Document, art: Node| {
+        masked(doc, art);
+        let inner = instance(doc, "Masked", Affine::IDENTITY);
+        let outer = group(doc, vec![inner], false);
+        doc.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(outer) });
+        let n = twist(instance(doc, "Outer", Affine::IDENTITY));
+        put(doc, n);
+    };
+    let tiled = |doc: &mut Document, art: Node| {
+        masked(doc, art);
+        let mut def = vectorcraft_doc::PatternDef::new("Bent", vec![Arc::new(twist(instance(doc, "Masked", Affine::IDENTITY)))]);
+        def.tile = Rect::new(-20.0, -20.0, 120.0, 100.0);
+        doc.patterns.push(def);
+        let n = painted(doc, shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0)), vec![tiled_fill("Bent", Affine::IDENTITY)]);
+        put(doc, n);
+    };
+    let blended = |doc: &mut Document, art: Node| {
+        masked(doc, art);
+        let first = twist(instance(doc, "Masked", Affine::IDENTITY));
+        let last = key_square(doc, 150.0, 20.0, 20.0, LEAF);
+        let n = blend_of(doc, vec![Arc::new(first), last], BlendSpec::default());
+        put(doc, n);
+    };
+    let bent_blend = |doc: &mut Document, art: Node| {
+        masked(doc, art);
+        let first = instance(doc, "Masked", Affine::IDENTITY);
+        let last = key_square(doc, 150.0, 20.0, 20.0, LEAF);
+        let blend = blend_of(doc, vec![Arc::new(first), last], BlendSpec::default());
+        let n = twist(group(doc, vec![blend], false));
+        put(doc, n);
+    };
+    fn with_graphic(doc: &mut Document, art: Node) -> Node {
+        masked(doc, art);
+        let run = vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new("Masked"), style(12.0, Color::BLACK));
+        let mut n = label(doc, 20.0, 60.0, "Before");
+        if let NodeKind::Text(t) = &mut n.kind {
+            t.runs.push(run);
+        }
+        n
+    }
+    let inline = |doc: &mut Document, art: Node| {
+        let n = with_graphic(doc, art);
+        put(doc, n);
+    };
+    let bent_type = |doc: &mut Document, art: Node| {
+        let n = twist(with_graphic(doc, art));
+        put(doc, n);
+    };
+    let copied: [Copied; 10] = [
+        ("one repeat", bricks, false, Some(writer::PATTERN_FOLDED)),
+        ("tiles", bricks, true, Some(writer::PATTERNS)),
+        ("a symbol's art", isolated, false, Some(writer::SYMBOL_ART)),
+        ("an instance with an effect", twisted, false, None),
+        ("an instance of a symbol that places it", nested, false, None),
+        ("an instance with an effect in a tile", tiled, false, None),
+        ("an instance with an effect in a blend", blended, false, None),
+        ("a blend in a group with an effect", bent_blend, false, None),
+        ("type with an effect", bent_type, false, None),
+        ("an inline graphic", inline, false, Some(writer::TYPE)),
+    ];
+    for (what, make, tiles, other) in copied {
+        for (effects, warned) in [(vec![arc()], true), (vec![], false)] {
+            let mut doc = Document::new(200.0, 100.0);
+            let mut fill = FillLayer::new(solid(LEAF));
+            fill.effects = effects;
+            let bent = painted(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 40.0)), vec![AppearanceItem::Fill(fill)]);
+            let art = masked_square(&mut doc, bent);
+            make(&mut doc, art);
+            let export = || export_ai_editing(&doc, &opts()).unwrap();
+            let out = if tiles { as_tiles(export) } else { export() };
+            let count = out.warnings.iter().filter(|w| *w == writer::WARPED_PATHS).count();
+            assert_eq!(count, usize::from(warned), "{what}, warned {warned}: {:?}", out.warnings);
+            assert!(other.is_none_or(|other| out.warnings.iter().any(|w| w == other)), "{what}, warned {warned}: {:?}", out.warnings);
+        }
+    }
+}
+
 /// A path in a graph written as a graph has no art style, so a Warp on its fill is in its drawn look
 /// alone, with the warning, and the graph stays live.
 #[test]
@@ -14958,17 +15072,23 @@ fn a_path_with_a_warp_on_each_row_takes_one_check() {
     assert_eq!((envelopes, a.len()), (limit - 2, limit + 1), "{notes:?}");
 }
 
-/// Paths written as their drawn look wherever they draw (for a gradient that their Warp moves, or in art
-/// cut to a clipping object that isn't a path), however many there are, take no check from type with
-/// a Warp.
+/// Paths written as their drawn look wherever they draw (for a gradient that their Warp moves, for a
+/// freeform gradient, or in art cut to a clipping object that isn't a path), however many there are,
+/// take no check from type with a Warp.
 #[test]
 fn warped_paths_never_written_live_leave_the_checks_to_type() {
-    for cut in [false, true] {
+    let bent_stroke = || with_effect(AppearanceItem::Stroke(StrokeLayer::new(black_fill(), 2.0)), arc());
+    let freeform = || graded_fill(Gradient { kind: GradientKind::Freeform, ..sunset() });
+    let cases = [
+        ("a gradient that the Warp moves", false, vec![with_effect(graded_fill(sunset()), arc())]),
+        ("a freeform gradient under a stroke with a Warp", false, vec![freeform(), bent_stroke()]),
+        ("cut to a group", true, vec![with_effect(AppearanceItem::Fill(FillLayer::new(solid(SKY))), arc())]),
+    ];
+    for (what, cut, items) in cases {
         let mut doc = Document::new(200.0, 100.0);
         let mut members = vec![];
         for _ in 0..crate::import::ENVELOPE_CHECKS {
-            let fill = if cut { AppearanceItem::Fill(FillLayer::new(solid(SKY))) } else { graded_fill(sunset()) };
-            members.push(painted(&mut doc, shapes::rectangle(Rect::new(40.0, 30.0, 110.0, 70.0)), vec![with_effect(fill, arc())]));
+            members.push(painted(&mut doc, shapes::rectangle(Rect::new(40.0, 30.0, 110.0, 70.0)), items.clone()));
         }
         if cut {
             // The clipping object is an empty group.
@@ -14985,11 +15105,55 @@ fn warped_paths_never_written_live_leave_the_checks_to_type() {
         n.appearance.effects = vec![arc()];
         put(&mut doc, n);
         let (p, warnings) = private_data(&doc, &opts()).unwrap();
-        assert!(!warnings.iter().any(|w| w == writer::TYPE), "cut {cut}: {warnings:?}");
+        assert!(!warnings.iter().any(|w| w == writer::TYPE), "{what}: {warnings:?}");
+        assert!(cut || warnings.iter().any(|w| w == writer::WARPED_PATHS), "{what}: {warnings:?}");
         let (back, notes) = crate::ai_alone(&p.data).unwrap();
         let typed: Vec<_> =
             back.layers[0].children().unwrap().iter().filter(|n| matches!(n.kind, NodeKind::Text(_))).map(|n| n.name.as_deref()).collect();
-        assert_eq!(typed, [Some("Last")], "cut {cut}: {notes:?}");
+        assert_eq!(typed, [Some("Last")], "{what}: {notes:?}");
+    }
+}
+
+/// Paths with a Warp in opacity masks leave type with a Warp the checks and the comparisons with
+/// artboards that the reader doesn't make for them: one in the tile of a pattern written as one repeat
+/// takes no check, and one in a symbol, or in the mask of an object on a layer, is compared with no
+/// artboard.
+#[test]
+fn warped_paths_in_masks_leave_what_they_dont_use_to_type() {
+    // 64 paths compared with each of 16 artboards would take all 1,024 comparisons.
+    let cases = [("a pattern", crate::import::ENVELOPE_CHECKS, 1), ("a symbol", 64, 16), ("a layer", 64, 16)];
+    for (what, paths, boards) in cases {
+        let mut doc = Document::new(200.0, 100.0);
+        for i in 1..boards {
+            let x0 = 250.0 * f64::from(i);
+            doc.artboards.push(Artboard { id: i + 1, rect: Rect::new(x0, 0.0, x0 + 200.0, 100.0), ..doc.artboards[0].clone() });
+        }
+        assert!(super::canvas_scale(&doc) == 1.0);
+        let mut members = vec![];
+        for _ in 0..paths {
+            let fill = with_effect(AppearanceItem::Fill(FillLayer::new(solid(SKY))), arc());
+            // As wide as the artboards for the mask on a layer, so each path is on every one.
+            let wide = if what == "a layer" { 4_000.0 } else { 60.0 };
+            members.push(painted(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, wide, 40.0)), vec![fill]));
+        }
+        let mask = group(&mut doc, members, false);
+        let art = masked_square(&mut doc, mask);
+        match what {
+            "a pattern" => {
+                let mut def = vectorcraft_doc::PatternDef::new("Bricks", vec![Arc::new(art)]);
+                def.tile = Rect::new(0.0, 0.0, 80.0, 60.0);
+                def.tile_type = vectorcraft_doc::TileType::BrickByRow { offset: 0.5 };
+                doc.patterns.push(def);
+                filled_with(&mut doc, "Bricks", Rect::new(10.0, 10.0, 90.0, 90.0));
+            }
+            "a symbol" => doc.symbols.push(Symbol { dynamic: false, name: "Masked".into(), art: Arc::new(art) }),
+            _ => put(&mut doc, art),
+        }
+        let mut n = label(&mut doc, 60.0, 60.0, "Last");
+        n.appearance.effects = vec![arc()];
+        put(&mut doc, n);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == writer::TYPE), "{what}: {:?}", out.warnings);
     }
 }
 

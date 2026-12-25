@@ -219,11 +219,11 @@ pub(super) struct ArtStyle {
     /// (`read::ops`' `styled`).
     pub image_warp: bool,
     /// It has a Warp on the whole object or on a fill or stroke, [`MAX_PATH_WARPS`] of them at most,
-    /// over fills and strokes in solid colours or gradients (strokes without a brush, a gradient, a
-    /// pattern or [`Self::centered`] widths) that have no other effects of their own, with only
-    /// Warps and the effects any object takes that don't move the outline on the object: what a path
-    /// or compound path is read with when its live Warps draw as its drawn look and each gradient is
-    /// placed as that look has it (`read::ops`' `styled`).
+    /// over fills and strokes in solid colors or gradients, but no freeform one (strokes without a
+    /// brush, a gradient, a pattern or [`Self::centered`] widths) that have no other effects of their
+    /// own, with only Warps and the effects any object takes that don't move the outline on the
+    /// object: what a path or compound path is read with when its live Warps draw as its drawn look and
+    /// each gradient is placed as that look has it (`read::ops`' `styled`).
     pub path_warp: bool,
     /// Its fills and strokes, bottom first.
     pub items: Vec<StyleItem>,

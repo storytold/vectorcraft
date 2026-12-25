@@ -22,7 +22,8 @@ use vectorcraft_doc::{
     Appearance, AppearanceItem, Document, Effect, FillLayer, GraphicStyle, Knockout, Node, NodeId, NodeKind, PatternDef, StrokeLayer, TextObject,
 };
 
-use super::paints::StylePatterns;
+use super::folds::TileForm;
+use super::paints::{StylePatterns, writable_gradient};
 use super::{Writer, Xy, blend_code, compound_path, hide, texts};
 use crate::ai_ops;
 use crate::import::MAX_PATH_WARPS;
@@ -33,7 +34,7 @@ pub(in crate::ai_editing) const PANEL_STYLES: &str = "graphic styles with gradie
 pub(in crate::ai_editing) const PANEL_EMPTY: &str =
     "a Graphic Styles panel with no style written opens from the editing data with a new document's styles";
 pub(in crate::ai_editing) const WARPED_IMAGES: &str = "images with a Warp after the first 256 envelopes, images with a Warp, paths with a Warp and objects of type with a Warp are written as their drawn look, without their Warp, in the editing data for other apps";
-pub(in crate::ai_editing) const WARPED_PATHS: &str = "paths and compound paths with a Warp on the object or on a fill or stroke are written as their drawn look, without their Warp, in the editing data for other apps when the Warp is one an earlier version of VectorCraft made or moves a gradient, when they have patterns, a gradient on a stroke or more than one, brushes, arrowheads, dashes aligned to corners, an effect other than a Warp on a fill or stroke, or shadows, glows, feathers, blurs or Distort & Transform effects on the object, when they define a knockout shape or are clipping paths, when they are in a graph, blend, envelope, repeat, intertwine object or compound shape, in the art of a symbol or pattern, in art cut to a clipping object that isn't a path, or in a group or layer whose own fills, strokes or effects change its objects, when they have more than 32 Warps or draw unlike their drawn look, and past the first 256 envelopes, images with a Warp, paths with a Warp and objects of type with a Warp or 1,024 comparisons with artboards";
+pub(in crate::ai_editing) const WARPED_PATHS: &str = "paths and compound paths with a Warp on the object or on a fill or stroke are written as their drawn look, without their Warp, in the editing data for other apps when the Warp is one an earlier version of VectorCraft made or moves a gradient, when they have patterns, a gradient on a stroke or more than one, a gradient that repeats, reflects, is a freeform or contour gradient or has no stops or more than 256, brushes, arrowheads, dashes aligned to corners, an effect other than a Warp on a fill or stroke, or shadows, glows, feathers, blurs or Distort & Transform effects on the object, when they define a knockout shape or are clipping paths, when they are in a graph, blend, envelope, repeat, intertwine object or compound shape, in the art of a symbol or pattern, in an opacity mask of a symbol's art or a pattern's tile that is written as a copy of its art, in art cut to a clipping object that isn't a path, or in a group or layer whose own fills, strokes or effects change its objects, when they have more than 32 Warps or draw unlike their drawn look, and past the first 256 envelopes, images with a Warp, paths with a Warp and objects of type with a Warp or 1,024 comparisons with artboards";
 pub(in crate::ai_editing) const STYLE_LINKS: &str = "links to graphic styles are left out of the editing data for other apps on type written as its outlines, images, symbol instances, knockout shapes and other objects that aren't written with their graphic style";
 
 /// How many objects of `doc`'s layers, opacity masks, symbols and pattern tiles are linked to a
@@ -117,6 +118,87 @@ fn styled_in(nodes: &[Arc<Node>], own: bool) -> StyledMap {
 /// [`styled_definitions`] find in them.
 pub(in crate::ai_editing) fn unstyled_warps(doc: &Document, layers: &StyledMap, symbols: &BTreeMap<String, StyledMap>) -> bool {
     doc.layers.iter().any(|l| unstyled_warp(l, Some(layers), false)) || doc.symbols.iter().any(|s| unstyled_warp(&s.art, symbols.get(&s.name), false))
+}
+
+/// The symbols of `doc` whose art, copied, loses the Warp of a path in an opacity mask
+/// ([`copy_loses_warp`]): their own, or that of a symbol they place. `symbols` is what
+/// [`styled_definitions`] finds in them.
+fn warped_symbols<'a>(doc: &'a Document, symbols: &BTreeMap<String, StyledMap>) -> HashSet<&'a str> {
+    let own = doc.symbols.iter().filter(|s| copy_loses_warp(symbols.get(&s.name)));
+    let mut warped: HashSet<&str> = own.map(|s| s.name.as_str()).collect();
+    let mut found = !warped.is_empty();
+    while found {
+        found = false;
+        for s in &doc.symbols {
+            if !warped.contains(s.name.as_str()) && places(&s.art, &warped) {
+                found = warped.insert(&s.name);
+            }
+        }
+    }
+    warped
+}
+
+/// Is there in `n`, opacity masks included, an instance of a symbol in `symbols` or type with one as an
+/// inline graphic?
+fn places(n: &Node, symbols: &HashSet<&str>) -> bool {
+    let mut found = false;
+    vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| found |= places_itself(c, symbols));
+    found
+}
+
+/// Is `n` itself one of the objects that [`places`] looks for?
+fn places_itself(n: &Node, symbols: &HashSet<&str>) -> bool {
+    match &n.kind {
+        NodeKind::SymbolInstance { symbol, .. } => symbols.contains(symbol.as_str()),
+        NodeKind::Text(t) => t.runs.iter().filter_map(|r| r.inline.as_ref()).any(|art| symbols.contains(art.symbol.as_str())),
+        _ => false,
+    }
+}
+
+/// Does baking copy the art of a symbol that loses a Warp there ([`warped_symbols`]) in place of an
+/// instance, or of an inline graphic, in the layers or symbols of `doc`, and in which patterns' tiles
+/// does it? An effect on the instance or type does that, or one on a group it is in. `baked` is `doc`
+/// after baking, which keeps the id of an object that it leaves as it is.
+pub(in crate::ai_editing) fn baked_copies_lose_warp(
+    doc: &Document,
+    baked: &Document,
+    symbols: &BTreeMap<String, StyledMap>,
+) -> (bool, HashSet<String>) {
+    // A blend, repeat or the like may be baked as copies of its art, instances included, which have
+    // other ids. In one (`in_live`), an object is known to be copied when it or something it is in
+    // (`bent`) has something of its own to bake.
+    fn lost(n: &Node, in_live: bool, bent: bool, warped: &HashSet<&str>, kept: &HashSet<NodeId>) -> bool {
+        let bent = bent || bakes_members(n);
+        if places_itself(n, warped) && !kept.contains(&n.id) && (bent || !in_live) {
+            return true;
+        }
+        let in_live = in_live || !matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. });
+        n.extras().mask.as_ref().is_some_and(|m| lost(&m.art, false, false, warped, kept))
+            || n.children().into_iter().flatten().any(|c| lost(c, in_live, bent, warped, kept))
+    }
+    let warped = warped_symbols(doc, symbols);
+    if warped.is_empty() {
+        return (false, HashSet::new());
+    }
+    // Is one of `art` lost in `baked`, what baking makes of `art`?
+    let copied = |art: &[&Arc<Node>], baked: &[&Arc<Node>]| {
+        let mut kept = HashSet::new();
+        for n in baked {
+            vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| {
+                if matches!(c.kind, NodeKind::SymbolInstance { .. } | NodeKind::Text(_)) {
+                    kept.insert(c.id);
+                }
+            });
+        }
+        art.iter().any(|n| lost(n, false, false, &warped, &kept))
+    };
+    let layers = copied(&doc.layers.iter().collect::<Vec<_>>(), &baked.layers.iter().collect::<Vec<_>>());
+    let symbols = doc.symbols.iter().any(|s| copied(&[&s.art], &baked.symbol(&s.name).map(|b| &b.art).into_iter().collect::<Vec<_>>()));
+    let patterns = doc.patterns.iter().filter(|p| {
+        let tile = baked.pattern(&p.name).map(|b| &b.art).into_iter().flatten().collect::<Vec<_>>();
+        copied(&p.art.iter().collect::<Vec<_>>(), &tile)
+    });
+    (layers || symbols, patterns.map(|p| p.name.clone()).collect())
 }
 
 /// The names of the patterns of `doc` whose tile art holds a path or compound path with a Warp that no
@@ -294,6 +376,12 @@ pub(super) fn loses_warp(n: &Node) -> bool {
         }
 }
 
+/// Does a path or compound path among `styled`, the objects of a definition that may have an art
+/// style, lose a Warp ([`loses_warp`]) in a copy of the definition's art, which has no art styles?
+pub(super) fn copy_loses_warp(styled: Option<&StyledMap>) -> bool {
+    styled.is_some_and(|objects| objects.values().any(|n| loses_warp(n)))
+}
+
 /// Has path or compound path `n` a Warp that shows, on the object or on a fill or stroke that paints:
 /// one the reader compares with its drawn look, with one of its checks?
 fn compared_path(n: &Node) -> bool {
@@ -304,16 +392,17 @@ fn compared_path(n: &Node) -> bool {
 /// ([`crate::import::read_parsed_style`]'s `path_warp`) where it draws as its drawn look: a Warp on
 /// the object or on fills or strokes that paint, [`MAX_PATH_WARPS`] of them at most, drawn with the
 /// map the reader gives every Warp; no other effect on a fill or stroke; solid colors but for one
-/// gradient fill at most, shown and neither repeated nor reflected; no brushes, dashes aligned to
-/// corners and path ends, or arrowheads; and on the object no effect the drawn look is written
-/// without (shadows, glows, feathers and blurs) and no Distort & Transform effect?
+/// gradient fill at most, shown, neither repeated nor reflected, and one the data holds as a gradient
+/// ([`writable_gradient`]: not a freeform or contour one); no brushes, dashes aligned to corners and
+/// path ends, or arrowheads; and on the object no effect the drawn look is written without (shadows,
+/// glows, feathers and blurs) and no Distort & Transform effect?
 fn warped_path(n: &Node) -> bool {
     let ap = &n.appearance;
     let rows = || ap.items.iter().filter(|i| !i.paint().is_none());
     let same_map = |e: &Effect| !is_warp(e) || vectorcraft_effects::map_version(&e.params) == vectorcraft_effects::WARP_NET;
     let held = |i: &AppearanceItem| match i {
         AppearanceItem::Fill(f) => match &f.paint {
-            Paint::Gradient(g) => f.visible && !g.gradient.is_spread(),
+            Paint::Gradient(g) => f.visible && !g.gradient.is_spread() && writable_gradient(&g.gradient),
             Paint::Pattern { .. } => false,
             Paint::Solid { .. } | Paint::None => true,
         },
@@ -1464,7 +1553,10 @@ impl Writer<'_> {
                 _ => others.push(reach(n)),
             });
         }
-        let definitions = self.symbol_styled.values().chain(self.pattern_styled.values()).flat_map(HashMap::values);
+        // The art of a pattern written as its tiles or as one period of its tiling is copied without
+        // art styles, its opacity masks' too.
+        let kept = self.pattern_styled.iter().filter(|(name, objects)| !objects.is_empty() && self.tile_form(name) == Some(TileForm::Tile));
+        let definitions = self.symbol_styled.values().chain(kept.map(|(_, objects)| objects)).flat_map(HashMap::values);
         // A path whose gradient a Warp moves is written as its drawn look and takes no check.
         let paths = |n: &&Arc<Node>| {
             compared_path(n)
@@ -1474,11 +1566,21 @@ impl Writer<'_> {
         };
         // On the layers, nor does one of a graph written as a graph or in art cut to a clipping object.
         let mut drawn_alone = HashSet::new();
+        // The objects outside opacity masks. One in a mask or hidden takes a check, but the reader
+        // compares it with no page: its box is on none.
+        let mut outside = HashSet::new();
         if self.styled.values().any(|n| compared_path(n)) {
-            doc.layers.iter().for_each(|l| self.drawn_without_style(l, false, &mut drawn_alone));
+            doc.layers.iter().for_each(|l| {
+                self.drawn_without_style(l, false, &mut drawn_alone);
+                l.walk(&mut |n| {
+                    outside.insert(n.id);
+                });
+            });
         }
-        let mut warped: Vec<Option<Rect>> = self.styled.values().filter(|n| !drawn_alone.contains(&n.id)).filter(paths).map(|n| reach(n)).collect();
-        warped.extend(definitions.clone().filter(paths).map(|_| None));
+        let no_page = Some(Rect::new(f64::INFINITY, f64::INFINITY, f64::INFINITY, f64::INFINITY));
+        let place = |n: &Arc<Node>| if n.visible && outside.contains(&n.id) { reach(n) } else { no_page };
+        let mut warped: Vec<Option<Rect>> = self.styled.values().filter(|n| !drawn_alone.contains(&n.id)).filter(paths).map(place).collect();
+        warped.extend(definitions.clone().filter(paths).map(|_| no_page));
         others.extend(definitions.filter(|n| warped_image(n)).map(|_| None));
         crate::import::WarpedTypeSave::new(doc.artboards.iter().map(|a| a.rect).chain(art), &others, &warped)
     }

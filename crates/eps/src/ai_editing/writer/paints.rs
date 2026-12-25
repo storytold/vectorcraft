@@ -806,7 +806,7 @@ impl Writer<'_> {
 
     /// What pattern `name`'s definition holds; `None` when neither its tile nor one period of its
     /// tiling can be the definition's. Worked out once for each pattern.
-    fn tile_form(&self, name: &str) -> Option<TileForm> {
+    pub(super) fn tile_form(&self, name: &str) -> Option<TileForm> {
         let mut checked = self.pattern_forms.borrow_mut();
         let forms = checked.entry(std::ptr::from_ref(self.doc)).or_default();
         if let Some(&form) = forms.get(name) {
@@ -820,9 +820,10 @@ impl Writer<'_> {
         form
     }
 
-    /// Warn when a pattern defined in the data has a path in its tile that loses its Warp
-    /// ([`Writer::warped_patterns`]). A pattern that nothing uses and no swatch holds isn't defined. A
-    /// warning while the tile is written would leave out a brush whose art first uses it.
+    /// Warn when a pattern defined in the data has a path in its tile, or in an opacity mask of a tile
+    /// written as one repeat of its tiling ([`Fold`]), that loses its Warp
+    /// ([`Writer::warped_patterns`]). A pattern that nothing uses and no swatch holds isn't defined.
+    /// A warning while the tile is written would leave out a brush whose art first uses it.
     pub(in crate::ai_editing) fn warn_warped_patterns(&mut self) {
         if self.warped_patterns.iter().any(|name| self.patterns.find(name).is_some()) {
             self.warn(super::WARPED_PATHS);
@@ -926,6 +927,9 @@ impl Writer<'_> {
         self.patterns.sizes.insert(name.to_string(), self.objects - before.objects);
         if folded.is_some() {
             self.warn(super::PATTERN_FOLDED);
+            if super::styles::copy_loses_warp(self.pattern_styled.get(name)) {
+                self.warped_patterns.insert(name.to_string());
+            }
         }
         let tile = Affine::FLIP_Y.transform_rect_bbox(cell);
         // A long name is cut, and numbered when another pattern, a swatch or a gradient definition

@@ -476,8 +476,8 @@ fn export_held_inner(
     // matrices come from the document at the canvas's scale).
     let mut styled = writer::styled_objects(doc);
     let (mut symbol_styled, mut pattern_styled) = writer::styled_definitions(doc);
-    let unstyled_warps = writer::unstyled_warps(doc, &styled, &symbol_styled);
-    let warped_patterns = writer::warped_patterns(doc, &pattern_styled);
+    let mut unstyled_warps = writer::unstyled_warps(doc, &styled, &symbol_styled);
+    let mut warped_patterns = writer::warped_patterns(doc, &pattern_styled);
     let mask_images = if scale == 1.0 {
         bake_styled_masks(doc, std::iter::once(&mut styled).chain(symbol_styled.values_mut()).chain(pattern_styled.values_mut()))
     } else {
@@ -489,6 +489,11 @@ fn export_held_inner(
     let unbaked_blends = writer::unbaked_blends(doc);
     // Live geometry effects as their result, as the PDF part draws them.
     let mut baked = baked(doc);
+    if let Some(b) = &baked {
+        let (copied, patterns) = writer::baked_copies_lose_warp(doc, b, &symbol_styled);
+        unstyled_warps |= copied;
+        warped_patterns.extend(patterns);
+    }
     if !mask_images.is_empty() {
         baked.get_or_insert_with(|| doc.clone()).images.extend(mask_images);
     }
