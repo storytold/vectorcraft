@@ -4,7 +4,7 @@
 
 use crate::Error;
 use crate::container::Limits;
-use crate::cursor::{Cur, mul_size};
+use crate::cursor::{Cur, Piece, mul_size};
 use crate::mac;
 
 /// `m11, m12, m13, m21, m22, m23` with `x' = m11·x + m12·y + m13`.
@@ -111,6 +111,17 @@ pub(crate) struct ParaRec {
     pub runs: Vec<(u16, u32)>,
 }
 
+/// A placed image. `data` names the list that holds the image file, and is 0 when the drawing
+/// only links to it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ImageRec {
+    pub style: u32,
+    pub data: u32,
+    pub xform: u32,
+    /// Left, bottom, width and height before `xform`, in y-up points.
+    pub b: [f64; 4],
+}
+
 #[derive(Debug)]
 pub(crate) enum Rec {
     None,
@@ -182,7 +193,13 @@ pub(crate) enum Rec {
         paras: Vec<u32>,
     },
     Paragraph(ParaRec),
-    Image,
+    Image(ImageRec),
+    /// A placed Flash movie.
+    Movie,
+    /// One piece of an embedded file.
+    Data(Piece),
+    /// The pieces of one embedded file, in order.
+    DataList(Vec<u32>),
 }
 
 pub(crate) struct RawFile {
@@ -400,7 +417,6 @@ fn unknown_record(name: &str) -> Result<Rec, Error> {
     match name {
         "PathTextLineInfo" => Err("the FreeHand file has text on a path, which cannot be read from this FreeHand version".into()),
         "TextEffs" => Err("the FreeHand file has text effects, which cannot be read".into()),
-        "ImageImport" => Err("the FreeHand file has a placed image, which cannot be read from this FreeHand version".into()),
         "ContourFill" | "NewContourFill" => Err("the FreeHand file has a contour gradient, which cannot be read from this FreeHand version".into()),
         _ => Err(crate::unknown_size()),
     }
@@ -412,7 +428,7 @@ fn skip_rec(x: &mut Ctx<'_, '_>, n: usize) -> Result<Rec, Error> {
 }
 
 fn take_items(x: &mut Ctx<'_, '_>, n: usize, what: &str) -> Result<(), Error> {
-    if n > x.limits.max_items || x.items.saturating_add(n) > x.limits.max_items {
+    if x.items.saturating_add(n) > x.limits.max_entries {
         return match what {
             "list" => Err("the FreeHand file claims more list entries than can be read".into()),
             "path nodes" => Err("the FreeHand file claims more path nodes than can be read".into()),
@@ -744,7 +760,7 @@ fn composite(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
 fn read_nodes(x: &mut Ctx<'_, '_>, count: u32) -> Result<Vec<Node3>, Error> {
     let n = usize::try_from(count).unwrap_or(usize::MAX);
     let need = n.saturating_mul(27);
-    if n > x.limits.max_items || x.nodes.saturating_add(n) > x.limits.max_items || (n >= 1024 && need > x.c.remaining()) {
+    if x.nodes.saturating_add(n) > x.limits.max_nodes || (n >= 1024 && need > x.c.remaining()) {
         return Err("the FreeHand file claims more path nodes than can be read".into());
     }
     x.nodes += n;
@@ -1030,7 +1046,7 @@ fn custom(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
         match kind {
             0 => {
                 x.c.skip(7)?;
-                let id = u32::from(x.c.u16()?);
+                let id = x.c.id()?;
                 if color == 0 {
                     color = id;
                 }
@@ -1095,13 +1111,9 @@ fn tint6(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
     x.c.skip(2)?;
     let _name = x.c.id()?;
     let rgb = rgb3(x.c)?;
-    if x.version == 11 {
-        x.c.skip(6)?;
-        let _base = x.c.id()?;
-        x.c.skip(20)?;
-    } else {
-        x.c.skip(if x.version >= 10 { 28 } else { 26 })?;
-    }
+    x.c.skip(6)?;
+    let _base = x.c.id()?;
+    x.c.skip(if x.version >= 10 { 20 } else { 18 })?;
     Ok(Rec::Color(ColorRec::Rgb(rgb.0, rgb.1, rgb.2)))
 }
 
@@ -1199,29 +1211,29 @@ fn paragraph(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
     Ok(Rec::Paragraph(ParaRec { block, runs }))
 }
 
+/// Version 9 added the id of a format name before the data list, and the name itself at the end.
 fn image_import(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
-    if x.version <= 8 {
-        return unknown_record("ImageImport");
-    }
-    let _ = x.c.id()?;
-    let _ = x.c.id()?;
+    let style = x.c.id()?;
+    let _parent = x.c.id()?;
     if x.version > 3 {
         x.c.skip(4)?;
     }
     x.c.skip(4)?;
-    let _ = x.c.id()?;
-    let _ = x.c.id()?;
-    let _ = x.c.id()?;
-    let _ = x.c.id()?;
-    for _ in 0..4 {
-        let _ = x.c.fixed()?;
+    if x.version > 8 {
+        let _format = x.c.id()?;
     }
+    let data = x.c.id()?;
+    let _file = x.c.id()?;
+    let xform = x.c.id()?;
+    let b = [x.c.fixed()?, x.c.fixed()?, x.c.fixed()?, x.c.fixed()?];
     x.c.skip(18)?;
-    let _ = x.c.cstr(1024)?;
+    if x.version > 8 {
+        let _format = x.c.cstr(1024)?;
+    }
     if x.version >= 11 {
         x.c.skip(2)?;
     }
-    Ok(Rec::Image)
+    Ok(Rec::Image(ImageRec { style, data, xform, b }))
 }
 
 fn swf_import(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
@@ -1236,7 +1248,7 @@ fn swf_import(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
         let _ = x.c.fixed()?;
     }
     x.c.skip(7)?;
-    Ok(Rec::Image)
+    Ok(Rec::Movie)
 }
 
 fn data_rec(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
@@ -1245,21 +1257,21 @@ fn data_rec(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
     if nbytes > x.limits.max_decompressed {
         return Err(crate::entries());
     }
-    x.c.skip(nbytes)?;
     let pad_to = mul_size(blocks, 4, x.limits.max_decompressed)?;
     if pad_to < nbytes {
         return Err(x.c.fail());
     }
+    // A cursor that does not own its stream copies the piece, so the sizes are checked first.
+    let piece = x.c.piece(nbytes)?;
     x.c.skip(pad_to - nbytes)?;
-    Ok(Rec::None)
+    Ok(Rec::Data(piece))
 }
 
 fn data_list(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
     let count = x.c.u16()?;
     let _total = x.c.u32()?;
     x.c.skip(4)?;
-    let _ids = read_ids(x, count)?;
-    Ok(Rec::None)
+    Ok(Rec::DataList(read_ids(x, count)?))
 }
 
 fn symbol_class(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
@@ -1294,11 +1306,17 @@ fn symbol_library(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
     Ok(Rec::None)
 }
 
-fn new_blend(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
+/// The head both blend records share. The lists hold the blended objects, then the paths of the
+/// first object and those of the last.
+fn blend_lists(x: &mut Ctx<'_, '_>) -> Result<[u32; 3], Error> {
     let _style = x.c.id()?;
     let _parent = x.c.id()?;
     x.c.skip(8)?;
-    let lists = [x.c.id()?, x.c.id()?, x.c.id()?];
+    Ok([x.c.id()?, x.c.id()?, x.c.id()?])
+}
+
+fn new_blend(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
+    let lists = blend_lists(x)?;
     x.c.skip(26)?;
     Ok(Rec::Blend { lists })
 }
@@ -1413,16 +1431,14 @@ fn master_matrix(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
     Ok(Rec::None)
 }
 
+/// A blend of groups: a [`new_blend`] record with a six-byte entry for each path in its last two
+/// lists.
 fn multi_blend(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
     let count = u32::from(x.c.u16()?);
-    let _ = x.c.id()?;
-    x.c.skip(8)?;
-    let _ = x.c.id()?;
-    let _ = x.c.id()?;
-    let _ = x.c.id()?;
+    let lists = blend_lists(x)?;
     let tail = mul_size(count, 6, x.limits.max_decompressed)?.saturating_add(32);
     x.c.skip(tail)?;
-    Ok(Rec::None)
+    Ok(Rec::Blend { lists })
 }
 
 fn blend_object(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
@@ -1505,15 +1521,46 @@ mod tests {
     }
 
     #[test]
-    fn mx_tint_with_an_extended_color_id_leaves_the_next_record_aligned() {
-        let mut bytes = vec![0; 16];
+    fn a_tint_with_an_extended_color_id_leaves_the_next_record_aligned() {
+        for (version, tail) in [(8, 18), (9, 18), (10, 20), (11, 20)] {
+            for base in [&[0, 5][..], &[0xff, 0xff, 0xf0, 0x00]] {
+                let mut bytes = vec![0; 16];
+                bytes.extend_from_slice(base);
+                bytes.extend(std::iter::repeat_n(0, tail));
+                bytes.extend_from_slice(&[0, 0, 0, 7]);
+                let mut cursor = Cur::new(&bytes);
+                let mut ctx = Ctx { c: &mut cursor, version, limits: &Limits::default(), nodes: 0, items: 0 };
+                assert!(matches!(read_one(&mut ctx, "TintColor6"), Ok(Rec::Color(ColorRec::Rgb(0.0, 0.0, 0.0)))), "v{version}");
+                assert!(matches!(read_one(&mut ctx, "AttributeHolder"), Ok(Rec::Holder { parent: 0, value: 7 })), "v{version} {base:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_custom_paint_with_an_extended_color_id_leaves_the_next_record_aligned() {
+        let mut bytes = vec![0, 1, 0, 0, 0, 0, 0, 0];
+        bytes.extend_from_slice(&[0; 8]);
         bytes.extend_from_slice(&[0xff, 0xff, 0xf0, 0x00]);
-        bytes.extend_from_slice(&[0; 20]);
         bytes.extend_from_slice(&[0, 0, 0, 7]);
         let mut cursor = Cur::new(&bytes);
         let mut ctx = Ctx { c: &mut cursor, version: 11, limits: &Limits::default(), nodes: 0, items: 0 };
-        assert!(matches!(read_one(&mut ctx, "TintColor6"), Ok(Rec::Color(ColorRec::Rgb(0.0, 0.0, 0.0)))));
+        assert!(matches!(custom(&mut ctx), Ok(Rec::Fill(FillRec::Custom { color: 0x1_0F00, width: None }))));
         assert!(matches!(read_one(&mut ctx, "AttributeHolder"), Ok(Rec::Holder { parent: 0, value: 7 })));
+    }
+
+    #[test]
+    fn a_blend_of_groups_with_extended_ids_leaves_the_next_record_aligned() {
+        for (parent, lists) in [(5, [6, 7, 8]), (0x1_0F00, [0x1_0F01, 7, 0x1_0F02])] {
+            for paths in [0, 1, 102] {
+                let mut bytes = crate::synth::multi_blend(parent, lists, paths);
+                bytes.extend_from_slice(&[0, 0, 0, 7]);
+                let mut cursor = Cur::new(&bytes);
+                let mut ctx = Ctx { c: &mut cursor, version: 9, limits: &Limits::default(), nodes: 0, items: 0 };
+                let Ok(Rec::Blend { lists: read }) = read_one(&mut ctx, "MultiBlend") else { panic!("{parent} {paths}") };
+                assert_eq!(read, lists, "{parent} {paths}");
+                assert!(matches!(read_one(&mut ctx, "AttributeHolder"), Ok(Rec::Holder { parent: 0, value: 7 })), "{parent} {paths}");
+            }
+        }
     }
 
     #[test]
@@ -1549,7 +1596,6 @@ mod tests {
         for (name, version, content) in [
             ("PathTextLineInfo", 8, "text on a path"),
             ("TextEffs", 11, "text effects"),
-            ("ImageImport", 8, "a placed image"),
             ("ContourFill", 9, "a contour gradient"),
             ("NewContourFill", 9, "a contour gradient"),
             ("Other", 11, "a record whose size is not known"),
@@ -1559,6 +1605,22 @@ mod tests {
             let mut ctx = Ctx { c: &mut cursor, version, limits: &Limits::default(), nodes: 0, items: 0 };
             let error = read_one(&mut ctx, name).unwrap_err().to_string();
             assert!(error.starts_with(&format!("the FreeHand file has {content}")), "{name}: {error}");
+        }
+    }
+    #[test]
+    fn a_data_record_too_short_for_its_piece_is_refused_before_the_piece_is_read() {
+        // Eight bytes in a record of `blocks` 4-byte blocks.
+        for (blocks, end) in [(0, 6), (1, 6), (2, 14), (3, 18)] {
+            let mut bytes = vec![0, blocks, 0, 0, 0, 8];
+            bytes.extend([7; 12]);
+            let mut cursor = Cur::new(&bytes);
+            let mut ctx = Ctx { c: &mut cursor, version: 8, limits: &Limits::default(), nodes: 0, items: 0 };
+            match read_one(&mut ctx, "Data") {
+                Ok(Rec::Data(piece)) => assert!(blocks >= 2 && piece.bytes() == [7; 8], "{blocks} blocks"),
+                Ok(other) => panic!("{blocks} blocks: {other:?}"),
+                Err(e) => assert!(blocks < 2 && e.to_string() == "the FreeHand file is cut off in a record", "{blocks} blocks: {e}"),
+            }
+            assert_eq!(cursor.pos, end, "{blocks} blocks");
         }
     }
     #[test]

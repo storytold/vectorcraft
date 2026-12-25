@@ -694,6 +694,96 @@ fn underline_and_strikethrough_bars() {
     assert!(decorations(&layout(db(), &point("ab", style(20.0))), db(), &point("ab", style(20.0))).is_empty());
 }
 
+/// The letter of [`db_with_cff`]'s added font, a single upright box: its `CFF2` outline runs against
+/// `glyf` ones, such as the stem of "I" in the default font.
+const CFF: char = crate::test_fonts::VARIED_VERTICAL_GLYPH;
+
+/// The bundled fonts and the family of [`CFF`]'s font.
+fn db_with_cff() -> FontDb {
+    let db = FontDb::with_font_dirs(vec![]);
+    assert!(db.add_font(crate::test_fonts::cff2_vertical_metrics_font(0, 0, false).expect("the test font builds")) > 0);
+    db
+}
+
+/// A 20 pt run of `ch` ([`CFF`] in its own font).
+fn plain_run(ch: char) -> TextRun {
+    let mut st = style(20.0);
+    if ch == CFF {
+        st.font_family = crate::test_fonts::VARIABLE_LIGATURE_CARET_FAMILY.into();
+    }
+    TextRun { text: ch.into(), style: st, inline: None }
+}
+
+fn struck_run(ch: char) -> TextRun {
+    let mut run = plain_run(ch);
+    run.style.strikethrough = true;
+    run
+}
+
+/// Glyph `g`'s outline as its font draws it, in text space.
+fn font_outline(db: &FontDb, g: &PositionedGlyph) -> kurbo::BezPath {
+    g.xf * (*db.outline(&db.face_by_id(g.font_id).unwrap(), g.gid)).clone()
+}
+
+/// `CFF` outlines run against `glyf` ones: under a strikethrough, a letter of either kind stays
+/// filled where the bar crosses it, in its run's path and in the whole type's, also when one type
+/// object has both.
+#[test]
+fn a_strikethrough_leaves_letters_of_either_outline_format_filled() {
+    let db = db_with_cff();
+    for runs in [vec![struck_run(CFF)], vec![struck_run('I')], vec![struck_run(CFF), struck_run('I')], vec![struck_run('I'), struck_run(CFF)]] {
+        let name: String = runs.iter().map(|r| r.text.as_str()).collect();
+        let mut t = point("", style(20.0));
+        t.runs = runs;
+        let l = layout(&db, &t);
+        let bars = decorations(&l, &db, &t);
+        assert_eq!((l.glyphs.len(), bars.len()), (t.runs.len(), t.runs.len()), "{name}");
+        let mut whole = l.to_bezpath();
+        bars.iter().for_each(|(_, bar)| whole.extend(bar.iter()));
+        for (g, (_, bar)) in l.glyphs.iter().zip(&bars) {
+            // The bar is as long as the letter's advance, which can end before the middle of its outline.
+            let crossing = g.outline.bounding_box().intersect(bar.bounding_box()).center();
+            assert!(g.outline.winding(crossing) != 0 && bar.winding(crossing) != 0, "{name}, run {}: the bar crosses the letter", g.run);
+            let mut run = g.outline.clone();
+            run.extend(bar.iter());
+            assert_ne!(run.winding(crossing), 0, "{name}, run {}: no hole in its own path", g.run);
+            assert_ne!(whole.winding(crossing), 0, "{name}, run {}: no hole in the whole type's path", g.run);
+        }
+    }
+}
+
+/// Bars leave type whose outlines all run one way as its fonts draw it. In type that mixes both
+/// ways, the fewer letters are turned round, an undecorated run's too.
+#[test]
+fn bars_turn_only_the_fewer_letters_of_type_that_mixes_directions() {
+    let db = db_with_cff();
+    assert!(font_outline(&db, &layout(&db, &TextObject { runs: vec![plain_run(CFF)], ..point("", style(20.0)) }).glyphs[0]).area() < 0.0);
+    // The runs, and which of their letters are turned.
+    let cases = [
+        (vec![struck_run(CFF)], vec![false]),
+        (vec![struck_run('I')], vec![false]),
+        (vec![struck_run(CFF), plain_run('I'), plain_run(CFF)], vec![false, true, false]),
+        (vec![struck_run('I'), plain_run(CFF), plain_run('I')], vec![false, true, false]),
+        // Without bars nothing is turned.
+        (vec![plain_run(CFF), plain_run('I')], vec![false, false]),
+        // A struck line break draws no bar.
+        (vec![plain_run(CFF), plain_run('I'), struck_run('\n')], vec![false, false]),
+    ];
+    for (runs, turned) in cases {
+        let t = TextObject { runs, ..point("", style(20.0)) };
+        let l = layout(&db, &t);
+        let got: Vec<bool> = l.glyphs.iter().map(|g| g.outline.area() * font_outline(&db, g).area() < 0.0).collect();
+        assert_eq!(got, turned, "{:?}", t.plain_text());
+    }
+    // Vertical type and type on a path draw no bars: nothing is turned there either.
+    let mixed = TextObject { runs: vec![struck_run(CFF), struck_run('I')], ..point("", style(20.0)) };
+    let path = PathData::from_bezpath(&kurbo::Line::new((0.0, 0.0), (200.0, 0.0)).to_path(0.1));
+    for t in [TextObject { vertical: true, ..mixed.clone() }, TextObject { kind: TextKind::OnPath { path, start: 0.0, end: None }, ..mixed }] {
+        let l = layout(&db, &t);
+        assert!(l.glyphs[0].outline.area() < 0.0 && l.glyphs[1].outline.area() > 0.0, "vertical {}", t.vertical);
+    }
+}
+
 #[test]
 fn all_caps() {
     let a = width(&point("abc", CharStyle { all_caps: true, ..style(10.0) }));
@@ -1084,6 +1174,137 @@ fn caret_mapping_round_trip() {
     assert!(t2.y > 0.0 && b2.y > 24.0);
     assert_eq!(hit_byte(&l, Point::new(1000.0, 24.0)), 13);
     assert_eq!(hit_byte(&l, Point::new(-50.0, -100.0)), 0);
+}
+
+/// Area type of 40 pt set with `leading`, tight enough that the bands of its lines overlap.
+fn overlapping_lines(text: &str, leading: f64) -> TextLayout {
+    let st = CharStyle { leading: Some(leading), ..style(40.0) };
+    layout(db(), &area(text, st, Rect::new(0.0, 0.0, 400.0, 200.0), Justify::Left))
+}
+
+/// The top and the bottom of a line's band.
+fn band(l: &LineInfo) -> (f64, f64) {
+    (l.baseline - l.ascent, l.baseline + l.descent)
+}
+
+/// Where the bands of two lines overlap, a click on a letter goes to that letter's line, and one on
+/// the blank canvas past the end of the shorter line above goes to that line's end.
+#[test]
+fn a_click_where_lines_overlap_goes_to_the_letter_under_it() {
+    let l = overlapping_lines("H\nHHHHHH", 20.0);
+    let below = l.glyphs.iter().find(|g| g.byte == 4).unwrap();
+    let ink = below.outline.bounding_box();
+    let (top, bottom) = (band(&l.lines[0]), band(&l.lines[1]));
+    assert!(ink.x0 > l.lines[0].x1 && ink.y0 + 1.0 < top.1, "setup: past the first line's end, in its band");
+
+    let blank = (bottom.0.max(top.0) + ink.y0) * 0.5;
+    assert!(bottom.0 < blank && blank < ink.y0, "setup: in the second line's band, above its letters");
+    assert_eq!(hit_byte(&l, Point::new(ink.center().x, blank)), 1, "past the end of the short line");
+
+    let on_letters = ink.y0 + 1.0;
+    assert_eq!(hit_byte(&l, Point::new(below.origin.x + below.advance * 0.25, on_letters)), 4, "on a letter of the second line");
+    assert_eq!(hit_byte(&l, Point::new(below.origin.x + 0.01, on_letters)), 4, "in the gap before that letter");
+
+    let first = l.glyphs[0].outline.bounding_box();
+    assert!(on_letters < first.y1, "setup: the letters of both lines overlap");
+    assert_eq!(hit_byte(&l, Point::new(l.glyphs[0].origin.x + l.glyphs[0].advance * 0.25, on_letters)), 0, "on letters of both lines");
+}
+
+/// Where lines overlap, a click on the space between two words, or on the spaces a line starts with,
+/// goes to their line, not to the end of a shorter line above it.
+#[test]
+fn a_click_on_a_space_where_lines_overlap_stays_on_its_line() {
+    for (text, at) in [("H\nHH HH", 4), ("H\n        HH", 8)] {
+        let l = overlapping_lines(text, 20.0);
+        let space = l.glyphs.iter().find(|g| g.byte == at).unwrap();
+        let letter = l.glyphs.last().unwrap().outline.bounding_box();
+        let p = Point::new(space.origin.x + space.advance * 0.25, letter.y0 + 1.0);
+        assert!(space.outline.elements().is_empty() && p.x > l.lines[0].x1, "setup: a space past the first line's end");
+        assert!(p.y < band(&l.lines[0]).1, "setup: in the first line's band");
+        assert_eq!(hit_byte(&l, p), at, "{text:?}");
+    }
+}
+
+/// Where a line of small letters that ends in a tall one overlaps the line above, a click under the
+/// line above and over the small letters goes to the line above.
+#[test]
+fn a_tall_letter_takes_no_clicks_over_the_small_letters_of_its_line() {
+    let st = |size| CharStyle { leading: Some(20.0), ..style(size) };
+    let mut t = area("", st(40.0), Rect::new(0.0, 0.0, 400.0, 200.0), Justify::Left);
+    t.runs = vec![TextRun::new("HHHHHH\n", st(40.0)), TextRun::new("HHHH", st(8.0)), TextRun::new("H", st(40.0))];
+    let l = layout(db(), &t);
+    let ink = |byte| l.glyphs.iter().find(|g| g.byte == byte).unwrap().outline.bounding_box();
+    let tall = ink(11);
+    // Each click is over the first letter above: in its first half, then in its second.
+    for (byte, caret, what) in [(8, 0, "between small letters"), (10, 1, "beside the tall letter")] {
+        let small = ink(byte);
+        let p = Point::new(small.center().x, l.lines[0].baseline + 3.0);
+        assert!(p.y < band(&l.lines[0]).1, "setup: in the first line's band, below its letters");
+        assert!(tall.y0 < p.y && p.y < small.y0, "setup: above the small letters, at the tall letter's height");
+        assert_eq!(hit_byte(&l, p), caret, "{what}");
+    }
+}
+
+/// A letter raised by Baseline Shift into the bands of the lines above it takes the clicks on it.
+#[test]
+fn a_click_on_a_letter_raised_over_other_lines_goes_to_it() {
+    let st = CharStyle { leading: Some(12.0), ..style(10.0) };
+    let mut t = area("", st.clone(), Rect::new(0.0, 0.0, 400.0, 200.0), Justify::Left);
+    t.runs = vec![TextRun::new("H\nH\nHHHH", st.clone()), TextRun::new("H", CharStyle { baseline_shift: 20.0, ..st })];
+    let l = layout(db(), &t);
+    let raised = l.glyphs.last().unwrap();
+    let on = raised.outline.bounding_box().center();
+    assert!(raised.byte == 8 && on.x > l.lines[0].x1 && on.y < band(&l.lines[2]).0, "setup: above the band of its line");
+    let byte = hit_byte(&l, on);
+    assert!([raised.byte, raised.byte + raised.len].contains(&byte), "beside the raised letter: {byte}");
+}
+
+/// A wide letter turned upright by Character Rotation, far taller than its line, takes the clicks
+/// near its top and near its bottom.
+#[test]
+fn a_click_near_either_end_of_a_tall_turned_letter_goes_to_it() {
+    let st = CharStyle { leading: Some(20.0), ..style(20.0) };
+    let mut t = area("", st.clone(), Rect::new(0.0, 0.0, 400.0, 200.0), Justify::Left);
+    let turned = CharStyle { h_scale: 1200.0, rotation: -90.0, ..st.clone() };
+    t.runs = vec![TextRun::new("H\nH\nHH", st.clone()), TextRun::new("H", turned), TextRun::new("\nH", st)];
+    let l = layout(db(), &t);
+    let letter = l.glyphs.iter().find(|g| g.byte == 6).unwrap();
+    let ink = letter.outline.bounding_box();
+    assert!(ink.height() > 100.0 && ink.x0 > l.lines[0].x1, "setup: tall, past the ends of the other lines: {ink:?}");
+    for y in [ink.y0 + 2.0, ink.y1 - 2.0] {
+        let byte = hit_byte(&l, Point::new(ink.center().x, y));
+        assert!([letter.byte, letter.byte + letter.len].contains(&byte), "at {y}: {byte}");
+    }
+}
+
+/// Where lines overlap, the stroke painted above a letter counts as the letter.
+#[test]
+fn a_click_on_a_stroke_where_lines_overlap_goes_to_its_letter() {
+    use vectorcraft_doc::color::{Color, Paint};
+    let black = Paint::solid(Color::BLACK);
+    let st = CharStyle { leading: Some(20.0), stroke: black, stroke_width: 6.0, ..style(40.0) };
+    let mut t = area("H\nHHHHHH", st, Rect::new(0.0, 0.0, 400.0, 200.0), Justify::Left);
+    let l = layout(db(), &t);
+    let letter = l.glyphs.iter().find(|g| g.byte == 4).unwrap();
+    let p = Point::new(letter.origin.x + letter.advance * 0.25, letter.outline.bounding_box().y0 - 2.0);
+    assert!(p.x > l.lines[0].x1 && p.y > band(&l.lines[1]).0, "setup: past the first line's end, in both bands");
+    assert_eq!(hit_byte_of(&t, &l, p), 4, "on the stroke");
+    t.runs[0].style.stroke = Paint::None;
+    assert_eq!(hit_byte_of(&t, &l, p), 1, "without a stroke, past the end of the short line");
+}
+
+/// A click on an empty line between two lines of type goes to the empty line, though the band of the
+/// line below reaches there, down to the letters of that line.
+#[test]
+fn a_click_on_an_empty_line_goes_to_it_down_to_the_letters_below() {
+    let l = overlapping_lines("HHHH\n\nHHHH", 30.0);
+    let below = l.glyphs.iter().find(|g| g.byte == 7).unwrap();
+    let ink = below.outline.bounding_box();
+    let from = band(&l.lines[0]).1.max(band(&l.lines[2]).0);
+    assert!(from < ink.y0 && ink.y0 + 1.0 < band(&l.lines[1]).1, "setup: the empty line's band meets the letters below");
+    let x = below.origin.x + below.advance * 0.25;
+    assert_eq!(hit_byte(&l, Point::new(x, (from + ink.y0) * 0.5)), 5, "on the empty line");
+    assert_eq!(hit_byte(&l, Point::new(x, ink.y0 + 1.0)), 7, "on a letter below it");
 }
 
 #[test]
@@ -3617,6 +3838,35 @@ fn layout_and_ink_reuses_the_glyph_measurement_and_includes_bars() {
     assert!(ink.is_some_and(|b| b.width() > 0.0 && b.height() > 0.0));
     spaces.runs[0].style.strikethrough = false;
     assert_eq!(layout_and_ink(db(), &spaces).1, None);
+}
+
+/// The ink is boxed by line in area type and by neighboring letters on a path, and the boxes cover
+/// what `ink_bounds` measures.
+#[test]
+fn ink_boxes_follow_the_lines_and_the_path() {
+    let union = |boxes: &[Rect]| boxes.iter().copied().reduce(|a, b| a.union(b));
+    let laid = layout(db(), &area("H\n\nHH HH", style(20.0), Rect::new(0.0, 0.0, 300.0, 200.0), Justify::Left));
+    let boxes = laid.ink_boxes(|_| 0.0);
+    let [short, long] = boxes[..] else { panic!("one box for each line with letters: {boxes:?}") };
+    assert!(short.x1 < long.x1 && short.y1 < long.y0, "{boxes:?}");
+    assert_eq!(union(&boxes), laid.ink_bounds());
+
+    // The paint of a run grows the boxes of its own letters alone.
+    let mut two_runs = area("H\n", style(20.0), Rect::new(0.0, 0.0, 300.0, 200.0), Justify::Left);
+    two_runs.runs.push(TextRun::new("HH", style(20.0)));
+    let laid = layout(db(), &two_runs);
+    let (plain, painted) = (laid.ink_boxes(|_| 0.0), laid.ink_boxes(|run| if run == 1 { 5.0 } else { 0.0 }));
+    assert_eq!(painted, [plain[0], plain[1].inflate(5.0, 5.0)]);
+
+    let circle = PathData::from_bezpath(&kurbo::Circle::new((0.0, 0.0), 100.0).to_path(0.1));
+    for (text, count) in [("H", 1), ("HHHHHHHH", 7), ("  ", 0)] {
+        let mut t = point(text, style(20.0));
+        t.kind = TextKind::OnPath { path: circle.clone(), start: 0.0, end: None };
+        let laid = layout(db(), &t);
+        let boxes = laid.ink_boxes(|_| 0.0);
+        assert_eq!(boxes.len(), count, "{text:?}");
+        assert_eq!(union(&boxes), laid.ink_bounds(), "{text:?}");
+    }
 }
 
 #[test]

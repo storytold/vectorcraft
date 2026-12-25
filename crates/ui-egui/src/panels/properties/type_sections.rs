@@ -140,7 +140,7 @@ impl SectionInputs {
             // The font picker's sample text, which only an open picker shows, while a control outside the canvas has
             // the keyboard focus; an open picker has the focus. Typing on the canvas leaves the focus on the canvas.
             focus_off_canvas(app, ctx).then(|| crate::font_menu::sample_text(app)),
-            (hold.settings, hold.filters, hold.document, hold.recently_added),
+            (hold.settings, hold.filters, hold.document, hold.recently_added, hold.library),
             (session.type_unit(), session.east_asian_type_unit(), prefs.numbers_without_units_are_points, prefs.font_preview),
             vectorcraft_text::layout_inputs(),
         );

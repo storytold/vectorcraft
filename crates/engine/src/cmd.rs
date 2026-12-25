@@ -90,7 +90,7 @@ mod path;
 pub use path::can_join_selection;
 pub(crate) use path::forget_lost_points;
 pub(crate) mod pathops;
-mod patterncmds;
+pub(crate) mod patterncmds;
 pub mod patternlib;
 pub mod pdfcmds;
 pub mod perspgrid;
@@ -142,6 +142,7 @@ pub mod toast;
 pub(crate) mod typecmd;
 mod typemenu;
 pub(crate) mod typepath;
+mod unused;
 mod variablecmds;
 pub(crate) use variablecmds::csv_escape;
 pub(crate) mod views;
@@ -377,12 +378,6 @@ macro_rules! cmd {
 }
 pub(crate) use cmd;
 
-/// Whether command `id` changes the fonts available and lays the type of the open documents out
-/// again as it runs, so that a selected range of text can be lost.
-pub(crate) fn changes_fonts(id: &str) -> bool {
-    matches!(id, "text.rescanFonts" | "text.addFontFiles" | "text.useDocumentFonts")
-}
-
 pub fn command_specs() -> &'static [CommandSpec] {
     static SPECS: std::sync::OnceLock<Vec<CommandSpec>> = std::sync::OnceLock::new();
     SPECS.get_or_init(|| {
@@ -476,6 +471,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(stylelib::specs());
         v.extend(symbollib::specs());
         v.extend(brushlib::specs());
+        v.extend(unused::specs());
         v.extend(library::specs());
         v.extend(expand::specs());
         v.extend(attributes::specs());
@@ -485,6 +481,9 @@ pub fn command_specs() -> &'static [CommandSpec] {
         // Language packs need a font store, which the web build has none of.
         #[cfg(not(target_arch = "wasm32"))]
         v.extend(packs::specs());
+        // Installed fonts need one too.
+        #[cfg(not(target_arch = "wasm32"))]
+        v.extend(crate::font_install::specs());
         v.extend(svgfilter::specs());
         v.extend(svg_source::specs());
         v.extend(newart::specs());
@@ -1042,7 +1041,7 @@ pub(crate) use effectcmd::effect_lists_matched;
 
 /// A centerline traced off the UI thread for the dialog's preview, and what it traced.
 pub use addons::{CenterlineFound, CenterlineRun};
-pub(crate) use addons::{DecodedImages, refresh_color_masks};
+pub(crate) use addons::{DecodedImages, MaskPixels, hides_its_colors, recolored_color_mask, refresh_color_masks};
 /// Packaging Tools' blanks and the objects their print leaves out, for the Fold Preview window.
 pub use addons::{FoldAngles, fold_source, print_hidden, selection_fold_angles, selection_fold_lines};
 pub use addons::{selection_has_corner_target, selection_has_edit_points_target, selection_has_releasable_container};
@@ -1054,7 +1053,7 @@ pub use docmenu::guide_indexes;
 pub(crate) use edit::{Unrecorded, artboard_tool_picks, has_remaining_clip_art, outermost, put_unrecorded, settle_interaction, typing_in_progress};
 /// The Layers panel refuses the drops `layer.move` refuses: into a locked layer or group.
 pub use layer::{can_toggle_layer_clip, locked_within};
-pub(crate) use object::{bounds_rewrite, can_resize_repeater_extent, repeater_extent_option, transform_with_snap_warning};
+pub(crate) use object::{add_flat_warning, bounds_rewrite, can_resize_repeater_extent, repeater_extent_option, transform_with_snap_warning};
 pub(crate) use object::{keep_aligned_in, refresh_pixel_aligned, refresh_positional_masks};
 #[cfg(test)]
 pub(crate) use object::{lengths_measured, transform_character_tiles};

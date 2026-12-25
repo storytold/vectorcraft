@@ -108,6 +108,28 @@ fn envelope_expand_keeps_the_envelopes_own_effects() {
     check_expand_keeps_effects("envelope", "object.envelope.expand", &json!({}), 1);
 }
 
+/// Each 3D effect draws the solid of the art that a Repeat or an envelope shows, and Expand, which
+/// leaves the effect on a group of that art, leaves the drawing as it was.
+#[test]
+fn expand_keeps_the_solid_of_a_repeat_or_an_envelope() {
+    for kind in REPEATS.into_iter().chain(["envelope"]) {
+        let command = if kind == "envelope" { "object.envelope.expand" } else { "object.repeat.expand" };
+        for effect in ["threeD.extrude", "threeD.classicExtrude", "threeD.inflate", "threeD.rotate", "threeD.classicRotate", "threeD.revolve"] {
+            let (mut s, id) = live(kind);
+            let flat = render(&s);
+            s.execute("effect.apply", &json!({"effect": effect, "item": null})).unwrap_or_else(|e| panic!("{effect} on the {kind}: {e}"));
+            let before = render(&s);
+            assert!(apart(&flat, &before) > 20, "{kind}: {effect} draws its solid");
+            s.execute(command, &json!({})).unwrap();
+            let group = node(&s, id);
+            assert!(matches!(group.kind, NodeKind::Group { .. }), "{kind}: {command} makes a group");
+            assert!(group.appearance.effects.iter().any(|e| e.id == effect), "{kind}: the group keeps {effect}");
+            let off = apart(&before, &render(&s));
+            assert!(off <= 1, "{kind}: {command} changes {effect} by {off}");
+        }
+    }
+}
+
 /// A Repeat in a Repeat: Object › Expand expands both, and the effects of the inner one stay with
 /// its copies.
 #[test]
