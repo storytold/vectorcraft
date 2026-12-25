@@ -30,6 +30,9 @@ pub struct Loaded {
     /// Only a stand-in picture of the file (an Affinity document whose native data couldn't be
     /// read): Open shows it with its warning; Place, templates and libraries refuse it.
     pub preview_only: bool,
+    /// An EPS or PostScript `.ai` whose program couldn't be read: the document shows the preview
+    /// the file carries. It opens and places all the same, with its warning.
+    pub eps_preview: bool,
     /// A PDF, or a `.ai` or `.ait` that holds a PDF, read through the editor's own copy of its art
     /// that it carries (its layers), not from its PDF part alone.
     pub editing_data: bool,
@@ -861,6 +864,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
     let mut file_info = None;
     let mut converted = false;
     let mut preview_only = false;
+    let mut eps_preview = false;
     let mut icc_left_out = false;
     let mut editing_data = false;
     let mut visual_mismatch = false;
@@ -883,6 +887,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
             restore_or_import(editing, || {
                 let r = import(bytes, opts.editing_data, opts.trust_editing_data, opts.legacy_names)
                     .map_err(|e| err(format!("can't open `{}`: {e}", file_name(name))))?;
+                eps_preview = r.preview;
                 Ok((r.document, r.warnings))
             })?
         }
@@ -1273,6 +1278,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
         restored,
         converted,
         preview_only,
+        eps_preview,
         editing_data,
         editor_copy,
         text_as,
@@ -1385,10 +1391,11 @@ pub struct ReadFile {
     type_left: bool,
     /// The loaded fonts and search notes, held until the document opens.
     document_fonts: Option<crate::cmd::documentfonts::Loaded>,
-    /// The images of a raster image file as they were before the policies took them in.
-    taken: Option<TakenImages>,
+    /// The images of a raster image file as they were before the policies took them in. Boxed, as is
+    /// `tagged`: each holds a document, and an app keeps the read file in its own state.
+    taken: Option<Box<TakenImages>>,
     /// A document tagged with a profile as it was before the policies, unless an answer decided.
-    tagged: Option<TaggedDocument>,
+    tagged: Option<Box<TaggedDocument>>,
 }
 
 /// A document tagged with an RGB or CMYK profile as it was read, to apply Color Settings' policies
@@ -1406,12 +1413,12 @@ struct TaggedDocument {
 
 impl TaggedDocument {
     /// `doc` before the policies of `working`. `None` when it has no profile, which they leave alone.
-    fn of(doc: &Document, warnings: &[String], rest: Rest, working: std::sync::Arc<vectorcraft_color::cms::Cms>) -> Option<Self> {
+    fn of(doc: &Document, warnings: &[String], rest: Rest, working: std::sync::Arc<vectorcraft_color::cms::Cms>) -> Option<Box<Self>> {
         if crate::cmd::colormgmt::doc_profiles(doc) == (None, None) {
             return None;
         }
         let policies = ImagePolicies::of_settings(doc, working.settings());
-        Some(Self { working, policies, doc: doc.clone(), warnings: warnings.to_vec(), rest })
+        Some(Box::new(Self { working, policies, doc: doc.clone(), warnings: warnings.to_vec(), rest }))
     }
 
     /// Can the policies in force now do otherwise with the document's profiles?
@@ -1557,6 +1564,7 @@ fn text_or_load(name: &str, bytes: &[u8], p: &Value, opts: &LoadOptions) -> Resu
         restored: false,
         converted: false,
         preview_only: false,
+        eps_preview: false,
         editing_data: false,
         editor_copy: false,
         text_as: opts.text_as,
@@ -1747,7 +1755,7 @@ impl ReadFile {
             let st = vectorcraft_color::cms::working_settings();
             crate::cmd::colormgmt::ProfileQuestion::of(&tagged.doc, &st).is_some_and(|q| q.asked(&st))
         };
-        if !self.as_template && self.choice.is_none() && self.tagged.as_ref().is_some_and(asks) {
+        if !self.as_template && self.choice.is_none() && self.tagged.as_deref().is_some_and(asks) {
             self.apply_policies_again();
         }
         self.asked = self.question();
@@ -1787,7 +1795,7 @@ impl ReadFile {
         self.rest.is_some()
             || self.left.is_some()
             || self.type_left
-            || self.tagged.as_ref().is_some_and(TaggedDocument::changed)
+            || self.tagged.as_deref().is_some_and(TaggedDocument::changed)
             || self.taken.as_ref().is_some_and(|taken| taken.changed(&vectorcraft_color::cms::working_settings()).is_some())
     }
 
@@ -1841,7 +1849,7 @@ impl ReadFile {
         self.links = links;
         self.loaded.warnings.extend(notes.iter().cloned());
         let notes = [left.shown_notes, notes].concat();
-        self.taken = left.images.map(|policies| TakenImages { policies, doc: read, notes, policy_changed: self.policy_changed });
+        self.taken = left.images.map(|policies| Box::new(TakenImages { policies, doc: read, notes, policy_changed: self.policy_changed }));
         self.policy_changed |= changed;
         self.loaded.clear_resolved_link_warnings();
         if matches!(self.loaded.format.id, "dxf" | "dwg") {
@@ -1877,7 +1885,8 @@ impl ReadFile {
     /// Put a document tagged with a profile back as it was decoded, for [`Self::apply_answer`] to do
     /// the rest, when Color Settings changed since so that its policies can do otherwise with it.
     fn apply_policies_again(&mut self) {
-        if let Some(TaggedDocument { doc, warnings, rest, .. }) = self.tagged.take_if(|tagged| tagged.changed()) {
+        if let Some(tagged) = self.tagged.take_if(|tagged| tagged.changed()) {
+            let TaggedDocument { doc, warnings, rest, .. } = *tagged;
             (self.loaded.doc, self.loaded.warnings, self.rest) = (doc, warnings, Some(rest));
         }
     }
@@ -1964,6 +1973,7 @@ fn linked_pages(name: &str, bytes: &[u8], path: Option<&str>, opts: &LoadOptions
         restored: false,
         converted: false,
         preview_only: false,
+        eps_preview: false,
         editing_data: false,
         editor_copy: false,
         text_as: opts.text_as,

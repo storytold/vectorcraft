@@ -1259,6 +1259,56 @@ fn offset_rect_grows_bounds() {
     assert!(close(bounds(&s, r[0]), Rect::new(105.0, 105.0, 145.0, 135.0), 1e-2));
 }
 
+/// #14834: a shape with an inward corner keeps its inset with Bevel joins, with that corner cut
+/// flat, from the command and from the live effect.
+#[test]
+fn a_bevel_inset_cuts_an_inward_corner_flat() {
+    // A wide "M" whose notch ends at (50, 50).
+    let shape = json!({"d": "M10 90 L10 10 L50 50 L90 10 L90 90 Z"});
+    for d in [1.0, 11.0, 23.0] {
+        // The notch's sides move by `d` across themselves, which is `d * SQRT_2` down the page, and
+        // the bevel joins the points `d` away from the tip across each side.
+        let (down, half) = (d * std::f64::consts::SQRT_2, d * std::f64::consts::FRAC_1_SQRT_2);
+        let corners = [
+            (10.0 + d, 10.0 + d + down),
+            (50.0 - half, 50.0 + half),
+            (50.0 + half, 50.0 + half),
+            (90.0 - d, 10.0 + d + down),
+            (90.0 - d, 90.0 - d),
+            (10.0 + d, 90.0 - d),
+        ]
+        .map(Point::from);
+        let want = PathData::single(SubPath::polyline(&corners, true));
+        let check = |how: &str, got: &PathData| {
+            let (area, want_area) = (craft_pathops::area(got, FillRule::NonZero), craft_pathops::area(&want, FillRule::NonZero));
+            assert!((area - want_area).abs() < 1e-3, "{how}, inset by {d}: an area of {area}, not {want_area}");
+            let (b, want_b) = (got.bounds().unwrap(), want.bounds().unwrap());
+            assert!(close(b, want_b, 1e-3), "{how}, inset by {d}: {b:?}, not {want_b:?}");
+        };
+
+        let mut s = session();
+        s.execute("path.create", &shape).unwrap();
+        let r = ids(&s.execute("object.path.offsetPath", &json!({"offset": -d, "joins": "bevel"})).unwrap());
+        assert_eq!(r.len(), 1);
+        check("the command", &path_of(&s, r[0]).0);
+
+        let mut s = session();
+        s.execute("path.create", &shape).unwrap();
+        s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+        s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+        s.execute("effect.apply", &json!({"effect": "path.offsetPath", "params": {"offset": -d, "joins": "bevel"}, "item": null})).unwrap();
+        s.execute("effect.expandAppearance", &json!({})).unwrap();
+        let mut drawn = vec![];
+        s.doc().unwrap().doc.walk(|n| {
+            if let NodeKind::Path { path, .. } = &n.kind {
+                drawn.push(path.clone());
+            }
+        });
+        assert_eq!(drawn.len(), 1, "inset by {d}: the expanded effect is one path");
+        check("the live effect", &drawn[0]);
+    }
+}
+
 /// #3773: an open path whose last anchor sits on its first is offset as the closed shape, not as a
 /// ring around its outline.
 #[test]
