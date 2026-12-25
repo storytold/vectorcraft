@@ -3,7 +3,7 @@
 
 use craft_geom::{Point, Rect};
 use vectorcraft_color::{GradientKind, Paint};
-use vectorcraft_doc::{CharStyle, Document, Justify, Node, NodeKind, TextKind, TextObject};
+use vectorcraft_doc::{CharStyle, Document, GlyphForm, Justify, Node, NodeKind, TextKind, TextObject};
 use vectorcraft_svg::{import, import_with_report};
 use vectorcraft_text::{FontDb, layout, spacing_scale};
 
@@ -1500,6 +1500,53 @@ fn font_variation_settings_become_variable_font_settings() {
     for c in ['c', 'f'] {
         assert!(axes(c).is_empty(), "{c}: {:?}", axes(c));
     }
+}
+
+/// `font-feature-settings` becomes the characters' OpenType settings, inherited as CSS inherits it.
+/// Capital forms (`case`) are those of All Caps, which would turn other letters to capitals, so they
+/// are read where an element's characters are all capitals.
+#[test]
+fn font_feature_settings_become_opentype_settings() {
+    let d = open(
+        r#"<text y="20" style="font-feature-settings: 'case', &quot;dlig&quot; 2, 'salt' 2, 'zzzz' 1">A<tspan>b</tspan><tspan style="font-feature-settings: normal">C</tspan><tspan style="font-feature-settings: 'dlig' maybe">D</tspan><tspan style="font-feature-settings: unset">E</tspan><tspan style="font-feature-settings: 'liga' 0, 'calt' off, 'fwid', 'palt'">F</tspan></text>"#,
+    );
+    let t = only_text(&d);
+    let settings = |c: char| {
+        let st = &t.runs.iter().find(|r| r.text.contains(c)).unwrap().style;
+        (st.features.join(" "), st.all_caps, st.glyph_form, st.proportional_metrics)
+    };
+    let default = GlyphForm::Default;
+    for c in ['A', 'D', 'E'] {
+        assert_eq!(settings(c), ("dlig salt=2".to_string(), true, default, false), "{c}");
+    }
+    assert_eq!(settings('b'), ("dlig salt=2".to_string(), false, default, false));
+    assert_eq!(settings('C'), (String::new(), false, default, false));
+    assert_eq!(settings('F'), ("-calt -liga".to_string(), false, GlyphForm::FullWidth, true));
+}
+
+/// The `font` shorthand sets the font features and variation settings back to none, with a variable
+/// in it too, and settings after it are kept.
+#[test]
+fn the_font_shorthand_clears_inherited_font_settings() {
+    let d = open(
+        r#"<text y="20" style="--size: 12px; font-feature-settings: 'smcp', 'liga' 0; font-variation-settings: 'wght' 650">a<tspan style="font: 12px Inter">b</tspan><tspan style="font: var(--size) Inter">c</tspan><tspan style="font: 12px Inter; font-feature-settings: 'dlig'">d</tspan></text>"#,
+    );
+    let t = only_text(&d);
+    for (c, features, axes) in [('a', "-liga smcp", 1), ('b', "", 0), ('c', "", 0), ('d', "dlig", 0)] {
+        let st = &t.runs.iter().find(|r| r.text.contains(c)).unwrap().style;
+        assert_eq!((st.features.join(" ").as_str(), st.font_axes.len()), (features, axes), "{c}");
+    }
+}
+
+/// Flowed text takes one style, that of its first paragraph, so its capitals there aren't All Caps.
+#[test]
+fn flowed_text_with_capital_forms_keeps_its_letters() {
+    let d = open(
+        r#"<flowRoot style="font-feature-settings: 'case', 'dlig'"><flowRegion><rect width="200" height="100"/></flowRegion><flowPara>TITLE</flowPara><flowPara>body</flowPara></flowRoot>"#,
+    );
+    let t = only_text(&d);
+    assert_eq!(t.plain_text(), "TITLE\nbody");
+    assert!(t.runs.iter().map(|r| (r.style.all_caps, r.style.features.join(" "))).eq([(false, "dlig".to_string())]), "{:?}", t.runs);
 }
 
 #[test]

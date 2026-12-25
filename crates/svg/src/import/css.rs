@@ -85,14 +85,16 @@ pub(super) fn split_decls(s: &str) -> Vec<&str> {
 }
 
 /// The properties [`font_longhands`] gives.
-const FONT: [&str; 6] = ["font-style", "font-variant", "font-weight", "font-stretch", "font-size", "font-family"];
+const FONT: [&str; 8] =
+    ["font-style", "font-variant", "font-weight", "font-stretch", "font-size", "font-family", "font-feature-settings", "font-variation-settings"];
 
 /// What the value of each of [`FONT`] starts with when it is a whole `font` shorthand with a `var()`: a
 /// private use character.
 pub(super) const UNSPLIT_FONT: char = '\u{F8FF}';
 
-/// The longhands of a `font` shorthand: those it leaves out back to their initial values. None
-/// when it doesn't parse (it is then ignored, as in CSS).
+/// The longhands of a `font` shorthand: those it leaves out back to their initial values, among them
+/// the settings it can't give (<https://www.w3.org/TR/css-fonts-4/#font-prop>). None when it doesn't
+/// parse (it is then ignored, as in CSS).
 pub(super) fn font_longhands(v: &str) -> Vec<(&'static str, String)> {
     let Ok(f) = svgtypes::FontShorthand::from_str(v) else { return Vec::new() };
     let or = |o: Option<&str>| o.unwrap_or("normal").to_string();
@@ -103,6 +105,8 @@ pub(super) fn font_longhands(v: &str) -> Vec<(&'static str, String)> {
         ("font-stretch", or(f.font_stretch)),
         ("font-size", f.font_size.to_string()),
         ("font-family", f.font_family.to_string()),
+        ("font-feature-settings", or(None)),
+        ("font-variation-settings", or(None)),
     ]
 }
 

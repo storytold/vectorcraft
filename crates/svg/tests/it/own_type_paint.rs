@@ -276,7 +276,11 @@ fn type_a_reader_sets_differently_keeps_its_fill_on_outlines() {
         t.para.composer = composer;
     };
     type Change<'a> = &'a dyn Fn(&mut TextObject);
-    let cases: [(&str, bool, bool, Change); 26] = [
+    let capitals = |t: &mut TextObject, text: &str, tracking: f64| {
+        t.runs[0].text = text.into();
+        (t.runs[0].style.all_caps, t.runs[0].style.tracking) = (true, tracking);
+    };
+    let cases: [(&str, bool, bool, Change); 29] = [
         ("as it is", false, true, &|_| {}),
         ("fewer tspans", true, true, &|_| {}),
         ("fewer tspans, justified", true, false, &|t| t.para.justify = Justify::JustifyLeft),
@@ -291,14 +295,18 @@ fn type_a_reader_sets_differently_keeps_its_fill_on_outlines() {
         ("in a missing style", false, false, &|t| t.runs[0].style.font_style = "No Such Style".into()),
         ("with a character its font lacks", false, false, &|t| t.runs[0].text = "O\u{6f22}".into()),
         ("with a tab", false, true, &|t| t.runs[0].text = "a\tb".into()),
-        ("in All Caps", false, false, &|t| t.runs[0].style.all_caps = true),
+        ("in All Caps", false, true, &|t| capitals(t, "Own", 0.0)),
+        // All Caps shows "ß" as two characters, with the layout's tracking after them once.
+        ("in All Caps that take more characters", false, true, &|t| capitals(t, "Maß", 0.0)),
+        ("in letter-spaced All Caps that take more characters", false, false, &|t| capitals(t, "Maß", 20.0)),
         ("with a ligature", false, true, &|t| ligature(t, 0.0)),
-        ("with a letter-spaced ligature", false, false, &|t| ligature(t, 20.0)),
+        ("with a letter-spaced ligature", false, true, &|t| ligature(t, 20.0)),
         ("with contextual alternates", false, true, &|t| alternating(t, 0.0)),
-        ("with letter-spaced contextual alternates", false, false, &|t| alternating(t, 20.0)),
+        ("with letter-spaced contextual alternates", false, true, &|t| alternating(t, 20.0)),
         ("in two sizes", false, true, &|t| two_sizes(t, CharAlign::RomanBaseline)),
-        ("in two sizes aligned by the em box", false, false, &|t| two_sizes(t, CharAlign::EmBoxCenter)),
-        ("with an optical size", false, false, &|t| t.runs[0].style.font_family = OPTICAL_SIZE_FAMILY.into()),
+        ("in two sizes aligned by the em box", false, true, &|t| two_sizes(t, CharAlign::EmBoxCenter)),
+        ("in two sizes aligned by the em box, fewer tspans", true, true, &|t| two_sizes(t, CharAlign::EmBoxCenter)),
+        ("with an optical size", false, true, &|t| t.runs[0].style.font_family = OPTICAL_SIZE_FAMILY.into()),
         ("in a complex script", false, true, &|t| ka(t, Composer::EveryLine)),
         ("in an unshaped complex script", false, false, &|t| ka(t, Composer::StandardEveryLine)),
         // Readers hide the characters before an open path, as the layout does.

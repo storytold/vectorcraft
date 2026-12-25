@@ -459,7 +459,8 @@ fn faces_nothing_names_open_in_their_own_styles() {
 
 /// Faces that no name tells apart, and a style that isn't installed, are warned about: by the
 /// export, by the CSS, and by a profile that leaves embedded fonts out. An export that embeds its
-/// fonts warns only about those whose rules clash.
+/// fonts gives the second face a family of its own, so each has a rule that only its type is drawn
+/// with, and each reads back to its own style.
 #[test]
 fn a_face_nothing_names_is_warned_about() {
     const FAMILY: &str = "Clashtest Sans";
@@ -473,12 +474,35 @@ fn a_face_nothing_names_is_warned_about() {
     let warned = |o: ExportOptions| export_full(&d, &o, None).warnings;
     assert_eq!(no_name(&warned(ExportOptions::default())), 1);
     assert_eq!(no_name(&warned(ExportOptions { embed_fonts: true, profile: Profile::Tiny12, ..Default::default() })), 1);
-    let embedded = warned(ExportOptions { embed_fonts: true, ..Default::default() });
-    assert_eq!(no_name(&embedded), 0, "{embedded:?}");
-    assert!(embedded.iter().any(|w| w.contains(FAMILY) && w.contains("share characters")), "{embedded:?}");
+    let embedded = export_full(&d, &ExportOptions { embed_fonts: true, ..Default::default() }, None);
+    assert!(embedded.warnings.is_empty(), "{:?}", embedded.warnings);
+    assert_eq!(embedded_families(&embedded.svg), ["\"Clashtest Sans Block\"", "\"Clashtest Sans\""], "{}", embedded.svg);
+    let own = "font-family=\"&apos;Clashtest Sans Block&apos;, &apos;Clashtest Sans&apos;, sans-serif\"";
+    assert_eq!(embedded.svg.replace('\'', "&apos;").matches(own).count(), 1, "{}", embedded.svg);
+    assert_eq!(read_back(&embedded.svg), ["Block", "Inline"].map(|s| (FAMILY.to_string(), s.to_string())), "{}", embedded.svg);
 
     let missing = |style| css("No Such Font", style).2.iter().any(|w| w.contains("isn't installed"));
     assert!(missing("Skinny") && !missing("Light Italic"), "a weight and a slant are all of Light Italic");
+}
+
+/// The family name an embedded font is given beside another of its family isn't an installed family's,
+/// and import finds the face's own family after three other names.
+#[test]
+fn an_embedded_font_is_not_named_as_an_installed_family() {
+    const FAMILY: &str = "Twintest Sans";
+    for style in ["Inline", "Block"] {
+        FontDb::global().add_font(named_copy(false, (FAMILY, style, "Version 1.000", "TwintestSans")).unwrap());
+    }
+    FontDb::global().add_font(named_copy(false, ("Twintest Sans Block", "Regular", "Version 1.000", "TwintestOther")).unwrap());
+    let o = export_full(&doc(FAMILY, &["Inline", "Block"]).0, &ExportOptions { embed_fonts: true, ..Default::default() }, None);
+    assert_eq!(embedded_families(&o.svg), ["\"Twintest Sans Block 2\"", "\"Twintest Sans\""], "{}", o.svg);
+    assert_eq!(read_back(&o.svg), ["Block", "Inline"].map(|s| (FAMILY.to_string(), s.to_string())), "{}", o.svg);
+
+    let names = "'Fourtest Cut 2', 'Fourtest Cut', Fourtest-Cut, Fourtest";
+    let svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg"><text x="1" y="20" font-family="{names}, sans-serif" data-vc-face="'Fourtest Cut 2', 'Fourtest', 'Cut', 400 normal">A</text></svg>"#
+    );
+    assert_eq!(read_back(&svg), [("Fourtest".to_string(), "Cut".to_string())]);
 }
 
 /// A name of the face that another family has is left out: it would lead to that family. Its

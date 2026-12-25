@@ -22,6 +22,36 @@ fn names_full_of_hyphens_are_read_a_few_times() {
     assert!((1..=4 * list.len() as u64).contains(&read), "{read} characters read of a list of {}", list.len());
 }
 
+/// `font-feature-settings` values as CSS reads them: the last setting of a tag, and none of a value
+/// with an item that isn't one, or of one too long to read again for each element that inherits it.
+#[test]
+fn font_feature_settings_are_read_as_css_reads_them() {
+    let read = |v: &str| feature_settings(v).map(|s| s.into_iter().map(|(tag, value)| format!("{tag}={value}")).collect::<Vec<_>>().join(" "));
+    for (value, settings) in [
+        ("normal", Some("")),
+        (" Initial ", Some("")),
+        (r#""liga" 0, 'salt' 2"#, Some("liga=0 salt=2")),
+        ("'case'", Some("case=1")),
+        ("'case' ON, 'ss01' off", Some("case=1 ss01=0")),
+        ("'liga' 1, 'liga' 0", Some("liga=0")),
+        ("", None),
+        ("'liga' 0,", None),
+        ("liga 0", None),
+        ("'ligature' 0", None),
+        ("'liga", None),
+        ("'lig\u{e9}' 1", None),
+        ("'salt' -1", None),
+        ("'salt' 1.5", None),
+        ("'salt' 1 2", None),
+        ("'salt' 4294967296", None),
+    ] {
+        assert_eq!(read(value).as_deref(), settings, "{value}");
+    }
+    let long = |spaces: usize| format!("'case'{}", " ".repeat(spaces));
+    assert_eq!(read(&long(MAX_FEATURE_SETTINGS_LEN - 6)).as_deref(), Some("case=1"));
+    assert_eq!(read(&long(MAX_FEATURE_SETTINGS_LEN - 5)), None);
+}
+
 /// The face a font name gives is looked up once for each weight, however many elements ask for it,
 /// those a `<use>` shows in another font size, which makes a text of its own, included.
 #[test]

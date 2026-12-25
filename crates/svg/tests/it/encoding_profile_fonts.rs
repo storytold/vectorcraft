@@ -510,6 +510,26 @@ fn embedding_a_carried_font_keeps_its_type_live_where_the_font_can_be_embedded()
     }
 }
 
+/// Two fonts of one family and style that a document carries for different type are each embedded
+/// under a family name of their own.
+#[test]
+fn two_carried_fonts_of_one_name_are_told_apart() {
+    use vectorcraft_doc::{FILE_FONT_MIME, FileFont, FileFonts, ImageBlob};
+    let mut d = carried_doc(carried_blocks(None), &[("abab", style(CARRIED, "Regular"))], |_| {});
+    // Its embedding permissions make it another font: the same bytes are one font.
+    d.images.insert("second".into(), ImageBlob::new(FILE_FONT_MIME, carried_blocks(Some(0x0100))));
+    let mut n = text(Point::new(20.0, 120.0), &[("baba", style(CARRIED, "Regular"))]);
+    let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+    let fonts = vec![FileFont { family: CARRIED.into(), style: "Regular".into(), key: "second".into() }];
+    t.file_fonts = Some(Box::new(FileFonts::new(fonts, "baba")));
+    add(&mut d, n);
+    assert!(vectorcraft_text::FontDb::global().bind_document_file_fonts(&mut d).is_empty());
+    let o = export_full(&d, &ExportOptions { embed_fonts: true, ..Default::default() }, None);
+    let mut families: Vec<String> = embedded(&o.svg).into_iter().map(|f| f.0).collect();
+    families.sort();
+    assert_eq!(families, [format!("\"{CARRIED} Regular\""), format!("\"{CARRIED}\"")], "{}", o.svg);
+}
+
 /// A font that can only be embedded whole and is refused is left out of the SVG: type in a carried
 /// font, and bidirectional type in any font, is outlined for it. Left-to-right type in an installed
 /// font stays live, and so does all of it with the font allowed.

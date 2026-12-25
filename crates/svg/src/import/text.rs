@@ -44,8 +44,8 @@ use craft_geom::{Affine, BezPath, PathData, Point, Rect};
 use craft_svg::tree::usvg::roxmltree;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::setup::LANGUAGES;
-use vectorcraft_doc::{CharStyle, Dash, Justify, LineCap, LineJoin, ParaDirection, ParaStyle, StrokeLayer, TextKind, TextObject, TextRun};
-use vectorcraft_text::{FontDb, PositionedGlyph, TextLayout, css_style_name, spacing_scale};
+use vectorcraft_doc::{CharStyle, Dash, GlyphForm, Justify, LineCap, LineJoin, ParaDirection, ParaStyle, StrokeLayer, TextKind, TextObject, TextRun};
+use vectorcraft_text::{FontDb, FontMatch, OtFeatures, PositionedGlyph, TextLayout, css_style_name, ligatures_suppressed_by, spacing_scale};
 
 use super::css::{Styles, XNode};
 use super::{DEFAULT_FONT_SIZE, PT_PER_IN, href, vector_effect};
@@ -180,7 +180,7 @@ fn postscript_style<'a>(postscript: &'a str, family: &str) -> Option<&'a str> {
 fn listed_family(v: &str, face: Option<ExportedFace>) -> Option<(String, Option<String>)> {
     let mut families = Vec::new();
     let mut rest = v;
-    for _ in 0..3 {
+    for _ in 0..4 {
         if let Some((name, tail)) = quoted_family(rest.trim_start()) {
             let tail = tail.trim_start();
             if tail.is_empty() || tail.starts_with(',') {
@@ -260,6 +260,95 @@ fn variation_settings(v: &str) -> Option<std::collections::BTreeMap<String, f64>
         out.insert(tag.to_string(), value);
     }
     Some(out)
+}
+
+/// Leave out the optical size setting of `st` that its face, an installed one, has without it: export
+/// writes the size of a named instance (`10pt Bold`), which readers would otherwise take from the font size.
+fn drop_own_optical_size(st: &mut CharStyle) {
+    let Some(size) = st.font_axes.get("opsz").copied() else { return };
+    let face = FontDb::global().resolve(&st.font_family, &st.font_style).filter(|(_, found)| *found != FontMatch::Missing);
+    // Export writes three decimals.
+    if face.and_then(|(face, _)| face.axis_value(*b"opsz")).is_some_and(|own| (f64::from(own) - size).abs() < 1e-3) {
+        st.font_axes.remove("opsz");
+    }
+}
+
+/// Longest `font-feature-settings` value read, in bytes: every element that inherits it reads it again.
+const MAX_FEATURE_SETTINGS_LEN: usize = 4096;
+
+/// The features of a `font-feature-settings` value (`"liga" 0, "salt" 2`), by tag, 0 for one that is
+/// off: none for `normal` and `initial`, and the last setting of a tag given twice. `None` for one
+/// longer than [`MAX_FEATURE_SETTINGS_LEN`] and when an item isn't a quoted tag of four printable
+/// ASCII characters with nothing, `on`, `off` or a whole number from 0 after it, as CSS then ignores
+/// the declaration (<https://www.w3.org/TR/css-fonts-4/#font-feature-settings-prop>).
+fn feature_settings(v: &str) -> Option<std::collections::BTreeMap<String, u32>> {
+    let mut out = std::collections::BTreeMap::new();
+    if v.len() > MAX_FEATURE_SETTINGS_LEN {
+        return None;
+    }
+    if ["normal", "initial"].iter().any(|k| v.trim().eq_ignore_ascii_case(k)) {
+        return Some(out);
+    }
+    for item in v.split(',') {
+        let item = item.trim();
+        let quote = item.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+        let (tag, value) = item.get(1..)?.split_once(quote)?;
+        let value = match value.trim() {
+            "" => 1,
+            on if on.eq_ignore_ascii_case("on") => 1,
+            off if off.eq_ignore_ascii_case("off") => 0,
+            n => n.parse::<u32>().ok()?,
+        };
+        if tag.len() != 4 || !tag.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+            return None;
+        }
+        out.insert(tag.to_string(), value);
+    }
+    Some(out)
+}
+
+/// Whether element `n` has characters of its own, spaces aside, and All Caps would show all of them
+/// as they are.
+fn all_capitals(n: XNode) -> bool {
+    let mut any = false;
+    for c in n.children().filter(XNode::is_text).filter_map(|t| t.text()).flat_map(str::chars) {
+        if !c.to_uppercase().eq([c]) {
+            return false;
+        }
+        any |= !c.is_whitespace();
+    }
+    any
+}
+
+/// Give `st`, whose tracking is known, the settings of a file's font features (`settings`) that type
+/// has: its OpenType features, Proportional Metrics, an East Asian glyph form and, for the capital
+/// forms (`case`) of characters that are all capitals (`capitals`), All Caps. A ligature or
+/// alternates setting that type has without asking is left out, and so is a feature type has no
+/// setting for.
+fn set_features(st: &mut CharStyle, settings: &std::collections::BTreeMap<String, u32>, capitals: impl Fn() -> bool) {
+    for (tag, value) in settings {
+        let on = *value != 0;
+        match tag.as_str() {
+            "liga" if on == ligatures_suppressed_by(st.tracking) => st.features.push(String::from(if on { "liga" } else { "-liga" })),
+            "liga" => {}
+            "calt" if !on => st.features.push("-calt".into()),
+            "calt" => {}
+            "case" => st.all_caps = on && capitals(),
+            "palt" => st.proportional_metrics = on,
+            _ if !on => {}
+            _ => {
+                let form = GlyphForm::ALL.into_iter().find(|f| f.feature().is_some_and(|t| t.as_slice() == tag.as_bytes()));
+                // A feature without alternates is on with any value from 1.
+                let numbered = *value > 1 && OtFeatures::known_tag(&format!("{tag}=1"));
+                let listed = if numbered { format!("{tag}={value}") } else { tag.clone() };
+                if let Some(form) = form {
+                    st.glyph_form = form;
+                } else if OtFeatures::known_tag(&listed) {
+                    st.features.push(listed);
+                }
+            }
+        }
+    }
 }
 
 fn solid(c: svgtypes::Color) -> Paint {
@@ -1276,6 +1365,7 @@ impl Ctx {
         if !style_known && let Some((family, style)) = self.named_face(&st, weight, italic) {
             (st.font_family, st.font_style) = (family, style);
         }
+        drop_own_optical_size(&mut st);
         let (fill, mut fill_url) = self.paint(n, "fill");
         st.fill = fill;
         let (stroke, mut stroke_url) = self.paint(n, "stroke");
@@ -1308,6 +1398,10 @@ impl Ctx {
             && size > 0.0
         {
             st.kerning = Some(v / size * 1000.0);
+        }
+        let own = |a: XNode| css.own(a, "font-feature-settings").filter(|v| !inherits(v)).and_then(|v| feature_settings(&v));
+        if let Some(settings) = self.lineage(n).find_map(own) {
+            set_features(&mut st, &settings, || all_capitals(n));
         }
         if let Some(d) = self.prop(n, "text-decoration") {
             st.underline = d.contains("underline");
@@ -1743,8 +1837,9 @@ impl Ctx {
         };
         let origin = Affine::translate((size(r, "x", vw).unwrap_or(0.0), size(r, "y", vh).unwrap_or(0.0)));
         let paras: Vec<XNode> = t.descendants().filter(|n| n.is_element() && n.tag_name().name() == "flowPara").collect();
-        // Every run takes the first paragraph's style, with the language of its own characters.
-        let style = self.elem(paras.first().copied().unwrap_or(t)).style.clone();
+        // Every run takes the first paragraph's style, with the language of its own characters. That
+        // paragraph's characters can be all capitals where the others' aren't.
+        let style = CharStyle { all_caps: false, ..self.elem(paras.first().copied().unwrap_or(t)).style.clone() };
         let mut runs = vec![TextRun::new("", style)];
         let mut blank = true;
         for (i, p) in paras.iter().enumerate() {
