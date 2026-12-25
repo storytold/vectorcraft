@@ -59,6 +59,7 @@ pub mod stroke;
 mod stylize;
 pub mod svg_filter;
 pub mod trap;
+mod type_overlap;
 mod type_reach;
 mod util;
 mod warp;
@@ -93,9 +94,9 @@ pub use distort::{
 pub use drawn::{BrushArt, MAX_LOOKED_AT, art_draws};
 pub use group::{
     OutlineHook, PATHFINDER_EFFECT_PRECISION, PATHFINDER_EFFECTS, PATHFINDER_OPTION_KEYS, PATHFINDER_OPTIONS_DOC, PathfinderEffectOptions,
-    compound_shape_area, compound_shape_art, cuts_members, draws_effects, evaluate_container, evaluate_container_rows, has_container_appearance,
-    has_pathfinder, is_pathfinder, member_leaves, member_shapes, paints, paints_when_shown, pathfinder_children, pinned_container_appearance,
-    shape_art, takes_part, takes_pathfinder_options, within_budget as pathfinder_within_budget,
+    SharedSymbolArt, compound_shape_area, compound_shape_art, cuts_members, draws_effects, evaluate_container, evaluate_container_rows,
+    has_container_appearance, has_pathfinder, is_pathfinder, member_leaves, member_shapes, paints, paints_when_shown, pathfinder_children,
+    pinned_container_appearance, shape_art, takes_part, takes_pathfinder_options, within_budget as pathfinder_within_budget,
 };
 pub use lighting::opaque_paint;
 pub use lighting_presets::{LIGHTING_PRESETS, LightingPreset, lighting_preset_params, matching_lighting_preset};
@@ -151,6 +152,7 @@ pub use solids::{
 pub use stylize::{ScribbleSetting, scribble_setting_id, scribble_settings};
 pub use svg_filter::SVG_FILTER;
 pub use trap::TRAP;
+pub use type_overlap::glyphs_overlap;
 pub use type_reach::{
     ProjectedBounds, clipping_type, glyphs_box, has_bars, past_box, placed_type_reach, type_reach_past, type_reach_within, without_bars,
 };
