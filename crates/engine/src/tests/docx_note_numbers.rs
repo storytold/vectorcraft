@@ -106,7 +106,12 @@ fn notes_have_the_number_format_of_the_document() {
         let choice = r#"</mc:Choice><mc:Choice Requires="w15"><w:numFmt w:val="upperRoman"/></mc:Choice>"#;
         let two = four.replace("upperLetter", "lowerLetter").replace("</mc:Choice>", choice);
         let warning = format!("the Word document's {notes} in a number format VectorCraft doesn't have were numbered a, b, c");
-        assert_eq!(place(&two), (text(["d", "e"]), vec![moved(notes, "d"), warning]), "{kind} with two choices");
+        let expected = (text(["d", "e"]), vec![moved(notes, "d"), warning]);
+        assert_eq!(place(&two), expected, "{kind} with two choices");
+        // The fallback of another property isn't one for the format.
+        let position =
+            r#"<mc:AlternateContent><mc:Choice Requires="w14"/><mc:Fallback><w:pos w:val="pageBottom"/></mc:Fallback></mc:AlternateContent>"#;
+        assert_eq!(place(&[position, &two].concat()), expected, "{kind} after another block");
     }
 }
 

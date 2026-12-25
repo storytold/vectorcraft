@@ -82,10 +82,14 @@ impl Properties {
         ["footnotePr", "endnotePr"].map(|name| {
             let Some(n) = n.and_then(|n| child(n, name)) else { return Self::default() };
             let value = |name: &str| child(n, name).and_then(|c| attr(c, "val")).map(str::trim);
-            // A custom format is in a compatibility block, before the one for programs without it.
-            let fallback = || n.descendants().find(|c| c.name == "mc:Fallback").and_then(|c| formats(c).find_map(style));
+            // A custom format is in a compatibility block, with the one for programs without it.
+            let format = |c: &El| {
+                let own = style(formats(c).next()?);
+                let fallback = || c.elements().find(|f| f.name == "mc:Fallback").and_then(|f| formats(f).find_map(style));
+                Some(Given { style: own.or_else(fallback), replaced: own.is_none() })
+            };
             Self {
-                format: formats(n).next().map(style).map(|own| Given { style: own.or_else(fallback), replaced: own.is_none() }),
+                format: n.elements().find_map(format),
                 start: value("numStart").and_then(|v| v.parse().ok()),
                 restart: match value("numRestart") {
                     Some("continuous") => Some(Restart::Never),
@@ -171,9 +175,9 @@ const FORMATS: [&str; 63] = [
     "custom",
 ];
 
-/// The `w:numFmt` elements in `n` whose format is one of [`FORMATS`].
+/// The `w:numFmt` elements whose format is one of [`FORMATS`]: `n` itself and those in it.
 fn formats(n: &El) -> impl Iterator<Item = &El> {
-    n.descendants().filter(|c| local(c) == Some("numFmt") && attr(c, "val").is_some_and(|v| FORMATS.contains(&v)))
+    std::iter::once(n).chain(n.descendants()).filter(|c| local(c) == Some("numFmt") && attr(c, "val").is_some_and(|v| FORMATS.contains(&v)))
 }
 
 /// The style that writes the format of the `w:numFmt` element `n`; None for one VectorCraft doesn't
