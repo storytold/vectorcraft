@@ -12882,13 +12882,16 @@ directly and names it by its `id`; an `xml` that isn't one such filter is an err
 or group's own Transform effect with copies is drawn on each copy, its user space moved, turned, reflected and scaled
 with the copy; one listed after it is drawn once around all the copies. A copy's filter `scale` stops at 0.001 and
 1000, so a filter with `scale` 600 on a 200% copy runs at 1000. One filter runs around all the copies instead when the
-object has a linked opacity mask, a 3D effect, Crop Marks, Vector Halftone, a perspective, or a painted fill or stroke
-with geometry effects of its own; when a path, group or layer has a live-effect plug-in that paints; when an effect
-that copies do not carry, such as a color adjustment, is also listed before the Transform effect; and on a compound
-shape, a Shaper Group, a group or layer with a Pathfinder effect, and any object other than a path, compound path, type,
-image, symbol instance, group or layer, such as a blend. On a path or compound path with Rasterize before its only
-Transform effect, Random off, each copy places the image Rasterize made, which includes a filter listed before
-Rasterize. A Transform effect without copies leaves the
+object has a linked opacity mask, a 3D effect, Crop Marks, Vector Halftone, or a painted fill or stroke with
+geometry effects of its own; when a path, group or layer has a live-effect plug-in that paints; when an effect that copies
+do not carry, such as a color adjustment, is also listed before the Transform effect; and on a compound shape,
+a Shaper Group, a group or layer with a Pathfinder effect, and any object other than a path, compound path, type, image,
+symbol instance, group or layer, such as a blend. The copies of type and of a symbol instance in perspective are
+made flat, each with its own filter, and then projected. On a path or compound path with its own Rasterize effect, each
+copy places the image Rasterize made, which includes a filter listed before Rasterize, when every visible effect from
+the first visible Transform effect after Rasterize on is a Transform effect, with Random on or off. With another
+visible effect there, such as a Drop Shadow, Rasterize makes one image of all the copies; the description of Effect ›
+Rasterize below gives the other limits. A Transform effect without copies leaves the
 `scale`, `origin` and `axes` of a filter as they are, on the object and on its copies. `ui.svgFilterDialog {}` opens Apply
 SVG Filter (New, Edit, Delete, Import…), and from the Appearance panel it edits which filter an applied effect runs;
 `ui.importSvgFilter {}` picks an SVG file and imports its filters.

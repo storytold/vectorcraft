@@ -1479,9 +1479,11 @@ pub(crate) fn draws(p: &Value) -> bool {
 /// space, the square root of its area scale, stops at 0.001 and 1000 (at 0.001 when `a` flattens the
 /// space), or at the size it had when `scale` and `axes` together held one past that limit: `scale`
 /// then holds as much of it as it can, and `axes` the rest. When the effect would refuse the new
-/// `axes` ([`valid_axes`]), they hold the size they had, and when it refuses those too, they keep
-/// their values and `a` scales `scale` alone. An `a` that takes the space to one that isn't finite,
-/// or an `e` with `axes` the effect refuses, leaves `e` as it is.
+/// `axes` ([`valid_axes`]), they hold the size they had; when it refuses those too, `scale` is the
+/// least one that brings every number of the `axes` within [`MAX_AXIS`], also for a size below 0.001,
+/// which then stays as `a` makes it; and when it refuses even those, they keep their values and `a`
+/// scales `scale` alone. An `a` that takes the space to one that isn't finite, or an `e` with `axes`
+/// the effect refuses, leaves `e` as it is.
 pub(crate) fn map_user_space(e: &mut vectorcraft_doc::Effect, a: Affine) {
     let Some(axes) = axes_param(&e.params) else { return };
     let own = scale_param(&e.params);
@@ -1498,7 +1500,14 @@ pub(crate) fn map_user_space(e: &mut vectorcraft_doc::Effect, a: Affine) {
     let space = mapped * Affine::scale(kept / size);
     let whole = kept.clamp(1e-3, 1e3);
     let alone = (own * a.determinant().abs().sqrt()).clamp(1e-3, 1e3);
-    let stored = [whole, alone].into_iter().find_map(|scale| Some((scale, stored_axes(space, scale)?)));
+    // A space squeezed below the least size is stored as it is here: brought up to that size, its
+    // long side would be longer than `a` makes it.
+    let exact = if size < kept { mapped } else { space };
+    let [x0, x1, y0, y1, _, _] = exact.as_coeffs();
+    let widest = [x0, x1, y0, y1].iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+    // A hair more than the quotient, so that rounding leaves no number past the limit.
+    let fitting = (widest / MAX_AXIS * (1.0 + 1e-12)).clamp(whole, 1e3);
+    let stored = [(space, whole), (space, alone), (exact, fitting)].into_iter().find_map(|(space, scale)| Some((scale, stored_axes(space, scale)?)));
     p.insert("scale".into(), serde_json::json!(stored.map_or(alone, |(scale, _)| scale)));
     match stored {
         Some((_, Some(axes))) => _ = p.insert("axes".into(), serde_json::json!(axes)),

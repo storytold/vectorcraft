@@ -1207,13 +1207,28 @@ fn mapping_the_user_space_takes_the_filter_with_it() {
         let e = mapped(&effect(json!({"xml": RED_FLOOD, "scale": scale, "axes": [size, 0.0, 0.0, size]})), Affine::scale(by));
         assert!(close(to_doc(&e) * Affine::scale(1.0 / scale), Affine::IDENTITY), "{scale}: {:?}", e.params);
     }
-    // Axes the effect refuses once `scale` holds the whole size keep their size, or their values.
+    // Axes the effect refuses once `scale` holds the whole size keep their size.
     let thin = effect(json!({"xml": RED_FLOOD, "axes": [1000.0, 0.0, 0.0, 0.00001]}));
     let e = mapped(&thin, Affine::scale_non_uniform(-1.0, 1.0));
     assert_eq!((&e.params["scale"], &e.params["axes"]), (&json!(1.0), &json!([-1000.0, 0.0, 0.0, 0.00001])));
+    // When it refuses those too, `scale` grows until every number fits: axes at the limit still turn.
     let double = effect(json!({"xml": RED_FLOOD, "axes": [2.0, 0.0, 0.0, 2.0]}));
-    let e = mapped(&double, Affine::scale_non_uniform(100.0, 0.00001));
-    assert!((e.params["scale"].as_f64().unwrap() - 0.001_f64.sqrt()).abs() < 1e-9, "{:?}", e.params);
+    let edge = effect(json!({"xml": RED_FLOOD, "axes": [1000.0, 1000.0, 1000.0, 999.9995]}));
+    let turn = Affine::rotate(-std::f64::consts::FRAC_PI_4);
+    // The last one squeezes the space below the least size, and its long side keeps its length.
+    let cases = [
+        (&double, Affine::scale_non_uniform(100.0, 0.00001), 0.2),
+        (&edge, turn, std::f64::consts::SQRT_2),
+        (&upright, Affine::scale_non_uniform(1.0, 1.0e-7), 0.001),
+    ];
+    for (from, a, scale) in cases {
+        let e = mapped(from, a);
+        assert!((e.params["scale"].as_f64().unwrap() - scale).abs() < 1e-6, "{:?}", e.params);
+        assert!(close(to_doc(&e), a * to_doc(from)), "{a:?}: {:?}", e.params);
+    }
+    // Axes too narrow for any `scale` keep their values.
+    let e = mapped(&double, Affine::scale_non_uniform(1000.0, 0.0000001));
+    assert!((e.params["scale"].as_f64().unwrap() - 0.01).abs() < 1e-9, "{:?}", e.params);
     assert_eq!(e.params["axes"], double.params["axes"]);
     assert_eq!(mapped(&start, Affine::translate((f64::INFINITY, 0.0))), start);
     let refused = effect(json!({"xml": RED_FLOOD, "axes": [1.0, 0.0, 0.0, 0.0]}));

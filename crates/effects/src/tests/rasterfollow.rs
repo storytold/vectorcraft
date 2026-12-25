@@ -2548,15 +2548,18 @@ fn a_later_copying_transform_maps_the_svg_filters_of_earlier_copies() {
 }
 
 /// Copies of an image, a symbol instance and type each carry the SVG filter listed before the
-/// Transform effect that makes them. Built without fonts, type lays out no glyphs and only the
-/// image and the instance are checked.
+/// Transform effect that makes them, also of an instance and type in perspective. Built without
+/// fonts, type lays out no glyphs and only the image and the instances are checked.
 #[test]
 fn each_copy_of_type_an_image_or_a_symbol_instance_carries_the_svg_filter_listed_before_it() {
     let effects = || vec![placed_filter(), transform(json!({"moveH": 100, "copies": 1}))];
     let (inst, symbol) = instance(331, effects());
-    let mut objects = vec![("image", image(332, effects()), None), ("instance", inst, Some(symbol))];
+    let projected = in_perspective(inst.clone());
+    let mut objects =
+        vec![("image", image(332, effects()), None), ("instance in perspective", projected, Some(symbol.clone())), ("instance", inst, Some(symbol))];
     if fonts() {
         objects.push(("type", type_node(333, effects()), None));
+        objects.push(("type in perspective", in_perspective(type_node(334, effects())), None));
     } else {
         eprintln!("type skipped: built without fonts (enable vectorcraft-text's bundled-fonts to run it)");
     }
