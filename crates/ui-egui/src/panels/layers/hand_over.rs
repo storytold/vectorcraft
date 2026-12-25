@@ -20,8 +20,9 @@
 //! Delete deletes.
 //!
 //! This lasts until a press outside the panel, until a control takes key focus (Tab into the rows and a name field
-//! included, and the rows have the keys once a name is entered), or until the document changes or the panel is put away. A menu, a dialog, text being typed on the canvas and an open value
-//! box have the keys while they last.
+//! included, and the rows have the keys once a name is entered), or until the document changes or the panel is put away
+//! or moves to another window. A menu, a dialog, text being typed on the canvas and an open value box have the keys
+//! while they last.
 
 use craft::behavior::{EditEvent, SelectionChange};
 use craft::keymap::{Chord, Key};
@@ -44,7 +45,7 @@ pub(super) struct Handed {
     /// The layer the panel is drawn on there.
     layer: LayerId,
     /// The panel's rect in that window.
-    pub(super) rect: Rect,
+    rect: Rect,
     /// The row clicked, which Enter and F2 act on.
     pub(super) row: RowId,
     /// Delete deletes the chosen rows. Off, the click selected art, and Delete is the canvas's.
@@ -125,6 +126,16 @@ pub(super) fn hand(app: &mut VectorcraftApp, ctx: &Context, layer: LayerId, rect
         deletes_rows: !click.selects_art,
         pass: ctx.cumulative_pass_nr(),
     });
+}
+
+/// The panel shows at `rect` in the window of `ctx`. In a window other than the one clicked in, the keys that click gave
+/// are let go: the window the panel left may show other panels.
+pub(super) fn shown(app: &mut VectorcraftApp, ctx: &Context, rect: Rect) {
+    let handed = &mut app.ui.layers_ui.handed;
+    handed.take_if(|handed| handed.viewport != ctx.viewport_id());
+    if let Some(handed) = handed {
+        handed.rect = rect;
+    }
 }
 
 /// Whether a press of this pass in the window of `ctx` is outside the panel: beside it, on something drawn over it, or

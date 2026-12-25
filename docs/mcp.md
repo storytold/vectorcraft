@@ -12077,18 +12077,20 @@ and `layerRows`, the rows highlighted in the panel.
   `layer.selectHighlighted {add?}` (the panel menu's Select Art of Highlighted Rows) selects the art of the highlighted rows by the
   same rules. Neither is an undo step, and the highlighted rows stay. Alt-click on a layer's or sublayer's name runs
   `layer.selectAll {id}` and then `layer.setCurrent {id}`.
-- **Keys after a click**: a click that selects art (a selection square, a target circle, or a layer's or sublayer's
-  name with Alt) leaves the arrow keys with the canvas, where they nudge the art. A click elsewhere on a row gives
+- **Keys after a click**: a click that selects art (a selection square or a target circle, Shift-click ranges
+  included, or a layer's or sublayer's name with Alt) leaves the arrow keys with the canvas, where they nudge the art.
+  A click elsewhere on a row gives
   the arrow keys to the rows, or with the preference `arrowKeysNudgeAfterLayersClick` on leaves them with the canvas
-  too. The last of these clicks decides what Delete and Backspace delete, until a press outside the panel or until a
-  control takes the keys (the panel's search field, or the rows by Tab): after one
-  that selects art, the selected art (`edit.clear`); after any other, the highlighted rows, with the same question
-  whether the preference is on or off. A click on the square or circle of a row with no art to select (a locked or
+  too. The last of these clicks decides what Delete and Backspace delete, until a press outside the panel, until a
+  control takes the keys (the panel's search field, or the rows by Tab) or until the panel moves to another window:
+  after one that selects art, the selected art (`edit.clear`); after any other, the highlighted rows that the panel
+  lists, with the same question whether the preference is on or off. A highlighted row that the search, the filter or
+  a closed row keeps out of the list stays. A click on the square or circle of a row with no art to select (a locked or
   hidden row, an empty layer), or a Shift-click whose range holds only such rows, leaves the arrow keys, Delete and
   Backspace as the last of these clicks, or a Tab into the rows since, set them. Enter opens the options of the row
   clicked, F2 its name field, and `ui.rename` without an `id` names the highlighted row, as while the rows have the
   keys. Tab into the rows gives them the arrow keys, Delete and Backspace whatever the preference and the click before:
-  the last two then delete the row with the focus ring, or every highlighted row when it is one of them.
+  the last two then delete the row with the focus ring, or every highlighted row in the list when it is one of them.
 - **Eye and lock**: `layer.setProps {ids?, visible?, locked?, name?}` for any rows, plus Layer Options for layers:
   `template` (also locks the layer and dims its images to 50% unless given), `printable`, `preview` (off: the layer
   draws and is clicked in outline, Ctrl/Cmd-click its eye), `dimImages` (0–100, true for 50, or false) and `color` (an index 0–26,

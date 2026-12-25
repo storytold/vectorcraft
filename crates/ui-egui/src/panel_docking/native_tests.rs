@@ -1777,6 +1777,31 @@ fn a_native_layers_windows_keys_act_on_what_was_clicked_last() {
     assert_eq!(h.app.ui.layers_ui.handed(), None, "Delete is the canvas's again");
 }
 
+/// The window a Layers panel leaves keeps no keys of the last click in it: with the preference on, a panel docked by a
+/// command after a click on a name lets go of Delete.
+#[test]
+fn a_layers_panel_moved_to_another_window_lets_go_of_the_last_clicks_keys() {
+    let mut h = Harness::new();
+    h.ctx.enable_accesskit();
+    let id = h.app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap()["id"].clone();
+    h.app.run("layer.setProps", json!({"ids": [id], "name": "A"})).unwrap();
+    let layer = h.app.session.active().unwrap().doc.layers[0].id;
+    h.app.session.active_mut().unwrap().layers_open.set(layer, true);
+    h.app.run("prefs.set", json!({"key": "arrowKeysNudgeAfterLayersClick", "value": true})).unwrap();
+    let viewport = h.float("layers");
+    h.frames(2);
+    let at = h.control(viewport, Role::TreeItem, "A").center();
+    frame_in(&mut h, viewport, vec![Event::PointerMoved(at), button(at, true)]);
+    frame_in(&mut h, viewport, vec![button(at, false)]);
+    h.frames(2);
+    assert_eq!(h.app.ui.layers_ui.handed(), Some(true), "Delete is the rows'");
+    h.app.run("window.panel.dock", json!({"panel": "layers"})).unwrap();
+    h.app.run("window.panel", json!({"panel": "layers"})).unwrap();
+    h.frames(3);
+    assert!(panel_body_shown(&h.app, "layers"), "the dock shows the panel");
+    assert_eq!(h.app.ui.layers_ui.handed(), None, "the docked panel has none of the old window's keys");
+}
+
 /// While a dialog shows, the palette windows are hidden and leave the canvas uncovered.
 #[test]
 fn a_hidden_palette_window_does_not_cover_the_canvas() {

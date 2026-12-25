@@ -342,9 +342,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     app.ui.layers_ui.focused = output.focused;
     let rect = output.response.rect;
-    if let Some(handed) = &mut app.ui.layers_ui.handed {
-        handed.rect = rect;
-    }
+    hand_over::shown(app, ctx, rect);
     // A click on a circle or a square counts once its command has run: one refused (a locked row) selects nothing.
     let (row_click, cell_click) = if target.is_some() || art.is_some() { (None, click) } else { (click, None) };
     if let Some(click) = row_click {
