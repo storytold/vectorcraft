@@ -118,13 +118,17 @@ pub(crate) fn with_marks(piece: Node, marks: Option<Node>) -> Node {
     }
 }
 
-/// The copy and its marks when `n` is a group that [`with_marks`] made. The three share an id, which
-/// objects of a document never do. Copies that live objects make have the id 0 and are not told apart.
+/// The copy and its marks when `n` is a group that [`with_marks`] made. The three and the lines of the
+/// marks share an id, which objects of a document never do. The two copies of a path that an effect
+/// makes share one too, so the marks have to be a group. Copies that live objects make have the id 0
+/// and are not told apart.
 fn marked_copy(n: &Node) -> Option<(&Arc<Node>, &Arc<Node>)> {
     let NodeKind::Group { children, clip: false } = &n.kind else { return None };
     let [piece, marks] = children.as_slice() else { return None };
     let shared = n.id != NodeId(0) && piece.id == n.id && marks.id == n.id;
-    (shared && marks.name.as_deref() == Some(TrimMarks::GROUP_NAME)).then_some((piece, marks))
+    let NodeKind::Group { children: lines, clip: false } = &marks.kind else { return None };
+    let named = marks.name.as_deref() == Some(TrimMarks::GROUP_NAME);
+    (shared && named && lines.iter().all(|l| l.id == n.id)).then_some((piece, marks))
 }
 
 /// Is `n`, in evaluated art, a copy with the crop marks it carries: a group of the copy, and of its

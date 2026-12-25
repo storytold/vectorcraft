@@ -478,6 +478,20 @@ fn clipping_type_keeps_its_effect_where_other_type_stays_type() {
     assert!(fills(&outlined) > 0, "{outlined:?}");
 }
 
+/// The crop marks that the copies of clipping type carry clip nothing.
+#[test]
+fn the_crop_marks_on_copies_of_clipping_type_clip_nothing() {
+    let copies = |marks: bool| {
+        let effects = marks.then(|| fx(crate::CROP_MARKS, json!({}))).into_iter().chain([fx("distort.transform", json!({"moveH": 80, "copies": 1}))]);
+        crate::clip::with_clip_effects_applied(&text(3, effects.collect())).unwrap()
+    };
+    let (plain, marked) = (copies(false), copies(true));
+    let mut names = vec![];
+    marked.walk(&mut |n| names.extend(n.name.clone()));
+    assert!(!names.iter().any(|n| n == vectorcraft_doc::marks::TrimMarks::GROUP_NAME), "{names:?}");
+    assert_eq!(marked.geometric_bounds(), plain.geometric_bounds());
+}
+
 #[test]
 fn a_painted_clipping_paths_gradient_follows_its_effect() {
     // A clipping path filled with a gradient placed across it, moved 60 pt right by its Transform

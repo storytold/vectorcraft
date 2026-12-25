@@ -419,7 +419,8 @@ fn outline_stroke_keeps_the_crop_marks_on_copies_as_lines() {
     let mut s = session();
     run(&mut s, "shape.rectangle", json!({"x": 40, "y": 40, "width": 20, "height": 20}));
     run(&mut s, "paint.setFill", json!({"none": true}));
-    run(&mut s, "paint.setStroke", json!({"color": "#ff0000", "width": 2}));
+    run(&mut s, "paint.setStroke", json!({"color": "#ff0000"}));
+    run(&mut s, "stroke.set", json!({"weight": 2}));
     for (effect, params) in [("cropMarks", json!({})), ("distort.transform", json!({"moveV": 80, "copies": 1}))] {
         run(&mut s, "effect.apply", json!({"effect": effect, "params": params, "item": null}));
     }

@@ -2883,6 +2883,20 @@ fn a_later_copying_transform_carries_the_crop_marks_of_earlier_copies() {
     }
 }
 
+/// The two copies that an effect makes of a path or group of the user's named "Trim Marks" are both
+/// its art: neither is taken for the crop marks of the other.
+#[test]
+fn copies_of_an_object_named_trim_marks_are_not_crop_marks() {
+    let name = vectorcraft_doc::marks::TrimMarks::GROUP_NAME;
+    let line = |id: u64| Node::path(NodeId(id), shapes::line(Point::ZERO, Point::new(10.0, 0.0)), Appearance::default());
+    let copies = |mut object: Node| {
+        object.name = Some(name.into());
+        Node::group(object.id, vec![Arc::new(object.clone()), Arc::new(object)])
+    };
+    assert!(!crate::is_marked_copy(&copies(line(7))), "a path");
+    assert!(!crate::is_marked_copy(&copies(Node::group(NodeId(7), vec![Arc::new(line(8))]))), "a group");
+}
+
 /// Copies that stop at the effect budget each keep their crop marks and their shadow.
 #[test]
 fn copies_past_the_budget_each_keep_their_crop_marks() {
