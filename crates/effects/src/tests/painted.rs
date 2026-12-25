@@ -99,17 +99,19 @@ fn a_groups_painted_effect_leaves_a_masked_symbol_instance_with_its_own_effect()
     let mut masked = instance.clone();
     masked.extras_mut().mask =
         Some(Box::new(vectorcraft_doc::OpacityMask { art: path.clone().into(), clip: true, invert: false, linked: true, disabled: false }));
-    for (member, width) in [(instance, 20.0), (masked, 25.0)] {
+    // The path of the symbol has no paint of its own.
+    for (member, own) in [(instance, (20.0, true)), (masked, (25.0, false))] {
         let mut g = Node::group(NodeId(10), vec![member.into(), path.clone().into()]);
         g.appearance.effects.push(Effect { id: format!("plugin.{id}"), params: json!({}), visible: true });
         let art = crate::group::evaluate_container(Some(&doc), &g).unwrap();
-        let mut widths = vec![];
+        // The width of every path, with whether it is painted.
+        let mut paths = vec![];
         art.walk(&mut |c| {
             if let NodeKind::Path { path, .. } = &c.kind {
-                widths.push(path.bounds().unwrap().width().round());
+                paths.push((path.bounds().unwrap().width().round(), c.appearance.has_drawn_fill()));
             }
         });
-        assert_eq!(widths, [width, 20.0]);
+        assert_eq!(paths, [own, (20.0, true)]);
     }
     vectorcraft_plugins::registry::remove(id);
 }
