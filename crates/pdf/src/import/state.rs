@@ -1,11 +1,17 @@
+use super::actual_text::SpanGlyph;
 use super::cid::{CidText, FontInfo};
+use super::entry::max_kept_length;
+use super::stretched::same_ctm;
 use super::{
-    Affine, Arc, BezPath, BlendMode, Colors, Dash, Families, FillRule, FontNames, FunctionBudget, HashMap, HashSet, ImageBlob, LineCap, LineFacts,
-    LineJoin, LumaData, MaskSpec, Node, NodeId, Paint, PathEl, PatternDef, Rect, Scan, StrokeLayer, StrokeProps, TextAs, TextLine, TypeStroke,
+    Affine, Arc, BezPath, BlendMode, CellBlends, Colors, Dash, Families, FillRule, FontNames, FunctionBudget, HashMap, HashSet, ImageBlob, LineCap,
+    LineFacts, LineJoin, LumaData, MaskSpec, Node, NodeId, Paint, PathData, PathEl, PatternDef, Rect, Scan, StrokeLayer, StrokeProps, TextAs,
+    TextLine, TypeStroke,
 };
 use crate::import_fonts::FileFontGlyphs;
-use crate::import_scan::ImageScope;
-use vectorcraft_doc::MAX_COORD;
+use crate::import_scan::{ImageScope, TextKnockout, hash128};
+use kurbo::{Point, Vec2};
+use vectorcraft_doc::miter_limit_in_range;
+use vectorcraft_doc::stroke_geometry::stretched::{HAIRLINE, stretch};
 
 /// Decoded RGBA pixels, width, height and hayro's scale factors.
 pub(super) type Decoded = (Vec<u8>, u32, u32, (f32, f32));
@@ -39,11 +45,217 @@ pub(super) struct Frame {
     /// The group each child was drawn in, where the frame's art goes when the frame dissolves
     /// into its parent (a layer's form drawing its sublayers' forms).
     pub(super) child_groups: Vec<Option<usize>>,
+    /// Where the first `measured` of `children` paint ([`Builder::art_below`]).
+    pub(super) painted: Painted,
+    pub(super) measured: usize,
 }
 
 impl Frame {
     pub(super) fn new(kind: FrameKind) -> Self {
-        Self { kind, children: vec![], group: None, child_groups: vec![] }
+        Self { kind, children: vec![], group: None, child_groups: vec![], painted: Painted::default(), measured: 0 }
+    }
+}
+
+/// Boxes that hold all of some art.
+#[derive(Clone, Default)]
+pub(super) struct Painted(Vec<Rect>);
+
+impl Painted {
+    /// How many boxes there are at most. The last one then takes in the art after it.
+    const MAX: usize = 64;
+
+    pub(super) fn add(&mut self, r: Rect) {
+        match self.0.get_mut(Self::MAX - 1) {
+            Some(last) => *last = last.union(r),
+            None => self.0.push(r),
+        }
+    }
+
+    pub(super) fn extend(&mut self, other: &Self) {
+        other.0.iter().for_each(|r| self.add(*r));
+    }
+
+    /// May some of the art be in `r`?
+    pub(super) fn meets(&self, r: Rect) -> bool {
+        self.0.iter().any(|a| a.x0 < r.x1 && r.x0 < a.x1 && a.y0 < r.y1 && r.y0 < a.y1)
+    }
+}
+
+/// What a copy of a soft mask holds: its objects, with those of the masks in its art, and their points.
+#[derive(Clone, Copy)]
+pub(super) struct MaskCopy {
+    pub(super) objects: usize,
+    pub(super) points: usize,
+}
+
+/// The text object that an object drawn through a soft mask is of.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum OfText {
+    /// It is no line of type.
+    No,
+    /// A line of type whose text object is not told from the others.
+    Untold,
+    /// A line of type of the text object with this number.
+    Object(usize),
+}
+
+impl OfText {
+    /// May the two be of one text object, whose type is one element, in which nothing shows through (ISO
+    /// 32000-1, 9.3.8)?
+    pub(super) fn may_be_with(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Object(a), Self::Object(b)) => a == b,
+            _ => self != Self::No && other != Self::No,
+        }
+    }
+}
+
+/// The objects drawn one after another through a soft mask of the graphics state that get one mask
+/// together ([`Builder::push_masked`]).
+#[derive(Default)]
+pub(super) struct MaskedRun {
+    pub(super) art: Vec<Arc<Node>>,
+    /// Boxes that hold all the first `measured` of `art` paint, each with the text object it is of.
+    boxes: Vec<(Rect, OfText)>,
+    measured: usize,
+}
+
+impl MaskedRun {
+    /// How many boxes there are at most. The last one then takes in the art after it.
+    pub(super) const MAX_BOXES: usize = 1024;
+
+    /// The objects not measured yet.
+    pub(super) fn unmeasured(&self) -> &[Arc<Node>] {
+        self.art.get(self.measured..).unwrap_or_default()
+    }
+
+    /// Takes the boxes of all the objects not measured yet.
+    pub(super) fn measure(&mut self, boxes: Vec<(Rect, OfText)>) {
+        self.measured = self.art.len();
+        for (r, text) in boxes {
+            match self.boxes.get_mut(Self::MAX_BOXES - 1) {
+                Some((last, of)) => {
+                    *last = last.union(r);
+                    if *of != text {
+                        *of = OfText::No;
+                    }
+                }
+                None => self.boxes.push((r, text)),
+            }
+        }
+    }
+
+    /// May an object that is of `text` and paints in `r` paint over a measured one that is not of its text
+    /// object? Not where they only touch, within a hundredth of a point.
+    pub(super) fn meets(&self, r: Rect, text: OfText) -> bool {
+        let over = |a: &Rect| a.x0 + 0.01 < r.x1 && r.x0 + 0.01 < a.x1 && a.y0 + 0.01 < r.y1 && r.y0 + 0.01 < a.y1;
+        self.boxes.iter().any(|(a, of)| over(a) && !of.may_be_with(text))
+    }
+}
+
+/// A convex polygon in opaque colors, as its corners: nothing below shows through it.
+pub(super) struct Cover(Vec<Point>);
+
+impl Cover {
+    /// How many anchors a path that is looked at has at most: enough for a circle drawn as lines.
+    pub(super) const MAX_ANCHORS: usize = 64;
+
+    /// The convex polygon that `path` is. `None`: it is not one, or has too many anchors to be read.
+    pub(super) fn new(path: &PathData) -> Option<Self> {
+        let [outline] = path.subpaths.as_slice() else { return None };
+        if outline.anchors.is_empty() || outline.anchors.len() > Self::MAX_ANCHORS {
+            return None;
+        }
+        let mut corners: Vec<Point> = outline.anchors.iter().map(|a| a.p).collect();
+        let middle = (corners.iter().fold(Vec2::ZERO, |sum, p| sum + p.to_vec2()) / corners.len() as f64).to_point();
+        // Every convex polygon holds the middle of its corners.
+        if !craft_geom::hit::polygon_covers_rect(&path.to_bezpath(), Rect::from_points(middle, middle), 0.0) {
+            return None;
+        }
+        if sides(&corners).map(|(a, b)| (b - a).cross(middle - a)).sum::<f64>() < 0.0 {
+            corners.reverse();
+        }
+        Some(Self(corners))
+    }
+
+    /// How many corners a test ([`Self::hides`]) reads.
+    pub(super) fn corners(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Does the polygon cover all of `r`, but for a hundredth of a point?
+    pub(super) fn hides(&self, r: Rect) -> bool {
+        let r = r.inflate(-0.01, -0.01);
+        let all = [Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)];
+        sides(&self.0).all(|(a, b)| all.iter().all(|p| (b - a).cross(*p - a) >= 0.0))
+    }
+}
+
+/// The sides of the polygon of `corners`, each from a corner to the next.
+fn sides(corners: &[Point]) -> impl Iterator<Item = (Point, Point)> {
+    corners.iter().copied().zip(corners.iter().copied().cycle().skip(1))
+}
+
+/// The transparency groups open now, as far as knockout goes.
+#[derive(Default)]
+pub(super) struct OpenGroups {
+    /// For each group, outermost first: whether it is a knockout group, and whether it is in one.
+    groups: Vec<(bool, bool)>,
+    /// The interpreter asked about a group in a knockout group ([`Self::ask`]) and has not begun it.
+    asked: bool,
+    /// The groups drawn without a layer that have a frame of their own: how many clips were open round
+    /// each.
+    pub(super) layerless: Vec<usize>,
+}
+
+impl OpenGroups {
+    /// The groups for a reading of its own whose art goes in the innermost group: one that is no
+    /// knockout group, in a knockout group if these are.
+    pub(super) fn inside(&self) -> Self {
+        Self { groups: vec![(false, self.in_knockout())], ..Self::default() }
+    }
+
+    pub(super) fn push(&mut self) {
+        self.asked = false;
+        let inside = self.in_knockout();
+        self.groups.push((false, inside));
+    }
+
+    pub(super) fn pop(&mut self) {
+        self.groups.pop();
+    }
+
+    /// The innermost group is a knockout group.
+    pub(super) fn set_knockout(&mut self) {
+        if let Some((knockout, _)) = self.groups.last_mut() {
+            *knockout = true;
+        }
+    }
+
+    /// Is the innermost group a knockout group, so that what is drawn now is an element of it?
+    pub(super) fn draws_elements(&self) -> bool {
+        self.groups.last().is_some_and(|(knockout, _)| *knockout)
+    }
+
+    /// Is one of the groups a knockout group?
+    pub(super) fn in_knockout(&self) -> bool {
+        self.groups.last().is_some_and(|(knockout, inside)| *knockout || *inside)
+    }
+
+    /// Are these the groups of a reading whose art goes in a knockout group outside it ([`Self::inside`])?
+    pub(super) fn read_in_knockout(&self) -> bool {
+        self.groups.first().is_some_and(|(_, inside)| *inside)
+    }
+
+    /// The interpreter is about to draw a transparency group (`Device::knockout_erase_wanted`).
+    pub(super) fn ask(&mut self) {
+        self.asked = self.draws_elements();
+    }
+
+    /// Is the clip that begins now the box of the group asked about ([`Self::ask`])? The interpreter
+    /// then draws it straight onto its parent: it tells a group with a layer before its box.
+    pub(super) fn begins_layerless(&mut self) -> bool {
+        std::mem::take(&mut self.asked)
     }
 }
 
@@ -63,8 +275,197 @@ pub(super) struct GlyphRun {
     pub(super) paint: Paint,
     pub(super) opacity: f32,
     pub(super) stroke: Option<StrokeProps>,
-    pub(super) scale: f64,
+    /// The matrix the glyphs are drawn under, which applies to their stroke's line.
+    pub(super) ctm: Affine,
     pub(super) overprint: bool,
+    pub(super) text: GlyphText,
+}
+
+/// What the page's walk tells of the text a glyph kept as an outline belongs to
+/// ([`Builder::glyph_text`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct GlyphText {
+    pub(super) knockout: TextKnockout,
+    /// Glyphs that have the same number here are of one text object. `None`: it isn't told.
+    pub(super) object: Option<usize>,
+    /// The text is stroked only where it is filled too: a stroke over a glyph's outline is of the
+    /// operator that filled it.
+    pub(super) fill_stroke: bool,
+}
+
+impl GlyphRun {
+    /// Is `g` drawn alike, down to its stroke, so that one path can hold both?
+    pub(super) fn draws_as(&self, g: &Self) -> bool {
+        self.paint == g.paint
+            && self.opacity == g.opacity
+            && self.overprint == g.overprint
+            && same_stroke(self.stroke.as_ref(), g.stroke.as_ref())
+            && same_ctm(self.ctm, g.ctm, g.stroke.is_some())
+    }
+
+    /// A box round all it paints: a stroke's sharpest join and square cap included, as wide as its
+    /// matrix makes the line in any direction.
+    fn reach(&self) -> Rect {
+        let stroke = self.stroke.as_ref().map_or(0.0, |p| {
+            let join = if p.line_join == kurbo::Join::Miter { miter_limit_in_range(p.miter_limit as f64) } else { 1.0 };
+            let most = stretch(self.ctm).unwrap_or_else(|| mean_scale(self.ctm));
+            line_width(p, most) / 2.0 * join.max(std::f64::consts::SQRT_2)
+        });
+        kurbo::Shape::bounding_box(&self.path).inflate(stroke, stroke)
+    }
+}
+
+/// Glyphs kept as outlines that are one element of the page: in text knockout a later one replaces an
+/// earlier one where they overlap.
+pub(super) struct TextElement {
+    /// Tells it from the others: they are in the order of their numbers.
+    id: usize,
+    /// The glyphs, those next to each other that are drawn alike in one path.
+    pub(super) runs: Vec<GlyphRun>,
+    /// The contours of the last glyph have a positive area.
+    turns: bool,
+    /// They are of a line of type: under a soft mask each path is masked on its own.
+    pub(super) line: bool,
+}
+
+/// The glyphs kept as outlines that are still to be written, so that the strokes of a
+/// text-showing operator, which the reader draws after all its fills, still find them.
+#[derive(Default)]
+pub(super) struct KeptGlyphs {
+    pub(super) elements: Vec<TextElement>,
+    /// How many elements were started.
+    started: usize,
+    /// The [`TextElement::id`] of the element that last filled each outline ([`outline_key`]). One
+    /// merged into another ([`Self::merge_from`]) stands for it.
+    fills: HashMap<u128, usize>,
+    /// The index of the last element with a stroke.
+    stroked: usize,
+    /// Type was drawn since the last glyph.
+    closed: bool,
+    /// How many paths the elements hold.
+    paths: usize,
+    /// How long the outlines of all the glyphs are, in path elements.
+    length: usize,
+}
+
+impl KeptGlyphs {
+    /// Can `g` be kept too, in the last path or (`apart`) in one of its own? The paths are at most
+    /// `objects`, what is left of the import's objects, as each comes in as one. The outlines, and
+    /// so the glyphs, are at most [`max_kept_length`] long, but for a first glyph longer than that.
+    pub(super) fn has_room(&self, g: &GlyphRun, apart: bool, objects: usize) -> bool {
+        (!apart || self.paths < objects) && (self.length == 0 || self.length.saturating_add(g.path.elements().len()) <= max_kept_length())
+    }
+
+    /// Does [`Self::join`] put `g` in the last path?
+    pub(super) fn shares_path(&self, g: &GlyphRun, composites: bool) -> bool {
+        self.elements
+            .last()
+            .is_some_and(|e| e.runs.last().is_some_and(|r| r.draws_as(g)) && (!composites || e.turns == (kurbo::Shape::area(&g.path) > 0.0)))
+    }
+
+    /// Glyph `g` starts an element, of a `line` of type or not.
+    pub(super) fn start(&mut self, g: GlyphRun, line: bool) {
+        self.elements.push(TextElement { id: self.started, runs: vec![], turns: false, line });
+        self.started += 1;
+        self.join(g, false);
+    }
+
+    /// Glyph `g` goes into the last element. When what is below it shows (`composites`), it doesn't
+    /// share a path with a glyph whose contours turn the opposite way (another font's): the path
+    /// would have a hole where they overlap.
+    pub(super) fn join(&mut self, g: GlyphRun, composites: bool) {
+        let at = self.elements.len().saturating_sub(1);
+        let shares = self.shares_path(&g, composites);
+        let Some(e) = self.elements.last_mut() else { return };
+        self.closed = false;
+        self.length = self.length.saturating_add(g.path.elements().len());
+        if g.stroke.is_none() {
+            self.fills.insert(outline_key(&g.path), e.id);
+        } else {
+            self.stroked = at;
+        }
+        e.turns = kurbo::Shape::area(&g.path) > 0.0;
+        match e.runs.last_mut() {
+            Some(r) if shares => r.path.extend(g.path.iter()),
+            _ => {
+                self.paths += 1;
+                e.runs.push(g);
+            }
+        }
+    }
+
+    /// Type is drawn after the glyphs kept so far: a glyph drawn like the last of them after it is
+    /// an element of its own.
+    pub(super) fn close(&mut self) {
+        self.closed = true;
+    }
+
+    /// Is `g` drawn like the last glyph, with no type drawn between the two?
+    pub(super) fn continues(&self, g: &GlyphRun) -> bool {
+        !self.closed && self.last().is_some_and(|r| r.draws_as(g))
+    }
+
+    fn last(&self) -> Option<&GlyphRun> {
+        self.elements.last()?.runs.last()
+    }
+
+    /// Is `g` of the text object of the last glyph?
+    pub(super) fn same_object(&self, g: &GlyphRun) -> bool {
+        g.text.object.is_some() && self.last().is_some_and(|r| r.text.object == g.text.object)
+    }
+
+    /// The element whose fill of the same outline glyph `g` strokes, as the operator that filled it
+    /// or in the same text object. An operator draws no stroke between its fills, so it is none
+    /// before the last element with a stroke.
+    pub(super) fn filled(&self, g: &GlyphRun) -> Option<usize> {
+        if g.stroke.is_none() || !(g.text.fill_stroke || self.same_object(g)) {
+            return None;
+        }
+        let id = *self.fills.get(&outline_key(&g.path))?;
+        let at = self.elements.partition_point(|e| e.id <= id).checked_sub(1)?;
+        (at >= self.stroked).then_some(at)
+    }
+
+    /// The elements from the one at `at` on become one. An operator strokes its glyphs after it
+    /// filled them all, so those filled after the glyph a stroke goes over are of its operator too.
+    pub(super) fn merge_from(&mut self, at: usize) {
+        let mut later = self.elements.split_off(at.saturating_add(1).min(self.elements.len()));
+        if let Some(e) = self.elements.last_mut() {
+            for l in &mut later {
+                e.runs.append(&mut l.runs);
+                e.turns = l.turns;
+            }
+        }
+    }
+}
+
+/// Tells the outline `path` from others: glyphs of one font drawn at one place have the same.
+fn outline_key(path: &BezPath) -> u128 {
+    let point = |p: kurbo::Point| [p.x.to_bits(), p.y.to_bits()];
+    let elements: Vec<(u8, [[u64; 2]; 3])> = path
+        .elements()
+        .iter()
+        .map(|e| match *e {
+            PathEl::MoveTo(p) => (0, [point(p), [0; 2], [0; 2]]),
+            PathEl::LineTo(p) => (1, [point(p), [0; 2], [0; 2]]),
+            PathEl::QuadTo(a, p) => (2, [point(a), point(p), [0; 2]]),
+            PathEl::CurveTo(a, b, p) => (3, [point(a), point(b), point(p)]),
+            PathEl::ClosePath => (4, [[0; 2]; 3]),
+        })
+        .collect();
+    hash128(&elements)
+}
+
+/// Can the ink of one of `runs` lie over that of one before it? Each is compared to the box round
+/// all those before it, so runs further apart than their boxes are told and work stays linear.
+pub(super) fn may_overlap(runs: &[GlyphRun]) -> bool {
+    let mut before: Option<Rect> = None;
+    runs.iter().any(|r| {
+        let b = r.reach();
+        let over = before.is_some_and(|a| a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1);
+        before = Some(before.map_or(b, |a| a.union(b)));
+        over
+    })
 }
 
 /// A stroke over a glyph filled before it (fill and stroke rendering), held with the stroke pass
@@ -85,9 +486,31 @@ pub(super) struct HeldStroke {
     pub(super) first: (usize, usize),
 }
 
-/// How often a tiling pattern was read, and the art (as its paints) each reading drew with the
-/// swatch made for it.
-pub(super) type PatternReadings = (u32, Vec<(Vec<Paint>, String)>);
+/// A swatch made for a tiling pattern: the art its reading drew (as its paints), its name, and the
+/// [`Builder::enlarged`] the art was drawn for when that shaped it.
+pub(super) struct PatternReading {
+    pub(super) paints: Vec<Paint>,
+    pub(super) name: String,
+    pub(super) size: Option<f64>,
+    /// How often the pattern was read and drew this art.
+    pub(super) times: u32,
+    /// The blend mode that all of the art has ([`Builder::tiling`]), or Normal.
+    pub(super) blend: BlendMode,
+    /// Whether the objects painted with the swatch have that blend mode rather than its art.
+    pub(super) lifted: bool,
+}
+
+impl PatternReading {
+    /// Is its art as it would be drawn for a pattern shown `enlarged` times larger?
+    pub(super) fn fits(&self, enlarged: f64) -> bool {
+        self.size.is_none_or(|s| s == enlarged)
+    }
+
+    /// The blend mode of an object painted with the swatch.
+    pub(super) fn object_blend(&self) -> BlendMode {
+        if self.lifted { self.blend } else { BlendMode::Normal }
+    }
+}
 
 /// A run of Type 3 glyph graphics preserved inside a named group.
 #[derive(Clone, Debug)]
@@ -96,15 +519,76 @@ pub(super) struct Type3Run {
     pub(super) group: Option<usize>,
 }
 
+/// The type and the glyphs kept as outlines that are still open ([`Builder::take_type`]).
+pub(super) struct OpenType {
+    glyphs: KeptGlyphs,
+    text: Option<TextLine>,
+    text_glyphs: Vec<GlyphRun>,
+    parked: Vec<(TextLine, Vec<GlyphRun>)>,
+    held: Vec<HeldStroke>,
+    lost: Option<crate::import_text::LostFills>,
+    fill_pass: crate::import_text::FillPass,
+    /// The glyphs of a span that wait for its end.
+    waiting: Vec<SpanGlyph>,
+    /// How many of the import's objects are set aside for all of it.
+    objects: usize,
+}
+
+impl Builder<'_> {
+    /// Take the open type aside, with none open in its place ([`Self::give_back_type`]). What is drawn
+    /// until then has only the objects that the type can't need ([`Self::open_type_objects`]).
+    pub(super) fn take_type(&mut self) -> OpenType {
+        let objects = self.open_type_objects().min(self.objects_left);
+        self.objects_left -= objects;
+        OpenType {
+            objects,
+            waiting: self.actual.take_waiting(),
+            glyphs: std::mem::take(&mut self.glyphs),
+            text: self.text.take(),
+            text_glyphs: std::mem::take(&mut self.text_glyphs),
+            parked: std::mem::take(&mut self.parked),
+            held: std::mem::take(&mut self.held),
+            lost: self.lost.take(),
+            fill_pass: std::mem::take(&mut self.fill_pass),
+        }
+    }
+
+    /// The most objects the open type can come in as: a path for each one kept, and for each line of
+    /// type one object, or a path for each of its glyphs when it is kept as outlines
+    /// ([`Self::text_glyphs`]). The strokes held with a line or for its glyphs, and the glyphs that
+    /// wait for the end of their span, count one each.
+    fn open_type_objects(&self) -> usize {
+        let parked = self.parked.iter().map(|(line, glyphs)| (line, glyphs.len()));
+        let lines = parked.chain(self.text.as_ref().map(|line| (line, self.text_glyphs.len())));
+        let lines: usize = lines.map(|(line, glyphs)| line.held.len().saturating_add(glyphs.max(1))).sum();
+        [self.glyphs.paths, self.held.len(), self.actual.waiting_len()].into_iter().fold(lines, usize::saturating_add)
+    }
+
+    /// Go on with the type `t` taken aside ([`Self::take_type`]).
+    pub(super) fn give_back_type(&mut self, t: OpenType) {
+        self.objects_left += t.objects;
+        self.actual.give_back_waiting(t.waiting);
+        (self.glyphs, self.text, self.text_glyphs, self.parked, self.held, self.lost, self.fill_pass) =
+            (t.glyphs, t.text, t.text_glyphs, t.parked, t.held, t.lost, t.fill_pass);
+    }
+}
+
+/// The node of a filled path, its outline, and the optional content group it was drawn in.
+pub(super) type LastFill = (NodeId, BezPath, Option<usize>);
+
 /// Builder state a nested interpretation (soft mask, pattern cell) starts afresh and gives back.
 pub(super) struct Saved {
     pub(super) stack: Vec<Frame>,
     pub(super) root_groups: Vec<Option<usize>>,
     pub(super) blend: BlendMode,
     pub(super) mask: Option<Arc<MaskSpec>>,
+    pub(super) masked: MaskedRun,
     pub(super) page: Rect,
     pub(super) type3_run: Option<Type3Run>,
     pub(super) clip_pair: crate::unpainted::ClipPair,
+    pub(super) open_groups: OpenGroups,
+    /// `None` for the reading of a type 3 glyph, which draws on the page.
+    pub(super) last_fill: Option<LastFill>,
 }
 
 pub(super) struct Builder<'p> {
@@ -132,7 +616,8 @@ pub(super) struct Builder<'p> {
     pub(super) shared_pages: bool,
     /// The artboards take the bounds of their art ([`super::CropTo::Bounding`]), a clip's box included.
     pub(super) fits_art: bool,
-    pub(super) glyphs: Option<GlyphRun>,
+    /// The glyphs kept as outlines since anything else was written ([`Builder::write_glyphs`]).
+    pub(super) glyphs: KeptGlyphs,
     pub(super) type3_run: Option<Type3Run>,
     pub(super) text: Option<TextLine>,
     /// The glyphs of the open line of type (`text`) that show, each as the outline it would be
@@ -153,9 +638,14 @@ pub(super) struct Builder<'p> {
     /// ([`Builder::hold_stroke`]), a boundary of stroke passes ([`Builder::end_fills`]) or
     /// anything else drawn ([`Builder::flush_text`]).
     pub(super) lost: Option<crate::import_text::LostFills>,
+    /// The glyphs filled last, for a see-through stroke pass over them, until anything else is
+    /// drawn ([`Builder::flush_text`]).
+    pub(super) fill_pass: crate::import_text::FillPass,
     pub(super) text_as: TextAs,
     /// Fonts the file embeds are kept (ImportOptions::embedded_fonts).
     pub(super) embedded_fonts: bool,
+    /// The strokes of paths are kept within a document's ranges ([`crate::ImportOptions::strokes_in_range`]).
+    pub(super) strokes_in_range: bool,
     pub(super) actual: super::actual_text::ActualText,
     pub(super) images: HashMap<String, ImageBlob>,
     /// The images made for the transfer functions of masks, and how many functions are left to read.
@@ -172,6 +662,8 @@ pub(super) struct Builder<'p> {
     /// The file's PDF/X output intent profile of CMYK, which DeviceCMYK images are tagged with
     /// ([`crate::import_image::output_intent_cmyk`]).
     pub(super) intent_cmyk: Option<Vec<u8>>,
+    /// Whether this app wrote the file ([`crate::file_info::written_here`]).
+    pub(super) written_here: bool,
     /// Images in a Separation space, by key: the paint of their ink, or `None` when they open in
     /// RGB (an ink that can't be told, tints that can't be read).
     pub(super) separation_paints: HashMap<u128, Option<Paint>>,
@@ -213,17 +705,45 @@ pub(super) struct Builder<'p> {
     pub(super) versions: HashMap<u128, Option<String>>,
     /// The soft mask of the graphics state, the art drawn through it so far, and the masks read.
     pub(super) mask: Option<Arc<MaskSpec>>,
-    pub(super) masked: Vec<Arc<Node>>,
-    pub(super) masks: HashMap<u128, Arc<MaskSpec>>,
-    /// Pattern swatches made, and per (pattern, stroke) the art signatures read and their names.
+    pub(super) masked: MaskedRun,
+    /// The masks read that are not only black and white, by their art ([`Builder::note_gray`]).
+    pub(super) gray_masks: HashSet<NodeId>,
+    /// What a copy of each mask holds, by its art ([`Builder::fresh_mask`]).
+    pub(super) mask_copies: HashMap<NodeId, MaskCopy>,
+    /// (Each with the [`enlarged`](Self::enlarged) its art was drawn for when that shaped it.)
+    pub(super) masks: HashMap<u128, (Arc<MaskSpec>, Option<f64>)>,
+    /// Pattern swatches made, and per (pattern, stroke) the readings that made them.
     pub(super) patterns: Vec<PatternDef>,
-    pub(super) pattern_keys: HashMap<(u128, bool), PatternReadings>,
+    pub(super) pattern_keys: HashMap<(u128, bool), Vec<PatternReading>>,
+    /// The swatches of `patterns` whose cells blend with what is below the pattern.
+    pub(super) cell_blends: CellBlends,
+    /// The swatches of `patterns` whose art hides what is below each of its objects.
+    pub(super) opaque_cells: HashSet<String>,
     /// Per function-based shading (and the inks it paints with): what it comes in as, read once.
     pub(super) function_paints: HashMap<(u128, Option<Vec<String>>), Paint>,
     /// What is left of the import's function evaluations for those shadings.
     pub(super) function_budget: FunctionBudget,
     /// What is left of the import's objects ([`super::entry::max_objects`]).
     pub(super) objects_left: usize,
+    /// How many more anchors the copies of clipping paths may hold ([`Builder::clip_elements`]).
+    pub(super) clip_anchors_left: usize,
+    /// How many more points the copies of soft masks may hold ([`Builder::fresh_mask`]).
+    pub(super) mask_points_left: usize,
+    /// How many more corners of opaque polygons may be read ([`Builder::shows_below`]).
+    pub(super) cover_corners_left: usize,
+    /// How many more open frames may be looked through ([`Builder::art_below`]).
+    pub(super) below_frames_left: usize,
+    pub(super) open_groups: OpenGroups,
+    /// The groups with nothing of their own that are among the art of the open knockout groups because
+    /// their objects may show through each other, and the optional content group of each object
+    /// ([`Builder::knockout_elements`]).
+    pub(super) plain_groups: HashMap<NodeId, Vec<Option<usize>>>,
+    /// The art of the opacity masks that belong to an image: its soft mask, stencil or color key, and
+    /// not a soft mask of the graphics state.
+    pub(super) image_masks: HashSet<NodeId>,
+    /// Those of the masks of `image_masks` that are the image mask of an area filled with a pattern
+    /// ([`Builder::fill_stencil`]).
+    pub(super) stencil_masks: HashSet<NodeId>,
     /// The page as walked by [`scan_page`], and how far the interpreter is through it.
     pub(super) scan: Scan<'p>,
     pub(super) tag_at: usize,
@@ -245,11 +765,34 @@ pub(super) struct Builder<'p> {
     /// mask's luminance is their alpha, as whitened vector art's is (cairo, and so Inkscape,
     /// rasterizes masks into such images).
     pub(super) white_images: bool,
-    /// The last filled path: its node and its outline (a stroke of the same outline joins it).
-    pub(super) last_fill: Option<(NodeId, BezPath)>,
+    /// Reading the art of a soft mask whose colors are then changed object by object: an alpha mask turns
+    /// white, and a transfer function maps each color. The cells of patterns, which stay as they are,
+    /// keep their blend modes there: a blend of changed and unchanged colors is not what the file draws.
+    pub(super) keeps_cells: bool,
+    /// The last filled path: its node and its outline (a stroke of the same outline joins it). None for
+    /// one with the blend mode of a pattern's cell, which a stroke of its own blends with.
+    pub(super) last_fill: Option<LastFill>,
     /// What each line of type made tells beyond its text object ([`crate::import_lines`]).
     pub(super) lines: HashMap<NodeId, LineFacts>,
+    /// Which page each object is on, and which are clipped to it.
+    pub(super) pages: crate::import_lines::PageArt,
+    /// Lines wider in one direction than in another are drawn as their outlines
+    /// ([`crate::ImportOptions::line_outlines`]).
+    pub(super) line_outlines: bool,
+    /// The path elements of the outlines made of lines so far.
+    pub(super) outlined: usize,
+    /// How many times larger than drawn the art read now is shown: more than 1 in the cell of a
+    /// tiling pattern that is placed enlarged.
+    pub(super) enlarged: f64,
+    /// Whether the art read now depends on [`enlarged`](Self::enlarged).
+    pub(super) sized: bool,
+    /// Each path that is the outline of a line, as the line it is of.
+    pub(super) outlined_lines: OutlinedLines,
 }
+
+/// The path a line goes along, and its stroke of the mean weight, by the path made of the line's
+/// outline.
+pub(crate) type OutlinedLines = HashMap<NodeId, (BezPath, StrokeLayer)>;
 
 pub(super) fn blend(b: craft::pdf::interpret::BlendMode) -> BlendMode {
     use craft::pdf::interpret::BlendMode as H;
@@ -307,11 +850,9 @@ pub(super) fn mean_scale(a: Affine) -> f64 {
     a.determinant().abs().sqrt()
 }
 
-/// Width a PDF line width of 0 imports as, points: a print hairline. In PDF `0 w` is the thinnest
-/// line the device can draw (ISO 32000-1, 8.4.3.2), not no line.
-const HAIRLINE: f64 = 0.25;
-
-/// Document width of the stroke `p` drawn at `scale`: `0 w` becomes a [`HAIRLINE`].
+/// Width in the document of the stroke `p` drawn at `scale`, as the file sets it: `0 w` becomes a
+/// [`HAIRLINE`]. In PDF it is the thinnest line the device can draw (ISO 32000-1, 8.4.3.2), not no
+/// line.
 pub(super) fn line_width(p: &StrokeProps, scale: f64) -> f64 {
     if p.line_width == 0.0 { HAIRLINE } else { p.line_width as f64 * scale }
 }
@@ -333,20 +874,30 @@ pub(super) fn same_stroke(a: Option<&StrokeProps>, b: Option<&StrokeProps>) -> b
     }
 }
 
-pub(super) fn stroke_layer(paint: Paint, opacity: f32, p: &StrokeProps, scale: f64) -> StrokeLayer {
-    let mut st = StrokeLayer::new(paint, line_width(p, scale));
-    st.opacity = opacity;
-    st.cap = match p.line_cap {
+pub(super) fn line_cap(cap: kurbo::Cap) -> LineCap {
+    match cap {
         kurbo::Cap::Butt => LineCap::Butt,
         kurbo::Cap::Round => LineCap::Round,
         kurbo::Cap::Square => LineCap::Square,
-    };
+    }
+}
+
+/// The stroke `p` in `paint`, its weight and its dashes each so many times larger (`scales`), its
+/// numbers within the ranges a document takes ([`StrokeLayer::keep_in_range`]): the reader gives a
+/// miter limit or a dash phase too large for its 32-bit numbers as an infinite one. Unless
+/// `in_range` ([`crate::ImportOptions::strokes_in_range`]), the weight and dashes stay as the file
+/// sets them, but an infinite phase still gives a solid stroke.
+pub(super) fn stroke_layer(paint: Paint, opacity: f32, p: &StrokeProps, scales: (f64, f64), in_range: bool) -> StrokeLayer {
+    let (weight, scale) = scales;
+    let mut st = StrokeLayer::new(paint, line_width(p, weight));
+    st.opacity = opacity;
+    st.cap = line_cap(p.line_cap);
     st.join = match p.line_join {
         kurbo::Join::Miter => LineJoin::Miter,
         kurbo::Join::Round => LineJoin::Round,
         kurbo::Join::Bevel => LineJoin::Bevel,
     };
-    st.miter_limit = p.miter_limit as f64;
+    st.miter_limit = miter_limit_in_range(p.miter_limit as f64);
     // (Every stroke keeps its own copy: a dash array has a few entries, and one with thousands is cut.)
     let dash = Dash {
         pattern: p.dash_array.iter().take(MAX_DASH_ENTRIES).map(|v| *v as f64 * scale).collect(),
@@ -354,47 +905,39 @@ pub(super) fn stroke_layer(paint: Paint, opacity: f32, p: &StrokeProps, scale: f
         align_corners: false,
     };
     // An invalid dash array (a negative value, or all zeros) strokes solid, and so does a phase
-    // too large for the reader's numbers: a document can't save an infinite one.
-    st.dash = (dash.offset.is_finite() && dash.is_dashed()).then_some(dash).and_then(dash_in_range);
+    // too large for the reader's numbers, also when the caller keeps the stroke in range.
+    st.dash = (dash.offset.is_finite() && dash.is_dashed()).then_some(dash);
+    if in_range {
+        st.keep_in_range();
+    }
     st
 }
 
-/// `dash` (a valid one) with its dashes, gaps and phase within [`MAX_COORD`], the most a
-/// character's stroke takes (a path's stroke can be given to type, too). A longer dash or gap is
-/// cut to it, and the stroke starts as far from the end of the same dash or gap as in the file, at
-/// most the cut length. A phase beyond the range becomes the equal one nearest 0. `None`, a solid
-/// stroke, when that one is beyond the range too, which takes a pattern longer than twice
-/// [`MAX_COORD`].
-fn dash_in_range(dash: Dash) -> Option<Dash> {
-    let in_range = |v: &f64| v.abs() <= MAX_COORD;
-    if in_range(&dash.offset) && dash.pattern.iter().all(in_range) {
-        return Some(dash);
-    }
-    // An odd number of entries repeats with dashes and gaps swapped.
-    let period = |pattern: &[f64]| pattern.iter().sum::<f64>() * if pattern.len().is_multiple_of(2) { 1.0 } else { 2.0 };
-    let pattern: Vec<f64> = dash.pattern.iter().map(|v| v.min(MAX_COORD)).collect();
-    let mut rest = dash.offset.rem_euclid(period(&dash.pattern));
-    let mut offset = 0.0;
-    for (full, cut) in dash.pattern.iter().zip(&pattern).cycle().take(2 * pattern.len()) {
-        if rest < *full {
-            offset += (cut - (full - rest)).max(0.0);
-            break;
-        }
-        rest -= full;
-        offset += cut;
-    }
-    let period = period(&pattern);
-    if offset > period / 2.0 {
-        offset -= period;
-    }
-    in_range(&offset).then_some(Dash { pattern, offset, ..dash })
+/// `opacity`, a `ca` or `CA` value as the reader gives it, within 0 to 1: the reader passes one of a
+/// shading, a tiling pattern or a transparency group on unchecked, an infinite one included.
+pub(super) fn opacity_in_range(opacity: f32) -> f32 {
+    if opacity.is_nan() { 1.0 } else { opacity.clamp(0.0, 1.0) }
 }
 
-/// The stroke `p` draws type with in `paint` at `scale`: width, cap, join, miter limit and dashes
-/// as [`stroke_layer`] takes them (#7741).
-pub(super) fn type_stroke(paint: Paint, p: &StrokeProps, scale: f64) -> TypeStroke {
-    let st = stroke_layer(paint, 1.0, p, scale);
-    TypeStroke { paint: st.paint, width: st.width, cap: st.cap, join: st.join, miter_limit: st.miter_limit, dash: st.dash }
+/// Does `a` draw a circle as a circle, its axes within a fifth of a percent of each other?
+fn keeps_circles(a: Affine) -> bool {
+    let [a, b, c, d, ..] = a.as_coeffs();
+    // The sum and the difference of the ellipse's axes, in either order.
+    let (p, q) = ((a + d).hypot(b - c), (a - d).hypot(b + c));
+    p.min(q) <= p.max(q) * 1e-3
+}
+
+/// The stroke `p` draws type with in `paint` under `ctm` (user space to the document): width, cap,
+/// join, miter limit and dashes as [`stroke_layer`] takes them (#7741). Type has a stroke of one
+/// weight, the mean one under a matrix that stretches. A hairline has device width, the same in
+/// every direction.
+pub(super) fn type_stroke(paint: Paint, p: &StrokeProps, ctm: Affine) -> TypeStroke {
+    let scale = mean_scale(ctm);
+    // Always within the ranges a document takes: type that is scaled keeps them, as its transform
+    // scales it.
+    let st = stroke_layer(paint, 1.0, p, (scale, scale), true);
+    let round_pen = p.line_width == 0.0 || keeps_circles(ctm);
+    TypeStroke { paint: st.paint, width: st.width, cap: st.cap, join: st.join, miter_limit: st.miter_limit, dash: st.dash, round_pen }
 }
 
 /// The most entries of a dash array kept (an even count keeps it a pattern of dashes and gaps).
@@ -403,15 +946,18 @@ const MAX_DASH_ENTRIES: usize = 64;
 const MAX_OUTLINE_DASHES: f64 = 1e5;
 
 /// The area stroke `p` paints along `path` (in its own space, before `transform`), in the document:
-/// where a shading painting the stroke shows. Width, caps, joins and dashes as [`stroke_layer`]
-/// takes them. `None` when it paints nothing or the requested dash fidelity exceeds the bound.
+/// where a shading painting the stroke shows. Caps, joins and the miter limit are as
+/// [`stroke_layer`] takes them; the width and dashes are the file's, also past the ranges a
+/// document takes for a stroke. `None` when it paints nothing or the requested dash fidelity
+/// exceeds the bound.
 pub(super) fn stroke_outline(path: &BezPath, transform: Affine, p: &StrokeProps, allow_solid_dash_fallback: bool) -> Option<BezPath> {
     let scale = mean_scale(transform);
     if !(scale.is_finite() && scale > 1e-9) {
         return None;
     }
+    let width = line_width(p, scale).min(vectorcraft_effects::stroke::MAX_IMPORT_OUTLINE_WIDTH);
     let mut style =
-        kurbo::Stroke::new(line_width(p, scale) / scale).with_join(p.line_join).with_caps(p.line_cap).with_miter_limit(p.miter_limit as f64);
+        kurbo::Stroke::new(width / scale).with_join(p.line_join).with_caps(p.line_cap).with_miter_limit(miter_limit_in_range(p.miter_limit as f64));
     if !allow_solid_dash_fallback && p.dash_array.len() > MAX_DASH_ENTRIES {
         return None;
     }
@@ -499,6 +1045,75 @@ pub(super) fn resize_alpha(a: &LumaData, w: u32, h: u32) -> Vec<u8> {
 }
 
 #[cfg(test)]
+mod glyph_run_tests {
+    use super::*;
+
+    /// A half-opaque square glyph 10 wide at `x`, of text that is filled and stroked.
+    fn glyph(x: f64, stroke: Option<StrokeProps>) -> GlyphRun {
+        let path = kurbo::Shape::to_path(&Rect::new(x, 0.0, x + 10.0, 10.0), 0.1);
+        let text = GlyphText { fill_stroke: true, ..Default::default() };
+        GlyphRun { path, paint: Paint::None, opacity: 0.5, stroke, ctm: Affine::IDENTITY, overprint: false, text }
+    }
+
+    /// A line that its matrix makes wider across than down reaches as far as its widest part.
+    #[test]
+    fn a_stretched_stroke_overlaps_as_far_as_its_widest_part() {
+        let line = StrokeProps { line_width: 2.0, line_join: kurbo::Join::Round, ..StrokeProps::default() };
+        let pair = |ctm: Affine| [0.0, 16.0].map(|x| GlyphRun { ctm, ..glyph(x, Some(line.clone())) });
+        assert!(!may_overlap(&pair(Affine::IDENTITY)), "1.4 pt round each, 6 pt apart");
+        assert!(may_overlap(&pair(Affine::scale_non_uniform(4.0, 0.25))), "4 pt wide on each side, of mean weight 2");
+    }
+
+    /// Two glyphs drawn alike whose contours turn opposite ways would cancel out where they overlap
+    /// in one path: see-through ones stay two. Those that turn the same way are one.
+    #[test]
+    fn see_through_glyphs_that_turn_opposite_ways_do_not_share_a_path() {
+        let runs = |reversed: bool, composites: bool| {
+            let mut second = glyph(5.0, None);
+            if reversed {
+                second.path = second.path.reverse_subpaths();
+            }
+            let mut kept = KeptGlyphs::default();
+            kept.start(glyph(0.0, None), false);
+            kept.join(second, composites);
+            assert_eq!(kept.elements.len(), 1);
+            kept.elements.remove(0).runs
+        };
+        assert_eq!(runs(false, true).len(), 1);
+        assert_eq!(runs(true, true).len(), 2);
+        assert_eq!(runs(true, false).len(), 1);
+        assert!(may_overlap(&runs(true, true)));
+        assert!(!may_overlap(&[glyph(0.0, None), glyph(10.0, None)]), "side by side");
+    }
+
+    /// An operator that fills three lines and then strokes them makes one element of them, from the
+    /// line its first stroke goes over on. A line filled before the operator stays apart, and no
+    /// stroke goes over it once the operator's strokes are drawn.
+    #[test]
+    fn the_strokes_of_an_operator_join_all_the_lines_it_filled() {
+        let stroke = |x: f64| glyph(x, Some(StrokeProps::default()));
+        let mut kept = KeptGlyphs::default();
+        for x in [0.0, 20.0, 40.0, 60.0] {
+            kept.start(glyph(x, None), true);
+        }
+        assert_eq!(kept.filled(&stroke(80.0)), None, "no glyph is filled there");
+        assert_eq!(kept.filled(&glyph(20.0, None)), None, "a fill goes over none");
+        assert_eq!(kept.filled(&stroke(20.0)), Some(1));
+        kept.merge_from(1);
+        kept.join(stroke(20.0), true);
+        assert_eq!(kept.filled(&stroke(60.0)), Some(1), "the lines after it are in its element");
+        assert_eq!(kept.filled(&stroke(0.0)), None, "filled before the operator");
+        kept.start(glyph(100.0, None), true);
+        assert_eq!(kept.filled(&stroke(60.0)), Some(1), "not in the element started since");
+        assert_eq!(kept.filled(&stroke(100.0)), Some(2));
+        kept.elements.pop();
+        let runs: Vec<Vec<(f64, bool)>> =
+            kept.elements.iter().map(|e| e.runs.iter().map(|r| (kurbo::Shape::bounding_box(&r.path).x0, r.stroke.is_some())).collect()).collect();
+        assert_eq!(runs, [vec![(0.0, false)], vec![(20.0, false), (40.0, false), (60.0, false), (20.0, true)]]);
+    }
+}
+
+#[cfg(test)]
 mod stroke_outline_tests {
     use super::*;
 
@@ -522,5 +1137,33 @@ mod stroke_outline_tests {
         assert!(solid.elements().len() < 20, "{} elements", solid.elements().len());
         let dashed = stroke_outline(&path, Affine::IDENTITY, &props(10.0), true).unwrap();
         assert!(dashed.elements().len() > 100, "dashed: {} elements", dashed.elements().len());
+    }
+
+    /// An outline has the file's own weight, also past the widest stroke a document takes, up to the
+    /// widest an importer outlines.
+    #[test]
+    fn an_outline_has_the_files_weight() {
+        let mut line = BezPath::new();
+        line.move_to((0.0, 0.0));
+        line.line_to((1000.0, 0.0));
+        for (line_width, want) in [(8_000_000.0, 8_000_000.0), (1e18, 1e8)] {
+            let props = StrokeProps { line_width, ..StrokeProps::default() };
+            let height = kurbo::Shape::bounding_box(&stroke_outline(&line, Affine::IDENTITY, &props, true).unwrap()).height();
+            assert!((height - want).abs() < 1.0, "{line_width}: {height}");
+        }
+    }
+
+    /// The miter limit of an outline is kept in range, as a stroke's is: a limit the reader gives as
+    /// infinite cuts the corner of a line 2 points wide that nearly turns back on itself, whose
+    /// miter is 700 times as long as the line is wide.
+    #[test]
+    fn an_outlines_miter_limit_is_kept_in_range() {
+        let mut corner = BezPath::new();
+        corner.move_to((1000.0, 1000.0 / 700.0));
+        corner.line_to((0.0, 0.0));
+        corner.line_to((1000.0, -1000.0 / 700.0));
+        let props = StrokeProps { line_width: 2.0, line_join: kurbo::Join::Miter, miter_limit: f32::INFINITY, ..StrokeProps::default() };
+        let left = kurbo::Shape::bounding_box(&stroke_outline(&corner, Affine::IDENTITY, &props, true).unwrap()).x0;
+        assert!((-2.0..=0.0).contains(&left), "{left}");
     }
 }

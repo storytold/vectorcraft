@@ -116,7 +116,8 @@ const FEATURE_CASES: &[(&str, &str, &str)] = &[
     ("xmp", "var m = new XMPMeta();", "var m = new Meta();"),
     ("xmp", "var ns = XMPConst.NS_DC;", "var f = new XMPFile(p, 0, 0);"),
     ("xmp.file", "var f = new XMPFile(p, 0, 0);", "var m = new XMPMeta();"),
-    ("xmp.other", "var d = new XMPDateTime();", "var m = new XMPMeta();"),
+    ("xmp", "var d = new XMPDateTime();", "var d = new Date();"),
+    ("xmp.other", "XMPUtils.composeArrayItemPath(ns, 'a', 1);", "var d = new XMPDateTime();"),
     ("xmp.other", "var s = XMPUtils.catenateArrayItems(m, ns, 'a');", "var s = Utils.catenateArrayItems(m, ns, 'a');"),
 ];
 
@@ -310,6 +311,24 @@ fn directives_are_read_at_the_start_of_a_line_in_both_forms() {
     assert_eq!(includes, [("lib/a.jsxinc", 3, IncludeStatus::NotRead)]);
     assert_eq!(problems(&r), [("unknownDirective", Some(8), Some("#pragma")), ("unknownDirective", Some(9), Some("#!"))]);
     assert_eq!(r.needs, [Need::Language], "VectorCraft runs #targetengine");
+}
+
+#[test]
+fn the_engine_line_is_a_directive_the_language_has() {
+    let r = report("#engine library\nvar a = 1;\n");
+    let directives: Vec<_> = r.directives.iter().map(|d| (d.name, d.value.as_str(), d.line, d.form)).collect();
+    assert_eq!(directives, [("engine", "library", 1, "#")]);
+    assert!(problems(&r).is_empty(), "{:?}", problems(&r));
+    assert_eq!(feature(&r, "directive.other").map(|f| f.lines.clone()), Some(vec![1]));
+    assert_eq!(r.needs, [Need::Language]);
+    // A comment whose first word only starts with the name is a comment, as in a run.
+    let r = report("//@engine_version 2\n//@engine2\n//@target_app\nvar a = 1;\n");
+    assert!(r.directives.is_empty(), "{:?}", r.directives.iter().map(|d| d.name).collect::<Vec<_>>());
+    assert!(problems(&r).is_empty(), "{:?}", problems(&r));
+    // A class's private member with the name is not a preprocessor line.
+    let r = report("class Car {\n  #engine = 1;\n}\n");
+    assert!(r.directives.is_empty(), "{:?}", r.directives.iter().map(|d| d.name).collect::<Vec<_>>());
+    assert_eq!(problems(&r), [("newerSyntax", Some(1), Some("class")), ("newerSyntax", Some(2), Some("#engine"))]);
 }
 
 #[test]
@@ -688,6 +707,27 @@ fn export_variables_in_brackets_writes_a_file() {
     ));
     assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[3, 4][..]));
     assert_eq!(r.outside.iter().map(|o| (o.id, o.lines.as_slice())).collect::<Vec<_>>(), [("filesWritten", &[3, 4][..])]);
+}
+
+/// A document's `exportPerspectiveGridPreset` writes the file it is given, called directly or by its
+/// name in brackets, and an object of the script's own that defines the method writes nothing.
+/// `importPerspectiveGridPreset` adds to the saved presets, which are kept with the preferences.
+#[test]
+fn perspective_grid_preset_files_reach_outside_the_document() {
+    let r = report(concat!(
+        "var f = new File(p);\n",
+        "app.activeDocument.importPerspectiveGridPreset(f, 'Street');\n",
+        "app.activeDocument.exportPerspectiveGridPreset(f);\n",
+        "app.activeDocument['exportPerspectiveGridPreset'](f);\n",
+        "var local = {exportPerspectiveGridPreset: function () {}};\n",
+        "local.exportPerspectiveGridPreset(f);\n",
+        "app.activeDocument['importPerspectiveGridPreset'](f);\n",
+        "var n = app.activeDocument.importPerspectiveGridPreset;\n",
+    ));
+    assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[3, 4][..]));
+    assert_eq!(feature(&r, "file.read").map(|f| f.lines.as_slice()), Some(&[2, 7][..]));
+    let outside: Vec<_> = r.outside.iter().map(|o| (o.id, o.lines.as_slice())).collect();
+    assert_eq!(outside, [("filesWritten", &[3, 4][..]), ("preferences", &[2, 7][..])]);
 }
 
 /// A document's `exportForScreens` writes files into the folder it is given, called directly or by

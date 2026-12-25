@@ -412,6 +412,7 @@ const NOT_LOCATIONS: &[&str] = &[
     "offsetPath",
     "rotateByPath",
     "scaledPath",
+    "dontFillOpenPaths",
 ];
 
 /// Commands and the key in [`LOCATION_KEYS`] that, at the top of their params, names part of the
@@ -424,6 +425,7 @@ const DOCUMENT_PARTS: &[(&str, &str)] = &[
     ("text.createInPath", "path"),
     ("symbol.instance.setAppearance", "path"),
     ("symbol.instance.selectPart", "path"),
+    ("symbol.replace", "path"),
     ("object.objectsOnPath.attach", "path"),
     ("svgInteractivity.info", "files"),
     ("addon.cleanup.rejoin", "paths"),

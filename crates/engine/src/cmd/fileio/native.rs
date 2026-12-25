@@ -13,7 +13,7 @@ use vectorcraft_doc::Document;
 use vectorcraft_format::{PREVIEW_SIDE, SaveOptions};
 
 use super::super::{EngineError, Result, bad};
-use super::{Format, FormatOption};
+use super::{Encoded, Format, FormatOption, Note};
 
 /// The options `document.save` and the native encoder read.
 pub const OPTIONS: &[FormatOption] = &[
@@ -112,13 +112,13 @@ pub const AI_OPTIONS: &[FormatOption] = &[
         name: "editingData",
         ty: "boolean",
         default: "true",
-        description: "also carry an editing copy of the artwork in the form other apps that open .ai files read: layers and sublayers, groups, compound paths, paths, fills and strokes, colors, linear and radial gradients, patterns on a grid of tiles, swatches, artboards and which one is active, the transparency of objects and layers, objects' opacity masks, clipping groups and layers clipped by a path, embedded images with their pixels, linked images as placed files with a preview, point type, area type and type on a path as text, and symbols and their instances, with other type, other patterns, other clipping objects, other symbol instances and live objects as plain filled and stroked paths, freeform gradients, gradients along or across a stroke and gradients of more than 256 stops as their average color, gradients that dither or mix perceptually as classic ones, and gradient stops linked to global process colors as their colors (written only with every artboard, as Preserve Editing is)",
+        description: "also carry an editing copy of the artwork in the form other apps that open .ai files read: layers and sublayers, groups, compound paths, paths, fills and strokes, colors, linear and radial gradients, patterns (one whose tiles aren't a grid, or whose art reaches past the tile, as one repeat of its tiling), swatches, artboards and which one is active, the transparency of objects and layers, objects' opacity masks, clipping groups and layers clipped by a path, embedded images with their pixels, linked images as placed files with a preview (copies of images past 512 MB of image data in all are left out), point type, area type and type on a path as text, and symbols and their instances, with other type, pattern fills in pattern tiles and patterns whose repeat holds more than 20,000 objects, other clipping objects, other symbol instances and live objects as plain filled and stroked paths, freeform gradients as gradient meshes, gradients along or across a stroke as pieces of the stroke filled with linear gradients, gradients of more than 256 stops as their average color, gradients that dither or mix perceptually as classic ones, and gradient stops linked to global process colors as their colors (written only with every artboard, as Preserve Editing is)",
     },
     FormatOption {
         name: "aiVersion",
         ty: "string",
         default: "\"pdf\"",
-        description: "pdf (a PDF-compatible .ai carrying the VectorCraft document), 14 (the same file with its editing copy in the older form of version 14, for apps that don't read the newer one: artboard names are left out, linked images are embedded, strokes with a gradient or a width profile are written as filled outlines, strokes with an Art brush as the brush's art and gradient meshes with see-through points as their drawn look; it needs editingData and every artboard, at most 100 and together within 16,381 pt by 16,381 pt: an export refuses a choice that leaves some out, and a save writes them all; an error for a .ait template) or 7 (the legacy, PostScript-form .ai of version 7, which keeps layers, groups, compound paths and clipping groups in apps that read it; one file per artboard, transparent objects opaque; the other .ai options don't apply; an error for a .ait template)",
+        description: "pdf (a PDF-compatible .ai carrying the VectorCraft document), 16, 15 or 14 (the same file with its editing copy in the older form of that version, for apps that don't read the newer one: linked images are embedded; in 15 and 14, strokes with a gradient are written as filled outlines; in 14, artboard names are left out too, strokes with a width profile are written as filled outlines, strokes with an Art brush as the brush's art and gradient meshes with see-through points as their drawn look; each needs editingData and every artboard, at most 100 and together within 16,381 pt by 16,381 pt: an export refuses a choice that leaves some out, and a save writes them all; an error for a .ait template) or 7 (the legacy, PostScript-form .ai of version 7, which keeps layers, groups, compound paths and clipping groups in apps that read it; one file per artboard, transparent objects opaque; the other .ai options don't apply; an error for a .ait template)",
     },
     FormatOption {
         name: "transparentImages",
@@ -193,16 +193,30 @@ fn precision(cmd: &str, v: &Value) -> Result<u8> {
     Err(bad(cmd, format!("`{key}` must be a whole number between {min} and {max} (got {x})")))
 }
 
-/// The `.vectorcraft` file of `doc` with the options in `p`.
-pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result<Vec<u8>> {
+/// The warning of a file whose version can't hold a Pucker & Bloat amount of the document.
+const PUCKER_BLOAT_LIMITED: &str =
+    "the file's version can't hold Pucker & Bloat amounts past 100% either way: they are saved at 100%, and their art changes shape";
+/// The warning of a file whose version can't hold a Color Halftone radius of the document.
+const HALFTONE_LIMITED: &str =
+    "the file's version can't hold Color Halftone radii under 4 pt or over 127 pt: they are saved at 4 pt or 127 pt, and their dots change size";
+
+/// A warning for each kind of effect setting that the version of a file can't hold.
+fn limited_warnings(limited: vectorcraft_format::Limited) -> Vec<&'static str> {
+    let vectorcraft_format::Limited { pucker_bloat, halftone_radius } = limited;
+    [(pucker_bloat, PUCKER_BLOAT_LIMITED), (halftone_radius, HALFTONE_LIMITED)].into_iter().filter(|(on, _)| *on).map(|(_, text)| text).collect()
+}
+
+/// The `.vectorcraft` file of `doc` with the options in `p`, with a note for each kind of effect
+/// setting that its version can't hold.
+pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result<Encoded> {
     let mut out = Vec::new();
-    encode_to(cmd, f, doc, p, &mut out)?;
-    Ok(out)
+    let warnings = encode_to(cmd, f, doc, p, &mut out)?;
+    Ok(Encoded::one_with_notes(out, warnings.into_iter().map(Note::loss).collect()))
 }
 
 /// [`encode`], written to `w` as it is made ([`vectorcraft_format::save_to`]: give it a buffered
-/// writer).
-pub(super) fn encode_to(cmd: &str, f: &Format, doc: &Document, p: &Value, w: impl std::io::Write) -> Result<()> {
+/// writer) → its warnings.
+pub(super) fn encode_to(cmd: &str, f: &Format, doc: &Document, p: &Value, w: impl std::io::Write) -> Result<Vec<&'static str>> {
     let (mut so, extras) = save_options(cmd, f, doc, p)?;
     // Include Linked Files keeps placed documents' files; older versions get their art.
     let full = if so.version < vectorcraft_format::PLACED_SINCE {
@@ -240,7 +254,7 @@ pub(super) fn encode_to(cmd: &str, f: &Format, doc: &Document, p: &Value, w: imp
     // Without an Export for Screens folder outside the read roots.
     let native = super::access::with_readable_settings_folder(&native);
     so.pretty = so.pretty_fits(&native);
-    vectorcraft_format::save_to(&native, &so, w).map_err(|e| bad(cmd, e.to_string()))
+    vectorcraft_format::save_to(&native, &so, w).map(limited_warnings).map_err(|e| bad(cmd, e.to_string()))
 }
 
 /// `doc` with its path geometry rounded to `decimals` places, as [`vectorcraft_format::save_to`]

@@ -1,6 +1,6 @@
 //! Paste: a decoded craft-objects payload as a [`Clipboard`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{Affine, Point, Rect};
@@ -18,12 +18,23 @@ use super::super::Clipboard;
 use super::text;
 use super::write::ARROWHEAD_WIDTHS;
 
+/// The most swatches the paints of a paste link to, those made for spot inks included: VectorCraft's
+/// own limit. Paints of the others keep their colors without a link.
+pub(super) const MAX_LINKED: usize = 10_000;
+
+#[cfg(test)]
+thread_local! {
+    /// How many times [`Reader::has_swatch`] has looked a swatch up by name on this thread.
+    pub(super) static SWATCH_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) fn read(decoded: Decoded, destination: &Cms) -> (Clipboard, Report) {
     let fonts = crate::cmd::fonts::generation();
     let Decoded { mut payload, mut report } = decoded;
     let lifted = payload.lift_inline_tables(&mut report);
     let mut r = Reader {
         doc: Document::new(100.0, 100.0),
+        swatch_names: HashSet::new(),
         payload,
         report,
         next_id: 0,
@@ -59,7 +70,10 @@ pub(super) fn read(decoded: Decoded, destination: &Cms) -> (Clipboard, Report) {
     if let Some(children) = layer.children_mut() {
         *children = nodes;
     }
+    // The strokes have the scale of every transform they paste through.
+    layer.keep_strokes_in_range();
     r.doc.layers = vec![Arc::new(layer)];
+    r.limit_links();
     r.doc.fix_next_id();
     Clipboard::measure_read(&mut r.doc, fonts);
     let mut clip = Clipboard::from_document(&r.doc);
@@ -91,6 +105,8 @@ fn insert_after(nodes: &mut Vec<co::Node>, frame: co::NodeId, xf: Affine, node: 
 pub(super) struct Reader<'a> {
     /// Receives the swatches, images and text styles the nodes use.
     pub(super) doc: Document,
+    /// The names of `doc`'s swatches, which [`Self::add_swatch`] adds.
+    swatch_names: HashSet<String>,
     /// The payload's tables (its nodes are taken out).
     pub(super) payload: Payload,
     pub(super) report: Report,
@@ -130,9 +146,31 @@ impl Reader<'_> {
             .map(|s| Swatch { name: s.name.clone(), paint: self.paint(&s.paint, &mut 1.0, false), global: s.global, spot: s.spot })
             .collect();
         for s in list {
-            if !self.doc.swatches.iter().any(|d| d.name == s.name) {
-                self.doc.swatches.push(s);
+            if !self.has_swatch(&s.name) {
+                self.add_swatch(s);
             }
+        }
+    }
+
+    /// Whether the document has a swatch named `name`.
+    fn has_swatch(&self, name: &str) -> bool {
+        #[cfg(test)]
+        SWATCH_LOOKUPS.with(|n| n.set(n.get() + 1));
+        self.swatch_names.contains(name)
+    }
+
+    /// Adds `s`, whose name no swatch of the document has.
+    fn add_swatch(&mut self, s: Swatch) {
+        self.swatch_names.insert(s.name.clone());
+        self.doc.swatches.push(s);
+    }
+
+    /// Limits the swatches that the pasted paints link to ([`MAX_LINKED`]) and reports the links
+    /// removed, a spot ink's as a spot color.
+    fn limit_links(&mut self) {
+        let (_, cut) = self.doc.limit_linked_swatches(MAX_LINKED);
+        for s in self.doc.swatches.iter().filter(|s| cut.contains(&s.name)) {
+            self.report.drop_feature(if s.spot { Feature::SpotColour } else { Feature::Swatch });
         }
     }
 
@@ -403,7 +441,7 @@ impl Reader<'_> {
 
     /// The spot swatch of ink `ink`, made from `color` at `tint` when the document has none.
     fn spot_swatch(&mut self, ink: &str, color: &Colour, tint: f32) -> String {
-        if !self.doc.swatches.iter().any(|s| s.name == ink) {
+        if !self.has_swatch(ink) {
             // Recover the full ink in its own space before applying the profile transform.
             let full = if tint > 0.0 && tint < 1.0 {
                 let mut full = color.clone();
@@ -424,7 +462,7 @@ impl Reader<'_> {
             } else {
                 self.colour(color)
             };
-            self.doc.swatches.push(Swatch { name: ink.to_string(), paint: Paint::solid(full), global: true, spot: true });
+            self.add_swatch(Swatch { name: ink.to_string(), paint: Paint::solid(full), global: true, spot: true });
         }
         ink.to_string()
     }

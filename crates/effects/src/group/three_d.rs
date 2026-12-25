@@ -246,14 +246,36 @@ fn mask_follows(n: &Node) -> bool {
     !matches!(n.kind, NodeKind::Image(_) | NodeKind::SymbolInstance { .. }) && n.extras().mask.as_ref().is_some_and(|m| m.linked)
 }
 
+/// [`mask_follows`] for `n` once [`draw`] has drawn it: the art of a 3D effect of its own, a group that
+/// carries its mask, takes the place of a symbol instance too.
+fn drawn_mask_follows(n: &Node) -> bool {
+    let art = matches!(n.kind, NodeKind::SymbolInstance { .. }) && has_three_d(n);
+    mask_follows(n) || art && n.extras().mask.as_ref().is_some_and(|m| m.linked)
+}
+
+/// Does [`draw`] leave `n` as it is, a hidden object, a guide or one with crop marks or a Vector Halftone?
+fn stays(n: &Node) -> bool {
+    !n.visible || n.is_ruler_guide() || matches!(n.kind, NodeKind::Path { guide: true, .. }) || is_marked(n) || n.extras().measured_by_last
+}
+
 /// Does `n`, a visible member, have a 3D effect whose art [`draw`] makes, or hold a member that does?
 fn holds_three_d(n: &Node) -> bool {
-    if !n.visible || n.is_ruler_guide() || matches!(n.kind, NodeKind::Path { guide: true, .. }) || is_marked(n) || n.extras().measured_by_last {
+    holds_drawn(n, has_three_d, true)
+}
+
+/// [`holds_three_d`] with `has` for the 3D effect. With `disabled`, disabled opacity masks count too.
+fn holds_drawn(n: &Node, has: fn(&Node) -> bool, disabled: bool) -> bool {
+    if stays(n) {
         return false;
     }
-    has_three_d(n)
-        || mask_follows(n) && n.extras().mask.as_ref().is_some_and(|m| holds_three_d(&m.art))
-        || reshapes_three_d_members(n) && n.children().into_iter().flatten().skip(first_member(n)).any(|c| holds_three_d(c))
+    has(n)
+        || mask_holds_drawn(n, has, disabled)
+        || reshapes_three_d_members(n) && n.children().into_iter().flatten().skip(first_member(n)).any(|c| holds_drawn(c, has, disabled))
+}
+
+/// [`holds_drawn`] for the linked opacity mask of `n`.
+fn mask_holds_drawn(n: &Node, has: fn(&Node) -> bool, disabled: bool) -> bool {
+    drawn_mask_follows(n) && n.extras().mask.as_ref().is_some_and(|m| (disabled || !m.disabled) && holds_drawn(&m.art, has, disabled))
 }
 
 /// The 3D art of members is not used: it had no room ([`State::nodes`]), or an effect or the evaluation it
@@ -440,7 +462,7 @@ pub(crate) fn with_three_d_members_drawn<T>(doc: Option<&Document>, n: &Node, ev
         DRAWN.set(counts.0);
         DRAWN_PLACED.set(counts.1);
         DRAWN_IMAGES.set(counts.2);
-        crate::bake::set_nested_counts(nested);
+        crate::bake::restore_nested(nested);
         crate::reshape::set_inline_counts(inlines);
         note_members_left();
         keeping_three_d_members(|| evaluate(n))
@@ -450,17 +472,38 @@ pub(crate) fn with_three_d_members_drawn<T>(doc: Option<&Document>, n: &Node, ev
 /// Does `n`, a member with a 3D effect, draw its shaded faces for the effects of a group or layer around it
 /// in `doc`, which reshape paths and leave images unchanged?
 pub fn has_paths_only_effects_around(doc: &Document, n: &Node) -> bool {
+    reshaped_around(doc, n, |p| crate::rendered::reshapes_paths_only(&p.appearance.effects))
+}
+
+/// Does the linked opacity mask of `n`, a visible member in `doc`, hold an object that `renders`, with a 3D
+/// effect whose shaded faces the mask shows for the geometry effects of a group or layer around `n`? Every
+/// such effect takes the faces in a mask ([`draw`]). A disabled mask shows nothing.
+pub(crate) fn mask_shows_faces(doc: &Document, n: &Node, renders: fn(&Node) -> bool) -> bool {
+    mask_holds_drawn(n, renders, false) && reshaped_around(doc, n, |p| !crate::reshape::geometry_effects(p).is_empty())
+}
+
+/// Does `reshapes` hold for a group or layer around `n` in `doc` whose effects reshape the 3D art of the
+/// members in it? Not for a clipping path or the source art of a Shaper group, nor an object in one, nor for
+/// an object whose own 3D effect makes no art, such as one on a group that holds an image. The
+/// effects are taken as listed: one that cannot be applied in full, which leaves the 3D effects after those
+/// around them ([`with_three_d_members_drawn`]), counts too.
+fn reshaped_around(doc: &Document, n: &Node, reshapes: impl Fn(&Node) -> bool) -> bool {
+    if stays(n) {
+        return false;
+    }
     let up = doc.ancestry(n.id).unwrap_or_default();
-    let (mut around, mut kept) = (false, false);
+    let (mut around, mut kept, mut inside) = (false, false, n.id);
     for p in up.iter().rev().skip(1).filter_map(|id| doc.node(*id)) {
-        kept |= !reshapes_three_d_members(p);
+        let source = p.children().into_iter().flatten().take(first_member(p)).any(|c| c.id == inside);
+        inside = p.id;
+        kept |= source || !reshapes_three_d_members(p);
         // The effects of a group or layer whose members keep their 3D effects run before those.
         if kept && (has_pathfinder(p) || !crate::reshape::geometry_effects(p).is_empty()) {
             return false;
         }
-        around |= !kept && crate::rendered::reshapes_paths_only(&p.appearance.effects);
+        around |= !kept && reshapes(p);
     }
-    around
+    around && (!has_three_d(n) || crate::rendered::three_d_art(Some(doc), n, Build::Vector).is_some())
 }
 
 /// Run `f` as if the evaluation running had room for `left` more objects in the 3D art of members.

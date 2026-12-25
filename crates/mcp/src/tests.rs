@@ -958,13 +958,24 @@ fn fake_app() -> (String, std::thread::JoinHandle<Vec<Value>>) {
 
 /// [`fake_app`], answering `ui.dialog.confirm` with the error `refusal` when one is given.
 fn fake_app_refusing_confirm(refusal: Option<&'static str>) -> (String, std::thread::JoinHandle<Vec<Value>>) {
-    fake_app_with(refusal, true)
+    fake_app_with(refusal, SetAnswer::DialogAndResult)
 }
 
-/// [`fake_app_refusing_confirm`]. With `answers_in_set`, `ui.dialog.set {action}` also confirms or
-/// cancels the dialog and replies `{dialog, result}`, as the app does; without it the set ignores
-/// `action`, as an app that predates it does.
-fn fake_app_with(refusal: Option<&'static str>, answers_in_set: bool) -> (String, std::thread::JoinHandle<Vec<Value>>) {
+/// What a fake app does with the `action` of a `ui.dialog.set`.
+#[derive(Clone, Copy, PartialEq)]
+enum SetAnswer {
+    /// Confirms or cancels the dialog and replies `{dialog, result}`, as the app does.
+    DialogAndResult,
+    /// Confirms or cancels the dialog and replies null, the answer's own result, as 0.25.0 to 0.25.2 did.
+    Null,
+    /// Presses the button and replies with the dialog as it left it, as Find and Replace did in 0.25.3 to 0.27.0.
+    Pressed,
+    /// Ignores it and replies with the dialog alone, as an app that predates it does.
+    Ignored,
+}
+
+/// [`fake_app_refusing_confirm`], with `set_answer` for the `action` of a `ui.dialog.set`.
+fn fake_app_with(refusal: Option<&'static str>, set_answer: SetAnswer) -> (String, std::thread::JoinHandle<Vec<Value>>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     let h = std::thread::spawn(move || {
@@ -981,7 +992,11 @@ fn fake_app_with(refusal: Option<&'static str>, answers_in_set: bool) -> (String
                 "engine.execute" => json!({"ok": true, "result": {"echo": msg["params"]}}),
                 "ui.inspect" => json!({"ok": true, "result": {"tool": "selection"}}),
                 "ui.dialog.set" if !dialog_open => json!({"ok": false, "error": "no dialog open"}),
-                "ui.dialog.set" if answers_in_set && msg["params"].get("action").is_some() => {
+                "ui.dialog.set" if set_answer == SetAnswer::Null && msg["params"].get("action").is_some() => json!({"ok": true, "result": null}),
+                "ui.dialog.set" if set_answer == SetAnswer::Pressed && msg["params"].get("action").is_some() => {
+                    json!({"ok": true, "result": {"id": "7", "fields": {"action": "find"}}})
+                }
+                "ui.dialog.set" if set_answer == SetAnswer::DialogAndResult && msg["params"].get("action").is_some() => {
                     let dialog = json!({"echo": {"fields": msg["params"]["fields"]}});
                     match msg["params"]["action"].as_str() {
                         Some("confirm") if refusal.is_some() => json!({"ok": false, "error": refusal}),
@@ -1079,7 +1094,7 @@ fn answer_dialog_sets_fields_in_order_and_confirms_in_one_request() {
 /// then confirmed with its own `ui.dialog.confirm`.
 #[test]
 fn answer_dialog_confirms_separately_when_the_app_set_did_not_answer() {
-    let (addr, h) = fake_app_with(None, false);
+    let (addr, h) = fake_app_with(None, SetAnswer::Ignored);
     let mut s = Server::new(Box::new(Remote::connect(&addr, TOKEN).unwrap()));
     let set = json!([{"field": "copy", "value": true}]);
     let r = call(&mut s, 1, "answer_dialog", json!({"set": set, "action": "confirm"}));
@@ -1090,6 +1105,42 @@ fn answer_dialog_confirms_separately_when_the_app_set_did_not_answer() {
     let seen = h.join().unwrap();
     let methods: Vec<&str> = seen.iter().map(|m| m["method"].as_str().unwrap()).collect();
     assert_eq!(methods, ["ui.dialog.set", "ui.dialog.confirm"]);
+}
+
+/// Releases 0.25.0 to 0.25.2 answered the dialog in the set and replied null: no second confirm or
+/// cancel goes to the dialog open by then.
+#[test]
+fn answer_dialog_answers_once_when_the_app_set_replies_null() {
+    for action in ["confirm", "cancel"] {
+        let (addr, h) = fake_app_with(None, SetAnswer::Null);
+        let mut s = Server::new(Box::new(Remote::connect(&addr, TOKEN).unwrap()));
+        let set = json!([{"field": "choice", "value": "dontSave"}]);
+        let r = call(&mut s, 1, "answer_dialog", json!({"set": set, "action": action}));
+        assert_eq!(r["isError"], false, "{action}: {r}");
+        let reply: Value = serde_json::from_str(&text_of(&r)).unwrap();
+        assert_eq!(reply, json!({"dialog": null, "result": null}), "{action}");
+        drop(s);
+        let seen = h.join().unwrap();
+        let methods: Vec<&str> = seen.iter().map(|m| m["method"].as_str().unwrap()).collect();
+        assert_eq!(methods, ["ui.dialog.set"], "{action}");
+    }
+}
+
+/// Find and Replace in releases 0.25.3 to 0.27.0 pressed the button in the set and replied with the
+/// dialog alone: no second confirm follows, which would run Find.
+#[test]
+fn answer_dialog_presses_once_when_the_app_set_replies_with_the_pressed_dialog() {
+    let (addr, h) = fake_app_with(None, SetAnswer::Pressed);
+    let mut s = Server::new(Box::new(Remote::connect(&addr, TOKEN).unwrap()));
+    let set = json!([{"field": "action", "value": "replaceAll"}]);
+    let r = call(&mut s, 1, "answer_dialog", json!({"set": set, "action": "confirm"}));
+    assert_eq!(r["isError"], false, "{r}");
+    let reply: Value = serde_json::from_str(&text_of(&r)).unwrap();
+    assert_eq!(reply, json!({"dialog": null, "result": {"id": "7", "fields": {"action": "find"}}}));
+    drop(s);
+    let seen = h.join().unwrap();
+    let methods: Vec<&str> = seen.iter().map(|m| m["method"].as_str().unwrap()).collect();
+    assert_eq!(methods, ["ui.dialog.set"]);
 }
 
 /// When the app refuses the `ui.dialog.set`, the call is an error and nothing is confirmed.
@@ -1533,17 +1584,21 @@ fn signed_in_with(listener: &std::net::TcpListener, connect: crate::backend::Con
     })
 }
 
-/// Waits until the app's end of the remote's connection closed or wrote a line nobody asked for:
-/// another thread checks the connection until it is unusable and then reports it, and the test
-/// fails when no report comes within [`WAIT`].
+/// Waits until the app's end of the remote's connection closed or wrote a line nobody asked for.
 fn wait_until_unusable(remote: &Remote) {
+    wait_while_usable(|| remote.is_usable());
+}
+
+/// Waits until `is_usable` says a connection can't be used: another thread asks it until then and
+/// reports it, and the test fails when no report comes within [`WAIT`].
+fn wait_while_usable(is_usable: impl Fn() -> bool + Sync) {
     use std::sync::atomic::{AtomicBool, Ordering};
     let give_up = AtomicBool::new(false);
     let (unusable, seen) = std::sync::mpsc::channel();
     std::thread::scope(|scope| {
         scope.spawn(|| {
             while !give_up.load(Ordering::Relaxed) {
-                if !remote.is_usable() {
+                if !is_usable() {
                     let _ = unusable.send(());
                     return;
                 }
@@ -1770,6 +1825,7 @@ fn headless_methods_refuse_params_of_the_wrong_type() {
         ("ui.pointer", drag(json!([true])), "mods"),
         // A whole rectangle comes before the malformed event, and none of it is drawn.
         ("ui.pointer", after_rect(json!({"kind": "move", "x": "bad", "y": 0})), "x"),
+        ("ui.pointer", after_rect(json!({"kind": "move", "x": 1})), "y"),
         ("ui.pointer", after_rect(json!({"kind": "wiggle", "x": 0, "y": 0})), "wiggle"),
         ("ui.pointer", after_rect(json!({"kind": "move", "x": 1, "y": 1, "pressure": "bad"})), "pressure"),
         ("ui.pointer", after_rect(json!({"kind": "move", "x": 1, "y": 1, "holdMs": true})), "holdMs"),
@@ -2460,6 +2516,39 @@ fn shifted_grid_letters_during_a_drag_go_to_the_grid_tool() {
         let handled = serde_json::from_str::<Value>(&text_of(&r)).ok().is_some_and(|v| v["handledBy"] == "tool");
         assert_eq!(handled, tool, "{key} {mods}: {r}");
     }
+}
+
+/// A number key with the Paintbrush and a Bristle brush sets the brush's paint opacity, and with Cmd
+/// it still runs the command bound to it (Cmd+3 hides the selection).
+#[test]
+fn number_keys_set_a_bristle_brushs_paint_opacity() {
+    let mut s = server();
+    let r = call(&mut s, 1, "draw_shape", json!({"shape": "rectangle", "x": 100, "y": 100, "width": 50, "height": 50}));
+    assert_eq!(r["isError"], false, "{r}");
+    let r = call(&mut s, 2, "run_command", json!({"command": "brush.setCurrent", "params": {"name": "Bristle Round"}}));
+    assert_eq!(r["isError"], false, "{r}");
+    let r = call(&mut s, 3, "select_tool", json!({"tool": "paintbrush"}));
+    assert_eq!(r["isError"], false, "{r}");
+    let r = call(&mut s, 4, "press_key", json!({"key": "0"}));
+    assert_eq!(serde_json::from_str::<Value>(&text_of(&r)).unwrap()["handledBy"], "tool", "{r}");
+    let r = call(&mut s, 5, "press_key", json!({"key": "3", "mods": {"cmd": true}}));
+    assert_eq!(serde_json::from_str::<Value>(&text_of(&r)).unwrap()["command"], "object.hide", "{r}");
+    let r = call(&mut s, 6, "run_command", json!({"command": "brush.get", "params": {"name": "Bristle Round"}}));
+    assert_eq!(serde_json::from_str::<Value>(&text_of(&r)).unwrap()["opacity"].as_f64(), Some(100.0), "{r}");
+}
+
+/// While the perspective grid shows, 3 picks a plane and Cmd+3 still hides the selection.
+#[test]
+fn modified_plane_keys_keep_their_commands() {
+    let mut s = server();
+    let r = call(&mut s, 1, "draw_shape", json!({"shape": "rectangle", "x": 100, "y": 100, "width": 50, "height": 50}));
+    assert_eq!(r["isError"], false, "{r}");
+    let r = call(&mut s, 2, "run_command", json!({"command": "perspective.grid.show", "params": {"visible": true}}));
+    assert_eq!(r["isError"], false, "{r}");
+    let r = call(&mut s, 3, "press_key", json!({"key": "3"}));
+    assert_eq!(serde_json::from_str::<Value>(&text_of(&r)).unwrap()["handledBy"], "tool", "{r}");
+    let r = call(&mut s, 4, "press_key", json!({"key": "3", "mods": {"cmd": true}}));
+    assert_eq!(serde_json::from_str::<Value>(&text_of(&r)).unwrap()["command"], "object.hide", "{r}");
 }
 
 /// A click on one of two selected objects makes it the key object: `pointer_gesture` replies

@@ -492,6 +492,68 @@ fn hidden_rendered_members_give_no_warning() {
     }
 }
 
+/// The rendered 3D effect of an object in a member's linked opacity mask shows its faces under every geometry
+/// effect of the group, a Transform included, so the group has the warning for them. A mask that is not
+/// linked keeps its image, and a disabled one, or that of a hidden member, shows nothing.
+#[test]
+fn a_rendered_object_in_a_members_linked_mask_gives_its_group_the_warning() {
+    let params = serde_json::json!({"depth": 60, "position": "isometricTop", "render": {"mode": "rendered", "quality": "low"}});
+    for (what, linked, disabled, shown, effects, warning) in [
+        ("a Transform", true, false, true, vec![scaled(50.0)], Some(crate::rendered::PATHS_ONLY)),
+        ("an Offset Path", true, false, true, vec![offset_10()], Some(crate::rendered::PATHS_ONLY)),
+        ("no effect", true, false, true, vec![], None),
+        ("a mask that is not linked", false, false, true, vec![offset_10()], None),
+        ("a disabled mask", true, true, true, vec![offset_10()], None),
+        ("a hidden member", true, false, false, vec![offset_10()], None),
+    ] {
+        let rendered = square_with(4, vec![effect(crate::solids::EXTRUDE, params.clone())]);
+        let mut member = masked_by(square_with(3, vec![]), rendered, linked);
+        member.extras_mut().mask.as_mut().unwrap().disabled = disabled;
+        member.visible = shown;
+        let mut group = Node::group(NodeId(10), vec![Arc::new(member)]);
+        group.appearance.effects = effects;
+        let mut d = doc();
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, group).unwrap();
+        assert_eq!(crate::members_rendered_warning(&d, d.node(NodeId(10)).unwrap()).as_deref(), warning, "{what}");
+    }
+}
+
+/// The warning for an object in a linked opacity mask follows what is drawn: the mask of a symbol instance
+/// that draws the art of a 3D effect of its own shows the faces, a disabled mask inside a mask shows
+/// nothing, and the group's effects do not reach the mask of its clipping path or of a member whose 3D
+/// effect makes no art.
+#[test]
+fn the_warning_for_masks_follows_what_the_group_draws() {
+    let params = serde_json::json!({"depth": 60, "position": "isometricTop", "render": {"mode": "rendered", "quality": "low"}});
+    let rendered = || square_with(4, vec![effect(crate::solids::EXTRUDE, params.clone())]);
+    let instance = |effects: Vec<Effect>| {
+        let mut n = masked_by(instance_of(3, "s"), rendered(), true);
+        n.appearance.effects = effects;
+        Node::group(NodeId(10), vec![Arc::new(n)])
+    };
+    let mut inner = masked_by(square_with(5, vec![]), rendered(), true);
+    inner.extras_mut().mask.as_mut().unwrap().disabled = true;
+    let nested = Node::group(NodeId(10), vec![Arc::new(masked_by(square_with(3, vec![]), inner, true))]);
+    let clip = Node::path(NodeId(3), shapes::rectangle(Rect::new(0.0, 0.0, 400.0, 400.0)), Appearance::default());
+    let mut clipped = Node::group(NodeId(10), vec![Arc::new(masked_by(clip, rendered(), true)), Arc::new(square_with(6, vec![]))]);
+    clipped.set_clips(true);
+    let refused = with_effect(Node::group(NodeId(3), vec![Arc::new(image_node(7))]), extrude());
+    let refused = Node::group(NodeId(10), vec![Arc::new(masked_by(refused, rendered(), true))]);
+    for (what, group, warning) in [
+        ("a group of an image with a 3D effect", refused, None),
+        ("an instance with a 3D effect", instance(vec![extrude()]), Some(crate::rendered::PATHS_ONLY)),
+        ("an instance without one", instance(vec![]), None),
+        ("a disabled mask in a mask", nested, None),
+        ("the clipping path", clipped, None),
+    ] {
+        let mut d = doc_with_symbols(vec![("s", Node::group(NodeId(21), vec![Arc::new(square_with(1, vec![]))]))]);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, with_effect(group, offset_10())).unwrap();
+        assert_eq!(crate::members_rendered_warning(&d, d.node(NodeId(10)).unwrap()).as_deref(), warning, "{what}");
+    }
+}
+
 /// A rendered 3D effect on a hidden fill draws nothing, so neither the member nor the group around it has a
 /// warning for it.
 #[test]
@@ -607,4 +669,45 @@ fn export_reshapes_the_3d_art_of_members() {
     let solids = pieces.iter().filter(|c| !matches!(c.kind, NodeKind::Text(_)));
     let solid = solids.filter_map(|c| c.geometric_bounds()).reduce(|a, b| a.union(b)).unwrap();
     assert!((solid.x0 - source.x0 - 200.0).abs() < 1e-6, "{solid:?} from {source:?}");
+}
+
+/// Export builds the 3D art of a group's members once, also when the group holds type and none of it can
+/// stay type: type with a 3D effect, type in a group with one, and underlined type or a blend of paths
+/// beside a solid.
+#[test]
+fn export_builds_3d_art_once_when_no_type_stays_type() {
+    if skip_without_craft_fonts() {
+        return;
+    }
+    let type_with = |id: u64, underline: bool, effects: Vec<Effect>| {
+        let style = CharStyle { size: 24.0, fill: Paint::solid(Color::BLACK), underline, ..Default::default() };
+        let mut n = Node::new(NodeId(id), NodeKind::Text(Box::new(TextObject::point(Point::new(20.0, 60.0), "Type", style))));
+        n.appearance.effects = effects;
+        n
+    };
+    let solid = || square_with(2, vec![extrude()]);
+    let solid_group = with_effect(Node::group(NodeId(4), vec![Arc::new(type_with(3, false, vec![]))]), extrude());
+    let keys = [(5, 40.0), (6, 60.0)].map(|(id, y)| {
+        let mut key = square_with(id, vec![]);
+        key.transform(craft_geom::Affine::translate((0.0, y)), false);
+        Arc::new(key)
+    });
+    let blend = Node::new(NodeId(7), NodeKind::Blend { children: keys.to_vec(), spec: Default::default() });
+    for (what, members, kept) in [
+        ("type with a 3D effect", vec![type_with(3, false, vec![extrude()])], 0),
+        ("type in a group with a 3D effect", vec![solid_group], 0),
+        ("underlined type", vec![type_with(3, true, vec![]), solid()], 0),
+        ("a live object without type", vec![blend, solid()], 0),
+        ("type that stays type", vec![type_with(3, false, vec![]), solid()], 1),
+    ] {
+        let mut d = doc();
+        let layer = d.layers[0].id;
+        let group = Node::group(NodeId(10), members.into_iter().map(Arc::new).collect());
+        d.insert(Some(layer), 0, with_effect(group, effect("distort.transform", serde_json::json!({"moveH": 200})))).unwrap();
+        d.fix_next_id();
+        let (count, baked) = built(|| crate::bake_document(&d).unwrap());
+        let mut text = 0;
+        baked.walk(|n| text += usize::from(matches!(n.kind, NodeKind::Text(_))));
+        assert_eq!((count, text, three_d_left(&baked.layers[0])), (1, kept, 0), "{what}");
+    }
 }

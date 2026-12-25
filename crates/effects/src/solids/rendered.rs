@@ -51,11 +51,17 @@ pub fn rendered_warning(doc: &vectorcraft_doc::Document, n: &Node) -> Option<Str
 
 /// Why a member of `n`, a group or layer in `doc`, with a visible 3D effect in rendered mode draws shaded
 /// faces for the effects of `n` or of the groups and layers around it ([`rendered_warning`]). `None` when
-/// none does. A hidden member, and one in a hidden group or layer, draws nothing and does not count.
+/// none does. A hidden member, and one in a hidden group or layer, draws nothing and does not count. An
+/// object in the linked opacity mask of a member counts as well: every geometry effect of a group or layer
+/// around the member has the mask show its faces.
 pub fn members_rendered_warning(doc: &vectorcraft_doc::Document, n: &Node) -> Option<String> {
     fn draws_faces(doc: &vectorcraft_doc::Document, n: &Node) -> bool {
         let mut shown = n.children().into_iter().flatten().filter(|c| c.visible);
-        shown.any(|c| renders(c) && crate::group::has_paths_only_effects_around(doc, c) || draws_faces(doc, c))
+        shown.any(|c| {
+            renders(c) && crate::group::has_paths_only_effects_around(doc, c)
+                || crate::group::mask_shows_faces(doc, c, renders)
+                || draws_faces(doc, c)
+        })
     }
     let holds_members = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
     (holds_members && doc.is_visible(n.id) && draws_faces(doc, n)).then(|| PATHS_ONLY.into())
@@ -177,6 +183,9 @@ pub struct Lighting {
     pub diffusion: Vec<f64>,
     /// The ambient light, 0 to 2.
     pub ambient: f64,
+    /// The surroundings the solids reflect, scaled by `ambient`. The studio is drawn as even ambient
+    /// light alone.
+    pub environment: vectorcraft_three_d::Environment,
     /// Shading on: off, the solids show their paint unlit, as the shaded faces do.
     pub shade: bool,
     /// Shadows on: each light that lights the art casts shadows on the solids and on
@@ -276,6 +285,9 @@ fn render_layer(
     let mut scene = scene(meshes, lighting, layer, &m, textures).ok_or_else(too_large)?;
     let Measured { rect, cols, rows, samples: k, low, .. } = m;
     scene.ssaa = k;
+    if lighting.shade {
+        super::environment::reflect(&mut scene, lighting.environment).ok_or_else(too_large)?;
+    }
     #[cfg(test)]
     RASTERIZATIONS.with(|n| n.set(n.get() + 1));
     if scene.lights.iter().any(|l| l.shadow >= 0) {
@@ -558,7 +570,8 @@ fn clip(projection: MeshProjection, rect: Rect, z: [f64; 2]) -> Option<[[f32; 4]
 /// The scene of `meshes` with the projection, clip matrix and raster dimensions in `measured`: every triangle in world
 /// space (mesh space with y down, as the page is), opaque ones first, then
 /// those of see-through solids from back to front; one material for each mesh; one parallel light,
-/// casting shadows, for each of `lighting`'s lights. Shadow diffusion scales to the measured raster
+/// casting shadows, for each of `lighting`'s lights, and even ambient light without its
+/// environment ([`super::environment::reflect`]). Shadow diffusion scales to the measured raster
 /// pixels per point, including the samples per image pixel. With a `layer` other than [`Layer::All`] only the solid or the
 /// shadow plane it names is drawn, opaque, and only the solids that cast in that layer cast
 /// shadows; the other casting solids stay in the scene unseen. Zero-opacity solids add no triangles.
@@ -1041,7 +1054,7 @@ fn keep(key: u128, made: &Result<ImageObject, String>, sources: &[std::sync::Wea
 
 /// A 128-bit hash of everything a rendered image is made from: every mesh's points, normals,
 /// texture coordinates, triangles, color, material and projection, the lights, ambient light,
-/// shading, shadows and shadow plane, the render settings and the resolution, and the layer the image
+/// environment, shading, shadows and shadow plane, the render settings and the resolution, and the layer the image
 /// draws with the number of images the object draws (`layer`). Moving, turning or reshaping the
 /// object, or changing any setting, changes it; panning and redrawing do not.
 fn image_key(
@@ -1080,6 +1093,8 @@ fn image_key(
         [lighting.ambient, f64::from(u8::from(lighting.shade)), f64::from(u8::from(lighting.shadows)), lighting.lights.len() as f64]
             .into_iter()
             .for_each(&mut f);
+        let environment = lighting.environment;
+        [f64::from(environment.source() as u8), environment.rotation(), environment.intensity()].into_iter().for_each(&mut f);
         [settings.quality as f64, settings.resolution.unwrap_or(f64::NAN), f64::from(u8::from(settings.white)), ppi].into_iter().for_each(&mut f);
         settings.color_model.id().hash(&mut h);
         for source in sources {
@@ -1112,16 +1127,16 @@ pub(crate) fn takes<'a>(items: impl IntoIterator<Item = &'a vectorcraft_doc::App
 /// The lights a 3D effect with parameters `p` shades its faces with: Revolve's ([`crate::revolve_options`])
 /// for Revolve, the other effects' ([`super::view_options`]) otherwise.
 pub(crate) fn lighting(id: &str, p: &serde_json::Value) -> Lighting {
-    let (lights, ambient, shade) = if id == crate::REVOLVE {
+    let (lights, ambient, environment, shade) = if id == crate::REVOLVE {
         let o = crate::revolve_options(p);
-        (o.active_lights(), o.ambient, o.shade)
+        (o.active_lights(), o.ambient, o.environment, o.shade)
     } else {
         let v = super::view_options(p);
-        (v.active_lights(), v.ambient, v.shade)
+        (v.active_lights(), v.ambient, v.environment, v.shade)
     };
     let lit = lights.iter().any(|l| l.intensity > 0.0);
     let shadows = super::shadow::rendered_options(p, lit).is_some();
-    Lighting { lights, diffusion: vec![], ambient, shade, shadows, receiver: None }
+    Lighting { lights, diffusion: vec![], ambient, environment, shade, shadows, receiver: None }
 }
 
 /// The shadow settings a rendered image of a 3D effect with parameters `p` and lights `lighting`

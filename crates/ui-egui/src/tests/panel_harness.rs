@@ -35,6 +35,47 @@ pub(crate) fn previews_of(panel: &mut Panel, color: Color) -> usize {
     shapes.iter().filter(shows).count()
 }
 
+/// The "?" marks among `shapes`, each with the room inside the innermost outline around it: a well's inside, or the
+/// open middle of a ring. In the order fill, stroke for a pair or a row of chips: from the top left to the bottom right.
+pub(crate) fn mixed_marks(shapes: &[egui::Shape]) -> Vec<(Rect, Rect)> {
+    let opening = |mark: Rect| {
+        let outlines = shapes.iter().filter_map(|shape| match shape {
+            egui::Shape::Rect(r) if r.stroke.width > 0.0 && r.stroke.color.a() > 0 => Some(r),
+            _ => None,
+        });
+        // A mark can be beside the middle of its well: the well behind shows it where the one in front leaves room.
+        let around = outlines.filter(|r| r.rect.expand(1.0).contains_rect(mark)).map(|r| r.rect.shrink(r.stroke.width));
+        around.min_by(|a, b| a.height().total_cmp(&b.height())).expect("a mark is inside an outlined well")
+    };
+    let mut marks: Vec<_> = shapes
+        .iter()
+        .filter_map(|shape| match shape {
+            egui::Shape::Text(text) if text.galley.text() == "?" => Some(text.galley.mesh_bounds.translate(text.pos.to_vec2())),
+            _ => None,
+        })
+        .map(|mark| (mark, opening(mark)))
+        .collect();
+    marks.sort_by(|(a, _), (b, _)| (a.center().x + a.center().y).total_cmp(&(b.center().x + b.center().y)));
+    marks
+}
+
+/// Asserts that `shapes` show a mixed Fill and a mixed Stroke, each a "?", and that the stroke's is in the open middle
+/// of a ring, which leaves it less room than the fill's filled well.
+pub(crate) fn assert_mixed_fill_and_ring(shapes: &[egui::Shape], case: &str) {
+    let marks = mixed_marks(shapes);
+    let [(_, fill), (question, stroke)] = marks[..] else { panic!("{case}: a \"?\" for the fill and one for the stroke: {marks:?}") };
+    assert!(stroke.height() < 0.7 * fill.height(), "{case}: the stroke keeps its ring: {stroke:?} beside {fill:?}");
+    assert!(stroke.expand(1.0).contains_rect(question), "{case}: the \"?\" {question:?} is in the open middle {stroke:?}");
+}
+
+/// Asserts that `shapes` show one "?", the Stroke's: it has the room of the stroke's in `both`, the shapes of the same
+/// wells with a mixed Fill and a mixed Stroke ([`assert_mixed_fill_and_ring`]), and not that of the fill's.
+pub(crate) fn assert_only_the_stroke_mixed(shapes: &[egui::Shape], both: &[egui::Shape], case: &str) {
+    let (marks, both) = (mixed_marks(shapes), mixed_marks(both));
+    let ([(_, room)], [_, (_, stroke)]) = (&marks[..], &both[..]) else { panic!("{case}: one \"?\" beside two: {marks:?}, {both:?}") };
+    assert!((room.height() - stroke.height()).abs() < 0.5, "{case}: the \"?\" is the stroke's, in {stroke:?}: {room:?}");
+}
+
 /// The orange that [`duotone`]'s gradient starts from. Its channels are whole 8-bit values, which a preview's mesh keeps.
 const WARM: Color = Color::Rgb { r: 1.0, g: 0.2, b: 0.0 };
 
@@ -305,35 +346,51 @@ impl Panel {
         self.after();
     }
 
-    /// Clicks the item named `name` of the open menu, where a control of the panel may have the same name. A
-    /// picker's list (`ComboBox`, `Select`) shows its rows as list box options, so those are taken as menu items too.
-    pub(crate) fn click_menu_item(&mut self, name: &str) {
+    /// The item named `name` of the open menu in the latest frame, where a control of the panel may have the same name.
+    /// A row whose command has a checked state is a check box or radio item, checked or not. A picker's list
+    /// (`ComboBox`, `Select`) shows its rows as list box options, so those are taken as menu items too.
+    fn menu_item(&self, name: &str) -> Target {
         let tree = self.fixture.tree();
-        let item = [Role::MENU_ITEM, Role::LIST_BOX_OPTION]
+        let item = [Role::MENU_ITEM, Role::MENU_ITEM_CHECK_BOX, Role::MENU_ITEM_RADIO, Role::LIST_BOX_OPTION]
             .into_iter()
             .flat_map(|role| self.fixture.by_role(role))
             .find(|t| tree.name_of(t.node) == Some(name));
-        let item = item.unwrap_or_else(|| panic!("no menu item {name:?} in {:?}", self.names()));
-        let item = self.aim(name, item);
+        item.unwrap_or_else(|| panic!("no menu item {name:?} in {:?}", self.names()))
+    }
+
+    /// Clicks the item named `name` of the open menu ([`Panel::menu_item`]).
+    pub(crate) fn click_menu_item(&mut self, name: &str) {
+        let item = self.aim(name, self.menu_item(name));
         self.fixture.click(&item);
         self.after();
     }
 
-    /// The center of the item named `name` of the open menu in the latest frame, where a control of the panel may have
-    /// the same name.
-    pub(crate) fn menu_item_center(&self, name: &str) -> Pos2 {
-        let tree = self.fixture.tree();
-        let item = self.fixture.by_role(craft::ui::contract::Role::MENU_ITEM).into_iter().find(|t| tree.name_of(t.node) == Some(name));
-        let item = item.unwrap_or_else(|| panic!("no menu item {name:?} in {:?}", self.names()));
-        self.aim(name, item).center()
+    /// Narrows the room until the tab named `name` has no room in its strip, then picks it in the strip's More tabs menu.
+    pub(crate) fn pick_hidden_tab(&mut self, name: &str) {
+        for step in (1_u8..=15).rev() {
+            self.room(vec2(f32::from(step) * 20.0, ROOM.y)).frame();
+            self.frame();
+            if !self.shows_role(name, Role::TAB) {
+                break;
+            }
+        }
+        assert!(!self.shows_role(name, Role::TAB), "no room is too narrow for the tab {name:?}");
+        self.click("More tabs");
+        self.frame();
+        self.click_menu_item(name);
+        // The menu closes.
+        self.advance(1.0);
+        self.frame();
     }
 
-    /// Whether the item named `name` of the open menu takes input, where a control of the panel may have the same name.
+    /// The center of the item named `name` of the open menu ([`Panel::menu_item`]).
+    pub(crate) fn menu_item_center(&self, name: &str) -> Pos2 {
+        self.aim(name, self.menu_item(name)).center()
+    }
+
+    /// Whether the item named `name` of the open menu ([`Panel::menu_item`]) takes input.
     pub(crate) fn menu_item_enabled(&self, name: &str) -> bool {
-        let tree = self.fixture.tree();
-        let item = self.fixture.by_role(craft::ui::contract::Role::MENU_ITEM).into_iter().find(|t| tree.name_of(t.node) == Some(name));
-        let item = item.unwrap_or_else(|| panic!("no menu item {name:?} in {:?}", self.names()));
-        !tree.is_disabled_key(item.node)
+        !self.fixture.tree().is_disabled_key(self.menu_item(name).node)
     }
 
     /// Clicks the control of `role` named `name`, where nodes of other roles share the name (a section's region,
@@ -374,6 +431,15 @@ impl Panel {
     /// Gives the control named `name` the keyboard focus, as a screen reader's Focus action does.
     pub(crate) fn focus(&mut self, name: &str) {
         let target = self.find(name);
+        self.fixture.access(craft::ui::testing::focus::AccessActionKind::Focus, &target);
+        self.after();
+    }
+
+    /// [`Panel::focus`] on the control of `role` named `name`, where nodes of other roles share the name (a section's
+    /// region and its disclosure button).
+    pub(crate) fn focus_role(&mut self, name: &str, role: Role) {
+        self.frame();
+        let target = self.look_role(name, role);
         self.fixture.access(craft::ui::testing::focus::AccessActionKind::Focus, &target);
         self.after();
     }

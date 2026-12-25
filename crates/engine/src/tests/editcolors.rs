@@ -735,7 +735,7 @@ fn convert_to_cmyk_stores_an_opaque_rgb_image_as_cmyk() {
     let id = image_of(&mut s, px);
     let r = s.execute("edit.colors.toCMYK", &json!({})).unwrap();
     assert_eq!(r["changed"], 1);
-    let want: Vec<u8> = px.iter().flat_map(|p| ink_bytes(Color::rgb8(p[0], p[1], p[2]).in_model(vectorcraft_color::cms::Model::Cmyk))).collect();
+    let want: Vec<u8> = px.iter().flat_map(|p| ink_bytes(Color::rgb8(p[0], p[1], p[2]).separated())).collect();
     assert_eq!(inks_of(&s, id), Some(want), "the converted inks");
     let again = s.execute("edit.colors.toCMYK", &json!({})).unwrap();
     assert_eq!(again["changed"], 0, "a CMYK image has nothing to convert");
@@ -743,14 +743,180 @@ fn convert_to_cmyk_stores_an_opaque_rgb_image_as_cmyk() {
     assert_eq!(inks_of(&s, id), None, "one undo step restores the RGB image");
 }
 
-/// Convert to CMYK leaves an image with transparent pixels as RGB, keeping its alpha.
+/// The warning about one image that a conversion to CMYK leaves as it is.
+const KEPT_IMAGE: &str = "1 image that can't be stored as CMYK, such as one with transparent pixels, was left unchanged";
+
+/// Convert to CMYK, and Adjust Colors converting to CMYK with no ink moved, leave an image with
+/// transparent pixels as it is and say so, however often they run, and convert the other art.
 #[test]
-fn convert_to_cmyk_keeps_an_image_with_transparency_rgb() {
+fn convert_to_cmyk_leaves_an_image_with_transparency_as_it_is() {
+    let px = [[0, 255, 0, 255], [0, 0, 0, 0], [120, 60, 200, 255], [255, 255, 255, 128]];
+    for (cmd, p) in [
+        ("edit.colors.toCMYK", json!({"stroke": false})),
+        ("edit.colors.adjustBalance", json!({"mode": "cmyk", "c": 0, "convert": true, "stroke": false})),
+    ] {
+        let mut s = session();
+        let id = image_of(&mut s, px);
+        let steps = s.doc().unwrap().history.undo.len();
+        for run in ["first", "second"] {
+            let r = s.execute(cmd, &p).unwrap();
+            assert_eq!(r["changed"], 0, "{cmd}, {run} run");
+            assert_eq!(r["warning"], KEPT_IMAGE, "{cmd}, {run} run");
+            assert_eq!(r["warningDetails"], json!([KEPT_IMAGE]), "{cmd}, {run} run");
+        }
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps, "{cmd}: no undo step");
+        assert_eq!(pixels(&s, id), px, "{cmd}: the same pixels");
+
+        let r = rect(&mut s, json!("#00ff00"));
+        s.execute("select.all", &json!({})).unwrap();
+        assert_eq!(s.execute(cmd, &p).unwrap()["changed"], 1, "{cmd}: the rectangle alone");
+        assert!(matches!(fill_of(&s, r), Color::Cmyk { .. }), "{cmd}");
+        assert_eq!(pixels(&s, id), px, "{cmd}: the same pixels beside it");
+    }
+}
+
+/// An adjustment that moves an ink still changes an image with transparent pixels, which shows the
+/// new inks in RGB and keeps its alpha.
+#[test]
+fn adjust_colors_converting_to_cmyk_recolors_an_image_with_transparency() {
     let mut s = session();
     let id = image_node(&mut s);
-    s.execute("edit.colors.toCMYK", &json!({})).unwrap();
-    assert_eq!(inks_of(&s, id), None);
-    assert_eq!(pixels(&s, id)[3][3], 128, "alpha kept");
+    let r = s.execute("edit.colors.adjustBalance", &json!({"mode": "cmyk", "k": 50, "convert": true})).unwrap();
+    assert_eq!(r["changed"], 1);
+    assert!(r.get("warning").is_none(), "no image was left unchanged: {r}");
+    assert_eq!(inks_of(&s, id), None, "still RGB");
+    let px = pixels(&s, id);
+    let [c, m, y, k] = Color::rgb8(255, 0, 0).inks();
+    assert_eq!(px[0], Color::cmyk(c, m, y, k + 0.5).to_rgba8(1.0), "red with half black more");
+    assert_eq!(px[3][3], 128, "alpha kept");
+}
+
+/// Convert to CMYK, and Adjust Colors converting to CMYK with no ink moved, give an RGB color the
+/// inks Document Color Mode gives it, and leave the numbers of a CMYK color alone.
+#[test]
+fn conversions_to_cmyk_separate_as_document_color_mode_does() {
+    let ink = json!({"c": 12, "m": 34, "y": 56, "k": 7});
+    for hex in ["#53aadf", "#000000", "#cc2200"] {
+        let rgb = Color::from_hex(hex).unwrap();
+        let converted = |cmd: &str, p: Value| {
+            let mut s = session();
+            let own = rect(&mut s, ink.clone());
+            let id = rect(&mut s, json!(hex));
+            s.execute("select.all", &json!({})).unwrap();
+            let before = fill_of(&s, own);
+            s.execute(cmd, &p).unwrap();
+            assert_eq!(fill_of(&s, own), before, "{cmd}: the CMYK color keeps its numbers");
+            fill_of(&s, id)
+        };
+        let mode = converted("file.documentColorMode", json!({"mode": "cmyk"}));
+        assert_ne!(mode, rgb.in_model(vectorcraft_color::cms::Model::Cmyk), "{hex}: the profile-free formula gives other inks");
+        assert_eq!(converted("edit.colors.toCMYK", json!({})), mode, "{hex}: Convert to CMYK");
+        assert_eq!(converted("edit.colors.adjustBalance", json!({"mode": "cmyk", "convert": true})), mode, "{hex}: Adjust Colors");
+    }
+}
+
+/// Convert to CMYK separates a Lab color and puts a gray on black ink alone. Document Color Mode
+/// leaves both as they are.
+#[test]
+fn convert_to_cmyk_converts_the_lab_and_gray_colors_document_color_mode_leaves() {
+    let gray = Color::gray(0.4);
+    for (c, inks) in [(Color::lab(60.0, 30.0, 20.0), Color::lab(60.0, 30.0, 20.0).separated()), (gray, Color::cmyk(0.0, 0.0, 0.0, 0.4))] {
+        let converted = |cmd: &str, p: Value| {
+            let mut s = session();
+            let id = rect(&mut s, json!("#000000"));
+            s.edit("Fill", |d, _| {
+                d.node_mut(id).unwrap().appearance.set_fill(Paint::solid(c));
+                Ok(())
+            })
+            .unwrap();
+            s.execute(cmd, &p).unwrap();
+            fill_of(&s, id)
+        };
+        assert_eq!(converted("edit.colors.toCMYK", json!({})), inks, "{c:?}: Convert to CMYK");
+        assert_eq!(converted("file.documentColorMode", json!({"mode": "cmyk"})), c, "{c:?}: Document Color Mode");
+    }
+}
+
+/// Without Convert, an RGB color goes toward black or white as the look of its inks does, so a color
+/// beside one none of whose inks move stays beside it and full black and no ink reach the ends, also
+/// for a color no inks print.
+#[test]
+fn adjust_colors_without_convert_follows_the_look_of_the_inks() {
+    let adjusted = |rgb: [u8; 3], p: Value| {
+        let mut s = session();
+        let id = rect(&mut s, json!(Color::rgb8(rgb[0], rgb[1], rgb[2]).to_hex()));
+        s.execute("edit.colors.adjustBalance", &p).unwrap();
+        let fill = fill_of(&s, id);
+        assert!(matches!(fill, Color::Rgb { .. }), "{fill:?}");
+        fill.to_rgba8(1.0)
+    };
+    for rgb in [[0, 255, 0], [2, 255, 0], [0, 253, 2]] {
+        let got = adjusted(rgb, json!({"mode": "cmyk", "c": -1}));
+        assert!((0..3).all(|i| got[i].abs_diff(rgb[i]) < 12), "{rgb:?} becomes {got:?}");
+        let dark = adjusted(rgb, json!({"mode": "cmyk", "k": 100}));
+        assert!(dark[0].max(dark[1]).max(dark[2]) < 64, "{rgb:?} becomes {dark:?} under full black");
+        let light = adjusted(rgb, json!({"mode": "cmyk", "c": -100, "m": -100, "y": -100, "k": -100}));
+        assert!(light[0].min(light[1]).min(light[2]) > 250, "{rgb:?} becomes {light:?} without ink");
+    }
+}
+
+/// Adjust Colors moves the inks the color settings give an RGB color. A color and an image none of
+/// whose inks move keep their numbers, also a color no inks print, and record no undo step.
+#[test]
+fn adjust_colors_moves_the_inks_of_the_color_settings() {
+    let mut s = session();
+    let id = rect(&mut s, json!("#53aadf"));
+    let [c, m, y, k] = Color::rgb8(83, 170, 223).inks();
+    s.execute("edit.colors.adjustBalance", &json!({"mode": "cmyk", "y": 20, "convert": true})).unwrap();
+    assert_eq!(fill_of(&s, id), Color::cmyk(c, m, (y + 0.2).min(1.0), k));
+
+    let gray = rect(&mut s, json!({"gray": 50}));
+    s.execute("edit.colors.adjustBalance", &json!({"mode": "cmyk", "k": 20})).unwrap();
+    assert_eq!(fill_of(&s, gray), Color::gray(0.7), "a gray is black ink");
+
+    let green = rect(&mut s, json!("#00ff00"));
+    image_of(&mut s, [[0, 255, 0, 255], [255, 0, 0, 255], [83, 170, 223, 255], [255, 255, 255, 255]]);
+    s.execute("select.all", &json!({})).unwrap();
+    let steps = s.doc().unwrap().history.undo.len();
+    let r = s.execute("edit.colors.adjustBalance", &json!({"mode": "cmyk", "c": 0})).unwrap();
+    assert_eq!(r["changed"], 0, "{r}");
+    assert_eq!(fill_of(&s, green), Color::rgb8(0, 255, 0));
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps, "no undo step");
+}
+
+/// Convert to CMYK does not count a locked image it would leave as it is among the objects left out.
+#[test]
+fn convert_to_cmyk_does_not_count_a_locked_image_with_transparency() {
+    let mut s = session();
+    let id = image_node(&mut s);
+    s.execute("layer.setProps", &json!({"ids": [id.0], "locked": true})).unwrap();
+    rect(&mut s, json!("#ff0000"));
+    s.execute("select.all", &json!({})).unwrap();
+    let r = s.execute("edit.colors.toCMYK", &json!({"stroke": false})).unwrap();
+    assert_eq!(r["changed"], 1, "{r}");
+    assert_eq!(r["notChanged"], json!({"locked": 0, "hidden": 0}), "{r}");
+    assert!(r.get("warning").is_none(), "the image isn't one the command recolors: {r}");
+}
+
+/// The warning counts every object whose image is left as it is, also when two share the image, and
+/// follows the one about objects left out. `warningDetails` lists the two on their own.
+#[test]
+fn convert_to_cmyk_warns_of_each_image_it_leaves() {
+    let mut s = session();
+    image_node(&mut s);
+    s.execute("edit.duplicate", &json!({})).unwrap();
+    let hidden = rect(&mut s, json!("#ff0000"));
+    s.execute("layer.setProps", &json!({"ids": [hidden.0], "visible": false})).unwrap();
+    s.execute("select.all", &json!({})).unwrap();
+    let r = s.execute("edit.colors.toCMYK", &json!({})).unwrap();
+    let details = [
+        "Recolor completed; 1 hidden object was left unchanged",
+        "2 images that can't be stored as CMYK, such as ones with transparent pixels, were left unchanged",
+    ];
+    assert_eq!(r["warningDetails"], json!(details), "{r}");
+    assert_eq!(r["warning"], details.join(". "), "{r}");
+    let r = s.execute("edit.colors.toCMYK", &json!({"includeImages": false})).unwrap();
+    assert_eq!(r["warning"], details[0], "images out of scope aren't counted: {r}");
 }
 
 const CMYK_PX: [[u8; 4]; 4] = [[255, 0, 0, 0], [0, 128, 0, 0], [0, 0, 64, 32], [10, 20, 30, 40]];
@@ -952,6 +1118,41 @@ fn convert_to_cmy_reports_an_image_it_can_not_store_as_cmyk() {
     assert!(r["warning"].as_str().is_some_and(|w| w.starts_with("1 image that can't be stored as CMYK")), "{r}");
 }
 
+/// Recoloring a CMYK image without the memory for its inks is an error that leaves the document as
+/// it is; with the memory, its inks are recolored.
+#[test]
+fn recoloring_a_cmyk_image_without_the_memory_for_its_inks_is_an_error() {
+    for cmd in ["edit.colors.invert", "edit.colors.toCMY"] {
+        let mut s = session();
+        cmyk_image_of(&mut s, CMYK_PX);
+        let before = s.doc().unwrap().doc.clone();
+        let undo = s.doc().unwrap().history.undo.len();
+        let mut run = |room| vectorcraft_doc::cmyk::with_image_room(room, || s.execute(cmd, &json!({})));
+        // Four pixels of four inks.
+        let e = run(15).unwrap_err();
+        assert_eq!(e.to_string(), "the image is too large to read", "{cmd}");
+        assert_eq!(run(16).unwrap()["changed"], 1, "{cmd}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "{cmd}: one step, for the pass that ran");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().doc, before, "{cmd}");
+    }
+}
+
+/// Convert to CMYK, which leaves the inks of a CMYK image alone, is an error too when there isn't
+/// enough memory to read them, and isn't counted as an image that can't be stored as CMYK.
+#[test]
+fn converting_a_cmyk_image_to_cmyk_without_the_memory_for_its_inks_is_an_error() {
+    let mut s = session();
+    cmyk_image_of(&mut s, CMYK_PX);
+    let undo = s.doc().unwrap().history.undo.len();
+    let mut run = |room| vectorcraft_doc::cmyk::with_image_room(room, || s.execute("edit.colors.toCMYK", &json!({})));
+    assert_eq!(run(15).unwrap_err().to_string(), "the image is too large to read");
+    let r = run(16).unwrap();
+    assert_eq!(r["changed"], 0, "{r}");
+    assert!(r.get("warning").is_none(), "{r}");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo, "neither run is an undo step");
+}
+
 /// The reply lists the warning about objects left out and the one about images on their own as well
 /// as joined.
 #[test]
@@ -1010,6 +1211,27 @@ fn convert_to_cmy_takes_faint_black_out_of_a_deep_image() {
         assert_eq!(vectorcraft_doc::ppi::resolution(&new.bytes), Some((300.0, 150.0)), "{black}, {bits} bits: the resolution");
         if black <= 100 {
             assert_eq!(inks_of(&s, id).unwrap(), [100, 0, 20, 0, 0, 0, 0, 0]);
+        }
+    }
+}
+
+/// Convert to CMY and Convert to CMYK leave a 16-bit image as it is, and count it, when its alpha is
+/// just below the largest and rounds to 255 at 8 bits. An opaque one becomes a CMYK image.
+#[test]
+fn a_faint_16_bit_transparency_keeps_an_image_as_it_is() {
+    let deep = |alpha: u16| {
+        let img = image::ImageBuffer::from_pixel(2, 1, image::Rgba([0, u16::MAX, 0, alpha]));
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba16(img).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        vectorcraft_doc::ImageBlob::png(png)
+    };
+    for command in ["edit.colors.toCMY", "edit.colors.toCMYK"] {
+        for (alpha, changed) in [(65_500, 0), (u16::MAX, 1)] {
+            let mut s = session();
+            place_blob(&mut s, deep(alpha));
+            let r = s.execute(command, &json!({})).unwrap();
+            assert_eq!(r["changed"], changed, "{command}, alpha {alpha}: {r}");
+            assert_eq!(r.get("warning").is_some(), changed == 0, "{command}, alpha {alpha}: {r}");
         }
     }
 }
