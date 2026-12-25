@@ -30,9 +30,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use crate::arrow;
+use crate::segment_length::segment_length;
 use crate::{LineCap, LineJoin, StrokeAlign, StrokeLayer, WidthProfile};
 pub(crate) use craft_geom::bez::{kink, segments, subpaths, tangent, unit};
-use kurbo::{BezPath, ParamCurve, ParamCurveArclen, ParamCurveDeriv, ParamCurveNearest, PathEl, PathSeg, Rect, Shape};
+use kurbo::{BezPath, ParamCurve, ParamCurveDeriv, ParamCurveNearest, PathEl, PathSeg, Rect, Shape};
 
 pub(crate) use arrow::push_seg;
 pub use arrow::{Arrow, StrokePieces, cap_extent, stroke_pieces};
@@ -536,7 +537,7 @@ pub(crate) fn line_outline_pieces(line: &BezPath, st: &StrokeLayer, width: f64, 
         let (mut count, mut run) = (0, 0.0);
         for (i, s) in segs.iter().enumerate() {
             count += 1;
-            run += s.arclen(arclen_accuracy);
+            run += segment_length(s, arclen_accuracy);
             let full = (count >= per && run >= width) || (count >= MAX_RUN_SEGMENTS && run >= MIN_SPLIT_WIDTH);
             if full && i + 1 < n {
                 cuts.push(i + 1);

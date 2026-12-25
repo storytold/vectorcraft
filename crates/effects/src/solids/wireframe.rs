@@ -4,10 +4,10 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
-use craft_geom::kurbo::ParamCurveArclen;
-use craft_geom::{Anchor, CubicBez, FillRule, PathData, Point, SubPath};
+use craft_geom::{Anchor, CubicBez, FillRule, PathData, PathSeg, Point, SubPath};
 use serde_json::Value;
 use vectorcraft_doc::color::{Color, Paint};
+use vectorcraft_doc::segment_length::segment_length;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, LineJoin, Node, NodeId, RasterColorModel, StrokeLayer};
 use vectorcraft_three_d::{Facet, plane_lines};
 
@@ -487,7 +487,7 @@ fn keeps_edges(path: &PathData) -> bool {
         let drawn = p.subpaths.iter().filter(|sp| sp.anchors.len() >= 2);
         drawn
             .flat_map(|sp| (0..sp.segment_count()).map(|i| sp.segment(i)))
-            .map(|c| c.arclen(((c.p0.distance(c.p1) + c.p1.distance(c.p2) + c.p2.distance(c.p3)) * 1e-7).max(1e-12)))
+            .map(|c| segment_length(&PathSeg::Cubic(c), ((c.p0.distance(c.p1) + c.p1.distance(c.p2) + c.p2.distance(c.p3)) * 1e-7).max(1e-12)))
             .sum()
     };
     match craft_pathops::try_unite_all_with(&[(path, FillRule::EvenOdd)], 1e-6) {
