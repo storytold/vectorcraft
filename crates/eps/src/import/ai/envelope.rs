@@ -1400,11 +1400,11 @@ fn put_type(n: &mut Node, texts: &HashMap<NodeId, Node>) {
 }
 
 /// The visual box of what `n` draws when it shows, symbol instances measured by their art in `symbols`
-/// ([`Node::visual_bounds_with`]): the members of groups that are hidden or at 0% opacity, at any depth,
-/// add nothing to it.
+/// ([`Node::visual_bounds_with`]): the hidden members of groups, at any depth, add nothing to it. Those at
+/// 0% opacity do, as the group's own fills and strokes are drawn along them.
 pub(crate) fn shown_bounds(n: &Node, symbols: Option<&SymbolBoxes>) -> Option<Rect> {
     if let NodeKind::Group { clip: false, .. } = n.kind {
-        let shown = n.editing_children().iter().filter(|c| c.visible && c.opacity > 0.0);
+        let shown = n.editing_children().iter().filter(|c| c.visible);
         return n.visual_of_measured_members(shown.map(|c| (c.as_ref(), shown_bounds(c, symbols))), symbols);
     }
     match symbols {
