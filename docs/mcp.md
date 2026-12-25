@@ -12290,7 +12290,17 @@ Symbol copies with sampled colors become editable artwork, including nested symb
 or with visible effects on their own fills or strokes stay linked, and so do those in a clipping path, where a symbol
 instance adds nothing to the region. Both commands return their IDs, including copies
 in opacity masks, in `linkedSampledSymbols` and include a `warning` when this happens. Object Expand reports the
-final IDs after applying effects that make copies. Repeat Expand also keeps uncolored symbol copies linked.
+final IDs after applying effects that make copies. When Object Expand also expands a geometry effect of the Repeater
+itself or of a group around it, a sampled copy with a geometry effect on its own topmost fill or stroke, visible and
+with an opacity above 0, becomes the editable art it draws there. Such a copy stays linked when neither the
+Repeater nor a group around it that Object Expand expands has a geometry effect, and in these cases also when one has: a copy with a visible 3D effect (Extrude & Bevel, Inflate, Rotate or Revolve); a copy
+whose linked opacity mask, or that of an object in its art, holds an image, a symbol instance, a live object or type
+with inline graphics (a disabled mask counts too); a copy with an image in its art that has a linked opacity mask; a
+copy of a symbol inside that symbol's own art; and the copies past the 262,144 objects that the art of such copies, of
+the other symbol instances with geometry effects and of the images in the group can hold together. A copy of either kind
+stays only while the art around it does: when Object Expand makes an image of the Repeater or of a group around it for
+a raster effect such as Gaussian Blur, Feather or Inner Glow, the image takes the place of the copies in it, and the
+reply does not list them. A Drop Shadow or an Outer Glow goes below the art and leaves the copies. Repeat Expand also keeps uncolored symbol copies linked.
 Release and Expand accept `ids` to target specific Repeats; without `ids`, they use the selection. Target lists must not contain both a Repeat and one of its descendants. The panel footer targets only the displayed Repeater.
 Object › Repeat › Convert to Symbol Set (`object.repeater.toSymbolSet`, also a button and a menu row of the Repeater
 panel) replaces each selected Repeater, or each one in `ids`, by a symbol set that the symbolism tools can change: a group
@@ -13369,7 +13379,8 @@ that art holds stay instances; an instance that is a clipping path or in one, wh
 stays an instance too: one in an envelope there stays undistorted, and a repeat's copies with sampled colors stay
 linked; a hidden or locked instance's art stays hidden or locked), outlines type, turns live shapes into paths, turns gradient meshes, those in blends, repeats and envelopes included,
 into groups of flat-colored pieces in their place in the stacking order (as `object.mesh.expand` does) and bakes effects.
-Blends become groups of their steps, and the blends inside those steps also become groups. Blends in the opacity mask
+Blends become groups of their steps, and the blends inside those steps also become groups. Symbol instances in the
+steps stay instances, those in a placed document's art included. Blends in the opacity mask
 art of an expanded object stay live. If these blends would exceed the shared generation limit, Expand returns an error and leaves the artwork as it was.
 A mesh's perspective plane, Text Wrap and any effect that could not be baked stay on its group. The pieces are cut and
 colored as in SVG export. If the mesh has no see-through points, and neither it nor a group it is in has Text Wrap,
@@ -16080,8 +16091,8 @@ Pathfinder effects, or with a fill or stroke of its own that has geometry effect
 effects, is measured by its evaluated art. A blend, envelope or repeat whose objects have geometry effects is
 measured by its evaluated art, with those objects measured after their effects, which run before the geometry effects of
 the blend, envelope or repeat itself. The own effects of a blend, envelope, repeat, intertwine or placed document
-in the contents of an envelope are not drawn or measured, except the 3D effect of a blend, envelope or repeat when the envelope has Distort
-Appearance on. A 100 pt square without a stroke,
+in the contents of an envelope are drawn on the bent art and measured with it, except in a clipping path, which takes
+only the object's shape. A 100 pt square without a stroke,
 with Offset Path 10, measures 120 pt, and type with Outline Object is measured by its glyph outlines.
 Extrude & Bevel, Revolve, Inflate and Rotate are measured by their projected vector art, including effects on
 individual fills or strokes and geometry effects after projection. Groups and symbol instances include their
@@ -16101,17 +16112,34 @@ layer clips the effects of its own fills and strokes as well as those of its mem
 their editing bounds, and a fill or stroke at 0% opacity adds no reach unless it has an SVG filter or a Rasterize
 with a white background. Inner Glow and Feather paint inside the object, and shadows and glows at 0% opacity add no
 reach. A symbol instance is measured with the raster effects in its symbol's art, which keep their offsets and blurs
-when the instance is scaled. Raster effects in the source art of a repeat, blend or envelope, and on the fills and
-strokes of an area type's frame, are not measured, also in a symbol's art. Type measured by its glyphs (Measure Type by Glyph Bounds or Align to Glyph Bounds) keeps
+when the instance is scaled. A blend, envelope or repeat is measured with the raster effects on the steps, bent art
+and copies it draws, and area type and type on a path with those on the type's frame or path, also
+when the type clips a group and in a symbol's art. A raster effect on a fill or stroke of type in a blend, a repeat or a
+symbol's art adds reach where the type is drawn as outlines: on type with a geometry effect, a 3D effect other than
+Revolve or a perspective, in a group with a geometry effect, a 3D effect or a Pathfinder effect that cuts its members, in a
+Repeater with a distorted boundary, and when the blend or repeat, or a symbol instance whose art holds it, has a
+perspective or an effect of its own other than Crop Marks and Vector Halftone. A geometry or raster effect on the
+symbol instance's fill or stroke also outlines the type. An envelope always draws its type as outlines. An Intertwine
+group is measured with its raster effects in an envelope, which draws them, and outside one only when it has Vector
+Halftone, a color adjustment or a 3D effect, which draw the group with its other effects. The copies of a Repeater that
+clips them add no reach past its boundary, or past the shape a distorted boundary takes, and the Repeater's own
+effects, such as a Drop Shadow, still do. An object that holds
+Rasterize images on white, SVG filters or Radial Blurs is measured in several passes. In one pass, evaluating blends,
+envelopes and repeats makes at most 131,072 objects, not counting those with a geometry or 3D effect or a perspective
+of their own, and the art of at most 4,096 symbol instances is measured. All the passes together take at most
+2,097,152 units of work: 1 for each pass, for each blend, envelope or repeat evaluated and for each object that one
+makes, and 32 for each symbol instance whose art is measured. Past any of these limits the others are measured without
+the raster effects in them, and `object.setBounds` with a `width` or `height` returns an error. With only `x` or `y` it
+moves the object by the box measured without those effects.
+Type measured by its glyphs (Measure Type by Glyph Bounds or Align to Glyph Bounds) keeps
 the ink of its glyphs without the reach of its raster effects. Shadows and glows are cast by the art and the shadows
 and glows before them. Blurs and filters change the art separately. A 100 pt square with
 a Drop Shadow at X and Y Offset 7 pt and Blur 5 pt measures 112 pt. The Blur distance is VectorCraft's measure of how far the blur reaches; the
 [Drop Shadow options](https://helpx.adobe.com/illustrator/using/drop-shadows-glows-feathering.html) describe it as
 the distance from the shadow's edge where blurring occurs. The members of a clipping group with effects of its own
 are cut to the filled area of the clipping path, or to its box when comparing them takes more than 1,048,576 edges
-of the path. In one object, the art of at
-most 4,096 symbol instances is measured with its geometry, 3D or raster effects, and the other instances are measured
-without them. Instances of a symbol that have the same scale, angle and shear count once for its shadows, glows and blurs,
+of the path. The limit of 4,096 symbol instances also holds for those measured with geometry or 3D effects, and the
+other instances are measured without them. Instances of a symbol that have the same scale, angle and shear count once for its shadows, glows and blurs,
 and not at all when another object of the selection was measured with one like them before.
 An instance counts separately when it or the art has geometry or 3D effects, when the art has a Rasterize or an SVG
 filter, when the instance has paint overrides, scaled art strokes or a perspective projection, or when it or an
@@ -18508,7 +18536,9 @@ clipping path (give the clip group's id instead), a clipped layer's clipping pat
 in a locked layer or group or on a locked artboard, and an object that is hidden or in a hidden layer or group, are
 refused, and nothing changes. The nearest clip group or clipped layer around each object must be the same one, or
 none for all of them; objects clipped differently are refused, and nothing changes. `clipBounds: [x0, y0, x1, y1]` (points, y down)
-keeps only the part of the art's area inside that rectangle; a rectangle that misses the art is refused.
+keeps only the part of the art's area inside that rectangle; a rectangle that misses the art is refused, also when it
+holds a guide or a template layer and the objects have other art. The gap between the members of a group or layer that
+does not clip and has no effects, fills or strokes of its own holds no art; any other object counts as its whole box.
 Dimensions within floating-point error of a whole pixel use that whole pixel count; other fractional dimensions
 round up. The result's
 `imageId` is the image, which is `id` itself unless `clippingMask` put the image in a clip group.
@@ -18522,7 +18552,11 @@ paths, type and other art stay editable. It takes the options of Object › Rast
 (`document`, `grayscale` or `bitmap`), `useDocumentResolution` (true by default: the resolution above) or
 `resolution` (1 to 2400 ppi), `background` (`transparent` by default, or `white`), `antiAlias` (`art`, `type` or
 `none`), `clippingMask` and `addAround` (points). The image covers the object's bounds and the room around them,
-its first pixel at their top-left corner. Both `object.rasterize` and the effect measure the art as drawn: with its
+its first pixel at their top-left corner. Guides and template layers in the object that the view or an
+export leaves out do not count in those bounds, and `object.rasterize` always leaves them out. When there is no
+other art, the effect draws no image, and `object.rasterize` makes a blank image the size of those guides and template
+layers with the room around them. The dots that an inverted Vector Halftone fills blank paper with are other art, also
+over those items. Both `object.rasterize` and the effect measure the art as drawn: with its
 geometry effects, its brush art and its raster effects. The effects above Rasterize in the stack, shadows included,
 are part of the image, and the shadows and glows below it are cast by the image. The canvas and raster exports (PNG,
 JPEG and the others) draw an image of up to 8.4 million pixels, at most 32,768 a side, on its own grid and then at the
@@ -18748,9 +18782,13 @@ Saving the file in the app updates the open documents that place it. `links.embe
 turns one into the editable copy placing without link gives, its symbols, patterns, swatches and images joining
 the document; so does `object.expand`. The copy of a document cropped to its artboard or page is clipped to it
 everywhere. The copy of a document placed at the bounds of its art is clipped to the placed document's frame in a
-clipping path, by which the path keeps clipping. A tint or gradient swatch linked to a swatch that the document defines
-differently joins without that link. Another editable copy of the file uses the swatches, images, patterns and
-brushes that the first one brought. The strokes, effects, pattern tiles and opacity masks in the art of its symbols
+clipping path, by which the path keeps clipping. `object.expand` turns a blend that holds placed documents into its
+steps first, so each step is an editable copy placed as the canvas draws it. The objects of those copies count toward
+the generation limit that the blends share (see Expand). A tint or gradient swatch linked to a swatch that the document
+defines differently joins without that link. Another editable copy of the file uses the swatches, images, patterns and
+brushes that the first one brought.
+
+The strokes, effects, pattern tiles and opacity masks in the art of the file's symbols
 take the size and place of the placed art. When the placement scales width and height by different amounts, stroke
 widths and the distances of effects take the mean scale, the square root of the two multiplied, so a Transform effect
 that moves art along one axis can leave it in another place than the placed file shows. A symbol whose art changes
@@ -18760,6 +18798,18 @@ symbols that show it, for instances turned or sized differently. It is refused w
 file, when those extra definitions hold more objects or path anchors than a file may, with type, meshes, appearances
 and other object data counted as the anchors they take the memory of, or when the symbols are drawn in over 65,536
 turns and sizes, or in fewer when their art holds many instances (VectorCraft's own limits).
+
+`object.expand` fits the symbols of a file to all the copies it makes of that file together, the steps of blends
+included, and copies for which a symbol draws the same share its definition. The strokes in a symbol's art scale with
+each step without another definition. Effect distances and the size of a symbol with 9-slice guides need a definition
+for each scale, and pattern tiles and unlinked opacity masks one for each place, turn or size. The limits
+above are then for all those copies together, and the turns and sizes are counted for each copy. When the copies
+differ in place, turn or size, or only some of them are in the art of symbol instances that Expand expands, the limit
+is 4,096 definitions besides one for each symbol of the file. Otherwise it stays 1024. Expand makes the copies in the
+art of those instances last. When the other copies all have one place, turn and size, they are still limited to 1024,
+and the 4,096 is for them and the copies in the instances' art together. A definition that copies in the
+art of those instances and other copies both need counts twice. Past a limit, Expand returns an error and leaves the
+artwork as it was: expand fewer copies at once, or a blend with fewer steps.
 
 `links.info {metadataOnly: true}` returns a placed document's stored `id`, `fileName`, `format`,
 `document: true`, `pageWidth`, `pageHeight`, and optional `page`. It does not read or check the source file,

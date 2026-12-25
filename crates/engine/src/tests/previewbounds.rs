@@ -1244,6 +1244,30 @@ fn blends_envelopes_and_repeats_are_measured_with_the_geometry_effects_of_their_
 }
 
 #[test]
+fn blends_envelopes_and_repeats_are_measured_with_the_raster_effects_of_their_objects() {
+    // Each 100 pt square casts a shadow without blur 30 pt below it.
+    let shadowed = |s: &mut Session, x: f64| square_with(s, x, "stylize.dropShadow", shadow(0.0, 30.0, 0.0), None);
+    let makes = [
+        ("object.repeat.grid", json!({})),
+        ("object.blend.make", json!({"steps": 1})),
+        ("object.envelope.makeWithWarp", json!({"style": "arc", "bend": 0})),
+    ];
+    for (command, params) in makes {
+        let mut s = session();
+        let mut ids = vec![shadowed(&mut s, 0.0).0];
+        if command == "object.blend.make" {
+            ids.push(shadowed(&mut s, 200.0).0);
+        }
+        run(&mut s, "select.set", json!({"ids": ids}));
+        let id = NodeId(run(&mut s, command, params)["id"].as_u64().unwrap());
+        let plain = s.transform_bounds(&[id]).unwrap();
+        preview(&mut s, true);
+        let v = s.transform_bounds(&[id]).unwrap();
+        assert!(near(v, Rect::new(plain.x0, plain.y0, plain.x1, plain.y1 + 30.0), 1e-6), "{command}: {v:?}, without the shadows {plain:?}");
+    }
+}
+
+#[test]
 fn an_object_has_the_art_of_at_most_4096_symbol_instances_drawn() {
     // Symbol S0 is a filled 10 pt square with Offset Path 1, drawn from -1 to 11. Each of S1 to S12
     // holds two instances of the symbol before it, the second 20 × 2^(k - 1) pt to the right, so an
