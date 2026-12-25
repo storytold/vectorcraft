@@ -29,8 +29,9 @@
 //! - When text selected through its story comes to be in another text frame, that frame is selected
 //!   in place of the one that selecting the text selected, and the other selected objects stay
 //!   selected. When that frame cannot be selected, neither the text nor the frame it was in is
-//!   selected any more. The current layer and the default fill and stroke stay as they are.
-//!   The steps of one batch act on the objects that were selected before the text moved.
+//!   selected any more, also when the frame it was in was selected as an object before the text.
+//!   The current layer and the default fill and stroke stay as they are. The steps
+//!   of one batch act on the objects that were selected before the text moved.
 //! - Selecting text changes no document and makes no undo step. The Type tool selects the text when
 //!   the run ends without an error, when the text's document is the active one then.
 //! - The text the person has selected in the active document when the run starts, or the insertion
@@ -266,9 +267,10 @@ pub(in crate::script::dom) fn settle(h: &Host) -> std::result::Result<(), HostEr
 }
 
 /// Selects `frame`, which the text of `held` is in now, in place of the frame that selecting the
-/// text selected. No text is selected any more when `frame` cannot be selected. The journal holds
-/// the change, and the current layer, the default fill and stroke and the other selected objects
-/// stay as they are. → whether the text is still selected.
+/// text selected. When `frame` cannot be selected, neither the text nor the frame it was in is
+/// selected any more, also when that frame was selected as an object before the text. The journal
+/// holds the change, and the current layer, the default fill and stroke and the other selected
+/// objects stay as they are. → whether the text is still selected.
 fn follow_to(h: &Host, doc: Doc, held: Held, frame: NodeId) -> std::result::Result<bool, HostError> {
     let item = with_doc(h, doc, |_, st| super::super::item_ref(h, st, frame));
     let selectable = match super::super::selection_ids(h, doc, &item) {
@@ -279,7 +281,7 @@ fn follow_to(h: &Host, doc: Doc, held: Held, frame: NodeId) -> std::result::Resu
     // A frame in a selected group is selected with it.
     let own = selectable && with_doc(h, doc, |_, st| !st.selection.contains_object(&st.doc, frame));
     let mut selection = held.objects.clone();
-    if held.own {
+    if held.own || !selectable {
         selection.remove(held.frame);
     }
     if own {
