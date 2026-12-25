@@ -213,7 +213,17 @@ impl Exporter<'_> {
         let image_left_out = self.image_left_out.replace(false);
         let (brush_plate, brush_colors) = (self.brush_plate.take(), self.brush_colors.take());
         let shared_masks = std::mem::take(&mut self.shared_masks);
+        // Blending in the art doesn't reach the backdrop. An isolated group keeps it in, also where no
+        // backdrop is drawn: `crate::import_mask::mask_spec` takes a rectangle under art that blends
+        // outside such a group for the backdrop.
+        let apart = self.mask_art_blends(&m.art);
+        if apart {
+            ms.push_isolated();
+        }
         self.node(&mut ms, &m.art, page, true);
+        if apart {
+            ms.pop();
+        }
         (self.ink_colors, self.rich_black) = (ink_colors, rich_black);
         self.tagging = tagging;
         self.shared_masks = shared_masks;
