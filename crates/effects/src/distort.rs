@@ -3,10 +3,11 @@
 use craft_geom::kurbo::ParamCurveArclen;
 use craft_geom::{Affine, Anchor, ParamCurve, PathData, Point, Rect, SubPath, Vec2};
 use craft_pathops::addons::pathtools::insert_at;
-use serde_json::Value;
+use serde_json::{Map, Value};
+use vectorcraft_doc::{Appearance, Effect};
 
 use crate::util::{
-    catmull_rom, fit_piece, flag, map_handles_within, map_nonlinear_within, mean_size, noise, normal_at, num, pieces, seed, seg_cubic, smooth_points,
+    catmull_rom, fit_piece, flag, map_handles_within, map_nonlinear_within, mean_size, noise, normal_at, num, pieces, seed, smooth_points,
 };
 
 fn diag(b: Rect) -> f64 {
@@ -47,34 +48,20 @@ pub(crate) fn free_distort_corners(b: Rect, p: &Value) -> [Point; 4] {
     c.map(|q| Point::new(b.x0 + q.x * w, b.y0 + q.y * h))
 }
 
-/// Pucker & Bloat: anchors move toward (bloat) or away from (pucker) the centre, handles the
-/// opposite way.
+/// Pucker & Bloat: each anchor moves `amount` percent of its way to the center of `b` (away from it
+/// for a negative amount, Pucker), and each handle as far the other way. A straight segment's
+/// handles lie on its anchors, so it bends too.
 pub fn pucker_bloat(path: &PathData, b: Rect, amount: f64) -> PathData {
     let a = amount.clamp(-200.0, 200.0) / 100.0;
     if a == 0.0 {
         return path.clone();
     }
     let c = b.center();
-    // Lines have retracted handles: give them handles at 1/3 before distorting so they bulge.
-    {
-        let mut res = path.clone();
-        for (si, sp) in res.subpaths.iter_mut().enumerate() {
-            let n = sp.anchors.len();
-            let segs = sp.segment_count();
-            let orig = &path.subpaths[si];
-            for i in 0..segs {
-                let cub = seg_cubic(orig, i);
-                let j = (i + 1) % n;
-                sp.anchors[i].h_out = cub.p1;
-                sp.anchors[j].h_in = cub.p2;
-            }
-            for an in &mut sp.anchors {
-                let p = an.p;
-                *an = Anchor::with_handles(p.lerp(c, a * 0.5), an.h_in.lerp(c, -a * 0.5), an.h_out.lerp(c, -a * 0.5));
-            }
-        }
-        res
+    let mut res = path.clone();
+    for an in res.subpaths.iter_mut().flat_map(|sp| &mut sp.anchors) {
+        *an = Anchor::with_handles(an.p.lerp(c, a), an.h_in.lerp(c, -a), an.h_out.lerp(c, -a));
     }
+    res
 }
 
 /// Most points Roughen resamples one segment into.
@@ -190,10 +177,10 @@ pub(crate) fn transform_offsets(ps: &[Value], path: &PathData) -> Option<Vec<Vec
 }
 
 /// Largest scale (%) and move (pt) the Transform effect takes.
-const MAX_SCALE: f64 = 100_000.0;
-const MAX_MOVE: f64 = 1.0e7;
+pub(crate) const MAX_SCALE: f64 = 100_000.0;
+pub(crate) const MAX_MOVE: f64 = 1.0e7;
 /// The Transform effect's copies stop before one reaches further than this (pt) from the origin.
-const MAX_REACH: f64 = 1.0e9;
+pub(crate) const MAX_REACH: f64 = 1.0e9;
 /// Most anchors a Transform effect's copies make of a path, the original included: 1000 copies of
 /// a 2000-anchor path. Stacked Transform effects multiply their copies (three of 1000 copies make
 /// a thousand million of one square), so the limit is on the result, not on each effect's count.
@@ -300,21 +287,228 @@ pub(crate) fn transform_map(b: Rect, p: &Value, seed: u64) -> (Affine, usize) {
 
 /// The one transformation of the Transform effect with params `p` on an object of bounds `b`
 /// (the reference point lies on them, with the room of the raster effects before the effect that `p`
-/// holds, [`crate::raster::reference_box`]; `seed` for Random), whatever Transform Objects says.
-/// Each copy applies it once more to the last.
+/// holds, [`crate::raster::reference_box`], unless [`pin_reference`] found it; `seed` for Random),
+/// whatever Transform Objects says. Each copy applies it once more to the last.
 pub(crate) fn transform_affine(b: Rect, p: &Value, seed: u64) -> Affine {
     let random = flag(p, "random", false);
     // The share (0..1) of value `k` applied.
     let share = |k: u64| if random { (noise(seed, k, 0, 0) + 1.0) / 2.0 } else { 1.0 };
     let scale = |key: &str, k: u64| 1.0 + (num(p, key, 100.0).clamp(-MAX_SCALE, MAX_SCALE) / 100.0 - 1.0) * share(k);
-    let moved = |key: &str, k: u64| num(p, key, 0.0).clamp(-MAX_MOVE, MAX_MOVE) * share(k);
     let reflect = |key: &str| if flag(p, key, false) { -1.0 } else { 1.0 };
-    let o = craft_geom::reference_point(crate::raster::reference_box(b, p, seed), num(p, "reference", 4.0).clamp(0.0, 8.0) as usize).to_vec2();
+    let on_box = || craft_geom::reference_point(crate::raster::reference_box(b, p, seed, Affine::IDENTITY), reference(p));
+    let o = pinned_reference(p).unwrap_or_else(on_box).to_vec2();
+    let m = move_values(p);
+    let mut moved = Vec2::new(m.x * share(2), m.y * share(3));
+    if let Some(map) = move_map(p) {
+        moved = mapped_move(map, moved);
+    }
+    let (h, v) = if flag(p, SCALE_SHARES_SWAPPED, false) { (1, 0) } else { (0, 1) };
     // Reflect X flips the x coordinates (left to right), Reflect Y the y coordinates.
-    Affine::translate(Vec2::new(moved("moveH", 2), moved("moveV", 3)) + o)
+    Affine::translate(moved + o)
         * Affine::rotate(-(num(p, "rotate", 0.0) * share(4)).to_radians())
-        * Affine::scale_non_uniform(scale("scaleH", 0) * reflect("reflectX"), scale("scaleV", 1) * reflect("reflectY"))
+        * Affine::scale_non_uniform(scale("scaleH", h) * reflect("reflectX"), scale("scaleV", v) * reflect("reflectY"))
         * Affine::translate(-o)
+}
+
+/// The parameter of a Transform effect in placed art that holds the linear map `[a, b, c, d]` its
+/// move goes through once Random has taken its shares ([`crate::placed`]).
+pub(crate) const MOVE_MAP: &str = "moveMap";
+/// The parameter of a Transform effect in placed art whose horizontal and vertical scales have
+/// changed places: with Random on, their shares do too.
+pub(crate) const SCALE_SHARES_SWAPPED: &str = "scaleSharesSwapped";
+
+/// The move of the Transform effect with params `p`, within the largest it takes, before its
+/// [`MOVE_MAP`].
+pub(crate) fn move_values(p: &Value) -> Vec2 {
+    Vec2::new(num(p, "moveH", 0.0).clamp(-MAX_MOVE, MAX_MOVE), num(p, "moveV", 0.0).clamp(-MAX_MOVE, MAX_MOVE))
+}
+
+/// The [`MOVE_MAP`] of params `p`, its coefficients small enough that what it gives of a move
+/// within [`MAX_MOVE`] is finite. `None` when there is none or it is not four numbers.
+pub(crate) fn move_map(p: &Value) -> Option<Affine> {
+    let [a, b, c, d] = numbers(p.get(MOVE_MAP)?)?;
+    Some(Affine::new([a, b, c, d, 0.0, 0.0]))
+}
+
+/// The `N` numbers of `v`, each at most 1e290 from 0. `None` when it is not `N` numbers.
+fn numbers<const N: usize>(v: &Value) -> Option<[f64; N]> {
+    const LARGEST: f64 = 1.0e290;
+    let v: &[Value; N] = v.as_array()?.as_slice().try_into().ok()?;
+    let mut out = [0.0; N];
+    for (out, v) in out.iter_mut().zip(v) {
+        *out = v.as_f64()?.clamp(-LARGEST, LARGEST);
+    }
+    Some(out)
+}
+
+/// The parameter of a Transform effect in placed art that holds the linear map `[a, b, c, d]` of a
+/// placement that does not keep the corners of the art's bounds: a turn by other than a quarter, or
+/// a skew. The effect's `reference` is then one of the nine points on the bounds of the art as its
+/// file has it ([`pin_reference`]).
+pub(crate) const REFERENCE_MAP: &str = "referenceMap";
+/// The parameter in which [`pin_reference`] keeps the point `[x, y]` it finds. It is only in the
+/// params an effect runs with.
+const REFERENCE_POINT: &str = "referencePoint";
+
+/// Which of the nine reference points the Transform effect with params `p` is about.
+pub(crate) fn reference(p: &Value) -> usize {
+    num(p, "reference", 4.0).clamp(0.0, 8.0) as usize
+}
+
+/// The [`REFERENCE_MAP`] of params `p`, at its own scale: a raster effect whose distance does not
+/// scale adds to the bounds what it adds in the file. One with extreme coefficients is scaled so that
+/// the largest is 1, to have a finite inverse. `None` when there is none, or it has no inverse: its
+/// determinant is no more than the rounding of the two products it is the difference of. A turn after
+/// a long stretch has a small determinant too, but its products do not cancel.
+pub(crate) fn reference_map(p: &Value) -> Option<Affine> {
+    const ROUNDING: f64 = 1.0e-12;
+    let m: [f64; 4] = numbers(p.get(REFERENCE_MAP)?)?;
+    let largest = m.iter().fold(0.0, |most: f64, v| most.max(v.abs()));
+    let [a, b, c, d] = m.map(|v| v / largest);
+    let map = Affine::new([a, b, c, d, 0.0, 0.0]);
+    let invertible = map.determinant().abs() > ROUNDING * ((a * d).abs() + (b * c).abs());
+    let own = Affine::new([m[0], m[1], m[2], m[3], 0.0, 0.0]);
+    let sized = if (1e-100..1e100).contains(&largest) && own.inverse().is_finite() { own } else { map };
+    (map.is_finite() && invertible && map.inverse().is_finite()).then_some(sized)
+}
+
+/// Finds the reference point of effect `id` with merged params `p` when it is a Transform effect in
+/// art that a placement turned or skewed ([`REFERENCE_MAP`]). `measure` gives the reference box of
+/// the geometry the effect takes, moved by the map it is given, which turns the geometry back to
+/// how its file has it. What the raster effects before the effect add to that box
+/// ([`crate::raster::reference_box`], on the object `seed` names) is turned back too. The point goes
+/// in `p` in place of the map, and [`transform_affine`] uses it.
+pub(crate) fn pin_reference(id: &str, p: &mut Value, seed: u64, measure: impl FnOnce(Affine) -> Option<Rect>) {
+    if id != "distort.transform" {
+        return;
+    }
+    let Some(map) = reference_map(p) else { return };
+    let back = map.inverse();
+    let Some(b) = measure(back) else { return };
+    let at = map * craft_geom::reference_point(crate::raster::reference_box(b, p, seed, back), reference(p));
+    if at.is_finite()
+        && let Some(p) = p.as_object_mut()
+    {
+        p.remove(REFERENCE_MAP);
+        p.insert(REFERENCE_POINT.into(), serde_json::json!([at.x, at.y]));
+    }
+}
+
+/// The point [`pin_reference`] found for params `p`, at most [`MAX_REACH`] along each axis.
+fn pinned_reference(p: &Value) -> Option<Point> {
+    let [x, y] = numbers(p.get(REFERENCE_POINT)?)?.map(|v| v.clamp(-MAX_REACH, MAX_REACH));
+    Some(Point::new(x, y))
+}
+
+/// Prepares the stored params `cur` of effect `id` for the values `new`: another reference point for
+/// a Transform effect is one of the nine on the object's own bounds, so the map that a placement
+/// gave the effect ([`REFERENCE_MAP`]) goes, unless `new` gives another map. Two numbers that draw
+/// about the same point ([`reference`]) are one point here too, and maps of equal numbers are one
+/// map, however the numbers are written (`1` and `1.0`).
+pub fn pick_reference(id: &str, cur: &mut Map<String, Value>, new: &mut Map<String, Value>) {
+    let at = |p: &Map<String, Value>| reference(&serde_json::json!({ "reference": p.get("reference") }));
+    let map = |p: &Map<String, Value>| p.get(REFERENCE_MAP).and_then(numbers::<4>);
+    if id == "distort.transform" && new.contains_key("reference") && at(new) != at(cur) {
+        if map(new) == map(cur) {
+            new.remove(REFERENCE_MAP);
+        }
+        cur.remove(REFERENCE_MAP);
+    }
+}
+
+/// Leaves out of `look`, copied from one object for others, the maps that a placement gave the
+/// object's Transform effects ([`REFERENCE_MAP`]): the others were not placed with it.
+pub fn forget_reference_maps(look: &mut Appearance) {
+    let items = look.items.iter_mut().flat_map(|i| i.effects_mut().iter_mut());
+    for e in look.effects.iter_mut().chain(items).filter(|e| e.id == "distort.transform") {
+        if let Some(p) = e.params.as_object_mut() {
+            p.remove(REFERENCE_MAP);
+        }
+    }
+}
+
+/// Whether a placement gave a Transform effect of `look` a map ([`REFERENCE_MAP`]).
+pub fn has_reference_maps(look: &Appearance) -> bool {
+    let items = look.items.iter().flat_map(|i| i.effects());
+    look.effects.iter().chain(items).any(|e| e.id == "distort.transform" && e.params.get(REFERENCE_MAP).is_some())
+}
+
+/// Gives the Transform effects of `look`, which an object takes in place of `was`, the maps that a
+/// placement gave the object's own ([`REFERENCE_MAP`]), those of the fills and strokes apart. An
+/// effect that `was` has with the same params keeps its own map, wherever it is in `look` now; when
+/// `was` has several, one that is shown or hidden alike comes before the others. Of the changed
+/// ones, the first takes the map of the first that is gone, and so on, or, when the number of
+/// effects changes, each the map of the first about its reference point that has one. A changed
+/// effect about another reference point than that one's is left without a map, as in
+/// [`pick_reference`].
+pub fn keep_reference_maps(was: &Appearance, look: &mut Appearance) {
+    fn keep<'a>(was: impl Iterator<Item = &'a Effect>, now: impl Iterator<Item = &'a mut Effect>) {
+        let is_transform = |e: &Effect| e.id == "distort.transform";
+        // The params a Transform effect draws with, without its map, and the map. Equal numbers are
+        // written alike, and defaults are written out.
+        let parts = |e: &Effect| {
+            fn alike(v: &mut Value) {
+                match v {
+                    Value::Number(n) => *v = serde_json::json!(n.as_f64()),
+                    Value::Array(all) => all.iter_mut().for_each(alike),
+                    _ => {}
+                }
+            }
+            let mut p = crate::merged_params(&e.id, &e.params);
+            p["reference"] = serde_json::json!(reference(&p));
+            let map = p.as_object_mut().and_then(|p| {
+                let map = p.remove(REFERENCE_MAP);
+                p.values_mut().for_each(alike);
+                map
+            });
+            ((p, e.visible), map)
+        };
+        let was: Vec<_> = was.filter(|e| is_transform(e)).map(parts).collect();
+        let now: Vec<_> = now.filter(|e| is_transform(e)).map(|e| (parts(e).0, e)).collect();
+        let same_count = was.len() == now.len();
+        // The index in `was` of each effect that did not change, in its place or in another, then of
+        // each that was only shown or hidden.
+        let mut free = vec![true; was.len()];
+        let mut same: Vec<Option<usize>> = (0..now.len()).map(|i| was.get(i).filter(|w| w.0 == now[i].0).map(|_| i)).collect();
+        for i in same.iter().flatten() {
+            free[*i] = false;
+        }
+        for shown_alike in [true, false] {
+            for (same, ((params, visible), _)) in same.iter_mut().zip(&now).filter(|(same, _)| same.is_none()) {
+                let is = |w: &(Value, bool)| w.0 == *params && (!shown_alike || w.1 == *visible);
+                *same = (0..was.len()).find(|i| free[*i] && is(&was[*i].0));
+                if let Some(i) = *same {
+                    free[i] = false;
+                }
+            }
+        }
+        let mut changed = was.iter().zip(free).filter(|(_, free)| *free).map(|(w, _)| w);
+        for (((params, _), e), same) in now.into_iter().zip(same) {
+            let there = |w: &&((Value, bool), Option<Value>)| reference(&w.0.0) == reference(&params);
+            let of = match same {
+                Some(i) => was.get(i),
+                None if same_count => changed.next().filter(there),
+                None => was.iter().filter(|w| w.1.is_some()).find(there),
+            };
+            if let (Some((_, Some(map))), Some(p)) = (of, e.params.as_object_mut()) {
+                p.insert(REFERENCE_MAP.into(), map.clone());
+            }
+        }
+    }
+    keep(was.effects.iter(), look.effects.iter_mut());
+    keep(was.items.iter().flat_map(|i| i.effects()), look.items.iter_mut().flat_map(|i| i.effects_mut()));
+}
+
+/// Can a Transform effect read `v` as the map of a placement (`moveMap`, `referenceMap`): four
+/// finite numbers?
+pub fn valid_placement_map(v: &Value) -> bool {
+    v.as_array().is_some_and(|m| m.len() == 4 && m.iter().all(|c| c.as_f64().is_some_and(f64::is_finite)))
+}
+
+/// Move `v` through the [`MOVE_MAP`] `map`, at most [`MAX_REACH`] along each axis.
+pub(crate) fn mapped_move(map: Affine, v: Vec2) -> Vec2 {
+    let to = map * v.to_point();
+    Vec2::new(to.x.clamp(-MAX_REACH, MAX_REACH), to.y.clamp(-MAX_REACH, MAX_REACH))
 }
 
 /// Tweak: random displacement of anchors and/or control points.

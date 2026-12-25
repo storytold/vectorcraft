@@ -68,7 +68,7 @@ pub use selection::HoverObjectKey;
 pub(crate) use task_bar::{TASK_BAR_ACTIONS, TASK_BAR_CHIPS, has_colors, is_task_bar_action, read_hidden_task_bar_actions};
 pub use text_highlight::InvertTriangles;
 pub(crate) use tool_adapter::{
-    RotateViewCanvasTool, busy_tool, canvas_has_keys, edit_in_progress, in_gesture, pose_on_page, tool_enter, view_tool_held,
+    RotateViewCanvasTool, busy_tool, canvas_has_keys, drop_press, edit_in_progress, end_picks, in_gesture, pose_on_page, tool_enter, view_tool_held,
 };
 pub use tool_adapter::{apply_requests, dispatch, mods};
 
@@ -80,6 +80,11 @@ pub(crate) enum BodyKind {
     Live,
     /// The picture, the page marks and nothing that takes a press.
     Pane,
+}
+
+/// Whether window `win` shows the current document. Another view of that document does too.
+pub(crate) fn shows_current(app: &VectorcraftApp, win: Win) -> bool {
+    app.session.active_index() == Some(win.0)
 }
 
 /// Performance › Animated Zoom, which needs GPU Performance.
@@ -129,6 +134,8 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     // Release the closed document's marks before drawing Home or the empty window.
     if app.session.active().is_none() {
         app.canvas.selection_marks = None;
+        app.canvas.pane_memos.clear();
+        app.canvas.window_memos.clear();
         marks::release_text_marks(app);
         crate::panels::retain_task_bar_paint_popover(app, ui, false, false);
     }
@@ -184,6 +191,8 @@ struct Body {
 /// Window `win`'s document in the framework canvas, filling the rest of `ui`. True when the canvas
 /// background got a press this pass, which asks for a pane's window to become the current one.
 pub(crate) fn show_document(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: BodyKind) -> bool {
+    #[cfg(test)]
+    app.caught.fail("canvas", win);
     let t0 = craft::platform::clock::monotonic_ms();
     // Each window zooms by its own document's canvas and display, whichever window is current: the
     // root's zoom scheme is the current window's.
@@ -209,6 +218,11 @@ fn show_document_body(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: Bod
     let command = doc_windows::view(app, win)
         .filter(|_| !measuring)
         .and_then(|v| v.request.map(|(r, _)| r.command()).or_else(|| refits(v).then_some(ViewCommands::FitArtboard)));
+    // A zoom or turn asked for before the fit is made starts from the fitted view, a fit like any other.
+    let fit_first = command.is_some_and(|c| crate::app::view::fits_window(c) != Some(true)) && doc_windows::view(app, win).is_some_and(refits);
+    if fit_first {
+        app.before_view_command(win, ViewCommands::FitArtboard);
+    }
     if let Some(command) = command {
         app.before_view_command(win, command);
     }
@@ -243,6 +257,12 @@ fn show_document_body(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: Bod
     // A view the app asks for this pass (a fit, a zoom command) keeps its exact center.
     let requested = !queued.is_empty();
     let mut cv = view.canvas(scaling, area);
+    if fit_first {
+        // The canvas draws the view inside its rulers.
+        cv.rect = if app.ui.view.rulers && !presenting { rulers::inside(ui, area) } else { area };
+        ViewCommands::FitArtboard.apply(&mut cv, &target, None, ppp, &scheme);
+        cv.rect = area;
+    }
     let given = cv;
     // A zoom percentage (Actual Size) counts from the density of the display that shows this
     // window: it runs here with that display's zoom stops, which the canvas's own may not be.
@@ -261,7 +281,8 @@ fn show_document_body(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: Bod
         rulers::hidden(app);
         None
     };
-    let pasteboard = app.session.documents().get(win.0).map(|st| artboards::pasteboard_color(app, st, app.outline_view()));
+    let outline = doc_windows::view(app, win).is_some_and(|view| view.outline);
+    let pasteboard = app.session.documents().get(win.0).map(|st| artboards::pasteboard_color(app, st, outline));
     let layers = move || bounds;
     let host_caps_lock = craft::ui::runtime::lock_keys::caps_lock(ui.ctx());
     app.follow_caps_lock(host_caps_lock);
@@ -406,6 +427,9 @@ fn show_document_body(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: Bod
         view.fitted |= refit;
         // An edit of the compass or a scroll bar reaches the next pass, which stops a running ease.
         view.moved = jumped.then_some(ViewMove::Jump);
+    }
+    if fit_first {
+        app.after_view_command(win, ViewCommands::FitArtboard);
     }
     if let Some(command) = command {
         app.after_view_command(win, command);
@@ -560,12 +584,16 @@ fn show_body(
     if live {
         find_shown_tool(app, ui.ctx(), space);
     }
-    marks::show(app, ui, space, win, kind);
+    marks::with_memos_of(app, win, |app| marks::show(app, ui, space, win));
     // Invert the artwork and page marks before painting the canvas controls.
     let text_inversion = PaintSlot::reserve(&ui.painter().with_clip_rect(space.view.rect));
     if !presenting {
-        crate::panels::tabs::stop_guide(app, ui, space);
-        crate::dialogs::simplify_slider::show(app, ui, &space.view);
+        if shows_current(app, win) {
+            crate::panels::tabs::stop_guide(app, ui, space);
+        }
+        if live {
+            crate::dialogs::simplify_slider::show(app, ui, &space.view);
+        }
     }
     guides::show(app, ui, space, win, kind);
     // The hollow Live Corners, the selection's marks, and the bounding box, Live Corners and shape widgets paint here
@@ -574,7 +602,7 @@ fn show_body(
     let hollow = PaintSlot::reserve(ui.painter());
     let marks = PaintSlot::reserve(ui.painter());
     let shown_widgets = PaintSlot::reserve(ui.painter());
-    if !presenting && !revolve_editing(app) {
+    if live && !presenting && !revolve_editing(app) {
         crate::panels::three_d::handles::show(app, ui, space);
     }
     if live {
@@ -652,8 +680,10 @@ fn show_body(
     }
     paint_into(ui, hollow, |ui| widgets::show_hollow_corners(app, ui, space, kind));
     paint_into(ui, marks, |ui| {
-        selection::show_outline_registrations(app, ui, space);
-        selection::show(app, ui, space, win, kind);
+        marks::with_memos_of(app, win, |app| {
+            selection::show_outline_registrations(app, ui, space, win);
+            selection::show(app, ui, space, win, kind);
+        });
     });
     paint_into(ui, shown_widgets, |ui| widgets::show(app, ui, space, win, kind));
     drops::show(app, ui, win, kind);
