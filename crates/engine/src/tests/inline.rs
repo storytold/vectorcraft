@@ -314,6 +314,36 @@ fn inline_graphics_in_symbol_art_follow_their_symbol() {
     assert_eq!(inline_bounds(&obj(&s2, line)), s2.doc().unwrap().doc.symbol_art_bounds("Holder"));
 }
 
+/// Paste centers type by the size its inline graphic has in the document now, and Libraries centers
+/// an instance by the symbols that come with it, one of which shows another one inline.
+#[test]
+fn type_is_centered_with_its_inline_graphics_at_the_documents_size() {
+    let mut s = session();
+    circle_symbol(&mut s, "Dot", 10.0);
+    let id = text(&mut s, "ab");
+    s.execute("text.insertInline", &json!({"id": id.0, "at": 1, "symbol": "Dot", "scale": 1})).unwrap();
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    let copied = obj(&s, id).cached_bounds.unwrap();
+    redefine_as_wide_ellipse(&mut s, "Dot");
+    let centered = |s: &Session, r: serde_json::Value| {
+        let b = s.doc().unwrap().doc.bounds_of(&[NodeId(r["ids"][0].as_u64().unwrap())], true).unwrap();
+        assert!((b.center() - craft_geom::Point::new(300.0, 200.0)).hypot() < 1e-6, "{b:?}");
+        b
+    };
+    let r = s.execute("edit.paste", &json!({"center": [300, 200]})).unwrap();
+    let b = centered(&s, r);
+    assert!(b.width() > copied.width() + 1.0, "CONTROL: the graphic is wider now: {b:?} from {copied:?}");
+
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let instance = s.execute("symbol.new", &json!({"name": "Holder"})).unwrap()["id"].clone();
+    s.execute("select.set", &json!({"ids": [instance]})).unwrap();
+    let item = s.execute("library.add", &json!({"kind": "graphic"})).unwrap()["id"].clone();
+    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    let r = s.execute("library.use", &json!({"kind": "graphic", "item": item, "center": [300, 200]})).unwrap();
+    centered(&s, r);
+}
+
 /// Type with an inline graphic in an opacity mask and in a pattern tile follows its symbol.
 #[test]
 fn inline_graphics_in_masks_and_pattern_tiles_follow_their_symbol() {

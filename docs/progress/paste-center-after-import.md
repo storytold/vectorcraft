@@ -1,0 +1,1 @@
+Paste at a point (`edit.paste {center}`) and a Libraries graphic placed at a point center the art by the size it has in the document it goes into, whose composite fonts, symbols and graph designs can draw it larger or smaller than where it was copied. Art dropped from another document moves exactly as far as the pointer did. Headline numbers unchanged.

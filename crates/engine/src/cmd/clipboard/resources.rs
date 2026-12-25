@@ -15,6 +15,7 @@
 //! a family that means another font in the document comes in under another name ([`plan_import`]).
 //! Pasting back into the document the objects came from uses its resources as they are now.
 
+use std::borrow::Cow;
 use std::cell::{Cell, OnceCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -1539,6 +1540,26 @@ impl Imported {
                 d.graph_designs[i].art = art;
             }
         }
+    }
+    /// `d`, which this import has changed, with the art of its symbols as the paste leaves it, to
+    /// measure the pasted copies `nodes` with before they go in: graphs in that art are drawn with the
+    /// designs `d` keeps and the ones added, and its type is laid out around the symbols it shows
+    /// inline. The appearance changes of the instances in `nodes` follow the redrawn art, as they do
+    /// once pasted.
+    pub(super) fn settled<'a>(&self, d: &'a Document, nodes: &mut Vec<Node>) -> Cow<'a, Document> {
+        if self.added_symbols.is_empty() && self.added_designs.is_empty() {
+            return Cow::Borrowed(d);
+        }
+        let mut settled = d.clone();
+        // On top of the copy's layers while its symbols are redrawn, which changes the instances there.
+        settled.layers.push(Arc::new(Node::group(vectorcraft_doc::NodeId(0), nodes.drain(..).map(Arc::new).collect())));
+        crate::cmd::graph::redraw_symbols_with_designs(&mut settled, &self.added_symbols, &self.kept_designs);
+        let held: BTreeSet<String> = d.symbols.iter().map(|s| s.name.clone()).filter(|s| !self.added_symbols.contains(s)).collect();
+        crate::cmd::graph::redraw_symbols_with_designs(&mut settled, &held, &self.added_designs);
+        if let Some(NodeKind::Group { children, .. }) = settled.layers.pop().map(|group| Arc::unwrap_or_clone(group).kind) {
+            nodes.extend(children.into_iter().map(Arc::unwrap_or_clone));
+        }
+        Cow::Owned(symbols_sized(&settled))
     }
     /// Point a pasted copy at the document's resources. A pie's legend labels in wedges that now show a color of the
     /// other darkness take the contrast a redraw sets there. Graph labels pasted without formatting take the default black

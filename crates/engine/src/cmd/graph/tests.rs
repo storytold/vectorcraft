@@ -6338,6 +6338,159 @@ fn a_symbol_pasted_with_a_graph_inside_draws_it_with_the_documents_design_of_tha
     assert_eq!(columns, [2, 2, 2, 2], "drawn with the document's design");
 }
 
+/// Save design "Coin" as a square with a bar above it, so that columns drawn with it reach high
+/// over the plot.
+fn save_tall_coin_design(s: &mut Session) {
+    let mut part = |y: i32, height: i32| {
+        s.execute("shape.rectangle", &json!({"x": 600, "y": y, "width": 10, "height": height})).unwrap()["id"].as_u64().unwrap()
+    };
+    let ids = [part(600, 10), part(550, 45)];
+    s.execute("select.set", &json!({"ids": ids})).unwrap();
+    s.execute("graph.design", &json!({"new": "Coin"})).unwrap();
+}
+
+/// A new document with a column graph drawn with [`save_coin_design`]'s "Coin", selected → the graph.
+fn coin_graph(s: &mut Session) -> NodeId {
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    save_coin_design(s);
+    let id = graph(s, "column");
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("graph.column", &json!({"design": "Coin"})).unwrap();
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    id
+}
+
+/// The visual bounds of the object the reply `r` names, with its symbols measured.
+fn placed_bounds(s: &Session, r: &serde_json::Value) -> craft_geom::Rect {
+    s.doc().unwrap().doc.bounds_of(&[NodeId(r["ids"][0].as_u64().unwrap())], true).unwrap()
+}
+
+#[test]
+fn a_graph_is_centered_as_the_documents_design_draws_it() {
+    let center = json!([300, 400]);
+    let centered = |b: craft_geom::Rect, case: &str| {
+        assert!((b.center() - craft_geom::Point::new(300.0, 400.0)).hypot() < 1e-3, "{case}: {b:?}");
+    };
+    // The graph itself, and an instance of a symbol that holds it.
+    for in_symbol in [false, true] {
+        let mut s = Session::new();
+        let mut id = coin_graph(&mut s);
+        if in_symbol {
+            id = NodeId(s.execute("symbol.new", &json!({"name": "Chart"})).unwrap()["id"].as_u64().unwrap());
+            s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        }
+        let copied = s.doc().unwrap().doc.bounds_of(&[id], true).unwrap();
+        s.execute("edit.copy", &json!({})).unwrap();
+        let item = s.execute("library.add", &json!({"kind": "graphic"})).unwrap()["id"].clone();
+        for library in [false, true] {
+            s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+            save_tall_coin_design(&mut s);
+            let r = if library {
+                s.execute("library.use", &json!({"kind": "graphic", "item": item, "center": center})).unwrap()
+            } else {
+                s.execute("edit.paste", &json!({"center": center})).unwrap()
+            };
+            let b = placed_bounds(&s, &r);
+            assert!(b.height() > copied.height() + 1.0, "CONTROL: the document's design draws it taller: {b:?} from {copied:?}");
+            centered(b, &format!("in a symbol: {in_symbol}, from a library: {library}"));
+        }
+    }
+}
+
+/// Pasting back an instance brings back the design deleted since the copy, and the symbol the
+/// document has is drawn with it again.
+#[test]
+fn an_instance_is_centered_as_the_design_it_brings_back_draws_it() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    save_tall_coin_design(&mut s);
+    let id = graph(&mut s, "column");
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("graph.column", &json!({"design": "Coin"})).unwrap();
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let instance = NodeId(s.execute("symbol.new", &json!({"name": "Chart"})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [instance.0]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("graph.design", &json!({"delete": "Coin"})).unwrap();
+    let plain = s.doc().unwrap().doc.bounds_of(&[instance], true).unwrap();
+    let r = s.execute("edit.paste", &json!({"center": [300, 400]})).unwrap();
+    let b = placed_bounds(&s, &r);
+    assert!(b.height() > plain.height() + 1.0, "CONTROL: the design draws it taller: {b:?} from {plain:?}");
+    assert!((b.center() - craft_geom::Point::new(300.0, 400.0)).hypot() < 1e-3, "{b:?}");
+}
+
+/// An instance whose changes took the strokes of its graph's parts away loses those changes when the
+/// document's design draws the parts again, and is centered as it is drawn then.
+#[test]
+fn a_changed_instance_is_centered_as_the_documents_design_draws_it() {
+    use vectorcraft_doc::symbol_overrides::SymbolOverride;
+    // The paths in `n`, each named by its child indices from `n`.
+    fn path_parts(n: &vectorcraft_doc::Node, at: &[u32], out: &mut Vec<Vec<u32>>) {
+        if matches!(n.kind, NodeKind::Path { .. }) {
+            out.push(at.to_vec());
+        }
+        for (i, c) in n.children().into_iter().flatten().enumerate() {
+            path_parts(c, &[at, &[i as u32]].concat(), out);
+        }
+    }
+    let design = |s: &mut Session, bar_y: i32, bar_height: i32| {
+        let mut ids = vec![];
+        for (y, height) in [(600, 10), (bar_y, bar_height)] {
+            ids.push(s.execute("shape.rectangle", &json!({"x": 600, "y": y, "width": 10, "height": height})).unwrap()["id"].clone());
+        }
+        s.execute("select.set", &json!({"ids": ids})).unwrap();
+        s.execute("paint.setStroke", &json!({"color": "#000000"})).unwrap();
+        s.execute("stroke.set", &json!({"weight": 6})).unwrap();
+        s.execute("graph.design", &json!({"new": "Coin"})).unwrap();
+    };
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    design(&mut s, 590, 5);
+    let id = graph(&mut s, "column");
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("graph.column", &json!({"design": "Coin"})).unwrap();
+    let instance = s.execute("symbol.new", &json!({"name": "Chart", "ids": [id.0], "type": "dynamic"})).unwrap()["id"].as_u64().unwrap();
+    let mut parts = vec![];
+    path_parts(&s.doc().unwrap().doc.symbols.iter().find(|x| x.name == "Chart").unwrap().art, &[], &mut parts);
+    s.edit("Change", |d, _| {
+        if let Some(n) = d.node_mut(NodeId(instance)) {
+            let changes = parts.into_iter().map(|path| SymbolOverride { path, stroke: Some(Paint::None), ..Default::default() });
+            n.extras_mut().symbol_overrides = changes.collect();
+        }
+        Ok(())
+    })
+    .unwrap();
+    s.execute("select.set", &json!({"ids": [instance]})).unwrap();
+    let item = s.execute("library.add", &json!({"kind": "graphic"})).unwrap()["id"].clone();
+    // The same parts, the bar reaching higher.
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    design(&mut s, 550, 45);
+    let r = s.execute("library.use", &json!({"kind": "graphic", "item": item, "center": [300, 400]})).unwrap();
+    let placed = NodeId(r["ids"][0].as_u64().unwrap());
+    let kept = s.doc().unwrap().doc.node(placed).unwrap().extras().symbol_overrides.clone();
+    assert!(kept.is_empty(), "CONTROL: the parts were drawn again: {kept:?}");
+    let b = placed_bounds(&s, &r);
+    assert!((b.center() - craft_geom::Point::new(300.0, 400.0)).hypot() < 1e-3, "{b:?}");
+}
+
+/// Dropped art moves as far as the pointer did, also when the document's design draws its graph
+/// taller.
+#[test]
+fn a_dropped_graph_stays_under_the_pointer_when_the_documents_design_draws_it() {
+    let mut s = Session::new();
+    let id = coin_graph(&mut s);
+    let rect = spec(&s, id).rect;
+    let height = s.doc().unwrap().doc.bounds_of(&[id], true).unwrap().height();
+    let source = s.doc().unwrap().uid;
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    save_tall_coin_design(&mut s);
+    let drop = json!({"sourceDocument": source, "ids": [id.0], "grab": [120, 130], "at": [150, 200]});
+    let r = s.execute("edit.dropSelection", &drop).unwrap();
+    assert!(placed_bounds(&s, &r).height() > height + 1.0, "CONTROL: the document's design draws it taller");
+    let moved = spec(&s, NodeId(r["ids"][0].as_u64().unwrap())).rect;
+    assert!((moved.origin() - rect.origin() - craft_geom::Vec2::new(30.0, 70.0)).hypot() < 1e-3, "{moved:?} from {rect:?}");
+}
+
 /// A symbol a loaded look or text style brings, through the pattern it paints with, draws its
 /// graph with the document's design of that name, as a pasted one does.
 #[test]

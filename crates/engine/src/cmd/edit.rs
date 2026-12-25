@@ -1798,7 +1798,9 @@ fn drop_selection(s: &mut Session, p: &Value) -> Result<Value> {
     // the policies say.
     let st = s.doc()?;
     let (converted, report) = super::colormgmt::paste_profiles(&clip, &st.doc, profile, true, clip.source_doc == Some(st.uid));
-    let mut r = paste_clip(s, &json!({"center": [center.x, center.y]}), PasteMode::Drag, converted.as_ref().unwrap_or(&clip), &choices);
+    // The art moves as the pointer did, also when the document's fonts, symbols or designs give it
+    // another size.
+    let mut r = paste_clip(s, &json!({"dx": at[0] - grab[0], "dy": at[1] - grab[1]}), PasteMode::Drag, converted.as_ref().unwrap_or(&clip), &choices);
     if let Ok(v) = &mut r {
         report_paste_profiles(v, report);
     }
@@ -2063,14 +2065,12 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
     } else {
         None
     };
-    let placements: Vec<Affine> = match (mode, boards) {
+    // The point the objects are centered on, once the import below shows the bounds they have here.
+    let center = point_param(p, "center").filter(|_| boards.is_none() && matches!(mode, PasteMode::Offset | PasteMode::Library));
+    let mut placements: Vec<Affine> = match (mode, boards) {
         (_, Some((_, dv))) => vec![Affine::translate(dv)],
-        (PasteMode::Offset | PasteMode::Library | PasteMode::Drag, None) => vec![match point_param(p, "center") {
-            Some(c) => {
-                // A graphic is centered by the art that shows, which its size and thumbnail measure.
-                let shown = if mode == PasteMode::Library { clip.shown_bounds() } else { None };
-                shown.or_else(|| clip.bounds()).map_or(Affine::IDENTITY, |b| Affine::translate(c - b.center()))
-            }
+        (PasteMode::Offset | PasteMode::Library | PasteMode::Drag, None) => vec![match center {
+            Some(_) => Affine::IDENTITY,
             None => Affine::translate((number_or(p, "dx", off, mode.label())?, number_or(p, "dy", off, mode.label())?)),
         }],
         (PasteMode::AllArtboards, None) => {
@@ -2083,7 +2083,7 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
     };
     // Guides alone don't follow a plain paste's offset or the view centre: they stay where they
     // were. With objects they move as the objects do.
-    let guide_placements: Vec<Affine> = if !clip.nodes.is_empty() || !matches!(mode, PasteMode::Offset | PasteMode::Library | PasteMode::Drag) {
+    let mut guide_placements: Vec<Affine> = if !clip.nodes.is_empty() || !matches!(mode, PasteMode::Offset | PasteMode::Library | PasteMode::Drag) {
         placements.clone()
     } else {
         vec![Affine::IDENTITY]
@@ -2095,6 +2095,13 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
         // Pasted type is measured in the document's composite fonts, those that came with it
         // included, which are registered once the paste is done.
         let _fonts = (!d.composite_fonts.is_empty()).then(|| vectorcraft_text::FontDb::global().lend_document_composite_fonts(&d.composite_fonts));
+        // A graphic is centered by the art that shows, which its size and thumbnail measure.
+        if let Some(c) = center
+            && let Some(b) = clip.pasted_bounds(d, &mut imported, mode == PasteMode::Library)
+        {
+            placements = vec![Affine::translate(c - b.center())];
+            guide_placements.clone_from(&placements);
+        }
         // Draw Inside: the clip group of the object drawn into, made on the first paste.
         let into = inside.map(|t| super::create::draw_inside_group(d, t)).transpose()?;
         let made_boards: Vec<(u32, usize)> = boards

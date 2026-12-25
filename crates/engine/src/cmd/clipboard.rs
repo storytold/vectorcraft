@@ -46,6 +46,7 @@ pub use resources::{ArtResources, SymbolOptions, art_resources};
 
 use super::{CommandSpec, Result, Session, always, bad, cmd, f64_or, has_doc, point_param, str_param};
 use crate::DocState;
+use crate::session::each_text_in;
 
 pub fn specs() -> Vec<CommandSpec> {
     let mut v = vec![
@@ -427,6 +428,40 @@ pub(crate) fn copied_whole(node: &Node, selection: &Selection) -> bool {
     total_selected == 0 || total_selected == total_segs
 }
 
+/// Union of the visual bounds of `nodes`, with symbol instances measured by the symbols of `d`.
+fn visual_bounds_in(d: &Document, nodes: &[Node]) -> Option<Rect> {
+    let symbols = d.symbol_boxes();
+    nodes.iter().filter_map(|n| n.visual_bounds_with(&symbols)).reduce(|a, b| a.union(b))
+}
+
+/// [`Clipboard::shown_bounds`] of `nodes`, with symbol instances measured by the symbols of `d`.
+fn shown_bounds_in(mut d: Document, nodes: &[Node]) -> Option<Rect> {
+    let mut empty = EmptyInstances::new(&d, nodes);
+    let art: Vec<Node> = nodes
+        .iter()
+        .filter(|n| !n.is_guide())
+        .map(|n| {
+            let n = empty.hidden_in(n);
+            n.without_guides().unwrap_or_else(|| n.into_owned())
+        })
+        .collect();
+    let (symbols, made) = empty.into_symbols();
+    d.symbols = symbols;
+    for (name, of) in made {
+        SymbolOptions::of(&d, &of).give(&mut d, &name);
+    }
+    let symbols = d.symbol_boxes();
+    art.into_iter()
+        .filter_map(|n| {
+            // Pruned as the member of a plain group, so that the object itself is left out when it
+            // is hidden or shows no art.
+            let group = Node::group(NodeId(0), vec![Arc::new(n)]);
+            let shown = vectorcraft_doc::without_hidden_members(&group, false).unwrap_or(group);
+            shown.children()?.first()?.visual_bounds_with(&symbols)
+        })
+        .reduce(|a, b| a.union(b))
+}
+
 impl Clipboard {
     pub fn is_empty(&self) -> bool {
         self.nodes.is_empty() && self.artboards.is_empty() && self.guides.is_empty()
@@ -597,9 +632,43 @@ impl Clipboard {
     /// symbols the clipboard holds.
     pub fn bounds(&self) -> Option<Rect> {
         let clip = self.with_template_names();
-        let d = clip.symbols_document();
-        let symbols = d.symbol_boxes();
-        clip.nodes.iter().filter_map(|n| n.visual_bounds_with(&symbols)).reduce(|a, b| a.union(b))
+        visual_bounds_in(&clip.symbols_document(), &clip.nodes)
+    }
+
+    /// The bounds the objects have once pasted into `d`, before the paste moves them. `imported` is
+    /// what [`Self::import_into`] did to `d`: the copies take the resources of `d`, whose fonts,
+    /// symbols and graph designs can give them another size than they have on the clipboard. Type is
+    /// measured in the composite fonts lent to the thread. `shown` gives [`Self::shown_bounds`], and
+    /// [`Self::bounds`] when nothing shows.
+    pub(crate) fn pasted_bounds(&self, d: &Document, imported: &mut resources::Imported, shown: bool) -> Option<Rect> {
+        let mut nodes = self.nodes.clone();
+        for n in &mut nodes {
+            n.set_clipping_path(false);
+            imported.apply(n, d);
+        }
+        let mut settled = imported.settled(d, &mut nodes);
+        if !imported.kept_designs.is_empty() {
+            for n in &mut nodes {
+                super::graph::redraw_detached(settled.to_mut(), n, &imported.kept_designs);
+            }
+        }
+        let inline = settled.inline_bounds();
+        for n in &mut nodes {
+            each_text_in(n, &mut |t| t.cached_bounds.is_none() || t.runs.iter().any(|r| r.inline.is_some()), &mut |t| {
+                let resolved = match inline.resolve(t) {
+                    Cow::Owned(resolved) => Some(resolved),
+                    Cow::Borrowed(_) => None,
+                };
+                if let Some(resolved) = resolved {
+                    *t = resolved;
+                }
+                if t.cached_bounds.is_none() {
+                    super::typecmd::refresh_bounds(t);
+                }
+            });
+        }
+        let art = if shown { shown_bounds_in(Document::clone(&settled), &nodes) } else { None };
+        art.or_else(|| visual_bounds_in(&settled, &nodes))
     }
 
     /// [`Self::bounds`] without the hidden objects, the template layers, the guides, the symbol
@@ -608,32 +677,7 @@ impl Clipboard {
     /// when nothing else is left.
     pub(crate) fn shown_bounds(&self) -> Option<Rect> {
         let clip = self.with_template_names();
-        let mut d = clip.symbols_document();
-        let mut empty = EmptyInstances::new(&d, &clip.nodes);
-        let art: Vec<Node> = clip
-            .nodes
-            .iter()
-            .filter(|n| !n.is_guide())
-            .map(|n| {
-                let n = empty.hidden_in(n);
-                n.without_guides().unwrap_or_else(|| n.into_owned())
-            })
-            .collect();
-        let (symbols, made) = empty.into_symbols();
-        d.symbols = symbols;
-        for (name, of) in made {
-            SymbolOptions::of(&d, &of).give(&mut d, &name);
-        }
-        let symbols = d.symbol_boxes();
-        art.into_iter()
-            .filter_map(|n| {
-                // Pruned as the member of a plain group, so that the object itself is left out when it
-                // is hidden or shows no art.
-                let group = Node::group(NodeId(0), vec![Arc::new(n)]);
-                let shown = vectorcraft_doc::without_hidden_members(&group, false).unwrap_or(group);
-                shown.children()?.first()?.visual_bounds_with(&symbols)
-            })
-            .reduce(|a, b| a.union(b))
+        shown_bounds_in(clip.symbols_document(), &clip.nodes)
     }
 
     /// A document that holds only the clipboard's symbols, with their Symbol Options, to measure
