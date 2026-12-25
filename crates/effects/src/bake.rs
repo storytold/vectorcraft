@@ -715,6 +715,30 @@ fn with_own_look(mut m: Node, n: &Node) -> Node {
     m
 }
 
+/// Repeat, blend or envelope `n` as its art, baked ([`bake_live_contents`]), or live with its contents
+/// baked when a caller keeps the spot colors that it blends ([`keeping_spot_blends`]). `place`: where
+/// `n` is.
+fn bake_live_object(d: &mut Document, n: &Node, place: Place) -> Option<Node> {
+    // The copies of a Repeat keep the blends in them live, so a Repeat can become its copies.
+    if KEEP_SPOT_BLENDS.with(std::cell::Cell::get)
+        && !IN_SPOT_BLEND.with(std::cell::Cell::get)
+        && matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Envelope { .. })
+        && blends_spots(d, n)
+    {
+        struct Kept;
+        impl Drop for Kept {
+            fn drop(&mut self) {
+                IN_SPOT_BLEND.with(|c| c.set(false));
+            }
+        }
+        let _around = AtPlace::at(place);
+        IN_SPOT_BLEND.with(|c| c.set(true));
+        let _kept = Kept;
+        return bake_object(d, n);
+    }
+    bake_live_contents(d, n, place)
+}
+
 /// Repeat `n` as the group of its copies, each baked, when baking can change the size or place of
 /// something in its source, and a blend or envelope that holds such a Repeat as its art, baked. The
 /// canvas places the copies by the source without its effects, and then applies the effects to each
@@ -1462,24 +1486,7 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
         Ok(None) => {}
         Err(RepeaterRefused) => return Some(bake_around_repeaters(d, n, place.0)),
     }
-    // The copies of a Repeat keep the blends in them live, so a Repeat can become its copies.
-    if KEEP_SPOT_BLENDS.with(std::cell::Cell::get)
-        && !IN_SPOT_BLEND.with(std::cell::Cell::get)
-        && matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Envelope { .. })
-        && blends_spots(d, n)
-    {
-        struct Kept;
-        impl Drop for Kept {
-            fn drop(&mut self) {
-                IN_SPOT_BLEND.with(|c| c.set(false));
-            }
-        }
-        let _around = AtPlace::at(place.0);
-        IN_SPOT_BLEND.with(|c| c.set(true));
-        let _kept = Kept;
-        return bake_object(d, n);
-    }
-    if let Some(m) = bake_distorted_repeater(d, n).or_else(|| bake_live_contents(d, n, place.0)) {
+    if let Some(m) = bake_distorted_repeater(d, n).or_else(|| bake_live_object(d, n, place.0)) {
         return Some(m);
     }
     if let Some(ch) = n.children() {
