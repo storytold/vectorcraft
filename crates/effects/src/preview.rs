@@ -6,14 +6,14 @@
 //! of its own paints its own geometry. Type, images, live objects and symbol instances are given as
 //! their reshaped art ([`reshape`]), and a symbol instance is also given as its reshaped art when
 //! its symbol's art has geometry effects. For clicks, the raised parts of an Intertwine group keep
-//! the ids of the objects they are drawn from ([`intertwine_group`]). Groups and layers with geometry or Pathfinder effects of
-//! their own, or with a fill or stroke of their own that has geometry effects or paints members
-//! with geometry effects, are given as their evaluated art ([`evaluate_container`]). Blends,
-//! envelopes and repeats whose objects have geometry effects are given as their evaluated art
-//! ([`expanded_live_group`]), with each of those objects given as its own art. A clip group or
-//! layer whose clipping path has strokes with geometry effects is given as that path's geometry
-//! before its effects, which the renderer clips by, and those strokes as drawn. Fills and
-//! strokes that paint nothing (hidden, or painted None) are left out. Extrude & Bevel, Revolve,
+//! the ids of the objects they are drawn from ([`intertwine_group`]). Groups and layers with geometry
+//! or Pathfinder effects of their own, or with a fill or stroke of their own that has geometry
+//! effects or paints members with geometry effects, are given as their evaluated art
+//! ([`evaluate_container`]). Blends, envelopes and repeats whose objects have geometry effects are
+//! given as their evaluated art ([`expanded_live_group`]), with each of those objects given as its
+//! own art. A clip group or layer whose clipping path has strokes with geometry effects is given as
+//! that path's geometry before its effects, which the renderer clips by, and those strokes as drawn.
+//! Fills and strokes that paint nothing (hidden, or painted None) are left out. Extrude & Bevel, Revolve,
 //! Inflate and Rotate are measured by the same projected vector art the renderer draws, with
 //! any geometry effects after projection applied to that art. Strokes without brushes that lose
 //! lobes are measured by their filled outlines after geometry effects, including in groups, live
@@ -58,9 +58,9 @@ use crate::stroke;
 use crate::{
     GeomContext, PixelFx, RasterFx, addons::halftone::has_halftone, apply_geometry_carrying, apply_geometry_with, copies_carry_raster,
     crop_marks_art, evaluate_container, expanded_live_group, has_adjustment, has_copied_row_raster, has_crop_marks, has_geometry,
-    has_instance_row_raster, has_item_geometry, has_pathfinder, has_revolve, has_solid, has_transform_art, item_effects_in, needs_bake,
-    needs_outline, outer_effects, outline_art, paints, raster_effects_of, rasterize_stage, reshape, revolve_art_in, solid_art_in, stage_maps,
-    staged_effects,
+    has_instance_row_raster, has_item_geometry, has_pathfinder, has_revolve, has_solid, has_transform_art, is_pathfinder, item_effects_in,
+    needs_bake, needs_outline, outer_effects, outline_art, paints, raster_effects_of, rasterize_stage, reshape, revolve_art_in, solid_art_in,
+    stage_maps, staged_effects,
 };
 
 /// Most symbol instances in one object whose art [`Drawn`] measures with geometry or 3D effects
@@ -924,6 +924,12 @@ impl<'s, 'd> Drawn<'s, 'd> {
         self.three_d && (has_revolve(n) || has_solid(n))
     }
 
+    /// Whether a 3D effect that this measurement projects ([`Self::projects`]) builds art from `n`.
+    fn builds_3d(&self, n: &Node) -> bool {
+        let doc = Some(self.symbols.document());
+        self.projects(n) && revolve_art_in(doc, n).or_else(|| solid_art_in(doc, n)).is_some()
+    }
+
     /// Sets the count of instances left back to [`MAX_INSTANCES`], for the next object.
     fn next(&self) -> &Self {
         self.instances.set(InstanceCount::FULL);
@@ -973,7 +979,8 @@ impl<'s, 'd> Drawn<'s, 'd> {
 
     /// What `n` (its box without raster effects is `own_box`) and the raster effects in it paint
     /// ([`spread_stack`]). Container evaluation places the appearance rows and copies before their
-    /// effects are measured. Without `whole`, objects that have no raster effects in them are left
+    /// effects are measured, and an Intertwine group with geometry effects is measured by its
+    /// reshaped art. Without `whole`, objects that have no raster effects in them are left
     /// out: the caller adds their editing boxes. An object's own raster effects paint around the
     /// whole paint, without members and appearance rows that paint nothing.
     fn paint(&self, n: &Node, a: Affine, own_box: &mut dyn FnMut() -> Option<Rect>, measure: &dyn Fn(&Node) -> Option<Rect>, whole: bool) -> Painted {
@@ -1010,6 +1017,16 @@ impl<'s, 'd> Drawn<'s, 'd> {
             && let Some(art) = reshape(Some(doc), n, self.shown_symbol_art(n).as_deref())
         {
             return self.paint(&art, a, &mut || as_they_are(&art), &as_they_are, whole);
+        } else if matches!(n.kind, NodeKind::Intertwine { .. })
+            && reshapes(n)
+            && (whole || self.has_raster_reach(n))
+            && !self.builds_3d(n)
+            && let Some(mut art) = reshape(Some(doc), n, None)
+        {
+            // A Pathfinder effect draws nothing on an Intertwine group.
+            art.appearance.effects.retain(|e| !is_pathfinder(&e.id));
+            let evaluated_box = |c: &Node| self.bounds_in(c, a);
+            return self.paint(&art, a, &mut || evaluated_box(&art), &evaluated_box, whole);
         }
         if leaf && let Some(placed) = self.staged_paint(n, a) {
             return Painted { bounds: placed, raster: true };
@@ -1045,6 +1062,8 @@ impl<'s, 'd> Drawn<'s, 'd> {
         let mut out = Painted::default();
         let paint = |c: &Node| self.paint(c, a, &mut || measure(c), measure, whole);
         match &n.kind {
+            // A 3D effect draws the members as one solid, which the object's box holds.
+            NodeKind::Intertwine { .. } if whole && self.builds_3d(n) => out.bounds = own_box(),
             NodeKind::Group { children, clip: false } | NodeKind::Layer { children, clip: false, .. } | NodeKind::Intertwine { children } => {
                 // A Shaper group's source art draws nothing.
                 for c in children.iter().skip(usize::from(n.extras().shaper.is_some())) {

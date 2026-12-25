@@ -614,6 +614,28 @@ fn live_squares() -> [(&'static str, Node); 4] {
         .map(|(name, kind)| (name, Node::new(NodeId(500), kind)))
 }
 
+/// A Transform effect that doubles a blend, envelope, repeat or Intertwine group scales the shadows of
+/// the objects in it too: a square drawn from x 10 to 50 has its shadow from x 60 to 100, which also
+/// draws in a view that holds only the shadow.
+#[test]
+fn a_scaled_live_object_draws_its_members_shadow_in_a_view_of_it_alone() {
+    let shadow = fx("stylize.dropShadow", json!({"x": 25, "y": 0, "blur": 0, "opacity": 100, "mode": "normal"}));
+    for (name, mut live) in live_squares() {
+        for c in live.children_mut().into_iter().flatten() {
+            Arc::make_mut(c).appearance.effects.push(shadow.clone());
+        }
+        live.appearance.effects.push(fx("distort.transform", json!({"scaleH": 200, "scaleV": 200})));
+        let d = doc_with(Document::new(100.0, 100.0), live);
+        let img = render(&d);
+        assert!(lum(img.pixel(15, 30)) < 100, "{name}: the scaled square is drawn");
+        assert!(lum(img.pixel(90, 30)) < 100, "{name}: its scaled shadow is drawn");
+        // The view holds 85 to 95 points across and 25 to 35 down.
+        let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+        let part = Renderer::new().render(&d, 10, 10, Affine::translate((-85.0, -25.0)), &opts);
+        assert!(lum(part.pixel(5, 5)) < 100, "{name}: the shadow is drawn in a view of it alone");
+    }
+}
+
 /// The effects of a blend, envelope, repeat or Intertwine group in an envelope draw, with Distort
 /// Appearance off and on: a drop shadow 40 points to the right shows, also in a view that holds only
 /// the shadow, where a group's shadow shows as well.

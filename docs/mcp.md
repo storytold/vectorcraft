@@ -15942,9 +15942,9 @@ also measured by its reshaped art when its symbol's art has geometry effects. A 
 Pathfinder effects, or with a fill or stroke of its own that has geometry effects or paints members with geometry
 effects, is measured by its evaluated art. A blend, envelope or repeat whose objects have geometry effects is
 measured by its evaluated art, with those objects measured after their effects, which run before the geometry effects of
-the blend, envelope or repeat itself. The own effects of a blend, envelope, repeat, intertwine or placed document
-in the contents of an envelope are not drawn or measured, except the 3D effect of any of them but a placed document when the envelope has Distort
-Appearance on. A 100 pt square without a stroke,
+the blend, envelope or repeat itself. In the contents of an envelope, a blend, envelope, repeat, intertwine or placed
+document is measured with its own geometry effects, and with its 3D effect, except that of a placed document, when the
+envelope has Distort Appearance on. A 100 pt square without a stroke,
 with Offset Path 10, measures 120 pt, and type with Outline Object is measured by its glyph outlines.
 Extrude & Bevel, Revolve, Inflate and Rotate are measured by their projected vector art, including effects on
 individual fills or strokes and geometry effects after projection. Groups and symbol instances include their

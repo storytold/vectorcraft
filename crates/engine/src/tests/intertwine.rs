@@ -502,8 +502,8 @@ fn the_canvas_draws_the_groups_own_effects_as_on_its_expanded_art() {
     }
 }
 
-/// Inside a group, a repeat, a blend and a symbol, an Intertwine group's own Transform moves its art
-/// once, 40 pt down, as it moves the plain group of that art. An envelope bends the art without it.
+/// Inside a group, a repeat, a blend, a symbol and an envelope, an Intertwine group's own Transform
+/// moves its art once, 40 pt down, as it moves the plain group of that art.
 #[test]
 fn a_container_draws_the_groups_own_effect_once() {
     use vectorcraft_doc::{BlendSpacing, BlendSpec, EnvelopeKind, RepeatKind, RepeatSpec};
@@ -550,11 +550,15 @@ fn a_container_draws_the_groups_own_effect_once() {
         assert_eq!(a.pixel(12, 12)[3], 0, "in a {what}, nothing stays at its own place");
         assert!(red(&moved, 60, 60) && blue(&moved, 80, 75), "in a {what} that moves its art too");
     }
-    // An envelope draws no effects of the live objects in it, only its own.
+    // An envelope bends the art out of the places checked above.
     let bent = |n: &Node, own: &[(&str, Value)]| drawn_alone(with_effects(Node::new(NodeId(200), envelope(n)), own), n);
     let unmoved = woven(None);
-    assert!(apart(&bent(&live, &right), &bent(&unmoved, &right)) <= 1, "in an envelope");
-    assert!(apart(&bent(&unmoved, &[]), &bent(&unmoved, &right)) > 100, "the envelope's own effect");
+    for own in [&right[..0], &right[..]] {
+        let art = bent(&live, own);
+        let off = apart(&art, &bent(&plain, own));
+        assert!(off <= 1, "in an envelope with {} effects: {off} from the expanded group", own.len());
+        assert!(apart(&art, &bent(&unmoved, own)) > 100, "in an envelope with {} effects, the group's effect draws", own.len());
+    }
 }
 
 /// A click and the preview bounds follow the art that the group's own effect moves, the raised part
@@ -579,6 +583,43 @@ fn a_click_and_the_preview_bounds_follow_the_groups_own_effect() {
     let symbols = doc.symbol_boxes();
     let (own, drawn) = (node.visual_bounds().unwrap(), vectorcraft_render::effects::preview::visual_bounds(&symbols, node).unwrap());
     assert!((drawn.y0 - own.y0 - 20.0).abs() < 0.01 && (drawn.y1 - own.y1 - 20.0).abs() < 0.01, "{own:?} {drawn:?}");
+}
+
+/// Use Preview Bounds measures the shadows of an Intertwine group that its own Transform moves where
+/// they are drawn, as on the plain group of its art: a Drop Shadow of the group and one of an object
+/// in it. With a 3D effect, the shadow of the group falls from the box it is measured by without one.
+#[test]
+fn the_preview_bounds_hold_the_shadows_of_the_moved_art() {
+    use craft_geom::{Rect, Vec2};
+
+    let measured = |n: Node| {
+        let mut d = Document::new(100.0, 100.0);
+        d.raise_next_id(1000);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, n).unwrap();
+        vectorcraft_render::effects::preview::bounds_of(&d, &[NodeId(100)], true).unwrap()
+    };
+    let near = |a: Rect, b: Rect| [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().map(|d| d.abs()).fold(0.0, f64::max) < 0.01;
+    let down = || ("distort.transform", json!({"moveV": 40}));
+    let shadow = |x: i32, y: i32| ("stylize.dropShadow", json!({"x": x, "y": y, "blur": 0}));
+    let mut shaded = woven(None);
+    let front = Arc::make_mut(&mut shaded.children_mut().unwrap()[1]);
+    *front = with_effects(front.clone(), &[shadow(8, 30)]);
+    // The art is drawn from (10, 50) to (60, 80).
+    let cases = [
+        ("the group's shadow", woven(None), vec![down(), shadow(8, 8)], Rect::new(10.0, 50.0, 68.0, 88.0)),
+        ("an object's shadow", shaded, vec![down()], Rect::new(10.0, 50.0, 68.0, 110.0)),
+    ];
+    for (what, plain, effects, want) in cases {
+        let expanded = vectorcraft_render::effects::expanded_live_group(None, &plain);
+        let (live, group) = (measured(with_effects(plain, &effects)), measured(with_effects(expanded, &effects)));
+        assert!(near(live, want), "{what}: {live:?}, not {want:?}");
+        assert!(near(live, group), "{what}: {live:?}, and {group:?} for the expanded group");
+    }
+    let solid = with_effects(woven(None), &[down(), ("threeD.extrude", json!({}))]);
+    let flat = measured(solid.clone());
+    let (live, want) = (measured(with_effects(solid, &[shadow(8, 8)])), flat.union(flat + Vec2::new(8.0, 8.0)));
+    assert!(near(live, want), "a 3D effect: {live:?}, not {want:?}");
 }
 
 /// With a raster effect on the group and a geometry effect on one of its objects, a click still

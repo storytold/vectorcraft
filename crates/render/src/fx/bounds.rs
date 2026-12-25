@@ -584,10 +584,21 @@ fn shape_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
                 None => art_effects_reach(symbols, n),
             };
             let a = a.max(live_content_reach(symbols, n, false));
-            Some(b.inflate(a, a))
+            Some(grown_by_content(n, reshaped.as_ref(), b, a, |c| painted_reach(symbols, c)))
         }
         _ => plain_shape_bounds(symbols, n),
     }
+}
+
+/// `b`, the box of object `n`, grown by `reach`, how far the effects in what `n` holds paint past it.
+/// For a live object with such effects, it also holds the visible members of `art`, the art its
+/// geometry effects reshape ([`effects::reshape`]), each as `measure` gives it: the raster effects in
+/// the art follow those geometry effects, so a scaled shadow can reach farther than
+/// [`live_content_reach`] measures it in `n`'s content. Art that clips adds no members.
+fn grown_by_content(n: &Node, art: Option<&Node>, b: Rect, reach: f64, measure: impl Fn(&Node) -> Option<Rect>) -> Rect {
+    let art = art.filter(|art| reach > 0.0 && vectorcraft_doc::live::is_live(n) && !art.clips());
+    let members = art.and_then(|art| art.children()).into_iter().flatten().filter(|c| c.visible);
+    members.filter_map(|c| measure(c)).fold(b.inflate(reach, reach), |b, c| b.union(c))
 }
 
 /// [`shape_bounds`] of `n` measured by its visual bounds ([`Node::visual_bounds_with`]), grown by
@@ -1102,7 +1113,8 @@ fn object_cull_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, pain
     };
     let a = if matches!(n.kind, NodeKind::SymbolInstance { .. }) { a.max(placed_type_reach(symbols, n)) } else { a };
     let a = a.max(live_content_reach(symbols, n, true));
-    let b = b.inflate(a, a);
+    let member = |c: &Node| cull_bounds_in(symbols, c, after_reshape, false, painted_results, work);
+    let b = grown_by_content(n, reshaped.as_ref(), b, a, member);
     Some(with_own_raster_reach(symbols, n, b))
 }
 
@@ -1466,8 +1478,8 @@ fn member_effects_reach(symbols: &SymbolBoxes, n: &Node, bent: bool, baked: bool
 }
 
 /// [`member_effects_reach`] of one object, `c`. An object with visible effects is measured with
-/// everything in it ([`cull_bounds`]), so only the outermost ones are. With `bent`, the effects of
-/// the Intertwine groups in `c`, which draw only in an envelope, count too
+/// everything in it ([`cull_bounds`]), so only the outermost ones are. With `bent`, the Intertwine
+/// groups with effects in `c` are measured as the plain groups that an envelope bends
 /// ([`with_bent_intertwines`], [`bent_art_reach`]). With `baked`, the layers in such an object whose
 /// Preview is off are measured in Preview ([`with_layers_in_preview`]).
 fn member_reach(symbols: &SymbolBoxes, c: &Node, bent: bool, baked: bool) -> f64 {
@@ -1507,8 +1519,8 @@ fn with_layers_in_preview(n: &Node) -> Option<Node> {
     })
 }
 
-/// Is `n` an Intertwine group with a visible effect of its own? Only an envelope around the group
-/// draws that effect, on the plain group that it makes of it.
+/// Is `n` an Intertwine group with a visible effect of its own? An envelope around the group draws
+/// that effect on the plain group that it makes of it.
 fn is_effected_intertwine(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Intertwine { .. }) && n.appearance.effects.iter().any(|e| e.visible)
 }
@@ -1814,6 +1826,31 @@ mod tests {
         assert!(placed.contains_rect(expanded_bounds), "{placed:?} holds the expanded art's {expanded_bounds:?}");
         let culled = cull_bounds(&symbols, &live).unwrap();
         assert!(culled.contains_rect(expanded_bounds), "{culled:?} holds the expanded art's {expanded_bounds:?}");
+    }
+
+    /// A Transform effect on a repeat or an Intertwine group that doubles its 20 pt square, to x -10
+    /// to 30, doubles the 25 pt offset of the square's shadow too: the shadow ends at x 80, and at x
+    /// 55 where the square's own size places it.
+    #[test]
+    fn a_live_objects_box_holds_the_shadows_that_its_transform_effect_scales() {
+        let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+        let mut square = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default_art());
+        square.appearance.items.retain(AppearanceItem::is_fill);
+        square.appearance.effects.push(effect("stylize.dropShadow", json!({"x": 25, "y": 0, "blur": 0})));
+        let square = Arc::new(square);
+        let mut grid = RepeatSpec::grid(vec![square.clone()], 0.0, 0.0);
+        let RepeatKind::Grid { rows, cols, .. } = &mut grid.kind else { panic!("a grid") };
+        (*rows, *cols) = (1, 1);
+        let doc = Document::new(200.0, 200.0);
+        let symbols = doc.symbol_boxes();
+        for (what, kind) in [("a repeat", NodeKind::Repeat(grid)), ("an Intertwine group", NodeKind::Intertwine { children: vec![square] })] {
+            let mut live = Node::new(NodeId(2), kind);
+            live.appearance.effects.push(effect("distort.transform", json!({"scaleH": 200, "scaleV": 200})));
+            for (box_of, b) in [("culled", cull_bounds(&symbols, &live)), ("drawn", drawn_bounds(&symbols, &live))] {
+                let b = b.unwrap();
+                assert!(b.x1 > 79.9, "{what}, {box_of}: {b:?}");
+            }
+        }
     }
 
     /// In Preview, a symbol's layer whose Preview is off draws an Intertwine group in it in outline,
