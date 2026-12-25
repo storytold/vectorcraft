@@ -1683,6 +1683,10 @@ fn a_separation_without_the_memory_for_a_cmyk_images_inks_is_refused() {
     assert_eq!(planned(&d, 63).unwrap(), 4, "nothing prints the image");
     Arc::make_mut(&mut d.layers[0]).visible = true;
     assert_eq!(planned(&d, 64).unwrap(), 4);
+    // One with alpha needs the memory for its RGB pixels.
+    let d = image_doc(cmyk_tiff_with_late_alpha(&[[200, 0, 0, 0, 9, 255], [0, 0, 0, 0, 9, 0]]), 2, 1);
+    assert!(matches!(planned(&d, 1), Err(PdfError::NoPlateMemory)));
+    assert_eq!(planned(&d, usize::MAX).unwrap(), 4);
 }
 
 /// The profile each transparency group of written PDF `bytes` blends in: its ICC-based space's

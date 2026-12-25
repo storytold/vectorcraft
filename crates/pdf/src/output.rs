@@ -1019,8 +1019,14 @@ impl CmykImages {
     /// there isn't enough memory for the amounts.
     pub fn read(&self, blob: &vectorcraft_doc::ImageBlob) -> Result<Option<(Inks, Option<&'static str>)>, TooLarge> {
         // A TIFF can name its alpha after other extra samples, which `is_cmyk` doesn't look at.
-        if !blob.is_cmyk() || !matches!(vectorcraft_doc::cmyk::extra_samples_tiff_inks(&blob.bytes), Ok(None)) {
+        if !blob.is_cmyk() {
             return Ok(None);
+        }
+        match vectorcraft_doc::cmyk::extra_samples_tiff_inks(&blob.bytes) {
+            Ok(None) => {}
+            // Its RGB pixels need the memory too.
+            Err(TooLarge::MESSAGE) => return Err(TooLarge),
+            Ok(Some(_)) | Err(_) => return Ok(None),
         }
         let Some(mut inks) = blob.try_cmyk()? else { return Ok(None) };
         let own = match crate::images::cmyk_icc(blob) {

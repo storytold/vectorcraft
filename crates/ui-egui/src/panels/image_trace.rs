@@ -38,6 +38,7 @@ use craft::ui::sections::Section;
 use craft::ui::style::{ComponentStyle, StyleCx};
 use egui::Ui;
 use serde_json::{Value, json};
+use vectorcraft_doc::cmyk::TooLarge;
 use vectorcraft_doc::{Node, NodeId, NodeKind, TraceView};
 use vectorcraft_engine::cmd::TracePresetChange;
 
@@ -498,8 +499,8 @@ fn start_ignore_sampler(app: &mut VectorcraftApp) {
     }
 }
 
-/// Sample the source in the color space Image Trace uses for its raster.
-fn sampled_ignore_color(app: &VectorcraftApp, s: &crate::state::TraceIgnoreSampler, p: &Value) -> Option<String> {
+/// The pixel of the source that the click `p` is on.
+fn ignore_color_pixel(app: &VectorcraftApp, s: &crate::state::TraceIgnoreSampler, p: &Value) -> Option<craft_geom::Point> {
     let point = craft_geom::Point::new(p["point"][0].as_f64()?, p["point"][1].as_f64()?);
     if !point.x.is_finite() || !point.y.is_finite() {
         return None;
@@ -519,8 +520,7 @@ fn sampled_ignore_color(app: &VectorcraftApp, s: &crate::state::TraceIgnoreSampl
     {
         return None;
     }
-    let [r, g, b] = app.session.trace_ignore_sample(s.target, pixel)?;
-    Some(format!("#{r:02x}{g:02x}{b:02x}"))
+    Some(pixel)
 }
 
 /// A miss keeps the pick armed; only a valid source color, Escape or invalid binding ends it.
@@ -540,7 +540,14 @@ pub(crate) fn apply_ignore_color_sample(app: &mut VectorcraftApp, p: &Value) {
     }
     // Outside the source or over a transparent pixel there is no color to accept. Keep the
     // binding and previous tool so the next canvas click can still complete this pick.
-    let Some(color) = sampled_ignore_color(app, s, p) else { return };
+    let Some(pixel) = ignore_color_pixel(app, s, p) else { return };
+    // The source is sampled in the color space Image Trace uses for its raster.
+    let color = match app.session.try_trace_ignore_sample(s.target, pixel) {
+        Ok(Some([r, g, b])) => format!("#{r:02x}{g:02x}{b:02x}"),
+        Ok(None) => return,
+        // The status the Eyedropper sets for such an image.
+        Err(TooLarge) => return app.status("No color was sampled: there isn't enough memory for the CMYK image's inks"),
+    };
     let s = s.clone();
     cancel_ignore_sampler(app, false);
     let list = presets(app);
