@@ -490,13 +490,19 @@ impl Writer<'_> {
     /// The gradient definitions first used since `mark`, for a style whose object may still be left
     /// out: they are unused, and those made since are left out of the file, until something uses
     /// them ([`Self::use_gradients`] when the object is written). With them the warnings given since,
-    /// taken out until then. None of either when a pattern was defined since: its tile, which is
-    /// written whether or not the object is, may use the gradients and be what the warnings are about.
+    /// taken out until then. None of either when a pattern was defined since: its tile may use the
+    /// gradients and be what the warnings are about, and is written whether or not the object is, unless
+    /// the caller takes it back ([`Self::patterns_since`]).
     pub(super) fn hold_gradients(&mut self, mark: &DefinitionsMark) -> (Vec<usize>, Vec<String>) {
         if self.patterns.list.len() > mark.patterns.0 {
             return (Vec::new(), Vec::new());
         }
         (self.gradients.hold(mark.gradients.defs, mark.gradients.used), self.warnings.split_off(mark.warnings.min(self.warnings.len())))
+    }
+
+    /// Was a pattern defined, or one of the palette's first used by the art, since `mark`?
+    pub(super) fn patterns_since(&self, mark: &DefinitionsMark) -> bool {
+        self.patterns.list.len() > mark.patterns.0 || self.patterns.used.len() > mark.patterns.1
     }
 
     /// The art uses the gradient definitions at `places` ([`Self::hold_gradients`]).
