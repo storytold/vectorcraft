@@ -2106,7 +2106,7 @@ impl<'a> Interp<'a> {
             if !self.matches(template, &name)? {
                 continue;
             }
-            self.write_str(&scratch, 0, &name)?;
+            self.write_str(scratch, 0, &name)?;
             self.push_interval(Obj::Str(scratch.clone()), 0, name.len())?;
             if !self.body(p)? {
                 break;
