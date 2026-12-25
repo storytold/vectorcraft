@@ -10169,6 +10169,33 @@ fn type_with_a_brush_past_the_object_limit_writes_no_unused_brushes() {
     assert_eq!(seen.into_iter().collect::<Vec<_>>(), [0, 1], "the limits leave out the type and only some of what it is written with");
 }
 
+/// An opacity mask that there is no room for all of is left out. A new document's brushes, and the
+/// art style of the mask's first path, which has one of them, are written only when the mask is.
+#[test]
+fn a_mask_with_a_brush_past_the_object_limit_leaves_no_style_or_brushes() {
+    let mut doc = one_swatch_document(200.0, 100.0);
+    let n = square(&mut doc, Rect::new(0.0, 0.0, 100.0, 100.0), Color::BLACK);
+    let mut line =
+        Node::path(doc.alloc_id(), shapes::line((10.0, 20.0).into(), (90.0, 20.0).into()), Appearance::basic(Paint::None, solid(Color::WHITE), 1.0));
+    line.appearance.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+    let beside = square(&mut doc, Rect::new(10.0, 40.0, 90.0, 90.0), Color::WHITE);
+    let art = group(&mut doc, vec![line, beside], false);
+    put(&mut doc, with_mask(n, art));
+    let read = crate::import::objects_read(&export_ai_editing(&doc, &opts()).unwrap().program).unwrap();
+    let mut seen = std::collections::BTreeSet::new();
+    for max in 1..=read {
+        let out = export_within(&doc, &opts(), max).unwrap();
+        let text = shown(&out.program);
+        let masked = text.contains("(AI9_Mask)");
+        assert_eq!(text.contains("1 (Anon 1) XW"), masked, "room for {max}: {text}");
+        assert_eq!(text.contains("/KnownStyle :\n(Anon 1) "), masked, "room for {max}: {text}");
+        assert_eq!(text.contains("%AI8_BeginPluginObject"), masked, "room for {max}: {text}");
+        crate::ai_alone(&out.program).unwrap();
+        seen.insert(masked);
+    }
+    assert_eq!(seen.into_iter().collect::<Vec<_>>(), [false, true], "the limits leave out the mask and nothing");
+}
+
 /// With room for only some of its objects, type with a pattern is written within the limit, and the
 /// pattern is defined only when what is written paints with it.
 #[test]

@@ -312,15 +312,26 @@ pub(in crate::ai_editing) struct Styles {
     next_anon: u64,
     /// How many objects were written with the graphic style they are linked to.
     pub(super) links_written: usize,
-    /// The object styles that no object is written with: those that only hold type's paints, its
-    /// colors' swatch links and its patterns ([`Writer::type_paint_style`]), and those of objects left
-    /// out. They are written only when the text document names them.
-    unwritten: HashSet<String>,
+    /// The object styles. Those that no object in [`Self::uses`] is written with hold only type's
+    /// paints, its colors' swatch links and its patterns ([`Writer::type_paint_style`]), or are those
+    /// of objects left out: they are written only when the text document names them.
+    own: HashSet<String>,
+    /// The objects written with a style, in the order written.
+    uses: Vec<StyleUse>,
     /// The style each frame of a thread written as type has, until the frame is written
     /// ([`Writer::plan_thread`]).
     frames: HashMap<NodeId, FrameStyle>,
     /// The style texts checked so far, as the reader parses them.
     pub(super) parsed: Parsed,
+}
+
+/// An object written with a style.
+struct StyleUse {
+    name: String,
+    /// It has a brush on its stroke and isn't linked to the style.
+    brushed: bool,
+    /// It is in a definition written, which stays when the art that first used it doesn't.
+    kept: bool,
 }
 
 /// The style of a frame of a thread, found before the frame is written.
@@ -399,7 +410,7 @@ impl Styles {
             }
         };
         self.names.insert(name.clone());
-        self.unwritten.insert(name.clone());
+        self.own.insert(name.clone());
         self.by_text.insert(text.clone(), name.clone());
         self.known.push((name.clone(), text));
         name
@@ -415,10 +426,37 @@ impl Styles {
     pub(super) fn forget(&mut self, (known, next_anon): (usize, u64)) {
         for (name, text) in self.known.drain(known.min(self.known.len())..) {
             self.names.remove(&name);
-            self.unwritten.remove(&name);
+            self.own.remove(&name);
             self.by_text.remove(&text);
         }
         self.next_anon = next_anon;
+    }
+
+    /// How many objects are written with a style.
+    pub(super) fn used(&self) -> usize {
+        self.uses.len()
+    }
+
+    /// The objects written since there were `used` ([`Self::used`]) are in a definition written.
+    pub(super) fn keep_uses(&mut self, used: usize) {
+        self.uses.iter_mut().skip(used).for_each(|u| u.kept = true);
+    }
+
+    /// The objects written since there were `used` aren't written, except those in the definitions
+    /// written since.
+    pub(super) fn take_back_uses(&mut self, used: usize) {
+        let kept: Vec<StyleUse> = self.uses.drain(used.min(self.uses.len())..).filter(|u| u.kept).collect();
+        self.uses.extend(kept);
+    }
+
+    /// The objects written since there were `used` aren't written, nor are the definitions since.
+    pub(super) fn forget_uses(&mut self, used: usize) {
+        self.uses.truncate(used);
+    }
+
+    /// Is an object written with a brush on its stroke?
+    pub(super) fn brush_used(&self) -> bool {
+        self.uses.iter().any(|u| u.brushed)
     }
 }
 
@@ -1380,7 +1418,6 @@ impl Writer<'_> {
         if !self.take_objects(1 + own) {
             return false;
         }
-        self.styles.unwritten.remove(name);
         // Type's dictionary finds its own variables, text variables among them ([`Self::bound_type`]).
         let bound = typed.is_none().then(|| self.bound_variables(n, false, false));
         let linked = orig
@@ -1391,9 +1428,8 @@ impl Writer<'_> {
             .is_some_and(|(p, _)| p == name);
         if linked {
             self.styles.links_written += 1;
-        } else if brushed(orig) {
-            self.brush_set.live_written += 1;
         }
+        self.styles.uses.push(StyleUse { name: name.to_string(), brushed: !linked && brushed(orig), kept: false });
         self.state(orig.locked, !orig.visible);
         let xy = Xy::of(orig);
         let was = self.in_look;
@@ -1507,8 +1543,9 @@ impl Writer<'_> {
     /// and neither does an object left out.
     pub(in crate::ai_editing) fn art_styles(&self, s: &mut String) {
         let named = self.texts.named_styles();
-        let written: Vec<&(String, String)> =
-            self.styles.known.iter().filter(|(name, _)| !self.styles.unwritten.contains(name) || named.contains(name.as_str())).collect();
+        let used: HashSet<&str> = self.styles.uses.iter().map(|u| u.name.as_str()).collect();
+        let is_written = |name: &str| !self.styles.own.contains(name) || used.contains(name) || named.contains(name);
+        let written: Vec<&(String, String)> = self.styles.known.iter().filter(|(name, _)| is_written(name)).collect();
         if written.is_empty() {
             return;
         }
