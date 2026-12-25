@@ -2776,6 +2776,7 @@ fn polarity_of_a_path_without_an_area_reads_positive() {
         assert_eq!(out, vec![json!("PolarityValues.NEGATIVE"), json!(true)], "{d}");
     }
     // A slanted line of three points keeps no direction when it is moved in from the end of the canvas.
+    s.execute("file.new", &json!({"width": 400, "height": 300, "canvas": "infinite"})).unwrap();
     let out = log(
         &mut s,
         "var p = app.activeDocument.pathItems.add(); p.setEntirePath([[10.1, 20.3], [60.4, 95.75], [135.85, 208.925]]);\
