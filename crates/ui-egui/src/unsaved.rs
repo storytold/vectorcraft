@@ -1324,6 +1324,17 @@ mod tests {
             answer(&mut app, &ctx, CloseAnswer::Save);
             crate::background::wait_all(&mut app);
             pump(&mut app, &ctx);
+            // The message about the failed save is open: a save in the background keeps the quit waiting for it.
+            let told = Some(("Can't save “a.vectorcraft”.".to_string(), "disk full".to_string()));
+            assert_eq!(crate::dialogs::confirm::open_message(&app), told);
+            assert_eq!((docs(&app), app.closing.is_some()), (2, background));
+            // Closed as its Close button closes it.
+            let message = crate::tests_picks::open_dialogs(&app).last().map(|d| d.id).unwrap();
+            app.dialogs().unwrap().with(|h| h.cancel_by_id(&ctx, message));
+            pump(&mut app, &ctx);
+            // The quit has stopped, and does not start again.
+            pump_waiting(&mut app, &ctx);
+            assert!(!app.close_waits.any() && !app.close_waits.quits());
             assert_eq!((docs(&app), copies(&store)), (2, 2));
             let dirty: Vec<bool> = app.session.documents().iter().map(|d| d.is_dirty()).collect();
             assert_eq!(dirty, vec![true, true]);

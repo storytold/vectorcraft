@@ -720,6 +720,7 @@ mod tests {
     /// The importer's time for 50 distinct glyphs of shared documents, read whole and reduced, the
     /// two alternating in one process: `cargo test -p vectorcraft-svg --lib glyph::tests::timing --
     /// --ignored --nocapture`.
+    // test-lint: allow only-weak a timing report run by hand; its numbers are read, not asserted
     #[test]
     #[ignore = "timing, run by hand"]
     fn timing() {
