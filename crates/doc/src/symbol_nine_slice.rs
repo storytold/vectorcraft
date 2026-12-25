@@ -363,6 +363,12 @@ impl NineSliceMap {
         self.outer * Point::new(self.x.map(q.x), self.y.map(q.y))
     }
 
+    /// The axes of the instance: its transform without its scale along the symbol's axes. The cells
+    /// line up with these axes.
+    pub(crate) fn axes(&self) -> Affine {
+        self.outer
+    }
+
     /// The affine map of the cell in column `i` and row `j`, from the art at its natural size to
     /// document space.
     fn cell_local(&self, i: usize, j: usize) -> Affine {

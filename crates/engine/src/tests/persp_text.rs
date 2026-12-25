@@ -1806,6 +1806,29 @@ fn an_instance_with_art_behind_the_viewer_still_moves_in_perspective() {
     s.execute("perspective.move", &json!({"ids": [repeat.0], "from": [500, 380], "to": [505, 380]})).unwrap();
 }
 
+/// An envelope squeezes the art of an instance in it into its own shape, so only that shape counts in
+/// perspective. "Long" would reach past the plane's horizon without the envelope, and the origin of
+/// "Art" lies far from the envelope.
+#[test]
+fn an_envelope_around_an_instance_counts_as_its_own_shape_in_perspective() {
+    for (symbol, at) in [("Long", (500.0, 380.0)), ("Art", (250.0, 60.0))] {
+        let mut s = art_session();
+        let id = insert(&mut s, |d| instance(d, symbol, craft_geom::Affine::translate(at)));
+        let shape = insert(&mut s, |d| box_path(d, PLACED));
+        s.execute("select.set", &json!({"ids": [id.0, shape.0]})).unwrap();
+        let envelope = NodeId(s.execute("object.envelope.makeWithTopObject", &json!({})).unwrap()["id"].as_u64().unwrap());
+        let own_box = |s: &Session| node(s, envelope).geometric_bounds().unwrap();
+        assert_same_box(own_box(&s), PLACED, symbol);
+        s.execute("perspective.attach", &json!({"ids": [envelope.0], "plane": "right"})).unwrap();
+        s.execute("perspective.move", &json!({"ids": [envelope.0], "from": [500, 380], "to": [505, 380]})).unwrap();
+        assert_eq!(attached(&s, envelope), Some((Plane::Right, 0.0)), "{symbol}");
+        let g = grid(&s);
+        let (_, _, got) = g.plane_bounds(&s.doc().unwrap().doc, &[envelope]).unwrap();
+        let hi = g.homography(Plane::Right).unwrap().inverse().unwrap();
+        assert_same_box(got, hi.map_rect_bbox(own_box(&s)).unwrap(), symbol);
+    }
+}
+
 /// An instance of a missing symbol, or of one whose art has no box, attaches as the 20 pt square it
 /// is measured by elsewhere, and art without a size attaches at the scale of the plane.
 #[test]

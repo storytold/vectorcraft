@@ -2005,6 +2005,30 @@ impl<'a> SymbolBoxes<'a> {
         }
     }
 
+    /// The corners (top left, top right, bottom right, bottom left) of the box that the art of
+    /// instance `inst` of the symbol named `name` fills, placed by `xf`: its art box
+    /// ([`Self::instance_art_box`]), or [`SYMBOL_SQUARE`] when it has none. Art with 9-slice guides
+    /// that is smaller than its frame is measured as the guides place it ([`Self::placed_art_box`]),
+    /// along the axes of the instance. Quick boxes, and boxes past the work limit, take the art box's
+    /// corners placed by the guides ([`NineSliceMap::map_point`]).
+    pub(crate) fn placed_corners(&self, inst: &Node, name: &str, xf: Affine) -> [Point; 4] {
+        let corners = |r: Rect| [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)].map(Point::from);
+        let art = corners(self.instance_art_box(inst, name).unwrap_or(SYMBOL_SQUARE));
+        let hides = self.art(name).is_some_and(|art| art.geometric != art.frame);
+        let Some(map) = hides.then(|| self.slice_map(name, xf)).flatten() else {
+            return art.map(|p| xf * p);
+        };
+        let axes = map.axes();
+        if !self.quick.get()
+            && let Some(placed) = self.measure_placement(name, xf, axes.inverse(), false)
+            && !self.geometric_work_limit_hit()
+        {
+            let shown = self.shown_by_paint(inst, name, xf, axes.inverse(), false);
+            return corners(shown.map_or(placed, |shown| placed.union(shown))).map(|p| axes * p);
+        }
+        art.map(|p| map.map_point(p))
+    }
+
     /// The art `art` of the symbol named `name` as instances draw it, without its hidden members
     /// ([`without_hidden_members`]). `art` itself when it has none to leave out, and when nothing
     /// in it is drawn: transformed measurements then measure its outlines. Each symbol's art is
@@ -4985,6 +5009,39 @@ mod tests {
             for boxes in [d.symbol_boxes(), d.symbol_boxes().with_exact_geometry()] {
                 let (g, v) = (n.geometric_bounds_with(&boxes).unwrap(), n.visual_bounds_with(&boxes).unwrap());
                 assert!(near(g, expected) && near(v, expected), "{xf:?}: geometric {g:?}, visual {v:?}, drawn {expected:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_corners_of_sliced_art_that_hides_objects_lie_where_the_guides_place_it() {
+        // The guides lie 25 pt in from the sides of the 100 pt frame. Twice as wide, the right cell
+        // keeps its size, so art that ends 20 pt before the frame does ends at x 180, not 160.
+        let shown = Rect::new(0.0, 0.0, 80.0, 40.0);
+        let expected = Rect::new(0.0, 0.0, 180.0, 40.0);
+        let wide = Affine::scale_non_uniform(2.0, 1.0);
+        let mut d = Document::new(400.0, 200.0);
+        let art = vec![rect(&mut d, shown, 0.0), hidden(rect(&mut d, Rect::new(90.0, 0.0, 100.0, 40.0), 0.0))];
+        symbol(&mut d, "Sliced", art);
+        d.set_symbol_nine_slice("Sliced", Some(crate::SymbolNineSlice::default()));
+        let same = |got: [Point; 4], want: [Point; 4]| got.iter().zip(want).all(|(a, b)| a.distance(b) < 1e-6);
+        let corners = |r: Rect| [Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)];
+        let project = craft_geom::Homography::from_array([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.001, 0.0, 1.0]).unwrap();
+        let placings = [Affine::IDENTITY, Affine::translate((30.0, 20.0)) * Affine::rotate(0.5), Affine::scale_non_uniform(-1.0, 1.0)];
+        for place in placings {
+            let mut n = instance(&mut d, "Sliced", place * wide);
+            let want = corners(expected).map(|p| place * p);
+            let boxes = [d.symbol_boxes(), d.symbol_boxes().with_exact_geometry(), d.symbol_boxes().quick()];
+            for boxes in &boxes {
+                let got = n.drawn_corners(boxes).unwrap();
+                assert!(same(got, want), "{place:?}: {got:?}, not {want:?}");
+            }
+            let record = crate::PerspectiveAttachment { projection: Some(project.to_array()), ..Default::default() };
+            n.extras_mut().perspective = Some(record.into());
+            let want = want.map(|p| project.apply(p).unwrap());
+            for boxes in &boxes {
+                let got = n.projected_corners(boxes).unwrap();
+                assert!(same(got, want), "{place:?}, projected: {got:?}, not {want:?}");
             }
         }
     }

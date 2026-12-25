@@ -794,11 +794,12 @@ pub fn release(n: &mut Node) {
 /// The bounds of `n` mapped by `hi`: paths by their mapped curves, symbol instances by the corners
 /// of the box their art is drawn in ([`Node::projected_corners`]), or of [`Node::geometric_bounds`]
 /// when their projection puts part of that box behind the viewer, other objects by their boxes'
-/// corners. `None` when part of it maps beyond the horizon.
+/// corners. The content of an envelope does not count. `None` when part of `n` maps beyond the
+/// horizon.
 fn mapped_bounds(n: &Node, hi: &Homography, symbols: &SymbolBoxes) -> Option<Rect> {
     let mut acc: Option<Rect> = None;
     let mut ok = true;
-    n.walk(&mut |c| match &c.kind {
+    super::walk_outside_envelopes(n, &mut |c| match &c.kind {
         NodeKind::Path { path, .. } => {
             let mut path = path.clone();
             for a in path.subpaths.iter_mut().flat_map(|sp| sp.anchors.iter_mut()) {
