@@ -1290,10 +1290,10 @@ fn save_pressed_twice_during_a_save_runs_once_more() {
 }
 
 /// A person's Close All counts for a document that a saved step closes too, whichever came first: the document can be
-/// reopened.
+/// reopened. Once the person cancels it, the document closes for the step alone.
 #[test]
 fn a_persons_close_all_counts_beside_a_saved_steps_close() {
-    for person_first in [false, true] {
+    for (person_first, cancel) in [(false, false), (true, false), (false, true), (true, true)] {
         let gate = Gate::default();
         let (mut app, _) = app(gate.clone());
         let saving = start_save(&mut app, A);
@@ -1303,10 +1303,17 @@ fn a_persons_close_all_counts_beside_a_saved_steps_close() {
         };
         waits(person_first);
         waits(!person_first);
+        if cancel {
+            // The prompt is about the Close All first.
+            age(&mut app);
+            frame(&mut app);
+            press(&mut app, PromptChoice::Cancel);
+        }
         release(&mut app, &gate);
         assert!(uids(&app).is_empty());
         let listed: Vec<_> = app.session.closed_documents().iter().map(|c| c.uid()).collect();
-        assert_eq!(listed, [saving], "person first: {person_first}");
+        let kept = if cancel { vec![] } else { vec![saving] };
+        assert_eq!(listed, kept, "person first: {person_first}, canceled: {cancel}");
     }
 }
 

@@ -184,7 +184,8 @@ fn the_list_can_be_cleared() {
     assert!(s.closed_documents().is_empty());
 }
 
-/// A font put in the document's Fonts folder while it was closed is used once it is open again.
+/// A font put in the document's Fonts folder while it was closed is used once it is open again, when documents that
+/// open use the fonts of their folders.
 #[test]
 fn a_font_that_arrived_while_the_document_was_closed_is_used() {
     let folder = vectorcraft_testkit::TempDir::new("closed-fonts");
@@ -199,8 +200,15 @@ fn a_font_that_arrived_while_the_document_was_closed_is_used() {
     std::fs::create_dir(&fonts).unwrap();
     let bytes = vectorcraft_text::test_fonts::named_copy(false, (family, "Regular", "Version 1.000", "BesideClosed-Regular")).unwrap();
     std::fs::write(fonts.join("Closed.ttf"), bytes).unwrap();
-    reopen(&mut s, 0).unwrap();
-    assert_eq!(s.execute("text.documentFonts", &json!({})).unwrap()["fonts"][0]["family"], family);
+    let mut used = |on: bool| {
+        s.prefs.load_document_fonts = on;
+        reopen(&mut s, 0).unwrap();
+        let fonts = s.execute("text.documentFonts", &json!({})).unwrap()["fonts"].clone();
+        s.keep_closed(None, |s| s.execute("file.close", &json!({}))).unwrap();
+        fonts
+    };
+    assert_eq!(used(false), json!([]), "the preference is off");
+    assert_eq!(used(true)[0]["family"], family);
 }
 
 /// Edits in a document reopened while an undo group is open are part of the group, as in one opened then.

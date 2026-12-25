@@ -101,11 +101,13 @@ impl Waiting {
         self.all.is_some() || !self.docs.is_empty()
     }
 
-    /// Who asked for the waiting close of document `doc`, or of all of them, which goes on now.
+    /// Who asked for the waiting close of document `doc`, or of all of them, which goes on now. A Close All or Quit that
+    /// a person still waits for closes `doc` too, so it is theirs.
     fn take_by(&mut self, doc: Option<u64>) -> By {
+        let all_by_person = self.all.is_some() && self.by_others.iter().all(|other| other.1.is_some());
         let waiting = self.by_others.len();
         self.by_others.retain(|other| other.1 != doc);
-        if self.by_others.len() < waiting { By::Other } else { By::Person(None) }
+        if self.by_others.len() < waiting && !all_by_person { By::Other } else { By::Person(None) }
     }
 
     /// Does the window close without asking?
@@ -268,12 +270,10 @@ fn put_off(app: &mut VectorcraftApp, subject: Subject, by: &By) -> Option<Value>
     let doc = asked.or_else(|| app.closing.as_ref().and_then(|closing| closing.saving));
     let covered = covered(app, subject, doc);
     let waiting = &mut app.close_waits;
-    // The Close All or Quit that a person waits for closes every document, so a request to close one of them follows it.
-    let by_person = waiting.all.is_some() && waiting.by_others.iter().all(|other| other.1.is_some());
-    let waits_already = by_person || subject.1.map_or(waiting.all.is_some(), |uid| waiting.docs.contains(&uid));
+    let waits_already = subject.1.map_or(waiting.all.is_some(), |uid| waiting.docs.contains(&uid));
     match by {
-        // A person's close of the same documents counts, whoever asked first. Close All and Quit close every one.
-        By::Person(_) => waiting.by_others.retain(|other| subject.1.is_some() && other.1 != subject.1),
+        // A person's close of the same documents counts, whoever asked first.
+        By::Person(_) => waiting.by_others.retain(|other| other.1 != subject.1),
         By::Other if !covered && !waits_already => waiting.by_others.push(subject),
         By::Other => {}
     }
