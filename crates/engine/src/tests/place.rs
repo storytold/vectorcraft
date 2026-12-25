@@ -2273,6 +2273,31 @@ fn a_layer_of_an_svg_is_placed_with_its_look_once() {
     }
 }
 
+/// The bounds an SVG saved with its editing data is placed by hold the shadow of its layer, with
+/// `crop: "bounding"` too. Those of the same document as a native file hold its objects alone.
+#[test]
+fn the_shadow_of_a_layer_is_in_the_bounds_of_a_placed_svg() {
+    let mut d = Document::new(100.0, 100.0);
+    let layer = d.layers[0].id;
+    let look = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+    let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 40.0, 40.0)), look);
+    d.insert(Some(layer), usize::MAX, square).unwrap();
+    let params = json!({"mode": "normal", "opacity": 100, "x": 20, "y": 10, "blur": 0, "color": "#000000"});
+    let shadow = vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params, visible: true };
+    Arc::make_mut(&mut d.layers[0]).appearance.effects.push(shadow);
+    let native = vectorcraft_format::save(&d, false);
+    let opts = vectorcraft_svg::ExportOptions { preserve_editing: true, ..Default::default() };
+    let svg = vectorcraft_svg::export_full(&d, &opts, Some(&native)).svg;
+
+    let mut s = session();
+    for extra in [json!({}), json!({"crop": "bounding"})] {
+        let (w, h) = info_size(&mut s, "shadow.svg", svg.as_bytes(), extra.clone());
+        assert!(w > 49.0 && h > 39.0, "{extra}: {w} x {h}");
+    }
+    let (w, h) = info_size(&mut s, "shadow.vectorcraft", &vectorcraft_format::save_file(&d), json!({"crop": "bounding"}));
+    assert!(close(w, 30.0) && close(h, 30.0), "{w} x {h}");
+}
+
 /// Guides and template sublayers stay out of the group that takes the place of a knockout layer, as
 /// they do for other layers: an SVG saved with its editing data brings them back.
 #[test]

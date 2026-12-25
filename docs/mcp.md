@@ -18480,8 +18480,10 @@ objects. On a clipped artboard, a layer with a fill, stroke or effect of its own
 artboard too, since that art can change what the look draws. With `crop: "bounding"` only the objects that lie on the
 artboard come in, and a layer's own effect measures those. `links.embed` and Object › Expand warn when the copy nests
 too deep and is merged. The art's bounds of a placed file hold its type by its layout box. For a file placed at them with
-`crop: "bounding"`, they leave out what a layer's own fills, strokes and effects add: the canvas draws a linked file only
-inside that box, and output draws what lies past it too. A placed document's art and symbols draw, on the canvas and in
+`crop: "bounding"`, they leave out what the own fills, strokes and effects of a layer that does not clip add: the canvas
+draws a linked file only inside that box, and output draws what lies past it too. An SVG, DXF, DWG or HP-GL file is not
+filtered by its artboard: art beside it comes in too, and its art's bounds include what a layer's own fills, strokes and
+effects add. A placed document's art and symbols draw, on the canvas and in
 every output, without the template sublayers inside a layer, group, blend, envelope, repeat or Intertwine object with a
 fill, stroke or effect of its own; the art of an opacity mask is read on its own, also on a clipping path. The saved
 preview is the exception: the canvas can show it until the file is read again, and output draws it, with a warning, when
