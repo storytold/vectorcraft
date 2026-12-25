@@ -357,9 +357,13 @@ pub(crate) fn float_docked(app: &mut VectorcraftApp) -> Vec<(u64, u32)> {
         return Vec::new();
     }
     float(app, &docked);
-    // Each window comes to the front as it opens, so the current one goes there again.
-    app.canvas.windows.current = None;
+    raise_current(app);
     docked.into_iter().filter_map(|w| key(app, w)).collect()
+}
+
+/// Brings the current window to the front in the next pass, for windows that open: each comes to the front as it does.
+pub(crate) fn raise_current(app: &mut VectorcraftApp) {
+    app.canvas.windows.current = None;
 }
 
 /// How far the main window's OS window moved on the desktop since the last call, in its points now.
