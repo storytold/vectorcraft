@@ -11952,7 +11952,7 @@ fn a_group_with_a_hidden_zig_zag_or_pucker_bloat_comes_in_as_itself() {
         let a = art(&r.doc);
         assert_eq!(a.len(), 1, "{id}: {a:#?}");
         let [e] = a[0].appearance.effects.as_slice() else { panic!("{id}: {:?}", a[0].appearance) };
-        assert_eq!((e.id.as_str(), e.visible, a[0].children().map(<[_]>::len)), (id, false, Some(2)));
+        assert_eq!((e.id.as_str(), e.visible, a[0].children().map(Vec::len)), (id, false, Some(2)));
     }
 }
 
