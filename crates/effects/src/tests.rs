@@ -2772,6 +2772,36 @@ fn rasterize_compose_samples_the_grid_it_is_given() {
     }
 }
 
+/// A part whose columns or rows lie where an `f64` no longer tells one from the next is still read
+/// a column and a row at a time: one raster pixel over four image pixels takes their average.
+#[test]
+fn rasterize_compose_reads_a_part_far_from_the_corner() {
+    const FAR: usize = 1 << 53;
+    let r = match raster_effects(&[fx(RASTERIZE, json!({}))]).as_slice() {
+        [RasterFx::Rasterize(r)] => *r,
+        other => panic!("{other:?}"),
+    };
+    let (far, long) = (FAR as f64, (FAR + 4) as f64);
+    let image = [[0; 4], [80; 4], [160; 4], [240; 4]].concat();
+    for (name, to_doc, size, at, whole) in [
+        ("columns", Affine::new([4.0, 0.0, 0.0, 1.0, far, 0.0]), (4, 1), (FAR, 0), (Rect::new(0.0, 0.0, long, 1.0), FAR + 4, 1)),
+        ("rows", Affine::new([1.0, 0.0, 0.0, 4.0, 0.0, far]), (1, 4), (0, FAR), (Rect::new(0.0, 0.0, 1.0, long), 1, FAR + 4)),
+    ] {
+        let space = PixelSpace {
+            to_doc,
+            px: 1.0,
+            center: Point::new(0.5, 0.5),
+            size: craft_geom::Vec2::new(1.0, 1.0),
+            channels: pixel::Channels::Rgb,
+            line: 1.0,
+            extent: std::f64::consts::FRAC_1_SQRT_2,
+        };
+        let mut data = vec![7; 4];
+        r.compose_part(&mut data, 1, 1, 0, &space, &image, size, at, whole);
+        assert_eq!(data, [120; 4], "{name}");
+    }
+}
+
 /// Bitmap on a transparent background, made from the art drawn at the view's zoom: each image pixel
 /// is black or clear where it is at least a raster pixel wide, and a wider raster pixel shows the
 /// black that covers it.

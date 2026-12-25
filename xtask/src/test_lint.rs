@@ -214,6 +214,12 @@
 //! - `unpainted-bounds`: a list of the bounds of every path in some art, with the paths that draw
 //!   nothing ([`unpainted_bounds`]).
 //!
+//! Two rules read code that ships, for work that grows with the square of what a file holds:
+//! - `name-scan-in-loop`: a loop that searches a list by name and adds to the same list
+//!   ([`name_scan`]).
+//! - `paired-search`: a loop that searches the rest of a text twice on each pass and uses the nearer
+//!   result ([`paired_search`]).
+//!
 //! Test code is a test file (`tests.rs`, `tests_*.rs`, `*_tests.rs`, a file in a `tests` or
 //! `benches` folder, `crates/testkit`), an item under `#[cfg(test)]` or `#[cfg(all(test, …))]`,
 //! or a test function.
@@ -264,10 +270,13 @@ mod font_skip;
 mod font_version;
 mod held_wait;
 mod link_time;
+mod loops;
 mod memo;
 mod message_borrow;
+mod name_scan;
 mod name_scopes;
 mod os_paths;
+mod paired_search;
 mod panel_dialog;
 mod parallel;
 mod path_word;
@@ -390,10 +399,12 @@ pub enum Rule {
     ColorPresence,
     UnpaintedStroke,
     UnpaintedBounds,
+    NameScanInLoop,
+    PairedSearch,
 }
 
 impl Rule {
-    pub const ALL: [Rule; 58] = [
+    pub const ALL: [Rule; 60] = [
         Rule::AllUnguarded,
         Rule::OnlyWeak,
         Rule::SelfCompare,
@@ -452,6 +463,8 @@ impl Rule {
         Rule::ColorPresence,
         Rule::UnpaintedStroke,
         Rule::UnpaintedBounds,
+        Rule::NameScanInLoop,
+        Rule::PairedSearch,
     ];
 
     pub fn id(self) -> &'static str {
@@ -514,6 +527,8 @@ impl Rule {
             Rule::ColorPresence => "color-presence",
             Rule::UnpaintedStroke => "unpainted-stroke",
             Rule::UnpaintedBounds => "unpainted-bounds",
+            Rule::NameScanInLoop => "name-scan-in-loop",
+            Rule::PairedSearch => "paired-search",
         }
     }
 
@@ -647,6 +662,12 @@ impl Rule {
             Rule::UnpaintedBounds => {
                 "take only the paths that draw, or assert that each path draws: `n.appearance.has_drawn_fill() || n.appearance.has_drawn_stroke()`; for the members of a compound path, look at the compound"
             }
+            Rule::NameScanInLoop => {
+                "keep the names in a `HashSet` next to the list, or their places in a `HashMap`, filled before the loop: a file with many names makes the loop take the square of their number. If the list stays short, say what limits it in an allow comment"
+            }
+            Rule::PairedSearch => {
+                "search once for whichever comes first, with `rest.find(['{', ';'])` or a helper like `find_any` in crates/svg/src/import/scan.rs: a text that holds one of them many times makes each pass read all of the rest for the other"
+            }
         }
     }
 
@@ -732,6 +753,41 @@ fn route_gate_changed(
     gate_changed(gates, changed)
         || base_gates.is_some_and(|g| g.sources.iter().any(|(parent, _)| changed.contains_key(parent)))
         || base_overrides.get(path).is_some_and(|routes| routes.iter().any(|(parent, _)| changed.contains_key(parent)))
+}
+
+/// The slow loops among `hits`, which no changed line of the file touches, that the lint did not
+/// report at the base: only test builds had the loop, in a module file or in an inline module, or an
+/// allow comment left it out. The file at `base` is read under `base_ctx`. A loop is known by the line
+/// of its hit, which the diff follows to the base, so a module that gets another name keeps its loops,
+/// and an equal loop elsewhere in the file does not stand in for one.
+fn newly_slow(root: &Path, base: &str, path: &str, hits: &[Hit], base_ctx: &Ctx) -> Result<Vec<Hit>, String> {
+    let slow = |h: &Hit| matches!(h.rule, Rule::NameScanInLoop | Rule::PairedSearch);
+    if !hits.iter().any(slow) {
+        return Ok(vec![]);
+    }
+    // With the blank lines at its start, which the lines of the diff count.
+    let Some(base_src) = read_git_blob_verbatim(root, base, path, MAX_FILE) else { return Ok(vec![]) };
+    let known: HashSet<(Rule, usize)> = lint_file(path, &base_src, base_ctx).iter().filter(|h| slow(h)).map(|h| (h.rule, h.line)).collect();
+    let diff = line_diff(root, base, &format!(":(literal){path}"))?;
+    let is_known = |h: &Hit| base_line(&diff, h.line).is_some_and(|line| known.contains(&(h.rule, line)));
+    Ok(hits.iter().filter(|h| slow(h) && !is_known(h)).cloned().collect())
+}
+
+/// The line of the old side that `line` of the new side is in `diff`, the [`line_diff`] of one file,
+/// or `None` for a line that the change adds.
+fn base_line(diff: &str, line: usize) -> Option<usize> {
+    let mut old = line;
+    for hunk in diff.lines().filter_map(|l| l.strip_prefix("@@ ")) {
+        let ((old_start, old_count), (start, count)) = (hunk_side(hunk, '-')?, hunk_range(hunk)?);
+        // The first line after the hunk: a side without lines names the line before it.
+        let (old_next, next) = (old_start + old_count.max(1), start + count.max(1));
+        if line >= next {
+            old = old_next + (line - next);
+        } else {
+            return (count == 0 || line < start).then_some(old);
+        }
+    }
+    Some(old)
 }
 
 /// A source file read from the work tree, or `None` when it is missing or larger than [`MAX_FILE`].
@@ -829,10 +885,11 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     let hits = parallel::map(&sources, |(path, src)| lint_file(path, src, &ctx));
     for ((path, src), hits) in sources.into_iter().zip(hits) {
         let parent_changed = route_changed(&path);
+        let lines = changed.get(&path).and_then(Option::as_ref);
+        let untouched: Vec<Hit> = hits.iter().filter(|h| !touches(h, lines)).cloned().collect();
+        let slow = newly_slow(root, &base, &path, &untouched, &base_ctx)?;
         for hit in hits {
-            if touches(&hit, changed.get(&path).and_then(Option::as_ref))
-                || (hit.rule == Rule::NeverRun && parent_changed && newly_off(&path, &src, &hit))
-            {
+            if touches(&hit, lines) || (hit.rule == Rule::NeverRun && parent_changed && newly_off(&path, &src, &hit)) || slow.contains(&hit) {
                 counted.push(hit);
             } else {
                 older += 1;
@@ -841,7 +898,9 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     }
     for path in below.iter().filter(|p| route_changed(p)) {
         let Some(src) = read_work(path) else { continue };
-        counted.extend(lint_file(path, &src, &ctx).into_iter().filter(|h| h.rule == Rule::NeverRun && newly_off(path, &src, h)));
+        let hits = lint_file(path, &src, &ctx);
+        counted.extend(hits.iter().filter(|h| h.rule == Rule::NeverRun && newly_off(path, &src, h)).cloned());
+        counted.extend(newly_slow(root, &base, path, &hits, &base_ctx)?);
     }
     finish(&counted, older, present.len(), &base)
 }
@@ -1222,11 +1281,10 @@ fn resolve_base(root: &Path, explicit: Option<String>) -> Result<String, String>
     Err("test-lint: no upstream/main or origin/main to compare with; pass --base <rev> or set TEST_LINT_BASE".into())
 }
 
-/// The changed files since `base` with their changed lines (new numbering); `None` for a file that
-/// is new or untracked. A pure deletion marks the lines before and after it, or line 1 at the top
-/// of the file.
-fn changed_lines(root: &Path, base: &str) -> Result<BTreeMap<String, Option<BTreeSet<usize>>>, String> {
-    let diff = git(
+/// The patch from `base` to the work tree of the files that `files`, a Git pathspec, names, without
+/// lines around the changed ones.
+fn line_diff(root: &Path, base: &str, files: &str) -> Result<String, String> {
+    git(
         root,
         &[
             "-c",
@@ -1245,9 +1303,16 @@ fn changed_lines(root: &Path, base: &str) -> Result<BTreeMap<String, Option<BTre
             "--dst-prefix=b/",
             base,
             "--",
-            "*.rs",
+            files,
         ],
-    )?;
+    )
+}
+
+/// The changed files since `base` with their changed lines (new numbering); `None` for a file that
+/// is new or untracked. A pure deletion marks the lines before and after it, or line 1 at the top
+/// of the file.
+fn changed_lines(root: &Path, base: &str) -> Result<BTreeMap<String, Option<BTreeSet<usize>>>, String> {
+    let diff = line_diff(root, base, "*.rs")?;
     // A base line inside a literal or a test can affect a finding even when it looks inert.
     // A file that cannot be read counts as all such lines.
     let test_lines: RefCell<HashMap<String, Option<BTreeSet<usize>>>> = RefCell::default();
@@ -1364,8 +1429,7 @@ fn parse_diff_in(
 
 /// The first old line of a hunk header's `-a,b +c,d @@`.
 fn hunk_old_start(hunk: &str) -> Option<usize> {
-    let old = hunk.split_whitespace().find(|w| w.starts_with('-'))?.trim_start_matches('-');
-    old.split(',').next()?.parse().ok()
+    hunk_side(hunk, '-').map(|(start, _)| start)
 }
 
 /// Base lines where deleting a blank line or comment can change a test finding.
@@ -1441,10 +1505,16 @@ fn patch_path(label: &str) -> Option<String> {
 /// `(start, count)` of the new side of a hunk header's `-a,b +c,d @@`. A pure deletion has count 0
 /// and sits between lines c and c + 1; c = 0 places it before line 1.
 fn hunk_range(hunk: &str) -> Option<(usize, usize)> {
-    let new = hunk.split_whitespace().find(|w| w.starts_with('+'))?.trim_start_matches('+');
-    match new.split_once(',') {
+    hunk_side(hunk, '+')
+}
+
+/// `(start, count)` of the side of a hunk header that `sign` marks: `-` for the old one, `+` for the
+/// new one.
+fn hunk_side(hunk: &str, sign: char) -> Option<(usize, usize)> {
+    let side = hunk.split_whitespace().find_map(|w| w.strip_prefix(sign))?;
+    match side.split_once(',') {
         Some((s, c)) => Some((s.parse().ok()?, c.parse().ok()?)),
-        None => Some((new.parse().ok()?, 1)),
+        None => Some((side.parse().ok()?, 1)),
     }
 }
 
@@ -3035,6 +3105,8 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(color_presence::hits(&file));
     hits.extend(unpainted_stroke::hits(&file));
     hits.extend(unpainted_bounds::hits(&file));
+    hits.extend(name_scan::hits(&file, inherited_cfgs));
+    hits.extend(paired_search::hits(&file, inherited_cfgs));
     let allows = allows(src, &file.m);
     hits.retain(|h| {
         let first = if h.rule == Rule::AllUnguarded { h.line } else { h.first };
@@ -12788,7 +12860,7 @@ fn in_opposite_if_branch(b: &[u8], from: usize, at: usize, to: usize, may_repeat
             return false;
         }
         let other = skip_ws(b, next + 4);
-        block_arm_end(b, other).is_some_and(|end| other <= to && to < end) && !(may_repeat && in_shared_loop(b, from, kw, to))
+        block_like_close(b, other).is_some_and(|close| other <= to && to <= close) && !(may_repeat && in_shared_loop(b, from, kw, to))
     })
 }
 
@@ -20587,6 +20659,18 @@ mod tests {
     }
 
     #[test]
+    fn a_line_is_followed_to_the_base_through_the_hunks_before_it() {
+        // Two lines added after line 3, line 10 replaced, two lines deleted from line 20 on.
+        let diff = "--- a/a.rs\n+++ b/a.rs\n@@ -3,0 +4,2 @@ fn f() {\n+a\n+b\n@@ -10 +12 @@\n-c\n+d\n@@ -20,2 +21,0 @@\n-e\n-f\n";
+        let lines = [(3, Some(3)), (4, None), (5, None), (6, Some(4)), (11, Some(9)), (12, None), (13, Some(11)), (21, Some(19)), (22, Some(22))];
+        for (line, base) in lines {
+            assert_eq!(base_line(diff, line), base, "line {line}");
+        }
+        assert_eq!(base_line("@@ -1,2 +0,0 @@\n-a\n-b\n", 1), Some(3), "the first lines are deleted");
+        assert_eq!(base_line("", 7), Some(7), "a file without a change");
+    }
+
+    #[test]
     fn deleting_the_first_attribute_changes_the_remaining_test() {
         let path = "crates/x/src/tests.rs";
         for (prefix, anchor) in [("", 0), ("fn before() {}\n", 1)] {
@@ -21553,6 +21637,72 @@ mod tests {
         let gates = module_gates(&["crates/x/src/platform/child.rs".to_owned()], &read, &Overrides::new());
         assert!(gate_changed(gates.get("crates/x/src/platform/child.rs"), &lib(&[3])), "a line inside the inline module's predicate");
         assert!(!gate_changed(gates.get("crates/x/src/platform/child.rs"), &lib(&[8])), "a declaration outside the inline module");
+    }
+
+    #[test]
+    fn a_slow_loop_counts_when_its_module_stops_being_test_code() {
+        let child = "crates/x/src/child.rs";
+        let src = "fn read(mut s: &str) {\n    while s.find('a') < s.find('b') {\n        s = &s[1..];\n    }\n}\n";
+        let cfgs = |lib: &str| {
+            let read = |p: &str| (p == "crates/x/src/lib.rs").then(|| lib.to_owned());
+            module_cfgs(&[child.to_owned()], &read, &Overrides::new())
+        };
+        let hits = lint_file(child, src, &Ctx { module_cfgs: cfgs("mod child;\n"), ..ctx() });
+        assert_eq!(hits.iter().map(|h| h.rule).collect::<Vec<_>>(), [Rule::PairedSearch]);
+        let repo = TempRepo::new("slow-loop");
+        std::fs::create_dir_all(repo.join("crates/x/src")).unwrap();
+        git(&repo, &["init", "--quiet"]).unwrap();
+        let counted = |src: &str, lib: &str, base: Option<&str>| {
+            // The file has another name at the base when it is new.
+            let before = repo.join(if base.is_some() { child } else { "crates/x/src/other.rs" });
+            let _ = std::fs::remove_file(repo.join(child));
+            std::fs::write(before, base.unwrap_or_default()).unwrap();
+            git(&repo, &["add", "-A"]).unwrap();
+            let tree = git(&repo, &["write-tree"]).unwrap();
+            std::fs::write(repo.join(child), src).unwrap();
+            let hits = lint_file(child, src, &Ctx { module_cfgs: cfgs("mod child;\n"), ..ctx() });
+            let slow = newly_slow(&repo, &tree, child, &hits, &Ctx { module_cfgs: cfgs(lib), ..ctx() }).unwrap();
+            slow.iter().map(|h| h.line).collect::<Vec<_>>()
+        };
+        for (lib, base, lines, case) in [
+            ("#[cfg(test)]\nmod child;\n", Some(src), vec![2], "test code at the base"),
+            ("mod child;\n", Some(src), vec![], "it shipped at the base"),
+            ("#[cfg(unix)]\nmod child;\n", Some(src), vec![], "it shipped on some systems at the base"),
+            ("mod child;\n", None, vec![], "a new file, whose own lines count"),
+        ] {
+            assert_eq!(counted(src, lib, base), lines, "{case}");
+        }
+        // Blank lines at the start of the file count in both sources.
+        let blank = format!("\n\n{src}");
+        assert_eq!(counted(&format!("{blank}fn next() {{}}\n"), "mod child;\n", Some(&blank)), Vec::<usize>::new());
+        // An inline module of the file, which has the lines of the loop at the base too.
+        let inline = |attr: &str| format!("{attr}mod old {{\n{src}}}\n");
+        for (attr, lines) in [("#[cfg(test)]\n", vec![3]), ("#[cfg(all(test, unix))]\n", vec![3]), ("#[cfg(unix)]\n", vec![]), ("\n", vec![])] {
+            assert_eq!(counted(&inline(""), "mod child;\n", Some(&inline(attr))), lines, "{attr}");
+        }
+        // The same loop also ships in another module at the base, and only the one in `old` is new.
+        let twice = |attr: &str| format!("{}mod new {{\n{src}}}\n", inline(attr));
+        assert_eq!(counted(&twice(""), "mod child;\n", Some(&twice("#[cfg(test)]\n"))), [3]);
+        // The change also takes the loop that shipped away, which has the same line.
+        let gone = |attr: &str, end: &str| format!("{}{}", inline(attr), src.replace("s.find('b') {", end));
+        assert_eq!(counted(&gone("", "9 {"), "mod child;\n", Some(&gone("#[cfg(test)]\n", "s.find('b') {"))), [3]);
+        // A module with another name has the loop it had.
+        let renamed = inline("").replace("mod old", "mod new");
+        assert_eq!(counted(&renamed, "mod child;\n", Some(&inline(""))), Vec::<usize>::new());
+        // So does one that takes the name of a module that the change removes.
+        assert_eq!(counted(&renamed, "mod child;\n", Some(&format!("{}mod new {{}}\n", inline("")))), Vec::<usize>::new());
+        assert_eq!(counted(&renamed, "mod child;\n", Some(&format!("mod new {{}}\n{}", inline("")))), Vec::<usize>::new());
+        // The module that shipped the loop goes, and the one that only test builds had ships it under
+        // another name. In the other order, the test code goes and the loop that shipped stays.
+        let module = |attr: &str, name: &str, before: &str| format!("{attr}mod {name} {{\n{before}{src}}}\n");
+        let (tested, note) = ("#[cfg(test)]\n", "fn note() {}\n");
+        let promoted = module("", "a", "") + &module(tested, "t", note);
+        assert_eq!(counted(&module("", "u", note), "mod child;\n", Some(&promoted)), [4]);
+        let kept = module("", "a", note) + &module(tested, "t", "");
+        assert_eq!(counted(&module("", "u", note), "mod child;\n", Some(&kept)), Vec::<usize>::new());
+        let allowed = src.replace("    while", "    // test-lint: allow paired-search a line has at most 80 characters\n    while");
+        assert_ne!(src, allowed);
+        assert_eq!(counted(src, "mod child;\n", Some(&allowed)), [2], "the change takes the allow comment away");
     }
 
     #[test]
