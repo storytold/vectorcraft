@@ -798,32 +798,61 @@ pub fn separate_type_path(doc: &Document, n: &Node) -> Option<Node> {
 /// group whose 3D effect builds nothing, or that is in a clipping path, which clips by the flat
 /// pieces, loses its visible Pathfinder effects, which would combine those pieces. `clipping` is set
 /// for art that is, or is in, a clipping path of the document; the art that a nested clip group
-/// clips is in none.
+/// clips is in none. Bent type ([`vectorcraft_doc::NodeExtras::bent_type`]) becomes the one object its
+/// faces are built from where its own 3D effect builds them, or that of a group around it, in `art` or
+/// around the object of `doc` that `art` has the id of. Its outlines stay apart elsewhere.
 pub fn settle_object_pieces(doc: &Document, art: &mut Node, clipping: bool) {
-    fn holds(n: &Node) -> bool {
-        n.extras().object_pieces
-            || n.extras().mask.as_ref().is_some_and(|mask| holds(&mask.art))
-            || n.children().into_iter().flatten().any(|child| holds(child))
+    fn holds(n: &Node, marked: &dyn Fn(&Node) -> bool) -> bool {
+        marked(n)
+            || n.extras().mask.as_ref().is_some_and(|mask| holds(&mask.art, marked))
+            || n.children().into_iter().flatten().any(|child| holds(child, marked))
     }
-    fn settle(doc: &Document, art: &mut Node, clipping: bool) {
+    /// `clipping` as above, and in `solid` whether a 3D effect around `art` builds faces from it.
+    fn settle(doc: &Document, art: &mut Node, clipping: bool, solid: bool) {
+        let builds = !clipping && holds(art, &|n| n.extras().object_pieces || n.extras().bent_type.is_some()) && builds_faces(doc, art);
         if art.extras().object_pieces {
-            if art.awaits_faces() && (clipping || crate::three_d_bounds_art_in(Some(doc), art).is_none()) {
+            if art.awaits_faces() && !builds {
                 art.appearance.effects.retain(Effect::goes_on_art);
             }
             art.extras_mut().object_pieces = false;
         }
+        if art.extras().bent_type.is_some() {
+            if (builds || solid)
+                && let Some(joined) = crate::solids::bent_type::joined(art)
+            {
+                *art = joined;
+            }
+            art.extras_mut().bent_type = None;
+        }
         if let Some(mask) = art.extras_if_any().and_then(|extras| extras.mask.as_mut()) {
-            settle(doc, Arc::make_mut(&mut mask.art), false);
+            settle(doc, Arc::make_mut(&mut mask.art), false, false);
         }
         let clips = art.clips();
+        let solid = !clipping && (builds || solid);
         for (index, child) in art.children_mut().into_iter().flatten().enumerate() {
-            settle(doc, Arc::make_mut(child), if clips { index == 0 } else { clipping });
+            let clipping = if clips { index == 0 } else { clipping };
+            settle(doc, Arc::make_mut(child), clipping, solid && !clipping);
         }
     }
+    let bent = holds(art, &|n| n.extras().bent_type.is_some());
     // Most art holds none, and keeps the objects it shares.
-    if holds(art) {
-        settle(doc, art, clipping);
+    if bent || holds(art, &|n| n.extras().object_pieces) {
+        let solid = bent && !clipping && in_faces(doc, art.id);
+        settle(doc, art, clipping, solid);
     }
+}
+
+/// Does a visible 3D effect on `n` itself build faces?
+fn builds_faces(doc: &Document, n: &Node) -> bool {
+    n.appearance.effects.iter().any(|e| e.visible && crate::is_three_d(&e.id)) && crate::three_d_bounds_art_in(Some(doc), n).is_some()
+}
+
+/// Does a 3D effect on a group or layer around object `id` of `doc` build faces from the art of its
+/// members?
+fn in_faces(doc: &Document, id: NodeId) -> bool {
+    let Some(around) = doc.ancestry(id) else { return false };
+    let turned = |n: &Node| n.appearance.effects.iter().any(|e| e.visible && crate::is_three_d(&e.id));
+    around.iter().rev().skip(1).filter_map(|id| doc.node(*id)).any(|n| turned(n) && builds_faces(doc, &crate::expand_live_deep(Some(doc), n)))
 }
 
 /// `n` with its geometry effects evaluated (`None` = unchanged); its opacity mask is left to

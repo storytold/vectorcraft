@@ -11,7 +11,7 @@ use craft_geom::{FillRule, PathData, Rect, SubPath};
 use craft_pathops as po;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, NodeKind};
 
-use super::{MAX_MEMBERS, Scope, geometry, is_container, members, mesh_paint, profile, region, reshape_members, solid_paints};
+use super::{MAX_MEMBERS, Scope, bent_type, geometry, is_container, members, mesh_paint, profile, region, reshape_members, solid_paints};
 use crate::{GeomContext, is_geometry, is_pathfinder};
 
 /// The deepest nesting of symbol instances, blends and clipping groups resolved for one 3D effect.
@@ -91,7 +91,16 @@ pub(super) fn resolve_placed<'a>(doc: Option<&Document>, n: &'a Node, label: &st
     Ok(mesh_paint::settled(&resolved).map_or(resolved, Cow::Owned))
 }
 
+/// [`resolve_for`], with the gradients of art a clipping path cuts placed before the cut when `place`
+/// is set. Type that an envelope bent is joined into one object first ([`bent_type::joined`]).
 fn resolve_with<'a>(doc: Option<&Document>, n: &'a Node, label: &str, every_fill: bool, place: bool) -> Result<Cow<'a, Node>, String> {
+    match bent_type::joined(n) {
+        Some(joined) => resolve_plain(doc, &joined, label, every_fill, place).map(|art| Cow::Owned(art.into_owned())),
+        None => resolve_plain(doc, n, label, every_fill, place),
+    }
+}
+
+fn resolve_plain<'a>(doc: Option<&Document>, n: &'a Node, label: &str, every_fill: bool, place: bool) -> Result<Cow<'a, Node>, String> {
     if !needs(n) {
         return Ok(without_originals(n));
     }
