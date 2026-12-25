@@ -902,9 +902,9 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             .or_else(|| if leaves_out_some { lookup(&key_for(draft, kept_as, view), false) } else { None })
     };
     let find = |draft: bool| {
-        [None, Some(depth)].into_iter().find_map(|cut| {
-            in_view(draft, (None, cut)).or_else(|| if rasterize_bands { in_view(draft, (Some(bitmap_depth), cut)) } else { None })
-        })
+        [None, Some(depth)]
+            .into_iter()
+            .find_map(|cut| in_view(draft, (None, cut)).or_else(|| if rasterize_bands { in_view(draft, (Some(bitmap_depth), cut)) } else { None }))
     };
     // A tile drawn at stored quality that Low-quality 3D cannot change is shown in draft frames too;
     // only the others are drawn and kept apart for them.
