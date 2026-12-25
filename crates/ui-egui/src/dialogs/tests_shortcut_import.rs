@@ -235,6 +235,15 @@ fn an_imported_function_key_goes_to_its_target() {
     assert_eq!(keymap.holder(&f2), Some(crate::keymap::command_of("edit.duplicate")));
 }
 
+/// An earlier answer can name the Type tool's copy of Underline, which the editor does not list: it is Underline.
+#[test]
+fn an_earlier_answer_with_a_type_tool_copy_is_its_app_command() {
+    let read = json!({"entries": [{"name": "Acme Line", "section": ["Menus"], "line": 2, "key": 1000, "target": "typeEditor.underline"}]});
+    let (_, options) = foreign_set(&read);
+    let answers: Vec<_> = options.remembered.into_values().collect();
+    assert_eq!(answers, [Some(crate::keymap::command_of("type.underline"))]);
+}
+
 /// A name of 1,500 characters and 14 repeats of a label stay within what `plan` reads.
 #[test]
 fn long_names_stay_within_what_plan_reads() {

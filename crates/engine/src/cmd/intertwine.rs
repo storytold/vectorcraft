@@ -21,6 +21,7 @@
 //! and Send to Back where three or more objects overlap:
 //! <https://helpx.adobe.com/illustrator/desktop/manage-objects/reshape-transform-objects/create-intertwined-objects.html>).
 
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData, Point, SubPath};
@@ -28,7 +29,7 @@ use craft_pathops as po;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 use vectorcraft_tools::intertwine::{
-    Face, drawn_order, face_at, faces_in, faces_of, in_intertwine, is_intertwine, nonempty, painted_areas, refused_member,
+    Face, drawn_order, face_at, faces_in, faces_of, in_intertwine, is_intertwine, nonempty, painted_areas, refused_kind, refused_member,
 };
 
 use super::edit::selected_roots;
@@ -192,6 +193,217 @@ fn release(s: &mut Session, _: &Value) -> Result<Value> {
 /// ([`refused_member`]). Other containers take it as they did.
 pub(crate) fn refused_in(d: &Document, parent: Option<NodeId>, n: &Node) -> Option<&'static str> {
     parent.filter(|p| in_intertwine(d, *p)).and_then(|_| refused_member(n))
+}
+
+/// The Intertwine group that holds `id`, at any depth: the outermost when they are nested.
+fn holder(d: &Document, id: NodeId) -> Option<NodeId> {
+    d.ancestry(d.parent_of(id)?)?.into_iter().find(|a| d.node(*a).is_some_and(is_intertwine))
+}
+
+/// An Intertwine group and a kind of object in it that it can't take ([`refused_kind`]).
+type Refusal = (NodeId, &'static str);
+
+/// What the Intertwine groups around and under `roots` hold in `roots` that they can't take, by the
+/// id of the object.
+pub(crate) fn refused_under(d: &Document, roots: &[NodeId]) -> BTreeMap<NodeId, Refusal> {
+    fn collect(n: &Node, group: Option<NodeId>, found: &mut BTreeMap<NodeId, Refusal>) {
+        found.extend(group.zip(refused_kind(n)).map(|refusal| (n.id, refusal)));
+        let group = group.or_else(|| is_intertwine(n).then_some(n.id));
+        for c in n.children().into_iter().flatten() {
+            collect(c, group, found);
+        }
+    }
+    let mut found = BTreeMap::new();
+    for n in roots.iter().filter_map(|id| d.node(*id)) {
+        collect(n, holder(d, n.id), &mut found);
+    }
+    found
+}
+
+/// What a step that copies nothing put under `roots` that the Intertwine groups can't take: the
+/// refusals of the objects that are not in `before` ([`refused_under`] before the step).
+pub(crate) fn refused_since(d: &Document, roots: &[NodeId], before: &BTreeMap<NodeId, Refusal>) -> BTreeSet<Refusal> {
+    refused_under(d, roots).into_iter().filter(|(id, _)| !before.contains_key(id)).map(|(_, refusal)| refusal).collect()
+}
+
+/// Objects that bring art an Intertwine group can't take into it, each with the refusal, in the
+/// document they were found in. Later steps can copy that art, or make an image of it.
+pub(crate) struct Arrivals {
+    doc: Arc<Document>,
+    /// The objects that expand: nothing around them is copied.
+    roots: HashSet<NodeId>,
+    objects: Vec<(NodeId, Refusal)>,
+}
+
+impl Arrivals {
+    /// The objects under `roots` that the groups can't take and that are not in `before`
+    /// ([`refused_under`] before the step that brought them).
+    pub(crate) fn placed(d: &Arc<Document>, roots: &[NodeId], before: &BTreeMap<NodeId, Refusal>) -> Self {
+        let objects = refused_under(d, roots).into_iter().filter(|(id, _)| !before.contains_key(id)).collect();
+        Self { doc: d.clone(), roots: roots.iter().copied().collect(), objects }
+    }
+
+    /// The symbol instances under `roots` whose art the next step can bake ([`refused_instances`]).
+    pub(crate) fn instances(d: &Arc<Document>, roots: &[NodeId]) -> Self {
+        Self { doc: d.clone(), roots: roots.iter().copied().collect(), objects: refused_instances(d, roots) }
+    }
+
+    /// [`Self::instances`] for the ones in Repeats that expand, whose sampled copies become art. Of a
+    /// kind that the Repeat holds already, only those that become art count: the copies of the others
+    /// stay instances, beside copies of that kind.
+    pub(crate) fn instances_in_repeats(d: &Arc<Document>, roots: &[NodeId]) -> Self {
+        let mut found = Self::instances(d, roots);
+        let mut held: HashMap<NodeId, BTreeSet<Refusal>> = HashMap::new();
+        found.objects.retain(|(id, refusal)| {
+            let around = d.ancestry(*id).unwrap_or_default();
+            let expanding = around.iter().skip_while(|a| !found.roots.contains(a)).filter_map(|a| d.node(*a));
+            let mut repeats = expanding.filter(|n| vectorcraft_doc::pattern::is_repeat(n)).peekable();
+            let Some(outermost) = repeats.peek().map(|n| n.id) else { return false };
+            let recolored = repeats.any(|n| matches!(&n.kind, NodeKind::Repeat(spec) if spec.samples_colors()));
+            let baked = !super::brushsym::InstanceClip::of(d, *id).adds_nothing
+                && d.node(*id).is_some_and(|n| super::brushsym::sampling_makes_art(n, recolored));
+            baked || !held.entry(outermost).or_insert_with(|| refused_under(d, &[outermost]).into_values().collect()).contains(refusal)
+        });
+        found
+    }
+
+    /// The refusals whose art is still in the group in `d`, a later state of the document: in the
+    /// object that brought it, or in the outermost Blend, Repeat or Intertwine group in the group
+    /// around it that expands, which holds the copies made of it. When that is gone, in the nearest
+    /// object around it that is left.
+    pub(crate) fn still_refused(&self, d: &Document) -> BTreeSet<Refusal> {
+        let mut held: HashMap<NodeId, BTreeSet<Refusal>> = HashMap::new();
+        let copied = |n: &Node| is_intertwine(n) || matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Repeat(_));
+        let left = |id: NodeId, group: NodeId| {
+            let mut around = self.doc.ancestry(id).unwrap_or_default();
+            let root = around.iter().position(|a| self.roots.contains(a)).unwrap_or_default();
+            let inside = around.iter().position(|a| *a == group).map_or(0, |at| at + 1).max(root);
+            if let Some(at) = around.iter().skip(inside).position(|a| self.doc.node(*a).is_some_and(copied)) {
+                around.truncate(inside + at + 1);
+            }
+            around.into_iter().rev().find(|a| d.node(*a).is_some())
+        };
+        let stays = |(id, refusal): &&(NodeId, Refusal)| {
+            left(*id, refusal.0).is_none_or(|a| held.entry(a).or_insert_with(|| refused_under(d, &[a]).into_values().collect()).contains(refusal))
+        };
+        self.objects.iter().filter(stays).map(|(_, refusal)| *refusal).collect()
+    }
+}
+
+/// The kinds in the art of symbol `symbol` that an Intertwine group can't take, those in the art of
+/// the symbols that it places included.
+fn refused_in_symbol<'a>(d: &'a Document, symbol: &'a str) -> BTreeSet<&'static str> {
+    let (mut kinds, mut seen, mut next) = (BTreeSet::new(), HashSet::from([symbol]), vec![symbol]);
+    while let Some(name) = next.pop() {
+        let Some(s) = d.symbols.iter().find(|s| s.name == name) else { continue };
+        s.art.walk(&mut |c| {
+            kinds.extend(refused_kind(c));
+            if let NodeKind::SymbolInstance { symbol, .. } = &c.kind
+                && seen.insert(symbol)
+            {
+                next.push(symbol);
+            }
+        });
+    }
+    kinds
+}
+
+/// The symbol instances under `roots` in an Intertwine group whose art holds objects that the group
+/// can't take ([`refused_in_symbol`]): each instance with each of those refusals. A step that bakes
+/// one brings them in.
+fn refused_instances(d: &Document, roots: &[NodeId]) -> Vec<(NodeId, Refusal)> {
+    fn collect<'a>(n: &'a Node, group: Option<NodeId>, found: &mut Vec<(NodeId, NodeId, &'a str)>) {
+        if let (Some(group), NodeKind::SymbolInstance { symbol, .. }) = (group, &n.kind) {
+            found.push((n.id, group, symbol));
+        }
+        let group = group.or_else(|| is_intertwine(n).then_some(n.id));
+        for c in n.children().into_iter().flatten() {
+            collect(c, group, found);
+        }
+    }
+    let mut instances = vec![];
+    for n in roots.iter().filter_map(|id| d.node(*id)) {
+        collect(n, holder(d, n.id), &mut instances);
+    }
+    let mut kinds: HashMap<&str, BTreeSet<&'static str>> = HashMap::new();
+    let mut out = vec![];
+    for (id, group, symbol) in instances {
+        let kinds = kinds.entry(symbol).or_insert_with(|| refused_in_symbol(d, symbol));
+        out.extend(kinds.iter().map(|kind| (id, (group, *kind))));
+    }
+    out
+}
+
+/// An error of command `cmd` when an Intertwine group holds an object in `roots` that it can't take
+/// and that the command brought in. Objects in `before` ([`refused_under`] before the command) stay,
+/// and so do new objects of a kind that their group had before, which are copies of those, unless
+/// that kind is in `brought` ([`refused_since`], [`Arrivals::still_refused`]): a copy doesn't tell which
+/// object it was made from.
+pub(crate) fn check_refused_under(
+    d: &Document,
+    roots: &[NodeId],
+    before: &BTreeMap<NodeId, Refusal>,
+    brought: &BTreeSet<Refusal>,
+    cmd: &str,
+) -> Result<()> {
+    let had: BTreeSet<Refusal> = before.values().copied().collect();
+    let mut now = refused_under(d, roots).into_iter();
+    match now.find(|(id, refusal)| before.get(id) != Some(refusal) && (brought.contains(refusal) || !had.contains(refusal))) {
+        Some((_, (_, what))) => Err(bad(cmd, format!("{what} can't be intertwined"))),
+        None => Ok(()),
+    }
+}
+
+/// An error of command `cmd` when it would bring an object among `ids` that can't be intertwined into
+/// the Intertwine group around the last of them, the innermost when they are nested, where a command
+/// that puts `ids` in one group puts it ([`Document::wrap`]). Objects already in that Intertwine group
+/// stay as they were. The command checks before it moves them: Make Blend takes the keys out of a blend
+/// among them, whose id is then gone.
+pub(crate) fn check_joining(d: &Document, ids: &[NodeId], cmd: &str) -> Result<()> {
+    let around = |id: NodeId| d.parent_of(id).and_then(|p| d.ancestry(p)).unwrap_or_default();
+    let last = ids.last().map(|id| around(*id)).unwrap_or_default();
+    let Some(group) = last.into_iter().rev().find(|a| d.node(*a).is_some_and(is_intertwine)) else { return Ok(()) };
+    let mut joining = ids.iter().filter(|id| !around(**id).contains(&group));
+    match joining.find_map(|id| d.node(*id).and_then(refused_member)) {
+        Some(what) => Err(bad(cmd, format!("{what} can't be intertwined"))),
+        None => Ok(()),
+    }
+}
+
+/// [`refused_in`] for objects that command `cmd` has put in place: an error when one of `ids` is in an
+/// Intertwine group that can't hold it. An object outside the layer tree is looked up in the
+/// opacity-mask art and the art of the symbols, graph designs, patterns and brushes that `d` stores.
+/// The edit that placed the objects fails with the error, which leaves the document as it was.
+pub(crate) fn check_placed(d: &Document, ids: &[NodeId], cmd: &str) -> Result<()> {
+    let refusal = |what: &str| bad(cmd, format!("{what} can't be intertwined"));
+    let paths = d.index_paths(ids.iter().copied());
+    // Whether each parent is or is in an Intertwine group: many of `ids` share one.
+    let mut held: HashMap<&[usize], bool> = HashMap::new();
+    for path in ids.iter().filter_map(|id| paths.get(id)) {
+        let Some((_, up)) = path.split_last() else { continue };
+        if *held.entry(up).or_insert_with(|| d.node_at(up).is_some_and(|p| in_intertwine(d, p.id)))
+            && let Some(what) = d.node_at(path).and_then(refused_member)
+        {
+            return Err(refusal(what));
+        }
+    }
+    let stored: HashSet<NodeId> = ids.iter().copied().filter(|id| !paths.contains_key(id)).collect();
+    if stored.is_empty() {
+        return Ok(());
+    }
+    let mut why = None;
+    d.visit_stored(|n, _| {
+        if why.is_none() && is_intertwine(n) {
+            for member in n.children().into_iter().flatten() {
+                member.walk(&mut |c| {
+                    if why.is_none() && stored.contains(&c.id) {
+                        why = refused_member(c);
+                    }
+                });
+            }
+        }
+    });
+    why.map_or(Ok(()), |what| Err(refusal(what)))
 }
 
 /// The Intertwine groups that `ids` are members of, each once.
@@ -551,4 +763,102 @@ fn arrange_overlap(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(())
     })?;
     Ok(json!({ "count": plans.len(), "top": tops }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
+
+    use craft_geom::Point;
+    use serde_json::json;
+    use vectorcraft_doc::pattern::{RepeatKind, RepeatSpec};
+    use vectorcraft_doc::{Node, NodeId, NodeKind};
+
+    use super::{Arrivals, refused_in_symbol};
+    use crate::Session;
+
+    /// A symbol that places another symbol's instance holds what that symbol's art holds.
+    #[test]
+    fn a_graph_in_a_nested_symbol_counts_for_the_symbol_that_places_it() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        s.execute("graph.create", &json!({"type": "column", "x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+        for name in ["Chart", "Outer"] {
+            s.execute("symbol.new", &json!({"name": name})).unwrap();
+        }
+        let d = &s.doc().unwrap().doc;
+        for name in ["Chart", "Outer"] {
+            assert!(refused_in_symbol(d, name).contains("a graph"), "{name}");
+        }
+        assert!(refused_in_symbol(d, "Missing").is_empty());
+    }
+
+    /// A copy that a Repeat's expansion made of a graph counts for it when the graph itself has
+    /// become something else.
+    #[test]
+    fn a_copy_left_of_an_arrived_graph_is_still_refused() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        let mut made = |cmd: &str, params| NodeId(s.execute(cmd, &params).unwrap()["id"].as_u64().unwrap());
+        let square = |x: i32| json!({"x": x, "y": 100, "width": 20, "height": 20});
+        let (a, b) = (made("shape.rectangle", square(10)), made("shape.rectangle", square(20)));
+        let group = made("object.intertwine.make", json!({"ids": [a.0, b.0]}));
+        let graph = made("graph.create", json!({"type": "column", "x": 10, "y": 10, "width": 50, "height": 50}));
+        let mut d = (*s.doc().unwrap().doc).clone();
+        let art = d.remove(graph).unwrap();
+        let repeat = d.alloc_id();
+        let spec = RepeatSpec { kind: RepeatKind::Mirror { angle: 90.0, center: Point::ZERO }, source: vec![art.clone()] };
+        d.insert(Some(group), usize::MAX, Node::new(repeat, NodeKind::Repeat(spec))).unwrap();
+        let arrived = Arrivals::placed(&Arc::new(d.clone()), &[group], &BTreeMap::new());
+
+        // The graph is a plain square by now, and its copy beside it is a graph.
+        let mut plain = (*d.node(a).unwrap()).clone();
+        plain.id = graph;
+        let mut copy = (*art).clone();
+        copy.id = d.alloc_id();
+        let copied = copy.id;
+        d.remove(repeat).unwrap();
+        let children = vec![Arc::new(plain), Arc::new(copy)];
+        d.insert(Some(group), usize::MAX, Node::new(repeat, NodeKind::Group { children, clip: false })).unwrap();
+        assert_eq!(arrived.still_refused(&d), BTreeSet::from([(group, "a graph")]));
+        d.remove(copied).unwrap();
+        assert_eq!(arrived.still_refused(&d), BTreeSet::new());
+    }
+
+    /// A graph beside an arrived one that became something else counts for it only when a nested
+    /// Intertwine group that holds both expands, which copies its members.
+    #[test]
+    fn a_graph_beside_an_arrived_one_counts_when_the_intertwine_group_of_both_expands() {
+        for (nested, whole, counts) in [(false, true, false), (true, true, true), (true, false, false)] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+            let mut made = |cmd: &str, params| NodeId(s.execute(cmd, &params).unwrap()["id"].as_u64().unwrap());
+            let square = |x: i32| json!({"x": x, "y": 100, "width": 20, "height": 20});
+            let squares = [10, 20, 30, 40].map(|x| made("shape.rectangle", square(x)));
+            let group = made("object.intertwine.make", json!({"ids": [squares[0].0, squares[1].0]}));
+            let [graph, kept] = [10, 80].map(|x| made("graph.create", json!({"type": "column", "x": x, "y": 10, "width": 50, "height": 50})));
+            let around = made("object.group", json!({"ids": [squares[2].0, squares[3].0]}));
+            let mut d = (*s.doc().unwrap().doc).clone();
+            d.move_node(around, Some(group), usize::MAX).unwrap();
+            for id in [graph, kept] {
+                d.move_node(id, Some(around), usize::MAX).unwrap();
+            }
+            if nested {
+                let children = d.node(around).unwrap().children().unwrap().to_vec();
+                d.node_mut(around).unwrap().kind = NodeKind::Intertwine { children };
+            }
+            let before = BTreeMap::from([(kept, (group, "a graph")), (around, (group, "an Intertwine group"))]);
+            let arrived = Arrivals::placed(&Arc::new(d.clone()), &[if whole { around } else { graph }], &before);
+            assert_eq!(arrived.objects, [(graph, (group, "a graph"))]);
+
+            // The arrived graph is a plain square by now.
+            let mut plain = (*d.node(squares[0]).unwrap()).clone();
+            plain.id = graph;
+            d.remove(graph).unwrap();
+            d.insert(Some(around), 0, plain).unwrap();
+            let expected = if counts { BTreeSet::from([(group, "a graph")]) } else { BTreeSet::new() };
+            assert_eq!(arrived.still_refused(&d), expected, "nested: {nested}, whole: {whole}");
+        }
+    }
 }
