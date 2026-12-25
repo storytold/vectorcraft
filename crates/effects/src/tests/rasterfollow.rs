@@ -1179,16 +1179,20 @@ fn a_fill_whose_image_stays_is_drawn_with_the_object() {
 }
 
 /// The fills and strokes of one object place their images within the one limit of 4004 draws, the
-/// draws of the raster effects around them counted: the images past it stay as they were.
+/// draws of the raster effects around them counted: the images past it stay as they were. An object
+/// marked as drawn no times by the images around it counts as drawn once.
 #[test]
 fn the_images_of_an_objects_fills_share_the_limit_on_their_draws() {
     let copied = || vec![fx(crate::RASTERIZE, json!({})), transform(json!({"moveH": 1, "copies": 1000}))];
     // 1001 places for each fill, drawn once more for a shadow.
     for (own, images) in [(vec![], 4), (vec![shadow(5.0, 5.0, 2.0)], 2)] {
-        let n = filled(vec![copied(); 5], own);
+        let mut n = filled(vec![copied(); 5], own);
+        let moved_in = |found: &[Listed]| found.iter().filter(|(effects, _)| effects.len() == 2).count();
+        n.extras_mut().image_marks = Some(Box::new(ImageMarks { draws: 0, ..Default::default() }));
+        assert_eq!(moved_in(&members(&n)), images, "marked as drawn no times");
+        n.extras_mut().image_marks = None;
         let found = members(&n);
-        let moved = found.iter().filter(|(effects, _)| effects.len() == 2).count();
-        assert_eq!((found.len(), moved), (images + 1, images));
+        assert_eq!((found.len(), moved_in(&found)), (images + 1, images));
         assert_eq!(found[images].1.len(), 5 - images, "the other fills stay together");
         let group = crate::placed_image_group(&n).unwrap();
         assert_eq!(members(&group.children().unwrap()[images]).len(), 0, "they place no images of their own");
@@ -1264,7 +1268,7 @@ fn params_in_a_file_do_not_change_which_images_are_placed() {
         assert_eq!(want.iter().filter(|d| d.at.is_some()).count(), images, "{object}: {want:?}");
         for (key, value) in &params {
             let mut marked = n.clone();
-            let look = &mut marked.appearance;
+            let look: &mut Appearance = &mut marked.appearance;
             let lists = std::iter::once(&mut look.effects).chain(look.items.iter_mut().map(AppearanceItem::effects_mut));
             for e in lists.flatten().filter(|e| e.id == "distort.transform") {
                 e.params[*key] = value.clone();
