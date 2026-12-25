@@ -333,19 +333,24 @@ fn saved_shears_without_keep_box_angle_replay_with_the_old_tracking() {
     assert!(!same(old, kept), "{old:?} vs {kept:?}");
 }
 
+/// A vertical shear of a graph keeps its box square to the page and its upright lines upright, and slants its level lines,
+/// before and after a data edit draws it again.
 #[test]
-fn vertical_shear_of_graph_keeps_graph_angle_on_data_edit() {
+fn vertical_shear_of_graph_keeps_its_box_and_its_slant_on_data_edit() {
     let mut s = session();
     let g =
         id_of(&s.execute("graph.create", &json!({"type": "column", "x": 100, "y": 100, "width": 200, "height": 120, "rows": [[1], [2]]})).unwrap());
     sel(&mut s, &[g]);
     s.execute("object.shear", &json!({"axis": "vertical", "angle": 20})).unwrap();
-    let graph_angle = s.doc().unwrap().doc.node(g).unwrap().extras().graph.as_ref().unwrap().angle;
-    assert_eq!(graph_angle, 0.0, "graph angle stays unchanged after vertical shear");
-    assert_eq!(angle(&s, g), 0.0, "graph box angle stays unchanged after vertical shear");
+    let check = |s: &Session, when: &str| {
+        assert!(near(angle(s, g), 0.0), "{when}: the graph's box stands at {}°", angle(s, g));
+        let [xx, xy, yx, yy, _, _] = s.doc().unwrap().doc.node(g).unwrap().extras().graph.as_ref().unwrap().axes().as_coeffs();
+        assert!(near(yx, 0.0) && yy > 0.0, "{when}: the graph's y axis runs along {yx}, {yy}");
+        assert!(near(xy / xx, 20_f64.to_radians().tan()), "{when}: the graph's x axis runs along {xx}, {xy}");
+    };
+    check(&s, "sheared");
     s.execute("graph.setData", &json!({"id": g.0, "rows": [[2], [3]]})).unwrap();
-    assert_eq!(s.doc().unwrap().doc.node(g).unwrap().extras().graph.as_ref().unwrap().angle, 0.0);
-    assert_eq!(angle(&s, g), 0.0);
+    check(&s, "drawn again");
 }
 
 #[test]

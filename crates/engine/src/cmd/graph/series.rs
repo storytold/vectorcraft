@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use craft_geom::Shape;
-use vectorcraft_color::BlendMode;
+use vectorcraft_color::{BlendMode, GradientGeom, GradientKind};
 use vectorcraft_doc::SeriesStrokeStyle;
 use vectorcraft_doc::swatches::walk_with_masks;
 
@@ -423,6 +423,44 @@ fn same_paint_placed(a: &Paint, b: &Paint) -> bool {
     a == **b
 }
 
+/// Give `paint` the placement of the gradient `kept` (both on one box, along the graph's axes) when it shows it. The
+/// drawing of a rotated graph and the way back to its axes leave the vector, its aspect and the focal point within 1e-6 pt.
+/// On a slanted graph (`slanted`) a radial gradient comes back as the same ellipse with its vector along another direction,
+/// so it is the ellipse that is compared there.
+fn take_kept_placement(paint: &mut Paint, kept: &Paint, slanted: bool) {
+    let (Paint::Gradient(paint), Paint::Gradient(kept)) = (paint, kept) else { return };
+    if paint.gradient.kind != kept.gradient.kind {
+        return;
+    }
+    let (Some(geom), Some(kept_geom)) = (&mut paint.geom, &kept.geom) else { return };
+    let near = |p: craft_geom::Point, q: craft_geom::Point| (p - q).hypot() <= 1e-6;
+    let across = |g: &GradientGeom| (g.end - g.start) * g.aspect;
+    let same_extent = if slanted && paint.gradient.kind == GradientKind::Radial {
+        same_ellipse(geom, kept_geom)
+    } else {
+        near(geom.end, kept_geom.end)
+            && (across(geom) - across(kept_geom)).hypot() <= 1e-6
+            && geom.aspect.is_sign_negative() == kept_geom.aspect.is_sign_negative()
+    };
+    if same_extent && near(geom.start, kept_geom.start) && near(geom.focal_point(), kept_geom.focal_point()) {
+        *geom = *kept_geom;
+    }
+}
+
+/// Whether two radial gradients reach as far in every direction, to about 1e-6 pt, whatever axis of that ellipse their
+/// vectors run along.
+fn same_ellipse(a: &GradientGeom, b: &GradientGeom) -> bool {
+    // M·Mᵀ of the ellipse's two axes M: its squares and its product.
+    let extent = |g: &GradientGeom| {
+        let u = g.end - g.start;
+        let w = craft_geom::Vec2::new(-u.y, u.x) * g.aspect;
+        [u.x * u.x + w.x * w.x, u.y * u.y + w.y * w.y, u.x * u.y + w.x * w.y]
+    };
+    let (a, b) = (extent(a), extent(b));
+    let size = (b[0] + b[1]).sqrt();
+    a.iter().zip(&b).all(|(a, b)| (a - b).abs() <= 1e-6 * size)
+}
+
 /// The box a gradient on `node`'s fill (`width` None) or on its stroke of `width` is placed on: the geometric bounds, grown
 /// by half the weight for a stroke. The box can have no width or no height.
 fn paint_box(node: &Node, width: Option<f64>) -> Option<Rect> {
@@ -509,8 +547,9 @@ fn keeps_none(slot: &vectorcraft_doc::SeriesPaint, fill: bool) -> bool {
 /// series' captured fill or stroke differs from what the graph stored before the first capture.
 fn store_series_paints(doc: &mut Document, captures: Vec<Capture>) -> bool {
     let mut before = SeriesPaintsBefore::new();
-    for Capture { graph, index, fill, paint, overprint, width, style, from } in captures {
+    for Capture { graph, index, fill, mut paint, overprint, width, style, from } in captures {
         let Some(spec) = doc.node_mut(graph).and_then(|n| n.extras_if_any().and_then(|e| e.graph.as_deref_mut())) else { continue };
+        let slanted = spec.shear != 0.0;
         let was = before.entry(graph).or_insert_with(|| spec.series_paints.clone());
         let was_none = was.get(index).is_some_and(|slot| keeps_none(slot, fill));
         // `index` is below the graph's series count (`series_members`).
@@ -518,8 +557,12 @@ fn store_series_paints(doc: &mut Document, captures: Vec<Capture>) -> bool {
             spec.series_paints.resize(index + 1, vectorcraft_doc::SeriesPaint::default());
         }
         let Some(slot) = spec.series_paints.get_mut(index) else { continue };
-        // A mark that shows the kept gradient as it was drawn leaves the kept gradient as it is.
-        let drawn = kept_on(slot, fill, from).is_some_and(|kept| same_paint_placed(&kept, &paint));
+        // A mark that shows the kept gradient as it was drawn leaves the kept gradient as it is, and one whose gradient
+        // changed only its colors leaves the kept placement as it is.
+        let drawn = kept_on(slot, fill, from).is_some_and(|kept| {
+            take_kept_placement(&mut paint, &kept, slanted);
+            same_paint_placed(&kept, &paint)
+        });
         let (paint, unit) = unit_box_paint(paint, from);
         // A fill or stroke set to None takes its overprint with it, and the mark that gives the series its paint again
         // brings its own overprint along, in place of one set in between on a mark that still showed paint.
@@ -868,8 +911,8 @@ fn own_labels(n: &Node, g: &GraphSpec) -> Vec<(NodeId, Role)> {
 
 /// Set the labels of graph node `n` (a copy outside any document) in a new graph's label formats: the character and
 /// paragraph formats the graph keeps for them are dropped, with the mark that its legend labels' fill is their own, and
-/// each label takes its kind's default character style, unscaled (keeping its rotation), and default paragraph
-/// attributes, keeping its alignment and where it starts. A pie's legend label on a dark wedge is white, as a redraw
+/// each label takes its kind's default character style, unscaled (keeping its rotation and the graph's slant), and default
+/// paragraph attributes, keeping its alignment and where it starts. A pie's legend label on a dark wedge is white, as a redraw
 /// sets it. The labels are RGB black and white until [`plain_label_colors`] gives them those of the document they go
 /// into. Every other object in the graph goes to `other`. The rest of the graph's art, and what its labels say, stay
 /// as they are.
@@ -892,8 +935,11 @@ pub(crate) fn plain_labels(n: &mut Node, other: &dyn Fn(&mut Node)) {
     plain(&mut g.label_styles);
     let Some(g) = n.extras().graph.as_deref() else { return };
     let roles: HashMap<NodeId, Role> = own_labels(n, g).into_iter().collect();
+    // A label of a slanted graph is measured along the graph's own axes, where its slant is no part of it.
+    let axes = if g.shear == 0.0 { Affine::IDENTITY } else { g.axes() };
     struct Plain<'a> {
         roles: HashMap<NodeId, Role>,
+        axes: Affine,
         other: &'a dyn Fn(&mut Node),
     }
     fn visit(c: &mut Node, p: &Plain) {
@@ -906,11 +952,11 @@ pub(crate) fn plain_labels(n: &mut Node, other: &dyn Fn(&mut Node)) {
             let mut para = label_para(&plain, role);
             para.justify = justify;
             t.set_all_paras(para);
-            // The label loses its scale and keeps its rotation (and a reflection), so it stays turned with the
-            // rest of a rotated graph's art.
-            let [a, b, c, d, _, _] = t.xf.as_coeffs();
+            // The label loses its scale and keeps its rotation (and a reflection) and the graph's slant, so it stays
+            // turned and slanted with the rest of the graph's art.
+            let [a, b, c, d, _, _] = (p.axes.inverse() * t.xf).as_coeffs();
             let flip = if a * d - b * c < 0.0 { Affine::scale_non_uniform(1.0, -1.0) } else { Affine::IDENTITY };
-            t.xf = Affine::translate(t.xf.translation()) * Affine::rotate(b.atan2(a)) * flip;
+            t.xf = Affine::translate(t.xf.translation()) * p.axes * Affine::rotate(b.atan2(a)) * flip;
             refresh_bounds(t);
             return;
         }
@@ -923,7 +969,7 @@ pub(crate) fn plain_labels(n: &mut Node, other: &dyn Fn(&mut Node)) {
         }
         (p.other)(c);
     }
-    let p = Plain { roles, other };
+    let p = Plain { roles, axes, other };
     for c in n.children_mut().into_iter().flatten() {
         visit(Arc::make_mut(c), &p);
     }

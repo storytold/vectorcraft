@@ -4711,6 +4711,59 @@ fn rewriting_a_series_marks_drawn_gradient_stroke_records_no_undo_step() {
     }
 }
 
+/// Writing the stroke weight of a mark of a sheared graph as it is leaves the kept gradient and the document as they are,
+/// also after the drawn graph was turned, and a stop's new color leaves the gradient where it is kept, whatever the kind of
+/// gradient; a longer vector is kept. The shear turns a radial gradient's vector within its ellipse, on the way to the page
+/// and back.
+#[test]
+fn an_edit_on_a_sheared_graphs_mark_keeps_the_kept_gradients_place() {
+    for kind in ["linear", "radial", "conic", "diamond"] {
+        let (mut s, id, _, marks) = column_marks();
+        s.execute("paint.setStroke", &json!({"ids": [marks[1].0], "gradient": {"kind": kind}})).unwrap();
+        s.execute("stroke.set", &json!({"ids": [marks[1].0], "weight": 4})).unwrap();
+        s.execute("paint.setGradientGeom", &json!({"ids": [marks[1].0], "stroke": true, "start": [150, 200], "end": [170, 260]})).unwrap();
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute("object.shear", &json!({"angle": 20})).unwrap();
+        s.execute("graph.setData", &json!({"id": id.0, "rows": [[1.3, 2], [3.7, 4], [6.1, 1]]})).unwrap();
+        let kept = spec(&s, id).series_paints[0].clone();
+        assert!(kept.stroke_unit_box, "{kind}");
+        for turned in [false, true] {
+            if turned {
+                s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+                s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+            }
+            let was = s.doc().unwrap().doc.clone();
+            let undo = s.doc().unwrap().history.undo.len();
+            let drawn: Vec<_> = series_parts(&s, id, 0).into_iter().filter(|m| matches!(m.appearance.stroke_paint(), Paint::Gradient(_))).collect();
+            assert!(drawn.len() >= 4, "{kind}: {}", drawn.len());
+            for mark in drawn {
+                let row = top_row(&s, mark.id, false);
+                s.execute("appearance.setItem", &json!({"ids": [mark.id.0], "index": row, "weight": mark.appearance.stroke_width()})).unwrap();
+                assert!(s.doc().unwrap().doc == was, "{kind}, turned {turned}: writing mark {:?} changed the document", mark.id);
+                assert_eq!(s.doc().unwrap().history.undo.len(), undo, "{kind}, turned {turned}");
+            }
+        }
+        let mark = series_parts(&s, id, 0)[0].id;
+        let geom = |p: &Option<Paint>| {
+            let Some(Paint::Gradient(g)) = p else { panic!("{kind}: not a gradient: {p:?}") };
+            (g.geom.unwrap(), g.gradient.stops[0].color)
+        };
+        s.execute("paint.editGradient", &json!({"ids": [mark.0], "stroke": true, "stop": {"index": 0, "color": "#ff0000"}})).unwrap();
+        let ((old, color), (new, recolored)) = (geom(&kept.stroke), geom(&spec(&s, id).series_paints[0].stroke));
+        assert_ne!(color, recolored, "{kind}");
+        assert!(old.start.distance(new.start) < 1e-9 && old.end.distance(new.end) < 1e-9, "{kind}: kept at {old:?}, now at {new:?}");
+        assert!((old.aspect - new.aspect).abs() < 1e-9, "{kind}: kept at {old:?}, now at {new:?}");
+        // A vector twice as long is another placement.
+        let Paint::Gradient(shown) = s.doc().unwrap().doc.node(mark).unwrap().appearance.stroke_paint() else { panic!("{kind}") };
+        let at = shown.geom.unwrap();
+        let end = at.start + (at.end - at.start) * 2.0;
+        let longer = json!({"ids": [mark.0], "stroke": true, "start": [at.start.x, at.start.y], "end": [end.x, end.y]});
+        s.execute("paint.setGradientGeom", &longer).unwrap();
+        let (longer, _) = geom(&spec(&s, id).series_paints[0].stroke);
+        assert!(longer.start.distance(old.start) < 1e-6 && longer.end.distance(old.end) > 0.1, "{kind}: kept at {old:?}, now at {longer:?}");
+    }
+}
+
 /// Writing the fill of a series mark with no height (a column for a value of 0) as it is, after the graph drew the mark's
 /// fill from a gradient the series keeps relative to the unit box, leaves the kept gradient and its unit-box flag as they
 /// are.

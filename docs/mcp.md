@@ -2543,7 +2543,8 @@ the graph saves the slant of its y axis along its x axis as `shear` (points per 
 plot, `placed` and `placedArt` are measured along those axes, and a scale along them scales the plot along them. A graph
 opened from a `.ai` file, or saved without `angle` and `shear`, is drawn square to the page. A graph that an earlier
 version sheared and saved without `shear` is drawn again without its slant; shearing such a graph back to straight before
-it is drawn again gives it a slant at the next redraw. A graph opened from a `.ai` file saves `placedArt` too. A graph saved without `placedArt`, or with a `placedArt` that has no width or height, is
+it is drawn again gives it a slant at the next redraw. A graph opened from a `.ai` file
+saves `placedArt` too. A graph saved without `placedArt`, or with a `placedArt` that has no width or height, is
 measured on `placed`. `placed` includes the labels, so in such a graph moving an outermost label on its own can move or
 scale the plot at the next redraw.
 

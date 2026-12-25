@@ -704,6 +704,44 @@ fn a_scaled_graph_pasted_without_formatting_gets_unscaled_labels() {
     assert!(drawn_sizes(&s, q).iter().all(|z| (z - fresh).abs() < 1e-6), "{:?}", drawn_sizes(&s, q));
 }
 
+/// The labels of a rotated and sheared graph pasted without formatting are slanted as its art is, and lose their scale:
+/// a redraw of the pasted graph turns and slants them the same way.
+#[test]
+fn a_sheared_graph_pasted_without_formatting_keeps_its_labels_slanted() {
+    let mut s = session();
+    let csv = ",2024,2025\nQ1,3,2\nQ2,5,4";
+    let g = id_of(&s.execute("graph.create", &json!({"type": "column", "x": 300, "y": 50, "width": 120, "height": 80, "csv": csv})).unwrap());
+    sel(&mut s, &[g]);
+    s.execute("object.scale", &json!({"sx": 200, "sy": 200})).unwrap();
+    s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+    s.execute("object.shear", &json!({"angle": 20})).unwrap();
+    copy(&mut s, &[g]);
+    new_doc(&mut s);
+    let p = ids_of(&s.execute("edit.pasteWithoutFormatting", &json!({})).unwrap())[0];
+    /// Where each label's transform takes the x and y axes.
+    fn axes(s: &Session, id: NodeId) -> Vec<[f64; 4]> {
+        let mut out = vec![];
+        node(s, id).walk(&mut |n| {
+            if let NodeKind::Text(t) = &n.kind {
+                let [xx, xy, yx, yy, ..] = t.xf.as_coeffs();
+                out.push([xx, xy, yx, yy]);
+            }
+        });
+        out
+    }
+    let pasted = axes(&s, p);
+    assert!(!pasted.is_empty());
+    for [xx, xy, yx, yy] in &pasted {
+        assert!((xx * yx + xy * yy).abs() > 0.1, "a label's axes are perpendicular: {pasted:?}");
+    }
+    s.execute("graph.setData", &json!({"id": p.0, "csv": csv})).unwrap();
+    let drawn = axes(&s, p);
+    assert_eq!(pasted.len(), drawn.len());
+    for (a, b) in pasted.iter().flatten().zip(drawn.iter().flatten()) {
+        assert!((a - b).abs() < 1e-6, "pasted {pasted:?}, drawn again {drawn:?}");
+    }
+}
+
 /// A pie's legend labels in their wedges keep a redraw's contrast when pasted without formatting: white on a dark
 /// wedge, black on a light one.
 #[test]
