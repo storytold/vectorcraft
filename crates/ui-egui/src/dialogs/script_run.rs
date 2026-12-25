@@ -352,6 +352,8 @@ impl StackDialog for ScriptNotice {
         Some(fields)
     }
 
+    super::batch::sets_all_or_none!(value, answer);
+
     fn set_json_field(&mut self, _: &egui::Context, field: &str, value: Value) -> Result<(), String> {
         match field {
             "value" if self.kind == "prompt" => {
@@ -498,6 +500,8 @@ impl StackDialog for ScriptFiles {
             "answer": self.answer,
         }))
     }
+
+    super::batch::sets_all_or_none!(answer);
 
     fn set_json_field(&mut self, _: &egui::Context, field: &str, value: Value) -> Result<(), String> {
         if field != "answer" {
@@ -1170,6 +1174,8 @@ impl StackDialog for ScriptPrint {
         Some(json!({ "jobs": jobs, "answer": self.answer }))
     }
 
+    super::batch::sets_all_or_none!(answer);
+
     fn set_json_field(&mut self, _: &egui::Context, field: &str, value: Value) -> Result<(), String> {
         if field != "answer" {
             return Err(FieldRefusal::Unknown.message(field));
@@ -1217,11 +1223,11 @@ mod tests {
     use vectorcraft_engine::script::DialogKind;
     use vectorcraft_engine::script::dom::preferences::WARNING_OFF_QUESTION;
 
-    #[test]
-    fn automation_answers_yes_by_the_confirm_origin_not_its_text() {
-        let d = ScriptDialog {
+    /// A script's confirm that asks `message`.
+    fn confirm(message: &str) -> ScriptDialog {
+        ScriptDialog {
             kind: DialogKind::Confirm,
-            message: WARNING_OFF_QUESTION.into(),
+            message: message.into(),
             title: None,
             error_icon: false,
             no_as_default: true,
@@ -1230,7 +1236,31 @@ mod tests {
             cmyk_document: false,
             profiles: (None, None),
             picker_document: None,
-        };
+        }
+    }
+
+    /// A refused batch leaves each of the script dialogs without an answer.
+    #[test]
+    fn a_refused_batch_leaves_no_answer() {
+        let batch = |answer: &str| [("answer", json!(answer)), ("noSuchField", json!(1))];
+        let mut notice = ScriptNotice::new(&confirm("Continue?"), false);
+        crate::dialogs::batch::refused(&mut notice, &batch("yes"));
+        assert_eq!(notice.answer, None);
+
+        let picker =
+            ScriptPicker { kind: PickerKind::Open, prompt: String::new(), multiple: false, start: None, filters: Vec::new(), can_always: false };
+        let mut files = ScriptFiles::new(picker);
+        crate::dialogs::batch::refused(&mut files, &batch("deny"));
+        assert_eq!(files.answer, None);
+
+        let mut print = ScriptPrint::new(&[]);
+        crate::dialogs::batch::refused(&mut print, &batch("cancel"));
+        assert_eq!(print.answer, None);
+    }
+
+    #[test]
+    fn automation_answers_yes_by_the_confirm_origin_not_its_text() {
+        let d = confirm(WARNING_OFF_QUESTION);
         let ctx = egui::Context::default();
         // A script's own confirm with the same text takes Yes.
         let mut script = ScriptNotice::new(&d, false);
