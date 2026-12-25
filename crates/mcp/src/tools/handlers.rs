@@ -369,12 +369,13 @@ pub(super) fn transform(b: &mut dyn Backend, a: &Args) -> Result<Value, String> 
         run("object.rotate", json!({"angle": r}))?;
         done.push("rotate");
     }
+    // An app of another version may have another default `basis`, so both name the page's axes.
     if scaling {
-        run("object.scale", json!({"sx": sx.unwrap_or(100.0), "sy": sy.unwrap_or(100.0)}))?;
+        run("object.scale", json!({"sx": sx.unwrap_or(100.0), "sy": sy.unwrap_or(100.0), "basis": "page"}))?;
         done.push("scale");
     }
     if let Some(axis) = reflect {
-        run("object.reflect", json!({"axis": axis}))?;
+        run("object.reflect", json!({"axis": axis, "basis": "page"}))?;
         done.push("reflect");
     }
     if let Some(sh) = shear {

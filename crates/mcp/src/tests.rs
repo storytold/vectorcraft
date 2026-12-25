@@ -2105,6 +2105,40 @@ fn transform_rejects_a_mistyped_reflect_copy_or_origin_before_editing() {
     }
 }
 
+/// `transform` names the page's axes in the scale and the reflection it sends, so a connected app
+/// whose own default `basis` is another one acts along them too.
+#[test]
+fn transform_names_the_page_axes_for_a_scale_and_a_reflection() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct Recording(Rc<RefCell<Vec<Value>>>);
+    impl Backend for Recording {
+        fn call(&mut self, _: &str, params: Value) -> Result<Value, String> {
+            self.0.borrow_mut().push(params);
+            Ok(Value::Null)
+        }
+        fn has_ui(&self) -> bool {
+            false
+        }
+        fn describe(&self) -> String {
+            "test".into()
+        }
+    }
+
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let mut s = Server::new(Box::new(Recording(seen.clone())));
+    let applied = call(&mut s, 1, "transform", json!({"scaleX": 200, "reflect": "vertical"}));
+    assert_eq!(applied["isError"], false, "{applied}");
+    assert_eq!(
+        *seen.borrow(),
+        vec![
+            json!({"command": "object.scale", "params": {"sx": 200.0, "sy": 100.0, "basis": "page", "copy": false}}),
+            json!({"command": "object.reflect", "params": {"axis": "vertical", "basis": "page", "copy": false}}),
+        ]
+    );
+}
+
 #[test]
 fn add_text_rejects_invalid_path_effects_before_editing() {
     let mut s = server();

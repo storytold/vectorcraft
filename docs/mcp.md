@@ -15473,7 +15473,8 @@ Object › Transform › Reset Bounding Box squares the box to the page. Any oth
 `origin` is a page point and a numeric `axis` is a line on the page at that angle, with either `basis`. Without `origin`,
 `pivot?: "page"|"box"` picks the center to act about, by default the one that `basis` names: `"page"` is the center of
 the selection's bounds square to the page, which X, Y, W and H measure, and a flip along the page's horizontal or vertical
-axis leaves those bounds in place, which a flip about a line at another angle may not; `"box"` is the center of the turned box. The journal entry records `pivot: "page"`, and a saved step without `pivot` acts
+axis leaves those bounds in place, which a flip about a line at another angle may not; `"box"` is the center of the turned box.
+Without `origin`, the journal entry records `pivot: "page"` when the command acts about that center. A saved step with neither `origin` nor `pivot` acts
 about the center of the turned box, as it did when it was recorded. With `basis: "box"`, selections whose objects stand at different angles, and anchors selected with Direct Selection, use the page's axes; with
 `copy` or with `objects: false`, the whole objects or their pattern tiles transform, along the box. The journal entry
 records the `basis` used, so a recorded action replays in the same frame; a saved step without `basis` plays along the
@@ -27347,7 +27348,7 @@ without asking. Change Case has no dialog, so it comes in either way. A Scale st
 | Step | Recorded values | Comes in as |
 |---|---|---|
 | Move | `hozn` and `vtcl` (up) in points, at most 4,000,000 either way, `copy` on or off; not recorded with rulers in the first quadrant | `object.move {dx, dy, copy}` |
-| Scale | `unfm` (Uniform) off, `hozn` and `vtcl` in percent, not 0 (nor so close to it that `object.scale` takes it as 0) and at most 100,000 either way, `line` (strokes) and `copy` on or off | `object.scale {sx, sy, basis: "page", strokes, copy, guideBox: true, guideLines: true}` |
+| Scale | `unfm` (Uniform) off, `hozn` and `vtcl` in percent, not 0 (nor so close to it that `object.scale` takes it as 0) and at most 100,000 either way, `line` (strokes) and `copy` on or off | `object.scale {sx, sy, basis: "page", pivot: "page", strokes, copy, guideBox: true, guideLines: true}` |
 | Pathfinder | `name`, 0 to 9 | `object.pathfinder.*`: unite, intersect, exclude, minusFront, minusBack, divide, outline, trim, merge, crop |
 | Align Objects | `type`, 1 to 6 | `object.align {horizontal}` (left, center, right) or `{vertical}` (top, center, bottom), with `to: "auto"` |
 | Expand | `objt`, `fill` and `strk` on or off, one of them on, `smth` off | `object.expand {object, fill, stroke}` |
