@@ -522,7 +522,7 @@ fn bookmark_commands_refuse_params_that_are_not_an_object() {
     for cmd in ["history.addBookmark", "history.editBookmark", "history.removeBookmark", "history.bookmarks"] {
         for p in [json!([]), json!("Name"), json!(1), json!(true)] {
             let error = s.execute(cmd, &p).unwrap_err().to_string();
-            assert!(error.contains("params must be an object or null"), "{cmd} {p}: {error}");
+            assert!(error.contains("the params must be an object"), "{cmd} {p}: {error}");
         }
     }
     assert!(listed(&mut s).is_empty());

@@ -6,8 +6,9 @@
 //! and the ones whose text refers to one of those, are not checked for unlisted keys, so the test goes
 //! on without the setting it is about.
 //!
-//! The rule reads the id and the params text of each `cmd!` in the engine, and the text as the
-//! engine reads it: the keys of the params object, of the objects it can take instead (`{…} or {…}`)
+//! The rule takes the id and the params text of each command from the engine's source
+//! ([`super::command_specs`]), and reads the text with the engine's own reader: the keys of the params
+//! object, of the objects it can take instead (`{…} or {…}`)
 //! and of the commands that a `…` entry names. In test code, it checks the keys written in the
 //! `json!` of an `execute` or a `preview` whose failure fails the test (`unwrap()`, `expect(…)`, `?`,
 //! `unwrap_or_else` with a panic), also when a function or a closure of the file passes the id or the
@@ -26,11 +27,15 @@
 use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap};
 
+use super::command_specs::{self, Spec};
 use super::flow::{Callable, Source, Span, arguments, callables, calls_of, holder, receiver, source, unborrowed, unnamed};
 use super::{
-    File, Hit, Rule, calls_at, contains, enclosing_open, in_regions, is_ident, mask, matching, norm, skip_turbofish, skip_ws, split_args, unescape,
-    words,
+    File, Hit, Rule, calls_at, contains, enclosing_open, in_regions, is_ident, matching, norm, skip_turbofish, skip_ws, split_args, unescape, words,
 };
+
+/// The engine's own reader of a params text.
+#[path = "../../../crates/engine/src/cmd/params/text.rs"]
+mod text;
 
 /// The keys each command takes, by its id. A command that takes other keys too is left out.
 pub(super) type Params = HashMap<String, BTreeSet<String>>;
@@ -70,34 +75,28 @@ struct Run {
 /// The calls of each function, by its index: where each is, and its arguments.
 type Calls = HashMap<usize, Vec<(usize, Vec<Span>)>>;
 
-/// Whether the file can declare commands of the engine.
-pub(super) fn declares(path: &str) -> bool {
-    path == "crates/engine/src/cmd.rs" || path.starts_with("crates/engine/src/cmd/")
-}
-
 /// The keys of the commands that `files` declare.
 pub(super) fn listed(files: &[(String, String)]) -> Params {
+    keys_of(&command_specs::specs(files).1)
+}
+
+/// The keys of the commands of `specs`.
+pub(super) fn keys_of(specs: &[Spec]) -> Params {
     let mut texts = HashMap::new();
-    for (_, src) in files.iter().filter(|(path, src)| declares(path) && src.contains("cmd!(")) {
-        let m = mask(src);
-        for (at, _, _) in calls_at(&m, 0, m.len()).into_iter().filter(|(_, name, _)| name == "cmd!") {
-            let Some(open) = m[at..].iter().position(|&c| c == b'(').map(|i| at + i) else { continue };
-            let Some(close) = matching(&m, open) else { continue };
-            let args = split_args(&m, open + 1, close);
-            let [first, _, _, _, text, ..] = args[..] else { continue };
-            let from = skip_ws(&m, first.0);
-            let id = if m[from..].starts_with(b"query") { from + "query".len() } else { from };
-            if let (Some(id), Some(text)) = (literal(src.as_bytes(), &m, (id, first.1)), literal(src.as_bytes(), &m, text)) {
-                texts.entry(id).or_insert(text);
-            }
-        }
+    for spec in specs {
+        texts.entry(spec.id.as_str()).or_insert(spec.text.as_str());
     }
-    texts.iter().filter_map(|(id, text)| Some((id.clone(), accepted(&texts, text, 0)?))).collect()
+    texts.iter().filter_map(|(id, text)| Some(((*id).to_owned(), accepted(&texts, text, 0)?))).collect()
+}
+
+/// Whether `code` can run a command with parameters of its own.
+pub(super) fn runs_commands(code: &[u8]) -> bool {
+    RUNS.iter().any(|name| contains(code, name.as_bytes()))
 }
 
 pub(super) fn hits(file: &File, params: &Params) -> Vec<Hit> {
     let m = &file.m;
-    if params.is_empty() || !RUNS.iter().any(|name| contains(m, name.as_bytes())) {
+    if params.is_empty() || !runs_commands(m) {
         return vec![];
     }
     let functions = OnceCell::new();
@@ -353,7 +352,7 @@ fn parameter(m: &[u8], all: &[Callable], arg: Span) -> Option<(usize, usize)> {
 }
 
 /// The keys written in the object of a `json!`, with where each is. `None` for another expression.
-fn keys(file: &File, arg: Span) -> Option<Vec<(usize, String)>> {
+pub(super) fn keys(file: &File, arg: Span) -> Option<Vec<(usize, String)>> {
     let m = &file.m;
     let (from, to) = unborrowed(m, arg);
     let from = if m[from..to].starts_with(b"serde_json::") { from + "serde_json::".len() } else { from };
@@ -381,12 +380,11 @@ fn literal(src: &[u8], m: &[u8], arg: Span) -> Option<String> {
 
 /// Every key that a command with this params text takes, or `None` when it takes others too or the
 /// text does not read: `accepted` of `crates/engine/src/cmd/params.rs`.
-fn accepted(texts: &HashMap<String, String>, text: &str, depth: usize) -> Option<BTreeSet<String>> {
-    let (mut keys, more) = text_keys(text)?;
-    for entry in more {
-        let words: Vec<&str> = entry.split_whitespace().collect();
-        let id = |word: &str| texts.get(word.trim_matches(|c: char| !c.is_ascii_alphanumeric()));
-        let named: Vec<&String> = words.windows(2).filter(|pair| matches!(pair[0], "as" | "of")).filter_map(|pair| id(pair[1])).collect();
+fn accepted(texts: &HashMap<&str, &str>, text: &str, depth: usize) -> Option<BTreeSet<String>> {
+    let read = text::doc_keys(text).ok()?;
+    let mut keys: BTreeSet<String> = read.keys.into_iter().map(str::to_owned).collect();
+    for entry in read.more {
+        let named: Vec<&str> = text::named_ids(entry).filter_map(|id| texts.get(id).copied()).collect();
         if named.is_empty() || depth > MAX_DEPTH {
             return None;
         }
@@ -397,87 +395,10 @@ fn accepted(texts: &HashMap<String, String>, text: &str, depth: usize) -> Option
     Some(keys)
 }
 
-/// The keys that a params text names, and its `…` entries: `doc_keys` of
-/// `crates/engine/src/cmd/params.rs`.
-fn text_keys(text: &str) -> Option<(BTreeSet<String>, Vec<&str>)> {
-    let (mut keys, mut more) = (BTreeSet::new(), vec![]);
-    let mut next = Some(text);
-    while let Some(text) = next {
-        let (body, rest) = object_body(text)?;
-        let rest = rest.trim_start();
-        next = rest.strip_prefix("or ").or_else(|| rest.strip_prefix("| ")).filter(|rest| rest.starts_with('{'));
-        for entry in split_top(body, ',').into_iter().map(str::trim).filter(|entry| !entry.is_empty()) {
-            if let Some(entry) = entry.strip_prefix('…') {
-                more.push(entry);
-                continue;
-            }
-            // `a?|b?: note` and `a?: note | b?: note` name two keys. In `a?: x|y` the `y` is a value.
-            let mut noted = false;
-            for part in split_top(entry, '|') {
-                let head = part.split([':', '=', '(']).next().unwrap_or_default();
-                let note = &part[head.len()..];
-                let name = head.trim().trim_end_matches('?').trim_end();
-                let is_key = name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && name.bytes().all(is_ident);
-                if !noted {
-                    if !is_key {
-                        return None;
-                    }
-                    keys.insert(name.to_owned());
-                    noted = !note.is_empty();
-                } else if is_key && (head.trim_end().ends_with('?') || note.starts_with(':')) {
-                    keys.insert(name.to_owned());
-                }
-            }
-        }
-    }
-    Some((keys, more))
-}
-
-/// The text between the braces of the object that `text` starts with, and the text after it.
-fn object_body(text: &str) -> Option<(&str, &str)> {
-    let close = top_level(text).find(|&(_, c, depth)| c == '}' && depth == 0)?.0;
-    text.starts_with('{').then(|| (&text[1..close], &text[close + 1..]))
-}
-
-/// `text` split at each `separator` outside brackets, quotes and backticks.
-fn split_top(text: &str, separator: char) -> Vec<&str> {
-    let mut start = 0;
-    let mut parts = vec![];
-    for (at, c, depth) in top_level(text) {
-        if c == separator && depth == 0 {
-            parts.push(&text[start..at]);
-            start = at + c.len_utf8();
-        }
-    }
-    parts.push(&text[start..]);
-    parts
-}
-
-/// The characters of `text` outside quotes and backticks, with the count of brackets open after each.
-fn top_level(text: &str) -> impl Iterator<Item = (usize, char, usize)> + '_ {
-    let (mut depth, mut quote) = (0usize, None);
-    text.char_indices().filter_map(move |(at, c)| {
-        match (quote, c) {
-            (Some(open), _) => {
-                quote = (c != open).then_some(open);
-                return None;
-            }
-            (None, '"' | '`') => {
-                quote = Some(c);
-                return None;
-            }
-            (None, '{' | '[' | '(') => depth += 1,
-            (None, '}' | ']' | ')') => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-        Some((at, c, depth))
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::{Ctx, finish, lint_file, touches};
-    use super::{Params, listed, text_keys};
+    use super::{Params, listed, text};
 
     /// Commands as the engine declares them: one with two forms, one that refers to another, one that
     /// takes any key, and one with a quote in its text.
@@ -513,9 +434,9 @@ pub fn specs() -> Vec<CommandSpec> {
         assert_eq!(keys("text.setStyle"), Some(vec!["ids", "tracking", "weight"]));
         assert_eq!(keys("paint.setStroke"), Some(vec!["ids", "mode", "tracking", "weight"]));
         assert_eq!(keys("effect.apply"), None, "a `…` entry that names no command");
-        let (both, more) = text_keys("{a: x|y, b?: 1 | c?: 2} or {d} | {e?=3, …f as g.h} does it, {i}").unwrap();
-        assert_eq!((both.iter().map(String::as_str).collect::<Vec<_>>(), more), (vec!["a", "b", "c", "d", "e"], vec!["f as g.h"]));
-        assert!(text_keys("no object").is_none() && text_keys("{a").is_none() && text_keys("{1}").is_none());
+        let read = text::doc_keys("{a: x|y, b?: 1 | c?: 2} or {d} | {e?=3, …f as g.h} does it, {i}").unwrap();
+        assert_eq!((read.keys, read.more), (vec!["a", "b", "c", "d", "e"], vec!["f as g.h"]));
+        assert!(text::doc_keys("no object").is_err() && text::doc_keys("{a").is_err() && text::doc_keys("{1}").is_err());
         let elsewhere = listed(&[("crates/ui-egui/src/cmd.rs".to_owned(), COMMANDS.to_owned())]);
         assert!(elsewhere.is_empty(), "a command of the window has its own parameters: {elsewhere:?}");
     }

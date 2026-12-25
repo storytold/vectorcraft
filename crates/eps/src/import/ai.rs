@@ -50,10 +50,12 @@ pub(crate) use brush::{
 #[cfg(test)]
 pub(crate) use envelope::DASH_CHECKS_MADE;
 pub(crate) use envelope::DRAWN as ENVELOPE_DRAWN;
+#[cfg(test)]
+pub(crate) use envelope::MAX_COPY_CHECKS;
 pub(crate) use envelope::TYPE_DRAWN as ENVELOPE_TYPE_DRAWN;
+pub(crate) use envelope::{CopyChecks, MAX_CHECKED, MAX_DASH_CHECKS, copies as transform_copies, last_copy_shows};
 pub(crate) use envelope::{GridPoint as EnvelopeGridPoint, PLUGIN as DEFORM_PLUGIN, outline as envelope_outline, upright as envelope_upright};
 pub(crate) use envelope::{MAX_ANY as ENVELOPE_MAX_ANY, MAX_SOLID as ENVELOPE_MAX_SOLID};
-pub(crate) use envelope::{MAX_CHECKED, MAX_DASH_CHECKS};
 pub(crate) use envelope::{TypedSettled, WARPED_TYPE_DRAWN, WARPED_TYPE_KEPT, WarpedType};
 #[cfg(test)]
 pub(crate) use frames::TEXT_FRAME_SCANS;
@@ -70,9 +72,9 @@ pub use read::read;
 pub(crate) use read::with_image_limits;
 pub(crate) use read::{
     BLEND_BUDGET, MAX_ASSET_ARTS, MAX_ASSET_MEMBERS, MAX_ASSET_TAGGED, MAX_ASSETS, MAX_NODES as MAX_EDITING_OBJECTS, MAX_ON_PATH_IDS,
-    MAX_ON_PATH_RECORDS, MAX_ON_PATH_TAGGED, MAX_SYMBOLS, ON_PATH_NAME, ParsedStyle, join_and, parse_art_style, parsed_moves_with, parsed_type_color,
-    parsed_type_pattern, read_over_page, read_parsed_style, read_program, read_style_list, scale_perspective, slot_frame, slot_of, symbol_art_member,
-    take_plane,
+    MAX_ON_PATH_RECORDS, MAX_ON_PATH_TAGGED, MAX_PATTERNS, MAX_SYMBOLS, ON_PATH_NAME, ParsedStyle, default_black, designs_read_within, join_and,
+    parse_art_style, parsed_moves_with, parsed_type_color, parsed_type_pattern, read_locks, read_over_page, read_parsed_style, read_program,
+    read_style_list, scale_perspective, slot_frame, slot_of, symbol_art_member, take_plane,
 };
 pub use read::{
     BindingRef, Brushes, GraphicStyles, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, PaletteSwatches, PlacedEps, PlacedPage, STYLES_UNREAD, Structure,
@@ -82,7 +84,7 @@ pub(crate) use read::{INSTANCE_CHANGES_LEFT_OUT, TYPE_STYLE_UNREAD};
 #[cfg(test)]
 pub(crate) use style::ART_STYLE_PARSES;
 
-pub(crate) use read::{clip_by_type, is_look_slot, with_parts};
+pub(crate) use read::{clip_by_type, is_look_slot, settle_label_styles, with_parts};
 pub(crate) use style::{MAX_LISTED, MAX_LISTED_NAME, pathfinder_command, warp_number};
 
 #[cfg(test)]

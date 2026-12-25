@@ -49,6 +49,7 @@ mod ppd;
 mod print;
 mod ps;
 mod scene;
+mod symbol_guides;
 mod tiff;
 
 pub use ai_editing::{

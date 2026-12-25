@@ -2573,9 +2573,15 @@ fn art_hides_what_is_below_it_as_the_canvas_draws_it() {
             group.appearance.items.iter_mut().for_each(|i| i.effects_mut().push(shift(by)));
             let d = above(group);
             check(&format!("a clip group's own fill that its effect moves by {by}, at {opacity}"), &d, over && hides);
-            // Asked again elsewhere: inside the clipping path the moved fill covers, past it nothing is drawn.
+            // Asked again elsewhere: the moved fill covers inside the clip, which ends with the moved
+            // stroke of the clipping path at 102, and past it nothing is drawn.
             let again = |x| still_hides(&d, element, below, pt(x, 50.0), HitOptions::default());
-            assert_eq!([again(30.0), again(80.0), again(101.0)], [over && hides, hides, false], "asked again, moved by {by}, at {opacity}");
+            let found = [again(30.0), again(80.0), again(101.0), again(110.0)];
+            assert_eq!(found, [over && hides, hides, hides, false], "asked again, moved by {by}, at {opacity}");
+            let opts = vectorcraft_render::RenderOptions { background: Some([255; 4]), ..Default::default() };
+            let canvas = vectorcraft_render::Renderer::new().render(&d, 120, 100, craft_geom::Affine::IDENTITY, &opts);
+            assert_eq!(canvas.pixel(101, 50) == [0, 0, 0, 255], hides, "the canvas inside the clip, moved by {by}, at {opacity}");
+            assert_eq!(canvas.pixel(110, 50), [255; 4], "the canvas past the clip, moved by {by}, at {opacity}");
         }
     }
     // The fill of a group that holds the object paints the object's shape too, so it covers no end of it,
