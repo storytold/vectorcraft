@@ -640,9 +640,9 @@ fn load_actions_reads_another_apps_action_set() {
     assert_eq!(app.session.active().unwrap().selection.objects.len(), 1, "the action grouped the rectangles and did not ungroup them");
 }
 
-/// A step recorded with values is left out even when a command has its label: a step that set an
-/// opacity does not select by opacity. A step whose values name a menu command, in two or three
-/// values, is left out too. The status bar counts the steps left out.
+/// A step recorded with values that has no internal name is left out even when a command has its
+/// label: a step that set an opacity does not select by opacity, and values that read like a menu
+/// item do not make it one. The status bar counts the steps left out.
 #[test]
 fn recorded_values_keep_a_step_out() {
     let hex = |t: &str| format!("[ {} {} ]", t.len(), t.bytes().map(|b| format!("{b:02x}")).collect::<String>());
@@ -807,17 +807,17 @@ fn set_selection_steps_with_bad_values_are_left_out() {
         with(2, "/key 1 /type (boolean) /value 1"),
     ];
     let events: String = bad.iter().enumerate().map(|(i, values)| set_selection_event(i + 1, "Set Selection", true, values)).collect();
-    let events = events + &set_selection_event(bad.len() + 1, "", true, &[]);
+    let events = events + &set_selection_event(bad.len() + 1, "", true, &[]) + &set_selection_event(bad.len() + 2, "Group", true, &[]);
     let text = format!("/version 3 /name [ 3 426164 ] /action-1 {{ /name [ 1 41 ] {events}}}");
     let mut app = app_with_sets();
     let r = app.run(LOAD_SET, json!({ "data": text })).unwrap();
     assert!(set_actions(&app, 3)[0].steps.is_empty(), "{:?}", set_actions(&app, 3)[0].steps);
-    assert_eq!(r["leftOut"], bad.len() + 1);
+    assert_eq!(r["leftOut"], bad.len() + 2);
     let names: Vec<&str> = r["skipped"].as_array().unwrap().iter().map(|s| s["step"].as_str().unwrap()).collect();
     let mut expected = vec!["Set Selection"; bad.len()];
-    expected.push("adobe_setSelection");
+    expected.extend(["adobe_setSelection", "Group"]);
     assert_eq!(names, expected);
-    assert_eq!(app.ui.status, format!("Loaded “Bad”: {} steps were left out", bad.len() + 1));
+    assert_eq!(app.ui.status, format!("Loaded “Bad”: {} steps were left out", bad.len() + 2));
 
     let wrong_count = set_selection_event(1, "Set Selection", true, &with(0, "/key 1952807028 /type (ustring) /value [ 6 4261646765 ]"));
     let text = format!("/version 3 /action-1 {{ {wrong_count}}}");

@@ -668,6 +668,100 @@ fn a_pane_drop_lands_where_the_button_went_up_and_copies_when_alt_was_held_then(
     assert_eq!(objects(&app, 0), 2, "the square was copied, not moved");
 }
 
+/// A drag into another view of its document that has shown a copy, with Alt let go before the release, drops a copy
+/// there with Alt-Drag Keeps the Copy When Alt Is Released First on, and moves the art with it off. The copy showed on
+/// the canvas before the art first left it, on the canvas after the art came back, or only over the other view, the
+/// first or the second time the art went there. The cursor over the other view shows which. The next drag without Alt
+/// moves the art.
+#[test]
+fn a_copy_carried_into_another_view_is_kept_with_the_preference_on() {
+    #[derive(Clone, Copy, Debug)]
+    enum Shown {
+        BeforeLeaving,
+        AfterComingBack,
+        OverTheOtherView,
+        OverTheOtherViewAgain,
+    }
+    let cases = [Shown::BeforeLeaving, Shown::AfterComingBack, Shown::OverTheOtherView, Shown::OverTheOtherViewAgain];
+    for (keeps, shown) in [false, true].into_iter().flat_map(|keeps| cases.map(|shown| (keeps, shown))) {
+        let what = format!("keeps: {keeps}, shown: {shown:?}");
+        let (mut app, ctx) = tiled_pair();
+        app.run("prefs.set", json!({"key": "altDragKeepsCopy", "value": keeps})).unwrap();
+        app.run("window.newWindow", json!({})).unwrap();
+        app.run("window.arrange.tile", json!({})).unwrap();
+        app_frame(&mut app, &ctx, vec![]);
+        app_frame(&mut app, &ctx, vec![]);
+        let current = crate::doc_windows::current(&app).unwrap();
+        let other = app.canvas.panes.last.iter().map(|(w, _)| *w).find(|w| w.0 == 0 && *w != current).unwrap();
+        let undo = app.session.documents()[0].history.undo.len();
+        grab(&mut app, &ctx, Point::new(100.0, 100.0));
+        let near = app.canvas_view().unwrap().to_screen(Point::new(130.0, 110.0));
+        let (over, _) = in_pane(&app, &ctx, other, Point::new(200.0, 150.0));
+        let to = |at, modifiers| vec![egui::Event::ModifiersChanged(modifiers), egui::Event::PointerMoved(at)];
+        let (none, alt) = (egui::Modifiers::NONE, egui::Modifiers::ALT);
+        if !matches!(shown, Shown::BeforeLeaving) {
+            assert_eq!(app_frame(&mut app, &ctx, to(over, none)), egui::CursorIcon::Move, "{what}: no copy yet");
+        }
+        if matches!(shown, Shown::OverTheOtherViewAgain) {
+            app_frame(&mut app, &ctx, to(near, none));
+            assert_eq!(objects(&app, 0), 1, "{what}: the move goes on");
+        }
+        if matches!(shown, Shown::OverTheOtherView | Shown::OverTheOtherViewAgain) {
+            assert_eq!(app_frame(&mut app, &ctx, to(over + vec2(4.0, 0.0), alt)), egui::CursorIcon::Copy, "{what}");
+        } else {
+            app_frame(&mut app, &ctx, to(near, alt));
+            assert_eq!(objects(&app, 0), 2, "{what}: the copy shows on the canvas");
+        }
+        let (drop, _) = in_pane(&app, &ctx, other, Point::new(250.0, 200.0));
+        let cursor = app_frame(&mut app, &ctx, to(drop, none));
+        assert_eq!(cursor, if keeps { egui::CursorIcon::Copy } else { egui::CursorIcon::Move }, "{what}");
+        app_frame(&mut app, &ctx, vec![button(drop, false)]);
+        app_frame(&mut app, &ctx, vec![]);
+        assert_eq!(crate::doc_windows::current(&app), Some(other), "{what}");
+        assert_eq!(objects(&app, 0), if keeps { 2 } else { 1 }, "{what}");
+        let placed = selected_bounds(&app);
+        assert!((placed.center().x - 250.0).abs() < 0.01 && (placed.center().y - 200.0).abs() < 0.01, "{what}: {placed:?}");
+        assert_eq!(app.session.documents()[0].history.undo.len(), undo + 1, "{what}: one undo step");
+        // The other view is the current window now: the next drag goes back into the first.
+        app_frame(&mut app, &ctx, vec![]);
+        grab(&mut app, &ctx, Point::new(250.0, 200.0));
+        let (back, _) = in_pane(&app, &ctx, current, Point::new(300.0, 220.0));
+        assert_eq!(app_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(back)]), egui::CursorIcon::Move, "{what}: the next drag");
+        app_frame(&mut app, &ctx, vec![button(back, false)]);
+        app_frame(&mut app, &ctx, vec![]);
+        assert_eq!(objects(&app, 0), if keeps { 2 } else { 1 }, "{what}: the next drag copies nothing");
+    }
+}
+
+/// Art that showed a copy over another view of its document, and came back to its own canvas with Alt let go, is
+/// copied there with Alt-Drag Keeps the Copy When Alt Is Released First on, and moved with it off.
+#[test]
+fn a_copy_shown_over_another_view_is_kept_back_on_the_canvas_with_the_preference_on() {
+    for keeps in [false, true] {
+        let (mut app, ctx) = tiled_pair();
+        app.run("prefs.set", json!({"key": "altDragKeepsCopy", "value": keeps})).unwrap();
+        app.run("window.newWindow", json!({})).unwrap();
+        app.run("window.arrange.tile", json!({})).unwrap();
+        app_frame(&mut app, &ctx, vec![]);
+        app_frame(&mut app, &ctx, vec![]);
+        let current = crate::doc_windows::current(&app).unwrap();
+        let other = app.canvas.panes.last.iter().map(|(w, _)| *w).find(|w| w.0 == 0 && *w != current).unwrap();
+        let undo = app.session.documents()[0].history.undo.len();
+        grab(&mut app, &ctx, Point::new(100.0, 100.0));
+        let near = app.canvas_view().unwrap().to_screen(Point::new(130.0, 110.0));
+        let (over, _) = in_pane(&app, &ctx, other, Point::new(200.0, 150.0));
+        let alt = vec![egui::Event::ModifiersChanged(egui::Modifiers::ALT), egui::Event::PointerMoved(over)];
+        assert_eq!(app_frame(&mut app, &ctx, alt), egui::CursorIcon::Copy, "keeps: {keeps}");
+        app_frame(&mut app, &ctx, vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE), egui::Event::PointerMoved(near)]);
+        // The canvas takes the move back once the other view no longer takes the art.
+        app_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(near + vec2(1.0, 0.0))]);
+        app_frame(&mut app, &ctx, vec![button(near + vec2(1.0, 0.0), false)]);
+        app_frame(&mut app, &ctx, vec![]);
+        assert_eq!(objects(&app, 0), if keeps { 2 } else { 1 }, "keeps: {keeps}");
+        assert_eq!(app.session.documents()[0].history.undo.len(), undo + 1, "keeps: {keeps}: one undo step");
+    }
+}
+
 #[test]
 fn art_carried_through_a_tab_drops_into_a_third_documents_pane() {
     let (mut app, ctx) = tiled_pair();
@@ -725,6 +819,7 @@ fn a_drag_released_off_a_panes_art_area_or_after_escape_changes_nothing() {
         if escape {
             let key = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
             app_frame(&mut app, &ctx, vec![key]);
+            assert!(!crate::canvas::press_in_progress(&app), "{case}: no work waits for the release");
         }
         app_frame(&mut app, &ctx, vec![button(at, false)]);
         app_frame(&mut app, &ctx, vec![]);

@@ -217,6 +217,148 @@ fn a_feather_reads_its_radius() {
 }
 
 #[test]
+fn a_gaussian_blur_reads_its_radius() {
+    // GUARDS: a missing radius read as 5 pt, one out of range as the nearest limit, and the saved
+    // standard deviation as the radius, which is twice as much.
+    for (keys, radius) in [
+        ("14 /Real (blur) ,\n", 28.0),
+        ("0 /Real (blur) ,\n", 0.0),
+        ("500 /Real (blur) ,\n", 1000.0),
+        ("14 /Real (blur) ,\n1 /Real (PrevDocScale) ,\n300 /Int (PrevDres) ,\n", 28.0),
+    ] {
+        let style = effect_style("Adobe PSL Gaussian Blur", keys);
+        let blur = only_effect(&style);
+        assert_eq!((blur.id.as_str(), blur.params["radius"].as_f64()), ("blur.gaussian", Some(radius)), "{keys}");
+        assert!(style.simple, "{keys}");
+    }
+    for other in
+        ["", "14 /Real (Blur) ,\n", "14 /Int (blur) ,\n", "-1 /Real (blur) ,\n", "500.5 /Real (blur) ,\n", "14 /Real (blur) ,\n1 /Bool (other) ,\n"]
+    {
+        assert!(!effect_style("Adobe PSL Gaussian Blur", other).plain, "{other}");
+    }
+    // Type alone takes a blur of a document at another scale.
+    let scaled = effect_style("Adobe PSL Gaussian Blur", "14 /Real (blur) ,\n10 /Real (PrevDocScale) ,\n");
+    assert_eq!((scaled.plain, scaled.simple, scaled.stacked), (true, false, false));
+}
+
+#[test]
+fn a_gaussian_blur_with_a_setting_that_isnt_read_is_not_plain() {
+    // GUARDS: a document scale that wasn't a number read as none, so the blur was taken as unscaled.
+    for unread in [
+        "(10) /String (PrevDocScale) ,\n",
+        "1 /Real (PrevDocScale) ,\n(10) /String (PrevDocScale) ,\n",
+        "/Real (PrevDocScale) ,\n",
+        "1 /Bool (PrevDocScale) ,\n",
+        "(300) /String (PrevDres) ,\n",
+        "/Binary : /ASCII85Decode ,\n%zz~>\n; (data) ,\n",
+        "/GObjRef : (Name) (Plug-in) /PluginObject ; (PrevDocScale) ,\n",
+    ] {
+        let style = effect_style("Adobe PSL Gaussian Blur", &format!("14 /Real (blur) ,\n{unread}"));
+        assert_eq!((style.plain, style.simple, style.stacked), (false, false, false), "{unread}");
+    }
+}
+
+#[test]
+fn effect_settings_are_read_under_keys_written_in_hex() {
+    // GUARDS: an entry whose key was in hex was dropped, so a document scale or a setting that isn't
+    // read was missed.
+    let blur = effect_style("Adobe PSL Gaussian Blur", "14 /Real <626c7572> ,\n");
+    assert_eq!(only_effect(&blur).params["radius"].as_f64(), Some(28.0));
+    // `PrevDocScale` at 10, then `other`, which isn't read, as a number and as an array.
+    let with = |entry: &str| effect_style("Adobe PSL Gaussian Blur", &format!("14 /Real (blur) ,\n{entry}"));
+    let scaled = with("10 /Real <50726576446f635363616c65> ,\n");
+    assert_eq!((scaled.plain, scaled.simple, scaled.stacked), (true, false, false));
+    for unread in ["1 /Bool <6f74686572> ,\n", "/Array :\n1 /Real ,\n; <6f74686572> ,\n"] {
+        assert!(!with(unread).plain, "{unread}");
+    }
+}
+
+#[test]
+fn effect_settings_are_read_under_keys_written_as_names() {
+    // GUARDS: an entry whose key was a name was dropped, so a document scale or a setting that isn't
+    // read was missed.
+    let blur = effect_style("Adobe PSL Gaussian Blur", "14 /Real /blur ,\n");
+    assert_eq!(only_effect(&blur).params["radius"].as_f64(), Some(28.0));
+    let with = |entry: &str| effect_style("Adobe PSL Gaussian Blur", &format!("14 /Real (blur) ,\n{entry}"));
+    let scaled = with("10 /Real /PrevDocScale ,\n");
+    assert_eq!((scaled.plain, scaled.simple, scaled.stacked), (true, false, false));
+    for unread in [
+        "1 /Bool /other ,\n",
+        "/Array :\n1 /Real ,\n; /other ,\n",
+        "(10) /String /PrevDocScale ,\n",
+        "/String /blur (PrevDocScale) ,\n",
+        "/GObjRef : (Name) /SymbolArt ; /PrevDocScale ,\n",
+        // Names that mean something else outside an entry.
+        "(x) /String /Visible ,\n",
+        "(x) /String /Part ,\n",
+        "(x) /String /Real ,\n",
+        "(x) /String /FillStyle ,\n",
+        "/FillStyle : 0 O\n0 0 0 1 0 0 0 Xa\n0 1 Xd\n/Def ;\n /PrevDocScale ,\n",
+    ] {
+        assert!(!with(unread).plain, "{unread}");
+    }
+}
+
+#[test]
+fn a_filter_ends_after_a_paint_style_whose_key_has_no_comma() {
+    // GUARDS: the `/Part` after the dictionary was taken as the paint style's key, so the filter took
+    // the entries after it.
+    for key in ["/other", ""] {
+        let paint = basic("Adobe Round Corners", &format!("5 /Real (radius) ,\n/FillStyle : 0 O\n0 0 0 1 0 0 0 Xa\n0 1 Xd\n/Def ;\n {key} "));
+        let blur = basic("Adobe PSL Gaussian Blur", "3 /Real (blur) ,\n");
+        let chain = compound("Chain Style Filter", &[compound("Stack Style Filter", &[paint]), blur]);
+        let style = art_styles(format!("/KnownStyle :\n(Fx) /Name ,\n/ActiveStyle :\n{chain}").as_bytes()).remove("Fx").unwrap_or_default();
+        let blur = style.effects.iter().find(|e| e.id == "blur.gaussian");
+        assert_eq!(blur.map(|e| e.params["radius"].as_f64()), Some(Some(6.0)), "{key}: {:?}", style.effects);
+    }
+}
+
+#[test]
+fn a_blur_that_is_off_is_read_at_any_document_scale() {
+    // GUARDS: a blur that draws nothing kept the object's drawn look for its document's scale.
+    let blur = basic("Adobe PSL Gaussian Blur", "3 /Real (blur) ,\n10 /Real (PrevDocScale) ,\n");
+    for (blur, on) in [(blur.replacen("1 /Visible", "0 /Visible", 1), false), (blur, true)] {
+        let data = format!("/KnownStyle :\n(Fx) /Name ,\n/ActiveStyle :\n{}", compound("Chain Style Filter", &[blur]));
+        let style = art_styles(data.as_bytes()).remove("Fx").unwrap_or_default();
+        assert_eq!((only_effect(&style).visible, style.plain), (on, true));
+        assert_eq!((style.simple, style.stacked), (!on, !on), "on: {on}");
+        // Nor does it need the file's resolution, NaN when it isn't read.
+        let style = art_styles_in(data.as_bytes(), &mut Names::default(), f64::NAN).remove("Fx").unwrap_or_default();
+        assert_eq!((style.plain, style.simple), (!on, !on), "on: {on}");
+    }
+}
+
+#[test]
+fn a_blur_that_would_draw_in_another_order_is_not_simple() {
+    // GUARDS: the object was reshaped and then blurred, whichever the file listed first, and its
+    // shadow was cast from the unblurred object.
+    let blur = || basic("Adobe PSL Gaussian Blur", "3 /Real (blur) ,\n");
+    let round = || basic("Adobe Round Corners", "5 /Real (radius) ,\n");
+    let feather = || basic("Adobe Fuzzy Mask", "2 /Real (Radius) ,\n");
+    let chain = |effects: &[String]| {
+        let data = format!("/KnownStyle :\n(Fx) /Name ,\n/ActiveStyle :\n{}", compound("Chain Style Filter", effects));
+        art_styles(data.as_bytes()).remove("Fx").unwrap_or_default()
+    };
+    let shadow = || basic("Adobe Drop Shadow", &shadow_keys("0 /Int (csrc) ,\n"));
+    let hidden = |effect: String| effect.replacen("1 /Visible", "0 /Visible", 1);
+    for (effects, simple) in [
+        ([round(), blur()], true),
+        ([blur(), round()], false),
+        ([hidden(blur()), round()], true),
+        ([feather(), blur()], true),
+        ([blur(), feather()], false),
+        ([blur(), shadow()], false),
+        ([shadow(), blur()], false),
+        ([hidden(shadow()), blur()], true),
+        ([shadow(), round()], true),
+    ] {
+        let style = chain(&effects);
+        assert_eq!((style.effects.len(), style.plain), (2, true), "{effects:?}");
+        assert_eq!((style.simple, style.stacked), (simple, simple), "{effects:?}");
+    }
+}
+
+#[test]
 fn round_corners_read_their_radius() {
     let style = effect_style("Adobe Round Corners", "21 /Real (radius) ,\n");
     let round = only_effect(&style);
@@ -1052,7 +1194,8 @@ fn any_object_takes_the_distort_effects_that_draw_as_its_drawn_look() {
     // Pucker & Bloat and Zig Zag: objects other than type check them against their drawn look (`read::ops`).
     assert!(simple("Adobe Punk and Bloat", "-35 /Real (d_factor) ,\n"));
     assert!(simple("Adobe Zigzag", ""));
-    assert!(!simple("Adobe Transform", &format!("1 /Int (numCopies) ,\n{SWITCHES}")));
+    // Copies: the same check (`read::ops`).
+    assert!(simple("Adobe Transform", &format!("1 /Int (numCopies) ,\n{SWITCHES}")));
     // With another effect, only type takes it.
     let chain = [basic("Adobe Twirl", "45 /Real (angle) ,\n"), basic("Adobe Offset Path", "4 /Real (ofst) ,\n0 /Int (jntp) ,\n4 /Real (mlim) ,\n")];
     let data = format!("/KnownStyle :\n(Fx) /Name ,\n/ActiveStyle :\n{}", compound("Chain Style Filter", &chain));
@@ -1564,7 +1707,7 @@ fn only_a_style_of_one_pattern_paint_holds_a_pattern_for_type() {
     let active = "/ActiveStyle :\n/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n\
         /BasicFilter :\n(Fill Style Filter) 0 0 /Filter ,\n1 /Visible ,\n1 /FillOrStroke ,\n/Dictionary : /NotRecorded ,\n\
         /FillStyle : 0 O\n1 0 0 0 k\n/Def ;\n (FillStyle) ,\n; /Dict ;\n /Part ,\n;\n";
-    let styles = |body: &str| art_styles_in(format!("/KnownStyle :\n(S) /Name ,\n{body} /Def ;\n").as_bytes(), &mut Names::default());
+    let styles = |body: &str| art_styles_in(format!("/KnownStyle :\n(S) /Name ,\n{body} /Def ;\n").as_bytes(), &mut Names::default(), DEFAULT_PPI);
     assert!(styles(simple).get("S").is_some_and(|s| s.simple_pattern.is_some()));
     for body in [format!("{simple}{active}"), format!("{active}{simple}")] {
         assert!(styles(&body).get("S").is_none_or(|s| s.simple_pattern.is_none()), "{body}");
@@ -1583,7 +1726,7 @@ fn only_a_style_of_one_swatch_colour_holds_it_for_type() {
         /BasicFilter :\n(Fill Style Filter) 0 0 /Filter ,\n1 /Visible ,\n1 /FillOrStroke ,\n/Dictionary : /NotRecorded ,\n\
         /FillStyle : 0 O\n1 0 0 0 k\n/Def ;\n (FillStyle) ,\n; /Dict ;\n /Part ,\n;\n";
     let color = |body: &str| {
-        let styles = art_styles_in(format!("/KnownStyle :\n(S) /Name ,\n{body} /Def ;\n").as_bytes(), &mut Names::default());
+        let styles = art_styles_in(format!("/KnownStyle :\n(S) /Name ,\n{body} /Def ;\n").as_bytes(), &mut Names::default(), DEFAULT_PPI);
         styles.get("S").and_then(|s| s.simple_color.clone())
     };
     let red = Color::cmyk(0.0, 1.0, 1.0, 0.0);
@@ -1621,7 +1764,7 @@ fn only_a_style_of_one_swatch_colour_holds_it_for_type() {
 
 fn simple_style_paint(paint: &str) -> Option<Result<Vec<StyleItem>, ()>> {
     let data = format!("/KnownStyle :\n(S) /Name ,\n/SimpleStyle :\n{paint}/Paint ;\n/Def ;\n");
-    art_styles_in(data.as_bytes(), &mut Names::default()).remove("S").and_then(|s| s.one_paint)
+    art_styles_in(data.as_bytes(), &mut Names::default(), DEFAULT_PPI).remove("S").and_then(|s| s.one_paint)
 }
 
 /// A style that is one paint reads as the fill and stroke its `Xd` turns on, in the paint's colors

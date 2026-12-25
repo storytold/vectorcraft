@@ -13,7 +13,8 @@
 //! rows, columns, gutters, first baseline) or type on a path (the path's cubic segments, where the
 //! type starts and ends on it, and its effect, alignment and spacing). Coordinates are the canvas's (y down, 16383 points a side, its
 //! center the center of `%AI3_TemplateBox`). The stories carry no composed lines: the app that
-//! opens the file lays them out.
+//! opens the file lays them out. The document's named character and paragraph styles are sheets of
+//! their own, which the runs in them name ([`char_sheets`], [`para_sheets`]).
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -32,8 +33,18 @@ use vectorcraft_doc::{
 
 use crate::{ai_ops, ps};
 
+mod char_sheets;
+mod para_sheets;
+mod sheets;
+
+use char_sheets::CharSheets;
+pub(in crate::ai_editing) use char_sheets::{CHARACTER_STYLES, in_styles};
+pub(in crate::ai_editing) use para_sheets::PARAGRAPH_STYLES;
+use para_sheets::ParaSheets;
+use sheets::{Sheets, StyleScales};
+
 /// What the text document holds of type, and what it leaves out.
-pub(in crate::ai_editing) const TYPE_ATTRIBUTES: &str = "attributes of type other than its font, size, leading, tracking, baseline shift, character rotation, kerning, language, horizontal and vertical scale, solid or pattern fill, solid or pattern stroke and its weight, cap, join and miter limit, capitals, small capitals at the document's size, superscript and subscript at the document's proportions, Tate-chu-yoko, Standard Vertical Roman Alignment, Insert Aki, paragraph alignment, indents, space before and after, hyphenation, justification spacing and auto leading, tab stops, right-to-left direction, Kinsoku set, Kinsoku Shori Type, Burasagari and Bunri-Kinshi, type on a path's effect, alignment and its spacing where the path bends one way, and values of these past the limits of the editing data (for example too many tab stops in a paragraph or in the document, too many runs of kerning in a story, the kerning, language, hyphenation, justification and tab stops of type in a document too large to hold them, underline, kerning before a line's first character, languages the editing data has no number for, OpenType features, swatch links of its colors other than to spot colors, global process colors and Registration, character and paragraph styles, tab leaders, decimal tabs aligned on a character other than a period, single word justification, lists, optical margin alignment, area type's inset spacing, vertical alignment and flow, a minimum first baseline with the Ascent first baseline, the fill and stroke of a type path, type on a path's spacing other than above 0 at Baseline or below 0 at Ascender alignment, with an effect other than Rainbow, in vertical type, where the path is straight or bends both ways, or on a large canvas where a whole number would move it by more than a quarter of a point, and an end bracket at the very end of an open path) are left out of the editing data for other apps";
+pub(in crate::ai_editing) const TYPE_ATTRIBUTES: &str = "attributes of type other than its font, size, leading, tracking, baseline shift, character rotation, kerning, language, horizontal and vertical scale, solid or pattern fill, solid or pattern stroke and its weight, cap, join and miter limit, capitals, small capitals at the document's size, superscript and subscript at the document's proportions, Tate-chu-yoko, Standard Vertical Roman Alignment, Insert Aki, paragraph alignment, indents, space before and after, hyphenation, justification spacing and auto leading, tab stops, right-to-left direction, Kinsoku set, Kinsoku Shori Type, Burasagari and Bunri-Kinshi, character and paragraph styles, type on a path's effect, alignment and its spacing where the path bends one way, and values of these past the limits of the editing data (for example too many tab stops in a paragraph or in the document, too many runs of kerning in a story, the kerning, language, hyphenation, justification and tab stops of type in a document too large to hold them, underline, kerning before a line's first character, languages the editing data has no number for, OpenType features, swatch links of its colors other than to spot colors, global process colors and Registration, tab leaders, decimal tabs aligned on a character other than a period, single word justification, lists, optical margin alignment, area type's inset spacing, vertical alignment and flow, a minimum first baseline with the Ascent first baseline, the fill and stroke of a type path, type on a path's spacing other than above 0 at Baseline or below 0 at Ascender alignment, with an effect other than Rainbow, in vertical type, where the path is straight or bends both ways, or on a large canvas where a whole number would move it by more than a quarter of a point, and an end bracket at the very end of an open path) are left out of the editing data for other apps";
 
 /// The version of the text document's form (`/98 << /0 n >>`), as the newest files users sent have it.
 const STREAM_VERSION: u32 = 14;
@@ -46,6 +57,14 @@ const HIDDEN_GLYPHS: [(&str, &str); 7] =
 /// values.
 const RESERVE: usize = 1 << 20;
 const RESERVE_VALUES: usize = 1 << 16;
+
+/// Does the reader read a text document of `bytes` bytes and `values` values, with that room kept?
+/// ASCII85 writes five characters for every four bytes, and the reader takes a quarter of
+/// [`crate::import::MAX_TEXT_DOCUMENT`] of them.
+fn within_document(bytes: usize, values: usize) -> bool {
+    bytes.saturating_add(RESERVE).saturating_mul(5) / 4 <= crate::import::MAX_TEXT_DOCUMENT / 4
+        && values.saturating_add(RESERVE_VALUES) <= crate::import::MAX_TEXT_VALUES
+}
 
 /// A value of the text document.
 enum V {
@@ -208,10 +227,10 @@ fn paint(c: &Color, style: Option<&str>) -> V {
 
 /// A paint of type that an art style holds ([`TextDoc::links`]).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum LinkKey {
+pub(super) enum LinkKey {
     /// A color linked to a swatch: the swatch's name and the tint's bits.
     Swatch(String, u32),
-    /// A pattern: its name and the bits of its placement in the document.
+    /// A pattern: its name and the bits of its placement in the document or a symbol's space.
     Pattern(String, [u64; 6]),
 }
 
@@ -266,13 +285,13 @@ fn run_paints(t: &TextObject) -> impl Iterator<Item = Cow<'_, Paint>> {
 }
 
 /// Has a character of type `t` a pattern fill or stroke?
-pub(in crate::ai_editing) fn patterned(t: &TextObject) -> bool {
+pub(super) fn patterned(t: &TextObject) -> bool {
     let pattern = |p: &Paint| matches!(p, Paint::Pattern { .. });
     t.runs.iter().any(|r| !r.text.is_empty() && (pattern(&r.style.fill) || pattern(&r.style.stroke)))
 }
 
 /// Can the text document hold type `t` of object `n` as it is: type it holds ([`holds_type`]) with
-/// no fills, strokes, effects or opacity mask of the object's own?
+/// no fills, strokes or effects of the object's own? Its opacity mask goes in its dictionary.
 pub(in crate::ai_editing) fn holds(n: &Node, t: &TextObject, wrap_held: bool) -> bool {
     plain(n) && holds_type(t, wrap_held)
 }
@@ -315,10 +334,34 @@ fn story_scale(t: &TextObject) -> f64 {
     1.0 / t.xf.determinant().abs().sqrt()
 }
 
+/// The space of type `t`, whose object is moved by `xf` before it is written → the space of what it
+/// is read back as. Point type comes back at the size it is drawn at, its matrix without the scale
+/// ([`story_scale`]). Area type and type on a path come back with their frame or path where it lies,
+/// and type the text document can't hold ([`holds_type`]) as its outlines there.
+pub(super) fn read_space(t: &TextObject, xf: Affine) -> Affine {
+    let mut placed = t.clone();
+    placed.transform(xf);
+    if matches!(t.kind, TextKind::Point) && holds_type(&placed, true) { Affine::scale(1.0 / story_scale(&placed)) } else { placed.xf }
+}
+
+/// Is a stroke that a dynamic symbol's instance gives type `t`, whose object is moved by `xf` before
+/// it is written, as wide once it is read back? Type that no stroke paints is read back without a
+/// stroke weight, so the change gives its characters 1 pt in the space it is read back in
+/// ([`read_space`]), while the canvas gives them their own weight, or 1 pt without one, in the type's
+/// space. A stroke without a weight that is painted gets 1 pt in both.
+pub(super) fn keeps_given_stroke(t: &TextObject, xf: Affine) -> bool {
+    let [a, b, c, d, ..] = read_space(t, xf).as_coeffs();
+    let kept = |width: f64| (width * a.hypot(b) - 1.0).abs() < 1e-9 && (width * c.hypot(d) - 1.0).abs() < 1e-9;
+    let given = |s: &CharStyle| if s.stroke_width == 0.0 { Some(1.0) } else { s.stroke.is_none().then_some(s.stroke_width) };
+    t.runs.iter().filter(|r| !r.text.is_empty()).filter_map(|r| given(&r.style)).all(kept)
+}
+
+/// The reader takes a length of type this long, or longer, as 0.
+const MAX_LENGTH: f64 = 1e5;
+
 /// Are the lengths and scales of type `t`, written at `scale`, within what the reader's
 /// `Texts::style`, `Texts::para` and `AreaFrame::read` read (it reads others as their defaults)?
 fn within_reader(t: &TextObject, scale: f64) -> bool {
-    const MAX_LENGTH: f64 = 1e5;
     let length = |v: f64| (v / scale).is_finite() && (v / scale).abs() < MAX_LENGTH;
     // Scales are written as fractions to eight decimals.
     let factor = |v: f64| v.is_finite() && v / 100.0 >= 1e-7 && v / 100.0 < 100.0;
@@ -411,6 +454,27 @@ fn story_options(story: &mut V, block: bool, f: &mut dyn FnMut(&mut Entries, &[u
     }
 }
 
+/// Type `t` to ask [`holds`] about before Dynamic Text sets its sizes: `t` itself, or where its sizes,
+/// leading or baseline shifts may be past what the reader reads ([`within_reader`]), a copy with ones
+/// it reads. Dynamic Text changes no other value that [`holds`] looks at
+/// ([`vectorcraft_text::scaled`]), and changes the sizes of area type only with Shrink Text to Fit.
+pub(in crate::ai_editing) fn before_fitting(t: &TextObject) -> Cow<'_, TextObject> {
+    let scale = story_scale(t);
+    let fits = match &t.kind {
+        TextKind::Point => false,
+        TextKind::Area { .. } => t.area.fit.min_scale().is_some(),
+        TextKind::OnPath { .. } => true,
+    };
+    if !(t.dynamic_text && fits) || within_reader(t, scale) {
+        return Cow::Borrowed(t);
+    }
+    let mut t = t.clone();
+    for r in &mut t.runs {
+        (r.style.size, r.style.leading, r.style.baseline_shift) = (10.0 * scale, None, 0.0);
+    }
+    Cow::Owned(t)
+}
+
 /// Are the runs of `t` characters (no inline graphics, and none of the characters a story ends its
 /// paragraphs and lines with, `\r` and `\x03`) filled and stroked with solid colors, patterns or
 /// nothing?
@@ -467,12 +531,10 @@ fn shape(t: &TextObject) -> Option<PathData> {
     }
 }
 
-/// Has text object `n` no fills, strokes or effects of its own that paint or show, and no opacity
-/// mask (the reader doesn't keep a text object's mask)?
-fn plain(n: &Node) -> bool {
+/// Has text object `n` no fills, strokes or effects of its own that paint or show?
+pub(super) fn plain(n: &Node) -> bool {
     n.appearance.items.iter().all(|i| !i.visible() || (i.paint().is_none() && !i.effects().iter().any(|e| e.visible)))
         && !n.appearance.effects.iter().any(|e| e.visible)
-        && n.extras().mask.is_none()
 }
 
 /// The area type of `doc` whose wrap shapes the reader of the editing data works out again as they
@@ -882,82 +944,133 @@ fn story_tabs(t: &TextObject, scale: f64, room: usize) -> Option<(Vec<Vec<TabSto
     Some((held, count))
 }
 
+/// Paragraph attributes `p` as the text document's paragraph styles hold them, in the paragraph style
+/// `style_name`: every other attribute at its default, the hyphenation options, justification options
+/// and tab stops that only a paragraph's own attributes hold ([`loses`]) among them. `hangul`: they
+/// are for type with Hangul in it.
+fn held_para(p: &ParaStyle, hangul: bool, style_name: Option<String>) -> ParaStyle {
+    ParaStyle {
+        justify: p.justify,
+        left_indent: p.left_indent,
+        right_indent: p.right_indent,
+        first_line_indent: p.first_line_indent,
+        space_before: p.space_before,
+        space_after: p.space_after,
+        hyphenate: p.hyphenate,
+        style_name,
+        direction: p.direction.filter(|d| *d == ParaDirection::RightToLeft),
+        // The Mojikumi set new type gets (Line-end Punctuation Half Width) isn't reported: it
+        // changes no other script's lines.
+        mojikumi: if p.mojikumi == Mojikumi::LineEndHalf { p.mojikumi } else { ParaStyle::default().mojikumi },
+        kinsoku: p.kinsoku,
+        kinsoku_type: p.kinsoku_type,
+        burasagari: p.burasagari,
+        bunri_kinshi: p.bunri_kinshi,
+        // The text document has no Korean Line Break Anywhere: it reads back off, which
+        // changes only the lines of a paragraph with Hangul in it.
+        korean_line_break_anywhere: p.korean_line_break_anywhere && !hangul,
+        ..ParaStyle::default()
+    }
+}
+
+/// Character attributes `s` as the sheet of a character style holds them, painted `fill` and `stroke`
+/// and in the character style `style_name`: every other attribute at its default. A run holds its
+/// language and all its kerning besides ([`loses`]). `scripts` are the proportions the text settings
+/// hold.
+fn held_char(s: &CharStyle, [fill, stroke]: [Paint; 2], style_name: Option<String>, scripts: Scripts) -> CharStyle {
+    drawn(CharStyle {
+        font_family: s.font_family.clone(),
+        font_style: s.font_style.clone(),
+        // The font record's version (`/5`) names the face; whether it comes back is `font_kept`'s.
+        font_version: s.font_version.clone(),
+        // A kept PostScript name is the font record's name, which the reader keeps again.
+        font_postscript: s.font_postscript.clone(),
+        style_name,
+        size: s.size,
+        leading: s.leading,
+        tracking: s.tracking.round(),
+        baseline_shift: s.baseline_shift,
+        rotation: held_turn(s.rotation),
+        // Manual kerning is left out, except 0, which key 11 holds as no automatic kerning, in
+        // place of the optical kerning.
+        kerning: s.kerning.filter(|k| *k == 0.0),
+        optical_kerning: s.optical_kerning && s.kerning.is_none(),
+        h_scale: s.h_scale,
+        v_scale: s.v_scale,
+        fill,
+        stroke,
+        stroke_width: s.stroke_width,
+        stroke_cap: s.stroke_cap,
+        stroke_join: s.stroke_join,
+        stroke_miter_limit: miter_limit(s.stroke_miter_limit),
+        overprint_stroke: s.overprint_stroke,
+        all_caps: s.all_caps,
+        // Small capitals and a position are read back at the text settings' proportions.
+        small_caps: s.small_caps.filter(|v| *v == scripts.small_caps),
+        position: match s.position {
+            p @ CharPosition::Superscript(m) if m == scripts.superscript => p,
+            p @ CharPosition::Subscript(m) if m == scripts.subscript => p,
+            _ => CharPosition::Normal,
+        },
+        tate_chu_yoko: s.tate_chu_yoko,
+        // Key 35 holds one of the two: a Tate-chu-yoko run is read back without the other.
+        standard_vertical_roman: s.standard_vertical_roman && !s.tate_chu_yoko,
+        aki_left: held_aki(s.aki_left),
+        aki_right: held_aki(s.aki_right),
+        ..CharStyle::default()
+    })
+}
+
+/// Character attributes `s` as type draws them: without a stroke, its weight, cap, join, miter limit
+/// and overprint draw nothing, and are at their defaults.
+fn drawn(s: CharStyle) -> CharStyle {
+    if !s.stroke.is_none() {
+        return s;
+    }
+    let unstroked = CharStyle::default();
+    CharStyle {
+        stroke_width: unstroked.stroke_width,
+        stroke_cap: unstroked.stroke_cap,
+        stroke_join: unstroked.stroke_join,
+        stroke_miter_limit: unstroked.stroke_miter_limit,
+        overprint_stroke: unstroked.overprint_stroke,
+        ..s
+    }
+}
+
 /// Has type `t` attributes the text document leaves out ([`TYPE_ATTRIBUTES`])? `fonts` holds the
-/// fonts already resolved; `scripts` are the proportions the text settings hold; `canvas_scale` is
-/// [`TextDoc::canvas_scale`].
-fn loses(t: &TextObject, fonts: &mut ResolvedFonts, links: &HashMap<LinkKey, Option<String>>, scripts: Scripts, canvas_scale: f64) -> bool {
+/// fonts already resolved; `scripts` are the proportions the text settings hold;
+/// `char_styles` and `para_styles` the styles written; `canvas_scale` is [`TextDoc::canvas_scale`].
+fn loses(
+    t: &TextObject,
+    fonts: &mut ResolvedFonts,
+    links: &HashMap<LinkKey, Option<String>>,
+    scripts: Scripts,
+    [char_styles, para_styles]: [&Sheets; 2],
+    canvas_scale: f64,
+) -> bool {
     let t = &*block_spaced(t);
     // Is paint `p` held with its swatch link, by an art style ([`TextDoc::link`])?
     let linked = |p: &Paint| link_key(p).is_some_and(|k| matches!(links.get(&k), Some(Some(_))));
-    // A run's style as the text document holds it: every other attribute at its default. A color
-    // is held without its swatch link, unless an art style holds the link.
-    let held_char = |s: &CharStyle| {
-        let unlinked = |p: &Paint| match p {
-            Paint::Solid { color, .. } if !linked(p) => Paint::solid(*color),
-            other => other.clone(),
-        };
-        let stroked = !s.stroke.is_none();
-        CharStyle {
-            font_family: s.font_family.clone(),
-            font_style: s.font_style.clone(),
-            // The font record's version (`/5`) names the face; whether it comes back is `font_kept`'s.
-            font_version: s.font_version.clone(),
-            // A kept PostScript name is the font record's name, which the reader keeps again.
-            font_postscript: s.font_postscript.clone(),
-            size: s.size,
-            leading: s.leading,
-            tracking: s.tracking.round(),
-            baseline_shift: s.baseline_shift,
-            rotation: held_turn(s.rotation),
-            // Key 11 holds a kerning of 0 without optical kerning, key 8 of the story the others.
-            kerning: s.kerning.filter(|k| *k == 0.0 || held_kerning(s).is_some()),
-            optical_kerning: s.optical_kerning,
-            language: s.language.clone().filter(|l| crate::import::dictionary_language_code(l).is_some()),
-            h_scale: s.h_scale,
-            v_scale: s.v_scale,
-            fill: unlinked(&s.fill),
-            stroke: unlinked(&s.stroke),
-            stroke_width: if stroked { s.stroke_width } else { CharStyle::default().stroke_width },
-            stroke_cap: if stroked { s.stroke_cap } else { CharStyle::default().stroke_cap },
-            stroke_join: if stroked { s.stroke_join } else { CharStyle::default().stroke_join },
-            stroke_miter_limit: if stroked { miter_limit(s.stroke_miter_limit) } else { CharStyle::default().stroke_miter_limit },
-            overprint_stroke: stroked && s.overprint_stroke,
-            all_caps: s.all_caps,
-            // Small capitals and a position are read back at the text settings' proportions.
-            small_caps: s.small_caps.filter(|v| *v == scripts.small_caps),
-            position: match s.position {
-                p @ CharPosition::Superscript(m) if m == scripts.superscript => p,
-                p @ CharPosition::Subscript(m) if m == scripts.subscript => p,
-                _ => CharPosition::Normal,
-            },
-            tate_chu_yoko: s.tate_chu_yoko,
-            // Key 35 holds one of the two: a Tate-chu-yoko run is read back without the other.
-            standard_vertical_roman: s.standard_vertical_roman && !s.tate_chu_yoko,
-            aki_left: held_aki(s.aki_left),
-            aki_right: held_aki(s.aki_right),
-            ..CharStyle::default()
-        }
+    // A color is held without its swatch link, unless an art style holds the link.
+    let unlinked = |p: &Paint| match p {
+        Paint::Solid { color, .. } if !linked(p) => Paint::solid(*color),
+        other => other.clone(),
     };
     let mut run_lost = |s: &CharStyle| {
-        let stroked = !s.stroke.is_none();
-        // Without a stroke, its weight, cap, join, miter limit and overprint draw nothing: nothing
-        // is lost.
-        let unstroked = CharStyle::default();
-        let s = if stroked {
-            s.clone()
-        } else {
-            CharStyle {
-                stroke_width: unstroked.stroke_width,
-                stroke_cap: unstroked.stroke_cap,
-                stroke_join: unstroked.stroke_join,
-                stroke_miter_limit: unstroked.stroke_miter_limit,
-                overprint_stroke: unstroked.overprint_stroke,
-                ..s.clone()
-            }
-        };
+        // What draws nothing isn't lost.
+        let s = drawn(s.clone());
+        let style_name = s.style_name.clone().filter(|name| char_styles.holds(name));
         // A Lab color is written as RGB, unless an art style holds it with its link.
         let lab = |p: &Paint| matches!(p, Paint::Solid { color: Color::Lab { .. }, .. }) && !linked(p);
-        s != held_char(&s) || lab(&s.fill) || lab(&s.stroke) || !fonts.kept(&s)
+        let held = CharStyle {
+            // Key 11 holds a kerning of 0 without optical kerning, key 8 of the story the others.
+            kerning: s.kerning.filter(|k| *k == 0.0 || held_kerning(&s).is_some()),
+            optical_kerning: s.optical_kerning,
+            language: s.language.clone().filter(|l| crate::import::dictionary_language_code(l).is_some()),
+            ..held_char(&s, [unlinked(&s.fill), unlinked(&s.stroke)], style_name, scripts)
+        };
+        s != held || lab(&s.fill) || lab(&s.stroke) || !fonts.kept(&s)
     };
     let scale = story_scale(t);
     // What a paragraph loses by its text: aligned to the start of its direction (Auto) without a
@@ -972,28 +1085,13 @@ fn loses(t: &TextObject, fonts: &mut ResolvedFonts, links: &HashMap<LinkKey, Opt
     };
     // Does paragraph style `p`, whatever its text, differ from what the text document holds of it?
     let para_lost = |p: &ParaStyle| {
+        let style_name = p.style_name.clone().filter(|name| para_styles.holds(name));
         let held = ParaStyle {
-            justify: p.justify,
-            left_indent: p.left_indent,
-            right_indent: p.right_indent,
-            first_line_indent: p.first_line_indent,
-            space_before: p.space_before,
-            space_after: p.space_after,
-            hyphenate: p.hyphenate,
             hyphenation: held_hyphenation(&p.hyphenation, scale),
             justification: if justification_held(&p.justification) { p.justification.clone() } else { held_justification(&p.justification) },
             tabs: held_tabs(&p.tabs, scale),
-            direction: p.direction.filter(|d| *d == ParaDirection::RightToLeft),
-            // The Mojikumi set new type gets (Line-end Punctuation Half Width) isn't reported: it
-            // changes no other script's lines.
-            mojikumi: if p.mojikumi == Mojikumi::LineEndHalf { p.mojikumi } else { ParaStyle::default().mojikumi },
-            kinsoku: p.kinsoku,
-            kinsoku_type: p.kinsoku_type,
-            burasagari: p.burasagari,
-            bunri_kinshi: p.bunri_kinshi,
-            // Lost only by a paragraph with Hangul in it (`text_lost`).
-            korean_line_break_anywhere: p.korean_line_break_anywhere,
-            ..ParaStyle::default()
+            // Korean Line Break Anywhere is lost only by a paragraph with Hangul in it (`text_lost`).
+            ..held_para(p, false, style_name)
         };
         *p != held
     };
@@ -1052,6 +1150,15 @@ struct FontRecord {
     /// the reader another installed copy (two copies of one font, see the reader's
     /// `document_font`); else empty.
     version: String,
+}
+
+impl FontRecord {
+    /// The bytes it takes in the font set: its name and version in UTF-16 with their escapes
+    /// ([`V::write`]), its design vector's numbers and the dictionary round them.
+    fn bytes(&self) -> usize {
+        let text = |s: &str| s.encode_utf16().flat_map(u16::to_be_bytes).map(|b| if matches!(b, b'(' | b')' | b'\\') { 2 } else { 1 }).sum::<usize>();
+        text(&self.name) + 64 + self.design.len() * 12 + text(&self.version)
+    }
 }
 
 /// The font the font set names for style `st`: the PostScript name the style keeps
@@ -1338,12 +1445,13 @@ pub(in crate::ai_editing) struct TextDoc {
     stories: Vec<V>,
     /// The story and frame each text object of a thread is written as.
     threaded: HashMap<NodeId, (usize, usize)>,
-    /// The threads (by their first frame) already planned, those that can't be written as one story
-    /// among them: every frame of such a thread is written as its outlines.
-    planned: HashSet<NodeId>,
-    /// Whether the patterns of each thread looked at (by its first frame) are held
-    /// ([`Self::patterns_held`]), one answer for all its frames.
+    /// Whether each thread looked at (by its first frame) is written as one story
+    /// ([`super::Writer::plan_thread`]), one answer for all its frames: without one, every frame is
+    /// written as its outlines.
     threads_held: HashMap<NodeId, bool>,
+    /// How many times the story of each thread (by its first frame) was taken out again, as the frame
+    /// it was written for was left out ([`Self::thread_back`]).
+    threads_cut: HashMap<NodeId, u32>,
     /// A thread written since the last [`Self::take_lost`] has attributes the text document leaves
     /// out ([`loses`], in any of its frames), or a story its tab stops ([`MAX_DOC_TABS`]) or its
     /// options ([`without_options`]).
@@ -1356,6 +1464,8 @@ pub(in crate::ai_editing) struct TextDoc {
     /// reader counts in them.
     doc_bytes: usize,
     doc_values: usize,
+    /// The bytes of the fonts that the styles added to the font set ([`Self::style_room`]).
+    style_fonts: usize,
     /// The bytes and values of those that are attributes the stories can do without
     /// ([`story_options`]).
     options: (usize, usize),
@@ -1375,12 +1485,18 @@ pub(in crate::ai_editing) struct TextDoc {
     /// placement in the document, looked at so far: the art style that holds each (a style of one
     /// paint, the color with its swatch or the pattern, which key 5 of a run's paint names), `None`
     /// for a color whose link the editing data can't hold ([`super::Writer::link_type_paints`]).
-    links: HashMap<LinkKey, Option<String>>,
+    /// Each symbol's art has its own while it is written, its patterns' placements in the symbol's
+    /// space ([`super::Writer::define_symbol`]).
+    pub(super) links: HashMap<LinkKey, Option<String>>,
     /// The Superscript, Subscript and Small Caps proportions the text settings hold (keys 3 to 7),
     /// which type is read back at.
     scripts: Scripts,
+    /// The paragraph styles type is written in ([`Self::set_para_styles`]).
+    para_sheets: ParaSheets,
+    /// The character styles type is written in ([`Self::set_char_styles`]).
+    char_sheets: CharSheets,
     /// Points of the document to a point of the canvas: 10 on a large canvas, else 1.
-    pub(in crate::ai_editing) canvas_scale: f64,
+    canvas_scale: f64,
 }
 
 /// Document Setup's Superscript, Subscript and Small Caps proportions, in percent of the font size.
@@ -1409,13 +1525,49 @@ impl TextDoc {
         TextDoc { scripts: Scripts::of(setup), canvas_scale: 1.0, ..TextDoc::default() }
     }
 
+    /// Write type in the paragraph styles of `doc`, on a canvas where a point is `canvas_scale`
+    /// points of the document. Their lengths are put in the units of the canvas ([`StyleScales`]),
+    /// which the reader scales with the art's. Called before any type is written.
+    pub(in crate::ai_editing) fn set_para_styles(&mut self, doc: &Document, canvas_scale: f64) {
+        self.canvas_scale = canvas_scale;
+        let scales = StyleScales::of(doc, canvas_scale, false);
+        let fonts = self.fonts.len();
+        self.para_sheets = ParaSheets::of(&doc.para_styles, |name| scales.scale(name), |sheet| self.style_room(sheet, fonts));
+    }
+
+    /// Whether the text document has room for the sheet `sheet` of a style and the fonts from
+    /// `fonts` on, which the style added: the styles take no more than half of what the reader reads
+    /// ([`within_document`]), and type has the rest. The sheet is counted into the size of the text
+    /// document, or its fonts are taken out again.
+    fn style_room(&mut self, sheet: &V, fonts: usize) -> bool {
+        let mut out = vec![];
+        sheet.write(&mut out);
+        let (bytes, values) = (self.doc_bytes + out.len() + 1, self.doc_values + sheet.count());
+        let font_bytes = self.style_fonts + self.fonts.iter().skip(fonts).map(FontRecord::bytes).sum::<usize>();
+        if !within_document(bytes.saturating_add(font_bytes).saturating_mul(2), values.saturating_mul(2)) {
+            self.fonts.truncate(fonts);
+            return false;
+        }
+        (self.doc_bytes, self.doc_values, self.style_fonts) = (bytes, values, font_bytes);
+        true
+    }
+
+    /// Whether the document's paragraph styles have something the text document leaves out
+    /// ([`PARAGRAPH_STYLES`]).
+    pub(in crate::ai_editing) fn loses_para_styles(&self) -> bool {
+        self.para_sheets.0.lost
+    }
+
+    /// Has the text document nothing to hold: no type, and no character or paragraph styles of the
+    /// document's own?
     pub(in crate::ai_editing) fn is_empty(&self) -> bool {
-        self.stories.is_empty()
+        self.stories.is_empty() && !self.para_sheets.any() && !self.char_sheets.any()
     }
 
     /// Has type `t` attributes the text document leaves out ([`loses`])?
     pub(in crate::ai_editing) fn loses(&mut self, t: &TextObject) -> bool {
-        loses(t, &mut self.resolved, &self.links, self.scripts, self.canvas_scale)
+        let styles = [&self.char_sheets.sheets, &self.para_sheets.0];
+        loses(t, &mut self.resolved, &self.links, self.scripts, styles, self.canvas_scale)
     }
 
     /// The paints of type whose art styles are still to be looked at: the fills and strokes of
@@ -1441,18 +1593,36 @@ impl TextDoc {
         }
     }
 
-    /// Whether the patterns of `thread` (its frames in order) are held, when
+    /// Whether `thread` (its frames in order) is written as one story, when
     /// [`Self::set_thread_held`] recorded it.
     pub(in crate::ai_editing) fn thread_held(&self, thread: &[NodeId]) -> Option<bool> {
         self.threads_held.get(thread.first()?).copied()
     }
 
-    /// Record whether the patterns of `thread` are held: all its frames are written as type or all
-    /// as outlines.
+    /// Record whether `thread` is written as one story: all its frames are written as type or all as
+    /// outlines.
     pub(in crate::ai_editing) fn set_thread_held(&mut self, thread: &[NodeId], held: bool) {
         if let Some(first) = thread.first() {
             self.threads_held.insert(*first, held);
         }
+    }
+
+    /// Take the story of `thread`, written since `m` for a frame that was left out, out again
+    /// ([`Self::take_back`]): `thread` is looked at again for its next frame.
+    pub(in crate::ai_editing) fn thread_back(&mut self, thread: &[NodeId], m: TextMark) {
+        for id in thread {
+            self.threaded.remove(id);
+        }
+        if let Some(first) = thread.first() {
+            self.threads_held.remove(first);
+            *self.threads_cut.entry(*first).or_default() += 1;
+        }
+        self.take_back(m);
+    }
+
+    /// How many times the story of `thread` was taken out again ([`Self::thread_back`]).
+    pub(in crate::ai_editing) fn times_cut(&self, thread: &[NodeId]) -> u32 {
+        thread.first().and_then(|first| self.threads_cut.get(first)).copied().unwrap_or_default()
     }
 
     /// The art styles the stories written name for their runs' paints (key 5 of a paint).
@@ -1473,7 +1643,7 @@ impl TextDoc {
             }
         }
         let mut out = HashSet::new();
-        self.stories.iter().for_each(|v| walk(v, &mut out));
+        self.stories.iter().chain(self.char_sheets.sheets.values()).for_each(|v| walk(v, &mut out));
         out
     }
 
@@ -1520,14 +1690,14 @@ impl TextDoc {
             (9, real(num(st.baseline_shift, 0.0) / scale)),
         ]);
         // Character Rotation in degrees, counter-clockwise, as the reader reads key 10. No key is
-        // upright: neither the stories' character attributes nor `[Normal Character Style]` set one.
+        // upright, except where the run's style sets one ([`char_sheets::unset`]).
         let turn = held_turn(st.rotation);
         if turn != 0.0 {
             d.push((10, real(turn)));
         }
         // The automatic kerning, as the reader reads key 11: 0 none, 2 optical. No key is the
-        // font's own: neither the stories' character attributes nor `[Normal Character Style]` set one.
-        // Manual kerning is in key 8 of the story's text ([`kern_runs`]).
+        // font's own, except where the run's style sets one ([`char_sheets::unset`]). Manual kerning is
+        // in key 8 of the story's text ([`kern_runs`]).
         match st.kerning {
             _ if st.optical_kerning => d.push((11, V::Int(2))),
             Some(0.0) => d.push((11, V::Int(0))),
@@ -1550,13 +1720,13 @@ impl TextDoc {
         d.push((13, V::Int(position)));
         d.push((35, V::Int(baseline_direction(st))));
         // The dictionary language, as the reader's `dictionary_language` numbers them. No key is
-        // type without a language of its own: neither the stories' character attributes nor
-        // `[Normal Character Style]` set one.
+        // type without a language of its own: neither the stories' character attributes nor the
+        // sheets of the character styles set one.
         if let Some(code) = st.language.as_deref().and_then(crate::import::dictionary_language_code) {
             d.push((38, V::Int(i64::from(code))));
         }
         // Insert Aki Left and Right in 1/1000 em, as the reader reads keys 49 and 50. No key is no
-        // space added: neither the stories' character attributes nor `[Normal Character Style]` set one.
+        // space added, except where the run's style sets one ([`char_sheets::unset`]).
         for (key, v) in [(49, st.aki_left), (50, st.aki_right)] {
             let v = held_aki(v);
             if v > 0.0 {
@@ -1576,7 +1746,8 @@ impl TextDoc {
         }
         d.extend([(56, V::Bool(fill.is_some())), (57, V::Bool(stroke.is_some()))]);
         if stroke.is_some() {
-            // Overprint Stroke, as the reader reads key 60.
+            // Overprint Stroke, as the reader reads key 60. No key is off, except where the run's
+            // style sets one ([`char_sheets::unset`]).
             if st.overprint_stroke {
                 d.push((60, V::Bool(true)));
             }
@@ -1715,7 +1886,7 @@ impl TextDoc {
             }
             text.push_str(&piece);
             let features = self.char_features(&r.style, scale);
-            char_runs.push((features, n));
+            char_runs.push((self.char_sheets.run(r.style.style_name.as_deref(), features), n));
         }
         // Every paragraph ends in `\r`, the last one too; the last run takes it.
         text.push('\r');
@@ -1723,7 +1894,7 @@ impl TextDoc {
             Some(last) => last.1 += 1,
             None => {
                 let features = self.char_features(&CharStyle::default(), scale);
-                char_runs.push((features, 1));
+                char_runs.push((self.char_sheets.run(None, features), 1));
             }
         }
         // A story whose stops the document has no room for ([`MAX_DOC_TABS`]) is written without any.
@@ -1737,21 +1908,20 @@ impl TextDoc {
                 vec![]
             }
         };
-        let features = |i: usize| {
+        // Each run and paragraph names its style's sheet and keeps what differs from it
+        // ([`CharSheets::run`], [`ParaSheets::run`]).
+        let run = |features: (u32, V), based_on: (u32, usize), n: usize| {
+            let mut sheet = vec![(0, V::Str(String::new())), features, (based_on.0, V::Int(based_on.1 as i64))];
+            sheet.sort_by_key(|(k, _)| *k);
+            dict(vec![(0, dict(vec![(0, dict(sheet))])), (1, V::Int(n as i64))])
+        };
+        let para_run = |(i, p): (usize, &str)| {
             let tabs = tabs.get(i).or(tabs.last()).map(Vec::as_slice).unwrap_or_default();
-            Self::para_features(t.para_at(i), tabs, scale)
+            let (features, sheet) = self.para_sheets.run(t.para_at(i), tabs, scale);
+            run((5, features), (6, sheet), p.chars().count())
         };
-        let paras: Vec<(V, usize)> = text.split_inclusive('\r').enumerate().map(|(i, p)| (features(i), p.chars().count())).collect();
-        let run = |features: V, n: usize, para: bool| {
-            let sheet = if para {
-                dict(vec![(0, V::Str(String::new())), (5, features), (6, V::Int(0))])
-            } else {
-                dict(vec![(0, V::Str(String::new())), (5, V::Int(0)), (6, features)])
-            };
-            dict(vec![(0, dict(vec![(0, sheet)])), (1, V::Int(n as i64))])
-        };
-        let para_runs: Vec<V> = paras.into_iter().map(|(f, n)| run(f, n, true)).collect();
-        let char_runs: Vec<V> = char_runs.into_iter().map(|(f, n)| run(f, n, false)).collect();
+        let para_runs: Vec<V> = text.split_inclusive('\r').enumerate().map(para_run).collect();
+        let char_runs: Vec<V> = char_runs.into_iter().map(|((f, sheet), n)| run((6, f), (5, sheet), n)).collect();
         let mut model = vec![(0, V::Str(text)), (5, dict(vec![(0, V::List(para_runs))])), (6, dict(vec![(0, V::List(char_runs))]))];
         // The manual kerning, as the reader's `manual_kerning` reads key 8: runs over the whole
         // story, each its value (none where the characters' automatic kerning applies) and its
@@ -1863,17 +2033,39 @@ impl TextDoc {
         self.frames.len() - 1
     }
 
-    /// Room for a story of type `t` named by `frames` text objects, within what the reader reads
-    /// of a story and of all the text objects' stories together: taken when there is.
-    fn room(&mut self, t: &TextObject, frames: usize) -> bool {
+    /// Whether there is room for a story of type `t` named by one text object ([`Self::room`]), without
+    /// taking it.
+    pub(in crate::ai_editing) fn has_room(&self, t: &TextObject) -> bool {
+        self.bytes_with(t, &[t]).is_some()
+    }
+
+    /// Room for a story of type `t` named by the text objects `frames` ([`Self::bytes_with`]): taken
+    /// when there is.
+    fn room(&mut self, t: &TextObject, frames: &[&TextObject]) -> bool {
+        let total = self.bytes_with(t, frames);
+        self.text_bytes = total.unwrap_or(self.text_bytes);
+        total.is_some()
+    }
+
+    /// The bytes of the text objects' stories with one more of type `t` named by the text objects
+    /// `frames`, when the reader reads that much of a story and of all of them together. The reader
+    /// counts the path segments of all the story's frames with its text, once for each text object, and
+    /// in opacity masks and symbols the elements of the text object's path, which are counted
+    /// wherever it is.
+    fn bytes_with(&self, t: &TextObject, frames: &[&TextObject]) -> Option<usize> {
         // The story as written: `\x03` (one byte) for a forced line break, and its last `\r`.
         let len: usize = t.runs.iter().flat_map(|r| r.text.chars()).map(|c| if c == '\u{2028}' { 1 } else { c.len_utf8() }).sum::<usize>() + 1;
-        let total = self.text_bytes.saturating_add(len.saturating_mul(frames));
-        let fits = len <= crate::import::MAX_STORY && frames <= crate::import::MAX_FRAMES && total <= crate::import::MAX_TEXT;
-        if fits {
-            self.text_bytes = total;
+        let (mut path_segments, mut elements) = (0usize, 0usize);
+        for path in frames.iter().filter_map(|t| shape(t)) {
+            path_segments = path_segments.saturating_add(segments(&path).map_or(0, |s| s.len()));
+            // Each subpath starts with a move and may end with a close.
+            let of_path = path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).map(|sp| sp.segment_count() + 2);
+            elements = of_path.fold(elements, usize::saturating_add);
         }
-        fits
+        let stories = len.saturating_add(path_segments).saturating_mul(frames.len());
+        let total = self.text_bytes.saturating_add(stories).saturating_add(elements);
+        let fits = len <= crate::import::MAX_STORY && frames.len() <= crate::import::MAX_FRAMES && total <= crate::import::MAX_TEXT;
+        fits.then_some(total)
     }
 
     /// Type `t` as a story of one frame, `canvas` taking the document onto the canvas; its story
@@ -1887,6 +2079,23 @@ impl TextDoc {
             whole.to_mut().runs = t.runs.iter().map(|r| placed_run(r.clone(), t.xf)).collect();
         }
         self.place(&whole, &[t], canvas, story_scale(t))
+    }
+
+    /// [`Self::add`] for the type of an opacity mask, where a lost attribute would change what the mask
+    /// shows: with every attribute of `t`, which it keeps when the other stories lose theirs
+    /// ([`Self::keep_options`]). `None`, with nothing added, when the text document can't hold them all.
+    pub(in crate::ai_editing) fn add_whole(&mut self, t: &TextObject, canvas: Affine) -> Option<usize> {
+        if self.loses(t) {
+            return None;
+        }
+        let before = self.written();
+        let story = self.add(t, canvas)?;
+        if self.take_lost() {
+            self.take_back(before);
+            return None;
+        }
+        self.keep_options(story, before);
+        Some(story)
     }
 
     /// The story of `whole`, whose lengths are at `scale`, with the frames of `texts` it flows
@@ -1915,7 +2124,7 @@ impl TextDoc {
     /// the other stories lose attributes for it ([`Self::fits`])?
     fn place_as(&mut self, whole: &TextObject, texts: &[&TextObject], canvas: Affine, scale: f64, drop: bool) -> Option<usize> {
         let mark = self.mark();
-        if !self.room(whole, texts.len()) {
+        if !self.room(whole, texts) {
             return None;
         }
         let frames: Vec<usize> = texts.iter().map(|t| self.frame(t, canvas, scale)).collect();
@@ -1944,15 +2153,8 @@ impl TextDoc {
         }
         let total = bytes.saturating_add(added);
         let total_values = self.doc_values.saturating_add(values);
-        // The font set: each name in UTF-16 with its dictionary round it.
-        // A design vector's numbers and a version string add to it.
-        let fonts: usize =
-            self.fonts.iter().map(|f| f.name.encode_utf16().count() * 2 + 64 + f.design.len() * 12 + f.version.encode_utf16().count() * 2).sum();
-        // ASCII85 writes five characters for every four bytes.
-        let within = |bytes: usize, values: usize| {
-            bytes.saturating_add(RESERVE).saturating_add(fonts).saturating_mul(5) / 4 <= crate::import::MAX_TEXT_DOCUMENT / 4
-                && values.saturating_add(RESERVE_VALUES) <= crate::import::MAX_TEXT_VALUES
-        };
+        let fonts: usize = self.fonts.iter().map(FontRecord::bytes).sum();
+        let within = |bytes: usize, values: usize| within_document(bytes.saturating_add(fonts), values);
         // What the attributes the stories can do without take, in the stories before and in the new.
         let before = self.options;
         let mut new = (0, 0);
@@ -1985,67 +2187,85 @@ impl TextDoc {
         false
     }
 
-    /// The story and frame text object `id` of a thread is written as, planning the thread
-    /// `thread` (its frames in order, all area type the document holds, the first holding the
-    /// story) the first time one of its frames is written. `None` when the thread can't be written
-    /// as one story: `writable` says which frames are written where type can be text (every frame
-    /// of the thread must be), and `wraps_held` which frames with wrap shapes the reader wraps the
-    /// same ([`wraps_held`]; every frame with wrap shapes must be one).
+    /// The story and frame text object `id` of a thread is written as ([`Self::thread`]).
+    pub(in crate::ai_editing) fn threaded(&self, id: NodeId) -> Option<(usize, usize)> {
+        self.threaded.get(&id).copied()
+    }
+
+    /// Write the story of `thread` (its frames in order: `members`, `None` when the document lacks
+    /// one), each frame its own frame of that one story ([`Self::threaded`]). False, writing
+    /// nothing, when the thread can't be written as one story of area type: every frame must be type
+    /// the document holds, without fills, strokes or effects of its own unless an art style holds
+    /// them (`styled`, the style of each such frame); `writable` says which frames are written where
+    /// type can be text (every frame of the thread must be), and `wraps_held` which frames with wrap
+    /// shapes the reader wraps the same ([`wraps_held`]; every frame with wrap shapes must be one).
+    /// With a frame that has fills, strokes or effects of its own that show, whose drawn look the
+    /// reader replaces with the type, a paragraph split between two frames must have the same
+    /// attributes in both, and the text document must have room for the story's attributes, which
+    /// it keeps ([`Self::keep_options`]).
     pub(in crate::ai_editing) fn thread(
         &mut self,
-        doc: &Document,
         thread: &[NodeId],
-        id: NodeId,
+        members: Option<Vec<&Node>>,
+        styled: &HashMap<NodeId, String>,
         canvas: Affine,
         writable: &dyn Fn(NodeId) -> bool,
         wraps_held: &HashSet<NodeId>,
-    ) -> Option<(usize, usize)> {
-        let first = *thread.first()?;
-        if self.planned.insert(first) {
-            let members: Option<Vec<&Node>> = thread.iter().map(|i| doc.node(*i)).collect();
-            // The first frame holds the story; the others hold no text of their own.
-            // The frames of a story share one orientation (the reader reads no other).
-            let vertical = members.as_ref().and_then(|m| m.first()).is_some_and(|n| matches!(&n.kind, NodeKind::Text(t) if t.vertical));
-            // The story has one scale for its lengths, so its frames share it.
-            let scale = match members.as_ref().and_then(|m| m.first()).map(|n| &n.kind) {
-                Some(NodeKind::Text(t)) => story_scale(t),
-                _ => 1.0,
-            };
-            let area = |n: &&Node| match &n.kind {
-                NodeKind::Text(t) => {
-                    matches!(t.kind, TextKind::Area { .. })
-                        && t.vertical == vertical
-                        && writable(n.id)
-                        // The text document doesn't hold wrap shapes (see `holds`).
-                        && (t.wrap.is_empty() || wraps_held.contains(&n.id))
-                        && plain(n)
-                        && t.ruby.is_empty()
-                        && !t.stacks_warichu()
-                        && runs_held(t)
-                        && (story_scale(t) / scale - 1.0).abs() <= 1e-9
-                        && within_reader(t, scale)
-                        && closed_frame(t)
-                }
-                _ => false,
-            };
-            let ok = members.as_ref().is_some_and(|m| m.len() > 1 && m.iter().all(area));
-            if let (true, Some(members)) = (ok, members) {
-                let texts: Vec<&TextObject> =
-                    members.iter().filter_map(|n| if let NodeKind::Text(t) = &n.kind { Some(t.as_ref()) } else { None }).collect();
-                let (whole, split_differs) = joined(&texts)?;
-                if !whole.runs.iter().any(|r| r.text.chars().any(|c| !c.is_whitespace())) {
-                    return None;
-                }
-                let story = self.place(&whole, &texts, canvas, scale)?;
-                self.lost |= split_differs
-                    || kerning_past_reader(&whole.runs)
-                    || texts.iter().any(|t| loses(t, &mut self.resolved, &self.links, self.scripts, self.canvas_scale));
-                for (k, i) in thread.iter().enumerate() {
-                    self.threaded.insert(*i, (story, k));
-                }
+    ) -> bool {
+        let Some(members) = members else { return false };
+        // The first frame holds the story; the others hold no text of their own.
+        // The frames of a story share one orientation (the reader reads no other).
+        let vertical = members.first().is_some_and(|n| matches!(&n.kind, NodeKind::Text(t) if t.vertical));
+        // The story has one scale for its lengths, so its frames share it.
+        let scale = match members.first().map(|n| &n.kind) {
+            Some(NodeKind::Text(t)) => story_scale(t),
+            _ => 1.0,
+        };
+        let area = |n: &&Node| match &n.kind {
+            NodeKind::Text(t) => {
+                matches!(t.kind, TextKind::Area { .. })
+                    && t.vertical == vertical
+                    && writable(n.id)
+                    // The text document doesn't hold wrap shapes (see `holds`).
+                    && (t.wrap.is_empty() || wraps_held.contains(&n.id))
+                    && (plain(n) || styled.contains_key(&n.id))
+                    && t.ruby.is_empty()
+                    && !t.stacks_warichu()
+                    && runs_held(t)
+                    && (story_scale(t) / scale - 1.0).abs() <= 1e-9
+                    && within_reader(t, scale)
+                    && closed_frame(t)
             }
+            _ => false,
+        };
+        if members.len() < 2 || !members.iter().all(area) {
+            return false;
         }
-        self.threaded.get(&id).copied()
+        let texts: Vec<&TextObject> = members.iter().filter_map(|n| if let NodeKind::Text(t) = &n.kind { Some(t.as_ref()) } else { None }).collect();
+        let Some((whole, split_differs)) = joined(&texts) else { return false };
+        let own = !members.iter().all(|n| plain(n));
+        // The attributes lost by joining the frames' text.
+        let joining = split_differs || kerning_past_reader(&whole.runs);
+        if (own && joining) || !whole.runs.iter().any(|r| r.text.chars().any(|c| !c.is_whitespace())) {
+            return false;
+        }
+        let before = self.written();
+        let Some(story) = self.place(&whole, &texts, canvas, scale) else { return false };
+        if own {
+            // The drawn look shows the attributes that the text document has no room for, and those
+            // that the story would lose to a later one.
+            if self.take_lost() {
+                self.take_back(before);
+                return false;
+            }
+            self.keep_options(story, before);
+        }
+        let lost = joining || texts.iter().any(|t| self.loses(t));
+        self.lost |= lost;
+        for (k, i) in thread.iter().enumerate() {
+            self.threaded.insert(*i, (story, k));
+        }
+        true
     }
 
     /// Where the text document written so far ends, for [`Self::take_back`].
@@ -2059,6 +2279,11 @@ impl TextDoc {
             options_dropped: self.options_dropped,
             kept_tabs: self.kept_tabs,
         }
+    }
+
+    /// Whether a frame or a story has been added since `m`.
+    pub(in crate::ai_editing) fn added_since(&self, m: TextMark) -> bool {
+        (self.frames.len(), self.stories.len()) != (m.at.0, m.at.1)
     }
 
     /// Story `story`, the one added since `m`, keeps the attributes it can do without
@@ -2130,9 +2355,16 @@ impl TextDoc {
         s
     }
 
+    /// The fonts of the font set before the hidden characters' font: those type is set in, or the
+    /// font new type starts in when there is no type, which the character attributes stories start
+    /// from ([`Self::normal_char`]) name.
+    fn font_set(&self) -> Cow<'_, [FontRecord]> {
+        if self.fonts.is_empty() { Cow::Owned(vec![font_name(&CharStyle::default())]) } else { Cow::Borrowed(&self.fonts) }
+    }
+
     fn resources(&self) -> V {
         let mut fonts: Vec<V> = self
-            .fonts
+            .font_set()
             .iter()
             .map(|f| {
                 let mut font = vec![(0, V::Str(f.name.clone())), (2, V::Int(i64::from(f.truetype)))];
@@ -2148,16 +2380,14 @@ impl TextDoc {
             })
             .collect();
         fonts.push(dict(vec![(99, V::Name("CoolTypeFont")), (0, dict(vec![(0, V::Str(HIDDEN_GLYPH_FONT.into())), (2, V::Int(0))]))]));
-        let normal_char = dict(vec![(0, V::Str("[Normal Character Style]".into())), (6, Self::normal_char())]);
-        let normal_para = dict(vec![(0, V::Str("[Normal Paragraph Style]".into())), (5, Self::normal_para())]);
         let empty = || set(vec![], false);
         dict(vec![
             (1, set(fonts, true)),
             (2, empty()),
             (3, empty()),
             (4, set(KINSOKU_SETS.iter().map(|name| dict(vec![(0, V::Str((*name).into()))])).collect(), false)),
-            (5, set(vec![normal_char], true)),
-            (6, set(vec![normal_para], true)),
+            (5, set(self.char_sheets.resources(), true)),
+            (6, set(self.para_sheets.resources(), true)),
             (8, set(self.frames.iter().map(clone_v).collect(), false)),
             (9, empty()),
         ])
@@ -2171,7 +2401,8 @@ impl TextDoc {
             (4, V::Bool(true)),
             (6, real(1.0)),
             (7, real(1.0)),
-            (8, real(0.0)),
+            // As a run writes it: attributes are the same when they are written the same.
+            (8, V::Int(0)),
             (9, real(0.0)),
             (12, V::Int(0)),
             // Every run writes its own key 35, so this only sets where new type starts: Standard (1).
@@ -2190,7 +2421,7 @@ impl TextDoc {
 
     fn objects(&self, doc: &Document) -> V {
         let s = &doc.setup;
-        let hidden = (self.fonts.len()) as i64;
+        let hidden = self.font_set().len() as i64;
         let mapping = V::List(HIDDEN_GLYPHS.iter().map(|(c, g)| dict(vec![(0, V::Str((*c).into())), (1, V::Str((*g).into()))])).collect());
         let q = &s.quotes;
         let quotes = dict(vec![
@@ -2242,6 +2473,11 @@ pub(in crate::ai_editing) fn stub_objects(t: &TextObject) -> usize {
     1 + shape(t).map_or(0, |p| p.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count())
 }
 
+/// The anchors of the path [`stub`] writes for `t`.
+pub(in crate::ai_editing) fn stub_anchors(t: &TextObject) -> usize {
+    shape(t).map_or(0, |p| super::copies::anchor_count(&p.subpaths))
+}
+
 /// The text object stub of story `story`, frame `frame`: `/AI11Text :`, `/FreeUndo`, `/FrameIndex`,
 /// `/StoryIndex`, for area type and type on a path the frame's path (`/Art :`, `X=`, the path in
 /// art space through `to_art`, `X+`, `; /ConfiningPath ,`), with `antialiasing`
@@ -2282,6 +2518,25 @@ mod tests {
         doc.set_link(&dots, Some("Style".into()));
         assert!(unlooked(&doc).is_empty());
         assert!(doc.patterns_held(&[&t]));
+    }
+
+    /// The path segments of area type's frame count towards the text limit with its text, and so do the
+    /// elements of its text object's path; point type counts its text alone.
+    #[test]
+    fn the_frame_of_area_type_counts_towards_the_text_limit() {
+        let point = TextObject::point(craft_geom::Point::ZERO, "Hi", CharStyle::default());
+        let mut area = point.clone();
+        let frame = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 40.0, 20.0));
+        (area.kind, area.xf) = (TextKind::Area { frame }, Affine::IDENTITY);
+        // "Hi" and its last `\r`; the frame's four segments, and its text object's path: a move, four
+        // segments and a close.
+        for (what, t, size) in [("point type", &point, 3), ("area type", &area, 3 + 4 + 6)] {
+            for (left, held) in [(size - 1, false), (size, true)] {
+                let mut doc = TextDoc { text_bytes: crate::import::MAX_TEXT - left, ..TextDoc::default() };
+                assert_eq!(doc.add(t, Affine::IDENTITY).is_some(), held, "{what}, room for {left}");
+                assert_eq!(doc.stories.len(), usize::from(held), "{what}, room for {left}");
+            }
+        }
     }
 
     /// A style's font resolved through [`ResolvedFonts`], the first time and again, is the font
@@ -2357,9 +2612,16 @@ mod tests {
         (doc, ids)
     }
 
+    /// Whether the thread `ids` of `doc`, whose frames have no appearance of their own, is written.
+    fn add_thread(w: &mut TextDoc, doc: &Document, ids: &[NodeId]) -> bool {
+        let members = ids.iter().map(|id| doc.node(*id)).collect();
+        w.thread(ids, members, &HashMap::new(), Affine::IDENTITY, &|_| true, &HashSet::new())
+    }
+
     /// Writes the thread `ids` of `doc`, and whether it is reported to lose attributes of its type.
     fn write_thread(w: &mut TextDoc, doc: &Document, ids: &[NodeId]) -> bool {
-        assert_eq!(w.thread(doc, ids, ids[0], Affine::IDENTITY, &|_| true, &HashSet::new()), Some((0, 0)), "written as a story");
+        assert!(add_thread(w, doc, ids), "written as a story");
+        assert_eq!(w.threaded(ids[0]), Some((0, 0)), "the first story, its first frame");
         w.take_lost()
     }
 
@@ -2487,7 +2749,7 @@ mod tests {
                     return w.add(&frames[0], Affine::IDENTITY).is_some();
                 }
                 let (doc, ids) = threaded(frames.to_vec());
-                w.thread(&doc, &ids, ids[0], Affine::IDENTITY, &|_| true, &HashSet::new()).is_some()
+                add_thread(w, &doc, &ids)
             };
             let alone = |frames: &[TextObject; 2]| {
                 let mut w = TextDoc::default();
@@ -2641,6 +2903,17 @@ mod tests {
         assert_eq!((w.add(&first, Affine::IDENTITY), w.add(&plain, Affine::IDENTITY)), (Some(0), Some(1)));
         assert_eq!((w.options_dropped(), w.tab_stops), (true, 0));
         assert!(!story_text(&w, 0).contains(" /30 "), "{}", story_text(&w, 0));
+
+        // The type of an opacity mask is added with its options, which it keeps, or not at all.
+        let mut w = write(least, 0, &[]).0;
+        assert_eq!((w.add_whole(&first, Affine::IDENTITY), w.add(&first, Affine::IDENTITY)), (Some(0), Some(1)));
+        assert_eq!((w.add(&plain, Affine::IDENTITY), w.options_dropped(), w.tab_stops), (Some(2), true, 1));
+        assert_eq!(story_text(&w, 0), whole);
+        let mut w = write(values(&[&first]) - 1, 0, &[]).0;
+        let empty = (w.doc_bytes, w.doc_values, w.tab_stops);
+        assert_eq!((w.add_whole(&first, Affine::IDENTITY), w.take_lost(), w.stories.len()), (None, false, 0));
+        assert_eq!((w.doc_bytes, w.doc_values, w.tab_stops), empty);
+        assert_eq!((w.add(&first, Affine::IDENTITY), w.take_lost()), (Some(0), true), "it fits without them");
     }
 
     /// Type is taken back past a thread that can't be written as a story, so the story before it has
@@ -2666,7 +2939,8 @@ mod tests {
         let (mark, own, counted) = (w.written(), story_text(&w, 0), (w.doc_bytes, w.doc_values, w.tab_stops));
         assert_eq!((w.add(&plain, Affine::IDENTITY), w.options_dropped(), w.tab_stops), (Some(1), true, 0));
         let (doc, blank) = frames([" ", "\n"]);
-        assert_eq!(w.thread(&doc, &blank, blank[0], Affine::IDENTITY, &|_| true, &HashSet::new()), None);
+        assert!(!add_thread(&mut w, &doc, &blank));
+        assert_eq!(w.threaded(blank[0]), None);
         w.take_back(mark);
         assert_eq!((w.options_dropped(), w.stories.len(), story_text(&w, 0)), (false, 1, own));
         assert_eq!((w.doc_bytes, w.doc_values, w.tab_stops), counted);

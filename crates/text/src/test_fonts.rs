@@ -2279,6 +2279,15 @@ pub fn ideograph_optical_font() -> Option<Vec<u8>> {
     remapped_source_sans(IDEOGRAPH_OPTICAL_FAMILY, "IdeographProfileSans-Regular", &[('日', 'A'), ('本', 'V'), ('カ', 'T'), ('な', 'o'), ('Ｗ', 'W')])
 }
 
+/// The family of [`two_script_font`], a Japanese name.
+pub const TWO_SCRIPT_FAMILY: &str = "見本ゴシック";
+
+/// A face made for Japanese, as its name tells, that maps the Latin A to the bundled Source Sans 3
+/// `A` outline, and the ideograph 日 and the kana カ to its `V` and `T` outlines.
+pub fn two_script_font() -> Option<Vec<u8>> {
+    remapped_source_sans(TWO_SCRIPT_FAMILY, "MihonGothic-Regular", &[('A', 'A'), ('カ', 'T'), ('日', 'V')])
+}
+
 /// A face named `family` that maps only the characters of `mapping` to the bundled Source Sans 3
 /// outlines of their letters, with no `GPOS` or `kern` table.
 fn remapped_source_sans(family: &str, postscript: &str, mapping: &[(char, char)]) -> Option<Vec<u8>> {
@@ -2860,27 +2869,19 @@ pub fn family_style_version(family: &str, face: FamilyStyle<'_>, version: &str) 
 /// name `postscript`, whose family also has the Japanese name `local` (a Windows Japanese family
 /// record, name ID 1), as fonts made for Japanese have. `None` when it can't be built.
 pub fn localized_font(family: &str, local: &str, style: &str, postscript: &str) -> Option<Vec<u8>> {
-    const SOURCE: &[u8] = include_bytes!("../../../assets/fonts/SourceSans3-Regular.ttf");
     const ENGLISH: u16 = 0x0409;
     const JAPANESE: u16 = 0x0411;
-    let font = skrifa::FontRef::new(SOURCE).ok()?;
     let full = format!("{family} {style}");
-    let records = [(ENGLISH, 1, family), (ENGLISH, 2, style), (ENGLISH, 4, &full), (ENGLISH, 6, postscript), (JAPANESE, 1, local)];
-    let n = u16::try_from(records.len()).ok()?;
-    let (mut name, mut strings) = (Vec::new(), Vec::new());
-    for v in [0, n, 6 + 12 * n] {
-        name.extend_from_slice(&v.to_be_bytes());
-    }
-    for (language, id, s) in records {
-        let bytes: Vec<u8> = s.encode_utf16().flat_map(u16::to_be_bytes).collect();
-        for v in [3, 1, language, id, u16::try_from(bytes.len()).ok()?, u16::try_from(strings.len()).ok()?] {
-            name.extend_from_slice(&v.to_be_bytes());
-        }
-        strings.extend(bytes);
-    }
-    name.extend(strings);
+    multilingual_font(&[(ENGLISH, 1, family), (ENGLISH, 2, style), (ENGLISH, 4, &full), (ENGLISH, 6, postscript), (JAPANESE, 1, local)])
+}
+
+/// The bundled Source Sans 3 Regular with a `name` table of Windows records (language id, name id,
+/// string), for a font named in several languages. `None` when it can't be built.
+pub fn multilingual_font(records: &[(u16, u16, &str)]) -> Option<Vec<u8>> {
+    const SOURCE: &[u8] = include_bytes!("../../../assets/fonts/SourceSans3-Regular.ttf");
+    let font = skrifa::FontRef::new(SOURCE).ok()?;
     let mut builder = FontBuilder::new();
-    builder.add_raw(Tag::new(b"name"), name);
+    builder.add_raw(Tag::new(b"name"), crate::file_font::localized_name_table(records)?);
     for r in font.table_directory.table_records() {
         let tag = Tag::new(&r.tag().to_be_bytes());
         if !builder.contains(tag) {

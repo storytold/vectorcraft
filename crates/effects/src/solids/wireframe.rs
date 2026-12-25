@@ -4,17 +4,17 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
-use craft_geom::kurbo::ParamCurveArclen;
-use craft_geom::{Anchor, CubicBez, FillRule, PathData, Point, SubPath};
+use craft_geom::{Anchor, CubicBez, FillRule, PathData, PathSeg, Point, SubPath};
 use serde_json::Value;
 use vectorcraft_doc::color::{Color, Paint};
+use vectorcraft_doc::segment_length::segment_length;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, LineJoin, Node, NodeId, RasterColorModel, StrokeLayer};
 use vectorcraft_three_d::{Facet, plane_lines};
 
 use super::{
-    CLASSIC_EXTRUDE, CLASSIC_ROTATE, EXTRUDE, INFLATE, MAX_SEAM, Part, Profile, ROTATE, built_solids, facets, geometry, has_solid, is_container,
-    is_plane, is_three_d, label_of, members, object_face_limit, object_profile, region, reshape_members, resolve, resolve_for, solid,
-    solid_paint_sources, solid_parts, union_bounds, view_options,
+    CLASSIC_EXTRUDE, CLASSIC_ROTATE, EXTRUDE, INFLATE, MAX_SEAM, Part, Profile, ROTATE, built_solids, facets, has_solid, is_container, is_plane,
+    is_three_d, label_of, object_face_limit, object_profile, own_shape, region, resolve, resolve_for, solid, solid_members, solid_paint_sources,
+    solid_parts, solid_shapes, union_bounds, view_options,
 };
 use crate::{GeomContext, is_geometry};
 
@@ -223,7 +223,7 @@ pub fn three_d_wireframe_with(doc: Option<&Document>, n: &Node, strokes: WireStr
         // The builders' own error says why, when there is one. Revolve's art is cut for Revolve,
         // as the canvas cuts it.
         if crate::has_revolve(n) {
-            crate::revolve::revolve_face_paths(doc, &*resolve_for(doc, n, label, false)?)?;
+            crate::revolve::revolve_face_paths(doc, &*resolve_for(doc, n, label, None)?)?;
         } else {
             solid_face_paths(doc, &*resolve(doc, n, label)?, WireStrokes::Outlined)?;
         }
@@ -231,7 +231,7 @@ pub fn three_d_wireframe_with(doc: Option<&Document>, n: &Node, strokes: WireStr
     }
     // Revolve's art is cut for Revolve whatever other 3D effect the object carries, as the canvas
     // cuts it ([`crate::revolve_art_in`]).
-    let n = &*if revolve { resolve_for(doc, n, label, false)? } else { resolve(doc, n, label)? };
+    let n = &*if revolve { resolve_for(doc, n, label, None)? } else { resolve(doc, n, label)? };
     let ((faces, shadow), outlined) =
         if revolve { (crate::revolve::revolve_face_paths(doc, n)?, vec![]) } else { solid_face_paths(doc, n, strokes)? };
     let faces: Vec<PathData> = after_geometry(doc, n, faces, shadow, outlined, revolve).into_iter().map(|f| f.path).collect();
@@ -359,31 +359,31 @@ fn solid_face_paths(doc: Option<&Document>, n: &Node, strokes: WireStrokes) -> R
     };
     if is_container(n) {
         let (index, fx) = solid(&n.appearance.effects).ok_or("a 3D effect on a group's fill or stroke draws nothing")?;
-        let mut shapes = members(n, label_of(&fx.id))?;
-        reshape_members(n, n.appearance.effects.get(..index).unwrap_or_default(), &mut shapes);
+        let before = n.appearance.effects.get(..index).unwrap_or_default();
+        let shapes = solid_members(n, label_of(&fx.id), before, (&fx.id, &fx.params))?;
         return with_shadow(index, fx, &shapes);
     }
     let label = n.appearance.effects.iter().find(|e| e.visible && is_three_d(&e.id)).map_or("This effect", |e| label_of(&e.id));
     let (path, rule) = object_profile(n, label)?;
-    let ctx = GeomContext::of(n);
-    let (sources, mut paints) = solid_paint_sources(n);
+    let (sources, paints) = solid_paint_sources(n);
     if let Some((index, fx)) = solid(&n.appearance.effects) {
-        let path = geometry(&path, n.appearance.effects.get(..index).unwrap_or_default(), &ctx);
-        return with_shadow(index, fx, &[Profile { path, rule, items: paints, opacity: 1.0, scopes: vec![] }]);
+        let before = n.appearance.effects.get(..index).unwrap_or_default();
+        return with_shadow(index, fx, &solid_shapes(n, (path, rule), paints, before, (&fx.id, &fx.params)));
     }
-    let (path, ctx, ran) = super::own_geometry(&path, &n.appearance.effects, ctx);
-    // The items' raster effects follow the object's Transform effects, as on the canvas.
-    crate::raster::follow_paints(&mut paints, &ran, n.id.0);
     let mut out = vec![];
+    let Some(own_art) = own_shape(n, path, rule, paints) else { return Ok(((out, vec![]), vec![])) };
+    let mut paints = own_art.shape.items.clone();
+    // The items' raster effects follow the object's Transform effects, as on the canvas.
+    crate::raster::follow_paints(&mut paints, &own_art.ran, n.id.0);
     for (source, item) in sources.into_iter().zip(&paints) {
         if let Some((index, fx)) = solid(item.effects()) {
             // Its effects as the object's Transform effects have not changed them yet.
             let own = source.unwrap_or(item);
-            let p = geometry(&path, own.effects().get(..index).unwrap_or_default(), &ctx.item(own));
-            let shapes = [Profile { path: p, rule, items: vec![item.clone()], opacity: 1.0, scopes: vec![] }];
+            let Some(shape) = own_art.item(item, own, own.effects().get(..index).unwrap_or_default()) else { continue };
+            let shapes = [shape];
             let later = item.effects().get(index + 1..).unwrap_or_default();
             let outlined = drawn_faces(fx, &shapes, strokes, later)?;
-            out.extend(reshaped_beside(facet_paths(fx, &shapes, strokes)?, vec![], outlined, later, &GeomContext { doc, ..ctx }));
+            out.extend(reshaped_beside(facet_paths(fx, &shapes, strokes)?, vec![], outlined, later, &GeomContext { doc, ..own_art.ctx }));
         }
     }
     Ok(((out, vec![]), vec![]))
@@ -404,9 +404,12 @@ pub(crate) fn facet_paths(fx: &Effect, shapes: &[Profile], strokes: WireStrokes)
     let label = label_of(&fx.id);
     let b = union_bounds(shapes).ok_or_else(|| format!("{label} requires a shape with at least two anchors"))?;
     let mut p = crate::merged_params(&fx.id, &fx.params);
-    // The edges are those of the faces the default material builds, whatever the effect's material.
-    if let Some(material) = p.get_mut(super::MATERIAL) {
-        *material = Value::Object(serde_json::Map::new());
+    // The edges are those of the faces the default material builds in the default environment,
+    // whatever the effect's own.
+    if let Some(p) = p.as_object_mut() {
+        for key in super::environment::KEYS.into_iter().chain([super::MATERIAL]) {
+            p.remove(key);
+        }
     }
     let classic = fx.id == CLASSIC_EXTRUDE || fx.id == CLASSIC_ROTATE;
     let face = |f: &Facet| WireFace { path: f.path(), stroke: if classic { super::classic::stroke_width(f, &p) } else { super::seam_width(f) } };
@@ -487,7 +490,7 @@ fn keeps_edges(path: &PathData) -> bool {
         let drawn = p.subpaths.iter().filter(|sp| sp.anchors.len() >= 2);
         drawn
             .flat_map(|sp| (0..sp.segment_count()).map(|i| sp.segment(i)))
-            .map(|c| c.arclen(((c.p0.distance(c.p1) + c.p1.distance(c.p2) + c.p2.distance(c.p3)) * 1e-7).max(1e-12)))
+            .map(|c| segment_length(&PathSeg::Cubic(c), ((c.p0.distance(c.p1) + c.p1.distance(c.p2) + c.p2.distance(c.p3)) * 1e-7).max(1e-12)))
             .sum()
     };
     match craft_pathops::try_unite_all_with(&[(path, FillRule::EvenOdd)], 1e-6) {

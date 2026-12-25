@@ -485,6 +485,7 @@ fn sheet(d: &mut vectorcraft_doc::Document, r: craft_geom::Rect) -> vectorcraft_
 /// An image over `r`.
 fn photo(d: &mut vectorcraft_doc::Document, r: craft_geom::Rect) -> vectorcraft_doc::Node {
     let xf = craft_geom::Affine::translate((r.x0, r.y0));
+    d.images.insert("k".into(), vectorcraft_doc::ImageBlob::new("image/png", vec![1]));
     let im = vectorcraft_doc::ImageObject { key: "k".into(), width: 100, height: 100, xf, link: None, placement: Default::default(), pixels: None };
     vectorcraft_doc::Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)))
 }
@@ -507,24 +508,48 @@ fn a_join_takes_an_end_under_a_faded_locked_image() {
     assert!(!joins(1.0, Some(50)), "a dimmed image");
 }
 
-/// The art of a template layer covers an end while the view shows template layers. With them hidden, the
-/// end of a path under it is joined.
+/// An image whose pixels are missing covers no end, nor does a filled shape with an opacity mask, which
+/// shows the end where the mask is dark.
+#[test]
+fn a_join_takes_an_end_under_a_missing_image_or_masked_art() {
+    let missing = joins_an_end_under(|d, layer, r| {
+        let image = photo(d, r);
+        d.images.clear();
+        d.insert(Some(layer), 0, image).unwrap();
+    });
+    assert!(missing, "an image without pixels");
+    let masked = |disabled| {
+        joins_an_end_under(|d, layer, r| {
+            let (mut art, dark) = (sheet(d, r), sheet(d, r));
+            art.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask { disabled, ..vectorcraft_doc::OpacityMask::new(dark, true) }));
+            d.insert(Some(layer), 0, art).unwrap();
+        })
+    };
+    assert!(masked(false), "an opacity mask");
+    assert!(!masked(true), "a disabled opacity mask");
+}
+
+/// The art of a template layer covers an end while the view shows template layers, also with the layer's
+/// Preview off, which draws another layer in outline. With them hidden, the end of a path under it is
+/// joined.
 #[test]
 fn a_join_leaves_an_end_under_a_shown_template_layer() {
-    let joins = |on, hide_templates| {
+    let joins = |on, shown, hide_templates| {
         joins_an_end_in_view(hide_templates, |d, layer, r| {
             let art = photo(d, r);
             d.insert(Some(layer), 0, art).unwrap();
             let n = d.node_mut(layer).unwrap();
             n.locked = true;
-            if let NodeKind::Layer { template, .. } = &mut n.kind {
-                *template = on;
+            if let NodeKind::Layer { template, preview, .. } = &mut n.kind {
+                (*template, *preview) = (on, shown);
             }
         })
     };
-    assert!(!joins(true, false), "a template layer");
-    assert!(joins(true, true), "a hidden template layer");
-    assert!(!joins(false, true), "a locked layer that is not a template");
+    assert!(!joins(true, true, false), "a template layer");
+    assert!(!joins(true, false, false), "a template layer with Preview off");
+    assert!(joins(true, true, true), "a hidden template layer");
+    assert!(!joins(false, true, true), "a locked layer that is not a template");
+    assert!(joins(false, false, false), "a layer in outline");
 }
 
 /// In a knockout group, a half-transparent shape erases what is below it in that group, so it covers an
@@ -1888,6 +1913,78 @@ fn info_readout_follows_space_and_alt() {
     let alt = Mods { alt: true, ..Mods::default() };
     t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 400.0, 450.0).with_mods(alt));
     assert_eq!(t.readout(&cx), drag_readout(0.0, 70.0));
+}
+
+/// With Snap to Pixel on, Smart Guides label the anchor that a press takes, not what the whole pixel
+/// beside it lines up with, from the hover through the press: an end of the path being drawn, and
+/// while none is drawn also a middle anchor, which the click deletes.
+#[test]
+fn an_anchor_a_press_takes_is_labeled_with_snap_to_pixel() {
+    let anchors = [Point::new(250.0, 300.0), Point::new(350.0, 350.0), Point::new(400.0, 250.0)];
+    let (d, id, s) = drawing(craft_geom::SubPath::polyline(&anchors, false));
+    let p = paint();
+    let c = ToolContext { snap_to_pixel: true, ..cx(&d, &s, &p) };
+    for (drawing, at) in [(true, anchors[0]), (true, anchors[2]), (false, anchors[1])] {
+        let path = drawing.then_some(id);
+        let mut t = PenTool { drawing, path, subpath: path.map(|_| 0), ..PenTool::default() };
+        for kind in [PointerKind::Move, PointerKind::Down] {
+            t.pointer(&c, &PointerEvent::new(kind, at.x + 3.2, at.y + 0.1));
+            let guides = t.snap.guides();
+            assert!(matches!(guides, [Overlay::Label { p, text, .. }] if *p == at && text == "anchor"), "{kind:?} at {at:?}: {guides:?}");
+            assert_eq!(labels(&t, &c), [(at, "anchor".into())], "{kind:?} at {at:?}");
+        }
+    }
+}
+
+/// The labels the canvas draws for `t`.
+fn labels(t: &PenTool, cx: &ToolContext) -> Vec<(Point, String)> {
+    let label = |o| if let Overlay::Label { p, text, .. } = o { Some((p, text)) } else { None };
+    t.overlays(cx).into_iter().filter_map(label).collect()
+}
+
+/// With Alt over an anchor of the path being drawn, the label is at the anchor that the press
+/// converts, also beside the path's last one, and at the first anchor, where the press closes the
+/// path. Without Alt it is at the last anchor, whose handle the press pulls out.
+#[test]
+fn an_anchor_alt_converts_is_labeled_before_the_last_one() {
+    let anchors = [Point::new(250.0, 300.0), Point::new(398.0, 300.0), Point::new(400.0, 300.0)];
+    let (d, id, s) = drawing(craft_geom::SubPath::polyline(&anchors, false));
+    let p = paint();
+    let c = ToolContext { snap_to_pixel: true, ..cx(&d, &s, &p) };
+    for (alt, over, at) in [(true, anchors[1], anchors[1]), (false, anchors[1], anchors[2]), (true, anchors[0], anchors[0])] {
+        let mut t = PenTool { drawing: true, path: Some(id), subpath: Some(0), ..PenTool::default() };
+        let mods = Mods { alt, ..Mods::default() };
+        t.pointer(&c, &PointerEvent::new(PointerKind::Move, over.x, over.y).with_mods(mods));
+        assert_eq!(labels(&t, &c), [(at, "anchor".into())], "alt={alt} over {over:?}");
+        t.pointer(&c, &PointerEvent::new(PointerKind::Down, over.x, over.y).with_mods(mods));
+        assert_eq!(t.convert.is_some(), alt && over == anchors[1], "alt={alt} over {over:?}");
+    }
+}
+
+/// Halfway between the ends of a short path, the label names the end that the press takes: the first
+/// one, which closes the path being drawn, and the last one, from which a selected path goes on. With
+/// Alt the press converts the first anchor of a selected path instead, and from the press on the
+/// Anchor Point tool's own guides show in place of the label, as with Snap to Pixel off.
+#[test]
+fn an_end_as_near_as_the_other_is_labeled_where_the_press_takes_it() {
+    let ends = [Point::new(300.0, 300.0), Point::new(308.0, 300.0)];
+    let (d, id, s) = drawing(craft_geom::SubPath::polyline(&ends, false));
+    let p = paint();
+    let c = ToolContext { snap_to_pixel: true, ..cx(&d, &s, &p) };
+    for (drawing, alt, at) in [(true, false, ends[0]), (false, false, ends[1]), (false, true, ends[0])] {
+        let path = drawing.then_some(id);
+        let mut t = PenTool { drawing, path, subpath: path.map(|_| 0), ..PenTool::default() };
+        for kind in [PointerKind::Move, PointerKind::Down] {
+            let actions = t.pointer(&c, &PointerEvent::new(kind, 304.0, 300.0).with_mods(Mods { alt, ..Mods::default() }));
+            let guides = t.snap.guides();
+            assert!(matches!(guides, [Overlay::Label { p, text, .. }] if *p == at && text == "anchor"), "{kind:?} at {at:?}: {guides:?}");
+            let drawn = if alt && kind == PointerKind::Down { vec![] } else { vec![(at, "anchor".to_owned())] };
+            assert_eq!(labels(&t, &c), drawn, "{kind:?} at {at:?}");
+            // Going on from the first end would reverse the path, and closing it begins an edit.
+            assert_eq!(actions.is_empty(), kind == PointerKind::Move || !drawing, "{kind:?} at {at:?}: {actions:?}");
+        }
+        assert_eq!(t.convert.is_some(), alt, "with Alt the press converts the anchor");
+    }
 }
 
 /// A dropped press and switching tools clear the readout.

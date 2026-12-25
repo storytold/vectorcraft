@@ -66,6 +66,19 @@ fn open(app: &mut VectorcraftApp) {
     assert_eq!(kind(app).as_deref(), Some(export_for_screens::KIND));
 }
 
+/// In a pane too narrow for both tabs, the More tabs menu opens the tab that does not fit.
+#[test]
+fn the_more_tabs_menu_opens_the_assets_tab() {
+    let fields = Rc::new(RefCell::new(Map::new()));
+    let drawn = Rc::clone(&fields);
+    let app = VectorcraftApp::new(Session::new(), Services::default());
+    let mut panel = crate::tests::panel_harness::Panel::showing(app, move |_, ui| {
+        export_for_screens::item_tabs(ui, &mut drawn.borrow_mut(), false);
+    });
+    panel.pick_hidden_tab("Assets");
+    assert_eq!(fields.borrow().get("tab"), Some(&json!("assets")));
+}
+
 #[test]
 fn filename_pattern_numbers_the_artboards_and_reopens_with_the_exported_value() {
     let (mut app, log) = app(2, true);
@@ -733,6 +746,35 @@ fn edits_after_ok_do_not_reach_the_files() {
     background::wait_all(&mut app);
     assert_eq!(*files.lock().unwrap(), want, "the document as it was at OK");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two exports written in the background one after the other each journal their step, except an asset
+/// export behind an Export for Screens: it would play with the settings that one leaves in the document.
+#[test]
+fn a_background_export_behind_another_keeps_its_step() {
+    let (screens, assets) = ("document.exportForScreens", "assets.export");
+    for (first, second, kept) in [(screens, screens, true), (assets, screens, true), (assets, assets, true), (screens, assets, false)] {
+        let gate = Gate::default();
+        let (mut app, _, files) = app_with_worker(1, &gate);
+        app.run("select.all", json!({})).unwrap();
+        app.run("assets.add", json!({"multiple": false})).unwrap();
+        background_export(&mut app, true);
+        let dir = temp_folder("two-steps");
+        let folders = ["first", "second"].map(|name| dir.join(name).to_string_lossy().replace('\\', "/"));
+        let start = app.session.journal.len();
+        for (id, folder) in [first, second].into_iter().zip(&folders) {
+            let p = json!({"folder": folder, "formats": [{"format": "svg"}]});
+            assert_eq!(crate::io::export_files(&mut app, id, p).unwrap()["background"], true);
+        }
+        assert_eq!(app.session.journal.len(), start, "no file is finished yet");
+        gate.open();
+        background::wait_all(&mut app);
+        assert_eq!(written(&files).len(), 2, "{first}, {second}");
+        let steps: Vec<_> = app.session.journal.since(start).iter().map(|(id, p)| (id.as_str(), p["folder"].as_str().unwrap())).collect();
+        let want = [(first, folders[0].as_str()), (second, folders[1].as_str())];
+        assert_eq!(steps, want[..if kept { 2 } else { 1 }], "{first}, {second}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// An export into the folder its export preset keeps, with no folder of its own, is written in the
