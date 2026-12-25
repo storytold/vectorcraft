@@ -22,6 +22,8 @@
 //! - Names: an `/ArtDictionary` after an object, its `AI10_ArtUID` the name's XML id. A layer's
 //!   dictionary comes right after its `Ln`: its `AI10_ArtUID` names the layer to the variable
 //!   library's bindings.
+//! - Opacity masks: the `AI9_Mask` of an object's dictionary. The mask of a group that VectorCraft
+//!   marks as all of a layer's art is the layer's (`Reader::layer_mask`).
 //! - Artboards: the `ArtboardArray` of the `/Document` dictionary, with each one's display
 //!   options (in a version 14 file its `CropAreaArray`, which holds no names), else
 //!   `%AI3_Cropmarks`, else the art size (`%AI5_ArtSize`; VectorCraft's own default, US Letter, in a `.ai` of versions 3 and 4, which don't give it) around the template box's center (`%AI3_TemplateBox`,
@@ -209,8 +211,8 @@ pub(crate) use types::MAX_NODES;
 pub(crate) use types::MAX_PATTERNS;
 pub(crate) use types::default_black;
 use types::{
-    BlendArt, BrushArtColors, FLIP, Frame, GState, Kind, MAX_PLACED_DOCUMENT, ObjectState, PatternHead, PendingEnvelope, Place, PlacedTail, Raster,
-    SymbolHead, UnreadMarks,
+    BlendArt, BrushArtColors, FLIP, Frame, GState, Kind, LayerMark, MAX_PLACED_DOCUMENT, ObjectState, PatternHead, PendingEnvelope, Place, PlacedTail,
+    Raster, SymbolHead, UnreadMarks,
 };
 #[cfg(test)]
 pub use types::{GRAPH_PLAIN, GRAPH_UNENDED, NON_NATIVE_ART, NON_NATIVE_ART_UNREAD, VERSIONED_UNENDED};
@@ -1166,6 +1168,8 @@ struct Reader<'a> {
     /// The frames of type in linked areas used as a mask, each with its thread's first frame: they
     /// are one clipping path ([`Self::group_linked_type`]).
     linked_clips: HashMap<NodeId, NodeId>,
+    /// The groups that stand for a masked layer's art or for a sublayer in it ([`Self::layer_mask`]).
+    layer_marks: HashMap<NodeId, LayerMark>,
     /// The groups (`u` … `U`) whose only object is a text object, or another such group.
     type_groups: HashSet<NodeId>,
     /// The groups whose type took their place, each with that type's slot id
@@ -1531,6 +1535,7 @@ impl<'a> Reader<'a> {
             slot_frames: HashMap::new(),
             type_clips: HashMap::new(),
             linked_clips: HashMap::new(),
+            layer_marks: HashMap::new(),
             type_groups: HashSet::new(),
             ungrouped: HashMap::new(),
             ungrouped_hidden: HashMap::new(),

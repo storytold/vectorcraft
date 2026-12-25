@@ -89,6 +89,77 @@ fn rect_path(x0: f64, y0: f64, x1: f64, y1: f64) -> String {
 
 const RED: &str = "0 1 1 0 1 0 0 Xa\n";
 
+/// A group of `art` whose dictionary has `entries`.
+fn group_with(entries: &str, art: &str) -> String {
+    format!("0 A\nu\n{art}U\n%_/ArtDictionary :\n{entries}%_;\n%_\n9 () XW\n")
+}
+
+/// The entry that marks a group as all of a layer's art, whose opacity mask is the layer's.
+const LAYER_ART: &str = "%_1 /Bool (VectorCraftLayerMask) ,\n";
+
+/// An opacity mask of a gray square that clips, as an entry of a dictionary.
+const GRAY_MASK: &str = "%_/Mask :\n%_X=\n%_0.5 g\n%_10 10 m\n%_10 40 L\n%_40 40 L\n%_40 10 L\n%_10 10 L\n%_f\n%_X+\n%_(Art) ,\n%_1 /Bool (Clipping) ,\n%_; (AI9_Mask) ,\n";
+
+/// A group marked as all of a layer's art gives the layer its opacity mask and its objects. It stays a
+/// group with its mask when another app put an object beside it, or locked it, and the mark says
+/// nothing on an object that isn't a group.
+#[test]
+fn a_group_marked_as_a_layers_art_gives_the_layer_its_mask() {
+    let red = format!("{RED}{}f\n", rect_path(10.0, 10.0, 40.0, 40.0));
+    let marked = group_with(&format!("{LAYER_ART}{GRAY_MASK}"), &red);
+    let masks = |body: &str| {
+        let doc = read_ok(&layer(body)).doc;
+        let objects = doc.layers[0].children().unwrap();
+        let kinds: Vec<(bool, bool)> = objects.iter().map(|n| (matches!(n.kind, NodeKind::Group { .. }), n.extras().mask.is_some())).collect();
+        (doc.layers[0].extras().mask.is_some(), kinds)
+    };
+    assert_eq!(masks(&marked), (true, vec![(false, false)]), "alone in the layer");
+    assert_eq!(masks(&format!("{marked}{red}")), (false, vec![(true, true), (false, false)]), "beside another object");
+    assert_eq!(masks(&marked.replace("0 A\n", "1 A\n")), (false, vec![(true, true)]), "locked");
+    let path = format!("{red}%_/ArtDictionary :\n{LAYER_ART}{GRAY_MASK}%_;\n%_\n");
+    assert_eq!(masks(&path), (false, vec![(false, true)]), "on a path");
+}
+
+/// The settings of a sublayer in a masked layer's art are taken as far as they can be read: a color
+/// that isn't a preset is the first one, and images are dimmed to 100 % at most. A group whose
+/// settings can't be read stays a group. The sublayer keeps its settings also when the layer's art is
+/// no longer all in its group.
+#[test]
+fn sublayer_settings_that_cannot_be_read_leave_a_group() {
+    let red = format!("{RED}{}f\n", rect_path(10.0, 10.0, 40.0, 40.0));
+    let with = |settings: &str| group_with(&format!("%_({settings}) /String (VectorCraftSublayer) ,\n"), &red);
+    let kind = |body: &str| read_ok(&layer(body)).doc.layers[0].children().unwrap()[0].kind.clone();
+    let in_layer_art = |settings: &str| kind(&group_with(LAYER_ART, &with(settings)));
+    let good = r#"[{"Preset":200},true,false,false,250]"#;
+    let read = in_layer_art(good);
+    assert!(
+        matches!(
+            read,
+            NodeKind::Layer { color: LayerColor::Preset(0), template: true, printable: false, preview: false, clip: false, dim_images: Some(100), .. }
+        ),
+        "{read:?}"
+    );
+    let nested = "[".repeat(5000);
+    for bad in ["", "layer", r#"[{"Preset":1}]"#, r#"[{"Preset":999},true,false,false,null]"#, nested.as_str()] {
+        let read = in_layer_art(bad);
+        assert!(matches!(read, NodeKind::Group { .. }), "{read:?}");
+    }
+    let read = kind(&format!("{}{red}", group_with(LAYER_ART, &with(good))));
+    let NodeKind::Group { children, .. } = &read else { panic!("{read:?}") };
+    assert!(matches!(children[0].kind, NodeKind::Layer { template: true, printable: false, .. }), "{read:?}");
+}
+
+/// The groups in a masked layer's art are under the depth limit that all containers are under.
+#[test]
+fn a_masked_layers_art_nested_past_the_depth_limit_is_refused() {
+    let nested = |n: usize| layer(&group_with(LAYER_ART, &format!("{}{}", "u\n".repeat(n), "U\n".repeat(n))));
+    let mut groups = 0;
+    read_ok(&nested(20)).doc.walk(|n| groups += usize::from(matches!(n.kind, NodeKind::Group { .. })));
+    assert_eq!(groups, 20, "the groups without the one that stands for the layer's art");
+    let refused = vectorcraft_testkit::with_stack(8 << 20, || read(stream(&nested(300)).as_bytes()).err());
+    assert!(refused.as_ref().is_some_and(|e| e.contains("nested too deeply")), "{refused:?}");
+}
+
 #[test]
 fn layers_and_sublayers() {
     let body = format!(

@@ -3668,22 +3668,259 @@ fn objects_after_a_clipping_group_keep_their_transparency() {
     }
 }
 
-#[test]
-fn opacity_masks_on_layers_are_reported_left_out() {
+/// A 200 × 100 document whose one layer holds two squares, clipped by a third named `Edge` when
+/// `clip`, and has an opacity mask whose art, a gray square, has an opacity mask of its own.
+fn masked_layer(clip: bool) -> Document {
     let mut doc = Document::new(200.0, 100.0);
-    let layer = doc.layers[0].id;
-    let n = square(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0), Color::BLACK);
-    doc.insert(Some(layer), usize::MAX, n).unwrap();
-    let art = square(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0), Color::gray(0.5));
-    Arc::make_mut(&mut doc.layers[0]).extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
-    let out = export_ai_editing(&doc, &opts()).unwrap();
-    assert!(out.warnings.iter().any(|x| x == writer::LAYER_MASKS), "{:?}", out.warnings);
-    // A disabled one too.
-    if let Some(m) = Arc::make_mut(&mut doc.layers[0]).extras_mut().mask.as_mut() {
-        m.disabled = true;
+    if clip {
+        let edge = clipping(&mut doc, shapes::rectangle(Rect::new(30.0, 15.0, 120.0, 70.0)));
+        put(&mut doc, named(edge, "Edge"));
     }
+    for (r, c) in [(Rect::new(10.0, 10.0, 90.0, 60.0), Color::rgb(1.0, 0.0, 0.0)), (Rect::new(60.0, 30.0, 150.0, 90.0), Color::rgb(0.0, 0.0, 1.0))] {
+        let n = square(&mut doc, r, c);
+        put(&mut doc, n);
+    }
+    let mut gray = square(&mut doc, Rect::new(20.0, 20.0, 110.0, 80.0), Color::gray(0.7));
+    let inner = square(&mut doc, Rect::new(45.0, 5.0, 130.0, 90.0), Color::gray(0.4));
+    gray.extras_mut().mask = Some(Box::new(OpacityMask::new(inner, true)));
+    let layer = Arc::make_mut(&mut doc.layers[0]);
+    if let NodeKind::Layer { clip: clips, .. } = &mut layer.kind {
+        *clips = clip;
+    }
+    layer.extras_mut().mask = Some(Box::new(OpacityMask::new(gray, true)));
+    doc
+}
+
+/// `doc` written and read by an app that doesn't know the entries that mark a masked layer's art and
+/// the sublayers in it.
+fn read_without_layer_marks(doc: &Document) -> Document {
+    let text = program(doc);
+    assert!(text.contains("%_1 /Bool (VectorCraftLayerMask) ,\n"), "{text}");
+    let unknown = text.replace("VectorCraftLayerMask", "OtherLayerMask").replace("VectorCraftSublayer", "OtherSublayer");
+    crate::ai_alone(unknown.as_bytes()).unwrap().0
+}
+
+/// A layer's opacity mask comes back on the layer with its settings, its art and the mask on that
+/// art, and the layer's objects directly on the layer. An app that knows masks on groups only opens
+/// the layer with one masked group, which draws the same.
+#[test]
+fn a_layer_keeps_its_opacity_mask() {
+    // Clip, Invert Mask, disabled, linked.
+    for (clip, invert, disabled, linked) in [
+        (true, false, false, true),
+        (false, false, false, true),
+        (true, true, false, true),
+        (false, true, false, false),
+        (true, false, true, true),
+    ] {
+        let what = format!("clip {clip}, invert {invert}, disabled {disabled}, linked {linked}");
+        let mut doc = masked_layer(false);
+        if let Some(m) = Arc::make_mut(&mut doc.layers[0]).extras_mut().mask.as_mut() {
+            (m.clip, m.invert, m.disabled, m.linked) = (clip, invert, disabled, linked);
+        }
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(out.warnings.is_empty(), "{what}: {:?}", out.warnings);
+        let back = read_back(&doc);
+        assert_eq!(back.layers.len(), 1, "{what}");
+        same_lines(&all_looks(&back), &all_looks(&doc));
+        same_lines(&lines(&back), &lines(&doc));
+        same_picture(&back, &doc, &what);
+        // The mask on the mask's art, inside the mask's own lines.
+        let art = &back.layers[0].extras().mask.as_ref().unwrap().art;
+        assert!(art.extras().mask.as_ref().is_some_and(|m| m.clip && m.linked && !m.invert && !m.disabled), "{what}: {art:?}");
+
+        let elsewhere = read_without_layer_marks(&doc);
+        let [group] = elsewhere.layers[0].children().unwrap().as_slice() else { panic!("{what}: {:?}", all_looks(&elsewhere)) };
+        assert!(elsewhere.layers[0].extras().mask.is_none() && group.extras().mask.is_some(), "{what}");
+        same_picture(&elsewhere, &doc, &what);
+    }
+}
+
+/// The layer's own state stays beside its opacity mask: hidden, locked, a template, see-through in a
+/// blending mode, isolated, and a clipping layer.
+#[test]
+fn a_masked_layer_keeps_its_own_state() {
+    let states: [(&str, fn(&mut Node)); 5] = [
+        ("plain", |_| {}),
+        ("hidden", |l| l.visible = false),
+        ("locked", |l| l.locked = true),
+        ("template", |l| {
+            if let NodeKind::Layer { template, .. } = &mut l.kind {
+                *template = true;
+            }
+        }),
+        ("see-through", |l| (l.opacity, l.blend, l.isolate, l.knockout) = (0.5, BlendMode::Multiply, true, Knockout::On)),
+    ];
+    for clip in [false, true] {
+        for (what, set) in states {
+            let mut doc = masked_layer(clip);
+            set(Arc::make_mut(&mut doc.layers[0]));
+            let back = read_back(&doc);
+            let (read, layer) = (&back.layers[0], &doc.layers[0]);
+            assert_eq!((read.visible, read.locked, read.is_template()), (layer.visible, layer.locked, layer.is_template()), "{what}, clip {clip}");
+            same_lines(&all_looks(&back), &all_looks(&doc));
+            same_picture(&back, &doc, what);
+            same_picture(&read_without_layer_marks(&doc), &doc, what);
+        }
+    }
+}
+
+/// The sublayers of a masked layer, which are written as groups, come back as sublayers with their
+/// names, settings, state, opacity masks and visibility variables, at any depth. An app that doesn't
+/// know the entries of their settings opens them as groups that draw the same.
+#[test]
+fn the_sublayers_of_a_masked_layer_come_back() {
+    use vectorcraft_doc::{Variable, VariableKind};
+    let mut doc = masked_layer(false);
+    let mut inner = Node::layer(doc.alloc_id(), "Inner", LayerColor::Custom([10, 200, 30]));
+    let hidden = square(&mut doc, Rect::new(30.0, 30.0, 50.0, 50.0), Color::BLACK);
+    *inner.children_mut().unwrap() = vec![Arc::new(hidden)];
+    inner.visible = false;
+    let mut notes = see_through(Node::layer(doc.alloc_id(), "Notes (1)", LayerColor::Preset(5)), 0.5, BlendMode::Multiply);
+    let green = square(&mut doc, Rect::new(25.0, 25.0, 80.0, 75.0), Color::rgb(0.0, 1.0, 0.0));
+    *notes.children_mut().unwrap() = vec![Arc::new(green), Arc::new(inner)];
+    if let NodeKind::Layer { printable, preview, dim_images, .. } = &mut notes.kind {
+        (*printable, *preview, *dim_images) = (false, false, Some(30));
+    }
+    notes.locked = true;
+    let mask = square(&mut doc, Rect::new(25.0, 25.0, 60.0, 75.0), Color::gray(0.5));
+    notes.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+    let id = notes.id;
+    put(&mut doc, notes);
+    doc.variables.variables.push(Variable { name: "show".into(), kind: VariableKind::Visibility });
+    doc.variables.bind(id, "show");
+
     let out = export_ai_editing(&doc, &opts()).unwrap();
-    assert!(out.warnings.iter().any(|x| x == writer::LAYER_MASKS), "{:?}", out.warnings);
+    assert_eq!(out.warnings, [writer::MASKED_SUBLAYERS]);
+    let back = read_back(&doc);
+    same_lines(&all_looks(&back), &all_looks(&doc));
+    same_lines(&lines(&back), &lines(&doc));
+    same_picture(&back, &doc, "sublayers");
+    assert_eq!(back.variables.objects_of("show"), [back.layers[0].children().unwrap()[2].id]);
+
+    let elsewhere = read_without_layer_marks(&doc);
+    let group = &elsewhere.layers[0].children().unwrap()[0];
+    assert!(matches!(group.children().unwrap()[2].kind, NodeKind::Group { .. }), "{:?}", all_looks(&elsewhere));
+    same_picture(&elsewhere, &doc, "sublayers as groups");
+}
+
+/// Layers that aren't in the group of a masked layer's art itself stay what they are: a sublayer that
+/// Crop Marks put in a group with its marks, and a sublayer in the art of the layer's mask.
+#[test]
+fn layers_deeper_in_a_masked_layer_stay_layers() {
+    let holder = |doc: &mut Document| {
+        let mut n = Node::layer(doc.alloc_id(), "Notes", LayerColor::Preset(2));
+        let art = square(doc, Rect::new(40.0, 40.0, 70.0, 60.0), Color::gray(0.5));
+        *n.children_mut().unwrap() = vec![Arc::new(art)];
+        if let NodeKind::Layer { printable, .. } = &mut n.kind {
+            *printable = false;
+        }
+        n
+    };
+    let unprinted = |n: &Node| {
+        let mut found = 0;
+        n.walk(&mut |n| found += usize::from(matches!(n.kind, NodeKind::Layer { printable: false, color: LayerColor::Preset(2), .. })));
+        found
+    };
+    let mut doc = masked_layer(false);
+    let mut marked = holder(&mut doc);
+    let marks = vectorcraft_doc::Effect { id: vectorcraft_effects::CROP_MARKS.into(), params: serde_json::json!({}), visible: true };
+    marked.appearance.effects.push(marks);
+    put(&mut doc, marked);
+    let back = read_back(&doc);
+    assert!(back.layers[0].extras().mask.is_some(), "{:?}", all_looks(&back));
+    let with_marks = &back.layers[0].children().unwrap()[2];
+    assert!(matches!(with_marks.kind, NodeKind::Group { .. }), "{:?}", all_looks(&back));
+    assert_eq!(unprinted(with_marks), 1, "beside its crop marks: {:?}", all_looks(&back));
+
+    let mut doc = masked_layer(false);
+    let in_mask = holder(&mut doc);
+    let more = square(&mut doc, Rect::new(10.0, 10.0, 40.0, 40.0), Color::gray(0.8));
+    let art = group(&mut doc, vec![more, in_mask], false);
+    Arc::make_mut(&mut doc.layers[0]).extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+    let text = program(&doc);
+    assert!(text.contains("%_%AI5_BeginLayer\n") && !text.contains("VectorCraftSublayer"), "{text}");
+}
+
+/// A layer in the art of an opacity mask keeps its own opacity mask and its sublayers.
+#[test]
+fn a_masked_layer_in_an_opacity_masks_art_keeps_its_mask() {
+    let mut doc = masked_layer(false);
+    let shade = |doc: &mut Document, x: f64, gray: f32| square(doc, Rect::new(x, 10.0, x + 40.0, 80.0), Color::gray(gray));
+    let mut sub = Node::layer(doc.alloc_id(), "Sub", LayerColor::Preset(2));
+    *sub.children_mut().unwrap() = vec![Arc::new(shade(&mut doc, 60.0, 0.9))];
+    let mut inner = Node::layer(doc.alloc_id(), "Inner", LayerColor::Preset(1));
+    *inner.children_mut().unwrap() = vec![Arc::new(shade(&mut doc, 40.0, 0.6)), Arc::new(sub)];
+    let of_inner = shade(&mut doc, 50.0, 0.5);
+    inner.extras_mut().mask = Some(Box::new(OpacityMask::new(of_inner, true)));
+    let more = shade(&mut doc, 10.0, 0.8);
+    let art = group(&mut doc, vec![more, inner], false);
+    Arc::make_mut(&mut doc.layers[0]).extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+
+    let back = read_back(&doc);
+    let art = |doc: &Document| {
+        let mut out = vec![];
+        looks(std::slice::from_ref(&doc.layers[0].extras().mask.as_ref().unwrap().art), 0, &mut out);
+        out
+    };
+    same_lines(&art(&back), &art(&doc));
+    same_picture(&back, &doc, "a masked layer in a mask");
+}
+
+/// An empty layer keeps its opacity mask, and so does one whose clipping object is a group, whose art
+/// is cut to that object with a warning, as it is on a layer without a mask.
+#[test]
+fn a_masked_layer_without_art_or_a_clipping_path_keeps_its_mask() {
+    let mut empty = masked_layer(false);
+    Arc::make_mut(&mut empty.layers[0]).children_mut().unwrap().clear();
+    let back = read_back(&empty);
+    same_lines(&all_looks(&back), &all_looks(&empty));
+
+    let mut doc = masked_layer(true);
+    let edge = doc.layers[0].children().unwrap()[0].as_ref().clone();
+    let by_group = group(&mut doc, vec![edge], false);
+    Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap()[0] = Arc::new(by_group);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert_eq!(out.warnings, [writer::CLIPPING]);
+    let back = read_back(&doc);
+    assert!(back.layers[0].extras().mask.is_some(), "{:?}", all_looks(&back));
+    same_picture(&back, &doc, "clipped by a group");
+}
+
+/// A masked layer with a fill of its own, or with an effect that moves its art, draws through its opacity
+/// mask once.
+#[test]
+fn a_masked_layer_with_a_look_of_its_own_draws_through_its_mask() {
+    for (what, moved) in [("a fill", false), ("a Transform effect", true)] {
+        let mut doc = masked_layer(false);
+        let layer = Arc::make_mut(&mut doc.layers[0]);
+        if moved {
+            let params = serde_json::json!({"copies": 0, "moveH": 15.0});
+            layer.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+        } else {
+            layer.appearance.set_fill(solid(Color::rgb(0.0, 1.0, 0.0)));
+        }
+        let back = read_back(&doc);
+        let mut masks = 0;
+        back.walk(|n| masks += usize::from(n.extras().mask.is_some()));
+        assert_eq!(masks, 1, "{what}: {:?}", all_looks(&back));
+        same_picture(&back, &doc, what);
+    }
+}
+
+/// A layer without an opacity mask, and a sublayer in it, are written without a group around their art.
+#[test]
+fn a_layer_without_an_opacity_mask_has_no_group_around_its_art() {
+    let mut doc = masked_layer(false);
+    Arc::make_mut(&mut doc.layers[0]).extras_mut().mask = None;
+    let mut sub = Node::layer(doc.alloc_id(), "Sub", LayerColor::Preset(1));
+    let n = square(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0), Color::BLACK);
+    *sub.children_mut().unwrap() = vec![Arc::new(n)];
+    put(&mut doc, sub);
+    let text = program(&doc);
+    assert_eq!(text.matches("%AI5_BeginLayer\n").count(), 2, "{text}");
+    let layers = text.split_once("%AI5_BeginLayer\n").unwrap().1;
+    assert!(!layers.contains("\nu\n") && !text.contains("VectorCraftLayerMask") && !text.contains("VectorCraftSublayer"), "{layers}");
 }
 
 /// A fill of `paint` at `opacity` in `blend`.

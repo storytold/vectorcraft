@@ -108,7 +108,7 @@ pub(super) const GRAPHS: &str = "graphs are written as their art, without their 
 pub(super) const SERIES_PAINT: &str =
     "the fill and stroke kept for graph series that are drawn with a graph design are left out of the editing data for other apps";
 pub(super) const STROKES: &str = "strokes a plain line can't draw (inside or outside the path, variable width, complex dash patterns, dots, dashes fitted to corners, gradients, patterns, arrowheads) are written as filled outlines, and brushed strokes as their brush's art, in the editing data for other apps";
-pub(super) const LAYER_MASKS: &str = "opacity masks on layers are left out of the editing data for other apps";
+pub(super) const MASKED_SUBLAYERS: &str = "sublayers of layers with opacity masks are written as groups, without the color and the Template, Preview, Print and Dim Images settings that only layers have, in the editing data for other apps";
 pub(super) const DEEP_MASKS: &str =
     "opacity masks more than 8 deep in opacity masks, symbols, live objects and pattern tiles are left out of the editing data for other apps";
 const GROUPED_LAYER: &str =
@@ -460,6 +460,10 @@ pub(super) struct Writer<'a> {
     /// the layer has its visibility variables, and its copy in the layer the others
     /// ([`Self::bound_variables`]).
     layered: Option<NodeId>,
+    /// While the group of a masked layer's art is being written ([`Self::masked_layer_art`]), the
+    /// [`Self::nest`] of its objects: sublayers there are groups ([`Self::sublayer_group`]), and those of
+    /// masks', brushes', live objects' and patterns' art, which are nested deeper, are layers.
+    sublayers_grouped: Option<u32>,
     /// The layers and objects bound to variables so far, in the order they are written: each one's
     /// id ([`Self::bound_id`]), its XML id and the variables it is bound to
     /// ([`Self::bound_variables`]).
@@ -534,7 +538,9 @@ pub(super) struct Writer<'a> {
     symbol_scales: HashMap<String, f64>,
     /// The entries a symbol's dictionary adds to its art's dictionary, and the art's id.
     root_entries: Option<(vectorcraft_doc::NodeId, String)>,
-    /// The override dictionary entries prepared by [`Self::live_instance`], and the instance's id.
+    /// The entries that go first in the dictionary of the object of this id: a symbol instance's
+    /// overrides ([`Self::live_instance`]), or the marks of a masked layer's art and of the sublayers in
+    /// it ([`Self::layer_group`]).
     instance_entries: Option<(vectorcraft_doc::NodeId, String)>,
     /// The objects that may be written with an art style, as they were before baking, by id
     /// ([`styles::styled_objects`]).
@@ -717,6 +723,7 @@ impl<'a> Writer<'a> {
             graphed: false,
             bound_type: None,
             layered: None,
+            sublayers_grouped: None,
             bound: vec![],
             marked: HashMap::new(),
             asset_ids: assets::art_ids(doc),
@@ -1165,9 +1172,6 @@ impl<'a> Writer<'a> {
         let NodeKind::Layer { color, template, printable, children, clip, preview, dim_images } = &n.kind else { return };
         let (index, [r, g, b]) = ai_ops::layer_color(*color);
         self.effects(n);
-        if n.extras().mask.is_some() {
-            self.warn(LAYER_MASKS);
-        }
         let flag = |b: bool| u8::from(b);
         let dim = dim_images.unwrap_or(50);
         let name = n.name.as_deref().filter(|s| self.name_in_room(s)).unwrap_or("Layer");
@@ -1176,8 +1180,10 @@ impl<'a> Writer<'a> {
         let children = &children;
         // The last flag makes the layer a clipping layer: its top object clips the rest. Only a
         // clipping path or compound path, outside any art cut to a clipping object, is written as
-        // one ([`Self::clip_group`] writes the others).
-        let clips = *clip && after.is_empty() && self.clip.is_none() && children.first().is_some_and(|c| clip_path(c).is_some());
+        // one ([`Self::clip_group`] writes the others). The art of a layer with an opacity mask is
+        // clipped in its group ([`Self::masked_layer_art`]).
+        let mask = n.extras().mask.clone();
+        let clips = *clip && mask.is_none() && after.is_empty() && self.clip.is_none() && children.first().is_some_and(|c| clip_path(c).is_some());
         // A template layer doesn't print and shows dimmed, and has a flag of its own. An EPS's data
         // has the layer's own Print and Dim Images settings beside the flag.
         let dimmed_template = *template && !self.template_settings;
@@ -1199,7 +1205,9 @@ impl<'a> Writer<'a> {
             self.bound.push((whole.id, id, bound));
         }
         self.state = None;
-        if clips {
+        if mask.is_some() {
+            self.masked_layer_art(mask, children, *clip, after.is_empty());
+        } else if clips {
             self.clipped(children);
         } else if *clip && !children.is_empty() {
             // The added art lies outside the clipping path, or the clipping object isn't a path:
@@ -1222,6 +1230,63 @@ impl<'a> Writer<'a> {
         self.line("LB\n%AI5_EndLayer--");
         // The reader's state carries over into the art that follows.
         self.state = None;
+    }
+
+    /// The art `children` of a layer with opacity mask `mask`, as one group that has the mask, clipped
+    /// by its first object when the layer clips (`clip`). When the group is all of the layer's art
+    /// (`whole`), its dictionary has [`super::LAYER_MASK_KEY`]: the reader gives the layer the mask and
+    /// the art back.
+    fn masked_layer_art(&mut self, mask: Option<Box<OpacityMask>>, children: &[Arc<Node>], clip: bool, whole: bool) {
+        let held = Node::group(NodeId(0), vec![]).with_mask(mask);
+        let entry = whole.then(|| format!("%_1 /Bool ({}) ,\n", super::LAYER_MASK_KEY));
+        let grouped = self.sublayers_grouped.replace(self.nest);
+        self.layer_group(&held, children, clip, entry, vec![]);
+        self.sublayers_grouped = grouped;
+    }
+
+    /// Sublayer `n` in the group of a masked layer's art ([`Self::masked_layer_art`]), where the
+    /// format has no layers: a group with its name, lock, visibility, transparency, opacity mask and
+    /// variables. Its other settings are in [`super::SUBLAYER_KEY`], by which the reader makes it a
+    /// sublayer again.
+    fn sublayer_group(&mut self, n: &Node) {
+        let NodeKind::Layer { color, template, printable, children, clip, preview, dim_images } = &n.kind else { return };
+        self.effects(n);
+        self.warn(MASKED_SUBLAYERS);
+        // Ruler guides are kept in the document's native copy only.
+        let children: Vec<Arc<Node>> = children.iter().filter(|c| !c.is_ruler_guide()).cloned().collect();
+        let settings = serde_json::to_string(&(color, template, printable, preview, dim_images)).unwrap_or_default();
+        let entry = format!("%_{} /String ({}) ,\n", ps::bytes(settings.as_bytes()), super::SUBLAYER_KEY);
+        let bound = self.bound_variables(n, false, false, false);
+        self.layer_group(&copies::emptied(n), &children, *clip, Some(entry), bound);
+    }
+
+    /// `children`, a layer's or sublayer's art, as a group with the lock, visibility, transparency and
+    /// dictionary of the empty group `held`: a clipping group when it clips (`clip`,
+    /// [`Self::clip_group`]). Its dictionary has `entry` first and is bound to the variables `bound`.
+    fn layer_group(&mut self, held: &Node, children: &[Arc<Node>], clip: bool, entry: Option<String>, bound: Vec<String>) {
+        self.state(held.locked, !held.visible);
+        let start = self.body.len();
+        let xy = Xy::of(held);
+        if clip && !children.is_empty() {
+            self.clip_group(children, xy);
+        } else if self.open_group("u") {
+            for c in children {
+                self.node(c);
+            }
+            self.end_group("U", xy);
+        }
+        if self.body.len() == start {
+            return;
+        }
+        // Between the group's end and its state block, as an object's own dictionary.
+        let block = (self.block_end == self.body.len() && self.block_start >= start).then(|| self.body.split_off(self.block_start));
+        self.block_end = usize::MAX;
+        self.instance_entries = entry.map(|e| (held.id, e));
+        self.lent_bound = Some((held.id, bound));
+        self.dictionary(held);
+        if let Some(block) = block {
+            self.body.push_str(&block);
+        }
     }
 
     /// Set the lock and hidden state of the object that follows.
@@ -1346,7 +1411,8 @@ impl<'a> Writer<'a> {
     fn object(&mut self, n: &Node, around: u32) {
         let tag = self.series_tag.take();
         if let NodeKind::Layer { .. } = n.kind {
-            return self.write_layer(n, n, &[]);
+            let grouped = self.sublayers_grouped == Some(self.nest) && !self.in_symbol;
+            return if grouped { self.sublayer_group(n) } else { self.write_layer(n, n, &[]) };
         }
         // Ruler guides are kept in the document's native copy only: no object, state or style.
         if n.is_ruler_guide() {
