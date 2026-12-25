@@ -980,14 +980,16 @@ fn a_saved_new_swatch_step_makes_the_swatch_without_the_library() {
 }
 
 /// The steps a client gives `action.batch` use the library, and an action that records the batch
-/// keeps them without it.
+/// keeps them without it. The artboard a step names stays: the app passes none to these steps.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_recorded_batch_run_leaves_the_library_out_of_its_new_swatch_steps() {
     let mut s = session();
+    run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50}));
     run(&mut s, "dataset.new", json!({"name": "First"}));
     let start = s.journal.len();
     let steps = json!([
+        {"command": "artboard.fitToArt", "params": {"index": 0}},
         {"command": "swatch.new", "params": {"name": "Sky", "color": "#336699", "newLibrary": "Brand"}},
         {"command": "swatch.new", "params": {"name": "Sea", "color": "#003366", "addToLibrary": "Brand"}},
     ]);
@@ -999,6 +1001,7 @@ fn a_recorded_batch_run_leaves_the_library_out_of_its_new_swatch_steps() {
     let action = s.journal_for_action(start);
     let (_, recorded) = action.iter().find(|(id, _)| id == "action.batch").unwrap();
     let plain = json!([
+        {"command": "artboard.fitToArt", "params": {"index": 0}},
         {"command": "swatch.new", "params": {"name": "Sky", "color": "#336699"}},
         {"command": "swatch.new", "params": {"name": "Sea", "color": "#003366"}},
     ]);

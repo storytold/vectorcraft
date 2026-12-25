@@ -123,7 +123,8 @@ pub(crate) fn svg_source_unchanged(id: &str, result: &Value) -> bool {
     id == "document.editSvgSource" && result.get("changed").and_then(Value::as_u64) == Some(0)
 }
 
-/// `p`, the params of command `id` and those of a batch's steps, without their [`REPLAY_ONLY`] values or batch step flags for files already written.
+/// `p`, the params of command `id` and those of a `command.batch`'s steps, without their [`REPLAY_ONLY`] values or batch step flags for files already written,
+/// and those of an `action.batch`'s New Swatch steps without their library.
 /// A `select.all` `editing` id becomes true: the action does not name the frame of this document.
 pub(crate) fn strip_replay_only(id: &str, p: &mut Value) {
     let strip = |id: &str, p: &mut Value| {
@@ -146,9 +147,16 @@ pub(crate) fn strip_replay_only(id: &str, p: &mut Value) {
     };
     strip(id, p);
     // Batches don't nest: one level of steps.
-    if matches!(id, "command.batch" | "action.batch")
-        && let Some(Value::Array(steps)) = p.get_mut("commands")
-    {
+    let Some(Value::Array(steps)) = p.get_mut("commands") else { return };
+    // The app passes nothing to the steps of a Batch run: their artboards are the ones its caller
+    // gave, and only the library of a New Swatch is left out.
+    if id == "action.batch" {
+        for step in steps.iter_mut().filter(|step| step["command"] == "swatch.new") {
+            if let Some(Value::Object(p)) = step.get_mut("params") {
+                p.retain(|key, _| !matches!(key.as_str(), "addToLibrary" | "newLibrary"));
+            }
+        }
+    } else if id == "command.batch" {
         for step in steps {
             if let Some(step) = step.as_object_mut() {
                 step.remove(crate::cmd::fileio::PREVIEW_OUTPUT_RECORDED);
