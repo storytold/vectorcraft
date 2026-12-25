@@ -4487,6 +4487,32 @@ fn a_distorted_repeater_that_clips_takes_part_as_the_canvas_clips() {
     }
 }
 
+/// A boundary effect that scales a clipping Distorted Repeater to half its size about a point of its
+/// box takes that point from the boundary, on the canvas and in an operation. The copies on the edges
+/// reach 5 pt past the boundary and do not count.
+#[test]
+fn a_distorted_repeater_that_clips_scales_about_its_boundary() {
+    // The top left, center and bottom right points of the 100 pt boundary at the origin.
+    for (reference, at) in [(0, 0.0), (4, 25.0), (8, 50.0)] {
+        let mut clip = distorted_repeater(true);
+        let NodeKind::Repeat(spec) = &mut clip.kind else { panic!("a Repeater") };
+        let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        let half = effect("distort.transform", serde_json::json!({"scaleH": 50, "scaleV": 50, "reference": reference}));
+        grid.boundary_distortion = Some(Box::new(vectorcraft_doc::repeater::BoundaryDistortion { outline: None, effects: vec![half] }));
+        let want = Rect::new(at, at, at + 50.0, at + 50.0);
+        let (_, drawn) = clipped_region(&clip);
+        assert!(near(drawn, want), "about point {reference}: {drawn:?}, not {want:?}");
+        let group = clip_group_of(clip);
+        let doc = doc_with_nested(&group);
+        for n in [group, instance_of(6, "one")] {
+            let mut boxes = leaf_boxes(&doc, &n);
+            boxes.pop();
+            assert_eq!(boxes.len(), 1, "about point {reference}: {boxes:?}");
+            assert!(near(boxes[0], want), "about point {reference}: {:?}, not {want:?}", boxes[0]);
+        }
+    }
+}
+
 /// An Intertwine that is a clipping path and holds a clipped Distorted Repeater takes part as the
 /// Repeater's boundary, its other member and the area where that one is raised, which reaches past both.
 #[test]
