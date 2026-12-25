@@ -4,7 +4,7 @@ use super::containers::drop_commented_copies;
 use super::legacy_object::{LEGACY_TEXT, is_legacy_text, name_legacy_slots};
 use super::masks::copy_weight;
 use super::ops::appearance_from_art_style;
-use super::placed_pdf::{PaintsUsed, PlacedInk};
+use super::placed_pdf::{PaintsUsed, PlacedInk, PlacedParts};
 use super::types::{FLIP, Kind, MAX_DEPTH, STYLES_UNREAD, TypeLeftPlain};
 use super::{
     Affine, Arc, Artboard, CANVAS_CENTRE, ColorMode, Document, Global, HashMap, Node, NodeId, NodeKind, Obj, OpacityMask, Paint, Point, Reader, Rect,
@@ -1926,6 +1926,57 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
+    /// Moves the patterns of `parts` that the art of `doc`, the art of `brushes` or the art kept beside
+    /// the layers (drawn looks and envelopes) paints with to `doc`. Returns what all that art uses.
+    fn bring_placed_patterns(&self, parts: &mut PlacedParts, doc: &mut Document, brushes: Option<&[vectorcraft_brush::Brush]>) -> PaintsUsed {
+        let mut used = PaintsUsed::default();
+        if parts.is_empty() {
+            return used;
+        }
+        doc.visit_paints(&mut |paint| used.paint(paint));
+        doc.visit_images(|_, image| used.image(&image.key));
+        let brush_art = brushes.into_iter().flatten().flat_map(|b| b.art());
+        let typed = self.typed_envelopes.iter().flat_map(|e| e.before.iter().chain(&e.inner));
+        let looks = self.warped_type.iter().map(|w| &w.look).chain(self.dashed_type.iter().map(|d| &*d.styled));
+        let drawn = self.envelopes_drawn.iter().map(|(_, n)| n);
+        brush_art.chain(typed).chain(looks).chain(drawn).for_each(|n| used.art(n));
+        let patterns = parts.take_patterns(&mut used, doc);
+        doc.patterns.extend(patterns);
+        used
+    }
+
+    /// Links the colors of `doc`, of the art of `brushes` and of the art kept beside the layers (drawn
+    /// looks and envelopes) to the names `renamed` has for theirs, and makes the images there show
+    /// those that `keys` has for their keys.
+    fn follow_names(
+        &mut self,
+        renamed: &HashMap<String, String>,
+        keys: &HashMap<String, String>,
+        doc: &mut Document,
+        brushes: Option<&mut [vectorcraft_brush::Brush]>,
+    ) {
+        // An image is under a new key only when its ink got another name.
+        if renamed.is_empty() {
+            return;
+        }
+        let mut follow = |_: &mut vectorcraft_color::Color, link: &mut Option<String>, _: &mut f32| {
+            let Some(new) = link.as_ref().and_then(|l| renamed.get(l)) else { return false };
+            *link = Some(new.clone());
+            true
+        };
+        doc.map_solid_paints(&mut follow);
+        plates::show_in(doc, keys);
+        let brush_art = brushes.into_iter().flatten().flat_map(|b| b.art_mut());
+        let typed = self.typed_envelopes.iter_mut().flat_map(|e| e.before.iter_mut().chain(e.inner.iter_mut()));
+        let dashed = self.dashed_type.iter_mut().map(|d| Arc::make_mut(&mut d.styled));
+        let looks = self.warped_type.iter_mut().map(|w| &mut w.look).chain(dashed);
+        let drawn = self.envelopes_drawn.iter_mut().map(|(_, n)| n);
+        for n in brush_art.chain(typed).chain(looks).chain(drawn) {
+            vectorcraft_doc::swatches::map_node_solid_paints(n, &mut follow);
+            plates::show(n, keys);
+        }
+    }
+
     pub(super) fn finish(mut self) -> Result<Structure, String> {
         if self.graph.is_some() {
             self.graph_plain();
@@ -2046,18 +2097,7 @@ impl<'a> Reader<'a> {
         }
         // The patterns of placed PDFs that the art kept paints with, and their spot inks.
         let mut parts = self.placed_parts.take().unwrap_or_default();
-        let mut used = PaintsUsed::default();
-        if !parts.is_empty() {
-            doc.visit_paints(&mut |paint| used.paint(paint));
-            doc.visit_images(|_, image| used.image(&image.key));
-            let brush_art = brushes.iter().flat_map(|(lib, _)| lib.iter().flat_map(|b| b.art()));
-            let typed = self.typed_envelopes.iter().flat_map(|e| e.before.iter().chain(&e.inner));
-            let looks = self.warped_type.iter().map(|w| &w.look).chain(self.dashed_type.iter().map(|d| &*d.styled));
-            let drawn = self.envelopes_drawn.iter().map(|(_, n)| n);
-            brush_art.chain(typed).chain(looks).chain(drawn).for_each(|n| used.art(n));
-            let patterns = parts.take_patterns(&mut used, &mut doc);
-            doc.patterns.extend(patterns);
-        }
+        let used = self.bring_placed_patterns(&mut parts, &mut doc, brushes.as_ref().map(|(lib, _)| lib.as_slice()));
         let placed_inks = parts.inks_in(&used);
         if let Some(u) = self.ruler_units.and_then(ruler_unit) {
             doc.units = u;
@@ -2113,41 +2153,10 @@ impl<'a> Reader<'a> {
         } else if self.style_list_filled == Some(true) && !self.warnings.iter().any(|w| w == STYLES_UNREAD) {
             self.warnings.push(STYLES_UNREAD.to_string());
         }
-        // The colors linked to a color that took a free name follow it.
-        if !renamed.is_empty() {
-            let mut follow = |_: &mut vectorcraft_color::Color, link: &mut Option<String>, _: &mut f32| {
-                let Some(new) = link.as_ref().and_then(|l| renamed.get(l)) else { return false };
-                *link = Some(new.clone());
-                true
-            };
-            doc.map_solid_paints(&mut follow);
-            for a in brushes.iter_mut().flat_map(|(lib, _)| lib.iter_mut().flat_map(|b| b.art_mut())) {
-                vectorcraft_doc::swatches::map_node_solid_paints(a, &mut follow);
-            }
-            let dashed = self.dashed_type.iter_mut().map(|d| Arc::make_mut(&mut d.styled));
-            for look in self.warped_type.iter_mut().map(|w| &mut w.look).chain(dashed) {
-                vectorcraft_doc::swatches::map_node_solid_paints(look, &mut follow);
-            }
-            for e in &mut self.typed_envelopes {
-                for n in e.before.iter_mut().chain(e.inner.iter_mut()) {
-                    vectorcraft_doc::swatches::map_node_solid_paints(n, &mut follow);
-                }
-            }
-            for (_, n) in &mut self.envelopes_drawn {
-                vectorcraft_doc::swatches::map_node_solid_paints(n, &mut follow);
-            }
-        }
-        // So do the plates of images with such an ink.
+        // The colors linked to a color that took a free name follow it, and so do the plates of images
+        // with such an ink.
         let keys = parts.name_plates(&renamed, &mut doc.images);
-        if !keys.is_empty() {
-            plates::show_in(&mut doc, &keys);
-            let brush_art = brushes.iter_mut().flat_map(|(lib, _)| lib.iter_mut().flat_map(|b| b.art_mut()));
-            let typed = self.typed_envelopes.iter_mut().flat_map(|e| e.before.iter_mut().chain(e.inner.iter_mut()));
-            let dashed = self.dashed_type.iter_mut().map(|d| Arc::make_mut(&mut d.styled));
-            let looks = self.warped_type.iter_mut().map(|w| &mut w.look).chain(dashed);
-            let drawn = self.envelopes_drawn.iter_mut().map(|(_, n)| n);
-            brush_art.chain(typed).chain(looks).chain(drawn).for_each(|n| plates::show(n, &keys));
-        }
+        self.follow_names(&renamed, &keys, &mut doc, brushes.as_mut().map(|(lib, _)| lib.as_mut_slice()));
         let mut warnings = self.warnings;
         if let Some((lib, notes)) = brushes {
             vectorcraft_brush::store(&mut doc, &lib);
