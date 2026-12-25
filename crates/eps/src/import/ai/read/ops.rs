@@ -1216,6 +1216,9 @@ impl<'a> Reader<'a> {
             }
             return;
         }
+        if let Some(st) = self.styles.get(&style) {
+            hide_copies(look, &object, &st.effects, &self.own_states, &self.joined_hidden);
+        }
         show_look_members(look, &self.own_states, &self.joined_hidden);
         let name = super::trace::look_name(&object, &mut self.trace_name).or(look.name.take());
         stand_for(look, &object);
@@ -1809,11 +1812,11 @@ fn image_warps(object: &Node, st: &crate::import::ai::style::ArtStyle) -> bool {
 /// included ([`crate::import::ai::envelope::warped_alike`], or for copies
 /// [`crate::import::ai::envelope::copied_alike`], which compares with no page), on `layer`, a layer
 /// id no other node has? Both are drawn shown, opaque and in the Normal mode; a hidden look and its
-/// object are drawn with what they hold shown as it is once they are ([`show_look_members`], by
-/// `own` and `joined`). With `varied`, the differences are weighed against the pixels where it
-/// shows: the stroke with a centered width array, or the looks put back in the group. Unless the
-/// look is on `%_` lines itself (`hidden`), the copies in it that are on `%_` lines (`hidden_ids`)
-/// are left out, but not the text slots of `kept_type` ([`strip`]).
+/// object are drawn with what they hold shown as it is once they are ([`show_look_members`], after
+/// [`hide_copies`] for the look, by `own` and `joined`). With `varied`, the differences are weighed
+/// against the pixels where it shows: the stroke with a centered width array, or the looks put back
+/// in the group. Unless the look is on `%_` lines itself (`hidden`), the copies in it that are on
+/// `%_` lines (`hidden_ids`) are left out, but not the text slots of `kept_type` ([`strip`]).
 #[allow(clippy::too_many_arguments)]
 fn look_alike(
     object: &Node,
@@ -1834,6 +1837,7 @@ fn look_alike(
     if !hidden {
         strip(&mut plain, hidden_ids, kept_type);
     }
+    hide_copies(&mut plain, object, &appearance.effects, own, joined);
     show_look_members(&mut plain, own, joined);
     show_look_members(&mut live, own, joined);
     for n in [&mut live, &mut plain] {
@@ -1923,11 +1927,17 @@ fn put_back_alike(
     let shared = crate::import::ai::envelope::Shared { patterns: &[], images: &Default::default() };
     let mut spent = crate::import::ai::envelope::Spent::default();
     let weighed = put_back.weighed(appearance, !look.visible);
-    let mut group = put_back.group.clone();
+    let (mut group, mut look) = (put_back.group.clone(), look.clone());
     if !look.visible {
+        // With its members shown, the group no longer says that they are hidden with it. The look's
+        // copies on `%_` lines are no part of what it draws ([`look_alike`]).
+        if !hidden {
+            strip(&mut look, copies.0, copies.1);
+        }
+        hide_copies(&mut look, &group, &appearance.effects, states.0, states.1);
         show_members(&mut group);
     }
-    look_alike(&group, appearance, look, weighed.as_ref(), copies, states, hidden, layer, &shared, &[], &mut spent)
+    look_alike(&group, appearance, &look, weighed.as_ref(), copies, states, hidden, layer, &shared, &[], &mut spent)
 }
 
 /// Does `appearance` stroke with dashes aligned to corners and path ends?
@@ -2018,6 +2028,59 @@ pub(crate) fn show_look_members(look: &mut Node, own: &HashMap<NodeId, bool>, jo
         c.visible &= !keys;
         show_look_members(c, own, joined);
         c.visible = keys || own.get(&c.id).copied().unwrap_or(true);
+    }
+}
+
+/// The look of a group whose Transform makes copies can hold the group's members in groups that the
+/// object doesn't have, one for each copy, written as shown. Where the state that hides `object`, a
+/// group whose `effects` have such a Transform, hides all its members, and its drawn look `look`
+/// holds nothing but hidden objects and such groups, hide those groups too, for
+/// [`show_look_members`] to show with what they hold. Any other look stays as it is, and so does that
+/// of an object with a shown group of its own that holds only hidden objects.
+fn hide_copies(look: &mut Node, object: &Node, effects: &[vectorcraft_doc::Effect], own: &HashMap<NodeId, bool>, joined: &HashSet<NodeId>) {
+    let copies = |e: &vectorcraft_doc::Effect| e.visible && e.id == "distort.transform" && e.params["copies"].as_f64().is_some_and(|n| n >= 1.0);
+    if !effects.iter().any(copies) || !hides_members(object, own, joined) || has_shown_group_of_hidden(object, joined) {
+        return;
+    }
+    let mut hidden = look.clone();
+    hide_added_groups(&mut hidden, own, joined);
+    if hides_members(&hidden, own, joined) {
+        *look = hidden;
+    }
+}
+
+/// Does the state that hides group `n` hide all its members too, as [`show_look_members`] takes it?
+fn hides_members(n: &Node, own: &HashMap<NodeId, bool>, joined: &HashSet<NodeId>) -> bool {
+    !n.visible && !own.contains_key(&n.id) && holds_hidden_only(n, joined)
+}
+
+/// Is `n` a group with members, all of them hidden (those in `joined` count as hidden)?
+fn holds_hidden_only(n: &Node, joined: &HashSet<NodeId>) -> bool {
+    let NodeKind::Group { children, .. } = &n.kind else { return false };
+    !children.is_empty() && children.iter().all(|c| !c.visible || joined.contains(&c.id))
+}
+
+/// Is there a shown group in `n`, at any depth, that holds only hidden objects? Those in `joined`
+/// count as hidden.
+fn has_shown_group_of_hidden(n: &Node, joined: &HashSet<NodeId>) -> bool {
+    let shown = |c: &Node| c.visible && !joined.contains(&c.id);
+    n.children().into_iter().flatten().any(|c| (shown(c) && holds_hidden_only(c, joined)) || has_shown_group_of_hidden(c, joined))
+}
+
+/// Hide the shown groups in `look` that hold only hidden objects or such groups, or nothing, apart
+/// from text slots. `look` is the drawn look of a group whose members are all hidden, so the group
+/// has no shown member that one of them could draw. What a hidden object holds isn't looked into, and
+/// a group in `own` keeps its state.
+fn hide_added_groups(look: &mut Node, own: &HashMap<NodeId, bool>, joined: &HashSet<NodeId>) {
+    let NodeKind::Group { children, .. } = &mut look.kind else { return };
+    for c in children {
+        let slot = slot_of(c.name.as_deref()).is_some();
+        if c.visible && !slot && matches!(c.kind, NodeKind::Group { .. }) && !own.contains_key(&c.id) {
+            let c = Arc::make_mut(c);
+            hide_added_groups(c, own, joined);
+            let empty = c.children().is_some_and(|c| c.is_empty());
+            c.visible = !empty && !holds_hidden_only(c, joined);
+        }
     }
 }
 
