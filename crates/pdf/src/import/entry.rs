@@ -60,6 +60,10 @@ pub(super) const CLIPS_LEFT_OUT: &str =
 pub(super) const WITHHELD_ART_PRINTS: &str =
     "some art on a layer that doesn't print is in one group with other art, so the whole group went to that art's layer, which prints";
 
+/// Warning: a group that can't be split by layer holds art of a hidden layer and other art.
+pub(super) const HIDDEN_ART_MOVED: &str =
+    "some art of a hidden layer is in one group with other art, so it went to that art's layer as a hidden object";
+
 /// Warning: [`MAX_KEPT_LENGTH`] parted see-through glyphs that text knockout keeps one element.
 pub(super) const GLYPHS_PARTED: &str =
     "some see-through text kept as outlines was too long to stay one object: its glyphs may show through each other where they overlap";

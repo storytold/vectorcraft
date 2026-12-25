@@ -237,7 +237,7 @@ fn art_outside_the_groups_beside_a_layer_that_does_not_print_prints() {
         let mut art = colors_by_print(&d);
         art.sort_by_key(|(_, prints)| *prints);
         assert_eq!(&art, expected, "{content} | {form} | {inner}");
-        assert!(d.layers.iter().all(|l| l.visible), "{content} | {form} | {inner}");
+        assert!(!d.layers.is_empty() && d.layers.iter().all(|l| l.visible), "{content} | {form} | {inner}");
     }
 }
 
@@ -320,7 +320,7 @@ fn a_transparency_group_with_art_outside_the_groups_prints_whole() {
 
 /// The art of a hidden layer stays hidden, and the other art in one transparency or clip group with
 /// it stays visible: on the layer that doesn't print when all of it is on that layer. A clip leaves
-/// the hidden art on its own layer.
+/// the hidden art on its own layer; a transparency group takes it along, with a warning.
 #[test]
 fn art_of_a_hidden_layer_stays_hidden_in_one_group_with_other_art() {
     let hidden = ocg("Off", "/Usage << /View << /ViewState /OFF >> >>");
@@ -348,6 +348,8 @@ fn art_of_a_hidden_layer_stays_hidden_in_one_group_with_other_art() {
         let printed: Vec<Color> = colors_by_print(&r.document).into_iter().filter(|(_, prints)| *prints).map(|(c, _)| c).collect();
         assert_eq!(printed, shows[shows.len() - prints..], "{content}");
         assert_eq!(r.warnings.iter().any(|w| w.contains(PRINTS)), warns, "{content}");
+        let moved = r.warnings.iter().any(|w| w.contains("went to that art's layer as a hidden object"));
+        assert_eq!(moved, opacity < 1.0, "{content}");
         let own = r.document.layers.iter().find(|l| l.name.as_deref() == Some("Off")).map_or(vec![], |l| clip_groups(l));
         assert_eq!(own, if opacity < 1.0 { vec![] } else { vec![((40.0, 40.0), 1)] }, "{content}");
     }

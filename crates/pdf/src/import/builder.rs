@@ -1,8 +1,8 @@
 use super::actual_text::ActualGlyph;
 use super::cid::{CidText, FontInfo, comparable, font_chars, identify_glyph, matching_face, replacement, unify_radical};
 use super::entry::{
-    AI_VIEW, CLIPS_LEFT_OUT, CONFLICTING_GLYPHS_NOTE, GLYPHS_PARTED, MAX_NESTED, OVERPRINT_UNREAD, OVERPRINT_ZERO_MODE, PATTERN_REUSE,
-    RESHAPED_TEXT_NOTE, TEXT_LINE_OUTLINES, TEXT_OUTLINES, TOO_MANY_OBJECTS, UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE, UNSORTED,
+    AI_VIEW, CLIPS_LEFT_OUT, CONFLICTING_GLYPHS_NOTE, GLYPHS_PARTED, HIDDEN_ART_MOVED, MAX_NESTED, OVERPRINT_UNREAD, OVERPRINT_ZERO_MODE,
+    PATTERN_REUSE, RESHAPED_TEXT_NOTE, TEXT_LINE_OUTLINES, TEXT_OUTLINES, TOO_MANY_OBJECTS, UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE, UNSORTED,
     WITHHELD_ART_PRINTS, max_objects,
 };
 use super::reshaped;
@@ -382,8 +382,8 @@ impl<'p> Builder<'p> {
 
     /// Keep `art`, each drawn in its group of `drawn`, in one object on the layer of
     /// [`Self::frame_group`], when it is mixed ([`Self::is_mixed`]): its art on hidden layers is
-    /// hidden, also inside its clip groups, and art that prints there but not on its own layer is
-    /// warned about.
+    /// hidden, also inside its clip groups. The import warns about that art, and about art that
+    /// prints there but not on its own layer.
     fn keep_whole(&mut self, art: &mut [Arc<Node>], drawn: &[Option<usize>]) {
         if !self.is_mixed(art, drawn) {
             return;
@@ -394,6 +394,9 @@ impl<'p> Builder<'p> {
         }
         if shows.contains(&Shows::Printed) && shows.contains(&Shows::OnScreen) {
             self.warn(WITHHELD_ART_PRINTS);
+        }
+        if shows.contains(&Shows::Nowhere) && shows.iter().any(|s| *s != Shows::Nowhere) {
+            self.warn(HIDDEN_ART_MOVED);
         }
         for n in art {
             if let Some(m) = self.mixed.remove(&n.id)
@@ -2514,7 +2517,8 @@ fn shared_opacity(runs: &[GlyphRun]) -> Option<f32> {
 /// the object. An element of a PDF knockout group knocks out all of the area it paints, whatever its
 /// constant alpha (ISO 32000-1, 11.6.4.4; the reader does not report `/AIS`). An object's opacity does
 /// not lessen what it knocks out, and that of its fills, strokes and contents does. Different opacities
-/// stay where they are.
+/// stay where they are. Hidden art in a clip group doesn't count, and keeps its opacity as far as the
+/// group's lets it.
 fn lift_opacity(n: &mut Node) {
     fn shared(mut opacities: impl Iterator<Item = f32>) -> Option<f32> {
         let first = opacities.next().filter(|o| *o < 1.0)?;
@@ -2523,8 +2527,11 @@ fn lift_opacity(n: &mut Node) {
     if let NodeKind::Group { children, clip: true } = &mut n.kind {
         let Some((_, art)) = children.split_first_mut() else { return };
         art.iter_mut().for_each(|c| lift_opacity(Arc::make_mut(c)));
-        if let Some(opacity) = shared(art.iter().map(|c| c.opacity)) {
-            art.iter_mut().for_each(|c| Arc::make_mut(c).opacity = 1.0);
+        if let Some(opacity) = shared(art.iter().filter(|c| c.visible).map(|c| c.opacity)) {
+            for c in art {
+                let c = Arc::make_mut(c);
+                c.opacity = (c.opacity / opacity).min(1.0);
+            }
             n.opacity *= opacity;
         }
     } else if let Some(opacity) = shared(n.appearance.items.iter().map(AppearanceItem::opacity)) {
@@ -2741,6 +2748,25 @@ mod tests {
             (g.knockout, g.visible) = (Knockout::On, false);
             let elements = b.knockout_elements(vec![Arc::new(g)]);
             assert_eq!(elements.iter().map(|n| (n.opacity, n.visible)).collect::<Vec<_>>(), [(0.5, false), (0.25, false)]);
+        });
+    }
+
+    /// Hidden art in a clip group doesn't keep the opacity its visible art shares from the group, and
+    /// visible art of another opacity does.
+    #[test]
+    fn hidden_art_does_not_keep_the_opacity_of_a_clip_group_from_it() {
+        with_builder(9, usize::MAX, |b| {
+            for (visible, group, art) in [(false, 0.5, [1.0, 1.0]), (true, 1.0, [1.0, 0.5])] {
+                let mut opaque = b.outline_node(GlyphRun { opacity: 1.0, ..glyph(0, true, false) }).unwrap();
+                opaque.visible = visible;
+                let half = b.outline_node(glyph(1, true, false)).unwrap();
+                let clip = b.clip_node(&Rect::new(0.0, 0.0, 40.0, 40.0).to_path(0.1), FillRule::NonZero);
+                let children = [clip, opaque, half].map(Arc::new).to_vec();
+                let mut n = Node::new(b.id(), NodeKind::Group { children, clip: true });
+                lift_opacity(&mut n);
+                let lifted: Vec<f32> = n.children().unwrap().iter().skip(1).map(|c| c.opacity).collect();
+                assert_eq!((n.opacity, lifted), (group, art.to_vec()), "visible: {visible}");
+            }
         });
     }
 
