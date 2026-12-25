@@ -15476,8 +15476,8 @@ the box's own width and `sy` along its height, and `"vertical"` and `"horizontal
 Object › Transform › Reset Bounding Box squares the box to the page. Any other `basis` is an error, and nothing changes.
 `origin` is a page point and a numeric `axis` is a line on the page at that angle, with either `basis`. Without `origin`,
 `pivot?: "page"|"box"` picks the center to act about, by default the one that `basis` names: `"page"` is the center of
-the selection's bounds square to the page, which X, Y, W and H measure, so a flip leaves those bounds in place, and
-`"box"` is the center of the turned box. The journal entry records `pivot: "page"`, and a saved step without `pivot` acts
+the selection's bounds square to the page, which X, Y, W and H measure, and a flip along the page's horizontal or vertical
+axis leaves those bounds in place, which a flip about a line at another angle may not; `"box"` is the center of the turned box. The journal entry records `pivot: "page"`, and a saved step without `pivot` acts
 about the center of the turned box, as it did when it was recorded. With `basis: "box"`, selections whose objects stand at different angles, and anchors selected with Direct Selection, use the page's axes; with
 `copy` or with `objects: false`, the whole objects or their pattern tiles transform, along the box. The journal entry
 records the `basis` used, so a recorded action replays in the same frame; a saved step without `basis` plays along the
