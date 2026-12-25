@@ -5,10 +5,12 @@
 //! - Copy offers text, SVG, PDF and PNG together on every platform, and on Windows an enhanced
 //!   metafile (`CF_ENHMETAFILE`) and an opaque bitmap beside them; Windows names PDF both
 //!   `Portable Document Format` and `application/pdf`.
-//! - Paste reads text, SVG, PDF, EPS, a bitmap (a PNG as its bytes, any other bitmap as pixels) and,
-//!   on Windows, an enhanced metafile. Files copied in a file manager paste first, as the first one
-//!   that is art (SVG, PDF, EPS, a metafile, a DXF or DWG drawing, an HP-GL plot file or a bitmap),
-//!   told from its first bytes; a file of more than 64 MiB is skipped before it is read.
+//! - Paste reads text, SVG, PDF, EPS, a bitmap (a PNG as its bytes, any other bitmap as pixels)
+//!   and, on Windows, an enhanced metafile, and FreeHand's own data and legacy `.ai` paths under
+//!   the names registered for them ([`vectorcraft_ui_egui::sysclip::register_formats`]).
+//!   Files copied in a file manager paste first, as the first one that is art (SVG, PDF, EPS, a
+//!   metafile, a DXF or DWG drawing, an HP-GL plot file or a bitmap), told from its first bytes; a
+//!   file of more than 64 MiB is skipped before it is read.
 //! - Windows: a paste the user gives captures the clipboard's offer (its sequence, owner and
 //!   formats) and reads it on the thread that runs its work, so an app that renders its data only
 //!   when asked for it keeps that thread waiting, not the window. The paste fails when another
@@ -28,7 +30,7 @@ use craft::platform::clipboard::{
     ClipboardBackend, ClipboardError, ClipboardImage, Flavor, LaterRead, ProcessWide, SystemClipboard, TryLaterRead, URI_LIST,
 };
 use vectorcraft_engine::cmd::clipboard::{BITMAP, COPIES, FILE_HEAD, Flavour, PNG, TEXT, file_flavour};
-use vectorcraft_ui_egui::sysclip::CLIPBOARD_LIMITS;
+use vectorcraft_ui_egui::sysclip::{CLIPBOARD_LIMITS, FORMATS_ONLY};
 #[cfg(windows)]
 use vectorcraft_ui_egui::sysclip::{ClipboardReadError, DeferredClipboardRead};
 
@@ -232,10 +234,10 @@ impl<B: ClipboardBackend> ProcessWide for Clipboard<B> {
 }
 
 /// `mimes` with a PNG asked for before any bitmap, so a PNG comes as its bytes rather than as
-/// decoded pixels.
+/// decoded pixels, and without [`FORMATS_ONLY`].
 fn asked<'a>(mimes: &[&'a str]) -> Vec<&'a str> {
     let mut asked = Vec::with_capacity(mimes.len() + 1);
-    for &mime in mimes {
+    for &mime in mimes.iter().filter(|m| **m != FORMATS_ONLY) {
         if mime == BITMAP && !mimes.contains(&PNG) && !asked.contains(&PNG) {
             asked.push(PNG);
         }
@@ -290,9 +292,10 @@ fn within_limit(f: Flavor, limit: u64) -> Result<Flavor, ClipboardError> {
 const MAX_URIS: usize = 1024;
 
 /// Whether a paste of one of `mimes` can take a copied file: one of them is neither text, nor a
-/// copy ([`COPIES`]), which no file is, nor the list of the files itself ([`URI_LIST`]).
+/// copy ([`COPIES`]), which no file is, nor the list of the files itself ([`URI_LIST`]), and none is
+/// [`FORMATS_ONLY`].
 fn takes_files(mimes: &[&str]) -> bool {
-    mimes.iter().any(|&m| m != TEXT && m != URI_LIST && !COPIES.contains(&m))
+    !mimes.contains(&FORMATS_ONLY) && mimes.iter().any(|&m| m != TEXT && m != URI_LIST && !COPIES.contains(&m))
 }
 
 /// The copied files `list` reads when a paste of `mimes` can take one ([`takes_files`]), with the
@@ -538,7 +541,7 @@ mod win {
     use clipboard_win::{formats, options::NoClear, raw};
     use craft::platform::clipboard::{CRAFT_OBJECTS, ClipboardSession, EMF, EPS, PDF, SVG, SystemClipboard};
     use eframe::{WindowsClipboardOutput, WindowsClipboardPublication};
-    use vectorcraft_ui_egui::sysclip::VECTORCRAFT_CLIP;
+    use vectorcraft_ui_egui::sysclip::registered_format;
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
     use super::{
@@ -813,9 +816,8 @@ mod win {
             PDF => &["Portable Document Format", "application/pdf"],
             EPS => &["Encapsulated PostScript", "application/postscript"],
             PNG => &["PNG"],
-            mime if mime == VECTORCRAFT_CLIP.mime => std::slice::from_ref(&VECTORCRAFT_CLIP.windows),
             mime if mime == CRAFT_OBJECTS.mime => &[CRAFT_OBJECTS.windows],
-            _ => &[],
+            mime => registered_format(mime).map_or(&[], |format| std::slice::from_ref(&format.windows)),
         };
         names.iter().filter_map(|n| raw::register_format(n)).map(NonZeroU32::get)
     }
@@ -1261,6 +1263,29 @@ mod tests {
         assert_eq!(asked(&[TEXT, BITMAP]), [TEXT, PNG, BITMAP]);
         assert_eq!(asked(&[PNG, TEXT, BITMAP]), [PNG, TEXT, BITMAP]);
         assert_eq!(asked(&[SVG, TEXT]), [SVG, TEXT]);
+        assert_eq!(asked(&[FORMATS_ONLY, EMF, BITMAP]), [EMF, PNG, BITMAP]);
+    }
+
+    /// A read of the clipboard's own formats, as after a copied `.eps` that can't be read, takes no
+    /// copied file: the next one is another picture. A user's paste of the two reports the first.
+    #[test]
+    fn a_copied_file_that_cannot_be_read_does_not_give_way_to_the_next() {
+        let d = dir("next");
+        let (eps, plot) = (d.path().join("logo.eps"), d.path().join("part.plt"));
+        std::fs::write(&eps, "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 10 10\n%%EndComments\nfrobnicate\n").unwrap();
+        std::fs::write(&plot, "IN;SP1;PA0,0;PD1016,0;PU;").unwrap();
+        let mut cb = fake_clipboard(Fake { files: Some(vec![eps, plot]), flavors: vec![Flavor::new(EMF, vec![1])], ..Fake::default() });
+        assert_eq!(read_mime(&mut cb, &PASTE_ORDER).as_deref(), Some(EPS));
+        assert_eq!(read_mime(&mut cb, &[FORMATS_ONLY, EMF]).as_deref(), Some(EMF));
+        cb.system.flavors.clear();
+        assert_eq!(read_mime(&mut cb, &[FORMATS_ONLY, EMF]), None);
+        assert!(cb.try_read_later(&[FORMATS_ONLY, EMF], u64::MAX).unwrap().is_none());
+
+        let services = vectorcraft_ui_egui::Services { clipboard: Some(Box::new(cb)), ..Default::default() };
+        let mut app = vectorcraft_ui_egui::VectorcraftApp::new(vectorcraft_engine::Session::new(), services);
+        app.run("file.new", serde_json::json!({"width": 400, "height": 300})).unwrap();
+        let error = app.run("edit.paste", serde_json::json!({})).unwrap_err();
+        assert!(error.contains("frobnicate"), "{error}");
     }
 
     /// The pixels of a `CF_DIBV5` read as the BMP file it is the body of.

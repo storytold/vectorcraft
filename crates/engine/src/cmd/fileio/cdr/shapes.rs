@@ -21,6 +21,18 @@ const MAX_DEPTH: usize = 256;
 /// line width of 0 (`crates/pdf/src/import/state.rs`).
 const HAIRLINE: f64 = 0.25;
 
+#[cfg(test)]
+thread_local! {
+    /// How many swatch names [`Builder::finish_swatches`] has read or looked up on this thread.
+    static NAMES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts one swatch name read or looked up, for the tests.
+fn count_name() {
+    #[cfg(test)]
+    NAMES.with(|n| n.set(n.get() + 1));
+}
+
 pub(super) struct Builder {
     pub(super) doc: Document,
     /// What mapping left out, as the reader's warning kinds.
@@ -44,6 +56,8 @@ pub(super) struct Builder {
     /// of the use it was worked out from (`None`: the file stores no color for it).
     spots: Vec<(String, Color, Option<f32>)>,
     spot_index: HashMap<String, usize>,
+    /// Paints of spot colors past [`super::MAX_SPOTS`] became process colors.
+    pub(super) spots_cut: bool,
     /// The bitmaps already stored in the document.
     pub(super) bitmaps: super::bitmaps::Stored,
     /// The addresses of the bitmaps stored in any colors.
@@ -92,6 +106,7 @@ impl Builder {
             rgb: 0,
             spots: Vec::new(),
             spot_index: HashMap::new(),
+            spots_cut: false,
             bitmaps: HashMap::new(),
             bitmaps_seen: HashSet::new(),
             recolored_left: super::bitmaps::MAX_RECOLORED_PIXELS,
@@ -357,11 +372,31 @@ impl Builder {
     }
 
     /// The spot colors the drawing used, as global spot swatches; a swatch of the same name the
-    /// document already has is kept as it is.
+    /// document already has is kept as it is. The paints of `doc` link to [`super::MAX_SPOTS`] at
+    /// most, and those no paint links to come in as far as that leaves room for them.
     pub(super) fn finish_swatches(&mut self, doc: &mut Document) {
         self.spot_index.clear();
+        // The names there are, looked up rather than searched for each spot color.
+        let mut have: HashSet<String> = doc
+            .swatches
+            .iter()
+            .map(|s| {
+                count_name();
+                s.name.clone()
+            })
+            .collect();
+        let (linked, cut) = doc.limit_linked_swatches(super::MAX_SPOTS);
+        self.spots_cut |= !cut.is_empty();
+        let mut room = super::MAX_SPOTS.saturating_sub(linked.len());
         for (name, color, _) in std::mem::take(&mut self.spots) {
-            if !doc.swatches.iter().any(|s| s.name == name) {
+            if !linked.contains(&name) {
+                if room == 0 {
+                    continue;
+                }
+                room -= 1;
+            }
+            count_name();
+            if have.insert(name.clone()) {
                 doc.swatches.push(Swatch { name, paint: Paint::solid(color), global: true, spot: true });
             }
         }
@@ -593,6 +628,90 @@ mod tests {
             let swatch = doc.swatches.iter().find(|s| &s.name == name).unwrap();
             assert!(swatch.spot && swatch.global, "{name}: {swatch:?}");
         }
+    }
+
+    /// A drawing with a rectangle filled with each of `fills`, front to back.
+    fn filled(fills: impl IntoIterator<Item = cd::Color>) -> cd::Drawing {
+        let rect = |c| {
+            cd::Object::Shape(Box::new(cd::Shape::new(Geometry::Rect { w: 10.0, h: 10.0, radii: [0.0; 4] }, cd::Matrix::IDENTITY, Some(c), None)))
+        };
+        let objects = fills.into_iter().map(rect).collect();
+        let layer = cd::Layer { name: "L".into(), kind: cd::LayerKind::Drawing, flags: cd::Flags::default(), objects, guides: vec![] };
+        cd::Drawing {
+            version: 1300,
+            page_size: None,
+            pages: vec![cd::Page { size: None, layers: vec![layer] }],
+            master: vec![],
+            guides: vec![],
+            warnings: vec![],
+            left_out: Default::default(),
+        }
+    }
+
+    fn ink(i: usize, tint: f32) -> cd::Color {
+        cd::Color::Spot { name: format!("Ink {i}"), tint, look: Some([1.0, 0.0, 0.0]) }
+    }
+
+    /// Adding the spot swatches reads the name of each swatch of the document and of each spot
+    /// color once.
+    #[test]
+    fn each_swatch_name_is_read_once_to_add_the_spot_colors() {
+        const SPOTS: usize = 300;
+        let before = NAMES.with(std::cell::Cell::get);
+        let doc = Builder::new().document(&filled((0..SPOTS).map(|i| ink(i, 1.0))));
+        let read = NAMES.with(std::cell::Cell::get) - before;
+        assert_eq!(doc.swatches.iter().filter(|s| s.spot).count(), SPOTS);
+        assert_eq!(read, doc.swatches.len());
+    }
+
+    /// Past the limit on spot colors a use keeps the color it shows, with no swatch, and the
+    /// document opens with a warning; the uses of the colors kept still link to their swatches.
+    #[test]
+    fn spot_colors_past_the_limit_open_as_process_colors() {
+        let max = super::super::MAX_SPOTS;
+        let links = |spots: usize| {
+            let d = filled((0..spots).map(|i| ink(i, 0.5)));
+            let (doc, warnings, _) = super::super::build(&d, super::super::note, super::super::PAGES_CUT, super::super::BITMAPS_CUT);
+            let names: HashSet<&str> = doc.swatches.iter().filter(|s| s.spot).map(|s| s.name.as_str()).collect();
+            let layer = doc.layers.first().unwrap().children().unwrap();
+            let mut plain = 0;
+            for n in layer {
+                let [AppearanceItem::Fill(f)] = n.appearance.items.as_slice() else { panic!("{:?}", n.appearance.items) };
+                match &f.paint {
+                    Paint::Solid { swatch: Some(name), tint, .. } => {
+                        assert!(names.contains(name.as_str()), "{name}");
+                        assert_eq!(*tint, 0.5);
+                    }
+                    p => {
+                        assert_eq!(*p, Paint::solid(Color::rgb(1.0, 0.0, 0.0).tinted(0.5)));
+                        plain += 1;
+                    }
+                }
+            }
+            (names.len(), plain, warnings.iter().any(|w| w == super::super::SPOTS_CUT))
+        };
+        assert_eq!(links(max), (max, 0, false));
+        assert_eq!(links(max + 2), (max, 2, true));
+    }
+
+    /// Spot colors that no paint of the document links to, as those of pages left out, take no
+    /// room from the ones that art uses, and come in as far as there is room left.
+    #[test]
+    fn spot_colors_without_a_paint_leave_room_for_the_others() {
+        let max = super::super::MAX_SPOTS;
+        let last = format!("Ink {max}");
+        let mut b = Builder::new();
+        // Paints made and then left out of the document, as those of a pattern that opens as an image.
+        for i in 0..max {
+            b.paint(&ink(i, 1.0));
+        }
+        let doc = b.document(&filled([ink(max, 1.0)]));
+        let node = &doc.layers.first().unwrap().children().unwrap()[0];
+        let [AppearanceItem::Fill(f)] = node.appearance.items.as_slice() else { panic!("{:?}", node.appearance.items) };
+        assert_eq!(f.paint, Paint::Solid { color: Color::rgb(1.0, 0.0, 0.0), swatch: Some(last.clone()), tint: 1.0 });
+        assert!(!b.spots_cut);
+        let spots: Vec<&str> = doc.swatches.iter().filter(|s| s.spot).map(|s| s.name.as_str()).collect();
+        assert_eq!((spots.len(), spots.last().copied()), (max, Some(last.as_str())));
     }
 
     /// Copies of master art onto the pages take from the budget by their objects, subpaths and

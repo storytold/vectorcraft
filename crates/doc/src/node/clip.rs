@@ -334,10 +334,17 @@ impl Node {
     /// those pieces into groups: each part is then that group keeping only the pieces of those fills
     /// or strokes.
     pub fn clip_paint(&self) -> ClipPaint {
+        self.clip_paint_on(false)
+    }
+
+    /// [`Self::clip_paint`]. In a document separated for one plate (`plate`), an overprinting fill or
+    /// stroke without a paint counts as one that paints: it puts no ink on that plate
+    /// ([`crate::PatternDef::stand_in_paint`]).
+    pub(crate) fn clip_paint_on(&self, plate: bool) -> ClipPaint {
         use crate::appearance::AppearanceItem;
         let item = |fill: bool, i: &AppearanceItem| match i {
-            AppearanceItem::Fill(f) => fill && f.visible && !f.paint.is_none(),
-            AppearanceItem::Stroke(s) => !fill && s.visible && !s.paint.is_none() && s.width > 0.0,
+            AppearanceItem::Fill(f) => fill && f.visible && (!f.paint.is_none() || (plate && f.overprint)),
+            AppearanceItem::Stroke(s) => !fill && s.visible && (!s.paint.is_none() || (plate && s.overprint)) && s.width > 0.0,
         };
         if matches!(self.kind, NodeKind::Group { clip: false, .. }) && self.extras().clip_pieces {
             let part = |fill: bool| {
@@ -462,7 +469,8 @@ fn transforms_paint(effects: &[crate::Effect]) -> bool {
 
 /// `n`, a group of a clipping path's pieces or one of them, keeping only the pieces of its fills
 /// (`fill`) or of its strokes, at every depth of the groups an effect put them in; `None` when it
-/// holds none. `paints` is set when one of the kept fills or strokes paints.
+/// holds none. A hidden stroke beside a fill, whose width an effect around the pieces takes, makes no
+/// piece of a stroke. `paints` is set when one of the kept fills or strokes paints.
 fn pieces_of(n: &Node, fill: bool, paints_item: &dyn Fn(&crate::appearance::AppearanceItem) -> bool, paints: &mut bool) -> Option<Node> {
     use crate::appearance::AppearanceItem;
     if let NodeKind::Group { children, clip: false } = &n.kind {
@@ -477,7 +485,12 @@ fn pieces_of(n: &Node, fill: bool, paints_item: &dyn Fn(&crate::appearance::Appe
         return Some(m);
     }
     let items = &n.appearance.items;
-    if !items.iter().any(|i| matches!(i, AppearanceItem::Fill(_)) == fill) {
+    let filled = items.iter().any(AppearanceItem::is_fill);
+    let held = |i: &AppearanceItem| match i {
+        AppearanceItem::Fill(_) => fill,
+        AppearanceItem::Stroke(s) => !fill && (s.visible || !filled),
+    };
+    if !items.iter().any(held) {
         return None;
     }
     *paints |= items.iter().any(paints_item);

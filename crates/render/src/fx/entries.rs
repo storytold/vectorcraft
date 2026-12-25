@@ -8,6 +8,7 @@ use super::{
     Affine, AppearanceItem, Arc, BezPath, Channels, Cms, DefaultHasher, FillRule, Hash, Hasher, Node, NodeId, NodeKind, PathEl, Point, RasterFx,
     Rect, Size, Weak, effects,
 };
+use crate::pattern::Nesting;
 
 /// What [`Renderer::raster_fx`] paints effects around.
 pub(super) struct Content<'a> {
@@ -199,6 +200,12 @@ impl StagePlaces {
     pub(super) fn holds(&self, group: &Arc<Node>) -> bool {
         matches!(self.group.get(), Some(Some(g)) if Arc::ptr_eq(g, group))
     }
+
+    /// Whether `a` is the stage and is not kept across frames, so that its places share what is made
+    /// of it.
+    pub(super) fn is_unkept_stage(&self, a: &Arc<Node>) -> bool {
+        !self.kept && Arc::ptr_eq(&self.stage, a)
+    }
 }
 
 /// The band pixels of a [`Kept`] image.
@@ -297,15 +304,15 @@ pub(super) enum KeptImage {
     /// The image on its own grid, as [`Renderer::rasterize_image`] makes it, and the images in the
     /// content that failed to decode while it was made: each draw of the image from here counts
     /// them again ([`crate::paint::DecodeFailures::count_again`]).
-    /// The remaining values record omitted images, draft fallback pixels, a stroke lobe fallback,
+    /// The remaining values record omitted images, the pattern tiles drawn, a stroke lobe fallback,
     /// contour fallbacks and band fallbacks, including whether they depend on the frame's allowance.
-    Grid(std::rc::Rc<(Vec<u8>, usize, usize)>, crate::paint::DecodeFailures, bool, bool, bool, usize, u64, bool),
+    Grid(std::rc::Rc<(Vec<u8>, usize, usize)>, crate::paint::DecodeFailures, bool, Nesting, bool, usize, u64, bool),
     /// An image over [`Renderer::rasterize_image`]'s limits: the content's raster with the
     /// Rasterize applied, as the first draw made it, and the transform from its pixels to
-    /// document space. The remaining values record decode failures, omitted images, draft fallback
-    /// pixels, a stroke lobe fallback, contour fallbacks and band fallbacks, including whether they
-    /// depend on the frame's allowance.
-    Raster(Arc<vello_cpu::Pixmap>, Affine, crate::paint::DecodeFailures, bool, bool, bool, usize, u64, bool),
+    /// document space. The remaining values record decode failures, omitted images, the pattern
+    /// tiles drawn, a stroke lobe fallback, contour fallbacks and band fallbacks, including whether
+    /// they depend on the frame's allowance.
+    Raster(Arc<vello_cpu::Pixmap>, Affine, crate::paint::DecodeFailures, bool, Nesting, bool, usize, u64, bool),
 }
 
 /// A cached shadow / glow raster: premultiplied, already tinted and faded, positioned relative to
@@ -337,6 +344,8 @@ pub(crate) struct ShadowEntry {
     pub(super) failed: crate::paint::DecodeFailures,
     /// Whether a trimmed stroke fell back to keeping its lobes in the silhouette.
     pub(super) lobe_fallback: bool,
+    /// The pattern tiles in the silhouette.
+    pub(super) nesting: Nesting,
     /// How many Rasterize band fallbacks each reuse of this shadow reports.
     pub(super) rasterize_band_fallbacks: u64,
     /// The banded request, the reach of effects above the shadow, and their crop.
@@ -356,8 +365,8 @@ pub(crate) struct ShadowEntry {
 /// A shadow or glow raster ready to draw ([`Renderer::draw_shadow`]).
 pub(super) struct Shadow {
     pub(super) image: std::sync::Arc<vello_cpu::Pixmap>,
-    /// Whether the silhouette contains draft fallback pixels.
-    pub(super) showed_still: bool,
+    /// The pattern tiles in the silhouette.
+    pub(super) nesting: Nesting,
     /// Whether the silhouette depends on the frame's remaining Rasterize band work.
     pub(super) band_work_fallback: bool,
     /// Raster to view pixels.

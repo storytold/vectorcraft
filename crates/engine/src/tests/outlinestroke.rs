@@ -256,6 +256,8 @@ fn the_live_effect_outlines_the_stroke_it_sits_on() {
     let ctx = vectorcraft_render::effects::GeomContext::of(n);
     let g = vectorcraft_render::effects::apply_geometry_with(&n.appearance.effects, n.path_data().unwrap(), Rect::new(0.0, 50.0, 100.0, 50.0), &ctx);
     assert!(close(g.bounds().unwrap(), Rect::new(0.0, 49.0, 100.0, 51.0), 0.01), "{:?}", g.bounds());
+    let area = craft_pathops::area(&g, FillRule::NonZero).abs();
+    assert!(near(area, 200.0, 0.1), "the outline fills its box: {area}");
 }
 
 /// A 400 pt circle around (300, 300) with no fill and a black 20 pt stroke, selected, after five
@@ -732,11 +734,11 @@ fn expand_appearance_refuses_incomplete_pattern_renders() {
     for (effect, params) in [("blur.gaussian", json!({"radius": 3})), ("addon.color.halftone", json!({"frequency": 6, "clip": false}))] {
         let mut s = session();
         let id = NodeId(s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 72, "height": 72})).unwrap()["id"].as_u64().unwrap());
-        s.edit("Create four nested pattern tiles", |d, _| {
+        s.edit("Create five nested pattern tiles", |d, _| {
             let pattern = |depth| Paint::Pattern { pattern: format!("Tile {depth}"), xf: craft_geom::Affine::IDENTITY };
             let tile = Rect::new(0.0, 0.0, 12.0, 12.0);
-            for depth in (1..=4).rev() {
-                let paint = if depth == 4 { Paint::solid(Color::BLACK) } else { pattern(depth + 1) };
+            for depth in (1..=5).rev() {
+                let paint = if depth == 5 { Paint::solid(Color::BLACK) } else { pattern(depth + 1) };
                 let member = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(tile), Appearance::basic(paint, Paint::None, 0.0));
                 d.patterns.push(PatternDef::new(&format!("Tile {depth}"), vec![Arc::new(member)]));
             }

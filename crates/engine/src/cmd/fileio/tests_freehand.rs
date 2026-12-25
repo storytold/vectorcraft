@@ -203,6 +203,27 @@ fn a_placed_image_that_cannot_be_decoded_leaves_the_rest_of_the_drawing() {
     assert_eq!(paths, 1);
 }
 
+#[test]
+fn a_blend_opens_live_with_its_steps_between_its_objects() {
+    use vectorcraft_doc::NodeKind;
+
+    let (doc, warnings) = freehand::import(&vectorcraft_freehand::synth::blend_of_groups(9)).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let layer = doc.layers[0].children().unwrap();
+    let [blend, triangle] = layer.as_slice() else { panic!("{layer:?}") };
+    assert!(matches!(triangle.kind, NodeKind::Path { .. }), "{:?}", triangle.kind);
+    let NodeKind::Blend { children, spec } = &blend.kind else { panic!("{:?}", blend.kind) };
+    assert_eq!(blend.knockout, vectorcraft_doc::Knockout::On, "translucent steps do not show through each other");
+    let boxes: Vec<_> = vectorcraft_doc::live::blend_expand(children, spec).iter().map(|n| n.geometric_bounds().unwrap()).collect();
+    let [first, .., last] = boxes.as_slice() else { panic!("{boxes:?}") };
+    assert_eq!(boxes.len(), 5, "two groups and three steps");
+    assert!(last.x0 > first.x1, "the groups stand apart: {boxes:?}");
+    for (i, found) in boxes.iter().enumerate() {
+        let wanted = *first + (last.origin() - first.origin()) * (i as f64 / 4.0);
+        assert!((found.origin() - wanted.origin()).hypot() < 1e-6 && (found.size() - wanted.size()).to_vec2().hypot() < 1e-6, "step {i}: {found:?}");
+    }
+}
+
 fn walk(n: &vectorcraft_doc::Node, f: &mut impl FnMut(&vectorcraft_doc::Node)) {
     f(n);
     if let Some(kids) = n.children() {
@@ -210,6 +231,79 @@ fn walk(n: &vectorcraft_doc::Node, f: &mut impl FnMut(&vectorcraft_doc::Node)) {
             walk(kid, f);
         }
     }
+}
+
+/// The line and the arrowhead outlines each stroke of `doc` paints, in the order the file stores them.
+fn painted_strokes(doc: &vectorcraft_doc::Document) -> Vec<(kurbo::BezPath, Vec<kurbo::BezPath>)> {
+    let mut out = Vec::new();
+    walk(&doc.layers[0], &mut |n| {
+        if let vectorcraft_doc::NodeKind::Path { path, .. } = &n.kind
+            && let Some(stroke) = n.appearance.stroke()
+        {
+            let line = path.to_bezpath();
+            let pieces = vectorcraft_doc::arrow::stroke_pieces(&line, stroke);
+            out.push((pieces.line.into_owned(), pieces.heads.into_iter().map(|head| head.outline).collect()));
+        }
+    });
+    out
+}
+
+/// The art is taller above its middle than below it, so a head that is mirrored, turned the wrong way
+/// or measured from the wrong end lands somewhere else.
+#[test]
+fn freehand_arrowheads_stand_past_the_ends_of_a_line_that_keeps_its_length() {
+    use kurbo::{Rect, Shape};
+
+    let bytes = vectorcraft_freehand::synth::arrow_lines(5, &[[-0.25, 0.5], [1.0, 0.0], [-0.25, -0.25]], 9);
+    let (doc, warnings) = freehand::import(&bytes).unwrap();
+    assert_eq!(
+        warnings,
+        ["FreeHand: arrowheads were sized by the width of their line, and can be a little larger or smaller than in the drawing (4)."]
+    );
+    // On lines 2 pt wide, from 20 to 120 across: the tip is 8 pt past the end, and the back 2 pt before it.
+    let start = |y: f64| Rect::new(12.0, y - 2.0, 22.0, y + 4.0);
+    let end = |y: f64| Rect::new(118.0, y - 4.0, 128.0, y + 2.0);
+    let expected = [(80.0, vec![start(80.0)]), (70.0, vec![end(70.0)]), (60.0, vec![start(60.0), end(60.0)]), (50.0, vec![])];
+    let painted = painted_strokes(&doc);
+    assert_eq!(painted.len(), 5);
+    let near = |got: Rect, want: Rect| {
+        let off = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1];
+        assert!(off.iter().all(|d| d.abs() < 1e-3), "{got:?}, not {want:?}");
+    };
+    for ((line, heads), (y, wanted)) in painted.iter().zip(expected) {
+        near(line.bounding_box(), Rect::new(20.0, y, 120.0, y));
+        assert_eq!(heads.len(), wanted.len(), "the line at {y}");
+        for (head, want) in heads.iter().zip(wanted) {
+            near(head.bounding_box(), want);
+        }
+    }
+    assert!(painted[4].1.is_empty(), "a closed path has no ends");
+}
+
+#[test]
+fn a_freehand_arrowhead_past_the_limits_is_left_off_with_a_warning() {
+    // 20 units are 80 line widths, and an arrowhead has room for 64.
+    let bytes = vectorcraft_freehand::synth::arrow_lines(5, &[[-0.25, 0.5], [20.0, 0.0], [-0.25, -0.5]], 9);
+    let (doc, warnings) = freehand::import(&bytes).unwrap();
+    assert_eq!(warnings, ["FreeHand: arrowheads that are too large or have too many points were left off (4)."]);
+    let painted = painted_strokes(&doc);
+    assert_eq!(painted.len(), 5);
+    assert!(painted.iter().all(|(line, heads)| heads.is_empty() && !line.elements().is_empty()));
+}
+
+/// Art that lies wholly on the line's side of 0, 0 still ends the line at 0, 0.
+#[test]
+fn a_freehand_arrowhead_that_ends_before_its_line_leaves_the_line_whole() {
+    use kurbo::Shape;
+
+    let bytes = vectorcraft_freehand::synth::arrow_lines(5, &[[-2.0, 0.5], [-1.0, 0.0], [-2.0, -0.5]], 9);
+    let (doc, _) = freehand::import(&bytes).unwrap();
+    let painted = painted_strokes(&doc);
+    let (line, heads) = &painted[1];
+    assert!((line.bounding_box().x1 - 120.0).abs() < 1e-3);
+    let head = heads.first().expect("an end").bounding_box();
+    // One unit is 8 pt on a line 2 pt wide.
+    assert!((head.x0 - 104.0).abs() < 1e-3 && (head.x1 - 112.0).abs() < 1e-3, "{head:?}");
 }
 
 #[test]
@@ -240,6 +334,19 @@ fn freehand_is_readable_and_not_writable() {
     assert!(s.execute("document.export", &json!({"format":"freehand"})).is_err());
     let sniffed = open_bytes(&mut s, "renamed.bin", &vectorcraft_freehand::synth::demo(), None).unwrap();
     assert_eq!(sniffed["format"], "freehand");
+}
+
+#[test]
+fn a_freehand_drawing_in_a_macbinary_file_opens_by_any_name() {
+    let file = vectorcraft_freehand::synth::macbinary(b"Drawing", &vectorcraft_freehand::synth::demo_at(11));
+    for name in ["drawing.fh11", "renamed.bin"] {
+        let mut s = Session::new();
+        let opened = open_bytes(&mut s, name, &file, None).unwrap();
+        assert_eq!(opened["format"], "freehand", "{name}");
+    }
+    // The same wrapper around something else is not taken for a drawing.
+    let other = vectorcraft_freehand::synth::macbinary(b"FreeHand11 notes", b"plain text");
+    assert!(detect("renamed.bin", &other).is_none());
 }
 
 #[test]

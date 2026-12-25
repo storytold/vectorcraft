@@ -28,6 +28,9 @@ use crate::{CacheKey, VectorcraftApp};
 /// Whose render a pane draws: its document's uid and its view's number.
 type Slot = (u64, u32);
 
+/// The size of the area a view was fitted to, and the zoom and center the fit gave.
+pub(crate) type Fit = (egui::Vec2, f64, Point);
+
 /// The key of a pane's picture in the [`Thumbnails`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct PaneKey {
@@ -92,9 +95,8 @@ pub struct Panes {
     /// The slots of `last`'s windows, in the same order: which windows they were, as document
     /// indices shift when a document closes.
     last_slots: Vec<Option<Slot>>,
-    /// By slot: the size of the view's area its view was last fitted to in a pane, and the zoom and
-    /// center the fit gave.
-    fits: HashMap<Slot, (egui::Vec2, f64, Point)>,
+    /// By slot: its view's last fit in a pane.
+    fits: HashMap<Slot, Fit>,
     /// Where the dividers between the tiled panes lie.
     at: SplitAt,
     /// While the tiled panes draw, or the main window's pane while the current window floats: the art areas of the
@@ -104,6 +106,19 @@ pub struct Panes {
 }
 
 impl Panes {
+    /// The last fit of the view in `slot`, to give back to [`set_fit`](Panes::set_fit).
+    pub(crate) fn fit(&self, slot: Slot) -> Option<Fit> {
+        self.fits.get(&slot).copied()
+    }
+
+    /// Takes `fit` as the last fit of the view in `slot`.
+    pub(crate) fn set_fit(&mut self, slot: Slot, fit: Option<Fit>) {
+        match fit {
+            Some(fit) => self.fits.insert(slot, fit),
+            None => self.fits.remove(&slot),
+        };
+    }
+
     /// Forget every pane. The pictures go with the next frame that does not tile.
     fn clear(&mut self) {
         self.last.clear();
@@ -309,25 +324,30 @@ pub(crate) fn consolidate(app: &mut VectorcraftApp) -> Result<serde_json::Value,
     Ok(json!({"tiled": false, "floating": []}))
 }
 
+/// Forgets the panes of a document area that draws none. Tile ends when the last document closes.
+pub(crate) fn no_panes(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    if app.session.documents().is_empty() {
+        app.ui.tiled = false;
+    }
+    // The floating windows draw their panes from the same pictures.
+    if app.ui.floating.is_empty() {
+        thumbnails(ctx).retain(ctx, |_| false);
+        app.canvas.panes.fits.clear();
+    }
+    app.canvas.panes.last.clear();
+    app.canvas.panes.last_layer = None;
+    app.canvas.panes.last_slots.clear();
+}
+
 /// Draw the document area as panes while Tile is on and more than one window is under the tabs,
 /// outside the Home screen and Presentation Mode. False when it did not: the caller draws the
 /// canvas. The floating windows have no pane.
 pub(crate) fn tiled_area(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
-    if app.session.documents().is_empty() {
-        app.ui.tiled = false;
-    }
     let docked = crate::doc_windows::docked_windows(app);
     let n = docked.len();
     let tiling = app.ui.tiled && n > 1 && app.ui.screen_mode < 3 && !crate::menus::home_showing(app);
     if !tiling {
-        // The floating windows draw their panes from the same pictures.
-        if app.ui.floating.is_empty() {
-            thumbnails(ui.ctx()).retain(ui.ctx(), |_| false);
-            app.canvas.panes.fits.clear();
-        }
-        app.canvas.panes.last.clear();
-        app.canvas.panes.last_layer = None;
-        app.canvas.panes.last_slots.clear();
+        no_panes(app, ui.ctx());
         return false;
     }
     // The current window's pane is the canvas, unless it is a floating one.

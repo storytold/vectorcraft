@@ -365,6 +365,24 @@ impl Panel {
         self.after();
     }
 
+    /// Narrows the room until the tab named `name` has no room in its strip, then picks it in the strip's More tabs menu.
+    pub(crate) fn pick_hidden_tab(&mut self, name: &str) {
+        for step in (1_u8..=15).rev() {
+            self.room(vec2(f32::from(step) * 20.0, ROOM.y)).frame();
+            self.frame();
+            if !self.shows_role(name, Role::TAB) {
+                break;
+            }
+        }
+        assert!(!self.shows_role(name, Role::TAB), "no room is too narrow for the tab {name:?}");
+        self.click("More tabs");
+        self.frame();
+        self.click_menu_item(name);
+        // The menu closes.
+        self.advance(1.0);
+        self.frame();
+    }
+
     /// The center of the item named `name` of the open menu ([`Panel::menu_item`]).
     pub(crate) fn menu_item_center(&self, name: &str) -> Pos2 {
         self.aim(name, self.menu_item(name)).center()

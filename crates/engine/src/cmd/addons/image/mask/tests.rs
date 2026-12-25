@@ -1,7 +1,6 @@
 use craft_geom::Rect;
 use image::DynamicImage;
 use serde_json::{Value, json};
-use vectorcraft_color::cms::Model;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::color_mask::{ColorMask, MaskBackground};
 use vectorcraft_doc::{Document, ImageBlob, ImageObject, Node, NodeId, NodeKind};
@@ -692,8 +691,10 @@ fn convert_to_cmyk_leaves_a_masked_image_as_it_is() {
         assert_eq!(undo_len(&s), steps + usize::from(cmyk), "{back:?}");
         let d = doc(&s);
         assert_eq!(d.layers == before.layers, !cmyk, "{back:?}");
-        let [r, g, b, _] = Color::rgb8(0, 255, 0).in_model(Model::Cmyk).to_rgba8(1.0);
-        assert_eq!(mask_of(d, id).unwrap().colors, [if cmyk { [r, g, b] } else { [0, 255, 0] }], "{back:?}: the key color");
+        // The image's inks have 8 bits each, so its key color can be a level off.
+        let want = if cmyk { Color::rgb8(0, 255, 0).separated().to_rgba8(1.0) } else { [0, 255, 0, 255] };
+        let colors = &mask_of(d, id).unwrap().colors;
+        assert!(colors.len() == 1 && colors[0].iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 2), "{back:?}: the key color {colors:?}, not {want:?}");
         assert_eq!(d.images[&image_of(d, id).key].is_cmyk(), cmyk, "{back:?}");
         assert_eq!(drawn(d, id, 4, 4)[3], 255, "{back:?}");
         assert_eq!(s.execute(COLOR_MASK, &hide_white()).is_err(), cmyk, "{back:?}: a CMYK image can't be masked");

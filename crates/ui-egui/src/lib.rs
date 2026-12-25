@@ -39,6 +39,7 @@ pub mod agents;
 /// Apple events from other programs, for the macOS app (AppleScript).
 #[cfg(not(target_arch = "wasm32"))]
 pub mod apple_events;
+pub mod application_frame;
 pub mod artcraft_account;
 pub mod autosave;
 pub mod background;
@@ -111,6 +112,7 @@ pub mod shortcuts;
 pub mod state;
 pub mod stylus;
 pub mod sysclip;
+mod tab_picks;
 pub mod theme;
 pub mod thumb_worker;
 pub mod toolbar;
@@ -259,6 +261,9 @@ pub struct VectorcraftApp {
     /// VectorCraft Title Bar on Every Desktop is off, so the dialog says so under System Title Bar.
     /// Set by the desktop app from the frame decision when it opens the window; `false` elsewhere.
     pub desktop_keeps_frame: bool,
+    /// macOS: Window › Application Frame, as far as the host has taken the main window's frame away
+    /// ([`Self::set_frame_phase`]).
+    pub(crate) frame: application_frame::FrameState,
     /// The graphics adapter the window renders with ("name (backend)"), as the host reports it:
     /// shown in Help › About and `ui.inspect` for GPU bug reports. `None` when unknown.
     pub graphics_adapter: Option<String>,
@@ -448,11 +453,16 @@ pub struct VectorcraftApp {
     /// `ui.dialog.set` writes.
     pub(crate) pending_plugin_install: Option<dialogs::plugin::PendingInstall>,
     /// The file File › Open read that waits for the answer to its profile question
-    /// ([`dialogs::profile_mismatch`]), kept out of the dialog's fields.
-    pub(crate) pending_profile_open: Option<dialogs::profile_mismatch::PendingOpen>,
+    /// ([`dialogs::profile_mismatch`]), kept out of the dialog's fields. Boxed: it holds a whole
+    /// document, and this struct can lie on the stack.
+    pub(crate) pending_profile_open: Option<Box<dialogs::profile_mismatch::PendingOpen>>,
     /// Files File › Open read while another one's profile question was open, each asking its own
     /// question in turn.
-    pub(crate) queued_profile_opens: std::collections::VecDeque<dialogs::profile_mismatch::PendingOpen>,
+    pub(crate) queued_profile_opens: std::collections::VecDeque<Box<dialogs::profile_mismatch::PendingOpen>>,
+    /// The files File › Open asks import options for: the one asked about and those that wait for
+    /// its dialog to close. Kept out of [`UiState`], which the preferences saver copies: it holds
+    /// whole files.
+    pub(crate) import_opens: dialogs::import_opens::ImportOpens,
     /// The pen end the canvas saw last and the tool its eraser end stands in for
     /// ([`stylus::sync_eraser_tool`]).
     pub(crate) pen_end: stylus::PenEnd,
@@ -497,7 +507,8 @@ impl VectorcraftApp {
     /// Whether a modal layer (job progress included), a popup or a pending app modal has the keys. An icon column's
     /// flyout is not counted: the panel it shows leaves the window's shortcuts to the window, as a docked panel does.
     /// The questions a file asks as it opens (its profile question, its Missing Fonts dialog, a text file's Text Import
-    /// Options) wait their turn while this is true, so they open while a panel shows in a flyout (#11411). The startup
+    /// Options, the import options of a file that waits for another one's) wait their turn while this is true, so they
+    /// open while a panel shows in a flyout (#11411). The startup
     /// recovery offer, a restored document's link questions, a script's dialogs, an action's stop message, a checked
     /// plug-in install and the linked-file checks behind Ask When Modified wait while it is true too. A package written
     /// in the background does not ask to show its folder while it is true, and a Type tool press on type set in fonts

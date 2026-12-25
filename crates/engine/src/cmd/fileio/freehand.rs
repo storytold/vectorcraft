@@ -7,10 +7,11 @@ use std::sync::Arc;
 
 use kurbo::{Affine, BezPath, Point, Rect, Vec2};
 use vectorcraft_color::{Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
-use vectorcraft_doc::appearance::{Appearance, AppearanceItem, Dash, FillLayer, StrokeLayer};
+use vectorcraft_doc::appearance::{Appearance, AppearanceItem, ArrowAlign, Arrowhead, CustomArrowhead, Dash, FillLayer, StrokeLayer};
 use vectorcraft_doc::geom::{FillRule, PathData, shapes};
+use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
 use vectorcraft_doc::text::{CharStyle, TextKind, TextObject, TextRun};
-use vectorcraft_doc::{Artboard, Document, ImageObject, LayerColor, Node, NodeKind};
+use vectorcraft_doc::{Artboard, Document, ImageObject, Knockout, LayerColor, MAX_DEPTH, Node, NodeKind};
 use vectorcraft_freehand::{self as fh, Fill, Item, Path as FhPath, Rgba, Stroke};
 
 use super::load::{err, header_layout, is_raster_image, raster_image_shared};
@@ -43,6 +44,9 @@ struct Builder {
     image_bytes: u64,
     /// Placed images left out so far.
     images_lost: usize,
+    /// Arrowheads by the address of their art, `None` for one that was left off. Each entry holds its
+    /// art, so no other art can take the address.
+    arrows: HashMap<usize, (Arc<fh::Arrowhead>, Option<Arrowhead>)>,
 }
 
 /// A decoded image file, or why it was left out.
@@ -62,7 +66,7 @@ struct Stored {
 
 impl Builder {
     fn new(doc: Document) -> Self {
-        Self { doc, warnings: Vec::new(), layer: 0, images: HashMap::new(), image_bytes: IMAGE_BYTES, images_lost: 0 }
+        Self { doc, warnings: Vec::new(), layer: 0, images: HashMap::new(), image_bytes: IMAGE_BYTES, images_lost: 0, arrows: HashMap::new() }
     }
 
     fn warn(&mut self, w: &str) {
@@ -107,6 +111,9 @@ impl Builder {
             let empty = self.layer_node("Layer 1", Vec::new(), true, false);
             self.doc.layers.push(empty);
         }
+        if unblend_deep(&mut self.doc.layers, 1) {
+            self.warn("blends nested too deep were drawn without their steps");
+        }
     }
 
     fn layer_node(&mut self, name: &str, children: Vec<Arc<Node>>, visible: bool, locked: bool) -> Arc<Node> {
@@ -138,6 +145,15 @@ impl Builder {
                     return Some(self.path_node(clip, false, true));
                 }
                 Some(Arc::new(Node::new(self.doc.alloc_id(), NodeKind::Group { children: nodes, clip: true })))
+            }
+            Item::Blend { ends, steps } => {
+                // The reader blends only paths and groups of paths, and each of those makes a node.
+                let children = ends.iter().filter_map(|end| self.item(end)).collect();
+                let spec = BlendSpec { spacing: BlendSpacing::Steps(*steps), ..BlendSpec::default() };
+                let mut blend = Node::new(self.doc.alloc_id(), NodeKind::Blend { children, spec: Box::new(spec) });
+                // As in a new blend, translucent steps do not show through each other.
+                blend.knockout = Knockout::On;
+                Some(Arc::new(blend))
             }
             Item::Compound(path) => Some(self.compound(path)),
             Item::Path(path) => Some(self.path_node(path, false, true)),
@@ -303,8 +319,30 @@ impl Builder {
         if stroke.dash.len() >= 2 {
             layer.dash = Some(Dash { pattern: stroke.dash.clone(), offset: 0.0, align_corners: false });
         }
+        layer.start_arrow = stroke.start_arrow.as_ref().and_then(|head| self.arrowhead(head));
+        layer.end_arrow = stroke.end_arrow.as_ref().and_then(|head| self.arrowhead(head));
+        // The line keeps its full length, and the heads stand past its ends.
+        layer.arrow_align = ArrowAlign::Extend;
         layer.keep_in_range();
+        if layer.width > 0.0 && layer.width < StrokeLayer::LEAST_ARROW_WEIGHT && (layer.start_arrow.is_some() || layer.end_arrow.is_some()) {
+            self.warn("arrowheads on lines thinner than 0.25 pt were drawn as large as on a line of 0.25 pt");
+        }
         Some(layer)
+    }
+
+    /// `head` as a custom arrowhead, or a warning when it is past the limits of one. Strokes that share
+    /// the art share the arrowhead.
+    fn arrowhead(&mut self, head: &Arc<fh::Arrowhead>) -> Option<Arrowhead> {
+        let address = Arc::as_ptr(head) as usize;
+        if let Some((_, made)) = self.arrows.get(&address) {
+            return made.clone();
+        }
+        let made = custom_head(format!("Arrowhead {}", self.arrows.len() + 1), head);
+        if made.is_none() {
+            self.warn("an arrowhead that is too large or has too many points was left off");
+        }
+        self.arrows.insert(address, (Arc::clone(head), made.clone()));
+        made
     }
 
     fn text(&mut self, text: &fh::Text) -> Option<Arc<Node>> {
@@ -326,6 +364,37 @@ impl Builder {
     }
 }
 
+/// Put the objects of a blend in `nodes` (each `depth` deep) in its place when they reach past
+/// [`MAX_DEPTH`]. That gives them back the level the blend takes, so that the depth limit
+/// ([`Document::limit_depth`]) merges no more than it would without the blend. Returns whether
+/// there was such a blend.
+fn unblend_deep(nodes: &mut Vec<Arc<Node>>, depth: usize) -> bool {
+    let mut found = false;
+    let mut kept = Vec::with_capacity(nodes.len());
+    for mut n in std::mem::take(nodes) {
+        if let NodeKind::Blend { children, .. } = &n.kind
+            && depth + levels(&n) > MAX_DEPTH + 1
+        {
+            kept.extend(children.iter().cloned());
+            found = true;
+            continue;
+        }
+        if n.children().is_some()
+            && let Some(children) = Arc::make_mut(&mut n).children_mut()
+        {
+            found |= unblend_deep(children, depth + 1);
+        }
+        kept.push(n);
+    }
+    *nodes = kept;
+    found
+}
+
+/// How many levels of objects `n` has: 1 without objects in it.
+fn levels(n: &Node) -> usize {
+    1 + n.children().into_iter().flatten().map(|n| levels(n)).max().unwrap_or(0)
+}
+
 /// How far inside the coordinate limit a placed picture has to end, in points. Dividing by the pixel
 /// size rounds the matrix, which moves an edge by less than this.
 const EDGE_ROUNDING: f64 = 1e-6;
@@ -337,11 +406,11 @@ fn in_drawing_area(place: Affine) -> bool {
     corners.iter().all(|p| p.x.abs() <= limit && p.y.abs() <= limit)
 }
 
-/// Whether `n` is a path without paint, or a group with nothing to draw in it.
+/// Whether `n` is a path without paint, or a group or blend with nothing to draw in it.
 fn draws_nothing(n: &Node) -> bool {
     match &n.kind {
         NodeKind::Path { .. } | NodeKind::Compound { .. } => n.appearance.items.is_empty(),
-        NodeKind::Group { children, .. } => children.iter().all(|n| draws_nothing(n)),
+        NodeKind::Group { children, .. } | NodeKind::Blend { children, .. } => children.iter().all(|n| draws_nothing(n)),
         _ => false,
     }
 }
@@ -459,6 +528,21 @@ fn gradient(kind: GradientKind, stops: &[fh::Stop], geom: GradientGeom, angle: f
     Paint::Gradient(Box::new(paint))
 }
 
+/// `head` as a custom arrowhead whose line stops at the art's 0, 0. `None` past the limits of
+/// [`CustomArrowhead::fits`].
+fn custom_head(name: String, head: &fh::Arrowhead) -> Option<Arrowhead> {
+    let art = path_data(&FhPath { subpaths: vec![head.outline.clone()], even_odd: false, fill: Fill::None, stroke: None });
+    // A custom head is measured back from its tip. Art that ends before the end of the line has its
+    // tip there, since a stop cannot be past the tip.
+    let tip = art.bounds()?.x1.max(0.0);
+    let outline = art.transformed(Affine::new([-1.0, 0.0, 0.0, 1.0, tip, 0.0]));
+    if !CustomArrowhead::fits(&outline) {
+        return None;
+    }
+    let head = CustomArrowhead::new(name, outline).with_stop(tip);
+    head.stop.is_some().then(|| Arrowhead::Custom(Arc::new(head)))
+}
+
 fn path_data(path: &FhPath) -> PathData {
     let mut bp = BezPath::new();
     for sub in &path.subpaths {
@@ -530,6 +614,32 @@ mod tests {
         }
     }
 
+    #[test]
+    fn arrowheads_on_lines_too_thin_for_them_give_a_warning() {
+        let head = fh::Subpath { start: [-1.0, -2.0], cubics: vec![[[4.0, 0.0]; 3], [[-1.0, 2.0]; 3]], closed: true };
+        let head = Arc::new(fh::Arrowhead { outline: head });
+        // Nothing is drawn on a line without a width.
+        for (width, warns) in [(0.0, false), (0.1, true), (0.25, false)] {
+            let stroke =
+                Stroke { color: Rgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }, width, dash: Vec::new(), start_arrow: None, end_arrow: Some(head.clone()) };
+            let mut builder = Builder::new(Document::new(100.0, 80.0));
+            let layer = builder.stroke(&stroke).unwrap();
+            assert!(layer.start_arrow.is_none() && layer.end_arrow.is_some(), "{width}");
+            assert_eq!(builder.warnings.iter().any(|w| w.contains("thinner than 0.25 pt")), warns, "{width}: {:?}", builder.warnings);
+        }
+    }
+
+    /// The FreeHand reader leaves such a head off already. One that gets here is not put in the document.
+    #[test]
+    fn an_arrowhead_past_the_document_limits_leaves_its_line_plain() {
+        let head = fh::Subpath { start: [-1.0, -2.0], cubics: vec![[[80.0, 0.0]; 3], [[-1.0, 2.0]; 3]], closed: true };
+        let end_arrow = Some(Arc::new(fh::Arrowhead { outline: head }));
+        let stroke = Stroke { color: Rgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }, width: 1.0, dash: Vec::new(), start_arrow: None, end_arrow };
+        let mut builder = Builder::new(Document::new(100.0, 80.0));
+        assert_eq!(builder.stroke(&stroke).unwrap().end_arrow, None);
+        assert!(builder.warnings.iter().any(|w| w.contains("too large or has too many points")), "{:?}", builder.warnings);
+    }
+
     fn square(fill: Rgba) -> FhPath {
         let line = |x: f64, y: f64| [[x, y]; 3];
         let sides = vec![line(50.0, 0.0), line(50.0, 50.0), line(0.0, 50.0)];
@@ -561,6 +671,56 @@ mod tests {
         let [shape, _] = children.as_slice() else { panic!("{children:?}") };
         assert!(shape.appearance.items.is_empty(), "the image takes the place of the fill");
         assert_eq!(builder.warnings.len(), 1);
+    }
+
+    #[test]
+    fn a_blend_too_deep_to_keep_leaves_its_objects_in_its_place() {
+        let red = Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+        let square = || square(red);
+        /// How many blends and how many painted compound paths `n` holds.
+        fn held(n: &Node) -> [usize; 2] {
+            let own = [matches!(n.kind, NodeKind::Blend { .. }), matches!(n.kind, NodeKind::Compound { .. }) && !draws_nothing(n)];
+            n.children().into_iter().flatten().map(|n| held(n)).fold(own.map(usize::from), |a, b| [a[0] + b[0], a[1] + b[1]])
+        }
+        // Under `above` groups, a blend of two compound paths that are in `inside` groups each. With
+        // the layer, the blend, the compound paths and the paths in them, that makes four levels more
+        // than there are groups.
+        let open = |above: usize, inside: usize| {
+            let grouped = |item: Item, times: usize| (0..times).fold(item, |item, _| Item::Group(vec![item]));
+            let end = || {
+                let mut path = square();
+                path.subpaths.extend(square().subpaths);
+                grouped(Item::Compound(path), inside)
+            };
+            let items = vec![grouped(Item::Blend { ends: Box::new([end(), end()]), steps: 3 }, above)];
+            let layer = fh::Layer { name: "art".into(), visible: true, locked: false, items };
+            let mut builder = Builder::new(Document::new(100.0, 80.0));
+            builder.document(&fh::Document { pages: vec![], layers: vec![layer], warnings: vec![] });
+            let warned = builder.warnings.iter().any(|w| w == "blends nested too deep were drawn without their steps");
+            let merged = builder.doc.limit_depth();
+            (held(&builder.doc.layers[0]), warned, merged)
+        };
+        for inside in [0, 1, 2] {
+            let fits = MAX_DEPTH - 4 - inside;
+            assert_eq!(open(fits, inside), ([1, 2], false, false), "{inside}");
+            // One level more has room for the compound paths, but not for the blend around them.
+            assert_eq!(open(fits + 1, inside), ([0, 2], true, false), "{inside}");
+        }
+    }
+
+    #[test]
+    fn an_unpainted_blend_beside_a_lost_image_leaves_the_shapes_fill() {
+        let red = Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+        let filled = |fill: Fill| {
+            let end = || Item::Path(FhPath { fill: fill.clone(), ..square(red) });
+            let blend = Item::Blend { ends: Box::new([end(), end()]), steps: 2 };
+            Item::ClipGroup { clip: square(red), children: vec![Item::Image(placed(b"not an image file")), blend] }
+        };
+        let mut builder = Builder::new(Document::new(100.0, 80.0));
+        let node = builder.item(&filled(Fill::None)).unwrap();
+        assert!(matches!(node.kind, NodeKind::Path { .. }), "{:?}", node.kind);
+        let node = builder.item(&filled(Fill::Solid(red))).unwrap();
+        assert!(matches!(node.kind, NodeKind::Group { clip: true, .. }), "{:?}", node.kind);
     }
 
     #[test]
