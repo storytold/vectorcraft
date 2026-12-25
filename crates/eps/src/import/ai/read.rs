@@ -125,8 +125,9 @@
 //!   `/ForeignObject`'s `/RTransform` maps onto in the canvas's space turned y up about art space's
 //!   origin there, an envelope's contents in its dictionary in the canvas's space, y down), a
 //!   dictionary whose `AI13PatternRegistrationType` is the registration point (1 to 9, from the top
-//!   left, row by row), `%AI10_EndSymbol`; each is read by a reader of its own into the document's
-//!   symbols. `%AI24_BeginSymbolList` (or `%AI10_`) lists their names in the Symbols
+//!   left, row by row) and which holds its export type and 9-slice guides
+//!   ([`crate::symbol_guides`]), `%AI10_EndSymbol`; each is read by a reader of its own into the
+//!   document's symbols. `%AI24_BeginSymbolList` (or `%AI10_`) lists their names in the Symbols
 //!   panel's order. An instance: `/SymbolInstance : (name) /SymbolRef , a b c d tx ty
 //!   /RTransformMatrix ;`, the matrix taking the symbol's art to art space; in a symbol's art,
 //!   it takes it to art space about the canvas point of art space's origin, as a pattern's
@@ -296,6 +297,9 @@ pub struct Structure {
     /// The data's symbols are at their own size, whatever its scale: VectorCraft wrote it (its
     /// `%%Creator` is [`crate::ai_editing::CREATOR_TEXT`]).
     pub symbols_own_size: bool,
+    /// The symbols whose 9-slice guides are on, by name, with their grids: the importer gives them
+    /// their guides once the type in their art is made ([`crate::symbol_guides::settle`]).
+    pub symbol_guides: Vec<(String, Option<crate::symbol_guides::Grid>)>,
     /// The header has [`crate::ai_editing::TEMPLATE_LAYERS_FLAGGED`].
     pub template_layers_flagged: bool,
     /// The objects and layers by their XML id (`AI10_ArtUID`), a text object by its slot's id, and
@@ -1062,6 +1066,8 @@ struct Reader<'a> {
     canvas_scale: f64,
     /// [`Structure::symbols_own_size`], from the header's `%%Creator`.
     symbols_own_size: bool,
+    /// [`Structure::symbol_guides`].
+    symbol_guides: Vec<(String, Option<crate::symbol_guides::Grid>)>,
     /// The header's `%%Creator` names Illustrator.
     illustrator_creator: bool,
     /// The header's `%%Creator` names a version whose crop areas are its artboards.
@@ -1367,6 +1373,7 @@ impl<'a> Reader<'a> {
             page_art: false,
             canvas_scale: 1.0,
             symbols_own_size: false,
+            symbol_guides: vec![],
             illustrator_creator: false,
             crops_are_artboards: false,
             pattern_raster_canvas: false,
