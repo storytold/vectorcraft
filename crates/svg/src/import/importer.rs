@@ -817,12 +817,13 @@ impl Importer {
             && let [usvg::Node::Path(_), rest @ ..] = nodes
         {
             nodes = rest;
-            // A group that another app named or gave a look of its own stays.
+            // A group that another app named or gave a look or attributes of its own stays. One whose
+            // attributes import keeps ([`Self::node`]) has a made-up id.
             if isolated
                 && let [usvg::Node::Group(g)] = nodes
                 && g.isolate()
                 && self.is_plain(g)
-                && (g.id().is_empty() || made_up(g.id()))
+                && g.id().is_empty()
             {
                 (nodes, ts) = (g.children(), ts * aff(g.transform()));
             }

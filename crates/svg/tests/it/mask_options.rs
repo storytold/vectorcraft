@@ -1149,6 +1149,25 @@ fn import_leaves_out_only_the_isolated_group_the_mask_names() {
     }
 }
 
+/// The isolated group that the mask's flags name stays when another app wrote attributes on it that
+/// import keeps, and has them.
+#[test]
+fn an_isolated_group_in_a_mask_keeps_the_attributes_of_other_apps() {
+    for attribute in [r#"data-owner="plan""#, r#"class="plan""#, r#"onclick="plan()""#, r#"xmlns:p="urn:plotter" p:pen="2""#] {
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40">
+              <mask id="m" maskUnits="userSpaceOnUse" x="0" y="0" width="40" height="40" data-vectorcraft-mask="noclip isolated">
+              <rect width="40" height="40" fill="white"/><g {attribute} style="isolation:isolate">
+              <rect x="10" width="20" height="40" fill="gray" style="mix-blend-mode:screen"/></g></mask>
+              <g mask="url(#m)"><rect width="40" height="40" fill="red"/></g></svg>"#
+        );
+        let (d, _) = import_with_report(&svg).unwrap();
+        let [m] = &masks(&d)[..] else { panic!("one mask: {svg}") };
+        let kept = m.art.extras().attrs.as_ref().map(|a| a.data.len() + a.classes.len() + a.events.len() + a.foreign.len());
+        assert_eq!((m.art.isolate, kept), (true, Some(1)), "{svg}");
+    }
+}
+
 /// The fill and the stroke of a clipping path share one mask, which holds the group once.
 #[test]
 fn a_shared_mask_holds_its_isolated_group_once() {
