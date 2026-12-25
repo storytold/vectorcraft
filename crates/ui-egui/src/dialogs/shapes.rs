@@ -8,7 +8,7 @@
 // belong to object-dialogs-w5.
 use craft::behavior::Mixed;
 use craft::ui::contract::{Bind, Politeness, Show as _, SideLabel, announce};
-use craft::ui::dialog::dialog_id;
+use craft::ui::dialog::{FieldRefusal, dialog_id};
 use craft::ui::display::{Picture, PictureSize};
 use craft::ui::list::{ThumbAspect, ThumbSize};
 use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
@@ -23,7 +23,7 @@ use vectorcraft_color::Paint;
 
 use super::form;
 use super::host::open_held;
-use super::tool_options::{length_of, reference_index, reference_param, set_options};
+use super::tool_options::{length_of, reference_index, reference_param, set_length, set_options};
 use crate::VectorcraftApp;
 use crate::canvas::rulers::general_lengths;
 
@@ -245,7 +245,18 @@ fn arc_params(lengths: LengthUnits, preview: bool) -> Vec<Param> {
 /// The Width and Height row of the box shapes with its link; `copy` (the Ellipse) makes the Height caption a link
 /// that copies Width into Height.
 fn size_param(lengths: LengthUnits, copy: bool) -> Param {
-    Param::custom("size", "", move |ui, fields, _| size_row(ui, fields, lengths, copy)).companions(["width", "height", "constrain"])
+    Param::custom("size", "", move |ui, fields, _| size_row(ui, fields, lengths, copy)).companions(["width", "height", "constrain"]).on_set(set_size)
+}
+
+/// The size row's set-time rule: Width and Height take a length ([`set_length`]) and the link takes true or false. The
+/// row's own key holds no value.
+fn set_size(fields: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
+    match key {
+        "width" | "height" => set_length(fields, key, value)?,
+        "constrain" => fields.set(key, value.as_bool().ok_or_else(|| FieldRefusal::Rejects(&value).message(key))?),
+        _ => return Err(FieldRefusal::Unknown.message(key)),
+    }
+    Ok(())
 }
 
 /// Width and Height (in points) with the link beside the two rows. While the link is on, typing one side sets
@@ -1257,6 +1268,20 @@ mod tests {
             assert_eq!(app.session.prefs.corner_radius, before, "{bad}");
             cancel(&mut app, &mut fx, "roundedRectangle");
         }
+    }
+
+    /// The size row refuses a value it cannot hold, so OK does not draw another size in its place.
+    #[test]
+    fn the_size_row_refuses_what_is_not_a_length_or_a_switch() {
+        let (mut app, fx) = shown();
+        open(&mut app, "rectangle", Some(Click { at: Point::new(10.0, 10.0), alt: false }));
+        set(&app, &fx, "rectangle", "width", json!("2 in")).unwrap();
+        for (key, value) in [("width", json!("wide")), ("height", json!(true)), ("constrain", json!("yes"))] {
+            assert_eq!(set(&app, &fx, "rectangle", key, value.clone()), Err(format!("`{key}` can't take {value}")));
+        }
+        assert_eq!(set(&app, &fx, "rectangle", "size", json!(5)), Err("unknown field `size`".to_owned()));
+        let fields = open_fields(&app, "rectangle");
+        assert_eq!((fields.number("width"), fields.number("height"), fields.bool("constrain")), (Some(144.0), Some(100.0), Some(false)));
     }
 
     /// The link of a size dialog carries to the next Rectangle, Rounded Rectangle or Ellipse, on and off, also

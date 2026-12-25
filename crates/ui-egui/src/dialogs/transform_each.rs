@@ -39,6 +39,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::host::{HeldOptions, open_held_with};
 use super::preview::LivePreview; // PLAN: assumed path of wg.A20's `LivePreview`
+use super::tool_options::{set_length, set_reference};
 use super::transform::{add_object_options, add_scale_options, with_scale_options}; // PLAN: assumed (app, &DialogFields, ..) forms of od.OS6
 use crate::VectorcraftApp;
 
@@ -297,16 +298,24 @@ fn shared_of(f: &DialogFields) -> Shared {
     (f.number(SHARED[0]), f.number(SHARED[1]))
 }
 
-/// The Transform row's set-time rule: automation's value is written as the row keeps it (a size may come as text in a
-/// unit, "10 mm"), then the link and mode rules run as before a pass, so a switch to Absolute shows the shared size and
+/// The set-time rule of the numbers in the Scale, Move and Rotate groups: a distance or a size takes a length
+/// ([`set_length`]). A scale or an angle takes a number, or text that is one, and refuses a length's unit.
+pub(super) fn set_group_number(f: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
+    if !matches!(key, "scaleH" | "scaleV" | "rotate") {
+        return set_length(f, key, value);
+    }
+    let number = value.as_f64().or_else(|| vectorcraft_doc::parse_number(value.as_str()?));
+    f.set(key, number.ok_or_else(|| FieldRefusal::Rejects(&value).message(key))?);
+    Ok(())
+}
+
+/// The Transform row's set-time rule: automation's value is written as the row keeps it ([`set_group_number`]), then the link and mode rules run as before a pass, so a switch to Absolute shows the shared size and
 /// a scale set with the link on sets the other.
 fn set_from_outside(f: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
-    let refused = || FieldRefusal::Rejects(&value).message(key);
-    match (&value, matches!(key, "relative" | LINK)) {
-        (Value::Bool(on), true) => f.set(key, *on),
-        (Value::Number(n), false) => f.set(key, n.as_f64().ok_or_else(refused)?),
-        (Value::String(text), false) => f.set(key, vectorcraft_doc::Unit::Points.parse(text).ok_or_else(refused)?),
-        _ => return Err(refused()),
+    if matches!(key, "relative" | LINK) {
+        f.set(key, value.as_bool().ok_or_else(|| FieldRefusal::Rejects(&value).message(key))?);
+    } else {
+        set_group_number(f, key, value)?;
     }
     apply_links(f, shared_of(f));
     Ok(())
@@ -528,13 +537,7 @@ fn dialog_params(lengths: LengthUnits, move_limit: MoveLimit) -> Vec<Param> {
                 Ok(())
             })
             .full_width(),
-        Param::custom("reference", tl!("Reference Point"), |ui, f, _| labelled_reference_point(ui, f))
-            .on_set(|f, key, value| {
-                let at = value.as_i64().filter(|at| (0..=8).contains(at)).ok_or_else(|| FieldRefusal::Rejects(&value).message(key))?;
-                f.set(key, at);
-                Ok(())
-            })
-            .full_width(),
+        Param::custom("reference", tl!("Reference Point"), |ui, f, _| labelled_reference_point(ui, f)).on_set(set_reference).full_width(),
     ]
 }
 
