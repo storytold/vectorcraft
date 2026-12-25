@@ -866,8 +866,9 @@ thread_local! {
 }
 
 /// While it lives, [`cmyk_rgba`] keeps the conversions of the last few embedded profiles it used on
-/// this thread, so the images of an export that embed the same profile don't each read it and sample
-/// its table again ([`keep_cmyk_profiles`]).
+/// this thread, so the images of an export that embed the same profile don't each read it, and find
+/// its table while that is among the last few sampled ([`keep_cmyk_profiles`]).
+#[must_use = "the profiles are kept until this is dropped"]
 pub struct CmykProfiles(std::marker::PhantomData<*const ()>);
 
 /// Keep the embedded CMYK profiles of the images an export converts until the result is dropped.
