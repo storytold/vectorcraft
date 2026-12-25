@@ -520,12 +520,12 @@ fn edit_palettes(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::
                     }
                 }
                 for (key, original) in colors {
-                    ui.horizontal_wrapped(|ui| {
+                    listed_row(ui, |ui, line| {
                         Text::new(format!("#{key}")).show(ui);
                         let mut color = replacements.get(key).copied().unwrap_or(*original);
                         let mut updated = false;
                         for (component, name) in color.iter_mut().zip(["Red", "Green", "Blue"]) {
-                            updated |= listed_number(ui, view, &format!("{} #{key}", tr(name)), component, 0..=255);
+                            updated |= listed_number(ui, view, line, &format!("{} #{key}", tr(name)), component, 0..=255);
                         }
                         if updated {
                             palette.retain(|code, _| !code.eq_ignore_ascii_case(key));
@@ -1691,18 +1691,32 @@ fn reveal_in_list(control: &egui::Response, view: egui::Rect) {
     }
 }
 
-/// A [`captioned_number`] in a [`control_list`] that shows its rows in `view`. → whether the value changed.
+/// A [`captioned_number`] in a [`listed_row`] of a [`control_list`] that shows its rows in `view`. `line` grows to the
+/// field's height. → whether the value changed.
 fn listed_number<N: egui::emath::Numeric>(
     ui: &mut egui::Ui,
     view: egui::Rect,
+    line: &mut f32,
     caption: &str,
     value: &mut N,
     range: std::ops::RangeInclusive<N>,
 ) -> bool {
     Text::new(caption.to_owned()).show(ui);
     let (field, changed) = number_field(ui, caption, value, range);
+    *line = line.max(field.rect.height());
     reveal_in_list(&field, view);
     changed
+}
+
+/// A wrapping row of number fields and lower controls in a [`control_list`]. `add` sets the height of the tallest one.
+/// A painted line is as tall as the lines above it, but a sizing pass gives a line of lower controls only their height.
+/// The section around the list takes its height from that pass, so the last line takes the full height in both.
+fn listed_row(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui, &mut f32)) {
+    ui.horizontal_wrapped(|ui| {
+        let mut line = 0.;
+        add(ui, &mut line);
+        ui.expand_to_include_y(ui.cursor().top() + line);
+    });
 }
 
 /// The least width a drag gives the dialog, in points; a narrower window still shows the dialog at the window's width.
