@@ -1361,6 +1361,20 @@ pub fn expanded_group_with_children(n: &Node, mut expanded: Vec<Node>) -> Node {
     g
 }
 
+/// Blend `n` as a plain group of its keys and steps that draws as `n` does, with its id, look and
+/// extras. `charge` takes the objects it makes; `None` when it refuses them.
+pub(crate) fn blend_as_group(n: &Node, charge: &dyn Fn(usize) -> bool) -> Option<Node> {
+    let art = expand_live_hooks(n, Hooks { reserve: Some(charge), ..Default::default() });
+    if art.is_empty() {
+        return None;
+    }
+    let mut g = expanded_group_with_children(n, art);
+    g.extras = n.extras.clone();
+    g.bbox_angle = n.bbox_angle;
+    g.take_effects_as_group(n);
+    Some(g)
+}
+
 /// Recursively replace every live object in `n` by plain geometry (for exporters).
 pub fn expand_deep(n: &Node, outline: Outliner) -> Node {
     expand_deep_hooks(n, outline.into())
@@ -1838,6 +1852,12 @@ pub fn reserve_copy_work(subpaths: usize) -> bool {
 /// ([`counts_work`])? Takes nothing from it, and does not make it refuse art.
 pub fn has_work_room(count: usize) -> bool {
     !counts_work() || PlacementBudget::left() >= count && !PlacementBudget::refused()
+}
+
+/// The objects that the live evaluation running on this thread may still make, [`MAX_GENERATED`] when
+/// none runs.
+pub(crate) fn generation_left() -> usize {
+    GENERATED_LEFT.get().unwrap_or(MAX_GENERATED)
 }
 
 /// The outermost live evaluation on this thread: it starts [`GENERATED_LEFT`] and ends it.

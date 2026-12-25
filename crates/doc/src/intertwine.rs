@@ -12,6 +12,7 @@
 //! The members stay editable, and Release gives them back as they were (the areas let go).
 //! Behaviour: <https://helpx.adobe.com/illustrator/using/intertwine-objects.html>.
 
+use std::cell::Cell;
 use std::sync::Arc;
 
 use craft_geom::hit::fill_contains;
@@ -38,25 +39,49 @@ pub fn tier_at(n: &Node, p: Point) -> usize {
 
 /// The members of an Intertwine group evaluated as plain art: the members (ids kept), then, for
 /// each tier from 1 up, each member with an area of that tier, as a clip group of that area
-/// around a copy of it (ids 0: generated art).
+/// around a copy of it (ids 0: generated art). A copy draws what its member draws: a Transform effect
+/// with Random on, whose shares of its values follow from the object's id, holds the values that the
+/// member takes ([`crate::random_transform`]).
 pub fn expand(children: &[Arc<Node>]) -> Vec<Node> {
     expand_budgeted(children, None)
+}
+
+/// [`expand`], with the objects of the blends in the copies that become groups of their keys and steps
+/// ([`crate::random_transform`]) taken by `charge`. A blend it refuses stays a blend.
+pub fn expand_charging_blends(children: &[Arc<Node>], charge: &dyn Fn(usize) -> bool) -> Vec<Node> {
+    expand_with(children, None, Some(charge))
 }
 
 /// [`expand`] with the ids of each member and of the objects in it kept in its raised copies too, so
 /// a click on raised art finds the member it is drawn from. The clip groups and their areas have
 /// id 0.
 pub fn expand_keeping_ids(children: &[Arc<Node>]) -> Vec<Node> {
-    expand_with(children, None, true)
+    expand_with(children, None, None)
 }
 
 /// Reserve each original member and each tier copy before building the expanded art.
 pub(crate) fn expand_budgeted(children: &[Arc<Node>], reserve: Option<&dyn Fn(usize) -> bool>) -> Vec<Node> {
-    expand_with(children, reserve, false)
+    // What the evaluation running here has left once it takes the group with its raised copies.
+    let room = || {
+        let made = children.iter().fold(1usize, |total, child| {
+            let raised = if child.visible { tier_areas(child).count() } else { 0 };
+            let count = child.count();
+            total.saturating_add(count).saturating_add(raised.saturating_mul(count.saturating_add(2)))
+        });
+        crate::live::generation_left().saturating_sub(made)
+    };
+    let left: Cell<Option<usize>> = Cell::new(None);
+    let charge = |count: usize| {
+        let Some(rest) = left.get().unwrap_or_else(room).checked_sub(count) else { return false };
+        left.set(Some(rest));
+        reserve.is_none_or(|charge| charge(count))
+    };
+    expand_with(children, reserve, Some(&charge))
 }
 
-/// [`expand_budgeted`], whose raised copies keep their ids with `keep_ids`.
-fn expand_with(children: &[Arc<Node>], reserve: Option<&dyn Fn(usize) -> bool>, keep_ids: bool) -> Vec<Node> {
+/// [`expand_budgeted`], whose raised copies have id 0 with `blends`, which takes the objects of the
+/// blends that become groups in them, and keep their ids without it.
+fn expand_with(children: &[Arc<Node>], reserve: Option<&dyn Fn(usize) -> bool>, blends: Option<&dyn Fn(usize) -> bool>) -> Vec<Node> {
     let mut over = Vec::new();
     for (i, child) in children.iter().enumerate() {
         let count = reserve.map_or(0, |_| child.count_with_masks());
@@ -79,7 +104,8 @@ fn expand_with(children: &[Arc<Node>], reserve: Option<&dyn Fn(usize) -> bool>, 
         let mut clip = Node::new(NodeId(0), NodeKind::Path { path: area.clone(), rule: FillRule::NonZero, live: None, clipping: true, guide: false });
         clip.appearance = crate::Appearance::default().into();
         let mut copy = plain(c);
-        if !keep_ids {
+        if let Some(charge) = blends {
+            crate::random_transform::settle_deep(&mut copy, charge);
             zero_ids(&mut copy);
         }
         out.push(Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(copy)], clip: true }));
@@ -188,6 +214,95 @@ mod tests {
         assert_eq!(out[2].children().unwrap().iter().map(|n| n.id).collect::<Vec<_>>(), [NodeId(0), NodeId(1)], "the area, then the copy");
         zero_ids(&mut out[2]);
         assert_eq!(out, expand(&kids));
+    }
+
+    /// `n` with a Transform effect that moves it up to 30 pt to the right at random.
+    fn moved(n: &Node) -> Arc<Node> {
+        let mut n = n.clone();
+        n.appearance.effects =
+            vec![crate::Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 30, "random": true}), visible: true }];
+        Arc::new(n)
+    }
+
+    /// The move of the effect of `n`, which is fixed.
+    fn fixed_move(n: &Node) -> f64 {
+        let p = &n.appearance.effects[0].params;
+        assert_eq!(p["random"], serde_json::json!(false));
+        p["moveH"].as_f64().unwrap()
+    }
+
+    fn raise(mut n: Node) -> Arc<Node> {
+        n.extras_mut().intertwine = Some(Box::new(shapes::rectangle(Rect::new(0.0, 0.0, 90.0, 90.0))));
+        Arc::new(n)
+    }
+
+    /// The copy of the first of `out`, two members with one raised copy.
+    fn raised_copy(out: &[Node]) -> &Node {
+        assert_eq!(out.len(), 3);
+        &out[2].children().unwrap()[1]
+    }
+
+    /// A raised copy, and what it holds at any depth, takes the random moves of the objects it is
+    /// copied from, by their ids. The members keep Random.
+    #[test]
+    fn a_raised_copy_takes_the_random_moves_of_its_member() {
+        use crate::random_transform::share;
+
+        let inner = Node::new(NodeId(5), NodeKind::Intertwine { children: vec![moved(&square(6, 0.0)), square(7, 5.0)] });
+        let member = moved(&Node::group(NodeId(4), vec![moved(&square(1, 0.0)), Arc::new(inner)]));
+        let out = expand(&[raise(Node::clone(&member)), square(2, 5.0)]);
+        assert_eq!(out[0].appearance, member.appearance, "the member keeps Random");
+        let copy = raised_copy(&out);
+        let path: &Node = &copy.children().unwrap()[0];
+        let nested: &Node = &copy.children().unwrap()[1].children().unwrap()[0];
+        for (n, id) in [(copy, 4), (path, 1), (nested, 6)] {
+            assert_eq!(n.id, NodeId(0));
+            assert!((fixed_move(n) - 30.0 * share(id, 2)).abs() < 1e-9, "of object {id}");
+        }
+    }
+
+    /// In a raised copy, a blend whose keys move at random is the group of its keys, with their own
+    /// moves, and of its steps, with those of generated art. It stays a blend when its objects are
+    /// refused, and one without Random stays a blend.
+    #[test]
+    fn a_raised_blend_takes_the_random_moves_of_its_keys_and_steps() {
+        use crate::random_transform::share;
+
+        let blend = |a: Arc<Node>, b: Arc<Node>| {
+            let spec = crate::live::BlendSpec { spacing: crate::live::BlendSpacing::Steps(1), ..Default::default() };
+            [raise(Node::new(NodeId(4), NodeKind::Blend { children: vec![a, b], spec: Box::new(spec) })), square(3, 5.0)]
+        };
+        let random = blend(moved(&square(1, 0.0)), moved(&square(2, 40.0)));
+        let out = expand(&random);
+        let copy = raised_copy(&out);
+        assert!(matches!(copy.kind, NodeKind::Group { clip: false, .. }));
+        let moves: Vec<f64> = copy.children().unwrap().iter().map(|n| fixed_move(n)).collect();
+        let want = [share(1, 2), share(0, 2), share(2, 2)];
+        assert_eq!(moves.len(), want.len());
+        assert!(moves.iter().zip(want).all(|(m, share)| (m - 30.0 * share).abs() < 1e-9), "{moves:?}");
+        let made = Cell::new(0);
+        let count = |n: usize| {
+            made.set(made.get() + n);
+            true
+        };
+        assert_eq!((expand_charging_blends(&random, &count), made.get()), (out, 3));
+        let refused = expand_charging_blends(&random, &|_| false);
+        assert!(matches!(raised_copy(&refused).kind, NodeKind::Blend { .. }));
+        // The group, its two members and the copy in its clip group are 10 objects, and the blend adds 3.
+        for (limit, grouped) in [(12, false), (13, true)] {
+            let out = crate::live::with_generation_budget(limit, || expand(&random));
+            assert_eq!(matches!(raised_copy(&out).kind, NodeKind::Group { .. }), grouped, "with room for {limit} objects");
+        }
+        let mut hidden = Node::clone(&random[0]);
+        hidden.extras_mut().intertwine = None;
+        hidden.visible = false;
+        let group = [raise(Node::group(NodeId(9), vec![Arc::new(hidden)])), square(3, 5.0)];
+        made.set(0);
+        let out = expand_charging_blends(&group, &count);
+        assert!(matches!(raised_copy(&out).children().unwrap()[0].kind, NodeKind::Blend { .. }));
+        assert_eq!(made.get(), 0, "a hidden blend makes nothing");
+        let plain = expand(&blend(square(1, 0.0), square(2, 40.0)));
+        assert!(matches!(raised_copy(&plain).kind, NodeKind::Blend { .. }));
     }
 
     #[test]

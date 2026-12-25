@@ -4,6 +4,7 @@ use std::borrow::Cow;
 
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::color::{BlendMode, Color};
+use vectorcraft_doc::random_transform::RASTER_BEFORE;
 use vectorcraft_doc::rastersettings::MAX_ADD_AROUND;
 use vectorcraft_doc::{AppearanceItem, Document, Effect, Node, NodeKind, RasterColorModel};
 
@@ -1357,14 +1358,10 @@ pub(crate) fn follows(id: &str) -> bool {
     crate::is_raster(id) && id != crate::SVG_FILTER && id != RASTERIZE
 }
 
-/// The Transform effect's parameter for the effects listed before it that its reference point
-/// depends on: the raster effects ([`follows`]) and the Transform effects between them. It is
-/// stored on a Transform effect whose list lost those raster effects ([`pin_transforms`]); without
-/// it the effects still listed before the Transform effect are measured.
-const RASTER_BEFORE: &str = "_rasterEffects";
-
-/// Read a stored [`RASTER_BEFORE`]: a list of raster effects and Transform effects, none of which
-/// stores a list of its own. Loaded texture images are left out, as [`without_stored`] does.
+/// Read a stored [`RASTER_BEFORE`]: a list of raster effects ([`follows`]) and Transform effects, none
+/// of which stores a list of its own. It is stored on a Transform effect whose list lost those raster
+/// effects ([`pin_transforms`]); without it the effects still listed before the Transform effect are
+/// measured. Loaded texture images are left out, as [`without_stored`] does.
 fn read_stored(value: &Value) -> Option<Vec<Effect>> {
     let list: Vec<Effect> = serde_json::from_value(value.clone()).ok()?;
     let fits = |e: &Effect| (follows(&e.id) || e.id == "distort.transform") && e.params.get(RASTER_BEFORE).is_none();

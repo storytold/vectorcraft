@@ -686,6 +686,107 @@ fn expand_keeps_the_drawing_of_the_groups_own_effect() {
     }
 }
 
+/// Red members whose drawing a random effect decides: Transform effects with Random on of a path, of
+/// its fill, of a path in a group, of a group and of the keys of a blend, and a Roughen effect.
+fn random_members() -> Vec<(&'static str, Node)> {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_doc::color::{Color, Paint};
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+
+    let red = || Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+    let square = |id, r: Rect| Node::path(NodeId(id), shapes::rectangle(r), red());
+    let path = |id| square(id, Rect::new(10.0, 10.0, 30.0, 25.0));
+    let random = || [("distort.transform", json!({"moveH": 40, "moveV": 20, "rotate": 90, "scaleH": 180, "random": true}))];
+    let group = |id, n: Node| Node::new(NodeId(id), NodeKind::Group { children: vec![Arc::new(n)], clip: false });
+    let mut row = path(101);
+    let [(id, params)] = random();
+    row.appearance.items[0].effects_mut().push(vectorcraft_render::effects::new_effect(id, &params).unwrap());
+    let key = |id, x| with_effects(square(id, Rect::new(x, 10.0, x + 10.0, 20.0)), &[("distort.transform", json!({"moveV": 30, "random": true}))]);
+    let blend = NodeKind::Blend {
+        children: vec![Arc::new(key(105, 10.0)), Arc::new(key(106, 50.0))],
+        spec: Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() }),
+    };
+    vec![
+        ("a path", with_effects(path(101), &random())),
+        ("a fill", row),
+        ("a path in a group", group(103, with_effects(path(101), &random()))),
+        ("a group", with_effects(group(101, path(104)), &random())),
+        ("the keys of a blend", Node::new(NodeId(101), blend)),
+        ("Roughen", with_effects(path(101), &[("distort.roughen", json!({"size": 2, "relative": false}))])),
+    ]
+}
+
+/// A 100 pt document of `member` over a blue rectangle, (0, 0) to (80, 60): in an Intertwine group
+/// that raises it over the whole rectangle in front of it, or in a plain group in front of it.
+fn over_blue(member: &Node, raised: bool) -> Session {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_doc::color::{Color, Paint};
+
+    let whole = shapes::rectangle(Rect::new(0.0, 0.0, 80.0, 60.0));
+    let blue = Node::path(NodeId(102), whole.clone(), Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0));
+    let mut member = member.clone();
+    let kind = if raised {
+        member.extras_mut().intertwine = Some(Box::new(whole));
+        NodeKind::Intertwine { children: vec![Arc::new(member), Arc::new(blue)] }
+    } else {
+        NodeKind::Group { children: vec![Arc::new(blue), Arc::new(member)], clip: false }
+    };
+    let mut s = session();
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    d.raise_next_id(1000);
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, Node::new(NodeId(100), kind)).unwrap();
+    s
+}
+
+/// The part of a member that is drawn over another object is drawn as the member is, with the values
+/// that a random effect gives the member, before Object › Expand and after it.
+#[test]
+fn a_raised_part_draws_a_random_effect_as_its_member_does() {
+    for (what, member) in random_members() {
+        let (mut raised, mut plain) = (over_blue(&member, true), over_blue(&member, false));
+        let (woven, on_top) = (render(&raised), render(&plain));
+        let reds = (0..60).flat_map(|y| (0..80).map(move |x| (x, y))).filter(|(x, y)| red(&on_top, *x, *y)).count();
+        assert!(reds > 50, "{what}: {reds} red pixels");
+        assert!(apart(&woven, &on_top) <= 1, "{what}: {} from the member on top", apart(&woven, &on_top));
+        for s in [&mut raised, &mut plain] {
+            select(s, &[NodeId(100)]);
+            s.execute("object.expand", &json!({"fill": false, "stroke": false})).unwrap();
+        }
+        let after = (render(&raised), render(&plain));
+        assert!(apart(&woven, &after.0) <= 1, "{what}: Expand changes the raised part by {}", apart(&woven, &after.0));
+        assert!(apart(&on_top, &after.1) <= 1, "{what}: Expand changes the member by {}", apart(&on_top, &after.1));
+    }
+}
+
+/// A click on the raised part of a member with a random effect takes the member, and a click beside
+/// that part takes the object it is raised over.
+#[test]
+fn a_click_on_a_raised_part_with_a_random_effect_takes_its_member() {
+    for (what, member) in random_members() {
+        let s = over_blue(&member, true);
+        let r = render(&s);
+        // Clicks reach 3 pt, so only places with one color within 4 px count.
+        let around = |x: u32, y: u32, color: fn(&Rendered, u32, u32) -> bool| (y - 4..=y + 4).all(|y| (x - 4..=x + 4).all(|x| color(&r, x, y)));
+        let (mut on_red, mut on_blue) = (0, 0);
+        for (x, y) in (5..75).step_by(2).flat_map(|x| (5..55).step_by(2).map(move |y| (x, y))) {
+            let taken = || hit(&s, f64::from(x) + 0.5, f64::from(y) + 0.5);
+            if around(x, y, red) {
+                assert_ne!(taken(), Some(NodeId(102)), "{what}: red at ({x}, {y})");
+                assert_ne!(taken(), None, "{what}: red at ({x}, {y})");
+                on_red += 1;
+            } else if around(x, y, blue) {
+                // A blend also takes clicks between its keys and steps.
+                if !matches!(member.kind, NodeKind::Blend { .. }) {
+                    assert_eq!(taken(), Some(NodeId(102)), "{what}: blue at ({x}, {y})");
+                }
+                on_blue += 1;
+            }
+        }
+        assert!(on_red > 0 && on_blue > 0, "{what}: {on_red} red and {on_blue} blue places");
+    }
+}
+
 #[test]
 fn the_woven_rings_survive_save_and_export() {
     let mut s = session();
