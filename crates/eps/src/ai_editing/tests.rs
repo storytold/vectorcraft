@@ -12244,8 +12244,9 @@ fn an_envelope_in_a_symbol_past_the_readers_count_takes_a_check_from_warped_type
 }
 
 /// An envelope of type with text wrap options and one of type in a symbol's definition, which are
-/// written as their art, leave the last check to type with a Warp. An envelope in the definition whose
-/// type is only in an envelope it holds is written live with that type as art, so it takes the check,
+/// written as their art, leave the last check to type with a Warp, as one does whose type is in a
+/// blend, a repeat or an Intertwine, in the definition or on the layer. An envelope in the definition
+/// whose type is only in an envelope it holds is written live with that type as art, so it takes the check,
 /// as one written on the layer does for a scaled instance of the symbol or an inline graphic.
 #[test]
 fn envelopes_of_type_written_as_their_art_take_no_check_from_warped_type() {
@@ -12253,7 +12254,9 @@ fn envelopes_of_type_written_as_their_art_take_no_check_from_warped_type() {
     let limit = crate::import::ENVELOPE_CHECKS;
     let points = [(30.0, 10.0), (170.0, 0.0), (30.0, 90.0), (170.0, 90.0)].map(kurbo::Point::from).to_vec();
     let kind = EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] };
-    for (case, stays) in [("moved", true), ("clipped", true), ("nested", false), ("scaled", false), ("inline", false), ("scaled inside", false)] {
+    let live = ["blend", "repeat", "Intertwine", "scaled repeat"].map(|case| (case, true));
+    let cases = [("moved", true), ("clipped", true), ("nested", false), ("scaled", false), ("inline", false), ("scaled inside", false)];
+    for (case, stays) in cases.into_iter().chain(live) {
         // The envelope of the symbol "Inner" takes a check in its own definition.
         let limit = if case == "scaled inside" { limit - 1 } else { limit };
         let mut doc = Document::new(200.0, 100.0);
@@ -12281,6 +12284,15 @@ fn envelopes_of_type_written_as_their_art_take_no_check_from_warped_type() {
             let mut children = vec![Arc::new(Node::path(doc.alloc_id(), mask, Appearance::default()))];
             children.append(content);
             content.push(Arc::new(Node::new(doc.alloc_id(), NodeKind::Group { children, clip: true })));
+        } else if matches!(case, "blend" | "repeat" | "Intertwine" | "scaled repeat") {
+            let NodeKind::Envelope { content, .. } = &mut art.kind else { unreachable_envelope() };
+            let children = std::mem::take(content);
+            let kind = match case {
+                "blend" => NodeKind::Blend { children, spec: Box::default() },
+                "Intertwine" => NodeKind::Intertwine { children },
+                _ => NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(children, 8.0, 12.0)),
+            };
+            content.push(Arc::new(Node::new(doc.alloc_id(), kind)));
         } else if case == "scaled inside" {
             // A scaled instance of a symbol that shows "Inner" without scaling it.
             let inner = envelope_node(&mut doc, kind.clone(), 50.0, false, EnvelopeOptions::NEW);
@@ -12297,7 +12309,7 @@ fn envelopes_of_type_written_as_their_art_take_no_check_from_warped_type() {
             t.runs.push(vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new("Worded"), style));
             holder
         } else {
-            let scale = if case == "scaled" { 0.5 } else { 1.0 };
+            let scale = if case.starts_with("scaled") && case != "scaled inside" { 0.5 } else { 1.0 };
             instance(&mut doc, "Worded", Affine::translate((10.0, 5.0)) * Affine::scale(scale))
         };
         put(&mut doc, placed);
@@ -13461,7 +13473,8 @@ fn type_whose_appearance_a_style_cant_hold_is_written_as_its_outlines() {
         }),
         ("a Calligraphic brush with a width profile", |doc| {
             let profile = Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.0, 0.5), (1.0, 0.0, 1.0)] });
-            with_brush(doc, &brush_library(), StrokeLayer { profile, ..brush_line("Nib", 1.0) });
+            // The brush draws the profile only when it follows it.
+            with_brush(doc, &brush_library(), StrokeLayer { profile, brush_uses_width_profile: true, ..brush_line("Nib", 1.0) });
         }),
         ("a Calligraphic brush aligned inside the path", |doc| {
             with_brush(doc, &brush_library(), StrokeLayer { align: vectorcraft_doc::StrokeAlign::Inside, ..brush_line("Nib", 1.0) });

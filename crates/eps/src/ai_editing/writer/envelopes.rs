@@ -60,17 +60,21 @@ pub(super) fn recorded(n: &Node) -> bool {
     record(n, content, kind, *fidelity, *editing, options, **frame).is_some()
 }
 
-/// Is `n` an envelope whose contents hold type that is written on its own ([`Writer::text`]): among
-/// them or in a group? Type in a nested envelope or another live object is part of that object's art.
-pub(super) fn of_type(n: &Node) -> bool {
-    fn written(n: &Node) -> bool {
+/// Is `n` an envelope whose contents hold type that is written as its outlines ([`Writer::text`]), so
+/// that the envelope is written as its art? In a symbol's definition (`in_symbol`), type among them or
+/// in a group is; anywhere, type in a blend, a repeat or an Intertwine is, whose drawn art keeps it as
+/// type ([`Writer::drawn_art`]). Type in a nested envelope is part of that envelope's art.
+pub(super) fn outlines_type(n: &Node, in_symbol: bool) -> bool {
+    fn outlined(n: &Node, drawn: bool) -> bool {
+        let any = |drawn: bool| n.children().is_some_and(|c| c.iter().any(|c| outlined(c, drawn)));
         match &n.kind {
-            NodeKind::Text(_) => true,
-            NodeKind::Group { children, .. } => children.iter().any(|c| written(c)),
+            NodeKind::Text(_) => drawn,
+            NodeKind::Group { .. } => any(drawn),
+            NodeKind::Blend { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => any(true),
             _ => false,
         }
     }
-    matches!(&n.kind, NodeKind::Envelope { content, .. } if content.iter().any(|c| written(c)))
+    matches!(&n.kind, NodeKind::Envelope { content, .. } if content.iter().any(|c| outlined(c, in_symbol)))
 }
 
 /// The record of envelope `n` (its parts given), or `None` where the reader would open it in

@@ -224,6 +224,9 @@ struct Charges {
     kept_freeform_patches: usize,
     piece_stops: usize,
     kept_piece_stops: usize,
+    /// [`Writer::checks_left`], and the checks that the definitions written took.
+    checks: usize,
+    kept_checks: usize,
     /// The length of [`Writer::mesh_order`].
     meshes: usize,
 }
@@ -345,6 +348,8 @@ pub(super) struct Writer<'a> {
     /// ([`Self::freeform_patches`], [`Self::piece_stops`]).
     definition_freeform_patches: usize,
     definition_piece_stops: usize,
+    /// The checks that live objects in those definitions took ([`Self::checks_left`]).
+    definition_checks: usize,
     /// The most objects written ([`Self::take_objects`]): the most the reader reads,
     /// [`crate::import::MAX_EDITING_OBJECTS`].
     pub(super) max_objects: usize,
@@ -557,6 +562,9 @@ pub(super) struct Writer<'a> {
     /// as the reader checks in one file ([`crate::import::ENVELOPE_CHECKS`]), which it spends on all of
     /// them.
     checks_left: usize,
+    /// The type just refused an art style although only one holds its own fills and strokes
+    /// ([`Self::with_style`]): [`Self::text`] writes it as its outlines.
+    unheld_type: Option<NodeId>,
     /// The comparisons of paths and type with a Warp with their drawn looks, once there is one
     /// ([`Self::path_reads`], [`Self::warp_reads`]).
     warped_type: Option<crate::import::WarpedTypeSave>,
@@ -727,6 +735,7 @@ impl<'a> Writer<'a> {
             mesh_order: vec![],
             deform: false,
             checks_left: crate::import::ENVELOPE_CHECKS,
+            unheld_type: None,
             warped_type: None,
             objects: 0,
             painted: 0,
@@ -755,6 +764,7 @@ impl<'a> Writer<'a> {
             definition_symbol_nodes: 0,
             definition_freeform_patches: 0,
             definition_piece_stops: 0,
+            definition_checks: 0,
             max_objects: crate::import::MAX_EDITING_OBJECTS,
             read_samples: images::SampleCache::default(),
             last_colorized: None,
@@ -855,6 +865,8 @@ impl<'a> Writer<'a> {
             kept_freeform_patches: self.definition_freeform_patches,
             piece_stops: self.piece_stops,
             kept_piece_stops: self.definition_piece_stops,
+            checks: self.checks_left,
+            kept_checks: self.definition_checks,
             meshes: self.mesh_order.len(),
         }
     }
@@ -875,14 +887,16 @@ impl<'a> Writer<'a> {
         self.definition_undistorted = c.kept_undistorted + (self.undistorted - c.undistorted);
         self.definition_freeform_patches = c.kept_freeform_patches + (c.freeform_patches - self.freeform_patches);
         self.definition_piece_stops = c.kept_piece_stops + (c.piece_stops - self.piece_stops);
+        self.definition_checks = c.kept_checks + c.checks.saturating_sub(self.checks_left);
         self.painted = c.painted;
         self.mesh_order.truncate(c.meshes);
     }
 
     /// Art written since `c` as `lines` is not used: the objects, symbol art and anchors of copies
-    /// charged since, the mesh patches and piece stops its gradients used, the objects counted as
-    /// written with a style, and the document's own meshes ([`Self::own_meshes`]) are given back, except
-    /// those of the definitions written since, and the images `lines` marks are emptied (the others keep
+    /// charged since, the mesh patches and piece stops its gradients used, the reader's checks its live
+    /// objects took ([`Self::checks_left`]), the objects counted as written with a style, and the
+    /// document's own meshes ([`Self::own_meshes`]) are given back, except those of the definitions
+    /// written since, and the images `lines` marks are emptied (the others keep
     /// their indices) and no longer count in [`Self::payload_bytes`]. An image whose whole copies are all
     /// among them is no longer written whole ([`Self::whole_images`]), nor one whose previews are as a
     /// placed file ([`Self::placed_images`]). The warning of [`Self::note_undistorted`] goes when no
@@ -896,6 +910,7 @@ impl<'a> Writer<'a> {
         self.undistorted = c.undistorted + (self.definition_undistorted - c.kept_undistorted);
         self.freeform_patches = c.freeform_patches - (self.definition_freeform_patches - c.kept_freeform_patches);
         self.piece_stops = c.piece_stops - (self.definition_piece_stops - c.kept_piece_stops);
+        self.checks_left = c.checks - (self.definition_checks - c.kept_checks);
         self.painted = c.painted;
         for (id, place) in self.mesh_order.drain(c.meshes.min(self.mesh_order.len())..) {
             if let Some(left) = self.own_meshes.get_mut(&id).and_then(|l| l.get_mut(place)) {
@@ -2410,7 +2425,8 @@ impl<'a> Writer<'a> {
     /// objects, outside opacity masks, pattern tiles, envelopes in symbols' art and art cut to a
     /// clipping object; else its outlines ([`Self::outlined_text`]). A frame of threaded area type
     /// names the story of its thread, which its first frame holds ([`Self::placed_in_thread`]); one
-    /// with an art style is written by [`Self::with_style`]. In a drawn look, type is its outlines:
+    /// with an art style is written by [`Self::with_style`], and type that needs one for its own fills
+    /// and strokes, and got none, is its outlines too. In a drawn look, type is its outlines:
     /// the type itself follows the look ([`Self::styled_object`]).
     fn text(&mut self, n: &Node, xy: Xy) {
         let NodeKind::Text(t) = &n.kind else { return };
@@ -2429,7 +2445,10 @@ impl<'a> Writer<'a> {
         // reader doesn't open a symbol whose art holds an envelope of type: such type is written as
         // its outlines, which writes the envelope as its art.
         let blend_key = self.blend_level == Some((self.hidden, self.nest));
-        if (self.hidden > 0 && contents.is_none() && !blend_key)
+        // Its hidden fills and strokes would go without a word: the reader finds them in a style alone.
+        let unheld = self.unheld_type.take() == Some(n.id);
+        if unheld
+            || (self.hidden > 0 && contents.is_none() && !blend_key)
             || self.clip.is_some()
             || (self.in_symbol && (!self.symbols_live || contents.is_some()))
             || (thread.is_none() && !(texts::holds(n, &unfitted, wrap_held) && self.texts.has_room(t)))

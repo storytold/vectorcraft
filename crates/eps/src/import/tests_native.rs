@@ -11996,7 +11996,7 @@ fn a_warped_path_comes_in_live_where_it_draws_as_its_look() {
 
 /// A path under a style with Offset Path or Convert to Shape on its fill comes in as that path with the
 /// effect live where it draws as its drawn look, and as the look where it draws apart from it. Type
-/// under the style with Convert to Shape comes in as its look.
+/// under the style with Convert to Shape comes in as plain type, without the effect, over its look.
 #[test]
 fn a_path_with_an_effect_on_its_fill_comes_in_live_where_it_draws_as_its_look() {
     // GUARDS: a path with Offset Path on its fill came in as its drawn look.
@@ -12022,7 +12022,14 @@ fn a_path_with_an_effect_on_its_fill_comes_in_live_where_it_draws_as_its_look() 
     }
     let typed = warped_file(&shape, "TILT\r", 1, grown);
     let (d, notes) = crate::ai_alone(&private(&typed)).unwrap();
-    assert_eq!(warped_texts(&d), [], "{notes:?}");
+    assert_eq!(warped_texts(&d), [("TILT".to_string(), false)], "{notes:?}");
+    let (mut effects, mut look) = (0, vec![]);
+    d.walk(|n| match &n.kind {
+        NodeKind::Text(_) => effects += n.appearance.effects.len() + n.appearance.items.iter().map(|i| i.effects().len()).sum::<usize>(),
+        NodeKind::Path { .. } => look.extend(n.geometric_bounds().map(|b| (b.width().round(), b.height().round()))),
+        _ => {}
+    });
+    assert_eq!((effects, look), (0, vec![(70.0, 60.0)]), "plain type over the grown rectangle: {notes:?}");
 }
 
 /// Paths with a Warp share the checks of the import's envelopes: one past them keeps its look.

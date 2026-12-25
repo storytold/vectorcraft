@@ -11745,7 +11745,8 @@ fn type_takes_a_gradient_stroke_only_from_a_look_that_places_it_once() {
              1 Bb\n2 (Sky) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB\n/Def ;\n (StrokeStyle) ,\n; /Dict ;\n /Part ,\n\
              /BasicFilter :\n(Conduit Filter) 0 0 /Filter ,\n1 /Visible ,\n;\n /Part ,\n{under};\n /Part ,\n;\n"
         );
-        let object = format!("0 Ae\nu\n{look}U\n0 0 Xd\n6 () XW\n{own}1 (Edge) XW\n");
+        // The object's own transparency, as files state it: its style's, with a neutral knockout.
+        let object = format!("0 Ae\nu\n{look}U\n0 1 0 2 0 Xy\n0 0 Xd\n6 () XW\n{own}1 (Edge) XW\n");
         let r = read_ok(&format!("{sky}{}{}", styles_and_list(&[edge], &["Edge"]), layer(&object)));
         let mut slots = vec![];
         r.doc.walk(|n| {
@@ -14663,10 +14664,14 @@ fn a_save_keeps_the_checks_of_warped_paths_from_type() {
     assert!(!save.path_opens_live(&doc, &path, &look, true));
     save.path_written();
     assert!(save.path_opens_live(&doc, &path, &look, false), "a hidden path is compared with no page");
-    // Room for one path on five pages: compared again until one is written.
+    // Room for one path on five pages: compared again until one is written, and after it was left out.
     let mut save = WarpedTypeSave::new(boxes(), &[None; MAX_CHECKED - 53], &[None]);
     assert!(save.path_opens_live(&doc, &path, &look, true));
     assert!(save.path_opens_live(&doc, &path, &look, true));
+    let before = save.path_written().expect("the path was compared");
+    assert!(!save.path_opens_live(&doc, &path, &look, true));
+    save.path_taken_back(before);
+    assert!(save.path_opens_live(&doc, &path, &look, true), "a path left out gives back its comparisons");
     save.path_written();
     assert!(!save.path_opens_live(&doc, &path, &look, true));
     // The comparisons of envelopes on four pages away from the path's five count too: 1,020 of them

@@ -948,11 +948,16 @@ impl WarpedTypeSave {
         }
     }
 
-    /// The path last compared was written live.
-    pub(crate) fn path_written(&mut self) {
-        if let Some(spent) = self.tried_path.take() {
-            self.paths = spent;
-        }
+    /// The path last compared is written live. What the paths had spent before it, for
+    /// [`Self::path_taken_back`].
+    pub(crate) fn path_written(&mut self) -> Option<Spent> {
+        self.tried_path.take().map(|spent| std::mem::replace(&mut self.paths, spent))
+    }
+
+    /// The path of the [`Self::path_written`] that returned `before` was left out after all: the paths
+    /// have spent what they had before it.
+    pub(crate) fn path_taken_back(&mut self, before: Spent) {
+        self.paths = before;
     }
 
     /// Does `path`, a path or compound path of `doc` that the reader compares ([`bends_path`]), draw as

@@ -1952,12 +1952,15 @@ impl Writer<'_> {
     }
 
     /// The envelopes that `n`, one of [`envelopes`], may be written with live at `place`: itself, but
-    /// for one of type in a symbol's definition or of type the reader doesn't make its contents of
-    /// ([`Self::contents_read_back`]), or those of the art of the symbols that an instance written as
-    /// its art ([`Self::keeps_definition`]) and type's inline graphics show.
+    /// for one with type that is written as its outlines ([`super::envelopes::outlines_type`]) or that
+    /// the reader doesn't make its contents of ([`Self::contents_read_back`]), or those of the art of
+    /// the symbols that an instance written as its art ([`Self::keeps_definition`]) and type's inline
+    /// graphics show.
     fn live_envelopes(&mut self, n: &Node, place: Place, held: &mut PlacedEnvelopes) -> usize {
         match &n.kind {
-            NodeKind::Envelope { content, .. } => usize::from(!(place.in_symbol && super::envelopes::of_type(n)) && self.contents_read_back(content)),
+            NodeKind::Envelope { content, .. } => {
+                usize::from(!super::envelopes::outlines_type(n, place.in_symbol) && self.contents_read_back(content))
+            }
             NodeKind::SymbolInstance { symbol, xf } => {
                 let moved = place.moved && super::symbols::only_moves(*xf);
                 let count = self.symbol_envelopes(symbol, Place { moved, nest: place.nest + 1, ..place }, held);
@@ -1985,10 +1988,11 @@ impl Writer<'_> {
     /// ([`Self::styled_type`]), which is taken out again when it isn't written with a style, or that
     /// of its thread ([`Self::styled_frame`]). A style is looked for once: the outlines the type is
     /// written as without one have its id. Type that baking made into its outlines warns here when
-    /// it is written as them. Other objects of a graph written as a graph have no style either,
-    /// outside its opacity masks' art. A path or compound path with a Warp, or an effect on a fill or
-    /// stroke ([`loses_warp`]), has one only where the reader keeps it live ([`Self::path_reads`]), and
-    /// warns when it is written without.
+    /// it is written as them, and type whose own fills and strokes, shown or hidden, need the style it
+    /// didn't get is written as its outlines ([`Self::unheld_type`]). Other objects of a graph written
+    /// as a graph have no style either, outside its opacity masks' art. A path or compound path with a
+    /// Warp, or an effect on a fill or stroke ([`loses_warp`]), has one only where the reader keeps it
+    /// live ([`Self::path_reads`]), and warns when it is written without.
     pub(super) fn with_style(&mut self, n: &Node, orig: &Node) -> bool {
         let NodeKind::Text(t) = &orig.kind else {
             let warped = loses_warp(orig);
@@ -2005,13 +2009,14 @@ impl Writer<'_> {
             // Its check is taken before the objects with a Warp in its opacity mask take theirs.
             let check = usize::from(compared_path(orig));
             self.checks_left = self.checks_left.saturating_sub(check);
-            if let Some(save) = self.warped_type.as_mut().filter(|_| check > 0) {
-                save.path_written();
-            }
+            let spent = self.warped_type.as_mut().filter(|_| check > 0).and_then(|save| save.path_written());
             let told = self.warnings.len();
             let look = if vectorcraft_effects::has_pathfinder(orig) { pieces(n) } else { Cow::Borrowed(n) };
             if !self.styled_object(&look, orig, &name, None) {
                 self.checks_left += check;
+                if let Some((save, spent)) = self.warped_type.as_mut().zip(spent) {
+                    save.path_taken_back(spent);
+                }
                 // Left out: its style's gradient definitions and warnings go too. The gradients of an
                 // image stay, as the definitions its mask's art wrote may use them.
                 if !matches!(orig.kind, NodeKind::Image(_)) {
@@ -2028,6 +2033,7 @@ impl Writer<'_> {
             return self.styled_frame(n, orig, t, thread);
         }
         self.styled.remove(&orig.id);
+        self.unheld_type = None;
         let mut name = None;
         if on_layers && self.type_style_reads(orig) {
             #[cfg(test)]
@@ -2058,6 +2064,8 @@ impl Writer<'_> {
             } else if let Some(save) = self.warped_type.as_mut().filter(|_| check > 0) {
                 save.written();
             }
+            // Without the style, [`Self::text`] doesn't write it as type that lost them.
+            self.unheld_type = (name.is_none() && painted_type(orig)).then_some(orig.id);
         }
         if name.is_none() && !holds_type(n) {
             self.warn(super::TYPE);
@@ -2222,7 +2230,7 @@ impl Writer<'_> {
         }
         let start = self.body.len();
         let (state, gs, block_start, block_end) = (self.state, self.gs, self.block_start, self.block_end);
-        let (checks, bound_before, assets) = (self.checks_left, self.bound.len(), self.asset_order.len());
+        let (bound_before, assets) = (self.bound.len(), self.asset_order.len());
         let (placed, was_typed, wrap_moved, deform) = (self.placed, self.typed, self.wrap_moved, self.deform);
         let (wrote_fixed, wrote_pattern, inner_scale) = (self.wrote_fixed, self.wrote_pattern, self.inner_scale);
         let root_entries = copied.then(|| self.root_entries.clone());
@@ -2331,7 +2339,7 @@ impl Writer<'_> {
             self.bound.truncate(bound_before);
             self.assets_back(assets);
             (self.state, self.gs, self.block_start, self.block_end) = (state, gs, block_start, block_end);
-            (self.checks_left, self.windowed, self.clip) = (checks, windowed, clip.flatten());
+            (self.windowed, self.clip) = (windowed, clip.flatten());
             (self.placed, self.typed, self.wrap_moved, self.deform) = (placed, was_typed, wrap_moved, deform);
             (self.wrote_fixed, self.wrote_pattern, self.inner_scale) = (wrote_fixed, wrote_pattern, inner_scale);
             self.root_entries = root_entries.flatten();
@@ -2853,6 +2861,29 @@ mod tests {
     /// `text` parsed on its own, as the reader parses it.
     fn fresh(text: &str) -> String {
         format!("{:?}", crate::import::parse_art_style(known_style("x", text).as_bytes(), "x"))
+    }
+
+    /// Art taken back out gives back the reader's checks its live objects took, however the art was
+    /// written, but not those of the live objects in a definition it wrote first, which stays.
+    #[test]
+    fn art_taken_back_out_gives_back_its_checks() {
+        // GUARDS: a rejected opacity mask kept the checks of the paths in it, so later type with a Warp
+        // was written as its outlines.
+        let doc = vectorcraft_doc::Document::new(200.0, 100.0);
+        let mut w = Writer::new(&doc, craft_geom::Affine::IDENTITY, (0.0, 0.0));
+        let full = w.checks_left;
+        let art = w.charges();
+        w.checks_left -= 1;
+        let definition = w.charges();
+        w.checks_left -= 1;
+        w.keep_since(definition);
+        w.checks_left -= 1;
+        w.give_back(art, "");
+        assert_eq!(w.checks_left, full - 1, "the definition's check stays taken");
+        let next = w.charges();
+        w.checks_left -= 2;
+        w.give_back(next, "");
+        assert_eq!(w.checks_left, full - 1, "nothing of the later art stays taken");
     }
 
     /// A save that checks more distinct style texts than [`Parsed`] keeps, stroke styles and texts

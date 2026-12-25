@@ -346,7 +346,6 @@ pub(super) struct DefinitionsMark {
     charges: Charges,
     bound: usize,
     assets: usize,
-    checks_left: usize,
     styles: (usize, u64),
     warnings: usize,
 }
@@ -467,7 +466,6 @@ impl Writer<'_> {
             charges: self.charges(),
             bound: self.bound.len(),
             assets: self.asset_order.len(),
-            checks_left: self.checks_left,
             styles: self.styles.written(),
             warnings: self.warnings.len(),
         }
@@ -489,10 +487,10 @@ impl Writer<'_> {
         self.definition_undistorted = mark.charges.kept_undistorted;
         self.definition_freeform_patches = mark.charges.kept_freeform_patches;
         self.definition_piece_stops = mark.charges.kept_piece_stops;
+        self.definition_checks = mark.charges.kept_checks;
         self.give_back(mark.charges, &removed);
         self.bound.truncate(mark.bound);
         self.assets_back(mark.assets);
-        self.checks_left = mark.checks_left;
         self.styles.forget(mark.styles);
         self.gradient_rollback(mark.gradients);
         self.warnings.truncate(mark.warnings);
