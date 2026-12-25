@@ -14,7 +14,7 @@ use craft::behavior::overlay::Side;
 use craft::behavior::{EditEvent, IconId, Mixed};
 use craft::color_ui::ui::{PaintChip, PaintChipSize};
 use craft::draw::ui::transform::{SizeUnit, TransformField, TransformFields, TransformGroups, TransformRow, TransformSource};
-use craft::ui::buttons::{Button, ControlPlace, IconButton, RibbonLook};
+use craft::ui::buttons::{Button, ControlPlace, IconButton, RibbonLook, ToggleButton};
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, BodyCx, Entry, Gap, MemoKey, MemoProps, MemoView, Outbox, Props as _, Show as _, ShowContainer as _, Tracked};
 use craft::ui::display::Divider;
@@ -25,7 +25,7 @@ use craft::ui::pickers::{Anchor9, ReferencePointLook, Select};
 use craft::ui::rails::{LastUsed, RailDensity, RailFooter, RailTool, SlotId, ToolRail, ToolSlot};
 use craft::ui::runtime::commands::{self, CommandRef};
 use craft::ui::runtime::env::{Env, with_env, with_values};
-use craft::ui::style::StyleCx;
+use craft::ui::style::{StyleCx, Variant};
 use craft::ui::text::NumberField;
 use craft_geom::Point;
 use egui::{Pos2, Ui, Vec2};
@@ -1043,7 +1043,7 @@ pub fn has_options_dialog(tool: &str) -> bool {
 }
 
 /// The active tool's options in the Control bar: Mirror & Cut's axis and the side it keeps, Puppet
-/// Warp's mesh and pins, the Circle tool's From Center, the Trim at Crossings Tool's Join, and
+/// Warp's mesh and pins, the Circle tool's From Center, the Rotate tool's Angle Ticks and Level Guides, the Trim at Crossings Tool's Join, and
 /// Select by Path's Ignore Fill Areas (set through `tool.setOption`). The Artboard tool's options
 /// are drawn by [`crate::panels::artboards::control_bar`]. The bar's rows drop the controls that
 /// do not fit.
@@ -1080,6 +1080,9 @@ pub fn control_bar_options(app: &mut VectorcraftApp, ui: &mut Ui) {
     if app.session.tool_id() == vectorcraft_tools::addons::trim::ID {
         return trim_options(app, ui);
     }
+    if app.session.tool_id() == "rotate" {
+        return rotate_options(app, ui);
+    }
     if app.session.tool_id() != "mirrorCut" {
         return;
     }
@@ -1095,6 +1098,25 @@ pub fn control_bar_options(app: &mut VectorcraftApp, ui: &mut Ui) {
             .flatten();
         if let Some(value) = picked {
             app.run("tool.setOption", json!({ "key": key, "value": value })).ok();
+        }
+    }
+}
+
+/// The Rotate tool's Control bar: Angle Ticks and Level Guides, the choices of the Smart Guides menu that show and snap
+/// while the tool turns art. Each button runs the menu row's command. The buttons are flat while off, so the filled one
+/// is the one that is on.
+fn rotate_options(app: &mut VectorcraftApp, ui: &mut Ui) {
+    use crate::menus::smart_guides::{ANGLE_TICKS, LEVEL_GUIDES};
+    for (option, label, icon) in [
+        (ANGLE_TICKS, tl!("Angle Ticks"), IconId::new("dc-rotation-angle-ticks")),
+        (LEVEL_GUIDES, tl!("Level Guides"), IconId::new("dc-rotation-level-guides")),
+    ] {
+        let on = option.is_on(&app.session.prefs);
+        let tip = option.tip(app.ui.view.smart_guides);
+        let button = ToggleButton::new(label, Bind::given(on)).variant(Variant::GHOST).icon(icon);
+        let button = button.tooltip(format!("{}\n{tip}", tl!(option.label))).description(tip);
+        if button.show(ui).events.committed().is_some() {
+            crate::menus::invoke(app, option.id, json!({}));
         }
     }
 }

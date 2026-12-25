@@ -1,3 +1,4 @@
+use super::control_bar::SnapMenu;
 use super::{ROTATE_VIEW_ANGLES, Ui, VectorcraftApp, json};
 use craft::behavior::kurbo::{Point, Size};
 use craft::behavior::{CanvasView, IconId};
@@ -259,18 +260,19 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     let (mut show_pick, mut stop) = (None, false);
     let mut snapping = Vec::new();
     let checks = super::control_bar::SnapChecks::of(app);
-    // Convenience controls leave first: direct toggles, then the menu. The existing timings and pointer position
-    // retain their priority, and all trailing groups leave before the navigation, info field or message narrows.
+    // Convenience controls leave first: direct toggles, then the Smart Guides menu, then the Snapping menu. The timings
+    // and pointer position leave after them, and all trailing groups leave before the navigation, info field or message
+    // narrows.
     // Each group's row stays outside its memoized view, so the bar sees the row's rank. The pointer position and the
     // timings change in nearly every frame: their rows leave a room each, which `status_readouts` fills after the
     // bar, so the bar replays while only they change.
     let shown: &VectorcraftApp = app;
     let format = readout_format(shown);
     let readouts = |ui: &mut Ui, _: &mut BodyCx<'_>| {
-        Row::new().gap(Gap::Item).fit_rank(4).show(ui, |ui, _| {
+        Row::new().gap(Gap::Item).fit_rank(5).show(ui, |ui, _| {
             let _ = pointer_room().reserve(ui, |ui| pointer_content(shown, &format, ui));
         });
-        Row::new().gap(Gap::Item).fit_rank(3).show(ui, |ui, _| {
+        Row::new().gap(Gap::Item).fit_rank(4).show(ui, |ui, _| {
             let _ = timings_room().reserve(ui, |ui| timings_content(shown, &format, ui));
         });
         // Preferences › User Interface › Hide Snapping Controls in the Status Bar.
@@ -282,6 +284,10 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
             let _ = MemoView::new("status-bar-snap-toggles", toggles, show_snap_toggles).show(ui);
         });
         Row::new().fit_rank(2).show(ui, |ui, _| {
+            let menu = Snapping { checks, lang, picked: Outbox::new(&mut snapping) };
+            let _ = MemoView::new("status-bar-smart-guides-menu", menu, show_smart_guides_menu).show(ui);
+        });
+        Row::new().fit_rank(3).show(ui, |ui, _| {
             let menu = Snapping { checks, lang, picked: Outbox::new(&mut snapping) };
             let _ = MemoView::new("status-bar-snapping-menu", menu, show_snapping_menu).show(ui);
         });
@@ -568,8 +574,8 @@ fn show_timings(p: &mut Timings<'_>, ui: &mut Ui) {
     readout(fps, format!("{} fps", format.number_ungrouped(8888.0, 0))).show(ui);
 }
 
-/// What the status bar's snapping toggles and Snapping menu read. The bar replays each while these hold still and
-/// nothing reaches it (`MemoView`).
+/// What the status bar's snapping toggles and its Smart Guides and Snapping menus read. The bar replays each while these
+/// hold still and nothing reaches it (`MemoView`).
 #[derive(MemoProps)]
 struct Snapping<'a> {
     /// The checks of the snapping commands and preferences.
@@ -595,17 +601,21 @@ fn show_snap_toggles(p: &mut Snapping<'_>, ui: &mut Ui) {
     }
 }
 
+/// The Smart Guides menu of the status bar and the button that opens it, from [`Snapping`].
+fn show_smart_guides_menu(p: &mut Snapping<'_>, ui: &mut Ui) {
+    show_menu(SnapMenu::SmartGuides, p, ui);
+}
+
 /// The Snapping menu of the status bar and the button that opens it, from [`Snapping`].
 fn show_snapping_menu(p: &mut Snapping<'_>, ui: &mut Ui) {
+    show_menu(SnapMenu::Snapping, p, ui);
+}
+
+/// One of the status bar's two menus, from [`Snapping`].
+fn show_menu(menu: SnapMenu, p: &mut Snapping<'_>, ui: &mut Ui) {
     #[cfg(test)]
     tests::SNAPPING_RUNS.with(|n| n.set(n.get() + 1));
-    let label = tl!("Snapping");
-    let button = Button::new(label).trailing_icon(IconId::new("chevron-down")).show(ui);
-    let mut ran = None;
-    Menu::new(label).opened_by(&button, Trigger::Click).show(ui, |ui, _| {
-        ran = super::control_bar::snapping_menu_contents(p.checks, ui);
-    });
-    if let Some(ran) = ran {
+    if let Some(ran) = menu.show(p.checks, ui) {
         p.picked.send(ran);
     }
 }
@@ -1026,8 +1036,8 @@ mod tests {
         pub(super) static POINTER_RUNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
         /// How many times this thread ran the status bar's timings ([`show_timings`]).
         pub(super) static TIMING_RUNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-        /// How many times this thread ran the status bar's snapping toggles and Snapping menu ([`show_snap_toggles`]
-        /// and [`show_snapping_menu`]).
+        /// How many times this thread ran the status bar's snapping toggles and menus ([`show_snap_toggles`] and
+        /// [`show_menu`]).
         pub(super) static SNAPPING_RUNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
         /// How many times this thread ran the status bar's body ([`status_bar`]).
         pub(super) static BAR_RUNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -1053,7 +1063,7 @@ mod tests {
 
     /// What screen readers read of the status bar over a new document with the pointer at 7, 5 and the timings 1.5 ms,
     /// 4.2 ms and 60 fps, as the bar read with the readouts drawn inside it.
-    const BAR_READ_OUT: [&str; 24] = [
+    const BAR_READ_OUT: [&str; 25] = [
         "0 Some(Node(Status)) Status Bar",
         "1 Some(Node(Group)) ",
         "2 Some(Node(SpinButton)) Zoom",
@@ -1077,6 +1087,7 @@ mod tests {
         "1 Some(Node(Button)) Smart Guides",
         "1 Some(Node(Button)) Snap to Point",
         "1 Some(Node(Button)) Snap to Grid",
+        "1 Some(Node(Button)) Smart Guides Options",
         "1 Some(Node(Button)) Snapping",
     ];
 
@@ -1323,12 +1334,30 @@ mod tests {
         assert!(!app.session.prefs.snap_to_size_reference);
     }
 
-    /// Hide Snapping Controls in the Status Bar takes the three snapping buttons and the Snapping menu out of the
-    /// bar in the next frames and leaves the rest of the bar and the snapping itself as they were. Turned off, it brings
+    /// The Smart Guides menu turns a choice on by the command of its row, and stays apart from the Smart Guides toggle:
+    /// the choice leaves Smart Guides off.
+    #[test]
+    fn the_smart_guides_menu_flips_the_preference_of_its_row() {
+        let mut panel = settled_status_bar();
+        panel.room(egui::vec2(1600.0, 900.0));
+        panel.app().ui.view.smart_guides = false;
+        panel.app().session.prefs.rotation_angle_ticks = false;
+        panel.frame();
+        panel.frame();
+        panel.click("Smart Guides Options");
+        panel.click_role("Angle Ticks While Rotating", Role::MENU_ITEM_CHECK_BOX);
+        let app = panel.app();
+        assert!(app.session.prefs.rotation_angle_ticks);
+        assert!(!app.ui.view.smart_guides, "Smart Guides keeps its own switch");
+        assert_eq!(app.ui.engine_prefs["rotationAngleTicks"], json!(true), "the preferences to save hold the choice");
+    }
+
+    /// Hide Snapping Controls in the Status Bar takes the three snapping buttons and the Smart Guides and Snapping menus
+    /// out of the bar in the next frames and leaves the rest of the bar and the snapping itself as they were. Turned off, it brings
     /// them back. Hide Snap Options in the Properties Panel leaves the bar alone.
     #[test]
     fn hiding_the_snapping_controls_removes_only_them_from_the_bar() {
-        const SNAPPING: [&str; 4] = ["Smart Guides", "Snap to Point", "Snap to Grid", "Snapping"];
+        const SNAPPING: [&str; 5] = ["Smart Guides", "Snap to Point", "Snap to Grid", "Smart Guides Options", "Snapping"];
         let mut panel = settled_status_bar();
         let set = |panel: &mut Panel, key: &str, value: bool| {
             panel.app().run("prefs.set", json!({"key": key, "value": value})).unwrap();

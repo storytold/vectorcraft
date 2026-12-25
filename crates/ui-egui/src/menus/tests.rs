@@ -83,19 +83,19 @@ fn view_snapping_submenu_keeps_top_level_commands_and_shortcuts() {
     let view = menu_nodes("View");
     let items = submenu_nodes(&view, "Snapping").expect("View › Snapping");
     let expected = [
-        ("Smart Guides", "view.smartGuides"),
+        ("Allow Snapping", "view.allowSnapping"),
         ("Snap to Point", "view.snapToPoint"),
         ("Snap to Grid", "view.snapToGrid"),
         ("Snap to Pixel", "view.snapToPixel"),
         ("Snap to Glyph", "view.snapToGlyph"),
+        ("Snap Only to the Active Artboard", "view.snapActiveArtboardOnly"),
+        ("Snap Only Inside the Isolated Group", "view.snapIsolatedGroupOnly"),
         ("Pixel Snapping Options…", "view.snapToPixel.options"),
     ];
-    assert_eq!(items.len(), 8);
-    assert_eq!(separators(items), [5]);
     let commands: Vec<_> = command_rows(items).into_iter().map(|(label, id, _)| (label, id)).collect();
     assert_eq!(commands, expected);
     let entries = menu_entries(&app);
-    for (_, id) in expected.iter().take(5) {
+    for (_, id) in &expected[1..5] {
         let top = entries.iter().find(|e| e.path == ["View"] && e.command.as_deref() == Some(id)).unwrap();
         let nested = entries.iter().find(|e| e.path == ["View", "Snapping"] && e.command.as_deref() == Some(id)).unwrap();
         assert_eq!(top.shortcut, nested.shortcut, "{id}");
@@ -110,6 +110,76 @@ fn view_snapping_submenu_keeps_top_level_commands_and_shortcuts() {
     crate::i18n::set_current(previous_lang);
     assert!(localized, "the built menu uses the localized Snapping label");
     assert_ne!(translated, "Snapping");
+}
+
+/// View › Smart Guides starts with the switch, lists each choice once under its heading, and ends with the way to the
+/// Preferences page; the switch keeps its shortcut there.
+#[test]
+fn view_smart_guides_submenu_has_the_switch_first_and_preferences_last() {
+    let view = menu_nodes("View");
+    let items = submenu_nodes(&view, "Smart Guides").expect("View › Smart Guides");
+    let rows = command_rows(items);
+    assert_eq!(rows.first().map(|r| (r.0, r.1)), Some(("Smart Guides", "view.smartGuides")));
+    assert_eq!(rows.last().map(|r| (r.0, r.1)), Some(("Smart Guides Preferences…", "view.smartGuides.preferences")));
+    assert_eq!(ids_labelled(items, "Angle Ticks While Rotating"), ["view.smartGuides.rotationAngleTicks"]);
+    assert_eq!(ids_labelled(items, "Level Guides While Rotating"), ["view.smartGuides.rotationLevelGuides"]);
+    // The snapping limits are in View › Snapping alone.
+    assert!(ids_labelled(items, "Snap Only to the Active Artboard").is_empty());
+
+    let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default()));
+    let ctx = app.ui_ctx.clone().unwrap();
+    crate::tests_synthetic::key_frame(&mut app, &ctx, vec![]);
+    let entries = menu_entries(&app);
+    let switch = entries.iter().find(|e| e.path == ["View", "Smart Guides"] && e.command.as_deref() == Some("view.smartGuides")).unwrap();
+    assert!(!switch.shortcut.is_empty(), "the switch shows its shortcut");
+    assert_eq!(switch.shortcut, shortcut_of(&app, "view.smartGuides").map(|c| c.to_string()).unwrap_or_default());
+}
+
+/// A choice's command flips the preference that `prefs.get` reads, keeps Smart Guides as they are, adds no undo step and
+/// refuses parameters without changing anything.
+#[test]
+fn a_smart_guides_choice_flips_its_preference_alone() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({})).unwrap();
+    app.ui.view.smart_guides = false;
+    let undo = app.session.active().unwrap().history.undo.len();
+    for (id, key) in [
+        ("view.smartGuides.rotationAngleTicks", "rotationAngleTicks"),
+        ("view.smartGuides.transformTools", "transformToolsGuides"),
+        ("view.allowSnapping", "allowSnapping"),
+        ("view.snapActiveArtboardOnly", "snapActiveArtboardOnly"),
+    ] {
+        let before = app.run("prefs.get", json!({"key": key})).unwrap().as_bool().unwrap();
+        assert!(app.run(id, json!({"value": true})).is_err(), "{id} takes no parameters");
+        assert_eq!(app.run("prefs.get", json!({"key": key})).unwrap(), json!(before), "{id}: a refused call changes nothing");
+        assert_eq!(app.run(id, json!({})).unwrap(), json!(!before), "{id} returns the new state");
+        assert_eq!(app.run("prefs.get", json!({"key": key})).unwrap(), json!(!before), "{id} sets {key}");
+        assert_eq!(checked(&app, id, &Value::Null), Some(!before), "{id}: the row shows it");
+        assert_eq!(app.ui.engine_prefs[key], json!(!before), "{id}: the preferences to save hold it");
+    }
+    assert!(!app.ui.view.smart_guides, "no choice turns Smart Guides on");
+    assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
+}
+
+/// While Smart Guides is off, a choice that needs them stays available and its row says why it has no effect; the other
+/// choices, and every choice while Smart Guides is on, say nothing.
+#[test]
+fn a_choice_that_needs_smart_guides_says_so_while_they_are_off() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let ctx = crate::testing::ui_context();
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({})).unwrap();
+    let mut row = |guides: bool, id: &str| {
+        app.ui.view.smart_guides = guides;
+        model::refresh(&mut app, &ctx);
+        let item = app.menus.bar.items().into_iter().find(|it| it.command.id == id).unwrap_or_else(|| panic!("no {id}"));
+        assert!(enabled(&app, id), "{id}");
+        item.tooltip.clone()
+    };
+    let ticks = "view.smartGuides.rotationAngleTicks";
+    assert_eq!(row(false, ticks).as_deref(), Some("Has no effect while Smart Guides is off."));
+    assert_eq!(row(true, ticks), None);
+    assert_eq!(row(false, "view.smartGuides.measurementLabels"), None);
 }
 
 #[test]
@@ -128,7 +198,7 @@ fn snapping_menu_clicks_toggle_view_state_and_painted_checkmarks() {
     }
     let states = |app: &VectorcraftApp| {
         let v = &app.ui.view;
-        [v.smart_guides, v.snap_to_point, v.snap_to_grid, v.snap_to_pixel, v.snap_to_glyph]
+        [app.session.prefs.allow_snapping, v.snap_to_point, v.snap_to_grid, v.snap_to_pixel, v.snap_to_glyph]
     };
     crate::i18n::set_current(crate::i18n::Lang::EN);
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
@@ -136,7 +206,7 @@ fn snapping_menu_clicks_toggle_view_state_and_painted_checkmarks() {
     let mut menu = Panel::new(app, draw);
     menu.click("Snapping");
     for (index, (label, id)) in [
-        ("Smart Guides", "view.smartGuides"),
+        ("Allow Snapping", "view.allowSnapping"),
         ("Snap to Point", "view.snapToPoint"),
         ("Snap to Grid", "view.snapToGrid"),
         ("Snap to Pixel", "view.snapToPixel"),
@@ -3196,8 +3266,8 @@ fn trim_view_greys_out_show_guides_and_show_grid() {
 }
 
 /// The View menu rows whose label names what they do (Hide Rulers and Show Rulers, Hide Grid and Show Grid, Preview and
-/// Outline) draw no check mark in either state, while Smart Guides, which keeps one label, shows a check that is on or
-/// off.
+/// Outline) draw no check mark in either state, while Snap to Point, which keeps one label, shows a check that is on
+/// or off.
 #[test]
 fn show_and_hide_rows_draw_no_check_mark() {
     use crate::tests::panel_harness::Panel;
@@ -3212,7 +3282,7 @@ fn show_and_hide_rows_draw_no_check_mark() {
     app.run("file.new", json!({})).unwrap();
     app.ui.view.rulers = true;
     app.ui.view.grid = true;
-    app.ui.view.smart_guides = true;
+    app.ui.view.snap_to_point = true;
     app.run("view.outline", json!({})).unwrap();
     let mut menu = Panel::new(app, draw);
     menu.click("View");
@@ -3220,21 +3290,21 @@ fn show_and_hide_rows_draw_no_check_mark() {
         assert!(menu.shows(label), "{label} in {:?}", menu.texts());
         assert_eq!(menu.toggled(label), None, "{label} draws no check mark");
     }
-    assert_eq!(menu.toggled("Smart Guides"), Some(Mixed::Same(true)), "a row with one label keeps its check");
+    assert_eq!(menu.toggled("Snap to Point"), Some(Mixed::Same(true)), "a row with one label keeps its check");
     menu.click("Rulers");
     assert!(menu.shows("Hide Rulers"), "{:?}", menu.texts());
     assert_eq!(menu.toggled("Hide Rulers"), None, "Hide Rulers draws no check mark");
     menu.click_menu_item("Hide Rulers");
     assert!(!menu.app().ui.view.rulers, "the row hides the rulers");
     menu.app().ui.view.grid = false;
-    menu.app().ui.view.smart_guides = false;
+    menu.app().ui.view.snap_to_point = false;
     menu.app().run("view.outline", json!({})).unwrap();
     menu.click("View");
     for label in ["Show Grid", "Outline"] {
         assert!(menu.shows(label), "{label} in {:?}", menu.texts());
         assert_eq!(menu.toggled(label), None, "{label} draws no check mark");
     }
-    assert_eq!(menu.toggled("Smart Guides"), Some(Mixed::Same(false)), "a row with one label shows it is off");
+    assert_eq!(menu.toggled("Snap to Point"), Some(Mixed::Same(false)), "a row with one label shows it is off");
     menu.click("Rulers");
     assert!(menu.shows("Show Rulers"), "{:?}", menu.texts());
     assert_eq!(menu.toggled("Show Rulers"), None, "Show Rulers draws no check mark");

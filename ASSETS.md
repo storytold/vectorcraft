@@ -202,10 +202,12 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-al-vcenter.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-align-to-pixel-grid.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Align to Pixel Grid (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-align.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
+| `assets/icons/dc-alignment-guides.svg` | VectorCraft contributors | Original work, drawn for VectorCraft: two boxes that meet a dashed upright guide | MIT OR Apache-2.0 | View › Smart Guides › Alignment Guides, in the Smart Guides menu and on a custom toolbar |
 | `assets/icons/dc-alignto-artboard.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-alignto-key.svg` | VectorCraft contributors, revised by Auriga | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-alignto-selection.svg` | VectorCraft contributors, revised by Auriga | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-anchor.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
+| `assets/icons/dc-anchor-path-labels.svg` | VectorCraft contributors | Original work, drawn for VectorCraft: a label over an anchor on a path | MIT OR Apache-2.0 | View › Smart Guides › Anchor/Path Labels, in the Smart Guides menu and on a custom toolbar |
 | `assets/icons/dc-anchor-smooth.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-appearance.svg` | VectorCraft contributors, revised by Auriga | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-appearance-reduce-basic.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Reduce to Basic Appearance (an Appearance panel command in the Command Palette), on a custom toolbar |
@@ -379,6 +381,7 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-concept-to-vector.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Concept to Vector…, on a custom toolbar |
 | `assets/icons/dc-connector.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Connector toolbar icon |
 | `assets/icons/dc-consolidate-windows.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Window › Arrange › Consolidate All Windows, on a custom toolbar |
+| `assets/icons/dc-construction-guides.svg` | VectorCraft contributors | Original work, drawn for VectorCraft: a segment at 45° between two dashed guides from its anchor | MIT OR Apache-2.0 | View › Smart Guides › Construction Guides, in the Smart Guides menu and on a custom toolbar |
 | `assets/icons/dc-contour.svg` | VectorCraft contributors | Original work, drawn for VectorCraft (a solid rounded square inside four corner arcs, its offset outline); not derived from any other application's icon | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-control-bar.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Window › Control, on a custom toolbar |
 | `assets/icons/dc-convert-parametric.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Plug-ins › Path Precision Tools › Convert to Parametric Shape, on a custom toolbar |
@@ -436,6 +439,7 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-dist-top.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-dist-vcenter.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-dist-vspace.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
+| `assets/icons/dc-distance-guides.svg` | VectorCraft contributors | Original work, drawn for VectorCraft: a two-headed arrow between two edges | MIT OR Apache-2.0 | View › Smart Guides › Invoke Distance Guides, in the Smart Guides menu and on a custom toolbar |
 | `assets/icons/dc-distort-diffuse-glow.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › Distort › Diffuse Glow…, on a custom toolbar |
 | `assets/icons/dc-distort-glass.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › Distort › Glass…, on a custom toolbar |
 | `assets/icons/dc-distort-ocean-ripple.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › Distort › Ocean Ripple…, on a custom toolbar |
@@ -447,6 +451,7 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-draw-behind.svg` | VectorCraft contributors, revised by Auriga | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-draw-inside.svg` | VectorCraft contributors, revised by Auriga | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-draw-normal.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
+| `assets/icons/dc-drawing-spacing-guides.svg` | VectorCraft contributors | Original work, drawn for VectorCraft: a dashed box drawn from a crosshair at a gap from a solid one | MIT OR Apache-2.0 | View › Smart Guides › Drawing Spacing Guides, in the Smart Guides menu and on a custom toolbar |
 | `assets/icons/dc-duplicate.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Edit › Duplicate from the Command Palette, on a custom toolbar |
 | `assets/icons/dc-duplicate-linked.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Duplicate Linked, on a custom toolbar |
 | `assets/icons/dc-duplicate-reverse-slice.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Duplicate and Reverse Slice (a Command Palette command), on a custom toolbar |
@@ -750,6 +755,7 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-match-objects.svg` | VectorCraft contributors, revised by Auriga | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Plug-ins › Arrange Tools › Match Objects…, on a custom toolbar |
 | `assets/icons/dc-measure.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-measure-inspect.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
+| `assets/icons/dc-measurement-labels.svg` | VectorCraft contributors | Original work, drawn for VectorCraft: a readout over a dimension line | MIT OR Apache-2.0 | View › Smart Guides › Measurement Labels, in the Smart Guides menu and on a custom toolbar |
 | `assets/icons/dc-mesh-expand.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Expand Gradient Mesh (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-mesh.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-mirror-and-cut.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Mirror & Cut from the Command Palette, on a custom toolbar |
@@ -781,6 +787,7 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-next-artboard.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Next Artboard (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-next-document.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Next Document (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-number-sequence.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Plug-ins › Type Tools › Make Numbers Sequence…, on a custom toolbar |
+| `assets/icons/dc-object-highlighting.svg` | VectorCraft contributors | Original work, drawn for VectorCraft: a pointer over a box with a heavy outline | MIT OR Apache-2.0 | View › Smart Guides › Object Highlighting, in the Smart Guides menu and on a custom toolbar |
 | `assets/icons/dc-object-mosaic.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Create Object Mosaic…, on a custom toolbar |
 | `assets/icons/dc-objects-on-path-detach.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Detach Object from Path (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-objects-on-path.svg` | VectorCraft contributors, revised by Auriga | Original work, drawn for VectorCraft: three small squares along a curve | MIT OR Apache-2.0 |  |
@@ -1018,6 +1025,8 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-rotate-view-reset.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | View › Reset Rotate View, on a custom toolbar |
 | `assets/icons/dc-rotate-view-to-selection.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | View › Rotate View to Selection, on a custom toolbar |
 | `assets/icons/dc-rotate-view.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
+| `assets/icons/dc-rotation-angle-ticks.svg` | VectorCraft contributors | Original work, drawn for VectorCraft: ticks around a pivot with a line toward one of them | MIT OR Apache-2.0 | View › Smart Guides › Angle Ticks While Rotating, in the Smart Guides menu, the Rotate tool's Control bar and on a custom toolbar |
+| `assets/icons/dc-rotation-level-guides.svg` | VectorCraft contributors | Original work, drawn for VectorCraft: a turned square whose side anchors are level on a dashed guide | MIT OR Apache-2.0 | View › Smart Guides › Level Guides While Rotating, in the Smart Guides menu, the Rotate tool's Control bar and on a custom toolbar |
 | `assets/icons/dc-rounded-rect.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-rule-evenodd.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-rule-nonzero.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
@@ -1146,16 +1155,22 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-slice-select.svg` | VectorCraft contributors, revised by Auriga | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-slice.svg` | VectorCraft contributors, revised by Auriga | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-slide-anchor.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
-| `assets/icons/dc-smart-guides.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | View › Smart Guides, on a custom toolbar |
+| `assets/icons/dc-smart-guides.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | The Smart Guides menu's button and first row; View › Smart Guides › Smart Guides, on a custom toolbar |
+| `assets/icons/dc-smart-guides-preferences.svg` | VectorCraft contributors | Original work, drawn for VectorCraft: two shapes under a guide over two sliders | MIT OR Apache-2.0 | View › Smart Guides › Smart Guides Preferences…, in the Smart Guides menu and on a custom toolbar |
 | `assets/icons/dc-smart-punctuation.svg` | VectorCraft contributors, revised by Auriga | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Type › Smart Punctuation…, on a custom toolbar |
 | `assets/icons/dc-smooth.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-smooth-auto.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Smooth › Auto-Smooth (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-snap-active-artboard.svg` | VectorCraft contributors | Original work, drawn for VectorCraft: a square on an artboard beside a magnet | MIT OR Apache-2.0 | View › Snapping › Snap Only to the Active Artboard, on a custom toolbar |
+| `assets/icons/dc-snap-isolated-group.svg` | VectorCraft contributors | Original work, drawn for VectorCraft: a dot in corner brackets beside a magnet | MIT OR Apache-2.0 | View › Snapping › Snap Only Inside the Isolated Group, on a custom toolbar |
 | `assets/icons/dc-snap-to-glyph.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | View › Snap to Glyph, on a custom toolbar |
 | `assets/icons/dc-snap-to-grid.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | View › Snap to Grid, on a custom toolbar |
+| `assets/icons/dc-snap-to-last-location.svg` | VectorCraft contributors | Original work, drawn for VectorCraft: an arrow back to a dashed square, and a magnet | MIT OR Apache-2.0 | View › Smart Guides › Snap to Last Location, in the Smart Guides menu and on a custom toolbar |
 | `assets/icons/dc-snap-to-pixel.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | View › Snap to Pixel, on a custom toolbar |
 | `assets/icons/dc-snap-to-point.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | View › Snap to Point, on a custom toolbar |
+| `assets/icons/dc-snapping.svg` | VectorCraft contributors | Original work, drawn for VectorCraft: a horseshoe magnet | MIT OR Apache-2.0 | The Snapping menu's button; View › Snapping › Allow Snapping, on a custom toolbar |
 | `assets/icons/dc-snapping-preset.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Snapping Preset (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-sort-objects.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Plug-ins › Arrange Tools › Sort Objects…, on a custom toolbar |
+| `assets/icons/dc-spacing-guides.svg` | VectorCraft contributors | Original work, drawn for VectorCraft: three upright shapes joined across two equal gaps | MIT OR Apache-2.0 | View › Smart Guides › Spacing Guides, in the Smart Guides menu and on a custom toolbar |
 | `assets/icons/dc-spiral.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-split-crossings.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Plug-ins › Path Precision Tools › Split at Crossings, on a custom toolbar |
 | `assets/icons/dc-split-into-grid.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Path › Split Into Grid…, on a custom toolbar |
@@ -1270,6 +1285,7 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-tracing-presets.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Edit › Tracing Presets…, on a custom toolbar |
 | `assets/icons/dc-transform-each.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Transform › Transform Each…, on a custom toolbar |
 | `assets/icons/dc-transform-panel.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
+| `assets/icons/dc-transform-tool-labels.svg` | VectorCraft contributors | Original work, drawn for VectorCraft: a box scaled by an arrow beside a readout | MIT OR Apache-2.0 | View › Smart Guides › Transform Tools, in the Smart Guides menu and on a custom toolbar |
 | `assets/icons/dc-transparency-grid.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | View › Show Transparency Grid, on a custom toolbar |
 | `assets/icons/dc-transparency.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-trim-marks.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Create Trim Marks, on a custom toolbar |
@@ -1278,6 +1294,7 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-type.svg` | VectorCraft contributors (designed by ham9zah) | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-type-area.svg` | VectorCraft contributors (designed by ham9zah) | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-type-path.svg` | VectorCraft contributors (designed by ham9zah) | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
+| `assets/icons/dc-type-path-angle-ticks.svg` | VectorCraft contributors | Original work, drawn for VectorCraft: a T inside a ring of ticks | MIT OR Apache-2.0 | View › Smart Guides › Angle Ticks for Type on a Path, in the Smart Guides menu and on a custom toolbar |
 | `assets/icons/dc-type-path-center-bottom.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Type › Type on a Path › Center on Bottom, on a custom toolbar |
 | `assets/icons/dc-type-path-center-top.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Type › Type on a Path › Center on Top, on a custom toolbar |
 | `assets/icons/dc-type-point.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Type › Convert To Point Type, on a custom toolbar |

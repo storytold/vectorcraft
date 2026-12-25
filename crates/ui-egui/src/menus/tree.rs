@@ -739,7 +739,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                         c("Clear Guides", "view.guides.clear"),
                     ],
                 ),
-                c("Smart Guides", "view.smartGuides"),
+                sub("Smart Guides", super::smart_guides::menu_items()),
                 sub(
                     "Perspective Grid",
                     vec![
@@ -762,19 +762,25 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 c("Snap to Pixel", "view.snapToPixel"),
                 c("Snap to Point", "view.snapToPoint"),
                 c("Snap to Glyph", "view.snapToGlyph"),
-                sub(
-                    "Snapping",
-                    vec![
-                        c("Smart Guides", "view.smartGuides"),
+                sub("Snapping", {
+                    use super::smart_guides::{Group, SCOPE_HEADING, rows};
+                    let mut snapping: Vec<Node> = rows(Group::Allow).collect();
+                    snapping.extend([
+                        Sep,
                         c("Snap to Point", "view.snapToPoint"),
                         c("Snap to Grid", "view.snapToGrid"),
                         c("Snap to Pixel", "view.snapToPixel"),
                         c("Snap to Glyph", "view.snapToGlyph"),
+                        super::heading(SCOPE_HEADING),
+                    ]);
+                    snapping.extend(rows(Group::Scope));
+                    snapping.extend([
                         Sep,
                         sub("Presets", super::snapping_presets::menu_items()),
                         c("Pixel Snapping Options…", "view.snapToPixel.options"),
-                    ],
-                ),
+                    ]);
+                    snapping
+                }),
                 Sep,
                 c("New View…", "view.saved.new"),
                 c("Edit Views…", "view.saved.edit"),

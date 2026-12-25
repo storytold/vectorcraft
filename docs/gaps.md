@@ -788,11 +788,11 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   built-in gradient libraries' presets (by theme) or a saved one to the gradient behind the active proxy, keeping
   its placement, as one undo step; the panel menu saves the gradient as a preset (kept with the preferences) and
   deletes saved ones; `gradient.presets.*` commands.
-- **Improved (#6164):** Control bar › Snapping also exposes the existing Snap to Glyph and Alignment Guides
-  toggles through their existing commands. Floating-panel parity remains unverified; the estimate is unchanged.
-- **Done (2026-11-21):** View › Snapping contains Smart Guides, Snap to Point, Snap to Grid,
-  Snap to Pixel and Snap to Glyph, followed by a separator and Pixel Snapping Options…. All reuse the
-  existing view commands, checkmarks and localized labels; top-level View toggles and shortcuts remain.
+- **Improved (#6164):** Control bar › Snapping has the Snap to Glyph toggle, and Control bar › Smart Guides the
+  Alignment Guides toggle. Floating-panel parity remains unverified; the estimate is unchanged.
+- **Done (2026-11-21):** View › Snapping contains Allow Snapping, Snap to Point, Snap to Grid,
+  Snap to Pixel, Snap to Glyph and the two snapping limits, followed by a separator and Pixel Snapping Options….
+  Smart Guides and its choices are in View › Smart Guides; the top-level snap toggles and shortcuts remain.
   Headless menu tests cover the hierarchy, clicks and painted checkmarks. Public reference:
   [snapping and alignment](https://www.adobe.com/learn/illustrator/web/snapping-for-perfect-alignment).
 - **Implemented:** Snap to Grid shows dotted alignment marks during supported move, resize, and drawing gestures

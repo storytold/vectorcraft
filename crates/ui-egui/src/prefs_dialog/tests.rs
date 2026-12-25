@@ -2772,6 +2772,17 @@ fn reset_section_resets_the_settings_its_page_shows() {
 }
 
 /// Opening the window on any page, as Edit › Preferences, a Settings menu item or a saved toolbar button does with
+/// Smart Guides Preferences… opens the window at Smart Guides, and refuses parameters.
+#[test]
+fn smart_guides_preferences_opens_its_page() {
+    let mut a = app();
+    let err = a.run("view.smartGuides.preferences", json!({"category": "Type"})).unwrap_err();
+    assert!(!err.is_empty() && a.prefs.is_none(), "{err}");
+    a.run("view.smartGuides.preferences", json!({})).unwrap();
+    assert_eq!(page(&a), Some("Smart Guides"));
+    cancel(&mut a);
+}
+
 /// `edit.preferences {category}`, or choosing a page with `__category` while a search has text, shows that page, and
 /// the page holds the rows placed on it.
 #[test]

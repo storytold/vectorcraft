@@ -487,7 +487,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     (
         "hideStatusBarSnapping",
-        "The status bar leaves out its Smart Guides, Snap to Point and Snap to Grid buttons and its Snapping menu; the View menu and the shortcuts still change snapping.",
+        "The status bar leaves out its Smart Guides, Snap to Point and Snap to Grid buttons and its Smart Guides and Snapping menus; the View menu and the shortcuts still change snapping.",
     ),
     (
         "hidePropertiesSnapOptions",

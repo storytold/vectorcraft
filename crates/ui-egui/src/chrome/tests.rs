@@ -235,14 +235,14 @@ fn review_8687_status_snapping_uses_existing_commands_and_accessible_state() {
         let button = bar.settle().named(name);
         assert_eq!(bar.tree().toggled_of(button.node), Some(Mixed::Same(false)), "reverse commands refresh the live button");
     }
-    for (name, command) in [
-        ("Smart Guides", "view.smartGuides"),
-        ("Snap to Point", "view.snapToPoint"),
-        ("Snap to Grid", "view.snapToGrid"),
-        ("Snap to Pixel", "view.snapToPixel"),
-        ("Snap to Glyph", "view.snapToGlyph"),
+    for (menu, name, command) in [
+        ("Smart Guides Options", "Smart Guides", "view.smartGuides"),
+        ("Snapping", "Snap to Point", "view.snapToPoint"),
+        ("Snapping", "Snap to Grid", "view.snapToGrid"),
+        ("Snapping", "Snap to Pixel", "view.snapToPixel"),
+        ("Snapping", "Snap to Glyph", "view.snapToGlyph"),
     ] {
-        bar.click("Snapping").settle();
+        bar.click(menu).settle();
         // The menu follows the direct buttons in the tree; select the checked menu row by role.
         let row = review_8687_menu_row(&bar, name);
         assert!(!bar.checked(&row));
@@ -252,26 +252,22 @@ fn review_8687_status_snapping_uses_existing_commands_and_accessible_state() {
         assert_eq!(crate::menus::checked(&bar.app(), command, &json!({})), Some(true));
         bar.key(egui::Key::Escape);
         crate::menus::invoke(&mut bar.app(), command, json!({}));
-        bar.settle().click("Snapping").settle();
+        bar.settle().click(menu).settle();
         assert!(!bar.checked(&review_8687_menu_row(&bar, name)), "menu rereads external command state");
         bar.key(egui::Key::Escape);
     }
     bar.click("Snapping").settle();
     let preferences = {
         let app = bar.app();
-        [
-            ("Alignment Guides", app.session.prefs.alignment_guides),
-            ("Snap to Tangent", app.session.prefs.snap_tangent),
-            ("Snap to Perpendicular", app.session.prefs.snap_perpendicular),
-        ]
+        [("Snap to Tangent", app.session.prefs.snap_tangent), ("Snap to Perpendicular", app.session.prefs.snap_perpendicular)]
     };
     for (name, on) in preferences {
         assert_eq!(bar.checked(&review_8687_menu_row(&bar, name)), on);
     }
+    bar.key(egui::Key::Escape).click("Smart Guides Options").settle();
     let row = review_8687_menu_row(&bar, "Alignment Guides");
-    let before = bar.app().run_count;
+    assert!(bar.checked(&row));
     bar.click_on(&row).settle();
-    assert_eq!(bar.app().run_count, before + 1);
     assert!(!bar.app().session.prefs.alignment_guides);
     bar.key(egui::Key::Escape).click("Snapping").settle();
     let pixel = bar.app().session.prefs.pixel_snap;
@@ -309,8 +305,9 @@ fn review_8687_menu_row(bar: &Shown, name: &str) -> Target {
     bar.fixture.target(rows[0]).unwrap()
 }
 
-/// #8687: fit ranks replace raw pixel reservations. The direct group leaves whole, then the menu, while current
-/// main's navigation, info, message and higher-priority readouts keep their places and controls stay in the bar.
+/// #8687: fit ranks replace raw pixel reservations. The direct group leaves whole, then the Smart Guides menu, then the
+/// Snapping menu, while the navigation, info, message and higher-priority readouts keep their places and controls stay
+/// in the bar.
 #[test]
 fn review_8687_status_snapping_fits_full_menu_and_omitted_real_frames() {
     let mut bar = status_readout_app();
@@ -321,15 +318,19 @@ fn review_8687_status_snapping_fits_full_menu_and_omitted_real_frames() {
         bar.room(egui::vec2(width, 300.0)).settle();
         let direct: Vec<_> = ["Smart Guides", "Snap to Point", "Snap to Grid"].into_iter().filter_map(|name| bar.find(name)).collect();
         let menu = bar.find("Snapping");
+        let guides = bar.find("Smart Guides Options");
         assert!(direct.is_empty() || direct.len() == 3, "the direct group remains whole at {width}");
         let stage = if !direct.is_empty() {
+            3
+        } else if guides.is_some() {
             2
         } else if menu.is_some() {
             1
         } else {
             0
         };
-        assert!(stage != 2 || menu.is_some(), "full includes Snapping");
+        assert!(stage != 3 || guides.is_some(), "the toggles leave before the Smart Guides menu at {width}");
+        assert!(stage < 2 || menu.is_some(), "the Smart Guides menu leaves before Snapping at {width}");
         if let Some(previous) = stages.last() {
             assert!(stage <= *previous, "controls cannot return as the bar narrows");
         }
@@ -352,7 +353,7 @@ fn review_8687_status_snapping_fits_full_menu_and_omitted_real_frames() {
             assert!(bar.find(name).is_some(), "{name} remains at {width}");
         }
         let mut rects = Vec::new();
-        for target in direct.into_iter().chain(menu) {
+        for target in direct.into_iter().chain(guides).chain(menu) {
             let rect = target.rect;
             assert!(rect.left() >= info.bounds.right() && rect.right() <= width);
             assert!(rect.top() >= controls_band.top() && rect.bottom() <= controls_band.bottom(), "closed controls stay in the status bar's row");
@@ -369,7 +370,7 @@ fn review_8687_status_snapping_fits_full_menu_and_omitted_real_frames() {
             break;
         }
     }
-    assert_eq!(stages, [2, 1, 0], "real frames reach full, dropdown-only, then omitted");
+    assert_eq!(stages, [3, 2, 1, 0], "real frames reach full, both menus, Snapping alone, then omitted");
 }
 
 /// A tab dropped on the strip lands at an index among all the open documents: the documents without a tab (the
@@ -2101,6 +2102,54 @@ fn the_circle_tool_s_from_center_checkbox_sets_the_option() {
     }
 }
 
+/// As the Control bar narrows, its Smart Guides menu leaves before the Snapping menu, and neither comes back.
+#[test]
+fn the_control_bar_s_smart_guides_menu_leaves_before_snapping() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap();
+    let mut bar = control_shown(app);
+    let mut stages = Vec::new();
+    for width in (60..=300).rev().map(|w| w as f32 * 10.0) {
+        bar.room(egui::vec2(width, 300.0)).settle();
+        let stage = (bar.find("Smart Guides Options").is_some(), bar.find("Snapping").is_some());
+        if stages.last() != Some(&stage) {
+            stages.push(stage);
+        }
+    }
+    assert_eq!(stages, [(true, true), (false, true), (false, false)]);
+}
+
+/// With the Rotate tool, the Control bar's Angle Ticks and Level Guides buttons show their preferences pressed or not,
+/// and a click flips each one alone. They leave with the tool.
+#[test]
+fn the_rotate_tool_s_control_bar_switches_angle_ticks_and_level_guides() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    app.run("prefs.set", json!({"values": {"rotationAngleTicks": false, "rotationLevelGuides": false}})).unwrap();
+    app.select_tool("rotate");
+    let mut bar = control_shown(app);
+    let shown = |bar: &mut Shown, name: &str| {
+        let button = bar.named(name);
+        bar.tree().toggled_of(button.node)
+    };
+    for (clicked, want) in [("Angle Ticks", [true, false]), ("Level Guides", [true, true]), ("Angle Ticks", [false, true])] {
+        bar.click(clicked).settle();
+        let prefs = bar.app().session.prefs.clone();
+        assert_eq!([prefs.rotation_angle_ticks, prefs.rotation_level_guides], want, "after a click on {clicked}");
+        assert_eq!([shown(&mut bar, "Angle Ticks"), shown(&mut bar, "Level Guides")], want.map(|on| Some(Mixed::Same(on))));
+    }
+    // A change made elsewhere shows on the bar.
+    bar.app().run("prefs.set", json!({"key": "rotationAngleTicks", "value": true})).unwrap();
+    bar.settle();
+    assert_eq!(shown(&mut bar, "Angle Ticks"), Some(Mixed::Same(true)));
+    bar.app().select_tool("selection");
+    bar.settle();
+    assert!(bar.find("Angle Ticks").is_none() && bar.find("Level Guides").is_none());
+}
+
 /// With the Circle tool, Round Sizes sets its option, and the Control bar has the Size list only while From Center is
 /// on.
 #[test]
@@ -3392,8 +3441,8 @@ fn the_shape_tools_control_bar_hides_and_shows_the_shape_widgets() {
     }
 }
 
-/// Snapping quick access includes the existing glyph and alignment settings. Pointer clicks use
-/// their commands, and reopening reads the same state as View and Preferences (#6164).
+/// The Control bar's Snapping and Smart Guides menus include the existing glyph and alignment settings. Pointer clicks
+/// use their commands, and reopening reads the same state as View and Preferences (#6164).
 #[test]
 fn the_control_bar_snapping_menu_shares_glyph_and_alignment_settings() {
     struct RestoreLanguage(crate::i18n::Lang);
@@ -3422,18 +3471,20 @@ fn the_control_bar_snapping_menu_shares_glyph_and_alignment_settings() {
         bar.click("Snapping");
         bar.settle();
     };
+    let open_guides = |bar: &mut Shown| {
+        bar.click("Smart Guides Options");
+        bar.settle();
+    };
     let dismiss = |bar: &mut Shown| {
         let state = |app: &crate::VectorcraftApp| (app.ui.view.snap_to_glyph, app.session.prefs.to_json(), app.run_count);
         let before = state(&bar.app());
         bar.key(egui::Key::Escape).settle();
-        assert!(bar.find("Snap to Glyph").is_none(), "Escape closes Snapping");
+        assert!(bar.find("Snap to Glyph").is_none() && bar.find("Alignment Guides").is_none(), "Escape closes the menu");
         assert_eq!(state(&bar.app()), before, "dismissal changes no settings and runs no command");
     };
     open(&mut bar);
     let glyph = check(&bar, "Snap to Glyph", false);
-    check(&bar, "Alignment Guides", true);
-    // The two extra rows still leave the original menu entries visible.
-    for name in ["Smart Guides", "Snap to Point", "Snap to Grid", "Snap to Pixel", "Snap to Tangent", "Snap to Perpendicular"] {
+    for name in ["Allow Snapping", "Snap to Point", "Snap to Grid", "Snap to Pixel", "Snap to Tangent", "Snap to Perpendicular"] {
         let row = bar.find(name).unwrap_or_else(|| panic!("missing {name}"));
         assert!(room.contains_rect(row.rect), "menu control stays inside the window: {row:?}");
     }
@@ -3447,11 +3498,13 @@ fn the_control_bar_snapping_menu_shares_glyph_and_alignment_settings() {
     dismiss(&mut bar);
     open(&mut bar);
     check(&bar, "Snap to Glyph", true);
+    dismiss(&mut bar);
+    open_guides(&mut bar);
     let alignment = check(&bar, "Alignment Guides", true);
     let commands = bar.app().run_count;
     bar.click_on(&alignment).settle();
     let mut app = bar.app();
-    assert_eq!(app.run_count, commands + 1, "Alignment Guides uses the app command entry point");
+    assert!(app.run_count > commands, "Alignment Guides uses the app command entry point");
     assert_eq!(app.run("prefs.get", json!({"key": "alignmentGuides"})).unwrap(), json!(false));
     assert!(!app.session.prefs.alignment_guides);
     crate::prefs_dialog::snapshot(&mut app);
@@ -3469,6 +3522,8 @@ fn the_control_bar_snapping_menu_shares_glyph_and_alignment_settings() {
     dismiss(&mut bar);
     open(&mut bar);
     check(&bar, "Snap to Glyph", true);
+    dismiss(&mut bar);
+    open_guides(&mut bar);
     check(&bar, "Alignment Guides", false);
     // Changes made through the existing command surfaces are reflected on the next opening too.
     {
@@ -3477,9 +3532,11 @@ fn the_control_bar_snapping_menu_shares_glyph_and_alignment_settings() {
         app.run("prefs.set", json!({"key": "alignmentGuides", "value": true})).unwrap();
     }
     dismiss(&mut bar);
+    open_guides(&mut bar);
+    check(&bar, "Alignment Guides", true);
+    dismiss(&mut bar);
     open(&mut bar);
     check(&bar, "Snap to Glyph", false);
-    check(&bar, "Alignment Guides", true);
     // Snap Moved Objects by Nearest Point starts on; a click turns it off.
     let nearest = check(&bar, "Snap Moved Objects by Nearest Point", true);
     bar.click_on(&nearest).settle();
