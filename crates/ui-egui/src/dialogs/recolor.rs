@@ -2238,6 +2238,8 @@ impl StackDialog for RecolorDialog {
         Some(Value::Object(self.fields.fields.iter().filter(|(k, _)| !k.starts_with("__")).map(|(k, v)| (k.clone(), v.clone())).collect()))
     }
 
+    super::batch::sets_all_or_none!(fields);
+
     fn set_json_field(&mut self, _: &egui::Context, field: &str, value: Value) -> Result<(), String> {
         self.set_field(field, value)
     }
@@ -4120,6 +4122,20 @@ mod tests {
         let rc = Recolor::new(app);
         rc.app().run("ui.recolorDialog", params).unwrap();
         rc
+    }
+
+    /// A refused batch leaves out a choice that the dialog did not have yet.
+    #[test]
+    fn a_refused_batch_adds_no_slider_mode() {
+        let mut app = app(120);
+        square(&mut app, 10.0, "#ff0000");
+        app.run("select.all", json!({})).unwrap();
+        let rc = opened(app, json!({}));
+        let before = rc.fields().fields;
+        assert!(!before.contains_key("sliderMode"));
+        let batch = [("sliderMode", json!("cmyk")), ("noSuchField", json!(1))];
+        rc.with_dialog(|_, dialog| crate::dialogs::batch::refused(dialog, &batch)).unwrap();
+        assert_eq!(rc.fields().fields, before);
     }
 
     fn two_red_drawings() -> (Recolor, u64, u64) {

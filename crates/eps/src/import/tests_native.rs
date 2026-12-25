@@ -12278,17 +12278,18 @@ fn warped_type_in_a_mask_of_masked_type_is_compared_with_its_look() {
     }
 }
 
-/// The copy of a clipping path's mask, on the path that keeps its fill, has the looks of its warped
-/// type: both masks come in alike, and their objects have ids of their own.
+/// The fills of a compound clipping path whose subpaths paint differently are a compound path of their
+/// own, with a copy of a subpath's mask. The copy has the looks of its warped type: both masks come in
+/// alike, and their objects have ids of their own.
 #[test]
 fn warped_type_in_a_copied_opacity_mask_is_compared_with_its_look() {
     let alike = plain_warped_look();
     let (a, b) = ("20 20 m\n20 60 L\n60 60 L\n60 20 L\n", "25 25 m\n25 55 L\n70 55 L\n70 25 L\n");
-    let red = "0 1 1 0 1 0 0 Xa\n";
+    let (red, blue) = ("0 1 1 0 1 0 0 Xa\n", "1 1 0 0 0 0 1 Xa\n");
     for (drawing, live) in [(alike.as_str(), true), (APART_LOOK, false)] {
         let masked = masked_by(&warped_in_mask(0, drawing, ""));
         let mask = masked.strip_prefix(&format!("{}\n", square(20, 20))).unwrap();
-        let (masks, notes) = warped_masks(&format!("0 Ae\nq\n*u\n{red}{a}h\nW\nf\n{mask}{b}h\nW\nf\n*U\n{red}{a}f\nQ\n"));
+        let (masks, notes) = warped_masks(&format!("0 Ae\nq\n*u\n{red}{a}h\nW\nf\n{mask}{blue}{b}h\nW\nf\n*U\n{red}{a}f\nQ\n"));
         assert_eq!(masks.iter().map(|m| matches!(m.kind, NodeKind::Text(_))).collect::<Vec<_>>(), [live; 2], "{masks:#?}");
         assert_eq!(notes, looks_noted(if live { 0 } else { 2 }));
         let mut ids = vec![];
@@ -13118,18 +13119,18 @@ fn type_with_aligned_dashes_in_a_mask_of_masked_type_is_compared_with_its_look()
     }
 }
 
-/// The copy of a clipping path's mask, on the path that keeps its fill, has the looks and the styles of
-/// its type with aligned dashes: both masks come in alike, each with a check of its own, and their
-/// objects have ids of their own.
+/// The fills of a compound clipping path whose subpaths paint differently are a compound path of their
+/// own, with a copy of a subpath's mask. The copy has the looks and the styles of its type with aligned
+/// dashes: both masks come in alike, each with a check of its own, and their objects have ids of their own.
 #[test]
 fn type_with_aligned_dashes_in_a_copied_opacity_mask_is_compared_with_its_look() {
     let (a, b) = ("20 20 m\n20 60 L\n60 60 L\n60 20 L\n", "25 25 m\n25 55 L\n70 55 L\n70 25 L\n");
-    let red = "0 1 1 0 1 0 0 Xa\n";
+    let (red, blue) = ("0 1 1 0 1 0 0 Xa\n", "1 1 0 0 0 0 1 Xa\n");
     for (drawing, live) in dashed_mask_looks() {
         for (faded, opacity) in [(false, 1.0), (true, 0.5)] {
             let masked = masked_by(&dashed_in_mask(0, &drawing, faded, ""));
             let mask = masked.strip_prefix(&format!("{}\n", square(20, 20))).unwrap();
-            let (masks, checks) = dashed_masks(&format!("0 Ae\nq\n*u\n{red}{a}h\nW\nf\n{mask}{b}h\nW\nf\n*U\n{red}{a}f\nQ\n"));
+            let (masks, checks) = dashed_masks(&format!("0 Ae\nq\n*u\n{red}{a}h\nW\nf\n{mask}{blue}{b}h\nW\nf\n*U\n{red}{a}f\nQ\n"));
             let [one, other] = masks.as_slice() else { panic!("{masks:#?}") };
             assert_dashed_mask(one, live, opacity);
             assert_dashed_mask(other, live, opacity);
