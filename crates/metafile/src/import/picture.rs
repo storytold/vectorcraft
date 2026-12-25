@@ -23,7 +23,9 @@
 //!   in) has one rectangle of the background color behind the character cells of each line, as
 //!   far as its advances reach.
 //! - Clip regions and clip paths become clipping groups around what they clip; a rectangle around
-//!   the whole picture clips nothing and is left out.
+//!   the whole picture clips nothing and is left out. A clip to the outside of a shape, and one
+//!   that reaches too far, a rectangle around the picture included, is cut to the box of the
+//!   picture and the art it clips.
 //!
 //! A WMF without a placeable header is read at 1440 units an inch, and one whose placeable box is
 //! empty or inverted at the units an inch the header gives. Either one that draws in a metric map
@@ -31,7 +33,7 @@
 //! modes. An EMF without a usable frame is read at its device's pixels a millimetre (96
 //! pixels an inch when the header doesn't say).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
 
 use craft_geom::{Affine, BezPath, FillRule, PathData, PathEl, Point, Rect, Shape, shapes};
@@ -40,9 +42,10 @@ use vectorcraft_color::Paint;
 use vectorcraft_doc::clipnest::{Clip, Drawn, MAX_NEST, deep_clips, nest};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, CharStyle, Dash, Document, FillLayer, ImageBlob, ImageObject, Justify, LayerColor, LineCap, LineJoin, Node, NodeId,
-    NodeKind, StrokeLayer, TextObject, TextRun,
+    NodeKind, StrokeLayer, TextObject, TextRun, miter_limit_in_range,
 };
 
+use super::cut::{cut_to, wide};
 use super::{BAD_IMAGE, FAR_AWAY, HAIRLINE, LIMIT, MAX_NODES, around, rgb, sane};
 use crate::dib::Rgba;
 use crate::{Imported, Kind};
@@ -146,6 +149,8 @@ struct Mapper {
     out: Drawn,
     warnings: Vec<String>,
     next_clip: u32,
+    /// The ids of the clips to cut once everything they clip is known.
+    wide: HashSet<u32>,
     paths: MadeClips,
     region: Option<MadeRegion>,
     pending: Option<Pending>,
@@ -188,6 +193,7 @@ impl Mapper {
             out: vec![],
             warnings: vec![],
             next_clip: 0,
+            wide: HashSet::new(),
             paths: HashMap::new(),
             region: None,
             pending: None,
@@ -207,12 +213,23 @@ impl Mapper {
         bp
     }
 
-    /// A clip of `path` (document space), or None when it clips nothing in the picture.
-    fn clip(&mut self, path: BezPath, rule: FillRule) -> Option<Arc<Clip>> {
+    /// A clip of `path` (document space), or None when it clips nothing in the picture. A rectangle
+    /// that reaches too far on some sides only is cut later ([`Mapper::cut_wide`]), as art past the
+    /// picture may be outside it.
+    fn clip(&mut self, mut path: BezPath, rule: FillRule) -> Option<Arc<Clip>> {
         if around(&path, self.frame) {
-            return None;
+            let b = path.bounding_box();
+            // One that reaches too far on every side holds all the art an import keeps.
+            if sane(b) || b.contains_rect(Rect::new(-LIMIT, -LIMIT, LIMIT, LIMIT)) {
+                return None;
+            }
+            // Its sides can be off upright by a rounding step of its far corners.
+            path = shapes::rectangle(b).to_bezpath();
         }
         self.next_clip += 1;
+        if wide(&path, self.frame) {
+            self.wide.insert(self.next_clip);
+        }
         Some(Arc::new(Clip { id: self.next_clip, region: Some((path, rule)) }))
     }
 
@@ -231,10 +248,6 @@ impl Mapper {
                         bp.extend(shapes::rectangle(Rect::new(f64::from(*x0), f64::from(*y0), f64::from(*x1), f64::from(*y1))).to_bezpath());
                     }
                     bp.apply_affine(self.xf);
-                    if !sane(bp.bounding_box()) {
-                        self.warn(FAR_AWAY);
-                        return None;
-                    }
                     let made = self.clip(bp, FillRule::NonZero);
                     self.region = Some((rects, made.clone()));
                     made
@@ -247,15 +260,7 @@ impl Mapper {
             let made = match self.paths.get(&key) {
                 Some((_, made)) => made.clone(),
                 None => {
-                    let mut bp = self.path(&c.segs);
-                    // A clip to the outside of a shape has a rectangle around the whole drawing, however far that reaches.
-                    if bp.bounding_box().contains_rect(self.frame) {
-                        craft_metafile::pull_in_boxes(&mut bp, LIMIT);
-                    }
-                    if !sane(bp.bounding_box()) {
-                        self.warn(FAR_AWAY);
-                        return None;
-                    }
+                    let bp = self.path(&c.segs);
                     let made = self.clip(bp, if c.even_odd { FillRule::EvenOdd } else { FillRule::NonZero });
                     self.paths.insert(key, (c.clone(), made.clone()));
                     made
@@ -291,6 +296,9 @@ impl Mapper {
         }
     }
 
+    /// The stroke of a pen `width` wide in color `c` with `line`'s style. Its weight and dashes are
+    /// the picture's, also past the ranges a document takes: the crate's import functions keep them
+    /// in range, or the caller that scales the art does ([`crate::import_to_scale`]).
     fn stroke_layer(&self, c: [u8; 4], width: f32, line: &LineStyle) -> StrokeLayer {
         let w = f64::from(width) * self.k;
         let mut st = StrokeLayer::new(color(c), if w > 0.0 && w.is_finite() { w } else { HAIRLINE });
@@ -307,7 +315,7 @@ impl Mapper {
         };
         let miter = f64::from(line.miter_limit);
         if miter.is_finite() && miter >= 1.0 {
-            st.miter_limit = miter;
+            st.miter_limit = miter_limit_in_range(miter);
         }
         let dash = Dash { pattern: line.dash.iter().map(|d| f64::from(*d) * self.k).collect(), offset: 0.0, align_corners: false };
         st.dash = dash.is_dashed().then_some(dash);
@@ -411,9 +419,6 @@ impl Mapper {
                 if let Some([x0, y0, x1, y1]) = t.clip {
                     let mut bp = shapes::rectangle(Rect::new(f64::from(x0), f64::from(y0), f64::from(x1), f64::from(y1)).abs()).to_bezpath();
                     bp.apply_affine(self.xf);
-                    if !sane(bp.bounding_box()) {
-                        return self.warn(FAR_AWAY);
-                    }
                     if let Some(own) = self.clip(bp, FillRule::NonZero) {
                         // Past the stack, the text's own clip takes the innermost place kept.
                         if chain.len() >= MAX_NEST {
@@ -755,9 +760,62 @@ impl Mapper {
         }
     }
 
+    /// `out` with each clip in [`Mapper::wide`] cut to the box of the picture and everything it
+    /// clips. One that then clips nothing is taken away. Art under one that covers none of that box
+    /// shows nowhere and is left out.
+    fn cut_wide(&mut self, out: Drawn) -> Drawn {
+        if self.wide.is_empty() {
+            return out;
+        }
+        let mut boxes: HashMap<u32, Rect> = HashMap::new();
+        for (chain, node) in &out {
+            if !chain.iter().any(|c| self.wide.contains(&c.id)) {
+                continue;
+            }
+            // Type that runs past the picture gets room around it: a glyph can draw past its box.
+            let b = node.visual_bounds().map_or(self.frame, |b| {
+                let type_past = matches!(node.kind, NodeKind::Text(_)) && !self.frame.contains_rect(b);
+                let room = if type_past { b.width().min(b.height()) } else { 0.0 };
+                b.inflate(room, room).union(self.frame)
+            });
+            for c in chain.iter().filter(|c| self.wide.contains(&c.id)) {
+                boxes.entry(c.id).and_modify(|all| *all = all.union(b)).or_insert(b);
+            }
+        }
+        // The cut clips by id: None for one that clips nothing now.
+        let mut cut: HashMap<u32, Option<Arc<Clip>>> = HashMap::new();
+        // Whether a clip that reaches too far hides everything under it.
+        let mut far = false;
+        let mut kept = Drawn::with_capacity(out.len());
+        for (mut chain, node) in out {
+            let mut hidden = false;
+            chain.retain_mut(|c| {
+                let (Some(b), Some((path, rule))) = (boxes.get(&c.id), &c.region) else { return true };
+                let made = cut.entry(c.id).or_insert_with(|| {
+                    let made = cut_to(path, *rule, *b);
+                    far |= made.as_ref().is_some_and(|p| p.elements().is_empty()) && !sane(path.bounding_box());
+                    made.map(|path| Arc::new(Clip { id: c.id, region: Some((path, *rule)) }))
+                });
+                let Some(made) = made else { return false };
+                hidden |= made.region.as_ref().is_some_and(|(path, _)| path.elements().is_empty());
+                *c = made.clone();
+                true
+            });
+            if !hidden {
+                kept.push((chain, node));
+            }
+        }
+        if far {
+            self.warn(FAR_AWAY);
+        }
+        kept
+    }
+
     /// The document: what was drawn on one layer, clipped art in clipping groups.
     fn finish(mut self, kind: Kind, lost: Lost) -> Imported {
         self.flush();
+        let out = std::mem::take(&mut self.out);
+        let out = self.cut_wide(out);
         let s = |n: u32| if n == 1 { "" } else { "s" };
         let was = |n: u32| if n == 1 { "was" } else { "were" };
         let n = lost.skipped;
@@ -795,7 +853,6 @@ impl Mapper {
                 was(n)
             ));
         }
-        let out = std::mem::take(&mut self.out);
         let children = nest(&mut self.doc, out);
         let mut layer = Node::layer(self.doc.alloc_id(), "Layer 1", LayerColor::Preset(0));
         if let Some(c) = layer.children_mut() {

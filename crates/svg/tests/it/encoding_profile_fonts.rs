@@ -170,6 +170,73 @@ fn tiny_has_no_filters_masks_symbols_or_style_sheets() {
     assert!(back.symbols.is_empty(), "the instance came back as art");
 }
 
+/// Clipping paths, patterns and type on a path stay in an SVG Tiny 1.2 file as SVG 1.1 writes
+/// them, each kind with one warning, and other art gives none of these warnings.
+#[test]
+fn tiny_warns_about_clipping_paths_patterns_and_type_on_a_path() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint};
+    use vectorcraft_doc::{NodeId, PatternDef, StrokeAlign, TextKind};
+    let basic = |fill: Paint, stroke: Paint| Appearance::basic(fill, stroke, 6.0);
+    let square = |at: f64, ap: Appearance| Node::path(NodeId(0), shapes::rectangle(Rect::new(at, at, at + 40.0, at + 40.0)), ap);
+    let black = || Paint::solid(Color::BLACK);
+    let clipped = |d: &mut Document| {
+        let (mut clip, mut art) = (square(10.0, basic(Paint::None, Paint::None)), square(30.0, basic(black(), Paint::None)));
+        (clip.id, art.id) = (d.alloc_id(), d.alloc_id());
+        add(d, Node::new(NodeId(0), NodeKind::Group { children: vec![clip.into(), art.into()], clip: true }));
+    };
+    let aligned = |align: StrokeAlign| {
+        move |d: &mut Document| {
+            let mut n = square(10.0, basic(Paint::None, black()));
+            n.appearance.stroke_mut().unwrap().align = align;
+            add(d, n);
+        }
+    };
+    let conic = |d: &mut Document| {
+        let gradient = Gradient { kind: GradientKind::Conic, ..Gradient::default() };
+        add(d, square(10.0, basic(Paint::Gradient(Box::new(GradientPaint::new(gradient))), Paint::None)));
+    };
+    let patterned = |d: &mut Document| {
+        let mut tile = square(0.0, basic(black(), Paint::None));
+        tile.id = d.alloc_id();
+        d.patterns.push(PatternDef::new("Tiles", vec![tile.into()]));
+        for at in [10.0, 80.0] {
+            add(d, square(at, basic(Paint::Pattern { pattern: "Tiles".into(), xf: Affine::translate((at, 0.0)) }, Paint::None)));
+        }
+    };
+    let on_path = |d: &mut Document| {
+        let mut n = text(Point::new(0.0, 0.0), &[("Path", style("Source Sans 3", "Regular"))]);
+        if let NodeKind::Text(t) = &mut n.kind {
+            t.kind = TextKind::OnPath { path: shapes::line(Point::new(10.0, 50.0), Point::new(200.0, 90.0)), start: 0.0, end: None };
+        }
+        add(d, n);
+    };
+    let plain = |d: &mut Document| {
+        add(d, square(10.0, basic(black(), black())));
+        add(d, text(Point::new(20.0, 120.0), &[("Line", style("Source Sans 3", "Regular"))]));
+    };
+    let (inside, outside) = (aligned(StrokeAlign::Inside), aligned(StrokeAlign::Outside));
+    type Build<'a> = &'a dyn Fn(&mut Document);
+    let cases: [(&str, Build, &str, &[&str]); 7] = [
+        ("a clip group", &clipped, "<clipPath", &["clipping paths"]),
+        ("an inside stroke", &inside, "<clipPath", &["clipping paths"]),
+        ("an outside stroke", &outside, "<clipPath", &["clipping paths"]),
+        ("a conic gradient", &conic, "<clipPath", &["clipping paths"]),
+        ("two pattern fills", &patterned, "<pattern", &["patterns"]),
+        ("type on a path", &on_path, "<textPath xlink:href=", &["type on a path"]),
+        ("a square and a line of type", &plain, "<text", &[]),
+    ];
+    for (what, build, tag, kinds) in cases {
+        let mut d = Document::new(300.0, 200.0);
+        build(&mut d);
+        let tiny = export_full(&d, &ExportOptions { profile: Profile::Tiny12, ..Default::default() }, None);
+        assert!(tiny.svg.contains(tag), "{what}: {}", tiny.svg);
+        let missing = |w: &String| Some(w.strip_prefix("SVG Tiny 1.2 has no ")?.split(':').next()?.to_string());
+        assert_eq!(tiny.warnings.iter().filter_map(missing).collect::<Vec<_>>(), kinds, "{what}");
+        let full = export_full(&d, &ExportOptions::default(), None);
+        assert!(!full.warnings.iter().any(|w| w.contains("SVG Tiny")), "{what}: {:?}", full.warnings);
+    }
+}
+
 /// The fonts a file embeds: (font-family, weight, the font file).
 fn embedded(svg: &str) -> Vec<(String, u16, Vec<u8>)> {
     let css = svg.replace("&quot;", "\"");

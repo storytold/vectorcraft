@@ -11,13 +11,15 @@
 //! `rdf:Seq` or `rdf:Alt`, each item with an optional `xml:lang`), or any other value (a structure,
 //! a value with qualifiers, an array of structures), which is kept as the XML it was written in and
 //! written back with the namespace declarations it uses; a value with qualifiers in the `rdf:value`
-//! form gives the text and the options of its `rdf:value`. The namespaces of the property, element and
-//! attribute names under `rdf:Description` are added to the realm's [`Registry`] with the prefix the
-//! packet gives them, or a new prefix when that one is taken; a namespace the packet declares and no
-//! such name uses is not added.
+//! form gives the text and the options of its `rdf:value`. [`tree`] reads and changes the parts of a
+//! value, [`path`] names them, [`alias`] holds the names that stand for a property in another
+//! place, [`date`] reads and writes the text of a date, and [`mod@write`] writes a packet. The
+//! namespaces of the property, element and attribute names under `rdf:Description` are added to the
+//! realm's [`Registry`] with the prefix the packet gives them, or a new prefix when that one is taken;
+//! a namespace the packet declares and no such name uses is not added.
 //!
-//! VectorCraft's own rules: a packet or a written packet holds at most [`MAX_BYTES`] bytes,
-//! elements nest at most 64 deep, and each holds at most 1,024 attributes and has at most 1,024
+//! VectorCraft's own rules: a packet or a written packet holds at most [`MAX_BYTES`] bytes and
+//! 1,048,576 elements and stretches of text, elements nest at most 64 deep, and each holds at most 1,024 attributes and has at most 1,024
 //! namespace declarations in scope, both as read and as written; a
 //! child of `rdf:RDF` other than `rdf:Description` and text beside the descriptions or their
 //! properties make the packet malformed, and a property given twice keeps its first value.
@@ -25,17 +27,29 @@
 //! only spaces, tabs, carriage returns and line feeds count as indentation.
 //! [`find_packet`] finds only a UTF-8 packet. A realm registers at most [`MAX_NAMESPACES`] namespaces holding at most
 //! [`MAX_REGISTRY_BYTES`] bytes, each URI at most [`MAX_URI_BYTES`] bytes and each prefix at most
-//! [`MAX_PREFIX_BYTES`] bytes.
+//! [`MAX_PREFIX_BYTES`] bytes. A packet that declares a longer prefix is refused.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use craft_xml::{Doctype, El, Limits, Names, Node, Options, UnknownEntity, XML_NS};
 
+pub(crate) mod alias;
+pub(crate) mod date;
+pub(crate) mod path;
+pub(crate) mod tree;
+pub(crate) mod walk;
+pub(crate) mod write;
+
+pub(crate) use path::Step;
+
 #[cfg(test)]
 thread_local! {
     pub(crate) static ACCOUNTING_ITEM_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static ITEM_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The bytes added to the packets being written.
+    pub(crate) static PACKET_BYTES_WRITTEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The RDF namespace.
@@ -72,6 +86,10 @@ pub(crate) const MAX_PREFIX_BYTES: usize = 128;
 pub(crate) const MAX_REGISTRY_BYTES: usize = 1 << 20;
 /// The bytes counted for each namespace besides its URI and prefix.
 const ENTRY_BYTES: usize = 96;
+/// The bytes counted for comparing a prefix with one namespace binding.
+pub(crate) const BINDING_BYTES: u64 = 32;
+/// The bytes counted for making a prefix and looking it up.
+const TRY_BYTES: u64 = 1024;
 /// The `id` of a packet wrapper (XMP Specification Part 1, 7.3.2).
 const WRAPPER_ID: &str = "W5M0MpCehiHzreSzNTczkc9d";
 /// The most bytes [`find_packet`] reads of a packet header, from its `<?xpacket begin=` to its
@@ -82,8 +100,10 @@ const MAX_HEADER: usize = 256;
 pub(crate) const PROP_VALUE_IS_URI: u32 = 0x2;
 /// The property has qualifiers.
 const PROP_HAS_QUALIFIERS: u32 = 0x10;
+/// The property is a qualifier.
+const PROP_IS_QUALIFIER: u32 = 0x20;
 /// The property has an `xml:lang` qualifier.
-const PROP_HAS_LANG: u32 = 0x40;
+pub(crate) const PROP_HAS_LANG: u32 = 0x40;
 /// The property is a structure.
 pub(crate) const PROP_IS_STRUCT: u32 = 0x100;
 /// The property is an array.
@@ -110,10 +130,14 @@ pub(crate) enum XmpError {
     BadName,
     /// Text with a character XML does not allow.
     BadText,
-    /// An unsupported packet language, structure field, qualifier or selector form.
+    /// An unsupported packet language, or a selector by a qualifier other than `xml:lang`.
     NotYet,
+    /// Metadata that uses a namespace the realm has no prefix for, which deleting it leaves.
+    NoPrefix,
     /// The metadata a packet gives is larger than the budget [`parse_within`] was given.
     Heap,
+    /// The packet takes this many bytes without padding, more than [`write::Padding::Fill`] allows.
+    Length(usize),
 }
 
 /// The kind of an array.
@@ -290,6 +314,12 @@ pub(crate) struct Registry {
     uris: HashMap<String, String>,
     /// The bytes the namespaces hold, as [`entry_bytes`] counts them.
     bytes: usize,
+    /// The bytes compared since [`Registry::take_work`] was last called.
+    work: u64,
+    /// The bytes of work after which a packet is no longer read ([`Registry::limit_work`]).
+    most_work: u64,
+    /// How many namespaces were taken out.
+    removals: u64,
 }
 
 /// The bytes counted for the namespace `uri` with the prefix `prefix`: both strings are kept twice.
@@ -297,19 +327,38 @@ fn entry_bytes(uri: &str, prefix: &str) -> usize {
     ENTRY_BYTES + 2 * (uri.len() + prefix.len())
 }
 
+/// The namespaces every realm knows, with their prefixes.
+const STANDARD: [(&str, &str); 8] =
+    [("rdf", RDF), ("x", X), ("xml", XML), ("dc", DC), ("xmp", XMP), ("xmpRights", XMP_RIGHTS), ("pdf", PDF), ("photoshop", PHOTOSHOP)]; // brand-ok: the XMP namespace prefix the files use
+
 impl Default for Registry {
     fn default() -> Self {
-        let standard =
-            [("rdf", RDF), ("x", X), ("xml", XML), ("dc", DC), ("xmp", XMP), ("xmpRights", XMP_RIGHTS), ("pdf", PDF), ("photoshop", PHOTOSHOP)]; // brand-ok: the XMP namespace prefix the files use
         Self {
-            prefixes: standard.iter().map(|(p, u)| ((*u).to_string(), (*p).to_string())).collect(),
-            uris: standard.iter().map(|(p, u)| ((*p).to_string(), (*u).to_string())).collect(),
-            bytes: standard.iter().map(|(p, u)| entry_bytes(u, p)).sum(),
+            prefixes: STANDARD.iter().map(|(p, u)| ((*u).to_string(), (*p).to_string())).collect(),
+            uris: STANDARD.iter().map(|(p, u)| ((*p).to_string(), (*u).to_string())).collect(),
+            bytes: STANDARD.iter().map(|(p, u)| entry_bytes(u, p)).sum(),
+            work: 0,
+            most_work: u64::MAX,
+            removals: 0,
         }
     }
 }
 
 impl Registry {
+    /// The bytes compared since the last call to find free prefixes and, in the packets read, the
+    /// namespaces of names. A registration or a packet that was refused counts too. Ends the limit
+    /// [`Registry::limit_work`] set.
+    pub(crate) fn take_work(&mut self) -> u64 {
+        self.most_work = u64::MAX;
+        std::mem::take(&mut self.work)
+    }
+
+    /// Lets the next packet be read until the namespaces of its names take more than `bytes` of
+    /// work. What a read past that gives has no meaning: [`Registry::take_work`] is over `bytes`.
+    pub(crate) fn limit_work(&mut self, bytes: u64) {
+        self.most_work = bytes;
+    }
+
     /// The bytes the namespaces hold, at most [`MAX_REGISTRY_BYTES`].
     pub(crate) fn bytes(&self) -> usize {
         self.bytes
@@ -332,16 +381,23 @@ impl Registry {
     /// namespace past [`MAX_NAMESPACES`] or [`MAX_REGISTRY_BYTES`] is [`XmpError::Namespaces`].
     pub(crate) fn register(&mut self, uri: &str, suggested: &str) -> Result<String, XmpError> {
         let (prefix, growth) = self.registration(uri, suggested)?;
-        if growth != 0 {
-            self.bytes += growth;
-            self.prefixes.insert(uri.to_string(), prefix.clone());
-            self.uris.insert(prefix.clone(), uri.to_string());
-        }
+        self.add(uri, &prefix, growth);
         Ok(prefix)
     }
 
-    /// The prefix and retained bytes a registration would add, without changing the registry.
-    pub(crate) fn registration(&self, uri: &str, suggested: &str) -> Result<(String, usize), XmpError> {
+    /// Adds the namespace `uri` with the prefix and the bytes [`Registry::registration`] gave for it.
+    pub(crate) fn add(&mut self, uri: &str, prefix: &str, growth: usize) {
+        if growth != 0 {
+            self.bytes += growth;
+            self.prefixes.insert(uri.to_string(), prefix.to_string());
+            self.uris.insert(prefix.to_string(), uri.to_string());
+        }
+    }
+
+    /// The prefix and retained bytes a registration would add, without adding the namespace. The
+    /// prefixes it tries are counted for [`Registry::take_work`], and it stops with an error when
+    /// they take more than [`Registry::limit_work`] allows.
+    pub(crate) fn registration(&mut self, uri: &str, suggested: &str) -> Result<(String, usize), XmpError> {
         if let Some(p) = self.prefix_of(uri) {
             return Ok((p.to_string(), 0));
         }
@@ -357,10 +413,17 @@ impl Registry {
             return Err(XmpError::Namespaces);
         }
         let mut prefix = suggested.to_string();
-        let mut n = 1;
-        while self.uri_of(&prefix).is_some() {
-            prefix = format!("{suggested}_{n}_");
+        let mut n = 0usize;
+        loop {
+            self.work = self.work.saturating_add(TRY_BYTES);
+            if self.work > self.most_work {
+                return Err(XmpError::Namespaces);
+            }
+            if self.uri_of(&prefix).is_none() {
+                break;
+            }
             n += 1;
+            prefix = format!("{suggested}_{n}_");
         }
         if prefix.len() > MAX_PREFIX_BYTES {
             return Err(XmpError::TooLarge);
@@ -371,6 +434,35 @@ impl Registry {
         }
         let growth = entry_bytes(uri, &prefix);
         Ok((prefix, growth))
+    }
+
+    /// Takes out the namespace `uri`, which must not be [`Registry::is_built_in`], and gives the
+    /// bytes it held.
+    pub(crate) fn remove(&mut self, uri: &str) -> usize {
+        let Some(prefix) = self.prefixes.remove(uri) else { return 0 };
+        self.uris.remove(&prefix);
+        let freed = entry_bytes(uri, &prefix);
+        self.bytes -= freed;
+        self.removals += 1;
+        freed
+    }
+
+    /// How many namespaces [`Registry::remove`] took out. A namespace keeps its prefix while this stays
+    /// the same.
+    pub(crate) fn removals(&self) -> u64 {
+        self.removals
+    }
+
+    /// Is `uri` one of the namespaces every realm knows? The packets written use some of them.
+    pub(crate) fn is_built_in(uri: &str) -> bool {
+        STANDARD.iter().any(|(_, standard)| *standard == uri)
+    }
+
+    /// One line for each namespace, in the order of the prefixes: `prefix: => uri`.
+    pub(crate) fn dump(&self) -> String {
+        let mut lines: Vec<String> = self.uris.iter().map(|(prefix, uri)| format!("{prefix}: => {uri}\n")).collect();
+        lines.sort_unstable();
+        lines.concat()
     }
 }
 
@@ -384,56 +476,66 @@ pub(crate) fn is_text(s: &str) -> bool {
     s.chars().all(craft_xml::is_xml_char)
 }
 
-/// Where a property path leads: the whole property, or one item of an array by its position from 1
-/// (-1 for the last).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Step {
-    Whole,
-    Item(i64),
+/// The order of a language alternative's items: `x-default` first, the others by language without
+/// regard to case.
+fn lang_key(lang: Option<&str>) -> (bool, String) {
+    let lang = lang.unwrap_or("").to_ascii_lowercase();
+    (lang != "x-default", lang)
 }
 
-/// The property name and step of the path `path` in the namespace `ns`: `name`, `prefix:name`,
-/// either with `[n]` or `[last()]` after it. A prefix must name `ns`.
-pub(crate) fn parse_path(path: &str, ns: &str, registry: &Registry) -> Result<(String, Step), XmpError> {
-    if path.contains(['/', '?', '@']) {
-        return Err(XmpError::NotYet);
-    }
-    let (name, step) = match path.split_once('[') {
-        None => (path, Step::Whole),
-        Some((name, rest)) => {
-            let inner = rest.strip_suffix(']').ok_or(XmpError::BadName)?;
-            let step = match inner {
-                "last()" => Step::Item(-1),
-                n if !n.is_empty() && n.len() <= 9 && n.bytes().all(|b| b.is_ascii_digit()) => match n.parse::<i64>() {
-                    Ok(i) if i >= 1 => Step::Item(i),
-                    _ => return Err(XmpError::BadName),
-                },
-                _ => return Err(XmpError::NotYet),
-            };
-            (name, step)
+/// The text of a packet's bytes in UTF-8 or UTF-16, without its byte order mark. UTF-16 without a
+/// mark is known by the zero byte beside the first character, which is `<` or a space.
+pub(crate) fn text_of_bytes(bytes: &[u8]) -> Result<String, XmpError> {
+    let utf16 = |bytes: &[u8], unit: fn([u8; 2]) -> u16| {
+        let (pairs, rest) = bytes.as_chunks::<2>();
+        if !rest.is_empty() {
+            return Err(XmpError::Malformed);
         }
+        char::decode_utf16(pairs.iter().map(|pair| unit(*pair))).collect::<Result<String, _>>().map_err(|_| XmpError::Malformed)
     };
-    let local = match name.split_once(':') {
-        Some((prefix, local)) => {
-            if registry.uri_of(prefix) != Some(ns) {
-                return Err(XmpError::BadName);
-            }
-            local
-        }
-        None => name,
+    let text = match bytes {
+        [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes)?,
+        [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes)?,
+        [0, 1..=0xFF, ..] => utf16(bytes, u16::from_be_bytes)?,
+        [1..=0xFF, 0, ..] => utf16(bytes, u16::from_le_bytes)?,
+        [0xEF, 0xBB, 0xBF, rest @ ..] => std::str::from_utf8(rest).map_err(|_| XmpError::Malformed)?.to_string(),
+        _ => std::str::from_utf8(bytes).map_err(|_| XmpError::Malformed)?.to_string(),
     };
-    if !is_ncname(local) {
-        return Err(XmpError::BadName);
-    }
-    Ok((local.to_string(), step))
+    if text.len() > MAX_BYTES { Err(XmpError::TooLarge) } else { Ok(text) }
 }
 
 /// The bindings of namespace prefixes in scope, innermost last; `""` is the default namespace.
-type Scope = Vec<(String, String)>;
+struct Scope {
+    bindings: Vec<(String, String)>,
+    /// The bindings [`lookup`] went through and the prefixes [`collect_prefixes`] did.
+    compared: Cell<u64>,
+    /// How many of them there may be; no name has a namespace after that.
+    most: u64,
+}
+
+impl Scope {
+    fn new() -> Scope {
+        Scope { bindings: Vec::new(), compared: Cell::new(0), most: u64::MAX }
+    }
+
+    /// Counts `n` more comparisons. → whether they are within the most there may be.
+    fn compare(&self, n: usize) -> bool {
+        self.compared.set(self.compared.get().saturating_add(n as u64));
+        self.compared.get() <= self.most
+    }
+
+    fn len(&self) -> usize {
+        self.bindings.len()
+    }
+
+    fn truncate(&mut self, len: usize) {
+        self.bindings.truncate(len);
+    }
+}
 
 fn push_decls(el: &El, scope: &mut Scope) {
     for (prefix, uri) in el.ns_decls() {
-        scope.push((prefix.to_string(), uri.to_string()));
+        scope.bindings.push((prefix.to_string(), uri.to_string()));
     }
 }
 
@@ -452,10 +554,21 @@ fn valid_packet_names(element: &El) -> bool {
         && element.elements().all(valid_packet_names)
 }
 
+/// Is each prefix that `el` and the elements inside it declare at most [`MAX_PREFIX_BYTES`] long?
+/// [`BINDING_BYTES`] pays for comparing a prefix of that length.
+fn short_prefixes(el: &El) -> bool {
+    el.ns_decls().all(|(prefix, _)| prefix.len() <= MAX_PREFIX_BYTES) && el.elements().all(short_prefixes)
+}
+
 /// The namespace and local name of the qualified name `name`: an unprefixed element is in the
 /// default namespace, an unprefixed attribute (`element` false) in none. `None` for a prefix
 /// nothing declares.
 fn resolve<'n>(name: &'n str, scope: &Scope, element: bool) -> Option<(String, &'n str)> {
+    lookup(name, scope, element).map(|(ns, local)| (ns.to_string(), local))
+}
+
+/// [`resolve`] without a copy of the namespace, whose length only the declaration limits.
+fn lookup<'s, 'n>(name: &'n str, scope: &'s Scope, element: bool) -> Option<(&'s str, &'n str)> {
     if let Some((prefix, local)) = name.split_once(':') {
         if !is_ncname(prefix) || !is_ncname(local) {
             return None;
@@ -466,21 +579,23 @@ fn resolve<'n>(name: &'n str, scope: &Scope, element: bool) -> Option<(String, &
     let (prefix, local) = match name.split_once(':') {
         Some((p, l)) => (p, l),
         None if element => ("", name),
-        None => return Some((String::new(), name)),
+        None => return Some(("", name)),
     };
     if prefix == "xml" {
-        return Some((XML.to_string(), local));
+        return Some((XML, local));
     }
-    let uri = scope.iter().rev().find(|(p, _)| p == prefix).map(|(_, u)| u.clone());
-    match uri {
-        Some(u) => Some((u, local)),
-        None if prefix.is_empty() => Some((String::new(), local)),
+    if !scope.compare(scope.len()) {
+        return None;
+    }
+    match scope.bindings.iter().rev().find(|(p, _)| p == prefix) {
+        Some((_, uri)) => Some((uri, local)),
+        None if prefix.is_empty() => Some(("", local)),
         None => None,
     }
 }
 
 fn is_named(name: &str, scope: &Scope, element: bool, ns: &str, local: &str) -> bool {
-    resolve(name, scope, element).is_some_and(|(u, l)| u == ns && l == local)
+    lookup(name, scope, element).is_some_and(|(u, l)| u == ns && l == local)
 }
 
 /// The text of `el`'s own text and CDATA children.
@@ -528,20 +643,27 @@ pub(crate) fn parse(text: &str, registry: &mut Registry) -> Result<Meta, XmpErro
 
 /// Reads the packet `text`, registering the namespaces it uses in `registry`, and stops with
 /// [`XmpError::Heap`] as soon as the properties read hold more than `budget` bytes, as
-/// [`Meta::heap_bytes`] counts them. A packet that fails to read leaves `registry` unchanged.
+/// [`Meta::heap_bytes`] counts them. A packet that fails to read leaves the namespaces of `registry`
+/// unchanged and still adds to its [`Registry::take_work`].
 pub(crate) fn parse_within(text: &str, registry: &mut Registry, budget: usize) -> Result<Meta, XmpError> {
-    let mut staged = registry.clone();
-    let meta = parse_into(text, &mut staged, budget, true)?;
-    *registry = staged;
-    Ok(meta)
+    parse_staged(text, registry, budget, true)
 }
 
 /// Checks a packet within `budget` without retaining expanded XML fragments.
 pub(crate) fn validate_within(text: &str, registry: &mut Registry, budget: usize) -> Result<(), XmpError> {
+    parse_staged(text, registry, budget, false).map(|_| ())
+}
+
+fn parse_staged(text: &str, registry: &mut Registry, budget: usize, retain_fragments: bool) -> Result<Meta, XmpError> {
     let mut staged = registry.clone();
-    parse_into(text, &mut staged, budget, false)?;
-    *registry = staged;
-    Ok(())
+    let mut scope = Scope { most: registry.most_work / BINDING_BYTES, ..Scope::new() };
+    let read = parse_into(text, &mut staged, &mut scope, budget, retain_fragments);
+    staged.work = staged.work.saturating_add(scope.compared.get().saturating_mul(BINDING_BYTES));
+    registry.work = staged.work;
+    if read.is_ok() {
+        *registry = staged;
+    }
+    read
 }
 
 /// The properties a packet has given so far.
@@ -586,7 +708,8 @@ fn is_stray_text(node: &Node) -> bool {
     matches!(node, Node::Text(t) | Node::CData(t) if !t.trim_matches([' ', '\t', '\r', '\n']).is_empty())
 }
 
-fn parse_into(text: &str, registry: &mut Registry, budget: usize, retain_fragments: bool) -> Result<Meta, XmpError> {
+/// Reads the packet `text`, with `scope` empty at the start.
+fn parse_into(text: &str, registry: &mut Registry, scope: &mut Scope, budget: usize, retain_fragments: bool) -> Result<Meta, XmpError> {
     if text.len() > MAX_BYTES {
         return Err(XmpError::TooLarge);
     }
@@ -605,8 +728,10 @@ fn parse_into(text: &str, registry: &mut Registry, budget: usize, retain_fragmen
     if !valid_packet_names(&root) {
         return Err(XmpError::Malformed);
     }
-    let mut scope = Scope::new();
-    let (rdf, language) = find_rdf(&root, &mut scope, None).ok_or(XmpError::Malformed)?;
+    if !short_prefixes(&root) {
+        return Err(XmpError::TooLarge);
+    }
+    let (rdf, language) = find_rdf(&root, scope, None).ok_or(XmpError::Malformed)?;
     let mut explicit_subject = None;
     // Text beside the descriptions or their properties is not RDF.
     if rdf.children.iter().any(is_stray_text) {
@@ -615,15 +740,15 @@ fn parse_into(text: &str, registry: &mut Registry, budget: usize, retain_fragmen
     let mut reading = Reading { meta: Meta::default(), seen: HashSet::new(), pool: HashSet::new(), bytes: 32, budget, retain_fragments };
     for d in rdf.elements() {
         let mark = scope.len();
-        push_decls(d, &mut scope);
-        if !is_named(&d.name, &scope, true, RDF, "Description") || d.children.iter().any(is_stray_text) {
+        push_decls(d, scope);
+        if !is_named(&d.name, scope, true, RDF, "Description") || d.children.iter().any(is_stray_text) {
             return Err(XmpError::Malformed);
         }
-        if inherited_language(d, &scope, language).is_some_and(|language| !language.is_empty()) {
+        if inherited_language(d, scope, language).is_some_and(|language| !language.is_empty()) {
             return Err(XmpError::NotYet);
         }
         for (k, v) in attrs(d) {
-            let Some((ns, local)) = resolve(k, &scope, false) else { return Err(XmpError::Malformed) };
+            let Some((ns, local)) = resolve(k, scope, false) else { return Err(XmpError::Malformed) };
             if ns == RDF {
                 if local == "about" {
                     if explicit_subject.is_some_and(|subject| subject != v) {
@@ -649,7 +774,7 @@ fn parse_into(text: &str, registry: &mut Registry, budget: usize, retain_fragmen
             reading.add(Prop { ns, name: local.to_string(), value: Value::Simple { text: v.to_string(), uri: false } })?;
         }
         for p in d.elements() {
-            let prop = read_property(p, &mut scope, registry, &mut reading)?;
+            let prop = read_property(p, scope, registry, &mut reading)?;
             reading.add(prop)?;
         }
         scope.truncate(mark);
@@ -765,12 +890,12 @@ fn array_of(children: &[&El], scope: &mut Scope) -> Option<Value> {
 /// A value kept as the XML it was read as, refused when the element written for it would hold more
 /// than [`MAX_ATTRS`] attributes or declarations in scope, which a packet could then not read back.
 fn other(p: &El, own: &[(&str, &str)], children: &[&El], scope: &mut Scope, mark: usize, (budget, keep): (usize, bool)) -> Result<Value, XmpError> {
-    let (options, text) = match qualified_value(own, children, scope) {
+    let (options, text) = match tree::shape(p, scope).or_else(|| qualified_value(own, children, scope)) {
         Some(found) => found,
         None => kept_form(p, own, children, scope),
     };
     let mut xml = Fragment { text: String::new(), bytes: 0, budget: budget.saturating_sub(text.as_ref().map_or(0, String::len)), keep };
-    let added = write_fragment(p, scope.get(..mark).unwrap_or(&[]), &mut xml)?;
+    let added = write_fragment(p, scope, mark, &mut xml)?;
     let decls = added + nested_decls(p);
     if p.attrs.len() + added > MAX_ATTRS || decls > MAX_ATTRS {
         return Err(XmpError::TooLarge);
@@ -798,9 +923,9 @@ fn kept_form(p: &El, own: &[(&str, &str)], children: &[&El], scope: &mut Scope) 
     let resource = own.iter().find(|(k, _)| is_named(k, scope, false, RDF, "resource")).map(|(_, v)| (*v).to_string());
     let lang = own.iter().any(|(k, _)| is_named(k, scope, false, XML, "lang"));
     // An empty property element whose attributes are fields is a structure.
-    let fields = own.iter().any(|(k, _)| resolve(k, scope, false).is_some_and(|(ns, _)| !ns.is_empty() && ns != RDF && ns != XML));
+    let fields = own.iter().any(|(k, _)| lookup(k, scope, false).is_some_and(|(ns, _)| !ns.is_empty() && ns != RDF && ns != XML));
     match form {
-        Some(f) if children.len() == 1 => (f.options() | PROP_HAS_QUALIFIERS, None),
+        Some(f) if children.len() == 1 => (option_bits(f.options(), fields, lang), None),
         _ if !children.is_empty() || own.iter().any(|(k, _)| is_named(k, scope, false, RDF, "parseType")) => (PROP_IS_STRUCT, None),
         _ if fields && resource.is_none() && !p.children.iter().any(is_stray_text) => (PROP_IS_STRUCT, None),
         _ => {
@@ -840,7 +965,7 @@ fn qualified_value(own: &[(&str, &str)], children: &[&El], scope: &mut Scope) ->
 /// `held` of one structure gives; the other fields and the attributes outside the RDF namespace
 /// are its qualifiers.
 fn value_field(fields: &[&El], held: &[(&str, &str)], scope: &mut Scope) -> Option<(u32, Option<String>)> {
-    let is_rdf = |k: &str, scope: &Scope| resolve(k, scope, false).is_some_and(|(ns, _)| ns == RDF);
+    let is_rdf = |k: &str, scope: &Scope| lookup(k, scope, false).is_some_and(|(ns, _)| ns == RDF);
     let lang_in = |list: &[(&str, &str)], scope: &Scope| list.iter().any(|(k, _)| is_named(k, scope, false, XML, "lang"));
     let mut qualifiers = held.iter().any(|(k, _)| !is_rdf(k, scope));
     let mut lang = lang_in(held, scope);
@@ -928,11 +1053,17 @@ impl Fragment {
     }
 }
 
-/// Writes `p` and its inherited namespace bindings within the remaining property budget.
-fn write_fragment(p: &El, outer: &[(String, String)], out: &mut Fragment) -> Result<usize, XmpError> {
+/// Writes `p` and its inherited namespace bindings, the first `mark` of `scope`, within the
+/// remaining property budget.
+fn write_fragment(p: &El, scope: &Scope, mark: usize, out: &mut Fragment) -> Result<usize, XmpError> {
+    let outer = scope.bindings.get(..mark).unwrap_or(&[]);
     let mut used: Vec<String> = Vec::new();
-    collect_prefixes(p, &mut used);
+    collect_prefixes(p, scope, &mut used);
     let own: Vec<&str> = p.ns_decls().map(|(prefix, _)| prefix).collect();
+    // Past the most comparisons, `used` can lack a prefix.
+    if !scope.compare(used.len().saturating_mul(own.len() + outer.len())) {
+        return Err(XmpError::TooLarge);
+    }
     out.push("<")?;
     out.push(&p.name)?;
     let mut added = 0;
@@ -955,9 +1086,9 @@ fn write_fragment(p: &El, outer: &[(String, String)], out: &mut Fragment) -> Res
 }
 
 /// The prefixes the names of `el` and the elements inside it use, `""` for an unprefixed element.
-fn collect_prefixes(el: &El, used: &mut Vec<String>) {
+fn collect_prefixes(el: &El, scope: &Scope, used: &mut Vec<String>) {
     let mut add = |prefix: &str| {
-        if prefix != "xml" && !used.iter().any(|u| u == prefix) {
+        if prefix != "xml" && scope.compare(used.len()) && !used.iter().any(|u| u == prefix) {
             used.push(prefix.to_string());
         }
     };
@@ -970,7 +1101,7 @@ fn collect_prefixes(el: &El, used: &mut Vec<String>) {
         }
     }
     for c in el.elements() {
-        collect_prefixes(c, used);
+        collect_prefixes(c, scope, used);
     }
 }
 
@@ -1012,93 +1143,40 @@ impl Out {
             return Err(XmpError::TooLarge);
         }
         self.0.push_str(s);
+        #[cfg(test)]
+        PACKET_BYTES_WRITTEN.with(|bytes| bytes.set(bytes.get() + s.len()));
         Ok(())
     }
 
     fn text(&mut self, s: &str) -> Result<(), XmpError> {
-        self.push(&craft_xml::esc(s))
+        push_escaped(s, false, |piece| self.push(piece))
     }
 
     fn attr(&mut self, s: &str) -> Result<(), XmpError> {
-        self.push(&craft_xml::esc_attr(s))
+        push_escaped(s, true, |piece| self.push(piece))
     }
 }
 
-/// `meta` as an XMP packet: the `x:xmpmeta` element inside a writable packet wrapper, or alone
-/// without `wrapper`.
+/// The most bytes of a text [`push_escaped`] escapes at once.
+const ESCAPED_AT_ONCE: usize = 1 << 16;
+
+/// Gives `push` the pieces of `text` escaped for an attribute or for an element. The pieces are
+/// short, so a text that does not fit is refused before most of it is copied.
+fn push_escaped(text: &str, attribute: bool, mut push: impl FnMut(&str) -> Result<(), XmpError>) -> Result<(), XmpError> {
+    let mut rest = text;
+    while !rest.is_empty() {
+        let (piece, after) = rest.split_at(rest.floor_char_boundary(ESCAPED_AT_ONCE));
+        push(&if attribute { craft_xml::esc_attr(piece) } else { craft_xml::esc(piece) })?;
+        rest = after;
+    }
+    Ok(())
+}
+
+/// Tests: `meta` as an XMP packet in the default layout, with a writable packet wrapper or without
+/// one ([`write::write`]).
+#[cfg(test)]
 pub(crate) fn serialize(meta: &Meta, registry: &Registry, wrapper: bool) -> Result<String, XmpError> {
-    let mut namespaces: Vec<(&str, &str)> = Vec::new();
-    let mut declared = HashSet::new();
-    for p in &meta.props {
-        if matches!(p.value, Value::Other { .. }) || !declared.insert(&*p.ns) {
-            continue;
-        }
-        let prefix = registry.prefix_of(&p.ns).ok_or(XmpError::BadName)?;
-        namespaces.push((prefix, &*p.ns));
-    }
-    // A read takes at most `MAX_ATTRS` declarations in scope at one element: those of `x:xmpmeta`
-    // and `rdf:RDF`, a declaration on `rdf:Description` for each namespace, and the declarations of a
-    // kept value.
-    let around = 2 + namespaces.len();
-    let kept = meta.props.iter().map(|p| if let Value::Other { decls, .. } = p.value { decls } else { 0 }).max().unwrap_or(0);
-    if around + kept > MAX_ATTRS {
-        return Err(XmpError::TooLarge);
-    }
-    let prefix = |ns: &str| registry.prefix_of(ns).ok_or(XmpError::BadName);
-    let mut out = Out(String::new());
-    if wrapper {
-        out.push(&format!("<?xpacket begin=\"\u{FEFF}\" id=\"{WRAPPER_ID}\"?>\n"))?;
-    }
-    out.push(&format!("<x:xmpmeta xmlns:x=\"{X}\">\n <rdf:RDF xmlns:rdf=\"{RDF}\">\n  <rdf:Description rdf:about=\""))?;
-    out.attr(&meta.about)?;
-    out.push("\"")?;
-    for (p, uri) in &namespaces {
-        out.push(&format!(" xmlns:{p}=\""))?;
-        out.attr(uri)?;
-        out.push("\"")?;
-    }
-    out.push(">\n")?;
-    for p in &meta.props {
-        match &p.value {
-            Value::Simple { text, uri: false } => {
-                let name = format!("{}:{}", prefix(&p.ns)?, p.name);
-                out.push(&format!("   <{name}>"))?;
-                out.text(text)?;
-                out.push(&format!("</{name}>\n"))?;
-            }
-            Value::Simple { text, uri: true } => {
-                out.push(&format!("   <{}:{} rdf:resource=\"", prefix(&p.ns)?, p.name))?;
-                out.attr(text)?;
-                out.push("\"/>\n")?;
-            }
-            Value::Array { form, items } => {
-                let name = format!("{}:{}", prefix(&p.ns)?, p.name);
-                out.push(&format!("   <{name}>\n    <{}>\n", form.element()))?;
-                for item in items {
-                    out.push("     <rdf:li")?;
-                    if let Some(lang) = &item.lang {
-                        out.push(" xml:lang=\"")?;
-                        out.attr(lang)?;
-                        out.push("\"")?;
-                    }
-                    out.push(">")?;
-                    out.text(&item.text)?;
-                    out.push("</rdf:li>\n")?;
-                }
-                out.push(&format!("    </{}>\n   </{name}>\n", form.element()))?;
-            }
-            Value::Other { xml, .. } => {
-                out.push("   ")?;
-                out.push(xml)?;
-                out.push("\n")?;
-            }
-        }
-    }
-    out.push("  </rdf:Description>\n </rdf:RDF>\n</x:xmpmeta>")?;
-    if wrapper {
-        out.push("\n<?xpacket end=\"w\"?>")?;
-    }
-    Ok(out.0)
+    write::write(meta, registry, &alias::Aliases::default(), &write::Layout { wrapper, ..write::Layout::default() })
 }
 
 /// Where a packet lies in a file's bytes: from the start of its `<?xpacket begin=` to the end of
@@ -1432,5 +1510,77 @@ mod fragment_budget_tests {
         let duplicate = packet.replacen("<p:value rdf:parseType=", "<p:value>first</p:value><p:value rdf:parseType=", 1);
         let meta = parse_within(&duplicate, &mut Registry::default(), 512).unwrap();
         assert_eq!(meta.props[0].value.text(), Some("first"), "a duplicate does not consume retained fragment space");
+    }
+
+    /// Reading a packet stops soon after the namespaces of its names have taken the work allowed.
+    #[test]
+    fn a_packet_is_read_within_its_work() {
+        let declarations: String = (0..100).map(|n| format!(" xmlns:n{n}=\"urn:{n}\"")).collect();
+        let items = "<rdf:li rdf:parseType=\"Resource\"/>".repeat(1000);
+        let packet = format!(
+            "<rdf:RDF xmlns:rdf=\"{RDF}\" xmlns:p=\"urn:p\"{declarations}><rdf:Description><p:v><rdf:Bag>{items}</rdf:Bag></p:v></rdf:Description></rdf:RDF>"
+        );
+        let mut registry = Registry::default();
+        parse_within(&packet, &mut registry, usize::MAX).unwrap();
+        // Each of the 2,000 names of the items is looked up past 100 declarations.
+        let whole = registry.take_work();
+        assert!(whole > 2000 * 100 * BINDING_BYTES, "{whole}");
+        let most = 500 * 100 * BINDING_BYTES;
+        let mut registry = Registry::default();
+        registry.limit_work(most);
+        let _ = parse_within(&packet, &mut registry, usize::MAX);
+        let work = registry.take_work();
+        assert!(work > most && work < whole, "{work} of {whole}, at most {most}");
+    }
+
+    /// The prefixes tried for one namespace stop as soon as they have taken the work allowed, and the
+    /// limit ends when the work is taken.
+    #[test]
+    fn the_prefixes_tried_stop_at_the_work_allowed() {
+        let mut registry = Registry::default();
+        for n in 0..50 {
+            registry.register(&format!("urn:taken:{n}"), "p").unwrap();
+        }
+        registry.take_work();
+        registry.limit_work(10 * TRY_BYTES);
+        assert_eq!(registry.registration("urn:new", "p"), Err(XmpError::Namespaces));
+        assert_eq!(registry.take_work(), 11 * TRY_BYTES);
+        assert_eq!(registry.register("urn:new", "p"), Ok("p_50_".to_string()));
+        assert_eq!(registry.take_work(), 51 * TRY_BYTES);
+    }
+
+    /// A value whose prefixes were not all looked up is refused, not kept without a declaration.
+    #[test]
+    fn a_value_read_past_its_work_is_refused() {
+        let packet = format!(
+            "<rdf:RDF xmlns:rdf=\"{RDF}\" xmlns:dc=\"{DC}\"><rdf:Description><dc:v rdf:parseType=\"Resource\"><dc:a>1</dc:a></dc:v></rdf:Description></rdf:RDF>"
+        );
+        let read = |most: u64| {
+            let mut registry = Registry::default();
+            registry.limit_work(most);
+            let read = parse_within(&packet, &mut registry, usize::MAX);
+            (read, registry.take_work())
+        };
+        let (whole, work) = read(u64::MAX);
+        assert_eq!(whole.map(|meta| meta.props.len()), Ok(1));
+        // The namespaces are registered, so all the work is comparisons.
+        for most in (0..work).step_by(32) {
+            let (read, taken) = read(most);
+            assert!(read.is_err() && taken > most, "{most} of {work}: {read:?}, {taken}");
+        }
+        assert!(read(work).0.is_ok());
+    }
+
+    /// Each lookup compares the prefixes in scope, so a packet may not declare a prefix longer than one
+    /// that is registered, also for a namespace that has a prefix.
+    #[test]
+    fn a_packet_with_a_long_prefix_is_refused() {
+        for (length, read) in [(MAX_PREFIX_BYTES, Ok(1)), (MAX_PREFIX_BYTES + 1, Err(XmpError::TooLarge))] {
+            let prefix = "q".repeat(length);
+            let packet = format!(
+                "<rdf:RDF xmlns:rdf=\"{RDF}\"><rdf:Description><{prefix}:format xmlns:{prefix}=\"{DC}\">v</{prefix}:format></rdf:Description></rdf:RDF>"
+            );
+            assert_eq!(parse(&packet, &mut Registry::default()).map(|meta| meta.props.len()), read, "{length}");
+        }
     }
 }
