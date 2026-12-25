@@ -8084,6 +8084,26 @@ placed in a group that is a member becomes part of that member and is drawn with
 becomes a plain group of that member when the group has an opacity, blending, appearance, opacity mask, lock or hidden
 state of its own. A group left with none is removed. Each of these happens in the move's undo step.
 
+Commands that would put other art in an Intertwine group, or in a group inside it, refuse the same objects with the same
+error, and leave the document and its undo history as they were:
+
+- Pasting (`edit.paste` and the other paste commands), `graph.create`, `graph.design {paste}`, `pattern.placeArt` and
+  `brush.placeArt`.
+- `links.embed`, for the art of a placed document, also in an Intertwine group in the art of a symbol, graph design,
+  pattern, brush or opacity mask; `symbol.breakLink` and `symbol.delete`, for the art of an instance; and
+  `transparency.releaseOpacityMask`, for the mask's art. `object.expand` makes the Repeats and Intertwine groups in the
+  art of a placed document or an instance plain groups, so it refuses only art that holds a graph or a Live Paint
+  group, except one that a raster effect such as a blur makes an image. It refuses the tiles of a pattern fill that hold
+  any of these objects. With the Intertwine group itself selected and Object on, `object.expand` makes that a plain
+  group too and refuses none of them.
+- `object.repeat.grid`, `object.repeat.radial`, `object.repeat.mirror`, `object.repeater.make` and `livePaint.make`, when
+  the topmost object they take is a member.
+- `object.group`, `object.clippingMask.make`, `object.compoundShape.make`, `object.blend.make`,
+  `object.envelope.makeWithWarp`, `object.envelope.makeWithMesh`, `object.envelope.makeWithTopObject`,
+  `transparency.makeOpacityMask`, `object.stepAndRepeat` and a Pathfinder effect applied to several objects, when the
+  group they make goes in an Intertwine group and takes in such an object from outside it. They put it where the
+  topmost of the objects in it was.
+
 ## Global Edit
 
 Select › Start Global Edit is `select.globalEdit {appearance?, size?, artboards?, includeCanvas?}`. With one path,
