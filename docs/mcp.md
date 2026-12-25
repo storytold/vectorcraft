@@ -18872,12 +18872,12 @@ for endnotes (in digits past 3,999, as in numbered lists), whatever number forma
 document sets. A note whose own text is blank or hidden still counts when its reference is placed. Table cells are separated by tabs and each row is
 a paragraph, and a field places as its result. Hidden and deleted text, field instructions, floating pictures and
 shapes, shapes drawn in the text, symbols that name their own font, headers, footers and comments are left out, and so are a text box
-anchored in text that is left out, a note referred to in such text, and text boxes and notes that can't be read (one damaged text box leaves out every text box, and one damaged note every note of its kind). A text box whose anchor can't be read is placed after the text boxes with an anchor, among
+anchored in text that is left out, a note referred to in such text or at the start of a field with no result, and text boxes and notes that can't be read (one damaged text box leaves out every text box, and one damaged note every note of its kind). A text box whose anchor can't be read is placed after the text boxes with an anchor, among
 the ones in a group in the order the document lists them all, even when it is anchored in hidden or deleted text, and a
 warning says that such text boxes were placed. That holds for every text box when the list of anchors has a wrong size,
 or is missing or empty though the main text has anchors, and otherwise for the text boxes whose own entry gives a position
 that holds no anchor; anchors in placed text that no text box takes count as floating pictures. A text box or note with only blank text places
-nothing, and no warning says that it was placed. `warnings` names the kinds of content left out or changed (floating
+nothing, and no warning says that it was placed; an automatic number that shows in a note's own text is not blank. `warnings` names the kinds of content left out or changed (floating
 pictures and drawn shapes, symbols, fields, tracked changes, tables, text boxes, footnotes, endnotes, and the other stories the document has), each
 warning once; when some text boxes, footnotes or endnotes were placed and others were left out, there is a warning for each, and a field with
 no result is left out with its own warning. An inline picture, and the picture
