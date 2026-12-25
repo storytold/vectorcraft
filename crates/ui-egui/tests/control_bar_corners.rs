@@ -287,8 +287,8 @@ fn the_corner_tools_next_click_uses_the_radius_typed_with_the_option_on() {
     }
 }
 
-/// With Use Last Corner Radius on, a radius of 0 and a radius typed with another tool active leave the Corner
-/// Tool's radius alone, and a drag with the tool sets it.
+/// With Use Last Corner Radius on, a radius of 0 and a radius typed with another tool active leave
+/// the Corner Tool's radius alone, and a drag with the tool sets it.
 #[test]
 fn the_corner_tool_keeps_its_radius_after_a_zero_or_another_tools_edit() {
     let _language = Language::english();

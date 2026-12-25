@@ -1836,8 +1836,8 @@ fn the_corner_tool_clicks_drags_and_removes_in_one_step_each() {
 }
 
 /// With the Corner Tool's Use Last Corner Radius on, a kept drag's radius is the tool's and is stored
-/// with its settings, as the option is. With Real-Time Drawing off the edit runs only at the release: one refused then
-/// leaves the radius the tool had.
+/// with its settings, as the option is. With Real-Time Drawing off the edit runs only at the
+/// release: one refused then leaves the radius the tool had.
 #[test]
 fn a_corner_tool_drag_leaves_its_radius_only_when_the_edit_is_kept() {
     let mut s = session();
@@ -1867,6 +1867,23 @@ fn a_corner_tool_drag_leaves_its_radius_only_when_the_edit_is_kept() {
     assert_eq!((steps(&s), drawn(&s, id, 1)), (n, 0.0), "refused");
     assert_eq!(s.tool_options_of("cornerTool")["radius"], json!(30.0));
     assert_eq!(s.prefs.tool_settings["cornerTool"]["radius"], json!(30.0));
+}
+
+/// Use Last Corner Radius is on again at the next launch, with the tool's radius. Saved preferences
+/// that still hold `cornerToolUsesLastRadius`, which is no preference, load as if it were not there.
+#[test]
+fn the_corner_tools_last_radius_option_is_saved_with_its_other_options() {
+    let mut s = session();
+    s.set_tool_option_cmd(&json!({"tool": "cornerTool", "values": {"radius": 24, "useLastRadius": true}})).unwrap();
+    let mut saved = serde_json::to_value(&s.prefs).unwrap();
+    saved["cornerToolUsesLastRadius"] = json!(false);
+    let mut next = session();
+    assert_eq!(next.tool_options_of("cornerTool")["useLastRadius"], json!(false), "off by default");
+    next.apply_prefs(serde_json::from_value(saved).unwrap());
+    next.select_tool("cornerTool", ViewInfo::default()).unwrap();
+    assert!(next.corner_tool_uses_last_radius());
+    assert_eq!(next.tool_options_of("cornerTool")["radius"], json!(24.0));
+    assert!(next.execute("prefs.set", &json!({"key": "cornerToolUsesLastRadius", "value": true})).is_err());
 }
 
 /// With the Corner Tool's Use Last Corner Radius on, a drag whose release was lost leaves its radius

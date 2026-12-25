@@ -285,7 +285,8 @@ fn corner_fields(app: &mut VectorcraftApp, ui: &mut Ui, n: &Node) {
                     Field::new(label).show(ui, |ui, _| {
                         Row::new().wrap(true).show(ui, |ui, _| {
                             let field = NumberField::length(label, Bind::given(Some(corner_length(&lc, k))), lengths).edit_target(target);
-                            radii.push((k, field.show(ui).edit));
+                            let out = field.show(ui);
+                            radii.push((k, out.invalid, out.edit));
                             if let Some(kind) = corner_select(ui, corner, Some(lc.kind(k)), &entries) {
                                 kinds.push((k, kind));
                             }
@@ -295,10 +296,9 @@ fn corner_fields(app: &mut VectorcraftApp, ui: &mut Ui, n: &Node) {
             });
         },
     );
-    for (k, edit) in &radii {
-        for event in &edit.events {
-            apply_corner_radius(app, event, |app, r| set_rectangle_corners(app, json!({"radius": r}), Some(*k)));
-        }
+    for (k, unreadable, edit) in &radii {
+        apply_radius_edits(app, edit, |app, r| set_rectangle_corners(app, json!({"radius": r}), Some(*k)));
+        note_radius_draft(app, edit.response.id, *unreadable);
     }
     for (k, kind) in kinds {
         set_rectangle_kinds(app, kind, Some(k));
@@ -309,9 +309,29 @@ fn corner_fields(app: &mut VectorcraftApp, ui: &mut Ui, n: &Node) {
 pub(crate) fn corner_radius_field(app: &mut VectorcraftApp, ui: &mut Ui, n: &Node) {
     let corners = radius_corners(app);
     let target = corner_target(app, corners);
-    let edit = NumberField::length(tl!("Corner Radius"), Bind::given(corner_radius(app, n)), general_lengths(app)).edit_target(target).show(ui).edit;
+    let out = NumberField::length(tl!("Corner Radius"), Bind::given(corner_radius(app, n)), general_lengths(app)).edit_target(target).show(ui);
+    apply_radius_edits(app, &out.edit, |app, r| app.run("object.setLiveShape", json!({"radius": r})).is_ok());
+    note_radius_draft(app, out.edit.response.id, out.invalid);
+}
+
+/// Applies the events of a corner radius field ([`apply_corner_radius`]) and keeps which field the edit in progress is
+/// typed in, for [`note_radius_draft`].
+fn apply_radius_edits(app: &mut VectorcraftApp, edit: &EditResponse<Option<f64>>, mut set: impl FnMut(&mut VectorcraftApp, f64) -> bool) {
     for event in &edit.events {
-        apply_corner_radius(app, event, |app, r| app.run("object.setLiveShape", json!({"radius": r})).is_ok());
+        apply_corner_radius(app, event, &mut set);
+        if let EditEvent::Update { id, .. } = event
+            && let Some(open) = app.corner_edit.as_mut().filter(|open| open.id == *id)
+        {
+            open.field = Some(edit.response.id);
+        }
+    }
+}
+
+/// Notes whether the text now in the corner radius field `field` is no radius, for the edit in progress in it: the
+/// field refuses such text when it ends and puts back the radii the edit began with.
+pub(crate) fn note_radius_draft(app: &mut VectorcraftApp, field: egui::Id, unreadable: bool) {
+    if let Some(open) = app.corner_edit.as_mut().filter(|open| open.field == Some(field)) {
+        open.unreadable = unreadable;
     }
 }
 
@@ -358,7 +378,7 @@ fn apply_corner_edit<V: Clone>(
         // this one.
         EditEvent::Update { id, .. } => {
             if let (Some(value), Some(st)) = (applied, app.session.active()) {
-                app.corner_edit = Some(CornerEdit { id: *id, key, value, document: restores(st), blank: false });
+                app.corner_edit = Some(CornerEdit { id: *id, key, value, document: restores(st), field: None, blank: false, unreadable: false });
             }
         }
         EditEvent::Set { .. } => {
@@ -387,8 +407,12 @@ pub(crate) struct CornerEdit {
     value: Value,
     /// The document and its restore counts ([`restores`]) when the value was set.
     document: (u64, u64, u64, u64),
+    /// The radius field the edit is typed in.
+    field: Option<egui::Id>,
     /// Whether the field is blank now, so its end puts back what the edit began with.
     blank: bool,
+    /// Whether the text in the field now is no radius ([`note_radius_draft`]), so its end does the same.
+    unreadable: bool,
 }
 
 /// A document's identity and the counts that advance when an older state of it comes back.
@@ -413,15 +437,16 @@ pub(crate) fn keep_settled_corner_edit(app: &mut VectorcraftApp, id: GestureId) 
     }
 }
 
-/// Before a press on the canvas that the Corner Tool takes with Use Last Corner Radius on, settles the corner field's gesture in
-/// progress ([`settle_other_preview`]): a typed field commits only after the press, which already
-/// cuts with the tool's values and can load a cut corner's. A field blank at the press puts its
-/// corners' radii back first, before the press can edit the document, and leaves the tool nothing.
+/// Before a press on the canvas that the Corner Tool takes with Use Last Corner Radius on, settles
+/// the corner field's gesture in progress ([`settle_other_preview`]): a typed field commits only
+/// after the press, which already cuts with the tool's values and can load a cut corner's. A field
+/// that is blank at the press, or holds text that is no radius, puts its corners' radii back first,
+/// before the press can edit the document, and leaves the tool nothing.
 pub(crate) fn settle_corner_edit_before_press(app: &mut VectorcraftApp) {
     if !app.session.corner_tool_uses_last_radius() {
         return;
     }
-    if let Some(edit) = app.corner_edit.take_if(|edit| edit.blank) {
+    if let Some(edit) = app.corner_edit.take_if(|edit| edit.blank || edit.unreadable) {
         let cancel = EditEvent::cancel(edit.id, CancelReason::Dismissed, None);
         apply_event(app, &cancel, &EditPath::Scope, &mut |_, _: &Option<f64>, _| {});
         app.settled_previews.insert(edit.id);
@@ -644,9 +669,7 @@ pub(crate) fn set_picked_kind(app: &mut VectorcraftApp, picked: &PickedCorners, 
 /// scrub, a wheel run or typing sets them, and the gesture is one undo step. A field left blank puts back the radii the
 /// edit began with. The Control bar's field, the Properties panel's and the Corners pop-up's share it.
 pub(crate) fn apply_picked_radius(app: &mut VectorcraftApp, picked: &PickedCorners, edit: &EditResponse<Option<f64>>) {
-    for event in &edit.events {
-        apply_corner_radius(app, event, |app, r| set_picked_corners(app, picked, json!({"radius": r})));
-    }
+    apply_radius_edits(app, edit, |app, r| set_picked_corners(app, picked, json!({"radius": r})));
 }
 
 /// The Corners link of the Control bar and the Properties panel: a click on it opens or closes
@@ -680,7 +703,7 @@ fn corners_popup(app: &mut VectorcraftApp, ui: &mut Ui) {
             }
         });
         Field::new(tl!("Radius")).show(ui, |ui, _| {
-            radius = Some(NumberField::length(tl!("Radius"), Bind::given(picked.radius), lengths).edit_target(target).show(ui).edit);
+            radius = Some(NumberField::length(tl!("Radius"), Bind::given(picked.radius), lengths).edit_target(target).show(ui));
         });
         let rounding = RadioGroup::new(tl!("Rounding"), Bind::given(picked.relative)).show(ui, |ui, _| {
             Row::new().show(ui, |ui, _| {
@@ -694,7 +717,8 @@ fn corners_popup(app: &mut VectorcraftApp, ui: &mut Ui) {
     });
     // Applied after the Stack, whose body runs twice (measure, then real).
     if let Some(radius) = radius {
-        apply_picked_radius(app, &picked, &radius);
+        apply_picked_radius(app, &picked, &radius.edit);
+        note_radius_draft(app, radius.edit.response.id, radius.invalid);
     }
     if let Some(kind) = kind {
         set_picked_kind(app, &picked, kind);

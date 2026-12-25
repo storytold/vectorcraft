@@ -406,6 +406,40 @@ fn a_canvas_press_settles_the_radius_still_being_typed() {
     assert_eq!((radius(&app), corner(&app), steps(&app)), (24.0, 24.0, base + 1), "settled while blank");
 }
 
+/// Text that is no radius at the press is refused before it, as the field refuses it at its end: the
+/// corners go back to their radius and the tool keeps its own. Text corrected by then is taken. A
+/// field cleared at the press is back at the radius it opened on, which the tool takes.
+#[test]
+fn a_canvas_press_refuses_text_that_is_no_radius() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    for (case, unreadable, erased, corner, expected) in
+        [("no radius", "24 zz", 0, 5.0, None), ("corrected", "24 zz", 2, 24.0, Some(24.0)), ("cleared", "24", 2, 5.0, Some(5.0))]
+    {
+        let mut app = new_app();
+        app.run("shape.rectangle", json!({"x": 50, "y": 50, "width": 120, "height": 80, "radius": 5})).unwrap();
+        corner_tool_with_last_radius(&mut app, true);
+        let own = app.session.tool_options_of("cornerTool")["radius"].as_f64().unwrap();
+        assert!(own != 5.0 && own != 24.0);
+        let mut p = panel(app);
+        p.click_role("Corner Radius", Role::SPIN_BUTTON);
+        p.key(Key::A, Modifiers::COMMAND);
+        p.type_text("24");
+        p.type_text(unreadable.strip_prefix("24").unwrap());
+        for _ in 0..erased {
+            p.key(Key::Backspace, Modifiers::NONE);
+        }
+        crate::canvas::dispatch(&mut p.app(), &PointerEvent::new(PointerKind::Down, 400.0, 400.0), Default::default());
+        p.key(Key::Tab, Modifiers::NONE);
+        let app = p.app();
+        let node = first_selected(&app).unwrap();
+        let shown = vectorcraft_doc::LiveCorners::of(&node).unwrap().drawn_radius(0);
+        let radius = app.session.tool_options_of("cornerTool")["radius"].as_f64().unwrap();
+        assert_eq!((shown, radius), (corner, expected.unwrap_or(own)), "{case}");
+    }
+}
+
 /// A run of the wheel over a corner kind select is still open at the press, so the tool already
 /// cuts with the kind it left. With the option off the press leaves the run open.
 #[test]

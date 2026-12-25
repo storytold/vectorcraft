@@ -157,6 +157,17 @@ fn a_drag_asks_for_no_more_than_the_largest_radius_the_command_takes() {
     t.pointer(&cx, &ev(PointerKind::Down, side, 0.0));
     let drag = t.pointer(&cx, &ev(PointerKind::Drag, side - MAX_RADIUS * 1.2, MAX_RADIUS * 1.2));
     assert_eq!(radius_of(drag.get(1)), MAX_RADIUS);
+
+    // A corner cut larger than that does not jump down to it: the command refuses the drag.
+    let large = MAX_RADIUS * 1.5;
+    let Some(NodeKind::Path { path, live, .. }) = d.node_mut(id).map(|n| &mut n.kind) else { panic!() };
+    set_corners(path, live, &[1].into(), Some(large), Some(CornerKind::Round));
+    let cx = crate::testutil::cx(&d, &sel, &p);
+    let mut t = CornerTool::default();
+    let at = t.markers(&cx)[0].at();
+    t.pointer(&cx, &ev(PointerKind::Down, at.x, at.y));
+    let drag = t.pointer(&cx, &ev(PointerKind::Drag, at.x - 10.0, at.y + 10.0));
+    assert_eq!(radius_of(drag.get(1)), large);
 }
 
 /// Only with [`USE_LAST_RADIUS`] on does a finished drag change what the next click cuts with, to the

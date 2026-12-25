@@ -24788,12 +24788,14 @@ Tools:
   `kind`, so its next click on a sharp corner cuts with it, and a drag that sizes a corner leaves its final radius in
   the tool. A press on the canvas commits a value still being typed or picked first, so a click on a sharp corner
   already cuts with it; a press on a cut corner's marker loads that corner's values instead. A radius of 0, a canceled
-  edit, a radius field left blank, which puts its corners back as they were, and an edit the command refuses leave the
-  tool's values alone, and so do the Corners and Set Corners dialogs and `object.setLiveShape` run as a command. When
-  an edit in another field, or the field's own removal, ends a radius field that was cleared but not yet entered, its
-  corners keep the last radius typed, and so does the tool unless that radius is 0. Setting the tool's values adds no
-  undo step. Off, the tool's values change only through `tool.setOption`, the panel section, or a press on a cut
-  corner's marker.
+  edit, a radius field entered blank or with text that is no radius, which puts its corners back as they were, and an
+  edit the command refuses leave the tool's values alone, and so do the Corners and Set Corners dialogs and
+  `object.setLiveShape` run as a command. A radius field that is cleared but not yet entered goes back to the radius it
+  opened on, and when a press on the canvas or an edit in another field ends it then, the tool takes that radius. A
+  field that opened blank, because its corners differ, has no radius to go back to: a press puts its corners back and
+  leaves the tool's radius alone, and an edit in another field, or the field's own removal, keeps the last radius typed
+  on the corners and, unless it is 0, in the tool. Setting the tool's values adds no undo step. Off, the tool's values
+  change only through `tool.setOption`, the panel section, or a press on a cut corner's marker.
 - **Slide Anchor Along Path** (`slideAnchor`): a drag on an anchor runs `addon.pathtools.slideAnchor`, previewed while
   dragging: the anchor runs along the curve it sits on, as far as just short of its neighbours, and the two segments
   beside it are refitted. Shift snaps to where the path's tangent is at a multiple of 45° from the Constrain Angle. Ends
