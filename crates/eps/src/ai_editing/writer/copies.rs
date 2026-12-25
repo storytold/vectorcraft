@@ -811,8 +811,10 @@ impl Writer<'_> {
 
     /// Take out the stories of type written since `texts` with the art that named them, unless a
     /// definition written since, when [`Writer::typed_definitions`] was `typed`, holds type: it stays,
-    /// and may name some of them.
+    /// and may name some of them. The patterns of its threads are looked at again either way
+    /// ([`super::texts::TextDoc::look_again`]).
     pub(super) fn texts_back(&mut self, texts: TextMark, typed: usize) {
+        self.texts.look_again(texts);
         if self.typed_definitions == typed {
             self.texts.take_back(texts);
         }

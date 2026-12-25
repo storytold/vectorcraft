@@ -1431,6 +1431,8 @@ pub(in crate::ai_editing) struct TextMark {
     lost: bool,
     /// How many threads were planned ([`TextDoc::plans`]).
     planned: usize,
+    /// How many threads had their patterns looked at ([`TextDoc::looked`]).
+    looked: usize,
     options: (usize, usize),
     options_dropped: bool,
     kept_tabs: usize,
@@ -1453,6 +1455,8 @@ pub(in crate::ai_editing) struct TextDoc {
     /// Whether the patterns of each thread looked at (by its first frame) are held
     /// ([`Self::patterns_held`]), one answer for all its frames.
     threads_held: HashMap<NodeId, bool>,
+    /// The first frames of those threads, in the order looked at.
+    looked: Vec<NodeId>,
     /// A thread written since the last [`Self::take_lost`] has attributes the text document leaves
     /// out ([`loses`], in any of its frames), or a story its tab stops ([`MAX_DOC_TABS`]) or its
     /// options ([`without_options`]).
@@ -1603,8 +1607,19 @@ impl TextDoc {
     /// Record whether the patterns of `thread` are held: all its frames are written as type or all
     /// as outlines.
     pub(in crate::ai_editing) fn set_thread_held(&mut self, thread: &[NodeId], held: bool) {
-        if let Some(first) = thread.first() {
-            self.threads_held.insert(*first, held);
+        if let Some(first) = thread.first()
+            && self.threads_held.insert(*first, held).is_none()
+        {
+            self.looked.push(*first);
+        }
+    }
+
+    /// The art written since `m` is taken out again: the patterns of the threads in it are looked at
+    /// again when one of their frames is next written, as there may be room for them then
+    /// ([`Self::set_link`]).
+    pub(in crate::ai_editing) fn look_again(&mut self, m: TextMark) {
+        for first in self.looked.drain(m.looked.min(self.looked.len())..) {
+            self.threads_held.remove(&first);
         }
     }
 
@@ -2240,6 +2255,7 @@ impl TextDoc {
             values: self.doc_values,
             lost: self.lost,
             planned: self.plans.len(),
+            looked: self.looked.len(),
             options: self.options,
             options_dropped: self.options_dropped,
             kept_tabs: self.kept_tabs,
@@ -2916,6 +2932,26 @@ mod tests {
         assert_eq!((w.stories.len(), w.frames.len()), (0, 0));
         write_thread(&mut w, &doc, &ids);
         assert_eq!((w.stories.len(), w.frames.len()), (1, 2));
+    }
+
+    /// Whether a thread's patterns are held is forgotten with the art it was found for, so they are
+    /// looked at again when the thread is next written; that of a thread looked at before stays.
+    #[test]
+    fn a_threads_patterns_are_looked_at_again_once_its_art_is_taken_out() {
+        // GUARDS: a thread whose patterns had no room beside its drawn look stayed outlines without it.
+        let mut w = TextDoc::default();
+        let [before, since] = [[NodeId(1), NodeId(2)], [NodeId(3), NodeId(4)]];
+        w.set_thread_held(&before, false);
+        let mark = w.written();
+        w.set_thread_held(&since, false);
+        w.set_thread_held(&before, false);
+        assert_eq!((w.thread_held(&before), w.thread_held(&since)), (Some(false), Some(false)));
+        w.look_again(mark);
+        assert_eq!((w.thread_held(&before), w.thread_held(&since)), (Some(false), None));
+        w.set_thread_held(&since, true);
+        assert_eq!(w.thread_held(&since), Some(true));
+        w.look_again(mark);
+        assert_eq!(w.thread_held(&since), None);
     }
 
     /// Area type with Dynamic Text (Block) on that the text document has no room for with its
