@@ -24,13 +24,14 @@
 //!   document instead, as a VectorCraft document does (below).
 //! - A text file becomes area type, decoded and cleaned up with the Text Import Options (`text`,
 //!   [`text`]).
-//! - An RTF file becomes area type with its character and paragraph formatting ([`rtf`]).
+//! - An RTF file becomes area type with its character and paragraph formatting, its footnotes,
+//!   endnotes, headers and footers after its text ([`rtf`]).
 //! - A Word document (`.docx`) becomes area type with the character and paragraph formatting its
 //!   styles and direct formatting give ([`docx`]), its pictures as inline graphics in the text
 //!   ([`pictures`]).
 //! - A Word 97-2003 document (`.doc`) becomes area type the same way, its main text and then its
-//!   text boxes' text read from its compound file, with its inline pictures and a warning for each
-//!   kind of content left out ([`doc`]).
+//!   text boxes', footnotes', endnotes', headers' and footers' text read from its compound file, with
+//!   its inline pictures and a warning for each kind of content left out ([`doc`]).
 //! - A VectorCraft document placed from a file with Link (the default) becomes a placed document:
 //!   one locked object showing the artboard `page`, linked to the file and read again when it
 //!   changes ([`document`]); without Link, an editable copy of its art.
@@ -50,6 +51,7 @@ pub(crate) mod document;
 pub(crate) mod docx;
 mod pictures;
 mod rtf;
+mod stories;
 mod symbols;
 pub(super) mod text;
 
@@ -255,7 +257,8 @@ fn text_story(name: &str, bytes: &[u8], p: &Value, cmd: &str) -> Result<Option<(
     }
     // An RTF file is recognized by its content, whatever its name says (a .txt file is plain text).
     if rtf::is_rtf(bytes) {
-        return Ok(Some((rtf::import(bytes, cmd)?, &rtf::FORMAT, vec![])));
+        let (story, warnings) = rtf::import(bytes, cmd)?;
+        return Ok(Some((story, &rtf::FORMAT, warnings)));
     }
     // A Word document is recognized by its name or by its package's `word/document.xml`.
     if docx::is_docx(name, bytes) {
