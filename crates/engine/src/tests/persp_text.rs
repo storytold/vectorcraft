@@ -1598,6 +1598,206 @@ fn symbols_in_perspective_stay_instances() {
     assert!(!matches!(baked.node(id).unwrap().kind, NodeKind::SymbolInstance { .. }), "exports draw the projected art");
 }
 
+/// The art of symbol "Art" in [`art_session`]: 100 × 40 pt, away from the origin.
+const ART: Rect = Rect::new(200.0, 300.0, 300.0, 340.0);
+
+/// Where [`placed_art`] and the plain path beside it lie on the page.
+const PLACED: Rect = Rect::new(450.0, 360.0, 550.0, 400.0);
+
+fn box_path(d: &mut vectorcraft_doc::Document, r: Rect) -> vectorcraft_doc::Node {
+    vectorcraft_doc::Node::path(d.alloc_id(), craft_geom::shapes::rectangle(r), vectorcraft_doc::Appearance::default_art())
+}
+
+fn instance(d: &mut vectorcraft_doc::Document, symbol: &str, xf: craft_geom::Affine) -> vectorcraft_doc::Node {
+    vectorcraft_doc::Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf })
+}
+
+/// An instance of "Art" whose art lies at [`PLACED`].
+fn placed_art(d: &mut vectorcraft_doc::Document) -> vectorcraft_doc::Node {
+    instance(d, "Art", craft_geom::Affine::translate((250.0, 60.0)))
+}
+
+/// [`persp_session`] with the symbols "Art" (a rectangle at [`ART`]), "Nested" (an instance of "Art",
+/// whose art lies at (50, 20)–(150, 60)), "Long" (6000 × 40 pt, 3000 pt to each side of the origin),
+/// "Dot" (a path with no size) and "Empty" (a group without objects).
+fn art_session() -> Session {
+    let mut s = persp_session().0;
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let symbols = [
+        ("Art", box_path(d, ART)),
+        ("Nested", instance(d, "Art", craft_geom::Affine::translate((-150.0, -280.0)))),
+        ("Long", box_path(d, Rect::new(-3000.0, 0.0, 3000.0, 40.0))),
+        ("Dot", box_path(d, Rect::new(5.0, 5.0, 5.0, 5.0))),
+        ("Empty", vectorcraft_doc::Node::group(d.alloc_id(), vec![])),
+    ];
+    for (name, art) in symbols {
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: name.into(), art: std::sync::Arc::new(art) });
+    }
+    s
+}
+
+/// Puts the object `make` builds on top of the first layer.
+fn insert(s: &mut Session, make: impl FnOnce(&mut vectorcraft_doc::Document) -> vectorcraft_doc::Node) -> NodeId {
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let layer = d.layers[0].id;
+    let n = make(d);
+    let id = n.id;
+    d.insert(Some(layer), usize::MAX, n).unwrap();
+    id
+}
+
+/// The box of what `id` draws, in the coordinates of the right plane: its paths' anchors and the
+/// corners of its instances' art.
+fn box_on_plane(s: &Session, id: NodeId) -> Rect {
+    let doc = s.doc().unwrap().doc.clone();
+    let symbols = doc.symbol_boxes();
+    let hi = grid(s).homography(Plane::Right).unwrap().inverse().unwrap();
+    let mut drawn = vec![];
+    doc.node(id).unwrap().walk(&mut |n| match &n.kind {
+        NodeKind::Path { path, .. } => drawn.extend(path.anchors().map(|(_, _, a)| a.p)),
+        _ => drawn.extend(n.drawn_corners(&symbols).into_iter().flatten()),
+    });
+    let drawn: Vec<Point> = drawn.into_iter().map(|p| hi.apply(p).unwrap()).collect();
+    crate::tests_persp_select::bounds_of(&drawn)
+}
+
+#[track_caller]
+fn assert_same_box(got: Rect, want: Rect, what: &str) {
+    for (a, b) in [(got.x0, want.x0), (got.y0, want.y0), (got.x1, want.x1), (got.y1, want.y1)] {
+        assert!((a - b).abs() < 1e-6, "{what}: {got:?}, not {want:?}");
+    }
+}
+
+/// Attaching a symbol instance keeps the top-left corner and the proportions of its art, as it does
+/// for a path that lies where the art does. It is one undo step.
+#[test]
+fn attaching_an_instance_keeps_the_corner_and_proportions_of_its_art() {
+    use craft_geom::Affine;
+    type Make = fn(&mut vectorcraft_doc::Document) -> vectorcraft_doc::Node;
+    let cases: [(&str, Make, Rect); 5] = [
+        ("an instance", placed_art, PLACED),
+        ("nested symbols", |d| instance(d, "Nested", Affine::translate((400.0, 340.0))), PLACED),
+        ("a mirrored instance", |d| instance(d, "Art", Affine::new([-1.0, 0.0, 0.0, 1.0, 750.0, 60.0])), PLACED),
+        ("a turned instance", |d| instance(d, "Art", Affine::new([0.0, 1.0, -1.0, 0.0, 790.0, 140.0])), Rect::new(450.0, 340.0, 490.0, 440.0)),
+        (
+            "an instance in a group",
+            |d| {
+                let art = placed_art(d);
+                vectorcraft_doc::Node::group(d.alloc_id(), vec![std::sync::Arc::new(art)])
+            },
+            PLACED,
+        ),
+    ];
+    for (what, make, at) in cases {
+        let mut s = art_session();
+        let id = insert(&mut s, make);
+        let plain = insert(&mut s, |d| box_path(d, at));
+        let flat = node(&s, id);
+        let steps = undo_len(&s);
+        s.execute("perspective.attach", &json!({"ids": [id.0], "plane": "right"})).unwrap();
+        assert_eq!(undo_len(&s), steps + 1, "{what}: one undo step");
+        s.execute("perspective.attach", &json!({"ids": [plain.0], "plane": "right"})).unwrap();
+        let got = box_on_plane(&s, id);
+        assert_same_box(got, box_on_plane(&s, plain), what);
+        assert!((got.width() / got.height() - at.width() / at.height()).abs() < 1e-6, "{what}: {got:?} keeps the proportions of {at:?}");
+        let corner = grid(&s).to_plane(Plane::Right, Point::new(at.x0, at.y0)).unwrap();
+        let corners = [(got.x0, got.y0), (got.x1, got.y0), (got.x1, got.y1), (got.x0, got.y1)];
+        assert!(corners.iter().any(|(x, y)| corner.distance(Point::new(*x, *y)) < 1e-6), "{what}: {corner:?} is not a corner of {got:?}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(node(&s, id), flat, "{what}: undone");
+    }
+}
+
+/// An instance that is not in perspective attaches by its art before a perspective move, and Snap to
+/// Grid pulls the edges of its art.
+#[test]
+fn moving_an_instance_in_perspective_places_and_snaps_its_art() {
+    let mut s = art_session();
+    let id = insert(&mut s, placed_art);
+    let plain = insert(&mut s, |d| box_path(d, PLACED));
+    for (snap, to) in [(false, 520.0), (true, 507.0)] {
+        for id in [id, plain] {
+            let p = json!({"ids": [id.0], "plane": "right", "from": [500, 380], "to": [to, 380], "snap": snap});
+            s.execute("perspective.move", &p).unwrap();
+        }
+        assert_same_box(box_on_plane(&s, id), box_on_plane(&s, plain), if snap { "snapped" } else { "moved" });
+    }
+}
+
+/// A repeat of an instance is projected about the center of the instance's art.
+#[test]
+fn attaching_a_repeat_of_an_instance_measures_its_art() {
+    let mut s = art_session();
+    let repeats = [insert(&mut s, placed_art), insert(&mut s, |d| box_path(d, PLACED))].map(|id| {
+        let p = json!({"ids": [id.0], "rows": 1, "cols": 1, "hSpacing": 10, "vSpacing": 10});
+        NodeId(s.execute("object.repeat.grid", &p).unwrap()["id"].as_u64().unwrap())
+    });
+    s.execute("perspective.attach", &json!({"ids": repeats.map(|id| id.0), "plane": "right"})).unwrap();
+    let doc = s.doc().unwrap().doc.clone();
+    let symbols = doc.symbol_boxes();
+    let [got, want] = repeats.map(|id| doc.node(id).unwrap().geometric_bounds_with(&symbols).unwrap());
+    assert_same_box(got, want, "a repeat");
+}
+
+/// The art of an instance that reaches past the plane's horizon is refused, and the instance and the
+/// undo history stay as they are.
+#[test]
+fn an_instance_whose_art_reaches_past_the_horizon_is_not_attached() {
+    let mut s = art_session();
+    let id = insert(&mut s, |d| instance(d, "Long", craft_geom::Affine::translate((460.0, 390.0))));
+    let (flat, steps) = (node(&s, id), undo_len(&s));
+    let e = s.execute("perspective.attach", &json!({"ids": [id.0], "plane": "right"})).unwrap_err();
+    assert!(e.to_string().contains("horizon"), "{e}");
+    assert_eq!((node(&s, id), undo_len(&s)), (flat, steps));
+}
+
+/// An instance on a plane whose projection puts part of its art behind the viewer can still be moved
+/// there, released and attached again.
+#[test]
+fn an_instance_with_art_behind_the_viewer_still_moves_in_perspective() {
+    let mut s = art_session();
+    let id = insert(&mut s, |d| instance(d, "Long", craft_geom::Affine::translate((460.0, 390.0))));
+    let g = grid(&s);
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let n = d.node_mut(id).unwrap();
+    // The 20 pt square about the instance's origin lies on the plane in front of the viewer.
+    let h = g.keep_shape_homography(Plane::Right, n.geometric_bounds().unwrap()).unwrap();
+    assert!(vectorcraft_tools::distort::project_node(n, &h));
+    persp::set_attachment(n, Plane::Right, 0.0);
+    let symbols = s.doc().unwrap().doc.symbol_boxes();
+    assert!(node(&s, id).projected_corners(&symbols).is_none(), "part of the art is behind the viewer");
+    drop(symbols);
+    let before = node(&s, id).projection();
+    s.execute("perspective.move", &json!({"ids": [id.0], "from": [500, 380], "to": [510, 380], "snap": true})).unwrap();
+    assert_ne!(node(&s, id).projection(), before);
+    s.execute("perspective.release", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(attached(&s, id), None);
+    s.execute("perspective.attach", &json!({"ids": [id.0], "plane": "right"})).unwrap();
+    assert_eq!(attached(&s, id), Some((Plane::Right, 0.0)));
+    // A repeat of the instance goes onto the plane and moves there as well.
+    let p = json!({"ids": [id.0], "rows": 1, "cols": 1, "hSpacing": 10, "vSpacing": 10});
+    let repeat = NodeId(s.execute("object.repeat.grid", &p).unwrap()["id"].as_u64().unwrap());
+    s.execute("perspective.attach", &json!({"ids": [repeat.0], "plane": "right"})).unwrap();
+    assert!(grid(&s).plane_bounds(&s.doc().unwrap().doc, &[repeat]).is_some(), "the repeat has a perspective box");
+    s.execute("perspective.move", &json!({"ids": [repeat.0], "from": [500, 380], "to": [505, 380]})).unwrap();
+}
+
+/// An instance of a missing symbol, or of one whose art has no box, attaches as the 20 pt square it
+/// is measured by elsewhere, and art without a size attaches at the scale of the plane.
+#[test]
+fn instances_without_measurable_art_attach() {
+    for symbol in ["Missing", "Empty", "Dot"] {
+        let mut s = art_session();
+        let id = insert(&mut s, |d| instance(d, symbol, craft_geom::Affine::translate((470.0, 380.0))));
+        s.execute("perspective.attach", &json!({"ids": [id.0], "plane": "right"})).unwrap();
+        assert!(node(&s, id).projection().is_some(), "{symbol}");
+        let b = box_on_plane(&s, id);
+        assert!((b.width() - b.height()).abs() < 1e-6, "{symbol}: {b:?}");
+        assert_eq!(b.width() > 1.0, symbol != "Dot", "{symbol}: {b:?}");
+    }
+}
+
 #[test]
 fn copies_pastes_and_duplicates_stay_attached() {
     let (mut s, id) = persp_session();
