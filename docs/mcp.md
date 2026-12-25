@@ -4764,6 +4764,7 @@ refuse a negative or fractional number with
 `` `at` must be a whole number ``, naming the key, and change nothing. `2.0` is read as `2`, and a null as the key left out.
 `start` and `end` in `type.changeCase` must fall between characters: an offset inside a character is refused with
 `` `start` and `end` must not fall inside a character ``, and the text and the undo history stay as they were.
+Ruby stays over the same characters when the new case takes more or fewer bytes.
 
 Without `ids`, `id`, `start` and `end`, `type.changeCase` changes the characters the Type tool has selected and keeps
 them selected, or every frame of the story after Select All in threaded text. When the changed characters flow into a
@@ -6396,8 +6397,9 @@ through `$`:
   outline and the command removes it), `convertPointObjectToAreaObject()` and
   `convertAreaObjectToPointObject()`. A `TextRange` (https://ai-scripting.docsforadobe.dev/jsobjref/TextRange/) has
   `contents`, `start`, `end`, `characterOffset` (the same as `start`), `length`, `parent` (its frame), `characters`,
-  `words`, `paragraphs`, `characterAttributes`, `paragraphAttributes`, `getParagraphLength()`, `getTextRunLength()` and
-  `remove()`, and the character and paragraph attributes themselves. `contents` takes a string, or a number as
+  `words`, `paragraphs`, `characterAttributes`, `paragraphAttributes`, `getParagraphLength()`, `getTextRunLength()`,
+  `remove()`, `changeCaseTo(type)`, `duplicate(relativeObject?, insertionLocation?)` and
+  `move(relativeObject, insertionLocation?)`, and the character and paragraph attributes themselves. `contents` takes a string, or a number as
   `String(number)` writes it. Setting `length` to a whole number from 0 to the units left in the frame moves the range's
   end and leaves the text as it is. The `characters`, `words` and `paragraphs` collections
   (https://ai-scripting.docsforadobe.dev/jsobjref/Words/) have `length`, `parent`, `[i]`, `index(key)`,
@@ -6417,7 +6419,8 @@ through `$`:
   (https://ai-scripting.docsforadobe.dev/jsobjref/TextFonts/) lists every style of every family in the font menu, with
   `length`, `[i]`, `index(key)` and `getByName(name)`, which takes the PostScript name of a bundled or installed font, or
   the family and style joined by a space; a `TextFont` has `name` (its PostScript name), `family` and `style`. The enumerations `TextType`,
-  `TextOrientation` and `Justification` hold strings such as `"Justification.CENTER"`.
+  `TextOrientation`, `Justification` and `CaseChangeType` (`LOWERCASE`, `SENTENCECASE`, `TITLECASE`, `UPPERCASE`) hold
+  strings such as `"Justification.CENTER"`.
   VectorCraft's own rules: offsets and lengths count UTF-16 code units, as a JavaScript string does, and an offset
   inside a surrogate pair takes in its whole character; one item of `characters` is one code point. `contents` gives a
   paragraph break as `\r` and a forced line break as `\u0003`, and takes `\r`, `\n` or `\r\n` for a paragraph break. A
@@ -6425,7 +6428,8 @@ through `$`:
   paragraphs it touches, a paragraph's break belonging to it; the empty paragraph after a break at the end of the text
   belongs only to an empty range there. A range keeps its place while the script edits the frame
   through these objects: an edit before it moves it, an edit over one of its ends takes that end to the edge of the
-  edit's new text, so a range the edit covers holds the new text, and an insertion at one of its ends joins it. When a
+  edit's new text, so a range the edit covers holds the new text, and an insertion at one of its ends joins it, except text
+  that `duplicate` or `move` puts there. When a
   member finds the frame's text different from the text these objects last saw, because `vc.run` or an undo changed
   it, a range made before throws `Stale text range`, and so does its `typename`; a change that was reversed before
   that read leaves the text as the range knew it, and the range keeps working. After `file.revert`, a range made
@@ -6447,8 +6451,24 @@ through `$`:
   `addBefore` before its first; with one, a text range or the text frame of the same frame, `PLACEBEFORE` and
   `PLACEATBEGINNING` insert at its start and `PLACEAFTER`, `PLACEATEND` or no location at its end. An added word is
   kept apart from the characters next to it by a space, and an added paragraph by a paragraph break; adding an empty
-  string runs no command. Members the help pages list that are not here, such as
-  `TextFrame.textPath` and `TextRange.changeCaseTo`, throw an error that says they are not available yet, and `start`,
+  string runs no command. `changeCaseTo` runs `type.changeCase` on the range's characters; the words and sentences
+  around them decide the capitals of title and sentence case, and a range it leaves as it is makes no undo step.
+  `duplicate` and `move` put the range's text, with its character and paragraph attributes and its ruby, before or after
+  a text range or a text frame of the same document, the locations meaning what they mean for `add`, with no space or
+  paragraph break added. `duplicate` without a relative object puts the copy directly after the range. Both return the
+  range of the text in its new place, which is a range of the frame's story when the text flows out of the frame it was
+  put into. The range that is duplicated keeps its text, and the range that is moved is empty afterward, where its text
+  was, unless it is moved to its own start or end; a range that starts or ends at the place, such as the relative object, does not take in the text put there. The
+  paragraph after the place, and the one after the text a move takes away, keep their own attributes. Text put into a
+  paragraph that has text takes that paragraph's attributes: a centered word put before a left-aligned paragraph becomes
+  left-aligned text of it. Text put into an empty paragraph, such as an empty text frame, keeps its own. Of text with paragraph breaks, only the first and last paragraphs join the text around the place in this
+  way. When an edit
+  makes text flow into or out of a threaded frame, the ranges made of that frame before throw `Stale text range`.
+  Moving a range to its own start or end leaves the range and its text as they are, and moving it to a place inside
+  itself throws. Such a move, a copy or move of an empty range and a case change that changes no character add no step
+  for `app.undo()`, which then takes back the edit before them. Every other call is one step, and one that throws
+  changes nothing. Members the help pages list that are not here, such as
+  `TextFrame.textPath` and `TextRange.select`, throw an error that says they are not available yet, and `start`,
   `end`, `characterOffset` and `orientation` cannot be set yet.
 - `Document.characterStyles` and `Document.paragraphStyles`
   (https://ai-scripting.docsforadobe.dev/jsobjref/CharacterStyles/,
@@ -6515,14 +6535,20 @@ through `$`:
   the story of the frame it was read from, as that frame is threaded now, and throws `Stale story` once that frame is
   deleted. The text of a story of one frame is that frame's text, with its ranges. The text of a longer story is its
   frames' text in thread order, counted in UTF-16 units: its `textRange` reads and writes across the frames, and
-  writing it edits the frames from the last one it reaches back to the first, inside the run's one undo step, and the
+  writing it edits the frames from the last one it reaches back to the first, as one step for `app.undo()` inside the
+  run's one undo step (writing the text it already holds edits nothing and adds no step), and the
   story then flows through its frames again; when one of the frames whose text the edit replaces is hidden or locked,
   in a hidden or locked layer or group, or on a locked artboard, it throws `Cannot edit` with nothing changed. The
   story flows through its other frames even when they are hidden or locked, as after typing. Such a range has `contents`,
   `start`, `end`, `characterOffset`, `length`, `parent` and `story` (its story), `characters`, `words`, `paragraphs`,
-  `lines`, `insertionPoints`, `textRanges`, `getParagraphLength()` and `remove()`; its character and paragraph
-  attributes and the other members are not available yet. `add` and `addBefore` on its `characters`, `words` and
-  `paragraphs` insert text as on a frame's; `relativeObject` is then a text range of the story, or a frame of it or
+  `lines`, `insertionPoints`, `textRanges`, `getParagraphLength()`, `remove()`, `changeCaseTo`, `duplicate` and `move`;
+  its character and paragraph attributes and the other members are not available yet. `changeCaseTo` and `move` throw
+  `Cannot edit` in the same way when a frame that holds some of the range's text is hidden or locked, and `duplicate`
+  and `move` when the frame that takes the text is: the one with the character before the place, the next one with text
+  when a paragraph break ends that frame there, or the first frame at the start of the story. When the break ends the
+  story's text, the text goes past a hidden or locked frame into the empty one after it as text added there does
+  (below). `add` and `addBefore` on
+  its `characters`, `words` and `paragraphs` insert text as on a frame's; `relativeObject` is then a text range of the story, or a frame of it or
   text of that frame. Text added where one frame's text ends and the next one's starts goes into the first of the two,
   or into the second after a paragraph break, and takes the character attributes of the character before it. When
   the break ends the story's text and its frame is hidden or locked, text goes into the empty frame that follows if
@@ -6544,7 +6570,8 @@ through `$`:
   its end and leaves out the paragraph break or forced line break that ends it; the parts of a line on two sides of an
   object the text wraps around are two lines, and type on a path is one line. The empty line after a break at the end
   of the text belongs only to an empty range there. `insertionPoints` has one point before each character of the range
-  and one after the last. An insertion point stays after text inserted at it; its lists are those of an empty range
+  and one after the last. An insertion point stays after text inserted at it, except text that
+  `duplicate` or `move` puts there, which goes after it; its lists are those of an empty range
   there, and its `parent` is the text range of its whole frame or story. `textRanges` has one range for each
   character. The items of these lists have no names: `index` with a number gives that item, and with a number past the
   end or a string it throws `Not found`. `removeAll()` on `characters`, `paragraphs`, `lines` or `textRanges` deletes
@@ -7969,6 +7996,15 @@ empty mask and enters mask editing: art drawn then becomes the mask, and the mas
 until `transparency.stopEditingOpacityMask`. While a mask is edited, `object.exitIsolation` (Esc, the isolation bar's
 back arrow, Exit Isolation Mode) leaves mask editing the same way, in one undo step. Saves and exports never include
 the editing layer. With gradient mesh points picked, `opacity` goes to those points (see Picking several mesh points).
+`transparency.set` with `target: "contents"` changes the objects inside the given or selected groups, layers and blends,
+`isolate`, `knockout` and `knockoutShape` included, and the groups, layers and blends keep their own values. While a mask
+is edited, a call without `ids` or `id` changes the masked object itself, or the objects inside it with
+`target: "contents"`. An object that holds no others, such as a path, is changed itself either way. The contents of a layer that `layer.target` targets, or whose mask is edited, are its visible,
+unlocked art that is not on a locked artboard: its other objects keep their values. After `layer.target` with
+`preserveSelection: true`, the contents are the objects that stayed selected. With `ids` or `id`, the hidden and locked
+objects inside change too. A member of a compound path or compound shape, given or selected, takes the values itself,
+as in the `appearance.*` commands, and the compound keeps its own. A graph does not store `isolate`, `knockout` and
+`knockoutShape` for the paths of a series.
 
 ```json
 {"name":"run_command","arguments":{"command":"transparency.set","params":{"ids":[12],"opacity":40,"blend":"Multiply"}}}
@@ -8397,9 +8433,13 @@ the shape of an earlier merge, also after an original shape has moved.
 When a Shaper Group's own Transform effect makes copies, each copy holds the faces and strokes the group draws and
 carries the raster effects listed before that effect, such as Drop Shadow. A group with a fill or stroke of its own and a
 geometry effect listed after the copies keeps one set of raster effects around all of them instead. So does a group with
-a visible Rasterize or SVG filter also listed before that Transform effect, and one with a linked opacity mask, a 3D
-effect, Crop Marks, Vector Halftone, a live-effect plug-in that paints, a perspective, or a painted fill or stroke with
-geometry effects of its own. The group's
+a visible Rasterize or SVG filter also listed before that Transform effect, and one with a linked opacity mask,
+Crop Marks, Vector Halftone, a live-effect plug-in that paints, a perspective, or a painted fill or stroke with
+geometry effects of its own. The copies of the solids that a 3D effect of the group or of any other object draws carry
+those raster effects too, and each shadow is drawn once. On any object with a 3D effect, a visible Rasterize, SVG
+filter or color adjustment also listed before that Transform effect, a linked opacity mask, or a live-effect plug-in
+that paints listed after the 3D effect keeps one set of raster effects around all the copies of the solids instead. The
+group's
 Pathfinder effects combine those faces and strokes and leave the original shapes out. `effect.expandAppearance` on a
 group with a geometry or Pathfinder effect, or with a painted fill or stroke of its own, turns it into an ordinary group
 without its original shapes.
@@ -8425,7 +8465,11 @@ opacity masks and inline graphics in type do not change the areas.
 A geometry effect on an Intertwine group itself reshapes the objects and the parts drawn over others together, as it does
 in the plain group Object › Expand makes. The group's raster effects draw around all of that art, the copies of a
 Transform effect included. The overlap areas are found before the group's own effects, so `at` and `area`, and the
-Intertwine tool, take places on the objects as they are without them.
+Intertwine tool, take places on the objects as they are without them. A Transform effect with `random` on moves, scales
+and turns the parts of an object drawn over others by the same values as the object, and `object.expand` keeps the
+values that are drawn. The exception is a blend whose keys have such an effect and whose keys and steps do not fit the
+limit on generated objects: the part of it drawn over others can then take other values than the blend, and
+`object.expand` fails with "Expand: the blends would make too many objects" and changes nothing.
 
 `layer.move` and `node.move` add objects to an Intertwine group: an object placed inside the group or beside one of its
 members becomes a member, drawn in its row's order, with no arranged areas; the other members keep theirs. An object
@@ -11410,6 +11454,17 @@ hides pixels, because a CMYK image can't be masked. `edit.colors.toCMYK`, and `e
 `changed`. `warning`, which the app shows in the status bar, then gives the number of images left as they are, and
 `warningDetails` lists each warning on its own. A pass that also changes the colors, such as `recolor.apply`, shows the new inks in the image's RGB pixels.
 `edit.colors.toRGB`, and any other pass that gives RGB colors, stores a CMYK image as an RGB image.
+`edit.colors.toCMYK` gives an RGB color the inks `file.documentColorMode` gives it, through the document's CMYK profile (the
+working CMYK space where none is assigned) and the rendering intent of the color settings: an RGB black takes the inks of
+that space. A CMYK color keeps its inks. A Lab color is separated the same way and a gray becomes black ink alone, while
+`file.documentColorMode` leaves Lab and gray colors as they are. The inks `edit.colors.adjustBalance` moves with
+`mode: "cmyk"` are the same ones; without `convert`, a color of another model goes the same share of the way to black or
+white in each of red, green and blue as the look of those inks, and stays as it is when none of them move. Both read an
+image's pixels from a table of these separations, so a pixel's inks can differ slightly from a fill's.
+`recolor.apply` separates a new color the same way for CMYK art, and for `model: "document"` in a CMYK document. The other
+CMYK colors it works out (Hue Shift and `globalAdjust`), and those of `color.harmony` with a CMYK base, are separated
+through the same profile with the relative colorimetric intent. A color of black ink alone that stays neutral there stays
+black ink alone, and `preserve` recognizes the CMYK colors that RGB black and grays separate to.
 A recolored image, and one `edit.colors.toIndexed` converts, declares the resolution its original declares (a
 PNG rounds it to whole pixels per meter), so `file.place` with `replace: true` sizes the new art by that resolution, as
 it does in place of the original.
@@ -12060,6 +12115,14 @@ supplied geometry, and the shared window keeps the other panels, its place and i
 `window.panel.close {panel}` closes it. `window.swatchLibrary.other {path}`, `window.graphicStyleLibrary.other
 {path}`, `window.symbolLibrary.other {path}` and `window.brushLibrary.other {path}` load a file and open it the same
 way.
+
+`swatch.library.load`, `graphicStyle.loadLibrary`, `symbol.loadLibrary` and `brush.loadLibrary` list in `warnings` the
+import notes of the document they read as a library, those of what the import left out first. The list is empty when
+there are none, and for a swatch library or `.vcstyles` file. With `path`, the images an SVG links to and
+the external references of a DXF or DWG drawing are looked for from the file's folder, as `document.open` does. An
+image larger than 256 MB (VectorCraft's own limit) that an SVG links to is not read: a placeholder and a note take its
+place. The status bar shows the notes as it does for an opened document when Other Library…, Locate Library… or Recolor
+Artwork's Other Library… loads the document. They are not shown again when a persistent panel reopens at startup.
 
 `ui.libraryPanel {panel, library?, view?, showFind?, persistent?}` sets one panel: `library` shows another library
 of its kind in that panel (what Previous Library and Next Library do; a library open in a panel of its own is
@@ -13226,11 +13289,16 @@ paper color, or white, with the artboards hidden; and white in Outline view. A t
 document counts as no art, unless it or a container of it has a fill, stroke or live effect. A click between the shapes
 of a symbol instance's art copies from the instance, and a Shift-click there samples what shows through, the paper
 included, unless the instance has a stroke or live effect or is in perspective, or a container of it has a fill, stroke
-or live effect. What a live effect such as a drop shadow draws outside its object, and brush art away from its stroke,
-are not sampled: the click takes the art or paper under them. A click where no art shows samples no paper, and does
-nothing, on the transparency grid, outside every artboard, with Alt, while a pick is armed (`stop`, `freeformPoint` or
-`brushKeyColor`), while a pattern is edited, while View Opacity Mask shows a mask, or for a fill while gradient mesh
-points are picked. An Alt-click or an armed pick on art works as usual.
+or live effect. A click in a gap of a path's pattern copies from the path, and a Shift-click there samples what shows
+through. It takes no paper there when the path has a live effect, a brush draws a stroke of it, or a container of it has
+a fill, stroke or live effect. Tiles, symbols and placed documents whose art has a Transform effect with `random` give no
+paper in their gaps, except when the effect is only in template layers that View > Hide Template hides. Those layers are
+not sampled, also in a pattern's tiles: a click that samples a color takes the art or paper under them, and a plain click
+on the path with the pattern still copies from the path. What a live effect such as a drop shadow draws outside its object, and brush art away from its stroke, are not sampled,
+also when the object is in a pattern's tile or a symbol's art: the click takes the art or paper under them. A click where
+no art shows samples no paper, and does nothing, on the transparency grid, outside every artboard, with Alt, while a pick
+is armed (`stop`, `freeformPoint` or `brushKeyColor`), while a pattern is edited, while View Opacity Mask shows a mask,
+or for a fill while gradient mesh points are picked. An Alt-click or an armed pick on art works as usual.
 The Eyedropper converts gray and RGB pixels with a usable embedded ICC profile to sRGB before averaging them.
 Color sampling of solid path fills and strokes combines paint opacity with the artwork beneath,
 for both native and placed art. CMYK samples combine ink amounts. In preview, translucent fills use their generated
@@ -13322,6 +13390,14 @@ and `layerRows`, the rows highlighted in the panel.
   `#rrggbb` or a preset name; a hex color with an alpha part, `#rrggbbaa` or `#rgba`, is an error, and so it is in
   `layer.new` and `layer.newSublayer`). Several rows change in one undo step (a drag down the eye or lock column).
   When every row already has every option given, the call records no undo step.
+  The eye cell shows the row's own visibility. The cell of a row that is hidden itself is blank, and a click on it
+  shows the row again; inside a hidden layer or group the row's art stays hidden until that one is shown too. A row
+  that only a layer or group around it hides keeps its eye. While the rows have the keys,
+  Cmd/Ctrl+Shift+2 locks or unlocks rows, VectorCraft's own shortcut, which is not in Edit › Keyboard Shortcuts (a command
+  given that shortcut there runs instead, and the rows then have no lock key): every highlighted row the panel
+  lists takes the new state of the row with the focus ring, in one undo step. When that row is not highlighted
+  (Ctrl/Cmd with an arrow key moves the ring alone), it changes alone. Only a row's own lock changes: a row inside a
+  locked layer or group stays uneditable until that layer or group is unlocked.
   The Label Color submenu at the end of a layer or sublayer row's menu, and the label colors of the eye's menu, run
   `layer.setProps {ids, color}` on the layer rows they act on (every highlighted layer when the row is one of them),
   one undo step. Each label sets a layer color: Red, Orange, Yellow, Green, Blue, Magenta, Violet and Gray set the
@@ -13614,7 +13690,8 @@ colours and leaves the rest alone.
 of each targeted gradient. Each object and text run keeps its other stops, placement, gradient kind and
 appearance rows. `stop` also accepts `swatch` with optional `tint` (%), `opacity`,
 `offset` (0 to 1), or `colorMode` (`rgb`, `cmyk`, `grayscale`, `websafe`). A mode converts each stop's
-own color and removes its color-swatch link. A color or swatch replaces that stop's color and link.
+own color, `cmyk` through the color settings as `edit.colors.toCMYK` does, and removes its
+color-swatch link. A color or swatch replaces that stop's color and link.
 Changing `offset` can reorder stops and change their indices. The command returns object IDs.
 Callers should read the stops again before another indexed edit.
 The `opacity` field takes a fraction from `0` through `1` or a percentage above `1` through `100`.
@@ -19678,8 +19755,8 @@ The text of the text boxes in headers and footers follows them by the same rules
 text box anchored in a header or footer that is not placed is left out with it, under the warning about that header or
 footer and with none of its own, and one in a group, which has no anchor of its own, is always placed. The headers and
 footers of a section whose text is hidden or deleted are placed like those of any other section. Table cells are separated by tabs and each row is a paragraph, and a field, a page number included,
-places as its result. Hidden and deleted text, field instructions, floating pictures and shapes, shapes drawn in the
-text, symbols that name their own font and comments are left out, and so are a text box anchored in text that is left out, a note referred to in
+places as its result. Hidden and deleted text, field instructions, drawn shapes, pictures in a group or filling a shape,
+symbols that name their own font and comments are left out, and so are a text box anchored in text that is left out, a note referred to in
 such text or at the start of a field with no result, and text boxes, notes, headers and footers that can't be read (one damaged text box leaves out every text box of the main text, or every one of the headers and footers, one damaged note every note of its kind, and one damaged header or footer all headers and footers); the text boxes of headers and footers that
 can't be read are left out with them, and so are the headers and footers of a document with more than 100,000 sections.
 A text box whose anchor can't be read is placed after the text boxes with an anchor, among the ones in a group in the
@@ -19687,9 +19764,10 @@ order the document lists them all, even when it is anchored in hidden or deleted
 and a warning says that such text boxes were placed. That holds for every text box when the list of anchors has a wrong
 size, or is missing or empty though the main text has anchors, and otherwise for the text boxes whose own entry gives a
 position that holds no anchor; the text boxes of headers and footers have a list of their own. Anchors in placed text
-that no text box takes count as floating pictures. A text box, note, header or footer with only blank text places nothing, and no
+that no text box takes are those of floating pictures and shapes. A text box, note, header or footer with only blank text places nothing, and no
 warning says that it was placed; an automatic number that shows in a note's own text is not blank.
-`warnings` names the kinds of content left out or changed (floating pictures and drawn shapes, symbols, fields, tracked
+`warnings` names the kinds of content left out or changed (drawn shapes, with the floating pictures in a
+group or filling a shape, floating pictures and shapes that can't be read, symbols, fields, tracked
 changes, tables, text boxes, footnotes, endnotes, headers and footers, and comments), each warning once; content of one kind
 that was partly placed and partly left out has a warning for each, except the text boxes left out with a header or
 footer that is not placed, and a field with no result is left out with its own warning. An inline picture, and the picture
@@ -19700,10 +19778,15 @@ total before it is unpacked. One that doesn't fit is left out without being unpa
 after it can still be placed. An `.emz` or `.wmz` file in a picture follows the rule of a `.docx` document. A picture both linked and embedded
 is placed from its embedded copy. A hidden picture, or one in hidden or deleted text or in a field's instructions, is
 left out without a warning of its own. A picture whose shape has more than 256 records is left out as damaged, whatever
-its size. So is one whose file is past the first 256 after the shape, except that one that is linked as well is left out
-as linked, and one whose crop leaves less than a thousandth of the image has no warning. A document last saved with fast save places as it was
+its size. So is an inline one whose file is past the first 256 after the shape, except that one that is linked as well is left out
+as linked, and one whose crop leaves less than a thousandth of the image has no warning. A floating picture is an inline graphic
+where its anchor is in the main text or in a placed header or footer, at the size of the rectangle the document gives it, with the same rules and limits,
+with three exceptions. The shape holds the file or gives its number among the files of the document's drawings, which can be past 256. A floating picture
+whose shape is damaged or has more than 256 records is left out under the warning about floating pictures and shapes that can't be read. The file counts
+towards the 64 MiB of the stream that holds it, and a document with a larger stream is refused. No more than 65,536
+records of the document's drawings are read, and floating pictures and shapes after those are left out. A document last saved with fast save places as it was
 last saved, with the formatting its piece table gives the changed text. Documents saved by Word 6.0 or Word 95 and encrypted or password-protected documents
-are refused, and so are a stream of text or formatting larger than 64 MiB, a document with more than 4 MiB of text, 100,000 pieces,
+are refused, and so are a stream of text, formatting or floating pictures larger than 64 MiB, a document with more than 4 MiB of text, 100,000 pieces,
 16,384 pages of properties, 100,000 runs of character or of paragraph properties, 16 MiB of properties in its styles,
 sections, property runs and piece table (a piece's paragraph properties count once for each paragraph they change, and
 properties that depend on the text's own formatting once for each run), or 100,000 paragraphs (hidden and deleted ones
@@ -19783,7 +19866,11 @@ reads one, a hidden layer's objects hidden, without paths of one point that pain
 `clipboard.importText {text, table?}` (point text in the default type style; cells copied from a spreadsheet,
 tab-separated rows with the same number of cells, become a group `Table` of point type per cell over 0.5 pt
 `Gridlines`, unless `table: false`), each centred on `center`
-(default: the first artboard); then any `edit.paste*` command pastes it. In the desktop app it stays what Paste takes
+(default: the first artboard); then any `edit.paste*` command pastes it. What reading an SVG, PDF, EPS, metafile or CAD
+drawing left out or changed is listed in the import's `warnings` and again in those of each `edit.paste*` that pastes it,
+which the desktop app shows in the status bar (the first of several and how many there are, with all of them in the
+message's hover; a batch that also asks to select characters again after the fonts changed shows them all with that
+request). A later paste without warnings, also in a batch, clears that message. In the desktop app it stays what Paste takes
 until something is copied, in VectorCraft or in another app; on Windows and Linux a copy in another app is noticed when
 it changes the clipboard's text or, with no text on it, which files were copied or else the first format Paste reads,
 and an import made while another app keeps the clipboard from being read counts what the next Paste finds there as
