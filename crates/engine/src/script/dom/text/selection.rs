@@ -214,15 +214,18 @@ pub(in crate::script) fn after(h: &Host, id: &str, params: &Value, reply: &Value
             end_in(h, uid);
         }
     }
-    if matches!(id, "edit.undo" | "edit.redo") {
+    // A step of a batch that ended the text selection left none selected already.
+    if matches!(id, "edit.undo" | "edit.redo" | "command.batch" | "action.batch") {
         step_back(h);
     }
     follow(h)
 }
 
-/// The uid of the document text is selected in and that document's selection since then.
-pub(in crate::script::dom) fn rests_on(h: &Host) -> Option<(u64, Selection)> {
-    h.dom.text.selected.borrow().as_ref().map(|held| (held.uid, held.objects.clone()))
+/// The uid of the document text is selected in, that document's selection since then, and its
+/// selections while the text was in other frames of the story, which Undo and Redo can put back.
+pub(in crate::script::dom) fn rests_on(h: &Host) -> Option<(u64, Selection, Vec<Selection>)> {
+    let selected = h.dom.text.selected.borrow();
+    selected.as_ref().map(|held| (held.uid, held.objects.clone(), held.past.iter().map(|(_, _, objects)| objects.clone()).collect()))
 }
 
 /// No text is selected from here on.
@@ -304,8 +307,9 @@ fn follow_to(h: &Host, doc: Doc, held: Held, frame: NodeId) -> std::result::Resu
     Ok(selectable)
 }
 
-/// After Undo or Redo: the step may give the document the selection it had while the selected text
-/// was in another frame, which that text then still goes with. [`settle`] looks at the text next.
+/// After Undo or Redo, on its own or as a step of a batch: the step may give the document the
+/// selection it had while the selected text was in another frame, which that text then still goes
+/// with. [`settle`] looks at the text next.
 fn step_back(h: &Host) {
     let mut selected = h.dom.text.selected.borrow_mut();
     let Some(held) = selected.as_mut() else { return };

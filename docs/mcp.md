@@ -6457,15 +6457,16 @@ through `$`:
   around them decide the capitals of title and sentence case, and a range it leaves as it is makes no undo step.
   `duplicate` and `move` put the range's text, with its character and paragraph attributes and its ruby, before or after
   a text range or a text frame of the same document, the locations meaning what they mean for `add`, with no space or
-  paragraph break added. Text that joins a paragraph takes that paragraph's attributes. `duplicate` without a relative
-  object puts the copy directly after the range. Both return the
+  paragraph break added. Ruby goes with the text only when the range holds all the characters it is over; the text of a
+  range that holds some of them is put there without it. `duplicate` without a relative object puts the copy directly
+  after the range. Both return the
   range of the text in its new place, which is a range of the frame's story when the text flows out of the frame it was
   put into. The range that is duplicated keeps its text, and the range that is moved is empty afterward, where its text
   was, unless it is moved to its own start or end; a range that starts or ends at the place, such as the relative object, does not take in the text put there. A
   range the place is inside takes it in, so a range duplicated to a place inside itself then holds the copy too. The
   paragraph after the place, and the one after the text a move takes away, keep their own attributes. Text put into a
-  paragraph takes that paragraph's attributes: a centered word put before a left-aligned paragraph becomes left-aligned
-  text of it. Of text with paragraph breaks, only the first and last paragraphs join the text around the place in this
+  paragraph that has text takes that paragraph's attributes: a centered word put before a left-aligned paragraph becomes
+  left-aligned text of it. Text put into an empty paragraph, such as an empty text frame, keeps its own. Of text with paragraph breaks, only the first and last paragraphs join the text around the place in this
   way. When an edit
   makes text flow into or out of a threaded frame, the ranges made of that frame before throw `Stale text range`.
   Moving a range to its own start or end leaves the range and its text as they are, and moving it to a place inside
@@ -6493,13 +6494,15 @@ through `$`:
   does the same, and a range with no selected characters and no insertion point changes nothing. A call that
   throws leaves the selected text as it was. The selected text keeps its place through the script's edits as a text
   range does, and no text is selected any more once its range is stale, its characters come to be in several frames
-  without being the whole text of the story, a command, on its own or as a step of `command.batch`, selects or
-  deselects objects of the document, or `app.selectTool` chooses a tool that cannot hold selected text. A command for
-  selecting objects, such as `select.set`, `layer.target` or `edit.findNext`, does so also when it selects the text
-  frame that is selected already; a command that edits the text frame, given by `ids` or not, keeps the text selected.
+  without being the whole text of the story, a command, on its own or as a step of `command.batch` or
+  `action.batch`, selects or deselects objects of the document, or `app.selectTool` chooses a tool that cannot hold
+  selected text. A command for selecting objects, such as `select.set`, `layer.target` or `edit.findNext`, does so
+  also when it selects the text frame that is selected already; a command that edits the text frame, given by `ids` or
+  not, keeps the text selected.
   When a change moves text that was selected through its story, such as a word of `story.words`, into another text
   frame, that frame is selected in place of the one that selecting the text selected, and other selected objects stay
-  selected. The steps of one `command.batch` act on the objects that were selected before the text moved. When the
+  selected. The steps of one `command.batch` or `action.batch` act on the objects that were selected before the text
+  moved. When the
   frame cannot be selected, neither the text nor the frame it was in is selected any more, also when the frame it was
   in was selected as an object before the text. The current layer and the default fill and stroke stay as they are.
   Selecting text changes no document and adds no undo step. When the run
@@ -6528,13 +6531,17 @@ through `$`:
   also takes them out of the text and leaves an insertion point there. At an insertion point both do nothing and the
   clipboard keeps what it holds. `paste` puts the clipboard's text in place of the selected characters, or at the
   insertion point, and leaves an insertion point after it. Characters keep the attributes they were copied with, unless
-  the `pasteTextFormatting` preference is `plain`. With `plain`, and for the text of type copied as objects, the pasted
+  the `pasteTextFormatting` preference is `plain`. Their paragraphs keep their own attributes too, but a first or last
+  pasted paragraph that joins text already there takes that paragraph's attributes: a centered word pasted into a
+  left-aligned paragraph becomes left-aligned. Ruby is copied only with all the characters it is over.
+  With `plain`, and for the text of type copied as objects, the pasted
   text takes the attributes of the text it is put into and has no inline graphics, and nothing is pasted when no text is
   left. Characters from another document that keep their attributes bring the symbols, patterns, swatches, text styles
   and composite fonts they use, as in the Type Tool (Copying type). A text range that starts or ends at the insertion
   point does not take the pasted text in. An insertion point that would be in a text frame that cannot be selected is at the start
-  or the end of the text of the frame that was edited, and the next `paste` goes there. The current layer stays as it is
-  when the insertion point comes to be in a text frame on another layer. The clipboard holds what was copied
+  or the end of the text of the frame that was edited, and the next `paste` goes there. The current layer
+  and the default fill and stroke stay as they are when the insertion point comes to be in another text frame. The
+  clipboard holds what was copied
   last, objects or characters, and `paste` of other art, artboards or ruler guides runs `edit.paste`, which
   ends the text selection. `cut` and `paste` over a whole story throw `Cannot edit TextFrame` and change nothing when
   one of the text frames that hold its text is hidden, locked or on a locked artboard. Copied and

@@ -1728,9 +1728,9 @@ pub(crate) struct StyleTrail {
     pub(in crate::script) resources_gone: std::collections::HashSet<(u64, dom::ResourceGone, String)>,
     /// The resource names the steps compared, charged to the run with the check that follows.
     pub(crate) resources_scanned: u64,
-    /// For a batch: the uid of the document the run has text selected in, and that document's
-    /// selection.
-    text_selection: Option<(u64, crate::Selection)>,
+    /// For a batch: the uid of the document the run has text selected in, that document's selection,
+    /// and its selections while the text was in other frames ([`dom::held_text_selection`]).
+    text_selection: Option<(u64, crate::Selection, Vec<crate::Selection>)>,
     /// Whether a step of the batch changed that document's selection.
     ends_text_selection: bool,
     /// The uids of the documents a step of the batch chose the selected objects of
@@ -1784,7 +1784,8 @@ pub(crate) fn note_style_lists(s: &mut Session) {
 /// After the step `id` of a batch, which ran with `params` and gave `reply`: notes whether the step
 /// ends the text selection of the script that runs the batch ([`dom::after_kept_command`]), as the
 /// same command on its own does. It does when it changed the selection of the text's document, also
-/// when a later step puts it back, or selected the objects that were selected already. A step that
+/// when a later step puts it back, or selected the objects that were selected already. An undo or a
+/// redo that puts back the selection from while the text was in another frame does not. A step that
 /// selects objects is noted also while no text is selected. A preview's steps are not noted: a
 /// script's preview is canceled, which puts the selection back.
 pub(crate) fn note_selecting_step(s: &mut Session, id: &str, params: &Value, reply: &Value) {
@@ -1799,8 +1800,15 @@ pub(crate) fn note_selecting_step(s: &mut Session, id: &str, params: &Value, rep
     if s.script_style_trail.ends_text_selection {
         return;
     }
-    let Some((uid, objects)) = &s.script_style_trail.text_selection else { return };
-    s.script_style_trail.ends_text_selection = s.docs.iter().find(|d| d.uid == *uid).is_none_or(|st| st.selection != *objects);
+    let Some((uid, objects, past)) = &mut s.script_style_trail.text_selection else { return };
+    let st = s.docs.iter().find(|d| d.uid == *uid);
+    if matches!(id, "edit.undo" | "edit.redo")
+        && let Some(st) = st.filter(|st| st.selection != *objects)
+        && let Some(then) = past.iter_mut().find(|then| **then == st.selection)
+    {
+        std::mem::swap(objects, then);
+    }
+    s.script_style_trail.ends_text_selection = st.is_none_or(|st| st.selection != *objects);
 }
 
 /// After a step of a batch a script runs, and after each command it runs: notes the swatches,
