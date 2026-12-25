@@ -41,19 +41,23 @@
 //!   `v:sampleDataSets` (`i:activeDataSet`, the data set shown) of `v:sampleDataSet` elements
 //!   (`dataSetName`), each holding an element named after each variable it gives a value: a `p`
 //!   element for each line of a text value, a `/Bool` text whether the objects show, a linked file's
-//!   `file://` URL or path. An object bound to a variable without a name gets an XML id and an empty
-//!   `AIArtName`. An object with Crop Marks is written in a group with its marks: the group is bound
+//!   `file://` URL or path, or a graph's `data` element (`numDataColumns`) as a saved variable library
+//!   has it: a `propertyRow` of a corner cell and the series names, and `values` of `row`s, each a
+//!   `value` with the `key` `name` for the category and a `value` for each number, with text for its
+//!   content and the `type` `string` for a label that isn't a number. An object bound to a variable
+//!   without a name gets an XML id and an empty `AIArtName`. An object with Crop Marks is written in a group with its marks: the group is bound
 //!   to its visibility variables, and the type, image or graph in it to its other ones. Bindings to
 //!   type written as outlines, to graphs written as their art and to linked images written as other
-//!   objects, and graph values, values that don't fit their variable, linked files
+//!   objects, and graph values without rows or series, values that don't fit their variable, linked files
 //!   that aren't absolute paths, paths from the root that the reader reads as other paths (`/`
 //!   alone, `/C:…`), drive and network paths with white space at either end, values of variables
 //!   whose names have a colon, and a data set shown that isn't written, are left out, as is what
 //!   the reader leaves out
 //!   (variables and data sets whose names are empty, repeated, longer than 255 characters or start
 //!   or end with white space, variables past 256, data sets past 1,000, bindings past 100,000 or to XML ids longer than
-//!   255 characters, names and values past 8,388,608 bytes in all), and values past 200,000 text
-//!   lines and values in all.
+//!   255 characters, names and values past 8,388,608 bytes in all, and graph values of more than
+//!   10,000 rows, 256 series or 262,144 bytes, or past 8,388,608 bytes of their own), values past
+//!   200,000 text lines and values in all, and graph values past 300,000 XML nodes in all.
 //! - Layers: `%AI5_BeginLayer`, `visible preview unlocked printing dimmed 0 1 colorIndex r g b
 //!   template dimPercent clipping Lb` (14 operands; a color that isn't one of the preset layer colors
 //!   has the index -1; `template` is 1 for a template layer, which is written as not printing and
@@ -282,21 +286,28 @@
 //! the version numbers of the newest files users sent ([`private_data`]). An image written
 //! several times, its copies at most 64 MB apart, mostly takes the space of its samples once.
 //!
-//! [`AiVersion::V14`] writes the older form of version 14 files, which the reader reads too:
+//! [`AiVersion::V14`], [`AiVersion::V15`] and [`AiVersion::V16`] write the older form of the files of
+//! those versions, which the reader reads too:
 //!
 //! - The streams hold the program compressed with zlib after `%AI12_CompressedData`, with the
 //!   version numbers of those files.
-//! - The creator line ends in the version number (`14.0`), `%%AI8_CreatorVersion` is
-//!   [`CREATOR_VERSION_14`], `%AI5_FileFormat` is 10.0, and there is no `%AI24_LargeCanvasScale`:
-//!   artboards that don't fit on the canvas together are an error.
+//! - The creator line ends in the version number (`14.0`), which `%%AI8_CreatorVersion` holds too,
+//!   `%AI5_FileFormat` is 10.0 (11.0 and 12.0 in versions 15 and 16), and there is no
+//!   `%AI24_LargeCanvasScale`: artboards that don't fit on the canvas together are an error.
+//! - The symbol list is `%AI10_BeginSymbolList`, and there is no `Ae` or versioned content. Linked
+//!   images, whose preview is versioned content, are embedded.
+//! - An Art brush's parameters have no field before the last two ([`AiVersion::V14`] has no Art
+//!   brushes: their strokes are written as the brush's art).
+//! - Before version 16, gradient strokes are written as their filled outlines.
+//!
+//! Version 14 also lacks what version 15 added:
+//!
 //! - The artboards are the `CropAreaArray` of the `/Document` dictionary ([`crop_areas`]), which
 //!   holds no names.
-//! - The symbol list is `%AI10_BeginSymbolList`, and there is no `Ae`, `/TextAntialiasing` or
-//!   versioned content. Linked images, whose preview is versioned content, are embedded.
+//! - There is no `/TextAntialiasing`.
 //! - Mesh corners have no opacity (`1 /Version`), in an envelope's grid too: a gradient mesh with a
 //!   see-through point is written as its drawn look.
-//! - Gradient strokes and strokes with a width profile are written as their filled outlines, and
-//!   Art brushes are left out, their strokes written as the brush's art.
+//! - Strokes with a width profile are written as their filled outlines.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -326,26 +337,18 @@ const ROUNDTRIP_VERSION: u32 = 24;
 const ROUNDTRIP_STREAM_TYPE: u32 = 2;
 /// What starts the data streams of Zstandard-compressed data.
 const ZSTD_MARKER: &[u8] = b"%AI24_ZStandard_Data";
-/// The version comment's value in version 14 data ([`AiVersion::V14`]).
-pub const CREATOR_VERSION_14: &str = "14.0.0";
-/// The version number that ends the creator line of version 14 data. Apps that read the older form
-/// take the artboards from its `CropAreaArray` only when the creator line ends in a number.
-const CREATOR_NUMBER_14: &str = "14.0";
-/// The `PieceInfo` numbers of version 14 files: container 11, creator 14, round trip 14, stream
-/// type 1.
-const CONTAINER_VERSION_14: u32 = 11;
-const CREATOR_14: u32 = 14;
-const ROUNDTRIP_VERSION_14: u32 = 14;
-const ROUNDTRIP_STREAM_TYPE_14: u32 = 1;
+/// The `PieceInfo` numbers of the older versions' files beside the version itself (the creator and
+/// round trip numbers): container 11, stream type 1.
+const CONTAINER_VERSION_OLDER: u32 = 11;
+const ROUNDTRIP_STREAM_TYPE_OLDER: u32 = 1;
 /// What starts the data streams of zlib-compressed data.
 const ZLIB_MARKER: &[u8] = b"%AI12_CompressedData";
-/// The error for artboards that version 14 data can't hold.
-const CANVAS_14: &str = "version 14 files hold at most 100 artboards, together within 16,381 pt by 16,381 pt";
-/// The most artboards in a document of version 14: its [scripting reference]'s range for a new
-/// document's artboards.
+/// The most artboards in a document of an older version: the range that the scripting references of
+/// [version 14] and [version 15] give, which version 16 keeps.
 ///
-/// [scripting reference]: https://web.archive.org/web/20091122192732/https://www.adobe.com/devnet/illustrator/pdfs/illustrator_scripting_reference_javascript.pdf
-const MAX_ARTBOARDS_14: usize = 100;
+/// [version 14]: https://web.archive.org/web/20091122192732/https://www.adobe.com/devnet/illustrator/pdfs/illustrator_scripting_reference_javascript.pdf
+/// [version 15]: https://web.archive.org/web/20101008161843/https://www.adobe.com/content/dam/Adobe/en/devnet/pdf/illustrator/scripting/illustrator_scripting_reference_vbscript_cs5.pdf
+const MAX_ARTBOARDS_OLDER: usize = 100;
 /// The warning for artboard names in version 14 data.
 const ARTBOARD_NAMES_14: &str = "artboard names are left out of the editing data for other apps: version 14 files don't hold them";
 /// The warning for the Bitmap color model of Document Raster Effects Settings ([`raster_colors`]).
@@ -377,7 +380,7 @@ pub(crate) const COMPACT_UNLINKED_MASK: &str = "VectorCraftCompactUnlinkedMask";
 
 /// `%%Creator`: the creator line VectorCraft writes in the header of the editing data. It names
 /// VectorCraft and the format's app, and holds no version number; the version is written on its
-/// own in `%%AI8_CreatorVersion` ([`CREATOR_VERSION`]). In version 14 data [`CREATOR_NUMBER_14`]
+/// own in `%%AI8_CreatorVersion` ([`CREATOR_VERSION`]). In an older version's data the version number
 /// follows it. The reader reads the symbols of data with this creator ([`own_creator`]) at their own
 /// size, as [`export_ai_editing`] writes them on a large canvas.
 pub(crate) const CREATOR_TEXT: &str = "VectorCraft, editing data for Illustrator"; // brand-ok: the creator line VectorCraft writes
@@ -407,15 +410,42 @@ pub enum AiVersion {
     /// The newest files' ([`CREATOR_VERSION`]).
     #[default]
     Current,
-    /// Version 14's ([`CREATOR_VERSION_14`]), for apps that don't read the newer one.
+    /// Version 14's, for apps that don't read a newer one.
     V14,
+    /// Version 15's, which adds artboard names, width profiles, Art brushes and see-through mesh
+    /// points to version 14's.
+    V15,
+    /// Version 16's, which adds gradient strokes to version 15's.
+    V16,
 }
 
 impl AiVersion {
+    /// The older versions, the ones [`Self::number`] numbers.
+    pub const OLDER: [Self; 3] = [Self::V14, Self::V15, Self::V16];
+
+    /// The number of an older version; `None` for the newest files.
+    pub fn number(self) -> Option<u32> {
+        match self {
+            Self::Current => None,
+            Self::V14 => Some(14),
+            Self::V15 => Some(15),
+            Self::V16 => Some(16),
+        }
+    }
+
+    /// Do files of this version hold what version `added` added?
+    fn holds(self, added: u32) -> bool {
+        self.number().is_none_or(|n| n >= added)
+    }
+
     /// An error when files of this version can't hold `doc`'s artboards.
     pub fn check_artboards(self, doc: &Document) -> Result<(), String> {
-        let refused = self == Self::V14 && (canvas_scale(doc) != 1.0 || doc.artboards.len() > MAX_ARTBOARDS_14);
-        if refused { Err(CANVAS_14.into()) } else { Ok(()) }
+        match self.number() {
+            Some(n) if canvas_scale(doc) != 1.0 || doc.artboards.len() > MAX_ARTBOARDS_OLDER => {
+                Err(format!("version {n} files hold at most {MAX_ARTBOARDS_OLDER} artboards, together within 16,381 pt by 16,381 pt"))
+            }
+            _ => Ok(()),
+        }
     }
 }
 
@@ -493,7 +523,6 @@ fn export_held_inner(
     o.version.check_artboards(doc)?;
     // Artboards that don't fit on the canvas are written on a large canvas, at 1/scale.
     let scale = canvas_scale(doc);
-    let v14 = o.version == AiVersion::V14;
     // The objects that may keep their effects in an art style, as they are before baking (not on
     // a large canvas, whose scale the styles' strokes and effects would need; there only the styles
     // of type's paints are written: swatch links, which hold no lengths, and patterns, whose
@@ -552,7 +581,7 @@ fn export_held_inner(
     let to_art = Affine::new([1.0, 0.0, 0.0, -1.0, -board.x0, board.y0]);
     let origin = ruler_origin(doc, to_art);
     let mut w = Writer::new(doc, to_art, origin);
-    w.v14 = v14;
+    w.version = o.version;
     w.template_settings = eps_page.is_some();
     // On a large canvas the layers' symbol instances are written as their art.
     w.symbols_live = scale == 1.0;
@@ -639,7 +668,7 @@ fn export_held_inner(
     s.push_str(&palette);
     w.art_style_list(&mut s);
     w.symbol_list(&mut s);
-    if v14 && doc.artboards.iter().enumerate().any(|(i, ab)| ab.name != format!("Artboard {}", i + 1)) {
+    if o.version == AiVersion::V14 && doc.artboards.iter().enumerate().any(|(i, ab)| ab.name != format!("Artboard {}", i + 1)) {
         w.warnings.push(ARTBOARD_NAMES_14.into());
     }
     let profile = if o.embed_profiles { assigned_profile(doc, &mut w.warnings) } else { None };
@@ -649,7 +678,7 @@ fn export_held_inner(
         && let Some(name) = doc.color_profiles.rgb.as_deref()
     {
         w.warnings.push(format!(
-            "RGB images whose pixels aren't in the assigned color profile “{name}” keep their own numbers in the editing data for other apps, which may show their colors differently"
+            "RGB images whose pixels aren't in the assigned color profile “{name}” are written in sRGB numbers in the editing data for other apps, which may show their colors differently"
         ));
     }
     if let (_, Some(warning)) = raster_colors(doc) {
@@ -1408,13 +1437,13 @@ fn with_parts(n: &Node, art: Option<Arc<Node>>, members: Vec<Option<Arc<Node>>>)
 }
 
 /// The editing data of `doc` as a `.ai` file's pages carry it: the program compressed with
-/// Zstandard after `%AI24_ZStandard_Data` (with zlib after `%AI12_CompressedData` in version 14
-/// files), its header as the `AIMetaData`, and the version numbers that go with that form; and what
+/// Zstandard after `%AI24_ZStandard_Data` (with zlib after `%AI12_CompressedData` in an older
+/// version's files), its header as the `AIMetaData`, and the version numbers that go with that form; and what
 /// it couldn't hold.
 pub fn private_data(doc: &Document, o: &AiEditingOptions) -> Result<(PrivateData, Vec<String>), String> {
     let out = export_ai_editing(doc, o)?;
-    let p = match o.version {
-        AiVersion::Current => {
+    let p = match o.version.number() {
+        None => {
             let mut data = ZSTD_MARKER.to_vec();
             data.extend(zstd::compress(&out.program));
             PrivateData {
@@ -1427,13 +1456,13 @@ pub fn private_data(doc: &Document, o: &AiEditingOptions) -> Result<(PrivateData
                 editable_pdf: false,
             }
         }
-        AiVersion::V14 => PrivateData {
+        Some(number) => PrivateData {
             data: zlib_data(&out.program).map_err(|e| e.to_string())?,
             metadata: out.header,
-            container_version: CONTAINER_VERSION_14,
-            creator_version: CREATOR_14,
-            roundtrip_version: ROUNDTRIP_VERSION_14,
-            roundtrip_stream_type: ROUNDTRIP_STREAM_TYPE_14,
+            container_version: CONTAINER_VERSION_OLDER,
+            creator_version: number,
+            roundtrip_version: number,
+            roundtrip_stream_type: ROUNDTRIP_STREAM_TYPE_OLDER,
             editable_pdf: false,
         },
     };
@@ -1541,12 +1570,13 @@ fn header(doc: &Document, o: &AiEditingOptions, w: &Writer, art: Rect, first: Re
     let mut s = String::new();
     s.push_str(PS_HEADER);
     s.push('\n');
-    let v14 = o.version == AiVersion::V14;
-    if v14 {
-        let _ = writeln!(s, "%%Creator: {CREATOR_TEXT} {CREATOR_NUMBER_14}\n%%AI8_CreatorVersion: {CREATOR_VERSION_14}");
-    } else {
-        let _ = writeln!(s, "%%Creator: {CREATOR_TEXT}\n%%AI8_CreatorVersion: {CREATOR_VERSION}");
-    }
+    let older = o.version.number();
+    let _ = match older {
+        // Apps that read version 14's form take the artboards from its `CropAreaArray` only when the
+        // creator line ends in a number.
+        Some(n) => writeln!(s, "%%Creator: {CREATOR_TEXT} {n}.0\n%%AI8_CreatorVersion: {n}.0.0"),
+        None => writeln!(s, "%%Creator: {CREATOR_TEXT}\n%%AI8_CreatorVersion: {CREATOR_VERSION}"),
+    };
     if !doc.patterns.is_empty() {
         let _ = writeln!(s, "%{PATTERN_RASTER_CANVAS}");
     }
@@ -1567,7 +1597,12 @@ fn header(doc: &Document, o: &AiEditingOptions, w: &Writer, art: Rect, first: Re
     s.pop();
     s.push('\n');
     s.push_str("%%DocumentProcessColors: Cyan Magenta Yellow Black\n");
-    s.push_str(if v14 { "%AI5_FileFormat 10.0\n" } else { "%AI5_FileFormat 14.0\n" });
+    s.push_str(match o.version {
+        AiVersion::V14 => "%AI5_FileFormat 10.0\n",
+        AiVersion::V15 => "%AI5_FileFormat 11.0\n",
+        AiVersion::V16 => "%AI5_FileFormat 12.0\n",
+        AiVersion::Current => "%AI5_FileFormat 14.0\n",
+    });
     s.push_str("%AI3_ColorUsage: Color\n");
     // Linked files aren't included (their previews are).
     s.push_str("%AI7_ImageSettings: 0\n");
@@ -1592,7 +1627,7 @@ fn header(doc: &Document, o: &AiEditingOptions, w: &Writer, art: Rect, first: Re
     s.push_str("%AI3_DocumentPreview: None\n");
     let _ = writeln!(s, "%AI5_ArtSize: {ART_SIZE} {ART_SIZE}");
     let _ = writeln!(s, "%AI5_RulerUnits: {}", ruler_units(doc.units));
-    if !v14 {
+    if older.is_none() {
         let _ = writeln!(s, "%AI24_LargeCanvasScale: {}", ps::num(scale));
     }
     let model = if doc.color_mode == vectorcraft_doc::ColorMode::Cmyk { 2 } else { 1 };
@@ -1670,8 +1705,8 @@ fn document_data(s: &mut String, doc: &Document, to_art: Affine, origin: (f64, f
     raster_settings(s, doc);
     s.push_str("%_/Array :\n");
     match version {
-        AiVersion::Current => artboards(s, doc, to_art, origin, active),
         AiVersion::V14 => crop_areas(s, doc, to_art),
+        AiVersion::V15 | AiVersion::V16 | AiVersion::Current => artboards(s, doc, to_art, origin, active),
     }
     let _ = writeln!(s, "%_{active} /Int (CropAreaActive) ,");
     let _ = writeln!(s, "%_{CANVAS_SIZE} /Int (AIDocumentCanvasSize) ,");

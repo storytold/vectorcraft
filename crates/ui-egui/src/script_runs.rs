@@ -304,7 +304,7 @@ fn ask(app: &mut VectorcraftApp) -> bool {
         if dialog.kind == DialogKind::ColorPicker {
             // A picker that closed this frame answers the run in its own pump.
             if color_picker::script_picker(app).is_none()
-                && !script_run::busy(app)
+                && script_run::can_ask(app)
                 && let Some(color) = dialog.color
             {
                 color_picker::open_for_script(app, color, dialog.cmyk_document, dialog.profiles, dialog.picker_document.as_deref());
