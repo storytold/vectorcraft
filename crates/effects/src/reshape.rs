@@ -32,7 +32,7 @@ use vectorcraft_doc::{
 };
 
 use crate::live::separate_type_paint;
-use crate::{Budget, GeomContext, OutlineHook, apply_one, is_geometry, merged_params};
+use crate::{Budget, GeomContext, OutlineHook, apply_counted, is_geometry, merged_params, spend_painted_run};
 
 /// Can object-level effects apply to `n` only through [`outline_art`] / an offscreen layer (it is
 /// neither a path nor a container)?
@@ -5863,7 +5863,7 @@ impl Step<'_> {
             }
             let stage = self.effect.map(|effect| vectorcraft_plugins::deferred::Stage { object: seed, effect, item: None });
             let ctx = GeomContext { seed, stage, ..GeomContext::of(leaf) };
-            let Some(out) = charging_members(|| apply_one(&e.id, params, &path, bounds, &ctx, room, self.strict)) else {
+            let Some(out) = charging_members(|| apply_counted(&e.id, params, &path, bounds, &ctx, room, self.strict)) else {
                 leaf.extras_mut().kept_shape = true;
                 kept_leaves.insert(at);
                 return;
@@ -6838,7 +6838,8 @@ fn copy_leaf(
 /// and effects ([`dress_piece`]). The swatches and patterns the pieces
 /// name must be in `doc`, and without one the pieces may name none. Returns what the pieces cost
 /// ([`piece_cost`]); `None` (the leaf stays as it is) when the plug-in fails, the pieces are
-/// refused, or they would pass `budget`. A deferred run is listed by `at`.
+/// refused, they would pass `budget`, or the run takes more steps than are left for 3D geometry
+/// ([`spend_painted_run`]). A deferred run is listed by `at`.
 fn paint_leaf(
     leaf: &mut Node,
     plugin: &str,
@@ -6848,7 +6849,7 @@ fn paint_leaf(
     doc: Option<&Document>,
     at: Option<vectorcraft_plugins::deferred::Stage>,
 ) -> Option<Budget> {
-    let (path, rule) = leaf_geometry(leaf)?;
+    let (path, rule) = leaf_geometry(leaf).filter(|(path, _)| spend_painted_run(path))?;
     crate::params::check_returned_effects();
     let paints = vectorcraft_plugins::effect::Paints { appearance: Some(&leaf.appearance), item: None, at };
     let pieces = vectorcraft_plugins::effect::apply_painted(plugin, params, &path, bounds, rule, paints, doc)?;
@@ -6993,8 +6994,9 @@ fn piece_share() -> Budget {
 /// and strokes; one that gives none keeps the leaf's. Each path takes its piece's opacity, blending
 /// mode and effects ([`dress_piece`]). Returns
 /// what the paths cost ([`piece_cost`]); `None` (the leaf stays as it is) when the plug-in fails,
-/// the pieces are refused (a swatch or pattern not in `doc`, or any without one), or they would pass
-/// `budget`. A deferred run is listed by `at`.
+/// the pieces are refused (a swatch or pattern not in `doc`, or any without one), they would pass
+/// `budget`, or the run takes more steps than are left for 3D geometry ([`spend_painted_run`]). A
+/// deferred run is listed by `at`.
 #[allow(clippy::too_many_arguments)]
 fn paint_piece(
     leaf: &mut Node,
@@ -7006,7 +7008,7 @@ fn paint_piece(
     doc: Option<&Document>,
     at: Option<vectorcraft_plugins::deferred::Stage>,
 ) -> Option<Budget> {
-    let (path, rule) = leaf_geometry(leaf)?;
+    let (path, rule) = leaf_geometry(leaf).filter(|(path, _)| spend_painted_run(path))?;
     crate::params::check_returned_effects();
     let paints = vectorcraft_plugins::effect::Paints { appearance: Some(appearance), item: Some(index), at };
     let pieces = vectorcraft_plugins::effect::apply_painted(plugin, params, &path, bounds, rule, paints, doc)?;
@@ -7220,7 +7222,9 @@ fn transform_item_leaf(leaf: &mut Node, max: Budget, used: &mut Budget, doc: Opt
             let stage = vectorcraft_plugins::deferred::Stage { object: ctx.seed, effect: at, item: Some(i) };
             let paints = vectorcraft_plugins::effect::Paints { appearance: Some(&original.appearance), item: Some(i), at: Some(stage) };
             crate::params::check_returned_effects();
-            let painted = vectorcraft_plugins::effect::apply_painted(plugin, &params, &g, tb, rule, paints, doc)
+            let painted = spend_painted_run(&g)
+                .then(|| vectorcraft_plugins::effect::apply_painted(plugin, &params, &g, tb, rule, paints, doc))
+                .flatten()
                 .map(|pieces| {
                     pieces.iter().map(|p| (p.path.clone(), p.rule, vectorcraft_plugins::painted::items(&it, p), p.look.clone())).collect::<Vec<_>>()
                 })
@@ -10926,5 +10930,52 @@ mod row_effect_transfer_tests {
             assert_eq!(visited.get(), 0, "repeated placement reuses its dependency result");
         }
         assert_eq!(transfer.places_symbol("Missing", "First", &|_| true), Some(false));
+    }
+
+    /// A geometry effect of a group counts its steps of 3D geometry on each member before it is
+    /// applied, and leaves the members when they are more than a check of a 3D effect has left.
+    #[test]
+    fn a_groups_geometry_effect_counts_its_steps_on_each_member() {
+        let anchor = |i: u32| {
+            let x = f64::from(i);
+            craft_geom::Anchor::corner(Point::new(x, (x / 63.0 * std::f64::consts::PI).sin() * 3.0))
+        };
+        let member = |id: u64| {
+            let path = PathData::single(craft_geom::SubPath::new((0..64).map(anchor).collect(), false));
+            Arc::new(Node::path(NodeId(id), path, Appearance::default_art()))
+        };
+        let group = Node::group(NodeId(1), vec![member(2), member(3)]);
+        let simplify = Effect { id: crate::addons::path::SIMPLIFY.into(), params: serde_json::json!({"tolerance": 200}), visible: true };
+        let anchors = || {
+            let mut art = group.clone();
+            reshape_leaves(&mut art, &[&simplify], &[], None);
+            let mut anchors = 0;
+            art.walk(&mut |n| anchors += n.path_data().map_or(0, PathData::anchor_count));
+            anchors
+        };
+        let before = vectorcraft_three_d::geometry_work();
+        assert!(anchors() < 64);
+        // Seven passes over the 64 anchors of each member, of 256 steps each.
+        let passes = 7 * 64 * 256;
+        assert!(vectorcraft_three_d::geometry_work() - before >= 2 * passes);
+        assert_eq!(vectorcraft_three_d::within_geometry_work(passes, anchors), 2 * 64);
+    }
+
+    /// A live-effect plug-in that paints its pieces counts its run before it starts, whether it runs
+    /// on a whole object or on a fill's own piece.
+    #[test]
+    fn a_painting_plug_in_counts_its_run() {
+        let params = serde_json::json!({});
+        let bounds = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let appearance = Appearance::default_art();
+        let mut leaf = Node::path(NodeId(1), shapes::rectangle(bounds), appearance.clone());
+        let before = vectorcraft_three_d::geometry_work();
+        // Not installed, so the path stays as it is.
+        assert!(paint_leaf(&mut leaf, "test.absent", &params, bounds, Budget::EFFECTS, None, None).is_none());
+        let one = vectorcraft_three_d::geometry_work() - before;
+        assert!(one >= 25_000_000);
+        let item = &appearance.items[0];
+        assert!(paint_piece(&mut leaf, item, (&appearance, 0), ("test.absent", &params), bounds, Budget::EFFECTS, None, None).is_none());
+        assert_eq!(vectorcraft_three_d::geometry_work() - before - one, one);
     }
 }

@@ -666,6 +666,23 @@ pub(crate) fn apply_one(id: &str, p: &Value, path: &PathData, b: Rect, ctx: &Geo
     out
 }
 
+/// [`apply_one`] that counts its steps of 3D geometry: those of [`effect_work`] before it is applied
+/// and the anchors it makes after. `None` as well when the first do not fit the steps left.
+pub(crate) fn apply_counted(id: &str, p: &Value, path: &PathData, b: Rect, ctx: &GeomContext, budget: Budget, strict: bool) -> Option<PathData> {
+    if !spend_geometry_work(effect_work(id, path)) {
+        return None;
+    }
+    let out = apply_one(id, p, path, b, ctx, budget, strict)?;
+    spend_geometry_work(out.anchor_count().saturating_mul(ANCHOR_WORK));
+    Some(out)
+}
+
+/// Counts one run of a live-effect plug-in that paints its pieces on `path`, before it starts, as
+/// steps of 3D geometry. `false` as [`spend_geometry_work`] gives it.
+pub(crate) fn spend_painted_run(path: &PathData) -> bool {
+    spend_geometry_work(path.anchor_count().saturating_mul(ANCHOR_WORK).saturating_add(PLUGIN_WORK))
+}
+
 /// Is `out` a Transform effect's result with fewer copies of `path` than the effect asks for?
 fn makes_fewer_copies(id: &str, p: &Value, path: &PathData, b: Rect, ctx: &GeomContext, out: &PathData) -> bool {
     id == "distort.transform" && out.anchor_count() < path.anchor_count().saturating_mul(distort::transform_map(b, p, ctx.seed).1.saturating_add(1))
