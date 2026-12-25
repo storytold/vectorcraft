@@ -1,6 +1,7 @@
 //! What the document canvas takes by drop: panel payloads (swatches, appearances, styles, symbols, brushes, library
 //! items) and artwork carried out of a document's canvas by a Selection move, in the source's own window or another
-//! tab, pane or window. The drag session resolves a drop in the pass after the release; `show` applies it.
+//! tab, pane or window. A library text goes into the type under the pointer, where a caret shows its place, or else is
+//! placed as an object of its own. The drag session resolves a drop in the pass after the release; `show` applies it.
 
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
@@ -17,6 +18,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::NodeId;
 use vectorcraft_engine::cmd::library::ItemKind;
 use vectorcraft_tools::drawn::objects_on_canvas;
+use vectorcraft_tools::text::TypePlace;
 
 use super::BodyKind;
 use super::outline::{hit_at, hit_with};
@@ -79,18 +81,23 @@ pub struct CanvasDropsStyle {
 
 /// A drop target for one payload type `P`: `make` turns the payload into the canvas's own, or refuses it. `seen` is
 /// the operation of the last payload it accepted at the pointer. Where `covered` (another window lies over the canvas),
-/// it takes nothing: that window's targets take the drop.
+/// it takes nothing: that window's targets take the drop. `mark` shows where the payload goes: the whole canvas, unless
+/// [`Target::marked`] gives another.
 struct Target<'a, F> {
-    rect: Rect,
     view: &'a CanvasView,
     covered: &'a dyn Fn(Pos2) -> bool,
     make: F,
+    mark: DropMark,
     seen: Cell<Option<DropOperation>>,
 }
 
 impl<'a, F> Target<'a, F> {
     fn new(rect: Rect, view: &'a CanvasView, covered: &'a dyn Fn(Pos2) -> bool, make: F) -> Self {
-        Target { rect, view, covered, make, seen: Cell::new(None) }
+        Target { view, covered, make, mark: DropMark::Into(rect), seen: Cell::new(None) }
+    }
+
+    fn marked(self, mark: DropMark) -> Self {
+        Target { mark, ..self }
     }
 }
 
@@ -107,7 +114,7 @@ impl<P: ?Sized, F: Fn(&P) -> Option<Payload>> DropTarget<P> for Target<'_, F> {
     }
 
     fn mark(&self, _: &Dropped) -> DropMark {
-        DropMark::Into(self.rect)
+        self.mark
     }
 }
 
@@ -142,6 +149,11 @@ pub(crate) struct CanvasDrops<'a> {
     covered: &'a dyn Fn(Pos2) -> bool,
     /// The cursor of the art held over the pane, set in a pass the pane would take it.
     cursor: &'a Cell<Option<CursorIcon>>,
+    /// The library text held over the canvas goes into the type under it, where a caret shows its place instead of a
+    /// mark round the canvas.
+    into_type: bool,
+    /// Whether that caret shows, set in a pass the canvas would take the text.
+    caret: &'a Cell<bool>,
     out: &'a RefCell<Option<Dropped>>,
     /// The files from the OS the canvas places, and where their drop goes.
     files: (CanvasFiles<'a>, &'a RefCell<Option<CanvasDrop>>),
@@ -198,7 +210,8 @@ impl Component for CanvasDrops<'_> {
                 PanelDrag::Appearance { .. } if p.appearance_for(self.document, self.reverts).is_none() => None,
                 _ if p.stale_rows(Some((self.document, self.reverts))) => None,
                 _ => Some(Payload::Panel(p.clone())),
-            });
+            })
+            .marked(if self.into_type { DropMark::None } else { DropMark::Into(rect) });
             let here = (self.document, self.reverts);
             let style = Target::new(rect, view, covered, |d: &StyleDrag| ((d.document, d.reverts) == here).then(|| Payload::Style(d.clone())));
             // A symbol of any open document's current contents.
@@ -209,12 +222,13 @@ impl Component for CanvasDrops<'_> {
                 ((d.grabbed.doc, d.grabbed.reverts) == here).then(|| Payload::Brush(d.grabbed.clone()))
             });
             let library = Target::new(rect, view, covered, |d: &ListDrag<LibraryKey>| Some(Payload::Library(d.grabbed.clone())));
-            let panel = cx.drop_target::<PanelDrag, _>(&panel);
+            let panel_drop = cx.drop_target::<PanelDrag, _>(&panel);
+            self.caret.set(self.into_type && panel.seen.get().is_some() && panel_drop.is_none());
             let style = cx.drop_target::<StyleDrag, _>(&style);
             let symbol = cx.drop_target::<ListDrag<SymbolKey>, _>(&symbol);
             let brush = cx.drop_target::<ListDrag<BrushKey>, _>(&brush);
             let library = cx.drop_target::<ListDrag<LibraryKey>, _>(&library);
-            dropped = dropped.or(panel).or(style).or(symbol).or(brush).or(library);
+            dropped = dropped.or(panel_drop).or(style).or(symbol).or(brush).or(library);
         }
         if self.accept_os_files {
             let (files, out) = &self.files;
@@ -262,6 +276,8 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: BodyKi
         app.canvas.carry_target.is_none_or(|target| Some(target) == current)
             && app.session.documents().iter().any(|d| d.uid == a.document && (d.same_content(&a.before) || previews(d, &a)))
     });
+    let into_type = if kind == BodyKind::Live { held_text_place(app, ui.ctx(), &view, rect) } else { None };
+    let caret = Cell::new(false);
     let (out, files_out, cursor) = (RefCell::new(None), RefCell::new(None), Cell::new(None));
     let kept_copy = Cell::new(app.canvas.kept_copy);
     let ctx = ui.ctx().clone();
@@ -281,11 +297,18 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: BodyKi
         kept_copy: &kept_copy,
         covered: &covered,
         cursor: &cursor,
+        into_type: into_type.is_some(),
+        caret: &caret,
         out: &out,
         files,
         accept_os_files,
     };
     drops.id_salt(("canvas-drops", win)).show_at(ui, rect);
+    if caret.get()
+        && let Some(TypePlace { byte, caret: Some(line), .. }) = into_type
+    {
+        super::overlays::show_drop_caret(ui, rect, line, byte);
+    }
     app.canvas.kept_copy = kept_copy.get();
     follow_carry_cursor(app, &ctx, cursor.get());
     if let Some(files) = files_out.take() {
@@ -432,7 +455,18 @@ pub(crate) fn apply_drop(app: &mut VectorcraftApp, drop: &Dropped) -> Result<(),
             run(app, "library.use", json!({"library": library, "kind": "graphic", "item": item, "center": [at.x, at.y]}))
         }
         Payload::Panel(PanelDrag::LibraryItem { library, kind: ItemKind::Text, item }) => {
-            run(app, "library.use", json!({"library": library, "kind": "text", "item": item, "center": [at.x, at.y]}))
+            // Typing in progress is an undo step of its own; the place is one in the text it leaves.
+            crate::panels::character::end_typing(app);
+            let mut params = json!({"library": library, "kind": "text", "item": item});
+            match type_place(app, at) {
+                Some(place) => {
+                    params["place"] = json!("inline");
+                    params["id"] = json!(place.id.0);
+                    params["start"] = json!(place.byte);
+                }
+                None => params["center"] = json!([at.x, at.y]),
+            }
+            run(app, "library.use", params)
         }
         Payload::Brush(key) if app.session.active().is_some_and(|st| (st.uid, st.reverts) == (key.doc, key.reverts)) => match hit() {
             None if brush_has_art(app, key) && no_art_at(app, at, zoom) => {
@@ -517,6 +551,28 @@ pub(crate) fn apply_drop(app: &mut VectorcraftApp, drop: &Dropped) -> Result<(),
 
 /// A command's result is no use to a drop.
 fn drop_value(_: Value) {}
+
+/// Where a library text dropped at document point `at` goes into the type there, as a click of the Type tool puts the
+/// caret; `None` where it is placed as an object of its own. The drop does not ask about fonts that aren't available, as
+/// that click does: the type keeps the fonts it names, as Place Inline leaves them.
+fn type_place(app: &mut VectorcraftApp, at: Point) -> Option<TypePlace> {
+    let view = app.view_info();
+    let mut places = std::mem::take(&mut app.canvas.type_places);
+    let place = app.session.with_tool_context(view, |cx| places.at(cx, at));
+    app.canvas.type_places = places;
+    place
+}
+
+/// [`type_place`] of the library text that a drag holds over the canvas shown in `rect` through `view`. With no such
+/// text the layouts kept for it go.
+fn held_text_place(app: &mut VectorcraftApp, ctx: &egui::Context, view: &CanvasView, rect: Rect) -> Option<TypePlace> {
+    let held = craft::ui::runtime::drag::dragging::<PanelDrag>(ctx);
+    let Some((_, at)) = held.filter(|(drag, at)| matches!(**drag, PanelDrag::LibraryItem { kind: ItemKind::Text, .. }) && rect.contains(*at)) else {
+        app.canvas.type_places = Default::default();
+        return None;
+    };
+    type_place(app, view.to_doc(at))
+}
 
 /// The id a paint or brush lands on: the path hit, a compound path as a whole.
 fn owner(app: &VectorcraftApp, hit: &vectorcraft_doc::hit::Hit) -> Result<u64, String> {
