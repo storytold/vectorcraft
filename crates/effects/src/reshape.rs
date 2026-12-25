@@ -1625,20 +1625,27 @@ pub(crate) fn outline_text_with_frame(n: &Node, drawn: bool) -> Option<Node> {
 /// ([`placed_inline`]), without its marks ([`unmark_inlines`]). A graphic whose symbol `doc` lacks,
 /// or that passes a limit, is left out.
 pub fn outline_text_with_graphics(doc: &Document, n: &Node) -> Option<Node> {
+    let mut art = outline_text_with_marked_graphics(doc, n)?;
+    if matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some())) {
+        unmark_inlines(&mut art);
+    }
+    Some(art)
+}
+
+/// [`outline_text_with_graphics`] with its marks ([`unmark_inlines`]).
+fn outline_text_with_marked_graphics(doc: &Document, n: &Node) -> Option<Node> {
     let NodeKind::Text(t) = &n.kind else { return None };
     if t.runs.iter().all(|r| r.inline.is_none()) {
         return outline_text(n);
     }
     let Some(frame) = InlineFrame::enter() else { return outline_text(n) };
-    let mut art = outline_text_as_drawn(doc, n, &frame)?;
-    unmark_inlines(&mut art);
-    Some(art)
+    outline_text_as_drawn(doc, n, &frame)
 }
 
-/// [`outline_text_with_graphics`], returning `None` if a limit left inline artwork out or its
-/// geometry effects were incomplete ([`INLINES_DROPPED`]).
+/// [`outline_text_with_graphics`] with its marks ([`unmark_inlines`]), returning `None` if a limit
+/// left inline artwork out or its geometry effects were incomplete ([`INLINES_DROPPED`]).
 pub fn outline_text_with_complete_graphics(doc: &Document, n: &Node) -> Option<Node> {
-    with_complete_inlines(|| outline_text_with_graphics(doc, n))
+    with_complete_inlines(|| outline_text_with_marked_graphics(doc, n))
 }
 
 /// [`outline_text`] with the type's inline graphics as instances of their symbols in `doc`

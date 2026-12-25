@@ -542,6 +542,52 @@ fn a_rendered_object_in_a_members_linked_mask_gives_its_group_the_warning() {
     }
 }
 
+/// An object that is edited itself, a group or a path, has the warning for its own linked opacity mask when a
+/// group around it has a geometry effect. Its own effects leave that mask as it is.
+#[test]
+fn a_rendered_object_in_an_objects_own_mask_gives_it_the_warning_of_the_group_around() {
+    let params = serde_json::json!({"depth": 60, "position": "isometricTop", "render": {"mode": "rendered", "quality": "low"}});
+    let rendered = square_with(4, vec![effect(crate::solids::EXTRUDE, params)]);
+    let path = || square_with(3, vec![]);
+    let group = || Node::group(NodeId(3), vec![Arc::new(square_with(5, vec![]))]);
+    for (what, object, linked, around, warning) in [
+        ("a group", group(), true, true, Some(crate::rendered::PATHS_ONLY)),
+        ("a path", path(), true, true, Some(crate::rendered::PATHS_ONLY)),
+        ("a group with an effect of its own only", with_effect(group(), offset_10()), true, false, None),
+        ("a group with a mask that is not linked", group(), false, true, None),
+        ("a hidden group", Node { visible: false, ..group() }, true, true, None),
+    ] {
+        let mut outer = Node::group(NodeId(10), vec![Arc::new(masked_by(object, rendered.clone(), linked))]);
+        outer.appearance.effects.extend(around.then(|| scaled(50.0)));
+        let mut d = doc();
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, outer).unwrap();
+        assert_eq!(crate::members_rendered_warning(&d, d.node(NodeId(3)).unwrap()).as_deref(), warning, "{what}");
+    }
+}
+
+/// A member with Crop Marks keeps its 3D effect past the group's effect, so it is baked as the image that the
+/// canvas draws, also in a group taken out of one whose effect reshapes paths alone. A member without them is
+/// baked as shaded faces there.
+#[test]
+fn a_rendered_member_with_crop_marks_keeps_its_image() {
+    let params = serde_json::json!({"depth": 60, "position": "isometricTop", "render": {"mode": "rendered", "quality": "low"}});
+    for marked in [false, true] {
+        let mut member = square_with(3, vec![effect(crate::solids::EXTRUDE, params.clone())]);
+        member.appearance.effects.extend(marked.then(|| effect(crate::CROP_MARKS, serde_json::json!({}))));
+        let kept = usize::from(marked);
+        assert_eq!(three_d_left(&drawn_group(&doc(), vec![member.clone()], offset_10())), kept, "crop marks: {marked}");
+
+        let mut d = doc();
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, Node::group(NodeId(10), vec![Arc::new(member)])).unwrap();
+        let baked = crate::bake_isolated_document(&d, &[true]).unwrap();
+        let mut images = 0;
+        baked.layers[0].walk(&mut |c| images += usize::from(matches!(c.kind, NodeKind::Image(_))));
+        assert_eq!(images, kept, "crop marks: {marked}");
+    }
+}
+
 /// The warning for an object in a linked opacity mask follows what is drawn: the mask of a symbol instance
 /// that draws the art of a 3D effect of its own shows the faces, a disabled mask inside a mask shows
 /// nothing, and the group's effects do not reach the mask of its clipping path or of a member whose 3D

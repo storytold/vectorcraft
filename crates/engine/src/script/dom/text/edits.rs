@@ -7,7 +7,8 @@
 //!   around the range decide its capitals, as they do for characters the Type tool selects.
 //! - `duplicate` and `move` put the text, with its attributes, before or after a text range or a
 //!   text frame of the same document: `PLACEBEFORE` and `PLACEATBEGINNING` at its start,
-//!   `PLACEAFTER`, `PLACEATEND` or no location at its end. `duplicate` without a relative object
+//!   `PLACEAFTER`, `PLACEATEND` or no location at its end. An insertion point can be the relative
+//!   object too, and every location is then the point itself. `duplicate` without a relative object
 //!   puts the copy directly after the range. No space or paragraph break is added.
 //! - Both give the range of the text in its new place. The range they were called on keeps its text
 //!   after `duplicate`, and is empty, where the text was, after `move`. A range that starts or ends
@@ -37,7 +38,7 @@ use vectorcraft_text::{FontDb, edit};
 use super::super::{
     Answer, CROSS_DOCUMENT, Described, Doc, Host, Item, Link, arg, command, edit_item_with, handle_of, item_of, method, named, returns, with_doc,
 };
-use super::lists::LAYOUT_CHARGE;
+use super::lists::{LAYOUT_CHARGE, this_point, this_story_point};
 use super::threads::{self, charged_frames, spans_of, story_text};
 use super::{How, Index, STALE_RANGE, range_ref, refuse_protected, text_of, text_placement};
 use crate::{DocState, NodeId};
@@ -87,6 +88,23 @@ pub(super) fn place_of(h: &Host, d: &Data) -> std::result::Result<Place, HostErr
     Ok(Place { whole, start, end })
 }
 
+/// The place of the insertion point `d` of a text frame or of a story, after text inserted at it.
+/// `None` for another object.
+fn point_place(h: &Host, d: &Data) -> std::result::Result<Option<Place>, HostError> {
+    let this = std::slice::from_ref(d);
+    let (whole, at) = if handle_of(d, "InsertionPoint").is_some() {
+        let p = this_point(h, this)?;
+        (whole(h, p.item, false)?, p.start)
+    } else if handle_of(d, "StoryInsertionPoint").is_some() {
+        let (p, _) = this_story_point(h, this)?;
+        (whole(h, p.story, true)?, p.start)
+    } else {
+        return Ok(None);
+    };
+    let at = whole.before + whole.index.byte(at, true);
+    Ok(Some(Place { whole, start: at, end: at }))
+}
+
 /// The place of the text range `this`.
 pub(super) fn this_place(h: &Host, a: &[Data]) -> std::result::Result<Place, HostError> {
     match arg(a, 0) {
@@ -95,8 +113,11 @@ pub(super) fn this_place(h: &Host, a: &[Data]) -> std::result::Result<Place, Hos
     }
 }
 
-/// The place of `relativeObject`: a text range, or a text frame's whole text.
+/// The place of `relativeObject`: a text range, a text frame's whole text, or an insertion point.
 fn relative_place(h: &Host, d: &Data) -> std::result::Result<Place, HostError> {
+    if let Some(place) = point_place(h, d)? {
+        return Ok(place);
+    }
     place_of(h, d).map_err(|e| match e {
         HostError::Type(_) => HostError::Type("relativeObject must be a TextRange or a TextFrame".into()),
         e => e,
