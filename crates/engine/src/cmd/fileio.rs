@@ -109,6 +109,7 @@ use load::err;
 pub(crate) use load::import_svg;
 pub(crate) use load::is_placeholder;
 pub(crate) use load::is_raster_image;
+pub(crate) use load::open_stored;
 pub(crate) use load::page_or_editing_data;
 pub(crate) use load::samples_png;
 pub(crate) use load::source;
@@ -141,7 +142,7 @@ pub(crate) use save::save as save_document;
 pub use save::{
     SAVE_FORMATS, SaveJob, SaveMode, SavePlan, SavedFile, StreamWrite, TEMPLATE_FORMATS, dialog_folder, documents_dialog_folder, export_folder,
     file_reads, leave_out_unreadable_save_paths, reads_option as save_reads_option, remembered_save_options, save_filters, save_format, save_job,
-    save_plan, save_with, stamp_save_dates, template_filters, templates_dialog_folder, templates_folder,
+    save_plan, save_with, saves_library_graphic, stamp_save_dates, template_filters, templates_dialog_folder, templates_folder,
 };
 pub(crate) use screens::{
     PARAM_KEYS as SCREEN_PARAM_KEYS, REMEMBER_ONLY as SCREEN_EXPORT_REMEMBER_ONLY, ROW_KEYS as SCREEN_ROW_KEYS,

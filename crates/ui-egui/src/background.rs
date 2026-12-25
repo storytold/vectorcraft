@@ -958,13 +958,21 @@ pub fn wait_all(app: &mut VectorcraftApp) {
 }
 
 /// [`wait_all`] for work of the document in front, which is in front again afterwards, also when the
-/// queued work of another document asks something.
-fn wait_all_behind(app: &mut VectorcraftApp) {
+/// queued work of another document asks something → that document, which had come to the front.
+pub(crate) fn wait_all_behind(app: &mut VectorcraftApp) -> Option<u64> {
     let front = app.session.active().map(|d| d.uid);
     wait_all(app);
-    if let Some(front) = front
-        && app.session.active().is_none_or(|d| d.uid != front)
-        && let Some(index) = app.session.documents().iter().position(|d| d.uid == front)
+    let asks = app.session.active().map(|d| d.uid).filter(|asks| Some(*asks) != front);
+    if let Some(front) = front {
+        bring_to_front(app, front);
+    }
+    asks
+}
+
+/// Bring document `uid` to the front, when it is still open.
+pub(crate) fn bring_to_front(app: &mut VectorcraftApp, uid: u64) {
+    if app.session.active().is_none_or(|d| d.uid != uid)
+        && let Some(index) = app.session.documents().iter().position(|d| d.uid == uid)
     {
         app.session.set_active(index);
     }

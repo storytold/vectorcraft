@@ -24,7 +24,8 @@ use serde_json::{Value, json};
 use vectorcraft_brush::Brush;
 use vectorcraft_color::Swatch;
 use vectorcraft_doc::{
-    Document, GraphDesign, GraphicStyle, ImageBlob, Node, NodeId, NodeKind, PatternDef, Selection, Symbol, TextObject, TextStyleDef, TypeFragment,
+    ColorMode, Document, EmptyInstances, GraphDesign, GraphicStyle, ImageBlob, Node, NodeId, NodeKind, PatternDef, Selection, Symbol, TextObject,
+    TextStyleDef, TypeFragment,
 };
 
 #[cfg(feature = "craft-objects")]
@@ -95,6 +96,41 @@ fn process_tag() -> u64 {
         h.finish()
     });
     *TAG
+}
+
+/// Whether `layer` changes how its art draws: hidden, clipping, transparent, masked, or with fills,
+/// strokes or effects of its own.
+fn layer_looks(layer: &Node) -> bool {
+    let plain = Node::new(layer.id, NodeKind::Group { children: vec![], clip: false });
+    !layer.visible
+        || matches!(layer.kind, NodeKind::Layer { clip: true, .. })
+        || layer.opacity != plain.opacity
+        || layer.blend != plain.blend
+        || layer.isolate != plain.isolate
+        || layer.knockout != plain.knockout
+        || layer.knockout_shape != plain.knockout_shape
+        || !layer.appearance.items.is_empty()
+        || !layer.appearance.effects.is_empty()
+        || layer.extras().mask.is_some()
+}
+
+/// `layer` as an unlocked group of its art, its sublayers as groups too, without ruler guides.
+/// `None` for a template layer and one without art.
+fn layer_as_group(layer: &Node) -> Option<Node> {
+    let NodeKind::Layer { children, clip, template: false, .. } = &layer.kind else { return None };
+    let art: Vec<Arc<Node>> = children
+        .iter()
+        .filter(|c| !c.is_ruler_guide())
+        .filter_map(|c| if c.is_layer() { layer_as_group(c).map(Arc::new) } else { Some(c.clone()) })
+        .collect();
+    if art.is_empty() {
+        return None;
+    }
+    let mut group = layer.clone();
+    group.kind = NodeKind::Group { children: art, clip: *clip };
+    // A layer is locked to protect its art while the document is edited.
+    group.locked = false;
+    Some(group)
 }
 
 /// What Copy puts on the internal clipboard: the objects and every document resource they use.
@@ -503,13 +539,73 @@ impl Clipboard {
         notes
     }
 
+    /// The art of `src` as it draws, with its resources: the contents of each top-level layer, or
+    /// the layer as a group when it is hidden, clips its art or has a look of its own
+    /// ([`layer_looks`]). Sublayers become groups. Template layers, empty layers and ruler guides
+    /// are left out.
+    pub(crate) fn from_layers(src: &Document) -> Self {
+        let mut nodes = vec![];
+        for layer in &src.layers {
+            let Some(group) = layer_as_group(layer) else { continue };
+            if layer_looks(layer) {
+                nodes.push(group);
+            } else {
+                nodes.extend(group.children().into_iter().flatten().map(|c| (**c).clone()));
+            }
+        }
+        Self::gather(src, nodes)
+    }
+
     /// Union of the objects' visual bounds, with symbol instances measured by the art of the
     /// symbols the clipboard holds.
     pub fn bounds(&self) -> Option<Rect> {
-        let mut d = Document::new(100.0, 100.0);
-        d.symbols = self.symbols.clone();
+        let d = self.symbols_document();
         let symbols = d.symbol_boxes();
         self.nodes.iter().filter_map(|n| n.visual_bounds_with(&symbols)).reduce(|a, b| a.union(b))
+    }
+
+    /// [`Self::bounds`] without the hidden objects, the template layers, the guides, the symbol
+    /// instances whose symbols draw nothing and the clip groups that show no art, those in groups and symbols too. An
+    /// instance whose overrides take a paint away is measured by its art without that paint. `None`
+    /// when nothing else is left.
+    pub(crate) fn shown_bounds(&self) -> Option<Rect> {
+        let mut d = self.symbols_document();
+        let mut empty = EmptyInstances::new(&d, &self.nodes);
+        let art: Vec<Node> = self
+            .nodes
+            .iter()
+            .filter(|n| !n.is_guide())
+            .map(|n| {
+                let n = empty.hidden_in(n);
+                n.without_guides().unwrap_or_else(|| n.into_owned())
+            })
+            .collect();
+        let (symbols, made) = empty.into_symbols();
+        d.symbols = symbols;
+        for (name, of) in made {
+            SymbolOptions::of(&d, &of).give(&mut d, &name);
+        }
+        let symbols = d.symbol_boxes();
+        art.into_iter()
+            .filter_map(|n| {
+                // Pruned as the member of a plain group, so that the object itself is left out when it
+                // is hidden or shows no art.
+                let group = Node::group(NodeId(0), vec![Arc::new(n)]);
+                let shown = vectorcraft_doc::without_hidden_members(&group, false).unwrap_or(group);
+                shown.children()?.first()?.visual_bounds_with(&symbols)
+            })
+            .reduce(|a, b| a.union(b))
+    }
+
+    /// A document that holds only the clipboard's symbols, with their Symbol Options, to measure
+    /// their instances with.
+    fn symbols_document(&self) -> Document {
+        let mut d = Document::new(100.0, 100.0);
+        d.symbols = self.symbols.clone();
+        for (name, options) in &self.symbol_options {
+            options.give(&mut d, name);
+        }
+        d
     }
 
     /// The swatch name conflicts pasting into `st` raises, as (pasted, document) swatches: none
@@ -576,6 +672,28 @@ impl Clipboard {
         if d.has_beyond_canvas(vectorcraft_doc::CanvasKind::Standard) {
             d.canvas = vectorcraft_doc::CanvasKind::Infinite;
         }
+        d
+    }
+
+    /// [`Self::to_document`] in color `mode`, with the swatches and graphic styles a new document of
+    /// that mode starts with. The clipboard's own take the place of those with their name or, for a
+    /// style, its id, so a link in the art has one swatch or style to find.
+    pub(crate) fn document_in(&self, mode: ColorMode) -> Document {
+        let mut d = self.to_document();
+        let new = Document::new_with_mode(100.0, 100.0, mode);
+        let names: BTreeSet<&str> = self.swatches.iter().map(|x| x.name.as_str()).collect();
+        let mut swatches = new.swatches.to_vec();
+        swatches.retain(|x| !names.contains(x.name.as_str()));
+        swatches.extend(self.swatches.iter().cloned());
+        let mut groups = new.swatch_groups.to_vec();
+        groups.iter_mut().for_each(|g| g.swatches.retain(|x| !names.contains(x.name.as_str())));
+        let mut styles = new.graphic_styles.to_vec();
+        styles.retain(|x| !self.graphic_styles.iter().any(|own| own.id == x.id || own.name == x.name));
+        styles.extend(self.graphic_styles.iter().cloned());
+        d.color_mode = mode;
+        d.swatches = swatches.into();
+        d.swatch_groups = groups.into();
+        d.graphic_styles = styles.into();
         d
     }
 

@@ -256,7 +256,7 @@ impl Node {
     }
 
     /// [`Node::shows_art`] for an object its container draws, whatever its own visibility.
-    fn shows_drawn_art(&self) -> bool {
+    pub(crate) fn shows_drawn_art(&self) -> bool {
         if self.is_guide() {
             return false;
         }

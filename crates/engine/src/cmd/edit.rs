@@ -2066,7 +2066,11 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
     let placements: Vec<Affine> = match (mode, boards) {
         (_, Some((_, dv))) => vec![Affine::translate(dv)],
         (PasteMode::Offset | PasteMode::Library | PasteMode::Drag, None) => vec![match point_param(p, "center") {
-            Some(c) => clip.bounds().map_or(Affine::IDENTITY, |b| Affine::translate(c - b.center())),
+            Some(c) => {
+                // A graphic is centered by the art that shows, which its size and thumbnail measure.
+                let shown = if mode == PasteMode::Library { clip.shown_bounds() } else { None };
+                shown.or_else(|| clip.bounds()).map_or(Affine::IDENTITY, |b| Affine::translate(c - b.center()))
+            }
             None => Affine::translate((number_or(p, "dx", off, mode.label())?, number_or(p, "dy", off, mode.label())?)),
         }],
         (PasteMode::AllArtboards, None) => {

@@ -107,6 +107,7 @@ pub(super) fn opens_or_activates(id: &str) -> bool {
             | "file.newFromTemplate"
             | "edit.newDocumentFromState"
             | "file.newProfiles.edit"
+            | "library.editGraphic"
             | "stroke.arrowheads.edit"
             | "threeD.bevels.edit"
             | "addon.document.batchTraceFolder"
@@ -221,6 +222,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
     // The documents as they are now, whole: what a failed step brings back. Their art, history,
     // file, format and saved state share their data with the open ones until a step changes them.
     let start = s.docs.clone();
+    let graphic_saves = s.libraries.saves();
     let active = s.active;
     // A font scan may reflow the Type selection into another frame. On error the old drawing
     // comes back, but the available fonts do not. Keep the original tool range for that rollback.
@@ -253,7 +255,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
         }
         Err(e) => {
             s.swatch_renames = swatch_renames;
-            roll_back(s, start, &stash.docs);
+            roll_back(s, start, &stash.docs, graphic_saves);
             // The undo groups begun before the batch that a step canceled are open again, with their entries.
             if let Some(journal) = stash.journal {
                 s.journal.put_back(journal);
@@ -463,7 +465,7 @@ fn discard_batch(s: &mut Session, p: &Value) -> Result<Value> {
     let uid = s.doc()?.uid;
     // What a failed step brings back, as a failed batch does: the documents and the session-level
     // state the steps may change.
-    let (start, active, journaled) = (s.docs.clone(), s.active, s.journal.len());
+    let (start, active, journaled, graphic_saves) = (s.docs.clone(), s.active, s.journal.len(), s.libraries.saves());
     let saved = (
         s.paint.clone(),
         s.fill_active,
@@ -537,7 +539,7 @@ fn discard_batch(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Err(e) => {
             s.swatch_renames = swatch_renames;
-            roll_back(s, start, &[]);
+            roll_back(s, start, &[], graphic_saves);
             if let Some(mut trail) = style_trail {
                 trail.resources_scanned = s.script_style_trail.resources_scanned;
                 s.script_style_trail = trail;
@@ -933,12 +935,19 @@ fn selection_step_group(id: &str, group: Option<u64>) -> BatchStepGroups {
 /// history, file, format and saved state again (#1697: undoing the batch's interaction alone left
 /// a Save As step's new file and an Undo step's history in place). Files the steps wrote stay
 /// written. Lock Guides, Lock Slices and Hide Slices stay as the steps left them, and the guides
-/// and slices they keep from being selected are deselected.
-fn roll_back(s: &mut Session, start: Vec<DocState>, stash: &[DocState]) {
+/// and slices they keep from being selected are deselected. `graphic_saves` is the count of saves to
+/// library graphics before the batch.
+fn roll_back(s: &mut Session, start: Vec<DocState>, stash: &[DocState], graphic_saves: u64) {
     let open = std::mem::take(&mut s.docs);
     s.docs = start;
     for st in &mut s.docs {
         let (mut newest, mut rollbacks, mut replaced) = (st.revision, st.rollbacks, false);
+        // The library keeps what a step saved to it, from this document or from another one opened
+        // from the same graphic, and stays without a graphic a step deleted, so the restored document
+        // of that graphic holds art that is saved nowhere.
+        if s.libraries.opened(st) && !s.libraries.holds_art_of(st, graphic_saves) {
+            st.mark_unsaved();
+        }
         for reached in open.iter().chain(stash).filter(|d| d.uid == st.uid) {
             newest = newest.max(reached.revision);
             rollbacks = rollbacks.max(reached.rollbacks);

@@ -821,6 +821,27 @@ mod tests {
         app.session.active().map(|d| d.uid)
     }
 
+    /// Closing a changed document that `library.editGraphic` opened asks, and Save puts the art back
+    /// into the library without asking for a file.
+    #[test]
+    fn save_in_the_close_question_puts_a_library_graphic_back() {
+        let mut app = app();
+        new_doc(&mut app, true);
+        app.run("library.create", json!({"name": "Brand"})).unwrap();
+        app.run("select.all", json!({})).unwrap();
+        app.run("library.add", json!({"kind": "graphic", "name": "Logo"})).unwrap();
+        let width = |app: &VectorcraftApp| app.session.libraries.get("Brand").unwrap().graphics[0].width;
+        let before = width(&app);
+        app.run("library.editGraphic", json!({"item": "Logo"})).unwrap();
+        app.run("shape.rectangle", json!({ "x": 60, "y": 0, "width": 10, "height": 10 })).unwrap();
+        let (ctx, picker) = ready_with_picks(&mut app);
+        assert_eq!(app.run("file.close", json!({})).unwrap(), json!({"pending": KIND}));
+        answer(&mut app, &ctx, CloseAnswer::Save);
+        assert!(picker.requests().is_empty(), "no save panel");
+        assert_eq!(docs(&app), 1, "the saved document is closed");
+        assert!(width(&app) > before, "the library has the edited art");
+    }
+
     #[test]
     fn svg_source_close_guards_clean_documents_with_current_and_parked_drafts() {
         for command in ["file.close", "file.closeAll", "app.quit", "window close"] {

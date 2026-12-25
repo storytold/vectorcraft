@@ -1840,6 +1840,30 @@ pub fn open_template(s: &mut Session, name: &str, bytes: &[u8], path: Option<&st
     Ok(reply)
 }
 
+/// The native document `bytes`, which something other than a file holds (a library), as a new
+/// active document called `title`, without a file of its own and without unsaved changes →
+/// [`open_bytes`]'s result.
+pub(crate) fn open_stored(s: &mut Session, title: &str, bytes: &[u8]) -> Result<Value> {
+    let opts = LoadOptions::default();
+    let mut loaded = load_with("Stored.vectorcraft", bytes, &opts)?;
+    if loaded.format.id != "vectorcraft" {
+        return Err(err("not a VectorCraft document"));
+    }
+    loaded.doc.template = false;
+    loaded.doc.title = title.to_string();
+    loaded.doc.metadata.title = None;
+    let base = crate::cmd::links::LinkBase::file(None);
+    let links = crate::cmd::links::resolve(&mut loaded.doc, base, s.prefs.update_links == "automatically", s.prefs.low_res_proxy_eps);
+    vectorcraft_doc::cancel::check()?;
+    clear_resolved_link_warnings(&mut loaded);
+    for note in Session::refresh_text_bounds(&mut loaded.doc) {
+        if !loaded.warnings.contains(&note) {
+            loaded.warnings.push(note);
+        }
+    }
+    open_loaded(s, loaded, links, None, &opts, false, false)
+}
+
 /// Make a loaded file the new active document; `links` is what became of its linked files, `opts`
 /// are the options it was read with, and `policy_changed` says whether the color management
 /// policies changed it (it then opens with unsaved changes).
