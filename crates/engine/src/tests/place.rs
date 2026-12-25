@@ -629,6 +629,40 @@ fn a_file_read_for_a_parent_whose_kept_preview_was_rolled_back_is_not_placed() {
     assert!(snapshot(&s) == before, "nothing placed, selected or journaled");
 }
 
+/// An undo group's one step can enter symbol editing and make a group outside the symbol's layer.
+/// Leaving symbol editing with no change takes that step back: a file read for the group goes nowhere,
+/// even when a new group has its id.
+#[test]
+fn a_file_read_for_a_parent_made_in_the_step_that_entered_symbol_editing_is_not_placed_after_leaving() {
+    for previewed in [false, true] {
+        let mut s = session();
+        s.execute("shape.rectangle", &json!({"x": 100, "y": 50, "width": 80, "height": 40})).unwrap();
+        let instance = s.execute("symbol.new", &json!({"name": "Box"})).unwrap()["id"].clone();
+        let outside = json!({"parent": s.doc().unwrap().doc.default_layer().unwrap().0});
+        s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+        s.execute("symbol.edit", &json!({"id": instance})).unwrap();
+        let parent = if previewed {
+            s.begin_interaction("Group").unwrap();
+            s.preview("object.newGroup", &outside).unwrap()["id"].clone()
+        } else {
+            s.execute("object.newGroup", &outside).unwrap()["id"].clone()
+        };
+        let read = read_for(&mut s, &parent);
+        if previewed {
+            s.commit_interaction().unwrap();
+        }
+        s.execute("symbol.exitEditing", &json!({})).unwrap();
+        s.execute("edit.undoGroup.end", &json!({})).unwrap();
+        assert!(s.doc().unwrap().doc.node(NodeId(parent.as_u64().unwrap())).is_none(), "previewed {previewed}: the group is gone");
+        let taken = (0..10).any(|_| s.execute("object.newGroup", &json!({})).unwrap()["id"] == parent);
+        assert!(taken, "previewed {previewed}: a new group takes the id");
+        let before = snapshot(&s);
+        let err = s.place_read(read).unwrap_err();
+        assert!(err.to_string().contains("the id may name another layer or group"), "previewed {previewed}: {err}");
+        assert!(snapshot(&s) == before, "previewed {previewed}: nothing placed, selected or journaled");
+    }
+}
+
 /// Every open document with its art, selection and undo steps, and the journal, tool and tool
 /// options: what a refused hand-off leaves as it was.
 type Snapshot = (Vec<(u64, Arc<vectorcraft_doc::Document>, Vec<NodeId>, usize)>, usize, &'static str, Value);

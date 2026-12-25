@@ -178,6 +178,9 @@ pub struct DocState {
     /// Advances when Undo, Redo or a canceled undo group restores an older document snapshot. The same node ID can name different objects
     /// across that boundary.
     pub history_restores: u64,
+    /// Advances when leaving symbol editing with no change takes back the step that entered it, with
+    /// everything else that step made.
+    pub(crate) symbol_entries_taken_back: u64,
     /// Identity stamps for recorded SVG Source targets, kept through ordinary deletion for Undo.
     pub(crate) svg_source_targets: std::collections::BTreeMap<NodeId, u64>,
     /// `Weak`s to the selection snapshots of canceled interactions ([`crate::Session::cancel_interaction`]) that
@@ -703,6 +706,7 @@ impl DocState {
             exports_started: 0,
             exports_remembered: 0,
             history_restores: 0,
+            symbol_entries_taken_back: 0,
             svg_source_targets: Default::default(),
             canceled_interactions: Vec::new(),
             rollbacks: 0,
