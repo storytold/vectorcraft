@@ -4293,6 +4293,7 @@ fn copied_raster_art(
         copy_art(&mut art, m, copies, scaling, max, &room);
         if let Some((_, complete)) = check.as_mut()
             && art.children().map_or(0, Vec::len) <= copies
+            && !vectorcraft_doc::live::copies_left_out()
         {
             **complete = false;
         }
@@ -5773,9 +5774,11 @@ struct Ran {
 }
 
 impl Ran {
-    /// Nothing in the art kept its shape or made fewer copies, and every linked mask in it moved.
+    /// Nothing in the art kept its shape or made fewer copies, and every linked mask in it moved. Copies
+    /// that a writer has no room for ([`vectorcraft_doc::live::copies_left_out`]) are missing from the
+    /// art and its masks alike, so they don't count.
     fn complete(&self) -> bool {
-        !self.kept && !self.masks && !self.short
+        !self.kept && !self.masks && (!self.short || vectorcraft_doc::live::copies_left_out())
     }
 }
 
@@ -6812,10 +6815,10 @@ fn without_empty_subpaths(n: &mut Node) -> usize {
 /// anchors ([`without_empty_subpaths`]). The copies stop where [`copy_leaf`]'s would, before they pass
 /// `budget` or add more nodes than `room` holds, the art of opacity masks counted, and what they and
 /// the group around the original add is taken off `room` ([`copy_room`]). They also stop where there is
-/// no room for their anchors ([`vectorcraft_doc::live::with_copy_room`]). Fewer copies than asked of
-/// art that has bounds fail an evaluation that requires whole effects ([`crate::try_whole_effects`]).
-/// A Shaper group's original shapes are not copied, and its art is no Shaper group
-/// ([`crate::group::drop_shaper_sources`]). Returns what the art costs after.
+/// no room for their anchors ([`vectorcraft_doc::live::with_copy_room`]). For any other reason, fewer
+/// copies than asked of art that has bounds fail an evaluation that requires whole effects
+/// ([`crate::try_whole_effects`]). A Shaper group's original shapes are not copied, and its art is no
+/// Shaper group ([`crate::group::drop_shaper_sources`]). Returns what the art costs after.
 fn copy_art(art: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc::Scaling, budget: Budget, room: &Cell<isize>) -> Budget {
     copy_art_counting(art, m, copies, scaling, budget, (room, 0))
 }
@@ -6877,7 +6880,7 @@ fn copy_art_counting(
         made = made.plus(cost);
         room.set(room.get() - room_for(one));
     }
-    if placements.len() < copies && drawn.geometric_bounds().is_some() {
+    if placements.len() < copies && drawn.geometric_bounds().is_some() && !vectorcraft_doc::live::copies_left_out() {
         crate::note_incomplete_effect();
     }
     // The last copy is the lowest.
@@ -6956,8 +6959,9 @@ fn room_for(nodes: usize) -> isize {
 /// more nodes than `room` holds, the art of masks counted, and `leaf` stays as it is when `room` holds
 /// no copy of it. The nodes of the copies of any leaf and of the group that holds them are taken off
 /// `room` ([`copy_room`]). The effects `kept` names keep their values on each copy, before its cost is
-/// counted ([`keep_listed`]). Fewer copies than asked of a path that is not empty fail an evaluation
-/// that requires whole effects ([`crate::try_whole_effects`]). Returns what the copies cost, the original included.
+/// counted ([`keep_listed`]). Fewer copies than asked of a path that is not empty, for another reason
+/// than that there is no room for their anchors, fail an evaluation that requires whole effects
+/// ([`crate::try_whole_effects`]). Returns what the copies cost, the original included.
 fn copy_leaf(
     leaf: &mut Node,
     path: &PathData,
@@ -7021,7 +7025,7 @@ fn copy_leaf(
         made = made.plus(cost);
         room.set(room.get() - room_for(one));
     }
-    if placements.len() <= copies && !path.is_empty() {
+    if placements.len() <= copies && !path.is_empty() && !vectorcraft_doc::live::copies_left_out() {
         crate::note_incomplete_effect();
     }
     // The copies become nodes of their own under a group with the object's id and name, the object

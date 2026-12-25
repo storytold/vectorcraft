@@ -402,9 +402,10 @@ impl Profile {
 
 /// `shapes` and the copies of them that Transform effect `step` makes as shapes of their own, the
 /// last copy lowest and all without empty subpaths ([`drop_empty_subpaths`]), as flat art draws them.
-/// `None` when no paint differs from copy to copy, when a copy would be too far off to draw
-/// ([`within_reach`]), and when the shapes would pass `room` or the budget of geometry effects
-/// together.
+/// Without room for the anchors of the copies ([`vectorcraft_doc::live::with_copy_room`]), `shapes`
+/// alone, which keep the places of their gradients and patterns. `None` when no paint differs from copy
+/// to copy, when a copy would be too far off to draw ([`within_reach`]), and when the shapes would pass
+/// `room` or the budget of geometry effects together.
 fn copies_apart(shapes: &[Profile], step: Move, room: Room) -> Option<Vec<Profile>> {
     if step.copies == 0 || room.most == 0 || !shapes.iter().any(|s| s.differs_by_copy(step.patterns, room.drawn)) {
         return None;
@@ -432,6 +433,15 @@ fn copies_apart(shapes: &[Profile], step: Move, room: Room) -> Option<Vec<Profil
         }
         layers.push(layer);
         map = step.map * map;
+    }
+    let held = shapes.iter().map(|s| s.path.anchor_count()).fold(0usize, usize::saturating_add);
+    if !vectorcraft_doc::live::copies_fit(held.saturating_mul(step.copies)) {
+        let alone = |s: &Profile| {
+            let mut one = s.settled();
+            drop_empty_subpaths(&mut one.path);
+            one
+        };
+        return Some(shapes.iter().map(alone).collect());
     }
     // Only when every copy passed: copies that end up in one outline take nothing from the limit.
     if !vectorcraft_doc::live::reserve_placement_work(|| count) {

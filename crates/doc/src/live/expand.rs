@@ -1986,17 +1986,20 @@ pub fn reserve_placement_work(count: impl FnOnce() -> usize) -> bool {
     !PlacementBudget::active() || (!PlacementBudget::refused() && PlacementBudget::reserve(count()))
 }
 
-/// Run `attempt`, whose result is dropped when it is `Err`: the placement work, the generated objects and
-/// the work of distorted Repeaters ([`with_distorted_repeater_work`]) it used, and the refusals it met,
-/// are then taken back, so another evaluation has what it had.
+/// Run `attempt`, whose result is dropped when it is `Err`: the placement work, the generated objects,
+/// the work of distorted Repeaters ([`with_distorted_repeater_work`]) and the room for copies
+/// ([`super::with_copy_room`]) it used, and the refusals it met, are then taken back, so another
+/// evaluation has what it had.
 pub fn undoing_failed_work<T, E>(attempt: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
     let before = (PLACEMENT_BUDGET.get(), GENERATED_LEFT.get(), GENERATION_REFUSALS.get(), REPEATER_WORK.get());
+    let copies = super::copies::CopyRoom::now();
     let out = attempt();
     if out.is_err() {
         PLACEMENT_BUDGET.set(before.0);
         GENERATED_LEFT.set(before.1);
         GENERATION_REFUSALS.set(before.2);
         REPEATER_WORK.set(before.3);
+        copies.put_back();
     }
     out
 }

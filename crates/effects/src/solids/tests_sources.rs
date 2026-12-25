@@ -285,6 +285,28 @@ fn the_copies_of_a_transform_effect_keep_their_own_gradients_and_patterns() {
     }
 }
 
+/// Without room for the anchors of its copies, a shape under a 3D effect is alone and keeps the place of
+/// its gradient. The square has 4 anchors and its two copies 8.
+#[test]
+fn copies_without_room_leave_a_3d_shape_its_own_gradient() {
+    use vectorcraft_doc::live::{CopiesMade, with_copy_room, without_copies};
+    let n = with(with(filled_square(red_to_blue()), "distort.transform", json!({"moveH": 150.0, "copies": 2})), EXTRUDE, json!({}));
+    let starts = || {
+        let made = three_d_meshes(&n).unwrap();
+        let start = |m: &SolidMesh| match &m.paint.as_ref()?.paint {
+            Paint::Gradient(g) => Some(g.geom?.start.x),
+            _ => None,
+        };
+        let mut starts: Vec<Option<f64>> = made.iter().map(start).collect();
+        starts.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        starts
+    };
+    let whole = vec![Some(100.0), Some(250.0), Some(400.0)];
+    assert_eq!(with_copy_room(8, starts), (whole, CopiesMade { copied: true, cut: false }));
+    assert_eq!(with_copy_room(7, starts), (vec![Some(100.0)], CopiesMade { copied: false, cut: true }));
+    assert_eq!(without_copies(starts), vec![Some(100.0)]);
+}
+
 /// A paint whose place an effect leaves unknown is one color, and the mesh tells that it is: a
 /// freeform gradient that an effect moves, the copies of a Transform effect past the limit or under
 /// Extrude & Bevel (Classic), and copies on the fill that carries the 3D effect.

@@ -77,6 +77,25 @@ pub(crate) fn copy_room_limited() -> bool {
     ROOM.get().is_some()
 }
 
+/// Whether this evaluation has left copies out, as they didn't fit ([`with_copy_room`]) or as it makes
+/// none ([`without_copies`]). Fewer copies than an effect asks for are then no fault of the effect.
+pub fn copies_left_out() -> bool {
+    ROOM.get().is_some_and(|room| room.made.cut)
+}
+
+/// The room for copies at one time, to put back when what was made since is dropped.
+pub(super) struct CopyRoom(Option<Room>);
+
+impl CopyRoom {
+    pub(super) fn now() -> Self {
+        Self(ROOM.get())
+    }
+
+    pub(super) fn put_back(self) {
+        ROOM.set(self.0);
+    }
+}
+
 /// Whether an effect may make one more copy, with which its copies hold `anchors` anchors in all.
 pub fn copies_fit(anchors: usize) -> bool {
     allow(|| anchors, |room| anchors <= room.each)
@@ -176,5 +195,23 @@ mod tests {
         let counted = || without_copies(|| usize::from(copies_fit(0)) + 6);
         let (taken, made) = with_copy_room(3, || (0..5).filter(|_| take_copy(counted)).count());
         assert_eq!((taken, made), (2, CopiesMade { copied: true, cut: true }), "two copies of 6 anchors in 4 times 3");
+    }
+
+    /// An evaluation that is dropped gives back the room its copies took, and the copies it left out
+    /// don't count. One that is kept does not.
+    #[test]
+    fn dropped_work_gives_back_the_room_for_copies() {
+        let room = 10 * EXPANSIONS;
+        let (_, made) = with_copy_room(10, || {
+            let dropped = super::super::undoing_failed_work(|| {
+                assert!(take_copy(|| room) && !take_copy(|| 1) && copies_left_out());
+                Err::<(), ()>(())
+            });
+            assert!(dropped.is_err() && !copies_left_out());
+            assert_eq!(super::super::undoing_failed_work(|| take_copy(|| room).then_some(()).ok_or(())), Ok(()), "all of it was given back");
+            assert!(!take_copy(|| 1) && copies_left_out());
+        });
+        assert_eq!(made, CopiesMade { copied: true, cut: true });
+        assert!(!copies_left_out());
     }
 }

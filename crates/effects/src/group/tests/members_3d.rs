@@ -659,6 +659,23 @@ fn an_effect_that_cannot_be_applied_in_full_leaves_the_3d_effects_after_the_grou
     assert_eq!(format!("{art:?}"), format!("{:?}", keeping_three_d_members(draw)));
 }
 
+/// Copies that a writer has no room for are no failure of the group's effect: the members' 3D art is drawn
+/// once, before it, and the group has no copies.
+#[test]
+fn copies_without_room_leave_the_3d_art_of_members_before_the_groups_effects() {
+    let d = doc();
+    let copied = effect("distort.transform", serde_json::json!({"moveH": 200, "copies": 2}));
+    let draw = || built(|| drawn_group(&d, vec![square_with(1, vec![extrude()])], copied.clone()));
+    let source = own_box(&d, &square_with(1, vec![extrude()]));
+    let (count, art) = vectorcraft_doc::live::without_copies(draw);
+    assert_eq!((count, three_d_left(&art)), (1, 0), "the attempt that draws the members first is kept");
+    let drawn = drawn_bounds(&art).unwrap();
+    assert!((drawn.width() - source.width()).abs() < 1e-6, "{drawn:?} from {source:?}");
+    let (count, whole) = draw();
+    assert_eq!((count, three_d_left(&whole)), (1, 0));
+    assert!((drawn_bounds(&whole).unwrap().width() - source.width() - 400.0).abs() < 1e-6, "two copies, 200 pt apart");
+}
+
 /// Export applies the effects as the canvas does, with an id of its own for each piece of the 3D art of each
 /// Transform copy, and type that the group's Transform only moves stays type.
 #[test]

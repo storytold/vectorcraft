@@ -1343,7 +1343,7 @@ fn placed_art(effects: &[Effect], at: &[usize], geometry: &dyn Fn(&[Effect]) -> 
             art.transform(m);
         } else {
             let made = art.copy(&p, b, (m, copies), seed);
-            if made < copies {
+            if made < copies && !vectorcraft_doc::live::copies_left_out() {
                 crate::note_incomplete_effect();
             }
             let placed = maps.clone();
