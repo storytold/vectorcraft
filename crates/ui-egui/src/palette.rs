@@ -217,8 +217,9 @@ fn drafts() -> Vec<Draft> {
     // script of the Scripts folder runs from File › Scripts, by its path. The palette's own toggle
     // is no result ([`PALETTE_TOGGLE`]). A UI command that wraps an engine command, or has an
     // engine command's id, takes that command's menu path, so a search for the path still finds it.
+    // A UI command that only answers when it runs with no params is no result either.
     let skipped = ["plugin.dialog", crate::scripts_menu::COMMAND, PALETTE_TOGGLE];
-    for c in menus::UI_COMMANDS.iter().filter(|c| !skipped.contains(&c.0)) {
+    for c in menus::UI_COMMANDS.iter().filter(|c| !skipped.contains(&c.0) && !crate::shortcut_editor::UI_ANSWERS.contains(&c.0)) {
         let engine = WRAPPED.iter().find(|(_, ui)| *ui == c.0).map_or(c.0, |(engine, _)| *engine);
         let engine = vectorcraft_engine::find_command(engine);
         let path = engine.map(|e| e.menu.join(" › ")).unwrap_or_default();
@@ -2114,6 +2115,29 @@ mod tests {
         assert_eq!(undo(&app), before + 1, "{}", app.ui.status);
     }
 
+    /// UI commands that only answer without params are no results: List Tutorials, a query, and Set Workspace Units, whose
+    /// dialog's command, Workspace Options…, stays one. A pick of Playback Options opens its dialog, which the command run
+    /// directly does not, and a pick of AI Integrations in a window without that Preferences page says why.
+    #[test]
+    fn a_ui_command_that_only_answers_is_no_result() {
+        let ids: std::collections::HashSet<String> = items().into_iter().map(|(_, id)| id).collect();
+        for (query, stays) in [("learn.list", "learn.skills"), ("window.workspace.setUnits", "window.workspace.options")] {
+            assert!(!ids.contains(query), "{query} is no result");
+            assert!(ids.contains(stays), "{stays} stays");
+        }
+        let mut app = app_on(Session::new());
+        let options = crate::panels::actions::PLAYBACK_OPTIONS;
+        assert_eq!(app.run(options, json!({})).unwrap()["speed"], "accelerated");
+        assert!(!app.any_dialog_open());
+        pick(&mut app, options);
+        let open: Vec<_> = crate::tests::picks::open_dialogs(&app).into_iter().map(|d| d.key).collect();
+        assert_eq!(open, [Some("actionPlayback".to_string())], "{}", app.ui.status);
+        close_dialogs(&mut app, false);
+        pick(&mut app, "prefs.agents");
+        assert!(crate::prefs_dialog::page(&app).is_none());
+        assert!(app.ui.status.contains("agents can't use this window"), "{}", app.ui.status);
+    }
+
     /// The UI commands that open an engine command's dialog or ask first are still listed, and the
     /// engine commands they wrap are not.
     #[test]
@@ -2122,9 +2146,10 @@ mod tests {
         for (engine, ui) in WRAPPED {
             assert!(ids.contains(*ui) && !ids.contains(*engine), "{ui} listed, {engine} not");
         }
+        let answers = crate::shortcut_editor::UI_ANSWERS;
         let skipped = ["plugin.dialog", crate::scripts_menu::COMMAND, PALETTE_TOGGLE];
-        let kept: Vec<&str> = menus::UI_COMMANDS.iter().map(|c| c.0).filter(|c| !skipped.contains(c)).collect();
-        assert_eq!(kept.len(), menus::UI_COMMANDS.len() - 3, "each skipped command is a UI command");
+        let kept: Vec<&str> = menus::UI_COMMANDS.iter().map(|c| c.0).filter(|c| !skipped.contains(c) && !answers.contains(c)).collect();
+        assert_eq!(kept.len(), menus::UI_COMMANDS.len() - 3 - answers.len(), "each skipped command is a UI command");
         assert!(kept.iter().all(|c| ids.contains(*c)));
     }
 

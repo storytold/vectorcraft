@@ -923,16 +923,18 @@ fn list(app: &mut VectorcraftApp) -> Result<Value, String> {
 /// Reads the saved Quick Actions: for each kind of [`KINDS`], its commands as text, each once, at most
 /// [`MAX_ACTIONS`]. A kind, a list or a command that does not read is left out, so the rest of the preferences still
 /// read. A list whose entries all fail to read is left out too, so its kind shows the default Quick Actions. An empty
-/// list is kept: the user removed every button of its kind.
+/// list is kept: the user removed every button of its kind. The snapping presets' read-only Custom row, which could be
+/// added before, is dropped, and a list that held only that row stays as an empty one.
 pub(crate) fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeMap<String, Vec<String>>, D::Error> {
     let v = <Value as serde::Deserialize>::deserialize(d)?;
     let mut out = BTreeMap::new();
     for (kind, list) in v.as_object().into_iter().flatten() {
         let (Some(kind), Some(list)) = (KINDS.into_iter().find(|k| k == kind), list.as_array()) else { continue };
         let mut seen = HashSet::new();
-        let ids: Vec<String> =
+        let mut ids: Vec<String> =
             list.iter().filter_map(Value::as_str).filter(|id| !id.is_empty() && seen.insert(*id)).take(MAX_ACTIONS).map(str::to_string).collect();
         if list.is_empty() || !ids.is_empty() {
+            ids.retain(|id| !items::names_custom_preset(id));
             out.insert(kind.to_string(), ids);
         }
     }
