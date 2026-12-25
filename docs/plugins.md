@@ -291,8 +291,8 @@ At `api` 2 a command's `menu` may also list it in the canvas context menu and in
 `"menu": {"context": [{"menu": "canvas", "when": "typeObject"}, {"menu": "layers"}]}`. The command stays where `path`
 puts it (or in its plug-in's submenu) as well.
 
-- The canvas context menu lists the command while objects are selected, after Export Selection…, in a **Plug-ins**
-  submenu that holds a submenu named after each plug-in, in plug-in id order. Its items are the commands in manifest
+- The canvas context menu lists the command while objects are selected, after Export Selection as Multiple Assets…, in a
+  **Plug-ins** submenu that holds a submenu named after each plug-in, in plug-in id order. Its items are the commands in manifest
   order, under their own labels, with an ellipsis for a command with parameters. A row's menu in the Layers panel lists
   the same way after Collect for Export. Guide rows and blend spine rows list no plug-in commands. With no command
   listed there, the menu has no Plug-ins submenu.
