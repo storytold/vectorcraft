@@ -32,7 +32,7 @@ mod designs;
 mod labels;
 
 use std::collections::{HashMap, HashSet};
-use std::f64::consts::{FRAC_PI_2, TAU};
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use std::fmt::Write;
 
 use craft_geom::{Affine, PathData, Rect, SubPath};
@@ -1018,7 +1018,7 @@ pub(crate) fn flat(p: &Node) -> bool {
 /// caps, joins, miter limit and dashes included ([`plain_paint`]), without a setting the series would
 /// lose ([`held_by_series`]), every path filled unless the series is drawn as lines, whose lines and
 /// markers may instead have the strokes of a series that keeps none ([`default_strokes`]). With
-/// filled lines, a filled path outlined as [`band_outline`] says, without dashes, is a band, any other
+/// filled lines, a filled path outlined as [`band_outline`] and [`drawn_line_style`] say is a band, any other
 /// filled path is a [`square`] marker or swatch, and the line of the paths that are not bands is the
 /// series' line, as the reader reads it. A series drawn with a graph design ([`draws_design`]) has a
 /// group for each copy of it, and no other mark but a [`flat`] column. Its column is the table's: the
@@ -1053,7 +1053,7 @@ fn series_groups(children: &[std::sync::Arc<Node>], g: &GraphSpec, right: &[bool
             let (fill, outline) = plain_paint(p)?;
             if bands && fill.is_some() && band_outline(outline.as_ref()) {
                 // A band, or a mark outlined as one, which the reader reads as a band.
-                (!dashed(outline.as_ref())).then_some(())?;
+                drawn_line_style(p).then_some(())?;
             } else if fill.is_some() && if design { line || !flat(p) } else { bands && !square(p) } {
                 return None;
             } else if fill.is_some() {
@@ -1142,11 +1142,6 @@ pub(crate) fn band_outline(stroke: Option<&Line>) -> bool {
 /// Whether `paint` at weight `width` is the outline of a band ([`band_outline`]).
 fn outlines_band(paint: &Paint, width: f64) -> bool {
     width == FILLED_LINE_OUTLINE_WIDTH && paint.color().is_some_and(|c| c.to_rgb_uncalibrated() == [0.0; 3])
-}
-
-/// Whether `stroke` has dashes. The graph draws a band's outline ([`band_outline`]) without them.
-pub(crate) fn dashed(stroke: Option<&Line>) -> bool {
-    stroke.is_some_and(|(.., style)| style.as_ref().is_some_and(|s| s.dash.is_some()))
 }
 
 /// Whether path `p` is a square with sides along the page's axes, as a data point's default
@@ -1274,6 +1269,10 @@ fn drawn_in_order(pie: &[Wedge], row: &[f64], by: Option<&[f64]>) -> bool {
             return false;
         }
         let slack = slack(w.radius);
+        // An arc that goes around more than its value's share draws another shape between the same ends.
+        if (w.turned - sweep).abs() * w.radius > slack * 2.0 {
+            return false;
+        }
         let at = |angle: f64, p: Point| (w.center + Vec2::from_angle(angle) * w.radius - p).hypot() <= slack;
         match w.ends {
             Some((a, b)) => {
@@ -1305,12 +1304,14 @@ struct Wedge {
     ends: Option<(Point, Point)>,
     /// A point of its arc between the ends.
     through: Point,
+    /// How far its arc turns around the center, in radians, every way it goes counted.
+    turned: f64,
 }
 
 /// The wedge of series `series` that path `p` draws: two straight sides of one length from the pie's
 /// center, joined by an arc, or a whole circle, with or without a line to its center. `Ok(None)` for a
-/// path without curves, such as a legend swatch, and for a wedge too thin to measure. `Err` for any
-/// other shape.
+/// legend swatch ([`square`]) and for a wedge too thin to measure, with or without curves. `Err` for any
+/// other shape, which a graph drawn again would not have.
 fn wedge(p: &Node, series: usize) -> Result<Option<Wedge>, ()> {
     let NodeKind::Path { path, .. } = &p.kind else { return Err(()) };
     if path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count() != 1 {
@@ -1326,7 +1327,12 @@ fn wedge(p: &Node, series: usize) -> Result<Option<Wedge>, ()> {
         }
     }
     let chord = |s: &PathSeg| (s.end() - s.start()).hypot();
-    let Some(through) = curves.iter().max_by(|a, b| chord(a).total_cmp(&chord(b))).map(|s| s.eval(0.5)) else { return Ok(None) };
+    let Some(through) = curves.iter().max_by(|a, b| chord(a).total_cmp(&chord(b))).map(|s| s.eval(0.5)) else {
+        // Out from the center and straight back: a wedge with next to no arc.
+        let back = sides.first().zip(sides.last()).is_none_or(|(first, last)| (first.p0 - last.p1).hypot() <= SAME_PIE);
+        let thin = back && sides.iter().filter(|l| (l.p1 - l.p0).hypot() > SAME_PIE).count() <= 2;
+        return if thin || square(p) { Ok(None) } else { Err(()) };
+    };
     let b = p.geometric_bounds().ok_or(())?;
     // Whether the path's bounds are those of a circle of radius `r`.
     let round = |r: f64| b.width() > EDGE && (b.width() - r * 2.0).abs() <= slack(r) && (b.height() - r * 2.0).abs() <= slack(r);
@@ -1354,7 +1360,11 @@ fn wedge(p: &Node, series: usize) -> Result<Option<Wedge>, ()> {
     // Each curve stays on the circle from end to end. A cubic's squared distance from the center is of
     // degree 6, so it can't stray far between this many points without straying at one of them.
     let on_circle = curves.iter().all(|s| (0..=16).all(|i| ((s.eval(f64::from(i) / 16.0) - center).hypot() - radius).abs() <= slack(radius)));
-    if on_circle { Ok(Some(Wedge { center, radius, series, ends, through })) } else { Err(()) }
+    on_circle.then_some(()).ok_or(())?;
+    let angle = |s: &PathSeg, i: i32| (s.eval(f64::from(i) / 16.0) - center).atan2();
+    let turn = |s: &PathSeg| (0..16).map(|i| ((angle(s, i + 1) - angle(s, i) + PI).rem_euclid(TAU) - PI).abs()).sum::<f64>();
+    let turned = curves.iter().map(turn).sum();
+    Ok(Some(Wedge { center, radius, series, ends, through, turned }))
 }
 
 /// Whether `art` draws the edges `needed` of plot `plot` as straight lines, each a shown path of one

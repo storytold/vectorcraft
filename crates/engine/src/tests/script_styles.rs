@@ -351,6 +351,206 @@ fn style_attributes_redefine_the_text_in_the_style() {
     assert!(e.contains("not available yet"), "{e}");
 }
 
+/// Each run's text, fill, stroke and stroke weight.
+fn paints(s: &Session, id: NodeId) -> Vec<(String, Paint, Paint, f64)> {
+    text_of(s, id).runs.iter().map(|r| (r.text.clone(), r.style.fill.clone(), r.style.stroke.clone(), r.style.stroke_width)).collect()
+}
+
+const COLORS: &str = "function rgb(r, g, b) { var c = new RGBColor(); c.red = r; c.green = g; c.blue = b; return c; }\
+     function ink(k) { var c = new CMYKColor(); c.black = k; return c; }";
+
+/// A style's colors and stroke weight read `undefined` until set; setting them restyles the text
+/// in the style but not a color the text changed itself, in one undo step for the run.
+#[test]
+fn style_colors_and_stroke_weight_redefine_the_text_in_the_style() {
+    let (mut s, id) = doc_with("ab cd");
+    let (before, steps) = (paints(&s, id), undo_steps(&s));
+    let out = log(
+        &mut s,
+        &format!(
+            "{DOC}{COLORS} var x = cs.add('X'), a = x.characterAttributes;\
+             vc.log([a.fillColor === undefined, a.strokeColor === undefined, a.strokeWeight === undefined]);\
+             x.applyTo(tf.textRange); a.fillColor = rgb(255, 0, 0); a.strokeColor = ink(100); a.strokeWeight = 2;\
+             tf.words[1].fillColor = rgb(0, 0, 255); a.fillColor = rgb(0, 255, 0);\
+             vc.log([a.fillColor.typename, a.fillColor.green, a.strokeColor.typename, a.strokeColor.black, a.strokeWeight]);\
+             vc.log([a.hasOwnProperty('fillColor'), a.reflect.find('fillColor').dataType, a.reflect.find('strokeColor').dataType,\
+                     a.reflect.find('strokeWeight').dataType]);"
+        ),
+    );
+    assert_eq!(out[0], json!([true, true, true]));
+    assert_eq!(out[1], json!(["RGBColor", 255, "CMYKColor", 100, 2]));
+    assert_eq!(out[2], json!([true, "Color", "Color", "number"]));
+    let black = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    let styled = [
+        ("ab ".to_string(), Paint::solid(Color::rgb(0.0, 1.0, 0.0)), black.clone(), 2.0),
+        ("cd".to_string(), Paint::solid(Color::rgb(0.0, 0.0, 1.0)), black, 2.0),
+    ];
+    assert_eq!(paints(&s, id), styled);
+    assert_eq!(undo_steps(&s), steps + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!((paints(&s, id), char_names(&s)), (before, Vec::<String>::new()));
+}
+
+/// The text in a style follows a new stroke weight also where the style's file stored the old one as
+/// a whole number.
+#[test]
+fn a_stroke_weight_stored_as_a_whole_number_is_the_weight_of_the_text() {
+    let (mut s, id) = doc_with("Hello");
+    run(&mut s, &format!("{DOC} var x = cs.add('X'); x.characterAttributes.strokeWeight = 2; x.applyTo(tf.textRange);")).unwrap();
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).char_styles[0].attrs.insert("stroke_width".into(), json!(2));
+    let set = |s: &mut Session, w: f64| {
+        log(s, &format!("{DOC} var a = cs.getByName('X').characterAttributes; a.strokeWeight = {w}; vc.log(a.strokeWeight);"))
+    };
+    let steps = undo_steps(&s);
+    assert_eq!(set(&mut s, 2.0), [json!(2)]);
+    assert_eq!(undo_steps(&s), steps, "the weight the style has");
+    assert_eq!(set(&mut s, 5.0), [json!(5)]);
+    assert_eq!(paints(&s, id)[0].3, 5.0);
+}
+
+/// The Normal style takes a color too, and the text in no other style follows it.
+#[test]
+fn the_normal_style_takes_a_color() {
+    let (mut s, id) = doc_with("Hello");
+    let out = log(&mut s, &format!("{DOC}{COLORS} var a = cs[0].characterAttributes; a.fillColor = rgb(255, 0, 0); vc.log(a.fillColor.red);"));
+    assert_eq!(out, [json!(255)]);
+    assert_eq!(paints(&s, id)[0].1, Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+}
+
+/// A style that sets no color leaves the text's own, or gives it the Normal style's with
+/// `clearingOverrides`; one set to a `NoColor` takes it away.
+#[test]
+fn a_style_without_a_color_keeps_the_text_color_and_a_no_color_takes_it_away() {
+    let (mut s, id) = doc_with("Hello");
+    let out = log(
+        &mut s,
+        &format!(
+            "{DOC}{COLORS} var r = tf.textRange; r.fillColor = rgb(255, 0, 0); r.strokeColor = rgb(0, 0, 255); cs.add('Plain').applyTo(r);\
+             vc.log([r.fillColor.typename, r.strokeColor.typename]);\
+             var bare = cs.add('Bare'), a = bare.characterAttributes; a.fillColor = new NoColor(); a.strokeColor = new NoColor(); bare.applyTo(r);\
+             vc.log([a.fillColor.typename, a.strokeColor.typename, a.strokeWeight === undefined, r.fillColor.typename, r.strokeColor.typename]);"
+        ),
+    );
+    assert_eq!(out, [json!(["RGBColor", "RGBColor"]), json!(["NoColor", "NoColor", true, "NoColor", "NoColor"])]);
+    let runs = paints(&s, id);
+    assert_eq!((&runs[0].1, &runs[0].2), (&Paint::None, &Paint::None));
+    log(
+        &mut s,
+        &format!(
+            "{DOC}{COLORS} cs[0].characterAttributes.fillColor = rgb(0, 255, 0); var r = tf.textRange; r.fillColor = rgb(255, 0, 0);\
+             cs.getByName('Plain').applyTo(r, true);"
+        ),
+    );
+    assert_eq!(paints(&s, id)[0].1, Paint::solid(Color::rgb(0.0, 1.0, 0.0)), "the Normal style's color");
+}
+
+/// A stroke color on a style that sets no stroke weight gives it the Normal style's, so the text
+/// in the style keeps the weight it has.
+#[test]
+fn a_stroke_color_takes_the_weight_the_normal_style_sets() {
+    let (mut s, id) = doc_with("Hello");
+    let out = log(
+        &mut s,
+        &format!(
+            "{DOC}{COLORS} var n = cs[0].characterAttributes; n.strokeColor = rgb(0, 0, 255); n.strokeWeight = 3;\
+             var x = cs.add('X'), a = x.characterAttributes; x.applyTo(tf.textRange); a.strokeColor = rgb(255, 0, 0);\
+             vc.log(a.strokeWeight);"
+        ),
+    );
+    assert_eq!(out, [json!(3)]);
+    let runs = paints(&s, id);
+    assert_eq!((&runs[0].2, runs[0].3), (&Paint::solid(Color::rgb(1.0, 0.0, 0.0)), 3.0));
+}
+
+/// A new stroke color gives a style that sets no stroke weight, or 0, a weight of 1 point, and
+/// leaves another weight the style sets; the color the style has changes nothing.
+#[test]
+fn a_stroke_color_gives_a_style_without_a_weight_one_point() {
+    let (mut s, id) = doc_with("Hello");
+    let out = log(
+        &mut s,
+        &format!(
+            "{DOC}{COLORS} var x = cs.add('X'), a = x.characterAttributes; x.applyTo(tf.textRange); a.strokeColor = rgb(255, 0, 0);\
+             vc.log(a.strokeWeight); a.strokeWeight = 3; a.strokeColor = rgb(0, 255, 0); vc.log(a.strokeWeight);\
+             a.strokeWeight = 0; a.strokeColor = rgb(0, 255, 0); vc.log(a.strokeWeight);\
+             a.strokeColor = rgb(0, 0, 255); vc.log(a.strokeWeight);"
+        ),
+    );
+    assert_eq!(out, [json!(1), json!(3), json!(0), json!(1)]);
+    let runs = paints(&s, id);
+    assert_eq!((&runs[0].2, runs[0].3), (&Paint::solid(Color::rgb(0.0, 0.0, 1.0)), 1.0));
+}
+
+/// Assigning a style the color and weight it has, as it reads them or as the script gave them,
+/// records no undo step; a CMYK document stores an RGB color as CMYK.
+#[test]
+fn a_color_a_style_has_records_no_undo_step() {
+    for (mode, reads) in [("rgb", "RGBColor"), ("cmyk", "CMYKColor")] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300, "colorMode": mode})).unwrap();
+        s.execute("text.create", &json!({"x": 20, "y": 100, "text": "Hello", "size": 12})).unwrap();
+        let set = "a.fillColor = rgb(200, 30, 7); a.strokeColor = gray; a.strokeWeight = 0.7;";
+        let vars = "var gray = new GrayColor(); gray.gray = 37.3; var a = cs.getByName('X').characterAttributes;";
+        let out = log(&mut s, &format!("{DOC}{COLORS} cs.add('X'); {vars} {set} vc.log([a.fillColor.typename, a.strokeColor.typename]);"));
+        assert_eq!(out, [json!([reads, "GrayColor"])], "{mode}");
+        let steps = undo_steps(&s);
+        log(
+            &mut s,
+            &format!("{DOC}{COLORS} {vars} {set} a.fillColor = a.fillColor; a.strokeColor = a.strokeColor; a.strokeWeight = a.strokeWeight;"),
+        );
+        assert_eq!(undo_steps(&s), steps, "{mode}");
+    }
+}
+
+/// A style's linked color and pattern read as a text range's do, and assigning them, or a value
+/// that is no color or weight, throws with nothing changed.
+#[test]
+fn style_colors_and_weights_refuse_bad_values_with_nothing_changed() {
+    let (mut s, _) = doc_with("Hello");
+    s.execute("swatch.new", &json!({"name": "Ink", "color": "#204080", "spot": true})).unwrap();
+    let attrs = json!({
+        "fill": {"type": "solid", "color": {"model": "rgb", "r": 0.0, "g": 0.0, "b": 0.0}, "swatch": "Ink", "tint": 0.4},
+        "stroke": {"type": "pattern", "pattern": "Dots"},
+        "stroke_width": 1500,
+    });
+    s.execute("charStyle.new", &json!({"name": "X", "attrs": attrs})).unwrap();
+    let vars = "var a = cs.getByName('X').characterAttributes;";
+    let (steps, defs) = (undo_steps(&s), s.active().unwrap().doc.char_styles.clone());
+    // A weight past the script's range that a command gave the style can be assigned back.
+    let out = log(
+        &mut s,
+        &format!(
+            "{DOC}{vars} a.strokeWeight = a.strokeWeight; vc.log([a.fillColor.typename, a.fillColor.tint, a.strokeColor.typename, a.strokeWeight]);"
+        ),
+    );
+    assert_eq!(out, [json!(["SpotColor", 40, "PatternColor", 1500])]);
+    for (src, says) in [
+        ("a.fillColor = a.fillColor;", "not available yet"),
+        ("a.strokeColor = a.strokeColor;", "not available yet"),
+        ("a.fillColor = new GradientColor();", "not available yet"),
+        ("a.fillColor = undefined;", "fillColor must be a color object"),
+        ("a.strokeColor = 'red';", "strokeColor must be a color object"),
+        ("a.strokeColor = rgb(300, 0, 0);", "RGBColor.red"),
+        ("a.fillColor = rgb(NaN, 0, 0);", "red is not a finite number"),
+        ("a.strokeWeight = -1;", "strokeWeight must be from 0 to 1000"),
+        ("a.strokeWeight = 1001;", "strokeWeight must be from 0 to 1000"),
+        ("a.strokeWeight = Infinity;", "strokeWeight: argument[0] is not a finite number"),
+        ("a.strokeWeight = 'thick';", "strokeWeight must be a finite number"),
+    ] {
+        let e = failure(&mut s, &format!("{DOC}{COLORS}{vars} {src}"));
+        assert!(e.contains(says), "{src}: {e}");
+    }
+    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(s.active().unwrap().doc.char_styles, defs);
+    // Both sides of each member throw once the style is gone.
+    for member in
+        ["a.fillColor;", "a.fillColor = rgb(1, 2, 3);", "a.strokeColor;", "a.strokeColor = new NoColor();", "a.strokeWeight;", "a.strokeWeight = 2;"]
+    {
+        let e = failure(&mut s, &format!("{DOC}{COLORS} var x = cs.add('Gone'), a = x.characterAttributes; x.remove(); {member}"));
+        assert!(e.contains("Stale style"), "{member}: {e}");
+    }
+}
+
 /// A range lists each style its text uses once, in order, with the Normal style for unstyled
 /// text, and its lists cannot add or remove styles.
 #[test]
