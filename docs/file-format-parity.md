@@ -216,7 +216,23 @@ private editing data. VectorCraft:
   other than Trap that has the default Pathfinder Options, Soft Mix with its Mixing Rate; a group whose Pathfinder effect has
   other options is written with the operation applied, and so is one whose Divide or Outline has a shown member with a
   stroke and no fill, whose Trim, Merge or Crop has a shown member with a stroke, or where one of these five follows an
-  Outline. Groups keep them when their members are paths, compound paths or such groups, without effects of their own; when the
+  Outline. Trap is always written applied. A group written with the operation applied keeps its shadows, glows and feathers
+  live on the pieces, whatever members the operation cuts. They are left out with a warning when the group or an object in it
+  is bound to a variable; when a member that stays beside the pieces (a hidden one, or any member under Trap alone) is not a
+  path, a compound path or a group of them, or has a shadow, glow, feather or blur of its own; when the group also has an
+  effect that an object's own style can't hold, such as Gaussian Blur, or Crop Marks; and when the group's opacity defines
+  the knockout shape, or it is in a group or layer with effects that change its members, in art cut to a clipping object
+  that isn't a path, in a graph or another live object, or in a symbol's or a pattern's art outside an opacity mask. They are
+  also left out when the group does not fit within the object limit with them, which writes the pieces twice; the pieces are
+  then written once. Its hidden members are kept hidden beside the pieces, without the group's effects (with a warning when
+  one of them moves or reshapes the pieces). A hidden member's own Pathfinder and geometry effects are applied, and so
+  are those of the hidden members that its operations cut, down to eight levels; those nested deeper are kept as they are. The
+  hidden members of a group in the group are in a hidden copy of that group, and in symbols and patterns only hidden
+  paths painted with colors and plain lines, within a pattern's tile, are kept, when they have no effects (a Drop Shadow
+  or Gaussian Blur, for example), opacity mask or rounded live corners, and are not in a hidden group with effects, fills
+  or strokes of its own, in a clipping group, or in a group in it that has an opacity mask (the others are left out with a
+  warning).
+  Groups keep them when their members are paths, compound paths or such groups, without effects of their own; when the
   group's effects change its members' outlines, a member's strokes are plain lines, and its fills are not pattern
   fills written as tiles or gradients that fit their object. The look holds the object's vector art, without the shadow, glow or feather.
   This holds for objects on the layers and in opacity masks' art, the masks' art in a symbol's art and in a pattern's tile

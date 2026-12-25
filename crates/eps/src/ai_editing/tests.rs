@@ -13160,6 +13160,580 @@ fn a_pathfinder_effect_that_may_lose_the_edges_of_an_outline_is_written_as_its_d
     }
 }
 
+/// A group of a filled square and one with a stroke, filled when `filled`, with `effects`.
+fn stroked_with(doc: &mut Document, filled: bool, effects: Vec<vectorcraft_doc::Effect>) -> Node {
+    let a = square(doc, Rect::new(10.0, 10.0, 50.0, 50.0), Color::rgb(1.0, 0.0, 0.0));
+    let look = Appearance::basic(if filled { black_fill() } else { Paint::None }, solid(Color::BLACK), 2.0);
+    let b = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(30.0, 20.0, 70.0, 60.0)), look);
+    let mut g = group(doc, vec![a, b], false);
+    g.appearance = Appearance { effects, ..Appearance::default() }.into();
+    g
+}
+
+/// `n` with a hidden square named `name` at 123 pt, below its members or above them.
+fn with_hidden(doc: &mut Document, mut n: Node, name: &str, below: bool) -> Node {
+    let mut c = named(square(doc, Rect::new(123.0, 70.0, 133.0, 80.0), Color::rgb(0.0, 1.0, 0.0)), name);
+    c.visible = false;
+    let children = n.children_mut().unwrap();
+    children.insert(if below { 0 } else { children.len() }, Arc::new(c));
+    n
+}
+
+/// How many objects of `roots` are named `name`, each of them hidden.
+fn hidden_named<'a>(roots: impl IntoIterator<Item = &'a Arc<Node>>, name: &str) -> usize {
+    let mut count = 0;
+    for root in roots {
+        root.walk(&mut |n| {
+            if n.name.as_deref() == Some(name) {
+                assert!(!n.visible, "{name} is shown");
+                count += 1;
+            }
+        });
+    }
+    count
+}
+
+/// The other effects of a group whose Pathfinder effect is written applied are read back live on the
+/// group of its pieces: a shadow, a glow or a feather, for an operation that may lose a member's
+/// stroke and for one with another Precision.
+#[test]
+fn the_effects_beside_an_applied_pathfinder_effect_stay_live() {
+    use serde_json::json;
+    let operations = [
+        ("pathfinder.divide", json!({}), false),
+        ("pathfinder.outline", json!({}), false),
+        ("pathfinder.trim", json!({}), true),
+        ("pathfinder.merge", json!({}), true),
+        ("pathfinder.crop", json!({}), true),
+        ("pathfinder.add", json!({"precision": 1.0}), true),
+        ("pathfinder.divide", json!({"precision": 1.0}), true),
+        // Written with its traps beside the members.
+        ("pathfinder.trap", json!({}), true),
+    ];
+    let others = [
+        drop_shadow(),
+        fx("stylize.innerGlow", json!({"source": "center", "blur": 2.5})),
+        fx("stylize.outerGlow", json!({})),
+        fx("stylize.feather", json!({"radius": 7.0})),
+    ];
+    for (id, params, filled) in operations {
+        let (plain, _, _) = read_one(|doc| stroked_with(doc, filled, vec![fx(id, params.clone())]));
+        assert!(plain.appearance.effects.is_empty(), "{id} {params}");
+        let pieces = plain.children().unwrap().len();
+        assert!(pieces > 0, "{id} {params}");
+        for other in &others {
+            let what = format!("{id} {params}, {}", other.id);
+            let (n, warnings, p) = read_one(|doc| stroked_with(doc, filled, vec![fx(id, params.clone()), other.clone()]));
+            assert!(!warnings.iter().any(|w| w == writer::EFFECTS), "{what}: {warnings:?}");
+            assert!(!p.contains("(Adobe Pathfinder)"), "{what}: {p}");
+            assert!(p.contains("\n1 (Anon 1) XW\n"), "{what}: {p}");
+            let expected = Appearance { effects: vec![other.clone()], ..Appearance::default() };
+            assert!(writer::same_appearance(&n.appearance, &expected), "{what}: {:?}", n.appearance);
+            assert_eq!(n.children().map(Vec::len), Some(pieces), "{what}");
+        }
+    }
+}
+
+/// A group of a red square and `member`, with `effects`.
+fn with_member(doc: &mut Document, member: Node, effects: Vec<vectorcraft_doc::Effect>) -> Node {
+    let a = square(doc, Rect::new(10.0, 10.0, 50.0, 50.0), Color::rgb(1.0, 0.0, 0.0));
+    let mut g = group(doc, vec![a, member], false);
+    g.appearance = Appearance { effects, ..Appearance::default() }.into();
+    g
+}
+
+/// The point type "Ann" on the red square of [`with_member`].
+fn ann(doc: &mut Document) -> Node {
+    let label = vectorcraft_doc::TextObject::point(craft_geom::Point::new(20.0, 40.0), "Ann", style(18.0, Color::BLACK));
+    named(text_node(doc, label), "Label")
+}
+
+/// The shadow of a group whose Pathfinder effect is written applied is read back live whatever
+/// members the operation cuts: type, a square with Round Corners or a shadow of its own, a
+/// compound shape, a symbol instance, and a hidden square with Round Corners, which stays hidden
+/// beside the pieces.
+#[test]
+fn the_shadow_of_an_applied_pathfinder_group_stays_live_with_any_members() {
+    use serde_json::json;
+    fn blue(doc: &mut Document) -> Node {
+        square(doc, Rect::new(30.0, 20.0, 70.0, 60.0), Color::rgb(0.0, 0.0, 1.0))
+    }
+    fn with_effect(doc: &mut Document, effect: vectorcraft_doc::Effect) -> Node {
+        let mut n = blue(doc);
+        n.appearance.effects = vec![effect];
+        n
+    }
+    fn round(doc: &mut Document) -> Node {
+        with_effect(doc, fx("stylize.roundCorners", serde_json::json!({"radius": 5.0})))
+    }
+    type Make = fn(&mut Document) -> Node;
+    let members: [(&str, Make); 6] = [
+        ("type", ann),
+        ("round corners", round),
+        ("shadow", |doc| with_effect(doc, drop_shadow())),
+        ("compound shape", |doc| {
+            let (a, b) = (blue(doc), square(doc, Rect::new(60.0, 50.0, 90.0, 80.0), Color::rgb(0.0, 0.0, 1.0)));
+            let mut g = group(doc, vec![a, b], false);
+            g.extras_mut().compound_shape = true;
+            g.appearance = Appearance::basic(solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0).into();
+            g
+        }),
+        ("symbol instance", |doc| {
+            let art = blue(doc);
+            doc.symbols.push(Symbol { dynamic: false, name: "S".into(), art: Arc::new(art) });
+            Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY })
+        }),
+        ("hidden", |doc| {
+            let mut n = named(round(doc), "Unseen");
+            n.visible = false;
+            n
+        }),
+    ];
+    for (id, params) in [("pathfinder.trim", json!({"precision": 1.0})), ("pathfinder.add", json!({"precision": 1.0}))] {
+        for (kind, make) in members {
+            let what = format!("{id}, {kind}");
+            let read = |effects: Vec<vectorcraft_doc::Effect>| {
+                read_one(|doc| {
+                    let member = make(doc);
+                    with_member(doc, member, effects)
+                })
+            };
+            let (plain, _, _) = read(vec![fx(id, params.clone())]);
+            let pieces = plain.children().unwrap().len();
+            assert!(pieces > 0, "{what}");
+            let (n, warnings, p) = read(vec![fx(id, params.clone()), drop_shadow()]);
+            assert!(!warnings.iter().any(|w| w == writer::EFFECTS), "{what}: {warnings:?}");
+            assert!(!p.contains("(Adobe Pathfinder)"), "{what}: {p}");
+            let expected = Appearance { effects: vec![drop_shadow()], ..Appearance::default() };
+            assert!(writer::same_appearance(&n.appearance, &expected), "{what}: {:?}", n.appearance);
+            assert_eq!(n.children().map(Vec::len), Some(pieces), "{what}");
+            assert_eq!(hidden_named([&n], "Unseen"), usize::from(kind == "hidden"), "{what}");
+        }
+    }
+}
+
+/// The group at the root of an opacity mask's art keeps its shadow live beside its applied Pathfinder
+/// effect, with type among the members the operation cuts.
+#[test]
+fn an_applied_pathfinder_group_keeps_its_shadow_as_a_masks_art() {
+    let mut doc = Document::new(200.0, 100.0);
+    let label = ann(&mut doc);
+    let art = with_member(&mut doc, label, vec![fx("pathfinder.trim", serde_json::json!({})), drop_shadow()]);
+    let n = masked_square(&mut doc, art);
+    put(&mut doc, n);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::EFFECTS), "{:?}", out.warnings);
+    let back = read_back(&doc);
+    let art = mask_art_in(&back.layers[0]).expect("a mask");
+    let ids: Vec<&str> = art.appearance.effects.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(ids, ["stylize.dropShadow"]);
+}
+
+/// Pathfinder groups with a shadow, whose pieces are written twice with it, don't fit twice within the
+/// object limit: each has all its pieces, without the shadow, as long as those fit once, and never its
+/// shadow on some of its pieces. As an opacity mask's art, the mask is kept as long as it fits with
+/// the pieces alone.
+#[test]
+fn an_applied_pathfinder_group_that_does_not_fit_twice_keeps_its_pieces() {
+    use serde_json::json;
+    for masked in [false, true] {
+        let make = |shadow: bool| {
+            let mut doc = Document::new(200.0, 100.0);
+            let mut effects = vec![fx("pathfinder.trim", json!({}))];
+            effects.extend(shadow.then(drop_shadow));
+            let label = ann(&mut doc);
+            let mut n = with_member(&mut doc, label, effects);
+            if masked {
+                n = masked_square(&mut doc, n);
+            }
+            put(&mut doc, n);
+            doc
+        };
+        let read = |doc: &Document| crate::import::objects_read(&export_ai_editing(doc, &opts()).unwrap().program).unwrap();
+        let (doc, once, twice) = (make(true), read(&make(false)), read(&make(true)));
+        assert!(once + 1 < twice, "masked {masked}: {once} and {twice} objects");
+        // The pieces' group as it is read back, with how many pieces it has and whether its shadow is live.
+        let group_in = |program: &[u8]| {
+            let back = crate::ai_alone(program).unwrap().0;
+            let group = if masked { mask_art_in(&back.layers[0]) } else { back.layers[0].children().and_then(|c| c.first().cloned()) };
+            group.map(|g| (g.children().map_or(0, Vec::len), !g.appearance.effects.is_empty()))
+        };
+        let whole = group_in(&export_ai_editing(&doc, &opts()).unwrap().program).expect("the group");
+        assert!(whole.0 > 1 && whole.1, "masked {masked}: {whole:?}");
+        for max in 1..twice {
+            let what = format!("masked {masked}, room for {max}, {once} or {twice} needed");
+            let out = export_within(&doc, &opts(), max).unwrap();
+            for warning in [writer::OBJECT_LIMIT, writer::EFFECTS] {
+                assert!(out.warnings.iter().any(|w| w == warning), "{what}: {:?}", out.warnings);
+            }
+            let group = group_in(&out.program);
+            assert!(!group.is_some_and(|(_, live)| live), "{what}: {group:?}");
+            if max >= once {
+                assert_eq!(group, Some((whole.0, false)), "{what}");
+            } else if masked {
+                assert_eq!(group, None, "{what}");
+            }
+        }
+    }
+}
+
+/// The group at the root of an opacity mask's art whose shadow no style can hold is written as its
+/// members, with no object of its own.
+#[test]
+fn an_applied_pathfinder_group_without_a_style_takes_no_object_in_a_masks_art() {
+    let objects = |shadow: bool| {
+        let mut doc = Document::new(200.0, 100.0);
+        let mut label = ann(&mut doc);
+        // Hidden type stays beside the pieces, and a group with a style can't hold it.
+        label.visible = false;
+        let mut effects = vec![fx("pathfinder.trim", serde_json::json!({}))];
+        effects.extend(shadow.then(drop_shadow));
+        let art = with_member(&mut doc, label, effects);
+        let n = masked_square(&mut doc, art);
+        put(&mut doc, n);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w == writer::EFFECTS), shadow, "{:?}", out.warnings);
+        crate::import::objects_read(&out.program).unwrap()
+    };
+    assert_eq!(objects(true), objects(false));
+}
+
+/// The other effects of a group whose Pathfinder effect is written applied are left out with the
+/// warning when a style can't be read back on it: with type kept beside the pieces, hidden or
+/// under a Trap, and with a Gaussian Blur.
+#[test]
+fn an_applied_pathfinder_group_a_style_cannot_hold_is_warned_about() {
+    for (id, hidden, other) in [
+        ("pathfinder.trim", true, drop_shadow()),
+        ("pathfinder.trap", false, drop_shadow()),
+        ("pathfinder.trim", false, fx("blur.gaussian", serde_json::json!({}))),
+    ] {
+        let what = format!("{id}, hidden {hidden}, {}", other.id);
+        let (n, warnings, p) = read_one(|doc| {
+            let mut label = ann(doc);
+            label.visible = !hidden;
+            with_member(doc, label, vec![fx(id, serde_json::json!({"precision": 1.0})), other.clone()])
+        });
+        assert!(warnings.iter().any(|w| w == writer::EFFECTS), "{what}: {warnings:?}");
+        assert!(!p.contains("(Anon 1) XW"), "{what}: {p}");
+        assert!(n.appearance.effects.is_empty(), "{what}: {:?}", n.appearance.effects);
+    }
+}
+
+/// The hidden member of a group whose Pathfinder effect is written applied is read back hidden, once,
+/// beside the pieces the effect makes without it: below them or above them as it was, also from a
+/// group in the group, and with a shadow on the group.
+#[test]
+fn hidden_members_stay_beside_the_pieces_of_a_pathfinder_effect() {
+    use serde_json::json;
+    for (id, params) in [("pathfinder.trim", json!({})), ("pathfinder.merge", json!({})), ("pathfinder.add", json!({"precision": 1.0}))] {
+        for shadow in [false, true] {
+            let mut effects = vec![fx(id, params.clone())];
+            effects.extend(shadow.then(drop_shadow));
+            let (plain, _, _) = read_one(|doc| stroked_with(doc, true, effects.clone()));
+            let pieces = plain.children().unwrap().len();
+            for (below, nested) in [(true, false), (false, false), (false, true)] {
+                let what = format!("{id} {params}, shadow {shadow}, below {below}, nested {nested}");
+                let (n, warnings, _) = read_one(|doc| {
+                    let g = stroked_with(doc, true, effects.clone());
+                    if !nested {
+                        return with_hidden(doc, g, "Unseen", below);
+                    }
+                    let c = square(doc, Rect::new(12.0, 12.0, 14.0, 14.0), Color::rgb(1.0, 0.0, 0.0));
+                    let inner = see_through(group(doc, vec![c], false), 0.5, BlendMode::Multiply);
+                    let inner = with_hidden(doc, inner, "Unseen", below);
+                    let mut g = g;
+                    // Under the other members, which cover it.
+                    g.children_mut().unwrap().insert(0, Arc::new(inner));
+                    g
+                });
+                assert!(!warnings.iter().any(|w| w == writer::EFFECTS), "{what}: {warnings:?}");
+                assert_eq!(n.appearance.effects.len(), usize::from(shadow), "{what}");
+                assert_eq!(hidden_named([&n], "Unseen"), 1, "{what}");
+                let children = n.children().unwrap();
+                let at = children.iter().position(|c| !c.visible).unwrap();
+                assert_eq!(at, if below { 0 } else { children.len() - 1 }, "{what}");
+                if nested {
+                    // A hidden copy of the inner group, with its transparency and the hidden member alone.
+                    let copy = &children[at];
+                    assert_eq!((copy.opacity, copy.blend), (0.5, BlendMode::Multiply), "{what}");
+                    assert_eq!(copy.children().map(Vec::len), Some(1), "{what}");
+                } else {
+                    assert_eq!(children.len(), pieces + 1, "{what}");
+                }
+            }
+        }
+    }
+}
+
+/// The group at the root of an opacity mask's art is written as its members, and the warnings are the
+/// ones it gives on the layers: about its hidden member, which its Transform effect doesn't move, and
+/// about a Gaussian Blur. In a symbol's art, the hidden type in such a group is left out with the
+/// warning.
+#[test]
+fn a_masks_art_warns_about_the_effects_its_group_loses() {
+    use serde_json::json;
+    let trim = || fx("pathfinder.trim", json!({}));
+    let moves = || fx("distort.transform", json!({"moveH": 40.0}));
+    for (effects, warns) in [(vec![trim(), moves()], true), (vec![trim()], false)] {
+        let mut doc = Document::new(200.0, 100.0);
+        // With type in it, the group isn't one that may be written with its art style.
+        let label = ann(&mut doc);
+        let art = with_member(&mut doc, label, effects);
+        let art = with_hidden(&mut doc, art, "Unseen", false);
+        let n = masked_square(&mut doc, art);
+        put(&mut doc, n);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w == writer::HIDDEN_EFFECTS), warns, "{:?}", out.warnings);
+        assert!(!out.warnings.iter().any(|w| w == writer::EFFECTS), "{:?}", out.warnings);
+        let back = read_back(&doc);
+        assert_eq!(hidden_named(&mask_art_in(&back.layers[0]), "Unseen"), 1);
+    }
+
+    let mut doc = Document::new(200.0, 100.0);
+    let label = ann(&mut doc);
+    let art = with_member(&mut doc, label, vec![fx("blur.gaussian", json!({}))]);
+    let n = masked_square(&mut doc, art);
+    put(&mut doc, n);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::EFFECTS), "{:?}", out.warnings);
+
+    let mut doc = Document::new(200.0, 100.0);
+    let mut art = stroked_with(&mut doc, true, vec![trim()]);
+    let mut label = ann(&mut doc);
+    label.visible = false;
+    art.children_mut().unwrap().push(Arc::new(label));
+    let masked = masked_square(&mut doc, art);
+    doc.symbols.push(Symbol { dynamic: false, name: "S".into(), art: Arc::new(masked) });
+    let placed = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY });
+    put(&mut doc, placed);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::HIDDEN_EFFECTS), "{:?}", out.warnings);
+}
+
+/// The hidden member of a group whose Pathfinder effect is written applied stays where it is when a
+/// Transform effect of the group, or of a group around it, moves the pieces, or a 3D effect of the
+/// group turns them, and a warning says so. Without a hidden member, or with a shadow alone, there is
+/// no warning.
+#[test]
+fn a_hidden_member_without_the_effect_that_moves_the_pieces_is_warned_about() {
+    use serde_json::json;
+    let moves = || fx("distort.transform", json!({"moveH": 40.0}));
+    let trim = || fx("pathfinder.trim", json!({}));
+    for (own, around, hidden, warns) in [
+        (vec![trim(), moves()], None, true, true),
+        (vec![trim()], Some(moves()), true, true),
+        (vec![trim(), fx("threeD.rotate", json!({}))], None, true, true),
+        (vec![trim(), moves()], None, false, false),
+        (vec![trim(), drop_shadow()], None, true, false),
+    ] {
+        let what = format!("{own:?} in {around:?}, hidden {hidden}");
+        let (n, warnings, _) = read_one(|doc| {
+            let mut g = stroked_with(doc, true, own.clone());
+            if hidden {
+                g = with_hidden(doc, g, "Unseen", false);
+            }
+            if let Some(around) = around.clone() {
+                g = group(doc, vec![g], false);
+                g.appearance = Appearance { effects: vec![around], ..Appearance::default() }.into();
+            }
+            g
+        });
+        assert_eq!(warnings.iter().any(|w| w == writer::HIDDEN_EFFECTS), warns, "{what}: {warnings:?}");
+        assert_eq!(hidden_named([&n], "Unseen"), usize::from(hidden), "{what}");
+    }
+}
+
+/// A live Pathfinder effect's group keeps its hidden member in its place, and the group's drawn look
+/// leaves it out. A Trap, which keeps the group's members, keeps the hidden one once, and so it does
+/// with a shadow, whose drawn look leaves it out too.
+#[test]
+fn a_hidden_member_is_not_in_the_drawn_look_of_a_live_pathfinder_effect() {
+    let (n, _, p) = read_one(|doc| {
+        let g = squares_with(doc, 0.0, vec![fx("pathfinder.trim", serde_json::json!({}))]);
+        with_hidden(doc, g, "Unseen", true)
+    });
+    assert!(p.contains("(Adobe Pathfinder)"), "{p}");
+    let shown_members: Vec<_> = n.children().unwrap().iter().map(|c| c.visible).collect();
+    assert_eq!(shown_members, [false, true, true]);
+    assert_eq!(p.matches("\n%_123 -70 m\n").count(), 1, "{p}");
+    assert!(!p.contains("\n123 -70 m\n"), "{p}");
+
+    for shadow in [false, true] {
+        let (n, _, p) = read_one(|doc| {
+            let mut effects = vec![fx("pathfinder.trap", serde_json::json!({}))];
+            effects.extend(shadow.then(drop_shadow));
+            let g = squares_with(doc, 0.0, effects);
+            with_hidden(doc, g, "Unseen", false)
+        });
+        assert_eq!(hidden_named([&n], "Unseen"), 1, "{shadow}");
+        assert_eq!(n.appearance.effects.len(), usize::from(shadow));
+        assert_eq!(p.matches("\n%_123 -70 m\n").count(), usize::from(shadow), "{p}");
+        assert_eq!(p.matches("\n123 -70 m\n").count(), usize::from(!shadow), "{p}");
+    }
+}
+
+/// A group bound to a visibility variable, or with a hidden member bound to one, whose Pathfinder
+/// effect is applied keeps the binding, and its shadow is left out with the warning.
+#[test]
+fn an_applied_pathfinder_group_with_a_variable_keeps_its_binding() {
+    use vectorcraft_doc::{Variable, VariableKind};
+    for member in [false, true] {
+        let mut doc = Document::new(200.0, 100.0);
+        let g = stroked_with(&mut doc, true, vec![fx("pathfinder.trim", serde_json::json!({})), drop_shadow()]);
+        let g = with_hidden(&mut doc, g, "Unseen", false);
+        let id = if member { g.children().unwrap().last().unwrap().id } else { g.id };
+        put(&mut doc, g);
+        doc.variables.variables.push(Variable { name: "show".into(), kind: VariableKind::Visibility });
+        doc.variables.bind(id, "show");
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(out.warnings.iter().any(|w| w == writer::EFFECTS), "{member}: {:?}", out.warnings);
+        assert!(!out.warnings.iter().any(|w| w == writer::BINDINGS), "{member}: {:?}", out.warnings);
+        let back = read_back(&doc);
+        assert_eq!(back.variables.objects_of("show").len(), 1, "{member}");
+        assert_eq!(hidden_named(&back.layers, "Unseen"), 1, "{member}");
+    }
+}
+
+/// Hidden groups with a Pathfinder effect in one another, each with a hidden square: every square is
+/// kept once. The effects of the groups past the rounds of baking are left out with the warning.
+#[test]
+fn hidden_pathfinder_groups_in_one_another_keep_each_hidden_member_once() {
+    let rounds = writer::MAX_NEST as usize;
+    for (levels, warns) in [(rounds + 1, false), (rounds + 4, true)] {
+        let mut doc = Document::new(200.0, 100.0);
+        let mut inner: Option<Node> = None;
+        for level in (0..levels).rev() {
+            let c = square(&mut doc, Rect::new(10.0, 10.0, 50.0, 50.0), Color::rgb(1.0, 0.0, 0.0));
+            let g = group(&mut doc, vec![c], false);
+            let mut g = with_hidden(&mut doc, g, &format!("Unseen {level}"), false);
+            if let Some(mut inner) = inner.take() {
+                inner.visible = false;
+                g.children_mut().unwrap().push(Arc::new(inner));
+            }
+            g.appearance = Appearance { effects: vec![fx("pathfinder.add", serde_json::json!({}))], ..Appearance::default() }.into();
+            inner = Some(g);
+        }
+        put(&mut doc, inner.unwrap());
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w == writer::EFFECTS), warns, "{levels}: {:?}", out.warnings);
+        let back = read_back(&doc);
+        for level in 0..levels {
+            assert_eq!(hidden_named(&back.layers, &format!("Unseen {level}")), 1, "level {level} of {levels}");
+        }
+    }
+}
+
+/// Baking a symbol's art leaves out a hidden member that would keep the symbol's instances or a
+/// pattern in it from being written as such, the save warns about it, and other hidden members stay.
+#[test]
+fn a_symbol_keeps_only_plain_hidden_members_of_a_pathfinder_group() {
+    let effects = || vec![fx("pathfinder.trim", serde_json::json!({}))];
+    for plain in [true, false] {
+        let mut doc = Document::new(200.0, 100.0);
+        let art = stroked_with(&mut doc, true, effects());
+        let mut art = with_hidden(&mut doc, art, "Unseen", false);
+        let label = vectorcraft_doc::TextObject::point(craft_geom::Point::new(10.0, 70.0), "Ann", style(18.0, Color::BLACK));
+        let mut label = named(text_node(&mut doc, label), "Label");
+        label.visible = false;
+        if !plain {
+            art.children_mut().unwrap().push(Arc::new(label));
+        }
+        doc.symbols.push(Symbol { dynamic: false, name: "S".into(), art: Arc::new(art) });
+        let placed = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::scale(0.5) });
+        put(&mut doc, placed);
+        let baked = super::baked(&doc).unwrap();
+        let art = |name: &str| hidden_named(baked.symbols.iter().filter(|s| s.name == "S").map(|s| &s.art), name);
+        assert_eq!((art("Unseen"), art("Label")), (1, 0), "{plain}");
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w == writer::HIDDEN_EFFECTS), !plain, "{plain}: {:?}", out.warnings);
+        assert!(!out.warnings.iter().any(|w| w == writer::SYMBOL_ART), "{plain}: {:?}", out.warnings);
+    }
+}
+
+/// A group with more segments than a Pathfinder effect takes keeps its members, its hidden one
+/// among them; a group in it with a Pathfinder effect of its own is cut. Each hidden member is kept
+/// once, whichever comes first.
+#[test]
+fn baking_past_the_pathfinder_budget_keeps_each_hidden_member_once() {
+    for own_first in [true, false] {
+        let mut doc = Document::new(200.0, 100.0);
+        let trim = || fx("pathfinder.trim", serde_json::json!({}));
+        let points = craft_pathops::SHAPE_BUILDER_MAX_SEGMENTS + 1;
+        let mut zigzag = craft_geom::BezPath::new();
+        zigzag.move_to((0.0, 0.0));
+        for i in 1..points {
+            zigzag.line_to((200.0 * i as f64 / points as f64, if i % 2 == 0 { 0.0 } else { 1.0 }));
+        }
+        zigzag.line_to((200.0, 90.0));
+        zigzag.close_path();
+        let big = Node::path(doc.alloc_id(), PathData::from_bezpath(&zigzag), Appearance::basic(black_fill(), Paint::None, 0.0));
+        let inner = stroked_with(&mut doc, true, vec![trim()]);
+        let inner = with_hidden(&mut doc, inner, "Inside", false);
+        let mut outer = group(&mut doc, vec![big, inner], false);
+        outer.appearance = Appearance { effects: vec![trim()], ..Appearance::default() }.into();
+        let outer = with_hidden(&mut doc, outer, "Beside", own_first);
+        put(&mut doc, outer);
+        let out = super::baked(&doc).unwrap();
+        assert_eq!(hidden_named(&out.layers, "Beside"), 1, "{own_first}");
+        assert_eq!(hidden_named(&out.layers, "Inside"), 1, "{own_first}");
+    }
+}
+
+/// Baking the art for the editing data keeps a hidden member once in a layer with a Pathfinder effect,
+/// in a compound shape, in a group with Crop Marks (in the object beside the marks), and in symbol,
+/// pattern and opacity mask art.
+#[test]
+fn baking_keeps_hidden_members_wherever_a_pathfinder_effect_is() {
+    let trim = || fx("pathfinder.trim", serde_json::json!({}));
+    let mut doc = Document::new(200.0, 100.0);
+    let mut art = |name: &str, effects: Vec<vectorcraft_doc::Effect>| {
+        let g = stroked_with(&mut doc, true, effects);
+        with_hidden(&mut doc, g, name, false)
+    };
+    let symbol = art("In a symbol", vec![trim()]);
+    let tile = art("In a tile", vec![trim()]);
+    let mask = art("In a mask", vec![trim()]);
+    let marked = art("With marks", vec![trim(), fx("cropMarks", serde_json::json!({}))]);
+    let mut shape = art("In a shape", vec![]);
+    shape.extras_mut().compound_shape = true;
+    let in_layer = art("In a layer", vec![]);
+    let mut masked = square(&mut doc, Rect::new(10.0, 10.0, 60.0, 60.0), Color::BLACK);
+    masked.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, false)));
+    for n in [marked, shape, masked] {
+        put(&mut doc, n);
+    }
+    let mut layer = Node::layer(doc.alloc_id(), "Cut", LayerColor::Preset(1));
+    *layer.children_mut().unwrap() = in_layer.children().unwrap().clone();
+    layer.appearance.effects = vec![trim()];
+    doc.layers.push(Arc::new(layer));
+    doc.symbols.push(Symbol { dynamic: false, name: "S".into(), art: Arc::new(symbol) });
+    for (name, width) in [("P", 200.0), ("Narrow", 100.0)] {
+        let mut def = vectorcraft_doc::PatternDef::new(name, vec![Arc::new(tile.clone())]);
+        def.tile = Rect::new(0.0, 0.0, width, 100.0);
+        doc.patterns.push(def);
+    }
+
+    let out = super::baked(&doc).unwrap();
+    for name in ["With marks", "In a shape", "In a layer"] {
+        assert_eq!(hidden_named(&out.layers, name), 1, "{name}");
+    }
+    assert_eq!(hidden_named(out.symbols.iter().filter(|s| s.name == "S").map(|s| &s.art), "In a symbol"), 1);
+    // Past a tile, it would keep the pattern from being written as a pattern.
+    for (name, count) in [("P", 1), ("Narrow", 0)] {
+        let art = out.patterns.iter().filter(|p| p.name == name).flat_map(|p| p.art.iter());
+        assert_eq!(hidden_named(art, "In a tile"), count, "{name}");
+    }
+    let masked = out.layers[0].children().unwrap().iter().find(|n| n.extras().mask.is_some()).unwrap();
+    assert_eq!(hidden_named([&masked.extras().mask.as_ref().unwrap().art], "In a mask"), 1);
+    let marks = out.layers[0].children().unwrap().iter().find(|n| hidden_named([*n], "With marks") == 1).unwrap();
+    let [object, _] = marks.children().unwrap().as_slice() else { panic!("the object and its marks") };
+    assert_eq!(hidden_named([object], "With marks"), 1);
+    let cut = out.layers.iter().find(|l| l.name.as_deref() == Some("Cut")).unwrap();
+    assert!(cut.is_layer());
+    assert_eq!(cut.children().unwrap().iter().filter(|c| !c.visible).count(), 1);
+}
+
 /// Links to graphic styles in pattern tiles count toward the warning about lost links: a tile's
 /// object linked to a style, which is written without its link, warns; and so does an object on the
 /// layers that loses its link while a tile's opacity mask art keeps its own.
@@ -15902,6 +16476,33 @@ fn a_brushs_mask_art_isnt_written_as_a_styled_object_with_its_id() {
     assert!(m.art.appearance.effects.is_empty(), "{:?}", m.art.appearance.effects);
     let (gt, wt) = (art_tree(&s.art), art_tree(&want.art));
     assert!(same_tree(&gt, &wt), "{gt:#} for {wt:#}");
+}
+
+/// A brush stays in the Brushes panel when its art has the id of a group on the layers whose hidden
+/// member is warned about: the warning is the group's alone, whether or not a path uses the brush.
+#[test]
+fn a_brush_with_the_id_of_a_group_warned_about_for_its_hidden_member_is_kept() {
+    use serde_json::json;
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    for used in [false, true] {
+        let mut doc = Document::new(300.0, 200.0);
+        let g = stroked_with(&mut doc, true, vec![fx("pathfinder.trim", json!({})), fx("distort.transform", json!({"moveH": 40.0}))]);
+        let g = with_hidden(&mut doc, g, "Unseen", false);
+        let mut art = brush_art_node();
+        art.id = g.id;
+        let lib = vec![Brush { name: "Spray".into(), kind: BrushKind::Scatter(Scatter { art, ..Scatter::default() }) }];
+        vectorcraft_brush::store(&mut doc, &lib);
+        if used {
+            // Below the group, so the brush's art is worked out before the group is written.
+            brushed(&mut doc, "Spray", (20.0, 150.0), (280.0, 160.0), 1.0);
+        }
+        put(&mut doc, g);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(out.warnings.iter().any(|w| w == writer::HIDDEN_EFFECTS), "{used}: {:?}", out.warnings);
+        assert!(!out.warnings.iter().any(|w| w == writer::BRUSHES), "{used}: {:?}", out.warnings);
+        let names: Vec<String> = vectorcraft_brush::library(&read_back(&doc)).into_iter().map(|b| b.name).collect();
+        assert_eq!(names, ["Spray"], "{used}");
+    }
 }
 
 /// Settings the other tests don't use come back: a Calligraphic brush varying with tilt and bearing,
