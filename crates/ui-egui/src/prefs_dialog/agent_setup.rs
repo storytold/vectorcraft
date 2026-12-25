@@ -37,7 +37,7 @@ pub(super) fn show(app: &mut VectorcraftApp, w: &mut PrefsWindow, ui: &mut egui:
         .show(ui);
         if setup.in_app_image() {
             Text::new(tl!(
-                "An update can change the name of the AppImage file. If it does, run “claude mcp remove --scope user vectorcraft”, then run the new setup command."
+                "An update can change the name of the AppImage file. If it does, close VectorCraft and open the renamed file. Then run “claude mcp remove --scope user vectorcraft” and the new setup command. In an AI app's JSON file, replace the vectorcraft entry with the one from the new JSON configuration."
             ))
             .shade(Shade::Muted)
             .show(ui);

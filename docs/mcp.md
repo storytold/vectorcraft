@@ -956,8 +956,11 @@ command, with the arguments below. Nothing else needs to run first. There are tw
    path of this install's `vectorcraft-cli`, and the command quotes it where it has spaces; a Flatpak runs the tool
    through `flatpak run`, and an AppImage through the `.AppImage` file with `--cli`. The command registers the server
    for every folder (`--scope user`). When the window was started with `VECTORCRAFT_CONFIG_DIR`, both pass it on.
-   After VectorCraft moves, or an update gives the AppImage file a new name, run
-   `claude mcp remove --scope user vectorcraft` and then the new command: `claude mcp add` refuses a name it already has.
+   After VectorCraft moves, or an update gives the AppImage file a new name, close VectorCraft and open it from its
+   new place: the page keeps the path the app was started from. Then run
+   `claude mcp remove --scope user vectorcraft` and the new command: `claude mcp add` refuses a name it already has.
+   For a client set up from the JSON configuration, press **Copy JSON Configuration** again and replace the
+   `vectorcraft` entry under `mcpServers` in that client's file.
    The page has no command to copy while the saved settings keep agents out, in a window started with `--control`,
    or while the app runs from a disk image; it says what to do instead.
 
