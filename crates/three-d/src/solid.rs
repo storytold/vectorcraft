@@ -17,6 +17,7 @@ mod build;
 mod face_map;
 mod inflate;
 mod membrane;
+mod mesh_art;
 mod outline;
 mod rings;
 mod side;
@@ -38,6 +39,7 @@ pub(crate) use inflate::{INFLATED, PUFFED, SOLVE_FIRST};
 pub use inflate::{inflate, inflate_each, inflate_together};
 #[cfg(test)]
 use membrane::{Edges, GRID_BUDGET, MAX_EDGE_ENTRIES, MAX_GRID_WORK, Membrane, cell_triangles};
+pub use mesh_art::{extrude_mesh_art, inflate_mesh_art, plane_mesh_art, revolve_mesh_art};
 pub use rings::TOO_COMPLEX_SURFACE as TOO_COMPLEX_SOLID;
 use rings::signed_area;
 #[cfg(test)]

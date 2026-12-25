@@ -884,10 +884,10 @@ pub(crate) fn carried(id: &str) -> bool {
 /// listed before it? They do when every visible effect there is a geometry effect or one that
 /// copies carry ([`carried`]), and at least one is a raster effect that paints: an SVG filter
 /// without a filter to draw ([`crate::svg_filter::draws`]) doesn't count.
-pub(crate) fn carried_by_copies(before: &[Effect]) -> bool {
-    let shown = || before.iter().filter(|e| e.visible);
-    shown().all(|e| crate::is_geometry(&e.id) || carried(&e.id))
-        && shown().any(|e| follows(&e.id) || (e.id == crate::SVG_FILTER && crate::svg_filter::draws(&e.params)))
+pub(crate) fn carried_by_copies<'a>(before: impl Iterator<Item = &'a Effect> + Clone) -> bool {
+    let mut shown = before.filter(|e| e.visible);
+    shown.clone().all(|e| crate::is_geometry(&e.id) || carried(&e.id))
+        && shown.any(|e| follows(&e.id) || (e.id == crate::SVG_FILTER && crate::svg_filter::draws(&e.params)))
 }
 
 /// The Transform effect's parameter for the effects listed before it that its reference point

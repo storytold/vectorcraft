@@ -420,6 +420,24 @@ pub fn has_painted_plugin_effect(n: &Node) -> bool {
     n.appearance.effects.iter().any(painted) || n.appearance.items.iter().any(|i| i.effects().iter().any(painted))
 }
 
+/// Does `n` have a visible effect, its own, a fill's or stroke's or its type path's, that can draw
+/// another shape for another color or opacity of what it is on? A plug-in is given the paints, a 3D
+/// effect casts no shadow from fully transparent art, and Pathfinder, Vector Halftone and an unknown
+/// effect count too. Raster effects, color adjustments, Crop Marks and the built-in geometry effects
+/// do not.
+pub fn has_effect_shaped_by_paint(n: &Node) -> bool {
+    let shaped = |e: &Effect| {
+        let id = e.id.as_str();
+        let built_in = is_geometry(id) && vectorcraft_plugins::effect::plugin_id(id).is_none();
+        e.visible && !(built_in || is_raster(id) || is_adjustment(id) || id == CROP_MARKS)
+    };
+    let type_path = match &n.kind {
+        vectorcraft_doc::NodeKind::Text(t) => t.type_path_appearance(),
+        _ => None,
+    };
+    std::iter::once(&*n.appearance).chain(type_path).any(|ap| ap.effects.iter().chain(ap.items.iter().flat_map(|i| i.effects())).any(shaped))
+}
+
 /// Is a live-effect plug-in that paints the pieces it returns installed?
 pub fn any_plugin_paints_output() -> bool {
     vectorcraft_plugins::registry::list().iter().any(|p| vectorcraft_plugins::effect::paints_output(&p.manifest().id))

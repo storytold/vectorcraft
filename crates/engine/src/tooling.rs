@@ -951,6 +951,7 @@ impl Session {
             precise_cursors: view.precise,
             global_edit: st.global_edit.as_ref().map_or(&[], |g| g.members.as_slice()),
             interaction_doc: st.interaction.as_ref().map(|it| &*it.doc),
+            interaction_base: st.interaction.as_ref().map(|it| (&*it.selection, it.revision)),
         };
         let tool = if lender {
             let Some(tool) = &mut self.lender else { return R::default() };
