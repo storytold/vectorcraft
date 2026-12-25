@@ -1541,6 +1541,118 @@ fn an_isolating_instance_covers_the_plate_below_and_another_of_its_symbol_does_n
     assert_eq!(uninked_on_cyan(&d, 112..148), 0, "the other one");
 }
 
+/// A see-through group is composited by itself, so white paint in it would lighten the plate below.
+/// An instance there leaves the plate, also when an isolating object draws the same symbol.
+#[test]
+fn an_instance_in_a_see_through_group_leaves_the_plate_when_an_isolating_one_shares_its_symbol() {
+    let instance = |x: f64| {
+        let xf = kurbo::Affine::translate((x, 0.0));
+        Node::new(vectorcraft_doc::NodeId(901), NodeKind::SymbolInstance { symbol: "Yellow".into(), xf })
+    };
+    let mut isolating = instance(10.0);
+    isolating.isolate = true;
+    let mut group = Node::group(vectorcraft_doc::NodeId(902), vec![Arc::new(instance(110.0))]);
+    group.opacity = 0.9;
+    let mut d = over_cyan(vec![isolating, group]);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Yellow".into(), art: Arc::new(overprinting_yellow(0.0)) });
+    assert_eq!(uninked_on_cyan(&d, 12..48), 36, "the isolating instance");
+    assert_eq!(uninked_on_cyan(&d, 112..148), 0, "the one in the group");
+}
+
+/// A square from `x` to `x + 40` filled with the pattern "Tile".
+fn tiled_square(x: f64) -> Node {
+    let look = Appearance::basic(Paint::Pattern { pattern: "Tile".into(), xf: Default::default() }, Paint::None, 0.0);
+    Node::path(vectorcraft_doc::NodeId(901), shapes::rectangle(Rect::new(x, 20.0, x + 40.0, 80.0)), look)
+}
+
+/// Two paths filled with one pattern: only the isolating one covers the plate below it.
+#[test]
+fn an_isolating_pattern_fill_covers_the_plate_below_and_another_of_its_pattern_does_not() {
+    let mut isolating = tiled_square(0.0);
+    isolating.isolate = true;
+    let mut d = over_cyan(vec![isolating, tiled_square(120.0)]);
+    d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(overprinting_yellow(0.0))]));
+    assert!(uninked_on_cyan(&d, 2..38) > 30, "the isolating path");
+    assert_eq!(uninked_on_cyan(&d, 122..158), 0, "the other one");
+}
+
+/// A pattern whose paint all overprints leaves the ink of the art below it in the same isolated group.
+#[test]
+fn an_isolated_overprinting_pattern_keeps_the_ink_of_its_group() {
+    let cyan = Node::path(
+        vectorcraft_doc::NodeId(903),
+        shapes::rectangle(Rect::new(0.0, 20.0, 20.0, 80.0)),
+        Appearance::basic(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)), Paint::None, 0.0),
+    );
+    let mut group = Node::group(vectorcraft_doc::NodeId(902), vec![Arc::new(cyan), Arc::new(tiled_square(0.0))]);
+    group.isolate = true;
+    let mut d = over_cyan(vec![group]);
+    d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(overprinting_yellow(0.0))]));
+    assert_eq!(uninked_on_cyan(&d, 2..18), 0, "over the cyan of the group");
+    assert!(uninked_on_cyan(&d, 22..38) > 10, "beside it");
+}
+
+/// On the plates, the fill of an isolating object with a pattern darkens the art below it only when all
+/// the paint of the tile overprints that art. A brushed stroke, a fill with an effect and the art of a
+/// symbol never do.
+#[test]
+fn only_a_pattern_that_overprints_throughout_darkens_an_isolating_object() {
+    let yellow = || overprinting_yellow(0.0);
+    let mut knocks_out = yellow();
+    knocks_out.appearance.fill_mut().unwrap().overprint = false;
+    let mut isolates = yellow();
+    isolates.isolate = true;
+    let mut brushed = tiled_square(0.0);
+    let mut stroke = vectorcraft_doc::StrokeLayer::new(Paint::Pattern { pattern: "Tile".into(), xf: Default::default() }, 4.0);
+    stroke.brush = Some("Brush".into());
+    brushed.appearance.items = vec![vectorcraft_doc::AppearanceItem::Stroke(stroke)];
+    let mut with_effect = tiled_square(0.0);
+    // Preparing a document for print applies the effects it knows and leaves this one on the fill.
+    let effect = vectorcraft_doc::Effect { id: "test.unknown".into(), params: json!({}), visible: true };
+    with_effect.appearance.items[0].effects_mut().push(effect);
+    let instance = Node::new(vectorcraft_doc::NodeId(901), NodeKind::SymbolInstance { symbol: "Tiled".into(), xf: Default::default() });
+    let cases = [
+        ("overprinting", tiled_square(0.0), vec![yellow()], BlendMode::Darken),
+        ("some of it knocks out", tiled_square(0.0), vec![yellow(), knocks_out], BlendMode::Normal),
+        ("it isolates", tiled_square(0.0), vec![isolates], BlendMode::Normal),
+        ("a brushed stroke", brushed, vec![yellow()], BlendMode::Normal),
+        ("a fill with an effect", with_effect, vec![yellow()], BlendMode::Normal),
+        ("in a symbol", instance, vec![yellow()], BlendMode::Normal),
+    ];
+    for (case, mut n, tile, blend) in cases {
+        n.isolate = true;
+        let mut d = over_cyan(vec![n]);
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Tiled".into(), art: Arc::new(tiled_square(0.0)) });
+        d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", tile.into_iter().map(Arc::new).collect()));
+        let plate = plate_document(&d, &settings(json!({"output": {"mode": "separations"}})), "Cyan");
+        let mut blends = vec![];
+        let mut see = |n: &Node| {
+            for row in &n.appearance.items {
+                if matches!(row.paint(), Paint::Pattern { pattern, .. } if pattern != "Tile") {
+                    blends.push(row.blend());
+                }
+            }
+        };
+        plate.walk(&mut see);
+        plate.symbols.iter().for_each(|s| s.art.walk(&mut see));
+        assert_eq!(blends, [blend], "{case}");
+    }
+}
+
+/// Two keys of a live blend filled with one pattern: only the isolating one covers the plate below it.
+#[test]
+fn an_isolating_key_of_a_blend_covers_the_plate_below_and_a_key_with_its_pattern_does_not() {
+    let mut isolating = tiled_square(0.0);
+    isolating.isolate = true;
+    let children = vec![Arc::new(isolating), Arc::new(tiled_square(120.0))];
+    // The one step is from x 60 to 100, between the keys.
+    let spec = Box::new(vectorcraft_doc::live::BlendSpec { spacing: vectorcraft_doc::live::BlendSpacing::Steps(1), ..Default::default() });
+    let mut d = over_cyan(vec![Node::new(vectorcraft_doc::NodeId(902), NodeKind::Blend { children, spec })]);
+    d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(overprinting_yellow(0.0))]));
+    assert!(uninked_on_cyan(&d, 2..38) > 30, "the isolating key");
+    assert_eq!(uninked_on_cyan(&d, 122..158), 0, "the other key");
+}
+
 /// A colorized image that overprints as a whole and has no ink on the plates that print is left out,
 /// with the setting of its own too, and is drawn inside another object that isolates blending.
 #[test]
