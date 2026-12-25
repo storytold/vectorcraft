@@ -33,7 +33,7 @@ use craft::ui::patterns::dock::DockArea;
 use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::commands::CommandRef;
 use craft::ui::runtime::drag;
-use craft::ui::runtime::env::{Env, PaneEdge, ShellCx};
+use craft::ui::runtime::env::{Env, PaneEdge, RevealEdge, ShellCx};
 use craft::ui::runtime::focus;
 use craft::ui::runtime::frame::{ChromeToggle, request_chrome_toggle};
 use craft::ui::runtime::windows::WindowHost;
@@ -101,8 +101,8 @@ pub(crate) struct Runtime {
     specs: Tracked<Specs>,
     /// The tool rails of the layout, which Shift+Tab keeps shown, kept up to date by [`refresh_specs`].
     rails: Tracked<BTreeSet<PanelKey>>,
-    /// The panels kept when Home hides the floating Tools palette.
-    home_panels: Option<Tracked<BTreeSet<PanelKey>>>,
+    /// The panels kept when Home hides the floating Tools palette, or full screen shows the panels without the rails.
+    kept_panels: Option<Tracked<BTreeSet<PanelKey>>>,
     /// What each tool rail of the layout reads across passes, by its panel.
     pub(crate) rail_models: HashMap<String, crate::toolbar::RailModel>,
     /// Automatic tool strip closures requested during the dock pass.
@@ -662,6 +662,24 @@ fn check_panel_reveal(app: &VectorcraftApp, panel: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether Shift+Tab shows the docked panels over the full-screen canvas, without the bars.
+fn shows_panels_alone(shell: &ShellCx) -> bool {
+    shell.dock_flipped() && shell.dock_visible(PaneEdge::Top)
+}
+
+/// Whether the shell hides the tool rail `panel` while it shows the panels alone. A docked rail shows while its window
+/// edge is revealed.
+fn hides_rail(layout: &Layout<String>, shell: &ShellCx, panel: &str) -> bool {
+    if !is_rail(panel) || !shows_panels_alone(shell) {
+        return false;
+    }
+    match column_of(layout, panel).and_then(|(slot, _)| slot) {
+        Some((DockEdge::Start, _)) => !shell.edge_revealed(RevealEdge::Start),
+        Some((DockEdge::End, _)) => !shell.edge_revealed(RevealEdge::End),
+        _ => true,
+    }
+}
+
 /// Whether the dock draws the body of a panel, including during a temporary edge reveal.
 pub(crate) fn panel_body_shown(app: &VectorcraftApp, panel: &str) -> bool {
     let layout = layout_of(&app.ui);
@@ -671,6 +689,9 @@ pub(crate) fn panel_body_shown(app: &VectorcraftApp, panel: &str) -> bool {
     let Some(shell) = app.dock_rt.shell.as_ref() else { return panels_shown(app) };
     // Shift+Tab closes flyouts from icon columns, even on a revealed edge.
     if shell.panels_hidden() && layout.opens_in_flyout(&panel.to_owned()) {
+        return false;
+    }
+    if hides_rail(layout, shell, panel) {
         return false;
     }
     let Some(place) = layout.place(&panel.to_owned()) else { return false };
@@ -1635,7 +1656,7 @@ pub(crate) fn floating_size(panel: &str) -> egui::Vec2 {
         // Tool's and Shared Edge Merge Tool's menu items open.
         crate::addons::pathtools::ID => egui::vec2(260.0, 660.0),
         // Tall enough to show every control above its Advanced section, and that section's heading.
-        "imageTrace" => egui::vec2(260.0, 420.0),
+        "imageTrace" => egui::vec2(260.0, 460.0),
         // Tall enough to show the CMYK sliders and the room of a full list of Recent Colors.
         "color" => egui::vec2(260.0, 440.0),
         crate::addons::packaging::preview::ID => egui::vec2(520.0, 440.0),
@@ -2148,22 +2169,25 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&S
     let rails = std::mem::take(&mut app.dock_rt.rails);
     // Home leaves a floating Tools palette out of the frame without changing its saved placement.
     // Shift+Tab can still restrict the other visible panels to rails.
-    let mut home_panels = app.dock_rt.home_panels.take();
+    // In full screen Shift+Tab shows the panels and no rail.
+    let mut kept_panels = app.dock_rt.kept_panels.take();
+    let home_hides = home_hides_floating_tools(app);
     let hide = if presenting {
         HidePanels::All
-    } else if home_hides_floating_tools(app) {
-        let kept = workspace
-            .layout()
+    } else if home_hides || shell.is_some_and(shows_panels_alone) {
+        let layout = workspace.layout();
+        let kept = layout
             .panels()
             .into_iter()
-            .filter(|panel| panel.as_str() != "tools" && (!keeps_tools || is_rail(panel)))
+            .filter(|panel| !(home_hides && panel.as_str() == "tools") && (!keeps_tools || is_rail(panel)))
+            .filter(|panel| !shell.is_some_and(|shell| hides_rail(layout, shell, panel)))
             .map(PanelKey::of)
             .collect();
-        let home_panels = home_panels.get_or_insert_with(Tracked::default);
-        if **home_panels != kept {
-            home_panels.edit(|panels| *panels = kept);
+        let kept_panels = kept_panels.get_or_insert_with(Tracked::default);
+        if **kept_panels != kept {
+            kept_panels.edit(|panels| *panels = kept);
         }
-        HidePanels::Except(home_panels)
+        HidePanels::Except(kept_panels)
     } else if keeps_tools {
         HidePanels::Except(&rails)
     } else {
@@ -2185,6 +2209,8 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&S
     if theme::high_contrast(&app.session.prefs, Some(&ctx)) {
         config = config.rail_active_look(theme::active_look(&app.session.prefs, Some(&ctx)));
     }
+    let body = ui.max_rect();
+    let around = crate::application_frame::reserve_around(app, ui);
     let output = {
         let mut panels = Panels { app: &mut *app, ctx: ctx.clone() };
         let mut area = DockArea::new("Dock", Bind::given(workspace), &specs, &mut panels, config).hide(hide).flyout(Bind::bound(&mut flyout));
@@ -2196,9 +2222,12 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&S
         }
         if auto_collapse { area.auto_collapse().show(ui) } else { area.show(ui) }
     };
+    if let Some(at) = around {
+        crate::application_frame::paint_around(app, ui, body, at);
+    }
     app.dock_rt.specs = specs;
     app.dock_rt.rails = rails;
-    app.dock_rt.home_panels = home_panels;
+    app.dock_rt.kept_panels = kept_panels;
     app.dock_rt.panel_layers = std::mem::take(&mut app.dock_rt.drawing_layers);
     // A workspace a command switched to or changed in this pass (`Workspace::replace`) stays; the
     // pass's edits were to the one it replaced. Installing them acknowledges the floating windows'

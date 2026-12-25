@@ -40,6 +40,12 @@ pub(super) fn available(index: usize) -> bool {
     lang(index).is_some_and(|l| patterns(l).is_none_or(|p| !p.is_empty()))
 }
 
+/// Whether [`points`] takes break points from the patterns of an installed Language pack: only in
+/// the pattern languages ([`fits`]).
+pub(super) fn reads_pack_patterns(index: usize) -> bool {
+    lang(index).is_some_and(|l| patterns(l).is_some())
+}
+
 /// A Latin letter or a combining mark.
 fn latin(c: char) -> bool {
     matches!(c.script(), Script::Latin | Script::Inherited) && c != '\u{200c}' && c != '\u{200d}'

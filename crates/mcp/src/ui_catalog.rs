@@ -637,6 +637,18 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "{} turn the view about the center of the canvas to the angle the selected objects share (selectionRotation in document.inspect, 0 when they differ), so their bounding box is square to the window; returns {angle}",
     ),
     ("view.rotateReset", "Reset Rotate View", "Cmd+Shift+1", "{}"),
+    (
+        "window.applicationFrame",
+        "Application Frame",
+        "",
+        "{on?: bool} macOS desktop app: true keeps the bars, panels and documents in one window; false leaves the bars and docked panels at the edges of the screen, lets the desktop show between them and puts each document in a window of its own; the documents that floated for it go back under their tabs when it is on again, and one that floated before stays in its window; a full screen mode shows the window until it ends; without `on` it toggles; saved with the preferences; an error on other platforms and when the window is not drawn with Metal; returns the saved setting",
+    ),
+    (
+        "window.applicationBar",
+        "Application Bar",
+        "",
+        "{on?: bool} macOS desktop app: shows or hides the bar at the top of the screen while the Application Frame is off, and is an error while it is on; a full screen mode does not use the setting until it ends; without `on` it toggles; saved with the preferences; returns the saved setting",
+    ),
     ("window.control", "Control", "", "{}"),
     ("window.helpBar", "Help Bar", "", "{} toggle the tool-help strip independently of the status bar; returns the new visibility"),
     (
@@ -856,7 +868,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "window.panels",
         "Panels Except Tools and Control",
         "Shift+Tab",
-        "{} show/hide the dock and the floating panels (hiding them closes a panel popped out of the icon column), leaving the toolbar and the Control bar as they are; returns whether the panels show",
+        "{} show/hide the dock and the floating panels (hiding them closes a panel popped out of the icon column), leaving the toolbar and the Control bar as they are; in Full Screen Mode, show/hide the docked panels over the canvas, without the toolbar, the Control bar and the floating panels; outside Full Screen Mode, returns whether the panels show",
     ),
     (
         "window.panels.peek",

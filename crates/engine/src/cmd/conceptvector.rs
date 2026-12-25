@@ -11,11 +11,13 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Rect};
 use serde_json::{Value, json};
+use vectorcraft_color::cms::{Cms, ProfileKind, with_active};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::appearance::{AppearanceItem, FillLayer, LineCap, LineJoin, StrokeLayer};
 use vectorcraft_doc::{Appearance, ImageObject, Node, NodeId, NodeKind};
 
 use super::buildcmds::TRACE_NAME;
+use super::colormgmt::ImageSampleSpace;
 use super::edit::selected_roots;
 use super::pathops::shape_node;
 use super::{CommandSpec, EngineError, Result, Session, always, bad, checked_id, cmd, has_doc, text_param};
@@ -43,6 +45,9 @@ pub(crate) struct Job {
     source: NodeId,
     image: ImageObject,
     bytes: Arc<Vec<u8>>,
+    /// The document's color settings when it was made, which the working RGB numbers of its
+    /// variations ([`Variation::working_rgb`]) are in.
+    cms: Arc<Cms>,
     provider: String,
     outcome: Outcome,
 }
@@ -79,6 +84,12 @@ impl Session {
             Outcome::Done(v) => Some((v.as_slice(), (j.image.width, j.image.height))),
             Outcome::Canceled => None,
         }
+    }
+
+    /// The color settings job `job` was made in, which the numbers of its variations with
+    /// [`Variation::working_rgb`] set are in; `None` for a job this session does not keep.
+    pub fn concept_job_cms(&self, job: u64) -> Option<Arc<Cms>> {
+        self.concept.jobs.iter().find(|j| j.id == job).map(|j| Arc::clone(&j.cms))
     }
 
     /// The document ([`crate::DocState::uid`]) job `job` was made in; `None` for a job this session
@@ -213,6 +224,8 @@ pub struct ConceptRun {
     doc: u64,
     source: NodeId,
     image: ImageObject,
+    /// The document's color settings, which the provider runs under on whichever thread.
+    cms: Arc<Cms>,
 }
 
 impl ConceptRun {
@@ -258,7 +271,9 @@ impl ConceptRun {
         };
         let (source, image, bytes) = source(s, C, p)?;
         let request = Request { image: bytes, width: image.width, height: image.height, prompt, styles, detail, output };
-        Ok(ConceptRun { provider, provider_id: pid, request, doc: s.doc()?.uid, source, image })
+        let st = s.doc()?;
+        let cms = super::colormgmt::doc_cms(&st.doc);
+        Ok(ConceptRun { provider, provider_id: pid, request, doc: st.uid, source, image, cms })
     }
 
     /// The document it was prepared in ([`crate::DocState::uid`]).
@@ -274,7 +289,8 @@ impl ConceptRun {
     /// Asks the provider for the variations and checks them ([`cv::check_result`]), telling `steps`
     /// how far it has got; it touches no document. A panic in the provider is an error.
     pub fn run(&self, steps: cv::Steps) -> std::result::Result<Vec<Variation>, ProviderError> {
-        let made = crate::guard::catch_panic(|| self.provider.generate(&self.request, steps)).map_err(ProviderError::Internal)??;
+        let generate = || crate::guard::catch_panic(|| self.provider.generate(&self.request, steps));
+        let made = with_active(Arc::clone(&self.cms), generate).map_err(ProviderError::Internal)??;
         cv::check_result(&self.request, &made)?;
         Ok(made)
     }
@@ -291,6 +307,11 @@ impl ConceptRun {
     /// styles made so far are checked together ([`cv::check_result`]) after each one, so the
     /// totals stop the run as soon as they are passed. A panic in the provider is an error.
     pub fn run_part(&self, run: &mut PartRun, steps: cv::Steps) -> std::result::Result<bool, ProviderError> {
+        with_active(Arc::clone(&self.cms), || self.next_part(run, steps))
+    }
+
+    /// [`Self::run_part`] under the document's color settings.
+    fn next_part(&self, run: &mut PartRun, steps: cv::Steps) -> std::result::Result<bool, ProviderError> {
         let guard = ProviderError::Internal;
         if run.parts.is_none() {
             run.parts = Some(crate::guard::catch_panic(|| self.provider.parts(&self.request)).map_err(guard)?);
@@ -339,6 +360,7 @@ impl ConceptRun {
             source: self.source,
             image: self.image,
             bytes: self.request.image,
+            cms: self.cms,
             provider: self.provider_id.to_string(),
             outcome: Outcome::Done(Arc::new(variations)),
         };
@@ -505,10 +527,10 @@ fn cancel(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// The appearance of variation path `p`, its widths scaled by `unit` (points per pixel). Its
-/// colors are stored in the model of `to` ([`super::paint::stored_color`]): CMYK in a CMYK
-/// document, RGB when `to` is `None`.
-fn appearance_of(p: &cv::VectorPath, unit: f64, to: Option<&super::paint::StoreIn>) -> Appearance {
-    let solid = |c: [u8; 3]| Paint::solid(super::paint::stored_color(to, Color::rgb8(c[0], c[1], c[2])));
+/// colors are read with `color` and stored in the model of `to` ([`super::paint::stored_color`]):
+/// CMYK in a CMYK document, RGB when `to` is `None`.
+fn appearance_of(p: &cv::VectorPath, unit: f64, color: impl Fn([f32; 3]) -> Color, to: Option<&super::paint::StoreIn>) -> Appearance {
+    let solid = |c: [u8; 3]| Paint::solid(super::paint::stored_color(to, color(c.map(|v| f32::from(v) / 255.0))));
     let mut items = vec![];
     if let Some(c) = p.fill {
         items.push(AppearanceItem::Fill(FillLayer::new(solid(c))));
@@ -533,7 +555,7 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
         _ => return Err(list_error()),
     };
     let stale = || bad(C, format!("job {job} no longer applies: its document, image or image placement changed, so generate again"));
-    let (doc, source, image, bytes, picked, label_of) = {
+    let (doc, source, image, bytes, made_in, picked, label_of) = {
         let j = s.concept.jobs.get(at).ok_or_else(|| no_job(C, job))?;
         let Outcome::Done(all) = &j.outcome else { return Err(bad(C, format!("job {job} has no results to insert: it was canceled"))) };
         // The count is checked before the ids are read or scanned for repeats.
@@ -549,7 +571,7 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
         // In the provider's order, whatever order they were listed or generated in.
         picked.sort_by_key(|v| style_rank(&s.concept.registry, &j.provider, &v.style));
         let labels: Vec<String> = picked.iter().map(|v| style_label(&s.concept.registry, &j.provider, &v.style)).collect();
-        (j.doc, j.source, j.image.clone(), Arc::clone(&j.bytes), picked, labels)
+        (j.doc, j.source, j.image.clone(), Arc::clone(&j.bytes), Arc::clone(&j.cms), picked, labels)
     };
     // The same document, the same object showing the same pixels where they were.
     let st = s.doc()?;
@@ -706,19 +728,24 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(room());
     }
     let ids = s.edit("Concept to Vector", |d, sel| {
+        // Working RGB numbers are the document's own while it has the RGB profile they were made
+        // in; under another one they are read through the profile they were made in.
+        let own = super::colormgmt::doc_cms(d).same_source_profile(&made_in, ProfileKind::Rgb);
         let mut groups = vec![];
         let to = super::paint::StoreIn::document(d);
         for ((v, label), off) in picked.into_iter().zip(label_of).zip(&offsets) {
             let dx = x0 + off - first;
             let xf = Affine::translate((dx, 0.0)) * image.xf;
             let mut members = Vec::with_capacity(v.paths.len());
+            let space = ImageSampleSpace::from_working(v.working_rgb && own);
+            let color = |rgb| space.color(if v.working_rgb && !own { made_in.rgb_to_srgb(rgb) } else { rgb });
             for vp in &v.paths {
                 let path = vp.path.transformed(xf);
                 if path.bounds().is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().any(|c| c.abs() > d.coord_limit())) {
                     return Err(room());
                 }
                 let mut node = shape_node(d, path, None);
-                node.appearance = appearance_of(vp, unit, to.as_ref()).into();
+                node.appearance = appearance_of(vp, unit, color, to.as_ref()).into();
                 members.push(Arc::new(node));
             }
             let mut g = Node::group(d.alloc_id(), members);

@@ -6,7 +6,9 @@ use serde_json::{Value, json};
 use unicode_normalization::char::is_combining_mark;
 use vectorcraft_color::Paint;
 use vectorcraft_doc::text::TypeStyles;
-use vectorcraft_doc::{Appearance, CharStyle, Node, NodeId, NodeKind, ParaStyle, RubySpan, TextKind, TextObject, TextRun, TypeFragment};
+use vectorcraft_doc::{
+    Appearance, CharStyle, Document, Node, NodeId, NodeKind, ParaStyle, RubySpan, Selection, TextKind, TextObject, TextRun, TypeFragment,
+};
 use vectorcraft_text::{FontDb, FontFace, edit};
 
 use super::fonts::font_unavailable;
@@ -88,7 +90,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Area / Path Type",
             [],
             None,
-            "{path: id, mode: \"area\"|\"onPath\", text?: \"\", vertical?: bool = false, at?: [x, y] (on-path start: nearest point; anything but two numbers: an error), flip?: bool = false (onPath: the type goes on the other side of the path, which runs the other way, and still starts at `at`; true with area: an error), size?: pt 0.1..1296 (outside it: an error), font?, style?, color?, attrs?: {name: value}, keepModel? (as text.create), fit?: none|autoHeight|shrinkText|block, fitMinPercent?, wordGap?, lineGap? (area: as text.areaOptions; default autoHeight when the autoSizeAreaType preference is on), placeholder?: bool (placeholder text instead, as text.create), justify?, leadingModel?, charAlign? (as text.create)} turn a path into an area-type frame or a type-on-a-path baseline (the path's paint is dropped) → {id, bounds: {x, y, width, height} (as text.create), overflow?: [id] (the text doesn't fit; left out when it fits)}",
+            "{path: id, mode: \"area\"|\"onPath\", parent?: id (a shown, unlocked layer or group: the type goes on top of its contents; default: in the path's place; refused: the groups text.create's parent refuses, a hidden or locked path and a clip group's clipping path), text?: \"\", vertical?: bool = false, at?: [x, y] (on-path start: nearest point; anything but two numbers: an error), flip?: bool = false (onPath: the type goes on the other side of the path, which runs the other way, and still starts at `at`; true with area: an error), size?: pt 0.1..1296 (outside it: an error), font?, style?, color?, attrs?: {name: value}, keepModel? (as text.create), fit?: none|autoHeight|shrinkText|block, fitMinPercent?, wordGap?, lineGap? (area: as text.areaOptions; default autoHeight when the autoSizeAreaType preference is on), placeholder?: bool (placeholder text instead, as text.create), justify?, leadingModel?, charAlign? (as text.create)} turn a path into an area-type frame or a type-on-a-path baseline (the path's paint is dropped) → {id, bounds: {x, y, width, height} (as text.create), overflow?: [id] (the text doesn't fit; left out when it fits)}",
             has_doc,
             create_in_path
         ),
@@ -2070,6 +2072,33 @@ fn touch_type(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"id": id.0, "start": a, "end": b}))
 }
 
+/// Takes the path `pid` out of the document and puts the type `n` made from it on top of the contents
+/// of `parent`. The Intertwine and Live Paint groups the path leaves are settled as `node.move`
+/// settles them. Refuses type that `parent` can't intertwine, and a path whose leaving would make an
+/// ordinary group named as a tracing one.
+fn type_out_of_path(d: &mut Document, sel: &mut Selection, pid: NodeId, parent: NodeId, n: Node) -> Result<()> {
+    const C: &str = "text.createInPath";
+    if let Some(what) = super::intertwine::refused_in(d, Some(parent), &n) {
+        return Err(bad(C, format!("{what} can't be intertwined")));
+    }
+    let from = d.parent_of(pid);
+    let is_tracing = |d: &Document| from.and_then(|f| d.node(f)).is_some_and(super::is_trace_group);
+    let was_tracing = is_tracing(d);
+    let live_paint = super::buildcmds::LivePaintMove::plan(d, &[pid], Some(parent), false)?;
+    let left = super::intertwine::groups_of(d, &[pid]);
+    let id = n.id;
+    d.keep_template_sources(&[pid], |d| {
+        d.remove(pid)?;
+        d.insert(Some(parent), usize::MAX, n)
+    })?;
+    if is_tracing(d) && !was_tracing {
+        return Err(bad(C, "Only Image Trace can make a tracing: rename the group the path is in first"));
+    }
+    super::intertwine::settle_members(d, &[], &left)?;
+    live_paint.finish(d, sel, &[id])?;
+    Ok(())
+}
+
 fn create_in_path(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "text.createInPath";
     let pid = object_param(p, "path", C)?.ok_or_else(|| bad(C, "missing `path` (a path object id)"))?;
@@ -2082,6 +2111,17 @@ fn create_in_path(s: &mut Session, p: &Value) -> Result<Value> {
     let NodeKind::Path { path, .. } = &node.kind else { return Err(bad(C, "`path` must be a path object")) };
     if path.is_empty() {
         return Err(bad(C, "the path is empty"));
+    }
+    let parent = super::create::art_parent(s, p, C)?;
+    if parent.is_some() {
+        let d = &s.doc()?.doc;
+        if !d.is_editable(pid) {
+            return Err(bad(C, "the path is hidden or locked"));
+        }
+        // The clipping path stays in its clip group, as `node.move` keeps it there.
+        if d.position(pid).is_some_and(|(from, i, _)| i == 0 && from.and_then(|f| d.node(f)).is_some_and(Node::clips)) {
+            return Err(bad(C, "the clipping path stays at the bottom of its clip group; release the clipping mask first"));
+        }
     }
     if !on_path && !path.is_closed() && path.bounds().is_none_or(|b| b.width() < 1.0 || b.height() < 1.0) {
         return Err(bad(C, "area type needs a path that encloses an area"));
@@ -2147,14 +2187,19 @@ fn create_in_path(s: &mut Session, p: &Value) -> Result<Value> {
         refresh_bounds(&mut t);
     }
     let id = s.edit(if on_path { "Type on a Path" } else { "Area Type" }, |d, sel| {
-        let (par, idx, _) = d.position(pid).ok_or(EngineError::NoNode(pid))?;
-        d.remove(pid)?;
         let id = d.alloc_id();
         let mut n = Node::new(id, NodeKind::Text(Box::new(t)));
         n.appearance = Appearance::default().into();
         n.opacity = node.opacity;
         n.name = node.name.clone();
-        d.insert(par, idx, n)?;
+        match parent {
+            Some(parent) => type_out_of_path(d, sel, pid, parent, n)?,
+            None => {
+                let (par, idx, _) = d.position(pid).ok_or(EngineError::NoNode(pid))?;
+                d.remove(pid)?;
+                d.insert(par, idx, n)?;
+            }
+        }
         sel.set([id]);
         Ok(id)
     })?;

@@ -4733,6 +4733,18 @@ effect	Points	Body
 	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	Tento název má písmo nainstalované mimo úložiště písem. Chcete-li nainstalovat toto písmo, nejdříve ono druhé odeberte nástroji pro písma ve vašem systému.
 	Sample Text	Ukázkový text
 @id	fontsBrowse.script	Systém písma
+	Browse	Procházet
+	Category	Kategorie
+	Install	Nainstalovat
+	Installed	Nainstalováno
+@id	fontsBrowse.tabInstalled	Nainstalovaná
+	Source	Zdroj
+	Sample	Ukázka
+@id	fontsPanel.display	Akcidenční
+@id	fontPicker.scriptFilter	Systém písma
+@id	fontPicker.classScript	Psací
+@id	fontsBrowse.variable	Variabilní
+@id	fontPicker.formatVariable	Variabilní
 	Search fonts	Hledat písma
 	Search installed fonts	Hledat nainstalovaná písma
 	Selected text	Vybraný text
