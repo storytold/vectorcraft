@@ -147,6 +147,7 @@ proptest! {
         stsh in prop_oneof![1 => prop::collection::vec(any::<u8>(), 0..120), 3 => arb_stsh()],
         ffn in prop::collection::vec(any::<u8>(), 0..80),
         boxes in prop::option::of(arb_text_boxes()),
+        notes in prop::option::of(arb_notes()),
         changes in prop_oneof![
             3 => Just(vec![]),
             1 => prop::collection::vec((any::<bool>(), any::<prop::sample::Index>(), any::<u8>()), 1..4),
@@ -159,6 +160,10 @@ proptest! {
         let (mut wd, mut table) = word97((&text, compressed, prm), &prcs, &chpx, istd, &papx, &stsh, &ffn);
         if let Some(boxes) = &boxes {
             boxes.add(&mut wd, &mut table, text.encode_utf16().count());
+        }
+        if let Some(notes) = &notes {
+            let main: Vec<u16> = text.encode_utf16().collect();
+            notes.add(&mut wd, &mut table, &main);
         }
         // A changed byte anywhere in either stream: in the FIB, the text, a property page or a
         // table.
@@ -391,8 +396,8 @@ fn arb_cfb_damage() -> impl Strategy<Value = CfbDamage> {
 }
 
 /// Characters of a Word document's text: letters, marks of paragraphs, cells and breaks, fields,
-/// pictures, hyphens and surrogate-free Unicode.
-const DOC_CHARS: &str = "ab \r\u{7}\u{B}\u{C}\u{13}\u{14}\u{15}\u{1}\u{8}\t\u{1E}\u{1F}(é“✓";
+/// pictures, note references, hyphens and surrogate-free Unicode.
+const DOC_CHARS: &str = "ab \r\u{2}\u{7}\u{B}\u{C}\u{13}\u{14}\u{15}\u{1}\u{8}\t\u{1E}\u{1F}(é“✓";
 
 /// Character and paragraph properties: Prls the Word 97-2003 reader knows, with operands in and out
 /// of range, and raw bytes.
@@ -596,6 +601,76 @@ fn arb_text_boxes() -> impl Strategy<Value = TextBoxes> {
         whole,
         anchors,
     })
+}
+
+/// Footnotes and endnotes that take the last characters of a [`word97`] document's main text.
+#[derive(Debug)]
+struct Notes {
+    /// How many characters are left to the main text, and then to the footnotes.
+    split: [prop::sample::Index; 2],
+    kinds: [NoteList; 2],
+}
+
+/// The lists of the notes of one kind.
+#[derive(Debug)]
+struct NoteList {
+    /// The references' CPs, and whether each note is numbered automatically. None: the note
+    /// references of the main text, all numbered.
+    refs: Option<Vec<(u32, u16)>>,
+    /// The CPs the notes' text starts at.
+    cps: Vec<u32>,
+    /// A CP starts each note's text, and the last note ends where the notes do.
+    whole: bool,
+}
+
+impl Notes {
+    /// Writes them into the streams of a document whose text is `text`.
+    fn add(&self, wd: &mut [u8], table: &mut Vec<u8>, text: &[u16]) {
+        let main = u32::from_le_bytes(wd[76..80].try_into().unwrap()) as usize;
+        let left = self.split[0].index(main + 1);
+        let footnotes = self.split[1].index(main - left + 1);
+        let mut put = |at: usize, v: u32| wd[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        put(76, left as u32);
+        // ccpFtn and ccpEdn, and the pairs of their references and text.
+        for (kind, (at, len, index)) in self.kinds.iter().zip([(80, footnotes, 2), (96, main - left - footnotes, 46)]) {
+            put(at, len as u32);
+            let own = || (0u32..).zip(&text[..left]).filter(|(_, c)| **c == 2).map(|(cp, _)| (cp, 1)).collect();
+            let mut refs = kind.refs.clone().unwrap_or_else(own);
+            let mut cps = kind.cps.clone();
+            if kind.whole {
+                cps.retain(|cp| (*cp as usize) < len);
+                refs.truncate(cps.len());
+                cps.truncate(refs.len());
+                cps.extend([len as u32, 0]);
+            }
+            let mut list: Vec<u8> = refs.iter().map(|r| r.0).chain([left as u32]).flat_map(u32::to_le_bytes).collect();
+            list.extend(refs.iter().flat_map(|r| r.1.to_le_bytes()));
+            let cps: Vec<u8> = cps.iter().flat_map(|cp| cp.to_le_bytes()).collect();
+            for (index, part) in [(index, list), (index + 1, cps)] {
+                put(154 + 8 * index, table.len() as u32);
+                put(158 + 8 * index, part.len() as u32);
+                table.extend(part);
+            }
+        }
+    }
+}
+
+/// Footnotes and endnotes with CPs mostly in order and references at the main text's or anywhere.
+fn arb_notes() -> impl Strategy<Value = Notes> {
+    let list = || {
+        let refs = prop_oneof![3 => Just(None), 1 => prop::collection::vec((0u32..30, 0u16..2), 0..4).prop_map(Some)];
+        let cps = (prop::collection::vec(0u32..20, 1..6), prop::bool::weighted(0.8)).prop_map(|(mut cps, in_order)| {
+            if in_order {
+                cps.sort_unstable();
+                cps.dedup();
+                // The first note starts the notes' text.
+                cps[0] = 0;
+            }
+            cps
+        });
+        (refs, cps, prop::bool::weighted(0.8)).prop_map(|(refs, cps, whole)| NoteList { refs, cps, whole })
+    };
+    (any::<[prop::sample::Index; 2]>(), [list(), list()]).prop_map(|(split, kinds)| Notes { split, kinds })
 }
 
 /// A well-formed paragraph, or a table row of two such paragraphs.
@@ -1053,7 +1128,10 @@ fn arb_docx_leaf() -> impl Strategy<Value = String> {
 
 /// Control words the RTF reader knows, and one it doesn't.
 const RTF_WORDS: &str = "par line pard plain b i ul ulnone fs f cf u uc qc qj li fi sb sa rtlpar cell row tab fonttbl colortbl red blue \
-                         pict bin deff super sub up dn scaps caps ansi ansicpg mac pc pca fcharset cpg stylesheet upr ud zzunknown";
+                         pict bin deff super sub up dn scaps caps ansi ansicpg mac pc pca fcharset cpg stylesheet upr ud \
+                         footnote ftnalt chftn v header headerl \
+                         headerr headerf footer footerf facingp titlepg sectd sect deleted revised chpgn field fldinst \
+                         fldrslt listtext pntext zzunknown";
 
 /// A piece of an RTF file: a brace, a control word the reader knows or doesn't (with a parameter
 /// in or out of range, or none), a control symbol, text or raw bytes.

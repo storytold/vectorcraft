@@ -165,14 +165,14 @@ fn anchors(text: &[Char], boxes: &[TextBox], table: &[u8], fib: &Fib, cmd: &str)
 
 /// The number of entries of the PLC `plc` whose entries take `size` bytes: n + 1 CPs, then n
 /// entries; None when its size fits no number of them.
-fn entries(plc: &[u8], size: usize) -> Option<usize> {
+pub(super) fn entries(plc: &[u8], size: usize) -> Option<usize> {
     let entries = plc.len().checked_sub(CP).filter(|bytes| bytes.is_multiple_of(CP + size))? / (CP + size);
     (entries > 0).then_some(entries)
 }
 
 /// The parts of `pieces` that hold characters `cps`, with their characters counted from the first
 /// of `cps`.
-fn clipped(pieces: &[Piece], cps: &Range<u32>) -> Vec<Piece> {
+pub(super) fn clipped(pieces: &[Piece], cps: &Range<u32>) -> Vec<Piece> {
     let first = pieces.partition_point(|p| p.end <= cps.start);
     let held = pieces.iter().skip(first).take_while(|p| p.cp < cps.end);
     held.map(|p| {

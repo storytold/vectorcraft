@@ -236,6 +236,35 @@ fn rtf_text_reads_in_the_files_code_pages() {
 }
 
 #[test]
+fn rtf_notes_place_and_open_after_the_text_with_a_warning_for_ones_left_out() {
+    let rtf = br"{\rtf1 Text\chftn{\footnote\ftnalt\chftn  end}\chftn{\footnote\chftn  foot}{\v{\footnote hidden}}.\par}";
+    let (text, warnings) = ("Texti1.\n1 foot\ni end", json!(["the RTF file's notes in hidden or deleted text were left out"]));
+    let mut s = session();
+    let r = s.execute("file.place", &json!({"name": "a.rtf", "dataBase64": vectorcraft_format::base64_encode(rtf)})).unwrap();
+    assert_eq!((placed(&s, &r).0.as_str(), &r["warnings"]), (text, &warnings));
+    let r = open_text(&mut s, "a.rtf", rtf, json!({})).unwrap();
+    assert_eq!((opened_text(&s).0.as_str(), &r["warnings"]), (text, &warnings));
+}
+
+#[test]
+fn rtf_headers_place_and_open_after_the_text_without_deleted_text() {
+    let rtf = br"{\rtf1{\header Head {\deleted old}{\revised new}\par}{\headerf First}Text{\deleted  gone}\chftn{\footnote foot}.\par}";
+    let (text, warnings) = (
+        "Text1.\nfoot\nHead new",
+        json!([
+            "the RTF file's tracked changes were accepted: deleted text was left out and inserted text kept",
+            "the RTF file's headers and footers were placed after its text, each one once",
+            "the RTF file's headers and footers for first or even pages that no section uses were left out",
+        ]),
+    );
+    let mut s = session();
+    let r = s.execute("file.place", &json!({"name": "a.rtf", "dataBase64": vectorcraft_format::base64_encode(rtf)})).unwrap();
+    assert_eq!((placed(&s, &r).0.as_str(), &r["warnings"]), (text, &warnings));
+    let r = open_text(&mut s, "a.rtf", rtf, json!({})).unwrap();
+    assert_eq!((opened_text(&s).0.as_str(), &r["warnings"]), (text, &warnings));
+}
+
+#[test]
 fn malformed_rtf_fails_cleanly() {
     let mut s = session();
     let place = |s: &mut Session, name: &str, bytes: &[u8]| {
@@ -1209,6 +1238,11 @@ struct Word97 {
     anchors: Vec<(u32, u32)>,
     /// Bytes written at the end of the PlcfSpa, which is these bytes alone when there are no anchors.
     anchors_tail: Vec<u8>,
+    /// The references of the footnotes and of the endnotes (PlcffndRef, PlcfendRef): their CPs, and
+    /// whether each is numbered automatically (aFtnIdx, aEndIdx).
+    note_refs: [Vec<(u32, u16)>; 2],
+    /// The character positions of the PlcffndTxt and of the PlcfendTxt.
+    note_cps: [Vec<u32>; 2],
     /// Characters `ccpText` gives beyond the pieces.
     ccp_extra: u32,
     /// A Clx to write instead of the pieces'.
@@ -1249,6 +1283,19 @@ fn property_page(runs: &[(u32, u32, Vec<u8>)], papx: bool, wd: &mut Vec<u8>) -> 
 }
 
 impl Word97 {
+    /// The lists of the footnotes and of the endnotes, for each kind that has references: its
+    /// references and its text, by the FIB pairs that locate them.
+    fn note_lists(&self, ccp_text: u32) -> Vec<(usize, Vec<u8>)> {
+        let kinds = self.note_refs.iter().zip(&self.note_cps).zip([2, 46]).filter(|((refs, _), _)| !refs.is_empty());
+        kinds
+            .flat_map(|((refs, cps), index)| {
+                let places = refs.iter().map(|r| r.0).chain([ccp_text]).flat_map(u32::to_le_bytes);
+                let list = places.chain(refs.iter().flat_map(|r| r.1.to_le_bytes())).collect();
+                [(index, list), (index + 1, cps.iter().flat_map(|cp| cp.to_le_bytes()).collect())]
+            })
+            .collect()
+    }
+
     fn build(&self) -> Vec<u8> {
         let mut wd = vec![0u8; 900];
         let mut stored = vec![0u32; self.pieces.len()];
@@ -1376,6 +1423,10 @@ impl Word97 {
             }
             part.extend(&self.anchors_tail);
             pairs[40] = (table.len() as u32, part.len() as u32);
+            table.extend(part);
+        }
+        for (index, part) in self.note_lists(ccp_text) {
+            pairs[index] = (table.len() as u32, part.len() as u32);
             table.extend(part);
         }
         let mut put = |at: usize, bytes: &[u8]| wd[at..at + bytes.len()].copy_from_slice(bytes);
@@ -1994,6 +2045,287 @@ fn doc_text_boxes_count_toward_the_limits_of_the_main_text() {
     let e = place(&paragraphs(40_001)).unwrap_err();
     assert!(e.contains("at most 100000 paragraphs"), "{e}");
     assert_eq!(place(&paragraphs(40_000)), Ok("x\ny".into()));
+}
+
+/// Places `doc`: its text and its warnings.
+fn place_doc(s: &mut Session, doc: &Word97) -> std::result::Result<(String, Value), String> {
+    let r = s.execute("file.place", &json!({"name": "a.doc", "dataBase64": vectorcraft_format::base64_encode(&doc.build())}));
+    r.map(|r| (placed(s, &r).0, r["warnings"].clone())).map_err(|e| e.to_string())
+}
+
+#[test]
+fn doc_notes_place_after_the_text_boxes_with_their_numbers_at_their_references() {
+    // The main text is characters 0 to 18: automatic footnotes at 3 and 16, one marked "*" at 9, an
+    // automatic endnote at 8 and a text box's anchor at 17. The footnotes are 19 to 46, a comment
+    // 47 and 48, the endnote 49 to 55 and the text box from 56.
+    let text = "One\u{2} two\u{2}* three\u{2}\u{8}\r\u{2} first\r* star\r\u{2} last\rmore\r\rc\r\u{2} end\r\rBox\r\r";
+    let raised = prls(&[(0x2A48, &[1])]);
+    let doc = Word97 {
+        pieces: vec![(text, true)],
+        ccp_text: Some(19),
+        stories: [28, 0, 2, 7, 5, 0],
+        note_refs: [vec![(3, 1), (9, 0), (16, 1)], vec![(8, 1)]],
+        note_cps: [vec![0, 8, 15, 27, 28], vec![0, 6, 7]],
+        box_cps: vec![0, 4, 5],
+        boxes: vec![(0, 1), (1, 0)],
+        anchors: vec![(17, 1)],
+        // The first footnote's reference and number are raised and the endnote's number is bold; the
+        // footnote marked "*" (its mark at 33) is centered.
+        chpx: vec![(3, 4, raised.clone()), (19, 20, raised), (49, 50, prls(&[(0x0835, &[1])]))],
+        papx: vec![(26, 0, vec![]), (33, 0, prls(&[(0x2403, &[1])]))],
+        ..Word97::default()
+    };
+    let mut s = session();
+    let r = s.execute("file.place", &json!({"name": "a.doc", "dataBase64": vectorcraft_format::base64_encode(&doc.build())})).unwrap();
+    let n = s.doc().unwrap().doc.node(NodeId(r["ids"][0].as_u64().unwrap())).unwrap().clone();
+    let NodeKind::Text(t) = &n.kind else { panic!("not type") };
+    let raised = |r: &vectorcraft_doc::TextRun| matches!(r.style.position, vectorcraft_doc::CharPosition::Superscript(_));
+    let runs: Vec<_> = t.runs.iter().map(|r| (r.text.as_str(), raised(r), r.style.font_style.as_str())).collect();
+    assert_eq!(
+        runs,
+        [
+            ("One", false, "Regular"),
+            ("1", true, "Regular"),
+            (" twoi* three2\nBox\n", false, "Regular"),
+            ("1", true, "Regular"),
+            (" first\n* star\n2 last\nmore\n", false, "Regular"),
+            ("i", false, "Bold"),
+            (" end", false, "Regular"),
+        ]
+    );
+    let justify: Vec<_> = t.paragraph_styles().iter().map(|p| p.justify).collect();
+    let (left, center) = (vectorcraft_doc::Justify::Left, vectorcraft_doc::Justify::Center);
+    assert_eq!(justify, [left, left, left, center, left, left, left]);
+    assert_eq!(
+        r["warnings"],
+        json!([
+            "the Word document's text boxes were placed after its text",
+            "the Word document's footnotes were placed after its text, numbered from 1",
+            "the Word document's endnotes were placed after its text, numbered from i",
+            "the Word document's comments were left out",
+        ])
+    );
+}
+
+#[test]
+fn a_doc_text_box_whose_anchor_cant_be_read_is_warned_about_before_the_notes() {
+    let mut s = session();
+    // The main text refers to a footnote at 1 and an endnote at 2 and has an anchor at 3, but no list
+    // of anchors. The footnote is 5 to 9, the endnote 10 to 14 and the text box from 15.
+    let doc = |text| Word97 {
+        pieces: vec![(text, true)],
+        ccp_text: Some(5),
+        stories: [5, 0, 0, 5, 5, 0],
+        note_refs: [vec![(1, 1)], vec![(2, 1)]],
+        note_cps: [vec![0, 4, 5], vec![0, 4, 5]],
+        box_cps: vec![0, 4, 5],
+        boxes: vec![(0, 1), (1, 0)],
+        ..Word97::default()
+    };
+    let pictures = "the Word document's floating pictures and drawn shapes were left out";
+    let footnotes = "the Word document's footnotes were placed after its text, numbered from 1";
+    let endnotes = "the Word document's endnotes were placed after its text, numbered from i";
+    let warnings = json!([
+        pictures,
+        "the Word document's text boxes were placed after its text",
+        "the Word document's text boxes whose anchors can't be read were placed, hidden or deleted ones included",
+        footnotes,
+        endnotes,
+    ]);
+    let boxed = doc("a\u{2}\u{2}\u{8}\r\u{2} n\r\r\u{2} e\r\rBox\r\r");
+    assert_eq!(place_doc(&mut s, &boxed), Ok(("a1i\nBox\n1 n\ni e".into(), warnings)));
+    // A blank text box places nothing, and the notes after it give no warning about its anchor.
+    let blank = doc("a\u{2}\u{2}\u{8}\r\u{2} n\r\r\u{2} e\r\r   \r\r");
+    assert_eq!(place_doc(&mut s, &blank), Ok(("a1i\n1 n\ni e".into(), json!([pictures, footnotes, endnotes]))));
+}
+
+#[test]
+fn a_doc_note_referred_to_in_text_that_is_left_out_is_left_out_and_not_counted() {
+    let mut s = session();
+    for (kind, story, name, first, numbered) in [(0, 0, "footnotes", "1", "a1bcd2\n1p\n2t"), (1, 3, "endnotes", "i", "aibcdii\nip\niit")] {
+        // Notes are referred to at 1 in shown text, at 3 in hidden text, at 5 in deleted text, at 9
+        // in a field's instructions and at 12 in its result.
+        let mut doc = Word97 {
+            pieces: vec![("a\u{2}b\u{2}c\u{2}\u{13} X\u{2}\u{14}d\u{2}\u{15}\r\u{2}p\r\u{2}q\r\u{2}r\r\u{2}s\r\u{2}t\r\r", true)],
+            ccp_text: Some(15),
+            chpx: vec![(3, 4, prls(&[(0x083C, &[1])])), (5, 6, prls(&[(0x0800, &[1])]))],
+            ..Word97::default()
+        };
+        doc.stories[story] = 16;
+        doc.note_refs[kind] = vec![(1, 1), (3, 1), (5, 1), (9, 1), (12, 1)];
+        doc.note_cps[kind] = vec![0, 3, 6, 9, 12, 15, 16];
+        let warnings = json!([
+            "the Word document's fields were placed as the text of their results",
+            "the Word document's tracked changes were accepted: deleted text was left out and inserted text kept",
+            format!("the Word document's {name} were placed after its text, numbered from {first}"),
+            format!("the Word document's {name} referred to in hidden or deleted text or in a field's instructions were left out"),
+        ]);
+        assert_eq!(place_doc(&mut s, &doc), Ok((numbered.into(), warnings)), "{name}");
+    }
+}
+
+#[test]
+fn a_doc_note_whose_own_text_is_hidden_keeps_the_number_of_its_reference() {
+    // Two footnotes; the text of the first one, its number included, is hidden at 5 to 7.
+    let doc = Word97 {
+        pieces: vec![("a\u{2}b\u{2}\r\u{2}x\r\u{2}y\r\r", true)],
+        ccp_text: Some(5),
+        stories: [7, 0, 0, 0, 0, 0],
+        note_refs: [vec![(1, 1), (3, 1)], vec![]],
+        note_cps: [vec![0, 3, 6, 7], vec![]],
+        chpx: vec![(5, 8, prls(&[(0x083C, &[1])]))],
+        ..Word97::default()
+    };
+    let warnings = json!(["the Word document's footnotes were placed after its text, numbered from 1"]);
+    assert_eq!(place_doc(&mut session(), &doc), Ok(("a1b2\n2y".into(), warnings)));
+}
+
+#[test]
+fn a_doc_note_ends_its_own_fields_and_table_cells_and_a_blank_one_places_nothing() {
+    // Three footnotes marked "*": a blank one, one with a field that never ends, and one with a
+    // table cell whose row never ends and a number's place, which a note marked with text has no
+    // number for.
+    let doc = Word97 {
+        pieces: vec![("x*y*z*\r  \ra\u{13} PAGE \rb\u{2}\u{7}c\r\r", true)],
+        ccp_text: Some(7),
+        stories: [18, 0, 0, 0, 0, 0],
+        note_refs: [vec![(1, 0), (3, 0), (5, 0)], vec![]],
+        note_cps: [vec![0, 3, 12, 17, 18], vec![]],
+        ..Word97::default()
+    };
+    let warnings = json!([
+        "the Word document's fields without a result that could be read were left out",
+        "the Word document's tables were placed as paragraphs with their cells separated by tabs",
+        "the Word document's footnotes were placed after its text",
+    ]);
+    assert_eq!(place_doc(&mut session(), &doc), Ok(("x*y*z*\na\nb\tc".into(), warnings)));
+}
+
+#[test]
+fn a_doc_note_marked_with_a_symbol_or_a_field_places_and_symbols_are_warned_about() {
+    // The first footnote's mark is a symbol, at 1 and at 16 in the note; the second's reference is
+    // the start of the field at 3, whose result is "*".
+    let symbol = prls(&[(0x6A09, &[1, 0, 0x2A, 0xF0]), (0x0855, &[1])]);
+    let doc = Word97 {
+        pieces: vec![("a(b\u{13} SYMBOL \u{14}*\u{15}\r( p\r* q\r\r", true)],
+        ccp_text: Some(16),
+        stories: [9, 0, 0, 0, 0, 0],
+        note_refs: [vec![(1, 0), (3, 0)], vec![]],
+        note_cps: [vec![0, 4, 8, 9], vec![]],
+        chpx: vec![(1, 2, symbol.clone()), (16, 17, symbol)],
+        ..Word97::default()
+    };
+    let warnings = json!([
+        "the Word document's symbols that name their own font were left out",
+        "the Word document's fields were placed as the text of their results",
+        "the Word document's footnotes were placed after its text",
+    ]);
+    assert_eq!(place_doc(&mut session(), &doc), Ok(("ab*\n p\n* q".into(), warnings)));
+}
+
+#[test]
+fn a_doc_whose_notes_are_damaged_places_its_other_text() {
+    let mut s = session();
+    let doc = || Word97 {
+        pieces: vec![("Main\u{2}\r", true), ("\u{2} Note\r\r", false)],
+        ccp_text: Some(6),
+        stories: [8, 0, 0, 0, 0, 0],
+        note_refs: [vec![(4, 1)], vec![]],
+        note_cps: [vec![0, 7, 8], vec![]],
+        ..Word97::default()
+    };
+    let placed_after = "the Word document's footnotes were placed after its text, numbered from 1";
+    assert_eq!(place_doc(&mut s, &doc()), Ok(("Main1\n1 Note".into(), json!([placed_after]))));
+    let refs = |refs: &[(u32, u16)]| [refs.to_vec(), vec![]];
+    let cps = |cps: &[u32]| [cps.to_vec(), vec![]];
+    for (case, doc) in [
+        ("a note without text", Word97 { note_cps: cps(&[0, 0, 8]), ..doc() }),
+        ("text that starts late", Word97 { note_cps: cps(&[1, 7, 8]), ..doc() }),
+        ("text that ends early", Word97 { note_cps: cps(&[0, 6, 8]), ..doc() }),
+        ("text past the end of the footnotes", Word97 { note_cps: cps(&[0, 9, 10]), ..doc() }),
+        ("a list of text that is cut short", Word97 { note_cps: cps(&[0, 7]), ..doc() }),
+        ("no list of text", Word97 { note_cps: cps(&[]), ..doc() }),
+        ("no lists", Word97 { note_refs: refs(&[]), ..doc() }),
+        ("a number at an ordinary character", Word97 { note_refs: refs(&[(0, 1)]), ..doc() }),
+        ("a reference past the main text", Word97 { note_refs: refs(&[(6, 1)]), ..doc() }),
+        ("references that don't rise", Word97 { note_refs: refs(&[(4, 1), (4, 1)]), note_cps: cps(&[0, 3, 7, 8]), ..doc() }),
+        ("footnotes past the last piece", Word97 { stories: [80, 0, 0, 0, 0, 0], note_cps: cps(&[0, 79, 80]), ..doc() }),
+        ("half of a surrogate pair", Word97 { pieces: vec![("Main\u{2}\r", true), ("\u{2} No\u{FFFF}e\r\r", false)], ..doc() }),
+        (
+            "a note that starts inside a surrogate pair",
+            Word97 {
+                pieces: vec![("Main\u{2}\r", true), ("a\u{1D11E}b\r\r", false)],
+                stories: [6, 0, 0, 0, 0, 0],
+                note_refs: refs(&[(0, 0), (4, 1)]),
+                note_cps: cps(&[0, 2, 5, 6]),
+                ..doc()
+            },
+        ),
+    ] {
+        assert_eq!(place_doc(&mut s, &doc), Ok(("Main".into(), json!(["the Word document's footnotes were left out"]))), "{case}");
+    }
+    // Damaged footnotes leave the endnotes, and endnotes that can't be found leave the footnotes.
+    let both = |stories: [u32; 6], footnote_cps: Vec<u32>| Word97 {
+        pieces: vec![("Main\u{2}\u{2}\r\u{2} Note\r\r\u{2} End\r\r", true)],
+        ccp_text: Some(7),
+        stories,
+        note_refs: [vec![(4, 1)], vec![(5, 1)]],
+        note_cps: [footnote_cps, vec![0, 6, 7]],
+        ..Word97::default()
+    };
+    let warnings = json!(["the Word document's endnotes were placed after its text, numbered from i", "the Word document's footnotes were left out"]);
+    assert_eq!(place_doc(&mut s, &both([8, 0, 0, 7, 0, 0], vec![1, 7, 8])), Ok(("Maini\ni End".into(), warnings)));
+    let warnings = json!([placed_after, "the Word document's comments and endnotes were left out"]);
+    assert_eq!(place_doc(&mut s, &both([8, 0, u32::MAX, 7, 0, 0], vec![0, 7, 8])), Ok(("Main1\n1 Note".into(), warnings)));
+}
+
+#[test]
+fn doc_notes_count_toward_the_limits_of_the_main_text() {
+    let mut s = session();
+    // The main text's 6 characters and a footnote of `len`, whose piece lies outside the stream.
+    let long = |len: u32| {
+        let cps = [0, 6, 6 + len + 1].map(u32::to_le_bytes).concat();
+        let pcd = |fc: u32| [&[0, 0][..], &fc.to_le_bytes(), &[0, 0]].concat();
+        // The builder stores the first piece at 900, compressed.
+        let plc = [cps, pcd((900 * 2) | 0x4000_0000), pcd(0x00FF_0000)].concat();
+        Word97 {
+            pieces: vec![("Main\u{2}\r", true)],
+            ccp_text: Some(6),
+            stories: [len + 1, 0, 0, 0, 0, 0],
+            note_refs: [vec![(4, 1)], vec![]],
+            note_cps: [vec![0, len, len + 1], vec![]],
+            clx: Some([&[0x02][..], &(plc.len() as u32).to_le_bytes(), &plc].concat()),
+            ..Word97::default()
+        }
+    };
+    let most = 4 << 20;
+    let e = place_doc(&mut s, &long(most - 5)).unwrap_err();
+    assert!(e.contains("too much text to place as type (at most 4 MB)"), "{e}");
+    let left_out = json!(["the Word document's footnotes were left out"]);
+    let within = place_doc(&mut s, &long(most - 6));
+    assert_eq!(within, Ok(("Main".into(), left_out.clone())), "one character less is within the limit, and this footnote can't be read");
+    // Two footnotes that start at the same character are damaged, so they are not counted.
+    let len = most - 5;
+    let damaged = Word97 { note_refs: [vec![(0, 0), (4, 1)], vec![]], note_cps: [vec![0, 0, len, len + 1], vec![]], ..long(len) };
+    assert_eq!(place_doc(&mut s, &damaged), Ok(("Main".into(), left_out)), "footnotes whose starts don't rise");
+    // 60,000 paragraphs in the main text and 40,000 or 40,001 in a footnote, all but the last of
+    // each hidden.
+    let hidden = prls(&[(0x083C, &[1])]);
+    let paragraphs = |in_note: u32| {
+        let text = format!("{}x\u{2}\r{}y\r\r", "\r".repeat(59_999), "\r".repeat(in_note as usize - 1));
+        Word97 {
+            pieces: vec![(text.leak(), true)],
+            ccp_text: Some(60_002),
+            stories: [in_note + 2, 0, 0, 0, 0, 0],
+            note_refs: [vec![(60_000, 1)], vec![]],
+            note_cps: [vec![0, in_note + 1, in_note + 2], vec![]],
+            chpx: vec![(0, 59_999, hidden.clone()), (60_002, 60_001 + in_note, hidden.clone())],
+            ..Word97::default()
+        }
+    };
+    let e = place_doc(&mut s, &paragraphs(40_001)).unwrap_err();
+    assert!(e.contains("at most 100000 paragraphs"), "{e}");
+    assert_eq!(place_doc(&mut s, &paragraphs(40_000)).map(|r| r.0), Ok("x1\ny".into()));
 }
 
 #[test]
