@@ -37,6 +37,38 @@ fn mask_count(n: &Node) -> u64 {
     n.extras().mask.as_ref().unwrap().art.count_with_masks() as u64
 }
 
+/// A repeat of an instance in a mask keeps the pieces of its art apart under a Pathfinder effect of
+/// its own, which does nothing on a repeat.
+#[test]
+fn a_repeat_in_a_mask_is_not_combined_by_its_pathfinder_effect() {
+    let mut d = Document::new(100.0, 100.0);
+    let square = |id, x: f64| {
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), look))
+    };
+    let art = Arc::new(Node::group(NodeId(2), vec![square(3, 0.0), square(4, 5.0)]));
+    d.symbols.push(Symbol { name: "Pair".into(), art, dynamic: false });
+    let shown = |combine: bool| {
+        let instance = Node::new(NodeId(5), NodeKind::SymbolInstance { symbol: "Pair".into(), xf: Affine::IDENTITY });
+        let mut repeat = Node::new(NodeId(6), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(instance)], 2.0, 2.0)));
+        if combine {
+            repeat.appearance.effects.push(fx("pathfinder.add", json!({})));
+        }
+        let mut n = masked(1, repeat);
+        assert!(draw_masks(&d, &mut n, &mut 1000));
+        let (mut paths, mut combining) = (0, 0);
+        n.extras().mask.as_ref().unwrap().art.walk(&mut |n| {
+            assert!(!matches!(n.kind, NodeKind::Repeat(_)), "the repeat becomes its copies");
+            paths += usize::from(matches!(n.kind, NodeKind::Path { .. }));
+            combining += usize::from(crate::has_pathfinder(n));
+        });
+        (paths, combining)
+    };
+    let plain = shown(false);
+    assert!(plain.0 > 1 && plain.1 == 0, "{plain:?}");
+    assert_eq!(shown(true), plain);
+}
+
 /// The objects that geometry effects make in mask art come out of the budget, in the mask itself and
 /// in the art of a symbol it shows. A mask that needs more than is left stays as it is, and so do
 /// the masks after it.

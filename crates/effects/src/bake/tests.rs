@@ -2295,6 +2295,27 @@ fn distorted_repeaters_of_clipping_placed_documents_share_the_allowance() {
     drop(budget);
 }
 
+/// The copies of a distorted Repeater stay apart under a Pathfinder effect of the Repeater's own,
+/// which does nothing on a Repeater. Intersect would leave nothing of copies that lie apart.
+#[test]
+fn a_distorted_repeater_is_not_combined_by_its_pathfinder_effect() {
+    let drawn = |effects: Vec<Effect>| {
+        let mut n = distorted_repeater(900);
+        n.appearance.effects = effects;
+        let out = bake(&doc_with(n), None).unwrap();
+        let (mut paths, mut combining) = (0, 0);
+        out.node(NodeId(900)).expect("the baked Repeater").walk(&mut |n| {
+            paths += usize::from(matches!(n.kind, NodeKind::Path { .. }));
+            combining += usize::from(crate::has_pathfinder(n));
+            assert!(!matches!(n.kind, NodeKind::Repeat(_)), "the Repeater is baked");
+        });
+        (paths, combining)
+    };
+    let plain = drawn(vec![]);
+    assert!(plain.0 > 1 && plain.1 == 0, "{plain:?}");
+    assert_eq!(drawn(vec![fx("pathfinder.intersect", json!({}))]), plain);
+}
+
 /// `n` in an envelope, with or without Distort Pattern Fills.
 fn envelope(n: Node, distort_pattern_fills: bool) -> Node {
     Node::new(

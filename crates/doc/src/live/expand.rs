@@ -319,8 +319,8 @@ impl Warper<'_> {
 }
 
 /// `to` (art standing in for `from`: its outlines, its art) with `from`'s name, visibility,
-/// transparency, opacity mask, mark of a graph's copy of a design and the effects that go on its art
-/// ([`crate::Effect::goes_on_art`]).
+/// transparency, opacity mask, mark of a graph's copy of a design and the effects that a group of its
+/// pieces carries ([`Node::effects_on_pieces`]).
 fn carry_look(from: &Node, mut to: Node) -> Node {
     to.name = from.name.clone();
     to.visible = from.visible;
@@ -334,7 +334,7 @@ fn carry_look(from: &Node, mut to: Node) -> Node {
     if from.extras().graph_design_art {
         to.extras_mut().graph_design_art = true;
     }
-    to.appearance.effects = from.appearance.effects_on_art();
+    to.appearance.effects = from.effects_on_pieces();
     to
 }
 
@@ -573,7 +573,8 @@ pub fn mesh_warp_cost(cells: usize) -> usize {
 /// triangle instead; with `pixelated`, drawn without smoothing). Each piece reaches a little past
 /// its edges (at most half a point) so neighbors overlap and no seams show. Each piece keeps the
 /// color `n` colorizes a grayscale image with, and `n`'s color mask. The result is a group with `n`'s id, name,
-/// transparency, opacity mask and appearance. It is a knockout group and each piece is a
+/// transparency, opacity mask, fills and strokes and the effects that go on its art
+/// ([`crate::Effect::goes_on_art`]). It is a knockout group and each piece is a
 /// [`crate::NodeExtras::warp_piece`], so where pieces overlap only the top one draws and a
 /// partly transparent image keeps its own alpha there. More cells than [`MAX_GENERATED`] objects
 /// allow make an empty group.
@@ -595,6 +596,7 @@ pub(crate) fn warp_image_pieces(
     let mut g = n.clone();
     g.kind = NodeKind::Group { children: vec![], clip: false };
     g.knockout = crate::Knockout::On;
+    g.appearance.effects = n.appearance.effects_on_art();
     if let Some(e) = g.extras_if_any() {
         e.colorize = None;
         e.colorize_overprint = false;
@@ -699,8 +701,8 @@ fn grown_triangle(t: [Point; 3], g: f64) -> Vec<Point> {
 /// Distort Pattern Fills: path or compound path `n` with each visible pattern fill turned into the
 /// tiles it paints in a clip group shaped like `n` (with the fill's opacity and blend mode), its
 /// other fills and strokes on copies of it, in paint order, under `n`'s transparency and the effects
-/// of `n` that go on its art ([`crate::Effect::goes_on_art`]). `None` without a pattern fill whose
-/// definition `pattern` finds.
+/// that a group of its pieces carries ([`Node::effects_on_pieces`]). `None` without a pattern fill
+/// whose definition `pattern` finds.
 fn pattern_art(n: &Node, tiles: PatternTiles) -> Option<Node> {
     let (path, rule, _) = crate::blend::node_path(n)?;
     let pattern_fill = |i: &AppearanceItem| matches!(i, AppearanceItem::Fill(f) if f.visible && matches!(f.paint, Paint::Pattern { .. }));
@@ -768,7 +770,7 @@ fn pattern_art(n: &Node, tiles: PatternTiles) -> Option<Node> {
     }
     Some(Node {
         kind: NodeKind::Group { children: pieces, clip: false },
-        appearance: Appearance { effects: n.appearance.effects_on_art(), ..Default::default() }.into(),
+        appearance: Appearance { effects: n.effects_on_pieces(), ..Default::default() }.into(),
         ..n.clone()
     })
 }

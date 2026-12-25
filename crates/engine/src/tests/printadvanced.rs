@@ -613,6 +613,32 @@ fn simulated_character_outlines_interpolate_live_text_blends() {
     assert_eq!(pixels(&doc, RenderOptions::default()), pixels(&expected, RenderOptions::default()));
 }
 
+/// The group of a type blend's steps leaves out the blend's visible Pathfinder effect, which does
+/// nothing on a blend, and keeps the hidden one.
+#[test]
+fn simulated_character_outlines_do_not_combine_a_blend_by_its_pathfinder_effect() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, Effect};
+
+    let effect = |id: &str, visible| Effect { id: id.into(), params: json!({}), visible };
+    let mut doc = Document::new(200.0, 100.0);
+    let keys = [20.0, 60.0]
+        .map(|x| {
+            let style = CharStyle { size: 48.0, overprint_fill: true, ..Default::default() };
+            let text = TextObject::point(Point::new(x, 65.0), "H", style);
+            Arc::new(Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text))))
+        })
+        .into();
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+    let mut blend = Node::new(doc.alloc_id(), NodeKind::Blend { children: keys, spec });
+    let hidden = effect("pathfinder.divide", false);
+    blend.appearance.effects = vec![effect("pathfinder.add", true), hidden.clone()];
+    insert(&mut doc, blend);
+    outline_simulated_characters("file.print", &mut doc, 100).unwrap();
+    let prepared = &doc.layers[0].children().unwrap()[0];
+    assert!(matches!(prepared.kind, NodeKind::Group { .. }), "the blend is evaluated");
+    assert_eq!(prepared.appearance.effects, [hidden]);
+}
+
 #[test]
 fn simulated_character_outlines_skip_overset_symbol_ink() {
     use vectorcraft_doc::TextKind;

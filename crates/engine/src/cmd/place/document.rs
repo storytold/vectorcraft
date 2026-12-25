@@ -1048,9 +1048,10 @@ pub(in crate::cmd) fn expand_read(d: &mut Document, id: NodeId, read: &ReadDocum
 
 /// Placed document `id` of `d` replaced by an editable copy of its art, as placing its file
 /// without Link gives (its resources joining `d`, renamed where `d` uses a name for something
-/// else), keeping the object's id, place, name and transparency: Break Link and Object › Expand.
-/// In a clipping path, the copy of a document placed at the bounds of its art is clipped to its
-/// frame, so the path clips to the same region ([`Document::stored_in_clipping_path`]).
+/// else), keeping the object's id, place, name, transparency and effects, but for the visible
+/// Pathfinder effects, which would combine the art ([`Node::effects_as_group`]): Break Link and
+/// Object › Expand. In a clipping path, the copy of a document placed at the bounds of its art is
+/// clipped to its frame, so the path clips to the same region ([`Document::stored_in_clipping_path`]).
 /// A placed document in opacity-mask art or in the art of a symbol, graph design or pattern is
 /// replaced where it is stored.
 pub(crate) fn expand(d: &mut Document, id: NodeId, cmd: &str) -> Result<()> {
@@ -1065,6 +1066,7 @@ pub(crate) fn expand(d: &mut Document, id: NodeId, cmd: &str) -> Result<()> {
     let clip = a.clip.or_else(|| d.stored_in_clipping_path(id).then_some(a.frame));
     let mut out = n.clone();
     out.kind = editable_art(d, &mut a.doc, a.nodes, clip, m, cmd)?.0.kind;
+    out.appearance.effects = n.effects_as_group();
     if d.node(id).is_none() {
         *d.stored_node_mut(id).ok_or(EngineError::NoNode(id))? = out;
         return Ok(());

@@ -162,16 +162,19 @@ pub(super) fn blend_release(s: &mut Session, _: &Value) -> Result<Value> {
             }
             keys.extend(children.iter().map(|c| c.id));
             nodes.extend(children.iter().map(|c| (**c).clone()));
-            // What the blend itself carries stays on a group around what it gave back.
+            // What the blend itself carries stays on a group around what it gave back, but for the
+            // visible Pathfinder effects, which would combine the keys (`Node::effects_as_group`).
+            let effects = n.effects_as_group();
             if n.name.is_some()
                 || n.opacity < 1.0
                 || n.blend != vectorcraft_color::BlendMode::Normal
                 || n.isolate
                 || n.extras().mask.is_some()
                 || !n.appearance.items.is_empty()
-                || !n.appearance.effects.is_empty()
+                || !effects.is_empty()
             {
                 let mut g = n.clone();
+                g.appearance.effects = effects;
                 g.kind = NodeKind::Group { children: nodes.into_iter().map(Arc::new).collect(), clip: false };
                 groups.push(g.id);
                 nodes = vec![g];
@@ -806,7 +809,8 @@ pub(super) fn blend_expand(s: &mut Session, _: &Value) -> Result<Value> {
 
 /// Replace blend `id` by a group of its keys and steps in place, keeping everything about the
 /// blend itself: id, name, visibility, lock, transparency (knockout and isolation included),
-/// opacity mask and appearance.
+/// opacity mask and appearance, without the visible Pathfinder effects, which would combine its
+/// steps ([`Node::effects_as_group`]).
 fn expand_blend(d: &mut Document, id: NodeId) -> Result<()> {
     let Some(n) = d.node(id).filter(|n| is_blend(n)).cloned() else { return Ok(()) };
     let mut g = blend_group(n);
@@ -817,6 +821,7 @@ fn expand_blend(d: &mut Document, id: NodeId) -> Result<()> {
 
 fn blend_group(mut n: Node) -> Node {
     let children = vectorcraft_render::expand_live(&n).into_iter().map(Arc::new).collect();
+    n.appearance.effects = n.effects_as_group();
     n.kind = NodeKind::Group { children, clip: false };
     n
 }

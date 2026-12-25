@@ -411,9 +411,10 @@ impl Document {
     }
 
     /// Every placed document (those in the art they show too) replaced by a plain group of that
-    /// art, for apps that don't know them: call it on [`Self::with_editable_placed_art`]'s copy. One in
-    /// a clipping path, which clips by its frame, is replaced by that frame
-    /// ([`Node::placed_frame`]). A blend of placed documents there gets its steps as keys, because
+    /// art, for apps that don't know them: call it on [`Self::with_editable_placed_art`]'s copy. The
+    /// group carries the placed document's appearance, without the visible Pathfinder effects, which
+    /// would combine the art ([`Node::effects_as_group`]). One in a clipping path, which clips by its
+    /// frame, is replaced by that frame ([`Node::placed_frame`]). A blend of placed documents there gets its steps as keys, because
     /// the steps between two frames are not the frames of the steps. Once the steps of such blends in
     /// the document pass [`crate::live::MAX_GENERATED`] objects together, a blend is stored between the
     /// frames of its keys, and turned keys then clip to another region in those apps. Only the subtrees
@@ -484,6 +485,7 @@ impl Document {
             } else if matches!(n.kind, NodeKind::PlacedDocument(_)) {
                 let mut g = crate::live::expanded_group_hooks(n, crate::live::Hooks { symbols: Some(doc), ..Default::default() });
                 g.appearance = n.appearance.clone();
+                g.appearance.effects = n.effects_as_group();
                 *n = Arc::new(g);
             }
             // The art shown may hold placed documents too.
@@ -2694,6 +2696,26 @@ mod tests {
         ] {
             assert_eq!(keys.iter().collect::<Vec<_>>(), ["clash 2", "kept"], "{what}");
         }
+    }
+
+    /// The plain group for a placed document leaves out its visible Pathfinder effect, which does
+    /// nothing on a placed document, and keeps the hidden one.
+    #[test]
+    fn a_placed_document_as_a_group_leaves_out_its_pathfinder_effect() {
+        set_loader(stub_loader);
+        let mut d = Document::new(200.0, 200.0);
+        d.images.insert("doc-effects".into(), ImageBlob::new("application/json", b"leaf: effects".to_vec()));
+        let effect = |id: &str, visible| crate::Effect { id: id.into(), params: serde_json::json!({}), visible };
+        let kept = [effect("pathfinder.divide", false), effect("stylize.dropShadow", true)];
+        let mut n = Node::new(NodeId(7), NodeKind::PlacedDocument(Box::new(placed("doc-effects"))));
+        n.appearance.effects = vec![effect("pathfinder.add", true)];
+        n.appearance.effects.extend(kept.clone());
+        d.insert(d.default_layer(), 0, n).unwrap();
+        let mut older = d.with_editable_placed_art().into_owned();
+        older.placed_as_groups();
+        let group = older.node(NodeId(7)).unwrap();
+        assert!(matches!(group.kind, NodeKind::Group { .. }));
+        assert_eq!(group.appearance.effects, kept);
     }
 
     #[test]

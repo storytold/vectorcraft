@@ -249,10 +249,12 @@ fn envelope_shape(env: &Node, kind: &EnvelopeKind) -> Option<Node> {
 
 /// The art a live object `from` (an envelope or a Repeat) releases keeps `from`'s object effects,
 /// opacity, blend mode, isolation, knockout and opacity mask. Effects go on a group around the art
-/// with `from`'s id, which seeds random effects. Without effects, a single object without
+/// with `from`'s id, which seeds random effects. A visible Pathfinder effect, which does nothing on
+/// `from`, is left off, as it would combine the art in the group
+/// ([`Node::effects_as_group`]). Without effects to carry, a single object without
 /// transparency of its own takes the rest, else a new group around the art does.
 pub(in super::super) fn carry_look(d: &mut Document, from: &Node, mut nodes: Vec<Node>) -> Vec<Node> {
-    let effects = &from.appearance.effects;
+    let effects = from.effects_as_group();
     if effects.is_empty() && from.has_default_transparency() {
         return nodes;
     }
@@ -275,7 +277,7 @@ pub(in super::super) fn carry_look(d: &mut Document, from: &Node, mut nodes: Vec
     let mut g = Node::group(id, nodes.into_iter().map(Arc::new).collect());
     carry(&mut g);
     if !effects.is_empty() {
-        g.appearance.effects = effects.clone();
+        g.appearance.effects = effects;
     }
     vec![g]
 }

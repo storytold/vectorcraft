@@ -1920,6 +1920,34 @@ fn with_link_a_pdf_page_places_linked() {
     assert!(near(centre_colour(&s.doc().unwrap().doc), RED));
 }
 
+/// A Pathfinder effect on a placed document does nothing. Break Link and Expand leave it off the
+/// group of the art, which they make as they do without it, and keep a hidden one listed.
+#[test]
+fn an_editable_copy_leaves_out_the_placed_documents_pathfinder_effect() {
+    let dir = Folder::new("placed-pathfinder-effect");
+    let src = dir.file("src.vectorcraft");
+    source(&src, 100.0, 50.0, RED, 1);
+    let effect = |visible| vectorcraft_doc::Effect { id: "pathfinder.add".into(), params: json!({}), visible };
+    let copy = |command: &str, effects: Vec<vectorcraft_doc::Effect>| {
+        let mut s = session();
+        let id = place(&mut s, &src);
+        s.edit("test", |d, _| {
+            d.node_mut(id).unwrap().appearance.effects = effects;
+            Ok(())
+        })
+        .unwrap();
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute(command, &json!({})).unwrap();
+        s.doc().unwrap().doc.node(id).cloned().unwrap()
+    };
+    for command in ["links.embed", "object.expand"] {
+        let plain = copy(command, vec![]);
+        assert!(matches!(plain.kind, NodeKind::Group { .. }), "{command}");
+        assert!(copy(command, vec![effect(true)]) == plain, "{command}: the art it gives without the effect");
+    }
+    assert_eq!(copy("links.embed", vec![effect(true), effect(false)]).appearance.effects, [effect(false)]);
+}
+
 /// The colour at the centre of `r` in `doc`.
 fn colour_at(doc: &Document, r: Rect) -> [u8; 3] {
     let img = vectorcraft_render::Renderer::new().render_region(doc, r, 1.0, true);
