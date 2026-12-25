@@ -254,6 +254,18 @@ fn warped_image(n: &Node) -> bool {
         && n.appearance.items.iter().all(|i| i.paint().is_none() && i.effects().is_empty())
 }
 
+pub(in crate::ai_editing) const EARLIER_WARPS: &str = "images with a Warp that keeps its earlier shape (`version` 0) are written as their drawn look, without their Warp, in the editing data for other apps";
+
+/// Does effect `e` draw otherwise once it is read back: a Warp with an earlier map than the one the
+/// reader gives every Warp ([`vectorcraft_effects::WARP_NET`]), as the file holds no map version?
+/// Not a hidden one, or one without a bend and a distortion, which draw the same with either map.
+fn warp_map_changes(e: &Effect) -> bool {
+    e.visible
+        && e.id.starts_with("warp.")
+        && vectorcraft_effects::map_version(&e.params) < vectorcraft_effects::WARP_NET
+        && vectorcraft_effects::warp_bends(&e.id, &e.params)
+}
+
 /// Does `n` have a stroke with a brush that paints, one that its art style holds ([`Writer::style_text`]
 /// leaves out what paints nothing)?
 fn brushed(n: &Node) -> bool {
@@ -1094,11 +1106,13 @@ impl Writer<'_> {
     }
 
     /// Whether `orig` may be written with its art style as far as the reader's checks go: an image
-    /// with a Warp takes one of them, as an envelope does ([`Self::envelope`]); with none left, it is
-    /// written as its drawn look, with a warning. One whose pixels can't be read takes none: it is
-    /// written as its gray outline ([`Self::image`]).
+    /// with a Warp takes one of them, as an envelope does ([`Self::envelope`]); with none left, or
+    /// with a Warp that would read back with another map ([`warp_map_changes`]), it is written as its
+    /// drawn look, with a warning. One whose pixels can't be read takes none: it is written as its
+    /// gray outline ([`Self::image`]).
     pub(super) fn check_left(&mut self, orig: &Node) -> bool {
-        if !warped_image(orig) || self.checks_left > 0 {
+        let map_changes = orig.appearance.effects.iter().any(warp_map_changes);
+        if !warped_image(orig) || (self.checks_left > 0 && !map_changes) {
             return true;
         }
         let doc = self.doc;
@@ -1107,7 +1121,7 @@ impl Writer<'_> {
         {
             return true;
         }
-        self.warn(WARPED_IMAGES);
+        self.warn(if map_changes { EARLIER_WARPS } else { WARPED_IMAGES });
         false
     }
 

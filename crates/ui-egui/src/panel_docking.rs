@@ -1642,9 +1642,10 @@ pub(crate) fn floating_size(panel: &str) -> egui::Vec2 {
         // Tall enough to show its asset list and, in the lower half it gives them, the export settings of a 3D asset
         // above the Export button. A shorter dock area caps the window at its height.
         crate::panels::asset_export::ID => egui::vec2(320.0, 600.0),
-        // Tall enough to show an extruded object's Object page, whose sliders sit under their labels at this width, down
-        // to the Export 3D Object button. A shorter dock area caps the window at its height, and the panel scrolls.
-        crate::panels::three_d::ID => egui::vec2(260.0, 900.0),
+        // Wide enough for the Lighting page's sliders to stand on their labels' lines, and tall enough to show an extruded
+        // object's Object page, whose longer sliders sit under their labels at this width, down to the Export 3D Object
+        // button. A shorter dock area caps the window at its height, and the panel scrolls.
+        crate::panels::three_d::ID => egui::vec2(310.0, 900.0),
         _ => egui::vec2(260.0, 360.0),
     }
 }

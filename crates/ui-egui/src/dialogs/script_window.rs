@@ -1020,6 +1020,7 @@ pub(crate) fn confirm(app: &mut VectorcraftApp) -> Result<Value, String> {
         }
         let later: Vec<Queued> = events.iter().filter_map(|e| queued(&w, e)).collect();
         with_window(app, |d| d.queue.extend(later));
+        app.session.script_answer_queued();
     }
     with_window(app, |d| (d.event, d.control, d.value) = (None, None, None));
     Ok(Value::Null)
@@ -1032,7 +1033,9 @@ pub(crate) fn confirm(app: &mut VectorcraftApp) -> Result<Value, String> {
 /// the run waits at next.
 pub(crate) fn cancel(app: &mut VectorcraftApp) -> Result<(), String> {
     let Some(w) = app.session.script_window() else {
-        return with_window(app, |d| d.queue.push_back(Queued::Cancel)).ok_or_else(|| "no script dialog waits".to_string());
+        with_window(app, |d| d.queue.push_back(Queued::Cancel)).ok_or_else(|| "no script dialog waits".to_string())?;
+        app.session.script_answer_queued();
+        return Ok(());
     };
     let mut events = vec![cancel_event(&w)];
     // When the run does not take the first event, the typed texts stay in their fields.
@@ -1058,6 +1061,7 @@ pub(crate) fn cancel(app: &mut VectorcraftApp) -> Result<(), String> {
         later.push(Queued::Cancel);
     }
     with_window(app, |d| d.queue.extend(later));
+    app.session.script_answer_queued();
     Ok(())
 }
 

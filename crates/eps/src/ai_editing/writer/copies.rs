@@ -492,8 +492,8 @@ impl Writer<'_> {
     }
 
     /// Whether an object or a layer named `name` is written with it. The document's own always is, and
-    /// so is one in a definition, except in one of a pattern's repeat, which holds copies of its art. In
-    /// a copy of art the names count toward [`MAX_COPIED_NAMES`], those in art that is taken out again
+    /// so is one in a definition, except in one repeat of a pattern, which holds copies of its art. In a
+    /// copy of art the names count toward [`MAX_COPIED_NAMES`], those in art that is taken out again
     /// too, because their ids are kept. An object whose name doesn't fit is written without it, with a
     /// warning, and doesn't count as left out.
     pub(super) fn name_in_room(&mut self, name: &str) -> bool {
