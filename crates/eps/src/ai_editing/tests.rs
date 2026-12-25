@@ -6067,6 +6067,32 @@ fn a_group_with_room_for_its_freeform_gradient_once_keeps_the_gradient() {
     }
 }
 
+/// A group with a drop shadow whose opacity mask holds a freeform gradient, without room for the
+/// gradient's mesh after the group's drawn look, is written without the shadow, and the mask keeps the
+/// gradient's mesh.
+#[test]
+fn a_group_without_room_for_its_masks_freeform_gradient_keeps_the_gradient() {
+    let mut doc = Document::new(200.0, 100.0);
+    let plain = square(&mut doc, Rect::new(10.0, 10.0, 50.0, 50.0), Color::BLACK);
+    let mask = freeform_square(&mut doc, Rect::new(10.0, 10.0, 50.0, 50.0));
+    let mut held = group(&mut doc, vec![plain], false);
+    held.appearance = Appearance { effects: vec![drop_shadow()], ..Appearance::default() }.into();
+    held.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+    put(&mut doc, held);
+    let written = |max: usize| {
+        let out = export_within(&doc, &opts(), max).unwrap();
+        // With the least room there is no group, or no mask on it.
+        let mask = crate::ai_alone(&out.program).ok().and_then(|(back, _)| back.layers.first()?.children()?.first()?.extras().mask.clone());
+        (own_styles(&shown(&out.program)), mask.map(|m| meshes_and_ramps(&m.art).0))
+    };
+    // The least room with which the mask keeps its mesh beside the shadow. The drawn look takes two
+    // objects of it, its group and the square, so with one or two fewer the group fits without it.
+    let least = (1..2_000).find(|&max| written(max) == (1, Some(1))).expect("room for the shadow and the mask's mesh");
+    for max in [least - 1, least - 2] {
+        assert_eq!(written(max), (0, Some(1)), "room for {max}, {least} for all of it");
+    }
+}
+
 /// A freeform gradient that overprints is its average color, which overprints: a mesh holds no
 /// overprint.
 #[test]

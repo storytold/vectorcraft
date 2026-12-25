@@ -1564,9 +1564,12 @@ impl<'a> Reader<'a> {
                     (steps.opacity, steps.blend, steps.isolate, steps.knockout, steps.knockout_shape);
                 // Its note, URL and data (object tags) too.
                 blend.extras_mut().attrs = steps.extras_mut().attrs.take();
-                // The keys are the blend's own now, not a copy on `%_` lines, unless the steps are on
-                // them too: the look of an object around the blend keeps them.
-                if !self.hidden_ids.contains(&steps.id) {
+                // On `%_` lines as its steps are, it is an object after its drawn look
+                // ([`Self::style_marker`]). On plain lines, its keys are its own, not copies on `%_`
+                // lines that the `strip` of a look around it would remove.
+                if self.hidden_ids.contains(&steps.id) {
+                    self.hidden_ids.insert(blend.id);
+                } else {
                     keep_contents(&blend, &mut self.hidden_ids, &mut self.kept_type);
                 }
                 show_look_members(&mut blend, &self.own_states, &self.joined_hidden);
@@ -1575,14 +1578,6 @@ impl<'a> Reader<'a> {
                     self.own_states.insert(blend.id, own);
                 }
                 super::perspective::take_plane(&mut blend, &steps);
-                // On `%_` lines as its steps are, it is an object after its drawn look
-                // ([`Self::style_marker`]). On plain lines, its keys are its own, not copies that the
-                // `strip` of a look around it would remove.
-                if self.hidden_ids.contains(&steps.id) {
-                    self.hidden_ids.insert(blend.id);
-                } else {
-                    keep_contents(&blend, &mut self.hidden_ids, &mut self.kept_type);
-                }
                 f.children.push(blend);
             }
             None => {

@@ -146,7 +146,12 @@ impl Writer<'_> {
         // A stroke whose gradient is a swatch's keeps its pieces linked to it.
         let whole = GradientPaint { swatch: g.swatch.clone(), ..GradientPaint::new(ramp.into_owned()) };
         let Some((art, shown)) = piece_nodes(&pieces, &whole, grow, s.overprint, MAX_PIECE_STOPS.min(self.piece_stops)) else {
-            self.gradients_flat += usize::from(self.piece_stops < MAX_PIECE_STOPS);
+            // Only the stops left for the file are too few when the pieces fit what one stroke may
+            // have. The count is of use in an art style's object alone.
+            let in_style = self.in_look || self.hidden > 0;
+            if in_style && self.piece_stops < MAX_PIECE_STOPS && piece_nodes(&pieces, &whole, grow, s.overprint, MAX_PIECE_STOPS).is_some() {
+                self.gradients_flat += 1;
+            }
             return false;
         };
         let Some(art) = self.fitted_art(outline, FillRule::NonZero, art) else { return false };
@@ -200,6 +205,8 @@ impl Writer<'_> {
         if self.objects.saturating_add(count) > self.max_objects {
             self.warn(super::OBJECT_LIMIT);
             self.gradients_flat += 1;
+            // A group's drawn look is a group more than the group written once, where this fits.
+            self.member_lost |= self.in_look && self.group_level.is_some() && self.has_room(count - 1);
             return None;
         }
         Some(members)

@@ -1607,7 +1607,8 @@ impl Writer<'_> {
     /// that would end what follows it), its name, opacity mask and variables ([`Self::own_level`]);
     /// then `1 (name) XW`. A
     /// group, symbol instance, gradient mesh, blend or envelope whose look, object and mask don't all
-    /// fit within the object limit, and a group holding a member that isn't written as itself
+    /// fit within the object limit, or whose mask has a gradient without room for it
+    /// ([`Self::gradients_flat`]), and a group holding a member that isn't written as itself
     /// ([`Self::member_lost`]), is taken out again ([`Self::undo_style`]; false), to be written without
     /// a style.
     /// The look's group and the object itself are counted first ([`Self::take_objects`]), and an
@@ -1788,9 +1789,12 @@ impl Writer<'_> {
         let written = !lost && live.is_none_or(|live| self.styled_live(live, xy));
         // Taken before the dictionary, whose opacity mask art may hold envelopes of its own.
         let bent = std::mem::take(&mut self.deform);
+        // A gradient of its opacity mask that has no room after both copies may have it after one.
+        let unmasked_flat = self.gradients_flat;
         if written {
             self.dictionary(orig);
         }
+        let mask_flat = self.gradients_flat != unmasked_flat;
         if bent {
             self.line(&super::envelopes::plugin_line());
         }
@@ -1800,7 +1804,7 @@ impl Writer<'_> {
         self.shown = shown_by;
         let part = std::mem::replace(&mut self.body, saved);
         if let Some(start) = start
-            && (!written || self.left_out_since(start.charges))
+            && (!written || mask_flat || self.left_out_since(start.charges))
         {
             self.undo_style(orig, start, &part);
             return false;
