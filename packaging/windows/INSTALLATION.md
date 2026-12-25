@@ -63,6 +63,9 @@ entry `Applications\vectorcraft.exe`. If a user chose such a copy by hand for a 
 for the same account makes that choice open the installed copy, and an uninstall removes the entry. The
 user then has to choose the other copy again.
 
+The installer does not notify Explorer of the change. Explorer may show the icon and the type name only
+after a restart.
+
 ## Repeatable metadata tests
 
 On Windows with WiX 5.0.2 and its matching UI/Util extensions:
@@ -78,8 +81,10 @@ upgrade identity and the registration and shortcut inventory recorded in `instal
 It fails on a shortcut that is advertised or names an MSI icon, on an update that does not remove the
 old version first and inside its transaction, and on an update that deletes the old version's
 shortcuts. It also fails on a file command without quotes, on a file type that is not in the
-`fileTypes` list of `install-policy.json`, on a `SupportedTypes` key, on a package that deletes the key
-of an extension, and on an uninstall that removes the default value of an extension.
+`fileTypes` list of `install-policy.json`, on an advertised file type, on a `SupportedTypes` key, on a
+package that deletes the key of an extension or one of its subkeys, and on an uninstall that removes the
+default value of an extension. The script adds a row that breaks one of the file type rules to a copy of
+each package, once for each case, and fails if the check accepts a copy.
 The release packaging script runs the compiled checker before signing. Packaging CI runs the
 small fixture builds without compiling the Rust application.
 

@@ -12,7 +12,70 @@ $root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $policy = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'install-policy.json') | ConvertFrom-Json
 [void](New-Item -ItemType Directory -Force -Path $OutputDirectory)
 $output = (Resolve-Path -LiteralPath $OutputDirectory).Path
+$checker = Join-Path $PSScriptRoot 'check-install-policy.ps1'
 Add-Type -AssemblyName System.Drawing
+# The tables that a package without such rows does not have, as the Windows Installer documentation defines them.
+$tables = @{
+  Extension = 'CREATE TABLE `Extension` (`Extension` CHAR(255) NOT NULL, `Component_` CHAR(72) NOT NULL, `ProgId_` CHAR(255), `MIME_` CHAR(64), `Feature_` CHAR(38) NOT NULL PRIMARY KEY `Extension`, `Component_`)'
+  RemoveRegistry = 'CREATE TABLE `RemoveRegistry` (`RemoveRegistry` CHAR(72) NOT NULL, `Root` SHORT NOT NULL, `Key` CHAR(255) NOT NULL, `Name` CHAR(255), `Component_` CHAR(72) NOT NULL PRIMARY KEY `RemoveRegistry`)'
+}
+# Root 0 is HKEY_CLASSES_ROOT. The component PolicyCase does not exist, so it is not a permanent one.
+$refusals = @(
+  @{ name = 'classes-root-type'; table = 'Registry'; message = "The package registers the file type '.ai'"
+     insert = 'INSERT INTO `Registry` (`Registry`, `Root`, `Key`, `Value`, `Component_`) VALUES (''PolicyCase'', 0, ''.ai'', ''VectorCraft.Document'', ''PolicyCase'')' }
+  @{ name = 'system-type'; table = 'Registry'; message = "The package registers the file type '.ai'"
+     insert = 'INSERT INTO `Registry` (`Registry`, `Root`, `Key`, `Name`, `Value`, `Component_`) VALUES (''PolicyCase'', 0, ''SystemFileAssociations\.ai'', ''PolicyCase'', ''1'', ''PolicyCase'')' }
+  @{ name = 'all-files'; table = 'Registry'; message = "The package registers the file type '*'"
+     insert = 'INSERT INTO `Registry` (`Registry`, `Root`, `Key`, `Name`, `Value`, `Component_`) VALUES (''PolicyCase'', 0, ''*\OpenWithList'', ''PolicyCase'', ''1'', ''PolicyCase'')' }
+  @{ name = 'not-permanent'; table = 'Registry'; message = 'An uninstall must keep the default value of an extension'
+     insert = 'INSERT INTO `Registry` (`Registry`, `Root`, `Key`, `Value`, `Component_`) VALUES (''PolicyCase'', 0, ''.vectorcraft'', ''VectorCraft.Document'', ''PolicyCase'')' }
+  @{ name = 'uninstall-deletes-subkey'; table = 'Registry'; message = 'An uninstall must not delete the shared key'
+     insert = 'INSERT INTO `Registry` (`Registry`, `Root`, `Key`, `Name`, `Component_`) VALUES (''PolicyCase'', 0, ''.vectorcraft\OpenWithProgids'', ''*'', ''PolicyCase'')' }
+  @{ name = 'advertised-type'; table = 'Extension'; message = 'The package must register file types in the Registry table'
+     insert = 'INSERT INTO `Extension` (`Extension`, `Component_`, `Feature_`) VALUES (''ai'', ''PolicyCase'', ''PolicyCase'')' }
+  @{ name = 'install-deletes-key'; table = 'RemoveRegistry'; message = 'The package must not delete the shared key'
+     insert = 'INSERT INTO `RemoveRegistry` (`RemoveRegistry`, `Root`, `Key`, `Name`, `Component_`) VALUES (''PolicyCase'', 0, ''.vectorcraft'', ''-'', ''PolicyCase'')' }
+  @{ name = 'install-deletes-subkey'; table = 'RemoveRegistry'; message = 'The package must not delete the shared key'
+     insert = 'INSERT INTO `RemoveRegistry` (`RemoveRegistry`, `Root`, `Key`, `Name`, `Component_`) VALUES (''PolicyCase'', 2, ''Software\Classes\.vectorcraft\OpenWithProgids'', ''-'', ''PolicyCase'')' }
+  @{ name = 'install-removes-other-value'; table = 'RemoveRegistry'; message = "The package removes a value of the file type '.ai'"
+     insert = 'INSERT INTO `RemoveRegistry` (`RemoveRegistry`, `Root`, `Key`, `Component_`) VALUES (''PolicyCase'', 0, ''.ai'', ''PolicyCase'')' }
+)
+# Add one row to a package, and its table when the package does not have it.
+function Add-PackageRow([string] $Path, [string] $Table, [string] $Insert) {
+  $installer = $null; $database = $null
+  try {
+    $installer = New-Object -ComObject WindowsInstaller.Installer
+    # Mode 1 (msiOpenDatabaseModeTransact) saves the changes at Commit.
+    $database = $installer.OpenDatabase($Path, 1)
+    $missing = $true
+    $view = $database.OpenView('SELECT `Name` FROM `_Tables`')
+    try {
+      [void]$view.Execute()
+      while ($null -ne ($record = $view.Fetch())) {
+        try {
+          if ($record.GetType().InvokeMember('StringData', 'GetProperty', $null, $record, @(1)) -eq $Table) { $missing = $false }
+        } finally { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($record) }
+      }
+    } finally {
+      [void]$view.Close()
+      [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($view)
+    }
+    foreach ($sql in @($(if ($missing) { $tables[$Table] }), $Insert)) {
+      if (-not $sql) { continue }
+      $view = $database.OpenView($sql)
+      try { [void]$view.Execute() }
+      finally {
+        [void]$view.Close()
+        [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($view)
+      }
+    }
+    [void]$database.Commit()
+  } finally {
+    foreach ($com in @($database, $installer)) {
+      if ($null -ne $com) { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($com) }
+    }
+  }
+}
 foreach ($arch in $Architectures) {
   $stage = Join-Path $output $arch
   [void](New-Item -ItemType Directory -Force -Path $stage)
@@ -48,7 +111,17 @@ foreach ($arch in $Architectures) {
     -d "LicenseRtf=$(Join-Path $stage 'licence.rtf')" -o $msi @($policy.localization | ForEach-Object { '-loc'; Join-Path $PSScriptRoot $_ })
   if ($LASTEXITCODE -ne 0) { throw "WiX validation failed for $arch (exit $LASTEXITCODE)." }
   $shell = (Get-Process -Id $PID).Path
-  & $shell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'check-install-policy.ps1') -MsiPath $msi
+  & $shell -NoProfile -ExecutionPolicy Bypass -File $checker -MsiPath $msi
   if ($LASTEXITCODE -ne 0) { throw "Compiled installer policy failed for $arch (exit $LASTEXITCODE)." }
+  # Copies of the package with one added row. The check must refuse each copy with the message of the rule that it breaks.
+  foreach ($case in $refusals) {
+    $copy = Join-Path $stage "$($policy.id)-REFUSED-$($case.name)-NOT-INSTALLABLE.msi"
+    Copy-Item -LiteralPath $msi -Destination $copy -Force
+    Add-PackageRow $copy $case.table $case.insert
+    # The command prints the message itself: the error display of PowerShell breaks long lines.
+    $command = "try { & '$($checker.Replace("'", "''"))' -MsiPath '$($copy.Replace("'", "''"))' } catch { 'REFUSED ' + `$_.Exception.Message }"
+    $answer = @(& $shell -NoProfile -ExecutionPolicy Bypass -Command $command) -join "`n"
+    if (-not $answer.Contains("REFUSED $($case.message)")) { throw "The policy check must refuse the case '$($case.name)' for $arch, and it answered: $answer" }
+  }
   Write-Output "PASS $arch metadata-only package. This is not an executable installer."
 }

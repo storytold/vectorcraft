@@ -38,6 +38,25 @@ function Get-PackageTemplate($Database) {
   try { [string]$summary.GetType().InvokeMember('Property', 'GetProperty', $null, $summary, @(7)) }
   finally { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($summary) }
 }
+# The key under Classes that a registry row names, or $null for a key elsewhere. Root 0 is HKEY_CLASSES_ROOT, where
+# a key has no "Software\Classes" in front.
+function Get-ClassKey([string] $Root, [string] $Key) {
+  if ($Root -eq '0') { return $Key }
+  if ($Key -match '^Software\\Classes$') { return '' }
+  if ($Key -match '^Software\\Classes\\(.+)$') { return $Matches[1] }
+  return $null
+}
+# The extension that a key under Classes belongs to, "*" for the key of all files, or $null.
+function Get-FileType([string] $ClassKey) {
+  if ($ClassKey -match '^(?:SystemFileAssociations\\)?(\*|\.[^\\]+)(?:\\|$)') { return $Matches[1] }
+  return $null
+}
+# Whether other programs also write values in the key: Classes itself, a key of an extension or RegisteredApplications.
+function Test-SharedKey([string] $Root, [string] $Key) {
+  $classKey = Get-ClassKey $Root $Key
+  if ($null -eq $classKey) { return $Key -eq 'Software\RegisteredApplications' }
+  return $classKey -eq '' -or $null -ne (Get-FileType $classKey)
+}
 $installer = $null; $database = $null; $session = $null
 try {
   $installer = New-Object -ComObject WindowsInstaller.Installer
@@ -368,23 +387,32 @@ try {
   # SupportedTypes takes the app out of the Open with window for every format it does not list.
   foreach ($row in $registry) {
     if ($row[1] -match '\\SupportedTypes$') { throw "The package must not limit the formats the app is offered for: $($row[1])" }
-    $type = if ($row[1] -match '^Software\\Classes\\(\.[^\\]+)') { $Matches[1] } elseif ($row[1] -match '\\FileAssociations$') { $row[2] }
+    $type = if ($row[1] -match '\\FileAssociations$') { $row[2] } else { Get-FileType (Get-ClassKey $row[0] $row[1]) }
     if ($type -and $type -notin $policy.fileTypes) { throw "The package registers the file type '$type', which install-policy.json does not list." }
     # With no value, "-" and "*" are not names: they delete the whole key in an uninstall.
-    if ($type -and -not $row[3] -and $row[2] -in '-', '*') { throw "An uninstall must not delete the whole key $($row[1])." }
+    if (-not $row[3] -and $row[2] -in '-', '*' -and (Test-SharedKey $row[0] $row[1])) { throw "An uninstall must not delete the shared key $($row[1])." }
   }
+  # An advertised file type is in the Extension table, which holds the extension without its dot.
+  if (@(Read-Rows $database 'SELECT `Name` FROM `_Tables` WHERE `Name` = ''Extension''' 1).Count) {
+    foreach ($row in @(Read-Rows $database 'SELECT `Extension`, `Component_` FROM `Extension`' 2)) {
+      throw "The package must register file types in the Registry table, not advertise the file type '.$($row[0])'."
+    }
+  }
+  # RemoveRegistry acts in an installation. "-" deletes the key with its values and subkeys; any other name deletes one value.
   if (@(Read-Rows $database 'SELECT `Name` FROM `_Tables` WHERE `Name` = ''RemoveRegistry''' 1).Count) {
-    foreach ($row in @(Read-Rows $database 'SELECT `Key`, `Name` FROM `RemoveRegistry`' 2)) {
-      if ($row[1] -eq '-' -and $row[0] -match '^Software\\Classes\\\.[^\\]+$') { throw "The package must not delete the shared key $($row[0])." }
+    foreach ($row in @(Read-Rows $database 'SELECT `Root`, `Key`, `Name` FROM `RemoveRegistry`' 3)) {
+      if ($row[2] -eq '-' -and (Test-SharedKey $row[0] $row[1])) { throw "The package must not delete the shared key $($row[1])." }
+      $type = Get-FileType (Get-ClassKey $row[0] $row[1])
+      if ($type -and $type -notin $policy.fileTypes) { throw "The package removes a value of the file type '$type', which install-policy.json does not list." }
     }
   }
   # Another program can replace the default value of an extension, and an uninstall removes a value without comparing it.
   # The three values therefore stay (msidbComponentAttributesPermanent, 16), and nothing else does.
   $attributes = @{}
   foreach ($row in (Read-Rows $database 'SELECT `Component`, `Attributes` FROM `Component`' 2)) { $attributes[$row[0]] = [int]$row[1] }
-  foreach ($row in @(Read-Rows $database 'SELECT `Key`, `Name`, `Component_` FROM `Registry`' 3)) {
-    $default = $row[0] -match '^Software\\Classes\\\.[^\\]+$' -and -not $row[1]
-    if ((($attributes[$row[2]] -band 16) -ne 0) -ne $default) { throw "An uninstall must keep the default value of an extension and remove every other value: $($row[0]) / $($row[1])" }
+  foreach ($row in @(Read-Rows $database 'SELECT `Root`, `Key`, `Name`, `Component_` FROM `Registry`' 4)) {
+    $default = (Get-ClassKey $row[0] $row[1]) -match '^\.[^\\]+$' -and -not $row[2]
+    if ((($attributes[$row[3]] -band 16) -ne 0) -ne $default) { throw "An uninstall must keep the default value of an extension and remove every other value: $($row[1]) / $($row[2])" }
   }
   $installDir = @($registry | Where-Object { $_[0] -eq '-1' -and $_[1] -eq "Software\$($policy.name)" -and $_[2] -eq 'InstallDir' -and $_[3] -eq '[INSTALLFOLDER]' })
   if ($installDir.Count -ne 1) { throw 'A context-sensitive installation-folder record is required.' }
