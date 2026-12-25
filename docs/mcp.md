@@ -4632,6 +4632,17 @@ lists of numbers and nulls; `graph.setData` also refuses a `transpose` or `switc
 `graph.create` a `type` that is not a string or a `width` or `height` that is not a number. A null is read as a key
 left out.
 
+What a graph draws in its default colors (series, axis lines, tick marks, rings, labels, the outlines of Filled Lines
+bands, drop shadows and the white lines and labels of pies and stacked series) follows the document's color mode when
+the graph is drawn: RGB black, grays and white in an RGB document, and black ink alone, with no cyan, magenta or yellow,
+in a CMYK one. The grays are VectorCraft's own. `file.documentColorMode` converts a graph's colors like other art, and
+with `convert: false` it leaves them as they are. Either way the graph takes the defaults of the new mode when it is next
+drawn again, for example by `graph.setData`. A graph from a document of the other mode does the same after a paste or a
+placement, also inside a symbol. Labels that keep a size and lines and series that keep a weight keep a color with it. A
+kept color equal to the default that its part has in either mode counts as that default, whether it came with the graph
+or a command set it, and becomes the default of the document's mode. The exception is a fill set on legend labels, which
+stays the labels' own also when it is black. Other colors the graph keeps stay, converted unless `convert` is false.
+
 The transform, Align, Object Properties and Live Shape Properties commands refuse a string, a number or another value
 that is not true or false with `` `strokes` must be true or false ``, naming the key, and leave the document and its
 undo history as they were: the options `copy`, `strokes`, `corners`, `patterns`, `objects`, `typeAreas` and `drawn` in
@@ -16566,7 +16577,9 @@ straight open path does, the image is empty and later shadows, glows, blurs and 
 filter add no reach. A Rasterize with a white background measures as its whole image, over the art with the same
 room on every side for the effects before it, also after a Create Clipping Mask cut the paint. An object's own
 effects are measured around what it paints, without its unpainted members, its fills and strokes at 0% opacity and
-the art outside its clipping path, and its editing box is added to that. A later Transform effect that moves the
+the art outside its clipping path, and its editing box is added to that. When a 3D effect draws a group, layer or
+Intertwine group as solids, its raster effects are measured around the solids, listed before or after the 3D effect,
+and the raster effects of its members, which the solids do not draw, are left out. A later Transform effect that moves the
 image also moves that outline. Each Transform copy is measured with the effects it carries. A clipping group or
 layer clips the effects of its own fills and strokes as well as those of its members. Objects at 0% opacity retain
 their editing bounds, and a fill or stroke at 0% opacity adds no reach unless it has an SVG filter or a Rasterize
@@ -23137,11 +23150,13 @@ read the installed packs; the web app has none, and no `proof.*` commands.
   failure of each locale (`errors`; `""` is the index fetch), whether downloading is on (`downloads`), a test index
   used instead of the pinned one (`indexOverride`, from `CRAFT_LANGUAGE_PACK_INDEX`) and whether there is a store to
   install into (`available`), and the languages of the front document's visible, unlocked type that have no
-  dictionary (`missing`: each `lang` with its pack's `locale`, `null` before the index is first fetched; a language the
-  fetched index has no pack for is left out). `refresh: true` fetches the index again.
+  dictionary (`missing`: each `lang` with the `locale` of the pack that has one, `null` before the index is first
+  fetched, and `hyphenation`, `true` when the language has no break points without the pack and gets them from it; a
+  language the fetched index has no dictionary for is left out). `refresh: true` fetches the index again.
 - `proof.installPack {locale}` downloads a pack, checks its sha256 and installs it (fetching the index first when it
-  doesn't list the locale). Every open document is laid out and checked again with it. `locale` is the pack's tag,
-  like `nl` or `pt-br` (`pt_BR` reads as `pt-br`).
+  doesn't list the locale). Every open document is laid out and checked again with it: spelling uses its dictionary,
+  and German, Italian, Polish and Portuguese type hyphenates with its patterns, if it has any. In other languages it
+  adds no break points. `locale` is the pack's tag, like `nl` or `pt-br` (`pt_BR` reads as `pt-br`).
 - `proof.removePack {locale}` removes an installed pack, not while it installs.
 
 Installs and index fetches need downloading on. Only the person using a Craft app turns it on, with their own click
