@@ -827,6 +827,7 @@ mod tests {
         for blob in [ImageBlob::png(full.clone()).with_proxy(), ImageBlob::png(full.clone()).checked_with_proxy(true).unwrap()] {
             let p = image::load_from_memory(blob.proxy.as_ref().unwrap()).unwrap().into_rgba8();
             assert_eq!(p.dimensions(), (PROXY_SIZE, 1));
+            // test-lint: allow all-unguarded the preview has the width and height asserted above
             assert!(p.pixels().all(|q| q.0 == [200, 30, 30, 128]), "{:?}", p.get_pixel(0, 0));
         }
     }
