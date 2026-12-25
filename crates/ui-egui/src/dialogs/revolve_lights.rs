@@ -92,7 +92,8 @@ impl Light {
     }
 }
 
-fn round(n: f64) -> f64 {
+/// `n` to a tenth, as the light's rows round their degrees.
+pub(super) fn round(n: f64) -> f64 {
     (n * 10.0).round() / 10.0
 }
 

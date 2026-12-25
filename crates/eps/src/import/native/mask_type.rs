@@ -35,13 +35,7 @@ impl MaskPlaces<'_> {
     /// many of them are left out: type of an unknown story, a frame of threaded type, type that a look
     /// draws, and type the text document doesn't make. `None` without slots. This decodes stories: the
     /// caller first checks that those of all the masks [`Self::fit`].
-    fn content(
-        &self,
-        art: &Arc<Node>,
-        read: &mut StoryReads<'_>,
-        bind: &mut dyn FnMut(&mut TextObject) -> bool,
-        notes: &mut Vec<String>,
-    ) -> Option<MaskContent> {
+    fn content(&self, art: &Arc<Node>, read: &mut StoryReads<'_>, bind: &mut dyn FnMut(&mut TextObject) -> bool) -> Option<MaskContent> {
         let (mut infos, _) = self.slots(art, read);
         if infos.is_empty() {
             return None;
@@ -50,7 +44,7 @@ impl MaskPlaces<'_> {
         for info in infos.iter_mut().filter(|i| i.story.is_some()) {
             info.art_path = frame_path(info, self.own, self.scanned).map(|p| PathData::from_bezpath(&(self.to_doc * p.clone())));
         }
-        let made = make_slots(&infos, &stories, self.template, self.to_doc, notes, bind);
+        let made = make_slots(&infos, &stories, self.template, self.to_doc, &mut read.notes, bind);
         let mut left_out = 0;
         let mut content = Vec::with_capacity(infos.len());
         for ((info, story), made) in infos.iter().zip(&stories).zip(made) {
@@ -163,7 +157,7 @@ pub(super) fn mask_type_made(
 ) -> bool {
     let arts = mask_arts(layers.iter().map(|l| &**l), own_art);
     places.fit(&arts, read, budget).is_some()
-        && arts.iter().all(|art| !matches!(places.content(art, read, &mut |_| false, &mut vec![]), Some(MaskContent { left_out: 1.., .. })))
+        && arts.iter().all(|art| !matches!(places.content(art, read, &mut |_| false), Some(MaskContent { left_out: 1.., .. })))
 }
 
 /// What [`take_mask_type`] filled.
@@ -301,7 +295,7 @@ impl Fill<'_, '_, '_> {
         let inner = self.node(art, depth + 1)?;
         let from = inner.clone().unwrap_or_else(|| art.clone());
         let Self { doc, read, places, names, type_clips, clipping, fonts, notes, taken, .. } = self;
-        let content = places.content(&from, read, &mut |t| fonts.bind(t, &mut doc.images), notes);
+        let content = places.content(&from, read, &mut |t| fonts.bind(t, &mut doc.images));
         let filled = match content {
             None => inner,
             Some(MaskContent { infos, mut content, left_out }) => {
