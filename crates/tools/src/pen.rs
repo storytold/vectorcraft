@@ -816,7 +816,7 @@ impl Tool for PenTool {
             // The segment a click at `h` adds, if any: it leaves the last anchor along its outgoing
             // handle and arrives at the anchor the click ends it on, with that anchor's handle.
             let raw = self.hover_raw.unwrap_or(h);
-            let h = if snapping {
+            let h = if snapping || (cx.infer_pen.is_some() && self.suggestion.is_some()) {
                 h
             } else {
                 let leave = Leave::segment(cx, last, self.hover_mods.shift);

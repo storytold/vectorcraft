@@ -927,9 +927,7 @@ impl VectorcraftApp {
             }
             return Err(error);
         }
-        if self.sketch.dimensioning() || self.sketch.wheel_open() {
-            self.sketch.cancel();
-        }
+        self.sketch.cancel();
         let now = self.session.tool_id();
         if crate::touch::is_drawing_tool(now) {
             self.ui.touch_drawing_tool = Some(now.to_string());

@@ -29,8 +29,14 @@ fn inferred_pen_path_previews_extends_closes_and_survives_history() {
         pen_event(&mut s, PointerKind::Move, 220., 103., false);
         assert!(s.overlays(ViewInfo::default()).iter().any(|o| matches!(o,Overlay::Measure{text,..} if text=="Horizontal")));
         assert!(kinds(&s).is_empty());
+        s.prefs.pen_rubber_band = true;
+        let preview = s.overlays(ViewInfo { smart_guides: false, snap_to_point: false, ..Default::default() });
         pen_click(&mut s, 220., 103.);
         let id = s.active().unwrap().selection.objects[0];
+        let end = location(&s.active().unwrap().doc, anchor(Pick::object(id), 1)).unwrap();
+        assert!(
+            preview.iter().any(|o| matches!(o,Overlay::Path{path,..} if path.elements().last() == Some(&craft_geom::kurbo::PathEl::LineTo(end))))
+        );
         assert_eq!(kinds(&s), [Horizontal]);
         pen_click(&mut s, 222., 240.);
         pen_click(&mut s, 60., 241.);
@@ -347,4 +353,89 @@ fn turning_an_edge_by_a_quarter_turn_keeps_its_length() {
         near(num(&s, Distance, &[b]), 100.);
         near(num(&s, Angle, &[a, b]), if matches!(k, Vertical | Perpendicular | Angle) { 90. } else { 0. });
     }
+}
+
+#[test]
+fn hostile_segment_picks_on_one_anchor_never_enter_the_solver() {
+    let mut s = session();
+    let node = make(&mut s, "path.create", json!({"anchors":[{"x":10,"y":20}]}));
+    for i in [0, 999, usize::MAX] {
+        let edge = Pick { part: Part::Segment(i), ..node };
+        assert!(s.execute("parametric.edit", &json!({"action":"add","kind":Fix,"picks":[edge]})).is_err());
+    }
+    assert!(kinds(&s).is_empty());
+    s.execute("object.move", &json!({"ids":[node.node],"dx":5,"dy":10})).unwrap();
+    rule(&mut s, Fix, &[node], "");
+}
+
+#[test]
+fn reversing_two_fixed_paths_preserves_both_ends() {
+    let mut s = session();
+    let a = path(&mut s, "M0 0L100 0");
+    let b = path(&mut s, "M0 100L100 100");
+    for line in [a, b] {
+        rule(&mut s, Fix, &[anchor(line, 0)], "");
+    }
+    let before = s.doc().unwrap().doc.clone();
+    s.execute("path.reverse", &json!({"ids":[a.node,b.node]})).unwrap();
+    for line in [a, b] {
+        for i in 0..2 {
+            assert_eq!(location(&before, anchor(line, i)), location(&s.doc().unwrap().doc, anchor(line, 1 - i)));
+        }
+    }
+}
+
+#[test]
+fn a_reroute_that_breaks_a_rule_rolls_back_the_shape_and_connector() {
+    let mut s = session();
+    let rect = make(&mut s, "shape.rectangle", json!({"x":10,"y":20,"width":40,"height":60}));
+    let wire = make(&mut s, "connector.create", json!({"start":{"object":rect.node,"port":"right"},"end":[180,50],"route":"straight"}));
+    rule(&mut s, Horizontal, &[wire], "");
+    let before = s.doc().unwrap().doc.clone();
+    let move_shape = json!({"ids":[rect.node],"dx":0,"dy":30});
+    assert!(s.execute("object.move", &move_shape).is_err());
+    assert_eq!(before, s.doc().unwrap().doc);
+    s.execute("parametric.edit", &json!({"action":"remove","index":0})).unwrap();
+    s.execute("object.move", &move_shape).unwrap();
+    assert!(num(&s, DistanceY, &[wire]).abs() > 0.);
+}
+
+#[test]
+fn opaque_sketch_survives_ordinary_edits_and_reopen() {
+    for raw in [json!({"rules":"unknown"}), json!({"parameters":(0..129).map(|i| (format!("p{i}"),"1")).collect::<BTreeMap<_,_>>()})] {
+        let mut s = session();
+        let mut doc = (*s.doc().unwrap().doc).clone();
+        doc.unknown.insert(KEY.into(), raw.clone());
+        s.add_document(doc, None);
+        assert!(s.execute("parametric.inspect", &json!({})).is_err());
+        let a = path(&mut s, "M0 0L25 0");
+        s.execute("path.appendAnchor", &json!({"id":a.node,"x":40,"y":0,"penRelation":{"kind":"horizontal","target":null}})).unwrap();
+        s.execute("path.reverse", &json!({"ids":[a.node]})).unwrap();
+        let copy = load(&save_file(&s.doc().unwrap().doc)).unwrap();
+        assert_eq!(copy.unknown.get(KEY), Some(&raw));
+        assert_eq!(location(&copy, anchor(a, 0)), Some(Point::new(40., 0.)));
+    }
+}
+
+#[test]
+fn stale_rules_can_be_removed_individually_after_an_older_editor_extends_a_path() {
+    let mut s = session();
+    let a = path(&mut s, "M10 10L50 10");
+    rule(&mut s, Horizontal, &[a], "");
+    rule(&mut s, Fix, &[anchor(a, 0)], "");
+    let old = s.doc().unwrap().doc.unknown[KEY].clone();
+    s.execute("path.appendAnchor", &json!({"id":a.node,"x":80,"y":35})).unwrap();
+    let mut doc = (*s.doc().unwrap().doc).clone();
+    doc.unknown.insert(KEY.into(), old);
+    let mut reopened = Session::new();
+    reopened.add_document(load(&save_file(&doc)).unwrap(), None);
+    let move_path = json!({"ids":[a.node],"dx":0,"dy":10});
+    assert!(reopened.execute("object.move", &move_path).is_err());
+    for _ in 0..2 {
+        let doc = &reopened.doc().unwrap().doc;
+        assert!(!Sketch::load(doc).unwrap().rules[0].matches_topology(doc));
+        reopened.execute("parametric.edit", &json!({"action":"remove","index":0})).unwrap();
+    }
+    reopened.execute("object.move", &move_path).unwrap();
+    assert!(kinds(&reopened).is_empty());
 }

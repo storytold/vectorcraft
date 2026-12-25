@@ -29,7 +29,7 @@ fn positions(space: &CanvasSpace, doc: &Document, sketch: &Sketch, picks: &[Pick
     let bounds = space.view.rect;
     let screen = |p| space.view.to_screen(p);
     for (rule, r) in sketch.rules.iter().enumerate() {
-        if r.kind.dimension() || r.picks.iter().any(|p| !doc.is_visible(p.node)) {
+        if r.kind.dimension() || !r.matches_topology(doc) || r.picks.iter().any(|p| !doc.is_visible(p.node)) {
             continue;
         }
         let matches =
@@ -141,7 +141,7 @@ pub(super) fn show(ui: &Ui, space: &CanvasSpace, doc: &Document, sketch: &Sketch
     }
     if let Some(b) = hit {
         let name = sketch.rules[b.rule].kind.label();
-        let galley = painter.layout_no_wrap(name.into(), egui::TextStyle::Button.resolve(ui.style()), Color32::WHITE);
+        let galley = painter.layout_no_wrap(tl!(name).to_string(), egui::TextStyle::Button.resolve(ui.style()), Color32::WHITE);
         let size = galley.size() + vec2(14., 8.);
         let c = b.center + vec2(0., if b.center.y < bounds.top() + 50. { 31. } else { -31. });
         let rect = Rect::from_center_size(bounds.shrink2(size.min(bounds.size()) * 0.5).clamp(c), size);

@@ -408,7 +408,7 @@ pub(crate) fn panel_refuses(m: &vectorcraft_plugins::Manifest, id: &str, args: &
     }
     match super::find_command(id) {
         None => Some("no command has that id"),
-        Some(spec) if denied(spec).is_some() || names_plugin(id, args) || names_file(id, args) => Some("a plug-in may not call it"),
+        Some(spec) if refused_call(spec, id, args) => Some("a plug-in may not call it"),
         Some(_) => None,
     }
 }
@@ -452,6 +452,11 @@ fn names_file(id: &str, args: &Value) -> bool {
 /// Param keys whose value names an effect or a command (`id` is `effect.apply`'s other name for
 /// `effect`).
 const PLUGIN_KEYS: &[&str] = &["effect", "effects", "id", "command", "commands"];
+
+fn refused_call(spec: &CommandSpec, id: &str, args: &Value) -> bool {
+    // A path grant cannot create persistent constraints through the Pen's inference hint.
+    denied(spec).is_some() || (id.starts_with("path.") && args.get("penRelation").is_some()) || names_plugin(id, args) || names_file(id, args)
+}
 
 /// Does `args`, the arguments of a call of command `id`, name a plug-in anywhere: an effect or a
 /// command ([`PLUGIN_KEYS`]) whose id starts with `plugin.`, at any depth? A call that does is
@@ -527,7 +532,7 @@ pub(crate) fn call(s: &mut Session, run: &Calls, id: &str, args: &Value) -> std:
     let Some(spec) = super::find_command(id) else {
         return Err(CallFailure { code: CALL_UNKNOWN_COMMAND, why: super::params::unknown_command(id).to_string() });
     };
-    if denied(spec).is_some() || names_plugin(id, args) || names_file(id, args) {
+    if refused_call(spec, id, args) {
         return Err(refused());
     }
     let before = s.active().map(|d| d.doc.clone());
@@ -1054,6 +1059,21 @@ mod tests {
     /// A call reads no file even when a param the checks above don't know carries its path: the
     /// command runs with no file readable. Run as an ordinary request, the same texture loads.
     #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn path_grants_do_not_let_plugins_create_parametric_rules() {
+        use serde_json::json;
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width":200,"height":200})).unwrap();
+        let run = Calls::of(&s, true, true);
+        let id = call(&mut s, &run, "path.create", &json!({"anchors":[{"x":10,"y":10}]})).unwrap()["id"].clone();
+        let mut next = json!({"id":id,"x":80,"y":10,"penRelation":{"kind":"horizontal","target":null}});
+        let refusal = call(&mut s, &run, "path.appendAnchor", &next).unwrap_err();
+        assert_eq!(refusal.code, CALL_DENIED_COMMAND);
+        next.as_object_mut().unwrap().remove("penRelation");
+        call(&mut s, &run, "path.appendAnchor", &next).unwrap();
+        assert!(!super::super::parametric::Sketch::present(&s.active().unwrap().doc));
+    }
+
     #[test]
     fn a_confined_call_reads_no_file() {
         use serde_json::json;

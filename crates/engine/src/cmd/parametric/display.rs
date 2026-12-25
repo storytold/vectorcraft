@@ -82,7 +82,12 @@ fn authored_unit<'a>(
     let mut source = expression;
     let mut inherited = None;
     while !source.is_empty() {
-        source = source.trim_start_matches(|c: char| !c.is_ascii_alphabetic() && c != '_');
+        source = source.trim_start_matches(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.'));
+        let digits = super::expr::number_len(source);
+        if digits > 0 {
+            source = &source[digits..];
+            continue;
+        }
         if source.is_empty() {
             break;
         }
@@ -151,6 +156,8 @@ fn canvas_units_follow_literals_and_parameter_expressions() {
         ("48px", "48 px"),
         ("18", "18"),
         ("10 mm", "10 mm"),
+        ("1e2mm", "100 mm"),
+        ("2E-1in", "0.2 in"),
         ("2 cm", "2 cm"),
         ("1 ft", "1 ft"),
         ("0.001 m", "0.001 m"),

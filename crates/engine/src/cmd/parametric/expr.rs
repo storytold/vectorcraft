@@ -56,6 +56,18 @@ pub fn value(s: &str, vars: &Values) -> Result<f64> {
     parse(s, &mut |id| vars.get(id).copied().ok_or_else(|| err(format!("Unknown parameter {id}."))))
 }
 type Lookup<'a> = dyn FnMut(&str) -> Result<f64> + 'a;
+pub(super) fn number_len(s: &str) -> usize {
+    let mut n = s.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(s.len());
+    if n > 0 && s[n..].starts_with(['e', 'E']) {
+        n += 1;
+        if s[n..].starts_with(['+', '-']) {
+            n += 1
+        }
+        n += s[n..].bytes().take_while(u8::is_ascii_digit).count()
+    }
+    n
+}
+
 struct Parser<'a, 'b> {
     s: &'a str,
     lookup: &'b mut Lookup<'b>,
@@ -103,14 +115,7 @@ impl<'a> Parser<'a, '_> {
             }
             x
         } else if self.s.starts_with(|c: char| c.is_ascii_digit() || c == '.') {
-            let mut n = self.s.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(self.s.len());
-            if self.s[n..].starts_with(['e', 'E']) {
-                n += 1;
-                if self.s[n..].starts_with(['+', '-']) {
-                    n += 1
-                }
-                n += self.s[n..].bytes().take_while(u8::is_ascii_digit).count()
-            }
+            let n = number_len(self.s);
             let x = self.s[..n].parse::<f64>().map_err(|_| err(BAD))?;
             self.s = &self.s[n..];
             x

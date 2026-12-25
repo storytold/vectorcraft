@@ -159,6 +159,12 @@ pub struct Sketch {
     #[serde(default)]
     pub parameters: BTreeMap<String, String>,
 }
+impl Rule {
+    pub fn matches_topology(&self, doc: &Document) -> bool {
+        self.picks.len() == self.topology.len()
+            && self.picks.iter().zip(&self.topology).all(|(&pick, &stamp)| geometry::topology(doc, pick).ok() == Some(stamp))
+    }
+}
 impl Sketch {
     pub fn present(doc: &Document) -> bool {
         doc.unknown.contains_key(KEY)
@@ -308,7 +314,9 @@ fn command(s: &mut Session, p: &Value) -> Result<Value> {
         let missing = || err("That sketch rule no longer exists.");
         let mut changed = None;
         let mut placement = None;
-        let offset_only = matches!(&edit, Edit::Offset { .. });
+        // An older editor may have stranded several rules. Removing one must
+        // never require solving the other stale references first.
+        let needs_solve = !matches!(&edit, Edit::Offset { .. } | Edit::Remove { .. });
         match edit {
             Edit::Add { kind, picks, expression, reference, offset, position } => {
                 placement = position;
@@ -365,12 +373,11 @@ fn command(s: &mut Session, p: &Value) -> Result<Value> {
                 sketch.parameters.remove(&name);
             }
         }
-        let vars = sketch.values()?;
         if sketch.rules.iter().any(|r| r.expression.len() > 256) {
             return Err(err("Dimension formula exceeds 256 bytes."));
         }
-        if !offset_only {
-            solve::apply(doc, &sketch, &vars, None, changed)?
+        if needs_solve {
+            solve::apply(doc, &sketch, &sketch.values()?, None, changed)?
         }
         // A new driving dimension can move its own midpoint. Only convert
         // the clicked location to a relative label offset after solving.
@@ -391,21 +398,41 @@ fn command(s: &mut Session, p: &Value) -> Result<Value> {
 
 // Every edit and interactive preview goes through the existing transaction.
 // Returning an error here rolls the entire edit back, including geometry and IDs.
-pub(crate) fn enforce(before: &Document, doc: &mut Document) -> Result<()> {
-    if !Sketch::present(doc) || doc.unknown.get(KEY) != before.unknown.get(KEY) {
-        return Ok(());
+pub(crate) fn enforce(before: &Document, doc: &mut Document) -> Result<Option<Sketch>> {
+    if !Sketch::present(doc) {
+        return Ok(None);
     }
-    let mut sketch = Sketch::load(doc)?;
-    let count = sketch.rules.len();
-    sketch.rules.retain(|rule| rule.picks.iter().all(|p| doc.node(p.node).is_some()));
-    if count != sketch.rules.len() {
-        sketch.save(doc)?
+    // Opaque data stays untouched, just as in an editor without sketch support.
+    // Explicit sketch commands still report the load error.
+    let Ok(mut sketch) = Sketch::load(doc) else { return Ok(None) };
+    if doc.unknown.get(KEY) == before.unknown.get(KEY) {
+        let count = sketch.rules.len();
+        sketch.rules.retain(|rule| rule.picks.iter().all(|p| doc.node(p.node).is_some() || before.node(p.node).is_none()));
+        if count != sketch.rules.len() {
+            sketch.save(doc)?
+        }
+        if sketch.geometry_changed(before, doc) {
+            solve::apply(doc, &sketch, &sketch.values()?, Some(before), None)?;
+        }
     }
-    if !sketch.rules.iter().flat_map(|r| &r.picks).any(|p| doc.node(p.node) != before.node(p.node)) {
-        return Ok(());
+    Ok(Some(sketch))
+}
+
+impl Sketch {
+    fn geometry_changed(&self, before: &Document, doc: &Document) -> bool {
+        self.rules.iter().flat_map(|r| &r.picks).any(|p| doc.node(p.node) != before.node(p.node))
     }
-    let vars = sketch.values()?;
-    solve::apply(doc, &sketch, &vars, Some(before), None)
+
+    // Dependent artwork can move after the solve. Refuse conflicts here:
+    // moving that geometry again would leave the bindings out of date.
+    pub(crate) fn validate_refresh(&self, before: &Document, doc: &Document) -> Result<()> {
+        if self.geometry_changed(before, doc)
+            || (doc.unknown.get(KEY) != before.unknown.get(KEY) && self.rules.iter().all(|r| r.matches_topology(doc)))
+        {
+            solve::validate(doc, self)?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

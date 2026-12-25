@@ -577,20 +577,17 @@ fn orient(doc: &mut Document, r: &Rule, values: &expr::Values) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn apply(doc: &mut Document, sketch: &Sketch, vars: &expr::Values, before: Option<&Document>, changed: Option<usize>) -> Result<()> {
-    if let Some(r) = changed.and_then(|i| sketch.rules.get(i)) {
-        orient(doc, r, vars)?
-    }
+struct Evaluation<'a> {
+    active: Vec<(&'a Rule, f64)>,
+    touched: BTreeSet<NodeId>,
+}
+
+fn evaluate<'a>(doc: &Document, sketch: &'a Sketch, vars: &expr::Values) -> Result<Evaluation<'a>> {
     let mut active = vec![];
     let mut touched = BTreeSet::new();
     for r in &sketch.rules {
-        if r.picks.len() != r.topology.len() {
-            return Err(err("Incomplete constraint references."));
-        }
-        for (&pick, &count) in r.picks.iter().zip(&r.topology) {
-            if geometry::topology(doc, pick)? != count {
-                return Err(err("Release the affected constraints before adding or removing anchors."));
-            }
+        if !r.matches_topology(doc) {
+            return Err(err("Remove the affected rules in Parametric Relations before changing the path structure."));
         }
         let geo = features(doc, &r.picks)?;
         if !allowed(r.kind, &geo) {
@@ -619,6 +616,21 @@ pub(super) fn apply(doc: &mut Document, sketch: &Sketch, vars: &expr::Values, be
         }
         active.push((r, target));
     }
+    Ok(Evaluation { active, touched })
+}
+
+pub(super) fn validate(doc: &Document, sketch: &Sketch) -> Result<()> {
+    if !evaluate(doc, sketch, &sketch.values()?)?.touched.is_empty() {
+        return Err(err("Updating dependent artwork would break a drawing rule. Release the conflicting rule first."));
+    }
+    Ok(())
+}
+
+pub(super) fn apply(doc: &mut Document, sketch: &Sketch, vars: &expr::Values, before: Option<&Document>, changed: Option<usize>) -> Result<()> {
+    if let Some(r) = changed.and_then(|i| sketch.rules.get(i)) {
+        orient(doc, r, vars)?
+    }
+    let Evaluation { mut active, mut touched } = evaluate(doc, sketch, vars)?;
     if touched.is_empty() {
         return Ok(());
     }

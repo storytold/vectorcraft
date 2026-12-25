@@ -233,46 +233,65 @@ fn reverse_part(part: Part, stamp: usize) -> Part {
     }
 }
 
-fn remap(doc: &mut Document, mut visit: impl FnMut(&mut Pick, usize) -> Result<()>) -> Result<()> {
+fn remap(doc: &mut Document, mut visit: impl FnMut(&mut Pick, &mut usize) -> Result<()>) -> Result<()> {
     if !Sketch::present(doc) {
         return Ok(());
     }
-    let mut sketch = Sketch::load(doc)?;
+    let Ok(mut sketch) = Sketch::load(doc) else { return Ok(()) };
+    let mut changed = false;
     for r in &mut sketch.rules {
         for (pick, stamp) in r.picks.iter_mut().zip(&mut r.topology) {
-            visit(pick, *stamp)?;
-            *stamp = geometry::topology(doc, *pick)?;
+            let before = (*pick, *stamp);
+            visit(pick, stamp)?;
+            changed |= before != (*pick, *stamp);
         }
+    }
+    if !changed {
+        return Ok(());
     }
     solve::apply(doc, &sketch, &sketch.values()?, None, None)?;
     sketch.save(doc)
 }
-pub(crate) fn reversed(doc: &mut Document, id: NodeId, flip: &[bool]) -> Result<()> {
+pub(crate) fn reversed(doc: &mut Document, turned: &std::collections::BTreeMap<NodeId, Vec<bool>>) -> Result<()> {
     remap(doc, |p, stamp| {
-        if p.node == id && flip.get(p.sub) == Some(&true) {
-            p.part = reverse_part(p.part, stamp)
+        if turned.get(&p.node).and_then(|flip| flip.get(p.sub)) == Some(&true) {
+            p.part = reverse_part(p.part, *stamp)
         }
         Ok(())
     })
 }
-pub(crate) fn joined(doc: &mut Document, (a, sa, ra): (NodeId, usize, bool), (b, sb, rb): (NodeId, usize, bool), offset: usize) -> Result<()> {
+pub(crate) fn joined(
+    doc: &mut Document,
+    (a, sa, ra): (NodeId, usize, bool),
+    (b, sb, rb): (NodeId, usize, bool),
+    offset: usize,
+    counts: [usize; 2],
+) -> Result<()> {
+    if !Sketch::present(doc) {
+        return Ok(());
+    }
+    let joined_stamp = geometry::topology(doc, Pick { node: a, sub: sa, part: Part::Object })?;
     remap(doc, |p, stamp| {
-        let (turn, shift) = if (p.node, p.sub) == (a, sa) {
-            (ra, 0)
+        let (turn, shift, count) = if (p.node, p.sub) == (a, sa) {
+            (ra, 0, counts[0])
         } else if (p.node, p.sub) == (b, sb) {
-            (rb, offset)
+            (rb, offset, counts[1])
         } else {
             if p.node == b && p.sub > sb {
                 p.sub -= 1;
             }
             return Ok(());
         };
-        let part = if p.part == Part::Object && stamp == 4 { Part::Segment(0) } else { p.part };
-        p.part = match if turn { reverse_part(part, stamp) } else { part } {
-            Part::Anchor(i) => Part::Anchor(i + shift),
-            Part::Segment(i) => Part::Segment(i + shift),
+        if *stamp != count * 2 {
+            return Err(super::err("Remove the stale rule before joining these paths."));
+        }
+        let part = if p.part == Part::Object && *stamp == 4 { Part::Segment(0) } else { p.part };
+        p.part = match if turn { reverse_part(part, *stamp) } else { part } {
+            Part::Anchor(i) if i < count => Part::Anchor(i + shift),
+            Part::Segment(i) if i < count.saturating_sub(1) => Part::Segment(i + shift),
             _ => return Err(super::err("Release the whole-path relation before joining these paths.")),
         };
+        *stamp = joined_stamp;
         p.node = a;
         p.sub = sa;
         Ok(())
@@ -285,7 +304,7 @@ pub(crate) fn placed(doc: &mut Document, id: NodeId, sub: usize, hint: Option<&V
     if hint.is_none() && !Sketch::present(doc) {
         return Ok(());
     }
-    let mut sketch = Sketch::load(doc)?;
+    let Ok(mut sketch) = Sketch::load(doc) else { return Ok(()) };
     let mut changed = false;
     for rule in &mut sketch.rules {
         for (p, stamp) in rule.picks.iter_mut().zip(&mut rule.topology) {
@@ -296,7 +315,7 @@ pub(crate) fn placed(doc: &mut Document, id: NodeId, sub: usize, hint: Option<&V
             if *stamp == next {
                 continue;
             }
-            if *stamp % 2 == 0 && (next == *stamp + 1 || next == *stamp + 2) {
+            if *stamp % 2 == 0 && matches!(next.checked_sub(*stamp), Some(1 | 2)) {
                 if p.part == Part::Object && *stamp == 4 {
                     p.part = Part::Segment(0)
                 }

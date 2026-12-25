@@ -793,7 +793,7 @@ fn date_time_now(dates: &DateFormat) -> (String, u64) {
 /// ([`crate::state::UiState::status_kept`]), that text is shown as it is and only the words around
 /// it are translated.
 pub(crate) fn status_message(app: &VectorcraftApp) -> String {
-    if let Some(hint) = app.sketch.dimension_hint() {
+    if let Some(hint) = app.sketch.status_hint(app.ui.status_sets) {
         return hint;
     }
     let status = app.ui.status.as_str();

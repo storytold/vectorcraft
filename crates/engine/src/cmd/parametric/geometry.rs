@@ -86,7 +86,7 @@ pub(super) fn read(doc: &Document, p: Pick) -> Result<Feature> {
         return Ok(g);
     }
     let count = sub.segment_count();
-    if count == 0 {
+    if count == 0 && p.part == Part::Object {
         return Ok(g);
     }
     let range = match p.part {

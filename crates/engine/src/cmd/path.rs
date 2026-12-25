@@ -1434,7 +1434,7 @@ fn reverse(s: &mut Session, p: &Value) -> Result<Value> {
             vectorcraft_doc::blend::reverse_stroke_records(n, &flip);
         }
     }
-    let mut turned = Vec::new();
+    let mut turned = BTreeMap::new();
     for id in &ids {
         // A path that keeps its direction keeps its live shape too.
         let Some(flip) = d.node(*id).and_then(Node::path_data).map(flip_of).filter(|f| f.contains(&true)) else { continue };
@@ -1458,7 +1458,7 @@ fn reverse(s: &mut Session, p: &Value) -> Result<Value> {
                 sp.reverse();
             }
         }
-        turned.push((*id, flip));
+        turned.insert(*id, flip);
     }
     if !turned.is_empty() {
         s.edit("Reverse Path Direction", |doc, sel| {
@@ -1467,9 +1467,8 @@ fn reverse(s: &mut Session, p: &Value) -> Result<Value> {
                 if let Some(path) = doc.node(*id).and_then(Node::path_data) {
                     reverse_selected_anchors(sel, *id, path, flip);
                 }
-                super::parametric::infer::reversed(doc, *id, flip)?;
             }
-            Ok(())
+            super::parametric::infer::reversed(doc, &turned)
         })?;
     }
     Ok(json!({ "changed": turned.len() }))
@@ -2102,6 +2101,7 @@ fn join_two(d: &mut Document, a: NodeId, b: NodeId, (sa, sb): (usize, usize), (r
     if x.closed || y.closed || x.anchors.is_empty() || y.anchors.is_empty() {
         return Err(EngineError::Other("join needs open paths".into()));
     }
+    let counts = [x.anchors.len(), y.anchors.len()];
     if rx {
         x.reverse();
     }
@@ -2139,7 +2139,7 @@ fn join_two(d: &mut Document, a: NodeId, b: NodeId, (sa, sb): (usize, usize), (r
             pb_mut.subpaths.remove(sb);
         }
     }
-    super::parametric::infer::joined(d, (a, sa, rx), (b, sb, ry), offset)
+    super::parametric::infer::joined(d, (a, sa, rx), (b, sb, ry), offset, counts)
 }
 
 /// Join subpath `sa` of path `a` and subpath `sb` of path `b` oriented as [`join_two`] takes them

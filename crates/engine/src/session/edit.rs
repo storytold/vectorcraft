@@ -492,7 +492,7 @@ fn refresh_after_edit(
     cmd::refresh_positional_masks(before, current);
     // Pixel-aligned objects the edit changed go back on the pixel grid.
     let mut snapped = cmd::refresh_pixel_aligned(before, current);
-    cmd::parametric::enforce(before, current)?;
+    let sketch = cmd::parametric::enforce(before, current)?;
     // Color masks of images whose own pixels the edit replaced are made for the new ones.
     cmd::refresh_color_masks(Some(before), current);
     // Objects attached to a path follow it, and dimensions follow the art they measure.
@@ -544,6 +544,9 @@ fn refresh_after_edit(
     // A connector that follows a new sample can be in a blend key.
     if !Arc::ptr_eq(&before_samples, doc) {
         snapped |= save_blend_matches(&before_samples, doc, &mut wrap)?;
+    }
+    if let Some(sketch) = sketch {
+        sketch.validate_refresh(before, doc)?;
     }
     Ok((resolved, snapped))
 }

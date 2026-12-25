@@ -14,6 +14,7 @@ pub(super) fn activate(app: &mut VectorcraftApp) -> Result<Value, String> {
             app.try_select_tool("selection")?;
         }
         app.sketch.cancel();
+        app.sketch.hint_status = app.ui.status_sets;
         app.sketch.dimension = Some(DimensionTool::default());
     }
     Ok(json!({"active":true}))

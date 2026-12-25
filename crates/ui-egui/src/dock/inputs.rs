@@ -240,7 +240,7 @@ pub(super) fn panel(app: &VectorcraftApp, ctx: &Context, id: &str) -> u64 {
                     prefs.artboard_update_while_dragging,
                     prefs.convert_to_artboards_offset,
                     (session.tool_id() == "eyedropper").then_some(prefs.eyedropper),
-                    prefs.pen_auto_relations,
+                    (prefs.pen_auto_relations, app.sketch.relation_inputs()),
                     ui.control_bar,
                 ),
                 (character(app, ctx), stroke_profiles(app, ctx), length_format(app)),

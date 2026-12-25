@@ -29,6 +29,7 @@ pub(crate) struct SketchUi {
     uid: Option<u64>,
     overlays: overlays::Visibility,
     dimension: Option<dimension_tool::DimensionTool>,
+    hint_status: u64,
     wheel: Option<Wheel>,
     awaiting: Option<Kind>,
     manual: Option<Vec<Pick>>,
@@ -90,6 +91,7 @@ struct Wheel {
     pending_click: bool,
     origin: Pos2,
     cursor: Pos2,
+    keyboard: Option<usize>,
     picks: Vec<Pick>,
     items: Vec<Kind>,
 }
@@ -104,12 +106,15 @@ impl Wheel {
             options.sort_by_key(|k| *k != Coincident)
         }
         options.truncate(8);
-        Self { pending_click: false, origin, cursor: origin, picks, items: options }
+        Self { pending_click: false, origin, cursor: origin, keyboard: None, picks, items: options }
     }
     fn sectors(&self) -> usize {
         (self.items.len() + 1).min(8)
     }
     fn selected(&self) -> Option<usize> {
+        if let Some(i) = self.keyboard {
+            return Some(i);
+        }
         let d = self.cursor - self.origin;
         if d.length() < 20. {
             return None;
@@ -117,7 +122,25 @@ impl Wheel {
         let turns = d.x.atan2(-d.y) / std::f32::consts::TAU;
         Some(((turns + 1.) * self.sectors() as f32).round() as usize % self.sectors())
     }
-    fn paint(&self, ui: &Ui, held: bool, bounds: Rect) {
+    fn navigate(&mut self, ui: &Ui) -> bool {
+        use egui::{Key, Modifiers};
+        let n = self.sectors();
+        ui.input_mut(|input| {
+            let mut take = |key| input.consume_key(Modifiers::NONE, key);
+            if take(Key::ArrowRight) || take(Key::ArrowDown) {
+                self.keyboard = Some(self.selected().map_or(0, |i| (i + 1) % n));
+            } else if take(Key::ArrowLeft) || take(Key::ArrowUp) {
+                self.keyboard = Some((self.selected().unwrap_or(0) + n - 1) % n);
+            }
+            take(Key::Enter) || take(Key::Space)
+        })
+    }
+
+    fn choose(self, app: &mut VectorcraftApp, i: usize) {
+        if let Some(&kind) = self.items.get(i) { start(app, kind, self.picks, None) } else { reveal(app) }
+    }
+
+    fn paint(&self, ui: &mut Ui, held: bool, bounds: Rect, canvas: egui::Id) -> Option<usize> {
         use craft::ui::{
             runtime::env::Env,
             style::{StyleCx, TypeRole},
@@ -125,8 +148,9 @@ impl Wheel {
         use egui::{Shape, Stroke};
         use std::f32::consts::{FRAC_PI_2, TAU};
         if self.pending_click {
-            return;
+            return None;
         }
+        let mut activated = None;
         let center = wheel_center(bounds, self.origin);
         let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("parametric marking menu")));
         let env = Env::of(ui);
@@ -173,6 +197,18 @@ impl Wheel {
             };
             let dir = egui::Vec2::angled(angle);
             let anchor = center + dir * 90.;
+            let text = tl!(text);
+            let id = canvas.with(("relation wheel", i));
+            let response = ui.interact(Rect::from_center_size(anchor, vec2(54., 42.)), id, egui::Sense::FOCUSABLE);
+            ui.ctx().register_accesskit_parent(id, canvas);
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, text.to_string()));
+            ui.ctx().accesskit_node_builder(id, |node| node.add_action(egui::accesskit::Action::Click));
+            if self.keyboard == Some(i) {
+                response.request_focus();
+            }
+            if !held && ui.input(|input| input.num_accesskit_action_requests(id, egui::accesskit::Action::Click) > 0) {
+                activated = Some(i);
+            }
             icons::symbol(&painter, anchor - vec2(0., 9.), 19., ink, kind);
             let mut label = font.clone();
             let mut galley = painter.layout_no_wrap(text.to_string(), label.clone(), ink);
@@ -187,12 +223,15 @@ impl Wheel {
         painter.circle(center, hub, color(c.surface.chrome), divider);
         let hint = if selected.is_none() {
             tl!("Cancel")
+        } else if self.keyboard.is_some() {
+            tl!("Enter")
         } else if held {
             tl!("Release")
         } else {
             tl!("Click")
         };
         painter.text(center, Align2::CENTER_CENTER, hint, font, ink);
+        activated
     }
 }
 /// A single line or point can start a two-input relation. The solver
@@ -250,7 +289,9 @@ fn open_wheel(app: &mut VectorcraftApp) -> Result<Value, String> {
     // Use the same center for drawing and hit testing, including near a canvas edge.
     let center = wheel_center(bounds, pointer.filter(|p| bounds.contains(*p)).unwrap_or_else(|| bounds.center()));
     let doc = &app.session.active().ok_or("Open a drawing first.")?.doc;
-    app.sketch.wheel = Some(Wheel::new(doc, selected(app), center));
+    let mut wheel = Wheel::new(doc, selected(app), center);
+    wheel.keyboard = Some(0);
+    app.sketch.wheel = Some(wheel);
     Ok(json!({"active":true}))
 }
 
@@ -305,6 +346,7 @@ fn command(app: &mut VectorcraftApp, args: Value) -> bool {
 }
 fn start(app: &mut VectorcraftApp, kind: Kind, mut picks: Vec<Pick>, index: Option<usize>) {
     let Some(st) = app.session.active() else { return };
+    app.sketch.hint_status = app.ui.status_sets;
     let doc = &st.doc;
     if !model::choices(doc, &picks).contains(&kind) {
         if picks.len() != 1 {
@@ -394,6 +436,14 @@ impl SketchUi {
         self.editor.is_some().hash(state);
     }
 
+    pub(crate) fn relation_inputs(&self) -> (Option<u64>, bool, Option<Vec<Pick>>) {
+        (self.uid, self.dimensioning() || self.editor.is_some(), self.manual.clone())
+    }
+
+    pub(crate) fn status_hint(&self, status_sets: u64) -> Option<String> {
+        if self.hint_status == status_sets { self.dimension_hint() } else { None }
+    }
+
     pub(crate) fn dimensioning(&self) -> bool {
         self.dimension.is_some()
     }
@@ -424,6 +474,65 @@ impl SketchUi {
 // at button down so Command, Shift and Option keep their normal gestures.
 fn wheel_modifiers(m: egui::Modifiers) -> bool {
     m.mac_cmd && m.ctrl && !m.shift && !m.alt
+}
+
+fn wheel_input(app: &mut VectorcraftApp, ui: &Ui, space: &CanvasSpace) -> bool {
+    let Some(wheel) = app.sketch.wheel.as_mut() else { return false };
+    let (pressed, down, origin, pos) =
+        ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.press_origin(), i.pointer.interact_pos()));
+    // A menu invocation starts open. A drag measures its direction
+    // from the press, even if the drawing area clips the wheel.
+    if !app.sketch.capture && !pressed {
+        if ui.input(|i| i.key_pressed(egui::Key::Tab)) {
+            app.sketch.wheel = None;
+            return false;
+        }
+        if wheel.navigate(ui) {
+            if let Some(i) = wheel.selected()
+                && let Some(w) = app.sketch.wheel.take()
+            {
+                w.choose(app, i);
+            }
+            return true;
+        }
+    }
+    if let Some(p) = pos
+        && (pressed || app.sketch.capture || ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO))
+    {
+        wheel.keyboard = None;
+        wheel.pending_click &= p.distance(wheel.origin) < 3.;
+        wheel.cursor = p;
+    }
+    if pressed {
+        let Some(at) = origin.or(pos).filter(|at| space.view.rect.contains(*at)) else {
+            app.sketch.wheel = None;
+            return false;
+        };
+        app.sketch.capture = true;
+        if at.distance(wheel.origin) > 175. {
+            app.sketch.wheel = None;
+        }
+    }
+    if app.sketch.capture && !down {
+        app.sketch.capture = false;
+        if let Some(wheel) = app.sketch.wheel.take() {
+            if wheel.pending_click {
+                use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
+                let p = space.view.to_doc(wheel.origin);
+                let view = app.view_info();
+                for kind in [PointerKind::Down, PointerKind::Up] {
+                    let event = PointerEvent::new(kind, p.x, p.y).with_mods(Mods { cmd: true, ctrl: true, ..Default::default() });
+                    if let Err(e) = app.session.pointer(&event, view) {
+                        app.status(e.to_string());
+                        break;
+                    }
+                }
+            } else if let Some(i) = wheel.selected() {
+                wheel.choose(app, i);
+            }
+        }
+    }
+    true
 }
 
 pub(super) fn intercept(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) -> bool {
@@ -472,46 +581,12 @@ pub(super) fn intercept(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpa
         wheel.pending_click = true;
         app.sketch.wheel = Some(wheel);
     }
-    if let Some(wheel) = app.sketch.wheel.as_mut() {
-        // A menu invocation starts open. A drag measures its direction
-        // from the press, even if the drawing area clips the wheel.
-        if let Some(p) = pos {
-            wheel.pending_click &= p.distance(wheel.origin) < 3.;
-            wheel.cursor = p;
-        }
-        if pressed {
-            let Some(at) = origin.or(pos).filter(|at| space.view.rect.contains(*at)) else {
-                app.sketch.wheel = None;
-                return false;
-            };
-            app.sketch.capture = true;
-            if at.distance(wheel.origin) > 175. {
-                app.sketch.wheel = None;
-            }
-        }
-        if app.sketch.capture && !down {
-            app.sketch.capture = false;
-            if let Some(wheel) = app.sketch.wheel.take() {
-                if wheel.pending_click {
-                    use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
-                    let p = space.view.to_doc(wheel.origin);
-                    let view = app.view_info();
-                    for kind in [PointerKind::Down, PointerKind::Up] {
-                        let event = PointerEvent::new(kind, p.x, p.y).with_mods(Mods { cmd: true, ctrl: true, ..Default::default() });
-                        if let Err(e) = app.session.pointer(&event, view) {
-                            app.status(e.to_string());
-                            break;
-                        }
-                    }
-                } else if let Some(i) = wheel.selected() {
-                    if let Some(&kind) = wheel.items.get(i) { start(app, kind, wheel.picks, None) } else { reveal(app) }
-                }
-            }
-        }
-        return true;
+    if app.sketch.wheel_open() {
+        return wheel_input(app, ui, space);
     }
     if !app.sketch.capture
         && pressed
+        && !ui.input(|i| i.key_down(egui::Key::Space))
         && !esc
         && let Some(at) = origin.or(pos)
         && space.view.rect.contains(at)
@@ -521,6 +596,7 @@ pub(super) fn intercept(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpa
                     && app.sketch.editor.as_ref().is_some_and(|e| matches!(e.stage, Stage::Preview | Stage::Place)))
         })
     {
+        app.sketch.hint_status = app.ui.status_sets;
         let doc = &st.doc;
         let select = matches!(app.session.tool_id(), "selection" | "directSelection");
         if let Some(mut ed) = app.sketch.editor.take_if(|e| !matches!(e.stage, Stage::Panel)) {
@@ -625,7 +701,11 @@ fn draw_labels(app: &mut VectorcraftApp, ui: &Ui, space: &CanvasSpace, doc: &Doc
         if app.sketch.editor.as_ref().is_some_and(|ed| ed.index == Some(i) && matches!(ed.stage, Stage::Inline(_))) {
             continue;
         }
-        if !r.kind.dimension() || !app.sketch.overlays.visible(overlays::Group::for_kind(r.kind)) || r.picks.iter().any(|p| !doc.is_visible(p.node)) {
+        if !r.kind.dimension()
+            || !r.matches_topology(doc)
+            || !app.sketch.overlays.visible(overlays::Group::for_kind(r.kind))
+            || r.picks.iter().any(|p| !doc.is_visible(p.node))
+        {
             continue;
         }
         let Some(p) = model::label_point(doc, &r.picks) else { continue };
@@ -658,7 +738,7 @@ fn draw_labels(app: &mut VectorcraftApp, ui: &Ui, space: &CanvasSpace, doc: &Doc
         labels.push((rect, i));
     }
 }
-pub(super) fn show(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) {
+pub(super) fn show(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace, canvas: egui::Id) {
     reset_document(app);
     let Some(st) = app.session.active() else { return };
     let doc = st.doc.clone();
@@ -713,8 +793,11 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) {
                 });
             });
     }
-    if let Some(w) = &app.sketch.wheel {
-        w.paint(ui, app.sketch.capture, bounds)
+    if let Some(w) = &app.sketch.wheel
+        && let Some(i) = w.paint(ui, app.sketch.capture, bounds, canvas)
+        && let Some(wheel) = app.sketch.wheel.take()
+    {
+        wheel.choose(app, i);
     }
 }
 
@@ -985,6 +1068,67 @@ mod tests {
             ctx,
             egui::RawInput { events, screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1360., 1000.))), ..Default::default() },
         );
+    }
+
+    #[test]
+    fn parametric_keyboard_wheel_navigates_applies_and_cancels_without_a_pointer() {
+        let mut app = app();
+        let ctx = crate::testing::ui_context();
+        app.select_tool("selection");
+        let a = app.run("path.create", json!({"d":"M60 150L340 150"})).unwrap()["id"].clone();
+        let b = app.run("path.create", json!({"d":"M80 210L320 280"})).unwrap()["id"].clone();
+        app.run("select.set", json!({"ids":[a,b]})).unwrap();
+        for _ in 0..3 {
+            entry_frame(&mut app, &ctx, vec![]);
+        }
+        let before = app.session.active().unwrap().doc.clone();
+        app.run("sketch.wheel", json!({})).unwrap();
+        entry_frame(&mut app, &ctx, vec![]);
+        entry_frame(&mut app, &ctx, vec![key(egui::Key::ArrowRight)]);
+        assert_eq!(app.sketch.wheel.as_ref().unwrap().selected(), Some(1));
+        entry_frame(&mut app, &ctx, vec![key(egui::Key::Escape)]);
+        assert!(!app.sketch.wheel_open());
+        assert_eq!(before, app.session.active().unwrap().doc);
+        app.run("sketch.wheel", json!({})).unwrap();
+        entry_frame(&mut app, &ctx, vec![]);
+        entry_frame(&mut app, &ctx, vec![key(egui::Key::Enter)]);
+        assert!(!app.sketch.wheel_open());
+        assert_eq!(Sketch::load(&app.session.active().unwrap().doc).unwrap().rules[0].kind, Parallel);
+    }
+
+    #[test]
+    fn parametric_tool_switch_abandons_drafts_and_pending_picks() {
+        for kind in ["distance", "parallel"] {
+            let mut app = app();
+            app.select_tool("selection");
+            app.run("path.create", json!({"d":"M60 150L340 150"})).unwrap();
+            app.run("sketch.choose", json!({"kind":kind})).unwrap();
+            assert!(app.sketch.editor.is_some() || app.sketch.awaiting.is_some());
+            app.try_select_tool("pen").unwrap();
+            assert!(app.sketch.editor.is_none() && app.sketch.awaiting.is_none() && app.sketch.manual.is_none());
+        }
+    }
+
+    #[test]
+    fn parametric_dimension_leaves_space_drag_and_new_status_messages_to_the_host() {
+        let mut app = app();
+        let ctx = crate::testing::ui_context();
+        app.run("path.create", json!({"d":"M60 150L340 150"})).unwrap();
+        app.select_tool("selection");
+        for _ in 0..3 {
+            entry_frame(&mut app, &ctx, vec![]);
+        }
+        app.run("sketch.dimension", json!({})).unwrap();
+        assert!(relation_tiles(&app).is_empty());
+        let at = app.canvas_view().unwrap().to_screen(craft_geom::Point::new(200., 150.));
+        entry_frame(&mut app, &ctx, vec![key(egui::Key::Space), Event::PointerMoved(at), press(at, true, false)]);
+        assert!(!app.sketch.capture && app.sketch.editor.is_none());
+        entry_frame(&mut app, &ctx, vec![Event::PointerMoved(at + vec2(25., 45.))]);
+        entry_frame(&mut app, &ctx, vec![press(at + vec2(25., 45.), false, false)]);
+        assert_ne!(at, app.canvas_view().unwrap().to_screen(craft_geom::Point::new(200., 150.)));
+        assert!(app.sketch.dimensioning());
+        app.status("Zoom out of range");
+        assert_eq!(crate::chrome::status_message(&app), "Zoom out of range");
     }
 
     fn click_canvas(app: &mut VectorcraftApp, ctx: &Context, at: Pos2) {

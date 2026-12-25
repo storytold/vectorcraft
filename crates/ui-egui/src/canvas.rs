@@ -688,7 +688,7 @@ fn show_body(
     });
     paint_into(ui, shown_widgets, |ui| widgets::show(app, ui, space, win, kind));
     if live && !presenting {
-        parametric::show(app, ui, space);
+        parametric::show(app, ui, space, canvas_id(win));
     }
     drops::show(app, ui, win, kind);
     raster::picture(app, ui, space, win, kind);

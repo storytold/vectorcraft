@@ -311,7 +311,9 @@ fn rules(app: &mut VectorcraftApp, ui: &mut Ui, doc: &Document, sketch: &Sketch)
     });
     for (i, r) in sketch.rules.iter().enumerate() {
         Row::new().id_salt(("rule", i)).fill_width().align(RowAlign::SpaceBetween).wrap(true).show(ui, |ui, _| {
-            if r.kind.dimension() {
+            if !r.matches_topology(doc) {
+                Text::new(format!("{} · {}", tl!(r.kind.label()), tl!("Path changed. Remove and reapply this rule."))).show(ui);
+            } else if r.kind.dimension() {
                 if Button::new(formatted(doc, sketch, r)).tooltip(tl!("Edit dimension")).show(ui).clicked() {
                     app.sketch.cancel();
                     start(app, r.kind, r.picks.clone(), Some(i));
