@@ -216,9 +216,16 @@
 //! gradient paint, pattern paint in a symbol's definition or an envelope's contents or of a pattern that
 //! can't be written as a pattern, an appearance of its own that no art style holds or
 //! that is on type in perspective, a thread, a graph, an envelope or a symbol or on a large canvas) as its outlines and its inline graphics'
-//! art, the character and paragraph attributes the text document doesn't hold, freeform gradients, gradients
-//! along or across a stroke and gradients without stops, with more than 256 stops or without extent
-//! as their average color
+//! art, the character and paragraph attributes the text document doesn't hold, freeform gradients as
+//! gradient meshes clipped to the shape, gradients along or across a stroke as pieces of the stroke
+//! filled with linear gradients and clipped to its outline, freeform gradients on a large canvas, in
+//! art cut to a clipping object and on brushed strokes, those that overprint, those with see-through
+//! points in version 14 data and those past 262,144 mesh patches in all, gradients along or across
+//! brushed strokes, strokes of more than 4,096 pieces (256 in art cut to a clipping object) or
+//! strokes whose pieces show more than 65,536 stops (1,048,576 in all) or, beside a bend, more than
+//! 256 in one piece, both kinds on clipping paths
+//! with an opacity mask, in pattern tiles, live envelopes and blends and where the object limit has no
+//! room for the whole mesh or all the pieces, and gradients without stops, with more than 256 stops or without extent as their average color
 //! (gradients that dither are written without dither's noise, Perceptual gradients and gradients
 //! mixed around the hue wheel as the stops on their curve in process colors, at most 256, and
 //! gradient stops linked to global process colors as their colors), patterns whose tiles aren't a grid or
@@ -235,7 +242,8 @@
 //! clipping object, instances scaled almost flat, instances that turn, mirror or scale symbols holding
 //! type, live objects, instances written as their art, shapes with rounded live corners or strokes
 //! written as outlines or brush art,
-//! instances that scale their symbol more than 100 times, instances on the layers of a large canvas
+//! instances that scale their symbol more than 100 times, instances that stretch symbols painted with
+//! freeform gradients or turn them by other than quarter turns, instances on the layers of a large canvas
 //! and instances of
 //! symbols past 4,096 as their art (symbol art past [`vectorcraft_doc::MAX_SYMBOL_NODES`] objects
 //! in all left out), instances of symbols the document doesn't have as empty groups, symbols' 9-slice

@@ -9,7 +9,7 @@ use craft_geom::{Affine, FillRule, PathData, Shape, SubPath, shapes};
 use craft_pathops::BoolOp;
 use vectorcraft_color::cms::Cms;
 use vectorcraft_color::swatch::{REGISTRATION, Swatch};
-use vectorcraft_color::{BlendMode, Color, Paint};
+use vectorcraft_color::{BlendMode, Color, GradientKind, Paint};
 use vectorcraft_doc::{AppearanceItem, Document, FillLayer, Knockout, LayerColor, Node, NodeId, NodeKind, OpacityMask, StrokeLayer, TextWrap};
 use vectorcraft_effects::stroke;
 
@@ -21,6 +21,7 @@ mod blends;
 mod brushes;
 mod envelopes;
 mod folds;
+mod gradient_art;
 mod images;
 mod meshes;
 mod paints;
@@ -38,6 +39,8 @@ pub(super) use brushes::BRUSHES;
 pub(super) use envelopes::ENVELOPES;
 #[cfg(test)]
 pub(super) use folds::FOLD_LIMIT;
+#[cfg(test)]
+pub(super) use gradient_art::GRADIENT_ART;
 #[cfg(test)]
 pub(super) use meshes::MESHES;
 pub(super) use styles::{LARGE_CANVAS_STYLES, StyledMap, applied_groups, style_links, styled_definitions, styled_objects};
@@ -189,6 +192,12 @@ struct Charges {
     painted: usize,
     undistorted: usize,
     kept_undistorted: usize,
+    /// [`Writer::freeform_patches`] and [`Writer::piece_stops`], and those the definitions written
+    /// used.
+    freeform_patches: usize,
+    kept_freeform_patches: usize,
+    piece_stops: usize,
+    kept_piece_stops: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -259,6 +268,10 @@ pub(super) struct Writer<'a> {
     definition_links: usize,
     /// The Repeaters in those definitions written without their distortion ([`Self::undistorted`]).
     definition_undistorted: usize,
+    /// The mesh patches and piece stops of the gradients in those definitions
+    /// ([`Self::freeform_patches`], [`Self::piece_stops`]).
+    definition_freeform_patches: usize,
+    definition_piece_stops: usize,
     /// The most objects written ([`Self::take_objects`]): the most the reader reads,
     /// [`crate::import::MAX_EDITING_OBJECTS`].
     pub(super) max_objects: usize,
@@ -422,6 +435,24 @@ pub(super) struct Writer<'a> {
     /// Gradient meshes may be written as meshes; false on a large canvas, where they are written as
     /// their drawn look.
     pub(super) meshes_live: bool,
+    /// The art of a live envelope or blend or a pattern's tile is being written, or the paint of a
+    /// clipping path with an opacity mask (which only the path itself keeps), where freeform
+    /// gradients and gradients along or across strokes are their average color: the reader compares
+    /// what an envelope's contents draw, their patterns included, with its drawn art, and reads a
+    /// blend's keys as the objects it blends.
+    flat_gradients: bool,
+    /// A freeform gradient, or one along or across a stroke, was written in the art being written
+    /// ([`Self::define_symbol`] starts it over for each symbol's art).
+    wrote_gradient_art: bool,
+    /// The symbols whose definitions hold such gradients, nested symbols' included.
+    gradient_symbols: HashSet<String>,
+    /// [`Self::wrote_gradient_art`] and [`Self::gradient_symbols`] for freeform gradients alone.
+    wrote_freeform: bool,
+    freeform_symbols: HashSet<String>,
+    /// How many more patches the meshes of freeform gradients may have, and how many more gradient
+    /// stops the pieces of strokes may show between them.
+    freeform_patches: usize,
+    piece_stops: usize,
     /// The object just written is an envelope's distorted art, which the plugin's `XP` follows
     /// ([`Self::envelope`]).
     deform: bool,
@@ -562,6 +593,13 @@ impl<'a> Writer<'a> {
             brush_set: brushes::Brushes::default(),
             brushes_live: true,
             meshes_live: true,
+            flat_gradients: false,
+            wrote_gradient_art: false,
+            gradient_symbols: HashSet::new(),
+            wrote_freeform: false,
+            freeform_symbols: HashSet::new(),
+            freeform_patches: gradient_art::MAX_FREEFORM_PATCHES,
+            piece_stops: gradient_art::MAX_FILE_STOPS,
             deform: false,
             checks_left: crate::import::ENVELOPE_CHECKS,
             objects: 0,
@@ -573,6 +611,8 @@ impl<'a> Writer<'a> {
             definition_links: 0,
             definition_undistorted: 0,
             definition_symbol_nodes: 0,
+            definition_freeform_patches: 0,
+            definition_piece_stops: 0,
             max_objects: crate::import::MAX_EDITING_OBJECTS,
             read_samples: images::SampleCache::default(),
             last_colorized: None,
@@ -651,6 +691,10 @@ impl<'a> Writer<'a> {
             painted: self.painted,
             undistorted: self.undistorted,
             kept_undistorted: self.definition_undistorted,
+            freeform_patches: self.freeform_patches,
+            kept_freeform_patches: self.definition_freeform_patches,
+            piece_stops: self.piece_stops,
+            kept_piece_stops: self.definition_piece_stops,
         }
     }
 
@@ -666,10 +710,13 @@ impl<'a> Writer<'a> {
         self.definition_symbol_nodes = c.kept_symbol_nodes + (self.symbol_nodes - c.symbol_nodes);
         self.definition_links = c.kept_links + (self.styles.links_written - c.links);
         self.definition_undistorted = c.kept_undistorted + (self.undistorted - c.undistorted);
+        self.definition_freeform_patches = c.kept_freeform_patches + (c.freeform_patches - self.freeform_patches);
+        self.definition_piece_stops = c.kept_piece_stops + (c.piece_stops - self.piece_stops);
         self.painted = c.painted;
     }
 
-    /// Art written since `c` as `lines` is not used: the objects and symbol art charged since, and
+    /// Art written since `c` as `lines` is not used: the objects and symbol art charged since, the
+    /// mesh patches and piece stops its gradients used, and
     /// the objects counted as written with their graphic style, are given back, except those of the
     /// definitions written since, and the images `lines` marks
     /// are emptied (the others keep their indices) and no longer count in [`Self::payload_bytes`].
@@ -682,6 +729,8 @@ impl<'a> Writer<'a> {
         self.symbol_nodes = c.symbol_nodes + (self.definition_symbol_nodes - c.kept_symbol_nodes);
         self.styles.links_written = c.links + (self.definition_links - c.kept_links);
         self.undistorted = c.undistorted + (self.definition_undistorted - c.kept_undistorted);
+        self.freeform_patches = c.freeform_patches - (self.definition_freeform_patches - c.kept_freeform_patches);
+        self.piece_stops = c.piece_stops - (self.definition_piece_stops - c.kept_piece_stops);
         self.painted = c.painted;
         if self.undistorted == 0 {
             self.warnings.retain(|w| w != vectorcraft_effects::REPEATER_UNDISTORTED);
@@ -1528,7 +1577,11 @@ impl<'a> Writer<'a> {
             self.warn_cut(Some(first));
             return self.clip_contents(children);
         };
+        // Only the clipping path itself holds its opacity mask.
+        let masked = self.flat_gradients || first.extras().mask.is_some();
+        let flat = std::mem::replace(&mut self.flat_gradients, masked);
         let items = self.items(first, &path.to_bezpath());
+        self.flat_gradients = flat;
         let painted = self.plain_paint(&items, Xy::of(first));
         // The clipping path goes after the others, so its objects are counted first.
         let subpaths: Vec<&SubPath> = path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).collect();
@@ -1788,7 +1841,17 @@ impl<'a> Writer<'a> {
                     return;
                 }
                 let outline = stroke::outline_region(path, rule, s);
-                let fill = FillLayer { overprint: s.overprint, ..FillLayer::new(s.paint.clone()) };
+                if self.stroke_gradient_art(path, rule, s, &outline, xy) {
+                    return;
+                }
+                let paint = match s.path_gradient() {
+                    Some(g) => {
+                        self.warn(paints::GRADIENTS);
+                        Paint::solid(ai_ops::average(&g.gradient))
+                    }
+                    None => s.paint.clone(),
+                };
+                let fill = FillLayer { overprint: s.overprint, ..FillLayer::new(paint) };
                 self.fill_object(&outline, FillRule::NonZero, &fill, xy);
             }
         }
@@ -1824,12 +1887,14 @@ impl<'a> Writer<'a> {
     }
 
     /// A fill as an object of its own, of transparency `xy`: a color, a placed gradient or a
-    /// pattern the data can define as the path's fill, another pattern as its tiles cut to the path.
+    /// pattern the data can define as the path's fill, another pattern as its tiles cut to the path,
+    /// a freeform gradient as a gradient mesh clipped to it ([`Self::freeform_art`]).
     fn fill_object(&mut self, path: &PathData, rule: FillRule, f: &FillLayer, xy: Xy) {
         if !matches!(f.paint, Paint::None) && self.direct(&f.paint) {
             return self.path_object(path, rule, Some(f), None, xy);
         }
         match &f.paint {
+            Paint::Gradient(g) if g.gradient.kind == GradientKind::Freeform && self.freeform_art(path, rule, g, xy) => {}
             // A gradient not placed yet: placed on the path, or its average color.
             Paint::Solid { .. } | Paint::Gradient(_) => {
                 let flat = self.placed(&f.paint, path.to_bezpath().bounding_box());
@@ -1880,9 +1945,11 @@ impl<'a> Writer<'a> {
                 self.nest += 1;
                 self.drawn += 1;
                 let pattern_mask_art = std::mem::replace(&mut self.pattern_mask_art, true);
+                let flat = std::mem::replace(&mut self.flat_gradients, true);
                 for t in &tiles {
                     self.node(t);
                 }
+                self.flat_gradients = flat;
                 self.pattern_mask_art = pattern_mask_art;
                 self.drawn -= 1;
                 if let Some((locked, hidden)) = state {

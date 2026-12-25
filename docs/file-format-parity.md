@@ -194,7 +194,8 @@ private editing data. VectorCraft:
   shape of their own, instances of symbols with 9-slice guides or pattern paint, instances in pattern tiles or in art cut to a clipping object,
   instances scaled almost flat, instances that turn, mirror or scale symbols holding type, live objects,
   instances written as their art, shapes with rounded live corners or strokes written as outlines or brush art,
-  instances that scale their symbol more than 100 times and instances on the layers of a large canvas are written as their art. Pattern fills in
+  instances that scale their symbol more than 100 times, instances that stretch symbols painted with freeform gradients
+  or turn them by other than quarter turns, and instances on the layers of a large canvas are written as their art. Pattern fills in
   large-canvas symbol art are written as their tiles cut to the shape. On normal canvases, supported pattern
   fills in symbol definitions retain the shared pattern resource and their affine; VectorCraft declares that
   coordinate convention in its own dictionary entry, while unmarked foreign symbol patterns keep the reader's
@@ -320,9 +321,18 @@ private editing data. VectorCraft:
   is in perspective, a thread, a graph, an envelope, a symbol or on a large canvas or whose fills, strokes or effects an art style doesn't hold (gradients, patterns,
   brushes, dashes aligned to corners and Warps among them) or that has attributes the text document leaves out (underlines and a painted
   type path among them), other patterns, other clipping objects and other live
-  objects (placed documents included) are written as plain filled and stroked paths, and freeform gradients, gradients along
-  or across a stroke and gradients without stops, with more than 256 stops or without extent as their average
-  color, each with a warning. Gradients that dither are written without dither's noise, Perceptual gradients and
+  objects (placed documents included) are written as plain filled and stroked paths, and gradients without stops, with more
+  than 256 stops or without extent as their average color, each with a warning. A freeform gradient is written as a
+  gradient mesh clipped to the shape or stroke outline it paints, at most 16 patches along each side, and a gradient
+  along or across a stroke as pieces of the stroke filled with linear gradients and clipped to the stroke's outline,
+  each with a warning. They are written as their average color on brushed strokes, on clipping paths with an opacity
+  mask, in pattern tiles, live envelopes and blends, and where the file's 4,000,000 objects leave no room for the whole mesh
+  or all the pieces; a freeform gradient also on a large canvas, in art cut to a clipping object, where it overprints, with a
+  see-through point in version 14 files, and past 262,144 mesh patches in the file; and a gradient along or across a
+  stroke of more than 4,096 pieces (256 in art cut to a clipping object) or whose pieces show more than 65,536 stops in all or, beside
+  a bend, more than 256 in one piece, and past 1,048,576 such stops in the file. Where a
+  stroke with a see-through gradient crosses itself, its pieces are drawn over each other, so the crossing is more opaque
+  than on the canvas. Gradients that dither are written without dither's noise, Perceptual gradients and
   gradients mixed around the hue wheel as classic gradients of the stops on their curve in process colors (at most
   256), and gradient stops linked to global process colors as their colors, each with a warning. Opacity masks on
   layers, the placement of pattern swatches that
@@ -339,8 +349,8 @@ private editing data. VectorCraft:
   several solid fills and strokes, or whose fill and stroke with an opacity or a blending mode of their own, are kept in
   an art style is written as type; around one written with a path for each fill and stroke, one with a gradient fill,
   one with a brush on a stroke or one with dashes fitted to corners, it is written as outlines. A dynamic symbol's
-  instance is written as its art when it changes the fill or stroke of a part written as several paths or of a part with a
-  stroke written as its outline, anything of a part whose one shown fill or stroke has an opacity or a blending mode of
+  instance is written as its art when it changes the fill or stroke of a part written as several paths, of a part with a
+  stroke written as its outline or of a part with a gradient written as a gradient mesh or as pieces of its stroke, anything of a part whose one shown fill or stroke has an opacity or a blending mode of
   its own, anything in a clipping group whose clipping path's fills are paths of their own, or a clipping path whose
   strokes are paths of their own. A group with a Pathfinder effect is
   written as its drawn look when a path whose paint the effect uses is written as several paths, or has an opacity or a

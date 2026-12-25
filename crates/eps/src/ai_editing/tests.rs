@@ -575,9 +575,9 @@ fn type_rgb_paints_read_back_unchanged_in_a_wide_gamut_working_space() {
 }
 
 /// With a working RGB space other than sRGB, a Lab fill, a Lab gradient stop, type filled with a
-/// Lab color, a gradient mesh's Lab points and a freeform gradient's average color are written as RGB
-/// values in the working RGB space, so they read back as RGB colors that show as the colors they were
-/// written for.
+/// Lab color, a gradient mesh's Lab points and the points of a freeform gradient's mesh are written as
+/// RGB values in the working RGB space, so they read back as RGB colors that show as the colors they
+/// were written for.
 #[test]
 fn lab_paints_read_back_as_the_same_color_in_a_wide_gamut_working_space() {
     const CHILD: &str = "VECTORCRAFT_TEST_AI_EDITING_WIDE_GAMUT_LAB";
@@ -611,28 +611,27 @@ fn lab_paints_read_back_as_the_same_color_in_a_wide_gamut_working_space() {
     doc.insert(Some(layer), usize::MAX, n).unwrap();
     let n = text_node(&mut doc, TextObject::point(craft_geom::Point::new(20.0, 80.0), "Lab", style(14.0, ink)));
     doc.insert(Some(layer), usize::MAX, n).unwrap();
-    // A freeform gradient is written as the average of its stops' display colors.
-    let (a, b) = (Color::rgb(0.9, 0.2, 0.1), Color::lab(50.0, -40.0, -20.0));
-    let free = ramp(GradientKind::Freeform, &[(0.0, a, 1.0, 0.5), (1.0, b, 1.0, 0.5)]);
-    let n = painted(
-        &mut doc,
-        shapes::rectangle(Rect::new(70.0, 10.0, 90.0, 30.0)),
-        vec![AppearanceItem::Fill(FillLayer::new(gradient_paint(free, None, None)))],
-    );
+    let n = mesh_node(&mut doc, grid_mesh(Rect::new(130.0, 10.0, 150.0, 30.0), 1, 1, |_, _| fill));
     doc.insert(Some(layer), usize::MAX, n).unwrap();
-    let n = mesh_node(&mut doc, grid_mesh(Rect::new(100.0, 10.0, 120.0, 30.0), 1, 1, |_, _| fill));
-    doc.insert(Some(layer), usize::MAX, n).unwrap();
-    let average = {
-        let (a, b) = (a.to_rgb(), b.to_rgb());
-        [0, 1, 2].map(|i| (a[i] + b[i]) / 2.0)
+    // Freeform gradients are written as meshes of the colors they show: one whose points differ in
+    // model, and one whose points are all Lab colors.
+    let lab = Color::lab(50.0, -40.0, -20.0);
+    let free = |a: Color, x: f64| {
+        let g = ramp(GradientKind::Freeform, &[(0.0, a, 1.0, 0.5), (1.0, lab, 1.0, 0.5)]);
+        (GradientPaint::new(g), Rect::new(x, 10.0, x + 20.0, 30.0))
     };
+    let mut freeform = vec![free(Color::rgb(0.9, 0.2, 0.1), 70.0), free(Color::lab(60.0, 30.0, 10.0), 100.0)];
+    for (g, at) in &freeform {
+        let n = painted(&mut doc, shapes::rectangle(*at), vec![AppearanceItem::Fill(FillLayer::new(Paint::Gradient(Box::new(g.clone()))))]);
+        doc.insert(Some(layer), usize::MAX, n).unwrap();
+    }
     let back = read_back(&doc);
     let shows_as = |got: Color, want: [f32; 3], what: &str| {
         assert!(matches!(got, Color::Rgb { .. }), "{what} reads back as RGB: {got:?}");
         let g = got.to_rgb();
         assert!(g.iter().zip(want).all(|(a, b)| (a - b).abs() < 2e-3), "{what} {got:?} shows as {g:?}, not {want:?}");
     };
-    let mut solids = vec![(fill.to_rgb(), "fill"), (average, "freeform gradient's average")].into_iter();
+    let mut solids = vec![(fill.to_rgb(), "fill")].into_iter();
     let (mut stops, mut runs, mut points) = (0, 0, 0);
     for n in back.layers[0].children().unwrap() {
         match (&n.kind, n.appearance.fill_paint()) {
@@ -640,6 +639,12 @@ fn lab_paints_read_back_as_the_same_color_in_a_wide_gamut_working_space() {
                 for p in &m.points {
                     shows_as(p.color, fill.to_rgb(), "mesh point");
                     points += 1;
+                }
+            }
+            (NodeKind::Group { children, clip: true }, _) => {
+                let (g, at) = freeform.remove(0);
+                for p in &mesh_of(&children[1]).points {
+                    shows_as(p.color, freeform_shows(&g, at, p.p).0.to_rgb(), "a freeform gradient's mesh point");
                 }
             }
             (NodeKind::Text(t), _) => {
@@ -661,12 +666,17 @@ fn lab_paints_read_back_as_the_same_color_in_a_wide_gamut_working_space() {
             (_, p) => panic!("unexpected paint {p:?}"),
         }
     }
-    assert_eq!((solids.len(), stops, points), (0, 1, 4));
+    assert_eq!((solids.len(), stops, points, freeform.len()), (0, 1, 4, 0));
     assert!(runs > 0, "the type is read back as type");
 }
 
+/// The color and opacity freeform gradient `g`, painted over box `at`, has at `p`.
+fn freeform_shows(g: &GradientPaint, at: Rect, p: craft_geom::Point) -> (Color, f32) {
+    g.freeform_on(at).model_field(vectorcraft_color::freeform::spread_scale(at)).sample(p)
+}
+
 /// With a working RGB space other than sRGB, the average color written for a gradient along a
-/// stroke and for a gradient that can't be placed, a stop of a spot color defined in Lab and type
+/// brushed stroke and for a gradient that can't be placed, a stop of a spot color defined in Lab and type
 /// stroked with a Lab color are written as RGB values in the working RGB space, so each reads back
 /// as an RGB color that shows as the color it was written for.
 #[test]
@@ -721,11 +731,13 @@ fn averages_lab_spot_stops_and_lab_type_strokes_read_back_as_the_same_color_in_a
         });
         out
     };
-    // A gradient along a stroke: the stroke's outline in its average color.
+    // A gradient along a stroke whose brush the document doesn't have: the stroke's outline in its
+    // average color.
     let mut doc = Document::new(200.0, 100.0);
     let layer = doc.layers[0].id;
     let mut st = StrokeLayer::new(gradient_paint(ramp(GradientKind::Linear, &[(0.0, a, 1.0, 0.5), (1.0, b, 1.0, 0.5)]), None, None), 4.0);
     st.gradient_mode = vectorcraft_doc::StrokeGradientMode::Along;
+    st.brush = Some("Missing".into());
     let n = painted(&mut doc, shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)), vec![AppearanceItem::Stroke(st)]);
     doc.insert(Some(layer), usize::MAX, n).unwrap();
     let [got] = solids(&doc)[..] else { panic!("one solid paint: {:?}", solids(&doc)) };
@@ -4484,10 +4496,62 @@ fn a_clipping_path_keeps_its_gradient() {
     assert_eq!(drawn(&back, fill.appearance.items[0].paint(), bounds), want);
 }
 
+/// A freeform gradient reads back as a gradient mesh clipped to the shape it fills (a compound path
+/// by the even-odd rule here) or to the outline of the stroke it paints, each point with the color
+/// and opacity the gradient has there, and with the object's own opacity.
 #[test]
-fn freeform_gradients_are_written_as_their_average_color() {
+fn freeform_gradients_are_written_as_gradient_meshes() {
+    use vectorcraft_color::freeform::{Freeform, FreeformPoint};
+    let at = Rect::new(20.0, 20.0, 80.0, 60.0);
+    let mut g = GradientPaint::new(ramp(GradientKind::Freeform, &[]));
+    let point = |x: f64, y: f64, color: Color, opacity: f32| FreeformPoint { opacity, ..FreeformPoint::new((x, y).into(), color) };
+    g.set_freeform(Freeform {
+        points: vec![point(30.0, 30.0, Color::rgb(1.0, 0.0, 0.0), 1.0), point(70.0, 50.0, Color::rgb(0.0, 0.0, 1.0), 0.4)],
+        ..Default::default()
+    });
+    let mut ring = shapes::rectangle(at);
+    ring.subpaths.extend(shapes::rectangle(Rect::new(40.0, 30.0, 60.0, 50.0)).subpaths);
+    let paint = || Paint::Gradient(Box::new(g.clone()));
+    let stroke = StrokeLayer::new(paint(), 6.0);
+    let stroked = stroke.paint_bounds(at);
+    let cases = [
+        (one_object(ring, vec![AppearanceItem::Fill(FillLayer::new(paint()))]), vec![writer::GRADIENT_ART], at, at),
+        (
+            one_object(shapes::rectangle(at), vec![AppearanceItem::Stroke(stroke)]),
+            vec![writer::STROKES, writer::GRADIENT_ART],
+            stroked,
+            at.inflate(3.0, 3.0),
+        ),
+    ];
+    for (mut doc, warnings, on, shape) in cases {
+        let layer = Arc::make_mut(&mut doc.layers[0]);
+        let n = Arc::make_mut(&mut layer.children_mut().unwrap()[0]);
+        n.opacity = 0.5;
+        if let NodeKind::Path { rule, .. } = &mut n.kind {
+            *rule = FillRule::EvenOdd;
+        }
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert_eq!(out.warnings, warnings);
+        assert!((read_back(&doc).layers[0].children().unwrap()[0].opacity - 0.5).abs() < 1e-3);
+        let (clip, art) = clipped_pieces(&doc);
+        let b = clip.geometric_bounds().unwrap();
+        assert!([b.x0 - shape.x0, b.y0 - shape.y0, b.x1 - shape.x1, b.y1 - shape.y1].iter().all(|d| d.abs() < 1e-2), "{b:?}");
+        let [mesh] = art.as_slice() else { panic!("a mesh alone: {art:?}") };
+        let mesh = mesh_of(mesh);
+        assert_eq!((mesh.cols, mesh.points.len()), (16, 17 * (mesh.rows as usize + 1)));
+        for p in &mesh.points {
+            let (want, opacity) = freeform_shows(&g, on, p.p);
+            let close = p.color.to_rgb().iter().zip(want.to_rgb()).all(|(a, b)| (a - b).abs() < 5e-3);
+            assert!(close && (p.opacity - opacity).abs() < 5e-3, "{p:?}, not {want:?} at {opacity}");
+        }
+    }
+}
+
+/// Where a gradient mesh can't be written (here on a large canvas), a freeform gradient is the
+/// average of its points' colors, whatever its method, with the warning.
+#[test]
+fn freeform_gradients_that_cant_be_meshes_are_written_as_their_average_color() {
     use vectorcraft_color::gradient::GradientMethod;
-    // The average of its points' colors, whatever its method.
     for method in [GradientMethod::Classic, GradientMethod::Perceptual, GradientMethod::HueClockwise] {
         let mut doc = Document::new(200.0, 100.0);
         let layer = doc.layers[0].id;
@@ -4499,8 +4563,10 @@ fn freeform_gradients_are_written_as_their_average_color() {
             vec![AppearanceItem::Fill(FillLayer::new(gradient_paint(g, None, None)))],
         );
         doc.insert(Some(layer), usize::MAX, n).unwrap();
+        let doc = on_large_canvas(doc);
         let out = export_ai_editing(&doc, &opts()).unwrap();
-        assert_eq!(out.warnings, [writer::GRADIENTS], "{method:?}");
+        assert!(out.warnings.iter().any(|w| w == writer::GRADIENTS), "{method:?}: {:?}", out.warnings);
+        assert!(!out.warnings.iter().any(|w| w == writer::GRADIENT_ART), "{method:?}: {:?}", out.warnings);
         let back = read_back(&doc);
         assert_eq!(paint(back.layers[0].children().unwrap()[0].appearance.items[0].paint()), paint(&solid(Color::rgb(0.5, 0.5, 0.5))), "{method:?}");
     }
@@ -4532,15 +4598,15 @@ fn gradient_options_and_links_the_data_cant_hold_are_reported() {
     swatch_only.swatches = swatches.into();
     let out = export_ai_editing(&swatch_only, &opts()).unwrap();
     assert!(out.warnings.iter().any(|w| w == writer::GRADIENT_DITHER), "{:?}", out.warnings);
-    // A gradient along a stroke: the stroke's outline in its average color.
-    let mut along = Document::new(200.0, 100.0);
-    let layer = along.layers[0].id;
+    // A gradient along a stroke, written as pieces of the stroke, mixed by the Perceptual method.
     let mut st = StrokeLayer::new(gradient_paint(sunset(), None, None), 4.0);
     st.gradient_mode = vectorcraft_doc::StrokeGradientMode::Along;
-    let n = painted(&mut along, shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)), vec![AppearanceItem::Stroke(st)]);
-    along.insert(Some(layer), usize::MAX, n).unwrap();
+    if let Paint::Gradient(g) = &mut st.paint {
+        g.gradient.method = vectorcraft_color::gradient::GradientMethod::Perceptual;
+    }
+    let along = one_object(shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)), vec![AppearanceItem::Stroke(st)]);
     let out = export_ai_editing(&along, &opts()).unwrap();
-    assert!(out.warnings.iter().any(|w| w == writer::GRADIENTS), "{:?}", out.warnings);
+    assert_eq!(out.warnings, [writer::STROKES, writer::GRADIENT_PERCEPTUAL, writer::GRADIENT_ART]);
     let mut doc = Document::new(200.0, 100.0);
     let layer = doc.layers[0].id;
     let mut swatches: Vec<Swatch> = doc.swatches.iter().cloned().collect();
@@ -5643,16 +5709,422 @@ fn gradients_that_cant_be_placed_are_reported_as_such() {
     }
 }
 
-/// A gradient across a stroke is written as the stroke's outline in its average color, with the
-/// warning.
+/// The clipping group `doc`'s only object is written as: its clipping path and what it clips.
+fn clipped_pieces(doc: &Document) -> (Node, Vec<Arc<Node>>) {
+    let back = read_back(doc);
+    let [n] = back.layers[0].children().unwrap().as_slice() else { panic!("one object: {:?}", back.layers[0]) };
+    let NodeKind::Group { children, clip: true } = &n.kind else { panic!("a clipping group: {n:?}") };
+    ((*children[0]).clone(), children[1..].to_vec())
+}
+
+/// A gradient along a stroke is written as pieces of the stroke clipped to its outline: a side of
+/// the path is filled with the whole gradient, laid so that the side shows its own part of it, and
+/// a corner with the color there. All of them use one gradient definition.
 #[test]
-fn a_gradient_across_a_stroke_is_its_average_color() {
+fn a_gradient_along_a_stroke_is_written_as_pieces_of_the_stroke() {
     let mut st = StrokeLayer::new(gradient_paint(sunset(), None, None), 4.0);
+    st.gradient_mode = vectorcraft_doc::StrokeGradientMode::Along;
+    let doc = one_object(shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)), vec![AppearanceItem::Stroke(st)]);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert_eq!(out.warnings, [writer::STROKES, writer::GRADIENT_ART]);
+    assert_eq!(program(&doc).matches("%AI5_BeginGradient: ").count(), 1);
+    let (clip, pieces) = clipped_pieces(&doc);
+    let b = clip.geometric_bounds().unwrap();
+    assert!([b.x0 - 8.0, b.y0 - 8.0, b.x1 - 32.0, b.y1 - 32.0].iter().all(|d| d.abs() < 1e-2), "{b:?}");
+    let mut sides = 0_u32;
+    for piece in &pieces {
+        match piece.appearance.fill_paint() {
+            Paint::Gradient(g) => {
+                // The path is 80 long, so the whole gradient is too.
+                let geom = g.geom.unwrap();
+                assert!((geom.length() - 80.0).abs() < 1e-2, "{geom:?}");
+                assert_eq!(g.gradient.stops.iter().map(|s| r3(f64::from(s.opacity))).collect::<Vec<_>>(), [1.0, 0.5, 1.0].map(r3));
+                // Each side shows the quarter of the gradient that runs along it.
+                let side = piece.geometric_bounds().unwrap();
+                let ends = [sides, sides + 1].map(|k| geom.start + (geom.end - geom.start) * 0.25 * f64::from(k));
+                assert!(ends.iter().all(|p| side.inflate(0.1, 0.1).contains(*p)), "side {sides}: {ends:?} on {side:?}");
+                sides += 1;
+            }
+            Paint::Solid { color, .. } => {
+                let near = |t: f32| {
+                    let (want, opacity) = sunset().sample_keep_model(t);
+                    let close = color.to_rgb().iter().zip(want.to_rgb()).all(|(a, b)| (a - b).abs() < 2e-3);
+                    close && (piece.opacity - opacity).abs() < 2e-3
+                };
+                assert!([0.0, 0.25, 0.5, 0.75, 1.0].into_iter().any(near), "{color:?} at {}", piece.opacity);
+            }
+            p => panic!("{p:?}"),
+        }
+    }
+    assert_eq!(sides, 4);
+}
+
+/// A gradient across a stroke is written as pieces of the stroke filled with the gradient from one
+/// edge of the stroke to the other.
+#[test]
+fn a_gradient_across_a_stroke_is_written_as_pieces_of_the_stroke() {
+    let mut st = StrokeLayer::new(gradient_paint(sunset(), None, None), 10.0);
     st.gradient_mode = vectorcraft_doc::StrokeGradientMode::Across;
+    let doc = one_object(shapes::line((20.0, 50.0).into(), (180.0, 50.0).into()), vec![AppearanceItem::Stroke(st)]);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert_eq!(out.warnings, [writer::STROKES, writer::GRADIENT_ART]);
+    let (clip, pieces) = clipped_pieces(&doc);
+    assert!((clip.geometric_bounds().unwrap().height() - 10.0).abs() < 1e-2, "{clip:?}");
+    assert!(!pieces.is_empty());
+    for piece in &pieces {
+        let Paint::Gradient(g) = piece.appearance.fill_paint() else { panic!("{piece:?}") };
+        let geom = g.geom.unwrap();
+        assert!((geom.start.x - geom.end.x).abs() < 1e-2 && ((geom.start.y - geom.end.y).abs() - 10.0).abs() < 1e-2, "{geom:?}");
+    }
+}
+
+/// On the outside of a bend, where a piece reaches past its part of the gradient, the piece has that
+/// part alone, which stays one color past the bend.
+#[test]
+fn a_gradient_along_a_stroke_does_not_run_on_past_a_bend() {
+    let mut st = StrokeLayer::new(gradient_paint(sunset(), None, None), 20.0);
+    st.gradient_mode = vectorcraft_doc::StrokeGradientMode::Along;
+    let bend = craft_geom::Point::new(60.0, 50.0);
+    let mut path = kurbo::BezPath::new();
+    path.move_to((10.0, 50.0));
+    path.line_to(bend);
+    path.line_to((85.0, 50.0 + 1875f64.sqrt()));
+    let (_, pieces) = clipped_pieces(&one_object(PathData::from_bezpath(&path), vec![AppearanceItem::Stroke(st)]));
+    let ends: Vec<vectorcraft_color::gradient::GradientGeom> =
+        pieces.iter().filter_map(|p| if let Paint::Gradient(g) = p.appearance.fill_paint() { g.geom } else { None }).collect();
+    let [before, after] = ends.as_slice() else { panic!("a gradient on each side of the bend: {ends:?}") };
+    assert!(before.end.distance(bend) < 1e-2 && after.start.distance(bend) < 1e-2, "{ends:?}");
+}
+
+/// Beside a bend, half of a gradient of 256 stops with off-center midpoints has 257 stops with its
+/// ends and midpoints, more than the reader reads: the stroke is its average color, not pieces that
+/// run on past the bend.
+#[test]
+fn a_gradient_too_dense_for_a_piece_beside_a_bend_is_written_as_its_average_color() {
+    let color = |i: u8| if i.is_multiple_of(2) { Color::rgb(1.0, 0.0, 0.0) } else { Color::rgb(0.0, 0.0, 1.0) };
+    let stops: Vec<(f32, Color, f32, f32)> = (0..=255_u8).map(|i| (f32::from(i) / 255.0, color(i), 1.0, 0.3)).collect();
+    let mut st = StrokeLayer::new(gradient_paint(ramp(GradientKind::Linear, &stops), None, None), 20.0);
+    st.gradient_mode = vectorcraft_doc::StrokeGradientMode::Along;
+    let mut path = kurbo::BezPath::new();
+    path.move_to((10.0, 50.0));
+    path.line_to((60.0, 50.0));
+    path.line_to((85.0, 50.0 + 1875f64.sqrt()));
+    let doc = one_object(PathData::from_bezpath(&path), vec![AppearanceItem::Stroke(st)]);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert_eq!(out.warnings, [writer::STROKES, writer::GRADIENTS]);
+    let back = read_back(&doc);
+    let outline = &back.layers[0].children().unwrap()[0];
+    assert!(matches!(outline.kind, NodeKind::Path { .. }) && matches!(outline.appearance.fill_paint(), Paint::Solid { .. }), "{outline:?}");
+}
+
+/// A freeform gradient's mesh and the pieces of a stroke are written only when all of them fit
+/// within the object limit, in art cut to a clipping object too: with less room, the shape or the
+/// stroke's outline is painted whole in the gradient's average color.
+#[test]
+fn a_gradient_past_the_object_limit_is_written_as_its_average_color() {
+    let red_to_blue = [(0.0, Color::rgb(1.0, 0.0, 0.0), 1.0, 0.5), (1.0, Color::rgb(0.0, 0.0, 1.0), 1.0, 0.5)];
+    let freeform = AppearanceItem::Fill(FillLayer::new(gradient_paint(ramp(GradientKind::Freeform, &red_to_blue), None, None)));
+    let mut st = StrokeLayer::new(gradient_paint(sunset(), None, None), 4.0);
+    st.gradient_mode = vectorcraft_doc::StrokeGradientMode::Along;
+    let mut bent = kurbo::BezPath::new();
+    bent.move_to((20.0, 20.0));
+    bent.line_to((120.0, 20.0));
+    bent.line_to((120.0, 80.0));
+    let stroked = one_object(PathData::from_bezpath(&bent), vec![AppearanceItem::Stroke(st.clone())]);
+    // The clipping object is a group, so the art is cut to it.
+    let mut cut = Document::new(200.0, 100.0);
+    let frame = painted(&mut cut, shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 100.0)), vec![]);
+    let frame = group(&mut cut, vec![frame], false);
+    let line = painted(&mut cut, PathData::from_bezpath(&bent), vec![AppearanceItem::Stroke(st)]);
+    let cut_group = group(&mut cut, vec![frame, line], true);
+    let layer = cut.layers[0].id;
+    cut.insert(Some(layer), usize::MAX, cut_group).unwrap();
+    // Each document with the objects around the gradient's art and the paint.
+    let cases = [
+        ("a freeform gradient", one_object(shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 60.0)), vec![freeform]), 0),
+        ("a stroke", stroked, 0),
+        ("a cut stroke", cut, 1),
+    ];
+    for (what, doc, around) in cases {
+        let all = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(all.warnings.iter().any(|w| w == writer::GRADIENT_ART), "{what}: {:?}", all.warnings);
+        let read = crate::import::objects_read(&all.program).unwrap();
+        assert!(read > around + 2, "{what}: {read} objects");
+        for max in around + 1..read {
+            let out = export_within(&doc, &opts(), max).unwrap();
+            for w in [writer::OBJECT_LIMIT, writer::GRADIENTS] {
+                assert!(out.warnings.iter().any(|x| x == w), "{what}, room for {max} of {read}: {:?}", out.warnings);
+            }
+            let (back, mut paints) = (crate::ai_alone(&out.program).unwrap().0, vec![]);
+            for layer in &back.layers {
+                vectorcraft_doc::swatches::walk_with_masks(layer, &mut |n| {
+                    if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Mesh(_)) {
+                        paints.push(n.appearance.fill_paint());
+                    }
+                });
+            }
+            assert!(matches!(paints.as_slice(), [Paint::Solid { .. }]), "{what}, room for {max} of {read}: {paints:?}");
+        }
+    }
+}
+
+/// Where a gradient of tints of a spot color runs along a stroke, the corners stay tints of it.
+#[test]
+fn the_corners_of_a_spot_gradient_along_a_stroke_keep_the_spot_color() {
+    let ink = Color::cmyk(0.0, 1.0, 1.0, 0.0);
+    let mut g = ramp(GradientKind::Linear, &[(0.0, ink, 1.0, 0.5), (1.0, ink.tinted(0.2), 1.0, 0.5)]);
+    for (s, tint) in g.stops.iter_mut().zip([1.0, 0.2]) {
+        (s.swatch, s.tint) = (Some("Red Ink".into()), tint);
+    }
+    let mut st = StrokeLayer::new(gradient_paint(g, None, None), 4.0);
+    st.gradient_mode = vectorcraft_doc::StrokeGradientMode::Along;
+    let mut doc = one_object(shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)), vec![AppearanceItem::Stroke(st)]);
+    doc.swatches.push(Swatch { name: "Red Ink".into(), paint: solid(ink), global: true, spot: true });
+    let (_, pieces) = clipped_pieces(&doc);
+    let corners: Vec<(Option<String>, f32)> = pieces
+        .iter()
+        .filter_map(|p| if let Paint::Solid { swatch, tint, .. } = p.appearance.fill_paint() { Some((swatch, tint)) } else { None })
+        .collect();
+    assert!(!corners.is_empty());
+    for (swatch, tint) in corners {
+        assert_eq!(swatch.as_deref(), Some("Red Ink"));
+        assert!([1.0, 0.8, 0.6, 0.4, 0.2].iter().any(|t| (tint - t).abs() < 2e-3), "{tint}");
+    }
+    // Beside a bend, a piece has its own part of the gradient, whose ends stay tints of it too.
+    let layer = Arc::make_mut(&mut doc.layers[0]);
+    let n = Arc::make_mut(&mut layer.children_mut().unwrap()[0]);
+    let mut appearance = (*n.appearance).clone();
+    if let AppearanceItem::Stroke(s) = &mut appearance.items[0] {
+        s.width = 20.0;
+    }
+    n.appearance = appearance.into();
+    if let NodeKind::Path { path, .. } = &mut n.kind {
+        let mut bent = kurbo::BezPath::new();
+        bent.move_to((10.0, 50.0));
+        bent.line_to((60.0, 50.0));
+        bent.line_to((85.0, 50.0 + 1875f64.sqrt()));
+        *path = PathData::from_bezpath(&bent);
+    }
+    let (_, pieces) = clipped_pieces(&doc);
+    let ends: Vec<(Option<String>, f32)> = pieces
+        .iter()
+        .filter_map(|p| if let Paint::Gradient(g) = p.appearance.fill_paint() { Some(g) } else { None })
+        .flat_map(|g| g.gradient.stops.iter().map(|s| (s.swatch.clone(), s.tint)).collect::<Vec<_>>())
+        .collect();
+    assert_eq!(ends.len(), 4, "two gradients of two stops: {ends:?}");
+    for ((swatch, tint), want) in ends.iter().zip([1.0, 0.6, 0.6, 0.2]) {
+        assert!(swatch.as_deref() == Some("Red Ink") && (tint - want).abs() < 5e-3, "{ends:?}");
+    }
+}
+
+/// A clipping path whose freeform gradient the path can't carry itself, with an opacity mask, which
+/// only the path keeps: the path is filled with the average color, under the mask.
+#[test]
+fn a_masked_clipping_path_with_a_freeform_gradient_keeps_its_mask() {
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let at = Rect::new(10.0, 10.0, 50.0, 50.0);
+    let mut clip = clipping(&mut doc, shapes::rectangle(at));
+    clip.appearance = freeform_square(&mut doc, at).appearance;
+    let art = square(&mut doc, Rect::new(10.0, 10.0, 30.0, 30.0), Color::gray(0.5));
+    clip.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+    let inside = square(&mut doc, Rect::new(0.0, 0.0, 40.0, 20.0), Color::rgb(0.0, 0.0, 1.0));
+    let g = group(&mut doc, vec![clip, inside], true);
+    doc.insert(Some(layer), usize::MAX, g).unwrap();
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::GRADIENT_ART), "{:?}", out.warnings);
+    let back = read_back(&doc);
+    let NodeKind::Group { children, clip: true } = &back.layers[0].children().unwrap()[0].kind else { panic!("a clipping group") };
+    assert!(children[0].extras().mask.is_some());
+    assert_eq!(paint(children[0].appearance.items[0].paint()), paint(&solid(Color::rgb(0.5, 0.0, 0.5))));
+}
+
+/// In a pattern written as its tiles, a gradient along a stroke is its average color.
+#[test]
+fn a_gradient_along_a_stroke_in_a_pattern_written_as_its_tiles_is_its_average_color() {
+    let mut doc = one_object(
+        shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 60.0)),
+        vec![AppearanceItem::Fill(FillLayer::new(Paint::Pattern { pattern: "Bricks".into(), xf: Affine::IDENTITY }))],
+    );
+    let mut st = StrokeLayer::new(gradient_paint(sunset(), None, None), 2.0);
+    st.gradient_mode = vectorcraft_doc::StrokeGradientMode::Along;
+    let ring = painted(&mut doc, shapes::rectangle(Rect::new(2.0, 2.0, 8.0, 8.0)), vec![AppearanceItem::Stroke(st)]);
+    doc.patterns.push(vectorcraft_doc::PatternDef {
+        tile: Rect::new(0.0, 0.0, 10.0, 10.0),
+        tile_type: vectorcraft_doc::TileType::BrickByRow { offset: 0.5 },
+        ..vectorcraft_doc::PatternDef::new("Bricks", vec![Arc::new(ring)])
+    });
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::GRADIENTS), "{:?}", out.warnings);
+    assert!(!out.warnings.iter().any(|w| w == writer::GRADIENT_ART), "{:?}", out.warnings);
+}
+
+/// A gradient along the stroke of a locked, named path in art cut to type keeps the path's name.
+#[test]
+fn a_gradient_along_a_stroke_cut_to_type_keeps_its_objects_name() {
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(10.0, 70.0), "Type", style(18.0, Color::BLACK));
+    let t = text_node(&mut doc, t);
+    doc.insert(Some(layer), usize::MAX, t).unwrap();
+    let mut st = StrokeLayer::new(gradient_paint(sunset(), None, None), 40.0);
+    st.gradient_mode = vectorcraft_doc::StrokeGradientMode::Along;
+    let mut line = named(painted(&mut doc, shapes::line((0.0, 65.0).into(), (100.0, 65.0).into()), vec![AppearanceItem::Stroke(st)]), "Ring");
+    line.locked = true;
+    doc.insert(Some(layer), usize::MAX, line).unwrap();
+    if let NodeKind::Layer { clip, .. } = &mut Arc::make_mut(&mut doc.layers[0]).kind {
+        *clip = true;
+    }
+    let mut kept = 0;
+    read_back(&doc).layers[0].walk(&mut |n| kept += usize::from(n.name.as_deref() == Some("Ring") && n.locked));
+    assert_eq!(kept, 1);
+}
+
+/// `r` filled with a freeform gradient from red to blue.
+fn freeform_square(doc: &mut Document, r: Rect) -> Node {
+    let g = ramp(GradientKind::Freeform, &[(0.0, Color::rgb(1.0, 0.0, 0.0), 1.0, 0.5), (1.0, Color::rgb(0.0, 0.0, 1.0), 1.0, 0.5)]);
+    painted(doc, shapes::rectangle(r), vec![AppearanceItem::Fill(FillLayer::new(gradient_paint(g, None, None)))])
+}
+
+/// A freeform gradient that overprints is its average color, which overprints: a mesh holds no
+/// overprint.
+#[test]
+fn a_freeform_gradient_that_overprints_is_an_overprinting_average_color() {
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let mut n = freeform_square(&mut doc, Rect::new(10.0, 10.0, 50.0, 50.0));
+    let mut appearance = (*n.appearance).clone();
+    if let AppearanceItem::Fill(f) = &mut appearance.items[0] {
+        f.overprint = true;
+    }
+    n.appearance = appearance.into();
+    doc.insert(Some(layer), usize::MAX, n).unwrap();
+    let back = read_back(&doc);
+    let AppearanceItem::Fill(f) = &back.layers[0].children().unwrap()[0].appearance.items[0] else { panic!("a fill") };
+    assert!(f.overprint);
+    assert_eq!(paint(&f.paint), paint(&solid(Color::rgb(0.5, 0.0, 0.5))));
+}
+
+/// An envelope of a shape with a freeform gradient opens live, and so does an evenly scaled instance
+/// of a symbol of one.
+#[test]
+fn freeform_gradients_leave_envelopes_and_symbols_live() {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    let kind = EnvelopeKind::Mesh { rows: 2, cols: 3, points: envelope_points(2, 3), handles: vec![] };
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let mut envelope = envelope_node(&mut doc, kind, 50.0, false, EnvelopeOptions::NEW);
+    let NodeKind::Envelope { content, .. } = &mut envelope.kind else { unreachable_envelope() };
+    content[0] = Arc::new(freeform_square(&mut doc, Rect::new(40.0, 20.0, 100.0, 80.0)));
+    doc.insert(Some(layer), usize::MAX, envelope).unwrap();
+    let (back, warnings, notes) = envelope_back(&doc);
+    assert!(matches!(back.kind, NodeKind::Envelope { .. }), "{back:#?} {warnings:?} {notes:?}");
+
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let art = freeform_square(&mut doc, Rect::new(0.0, 0.0, 40.0, 40.0));
+    doc.symbols.push(Symbol { dynamic: false, name: "Badge".into(), art: Arc::new(art) });
+    // Turned a quarter turn and halved, and stretched: a stretched one mixes other colors than the
+    // symbol does, so it is written as its art.
+    let half = instance(&mut doc, "Badge", Affine::translate((40.0, 10.0)) * Affine::new([0.0, 0.5, -0.5, 0.0, 0.0, 0.0]));
+    doc.insert(Some(layer), usize::MAX, half).unwrap();
+    let wide = instance(&mut doc, "Badge", Affine::translate((60.0, 10.0)) * Affine::scale_non_uniform(3.0, 1.0));
+    doc.insert(Some(layer), usize::MAX, wide).unwrap();
+    let back = read_back(&doc);
+    let kept = back.layers[0].children().unwrap();
+    let live = kept.iter().map(|n| matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Badge")).collect::<Vec<_>>();
+    assert_eq!(live, [true, false], "{kept:?}");
+    assert!(holds_a_mesh(&back), "{:?}", back.symbols);
+}
+
+/// Art that would open in other colors than it is drawn in is written as drawn: an envelope of a
+/// symbol painted with a freeform gradient, and an instance that changes the stroke of a part
+/// painted with one, which the definition holds as a group.
+#[test]
+fn envelopes_and_changed_instances_of_symbols_with_freeform_gradients_are_written_as_drawn() {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    let kind = EnvelopeKind::Mesh { rows: 2, cols: 3, points: envelope_points(2, 3), handles: vec![] };
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let art = freeform_square(&mut doc, Rect::new(0.0, 0.0, 60.0, 60.0));
+    doc.symbols.push(Symbol { dynamic: false, name: "Badge".into(), art: Arc::new(art) });
+    let mut envelope = envelope_node(&mut doc, kind, 50.0, false, EnvelopeOptions::NEW);
+    let NodeKind::Envelope { content, .. } = &mut envelope.kind else { unreachable_envelope() };
+    content[0] = Arc::new(instance(&mut doc, "Badge", Affine::translate((40.0, 20.0))));
+    doc.insert(Some(layer), usize::MAX, envelope).unwrap();
+    let (back, warnings, _) = envelope_back(&doc);
+    assert!(!matches!(back.kind, NodeKind::Envelope { .. }), "{back:#?}");
+    assert!(warnings.iter().any(|w| w == writer::ENVELOPES), "{warnings:?}");
+
+    let change = vectorcraft_doc::SymbolOverride { stroke: Some(solid(Color::rgb(0.0, 0.0, 1.0))), ..Default::default() };
+    let doc = dynamic_instance_doc(|doc| freeform_square(doc, Rect::new(0.0, 0.0, 40.0, 40.0)), vec![change]);
+    let back = read_back(&doc);
+    let first = &back.layers[0].children().unwrap()[0];
+    assert!(!matches!(first.kind, NodeKind::SymbolInstance { .. }), "{first:?}");
+}
+
+/// The freeform fill of a clipping path is a group below the art it clips, so an instance that
+/// changes a clipped square is written as drawn, and so is one with a change past the freeform
+/// square itself. Under an opacity mask, or where the gradient overprints, the fill is one color on
+/// the path, and the instance stays live.
+#[test]
+fn a_changed_instance_is_live_where_a_freeform_gradient_leaves_its_parts_in_place() {
+    let blue = || Some(solid(Color::rgb(0.0, 0.0, 1.0)));
+    let at = Rect::new(0.0, 0.0, 40.0, 40.0);
+    let clipped = |masked: bool| {
+        let change = vectorcraft_doc::SymbolOverride { path: vec![1], fill: blue(), ..Default::default() };
+        dynamic_instance_doc(
+            |doc| {
+                let mut clip = clipping(doc, shapes::rectangle(at));
+                clip.appearance = freeform_square(doc, at).appearance;
+                if masked {
+                    let art = square(doc, Rect::new(0.0, 0.0, 20.0, 20.0), Color::gray(0.5));
+                    clip.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+                }
+                let [a, b] = [0.0, 20.0].map(|x| square(doc, Rect::new(x, 0.0, x + 10.0, 10.0), LEAF));
+                group(doc, vec![clip, a, b], true)
+            },
+            vec![change],
+        )
+    };
+    let past = dynamic_instance_doc(
+        |doc| {
+            let parts = vec![freeform_square(doc, at), square(doc, at, LEAF)];
+            group(doc, parts, false)
+        },
+        vec![vectorcraft_doc::SymbolOverride { path: vec![0, 0], opacity: Some(0.5), ..Default::default() }],
+    );
+    let overprints = dynamic_instance_doc(
+        |doc| {
+            let mut n = freeform_square(doc, at);
+            let mut appearance = (*n.appearance).clone();
+            *appearance.items[0].overprint_mut() = true;
+            n.appearance = appearance.into();
+            n
+        },
+        vec![vectorcraft_doc::SymbolOverride { fill: blue(), ..Default::default() }],
+    );
+    for (what, doc, live) in
+        [("clipping", clipped(false), false), ("masked", clipped(true), true), ("past", past, false), ("overprints", overprints, true)]
+    {
+        let back = read_back(&doc);
+        let first = &back.layers[0].children().unwrap()[0];
+        assert_eq!(matches!(first.kind, NodeKind::SymbolInstance { .. }), live, "{what}: {first:?}");
+        if live {
+            assert_eq!(first.extras().symbol_overrides, doc.layers[0].children().unwrap()[0].extras().symbol_overrides, "{what}");
+        }
+    }
+}
+
+/// A gradient along or across a brushed stroke is its average color, with the warning.
+#[test]
+fn a_gradient_along_a_brushed_stroke_is_its_average_color() {
+    let mut st = StrokeLayer::new(gradient_paint(sunset(), None, None), 4.0);
+    st.gradient_mode = vectorcraft_doc::StrokeGradientMode::Along;
+    st.brush = Some("Missing".into());
     let doc = one_object(shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 50.0)), vec![AppearanceItem::Stroke(st)]);
     let out = export_ai_editing(&doc, &opts()).unwrap();
     assert!(out.warnings.iter().any(|w| w == writer::GRADIENTS), "{:?}", out.warnings);
-    assert!(!program(&doc).contains("Bb\n"));
     let mut all = vec![];
     paths(read_back(&doc).layers[0].children().unwrap(), &mut all);
     assert!(!all.is_empty() && all.iter().all(|p| p.appearance.items.iter().all(|i| matches!(i.paint(), Paint::Solid { .. }))), "{all:?}");
