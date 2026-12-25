@@ -336,7 +336,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 
 - **Done (#6388, 2026-11-10):** a saved `.ai`'s text document names, for type in a variable font, where in the font's design space it is set (each axis, the named instance's or the run's own setting) and the font's version, so Montserrat Bold no longer opens as the font's default instance (Thin); two settings of one font are two fonts of the set. Test `ai_editing::tests::variable_font_instances_name_their_design_space`. The PDF part's font naming (#4548) remains with craft-libs. Estimate unchanged.
 
-- **Narrowed (#6165, 2026-11-09):** editable PDF import preserves explicit ActualText once, with empty/nested spans, authored order and glyph advances covered by `crates/pdf/src/tests/actual_text.rs`. One replacement uses the first placed glyph's line/style; exact redistribution across lines/styles and general mixed-direction layout remain. Input is bounded to depth 128 and 64 KiB encoded per accepted replacement. This does not close G9's broader `.ai`/EPS gaps or change its estimate.
+- **Narrowed (#6165, 2026-11-09):** editable PDF import preserves explicit ActualText once, with empty/nested spans, authored order and glyph advances covered by `crates/pdf/src/tests/actual_text.rs`. One replacement is divided over the lines and styles its glyphs cover by VectorCraft's own rule; general mixed-direction layout remains. Input is bounded to depth 128 and 64 KiB encoded per accepted replacement. This does not close G9's broader `.ai`/EPS gaps or change its estimate.
 
 - **Narrowed (2026-11-12):** named CIDFonts over predefined CMaps other than Unicode CMaps (Shift-JIS, EUC, GBK, Big Five, UHC) are set as type too, vertical over `-V` CMaps, also by `charpath`, `cshow`, `kshow` and `glyphshow`. This narrows G9; scores and estimates unchanged.
 - **Done (2026-11-09):** the fonts an EPS carries draw their glyphs instead of being set as type in an installed font: composite (Type 0) fonts with the 8/8 mapping, plain Type 42 fonts (characters from their glyph names or character map, widths from the font), CID-keyed fonts over CMaps (Type 0 and Type 2 CIDFonts, CIDFonts in a FontSet's Compact Font Format data, base-font CMaps, named CIDFonts over predefined Unicode CMaps set as type) and embedded Type 1 fonts; the show operators' spacing along the baseline is kept as tracking, `kshow` included. Each step is charged to the interpreter's budgets. Hand-written test files only (no corpus file uses these fonts); scores and estimates unchanged. This narrows G9.
@@ -353,8 +353,9 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   Rotation (codes 4, 5 and 6) come in as those channels instead of Random. Others keep their drawn look.
   Paths with an Art brush open the same way when the brush bends art of solid-filled paths along the path, and
   the path has none of its own settings, variable width, effects or a swatch stroke in Tints. The brush may be
-  in None or Tints, at a fixed width, stretched to the path or between guides, and flipped along or across.
-  Other Art brushes (Tints and Shades or Hue Shift, a width that follows the pen, Scale Proportionately, guides
+  in None, Tints or Tints and Shades (where the path's drawn look has the colors the brush gives its art), at a
+  fixed width, stretched to the path or between guides, and flipped along or across.
+  Other Art brushes (Hue Shift, a width that follows the pen, Scale Proportionately, guides
   that leave no art between them, a `Spacing`, `Adjustment` or `FoldAdjustment` other than 0, 1 and 1, art with
   strokes, gradients or patterns) and type with an Art brush keep the drawn look.
 
@@ -365,8 +366,8 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 
 - **Done (2026-11-12):** Explicitly requested editing data retains a single artboard larger than a capped 14,400 pt PDF page (#6865); the default import and other size mismatches remain unchanged. Synthetic importer regression; scores unchanged.
 - **Missing:** faithful layer and group structure from the editing data in real files (#951: 109 layers instead
-  of 14), open speed on large files (#758), the live effects that do not come in live, Scatter, Pattern and Bristle brushes on paths (the open pull request [#6009](https://github.com/storytold/vectorcraft/pull/6009) brings simple Pattern brushes into the Brushes panel; `main` leaves them out with a note), the Art
-  brushes listed above as keeping the drawn look, a path's own Calligraphic or Art brush settings, dynamic symbol changes from other apps and graph data in legacy files (#637; Gaussian Blur on objects other than type, gradient strokes in art styles, and groups with their own fill or stroke come in live with the open pull requests [#6071](https://github.com/storytold/vectorcraft/pull/6071), [#6063](https://github.com/storytold/vectorcraft/pull/6063) and [#6059](https://github.com/storytold/vectorcraft/pull/6059), and as their drawn look on `main`; plain art styles read Drop Shadow, Outer Glow and Feather as live effects; pattern fills and global colours are read since #1025, placed (linked) files since #1264). A PDF-compatible `.ai` carries an editing copy of the art in the form
+  of 14), open speed on large files (#758), the live effects that do not come in live, Scatter, Pattern and Bristle brushes on paths, Pattern brushes whose two corner slots differ (they are left out of the Brushes panel with a note), the Art
+  brushes listed above as keeping the drawn look, a path's own Calligraphic or Art brush settings, dynamic symbol changes from other apps other than solid paints, opacity and blend, and graph data in legacy files (#637; gradient strokes in art styles, and groups with their own fill or stroke come in live with the open pull requests [#6063](https://github.com/storytold/vectorcraft/pull/6063) and [#6059](https://github.com/storytold/vectorcraft/pull/6059), and as their drawn look on `main`; plain art styles read Drop Shadow, Outer Glow, Feather and Gaussian Blur as live effects, apart from a blurred object whose style paints a gradient that isn't its own; pattern fills and global colours are read since #1025, placed (linked) files since #1264). A PDF-compatible `.ai` carries an editing copy of the art in the form
   VectorCraft's reader reads (layers, groups, paths, colors, gradients, patterns, images, transparency, opacity masks,
   clipping, type as text and symbols), with live effects kept only on paths, compound paths and groups that
   qualify (at most a fill and a stroke, a non-zero fill rule when filled, no large canvas) and whose appearance and effects the art-style writer supports, other objects' effects other than geometry effects left out, and live objects written as their art
@@ -377,8 +378,8 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   which); transparency, live effects and object names don't survive it (transparent images are flattened or
   omitted, hidden objects go to a hidden layer, are omitted or made visible), and type is set again in the
   reader's fonts. Legacy type in `.ai` files in PostScript form is read on open. It waits for testing by users
-  who hand files back. The open pull request [#14025](https://github.com/storytold/vectorcraft/pull/14025) writes the editing copy
-  in the form of version 14 too, which `main` does not do yet; the other versions between 7 and the current form are missing.
+  who hand files back. The PDF-compatible file can also have its editing copy in the older form of
+  version 14, 15 or 16; versions 8 to 13 and the Japanese version 3 are missing.
 - **Evidence:** the issues above; 28 of the 350 issues measured on 2026-10-10 are about `.ai`/EPS (about 22 people, the most common single
   format theme), 20 fixed, and the 8 open ones are about structure (layers, guides, speed, live objects), not missing
   art. No real-file `.ai` corpus (users' files may be used locally, never committed).
@@ -467,7 +468,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 
 - **Implemented (#6470):** Scissors hover and cuts use the Pen's path, alignment, intersection and anchor snapping, following the existing Smart Guides, Snap to Point, Snap to Pixel and Snap to Grid options. Alt still adds an anchor without cutting, and a cut still leaves one new endpoint selected. Headless regressions are in `crates/tools/src/draw2/anchor/tests.rs`; broader G11 scope and estimates unchanged.
 
-- **Export-only improvement (#6309):** PDF export keeps harakat and zero-advance Noto Arabic dot glyphs in one compatible batch per layout line, with per-glyph vertical offsets (#6309). `crates/pdf/src/tests/realtext.rs` (`mark_text_*`) checks decoded cluster mappings, mixed Arabic/Latin/digits, contour placement against outline export, vertical columns, differing path rotations and PDF/X-1a/3/4. Editable-text import preserves authored ActualText separately (#6165), with cross-line/style layout limits; separately styled or differently rotated clusters and external viewer search/copy remain outside this export-only evidence. Broader G11 scope, scores and estimates unchanged.
+- **Export-only improvement (#6309):** PDF export keeps harakat and zero-advance Noto Arabic dot glyphs in one compatible batch per layout line, with per-glyph vertical offsets (#6309). `crates/pdf/src/tests/realtext.rs` (`mark_text_*`) checks decoded cluster mappings, mixed Arabic/Latin/digits, contour placement against outline export, vertical columns, differing path rotations and PDF/X-1a/3/4. Editable-text import preserves authored ActualText separately (#6165), divided over the lines and styles its glyphs cover; separately styled or differently rotated clusters and external viewer search/copy remain outside this export-only evidence. Broader G11 scope, scores and estimates unchanged.
 
 - **Done (#3380):** selecting a path segment draws filled endpoint markers and represents the selection as segment-only in the canvas overlay. The document's editable anchor selection includes both endpoints (`select.segments`), so anchor-only edits can consume them. Deleting anchors or segments that disconnect an ordinary contour creates independent selected path objects, preserving appearance, baked transforms, sibling order and one-step Undo/Redo. Existing multi-subpath paths and compound members stay intact. A second Delete removes all selected survivors. Bounds-fitted gradients keep their original placement on the new objects; already placed gradients stay unchanged. Broader G11 scope, scores and estimates are unchanged. Evidence: `selected_segments_render_endpoint_markers_without_overlay_anchor_selection`, `clicking_a_segment_selects_its_endpoint_anchors_in_the_document` and `the_anchor_marks_paint_what_the_bezier_overlay_paints` in `crates/ui-egui/src/canvas/selection/tests.rs`, `crates/engine/tests/it/delete_path_pieces.rs` and the Delete/Backspace frame regression in `crates/ui-egui/src/tests/removeanchors.rs`.
 
@@ -550,7 +551,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 
 ## G4 Advanced type
 
-- **Done (#5514):** the Glyphs panel's Alternates for Current Selection lists the alternates of the glyph the shaper makes for the selected character in its word, and a double-click applies the OpenType feature value that draws one (`salt=2`, `ss03`) to that character alone, in one undo step, so the text stays real Unicode and an Arabic word keeps its joining forms: runs that differ only in their features are shaped as one piece of text. A variant no feature draws there is still drawn as a replacement glyph, which may not join. Show › Entire Font lists the unencoded glyphs by id, with their name and the feature that gives them; a double-click on one applies it to the selected character when the font gives it as that character's alternate in its word (`yehfarsi.fina.alt2` on a final Persian yeh), and a glyph no feature reaches whose name does not belong to another letter (`A.salt`, `s.ss1` in a font with no such feature) is applied to the selected character as a glyph choice, which may not join; any other is drawn dimmed with a tooltip that says why (it belongs to another letter or place in a word, nothing is selected). An Arabic presentation form picked there inserts its letter, so the word still joins. Left: alternates reached through contextual or ligature lookups, and `cv01`–`cv99` and `hist`, which have no style tag; estimate unchanged.
+- **Done (#5514):** the Glyphs panel's Alternates for Current Selection lists the alternates of the glyph the shaper makes for the selected character in its word, and a double-click applies the OpenType feature value that draws one (`salt=2`, `ss03`) to that character alone, in one undo step, so the text stays real Unicode and an Arabic word keeps its joining forms: runs that differ only in their features are shaped as one piece of text. A variant no feature draws there is still drawn as a replacement glyph, which may not join. Show › Entire Font lists the unencoded glyphs by id, with their name and the feature that gives them; a double-click on one applies it to the selected character when the font gives it as that character's alternate in its word (`yehfarsi.fina.alt2` on a final Persian yeh), and a glyph no feature reaches whose name does not belong to another letter (`A.salt`, `s.ss1` in a font with no such feature) is applied to the selected character as a glyph choice, which may not join; any other is drawn dimmed with a tooltip that says why (it belongs to another letter or place in a word, nothing is selected). An Arabic presentation form picked there inserts its letter, so the word still joins. The list also holds the glyphs that the font's ligature and contextual lookups draw for the character in its word with `aalt`, `salt`, a stylistic set, `swsh`, `liga`, `dlig` or `calt` turned on or off: a ligature on its first character, and the separate glyph on each character of a ligature. Left: `cv01`–`cv99` and `hist`, and ligatures of `rlig` and `hlig`, which have no style tag; estimate unchanged.
 
 - **Fixed:** fullwidth `！` / `？` stay upright in vertical point and area type when a font has no vertical alternate. Existing `vert` substitutions and the rotated fallback for brackets and long vowel marks are preserved; the broader CJK gap and estimate are unchanged.
 
@@ -591,7 +592,8 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   go with the glyph's art; text and scripts are left out, as the table asks. Limit: CPAL palette variables; estimate
   unchanged.
 - **Done:** threading ports (#2572): every selected area type and type on a path shows an in port and an out port,
-  empty, with an arrow where it is threaded or with the red "+" of text that doesn't fit; with the Selection tool a
+  empty, with an arrow where it is threaded or with the red "+" of text that doesn't fit; with the Selection tool or a
+  Type tool ([create text threads](https://helpx.adobe.com/illustrator/desktop/design-with-text/add-manage-text/create-text-threads-between-objects.html)) a
   click on the out port of any of them loads the text to thread on, and a click on the in port threads a new or
   clicked frame before it, so the story starts there (`text.thread.add` `before`). A double-click on a port where the
   frame is threaded breaks the thread there, the story flowing into the frames before the break and the frames after it
@@ -608,17 +610,18 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 - **Missing, type core:** character settings chosen with nothing selected do not become the settings of new type (font,
   leading, scale, baseline shift, OpenType; the open pull request [#2057](https://github.com/storytold/vectorcraft/pull/2057) gives new type the font, style and size
   last set on a selection, and `main` starts it from `[Normal Character Style]`);
-  automatic hyphenation for many languages (French, Spanish, Dutch, Czech and Croatian among them); CPAL palette
-  variables, some bitmap glyph types and color glyphs in ruby; the split caret on paths and at warichu boundaries, and
-  the composer choice and diacritic positions in `.ai`, EPS and PDF files.
+  automatic hyphenation without an installed Language pack with patterns in some languages (Catalan, Swedish, Norwegian,
+  Czech, Croatian and Serbian among them); CPAL palette variables, some bitmap glyph types and color
+  glyphs in ruby; the split caret on paths and at warichu boundaries, and the composer choice and diacritic positions in `.ai`, EPS and PDF files.
 - **Missing, advanced type:** the Mojikumi Settings dialog (custom mojikumi sets are done through commands and the
-  Paragraph panel's menu), import and export of `.mjk` files, and the TsumeGumi and BetaGumi presets; the Retype
-  panel's scan mode and its script menu; and Retype recognition depth. Retype (#4934) lists the exactly matching
+  Paragraph panel's menu) and import and export of `.mjk` files; the Retype
+  panel's scan mode; and Retype recognition depth. Retype (#4934) lists the exactly matching
   fonts, installed fonts not yet loaded included, near matches from loaded fonts, and fonts for readable lettering in
   a placed image; `type.retype` takes near matches within a tolerance and words outlined as one compound path, in
   installed fonts not yet loaded too, and the text in a selected placed image when its letters stand apart, dark on a
-  light background. Glyphs fused into one contour, touching letters in images, light text on dark, compound outlined
-  words in the panel's list, and near matches and image searches against installed fonts that are not loaded remain.
+  light background or light on a dark one. Glyphs fused into one contour, touching letters in images, images with both
+  dark and light text, compound outlined words in the panel's list, and near matches and image searches against
+  installed fonts that are not loaded remain.
 - **Requested, not a documented feature:** optional preservation of font sizes during group scaling (#1034 enhancement).
   Itemized in [type-parity.md](type-parity.md).
 - **Impact:** professional typography and Japanese/Chinese publishing.
@@ -689,9 +692,12 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   afterwards opens in a floating window of its own (G7's Float in Window); documents already open stay where they
   are. Estimate unchanged.
 - **Done:** Hyphenation › Default Language is the language of new type, unless Document Setup chose one, and each
-  run hyphenates in its own language (Character panel). English, eleven Indian languages, Bulgarian, Turkish
-  and Russian have break points, and German, Polish, Portuguese and Italian have them in builds that embed
-  their patterns; other languages stay whole apart from the Exceptions list (#394, #4947).
+  run hyphenates in its own language (Character panel). English, eleven Indian languages, French, Spanish,
+  Dutch, Danish, Finnish, Bulgarian, Turkish and Russian have break points, and German, Polish, Portuguese and
+  Italian have them in builds that embed their patterns; other languages break at the patterns of their
+  installed Language pack, and stay whole without one apart from the Exceptions list. Sanskrit, Nepali, Konkani,
+  Maithili, Bhojpuri and Kashmiri, written in Devanagari, take no break points from a pack and break only at the
+  Exceptions list (#394, #4947, #4936).
 - **Done (2026-11-20):** Properties panel Quick Actions include contextual text actions when live type is selected: Create Outlines (`type.createOutlines`), Retype (`ui.retype`), and Find and Replace… (`ui.findAndReplace`), while retaining standard actions (Arrange: Bring to Front, Lock) and suppressing path-only actions (Offset Path, Simplify) for type-only selections. Tests in `crates/ui-egui/src/panels/properties/tests.rs`.
 - **Done (2026-11-19):** Links panel row context menu: right-clicking a link row presents an item context menu offering Relink…, Go To Link, Update Link, Edit Original, Show in Folder, and Embed Image / Unembed…; right-clicking an unselected row selects it first, preserving selection if already part of a multi-selection. Tests in `crates/ui-egui/src/panels/tests_links.rs`.
 - **Done (2026-11-18, #8592):** Layers panel guide and blend spine row context menus: right-clicking a ruler guide row shows Hide / Show, Lock / Unlock, Release Guides, Delete and Locate Object / Locate Layer (selecting an unselected editable guide or preserving a multi-guide selection); right-clicking a blend spine row selects the blend and shows Select, Blend Options…, Reverse Spine, Reverse Front to Back, Expand, Release and Locate Object / Locate Layer. Tests in `crates/ui-egui/src/panels/layers/tests.rs`.
@@ -705,8 +711,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   read and write them, `prefs.export` writes the legacy clipboard ones, and `prefs.import` reads those and the
   scratch disk choices `Startup` and `None` (a folder path there is an error). Also the
   documented Properties panel controls that some selection types lack, context menus in the panels that have none,
-  the macOS Application Frame and Application Bar items of the Window menu, and the Discover panel's articles, Quick
-  Actions and preferences.
+  and the Discover panel's articles, Quick Actions and preferences.
 - **Impact:** settings that silently do nothing erode trust.
 - **Estimate:** 13–20 h.
 
@@ -722,8 +727,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 - **Done:** the pixel-filter pipeline and all 57 Photoshop-style filters (Artistic, Blur, Brush Strokes, Distort, Pixelate,
   Sharpen, Sketch, Stylize, Texture, Video), with live preview and editable native settings. Smart Blur supports Edge Only and Overlay Edge
   modes. Per-filter detail: [effects-parity.md](effects-parity.md).
-- **Missing:** the filters are original approximations, and their look has not been compared with the documented effects;
-  the Texture controls of some filters are number fields where the documentation shows Scaling and Relief sliders.
+- **Missing:** the filters are original approximations, and their look has not been compared with the documented effects.
 - **Estimate:** 4–10 h.
 
 ## G13 Illustrator 2026 (30.x) additions
@@ -799,7 +803,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 - **Not compared:** 30.0's floating Snapping panel
   (the Control bar's Snapping quick access and View › Snapping submenu are done, see [ui-parity.md](ui-parity.md)). The Smart Guides snapping tolerance and 30.0's Snap to
   Tangent and Snap to Perpendicular are done, and so is snapping to the endpoints, midpoints and centers of rotated
-  objects. Not yet checked: the reworked Snap to Pixel feedback. Artboard colors in exports and print are done (#4991).
+  objects. With Snap to Pixel on, Smart Guides show only what lines up on whole pixels. Artboard colors in exports and print are done (#4991).
 - **Done:** The Artboard tool's canvas context menu includes Cut, Copy, Paste, Undo, Redo, New Artboard, Duplicate Artboards,
   Rename, Delete Artboards, Delete Empty Artboards, Select All Artboards, Lock and Unlock Artboards, Rearrange,
   Fit to Artwork Bounds, Switch Orientation, Artboard Options and Export, with selection and document state controlling
@@ -821,7 +825,9 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   pen. On Linux under X11 and XWayland and on macOS, the Paintbrush records a pen's tilt, bearing and barrel
   rotation, and Calligraphic and Scatter brushes vary with them (#764; not yet tried on a Mac with a tablet).
   On Windows with Windows Ink, the pen's tilt and barrel rotation where the pen reports them (#372; not yet
-  tried with a pen). On native Wayland, the pen's pressure, tilt, bearing, barrel rotation, airbrush wheel and
+  tried with a pen). On Windows with Windows Ink turned off in the tablet driver, the pen's pressure, tilt, barrel
+  rotation, airbrush wheel and eraser end from the driver's Wintab interface, except in the Windows 7 build
+  (part of #1990; not yet tried with a pen). On native Wayland, the pen's pressure, tilt, bearing, barrel rotation, airbrush wheel and
   eraser end, and its moves and presses, read from the compositor's tablet v2 protocol when a pen is attached
   as the app starts and the compositor offers the protocol (#491, #764; not yet tried with a pen).
   Native floating panels become reachable after the first pen motion or button event over the main window.
@@ -897,7 +903,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   painted with the texture effects, and Paper Cutouts with six original layered-paper styles, two colored cut edges
   and crisp cast shadows; User Defined; Other Library…; `graphicStyle.libraries`,
   `graphicStyle.addFromLibrary`).
-- **Missing:** on-canvas editing of dynamic symbols beyond fill, stroke, opacity and blend, and reading other apps' dynamic symbol records from `.ai` files (VectorCraft writes and reads its own, #8747); brush interpolation in blends, which switch brushes halfway; the Bristle brush warning above 30 strokes and number keys for its paint opacity; and in the Libraries panel Place Linked, text assets, Color Themes, Copy To and Move To another library, editing and renaming graphics, and Add To My Library in New Swatch.
+- **Missing:** on-canvas editing of dynamic symbols beyond fill, stroke, opacity and blend, and reading other apps' changes to dynamic symbol instances from `.ai` files beyond the solid fill and stroke paints, opacity and blend of paths and compound paths and the opacity and blend of groups (another change, and any change to type or to an object after type in the symbol's art, is left out with a note; VectorCraft writes and reads its own entries, #8747); brush interpolation in blends, which switch brushes halfway; the Bristle brush warning above 30 strokes and number keys for its paint opacity; and in the Libraries panel Place Linked, editing text items and dropping them into type, Copy To and Move To another library, and renaming graphics.
 - **Not counted as gaps:** more built-in libraries beyond the twenty-one brush, thirteen graphic-style and twenty-two symbol libraries (original, generated in code, never Adobe's).
 - **Estimate:** 2–12 h (estimated).
 
@@ -911,10 +917,10 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   request [#14031](https://github.com/storytold/vectorcraft/pull/14031). On `main`, Remove Graphic takes a mapped graphic off the object.
 - **Missing:** Substance materials and a counterpart to the documented material library,
   ray-traced rendering, exact visibility for intersecting and concave surfaces in the shaded view, Rendered mode for
-  gradients, patterns, mapped graphics and group masks, OBJ, USDA and USDZ export of objects with a library material,
-  and in 3D export gradients (averaged), patterns (gray), graphics on the sides of Extrude & Bevel and Map Art on the
-  Classic effects (graphics on planes and Extrude & Bevel's caps are exported as textures). Turntable is counted
-  under [G18](#g18-generative-ai-features).
+  gradients, patterns, mapped graphics and group masks,
+  and in 3D export some gradients and patterns (exported in one color: the list is under 3D assets in [mcp.md](mcp.md#3d-assets)).
+  Graphics on planes, on Extrude & Bevel's caps and side and on Revolve's side, and the Map Art of the Classic effects,
+  are exported as textures. Turntable is counted under [G18](#g18-generative-ai-features).
 - **Impact:** specialist.
 - **Estimate:** 20–37 h; plan in `plan/` before coding.
 
@@ -943,11 +949,12 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 
 ## G6 Automation and scripting
 
-- **Missing:** the members of the document object model that still report "not available yet" (`Document.gradients`,
-  `Document.patterns`, `loadAction` and members of the page item, text and layer classes among them); AppleScript and
-  VBScript hosts; most steps with values, and recorded menu items, of action sets loaded from `.aia` files; Toggle
-  Dialog On/Off in the Actions panel; and Batch's Place Object in Same Document and Log Errors To File. The
-  `#engine` script directive (#1183) is not counted as a gap. Scripts have `app`, the open documents, new documents, each document's
+- **Missing:** the members of the document object model that still report "not available yet" (`Document.patterns`,
+  `loadAction` and members of the page item, text and layer classes among them); AppleScript
+  beyond documents and running scripts (making objects, setting properties, and the art inside a document), and
+  a VBScript host; the steps with values that no published source explains, of action sets loaded from `.aia` files;
+  and Batch's Place Object in Same Document and Log Errors To File. The
+  `export` and `import` statements between script engines are not counted as a gap. Scripts have `app`, the open documents, new documents, each document's
   selection, its page items, layers, groups, compound paths and artboards, its text frames with their text ranges and
   character and paragraph attributes, their links to each other and the stories they form, its character and
   paragraph styles, the installed fonts, and each document's variables, data sets and variable libraries.
@@ -955,7 +962,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   Scripts save, export and open documents with `Document.saveAs`, `Document.exportFile`,
   `Document.exportForScreens` and `app.open`, read a document's `fullName`, `path` and `saved`, and close it with
   `Document.close`.
-  Scripts also have each document's linked and embedded images (`placedItems` and `rasterItems`, with `PlacedItem`
+  Scripts also have each document's, layer's and group's linked and embedded images (`placedItems` and `rasterItems`, with `PlacedItem`
   and `RasterItem`), and trace them with `trace()`, which gives the Image Trace object as a `PluginItem` with its
   `TracingObject` and `TracingOptions`; the tracing options VectorCraft has no setting for are still missing.
   `Document.rasterize` and `Document.imageCapture` are there; `RasterizeOptions.convertSpotColors`,
@@ -1121,7 +1128,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 
 ## G19 Accessibility
 
-- **Partial coverage.** AccessKit is on by default for egui widgets. The canvas describes selected artwork and announces selection changes. A headless test checks the AccessKit tree of each built-in panel body across three documents with a selected rectangle, selected point type or pattern editing active. In those states, the controls shown have names, and each field, slider and stepper reports its value. The test does not cover other panel states, such as Links rows for placed images. It also does not cover library or plug-in panels. Manual checks with VoiceOver, Narrator or Orca remain open, along with keyboard-only canvas operation and following the system's contrast setting automatically (Preferences › User Interface › Contrast offers a manual High choice).
+- **Partial coverage.** AccessKit is on by default for egui widgets. The canvas describes selected artwork and announces selection changes. A headless test checks the AccessKit tree of each built-in panel body across three documents with a selected rectangle, selected point type or pattern editing active. In those states, the controls shown have names, and each field, slider and stepper reports its value. The test does not cover other panel states, such as Links rows for placed images. It also does not cover library or plug-in panels. Manual checks with VoiceOver, Narrator or Orca remain open, along with keyboard-only canvas operation. Preferences › User Interface › Contrast has Standard, High and System, which follows the system's contrast setting; the colors of the system's own contrast theme are not used.
   Illustrator's own accessibility is limited, so this is mostly beyond parity.
 - **Done:** PDF export writes `/ViewerPreferences << /DisplayDocTitle true >>` when File Info has a Document Title (or an explicit export title is supplied), so viewers and accessibility checkers use that title instead of the file name (#3646). It writes the document language chosen in Document Setup as the catalog's `/Lang` (its BCP 47 tag, `en-US` by default) and the XMP packet's `dc:language`, so screen readers and checkers know the language (#3644). With `tagged: true` it writes a structure tree with one paragraph for each type object in reading order and marks everything else as an artifact (#3643). Heading levels, links in the tree and a control in the Save PDF dialog and its presets are still missing.
 - **Estimate:** 15–25 h.
@@ -1142,9 +1149,9 @@ rendering, swatch conflicts, cancellation, rotated/zoomed views and target Undo/
 coverage (`tests_document_drag`, `tests_clipboard`). Under Window › Arrange › Tile, a release over
 another document's pane copies the artwork into that document as well, and a release over another
 view of the source document moves it (`canvas::panes` tests). A release over a floating document
-window drawn inside the main window, or over the main window's pane while the current document
-floats, does the same (`doc_windows` tests); a floating window that is an OS window of its own does
-not take the artwork yet. Overflow-menu drag remains separate. Scores and hours unchanged. [Behavior and command details](development.md#drag-artwork-between-document-tabs-2026-10-22).
+window, whether an OS window of its own or drawn inside the main window, or over the main window's
+pane while the current document floats, does the same, between displays of different pixel density
+too (`doc_windows` tests). Overflow-menu drag remains separate. Scores and hours unchanged. [Behavior and command details](development.md#drag-artwork-between-document-tabs-2026-10-22).
 
 ## Pathfinder › Trap (2026-10-23)
 
@@ -1154,7 +1161,8 @@ and [Pathfinder panel](https://helpx.adobe.com/illustrator/using/pathfinder-pane
 objects' visible areas of different solid colours meet, an overprinting strip of the lighter colour goes into the
 darker one (Reverse Traps: the other way, but not a rich black), with Thickness, Height/Width, Tint Reduction and
 Traps with Process Color, and in the effect Precision and Remove Redundant Points. The panel's Trap is one undo
-step and groups the traps above the topmost selected object. Effect › Pathfinder is complete (13/13); the Live
+step and groups the traps above the topmost selected object, or inside the clip group or see-through group that holds
+the art they trap. Effect › Pathfinder is complete (13/13); the Live
 vector effects missing list no longer names Hard Mix, Soft Mix or Trap. Left: gradient and pattern fills don't
 trap, and the defaults (0.25 pt, 100%, 40%) are VectorCraft's own, the pages give none. Tests:
 `crates/engine/src/tests/trap.rs`, `crates/effects/src/trap.rs`, craft-libs' `crates/pathops/src/trap.rs`.

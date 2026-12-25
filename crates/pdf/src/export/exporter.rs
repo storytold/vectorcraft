@@ -8,9 +8,6 @@ use super::{
 
 pub(super) use crate::surface::xf;
 
-/// How deep tiling patterns nest: deeper pattern fills are written as their tiles.
-pub(super) const MAX_PATTERN_DEPTH: u32 = 4;
-
 /// The warning for an image left out because it can't be decoded: the note raster exports give
 /// (`vectorcraft-engine`'s `rasterfx::undecoded_warning`).
 pub(super) const UNDECODED: &str = "an image couldn't be decoded and is missing from the picture";
@@ -18,6 +15,10 @@ pub(super) const UNDECODED: &str = "an image couldn't be decoded and is missing 
 /// The warning for an image left out because its colors can't be converted as the Output
 /// settings ask, although it could be written in its own colors.
 pub(super) const UNCONVERTED: &str = "an image couldn't be converted to the Output destination and is missing from the picture";
+
+/// The warning for an image that a print job in sRGB ([`Exporter::plain_rgb`]) can't convert, and
+/// prints as it is.
+pub(super) const OWN_COLORS: &str = "an image couldn't be converted to sRGB: it prints in its own colors";
 
 /// The warning for an image of `w` × `h` pixels left out because decoding and resampling it
 /// would hold more than the memory budget of one image allows
@@ -55,14 +56,18 @@ impl<'a> Exporter<'a> {
             piece_image: None,
             mask_alphas: HashMap::new(),
             warp_size: None,
+            tile_placement: craft_geom::Affine::IDENTITY,
             brushes: Default::default(),
             brush_plate: doc.brush_plate.as_ref().filter(|plate| !plate.is_postscript()),
+            brush_colors: None,
             mounted_origin: craft_geom::Vec2::ZERO,
             knockout: doc.page_knockout,
             lab_spots: vec![],
             rgb_spots: vec![],
             interpolate: set.standard != Standard::PdfA2b,
             pdf13: set.pdf13(),
+            flattened: false,
+            masked: false,
             translucent_contour: false,
             sweeps: set.standard != Standard::PdfA2b,
             // PDF 1.3 and 1.4 files are written with the PDF 1.4 settings ([`Writer::new`]).
@@ -72,8 +77,12 @@ impl<'a> Exporter<'a> {
             intent: vectorcraft_color::cms::active().settings().intent,
             see_through: HashMap::new(),
             opaque_images: HashMap::new(),
+            repeats_left: None,
             out: Arc::default(),
             convert: true,
+            plain_rgb: false,
+            rich_black: false,
+            ink_colors: false,
             rgb_in_cmyk: RgbInCmyk::default(),
             outline_text: set.advanced.outline_text,
             fonts: HashMap::new(),
@@ -81,6 +90,7 @@ impl<'a> Exporter<'a> {
             layer_index: crate::forms::pdf_layers(doc).iter().enumerate().map(|(i, l)| (address(l.node), i)).collect(),
             in_layer: 0,
             paper: Rect::ZERO,
+            shown: None,
             page_unit: 1.0,
             page_height: 0.0,
             symbol_nodes: 0,
@@ -239,14 +249,26 @@ pub(super) fn cover(s: &mut Surface, page: Rect, level: u8, opacity: f32) {
 /// group of that opacity that, unlike the writer's opacity groups, is not isolated.
 /// The cover is white, so a reader that takes every soft mask as a luminosity mask shows the same.
 pub(super) fn constant_mask(s: &mut Surface, page: Rect, alpha: f32) -> krilla::mask::Mask {
+    alpha_mask(s, |ms| cover(ms, page, 255, alpha))
+}
+
+/// A mask that shows art drawn through it on `s` where `draw` paints, as opaque as `draw` paints there.
+/// `draw` paints in the current drawing space of `s`, in white: a reader that takes every soft mask as
+/// a luminosity mask then shows the same.
+pub(super) fn alpha_mask(s: &mut Surface, draw: impl FnOnce(&mut Surface)) -> krilla::mask::Mask {
     let transform = s.group_transform();
     let mut sb = s.stream_builder();
     let mut ms = Surface::stream(sb.surface());
     ms.push_transform(&transform);
-    cover(&mut ms, page, 255, alpha);
+    draw(&mut ms);
     ms.pop();
     ms.finish();
     krilla::mask::Mask::new(sb.finish(), krilla::mask::MaskType::Alpha)
+}
+
+/// The white that the masks of [`alpha_mask`] are painted in.
+pub(super) fn white() -> krilla::paint::Paint {
+    rgb::Color::new(255, 255, 255).into()
 }
 
 /// A node's address, to tell the very node apart from equal ones.

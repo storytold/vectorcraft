@@ -44,6 +44,8 @@ commands:
                   is_ok/is_some checks, unguarded .all(), no assertion, early returns, unset env
                   gates, constant echoes, exact pixels... (xtask/src/test_lint.rs); --all lists every hit
                   by crate and never fails
+  command-params  check the params texts of the engine's commands: fail on a parameter that a command's
+                  code reads, or a test gives it, and its text does not list
   i18n-report     list the strings each language's catalog lacks, shown in English (fails only on a
                   broken scan; ci runs it too)
   ui-commands     regenerate crates/mcp/src/ui_catalog.rs from desktop UI_COMMANDS; --check fails on drift
@@ -52,7 +54,7 @@ commands:
   wasm            cargo check --target wasm32-unknown-unknown for the wasm-safe crates, the web app and its plug-in worker;
                   a lint warning in a workspace crate fails it
   test            the workspace tests (cargo nextest when installed, else cargo test), then the doctests
-  ci              fmt --check, clippy -D warnings, test, doctests, no-bundled-fonts, no-bundled-fonts-tests, font-folder-tests, pdf-deps, assets, brands, grant-sites, cursors (warnings only), test-lint, ui-commands --check, layers, wasm (stops at first failure)
+  ci              fmt --check, clippy -D warnings, test, doctests, no-bundled-fonts, no-bundled-fonts-tests, font-folder-tests, pdf-deps, assets, brands, grant-sites, cursors (warnings only), test-lint, command-params, ui-commands --check, layers, wasm (stops at first failure)
   ci shard        shard $GATE_SHARD of $GATE_SHARDS of ci's tests (xtask/src/shards.rs): from the
                   nextest archive in $NEXTEST_ARCHIVE_FILE when set, otherwise it builds them and
                   also runs the doctests of its crates
@@ -111,6 +113,7 @@ fn main() -> ExitCode {
         Some("cursors") => cursors::run(&root()),
         Some("grant-sites") => grant_sites::run(&root()),
         Some("test-lint") => test_lint::run(&root(), &rest),
+        Some("command-params") => test_lint::command_reads::run(&root()),
         Some("i18n-report") => cmd_i18n_report(),
         Some("ui-commands") => ui_commands::run(&root(), rest.contains(&"--check")),
         Some("layers") => cmd_layers(),
@@ -949,6 +952,7 @@ fn ci_steps() -> Vec<Step> {
         ("grant-sites", Box::new(|| grant_sites::run(&root()))),
         ("cursors", Box::new(|| cursors::run(&root()))),
         ("test-lint", Box::new(|| test_lint::run(&root(), &[]))),
+        ("command-params", Box::new(|| test_lint::command_reads::run(&root()))),
         ("i18n-report", Box::new(cmd_ci_i18n_report)),
         ("ui-commands", Box::new(|| ui_commands::run(&root(), true))),
         ("layers", Box::new(cmd_layers)),
@@ -1240,7 +1244,8 @@ mod tests {
     fn compiled_and_fresh(stdout: &str) -> (Vec<String>, Vec<String>) {
         let (fresh, compiled): (Vec<_>, Vec<_>) = stdout
             .lines()
-            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .filter(|l| l.starts_with('{'))
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
             .filter(|m| m["reason"] == "compiler-artifact")
             .partition(|m| m["fresh"] == true);
         let names = |ms: Vec<serde_json::Value>| ms.iter().map(|m| m["target"]["name"].as_str().unwrap().to_owned()).collect();

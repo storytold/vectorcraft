@@ -1,32 +1,88 @@
-use std::borrow::Cow;
-
 use super::nodes::{MASK, UNDECODED, doc_path, preserves_stroke_width};
 use super::output::sanitize_id;
 use super::{
     Affine, BezPath, BlendMode, Color, FillLayer, FillRule, GradientKind, GradientPaint, HashMap, ImageBlob, ImageMode, ImageTag, LineCap, LineJoin,
-    LinkedImage, Node, Paint, PathData, Point, Props, Rect, StrokeAlign, StrokeLayer, StrokeSpace, Writer, Written, WrittenShape, base64_encode,
-    blend_css, css, fmt_num, stroke,
+    LinkedImage, Node, Paint, PathData, PatternNesting, Point, Props, Rect, StrokeAlign, StrokeLayer, StrokeSpace, Writer, Written, WrittenShape,
+    base64_encode, blend_css, css, fmt_num, stroke,
 };
+use std::borrow::Cow;
+use vectorcraft_doc::pattern::{MAX_TILE_DEPTH, NESTED_WARNING};
+use vectorcraft_doc::symbol_overrides::dynamic_art;
+use vectorcraft_doc::{NodeKind, PatternDef, StandIn, SymbolBoxes};
 
-/// Image `b` as SVG viewers show it: PNG, JPEG, GIF, WebP and SVG as they are, other formats (a
-/// CMYK TIFF) as PNG.
-fn web_image(b: &ImageBlob) -> std::borrow::Cow<'_, ImageBlob> {
-    use std::borrow::Cow;
+/// The warning for embedded CMYK images.
+const CMYK_IMAGES: &str = "SVG has only RGB colors: CMYK images are written as sRGB";
+/// The warning for CMYK images the file only links to.
+const CMYK_LINKS: &str = "SVG links to CMYK images: browsers show them in other colors or not at all. Embed the images to write them as sRGB";
+
+/// CMYK image `b` in sRGB, with the colors the canvas shows ([`vectorcraft_render::cmyk_rgba`]):
+/// a JPEG stays a JPEG, as a photo is many times larger as PNG; other images become PNG. `None`
+/// for other images and when its inks can't be read.
+fn cmyk_web_image(b: &ImageBlob, embedded: bool) -> Option<ImageBlob> {
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType};
+    let (width, height, mut data) = vectorcraft_render::cmyk_rgba(b, embedded)?;
+    let opaque = data.as_chunks::<4>().0.iter().all(|p| p[3] == 255);
+    if opaque {
+        // The RGB samples move up in place.
+        for i in 0..data.len() / 4 {
+            data.copy_within(4 * i..4 * i + 3, 3 * i);
+        }
+        data.truncate(data.len() / 4 * 3);
+    }
+    let layout = if opaque { ChannelLayout::Rgb } else { ChannelLayout::Rgba };
+    let image = Image::from_raw(width, height, layout, SampleType::U8, data).ok()?;
+    if vectorcraft_doc::cmyk::jpeg_components(&b.bytes).is_some() {
+        // The samples were compressed once already: high quality with whole chroma adds little loss.
+        let opts = EncodeOptions { jpeg_quality: 95, jpeg_chroma_subsampling: false, ..EncodeOptions::default() };
+        return Some(ImageBlob::new("image/jpeg", craft_image_codecs::encode(&image, Format::Jpeg, &opts).ok()?));
+    }
+    Some(ImageBlob::png(craft_image_codecs::encode(&image, Format::Png, &EncodeOptions::default()).ok()?))
+}
+
+/// Image `b` as SVG viewers show it: PNG, JPEG, GIF, WebP and SVG as they are, other formats as
+/// PNG.
+fn web_image(b: &ImageBlob) -> Cow<'_, ImageBlob> {
     if matches!(b.mime.as_str(), "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp" | "image/svg+xml") {
         return Cow::Borrowed(b);
     }
-    let png = craft_image_codecs::decode(&b.bytes).ok().and_then(|img| {
-        let raw = craft_image_codecs::Image::from_raw(
-            img.width(),
-            img.height(),
-            craft_image_codecs::ChannelLayout::Rgba,
-            craft_image_codecs::SampleType::U8,
-            img.to_rgba8(),
-        )
-        .ok()?;
+    #[cfg(test)]
+    web_image_tests::CONVERTED.set(web_image_tests::CONVERTED.get() + 1);
+    let png = vectorcraft_doc::decode::decode_stored(&b.bytes, &Default::default()).ok().and_then(|mut img| {
+        let raw = if in_own_profile(&img) {
+            // Only the samples and their profile go into the PNG.
+            img.meta = Default::default();
+            img.cicp = None;
+            img
+        } else {
+            craft_image_codecs::Image::from_raw(
+                img.width(),
+                img.height(),
+                craft_image_codecs::ChannelLayout::Rgba,
+                craft_image_codecs::SampleType::U8,
+                img.to_rgba8(),
+            )
+            .ok()?
+        };
         craft_image_codecs::encode(&raw, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).ok()
     });
     png.map_or(Cow::Borrowed(b), |png| Cow::Owned(ImageBlob::png(png)))
+}
+
+/// Whether the canvas converts the gray or RGB samples of `img` to sRGB from the ICC profile its
+/// file embeds ([`vectorcraft_doc::source_icc::source_profile`]). [`web_image`] writes such an image
+/// with its own samples and that profile, which viewers convert from, as they do for the tagged
+/// PNG and JPEG files it passes on. An sRGB profile, one the canvas can't use, one of another color
+/// space and that of floating-point gray samples, which the canvas draws as RGB numbers, are left
+/// out.
+fn in_own_profile(img: &craft_image_codecs::Image) -> bool {
+    let layout = img.layout();
+    let gray = layout.is_gray() && !img.sample_type().is_float();
+    if !gray && !layout.is_rgb() {
+        return false;
+    }
+    let white: &[f32] = if gray { &[1.0] } else { &[1.0; 3] };
+    vectorcraft_doc::source_icc::source_profile(img.icc.as_deref(), !gray)
+        .is_some_and(|profile| profile.to_srgb(white, vectorcraft_color::cms::Intent::RelativeColorimetric).is_some())
 }
 
 /// The usual file extension of an image MIME type.
@@ -216,11 +272,11 @@ impl Writer<'_> {
         let ImageTag { name, size, aspect, href } = image;
         let id = self.id_attr(n);
         let transform = self.matrix(self.xf * im.xf);
-        // The node's own Pixelated setting is written as it is. A black-and-white one (a 1-bit
-        // image mask) keeps hard pixels too, as the renderer and PDF export draw it
-        // ([`css::hard_pixels`]).
-        let pixelated = if n.extras().pixelated { " image-rendering=\"pixelated\"" } else { "" };
-        let hard = if bilevel && pixelated.is_empty() { css::hard_pixels(self.tiny()) } else { vec![] };
+        // A black-and-white image (a 1-bit image mask) keeps hard pixels, as the renderer and PDF
+        // export draw it, with or without the node's own Pixelated setting ([`css::hard_pixels`]).
+        // Another's setting is written as it is.
+        let pixelated = if n.extras().pixelated && !bilevel { " image-rendering=\"pixelated\"" } else { "" };
+        let hard = if bilevel { css::hard_pixels(self.tiny()) } else { vec![] };
         self.note_color(&color, swatch);
         if self.tiny() || opaque {
             let mut props = css::transparency(n);
@@ -250,19 +306,33 @@ impl Writer<'_> {
     }
 
     /// The `href` of image `im`: its file with [`ImageMode::Link`] (or when its pixels are
-    /// missing), else its bytes. `None` when it has neither.
-    pub(super) fn image_href(&mut self, im: &vectorcraft_doc::ImageObject) -> Option<String> {
+    /// missing), else its bytes, a CMYK image's converted to sRGB as the canvas shows them (through
+    /// its own profile with `embedded`). `None` when it has neither.
+    pub(super) fn image_href(&mut self, im: &vectorcraft_doc::ImageObject, embedded: bool) -> Option<String> {
         if let Some(link) = self.external_image_link(im) {
             return Some(link.path.clone());
         }
         let blob = self.doc.image_blob(im).filter(|b| !b.bytes.is_empty())?;
+        if blob.is_cmyk() {
+            // SVG Source only names its images, so none is converted for it.
+            if self.opts.editor_markers {
+                return Some(self.blob_href(blob));
+            }
+            if let Some(image) = cmyk_web_image(blob, embedded) {
+                self.warn(CMYK_IMAGES);
+                return Some(self.blob_href(&image));
+            }
+        }
         Some(self.blob_href(&web_image(blob)))
     }
 
     /// Report that image object `im` is written: each object that shows it, also those that share
     /// one `<image>`.
-    pub(super) fn note_image(&self, im: &vectorcraft_doc::ImageObject) {
+    pub(super) fn note_image(&mut self, im: &vectorcraft_doc::ImageObject) {
         if let Some(link) = self.external_image_link(im) {
+            if self.doc.image_blob(im).is_some_and(ImageBlob::is_cmyk) {
+                self.warn(CMYK_LINKS);
+            }
             if let Some(observe) = self.observe_image {
                 observe(self.doc, &im.key, super::ImageSource::External { link, blob: self.doc.image_blob(im) });
             }
@@ -286,15 +356,42 @@ impl Writer<'_> {
     /// A fill or stroke value. Gradients resolve unset geometry against `bounds` (the space
     /// [`Self::xf`] maps into user space, as the renderer does).
     pub(super) fn paint(&mut self, p: &Paint, bounds: Option<Rect>) -> String {
-        match p {
+        self.paint_at_opacity(p, bounds, 1.0).0
+    }
+
+    /// [`Self::paint`] for a fill or stroke of `opacity`, with the opacity to write: less when a
+    /// pattern nested too deep is written as one color that isn't opaque.
+    pub(super) fn paint_at_opacity(&mut self, p: &Paint, bounds: Option<Rect>, opacity: f32) -> (String, f32) {
+        let paint = match p {
             Paint::None => "none".into(),
-            Paint::Pattern { pattern, xf } => match self.pattern_def(pattern, *xf) {
-                Some(id) => format!("url(#{id})"),
-                None => "none".into(),
-            },
+            Paint::Pattern { pattern, xf } => {
+                let doc = self.doc;
+                if let Some(def) = doc.pattern(pattern).filter(|def| def.nests_too_deep(*xf, self.pattern_nest)) {
+                    return self.one_paint_pattern(def, opacity);
+                }
+                match self.pattern_def(pattern, *xf) {
+                    Some(id) => format!("url(#{id})"),
+                    None => "none".into(),
+                }
+            }
             Paint::Solid { color, swatch, .. } => self.hex(color, swatch.as_deref()),
             Paint::Gradient(g) => format!("url(#{})", self.gradient_def(g, bounds.unwrap_or(Rect::new(0.0, 0.0, 1.0, 1.0)))),
+        };
+        (paint, opacity)
+    }
+
+    /// The one paint of `def`, which is nested too deep for its tiles, for a fill or stroke of
+    /// `opacity` ([`PatternDef::stand_in_paint`]): gray for art without a color to take.
+    fn one_paint_pattern(&mut self, def: &PatternDef, opacity: f32) -> (String, f32) {
+        self.pattern_reach = MAX_TILE_DEPTH + 1;
+        let doc = self.doc;
+        let brushes = vectorcraft_brush::BrushLookup::default();
+        let found = def.stand_in_paint(false, &|st| brushes.stroke(doc, st).is_some());
+        let found = found.unwrap_or_else(|| StandIn::plain(Paint::solid(Color::gray(0.5))));
+        if !found.paint.is_none() {
+            self.warn(NESTED_WARNING);
         }
+        (self.paint(&found.paint, None), opacity * found.opacity)
     }
 
     /// A `<pattern>` def for pattern `name` placed by `xf`: one period (super-tile) of the tiling,
@@ -304,14 +401,20 @@ impl Writer<'_> {
         let def = doc.pattern(name)?;
         let m = self.xf * xf;
         let key = format!("{name}|{}|{:?}", self.decimals, m.as_coeffs());
-        if let Some(id) = self.patterns.get(&key) {
+        let nest = self.pattern_nest;
+        if let Some((id, nesting)) = self.patterns.get(&key).and_then(|defs| defs.iter().find(|(_, nesting)| nesting.serves(nest))) {
+            self.pattern_reach = self.pattern_reach.max(nest + nesting.levels);
             return Some(id.clone());
         }
-        if self.pattern_nest > 4 {
+        // Only a pattern that paints nothing gets here this deep.
+        if nest >= MAX_TILE_DEPTH {
             return None;
         }
+        if self.tiny() {
+            self.warn("SVG Tiny 1.2 has no patterns: viewers limited to it leave out pattern fills and strokes");
+        }
         let id = self.fresh_id("pattern");
-        self.patterns.insert(key, id.clone());
+        let reach = std::mem::replace(&mut self.pattern_reach, nest + 1);
         let (pw, ph) = def.period();
         let (saved_body, saved_xf, saved_depth) = (std::mem::take(&mut self.body), self.xf, self.depth);
         // The instances around the painted object leave the tile as it is.
@@ -320,19 +423,31 @@ impl Writer<'_> {
         let saved_stroke_space = std::mem::take(&mut self.stroke_space);
         let enclosing_filter = std::mem::take(&mut self.filter_context);
         let masks = std::mem::take(&mut self.masks);
+        // The region of a mask that a clipping path's parts share doesn't cover the tile's art.
+        let shared_masks = std::mem::take(&mut self.shared_masks);
+        // The tile takes no part in a knockout group around the object.
+        let knockout = std::mem::take(&mut self.knockout);
         self.depth = 3;
         let suppressed = std::mem::replace(&mut self.suppress_identity, false);
         self.pattern_nest += 1;
+        // The tile is its own picture: no knockout mask is around its art.
+        let saved_levels = std::mem::take(&mut self.knockout_levels);
         for o in def.offsets_covering(Rect::new(0.0, 0.0, pw, ph)) {
             self.xf = def.instance_xf(o);
             for a in &def.art {
                 self.node(a);
             }
         }
+        self.knockout_levels = saved_levels;
         self.pattern_nest -= 1;
+        let nesting = PatternNesting { at: nest, levels: self.pattern_reach - nest };
+        self.pattern_reach = self.pattern_reach.max(reach);
+        self.patterns.entry(key).or_default().push((id.clone(), nesting));
         self.masks = masks;
+        self.shared_masks = shared_masks;
         self.filter_context = enclosing_filter;
         self.suppress_identity = suppressed;
+        self.knockout = knockout;
         let content = std::mem::replace(&mut self.body, saved_body);
         self.xf = saved_xf;
         self.instance_xf = saved_instance_xf;
@@ -442,10 +557,10 @@ impl Writer<'_> {
 
     pub(super) fn fill_props(&mut self, f: &FillLayer, rule: FillRule, bounds: Option<Rect>, p: &mut Props) {
         self.note_sources(&f.paint, &f.source_inks);
-        let paint = self.paint(&f.paint, bounds);
+        let (paint, opacity) = self.paint_at_opacity(&f.paint, bounds, f.opacity);
         p.push(("fill", paint));
-        if f.opacity < 1.0 {
-            p.push(("fill-opacity", fmt_num(f.opacity as f64, 3)));
+        if opacity < 1.0 {
+            p.push(("fill-opacity", fmt_num(f64::from(opacity), 3)));
         }
         if rule == FillRule::EvenOdd {
             p.push(("fill-rule", "evenodd".into()));
@@ -454,10 +569,10 @@ impl Writer<'_> {
 
     pub(super) fn stroke_props(&mut self, s: &StrokeLayer, width: f64, bounds: Option<Rect>, p: &mut Props) {
         self.note_sources(&s.paint, &s.source_inks);
-        let paint = self.paint(&s.paint, bounds);
+        let (paint, opacity) = self.paint_at_opacity(&s.paint, bounds, s.opacity);
         p.push(("stroke", paint));
-        if s.opacity < 1.0 {
-            p.push(("stroke-opacity", fmt_num(s.opacity as f64, 3)));
+        if opacity < 1.0 {
+            p.push(("stroke-opacity", fmt_num(f64::from(opacity), 3)));
         }
         if (width - 1.0).abs() > 1e-9 {
             p.push(("stroke-width", self.num(width)));
@@ -477,7 +592,7 @@ impl Writer<'_> {
             LineJoin::Bevel => p.push(("stroke-linejoin", "bevel".into())),
         }
         if let Some(d) = &s.dash
-            && d.is_dashed()
+            && d.is_drawn()
         {
             p.push(("stroke-dasharray", d.pattern.iter().map(|v| self.num(*v)).collect::<Vec<_>>().join(" ")));
             if d.offset != 0.0 {
@@ -488,29 +603,10 @@ impl Writer<'_> {
 
     /// The placement used to outline a stroke before mapping it back to writer space.
     pub(super) fn stroke_plan_xf(&self) -> Affine {
-        let xf = self.stroke_instance_xf;
         match self.stroke_space {
-            StrokeSpace::Placed => xf,
-            // As on the canvas, the placed and scaled stroke decides which lobes are left out,
-            // under a uniform scale too.
-            StrokeSpace::Inline if stroke::trims_inner_lobes() => xf,
-            StrokeSpace::Inline | StrokeSpace::Text => Affine::IDENTITY,
+            StrokeSpace::Placed => self.stroke_instance_xf,
+            StrokeSpace::Text => Affine::IDENTITY,
         }
-    }
-
-    /// Scale inline strokes as node placement does. Arrowhead percentages stay relative to weight.
-    pub(super) fn placed_stroke<'s>(&self, st: &'s StrokeLayer, xf: Affine) -> Cow<'s, StrokeLayer> {
-        let mut placed = Cow::Borrowed(st);
-        if self.stroke_space == StrokeSpace::Inline
-            && let Some(scale) = vectorcraft_doc::Scaling::factor(xf)
-        {
-            let st = placed.to_mut();
-            st.width *= scale;
-            if let Some(dash) = &mut st.dash {
-                dash.scale(scale);
-            }
-        }
-        placed
     }
 
     /// How stroke `st` is written (`bp`: the shape in document space, built on first use from
@@ -530,9 +626,8 @@ impl Writer<'_> {
         }
         let bp = bp.get_or_insert_with(|| doc_path(paths));
         let doc = self.doc;
-        let brushes = self.brushes.get_or_insert_with(|| vectorcraft_brush::library(doc));
-        match st.brush.as_deref().and_then(|name| brushes.iter().find(|b| b.name == name)) {
-            Some(b) => StrokePlan::Brush { art: vectorcraft_brush::stroke_pieces(doc, b, bp, st) },
+        match self.brushes.stroke(doc, st) {
+            Some(b) => StrokePlan::Brush { art: vectorcraft_brush::stroke_pieces(doc, &b, bp, st) },
             None => self.outline_plan(st, original, bp, rule),
         }
     }
@@ -540,10 +635,9 @@ impl Writer<'_> {
     fn outline_plan(&mut self, st: &StrokeLayer, original: &StrokeLayer, bp: &BezPath, rule: FillRule) -> StrokePlan {
         // Place the centerline before testing for lobes. Map outlines back for paint and clips.
         let xf = self.stroke_plan_xf();
-        let inline = self.stroke_space == StrokeSpace::Inline;
         if stroke::trims_inner_lobes() && !preserves_stroke_width(xf) {
             if vectorcraft_doc::node::flattens(xf) || !xf.inverse().is_finite() {
-                if stroke::loses_inner_lobe(bp, st) || (xf.is_finite() && stroke::loses_inner_lobe(&(xf * bp), &self.placed_stroke(original, xf))) {
+                if stroke::loses_inner_lobe(bp, st) || (xf.is_finite() && stroke::loses_inner_lobe(&(xf * bp), original)) {
                     self.warn("Stroke trimming was skipped under a nearly flat transform.");
                 }
                 let written = stroke::with_trim_inner_lobes(false, || stroke::for_writer(bp, rule, st));
@@ -551,20 +645,8 @@ impl Writer<'_> {
             }
             let placed = xf * bp;
             // The placed centerline determines which side each original profile width goes on.
-            let placed_st = self.placed_stroke(original, xf);
-            if stroke::loses_inner_lobe(&placed, &placed_st) || stroke::loses_inner_lobe(bp, st) {
-                let mut stroke = stroke::for_writer(&placed, rule, &placed_st);
-                if inline && let WrittenShape::Stroke { width } = stroke.shape {
-                    // A lobe can disappear after placement. Keep the placed outline.
-                    let outline = match stroke::written_region(&PathData::from_bezpath(&placed), rule, &placed_st) {
-                        Some(region) => {
-                            stroke.side = None;
-                            region.to_bezpath()
-                        }
-                        None => stroke::line_outline(&placed, &placed_st, width, stroke::OUTLINE_TOL),
-                    };
-                    stroke.shape = WrittenShape::Fill(vec![outline]);
-                }
+            if stroke::loses_inner_lobe(&placed, original) || stroke::loses_inner_lobe(bp, st) {
+                let mut stroke = stroke::for_writer(&placed, rule, original);
                 if let WrittenShape::Fill(outlines) = &mut stroke.shape {
                     let local = xf.inverse();
                     for outline in outlines {
@@ -583,7 +665,7 @@ impl Writer<'_> {
         match side {
             None | Some(StrokeAlign::Center) => String::new(),
             Some(StrokeAlign::Inside) => {
-                let cid = self.fresh_id("clip-path");
+                let cid = self.clip_path_id();
                 let r = if rule == FillRule::EvenOdd { " clip-rule=\"evenodd\"" } else { "" };
                 self.def(1, &format!("<clipPath id=\"{cid}\">"));
                 self.def(2, &format!("<path d=\"{d}\"{r}/>"));
@@ -592,7 +674,7 @@ impl Writer<'_> {
             }
             Some(StrokeAlign::Outside) if self.tiny() => {
                 // No masks: clipped by everything around the shape instead.
-                let cid = self.fresh_id("clip-path");
+                let cid = self.clip_path_id();
                 let b = self.xf.transform_rect_bbox(reach).inflate(1.0, 1.0);
                 let (x0, y0, x1, y1) = (self.num(b.x0), self.num(b.y0), self.num(b.x1), self.num(b.y1));
                 self.def(1, &format!("<clipPath id=\"{cid}\">"));
@@ -633,12 +715,12 @@ impl Writer<'_> {
     /// stroke: an `<image>` over its painted box and over `area` (a stroke's outline, whose miters,
     /// caps and arrowheads can reach past the box), clipped to `clip` (outlines in user space
     /// filled by `rule`), in a group with `props` and the `side` attribute. A freeform gradient's
-    /// image covers the painted box only. A freeform gradient's colour
-    /// field, which SVG can't express, is sampled as the canvas samples it (at twice the box's size
-    /// in points); a linear, radial, conic or diamond gradient at the document's raster effects resolution
-    /// (at most [`MAX_GRADIENT_PX`] a side), with dither's noise on a fill and two spot inks side by
-    /// side printed over each other ([`vectorcraft_doc::inks::shown_gradient_paint`]). Nothing is
-    /// written for an empty box.
+    /// color field, which SVG can't express, is sampled as the canvas samples it (at twice the box's
+    /// size in points), its colors at the box's edge running on past the box ([`freeform_pixels`]);
+    /// a linear, radial, conic or diamond gradient is sampled at the document's raster effects
+    /// resolution (at most [`MAX_GRADIENT_PX`] a side), with dither's noise on a fill and two spot
+    /// inks side by side printed over each other ([`vectorcraft_doc::inks::shown_gradient_paint`]).
+    /// Nothing is written for an empty box.
     ///
     /// A conic gradient (SVG has none) with opaque stops that isn't drawn as pixels is written as
     /// [`CONIC_WEDGES`] solid wedges around its center in the same clip group instead, each
@@ -663,12 +745,11 @@ impl Writer<'_> {
         side: &str,
         fill: bool,
     ) {
-        use vectorcraft_color::freeform::{grid_size, painted_box, spread_scale};
-        let Some(b) = painted_box(bounds) else { return };
+        let Some(b) = vectorcraft_color::freeform::painted_box(bounds) else { return };
         let freeform = g.gradient.kind == GradientKind::Freeform;
-        // The box the paint covers: the painted box, and a stroke's outline, whose miters, caps
-        // and arrowheads can reach past it (a freeform gradient's field covers the painted box).
-        let cover = if freeform { b } else { Some(b.union(area.abs())).filter(|r| r.is_finite()).unwrap_or(b) };
+        // The box the paint covers: the painted box, and a stroke's outline, which reaches past it
+        // with an outside stroke's outer band, miters, caps and arrowheads.
+        let mut cover = Some(b.union(area.abs())).filter(|r| r.is_finite()).unwrap_or(b);
         let conic = g.gradient.kind == GradientKind::Conic;
         let opaque = g.gradient.stops.iter().all(|s| s.opacity >= 1.0);
         let wedges = conic && !g.draws_as_pixels(fill) && opaque;
@@ -683,10 +764,9 @@ impl Writer<'_> {
             None
         } else {
             let (rgba, cols, rows): (Vec<u8>, u16, u16) = if freeform {
-                let (cols, rows) = grid_size(b, 2.0 * b.width().max(b.height()));
-                let field = g.freeform_on(b).model_field(spread_scale(b));
-                let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-                (field.display_grid(b, cols, rows).flat_map(|([r, g, bl], a)| [q(r), q(g), q(bl), q(a)]).collect(), cols, rows)
+                let (rgba, cols, rows, covered) = freeform_pixels(g, b, cover);
+                cover = covered;
+                (rgba, cols, rows)
             } else {
                 let k = self.doc.raster_effects_ppi / 72.0;
                 let along = |len: f64| (len * k).ceil().clamp(1.0, MAX_GRADIENT_PX) as u16;
@@ -719,7 +799,7 @@ impl Writer<'_> {
         };
         // Written as an image or as wedges: the gradient's colors reach the file in sRGB.
         self.note_gradient_paint(g);
-        let cid = self.fresh_id("clip-path");
+        let cid = self.clip_path_id();
         let r = if rule == FillRule::EvenOdd { " clip-rule=\"evenodd\"" } else { "" };
         self.def(1, &format!("<clipPath id=\"{cid}\">"));
         for d in clip {
@@ -886,6 +966,8 @@ impl Writer<'_> {
     /// like them.
     pub(super) fn filtered(&mut self, n: &Node) {
         let mut inner = n.clone();
+        // The Transform effects left keep the reference points they have with the raster effects.
+        vectorcraft_effects::pin_transforms(&mut inner);
         inner.appearance.effects.retain(|e| !vectorcraft_effects::is_raster(&e.id));
         // An SVG filter's user-space coordinates are the document's from the effect's origin: the
         // object is written in them, in a group that moves it where the rest of the art goes. A
@@ -910,7 +992,8 @@ impl Writer<'_> {
         // element after its filter, so they go on the outermost filter's group. Without one they
         // stay on the object.
         let mut fade = Some(css::transparency(n).into_iter().filter(|(k, _)| matches!(*k, "opacity" | "mix-blend-mode")).collect());
-        let (opened, live_filter_written) = self.open_filters(n, &n.appearance.effects, &mut fade);
+        let mixes = self.wrapper_mixes(n);
+        let (opened, live_filter_written) = self.open_filters(n, &n.appearance.effects, &mut fade, mixes);
         if fade.is_none() {
             inner.opacity = 1.0;
             inner.blend = BlendMode::Normal;
@@ -938,24 +1021,28 @@ impl Writer<'_> {
 
     /// Open one `<g filter>` per visible raster effect of `effects` (an object's, or one fill or
     /// stroke's) on `n`, outermost last effect. The outermost one takes `fade`, the opacity and
-    /// blend mode of `n` ([`Self::open_filter`]); it is left when no filter is written. Returns how
-    /// many groups to close and whether a live SVG filter was written.
-    pub(super) fn open_filters(&mut self, n: &Node, effects: &[vectorcraft_doc::Effect], fade: &mut Option<Props>) -> (usize, bool) {
+    /// blend mode of `n` ([`Self::open_filter`]); it is left when no filter is written. Each has
+    /// the attribute `mixes` ([`Self::wrapper_mixes`]). Returns how many groups to close and whether a live
+    /// SVG filter was written.
+    pub(super) fn open_filters(&mut self, n: &Node, effects: &[vectorcraft_doc::Effect], fade: &mut Option<Props>, mixes: &str) -> (usize, bool) {
         use vectorcraft_effects::RasterFx;
-        let fx = vectorcraft_effects::raster_effects(effects);
+        let fx = vectorcraft_effects::raster_effects_of(effects, n.id.0);
         if self.tiny() {
             if !fx.is_empty() {
                 self.warn("SVG Tiny 1.2 has no filters: shadows, glows, blurs and feathers are left out");
             }
             return (0, false);
         }
-        let bounds = n.visual_bounds_with(&self.symbol_lookup.unmeasured());
+        let symbols = self.symbol_lookup.unmeasured();
+        let bounds = n.visual_bounds_with(&symbols);
         // An Outer Glow's silhouette grows by a quarter of a pixel of the document's raster grid first.
         let grow = 18.0 / self.doc.raster_ppi();
         let reach: f64 =
             fx.iter().map(|f| f.outset(bounds.unwrap_or_default()) + if matches!(f, RasterFx::OuterGlow { .. }) { grow } else { 0.0 }).sum::<f64>()
                 + 2.0;
-        let region = bounds.map(|b| self.xf.transform_rect_bbox(b).inflate(reach, reach));
+        // The region also holds what the type in the object paints past its bounds.
+        let past = if fx.is_empty() { 0.0 } else { vectorcraft_effects::type_reach_within(&symbols, n) };
+        let region = bounds.map(|b| self.xf.transform_rect_bbox(b.inflate(past, past)).inflate(reach, reach));
         let mut opened = 0;
         let mut live_filter_written = false;
         // An SVG filter that is the object's last effect is written as it is ([`Self::filtered`]).
@@ -974,26 +1061,33 @@ impl Writer<'_> {
                 // Its box in the filter's user space: in a turned or skewed one, the box of the
                 // object's geometry turned into it, grown by what its strokes and other paint add
                 // around it in the document: a square that far to each side, as it measures in
-                // user space along each axis (a miter corner reaches that far along both).
+                // user space along each axis (a miter corner reaches that far along both). What type
+                // paints past its box is measured where it is, in user space.
                 let symbols = self.symbol_lookup.unmeasured();
-                let visual = input.visual_bounds_with(&symbols).unwrap_or_default();
+                let mut left = MAX_BOX_OBJECTS;
                 let user_box = if sf.moves_only() {
-                    visual - sf.origin()
+                    let visual = if sf.measured() { box_with_type(&symbols, &input, None, &mut left) } else { input.visual_bounds_with(&symbols) };
+                    visual.unwrap_or_default() - sf.origin()
                 } else {
+                    let visual = input.visual_bounds_with(&symbols).unwrap_or_default();
                     let geometric = input.geometric_bounds_with(&symbols).unwrap_or(visual);
                     let margin = [geometric.x0 - visual.x0, geometric.y0 - visual.y0, visual.x1 - geometric.x1, visual.y1 - geometric.y1]
                         .into_iter()
                         .fold(0.0, f64::max);
                     let to_user = sf.to_doc().inverse();
+                    let type_box = (sf.measured() && vectorcraft_effects::type_reach_within(&symbols, &input) > 0.0)
+                        .then(|| box_with_type(&symbols, &input, Some((to_user, false)), &mut left))
+                        .flatten();
                     input.transform(to_user, false);
                     let [a, b, c, d, _, _] = to_user.as_coeffs();
                     let turned = input.geometric_bounds_with(&symbols).unwrap_or_default();
-                    turned.inflate(margin * (a.abs() + c.abs()), margin * (b.abs() + d.abs()))
+                    let painted = turned.inflate(margin * (a.abs() + c.abs()), margin * (b.abs() + d.abs()));
+                    type_box.map_or(painted, |b| painted.union(b))
                 };
                 let def = sf.written_xml(user_box).and_then(|xml| vectorcraft_effects::svg_filter::with_id(&xml, &fid));
                 if let Some(def) = &def {
                     self.def(1, def);
-                    self.open_filter(n, &fid, fade.take());
+                    self.open_filter(n, &fid, fade.take(), mixes);
                     live_filter_written = true;
                     opened += 1;
                 }
@@ -1102,7 +1196,7 @@ impl Writer<'_> {
                 _ => String::new(),
             };
             self.def(1, &format!("<filter id=\"{fid}\"{region_attr}{mode} color-interpolation-filters=\"sRGB\">{body}</filter>"));
-            self.open_filter(n, &fid, fade.take());
+            self.open_filter(n, &fid, fade.take(), mixes);
             opened += 1;
         }
         (opened, live_filter_written)
@@ -1110,7 +1204,7 @@ impl Writer<'_> {
 
     /// Open the group of filter `fid` on `n`. `fade` is the opacity and blend mode of `n` when this
     /// group holds them; SVG Source finds the object's opacity by the marker on it.
-    fn open_filter(&mut self, n: &Node, fid: &str, fade: Option<Props>) {
+    fn open_filter(&mut self, n: &Node, fid: &str, fade: Option<Props>, mixes: &str) {
         let mut attrs = String::new();
         if let Some(props) = fade {
             if self.opts.editor_markers && !self.anonymous && !self.suppress_identity {
@@ -1118,7 +1212,7 @@ impl Writer<'_> {
             }
             attrs.push_str(&self.attrs(&props));
         }
-        self.line(&format!("<g filter=\"url(#{fid})\"{attrs}>"));
+        self.line(&format!("<g filter=\"url(#{fid})\"{mixes}{attrs}>"));
         self.depth += 1;
     }
 
@@ -1132,6 +1226,48 @@ impl Writer<'_> {
 
 /// Most pixels along a side of a linear, radial, conic or diamond gradient's image.
 const MAX_GRADIENT_PX: f64 = 4096.0;
+
+/// Most pixels along a side of a freeform gradient's image.
+const MAX_FREEFORM_PX: f64 = 1024.0;
+
+/// The straight RGBA pixels of freeform gradient `g`, placed on the painted box `b`, over `cover`
+/// (which holds `b`), with their columns and rows and the box they cover. The pixels are the cells
+/// of the grid the canvas samples on `b` at two pixels a point, and whole cells of that size past
+/// `b`, where the edge cells' colors run on as the canvas pads them: the box they cover can reach
+/// up to a cell past `cover` on each side. Along a side that would take more than
+/// [`MAX_FREEFORM_PX`], that many larger pixels cover `cover` itself.
+fn freeform_pixels(g: &GradientPaint, b: Rect, cover: Rect) -> (Vec<u8>, u16, u16, Rect) {
+    use vectorcraft_color::freeform::{grid_size, spread_scale};
+    let (cols, rows) = grid_size(b, 2.0 * b.width().max(b.height()));
+    let (cell_w, cell_h) = (b.width() / f64::from(cols), b.height() / f64::from(rows));
+    // The centers of the box's edge cells.
+    let edge = b.inflate(-cell_w / 2.0, -cell_h / 2.0);
+    // The pixels along a side and where they start and end: `cells` of `cell` from `lo` to `hi`,
+    // and those that reach `from` before and `to` after them. A whole number of cells stays that
+    // number when the division rounds up.
+    let along = |cells: u16, cell: f64, (lo, hi): (f64, f64), (from, to): (f64, f64)| {
+        let past = |len: f64| (len / cell - 1e-6).ceil().max(0.0);
+        let (before, after) = (past(lo - from), past(to - hi));
+        let n = before + f64::from(cells) + after;
+        if n > MAX_FREEFORM_PX { (MAX_FREEFORM_PX as u16, from, to) } else { (n as u16, lo - before * cell, hi + after * cell) }
+    };
+    let (cols, x0, x1) = along(cols, cell_w, (b.x0, b.x1), (cover.x0, cover.x1));
+    let (rows, y0, y1) = along(rows, cell_h, (b.y0, b.y1), (cover.y0, cover.y1));
+    let cover = Rect::new(x0, y0, x1, y1);
+    let (w, h) = (cover.width() / f64::from(cols), cover.height() / f64::from(rows));
+    let field = g.freeform_on(b).model_field(spread_scale(b));
+    let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let mut rgba = Vec::with_capacity(usize::from(cols) * usize::from(rows) * 4);
+    for row in 0..rows {
+        let y = (cover.y0 + (f64::from(row) + 0.5) * h).clamp(edge.y0, edge.y1);
+        for col in 0..cols {
+            let x = (cover.x0 + (f64::from(col) + 0.5) * w).clamp(edge.x0, edge.x1);
+            let ([red, green, blue], a) = field.display_sample(Point::new(x, y));
+            rgba.extend([q(red), q(green), q(blue), q(a)]);
+        }
+    }
+    (rgba, cols, rows, cover)
+}
 
 /// Wedges a conic gradient with opaque stops is written as: one a degree.
 const CONIC_WEDGES: usize = 360;
@@ -1175,9 +1311,274 @@ fn live_svg_filter(effects: &[vectorcraft_doc::Effect]) -> Option<vectorcraft_ef
     }
 }
 
+/// The most objects that the symbol instances and live objects in one filtered object may expand to
+/// while its box is measured ([`box_with_type`]). Nesting can multiply them.
+const MAX_BOX_OBJECTS: usize = 65_536;
+
+/// The visual box of `n`, holding what the type in it draws past that box
+/// ([`vectorcraft_effects::type_reach_within`]): the type is measured by its glyph outlines, in
+/// the art of symbol instances and live objects too. Of a clip group or clipping layer only the
+/// clipping path counts. `left` is how many more objects symbol instances and live objects, those
+/// nested in them included, may expand to. The boxes of the first one that needs more and of all
+/// after it grow by the conservative reach instead. Type itself uses none of them.
+///
+/// With `to`, the box in the space its map takes the document to, and only of the objects that hold
+/// type painting past its box. The flag in `to` says that `n` is the outlines of such an object,
+/// which count whole.
+fn box_with_type(symbols: &SymbolBoxes, n: &Node, to: Option<(Affine, bool)>, left: &mut usize) -> Option<Rect> {
+    use vectorcraft_doc::live::{is_live, with_placement_work};
+    let visual = n.visual_bounds_with(symbols);
+    let reach = vectorcraft_effects::type_reach_within(symbols, n);
+    if reach == 0.0 {
+        return match to {
+            None => visual,
+            Some((_, false)) => None,
+            Some((to, true)) => painted_box_in(symbols, n, to),
+        };
+    }
+    let base = if to.is_some() { None } else { visual };
+    let members = match &n.kind {
+        NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } if !children.is_empty() => {
+            let clip = box_with_type(symbols, &vectorcraft_effects::clipping_type(&children[0]), to, left);
+            return craft_geom::union_opt(base, clip);
+        }
+        NodeKind::Group { .. } | NodeKind::Layer { .. } => n.drawn_children().collect(),
+        _ => vec![],
+    };
+    if !members.is_empty() {
+        return members.into_iter().fold(base, |b, c| craft_geom::union_opt(b, box_with_type(symbols, c, to, left)));
+    }
+    let drawn = if matches!(&n.kind, NodeKind::SymbolInstance { .. }) || is_live(n) {
+        let grown = visual.map(|b| b.inflate(reach, reach)).map(|b| to.map_or(b, |(to, _)| to.transform_rect_bbox(b)));
+        if *left == 0 {
+            return grown;
+        }
+        let expanded = with_placement_work(left, || {
+            let drawn = outlined(symbols, n);
+            let objects = drawn.as_ref().map_or(1, Node::count_with_masks);
+            (drawn, objects)
+        });
+        let Some((drawn, _)) = expanded else {
+            // Nothing after it is counted or expanded either.
+            *left = 0;
+            return grown;
+        };
+        drawn
+    } else {
+        outlined(symbols, n)
+    };
+    // The outlines keep the symbol instances nested in the art, which can hold type as well.
+    craft_geom::union_opt(base, drawn.and_then(|d| box_with_type(symbols, &d, to.map(|(to, _)| (to, true)), left)))
+}
+
+/// The visual box of `n` in the space `to` maps the document to: of each path in `n`, the part of its
+/// visual box in the document that its paint can reach from its geometry in that space.
+fn painted_box_in(symbols: &SymbolBoxes, n: &Node, to: Affine) -> Option<Rect> {
+    match &n.kind {
+        NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. } => {
+            n.drawn_children().fold(None, |b, c| craft_geom::union_opt(b, painted_box_in(symbols, c, to)))
+        }
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => {
+            let painted = to.transform_rect_bbox(n.visual_bounds_with(symbols)?);
+            let mut placed = n.clone();
+            placed.transform(to, false);
+            let ([a, b, c, d, _, _], o) = (to.as_coeffs(), n.appearance.outset());
+            let near = placed.geometric_bounds_with(symbols)?.inflate(o * a.hypot(c), o * b.hypot(d));
+            Some(painted.intersect(near))
+        }
+        _ => n.visual_bounds_with(symbols).map(|b| to.transform_rect_bbox(b)),
+    }
+}
+
+/// `n` as its outlines ([`vectorcraft_effects::outline_art`]). In bounded placement
+/// ([`vectorcraft_doc::live::with_placement_work`]), the objects of a symbol instance's art are
+/// reserved before the art is copied, and the most that its 9-slice guides can cut the art into
+/// before it is cut. `None` when they do not fit.
+fn outlined(symbols: &SymbolBoxes, n: &Node) -> Option<Node> {
+    use vectorcraft_doc::live::reserve_placement_work;
+    use vectorcraft_effects::outline_art;
+    let doc = symbols.document();
+    let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return outline_art(Some(doc), n, None) };
+    symbols
+        .measure_art(symbol, |art| {
+            let count = art.count_with_masks();
+            if !reserve_placement_work(|| count) {
+                return None;
+            }
+            let art = dynamic_art(art, n);
+            let pieces = || doc.symbol_slice_map(symbol, *xf).map_or(0, |map| map.most_placed(&art, doc));
+            let fits = reserve_placement_work(|| usize::try_from(pieces()).unwrap_or(usize::MAX).saturating_sub(count));
+            fits.then(|| outline_art(Some(doc), n, Some(&art))).flatten()
+        })
+        .flatten()
+}
+
 /// Any visible raster effect (shadow, glow, blur, feather) in `effects`?
 pub(super) fn has_raster(effects: &[vectorcraft_doc::Effect]) -> bool {
     effects.iter().any(|e| e.visible && vectorcraft_effects::is_raster(&e.id))
+}
+
+#[cfg(test)]
+mod box_with_type_tests {
+    use super::*;
+    use std::sync::Arc;
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, CharStyle, Document, NodeId, RepeatKind, RepeatSpec, Symbol, SymbolNineSlice};
+
+    /// Type at (0, `y`) whose character stroke paints a miter spike past its box.
+    fn wedge(id: u64, y: f64) -> Arc<Node> {
+        let style = CharStyle { stroke: Paint::solid(Color::BLACK), stroke_width: 8.0, stroke_miter_limit: 10.0, ..Default::default() };
+        let t = vectorcraft_text::test_fonts::wedge_type(Point::new(0.0, y), style).unwrap();
+        Arc::new(Node::new(NodeId(id), NodeKind::Text(Box::new(t))))
+    }
+
+    /// The pieces that 9-slice guides cut the art of a symbol instance into are reserved before the
+    /// art is cut, so an instance whose art fits in the limit but whose pieces do not is not placed.
+    #[test]
+    fn nine_slice_pieces_are_reserved_before_the_art_is_cut() {
+        // Each wedge crosses the guides, which cut it into several clip groups.
+        let crowd = Arc::new(Node::group(NodeId(1), (0..100).map(|i| wedge(10 + i, i as f64)).collect()));
+        let xf = Affine::scale_non_uniform(2.0, 1.0);
+        for (guides, limit, fits) in [(false, 500, true), (true, 500, false), (true, MAX_BOX_OBJECTS, true)] {
+            let mut d = Document::new(300.0, 300.0);
+            d.symbols.push(Symbol { dynamic: false, name: "Crowd".into(), art: crowd.clone() });
+            d.set_symbol_nine_slice("Crowd", guides.then(SymbolNineSlice::default));
+            let instance = Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "Crowd".into(), xf });
+            let (mut left, mut placed) = (limit, false);
+            vectorcraft_doc::live::with_placement_work(&mut left, || {
+                placed = outlined(&d.symbol_boxes(), &instance).is_some();
+                ((), 0)
+            });
+            assert_eq!(placed, fits, "guides: {guides}, limit: {limit}, {left} left");
+        }
+    }
+
+    /// The live objects inside a live object, and the art of a symbol instance, count toward the
+    /// objects that measuring may expand to.
+    #[test]
+    fn expanded_objects_count_toward_the_limit_wherever_they_are_nested() {
+        const LIMIT: usize = 500;
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(3), ..Default::default() };
+        let blend = Node::new(NodeId(3), NodeKind::Blend { children: vec![wedge(1, 0.0), wedge(2, 200.0)], spec: Box::new(spec) });
+        // 100 copies of the blend, each with two keys and three steps.
+        let mut grid = RepeatSpec::grid(vec![Arc::new(blend.clone())], 10.0, 10.0);
+        let RepeatKind::Grid { rows, cols, .. } = &mut grid.kind else { panic!("a grid") };
+        (*rows, *cols) = (10, 10);
+        let repeat = Node::new(NodeId(4), NodeKind::Repeat(grid));
+        let mut d = Document::new(300.0, 300.0);
+        let crowd = Node::group(NodeId(5), (0..LIMIT as u64).map(|i| wedge(10 + i, i as f64)).collect());
+        d.symbols.push(Symbol { dynamic: false, name: "Crowd".into(), art: Arc::new(crowd) });
+        let instance = Node::new(NodeId(6), NodeKind::SymbolInstance { symbol: "Crowd".into(), xf: Affine::IDENTITY });
+
+        let symbols = d.symbol_boxes();
+        for (what, n, fits) in [("blend", &blend, true), ("repeat of blends", &repeat, false), ("symbol", &instance, false)] {
+            let visual = n.visual_bounds_with(&symbols).unwrap();
+            let reach = vectorcraft_effects::type_reach_within(&symbols, n);
+            let grown = visual.inflate(reach, reach);
+            let mut left = LIMIT;
+            let measured = box_with_type(&symbols, n, None, &mut left).unwrap();
+            assert!(if fits { (1..LIMIT).contains(&left) } else { left == 0 }, "{what}: {left} left");
+            // The spikes reach past the visual box, but not as far as the reach allows for.
+            assert!(measured.x1 > visual.x1, "{what}: {measured:?} in {visual:?}");
+            assert_eq!(measured != grown, fits, "{what}: {measured:?}, {grown:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod web_image_tests {
+    use super::*;
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image};
+    use std::sync::Arc;
+    use vectorcraft_color::cms;
+    use vectorcraft_doc::{Appearance, Document, ImageObject, PatternDef};
+
+    thread_local! {
+        /// The images [`web_image`] has converted, or tried to, on this thread.
+        pub(super) static CONVERTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// A TIFF with a profile that is drawn on the page twice and in a pattern tile is converted once
+    /// for the file, embedded or beside it, and every drawing shows the one image with its profile.
+    #[test]
+    fn a_profiled_tiff_drawn_many_times_is_converted_once() {
+        let icc = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap().to_vec();
+        let img = Image::from_u8(2, 2, ChannelLayout::Rgb, [200, 60, 40].repeat(4)).unwrap().with_icc(Some(icc.clone()));
+        let tiff = craft_image_codecs::encode(&img, Format::Tiff, &EncodeOptions::default()).unwrap();
+        let mut d = Document::new(120.0, 120.0);
+        d.images.insert("tagged".into(), ImageBlob::new("image/tiff", tiff));
+        let picture = |d: &mut Document, x: f64| {
+            let xf = Affine::translate((x, 0.0)) * Affine::scale(10.0);
+            let im = ImageObject { key: "tagged".into(), width: 2, height: 2, xf, link: None, placement: Default::default(), pixels: None };
+            Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)))
+        };
+        let tile = Arc::new(picture(&mut d, 0.0));
+        d.patterns.push(PatternDef::new("Tagged", vec![tile]));
+        let fill = Paint::Pattern { pattern: "Tagged".into(), xf: Affine::IDENTITY };
+        let square = craft_geom::shapes::rectangle(Rect::new(0.0, 40.0, 60.0, 100.0));
+        let square = Node::path(d.alloc_id(), square, Appearance::basic(fill, Paint::None, 0.0));
+        for n in [picture(&mut d, 0.0), picture(&mut d, 60.0), square] {
+            d.insert(d.default_layer(), usize::MAX, n).unwrap();
+        }
+        for images in [ImageMode::Embed, ImageMode::Link] {
+            CONVERTED.set(0);
+            let out = crate::export_full(&d, &crate::ExportOptions { images, ..Default::default() }, None);
+            assert_eq!(CONVERTED.get(), 1, "{images:?}");
+            assert!(out.svg.contains("<pattern") && out.svg.matches("<use").count() >= 3, "{images:?}: {}", out.svg);
+            if images == ImageMode::Embed {
+                assert_eq!(out.svg.matches("data:image/png;base64,").count(), 1, "{}", out.svg);
+            } else {
+                assert_eq!(out.linked.len(), 1);
+                let png = craft_image_codecs::decode_as(Format::Png, &out.linked[0].bytes).unwrap();
+                assert_eq!(png.icc.as_deref(), Some(icc.as_slice()));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod freeform_pixel_tests {
+    use super::*;
+
+    /// An image that reaches past the painted box keeps the box's cell size and repeats its edge
+    /// colors, up to the limit on a side.
+    #[test]
+    fn a_larger_cover_adds_cells_of_the_edge_colors() {
+        let g = GradientPaint::new(vectorcraft_color::Gradient { kind: GradientKind::Freeform, ..Default::default() });
+        let b = Rect::new(0.0, 0.0, 100.0, 50.0);
+        let (own, cols, rows, covered) = freeform_pixels(&g, b, b);
+        assert_eq!((cols, rows, covered), (64, 32, b));
+        assert_eq!((cols, rows), vectorcraft_color::freeform::grid_size(b, 200.0));
+        // Twice as wide, to the right: each row is the box's row, then its last pixel repeated.
+        let double = Rect::new(0.0, 0.0, 200.0, 50.0);
+        let (wide, wide_cols, wide_rows, covered) = freeform_pixels(&g, b, double);
+        assert_eq!((wide_cols, wide_rows, covered), (128, 32, double));
+        let row = 64 * 4;
+        assert_eq!((own.len(), wide.len()), (32 * row, 32 * row * 2));
+        for (own, wide) in own.chunks(row).zip(wide.chunks(row * 2)) {
+            let (inside, past) = wide.split_at(row);
+            assert_eq!(inside, own);
+            assert_eq!(past, own[row - 4..].repeat(64));
+        }
+        let (_, capped, _, covered) = freeform_pixels(&g, b, Rect::new(0.0, 0.0, 1e6, 50.0));
+        assert_eq!((f64::from(capped), covered), (MAX_FREEFORM_PX, Rect::new(0.0, 0.0, 1e6, 50.0)));
+    }
+
+    /// A cover that reaches a fraction of a cell past the box takes whole cells there, so the
+    /// pixels inside the box are the ones the box has on its own.
+    #[test]
+    fn a_cover_past_the_box_by_part_of_a_cell_keeps_the_boxs_pixels() {
+        let g = GradientPaint::new(vectorcraft_color::Gradient { kind: GradientKind::Freeform, ..Default::default() });
+        // 64 × 32 cells of 1.5625 points.
+        let b = Rect::new(0.0, 0.0, 100.0, 50.0);
+        let (own, ..) = freeform_pixels(&g, b, b);
+        // 1.28 cells to the left, 0.64 above and 0.32 to the right.
+        let (rgba, cols, rows, covered) = freeform_pixels(&g, b, Rect::new(-2.0, -1.0, 100.5, 50.0));
+        assert_eq!((cols, rows), (2 + 64 + 1, 1 + 32));
+        assert_eq!(covered, Rect::new(-3.125, -1.5625, 101.5625, 50.0));
+        let (row, wide_row) = (64 * 4, 67 * 4);
+        let inside: Vec<u8> = rgba.chunks(wide_row).skip(1).flat_map(|r| r[2 * 4..2 * 4 + row].to_vec()).collect();
+        assert_eq!(inside, own);
+    }
 }
 
 #[cfg(test)]

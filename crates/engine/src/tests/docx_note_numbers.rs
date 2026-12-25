@@ -263,6 +263,32 @@ fn values_that_are_not_listed_count_as_left_out() {
     assert_eq!(first(&numbered("footnote", "<w:numFmt/><w:numStart/>")), expected("C"));
 }
 
+/// One settings part gives the notes their numbers and even pages their header, which comes after the
+/// notes.
+#[test]
+fn the_settings_number_the_notes_and_give_even_pages_their_header() {
+    let main = main_part(&[paragraph(&refers("One", 1)), last(r#"<w:headerReference w:type="even" r:id="h"/>"#)].concat());
+    let rels = r#"<Relationships><Relationship Id="h" Type="header" Target="h.xml"/></Relationships>"#;
+    let foot = notes_part("footnotes", &note("footnote", 1, "Note"));
+    let header = notes_part("hdr", &paragraph(&words("Head")));
+    let place = |even: &str| {
+        let settings = settings_part(&[even, &footnotes("upperRoman", "", "")].concat());
+        let files = [
+            ("word/document.xml", main.as_str()),
+            ("word/_rels/document.xml.rels", rels),
+            ("word/footnotes.xml", &foot),
+            ("word/h.xml", &header),
+            ("word/settings.xml", &settings),
+        ];
+        let (t, warnings) = place(&mut session(), &crate::cmd::fileio::zip::store(&files).unwrap());
+        (t.plain_text(), warnings)
+    };
+    let (text, warnings) = place("<w:evenAndOddHeaders/>");
+    assert_eq!(text, "OneI\nI Note\nHead");
+    assert_eq!(warnings, [moved("footnotes", "I"), "the Word document's headers and footers were placed after its text, each one once".to_string()]);
+    assert_eq!(place("").0, "OneI\nI Note");
+}
+
 /// The settings are read from the part that the main part's relationships name, in either form of the
 /// namespaces, for a document with notes only. When the part is there and can't be read, the numbers
 /// are those of a document without settings, with a warning.

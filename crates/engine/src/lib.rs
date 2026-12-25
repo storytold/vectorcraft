@@ -20,8 +20,12 @@ mod font_formats;
 mod font_gradients;
 mod font_import;
 pub use font_import::{FontOutlineBrowse, FontOutlineCoverage};
+#[cfg(not(target_arch = "wasm32"))]
+pub mod font_install;
+pub mod font_letters;
 mod font_metadata;
 mod font_opentype;
+pub mod font_sample;
 mod font_spacing;
 pub mod font_specimen;
 pub mod guard;
@@ -46,6 +50,7 @@ use vectorcraft_color::{Color, GradientPaint, Paint};
 use vectorcraft_doc::{Document, NodeId, NodeKind, Selection};
 use vectorcraft_tools::{PaintDefaults, Tool};
 
+pub use cmd::FONT_REFLOW_SELECTION_WARNING;
 pub use cmd::clipboard::{Clipboard, SourceLayer};
 pub use cmd::create::{constrain_click, ease_arc_ends};
 pub use cmd::distortcmds::{perspective_click, width_point_pair};
@@ -64,7 +69,7 @@ pub use cmd::{CommandInfo, CommandSpec, command_specs, find_command};
 pub use cmd::{EyedropperOptions, PathfinderOptions};
 pub use craft_pathops::{SIMPLIFY_LEVEL, SMOOTH_AUTO_LEVEL, simplify_level_tolerance};
 pub use journal::Journal;
-pub use tooling::{TEXT_EDIT_OUTSIDE_ONE_FRAME, UiRequest, ViewInfo};
+pub use tooling::{ScreenSample, ShownDocument, TEXT_EDIT_OUTSIDE_ONE_FRAME, UiRequest, ViewInfo};
 /// DWG drawings are converted in a child process: a program calls `dwg::serve_if_asked` first in
 /// `main` and `dwg::use_own_worker` at startup.
 pub use vectorcraft_cad::dwg;
@@ -223,6 +228,10 @@ pub struct Session {
     pub(crate) hover_lent: Option<(tooling::HoverKey, Option<&'static str>)>,
     pub(crate) borrowed_handle_hover: Option<tooling::BorrowedHandleHover>,
     pub(crate) last_view: ViewInfo,
+    /// The document the next press was made on ([`Session::set_press_shown`]).
+    press_shown: Option<ShownDocument>,
+    /// The points and segments picked on the art the held press was made on ([`Session::put_back_shown_picks`]).
+    shown_picks: Option<tooling::ShownPicks>,
     /// The selection tools' measurements for the active document as it is: a pointer move or a
     /// cursor asked for again over an unchanged document and selection measures nothing again.
     pub(crate) preview_memo: vectorcraft_tools::select::PreviewMemo,
@@ -237,6 +246,8 @@ pub struct Session {
     shape_drawn: bool,
     /// The categories `prefs.reset` reset, `None` for every one ([`Session::take_prefs_resets`]).
     prefs_resets: Vec<Option<&'static str>>,
+    /// The saved export presets deleted since the last [`Session::take_deleted_export_presets`].
+    pub(crate) deleted_export_presets: std::collections::BTreeSet<String>,
     /// The last file each open document was saved to as its own ([`Session::take_saved_files`]).
     saved_files: Vec<cmd::fileio::SavedFile>,
     /// Set when the active tool panicked (see [`guard`]); reported by the next tool event.
@@ -273,6 +284,8 @@ pub struct Session {
     /// The Appearance panel's active fill/stroke row (`appearance.setActiveItem`); not saved. Read
     /// it through [`Session::appearance_item`], which drops it once the selection changes.
     pub(crate) active_appearance_item: Option<cmd::appearance::ActiveItem>,
+    /// Successful `appearance.setActiveItem` commands outside a preview, including the same row or none.
+    pub(crate) appearance_item_writes: u64,
     /// What the Eyedropper picked up last (`appearance.copyFrom`): an Alt-click with nothing
     /// selected puts it on the object clicked (#4382). Not saved.
     pub(crate) eyedropper_sample: Option<Arc<vectorcraft_doc::Node>>,
@@ -292,6 +305,9 @@ pub struct Session {
     /// A desktop worker may parse an ambientCG archive before its matching install command.
     #[cfg(not(target_arch = "wasm32"))]
     pub prepared_material_source: Option<cmd::materials::ambientcg::PreparedDownload>,
+    /// Where Create Font and `document.installFont` install fonts; `None` until the app sets it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub own_fonts: Option<Arc<font_install::OwnFonts>>,
     /// The graph designs of the documents loaded as swatch libraries (Window → Swatch Libraries →
     /// Other Library…), for the Graph Column and Graph Marker dialogs; not saved.
     pub graph_design_libraries: cmd::swatchlib::DesignLibraries,
@@ -333,9 +349,6 @@ pub struct Session {
     /// Whether the loads of the stored plug-ins and of the plug-ins folder go on after the call
     /// that starts them ([`Session::load_plugins_in_background`]).
     plugin_loads_in_background: bool,
-    /// The Language packs' generation the documents were last laid out for
-    /// ([`Session::poll_language_packs`]).
-    packs_seen: u64,
     /// The Scripts folder, whose scripts File › Scripts lists; `None`: no folder
     /// ([`Session::attach_scripts_dir`]).
     scripts_dir: Option<std::path::PathBuf>,
@@ -363,6 +376,13 @@ pub struct Session {
     /// A filter's output that a run made in the background handed in for `plugin.run` to apply
     /// ([`cmd::plugin::FilterRun::hand_in`]); the next `plugin.run` takes it.
     plugin_output: Option<cmd::plugin::HandedIn>,
+    /// The files a person picked for the plug-in run that starts next
+    /// ([`Session::hand_plugin_files`]); that run spends them, whatever it does.
+    plugin_files: Option<cmd::plugin_files::Handed>,
+    /// Folders of the app's own data, whose files no plug-in is given
+    /// ([`Session::keep_from_plugins`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    own_dirs: Vec<std::path::PathBuf>,
     /// What each panel plug-in keeps between its events, by plug-in id (`plugin.panelEvent`): the
     /// `state` it last returned, handed back with its next event, with the plug-in's
     /// [`vectorcraft_plugins::registry::removed_at`] when it was given the state it answered: a
@@ -450,6 +470,10 @@ pub struct Session {
     /// `links.relink` refuses a file that holds no image before the document changes, setting it to
     /// `Some(false)`; `None` otherwise.
     pub(crate) image_only: std::cell::Cell<Option<bool>>,
+    /// While a script places a file as a group of vector art: `Some(true)`, and `file.place` refuses
+    /// a file before the document changes when it holds an image or text, setting this to
+    /// `Some(false)`, or when its first page or artboard shows no art; `None` otherwise.
+    pub(crate) vector_only: std::cell::Cell<Option<bool>>,
     /// While [`Session::place_queue_read`] runs `file.place.queue`: the files read for it, which
     /// the command loads the place cursor with instead of reading them; `None` otherwise.
     pub(crate) queue_hand_off: Option<cmd::place::QueueRead>,
@@ -463,6 +487,12 @@ pub struct Session {
     /// While [`Session::import_image_read`] runs `clipboard.importImage`: the image read for it,
     /// which the command loads instead of reading `dataBase64`; `None` otherwise.
     pub(crate) image_hand_off: Option<cmd::clipboard::ImageRead>,
+    /// While [`Session::import_art_read`] runs the command that loads vector art another app
+    /// copied: the art read for it, which the command loads instead of reading `dataBase64`;
+    /// `None` otherwise.
+    pub(crate) art_hand_off: Option<cmd::clipboard::ArtRead>,
+    /// The images read and converted for the next `links.embed` ([`Session::hand_in_embed`]).
+    pub(crate) embed_hand_off: Option<cmd::links::EmbedRead>,
     /// What a [`cmd::TraceRun`] traced, until the next `imageTrace.make` or
     /// `imageTrace.makeAndExpand` takes it ([`cmd::Traced::hand_in`]).
     pub(crate) trace_hand_off: Option<cmd::Traced>,
@@ -488,6 +518,12 @@ pub struct Session {
     /// `assets.export`: the export the command prepared, which it leaves here instead of writing
     /// it; `None` otherwise.
     pub(crate) screens_hand_off: Option<Option<cmd::fileio::ScreenExport>>,
+    /// While [`Session::prepare_mesh_export`] runs `assets.export3D`: the export the command
+    /// prepared, which it leaves here instead of making its files; `None` otherwise.
+    pub(crate) mesh_hand_off: Option<Option<cmd::MeshExport>>,
+    /// While [`Session::prepare_print`] runs `file.print`: the job the command prepared, which it
+    /// leaves here instead of composing it; `None` otherwise.
+    pub(crate) print_hand_off: Option<Option<cmd::print::PrintTask>>,
     /// The check the app makes of the files an export it runs is about to write: when it holds for
     /// any planned output before writing, `document.exportForWeb`, `document.exportForScreens`, `assets.export` and
     /// `assets.export3D` write nothing and reply `{replaces: [path…]}` with those, for the app to
@@ -549,6 +585,12 @@ pub struct Session {
     /// The jobs the last run that printed to a printer prepared, until the frontend takes them
     /// ([`Session::take_script_prints`]).
     pub(crate) script_prints: Vec<script::printing::PreparedPrint>,
+    /// The copy of the frontend's workspaces the next run takes: `app.saveWorkspace` and the other
+    /// workspace methods change it. `None`: there are no workspaces here.
+    pub script_workspaces: Option<Box<dyn script::workspaces::ScriptWorkspaces>>,
+    /// The changes the kept runs made to the workspaces, until the frontend takes them
+    /// ([`Session::take_script_workspace_changes`]).
+    pub(crate) script_workspace_changes: Vec<script::workspaces::WorkspaceChange>,
     /// The desktop app supplies each window by (document uid, runtime window identity) while a
     /// script runs. Scripts read them as `Document.views`, and the app applies their zoom, center,
     /// and screen mode. This list is empty without windows (headless).
@@ -595,6 +637,9 @@ pub struct Session {
     /// The pointer button is held: the last pointer event was a press or a drag, not a release or
     /// a move ([`Session::pointer_held`]).
     pub(crate) pointer_held: bool,
+    /// The active tool, or the tool it lends for the press, took the press the pointer holds. A tool
+    /// chosen or started afresh since the press took none ([`Session::tool_holds_press`]).
+    pub(crate) tool_pressed: bool,
     /// While [`Session::pointer_samples`] feeds a pass's samples to the tool, the tool's previews are
     /// held in [`Self::sampled_preview`] instead of being applied.
     pub(crate) holds_previews: bool,
@@ -602,6 +647,9 @@ pub struct Session {
     /// applied before any other action of the tool, before a preview of another command, and when the
     /// samples end.
     pub(crate) sampled_preview: Option<(String, serde_json::Value)>,
+    /// [`Session::pointer_samples`] is feeding a batch of samples to the tool: what their previews drew is
+    /// on show only once the batch ends ([`Interaction::copy_shown`]).
+    pub(crate) feeds_samples: bool,
     /// The [`crate::Interaction::id`] the tool's last `Action::Begin` began or joined, until the tool commits or
     /// cancels it. It stays set when something else ends the interaction, so the rest of the gesture does not act on
     /// an interaction opened since ([`Session::tool_drag_ended`]).
@@ -610,6 +658,9 @@ pub struct Session {
     /// join an interaction opened since. Cleared when that drag opens its own interaction and when the
     /// press ends.
     pub(crate) ended_gesture: bool,
+    /// The press under way, from its press to its release, also after a move that shows the button
+    /// was let go elsewhere ([`Self::pointer_held`] is false from there on).
+    pub(crate) press_drag: Option<tooling::PressDrag>,
     /// The id and persistent options of the tool when the press under way began, which a dropped
     /// press puts back ([`Session::drop_tool_press`]).
     pub(crate) press_options: Option<(String, serde_json::Map<String, serde_json::Value>)>,
@@ -721,7 +772,8 @@ pub(crate) use command_sets::SELECTS_GIVEN_IDS;
 #[cfg(test)]
 use command_sets::given_ids;
 pub use command_sets::{
-    DRAWS_NEW_ART, DRAWS_SHAPE, FIT_ACTIVE_ARTBOARD, ON_ACTIVE_ARTBOARD, journaled_file_query, waits_for_plugin_loads, waits_for_tool_edit,
+    DRAWS_NEW_ART, DRAWS_SHAPE, FIT_ACTIVE_ARTBOARD, ON_ACTIVE_ARTBOARD, journaled_file_query, refreshes_fonts, waits_for_plugin_loads,
+    waits_for_tool_edit,
 };
 pub use doc_state::{DocState, LastSelectionCommand, LayersReveal, Moved, OpenRows, RecalledSelection, WindowView};
 pub use error::{EngineError, READ_ONLY_LOCATION, Result, SCRIPT_BUSY};
@@ -733,7 +785,9 @@ pub use history::{
 };
 pub(crate) use interaction::{HeldInteraction, PreviewCopies};
 pub use interaction::{Interaction, LastTransform, UndoGroup, UndoScope};
-pub use prefs::{ConfinedFolder, DrawMode, KEY_HOLD_DELAY, KEY_HOLD_DELAY_RANGE, PluginBudget, Prefs, ScriptPreference};
+pub use prefs::{
+    CONVERT_TO_ARTBOARDS_OFFSET_RANGE, ConfinedFolder, DrawMode, KEY_HOLD_DELAY, KEY_HOLD_DELAY_RANGE, PluginBudget, Prefs, ScriptPreference,
+};
 pub use sanity::TOO_DEEP;
 pub(crate) use sanity::{deselect_hidden, is_guide_path};
 pub(crate) use vectorcraft_doc::canvas::coord_limit;

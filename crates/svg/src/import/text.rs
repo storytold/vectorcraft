@@ -21,6 +21,9 @@
 //! absolute `x` that moves down by at least half a line starts a new line (the leading becomes the
 //! line spacing), other vertical moves become baseline shift, horizontal moves become kerning (an
 //! absolute `x` is measured against the laid-out text), and rotations become character rotation.
+//! Type placed by another baseline than the alphabetic one (`dominant-baseline`,
+//! `alignment-baseline`) moves by the distance between them, and characters whose distance differs
+//! from their line's first take the difference as baseline shift.
 //! `<textPath>` becomes type on a path; vertical `writing-mode` becomes type on a vertical path.
 //!
 //! Type takes the size it draws at: the scale of the transforms and `viewBox` above a `<text>`
@@ -40,8 +43,9 @@ use craft_geom::kurbo::ParamCurveArclen;
 use craft_geom::{Affine, BezPath, PathData, Point, Rect};
 use craft_svg::tree::usvg::roxmltree;
 use vectorcraft_color::{Color, Paint};
+use vectorcraft_doc::setup::LANGUAGES;
 use vectorcraft_doc::{CharStyle, Dash, Justify, LineCap, LineJoin, ParaDirection, ParaStyle, StrokeLayer, TextKind, TextObject, TextRun};
-use vectorcraft_text::{FontDb, PositionedGlyph, TextLayout, spacing_scale};
+use vectorcraft_text::{FontDb, PositionedGlyph, TextLayout, css_style_name, spacing_scale};
 
 use super::css::{Styles, XNode};
 use super::{DEFAULT_FONT_SIZE, PT_PER_IN, href, vector_effect};
@@ -61,15 +65,180 @@ fn list(v: &str) -> impl Iterator<Item = &str> {
     v.split(|c: char| c.is_whitespace() || c == ',').filter(|t| !t.is_empty())
 }
 
-/// Style name for a CSS weight (rounded to the nearest hundred) and slant.
-fn style_name(weight: u16, italic: bool) -> String {
-    const NAMES: [&str; 9] = ["Thin", "ExtraLight", "Light", "Regular", "Medium", "SemiBold", "Bold", "ExtraBold", "Black"];
-    let name = NAMES.get((weight.clamp(100, 900) as usize + 50) / 100 - 1).copied().unwrap_or("Regular");
-    match (name, italic) {
-        ("Regular", true) => "Italic".into(),
-        (n, true) => format!("{n} Italic"),
-        (n, false) => n.into(),
+/// A quoted family name and the rest of the list, with CSS string escapes decoded.
+fn quoted_family(v: &str) -> Option<(String, &str)> {
+    let mut chars = v.char_indices().peekable();
+    let (_, quote) = chars.next().filter(|(_, c)| matches!(c, '\'' | '"'))?;
+    let mut name = String::new();
+    while let Some((i, c)) = chars.next() {
+        if c == quote {
+            return Some((name, &v[i + c.len_utf8()..]));
+        }
+        if c != '\\' {
+            name.push(c);
+            continue;
+        }
+        let (_, escaped) = chars.next()?;
+        if let Some(mut value) = escaped.to_digit(16) {
+            for _ in 1..6 {
+                let Some(digit) = chars.peek().and_then(|(_, c)| c.to_digit(16)) else { break };
+                chars.next();
+                value = value * 16 + digit;
+            }
+            if matches!(chars.next_if(|(_, c)| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c')), Some((_, '\r'))) {
+                chars.next_if(|(_, c)| *c == '\n');
+            }
+            name.push(char::from_u32(value).filter(|c| *c != '\0').unwrap_or('\u{fffd}'));
+        } else if matches!(escaped, '\n' | '\r' | '\x0c') {
+            if escaped == '\r' {
+                chars.next_if(|(_, c)| *c == '\n');
+            }
+        } else {
+            name.push(escaped);
+        }
     }
+    None
+}
+
+/// Attribute our export writes on type whose `font-family` lists a face's own names before its
+/// family, or only the family of a face that the weight and slant don't lead back to: the first
+/// name, family and style as three CSS strings, then the declared weight and slant.
+pub(crate) const FACE: &str = "data-vc-face";
+
+/// The face and the list, weight and slant it was written for.
+struct ExportedFace {
+    /// The first name of the list it was written for.
+    first: String,
+    family: String,
+    style: String,
+    weight: u16,
+    italic: bool,
+}
+
+/// Longest [`FACE`] attribute read, in bytes: every element that inherits its list reads it again.
+const MAX_FACE_LEN: usize = 4096;
+
+/// Reads a [`FACE`] attribute with three nonempty strings, a valid weight and a slant. `None` for
+/// one longer than [`MAX_FACE_LEN`].
+fn exported_face(v: &str) -> Option<ExportedFace> {
+    if v.len() > MAX_FACE_LEN {
+        return None;
+    }
+    let (first, rest) = quoted_family(v.trim_start())?;
+    let (family, rest) = quoted_family(rest.trim_start().strip_prefix(',')?.trim_start())?;
+    let (style, rest) = quoted_family(rest.trim_start().strip_prefix(',')?.trim_start())?;
+    let mut values = rest.trim_start().strip_prefix(',')?.split_ascii_whitespace();
+    let weight = values.next()?.parse::<u16>().ok().filter(|w| (1..=1000).contains(w))?;
+    let italic = match values.next()? {
+        "normal" => false,
+        "italic" => true,
+        _ => return None,
+    };
+    if values.next().is_some() {
+        return None;
+    }
+    let face = ExportedFace { first, family, style, weight, italic };
+    [&face.first, &face.family, &face.style].iter().all(|s| !s.is_empty()).then_some(face)
+}
+
+/// The letters and digits of `name` in lowercase, each with the byte offset it is read at.
+fn letters(name: &str) -> impl Iterator<Item = (usize, char)> {
+    let read = name.char_indices().inspect(|_| {
+        #[cfg(test)]
+        LETTERS_READ.set(LETTERS_READ.get() + 1);
+    });
+    read.filter(|(_, c)| c.is_alphanumeric()).flat_map(|(i, c)| c.to_lowercase().map(move |l| (i, l)))
+}
+
+/// Whether `name` starts with `start`, their letters and digits compared ([`letters`]).
+fn starts_like(name: &str, start: &str) -> bool {
+    let mut name = letters(name);
+    letters(start).all(|(_, c)| name.next().is_some_and(|(_, n)| n == c))
+}
+
+/// The style in PostScript name `postscript`: what follows the first hyphen after a start that
+/// reads as `family`. `None` when it starts otherwise or nothing follows. The name is read once.
+fn postscript_style<'a>(postscript: &'a str, family: &str) -> Option<&'a str> {
+    let mut own = letters(postscript);
+    let mut last = None;
+    for (_, c) in letters(family) {
+        last = Some(own.next().filter(|(_, n)| *n == c)?.0);
+    }
+    let after = postscript.get(last?..)?;
+    let rest = after.get(after.chars().next()?.len_utf8()..)?;
+    let (between, style) = rest.split_once('-')?;
+    (!style.is_empty() && !between.contains(char::is_alphanumeric)).then_some(style)
+}
+
+/// The family a `font-family` list gives type: its first, installed or not. The list can hold a
+/// face's own names before its family, as export writes them (`Mathlete Skinny, Mathlete-Skinny,
+/// Mathlete`). If `face`, what export says the names are of, was written for this list, the family
+/// and style are its, unless the first name is one of another installed family. A PostScript name
+/// that only reads as another family's name without the spaces and hyphens isn't. Without it, when
+/// the first name isn't installed and the family is, they are the family and the style its
+/// PostScript name gives. `None` when the first is empty.
+fn listed_family(v: &str, face: Option<ExportedFace>) -> Option<(String, Option<String>)> {
+    let mut families = Vec::new();
+    let mut rest = v;
+    for _ in 0..3 {
+        if let Some((name, tail)) = quoted_family(rest.trim_start()) {
+            let tail = tail.trim_start();
+            if tail.is_empty() || tail.starts_with(',') {
+                families.push(name);
+                let Some(next) = tail.strip_prefix(',') else { break };
+                rest = next;
+                continue;
+            }
+        }
+        let (name, next) = rest.split_once(',').map_or((rest, None), |(name, next)| (name, Some(next)));
+        families.push(name.trim().trim_matches(['\'', '"']).to_string());
+        let Some(next) = next else { break };
+        rest = next;
+    }
+    let first = families.first().filter(|f| !f.is_empty())?;
+    let db = FontDb::global();
+    let missing = !db.has_family(first);
+    // Another face of the family can share the first name: it is no sign that this face is installed.
+    if let Some(face) = face
+        && face.first == *first
+        && families.iter().any(|f| f.eq_ignore_ascii_case(&face.family))
+        && (missing
+            || db.canonical(first, "").0.eq_ignore_ascii_case(&db.canonical(&face.family, "").0)
+            || (db.respelled_family(first).is_some() && db.exact_postscript(first).is_none()))
+    {
+        return Some((face.family, Some(face.style)));
+    }
+    if missing {
+        for (postscript, family) in families.iter().zip(families.iter().skip(1)) {
+            if postscript.contains(char::is_whitespace) {
+                continue;
+            }
+            if let Some(style) =
+                postscript_style(postscript, family).filter(|_| starts_like(first, family) && starts_like(postscript, first) && db.has_family(family))
+            {
+                return Some((family.clone(), Some(style.to_string())));
+            }
+        }
+    }
+    Some((first.to_string(), None))
+}
+
+/// How far the baseline named `keyword` is above the alphabetic one, as shares of the font's ascent,
+/// descent and x-height: where Chromium and Firefox put it (SVG 1.1 §10.9.2,
+/// https://www.w3.org/TR/SVG11/text.html#BaselineAlignmentProperties, and CSS Inline 3 §4.2,
+/// https://www.w3.org/TR/css-inline-3/#dominant-baseline-property). `None` for the values that name
+/// no baseline of their own (`auto`, `baseline`) and those CSS ignores.
+fn baseline_height(keyword: &str) -> Option<[f64; 3]> {
+    Some(match keyword {
+        "alphabetic" => [0.0, 0.0, 0.0],
+        "middle" => [0.0, 0.0, 0.5],
+        "central" => [0.5, -0.5, 0.0],
+        "mathematical" => [0.5, 0.0, 0.0],
+        "hanging" => [0.8, 0.0, 0.0],
+        "text-before-edge" | "text-top" => [1.0, 0.0, 0.0],
+        "text-after-edge" | "text-bottom" | "ideographic" => [0.0, -1.0, 0.0],
+        _ => return None,
+    })
 }
 
 /// The axis settings of a `font-variation-settings` value (`"wght" 650, "wdth" 87.5`), by tag:
@@ -101,6 +270,98 @@ fn parse_transform(s: Option<&str>) -> Affine {
     s.and_then(|s| svgtypes::Transform::from_str(s).ok()).map(|t| Affine::new([t.a, t.b, t.c, t.d, t.e, t.f])).unwrap_or(Affine::IDENTITY)
 }
 
+/// The longest language tag read from a file, in bytes: what BCP 47 asks readers with a limit to
+/// take at least (RFC 5646 §4.4.1, https://www.rfc-editor.org/rfc/rfc5646#section-4.4.1). Every
+/// character of a text holds its language while the text is read.
+const MAX_LANGUAGE_TAG: usize = 35;
+
+/// The language element `n` sets itself: its `xml:lang`, else its `lang` in no namespace, which an
+/// `xml:lang` on the same element overrides (SVG 2 §5.11.3,
+/// https://www.w3.org/TR/SVG2/struct.html#LangSpaceAttrs).
+fn own_language<'a>(n: XNode<'a, '_>) -> Option<&'a str> {
+    // A lookup by local name alone also finds the `lang` of other namespaces.
+    let plain = || n.attributes().find(|a| a.namespace().is_none() && a.name() == "lang").map(|a| a.value());
+    n.attribute((roxmltree::NS_XML_URI, "lang")).or_else(plain)
+}
+
+/// The irregular language tags: old registrations that the grammar lists one by one, as they don't
+/// have the form of the others (RFC 5646 §2.1, https://www.rfc-editor.org/rfc/rfc5646#section-2.1).
+const IRREGULAR_TAGS: [&str; 17] = [
+    "en-GB-oed",
+    "i-ami",
+    "i-bnn",
+    "i-default",
+    "i-enochian",
+    "i-hak",
+    "i-klingon",
+    "i-lux",
+    "i-mingo",
+    "i-navajo",
+    "i-pwn",
+    "i-tao",
+    "i-tay",
+    "i-tsu",
+    "sgn-BE-FR",
+    "sgn-BE-NL",
+    "sgn-CH-DE",
+];
+
+/// Whether `tag` has the form of a language tag (RFC 5646 §2.1,
+/// https://www.rfc-editor.org/rfc/rfc5646#section-2.1): a language, then optional extended
+/// languages, script, region, variants, extensions and private use, or private use alone; or one of
+/// [`IRREGULAR_TAGS`]. A language of four to eight letters is none: the grammar sets them aside and
+/// no language has one (§2.2.1), so a name such as `German` is not taken for a tag.
+fn is_language_tag(tag: &str) -> bool {
+    if IRREGULAR_TAGS.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
+        return true;
+    }
+    let alpha = |s: &str| s.bytes().all(|b| b.is_ascii_alphabetic());
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    let payload = |s: &str, min: usize| (min..=8).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric());
+    let private = |s: &str| s.eq_ignore_ascii_case("x");
+    let mut subtags = tag.split('-').peekable();
+    let Some(language) = subtags.next() else { return false };
+    if private(language) {
+        return subtags.peek().is_some() && subtags.all(|s| payload(s, 1));
+    }
+    if !(2..=3).contains(&language.len()) || !alpha(language) {
+        return false;
+    }
+    for _ in 0..3 {
+        subtags.next_if(|s| s.len() == 3 && alpha(s));
+    }
+    subtags.next_if(|s| s.len() == 4 && alpha(s));
+    subtags.next_if(|s| (s.len() == 2 && alpha(s)) || (s.len() == 3 && digits(s)));
+    while subtags.next_if(|s| payload(s, 5) || (payload(s, 4) && s.starts_with(|c: char| c.is_ascii_digit()))).is_some() {}
+    // Each extension is one character and its subtags; private use takes the rest.
+    while let Some(singleton) = subtags.next() {
+        if private(singleton) {
+            return subtags.peek().is_some() && subtags.all(|s| payload(s, 1));
+        }
+        if singleton.len() != 1 || !payload(singleton, 1) || subtags.next_if(|s| payload(s, 2)).is_none() {
+            return false;
+        }
+        while subtags.next_if(|s| payload(s, 2)).is_some() {}
+    }
+    true
+}
+
+/// Language tag `tag` of a file as [`CharStyle::language`] holds it: a language of the Character
+/// panel's list by its tag there (`None` for the default one, and for English with no region), and
+/// another tag as the file writes it. `None` for an empty tag, which names no language, for one
+/// that isn't a language tag and for one longer than [`MAX_LANGUAGE_TAG`].
+fn char_language(tag: &str) -> Option<String> {
+    let tag = tag.trim();
+    if tag.len() > MAX_LANGUAGE_TAG || tag.eq_ignore_ascii_case("en") || !is_language_tag(tag) {
+        return None;
+    }
+    match LANGUAGES.iter().position(|(_, t, _)| t.eq_ignore_ascii_case(tag)) {
+        Some(0) => None,
+        Some(i) => LANGUAGES.get(i).map(|(_, t, _)| t.to_string()),
+        None => Some(tag.to_string()),
+    }
+}
+
 /// Character attributes an element gives its text.
 struct ElemStyle {
     style: CharStyle,
@@ -109,6 +370,9 @@ struct ElemStyle {
     stroke: Option<String>,
     /// Extra space after each space character (`word-spacing`).
     word_spacing: f64,
+    /// How far the alphabetic baseline is below the point the characters are placed at
+    /// ([`Ctx::drop`]); `None` where no baseline is asked for.
+    drop: Option<f64>,
     /// `paint-order` paints the stroke before the fill.
     stroke_first: bool,
     /// What its characters' Character Direction ([`Ctx::elem`]) leaves out of the file's
@@ -511,6 +775,7 @@ fn use_slot(
         .map(|a| (a.name().to_string(), a.value().to_string()))
         .collect();
     own.extend(cx.css.declared(style_u).iter().filter(|(k, _)| k.as_str() != "transform").map(|(k, v)| (format!("style {k}"), v.clone())));
+    own.extend(style_u.attribute((roxmltree::NS_XML_URI, "lang")).map(|l| ("xml:lang".to_string(), l.to_string())));
     own.sort();
     let key = (shared, style_u.parent_element().map(|p| p.id()), own);
     if let Some(slot) = inst.memo.get(&key) {
@@ -770,6 +1035,10 @@ struct Ctx {
     /// The first strong characters of each `<text>` read so far, by the `<text>`
     /// ([`Self::first_strong_rtl`]).
     strong: RefCell<HashMap<roxmltree::NodeId, Rc<FirstStrong>>>,
+    /// The language each element read so far sets ([`Self::language`]), by the element that sets
+    /// it. The styles of a `<use>` instance share it, so each value is read once however many
+    /// elements inherit it.
+    languages: Rc<RefCell<HashMap<roxmltree::NodeId, Option<String>>>>,
     /// The path each `<textPath>` read so far follows ([`Self::text_path`]); `None` where it has
     /// no usable one. The styles of a `<use>` instance share it, so each path is found and parsed
     /// once however many `<use>` elements show its text.
@@ -778,7 +1047,14 @@ struct Ctx {
     /// ([`Self::element`]). It is built when the first `<textPath>` names an element, and the
     /// styles of a `<use>` instance share it.
     ids: Rc<OnceCell<HashMap<Box<str>, roxmltree::NodeId>>>,
+    /// The family and style of the face each name asked for so far is one of
+    /// ([`Self::named_face`]). The styles of a `<use>` instance share it.
+    named_faces: Rc<RefCell<NamedFaces>>,
 }
+
+/// Font names with the weight, slant and Variable Font settings asked of each, their values as bits,
+/// and the family and style of the face each is one of.
+type NamedFaces = HashMap<(String, u16, bool, Vec<(String, u64)>), Option<(String, String)>>;
 
 /// The path a `<textPath>` follows ([`Ctx::text_path`]).
 struct FollowedPath {
@@ -792,6 +1068,12 @@ struct FollowedPath {
 thread_local! {
     /// How many times [`Ctx::read_text_path`] has read a `<textPath>`'s path on this thread.
     static TEXT_PATH_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many times [`Ctx::language`] has read an element's language tag on this thread.
+    static LANGUAGE_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many characters of font names [`letters`] has read on this thread.
+    static LETTERS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many font names [`Ctx::named_face`] has looked up on this thread.
+    static NAMED_FACE_LOOKUPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// How many times [`Ctx::element`] has walked a document's elements on this thread.
     static ID_WALKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// When set, [`Ctx::element`] walks the document for each id instead of using the map, so
@@ -810,8 +1092,10 @@ impl Ctx {
             weights: RefCell::default(),
             elems: RefCell::default(),
             strong: RefCell::default(),
+            languages: Rc::default(),
             paths: Rc::default(),
             ids: Rc::default(),
+            named_faces: Rc::default(),
         };
         let root = xml.root_element();
         let dim = |a: &str| root.attribute(a).and_then(|v| cx.length(v, DEFAULT_FONT_SIZE, 0.0)).filter(|v| *v > 0.0);
@@ -833,9 +1117,24 @@ impl Ctx {
             weights: RefCell::default(),
             elems: RefCell::default(),
             strong: RefCell::default(),
+            languages: self.languages.clone(),
             paths: self.paths.clone(),
             ids: self.ids.clone(),
+            named_faces: self.named_faces.clone(),
         }
+    }
+
+    /// The family and style of the face that `st`'s family is another name of
+    /// ([`FontDb::css_named_face`]), looked up once for each name, weight, slant and settings.
+    fn named_face(&self, st: &CharStyle, weight: u16, italic: bool) -> Option<(String, String)> {
+        let axes = st.font_axes.iter().map(|(tag, v)| (tag.clone(), v.to_bits())).collect();
+        let mut faces = self.named_faces.borrow_mut();
+        let face = faces.entry((st.font_family.clone(), weight, italic, axes)).or_insert_with(|| {
+            #[cfg(test)]
+            NAMED_FACE_LOOKUPS.set(NAMED_FACE_LOOKUPS.get() + 1);
+            FontDb::global().css_named_face(&st.font_family, weight, italic, &st.font_axes)
+        });
+        face.clone()
     }
 
     /// The element `n` inherits from: its parent, or the `<use>` for the element it shows.
@@ -952,20 +1251,31 @@ impl Ctx {
         }
         let css = &self.css;
         let mut st = CharStyle::default();
-        if let Some(f) = self.prop(n, "font-family") {
-            let fam = f.split(',').next().unwrap_or("").trim().trim_matches(|c| c == '\'' || c == '"').to_string();
-            if !fam.is_empty() {
-                st.font_family = fam;
-            }
+        let mut listed_style = None;
+        let italic = self.prop(n, "font-style").is_some_and(|s| s == "italic" || s == "oblique");
+        let weight = self.weight(n);
+        // The element that gives the list is the one whose attribute says what it names.
+        let listed = self.lineage(n).find_map(|a| {
+            let families = css.own(a, "font-family").filter(|v| v != "inherit")?;
+            let face = a.attribute(FACE).and_then(exported_face).filter(|f| f.weight == weight && f.italic == italic);
+            Some((families, face))
+        });
+        if let Some((family, style)) = listed.and_then(|(families, face)| listed_family(&families, face)) {
+            (st.font_family, listed_style) = (family, style);
         }
         let size = self.font_size(n);
         st.size = size;
-        let italic = self.prop(n, "font-style").is_some_and(|s| s == "italic" || s == "oblique");
-        st.font_style = style_name(self.weight(n), italic);
+        let style_known = listed_style.is_some();
+        st.font_style = listed_style.unwrap_or_else(|| css_style_name(weight, italic));
         // Inherited: `inherit`, `unset`, `revert` and a value CSS ignores leave the one inherited.
         let inherits = |v: &String| ["inherit", "unset", "revert", "revert-layer"].iter().any(|k| v.trim().eq_ignore_ascii_case(k));
         let own = |a: XNode| css.own(a, "font-variation-settings").filter(|v| !inherits(v)).and_then(|v| variation_settings(&v));
         st.font_axes = self.lineage(n).find_map(own).unwrap_or_default();
+        // A name of one face (its PostScript name or legacy family name), as export writes for a
+        // style the weight and slant don't lead to: that face's own family and style.
+        if !style_known && let Some((family, style)) = self.named_face(&st, weight, italic) {
+            (st.font_family, st.font_style) = (family, style);
+        }
         let (fill, mut fill_url) = self.paint(n, "fill");
         st.fill = fill;
         let (stroke, mut stroke_url) = self.paint(n, "stroke");
@@ -1014,6 +1324,7 @@ impl Ctx {
         st.baseline_shift = parent + own;
         let (char_direction, bidi_notes) = self.char_direction(n);
         st.char_direction = char_direction;
+        st.language = self.language(n);
         if self.prop(n, "visibility").is_some_and(|v| v == "hidden" || v == "collapse") {
             (st.fill, st.stroke, fill_url, stroke_url) = (Paint::None, Paint::None, None, None);
         }
@@ -1021,9 +1332,70 @@ impl Ctx {
         let order = self.prop(n, "paint-order").and_then(|v| svgtypes::PaintOrder::from_str(&v).ok()).unwrap_or_default().order;
         let at = |k| order.iter().position(|o| *o == k);
         let stroke_first = at(svgtypes::PaintOrderKind::Stroke) < at(svgtypes::PaintOrderKind::Fill);
-        let e = Rc::new(ElemStyle { style: st, fill: fill_url, stroke: stroke_url, word_spacing, stroke_first, bidi_notes });
+        let drop = self.drop(n, &st);
+        let e = Rc::new(ElemStyle { style: st, fill: fill_url, stroke: stroke_url, word_spacing, drop, stroke_first, bidi_notes });
         self.elems.borrow_mut().insert(n.id(), e.clone());
         e
+    }
+
+    /// The language of element `n`'s characters: the nearest element that sets one decides, also
+    /// with a value that names none.
+    fn language(&self, n: XNode) -> Option<String> {
+        let (setter, tag) = self.lineage(n).find_map(|a| Some((a.id(), own_language(a)?)))?;
+        if let Some(known) = self.languages.borrow().get(&setter) {
+            return known.clone();
+        }
+        #[cfg(test)]
+        LANGUAGE_READS.set(LANGUAGE_READS.get() + 1);
+        let language = char_language(tag);
+        self.languages.borrow_mut().insert(setter, language.clone());
+        language
+    }
+
+    /// How far the alphabetic baseline of the characters of element `n`, in style `st`, is below the
+    /// point they are placed at: the height of the baseline its `alignment-baseline` or
+    /// `dominant-baseline` puts there ([`Self::baseline`]). `None` when they name none.
+    fn drop(&self, n: XNode, st: &CharStyle) -> Option<f64> {
+        let [ascent, descent, x_height] = self.baseline(n)?;
+        // Without the font, the proportions the layout gives its box.
+        let (a, d, x) = FontDb::global().style_face(st).map_or((0.8, 0.2, 0.5), |f| {
+            let ((a, d), em) = (f.vertical_metrics(), f.units_per_em());
+            (a / em, d / em, f.x_height() / em)
+        });
+        Some((ascent * a + descent * d + x_height * x) * st.size)
+    }
+
+    /// The baseline ([`baseline_height`]) of element `n` that sits where its characters are placed:
+    /// the one its own `alignment-baseline` names, else that of its `dominant-baseline`, which is
+    /// inherited. Each element's characters are placed by its own values, as Chromium does. `auto` is
+    /// the alphabetic baseline on the `<text>` and around it, and the parent's inside it.
+    fn baseline(&self, n: XNode) -> Option<[f64; 3]> {
+        // An attribute in another application's namespace (`x:dominant-baseline`) is none of these.
+        let attribute = |a: XNode, name: &str| a.attributes().find(|t| t.name() == name && t.namespace().is_none()).map(|t| t.value().to_string());
+        let own = |a: XNode, name: &str| {
+            let value = self.css.declared(a).get(name).cloned().or_else(|| attribute(a, name));
+            value.map(|v| v.trim().to_ascii_lowercase())
+        };
+        let aligned = self.lineage(n).map(|a| own(a, "alignment-baseline")).find(|v| v.as_deref() != Some("inherit")).flatten();
+        let aligned = match aligned.as_deref() {
+            // SVG 1.1's names for the edges of the line box.
+            Some("before-edge") => baseline_height("text-before-edge"),
+            Some("after-edge") => baseline_height("text-after-edge"),
+            v => v.and_then(baseline_height),
+        };
+        if aligned.is_some() {
+            return aligned;
+        }
+        let mut inside = true;
+        for a in self.lineage(n) {
+            inside &= a.tag_name().name() != "text";
+            let Some(v) = own(a, "dominant-baseline") else { continue };
+            let height = baseline_height(&v);
+            if height.is_some() || (!inside && matches!(v.as_str(), "auto" | "initial")) {
+                return height;
+            }
+        }
+        None
     }
 
     /// The computed `unicode-bidi` of element `n`, in lowercase. It is not inherited: `normal`
@@ -1371,15 +1743,46 @@ impl Ctx {
         };
         let origin = Affine::translate((size(r, "x", vw).unwrap_or(0.0), size(r, "y", vh).unwrap_or(0.0)));
         let paras: Vec<XNode> = t.descendants().filter(|n| n.is_element() && n.tag_name().name() == "flowPara").collect();
-        let collapse = |n: XNode| {
-            n.descendants().filter(XNode::is_text).filter_map(|c| c.text()).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ")
-        };
-        let text = paras.iter().map(|p| collapse(*p)).collect::<Vec<_>>().join("\n");
-        if text.trim().is_empty() {
+        // Every run takes the first paragraph's style, with the language of its own characters.
+        let style = self.elem(paras.first().copied().unwrap_or(t)).style.clone();
+        let mut runs = vec![TextRun::new("", style)];
+        let mut blank = true;
+        for (i, p) in paras.iter().enumerate() {
+            if i > 0
+                && let Some(r) = runs.last_mut()
+            {
+                r.text.push('\n');
+            }
+            // White space collapses to one space between words, across the paragraph's spans. The
+            // space has the language of its first character, as in [`Self::collect`].
+            let mut started = false;
+            let mut space: Option<Option<String>> = None;
+            for c in p.descendants().filter(XNode::is_text) {
+                let language = self.language(c.parent_element().unwrap_or(*p));
+                for ch in c.text().unwrap_or("").chars() {
+                    if ch.is_whitespace() {
+                        if started && space.is_none() {
+                            space = Some(language.clone());
+                        }
+                        continue;
+                    }
+                    if std::mem::take(&mut blank)
+                        && let Some(first) = runs.last_mut()
+                    {
+                        first.style.language.clone_from(&language);
+                    }
+                    if let Some(of_space) = space.take() {
+                        push_in_language(&mut runs, ' ', of_space.as_deref());
+                    }
+                    started = true;
+                    push_in_language(&mut runs, ch, language.as_deref());
+                }
+            }
+        }
+        if blank {
             return None;
         }
-        let style = self.elem(paras.first().copied().unwrap_or(t)).style.clone();
-        let mut obj = TextObject::point(Point::ZERO, &text, style);
+        let mut obj = with_runs(runs);
         obj.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(frame) };
         obj.xf = parse_transform(r.attribute("transform")) * origin;
         let servers = vec![(None, None); obj.runs.len()];
@@ -1476,6 +1879,16 @@ impl Ctx {
         }
         warnings.extend(bidi_notes.into_iter().map(|note| format!("{label}: {note}")));
         let under = stroke_under(&mut cells, label, warnings);
+        // How far each character's alphabetic baseline is below its place.
+        let mut drops: Vec<Option<f64>> = cs.chars.iter().map(|(_, el)| self.elem(*el).drop).collect();
+        // White space that asks for no baseline, as between two `<tspan>`s that do, goes with the
+        // character before it.
+        for i in 1..n {
+            if drops[i].is_none() && cs.chars[i].0.is_whitespace() {
+                drops[i] = drops[i - 1];
+            }
+        }
+        let drop: Vec<f64> = drops.iter().map(|d| d.unwrap_or(0.0)).collect();
 
         let path = cs.path.and_then(|tp| match self.text_path(xml, tp) {
             Some(p) => Some((tp, p)),
@@ -1523,6 +1936,7 @@ impl Ctx {
         let mut obj = TextObject::point(Point::ZERO, "", CharStyle::default());
         let mut breaks: Vec<Break> = vec![];
         let mut para_styles: Vec<ParaStyle> = vec![];
+        let mut placed = false;
         let mut rest = vec![];
         if let Some((tp, followed)) = path {
             let bp = &followed.path;
@@ -1530,7 +1944,7 @@ impl Ctx {
             let mut off = 0.0;
             for i in 0..n {
                 off -= dy[i];
-                cells[i].style.baseline_shift += off;
+                cells[i].style.baseline_shift += off - drop[i];
                 if i > 0 {
                     cells[i - 1].kern += dx[i];
                 }
@@ -1636,7 +2050,12 @@ impl Ctx {
             let width: f64 = lay.glyphs.iter().map(|g| g.advance).sum();
             // Glyphs turn 90° clockwise; centre the em box on the column (SVG's central baseline).
             let centre = lay.lines.first().map_or(0.0, |l| (l.ascent - l.descent) / 2.0);
-            let (x0, y0) = (finite(x[0].unwrap_or(0.0) - centre), finite(y[0].unwrap_or(0.0) + dy[0] - anchor * width));
+            // Unless another baseline is asked for: its characters then sit across from the first's.
+            let first = drops[0].unwrap_or(centre);
+            for (c, d) in cells.iter_mut().zip(&drops) {
+                c.style.baseline_shift += first - d.unwrap_or(centre);
+            }
+            let (x0, y0) = (finite(x[0].unwrap_or(0.0) - first), finite(y[0].unwrap_or(0.0) + dy[0] - anchor * width));
             let mut bp = BezPath::new();
             bp.move_to((x0, y0));
             bp.line_to((x0, y0 + width + 1.0));
@@ -1645,18 +2064,19 @@ impl Ctx {
         } else {
             let whole = cells.clone();
             let mut ys = vec![];
-            let (b, p, unplaced) = place(&mut cells, &x, &y, &dx, &dy, &anchor_of, &pin, &mut obj, &mut ys);
+            let (b, p, unplaced) = place(&mut cells, &x, &y, &dx, &dy, &drop, &anchor_of, &pin, &mut obj, &mut ys);
+            placed = places_characters(&x, &b);
             (breaks, para_styles) = (b, p);
             if !unplaced.is_empty() {
                 // One object cannot put every absolutely placed character on its x: the text becomes
                 // several, the first of them `obj`.
-                let mut pieces = split(&whole, &x, &y, &dx, &dy, &ys, &anchor_of, &pin, unplaced).into_iter();
+                let mut pieces = split(&whole, &x, &y, &dx, &dy, &drop, &ys, &anchor_of, &pin, unplaced).into_iter();
                 if let Some(first) = pieces.next() {
-                    (obj, cells, breaks, para_styles) = (first.obj, first.cells, first.breaks, first.paras);
+                    (obj, cells, breaks, para_styles, placed) = (first.obj, first.cells, first.breaks, first.paras, first.placed);
                 }
                 rest = pieces
                     .map(|mut p| {
-                        let servers = finish(&mut p.obj, &p.cells, &p.breaks, p.paras, &pin);
+                        let servers = finish(&mut p.obj, &p.cells, &p.breaks, p.paras, &pin, p.placed);
                         (p.obj, servers)
                     })
                     .collect();
@@ -1666,7 +2086,7 @@ impl Ctx {
                 ));
             }
         }
-        let servers = finish(&mut obj, &cells, &breaks, para_styles, &pin);
+        let servers = finish(&mut obj, &cells, &breaks, para_styles, &pin, placed);
         // The placeholder covers the text (laid out when a paint server needs its bounding box).
         let bounds = |o: &TextObject| if paints.is_empty() { o.bounds() } else { Some(o.xf.transform_rect_bbox(measure(o).bounds)) };
         let b = rest.iter().filter_map(|(o, _)| bounds(o)).fold(bounds(&obj), |all, b| Some(all.map_or(b, |a| a.union(b)))).unwrap_or_default();
@@ -1729,9 +2149,15 @@ pub(super) fn size_scale(t: &TextObject, xf: Affine) -> f64 {
 }
 
 /// Make text space `k` times larger and the transform `1 / k` times smaller, so the type draws
-/// the same at `k` times its size (and leading, baseline shift, character strokes and path): the
-/// size the Character panel shows is the size it draws at.
+/// the same at `k` times its size (and leading, baseline shift, indents, character strokes and
+/// path): the size the Character panel shows is the size it draws at. The character strokes'
+/// numbers, now at their last scale, are kept within the ranges a document takes.
 pub(super) fn fold_scale(t: &mut TextObject, k: f64) {
+    // The indents that put lines on their own anchors ([`place`], [`keep_reader_anchors`]).
+    for p in std::iter::once(&mut t.para).chain(&mut t.paras) {
+        p.left_indent *= k;
+        p.right_indent *= k;
+    }
     for r in &mut t.runs {
         let st = &mut r.style;
         st.size *= k;
@@ -1739,6 +2165,7 @@ pub(super) fn fold_scale(t: &mut TextObject, k: f64) {
         st.baseline_shift *= k;
     }
     t.scale_char_strokes(k);
+    t.runs.iter_mut().for_each(|r| r.style.keep_stroke_in_range());
     let up = Affine::scale(k);
     match &mut t.kind {
         TextKind::OnPath { path, .. } | TextKind::Area { frame: path } => path.transform(up),
@@ -1770,7 +2197,8 @@ fn leading_tolerance(spacing: f64) -> f64 {
 
 /// Point type `obj` of `cells` placed by the positioning lists ([`lines`]): sets its justification
 /// and transform, and returns its line breaks, its paragraph styles and the absolutely placed
-/// characters kerning cannot put on their x. `ys` takes each character's line baseline and y.
+/// characters kerning cannot put on their x. `drop` is how far each character's baseline is below its
+/// y ([`Ctx::drop`]). `ys` takes each character's line baseline and y, without it.
 #[allow(clippy::too_many_arguments)]
 fn place(
     cells: &mut [Cell],
@@ -1778,6 +2206,7 @@ fn place(
     y: &[Option<f64>],
     dx: &[f64],
     dy: &[f64],
+    drop: &[f64],
     anchor_of: &dyn Fn(usize) -> f64,
     pin: &dyn Fn(&mut TextObject),
     obj: &mut TextObject,
@@ -1786,9 +2215,9 @@ fn place(
     let mut breaks = vec![];
     let mut para_styles = vec![];
     let origin = Point::new(x[0].unwrap_or(0.0) + dx[0], y[0].unwrap_or(0.0) + dy[0]);
-    let (justify, left, starts, unplaced) = lines(cells, x, y, dx, dy, anchor_of, pin, origin.x, &mut breaks, ys);
+    let (justify, left, starts, unplaced) = lines(cells, x, y, dx, dy, drop, anchor_of, pin, origin.x, &mut breaks, ys);
     obj.para.justify = justify;
-    obj.xf = Affine::translate((finite(left), finite(origin.y)));
+    obj.xf = Affine::translate((finite(left), finite(origin.y + drop[0])));
     // Lines anchored differently or at different x (paragraphs aligned or indented
     // differently): each line's paragraph takes its alignment, and indents that put it
     // where it was.
@@ -1810,15 +2239,25 @@ fn place(
 }
 
 /// Gives `obj` the runs of `cells` with `breaks`, its paragraph styles and its paragraph
-/// directions; returns the paint indices of its runs.
-fn finish(obj: &mut TextObject, cells: &[Cell], breaks: &[Break], para_styles: Vec<ParaStyle>, pin: &dyn Fn(&mut TextObject)) -> Vec<Key> {
+/// directions; returns the paint indices of its runs. `placed`: its characters are placed on their
+/// own ([`places_characters`]), so [`lines`] put each line where a reader draws it.
+fn finish(
+    obj: &mut TextObject,
+    cells: &[Cell],
+    breaks: &[Break],
+    para_styles: Vec<ParaStyle>,
+    pin: &dyn Fn(&mut TextObject),
+    placed: bool,
+) -> Vec<Key> {
     let (runs, servers) = assemble(cells, breaks).0;
     obj.runs = runs;
     if !para_styles.is_empty() {
         obj.set_paragraph_styles(para_styles);
     }
     pin(obj);
-    keep_reader_anchors(obj);
+    if !placed {
+        keep_reader_anchors(obj);
+    }
     servers
 }
 
@@ -1828,6 +2267,8 @@ struct Piece {
     cells: Vec<Cell>,
     breaks: Vec<Break>,
     paras: Vec<ParaStyle>,
+    /// [`places_characters`] of the piece.
+    placed: bool,
 }
 
 /// How many times [`split`] cuts a piece before the characters kerning cannot place; a piece that
@@ -1848,6 +2289,7 @@ fn split(
     y: &[Option<f64>],
     dx: &[f64],
     dy: &[f64],
+    drop: &[f64],
     ys: &[(f64, f64)],
     anchor_of: &dyn Fn(usize) -> f64,
     pin: &dyn Fn(&mut TextObject),
@@ -1870,8 +2312,10 @@ fn split(
         let mut pdy = dy[r.clone()].to_vec();
         pdy[0] = 0.0;
         let mut obj = TextObject::point(Point::ZERO, "", CharStyle::default());
-        let (breaks, paras, unplaced) = place(&mut cells, &x[r.clone()], &py, &dx[r], &pdy, &|j| anchor_of(s + j), pin, &mut obj, &mut vec![]);
-        (Piece { obj, cells, breaks, paras }, unplaced.into_iter().map(|j| s + j).collect::<Vec<_>>())
+        let px = &x[r.clone()];
+        let (breaks, paras, unplaced) = place(&mut cells, px, &py, &dx[r.clone()], &pdy, &drop[r], &|j| anchor_of(s + j), pin, &mut obj, &mut vec![]);
+        let placed = places_characters(px, &breaks);
+        (Piece { obj, cells, breaks, paras, placed }, unplaced.into_iter().map(|j| s + j).collect::<Vec<_>>())
     };
     let mut done = vec![];
     let mut todo = vec![(0..cells.len(), unplaced, 0)];
@@ -1906,7 +2350,8 @@ type LineStart = (usize, f64, f64);
 /// starting at a character sits on its anchor, and `pin` sets the paragraph directions of the
 /// text ([`pin_direction`]). When characters are placed on their own, every line is left-aligned
 /// and its anchor x is its left edge. Also returns the absolutely placed characters kerning cannot
-/// put on their x. `ys` takes each character's line baseline and y.
+/// put on their x. `drop` is how far each character's baseline is below its y ([`Ctx::drop`]). `ys`
+/// takes each character's line baseline and y, without it.
 #[allow(clippy::too_many_arguments)]
 fn lines(
     cells: &mut [Cell],
@@ -1914,6 +2359,7 @@ fn lines(
     y: &[Option<f64>],
     dx: &[f64],
     dy: &[f64],
+    drop: &[f64],
     anchor_of: &dyn Fn(usize) -> f64,
     pin: &dyn Fn(&mut TextObject),
     x0: f64,
@@ -1929,11 +2375,15 @@ fn lines(
     let mut lines = vec![(0, x0)];
     let mut targets: Vec<(usize, f64)> = vec![];
     let mut added = 0usize;
+    // The baseline of the line's first character is the line's.
+    let mut line_drop = drop[0];
     for i in 1..n {
         let ny = y[i].unwrap_or(cur) + dy[i];
         let lead = cells[i].style.effective_leading();
-        let gap = ny - base;
-        if let Some(ax) = x[i].filter(|_| gap.is_finite() && gap > lead * 0.5) {
+        // From baseline to baseline. A character placed far enough below the line starts another,
+        // unless its baseline isn't below the line's, as a line can't have that leading.
+        let gap = ny - base + (drop[i] - line_drop);
+        if let Some(ax) = x[i].filter(|_| gap.is_finite() && gap > 0.0 && ny - base > lead * 0.5) {
             // Whole multiples of the auto leading add blank lines (not without limit: a far-off y
             // mustn't ask for billions); other spacing is one break.
             let count = (gap / lead).round().clamp(1.0, MAX_LINE_GAP);
@@ -1943,6 +2393,7 @@ fn lines(
             breaks.push(Break { at: i, count: count as usize, leading: gap / count });
             lines.push((i, ax + dx[i]));
             (base, cur) = (ny, ny);
+            line_drop = drop[i];
             ys.push((base, cur));
             continue;
         }
@@ -1952,7 +2403,7 @@ fn lines(
             Some(ax) => targets.push((i, ax + dx[i])),
             None => cells[i - 1].kern += dx[i],
         }
-        cells[i].style.baseline_shift += base - cur;
+        cells[i].style.baseline_shift += base - cur - (drop[i] - line_drop);
     }
     // A line's characters take its spacing as leading unless it is their auto leading.
     for (k, b) in breaks.iter().enumerate() {
@@ -2114,52 +2565,83 @@ fn lines(
     (Justify::Left, line_left[0], starts, unplaced)
 }
 
-/// Centred and right-aligned lines of point type `obj` where a reader draws them. `text-anchor`
-/// aligns a line's advance, which ends after the letter spacing of its last character (SVG
-/// export anchors lines so); VectorCraft aligns a line without that tracking
-/// ([`vectorcraft_text::LineInfo::trailing`]). Each such line moves back by its share of it: the
-/// type moves when every line moves alike, otherwise each paragraph's right indent takes the
-/// tracking (a line of imported point type is a paragraph). A right-to-left paragraph's lines
-/// keep all their tracking in the layout (`trailing` is 0), so they stay where they are and their
-/// whole advance sits on the anchor. Browsers add that letter spacing
+/// Whether text with these `x` positions and line `breaks` has characters placed on their own
+/// inside a line: each line after the first starts at an x of its own, and any other x is one.
+fn places_characters(x: &[Option<f64>], breaks: &[Break]) -> bool {
+    x.iter().skip(1).flatten().count() > breaks.len()
+}
+
+/// Lines of point type `obj` where a reader draws them. `text-anchor` aligns a line's whole
+/// advance, with the spaces at its end and the letter spacing after its last character (SVG
+/// export anchors lines so). VectorCraft leaves that tracking out
+/// ([`vectorcraft_text::LineInfo::trailing`]), and also the spaces at the end of a right-to-left
+/// line, which it draws left of the line, or after a right-to-left character. Each line moves by
+/// how far the edge or middle it is aligned by is from that of its advance: the type moves when
+/// every line moves alike, otherwise each paragraph's indent takes the move (a line of imported
+/// point type is a paragraph). Browsers add the letter spacing after the last character
 /// today; CSS WG issue 1518 and Firefox bugs 1907305 and 1913554 may drop it at a line's end.
 fn keep_reader_anchors(obj: &mut TextObject) {
-    let share = |j: Justify| match j {
-        Justify::Center => 0.5,
-        Justify::Right => 1.0,
-        _ => 0.0,
-    };
-    // Laid out only when a line may move: tracked type with a centred or right-aligned paragraph.
-    if !matches!(obj.kind, TextKind::Point)
-        || obj.vertical
-        || obj.runs.iter().all(|r| r.style.tracking == 0.0)
-        || obj.paragraph_styles().iter().all(|p| share(p.justify) == 0.0)
-    {
+    if !matches!(obj.kind, TextKind::Point) || obj.vertical {
         return;
     }
+    let aligned = |j: Justify| matches!(j, Justify::Center | Justify::Right);
     let plain = obj.plain_text();
-    // Each line's paragraph, its tracking left out and how far that moves it.
-    let lines: Vec<(usize, f64, f64)> = measure(obj)
+    let mut styles = obj.paragraph_styles();
+    // Laid out only when a line may move: a centered or right-aligned one that is tracked or ends in
+    // a space, or a right-to-left one that ends in a space. A line separator (U+2028) ends a line too.
+    let tracked = obj.runs.iter().any(|r| r.style.tracking != 0.0);
+    let space = |c: char| c.is_whitespace() || c == '\u{200B}';
+    let may_move = plain.split('\n').zip(&styles).any(|(para, style)| {
+        let spaced = para.split('\u{2028}').any(|line| line.ends_with(space));
+        (aligned(style.justify) && (tracked || spaced)) || (spaced && vectorcraft_text::paragraph_is_rtl(para, style.direction))
+    });
+    if !may_move {
+        return;
+    }
+    let lay = measure(obj);
+    // Each line's paragraph and how far right the line moves. A blank line or one of only spaces
+    // draws nothing, so it needs no move and no indent of its own.
+    // The lines are in text order, so each one's paragraph is counted on from the line before.
+    let (mut para, mut counted) = (0, 0);
+    let mut lines: Vec<(usize, f64)> = lay
         .lines
         .iter()
-        .map(|l| {
-            let para = plain.get(..l.start).map_or(0, |before| before.matches('\n').count());
-            let trailing = if l.trailing.is_finite() { l.trailing } else { 0.0 };
-            (para, trailing, share(obj.para_at(para).justify) * trailing)
+        .filter(|l| plain.get(l.start..l.end).is_some_and(|line| !line.chars().all(space)))
+        .filter_map(|l| {
+            para += plain.get(counted..l.start)?.matches('\n').count();
+            counted = l.start;
+            // A line's glyphs are laid out in the order they are drawn, from the left.
+            let glyphs = lay.glyphs.get(l.glyph_start..l.glyph_end)?;
+            let (first, last) = (glyphs.first()?, glyphs.last()?);
+            let left = l.x0 - first.origin.x;
+            let right = l.x1 - l.trailing - (last.origin.x + last.advance);
+            let moves = match styles.get(para)?.justify {
+                Justify::Center => (left + right) / 2.0,
+                Justify::Right => right,
+                _ => left,
+            };
+            Some((para, finite(moves)))
         })
         .collect();
-    let Some(&(_, _, first)) = lines.first() else { return };
-    if first == 0.0 && lines.iter().all(|l| l.2 == 0.0) {
+    // A line separator (U+2028) breaks a paragraph into several lines, which share its indents: its
+    // first line keeps its anchor.
+    lines.dedup_by_key(|l| l.0);
+    let Some(&(_, first)) = lines.first() else { return };
+    // Less than this is rounding.
+    const EPS: f64 = 1e-9;
+    if lines.iter().all(|l| l.1.abs() < EPS) {
         return;
     }
-    if lines.iter().all(|l| (l.2 - first).abs() < 1e-9) {
-        obj.xf *= Affine::translate((-first, 0.0));
+    if lines.iter().all(|l| (l.1 - first).abs() < EPS) {
+        obj.xf *= Affine::translate((first, 0.0));
         return;
     }
-    let mut styles = obj.paragraph_styles();
-    for &(para, trailing, moves) in &lines {
-        if let Some(style) = styles.get_mut(para).filter(|_| moves != 0.0) {
-            style.right_indent += trailing;
+    for &(para, moves) in lines.iter().filter(|l| l.1.abs() >= EPS) {
+        let Some(style) = styles.get_mut(para) else { continue };
+        match style.justify {
+            Justify::Center => style.right_indent -= 2.0 * moves,
+            Justify::Right => style.right_indent -= moves,
+            _ => style.left_indent += moves,
         }
     }
     obj.set_paragraph_styles(styles);
@@ -2247,6 +2729,17 @@ impl FirstStrong {
     fn of(&self, n: roxmltree::NodeId) -> Option<bool> {
         let span = self.spans.get(&n)?;
         self.next.get(span.start).copied().flatten().filter(|&(at, _)| at < span.end).map(|(_, rtl)| rtl)
+    }
+}
+
+/// Add `ch` to the last of `runs`, or in a new run of the same style where its language differs.
+fn push_in_language(runs: &mut Vec<TextRun>, ch: char, language: Option<&str>) {
+    let Some(last) = runs.last_mut() else { return };
+    if last.style.language.as_deref() == language {
+        last.text.push(ch);
+    } else {
+        let style = CharStyle { language: language.map(str::to_string), ..last.style.clone() };
+        runs.push(TextRun::new(ch.to_string(), style));
     }
 }
 

@@ -406,30 +406,161 @@ fn character_kerning_setter_and_automatic_pair_value() {
     assert_eq!(shared(&app, |s| (s.optical_kerning, s.kerning)), None, "a mixed range shows a blank Kerning field");
 }
 
+/// An app with a document that holds one type object, "Ab" at 12 pt, and nothing selected; its id.
+fn nothing_selected() -> (VectorcraftApp, u64) {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.prefs.placeholder_text = false;
+    app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+    let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "Ab", "size": 12})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.none", json!({})).unwrap();
+    (app, id)
+}
+
+/// The character style of the type a click of the Type tool at (300, 300) makes.
+fn style_of_clicked_type(app: &mut VectorcraftApp) -> CharStyle {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    let view = app.view_info();
+    app.session.select_tool("type", view).unwrap();
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        app.session.pointer(&PointerEvent::new(kind, 300.0, 300.0), view).unwrap();
+    }
+    let (id, _, _) = text_editing(app).expect("the click makes type to edit");
+    story_frame(app, id.0).first_style()
+}
+
+/// With nothing selected, or art that is not type, the Character panel shows its fields, and a value
+/// typed there leaves the document alone and reaches the type made next. Selected type still takes
+/// the values itself.
+#[test]
+fn values_typed_with_no_type_selected_reach_the_next_type() {
+    for with_art in [false, true] {
+        let (mut app, id) = nothing_selected();
+        if with_art {
+            let art = app.run("shape.rectangle", json!({"x": 10, "y": 100, "width": 50, "height": 50})).unwrap()["id"].clone();
+            app.run("select.set", json!({ "ids": [art] })).unwrap();
+        }
+        let (doc, undo) = (app.session.active().unwrap().doc.clone(), undo_steps(&app));
+        let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+        panel.type_into("Tracking", "50");
+        assert_eq!(shared(&panel.app(), |s| s.tracking), Some(50.0), "the field shows it");
+        {
+            let mut app = panel.app();
+            assert_eq!(app.session.active().unwrap().doc, doc);
+            assert_eq!(undo_steps(&app), undo);
+            assert_eq!(style_of_clicked_type(&mut app).tracking, 50.0, "with art selected: {with_art}");
+            app.session.select_tool("selection", Default::default()).unwrap();
+            app.run("select.set", json!({"ids": [id]})).unwrap();
+        }
+        panel.type_into("Tracking", "20");
+        let mut app = panel.app();
+        assert_eq!(story_frame(&app, id).first_style().tracking, 20.0);
+        app.run("select.none", json!({})).unwrap();
+        assert_eq!(shared(&app, |s| s.tracking), Some(50.0), "selected type leaves new type's settings alone");
+    }
+}
+
+/// Type › Font, Type › Size, the recent fonts, Bold and Underline set new type with no type selected,
+/// and a row that sets more than the font or size still asks for type.
+#[test]
+fn type_menu_rows_set_new_type_with_no_type_selected() {
+    let (mut app, id) = nothing_selected();
+    let before = story_frame(&app, id).first_style();
+    let undo = undo_steps(&app);
+    crate::menus::invoke(&mut app, "text.setStyle", json!({"font": "Inter"}));
+    crate::menus::invoke(&mut app, "text.setStyle", json!({"size": 36}));
+    let s = char_style(&app).unwrap();
+    assert_eq!((s.font_family.as_str(), s.size), ("Inter", 36.0));
+    assert_eq!(app.recent_fonts().first().map(String::as_str), Some("Inter"));
+    app.run("text.newTypeStyle", json!({"font": "Source Sans 3"})).unwrap();
+    app.run("type.recentFont2", json!({})).unwrap();
+    assert_eq!(char_style(&app).unwrap().font_family, "Inter");
+    app.run("text.newTypeStyle", json!({"font": "Source Sans 3"})).unwrap();
+    app.run("type.bold", json!({})).unwrap();
+    assert_eq!(app.run("type.underline", json!({})), Ok(json!(true)));
+    let s = char_style(&app).unwrap();
+    assert_eq!((s.font_style.as_str(), s.underline), ("Bold", true));
+    assert_eq!(app.run("type.underline", json!({})), Ok(json!(false)), "a second press turns it off");
+    assert!(app.run("type.superscript", json!({})).is_err(), "its keys zoom in with no type selected");
+    assert_eq!(undo_steps(&app), undo);
+    assert_eq!(story_frame(&app, id).first_style(), before);
+}
+
+/// A font row under the pointer shows in new type's settings until the menu leaves it, the panel's
+/// fields keep the font chosen before, and a pick keeps the row's font.
+#[test]
+fn a_font_hover_over_new_type_goes_back() {
+    use craft::behavior::Preview;
+    let (mut app, _) = nothing_selected();
+    let undo = undo_steps(&app);
+    app.run("text.newTypeStyle", json!({"font": "Inter"})).unwrap();
+    let family = |app: &VectorcraftApp| app.session.active().unwrap().new_type_attrs.get("font_family").cloned();
+    let owner = egui::Id::unique("font hover");
+    font_menu::apply_preview(&mut app, owner, Preview::Shows("Source Serif 4".into()), None);
+    assert_eq!(family(&app), Some(json!("Source Serif 4")));
+    assert_eq!(char_style(&app).unwrap().font_family, "Inter");
+    font_menu::apply_preview(&mut app, owner, Preview::Ended, None);
+    assert_eq!(family(&app), Some(json!("Inter")));
+    assert!(!app.session.in_interaction());
+    let pick = craft::behavior::GestureId::new(3);
+    font_menu::apply_family(&mut app, EditEvent::begin(pick, Mixed::Same("Inter".into()), "Font".into(), None), None);
+    font_menu::apply_family(&mut app, EditEvent::commit(pick, Mixed::Same("Inter".into()), "Source Serif 4".into()), None);
+    assert_eq!(char_style(&app).unwrap().font_family, "Source Serif 4");
+    assert_eq!(undo_steps(&app), undo);
+}
+
+/// Reset Panel with no type selected puts new type's character settings back, records no undo step
+/// and leaves its OpenType features, which the panel does not show.
+#[test]
+fn reset_panel_resets_new_type_with_no_type_selected() {
+    let (mut app, _) = nothing_selected();
+    let undo = undo_steps(&app);
+    app.run("text.newTypeStyle", json!({"tracking": 50, "hScale": 80, "features": ["salt"]})).unwrap();
+    app.run("ui.character.reset", json!({})).unwrap();
+    let s = char_style(&app).unwrap();
+    assert_eq!((s.tracking, s.h_scale, s.features), (0.0, 100.0, vec!["salt".to_string()]));
+    assert_eq!(undo_steps(&app), undo);
+    assert!(app.session.active().unwrap().undo_group.is_none());
+}
+
+/// The panel menu's rows for a type object or for selected characters are dimmed while the panel sets
+/// new type, and the anti-aliasing row is left out; the character rows stay on.
+#[test]
+fn rows_of_a_type_object_are_off_for_new_type() {
+    let (mut app, id) = nothing_selected();
+    for selected in [false, true] {
+        for command in ["type.superscript", "type.subscript", "type.fractionalWidths"] {
+            assert_eq!(state(&app, &CommandRef::new(command)).0, selected, "{command}, type selected: {selected}");
+        }
+        assert!(state(&app, &CommandRef::with_params("ui.character.reset", json!({}))).0);
+        assert_eq!(rows(&app).contains(CharacterRows::ANTI_ALIAS), selected);
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+    }
+}
+
 /// Highlight Font Name, Font Size, Kerning and Tracking ask the framework to focus the field by its
-/// document key, and nothing is focused when no type is selected.
+/// document key, with type selected and with none. Without a document they fail, and nothing takes the focus.
 #[test]
 fn highlight_commands_ask_the_framework_to_focus_the_field_by_key() {
     use crate::tests::panel_harness::Panel;
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
-    let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "AVAX", "size": 12})).unwrap()["id"].clone();
-    app.run("select.none", json!({})).unwrap();
     let fields = [(Field::FontName, "Font family"), (Field::FontSize, "Font size"), (Field::Kerning, "Kerning"), (Field::Tracking, "Tracking")];
-    let mut panel = Panel::new(app, show);
+    let mut panel = Panel::new(VectorcraftApp::new(Session::new(), Default::default()), show);
     for (field, name) in fields {
-        assert!(highlight(&mut panel.app(), field).is_err(), "{field:?} without selected type");
+        assert!(highlight(&mut panel.app(), field).is_err(), "{field:?} without a document");
         panel.frame();
-        // Without selected type the panel shows its empty state, so the field may not be there at all.
-        assert!(!(panel.shows(name) && panel.focused(name)), "{name} took the focus without selected type");
+        // Without a document the panel shows its empty state, so the field may not be there at all.
+        assert!(!(panel.shows(name) && panel.focused(name)), "{name} took the focus without a document");
         assert_eq!(panel.app().character_focus, None);
     }
-    panel.app().run("select.set", json!({"ids": [id]})).unwrap();
-    for (field, name) in fields {
-        highlight(&mut panel.app(), field).unwrap();
-        panel.frame();
-        assert!(panel.focused(name), "{name} has the focus");
-        assert_eq!(panel.app().character_focus, None, "{field:?}: the request is taken");
+    panel.app().run("file.new", json!({"width": 300, "height": 200})).unwrap();
+    let id = panel.app().run("text.create", json!({"x": 20, "y": 50, "text": "AVAX", "size": 12})).unwrap()["id"].clone();
+    for ids in [json!([id]), json!([])] {
+        panel.app().run("select.set", json!({ "ids": ids })).unwrap();
+        for (field, name) in fields {
+            highlight(&mut panel.app(), field).unwrap();
+            panel.frame();
+            assert!(panel.focused(name), "{name} has the focus with {ids} selected");
+            assert_eq!(panel.app().character_focus, None, "{field:?}: the request is taken");
+        }
     }
 }
 
@@ -962,9 +1093,8 @@ fn bold_and_italic_pick_the_familys_own_faces() {
     assert_eq!(face_of("Bold Italic"), (true, false, true, vec![]));
     assert_eq!(face_of("SemiBold"), (false, false, false, vec![]));
     assert_eq!(face_of("Narrow Italic"), (false, true, true, vec!["narrow".to_string()]));
-    // No type selected: a message, nothing changed.
+    // Without a document: a message, nothing changed.
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
     assert!(toggle_face(&mut app, Face::Bold).is_err());
     assert!(!crate::menus::enabled(&app, "type.bold"));
 }
@@ -2342,12 +2472,13 @@ fn formatted_text_for_font_reset() -> (VectorcraftApp, u64) {
 }
 
 #[test]
-fn reset_panels_reject_missing_type_without_an_undo_step() {
+fn reset_panels_with_no_type_selected_record_no_undo_step() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
     let steps = app.session.active().unwrap().history.undo.len();
-    for command in ["ui.character.reset", "ui.paragraph.reset"] {
-        assert!(app.run(command, json!({})).is_err(), "{command}: nothing to reset");
+    // With no type selected, the Character panel resets new type, which has no undo step.
+    for (command, runs) in [("ui.character.reset", true), ("ui.paragraph.reset", false)] {
+        assert_eq!(app.run(command, json!({})).is_ok(), runs, "{command}");
         let state = app.session.active().unwrap();
         assert!(state.undo_group.is_none(), "{command}: no group opened");
         assert_eq!(state.history.undo.len(), steps, "{command}: no step recorded");
@@ -3007,6 +3138,120 @@ fn story_changes_follow_the_edited_frames_thread_after_the_first_saved_frame_lea
     for id in [b, c] {
         assert_eq!(distinct(story_sizes(&app, id)), [9.0], "frame {id} takes the size");
     }
+}
+
+/// A story of three empty frames, the whole of it selected by Select All with the Type tool in its first frame.
+fn empty_story_selected() -> (VectorcraftApp, [u64; 3]) {
+    let (mut app, a, b, c) = three_frames_of("Text", 60);
+    select_all_from(&mut app, a);
+    text_key(&mut app, ToolKey::Delete, Mods::default());
+    end_typing(&mut app);
+    app.run("select.all", json!({})).unwrap();
+    let frames = [a, b, c];
+    for id in frames {
+        assert_eq!(story_frame(&app, id).plain_text(), "", "frame {id} is empty");
+    }
+    assert_eq!(text_story(&app), Some(frames.map(NodeId).to_vec()));
+    assert_eq!(text_editing(&app), Some((NodeId(a), 0, 0)));
+    (app, frames)
+}
+
+/// `read` of the style of every run in `frames`, those of empty frames included.
+fn frame_values<T>(app: &VectorcraftApp, frames: &[u64], read: fn(&CharStyle) -> T) -> Vec<T> {
+    frames.iter().flat_map(|&id| story_frame(app, id).runs).map(|run| read(&run.style)).collect()
+}
+
+/// After Select All in an empty threaded story, Kerning sets every frame in one undo step, and the same value again
+/// adds none. At a caret in the same empty frame there is no pair to kern, so it sets nothing.
+#[test]
+fn kerning_after_select_all_sets_an_empty_story() {
+    let (mut app, frames) = empty_story_selected();
+    let undo = undo_steps(&app);
+    set_kerning(&mut app, json!(-50));
+    assert_eq!(frame_values(&app, &frames, |s| s.kerning), [Some(-50.0); 3], "every frame takes the kerning");
+    assert_eq!(undo_steps(&app), undo + 1, "one undo step");
+    assert_eq!(values(&mut app).kerning, Some(Kerning::Manual(-50.0)), "the field shows it");
+    set_kerning(&mut app, json!(-50));
+    assert_eq!(undo_steps(&app), undo + 1, "nothing changed, so there is no new step");
+
+    app.session.set_tool_option("textSelection", &json!({"editing": frames[0], "anchor": 0, "caret": 0}));
+    assert_eq!(text_story(&app), None, "a caret, not the story");
+    set_kerning(&mut app, json!(30));
+    assert_eq!(frame_values(&app, &frames, |s| s.kerning), [Some(-50.0); 3], "a caret in empty text has no pair");
+    assert_eq!(undo_steps(&app), undo + 1);
+}
+
+/// After Select All in an empty threaded story, the fields read every frame, also while a font from the picker shows,
+/// and a value they set reaches every frame. At a caret they read the edited frame. The font field always does: it
+/// shows the font that typed text takes.
+#[test]
+fn fields_after_select_all_read_every_frame_of_an_empty_story() {
+    let (mut app, frames) = empty_story_selected();
+    let [a, b, _] = frames;
+    let doc = Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+    let NodeKind::Text(text) = &mut doc.node_mut(NodeId(b)).unwrap().kind else { panic!("not text") };
+    for run in &mut text.runs {
+        run.style.size = 24.0;
+        run.style.font_family = "Source Serif 4".into();
+    }
+    assert_eq!(frame_values(&app, &frames, |s| s.size), [12.0, 24.0, 12.0]);
+    assert_eq!(shared_effective(&app, |s| s.size), None, "the second frame's size differs");
+    let edited = story_frame(&app, a).runs[0].style.font_family.clone();
+    assert_ne!(edited, "Source Serif 4", "the second frame's font differs");
+    assert_eq!(values(&mut app).family, Some(edited), "the font field shows the edited frame's font");
+    assert_eq!(shared(&app, |s| s.tracking), Some(0.0), "the frames share their tracking");
+
+    let owner = egui::Id::unique("font hover");
+    font_menu::apply_preview(&mut app, owner, Preview::Shows("Source Serif 4".into()), None);
+    assert!(font_menu::owns_preview(&app));
+    assert_eq!(shared_effective(&app, |s| s.size), None, "the sizes still differ while a font previews");
+    font_menu::apply_preview(&mut app, owner, Preview::Ended, None);
+    assert!(!font_menu::owns_preview(&app));
+
+    app.session.set_tool_option("textSelection", &json!({"editing": a, "anchor": 0, "caret": 0}));
+    assert_eq!(shared_effective(&app, |s| s.size), Some(12.0), "a caret reads its own frame");
+
+    app.run("select.all", json!({})).unwrap();
+    format(&mut app, json!({"size": 9}));
+    assert_eq!(frame_values(&app, &frames, |s| s.size), [9.0; 3]);
+    assert_eq!(shared_effective(&app, |s| s.size), Some(9.0));
+}
+
+/// A frame threaded in before the edited one can take a selected story's whole text: the fields still read that text,
+/// and Kerning still sets it.
+#[test]
+fn fields_and_kerning_follow_a_selected_story_that_left_the_edited_frame() {
+    let (mut app, a, ..) = three_frame_story(60);
+    app.run("text.setRangeStyle", json!({"id": a, "start": 0, "end": 4, "size": 8})).unwrap();
+    select_all_from(&mut app, a);
+    let first = app.run("text.thread.add", json!({"from": a, "before": true, "rect": [700, 10, 400, 600]})).unwrap()["id"].as_u64().unwrap();
+    assert_eq!(text_editing(&app), Some((NodeId(a), 0, 0)), "the edited frame is empty");
+    assert_eq!(text_story(&app).map(|story| story.len()), Some(4), "the story stays selected");
+
+    assert_eq!(shared_effective(&app, |s| s.size), None, "the text has two sizes");
+    set_kerning(&mut app, json!(-50));
+    assert_eq!(distinct(frame_values(&app, &[first], |s| s.kerning)), [Some(-50.0)], "all of the text takes the kerning");
+}
+
+/// The Character Direction and Kashidas rows work after Select All in an empty threaded story, and are disabled at a
+/// caret in it.
+#[test]
+fn direction_and_kashidas_after_select_all_set_an_empty_story() {
+    let (mut app, frames) = empty_story_selected();
+    app.session.prefs.show_indic_options = true;
+    let rtl = CommandRef::with_params("ui.character.set", json!({"key": "charDirection", "value": "rightToLeft"}));
+    assert!(state(&app, &rtl).0, "enabled while the story is selected");
+    fire(&mut app, &rtl);
+    let set = Some(vectorcraft_doc::ParaDirection::RightToLeft);
+    assert_eq!(frame_values(&app, &frames, |s| s.char_direction), [set; 3]);
+    let kashidas = CommandRef::with_params("ui.character.toggle", json!({"key": "kashidas"}));
+    assert_eq!(state(&app, &kashidas), (true, true), "on by default, and enabled while the story is selected");
+    fire(&mut app, &kashidas);
+    assert_eq!(frame_values(&app, &frames, |s| s.kashidas), [false; 3]);
+
+    app.session.set_tool_option("textSelection", &json!({"editing": frames[0], "anchor": 0, "caret": 0}));
+    assert!(!state(&app, &rtl).0, "Character Direction is disabled at a caret");
+    assert!(!state(&app, &kashidas).0, "Kashidas is disabled at a caret");
 }
 
 /// A frame that left the thread after Select All takes no change, and a frame added to it does.

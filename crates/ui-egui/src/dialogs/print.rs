@@ -46,7 +46,7 @@ use craft_geom::{Affine, Rect as DRect, Vec2};
 use serde_json::{Map, Value, json};
 use vectorcraft_color::cms::Intent;
 use vectorcraft_doc::Unit;
-use vectorcraft_engine::cmd::print::{IMAGE_CHECK_RETRY, PAPER, PreviewArtCache, preview_with_art};
+use vectorcraft_engine::cmd::print::{IMAGE_CHECK_RETRY, PAPER, PreviewArtCache, document_inks, preview_with_art};
 use vectorcraft_engine::cmd::printpresets::DEFAULT_PRESET;
 use vectorcraft_pdf::{
     Choice, Emulsion, FontDownload, Media, Orientation, Origin, OutputMode, PostScriptLevel, PrintArtboards, PrintDataFormat, PrintImage,
@@ -145,6 +145,8 @@ struct Open {
     image_warning: bool,
     /// The sheet layout and shared artwork for these settings and document.
     preview: Option<(Stamp, ShownPreview)>,
+    /// The document's inks while the preview is refused (`Null`: none to list).
+    refused_inks: Value,
     preview_art: PreviewArtCache,
     links_checked: Option<crate::print::PpdInstant>,
     submission: Option<SubmissionCheck>,
@@ -659,6 +661,7 @@ fn start(
         marks_warning: false,
         image_warning: false,
         preview: None,
+        refused_inks: Value::Null,
         preview_art: Default::default(),
         links_checked: None,
         submission: None,
@@ -1182,7 +1185,7 @@ fn write_summary(
         // The dialog was drawn before this pass, so the next frame shows the new text.
         ctx.request_repaint();
     }
-    let inks = pv.ok().and_then(|v| v.get("documentInks")).cloned().unwrap_or(Value::Null);
+    let inks = pv.map_or(&open.refused_inks, |v| &v["documentInks"]).clone();
     let [pages, options, warnings] = summary_texts(pv, settings, has_doc, open.unit);
     on(dialogs, |p| {
         p.set_field("__summary.pages", pages.into());
@@ -1409,6 +1412,11 @@ fn load_preview(
         if !previous_art.zip(result.as_ref().ok()).is_some_and(|(previous, (_, art))| Arc::ptr_eq(previous, art)) {
             clear_preview_textures(open);
         }
+        open.refused_inks = if result.is_err() {
+            with_trim_inner_lobes(trim & 1 != 0, || document_inks(&app.session, &params, &mut open.preview_art)).unwrap_or_default()
+        } else {
+            Value::Null
+        };
         open.preview_failed = (has_ppd && result.is_err()).then_some(now);
         open.preview = Some((stamp, Arc::new(result)));
     }
@@ -1800,7 +1808,10 @@ fn print_sheet(app: &mut VectorcraftApp, open: &mut Open, pv: &Value, index: usi
         Some(ink) => Some((serde_json::from_value::<PrintSettings>(pv["settings"].clone()).ok()?, ink)),
         None => None,
     };
-    let simulate = plate.is_none() && pv["settings"]["advanced"]["overprints"].as_str() == Some(PrintOverprints::Simulate.id());
+    // In-RIP Separations print a page without a plate and don't use the Overprints option.
+    let simulate = plate.is_none()
+        && !separates(pv["settings"]["output"]["mode"].as_str())
+        && pv["settings"]["advanced"]["overprints"].as_str() == Some(PrintOverprints::Simulate.id());
     // With copies per sheet, `copies` holds each copy's artboard on the page.
     let copies: Vec<egui::Rect> =
         sheet["copies"].as_array().map(|a| a.iter().filter_map(rect_of).map(|r| egui_rect(&r)).collect()).unwrap_or_default();
@@ -2040,9 +2051,14 @@ const BITMAP_ON: &str = "__bitmap.on";
 /// Set by the pump while `advanced.bitmapResolution` is 0: the note on the raster effects resolution shows.
 const BITMAP_AT_DOCUMENT: &str = "__bitmap.atDocument";
 
+/// Whether output mode `mode` separates into inks ([`OutputMode::separates`]).
+fn separates(mode: Option<&str>) -> bool {
+    OutputMode::separating_ids().any(|id| Some(id) == mode)
+}
+
 /// The values of [`BITMAP_ON`] and [`BITMAP_AT_DOCUMENT`] for the print settings `settings`.
 fn bitmap_companions(settings: &Value) -> [(&'static str, bool); 2] {
-    let composite = settings["output"]["mode"].as_str() != Some(OutputMode::Separations.id());
+    let composite = !separates(settings["output"]["mode"].as_str());
     let on = composite && settings["advanced"]["printAsBitmap"].as_bool() == Some(true);
     // 0, the default, leaves the resolution to the document.
     let at_document = settings["advanced"]["bitmapResolution"].as_f64().is_none_or(|ppi| ppi == 0.0);
@@ -2073,8 +2089,7 @@ fn sections(lists: &Lists, units: LengthUnits, unit: Unit) -> Vec<PrintSection> 
     let unit_choices = Unit::ALL.iter().map(|u| (u.label().to_string(), tl!(u.label()).into())).collect();
     let tiles = scaling_ids(true);
     let flat = scaling_ids(false);
-    let separations = OutputMode::Separations.id();
-    let composite: Vec<&str> = OutputMode::IDS.iter().copied().filter(|i| *i != separations).collect();
+    let composite = [OutputMode::Composite.id()];
     let scaling_on: Vec<&str> = tiles.iter().copied().chain([PrintScaling::Custom.id()]).collect();
     let counts: Vec<i64> = (2..=i64::from(vectorcraft_pdf::MAX_COPIES)).collect();
     let media = if lists.media.is_empty() { own_media() } else { lists.media.clone() };
@@ -2189,8 +2204,8 @@ fn sections(lists: &Lists, units: LengthUnits, unit: Unit) -> Vec<PrintSection> 
         pick::<OutputMode>("output.mode", tl!("Mode:")),
         pick::<Emulsion>("output.emulsion", tl!("Emulsion:")),
         pick::<PrintImage>("output.image", tl!("Image:")),
-        flag("output.spotsToProcess", tl!("Convert All Spot Colors to Process")).enabled_when("output.mode", separations),
-        flag("output.overprintBlack", tl!("Overprint Black")).enabled_when("output.mode", separations),
+        flag("output.spotsToProcess", tl!("Convert All Spot Colors to Process")).enabled_when_in("output.mode", OutputMode::separating_ids()),
+        flag("output.overprintBlack", tl!("Overprint Black")).enabled_when_in("output.mode", OutputMode::separating_ids()),
         Param::section(tl!("Document Ink Options")),
         Param::custom("output.inks", "", ink_table),
     ];
@@ -2217,11 +2232,11 @@ fn sections(lists: &Lists, units: LengthUnits, unit: Unit) -> Vec<PrintSection> 
         .collect();
     let color = vec![
         Param::new("color.profile", tl!("Printer profile:"), ParamKind::choice(profiles, None)),
-        note("profileNote", tl!("Composite colours are converted to it; separations separate with it when it is a CMYK profile.")),
+        note("profileNote", tl!("Composite colors are converted to it; separations separate with it when it is a CMYK profile.")),
         Param::new("color.intent", tl!("Rendering intent:"), ParamKind::choice(intents, None)),
-        note("intentNote", tl!("How colours outside the press's gamut are separated.")),
+        note("intentNote", tl!("How colors outside the press's gamut are separated.")),
         flag("color.preserveNumbers", tl!("Preserve CMYK Numbers")),
-        note("preserveNote", tl!("CMYK colours print with their own values; off, they go through the colour settings too.")),
+        note("preserveNote", tl!("CMYK colors print with their own values; off, they go through the color settings too.")),
     ];
     let flatteners: Vec<(String, _)> = std::iter::once((String::new(), tl!(KEEP_TRANSPARENCY).into()))
         .chain(lists.flatteners.iter().map(|p| (p.clone(), p.clone().into())))
@@ -2236,7 +2251,7 @@ fn sections(lists: &Lists, units: LengthUnits, unit: Unit) -> Vec<PrintSection> 
             tl!("The PPD's imageable area sets the unprintable edges. The margin applies to a PPD page size without an imageable area."),
         )
         .shown(ppd),
-        flag("advanced.printAsBitmap", tl!("Print as Bitmap")).enabled_when_in("output.mode", composite.clone()),
+        flag("advanced.printAsBitmap", tl!("Print as Bitmap")).enabled_when_in("output.mode", composite),
         Param::number("advanced.bitmapResolution", tl!("Resolution:"), 0.0, 1.0, 0)
             .bounds(Some(0.0), Some(vectorcraft_pdf::MAX_BITMAP_RESOLUTION))
             .unit(UnitKind::PixelsPerInch)
@@ -2306,14 +2321,15 @@ fn marks_and_bleed(units: LengthUnits, step: f64) -> Vec<Param> {
     ]
 }
 
-/// The Document Ink table: every ink of the document (the pump writes them into `__inks` from the preview), the spot
-/// inks printing as process included. Nothing but a note unless the output is separations and there are inks.
+/// The Document Ink table: every ink of the document (the pump writes them into `__inks`, also while the preview is
+/// refused), the spot inks printing as process included. Nothing but a note unless the output separates into inks and
+/// there are some.
 fn ink_table(ui: &mut egui::Ui, fields: &mut DialogFields, _: &mut craft::ui::patterns::form_dialogs::CustomContext) -> egui::Response {
     let inks = match fields.get("__inks") {
         Some(FieldValue::Json(v)) => v.as_array().cloned().unwrap_or_default(),
         _ => Vec::new(),
     };
-    if fields.text("output.mode") != Some(OutputMode::Separations.id()) || inks.is_empty() {
+    if !separates(fields.text("output.mode")) || inks.is_empty() {
         return Text::new(tl!("Separations list the document's inks here: one page per ink that prints.")).shade(Shade::Muted).show(ui);
     }
     let all_spots = fields.bool("output.spotsToProcess") == Some(true);

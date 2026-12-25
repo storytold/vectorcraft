@@ -7,11 +7,13 @@ pub mod action_new;
 pub mod action_playback;
 pub mod action_select_object;
 pub mod action_set_options;
+pub(crate) mod action_step;
 pub mod action_stop;
 pub(crate) mod actions;
 pub(crate) mod artboard_guide_label;
 pub mod artboard_options;
 pub mod attributes_panel_options;
+pub(crate) mod batch;
 pub mod blend_options;
 pub(crate) mod brush_art_options;
 pub mod brush_delete;
@@ -115,6 +117,7 @@ pub mod placement_options;
 pub mod plugin;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod plugin_archive;
+pub(crate) mod plugin_files;
 mod png_options;
 pub(crate) mod preset_manager;
 pub(crate) mod preview;
@@ -198,7 +201,8 @@ pub use export_as::{export_selection, open as open_export_as};
 pub(crate) use export_for_screens::drop_unread_screen_settings;
 pub use export_for_screens::open as open_export_for_screens;
 pub(crate) use export_for_screens::{
-    ExportForScreensDialog, open_assets as open_export_for_screens_assets, saved_options as screen_saved_options, saved_rows as screen_saved_rows,
+    ExportForScreensDialog, drop_preset as drop_screens_preset, open_assets as open_export_for_screens_assets, saved_options as screen_saved_options,
+    saved_rows as screen_saved_rows,
 };
 pub(crate) use new_document::preset_name;
 pub use new_document::{create_without_dialog as new_document_without_dialog, open as open_new_document};
@@ -234,6 +238,8 @@ mod tests_package;
 mod tests_plugin_export;
 #[cfg(test)]
 mod tests_plugin_fields;
+#[cfg(test)]
+mod tests_plugin_files;
 #[cfg(test)]
 mod tests_plugin_generate;
 #[cfg(test)]

@@ -3,10 +3,10 @@
 
 use std::sync::Arc;
 
-use craft_geom::Rect;
+use craft_geom::{Rect, shapes};
 use serde_json::{Value, json};
-use vectorcraft_color::Paint;
-use vectorcraft_doc::{AppearanceItem, Node, NodeKind};
+use vectorcraft_color::{Color, Paint};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, Knockout, LayerColor, Node, NodeKind};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
 use crate::*;
@@ -187,6 +187,41 @@ fn a_300_px_png_at_300_ppi_places_as_72_pt_centred_selected_and_undoable() {
     assert!(top_children(&s).is_empty(), "each Place is one undo step");
 }
 
+/// `parent` names the layer or group the art goes on top of, whatever is isolated; `replace`,
+/// `template` and an id that is no layer or group are refused with the document unchanged.
+#[test]
+fn parent_places_the_art_on_top_of_the_named_layer_or_group() {
+    let mut s = session();
+    let square = |s: &mut Session, x: f64| s.execute("shape.rectangle", &json!({"x": x, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
+    let inner = square(&mut s, 10.0);
+    s.execute("select.set", &json!({"ids": [inner]})).unwrap();
+    let group = s.execute("object.group", &json!({})).unwrap()["id"].clone();
+    let other = square(&mut s, 40.0);
+    s.execute("select.set", &json!({"ids": [other]})).unwrap();
+    let isolated = s.execute("object.group", &json!({})).unwrap()["id"].clone();
+    s.execute("object.isolate", &json!({"id": isolated})).unwrap();
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="#0000ff"/></svg>"##;
+    let layer = json!(s.doc().unwrap().doc.layers[0].id.0);
+    for parent in [&group, &layer] {
+        let r = place(&mut s, "art.svg", svg, json!({"parent": parent}));
+        let kids: Vec<u64> = node(&s, parent).children().unwrap().iter().map(|n| n.id.0).collect();
+        assert_eq!(kids.last(), r["ids"][0].as_u64().as_ref(), "{parent}");
+    }
+    assert_eq!(node(&s, &isolated).children().unwrap().len(), 1);
+    let before = s.doc().unwrap().doc.clone();
+    for (extra, message) in [
+        (json!({"parent": group, "template": true}), "drop parent"),
+        (json!({"parent": other}), "is not a layer or group"),
+        (json!({"parent": 999_999}), "no layer or group 999999"),
+    ] {
+        let mut p = file("art.svg", svg);
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let e = s.execute("file.place", &p).unwrap_err().to_string();
+        assert!(e.contains(message), "{extra}: {e}");
+        assert!(s.doc().unwrap().doc == before, "{extra}: the document changed");
+    }
+}
+
 #[test]
 fn rect_fits_the_art_inside_keeping_its_aspect() {
     let mut s = session();
@@ -245,6 +280,34 @@ fn replace_keeps_the_transform_and_the_stacking_place() {
     assert!(close(b.atan2(a).to_degrees(), -30.0), "{:?}", im.xf);
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(top_children(&s)[0].id.0, first.as_u64().unwrap(), "one undo step brings the old image back");
+}
+
+/// Recoloring an image keeps the resolution its file declares, so replacing the recolored image
+/// with the same file keeps its size, whichever kind of file the recolored image is stored as.
+#[test]
+fn replacing_a_recolored_image_with_its_file_keeps_its_size() {
+    let source = png(60, 30, [200, 40, 90, 255], Some(300.0));
+    // An RGB PNG, a CMYK TIFF, a CMYK TIFF recolored from its inks, a gray PNG and a palette PNG.
+    let cases = [
+        &["edit.colors.invert"][..],
+        &["edit.colors.toCMYK"],
+        &["edit.colors.toCMYK", "edit.colors.invert"],
+        &["edit.colors.toGrayscale"],
+        &["edit.colors.toIndexed"],
+    ];
+    for commands in cases {
+        let mut s = session();
+        let first = place(&mut s, "a.png", &source, json!({"at": [150, 150]}))["ids"][0].clone();
+        s.execute("object.scale", &json!({"sx": 50})).unwrap();
+        let before = node(&s, &first).geometric_bounds().unwrap();
+        for command in commands {
+            assert_eq!(s.execute(command, &json!({})).unwrap()["changed"], 1, "{commands:?}: {command} recolors the image");
+        }
+        let r = place(&mut s, "a.png", &source, json!({"replace": true}));
+        let after = node(&s, &r["ids"][0]).geometric_bounds().unwrap();
+        assert!(close(after.width(), before.width()) && close(after.height(), before.height()), "{commands:?}: {after:?}, was {before:?}");
+        assert!(close(after.center().x, before.center().x) && close(after.center().y, before.center().y), "{commands:?}: {after:?}");
+    }
 }
 
 /// `image.info` reads a PNG's colour mode from its header without decoding its pixels: a grayscale
@@ -458,6 +521,285 @@ fn a_file_read_apart_from_the_session_replaces_what_was_selected_when_place_star
         assert!(err.to_string().contains("the object to replace was changed or deleted"), "undone {undone}: {err}");
         let st = s.doc().unwrap();
         assert!(*st.doc == *doc && st.history.undo.len() == undo && s.journal.len() == journal, "undone {undone}: nothing placed or journaled");
+    }
+}
+
+/// Opens the art of a new symbol for editing → the layer that shows it.
+fn symbol_layer(s: &mut Session) -> Value {
+    s.execute("shape.rectangle", &json!({"x": 100, "y": 50, "width": 80, "height": 40})).unwrap();
+    let instance = s.execute("symbol.new", &json!({"name": "Box"})).unwrap()["id"].clone();
+    s.execute("symbol.edit", &json!({"id": instance})).unwrap()["layer"].clone()
+}
+
+/// A blue image read for `parent`.
+fn read_for(s: &mut Session, parent: &Value) -> crate::cmd::place::PlaceRead {
+    let p = with(file("blue.png", &png(8, 8, [0, 0, 255, 255], None)), json!({"parent": parent}));
+    s.prepare_place(&p).unwrap().read().unwrap()
+}
+
+/// A file read apart from the session for a `parent` goes into that group, or into the layer of the
+/// symbol being edited, after an ordinary drag: its second preview takes back what the first one
+/// drew, and the parent stays. So does a group that only a preview had made when the file was read,
+/// once that preview is kept.
+#[test]
+fn a_file_read_for_a_parent_goes_into_it_after_a_drag() {
+    for made_by in ["a step", "a preview", "symbol editing"] {
+        let mut s = session();
+        let parent = match made_by {
+            "a step" => s.execute("object.newGroup", &json!({})).unwrap()["id"].clone(),
+            "a preview" => {
+                s.begin_interaction("Group").unwrap();
+                s.preview("object.newGroup", &json!({})).unwrap()["id"].clone()
+            }
+            _ => symbol_layer(&mut s),
+        };
+        let read = read_for(&mut s, &parent);
+        if made_by == "a preview" {
+            s.commit_interaction().unwrap();
+        }
+        let rollbacks = s.doc().unwrap().rollbacks;
+        s.begin_interaction("Rectangle").unwrap();
+        for width in [10, 20] {
+            s.preview("shape.rectangle", &json!({"x": 50, "y": 50, "width": width, "height": 10})).unwrap();
+        }
+        s.commit_interaction().unwrap();
+        assert!(s.doc().unwrap().rollbacks > rollbacks, "{made_by}");
+        let placed = s.place_read(read).unwrap()["ids"][0].clone();
+        assert_eq!(node(&s, &parent).children().unwrap().last().map(|n| json!(n.id.0)), Some(placed), "{made_by}");
+    }
+}
+
+/// An undo, a canceled or replaced preview and symbol editing left with no change take back the group
+/// or layer they made: a file read for it goes nowhere, even when a new group has its id.
+#[test]
+fn a_file_read_for_a_parent_that_was_taken_back_is_not_placed() {
+    for made_by in ["a step", "a preview", "a replaced preview", "symbol editing"] {
+        let mut s = session();
+        let parent = match made_by {
+            "a step" => s.execute("object.newGroup", &json!({})).unwrap()["id"].clone(),
+            "a preview" | "a replaced preview" => {
+                s.begin_interaction("Group").unwrap();
+                s.preview("object.newGroup", &json!({})).unwrap()["id"].clone()
+            }
+            _ => symbol_layer(&mut s),
+        };
+        let read = read_for(&mut s, &parent);
+        match made_by {
+            "a step" => drop(s.execute("edit.undo", &json!({})).unwrap()),
+            "a preview" => s.cancel_interaction().unwrap(),
+            "a replaced preview" => {}
+            _ => drop(s.execute("symbol.exitEditing", &json!({})).unwrap()),
+        }
+        let next = if made_by == "a replaced preview" {
+            let group = s.preview("object.newGroup", &json!({})).unwrap()["id"].clone();
+            s.commit_interaction().unwrap();
+            group
+        } else {
+            s.execute("object.newGroup", &json!({})).unwrap()["id"].clone()
+        };
+        assert_eq!(next, parent, "{made_by}: the next group takes the id");
+        let before = snapshot(&s);
+        let err = s.place_read(read).unwrap_err();
+        assert!(err.to_string().contains("the id may name another layer or group"), "{made_by}: {err}");
+        assert!(snapshot(&s) == before, "{made_by}: nothing placed, selected or journaled");
+    }
+}
+
+/// A command that keeps the preview that made the group and then panics brings the preview back. When
+/// the next preview fails and the interaction ends with nothing to keep, the group is gone: a file
+/// read for it goes nowhere, even when a new group has its id.
+#[test]
+fn a_file_read_for_a_parent_whose_kept_preview_was_rolled_back_is_not_placed() {
+    let mut s = session();
+    s.begin_interaction("Group").unwrap();
+    let parent = s.preview("object.newGroup", &json!({})).unwrap()["id"].clone();
+    let read = read_for(&mut s, &parent);
+    let r = s.run_guarded("test.panic", |s| {
+        s.commit_interaction()?;
+        s.run_nested(|_| panic!("boom"))
+    });
+    assert!(matches!(r, Err(crate::EngineError::Internal { .. })), "the panic is returned as an internal error");
+    assert!(s.in_interaction(), "the preview is back");
+    assert!(s.preview("unknown.command", &json!({})).is_err(), "an unknown preview command returns an error");
+    s.commit_interaction().unwrap();
+    assert_eq!(s.execute("object.newGroup", &json!({})).unwrap()["id"], parent, "the next group takes the id");
+    let before = snapshot(&s);
+    let err = s.place_read(read).unwrap_err();
+    assert!(err.to_string().contains("the id may name another layer or group"), "{err}");
+    assert!(snapshot(&s) == before, "nothing placed, selected or journaled");
+}
+
+/// A command that draws and then panics puts the preview that made the group back as it was: a file read
+/// for the group goes into it once the preview is kept, and nowhere when another preview replaced it.
+#[test]
+fn a_file_read_for_a_previewed_parent_goes_into_it_after_a_command_panicked() {
+    for replaced in [false, true] {
+        let mut s = session();
+        s.begin_interaction("Group").unwrap();
+        let parent = s.preview("object.newGroup", &json!({})).unwrap()["id"].clone();
+        let read = read_for(&mut s, &parent);
+        let (rollbacks, shown) = (s.doc().unwrap().rollbacks, s.doc().unwrap().doc.clone());
+        let r = s.run_guarded("test.panic", |s| {
+            s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 10, "height": 10}))?;
+            panic!("boom")
+        });
+        assert!(matches!(r, Err(crate::EngineError::Internal { .. })), "the panic is returned as an internal error");
+        let st = s.doc().unwrap();
+        assert_eq!(st.rollbacks, rollbacks + 1, "the rectangle was taken back");
+        assert!(Arc::ptr_eq(&st.doc, &shown), "the same preview is on show again");
+        if replaced {
+            assert_eq!(s.preview("object.newGroup", &json!({})).unwrap()["id"], parent, "the next preview's group takes the id");
+        }
+        s.commit_interaction().unwrap();
+        if replaced {
+            let before = snapshot(&s);
+            let err = s.place_read(read).unwrap_err();
+            assert!(err.to_string().contains("the id may name another layer or group"), "{err}");
+            assert!(snapshot(&s) == before, "nothing placed, selected or journaled");
+        } else {
+            let placed = s.place_read(read).unwrap()["ids"][0].clone();
+            assert_eq!(node(&s, &parent).children().unwrap().last().map(|n| json!(n.id.0)), Some(placed));
+        }
+    }
+}
+
+/// A command from outside a tool's drag that puts the drag's preview back, keeps it and then panics takes
+/// the group the preview made away again: a file read for it goes nowhere, even when a new group has its id.
+#[test]
+fn a_file_read_for_a_parent_whose_set_aside_preview_was_kept_and_rolled_back_is_not_placed() {
+    let mut s = session();
+    s.begin_interaction("Group").unwrap();
+    s.active_mut().unwrap().interaction.as_mut().unwrap().tool = true;
+    let parent = s.preview("object.newGroup", &json!({})).unwrap()["id"].clone();
+    let read = read_for(&mut s, &parent);
+    let r = s.outside_interaction("test.panic", &json!({}), |s| {
+        s.run_guarded("test.panic", |s| {
+            s.put_back_interaction();
+            s.commit_interaction()?;
+            s.run_nested(|_| panic!("boom"))
+        })
+    });
+    assert!(matches!(r, Err(crate::EngineError::Internal { .. })), "the panic is returned as an internal error");
+    assert!(!s.in_interaction(), "the command kept the preview before it panicked");
+    assert_eq!(s.execute("object.newGroup", &json!({})).unwrap()["id"], parent, "the next group takes the id");
+    let before = snapshot(&s);
+    let err = s.place_read(read).unwrap_err();
+    assert!(err.to_string().contains("the id may name another layer or group"), "{err}");
+    assert!(snapshot(&s) == before, "nothing placed, selected or journaled");
+}
+
+/// An undo group's one step can enter symbol editing and make a group outside the symbol's layer.
+/// Leaving symbol editing with no change takes that step back: a file read for the group goes nowhere,
+/// even when a new group has its id.
+#[test]
+fn a_file_read_for_a_parent_made_in_the_step_that_entered_symbol_editing_is_not_placed_after_leaving() {
+    for previewed in [false, true] {
+        let mut s = session();
+        s.execute("shape.rectangle", &json!({"x": 100, "y": 50, "width": 80, "height": 40})).unwrap();
+        let instance = s.execute("symbol.new", &json!({"name": "Box"})).unwrap()["id"].clone();
+        let outside = json!({"parent": s.doc().unwrap().doc.default_layer().unwrap().0});
+        s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+        s.execute("symbol.edit", &json!({"id": instance})).unwrap();
+        let parent = if previewed {
+            s.begin_interaction("Group").unwrap();
+            s.preview("object.newGroup", &outside).unwrap()["id"].clone()
+        } else {
+            s.execute("object.newGroup", &outside).unwrap()["id"].clone()
+        };
+        let read = read_for(&mut s, &parent);
+        if previewed {
+            s.commit_interaction().unwrap();
+        }
+        s.execute("symbol.exitEditing", &json!({})).unwrap();
+        s.execute("edit.undoGroup.end", &json!({})).unwrap();
+        assert!(s.doc().unwrap().doc.node(NodeId(parent.as_u64().unwrap())).is_none(), "previewed {previewed}: the group is gone");
+        let taken = (0..10).any(|_| s.execute("object.newGroup", &json!({})).unwrap()["id"] == parent);
+        assert!(taken, "previewed {previewed}: a new group takes the id");
+        let before = snapshot(&s);
+        let err = s.place_read(read).unwrap_err();
+        assert!(err.to_string().contains("the id may name another layer or group"), "previewed {previewed}: {err}");
+        assert!(snapshot(&s) == before, "previewed {previewed}: nothing placed, selected or journaled");
+    }
+}
+
+/// A group made in a step of its own while a symbol is edited, in another layer, stays when symbol
+/// editing ends, and when it is entered again and left with no change: a file read for it goes into it.
+#[test]
+fn a_file_read_for_a_parent_goes_into_it_after_a_later_symbol_editing_is_left() {
+    let mut s = session();
+    s.execute("shape.rectangle", &json!({"x": 100, "y": 50, "width": 80, "height": 40})).unwrap();
+    let instance = s.execute("symbol.new", &json!({"name": "Box"})).unwrap()["id"].clone();
+    let outside = json!({"parent": s.doc().unwrap().doc.default_layer().unwrap().0});
+    s.execute("symbol.edit", &json!({"id": instance})).unwrap();
+    let parent = s.execute("object.newGroup", &outside).unwrap()["id"].clone();
+    let read = read_for(&mut s, &parent);
+    s.execute("symbol.exitEditing", &json!({})).unwrap();
+    let taken_back = s.doc().unwrap().symbol_entries_taken_back.len();
+    s.execute("symbol.edit", &json!({"id": instance})).unwrap();
+    s.execute("symbol.exitEditing", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().symbol_entries_taken_back.len(), taken_back + 1, "the second entry is taken back");
+    let placed = s.place_read(read).unwrap()["ids"][0].clone();
+    assert_eq!(node(&s, &parent).children().unwrap().last().map(|n| json!(n.id.0)), Some(placed));
+}
+
+/// A file can hold a group whose id is past every id that new nodes get. Entering symbol editing and
+/// leaving it with no change frees only the ids that entering took: a file read for that group goes
+/// into it.
+#[test]
+fn a_file_read_for_a_parent_with_an_id_past_the_new_ones_goes_into_it_after_symbol_editing_is_left() {
+    let mut s = session();
+    let st = s.active_mut().unwrap();
+    let layer = st.doc.default_layer();
+    let past = NodeId((1 << 62) + 1);
+    let group = Node::new(past, NodeKind::Group { children: vec![], clip: false });
+    Arc::make_mut(&mut st.doc).insert(layer, usize::MAX, group).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 100, "y": 50, "width": 80, "height": 40})).unwrap();
+    let instance = s.execute("symbol.new", &json!({"name": "Box"})).unwrap()["id"].clone();
+    let parent = json!(past.0);
+    let read = read_for(&mut s, &parent);
+    assert!(s.doc().unwrap().doc.peek_next_id() < past.0, "new nodes get lower ids");
+    let taken_back = s.doc().unwrap().symbol_entries_taken_back.len();
+    s.execute("symbol.edit", &json!({"id": instance})).unwrap();
+    s.execute("symbol.exitEditing", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().symbol_entries_taken_back.len(), taken_back + 1, "the entry is taken back");
+    let placed = s.place_read(read).unwrap()["ids"][0].clone();
+    assert_eq!(node(&s, &parent).children().unwrap().last().map(|n| json!(n.id.0)), Some(placed));
+}
+
+/// A command from outside a tool's drag that changes nothing sets the drag's preview aside and puts it
+/// back as it was, before and after a file is read for the group the preview made: the file goes into
+/// the group once the preview is kept, and nowhere when another preview replaced it.
+#[test]
+fn a_file_read_for_a_previewed_parent_goes_into_it_after_the_preview_was_set_aside() {
+    for replaced in [false, true] {
+        let mut s = session();
+        s.execute("shape.rectangle", &json!({"x": 100, "y": 50, "width": 80, "height": 40})).unwrap();
+        s.begin_interaction("Group").unwrap();
+        s.active_mut().unwrap().interaction.as_mut().unwrap().tool = true;
+        let parent = s.preview("object.newGroup", &json!({})).unwrap()["id"].clone();
+        let set_aside = |s: &mut Session| {
+            let (rollbacks, shown) = (s.doc().unwrap().rollbacks, s.doc().unwrap().doc.clone());
+            s.execute("css.export", &json!({"scope": "all", "unnamed": true})).unwrap();
+            let st = s.doc().unwrap();
+            assert_eq!(st.rollbacks, rollbacks + 1, "the export set the preview aside");
+            assert!(Arc::ptr_eq(&st.doc, &shown), "the same preview is on show again");
+        };
+        set_aside(&mut s);
+        let read = read_for(&mut s, &parent);
+        set_aside(&mut s);
+        if replaced {
+            assert_eq!(s.preview("object.newGroup", &json!({})).unwrap()["id"], parent, "the next preview's group takes the id");
+        }
+        s.commit_interaction().unwrap();
+        if replaced {
+            let before = snapshot(&s);
+            let err = s.place_read(read).unwrap_err();
+            assert!(err.to_string().contains("the id may name another layer or group"), "{err}");
+            assert!(snapshot(&s) == before, "nothing placed, selected or journaled");
+        } else {
+            let placed = s.place_read(read).unwrap()["ids"][0].clone();
+            assert_eq!(node(&s, &parent).children().unwrap().last().map(|n| json!(n.id.0)), Some(placed));
+        }
     }
 }
 
@@ -1041,6 +1383,73 @@ fn placed_art_does_not_share_a_symbol_whose_pattern_moves() {
         }))
     });
     assert_eq!(fills, ["Dots 2"]);
+}
+
+/// The fill, brush and 3D graphic of a type path follow the names that the resources a placed file
+/// brings take in the document.
+#[test]
+fn placed_type_paths_use_the_resources_their_file_brings() {
+    let define = |s: &mut Session, size: f64| {
+        s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": size, "height": 8})).unwrap();
+        let tile = s.doc().unwrap().selection.objects[0].0;
+        s.execute("object.pattern.make", &json!({"ids": [tile], "edit": false, "name": "Dots"})).unwrap();
+        s.execute("symbol.new", &json!({"name": "Star", "ids": [tile]})).unwrap();
+        s.execute("brush.new", &json!({"type": "calligraphic", "name": "Nib", "params": {"angle": 20, "roundness": 30, "size": size}})).unwrap();
+    };
+    let mut src = session();
+    define(&mut src, 8.0);
+    src.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    let painted = src.doc().unwrap().selection.objects[0];
+    src.execute("paint.setFill", &json!({"swatch": "Dots"})).unwrap();
+    src.execute("brush.apply", &json!({"name": "Nib"})).unwrap();
+    src.execute("effect.apply", &json!({"effect": "threeD.extrude", "item": null})).unwrap();
+    src.execute("threeD.mapGraphic", &json!({"symbol": "Star"})).unwrap();
+    let area = json!({"x": 50, "y": 50, "area": {"width": 80, "height": 40}, "text": "Ink"});
+    let text = NodeId(src.execute("text.create", &area).unwrap()["id"].as_u64().unwrap());
+    // The type path alone uses the resources: the file holds no other object.
+    let d = Arc::make_mut(&mut src.doc_mut().unwrap().doc);
+    let appearance = (*d.node(painted).unwrap().appearance).clone();
+    let NodeKind::Text(t) = &mut d.node_mut(text).unwrap().kind else { panic!("not text") };
+    t.type_path_paint = Some(Box::new(appearance));
+    for layer in &mut d.layers {
+        Arc::make_mut(layer).children_mut().unwrap().retain(|child| child.id == text);
+    }
+    let bytes = serialize(&mut src, "vectorcraft");
+
+    let used = |s: &Session, placed: &Value| {
+        let mut found = None;
+        node(s, &placed["ids"][0]).walk(&mut |n| {
+            if let NodeKind::Text(t) = &n.kind {
+                found = t.type_path_paint.as_deref().cloned();
+            }
+        });
+        let appearance = found.expect("the type path's appearance");
+        let Paint::Pattern { pattern, .. } = appearance.fill_paint() else { panic!("a pattern fill") };
+        let brush = appearance.stroke().and_then(|stroke| stroke.brush.clone()).expect("a brush");
+        (pattern, brush, vectorcraft_render::effects::appearance_graphic_symbols(&appearance))
+    };
+    // A document that defines the three names differently.
+    let mut s = session();
+    define(&mut s, 30.0);
+    // A field and an entry that this version does not read stay in the stored brush library.
+    let entries = |s: &Session| s.doc().unwrap().doc.unknown[vectorcraft_brush::DOC_KEY].as_array().unwrap().clone();
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let stored = d.unknown.get_mut(vectorcraft_brush::DOC_KEY).unwrap().as_array_mut().unwrap();
+    stored[0]["extra"] = json!(7);
+    stored.push(json!({"name": "Later", "type": "later"}));
+    let before = entries(&s);
+    let placed = place(&mut s, "label.vectorcraft", &bytes, json!({"crop": "bounding"}));
+    assert_eq!(used(&s, &placed), ("Dots 2".into(), "Nib 2".into(), vec!["Star 2".to_string()]));
+    let after = entries(&s);
+    assert_eq!(after[..before.len()], before[..], "the stored brushes stay as they were");
+    assert_eq!(after[before.len()..].iter().map(|b| &b["name"]).collect::<Vec<_>>(), ["Nib 2"]);
+    // A document without them gets the definitions.
+    let mut fresh = session();
+    let placed = place(&mut fresh, "label.vectorcraft", &bytes, json!({"crop": "bounding"}));
+    assert_eq!(used(&fresh, &placed), ("Dots".into(), "Nib".into(), vec!["Star".to_string()]));
+    let doc = &fresh.doc().unwrap().doc;
+    assert!(doc.pattern("Dots").is_some() && doc.symbols.iter().any(|symbol| symbol.name == "Star"));
+    assert_eq!(fresh.execute("brush.get", &json!({"name": "Nib"})).unwrap()["size"], json!(8.0));
 }
 
 #[test]
@@ -1767,4 +2176,318 @@ fn a_clipped_top_level_group_stays_clipped() {
     let NodeKind::Group { children, clip: false } = &placed.kind else { panic!("{:?}", placed.kind) };
     let [inner] = children.as_slice() else { panic!("one object: {children:?}") };
     assert!(matches!(&inner.kind, NodeKind::Group { children, clip: true } if children.len() == 2), "{:?}", inner.kind);
+}
+
+/// The knockout setting of an exported layer comes along when Place and `clipboard.importSvg` leave
+/// the layer out: its objects arrive in one knockout group, a clip group for a clipping layer. A
+/// hidden sublayer, which takes that setting from the layer, arrives in it as a hidden group with
+/// Knockout on.
+#[test]
+fn an_exported_knockout_layer_is_placed_and_pasted_as_a_knockout_group() {
+    for clip in [false, true] {
+        let mut d = Document::new(100.0, 100.0);
+        let layer = d.layers[0].id;
+        if clip {
+            let unpainted = Appearance::basic(Paint::None, Paint::None, 0.0);
+            let path = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(18.0, 18.0, 82.0, 82.0)), unpainted);
+            d.insert(Some(layer), usize::MAX, path).unwrap();
+        }
+        for (inset, color) in [(10.0, Color::rgb(1.0, 0.0, 0.0)), (25.0, Color::rgb(0.0, 0.0, 1.0))] {
+            let look = Appearance::basic(Paint::solid(color), Paint::None, 0.0);
+            let mut n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(inset, inset, 100.0 - inset, 100.0 - inset)), look);
+            n.opacity = 0.5;
+            d.insert(Some(layer), usize::MAX, n).unwrap();
+        }
+        let mut hidden = Node::layer(d.alloc_id(), "Hidden", LayerColor::Preset(0));
+        hidden.visible = false;
+        let hidden = d.insert(Some(layer), usize::MAX, hidden).unwrap();
+        let look = Appearance::basic(Paint::solid(Color::rgb(0.0, 1.0, 0.0)), Paint::None, 0.0);
+        let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(30.0, 30.0, 70.0, 70.0)), look);
+        d.insert(Some(hidden), usize::MAX, square).unwrap();
+        let l = Arc::make_mut(&mut d.layers[0]);
+        l.knockout = Knockout::On;
+        l.set_clips(clip);
+        let svg = vectorcraft_svg::export(&d, &vectorcraft_svg::ExportOptions { hidden_layers: true, ..Default::default() });
+        assert!(svg.contains("data-vc-knockout"), "{svg}");
+
+        let mut placed = session();
+        place(&mut placed, "glass.svg", svg.as_bytes(), json!({"link": false}));
+        let mut pasted = session();
+        let count = pasted.execute("clipboard.importSvg", &json!({"svg": svg})).unwrap()["count"].clone();
+        assert_eq!(count, 1, "{svg}");
+        pasted.execute("edit.pasteInPlace", &json!({})).unwrap();
+        for (what, s) in [("placed", &placed), ("pasted", &pasted)] {
+            let mut groups = vec![];
+            s.doc().unwrap().doc.walk(|n| {
+                if n.knockout == Knockout::On {
+                    let hidden = n.children().unwrap().iter().filter(|c| !c.visible && matches!(c.kind, NodeKind::Group { .. })).count();
+                    let clips = match n.kind {
+                        NodeKind::Group { clip, .. } => Some(clip),
+                        _ => None,
+                    };
+                    groups.push((clips, n.visible, n.children().unwrap().len(), hidden));
+                }
+            });
+            let want = [(Some(clip), true, if clip { 4 } else { 3 }, 1), (Some(false), false, 1, 0)];
+            assert_eq!(groups, want, "{what}, clip {clip}: {svg}");
+        }
+    }
+}
+
+/// Guides and template sublayers stay out of the group that takes the place of a knockout layer, as
+/// they do for other layers: an SVG saved with its editing data brings them back.
+#[test]
+fn a_placed_knockout_layer_leaves_its_guides_and_template_sublayers_out() {
+    let mut d = Document::new(100.0, 100.0);
+    let layer = d.layers[0].id;
+    let square = |d: &mut Document, inset: f64| {
+        let look = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+        Node::path(d.alloc_id(), shapes::rectangle(Rect::new(inset, inset, 100.0 - inset, 100.0 - inset)), look)
+    };
+    let sublayer = Node::layer(d.alloc_id(), "Sublayer", LayerColor::Preset(0));
+    let mut template = Node::layer(d.alloc_id(), "Template", LayerColor::Preset(0));
+    if let NodeKind::Layer { template, .. } = &mut template.kind {
+        *template = true;
+    }
+    let sublayer = d.insert(Some(layer), usize::MAX, sublayer).unwrap();
+    let template = d.insert(Some(layer), usize::MAX, template).unwrap();
+    for (parent, inset) in [(layer, 10.0), (sublayer, 25.0), (template, 5.0)] {
+        let art = square(&mut d, inset);
+        d.insert(Some(parent), 0, art).unwrap();
+    }
+    for parent in [layer, sublayer] {
+        let mut made = square(&mut d, 40.0);
+        if let NodeKind::Path { guide, .. } = &mut made.kind {
+            *guide = true;
+        }
+        d.insert(Some(parent), usize::MAX, made).unwrap();
+    }
+    Arc::make_mut(&mut d.layers[0]).knockout = Knockout::On;
+    let native = vectorcraft_format::save(&d, false);
+    let opts = vectorcraft_svg::ExportOptions { preserve_editing: true, ..Default::default() };
+    let svg = vectorcraft_svg::export_full(&d, &opts, Some(&native)).svg;
+
+    let mut s = session();
+    place(&mut s, "sketch.svg", svg.as_bytes(), json!({"link": false}));
+    let (mut groups, mut paths, mut guides) = (vec![], 0, 0);
+    s.doc().unwrap().doc.walk(|n| {
+        if n.knockout == Knockout::On {
+            groups.push(n.children().unwrap().len());
+        }
+        paths += usize::from(matches!(n.kind, NodeKind::Path { guide: false, .. }));
+        guides += usize::from(n.is_guide());
+    });
+    assert_eq!(groups, [2], "the square and the group of the sublayer: {svg}");
+    assert_eq!((paths, guides), (2, 0), "{svg}");
+}
+
+/// The group that takes the place of a knockout layer adds a level: art that was as deep as a
+/// document allows is merged to fit, with a warning, so that it can still be pasted.
+/// `clipboard.importSvg` lists the warning. Import leaves out paths without paint, and a group that
+/// takes the layer's setting is part of the layer's group, so the path is painted and the groups
+/// have Knockout off.
+#[test]
+fn grouping_a_knockout_layer_keeps_its_art_within_the_depth_limit() {
+    let mut d = Document::new(100.0, 100.0);
+    let look = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+    let mut art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0)), look);
+    for i in 0..vectorcraft_doc::MAX_DEPTH - 2 {
+        art = Node::group(d.alloc_id(), vec![art.into()]);
+        art.name = Some(format!("Group {i}"));
+        art.knockout = Knockout::Off;
+    }
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, art).unwrap();
+    Arc::make_mut(&mut d.layers[0]).knockout = Knockout::On;
+    assert!(!d.too_deep(None), "as deep as allowed");
+    let native = vectorcraft_format::save(&d, false);
+    let opts = vectorcraft_svg::ExportOptions { preserve_editing: true, ..Default::default() };
+    let svg = vectorcraft_svg::export_full(&d, &opts, Some(&native)).svg;
+    let mut warnings = vec![];
+    crate::cmd::place::group_knockout_layers(&mut d, false, &mut warnings);
+    assert!(!d.too_deep(None));
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    let [group] = d.layers[0].children().unwrap().as_slice() else { panic!("one group") };
+    assert!(matches!(group.kind, NodeKind::Group { clip: false, .. }) && group.knockout == Knockout::On, "{group:?}");
+
+    let mut s = session();
+    let loaded = s.execute("clipboard.importSvg", &json!({"svg": svg})).unwrap();
+    assert_eq!(loaded, json!({"count": 1, "warnings": warnings}));
+    s.execute("edit.pasteInPlace", &json!({})).unwrap();
+    let pasted = &s.doc().unwrap().doc;
+    let (mut knockouts, mut paths) = (0, 0);
+    pasted.walk(|n| {
+        knockouts += usize::from(n.knockout == Knockout::On);
+        paths += usize::from(matches!(n.kind, NodeKind::Path { .. }));
+    });
+    assert_eq!((knockouts, paths), (1, 1));
+    assert!(!pasted.too_deep(None));
+}
+
+/// The objects of a layer arrive without the layer's lock, and pasting takes those of hidden layers
+/// too, visible: so does the group that takes the place of a knockout layer. Place leaves a hidden
+/// layer out, so its objects stay as they are.
+#[test]
+fn the_group_of_a_hidden_or_locked_knockout_layer_arrives_as_other_objects_do() {
+    for (visible, placed, grouped) in [(true, true, true), (true, false, true), (false, true, false), (false, false, true)] {
+        let mut d = Document::new(100.0, 100.0);
+        let layer = d.layers[0].id;
+        for inset in [10.0, 25.0] {
+            let path = shapes::rectangle(Rect::new(inset, inset, 100.0 - inset, 100.0 - inset));
+            let n = Node::path(d.alloc_id(), path, Appearance::default());
+            d.insert(Some(layer), usize::MAX, n).unwrap();
+        }
+        let l = Arc::make_mut(&mut d.layers[0]);
+        (l.knockout, l.visible, l.locked) = (Knockout::On, visible, true);
+        crate::cmd::place::group_knockout_layers(&mut d, placed, &mut vec![]);
+        let art: Vec<_> = d.layers[0].children().unwrap().iter().map(|n| (n.knockout, n.visible, n.locked)).collect();
+        let want = if grouped { vec![(Knockout::On, true, false)] } else { vec![(Knockout::Neutral, true, false); 2] };
+        assert_eq!(art, want, "visible {visible}, placed {placed}");
+    }
+}
+
+/// Place puts the group that takes the place of a knockout layer in one more group: art one level
+/// short of the depth limit, which would then be past it, is merged with a warning, not refused.
+#[test]
+fn a_knockout_layer_nested_near_the_depth_limit_is_placed() {
+    let mut d = Document::new(100.0, 100.0);
+    let look = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+    let mut art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0)), look);
+    for _ in 0..vectorcraft_doc::MAX_DEPTH - 3 {
+        art = Node::group(d.alloc_id(), vec![art.into()]);
+    }
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, art).unwrap();
+    Arc::make_mut(&mut d.layers[0]).knockout = Knockout::On;
+    let native = vectorcraft_format::save(&d, false);
+    let opts = vectorcraft_svg::ExportOptions { preserve_editing: true, ..Default::default() };
+    let svg = vectorcraft_svg::export_full(&d, &opts, Some(&native)).svg;
+
+    let mut s = session();
+    let placed = s.execute("file.place", &file("deep.svg", svg.as_bytes())).unwrap();
+    let warnings = placed["warnings"].as_array().unwrap();
+    assert_eq!(warnings.iter().filter(|w| **w == json!(vectorcraft_doc::depth::merged_note())).count(), 1, "{warnings:?}");
+    let doc = &s.doc().unwrap().doc;
+    let (mut knockouts, mut paths) = (0, 0);
+    doc.walk(|n| {
+        knockouts += usize::from(n.knockout == Knockout::On);
+        paths += usize::from(matches!(n.kind, NodeKind::Path { .. }));
+    });
+    assert_eq!((doc.too_deep(None), knockouts, paths), (false, 1, 1));
+}
+
+/// A session with a rectangle in a group, both by id.
+fn session_with_a_group() -> (Session, Value, Value) {
+    let mut s = session();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+    s.execute("select.all", &json!({})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    let group = top_children(&s)[0].clone();
+    let square = group.children().unwrap()[0].id;
+    (s, json!(group.id.0), json!(square.0))
+}
+
+/// Art that fits at the top level is one level deeper in a group, isolated or holding the object
+/// Replace swaps: it is merged there with a warning, not refused.
+#[test]
+fn a_knockout_layer_is_placed_in_a_group_within_the_depth_limit() {
+    let mut d = Document::new(100.0, 100.0);
+    let look = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+    let mut art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0)), look);
+    for _ in 0..vectorcraft_doc::MAX_DEPTH - 4 {
+        art = Node::group(d.alloc_id(), vec![art.into()]);
+    }
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, art).unwrap();
+    Arc::make_mut(&mut d.layers[0]).knockout = Knockout::On;
+    let native = vectorcraft_format::save(&d, false);
+    let opts = vectorcraft_svg::ExportOptions { preserve_editing: true, ..Default::default() };
+    let svg = vectorcraft_svg::export_full(&d, &opts, Some(&native)).svg;
+
+    for (how, merged) in [("top level", 0), ("isolated", 1), ("replace", 1)] {
+        let (mut s, group, square) = session_with_a_group();
+        let extra = match how {
+            "top level" => json!({}),
+            "isolated" => {
+                s.execute("object.isolate", &json!({"id": group})).unwrap();
+                json!({})
+            }
+            _ => {
+                s.execute("select.set", &json!({"ids": [square]})).unwrap();
+                json!({"replace": true})
+            }
+        };
+        let placed = place(&mut s, "deep.svg", svg.as_bytes(), extra);
+        let warnings = placed["warnings"].as_array().unwrap();
+        assert_eq!(warnings.iter().filter(|w| **w == json!(vectorcraft_doc::depth::merged_note())).count(), merged, "{how}: {warnings:?}");
+        let art = node(&s, &placed["ids"][0]);
+        let (mut knockouts, mut paths) = (0, 0);
+        art.walk(&mut |n| {
+            knockouts += usize::from(n.knockout == Knockout::On);
+            paths += usize::from(matches!(n.kind, NodeKind::Path { .. }));
+        });
+        let doc = &s.doc().unwrap().doc;
+        assert_eq!((doc.too_deep(None), knockouts, paths), (false, 1, 1), "{how}");
+        assert_eq!(doc.ancestry(art.id).unwrap().len(), 2 + merged, "{how}");
+    }
+}
+
+/// The group that takes the place of a knockout layer, the group Place makes and the group it goes
+/// into count for how deep the art of a symbol draws: an instance too deep there is left out with a
+/// warning, and the rest is placed. With nothing else in the art, Place fails and changes nothing.
+#[test]
+fn a_symbol_a_placed_knockout_layer_draws_too_deep_is_left_out() {
+    use vectorcraft_doc::{MAX_DEPTH, Symbol, depth};
+    // In the file the instance is 2 deep, placed at the top level 4 and in a group 5.
+    for (height, in_group, kept, alone) in
+        [(124, false, 1, false), (125, false, 0, false), (123, true, 1, false), (124, true, 0, false), (125, false, 0, true), (124, true, 0, true)]
+    {
+        let mut d = Document::new(100.0, 100.0);
+        let look = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+        let path = |d: &mut Document| Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0)), look.clone());
+        let instance =
+            |d: &mut Document, i: usize| Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: format!("s{i}"), xf: Default::default() });
+        // Four symbols, each holding the next: three 31 deep and the last as deep as is left.
+        for i in 0..4 {
+            let (mut art, groups) = if i < 3 { (instance(&mut d, i + 1), 30) } else { (path(&mut d), height - 3 * 31 - 1) };
+            assert!(groups < MAX_DEPTH);
+            for _ in 0..groups {
+                art = Node::group(d.alloc_id(), vec![art.into()]);
+            }
+            d.symbols.push(Symbol { name: format!("s{i}"), art: art.into(), dynamic: false });
+        }
+        let layer = d.layers[0].id;
+        if !alone {
+            let square = path(&mut d);
+            d.insert(Some(layer), usize::MAX, square).unwrap();
+        }
+        let top = instance(&mut d, 0);
+        d.insert(Some(layer), usize::MAX, top).unwrap();
+        Arc::make_mut(&mut d.layers[0]).knockout = Knockout::On;
+        assert!(!d.too_deep(None), "the file is within the limit");
+        let native = vectorcraft_format::save(&d, false);
+        let opts = vectorcraft_svg::ExportOptions { preserve_editing: true, ..Default::default() };
+        let svg = vectorcraft_svg::export_full(&d, &opts, Some(&native)).svg;
+
+        let (mut s, group, _) = session_with_a_group();
+        if in_group {
+            s.execute("object.isolate", &json!({"id": group})).unwrap();
+        }
+        if alone {
+            let before = Arc::clone(&s.doc().unwrap().doc);
+            let error = s.execute("file.place", &file("symbols.svg", svg.as_bytes())).unwrap_err();
+            assert!(Arc::ptr_eq(&before, &s.doc().unwrap().doc), "{error}");
+            continue;
+        }
+        let placed = place(&mut s, "symbols.svg", svg.as_bytes(), json!({}));
+        let what = format!("{height} deep, in a group: {in_group}: {}", placed["warnings"]);
+        let warned = placed["warnings"].as_array().unwrap().iter().filter(|w| **w == json!(depth::symbols_note())).count();
+        let (mut paths, mut instances) = (0, 0);
+        node(&s, &placed["ids"][0]).walk(&mut |n| {
+            paths += usize::from(matches!(n.kind, NodeKind::Path { .. }));
+            instances += usize::from(matches!(n.kind, NodeKind::SymbolInstance { .. }));
+        });
+        assert_eq!((warned, paths, instances), (1 - kept, 1, kept), "{what}");
+        assert!(!s.doc().unwrap().doc.too_deep(None), "{what}");
+    }
 }

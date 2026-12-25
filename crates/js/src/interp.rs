@@ -265,54 +265,67 @@ pub(crate) mod async_function;
 /// What [`crate::Realm::observe_code`] calls with each source evaluated at run time.
 pub(crate) type CodeObserver = Rc<dyn Fn(&[u16])>;
 
-/// A built-in function that may wait for the host ([`crate::heap::Func::Pausable`]): it is given
-/// `this` and the arguments, and gives the host call it makes.
-pub(crate) type PausableFn = fn(&mut Interp, Value, &[Value]) -> JsResult<Pause>;
+/// A built-in function that may call a host function or a script's function partway
+/// ([`crate::heap::Func::Pausable`]): it is given `this` and the arguments.
+pub(crate) type PausableFn = fn(&mut Interp, Value, &[Value]) -> JsResult<Reply>;
 
-/// What a [`PausableFn`] does with the host's answer: it is given the values it kept and the
-/// answer, and gives the result of its call. One that puts another [`Pause`] in
-/// [`Interp::again`] makes that host call next, and the call's result is what that pause's
-/// resume function gives.
-pub(crate) type ResumeFn = fn(&mut Interp, &[Value], Value) -> JsResult<Value>;
-
-/// What a [`Pause`] does with its kept values when its host call fails. An error it gives that is
-/// not thrown (a stop, such as a host's Abort) ends the run in place of a thrown failure; a thrown
-/// one gives way to the failure.
-pub(crate) type FailFn = fn(&mut Interp, &[Value]) -> JsResult<()>;
-
-/// The host call a [`PausableFn`] makes: the host function `host` with `args`. Its answer goes to
-/// `resume` with `keep`, at once when the host answers at once. When the host waits
-/// ([`crate::HostError::Wait`]), the run pauses at the call, and `resume` runs when the run goes on
-/// after [`crate::Realm::answer`]; a run ended while it waits ([`crate::Realm::end`]) drops it.
-/// When the host call fails, `failed` is given `keep` before the error is thrown at the call.
-pub(crate) struct Pause {
-    pub(crate) host: Value,
-    pub(crate) args: Vec<Value>,
-    pub(crate) keep: Vec<Value>,
-    pub(crate) resume: ResumeFn,
-    pub(crate) failed: Option<FailFn>,
+/// What a [`PausableFn`] does next.
+pub(crate) enum Reply {
+    /// Its call ends with this result.
+    Done(Value),
+    /// It makes this call and goes on with the call's result.
+    Call(Pause),
 }
 
-/// A [`Pause`] whose host call waits for its answer.
+/// A call a [`PausableFn`] makes: `f` with `this` and `args`. Its result goes to `task`. A host
+/// function that waits ([`crate::HostError::Wait`]) pauses the run at the call until
+/// [`crate::Realm::answer`] gives the result. A function written in JavaScript that the script's
+/// own code reached ([`Interp::own_code`]) runs in a frame of its own, as the script's own calls
+/// do, so it may pause and wait too; elsewhere it runs to its end at once.
+pub(crate) struct Pause {
+    pub(crate) f: Value,
+    pub(crate) this: Value,
+    pub(crate) args: Vec<Value>,
+    pub(crate) task: Box<dyn Task>,
+}
+
+/// The rest of a built-in's work after a call it makes ([`Pause`]).
+pub(crate) trait Task {
+    /// Goes on with the call's result `answer`.
+    fn resume(self: Box<Self>, interp: &mut Interp, answer: Value) -> JsResult<Reply>;
+
+    /// The call failed, so `resume` never runs. An error this gives that is not thrown (a stop,
+    /// such as a host's Abort) ends the run in place of a thrown failure; a thrown one gives way
+    /// to the failure.
+    fn failed(self: Box<Self>, _: &mut Interp) -> JsResult<()> {
+        Ok(())
+    }
+
+    /// The values a collection keeps while the call runs.
+    fn roots(&self) -> Vec<Value>;
+}
+
+/// A [`Task`] whose call waits for its answer, or runs in a frame of its own.
 pub(crate) struct Resumption {
-    resume: ResumeFn,
-    keep: Vec<Value>,
-    /// Runs when the answer cannot be read, so the resume function never gets it.
-    failed: Option<FailFn>,
+    task: Box<dyn Task>,
+    /// How many frames were running at the call: the result is on top of the stack once no more
+    /// than these are left.
+    depth: usize,
 }
 
 impl Resumption {
-    /// The built-in does not get the host's answer: its failure function runs with its kept
-    /// values, which `thrown` is kept from collection with. → the stop the failure function
-    /// gave, which ends the run in place of `thrown`.
-    pub(crate) fn fail(self, interp: &mut Interp, thrown: &Value) -> JsResult<()> {
-        let Some(failed) = self.failed else { return Ok(()) };
+    /// The call failed: the task does not get its answer. `thrown` is kept from collection
+    /// meanwhile. → the stop the task gave, which ends the run in place of `thrown`.
+    pub(crate) fn fail(self, interp: &mut Interp, thrown: Option<&Value>) -> JsResult<()> {
         let mark = interp.temp_roots.len();
-        interp.temp_roots.extend(self.keep.iter().cloned());
-        interp.temp_roots.push(thrown.clone());
-        let r = failed(interp, &self.keep);
+        interp.temp_roots.extend(self.task.roots());
+        interp.temp_roots.extend(thrown.cloned());
+        let r = self.task.failed(interp);
         interp.temp_roots.truncate(mark);
-        r
+        match r {
+            Err(Abrupt::Throw(_)) => Ok(()),
+            r => r,
+        }
     }
 }
 
@@ -433,11 +446,11 @@ pub(crate) struct Interp {
     pub(crate) answer_throws: bool,
     /// A host class's constructor runs with `new`: it may not wait for its result.
     pub(crate) constructing: bool,
-    /// The built-in that waits with the host's call ([`Pause::Ask`]): it takes the answer before
-    /// the next instruction runs.
-    pub(crate) resuming: Option<Resumption>,
-    /// The next host call a resume function asks for ([`ResumeFn`]).
-    pub(crate) again: Option<Pause>,
+    /// The built-ins waiting for the result of a call they made ([`Pause`]), innermost last: each
+    /// takes its result before the next instruction of the frame that called it runs.
+    pub(crate) resuming: Vec<Resumption>,
+    /// [`Interp::follow`] prepares a call for a built-in that the script's own code called.
+    following: bool,
     /// ScriptUI's `Window` and its controls, when the host added them.
     pub(crate) script_ui: Option<crate::scriptui::Classes>,
     /// The message of the uncatchable error a host function ended the run with.
@@ -838,8 +851,8 @@ impl Interp {
             waiting_hosted: false,
             answer_throws: false,
             constructing: false,
-            resuming: None,
-            again: None,
+            resuming: Vec::new(),
+            following: false,
             script_ui: None,
             host_abort: None,
             data_limits: crate::DataLimits::default(),
@@ -1085,11 +1098,11 @@ impl Interp {
         self.drop_left_finally_marks();
         self.drop_left_finally_sites(self.stack.len());
         self.promises.forget_handled(&self.heap);
+        let kept: Vec<Value> = self.resuming.iter().flat_map(|r| r.task.roots()).collect();
         let mut roots = Roots::default();
         roots.values.extend(self.stack.iter());
         roots.values.extend(self.temp_roots.iter());
-        roots.values.extend(self.resuming.iter().flat_map(|r| r.keep.iter()));
-        roots.values.extend(self.again.iter().flat_map(|p| p.keep.iter().chain(p.args.iter()).chain(std::iter::once(&p.host))));
+        roots.values.extend(kept.iter());
         roots.values.push(&self.last_thrown);
         roots.values.push(&self.last_error);
         roots.values.push(&self.passing);
@@ -1194,12 +1207,12 @@ impl Interp {
             let thrown = self.pop()?;
             return Err(Abrupt::Throw(thrown));
         }
-        // A built-in that waited for the host takes the answer on top of the stack before the
-        // instruction after its call runs; what it throws is thrown at that call.
-        if let Some(r) = self.resuming.take() {
+        // A built-in that waited for the result of a call takes it from the top of the stack before
+        // the instruction after its own call runs; what it throws is thrown at that call.
+        if let Some(r) = self.take_resumption() {
             let answer = self.pop()?;
-            let v = self.resume(r, answer)?;
-            self.push(v)?;
+            let next = self.resume(r.task, answer)?;
+            self.enter(next)?;
             return Ok(None);
         }
         if self.frames.last().is_some_and(|frame| frame.pending_module) {
@@ -1263,6 +1276,10 @@ impl Interp {
             self.last_error = v.clone();
         }
         loop {
+            // The exception left the frame a built-in called into, so its call fails with it.
+            while let Some(r) = self.take_resumption() {
+                r.fail(self, Some(&v))?;
+            }
             let Some(frame) = self.frames.last_mut() else { return Err(Abrupt::Throw(v)) };
             if let Some(h) = frame.code.handler(frame.pc.saturating_sub(1)) {
                 // A catch clause starts with `PushCatch`; every other handler is a `finally` block's.
@@ -1332,6 +1349,15 @@ impl Interp {
     pub(crate) fn clear_frames(&mut self) {
         self.frames.clear();
         self.pending_module_frames = 0;
+        self.resuming.clear();
+    }
+
+    /// The built-in whose call, made from the frame on top, has ended.
+    pub(crate) fn take_resumption(&mut self) -> Option<Resumption> {
+        if self.resuming.last()?.depth != self.frames.len() {
+            return None;
+        }
+        self.resuming.pop()
     }
 
     fn pop_frame(&mut self) -> Option<Frame> {
@@ -1349,6 +1375,11 @@ impl Interp {
             if frame.boundary {
                 break;
             }
+        }
+        // The run ends with the limit or the fault whatever the built-ins in those frames do.
+        while self.resuming.last().is_some_and(|r| r.depth >= self.frames.len()) {
+            let Some(r) = self.resuming.pop() else { break };
+            let _ = r.fail(self, None);
         }
     }
 
@@ -2226,7 +2257,7 @@ impl Interp {
 
     /// [[Get]] of a name that is not an array index, without the indexer of an object of a host
     /// class: a name the object and its prototypes lack is `undefined`. For names the engine looks
-    /// up itself, such as `toJSON`, which a collection's indexer would answer with an error.
+    /// up itself, such as `toJSON` and `then`, which a collection's indexer would answer with an error.
     pub(crate) fn get_property_only(&mut self, start: ObjId, k: &Key, receiver: &Value) -> JsResult<Value> {
         let (holder, found) = self.lookup_on(start, k)?;
         if matches!(found, Lookup::Found(_)) {
@@ -3786,10 +3817,10 @@ impl Interp {
                     self.temp_roots.push(this.clone());
                     self.temp_roots.extend(args.iter().cloned());
                     let held = self.held_bytes;
-                    let r = native(self, this, &args).and_then(|p| self.ask(p));
+                    let r = native(self, this, &args).and_then(|reply| self.follow(reply));
                     self.held_bytes = held;
                     self.temp_roots.truncate(mark);
-                    return Ok(Prepared::Done(r?));
+                    return r;
                 }
                 Func::Data { f, name, read } => {
                     // The arguments are read before the function runs, and a result being built
@@ -3881,19 +3912,17 @@ impl Interp {
         if eval && f.as_object() == Some(self.intrinsics.eval) {
             return self.direct_eval(start, args);
         }
-        match self.prepare_call(f, this, args)? {
-            Prepared::Done(v) => {
-                self.stack.truncate(start);
-                self.push(v)
-            }
-            Prepared::Closure(entry) => {
-                self.stack.truncate(start);
-                self.enter_function(entry, None, false)
-            }
-            Prepared::Resume(r) => {
-                self.stack.truncate(start);
-                self.enter_resumed(*r, false)
-            }
+        let called = self.prepare_call(f, this, args)?;
+        self.stack.truncate(start);
+        self.enter(called)
+    }
+
+    /// Goes on with a call the script's code made: pushes its result, or the frame it runs in.
+    fn enter(&mut self, called: Prepared) -> JsResult<()> {
+        match called {
+            Prepared::Done(v) => self.push(v),
+            Prepared::Closure(entry) => self.enter_function(entry, None, false),
+            Prepared::Resume(r) => self.enter_resumed(*r, false),
         }
     }
 
@@ -4162,73 +4191,98 @@ impl Interp {
         Ok(a)
     }
 
-    /// Makes the host call a [`PausableFn`] gave, whose answer goes to its resume function. A host
-    /// function is called as the script's own code calls it, so it may wait; then the resume
-    /// function is kept for the answer [`crate::Realm::answer`] gives, and the value that stands
-    /// in for that answer is the call's result for now. A resume function that asks [`Self::again`]
-    /// makes that call next, in this loop, so a built-in may ask any number of times.
-    fn ask(&mut self, p: Pause) -> JsResult<Value> {
-        let mut p = p;
+    /// Whether the built-in running now was called from the script's own code in a run that can
+    /// pause: not from a getter, a conversion, another built-in's callback or a nested run.
+    pub(crate) fn own_code(&self) -> bool {
+        self.in_slice && self.reentry == 0
+    }
+
+    /// Makes the calls a [`PausableFn`] asks for, one after another, and gives each result to its
+    /// task, so a built-in may ask any number of times. → the built-in's own result, or a frame to
+    /// enter for a function the script's own code reached, whose result the task gets once the
+    /// frame returns. When a host function waits, the task gets the answer
+    /// [`crate::Realm::answer`] gives, and the value that stands in for it is the result for now.
+    fn follow(&mut self, mut reply: Reply) -> JsResult<Prepared> {
         loop {
-            let Pause { host, args, keep, resume, failed } = p;
-            let mark = self.temp_roots.len();
-            self.temp_roots.push(host.clone());
-            self.temp_roots.extend(args.iter().cloned());
-            self.temp_roots.extend(keep.iter().cloned());
-            let was_waiting = self.waiting;
-            let answer = match self.func_of(&host) {
-                Some(Func::Data { f, name, read }) => self.call_data(&f, &name, &Value::Undefined, &args, &read),
-                _ => self.call(&host, &Value::Undefined, &args),
+            let Pause { f, this, args, task } = match reply {
+                Reply::Done(v) => return Ok(Prepared::Done(v)),
+                Reply::Call(p) => p,
             };
-            let mut stop = Ok(());
-            if let Err(e) = &answer
-                && let Some(failed) = failed
-            {
-                // The thrown value stays kept from collection while `failed` runs.
-                if let Abrupt::Throw(v) = e {
-                    self.temp_roots.push(v.clone());
+            let mark = self.temp_roots.len();
+            self.temp_roots.push(f.clone());
+            self.temp_roots.push(this.clone());
+            self.temp_roots.extend(args.iter().cloned());
+            self.temp_roots.extend(task.roots());
+            let was_waiting = self.waiting;
+            // `f` may be a built-in that waits too: its own resumption stays after this one.
+            let at = self.resuming.len();
+            let called = match self.func_of(&f) {
+                Some(Func::Data { f, name, read }) => self.call_data(&f, &name, &this, &args, &read).map(Prepared::Done),
+                _ if self.own_code() => {
+                    // A built-in called here may call another one without a frame between them, as
+                    // a handler set to `notify` does. From the second one on they count against
+                    // the re-entry limit and cannot wait.
+                    let nested = usize::from(self.following);
+                    self.following = true;
+                    self.reentry += nested;
+                    let called = self.prepare_call(f, this, args);
+                    self.reentry -= nested;
+                    self.following = nested == 1;
+                    called
                 }
-                stop = failed(self, &keep);
-            }
+                _ => self.call(&f, &this, &args).map(Prepared::Done),
+            };
             self.temp_roots.truncate(mark);
-            // A stop from `failed` is not masked by a thrown error the script could catch.
-            if matches!(answer, Err(Abrupt::Throw(_))) {
-                stop?;
-            }
-            let answer = answer?;
-            let r = Resumption { resume, keep, failed };
+            let r = Resumption { task, depth: self.frames.len() };
+            let answer = match called {
+                Ok(Prepared::Done(v)) => v,
+                Ok(entered) => {
+                    self.resuming.insert(at, r);
+                    return Ok(entered);
+                }
+                Err(Abrupt::Throw(v)) => {
+                    // A stop the task gives is not masked by a thrown error the script could catch.
+                    r.fail(self, Some(&v))?;
+                    return Err(Abrupt::Throw(v));
+                }
+                Err(e) => {
+                    let _ = r.fail(self, None);
+                    return Err(e);
+                }
+            };
             if self.waiting && !was_waiting {
-                self.resuming = Some(r);
-                return Ok(answer);
+                self.resuming.insert(at, r);
+                return Ok(Prepared::Done(answer));
             }
-            let v = self.resume_once(r, answer)?;
-            match self.again.take() {
-                Some(next) => p = next,
-                None => return Ok(v),
-            }
+            reply = self.resume_once(r.task, answer)?;
         }
     }
 
-    /// Gives a [`PausableFn`]'s kept values and the host's `answer` to its resume function, and
-    /// makes the host call it asks for next, if any.
-    fn resume(&mut self, r: Resumption, answer: Value) -> JsResult<Value> {
-        let v = self.resume_once(r, answer)?;
-        match self.again.take() {
-            Some(next) => self.ask(next),
-            None => Ok(v),
-        }
+    /// Gives `answer` to `task`, and makes the calls it asks for next.
+    fn resume(&mut self, task: Box<dyn Task>, answer: Value) -> JsResult<Prepared> {
+        let reply = self.resume_once(task, answer)?;
+        self.follow(reply)
     }
 
-    fn resume_once(&mut self, r: Resumption, answer: Value) -> JsResult<Value> {
+    fn resume_once(&mut self, task: Box<dyn Task>, answer: Value) -> JsResult<Reply> {
         let mark = self.temp_roots.len();
         self.temp_roots.push(answer.clone());
-        self.temp_roots.extend(r.keep.iter().cloned());
-        let v = (r.resume)(self, &r.keep, answer);
+        self.temp_roots.extend(task.roots());
+        let r = task.resume(self, answer);
         self.temp_roots.truncate(mark);
-        if v.is_err() {
-            self.again = None;
+        r
+    }
+
+    /// Runs `task` and every call it makes to its end inside the built-in running now, where none
+    /// of them can pause or wait.
+    pub(crate) fn finish_task(&mut self, task: Box<dyn Task>) -> JsResult<Value> {
+        self.reentry += 1;
+        let r = self.resume(task, Value::Undefined);
+        self.reentry -= 1;
+        match r? {
+            Prepared::Done(v) => Ok(v),
+            _ => internal("a built-in's call left a frame to enter"),
         }
-        v
     }
 
     /// Calls `f` from Rust and returns its result, running the loop again for a function written

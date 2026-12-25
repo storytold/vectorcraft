@@ -3,7 +3,7 @@
 use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_doc::{AngleProfile, Document, Node, NodeKind, PressureProfile};
-use vectorcraft_tools::{Mods, PenPose, PointerEvent, PointerKind};
+use vectorcraft_tools::{Mods, PenPose, PointerEvent, PointerKind, ToolKey};
 
 use crate::*;
 
@@ -92,6 +92,89 @@ fn apply_and_remove_brush_with_undo() {
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(brush_of(&s, a), None);
     assert!(s.execute("brush.apply", &json!({"name": "Nope"})).is_err());
+}
+
+/// #8552: removing the current brush from a stroke stops it being current, so the Paintbrush draws
+/// plain strokes again; removing another brush leaves the current one, and Undo restores it.
+#[test]
+fn removing_the_current_brush_stops_it_being_current() {
+    let mut s = session();
+    let current = |s: &mut Session| s.execute("brush.list", &json!({})).unwrap()["current"].clone();
+    let a = rect(&mut s, 10.0, 10.0, 50.0, 50.0);
+    let b = rect(&mut s, 100.0, 10.0, 50.0, 50.0);
+    s.execute("brush.apply", &json!({"name": "6 pt. Flat", "ids": [b.0]})).unwrap();
+    s.execute("brush.apply", &json!({"name": "Charcoal", "ids": [a.0]})).unwrap();
+    s.execute("brush.remove", &json!({"ids": [b.0]})).unwrap();
+    assert_eq!(current(&mut s), "Charcoal", "removing another brush keeps the current one");
+    s.execute("brush.remove", &json!({"ids": [a.0]})).unwrap();
+    assert!(current(&mut s).is_null());
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(current(&mut s), "Charcoal");
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert!(current(&mut s).is_null(), "Redo clears it again");
+}
+
+/// The Paintbrush draws with the brush applied last until Remove Brush Stroke takes that brush off,
+/// and then draws plain strokes.
+#[test]
+fn paintbrush_draws_plain_strokes_after_its_brush_is_removed() {
+    let mut s = session();
+    let v = ViewInfo::default();
+    let paint = |s: &mut Session, y: f64| {
+        s.select_tool("paintbrush", v).unwrap();
+        for (k, x) in [(PointerKind::Down, 10.0), (PointerKind::Drag, 50.0), (PointerKind::Drag, 90.0), (PointerKind::Up, 130.0)] {
+            s.pointer(&PointerEvent::new(k, x, y), v).unwrap();
+        }
+        s.doc().unwrap().selection.objects[0]
+    };
+    let a = paint(&mut s, 10.0);
+    select(&mut s, &[a]);
+    s.execute("brush.apply", &json!({"name": "Charcoal"})).unwrap();
+    let b = paint(&mut s, 110.0);
+    assert_eq!(brush_of(&s, b).as_deref(), Some("Charcoal"));
+    select(&mut s, &[a, b]);
+    s.execute("brush.remove", &json!({})).unwrap();
+    let c = paint(&mut s, 210.0);
+    assert!(c != a && c != b, "a new path is drawn");
+    assert_eq!(brush_of(&s, c), None);
+}
+
+/// The current brush also stops being current when only a lower stroke row of the object had it.
+#[test]
+fn removing_the_current_brush_from_a_lower_stroke_stops_it_being_current() {
+    let mut s = session();
+    let a = rect(&mut s, 10.0, 10.0, 50.0, 50.0);
+    select(&mut s, &[a]);
+    s.execute("brush.apply", &json!({"name": "Charcoal"})).unwrap();
+    s.execute("appearance.addStroke", &json!({})).unwrap();
+    s.execute("brush.apply", &json!({"name": "Arrow"})).unwrap();
+    s.execute("brush.setCurrent", &json!({"name": "Charcoal"})).unwrap();
+    assert_eq!(brush_of(&s, a).as_deref(), Some("Arrow"), "the top stroke has another brush");
+    s.execute("brush.remove", &json!({})).unwrap();
+    assert!(s.execute("brush.list", &json!({})).unwrap()["current"].is_null());
+}
+
+/// `brush.remove` on strokes without a brush changes neither the document, its revision nor its
+/// current brush, and records no undo step.
+#[test]
+fn brush_remove_that_changes_nothing_records_no_undo_step() {
+    let mut s = session();
+    let a = rect(&mut s, 10.0, 10.0, 50.0, 50.0);
+    let b = rect(&mut s, 80.0, 10.0, 50.0, 50.0);
+    s.execute("stroke.set", &json!({"ids": [b.0], "profile": "lens"})).unwrap();
+    s.execute("brush.apply", &json!({"name": "Charcoal", "ids": [a.0]})).unwrap();
+    assert!(node(&s, b).appearance.stroke().unwrap().brush_uses_width_profile, "a plain stroke with a width profile");
+    let state = |s: &Session| {
+        let st = s.doc().unwrap();
+        (st.doc.clone(), st.revision, st.history.undo.len())
+    };
+    let before = state(&s);
+    let r = s.execute("brush.remove", &json!({"ids": [b.0]})).unwrap();
+    assert_eq!(r["ids"], json!([b.0]));
+    assert_eq!(state(&s), before, "the stroke has no brush to remove");
+    s.execute("brush.remove", &json!({"ids": [a.0, b.0]})).unwrap();
+    assert_eq!(brush_of(&s, a), None);
+    assert_eq!(undo_steps(&s), before.2 + 1, "one stroke with a brush is one undo step");
 }
 
 /// The own brush settings of the first stroke of `id`.
@@ -507,6 +590,195 @@ fn brush_rename_and_delete_reach_strokes_outside_the_layers() {
     assert_eq!((brush_of(&s, a).as_deref(), brushes_outside_the_layers(&s, &pattern)), (Some("Charcoal"), before));
 }
 
+/// Deleting a brush with `expandStrokes` leaves its art in place of the strokes in the layers and in
+/// opacity masks, under the ids of their paths, and keeps strokes of other brushes and plain strokes
+/// as they are, in one undo step.
+#[test]
+fn deleting_a_brush_can_expand_its_strokes() {
+    let mut s = session();
+    let brushed = |s: &mut Session, y: f64, name: &str| {
+        let id = rect(s, 10.0, y, 40.0, 20.0);
+        s.execute("brush.apply", &json!({"name": name, "ids": [id.0]})).unwrap();
+        id
+    };
+    let used = brushed(&mut s, 10.0, "10 pt. Oval");
+    let other = brushed(&mut s, 60.0, "Charcoal");
+    let masked = rect(&mut s, 100.0, 100.0, 60.0, 60.0);
+    let mask = rect(&mut s, 110.0, 110.0, 40.0, 40.0);
+    s.execute("brush.apply", &json!({"name": "10 pt. Oval", "ids": [mask.0]})).unwrap();
+    select(&mut s, &[masked, mask]);
+    s.execute("transparency.makeOpacityMask", &json!({})).unwrap();
+    let brushes = |s: &Session| {
+        let mut out = vec![];
+        for n in &s.doc().unwrap().doc.layers {
+            vectorcraft_doc::swatches::walk_with_masks(n, &mut |m| out.extend(m.appearance.stroke().and_then(|st| st.brush.clone())));
+        }
+        out.sort();
+        out
+    };
+    assert_eq!(brushes(&s), ["10 pt. Oval", "10 pt. Oval", "Charcoal"]);
+    let (before, undo) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+    let r = s.execute("brush.delete", &json!({"name": "10 pt. Oval", "expandStrokes": true})).unwrap();
+    assert_eq!((r["plainStrokes"].as_u64(), r.get("warning")), (Some(0), None));
+    let art = node(&s, used);
+    assert!(matches!(art.kind, NodeKind::Group { .. }), "the path became the brush's art: {}", art.kind_label());
+    assert!(bounds(&s, used).width() > 42.0, "the art is as wide as the brushed stroke: {:?}", bounds(&s, used));
+    let mask = node(&s, masked).extras().mask.as_deref().expect("the opacity mask").art.clone();
+    let mut groups = 0;
+    mask.walk(&mut |m| groups += usize::from(matches!(m.kind, NodeKind::Group { .. })));
+    assert!(groups > 0, "the stroke in the opacity mask became the brush's art");
+    assert_eq!(brushes(&s), ["Charcoal"]);
+    assert_eq!(brush_of(&s, other).as_deref(), Some("Charcoal"));
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.layers, before.layers);
+    assert_eq!(brushes(&s), ["10 pt. Oval", "10 pt. Oval", "Charcoal"]);
+}
+
+/// Strokes that brush art can't replace (a symbol's, a graphic style's) become plain strokes when
+/// `expandStrokes` deletes their brush, and the reply says how many. A brush nothing uses is just deleted.
+#[test]
+fn deleting_a_brush_reports_the_strokes_it_could_not_expand() {
+    let mut s = session();
+    let id = rect(&mut s, 10.0, 10.0, 40.0, 20.0);
+    s.execute("brush.apply", &json!({"name": "Charcoal", "ids": [id.0]})).unwrap();
+    s.execute("graphicStyle.new", &json!({"name": "Linked", "id": id.0})).unwrap();
+    s.execute("symbol.new", &json!({"name": "Mark", "ids": [id.0]})).unwrap();
+    let r = s.execute("brush.delete", &json!({"name": "Charcoal", "expandStrokes": true})).unwrap();
+    assert!(r["plainStrokes"].as_u64().is_some_and(|n| n >= 2), "the symbol's stroke and the style's: {r}");
+    assert!(r["warning"].as_str().is_some_and(|w| w.contains("became plain strokes")), "{r}");
+    let mark = s.doc().unwrap().doc.symbols.iter().find(|x| x.name == "Mark").unwrap().art.clone();
+    let mut plain = 0;
+    mark.walk(&mut |n| plain += usize::from(n.appearance.stroke().is_some_and(|st| st.brush.is_none())));
+    assert!(plain > 0, "the symbol keeps its stroke without the brush");
+    let r = s.execute("brush.delete", &json!({"name": "Arrow", "expandStrokes": true})).unwrap();
+    assert_eq!((r["plainStrokes"].as_u64(), r.get("warning")), (Some(0), None));
+}
+
+/// An object that expands loses its hidden strokes, as with Expand Appearance, and they are not
+/// counted. An object with only a hidden brushed stroke stays a path whose hidden stroke is plain.
+#[test]
+fn expanding_a_deleted_brush_removes_the_hidden_strokes_of_what_it_expands() {
+    let mut s = session();
+    let both = rect(&mut s, 10.0, 10.0, 40.0, 20.0);
+    let hidden_only = rect(&mut s, 100.0, 10.0, 40.0, 20.0);
+    s.execute("brush.apply", &json!({"name": "10 pt. Oval", "ids": [both.0, hidden_only.0]})).unwrap();
+    s.edit("Hide strokes", |d, _| {
+        let n = d.node_mut(both).unwrap();
+        let mut second = n.appearance.stroke().unwrap().clone();
+        second.visible = false;
+        n.appearance.items.push(vectorcraft_doc::AppearanceItem::Stroke(second));
+        d.node_mut(hidden_only).unwrap().appearance.stroke_mut().unwrap().visible = false;
+        Ok(())
+    })
+    .unwrap();
+    let r = s.execute("brush.delete", &json!({"name": "10 pt. Oval", "expandStrokes": true})).unwrap();
+    assert_eq!(r["plainStrokes"], 1, "only the stroke of the object that stays a path: {r}");
+    let art = node(&s, both);
+    assert!(matches!(art.kind, NodeKind::Group { .. }), "the path became the brush's art: {}", art.kind_label());
+    let mut hidden = 0;
+    art.walk(&mut |m| hidden += m.appearance.items.iter().filter(|i| !i.visible()).count());
+    assert_eq!(hidden, 0, "the hidden stroke went with the path");
+    let kept = node(&s, hidden_only);
+    assert!(matches!(kept.kind, NodeKind::Path { .. }));
+    assert_eq!(kept.appearance.stroke().map(|st| (st.visible, st.brush.clone())), Some((false, None)));
+}
+
+/// The brushed keys of a blend stay paths, which the blend needs, and lose the brush.
+#[test]
+fn deleting_a_brush_keeps_the_keys_of_a_blend_as_paths() {
+    let mut s = session();
+    let keys: Vec<NodeId> = [10.0, 100.0]
+        .into_iter()
+        .map(|x| {
+            let id = rect(&mut s, x, 10.0, 40.0, 20.0);
+            s.execute("brush.apply", &json!({"name": "10 pt. Oval", "ids": [id.0]})).unwrap();
+            id
+        })
+        .collect();
+    s.execute("object.blend.make", &json!({"ids": [keys[0].0, keys[1].0], "steps": 2})).unwrap();
+    let r = s.execute("brush.delete", &json!({"name": "10 pt. Oval", "expandStrokes": true})).unwrap();
+    assert!(r["plainStrokes"].as_u64().is_some_and(|n| n >= 2), "{r}");
+    for id in keys {
+        assert!(matches!(node(&s, id).kind, NodeKind::Path { .. }));
+        assert_eq!(brush_of(&s, id), None);
+    }
+}
+
+/// Brush art can't take the place of a clipping path, or of a member that its group's own geometry
+/// effect reshapes: both stay paths and lose the brush.
+#[test]
+fn deleting_a_brush_keeps_clipping_paths_and_members_a_group_effect_reshapes() {
+    for clip in [true, false] {
+        let mut s = session();
+        let a = rect(&mut s, 10.0, 10.0, 60.0, 40.0);
+        let b = rect(&mut s, 20.0, 20.0, 60.0, 40.0);
+        select(&mut s, &[a, b]);
+        if clip {
+            s.execute("object.clippingMask.make", &json!({})).unwrap();
+        } else {
+            let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+            s.execute("effect.apply", &json!({"effect": "distort.twist", "params": {"angle": 20}, "ids": [group]})).unwrap();
+        }
+        s.edit("Brush", |d, _| {
+            let n = d.node_mut(b).unwrap();
+            n.appearance.set_stroke(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK));
+            n.appearance.stroke_mut().unwrap().brush = Some("10 pt. Oval".into());
+            Ok(())
+        })
+        .unwrap();
+        let r = s.execute("brush.delete", &json!({"name": "10 pt. Oval", "expandStrokes": true})).unwrap();
+        assert_eq!(r["plainStrokes"], 1, "clip {clip}: {r}");
+        assert!(matches!(node(&s, b).kind, NodeKind::Path { .. }), "clip {clip}");
+        assert_eq!(brush_of(&s, b), None, "clip {clip}");
+    }
+}
+
+/// With Global Edit on, expanding one member's brush strokes leaves the other members as they are.
+#[test]
+fn expanding_a_deleted_brush_changes_no_other_global_edit_member() {
+    let mut s = session();
+    let a = rect(&mut s, 10.0, 10.0, 100.0, 50.0);
+    let b = rect(&mut s, 200.0, 10.0, 20.0, 10.0);
+    s.execute("brush.apply", &json!({"name": "10 pt. Oval", "ids": [a.0]})).unwrap();
+    select(&mut s, &[a]);
+    let r = s.execute("select.globalEdit", &json!({})).unwrap();
+    assert!(r["ids"].as_array().unwrap().contains(&json!(b.0)), "both are members: {r}");
+    let before = node(&s, b);
+    s.execute("brush.delete", &json!({"name": "10 pt. Oval", "expandStrokes": true})).unwrap();
+    assert!(matches!(node(&s, a).kind, NodeKind::Group { .. }));
+    assert_eq!(node(&s, b), before);
+    // The brush art left the Global Edit: a later edit of it does not reach the other member.
+    s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+    assert_eq!(node(&s, b), before);
+}
+
+/// A hidden object's brush art, an image when the object is blurred, is drawn as if it were shown,
+/// and stays hidden.
+#[test]
+fn expanding_a_deleted_brush_draws_a_hidden_blurred_object() {
+    let mut s = session();
+    let id = rect(&mut s, 50.0, 50.0, 40.0, 20.0);
+    s.execute("brush.apply", &json!({"name": "10 pt. Oval", "ids": [id.0]})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "blur.gaussian", "params": {"radius": 3}, "ids": [id.0]})).unwrap();
+    s.edit("Hide", |d, _| {
+        d.node_mut(id).unwrap().visible = false;
+        Ok(())
+    })
+    .unwrap();
+    s.execute("brush.delete", &json!({"name": "10 pt. Oval", "expandStrokes": true})).unwrap();
+    assert!(!node(&s, id).visible);
+    s.edit("Show", |d, _| {
+        d.node_mut(id).unwrap().visible = true;
+        Ok(())
+    })
+    .unwrap();
+    assert!(matches!(node(&s, id).kind, NodeKind::Image(_)));
+    let doc = s.doc().unwrap().doc.clone();
+    let drawn = vectorcraft_render::Renderer::new().render_region(&doc, Rect::new(0.0, 0.0, 400.0, 300.0), 1.0, true);
+    assert_ne!(drawn.pixel(50, 60), drawn.pixel(5, 5), "the image holds the brush art");
+}
+
 /// A brush renamed while a pattern is being edited keeps its new name in the tile that pattern
 /// editing's Cancel puts back.
 #[test]
@@ -523,6 +795,24 @@ fn brush_rename_reaches_the_tile_that_pattern_cancel_puts_back() {
         n.walk(&mut |m| brushes.extend(m.appearance.stroke().and_then(|st| st.brush.clone())));
     }
     assert_eq!(brushes, ["Chalk"]);
+}
+
+/// A number key with the Paintbrush and a Bristle brush edits the brush in one undo step, and the
+/// key of the opacity the brush has adds none.
+#[test]
+fn a_number_key_sets_the_bristle_brushs_paint_opacity_in_one_undo_step() {
+    let mut s = session();
+    let view = ViewInfo::default();
+    let opacity = |s: &mut Session| s.execute("brush.get", &json!({"name": "Bristle Round"})).unwrap()["opacity"].as_f64().unwrap();
+    s.execute("brush.setCurrent", &json!({"name": "Bristle Round"})).unwrap();
+    s.select_tool("paintbrush", view).unwrap();
+    let (before, steps) = (opacity(&mut s), undo_steps(&s));
+    for _ in 0..2 {
+        s.tool_key(ToolKey::Digit(4), Mods::default(), view).unwrap();
+        assert_eq!((opacity(&mut s), undo_steps(&s)), (40.0, steps + 1));
+    }
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!((opacity(&mut s), undo_steps(&s)), (before, steps));
 }
 
 /// `brush.selectionArt` gives the art `brush.new` takes: the selected object, a group of the selected
@@ -2036,6 +2326,31 @@ fn bristle_path_keeps_and_draws_its_pen_pose() {
     assert_ne!(vectorcraft_svg::export(&doc, &Default::default()), vectorcraft_svg::export(&neutral, &Default::default()));
 }
 
+/// A width profile chosen for new art before the Paintbrush paints leaves the brush its own size, so
+/// a pressure-sized brush still follows the pen, as when the brush is applied to a path. One edited on
+/// a stroke with the brush carries over to the next stroke of that brush.
+#[test]
+fn a_new_brush_stroke_keeps_its_own_size_under_the_new_art_profile() {
+    let mut s = session();
+    pressure_round(&mut s);
+    s.execute("select.set", &json!({"ids": []})).unwrap();
+    s.execute("stroke.set", &json!({"profile": "lens"})).unwrap();
+    let points = json!([[0, 50, 0.2], [100, 50, 0.9]]);
+    let paint = json!({"points": points, "style": "brush", "brush": "3 pt. Round"});
+    let first = NodeId(s.execute("brush.freehand", &paint).unwrap()["id"].as_u64().unwrap());
+    let follows = |s: &Session, id: NodeId| {
+        let st = s.doc().unwrap().doc.node(id).unwrap().appearance.stroke().unwrap().clone();
+        (st.profile.is_some(), st.brush_uses_width_profile)
+    };
+    assert_eq!(follows(&s, first), (true, false));
+    s.execute("appearance.setNewArtBasic", &json!({"on": false})).unwrap();
+    select(&mut s, &[first]);
+    s.execute("stroke.set", &json!({"profile": "taperStart"})).unwrap();
+    assert_eq!(follows(&s, first), (true, true));
+    let next = NodeId(s.execute("brush.freehand", &paint).unwrap()["id"].as_u64().unwrap());
+    assert_eq!(follows(&s, next), (true, true));
+}
+
 /// Pen pressure belongs to its path: new art, graphic styles and Brush Options' edits leave it.
 #[test]
 fn pressure_stays_with_its_own_path() {
@@ -2607,6 +2922,28 @@ fn place_and_break_link_round_trip_geometry() {
     assert!(matches!(n.kind, NodeKind::Path { .. }));
     assert!(close(n.geometric_bounds().unwrap(), Rect::new(260.0, 180.0, 340.0, 220.0), 1e-6));
     assert_eq!(n.appearance.stroke_width(), 1.0, "strokes are not scaled by normalisation");
+}
+
+/// Break Link leaves out the Pathfinder effect that `effect.apply` puts on one selected instance,
+/// which the instance does not draw. The art needs no group for it, and a group made for another
+/// effect carries that effect alone.
+#[test]
+fn break_link_leaves_out_an_instances_pathfinder_effect() {
+    for shadowed in [false, true] {
+        let mut s = session();
+        let (inst, ..) = make_symbol(&mut s);
+        select(&mut s, &[inst]);
+        s.execute("effect.apply", &json!({"effect": "pathfinder.add", "item": null})).unwrap();
+        if shadowed {
+            s.execute("effect.apply", &json!({"effect": "stylize.dropShadow", "item": null})).unwrap();
+        }
+        let effects = |n: &Node| n.appearance.effects.iter().map(|e| e.id.clone()).collect::<Vec<_>>();
+        assert!(effects(&node(&s, inst)).contains(&"pathfinder.add".to_string()), "the effect is on the instance");
+        let r = s.execute("symbol.breakLink", &json!({"ids": [inst.0]})).unwrap();
+        let art = node(&s, NodeId(r["ids"][0].as_u64().unwrap()));
+        assert_eq!(matches!(art.kind, NodeKind::Group { .. }), shadowed);
+        assert_eq!(effects(&art), if shadowed { vec!["stylize.dropShadow"] } else { vec![] });
+    }
 }
 
 /// In Draw Behind, Place Symbol Instance puts the instance directly below the bottommost selected
@@ -3324,6 +3661,87 @@ fn symbol_options_that_change_nothing_record_no_undo_step() {
     assert_eq!(undo_steps(&s), before.2 + 1, "a rename is one undo step");
 }
 
+/// The names of the symbols that the objects of `n`, opacity masks included, show: as an instance, as
+/// an inline graphic of type, or as a graphic of a type path's or their own 3D effect.
+fn shown_symbols(n: &Node) -> Vec<String> {
+    use vectorcraft_render::effects::{appearance_graphic_symbols, graphic_symbols};
+    let mut out = vec![];
+    vectorcraft_doc::swatches::walk_with_masks(n, &mut |m| {
+        match &m.kind {
+            NodeKind::SymbolInstance { symbol, .. } => out.push(symbol.clone()),
+            NodeKind::Text(t) => {
+                out.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|inline| inline.symbol.clone()));
+                out.extend(t.type_path_paint.as_deref().into_iter().flat_map(appearance_graphic_symbols));
+            }
+            _ => {}
+        }
+        out.extend(graphic_symbols(m));
+    });
+    out
+}
+
+/// Renaming a symbol renames it in instances, inline graphics, and the graphics of 3D objects and
+/// type paths, wherever the document keeps art, as one undo step.
+#[test]
+fn a_rename_reaches_everything_that_shows_the_symbol() {
+    let mut s = session();
+    let (instance, _, _) = make_symbol(&mut s);
+    let area = json!({"x": 20, "y": 120, "area": {"width": 160, "height": 120}, "text": "Ink"});
+    let text = NodeId(s.execute("text.create", &area).unwrap()["id"].as_u64().unwrap());
+    s.execute("text.insertInline", &json!({"id": text.0, "at": 1, "symbol": "Box"})).unwrap();
+    let solid = rect(&mut s, 200.0, 50.0, 60.0, 60.0);
+    s.execute("effect.apply", &json!({"effect": "threeD.extrude", "item": null})).unwrap();
+    s.execute("threeD.mapGraphic", &json!({"symbol": "Box"})).unwrap();
+    let extruded = (*node(&s, solid).appearance).clone();
+    // The same three objects in a symbol, a pattern tile, a graph design, a brush and an opacity mask.
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let NodeKind::Text(t) = &mut d.node_mut(text).unwrap().kind else { panic!("not text") };
+    t.type_path_paint = Some(Box::new(extruded));
+    let objects = [instance, text, solid].map(|id| std::sync::Arc::new(d.node(id).unwrap().clone()));
+    let group = Node::group(d.alloc_id(), Vec::from(objects));
+    let [symbol, tile, design, mut scatter, mask] = std::array::from_fn(|_| d.reid(&group));
+    scatter.extras_mut().auto_layer_name = Some(1);
+    d.symbols.push(vectorcraft_doc::Symbol { name: "Holder".into(), art: std::sync::Arc::new(symbol), dynamic: false });
+    d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![std::sync::Arc::new(tile)]));
+    d.graph_designs.push(vectorcraft_doc::GraphDesign { name: "Bars".into(), art: std::sync::Arc::new(design) });
+    let mut lib = vectorcraft_brush::library(d);
+    *lib.iter_mut().find(|b| b.has_art()).unwrap().art_mut()[0] = scatter;
+    vectorcraft_brush::store(d, &lib);
+    let stored = d.unknown.get_mut(vectorcraft_brush::DOC_KEY).unwrap().as_array_mut().unwrap();
+    // The brush's art has its automatic layer name under the key that older files use.
+    let art = stored.iter_mut().flat_map(|b| b.as_object_mut().unwrap().values_mut()).find(|v| v["auto_layer_name"] == json!(1));
+    let art = art.unwrap().as_object_mut().unwrap();
+    let number = art.remove("auto_layer_name").unwrap();
+    art.insert("eps_page_layer".into(), number);
+    // An entry that no brush can be read from stays in the stored library.
+    let unread = json!({"name": "Later", "type": "later"});
+    stored.push(unread.clone());
+    d.node_mut(solid).unwrap().extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
+
+    let check = |s: &Session, name: &str| {
+        let d = &s.doc().unwrap().doc;
+        let holder = d.symbols.iter().find(|x| x.name == "Holder").unwrap();
+        let library = vectorcraft_brush::library(d);
+        let brush = library.iter().find(|b| b.has_art()).unwrap().art()[0];
+        let tile = &d.patterns.iter().find(|p| p.name == "Tile").unwrap().art[0];
+        let design = &d.graph_designs.iter().find(|g| g.name == "Bars").unwrap().art;
+        // An instance, an inline graphic, a graphic on a type path and one on a 3D object.
+        assert_eq!(shown_symbols(&holder.art), [name; 4], "the art of a symbol");
+        assert_eq!(shown_symbols(tile), [name; 4], "a pattern tile");
+        assert_eq!(shown_symbols(design), [name; 4], "a graph design");
+        assert_eq!(shown_symbols(brush), [name; 4], "the art of a brush");
+        assert_eq!(d.unknown[vectorcraft_brush::DOC_KEY].as_array().unwrap().last(), Some(&unread));
+        assert_eq!(shown_symbols(&d.layers[0]), [name; 8], "the layer and the opacity mask");
+    };
+    check(&s, "Box");
+    let undo = undo_steps(&s);
+    s.execute("symbol.options", &json!({"name": "Box", "newName": "Label"})).unwrap();
+    check(&s, "Label");
+    assert_eq!(undo_steps(&s), undo + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    check(&s, "Box");
+}
+
 /// `symbol.replace` with the symbol the instances already show changes neither the document nor
 /// its revision, and records no undo step.
 #[test]
@@ -3473,6 +3891,7 @@ fn symbol_commands_refuse_a_number_or_boolean_given_as_text() {
             ("symbol.spray", json!({"name": name, "points": at, "alt": "true"}), "alt"),
             ("symbol.adjust", json!({"tool": "size", "points": at, "alt": 1}), "alt"),
             ("symbol.delete", json!({"name": name, "expandInstances": "false"}), "expandInstances"),
+            ("brush.delete", json!({"name": "Charcoal", "expandStrokes": "true"}), "expandStrokes"),
         ]
         .map(|(cmd, p, key)| not_a_switch(cmd, p, key)),
     );

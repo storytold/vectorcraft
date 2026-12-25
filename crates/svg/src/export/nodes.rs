@@ -2,14 +2,14 @@ use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 
 use craft_geom::kurbo::PathEl;
-use vectorcraft_doc::{MaskId, OpacityMask};
+use vectorcraft_doc::{InlinePlacement, Knockout, MaskId, OpacityMask};
 
 use super::output::{sanitize_id, valid_xml_value, xml_attr_escape};
 use super::paint::{StrokePlan, has_raster, pixel_gradient};
 use super::text::OUTLINE_TOLERANCE;
 use super::{
-    Affine, AppearanceItem, BezPath, BlendMode, Document, FillRule, FilterContext, HashMap, ImageTag, Node, NodeKind, Paint, PathData, Props, Rect,
-    StrokeAlign, StrokeLayer, StrokeSpace, Writer, Written, WrittenShape, blend_css, css, fmt_num, stroke,
+    Affine, AppearanceItem, BezPath, BlendMode, Document, FillRule, FilterContext, HashMap, ImageTag, KnockoutMark, Node, NodeKind, Paint, PathData,
+    PatternNesting, Props, Rect, StrokeAlign, StrokeLayer, StrokeSpace, Writer, Written, WrittenShape, blend_css, css, fmt_num, stroke,
 };
 
 #[cfg(test)]
@@ -23,8 +23,10 @@ thread_local! {
 pub(super) struct SymbolDef {
     reuse: Reuse,
     nested_strokes: NestedStrokes,
-    /// The regular definition and, when needed, one that retains clear bounds for live filters.
-    written: [Option<WrittenSymbol>; 2],
+    /// The regular definitions and, when needed, those that retain clear bounds for live filters.
+    /// Each list has one for every nesting of the patterns around an instance that the others don't
+    /// serve ([`PatternNesting::serves`]).
+    written: [Vec<WrittenSymbol>; 2],
 }
 
 struct WrittenSymbol {
@@ -33,6 +35,7 @@ struct WrittenSymbol {
     /// The objects in the placed art of the 9-slice instances in the def (see
     /// [`Writer::symbol_nodes`]), charged again for each `<use>` of it.
     nodes: u64,
+    nesting: PatternNesting,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -161,6 +164,14 @@ fn node_appearances(n: &Node) -> impl Iterator<Item = &vectorcraft_doc::Appearan
     std::iter::once(&*n.appearance).chain(type_path)
 }
 
+/// Whether [`Writer::shape`] writes `i`: it is visible, painted and, as a stroke, has a width.
+fn item_paints(i: &AppearanceItem) -> bool {
+    match i {
+        AppearanceItem::Fill(f) => f.visible && !f.paint.is_none(),
+        AppearanceItem::Stroke(s) => s.visible && !s.paint.is_none() && s.width > 0.0,
+    }
+}
+
 #[derive(Default)]
 struct NestedStrokes {
     ordinary: bool,
@@ -255,6 +266,7 @@ fn scan_nested_strokes(n: &Node, is_inline: Option<bool>, stretched: bool, enque
 impl Reuse {
     const NONE: Self = Self { moves: false, turns: false, reflects: false, scales: false };
     const RIGID: Self = Self { moves: true, turns: true, reflects: true, scales: false };
+    const MOVES: Self = Self { moves: true, ..Self::NONE };
 
     /// What a def of symbol art `art` stands for, in `doc`. `find` finds the symbol of each
     /// instance in it by name.
@@ -287,6 +299,10 @@ impl Reuse {
             return;
         }
         let effects = |fx: &[vectorcraft_doc::Effect]| fx.iter().any(|e| e.visible);
+        if inline && brushed(n) {
+            // Its strokes scale with the placement, but the brush follows the placed path.
+            (self.turns, self.scales) = (false, false);
+        }
         for ap in node_appearances(n).filter(|_| !inline) {
             if effects(&ap.effects) || ap.items.iter().any(|i| effects(i.effects())) {
                 (self.turns, self.scales) = (false, false);
@@ -413,6 +429,23 @@ fn contour_art(n: &Node) -> bool {
     used
 }
 
+/// Whether `n` itself paints a stroke with a brush.
+fn brushed(n: &Node) -> bool {
+    node_appearances(n).any(|ap| ap.painted_strokes().any(|s| s.width > 0.0 && s.brush.is_some()))
+}
+
+/// Whether symbol art `art`, which the instances around it place by `xf`, must be placed before it
+/// is written, as the canvas places all symbol art: a brush then follows the placed path at its
+/// own size, and a contour gradient's image keeps its falloff.
+fn placed_first(art: &Node, xf: Affine) -> bool {
+    let holds_brush = || {
+        let mut found = false;
+        vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| found = found || brushed(n));
+        found
+    };
+    (!Reuse::RIGID.allows(xf) && contour_art(art)) || (!Reuse::MOVES.allows(xf) && holds_brush())
+}
+
 /// The editable path marker for the first element that `allowed` lets carry it.
 fn editable_marker(slot: &mut bool, allowed: bool) -> String {
     if allowed && std::mem::take(slot) { format!(" {}=\"true\"", crate::source::PATH_KEY) } else { String::new() }
@@ -452,6 +485,38 @@ const MAX_KNOCKOUT_MASK_SHAPES: usize = 1 << 16;
 /// overlap compares every pair.
 const MAX_MASKED_ELEMENTS: usize = 2048;
 
+/// The most masks around the lower elements of knockout groups that may nest in each other, over
+/// all the groups around an object in one picture ([`Writer::knockout_plan`]): readers limit how
+/// deep elements nest.
+const MAX_KNOCKOUT_LEVELS: usize = 8;
+
+/// The most groups of shapes drawn through filters in one knockout mask: each filter covers the
+/// whole mask region.
+const MAX_KNOCKOUT_FILTERS: usize = 8;
+
+/// What a knockout group that needs more than [`MAX_KNOCKOUT_LEVELS`] is written as.
+const KNOCKOUT_LEVELS: &str =
+    "knockout groups whose elements have many different opacities hide too much of the art under their partly transparent elements";
+
+/// The steps of the table that maps a knockout shape's alpha to what its mask hides
+/// ([`Writer::knockout_filter`]), a divisor of the 255 steps of 8-bit alpha.
+const KNOCKOUT_TABLE_STEPS: u32 = 51;
+
+/// A mask over elements of a knockout group: the elements above them whose knockout shapes it
+/// holds, by index, in groups by the opacity those are taken to be drawn at ([`knockout_opacity`]).
+struct KnockoutMask {
+    groups: Vec<(f32, Vec<usize>)>,
+}
+
+/// How the elements of a knockout group are masked ([`Writer::knockout_plan`]).
+struct KnockoutPlan {
+    /// The mask of each element alone.
+    own: Vec<Option<KnockoutMask>>,
+    /// The masks around the first elements together, with how many: each covers fewer than the
+    /// one before and nests in it.
+    below: Vec<(usize, KnockoutMask)>,
+}
+
 pub(super) const UNDECODED: &str = "an image couldn't be decoded and is missing from the picture";
 
 /// The least region of a mask or filter over art whose painted box can't be told.
@@ -464,15 +529,41 @@ const MAX_REACH_DEPTH: u32 = 64;
 /// canvas and PDF take it) rather than from linearised ones.
 pub(super) const MASK: &str = "maskUnits=\"userSpaceOnUse\" color-interpolation=\"sRGB\"";
 
-/// Attribute of an exported opacity mask listing its options that differ from the defaults
-/// (clipping, not inverted): `noclip`, `invert`.
+/// Attribute of an exported mask listing the options of an opacity mask that differ from the
+/// defaults (clipping, not inverted): `noclip`, `invert`. `knockout` marks a mask that hides one or
+/// more elements of a knockout group below the elements above them. Import leaves it out of a group
+/// marked with [`super::KNOCKOUT`], unless another app changed the file
+/// ([`super::knockouts_intact`]).
 pub(crate) const MASK_FLAGS: &str = "data-vectorcraft-mask";
+
+/// Attribute of an exported group in which art blends with the art below the group, as on the
+/// canvas, though SVG isolates it. Import then opens the group as it was; browsers don't read it.
+pub(crate) const MIXES: &str = "data-vc-blend-through";
+const MIXES_ATTR: &str = " data-vc-blend-through=\"true\"";
+
+/// Attribute of an exported open path that Don't Fill Open Paths leaves unpainted
+/// ([`keeps_outline`](vectorcraft_doc::Appearance::keeps_outline)). Import opens it as that path; it
+/// leaves out the other paths that paint nothing.
+pub(crate) const UNPAINTED: &str = "data-vc-unpainted";
+const UNPAINTED_ATTR: &str = " data-vc-unpainted=\"true\"";
+
+/// The [`UNPAINTED`] attribute of the element of `n`. `empty`: the element has no fill and no stroke.
+fn unpainted_mark(n: &Node, empty: bool) -> &'static str {
+    if empty && n.appearance.keeps_outline() { UNPAINTED_ATTR } else { "" }
+}
+
+/// The [`MIXES`] attribute of the filter groups around fill or stroke `item`: the canvas blends it with
+/// the art below the object.
+fn item_mixes(item: &AppearanceItem) -> &'static str {
+    if item.blend() != BlendMode::Normal { MIXES_ATTR } else { "" }
+}
 
 /// The masks one object with an opacity mask, or one knockout group, was written with.
 struct WrittenMasks {
     of: Masked,
     /// The mask ids: the object's one, or one per element of the group (`None` for an element
-    /// with nothing over it).
+    /// that needs none) and then those around the group's lower elements
+    /// ([`KnockoutPlan::below`]).
     ids: Vec<Option<String>>,
     /// The symbol art that defining them placed ([`Writer::symbol_nodes`]), charged again for
     /// each use, so that the art after them is written as it was the first time.
@@ -535,24 +626,54 @@ pub(super) struct SharedMask {
 struct ShapePaint {
     rule: FillRule,
     bounds: Option<Rect>,
-    stroke_scale: Option<f64>,
+    stroke_scale: Option<OutlineScale>,
 }
 
-fn glyph_stroke_plan(path: &PathData, rule: FillRule, stroke: &StrokeLayer, scale: f64) -> Option<StrokePlan> {
+/// How glyph outlines are shown, for outlining their strokes.
+#[derive(Clone, Copy)]
+pub(super) struct OutlineScale {
+    /// The size they are shown at, relative to text space.
+    pub(super) scale: f64,
+    /// Whether every direction is scaled alike, so that a plain stroke keeps its look.
+    pub(super) even: bool,
+}
+
+/// `stroke` along `path`, enlarged by `scale`, as the region it paints mapped back to the space of
+/// `path`. Empty when it cannot be outlined.
+fn enlarged_region(path: &BezPath, rule: FillRule, stroke: &StrokeLayer, scale: f64) -> BezPath {
+    // Outline at the displayed scale so the geometry tolerance stays in document units.
+    let outline = stroke::EnlargedStroke::new(path, stroke, scale).region(rule).unwrap_or_default();
+    Affine::scale(scale.recip()) * outline.to_bezpath()
+}
+
+/// The region that `stroke`, whose gradient has contours, paints along `path`, outlined at the size
+/// glyphs are shown at (`shown`) when that is larger.
+fn contour_stroke_region(
+    path: &BezPath,
+    rule: FillRule,
+    stroke: &StrokeLayer,
+    shown: Option<OutlineScale>,
+) -> Result<BezPath, craft_pathops::PathOpsError> {
+    if let Some(shown) = shown.filter(|shown| shown.scale > 1.0) {
+        let region = enlarged_region(path, rule, stroke, shown.scale);
+        if !region.elements().is_empty() {
+            return Ok(region);
+        }
+    }
+    stroke::contour_region(&PathData::from_bezpath(path), rule, stroke, 0.0).map(|region| region.to_bezpath())
+}
+
+/// The outline of a glyph stroke shown at `shown`. `None` for a stroke to plan as any other: a plain
+/// stroke scaled evenly, or one that cannot be outlined.
+fn glyph_stroke_plan(path: &PathData, rule: FillRule, stroke: &StrokeLayer, shown: OutlineScale) -> Option<StrokePlan> {
     if !(stroke.width > 0.0 && stroke.width.is_finite()) || path.is_empty() {
         return Some(StrokePlan::Written { stroke: Written { shape: WrittenShape::Fill(Vec::new()), side: None }, placed: None });
     }
-    let region = if scale > 1.0 {
-        // Outline at the displayed scale so the geometry tolerance stays in document units.
-        // The returned geometry is mapped back to the paint space for SVG serialization.
-        let mut scaled = stroke.clone();
-        scaled.width *= scale;
-        if let Some(dash) = &mut scaled.dash {
-            dash.scale(scale);
-        }
-        let path = path.transformed(Affine::scale(scale));
-        let outline = stroke::outline_region(&path, rule, &scaled);
-        Affine::scale(scale.recip()) * outline.to_bezpath()
+    if shown.even && pixel_gradient(&stroke.paint, false).is_none() && !stroke::writes_outline(&path.to_bezpath(), stroke) {
+        return None;
+    }
+    let region = if shown.scale > 1.0 {
+        enlarged_region(&path.to_bezpath(), rule, stroke, shown.scale)
     } else {
         stroke::outline_region(path, rule, stroke).to_bezpath()
     };
@@ -572,7 +693,7 @@ impl Writer<'_> {
 
     /// Write a run of glyph outlines. A native stroke under a stretch would become isotropic
     /// when reopened, so write the painted region of such strokes as a filled path.
-    pub(super) fn glyph_shape(&mut self, n: &Node, path: &PathData, bounds: Rect, stroke_scale: Option<f64>) {
+    pub(super) fn glyph_shape(&mut self, n: &Node, path: &PathData, bounds: Rect, stroke_scale: Option<OutlineScale>) {
         let d = self.path_d(path, self.xf);
         self.shape_with_path_data(n, |_| d.as_str(), None, &[path], ShapePaint { rule: FillRule::NonZero, bounds: Some(bounds), stroke_scale });
     }
@@ -627,8 +748,7 @@ impl Writer<'_> {
         let local_bounds = bounds.map(|b| s.paint_bounds(b));
         let mut paint_from_local = Affine::IDENTITY;
         let mut paint_box = local_bounds;
-        let mut paint_stroke =
-            if placed.is_some() && matches!(s.paint, Paint::Gradient(_)) { self.placed_stroke(s, plan_xf) } else { std::borrow::Cow::Borrowed(s) };
+        let mut paint_stroke = std::borrow::Cow::Borrowed(s);
         // Fit the gradient to the placed stroke and map it back with the outlines.
         if let (Some(line), Paint::Gradient(g)) = (placed, &s.paint)
             && s.path_gradient().is_none()
@@ -652,7 +772,6 @@ impl Writer<'_> {
     /// on its side of an aligned stroke's path. `None` when it can't be made: the line's own
     /// outline is then clipped to its side.
     fn image_stroke_region(
-        &self,
         s: &StrokeLayer,
         placed: Option<&BezPath>,
         plan_xf: Affine,
@@ -660,10 +779,10 @@ impl Writer<'_> {
         paths: &[&PathData],
         rule: FillRule,
     ) -> Option<BezPath> {
-        let clean = |line: &BezPath, st: &StrokeLayer| stroke::written_region(&PathData::from_bezpath(line), rule, st);
+        let clean = |line: &BezPath| stroke::written_region(&PathData::from_bezpath(line), rule, s);
         match placed {
-            Some(line) => clean(line, &self.placed_stroke(s, plan_xf)).map(|region| plan_xf.inverse() * region.to_bezpath()),
-            None => clean(bp.get_or_insert_with(|| doc_path(paths)), s).map(|region| region.to_bezpath()),
+            Some(line) => clean(line).map(|region| plan_xf.inverse() * region.to_bezpath()),
+            None => clean(bp.get_or_insert_with(|| doc_path(paths))).map(|region| region.to_bezpath()),
         }
     }
 
@@ -724,7 +843,8 @@ impl Writer<'_> {
             let mut p = self.simple_shape_props(&items, fills, rule, bounds);
             p.extend(css::transparency(n));
             let a = self.attrs(&p);
-            self.line(&format!("<{tag}{id}{geom}{a}/>"));
+            let mark = unpainted_mark(n, items.is_empty());
+            self.line(&format!("<{tag}{id}{geom}{mark}{a}/>"));
             return;
         }
         let a = self.attrs(&css::transparency(n));
@@ -736,7 +856,8 @@ impl Writer<'_> {
         for ((local, original), plan) in items.into_iter().zip(plans) {
             let it = if matches!(&plan, Some(StrokePlan::Written { placed: Some(_), .. })) { original } else { local };
             // The item's own raster effects filter that item alone, with its opacity.
-            let (filters, _) = self.open_filters(n, it.effects(), &mut None);
+            let mixes = item_mixes(it);
+            let (filters, _) = self.open_filters(n, it.effects(), &mut None, mixes);
             if clear_contour(it) {
                 self.close_filters(filters);
                 continue;
@@ -792,8 +913,8 @@ impl Writer<'_> {
                     p.extend((s.opacity < 1.0).then(|| ("opacity", fmt_num(s.opacity as f64, 3))));
                     p.extend((s.blend != BlendMode::Normal).then(|| ("mix-blend-mode", blend_css(s.blend).into())));
                     let bp = bp.get_or_insert_with(|| doc_path(paths));
-                    match stroke::contour_region(&PathData::from_bezpath(bp), rule, s, 0.0) {
-                        Ok(region) => self.contour_image(g, &region.to_bezpath(), FillRule::NonZero, &p, false),
+                    match contour_stroke_region(bp, rule, s, stroke_scale) {
+                        Ok(region) => self.contour_image(g, &region, FillRule::NonZero, &p, false),
                         Err(_) if !g.has_only_transparent_stops() || self.filter_context.active => {
                             self.warn("a contour stroke outline could not be written and was left out");
                         }
@@ -804,7 +925,7 @@ impl Writer<'_> {
                     let xf = self.xf;
                     let plan_xf = self.stroke_plan_xf();
                     let image = matches!(w.shape, WrittenShape::Stroke { .. }) && pixel_gradient(&s.paint, false).is_some();
-                    let region = image.then(|| self.image_stroke_region(s, placed.as_ref(), plan_xf, &mut bp, paths, rule)).flatten();
+                    let region = image.then(|| Self::image_stroke_region(s, placed.as_ref(), plan_xf, &mut bp, paths, rule)).flatten();
                     let sided = w.side.filter(|_| region.is_none());
                     let d = sided.map_or("", |_| path_data(self));
                     let side = self.side_attr(sided, d, rule, w.reach(s, bounds.unwrap_or_default()));
@@ -870,9 +991,9 @@ impl Writer<'_> {
                         }
                         (WrittenShape::Fill(outlines), _) => {
                             self.note_sources(&s.paint, &s.source_inks);
-                            let paint = self.paint(&paint_stroke.paint, paint_box);
+                            let (paint, opacity) = self.paint_at_opacity(&paint_stroke.paint, paint_box, s.opacity);
                             let ds: Vec<String> = outlines.iter().map(|o| self.path_d(&PathData::from_bezpath(o), xf)).collect();
-                            let opacity = (s.opacity < 1.0).then(|| fmt_num(s.opacity as f64, 3));
+                            let opacity = (opacity < 1.0).then(|| fmt_num(f64::from(opacity), 3));
                             if let [one] = &ds[..] {
                                 p.push(("fill", paint));
                                 p.extend(opacity.map(|o| ("fill-opacity", o)));
@@ -909,7 +1030,7 @@ impl Writer<'_> {
     /// `props` and the `side` attribute) of its slices, clipped to its outlines.
     fn sliced(&mut self, ws: &stroke::WrittenSlices, props: &Props, side: &str) {
         self.warn("gradients along or across strokes are written as slices of linear gradients");
-        let cid = self.fresh_id("clip-path");
+        let cid = self.clip_path_id();
         let clip = self.path_d(&PathData::from_bezpath(&ws.clip), self.xf);
         self.def(1, &format!("<clipPath id=\"{cid}\">"));
         self.def(2, &format!("<path d=\"{clip}\"/>"));
@@ -954,7 +1075,8 @@ impl Writer<'_> {
         let masks = MaskLog::masks(self, of, |w| vec![Some(if is_shared { w.shared_mask_def(m, &region) } else { w.mask_def(m, &region) })]);
         let mid = masks.ids.first().and_then(Option::as_deref).unwrap_or_default();
         let blend = self.attrs(&blend);
-        self.line(&format!("<g mask=\"url(#{mid})\"{blend}>"));
+        let mixes = self.wrapper_mixes(n);
+        self.line(&format!("<g mask=\"url(#{mid})\"{mixes}{blend}>"));
         self.depth += 1;
         self.spanning_rect(&bare, &region);
         self.node_body(&bare);
@@ -1008,10 +1130,12 @@ impl Writer<'_> {
         // Mask art is a picture of its own: it takes no part in a knockout group around the object,
         // nor shares masks with the object.
         let knockout = std::mem::take(&mut self.knockout);
+        let saved_levels = std::mem::take(&mut self.knockout_levels);
         let shared_masks = std::mem::take(&mut self.shared_masks);
         let art = self.detached_picture(2, |w| w.node(&m.art));
         self.shared_masks = shared_masks;
         self.knockout = knockout;
+        self.knockout_levels = saved_levels;
         let inv = m.invert.then(|| {
             let fid = self.fresh_id("invert");
             self.def(1, &format!("<filter id=\"{fid}\" filterUnits=\"userSpaceOnUse\" color-interpolation-filters=\"sRGB\" {region}>"));
@@ -1051,24 +1175,40 @@ impl Writer<'_> {
     /// Do `n`, its drawable type path, their fills and strokes, its members at any depth, its
     /// symbols' art or the art its live objects are written as have a visible raster effect
     /// (shadow, glow, blur, feather)?
-    /// Objects that aren't written (hidden ones, unless the options keep them) are skipped, and so
-    /// are fills and strokes that [`Self::shape`] doesn't write (hidden, unpainted or zero-width).
+    /// Fills and strokes that [`Self::shape`] doesn't write (hidden, unpainted or zero-width) are
+    /// skipped.
+    fn holds_raster(&self, n: &Node) -> bool {
+        self.holds(&[n], self.opts.hidden_layers, |n| {
+            node_appearances(n).any(|ap| has_raster(&ap.effects) || ap.items.iter().any(|i| item_paints(i) && has_raster(i.effects())))
+        })
+    }
+
+    /// Can something in `nodes` blend with the art below them: an object, fill or stroke with a
+    /// blend mode? Brush art and the inline art of type count as if they had one.
+    fn holds_blend(&self, nodes: &[&Node]) -> bool {
+        self.holds(nodes, self.opts.hidden_layers, |n| {
+            let brushed = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some());
+            n.blend != BlendMode::Normal
+                || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()))
+                || node_appearances(n).any(|ap| ap.items.iter().any(|i| item_paints(i) && (i.blend() != BlendMode::Normal || brushed(i))))
+        })
+    }
+
+    /// Is `found` true of one of `nodes`, their members at any depth, their symbols' art or the
+    /// art their live objects are written as?
+    /// Hidden objects, with the art in them, are looked at only with `hidden`.
     /// An instance with overrides is looked at in the art it is written as
     /// ([`vectorcraft_brush::instance_art`]). The walk keeps its own stack, and looks at each
     /// shared symbol appearance at its shallowest visited depth.
-    fn holds_raster(&self, n: &Node) -> bool {
+    fn holds(&self, nodes: &[&Node], hidden: bool, found: impl Fn(&Node) -> bool) -> bool {
         let mut stack: Vec<(std::sync::Arc<Node>, u32)> = vec![];
         let mut symbols = HashMap::new();
-        let paints = |i: &AppearanceItem| match i {
-            AppearanceItem::Fill(f) => f.visible && !f.paint.is_none(),
-            AppearanceItem::Stroke(s) => s.visible && !s.paint.is_none() && s.width > 0.0,
-        };
-        // Whether `n` itself has one; else its members, symbol art or expanded art go on the stack.
+        // Whether `n` itself is one; else its members, symbol art or expanded art go on the stack.
         let mut visit = |n: &Node, nesting: u32, stack: &mut Vec<(std::sync::Arc<Node>, u32)>| {
-            if !(n.visible || self.opts.hidden_layers) {
+            if !(n.visible || hidden) {
                 return false;
             }
-            if node_appearances(n).any(|ap| has_raster(&ap.effects) || ap.items.iter().any(|i| paints(i) && has_raster(i.effects()))) {
+            if found(n) {
                 return true;
             }
             // A live object is written as its expanded art ([`Self::node_body`]), which holds no
@@ -1106,12 +1246,14 @@ impl Writer<'_> {
             stack.extend(n.children().into_iter().flatten().map(|child| (child.clone(), nesting)));
             false
         };
-        if visit(n, self.symbol_nest, &mut stack) {
-            return true;
-        }
-        while let Some((c, nesting)) = stack.pop() {
-            if visit(&c, nesting, &mut stack) {
+        for n in nodes {
+            if visit(n, self.symbol_nest, &mut stack) {
                 return true;
+            }
+            while let Some((c, nesting)) = stack.pop() {
+                if visit(&c, nesting, &mut stack) {
+                    return true;
+                }
             }
         }
         false
@@ -1222,16 +1364,15 @@ impl Writer<'_> {
         // An Outer Glow's silhouette grows by a quarter of a pixel of the document's raster grid first.
         let grow = 18.0 / self.doc.raster_ppi();
         let reach = |effects: &[vectorcraft_doc::Effect]| -> f64 {
-            vectorcraft_effects::raster_effects(effects)
+            vectorcraft_effects::raster_effects_of(effects, n.id.0)
                 .iter()
                 .map(|f| f.outset(b) + if matches!(f, RasterFx::OuterGlow { .. }) { grow } else { 0.0 })
                 .sum()
         };
         let items = n.appearance.items.iter().map(|i| reach(i.effects())).fold(0.0, f64::max);
         let brush = if vectorcraft_brush::has_brush(n) {
-            let w =
-                n.appearance.items.iter().filter_map(|i| if let AppearanceItem::Stroke(s) = i { Some(s.width) } else { None }).fold(1.0, f64::max);
-            16.0 * w + 8.0
+            let weights = n.appearance.items.iter().filter_map(|i| if let AppearanceItem::Stroke(s) = i { Some(s.brush_weight()) } else { None });
+            16.0 * weights.fold(1.0, f64::max) + 8.0
         } else {
             0.0
         };
@@ -1281,6 +1422,22 @@ impl Writer<'_> {
         Some(own + inner)
     }
 
+    /// The [`MIXES`] attribute of the element of `n`, when SVG isolates it and the canvas doesn't. A
+    /// knockout group has its own mark ([`KnockoutMark`]) or comes back isolated.
+    pub(super) fn mixes(&self, n: &Node) -> &'static str {
+        if n.knocks_out(self.knockout) { "" } else { self.wrapper_mixes(n) }
+    }
+
+    /// The [`MIXES`] attribute of the groups around the element of `n` that hold its mask and its
+    /// effects, when SVG isolates them and the canvas doesn't.
+    pub(super) fn wrapper_mixes(&self, n: &Node) -> &'static str {
+        let clips = matches!(n.kind, NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. });
+        let masked = n.extras().mask.as_deref().is_some_and(|m| !m.disabled);
+        let is_isolated = clips || masked || n.opacity < 1.0 || n.blend != BlendMode::Normal || has_raster(&n.appearance.effects);
+        // SVG Tiny has no blend modes.
+        if is_isolated && !n.isolate && !self.tiny() && n.blends_through() { MIXES_ATTR } else { "" }
+    }
+
     /// Props of a group (or layer): a knockout group is isolated, a hidden one not displayed.
     fn group_props(&self, n: &Node) -> Props {
         let mut p = css::transparency(n);
@@ -1293,17 +1450,24 @@ impl Writer<'_> {
     /// The children of group `n`, as the elements of a knockout group when it is one.
     fn group_children(&mut self, n: &Node, children: &[std::sync::Arc<Node>]) {
         let knockout = n.knocks_out(self.knockout);
-        let enclosing = std::mem::replace(&mut self.knockout, knockout);
+        // A filled clipping path paints first in the clipped group, where import would take its
+        // fill for one more element.
+        let restores = !matches!(n.kind, NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. })
+            || n.children().and_then(|c| c.first()).is_none_or(|clip| clip.clip_paint().fill.is_none());
+        let unrestored = n.knockout == Knockout::Neutral && !self.knockout_restores;
+        let enclosing = (self.knockout, self.knockout_restores, self.knockout_unrestored, self.knockout_isolates);
+        (self.knockout, self.knockout_restores, self.knockout_unrestored, self.knockout_isolates) = (knockout, restores, unrestored, n.isolate);
         self.children(children);
-        self.knockout = enclosing;
+        (self.knockout, self.knockout_restores, self.knockout_unrestored, self.knockout_isolates) = enclosing;
     }
 
-    /// Children of the group being written. SVG has no knockout groups: in one, each element is
-    /// drawn through one mask of where the elements above it that overlap it don't paint (the
-    /// same look for Normal blending). The masks share one copy of each element's knockout shape,
-    /// and the elements stay siblings however many there are. A group whose masks would hold more
-    /// than [`MAX_KNOCKOUT_MASK_SHAPES`] shapes is written as a plain group, with a warning.
-    /// Hidden members that the options keep are written in their place and knock out nothing.
+    /// Children of the group being written. SVG has no knockout groups: in one, the elements below
+    /// an element that paints less than its knockout shape are drawn through masks that hide them
+    /// under it ([`Self::knockout_plan`]), and an element that paints as its shape is drawn over
+    /// them. The masks share one copy of each element's knockout shape. A group whose masks would
+    /// hold more than [`MAX_KNOCKOUT_MASK_SHAPES`] shapes is written as a plain group, with a
+    /// warning. Hidden members that the options keep are written in their place and knock out
+    /// nothing.
     pub(super) fn children(&mut self, children: &[std::sync::Arc<Node>]) {
         if self.knockout && self.tiny() {
             self.warn(TINY_MASKS);
@@ -1317,54 +1481,90 @@ impl Writer<'_> {
         let elements = Node::knockout_elements(children);
         let mut hidden = self.kept_hidden(children);
         if !elements.is_empty() && elements.iter().all(|c| c.knockout_outline().is_some()) {
+            self.knockout_restores = false;
             let pieces: Vec<&Node> = elements.iter().map(|c| &***c).collect();
             if vectorcraft_effects::warp_pieces_translucent(self.doc, &pieces) {
                 return self.warp_pieces(&elements, hidden);
             }
-            return self.plain_elements(&elements, hidden);
-        }
-        // Where every element over another covers it fully, drawing them in order knocks out as
-        // much: the masks would only add seams along the shapes' antialiased edges.
-        if elements.iter().skip(1).all(|c| paints_opaque(c)) {
-            return self.plain_elements(&elements, hidden);
+            return self.plain_elements(&elements, hidden, false);
         }
         let all: Vec<&Node> = elements.iter().map(|c| &***c).collect();
-        let Some(above) = self.knockout_masks(&all) else {
+        // Blending in an element doesn't reach the elements below it: one drawn over them without
+        // a mask is a group of its own when something in it can blend.
+        let blends = all.get(1..).is_some_and(|above| self.holds_blend(above));
+        let min_extent = 2.0 * 10_f64.powi(-i32::from(self.decimals));
+        self.knockout_restores = self.knockout_restores && !all.is_empty() && all.iter().all(|c| knockout_import(self, c, min_extent).0);
+        // Import puts what a marked page group holds in one layer. Without masks or isolated groups
+        // around them, the layers of an unmarked one come back as they are.
+        let page_layers = self.layer_nest == 0 && all.iter().any(|c| c.is_layer());
+        // So does a group that knocks out only because an unmarked group around it does.
+        let plain = (page_layers || self.knockout_unrestored) && !blends;
+        // Drawing an element that paints as its knockout shape over those below knocks out as
+        // much as the shape does.
+        if all.iter().skip(1).all(|c| knockout_opacity(c).is_none()) {
+            self.knockout_restores &= !plain;
+            self.mark_knockout();
+            return self.plain_elements(&elements, hidden, blends);
+        }
+        let Some(plan) = self.knockout_plan(&all) else {
             self.warn(KNOCKOUT_SIZE);
-            return self.plain_elements(&elements, hidden);
+            self.knockout_restores = false;
+            return self.plain_elements(&elements, hidden, false);
         };
+        self.knockout_restores &= !plain || !plan.below.is_empty() || plan.own.iter().any(Option::is_some);
+        self.mark_knockout();
         // The elements are written first, in paint order, so that each shape copies an element
         // with the symbol art count the element itself was written with
         // (`Self::symbol_nodes`): an instance left out of an element is left out of its shape.
-        let depth = self.depth;
-        let mut written = Vec::with_capacity(elements.len());
-        for (c, above) in elements.iter().zip(&above) {
+        let outer = self.knockout_levels;
+        let levels = |i: usize| plan.below.iter().filter(|(count, _)| i < *count).count();
+        let mut written = Vec::with_capacity(all.len());
+        for (i, (c, own)) in all.iter().zip(&plan.own).enumerate() {
             let (before, masks) = (self.symbol_nodes, self.masks.written.len());
-            let body = self.detached(depth + usize::from(!above.is_empty()), |w| w.node(c));
+            self.knockout_levels = outer + levels(i);
+            let depth = self.depth + levels(i) + usize::from(own.is_some());
+            let body = self.detached(depth, |w| w.knockout_element(c, i > 0 && own.is_none() && blends));
             written.push((before, body, masks..self.masks.written.len()));
         }
+        self.knockout_levels = outer;
         // Each mask covers what the group's elements paint.
         let region = self.region_attrs(&all);
-        let masks = MaskLog::masks(self, Masked::Knockout { elements: elements.len(), region: region.clone() }, |w| {
+        // The masks of the elements, then those around the elements below a run.
+        let planned = || plan.own.iter().map(Option::as_ref).chain(plan.below.iter().map(|(_, m)| Some(m)));
+        let masks = MaskLog::masks(self, Masked::Knockout { elements: all.len(), region: region.clone() }, |w| {
             let after = w.symbol_nodes;
-            let mut shapes: Vec<Option<String>> = vec![None; elements.len()];
-            for &j in above.iter().flatten() {
+            let mut shapes: Vec<Option<String>> = vec![None; all.len()];
+            for &j in planned().flatten().flat_map(|m| &m.groups).flat_map(|(_, shapes)| shapes) {
                 if shapes[j].is_none() {
                     let (before, _, masks) = &written[j];
-                    w.symbol_nodes = *before;
+                    (w.symbol_nodes, w.knockout_levels) = (*before, outer + levels(j));
                     let masks = w.masks.written.get(masks.clone()).unwrap_or_default().iter().cloned().collect();
-                    shapes[j] = Some(w.knockout_shape(elements[j], masks));
+                    shapes[j] = Some(w.knockout_shape(all[j], masks));
                 }
             }
-            w.symbol_nodes = after;
-            let mask = |above: &Vec<usize>| {
-                let ids: Vec<&str> = above.iter().filter_map(|&j| shapes[j].as_deref()).collect();
-                (!ids.is_empty()).then(|| w.knockout_mask(&ids, &region))
-            };
-            above.iter().map(mask).collect()
+            (w.symbol_nodes, w.knockout_levels) = (after, outer);
+            planned().map(|mask| mask.map(|m| w.knockout_mask(m, &shapes, &region))).collect()
         });
-        for (i, ((c, mid), (_, body, _))) in elements.iter().zip(&masks.ids).zip(written).enumerate() {
+        let (own, below) = masks.ids.split_at(all.len().min(masks.ids.len()));
+        let mut open = Vec::with_capacity(plan.below.len());
+        for ((count, _), mid) in plan.below.iter().zip(below.iter().flatten()) {
+            self.line(&format!("<g mask=\"url(#{mid})\">"));
+            self.depth += 1;
+            if let Some(c) = all.iter().take(*count).find(|c| self.holds_raster(c)) {
+                self.spanning_rect(c, &region);
+            }
+            open.push(*count);
+        }
+        for (i, ((c, mid), (_, body, _))) in all.iter().zip(own).zip(written).enumerate() {
+            while open.last() == Some(&i) {
+                open.pop();
+                self.depth -= 1;
+                self.line("</g>");
+            }
+            // The masks still open are also around the hidden members written here.
+            self.knockout_levels = outer + open.len();
             self.hidden_up_to(&mut hidden, i);
+            self.knockout_levels = outer;
             let Some(mid) = mid else {
                 self.body.push_str(&body);
                 continue;
@@ -1379,6 +1579,17 @@ impl Writer<'_> {
             self.line("</g>");
         }
         self.hidden_up_to(&mut hidden, elements.len());
+    }
+
+    /// Marks the group being written with [`super::KNOCKOUT`] when import can restore its knockout
+    /// from its elements. Its start tag is the last thing written.
+    fn mark_knockout(&mut self) {
+        let tag = self.body.trim_end();
+        if self.knockout_restores && tag.ends_with('>') {
+            let at = tag.len() - 1;
+            self.body.insert_str(at, &KnockoutMark::Group { isolate: self.knockout_isolates }.attr());
+            self.marked_knockouts = true;
+        }
     }
 
     /// The hidden members of a knockout group made of `children` that the options keep, bottom
@@ -1409,41 +1620,186 @@ impl Writer<'_> {
     }
 
     /// The `elements` of a knockout group and its `hidden` members, in order and without masks.
-    fn plain_elements(&mut self, elements: &[&std::sync::Arc<Node>], mut hidden: VecDeque<(usize, &Node)>) {
+    /// `blends`: whether an element over another can blend ([`Self::knockout_element`]).
+    fn plain_elements(&mut self, elements: &[&std::sync::Arc<Node>], mut hidden: VecDeque<(usize, &Node)>, blends: bool) {
         for (i, c) in elements.iter().enumerate() {
             self.hidden_up_to(&mut hidden, i);
-            self.node(c);
+            self.knockout_element(c, i > 0 && blends);
         }
         self.hidden_up_to(&mut hidden, elements.len());
     }
 
-    /// For each element of a knockout group, the indices of the elements above it whose painted
-    /// boxes overlap its own (every one above it when a box can't be told). `None` when there are
-    /// more than [`MAX_MASKED_ELEMENTS`] elements or the masks would hold more than
-    /// [`MAX_KNOCKOUT_MASK_SHAPES`] shapes.
-    fn knockout_masks(&mut self, elements: &[&Node]) -> Option<Vec<Vec<usize>>> {
+    /// Element `c` of a knockout group. With `blends`, it is written in an isolated group of its
+    /// own when something in it can blend with the art below it ([`Self::holds_blend`]).
+    fn knockout_element(&mut self, c: &Node, blends: bool) {
+        if !(blends && self.holds_blend(&[c])) {
+            return self.node(c);
+        }
+        let a = self.attrs(&vec![("isolation", "isolate".into())]);
+        let data = if self.knockout_restores { KnockoutMark::Element.attr() } else { String::new() };
+        self.line(&format!("<g{a}{data}>"));
+        self.depth += 1;
+        self.node(c);
+        self.depth -= 1;
+        self.line("</g>");
+    }
+
+    /// The masks of the elements of a knockout group. From the top down, the elements that paint
+    /// as their knockout shapes are in no masks, and neighbors drawn at one opacity
+    /// ([`knockout_opacity`]) form a run: each is masked by those above it in the run, and one
+    /// mask of the run goes around all the elements below it when they overlap the run. An element
+    /// with an opaque shape ([`Self::opaque_shape`]) fits in a run of any opacity, since a mask
+    /// hides all the art under it at each one, and so does an element that paints as its shape
+    /// where no shape above it in the run is partly transparent. Past [`MAX_KNOCKOUT_LEVELS`] of
+    /// the masks around lower elements, with the ones around the group, a run that overlaps an
+    /// element below it merges with the elements left into one run masked by 1 − their
+    /// shapes, which hides too much where a shape is partly transparent, with a warning. A mask
+    /// holds the shapes of the elements whose painted boxes overlap what it covers (all of them
+    /// when a box can't be told). `None` when there are more than [`MAX_MASKED_ELEMENTS`] elements
+    /// or the masks would hold more than [`MAX_KNOCKOUT_MASK_SHAPES`] shapes.
+    fn knockout_plan(&mut self, elements: &[&Node]) -> Option<KnockoutPlan> {
         if elements.len() > MAX_MASKED_ELEMENTS {
             return None;
         }
         let boxes = self.paint_boxes(elements);
-        let overlap = |a: Option<Option<Rect>>, b: Option<Option<Rect>>| match (a, b) {
+        let overlap = |i: usize, j: usize| match (boxes[i], boxes[j]) {
             (Some(None), _) | (_, Some(None)) => false,
             (Some(Some(a)), Some(Some(b))) => a.x0 <= b.x1 + 2.0 && b.x0 <= a.x1 + 2.0 && a.y0 <= b.y1 + 2.0 && b.y0 <= a.y1 + 2.0,
             _ => true,
         };
-        let mut shapes = 0usize;
-        let mut out = Vec::with_capacity(elements.len());
-        for (i, &below) in boxes.iter().enumerate() {
-            let mut above = vec![];
-            for (j, &over) in boxes.iter().enumerate().skip(i + 1) {
-                if overlap(below, over) {
-                    shapes = shapes.checked_add(1).filter(|&s| s <= MAX_KNOCKOUT_MASK_SHAPES)?;
-                    above.push(j);
+        let opacities: Vec<Option<f32>> = elements.iter().map(|c| knockout_opacity(c)).collect();
+        let images = std::cell::RefCell::default();
+        let partial: Vec<bool> = elements.iter().zip(&opacities).map(|(c, o)| o.is_some() && !self.opaque_shape(c, &images)).collect();
+        let mut held = 0usize;
+        // The mask over `below` of the elements `above` in its run, or of `all` of them merged. The
+        // shapes are grouped by opacity. Past the filter limit, the partly transparent shapes
+        // share their one opacity and the opaque shapes share the lowest of theirs, which hides
+        // the most along their antialiased edges.
+        let mut mask = |below: std::ops::Range<usize>, above: std::ops::Range<usize>, all: bool| {
+            let shapes: Vec<usize> = above.filter(|&j| (all || opacities[j].is_some()) && below.clone().any(|i| overlap(i, j))).collect();
+            held = held.checked_add(shapes.len()).filter(|&s| s <= MAX_KNOCKOUT_MASK_SHAPES)?;
+            let groups: Vec<(f32, Vec<usize>)> = if all {
+                vec![(0.0, shapes)]
+            } else {
+                let mut groups: Vec<(f32, Vec<usize>)> = Vec::new();
+                for &j in &shapes {
+                    let opacity = opacities[j]?;
+                    if let Some((_, members)) = groups.iter_mut().find(|(o, _)| *o == opacity) {
+                        members.push(j);
+                    } else {
+                        groups.push((opacity, vec![j]));
+                        if groups.len() > MAX_KNOCKOUT_FILTERS {
+                            break;
+                        }
+                    }
                 }
+                if groups.len() > MAX_KNOCKOUT_FILTERS {
+                    let (clear, solid): (Vec<usize>, Vec<usize>) = shapes.into_iter().partition(|&j| partial[j]);
+                    let lowest = |g: Vec<usize>| (g.iter().filter_map(|&j| opacities[j]).fold(1.0, f32::min), g);
+                    vec![lowest(clear), lowest(solid)]
+                } else {
+                    groups
+                }
+            };
+            let groups: Vec<_> = groups.into_iter().filter(|(_, shapes)| !shapes.is_empty()).collect();
+            Some((!groups.is_empty()).then_some(KnockoutMask { groups }))
+        };
+        let mut plan = KnockoutPlan { own: elements.iter().map(|_| None).collect(), below: vec![] };
+        let mut merged = false;
+        let mut end = elements.len();
+        while end > 0 {
+            if opacities[end - 1].is_none() {
+                end -= 1;
+                continue;
             }
-            out.push(above);
+            // The run may reach down to `start`, `masked` is its lowest element that others are
+            // masked by, and `shared` is the opacity of its partly transparent shapes.
+            let (mut start, mut masked, mut shared) = (end, end, None);
+            for (i, o) in opacities[..end].iter().enumerate().rev() {
+                match *o {
+                    None if shared.is_some() => break,
+                    None => {}
+                    Some(o) if partial[i] => {
+                        if shared.is_some_and(|s: f32| s != o) {
+                            break;
+                        }
+                        (shared, masked) = (Some(o), i);
+                    }
+                    Some(_) => masked = i,
+                }
+                start = i;
+            }
+            let full = self.knockout_levels + plan.below.len() >= MAX_KNOCKOUT_LEVELS;
+            let nests = |start: usize| (start..end).any(|j| opacities[j].is_some() && (0..start).any(|i| overlap(i, j)));
+            // Elements at the bottom of the run that need no masks of their own share the one
+            // around the lower elements, unless that would be a level too many.
+            let (start, all) = if !full || !nests(masked) {
+                (masked, false)
+            } else if !nests(start) {
+                (start, false)
+            } else {
+                merged = true;
+                (0, true)
+            };
+            for (i, own) in plan.own.iter_mut().enumerate().take(end).skip(start) {
+                *own = mask(i..i + 1, i + 1..end, all)?;
+            }
+            if let Some(m) = mask(0..start, start..end, all)? {
+                plan.below.push((start, m));
+            }
+            end = start;
         }
-        Some(out)
+        if merged {
+            self.warn(KNOCKOUT_LEVELS);
+        }
+        Some(plan)
+    }
+
+    /// Whether the knockout shape of `c`, an element drawn at a [`knockout_opacity`], is opaque
+    /// wherever it paints: nothing in it is translucent, has an effect that paints, or is art that
+    /// can be partly transparent, such as a pattern or a brush. Hidden art in `c` paints nothing,
+    /// so it doesn't count, whether the options keep it or not. `images` keeps, by key, whether
+    /// each of the document's images looked at can have transparent pixels.
+    fn opaque_shape(&self, c: &Node, images: &std::cell::RefCell<HashMap<String, bool>>) -> bool {
+        let clear = |e: &[vectorcraft_doc::Effect]| e.iter().any(|e| e.visible && !vectorcraft_effects::is_geometry_only(&e.id));
+        let see_through = |p: &Paint| match p {
+            Paint::None | Paint::Solid { .. } => false,
+            Paint::Gradient(g) => {
+                g.gradient.stops.iter().any(|s| s.opacity < 1.0) || g.freeform.iter().flat_map(|f| &f.points).any(|p| p.opacity < 1.0)
+            }
+            Paint::Pattern { .. } => true,
+        };
+        let translucent = |n: &Node| {
+            let kind = match &n.kind {
+                NodeKind::Text(t) => t.runs.iter().any(|r| r.inline.is_some() || see_through(&r.style.fill) || see_through(&r.style.stroke)),
+                NodeKind::Image(im) => {
+                    let e = n.extras();
+                    // An image that can't be read here can be partly transparent where the file is
+                    // drawn, except a JPEG, which has no alpha.
+                    let faded = |b: &vectorcraft_doc::ImageBlob| {
+                        b.mime != "image/jpeg" && b.alpha().is_none_or(|(_, _, alpha)| alpha.iter().any(|&a| a < 255))
+                    };
+                    let pixels = || match &im.pixels {
+                        Some(b) => faded(b),
+                        None => *images.borrow_mut().entry(im.key.clone()).or_insert_with(|| self.doc.images.get(&im.key).is_none_or(faded)),
+                    };
+                    e.color_mask.is_some() || e.colorize.is_some() || pixels()
+                }
+                _ => false,
+            };
+            kind || n.opacity < 1.0
+                || n.extras().mask.as_deref().is_some_and(|m| !m.disabled)
+                || node_appearances(n).any(|ap| {
+                    clear(&ap.effects)
+                        || ap.items.iter().filter(|i| item_paints(i)).any(|i| {
+                            i.opacity() < 1.0
+                                || clear(i.effects())
+                                || see_through(i.paint())
+                                || matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some())
+                        })
+                })
+        };
+        c.knockout_outline().is_none() && !self.holds(&[&shape_art(c)], false, translucent)
     }
 
     /// One copy of the knockout shape of `c` in the definitions: `c` at full object opacity
@@ -1456,13 +1812,7 @@ impl Writer<'_> {
                 self.symbol_nodes = self.symbol_nodes.saturating_add(mask.nodes);
             }
         }
-        let shape = if c.knockout_shape {
-            c.clone()
-        } else {
-            let mut s = c.clone().with_mask(None);
-            s.opacity = 1.0;
-            s
-        };
+        let shape = shape_art(c);
         let anonymous = std::mem::replace(&mut self.anonymous, true);
         let art = self.detached_picture(2, |w| {
             w.masks.again = masks;
@@ -1476,30 +1826,48 @@ impl Writer<'_> {
         id
     }
 
-    /// A mask that is 1 − the knockout shapes `ids` ([`Self::knockout_shape`]): white, then the
-    /// shapes painted black. `region` is the attributes of the mask's region
-    /// ([`Self::region_attrs`]), which the filter that paints the shapes black shares. Returns
-    /// the mask id.
-    fn knockout_mask(&mut self, ids: &[&str], region: &str) -> String {
-        let filter = match self.knockout_filters.get(region) {
-            Some(f) => f.clone(),
-            None => {
-                let f = self.fresh_id("knockout-shape");
-                self.def(1, &format!("<filter id=\"{f}\" filterUnits=\"userSpaceOnUse\" {region}>"));
-                self.def(2, "<feColorMatrix type=\"matrix\" values=\"0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0\"/>");
-                self.def(1, "</filter>");
-                self.knockout_filters.insert(region.to_string(), f.clone());
-                f
-            }
-        };
-        let mid = self.fresh_id("knockout");
-        self.def(1, &format!("<mask id=\"{mid}\" {MASK} {region}>"));
-        self.def(2, &format!("<rect {region} fill=\"white\"/>"));
-        self.def(2, &format!("<g filter=\"url(#{filter})\">"));
-        for id in ids {
-            self.def(3, &format!("<use xlink:href=\"#{id}\"/>"));
+    /// The filter that paints the knockout shapes of elements drawn at `opacity` black for a mask
+    /// over `region`. The masked art shows through the elements again when they are drawn over it,
+    /// so a shape of alpha s hides s × (1 − opacity) ÷ (1 − opacity × s) of it: the elements then
+    /// leave 1 − s of it.
+    fn knockout_filter(&mut self, region: &str, opacity: f32) -> String {
+        let key = format!("{region} {opacity}");
+        if let Some(f) = self.knockout_filters.get(&key) {
+            return f.clone();
         }
-        self.def(2, "</g>");
+        let f = self.fresh_id("knockout-shape");
+        self.def(1, &format!("<filter id=\"{f}\" filterUnits=\"userSpaceOnUse\" {region}>"));
+        self.def(2, "<feColorMatrix type=\"matrix\" values=\"0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0\"/>");
+        if opacity > 0.0 {
+            let o = f64::from(opacity);
+            let hidden = |step: u32| {
+                let s = f64::from(step) / f64::from(KNOCKOUT_TABLE_STEPS);
+                fmt_num(s * (1.0 - o) / (1.0 - o * s), 4)
+            };
+            let table: Vec<String> = (0..=KNOCKOUT_TABLE_STEPS).map(hidden).collect();
+            self.def(2, &format!("<feComponentTransfer><feFuncA type=\"table\" tableValues=\"{}\"/></feComponentTransfer>", table.join(" ")));
+        }
+        self.def(1, "</filter>");
+        self.knockout_filters.insert(key, f.clone());
+        f
+    }
+
+    /// The mask `mask` of a knockout group: white, then its knockout shapes (their ids by element,
+    /// in `shapes`; [`Self::knockout_shape`]) painted black ([`Self::knockout_filter`]). `region`
+    /// is the attributes of the mask's region ([`Self::region_attrs`]). Returns the mask id.
+    fn knockout_mask(&mut self, mask: &KnockoutMask, shapes: &[Option<String>], region: &str) -> String {
+        let filters: Vec<String> = mask.groups.iter().map(|(opacity, _)| self.knockout_filter(region, *opacity)).collect();
+        let mid = self.fresh_id("knockout");
+        let data = if self.knockout_restores { format!(" {MASK_FLAGS}=\"knockout\"") } else { String::new() };
+        self.def(1, &format!("<mask id=\"{mid}\" {MASK} {region}{data}>"));
+        self.def(2, &format!("<rect {region} fill=\"white\"/>"));
+        for ((_, group), filter) in mask.groups.iter().zip(filters) {
+            self.def(2, &format!("<g filter=\"url(#{filter})\">"));
+            for id in group.iter().filter_map(|&j| shapes[j].as_deref()) {
+                self.def(3, &format!("<use xlink:href=\"#{id}\"/>"));
+            }
+            self.def(2, "</g>");
+        }
         self.def(1, "</mask>");
         mid
     }
@@ -1610,7 +1978,7 @@ impl Writer<'_> {
             }
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
                 let Some((clip, rest)) = children.split_first() else { return };
-                let cid = self.fresh_id("clip-path");
+                let cid = self.clip_path_id();
                 self.def(1, &format!("<clipPath id=\"{cid}\">"));
                 // The region every output clips to; with nothing to clip by, an empty clip path
                 // hides the clipped art.
@@ -1628,8 +1996,10 @@ impl Writer<'_> {
                 let (background, fill, stroke) = (paint.background.map(Arc::new), paint.fill.map(Arc::new), paint.stroke.map(Arc::new));
                 let mut shared = self.shared_masks_of([&background, &fill, &stroke].into_iter().flatten());
                 let wrapped = background.is_some() || stroke.is_some();
+                let mut wrapper = None;
                 if wrapped {
                     self.line(&format!("<g{id}{a}>"));
+                    wrapper = self.body.trim_end().len().checked_sub(1);
                     self.depth += 1;
                     if let Some(background) = &background {
                         // A synthetic background can wrap several pieces with the same source
@@ -1648,7 +2018,9 @@ impl Writer<'_> {
                             self.line("</g>");
                         }
                     }
-                    self.line(&format!("<g clip-path=\"url(#{cid})\">"));
+                    // The group around it is what isolates: the art still blends with the paint in there.
+                    let mixes = if n.blends_through() && !self.tiny() { MIXES_ATTR } else { "" };
+                    self.line(&format!("<g clip-path=\"url(#{cid})\"{mixes}>"));
                 } else {
                     self.line(&format!("<g{id} clip-path=\"url(#{cid})\"{a}>"));
                 }
@@ -1656,7 +2028,14 @@ impl Writer<'_> {
                 if let Some(fill) = &fill {
                     self.clip_part(fill, &mut shared);
                 }
+                let start = self.body.trim_end().len().saturating_sub(1);
                 self.group_children(n, rest);
+                // The wrapper carries the isolation of the knockout group: mark that it is export's.
+                if let Some(at) = wrapper
+                    && self.body.get(start..).is_some_and(|art| art.starts_with(&KnockoutMark::Group { isolate: false }.attr()))
+                {
+                    self.body.insert_str(at, &KnockoutMark::Clip.attr());
+                }
                 self.depth -= 1;
                 self.line("</g>");
                 if let Some(stroke) = &stroke {
@@ -1731,7 +2110,9 @@ impl Writer<'_> {
                     props.push(("image-rendering", "pixelated".into()));
                 }
                 let a = self.attrs(&props);
-                let Some(ImageTag { name, size, aspect, href }) = self.placed_image_tag(im) else { return };
+                // A CMYK document draws every image's inks through its own profile.
+                let embedded = n.extras().embedded_profile && self.doc.color_mode != vectorcraft_doc::ColorMode::Cmyk;
+                let Some(ImageTag { name, size, aspect, href }) = self.placed_image_tag(im, embedded) else { return };
                 self.line(&format!("<{name}{id}{size} transform=\"{m}\"{aspect}{a} xlink:href=\"{href}\"/>"));
             }
             NodeKind::SymbolInstance { symbol, xf } => {
@@ -1750,7 +2131,7 @@ impl Writer<'_> {
                     // transforms of the instances it sits in. The placed art of all such instances in
                     // the export holds at most `MAX_SYMBOL_NODES` objects: an instance that would take
                     // it past that is left out, as the canvas leaves it out.
-                    if let Some(map) = doc.symbol_slice_map(symbol, self.xf * *xf).filter(|_| !inline) {
+                    if let Some(map) = doc.symbol_slice_map(symbol, self.xf * *xf).filter(|_| inline.is_none()) {
                         let stained = vectorcraft_brush::instance_art(&sym.art, n);
                         let most = map.most_placed(&stained, doc);
                         let Some(art) = vectorcraft_doc::charge_symbol_art(&mut self.symbol_nodes, most, || {
@@ -1777,6 +2158,8 @@ impl Writer<'_> {
                     }
                     let m = self.xf * *xf;
                     let stroke_xf = self.stroke_instance_xf * *xf;
+                    // The type inside the instances around it is sized by them too.
+                    let inline = inline.map(|scale| scale * self.stroke_instance_xf.determinant().abs().sqrt());
                     if let Some(def) = self.symbol_use(sym, n, m, stroke_xf, inline) {
                         let tr = if m == Affine::IDENTITY { String::new() } else { format!(" transform=\"{}\"", self.matrix(m)) };
                         self.line(&format!("<use{id} xlink:href=\"#{def}\"{tr}{a}/>"));
@@ -1787,20 +2170,32 @@ impl Writer<'_> {
                     let mut art = vectorcraft_brush::instance_art(&sym.art, n);
                     let moved = self.instance_xf * *xf;
                     let saved = (self.xf, self.instance_xf, self.stroke_instance_xf, self.stroke_space);
-                    self.xf = saved.0 * *xf;
-                    self.instance_xf = moved;
-                    self.stroke_instance_xf = stroke_xf;
-                    self.stroke_space = if inline { StrokeSpace::Inline } else { StrokeSpace::Placed };
-                    if moved.determinant().abs() > 1e-12 {
-                        if !Reuse::RIGID.allows(moved) && contour_art(&art) {
-                            // Work in placed coordinates, as on the canvas. Scaling an image
-                            // baked in the definition's coordinates would also scale its falloff.
-                            art.transform(moved, inline);
-                            self.xf *= moved.inverse();
-                            self.instance_xf = Affine::IDENTITY;
-                            self.stroke_instance_xf = stroke_xf * moved.inverse();
+                    self.stroke_space = StrokeSpace::Placed;
+                    // `stroke_xf` and `moved` are the same: both start again in symbol defs and in
+                    // pattern tiles.
+                    if let Some(stroke_scale) = inline {
+                        // As the canvas does, the art is placed before it is written: its strokes and
+                        // dashes scale with the type.
+                        if saved.2.determinant().abs() > 1e-12 {
+                            InlinePlacement { xf: stroke_xf, stroke_scale }.place(&mut art);
+                            self.xf = saved.0 * saved.2.inverse();
+                            (self.instance_xf, self.stroke_instance_xf) = (Affine::IDENTITY, Affine::IDENTITY);
                         } else {
-                            pin_to_page(&mut art, moved.inverse(), Default::default());
+                            // Nothing leads back to the page from instances that flatten the type.
+                            InlinePlacement { xf: *xf, stroke_scale }.place(&mut art);
+                        }
+                    } else {
+                        self.xf = saved.0 * *xf;
+                        self.instance_xf = moved;
+                        self.stroke_instance_xf = stroke_xf;
+                        if moved.determinant().abs() > 1e-12 {
+                            if placed_first(&art, stroke_xf) {
+                                art.transform(stroke_xf, false);
+                                self.xf = saved.0 * saved.2.inverse();
+                                (self.instance_xf, self.stroke_instance_xf) = (Affine::IDENTITY, Affine::IDENTITY);
+                            } else {
+                                pin_to_page(&mut art, moved.inverse(), Default::default());
+                            }
                         }
                     }
                     self.line(&format!("<g{id}{a}>"));
@@ -1829,19 +2224,7 @@ impl Writer<'_> {
                 if vectorcraft_effects::holds_distorted_repeater(self.doc, n, written) {
                     self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
                 }
-                let mut g = vectorcraft_effects::expand_live_deep(Some(self.doc), n);
-                // A distorted image inside instances that scale it is cut as finely on the page as
-                // one placed directly.
-                let stretch = vectorcraft_doc::image_quad::max_stretch(self.instance_xf);
-                if n.is_distorted_image()
-                    && (stretch - 1.0).abs() > 1e-9
-                    && let Some(art) = vectorcraft_doc::image_quad::distorted_art_at(n, vectorcraft_doc::image_quad::Density::page_at(stretch))
-                    && let NodeKind::Group { children, .. } = &mut g.kind
-                    && let [only] = &mut children[..]
-                    && only.id == n.id
-                {
-                    *only = std::sync::Arc::new(art);
-                }
+                let g = vectorcraft_effects::expand_live_deep_placed(self.doc, n, self.instance_xf);
                 self.node_body(&g);
             }
         }
@@ -1852,7 +2235,9 @@ impl Writer<'_> {
     /// transform after those of the instances it sits in), written on first use. Instances whose
     /// appearance ([`SymbolAppearance::of`]) or transform ([`Reuse`]) prevents reuse get their own
     /// art. When trimming, check stroke placement even when writing into a transformed definition.
-    fn symbol_use(&mut self, sym: &vectorcraft_doc::Symbol, inst: &Node, xf: Affine, stroke_xf: Affine, inline: bool) -> Option<String> {
+    /// `inline` is what the strokes in the art of an inline graphic scale by: art with strokes of its
+    /// own is shared only where the `<use>` scales them by as much.
+    fn symbol_use(&mut self, sym: &vectorcraft_doc::Symbol, inst: &Node, xf: Affine, stroke_xf: Affine, inline: Option<f64>) -> Option<String> {
         // SVG Tiny has no `<symbol>`.
         if self.tiny() {
             return None;
@@ -1872,10 +2257,14 @@ impl Writer<'_> {
             let art = painted.as_ref().unwrap_or(&sym.art);
             let reuse = Reuse::of(self.doc, &find, art);
             let nested_strokes = if trim { nested_strokes(self.doc, &find, art) } else { NestedStrokes::default() };
-            self.symbols.insert(key.clone(), SymbolDef { reuse, nested_strokes, written: [None, None] });
+            self.symbols.insert(key.clone(), SymbolDef { reuse, nested_strokes, written: Default::default() });
         }
         let def = self.symbols.get(&key)?;
         if !def.reuse.allows(xf) {
+            return None;
+        }
+        // Strokes keep the definition from scaling, so a `<use>` of it leaves their weights alone.
+        if !def.reuse.scales && inline.is_some_and(|k| (k - 1.0).abs() > 1e-9) {
             return None;
         }
         if trim {
@@ -1885,7 +2274,7 @@ impl Writer<'_> {
             let stretched = !is_similarity(stroke_xf);
             let nested = &def.nested_strokes;
             let own_strokes_change =
-                if inline { (!def.reuse.scales && stretched) || (nested.own_lobes && resized) } else { !def.reuse.allows(stroke_xf) };
+                if inline.is_some() { (!def.reuse.scales && stretched) || (nested.own_lobes && resized) } else { !def.reuse.allows(stroke_xf) };
             let inline_widths_reverse = nested.inline_uneven_width && stroke_xf.determinant() < 0.0;
             if own_strokes_change || inline_widths_reverse || (resized && (nested.ordinary || nested.inline_lobes || (stretched && nested.inline))) {
                 return None;
@@ -1893,9 +2282,13 @@ impl Writer<'_> {
         }
         let active = self.filter_context.active;
         let variant = usize::from(active);
+        // A definition serves where the patterns in it nest as they would in the instance's own art.
+        let nest = self.pattern_nest;
+        let serves = |w: &&WrittenSymbol| w.nesting.serves(nest);
+        let own = def.written[variant].iter().find(serves);
         // A `<use>` that would take the placed 9-slice art past `MAX_SYMBOL_NODES` gives way to
         // the instance's own art, which leaves out the instances that don't fit.
-        if let Some(written) = def.written[variant].as_ref().or_else(|| def.written[1 - variant].as_ref().filter(|w| !w.filter_dependent)) {
+        if let Some(written) = own.or_else(|| def.written[1 - variant].iter().filter(|w| !w.filter_dependent).find(serves)) {
             let nodes = written.nodes;
             if nodes > 0 && vectorcraft_doc::charge_symbol_art(&mut self.symbol_nodes, nodes, || ((), nodes)).is_none() {
                 return None;
@@ -1903,10 +2296,11 @@ impl Writer<'_> {
             if written.filter_dependent {
                 self.filter_context.note_filter_dependent_art();
             }
+            self.pattern_reach = self.pattern_reach.max(self.pattern_nest + written.nesting.levels);
             return Some(written.id.clone());
         }
-        // The art in symbol space, as its own picture: no knockout around it, and no object ids
-        // (every instance shows it).
+        // The art in symbol space, as its own picture: no knockout or knockout masks around it,
+        // and no object ids (every instance shows it).
         let mut suggested_id = sanitize_id(&sym.name);
         match appearance {
             SymbolAppearance::Base => {}
@@ -1915,6 +2309,7 @@ impl Writer<'_> {
         }
         let id = self.unique_id(&suggested_id);
         let saved = (self.xf, self.instance_xf, std::mem::take(&mut self.knockout), std::mem::take(&mut self.names), self.anonymous);
+        let saved_levels = std::mem::take(&mut self.knockout_levels);
         let saved_stroke_xf = std::mem::replace(&mut self.stroke_instance_xf, Affine::IDENTITY);
         let saved_stroke_space = std::mem::take(&mut self.stroke_space);
         (self.xf, self.instance_xf, self.anonymous) = (Affine::IDENTITY, Affine::IDENTITY, false);
@@ -1924,7 +2319,10 @@ impl Writer<'_> {
         let enclosing_filter = std::mem::replace(&mut self.filter_context, FilterContext { active, symbol_depends_on_filter: Some(false) });
         let masks = std::mem::take(&mut self.masks);
         let base = vectorcraft_doc::symbol_overrides::root_shown(&sym.art);
+        let reach = std::mem::replace(&mut self.pattern_reach, self.pattern_nest);
         let art = self.detached(3, |w| w.node(painted.as_ref().unwrap_or(&base)));
+        let nesting = PatternNesting { at: self.pattern_nest, levels: self.pattern_reach - self.pattern_nest };
+        self.pattern_reach = self.pattern_reach.max(reach);
         self.masks = masks;
         let filter_dependent = self.filter_context.symbol_depends_on_filter == Some(true);
         self.filter_context = enclosing_filter;
@@ -1934,6 +2332,7 @@ impl Writer<'_> {
         let nodes = self.symbol_nodes.saturating_sub(before);
         self.symbol_nest -= 1;
         (self.xf, self.instance_xf, self.knockout, self.names, self.anonymous) = saved;
+        self.knockout_levels = saved_levels;
         self.stroke_instance_xf = saved_stroke_xf;
         self.stroke_space = saved_stroke_space;
         // Restore the base symbol's name on import. Modified art has its own name.
@@ -1949,7 +2348,7 @@ impl Writer<'_> {
         self.defs.push_str(&art);
         self.def(1, "</symbol>");
         if let Some(def) = self.symbols.get_mut(&key) {
-            def.written[variant] = Some(WrittenSymbol { id: id.clone(), filter_dependent, nodes });
+            def.written[variant].push(WrittenSymbol { id: id.clone(), filter_dependent, nodes, nesting });
         }
         Some(id)
     }
@@ -1964,29 +2363,132 @@ pub(super) fn doc_path(paths: &[&PathData]) -> BezPath {
     bp
 }
 
-/// Does `n` paint opaquely wherever it paints (no transparency, blending, masks or effects in
-/// it)? Anything this can't tell is taken as not.
-fn paints_opaque(n: &Node) -> bool {
-    use vectorcraft_doc::{AppearanceItem, NodeKind};
-    let paint = |p: &Paint| match p {
-        Paint::None | Paint::Solid { .. } => true,
-        Paint::Gradient(g) => g.gradient.stops.iter().all(|s| s.opacity >= 1.0),
-        _ => false,
-    };
-    let items = n.appearance.items.iter().all(|i| match i {
-        AppearanceItem::Fill(f) => !f.visible || (f.opacity >= 1.0 && f.blend == BlendMode::Normal && f.effects.is_empty() && paint(&f.paint)),
-        // Brush art draws as pieces with opacities of their own (bristles vary theirs).
-        AppearanceItem::Stroke(s) => {
-            !s.visible || (s.opacity >= 1.0 && s.blend == BlendMode::Normal && s.effects.is_empty() && s.brush.is_none() && paint(&s.paint))
+fn painted_item(i: &AppearanceItem) -> bool {
+    i.visible() && !i.paint().is_none() && !matches!(i, AppearanceItem::Stroke(s) if s.width <= 0.0)
+}
+
+/// Paint that imports without rasterization or a generated opacity mask.
+fn knockout_item(i: &AppearanceItem) -> bool {
+    pixel_gradient(i.paint(), i.is_fill()).is_none()
+        && !matches!(i.paint(), Paint::Gradient(g) if g.contour().is_some())
+        && match i {
+            AppearanceItem::Fill(_) => true,
+            AppearanceItem::Stroke(s) => {
+                s.brush.is_none()
+                    && matches!(s.align, StrokeAlign::Center | StrokeAlign::Inside)
+                    && s.start_arrow.is_none()
+                    && s.end_arrow.is_none()
+                    && s.path_gradient().is_none()
+            }
         }
-    });
-    let own = n.opacity >= 1.0 && n.blend == BlendMode::Normal && n.extras().mask.is_none() && n.appearance.effects.is_empty() && items;
-    own && match &n.kind {
-        NodeKind::Path { .. } => true,
-        NodeKind::Group { children, .. } | NodeKind::Compound { children, .. } => children.iter().all(|c| paints_opaque(c)),
-        NodeKind::Mesh(m) => m.points.iter().all(|p| p.opacity >= 1.0),
-        _ => false,
+}
+
+/// Whether the element can recover its knockout shape, and whether it is certain to import as an
+/// object. Compute both together so that nested groups need only one walk of their art.
+fn knockout_import(w: &Writer, n: &Node, min_extent: f64) -> (bool, bool) {
+    // Paths must retain extent on both axes after coordinate rounding.
+    let has_extent = |n: &Node| {
+        let [_, b, c, ..] = w.xf.as_coeffs();
+        let bounds = if b == 0.0 && c == 0.0 {
+            n.geometric_bounds().map(|r| w.xf.transform_rect_bbox(r))
+        } else {
+            n.path_data().and_then(|p| p.transformed(w.xf).bounds())
+        };
+        bounds.is_some_and(|b| b.width() > min_extent && b.height() > min_extent)
+    };
+    // Hidden objects, template layers and guides paint nothing.
+    if !n.visible || n.is_guide() || matches!(n.kind, NodeKind::Layer { template: true, .. }) {
+        return (true, false);
     }
+    // Object opacity is written with three decimal places.
+    let own = n.opacity >= 0.0005 && n.extras().mask.as_ref().is_none_or(|m| m.disabled) && (n.opacity >= 1.0 || !n.knockout_shape);
+    if !own || !n.appearance.effects.is_empty() {
+        return (false, false);
+    }
+    let no_effects = n.appearance.items.iter().all(|i| i.effects().is_empty());
+    let mut painted = n.appearance.items.iter().filter(|i| painted_item(i));
+    match &n.kind {
+        NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => {
+            // A native painted fill with extent survives import; missing patterns, raster paints
+            // and effects can leave no object.
+            let survives = matches!(n.kind, NodeKind::Path { .. })
+                && n.appearance.items.iter().any(|i| match i {
+                    AppearanceItem::Fill(f) if f.visible && f.opacity > 0.0 && f.effects.is_empty() => match &f.paint {
+                        Paint::Solid { .. } => true,
+                        Paint::Gradient(g) => pixel_gradient(&f.paint, true).is_none() && !g.has_only_transparent_stops(),
+                        _ => false,
+                    },
+                    _ => false,
+                })
+                && has_extent(n);
+            (no_effects && painted.all(knockout_item), survives)
+        }
+        NodeKind::Image(im) => {
+            let shown = w.doc.shown_image(n, im);
+            // An external file can differ from its stored pixels. SVG images can import as editable art.
+            let raster = w.doc.image_blob(&shown).is_some_and(|b| {
+                !b.bytes.is_empty()
+                    && !(shown.link.is_some() && w.opts.images == crate::ImageMode::Link)
+                    && matches!(b.mime.as_str(), "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp" | "image/tiff")
+                    && image::guess_format(&b.bytes).is_ok()
+            });
+            (no_effects && !n.is_distorted_image() && n.extras().colorize.is_none() && raster, false)
+        }
+        NodeKind::Group { children, clip } | NodeKind::Layer { children, clip, .. } => {
+            let mut opaque_members = true;
+            let mut survivors = 0;
+            let (clipping, members) = if *clip {
+                let Some((first, rest)) = children.split_first() else { return (false, false) };
+                (Some(first), rest)
+            } else {
+                (None, children.as_slice())
+            };
+            for c in members.iter().filter(|c| c.visible) {
+                let (safe, survives) = knockout_import(w, c, min_extent);
+                opaque_members &= c.opacity >= 1.0 && safe;
+                survivors += usize::from(survives);
+            }
+            let keeps_group = if let Some(clip) = clipping {
+                // The imported clip group always contains its clipping path. If export adds an
+                // outer wrapper for paint outside the clip, that paint must also fold safely.
+                let paint = clip.clip_paint();
+                [paint.background, paint.stroke].iter().flatten().all(|c| c.opacity >= 1.0 && knockout_import(w, c, min_extent).0)
+            } else {
+                // A group that keeps its members includes their opacity and masks in its shape.
+                survivors >= 2
+            };
+            let survives = survivors > 0 && clipping.is_none_or(|c| matches!(c.kind, NodeKind::Path { guide: false, .. }) && has_extent(c));
+            (no_effects && painted.next().is_none() && (keeps_group || clipping.is_none() && opaque_members), survives)
+        }
+        _ => (false, false),
+    }
+}
+
+/// The art of `n`'s knockout shape: `n` at full object opacity without its own mask, unless those
+/// define the shape.
+fn shape_art(n: &Node) -> Node {
+    if n.knockout_shape {
+        return n.clone();
+    }
+    let mut s = n.clone().with_mask(None);
+    s.opacity = 1.0;
+    s
+}
+
+/// The opacity that a mask of `n`'s knockout shape allows for: `None` when `n` paints as its shape
+/// does and needs no mask, and 0 for mesh-warped image pieces and enabled opacity masks. Otherwise
+/// it is the object opacity, which fades `n` with its effects ([`Writer::filtered`]).
+fn knockout_opacity(n: &Node) -> Option<f32> {
+    if n.knockout_outline().is_some() {
+        return Some(0.0);
+    }
+    if n.knockout_shape {
+        return None;
+    }
+    if n.extras().mask.as_deref().is_some_and(|m| !m.disabled) {
+        return Some(0.0);
+    }
+    (n.opacity < 1.0).then_some(n.opacity.max(0.0))
 }
 
 #[cfg(test)]
@@ -2093,7 +2595,53 @@ mod path_format_tests {
     fn glyph_stroke_requests_fallback_when_scaled_width_overflows() {
         let path = shapes::rectangle(Rect::new(0.0, 0.0, 0.5, 0.5));
         let stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 2.0);
-        assert!(glyph_stroke_plan(&path, FillRule::NonZero, &stroke, f64::MAX).is_none());
+        assert!(glyph_stroke_plan(&path, FillRule::NonZero, &stroke, OutlineScale { scale: f64::MAX, even: false }).is_none());
+    }
+
+    #[test]
+    fn evenly_enlarged_glyphs_keep_plain_strokes_native() {
+        let path = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+        let plain = StrokeLayer::new(Paint::solid(Color::BLACK), 2.0);
+        let dash = vectorcraft_doc::Dash { pattern: vec![3.0, 2.0], offset: 0.0, align_corners: true };
+        let fitted = StrokeLayer { dash: Some(dash), ..plain.clone() };
+        stroke::with_trim_inner_lobes(false, || {
+            let planned =
+                |stroke: &StrokeLayer, even| glyph_stroke_plan(&path, FillRule::NonZero, stroke, OutlineScale { scale: 4.0, even }).is_some();
+            assert!(!planned(&plain, true), "a plain stroke scaled evenly stays a stroke");
+            assert!(planned(&fitted, true), "fitted dashes are outlined at the size they are shown at");
+            assert!(planned(&plain, false), "a stretched stroke is outlined");
+        });
+    }
+
+    #[test]
+    fn a_contour_stroke_of_an_enlarged_glyph_keeps_its_area() {
+        let path = shapes::rectangle(Rect::new(0.0, 0.0, 0.01, 0.01)).to_bezpath();
+        let contour = vectorcraft_color::Gradient { kind: vectorcraft_color::GradientKind::Contour, ..Default::default() };
+        let stroke = StrokeLayer::new(Paint::Gradient(Box::new(vectorcraft_color::GradientPaint::new(contour))), 0.002);
+        let region = contour_stroke_region(&path, FillRule::NonZero, &stroke, Some(OutlineScale { scale: 1000.0, even: true })).unwrap();
+        // Shown, a 10 pt square under a 2 pt stroke with mitered corners: 12 by 12 outside, 8 by 8 inside.
+        let area = craft_geom::kurbo::Shape::area(&region).abs() * 1e6;
+        assert!((area - 80.0).abs() < 0.1, "{area}");
+    }
+
+    /// The canvas decides in text space which inner lobes to trim, where one of tiny type is too
+    /// short to trim.
+    #[test]
+    fn an_enlarged_glyph_stroke_keeps_the_lobes_the_canvas_keeps() {
+        let arc = BezPath::from_svg("M30 0 C30 16.57 16.57 30 0 30 C-16.57 30 -30 16.57 -30 0 C-30 -16.57 -16.57 -30 0 -30").unwrap();
+        let paints_lobe = |size: f64| {
+            let path = PathData::from_bezpath(&(Affine::scale(size) * &arc));
+            let stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 150.0 * size);
+            let shown = OutlineScale { scale: 4.0 / size, even: false };
+            let plan = stroke::with_trim_inner_lobes(true, || glyph_stroke_plan(&path, FillRule::NonZero, &stroke, shown));
+            let Some(StrokePlan::Written { stroke: Written { shape: WrittenShape::Fill(outlines), .. }, .. }) = plan else {
+                panic!("a stretched stroke is outlined")
+            };
+            // The lobe past the arc's center shows in the quarter between the caps.
+            craft_geom::kurbo::Shape::winding(&outlines[0], craft_geom::Point::new(14.0 * size, -14.0 * size)) != 0
+        };
+        assert!(!paints_lobe(1.0), "type at its size loses the lobe");
+        assert!(paints_lobe(5e-6), "tiny type keeps it");
     }
 
     fn export_paths(paths: [(PathData, Appearance); 2]) -> Result<(String, usize), String> {

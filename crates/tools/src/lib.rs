@@ -65,7 +65,7 @@ use std::collections::BTreeSet;
 
 use craft_geom::{BezPath, Point, Rect, SubPath, Vec2};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{AnchorRef, Document, NodeId, Selection, Unit};
 
@@ -82,7 +82,7 @@ pub use context::{
     DEFAULT_THEME_HANDLE_SIDE, GlyphSnap, MarqueeMode, PaintDefaults, PixelOp, PixelSnap, ScreenFrame, ToolContext, box_handle_side, in_isolation,
     nudge_step, ordinary_isolation,
 };
-pub use cursor::Cursor;
+pub use cursor::{Cursor, TipRing};
 pub(crate) use input::PressCmd;
 pub use input::{Action, Mods, PenPose, PointerEvent, PointerKind, ToolKey};
 pub use kept_patterns::KeptPatterns;
@@ -173,6 +173,12 @@ pub struct HoverTarget {
 pub trait Tool: Send {
     fn id(&self) -> &'static str;
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action>;
+    /// The press `ev`, made on the document `shown` while an edit the press entered (a length typed in a panel) has
+    /// already made it `now`. The selection tools, Free Transform, Magic Wand and Eyedropper pick from `shown`, where the
+    /// press was aimed, and drag the art as it is `now`. Other tools press on the document as it is now.
+    fn press_shown(&mut self, _shown: &ToolContext, now: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
+        self.pointer(now, ev)
+    }
     /// Cmd/Ctrl was released during the current press.
     fn pointer_cmd_released(&mut self) {}
     fn key(&mut self, _cx: &ToolContext, _key: ToolKey, _mods: Mods) -> Vec<Action> {
@@ -183,6 +189,17 @@ pub trait Tool: Send {
     /// Escape, as during a drag.
     fn drop_press(&mut self, cx: &ToolContext) -> Vec<Action> {
         self.key(cx, ToolKey::Escape, Mods::default())
+    }
+    /// Does a press of the tool, let go outside the app's window, sample the color on the screen
+    /// there ([`Self::screen_sample`])? The frontend then gives the tool the press only once it is
+    /// let go inside the window.
+    fn samples_screen(&self) -> bool {
+        false
+    }
+    /// Where a color sampled from the screen goes: the params of `paint.sampleColor` besides the
+    /// color. By default it becomes the active fill or stroke of the selection.
+    fn screen_sample(&self, _cx: &ToolContext) -> Value {
+        json!({})
     }
     fn overlays(&self, _cx: &ToolContext) -> Vec<Overlay> {
         vec![]
@@ -285,6 +302,11 @@ pub trait Tool: Send {
     fn drawing_end(&self, _cx: &ToolContext) -> Option<(Point, Option<Vec2>)> {
         None
     }
+    /// The outline of the tool's brush tip while its center is at the pointer. The canvas shows it
+    /// as part of the pointer, so the tool does not also draw it in [`Self::overlays`].
+    fn pointer_ring(&self, _cx: &ToolContext) -> Option<TipRing> {
+        None
+    }
     /// Does the tool want typed text (Type tool editing)? Single-key shortcuts are suppressed.
     fn wants_text(&self) -> bool {
         false
@@ -366,7 +388,7 @@ pub trait Tool: Send {
     }
     /// Does a press at `p` with Cmd/Ctrl and `mods` held stay with the tool, instead of going to
     /// the selection tool the session lends for Cmd/Ctrl? Direct Selection keeps a press on a shown
-    /// direction handle, where Cmd/Ctrl mirrors the opposite handle.
+    /// direction handle, where Cmd/Ctrl mirrors or scales the opposite handle.
     fn keeps_cmd_press(&self, _cx: &ToolContext, _p: Point, _mods: Mods) -> bool {
         false
     }
@@ -425,6 +447,12 @@ pub trait Tool: Send {
     /// with Stylus Wheel variation)? A host that has to open a tablet interface of its own to read
     /// the wheel opens it only while this is so.
     fn reads_wheel(&self, _cx: &ToolContext) -> bool {
+        false
+    }
+    /// Does a stroke the tool draws now take anything a pen reports besides its place: its pressure,
+    /// tilt, bearing, rotation or finger wheel? A host that has to open a tablet interface of its own
+    /// to read a pen opens it only while this is so.
+    fn reads_pen(&self) -> bool {
         false
     }
     /// Is the tool waiting for work it runs on another thread (the planar map of a large selection
@@ -941,9 +969,13 @@ pub(crate) mod testutil {
             cancel_selection: None,
             zoom: 1.0,
             marquee_mode: MarqueeMode::Touching,
+            new_art_basic: true,
             isolation: None,
             paint: p,
             outline: false,
+            show_artboards: true,
+            show_transparency_grid: false,
+            mask_view: false,
             smart_guides: true,
             snap_size_reference: None,
             snap_to_slices: false,
@@ -986,7 +1018,6 @@ pub(crate) mod testutil {
             slices_locked: false,
             auto_add_delete: true,
             select_new_art: true,
-            scissors_cut_width_profile: false,
             select_width_edited_paths: false,
             width_start_arrow: false,
             selection_tolerance: 3.0,
@@ -1005,18 +1036,22 @@ pub(crate) mod testutil {
             highlight_nearest_scissors_cut: false,
             snap_tolerance: 2.0,
             handles_multiple: true,
+            cmd_drag_scales_handles: false,
+            alt_drag_keeps_copy: false,
+            // The engine has shown each preview a tool asked for, copies included.
+            copy_shown: true,
             corner_widget_max_angle: 177.0,
             move_locked_with_artboard: false,
             pen_rubber_band: true,
             curvature_rubber_band: true,
             placeholder_text: false,
+            new_type_attrs: None,
             typed_lists: true,
             smart_guide_color: guides::MAGENTA,
             alignment_guides: true,
             anchor_path_labels: true,
             measurement_labels: true,
-            measure_curve_normals: false,
-            measure_curve_normal_divisions: 20,
+            measure_curve_normal_divisions: addons::measure_inspect::DIVISIONS,
             transform_tools_guides: true,
             spacing_guides: true,
             drawing_spacing_guides: false,
@@ -1025,6 +1060,7 @@ pub(crate) mod testutil {
             rotation_level_guides: false,
             snap_to_last_location: false,
             snap_moved_nearest: true,
+            snap_moved_tangent: true,
             snap_scope: Default::default(),
             snapping_tolerance: 4.0,
             construction_angles: guides::construction_angles(guides::DEFAULT_CONSTRUCTION_ANGLES),
@@ -1035,6 +1071,7 @@ pub(crate) mod testutil {
             precise_cursors: false,
             global_edit: &[],
             interaction_doc: None,
+            interaction_base: None,
         }
     }
 
@@ -1130,6 +1167,12 @@ mod cursor_tests {
             ("symbolScreener", Cursor::SymbolScreener),
             ("symbolStyler", Cursor::SymbolStyler),
             ("mesh", Cursor::MeshAdd),
+            ("lineSegment", Cursor::LineSegment),
+            ("arc", Cursor::Arc),
+            (three_point_arc::ID, Cursor::ThreePointArc),
+            ("spiral", Cursor::Spiral),
+            ("rectangularGrid", Cursor::RectangularGrid),
+            ("polarGrid", Cursor::PolarGrid),
         ] {
             assert_eq!(cursor_of(id), c, "{id}");
             assert_eq!(c.precise(), Cursor::Crosshair, "{id}");

@@ -194,6 +194,7 @@ fn offset_chains_pixel_aligned_objects_from_where_they_snap() {
     s.execute("addon.arrange.offset", &json!({"gap": 0.25})).unwrap();
     let b: Vec<Rect> = ids.iter().map(|i| bounds(&s, *i)).collect();
     let gaps: Vec<f64> = b.windows(2).map(|w| w[1].x0 - w[0].x1).collect();
+    assert_eq!(gaps.len(), 3, "{gaps:?}");
     assert!(gaps.iter().all(|g| *g < 2.0), "they moved together: {gaps:?}");
     // Each one starts from where the one before it snapped to, so every gap is the same.
     assert!(gaps.iter().all(|g| (g - gaps[0]).abs() < 1e-6), "{gaps:?}");
@@ -748,6 +749,45 @@ fn set_size_of_each_replays_with_the_corner_scaling_it_ran_with() {
 #[test]
 fn swap_replays_with_the_corner_scaling_it_ran_with() {
     replays_the_corner_scaling_it_ran_with("addon.arrange.swap", json!({"size": true}));
+}
+
+/// Each command that moves or sizes objects takes Transform Patterns as `patterns`, over the
+/// preference, and refuses a value that is not true or false.
+#[test]
+fn transform_patterns_is_a_param_of_each_command_that_moves_objects() {
+    for (cmd, p) in [
+        ("addon.arrange.grid", json!({"layout": "row", "gapX": 30})),
+        ("addon.arrange.offset", json!({"gap": 30})),
+        ("addon.arrange.swap", json!({})),
+        ("addon.arrange.replace", json!({"fit": "bounds"})),
+        ("addon.arrange.size", json!({"width": 30})),
+        ("addon.arrange.sort", json!({"by": "width", "apply": "width", "order": "descending"})),
+    ] {
+        let mut s = session();
+        let tile = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+        select(&mut s, &[tile]);
+        s.execute("object.pattern.make", &json!({"name": "Dots", "width": 20, "height": 20})).unwrap();
+        s.execute("object.pattern.done", &json!({})).unwrap();
+        let a = rect(&mut s, 100.0, 100.0, 20.0, 20.0);
+        let b = rect(&mut s, 200.0, 100.0, 40.0, 20.0);
+        s.execute("paint.setFill", &json!({"ids": [a.0, b.0], "swatch": "Dots"})).unwrap();
+        s.execute("prefs.set", &json!({"key": "transformPatternTiles", "value": true})).unwrap();
+        select(&mut s, &[a, b]);
+        let with = |patterns: Value| {
+            let mut given = p.clone();
+            given["patterns"] = patterns;
+            given
+        };
+        refuses(&mut s, cmd, &[with(json!(0)), with(json!("no"))]);
+        let given = with(json!(false));
+        s.execute(cmd, &given).unwrap();
+        let (id, q) = s.journal.last().unwrap().clone();
+        assert_eq!((id.as_str(), &q["patterns"]), (cmd, &json!(false)), "the journal keeps the choice");
+        s.execute("edit.undo", &json!({})).unwrap();
+        select(&mut s, &[a, b]);
+        s.execute(cmd, &p).unwrap();
+        assert_eq!(s.journal.last().unwrap().1["patterns"], json!(true), "{cmd} follows the preference without it");
+    }
 }
 
 #[test]

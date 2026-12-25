@@ -70,7 +70,9 @@ proptest! {
         numbering in prop_oneof![1 => prop::collection::vec(arb_docx_token(), 0..40), 6 => prop::collection::vec(arb_docx_list(), 0..4)],
         footnotes in arb_docx_notes("footnote"),
         endnotes in arb_docx_notes("endnote"),
-        (settings, sections) in (arb_docx_note_numbers(), prop::collection::vec((arb_docx_note_mark(), arb_docx_note_numbers()), 0..4)),
+        (note_settings, note_sections) in (arb_docx_note_numbers(), prop::collection::vec((arb_docx_note_mark(), arb_docx_note_numbers()), 0..4)),
+        (sections, header, footer, settings) in arb_docx_headers(),
+        (bullets, background, theme_fill) in arb_docx_bullets(),
         changes in prop_oneof![
             3 => Just(vec![]),
             1 => prop::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 1..3),
@@ -79,14 +81,24 @@ proptest! {
     ) {
         vectorcraft_text::FontDb::global().set_system_fallback(false);
         let w = "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"";
-        let sections: String = sections
+        let note_sections: String = note_sections
             .iter()
             .map(|(mark, numbers)| format!("<w:p><w:pPr><w:sectPr>{numbers}</w:sectPr></w:pPr><w:r>{mark}</w:r></w:p>"))
             .collect();
-        let document = format!("<w:document {w} {DOCX_PICTURE_NS}><w:body>{sections}{}</w:body></w:document>", body.concat());
-        let settings = format!("<w:settings {w}>{settings}</w:settings>");
+        let body = body.concat();
+        let document = format!("<w:document {w} {DOCX_PICTURE_NS}>{background}<w:body>{note_sections}{body}{sections}</w:body></w:document>");
+        let document_rels = DOCX_PICTURE_RELS.replace("</Relationships>", &format!("{DOCX_HEADER_RELS}</Relationships>"));
+        let theme_rels = DOCX_PICTURE_RELS.replace("media/", "../media/");
+        let header = format!("<w:hdr {w} {DOCX_PICTURE_NS}>{header}</w:hdr>");
+        let footer = format!("<w:ftr {w} {DOCX_PICTURE_NS}>{footer}</w:ftr>");
+        let settings = format!("<w:settings {w}>{settings}{note_settings}</w:settings>");
         let styles = format!("<w:styles {w}>{}</w:styles>", styles.concat());
-        let numbering = format!("<w:numbering {w}>{}</w:numbering>", numbering.concat());
+        let fonts = format!("<w:fonts {w}><w:font w:name=\"Marks\"><w:charset w:val=\"02\"/></w:font></w:fonts>");
+        let numbering = format!("<w:numbering {w} {DOCX_PICTURE_NS}>{bullets}{}</w:numbering>", numbering.concat());
+        let theme = format!(
+            "<a:theme {DOCX_PICTURE_NS}><a:themeElements><a:fmtScheme><a:fillStyleLst><a:solidFill/>{theme_fill}</a:fillStyleLst>\
+             <a:bgFillStyleLst>{theme_fill}</a:bgFillStyleLst></a:fmtScheme></a:themeElements></a:theme>"
+        );
         let footnotes = format!("<w:footnotes {w} {DOCX_PICTURE_NS}>{footnotes}</w:footnotes>");
         let endnotes = format!("<w:endnotes {w} {DOCX_PICTURE_NS}>{endnotes}</w:endnotes>");
         let page = craft_geom::Rect::new(0.0, 0.0, 20.0, 10.0);
@@ -97,13 +109,20 @@ proptest! {
         let wmz = wmz.finish().unwrap();
         let files = [
             ("word/document.xml", document.as_bytes()),
-            ("word/_rels/document.xml.rels", DOCX_PICTURE_RELS.as_bytes()),
+            ("word/_rels/document.xml.rels", document_rels.as_bytes()),
+            ("word/header1.xml", header.as_bytes()),
+            ("word/_rels/header1.xml.rels", DOCX_PICTURE_RELS.as_bytes()),
+            ("word/footer1.xml", footer.as_bytes()),
+            ("word/settings.xml", settings.as_bytes()),
             ("word/styles.xml", styles.as_bytes()),
             ("word/numbering.xml", numbering.as_bytes()),
+            ("word/fontTable.xml", fonts.as_bytes()),
+            ("word/_rels/numbering.xml.rels", DOCX_PICTURE_RELS.as_bytes()),
+            ("word/theme/theme1.xml", theme.as_bytes()),
+            ("word/theme/_rels/theme1.xml.rels", theme_rels.as_bytes()),
             ("word/footnotes.xml", footnotes.as_bytes()),
             ("word/_rels/footnotes.xml.rels", DOCX_PICTURE_RELS.as_bytes()),
             ("word/endnotes.xml", endnotes.as_bytes()),
-            ("word/settings.xml", settings.as_bytes()),
             ("word/media/image1.bmp", bmp.as_slice()),
             ("word/media/image2.wmf", wmf.as_slice()),
             ("word/media/image4.wmz", wmz.as_slice()),
@@ -135,15 +154,33 @@ proptest! {
         istd in 0u16..4,
         stsh in prop_oneof![1 => prop::collection::vec(any::<u8>(), 0..120), 3 => arb_stsh()],
         ffn in prop::collection::vec(any::<u8>(), 0..80),
+        boxes in prop::option::of(arb_text_boxes()),
+        notes in prop::option::of(arb_notes()),
+        headers in prop::option::of(arb_headers()),
         changes in prop_oneof![
             3 => Just(vec![]),
             1 => prop::collection::vec((any::<bool>(), any::<prop::sample::Index>(), any::<u8>()), 1..4),
         ],
+        (pictures, drawing) in (prop_oneof![1 => Just(vec![]), 3 => arb_doc_picture()], prop::option::of(arb_doc_drawing())),
         name in prop::sample::select(vec!["fuzz.doc", "fuzz.bin"]),
     ) {
         vectorcraft_text::FontDb::global().set_system_fallback(false);
         let text: String = text.into_iter().collect();
         let (mut wd, mut table) = word97((&text, compressed, prm), &prcs, &chpx, istd, &papx, &stsh, &ffn);
+        if let Some(boxes) = &boxes {
+            boxes.add(&mut wd, &mut table, text.encode_utf16().count());
+        }
+        if let Some(drawing) = &drawing {
+            drawing.add(&mut wd, &mut table, &text, boxes.is_none());
+        }
+        // Before the notes, which take their characters from what is left of the main text.
+        if let Some(headers) = &headers {
+            headers.add(&mut wd, &mut table);
+        }
+        if let Some(notes) = &notes {
+            let main: Vec<u16> = text.encode_utf16().collect();
+            notes.add(&mut wd, &mut table, &main);
+        }
         // A changed byte anywhere in either stream: in the FIB, the text, a property page or a
         // table.
         for (in_table, at, byte) in changes {
@@ -151,7 +188,7 @@ proptest! {
             let i = at.index(stream.len());
             stream[i] = byte;
         }
-        let data = compound_file(&wd, &table, cfb::Version::V4);
+        let data = compound_file(&wd, &table, &pictures, cfb::Version::V4);
         let r = catch_quiet(|| {
             let mut s = vectorcraft_engine::Session::new();
             s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
@@ -180,7 +217,7 @@ proptest! {
         if large {
             wd.resize(9000, 0);
         }
-        let mut data = compound_file(&wd, &table, if v3 { cfb::Version::V3 } else { cfb::Version::V4 });
+        let mut data = compound_file(&wd, &table, &[], if v3 { cfb::Version::V3 } else { cfb::Version::V4 });
         let mut s = vectorcraft_engine::Session::new();
         s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
         let p = json!({"name": "fuzz.doc", "dataBase64": vectorcraft_format::base64_encode(&data)});
@@ -210,11 +247,15 @@ fn no_panic(r: Result<serde_json::Value, vectorcraft_engine::EngineError>) -> Re
     r
 }
 
-/// A compound file of `version` holding the WordDocument stream `wd` and the table stream `table`.
-fn compound_file(wd: &[u8], table: &[u8], version: cfb::Version) -> Vec<u8> {
+/// A compound file of `version` holding the WordDocument stream `wd`, the table stream `table` and,
+/// unless it is empty, the Data stream `pictures`.
+fn compound_file(wd: &[u8], table: &[u8], pictures: &[u8], version: cfb::Version) -> Vec<u8> {
     let mut cf = cfb::CompoundFile::create_with_version(version, std::io::Cursor::new(Vec::new())).unwrap();
     std::io::Write::write_all(&mut cf.create_stream("WordDocument").unwrap(), wd).unwrap();
     std::io::Write::write_all(&mut cf.create_stream("1Table").unwrap(), table).unwrap();
+    if !pictures.is_empty() {
+        std::io::Write::write_all(&mut cf.create_stream("Data").unwrap(), pictures).unwrap();
+    }
     cf.flush().unwrap();
     cf.into_inner().into_inner()
 }
@@ -371,8 +412,8 @@ fn arb_cfb_damage() -> impl Strategy<Value = CfbDamage> {
 }
 
 /// Characters of a Word document's text: letters, marks of paragraphs, cells and breaks, fields,
-/// pictures, hyphens and surrogate-free Unicode.
-const DOC_CHARS: &str = "ab \r\u{7}\u{B}\u{C}\u{13}\u{14}\u{15}\u{1}\u{8}\t\u{1E}\u{1F}(é“✓";
+/// pictures, note references, hyphens and surrogate-free Unicode.
+const DOC_CHARS: &str = "ab \r\u{2}\u{7}\u{B}\u{C}\u{13}\u{14}\u{15}\u{1}\u{8}\t\u{1E}\u{1F}(é“✓";
 
 /// Character and paragraph properties: Prls the Word 97-2003 reader knows, with operands in and out
 /// of range, and raw bytes.
@@ -385,6 +426,11 @@ fn arb_grpprl() -> impl Strategy<Value = Vec<u8>> {
             &[0x00, 0x08, 0x01],
             &[0x01, 0x08, 0x01],
             &[0x55, 0x08, 0x01],
+            // The picture at the start of the `Data` stream, ones elsewhere, and binary data.
+            &[0x55, 0x08, 0x01, 0x03, 0x6A, 0x00, 0x00, 0x00, 0x00],
+            &[0x55, 0x08, 0x01, 0x03, 0x6A, 0x44, 0x00, 0x00, 0x00],
+            &[0x03, 0x6A, 0xFF, 0xFF, 0xFF, 0xFF],
+            &[0x06, 0x08, 0x01],
             &[0x30, 0x4A, 0x0A, 0x00],
             &[0x30, 0x4A, 0xFF, 0xFF],
             &[0x33, 0x2A, 0x00],
@@ -506,11 +552,252 @@ fn word97(
     (wd, table)
 }
 
+/// Text boxes that take the last characters of a [`word97`] document's text.
+#[derive(Debug)]
+struct TextBoxes {
+    /// How many characters are left to the main text.
+    main: prop::sample::Index,
+    /// The PlcftxbxTxt's CPs, and each FTXBXS's `fReusable` and `lid`.
+    cps: Vec<u32>,
+    entries: Vec<(u16, u32)>,
+    /// The CPs end where the text does.
+    whole: bool,
+    /// The PlcfSpa's anchors: a CP and a shape's identifier each.
+    anchors: Vec<(u32, u32)>,
+}
+
+impl TextBoxes {
+    /// Writes them into the streams of a document whose text is `len` characters long.
+    fn add(&self, wd: &mut [u8], table: &mut Vec<u8>, len: usize) {
+        let main = self.main.index(len + 1) as u32;
+        let mut put = |at: usize, v: u32| wd[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        // ccpText, ccpFtn and ccpTxbx.
+        put(76, main);
+        put(80, 0);
+        put(100, len as u32 - main);
+        let mut cps = self.cps.clone();
+        if self.whole {
+            cps.retain(|cp| *cp < len as u32 - main);
+            cps.push(len as u32 - main);
+        }
+        let mut text: Vec<u8> = cps.iter().flat_map(|cp| cp.to_le_bytes()).collect();
+        for (reusable, shape) in self.entries.iter().take(cps.len() - 1) {
+            text.extend([&[0; 8][..], &reusable.to_le_bytes(), &[0; 4], &shape.to_le_bytes(), &[0; 4]].concat());
+        }
+        let mut anchors: Vec<u8> = self.anchors.iter().map(|a| a.0).chain([main]).flat_map(u32::to_le_bytes).collect();
+        for (_, shape) in &self.anchors {
+            anchors.extend([&shape.to_le_bytes()[..], &[0; 22]].concat());
+        }
+        for (index, part) in [(40, anchors), (56, text)] {
+            put(154 + 8 * index, table.len() as u32);
+            put(158 + 8 * index, part.len() as u32);
+            table.extend(part);
+        }
+    }
+}
+
+/// Text boxes with CPs mostly in order, shapes that repeat and anchors anywhere.
+fn arb_text_boxes() -> impl Strategy<Value = TextBoxes> {
+    let cps = (prop::collection::vec(0u32..30, 2..8), prop::bool::weighted(0.8)).prop_map(|(mut cps, in_order)| {
+        if in_order {
+            cps.sort_unstable();
+            cps.dedup();
+            // The first text box starts the text boxes' text.
+            cps[0] = 0;
+        }
+        cps
+    });
+    // An entry for each CP but the last, the text's end included.
+    let entries = prop::collection::vec((prop_oneof![4 => Just(0u16), 1 => any::<u16>()], 0u32..4), 8);
+    let anchors = prop::collection::vec((0u32..30, 0u32..4), 0..4);
+    (any::<prop::sample::Index>(), cps, entries, prop::bool::weighted(0.8), anchors).prop_map(|(main, cps, entries, whole, anchors)| TextBoxes {
+        main,
+        cps,
+        entries,
+        whole,
+        anchors,
+    })
+}
+
+/// Footnotes and endnotes that take the last characters of a [`word97`] document's main text.
+#[derive(Debug)]
+struct Notes {
+    /// How many characters are left to the main text, and then to the footnotes.
+    split: [prop::sample::Index; 2],
+    kinds: [NoteList; 2],
+}
+
+/// The lists of the notes of one kind.
+#[derive(Debug)]
+struct NoteList {
+    /// The references' CPs, and whether each note is numbered automatically. None: the note
+    /// references of the main text, all numbered.
+    refs: Option<Vec<(u32, u16)>>,
+    /// The CPs the notes' text starts at.
+    cps: Vec<u32>,
+    /// A CP starts each note's text, and the last note ends where the notes do.
+    whole: bool,
+}
+
+impl Notes {
+    /// Writes them into the streams of a document whose text is `text`.
+    fn add(&self, wd: &mut [u8], table: &mut Vec<u8>, text: &[u16]) {
+        let main = u32::from_le_bytes(wd[76..80].try_into().unwrap()) as usize;
+        let left = self.split[0].index(main + 1);
+        let footnotes = self.split[1].index(main - left + 1);
+        let mut put = |at: usize, v: u32| wd[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        put(76, left as u32);
+        // ccpFtn and ccpEdn, and the pairs of their references and text.
+        for (kind, (at, len, index)) in self.kinds.iter().zip([(80, footnotes, 2), (96, main - left - footnotes, 46)]) {
+            put(at, len as u32);
+            let own = || (0u32..).zip(&text[..left]).filter(|(_, c)| **c == 2).map(|(cp, _)| (cp, 1)).collect();
+            let mut refs = kind.refs.clone().unwrap_or_else(own);
+            let mut cps = kind.cps.clone();
+            if kind.whole {
+                cps.retain(|cp| (*cp as usize) < len);
+                refs.truncate(cps.len());
+                cps.truncate(refs.len());
+                cps.extend([len as u32, 0]);
+            }
+            let mut list: Vec<u8> = refs.iter().map(|r| r.0).chain([left as u32]).flat_map(u32::to_le_bytes).collect();
+            list.extend(refs.iter().flat_map(|r| r.1.to_le_bytes()));
+            let cps: Vec<u8> = cps.iter().flat_map(|cp| cp.to_le_bytes()).collect();
+            for (index, part) in [(index, list), (index + 1, cps)] {
+                put(154 + 8 * index, table.len() as u32);
+                put(158 + 8 * index, part.len() as u32);
+                table.extend(part);
+            }
+        }
+    }
+}
+
+/// Footnotes and endnotes with CPs mostly in order and references at the main text's or anywhere.
+fn arb_notes() -> impl Strategy<Value = Notes> {
+    let list = || {
+        let refs = prop_oneof![3 => Just(None), 1 => prop::collection::vec((0u32..30, 0u16..2), 0..4).prop_map(Some)];
+        let cps = (prop::collection::vec(0u32..20, 1..6), prop::bool::weighted(0.8)).prop_map(|(mut cps, in_order)| {
+            if in_order {
+                cps.sort_unstable();
+                cps.dedup();
+                // The first note starts the notes' text.
+                cps[0] = 0;
+            }
+            cps
+        });
+        (refs, cps, prop::bool::weighted(0.8)).prop_map(|(refs, cps, whole)| NoteList { refs, cps, whole })
+    };
+    (any::<[prop::sample::Index; 2]>(), [list(), list()]).prop_map(|(split, kinds)| Notes { split, kinds })
+}
+
+/// Headers and footers, and their text boxes, that take characters of a [`word97`] document's main
+/// text.
+#[derive(Debug)]
+struct Headers {
+    /// How many characters are left to the main text, and then to the headers and footers.
+    split: [prop::sample::Index; 2],
+    /// Each section's properties: whether its first page has its own headers and footers, or None
+    /// for the default ones.
+    sections: Vec<Option<bool>>,
+    /// The CPs the stories start at.
+    cps: Vec<u32>,
+    /// A CP starts each story of every section, and the last one ends where the stories do.
+    whole: bool,
+    /// Even pages have their own.
+    facing: bool,
+    /// The PlcfHdrtxbxTxt's CPs, its last one replaced with the text boxes' end, and the shapes.
+    box_cps: Vec<u32>,
+    shapes: Vec<u32>,
+    /// The PlcfSpa's anchors: a CP and a shape's identifier each.
+    anchors: Vec<(u32, u32)>,
+}
+
+impl Headers {
+    /// Writes them into the streams of a document before its notes are.
+    fn add(&self, wd: &mut Vec<u8>, table: &mut Vec<u8>) {
+        let main = u32::from_le_bytes(wd[76..80].try_into().unwrap()) as usize;
+        let left = self.split[0].index(main + 1);
+        let headers = self.split[1].index(main - left + 1);
+        let boxes = main - left - headers;
+        let dwords = |v: &[u32]| v.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+        // The sections, and their properties: a Sepx with sprmSFTitlePage.
+        let mut sections = dwords(&(0..=self.sections.len() as u32).collect::<Vec<_>>());
+        for title_page in &self.sections {
+            let at = title_page.map_or(u32::MAX, |_| wd.len() as u32);
+            if let Some(on) = title_page {
+                wd.extend([3, 0, 0x0A, 0x30, u8::from(*on)]);
+            }
+            sections.extend([&[0; 2][..], &at.to_le_bytes(), &[0; 6]].concat());
+        }
+        let mut cps = self.cps.clone();
+        if self.whole {
+            cps.resize(6 * (self.sections.len() + 1), 0);
+            cps.iter_mut().for_each(|cp| *cp %= headers as u32 + 1);
+            cps.sort_unstable();
+            cps[0] = 0;
+            cps.extend([headers as u32, 0]);
+        }
+        let mut box_cps = self.box_cps.clone();
+        box_cps.retain(|cp| (*cp as usize) < boxes);
+        box_cps.push(boxes as u32);
+        let mut texts = dwords(&box_cps);
+        for shape in self.shapes.iter().take(box_cps.len() - 1) {
+            texts.extend([&[0; 14][..], &shape.to_le_bytes(), &[0; 4]].concat());
+        }
+        let mut anchors = dwords(&self.anchors.iter().map(|a| a.0).chain([headers as u32]).collect::<Vec<_>>());
+        for (_, shape) in &self.anchors {
+            anchors.extend([&shape.to_le_bytes()[..], &[0; 22]].concat());
+        }
+        let mut put = |at: usize, v: u32| wd[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        // ccpText, ccpFtn, ccpHdd and ccpHdrTxbx.
+        put(76, left as u32);
+        put(80, 0);
+        put(84, headers as u32);
+        put(104, boxes as u32);
+        for (index, part) in [(6, sections), (11, dwords(&cps)), (31, vec![u8::from(self.facing); 4]), (41, anchors), (58, texts)] {
+            put(154 + 8 * index, table.len() as u32);
+            put(158 + 8 * index, part.len() as u32);
+            table.extend(part);
+        }
+    }
+}
+
+/// Headers and footers of up to three sections, with CPs mostly in order.
+fn arb_headers() -> impl Strategy<Value = Headers> {
+    let sections = prop::collection::vec(prop::option::of(any::<bool>()), 1..4);
+    let stories = (prop::collection::vec(0u32..60, 1..26), prop::bool::weighted(0.8), any::<bool>());
+    let box_cps = prop::collection::vec(0u32..30, 1..6).prop_map(|mut cps| {
+        cps.sort_unstable();
+        cps.dedup();
+        // The first text box starts the text boxes' text.
+        cps[0] = 0;
+        cps
+    });
+    let boxes = (box_cps, prop::collection::vec(0u32..4, 6), prop::collection::vec((0u32..30, 0u32..4), 0..4));
+    (any::<[prop::sample::Index; 2]>(), sections, stories, boxes).prop_map(|(split, sections, (cps, whole, facing), (box_cps, shapes, anchors))| {
+        Headers { split, sections, cps, whole, facing, box_cps, shapes, anchors }
+    })
+}
+
 /// A well-formed paragraph, or a table row of two such paragraphs.
 fn arb_docx_paragraph() -> impl Strategy<Value = String> {
+    // The table has two such rows, whose cells may say that they are merged, in agreement with each other
+    // or not.
+    let merge = prop::sample::select(vec![
+        "",
+        "<w:vMerge w:val=\"restart\"/>",
+        "<w:vMerge/>",
+        "<w:hMerge w:val=\"restart\"/>",
+        "<w:hMerge/>",
+        "<w:gridSpan w:val=\"4294967295\"/><w:vMerge w:val=\"x\"/>",
+        "<w:cellDel/><w:vMerge w:val=\"restart\"/>",
+    ]);
+    let cell = (merge, arb_docx_para()).prop_map(|(merge, para)| format!("<w:tc><w:tcPr>{merge}</w:tcPr>{para}</w:tc>"));
+    let skipped =
+        prop::sample::select(vec!["", "<w:trPr><w:gridBefore w:val=\"1\"/></w:trPr>", "<w:trPr><w:gridBefore w:val=\"4294967295\"/></w:trPr>"]);
+    let row = (skipped, prop::collection::vec(cell, 2)).prop_map(|(skipped, cells)| format!("<w:tr>{skipped}{}</w:tr>", cells.concat()));
     prop_oneof![
         3 => arb_docx_para(),
-        1 => (arb_docx_para(), arb_docx_para()).prop_map(|(a, b)| format!("<w:tbl><w:tr><w:tc>{a}</w:tc><w:tc>{b}</w:tc></w:tr></w:tbl>")),
+        1 => prop::collection::vec(row, 2).prop_map(|rows| format!("<w:tbl>{}</w:tbl>", rows.concat())),
     ]
 }
 
@@ -522,6 +809,7 @@ fn arb_docx_para() -> impl Strategy<Value = String> {
         1 => arb_docx_picture(),
         1 => arb_docx_group(),
         2 => arb_docx_note_mark(),
+        2 => arb_docx_symbol(),
     ];
     (leaves(), prop::collection::vec((leaves(), inside), 0..6)).prop_map(|(ppr, runs)| {
         let runs: String = runs.iter().map(|(rpr, inside)| format!("<w:r><w:rPr>{}</w:rPr>{inside}</w:r>", rpr.concat())).collect();
@@ -538,6 +826,14 @@ fn arb_docx_note_mark() -> impl Strategy<Value = String> {
         3 => (kind(), arb_docx_note_id(), custom).prop_map(|(kind, id, custom)| format!("<w:{kind}Reference{custom} w:id=\"{id}\"/>")),
         1 => kind().prop_map(|kind| format!("<w:{kind}Ref/>")),
     ]
+}
+
+/// A symbol of a font that is known, in the font table, in neither or without a name, with any code
+/// or one that can't be read.
+fn arb_docx_symbol() -> impl Strategy<Value = String> {
+    let font = prop::sample::select(vec!["Wingdings", "Marks", "Arial", ""]);
+    let code = prop_oneof![6 => any::<u16>().prop_map(|c| format!("{c:04X}")), 2 => (0x20u8..).prop_map(|c| format!("{c:X}")), 1 => "[0-9G+]{0,6}"];
+    (font, code).prop_map(|(font, code)| format!("<w:sym w:font=\"{font}\" w:char=\"{code}\"/>"))
 }
 
 /// The id of a note, in or out of range.
@@ -570,6 +866,70 @@ fn arb_docx_notes(kind: &'static str) -> impl Strategy<Value = String> {
     ]
 }
 
+/// The ends of the document's sections, what its header and its footer hold, and its settings. The
+/// sections refer to the two and to parts that are missing or something else, for any pages.
+fn arb_docx_headers() -> impl Strategy<Value = (String, String, String, &'static str)> {
+    let kind = prop::sample::select(vec!["header", "footer"]);
+    let page = prop::sample::select(vec![" w:type=\"first\"", " w:type=\"default\"", " w:type=\"even\"", " w:type=\"x\"", ""]);
+    let id = prop::sample::select(vec!["rIdH", "rIdF", "rIdH", "rIdF", "rIdGone", "rIdMain", "rId1", "rId3", "none", ""]);
+    let reference = (kind, page, id).prop_map(|(kind, page, id)| format!("<w:{kind}Reference{page} r:id=\"{id}\"/>"));
+    let title = prop::sample::select(vec!["", "<w:titlePg/>", "<w:titlePg w:val=\"0\"/>"]);
+    let section = (prop::collection::vec(reference, 0..6), title)
+        .prop_map(|(references, title)| format!("<w:sectPr>{}{title}</w:sectPr>", references.concat()));
+    let sections = (prop::collection::vec(section.clone(), 0..3), section).prop_map(|(ends, last)| {
+        let ends: String = ends.iter().map(|end| format!("<w:p><w:pPr>{end}</w:pPr></w:p>")).collect();
+        format!("{ends}{last}")
+    });
+    let inside = || {
+        prop_oneof![
+            1 => prop::collection::vec(arb_docx_token(), 0..20).prop_map(|v| v.concat()),
+            6 => prop::collection::vec(arb_docx_paragraph(), 0..3).prop_map(|v| v.concat()),
+        ]
+    };
+    let settings = prop::sample::select(vec![
+        "",
+        "<w:evenAndOddHeaders/>",
+        "<w:evenAndOddHeaders w:val=\"off\"/>",
+        "<w:evenAndOddHeaders>",
+        "<w:displayBackgroundShape/>",
+        "<w:displayBackgroundShape/><w:evenAndOddHeaders/>",
+    ]);
+    (sections, inside(), inside(), settings)
+}
+
+/// Up to three picture bullets, whose numbers can be the same; a page background of a color, a VML fill
+/// or a drawing; and a fill of the theme: none, or a picture stretched or in tiles.
+fn arb_docx_bullets() -> impl Strategy<Value = (String, String, String)> {
+    let number = prop::sample::select(vec!["0", "1", "2", "4294967295", "-1", "x"]);
+    let bullet = (number, arb_docx_picture(), any::<bool>()).prop_map(|(n, p, alternate)| {
+        let bullet = format!("<w:numPicBullet w:numPicBulletId=\"{n}\">{p}</w:numPicBullet>");
+        if alternate {
+            format!("<mc:AlternateContent><mc:Choice>{bullet}</mc:Choice><mc:Fallback>{bullet}</mc:Fallback></mc:AlternateContent>")
+        } else {
+            bullet
+        }
+    });
+    let color = || prop::sample::select(vec!["", "FFFFFF", "C0504D", "auto", "white [3212]", "#", "\u{E9}"]);
+    let inside = prop_oneof![
+        Just(String::new()),
+        arb_docx_picture(),
+        (color(), prop::sample::select(vec!["", "solid", "frame", "x"]))
+            .prop_map(|(color, kind)| format!("<v:background fillcolor=\"{color}\"><v:fill r:id=\"rId1\" type=\"{kind}\"/></v:background>")),
+    ];
+    let background = prop_oneof![
+        1 => Just(String::new()),
+        3 => (color(), color(), inside)
+            .prop_map(|(color, theme, inside)| format!("<w:background w:color=\"{color}\" w:themeColor=\"{theme}\">{inside}</w:background>")),
+    ];
+    let mode = prop::sample::select(vec!["", "<a:stretch/>", "<a:tile/>"]);
+    let theme = (prop::sample::select(vec!["rId1", "rId2", "rId3", "none", ""]), mode)
+        .prop_map(|(id, mode)| if id.is_empty() { String::new() } else { format!("<a:blipFill><a:blip r:embed=\"{id}\"/>{mode}</a:blipFill>") });
+    (prop::collection::vec(bullet, 0..4).prop_map(|b| b.concat()), background, theme)
+}
+
+/// The relationships of the parts that [`arb_docx_headers`] refers to.
+const DOCX_HEADER_RELS: &str = r#"<Relationship Id="rIdH" Type="header" Target="header1.xml"/><Relationship Id="rIdF" Type="footer" Target="footer1.xml"/><Relationship Id="rIdGone" Type="header" Target="header2.xml"/><Relationship Id="rIdMain" Type="header" Target="document.xml"/>"#;
+
 /// The namespaces of the drawings [`arb_docx_picture`] and [`arb_docx_group`] make.
 const DOCX_PICTURE_NS: &str = r#"xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:v="urn:schemas-microsoft-com:vml" xmlns:wpg="http://schemas.microsoft.com/office/word/2010/wordprocessingGroup" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape""#;
 
@@ -587,32 +947,211 @@ fn bmp() -> Vec<u8> {
     out
 }
 
+/// A record of a Word 97-2003 document's drawings: its instance, type and body.
+fn drawing_record(instance: u16, kind: u16, body: &[u8]) -> Vec<u8> {
+    [&(instance << 4).to_le_bytes()[..], &kind.to_le_bytes(), &(body.len() as u32).to_le_bytes(), body].concat()
+}
+
+/// A property of a shape and its value, in or out of range.
+fn arb_doc_property() -> impl Strategy<Value = (u16, i32)> {
+    (
+        prop::sample::select(vec![0x4104u16, 0x4104, 0x4104, 0x0004, 0x0100, 0x0101, 0x0102, 0x0103, 0x0106, 0x03BF, 0x4186, 0x410F]),
+        prop::sample::select(vec![0, 1, 0x4000, 0x1_0000, 0x5A_0000, -0x8000, 0x2_0002, i32::MAX, i32::MIN]),
+    )
+}
+
+/// A picture's file whose headers and compression say what its bytes are or not.
+fn arb_doc_file() -> impl Strategy<Value = Vec<u8>> {
+    let kind = prop::sample::select(vec![0xF01Au16, 0xF01B, 0xF01C, 0xF01D, 0xF01E, 0xF01F, 0xF029]);
+    (kind, any::<bool>(), 0u8..4).prop_map(|(kind, two, form)| {
+        let ids = vec![0; if two { 32 } else { 16 }];
+        let image = bmp();
+        let body = if kind > 0xF01C {
+            // A tag, then an image with or without its file header.
+            [&[0xFF][..], if form == 0 { &image[..] } else { &image[14..] }].concat()
+        } else {
+            let mut packed = flate2::write::ZlibEncoder::new(vec![], flate2::Compression::fast());
+            std::io::Write::write_all(&mut packed, &image).unwrap();
+            let packed = if form == 0 { image.clone() } else { packed.finish().unwrap() };
+            let (size, compression) = [(78u32, 0xFE), (78, 0), (77, 0), (u32::MAX, 0)][usize::from(form)];
+            [&size.to_le_bytes()[..], &[0; 24], &(packed.len() as u32).to_le_bytes(), &[compression, 0xFE], &packed].concat()
+        };
+        let blip = drawing_record(u16::from(two), kind, &[ids, body].concat());
+        // Half of them inside an FBSE.
+        if form % 2 == 0 { blip } else { drawing_record(0, 0xF007, &[&[0; 36][..], &blip].concat()) }
+    })
+}
+
+/// The shape with the identifier `id`, the flags `flags` and `properties`, and a file it holds itself.
+fn doc_shape(id: u32, flags: u8, properties: &[(u16, i32)], held: Option<&[u8]>) -> Vec<u8> {
+    let held_property = held.map(|file| (0xC104u16, file.len() as i32));
+    let all = properties.iter().copied().chain(held_property);
+    let entries: Vec<u8> = all.flat_map(|(id, op)| [&id.to_le_bytes()[..], &op.to_le_bytes()].concat()).collect();
+    let table = [&entries[..], held.unwrap_or_default()].concat();
+    let shape = drawing_record(75, 0xF00A, &[id, u32::from(flags)].map(u32::to_le_bytes).concat());
+    drawing_record(0, 0xF004, &[shape, drawing_record((entries.len() / 6) as u16, 0xF00B, &table)].concat())
+}
+
+/// The drawing of a [`word97`] document's main text.
+#[derive(Debug)]
+struct DocDrawing {
+    /// The BLIP store's files, before one that is in the WordDocument stream.
+    store: Vec<Vec<u8>>,
+    delayed: Vec<u8>,
+    shapes: Vec<Vec<u8>>,
+    /// Bytes of it that are changed.
+    changes: Vec<(prop::sample::Index, u8)>,
+}
+
+impl DocDrawing {
+    /// Writes it into the streams of a document whose text is `text`, and a shape for each anchor of
+    /// the text if `anchors`.
+    fn add(&self, wd: &mut Vec<u8>, table: &mut Vec<u8>, text: &str, anchors: bool) {
+        let place = wd.len() as u32;
+        wd.extend(&self.delayed);
+        let delayed = drawing_record(0, 0xF007, &[&[0; 28][..], &place.to_le_bytes(), &[0; 4]].concat());
+        let store = drawing_record(0, 0xF001, &[self.store.concat(), delayed].concat());
+        let shapes = drawing_record(0, 0xF002, &drawing_record(0, 0xF003, &self.shapes.concat()));
+        // The headers and footers and the main text have the same shapes.
+        let mut content = [&drawing_record(0, 0xF000, &store)[..], &[1], &shapes, &[0], &shapes].concat();
+        for (at, byte) in &self.changes {
+            let at = at.index(content.len());
+            content[at] = *byte;
+        }
+        let mut parts = vec![(50, content)];
+        if anchors {
+            let places: Vec<u32> = (0u32..).zip(text.chars()).filter(|(_, c)| *c == '\u{8}').map(|(at, _)| at).collect();
+            let last = text.chars().count() as u32;
+            let mut spa: Vec<u8> = places.iter().copied().chain([last]).flat_map(u32::to_le_bytes).collect();
+            for (shape, _) in (0u32..4).cycle().zip(&places) {
+                spa.extend([shape, 0, 0, 1440, 720].map(u32::to_le_bytes).concat());
+                spa.extend([0; 6]);
+            }
+            parts.push((40, spa));
+        }
+        for (index, part) in parts {
+            let pair = [table.len() as u32, part.len() as u32].map(u32::to_le_bytes).concat();
+            wd[154 + 8 * index..162 + 8 * index].copy_from_slice(&pair);
+            table.extend(part);
+        }
+    }
+}
+
+/// A drawing whose shapes, in groups or not, show files of the store, of their own or none.
+fn arb_doc_drawing() -> impl Strategy<Value = DocDrawing> {
+    let properties = prop::collection::vec(arb_doc_property(), 0..5);
+    let held = prop::option::weighted(0.2, arb_doc_file());
+    let shape = (0u32..4, any::<u8>(), properties, held, prop::bool::weighted(0.2)).prop_map(|(id, flags, properties, held, group)| {
+        let shape = doc_shape(id, flags, &properties, held.as_deref());
+        if group { drawing_record(0, 0xF003, &shape) } else { shape }
+    });
+    (
+        prop::collection::vec(arb_doc_file(), 0..3),
+        arb_doc_file(),
+        prop::collection::vec(shape, 1..6),
+        prop::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 0..3),
+    )
+        .prop_map(|(store, delayed, shapes, changes)| DocDrawing { store, delayed, shapes, changes })
+}
+
+/// A `Data` stream of one picture: a shape with properties in and out of range and files of
+/// [`arb_doc_file`], some bytes of it changed.
+fn arb_doc_picture() -> impl Strategy<Value = Vec<u8>> {
+    (
+        prop::sample::select(vec![0x64u16, 0x64, 0x66, 8]),
+        any::<[i16; 4]>(),
+        any::<u8>(),
+        prop::collection::vec(arb_doc_property(), 0..6),
+        prop::collection::vec(arb_doc_file(), 0..3),
+        prop::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 0..3),
+    )
+        .prop_map(|(mm, sizes, flags, properties, files, changes)| {
+            let shape = doc_shape(1024, flags, &properties, None);
+            let name = if mm == 0x66 { b"\x05a.png".to_vec() } else { vec![] };
+            let rest = [name, shape, files.concat()].concat();
+            let mut data = (0x44 + rest.len() as u32).to_le_bytes().to_vec();
+            data.extend([0x44, 0]);
+            data.extend(mm.to_le_bytes());
+            data.extend([0; 20]);
+            data.extend(sizes.iter().flat_map(|v| v.to_le_bytes()));
+            data.resize(0x44, 0);
+            data.extend(rest);
+            for (at, byte) in changes {
+                let at = at.index(data.len());
+                data[at] = byte;
+            }
+            data
+        })
+}
+
 /// A picture of the package's image parts or of another relationship: a drawing, a VML shape (a
 /// picture's or an embedded object's) or both as alternate content, its size, crop, turn and flip
-/// in or out of range.
+/// in or out of range, or the fill of a shape of either kind, with an opacity or without.
 fn arb_docx_picture() -> impl Strategy<Value = String> {
+    let alpha = || {
+        prop::sample::select(vec![
+            "",
+            "<a:alphaModFix/>",
+            "<a:alphaModFix amt=\"35000\"/>",
+            "<a:alphaModFix amt=\"50%\"/><a:alphaModFix amt=\"-1e300\"/>",
+            "<a:alphaModFix amt=\"99999999999\"/>",
+            "<a:alphaModFix amt=\"NaN\"/>",
+        ])
+    };
     let id = prop::sample::select(vec!["rId1", "rId2", "rId3", "rId4", "none", ""]);
     let length = || prop::sample::select(vec!["127000", "0", "-5", "9999999999999", "2in", "1e999", "x"]);
     let part = || prop::sample::select(vec!["0", "25000", "50%", "100000", "-900000", "99999999999", "x"]);
     let turn = prop::sample::select(vec!["0", "5400000", "123456", "-99999999999999", "1e999"]);
-    let drawing = (id.clone(), any::<bool>(), (length(), length()), (part(), part(), part(), part()), turn, any::<bool>()).prop_map(
-        |(id, anchored, (cx, cy), (l, t, r, b), turn, flip)| {
+    let image = || (id.clone(), alpha()).prop_map(|(id, alpha)| format!("<a:blip r:embed=\"{id}\">{alpha}</a:blip>"));
+    let drawing = (image(), any::<bool>(), (length(), length()), (part(), part(), part(), part()), turn.clone(), any::<bool>()).prop_map(
+        |(image, anchored, (cx, cy), (l, t, r, b), turn, flip)| {
             let kind = if anchored { "anchor" } else { "inline" };
             format!(
-                "<w:drawing><wp:{kind}><wp:extent cx=\"{cx}\" cy=\"{cy}\"/><a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed=\"{id}\"/>\
+                "<w:drawing><wp:{kind}><wp:extent cx=\"{cx}\" cy=\"{cy}\"/><a:graphic><a:graphicData><pic:pic><pic:blipFill>{image}\
                  <a:srcRect l=\"{l}\" t=\"{t}\" r=\"{r}\" b=\"{b}\"/></pic:blipFill><pic:spPr><a:xfrm rot=\"{turn}\" flipH=\"{flip}\">\
                  <a:ext cx=\"{cy}\" cy=\"{cx}\"/></a:xfrm></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:{kind}></w:drawing>"
             )
         },
     );
+    // The fill of a shape, with text in it or not: stretched over part of the shape or past it, tiled,
+    // or that of the group around it.
+    let mode = prop::sample::select(vec!["stretch", "tile", ""]);
+    let rect = || (part(), part(), part(), part()).prop_map(|(l, t, r, b)| format!("l=\"{l}\" t=\"{t}\" r=\"{r}\" b=\"{b}\""));
+    let filled = (image(), (length(), length()), rect(), rect(), mode, turn, any::<(bool, bool, bool)>()).prop_map(
+        |(image, (cx, cy), source, rect, mode, turn, (fixed, own, text))| {
+            let mode = if mode.is_empty() { String::new() } else { format!("<a:{mode}><a:fillRect {rect}/></a:{mode}>") };
+            // One without a fill of its own has the theme's.
+            let (fill, style) = match (own, fixed) {
+                (true, _) => (format!("<a:blipFill rotWithShape=\"{fixed}\">{image}<a:srcRect {source}/>{mode}</a:blipFill>"), ""),
+                (false, true) => ("<a:grpFill/>".to_string(), ""),
+                (false, false) => (String::new(), "<wps:style><a:fillRef idx=\"1001\"/></wps:style>"),
+            };
+            let text = if text { "<wps:txbx><w:txbxContent><w:p><w:r><w:t>text</w:t></w:r></w:p></w:txbxContent></wps:txbx>" } else { "" };
+            format!(
+                "<w:drawing><wp:inline><wp:extent cx=\"{cx}\" cy=\"{cy}\"/><a:graphic><a:graphicData><wps:wsp><wps:spPr><a:xfrm rot=\"{turn}\">\
+                 <a:ext cx=\"{cy}\" cy=\"{cx}\"/></a:xfrm>{fill}</wps:spPr>{style}{text}</wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing>"
+            )
+        },
+    );
+    let drawing = prop_oneof![2 => drawing, 1 => filled];
     let side = || prop::sample::select(vec!["72pt", "1in", "96", "-3px", "1e999", "auto"]);
     let crop = prop::sample::select(vec!["0", "16384f", ".5", "120%", "-1e300", "x"]);
     let holder = prop::sample::select(vec!["pict", "object"]);
+    let kind = prop::sample::select(vec!["frame", "tile", "pattern", "solid"]);
+    let vml_filled = (id.clone(), side(), side(), kind, side(), (crop.clone(), crop.clone()), any::<bool>()).prop_map(
+        |(id, w, h, kind, turn, (size, opacity), rotate)| {
+            format!(
+                "<w:pict><v:oval style=\"width:{w};height:{h};rotation:{turn}\"><v:fill r:id=\"{id}\" type=\"{kind}\" size=\"0,{size}\" opacity=\"{opacity}\" \
+                 rotate=\"{rotate}\"/></v:oval></w:pict>"
+            )
+        },
+    );
     let vml = (id, side(), side(), crop, side(), holder).prop_map(|(id, w, h, crop, turn, holder)| {
         format!(
             "<w:{holder}><v:shape style=\"width:{w};height:{h};rotation:{turn};flip:x y\"><v:imagedata r:id=\"{id}\" cropleft=\"{crop}\"/></v:shape></w:{holder}>"
         )
     });
+    let vml = prop_oneof![2 => vml, 1 => vml_filled];
     prop_oneof![
         drawing.clone(),
         vml.clone(),
@@ -622,19 +1161,60 @@ fn arb_docx_picture() -> impl Strategy<Value = String> {
     ]
 }
 
-/// Pictures and text boxes in up to four levels of DrawingML or VML groups, embedded objects or text
-/// boxes in the text of text boxes, the groups' sizes, units, turns and flips in or out of range.
+/// The DrawingML text of a shape in a locked canvas: runs, breaks and fields of paragraphs at a level of
+/// the shape's list styles, with properties in or out of range.
+fn arb_docx_shape_text() -> impl Strategy<Value = String> {
+    let run = prop::sample::select(vec![
+        "sz=\"1800\" b=\"1\"",
+        "sz=\"-5\" i=\"x\"",
+        "sz=\"1e300\" baseline=\"-1e300%\"",
+        "u=\"sng\" strike=\"dblStrike\" cap=\"small\"",
+        "",
+    ]);
+    let font = prop::sample::select(vec!["+mn-lt", "+mj-lt", "", "Arial"]);
+    let value = || prop::sample::select(vec!["457200", "-99999999999999", "1e308", "2in", "x"]);
+    let level = prop::sample::select(vec!["0", "1", "8", "9", "-1", "99999999999999999999"]);
+    let part = prop::sample::select(vec!["r", "fld", "br", "pPr"]);
+    (run, font, (value(), value(), value()), level, part, "[a-z \n]{0,6}").prop_map(|(run, font, (margin, indent, space), level, part, text)| {
+        let paragraph = format!("lvl=\"{level}\" marL=\"{margin}\" indent=\"{indent}\" algn=\"just\" rtl=\"1\"");
+        let props = format!("{run}><a:solidFill><a:srgbClr val=\"0{level}FF00\"/></a:solidFill><a:latin typeface=\"{font}\"/>");
+        format!(
+            "<a:sp><a:txSp><a:txBody><a:lstStyle><a:defPPr {paragraph}/><a:lvl{level}pPr><a:spcBef><a:spcPts val=\"{space}\"/></a:spcBef>\
+             <a:defRPr {props}</a:defRPr></a:lvl{level}pPr></a:lstStyle><a:p><a:pPr {paragraph}/><a:r><a:t>{text}</a:t></a:r>\
+             <a:{part}><a:rPr {props}</a:rPr><a:t>{text}</a:t></a:{part}><a:endParaRPr {props}</a:endParaRPr></a:p><a:p/></a:txBody></a:txSp></a:sp>"
+        )
+    })
+}
+
+/// A DrawingML table: up to three rows of up to three cells, blank ones and merged ones among them, their
+/// marks in agreement with each other or not.
+fn arb_docx_shape_table() -> impl Strategy<Value = String> {
+    let merge = prop::sample::select(vec!["", "gridSpan=\"2\"", "rowSpan=\"-9\"", "hMerge=\"1\"", "vMerge=\"true\"", "hMerge=\"1\" vMerge=\"x\""]);
+    let align = prop::sample::select(vec!["ctr", "r", "x"]);
+    let cell = (merge, align, prop::option::of("[a-z \n]{0,4}")).prop_map(|(merge, align, text)| {
+        let body = text.map(|t| format!("<a:txBody><a:p/><a:p><a:pPr algn=\"{align}\"/><a:r><a:t>{t}</a:t></a:r><a:br/></a:p></a:txBody>"));
+        format!("<a:tc {merge}>{}</a:tc>", body.unwrap_or_default())
+    });
+    let row = prop::collection::vec(cell, 0..4).prop_map(|cells| format!("<a:tr>{}</a:tr>", cells.concat()));
+    prop::collection::vec(row, 0..4).prop_map(|rows| {
+        let table = format!("<a:tbl><a:tblPr/>{}</a:tbl>", rows.concat());
+        format!("<a:graphicFrame><a:graphic><a:graphicData>{table}</a:graphicData></a:graphic></a:graphicFrame>")
+    })
+}
+
+/// Pictures, tables and text boxes in up to four levels of DrawingML or VML groups, locked canvases, embedded
+/// objects or text boxes in the text of text boxes, the groups' sizes, units, turns and flips in or out of range.
 fn arb_docx_group() -> impl Strategy<Value = String> {
     let leaves = (arb_docx_leaf(), arb_docx_leaf(), arb_docx_leaf());
     let text = leaves.prop_map(|(ppr, rpr, t)| {
         format!("<w:txbxContent><w:p><w:pPr>{ppr}</w:pPr><w:r><w:rPr>{rpr}</w:rPr><w:t>{t}</w:t></w:r></w:p></w:txbxContent>")
     });
-    prop_oneof![arb_docx_picture(), text].prop_recursive(4, 16, 3, |inside| {
+    prop_oneof![arb_docx_picture(), text, arb_docx_shape_text(), arb_docx_shape_table()].prop_recursive(4, 16, 3, |inside| {
         let length = || prop::sample::select(vec!["127000", "0", "-5", "9999999999999", "2in", "1e999", "x"]);
         let turn = prop::sample::select(vec!["0", "5400000", "-99999999999999", "1e308"]);
         let units = prop::sample::select(vec!["1000,1000", "21600", "0,-1", "1e-300,1e300", "x"]);
         let shapes = prop::collection::vec(inside, 1..3).prop_map(|s| s.concat());
-        (0..4, (length(), length(), length(), length()), turn, any::<bool>(), units, shapes).prop_map(
+        (0..5, (length(), length(), length(), length()), turn, any::<bool>(), units, shapes).prop_map(
             |(kind, (cx, cy, across, down), turn, flip, units, shapes)| match kind {
                 0 => format!(
                     "<w:drawing><wp:anchor><a:graphic><a:graphicData><wpg:wgp><wpg:grpSpPr><a:xfrm rot=\"{turn}\" flipV=\"{flip}\"><a:ext cx=\"{cx}\" cy=\"{cy}\"/>\
@@ -642,6 +1222,12 @@ fn arb_docx_group() -> impl Strategy<Value = String> {
                 ),
                 1 => format!("<w:pict><v:group style=\"width:{cx};height:{cy};rotation:{turn};flip:y\" coordsize=\"{units}\">{shapes}</v:group></w:pict>"),
                 2 => format!("<w:object>{shapes}</w:object>"),
+                3 => format!(
+                    "<w:drawing><wp:inline><a:graphic><a:graphicData><lc:lockedCanvas xmlns:lc=\"http://schemas.openxmlformats.org/drawingml/2006/lockedCanvas\">\
+                     <a:grpSpPr><a:xfrm rot=\"{turn}\"><a:ext cx=\"{cx}\" cy=\"{cy}\"/><a:chExt cx=\"{across}\" cy=\"{down}\"/></a:xfrm></a:grpSpPr>\
+                     <a:pic><a:blipFill><a:blip r:embed=\"rId1\"/></a:blipFill><a:spPr><a:xfrm><a:ext cx=\"{cy}\" cy=\"{cx}\"/></a:xfrm></a:spPr></a:pic>\
+                     {shapes}</lc:lockedCanvas></a:graphicData></a:graphic></wp:inline></w:drawing>"
+                ),
                 _ => format!("<w:pict><v:shape><v:textbox><w:txbxContent><w:p><w:r>{shapes}</w:r></w:p></w:txbxContent></v:textbox></v:shape></w:pict>"),
             },
         )
@@ -679,12 +1265,14 @@ fn arb_docx_list() -> impl Strategy<Value = String> {
     let text = prop::sample::select(vec!["%1.", "%2.", "%1.%2.%3", "%9%0%", "", "o", "\u{F0B7}", "&#10;%1)&#9;", "\u{2713}"]);
     let suffix = prop::sample::select(vec!["tab", "space", "nothing"]);
     let leaves = || prop::collection::vec(arb_docx_leaf(), 0..3).prop_map(|l| l.concat());
-    let level = ((value(), value(), value()), format, text, suffix, any::<bool>(), leaves(), leaves()).prop_map(
-        |((index, start, restart), format, text, suffix, legal, ppr, rpr)| {
+    let bullet = prop::option::of(value());
+    let level = ((value(), value(), value()), format, text, (suffix, bullet), any::<bool>(), leaves(), leaves()).prop_map(
+        |((index, start, restart), format, text, (suffix, bullet), legal, ppr, rpr)| {
+            let bullet = bullet.map(|n| format!("<w:lvlPicBulletId w:val=\"{n}\"/>")).unwrap_or_default();
             let legal = if legal { "<w:isLgl/><w:lvlJc w:val=\"right\"/>" } else { "" };
             format!(
                 "<w:lvl w:ilvl=\"{index}\"><w:start w:val=\"{start}\"/><w:numFmt w:val=\"{format}\"/><w:lvlRestart w:val=\"{restart}\"/>\
-                 <w:pStyle w:val=\"S\"/>{legal}<w:suff w:val=\"{suffix}\"/><w:lvlText w:val=\"{text}\"/><w:pPr>{ppr}</w:pPr><w:rPr>{rpr}</w:rPr></w:lvl>"
+                 <w:pStyle w:val=\"S\"/>{legal}<w:suff w:val=\"{suffix}\"/><w:lvlText w:val=\"{text}\"/>{bullet}<w:pPr>{ppr}</w:pPr><w:rPr>{rpr}</w:rPr></w:lvl>"
             )
         },
     );
@@ -746,7 +1334,10 @@ fn arb_docx_leaf() -> impl Strategy<Value = String> {
 
 /// Control words the RTF reader knows, and one it doesn't.
 const RTF_WORDS: &str = "par line pard plain b i ul ulnone fs f cf u uc qc qj li fi sb sa rtlpar cell row tab fonttbl colortbl red blue \
-                         pict bin deff super sub up dn scaps caps ansicpg mac stylesheet upr ud zzunknown";
+                         pict bin deff super sub up dn scaps caps ansi ansicpg mac pc pca fcharset cpg stylesheet upr ud \
+                         footnote ftnalt chftn v header headerl \
+                         headerr headerf footer footerf facingp titlepg sectd sect deleted revised chpgn field fldinst \
+                         fldrslt listtext pntext zzunknown";
 
 /// A piece of an RTF file: a brace, a control word the reader knows or doesn't (with a parameter
 /// in or out of range, or none), a control symbol, text or raw bytes.
@@ -763,6 +1354,9 @@ fn arb_rtf_token() -> impl Strategy<Value = Vec<u8>> {
         Just(b"\\*".to_vec()),
         Just(b";".to_vec()),
         (words, param, any::<bool>()).prop_map(word),
+        // Code pages the reader knows, with lead and trail bytes of the double-byte ones.
+        prop::sample::select(vec!["\\ansicpg932 ", "\\ansicpg1251 ", "\\fcharset128 ", "\\fcharset0 ", "\\cpg950 ", "\\'93", "\\'93\\'fa"])
+            .prop_map(|s| s.as_bytes().to_vec()),
         prop::sample::select(vec!["\\'e9", "\\'9", "\\~", "\\-", "\\_", "\\\\", "\\{", "\\}", "\\\r\n", "\\|"]).prop_map(|s| s.as_bytes().to_vec()),
         "[a-z ]{0,6}".prop_map(String::into_bytes),
         prop::collection::vec(any::<u8>(), 0..4),

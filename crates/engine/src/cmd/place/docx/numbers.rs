@@ -41,8 +41,9 @@
 
 use vectorcraft_doc::text::NumberStyle;
 
+use super::headers::section_ends;
 use super::lists::{self, Format};
-use super::{Archive, El, MAX_DEPTH, Room, attr, child, local, reason, relationship};
+use super::{Archive, El, Room, attr, child, local, relationship};
 
 /// The styles of the footnotes and of the endnotes without a format, or with only ones VectorCraft
 /// doesn't have.
@@ -68,7 +69,7 @@ struct Given {
 
 /// The properties one level, the document or a section, gives the notes of one kind.
 #[derive(Clone, Copy, Default)]
-struct Properties {
+pub(super) struct Properties {
     format: Option<Given>,
     start: Option<u16>,
     restart: Option<Restart>,
@@ -77,7 +78,7 @@ struct Properties {
 impl Properties {
     /// The properties that `n`, a `w:settings` or a `w:sectPr`, holds for the footnotes and for the
     /// endnotes.
-    fn of(n: Option<&El>) -> [Self; 2] {
+    pub(super) fn of(n: Option<&El>) -> [Self; 2] {
         ["footnotePr", "endnotePr"].map(|name| {
             let Some(n) = n.and_then(|n| child(n, name)) else { return Self::default() };
             let value = |name: &str| child(n, name).and_then(|c| attr(c, "val")).map(str::trim);
@@ -175,28 +176,22 @@ pub(super) struct Numbering<'a> {
 /// The numbering of the document whose main part `main` is `doc`. The settings part takes its bytes
 /// from `room`.
 pub(super) fn read<'a>(zip: &Archive, main: &str, doc: &'a El, room: &mut Room, cmd: &str) -> Numbering<'a> {
-    let (settings, unread) = match settings(zip, main, room, cmd) {
-        Ok(settings) => (settings, None),
-        Err(why) => (None, Some(why)),
+    let (document, unread) = match room.settings(zip, main, cmd) {
+        Ok(settings) => (settings.notes, None),
+        // A settings part that the package doesn't have gives the notes no numbers.
+        Err(_) if relationship(zip, main, "settings", cmd).is_ok_and(|name| name.is_some_and(|name| !zip.contains(&name))) => Default::default(),
+        Err(why) => (Default::default(), Some(why)),
     };
-    Numbering { sections: sections(doc, Properties::of(settings.as_ref())), unread, ..Numbering::default() }
-}
-
-/// The settings part; None when the package has none. An error is why it can't be read.
-fn settings(zip: &Archive, main: &str, room: &mut Room, cmd: &str) -> Result<Option<El>, String> {
-    let folder = main.rfind('/').and_then(|i| main.get(..=i)).unwrap_or_default();
-    let name = relationship(zip, main, "settings", cmd).map_err(reason)?.unwrap_or_else(|| format!("{folder}settings.xml"));
-    if !zip.contains(&name) {
-        return Ok(None);
-    }
-    room.read(zip, &name, &["settings"], "the document's settings", cmd).map(Some)
+    Numbering { sections: sections(doc, document), unread, ..Numbering::default() }
 }
 
 /// The sections of the main part `doc`, whose settings give the properties `document`.
 fn sections(doc: &El, document: [Properties; 2]) -> Vec<Section<'_>> {
     let Some(body) = child(doc, "body") else { return vec![] };
-    let mut ends = vec![];
-    section_ends(body, 0, &mut ends);
+    let mut found = vec![];
+    section_ends(body, 0, &mut found);
+    // One whose paragraph mark was deleted or moved away ends no section.
+    let ends: Vec<&El> = found.into_iter().filter(|(_, deleted)| !deleted).filter_map(|(end, _)| end).collect();
     let properties = ends.iter().map(|end| Some(*end)).chain([child(body, "sectPr")]).enumerate();
     let (mut from, mut page) = ([0, 0], 0);
     let section = |(i, section): (usize, Option<&El>)| {
@@ -220,30 +215,6 @@ fn sections(doc: &El, document: [Properties; 2]) -> Vec<Section<'_>> {
     let rules: Vec<_> = properties.map(section).collect();
     let ends = ends.into_iter().map(Some).chain([None]);
     ends.zip(rules).map(|(end, rules)| Section { end, rules }).collect()
-}
-
-/// Adds the section properties that end a section in the paragraphs of `n`, those that
-/// [`super::Reader::block`] reads outside tables, to `ends`.
-fn section_ends<'a>(n: &'a El, depth: usize, ends: &mut Vec<&'a El>) {
-    if depth > MAX_DEPTH {
-        return;
-    }
-    for c in n.elements() {
-        match local(c) {
-            Some("p") => {
-                let Some(ppr) = child(c, "pPr") else { continue };
-                let deleted = child(ppr, "rPr").is_some_and(|rpr| ["del", "moveFrom"].into_iter().any(|name| child(rpr, name).is_some()));
-                ends.extend(child(ppr, "sectPr").filter(|_| !deleted));
-            }
-            Some("sdt") => {
-                if let Some(content) = child(c, "sdtContent") {
-                    section_ends(content, depth + 1, ends);
-                }
-            }
-            Some("customXml" | "ins" | "moveTo") => section_ends(c, depth + 1, ends),
-            _ => {}
-        }
-    }
 }
 
 impl Numbering<'_> {
@@ -397,7 +368,7 @@ mod tests {
         let read = |files: &[(&str, &str)], most: usize| {
             let zip = zip::store(files).unwrap();
             let zip = Archive::open(&zip, MAX_FILES).unwrap();
-            let mut room = Room { most, left: most };
+            let mut room = Room { most, left: most, settings: None };
             let numbering = read(&zip, MAIN, &doc, &mut room, "test");
             (numbering.rule(0).start, numbering.unread().is_some(), room.left)
         };
