@@ -132,6 +132,7 @@ mod layerclip;
 mod layers;
 mod legacy_ai;
 mod library;
+mod library_notes;
 mod library_roots;
 mod library_text;
 mod library_type;

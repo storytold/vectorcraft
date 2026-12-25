@@ -2324,10 +2324,13 @@ impl Session {
     }
 
     /// Does the active tool take `key`, pressed with `mods` held, ahead of the shortcuts bound to it
-    /// (see `Tool::claims_key_with`)?
+    /// (see `Tool::claims_key_with`)? With no gesture running, the perspective grid takes
+    /// its plane keys only without Shift, Alt, Cmd or Ctrl; a gesture gets them with the keys that
+    /// constrain it.
     pub fn tool_claims_key_with(&mut self, key: ToolKey, mods: Mods, view: ViewInfo) -> bool {
         self.tell_tool_history_moved();
-        self.plane_key(key).is_some() || self.with_tool_cx(view, |t, cx| t.claims_key_with(cx, key, mods))
+        let plain = !(mods.shift || mods.alt || mods.cmd || mods.ctrl);
+        (plain || self.tool_busy()) && self.plane_key(key).is_some() || self.with_tool_cx(view, |t, cx| t.claims_key_with(cx, key, mods))
     }
 
     /// The current state of a toggle the active tool can change with `key`.
@@ -2345,6 +2348,12 @@ impl Session {
     /// arrives there in (see `Tool::drawing_end`).
     pub fn tool_drawing_end(&mut self, view: ViewInfo) -> Option<(Point, Option<craft_geom::Vec2>)> {
         self.with_tool_cx(view, |t, cx| t.drawing_end(cx))
+    }
+
+    /// The outline of the active tool's brush tip while its center is at the pointer (see
+    /// `Tool::pointer_ring`).
+    pub fn tool_pointer_ring(&mut self, view: ViewInfo) -> Option<vectorcraft_tools::TipRing> {
+        self.with_tool_cx(view, |t, cx| t.pointer_ring(cx))
     }
 
     /// The perspective grid's overlays: the grid, and the Plane Switching Widget with its Hide Grid

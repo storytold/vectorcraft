@@ -661,7 +661,8 @@ fn below_images(d: &mut Document, n: &Node, stored: Stored, cache: Option<&mut S
 /// object whose only raster effect is its own Rasterize gets [`rasterize_effect_image`]'s image),
 /// without `n`'s transparency (that stays on the object). With `below` (they all paint below it:
 /// shadows and outer glows) the image holds just them; with `members` too, a group's or layer's
-/// image leaves out its members' raster effects (they get images of their own).
+/// image leaves out its members' raster effects (they get images of their own), though its shadows
+/// and glows fall from what those effects paint too, as on the canvas ([`effect_art`]).
 pub(crate) fn raster_image(d: &mut Document, n: &Node, below: bool, members: bool) -> Option<Node> {
     raster_image_as(d, n, below, members, Stored::default(), None, None)
 }
@@ -754,11 +755,13 @@ fn make_raster_image(
 }
 
 /// The art [`raster_image`] renders the raster effects of `n` from with `below` and `members`:
-/// `n` without its transparency, a group's or layer's members without their raster effects when
-/// both are set.
+/// `n` without its transparency. With both, a group's or layer's members keep their raster effects
+/// only where the group's or layer's shadows and glows draw alone ([`vectorcraft_render::casts_alone`]):
+/// the silhouette that casts those holds what the members' effects paint, as on the canvas, and the
+/// image does not.
 fn effect_art(n: &Node, below: bool, members: bool) -> Node {
     let mut whole = effect_source(n);
-    if below && members && is_container(&whole) {
+    if below && members && is_container(&whole) && !vectorcraft_render::casts_alone(&whole, split_at(&whole)) {
         for c in whole.children_mut().into_iter().flatten() {
             strip_raster(Arc::make_mut(c), true);
         }
@@ -1418,6 +1421,13 @@ fn walk_all(out: &mut Document, nodes: &[Arc<Node>], report: &mut FlattenReport)
 /// layers and opacity masks, the members are looked at the same way. `None` when nothing in `n`
 /// changes; hidden objects and template layers stay as they are.
 fn staged(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Option<Node> {
+    let checkpoint = report.checkpoint();
+    let result = staged_inner(out, n, report);
+    report.attribute_since(checkpoint, n);
+    result
+}
+
+fn staged_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Option<Node> {
     if let Some(group) = separate_raster_type_clip(n, report.which) {
         let mut prepared = staged(out, &group, report).unwrap_or(group);
         // Ordinary geometry may still be pending here, including ID-seeded effects.

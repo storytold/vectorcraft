@@ -967,7 +967,7 @@ fn paint_op(f: &mut Filter, op: &str, vals: &[V], names: &mut Names) -> Option<O
         "Bg" => {
             (f.gradient, f.fill_last) = (true, LastPaint::Gradient);
             let at = vals.iter().rposition(|v| matches!(v, V::Str(_)));
-            let name = at.and_then(|i| vals.get(i)).and_then(|v| names.text(v));
+            let name = at.and_then(|i| vals.get(i)).and_then(|v| names.paint(v));
             let n: Vec<f64> = at.map_or(&[][..], |i| vals.get(i + 1..).unwrap_or_default()).iter().filter_map(V::num).collect();
             let angle = n.get(2).copied().filter(|a| a.is_finite()).unwrap_or(0.0);
             f.gradient_of = Some((name, angle));
@@ -987,7 +987,7 @@ fn paint_op(f: &mut Filter, op: &str, vals: &[V], names: &mut Names) -> Option<O
 /// The operands of `(name) … [matrix] p`: the pattern's name read by `names`, its matrix (six
 /// finite numbers) and the numbers between the name and the matrix. `None` without a name.
 fn pattern_operands(vals: &[V], names: &mut Names) -> Option<StylePattern> {
-    let name = vals.iter().find(|v| matches!(v, V::Str(_))).and_then(|v| names.text(v))?;
+    let name = vals.iter().find(|v| matches!(v, V::Str(_))).and_then(|v| names.paint(v))?;
     let matrix = vals.iter().rev().find_map(|v| match v {
         V::Arr(a) => {
             let n: Vec<f64> = a.iter().filter_map(V::num).collect();
@@ -2100,7 +2100,8 @@ impl Builder<'_> {
 }
 
 /// Is `e`, on the whole object, an effect any object is read with? Of the Distort & Transform
-/// effects: Transform without copies (Random is never read), Twist, a Tweak that moves nothing, Free
+/// effects: Transform (Random is never read; with copies, on objects other than type only where it
+/// draws as the drawn look: `read::ops`' `style_marker`), Twist, a Tweak that moves nothing, Free
 /// Distort when its corners make a parallelogram (an affine map), and Pucker & Bloat and Zig Zag (on
 /// objects other than type only where they draw their drawn look's outlines, Pucker & Bloat at 0
 /// aside: `read::ops`' `styled`). Gaussian Blur blurs what the object paints, a group's members
@@ -2121,13 +2122,11 @@ fn any_object_takes(e: &Effect) -> bool {
         | "path.outlineObject"
         | "path.outlineStroke"
         | "distort.puckerBloat"
+        | "distort.transform"
         | "distort.twist"
         | "distort.tweak"
         | "distort.zigZag"
         | "blur.gaussian" => true,
-        // Copies are drawn as one path, its fills under all its strokes, where the file paints each
-        // copy's fill and stroke in turn.
-        "distort.transform" => e.params["copies"].as_i64() == Some(0),
         "distort.freeDistort" => affine(&e.params),
         id => is_pathfinder(id),
     }
