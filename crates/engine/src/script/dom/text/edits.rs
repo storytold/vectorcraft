@@ -31,7 +31,7 @@ use std::rc::Rc;
 use serde_json::{Value, json};
 use vectorcraft_doc::{ParaStyle, TypeFragment};
 use vectorcraft_js::{Data, HostError};
-use vectorcraft_text::thread::distribute_fragment;
+use vectorcraft_text::thread::{distribute_fragment, joins_later};
 use vectorcraft_text::{FontDb, edit};
 
 use super::super::{
@@ -299,11 +299,12 @@ pub(super) fn pasted(
     clear: &[NodeId],
 ) -> Option<(Value, bool)> {
     let t = text_of(st, frame)?;
-    // The last paragraph goes on in the next frame, unless that frame's text is taken out.
-    let next = if clear.is_empty() { frames.iter().skip_while(|f| **f != frame).nth(1).and_then(|f| text_of(st, *f)) } else { None };
+    // The last paragraph goes on in the later frames that keep their text.
+    let later = frames.iter().skip_while(|f| **f != frame).skip(1).filter(|f| !clear.contains(f)).filter_map(|f| text_of(st, *f));
+    let continues = joins_later(later);
     let f = t.fragment_from_document_at(f, if a == b { a.saturating_sub(1) } else { a });
     let mut after = t.clone();
-    let end = edit::paste_range(&mut after, a, b, &f, next.is_some_and(|n| n.first_para_continues));
+    let end = edit::paste_range(&mut after, a, b, &f, continues);
     let changed = !clear.is_empty() || after != *t;
     let paras: Vec<_> = after.paragraphs_in(a, end).map(|i| after.para_at(i)).collect();
     let clear: Vec<u64> = clear.iter().map(|f| f.0).collect();

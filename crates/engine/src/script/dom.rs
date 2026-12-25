@@ -361,9 +361,10 @@ pub(super) fn settle_text_selection(h: &Host) -> std::result::Result<(), HostErr
     text::selection::settle(h)
 }
 
-/// The uid of the document the script has text selected in, with that document's selection. `None`
-/// with no text selected, and inside an object-model call, which sets the selected text itself.
-pub(super) fn held_text_selection(h: &Host) -> Option<(u64, crate::Selection)> {
+/// The uid of the document the script has text selected in, with that document's selection and its
+/// selections while the text was in other frames ([`text::selection::rests_on`]). `None` with no
+/// text selected, and inside an object-model call, which sets the selected text itself.
+pub(super) fn held_text_selection(h: &Host) -> Option<(u64, crate::Selection, Vec<crate::Selection>)> {
     if h.dom.saving() { None } else { text::selection::rests_on(h) }
 }
 

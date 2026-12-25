@@ -37,16 +37,15 @@ fn doc_with(text: &str) -> (Session, NodeId) {
     (s, NodeId(id))
 }
 
-/// Two threaded area frames, the first one line high, with the text of each. The one paragraph of
-/// their story starts in the first and goes on in the second.
-fn threaded() -> (Session, (NodeId, String), (NodeId, String)) {
+/// Two threaded area frames, the first one line high, with the story `text`, and the text of each.
+fn threaded_with(text: &str) -> (Session, (NodeId, String), (NodeId, String)) {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
     let mut area = |x: f64, width: f64, height: f64, text: &str| {
         let params = json!({"x": x, "y": 10, "text": text, "size": 12, "area": {"width": width, "height": height}});
         NodeId(s.execute("text.create", &params).unwrap()["id"].as_u64().unwrap())
     };
-    let a = area(10.0, 90.0, 18.0, "alpha beta gamma delta epsilon zeta eta theta");
+    let a = area(10.0, 90.0, 18.0, text);
     let b = area(150.0, 200.0, 200.0, "");
     s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
     s.execute("text.thread.create", &json!({})).unwrap();
@@ -56,8 +55,16 @@ fn threaded() -> (Session, (NodeId, String), (NodeId, String)) {
         _ => panic!("not text"),
     };
     let (first, second) = (text(a), text(b));
-    assert!(!first.is_empty() && second.contains(' '), "the story flows through both frames: {first:?} {second:?}");
+    assert!(!first.is_empty() && !second.is_empty(), "the story flows through both frames: {first:?} {second:?}");
     (s, (a, first), (b, second))
+}
+
+/// [`threaded_with`] a story of one paragraph, which starts in the first frame and goes on in the
+/// second.
+fn threaded() -> (Session, (NodeId, String), (NodeId, String)) {
+    let frames = threaded_with("alpha beta gamma delta epsilon zeta eta theta");
+    assert!(frames.2.1.contains(' '), "the second frame holds several words: {:?}", frames.2.1);
+    frames
 }
 
 /// The bytes the current tool has selected, and the frame they are in.
@@ -319,6 +326,13 @@ fn selected_text_that_flows_into_another_frame_selects_that_frame() {
     let read = "vc.log([a.selected, b.selected, d.selection.contents]);";
     let out = log(&mut s, &format!("{story} st.words[1].select(); a.words[0].size = 40; {read} app.undo(); {read} app.redo(); {read}"));
     assert_eq!(out, [json!([false, true, "beta"]), json!([true, false, "beta"]), json!([false, true, "beta"])]);
+    // So do Undo and Redo as steps of a batch.
+    for (steps, back) in [("{command: 'edit.undo'}", true), ("{command: 'edit.undo'}, {command: 'edit.redo'}", false)] {
+        let (mut s, ..) = threaded();
+        let batch = format!("vc.run('command.batch', {{commands: [{steps}]}});");
+        let out = log(&mut s, &format!("{story} st.words[1].select(); a.words[0].size = 40; {read} {batch} {read}"));
+        assert_eq!(out, [json!([false, true, "beta"]), json!([back, !back, "beta"])], "{steps}");
+    }
     // The layer the script chose stays the current one.
     let (mut s, ..) = threaded();
     let layer = "var n = d.layers.add(); n.name = 'New'; st.words[1].select(); d.activeLayer = n;";
@@ -635,11 +649,14 @@ fn a_whole_story_is_cut_and_pasted() {
 }
 
 /// Cut and Paste move the insertion point into a frame that was not selected, in another layer than
-/// the current one: the current layer and the highlighted Layers panel rows stay. `select()` makes
-/// the frame's layer current.
+/// the current one: the current layer, the highlighted Layers panel rows and the default fill and
+/// stroke stay. `select()` makes the frame's layer current.
 #[test]
 fn an_insertion_point_that_changes_frames_keeps_the_current_layer() {
     let story = "var d = app.activeDocument, st = d.stories[0], a = st.textFrames[0], b = st.textFrames[1];";
+    // The type is black without a stroke.
+    let paints = "var c = new RGBColor(); c.red = 255; d.defaultFillColor = c; d.defaultStrokeColor = c;";
+    let painted = "vc.log([d.defaultFillColor.red, d.defaultStrokeColor.red]);";
     let read = "vc.log([a.selected, b.selected, d.activeLayer.name]);";
     for (select, edit, frames) in [
         // The first word of the second frame comes after the text of the first one.
@@ -651,9 +668,26 @@ fn an_insertion_point_that_changes_frames_keeps_the_current_layer() {
         run(&mut s, "var d = app.activeDocument; d.layers[0].name = 'Old'; d.layers.add().name = 'New';").unwrap();
         let new = s.active().unwrap().active_layer.unwrap();
         let highlight = format!("vc.run('layer.highlight', {{ids: [{}], mode: 'set'}});", new.0);
-        let out = log(&mut s, &format!("{story} {select} {read} {highlight} {edit} {read}"));
-        assert_eq!(out, [json!([!frames[0], !frames[1], "Old"]), json!([frames[0], frames[1], "New"])], "{edit}");
+        let out = log(&mut s, &format!("{story} {select} {read} {highlight} {paints} {edit} {read} {painted}"));
+        assert_eq!(out, [json!([!frames[0], !frames[1], "Old"]), json!([frames[0], frames[1], "New"]), json!([255, 255])], "{edit}");
         assert_eq!(s.active().unwrap().highlighted_rows(), vec![new], "{edit}");
+    }
+}
+
+/// Text pasted over the last line of a frame, its paragraph break included, joins the paragraph the
+/// next frame starts with and takes that paragraph's attributes. Pasted over the whole story, it
+/// keeps its own.
+#[test]
+fn a_paste_over_a_frames_last_line_joins_the_next_frames_paragraph() {
+    for (range, text, read) in [("a.textRange", "onetwo", "Justification.RIGHT"), ("st.textRange", "one", "Justification.CENTER")] {
+        let (mut s, (_, first), (_, second)) = threaded_with("one\ntwo");
+        assert_eq!((first.as_str(), second.as_str()), ("one\n", "two"));
+        let source = format!(
+            "var d = app.activeDocument, st = d.stories[0], a = st.textFrames[0], b = st.textFrames[1];\
+             a.textRange.characters[0].justification = Justification.CENTER; b.textRange.justification = Justification.RIGHT;\
+             st.words[0].select(); app.copy(); {range}.select(); app.paste(); vc.log([a.contents, a.textRange.justification]);"
+        );
+        assert_eq!(log(&mut s, &source), [json!([text, read])], "{range}");
     }
 }
 

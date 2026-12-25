@@ -12,6 +12,8 @@
 //!   attributes, unless the `pasteTextFormatting` preference is `plain`. With `plain`, and for the
 //!   text of type that was copied as objects, the pasted text takes the attributes of the text it
 //!   is put into and has no inline graphics, and nothing is pasted when no text is left.
+//! - A pasted paragraph that joins text already there takes that paragraph's attributes, by the
+//!   rules of [`edit::paste_range`]. Ruby is copied only with all the characters it is over.
 //! - An inline graphic shows the symbol of its name in the document it is pasted into, as in the
 //!   Type tool, and is an empty slot when that document has no such symbol.
 //! - A text range that starts or ends at the insertion point does not take the pasted text in.
@@ -21,8 +23,9 @@
 //!   locked or on a locked artboard.
 //! - An insertion point that would be in a text frame that cannot be selected is at the start or
 //!   the end of the text of the frame that was edited.
-//! - The current layer and the highlighted Layers panel rows stay as they are when the insertion
-//!   point comes to be in another text frame, which is then selected in place of the one before.
+//! - The current layer, the highlighted Layers panel rows and the default fill and stroke stay as
+//!   they are when the insertion point comes to be in another text frame, which is then selected in
+//!   place of the one before.
 
 use std::collections::HashSet;
 
@@ -77,22 +80,25 @@ fn fill(h: &Host, clip: Clipboard) {
 /// Selects the insertion point at byte `at` of the text of `w`'s story: in the text frame `w` is
 /// the text of while it holds that place, else in the frame of the character before it. When that
 /// frame cannot be selected, the insertion point is at the end of the text of `edited` that is
-/// nearer to the place. The current layer and the highlighted Layers panel rows stay as they are when
-/// the insertion point comes to be in another frame.
+/// nearer to the place. The current layer, the highlighted Layers panel rows and the default fill
+/// and stroke stay as they are when the insertion point comes to be in another frame.
 fn caret(h: &Host, w: &Whole, at: usize, edited: Item) -> Done<()> {
     let (layer, rows) = with_doc(h, w.item.doc, |_, st| (st.active_layer, st.highlighted_rows()));
     let mut now = whole(h, w.item, w.story)?;
     if !now.story && !(now.before..=now.before + now.index.text.len()).contains(&at) {
         now = whole(h, w.item, true)?;
     }
-    match hold(h, &now, at, at, Others::Follow) {
-        Err(e) if !ends_run(&e) => {
-            let last = whole(h, edited, false)?;
+    // Selecting a frame loads its paints as the default ones.
+    let paint = h.session.borrow().paint.clone();
+    let held = match hold(h, &now, at, at, Others::Follow) {
+        Err(e) if !ends_run(&e) => whole(h, edited, false).and_then(|last| {
             let at = at.clamp(last.before, last.before + last.index.text.len());
             hold(h, &last, at, at, Others::Follow)
-        }
+        }),
         held => held,
-    }?;
+    };
+    h.session.borrow_mut().paint = paint;
+    held?;
     restore_layer(h, w.item.doc.uid, layer, &rows)
 }
 
