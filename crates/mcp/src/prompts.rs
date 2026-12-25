@@ -305,7 +305,8 @@ Method:
    preset; colours via logoColors), then threshold, colors (colorDetail for
    fullTone and automatic), paths, corners, noise, method abutting or overlapping,
    ignoreWhite, snapCurvesToLines; for line art, strokes: true (with strokeWidth, the widest
-   line in pixels) traces lines as stroked centre lines instead of filled outlines. Run
+   line in pixels) traces lines as stroked centre lines instead of filled outlines, and
+   variableWidth: true keeps the widths of lines that swell and taper. Run
    imageTrace.presets to see every preset with its numbers.
    Lower paths and higher corners give the clean, logo-like result; high fidelity needs paths
    near 90. imageTrace.setView {view: \"outlinesWithSourceImage\"} draws the traced outlines

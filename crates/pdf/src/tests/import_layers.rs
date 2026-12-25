@@ -65,6 +65,28 @@ fn optional_content_groups_become_layers_and_off_art_a_hidden_layer() {
     assert_eq!(colors(&rest), [Color::rgb(0.0, 1.0, 0.0)]);
 }
 
+/// A stroke in one group along the fill of another goes to its own layer, also in a pattern, whose cell is
+/// read between the two. In the group of the fill it is one object with it.
+#[test]
+fn a_stroke_joins_a_fill_of_its_outline_only_in_the_same_group() {
+    let (objs, catalog, ids) = groups(1, "");
+    let pattern = first_extra(1) + 2;
+    let tile = stream("/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 5 5] /XStep 5 /YStep 5 /Resources << >>", "0 1 0 rg 0 0 5 5 re f");
+    for paint in ["1 0 0 RG", "/Pattern CS /P SCN"] {
+        for (group, objects) in [("/MC0", [1, 0]), ("/MC1", [1, 1])] {
+            let content = format!("/OC /MC0 BDC 0 0 1 rg 10 10 50 50 re f EMC /OC {group} BDC {paint} 4 w 10 10 50 50 re S EMC");
+            let page = PdfPage {
+                resources: format!("/Properties << /MC0 {} 0 R /MC1 {} 0 R >> /Pattern << /P {pattern} 0 R >>", ids[0], ids[1]),
+                ..PdfPage::new(100.0, 100.0, &content)
+            };
+            let d = import(&pdf_with_catalog(&[page], &[&objs[0], &objs[1], &tile], &catalog, None)).unwrap();
+            let on =
+                |name: &str| d.layers.iter().filter(|l| l.name.as_deref() == Some(name)).map(|l| l.children().map_or(0, Vec::len)).sum::<usize>();
+            assert_eq!([on("Shapes"), on("Hidden")], objects, "{paint} in {group}");
+        }
+    }
+}
+
 #[test]
 fn base_state_on_lists_and_locks_are_read() {
     let d = import(&file("/BaseState /OFF /ON [{A}] /Locked [{A}]")).unwrap();
@@ -792,6 +814,20 @@ fn a_page_fill_that_is_art_stays() {
     let d = page_fill("", page, true);
     assert_eq!(names(&d), ["Shapes", "Page 1"]);
     assert_eq!(path_count(&d), 3);
+    // With a blend mode, in an isolated group.
+    let (objs, catalog, ids) = groups(1, "");
+    let form = stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 200 100] /Group << /S /Transparency /I true >> /Resources << /ExtGState << /Mul << /BM /Multiply >> >> >>",
+        &format!("/Mul gs {page}"),
+    );
+    let file = PdfPage {
+        resources: format!("/Properties << /MC0 {} 0 R >> /XObject << /X {} 0 R >>", ids[0], first_extra(1) + 2),
+        entries: "/PieceInfo << /Illustrator << /Private << /AIPrivateData1 7 /NumBlock 1 >> >> >>".into(),
+        ..PdfPage::new(200.0, 100.0, "/X Do /OC /MC0 BDC 1 0 0 rg 120 20 60 60 re f EMC")
+    };
+    let d = import(&pdf_with_catalog(&[file], &[&objs[0], &objs[1], &form], &catalog, None)).unwrap();
+    assert_eq!(names(&d), ["Page 1", "Shapes"]);
+    assert_eq!(path_count(&d), 2);
 }
 
 /// A page drawing a red, a blue and a green square in groups `defs` (as `/MC0`–`/MC2`), the

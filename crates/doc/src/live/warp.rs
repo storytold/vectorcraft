@@ -422,6 +422,12 @@ impl WarpNet {
         Point::new(coord(p.x, u * self.w), coord(p.y, v * self.h))
     }
 
+    /// The 4×4 control points of the patch, row by row from the top. They are not all finite when
+    /// the patch does not fit in finite numbers.
+    pub(super) fn control_points(&self) -> [[Point; 4]; 4] {
+        self.net.map(|row| row.map(|q| Point::new(q.x * self.scale, q.y * self.scale)))
+    }
+
     /// [`Self::at`] divided by the net's scale.
     fn at_scaled(&self, u: f64, v: f64) -> Point {
         let bern = |t: f64| {
@@ -491,6 +497,13 @@ pub fn fit_piece(lens: &[f64], piece: f64, most: usize, room: usize) -> f64 {
 /// approximates the image curve to O(h²). Closedness and subpath structure are preserved.
 pub fn map_nonlinear(path: &PathData, max_piece: f64, f: impl Fn(Point) -> Point) -> PathData {
     map_nonlinear_within(path, max_piece, usize::MAX, f)
+}
+
+/// How many anchors [`map_nonlinear`] gives `path` with pieces of `max_piece`.
+pub(super) fn mapped_anchors(path: &PathData, max_piece: f64) -> usize {
+    let max_piece = max_piece.max(1e-3);
+    let added = |sp: &SubPath| (0..sp.segment_count()).map(|i| pieces(poly_len(&seg_cubic(sp, i)), max_piece, MAX_PIECES) - 1).sum::<usize>();
+    path.subpaths.iter().map(added).fold(path.anchor_count(), usize::saturating_add)
 }
 
 /// [`map_nonlinear`] whose result has at most `max` anchors, or `path`'s count when that is more:

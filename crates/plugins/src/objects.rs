@@ -544,8 +544,8 @@ thread_local! {
     static DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The pixels of image `b` as straight RGBA, when it is `w` × `h` pixels and they fit `max`
-/// characters of base64; the size is checked, and read from the header, before anything is decoded.
+/// The pixels of image `b` as straight sRGB RGBA, converted from the gray or RGB profile it embeds,
+/// when it is `w` × `h` pixels and they fit `max` characters of base64; the size is checked, and read from the header, before anything is decoded.
 /// `charged` gets the characters of base64 an image that reaches the decoder takes from the total,
 /// which it takes even when decoding fails.
 fn rgba_pixels(b: &ImageBlob, w: u32, h: u32, max: usize, charged: &mut usize) -> Option<Vec<u8>> {
@@ -569,7 +569,7 @@ fn rgba_pixels(b: &ImageBlob, w: u32, h: u32, max: usize, charged: &mut usize) -
     // The decoder's own buffers besides the RGBA it gives.
     opts.limits.max_alloc = 64 << 20;
     let img = vectorcraft_doc::decode::decode_stored(&b.bytes, &opts).ok()?;
-    (img.dimensions() == (w, h)).then(|| img.to_rgba8())
+    (img.dimensions() == (w, h)).then(|| vectorcraft_doc::source_icc::shown_rgba8(&img))
 }
 
 /// The inks → XYZ table of [`cmyk_rgba`] and the color settings it was built with.

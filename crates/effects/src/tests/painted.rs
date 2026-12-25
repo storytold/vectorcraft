@@ -145,6 +145,46 @@ fn a_groups_painted_effect_leaves_the_frame_of_an_image_with_its_own_effect() {
     vectorcraft_plugins::registry::remove(id);
 }
 
+/// A Transform effect after Rasterize places the image of an image object, and none of one that a
+/// painting plug-in draws, its own or on a fill that paints. One on a hidden fill changes nothing.
+#[test]
+fn an_image_with_a_painted_effect_has_no_places_for_its_rasterize_image() {
+    let id = "test.effects.imageplaces";
+    let square = shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0));
+    let ink = serde_json::to_value(Paint::solid(Color::BLACK)).unwrap();
+    install_painting(id, &json!({"objects": [{"path": square, "fills": [ink]}]}));
+    let pixels = vectorcraft_doc::ImageObject {
+        key: "k".into(),
+        width: 10,
+        height: 10,
+        xf: craft_geom::Affine::IDENTITY,
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let effect = |id: &str, params: serde_json::Value| Effect { id: id.into(), params, visible: true };
+    let painting = || effect(&format!("plugin.{id}"), json!({}));
+    let doc = vectorcraft_doc::Document::new(100.0, 100.0);
+    let places = |own: Vec<Effect>, on_fill: Vec<Effect>, shown: bool| {
+        let mut effects = own;
+        effects.push(effect(crate::RASTERIZE, json!({})));
+        effects.push(effect("distort.transform", json!({"moveH": 30.0})));
+        let at = effects.len() - 1;
+        let mut image = Node::new(NodeId(1), NodeKind::Image(Box::new(pixels.clone())));
+        let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(Color::BLACK));
+        fill.effects = on_fill;
+        fill.visible = shown;
+        image.appearance.items = vec![vectorcraft_doc::AppearanceItem::Fill(fill)];
+        image.appearance.effects = crate::staged_effects(&effects, &[at], image.id.0);
+        crate::art_stage_maps(Some(&doc), &image, &effects, &[at]).map(|maps| maps.len())
+    };
+    assert_eq!(places(vec![], vec![], true), Some(1));
+    assert_eq!(places(vec![painting()], vec![], true), None, "its own");
+    assert_eq!(places(vec![], vec![painting()], true), None, "on a fill");
+    assert_eq!(places(vec![], vec![painting()], false), Some(1), "on a hidden fill");
+    vectorcraft_plugins::registry::remove(id);
+}
+
 /// A group's painting plug-in paints the paths of a symbol instance with an effect of its own. It
 /// leaves an instance with a linked mask as its own effect draws it, 25 pt wide, and still paints the
 /// path beside it.
