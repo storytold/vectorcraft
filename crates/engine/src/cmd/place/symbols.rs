@@ -24,6 +24,7 @@ use super::super::{NodeId, Result, bad};
 use super::adopt::{each_mut, used_symbols};
 
 mod weight;
+pub(super) use weight::copied_bytes;
 use weight::weight;
 
 /// Fit the symbols that the instances in `nodes`, art of `src`, show for placing the art by `m`:

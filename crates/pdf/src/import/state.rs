@@ -5,7 +5,7 @@ use super::{
 };
 use crate::import_fonts::FileFontGlyphs;
 use crate::import_scan::ImageScope;
-use vectorcraft_doc::MAX_COORD;
+use vectorcraft_doc::miter_limit_in_range;
 
 /// Decoded RGBA pixels, width, height and hayro's scale factors.
 pub(super) type Decoded = (Vec<u8>, u32, u32, (f32, f32));
@@ -153,9 +153,14 @@ pub(super) struct Builder<'p> {
     /// ([`Builder::hold_stroke`]), a boundary of stroke passes ([`Builder::end_fills`]) or
     /// anything else drawn ([`Builder::flush_text`]).
     pub(super) lost: Option<crate::import_text::LostFills>,
+    /// The glyphs filled last, for a see-through stroke pass over them, until anything else is
+    /// drawn ([`Builder::flush_text`]).
+    pub(super) fill_pass: crate::import_text::FillPass,
     pub(super) text_as: TextAs,
     /// Fonts the file embeds are kept (ImportOptions::embedded_fonts).
     pub(super) embedded_fonts: bool,
+    /// The strokes of paths are kept within a document's ranges ([`crate::ImportOptions::strokes_in_range`]).
+    pub(super) strokes_in_range: bool,
     pub(super) actual: super::actual_text::ActualText,
     pub(super) images: HashMap<String, ImageBlob>,
     /// The images made for the transfer functions of masks, and how many functions are left to read.
@@ -249,6 +254,8 @@ pub(super) struct Builder<'p> {
     pub(super) last_fill: Option<(NodeId, BezPath)>,
     /// What each line of type made tells beyond its text object ([`crate::import_lines`]).
     pub(super) lines: HashMap<NodeId, LineFacts>,
+    /// Which page each object is on, and which are clipped to it.
+    pub(super) pages: crate::import_lines::PageArt,
 }
 
 pub(super) fn blend(b: craft::pdf::interpret::BlendMode) -> BlendMode {
@@ -311,7 +318,8 @@ pub(super) fn mean_scale(a: Affine) -> f64 {
 /// line the device can draw (ISO 32000-1, 8.4.3.2), not no line.
 const HAIRLINE: f64 = 0.25;
 
-/// Document width of the stroke `p` drawn at `scale`: `0 w` becomes a [`HAIRLINE`].
+/// Width in the document of the stroke `p` drawn at `scale`, as the file sets it: `0 w` becomes a
+/// [`HAIRLINE`].
 pub(super) fn line_width(p: &StrokeProps, scale: f64) -> f64 {
     if p.line_width == 0.0 { HAIRLINE } else { p.line_width as f64 * scale }
 }
@@ -333,7 +341,12 @@ pub(super) fn same_stroke(a: Option<&StrokeProps>, b: Option<&StrokeProps>) -> b
     }
 }
 
-pub(super) fn stroke_layer(paint: Paint, opacity: f32, p: &StrokeProps, scale: f64) -> StrokeLayer {
+/// The stroke `p` draws a path with in `paint` at `scale`, its numbers within the ranges a
+/// document takes ([`StrokeLayer::keep_in_range`]): the reader gives a miter limit or a dash phase
+/// too large for its 32-bit numbers as an infinite one. Unless `in_range`
+/// ([`crate::ImportOptions::strokes_in_range`]), the weight and dashes stay as the file sets them,
+/// but an infinite phase still gives a solid stroke.
+pub(super) fn stroke_layer(paint: Paint, opacity: f32, p: &StrokeProps, scale: f64, in_range: bool) -> StrokeLayer {
     let mut st = StrokeLayer::new(paint, line_width(p, scale));
     st.opacity = opacity;
     st.cap = match p.line_cap {
@@ -346,7 +359,7 @@ pub(super) fn stroke_layer(paint: Paint, opacity: f32, p: &StrokeProps, scale: f
         kurbo::Join::Round => LineJoin::Round,
         kurbo::Join::Bevel => LineJoin::Bevel,
     };
-    st.miter_limit = p.miter_limit as f64;
+    st.miter_limit = miter_limit_in_range(p.miter_limit as f64);
     // (Every stroke keeps its own copy: a dash array has a few entries, and one with thousands is cut.)
     let dash = Dash {
         pattern: p.dash_array.iter().take(MAX_DASH_ENTRIES).map(|v| *v as f64 * scale).collect(),
@@ -354,47 +367,37 @@ pub(super) fn stroke_layer(paint: Paint, opacity: f32, p: &StrokeProps, scale: f
         align_corners: false,
     };
     // An invalid dash array (a negative value, or all zeros) strokes solid, and so does a phase
-    // too large for the reader's numbers: a document can't save an infinite one.
-    st.dash = (dash.offset.is_finite() && dash.is_dashed()).then_some(dash).and_then(dash_in_range);
+    // too large for the reader's numbers, also when the caller keeps the stroke in range.
+    st.dash = (dash.offset.is_finite() && dash.is_dashed()).then_some(dash);
+    if in_range {
+        st.keep_in_range();
+    }
     st
 }
 
-/// `dash` (a valid one) with its dashes, gaps and phase within [`MAX_COORD`], the most a
-/// character's stroke takes (a path's stroke can be given to type, too). A longer dash or gap is
-/// cut to it, and the stroke starts as far from the end of the same dash or gap as in the file, at
-/// most the cut length. A phase beyond the range becomes the equal one nearest 0. `None`, a solid
-/// stroke, when that one is beyond the range too, which takes a pattern longer than twice
-/// [`MAX_COORD`].
-fn dash_in_range(dash: Dash) -> Option<Dash> {
-    let in_range = |v: &f64| v.abs() <= MAX_COORD;
-    if in_range(&dash.offset) && dash.pattern.iter().all(in_range) {
-        return Some(dash);
-    }
-    // An odd number of entries repeats with dashes and gaps swapped.
-    let period = |pattern: &[f64]| pattern.iter().sum::<f64>() * if pattern.len().is_multiple_of(2) { 1.0 } else { 2.0 };
-    let pattern: Vec<f64> = dash.pattern.iter().map(|v| v.min(MAX_COORD)).collect();
-    let mut rest = dash.offset.rem_euclid(period(&dash.pattern));
-    let mut offset = 0.0;
-    for (full, cut) in dash.pattern.iter().zip(&pattern).cycle().take(2 * pattern.len()) {
-        if rest < *full {
-            offset += (cut - (full - rest)).max(0.0);
-            break;
-        }
-        rest -= full;
-        offset += cut;
-    }
-    let period = period(&pattern);
-    if offset > period / 2.0 {
-        offset -= period;
-    }
-    in_range(&offset).then_some(Dash { pattern, offset, ..dash })
+/// `opacity`, a `ca` or `CA` value as the reader gives it, within 0 to 1: the reader passes one of a
+/// shading, a tiling pattern or a transparency group on unchecked, an infinite one included.
+pub(super) fn opacity_in_range(opacity: f32) -> f32 {
+    if opacity.is_nan() { 1.0 } else { opacity.clamp(0.0, 1.0) }
 }
 
-/// The stroke `p` draws type with in `paint` at `scale`: width, cap, join, miter limit and dashes
-/// as [`stroke_layer`] takes them (#7741).
-pub(super) fn type_stroke(paint: Paint, p: &StrokeProps, scale: f64) -> TypeStroke {
-    let st = stroke_layer(paint, 1.0, p, scale);
-    TypeStroke { paint: st.paint, width: st.width, cap: st.cap, join: st.join, miter_limit: st.miter_limit, dash: st.dash }
+/// Does `a` draw a circle as a circle, its axes within a fifth of a percent of each other?
+fn keeps_circles(a: Affine) -> bool {
+    let [a, b, c, d, ..] = a.as_coeffs();
+    // The sum and the difference of the ellipse's axes, in either order.
+    let (p, q) = ((a + d).hypot(b - c), (a - d).hypot(b + c));
+    p.min(q) <= p.max(q) * 1e-3
+}
+
+/// The stroke `p` draws type with in `paint` under `ctm` (user space to the document): width, cap,
+/// join, miter limit and dashes as [`stroke_layer`] takes them (#7741). A hairline has device
+/// width, the same in every direction.
+pub(super) fn type_stroke(paint: Paint, p: &StrokeProps, ctm: Affine) -> TypeStroke {
+    // Always within the ranges a document takes: type that is scaled keeps them, as its transform
+    // scales it.
+    let st = stroke_layer(paint, 1.0, p, mean_scale(ctm), true);
+    let round_pen = p.line_width == 0.0 || keeps_circles(ctm);
+    TypeStroke { paint: st.paint, width: st.width, cap: st.cap, join: st.join, miter_limit: st.miter_limit, dash: st.dash, round_pen }
 }
 
 /// The most entries of a dash array kept (an even count keeps it a pattern of dashes and gaps).
@@ -403,15 +406,18 @@ const MAX_DASH_ENTRIES: usize = 64;
 const MAX_OUTLINE_DASHES: f64 = 1e5;
 
 /// The area stroke `p` paints along `path` (in its own space, before `transform`), in the document:
-/// where a shading painting the stroke shows. Width, caps, joins and dashes as [`stroke_layer`]
-/// takes them. `None` when it paints nothing or the requested dash fidelity exceeds the bound.
+/// where a shading painting the stroke shows. Caps, joins and the miter limit are as
+/// [`stroke_layer`] takes them; the width and dashes are the file's, also past the ranges a
+/// document takes for a stroke. `None` when it paints nothing or the requested dash fidelity
+/// exceeds the bound.
 pub(super) fn stroke_outline(path: &BezPath, transform: Affine, p: &StrokeProps, allow_solid_dash_fallback: bool) -> Option<BezPath> {
     let scale = mean_scale(transform);
     if !(scale.is_finite() && scale > 1e-9) {
         return None;
     }
+    let width = line_width(p, scale).min(vectorcraft_effects::stroke::MAX_IMPORT_OUTLINE_WIDTH);
     let mut style =
-        kurbo::Stroke::new(line_width(p, scale) / scale).with_join(p.line_join).with_caps(p.line_cap).with_miter_limit(p.miter_limit as f64);
+        kurbo::Stroke::new(width / scale).with_join(p.line_join).with_caps(p.line_cap).with_miter_limit(miter_limit_in_range(p.miter_limit as f64));
     if !allow_solid_dash_fallback && p.dash_array.len() > MAX_DASH_ENTRIES {
         return None;
     }
@@ -522,5 +528,33 @@ mod stroke_outline_tests {
         assert!(solid.elements().len() < 20, "{} elements", solid.elements().len());
         let dashed = stroke_outline(&path, Affine::IDENTITY, &props(10.0), true).unwrap();
         assert!(dashed.elements().len() > 100, "dashed: {} elements", dashed.elements().len());
+    }
+
+    /// An outline has the file's own weight, also past the widest stroke a document takes, up to the
+    /// widest an importer outlines.
+    #[test]
+    fn an_outline_has_the_files_weight() {
+        let mut line = BezPath::new();
+        line.move_to((0.0, 0.0));
+        line.line_to((1000.0, 0.0));
+        for (line_width, want) in [(8_000_000.0, 8_000_000.0), (1e18, 1e8)] {
+            let props = StrokeProps { line_width, ..StrokeProps::default() };
+            let height = kurbo::Shape::bounding_box(&stroke_outline(&line, Affine::IDENTITY, &props, true).unwrap()).height();
+            assert!((height - want).abs() < 1.0, "{line_width}: {height}");
+        }
+    }
+
+    /// The miter limit of an outline is kept in range, as a stroke's is: a limit the reader gives as
+    /// infinite cuts the corner of a line 2 points wide that nearly turns back on itself, whose
+    /// miter is 700 times as long as the line is wide.
+    #[test]
+    fn an_outlines_miter_limit_is_kept_in_range() {
+        let mut corner = BezPath::new();
+        corner.move_to((1000.0, 1000.0 / 700.0));
+        corner.line_to((0.0, 0.0));
+        corner.line_to((1000.0, -1000.0 / 700.0));
+        let props = StrokeProps { line_width: 2.0, line_join: kurbo::Join::Miter, miter_limit: f32::INFINITY, ..StrokeProps::default() };
+        let left = kurbo::Shape::bounding_box(&stroke_outline(&corner, Affine::IDENTITY, &props, true).unwrap()).x0;
+        assert!((-2.0..=0.0).contains(&left), "{left}");
     }
 }

@@ -242,8 +242,8 @@ fn top_style(d: &Document, n: &Node, hook: effects::OutlineHook) -> Option<Style
         return lv.last().map(|l| if inside { style_of(l).within(n) } else { style_of(l) });
     }
     match &n.kind {
-        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } if !n.is_compound_shape() => {
-            children.iter().rev().find_map(|c| top_style(d, c, hook)).map(|s| s.within(n))
+        NodeKind::Group { .. } | NodeKind::Layer { .. } if !n.is_compound_shape() => {
+            super::pathops::members(n).iter().rev().find_map(|c| top_style(d, c, hook)).map(|s| s.within(n))
         }
         NodeKind::SymbolInstance { .. } => effects::member_leaves(Some(d), n, Some(hook)).last().map(style_of),
         _ => {

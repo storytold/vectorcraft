@@ -307,10 +307,13 @@ impl Node {
     /// over it (unclipped). Each part is this object keeping only those appearance items (type:
     /// also only its characters' fills or strokes). A type path is returned separately as background
     /// artwork, outside the glyph clip. `None` where it paints nothing, as right after
-    /// Make Clipping Mask. Only paths, compound paths and type paint as clipping paths, and so does
-    /// a group of the pieces a clipping path's fills and strokes draw ([`crate::NodeExtras::clip_pieces`]),
-    /// even after effects around it split or copy those pieces into groups: each part is then that
-    /// group keeping only the pieces of those fills or strokes.
+    /// Make Clipping Mask. When a Transform effect of the object, or of a fill or stroke that
+    /// paints, scales strokes or moves patterns, the parts are ordinary art, without the mark of a
+    /// clipping path, so the effect draws them as it draws any path. Only paths,
+    /// compound paths and type paint as clipping paths, and so does a group of the pieces a
+    /// clipping path's fills and strokes draw ([`crate::NodeExtras::clip_pieces`]), even after
+    /// effects around it split or copy those pieces into groups: each part is then that group
+    /// keeping only the pieces of those fills or strokes.
     pub fn clip_paint(&self) -> ClipPaint {
         use crate::appearance::AppearanceItem;
         let item = |fill: bool, i: &AppearanceItem| match i {
@@ -336,6 +339,8 @@ impl Node {
             let run = |r: &crate::text::TextRun| if fill { !r.style.fill.is_none() } else { !r.style.stroke.is_none() && r.style.stroke_width > 0.0 };
             self.appearance.items.iter().any(item) || runs.is_some_and(|rs| rs.iter().any(run))
         };
+        let as_art =
+            transforms_paint(&self.appearance.effects) || self.appearance.items.iter().any(|i| item(i.is_fill(), i) && transforms_paint(i.effects()));
         let part = |fill: bool| {
             paints(fill).then(|| {
                 let mut n = self.clone();
@@ -343,6 +348,9 @@ impl Node {
                     if matches!(n.appearance.items[i], AppearanceItem::Fill(_)) != fill {
                         n.appearance.remove_item(i);
                     }
+                }
+                if as_art {
+                    n.set_clipping_path(false);
                 }
                 if let NodeKind::Text(t) = &mut n.kind {
                     t.type_path_paint = None;
@@ -356,9 +364,10 @@ impl Node {
         let (fill, stroke) = (part(true), part(false));
         let background =
             self.type_path_shape().filter(|frame| self.visible && frame.appearance.items.iter().any(|i| item(i.is_fill(), i))).map(|mut frame| {
-                if !self.appearance.effects.is_empty() {
+                let effects = self.appearance.effects_on_art();
+                if !effects.is_empty() {
                     let mut outer = Node::group(self.id, vec![std::sync::Arc::new(frame)]);
-                    outer.appearance.effects = self.appearance.effects.clone();
+                    outer.appearance.effects = effects;
                     frame = outer;
                 }
                 frame.visible = self.visible;
@@ -377,6 +386,12 @@ impl Node {
             });
         ClipPaint { background, fill, stroke }
     }
+}
+
+/// Do `effects` hold a visible Transform effect with Transform Patterns or Scale Strokes & Effects on?
+fn transforms_paint(effects: &[crate::Effect]) -> bool {
+    let on = |v: &serde_json::Value| v.as_bool().unwrap_or_else(|| v.as_f64().is_some_and(|v| v != 0.0));
+    effects.iter().any(|e| e.visible && e.id == "distort.transform" && ["patterns", "strokes"].iter().any(|k| e.params.get(k).is_some_and(on)))
 }
 
 /// `n`, a group of a clipping path's pieces or one of them, keeping only the pieces of its fills

@@ -1264,6 +1264,38 @@ fn exporting_a_path_with_a_transform_gives_each_copy_its_own_gradient() {
     assert_eq!(gradient_pieces(d.node(NodeId(50)).unwrap()), vec![10.0; 3]);
 }
 
+/// Each copy of a compound clipping path fits its gradient by itself, and the export holds the
+/// path's name, SVG id and text wrap options once.
+#[test]
+fn exporting_a_compound_clipping_path_gives_each_copy_its_own_gradient_and_keeps_one_identity() {
+    let copies = gradient_copies(50);
+    let square = Node::path(NodeId(51), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+    let mut clip = Node::new(NodeId(50), NodeKind::Compound { children: vec![Arc::new(square)], rule: FillRule::NonZero });
+    clip.appearance = copies.appearance.clone();
+    *clip.appearance.stroke_mut().unwrap() = StrokeLayer::new(Paint::solid(Color::BLACK), 2.0);
+    clip.name = Some("Frame".into());
+    clip.edit_attrs(|a| a.svg_id = Some("frame".into()));
+    clip.extras_mut().wrap = Some(Default::default());
+    let art = Node::path(NodeId(52), shapes::rectangle(Rect::new(0.0, 0.0, 90.0, 10.0)), Appearance::default());
+    let d = doc_with(Node::new(NodeId(60), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art)], clip: true }));
+
+    let baked = bake_document(&d).unwrap();
+    let outer = baked.node(NodeId(60)).unwrap();
+    let [inner, stroke] = outer.children().unwrap().as_slice() else { panic!("a clip group under the strokes: {outer:?}") };
+    let [region, fill, _] = inner.children().unwrap().as_slice() else { panic!("the region, the fills and the art: {inner:?}") };
+    assert_eq!(gradient_pieces(fill), vec![10.0; 3]);
+    let across = |n: &Node| n.geometric_bounds().map(|b| (b.x0, b.x1));
+    assert_eq!(across(stroke), Some((0.0, 70.0)), "the strokes paint every copy");
+    assert_eq!(across(region), Some((0.0, 70.0)), "the region holds every copy");
+    let (mut names, mut ids, mut wraps) = (vec![], vec![], 0);
+    outer.walk(&mut |n| {
+        names.extend(n.name.clone());
+        ids.extend(n.extras().attrs.as_ref().and_then(|a| a.svg_id.clone()));
+        wraps += usize::from(n.extras().wrap.is_some());
+    });
+    assert_eq!((names, ids, wraps), (vec!["Frame".to_string()], vec!["frame".to_string()], 1));
+}
+
 /// A 10 × 10 square at (10, 40), with id `id`, that a Transform effect moves 100 pt right.
 fn moved_square(id: u64) -> Node {
     let mut n = Node::path(NodeId(id), shapes::rectangle(Rect::new(10.0, 40.0, 20.0, 50.0)), Appearance::default_art());
@@ -1303,6 +1335,80 @@ fn placing_symbols_bakes_their_art_where_each_instance_places_it() {
     assert!(near_rect(bounds(&out, 900), Rect::new(110.0, 40.0, 120.0, 50.0)), "{:?}", bounds(&out, 900));
     assert!(near_rect(bounds(&out, 901), Rect::new(120.0, 180.0, 140.0, 200.0)), "{:?}", bounds(&out, 901));
     assert_eq!(out.symbols[0].art.appearance.effects.len(), 1, "the symbol's art keeps its effect");
+}
+
+/// A document with an instance, id 900, of a symbol with a red square over part of a blue one. The
+/// instance carries `before`, then Pathfinder › Add.
+fn doc_with_united_instance(before: Vec<Effect>) -> Document {
+    let mut n = instance(900, "Two", craft_geom::Affine::IDENTITY);
+    n.appearance.effects = before;
+    n.appearance.effects.push(fx("pathfinder.add", json!({})));
+    let mut d = doc_with(n);
+    let square = |id, x: f64, color| {
+        let look = Appearance::basic(Paint::solid(color), Paint::None, 0.0);
+        Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), look))
+    };
+    let squares = vec![square(801, 0.0, Color::rgb(0.0, 0.0, 1.0)), square(802, 5.0, Color::rgb(1.0, 0.0, 0.0))];
+    add_symbol(&mut d, "Two", Node::group(NodeId(800), squares));
+    d
+}
+
+/// A Pathfinder effect on a symbol instance does nothing on the canvas, and nothing once the export
+/// gives the instance as its art: placed for the export, reshaped by a geometry effect, or copied
+/// with its shadow by a Transform effect. The art keeps its separate colors.
+#[test]
+fn an_instances_pathfinder_effect_does_not_combine_its_baked_art() {
+    let (red, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+    let mut d = doc_with_united_instance(vec![]);
+    // Only a symbol whose art has something to bake is placed.
+    Arc::make_mut(&mut d.symbols[0].art).appearance.effects.push(fx("distort.transform", json!({"moveH": 5})));
+    let placed = bake_document_placing_symbols(&d, true, ALL);
+    let bake = |before| bake_document(&doc_with_united_instance(before)).unwrap();
+    let copies = vec![fx("stylize.dropShadow", json!({})), fx("distort.transform", json!({"moveH": 30, "copies": 1}))];
+    let offset = vec![fx("path.offsetPath", json!({"offset": 1.0}))];
+    for (what, d, times) in [("placed", placed.unwrap(), 1), ("reshaped", bake(offset), 1), ("copied", bake(copies), 2)] {
+        assert_eq!(path_fills(&d), [blue, red].repeat(times), "{what}");
+    }
+}
+
+/// Each copy that a Transform effect makes of a symbol instance carries the shadow listed before
+/// it, also with a Pathfinder effect listed between the two.
+#[test]
+fn an_instances_copies_carry_its_shadow_past_a_pathfinder_effect() {
+    let mut d = doc_with_united_instance(vec![fx("stylize.dropShadow", json!({}))]);
+    let copying = fx("distort.transform", json!({"moveH": 30, "rotate": 90, "copies": 1}));
+    d.node_mut(NodeId(900)).unwrap().appearance.effects.push(copying);
+    let mut shadows = 0;
+    bake_document(&d).unwrap().walk(|n| shadows += n.appearance.effects.iter().filter(|e| e.id == "stylize.dropShadow").count());
+    assert_eq!(shadows, 2);
+}
+
+/// The art of an instance with a geometry and a Pathfinder effect, given to Pathfinder operations
+/// and compound shapes, and that of an instance with a Pathfinder effect bent by an envelope, holds
+/// no Pathfinder effect.
+#[test]
+fn an_instances_shape_art_and_bent_art_hold_no_pathfinder_effect() {
+    let united = |n: &Node| {
+        let mut found = false;
+        n.walk(&mut |n| found |= crate::has_pathfinder(n));
+        found
+    };
+    let d = doc_with_united_instance(vec![fx("path.offsetPath", json!({"offset": 1.0}))]);
+    let hook = |n: &Node| crate::outline_object(Some(&d), n);
+    let art = crate::shape_art(Some(&d), d.node(NodeId(900)).unwrap(), Some(&hook)).unwrap();
+    assert!(!united(&art), "{art:?}");
+
+    let d = doc_with_united_instance(vec![]);
+    let hook = |n: &Node| crate::outline_object(Some(&d), n);
+    let kind = vectorcraft_doc::live::EnvelopeKind::TopObject { path: shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 40.0)), corners: None };
+    let content = [Arc::new(d.node(NodeId(900)).unwrap().clone())];
+    let bent = vectorcraft_doc::live::envelope_expand(&content, &kind, 50.0, Some(&hook));
+    let mut paths = 0;
+    for n in &bent {
+        assert!(!united(n), "{n:?}");
+        n.walk(&mut |n| paths += usize::from(matches!(n.kind, NodeKind::Path { .. })));
+    }
+    assert_eq!(paths, 2);
 }
 
 /// The art placed for an export of a symbol whose art's root is hidden is visible, as the canvas
@@ -1415,7 +1521,12 @@ fn placing_a_symbol_that_holds_itself_stops() {
     );
     let out = bake_document_placing_symbols(&d, true, ALL).unwrap();
     let mut lefts = vec![];
-    out.node(NodeId(900)).unwrap().walk(&mut |n| lefts.extend(n.path_data().and_then(|p| p.bounds()).map(|b| b.x0)));
+    out.node(NodeId(900)).unwrap().walk(&mut |n| {
+        if let Some(b) = n.path_data().and_then(|p| p.bounds()) {
+            assert!(n.appearance.has_drawn_fill() || n.appearance.has_drawn_stroke(), "every placed square draws: {b:?}");
+            lefts.push(b.x0);
+        }
+    });
     assert!(lefts.len() > 1 && lefts.iter().all(|x| (x - 110.0).abs() < 1e-6), "{lefts:?}");
     let mut depth = 0;
     let mut n = out.node(NodeId(900)).unwrap();
