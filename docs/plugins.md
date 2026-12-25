@@ -1813,7 +1813,10 @@ The host validates everything before the document changes: coordinates must be f
 most 100,000 objects and 4,000,000 anchors, 256 fills, strokes or gradient stops; colours, opacities and offsets are
 clamped into range, stroke weights to 0–1,000 pt and miter limits to 1–500; a pattern must exist in the document. A
 gradient stop's four process `plates` are clamped to 0–1 as well: a value that is not a number becomes 0, and an
-infinite one becomes 0 or 1 by its sign. A paint returned unchanged keeps its swatch link; any other paint is
+infinite one becomes 0 or 1 by its sign. A gradient's `aspect` is clamped to 0.005–327.67, the range of the gradient
+commands (a conic one's may be negative, clamped by its size), and a contour gradient's `distance` that is not above 0 and at most
+4,000,000 pt refuses the output. An `aspect` or `distance` past those limits that a gradient the plug-in was given
+already has is taken as it is. A paint returned unchanged keeps its swatch link; any other paint is
 unlinked, and each of its gradient stops then has no swatch, a tint of 1 and no `plates`. One refused effect record refuses the whole output.
 
 A filter's output may also hold `documentData`: any JSON of at most 1 MiB, which replaces what the plug-in keeps with
@@ -1922,8 +1925,9 @@ is a piece drawn by itself, in the order returned, with paints of its own:
 - The result is checked whole before any of it is drawn: the limits of a filter's output (100,000 objects, 4,000,000
   anchors, 256 fills and 256 strokes per piece, 256 stops per gradient), finite numbers in range with nothing clamped
   (color components, tints, offsets, opacities, midpoints 0.13 to 0.87, stops in order of `offset`, `spread` one of
-  its names, `repeats` a whole number from 1 to 100, a gradient's `aspect` 0.01 to 100 or, for a conic one, also -100
-  to -0.01, contour distances above 0 and at most 4,000,000 pt, stroke widths 0 to 1,000 pt, miter limits 1 to 500), and every swatch a solid paint, gradient or stop links to and every
+  its names, `repeats` a whole number from 1 to 100, a gradient's `aspect` 0.005 to 327.67 or, for a conic one, also
+  -327.67 to -0.005, a contour gradient's `distance` above 0 and at most 4,000,000 pt, an `aspect` or a contour distance past those
+  limits only where a gradient the effect was given has it, stroke widths 0 to 1,000 pt, miter limits 1 to 500), and every swatch a solid paint, gradient or stop links to and every
   pattern named in the document. A gradient stop's `plates` need that stop's own link to a spot swatch of the document;
   the gradient's `swatch` does not link its stops. One fault refuses the whole result: that step of the stack draws
   its input as it was, the effect record stays, and `plugin.info`'s `lastError` names the plug-in and the field, for
