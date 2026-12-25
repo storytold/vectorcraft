@@ -754,6 +754,9 @@ impl<'a> Reader<'a> {
         let state = (gs.opacity, gs.blend, gs.isolate, gs.knockout, gs.knockout_shape);
         let in_layer = matches!(self.frames.last(), Some(Frame { kind: Kind::Layer(_), .. }));
         // Not `last_object`: a stroke style before the `Xd` ends what follows the group.
+        if self.parts_transparency() {
+            return;
+        }
         let last = self.frames.last_mut().and_then(|f| f.children.last_mut());
         if let Some(n) = last.filter(|n| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Envelope { .. } | NodeKind::Blend { .. })) {
             let before = (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape);
@@ -797,6 +800,9 @@ impl<'a> Reader<'a> {
             (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape) = (gs.opacity, gs.blend, gs.isolate, gs.knockout, gs.knockout_shape);
             self.mesh_undo = Some((n.id, before));
             self.layer_state = in_layer.then_some((gs.opacity, gs.blend, gs.isolate, gs.knockout, gs.knockout_shape));
+        } else if self.after_object && self.parts_transparency() {
+            // A container's whose objects are parts of the compound path around it.
+            self.layer_state = None;
         } else if let Some(n) = self.last_object().filter(|n| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Compound { .. })) {
             let before = (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape);
             (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape) = (gs.opacity, gs.blend, gs.isolate, gs.knockout, gs.knockout_shape);

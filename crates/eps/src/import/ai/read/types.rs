@@ -284,6 +284,9 @@ pub(super) struct Frame {
     pub(super) start: usize,
     /// The clipping paths' indexes among the children.
     pub(super) clips: Vec<usize>,
+    /// The last object of a container in it whose objects became this one's, and how many there were
+    /// ([`Reader::add_parts`]).
+    pub(super) parts: Option<(NodeId, usize)>,
     /// A compound member group explicitly declares its subpaths' winding with `D`.
     pub(super) compound_members: bool,
     /// Unread kinds belonging to this top-level object.

@@ -1016,6 +1016,9 @@ struct Reader<'a> {
     /// What the type and paths of the clipping paths made of a compound path with type paint, by the
     /// id of the group that clips ([`Self::type_compound`]).
     type_paints: HashMap<NodeId, containers::TypePaint>,
+    /// The parts of a compound path with type that came from a container with an opacity mask over them
+    /// ([`Self::takes_mask`]).
+    masked_parts: HashSet<NodeId>,
     /// The groups (`u` … `U`) whose only object is a text object, or another such group.
     type_groups: HashSet<NodeId>,
     /// The groups whose type took their place, each with that type's slot id
@@ -1351,6 +1354,7 @@ impl<'a> Reader<'a> {
             type_clips: HashMap::new(),
             linked_clips: HashMap::new(),
             type_paints: HashMap::new(),
+            masked_parts: HashSet::new(),
             type_groups: HashSet::new(),
             ungrouped: HashMap::new(),
             ungrouped_hidden: HashMap::new(),

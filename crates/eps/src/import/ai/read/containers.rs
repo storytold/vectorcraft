@@ -64,6 +64,7 @@ impl<'a> Reader<'a> {
             base,
             start: self.lex.offset(),
             clips: Vec::new(),
+            parts: None,
             compound_members: false,
             unread: Vec::new(),
             state: None,
@@ -164,6 +165,12 @@ impl<'a> Reader<'a> {
                 k.extras_mut().wrap = Some(TextWrap { offset: 0.0, invert: false });
             }
         }
+        if self.is_type_part(&kind, &kids, &clips) {
+            if let Some(parent) = self.frames.last_mut() {
+                parent.unread.extend(unread);
+            }
+            return self.add_parts(&kind, kids, &clips, opened_hidden || hidden);
+        }
         // A group holding only clipping paths (`q … u <path> W n U … Q`) doesn't clip on its own: `u`/`U` don't save
         // the graphics state as `q`/`Q` do, so its paths clip the clipping group around it, as the file's PDF part draws it.
         // In a compound path (`*u u <path> W n … U *U`, possibly nested in other groups) they are the compound
@@ -181,12 +188,6 @@ impl<'a> Reader<'a> {
                 self.add(kid, opened_hidden || hidden)?;
             }
             return Ok(());
-        }
-        if self.is_type_part(&kind, &kids, &clips) {
-            if let Some(parent) = self.frames.last_mut() {
-                parent.unread.extend(unread);
-            }
-            return self.add_parts(kids, &clips, opened_hidden || hidden);
         }
         let type_shape = self.compound_type_shape(&kind, &kids, &mut clips);
         // A legacy text slot used as the clipping text must be a direct child.
@@ -291,9 +292,11 @@ impl<'a> Reader<'a> {
         is_part && clips.iter().any(|&i| kids.get(i).is_some_and(is_type)) && self.in_plain_compound()
     }
 
-    /// Add `kids` to the open container, those at `clips` as clipping paths of it.
-    fn add_parts(&mut self, kids: Vec<Node>, clips: &[usize], hidden: bool) -> Result<(), String> {
+    /// Add `kids`, the objects of a container of `kind` that ends, to the open container, those at `clips` as clipping paths
+    /// of it. What is written about the container after its end is then about them all ([`Self::last_parts`]).
+    fn add_parts(&mut self, kind: &Kind, kids: Vec<Node>, clips: &[usize], hidden: bool) -> Result<(), String> {
         let clips: HashSet<usize> = clips.iter().copied().collect();
+        let (last, count) = (kids.last().map(|n| n.id), kids.len());
         for (i, kid) in kids.into_iter().enumerate() {
             if clips.contains(&i)
                 && let Some(parent) = self.frames.last_mut()
@@ -302,7 +305,52 @@ impl<'a> Reader<'a> {
             }
             self.add(kid, hidden)?;
         }
+        if let Some(parent) = self.frames.last_mut() {
+            parent.parts = last.map(|id| (id, count));
+        }
+        self.group_ended = matches!(kind, Kind::Group);
         Ok(())
+    }
+
+    /// The parts of the container that ended last in the innermost frame, while no object follows it, where they went to the
+    /// compound path around it ([`Self::add_parts`]). None otherwise.
+    fn last_parts(&mut self) -> &mut [Node] {
+        let Some(f) = self.frames.last_mut() else { return &mut [] };
+        let last = f.children.last().map(|n| n.id);
+        let count = f.parts.filter(|(id, _)| Some(*id) == last).map_or(0, |(_, count)| count);
+        let start = f.children.len().saturating_sub(count);
+        f.children.get_mut(start..).unwrap_or_default()
+    }
+
+    /// Give the parts of the container that ended last ([`Self::last_parts`]) the current transparency, which is its own,
+    /// over theirs. False, with nothing done, when there are none.
+    pub(super) fn parts_transparency(&mut self) -> bool {
+        let gs = &self.gs;
+        let state = (gs.opacity, gs.blend, gs.isolate, gs.knockout_shape);
+        let parts = self.last_parts();
+        for n in parts.iter_mut() {
+            take_transparency(n, state);
+        }
+        !parts.is_empty()
+    }
+
+    /// Can the last object take an opacity mask, `disabled` or not, that is written after it? Where it is a part of a
+    /// container whose parts went to the compound path around it, the mask is that container's. Several parts, or one with a
+    /// mask of its own, have no place for it: type doesn't clip with them ([`Self::type_shape`]), and a disabled one, which
+    /// hides nothing, is left out.
+    pub(super) fn takes_mask(&mut self, disabled: bool) -> bool {
+        if !self.after_object {
+            return true;
+        }
+        let parts = self.last_parts();
+        if parts.len() < 2 && parts.iter().all(|n| n.extras().mask.is_none()) {
+            return true;
+        }
+        let ids: Vec<NodeId> = parts.iter().map(|n| n.id).collect();
+        if !disabled {
+            self.masked_parts.extend(ids);
+        }
+        !disabled
     }
 
     /// [`Self::type_shape`] of `kids`, the objects of a container of `kind`, when it is a compound path that type is among
@@ -555,25 +603,27 @@ impl<'a> Reader<'a> {
     /// How the members `kids` of a compound path that ends clip as one, some of the clipping ones (at `clips`) being type.
     /// A compound path of the document holds paths alone, so type and paths are a group in one of these forms, where the
     /// type stays type. `None` when they can't: the compound path is a drawn look, whose parts paint apart, it holds a
-    /// clipping group with more than one path or a compound path with an opacity mask, it is in a clipping group in another
-    /// compound path, or directly in a symbol's, a pattern's or a brush's art, where no path clips, the group would be too
-    /// deep for the document, or the paths cut the letters and what they cut is past the limits of a live shape or of
-    /// [`Reader::type_cut_work`].
+    /// clipping group with more than one path, a compound path or a group of parts with an opacity mask, or art that a
+    /// compound path doesn't draw ([`member_paths`]), it is in a clipping group in another compound path, or directly in a
+    /// symbol's, a pattern's or a brush's art, where no path clips, the group would be too deep for the document, or the
+    /// paths cut the letters and what they cut is past the limits of a live shape or of [`Reader::type_cut_work`].
     ///
     /// Under the even-odd rule a point is in the clip when it is inside an odd number of the parts. Under the nonzero
     /// winding number rule the letters together wind once, in the direction of PostScript outlines as the first text object
-    /// is placed, and each subpath winds once in the direction of its area. These windings are VectorCraft's own rule: the
-    /// file has no outlines of the type.
+    /// is placed, and each subpath winds once in the direction of its area, or with the letters where that is 0. These
+    /// windings are VectorCraft's own rule: the file has no outlines of the type.
     fn type_shape(&mut self, kids: &[Node], clips: &[usize]) -> Option<TypeShape> {
         let in_definition = self.symbol.is_some() || self.pattern.is_some();
-        if kids.iter().any(|k| self.looks.contains(&k.id) && paints_apart(k))
+        if kids.iter().any(|k| self.masked_parts.contains(&k.id) || (self.looks.contains(&k.id) && paints_apart(k)))
             || self.frames.iter().rev().take_while(|f| !matches!(f.kind, Kind::Mask)).any(|f| matches!(f.kind, Kind::Compound))
             || (in_definition && self.frames.iter().filter(|f| !is_legacy_text(f)).count() == 1)
         {
             return None;
         }
         let types: Vec<&Node> = clips.iter().filter_map(|&i| kids.get(i)).filter(|n| is_type(n)).collect();
-        if kids.len() == 1 && types.len() == 1 {
+        // What is written after the compound path takes the place of the type's own transparency and opacity mask, so type
+        // with either goes into a group, which has those of the compound path.
+        if kids.len() == 1 && types.first().is_some_and(|n| has_no_transparency(n)) {
             return Some(TypeShape::Alone);
         }
         // The group, the compound path of the paths and a path, and the group over all that strokes over the clipped art need.
@@ -581,37 +631,28 @@ impl<'a> Reader<'a> {
             return None;
         }
         let mut paths = Vec::new();
-        if !kids.iter().all(|k| member_paths(k, &self.clip_fills, &mut paths)) {
-            return None;
+        for (i, k) in kids.iter().enumerate() {
+            let is_mask = is_type(k) && clips.contains(&i);
+            if !is_mask && !member_paths(k, &self.clip_fills, &mut paths) {
+                return None;
+            }
         }
         let rule = paths.iter().rev().find(|p| !p.appearance.items.is_empty()).or(paths.last()).map_or(self.gs.rule, |p| path_rule(p));
         let subpaths: Vec<&SubPath> = paths.iter().filter_map(|p| p.path_data()).flat_map(|p| &p.subpaths).collect();
+        // The paths are one compound path in the live shape.
+        let whole = || PathData::new(subpaths.iter().map(|s| (*s).clone()).collect());
         if rule == FillRule::EvenOdd {
             let one = types.len() == 1 && subpaths.is_empty();
-            let fits = one || self.cut_letters(&types).is_some_and(|letters| cut_fits(&letters, &subpaths));
+            let fits = one || self.cut_letters(&types).is_some_and(|letters| cut_fits(&letters, &[whole()]));
             return fits.then_some(if one { TypeShape::United } else { TypeShape::EvenOdd });
         }
-        // 1 for a subpath that winds as the letters do, -1 for one that winds the other way.
         let mirrored = types.first().is_some_and(|n| matches!(&n.kind, NodeKind::Text(t) if t.xf.determinant() < 0.0));
-        let turns: Vec<i32> = subpaths
-            .iter()
-            .map(|s| {
-                // Positive clockwise on screen, where the letters' outer contours wind counterclockwise.
-                let area = s.signed_area();
-                if area == 0.0 || !area.is_finite() {
-                    0
-                } else if (area < 0.0) != mirrored {
-                    1
-                } else {
-                    -1
-                }
-            })
-            .collect();
+        let turns: Vec<i32> = subpaths.iter().map(|s| turn_of(s, mirrored)).collect();
         if !turns.contains(&-1) {
             return Some(TypeShape::United);
         }
         let letters = self.cut_letters(&types)?;
-        if !cut_fits(&letters, &subpaths) {
+        if !cut_fits(&letters, &[whole()]) {
             return None;
         }
         if turns.len() == 1 {
@@ -634,8 +675,11 @@ impl<'a> Reader<'a> {
             (true, _) => Some(TypeShape::United),
             (false, true) => Some(TypeShape::Cut),
             (false, false) => {
-                let areas: Vec<&SubPath> = cut.subpaths.iter().chain(&added.subpaths).collect();
-                cut_fits(&letters, &areas).then_some(TypeShape::Wound { cut, added })
+                // Each is a member of its own of the live shape.
+                let areas = [cut, added];
+                let fits = cut_fits(&letters, &areas);
+                let [cut, added] = areas;
+                fits.then_some(TypeShape::Wound { cut, added })
             }
         }
     }
@@ -697,6 +741,10 @@ impl<'a> Reader<'a> {
             self.take_type_paint(paths.as_mut(), apart.as_ref(), &mut paint, gs, hidden)?;
         }
         if let Some(n) = &mut paths {
+            // The rule that the form was found for: that of the last path that paints, also where its fill is read apart.
+            if let NodeKind::Compound { rule, .. } = &mut n.kind {
+                *rule = if matches!(shape, TypeShape::EvenOdd) { FillRule::EvenOdd } else { FillRule::NonZero };
+            }
             (n.visible, n.locked) = (true, false);
             if hidden {
                 self.hidden_ids.extend(apart.iter().map(|a| a.id).chain([n.id]));
@@ -813,12 +861,7 @@ impl<'a> Reader<'a> {
     pub(super) fn type_paint_of(&mut self, shape: &Node) -> Result<TypePaint, String> {
         let Some(mut paint) = self.type_paints.remove(&shape.id) else { return Ok(TypePaint::default()) };
         for n in paint.behind.iter_mut().chain(&mut paint.under).chain(&mut paint.over) {
-            n.opacity *= shape.opacity;
-            if shape.blend != BlendMode::Normal {
-                n.blend = shape.blend;
-            }
-            n.isolate |= shape.isolate;
-            n.knockout_shape |= shape.knockout_shape;
+            take_transparency(n, (shape.opacity, shape.blend, shape.isolate, shape.knockout_shape));
             n.visible &= shape.visible;
             n.locked |= shape.locked;
             if let Some(shown) = self.own_states.get(&shape.id).copied() {
@@ -831,8 +874,11 @@ impl<'a> Reader<'a> {
             self.count_copies(copy_weight(&mask.art, 1).saturating_add(1))?;
             let mut art = self.doc.reid(&mask.art);
             self.reid_masks(&mut art, 0);
-            // With a mask of its own, the object shows where both do.
-            if own.is_some() {
+            // With a mask of its own, the object shows where both do. A mask that shows what is outside its art, or that is
+            // inverted, would show the object where the other one hides that art: each is then on an object of its own.
+            if own.is_some() && (!mask.clip || mask.invert) {
+                self.group_masked(n);
+            } else if own.is_some() {
                 if art.extras().mask.is_some() {
                     art = self.joined(NodeKind::Group { children: vec![Arc::new(art)], clip: false });
                 }
@@ -842,6 +888,19 @@ impl<'a> Reader<'a> {
             n.extras_mut().mask = Some(mask);
         }
         Ok(paint)
+    }
+
+    /// Put `n`, which has an opacity mask, in a group that another mask can go on. The group blends and knocks out as `n`
+    /// did.
+    fn group_masked(&mut self, n: &mut Node) {
+        let blend = std::mem::replace(&mut n.blend, BlendMode::Normal);
+        let knockout_shape = std::mem::take(&mut n.knockout_shape);
+        let mut group = self.joined(NodeKind::Group { children: vec![Arc::new(n.clone())], clip: false });
+        (group.blend, group.knockout_shape, group.locked) = (blend, knockout_shape, n.locked);
+        if self.hidden_ids.contains(&n.id) {
+            self.hidden_ids.insert(group.id);
+        }
+        *n = group;
     }
 
     /// The nodes of a container whose clipping paths are too many to nest, with the type among the clipping paths `clip` no
@@ -2497,7 +2556,7 @@ type NodesAndClips = (Vec<Node>, Vec<usize>);
 /// How type and paths in one compound path clip together ([`Reader::type_shape`]).
 #[derive(Debug)]
 enum TypeShape {
-    /// One text object, which is the compound path's only member.
+    /// One text object with no transparency of its own, which is the compound path's only member.
     Alone,
     /// The area that any of the parts covers: a plain group.
     United,
@@ -2562,6 +2621,22 @@ fn clear_paint(n: &mut Node) {
     }
 }
 
+/// Is `n` opaque, with no transparency or opacity mask of its own?
+fn has_no_transparency(n: &Node) -> bool {
+    n.opacity >= 1.0 && n.blend == BlendMode::Normal && !n.isolate && !n.knockout_shape && n.extras().mask.is_none()
+}
+
+/// Give `n`, taken out of an object, that object's transparency over its own: its opacity, blending mode, isolation and
+/// knockout shape.
+fn take_transparency(n: &mut Node, (opacity, blend, isolate, knockout_shape): (f32, BlendMode, bool, bool)) {
+    n.opacity *= opacity;
+    if blend != BlendMode::Normal {
+        n.blend = blend;
+    }
+    n.isolate |= isolate;
+    n.knockout_shape |= knockout_shape;
+}
+
 /// Does `n`, a member of a compound path with type, only hold paths of it: a compound path in it, or a clipping group with
 /// one path or compound path and nothing that it clips?
 fn holds_parts(n: &Node) -> bool {
@@ -2592,12 +2667,7 @@ fn parted(kids: Vec<Node>, clip_fills: &HashSet<NodeId>, fills: &mut Vec<Node>) 
         let children = parted(children.into_iter().map(Arc::unwrap_or_clone).collect(), clip_fills, fills);
         if holds_parts {
             out.extend(children.into_iter().map(|mut c| {
-                c.opacity *= k.opacity;
-                if k.blend != BlendMode::Normal {
-                    c.blend = k.blend;
-                }
-                c.isolate |= k.isolate;
-                c.knockout_shape |= k.knockout_shape;
+                take_transparency(&mut c, (k.opacity, k.blend, k.isolate, k.knockout_shape));
                 c
             }));
         } else {
@@ -2611,7 +2681,8 @@ fn parted(kids: Vec<Node>, clip_fills: &HashSet<NodeId>, fills: &mut Vec<Node>) 
 }
 
 /// The paths in `n`, a member of a compound path with type, as [`parted`] and [`ungrouped`] take them out. False when it
-/// holds a clipping group that they leave whole, or paths under an opacity mask that isn't their own.
+/// holds a clipping group that they leave whole, paths under an opacity mask that isn't their own, or other art, such as type
+/// that isn't used as a mask, which a compound path doesn't draw.
 fn member_paths<'n>(n: &'n Node, clip_fills: &HashSet<NodeId>, out: &mut Vec<&'n Node>) -> bool {
     match &n.kind {
         _ if clip_fills.contains(&n.id) => true,
@@ -2622,15 +2693,28 @@ fn member_paths<'n>(n: &'n Node, clip_fills: &HashSet<NodeId>, out: &mut Vec<&'n
         NodeKind::Group { clip: true, .. } if !holds_parts(n) => false,
         _ if holds_parts(n) && n.extras().mask.is_some() => false,
         NodeKind::Group { children, .. } | NodeKind::Compound { children, .. } => children.iter().all(|c| member_paths(c, clip_fills, out)),
-        _ => true,
+        _ => false,
     }
+}
+
+/// How subpath `s` winds beside the letters of type, `mirrored` or not: 1 as they do, -1 the other way. One whose loops
+/// balance, such as a figure eight, has no direction and gets 1, so that it adds what it encloses. Its area is then 0 but for
+/// rounding: up to a millionth of its bounds' area.
+fn turn_of(s: &SubPath, mirrored: bool) -> i32 {
+    // Positive clockwise on screen, where the letters' outer contours wind counterclockwise.
+    let area = s.signed_area();
+    if !area.is_finite() {
+        return 0;
+    }
+    let around = PathData::single(s.clone()).bounds().map_or(0.0, |b| b.area());
+    if area.abs() <= around * 1e-6 || (area < 0.0) != mirrored { 1 } else { -1 }
 }
 
 /// Can a live compound shape cut `letters`, outlines of type, with `paths`? Past its limits
 /// ([`vectorcraft_effects::pathfinder_within_budget`]) it would show the area of all its members instead.
-fn cut_fits(letters: &[Node], paths: &[&SubPath]) -> bool {
-    let paths = Node::path(NodeId(0), PathData::new(paths.iter().map(|s| (*s).clone()).collect()), Default::default());
-    let mut shapes = vec![&paths];
+fn cut_fits(letters: &[Node], paths: &[PathData]) -> bool {
+    let paths: Vec<Node> = paths.iter().map(|p| Node::path(NodeId(0), p.clone(), Default::default())).collect();
+    let mut shapes: Vec<&Node> = paths.iter().collect();
     for n in letters {
         n.walk(&mut |n| {
             if matches!(n.kind, NodeKind::Path { .. }) {
@@ -3468,6 +3552,87 @@ mod tests {
         assert_eq!((plain.len(), left), (1, MAX_TYPE_CUT_WORK - 2 * CUT_CHAR_WORK), "one path for the run");
         assert!(plain[0].subpaths.len() >= 3, "an H and an O: {plain:?}");
         assert_eq!(outlined(true), (plain, left));
+    }
+
+    /// Where the paths of a compound path both cut letters and add to them, what they cut and what they add are two members
+    /// of the live shape. Each counts toward its limits with every letter in its bounds.
+    #[test]
+    fn the_areas_that_paths_cut_and_add_each_count_toward_the_limits() {
+        // Across all the letters, clockwise on screen, against them, unless `with` them.
+        let band = |id, y0: f64, y1: f64, with: bool| {
+            let mut points = [(-10.0, y0), (1e6, y0), (1e6, y1), (-10.0, y1)].map(craft_geom::Point::from);
+            if with {
+                points.reverse();
+            }
+            Node::path(NodeId(id), PathData::single(SubPath::polyline(&points, true)), Default::default())
+        };
+        // The bounds of the two bands that add hold the letters, which only the band between them covers.
+        let fits = |letters: usize| {
+            let mut text = TextObject::point(Point::ORIGIN, "-", Default::default());
+            let one = text.runs[0].clone();
+            text.runs = (0..letters)
+                .map(|i| {
+                    let mut run = one.clone();
+                    run.style.size += (i % 2) as f64;
+                    run
+                })
+                .collect();
+            let text = Node::new(NodeId(1), NodeKind::Text(Box::new(text)));
+            let kids = [text, band(2, -20.0, 20.0, false), band(3, -40.0, -30.0, true), band(4, 30.0, 40.0, true)];
+            Reader::new(&[]).type_shape(&kids, &[0]).map(|shape| matches!(shape, TypeShape::Wound { .. }))
+        };
+        assert_eq!((fits(4_000), fits(9_000)), (Some(true), None));
+    }
+
+    /// An opacity mask after a container whose objects are parts of the compound path around it goes to a lone part without
+    /// one. Several parts, or one that has a mask, can't take it, and a disabled one leaves theirs as they are.
+    #[test]
+    fn parts_of_a_compound_path_take_one_mask_of_their_container() {
+        let part = |id, masked: bool| {
+            let mut n = Node::path(NodeId(id), PathData::default(), Default::default());
+            let mask = masked.then(|| Box::new(vectorcraft_doc::OpacityMask::new(n.clone(), true)));
+            n.extras_mut().mask = mask;
+            n
+        };
+        for (parts, one) in [(vec![part(1, false)], true), (vec![part(1, true)], false), (vec![part(1, false), part(2, false)], false)] {
+            let mut reader = Reader::new(&[]);
+            reader.open(Kind::Compound, false).expect("open");
+            let ids: HashSet<NodeId> = parts.iter().map(|n| n.id).collect();
+            reader.add_parts(&Kind::Compound, parts, &[0], false).expect("within the limits");
+            assert_eq!((reader.takes_mask(true), reader.masked_parts.len()), (one, 0), "disabled: {ids:?}");
+            assert!(reader.takes_mask(false), "{ids:?}");
+            assert_eq!(reader.masked_parts, if one { HashSet::new() } else { ids });
+        }
+    }
+
+    /// Where the opacity mask of a compound clipping path with type shows what is outside its art, or is inverted, an object
+    /// that the path paints with a mask of its own goes into a group with that mask. Under any other, the mask's art takes
+    /// the object's own.
+    #[test]
+    fn what_a_clipping_path_with_type_paints_shows_where_its_own_mask_and_the_paths_do() {
+        let square = |id| {
+            let corners = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)].map(craft_geom::Point::from);
+            Node::path(NodeId(id), PathData::single(SubPath::polyline(&corners, true)), Default::default())
+        };
+        for (clip, invert, grouped) in [(true, false, false), (false, false, true), (true, true, true), (false, true, true)] {
+            let mut reader = Reader::new(&[]);
+            let mut part = square(1);
+            (part.blend, part.knockout_shape) = (BlendMode::Multiply, true);
+            part.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(square(2), true)));
+            let mut shape = square(3);
+            let mut mask = vectorcraft_doc::OpacityMask::new(square(4), clip);
+            mask.invert = invert;
+            shape.extras_mut().mask = Some(Box::new(mask));
+            reader.type_paints.insert(shape.id, TypePaint { under: vec![part], ..TypePaint::default() });
+            let paint = reader.type_paint_of(&shape).expect("within the limits");
+            let [n] = paint.under.as_slice() else { panic!("one object: {paint:?}") };
+            let mask = n.extras().mask.clone().expect("the path's mask");
+            assert_eq!((mask.clip, mask.invert, n.blend, n.knockout_shape), (clip, invert, BlendMode::Multiply, true));
+            let member = n.children().and_then(|c| c.first());
+            let own = member.map(|c| (c.extras().mask.is_some(), c.blend, c.knockout_shape));
+            assert_eq!(own, grouped.then_some((true, BlendMode::Normal, false)), "clip {clip}, invert {invert}");
+            assert_eq!(mask.art.extras().mask.is_some(), !grouped, "clip {clip}, invert {invert}");
+        }
     }
 
     #[test]

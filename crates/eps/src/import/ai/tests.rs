@@ -8647,6 +8647,12 @@ fn legacy_type_used_as_a_mask_alone_or_grouped_in_a_compound_path_clips() {
     let mask = format!("%_/ArtDictionary :\n%_/Mask :\n%_X=\n{}%_X+\n%_(Art) ,\n%_; (AI9_Mask) ,\n%_;\n", on_hidden_lines(&square));
     let r = legacy_read(&format!("q\n*u\n*u\n{path}*U\n{mask}{text}*U\n{square}Q\n"));
     assert!(r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), "{:?}", r.warnings);
+    // Nor with a compound path of parts under one, nor beside art that a compound path doesn't draw: type to be shown.
+    let shown = second.replace("7 Tr", "0 Tr");
+    for parts in [format!("*u\n{path}{text}*U\n{mask}"), format!("{text}{shown}"), format!("u\n{text}{shown}U\n{path}")] {
+        let r = legacy_read(&format!("q\n*u\n{parts}*U\n{square}Q\n"));
+        assert!(r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), "{parts}: {:?}", r.warnings);
+    }
     // A clipping group in a compound path of a layer clips nothing around the compound path.
     let doc = legacy_read(&format!("{square}*u\nq\n{path}Q\n{square}*U\n")).doc;
     let NodeKind::Layer { clip: false, .. } = &doc.layers[0].kind else { panic!("{:?}", doc.layers[0].kind) };
@@ -8659,6 +8665,45 @@ fn legacy_type_used_as_a_mask_alone_or_grouped_in_a_compound_path_clips() {
     let doc = legacy_read(&format!("{square}*u\n{path}{text}*U\n")).doc;
     let NodeKind::Layer { children, clip: true, .. } = &doc.layers[0].kind else { panic!("{:?}", doc.layers[0].kind) };
     assert_eq!((children.len(), texts_in(&children[0]).len()), (2, 1));
+}
+
+/// A path with as much area on one side of its crossing as on the other winds neither way as a whole. It adds what it
+/// encloses to a compound clipping path with type, also beside paths that wind both ways.
+#[test]
+fn a_figure_eight_in_a_compound_clipping_path_with_type_clips() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let text = point_type("7 Tr\n/_Helvetica 40 Tf", "Hi");
+    let (against, with) = (clip_rect([5.0, 45.0, 60.0, 54.0], false), clip_rect([40.0, 30.0, 60.0, 40.0], true));
+    let in_against = |p: Point| (5.0..60.0).contains(&p.x) && (46.0..55.0).contains(&p.y);
+    let in_with = |p: Point| (40.0..60.0).contains(&p.x) && (60.0..70.0).contains(&p.y);
+    // Some of these areas are 0 but for rounding, on either side of it.
+    for (dx, dy) in [(0.0, 0.0), (0.1, 0.3), (0.2, 0.1), (0.3, 0.6), (0.7, 0.2)] {
+        let (x0, x1, y0, y1) = (5.0 + dx, 25.0 + dx, 35.0 + dy, 41.0 + dy);
+        let eight = format!("{x0} {y0} m\n{x1} {y1} L\n{x1} {y0} L\n{x0} {y1} L\nh\nW\nn\n");
+        let r = legacy_read(&format!("q\n*u\n{text}{against}{with}{eight}*U\n{square}Q\n"));
+        assert_eq!(r.warnings, Vec::<String>::new(), "{dx} {dy}");
+        let a = art(&r.doc);
+        let in_eight = |p: Point| (x0..x1).contains(&p.x) && (p.y - (62.0 - dy)).abs() < 0.3 * (p.x - (15.0 + dx)).abs();
+        let counts = check_clip_area(clip_and_art(&a[0]).0, |lettered, p| lettered != in_against(p) || in_with(p) || in_eight(p));
+        assert_eq!(counts.map(|n| n > 0), [true; 4], "{dx} {dy}: {counts:?}");
+    }
+}
+
+/// The last path that paints says the fill rule of a compound clipping path with type, also where its fill is read apart
+/// from it.
+#[test]
+fn the_painted_path_of_a_compound_clipping_path_with_type_sets_its_fill_rule() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let text = point_type("7 Tr\n/_Helvetica 40 Tf", "Hi");
+    let filled = format!("1 XR\n0 1 0 Xa\n{}h\nW\nf\n", rect_path(5.0, 30.0, 40.0, 44.0));
+    let r = legacy_read(&format!("q\n*u\n{filled}0 XR\n{}{text}*U\n{square}Q\n", clip_rect([20.0, 34.0, 60.0, 60.0], false)));
+    assert_eq!(r.warnings, Vec::<String>::new());
+    let a = art(&r.doc);
+    let (clip, _) = clip_and_art(&a[0]);
+    let in_filled = |p: Point| (5.0..40.0).contains(&p.x) && (56.0..70.0).contains(&p.y);
+    let in_plain = |p: Point| (20.0..60.0).contains(&p.x) && (40.0..66.0).contains(&p.y);
+    let counts = check_clip_area(clip, |lettered, p| lettered ^ in_filled(p) ^ in_plain(p));
+    assert_eq!(counts.map(|n| n > 0), [true; 4], "{counts:?}");
 }
 
 /// What the type and the paths of a compound clipping path paint stays: fills under the clipped art, inside the clipping
@@ -8703,6 +8748,28 @@ fn legacy_type_used_as_a_mask_in_a_compound_path_keeps_its_paint() {
     let (clip, rest) = clip_and_art(&a[0]);
     assert!(matches!(clip.kind, NodeKind::Text(_)), "{:?}", clip.kind);
     assert_eq!((clip.opacity, opacities(rest)), (0.5, vec![1.0]));
+    // So is that after a compound path or a group in it, whose parts are its own.
+    for (open, close) in [("*u", "*U"), ("u", "U")] {
+        let inner = format!("{open}\n{rect}{text}{close}\n0 0.5 0 0 0 Xy\n6 () XW\n0 1 0 0 0 Xy\n");
+        let doc = legacy_read(&format!("q\n*u\n{inner}*U\n1 0 0 Xa\n{square}Q\n")).doc;
+        let a = art(&doc);
+        let NodeKind::Group { children, clip: false } = &a[0].kind else { panic!("{open}: {:?}", a[0].kind) };
+        let (_, under) = clip_and_art(&children[0]);
+        assert_eq!((opacities(under), opacities(&children[1..])), (vec![0.5, 0.5, 1.0], vec![0.5, 0.5]), "{open}");
+    }
+    // It is over that of the parts: a group's that is the current one, with no `Xy` after the group, and a compound path's
+    // around another one of type alone.
+    let half = "0 0.5 0 0 0 Xy\n";
+    let grouped = format!("u\n{half}{rect}{text}U\n0 0 Xd\n6 () XW\n0 1 0 0 0 Xy\n*U\n");
+    let alone = format!("*u\n{text}*U\n{half}6 () XW\n*U\n{half}6 () XW\n0 1 0 0 0 Xy\n");
+    for (inner, parts) in [(grouped, 2), (alone, 1)] {
+        let doc = legacy_read(&format!("q\n*u\n{inner}1 0 0 Xa\n{square}Q\n")).doc;
+        let a = art(&doc);
+        let NodeKind::Group { children, clip: false } = &a[0].kind else { panic!("{inner}: {:?}", a[0].kind) };
+        let (_, under) = clip_and_art(&children[0]);
+        let quarter = vec![0.25; parts];
+        assert_eq!((opacities(under), opacities(&children[1..])), ([&quarter[..], &[1.0]].concat(), quarter), "{inner}");
+    }
     // Where it clips its layer, the strokes over it leave the layer's ruler guide a guide.
     let doc = legacy_read(&format!("*u\n{rect}{text}*U\n{square}{}", guide_line(0.0, 30.0, 200.0, 30.0, "N"))).doc;
     assert_eq!(guide_lines(&doc), [Guide { artboard: Some(1), layer: Some(doc.layers[0].id), ..Guide::new(false, 70.0) }]);

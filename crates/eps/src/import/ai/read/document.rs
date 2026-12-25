@@ -1332,7 +1332,8 @@ impl<'a> Reader<'a> {
                 // An image's alpha channel is its opacity mask already: that mask's art takes this one,
                 // so both cover the image.
                 let alpha_masked = self.last_object().map(|n| n.id).is_some_and(|id| self.alpha_masked.contains(&id));
-                if let Some(n) = self.last_object().filter(|n| !matches!(n.kind, NodeKind::Layer { .. })) {
+                let takes_mask = self.takes_mask(on("Disabled"));
+                if let Some(n) = self.last_object().filter(|n| takes_mask && !matches!(n.kind, NodeKind::Layer { .. })) {
                     {
                         let mut extras = n.extras_mut();
                         match &mut extras.mask {
