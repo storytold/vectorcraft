@@ -40,6 +40,7 @@ pub mod autosave;
 pub mod background;
 mod brand;
 pub mod canvas;
+mod caught;
 pub mod chrome;
 pub mod community;
 pub mod control;
@@ -180,6 +181,8 @@ pub struct VectorcraftApp {
     pub perf: Perf,
     /// The parts of the main window's last finished frame, which `ui.inspect` reports.
     pub(crate) spans: caches::FrameSpans,
+    /// The panics caught while the window drew, and the parts of it that stopped for them.
+    pub(crate) caught: caught::Caught,
     /// Docking state that lives for the session only.
     pub(crate) dock_rt: panel_docking::Runtime,
     /// macOS: the room the app bar keeps for the window buttons the host centered on it, in the

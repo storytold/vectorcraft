@@ -50,6 +50,105 @@ fn recent_fonts_follow_committed_choices_and_the_count_preference() {
     assert_eq!(restored.recent_fonts, ["Source Serif 4", "Inter"]);
 }
 
+/// A font that no character takes is not a recent font: the text has it already, or Missing Glyph Protection keeps
+/// every letter in its font. A font chosen for empty text is one, since the text is then typed in it, and so is one
+/// that draws the capitals of All Caps. New type records a font when its family changes.
+#[test]
+fn a_font_no_character_takes_is_not_recent() {
+    const SHORT: &str = "Recent Fonts Without Letters 5207";
+    let outline = craft_geom::Shape::to_path(&craft_geom::Rect::new(50.0, 0.0, 450.0, 700.0), 0.1);
+    let info = vectorcraft_text::FileFontInfo { family: SHORT.into(), style: "Regular".into(), ..Default::default() };
+    let glyphs = ['7', 'Q', ' '].map(|ch| vectorcraft_text::FileGlyph { ch, outline: outline.clone(), advance: 500.0 });
+    FontDb::global().add_font(vectorcraft_text::build_file_font(&info, &glyphs).expect("the test font builds"));
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({})).unwrap();
+    // A private use character that neither font has, and a zero-width space.
+    let text = "no letters\nhere\u{200b} \u{f8a7}";
+    let id = app.run("text.create", json!({"x": 20, "y": 50, "text": text, "font": "Inter"})).unwrap()["id"].clone();
+    let empty = app.run("text.create", json!({"x": 20, "y": 150, "text": "a", "font": "Inter"})).unwrap()["id"].clone();
+    app.run("text.setText", json!({"ids": [empty], "text": ""})).unwrap();
+    for (command, params) in [
+        ("text.setStyle", json!({"ids": [id], "font": SHORT})),
+        ("text.setStyle", json!({"ids": [id, empty], "font": SHORT})),
+        ("text.setRangeStyle", json!({"id": id, "font": SHORT})),
+        ("text.keepFont", json!({"id": id, "font": SHORT})),
+        ("text.setStyle", json!({"ids": [id], "font": "Inter"})),
+        ("text.setStyle", json!({"ids": [id], "font": "Inter", "style": "Bold"})),
+        ("text.setRangeStyle", json!({"id": id, "font": "Inter"})),
+        ("text.keepFont", json!({"id": id, "font": "Inter"})),
+    ] {
+        // Protection leaves the spaces in the new font, so each command starts from text all in Inter.
+        app.session.execute("text.setStyle", &json!({"ids": [id, empty], "font": "Inter", "style": "Regular"})).unwrap();
+        assert_eq!(app.run(command, params.clone()).unwrap()["fontChanged"], false, "{command} {params}");
+        assert!(app.recent_fonts().is_empty(), "{command} {params}: {:?}", app.recent_fonts());
+    }
+
+    app.run("text.editRange", json!({"id": id, "start": 0, "end": 0, "insert": "7"})).unwrap();
+    assert_eq!(app.run("text.setStyle", json!({"ids": [id], "font": SHORT})).unwrap()["fontChanged"], true);
+    assert_eq!(app.recent_fonts(), [SHORT], "one character took it");
+    app.run("text.setText", json!({"ids": [id], "text": ""})).unwrap();
+    assert_eq!(app.run("text.setRangeStyle", json!({"id": id, "font": "Source Serif 4"})).unwrap()["fontChanged"], true);
+    assert_eq!(app.recent_fonts(), ["Source Serif 4", SHORT]);
+    assert!(app.run("text.setStyle", json!({"ids": [id], "size": 20})).unwrap().get("fontChanged").is_none(), "no font given");
+
+    app.run("text.setText", json!({"ids": [id], "text": "q-"})).unwrap();
+    app.run("text.setRangeStyle", json!({"id": id, "allCaps": true})).unwrap();
+    assert_eq!(app.run("text.setStyle", json!({"ids": [id], "font": SHORT})).unwrap()["fontChanged"], true, "the font draws the capital");
+    assert_eq!(app.recent_fonts(), [SHORT, "Source Serif 4"]);
+
+    app.run("select.none", json!({})).unwrap();
+    assert_eq!(app.run("text.newTypeStyle", json!({"font": "Inter"})).unwrap()["fontChanged"], true);
+    assert_eq!(app.recent_fonts(), ["Inter", SHORT, "Source Serif 4"]);
+    app.run("text.newTypeStyle", json!({"font": "JetBrains Mono"})).unwrap();
+    app.ui.recent_fonts.clear();
+    assert_eq!(app.run("text.newTypeStyle", json!({"font": "JetBrains Mono", "style": "Bold"})).unwrap()["fontChanged"], false);
+    assert!(app.recent_fonts().is_empty(), "another style of the same family");
+}
+
+/// The steps of a batch, which is also how an action plays, list the fonts that text took, the last step's first. A
+/// discarded batch lists none.
+#[test]
+fn a_batch_lists_the_fonts_its_steps_applied() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({})).unwrap();
+    let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "Batch", "font": "Inter"})).unwrap()["id"].clone();
+
+    let discarded = json!({"discard": true, "commands": [{"command": "text.setStyle", "params": {"ids": [id], "font": "Source Serif 4"}}]});
+    assert_eq!(app.run("command.batch", discarded).unwrap()["results"][0]["fontChanged"], true);
+    assert_eq!(font_of(&app, id.as_u64().unwrap()), "Inter");
+    assert!(app.recent_fonts().is_empty(), "{:?}", app.recent_fonts());
+
+    let steps = json!({"commands": [
+        {"command": "text.setStyle", "params": {"ids": [id], "font": "Source Serif 4"}},
+        {"command": "text.keepFont", "params": {"id": id, "font": "JetBrains Mono"}},
+        {"command": "text.setRangeStyle", "params": {"id": id, "font": "Inter"}},
+        {"command": "text.setStyle", "params": {"ids": [id], "font": "Inter", "style": "Bold"}},
+        {"command": "select.none"},
+        {"command": "text.newTypeStyle", "params": {"font": "Source Serif 4"}},
+    ]});
+    let reply = app.run("command.batch", steps).unwrap();
+    assert_eq!(reply["results"][3]["fontChanged"], false, "{reply}");
+    assert_eq!(app.recent_fonts(), ["Source Serif 4", "Inter", "JetBrains Mono"]);
+
+    app.ui.recent_fonts.clear();
+    let unchanged = json!({"commands": [{"command": "text.setStyle", "params": {"ids": [id], "font": "Inter"}}]});
+    app.run("command.batch", unchanged).unwrap();
+    assert!(app.recent_fonts().is_empty(), "the text is in that font already");
+
+    // A composite font is available only while its document is in front.
+    const COMPOSITE: &str = "Recent Fonts Composite 5207";
+    let parts = json!({"name": COMPOSITE, "parts": {"kanji": {"font": "Source Sans 3"}, "roman": {"font": "JetBrains Mono"}}});
+    app.run("type.compositeFonts.set", json!({"fonts": [parts]})).unwrap();
+    let switches = json!({"commands": [
+        {"command": "text.replaceFont", "params": {"from": {"family": "Inter"}, "to": {"family": COMPOSITE}}},
+        {"command": "file.new"},
+    ]});
+    app.run("command.batch", switches).unwrap();
+    assert_eq!(FontDb::global().stored_family(COMPOSITE, "Regular"), None);
+    assert_eq!(app.recent_fonts(), [COMPOSITE]);
+}
+
 #[test]
 fn the_font_sample_text_choice_is_shared_and_saved() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());

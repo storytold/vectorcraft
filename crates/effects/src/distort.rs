@@ -6,7 +6,7 @@ use craft_pathops::addons::pathtools::insert_at;
 use serde_json::Value;
 
 use crate::util::{
-    catmull_rom, fit_piece, flag, map_handles_within, map_nonlinear_within, mean_size, noise, normal_at, num, pieces, seed, seg_cubic, smooth_points,
+    catmull_rom, fit_piece, flag, map_handles_within, map_nonlinear_within, mean_size, noise, normal_at, num, pieces, seed, smooth_points,
 };
 
 fn diag(b: Rect) -> f64 {
@@ -47,34 +47,20 @@ pub(crate) fn free_distort_corners(b: Rect, p: &Value) -> [Point; 4] {
     c.map(|q| Point::new(b.x0 + q.x * w, b.y0 + q.y * h))
 }
 
-/// Pucker & Bloat: anchors move toward (bloat) or away from (pucker) the centre, handles the
-/// opposite way.
+/// Pucker & Bloat: each anchor moves `amount` percent of its way to the center of `b` (away from it
+/// for a negative amount, Pucker), and each handle as far the other way. A straight segment's
+/// handles lie on its anchors, so it bends too.
 pub fn pucker_bloat(path: &PathData, b: Rect, amount: f64) -> PathData {
     let a = amount.clamp(-200.0, 200.0) / 100.0;
     if a == 0.0 {
         return path.clone();
     }
     let c = b.center();
-    // Lines have retracted handles: give them handles at 1/3 before distorting so they bulge.
-    {
-        let mut res = path.clone();
-        for (si, sp) in res.subpaths.iter_mut().enumerate() {
-            let n = sp.anchors.len();
-            let segs = sp.segment_count();
-            let orig = &path.subpaths[si];
-            for i in 0..segs {
-                let cub = seg_cubic(orig, i);
-                let j = (i + 1) % n;
-                sp.anchors[i].h_out = cub.p1;
-                sp.anchors[j].h_in = cub.p2;
-            }
-            for an in &mut sp.anchors {
-                let p = an.p;
-                *an = Anchor::with_handles(p.lerp(c, a * 0.5), an.h_in.lerp(c, -a * 0.5), an.h_out.lerp(c, -a * 0.5));
-            }
-        }
-        res
+    let mut res = path.clone();
+    for an in res.subpaths.iter_mut().flat_map(|sp| &mut sp.anchors) {
+        *an = Anchor::with_handles(an.p.lerp(c, a), an.h_in.lerp(c, -a), an.h_out.lerp(c, -a));
     }
+    res
 }
 
 /// Most points Roughen resamples one segment into.

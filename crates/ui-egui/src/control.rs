@@ -1879,6 +1879,9 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
                 }
             });
             app.held_set = held_set;
+            // Continue in a stop's message box plays on here, where the steps left keep to the request's file access. The
+            // frame's dialog pump runs outside the request.
+            crate::dialogs::actions::take_stop_answer(app);
             reply.unwrap_or_else(|| err(format!("unknown method `{method}`")))
         }
         "ui.resize" => {
