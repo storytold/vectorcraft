@@ -629,6 +629,23 @@ mod tests {
 
         files.open_symbol(&mut d, id, &FlattenOptions::default()).unwrap();
         assert!(matches!(d.node(id).unwrap().kind, NodeKind::Group { .. }), "the drawn art");
+
+        d = shown;
+        d.node_mut(id).unwrap().opacity = 0.0;
+        let clear = d.clone();
+        let mut files = Files { left: 100, ..Files::new() };
+        files.open_symbol(&mut d, id, &whole).unwrap();
+        assert!(d == clear, "a visible instance at 0% opacity stays");
+        assert_eq!(files.left, 100);
+
+        let instance = d.remove(id).unwrap();
+        let mut group = Node::group(d.alloc_id(), vec![instance]);
+        group.knockout = vectorcraft_doc::Knockout::On;
+        d.insert(Some(d.layers[0].id), 0, group).unwrap();
+        let knockout = d.clone();
+        let error = Files::new().open_symbol(&mut d, id, &whole).unwrap_err().to_string();
+        assert!(error.contains(EFFECT_INCOMPLETE), "{error}");
+        assert!(d == knockout, "a refused instance in a knockout group changes nothing");
     }
 
     /// A file looked at as the deepest one read is looked into again when it is placed directly.

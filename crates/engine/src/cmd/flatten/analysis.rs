@@ -2202,8 +2202,8 @@ pub(super) fn drop_hidden_art(n: &mut Node, keep_clear: bool) {
 
 /// [`effects::bake_art`], where an effect that could not be applied in full fails the enclosing
 /// evaluation that requires whole effects ([`effects::try_whole_effects`]) only in art that shows
-/// ([`drop_hidden_art`], which takes `keep_clear`). The other art in `n` is left out of the result
-/// then, and `n` loses its effects when it does not show itself.
+/// ([`drop_hidden_art`], which takes `keep_clear`). When one fails, `n` is baked again without its
+/// other art, and without its effects where it does not show itself.
 fn bake_shown(d: &mut Document, n: &Node, keep_clear: bool) -> Option<Node> {
     if !effects::requires_whole_effects() {
         return effects::bake_art(d, n);
@@ -2344,7 +2344,7 @@ pub(super) fn clips_unpainted_art(d: &Document, id: NodeId) -> bool {
 /// Whether nothing paints the region of the clip group or clipping layer `holder` of `d` for its
 /// opacity: it is [`fully_transparent`], and so is each group or layer around it with a fill or
 /// stroke of its own. Those paint the shapes of their members whatever the members' opacity.
-fn region_unpainted(d: &Document, holder: NodeId) -> bool {
+pub(super) fn region_unpainted(d: &Document, holder: NodeId) -> bool {
     let around = d.ancestry(holder).unwrap_or_default();
     let painted = |id: &NodeId| d.node(*id).is_some_and(|n| n.appearance.paints_members()) && !fully_transparent(d, *id);
     fully_transparent(d, holder) && !around.iter().any(painted)

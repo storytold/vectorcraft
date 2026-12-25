@@ -2866,6 +2866,45 @@ fn mask_art_at_no_opacity_does_not_fail_a_render_that_requires_whole_effects() {
     }
 }
 
+/// A geometry effect that can't be applied on a clipping path fails a render that requires whole
+/// effects when the path clips art that draws, paints something itself or is in a knockout group.
+#[test]
+fn an_unused_clipping_path_does_not_fail_a_render_that_requires_whole_effects() {
+    use vectorcraft_doc::Knockout;
+
+    let region = Rect::new(0.0, 0.0, 50.0, 50.0);
+    let bounds = Rect::new(10.0, 10.0, 40.0, 40.0);
+    let cases = [
+        ("shown", true, 1.0, false, Knockout::Off, true),
+        ("hidden", false, 1.0, false, Knockout::Off, false),
+        ("transparent", true, 0.0, false, Knockout::Off, false),
+        ("painted clip", false, 1.0, true, Knockout::Off, true),
+        ("hidden painted clip", false, 1.0, true, Knockout::Off, false),
+        ("stroked clip at 0% opacity", false, 1.0, true, Knockout::Off, false),
+        ("knockout", true, 0.0, false, Knockout::On, true),
+    ];
+    for (case, visible, opacity, painted, knockout, fails) in cases {
+        let mut d = doc_with(bounds, Color::BLACK, vec![]);
+        let member = d.layers[0].children().unwrap()[0].id;
+        let mut art = Arc::unwrap_or_clone(d.remove(member).unwrap());
+        (art.visible, art.opacity) = (visible, opacity);
+        let paint = if painted { Paint::solid(Color::BLACK) } else { Paint::None };
+        let looks = if case.starts_with("stroked") { Appearance::basic(Paint::None, paint, 2.0) } else { Appearance::basic(paint, Paint::None, 0.0) };
+        let mut clip = Node::path(d.alloc_id(), shapes::rectangle(bounds), looks);
+        clip.set_clipping_path(true);
+        clip.visible = !case.starts_with("hidden painted");
+        clip.opacity = if case.ends_with("0% opacity") { 0.0 } else { 1.0 };
+        clip.appearance.effects.push(Effect { id: "plugin.test.render.absent".into(), params: json!({}), visible: true });
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(clip), Arc::new(art)]);
+        group.set_clips(true);
+        group.knockout = knockout;
+        d.insert(Some(d.layers[0].id), 0, group).unwrap();
+
+        let drawn = crate::effects::try_whole_effects(|| Renderer::new().render_region(&d, region, 1.0, false));
+        assert_eq!(drawn.is_err(), fails, "{case}");
+    }
+}
+
 /// Art made again for an object, after what it read from outside it changed, takes the place of
 /// the art held for it, and of its bytes.
 #[test]

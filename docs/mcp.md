@@ -12754,7 +12754,8 @@ a clipping path hides entirely counts too, since the effect could have drawn it 
 art does not count when it paints nothing and everything it clips is hidden or at 0% opacity, unless a knockout group or
 a fill, stroke or effect of a group around it uses its shape. `textToOutlines` also
 fails with this message for such an effect on type on a perspective plane or in a clipping path, and `strokesToOutlines`
-for one on a path whose strokes it outlines. An object that the command leaves as it is keeps its effects. Exports that flatten transparency draw the art as the canvas does, without the effect.
+for one on a path whose strokes it outlines. An object that the command leaves as it is keeps its effects. Exports that flatten
+transparency draw the art as the canvas does.
 The result reports `{ids, vector, rasterized, options}`. When an image in the art
 can't be decoded, the image that replaces the art does not show it, and the result also carries `warning`: "an image
 couldn't be decoded and is missing from the picture", the note raster exports give. The result also warns when a
@@ -13927,7 +13928,7 @@ flattens with the paint of its clipping path is one object, with the `id` of the
 was too complex to trim and kept its inner stroke lobes. When art cannot be outlined, the preview fails with the error
 that `object.flattenTransparency` gives, including for art without transparency that `textToOutlines` or
 `strokesToOutlines` changes. It does not fail for a geometry effect that can't be applied in full: it reports on the art
-as the canvas draws it, without the effect.
+as the canvas draws it.
 
 ```json
 {"name":"run_command","arguments":{"command":"flattener.preview","params":{"highlight":"allRasterized","preset":"low"}}}

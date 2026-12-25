@@ -1158,6 +1158,15 @@ impl Renderer {
             }
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
                 let (background, fill, stroke) = children.first().map(|clip| self.clip_paint_of(clip)).unwrap_or_default();
+                // In a strict render, an effect that can't be applied on a clipping path does not count
+                // when neither the path nor what it clips draws anything.
+                let strict = effects::requires_complete_outlines() || effects::requires_whole_effects();
+                if strict && !knockout && !self.is_shape(n) {
+                    let mut drawn = [&background, &fill, &stroke].into_iter().flatten().chain(children.iter().skip(1));
+                    if drawn.all(|c| crate::node_checks::left_out(f.opts, f.doc, c) || self.adds_nothing_strictly(f, c)) {
+                        return;
+                    }
+                }
                 let mut shared = self.shared_masks_of(ctx, f, [&background, &fill, &stroke].into_iter().flatten());
                 if let Some(background) = &background {
                     self.draw_clip_part(ctx, f, background, &mut shared);

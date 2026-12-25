@@ -758,26 +758,26 @@ fn flatten_transparency_outlines_type_only_without_dropping_its_effect() {
 /// when it opens the placed file that holds it.
 #[test]
 fn flatten_transparency_refuses_an_incomplete_effect_of_an_instance_in_a_placed_file_it_opens() {
-    use vectorcraft_doc::appearance::{AppearanceItem, FillLayer};
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::Appearance;
 
     let dir = crate::tests_links::Folder::new("flatten-incomplete-instance");
     for incomplete in [false, true] {
         let mut file = session();
         let square = rect(&mut file, 20);
-        let text = id_of(&file.execute("text.create", &json!({"x": 20, "y": 90, "text": "AB", "size": 24})).unwrap());
-        select(&mut file, &[square, text]);
-        file.execute("symbol.new", &json!({"name": "Label"})).unwrap();
-        let mut instance = None;
-        file.doc().unwrap().doc.walk(|n| {
-            if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
-                instance = Some(n.id);
-            }
-        });
-        let mut row = FillLayer::new(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK));
         if incomplete {
-            row.effects.push(missing_plugin());
+            add_effect(&mut file, square, missing_plugin());
         }
-        edit(&mut file, instance.unwrap(), |n| n.appearance.items.push(AppearanceItem::Fill(row)));
+        select(&mut file, &[square]);
+        let envelope = id_of(&file.execute("object.envelope.makeWithWarp", &json!({"style": "arch", "bend": 20})).unwrap());
+        file.execute("object.envelope.options", &json!({"distortAppearance": true})).unwrap();
+        let text = id_of(&file.execute("text.create", &json!({"x": 20, "y": 90, "text": "AB", "size": 24})).unwrap());
+        select(&mut file, &[envelope, text]);
+        let instance = id_of(&file.execute("symbol.new", &json!({"name": "Label"})).unwrap());
+        edit(&mut file, instance, |n| {
+            *n.appearance = Appearance::basic(Paint::None, Paint::None, 0.0);
+            n.appearance.items[0].effects_mut().push(Effect { id: "path.offsetPath".into(), params: json!({"offset": 3}), visible: true });
+        });
         let path = dir.file(&format!("label-{incomplete}.vectorcraft"));
         crate::tests_links::write(&path, &vectorcraft_format::save_file(&file.doc().unwrap().doc));
 
@@ -815,8 +815,13 @@ fn flatten_transparency_refuses_an_incomplete_effect_of_an_envelope_of_type_that
     add_effect(&mut s, envelope, missing_plugin());
     let params = json!({"ids": [mask.0], "textToOutlines": true});
     refuses(&mut s, FLATTEN, params.clone(), FLATTEN_ERROR, "envelope");
+    edit(&mut s, envelope, |n| n.visible = false);
+    refuses(&mut s, FLATTEN, params.clone(), FLATTEN_ERROR, "hidden envelope");
 
-    edit(&mut s, envelope, |n| n.appearance.effects.clear());
+    edit(&mut s, envelope, |n| {
+        n.visible = true;
+        n.appearance.effects.clear();
+    });
     s.execute(FLATTEN, &params).unwrap();
     assert!(s.doc().unwrap().doc.node(envelope).is_none_or(|n| n.path_data().is_some()), "the envelope is outlined");
 }
