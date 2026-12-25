@@ -1,21 +1,20 @@
 use super::actual_text::ActualGlyph;
 use super::cid::{CidText, FontInfo, comparable, font_chars, identify_glyph, matching_face, replacement, unify_radical};
 use super::entry::{
-    AI_VIEW, CLIPS_LEFT_OUT, CONFLICTING_GLYPHS_NOTE, MAX_NESTED, OVERPRINT_UNREAD, OVERPRINT_ZERO_MODE, PATTERN_REUSE, RESHAPED_TEXT_NOTE,
-    TEXT_LINE_OUTLINES, TEXT_OUTLINES, TOO_MANY_OBJECTS, UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE, UNSORTED, max_objects,
+    AI_VIEW, CLIPS_LEFT_OUT, CONFLICTING_GLYPHS_NOTE, GLYPHS_PARTED, MAX_NESTED, OVERPRINT_UNREAD, OVERPRINT_ZERO_MODE, PATTERN_REUSE,
+    RESHAPED_TEXT_NOTE, TEXT_LINE_OUTLINES, TEXT_OUTLINES, TOO_MANY_OBJECTS, UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE, UNSORTED, max_objects,
 };
 use super::reshaped;
 use super::state::{
-    Builder, Frame, FrameKind, GlyphRun, HeldStroke, PatternReading, Saved, bounds, gray_png, grouped, mean_scale, opacity_in_range, paints, round3,
-    same_stroke, stroke_layer, touches, type_stroke,
+    Builder, Frame, FrameKind, GlyphRun, GlyphText, HeldStroke, KeptGlyphs, PatternReading, Saved, TextElement, bounds, gray_png, grouped,
+    may_overlap, mean_scale, opacity_in_range, paints, round3, stroke_layer, touches, type_stroke,
 };
-use super::stretched::same_ctm;
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, BfString, BlendMode, CacheKey, Color, Colors, Families, FillLayer, FillRule, FunctionBudget,
     FunctionPaint, HashMap, HashSet, ImageBlob, ImageObject, Knockout, Look, MaskSpec, MaskType, Native, Node, NodeId, NodeKind, OpacityMask, Paint,
-    PathData, PathDrawMode, Pattern, PatternDef, Placement, Rect, Scan, Shape, SoftMask, StrokeProps, TextAs, TextLine, TextOverprint, TilingPattern,
-    Upright, Walked, clipped, contains, extend_clip, fold_stop_opacity, function_paint, gradient_shape, gray_backdrop, hides_backdrop, is_rectangle,
-    luminance, mask_spec, mesh_shading, shading_gradient,
+    PathData, PathDrawMode, Pattern, PatternDef, Placement, Rect, Scan, Shape, SoftMask, StrokeProps, TextAs, TextKnockout, TextLine, TextOverprint,
+    TilingPattern, Upright, Walked, clipped, contains, extend_clip, fold_stop_opacity, function_paint, gradient_shape, gray_backdrop, hides_backdrop,
+    is_rectangle, luminance, mask_spec, mesh_shading, shading_gradient,
 };
 use crate::import_fonts::program_facts;
 use crate::import_text::{in_reading_order, outlines_glyph};
@@ -46,6 +45,11 @@ const MAX_HELD: usize = 4096;
 /// hostile input: beyond them, each stroke goes over the first glyph it may go over after the one
 /// the stroke before it goes over.
 const MAX_REPLAY_WORK: usize = 1 << 20;
+
+/// The most objects that the masks in a mask's own art hold for the mask to be copied for each element
+/// of a knockout group ([`Builder::knockout_elements`]). The art of such masks is shared, so in a
+/// hostile file it can be read as many more objects than were made, a multiple at every level.
+const MAX_MASKS_IN_MASK: usize = 4096;
 
 fn is_colour_face(face: &vectorcraft_text::FontFace) -> bool {
     use skrifa::Tag;
@@ -81,7 +85,7 @@ impl<'p> Builder<'p> {
             clip_pair: Default::default(),
             shared_pages: false,
             fits_art: false,
-            glyphs: None,
+            glyphs: KeptGlyphs::default(),
             type3_run: None,
             text: None,
             text_glyphs: vec![],
@@ -200,7 +204,7 @@ impl<'p> Builder<'p> {
         self.root_groups.clear();
         self.blend = BlendMode::Normal;
         self.fill_overprint = (false, 0);
-        self.glyphs = None;
+        self.glyphs = KeptGlyphs::default();
         self.type3_run = None;
         self.text = None;
         self.text_glyphs.clear();
@@ -348,9 +352,10 @@ impl<'p> Builder<'p> {
         }
     }
 
-    /// Add `n`, drawn now, to the art: left out (with a warning) once the import's objects are
-    /// spent ([`TOO_MANY_OBJECTS`]).
+    /// Add `n`, drawn now, to the art, after the glyphs kept as outlines before it: left out (with a
+    /// warning) once the import's objects are spent ([`TOO_MANY_OBJECTS`]).
     pub(super) fn push_node(&mut self, mut n: Node) {
+        self.write_glyphs();
         let Some(left) = self.objects_left.checked_sub(1) else {
             self.lines.remove(&n.id);
             self.warn(TOO_MANY_OBJECTS);
@@ -369,7 +374,6 @@ impl<'p> Builder<'p> {
 
     /// Finish the open glyph runs, type 3 runs and the art drawn through the current soft mask.
     pub(super) fn flush(&mut self) {
-        self.flush_glyphs();
         self.flush_type3();
         self.flush_text();
         self.flush_masked();
@@ -519,6 +523,7 @@ impl<'p> Builder<'p> {
                 let isolate = isolate && (Node::children_blend(&children, &mut |c| c.blends_through()) || children_overprint(&children));
                 let knockout = knockout && children.len() > 1;
                 if knockout {
+                    children = self.knockout_elements(children);
                     children.iter_mut().for_each(|c| lift_opacity(Arc::make_mut(c)));
                 }
                 let plain = opacity >= 0.999 && blend == BlendMode::Normal && mask.is_none() && !isolate && !knockout;
@@ -671,14 +676,84 @@ impl<'p> Builder<'p> {
         self.reach(n).is_some_and(|b| !craft_geom::hit::polygon_covers_rect(path, b, 0.01))
     }
 
-    /// Finish the open run of glyphs kept as outlines, once the strokes held are matched
-    /// ([`Self::settle_strokes`]): whatever is drawn next ends their stroke pass.
-    pub(super) fn flush_glyphs(&mut self) {
-        self.settle_strokes();
-        let Some(run) = self.glyphs.take() else { return };
-        if run.path.elements().is_empty() {
-            return;
+    /// Write the glyphs kept as outlines so far. Anything else written does this first
+    /// ([`Self::push_node`]), and so does the end of the text ([`Self::flush_text`]).
+    ///
+    /// Text knockout, on unless the file turns it off, makes the glyphs of a text object one
+    /// element: where two overlap the later one replaces the earlier one, and the two do not
+    /// composite. One path of all the glyphs next to each other that are drawn alike paints so.
+    /// Several such paths that show what is below them and may overlap go in a knockout group.
+    fn write_glyphs(&mut self) {
+        for TextElement { runs, line, .. } in std::mem::take(&mut self.glyphs).elements {
+            let masked_apart = line && self.mask.is_some();
+            if masked_apart {
+                self.flush_masked();
+            }
+            // The group counts as an object too. Without room for it all, the paths are cut off at
+            // the most objects as any others are.
+            if runs.iter().any(|r| self.composites(r.opacity)) && may_overlap(&runs) && self.objects_left > runs.len() {
+                self.push_knockout(runs);
+                if masked_apart {
+                    self.flush_masked();
+                }
+                continue;
+            }
+            for r in runs {
+                let Some(n) = self.outline_node(r) else { continue };
+                self.push_node(n);
+                if masked_apart {
+                    self.flush_masked();
+                }
+            }
         }
+    }
+
+    /// The elements of a knockout group whose art is `children`: the contents of a knockout group
+    /// among them take its place when their opacities differ ([`Self::push_knockout`]). They
+    /// replace each other either way, and an opacity within a group lessens what the group knocks
+    /// out ([`lift_opacity`]).
+    fn knockout_elements(&mut self, children: Vec<Arc<Node>>) -> Vec<Arc<Node>> {
+        let mut out = Vec::with_capacity(children.len());
+        for n in children {
+            let mask = n.extras().mask.as_deref();
+            let art = match &n.kind {
+                NodeKind::Group { children: art, clip: false } if n.knockout == Knockout::On && !n.isolate => art.as_slice(),
+                _ => &[],
+            };
+            let differ = art.first().is_some_and(|a| art.iter().any(|c| c.opacity != a.opacity));
+            let free =
+                |c: &Arc<Node>| (n.blend == BlendMode::Normal || c.blend == BlendMode::Normal) && (mask.is_none() || c.extras().mask.is_none());
+            if !differ || !art.iter().all(free) {
+                out.push(n);
+                continue;
+            }
+            // Each element takes a copy of the mask, whose objects count as the import's do, and so
+            // do those of the masks in its art ([`Self::reid`] takes them all off).
+            let room = mask.is_none_or(|m| {
+                objects_of_masks_in(&m.art).is_some_and(|nested| m.art.count().saturating_add(nested).saturating_mul(art.len()) <= self.objects_left)
+            });
+            if !room {
+                out.push(n);
+                continue;
+            }
+            for c in art {
+                let mut c = Node::clone(c);
+                c.opacity *= n.opacity;
+                if n.blend != BlendMode::Normal {
+                    c.blend = n.blend;
+                }
+                if let Some(m) = mask {
+                    c.extras_mut().mask = Some(Box::new(self.fresh_mask(m.clone())));
+                }
+                out.push(Arc::new(c));
+            }
+        }
+        out
+    }
+
+    /// The path that glyphs `run` are kept as. `None` when their stroke's line paints nothing
+    /// ([`Self::line_node`]).
+    fn outline_node(&mut self, run: GlyphRun) -> Option<Node> {
         let mut n = match &run.stroke {
             None => {
                 let mut f = FillLayer::new(run.paint);
@@ -686,51 +761,69 @@ impl<'p> Builder<'p> {
                 let ap = Appearance { items: vec![AppearanceItem::Fill(f)], ..Default::default() };
                 Node::path(self.id(), PathData::from_bezpath(&run.path), ap)
             }
-            Some(p) => {
-                let Some(n) = self.line_node(&run.path, run.ctm, p, (run.paint, run.opacity, run.overprint)) else { return };
-                n
-            }
+            Some(p) => self.line_node(&run.path, run.ctm, p, (run.paint, run.opacity, run.overprint))?,
         };
         let of_line = n.name.as_deref() == Some(LINE_OUTLINE);
         n.name = Some(if of_line { TEXT_LINE_OUTLINES } else { TEXT_OUTLINES }.into());
-        self.push_node(n);
+        Some(n)
     }
 
-    /// Finish the open line of type ([`Self::finish_text`]) before something else is drawn: a
-    /// path, an image, a Type 3 glyph's art, or a change of blend mode or soft mask. Nothing is
-    /// drawn between a text-showing operator's fill pass and its stroke pass, so no stroke drawn
-    /// after this goes over a glyph finished before it either: the glyphs of lines finished
-    /// before their stroke pass could end are forgotten ([`Self::park_text`]).
+    /// Does art drawn now at `opacity` show what is below it: see-through, blended or masked?
+    fn composites(&self, opacity: f32) -> bool {
+        opacity < 0.999 || self.mask.is_some() || self.blend != BlendMode::Normal
+    }
+
+    /// What the page's walk tells of the text of a glyph drawn now at `opacity`. Text knockout is on
+    /// when nothing below the glyph shows, where it makes no difference, and in a nested reading,
+    /// which the walk doesn't follow: a stroke over a filled glyph is taken there as its operator's.
+    pub(super) fn glyph_text(&self, opacity: f32) -> GlyphText {
+        if self.nested > 0 {
+            return GlyphText { fill_stroke: true, ..GlyphText::default() };
+        }
+        let text = self.scan.see_through_text(self.paint_at);
+        if !self.composites(opacity) {
+            // A see-through glyph of its text object can replace it.
+            return GlyphText { object: text.with_opaque.then_some(self.paint_at), ..GlyphText::default() };
+        }
+        GlyphText { knockout: text.knockout, object: text.one_object.then_some(self.paint_at), fill_stroke: text.fill_stroke && !text.stroke_only }
+    }
+
+    /// Does a glyph kept as an outline with `knockout` composite with those it overlaps? One whose
+    /// text knockout can't be told doesn't, with a warning.
+    fn composites_apart(&mut self, knockout: TextKnockout) -> bool {
+        if knockout == TextKnockout::Mixed {
+            self.warn("some see-through text has text knockout turned off in a way that can't be read: its glyphs do not show through each other");
+        }
+        knockout == TextKnockout::Off
+    }
+
+    /// Finish the open line of type ([`Self::end_text`]) and the outlines it was kept as before
+    /// something else is drawn: a path, an image, a Type 3 glyph's art, or a change of blend mode
+    /// or soft mask. Nothing is drawn between a text-showing operator's fill pass and its stroke
+    /// pass, so no stroke drawn after this goes over a glyph finished before it either: the glyphs
+    /// of lines finished before their stroke pass could end are forgotten ([`Self::park_text`]).
     pub(super) fn flush_text(&mut self) {
-        self.finish_text();
+        self.end_text();
+        self.write_glyphs();
         self.lost = None;
         self.fill_pass.clear();
     }
 
-    /// Finish the open line of type ([`Self::end_text`]) and the outlines it was kept as. Unlike
-    /// [`Self::flush_text`] it keeps the glyphs of lines finished past the most kept: it also
-    /// runs as the next line starts ([`Self::park_text`]), which may be in the middle of a fill
-    /// pass, after one of its glyphs was kept as an outline.
-    fn finish_text(&mut self) {
-        if self.end_text() {
-            self.flush_glyphs();
-        }
-    }
-
-    /// Finish the open line of type, after the lines parked before it ([`Self::park_text`]).
-    /// `true`: the open line was kept as outlines instead ([`reshaped`]), which are left open as
-    /// the glyph run for an outline drawn next to join. It runs in the middle of a fill pass when
-    /// one of its glyphs is kept as an outline: the glyphs of lines finished past the most kept
-    /// before it are not forgotten there, as they are by [`Self::flush_text`].
-    pub(super) fn end_text(&mut self) -> bool {
+    /// Finish the open line of type, after the lines parked before it ([`Self::park_text`]). A
+    /// line kept as outlines instead ([`reshaped`]) is left open, for an outline drawn next to join
+    /// and for a stroke pass over it. This runs as the next line starts, and in the middle of a
+    /// fill pass when one of its glyphs is kept as an outline: the glyphs of lines finished past
+    /// the most kept before it are not forgotten here, as they are by [`Self::flush_text`].
+    pub(super) fn end_text(&mut self) {
         self.settle_strokes();
         self.release_parked(usize::MAX);
         // A path in a span, or its next glyph on another line, ends a line whose characters its
         // glyphs may not have drawn yet: the file doesn't draw them here.
         self.note_undrawn();
         let glyphs = std::mem::take(&mut self.text_glyphs);
-        let Some(line) = self.text.take() else { return false };
-        self.end_line(line, glyphs)
+        if let Some(line) = self.text.take() {
+            self.end_line(line, glyphs);
+        }
     }
 
     /// Finish the first `n` parked lines ([`Self::park_text`]), in the order they were drawn.
@@ -741,10 +834,9 @@ impl<'p> Builder<'p> {
         }
         let lines: Vec<_> = self.parked.drain(..n).collect();
         for (line, glyphs) in lines {
-            if self.end_line(line, glyphs) {
-                self.flush_glyphs();
-            }
+            self.end_line(line, glyphs);
         }
+        self.glyphs.close();
     }
 
     /// The open line ends where glyph drawn next starts another. The reader fills every glyph of
@@ -758,7 +850,7 @@ impl<'p> Builder<'p> {
     /// drawn over a later line or the open one: [`Self::settle_strokes`]; or over none of them:
     /// [`Self::end_fills`]), when anything else ends the open line ([`Self::end_text`]), and
     /// beyond [`MAX_PARKED`] lines: the glyphs of those are kept for the stroke after them
-    /// ([`Self::hold_stroke`]). A line finished here keeps them too ([`Self::finish_text`]): the
+    /// ([`Self::hold_stroke`]). A line finished here keeps them too ([`Self::end_text`]): the
     /// next line starting draws nothing else, and after a glyph kept as an outline there is no
     /// open line, so the operator's next glyph comes here in the middle of its fill pass.
     pub(super) fn park_text(&mut self, park: bool) {
@@ -777,7 +869,8 @@ impl<'p> Builder<'p> {
             }
             line => {
                 self.text = line;
-                self.finish_text();
+                self.end_text();
+                self.glyphs.close();
             }
         }
     }
@@ -1000,9 +1093,9 @@ impl<'p> Builder<'p> {
         }
     }
 
-    /// Finish `line` of type, whose `glyphs` are its outlines ([`Self::keep_glyph`]). `true`:
-    /// it was kept as them ([`Self::end_text`]).
-    fn end_line(&mut self, mut line: TextLine, glyphs: Vec<GlyphRun>) -> bool {
+    /// Finish `line` of type, whose `glyphs` are its outlines ([`Self::keep_glyph`]), which it may
+    /// be kept as ([`Self::end_text`]).
+    fn end_line(&mut self, mut line: TextLine, glyphs: Vec<GlyphRun>) {
         let held = std::mem::take(&mut line.held);
         let line_file_font = line.file_font;
         let line_conflict = line.file_conflict;
@@ -1010,7 +1103,6 @@ impl<'p> Builder<'p> {
         let can_outline = !glyphs.is_empty() && !line_type3;
         // Type the file names itself (ActualText) is in reading order as it stands.
         let checked = can_outline && line.mapped();
-        let mut outlined = false;
         // A line with a glyph the file's font can't keep (another glyph for the same character)
         // is kept as outlines too, so each glyph draws as the file does. That holds for a line
         // whose painted glyphs are all blank too (a space under ActualText naming a letter): its
@@ -1035,7 +1127,6 @@ impl<'p> Builder<'p> {
                 None
             };
             if let Some(note) = note {
-                outlined = true;
                 self.outline_line(glyphs, note);
             } else {
                 let mut n = Node::new(self.id(), NodeKind::Text(Box::new(t)));
@@ -1046,53 +1137,129 @@ impl<'p> Builder<'p> {
         } else if can_outline && (line_conflict || line_file_font) {
             // No text of its own: in a kept font, the rest of a span whose replacement went to an
             // earlier line (#13142). Type can't draw its glyphs, so they come in as outlines.
-            outlined = true;
             self.outline_line(glyphs, CONFLICTING_GLYPHS_NOTE);
-        }
-        if outlined && !held.is_empty() {
-            self.flush_glyphs();
         }
         // The strokes of its glyphs' outlines, right after it ([`import_lines`] makes them its stroke).
         for n in held {
             self.push_node(n);
         }
-        outlined
     }
 
-    /// Emit the line's kept glyph outlines as paths and add `note` to the warnings.
-    fn outline_line(&mut self, glyphs: Vec<GlyphRun>, note: &str) {
-        if self.mask.is_some() {
-            self.flush_glyphs();
+    /// Write glyph outline `g` as a path that no other glyph joins, under a soft mask of its own.
+    fn push_apart(&mut self, g: GlyphRun) {
+        self.write_glyphs();
+        self.flush_masked();
+        if let Some(n) = self.outline_node(g) {
+            self.push_node(n);
             self.flush_masked();
         }
+    }
+
+    /// Keep glyph `g`, drawn now, as an outline. It goes in one element with the glyphs kept before
+    /// it when it is drawn as the last of them is, when it is of their text object, or when it
+    /// strokes one of them.
+    pub(super) fn outline_glyph(&mut self, g: GlyphRun) {
+        if g.path.elements().is_empty() {
+            return;
+        }
+        if self.composites_apart(g.text.knockout) {
+            self.push_apart(g);
+            return;
+        }
+        let composites = self.composites(g.opacity);
+        if self.glyphs.continues(&g) || self.glyphs.same_object(&g) {
+            self.join_glyphs(g, composites);
+        } else if let Some(at) = self.glyphs.filled(&g).filter(|_| composites) {
+            self.glyphs.merge_from(at);
+            self.join_glyphs(g, composites);
+        } else {
+            self.write_glyphs();
+            self.start_glyphs(g, false);
+        }
+    }
+
+    /// Glyph `g`, of a `line` of type or not, starts an element of the glyphs kept as outlines. Those
+    /// kept so far are written first when there is no room for it with them ([`KeptGlyphs::has_room`]),
+    /// and it is left out once the import's objects are spent.
+    fn start_glyphs(&mut self, g: GlyphRun, line: bool) {
+        if !self.glyphs.has_room(&g, true, self.objects_left) {
+            self.write_glyphs();
+        }
+        if self.objects_left == 0 {
+            self.warn(TOO_MANY_OBJECTS);
+            return;
+        }
+        self.glyphs.start(g, line);
+    }
+
+    /// Glyph `g` goes into the last element of the glyphs kept as outlines ([`KeptGlyphs::join`]), or
+    /// starts one ([`Self::start_glyphs`]) when there is no room for it with them.
+    fn join_glyphs(&mut self, g: GlyphRun, composites: bool) {
+        let Some(line) = self.glyphs.elements.last().map(|e| e.line) else {
+            self.start_glyphs(g, true);
+            return;
+        };
+        let apart = !self.glyphs.shares_path(&g, composites);
+        if self.glyphs.has_room(&g, apart, self.objects_left) {
+            self.glyphs.join(g, composites);
+        } else {
+            self.write_glyphs();
+            // With no objects left, `g` is left out instead.
+            if composites && self.objects_left > 0 {
+                self.warn(GLYPHS_PARTED);
+            }
+            self.start_glyphs(g, line);
+        }
+    }
+
+    /// Keep the `glyphs` of a line of type as outlines, one element of the page, and add `note` to
+    /// the warnings. A line that strokes glyphs kept before it, which the reader filled in the same
+    /// operator, is one element with them.
+    fn outline_line(&mut self, glyphs: Vec<GlyphRun>, note: &str) {
+        let mut started = false;
         for g in glyphs {
-            // Glyphs the file fills one by one composite where they overlap: only opaque
-            // ones, drawn alike down to the stroke, and not under a soft mask (which
-            // would be applied once to all of them), share a path.
-            let same = g.opacity >= 0.999
-                && self.mask.is_none()
-                && self.glyphs.as_ref().is_some_and(|r| {
-                    r.paint == g.paint
-                        && r.opacity == g.opacity
-                        && r.overprint == g.overprint
-                        && same_stroke(r.stroke.as_ref(), g.stroke.as_ref())
-                        && same_ctm(r.ctm, g.ctm, g.stroke.is_some())
-                });
-            match &mut self.glyphs {
-                Some(r) if same => r.path.extend(g.path.iter()),
-                _ => {
-                    self.flush_glyphs();
-                    self.glyphs = Some(g);
-                }
+            if self.composites_apart(g.text.knockout) {
+                self.push_apart(g);
+                started = false;
+                continue;
             }
-            // Under a soft mask each glyph is masked on its own: the art queued for the
-            // mask is drained at each glyph, or one group of them all takes it once.
-            if self.mask.is_some() {
-                self.flush_glyphs();
-                self.flush_masked();
+            let composites = self.composites(g.opacity);
+            if !std::mem::replace(&mut started, true) {
+                let Some(at) = self.glyphs.filled(&g).filter(|_| composites) else {
+                    self.start_glyphs(g, true);
+                    continue;
+                };
+                self.glyphs.merge_from(at);
             }
+            self.join_glyphs(g, composites);
         }
         self.warn(note);
+    }
+
+    /// Emit the glyph outlines `runs` as one knockout group: at each point only the last of them
+    /// shows. The group takes the blend mode and soft mask they are all drawn with, and the opacity
+    /// they share: in a knockout group of the file, that makes it one element ([`lift_opacity`]).
+    /// Opacities that differ (those of fills and strokes set apart, or changed within a text object)
+    /// stay with the paths. A path left alone, the others' lines painting nothing, needs no group.
+    fn push_knockout(&mut self, runs: Vec<GlyphRun>) {
+        let shared = shared_opacity(&runs);
+        let nodes: Vec<Node> = runs.into_iter().filter_map(|r| self.outline_node(r)).collect();
+        if nodes.len() < 2 {
+            nodes.into_iter().for_each(|n| self.push_node(n));
+            return;
+        }
+        self.objects_left = self.objects_left.saturating_sub(nodes.len());
+        let mut paths = Vec::with_capacity(nodes.len());
+        for mut n in nodes {
+            lift_opacity(&mut n);
+            if shared.is_some() {
+                n.opacity = 1.0;
+            }
+            paths.push(Arc::new(n));
+        }
+        let mut g = Node::group(self.id(), paths);
+        (g.knockout, g.blend, g.opacity) = (Knockout::On, self.blend, shared.unwrap_or(1.0));
+        self.push_node(g);
     }
 
     /// A stroke of the outline of the glyph just drawn, in the glyph's own paint, while every glyph
@@ -1176,7 +1343,8 @@ impl<'p> Builder<'p> {
     }
 
     /// Read a soft mask, pattern cell or type 3 glyph (`read`) on its own: its art, in the
-    /// coordinates `page` has. `None` when nested too deeply.
+    /// coordinates `page` has. `None` when nested too deeply. The open type and the glyphs kept as
+    /// outlines go on after it: a cell is read for the paint of each glyph drawn in its pattern.
     pub(super) fn nested(
         &mut self,
         page: Rect,
@@ -1188,7 +1356,8 @@ impl<'p> Builder<'p> {
             return None;
         }
         let outer_type3 = self.type3_run.take();
-        self.flush();
+        let open_type = self.take_type();
+        self.flush_masked();
         let saved = Saved {
             stack: std::mem::replace(&mut self.stack, vec![Frame::new(FrameKind::Root)]),
             root_groups: std::mem::take(&mut self.root_groups),
@@ -1202,6 +1371,7 @@ impl<'p> Builder<'p> {
         self.nested += 1;
         read(self);
         let art = self.close_frames();
+        self.give_back_type(open_type);
         self.nested -= 1;
         self.image_scope = outer_scope;
         (self.stack, self.root_groups, self.blend, self.mask, self.page, self.type3_run, self.clip_pair) =
@@ -1223,7 +1393,7 @@ impl<'p> Builder<'p> {
         let saved = std::mem::replace(&mut self.white_images, m.mask_type() == MaskType::Alpha);
         let scope = (m.mask_type() == MaskType::Luminosity).then(|| crate::import_scan::ImageScope::Mask(m.id()));
         let art = self.nested(page, BlendMode::Normal, scope, |b| {
-            // The lines drawn before the mask, finished by now, are none of its art.
+            // The lines drawn before the mask, finished or kept aside by now, are none of its art.
             sized_around = std::mem::take(&mut b.sized);
             m.interpret(b);
         });
@@ -1356,7 +1526,8 @@ impl<'p> Builder<'p> {
         let scope = crate::import_scan::ImageScope::Pattern(t.cache_key());
         let seen = std::mem::replace(&mut self.seen, t.bbox);
         let art = self.nested(Rect::ZERO, BlendMode::Normal, Some(scope), |b| {
-            // What was drawn before the pattern is finished by now, for its own size.
+            // What was drawn before the pattern is finished by now, for its own size, or kept aside
+            // until the size is its own again.
             b.enlarged = shown;
             sized_around = std::mem::take(&mut b.sized);
             // A cell whose content can't be decoded is empty.
@@ -1758,7 +1929,7 @@ impl<'p> Builder<'p> {
         ctm: Affine,
         overprint: bool,
     ) {
-        if let Some(g) = glyph_run(o, m, drawn, opacity, ctm, overprint) {
+        if let Some(g) = glyph_run(o, m, drawn, opacity, ctm, overprint, self.glyph_text(opacity)) {
             self.text_glyphs.push(g);
         }
     }
@@ -1865,7 +2036,8 @@ impl<'p> Builder<'p> {
         }
         let text = visual_glyph_text(text);
         let place = |line: &mut TextLine| !line.over_fill && line.push(&look, at, opacity, advance, &text);
-        self.flush_glyphs();
+        self.settle_strokes();
+        self.glyphs.close();
         self.flush_type3();
         if let (Some(s), Some(line)) = (&look.stroke, &mut self.text)
             && look.fill.is_none()
@@ -2042,13 +2214,14 @@ impl<'p> Builder<'p> {
         if let Some(s) = &look.stroke
             && stroking
         {
-            let glyph = glyph_run(o, m, drawn.clone(), opacity, ctm, overprint);
+            let glyph = glyph_run(o, m, drawn.clone(), opacity, ctm, overprint, self.glyph_text(opacity));
             let h = HeldStroke { font: key, at, opacity, text: text.clone(), stroke: s.clone(), overprint, glyph, actual: false, first: (0, 0) };
             if self.hold_stroke(h) {
                 return true;
             }
         }
-        self.flush_glyphs();
+        self.settle_strokes();
+        self.glyphs.close();
         // A stroke over the glyph just filled (fill and stroke rendering).
         if let (Some(s), Some(line)) = (&look.stroke, &mut self.text)
             && stroking
@@ -2144,6 +2317,7 @@ pub(super) fn glyph_run(
     opacity: f32,
     ctm: Affine,
     overprint: bool,
+    text: GlyphText,
 ) -> Option<GlyphRun> {
     let (paint, stroke) = drawn?;
     let mut path = o.outline();
@@ -2151,7 +2325,7 @@ pub(super) fn glyph_run(
         return None;
     }
     path.apply_affine(m);
-    Some(GlyphRun { path, paint, opacity, stroke, ctm, overprint })
+    Some(GlyphRun { path, paint, opacity, stroke, ctm, overprint, text })
 }
 
 /// The characters of one glyph in the order they are drawn: a PDF names a ligature's characters
@@ -2178,6 +2352,30 @@ fn trim_cover(n: &mut Arc<Node>, clip: &BezPath) {
     {
         *path = PathData::from_bezpath(clip);
     }
+}
+
+/// How many objects the masks in the art `art` of a mask hold, with the masks in theirs. `None`: more
+/// than [`MAX_MASKS_IN_MASK`], where counting stops.
+fn objects_of_masks_in(art: &Node) -> Option<usize> {
+    let mut masks = 0usize;
+    // Each object still to be looked at, and whether it is of a mask in `art`.
+    let mut left = vec![(art, false)];
+    while let Some((n, inside)) = left.pop() {
+        let mask = n.extras().mask.as_deref().map(|m| &*m.art);
+        let children = n.children().map_or(&[][..], Vec::as_slice);
+        masks = masks.saturating_add(usize::from(mask.is_some())).saturating_add(if inside { children.len() } else { 0 });
+        if masks > MAX_MASKS_IN_MASK {
+            return None;
+        }
+        left.extend(mask.map(|m| (m, true)));
+        left.extend(children.iter().map(|c| (&**c, inside)));
+    }
+    Some(masks)
+}
+
+/// The opacity all of `runs` are drawn at. `None`: they differ.
+fn shared_opacity(runs: &[GlyphRun]) -> Option<f32> {
+    runs.first().map(|r| r.opacity).filter(|o| runs.iter().all(|r| r.opacity == *o))
 }
 
 /// Moves the opacity that all the fills and strokes of `n`, or all the art in a clip group, share to
@@ -2220,4 +2418,186 @@ fn children_overprint(children: &[Arc<Node>]) -> bool {
                 || matches!(&c.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.style.overprint_fill || r.style.overprint_stroke))
                 || (!c.isolate && c.children().is_some_and(|ch| children_overprint(ch))))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::entry::TEST_MAX_KEPT_LENGTH;
+    use super::*;
+    use vectorcraft_testkit::pdf::{PdfPage, pdf_with};
+
+    /// What `f` gives of a builder that has begun a page, with `objects` left and at most `length`
+    /// path elements of glyph outlines kept.
+    fn with_builder<T>(objects: usize, length: usize, f: impl FnOnce(&mut Builder<'_>) -> T) -> T {
+        let file = pdf_with(&[PdfPage::new(100.0, 100.0, "")], &[], None);
+        let pdf = craft::pdf::syntax::Pdf::new(Arc::new(file)).unwrap();
+        let mut b = Builder::new(1, Colors::new(&pdf, vec![]), TextAs::Outlines, false);
+        b.begin_page(Scan::default());
+        b.objects_left = objects;
+        let old = TEST_MAX_KEPT_LENGTH.replace(length);
+        let out = f(&mut b);
+        TEST_MAX_KEPT_LENGTH.set(old);
+        out
+    }
+
+    /// The half-opaque square glyph number `i`, apart from the others and of their text object, in
+    /// red or blue, filled or stroked.
+    fn glyph(i: u32, red: bool, stroke: bool) -> GlyphRun {
+        let x = f64::from(i) * 20.0;
+        GlyphRun {
+            path: Rect::new(x, 0.0, x + 10.0, 10.0).to_path(0.1),
+            paint: Paint::solid(if red { Color::rgb(1.0, 0.0, 0.0) } else { Color::rgb(0.0, 0.0, 1.0) }),
+            opacity: 0.5,
+            stroke: stroke.then(StrokeProps::default),
+            ctm: Affine::IDENTITY,
+            overprint: false,
+            text: GlyphText { object: Some(0), fill_stroke: true, ..GlyphText::default() },
+        }
+    }
+
+    /// How many paths each element kept holds, how many objects are written, and whether the import
+    /// says it left some out.
+    fn state(b: &Builder<'_>) -> (Vec<usize>, usize, bool) {
+        let kept = b.glyphs.elements.iter().map(|e| e.runs.len()).collect();
+        (kept, b.stack.first().map_or(0, |f| f.children.len()), b.warnings.iter().any(|w| w == TOO_MANY_OBJECTS))
+    }
+
+    /// The paths of glyphs kept are at most the import's objects left. The glyph past them, which
+    /// needs a path of its own, has those kept written, and it and all after it are left out.
+    #[test]
+    fn the_paths_of_glyphs_kept_stay_within_the_objects_left() {
+        with_builder(4, usize::MAX, |b| {
+            for i in 0..4 {
+                b.outline_glyph(glyph(i, i % 2 == 0, false));
+            }
+            assert_eq!(state(b), (vec![4], 0, false), "as many paths as objects");
+            b.outline_glyph(glyph(4, false, false));
+            assert_eq!(state(b), (vec![4], 0, false), "drawn as the last: in its path");
+            for i in 5..20 {
+                b.outline_glyph(glyph(i, i % 2 == 1, false));
+                assert_eq!(state(b), (vec![], 4, true), "glyph {i}");
+            }
+        });
+        // Lines of type, an element each.
+        with_builder(4, usize::MAX, |b| {
+            for i in 0..4 {
+                b.outline_line(vec![glyph(i, true, false)], RESHAPED_TEXT_NOTE);
+            }
+            assert_eq!(state(b), (vec![1; 4], 0, false));
+            for i in 4..20 {
+                b.outline_line(vec![glyph(i, true, false), glyph(i, false, false)], RESHAPED_TEXT_NOTE);
+                assert_eq!(state(b), (vec![], 4, true), "line {i}");
+            }
+        });
+    }
+
+    /// The strokes of an operator make one element of the lines it filled, whose paths still count: the
+    /// path of the strokes needs an object too.
+    #[test]
+    fn the_strokes_of_glyphs_kept_count_with_the_lines_they_join() {
+        let filled_and_stroked = |objects: usize| {
+            with_builder(objects, usize::MAX, |b| {
+                for stroke in [false, true] {
+                    for i in 0..3 {
+                        b.outline_line(vec![glyph(i, true, stroke)], RESHAPED_TEXT_NOTE);
+                    }
+                }
+                state(b)
+            })
+        };
+        assert_eq!(filled_and_stroked(4), (vec![4], 0, false), "the fills of three lines, and the strokes");
+        assert_eq!(filled_and_stroked(3), (vec![], 3, true));
+    }
+
+    /// Glyphs kept go on after a nested reading, which has only the objects their paths leave.
+    #[test]
+    fn a_nested_reading_leaves_the_glyphs_kept_their_objects() {
+        with_builder(4, usize::MAX, |b| {
+            let alternate = |b: &mut Builder<'_>, glyphs: std::ops::Range<u32>| glyphs.for_each(|i| b.outline_glyph(glyph(i, i % 2 == 0, false)));
+            alternate(b, 0..3);
+            let art = b.nested(Rect::ZERO, BlendMode::Normal, None, |b| alternate(b, 0..5)).unwrap();
+            assert_eq!(art.len(), 1);
+            assert_eq!(state(b), (vec![3], 0, true));
+            b.flush();
+            assert_eq!(state(b), (vec![], 3, true));
+        });
+    }
+
+    /// A line still open, or kept back for its strokes, can come in as a path for each of its glyphs: a
+    /// nested reading leaves an object for each.
+    #[test]
+    fn a_nested_reading_leaves_a_line_the_objects_of_its_outlines() {
+        for parked in [false, true] {
+            with_builder(4, usize::MAX, |b| {
+                let at = Placement::of(Affine::scale_non_uniform(0.01, -0.01)).unwrap();
+                let mut line = TextLine::new(at, 0.5);
+                line.file_conflict = true;
+                let glyphs: Vec<_> = (0..3).map(|i| glyph(i, i % 2 == 0, false)).collect();
+                if parked {
+                    b.parked.push((line, glyphs));
+                } else {
+                    (b.text, b.text_glyphs) = (Some(line), glyphs);
+                }
+                let cell = |b: &mut Builder<'_>| (0..5).for_each(|i| b.outline_glyph(glyph(i, i % 2 == 0, false)));
+                assert_eq!(b.nested(Rect::ZERO, BlendMode::Normal, None, cell).unwrap().len(), 1, "parked: {parked}");
+                b.flush();
+                assert_eq!(state(b), (vec![], 3, true), "parked: {parked}");
+            });
+        }
+    }
+
+    /// The fills and strokes of a masked group that become elements of the file's knockout group each
+    /// take a copy of the mask, and the objects of the masks in its own art count with each copy.
+    /// Without room for the copies, or with too many such objects, the group keeps its one mask.
+    #[test]
+    fn the_copies_of_a_mask_count_the_masks_in_its_art() {
+        // `nested`: how many objects the mask of the mask's art holds.
+        let elements = |nested: usize, objects: usize| {
+            with_builder(objects, usize::MAX, |b| {
+                let mut square = |opacity: f32| {
+                    let mut n = Node::path(b.id(), PathData::from_bezpath(&Rect::new(0.0, 0.0, 10.0, 10.0).to_path(0.1)), Appearance::default());
+                    n.opacity = opacity;
+                    n
+                };
+                let (fill, stroke, mut outer) = (square(0.5), square(0.25), square(1.0));
+                let inner: Vec<_> = (1..nested).map(|_| Arc::new(square(1.0))).collect();
+                if nested > 0 {
+                    outer.extras_mut().mask = Some(Box::new(OpacityMask::new(Node::group(b.id(), inner), true)));
+                }
+                let mut group = Node::group(b.id(), vec![Arc::new(fill), Arc::new(stroke)]);
+                group.knockout = Knockout::On;
+                group.extras_mut().mask = Some(Box::new(OpacityMask::new(outer, true)));
+                (b.knockout_elements(vec![Arc::new(group)]).len(), b.objects_left)
+            })
+        };
+        assert_eq!(elements(0, 2), (2, 0), "two copies of one object");
+        assert_eq!(elements(0, 1), (1, 1), "no room for the second");
+        assert_eq!(elements(3, 8), (2, 0), "two copies of one object and the three of its mask");
+        assert_eq!(elements(3, 7), (1, 7), "no room for the second");
+        assert_eq!(elements(MAX_MASKS_IN_MASK, 10_000), (2, 10_000 - 2 * (1 + MAX_MASKS_IN_MASK)));
+        assert_eq!(elements(MAX_MASKS_IN_MASK + 1, 10_000), (1, 10_000), "too many in the mask's mask");
+    }
+
+    /// Glyphs drawn alike share a path only up to the length of outlines kept: past it they go on in
+    /// another one, and none is left out. See-through ones may then show through each other, which the
+    /// import says.
+    #[test]
+    fn the_outlines_of_glyphs_kept_stay_within_their_length() {
+        let one = glyph(0, true, false).path.elements().len();
+        let drawn = |length: usize, glyphs: u32, opacity: f32| {
+            with_builder(100, length, |b| {
+                for i in 0..glyphs {
+                    b.outline_glyph(GlyphRun { opacity, ..glyph(i, true, false) });
+                }
+                (state(b), b.warnings.iter().any(|w| w == GLYPHS_PARTED))
+            })
+        };
+        for opacity in [0.5, 1.0] {
+            let parted = opacity < 1.0;
+            assert_eq!(drawn(3 * one, 3, opacity), ((vec![1], 0, false), false));
+            assert_eq!(drawn(3 * one, 4, opacity), ((vec![1], 1, false), parted));
+            assert_eq!(drawn(3 * one - 1, 3, opacity), ((vec![1], 1, false), parted));
+            assert_eq!(drawn(1, 2, opacity), ((vec![1], 1, false), parted), "a glyph longer than that alone");
+        }
+    }
 }
