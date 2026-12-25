@@ -835,7 +835,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 - character settings chosen with nothing selected (font, leading, scale, baseline shift, OpenType) do not become the settings of new type;
 
-- automatic hyphenation is missing for some languages, Catalan, Swedish, Norwegian, Czech, Croatian and Serbian among them;
+- automatic hyphenation needs an installed Language pack with patterns in some languages, Catalan, Swedish, Norwegian, Czech, Croatian and Serbian among them;
 
 - color fonts: CPAL palette variables, some bitmap glyph types, and color glyphs in ruby;
 
@@ -1015,7 +1015,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 - Render Settings › Rendered falls back to shaded faces for gradients, patterns, mapped graphics and group masks;
 
-- paint in 3D export: contour gradients, gradients along or across a stroke, freeform gradients on type or clipped art, gradients on art that a Transform, Free Distort or Warp effect changes before the 3D effect, patterns that Transform Patterns moves before it, the gradient or pattern of a Revolve's or an Extrude & Bevel's side that shows graphics or Map Art, and the gradient or pattern under a library material without a base color of its own are exported in one color;
+- paint in 3D export: contour gradients, gradients along or across a stroke, freeform gradients on type, on clipped art or moved by an effect before the 3D effect, the gradients and moved patterns of a Transform effect's copies that stay one solid, the gradient or pattern of a Revolve's or an Extrude & Bevel's side that shows graphics or Map Art, and the gradient or pattern under a library material without a base color of its own are exported in one color;
 
 - concave or crossing solids can overlap wrongly in the shaded view
 
