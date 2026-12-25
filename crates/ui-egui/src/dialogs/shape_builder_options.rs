@@ -105,8 +105,21 @@ fn body(ui: &mut egui::Ui, rows: &mut Rows<'_>) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::option_form::tests::{app, press_ok, set};
+    use super::super::option_form::OptionForm;
+    use super::super::option_form::tests::{app, fields, press_ok, set};
     use super::*;
+
+    /// A refused batch puts back Gap Length, which takes input with Gap Detection on only.
+    #[test]
+    fn a_refused_batch_keeps_the_gap_length_of_gap_detection_off() {
+        let mut a = app();
+        crate::toolbar::open_options(&mut a, "shapeBuilder").unwrap();
+        set(&a, "gapDetection", json!(false)).unwrap();
+        let before = fields(&a);
+        let batch = [("gapDetection", json!(true)), ("gapLength", json!(6)), ("noSuchField", json!(1))];
+        super::super::batch::refused_in::<OptionForm>(&a, &batch);
+        assert_eq!(fields(&a), before);
+    }
 
     #[test]
     fn gap_options_share_the_existing_dialog_and_custom_is_capped() {
