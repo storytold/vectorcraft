@@ -366,7 +366,7 @@ pub(crate) fn import_finding(
     let needs_mapping = layers::settings_element(&xml).is_some_and(|s| s.children().any(|n| n.has_tag_name((crate::EDITING_NS, "guide"))))
         || xml.descendants().any(|n| n.has_tag_name((layers::INKSCAPE, "page")));
     let user = if needs_mapping { Affine::scale(k) * layers::root_mapping(&xml, &tree, sizing)? } else { Affine::IDENTITY };
-    if let Some(g) = im.wrapper(top) {
+    if let Some(g) = im.wrapper(top.children()) {
         base *= aff(g.transform());
         top = g;
     }
@@ -382,37 +382,40 @@ pub(crate) fn import_finding(
     // one (as on an Inkscape layer, or our clipping layers) makes it a clipping layer. Top-level
     // text joins the layer below it (the first layer if none is). An image our export shares is
     // drawn by a `<use>`, which usvg makes a group too, but it is an object as an `<image>` is.
+    // The root's `background-color` is no art of a layer: it gets a layer of its own, the lowest.
     let shared_images = found.shared_images;
     let is_layer = |im: &Importer, c: &usvg::Node| matches!(c, usvg::Node::Group(g) if !g.id().is_empty() && !made_up(g.id()) && !im.links.contains_key(g.id()) && !im.uses.contains_key(g.id()) && !shared_images.contains(g.id()) && only_clips(g) && im.text_slot(g).is_none());
     let is_text = |im: &Importer, c: &usvg::Node| matches!(c, usvg::Node::Group(g) if im.text_slot(g).is_some());
-    let layer_mode = |im: &Importer, top: &usvg::Group| {
-        top.children().iter().any(|c| is_layer(im, c)) && top.children().iter().all(|c| is_layer(im, c) || is_text(im, c))
+    let layer_mode = |im: &Importer, art: &[usvg::Node]| art.iter().any(|c| is_layer(im, c)) && art.iter().all(|c| is_layer(im, c) || is_text(im, c));
+    let (background, mut art) = match layers::root_background(&xml, top)? {
+        Some((path, art)) => (Some((path, base)), art),
+        None => (None, top.children()),
     };
     // The layers may sit in more wrappers (a transform on all the art, a `<switch>`'s group).
-    if !layer_mode(&im, top) {
-        let (mut inner, mut ts) = (top, base);
+    if !layer_mode(&im, art) {
+        let (mut inner, mut ts) = (art, base);
         while let Some(g) = im.wrapper(inner) {
             ts *= aff(g.transform());
-            inner = g;
+            inner = g.children();
         }
         if layer_mode(&im, inner) {
-            (top, base) = (inner, ts);
+            (art, base) = (inner, ts);
         }
     }
     // Reserve destinations in the same depth-first layer order used by attachment. A
     // later empty namesake has no destination role and must not consume the node budget.
     if let Some((_, guides)) = &settings {
         let mut names: HashSet<&str> = guides.iter().filter_map(|g| g.layer.as_deref()).collect();
-        let layers = layer_mode(&im, top);
-        im.discover_filter_clips(top, base, &names, |im, c| layers && is_layer(im, c))?;
+        let layers = layer_mode(&im, art);
+        im.discover_filter_clips(art, base, &names, |im, c| layers && is_layer(im, c))?;
         // Prefer layers that survive the first depth normalization. If every match is
         // too deep, retain the first one so normalization still reports that branch.
         for max_depth in [vectorcraft_doc::MAX_DEPTH, usize::MAX] {
             if names.is_empty() {
                 break;
             }
-            if layer_mode(&im, top) {
-                for c in top.children() {
+            if layers {
+                for c in art {
                     if !is_layer(&im, c) {
                         continue;
                     }
@@ -426,10 +429,10 @@ pub(crate) fn import_finding(
             }
         }
     }
-    if layer_mode(&im, top) {
+    if layer_mode(&im, art) {
         im.doc.layers.clear();
         let mut loose = vec![];
-        for c in top.children() {
+        for c in art {
             let usvg::Node::Group(g) = c else { continue };
             if !is_layer(&im, c) {
                 let n: Vec<_> = im.node(c, base).map(Arc::new).into_iter().collect();
@@ -471,6 +474,21 @@ pub(crate) fn import_finding(
             im.keep_events(g.id(), &mut l);
             im.keep_foreign(g.id(), &mut l);
             im.doc.layers.push(Arc::new(l));
+        }
+        // A transparent color shows nothing.
+        if let Some((path, ts)) = background
+            && path.fill().is_some_and(|f| f.opacity().get() > 0.0)
+            && let Some(path) = im.path(path, ts)
+            && let Some(id) = im.alloc_id()
+        {
+            let preset = (im.doc.layers.len() % vectorcraft_doc::LAYER_COLORS.len()) as u8;
+            let guides = settings.as_ref().map_or(&[][..], |(_, guides)| guides);
+            let name = layers::background_name(&im.doc.layers, &im.sublayer_groups, guides);
+            let mut l = Node::layer(id, &name, LayerColor::Preset(preset));
+            if let Some(ch) = l.children_mut() {
+                ch.push(Arc::new(path));
+            }
+            im.doc.layers.insert(0, Arc::new(l));
         }
         if let Some(err) = im.error.clone() {
             return Err(err);

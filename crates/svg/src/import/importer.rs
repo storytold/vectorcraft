@@ -58,10 +58,10 @@ impl Importer {
         }
     }
 
-    /// The child of `g` when it's all `g` holds and only wraps art: an id-less group that leaves
-    /// it as it is (but for a transform) and isn't a text.
-    pub(super) fn wrapper<'g>(&self, g: &'g usvg::Group) -> Option<&'g usvg::Group> {
-        match g.children() {
+    /// The one node of `art` when it only wraps art: an id-less group that leaves it as it is (but
+    /// for a transform) and isn't a text.
+    pub(super) fn wrapper<'g>(&self, art: &'g [usvg::Node]) -> Option<&'g usvg::Group> {
+        match art {
             [usvg::Node::Group(w)] if w.id().is_empty() && self.is_plain(w) && self.text_slot(w).is_none() => Some(w),
             _ => None,
         }
@@ -355,24 +355,26 @@ impl Importer {
     /// same conversion and bounds checks as the final pass, including effects and transforms.
     pub(super) fn discover_filter_clips(
         &mut self,
-        top: &usvg::Group,
+        art: &[usvg::Node],
         base: Affine,
         names: &HashSet<&str>,
         is_layer: impl Fn(&Self, &usvg::Node) -> bool,
     ) -> Result<(), SvgError> {
-        fn needed(im: &Importer, g: &usvg::Group, names: &HashSet<&str>, filtered: bool) -> bool {
-            let filtered = filtered || !g.filters().is_empty();
-            filtered && im.sublayers.contains(g.id()) && names.contains(im.name_of(g.id()))
-                || g.children().iter().any(|c| matches!(c, usvg::Node::Group(g) if needed(im, g, names, filtered)))
+        fn needed(im: &Importer, art: &[usvg::Node], names: &HashSet<&str>, filtered: bool) -> bool {
+            art.iter().any(|c| {
+                let usvg::Node::Group(g) = c else { return false };
+                let filtered = filtered || !g.filters().is_empty();
+                filtered && im.sublayers.contains(g.id()) && names.contains(im.name_of(g.id())) || needed(im, g.children(), names, filtered)
+            })
         }
         // Unrelated filters do not affect destination selection and need no extra conversion.
-        if names.is_empty() || self.filter_sources.is_empty() || !needed(self, top, names, false) {
+        if names.is_empty() || self.filter_sources.is_empty() || !needed(self, art, names, false) {
             return Ok(());
         }
         let doc = self.doc.clone();
         let warnings = self.warnings.len();
         let converted_nodes = self.converted_nodes;
-        for c in top.children() {
+        for c in art {
             if is_layer(self, c) {
                 if let usvg::Node::Group(g) = c {
                     drop(self.children(g, base * aff(g.transform())));
@@ -1115,7 +1117,8 @@ impl Importer {
         (Appearance { items: items.into_iter().flatten().collect(), ..Default::default() }, r)
     }
 
-    fn path(&mut self, p: &usvg::Path, acc: Affine) -> Option<Node> {
+    /// The object path `p` makes under transform `acc`; `None` for one that isn't shown.
+    pub(super) fn path(&mut self, p: &usvg::Path, acc: Affine) -> Option<Node> {
         // usvg calls a path without fill and stroke invisible. Files use such paths as frames and guides,
         // so only the ones our export marked are objects.
         if !p.is_visible() && !(p.fill().is_none() && p.stroke().is_none() && self.unpainted.contains(p.id())) {

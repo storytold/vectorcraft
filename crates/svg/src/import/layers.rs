@@ -166,6 +166,52 @@ impl RootUnits {
     }
 }
 
+/// The name of the layer that holds the root element's `background-color`.
+const BACKGROUND: &str = "Background";
+
+/// [`BACKGROUND`], numbered when one of `layers`, a sublayer in them (the groups `marked` too, which
+/// [`promote_sublayers`] makes sublayers) or the layer one of `guides` names has that name: a guide
+/// goes to the first layer of its name.
+pub(super) fn background_name(layers: &[Arc<Node>], marked: &HashSet<NodeId>, guides: &[SavedGuide]) -> String {
+    fn add<'a>(layers: &'a [Arc<Node>], marked: &HashSet<NodeId>, taken: &mut HashSet<&'a str>) {
+        for l in layers.iter().filter(|l| l.is_layer() || marked.contains(&l.id)) {
+            taken.extend(l.name.as_deref());
+            add(l.children().map_or(&[], Vec::as_slice), marked, taken);
+        }
+    }
+    let mut taken: HashSet<&str> = guides.iter().filter_map(|g| g.layer.as_deref()).collect();
+    add(layers, marked, &mut taken);
+    let mut name = BACKGROUND.to_string();
+    let mut n = 2;
+    while taken.contains(name.as_str()) {
+        name = format!("{BACKGROUND} {n}");
+        n += 1;
+    }
+    name
+}
+
+/// The path usvg paints the root element's `background-color` with, and the art above it: usvg puts
+/// that path first in `top`, the group of the root's art. `None` when the root has no such color:
+/// a path of the file's own can come first too.
+pub(super) fn root_background<'g>(
+    xml: &roxmltree::Document,
+    top: &'g usvg::Group,
+) -> Result<Option<(&'g usvg::Path, &'g [usvg::Node])>, crate::SvgError> {
+    let Some((usvg::Node::Path(path), art)) = top.children().split_first() else { return Ok(None) };
+    if !path.id().is_empty() || path.stroke().is_some() {
+        return Ok(None);
+    }
+    // usvg resolves the cascade, and which values are colors, on a root without any art.
+    let style = super::prepass::root_style(xml, |name| name == "background-color")?;
+    let color = xml.root_element().attribute("background-color").map(crate::xml_escape).unwrap_or_default();
+    if style.is_empty() && color.is_empty() {
+        return Ok(None);
+    }
+    let probe = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1" background-color="{color}" style="{style}"/>"#);
+    let probe = usvg::Tree::from_str(&probe, &usvg::Options::default()).map_err(|e| crate::SvgError::Parse(e.to_string()))?;
+    Ok(probe.root().has_children().then_some((&**path, art)))
+}
+
 /// Root user units → viewport coordinates, including the root element's own transform.
 /// A transform on a child art group belongs to the artwork, not to root metadata.
 pub(super) fn root_mapping(xml: &roxmltree::Document, tree: &usvg::Tree, sizing: ImportSizing) -> Result<Affine, crate::SvgError> {
@@ -173,7 +219,8 @@ pub(super) fn root_mapping(xml: &roxmltree::Document, tree: &usvg::Tree, sizing:
     ROOT_MAPPINGS.set(ROOT_MAPPINGS.get() + 1);
     let root = xml.root_element();
     let viewport = root_viewport(root, tree.size());
-    let style = super::prepass::root_geometry_style(xml)?;
+    // Only the declarations that place root coordinates.
+    let style = super::prepass::root_style(xml, |name| matches!(name, "transform" | "transform-origin" | "font" | "font-size"))?;
     if root.attribute("transform").is_none() && style.is_empty() {
         return Ok(viewport);
     }

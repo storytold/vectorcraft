@@ -2001,6 +2001,74 @@ fn top_level_groups_become_named_layers() {
     assert_eq!(import(&loose).unwrap().layers.iter().map(|l| l.name.as_deref()).collect::<Vec<_>>(), [Some("Layer 1")]);
 }
 
+/// The named top-level groups of a file whose root has a `background-color` are still its layers,
+/// with the color in a layer of its own below them, wherever the color is set.
+#[test]
+fn a_root_background_color_is_a_layer_below_the_files_layers() {
+    const LAYERED: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="80" height="40" viewBox="0 0 40 20"><g id="Left"><rect width="10" height="10" fill="#f00"/></g><g id="Right"><rect x="20" width="10" height="10" fill="#00f"/></g></svg>"##;
+    let expected = ["Layer Background", "  Path", "Layer Left", "  Path", "Layer Right", "  Path"];
+    for (name, svg) in [
+        ("attribute", LAYERED.replacen("<svg", r#"<svg background-color="lime""#, 1)),
+        ("style attribute", LAYERED.replacen("<svg", r#"<svg style="background-color:lime""#, 1)),
+        (
+            "style sheet",
+            LAYERED.replacen("<g ", "<style>svg{background-color:lime !important}</style><g ", 1).replacen(
+                "<svg",
+                r#"<svg background-color="none""#,
+                1,
+            ),
+        ),
+    ] {
+        let d = import(&svg).unwrap();
+        assert_eq!(outline(&d), expected, "{name}");
+        let page = d.layers[0].children().unwrap()[0].geometric_bounds().unwrap();
+        assert_eq!(page, d.artboards[0].rect, "{name}");
+        assert_similar(&render_artboard(&d), &resvg_render(&svg, 80, 40), 24.0, 0.002);
+    }
+    // The layers wrapped in a group that moves them: the color stays where the page is.
+    let green = LAYERED.replacen("<svg", r#"<svg style="background-color:lime""#, 1);
+    let moved = green.replacen("<g ", r#"<g transform="translate(5 5)"><g "#, 1).replace("</svg>", "</g></svg>");
+    let d = import(&moved).unwrap();
+    assert_eq!(outline(&d), expected);
+    assert_eq!(d.layers[0].children().unwrap()[0].geometric_bounds().unwrap(), d.artboards[0].rect);
+    assert_similar(&render_artboard(&d), &resvg_render(&moved, 80, 40), 24.0, 0.002);
+    // Type below the first layer joins that layer, not the color's.
+    let typed = import(&green.replacen("<g ", r#"<text y="9">Before</text><g "#, 1)).unwrap();
+    let art: Vec<_> = layer_art(&typed).into_iter().map(|(name, _, art)| (name, art)).collect();
+    assert_eq!(art, [("Background".to_string(), vec!["Path"]), ("Left".into(), vec!["Type", "Path"]), ("Right".into(), vec!["Path"])]);
+    // A file's own layer keeps the name.
+    let named = import(&green.replace("Left", "Background")).unwrap();
+    assert_eq!(named.layers.iter().map(|l| l.name.as_deref().unwrap()).collect::<Vec<_>>(), ["Background 2", "Background", "Right"]);
+}
+
+/// A sublayer keeps the name too, and the ruler guide saved with it.
+#[test]
+fn a_guide_stays_on_the_sublayer_named_like_the_root_background() {
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20" style="background-color:lime"><metadata><vc:settings xmlns:vc="urn:vectorcraft:editing"><vc:guide orientation="vertical" position="12" layer="Background"/></vc:settings></metadata><g id="Art"><rect width="10" height="10"/><g id="Background" data-vc-layer="sublayer"><rect width="5" height="5"/></g></g></svg>"#;
+    let d = import(svg).unwrap();
+    assert_eq!(d.layers.iter().map(|l| l.name.as_deref().unwrap()).collect::<Vec<_>>(), ["Background 2", "Art"]);
+    let sublayer = d.layers[1].children().unwrap().iter().find(|n| n.is_layer()).unwrap();
+    assert_eq!(sublayer.name.as_deref(), Some("Background"));
+    assert_eq!(d.ruler_guides().iter().map(|g| g.layer).collect::<Vec<_>>(), [Some(sublayer.id)]);
+}
+
+/// What paints no background makes no layer for one, and a file's own rectangle under its groups is
+/// still art beside them.
+#[test]
+fn only_a_painted_root_background_makes_a_layer() {
+    let svg = |root: &str, first: &str| {
+        format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20" {root}>{first}<g id="Art"><rect width="10" height="10"/></g></svg>"#
+        )
+    };
+    let names = |svg: &str| import(svg).unwrap().layers.iter().map(|l| l.name.clone().unwrap()).collect::<Vec<_>>();
+    assert_eq!(names(&svg(r#"style="background-color:transparent""#, "")), ["Art"]);
+    let page = r#"<rect width="40" height="20" fill="lime"/>"#;
+    for root in ["", r#"background-color="none""#, r#"style="background-color:lime""#] {
+        assert_eq!(names(&svg(root, page)), ["Layer 1"], "{root}");
+    }
+}
+
 /// Layer "Base" holding a path, a named group, a clipping sublayer and a hidden sublayer "Notes"
 /// with a sublayer of its own; layer "Top" above it.
 fn sublayered() -> Document {
