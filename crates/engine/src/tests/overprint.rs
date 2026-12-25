@@ -711,6 +711,24 @@ fn separations_preview_follows_a_brush_added_to_a_blend() {
     assert!(second == plate(&after, "Cyan"), "the steps take the paint of the plain key");
 }
 
+/// A group with a 3D object and an effect separates as a whole. Once the effect is gone, the object
+/// beside the 3D one separates on its own, although it stays the same object.
+#[test]
+fn separations_preview_separates_the_members_of_a_group_whose_effect_is_removed() {
+    let mut d = spot_page();
+    let block = square(&mut d, spot("Red Ink"), Some("threeD.extrude"));
+    let mut beside = square(&mut d, process(1.0, 0.0, 0.0, 0.0), None);
+    beside.transform(Affine::translate((-25.0, -30.0)), vectorcraft_doc::Scaling::default());
+    let plain = Node::group(d.alloc_id(), vec![Arc::new(block), Arc::new(beside)]);
+    let mut moved = plain.clone();
+    moved.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 10}), visible: true });
+    let mut r = Renderer::new();
+    plate_with_renderer(&mut r, &page_with(d.clone(), moved), "Magenta");
+    let after = plate_with_renderer(&mut r, &page_with(d, plain), "Magenta");
+    // In the cyan square, now from (5, 5) to (35, 35).
+    assert_eq!(after[15 * 100 + 15], 255, "the cyan square is blank on Magenta");
+}
+
 /// A 3D object in the art of a brush separates: in the art itself, in a symbol that an instance or
 /// an inline graphic in the art shows, whose colors the stroke does not change, and in a blend or a
 /// group with an effect of such instances.

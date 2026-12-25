@@ -909,6 +909,12 @@ impl How<'_> {
         self.plates.is_some() && (has_three_d(n) || (drawn_through_art(n) && held()))
     }
 
+    /// Whether Separations Preview draws `n` and the objects in it in their own colors and separates
+    /// what is made from them ([`prepare_node`]).
+    fn keeps_colors(&self, n: &Node) -> bool {
+        self.plates.is_some() && (crate::fx::draws_from_whole_color(&n.appearance.effects) || self.separates_art(n))
+    }
+
     /// Whether [`Self::apply`] can change `n`: with Separations Preview any node, else a node with
     /// an overprinting fill or stroke, or a colorized image whose color overprints.
     fn changes(&self, n: &Node) -> bool {
@@ -1147,7 +1153,7 @@ fn prepare_node(n: &Arc<Node>, earlier: Option<(&Arc<Node>, &Arc<Node>)>, how: &
     // afterward, just as Object › Rasterize's is. 3D art is made from the whole object in its own
     // colors too, and separated afterward ([`generated_three_d`]). Overprints darken here, so the
     // groups around them are drawn over what is below.
-    if how.plates.is_some() && (crate::fx::draws_from_whole_color(&n.appearance.effects) || how.separates_art(n)) {
+    if how.keeps_colors(n) {
         // The prepared frame keeps a separate identity from the source node, even when its paints agree.
         let mut source = Arc::new(Node::clone(n));
         darken_overprints(&mut source, how.discard_white, &how.doc.images);
@@ -1161,8 +1167,9 @@ fn prepare_node(n: &Arc<Node>, earlier: Option<(&Arc<Node>, &Arc<Node>)>, how: &
 fn prepare_own(n: &Arc<Node>, earlier: Option<(&Arc<Node>, &Arc<Node>)>, how: &How) -> Arc<Node> {
     let brushed_blend = how.plates.is_some() && blends_brushed_stroke(n);
     let members = n.children().map(|ch| {
-        // The strokes of a blend that held no brushed stroke did not keep their paints.
-        let earlier = earlier.filter(|(was, _)| !brushed_blend || blends_brushed_stroke(was));
+        // The strokes of a blend that held no brushed stroke did not keep their paints, and the
+        // members of an object that kept its own colors were not separated.
+        let earlier = earlier.filter(|(was, _)| (!brushed_blend || blends_brushed_stroke(was)) && !how.keeps_colors(was));
         let (was, made) = earlier.and_then(|(w, m)| Some((w.children()?.as_slice(), m.children()?.as_slice()))).unwrap_or_default();
         let outer = how.in_brushed_blend.replace(how.in_brushed_blend.get() || brushed_blend);
         let members = prepare_list(ch, was, made, how);
