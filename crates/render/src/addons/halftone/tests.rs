@@ -139,12 +139,37 @@ fn dots_made_while_measuring_without_brush_art_cover_the_brush_art() {
     vectorcraft_brush::store(&mut d, &lib);
     let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
     look.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
-    // (Clip to Art would clip the dots to the line's own outline, which has no area.)
-    look.effects.push(Effect { id: HALFTONE.into(), params: json!({"frequency": 18, "clip": false}), visible: true });
     let line = shapes::line(craft_geom::Point::new(100.0, 90.0), craft_geom::Point::new(100.0, 110.0));
-    let n = Node::path(d.alloc_id(), line, look);
-    let dots = crate::brush_fx::without_brush_art(|| art(&d, &n)).unwrap().visual_bounds().unwrap();
-    assert!(dots.width() > 80.0, "the 100 pt nib's dots, not those of the 1 pt stroke: {dots:?}");
+    for clip in [false, true] {
+        let mut look = look.clone();
+        look.effects.push(Effect { id: HALFTONE.into(), params: json!({"frequency": 18, "clip": clip}), visible: true });
+        let n = Node::path(d.alloc_id(), line.clone(), look);
+        let dots = crate::brush_fx::without_brush_art(|| art(&d, &n)).unwrap().visual_bounds().unwrap();
+        assert!(dots.width() > 80.0, "the 100 pt nib's dots, not those of the 1 pt stroke, clip {clip}: {dots:?}");
+    }
+}
+
+/// A straight line encloses no area, so Clip to Art clips its dots to what its stroke covers. The
+/// dots of a black stroke fill it, with and without a fill on the line, and inverted dots stay in it.
+#[test]
+fn the_dots_of_a_stroked_line_are_clipped_to_its_stroke() {
+    let mut d = Document::new(200.0, 200.0);
+    let stroked = Rect::new(40.0, 90.0, 160.0, 110.0);
+    let line = shapes::line(craft_geom::Point::new(40.0, 100.0), craft_geom::Point::new(160.0, 100.0));
+    let mut dots = |paint: Color, filled: bool, params: Value| {
+        let fill = if filled { Paint::solid(Color::WHITE) } else { Paint::None };
+        let mut look = Appearance::basic(fill, Paint::solid(paint), 20.0);
+        look.effects.push(Effect { id: HALFTONE.into(), params, visible: true });
+        let n = Node::path(d.alloc_id(), line.clone(), look);
+        art(&d, &n).unwrap().geometric_bounds()
+    };
+    for filled in [false, true] {
+        let b = dots(Color::BLACK, filled, json!({"frequency": 18})).expect("the line keeps its dots");
+        let near = |a: f64, b: f64| (a - b).abs() < 0.5;
+        assert!(near(b.x0, stroked.x0) && near(b.y0, stroked.y0) && near(b.x1, stroked.x1) && near(b.y1, stroked.y1), "filled {filled}: {b:?}");
+    }
+    let b = dots(Color::rgb(0.5, 0.5, 0.5), false, json!({"frequency": 18, "invert": true})).expect("the line keeps its inverted dots");
+    assert!(b.width() > 100.0 && stroked.inflate(0.5, 0.5).union(b) == stroked.inflate(0.5, 0.5), "{b:?}");
 }
 
 /// The dots kept for an open path are not those of the path with Don't Fill Open Paths turned on.
@@ -448,6 +473,26 @@ fn inverted_dots_in_the_empty_part_of_a_clip_group_do_not_hide_a_white_stroke() 
             assert_eq!((read.below.len(), read.above.len()), (below, above), "invert {invert}, art {case}");
             assert!(!read.above.iter().any(|n| n.visual_bounds().unwrap().x1 > 100.0), "the stroke outside stays below, art {case}");
         }
+    }
+}
+
+/// Inverted dots fill the stroke of an unfilled line, so a white stroke that only meets that stroke,
+/// and not the path of the line, is drawn above them.
+#[test]
+fn inverted_dots_in_the_stroke_of_a_line_do_not_hide_a_white_stroke() {
+    let mut wide = white_stroke();
+    if let AppearanceItem::Stroke(s) = &mut wide {
+        (s.paint, s.width) = (Paint::solid(Color::BLACK), 40.0);
+    }
+    let node = |id: u64, path, item| Node::path(NodeId(id), path, Appearance { items: vec![item], ..Default::default() });
+    let line = node(1, shapes::line(craft_geom::Point::new(0.0, 100.0), craft_geom::Point::new(100.0, 100.0)), wide);
+    let white = node(2, shapes::rectangle(Rect::new(10.0, 70.0, 30.0, 90.0)), white_stroke());
+    let d = Document::new(200.0, 200.0);
+    for (invert, below, above) in [(true, 0, 1), (false, 1, 0)] {
+        let ht = Halftone::from_params(&json!({"clip": true, "invert": invert}));
+        let (region, scale) = ht.plan(Rect::new(0.0, 60.0, 100.0, 120.0)).unwrap();
+        let read = super::read(&d, vec![white.clone(), line.clone()], &ht, region, scale, false).unwrap();
+        assert_eq!((read.below.len(), read.above.len()), (below, above), "invert {invert}");
     }
 }
 

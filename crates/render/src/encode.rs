@@ -630,7 +630,7 @@ fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crat
                         return bounds.and_then(keep);
                     }
                     let doc = symbols.document();
-                    if let Some(art) = crate::effects::evaluate_container(Some(doc), n) {
+                    if let Some(art) = crate::effects::measuring_three_d_members(|| crate::effects::evaluate_container(Some(doc), n)) {
                         let art = crate::effects::without_carried_marks(&art);
                         let mut pieces = Vec::new();
                         let mut cache = Members::new();

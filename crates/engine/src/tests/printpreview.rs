@@ -442,9 +442,10 @@ fn an_image_that_cant_be_decoded_is_named_where_it_prints() {
     }
 }
 
-/// The vector writers draw hidden pattern roots, but rendering a bitmap skips them.
+/// No job draws a hidden object of a pattern's tile, so its damaged image is named only while the
+/// object shows.
 #[test]
-fn a_damaged_image_in_a_hidden_pattern_root_is_named_by_vector_writers() {
+fn a_damaged_image_in_a_pattern_tile_is_named_only_while_it_shows() {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 100, "height": 80})).unwrap();
     let id = crate::tests_menucmds::place_undecodable_png_sized(&mut s, 16, 8);
@@ -454,14 +455,16 @@ fn a_damaged_image_in_a_hidden_pattern_root_is_named_by_vector_writers() {
     s.execute("edit.clear", &json!({})).unwrap();
     let shape = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 60, "height": 50})).unwrap()["id"].clone();
     s.execute("paint.setFill", &json!({"ids": [shape], "swatch": "Tile"})).unwrap();
-    let state = s.doc_mut().unwrap();
-    let doc = std::sync::Arc::make_mut(&mut state.doc);
-    for art in &mut doc.pattern_mut("Tile").unwrap().art {
-        std::sync::Arc::make_mut(art).visible = false;
-    }
-    state.revision += 1;
-    for (job, notes) in print_jobs().into_iter().zip([1, 1, 0, 1]) {
-        assert_eq!(preview_and_print_notes(&mut s, &job, &json!({})), [notes; 2], "{job}");
+    for (visible, notes) in [(true, 1), (false, 0)] {
+        let state = s.doc_mut().unwrap();
+        let doc = std::sync::Arc::make_mut(&mut state.doc);
+        for art in &mut doc.pattern_mut("Tile").unwrap().art {
+            std::sync::Arc::make_mut(art).visible = visible;
+        }
+        state.revision += 1;
+        for job in print_jobs() {
+            assert_eq!(preview_and_print_notes(&mut s, &job, &json!({})), [notes; 2], "{job}, visible: {visible}");
+        }
     }
 }
 

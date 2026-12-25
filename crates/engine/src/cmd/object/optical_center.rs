@@ -713,6 +713,21 @@ mod tests {
         assert_eq!(ART_VISITS.get(), 12, "the three objects of the four patterns whose tiles are placed");
     }
 
+    /// A tile painted with its own pattern draws gray where the tiles stop. Every edit refuses such a
+    /// document ([`Document::too_deep`]), so the check is asked here directly.
+    #[test]
+    fn optical_center_counts_a_tile_painted_with_its_own_pattern() {
+        let mut doc = Document::new(100.0, 100.0);
+        let itself = Paint::Pattern { pattern: "Test tile".into(), xf: Affine::IDENTITY };
+        for (fill, draws) in [(Paint::None, false), (itself.clone(), true)] {
+            let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 20.0, 20.0));
+            let art = Arc::new(Node::path(NodeId(0), path, Appearance::basic(fill, Paint::None, 0.0)));
+            doc.patterns = vec![vectorcraft_doc::PatternDef::new("Test tile", vec![art])];
+            assert_eq!(doc.too_deep(None), draws);
+            assert_eq!(paint_can_draw(&doc, &itself, BrushCoverage::default().page()), draws);
+        }
+    }
+
     /// A pattern nested too deep whose only art is a clear stroke draws gray when the stroke has a
     /// brush, and nothing when the document lacks that brush.
     #[test]

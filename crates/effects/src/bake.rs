@@ -2046,6 +2046,29 @@ fn moved_type_group(d: &Document, n: &Node) -> Option<Node> {
     Some(g)
 }
 
+/// Does `n` hold type, itself included? Type in a placed document is not seen.
+fn holds_type(n: &Node) -> bool {
+    let mut text = false;
+    n.walk(&mut |c| text |= matches!(c.kind, NodeKind::Text(_)));
+    text
+}
+
+/// Can group or layer `n` hold type that [`container_keeping_type`] keeps as type under `moves`? Not in
+/// its clipping path, nor in a member that export bakes to art: a group, layer or blend with a 3D
+/// effect, or a group or layer with a Pathfinder or geometry effect or a fill or stroke of its own
+/// that paints. Live objects are not evaluated here, so any other that holds type counts, and so does
+/// any placed document.
+fn may_keep_type(n: &Node, moves: &[serde_json::Value]) -> bool {
+    n.children().into_iter().flatten().skip(usize::from(n.clips())).any(|c| match c.kind {
+        NodeKind::Text(_) => moved_type(c, moves).is_some(),
+        NodeKind::PlacedDocument(_) => true,
+        NodeKind::Blend { .. } if crate::exports_three_d(c) => false,
+        _ if vectorcraft_doc::live::is_live(c) => holds_type(c),
+        _ if crate::exports_three_d(c) => false,
+        _ => !has_pathfinder(c) && !has_own_paint(c) && geometry_effects(c).is_empty() && may_keep_type(c, moves),
+    })
+}
+
 /// `n`, a group or layer without Pathfinder effects or fills and strokes that paint, whose geometry
 /// effects only move its members ([`transform_moves`]), as plain art in which the type it holds
 /// stays type: each type object moved, or replaced by a group of its copies ([`moved_type`]).
@@ -2098,9 +2121,9 @@ fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
     }
     let fx = geometry_effects(n);
     let moves = transform_moves(&fx)?;
-    let mut text = false;
-    n.walk(&mut |c| text |= matches!(c.kind, NodeKind::Text(_)));
-    if !text {
+    // Checked before the 3D art of the members is made: without type that stays type that art would be
+    // dropped, and `evaluate_container` would make it again.
+    if !holds_type(n) || !may_keep_type(n, &moves) {
         return None;
     }
     let marks = match crate::reshape::copied_container_raster_at(n) {
@@ -2108,35 +2131,37 @@ fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
         Some(t) => crate::marks::marks_apart(d, n, t, || evaluate_container(Some(d), n))?,
         None => vec![],
     };
-    // The members' raster effects then follow the Transform effects of `n` as well.
-    let later = crate::raster::LaterGroups::enter(n);
-    // What the live members draw and the other members share one total of placed art.
-    let total = crate::group::PlacedTotal::enter();
-    let before = nested_counts();
-    let mut m = crate::reshape::evaluated(Some(d), n);
-    crate::group::drop_shaper_sources(&mut m);
-    let mut kept = false;
-    keep(d, &mut m, &moves, false, &mut kept);
-    if !kept {
-        // [`evaluate_container`] draws the instances in the live objects of `n` again.
-        restore_nested(before);
-        return None;
-    }
-    // The members' own effects run first, as on the canvas.
-    crate::group::members_as_drawn(Some(d), &mut m);
-    drop(total);
-    drop(later);
-    reshape_leaves_carrying(&mut m, &fx, &n.appearance.effects, Some(d)).hide_skipped(&mut m.appearance.effects);
-    m.appearance.effects = crate::raster::without_geometry(&m.appearance.effects, n.id.0);
-    m.appearance.effects.retain(|e| !is_pathfinder(&e.id) && e.id != crate::CROP_MARKS);
-    m.appearance.items.clear();
-    m.appearance.contents_index = None;
-    if let Some(ch) = m.children_mut() {
-        // Ruler guides stay above everything else.
-        let at = Node::guide_run_start(ch);
-        ch.splice(at..at, marks);
-    }
-    Some(m)
+    crate::group::with_three_d_members_drawn(Some(d), n, |n| {
+        // The members' raster effects then follow the Transform effects of `n` as well.
+        let later = crate::raster::LaterGroups::enter(n);
+        // What the live members draw and the other members share one total of placed art.
+        let total = crate::group::PlacedTotal::enter();
+        let before = nested_counts();
+        let mut m = crate::reshape::evaluated(Some(d), n);
+        crate::group::drop_shaper_sources(&mut m);
+        let mut kept = false;
+        keep(d, &mut m, &moves, false, &mut kept);
+        if !kept {
+            // [`evaluate_container`] draws the instances in the live objects of `n` again.
+            restore_nested(before);
+            return None;
+        }
+        // The members' own effects run first, as on the canvas.
+        crate::group::members_as_drawn(Some(d), &mut m);
+        drop(total);
+        drop(later);
+        reshape_leaves_carrying(&mut m, &fx, &n.appearance.effects, Some(d)).hide_skipped(&mut m.appearance.effects);
+        m.appearance.effects = crate::raster::without_geometry(&m.appearance.effects, n.id.0);
+        m.appearance.effects.retain(|e| !is_pathfinder(&e.id) && e.id != crate::CROP_MARKS);
+        m.appearance.items.clear();
+        m.appearance.contents_index = None;
+        if let Some(ch) = m.children_mut() {
+            // Ruler guides stay above everything else.
+            let at = Node::guide_run_start(ch);
+            ch.splice(at..at, marks.iter().cloned());
+        }
+        Some(m)
+    })
 }
 
 /// A new path of `n`'s (its geometry `path`, filled under `rule`) painted by `item` alone, with
@@ -2326,7 +2351,7 @@ pub fn expand_art(d: &mut Document, n: &mut Node, stroke_art: StrokeArt) {
         return;
     }
     if crate::has_container_appearance(n)
-        && let Some(m) = crate::evaluate_container(Some(&*d), n)
+        && let Some(m) = crate::drawing_three_d_members(false, || evaluate_container(Some(&*d), n))
     {
         *n = m;
     }
@@ -2605,7 +2630,7 @@ pub fn bake_art(doc: &mut Document, n: &Node) -> Option<Node> {
     let _repeaters = RepeaterBudget::enter();
     NESTED_NODES.with(|c| c.set(0));
     NESTED_DROPPED.with(|c| c.set(0));
-    bake_node(doc, n)
+    crate::drawing_three_d_members(false, || bake_node(doc, n))
 }
 
 /// [`bake_document`], and every symbol instance whose symbol's art draws something baking changes
@@ -2747,7 +2772,8 @@ fn bake(doc: &Document, placing: Option<(bool, u64, WrittenLayers)>) -> Option<D
     NESTED_NODES.with(|c| c.set(0));
     NESTED_DROPPED.with(|c| c.set(0));
     let layers = d.layers.clone();
-    d.layers = layers.iter().map(|l| bake_node(&mut d, l).map(Arc::new).unwrap_or_else(|| l.clone())).collect();
+    d.layers =
+        crate::drawing_three_d_members(false, || layers.iter().map(|l| bake_node(&mut d, l).map(Arc::new).unwrap_or_else(|| l.clone())).collect());
     Some(d)
 }
 
