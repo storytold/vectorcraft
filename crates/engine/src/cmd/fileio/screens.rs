@@ -18,7 +18,7 @@ use vectorcraft_doc::Document;
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
 
 use super::super::{EngineError, NodeId, Result, Session, bad, bool_or, str_param, switch_or};
-use super::encode::{HELD_BYTES, add_note, check_jxl_size, single_artboard};
+use super::encode::{HELD_BYTES, add_note, check_jxl_size, clamped_ppi, single_artboard};
 use super::export::{export_crop, export_reads, isolated, selected_artwork, without_artboards};
 use super::export_names::{check_reply, check_zip};
 use super::naming::{self, NameParts};
@@ -1331,7 +1331,7 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
             row.options_for(item.region, item.artboard)?;
             // The writer checks each file's size too, but only once earlier files are written.
             let scale = match row.size {
-                ScreenSize::Ppi(ppi) => ppi / 72.0,
+                ScreenSize::Ppi(ppi) => clamped_ppi(ppi) / 72.0,
                 size => size.scale_for(C, item.region)?,
             };
             if let Ok((width, height)) = vectorcraft_render::raster_size(item.region, scale) {

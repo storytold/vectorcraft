@@ -4357,7 +4357,7 @@ A row's own keys (`format`, `scale`, `ppi`, `width`, `height`, `suffix` and `fol
 ("`settings.png.ppi` was not used: only a row of `formats` sets it"). In a row, `width` wins over
 `height`, `height` over `ppi`, and `ppi` over `scale`, so to export at 300 ppi, give the row `"scale": "300ppi"` or
 `"ppi": 300` and none of the keys that win over it. Both set the number of pixels in every raster file, and the file
-stores the resolution except in GIF, WebP and Targa: write another format, such as PNG, when the file has to state it.
+stores the resolution except in GIF, WebP, JPEG XL and Targa: write another format, such as PNG, when the file has to state it.
 `includeArtboardFill`, `richBlack`, `params` and an artboard choice get no
 warning, and neither do the options of an `exportPreset` or, for `assets.export`, the settings the document keeps.
 `document.exportPresets.save` checks its `settings`, with the rows and settings in it, the same way, and `assets.export`

@@ -350,6 +350,20 @@ fn a_jpeg_xl_row_too_small_to_write_leaves_no_files() {
     let e = run(1).unwrap_err().to_string();
     assert!(e.contains("too small for JPEG XL") && !dir.exists(), "{e}");
     assert_eq!(run(10).unwrap()["files"].as_array().unwrap().len(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+    // A resolution past the limits is checked at the scale the writer keeps it to: art this narrow
+    // stays too small at the most pixels per point, and a large artboard isn't at the fewest.
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 1000, "height": 1000})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 5, "y": 5, "width": 0.02, "height": 1})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    let mut run = |ppi: f64, selection: Value| {
+        let formats = json!([{"format": "png"}, {"format": "jxl", "ppi": ppi}]);
+        s.execute("document.exportForScreens", &json!({"folder": folder, "formats": formats, "selection": selection}))
+    };
+    let e = run(10000.0, json!("one")).unwrap_err().to_string();
+    assert!(e.contains("too small for JPEG XL") && !dir.exists(), "{e}");
+    assert_eq!(run(0.1, Value::Null).unwrap()["files"].as_array().unwrap().len(), 2);
     let _ = std::fs::remove_dir_all(dir);
 }
 

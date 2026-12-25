@@ -317,7 +317,7 @@ struct RasterOptions {
 }
 
 /// `ppi` with its scale kept within 0.01–64 pixels per point.
-fn clamped_ppi(ppi: f64) -> f64 {
+pub(super) fn clamped_ppi(ppi: f64) -> f64 {
     (ppi / 72.0).clamp(0.01, 64.0) * 72.0
 }
 
