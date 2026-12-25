@@ -1213,7 +1213,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 - PDF import: type filled and stroked by one text-showing operator (rendering modes 2 and 6) comes in as one type object, filled and stroked, not a stroked copy over a filled one (#8015, `a_word_filled_then_stroked_imports_as_one_filled_and_stroked_type` in `crates/pdf/src/tests/textstroke.rs`);
 
-- at less than full opacity it is one type object too, whose own fill and stroke have the file's opacities, where one object looks as the file does (`translucent_fill_and_stroke_text_is_one_object_with_an_opacity_for_each`);
+- at less than full opacity it is one type object too, at the file's opacity when fill and stroke share one, else with the file's opacities on its own fill and stroke, where one object looks as the file does (`translucent_fill_and_stroke_text_is_one_object_with_an_opacity_for_each`);
 
 - score and hours unchanged.
 
