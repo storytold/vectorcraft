@@ -4855,8 +4855,9 @@ fn a_double_click_on_a_symbol_instance_edits_its_symbol() {
     assert_eq!(double(&d, Some(l), 450.0, 50.0), vec![Action::Exec("object.exitIsolation".into(), json!({}))]);
 }
 
-/// With Select Blends and Envelopes by Artwork on, a double-click between the keys of a blend acts
-/// on the art underneath, as a press there does.
+/// A double-click between the keys of a blend acts on the art underneath with Select Blends and
+/// Envelopes by Artwork on, as a press there does; with it off, the blend's bounds take the press,
+/// so the double-click isolates the blend (#6618).
 #[test]
 fn a_double_click_in_a_blends_gap_acts_on_the_art_underneath() {
     use vectorcraft_doc::{Appearance, Node, NodeKind, live};
@@ -4875,7 +4876,7 @@ fn a_double_click_in_a_blends_gap_acts_on_the_art_underneath() {
         let c = ToolContext { painted_live_art_only: by_art, ..cx(&d, &s, &p) };
         SelectionTool::default().pointer(&c, &ev(PointerKind::DoubleClick, 120.0, 150.0))
     };
-    assert_eq!(double(false), vec![], "the blend's bounds take it");
+    assert_eq!(double(false), vec![Action::Exec("object.isolate".into(), json!({"id": blend.0}))], "the blend's bounds take it");
     assert_eq!(double(true), vec![Action::Exec("object.isolate".into(), json!({"id": rect.0}))]);
 }
 
