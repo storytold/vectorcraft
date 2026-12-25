@@ -209,6 +209,128 @@ fn a_piece_cut_from_a_face_draws_its_own_part() {
     assert!(drawn.iter().all(|b| (b.x0 - 8.0).abs() < 1e-6 || (b.x1 - 8.0).abs() < 1e-6), "{drawn:?}");
 }
 
+/// The meshes of `n`, with the face each one's graphics are on.
+fn meshes(d: &Document, n: &Node) -> (Vec<super::super::SolidMesh>, Vec<Option<PlanarFace>>) {
+    let parts = super::super::three_d_meshes_in(Some(d), n).unwrap();
+    let faces = parts.iter().map(|p| p.graphics.as_ref().map(|g| g.face)).collect();
+    (parts, faces)
+}
+
+fn triangles(parts: &[super::super::SolidMesh]) -> usize {
+    parts.iter().map(|p| p.mesh.triangles.len()).sum()
+}
+
+/// The side's triangles are a mesh of their own whose corners carry their points of the side
+/// unrolled, where the graphics lie as the canvas places them, after the mesh of the other faces
+/// and those of the caps with graphics.
+#[test]
+fn a_mesh_carries_the_sides_graphics_on_the_side_unrolled() {
+    let d = document();
+    let graphics = json!([{"symbol": "Mark", "face": "side", "x": 20.0, "y": 10.0, "scale": 200.0}, {"symbol": "Mark"}]);
+    let n = object(json!({"rotationX": -20.0, "rotationY": 35.0, "graphics": graphics}));
+    let (parts, faces) = meshes(&d, &n);
+    assert_eq!(faces, [None, Some(PlanarFace::Front), Some(PlanarFace::Side)]);
+    let side = &parts[2];
+    let g = side.graphics.as_ref().unwrap();
+    assert_eq!((side.mesh.triangles.len(), g.art.len()), (8, side.mesh.positions.len()), "four walls");
+    // The outline is 400 pt around and the walls 50 pt deep.
+    let b = g.art_bounds().unwrap();
+    assert!((b.width() - 400.0).abs() < 1e-6 && (b.y0 + 25.0).abs() < 1e-6 && (b.y1 - 25.0).abs() < 1e-6, "{b:?}");
+    let art = mesh_graphics_art(&mut SymbolArt::new(Some(&d)), NodeId(9), g).unwrap().unwrap();
+    let drawn: Vec<Rect> = art.children().into_iter().flatten().filter_map(|c| c.path_data()?.bounds()).collect();
+    assert_eq!(drawn.len(), 1, "the front's graphic is not on the side");
+    assert!(near(drawn[0], Rect::new(10.0, 0.0, 30.0, 20.0)), "{drawn:?}");
+    // No triangle is lost or doubled, so the solid counts against the limit as it does without
+    // graphics, and one triangle less than it holds refuses it.
+    let (plain, no_faces) = meshes(&d, &object(json!({"rotationX": -20.0, "rotationY": 35.0})));
+    assert_eq!((triangles(&parts), no_faces), (triangles(&plain), vec![None]));
+    assert!(super::super::meshes_of_within(Some(&d), [&n], triangles(&parts)).is_ok());
+    assert!(super::super::meshes_of_within(Some(&d), [&n], triangles(&parts) - 1).is_err());
+}
+
+/// The graphics go once, on the walls of the longest outline: with a fill and a stroke, the
+/// stroke's outer walls, 5 pt out from the fill's, and not its inner ones.
+#[test]
+fn a_meshs_side_graphics_go_on_the_longest_outline_only() {
+    let d = document();
+    let mut n = object(json!({"rotationX": 0.0, "cap": false, "graphics": [{"symbol": "Mark", "face": "side"}]}));
+    n.appearance.items.push(AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::rgb(0.2, 0.2, 0.2)), 10.0)));
+    let (parts, faces) = meshes(&d, &n);
+    assert_eq!(faces, [None, None, Some(PlanarFace::Side)], "the fill, the stroke's inner walls, its outer walls");
+    let side = &parts[2];
+    assert!(side.mesh.triangles.len() >= 8, "four walls");
+    for q in &side.mesh.positions {
+        assert!((q[0].abs().max(q[1].abs()) - 55.0).abs() < 1e-6, "{q:?}");
+    }
+    assert!((side.color[0] - 0.2).abs() < 1e-6, "{:?}", side.color);
+    let b = side.graphics.as_ref().unwrap().art_bounds().unwrap();
+    assert!((b.width() - 440.0).abs() < 1e-6, "{b:?}");
+}
+
+/// `n` filled with a gradient from red to blue.
+fn in_gradient(mut n: Node) -> Node {
+    use vectorcraft_doc::color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    let stops = vec![GradientStop::new(0.0, red()), GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0))];
+    let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    n.appearance.items = vec![AppearanceItem::Fill(FillLayer::new(gradient))];
+    n
+}
+
+/// The graphics of a side lie on it unrolled, while its gradient lies in the art's plane, as on the
+/// caps: the mesh keeps the points of both, and tells them apart.
+#[test]
+fn a_meshs_side_keeps_its_gradient_beside_its_graphics() {
+    let d = document();
+    let side = json!([{"symbol": "Mark"}, {"symbol": "Mark", "face": "side"}]);
+    let mut revolved = in_gradient(square(7, Rect::new(0.0, 0.0, 100.0, 100.0), Paint::None));
+    revolved.appearance.effects.push(crate::new_effect(crate::REVOLVE, &json!({"graphics": [{"symbol": "Mark"}]})).unwrap());
+    for (n, unrolled) in [(in_gradient(object(json!({"graphics": side}))), vec![false, true]), (revolved, vec![true])] {
+        let (parts, _) = meshes(&d, &n);
+        let graphics: Vec<bool> = parts.iter().filter_map(|p| Some(p.graphics.as_ref()?.unrolled)).collect();
+        assert_eq!(graphics, unrolled);
+        for part in parts.iter().filter(|p| p.graphics.as_ref().is_some_and(|g| g.unrolled)) {
+            let (art, on) = (part.paint.as_ref().unwrap().art_bounds().unwrap(), part.graphics.as_ref().unwrap().art_bounds().unwrap());
+            assert!(near(art, Rect::new(0.0, 0.0, 100.0, 100.0)) && on.width() > 200.0, "{art:?} {on:?}");
+            let c = part.color;
+            assert!((c[0] - 0.5).abs() < 1e-6 && c[1].abs() < 1e-6 && (c[2] - 0.5).abs() < 1e-6, "{c:?}");
+        }
+    }
+}
+
+/// A loaded file may map a graphic onto the side of a plane, which has none: the plane is drawn
+/// and exported without it, in its own gradient.
+#[test]
+fn a_planes_mesh_takes_no_side_graphics() {
+    let d = document();
+    let mut n = in_gradient(square(7, Rect::new(0.0, 0.0, 100.0, 100.0), Paint::None));
+    n.appearance.effects.push(crate::new_effect(super::super::ROTATE, &json!({})).unwrap());
+    n.appearance.effects[0].params["graphics"] = json!([{"symbol": "Mark", "face": "side"}]);
+    let (parts, faces) = meshes(&d, &n);
+    assert!(faces == [None] && parts[0].paint.is_some(), "{faces:?}");
+}
+
+/// A bevel of no height lies in the plane of its cap: the canvas clips the cap's graphics to the
+/// cap, and the mesh of the cap's graphics leaves the bevel out. The side's graphics lie on it.
+#[test]
+fn a_flat_bevel_carries_none_of_its_caps_graphics() {
+    let d = document();
+    let flat = json!({"bevel": "classic", "bevelWidth": 10.0, "bevelHeight": 0.0});
+    let with = |graphics: Value| {
+        let mut p = flat.clone();
+        p["graphics"] = graphics;
+        meshes(&d, &object(p))
+    };
+    let (parts, faces) = with(json!([{"symbol": "Mark"}]));
+    assert_eq!(faces, [None, Some(PlanarFace::Front)]);
+    let b = parts[1].graphics.as_ref().unwrap().art_bounds().unwrap();
+    assert!(near(b, Rect::new(0.0, 0.0, 100.0, 100.0)), "{b:?}");
+    let (parts, faces) = with(json!([{"symbol": "Mark"}, {"symbol": "Mark", "face": "side"}]));
+    assert_eq!(faces, [None, Some(PlanarFace::Front), Some(PlanarFace::Side)]);
+    // 10 pt across the bevel and 50 pt of wall.
+    let b = parts[2].graphics.as_ref().unwrap().art_bounds().unwrap();
+    assert!((b.height() - 60.0).abs() < 1e-6, "{b:?}");
+}
+
 /// Commands refuse a side graphic whose curves, cut into straight pieces on the side, pass the
 /// limit of points, though its own path elements are few; on a cap it is accepted.
 #[test]

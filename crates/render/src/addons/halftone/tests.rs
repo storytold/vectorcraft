@@ -16,7 +16,7 @@ use vectorcraft_effects::{
     try_live_outlines,
 };
 
-use super::{SAMPLED, art, drafted_art};
+use super::{KEPT, SAMPLED, art, drafted_art};
 use crate::{RenderOptions, Renderer};
 
 /// A document with a mid-grey square of side `side` at (`x`, 10) carrying Vector Halftone with
@@ -99,6 +99,31 @@ fn unchanged_art_is_not_sampled_again() {
     let (moved, m) = doc(31.0, 50.0, json!({"frequency": 12}));
     art(&moved, &m).unwrap();
     assert_eq!(sampled(), before + 3);
+}
+
+/// Art made on another thread, as other tests make it, leaves the art kept on this one, while as
+/// much new art on this thread pushes it out.
+#[test]
+fn halftones_of_another_thread_do_not_push_out_the_art_kept_on_this_one() {
+    let fill_cache = || {
+        for k in 0..KEPT {
+            let (other, m) = doc(60.0 + k as f64, 20.0, json!({"frequency": 12}));
+            assert!(art(&other, &m).is_some(), "halftone {k} is made");
+        }
+    };
+    let (d, n) = doc(35.0, 50.0, json!({"frequency": 12}));
+    let first = art(&d, &n);
+    assert!(first.is_some());
+    std::thread::scope(|s| {
+        s.spawn(fill_cache);
+    });
+    let before = sampled();
+    assert_eq!(art(&d, &n), first);
+    assert_eq!(sampled(), before, "the art is still kept");
+    fill_cache();
+    let before = sampled();
+    assert_eq!(art(&d, &n), first);
+    assert_eq!(sampled(), before + 1, "the art used longest ago is let go");
 }
 
 /// The dots kept for an open path are not those of the path with Don't Fill Open Paths turned on.
@@ -520,6 +545,27 @@ fn live_halftone_rerenders_after_a_brush_colorization_edit() {
     let after = pixels(&mut r, &d);
     assert!(after != before, "the brush edit changes the rendered halftone");
     assert!(after == pixels(&mut Renderer::new(), &d), "the reused renderer draws the updated halftone");
+}
+
+/// The dots are made from the art as an export draws it, on screen too: a clipping layer whose Preview
+/// is off, with a clip at x 0 to 50 and a square at x 500 to 550, gets no dots past the clip. Inverted,
+/// the white paper there would take full dots.
+#[test]
+fn a_layer_whose_preview_is_off_gets_no_dots_past_its_clip_on_screen() {
+    let square = |id, x: f64, fill| {
+        Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 50.0, 50.0)), Appearance::basic(fill, Paint::None, 0.0)))
+    };
+    let mut layer = Node::layer(NodeId(910), "Outlined", vectorcraft_doc::LayerColor::Preset(0));
+    let vectorcraft_doc::NodeKind::Layer { children, clip, preview, .. } = &mut layer.kind else { panic!("a layer") };
+    *children = vec![square(911, 0.0, Paint::None), square(912, 500.0, Paint::solid(Color::BLACK))];
+    (*clip, *preview) = (true, false);
+    let mut group = Node::group(NodeId(913), vec![Arc::new(layer)]);
+    group.appearance.effects.push(Effect { id: HALFTONE.into(), params: json!({"frequency": 6, "invert": true, "clip": false}), visible: true });
+    let d = Document::new(600.0, 100.0);
+    let ht = Halftone::of(&group).unwrap();
+    let _screen = crate::placed_document::LayerMode { options: true, outline: false, images: false }.enter();
+    let dots = super::make(&d, &group, &ht, false).and_then(|art| art.visual_bounds()).unwrap();
+    assert!(dots.x1 < 100.0, "{dots:?} stays at the clip");
 }
 
 #[test]

@@ -326,6 +326,51 @@ fn planar_cmyk_tiffs_open_and_place_with_their_inks() {
     assert!(image::load_from_memory(&blob.bytes).is_ok(), "the image decoder reads the stored image");
 }
 
+/// A CMYK TIFF is refused as too large when there isn't enough memory for its samples: it isn't
+/// placed as RGB, without its inks. So are its bytes, stored as they are, and the samples of one
+/// with alpha. With the memory each needs, it opens.
+#[test]
+fn a_cmyk_tiff_without_the_memory_for_its_inks_is_refused() {
+    use vectorcraft_doc::cmyk::with_image_room;
+    let channels = [vec![255u16, 0, 12, 0, 40, 9], vec![0, 255, 34, 0, 50, 8], vec![0, 0, 56, 0, 60, 7], vec![0, 0, 78, 255, 70, 6], vec![128; 6]];
+    let inks = |planar| hand_tiff(5, 8, &[], planar, &channels[..4]);
+    let alpha = |planar| hand_tiff(5, 8, &[2], planar, &channels);
+    let turned = |planar| tiff_oriented(&inks(planar), 6, false, None);
+    let whole = inks(false).len();
+    // (what, the file, the bytes of its largest buffer, are its inks kept?): 6 pixels of 4 inks, or of
+    // 4 inks and alpha.
+    let cases = [
+        ("chunky", inks(false), whole, true),
+        ("planar", inks(true), 24, true),
+        ("chunky, turned", turned(false), 24, true),
+        ("planar, turned", turned(true), 24, true),
+        ("chunky, alpha", alpha(false), 30, false),
+        ("planar, alpha", alpha(true), 30, false),
+    ];
+    for (what, file, need, kept) in cases {
+        for room in [need - 1, 1] {
+            let e = with_image_room(room, || raster_image(&file)).err().unwrap_or_else(|| panic!("{what}: read with {room} bytes"));
+            assert_eq!(e.to_string(), "the image is too large to read", "{what}: {room} bytes");
+        }
+        let read = with_image_room(need, || raster_image(&file)).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(read.blob.is_cmyk(), kept, "{what}: its inks");
+    }
+}
+
+/// A fax TIFF is refused as too large to draw when there isn't enough memory for its gray or its
+/// RGBA pixels.
+#[test]
+fn a_fax_tiff_without_the_memory_for_its_pixels_is_too_large() {
+    use vectorcraft_doc::cmyk::with_image_room;
+    let file = group3_tiff(2, 0, 7);
+    let (gray, rgba) = (70 * 7, 70 * 7 * 4);
+    for room in [gray - 1, rgba - 1] {
+        let e = with_image_room(room, || raster_image(&file)).err().expect("refused");
+        assert_eq!(e.to_string(), "an image of 70 × 7 pixels is too large to draw", "{room} bytes");
+    }
+    assert!(with_image_room(rgba, || raster_image(&file)).is_ok());
+}
+
 /// A 70 × 7 picture, `true` for black: a white row and a black row (runs past 63 take a make-up
 /// code), then runs of several lengths.
 fn fax_picture() -> Vec<Vec<bool>> {
@@ -959,7 +1004,7 @@ fn fit_to_artwork_bounds_leaves_template_sublayers_out_of_a_layers_appearance() 
 #[test]
 fn a_legacy_page_of_the_arts_bounds_holds_the_template_sublayers_it_draws() {
     let doc = dressed_layer("distort.transform", Sublayer::Template).0;
-    let page = super::encode::art_page("document.export", &doc, &json!({"useArtboards": false}), |_| false).unwrap().unwrap().0;
+    let page = super::encode::art_page("document.export", &doc, &json!({"useArtboards": false}), false, |_| false).unwrap().unwrap().0;
     let held = vectorcraft_render::encode::art_bounds_as_held(&doc).unwrap();
     assert_eq!(page.artboards[0].rect, held);
     assert_ne!(held, vectorcraft_render::encode::art_bounds(&doc).unwrap(), "the effect reads the template");
@@ -1629,7 +1674,11 @@ fn take_saved_files_lists_the_saves_of_a_documents_own_file() {
     let then_copied = paths(json!([save, save_copy(&copy)]));
     let copied = paths(json!([save_copy(&copy)]));
     let over_own = paths(json!([save_copy(&alias)]));
+    let roots = crate::file_access::AutomationRoots::new(&[&d], &[&d]).unwrap();
+    crate::file_access::confine(roots.as_ref(), || s.execute("document.save", &json!({}))).unwrap();
+    let confined = s.take_saved_files();
     let _ = std::fs::remove_dir_all(&d);
+    assert!(!first[0].scope.is_confined() && confined[0].scope.is_confined(), "each lists the roots it was saved under");
     assert_eq!(first.iter().map(|f| (f.path.as_str(), f.digest)).collect::<Vec<_>>(), [(own.as_str(), digest)]);
     assert_eq!(then_copied, [own.as_str()], "a copy saved to another file leaves the document's own save listed");
     assert!(copied.is_empty(), "a copy saved to another file is not the document's own: {copied:?}");
@@ -1811,7 +1860,7 @@ fn first_pixel_at(orientation: u16) -> (bool, bool) {
 /// A little-endian EXIF block (a TIFF header and directory, as a PNG `eXIf` chunk or a WebP
 /// `EXIF` chunk holds it) with an Orientation of `orientation` and an XResolution and YResolution
 /// of `x` and `y` pixels per inch.
-fn exif_block(orientation: u16, (x, y): (u32, u32)) -> Vec<u8> {
+pub(super) fn exif_block(orientation: u16, (x, y): (u32, u32)) -> Vec<u8> {
     let entry = |tag: u16, kind: u16, value: u32| [&tag.to_le_bytes()[..], &kind.to_le_bytes(), &1u32.to_le_bytes(), &value.to_le_bytes()].concat();
     // Orientation, XResolution, YResolution, ResolutionUnit inches; the two rationals follow.
     [
@@ -2080,6 +2129,35 @@ fn tiff_with_icc(tiff: &[u8], icc: &[u8]) -> Vec<u8> {
     out.extend(entries.concat());
     out.extend([0; 4]);
     out
+}
+
+/// A CMYK TIFF with an alpha channel, chunky or planar, converts its inks through the CMYK profile
+/// it embeds, and through the active color settings with a damaged one or none.
+#[test]
+fn cmyk_tiffs_with_alpha_convert_through_their_profile() {
+    use super::tests_psdread::{black_ink_only_profile, near};
+    let icc = black_ink_only_profile();
+    let mut broken = icc.clone();
+    broken[36] = b'x';
+    // Cyan, then black ink at 128 of 255 (L 49.8, sRGB gray 118), then no ink.
+    let none = vec![0; 6];
+    let channels = [vec![255, 0, 0, 0, 0, 0], none.clone(), none, vec![0, 128, 0, 0, 0, 0], vec![255, 255, 0, 255, 255, 255]];
+    for planar in [false, true] {
+        let tiff = hand_tiff(5, 8, &[2], planar, &channels);
+        let read = |bytes: &[u8]| {
+            let (stored, _, px) = stored_pixels("a CMYK TIFF with alpha", &raster_image(bytes).unwrap());
+            assert_eq!(stored, None, "the pixels are sRGB");
+            px.to_rgba8()
+        };
+        let px = read(&tiff_with_icc(&tiff, &icc));
+        let [cyan, gray, clear] = [0, 1, 2].map(|x| px.get_pixel(x, 0).0);
+        assert!(near(cyan, [255; 4], 1), "planar {planar}: the profile's cyan prints nothing: {cyan:?}");
+        assert!(near(gray, [118, 118, 118, 255], 2), "planar {planar}: {gray:?}");
+        assert_eq!(clear[3], 0);
+        let active = read(&tiff);
+        assert!(active.get_pixel(0, 0).0[0] < 128, "cyan in the active settings: {:?}", active.get_pixel(0, 0));
+        assert!(read(&tiff_with_icc(&tiff, &broken)) == active, "planar {planar}: a damaged profile");
+    }
 }
 
 /// The ICC profile and pixels of a stored image, read by the image decoder for its format.

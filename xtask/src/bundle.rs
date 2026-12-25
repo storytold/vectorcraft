@@ -1,6 +1,7 @@
 //! `cargo xtask bundle`: build the release app and wrap it as `dist/VectorCraft.app` (macOS), with the
 //! committed app icon `assets/app-icon/vectorcraft.icns` (regenerate it with `packaging/icons.sh`)
-//! and the font folder in `Contents/Resources/fonts` (`cargo xtask font-folder`).
+//! the font folder in `Contents/Resources/fonts` (`cargo xtask font-folder`) and the AppleScript
+//! dictionary (`packaging/macos/scripting.sh`).
 
 use std::path::Path;
 use std::process::Command;
@@ -30,6 +31,11 @@ pub fn run(root: &Path) -> Result<(), String> {
     let sha = std::env::var("VECTORCRAFT_BUILD_SHA").unwrap_or_else(|_| "unknown".into());
     std::fs::write(app.join("Info.plist"), info_plist(env!("CARGO_PKG_VERSION"), &sha)).map_err(|e| e.to_string())?;
     if cfg!(target_os = "macos") {
+        let status =
+            Command::new("bash").arg(root.join("packaging/macos/scripting.sh")).arg("stage").arg(&bundle).status().map_err(|e| e.to_string())?;
+        if !status.success() {
+            return Err("staging the AppleScript dictionary failed".into());
+        }
         let quicklook = root.join("packaging/macos/quicklook");
         let status = Command::new("bash")
             .arg(quicklook.join("stage.sh"))
