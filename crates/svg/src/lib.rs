@@ -30,6 +30,12 @@
 //!   opacity); **brushed strokes** as their brush art. Both re-import as filled paths.
 //! * **Multiple fills/strokes** (or per-fill/stroke blend modes) are written as a `<g>` holding one
 //!   `<path>` per appearance item, in paint order.
+//! * **The own fill and stroke of type** over characters without paint are the fill and stroke of
+//!   the `<text>` where that draws the same picture: one solid fill, one plain solid stroke or one
+//!   of each. A see-through one alone is the element's `opacity`. They open as the characters'
+//!   paint, but for a stroke under the fill, which opens as the object's own. Other fills and
+//!   strokes, those of type that a reader would set differently and all of them in SVG Tiny 1.2 are
+//!   written on the glyph outlines, beside the unpainted text.
 //! * Live geometry effects are written as their result and raster effects (shadows, glows, blurs)
 //!   as SVG filters.
 //! * **Freeform gradients**, which SVG can't express, fill or stroke objects as an `<image>` of

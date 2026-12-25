@@ -36,6 +36,7 @@ mod mask_options;
 mod mesh_export;
 mod non_scaling_stroke;
 mod options;
+mod own_type_paint;
 mod prop_svg;
 mod raster_paints;
 mod roundtrip;

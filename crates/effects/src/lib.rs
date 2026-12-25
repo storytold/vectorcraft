@@ -59,6 +59,7 @@ pub mod stroke;
 mod stylize;
 pub mod svg_filter;
 pub mod trap;
+mod type_overlap;
 mod type_reach;
 mod util;
 mod warp;
@@ -146,6 +147,7 @@ pub use solids::{
 pub use stylize::{ScribbleSetting, scribble_setting_id, scribble_settings};
 pub use svg_filter::SVG_FILTER;
 pub use trap::TRAP;
+pub use type_overlap::glyphs_overlap;
 pub use type_reach::{
     ProjectedBounds, clipping_type, glyphs_box, has_bars, past_box, placed_type_reach, type_reach_past, type_reach_within, without_bars,
 };
