@@ -9373,6 +9373,52 @@ fn a_painted_text_frame_too_short_for_its_type_keeps_its_size() {
     assert!(matches!(painted.as_slice(), [one] if is_at(one, at)), "{painted:?}");
 }
 
+/// The notes on the type made from the text document are given once for the file, each with the count
+/// of the text objects on the layers, in the opacity masks and in the symbols together.
+#[test]
+fn a_note_on_made_type_counts_the_layers_the_masks_and_the_symbols_together() {
+    let short = [30.0, 50.0, 80.0, 53.0];
+    let tall = [30.0, 50.0, 80.0, 70.0];
+    // How many text objects are on the layer, how many masks hold one, and how many symbols do.
+    for (at, on_layer, in_masks, in_symbols) in [
+        (short, 1, 2, 2),
+        (short, 1, 0, 0),
+        (short, 0, 1, 0),
+        (short, 0, 0, 1),
+        (short, 1, 0, 3),
+        // However many masks a file has, it has as many notes as a file with one.
+        (short, 0, 40, 0),
+        (tall, 1, 2, 2),
+    ] {
+        let what = format!("{at:?}: {on_layer} on the layer, {in_masks} masks, {in_symbols} symbols");
+        let object = framed_object(0, 0, at, RED_FILL, "n");
+        let defs: String = (0..in_symbols).map(|i| symbol_def(&format!("S{i}"), &object, 5)).collect();
+        let body = square(10, 10) + "\n" + &masked_by(&object).repeat(in_masks) + &object.repeat(on_layer);
+        // The paragraph has a Kinsoku set of the file's own.
+        let doc = area_document("Short", at).replacen("/0 << ", "/0 << /4 << /0 [ << /0 << /0 (House) >> >> ] >> ", 1);
+        let doc = doc.replacen("/5 << /0 0 >>", "/5 << /0 0 /27 0 >>", 1);
+        assert_eq!((doc.matches("(House)").count(), doc.matches("/27 0").count()), (1, 1), "{what}");
+        let layers = format!("%AI5_Begin_NonPrinting\n{defs}%AI5_End_NonPrinting--\n{}", layer("Art", true, &body));
+        let (d, notes) = crate::ai_alone(&private(&native_with_text(&layers, &doc))).unwrap();
+
+        let mut made_in_symbols = vec![];
+        d.symbols.iter().for_each(|s| symbol_texts(&s.art, &mut made_in_symbols));
+        let mut made_on_layer = vec![];
+        symbol_texts(&d.layers[0], &mut made_on_layer);
+        assert_eq!((made_on_layer.len(), mask_texts(&d).len(), made_in_symbols.len()), (on_layer, in_masks, in_symbols), "{what}: {notes:?}");
+
+        let taller = (at == short).then(|| {
+            format!(
+                "area type in frames too short for a line of the font it shows in got taller frames ({}): their type wouldn't show otherwise",
+                on_layer + in_masks + in_symbols
+            )
+        });
+        let want: Vec<String> = taller.into_iter().chain([crate::import::ate::KINSOKU_SETS_LEFT_OUT.to_string()]).collect();
+        let on_type: Vec<String> = notes.iter().filter(|n| n.contains("too short for a line") || n.contains("Kinsoku")).cloned().collect();
+        assert_eq!(on_type, want, "{what}");
+    }
+}
+
 #[test]
 fn type_taken_from_the_page_keeps_its_frame_s_paint_once() {
     // GUARDS: without its story the type is the page's, which has no frame to paint; the page's own
@@ -12990,29 +13036,59 @@ fn an_object_in_the_opacity_mask_of_a_compound_paths_part_takes_none_of_the_shar
     }
 }
 
+/// A hidden group whose Transform makes a copy, with all its members hidden, comes in with the effect
+/// over a member's drawn look where its own look holds the group and the copy in groups written as
+/// shown, whatever the look has on `%_` lines beside them. A look without the copy stays.
+#[test]
+fn a_hidden_group_with_a_copy_opens_live_over_the_look_of_a_stroked_member() {
+    // GUARDS: the shown groups in the look kept their members hidden, so the look drew nothing.
+    let keys =
+        "0.5 /Real (scaleH_Factor) ,\n0.5 /Real (scaleV_Factor) ,\n1 /Int (numCopies) ,\n1 /Bool (scaleLines) ,\n0 /Bool (transformPatterns) ,\n";
+    let outline = tapered_outline();
+    let part = |path: &kurbo::BezPath| {
+        let art = drawn_as_operators(path).replace("0 1 1 0 1 0 0 Xa", "0 0 0 1 0 0 0 Xa");
+        format!("0 Xw\nu\n1 Xw\n{art}U\n1 Xw\n")
+    };
+    let (copy, original) = (part(&about_center(&outline, &outline, 0.5, 0.0)), part(&outline));
+    let both = copy + &original;
+    let beside: String = format!("0 Xw\n{}1 Xw\n", drawn_as_operators(&outline)).lines().map(|l| format!("%_{l}\n")).collect();
+    for (look, live) in [(both.clone() + &beside, true), (both, true), (original, false)] {
+        let group = bent_group(&kurbo::BezPath::new()).replacen("U\n9 () XW\n", &format!("{look}U\n9 () XW\n"), 1);
+        let file = native(&(tapered_and_bent_styles("Adobe Transform", keys) + &layer("Art", true, &format!("1 Xw\n{group}0 Xw\n"))));
+        let (d, notes) = crate::ai_alone(&private(&file)).unwrap();
+        let [group] = d.layers[0].children().unwrap().as_slice() else { panic!("{:#?}", d.layers) };
+        assert_eq!((group.appearance.effects.len(), group.visible), (usize::from(live), false), "{notes:?} {group:#?}");
+    }
+}
+
 /// Under a Transform that makes copies, a stroke with one centered width array is checked against
 /// the look as without it: it takes one of the same checks, and widths unlike the look's keep the
-/// look, however wide the other stroke of the path and its copy is.
+/// look, however much the fill of the path and its copy paints.
 #[test]
 fn centered_widths_of_a_path_with_copies_are_checked_against_its_look() {
     // GUARDS: compared as copies alone, the widths took none of the strokes' checks.
     let chain = "(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n";
     let transform = "/BasicFilter :\n(Adobe Transform) 1 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n\
          10 /Real (moveH_Pts) ,\n1 /Int (numCopies) ,\n0 /Bool (scaleLines) ,\n0 /Bool (transformPatterns) ,\n; /Dict ;\n /Part ,\n";
-    let style = tapered_style(3.0, &TAPER, Some(40.0)).replace(chain, &format!("{chain}{transform}"));
-    let drawn = |stroke: &vectorcraft_doc::StrokeLayer, x: f64| {
-        let outline = vectorcraft_effects::stroke::line_outline(&aligned_dash_path(), stroke, stroke.width, 0.01);
-        drawn_as_operators(&(kurbo::Affine::translate((x, 0.0)) * outline))
-    };
-    for (look, live) in [(TAPER, 1), ([(0.0, 0.2), (1.0, 1.0)], 0)] {
+    // A red fill under the stroke. A style of several strokes isn't read with a Transform.
+    let conduit = "/BasicFilter :\n(Conduit Filter)";
+    let fill = "/BasicFilter :\n(Fill Style Filter) 0 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n\
+         /FillStyle : 0 O\n0 1 1 0 1 0 0 Xa\n0 1 Xd\n/Def ;\n (FillStyle) ,\n; /Dict ;\n /Part ,\n";
+    let style = tapered_style(2.0, &TAPER, None).replace(chain, &format!("{chain}{transform}")).replace(conduit, &format!("{fill}{conduit}"));
+    let moved = |path: kurbo::BezPath, x: f64| drawn_as_operators(&(kurbo::Affine::translate((x, 0.0)) * path));
+    for (widths, live) in [(TAPER, 1), ([(0.0, 0.2), (1.0, 1.0)], 0)] {
+        let stroke = vectorcraft_effects::stroke::line_outline(&aligned_dash_path(), &tapered_stroke(2.0, &widths), 2.0, 0.01);
         // The copy, under the path.
         let look: String = [10.0, 0.0]
-            .map(|x| drawn(&tapered_stroke(40.0, &[]), x) + &drawn(&tapered_stroke(3.0, &look), x).replace("0 1 1 0 1 0 0 Xa", "0 0 0 1 0 0 0 Xa"))
+            .map(|x| {
+                let stroke = moved(stroke.clone(), x).replace("0 1 1 0 1 0 0 Xa", "0 0 0 1 0 0 0 Xa");
+                format!("{}f\n{stroke}", moved(aligned_dash_path(), x))
+            })
             .concat();
         crate::import::ai::DASH_CHECKS_MADE.set(0);
         let file = native(&(style.clone() + &layer("Art", true, &tapered_object(&look))));
         let (d, notes) = crate::ai_alone(&private(&file)).unwrap();
-        assert_eq!((tapered_paths(&d).len(), crate::import::ai::DASH_CHECKS_MADE.get()), (live, 1), "{notes:?}");
+        assert_eq!((tapered_paths(&d).len(), crate::import::ai::DASH_CHECKS_MADE.get()), (live, 1), "{widths:?}: {notes:?}");
     }
 }
 

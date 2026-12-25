@@ -2079,12 +2079,22 @@ fn leave_out_brushed(doc: &Document, nodes: &mut Vec<Node>, known: &mut Known) {
 /// A stroke's pieces share one isolated group when its opacity is below 1 or its blend is not Normal,
 /// preserving each piece's own transparency. `None` if nothing is brushed.
 pub fn node_pieces(doc: &Document, n: &Node) -> Option<Vec<Node>> {
-    let bp = node_bezpath(n)?;
+    node_pieces_made(&BrushLookup::default(), doc, n, None)
+}
+
+/// [`node_pieces`] with the brushes of `doc` that `brushes` has already looked up, for a caller that
+/// asks for the pieces of many objects and looks at no more than `left` of what brushes with art of
+/// their own make ([`stroke_pieces_within`]).
+pub fn node_pieces_within(brushes: &BrushLookup, doc: &Document, n: &Node, left: &mut usize) -> Option<Vec<Node>> {
+    node_pieces_made(brushes, doc, n, Some(left))
+}
+
+fn node_pieces_made(brushes: &BrushLookup, doc: &Document, n: &Node, mut left: Option<&mut usize>) -> Option<Vec<Node>> {
     // The library is parsed for a stroke that names a brush, not for every path.
     if !n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(st) if st.brush.is_some())) {
         return None;
     }
-    let brushes = BrushLookup::default();
+    let bp = node_bezpath(n)?;
     let mut out = vec![];
     let mut any = false;
     for item in &n.appearance.items {
@@ -2095,7 +2105,10 @@ pub fn node_pieces(doc: &Document, n: &Node) -> Option<Vec<Node>> {
             continue;
         }
         any = true;
-        let pieces = stroke_pieces(doc, &b, &bp, &st);
+        let pieces = match left.as_deref_mut() {
+            Some(left) if b.has_art() => stroke_pieces_within(doc, &b, &bp, &st, left),
+            _ => stroke_pieces(doc, &b, &bp, &st),
+        };
         if st.opacity < 1.0 || st.blend != vectorcraft_color::BlendMode::Normal {
             let mut row = Node::group(NodeId(0), pieces.into_iter().map(Arc::new).collect());
             row.opacity = st.opacity;
