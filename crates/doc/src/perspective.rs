@@ -55,7 +55,7 @@ impl Node {
     /// viewer, for type without bounds, and for an object that is not type in perspective.
     pub fn projected_type_box(&self) -> Option<Rect> {
         let NodeKind::Text(t) = &self.kind else { return None };
-        t.projected_box(&self.projection()?, craft_geom::Vec2::ZERO)
+        t.projected_box(&self.projection()?)
     }
 
     /// `b` (flat bounds) as drawn: the box of its projection for a symbol instance in perspective.

@@ -590,12 +590,14 @@ impl TextObject {
         if is_similarity(self.xf) {
             return start;
         }
-        let Some(drawn) = self.projected_box(h, Vec2::ZERO) else { return start };
+        // Measuring the corners walks the whole frame or path, so every run takes the same ones.
+        let Some(corners) = self.flat_corners() else { return start };
+        let Some(drawn) = box_through(corners, h, Vec2::ZERO) else { return start };
         let [a, b, c, d, ..] = self.xf.as_coeffs();
         let (sx, sy) = (a.hypot(c), b.hypot(d));
         self.runs.iter().filter(|r| r.style.has_stroke()).fold(start, |acc, r| {
             let w = r.style.stroke_weight_outset();
-            let Some(reach) = self.projected_box(h, Vec2::new(w * sx, w * sy)) else { return acc };
+            let Some(reach) = box_through(corners, h, Vec2::new(w * sx, w * sy)) else { return acc };
             let contour = r.style.stroke.contour_outset();
             Vec2::new(
                 acc.x.max((drawn.x0 - reach.x0).max(reach.x1 - drawn.x1) + contour),
@@ -849,12 +851,10 @@ impl TextObject {
         Some(if !line && own.iter().all(|p| held.contains(*p)) { own } else { upright })
     }
     /// The box on the page of the type drawn through `h`: around the projection of its
-    /// [`Self::flat_corners`], each with margins of `grow` around it on the flat page. `None` when one
-    /// does not project in front of the viewer, and for type without bounds.
-    pub fn projected_box(&self, h: &craft_geom::Homography, grow: Vec2) -> Option<Rect> {
-        let grown = |p: Point| h.map_rect_bbox(Rect::from_points(p, p).inflate(grow.x, grow.y));
-        let [a, b, c, d] = self.flat_corners()?.map(grown);
-        Some(a?.union(b?).union(c?).union(d?))
+    /// [`Self::flat_corners`]. `None` when one does not project in front of the viewer, and for type
+    /// without bounds.
+    pub fn projected_box(&self, h: &craft_geom::Homography) -> Option<Rect> {
+        box_through(self.flat_corners()?, h, Vec2::ZERO)
     }
     /// The baselines in text space (the layout cache): for point type with none cached, the first
     /// one across [`Self::local_bounds`] (down the first column's centre line for vertical type).
@@ -1082,6 +1082,13 @@ fn scale_contour(paint: &mut Paint, sx: f64, sy: f64) -> Result<(), &'static str
     }
     g.contour = Some(contour);
     Ok(())
+}
+
+/// The box around the projection through `h` of `corners`, each with margins of `grow` around it on the
+/// flat page. `None` when one does not project in front of the viewer.
+fn box_through(corners: [Point; 4], h: &craft_geom::Homography, grow: Vec2) -> Option<Rect> {
+    let [a, b, c, d] = corners.map(|p| h.map_rect_bbox(Rect::from_points(p, p).inflate(grow.x, grow.y)));
+    Some(a?.union(b?).union(c?).union(d?))
 }
 
 /// `path.transformed(xf).bounds()`, measured segment by segment without copying the path. As there, a
