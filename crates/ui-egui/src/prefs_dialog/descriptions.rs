@@ -282,6 +282,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     ("zoomToSelection", "Zoom In and Zoom Out bring the center of the selection to the middle of the view."),
     (
+        "arrowKeysNudgeAfterLayersClick",
+        "After any click on a row of the Layers panel, the arrow keys nudge the selected art. Off, they do so after a click that selects art, and after other clicks they move the highlight through the rows. After a click that selects art, a click on the selection square or target circle of a row with no art to select leaves the arrow keys as they are.",
+    ),
+    (
         "moveLockedWithArtboard",
         "Locked and hidden artwork inside an artboard moves, scales and is copied with the artboard, as the other artwork does.",
     ),

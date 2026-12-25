@@ -279,16 +279,7 @@ impl<'a> SessionTool<'a> {
 
     /// Takes `key` for the tool when it claims it; whether it did.
     fn send_key(&self, key: EngineKey, mods: Mods) -> bool {
-        let mut app = self.app();
-        if !app.session.tool_claims_key_with(key, mods, self.view) {
-            return false;
-        }
-        let r = app.session.tool_key(key, mods, self.view);
-        if r.is_ok() {
-            sync_artboard(&mut app);
-        }
-        apply_requests(&mut app, r);
-        true
+        take_key(&mut self.app(), key, mods, self.view)
     }
 
     /// [`tool_enter`] in this canvas's view.
@@ -313,17 +304,7 @@ impl<'a> SessionTool<'a> {
     /// grid's rows and columns, the Perspective Selection tool's planes) → whether it took the key; other keys are
     /// [`Self::again`]'s.
     fn busy_key(&self, key: EngineKey) -> bool {
-        let mut app = self.app();
-        if !busy_tool(&app) || !matches!(key, EngineKey::Left | EngineKey::Right | EngineKey::Up | EngineKey::Down | EngineKey::Digit(_)) {
-            return false;
-        }
-        // Quick Pen claims the plain arrows it uses. A modified arrow must not be retried as a plain one.
-        if app.session.tool_id() == vectorcraft_tools::quickpen::ID {
-            return true;
-        }
-        let r = app.session.tool_key(key, Mods::default(), self.view);
-        apply_requests(&mut app, r);
-        true
+        take_busy_key(&mut self.app(), key, self.view)
     }
 
     /// While the gesture runs, the active tool's own shortcut chooses it again between clicks, which ends the gesture
@@ -735,28 +716,7 @@ impl CanvasTool for SessionTool<'_> {
                 _ => true,
             },
             ToolKey::Nudge { direction, mods, held: with, .. } => {
-                let (k, arrow) = match (direction.x.abs() > direction.y.abs(), direction.x < 0.0, direction.y < 0.0) {
-                    (true, true, _) => (EngineKey::Left, Key::Left),
-                    (true, false, _) => (EngineKey::Right, Key::Right),
-                    (false, _, true) => (EngineKey::Up, Key::Up),
-                    (false, _, false) => (EngineKey::Down, Key::Down),
-                };
-                let patterns_only = with.contains(&Key::Backtick);
-                let quick_pen_vertical =
-                    matches!(k, EngineKey::Up | EngineKey::Down) && self.app().session.tool_id() == vectorcraft_tools::quickpen::ID;
-                if quick_pen_vertical && fire_arrow_shortcut(&self.app(), *mods, arrow) {
-                    return true;
-                }
-                if quick_pen_vertical && patterns_only {
-                    if !self.busy_key(k) {
-                        crate::shortcuts::nudge(&mut self.app(), *direction, *mods, true);
-                    }
-                    return true;
-                }
-                if self.send_key(k, tool_mods(*mods, space)) || self.busy_key(k) {
-                    return true;
-                }
-                canvas_arrow(&mut self.app(), *direction, *mods, arrow, patterns_only);
+                run_arrow(&mut self.app(), *direction, *mods, with.contains(&Key::Backtick), space, self.view);
                 true
             }
             ToolKey::Delete { forward, .. } => self.send_key(if *forward { EngineKey::Delete } else { EngineKey::Backspace }, held),
@@ -899,6 +859,70 @@ pub(crate) fn canvas_has_keys(app: &VectorcraftApp, canvas: egui::Id) -> bool {
 fn canvas_arrow(app: &mut VectorcraftApp, direction: egui::Vec2, mods: craft::keymap::Mods, arrow: Key, patterns_only: bool) {
     if !fire_arrow_shortcut(app, mods, arrow) {
         crate::shortcuts::nudge(app, direction, mods, patterns_only);
+    }
+}
+
+/// An arrow pressed in a window that has no canvas and leaves the key to it: what the canvas does with it, in the
+/// current view.
+pub(crate) fn window_arrow(app: &mut VectorcraftApp, direction: egui::Vec2, mods: craft::keymap::Mods, patterns_only: bool) {
+    let view = app.view_info();
+    run_arrow(app, direction, mods, patterns_only, false, view);
+}
+
+/// An arrow key of the canvas: the tool takes it when it claims it or while its gesture runs, else it is
+/// [`canvas_arrow`]'s. With Quick Pen, an application command bound to Up or Down runs before the tool sees the key, and
+/// Backtick (`patterns_only`) keeps the key from the tool. `space`: Space is held.
+fn run_arrow(app: &mut VectorcraftApp, direction: egui::Vec2, mods: craft::keymap::Mods, patterns_only: bool, space: bool, view: ViewInfo) {
+    let (key, arrow) = arrow_key(direction);
+    let quick_pen_vertical = matches!(key, EngineKey::Up | EngineKey::Down) && app.session.tool_id() == vectorcraft_tools::quickpen::ID;
+    if quick_pen_vertical && fire_arrow_shortcut(app, mods, arrow) {
+        return;
+    }
+    if quick_pen_vertical && patterns_only {
+        if !take_busy_key(app, key, view) {
+            crate::shortcuts::nudge(app, direction, mods, true);
+        }
+        return;
+    }
+    if !take_key(app, key, tool_mods(mods, space), view) && !take_busy_key(app, key, view) {
+        canvas_arrow(app, direction, mods, arrow, patterns_only);
+    }
+}
+
+/// `busy_key` of the canvas, in `view`: gives an arrow or a digit to a tool whose gesture runs; whether it did.
+fn take_busy_key(app: &mut VectorcraftApp, key: EngineKey, view: ViewInfo) -> bool {
+    if !busy_tool(app) || !matches!(key, EngineKey::Left | EngineKey::Right | EngineKey::Up | EngineKey::Down | EngineKey::Digit(_)) {
+        return false;
+    }
+    // Quick Pen claims the plain arrows it uses. A modified arrow must not be retried as a plain one.
+    if app.session.tool_id() == vectorcraft_tools::quickpen::ID {
+        return true;
+    }
+    let r = app.session.tool_key(key, Mods::default(), view);
+    apply_requests(app, r);
+    true
+}
+
+/// Gives the tool `key` when it claims it; whether it did.
+fn take_key(app: &mut VectorcraftApp, key: EngineKey, mods: Mods, view: ViewInfo) -> bool {
+    if !app.session.tool_claims_key_with(key, mods, view) {
+        return false;
+    }
+    let r = app.session.tool_key(key, mods, view);
+    if r.is_ok() {
+        sync_artboard(app);
+    }
+    apply_requests(app, r);
+    true
+}
+
+/// The arrow key that points the way of `direction`, as the engine and the keymap name it.
+fn arrow_key(direction: egui::Vec2) -> (EngineKey, Key) {
+    match (direction.x.abs() > direction.y.abs(), direction.x < 0.0, direction.y < 0.0) {
+        (true, true, _) => (EngineKey::Left, Key::Left),
+        (true, false, _) => (EngineKey::Right, Key::Right),
+        (false, _, true) => (EngineKey::Up, Key::Up),
+        (false, _, false) => (EngineKey::Down, Key::Down),
     }
 }
 
