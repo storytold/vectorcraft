@@ -11768,8 +11768,10 @@ contents, is not added again (`existing: true`) and keeps its place and group; t
 part of its contents. A name another item of its kind has there gets a number (`Blue 2`), and a graphic
 whose id is taken there gets another. When `to` has an item under such a numbered name with the same contents, that one
 is reused too (`existing: true`), unless another of `items` is that one: two of `items` never become one item. An item that `items` names twice, such as a
-graphic by its id and by its name, goes once. Both
-return `{library, to, items: [{kind, item, name, existing}]}` with each item's key and name in `to`. An unknown item or library, and `to` being the library the items are in, are errors that
+graphic by its id and by its name, goes once. The file of `to` is written also when `to` has every item already.
+A library file and the symbolic links to it in the library folder are one library, under the name of the file, and
+`library.delete` deletes those links with it. Both
+commands return `{library, to, items: [{kind, item, name, existing}]}` with each item's key and name in `to`. An unknown item or library, and `to` being the library the items are in, are errors that
 change neither library; so is a library file that can't be written, except for a move as follows. When the file of the
 library the items leave can't be written and taking the new items out of `to` fails too, both libraries keep them. Where
 a folder refuses the replacement file, the library file is overwritten in place, and an overwrite that is cut short

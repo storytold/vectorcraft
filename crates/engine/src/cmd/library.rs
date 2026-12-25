@@ -44,7 +44,7 @@ const MAX_FILE: u64 = 512 << 20;
 /// Items of one kind a library may hold.
 const MAX_ITEMS: usize = 10_000;
 /// The kinds of item a library keeps, each a list of its own.
-const KINDS_OF_ITEM: usize = 7;
+const KINDS_OF_ITEM: usize = 8;
 /// Groups a library may hold.
 const MAX_GROUPS: usize = 1_000;
 /// Characters of a library, group or item name kept from a file.
@@ -314,9 +314,10 @@ impl Libraries {
         Ok(id)
     }
 
+    /// Whether a file or a link, also one that leads nowhere, has the name of library `id`.
     #[cfg(not(target_arch = "wasm32"))]
     fn file_exists(&self, id: &str) -> bool {
-        self.path(id).is_some_and(|p| std::path::Path::new(&p).exists())
+        self.path(id).is_some_and(|p| std::fs::symlink_metadata(p).is_ok())
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -382,8 +383,14 @@ impl Libraries {
         r
     }
 
+    /// Delete library `id` and its file, with the links to that file in the library folder: they
+    /// would bring the library back, or lead nowhere. The links go first: after an error the library is
+    /// still there, to be deleted again.
     fn delete(&mut self, id: &str) -> Result<()> {
         if let Some(path) = self.path(id) {
+            for link in links_to(&path) {
+                remove_file(&link)?;
+            }
             remove_file(&path)?;
         }
         self.libs.retain(|(i, _)| i != id);
@@ -919,20 +926,46 @@ fn thumbnail_ok(b64: &str) -> bool {
     head.starts_with(b"\x89PNG\r\n\x1a\n") && head.get(12..16) == Some(b"IHDR".as_slice()) && side(16) && side(20)
 }
 
+/// The library files in folder `dir`. Of a file and the symbolic links to it only one is listed, the
+/// file itself when it is there: two libraries kept in one file would undo each other's changes.
 #[cfg(not(target_arch = "wasm32"))]
 fn library_paths(dir: &str) -> Vec<String> {
+    let mut v = library_entries(std::path::Path::new(dir));
+    let mut files = HashSet::new();
+    v.retain(|(_, path)| std::fs::canonicalize(path).map_or(true, |file| files.insert(file)));
+    v.into_iter().map(|(_, path)| path).collect()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn library_paths(_: &str) -> Vec<String> {
+    vec![]
+}
+
+/// The entries of folder `dir` with a library's extension, as (whether it is a symbolic link, path):
+/// the files, then the links, each in name order.
+#[cfg(not(target_arch = "wasm32"))]
+fn library_entries(dir: &std::path::Path) -> Vec<(bool, String)> {
     let Ok(rd) = std::fs::read_dir(dir) else { return vec![] };
-    let mut v: Vec<String> = rd
+    let mut v: Vec<(bool, String)> = rd
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.extension().is_some_and(|x| x.to_string_lossy().eq_ignore_ascii_case(LIBRARY_EXT)))
-        .map(|p| p.to_string_lossy().into_owned())
+        .map(|p| (p.is_symlink(), p.to_string_lossy().into_owned()))
         .collect();
     v.sort();
     v
 }
 
+/// The other symbolic links in the folder of library file `path` that lead to the file it leads to.
+#[cfg(not(target_arch = "wasm32"))]
+fn links_to(path: &str) -> Vec<String> {
+    let (Some(dir), Ok(file)) = (std::path::Path::new(path).parent(), std::fs::canonicalize(path)) else { return vec![] };
+    let mut v = library_entries(dir);
+    v.retain(|(link, other)| *link && other != path && std::fs::canonicalize(other).is_ok_and(|f| f == file));
+    v.into_iter().map(|(_, other)| other).collect()
+}
+
 #[cfg(target_arch = "wasm32")]
-fn library_paths(_: &str) -> Vec<String> {
+fn links_to(_: &str) -> Vec<String> {
     vec![]
 }
 
@@ -2004,6 +2037,7 @@ fn to_library(s: &mut Session, p: &Value, cmd: &str, leave: bool) -> Result<Valu
     let lib = s.libraries.get(&from).ok_or_else(|| bad(cmd, format!("no library `{from}`")))?;
     let refs = lib.item_refs(&wanted, cmd)?;
     let items = lib.picked(&refs);
+    // The file is written also when `to` has every item already: another program may have changed it.
     let (got, unflushed) = s.libraries.change_noting(&to, |lib| lib.receive(items, cmd)).map_err(|e| e.error)?;
     if leave {
         let left = match unflushed {

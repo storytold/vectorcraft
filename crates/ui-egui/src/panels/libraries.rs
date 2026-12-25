@@ -257,7 +257,8 @@ fn on_rows(
     events.retain(|event| !matches!(event, CollectionEvent::Selection { .. } | CollectionEvent::Picked { .. }));
     let change = match picking {
         Some(mods) if mods.shift => {
-            let from = picked.anchor.as_deref().or(keys.first().copied()).unwrap_or(&key);
+            // Without an anchor the list too starts a range at the lead.
+            let from = picked.anchor.as_deref().or(picked.lead.as_deref()).or(keys.first().copied()).unwrap_or(&key);
             let mut keys = range(keys, from, &key);
             if mods.cmd {
                 // The first key is the new anchor and the last one the lead.
@@ -596,14 +597,23 @@ impl<'a> View<'a> {
     }
 
     /// The view with `selection` selected, without the items that do not show: those the search
-    /// leaves out, those in a group in `closed` and those no longer in the library.
+    /// leaves out, those in a group in `closed` and those no longer in the library. An anchor that
+    /// shows stays without a selected item, for the next Shift-click to select from.
     fn selecting(mut self, mut selection: Selection<ItemKey>, closed: &HashSet<(String, String)>) -> Self {
-        if selection.items.is_empty() {
+        if selection.items.is_empty() && selection.anchor.is_none() {
             return self;
         }
         let mut selected: HashSet<ItemKey> = std::mem::take(&mut selection.items).into_iter().collect();
+        let (lead, anchor) = (selection.lead.take(), selection.anchor.take());
         for item in self.showing(closed) {
-            selection.items.extend(selected.take(&(item.kind, item.key.to_string())));
+            let item = (item.kind, item.key.to_string());
+            if lead.as_ref() == Some(&item) {
+                selection.lead = Some(item.clone());
+            }
+            if anchor.as_ref() == Some(&item) {
+                selection.anchor = Some(item.clone());
+            }
+            selection.items.extend(selected.take(&item));
         }
         Arc::make_mut(&mut self.membership).selected.clone_from(&selection.items);
         self.selection = selection;

@@ -1842,6 +1842,79 @@ fn a_move_is_saved_or_taken_back() {
     kept(&to, &["C", "A"]);
 }
 
+/// A copy of an item that the other library has already writes its file, which another program can
+/// have removed.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_copy_that_adds_nothing_writes_the_file() {
+    let dir = vectorcraft_testkit::TempDir::new("library-copy-nothing");
+    let folder = dir.to_string_lossy().to_string();
+    let mut s = session();
+    s.libraries.set_dir(Some(folder.clone()));
+    let from = import(&mut s, "From", json!({"charStyles": styles(&[("A", 1.0)])}));
+    let to = import(&mut s, "To", json!({"charStyles": styles(&[("A", 1.0)])}));
+    std::fs::remove_file(dir.join(format!("{to}.vclibrary"))).unwrap();
+    let r = run(&mut s, "library.copyItems", json!({"library": from, "items": [{"kind": "charStyle", "item": "A"}], "to": to}));
+    assert_eq!(r["items"], json!([{"kind": "charStyle", "item": "A", "name": "A", "existing": true}]));
+    let mut t = session();
+    t.libraries.set_dir(Some(folder));
+    assert_eq!(names_in(&mut t, &to, "charStyles"), ["A"]);
+}
+
+/// One call may name every item of a library that is full in every kind.
+#[test]
+fn a_list_of_items_may_name_every_kind_in_full() {
+    let mut s = session();
+    let from = run(&mut s, "library.create", json!({"name": "From"}))["id"].as_str().unwrap().to_string();
+    let to = run(&mut s, "library.create", json!({"name": "To"}))["id"].as_str().unwrap().to_string();
+    let mut error = |items: usize| {
+        let items = vec![json!({"kind": "color", "item": "none"}); items];
+        s.execute("library.copyItems", &json!({"library": from, "items": items, "to": to})).unwrap_err().to_string()
+    };
+    let full = 10_000 * LISTS.len();
+    let too_long = "`items` is a list of {kind, item}";
+    assert!(!error(full).contains(too_long), "the list is read, and no item has the name");
+    assert!(error(full + 1).contains(too_long));
+}
+
+/// A library file and the links to it in the library folder are one library, under the name of the
+/// file: moving an item between two of them would lose it. A link to a file elsewhere is a library.
+#[cfg(unix)]
+#[test]
+fn a_library_file_and_its_links_are_one_library() {
+    use std::os::unix::fs::symlink;
+    let dir = vectorcraft_testkit::TempDir::new("library-links");
+    let (folder, elsewhere) = (dir.join("libraries"), dir.join("elsewhere"));
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let write = |path: &std::path::Path, name: &str| std::fs::write(path, json!({"name": name}).to_string()).unwrap();
+    std::fs::create_dir_all(&folder).unwrap();
+    write(&folder.join("Brand.vclibrary"), "Brand");
+    write(&folder.join("Client.vclibrary"), "Client");
+    write(&elsewhere.join("Shared.vclibrary"), "Shared");
+    // `Alias` sorts before the file it names.
+    symlink("Brand.vclibrary", folder.join("Alias.vclibrary")).unwrap();
+    for name in ["Team", "Work"] {
+        symlink(elsewhere.join("Shared.vclibrary"), folder.join(format!("{name}.vclibrary"))).unwrap();
+    }
+    let mut s = session();
+    s.libraries.set_dir(Some(folder.to_string_lossy().to_string()));
+    let ids: Vec<&str> = s.libraries.all().iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(ids, ["Brand", "Client", "Team"]);
+    // A new library does not take the name of a link that is left out, or of one that leads nowhere.
+    symlink(elsewhere.join("Gone.vclibrary"), folder.join("Gone.vclibrary")).unwrap();
+    for (name, id) in [("Alias", "Alias 2"), ("Gone", "Gone 2")] {
+        assert_eq!(run(&mut s, "library.create", json!({"name": name}))["id"], id);
+    }
+    // A deleted library takes the links to its file with it, and the file of a link stays.
+    for id in ["Brand", "Team"] {
+        run(&mut s, "library.delete", json!({"library": id}));
+    }
+    let mut left: Vec<String> = std::fs::read_dir(&folder).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    left.sort();
+    assert_eq!(left, ["Alias 2.vclibrary", "Client.vclibrary", "Gone 2.vclibrary", "Gone.vclibrary"]);
+    assert!(elsewhere.join("Shared.vclibrary").is_file());
+}
+
 /// A library file that was replaced before its save failed (only its folder could not be flushed)
 /// is saved: the session and the file agree. A move goes on only from a flushed file, and a file
 /// the save damaged leaves the moved items in the other library's file.

@@ -1472,6 +1472,66 @@ fn a_range_added_to_the_picks_keeps_its_anchor() {
     }
 }
 
+/// An item that a second Ctrl/Cmd click takes out stays the anchor with nothing left selected: the
+/// next Shift-click selects from there. An anchor that a search hides is given up: a Shift-click then
+/// selects from the item clicked last and, when that was hidden too, on a row's picture from the
+/// first item.
+#[test]
+fn a_range_starts_at_the_item_last_taken_out() {
+    let selected = |panel: &Harness| ["Red", "Green", "Blue"].into_iter().filter(|name| panel.selected(name)).collect::<Vec<_>>();
+    // The list view, clicks on the pictures, what is searched for in between and what is selected.
+    let cases: [(bool, bool, &str, &[&str]); 4] = [
+        (true, true, "", &["Green", "Blue"]),
+        (true, false, "", &["Green", "Blue"]),
+        (false, false, "", &["Green", "Blue"]),
+        (true, true, "blue", &["Red", "Green", "Blue"]),
+    ];
+    for (list, on_picture, search, want) in cases {
+        let case = format!("list: {list}, on the picture: {on_picture}, search {search:?}");
+        let (mut panel, _) = color_rows();
+        panel.app().ui.libraries_list_view = list;
+        panel.frame();
+        let click = |panel: &mut Harness, name: &str, mods: Modifiers| {
+            if on_picture {
+                panel.click_part(name, ThumbTarget::First.part(), mods);
+            } else {
+                panel.click_with(name, mods);
+            }
+            panel.frame();
+        };
+        for _ in 0..2 {
+            click(&mut panel, "Green", Modifiers::COMMAND);
+        }
+        assert!(selected(&panel).is_empty(), "{case}");
+        for query in [search, ""] {
+            panel.app().ui.library_search = query.to_string();
+            panel.frame();
+        }
+        click(&mut panel, "Blue", Modifiers::SHIFT);
+        assert_eq!(selected(&panel), want, "{case}");
+    }
+    // A search hides the anchor Blue and not Green, which was clicked last: a range starts at Green.
+    for on_picture in [true, false] {
+        let (mut panel, _) = color_rows();
+        panel.click_with("Blue", Modifiers::COMMAND);
+        panel.frame();
+        panel.click_with("Green", Modifiers::SHIFT);
+        panel.frame();
+        for query in ["green", ""] {
+            panel.app().ui.library_search = query.to_string();
+            panel.frame();
+        }
+        assert_eq!(selected(&panel), ["Green"], "on the picture: {on_picture}");
+        if on_picture {
+            panel.click_part("Blue", ThumbTarget::First.part(), Modifiers::SHIFT);
+        } else {
+            panel.click_with("Blue", Modifiers::SHIFT);
+        }
+        panel.frame();
+        assert_eq!(selected(&panel), ["Green", "Blue"], "on the picture: {on_picture}");
+    }
+}
+
 /// The menu of a selected item acts on every selected one, whichever group it is in; the menu of
 /// another item acts on that one.
 #[test]
