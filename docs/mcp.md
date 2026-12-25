@@ -16612,8 +16612,13 @@ lands on:
   pointer after changing this setting during a drag to update the preview before releasing. If snapping
   does not resume, start a new drag.
 - `snapToSizeReference` (off by default): resizing a selection snaps its width or height to the marked size within
-  `snappingTolerance`. `select.markSizeReference` marks the selection's width and height in the current document and
-  returns them as `{width, height}`; `select.clearSizeReference` clears them. When a corner dragged without keeping
+  `snappingTolerance`. `select.markSizeReference` marks the selection's width and height in the current document, turns
+  this preference on and returns `{width, height}`, with a `warning` while `allowSnapping` is off.
+  When the preference was off, it also clears the marks of the other open documents.
+  `select.clearSizeReference` clears the current document's mark, and turns the preference off when no other open
+  document has one. The preference has no row in the Preferences window, and the window's Reset Section leaves it as it is.
+  Setting it to `false`, or `prefs.reset` of Smart Guides or of every category, suspends the snap until a size is marked
+  again or it is set back to `true`. Plug-ins cannot call the two commands, since they change a preference. When a corner dragged without keeping
   the proportions lands on only one of the two, the other side still snaps to the art while Smart Guides or Snap to
   Point is on. In a proportional resize, landing on one of the two sets both sides. The mark is not saved with the file and is not an undo step. It has no effect with `allowSnapping` off, with Pixel Preview on,
   while Snap to Pixel applies to scaling, or with Snap to Grid on and `preferSnapTargetsOverGrid` off. With both of
