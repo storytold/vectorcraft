@@ -1105,14 +1105,25 @@ impl Files {
     /// of `cost`, what it would make of the text without them: the edits can write what the style sheets
     /// give in `style`s, which every copy of an element gets, and add a clip path. Of the selector tests
     /// of the two texts, the most counts. How deep it nests is measured after this, on the same text
-    /// ([`super::height_as_read`]). An error when it is past a limit after `spent`.
+    /// ([`super::height_as_read`]). An error when it is past a limit after `spent`: the selector tests'
+    /// when it is past those and the elements or the copied styles, whichever is found first.
     fn measure_edited(&self, edited: &roxmltree::Document, cost: budget::Cost, spent: budget::Cost) -> Result<budget::Cost, SvgError> {
         let most =
             |c: budget::Cost, than: budget::Cost| budget::Cost { tests: c.tests.max(than.tests), rule_tests: c.rule_tests.max(than.rule_tests), ..c };
-        let (result, tests) = budget::check_spending(edited, budget::Cost::limits().less(spent), usize::MAX);
+        let left = budget::Cost::limits().less(spent);
+        let (result, tests) = budget::check_spending(edited, left, usize::MAX);
         // When the image isn't shown, only the tests made here count, not those usvg would make for each copy.
         self.set_spent(most(spent.add(tests), self.spent()));
-        result.map(|edited| most(edited, cost))
+        match result {
+            Ok(edited) => Ok(most(edited, cost)),
+            Err(e @ (SvgError::StylesTooComplex | SvgError::TooManyStyles(_) | SvgError::TooDeep(_))) => Err(e),
+            // The elements or the copied styles stopped it before it made all the tests: only those limit it now.
+            Err(e) => {
+                let (result, tests) = budget::check_spending(edited, budget::Cost { elements: u64::MAX, bytes: u64::MAX, ..left }, usize::MAX);
+                self.set_spent(most(spent.add(tests), self.spent()));
+                Err(if matches!(result, Err(SvgError::StylesTooComplex)) { SvgError::StylesTooComplex } else { e })
+            }
+        }
     }
 }
 
@@ -1918,6 +1929,43 @@ mod tests {
         let (shown, too_deep, files) = show(10);
         let too_large = matches!(files.refused(), Some(SvgError::TooLarge(_) | SvgError::TooLargeForMemory(..)));
         assert!(!shown && !too_deep && too_large, "{:?}", files.refused());
+    }
+
+    /// An SVG image whose edited text nests too deep and has more elements than are left, for the clip path
+    /// given to a marked group ([`crate::export::MIXES`]), refuses the SVG showing it when its selector
+    /// tests are past what is left too. With room for them it is left out.
+    #[test]
+    fn an_svg_image_past_the_selector_tests_after_its_edits_refuses_the_import() {
+        let most = budget::Cost::limits();
+        // Past the tests before any is made, and only with the tests of each copy a `<use>` shows.
+        let rects = r#"<rect width="1" height="1"/>"#.repeat(3);
+        let copied = format!(r##"<g id="a">{rects}</g>{}"##, r##"<use href="#a"/>"##.repeat(5));
+        for art in [format!("<g><g>{rects}</g></g>"), copied] {
+            let svg = doc(&format!(r#"<style>*{{fill:red}}</style><g><g {}="true"/></g>{art}"#, crate::export::MIXES));
+            let own = budget::check(&super::super::parse(&svg).unwrap(), most, usize::MAX).unwrap();
+            // The rule is tested once on each element.
+            assert_eq!(own.rule_tests, own.elements, "{art}");
+            // With the clip path and the path in it.
+            let edited = own.elements + 2;
+            // Whether the image is shown, with `tests` rule tests left, its own text's elements and its four
+            // levels of depth, whether it is noted as too deep, and the files.
+            let show = |tests: u64| {
+                let files = Files::default();
+                files.set_spent(budget::Cost {
+                    elements: most.elements - own.elements,
+                    rule_tests: most.rule_tests - tests,
+                    ..budget::Cost::default()
+                });
+                let bytes = Arc::new(svg.clone().into_bytes());
+                let kind = (files.resolver(MAX_ELEMENT_DEPTH - 4).resolve_data)("image/svg+xml", bytes, &usvg::Options::default());
+                (matches!(kind, Some(ImageKind::SVG(_))), files.too_deep.load(Ordering::Relaxed), files)
+            };
+            let (shown, too_deep, files) = show(edited);
+            assert!(!shown && too_deep && files.refused().is_none(), "{art}: {:?}", files.refused());
+            let (shown, too_deep, files) = show(edited - 1);
+            assert!(!shown && !too_deep, "{art}");
+            assert!(matches!(files.refused(), Some(SvgError::StylesTooComplex)), "{art}: {:?}", files.refused());
+        }
     }
 
     /// What an SVG image uses is followed in the text usvg reads: with a group marked as not isolated
