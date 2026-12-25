@@ -1657,6 +1657,12 @@ impl Session {
         self.with_tool_cx(view, |t, cx| t.reads_wheel(cx))
     }
 
+    /// Does a stroke the active tool draws now take a pen's pressure, tilt, bearing, rotation or
+    /// finger wheel ([`vectorcraft_tools::Tool::reads_pen`])? False with no document open.
+    pub fn tool_reads_pen(&self) -> bool {
+        self.active.is_some() && self.tool.reads_pen()
+    }
+
     /// Is the active tool waiting for work it runs on another thread ([`Tool::waiting`]), is input
     /// held until an edit it computes is applied, or are requests for the UI left from making it?
     pub fn tool_waiting(&self) -> bool {

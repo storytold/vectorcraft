@@ -759,7 +759,7 @@ impl Renderer {
         // Only the 3D art still kept (in `fx_arts`) keeps its bounds.
         self.let_go_of_measured();
         self.placed_arts.sweep(g);
-        self.brushes.entries.sweep(g);
+        self.brushes.sweep(g);
         self.live.sweep(g);
     }
 
