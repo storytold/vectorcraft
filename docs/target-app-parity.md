@@ -1247,7 +1247,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 - View › Snapping groups five existing toggles and Pixel Snapping Options… (G13), retaining top-level commands and shortcuts;
 
-- Control bar snapping quick access includes Snap to Glyph and Alignment Guides (#6164);
+- Control bar quick access includes Snap to Glyph (Snapping menu) and Alignment Guides (Smart Guides menu) (#6164);
 
 - new ruler-guide Alt orientation implemented;
 

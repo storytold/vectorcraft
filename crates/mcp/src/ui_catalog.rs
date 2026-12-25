@@ -641,7 +641,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "view.smartGuides.drawingSpacing",
         "Drawing Spacing Guides",
         "",
-        "{} toggle Smart Guides › Drawing Spacing Guides (the drawingSpacingGuides preference); it has no effect while view.smartGuides is off → true when on",
+        "{} toggle Smart Guides › Drawing Spacing Guides (the drawingSpacingGuides preference); it has no effect while Spacing Guides or view.smartGuides is off → true when on",
     ),
     (
         "view.smartGuides.distance",

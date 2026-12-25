@@ -2184,6 +2184,15 @@ fn the_control_bar_s_snapping_menus_show_the_current_shortcuts() {
         bar.settle();
         assert_eq!(shown(&mut bar, menu, row), None, "{row} once its shortcut is removed");
     }
+
+    // A set of angles is a choice of one command, and each has a shortcut of its own.
+    let id = craft::keymap::CommandRef::with_params("view.smartGuides.constructionAngles", json!({"angles": "30° Angles"})).key();
+    bar.app().run("shortcuts.set", json!({"id": id, "shortcut": "Shift+F11", "force": true})).unwrap();
+    bar.settle().click("Smart Guides Options").settle().click("Construction Guide Angles").settle();
+    for (row, wanted) in [("30° Angles", chord("Shift+F11")), ("45° Angles", None)] {
+        let node = review_8687_menu_row(&bar, row).node;
+        assert_eq!(bar.tree().shortcut_of(node), wanted.as_deref(), "{row}");
+    }
 }
 
 /// With the Rotate tool, the Control bar's Angle Ticks and Level Guides buttons show their preferences pressed or not,

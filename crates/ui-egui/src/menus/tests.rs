@@ -95,6 +95,9 @@ fn view_snapping_submenu_keeps_top_level_commands_and_shortcuts() {
     ];
     let commands: Vec<_> = command_rows(items).into_iter().map(|(label, id, _)| (label, id)).collect();
     assert_eq!(commands, expected);
+    let after_a_separator = |first: &dyn Fn(&Node) -> bool| items.windows(2).any(|pair| matches!(pair[0], Node::Separator) && first(&pair[1]));
+    assert!(after_a_separator(&|n| matches!(n, Node::Item(it) if it.label == "Snap to Point")), "the modes are a group");
+    assert!(after_a_separator(&|n| matches!(n, Node::Submenu { label, .. } if label == "Presets")), "the presets start a group");
     let entries = menu_entries(&app);
     for (_, id) in &expected[1..5] {
         let top = entries.iter().find(|e| e.path == ["View"] && e.command.as_deref() == Some(id)).unwrap();
@@ -113,8 +116,8 @@ fn view_snapping_submenu_keeps_top_level_commands_and_shortcuts() {
     assert_ne!(translated, "Snapping");
 }
 
-/// View › Smart Guides starts with the switch, lists each choice once under its heading, and ends with the way to the
-/// Preferences page; the switch keeps its shortcut there.
+/// View › Smart Guides starts with the switch, which keeps its shortcut there, and ends with the way to the Preferences
+/// page. It lists the rotation choices once and leaves the snapping limits to View › Snapping.
 #[test]
 fn view_smart_guides_submenu_has_the_switch_first_and_preferences_last() {
     let view = menu_nodes("View");

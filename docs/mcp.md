@@ -10214,10 +10214,11 @@ already walks Image Trace. Short agent entry points:
 - Actions: `ui.action.insertMenuItem {set?, action?, step?, command, params?}` inserts a menu item's command as a step
   without running it. `command` and `params` (default: `{}`) must be those of an item in the menus that can be a step:
   an item that runs a document command, or a View menu item that the app runs itself (Outline, Pixel Preview, Trim
-  View, Presentation Mode, Screen Mode, the zoom, fit and Rotate View items, and the show, hide and snap items), without
+  View, Presentation Mode, Screen Mode, the zoom, fit and Rotate View items, the show, hide and snap items, and the
+  choices of the Smart Guides and Snapping submenus except Presets › Custom), without
   opening a dialog first, outside the File, Window and Help menus, and not Undo, Redo, a Paste command, Object › Image
   Trace › Make or Make and Expand (the menu traces off the UI thread, with progress and Cancel), Object › Pattern ›
-  Make or Edit Pattern (the menu also opens the Pattern Options panel), a preference
+  Make or Edit Pattern (the menu also opens the Pattern Options panel), any other preference
   toggle, an Actions command, a Perspective Grid preset of the preferences or a recent-font, saved-selection or saved-view slot. Disabled items are listed, and playback checks the step when it runs. An Object › Align item's step
   keeps the `to` its click sends at insertion (`key` while the selection has a key object or key guide, `artboard` for one selected
   object or with Align to Artboard, else `selection`), so a later Align To choice does not change it, and a step that
@@ -18405,8 +18406,8 @@ floats and where it floats are kept with the workspace, and a workspace saved wi
 names, or at the top. Another `edge`, or none, fails with "`edge` must be one of top, bottom, float" and leaves the bar
 where it is.
 `window.control.options {group, visible?}` (desktop app) turns a group of the Control bar's options on (`visible:
-true`), off (`false`) or toggles it (omitted), and returns `{group, visible}`. The groups are `snapping` (the Snapping
-menu), `anchors` (Convert and Anchors), `toolOptions` (the active tool's options), `objectOptions` (Isolate Selected
+true`), off (`false`) or toggles it (omitted), and returns `{group, visible}`. The groups are `snapping` (the Smart
+Guides and Snapping menus), `anchors` (Convert and Anchors), `toolOptions` (the active tool's options), `objectOptions` (Isolate Selected
 Object or Exit Isolation Mode, the envelope controls, the symbol instance controls and Select Similar Objects),
 `imageOptions` (a selected
 image's or Image Trace object's controls), `fillStroke` (the fill and stroke chips, Stroke and its weight and width

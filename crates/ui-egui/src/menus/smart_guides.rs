@@ -143,7 +143,7 @@ pub(crate) static OPTIONS: [GuideOption; 16] = [
     always("view.snapIsolatedGroupOnly", "snapIsolatedGroupOnly", "Snap Only Inside the Isolated Group", Group::Scope, |p| {
         p.snap_isolated_group_only
     }),
-    // Snap to Grid's marks and Snap to Glyph follow Alignment Guides with Smart Guides off too.
+    // Snap to Grid's marks follow Alignment Guides with Smart Guides off too.
     always("view.smartGuides.alignment", "alignmentGuides", "Alignment Guides", Group::Guides, |p| p.alignment_guides),
     with_guides(CONSTRUCTION, "constructionGuides", "Construction Guides", Group::Guides, |p| p.construction_guides),
     with_guides("view.smartGuides.spacing", "spacingGuides", "Spacing Guides", Group::Guides, |p| p.spacing_guides),

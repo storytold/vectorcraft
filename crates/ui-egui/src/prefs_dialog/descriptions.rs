@@ -415,7 +415,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "With Smart Guides on, art dragged from inside it also lands its nearest anchor or edge on the anchors and paths of other art, unless its bounds line up sooner.",
     ),
     ("preferSnapTargetsOverGrid", "Prefer nearby Snap to Point and Smart Guide targets. Use the grid when no target is within reach."),
-    ("allowSnapping", "Enables the snapping modes selected in the View and Snapping menus."),
+    ("allowSnapping", "Turn this off to suspend Smart Guides and every snapping mode without changing which ones are on."),
     ("snapToSlices", "With Smart Guides on, snaps to the edges and centers of the slices drawn with the Slice tool while they are shown."),
     ("forceSnapToGrid", "When Snap to Grid is on, always use the nearest grid line. Turn this off to snap only within two pixels on screen."),
     (

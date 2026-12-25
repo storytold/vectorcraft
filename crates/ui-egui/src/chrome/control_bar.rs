@@ -30,11 +30,13 @@ pub(crate) mod rank {
     /// The Snapping menu.
     pub const SNAPPING: u8 = 2;
     /// The object's inline reference point, X/Y fields and Width/Height fields, in that order, while the type groups
-    /// show: they leave after Select Similar and Snapping and before the type groups, the reference point first.
+    /// show: they leave after Select Similar, Smart Guides and Snapping and before the type groups, the reference point
+    /// first.
     pub const TYPE_FIELDS: [u8; 3] = [3, 4, 5];
     /// The type groups (Character, Paragraph and area type's vertical alignment) and the Align buttons after them:
-    /// they leave after Select Similar, Snapping and, while they show, the X/Y/W/H fields ([`TYPE_FIELDS`]), and
-    /// before every other member, so Opacity, the Style chip and Recolor Artwork show while type is selected.
+    /// they leave after Select Similar, Smart Guides, Snapping and, while they show, the X/Y/W/H fields
+    /// ([`TYPE_FIELDS`]), and before every other member, so Opacity, the Style chip and Recolor Artwork show while type
+    /// is selected.
     pub const TYPE: u8 = 6;
     /// The parts of a group that its other members work without: the width profile, Recolor Artwork, Global Edit
     /// Options, Document Setup, an image's Edit Original.
@@ -178,10 +180,7 @@ fn command_rows(ui: &mut Ui, rows: &[CommandRow]) -> Option<(&'static str, Value
             Some(on) => item.check(on),
             None => item,
         };
-        // A shortcut runs its command with no params, so a row with params does not show one.
-        let plain = row.params.as_object().is_some_and(|params| params.is_empty());
-        let item = if plain { with_shortcut(item, row.id, ui) } else { item };
-        if item.show(ui).ran {
+        if with_shortcut(item, row.id, &row.params, ui).show(ui).ran {
             ran = Some((row.id, row.params.clone()));
         }
     }
@@ -295,9 +294,11 @@ fn with_icon(item: MenuItem<'_>, icon: Option<IconId>) -> MenuItem<'_> {
     }
 }
 
-/// `item` with the current keyboard shortcut of command `id` at its end, as the menu bar shows it, when it has one.
-fn with_shortcut<'a>(item: MenuItem<'a>, id: &str, ui: &Ui) -> MenuItem<'a> {
-    match craft::ui::runtime::commands::chord(ui.ctx(), &crate::keymap::command_of(id)) {
+/// `item` with the current keyboard shortcut of command `id` with `params` at its end, as the menu bar shows it, when it
+/// has one.
+fn with_shortcut<'a>(item: MenuItem<'a>, id: &str, params: &Value, ui: &Ui) -> MenuItem<'a> {
+    let command = craft::keymap::CommandRef::with_params(id, params.clone());
+    match craft::ui::runtime::commands::chord(ui.ctx(), &command) {
         Some(chord) => item.shortcut(chord.display(crate::keymap::platform())),
         None => item,
     }
@@ -310,7 +311,7 @@ fn option_rows(group: Group, icons: bool, checks: &SnapChecks, ui: &mut Ui) -> O
     for (i, option) in smart_guides::of_group(group) {
         let item = MenuItem::new(tl!(option.label)).check(checks.options[i]).tooltip(option.tip(checks.smart_guides));
         let icon = smart_guides::icon(option.id).filter(|_| icons);
-        if with_shortcut(with_icon(item, icon), option.id, ui).show(ui).ran {
+        if with_shortcut(with_icon(item, icon), option.id, &json!({}), ui).show(ui).ran {
             ran = Some((option.id, json!({})));
         }
         if option.id == smart_guides::CONSTRUCTION {
@@ -330,8 +331,10 @@ fn angle_rows(construction: bool, checks: &SnapChecks, ui: &mut Ui) -> Option<(&
     Menu::show_submenu_for(ui, label, head, |ui, _| {
         for (i, (set, name)) in smart_guides::ANGLE_SETS.iter().enumerate() {
             // A single `&` in a row's label marks its letter key.
-            if MenuItem::new(tl!(name).replace('&', "&&")).check(i == checks.angle_set).show(ui).ran {
-                ran = Some((smart_guides::ANGLES, json!({ "angles": set })));
+            let row = MenuItem::new(tl!(name).replace('&', "&&")).check(i == checks.angle_set);
+            let params = json!({ "angles": set });
+            if with_shortcut(row, smart_guides::ANGLES, &params, ui).show(ui).ran {
+                ran = Some((smart_guides::ANGLES, params));
             }
         }
     });
@@ -343,7 +346,7 @@ fn angle_rows(construction: bool, checks: &SnapChecks, ui: &mut Ui) -> Option<(&
 fn smart_guides_menu_contents(checks: SnapChecks, ui: &mut Ui) -> Option<(&'static str, Value)> {
     let switch = MenuItem::new(tl!("Smart Guides")).check(checks.smart_guides);
     let switch = with_icon(switch, smart_guides::icon(smart_guides::SMART_GUIDES));
-    let switch = with_shortcut(switch, smart_guides::SMART_GUIDES, ui).show(ui);
+    let switch = with_shortcut(switch, smart_guides::SMART_GUIDES, &json!({}), ui).show(ui);
     let mut ran = switch.ran.then(|| (smart_guides::SMART_GUIDES, json!({})));
     for (group, title) in smart_guides::SECTIONS {
         Divider::horizontal().show(ui);
@@ -352,7 +355,7 @@ fn smart_guides_menu_contents(checks: SnapChecks, ui: &mut Ui) -> Option<(&'stat
     }
     Divider::horizontal().show(ui);
     let preferences = with_icon(MenuItem::new(tl!(smart_guides::PREFERENCES_LABEL)), smart_guides::icon(smart_guides::PREFERENCES));
-    if with_shortcut(preferences, smart_guides::PREFERENCES, ui).show(ui).ran {
+    if with_shortcut(preferences, smart_guides::PREFERENCES, &json!({}), ui).show(ui).ran {
         ran = Some((smart_guides::PREFERENCES, json!({})));
     }
     ran
