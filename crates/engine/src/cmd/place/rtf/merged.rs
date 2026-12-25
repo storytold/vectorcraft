@@ -273,7 +273,8 @@ impl Reader {
         if para.table { usize::try_from(para.itap).unwrap_or(0).max(1) } else { 0 }
     }
 
-    /// Reads control word `w` of a row's definitions. False: it is read like any other.
+    /// Reads control word `w` of a row's definitions, or the end of a cell or a row. False: it is read
+    /// like any other.
     pub(super) fn table_word(&mut self, w: &str, n: Option<i32>, starred: bool) -> bool {
         let depth = match self.group.dest {
             Dest::Body if w == "nesttableprops" => {
@@ -286,6 +287,22 @@ impl Reader {
             Dest::NestedRow => self.table_depth().max(2),
             Dest::Fonts | Dest::Colors | Dest::List(_) | Dest::Skip => return false,
         };
+        let in_text = self.group.dest == Dest::Body;
+        match w {
+            "cell" | "nestcell" if in_text => {
+                self.end_table_cell(w == "nestcell");
+                return true;
+            }
+            "row" if in_text => {
+                self.end_table_row(w);
+                return true;
+            }
+            "nestrow" => {
+                self.end_table_row(w);
+                return true;
+            }
+            _ => {}
+        }
         let Some(scan) = &mut self.cells.scan else { return false };
         if !matches!(w, "trowd" | "trleft" | "tcelld" | "clmgf" | "clmrg" | "clvmgf" | "clvmrg" | "cellx") {
             return false;
@@ -322,6 +339,8 @@ impl Reader {
         let Group { para, chars, .. } = self.group;
         let hidden = self.left_out();
         let depth = if nested { self.table_depth().max(2) } else { 1 };
+        // A nested cell without `\itap` can be one of a row at any depth.
+        let tab_depth = if nested && self.table_depth() < 2 { usize::MAX } else { depth };
         match self.cells.text() {
             Text::Placed => {
                 self.flow.hidden_end = hidden.then_some(depth);
@@ -337,7 +356,7 @@ impl Reader {
                 if !hidden {
                     self.end_cell_line();
                     self.cell_tab();
-                    (self.flow.cell_tab, self.flow.cell_depth) = (true, depth);
+                    (self.flow.cell_tab, self.flow.cell_depth) = (true, tab_depth);
                 }
                 if let Some(format) = format {
                     // No line is drawn along the tab to a blank cell.
@@ -358,7 +377,7 @@ impl Reader {
                     self.flow.drawn.clear();
                 }
                 self.cell_tab();
-                (self.flow.cell_tab, self.flow.cell_depth) = (true, depth);
+                (self.flow.cell_tab, self.flow.cell_depth) = (true, tab_depth);
                 (self.group.para, self.group.chars) = (para, chars);
             }
             _ => {}
@@ -380,8 +399,10 @@ impl Reader {
         if !self.covered() {
             let group = self.group;
             self.group.dest = Dest::Body;
-            // A row that ends in the formatting of a covered cell takes that of the cell before it.
-            if let Some((para, chars)) = self.flow.covered_end.take() {
+            // A row that ends in the formatting of a covered cell takes that of the cell before it, but text
+            // or a note between that cell and the row's end has its own.
+            let own = self.flow.cell_text || self.flow.cell_note.is_some();
+            if let Some((para, chars)) = self.flow.covered_end.take().filter(|_| !own) {
                 let last = Some(self.cells.ended);
                 if para == group.para && group.pard != last {
                     self.group.para = self.flow.cell_end.0;
@@ -658,6 +679,16 @@ mod tests {
         assert_eq!(text(&row(&[("", 100), ("", 200)], &["a", r"\line b"])), "a\t\nb");
         let inner = r"\pard\intbl\itap2{\v x\nestcell}{\*\nesttableprops\trowd\cellx50\nestrow}\pard\intbl b";
         assert_eq!(text(&row(&[("", 100), ("", 200)], &["a", inner])), "a\t\nb");
+        // A cell without `\itap` is one of the row that ends after it.
+        let deep = r"\pard\intbl\itap3 p\nestcell\pard\intbl q\nestcell\pard\intbl\itap3{\*\nesttableprops\trowd\cellx50\cellx90\nestrow}b";
+        assert_eq!(text(deep), "p\tq\nb");
+    }
+
+    #[test]
+    fn text_after_a_covered_cell_has_its_own_paragraph() {
+        let numbered = r"\pard\intbl{\*\pn\pnlvlbody\pndec\pnstart1{\pntxta .}}a";
+        let table = defs(&[(A, 100), (ACROSS, 200)]) + &cells(&[numbered, r"\pard\intbl x"]) + r"y\row\pard b";
+        assert_eq!(text(&table), "1. a\ty\nb");
     }
 
     #[test]

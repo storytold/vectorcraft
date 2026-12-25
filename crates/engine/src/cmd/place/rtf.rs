@@ -1197,8 +1197,6 @@ impl Reader {
             }
             "uc" => self.group.uc = usize::try_from(v).unwrap_or(0),
             "u" => self.unicode(v),
-            "row" if self.group.dest == Dest::Body => self.end_table_row(w),
-            "nestrow" if matches!(self.group.dest, Dest::Body | Dest::NestedRow) => self.end_table_row(w),
             "par" | "line" | "row" | "nestrow" => self.end_paragraph(w),
             "sect" => {
                 // Hidden or deleted text ends its section too.
@@ -1207,7 +1205,6 @@ impl Reader {
                 }
                 self.end_paragraph(w);
             }
-            "cell" | "nestcell" if self.group.dest == Dest::Body => self.end_table_cell(w == "nestcell"),
             "chpgn" | "sectnum" | "chdate" | "chdpl" | "chdpa" | "chtime" => {
                 self.unstored |= self.in_text() && !self.left_out() && !self.covered();
             }
