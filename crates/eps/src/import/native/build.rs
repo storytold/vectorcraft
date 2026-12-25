@@ -56,7 +56,7 @@ pub(super) const PAGE_MOVE: Scaling = Scaling {
     patterns: true,
     pattern_frame: None,
     keep_fit_when_flat: false,
-    repeater_extent: false,
+    repeater_extent: vectorcraft_doc::RepeaterExtent::Whole,
     stroke_scale: None,
     keep_box_angle: false,
 };

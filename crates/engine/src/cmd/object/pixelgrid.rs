@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 
 use vectorcraft_doc::pattern::place_art;
-use vectorcraft_doc::{AppearanceItem, LiveShape, StrokeAlign, changed_nodes};
+use vectorcraft_doc::{AppearanceItem, LiveShape, RepeaterExtent, StrokeAlign, changed_nodes};
 use vectorcraft_tools::addons::box3d::CustomShape;
 
 use super::{
@@ -93,7 +93,7 @@ pub(crate) fn keep_pixel_aligned_drawn(n: &mut Node, sc: Scaling, frame: Affine)
     let mut snapped = false;
     for at in found {
         // The source art of a Repeat and the art of a graph scale whole, so a snap in them does too.
-        let repeater_extent = sc.repeater_extent && !in_art_scaled_whole(n, &at);
+        let repeater_extent = if in_art_scaled_whole(n, &at) { RepeaterExtent::Whole } else { sc.repeater_extent };
         if let Some(a) = node_at(n, &at) {
             snapped |= snap_object_in(a, Scaling { repeater_extent, ..sc }, frame);
         }
@@ -128,7 +128,7 @@ fn framed(frame: Affine, m: Affine) -> Affine {
 fn transform_framed(n: &mut Node, m: Affine, sc: Scaling, frame: Affine) {
     if frame == Affine::IDENTITY || !sc.patterns {
         n.transform(m, sc);
-    } else if sc.repeater_extent {
+    } else if sc.repeater_extent != RepeaterExtent::Whole {
         n.transform(m, Scaling { pattern_frame: Some(frame), ..sc });
     } else {
         n.transform(m, Scaling { patterns: false, ..sc });

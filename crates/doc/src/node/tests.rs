@@ -474,7 +474,7 @@ const KEEP_CORNERS: Scaling = Scaling {
     patterns: false,
     pattern_frame: None,
     keep_fit_when_flat: false,
-    repeater_extent: false,
+    repeater_extent: RepeaterExtent::Whole,
     stroke_scale: None,
     keep_box_angle: false,
 };

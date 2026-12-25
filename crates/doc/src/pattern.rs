@@ -3402,23 +3402,30 @@ impl RepeatSpec {
             && matches!(&self.kind, RepeatKind::Repeater(grid) if grid.geometry == RepeaterGeometry::Grid && grid.template.is_none())
     }
 
-    /// Whether `a` resizes only the boundary of this Repeater under
-    /// [`crate::node::Scaling::repeater_extent`]: a stretch ([`is_stretch`]) of a Repeater
-    /// [`Self::is_extent_grid`] accepts.
-    pub fn resizes_boundary_alone(&self, a: Affine) -> bool {
-        self.is_extent_grid() && is_stretch(a)
+    /// Whether a stretch under `extent` changes the number of copies of this Repeater: one that
+    /// [`Self::is_extent_grid`] accepts, whose choice ([`RepeaterGrid::resize_changes_count`]) `extent` follows or
+    /// overrides.
+    pub fn resizes_by_count(&self, extent: crate::node::RepeaterExtent) -> bool {
+        self.is_extent_grid() && matches!(&self.kind, RepeatKind::Repeater(grid) if extent.changes_count(grid.resize_changes_count))
+    }
+
+    /// Whether `a` resizes only the boundary of this Repeater under `extent`
+    /// ([`crate::node::Scaling::repeater_extent`]): a stretch ([`is_stretch`]) of a Repeater
+    /// [`Self::resizes_by_count`] accepts.
+    pub fn resizes_boundary_alone(&self, a: Affine, extent: crate::node::RepeaterExtent) -> bool {
+        self.resizes_by_count(extent) && is_stretch(a)
     }
 
     /// Apply a document transform (source + arrangement parameters).
-    /// With [`crate::node::Scaling::repeater_extent`], a stretch ([`is_stretch`]) of a Grid Repeater
+    /// Where [`crate::node::Scaling::repeater_extent`] says so, a stretch ([`is_stretch`]) of a Grid Repeater
     /// with no template resizes only its boundary. The shapes keep their size and move as far as the
     /// center of the boundary's bounds moves. The cells keep their size, spacing and angle, so more or
     /// fewer copies fit. Fixed Tile Count fits the steps to the resized boundary. The source art of a
-    /// Repeat transforms without `repeater_extent`, so a Grid Repeater in it scales whole.
+    /// Repeat transforms with [`crate::node::RepeaterExtent::Whole`], so a Grid Repeater in it scales whole.
     pub fn transform(&mut self, a: Affine, scaling: impl Into<crate::node::Scaling>) {
         let scaling = scaling.into();
-        let source_scaling = crate::node::Scaling { repeater_extent: false, ..scaling };
-        if scaling.repeater_extent && self.resize_repeater_extent(a, source_scaling) {
+        let source_scaling = crate::node::Scaling { repeater_extent: crate::node::RepeaterExtent::Whole, ..scaling };
+        if self.resizes_boundary_alone(a, scaling.repeater_extent) && self.resize_repeater_extent(a, source_scaling) {
             return;
         }
         for c in self.source.iter_mut() {
@@ -3443,12 +3450,9 @@ impl RepeatSpec {
         }
     }
 
-    /// Resizes the boundary and moves the shapes as far as the center of its bounds moves.
-    /// Returns true when a stretch resizes the boundary of a Grid Repeater with no template.
+    /// Resizes the boundary by the stretch `a` and moves the shapes as far as the center of its bounds
+    /// moves. False for a Repeat with no boundary.
     fn resize_repeater_extent(&mut self, a: Affine, source_scaling: crate::node::Scaling) -> bool {
-        if !self.resizes_boundary_alone(a) {
-            return false;
-        }
         let RepeatKind::Repeater(grid) = &mut self.kind else { return false };
         let Some((boundary, shapes)) = self.source.split_last_mut() else { return false };
         // The mean of the off-diagonal terms drops the rounding that turning a scale's axes leaves.
@@ -3532,7 +3536,7 @@ mod tests {
     }
 
     use super::*;
-    use crate::Appearance;
+    use crate::{Appearance, RepeaterExtent};
     use craft_geom::shapes;
 
     thread_local! {
@@ -5932,7 +5936,7 @@ mod tests {
 
     #[test]
     fn resizing_a_grid_repeater_with_repeater_extent_changes_the_copy_count() {
-        let extent = crate::node::Scaling { repeater_extent: true, ..Default::default() };
+        let extent = crate::node::Scaling { repeater_extent: RepeaterExtent::All, ..Default::default() };
         let (width, count) = copy_width_and_count(&repeater(false));
         assert!(count > 1 && width > 0.0);
 
@@ -6028,8 +6032,53 @@ mod tests {
         };
         let mut graph = group.clone();
         graph.extras_mut().graph = Some(Box::default());
-        assert_eq!(scaled(&graph, true), scaled(&graph, false));
-        assert_ne!(scaled(&group, true), scaled(&group, false));
+        assert_eq!(scaled(&graph, RepeaterExtent::All), scaled(&graph, RepeaterExtent::Whole));
+        assert_ne!(scaled(&group, RepeaterExtent::All), scaled(&group, RepeaterExtent::Whole));
+    }
+
+    /// `n`'s Repeater with `choice` as its own.
+    fn choosing(mut repeat: RepeatSpec, choice: Option<bool>) -> RepeatSpec {
+        let RepeatKind::Repeater(grid) = &mut repeat.kind else { panic!("a Repeater") };
+        grid.resize_changes_count = choice;
+        repeat
+    }
+
+    /// Under [`RepeaterExtent::Own`] a Repeater follows its own choice, and one without a choice follows the fallback.
+    /// The other two apply to every Repeater, whatever its choice.
+    #[test]
+    fn a_stretch_follows_each_repeaters_own_choice() {
+        use RepeaterExtent::{All, Own, Whole};
+        for (extent, choice, by_count) in [
+            (Own(Some(false)), Some(true), true),
+            (Own(Some(true)), Some(false), false),
+            (Own(Some(true)), None, true),
+            (Own(Some(false)), None, false),
+            (Own(None), None, false),
+            (Own(None), Some(true), true),
+            (All, Some(false), true),
+            (Whole, Some(true), false),
+        ] {
+            let a = Affine::scale_non_uniform(2.0, 1.0);
+            let mut resized = choosing(repeater(false), choice);
+            resized.transform(a, crate::node::Scaling { repeater_extent: extent, ..Default::default() });
+            let mut expected = choosing(repeater(false), choice);
+            let expected_extent = if by_count { All } else { Whole };
+            expected.transform(a, crate::node::Scaling { repeater_extent: expected_extent, ..Default::default() });
+            assert_eq!(resized, expected, "{extent:?} {choice:?}");
+            assert_eq!(resized.resizes_by_count(extent), by_count, "{extent:?} {choice:?}");
+        }
+    }
+
+    /// A Repeater keeps its choice in its saved form. One saved without the option holds no choice, and saving it
+    /// again adds none.
+    #[test]
+    fn a_repeaters_resize_choice_round_trips_and_older_ones_have_none() {
+        for choice in [Some(true), Some(false), None] {
+            let node = Node::new(NodeId(3), NodeKind::Repeat(choosing(repeater(false), choice)));
+            let saved = serde_json::to_string(&node).unwrap();
+            assert_eq!(saved.contains("resizeChangesCount"), choice.is_some(), "{choice:?}");
+            assert_eq!(serde_json::from_str::<Node>(&saved).unwrap(), node, "{choice:?}");
+        }
     }
 
     #[test]
@@ -6041,7 +6090,7 @@ mod tests {
         let mut scaled = outer.clone();
         let a = Affine::scale_non_uniform(2.0, 1.0);
         scaled.transform(a, crate::node::Scaling::default());
-        outer.transform(a, crate::node::Scaling { repeater_extent: true, ..Default::default() });
+        outer.transform(a, crate::node::Scaling { repeater_extent: RepeaterExtent::All, ..Default::default() });
         assert_eq!(outer, scaled);
     }
 
@@ -6053,7 +6102,7 @@ mod tests {
         let mut scaled = kept.clone();
         let a = Affine::scale(2.0);
         let scaling = crate::node::Scaling { strokes: true, ..Default::default() };
-        kept.transform(a, crate::node::Scaling { repeater_extent: true, ..scaling });
+        kept.transform(a, crate::node::Scaling { repeater_extent: RepeaterExtent::All, ..scaling });
         scaled.transform(a, scaling);
         assert_eq!((kept.appearance.stroke_width(), scaled.appearance.stroke_width()), (weight, 2.0 * weight));
     }

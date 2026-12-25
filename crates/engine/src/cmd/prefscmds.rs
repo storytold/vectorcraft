@@ -204,7 +204,14 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("repeatOptionsOnMake", "General", "Repeat", "Open Repeat Options After Making a Repeat", bool),
     p!("repeaterLastSettings", "General", "Repeat", "Start New Repeaters From the Last Settings", bool),
     p!("repeatPreviewRadialMirror", "General", "Repeat", "Preview in Radial and Mirror Repeat Options", bool),
-    p!("repeaterResizeChangesCount", "General", "Repeat", "Resize Repeater Grids by Changing the Copy Count", bool),
+    p!(
+        at "Repeater panel: Resize Changes Copy Count",
+        "repeaterResizeChangesCount",
+        "General",
+        "Repeat",
+        "Resize Repeater Grids by Changing the Copy Count",
+        bool
+    ),
     p!("usePreciseCursors", "General", "Options", "Use Precise Cursors", bool),
     p!("showToolTips", "General", "Options", "Show Tool Tips", bool),
     p!("showToolCards", "General", "Options", "Show Tool Cards", bool),

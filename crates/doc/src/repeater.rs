@@ -180,6 +180,11 @@ pub struct RepeaterGrid {
     /// step inside the edges.
     #[serde(default)]
     pub fixed_tile_count: bool,
+    /// Whether a stretch of this Repeater resizes only its boundary, so that more or fewer copies fit, instead of
+    /// scaling its copies ([`crate::node::RepeaterExtent::Own`]). It applies to the Grid geometry with no template.
+    /// `None` in a Repeater that holds no choice, as in files saved before the option existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resize_changes_count: Option<bool>,
     /// Traverse rows in reverse after a reflection, preserving paint order and alternate-row parity.
     #[serde(default)]
     pub reverse_rows: bool,
@@ -233,6 +238,7 @@ impl RepeaterGrid {
             angle: 0.0,
             copy_rotation: 0.0,
             fixed_tile_count: false,
+            resize_changes_count: None,
             reverse_rows: false,
             vertical_first: false,
             flips: RepeaterFlips::default(),

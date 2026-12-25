@@ -12752,9 +12752,18 @@ VectorCraft's own rules.
 Scaling a Repeater scales its shapes, boundary, cells and spacing together, so its copies stretch and their count stays.
 With `repeaterExtent: true` on `object.transform`, `object.scale`, `object.setBounds`, `object.transformEach` or
 `object.transformAgain`, a stretch of a Repeater with Grid geometry and no template resizes only its boundary; with
-`repeaterExtent: false` it scales the whole Repeater. Without the param, a new transform follows the preference
-`repeaterResizeChangesCount` (General › Repeat › Resize Repeater Grids by Changing the Copy Count), and Transform Again
-follows the choice recorded with the transform it repeats. A
+`repeaterExtent: false` it scales the whole Repeater. Without the param, each Repeater follows its own
+`resizeChangesCount` option (Repeater panel › Resize Changes Copy Count), which `object.repeater.make` and
+`object.repeater.options` set, `object.repeater.info` reports and the file keeps. Transform Again defaults to the
+`repeaterExtent` given to the transform it repeats, else to each Repeater's option.
+A new Repeater whose call and starting settings do not give the option starts with the preference
+`repeaterResizeChangesCount`. A Repeater from a file saved before the option existed has none: it follows that
+preference, and `info` reports the preference, until the first stretch, changed option or pasted geometry gives it the
+preference's value as its own in the same undo step. A stretch with `repeaterExtent`, one with
+`object.setBounds` to 0, and `object.setLength` leave it without one. The transform commands take
+`repeaterExtentDefault`, and `object.repeater.options` and the geometry apply and paste commands take
+`resizeChangesCountDefault`, in place of the preference for such a Repeater, and the journal records them. A replayed
+step without `repeaterExtentDefault` scales such a Repeater whole and leaves it without the option. A
 stretch scales along two perpendicular axes, the page's or a turned bounding box's, by positive factors, without a
 turn, skew or reflection. The cells keep their size, spacing and angle, so more or fewer copies fit. The repeated
 shapes keep their size and move as far as the center of the boundary's bounds moves, and the Repeater's own strokes
@@ -12766,8 +12775,7 @@ geometry or of a Template Repeater. Transforming a graph also scales the Repeate
 `artboard.setProps {scaleArt}`, `object.setLength` and the arrange commands that resize art.
 An `object.setBounds` request also scales the whole Repeater if it asks for 0 on a nonzero side after proportional sizing is resolved.
 With `objects: false` no boundary resizes,
-so `repeaterExtent` does not apply. The journal and Transform Again keep
-`repeaterExtent: true` when it applied; a replayed step without it scales the whole Repeater. With Clipped Content
+so `repeaterExtent` does not apply. With Clipped Content
 off, the drawn size changes as whole copies come and go. When a smaller boundary still draws the same oversized
 box, `object.setBounds` doubles the boundary scale up to the original size. It keeps a larger sample only if
 both it and the next sample draw the same width and height. If the original size matches, it keeps that size.
@@ -12959,7 +12967,7 @@ the PDF copy in the file lacks them.
 The Adjustment dialog previews edits before applying them in one step.
 For the Grid layout it also edits `hexGrid`, `hexGap` (shown with a hex grid on, in place of the spaces, the shifts and
 `fixedTileCount`), `extentW`, `extentH`, `spaceX`, `spaceY`, `shiftX`, `shiftY`, `content`,
-`fixedTileCount`, `verticalFirst` and the four flips. Clipped Content is in Repeater Style itself.
+`fixedTileCount`, `verticalFirst`, `resizeChangesCount` (not for a Repeater that has a template) and the four flips. Clipped Content is in Repeater Style itself.
 Use `object.repeater.options` for scripted settings on a Repeater.
 
 With `pattern.options {moveTileWithArt: true}` (Move Tile with Art), a move of all of the tile art in pattern editing
@@ -16964,12 +16972,14 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   closes the dialog without a change and Cancel keeps a standalone make in the opening document and explains why in
   the status bar. After Undo or Redo, Preview stops and OK keeps the dialog open and asks to reopen it. Document edits
   made outside the dialog while Preview is on have their own undo steps and survive Cancel.
-- `repeaterResizeChangesCount` (General › Repeat › Resize Repeater Grids by Changing the Copy Count, off by default):
-  the default of the `repeaterExtent` param of new transforms. On, a stretch of a Repeater with Grid geometry and no
-  template, along the page's axes or a turned bounding box's, resizes only its boundary, so its copies and its own
-  strokes and effects keep their size and more or fewer copies fit (see `object.repeater.make`). Off, the whole
-  Repeater scales, copies included. A `repeaterExtent` given to a command takes precedence either way, and Transform
-  Again defaults to the recorded choice.
+- `repeaterResizeChangesCount` (Repeater panel › Resize Changes Copy Count with no Repeater selected, off by default):
+  what new Repeaters start with as their own `resizeChangesCount` option, which the same checkbox changes for a selected
+  Repeater. A Repeater that a running filter plug-in makes starts without the option. A Repeater
+  saved before the option existed follows the preference until its first change. On, a stretch of a Repeater with Grid
+  geometry and no template, along the page's axes or a turned bounding box's, resizes only its boundary, so its copies
+  and its own strokes and effects keep their size and more or fewer copies fit (see `object.repeater.make`). Off, the
+  whole Repeater scales, copies included. A search in Preferences lists it with a button that applies the changes made in
+  the window, closes it and opens the Repeater panel.
 - `repeaterReleaseSelectsShapes` (General › Repeat › Select Only the Shapes When Releasing a Repeater, off by default):
   the default of the `selectShapesOnly` param of `object.repeat.release` (Object › Repeat › Release, and Release in the
   Repeater panel). On, Release selects each released Repeater's shapes and leaves its boundary unselected, also when the
@@ -27138,7 +27148,8 @@ characters read as a number). It comes in only when it has exactly the values li
 and a value in the range given. Otherwise it is left out, and no value is filled in. Any step, with or without
 recorded values, that opens its dialog during playback (`/showDialog 1`) is left out, because its command would run
 without asking. Change Case has no dialog, so it comes in either way. A Scale step does not record `symbolArtStrokes` or
-`repeaterExtent`, so it plays with both off, whatever the General preferences say.
+`repeaterExtentDefault`, so it plays with both off, whatever the preferences are. A Repeater with its own
+`resizeChangesCount` follows it.
 
 | Step | Recorded values | Comes in as |
 |---|---|---|

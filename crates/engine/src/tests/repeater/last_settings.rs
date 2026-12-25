@@ -906,6 +906,39 @@ fn a_make_called_by_a_plugin_uses_defaults_live_and_on_replay() {
     s.execute("plugin.remove", &json!({"id": id})).unwrap();
 }
 
+/// The journal entry of a plug-in run cannot hold the `repeaterResizeChangesCount` preference for the make the run
+/// calls, so its Repeater has no Resize Changes Copy Count option, in the run and when the entry plays back.
+#[test]
+fn a_make_called_by_a_plugin_leaves_the_resize_option_unset_live_and_on_replay() {
+    let mut s = session();
+    s.execute("prefs.set", &json!({"key": "repeaterResizeChangesCount", "value": true})).unwrap();
+    let (boundary, square) = shapes(&mut s);
+    let input = rect(&mut s, 20.0, 20.0, 5.0, 5.0);
+    select(&mut s, &[input]);
+    let id = "test.engine.repeaterresizeoption";
+    install_make_repeater_then_remove(&mut s, id, &json!({"ids": [boundary.0, square.0]}));
+    let options = |s: &Session| {
+        let mut found = vec![];
+        s.doc().unwrap().doc.walk(&mut |node| {
+            if let NodeKind::Repeat(spec) = &node.kind
+                && let RepeatKind::Repeater(grid) = &spec.kind
+            {
+                found.push(grid.resize_changes_count);
+            }
+        });
+        found
+    };
+    s.execute("plugin.run", &json!({"id": id})).unwrap();
+    let (command, params) = s.journal.last().unwrap().clone();
+    assert_eq!(options(&s), [None], "the live run");
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    select(&mut s, &[input]);
+    s.replay(&command, &params).unwrap();
+    assert_eq!(options(&s), [None], "the replayed run");
+    s.execute("plugin.remove", &json!({"id": id})).unwrap();
+}
+
 /// A make that a plug-in run calls with data uses the packet's spacing in the run and when its
 /// journal entry plays back.
 #[test]

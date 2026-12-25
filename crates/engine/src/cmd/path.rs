@@ -6,7 +6,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, Anchor, AnchorKind, Anchors, PathData, Point, SubPath, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::{drawn_transform, drawn_transforms};
-use vectorcraft_doc::{AnchorRef, Document, Node, NodeId, NodeKind, Scaling, SegmentRef, Selection};
+use vectorcraft_doc::{AnchorRef, Document, Node, NodeId, NodeKind, RepeaterExtent, Scaling, SegmentRef, Selection};
 use vectorcraft_tools::addons::box3d::CustomShape;
 
 use super::create::anchor_from_json;
@@ -607,7 +607,7 @@ pub(crate) fn transform_anchors(
     let mesh_effect = super::globaledit::MeshEffect::Transform(&transform_mesh);
     let extent_check = super::object::RepeaterExtentCheck::default();
     let edit = |doc: &mut Document, live: &mut Selection| {
-        let before_extent = sc.repeater_extent.then(|| Document::clone(doc));
+        let before_extent = (sc.repeater_extent != RepeaterExtent::Whole).then(|| Document::clone(doc));
         let mut snapped = false;
         for (by, part) in &parts {
             let motion = SelectionTransform { stored: *by, canvas: xf, frames: &frames };
@@ -616,7 +616,7 @@ pub(crate) fn transform_anchors(
         if let Some(before) = before_extent {
             let mut extent_targets = super::edit::outermost(&before, sel.objects.clone());
             extent_targets.retain(|id| !sel.anchors.contains_key(id));
-            extent_check.record(before, extent_targets);
+            extent_check.record(before, extent_targets, sc.repeater_extent);
         }
         Ok((guides(doc, live), snapped))
     };

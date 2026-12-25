@@ -15,7 +15,7 @@ use crate::canvas::rulers::general_lengths;
 use crate::dialogs::form::{fields_of, json_of, label};
 use crate::dialogs::host::{HeldOptions, PreviewsOn, open_held_with, preview_canvas};
 use crate::dialogs::preview::LivePreview;
-use crate::panels::repeater::{FLIPS, hex_grids};
+use crate::panels::repeater::{FLIPS, RESIZE_COUNT, hex_grids};
 
 pub(super) const OPEN: &str = "ui.repeaterAdjustment";
 const KEY: &str = "repeaterAdjustment";
@@ -114,6 +114,10 @@ fn grid_fields(values: &Map<String, Value>, lengths: LengthUnits) -> Vec<Param> 
     fields.extend(slider(values, "content", tl!("Content"), 0.0, 1000.0, UnitKind::Percent));
     fields.extend(switch(values, "fixedTileCount", tl!("Fixed Tile Count")).map(spacing));
     fields.extend(switch(values, "verticalFirst", tl!("Vertical First")));
+    // Resizing a Repeater that has a template always stretches its copies.
+    if values.get("templateAreas").and_then(Value::as_u64).is_none_or(|areas| areas == 0) {
+        fields.extend(switch(values, "resizeChangesCount", tl!(RESIZE_COUNT)));
+    }
     fields.extend(FLIPS.iter().filter_map(|(key, text, ..)| switch(values, key, tl!(text))));
     fields.push(Param::section_end("gridEnd"));
     fields
@@ -358,7 +362,7 @@ mod tests {
     fn grid_options_are_offered_only_for_the_grid_layout() {
         let mut row = json!({
             "extentW": 20.0, "extentH": 10.0, "spaceX": 5.0, "spaceY": 2.5, "shiftX": 0.0, "shiftY": 0.0, "content": 100.0,
-            "fixedTileCount": false, "verticalFirst": false, "flipRowsHorizontal": false, "flipRowsVertical": false,
+            "fixedTileCount": false, "verticalFirst": false, "resizeChangesCount": false, "flipRowsHorizontal": false, "flipRowsVertical": false,
             "flipColumnsHorizontal": false, "flipColumnsVertical": false, "angle": 0.0, "hexGrid": "none",
         });
         let grid_only: Vec<String> = row.as_object().unwrap().keys().filter(|key| *key != "angle").cloned().collect();
@@ -388,6 +392,7 @@ mod tests {
             ("content", json!(80.0)),
             ("fixedTileCount", json!(true)),
             ("verticalFirst", json!(true)),
+            ("resizeChangesCount", json!(true)),
             ("flipRowsHorizontal", json!(true)),
             ("flipRowsVertical", json!(true)),
             ("flipColumnsHorizontal", json!(true)),

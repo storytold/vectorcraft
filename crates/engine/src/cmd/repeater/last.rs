@@ -165,7 +165,7 @@ pub(super) fn start(s: &Session, p: &Value, command: &str) -> Result<Option<Repe
 /// The Repeater whose settings the preference supplies to a make, or, with no command running, to
 /// the next one. `None` when the make starts from the defaults.
 fn preferred(s: &Session) -> Option<&LastRepeater> {
-    if !s.prefs.repeater_last_settings || s.replaying() || (s.depth > 0 && s.depth != s.note_depth) {
+    if !s.prefs.repeater_last_settings || !s.notes_preferences() {
         return None;
     }
     let tentative = if s.previewing || s.batch_stash.is_none() {

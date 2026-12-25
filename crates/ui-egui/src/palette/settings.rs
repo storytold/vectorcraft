@@ -16,6 +16,7 @@ use craft::color_ui::{CmykModel, GrayModel};
 use craft::keymap::CommandRef;
 use craft::theme::{ColorModel, HsbModel, LabModel, RgbModel};
 use craft::ui::menu::HelpEntry;
+use vectorcraft_engine::cmd::prefscmds::spec;
 
 use super::{full_name, last_segment, without_ellipsis};
 use crate::VectorcraftApp;
@@ -194,6 +195,7 @@ const PANELS: &[(&str, &[&str])] = &[
             "Angle:",
             "Fixed Tile Count",
             "Vertical First",
+            "Resize Changes Copy Count",
             "Rotation:",
             "Clipped Content",
             "Colorizer:",
@@ -1294,6 +1296,11 @@ pub(super) fn entries(app: &VectorcraftApp, lang: Lang, windows: &[HelpEntry]) -
         let heading = |lang| in_language(lang, || crate::dialogs::tool_options::title(tool));
         let names = labels.iter().map(|label| in_both(lang, label));
         found.add(&format!("tool:{tool}"), Some((heading(Lang::EN), heading(lang))), DIALOG_ORDER, names);
+    }
+    // The preferences whose control is on a panel or in a dialog, by their own names, which can differ from the control's.
+    for moved in crate::prefs_dialog::moved::MOVED {
+        let order = if moved.target.starts_with("panel:") { PANEL_ORDER } else { DIALOG_ORDER };
+        found.add(moved.target, None, order, spec(moved.key).map(|sp| in_both(lang, sp.label)));
     }
     let mut effects = crate::dialogs::effect_params::RowNames::new(app);
     for window in windows {

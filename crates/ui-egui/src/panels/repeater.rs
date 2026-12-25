@@ -2,7 +2,8 @@
 //! `object.repeater.options`, so a change shows on the canvas at once as one undo step: Extent
 //! (the cell's width and height, linked by the Constrain Width and Height Proportions link),
 //! Hex Grid and its Gap (they set Space and Shift until one of those is edited), Space, Shift,
-//! Content, Angle, Fixed Tile Count, Vertical First, the four buttons that flip every other row or
+//! Content, Angle, Fixed Tile Count, Vertical First, Resize Changes Copy Count (a Repeater without this
+//! option shows the `repeaterResizeChangesCount` preference), the four buttons that flip every other row or
 //! column, Copy Rotation (every layout) and Clipped Content. The footer runs Make
 //! (`object.repeater.make`, on the selected shapes and a path for them to fill), Release (`object.repeat.release`), Options…
 //! (the Repeater Style dialog), Expand (`object.repeat.expand`) and Convert to Symbol Set
@@ -13,7 +14,8 @@
 //! Repeater. A dimmed button's tooltip gives the reason. During an interaction with something selected, the panel skips the
 //! check, so Make keeps its last result for the active document or is dimmed with
 //! "Finish the active edit first." if there is no result. With no Repeater selected the panel
-//! shows how to make one, with the Repeater tool (`object.repeater.tool`). The panel lists
+//! shows how to make one, with the Repeater tool (`object.repeater.tool`), and Resize Changes Copy Count
+//! sets the `repeaterResizeChangesCount` preference, which new Repeaters start with. The panel lists
 //! the same rows for every setting of the chosen geometry, so changing an option does not move
 //! them. A row that the current settings turn off is dimmed, with a tooltip that says what turns
 //! it on. The panel menu saves the Repeater's geometry as a
@@ -84,6 +86,17 @@ const FLIP_TONE_NOTE: &str = tl_later!("Rotate by Tone then turns each copy by a
 const FLIP_DISTORTED_NOTE: &str =
     tl_later!("Distorted then applies any visible object-level geometry effects of the boundary to the copies as a group.");
 
+/// The Grid option that makes a resize change the number of copies.
+pub(crate) const RESIZE_COUNT: &str = tl_later!("Resize Changes Copy Count");
+
+/// What [`RESIZE_COUNT`] does.
+const RESIZE_COUNT_NOTE: &str = tl_later!(
+    "Resizing this Repeater keeps the size of its copies and fits more or fewer of them. Fixed Tile Count fits the spacing to the new boundary. When off, resizing stretches the copies."
+);
+
+/// The reason [`RESIZE_COUNT`] gives while the Repeater has template areas.
+const RESIZE_COUNT_TEMPLATE_NOTE: &str = tl_later!("Resizing a Repeater that has a template always stretches its copies.");
+
 /// The icon and the English description of a flip of alternate grid `rows` (or columns) that is
 /// `horizontal` (or vertical) along the axes of a grid turned by `angle` degrees. The icon draws
 /// the grid rows or columns that the button mirrors as straight bands running across or down the
@@ -140,10 +153,14 @@ thread_local! {
     static SHOWN_FLIP_ICONS: std::cell::RefCell<Vec<(&'static str, &'static str)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// The key [`selected`] keeps its result for: document uid, revision, full selection and the preference
+/// `repeaterResizeChangesCount`, which a Repeater without a Resize Changes Copy Count option of its own shows.
+pub(crate) type InfoKey = (u64, u64, vectorcraft_doc::Selection, bool);
+
 /// The first selected Repeater's options as `object.repeater.info` reports them.
 fn selected(app: &mut VectorcraftApp) -> Option<Value> {
     let st = app.session.active()?;
-    let key = (st.uid, st.revision, st.selection.clone());
+    let key = (st.uid, st.revision, st.selection.clone(), app.session.prefs.repeater_resize_changes_count);
     let preview = app.session.in_interaction();
     if !preview
         && let Some((cached, value)) = &app.canvas.repeater_info
@@ -651,6 +668,16 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 let out = Checkbox::new(Bind::given(flag(key))).label(label).id_salt(key).show(ui);
                 edits.extend(out.events.committed().map(|on| json!({ key: on })));
             }
+            let label = tl!(RESIZE_COUNT);
+            let note = tl!(RESIZE_COUNT_NOTE);
+            let check = Checkbox::new(Bind::given(flag("resizeChangesCount")))
+                .label(label)
+                .id_salt("resizeChangesCount")
+                .tooltip(format!("{label}\n{note}"))
+                .description(note);
+            let off = has_template.then(|| tl!(RESIZE_COUNT_TEMPLATE_NOTE));
+            let out = dimmed_for(check, label, off).show(ui);
+            edits.extend(out.events.committed().map(|on| json!({ "resizeChangesCount": on })));
             let toned = flag("rotateByTone") && num("toneRotation") != 0.0;
             let distorted = flag("distorted");
             let rows_staggered = num("shiftY") % 200.0 != 0.0;
@@ -756,7 +783,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
 }
 
-/// No Repeater selected: how to make one, the Repeater tool and the footer's icon buttons.
+/// No Repeater selected: how to make one, the Repeater tool, what new Repeaters start with as their
+/// [`RESIZE_COUNT`] option and the footer's icon buttons.
 fn idle(app: &mut VectorcraftApp, ui: &mut Ui) {
     Text::new(tl!(
         "Select the shapes to repeat and a path for them to fill, then click Make. Or select the shapes, choose the Repeater tool and click the path."
@@ -778,6 +806,17 @@ fn idle(app: &mut VectorcraftApp, ui: &mut Ui) {
             run = Some(("object.repeater.make", json!({ "geometry": "template", "templateId": id })));
         }
     });
+    let label = tl!(RESIZE_COUNT);
+    let note = tl!("Sets how new Repeaters start. Select a Repeater to change it for that one.");
+    let starts = Checkbox::new(Bind::given(app.session.prefs.repeater_resize_changes_count))
+        .label(label)
+        .id_salt("resizeChangesCount")
+        .tooltip(format!("{label}\n{note}"))
+        .description(note)
+        .show(ui);
+    if let Some(on) = starts.events.committed() {
+        run = Some(("prefs.set", json!({ "key": "repeaterResizeChangesCount", "value": on })));
+    }
     Divider::horizontal().show(ui);
     let action = action_row(ui, actions, make_reason.as_ref(), no_document.as_deref());
     if let Some((id, params)) = run {
@@ -2221,6 +2260,71 @@ mod tests {
         assert_eq!(option(&panel, "rotateByTone"), json!(true));
     }
 
+    /// The Repeater's own `resizeChangesCount`, set to `choice` when the caller gives one.
+    fn resize_choice(panel: &Panel, choice: Option<Option<bool>>) -> Option<bool> {
+        let mut app = panel.app();
+        let id = NodeId(shown_id(&app).unwrap());
+        if let Some(choice) = choice {
+            app.session
+                .edit("Older file", |doc, _| {
+                    let Some(NodeKind::Repeat(spec)) = doc.node_mut(id).map(|node| &mut node.kind) else { panic!("a Repeat") };
+                    let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+                    grid.resize_changes_count = choice;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let NodeKind::Repeat(spec) = &app.session.active().unwrap().doc.node(id).unwrap().kind else { panic!("a Repeat") };
+        let vectorcraft_doc::RepeatKind::Repeater(grid) = &spec.kind else { panic!("a Repeater") };
+        grid.resize_changes_count
+    }
+
+    /// Resize Changes Copy Count sets the Repeater's own option in one undo step and leaves the preference alone.
+    #[test]
+    fn resize_changes_copy_count_is_the_repeaters_own_option() {
+        let mut panel = panel();
+        panel.frame();
+        assert_eq!(resize_choice(&panel, None), Some(false));
+        let steps = |panel: &Panel| panel.app().session.active().unwrap().history.undo.len();
+        let before = steps(&panel);
+        panel.click_role(RESIZE_COUNT, Role::CHECK_BOX);
+        assert_eq!((resize_choice(&panel, None), steps(&panel)), (Some(true), before + 1));
+        assert!(!panel.app().session.prefs.repeater_resize_changes_count);
+        panel.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(resize_choice(&panel, None), Some(false));
+    }
+
+    /// With no Repeater selected, Resize Changes Copy Count sets what new Repeaters start with, and a Repeater made
+    /// before keeps its own option.
+    #[test]
+    fn with_no_repeater_selected_the_resize_option_is_for_new_ones() {
+        let mut panel = panel();
+        let id = shown_id(&panel.app()).unwrap();
+        panel.app().run("select.none", json!({})).unwrap();
+        panel.frame();
+        let steps = panel.app().session.active().unwrap().history.undo.len();
+        panel.click_role(RESIZE_COUNT, Role::CHECK_BOX);
+        assert!(panel.app().session.prefs.repeater_resize_changes_count);
+        assert_eq!(panel.app().session.active().unwrap().history.undo.len(), steps, "a preference is no undo step");
+        panel.app().run("select.set", json!({"ids": [id]})).unwrap();
+        assert_eq!(resize_choice(&panel, None), Some(false));
+    }
+
+    /// A Repeater from an older file shows the preference, also right after the preference changes, until a click gives
+    /// it an option of its own.
+    #[test]
+    fn a_repeater_without_the_resize_option_shows_the_preference() {
+        let mut panel = panel();
+        resize_choice(&panel, Some(None));
+        for on in [true, false, true] {
+            panel.app().run("prefs.set", json!({"key": "repeaterResizeChangesCount", "value": on})).unwrap();
+            assert_eq!(option(&panel, "resizeChangesCount"), json!(on));
+        }
+        panel.frame();
+        panel.click_role(RESIZE_COUNT, Role::CHECK_BOX);
+        assert_eq!(resize_choice(&panel, None), Some(false), "the click turned the shown option off");
+    }
+
     /// Shows the panel twice and gives the rects of `controls`, each a name and a role.
     fn rects(panel: &mut Panel, controls: &[(&'static str, Role)]) -> Vec<(&'static str, egui::Rect)> {
         panel.frame();
@@ -2369,6 +2473,12 @@ mod tests {
         panel.click_role("Use Selected Template Group", Role::BUTTON);
         assert_eq!(option(&panel, "templateAreas"), json!(2), "the Repeater takes the selected group's areas");
         assert_eq!(panel.app().session.active().unwrap().history.undo.len(), steps + 1);
+
+        // In the Grid layout the Repeater keeps its template, so a resize stretches its copies whatever the option is.
+        panel.app().run("object.repeater.options", json!({"geometry": "grid"})).unwrap();
+        panel.frame();
+        assert!(!panel.enabled_role(RESIZE_COUNT, Role::CHECK_BOX));
+        assert!(panel.enabled_role("Vertical First", Role::CHECK_BOX));
     }
 
     #[test]

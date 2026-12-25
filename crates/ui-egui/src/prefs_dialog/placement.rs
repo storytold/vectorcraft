@@ -84,7 +84,6 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "repeaterLastSettings",
                     "repeatPreviewRadialMirror",
                     "repeaterReleaseSelectsShapes",
-                    "repeaterResizeChangesCount",
                 ],
             ),
             section(

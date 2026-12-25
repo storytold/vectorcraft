@@ -20,7 +20,7 @@ use vectorcraft_engine::Prefs;
 use vectorcraft_engine::cmd::prefscmds::{PREF_GROUPS, PrefKind, PrefSpec, spec};
 use vectorcraft_engine::units::{Measure, named_type_unit};
 
-use super::{APP_TITLE_BAR_SHOWN, PrefsWindow, UI_FIELDS, controls, descriptions, placement, script_access};
+use super::{APP_TITLE_BAR_SHOWN, PrefsWindow, UI_FIELDS, controls, descriptions, moved, placement, script_access};
 use crate::VectorcraftApp;
 use crate::dialogs::{form, host::HeldOk};
 use crate::i18n::{Lang, LangExt as _};
@@ -190,7 +190,7 @@ pub(super) struct Live<'a> {
 /// `text` as a string that lives for the process, once per distinct text: rows borrow their help and search text,
 /// and a row's help joins translated notes, so it has no owner to borrow from. The set is bounded by the notes and
 /// descriptions in the catalogs.
-fn intern(text: String) -> &'static str {
+pub(super) fn intern(text: String) -> &'static str {
     static POOL: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
     let mut pool = POOL.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(&known) = pool.get(text.as_str()) {
@@ -225,7 +225,7 @@ fn applies_at_start() -> String {
 
 /// The search text of the row `key` labeled `english`: the label, the key, its section's title in the interface's
 /// language and in English, and other words people search for it by.
-fn keywords(key: &str, english: &str) -> &'static str {
+pub(super) fn keywords(key: &str, english: &str) -> &'static str {
     keywords_in(crate::i18n::current(), key, english)
 }
 
@@ -550,9 +550,10 @@ impl Live<'_> {
         Some(self.row(key, label, english, kind))
     }
 
-    /// The page `placed`: its sections, each a group of its rows.
+    /// The page `placed`: its sections, each a group of its rows, then during a search the preferences of its category
+    /// whose control is elsewhere ([`moved`]).
     fn page(&self, placed: &'static placement::Page) -> PageSpec<'_> {
-        let groups = placed
+        let mut groups: Vec<_> = placed
             .sections
             .iter()
             .map(|section| {
@@ -570,6 +571,9 @@ impl Live<'_> {
                 GroupSpec::new(title, rows)
             })
             .collect();
+        if self.w.searching {
+            groups.extend(moved::group(self, placed.id));
+        }
         // The id is the English category (the window's `selected`, `prefs_dialog::page`).
         let mut page = PageSpec::new(placed.id, tl!(placed.id), Vec::new());
         page.groups = groups;
@@ -780,6 +784,12 @@ impl PreferencesModel for Live<'_> {
                 self.open_options(key);
             }
             // Nothing of the draft changes: the dialog applies its own options.
+            return false;
+        }
+        if let Some(moved) = moved::of(key) {
+            if moved::button(ui, moved) {
+                self.w.leave_for = Some(moved);
+            }
             return false;
         }
         match key {
