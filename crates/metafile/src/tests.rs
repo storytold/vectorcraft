@@ -1339,6 +1339,36 @@ fn patterns_inside_pattern_tiles_share_one_tile_budget() {
     assert!(ops.len() < 300_000, "{} operations", ops.len());
 }
 
+/// A fill that needs more tiles than one fill places is written as the pattern's color, with the
+/// warning, and the pattern fill after it still gets its tiles.
+#[test]
+fn a_fill_of_too_many_tiles_is_written_as_one_color() {
+    let dense = shapes::rectangle(Rect::new(0.0, 0.0, 1000.0, 1000.0));
+    let small = Rect::new(1010.0, 0.0, 1020.0, 10.0);
+    let mut d = doc_with(
+        1100.0,
+        1100.0,
+        vec![path(dense.clone(), pattern("dots"), Paint::None, 0.0), path(shapes::rectangle(small), pattern("coarse"), Paint::None, 0.0)],
+    );
+    d.patterns.push(point_tiles("dots", path(shapes::rectangle(Rect::new(0.0, 0.0, 0.5, 0.5)), red(), Paint::None, 0.0)));
+    d.patterns.push(PatternDef::new("coarse", vec![Arc::new(path(shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), blue(), Paint::None, 0.0))]));
+    let run = |d: &Document| crate::scene::Scene::new(d, d.artboards[0].rect, true).run();
+    let (ops, warnings) = run(&d);
+    let filled = fills(&ops);
+    let whole: Vec<_> = filled.iter().filter(|(_, rgb)| *rgb == [255, 0, 0]).collect();
+    assert_eq!(whole.len(), 1, "the dense fill is one shape");
+    assert_eq!(kurbo::Shape::bounding_box(whole[0].0), kurbo::Shape::bounding_box(&dense.to_bezpath()));
+    assert!(filled.iter().any(|(_, rgb)| *rgb == [0, 0, 255]), "the later fill keeps its tiles");
+    assert!(warnings.iter().any(|w| w.contains("as one color")), "{warnings:?}");
+
+    // Tiles that paint nothing leave the shape blank.
+    d.patterns[0] = point_tiles("dots", path(shapes::rectangle(Rect::new(0.0, 0.0, 0.5, 0.5)), Paint::None, Paint::None, 0.0));
+    let (ops, warnings) = run(&d);
+    let filled = fills(&ops);
+    assert!(!filled.is_empty() && filled.iter().all(|(_, rgb)| *rgb == [0, 0, 255]), "only the later fill's tiles");
+    assert!(!warnings.iter().any(|w| w.contains("as one color")), "{warnings:?}");
+}
+
 /// A 24 pt tile clipped to itself, red on its left half and white on its right: the striped
 /// pattern of #3911.
 fn stripes(name: &str, extra: Option<Node>) -> PatternDef {
@@ -1399,6 +1429,28 @@ fn pattern_tiles_that_stay_apart_are_one_shape_for_each_part() {
     let bytes = emf(&d).bytes;
     let k = kinds(&emf_records(&bytes));
     assert_eq!((count(&k, 62), count(&k, 33)), (2, 2), "FILLPATH and SAVEDC records");
+}
+
+/// The 9-slice guides of a symbol in a pattern's tile cut its instance at the size it has in the
+/// pattern, whatever the scale the pattern is painted at: the corner scales with the pattern.
+#[test]
+fn nine_slice_symbols_in_tiles_are_cut_at_the_size_of_the_pattern() {
+    for (in_tile, scale, corner) in [(1.0, 2.0, 20.0), (2.0, 0.5, 5.0)] {
+        let paint = Paint::Pattern { pattern: "panels".into(), xf: Affine::scale(scale) };
+        // Only the first tile reaches the shape.
+        let mut d = doc_with(100.0, 100.0, vec![path(shapes::rectangle(Rect::new(1.0, 1.0, 60.0, 60.0)), paint, Paint::None, 0.0)]);
+        let square = |side: f64, fill| Arc::new(path(shapes::rectangle(Rect::new(0.0, 0.0, side, side)), fill, Paint::None, 0.0));
+        let art = Node::group(NodeId(0), vec![square(100.0, blue()), square(10.0, red())]);
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Panel".into(), art: Arc::new(art) });
+        d.set_symbol_nine_slice("Panel", Some(Default::default()));
+        let instance = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Panel".into(), xf: Affine::scale(in_tile) });
+        let mut def = PatternDef::new("panels", vec![Arc::new(instance)]);
+        def.tile = Rect::new(0.0, 0.0, 100.0 * in_tile, 100.0 * in_tile);
+        d.patterns.push(def);
+        let (ops, _) = crate::scene::Scene::new(&d, d.artboards[0].rect, true).run();
+        let boxes: Vec<_> = fills(&ops).into_iter().filter(|(_, rgb)| *rgb == [255, 0, 0]).map(|(path, _)| path.control_box()).collect();
+        assert!(boxes.len() == 1 && (boxes[0].x1 - corner).abs() < 1e-6, "{in_tile} in the tile, painted at {scale}: {boxes:?}");
+    }
 }
 
 /// Art reaching past its tile overlaps the next tile's, so the tiles keep their own shapes and

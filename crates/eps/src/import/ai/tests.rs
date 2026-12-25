@@ -14256,7 +14256,8 @@ fn a_left_out_dictionarys_state_leaves_the_preceding_group_unchanged() {
 }
 
 /// The state block after non-native art is its own, not the group's before it: one with no `Xy`
-/// keeps the current transparency, as a group's does. The layer's after it is the layer's.
+/// keeps the current transparency, as a group's does. The layer's after it is the layer's, and the
+/// art keeps the transparency set before it.
 #[test]
 fn non_native_art_whose_state_has_no_transparency_takes_the_current_one() {
     let foreign = format!(
@@ -14266,7 +14267,7 @@ fn non_native_art_whose_state_has_no_transparency_takes_the_current_one() {
     let current = "0 0.6 0 0 0 Xy\n";
     let ended = format!("u\n{RED}{}f\n{current}U\n", rect_path(10.0, 10.0, 30.0, 30.0));
     for (what, before, objects) in [("first in its layer", current, 1), ("after a group's end", ended.as_str(), 2)] {
-        for (end, own, of_layer) in [("6 () XW\n", 0.6, 1.0), ("7 () XW\n", 1.0, 0.6)] {
+        for (end, own, of_layer) in [("6 () XW\n", 0.6, 1.0), ("7 () XW\n", 0.6, 0.6)] {
             let doc = read_ok(&layer(&format!("{before}{foreign}0 0 Xd\n{end}"))).doc;
             let a = art(&doc);
             assert_eq!(a.len(), objects, "{what}: {a:#?}");
@@ -18749,7 +18750,7 @@ fn pie_graphs_the_model_cant_keep_stay_plain_art() {
         ("a value with two wedges", pies.replace(&half, &half.repeat(2))),
         ("a wedge of another size than its pie", pies.replace(&half, &wedge_ops(200.0, 28.0, 0, 2))),
         // Half the second pie, its arc once around too much: the same ends, but it fills the whole circle.
-        ("a wedge that goes around once too often",pies.replace(&wedge_ops(200.0, 30.0, 2, 2), &wedge_ops(200.0, 30.0, 2, 6))),
+        ("a wedge that goes around once too often", pies.replace(&wedge_ops(200.0, 30.0, 2, 2), &wedge_ops(200.0, 30.0, 2, 6))),
         ("a triangle beside the wedges", pies.replace(&half, &format!("{half}310 180 m\n318 180 L\n314 188 L\nf\n"))),
         ("a wedge of three sides", pies.replace(&half, &half.replacen("200 150 m\n", "200 150 m\n205 160 L\n", 1))),
         ("a wedge of two paths", pies.replace(&half, &half.replacen("200 150 m\n", "190 140 m\n195 145 L\n200 150 m\n", 1))),

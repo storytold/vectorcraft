@@ -575,7 +575,8 @@ const ONE_FILE_WARNING: &str = "each data set saves over the same file, which ke
 /// Documents or Export Cut File step that gives a `path`; a Save step without a `path` when the
 /// document has a file of its own (saved, and not converted from an older version or restored by
 /// Data Recovery) and the step gives no `format` or
-/// the document's own; an Export for Screens step whose `folder`, given or from its
+/// the document's own; a Save step that puts the document back into the library graphic it was opened
+/// from ([`super::saves_library_graphic`]); an Export for Screens step whose `folder`, given or from its
 /// `exportPreset`, names a folder, or an Export Assets or Export 3D Assets step that gives a
 /// `folder`, when Override Export does not give each data set its own folder.
 /// Other save steps fail without writing a file, and other export steps return their data.
@@ -601,7 +602,7 @@ pub fn batch_overwrites_one_file(s: &Session, p: &Value) -> bool {
             Some(f) => own_format.is_some_and(|own| super::format(f).is_some_and(|f| f.id == own)),
         };
         match c.get("command").and_then(Value::as_str).unwrap_or("") {
-            "document.save" => !save && (path || own_file()),
+            "document.save" => !save && (path || own_file() || super::saves_library_graphic(s, super::SaveMode::Save, &params)),
             "file.saveAs" => !save && path,
             "file.saveCopy" | "file.saveAsTemplate" => path,
             id if redirects_export_file(id) => !export && path,
@@ -7373,6 +7374,26 @@ mod tests {
         let unlock = json!({"source": "datasets", "commands": [{"command": "object.unlockAll", "params": {}}]});
         let r = s.execute("action.batch", &unlock).unwrap();
         assert!(r.get("warning").is_none(), "{r}");
+    }
+
+    /// The same for a document opened from a library graphic, which each data set's save replaces.
+    #[test]
+    fn batch_warns_when_a_recorded_save_puts_every_data_set_in_one_library_graphic() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 100, "height": 80})).unwrap();
+        s.execute("library.create", &json!({"name": "Brand"})).unwrap();
+        let id = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap()["id"].clone();
+        let g = s.execute("library.add", &json!({"kind": "graphic", "ids": [id], "name": "Logo"})).unwrap()["id"].clone();
+        s.execute("library.editGraphic", &json!({"item": g})).unwrap();
+        for name in ["A", "B"] {
+            s.execute("dataset.new", &json!({"name": name})).unwrap();
+        }
+        let save = json!([{"command": "document.save", "params": {}}]);
+        let r = s.execute("action.batch", &json!({"source": "datasets", "commands": save})).unwrap();
+        assert_eq!((r["count"].as_u64(), r["failed"].as_u64()), (Some(2), Some(0)), "{r}");
+        assert_eq!(r["warning"], ONE_FILE_WARNING, "{r}");
+        let folder = json!({"source": "datasets", "destination": "folder", "destinationFolder": "/out", "commands": save});
+        assert!(!batch_overwrites_one_file(&s, &folder), "Override Save points each save into the folder");
     }
 
     #[test]
