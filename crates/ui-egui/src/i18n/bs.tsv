@@ -4616,6 +4616,18 @@ effect	Points	Tačke
 	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	Font instaliran izvan skladišta fontova ima ovaj naziv. Uklonite ga alatima za fontove vašeg sistema da biste instalirali ovaj.
 	Sample Text	Uzorak teksta
 @id	fontsBrowse.script	Pismo
+	Browse	Pregledaj
+	Category	Kategorija
+	Install	Instaliraj
+	Installed	Instalirano
+@id	fontsBrowse.tabInstalled	Instalirani
+	Source	Izvor
+	Sample	Uzorak
+@id	fontsPanel.display	Za naslove
+@id	fontPicker.scriptFilter	Pismo
+@id	fontPicker.classScript	Pisani
+@id	fontsBrowse.variable	Varijabilni
+@id	fontPicker.formatVariable	Varijabilni
 	Search fonts	Pretraži fontove
 	Search installed fonts	Pretraži instalirane fontove
 	Selected text	Odabrani tekst
@@ -4831,7 +4843,7 @@ effect	Regular	Obično
 	System	Sistem
 	  — substituted by {style}	  — zamijenjeno stilom {style}
 	  — {n} characters from another font	  — {n} znakova iz drugog fonta
-	All Scripts	Sve skripte
+	All Scripts	Sva pisma
 	Any Kind	Bilo koja vrsta
 	Font Technology	Tehnologija fonta
 font-technology	Variable	Varijabilni
