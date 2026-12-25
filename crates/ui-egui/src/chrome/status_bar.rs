@@ -113,7 +113,7 @@ pub(crate) fn status_version(app: &VectorcraftApp, ctx: &egui::Context) -> Optio
             app.ui.status_bar_show,
             info_text(app, &held).0,
             app.session.script_running(),
-            busy.first().map(|label| crate::i18n::msg(label)),
+            busy.first().map(|label| crate::i18n::msg_job(label)),
             busy.len(),
             message,
         ),
@@ -244,7 +244,7 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
             stop = Button::new(tl!("Stop")).show(ui).response().clicked();
         }
         if let Some(job) = busy.first() {
-            let label = crate::i18n::msg(job);
+            let label = crate::i18n::msg_job(job);
             let text = match busy.len() - 1 {
                 0 => format!("{label}\u{2026}"),
                 more => format!("{label}\u{2026} (+{more})"),
@@ -1255,6 +1255,44 @@ mod tests {
         panel.click("Snapping");
         panel.click_role("Snap to Tangent", Role::MENU_ITEM_CHECK_BOX);
         assert_eq!(panel.app().session.prefs.snap_tangent, tangent, "the menu's row flips the preference it shows");
+    }
+
+    /// The Snapping menu marks and clears a size reference without a row for its preference. Clear Size Reference is
+    /// dimmed while resizes snap to no marked size, also after a reset of the preferences. The snap that Mark turns on
+    /// is saved with the preferences.
+    #[test]
+    fn the_snapping_menu_marks_and_clears_a_size_reference() {
+        let mut panel = settled_status_bar();
+        // Tall enough for every row of the menu.
+        panel.room(egui::vec2(1600.0, 900.0));
+        panel.app().run("shape.rectangle", json!({"x": 10, "y": 10, "width": 60, "height": 50})).unwrap();
+        panel.frame();
+        panel.frame();
+        panel.click("Snapping");
+        assert!(!panel.shows("Snap to Size Reference"), "marking a size turns its snap on, so the menu has no row for it");
+        assert!(!panel.menu_item_enabled("Clear Size Reference"), "there is no marked size to clear");
+        panel.click_menu_item("Mark Size Reference");
+        {
+            let mut app = panel.app();
+            assert!(app.session.active().unwrap().has_size_reference());
+            crate::prefs_dialog::snapshot(&mut app);
+            assert_eq!(app.ui.engine_prefs["snapToSizeReference"], json!(true), "the preferences to save have the snap on");
+        }
+        panel.frame();
+        panel.click("Snapping");
+        assert!(panel.menu_item_enabled("Clear Size Reference"), "a marked size can be cleared");
+        panel.app().run("prefs.reset", json!({"category": "Smart Guides"})).unwrap();
+        panel.frame();
+        panel.frame();
+        assert!(!panel.menu_item_enabled("Clear Size Reference"), "the reset turned the snap off, and the open menu shows it");
+        panel.click_menu_item("Mark Size Reference");
+        panel.frame();
+        panel.click("Snapping");
+        assert!(panel.menu_item_enabled("Clear Size Reference"), "marking the size again turns the snap back on");
+        panel.click_menu_item("Clear Size Reference");
+        let app = panel.app();
+        assert!(!app.session.active().unwrap().has_size_reference());
+        assert!(!app.session.prefs.snap_to_size_reference);
     }
 
     /// Hide Snapping Controls in the Status Bar takes the three snapping buttons and the Snapping menu out of the

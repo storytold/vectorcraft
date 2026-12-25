@@ -409,6 +409,14 @@ pub(crate) fn paint_around(app: &VectorcraftApp, ui: &egui::Ui, body: Rect, at: 
     ui.painter().set(at, Shape::Vec(parts.collect()));
 }
 
+/// Fills the window's body `ui` and takes the pointer in all of it, for a pass that draws no docks
+/// ([`crate::caught`]).
+pub(crate) fn fill_window(app: &mut VectorcraftApp, ui: &egui::Ui) {
+    if let Some(at) = reserve_around(app, ui) {
+        paint_around(app, ui, ui.max_rect(), at);
+    }
+}
+
 /// `body` without `hole`, as rectangles that do not overlap.
 fn around(body: Rect, hole: Option<Rect>) -> Vec<Rect> {
     let Some(hole) = hole.map(|hole| hole.intersect(body)).filter(Rect::is_positive) else { return vec![body] };

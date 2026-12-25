@@ -194,7 +194,8 @@ pub(crate) const IMAGE_OUTSIDE: &str = "a linked image file is outside the read 
 /// one; hidden layers and objects only with `hiddenLayers`, template layers and the opacity-mask
 /// and symbol editing layers never, opacity masks not with SVG Tiny 1.2, and objects with effects
 /// SVG has no filters for as the images the file draws of them), of the art the file draws for each
-/// placed document, and of the symbols, patterns and brushes that art uses; with
+/// placed document, and of the symbols, patterns and brushes that art uses, a placed document's art
+/// with the brushes of its own file; with
 /// Preserve Editing Capabilities, the native document the file carries names every linked file, the relative paths kept of them
 /// and each data set's image. The error names no file or folder.
 pub fn check_linked_images(cmd: &str, format: &str, st: &crate::DocState, d: &vectorcraft_doc::Document, p: &Value) -> Result<()> {
@@ -252,7 +253,8 @@ pub(crate) fn check_images_in(cmd: &str, format: &str, d: &vectorcraft_doc::Docu
 /// [`names_linked_scripts`] counts them with `d`'s artboards) and that document names a file
 /// outside them ([`crate::cmd::links::names_hidden_file`]: a linked image or placed file, the
 /// relative path kept of one taken from `base`, a data set's image, or stored brushes that can't be
-/// read). The error names no file or folder.
+/// read), or the file also holds the art of placed documents ([`copies_art`]) and a linked image in
+/// that art lies outside them. The error names no file or folder.
 pub(crate) fn check_native_images(
     cmd: &str,
     format: &str,
@@ -262,7 +264,47 @@ pub(crate) fn check_native_images(
 ) -> Result<()> {
     let carried =
         crate::file_access::current().is_some() && !matches!(format, "svg" | "svgz") && names_linked_scripts(cmd, format, p, d.artboards.len());
-    if carried && crate::cmd::links::names_hidden_file(d, base) { Err(bad(cmd, IMAGE_OUTSIDE)) } else { Ok(()) }
+    if carried && carried_names_hidden_file(format, copies_art(cmd, format, p), d, base) { Err(bad(cmd, IMAGE_OUTSIDE)) } else { Ok(()) }
+}
+
+/// Does a file in `format` that carries the native document of `d`, and with `copied` the art of its
+/// placed documents too ([`copies_art`]), name a file outside the read roots
+/// ([`check_native_images`])?
+pub(crate) fn carried_names_hidden_file(format: &str, copied: bool, d: &vectorcraft_doc::Document, base: crate::cmd::links::LinkBase) -> bool {
+    use crate::cmd::links::{names_hidden_file, placed_art_names_hidden_image, placed_groups_name_hidden_image};
+
+    let art_names = || {
+        // The opacity-mask and symbol editing layers are never written.
+        let d = &*d.without_edit_modes();
+        match format {
+            "vectorcraft" | "template" => placed_groups_name_hidden_image(d, base),
+            // A PDF has that copy only when art lies outside its artboards.
+            "pdf" => super::pdf::has_pasteboard_art(d) && placed_art_names_hidden_image(d, base),
+            _ => placed_art_names_hidden_image(d, base),
+        }
+    };
+    names_hidden_file(d, base) || copied && art_names()
+}
+
+/// Can a file in `format` with options `p` that carries the native document
+/// ([`names_linked_scripts`]) also hold the art of placed documents with the files of the linked
+/// images in it? A native file or template does in a version without placed documents, and a copy of
+/// the art for other apps does: a `.ai` or `.ait` file has one unless its `editingData` is off or its
+/// form is version 14's, which embeds the images, an EPS file has one with `editableEps`, and a PDF
+/// can have one. Options the encoder refuses count as holding it.
+pub(crate) fn copies_art(cmd: &str, format: &str, p: &Value) -> bool {
+    match format {
+        "vectorcraft" | "template" => {
+            p.get("version").and_then(Value::as_u64).is_some_and(|version| version < u64::from(vectorcraft_format::PLACED_SINCE))
+        }
+        "ai" | "ait" => {
+            let version = super::format(format).and_then(|f| super::legacy_ai::editing_version(cmd, f, p).ok());
+            p.get("editingData").and_then(Value::as_bool) != Some(false) && version != Some(vectorcraft_eps::AiVersion::V14)
+        }
+        "eps" => p.get("editableEps").is_some_and(|v| !v.is_null() && v.as_bool() != Some(false)),
+        "pdf" => true,
+        _ => false,
+    }
 }
 
 /// `doc` as a file written for the request being served carries it: without an Export for Screens
@@ -344,20 +386,62 @@ pub fn document_prefix_limit(name: &str, prefix: &[u8], mode: Option<Mode>) -> s
     Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "the FreeHand file is larger than can be read"))
 }
 
+/// The input limit of importer plug-ins, when one lists the extension of `name` and the limit is
+/// below `limit`. A file that only the plug-in can read is not read past it.
+pub fn importer_probe(name: &str, limit: usize, mode: Option<Mode>) -> Option<usize> {
+    (import::MAX_INPUT_BYTES < limit && mode.is_some_and(|mode| super::importer::handles_extension(name, mode))).then_some(import::MAX_INPUT_BYTES)
+}
+
+/// The input limit of importer plug-ins, when one lists the extension of `name` and the limit is
+/// above `limit`, as it is on 32-bit builds: how far a file past `limit` that isn't a FreeHand
+/// drawing ([`document_prefix_limit`]) may be read for the plug-in.
+pub fn importer_reach(name: &str, limit: usize, mode: Option<Mode>) -> Option<usize> {
+    (import::MAX_INPUT_BYTES > limit && mode.is_some_and(|mode| super::importer::handles_extension(name, mode))).then_some(import::MAX_INPUT_BYTES)
+}
+
+/// Whether the document that starts with `prefix`, already past its importer's limit, is one that
+/// only the importer can read.
+pub fn past_importer_limit(name: &str, prefix: &[u8], mode: Option<Mode>) -> bool {
+    if prefix.len() <= import::MAX_INPUT_BYTES || !mode.is_some_and(|mode| super::importer::handles_extension(name, mode)) {
+        return false;
+    }
+    match document_prefix_limit(name, prefix, mode) {
+        Ok(Some(max)) => prefix.len() > max,
+        // What a ZIP file holds is known only at its end.
+        Ok(None) => {
+            let text = super::TEXT_DOCUMENT_EXTS.contains(&super::extension(name).as_str());
+            !text && !prefix.starts_with(b"PK\x03\x04") && super::load::detect_prefix(name, prefix).is_none()
+        }
+        Err(_) => false,
+    }
+}
+
 /// Check a command's inline document before allocating its full decoded size.
 /// Stop at the first complete base64 group that could take it over the limit.
 pub(crate) fn check_document_data(name: &str, data: &str, limit: usize) -> Result<()> {
     check_document_data_for(name, data, limit, None)
 }
 
-pub(super) fn check_document_data_for(name: &str, data: &str, limit: usize, mode: Option<Mode>) -> Result<()> {
+/// The start of `data` up to the first complete group that takes it past `limit` bytes, when the
+/// data is that long.
+fn decode_past(data: &str, limit: usize) -> Result<Option<Vec<u8>>> {
     let groups = limit / 3 + 1;
     if data.len() / 4 < groups {
-        return Ok(());
+        return Ok(None);
     }
     let mut symbols = data.bytes().enumerate().filter(|(_, b)| !b.is_ascii_whitespace());
-    let Some((last, _)) = symbols.nth(groups * 4 - 1) else { return Ok(()) };
-    let prefix = data.get(..=last).and_then(vectorcraft_format::base64_decode).ok_or_else(|| EngineError::Other("bad base64".into()))?;
+    let Some((last, _)) = symbols.nth(groups * 4 - 1) else { return Ok(None) };
+    let prefix = data.get(..=last).and_then(vectorcraft_format::base64_decode);
+    prefix.map(Some).ok_or_else(|| EngineError::Other("bad base64".into()))
+}
+
+pub(super) fn check_document_data_for(name: &str, data: &str, limit: usize, mode: Option<Mode>) -> Result<()> {
+    if let Some(max) = importer_probe(name, limit, mode)
+        && decode_past(data, max)?.is_some_and(|prefix| past_importer_limit(name, &prefix, mode))
+    {
+        return Err(EngineError::Other(import::too_large().to_string()));
+    }
+    let Some(prefix) = decode_past(data, limit)? else { return Ok(()) };
     if prefix.len() > limit
         && let Some(max) = document_prefix_limit(name, &prefix, mode).map_err(|e| EngineError::Other(e.to_string()))?
         && vectorcraft_format::base64_decoded_len(data) > max as u64
@@ -377,16 +461,25 @@ pub fn read_document_stream(name: &str, stream: impl std::io::Read, limit: usize
 pub fn read_document_stream_for(name: &str, mut stream: impl std::io::Read, limit: usize, mode: Option<Mode>) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
     let mut bytes = Vec::new();
-    stream.by_ref().take((limit as u64).saturating_add(1)).read_to_end(&mut bytes)?;
+    if let Some(max) = importer_probe(name, limit, mode) {
+        stream.by_ref().take(max as u64 + 1).read_to_end(&mut bytes)?;
+        if past_importer_limit(name, &bytes, mode) {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, import::too_large().to_string()));
+        }
+    }
+    stream.by_ref().take((limit as u64).saturating_add(1).saturating_sub(bytes.len() as u64)).read_to_end(&mut bytes)?;
     if bytes.len() > limit {
-        if let Some(max) = document_prefix_limit(name, &bytes, mode)? {
-            stream.take((max + 1).saturating_sub(bytes.len()) as u64).read_to_end(&mut bytes)?;
-            if bytes.len() > max {
+        let cap = document_prefix_limit(name, &bytes, mode)?;
+        if let Some(max) = cap.or_else(|| importer_reach(name, limit, mode)) {
+            stream.by_ref().take((max + 1).saturating_sub(bytes.len()) as u64).read_to_end(&mut bytes)?;
+            if bytes.len() <= max {
+                return Ok(bytes);
+            }
+            if cap.is_some() || past_importer_limit(name, &bytes, mode) {
                 return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, import::too_large().to_string()));
             }
-        } else {
-            stream.read_to_end(&mut bytes)?;
         }
+        stream.read_to_end(&mut bytes)?;
     }
     Ok(bytes)
 }

@@ -449,6 +449,43 @@ fn a_resized_window_fits_its_document_again_unless_it_was_zoomed() {
     assert_eq!(app.views[1].zoom, zoomed, "a zoomed document keeps its zoom");
 }
 
+/// The windows keep their size on the screen at every UI Scaling and have another number of interface points: a
+/// document that is not current fits the points its window has now, not those of the scaling before, and one that was
+/// zoomed keeps its zoom.
+#[test]
+fn a_document_that_is_not_current_fits_its_window_at_each_ui_scaling() {
+    let _host = native_host();
+    let ctx = crate::testing::ui_context();
+    ctx.set_embed_viewports(false);
+    let mut app = app_with(3);
+    if !WindowHost::of(&ctx).viewports_available() {
+        // Wayland: the windows are inside the main window and keep their size in points.
+        return;
+    }
+    frame(&mut app, &ctx, vec![]);
+    for i in [0, 1] {
+        app.run("window.arrange.floatInWindow", json!({"index": i})).unwrap();
+    }
+    app.run("document.activate", json!({"index": 2})).unwrap();
+    frame(&mut app, &ctx, vec![]);
+    frame(&mut app, &ctx, vec![]);
+    app.views[1].zoom *= 2.0;
+    let zoomed = app.views[1].zoom;
+    for scaling in [1.5, 0.75, 1.0] {
+        app.run("prefs.set", json!({"key": "uiScaling", "value": scaling})).unwrap();
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.session.active_index(), Some(2), "the floating documents are not current");
+        let v = app.views[0];
+        // Fit Artboard leaves 30 points around the 400 × 300 artboard on the side it fills.
+        let room = v.rect.size() - vec2(60.0, 60.0);
+        let shown = v.canvas(app.ui_scaling(), v.rect).extent(craft_geom::Rect::new(0.0, 0.0, 400.0, 300.0));
+        let filled = (shown.x / room.x).max(shown.y / room.y);
+        assert!((filled - 1.0).abs() < 1e-3, "UI Scaling {scaling}: the artboard takes {filled} of the room in {:?}", v.rect);
+        assert!((app.views[1].zoom - zoomed).abs() < 1e-6, "UI Scaling {scaling}: the zoomed document keeps its zoom");
+    }
+}
+
 #[test]
 fn cascade_floats_every_document_and_stacks_the_windows() {
     let mut app = app_with(3);
@@ -670,7 +707,8 @@ fn a_document_made_current_in_presentation_mode_comes_to_the_front_after_it() {
 
 /// A stand-in for the window system of the documents' OS windows: it runs each one's frame and asks
 /// each to close while `close` is set. Each
-/// window is 500 × 400 points with its top-left corner at `origin` on the screen, and its next
+/// window is 500 × 400 points of the screen (fewer or more interface points at another UI Scaling)
+/// with its top-left corner at `origin` on the screen, and its next
 /// frame takes `events`. `commands` gathers the commands the windows' frames sent, `strip` and `tab` are where the
 /// last window drew its tab strip and its first tab, in its own points, and `last` is that window's viewport.
 #[derive(Default)]
@@ -693,7 +731,7 @@ fn native_host() -> std::rc::Rc<std::cell::RefCell<Host>> {
     egui::Context::set_immediate_viewport_renderer(move |ctx, mut viewport| {
         let id = viewport.ids.this;
         let close = if shared.borrow().close { vec![egui::ViewportEvent::Close] } else { vec![] };
-        let size = vec2(500.0, 400.0);
+        let size = vec2(500.0, 400.0) / ctx.zoom_factor();
         let rect = egui::Rect::from_min_size(Pos2::ZERO, size);
         let on_screen = egui::Rect::from_min_size(shared.borrow().origin, size);
         let info = egui::ViewportInfo {
