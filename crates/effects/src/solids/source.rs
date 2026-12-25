@@ -287,7 +287,8 @@ fn resolve_plain<'a>(doc: Option<&Document>, n: &'a Node, label: &str, fx: Optio
     };
     let room = Room::of(n, fx.map_or(crate::REVOLVE, |(id, _)| id));
     let mut r = resolver(room);
-    let mut children = r.content(n, 0);
+    // The effect builds from the outlines of the objects, not from the faces that 3D effects in them draw.
+    let mut children = crate::group::keeping_three_d_members(|| r.content(n, 0));
     // Are the solids of the pieces, after the geometry effects before the 3D effect, past the limits
     // of one object?
     let past = |kids: &[Arc<Node>]| {
@@ -305,7 +306,7 @@ fn resolve_plain<'a>(doc: Option<&Document>, n: &'a Node, label: &str, fx: Optio
         // Art past the limits with its copies apart may fit them with the copies as one outline.
         // The resources of the placed files added for the first try serve this one too.
         r = Resolver { unmounted: r.unmounted, mounted: r.mounted.take(), ..resolver(room.none()) };
-        children = r.content(n, 0);
+        children = crate::group::keeping_three_d_members(|| r.content(n, 0));
     }
     #[cfg(test)]
     WORK.with(|w| w.set(r.work));

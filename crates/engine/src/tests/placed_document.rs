@@ -9566,6 +9566,53 @@ fn expanding_copied_solids_of_a_placed_document_keeps_the_patterns_of_its_file()
     assert!(vectorcraft_brush::find(d, "Nib").is_some(), "the brush of the tile joined the document");
 }
 
+/// The Transform effect of a group reshapes the solids of a placed document in it, and Expand
+/// Appearance of the group brings the pattern and the brush that their faces use into the document
+/// under the names they have in the file, in one undo step. A shadow of the group before the
+/// Transform, which each copy carries, does not change that.
+#[test]
+fn expanding_a_group_keeps_the_patterns_of_a_placed_documents_solids_in_it() {
+    let dir = Folder::new("placed-3d-in-a-group");
+    let src = dir.file("card.vectorcraft");
+    let mut d = Document::new(100.0, 50.0);
+    vectorcraft_brush::store(&mut d, &[nib(8.0)]);
+    brushed_tile(&mut d, "Tile", 10.0, Some("Nib"));
+    tiled_card(&mut d, "Tile");
+    write(&src, &vectorcraft_format::save_file(&d));
+
+    for shadow in [false, true] {
+        let mut s = session();
+        let id = place(&mut s, &src);
+        let solid = json!({"depth": 10, "rotationX": 0, "rotationY": 0, "rotationZ": 0});
+        s.execute("effect.apply", &json!({"ids": [id.0], "effect": "threeD.extrude", "params": solid, "item": null})).unwrap();
+        let group = s.execute("object.group", &json!({"ids": [id.0]})).unwrap()["id"].as_u64().unwrap();
+        if shadow {
+            let params = json!({"x": 20, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"});
+            s.execute("effect.apply", &json!({"ids": [group], "effect": "stylize.dropShadow", "params": params, "item": null})).unwrap();
+        }
+        let copies = json!({"moveH": 150, "copies": 1});
+        s.execute("effect.apply", &json!({"ids": [group], "effect": "distort.transform", "params": copies, "item": null})).unwrap();
+        let undo = s.doc().unwrap().history.undo.len();
+        s.execute("effect.expandAppearance", &json!({"ids": [group]})).unwrap();
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "shadow: {shadow}");
+
+        let d = &s.doc().unwrap().doc;
+        let mut tiled = vec![];
+        let mut effects = 0;
+        d.node(NodeId(group)).unwrap().walk(&mut |n| {
+            effects += n.appearance.effects.len();
+            tiled.extend(n.appearance.items.iter().filter_map(|item| match item.paint() {
+                Paint::Pattern { pattern, .. } => Some(pattern.clone()),
+                _ => None,
+            }));
+        });
+        assert!(tiled.len() >= 2 && tiled.iter().all(|name| name == "Tile"), "a face of each copy has the tile, shadow {shadow}: {tiled:?}");
+        assert_eq!(effects, 0, "no effects are left, shadow {shadow}");
+        assert_eq!(d.pattern("Tile").unwrap().tile.width(), 10.0, "the pattern of the file, shadow {shadow}");
+        assert!(vectorcraft_brush::find(d, "Nib").is_some(), "the brush of the tile joined the document, shadow {shadow}");
+    }
+}
+
 #[test]
 fn print_preflight_leaves_saved_placed_preview_resolution_unchecked() {
     let dir = Folder::new("print-preflight-placed-preview-resolution");

@@ -73,10 +73,12 @@
 //!   none).
 //! * `<mask>` imports as a luminance opacity mask; a mask we exported keeps its options and art
 //!   (its `data-vectorcraft-mask="noclip invert"` lists the options that differ from clipping and
-//!   not inverted). A mask's filter that only makes its art white (how cairo writes a group's opacity)
-//!   becomes white art. A group our export marked as a knockout group is one again, without the
-//!   groups that draw its elements through masks (`knockout` in the same attribute), unless another
-//!   app changed the file. Nested clip paths (`<clipPath clip-path>`) are clip groups in clip groups.
+//!   not inverted, and `isolated` when an isolated group keeps the art from blending with the
+//!   rectangle that stands for them). A mask's filter that only makes its art white (how cairo
+//!   writes a group's opacity) becomes white art. A group our export marked as a knockout group is
+//!   one again, without the groups that draw its elements through masks (`knockout` in the same
+//!   attribute), unless another app changed the file. Nested clip paths (`<clipPath clip-path>`) are
+//!   clip groups in clip groups.
 //! * Filters that are a Gaussian blur, a drop shadow (`feDropShadow` or the usual chains of offset,
 //!   blur, flood or colour matrix, composite and merge), a glow or a feather (as we export them)
 //!   become those live effects; other filters are ignored (reported as warnings).
