@@ -105,15 +105,21 @@ fn a_hand_written_file_sets_what_it_names_and_leaves_the_rest() {
     assert_eq!((s.prefs.scratch_primary.as_str(), s.prefs.scratch_secondary.as_str()), ("None", "Startup"));
 }
 
-/// A file exported by a version that had `addToolMenuBeside` sets its other preferences. The removed key is skipped
-/// whatever its value and is not counted, and a file that holds nothing else holds no preferences.
+/// A file exported by a version that had `addToolMenuBeside` or `cornerToolUsesLastRadius` sets its other
+/// preferences. The removed key is skipped whatever its value and is not counted, and a file that holds nothing else
+/// holds no preferences.
 #[test]
 fn a_file_with_a_removed_preference_imports_the_others() {
     let mut s = Session::new();
-    for (beside, states) in [(json!(false), 77), (json!(true), 78), (json!("beside"), 79)] {
-        let text = file(json!({"addToolMenuBeside": beside, "historyStates": states}));
-        assert_eq!(s.execute("prefs.import", &json!({"data": text})).unwrap(), json!({"imported": 1}), "{beside}");
-        assert_eq!(s.prefs.history_states, states, "{beside}");
+    for (key, value, states) in [
+        ("addToolMenuBeside", json!(false), 77),
+        ("addToolMenuBeside", json!(true), 78),
+        ("addToolMenuBeside", json!("beside"), 79),
+        ("cornerToolUsesLastRadius", json!(true), 80),
+    ] {
+        let text = file(json!({key: value, "historyStates": states}));
+        assert_eq!(s.execute("prefs.import", &json!({"data": text})).unwrap(), json!({"imported": 1}), "{key}: {value}");
+        assert_eq!(s.prefs.history_states, states, "{key}: {value}");
     }
     let before = s.prefs.to_json();
     let alone = file(json!({"addToolMenuBeside": true}));

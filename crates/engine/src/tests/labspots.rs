@@ -194,6 +194,7 @@ fn lab_spots_export_with_a_lab_alternate() {
     let mut fills = vec![];
     back.visit_paints(&mut |p| fills.extend(p.color()));
     let want = LAB.tinted(0.4).to_rgba8(1.0);
+    // test-lint: allow all-unguarded `to_rgba8` gives a `[u8; 4]`, never empty
     assert!(fills.iter().any(|c| c.to_rgba8(1.0).iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 3)), "{fills:?} has {want:?}");
     // CMYK values: a DeviceCMYK alternate, as for process-defined spots.
     run(&mut s, "swatch.spotOptions", json!({"useLab": false}));

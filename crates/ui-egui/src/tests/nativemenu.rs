@@ -78,6 +78,25 @@ fn native_help_and_app_menus_keep_community_routes_on_home() {
     assert!(app.children.iter().any(|row| matches!(row, Node::Item(item) if item.command.id == "help.about")));
 }
 
+/// While the window shows only an error, Clear in the menu bar leaves the document as it is and Close asks about its
+/// changes.
+#[test]
+fn a_stopped_window_takes_only_the_native_clicks_that_save_or_close() {
+    let mut m = Mac::new(true);
+    m.app.stop_window("the window failed");
+    let selected = |m: &Mac| m.app.session.active().unwrap().selection.objects.len();
+    assert_eq!(selected(&m), 1, "the rectangle is selected");
+    m.fake.report(MenuEvent::Click("edit.clear".into()));
+    m.frame(vec![]);
+    m.frame(vec![]);
+    assert_eq!(selected(&m), 1, "Clear did not run");
+    m.fake.report(MenuEvent::Click("file.close".into()));
+    m.frame(vec![]);
+    m.frame(vec![]);
+    let dialogs = m.app.dialogs().expect("the window has a dialog host");
+    assert!(dialogs.with(|host| host.is_open::<craft::ui::dialog::HostedUnsavedChangesDialog>()), "Close asks about the changes");
+}
+
 /// The default shortcut of command `id`, as the shortcut editor lists it.
 fn default_chord(id: &str) -> Option<Chord> {
     crate::shortcut_editor::default_command_shortcut(id).and_then(crate::keymap::stored::parse_vc)
@@ -113,6 +132,42 @@ fn a_rebound_command_shows_its_new_key_in_the_menu_bar() {
     let shown = find(&m.fake.last(), "object.group").shortcut;
     assert_eq!(shown, Chord::parse("Cmd+Alt+Shift+F8").ok());
     assert_ne!(shown, old);
+}
+
+/// While the Type tool types, a chord given to one of its own commands is not an item's key equivalent, which AppKit
+/// would run in place of the tool's command. The item has the chord again once the typing ends. A double press of the
+/// chord counts too: AppKit would run the item on both presses.
+#[test]
+fn an_item_gives_its_key_to_the_type_tools_command_while_typing() {
+    for shortcut in ["Cmd+Shift+O", "Cmd+Shift+O Cmd+Shift+O"] {
+        item_gives_its_key_while_typing(shortcut);
+    }
+}
+
+/// Create Outlines has no key equivalent while the Type tool types when `shortcut`, on its chord, is Step Type Spacing
+/// Right's.
+fn item_gives_its_key_while_typing(shortcut: &str) {
+    let mut m = Mac::new(true);
+    let chord = default_chord("type.createOutlines");
+    assert!(chord.is_some());
+    let mut set = craft::keymap::Overrides::new();
+    assert!(set.insert("typeEditor.step_right", vec![shortcut.to_string()]));
+    m.app.shortcut_overrides = std::sync::Arc::new(set);
+    m.frame(vec![]);
+    m.frame(vec![]);
+    let shown = |m: &Mac| find(&m.fake.last(), "type.createOutlines").shortcut;
+    assert_eq!(shown(&m), chord);
+    m.app.run("text.create", json!({"x": 50, "y": 50, "text": "Hi"})).unwrap();
+    m.app.select_tool("type");
+    m.app.session.apply_actions(vec![vectorcraft_tools::Action::Notify("text.editNew".into())]).unwrap();
+    m.app.session.set_tool_option("select", &json!({"start": 0, "end": 2}));
+    assert!(m.app.session.tool_wants_text());
+    m.frame(vec![]);
+    assert_eq!(shown(&m), None);
+    m.app.select_tool("selection");
+    assert!(!m.app.session.tool_wants_text());
+    m.frame(vec![]);
+    assert_eq!(shown(&m), chord);
 }
 
 /// Settings › General… carries Preferences' shortcut as the user set it, not the default one.

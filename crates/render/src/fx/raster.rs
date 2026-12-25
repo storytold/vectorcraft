@@ -43,6 +43,16 @@ pub(super) fn effect_paint(f: &Frame, color: vectorcraft_doc::color::Color) -> p
 /// cropped to the view when its effects only look nearby, else rendered at a lower resolution.
 pub(crate) const PIXEL_BUDGET: f64 = 8.4e6;
 
+/// The largest pixels (document units) that effects on art over `rect` run on when it is drawn in
+/// pixels `px` across: larger ones where theirs would be too many ([`PIXEL_BUDGET`],
+/// [`crate::MAX_RASTER_SIDE`]).
+pub fn effect_pixel(rect: Rect, px: f64) -> f64 {
+    // The raster ([`Renderer::pixel_content`]) goes two pixels past the art on each side, and its
+    // origin lies on a whole pixel, up to one farther.
+    let (w, h) = (rect.width() + 5.0 * px, rect.height() + 5.0 * px);
+    px.max((w * h / super::pixels::pixel_content_budget()).sqrt()).max(w.max(h) / f64::from(crate::MAX_RASTER_SIDE))
+}
+
 /// Most Rasterize effects of one stack that [`Renderer::raster_fx`] draws (the last ones): each
 /// draws the content again inside the one after it.
 pub(super) const MAX_RASTERIZE: usize = 16;
@@ -964,30 +974,30 @@ pub(super) fn reads_whole_color(fx: &RasterFx) -> bool {
 }
 
 /// Whether `fx` draws the art again from its tones instead of adjusting its colors: the Sketch
-/// filters except Plaster and Water Paper, which keep the art's colors, Neon Glow, and Glowing
-/// Edges and Smart Blur's Edge Only mode, which draw bright lines on black. On each ink plane
-/// alone they would take the ink the plane lacks for white and paint the finished picture once
-/// per plane.
+/// filters except Plaster and Water Paper, which keep the art's colors, Neon Glow, Colored Pencil,
+/// which draws on gray paper, and Glowing Edges and Smart Blur's Edge Only mode, which draw bright
+/// lines on black. On each ink plane alone they would take the ink the plane lacks for white and
+/// paint the finished picture once per plane.
 pub(super) fn redraws_tones(fx: &PixelFx) -> bool {
-    match fx {
-        // Without pressure or without either area, the art stays as it is.
-        PixelFx::ChalkCharcoal { chalk, charcoal, pressure } => *pressure > 0.0 && (*chalk > 0.0 || *charcoal > 0.0),
+    matches!(
+        fx,
         PixelFx::BasRelief { .. }
-        | PixelFx::Charcoal { .. }
-        | PixelFx::Chrome { .. }
-        | PixelFx::ConteCrayon { .. }
-        | PixelFx::GraphicPen { .. }
-        | PixelFx::HalftonePattern { .. }
-        | PixelFx::NotePaper { .. }
-        | PixelFx::Photocopy { .. }
-        | PixelFx::Reticulation { .. }
-        | PixelFx::Stamp { .. }
-        | PixelFx::TornEdges { .. }
-        | PixelFx::NeonGlow { .. }
-        | PixelFx::GlowingEdges { .. }
-        | PixelFx::SmartBlur { mode: SmartBlurMode::EdgeOnly, .. } => true,
-        _ => false,
-    }
+            | PixelFx::ChalkCharcoal { .. }
+            | PixelFx::Charcoal { .. }
+            | PixelFx::Chrome { .. }
+            | PixelFx::ColoredPencil { .. }
+            | PixelFx::ConteCrayon { .. }
+            | PixelFx::GraphicPen { .. }
+            | PixelFx::HalftonePattern { .. }
+            | PixelFx::NotePaper { .. }
+            | PixelFx::Photocopy { .. }
+            | PixelFx::Reticulation { .. }
+            | PixelFx::Stamp { .. }
+            | PixelFx::TornEdges { .. }
+            | PixelFx::NeonGlow { .. }
+            | PixelFx::GlowingEdges { .. }
+            | PixelFx::SmartBlur { mode: SmartBlurMode::EdgeOnly, .. }
+    )
 }
 
 /// Whether a visible effect among those of `effects` that [`Renderer::raster_fx`] draws reads the
@@ -1037,6 +1047,69 @@ pub(super) fn looks_around(fx: &RasterFx, line: f64) -> Option<f64> {
         RasterFx::Pixel(p) => p.reach(line),
         RasterFx::Rasterize(r) => Some(r.reach()),
         _ => Some(0.0),
+    }
+}
+
+/// How far (device pixels, `px` document units wide) around a view of `size` device pixels the
+/// raster [`Renderer::pixel_content`] crops to it holds what `effects` look at, with raster grid
+/// lines `line` apart, and how many device pixels wide that raster's pixels get at most (1 when no
+/// effect looks across pixels whatever their size). `None` when an effect looks anywhere in the
+/// object, or when no raster within `budget` pixels holds all the pixels the effects look across.
+pub(super) fn view_margin<'a>(
+    effects: impl IntoIterator<Item = &'a RasterFx>,
+    line: f64,
+    px: f64,
+    size: (f64, f64),
+    budget: f64,
+) -> Option<(f64, f64)> {
+    let (mut margin, mut pixels) = (2.0, 0.0);
+    for fx in effects {
+        margin += looks_around(fx, line)? / px;
+        pixels += fx.pixels_around();
+    }
+    if pixels <= 0.0 {
+        return Some((margin, 1.0));
+    }
+    let widest = widest_pixel((size.0 + 2.0 * margin, size.1 + 2.0 * margin), pixels, budget)?;
+    Some((margin + pixels * widest, widest))
+}
+
+/// How many device pixels wide the pixels of a raster get that covers `w` × `h` device pixels and
+/// `pixels` of its own pixels around them, within `budget` pixels and [`crate::MAX_RASTER_SIDE`] a
+/// side: 1 or more. `None` when the pixels around alone take up the budget or a side.
+pub(super) fn widest_pixel((w, h): (f64, f64), pixels: f64, budget: f64) -> Option<f64> {
+    // Two pixels to spare for the rounding of the raster's edges to whole pixels.
+    let (w, h, around) = (w + 2.0, h + 2.0, 2.0 * pixels);
+    let (free, free_side) = (budget - around * around, f64::from(crate::MAX_RASTER_SIDE) - around);
+    if !(free > 0.0 && free_side > 0.0) {
+        return None;
+    }
+    // The width `p` with (w + around × p) × (h + around × p) = budget × p².
+    let half = 0.5 * around * (w + h);
+    let p = (half + (half * half + free * w * h).sqrt()) / free;
+    Some(p.max(w.max(h) / free_side).max(1.0)).filter(|p| p.is_finite())
+}
+
+/// The part of the content (document units) that the effects `after` it need to draw `visible`, with
+/// raster grid lines `line` apart and pixels `px` document units wide: what they paint into it and
+/// what they look at around that, or all of the content, which lies in `whole`, when one of them
+/// looks anywhere in the object.
+pub(super) fn carried_window(visible: Rect, whole: Rect, after: &[RasterFx], line: f64, px: f64) -> Rect {
+    let window = after.iter().try_fold(visible, |w, fx| {
+        let o = fx.carries(w).max(looks_around(fx, line)?) + fx.pixels_around() * px;
+        Some(w.inflate(o, o))
+    });
+    window.unwrap_or(whole)
+}
+
+/// The part of the content that the effects `after` it need ([`carried_window`]) in a view of
+/// `size` device pixels, `px` document units wide, which shows `visible`. Their raster goes past
+/// the view and holds `budget` pixels, so its pixels can be wider than the view's alone would be.
+/// All of the content when no such raster holds what they look at ([`view_margin`]).
+pub(super) fn split_window(visible: Rect, whole: Rect, after: &[RasterFx], line: f64, px: f64, size: (f64, f64), budget: f64) -> Rect {
+    match view_margin(after, line, px, size, budget) {
+        Some((_, widest)) => carried_window(visible, whole, after, line, px * widest),
+        None => whole,
     }
 }
 

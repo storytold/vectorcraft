@@ -118,7 +118,7 @@ const ROWS: &[Row] = &[
     // The add-ons' tools (`crate::addons`).
     (&[crate::addons::anchor_eraser::ID], None, &["size", "tolerance", "pressure"]),
     (&[crate::addons::extend_path::ID], None, &["mode"]),
-    (&[crate::addons::corner_tool::ID], None, &["radius", "kind"]),
+    (&[crate::addons::corner_tool::ID], None, &["radius", "kind", crate::addons::corner_tool::USE_LAST_RADIUS]),
     (&[crate::addons::shared_edge::ID], None, &["diameter", "tolerance", "together"]),
     (
         &[crate::addons::tangent_circle::ID],
@@ -168,7 +168,9 @@ pub fn stores(tool: &str) -> impl Iterator<Item = (&'static str, &'static [&'sta
 mod tests {
     use super::*;
 
+    // test-lint: allow census ROWS is written by hand beside the tools; each tool's own options answer it
     #[test]
+    // test-lint: allow only-weak an option's presence is what the test is about
     fn every_listed_option_is_one_the_tool_reports() {
         for (tools, _, keys) in ROWS {
             for id in *tools {

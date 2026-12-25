@@ -254,6 +254,7 @@ fn a_wide_perspective_still_fits_the_whole_folded_blank_in_the_view() {
         assert_eq!(flat.len(), 3);
         assert_eq!(&shown, flat, "{perspective}°: the same panels show");
         let edge = (0..img.width).flat_map(|x| [(x, 0), (x, img.height - 1)]).chain((0..img.height).flat_map(|y| [(0, y), (img.width - 1, y)]));
+        // test-lint: allow all-unguarded the image shows three panels, so its edge has pixels
         assert!(edge.into_iter().all(|(x, y)| img.panel_at(x, y).is_none()), "{perspective}°: nothing reaches the edge of the view");
     }
 }
