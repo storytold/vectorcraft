@@ -4768,6 +4768,53 @@ fn a_placed_or_pasted_image_whose_inks_became_rgb_takes_the_cmyk_space_of_the_do
     }
 }
 
+/// A linked image whose inks became RGB is decoded again from the bytes that were read of its file, and
+/// its link describes the file as it was then: a file that changed before the image is placed shows as
+/// modified, also when it kept its size.
+#[test]
+fn a_linked_image_decoded_again_keeps_the_link_to_the_file_it_was_read_from() {
+    let _g = settings();
+    let dir = fresh_dir("policy-place-link");
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let path = dir.join("see-through.tif");
+    let write = |bytes: &[u8], seconds: u64| {
+        std::fs::write(&path, bytes).unwrap();
+        let modified = std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(modified).unwrap();
+    };
+    let under = |cmyk: &str| {
+        cms::set_active(&cms::ColorSettings { cmyk: cmyk.into(), ..Default::default() }).unwrap();
+        session()
+    };
+    let link = |s: &Session| match &image_nodes(s)[0].kind {
+        vectorcraft_doc::NodeKind::Image(im) => im.link.clone().unwrap(),
+        _ => panic!("an image"),
+    };
+    let (first, other) = (see_through_cmyk_tiff(4, 4), see_through_cmyk_tiff(2, 8));
+    assert_eq!(first.len(), other.len(), "two files of one size");
+    let place = json!({"path": path.to_str().unwrap()});
+
+    write(&first, 1_000_000_000);
+    let placed_under = |cmyk: &str| {
+        let mut s = under(cmyk);
+        exec(&mut s, "file.place", place.clone());
+        (only_image(&s).0.bytes, link(&s))
+    };
+    let (generic, (device, at_once)) = (placed_under(cms::GENERIC_CMYK).0, placed_under(cms::DEVICE_CMYK));
+    assert!(generic != device, "the spaces give the inks other colors");
+    assert_eq!(at_once.modified, Some(1_000_000_000_000), "the link keeps the file's time");
+
+    let mut s = under(cms::GENERIC_CMYK);
+    let read = s.prepare_place(&place).unwrap().read().unwrap();
+    exec(&mut s, "edit.colorSettings", json!({"cmyk": cms::DEVICE_CMYK}));
+    write(&other, 1_000_000_100);
+    s.place_read(read).unwrap();
+    assert!(only_image(&s).0.bytes == device, "the file that was read, in the new colors");
+    assert_eq!(link(&s), at_once, "the link to the file that was read");
+    let id = image_nodes(&s)[0].id.0;
+    assert_eq!(exec(&mut s, "links.info", json!({"id": id}))["status"], "modified");
+}
+
 /// An image that shows its saved preview and whose file's inks become RGB is embedded with the pixels of
 /// a read of its file under the CMYK space in force when it is embedded, also when the file was read
 /// ahead under another. When the file is gone by then, the image keeps the colors it was read with, and

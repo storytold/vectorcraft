@@ -4083,7 +4083,10 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   and a CMYK PSD, PSB or TIFF image with transparency, are stored as RGB without a profile when they are read, their
   inks converted through the CMYK profile the file embeds or, without a usable one, the active color settings, whatever
   `cmykPolicy` is. For a file that is opened these are the working color settings, whatever profiles the document in
-  front is assigned, with the CMYK profile that `profileChoice` assigns the file, if any. The images of an RGB PSD or PSB file, its layers included, follow the policies when they carry the
+  front is assigned, with the CMYK profile that `profileChoice` assigns the file, if any. For an image that is placed,
+  embedded or pasted they are those of the document that takes it in. When they changed since the image was read, it is
+  decoded again, or keeps the colors it was read with, with a warning, when that fails. That is VectorCraft's own rule.
+  The images of an RGB PSD or PSB file, its layers included, follow the policies when they carry the
   file's profile. The policies don't act on what is converted to sRGB from that profile when the file is read: the color
   of a shape that comes in as a path, and the images stored without the profile. An RGB JPEG 2000
   or HEIC file keeps the RGB ICC profile it embeds with its own color numbers, and the policies act on it as on any RGB

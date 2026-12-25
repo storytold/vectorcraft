@@ -3530,12 +3530,21 @@ fn place(f: &[u8], p: Value) -> (Session, crate::cmd::Result<Value>) {
 
 /// The layers of a CMYK file whose inks became RGB, placed as objects, have the pixels of a place under
 /// the CMYK space in force when they are placed, also when the file was read under another. An opaque
-/// layer keeps its inks.
+/// layer keeps its inks. When a second read gives the merged image instead of the layers, the layers of
+/// the first one are placed in the colors they have, and the reply says so once.
 #[test]
 fn placed_layers_whose_inks_became_rgb_take_the_cmyk_space_in_force() {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use vectorcraft_color::cms;
     if !crate::tests::in_own_process("cmd::fileio::tests_psdlayers::placed_layers_whose_inks_became_rgb_take_the_cmyk_space_in_force") {
         return;
+    }
+    /// A file with other bytes once it was read.
+    struct Rewritten(Vec<u8>, Vec<u8>, AtomicBool);
+    impl AsRef<[u8]> for Rewritten {
+        fn as_ref(&self) -> &[u8] {
+            if self.2.swap(true, Ordering::Relaxed) { &self.1 } else { &self.0 }
+        }
     }
     let ink = |name, alpha| L { inks: Some([255, 127, 255, 55]), ..layer(name, [0, 0, 2, 2], [0, 0, 0, alpha]) };
     let f = cmyk_file(2, 2, &[ink("Opaque", 255), ink("Faded", 128)], 8, &[]);
@@ -3562,6 +3571,20 @@ fn placed_layers_whose_inks_became_rgb_take_the_cmyk_space_in_force() {
     use_cmyk(cms::DEVICE_CMYK);
     let r = s.place_read(read).unwrap();
     assert!(images(&s, &r) == device, "decoded again");
+
+    let merged = cmyk_file(2, 2, &[], 8, &[]);
+    let (s, r) = place(&merged, json!({"layers": true}));
+    assert!(matches!(placed(&s, &r.unwrap()).kind, NodeKind::Image(_)), "a file without layers gives its merged image");
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    use_cmyk(cms::GENERIC_CMYK);
+    let job = s.prepare_place(&json!({"path": "layers.psd", "at": [50, 50], "layers": true})).unwrap();
+    let read = job.with_bytes(std::sync::Arc::new(Rewritten(f, merged, AtomicBool::new(false)))).read().unwrap();
+    use_cmyk(cms::DEVICE_CMYK);
+    let r = s.place_read(read).unwrap();
+    assert!(images(&s, &r) == generic, "the layers of the first read");
+    let kept = r["warnings"].as_array().unwrap().iter().filter(|w| *w == load::OLD_INK_COLORS).count();
+    assert_eq!(kept, 1, "{r}");
 }
 
 /// The one object `file.place` placed.

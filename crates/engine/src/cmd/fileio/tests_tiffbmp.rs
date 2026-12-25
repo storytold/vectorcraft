@@ -546,6 +546,43 @@ fn a_placed_or_pasted_image_that_cannot_be_decoded_again_keeps_its_colors_with_a
     }
 }
 
+/// Canceling the second decode of a placed or pasted image is an error, not a decode that failed: the
+/// image doesn't come in with its old colors. A bitmap on the clipboard is decoded again by the next
+/// paste.
+#[test]
+fn canceling_the_second_decode_of_a_placed_or_pasted_image_is_an_error() {
+    use crate::cancel::{CancelToken, scope};
+    use vectorcraft_color::cms;
+    if !crate::tests::in_own_process("cmd::fileio::tests_tiffbmp::canceling_the_second_decode_of_a_placed_or_pasted_image_is_an_error") {
+        return;
+    }
+    let file = inks_tiff(true, None);
+    let mut s = session();
+    use_cmyk(cms::GENERIC_CMYK, true);
+    let old = raster_image(&file).unwrap().blob.bytes.to_vec();
+    let data = json!({"name": "see-through.tif", "dataBase64": vectorcraft_format::base64_encode(&file)});
+    let placed = s.prepare_place(&data).unwrap().read().unwrap();
+    let pasted = crate::cmd::clipboard::read_image(&file).unwrap();
+    use_cmyk(cms::DEVICE_CMYK, true);
+    let new = raster_image(&file).unwrap().blob.bytes.to_vec();
+    assert!(old != new, "the spaces give the inks other colors");
+
+    let token = CancelToken::new();
+    token.cancel();
+    let now = ImagePolicies::of(&s.doc().unwrap().doc);
+    let r = scope(&token, None, || placed.with_policies(now));
+    assert!(matches!(r, Err(EngineError::Cancelled)), "placed");
+    let work = pasted.imported().unwrap().work(&s.doc().unwrap().doc).unwrap();
+    let r = scope(&token, None, work);
+    assert!(matches!(r, Err(EngineError::Cancelled)), "pasted: {r:?}");
+
+    s.import_image_read(pasted, &json!({})).unwrap();
+    let r = s.execute("edit.paste", &json!({})).unwrap();
+    assert!(!r.to_string().contains(load::OLD_INK_COLORS), "{r}");
+    let images: Vec<_> = s.doc().unwrap().doc.images.values().map(|blob| blob.bytes.to_vec()).collect();
+    assert!(images == [new], "pasted in the new colors");
+}
+
 /// A file whose inks became RGB and that can't be decoded again opens in the colors it was read with,
 /// and says so once.
 #[test]
