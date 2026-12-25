@@ -261,6 +261,8 @@ fn write(
         instance_xf: Affine::IDENTITY,
         stroke_instance_xf: Affine::IDENTITY,
         stroke_space: StrokeSpace::Placed,
+        stroke_first: false,
+        exact_type: false,
         symbols: HashMap::new(),
         symbol_has_placements: HashMap::new(),
         symbol_lookup: doc.symbol_boxes(),
@@ -604,6 +606,10 @@ struct Writer<'a> {
     stroke_instance_xf: Affine,
     /// How the strokes of the current art follow its placement.
     stroke_space: StrokeSpace,
+    /// Whether the characters being written have their stroke under their fill.
+    stroke_first: bool,
+    /// Whether the `<text>` being written has its transform at full precision.
+    exact_type: bool,
     /// What each symbol's instances can share, by name, appearance and applicable depth.
     symbols: HashMap<SymbolKey, SymbolDef>,
     /// Whether a modified definition can write another symbol and is therefore depth-sensitive.
