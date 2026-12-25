@@ -62,6 +62,16 @@ pub(crate) fn frame_draws() -> u64 {
     FRAME_DRAWS.get()
 }
 
+/// [`Document::with_open_fills_hidden`], or `None` when that is `doc` itself. On the heap: drawing a
+/// document can read the files placed in it, which are drawn in turn.
+#[inline(never)]
+fn open_fills_hidden(doc: &Document) -> Option<Box<Document>> {
+    match doc.with_open_fills_hidden() {
+        std::borrow::Cow::Borrowed(_) => None,
+        std::borrow::Cow::Owned(drawn) => Some(Box::new(drawn)),
+    }
+}
+
 /// What [`Renderer::render_as`] returns: screen colors, ink amounts in the working CMYK space
 /// ([`Renderer::render_region_inks`]) or the black coverage of a CMYK document
 /// ([`Renderer::render_region_black_coverage`]). A sample collects the applicable ink buffers
@@ -311,8 +321,8 @@ impl Renderer {
         patch: Option<&std::cell::Cell<bool>>,
     ) -> Rendered<P> {
         let start = now();
-        let drawn = doc.with_open_fills_hidden();
-        let doc: &Document = &drawn;
+        let drawn = open_fills_hidden(doc);
+        let doc = drawn.as_deref().unwrap_or(doc);
         let adjusted = proof::document_separations(doc, opts);
         let opts = adjusted.as_ref().unwrap_or(opts);
         let exact_pans = exact_pans || opts.supersample;
@@ -992,8 +1002,8 @@ impl Renderer {
         opts: &RenderOptions,
         display: bool,
     ) -> Option<Rendered<P>> {
-        let drawn = doc.with_open_fills_hidden();
-        let doc: &Document = &drawn;
+        let drawn = open_fills_hidden(doc);
+        let doc = drawn.as_deref().unwrap_or(doc);
         let n = &doc.held_with_open_fills_hidden(n);
         let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
         self.check_plugins(doc);
@@ -1219,8 +1229,8 @@ impl Renderer {
         background: Option<[u8; 4]>,
         opts: &RenderOptions,
     ) -> Option<Rendered<P>> {
-        let drawn = doc.with_open_fills_hidden();
-        let doc: &Document = &drawn;
+        let drawn = open_fills_hidden(doc);
+        let doc = drawn.as_deref().unwrap_or(doc);
         let n: &Node = &doc.with_open_fills_hidden_in(n);
         let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
         self.check_plugins(doc);
