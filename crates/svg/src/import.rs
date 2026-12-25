@@ -10,17 +10,17 @@ use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Vec2, shapes}
 use craft_svg::tree::usvg::roxmltree;
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, Dash, Document, FillLayer, ForeignAttribute, ImageBlob, ImageObject, LayerColor, LineCap, LineJoin, MAX_SVG_SCRIPTS,
-    Node, NodeId, NodeKind, PatternDef, SVG_EVENTS, StrokeLayer, Unit,
+    Appearance, AppearanceItem, Dash, Document, FillLayer, ForeignAttribute, ImageBlob, ImageObject, Knockout, LayerColor, LineCap, LineJoin,
+    MAX_SVG_SCRIPTS, Node, NodeId, NodeKind, PatternDef, SVG_EVENTS, StrokeLayer, Unit,
 };
 
-use crate::export::Reuse;
+use crate::export::{KnockoutMark, Reuse};
 use crate::{ImportOptions, ImportSizing, Imported, LinkPlaceholder, SvgError, fnv1a};
 use css::XNode;
 use text::TextSlots;
 
-pub use depth::MAX_ELEMENT_DEPTH;
 pub(crate) use depth::xml_too_deep;
+pub use depth::{DocumentType, MAX_ELEMENT_DEPTH, document_type, tag_len};
 pub(crate) use files::percent_decoded;
 pub use files::{MAX_DATA_URL_BYTES, MAX_NESTED_SVG_IMAGES, MAX_NESTED_SVG_READS, MAX_NESTED_SVG_TEXT};
 pub(crate) use fx::BLEND;
@@ -43,14 +43,14 @@ mod prepass;
 pub(crate) use colors::{has_word, is_color, sheet_edits};
 pub(crate) use convert::MADE_UP_ID;
 pub(super) use convert::href;
-use convert::{aff, clip_path_ids, made_up, mask_flags, midpoint_stops, only_clips};
+use convert::{MaskFlags, aff, clip_path_ids, made_up, mask_flags, midpoint_stops, only_clips};
 pub(super) use importer::PT_PER_IN;
 use importer::SymbolMade;
 pub(super) use layers::DEFAULT_FONT_SIZE;
 pub(crate) use layers::SUBLAYER;
 use layers::{RootUnits, apply_settings, inkscape_pages, promote_sublayers, root_layer_name, root_title, saved_settings};
 pub(super) use prepass::Edits;
-use prepass::{Extras, Label, labels, prepass};
+use prepass::{Extras, Label, MAX_STYLES, labels, prepass};
 pub use prepass::{MAX_FOREIGN, MAX_FOREIGN_VALUE};
 
 mod budget;
@@ -64,6 +64,7 @@ mod foreign_object;
 mod fx;
 mod linear_rgb;
 mod nesting;
+mod scan;
 mod server_transform;
 mod symbol_units;
 mod text;
@@ -138,8 +139,9 @@ impl<'t> Source<'t> {
                 }
             }
         }
-        *resolved = variables::resolve(source.svg, &source.scan.markers, &source.xml);
-        let Some(variables::Resolved { svg, warnings, unread }) = resolved else { return Ok(source) };
+        let mut room = MAX_STYLES;
+        *resolved = variables::resolve(source.svg, &source.scan.markers, &source.xml, &mut room);
+        let Some(variables::Resolved { svg, warnings, unread, .. }) = resolved else { return Ok(source) };
         Ok(match Source::of(svg) {
             Ok(resolved) => {
                 source.unread.extend(unread);
@@ -199,8 +201,8 @@ fn convolve_matrices_ok(xml: &roxmltree::Document) -> Result<(), SvgError> {
 }
 
 /// The SVG filters of SVG text `svg` ([`vectorcraft_effects::svg_filter::filters_of`]), read with
-/// the limits on depth and entities that [`import`] reads documents with: up to `room`, leaving
-/// out the names `taken` says.
+/// the limits on depth, entities, elements and styles that [`import`] reads documents with: up to
+/// `room`, leaving out the names `taken` says.
 pub(crate) fn svg_filters(svg: &str, room: usize, taken: impl Fn(&str) -> bool) -> Result<(Vec<(String, String)>, usize), SvgError> {
     let mut texts = Texts::default();
     let Source { svg, xml, .. } = Source::read(svg, &mut texts)?;
@@ -245,7 +247,11 @@ pub(crate) fn import_finding(
     let Some(height) = depth::height(&xml, depth::MAX_ELEMENT_DEPTH) else {
         return Err(too_deep());
     };
-    let (svg, found) = prepass(svg, &scan.markers, &xml, opts)?;
+    // The hash leaves the metadata out, but a style sheet in it, which export never writes, applies.
+    let styled = |m: roxmltree::Node| m.tag_name().name() == "metadata" && m.descendants().any(|n| n.tag_name().name() == "style");
+    let original = written.as_ref().unwrap_or(&xml);
+    let intact = crate::export::knockouts_intact(original) && !original.descendants().any(styled);
+    let (svg, found) = prepass(svg, &scan.markers, &xml, opts, intact)?;
     // In the XML as written: the prepass's edits show the undisplayed objects, and HTML may be painted
     // with a custom property.
     let foreign = foreign_object::note(written.as_ref().unwrap_or(&xml));
@@ -303,7 +309,7 @@ pub(crate) fn import_finding(
     let mut im = Importer {
         doc,
         warnings,
-        mask_flags: mask_flags(&xml),
+        mask_flags: mask_flags(&xml, intact),
         links: found.links,
         slots,
         patterns: HashMap::new(),
@@ -330,6 +336,7 @@ pub(crate) fn import_finding(
         sublayer_groups: HashSet::new(),
         guide_layers: HashSet::new(),
         filter_clips: HashSet::new(),
+        knockouts: found.knockouts,
         ellipses: found.ellipses,
         mixing: found.mixing,
         clip_paths: clip_path_ids(&xml),
@@ -359,7 +366,7 @@ pub(crate) fn import_finding(
     let needs_mapping = layers::settings_element(&xml).is_some_and(|s| s.children().any(|n| n.has_tag_name((crate::EDITING_NS, "guide"))))
         || xml.descendants().any(|n| n.has_tag_name((layers::INKSCAPE, "page")));
     let user = if needs_mapping { Affine::scale(k) * layers::root_mapping(&xml, &tree, sizing)? } else { Affine::IDENTITY };
-    if let Some(g) = im.wrapper(top) {
+    if let Some(g) = im.wrapper(top.children()) {
         base *= aff(g.transform());
         top = g;
     }
@@ -375,37 +382,29 @@ pub(crate) fn import_finding(
     // one (as on an Inkscape layer, or our clipping layers) makes it a clipping layer. Top-level
     // text joins the layer below it (the first layer if none is). An image our export shares is
     // drawn by a `<use>`, which usvg makes a group too, but it is an object as an `<image>` is.
+    // The root's `background-color` is no art of a layer: it gets a layer of its own, the lowest.
     let shared_images = found.shared_images;
     let is_layer = |im: &Importer, c: &usvg::Node| matches!(c, usvg::Node::Group(g) if !g.id().is_empty() && !made_up(g.id()) && !im.links.contains_key(g.id()) && !im.uses.contains_key(g.id()) && !shared_images.contains(g.id()) && only_clips(g) && im.text_slot(g).is_none());
     let is_text = |im: &Importer, c: &usvg::Node| matches!(c, usvg::Node::Group(g) if im.text_slot(g).is_some());
-    let layer_mode = |im: &Importer, top: &usvg::Group| {
-        top.children().iter().any(|c| is_layer(im, c)) && top.children().iter().all(|c| is_layer(im, c) || is_text(im, c))
-    };
+    let layer_mode = |im: &Importer, art: &[usvg::Node]| art.iter().any(|c| is_layer(im, c)) && art.iter().all(|c| is_layer(im, c) || is_text(im, c));
+    let (background, art) = layers::root_background(&xml, top)?;
+    let page = base;
     // The layers may sit in more wrappers (a transform on all the art, a `<switch>`'s group).
-    if !layer_mode(&im, top) {
-        let (mut inner, mut ts) = (top, base);
-        while let Some(g) = im.wrapper(inner) {
-            ts *= aff(g.transform());
-            inner = g;
-        }
-        if layer_mode(&im, inner) {
-            (top, base) = (inner, ts);
-        }
-    }
+    let (art, base) = im.unwrapped(art, base, background, layer_mode);
     // Reserve destinations in the same depth-first layer order used by attachment. A
     // later empty namesake has no destination role and must not consume the node budget.
     if let Some((_, guides)) = &settings {
         let mut names: HashSet<&str> = guides.iter().filter_map(|g| g.layer.as_deref()).collect();
-        let layers = layer_mode(&im, top);
-        im.discover_filter_clips(top, base, &names, |im, c| layers && is_layer(im, c))?;
+        let layers = layer_mode(&im, art);
+        im.discover_filter_clips(art, base, &names, |im, c| layers && is_layer(im, c))?;
         // Prefer layers that survive the first depth normalization. If every match is
         // too deep, retain the first one so normalization still reports that branch.
         for max_depth in [vectorcraft_doc::MAX_DEPTH, usize::MAX] {
             if names.is_empty() {
                 break;
             }
-            if layer_mode(&im, top) {
-                for c in top.children() {
+            if layers {
+                for c in art {
                     if !is_layer(&im, c) {
                         continue;
                     }
@@ -419,10 +418,10 @@ pub(crate) fn import_finding(
             }
         }
     }
-    if layer_mode(&im, top) {
+    let background_layer = if layer_mode(&im, art) {
         im.doc.layers.clear();
         let mut loose = vec![];
-        for c in top.children() {
+        for c in art {
             let usvg::Node::Group(g) = c else { continue };
             if !is_layer(&im, c) {
                 let n: Vec<_> = im.node(c, base).map(Arc::new).into_iter().collect();
@@ -452,7 +451,8 @@ pub(crate) fn import_finding(
             let preset = (im.doc.layers.len() % vectorcraft_doc::LAYER_COLORS.len()) as u8;
             let mut l = Node::layer(id, &name, LayerColor::Preset(preset));
             l.set_clips(clip);
-            l.isolate = g.isolate() || im.limits_blending(g);
+            l.knockout = im.knockout_of(g);
+            l.isolate = im.is_set_to_isolate(g) || im.limits_blending(g);
             if let Some(ch) = l.children_mut() {
                 *ch = art;
             }
@@ -464,12 +464,16 @@ pub(crate) fn import_finding(
             im.keep_foreign(g.id(), &mut l);
             im.doc.layers.push(Arc::new(l));
         }
+        let guides = settings.as_ref().map_or(&[][..], |(_, guides)| guides);
+        let background = layers::add_background(&mut im, background, page, guides);
         if let Some(err) = im.error.clone() {
             return Err(err);
         }
+        background
     } else {
         // An export of a one-layer document names the layer on the root element, its art (groups
-        // among it) loose inside: the one layer takes that name.
+        // among it) loose inside: the one layer takes that name. The elements of a page knockout
+        // group are in a group of their own, never loose.
         let children = im.children(top, base);
         if let Some(err) = im.error.clone() {
             return Err(err);
@@ -485,7 +489,8 @@ pub(crate) fn import_finding(
             }
             Importer::keep_imported_id(id, im.labels.get(id), l);
         }
-    }
+        None
+    };
     if let Some(err) = im.error {
         return Err(err);
     }
@@ -503,7 +508,7 @@ pub(crate) fn import_finding(
         if extra > im.max_nodes.saturating_sub(im.converted_nodes) {
             return Err(SvgError::TooLarge(im.max_nodes));
         }
-        apply_settings(&mut im.doc, settings);
+        apply_settings(&mut im.doc, settings, background_layer);
         // A retained layer can sit at MAX_DEPTH: its newly attached guides add another
         // level. Merge that branch with the same policy used for imported artwork.
         im.doc.limit_depth_noting(&mut im.warnings);
@@ -541,8 +546,8 @@ fn placeholders(doc: &Document, made: Vec<(String, String)>) -> Vec<LinkPlacehol
 struct Importer {
     doc: Document,
     warnings: Vec<String>,
-    /// Opacity-mask options our export wrote, by mask id (see [`mask_flags`]).
-    mask_flags: HashMap<String, (bool, bool)>,
+    /// What our export recorded on its masks, by mask id (see [`mask_flags`]).
+    mask_flags: HashMap<String, MaskFlags>,
     /// The URL of each `<a href>`'s group, by its id ([`prepass`]).
     links: HashMap<String, String>,
     /// Texts read from the XML, by placeholder ([`text`]).
@@ -597,6 +602,9 @@ struct Importer {
     guide_layers: HashSet<String>,
     /// Groups whose live filter adds an unmarked clip wrapper, by address in the usvg tree.
     filter_clips: HashSet<usize>,
+    /// The marks on the `<g>` elements of knockout groups, by the id of the element or of the mask
+    /// that stands for the mark ([`prepass`]).
+    knockouts: HashMap<String, KnockoutMark>,
     /// Ids of the `<circle>` and `<ellipse>` elements ([`prepass`]).
     ellipses: HashSet<String>,
     /// Ids of the clip paths of the groups our export marked as not isolated ([`prepass`]).

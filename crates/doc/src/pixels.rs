@@ -66,6 +66,9 @@ pub struct NotCmyk;
 /// Raw samples with the embedded ICC and decoded pixel model.
 pub type ProfiledSamples<T> = (T, Option<Vec<u8>>, ProfileKind);
 
+/// One raw straight RGBA sample, with the embedded ICC profile and the decoded pixel model.
+pub type ProfiledSample = ([u8; 4], Option<Arc<Vec<u8>>>, ProfileKind);
+
 /// Straight RGBA mesh samples in 0 to 1, the embedded ICC profile, and the decoded pixel model.
 pub type ProfiledGrid = (Vec<([f32; 3], f32)>, Option<Vec<u8>>, vectorcraft_color::cms::ProfileKind);
 
@@ -400,10 +403,11 @@ impl ImageBlob {
 
     /// The image as a grayscale PNG: `f` gives each pixel's gray level from its (straight) RGB, and
     /// the PNG has an alpha channel only when some pixel isn't opaque. It declares the resolution
-    /// the file declares. `f` runs once per distinct color. `None` when the image can't be decoded,
-    /// or when its file stores grayscale already and no visible pixel changed.
+    /// the file declares. `f` runs once per distinct color. The colors are read in sRGB
+    /// ([`srgb_rgba_within`]), since the new image carries no profile. `None` when the image can't
+    /// be decoded, or when its file stores grayscale already and no visible pixel changed.
     pub fn map_gray(&self, mut f: impl FnMut([u8; 3]) -> u8) -> Option<ImageBlob> {
-        let img = rgba_within(&self.bytes, MAX_RASTER_ALLOC)?;
+        let img = srgb_rgba_within(&self.bytes, MAX_RASTER_ALLOC)?;
         let (width, height) = img.dimensions();
         let mut memo: HashMap<[u8; 3], u8> = HashMap::new();
         let mut changed = self.gray_source().is_none();
@@ -512,10 +516,11 @@ impl ImageBlob {
         Some((w, h, dark, alpha))
     }
 
-    /// The pixels as straight RGBA, row by row from the top, with the width and the height;
-    /// `None` when the image can't be decoded within [`MAX_RASTER_ALLOC`].
+    /// The pixels as straight RGBA in sRGB, converted from the gray or RGB profile the file embeds
+    /// ([`srgb_rgba_within`]), row by row from the top, with the width and the height; `None` when
+    /// the image can't be decoded within [`MAX_RASTER_ALLOC`].
     pub fn rgba(&self) -> Option<(u32, u32, Vec<u8>)> {
-        let img = rgba_within(&self.bytes, MAX_RASTER_ALLOC)?;
+        let img = srgb_rgba_within(&self.bytes, MAX_RASTER_ALLOC)?;
         let (w, h) = img.dimensions();
         Some((w, h, img.into_raw()))
     }
@@ -547,6 +552,12 @@ impl ImageBlob {
     /// height) pixels, which the decoded pixels may not match (a linked image showing its preview).
     pub fn sample_object(&self, x: f64, y: f64, object: (u32, u32), size: u32) -> Option<[u8; 4]> {
         sample_object_pixels(&*self.decoded(false)?, x, y, object, size)
+    }
+
+    /// [`Self::sample_object`], with the embedded ICC profile and the pixel model from the same decode.
+    pub fn sample_object_with_profile(&self, x: f64, y: f64, object: (u32, u32), size: u32) -> Option<ProfiledSample> {
+        let (img, profile, model) = self.decoded_with_profile(false)?;
+        Some((sample_object_pixels(&img, x, y, object, size)?, profile, model))
     }
 
     /// Samples like [`Self::sample_object`], converting gray or RGB pixels to sRGB from their
@@ -1222,6 +1233,22 @@ mod tests {
                 assert_eq!(got[1][..3], [0, 0, 0], "{name}: map_rgb mapped pixel");
             });
         }
+    }
+
+    /// [`ImageBlob::rgba`] and [`ImageBlob::map_gray`] read a tagged image's colors as they are
+    /// drawn: the ProPhoto RGB gray 109, linear 0.217 at its gamma of 1.8, is sRGB 128.
+    #[test]
+    fn tagged_pixels_are_read_in_srgb() {
+        let icc = cms::icc_bytes(cms::PROPHOTO_RGB).unwrap().to_vec();
+        let img = craft_image_codecs::Image::from_u8(1, 1, craft_image_codecs::ChannelLayout::Rgb, vec![109; 3]).unwrap().with_icc(Some(icc));
+        let opts = craft_image_codecs::EncodeOptions { embed_icc: true, ..Default::default() };
+        let tagged = ImageBlob::png(craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &opts).unwrap());
+        let (w, h, px) = tagged.rgba().unwrap();
+        assert_eq!((w, h, px.len(), px[3]), (1, 1, 4, 255));
+        assert!(px[0].abs_diff(128) <= 1 && px[1].abs_diff(128) <= 1 && px[2].abs_diff(128) <= 1, "{px:?}");
+        let gray = pixels(&tagged.map_gray(|[r, _, _]| r).unwrap());
+        assert_eq!(gray.len(), 1);
+        assert!(gray[0][0].abs_diff(128) <= 1 && gray[0][3] == 255, "{gray:?}");
     }
 
     /// With a working RGB space narrower than sRGB, a pixel the map gives back unchanged keeps its

@@ -1072,6 +1072,88 @@ fn meshes_leave_out_mapped_art_past_its_limits() {
     assert_eq!(surfaces(CLASSIC_EXTRUDE, 1, "Loops"), [None, Some(1)]);
 }
 
+/// [`document`] with symbol "Full", a zigzag that takes as many path elements, and points once it is
+/// cut, as the maps of one object may draw, and "Over", which takes one more of each.
+fn zigzags() -> Document {
+    let mut d = document();
+    let zigzag = |name: &str, corners: usize| {
+        let mut b = BezPath::new();
+        b.move_to((0.0, 0.0));
+        for i in 1..corners {
+            b.line_to((i as f64 * 0.0001, (i % 2) as f64));
+        }
+        let art = Node::path(NodeId(0), PathData::from_bezpath(&b), Appearance::basic(Paint::solid(RED), Paint::None, 0.0));
+        Symbol { dynamic: false, name: name.into(), art: Arc::new(art) }
+    };
+    // What a zigzag takes past its corners, measured on a short one.
+    d.symbols.push(zigzag("Short", 10));
+    let taken = |name: &str, d: &Document| {
+        let pieces = SymbolArt::new(Some(d)).pieces(name).unwrap().unwrap();
+        let mut points = 0;
+        for piece in pieces.iter() {
+            assert!(straight_pieces(&piece.path.to_bezpath(), &mut points).is_some());
+        }
+        pieces.iter().map(|p| super::super::drawn_elements(&p.path, 1)).sum::<usize>().max(points)
+    };
+    let more = taken("Short", &d) - 10;
+    d.symbols.push(zigzag("Full", MAX_ELEMENTS - more));
+    d.symbols.push(zigzag("Over", MAX_ELEMENTS - more + 1));
+    assert_eq!(taken("Full", &d), MAX_ELEMENTS);
+    d
+}
+
+/// The numbers of the mapped surfaces an export of `nodes` writes, and whether it left mapped art out.
+fn exported(d: &Document, nodes: &[Node]) -> Result<(Vec<Option<usize>>, bool), String> {
+    crate::three_d_meshes_to_export(d, nodes).map(|(meshes, left_out)| (mapped_surfaces(&meshes), left_out))
+}
+
+/// An export reports mapped art that it leaves out past the limits, on a cap, a wall or Revolve's
+/// side, and for any of its objects. Art at the limit is written, and a map that draws nothing on the
+/// canvas, because its symbol or its surface is missing, is not reported.
+#[test]
+fn an_export_reports_mapped_art_left_out_past_its_limits() {
+    let d = zigzags();
+    let map = |id: &str, surface: usize, symbol: &str| object(id, json!({"mapArt": [{"surface": surface, "symbol": symbol}]}));
+    for (id, surface) in [(CLASSIC_EXTRUDE, 1), (CLASSIC_EXTRUDE, 3), (CLASSIC_REVOLVE, 1)] {
+        let (surfaces, left_out) = exported(&d, &[map(id, surface, "Full")]).unwrap();
+        assert_eq!((surfaces.into_iter().flatten().collect::<Vec<_>>(), left_out), (vec![surface], false), "{id} {surface}");
+        assert_eq!(exported(&d, &[map(id, surface, "Over")]), Ok((vec![None], true)), "{id} {surface}");
+        assert_eq!(exported(&d, &[map(id, surface, "Gone")]), Ok((vec![None], false)), "{id} {surface}");
+        assert_eq!(exported(&d, &[map(id, 40, "Over")]), Ok((vec![None], false)), "{id} {surface}");
+    }
+    let (over, mark) = (map(CLASSIC_EXTRUDE, 1, "Over"), map(CLASSIC_EXTRUDE, 1, "Mark"));
+    assert_eq!(exported(&d, &[over.clone(), mark.clone()]), Ok((vec![None, None, Some(1)], true)));
+    assert_eq!(exported(&d, &[mark, over.clone()]), Ok((vec![None, Some(1), None], true)));
+    assert_eq!(exported(&d, &[over.clone(), over]), Ok((vec![None, None], true)));
+}
+
+/// With Invisible Geometry, mapped art past the limits takes its surfaces with it: the faces it hides
+/// are not written in its place, and an object with nothing else to write is refused for that reason.
+#[test]
+fn invisible_geometry_writes_no_faces_for_mapped_art_past_its_limits() {
+    let d = zigzags();
+    let hidden = |symbol: &str, surface: usize| json!({"mapInvisible": true, "mapArt": [{"surface": surface, "symbol": symbol}]});
+    for id in [CLASSIC_EXTRUDE, CLASSIC_REVOLVE] {
+        let refused = exported(&d, &[object(id, hidden("Over", 1))]).unwrap_err();
+        assert!(refused.contains("past the drawing limits"), "{id}: {refused}");
+    }
+    // A fill whose art is past the limits is left out beside one whose art is written.
+    let mut n = object(CLASSIC_EXTRUDE, hidden("Mark", 1));
+    n.appearance.effects.clear();
+    n.appearance.items = ["Over", "Mark"]
+        .map(|symbol| {
+            let mut f = FillLayer::new(Paint::solid(BLUE));
+            f.effects.push(crate::new_effect(CLASSIC_EXTRUDE, &hidden(symbol, 1)).unwrap());
+            AppearanceItem::Fill(f)
+        })
+        .to_vec();
+    assert_eq!(exported(&d, &[n]), Ok((vec![Some(1)], true)));
+    // The reason an object is refused is its own, whatever an earlier one left out.
+    let over = object(CLASSIC_EXTRUDE, json!({"mapArt": [{"surface": 1, "symbol": "Over"}]}));
+    let refused = exported(&d, &[over, object(CLASSIC_EXTRUDE, hidden("Mark", 40))]).unwrap_err();
+    assert!(refused.contains("no mapped art draws"), "{refused}");
+}
+
 #[test]
 fn a_mapped_symbol_whose_curves_cut_into_too_many_pieces_is_refused() {
     let d = looped();
@@ -1107,9 +1189,9 @@ fn maps_are_set_cleared_and_renamed_with_their_symbols() {
     // Renaming a symbol renames it in the maps of the effects that take them.
     let n = object(CLASSIC_EXTRUDE, json!({"mapArt": [{"surface": 1, "symbol": "Mark"}]}));
     assert_eq!(super::super::graphic_symbols(&n), vec!["Mark".to_string()]);
-    let renamed = super::super::with_symbol_renamed(&n, "Mark", "Logo").unwrap();
+    let renamed = super::super::with_symbol_renamed(&n, "Mark", "Logo", None).unwrap();
     assert_eq!(surface_maps(&renamed.appearance.effects[0].params)[0].symbol, "Logo");
-    assert!(super::super::with_symbol_renamed(&n, "Corner", "Logo").is_none(), "nothing in the object names it");
+    assert!(super::super::with_symbol_renamed(&n, "Corner", "Logo", None).is_none(), "nothing in the object names it");
     // Scale to Fit fills the surface: each side by its own scale when the art is square to it.
     assert_eq!(map(1, "Mark").fitting_scales(Rect::new(0.0, 0.0, 10.0, 10.0), (100.0, 50.0)), Some((1000.0, 500.0)));
     let turned = SurfaceMap { rotation: 90.0, ..map(1, "Mark") };

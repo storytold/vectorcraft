@@ -2125,7 +2125,7 @@ fn a_package_a_request_confirms_stays_inside_the_write_root() {
 #[test]
 fn a_batch_a_request_confirms_stays_inside_the_write_root() {
     let (mut app, tx, base) = confined("confirm-batch");
-    let step = json!({"command": "shape.rectangle", "params": {"x": 1, "y": 1, "width": 5, "height": 5}});
+    let step = json!(["shape.rectangle", {"x": 1, "y": 1, "width": 5, "height": 5}]);
     app.ui.actions = action_list(json!([{"name": "Set", "actions": [{"name": "Draw", "steps": [step]}]}]));
     crate::dialogs::action_batch::open(&mut app, 0, 0).unwrap();
     let fields = json!([
@@ -2188,6 +2188,28 @@ fn save_changes_for_all_keeps_the_later_documents_inside_the_write_root() {
     assert!(std::fs::read(&second).unwrap() == before, "the file outside the write root is not written");
     assert_eq!(app.session.documents().len(), 1, "the second document stays open");
     let _ = std::fs::remove_dir_all(base);
+}
+
+/// The save that a request's answer to Save Changes starts can fail after the request had its reply, once the person lets
+/// it replace a changed file: a message tells the person why, and the document stays open.
+#[test]
+fn a_save_that_fails_after_a_request_answered_save_changes_is_told_to_the_person() {
+    let (mut app, tx, base) = confined("confirm-save-fails");
+    crate::io::save::use_inline_watch(&mut app);
+    let path = base.join("out/a.vectorcraft");
+    changed_document(&mut app, &path);
+    std::fs::write(&path, "changed by another app").unwrap();
+    assert_eq!(app.run("file.close", json!({"index": 0})).unwrap()["pending"], crate::unsaved::KIND);
+    let r = request(&mut app, &tx, "ui.dialog.set", json!({"field": "choice", "value": "save", "action": "confirm"}));
+    assert_eq!(r["ok"], true, "{r}");
+    app.services.write = Some(Box::new(|_, _| Err("disk full".into())));
+    app.services.write_shared = Some(std::sync::Arc::new(|_, _| Err("disk full".into())));
+    person_confirms(&mut app, &[("choice", json!("proceed"))]);
+    let message = crate::dialogs::confirm::open_message(&app).map(|(message, _)| message);
+    let kept = std::fs::read(&path).unwrap() == b"changed by another app";
+    let _ = std::fs::remove_dir_all(base);
+    assert_eq!(message.as_deref(), Some("Can't save “a.vectorcraft”."), "{}", app.ui.status);
+    assert!(kept && app.session.active().is_some_and(|d| d.is_dirty()), "the document stays open with its changes");
 }
 
 /// The person's Save with Apply to All goes on inside the write root once a request answers what the first save asks: the

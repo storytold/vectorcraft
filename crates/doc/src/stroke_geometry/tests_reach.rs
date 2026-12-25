@@ -2,7 +2,7 @@
 //! stroke really paints: every painted point is inside the visual bounds and hits.
 
 use crate::{ArrowAlign, Arrowhead, Dash, LineCap, LineJoin, StrokeAlign, StrokeLayer, WidthProfile};
-use craft_geom::hit::fill_contains;
+use craft_geom::hit::{fill_contains, stroke_contains};
 use craft_geom::{FillRule, PathData};
 use kurbo::{BezPath, Point, Rect, Shape};
 use vectorcraft_color::{Color, Paint};
@@ -47,6 +47,7 @@ fn check_clicks(bp: &BezPath, st: &StrokeLayer, region: &BezPath, what: &str) {
     let tol = if st.profile.is_some() { 1.0 } else { 0.25 };
     // Off the outline's own coordinates, so no sample sits level with a vertex.
     let (mut x, mut checked) = (painted.x0 + 0.371, 0);
+    #[allow(clippy::while_float, reason = "1.5 pt steps across the small shapes of these tests")]
     while x <= painted.x1 {
         let mut y = painted.y0 + 0.293;
         while y <= painted.y1 {
@@ -111,6 +112,201 @@ fn beveled_corners_are_measured_where_they_paint() {
             }
         }
     }
+}
+
+/// A closed loop of one curve has a corner where it closes. Its miter there is 5/3 times as long as
+/// the stroke reaches from the path.
+#[test]
+fn the_corner_of_a_closed_path_of_one_curve_is_measured_where_it_paints() {
+    let mut loop_ = BezPath::new();
+    loop_.move_to((20.0, 60.0));
+    loop_.curve_to((100.0, 0.0), (100.0, 120.0), (20.0, 60.0));
+    loop_.close_path();
+    let styles = [(LineJoin::Miter, 10.0), (LineJoin::Miter, 1.5), (LineJoin::Round, 10.0), (LineJoin::Bevel, 10.0)];
+    for align in [StrokeAlign::Center, StrokeAlign::Inside, StrokeAlign::Outside] {
+        for (join, limit) in styles {
+            let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), 6.0);
+            (st.align, st.join, st.miter_limit) = (align, join, limit);
+            let what = format!("{align:?} {join:?} {limit}");
+            check(&loop_, &st, &what);
+            let painted = outline_region(&PathData::from_bezpath(&loop_), FillRule::NonZero, &st).to_bezpath().bounding_box();
+            let bounds = st.bounds_on(&loop_, loop_.bounding_box());
+            assert!((bounds.x0 - painted.x0).abs() < 0.05, "{what}: measured {bounds:?}, paints {painted:?}");
+        }
+    }
+}
+
+/// Check that points near the corner of the loop below that `st` leaves unpainted miss, beyond the
+/// click tolerance and the outlines' own.
+fn check_misses(bp: &BezPath, st: &StrokeLayer, what: &str) {
+    let region = outline_region(&PathData::from_bezpath(bp), FillRule::NonZero, st).to_bezpath();
+    let mut missed = 0;
+    for i in 0..28 {
+        for j in 0..20 {
+            let p = Point::new(-9.629 + 2.5 * f64::from(i), 36.293 + 2.5 * f64::from(j));
+            let near = |path: &BezPath| stroke_contains(path, 0.0, 0.15, p);
+            if fill_contains(&region, FillRule::EvenOdd, p) || near(&region) || near(bp) {
+                continue;
+            }
+            assert!(!st.hits(bp, FillRule::NonZero, p, 0.1), "{what}: unpainted {p:?} hits");
+            missed += 1;
+        }
+    }
+    assert!(missed > 0, "{what}: no samples");
+}
+
+/// A loop of one curve whose profile is wider at the start than at the end: everything it paints near
+/// its corner hits, where the wide end paints past the narrow one too, and nothing else does.
+#[test]
+fn clicks_cover_a_loop_of_one_curve_with_another_width_at_each_end() {
+    let mut loop_ = BezPath::new();
+    loop_.move_to((20.0, 60.0));
+    loop_.curve_to((180.0, -60.0), (180.0, 180.0), (20.0, 60.0));
+    loop_.close_path();
+    let both = WidthProfile { points: vec![(0.0, 2.0, 2.0), (1.0, 0.1, 0.1)] };
+    let one_side = WidthProfile { points: vec![(0.0, 0.0, 2.0), (1.0, 0.0, 0.6)] };
+    for (name, profile) in [("both sides", both), ("one side", one_side)] {
+        for align in [StrokeAlign::Center, StrokeAlign::Inside, StrokeAlign::Outside] {
+            for join in [LineJoin::Miter, LineJoin::Round, LineJoin::Bevel] {
+                for weight in [24.0, 12.0, 2.0] {
+                    let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), weight);
+                    (st.align, st.join, st.profile) = (align, join, Some(profile.clone()));
+                    let what = format!("{name} {align:?} {join:?} {weight}");
+                    check_misses(&loop_, &st, &what);
+                    // The two outlines a click at the corner is tested against join a thinner
+                    // stroke's ends in different ways, and only what both paint hits.
+                    if weight == 24.0 {
+                        check(&loop_, &st, &what);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Check that in `around`, on a grid of 4.3 pt, what `st` paints along `bp` hits and what it leaves
+/// unpainted misses, for clicks and for short lines. The sides of a varying width run straight from
+/// where they meet on the inner side of a corner, up to about 1.5 pt beside the exact width, so clicks
+/// within 1.7 pt of the paint are not told.
+fn check_corners(bp: &BezPath, st: &StrokeLayer, around: Rect, what: &str) {
+    let region = outline_region(&PathData::from_bezpath(bp), FillRule::NonZero, st).to_bezpath();
+    let near = |path: &BezPath, p: Point, by: f64| stroke_contains(path, 0.0, by, p);
+    let (mut painted, mut unpainted) = (0, 0);
+    let mut y = around.y0 + 0.293;
+    #[allow(clippy::while_float, reason = "4.3 pt steps across the area a test gives")]
+    while y < around.y1 {
+        let mut x = around.x0 + 0.371;
+        while x < around.x1 {
+            let p = Point::new(x, y);
+            let line = || st.hits_segment(bp, FillRule::NonZero, p, Point::new(x + 0.01, y));
+            if fill_contains(&region, FillRule::EvenOdd, p) {
+                assert!(st.hits(bp, FillRule::NonZero, p, 0.5), "{what}: painted {p:?} doesn't hit");
+                assert!(near(&region, p, 0.5) || line(), "{what}: a short line at painted {p:?} doesn't hit");
+                painted += 1;
+            } else if !near(&region, p, 1.7) && !near(bp, p, 0.25) {
+                assert!(!st.hits(bp, FillRule::NonZero, p, 0.1), "{what}: unpainted {p:?} hits");
+                assert!(!line(), "{what}: a short line at unpainted {p:?} hits");
+                unpainted += 1;
+            }
+            x += 4.3;
+        }
+        y += 4.3;
+    }
+    assert!(painted > 50 && unpainted > 50, "{what}: {painted} painted and {unpainted} unpainted samples");
+}
+
+fn polygon(points: &[(f64, f64)], closed: bool) -> BezPath {
+    let mut bp = BezPath::new();
+    bp.move_to(points[0]);
+    for &p in &points[1..] {
+        bp.line_to(p);
+    }
+    if closed {
+        bp.close_path();
+    }
+    bp
+}
+
+/// Beside the corners of an open path whose stroke tapers from 20 pt a side to 2 pt, clicks hit what
+/// the outline paints: at a right, an acute and an obtuse angle, along a segment too short for the
+/// inner sides to meet beside it, and where a curve follows a line.
+#[test]
+fn clicks_beside_the_corners_of_a_tapered_path_follow_its_outline() {
+    let taper = |a: f64, b: f64| WidthProfile { points: vec![(0.0, a, a), (1.0, b, b)] };
+    let mut curve = BezPath::new();
+    curve.move_to((0.0, 0.0));
+    curve.line_to((200.0, 0.0));
+    curve.curve_to((200.0, 60.0), (180.0, 120.0), (120.0, 160.0));
+    for (name, bp, profile, around) in [
+        ("right", polygon(&[(0.0, 0.0), (200.0, 0.0), (200.0, 200.0)], false), taper(1.0, 0.1), Rect::new(130.0, -40.0, 240.0, 190.0)),
+        ("acute", polygon(&[(0.0, 0.0), (200.0, 0.0), (40.0, 120.0)], false), taper(1.0, 0.1), Rect::new(100.0, -40.0, 280.0, 100.0)),
+        ("obtuse", polygon(&[(0.0, 0.0), (200.0, 0.0), (340.0, 140.0)], false), taper(1.0, 0.1), Rect::new(130.0, -40.0, 320.0, 120.0)),
+        ("short", polygon(&[(0.0, 0.0), (200.0, 0.0), (200.0, 12.0), (320.0, 12.0)], false), taper(0.1, 1.0), Rect::new(130.0, -40.0, 260.0, 60.0)),
+        ("line and curve", curve, taper(1.0, 0.1), Rect::new(130.0, -40.0, 240.0, 130.0)),
+    ] {
+        for join in [LineJoin::Miter, LineJoin::Round, LineJoin::Bevel] {
+            let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), 40.0);
+            (st.join, st.profile) = (join, Some(profile.clone()));
+            check_corners(&bp, &st, around, &format!("{name} {join:?}"));
+        }
+    }
+}
+
+/// Where a closed polygon's profile has another width at each end, the outline steps from one to the
+/// other at the corner where the profile starts. Clicks hit what it paints there and at the other
+/// corners, on either side of the path and whichever way it runs.
+#[test]
+fn clicks_beside_the_corners_of_a_closed_polygon_follow_its_outline() {
+    let square = [(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)];
+    let reversed = [(0.0, 100.0), (100.0, 100.0), (100.0, 0.0), (0.0, 0.0)];
+    let triangle = [(0.0, 0.0), (200.0, -60.0), (200.0, 60.0)];
+    let both = WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 0.1, 0.1)] };
+    let right = WidthProfile { points: vec![(0.0, 0.0, 1.0), (1.0, 0.0, 0.4)] };
+    let left = WidthProfile { points: vec![(0.0, 1.0, 0.0), (1.0, 0.4, 0.0)] };
+    let (by_square, by_triangle) = (Rect::new(-40.0, -40.0, 140.0, 140.0), Rect::new(-60.0, -80.0, 230.0, 90.0));
+    for (name, points, profile, start, around) in [
+        ("square", &square[..], &both, 0.0, by_square),
+        ("square, profile from its second corner", &square, &both, 0.25, by_square),
+        ("reversed square", &reversed, &both, 0.0, by_square),
+        ("triangle, right side", &triangle, &right, 0.0, by_triangle),
+        ("triangle, left side", &triangle, &left, 0.0, by_triangle),
+    ] {
+        let bp = polygon(points, true);
+        for (align, weight, join) in [
+            (StrokeAlign::Center, 40.0, LineJoin::Miter),
+            (StrokeAlign::Center, 40.0, LineJoin::Round),
+            (StrokeAlign::Center, 40.0, LineJoin::Bevel),
+            (StrokeAlign::Inside, 20.0, LineJoin::Miter),
+            (StrokeAlign::Outside, 20.0, LineJoin::Miter),
+        ] {
+            // Nothing is painted on the side that has no width.
+            if (name == "triangle, right side" && align == StrokeAlign::Outside) || (name == "triangle, left side" && align == StrokeAlign::Inside) {
+                continue;
+            }
+            let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), weight);
+            (st.align, st.join, st.profile, st.profile_start) = (align, join, Some(profile.clone()), start);
+            check_corners(&bp, &st, around, &format!("{name} {align:?} {join:?}"));
+        }
+    }
+}
+
+/// A profile that is as wide all along hits where a stroke without one does.
+#[test]
+fn an_even_profile_hits_at_corners_like_a_stroke_without_one() {
+    let bp = polygon(&[(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)], true);
+    let plain = StrokeLayer::new(Paint::solid(Color::BLACK), 40.0);
+    let mut even = plain.clone();
+    even.profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] });
+    let mut hits = 0;
+    for i in 0..72 {
+        for j in 0..72 {
+            let p = Point::new(-39.629 + 2.5 * f64::from(i), -39.707 + 2.5 * f64::from(j));
+            let want = plain.hits(&bp, FillRule::NonZero, p, 0.1);
+            assert_eq!(even.hits(&bp, FillRule::NonZero, p, 0.1), want, "{p:?}");
+            hits += i32::from(want);
+        }
+    }
+    assert!((1000..4000).contains(&hits), "{hits} of 5184 points hit");
 }
 
 #[test]

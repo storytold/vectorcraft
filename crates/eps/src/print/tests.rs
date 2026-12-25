@@ -1162,6 +1162,39 @@ fn ruby_prints_as_outlines_where_the_canvas_draws_it() {
     }
 }
 
+/// Type shown through the job's fonts prints its underline and strikethrough bars as paths, where
+/// type printed as outlines has them.
+#[test]
+fn underline_and_strikethrough_print_with_the_jobs_fonts() {
+    let style = CharStyle {
+        font_family: vectorcraft_text::FALLBACK_FAMILY.into(),
+        size: 24.0,
+        fill: Paint::solid(Color::BLACK),
+        underline: true,
+        strikethrough: true,
+        ..CharStyle::default()
+    };
+    // Wide spaces: the middle of a bar is clear of the letters.
+    let t = TextObject::point(Point::new(20.0, 60.0), "I        I", style);
+    let middles = crate::tests::bar_middles(&t);
+    assert_eq!(middles.len(), 2, "an underline and a strikethrough");
+    let mut d = Document::new(200.0, 100.0);
+    let layer = d.layers[0].id;
+    let n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    d.insert(Some(layer), 0, n).unwrap();
+    for fonts in [PrintFonts::Outlines, PrintFonts::Subset, PrintFonts::Complete] {
+        let out = print(&[page(&d, None)], &[0], &fonts_job(fonts)).unwrap();
+        assert_eq!(text(&out).contains("> show"), fonts != PrintFonts::Outlines, "{fonts:?}: the letters show through the font");
+        // The artboard's corner is 36 pt into the sheet.
+        let img = render_region(&crate::import(&out.bytes).unwrap().document, Rect::new(36.0, 36.0, 236.0, 136.0), 4.0);
+        for p in &middles {
+            let got = img.over_white((p.x * 4.0) as u32, (p.y * 4.0) as u32);
+            let lightest = got.into_iter().max().unwrap();
+            assert!(lightest < 64, "{fonts:?}: a bar's middle is black: {got:?}");
+        }
+    }
+}
+
 /// `d` as the print plan lays it out for In-RIP Separations with the output settings `output`,
 /// written at `level` on a page of its artboard's size.
 fn in_rip(d: &Document, output: serde_json::Value, level: Level) -> EpsOutput {
@@ -1598,8 +1631,24 @@ fn white_art_in_an_overprinting_pattern_on_an_in_rip_page_knocks_out_with_discar
     let magenta = "VCdn0 setcolorspace 1 setcolor\n";
     let ps = text(&in_rip(&d, serde_json::json!({}), Level::Three));
     assert!(ps.contains(magenta) && ps.contains("false op\n0 0 0 0 k\n"), "{ps}");
-    // Overprinting is on again for the next tile.
-    assert!(ps.contains(&format!("true op\n{magenta}")), "{ps}");
+    // Each fill with its color and whether it overprints. `q` and `Q`, around each tile, save and
+    // restore both.
+    let (mut state, mut saved, mut fills) = (("", false), vec![], vec![]);
+    for line in ps.lines() {
+        match line {
+            "q" => saved.push(state),
+            "Q" => state = saved.pop().unwrap(),
+            "true op" => state.1 = true,
+            "false op" => state.1 = false,
+            "f" => fills.push(state),
+            l if l.ends_with(" k") || l.ends_with(" setcolor") => state.0 = l,
+            _ => {}
+        }
+    }
+    // The page's cyan, then the two squares of each tile: overprinting is on again for the next one.
+    assert_eq!(fills.first(), Some(&("1 0 0 0 k", false)), "{ps}");
+    let tiles = &fills[1..];
+    assert!(tiles.len() > 2 && tiles.chunks(2).all(|t| t == [(magenta.trim_end(), true), ("0 0 0 0 k", false)]), "{fills:?}");
     d.setup.discard_white_overprint = false;
     let ps = text(&in_rip(&d, serde_json::json!({}), Level::Three));
     assert!(overprinted(&ps).contains(magenta) && !ps.contains("\n0 0 0 0 k\n"), "{ps}");

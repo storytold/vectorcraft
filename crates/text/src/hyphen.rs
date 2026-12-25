@@ -9,17 +9,21 @@
 //! [`set_hyphenation_exceptions`].
 //!
 //! Each run hyphenates in its own language ([`vectorcraft_doc::CharStyle::language`]). English
-//! uses the rules above; eleven Indian languages use bundled hyph-utf8 patterns; German, Polish,
-//! Portuguese, Italian, Bulgarian, Turkish and Russian use craft-proof's patterns and rules (German,
-//! Polish, Portuguese and Italian only in builds that embed their patterns). Other languages only
-//! break at user exceptions. Indic and craft-proof breaks always preserve Unicode grapheme
-//! boundaries.
+//! uses the rules above; eleven Indian languages and French, Spanish, Dutch, Danish and Finnish use
+//! bundled hyph-utf8 patterns. Any other language uses the break points of its installed Language
+//! pack. Without them, German, Polish, Portuguese, Italian, Bulgarian, Turkish and Russian use
+//! craft-proof's patterns and rules (German, Polish, Portuguese and Italian only in builds that
+//! embed their patterns), and the rest only break at user exceptions. Breaks in every language but
+//! English preserve Unicode grapheme boundaries.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
+use craft_proof::ProofLang;
 use vectorcraft_doc::HyphenationOptions;
 
+mod bundled;
 mod indic;
 mod proof;
 
@@ -27,22 +31,36 @@ mod proof;
 pub(crate) enum Language {
     None,
     English,
+    /// One of [`indic::TAGS`].
     Indic(u8),
-    /// One of [`proof::TAGS`].
-    Proof(u8),
+    /// One of [`bundled::TAGS`].
+    Bundled(u8),
+    /// Any other language ([`proof`]).
+    Proof(ProofLang),
 }
 
 impl Language {
-    /// Select rules by the primary BCP 47 subtag; absent tags retain the English default.
+    /// Select rules by the language tag, with `-` or `_` between its subtags; absent tags retain
+    /// the English default. A region or script in the tag selects the Language pack, not the
+    /// bundled rules.
     pub(crate) fn from_tag(tag: Option<&str>) -> Self {
-        let primary = tag.unwrap_or("en").split('-').next().unwrap_or_default();
+        let tag = tag.unwrap_or("en");
+        let primary = tag.split(['-', '_']).next().unwrap_or_default();
         let index = |tags: &[&str]| tags.iter().position(|t| primary.eq_ignore_ascii_case(t)).and_then(|i| u8::try_from(i).ok());
         if primary.eq_ignore_ascii_case("en") {
-            Self::English
-        } else if let Some(i) = index(&indic::TAGS) {
-            Self::Indic(i)
-        } else {
-            index(&proof::TAGS).map_or(Self::None, Self::Proof)
+            return Self::English;
+        }
+        if let Some(i) = index(&indic::TAGS) {
+            return Self::Indic(i);
+        }
+        if let Some(i) = index(&bundled::TAGS) {
+            return Self::Bundled(i);
+        }
+        match ProofLang::from_tag(Some(tag)) {
+            // A tag that is no language, and an empty one, which craft-proof reads as English.
+            ProofLang::Other => Self::None,
+            lang if lang.is_english() => Self::None,
+            lang => Self::Proof(proof::regional(lang, tag)),
         }
     }
 }
@@ -65,6 +83,16 @@ pub const MIN_AFTER: usize = 3;
 enum Exception {
     Never,
     Only(Vec<usize>),
+}
+
+impl Exception {
+    /// The break points in `word`, the word as it is written in the text.
+    fn points_in(&self, word: &str) -> Vec<usize> {
+        match self {
+            Self::Never => vec![],
+            Self::Only(points) => lowercase_points_to_word(word, points),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -103,15 +131,26 @@ pub fn set_hyphenation_exceptions(source: &str) {
     #[cfg(any(test, feature = "test-fonts"))]
     let _change = crate::test_fonts::font_change();
     *store() = list;
-    EXCEPTIONS_SET.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    CHANGES.fetch_add(1, Ordering::Relaxed);
 }
 
-/// How many times [`set_hyphenation_exceptions`] has run.
-static EXCEPTIONS_SET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Runs `change`, which makes craft-proof read other Language packs, and has type laid out again
+/// with their break points: [`crate::layout_inputs`] changes. With the `test-fonts` feature, the
+/// change waits while another thread holds `test_fonts::steady_fonts`.
+pub fn change_language_packs(change: impl FnOnce()) {
+    #[cfg(any(test, feature = "test-fonts"))]
+    let _change = crate::test_fonts::font_change();
+    change();
+    CHANGES.fetch_add(1, Ordering::Relaxed);
+}
 
-/// A number that changes whenever [`set_hyphenation_exceptions`] runs.
-pub(crate) fn exceptions_generation() -> u64 {
-    EXCEPTIONS_SET.load(std::sync::atomic::Ordering::Relaxed)
+/// How many times [`set_hyphenation_exceptions`] and [`change_language_packs`] have run.
+static CHANGES: AtomicU64 = AtomicU64::new(0);
+
+/// A number that changes whenever the hyphenation exceptions are set
+/// ([`set_hyphenation_exceptions`]) or the Language packs change ([`change_language_packs`]).
+pub(crate) fn generation() -> u64 {
+    CHANGES.load(Ordering::Relaxed)
 }
 
 /// The last string passed to [`set_hyphenation_exceptions`] (empty when none).
@@ -199,17 +238,30 @@ fn onset_pair(a: char, b: char) -> bool {
     )
 }
 
+/// Whether text in `language` (as in [`language_has_patterns`]) breaks at the hyphenation patterns
+/// of an installed Language pack. In a language where this is false (English, those with patterns
+/// bundled here, and the others broken between aksharas), a pack adds no break points.
+pub fn language_reads_pack_patterns(language: Option<&str>) -> bool {
+    matches!(Language::from_tag(language), Language::Proof(lang) if proof::reads_pack_patterns(lang))
+}
+
+/// Whether the Language pack for `language` is known to have hyphenation patterns before the pack
+/// index says so: German, Polish, Portuguese and Italian.
+pub fn language_pack_has_patterns(language: Option<&str>) -> bool {
+    matches!(Language::from_tag(language), Language::Proof(lang) if proof::is_pattern_language(lang))
+}
+
 /// Whether text in `language` (a [`vectorcraft_doc::CharStyle::language`]: a BCP 47 tag, `None` for
-/// the default, English: USA) has break points of its own.
+/// the default, English: USA) has break points without a Language pack.
 pub fn language_has_patterns(language: Option<&str>) -> bool {
     match Language::from_tag(language) {
         Language::None => false,
-        Language::Proof(index) => proof::available(usize::from(index)),
-        Language::English | Language::Indic(_) => true,
+        Language::Proof(lang) => proof::available(lang),
+        Language::English | Language::Indic(_) | Language::Bundled(_) => true,
     }
 }
 
-/// Language-specific break points as character indices. Indic and craft-proof points and
+/// Language-specific break points as character indices. In every language but English, points and
 /// exceptions are filtered to whole graphemes; the paragraph's length options count Unicode
 /// characters.
 pub fn hyphen_points_for_language(word: &str, opts: &HyphenationOptions, language: Option<&str>) -> Vec<usize> {
@@ -225,32 +277,74 @@ pub fn hyphen_points(word: &str) -> Vec<usize> {
 /// Allowed hyphenation points in `word`, as char indices (a hyphen goes *before* the char), within
 /// a paragraph's Hyphenation options: words with more letters than Words Longer Than, at least
 /// After First letters before the hyphen and Before Last after it (at least 1 each), and no word
-/// that starts with a capital when Hyphenate Capitalized Words is off. Words containing non-letters
-/// (other than a trailing apostrophe) are not hyphenated. Preferences exceptions override the
+/// that starts with a capital, or has one after an apostrophe, when Hyphenate Capitalized Words is
+/// off. Words in capitals stay whole. Words containing non-letters (other than apostrophes, which
+/// count as letters only inside a word) are not hyphenated. Preferences exceptions override the
 /// pattern and these options for a matching word.
 pub fn hyphen_points_with(word: &str, opts: &HyphenationOptions) -> Vec<usize> {
     hyphen_points_in(word, opts, true)
 }
 
 /// Compatibility helper selecting English rules (`true`) or exceptions only (`false`).
-/// Use [`hyphen_points_for_language`] to select Indic patterns by language tag.
+/// Use [`hyphen_points_for_language`] to select a language's patterns by its tag.
 pub fn hyphen_points_in(word: &str, opts: &HyphenationOptions, patterns: bool) -> Vec<usize> {
     points_for(word, opts, if patterns { Language::English } else { Language::None })
 }
 
-/// Apply exceptions first, then language rules and paragraph limits, protecting Indic and
-/// craft-proof clusters.
+/// Apply exceptions first, then language rules and paragraph limits, protecting the clusters of
+/// every language but English.
 pub(crate) fn points_for(word: &str, opts: &HyphenationOptions, language: Language) -> Vec<usize> {
+    let whole_graphemes = matches!(language, Language::Indic(_) | Language::Bundled(_) | Language::Proof(_));
     if let Some(ex) = exception_for(word) {
-        let mut points = match ex {
-            Exception::Never => vec![],
-            Exception::Only(pts) => lowercase_points_to_word(word, &pts),
-        };
-        if matches!(language, Language::Indic(_) | Language::Proof(_)) {
+        let mut points = ex.points_in(word);
+        if whole_graphemes {
             indic::retain_boundaries(word, &mut points);
         }
         return points;
     }
+    // Apostrophes around a word are quotation marks: neither the rules nor the limits count them.
+    let inner = word.trim_matches(is_apostrophe);
+    if inner.len() < word.len() {
+        let lead = word.chars().take_while(|&c| is_apostrophe(c)).count();
+        return points_for(inner, opts, language).into_iter().map(|p| p + lead).collect();
+    }
+    let mut points = language_points(word, opts, language);
+    // An exception, or an acronym, keeps its own rule next to an apostrophe ("l’argentine", "l’UNICEF").
+    if word.contains(is_apostrophe) {
+        let mut at = 0;
+        for part in word.split(is_apostrophe) {
+            let n = part.chars().count();
+            let own = match exception_for(part) {
+                Some(ex) => Some(ex.points_in(part)),
+                None => (n > 1 && all_capitals(part)).then(Vec::new),
+            };
+            if let Some(own) = own {
+                points.retain(|&p| p <= at || p >= at + n);
+                points.extend(own.into_iter().filter(|&p| p < n).map(|p| at + p));
+            }
+            at += n + 1;
+        }
+        points.sort_unstable();
+        if whole_graphemes {
+            indic::retain_boundaries(word, &mut points);
+        }
+    }
+    points
+}
+
+/// An apostrophe or a single closing quotation mark.
+fn is_apostrophe(c: char) -> bool {
+    matches!(c, '\'' | '’')
+}
+
+/// Whether every letter of `word` is a capital. Combining marks and apostrophes have no case, so a
+/// decomposed capital ("O" + U+0308) counts by its letter and "L’HYPHÉNATION" is all capitals.
+fn all_capitals(word: &str) -> bool {
+    word.chars().filter(|&c| !unicode_normalization::char::is_combining_mark(c) && !is_apostrophe(c)).all(char::is_uppercase)
+}
+
+/// The language rules' points within the paragraph limits, before any exception.
+fn language_points(word: &str, opts: &HyphenationOptions, language: Language) -> Vec<usize> {
     if matches!(language, Language::None) {
         return vec![];
     }
@@ -260,19 +354,23 @@ pub(crate) fn points_for(word: &str, opts: &HyphenationOptions, language: Langua
     if n <= longer_than || !c.iter().all(|&ch| is_word_char(ch)) {
         return vec![];
     }
-    // A capitalised run like "NASA" or a proper name stays whole only when all caps. Combining
-    // marks have no case, so a decomposed capital ("O" + U+0308) counts by its letter.
-    if c.iter().filter(|&&ch| !unicode_normalization::char::is_combining_mark(ch)).all(|c| c.is_uppercase()) {
+    // A capitalised run like "NASA" or a proper name stays whole only when all caps.
+    if all_capitals(word) {
         return vec![];
     }
-    if !opts.capitalized && c.first().is_some_and(|c| c.is_uppercase()) {
+    // A capital after an apostrophe starts a name too ("l’Argentine").
+    if !opts.capitalized && word.split(is_apostrophe).any(|part| part.starts_with(char::is_uppercase)) {
         return vec![];
     }
     let before = usize::try_from(opts.after_first).unwrap_or(usize::MAX).max(1);
     let after = usize::try_from(opts.before_last).unwrap_or(usize::MAX).max(1);
-    if let Language::Indic(index) | Language::Proof(index) = language {
-        let mut points =
-            if matches!(language, Language::Indic(_)) { indic::points(word, usize::from(index)) } else { proof::points(word, usize::from(index)) };
+    let own = match language {
+        Language::Indic(index) => Some(indic::points(word, usize::from(index))),
+        Language::Bundled(index) => Some(bundled::points(word, usize::from(index))),
+        Language::Proof(lang) => Some(proof::points(word, lang)),
+        Language::None | Language::English => None,
+    };
+    if let Some(mut points) = own {
         points.retain(|p| *p >= before && n.saturating_sub(*p) >= after);
         indic::retain_boundaries(word, &mut points);
         return points;
@@ -395,10 +493,142 @@ mod tests {
         // A combining stress mark in a Russian word, and a joiner in a German one.
         assert!(hyphen_points_for_language("моло\u{301}ко", &open(), Some("ru")).is_empty());
         assert!(hyphen_points_for_language("Silben\u{200d}trennung", &open(), Some("de")).is_empty());
-        for tag in ["fr", "es", "hr", "cs", "sr", "nl", "sa", "ur", "x-none", "zz"] {
+        for tag in ["ca", "sv", "nb", "hr", "cs", "sr", "sa", "ur", "x-none", "zz"] {
             assert!(hyphen_points_for_language("typography", &open(), Some(tag)).is_empty(), "{tag}");
             assert!(hyphen_points_for_language("родина", &open(), Some(tag)).is_empty(), "{tag}");
         }
+    }
+
+    /// French, Spanish, Dutch, Danish and Finnish break at their bundled patterns in every build,
+    /// with regional tags too, and never leave a single letter on a side.
+    #[test]
+    fn bundled_languages_break_at_their_own_patterns() {
+        for (tags, word, points) in [
+            (["fr", "fr-CA"], "typographie", vec![2, 4, 7]),
+            (["fr", "FR-fr"], "Hyphénation", vec![2, 5, 7]),
+            (["fr", "fr-CH"], "école", vec![]),
+            (["es", "es-MX"], "tipografía", vec![2, 4, 7]),
+            (["es", "es-ES"], "desarrollo", vec![2, 4, 7]),
+            (["nl", "nl-BE"], "boekhandel", vec![4, 7]),
+            // An exception word of the Dutch file.
+            (["nl", "nl-NL"], "ministersportefeuille", vec![2, 5, 9, 12, 14, 19]),
+            (["da", "da-DK"], "arbejde", vec![2, 5]),
+            (["da", "DA"], "københavn", vec![2, 5]),
+            (["fi", "fi-FI"], "työpöytä", vec![3, 6]),
+            // The patterns give a-pu-a and o-me-na.
+            (["fi", "fi-FI"], "apua", vec![]),
+            (["fi", "fi-FI"], "omena", vec![3]),
+        ] {
+            for tag in tags {
+                assert_eq!(hyphen_points_for_language(word, &open(), Some(tag)), points, "{tag}: {word}");
+            }
+        }
+        // Letters of the languages that no pattern names, and ones the languages don't use.
+        for (tag, word, points) in [
+            ("fr", "capharnaüm", vec![2, 6]),
+            ("fr", "israëlien", vec![2, 5]),
+            ("fr", "haÿssien", vec![4]),
+            ("fr", "præsidium", vec![3, 5]),
+            ("es", "lingüística", vec![3, 7, 9]),
+            ("nl", "áltijd", vec![2]),
+            ("nl", "àpropos", vec![4]),
+            ("nl", "château", vec![3]),
+            ("nl", "níemand", vec![3]),
+            ("nl", "vóórkomen", vec![4, 6]),
+            ("nl", "dépôthouder", vec![2, 5, 8]),
+            ("nl", "búitengewoon", vec![3, 6, 8]),
+            ("da", "allé", vec![2]),
+            ("fi", "ålandilainen", vec![4, 6, 9]),
+        ] {
+            assert_eq!(hyphen_points_for_language(word, &open(), Some(tag)), points, "{tag}: {word}");
+        }
+        for tag in bundled::TAGS {
+            // "İ" lowercases to "i" and a combining dot, so it is not the "i" of the patterns.
+            for word in ["Łódzkaliano", "родина", "typographİe", "typographI\u{307}e", "typo\u{200d}graphy", "", "a", "'", "’’"] {
+                assert!(hyphen_points_for_language(word, &open(), Some(tag)).is_empty(), "{tag}: {word}");
+            }
+        }
+    }
+
+    /// French patterns read an apostrophe; in the other languages the letters on each side of one
+    /// break as words of their own. A decomposed word breaks as its composed spelling.
+    #[test]
+    fn bundled_languages_take_apostrophes_and_decomposed_letters() {
+        for (tag, word, points) in [
+            ("fr", "aujourd'hui", vec![2, 6]),
+            ("fr", "aujourd’hui", vec![2, 6]),
+            ("fr", "l’hyphénation", vec![4, 7, 9]),
+            ("fr", "d’une", vec![]),
+            // A quotation mark takes no part: `publi-que` would leave a mute syllable by itself.
+            ("fr", "publique’", vec![2]),
+            ("fr", "'montagnes'", vec![4]),
+            ("fr", "hyphe\u{301}nation", vec![2, 6, 8]),
+            ("nl", "programma's", vec![3, 7]),
+            ("nl", "programma’s", vec![3, 7]),
+            ("nl", "'programma", vec![4, 8]),
+            ("es", "tipografi\u{301}a", vec![2, 4, 7]),
+        ] {
+            assert_eq!(hyphen_points_for_language(word, &open(), Some(tag)), points, "{tag}: {word}");
+        }
+    }
+
+    /// Dutch writes `co-ordinatie` for a broken `coördinatie`: with only a hyphen to add, there is
+    /// no break before a letter with a diaeresis, composed or not.
+    #[test]
+    fn dutch_words_do_not_break_before_a_diaeresis() {
+        for (word, points) in
+            [("coördinatie", vec![4, 6, 8]), ("coo\u{308}rdinatie", vec![5, 7, 9]), ("patiënten", vec![2, 6]), ("tweeëntwintig", vec![6, 10])]
+        {
+            assert_eq!(hyphen_points_for_language(word, &open(), Some("nl")), points, "{word}");
+        }
+    }
+
+    /// The paragraph's limits and the Preferences exceptions apply to the bundled languages.
+    #[test]
+    fn limits_and_exceptions_apply_in_the_bundled_languages() {
+        let d = HyphenationOptions::default();
+        assert_eq!(hyphen_points_for_language("typographie", &d, Some("fr")), vec![4, 7]);
+        assert_eq!(hyphen_points_for_language("Typographie", &d, Some("fr")), vec![4, 7]);
+        assert!(hyphen_points_for_language("TYPOGRAPHIE", &d, Some("fr")).is_empty(), "all capitals");
+        assert!(hyphen_points_for_language("typographie", &HyphenationOptions { words_longer_than: 11, ..d.clone() }, Some("fr")).is_empty());
+        assert_eq!(hyphen_points_for_language("l’Argentine", &d, Some("fr")), vec![4, 7]);
+        assert!(hyphen_points_for_language("L’ARGENTINE", &d, Some("fr")).is_empty(), "all capitals");
+        let lowercase_only = HyphenationOptions { capitalized: false, ..d.clone() };
+        for word in ["Typographie", "l’Argentine", "'Typographie'"] {
+            assert!(hyphen_points_for_language(word, &lowercase_only, Some("fr")).is_empty(), "{word}");
+        }
+        assert_eq!(hyphen_points_for_language("l’argentine", &lowercase_only, Some("fr")), vec![4, 7]);
+        with_exceptions("typographie, desar-rollo", || {
+            assert!(hyphen_points_for_language("typographie", &d, Some("fr")).is_empty());
+            assert_eq!(hyphen_points_for_language("desarrollo", &d, Some("es")), vec![5]);
+        });
+        // An exception's points stay where the letter limits and the capitals rule allow none.
+        with_exceptions("t-ypographie", || {
+            assert_eq!(hyphen_points_for_language("TYPOGRAPHIE", &d, Some("fr")), vec![1]);
+        });
+        // Quotation marks around a word count toward no limit and don't hide an exception.
+        assert_eq!(hyphen_points_for_language("'typographie'", &d, Some("fr")), vec![5, 8]);
+        assert!(hyphen_points_for_language("’typographie’", &HyphenationOptions { words_longer_than: 11, ..d.clone() }, Some("fr")).is_empty());
+        assert_eq!(hyphen_points_for_language("'typography'", &d, Some("en-US")), vec![5, 8]);
+        with_exceptions("desar-rollo", || {
+            assert_eq!(hyphen_points_for_language("'desarrollo'", &d, Some("es")), vec![6]);
+        });
+        // Nor does an elided article: an exception and an acronym keep their own rule after one.
+        with_exceptions("argentine, typo-graphie", || {
+            assert!(hyphen_points_for_language("l’argentine", &d, Some("fr")).is_empty());
+            assert_eq!(hyphen_points_for_language("l’Typographie", &d, Some("fr")), vec![6]);
+        });
+        // A point an exception marks between a letter and its combining accent is dropped.
+        with_exceptions("hyphe-\u{301}-nation", || {
+            for tag in bundled::TAGS {
+                assert_eq!(hyphen_points_for_language("hyphe\u{301}nation", &d, Some(tag)), vec![6], "{tag}");
+                assert_eq!(hyphen_points_for_language("l’hyphe\u{301}nation", &d, Some(tag)), vec![8], "{tag}");
+            }
+        });
+        assert!(hyphen_points_for_language("l’UNICEF", &d, Some("fr")).is_empty());
+        assert!(hyphen_points_for_language("d'INTERPOL", &d, Some("fr")).is_empty());
+        // A word past the pattern reader's limit stays whole.
+        assert!(hyphen_points_for_language(&"ti".repeat(5000), &d, Some("es")).is_empty());
     }
 
     /// A decomposed word breaks as its composed spelling does, at the matching characters, and a
@@ -443,16 +673,16 @@ mod tests {
         with_hyphenation_exceptions_for_test(source, f);
     }
 
-    /// English and Indic languages accept regional tags; unknown languages have no patterns.
+    /// Languages with break points accept regional tags; unknown languages have no patterns.
     #[test]
     fn supported_languages_have_break_points() {
         for l in [None, Some("en-US"), Some("en-GB"), Some("EN-gb"), Some("en")] {
             assert!(language_has_patterns(l), "{l:?}");
         }
-        for l in [Some("fr"), Some("es"), Some("hr"), Some("cs"), Some("nl"), Some("eng"), Some("x-unknown"), Some(""), Some("é")] {
+        for l in [Some("ca"), Some("sv"), Some("hr"), Some("cs"), Some("nb"), Some("fil"), Some("eng"), Some("x-unknown"), Some(""), Some("é")] {
             assert!(!language_has_patterns(l), "{l:?}");
         }
-        for l in ["bg", "tr", "ru", "BG-bg", "tr-CY", "ru-RU"] {
+        for l in ["bg", "tr", "ru", "BG-bg", "tr-CY", "ru-RU", "fr", "es", "nl", "da", "fi", "FR-ca", "es-419"] {
             assert!(language_has_patterns(Some(l)), "{l}");
         }
         for (l, embedded) in [("de", Patterns::de()), ("pl", Patterns::pl()), ("pt", Patterns::pt()), ("it", Patterns::it())] {
@@ -532,6 +762,50 @@ mod tests {
         with_exceptions("किकिकिकि", || {
             assert!(hyphen_points_for_language("किकिकिकि", &opts, Some("hi")).is_empty());
         });
+    }
+
+    /// Every language takes break points from an installed pack's patterns but English, the
+    /// languages with patterns bundled here and the others that break between aksharas. Before the
+    /// index is read, only four languages' packs are known to have patterns.
+    #[test]
+    fn a_language_without_bundled_patterns_or_akshara_rules_reads_a_packs_patterns() {
+        for tag in ["de", "de-CH", "PL-pl", "pt", "pt-PT", "pt_BR", "it"] {
+            assert!(language_reads_pack_patterns(Some(tag)), "{tag}");
+            assert!(language_pack_has_patterns(Some(tag)), "{tag}");
+        }
+        for tag in ["bg", "tr-TR", "ru", "sv", "ca-ES", "sr-Latn", "uk", "ar", "ks", "sa-Latn"] {
+            assert!(language_reads_pack_patterns(Some(tag)), "{tag}");
+            assert!(!language_pack_has_patterns(Some(tag)), "{tag}");
+        }
+        for tag in [None, Some("en-US"), Some("en_GB"), Some("hi"), Some("bn-IN"), Some("x-none"), Some("")] {
+            assert!(!language_reads_pack_patterns(tag), "{tag:?}");
+            assert!(!language_pack_has_patterns(tag), "{tag:?}");
+        }
+        // The languages broken between aksharas when written in Devanagari.
+        for tag in ["sa", "ne", "kok", "mai", "bho", "ks-Deva"] {
+            assert!(!language_reads_pack_patterns(Some(tag)), "{tag}");
+            assert!(!language_pack_has_patterns(Some(tag)), "{tag}");
+        }
+        for tag in bundled::TAGS {
+            assert!(!language_reads_pack_patterns(Some(tag)), "{tag}");
+        }
+    }
+
+    /// A tag's subtags may be separated by `_` too.
+    #[test]
+    fn a_tag_with_underscores_selects_its_language() {
+        assert_eq!(hyphen_points_for_language("kardeş", &open(), Some("tr_TR")), vec![3]);
+        assert_eq!(hyphen_points_for_language("किकिकिकि", &open(), Some("hi_IN")), vec![2, 4, 6]);
+        assert_eq!(hyphen_points_for_language("typography", &HyphenationOptions::default(), Some("en_US")), vec![4, 7]);
+    }
+
+    /// A word in capitals stays whole with an apostrophe in it, as it does without one.
+    #[test]
+    fn capitals_with_an_apostrophe_stay_whole() {
+        for word in ["ANKARA'DAN", "ANKARA’DAN"] {
+            assert!(hyphen_points_for_language(word, &open(), Some("tr")).is_empty(), "{word}");
+        }
+        assert_eq!(hyphen_points_for_language("Ankara’dan", &open(), Some("tr")), vec![2, 4]);
     }
 
     /// Sanskrit stays selectable but has no automatic rules until allowlisted patterns exist.
