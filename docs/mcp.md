@@ -23522,7 +23522,9 @@ patterns, which hyphenate without a pack and do not read a pack's patterns, and 
   and type in its language hyphenates with its patterns, if it has any, within the paragraph's hyphenation settings.
   Type tagged with a region reads that region's pack first (`de-AT` reads `de-at`). A word with a letter that its
   patterns don't have goes on to the pack without the region, which keeps the script of the tag (`sv-FI` reads `sv`
-  next, and `sr-Latn-RS` reads `sr-latn`, not `sr`). When no installed pack has its letters, or none has patterns,
+  next, and `sr-Latn-RS` reads `sr-latn`, not `sr`). In German, Polish, Portuguese, Italian, Croatian, Czech,
+  Indonesian, Turkish, Bulgarian and Russian it goes on to the pack for the language alone, whatever script the tag
+  names (`de-Latn-AT` reads `de` after `de-latn-at`). When no installed pack has its letters, or none has patterns,
   VectorCraft's own rules apply to it in Bulgarian, Turkish and Russian, and its own patterns in German, Italian, Polish
   and Portuguese in builds that embed them; in the other languages that read a pack it stays whole. English,
   French, Spanish, Dutch, Danish, Finnish, Hindi, Marathi, Gujarati, Bengali, Punjabi, Tamil, Telugu, Kannada,
