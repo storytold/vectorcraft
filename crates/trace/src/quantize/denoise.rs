@@ -448,6 +448,7 @@ mod tests {
         // The brown speck has 11 pixel edges against the ground and 1 against the ink: 1 < 0.1 × 11.
         let out = denoised_nearest(&labels, w, h, 15);
         assert_eq!(out[11 * w + 11], 0);
+        // test-lint: allow all-unguarded the slice holds the 16 pixels of the line
         assert!(out[10 * w + 13..10 * w + 29].iter().all(|&l| l == 1), "the line stays");
     }
 

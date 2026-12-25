@@ -13,7 +13,7 @@ use std::sync::Arc;
 use craft_geom::Rect;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use vectorcraft_doc::{Artboard, Guide, NodeId, TypeFragment, Unit};
+use vectorcraft_doc::{Artboard, CanvasKind, Guide, NodeId, TypeFragment, Unit};
 
 #[cfg(feature = "craft-objects")]
 use craft_objects::Report;
@@ -56,6 +56,9 @@ struct Side {
     colors_converted: bool,
     units: Unit,
     type_range: Option<TypeFragment>,
+    /// Standard in a copy from a version that did not write it.
+    #[serde(default)]
+    source_canvas: CanvasKind,
 }
 
 /// Returning an error stops serialization instead of allocating data that the clipboard must drop.
@@ -119,6 +122,7 @@ impl Clipboard {
             colors_converted: self.colors_converted,
             units: self.units,
             type_range: self.type_range.as_deref().cloned(),
+            source_canvas: self.source_canvas,
         };
         let mut out = ClipboardWriter { bytes: Vec::new(), max_bytes };
         out.write_all(&[0; HEADER]).ok()?;
@@ -162,8 +166,21 @@ impl Clipboard {
         let doc_len = usize::try_from(doc_len).map_err(|_| bad(CMD, "the copy is cut short"))?;
         let doc = rest.get(..doc_len).ok_or_else(|| bad(CMD, "the copy is cut short"))?;
         let side: Side = serde_json::from_slice(side).map_err(|e| bad(CMD, e.to_string()))?;
+        let fonts = crate::cmd::fonts::generation();
         let file = vectorcraft_format::load_file_capped(doc, MAX_DOCUMENT).map_err(|e| bad(CMD, e.to_string()))?;
-        let d = file.doc;
+        let mut d = file.doc;
+        // An Auto Size frame grows within the limit of the canvas it was copied from.
+        if side.source_canvas == CanvasKind::Infinite {
+            d.canvas = CanvasKind::Infinite;
+        }
+        // The copy stores no bounds for its type, which a paste centers on. The type keeps its wrap
+        // shapes: the copy holds objects of several layers in one.
+        {
+            let own = d.composite_fonts.clone();
+            let _fonts = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&own);
+            crate::Session::refresh_text_bounds_keeping_wrap(&mut d, false);
+        }
+        d.type_measured.set(fonts);
         let symbol_options = side.symbol_options.into_iter().map(|name| (SymbolOptions::of(&d, &name), name)).map(|(o, n)| (n, o)).collect();
         let here = Clipboard {
             images: d.images.clone(),
@@ -177,7 +194,10 @@ impl Clipboard {
             source_profiles: side.source_profiles,
             colors_converted: side.colors_converted,
             units: side.units,
+            dont_fill_open_paths: d.setup.dont_fill_open_paths,
             type_range: side.type_range.map(Arc::new),
+            type_measured: d.type_measured.clone(),
+            source_canvas: side.source_canvas,
             ..Clipboard::default()
         };
         Ok(here.with_document(&d))
@@ -258,6 +278,7 @@ mod tests {
             source_doc: Some(3),
             source_profiles: Some(["sRGB".into(), "FOGRA39".into()]),
             units: Unit::Millimeters,
+            source_canvas: CanvasKind::Infinite,
             ..Clipboard::default()
         }
     }

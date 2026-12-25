@@ -1,10 +1,10 @@
-use super::convert::{aff, bezpath, blend, clip_shapes, drawn_ellipse, gradient_stops, is_plain, made_up, rule, uncut, unique_name, without_ids};
+use super::convert::{aff, bezpath, blend, clip_shapes, drawn_ellipse, gradient_stops, made_up, only_clips, rule, uncut, unique_name, without_ids};
 use super::layers::filter_names;
-use super::prepass::{Label, link};
+use super::prepass::{Label, UNCLIPPED, link};
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BlendMode, Color, Dash, FillLayer, FillRule, Gradient, GradientGeom, GradientKind, GradientPaint,
     GradientStop, ImageBlob, ImageObject, Importer, LineCap, LineJoin, Node, NodeId, NodeKind, Paint, PathData, PatternDef, Point, Rect, Reuse,
-    StrokeLayer, Vec2, fnv1a, fx, shapes, text, vector_effect,
+    StrokeLayer, Vec2, fnv1a, fx, shapes, text, uneven_stroke, vector_effect,
 };
 use crate::SvgError;
 use craft_svg::tree::usvg;
@@ -36,6 +36,20 @@ fn linked_key(bytes: &[u8], path: &str) -> String {
     format!("img-{:016x}-{}", fnv1a(bytes), vectorcraft_doc::links::hash_bytes(path.as_bytes()))
 }
 
+/// Does making the paints of `n` white ([`vectorcraft_doc::node::whiten`]) make all it draws white?
+/// Images, patterns, symbols, type (it may have color glyphs) and effects keep their colors, and
+/// some blend modes make white art dark.
+fn can_whiten(n: &Node) -> bool {
+    let kind = match &n.kind {
+        NodeKind::Group { children, .. } => children.iter().all(|c| can_whiten(c)),
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => true,
+        _ => false,
+    };
+    kind && n.blend == BlendMode::Normal
+        && n.appearance.effects.is_empty()
+        && n.appearance.items.iter().all(|i| !matches!(i.paint(), Paint::Pattern { .. }))
+}
+
 impl Importer {
     pub(super) fn warn(&mut self, s: String) {
         if !self.warnings.contains(&s) {
@@ -47,7 +61,7 @@ impl Importer {
     /// it as it is (but for a transform) and isn't a text.
     pub(super) fn wrapper<'g>(&self, g: &'g usvg::Group) -> Option<&'g usvg::Group> {
         match g.children() {
-            [usvg::Node::Group(w)] if w.id().is_empty() && is_plain(w) && self.text_slot(w).is_none() => Some(w),
+            [usvg::Node::Group(w)] if w.id().is_empty() && self.is_plain(w) && self.text_slot(w).is_none() => Some(w),
             _ => None,
         }
     }
@@ -150,6 +164,49 @@ impl Importer {
         }
     }
 
+    /// The clip path of `g`, unless it only marks the group ([`UNCLIPPED`]).
+    pub(super) fn clip<'g>(&self, g: &'g usvg::Group) -> Option<&'g usvg::ClipPath> {
+        g.clip_path().filter(|cp| cp.id() != UNCLIPPED)
+    }
+
+    /// Does group `g` leave its art as it is, but for a transform?
+    fn is_plain(&self, g: &usvg::Group) -> bool {
+        self.clip(g).is_none() && only_clips(g)
+    }
+
+    /// Does SVG isolate group `g` for another reason than its `isolation` property
+    /// (<https://www.w3.org/TR/compositing-1/#isolation>)? A transform doesn't, nor does the clip path
+    /// usvg makes for the viewport of an `<svg>`, `<symbol>` or `<marker>`: its id, `clipPath` and a
+    /// number, isn't the file's. usvg gives such an id to a clip path in units of the object's box
+    /// used again, too, but that one has a transform.
+    fn isolates(&self, g: &usvg::Group) -> bool {
+        let is_own = |cp: &usvg::ClipPath| {
+            let made = cp.id().strip_prefix("clipPath").is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()));
+            !made || self.clip_paths.contains(cp.id()) || !cp.transform().is_identity()
+        };
+        let is_marked = g.clip_path().is_some_and(|cp| self.mixing.contains(cp.id()));
+        !is_marked && (!only_clips(g) || g.clip_path().is_some_and(is_own))
+    }
+
+    /// Does something in `g` blend with the art below `g`, unless `g` is isolated?
+    fn blends(&mut self, g: &usvg::Group) -> bool {
+        let at = g as *const usvg::Group as usize;
+        if let Some(found) = self.blending.get(&at) {
+            return *found;
+        }
+        let found = g.children().iter().any(|c| match c {
+            usvg::Node::Group(c) => c.blend_mode() != usvg::BlendMode::Normal || !c.isolate() && !self.isolates(c) && self.blends(c),
+            _ => false,
+        });
+        self.blending.insert(at, found);
+        found
+    }
+
+    /// Is `g` what keeps something in it from blending with the art below `g`?
+    pub(super) fn limits_blending(&mut self, g: &usvg::Group) -> bool {
+        (g.isolate() || self.isolates(g)) && self.blends(g)
+    }
+
     /// A marked group exposed by folding unnamed single-child wrappers. Track the resulting
     /// blend mode so two non-normal blends still keep their intervening group.
     fn exposed_sublayer<'g>(&self, g: &'g usvg::Group, names: &HashSet<&str>) -> Option<(&'g usvg::Group, usvg::BlendMode)> {
@@ -160,7 +217,7 @@ impl Importer {
             return Some((g, g.blend_mode()));
         }
         if !(g.id().is_empty() || made_up(g.id()))
-            || g.clip_path().is_some()
+            || self.clip(g).is_some()
             || g.mask().is_some()
             || self.text_slot(g).is_some()
             || self.data.contains_key(g.id())
@@ -176,7 +233,7 @@ impl Importer {
             return None;
         }
         let (layer, child_blend) = self.exposed_sublayer(child, names)?;
-        if g.blend_mode() != usvg::BlendMode::Normal && child_blend != usvg::BlendMode::Normal
+        if child_blend != usvg::BlendMode::Normal && (g.blend_mode() != usvg::BlendMode::Normal || g.isolate() || self.isolates(g))
             || !g.filters().is_empty() && (child_blend != usvg::BlendMode::Normal || layer.mask().is_some())
         {
             return None;
@@ -191,7 +248,7 @@ impl Importer {
             usvg::Node::Group(g) => {
                 !self.guide_layers.contains(g.id())
                     && !(self.sublayers.contains(g.id()) && names.contains(self.name_of(g.id())))
-                    && g.clip_path().is_none()
+                    && self.clip(g).is_none()
                     && self.text_slot(g).is_none()
                     && g.children().iter().all(|c| self.discarded_guide_sibling(c, names))
             }
@@ -252,6 +309,7 @@ impl Importer {
         // so the real import charges each object once and retains its original finding order.
         self.doc = doc;
         self.warnings.truncate(warnings);
+        self.uneven = uneven_stroke::Uneven::default();
         self.converted_nodes = converted_nodes;
         self.patterns.clear();
         self.symbols.clear();
@@ -304,7 +362,7 @@ impl Importer {
         let mut n = match self.instance(g, acc) {
             Some(n) => n,
             None => {
-                let n = self.group_node(g, acc)?;
+                let n = self.group_node(g, acc, false)?;
                 self.filter_regions(g, acc * aff(g.transform()), n)?
             }
         };
@@ -328,25 +386,39 @@ impl Importer {
         let (mut xf, mut inner) = (ts, g);
         while let [usvg::Node::Group(s)] = inner.children()
             && s.id().is_empty()
-            && is_plain(s)
+            && self.is_plain(s)
             && self.text_slot(s).is_none()
+            && !self.limits_blending(s)
         {
             xf *= aff(s.transform());
             inner = s;
         }
-        let mut kids = self.children(inner, Affine::IDENTITY);
+        let kept = self.uneven.kept();
+        let n = self.instance_of(&sym, g, inner, ts, xf);
+        if n.is_none() {
+            self.uneven.forget_after(kept);
+        }
+        n
+    }
+
+    /// [`Self::instance`] of the symbol `sym` for the `<use>` group `g`, mapped by `ts`: `inner` holds
+    /// the symbol's art, placed by `xf`.
+    fn instance_of(&mut self, sym: &str, g: &usvg::Group, inner: &usvg::Group, ts: Affine, xf: Affine) -> Option<Node> {
+        let outer = self.uneven.enter_symbol(xf);
+        let mut kids = self.shared_children(inner, Affine::IDENTITY);
+        self.uneven.leave(outer);
         let art = match kids.len() {
             0 => return None,
             1 => Arc::unwrap_or_clone(kids.pop()?),
             _ => self.named("", NodeKind::Group { children: kids, clip: false })?,
         };
         // usvg clips a `<use>` of a symbol to its viewport: that only counts when it cuts the art.
-        let whole = g.clip_path().is_none_or(|cp| uncut(cp, ts, &art, xf, &|p, m| self.clip_text(p, m)));
-        let name = match self.symbols.get(&sym) {
+        let whole = self.clip(g).is_none_or(|cp| uncut(cp, ts, &art, xf, &|p, m| self.clip_text(p, m)));
+        let name = match self.symbols.get(sym) {
             Some(made) if whole && made.art == without_ids(&art) && made.reuse.allows(xf) => made.name.clone(),
             Some(_) => return None,
             None => {
-                let base = self.name_of(&sym).to_string();
+                let base = self.name_of(sym).to_string();
                 let names = &self.symbol_names;
                 let name = unique_name(&base, &mut self.symbol_suffixes, |n| names.contains_key(n));
                 let doc = &self.doc;
@@ -355,7 +427,7 @@ impl Importer {
                 self.symbol_names.insert(name.clone(), self.doc.symbols.len());
                 let made = SymbolMade { name: name.clone(), art: without_ids(&art), reuse };
                 self.doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: name.clone(), art: Arc::new(art) });
-                self.symbols.insert(sym, made);
+                self.symbols.insert(sym.to_string(), made);
                 if !whole || !reuse.allows(xf) {
                     return None;
                 }
@@ -395,6 +467,7 @@ impl Importer {
         // A text split into several objects becomes a group of them, named after the element.
         let whole = rest.is_empty();
         let mut skewed = false;
+        let mut off = 0.0f64;
         let mut nodes = Vec::with_capacity(rest.len() + 1);
         for (mut obj, servers) in std::iter::once((obj, servers)).chain(rest) {
             // The scale the type draws at becomes its size (last, below): text space grows by `grow`.
@@ -421,7 +494,11 @@ impl Importer {
                     sl.paint = slot_paint(self, k, ts);
                 }
                 let mut ap = Appearance { items: vec![AppearanceItem::Stroke(sl)], ..Default::default() };
+                if !non_scaling && let Some(st) = ap.stroke() {
+                    off = off.max(uneven_stroke::off_by(obj.xf, st.width, 0.0));
+                }
                 ap.scale_strokes(if non_scaling { self.screen } else { obj.xf.determinant().abs().sqrt() });
+                ap.keep_strokes_in_range();
                 ap.set_contents_at(1);
                 ap
             });
@@ -432,6 +509,7 @@ impl Importer {
             }
             nodes.push(Arc::new(n));
         }
+        self.note_uneven(off, &name);
         if skewed {
             let label = if name.is_empty() || made_up(&name) { "a text".to_string() } else { format!("text '{name}'") };
             self.warn(format!("non-scaling stroke on {label} approximated: the text is stretched or skewed"));
@@ -442,7 +520,9 @@ impl Importer {
         Some(vec![Arc::new(self.named(&name, NodeKind::Group { children: nodes, clip: false })?)])
     }
 
-    fn group_node(&mut self, g: &usvg::Group, acc: Affine) -> Option<Node> {
+    /// The object of group `g`; `image`: it is all an SVG image shows, which is isolated.
+    fn group_node(&mut self, g: &usvg::Group, acc: Affine, image: bool) -> Option<Node> {
+        let limits = if image { self.blends(g) } else { self.limits_blending(g) };
         let ts = acc * aff(g.transform());
         // A text placeholder becomes its text, named after the element (the group stays unnamed).
         let text = self.text(g, ts);
@@ -458,10 +538,18 @@ impl Importer {
             (None, id) => format!("'{id}'"),
         };
         let mask = g.mask().and_then(|m| self.opacity_mask(m, ts, &label));
+        // In a mask, a filter that only makes its art white is left out, the art white instead: the
+        // filter would run each time the mask is drawn (#14052). Not in the art of a symbol or a
+        // pattern the mask shows ([`Self::shared_children`]).
+        let (white, ready) = match g.filters() {
+            [f] if self.in_mask && !is_text && fx::whitens(f) => self.white_children(g, f, ts).map(|(white, children)| (white, Some(children)))?,
+            _ => (false, None),
+        };
         // Blurs, shadows and glows become live effects (see [`fx`]); other filters, and blurs that
         // differ by direction in the document, become Effect › SVG Filters effects that keep their XML.
         let effects = match g.filters() {
             [] => vec![],
+            _ if white => vec![],
             filters => fx::imported(filters, ts, &self.blends, &self.filter_sources).map(|(fx, _)| fx).unwrap_or_else(|| {
                 // usvg wraps a filtered element in a group of its own: name the element then.
                 let on = match g.children() {
@@ -479,11 +567,11 @@ impl Importer {
                 vec![]
             }),
         };
-        let mut children = match text {
-            Some(t) => t,
+        let mut children = match text.or(ready) {
+            Some(c) => c,
             None => self.children(g, ts),
         };
-        let mut n = if let Some(cp) = g.clip_path() {
+        let mut n = if let Some(cp) = self.clip(g) {
             // SVG filters before it clips: the effects go on the art inside the clip.
             if !effects.is_empty() {
                 let mut inner = self.named("", NodeKind::Group { children, clip: false })?;
@@ -498,12 +586,12 @@ impl Importer {
             }
             // An id-less wrapper around a single object (usvg adds these for opacity/transform on
             // shapes): fold its opacity, blend and effects into the object (unless the object
-            // blends or masks before the effects). A text takes its own mask too. A group with
+            // blends or masks before the effects, or the wrapper limits what it blends with). A text takes its own mask too. A group with
             // `data-*` or event attributes of its own stays a group, and keeps them.
             let own = self.data.contains_key(g.id()) || self.events.contains_key(g.id());
             if (is_text || id.is_empty() && mask.is_none() && !own)
                 && children.len() == 1
-                && (g.blend_mode() == usvg::BlendMode::Normal || children[0].blend == BlendMode::Normal)
+                && (g.blend_mode() == usvg::BlendMode::Normal && !limits || children[0].blend == BlendMode::Normal)
                 && (effects.is_empty() || children[0].blend == BlendMode::Normal && children[0].extras().mask.is_none())
                 && let Some(only) = children.pop()
             {
@@ -512,11 +600,14 @@ impl Importer {
                 if g.blend_mode() != usvg::BlendMode::Normal {
                     c.blend = blend(g.blend_mode());
                 }
-                c.isolate |= g.isolate();
+                c.isolate |= g.isolate() || limits;
                 if mask.is_some() {
                     c.extras_mut().mask = mask;
                 }
-                c.appearance.effects.extend(effects);
+                // Even adding nothing would end the sharing of a compound path's appearance.
+                if !effects.is_empty() {
+                    c.appearance.effects.extend(effects);
+                }
                 return Some(c);
             }
             let mut n = self.named(id, NodeKind::Group { children, clip: false })?;
@@ -525,12 +616,37 @@ impl Importer {
         };
         n.opacity = g.opacity().get();
         n.blend = blend(g.blend_mode());
-        n.isolate = g.isolate();
+        n.isolate = g.isolate() || limits;
         n.extras_mut().mask = mask;
         if !is_text && self.sublayers.contains(g.id()) {
             self.sublayer_groups.insert(n.id);
         }
         Some(n)
+    }
+
+    /// The children of group `g`, whose filter `f` only makes art white. True with them white and cut
+    /// to the filter's region; false with them as they are, when their colors aren't all in their
+    /// paints ([`can_whiten`]).
+    fn white_children(&mut self, g: &usvg::Group, f: &usvg::filter::Filter, ts: Affine) -> Option<(bool, Vec<Arc<Node>>)> {
+        let mut children = self.children(g, ts);
+        if children.is_empty() || !children.iter().all(|c| can_whiten(c)) {
+            return Some((false, children));
+        }
+        children.iter_mut().for_each(|c| vectorcraft_doc::node::whiten(Arc::make_mut(c)));
+        let art = match children.len() {
+            1 => Arc::unwrap_or_clone(children.pop()?),
+            _ => self.named("", NodeKind::Group { children, clip: false })?,
+        };
+        Some((true, vec![Arc::new(self.region_clipped(art, f.rect(), ts)?)]))
+    }
+
+    /// The children of `g` as the art of a symbol or a pattern: art outside the mask may show it
+    /// too, so it isn't made for the mask.
+    fn shared_children(&mut self, g: &usvg::Group, acc: Affine) -> Vec<Arc<Node>> {
+        let in_mask = std::mem::take(&mut self.in_mask);
+        let children = self.children(g, acc);
+        self.in_mask = in_mask;
+        children
     }
 
     /// `n`, made of group `g` (whose user space `ts` maps to the document), clipped to the regions
@@ -611,7 +727,9 @@ impl Importer {
         {
             nodes = rest;
         }
+        let outer = std::mem::replace(&mut self.in_mask, true);
         let mut children: Vec<Arc<Node>> = nodes.iter().filter_map(|c| self.node(c, ts)).map(Arc::new).collect();
+        self.in_mask = outer;
         if m.kind() == usvg::MaskType::Alpha {
             children.iter_mut().for_each(|c| vectorcraft_doc::node::whiten(Arc::make_mut(c)));
             let mut image = false;
@@ -661,20 +779,32 @@ impl Importer {
     }
 
     /// Put `art` in layer `l` at `index` (at most its end) unclipped: a clipping mask on the layer
-    /// becomes a clip group in it, holding the art it clipped. The layer's ruler guides stay last,
-    /// outside the clip group.
+    /// becomes a clip group in it, holding the art it clipped. So does the isolation of a layer whose art
+    /// blends, when `art` blends too (with the layers below) or goes under it. The layer's ruler guides stay last,
+    /// outside the group.
     pub(super) fn add_unclipped(&mut self, l: &mut Node, index: usize, art: Vec<Arc<Node>>) {
         if art.is_empty() {
             return;
         }
-        if let NodeKind::Layer { children, clip: clip @ true, .. } = &mut l.kind {
-            *clip = false;
-            let mut clipped = std::mem::take(children);
-            let guides = clipped.split_off(Node::guide_run_start(&clipped));
-            if let Some(group) = self.named("", NodeKind::Group { children: clipped, clip: true }) {
+        let blends = |art: &[Arc<Node>]| Node::children_blend(art, &mut |n| n.blends_through());
+        // With nothing that blends in the layer, its isolation changes nothing.
+        let isolate = std::mem::take(&mut l.isolate);
+        let limits = isolate && l.children().is_some_and(|own| blends(own));
+        // Under the layer's own art, `art` would be what that blends with.
+        let apart = limits && (index == 0 || blends(&art));
+        if let NodeKind::Layer { children, clip, .. } = &mut l.kind
+            && (*clip || apart)
+        {
+            let clip = std::mem::take(clip);
+            let mut own = std::mem::take(children);
+            let guides = own.split_off(Node::guide_run_start(&own));
+            if let Some(mut group) = self.named("", NodeKind::Group { children: own, clip }) {
+                group.isolate = isolate;
                 children.push(Arc::new(group));
             }
             children.extend(guides);
+        } else {
+            l.isolate = isolate && !blends(&art);
         }
         if let Some(ch) = l.children_mut() {
             let i = index.min(Node::guide_run_start(ch));
@@ -734,7 +864,7 @@ impl Importer {
         let mut m = ts * aff(cp.transform());
         let mut kids = cp.root().children();
         while let [usvg::Node::Group(g)] = kids
-            && g.clip_path().is_none()
+            && self.clip(g).is_none()
         {
             m *= aff(g.transform());
             kids = g.children();
@@ -814,12 +944,16 @@ impl Importer {
         let r = pt.rect();
         let xf = m * aff(pt.transform()) * Affine::translate((r.x() as f64, r.y() as f64));
         let key = Arc::as_ptr(pt) as usize;
-        if let Some(name) = self.patterns.get(&key) {
-            return Paint::Pattern { pattern: name.clone(), xf };
+        self.uneven.place_pattern(key, xf);
+        if let Some(made) = self.patterns.get(&key) {
+            return made.clone().map_or(Paint::None, |pattern| Paint::Pattern { pattern, xf });
         }
         let tile = Rect::new(0.0, 0.0, r.width() as f64, r.height() as f64);
-        let content = self.children(pt.root(), aff(pt.root().transform()));
+        let outer = self.uneven.enter_pattern(key);
+        let content = self.shared_children(pt.root(), aff(pt.root().transform()));
+        self.uneven.leave(outer);
         if content.is_empty() {
+            self.patterns.insert(key, None);
             return Paint::None;
         }
         let clip =
@@ -835,8 +969,15 @@ impl Importer {
         let mut def = PatternDef::new(&name, vec![Arc::new(art)]);
         def.tile = tile;
         self.doc.patterns.push(def);
-        self.patterns.insert(key, name.clone());
+        self.patterns.insert(key, Some(name.clone()));
         Paint::Pattern { pattern: name, xf }
+    }
+
+    /// Keep a stroke that its mean width puts `off` from where SVG draws it ([`uneven_stroke`]), of the
+    /// object with element id `id`.
+    fn note_uneven(&mut self, off: f64, id: &str) {
+        let name = Some(id).filter(|id| !id.is_empty() && !made_up(id)).map(|id| self.name_of(id).to_string());
+        self.uneven.note(off, name);
     }
 
     /// The fill and stroke of `p` mapped by `m`.
@@ -854,7 +995,17 @@ impl Importer {
         if let Some(s) = p.stroke() {
             // A non-scaling stroke is as wide on screen whatever `m` does: the path takes `m`, so a
             // stroke of that width in the document is exact.
-            let scale = if self.non_scaling.contains(p.id()) { self.screen } else { m.determinant().abs().sqrt() };
+            let scale = if self.non_scaling.contains(p.id()) {
+                self.screen
+            } else {
+                // One that asked not to scale has a warning of its own ([`vector_effect::find`]). Rounding
+                // alone makes no scale uneven.
+                if !self.non_scaling_lost.contains(p.id()) && uneven_stroke::off_by(m, 2.0, 0.0) > 1e-6 * uneven_stroke::mean(m) {
+                    let dash = if s.dasharray().is_some() { uneven_stroke::longest_dash(s, &bezpath(p.data(), Affine::IDENTITY), m) } else { 0.0 };
+                    self.note_uneven(uneven_stroke::off_by(m, s.width().get().into(), dash), p.id());
+                }
+                m.determinant().abs().sqrt()
+            };
             let paint = self.paint(s.paint(), m);
             let mut sl = StrokeLayer::new(paint, s.width().get() as f64 * scale);
             sl.opacity = s.opacity().get();
@@ -876,6 +1027,7 @@ impl Importer {
                     align_corners: false,
                 });
             }
+            sl.keep_in_range();
             stroke = Some(AppearanceItem::Stroke(sl));
         }
         let items = match p.paint_order() {
@@ -886,7 +1038,9 @@ impl Importer {
     }
 
     fn path(&mut self, p: &usvg::Path, acc: Affine) -> Option<Node> {
-        if !p.is_visible() {
+        // usvg calls a path without fill and stroke invisible. Files use such paths as frames and guides,
+        // so only the ones our export marked are objects.
+        if !p.is_visible() && !(p.fill().is_none() && p.stroke().is_none() && self.unpainted.contains(p.id())) {
             return None;
         }
         let ellipse = if self.ellipses.contains(p.id()) { drawn_ellipse(p.data()) } else { None };
@@ -999,13 +1153,34 @@ impl Importer {
             std::mem::take(&mut self.uses),
             std::mem::take(&mut self.labels),
             std::mem::take(&mut self.non_scaling),
+            std::mem::take(&mut self.non_scaling_lost),
             std::mem::take(&mut self.data),
             std::mem::take(&mut self.events),
+            std::mem::take(&mut self.foreign),
             std::mem::take(&mut self.ellipses),
+            std::mem::take(&mut self.unpainted),
+            std::mem::take(&mut self.mixing),
+            std::mem::take(&mut self.clip_paths),
             std::mem::take(&mut self.filter_sources),
         );
-        let art = self.group_node(tree.root(), acc);
-        (self.links, self.hidden, self.uses, self.labels, self.non_scaling, self.data, self.events, self.ellipses, self.filter_sources) = outer;
+        super::files::Groups { mixing: self.mixing, clip_paths: self.clip_paths } = self.files.groups(tree);
+        let art = self.group_node(tree.root(), acc, true);
+        (
+            self.links,
+            self.hidden,
+            self.uses,
+            self.labels,
+            self.non_scaling,
+            self.non_scaling_lost,
+            self.data,
+            self.events,
+            self.foreign,
+            self.ellipses,
+            self.unpainted,
+            self.mixing,
+            self.clip_paths,
+            self.filter_sources,
+        ) = outer;
         art
     }
 }
@@ -1041,6 +1216,8 @@ mod tests {
             files: Files::default(),
             image_keys: HashMap::new(),
             non_scaling: HashSet::new(),
+            non_scaling_lost: HashSet::new(),
+            uneven: super::uneven_stroke::Uneven::default(),
             data: HashMap::new(),
             events: HashMap::new(),
             foreign: HashMap::new(),
@@ -1049,11 +1226,16 @@ mod tests {
             guide_layers: HashSet::new(),
             filter_clips: HashSet::new(),
             ellipses: HashSet::new(),
+            mixing: HashSet::new(),
+            clip_paths: HashSet::new(),
+            unpainted: HashSet::new(),
+            blending: HashMap::new(),
             screen: 1.0,
             converted_nodes: 0,
             max_nodes: 1000,
             error: None,
             nested_svg_images: crate::MAX_NESTED_SVG_IMAGES,
+            in_mask: false,
             wanted: HashSet::new(),
             found: HashMap::new(),
         };
@@ -1250,6 +1432,73 @@ mod tests {
         assert!(blob.cmyk().is_some(), "stored with its inks");
         assert_eq!(objects[0].key, format!("img-{:016x}", fnv1a(&blob.bytes)));
         assert!(objects.iter().all(|o| o.key == objects[0].key));
+    }
+
+    /// A CMYK TIFF without the memory for its inks is left out, not shown as RGB without them.
+    #[test]
+    fn a_cmyk_image_without_the_memory_for_its_inks_is_left_out() {
+        let href = data_url("image/tiff", &cmyk_tiff([255, 0, 0, 0]));
+        let svg = svg_of(&format!(r#"<image href="{href}" width="10" height="10"/><rect width="5" height="5"/>"#));
+        let read = |room| {
+            let (doc, warnings) =
+                vectorcraft_doc::cmyk::with_image_room(room, || crate::import::import(&svg, &crate::ImportOptions::default(), crate::MAX_NODES))
+                    .unwrap();
+            let kept = image_objects(&doc).iter().map(|o| doc.images[&o.key].is_cmyk()).collect::<Vec<_>>();
+            let noted = warnings.iter().any(|w| w == "images were left out: they are too large for the available memory");
+            (kept, noted, doc.node_count())
+        };
+        let (left_out, noted, nodes) = read(3);
+        assert!(left_out.is_empty(), "{left_out:?}");
+        assert!(noted, "with a warning");
+        assert!(nodes >= 2, "the rectangle after it is read");
+        let (kept, noted, _) = read(usize::MAX);
+        assert_eq!(kept, [true], "with the memory, it keeps its inks");
+        assert!(!noted, "and nothing is left out");
+    }
+
+    /// Without the memory for its pixels, a CMYK or a fax TIFF an SVG holds is left out, and one
+    /// it links to is a placeholder whose warning says it is too large, not that VectorCraft
+    /// doesn't read it. A damaged fax TIFF isn't called too large.
+    #[test]
+    fn a_tiff_without_the_memory_for_its_pixels_is_called_too_large_linked_or_not() {
+        const LEFT_OUT: &str = "images were left out: they are too large for the available memory";
+        const TOO_LARGE: &str = "linked image 'a.tif' is too large for the available memory: a placeholder keeps its place until it is relinked";
+        const NOT_READ: &str = "linked image 'a.tif' is not an image VectorCraft reads: a placeholder keeps its place until it is relinked";
+        // For each image imported, is it a placeholder?; and the warnings about images not shown.
+        let import = |file: &[u8], linked: bool, room: usize| {
+            let href = if linked { "a.tif".to_string() } else { data_url("image/tiff", file) };
+            let svg = svg_of(&format!(r#"<image href="{href}" width="10" height="10"/><rect width="5" height="5"/>"#));
+            let read = |path: &str| path.ends_with("a.tif").then(|| (file.to_vec(), vectorcraft_doc::LinkInfo::new(path)));
+            let opts = crate::ImportOptions { folder: Some("/f"), read: Some(&read) };
+            let (doc, mut warnings) = vectorcraft_doc::cmyk::with_image_room(room, || crate::import::import(&svg, &opts, crate::MAX_NODES)).unwrap();
+            warnings.retain(|w| w.contains("left out") || w.contains("placeholder"));
+            (image_objects(&doc).iter().map(|o| doc.images[&o.key].is_proxy()).collect::<Vec<_>>(), warnings)
+        };
+        let rows = [vec![true, false], vec![false, true]];
+        let fax = vectorcraft_testkit::tiff::group3(&vectorcraft_testkit::tiff::Group3 {
+            rows: &rows,
+            compression: 2,
+            t4_options: 0,
+            photometric: 0,
+            fill_order: 1,
+            rows_per_strip: 2,
+            tile: None,
+            rtc: false,
+        });
+        // The bytes of the largest buffer: 4 inks of one pixel, and the RGBA of 2 × 2 pixels.
+        for (what, file, need) in [("CMYK", cmyk_tiff([255, 0, 0, 0]), 4), ("fax", fax.clone(), 16)] {
+            assert_eq!(import(&file, false, need - 1), (vec![], vec![LEFT_OUT.to_string()]), "{what}: held");
+            assert_eq!(import(&file, true, need - 1), (vec![true], vec![TOO_LARGE.to_string()]), "{what}: linked");
+            for linked in [false, true] {
+                assert_eq!(import(&file, linked, usize::MAX), (vec![false], vec![]), "{what}: read with the memory, linked: {linked}");
+            }
+        }
+        // StripByteCounts is the ninth entry, its value at offset 114: the strip has no data.
+        let mut damaged = fax;
+        assert_eq!(damaged[106..108], 279u16.to_le_bytes(), "StripByteCounts");
+        damaged[114..118].fill(0);
+        assert_eq!(import(&damaged, false, usize::MAX), (vec![], vec![]), "damaged: held");
+        assert_eq!(import(&damaged, true, usize::MAX), (vec![true], vec![NOT_READ.to_string()]), "damaged: linked");
     }
 
     /// This thread's CPU time in seconds where the system reports it, else the time since a first

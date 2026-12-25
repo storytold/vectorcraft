@@ -33,7 +33,7 @@ use vectorcraft_text::edit;
 use super::super::{Host, Item, edit_item, ends_run, with_doc};
 use super::edits::{Whole, copied, note, pasted, whole};
 use super::selection::{Others, Picked, Reach, current, hold};
-use super::threads::frame_spans;
+use super::threads::spans_of;
 use super::{How, STALE_RANGE, refuse_protected, text_of};
 use crate::{Clipboard, NodeId};
 
@@ -100,7 +100,7 @@ fn replace(h: &Host, q: &Picked, with: With) -> Done<()> {
     let (frame, a, b, others) = match q.reach {
         Reach::Frame { frame, start, end } => (frame, start, end, Vec::new()),
         Reach::Story { frame, end } => {
-            let spans = with_doc(h, doc, |_, st| frame_spans(st, &w.frames));
+            let spans = with_doc(h, doc, |_, st| spans_of(st, &w.frames));
             let others: Vec<NodeId> = spans.into_iter().filter(|&(f, x, y)| f != frame && x < y).map(|(f, ..)| f).collect();
             (frame, 0, end, others)
         }

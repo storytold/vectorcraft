@@ -263,7 +263,7 @@ impl Session {
         if self.depth == 0
             && let Some(uid) = self.active().map(|st| st.uid)
             && self.font_reflow_selection_lost.contains(&uid)
-            && (matches!(id, "text.rescanFonts" | "text.addFontFiles")
+            && (crate::refreshes_fonts(id)
                 || (font_warning_revision != self.active().map(|st| (st.uid, st.revision)) && find_command(id).is_some_and(|spec| spec.journal)))
             && let Ok(Value::Object(fields)) = &mut r
         {
@@ -646,7 +646,7 @@ impl Session {
         }
         let journaled = spec.journal || (self.depth == 0 && std::mem::take(&mut self.journal_query));
         let typing = cmd::typing_in_progress(self);
-        let unchanged_settings = unchanged_font_settings(id, &r);
+        let unchanged_settings = unchanged_font_settings(id, &r) || (id == cmd::newtype::ID && cmd::newtype::only_reads(params));
         // Selecting the typed text must leave its pending preview intact. Every other journaled
         // command is recorded, including commands that only change defaults or preferences.
         if journaled
@@ -873,10 +873,15 @@ impl Session {
             // Live Paint Bucket kept the command to the defaults although the params gave `false`.
             // So do a noted `editing` (the text frame Select All selected) and `commands`
             // (the steps a batch preview or shape trail ran, with their resolved params).
+            // A noted `keep` replaces the given one whole: a patch beneath a drag adds to it what
+            // the drag changed.
             // An object noted for an object the params give (`effect.apply`'s `params`) is merged
             // by the same rule, so the keys the command filled in stay.
             Value::Object(m) if !note.is_empty() => {
                 for (k, v) in m {
+                    if k == "keep" && note.contains_key(k) {
+                        continue;
+                    }
                     if let (Some(Value::Object(resolved)), Value::Object(given)) = (note.get_mut(k), v) {
                         for (gk, gv) in given {
                             if !gv.is_null() || !resolved.contains_key(gk) {

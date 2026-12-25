@@ -13,6 +13,7 @@ use egui_kittest::Harness;
 use serde_json::json;
 use vectorcraft_engine::Session;
 use vectorcraft_plugins::{registry, wat as tpl};
+use vectorcraft_tools::{PointerEvent, PointerKind};
 
 use super::plugins::{approve, window};
 use crate::dialogs::plugin::InstallPrompt;
@@ -236,6 +237,49 @@ fn a_heavy_filter_s_result_needs_the_document_as_it_was() {
     assert_eq!(app.ui.status, format!("“Test {id}” finished, but the document or the plug-in changed meanwhile: run it again"));
 }
 
+/// Draws and selects 40 overlapping squares and points the Shape Builder at an overlap, so that
+/// [`click_overlap`] merges them on another thread.
+fn point_at_overlap(app: &mut VectorcraftApp) {
+    let ids: Vec<_> = (0..40)
+        .map(|k| app.run("shape.rectangle", json!({"x": f64::from(k) * 10.0, "y": 0, "width": 20, "height": 20})).unwrap()["id"].clone())
+        .collect();
+    app.run("select.set", json!({ "ids": ids })).unwrap();
+    let v = app.view_info();
+    app.session.select_tool("shapeBuilder", v).unwrap();
+    app.session.pointer(&PointerEvent::new(PointerKind::Move, 15.0, 10.0), v).unwrap();
+    app.session.tool_poll(v, true).unwrap();
+}
+
+/// Clicks the overlap of [`point_at_overlap`]: the merge is being computed on another thread, and
+/// the document is as it was.
+fn click_overlap(app: &mut VectorcraftApp) {
+    let v = app.view_info();
+    let revision = app.session.doc().unwrap().revision;
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        app.session.pointer(&PointerEvent::new(kind, 15.0, 10.0), v).unwrap();
+    }
+    assert!(app.session.tool_editing(), "the merge is being computed");
+    assert_eq!(app.session.doc().unwrap().revision, revision, "the merge is not applied yet");
+}
+
+/// An edit the active tool still computes on another thread (a Shape Builder merge) when a run ends
+/// goes first, and the run was not given it: its result does not apply, and the filter does not run
+/// again on what the edit left.
+#[test]
+fn a_heavy_filter_s_result_does_not_apply_after_the_tool_edit_in_progress() {
+    let (mut h, jobs) = held_window();
+    let app = h.state_mut();
+    let id = "test.ui.heavy.tooledit";
+    install(app, id, 1, "{}");
+    point_at_overlap(app);
+    assert_eq!(app.run("plugin.dialog", json!({"id": id})).unwrap()["background"], true);
+    click_overlap(app);
+    finish_held(app, &jobs);
+    assert!(!app.session.tool_editing(), "the merge applied");
+    assert_eq!(app.session.doc().unwrap().history.undo.last().unwrap().label, "Shape Builder", "nothing after the merge");
+    assert_eq!(app.ui.status, format!("“Test {id}” finished, but the document or the plug-in changed meanwhile: run it again"));
+}
+
 /// A heavy filter that writes type, run while typing is in progress whose edit is not in the document
 /// yet: the typing is kept before the run starts, so the plug-in is given the typed text and its result
 /// applies once it is done. A run that can't start keeps no typing. Typing started while it runs isn't
@@ -351,21 +395,15 @@ fn a_filter_that_reports_progress_shows_a_bar_and_sees_cancel() {
     let doc = app.session.doc().unwrap().doc.clone();
     app.run("plugin.dialog", json!({"id": id})).unwrap();
     // Waits for the run's thread to report the share (a handshake: the thread never stops before
-    // it is cancelled, and a run that ended leaves the loop).
-    loop {
+    // it is cancelled, and a run that ended ends the wait).
+    vectorcraft_testkit::wait_until("the run's second report", || {
         plugin_runs::poll(&mut app);
-        match app.plugin_runs.running.first() {
-            Some(r) if r.progress.counts() != (250, 1000) => std::thread::yield_now(),
-            _ => break,
-        }
-    }
+        app.plugin_runs.running.first().is_none_or(|r| r.progress.counts() == (250, 1000))
+    });
     assert_eq!(app.plugin_runs.running.first().map(|r| r.progress.counts()), Some((250, 1000)), "the second report, after the first was clamped");
     assert_eq!(plugin_runs::shown(&app).and_then(|s| s.fraction), Some(0.25));
     assert_eq!(app.run("plugin.cancelRuns", json!({})).unwrap()["cancelled"], 1);
-    while !app.plugin_runs.running.is_empty() {
-        plugin_runs::poll(&mut app);
-        std::thread::yield_now();
-    }
+    finish_runs(&mut app);
     assert_eq!(app.session.doc().unwrap().doc, doc);
     assert_eq!(app.ui.status, vectorcraft_engine::EngineError::Cancelled.to_string());
 }
@@ -388,10 +426,10 @@ fn install_light(app: &mut VectorcraftApp, id: &str, progress: bool, params: &st
 /// Applies the runs' results as the frames would, until none is left (each run ends: it returns,
 /// or its budget stops it).
 fn finish_runs(app: &mut VectorcraftApp) {
-    while !app.plugin_runs.running.is_empty() {
+    vectorcraft_testkit::wait_until("the runs to end", || {
         plugin_runs::poll(app);
-        std::thread::yield_now();
-    }
+        app.plugin_runs.running.is_empty()
+    });
 }
 
 /// Runs the jobs [`held_window`] held, then applies the runs' results as the frames would.
@@ -1061,6 +1099,13 @@ fn on_the_web_a_filter_that_calls_commands_holds_the_documents_until_it_ends() {
     assert!(export_progress::now(&app) - shown.started >= export_progress::DELAY, "shown before the delay");
     assert_eq!((shown.cancel, shown.hide), ("plugin.cancelRuns", None), "with Cancel only");
     assert_eq!(app.run("plugin.hideRuns", json!({})).unwrap_err(), e, "only Cancel goes through");
+    // The interaction it holds does not keep its own window away.
+    assert!(app.session.in_interaction());
+    let ctx = app.ui_ctx.clone().expect("a window");
+    let mut draw = || crate::tests_labels::shapes_text(&crate::testing::part_frame(&mut app, &ctx, Default::default(), export_progress::show));
+    draw(); // a new window measures itself unseen first
+    let texts = draw();
+    assert!(texts.contains("The plug-in is computing…") && texts.contains("Cancel"), "{texts}");
     fake.ready(1);
     plugin_runs::poll(&mut app);
     fake.serve(1);
@@ -1423,7 +1468,6 @@ fn on_the_web_a_failed_check_ends_while_a_run_holds_the_documents() {
 /// worker run is given the document, so the run sees it and its output still applies.
 #[test]
 fn on_the_web_a_worker_run_starts_after_the_tool_edit_in_progress() {
-    use vectorcraft_tools::{PointerEvent, PointerKind};
     let (mut app, fake) = web_app();
     let id = "test.ui.web.tooledit";
     let manifest = format!(
@@ -1431,19 +1475,8 @@ fn on_the_web_a_worker_run_starts_after_the_tool_edit_in_progress() {
     );
     let data = vectorcraft_format::base64_encode(&wat::parse_str(tpl::returning(&manifest, TRIANGLE)).unwrap());
     app.run("plugin.install", json!({"dataBase64": data, "grant": ["doc.read", "doc.write"]})).unwrap();
-    // 40 overlapping squares, which the Shape Builder merges on another thread.
-    let ids: Vec<_> = (0..40)
-        .map(|k| app.run("shape.rectangle", json!({"x": f64::from(k) * 10.0, "y": 0, "width": 20, "height": 20})).unwrap()["id"].clone())
-        .collect();
-    app.run("select.set", json!({ "ids": ids })).unwrap();
-    let v = app.view_info();
-    app.session.select_tool("shapeBuilder", v).unwrap();
-    app.session.pointer(&PointerEvent::new(PointerKind::Move, 15.0, 10.0), v).unwrap();
-    app.session.tool_poll(v, true).unwrap();
-    for kind in [PointerKind::Down, PointerKind::Up] {
-        app.session.pointer(&PointerEvent::new(kind, 15.0, 10.0), v).unwrap();
-    }
-    assert!(app.session.tool_editing(), "the merge is being computed");
+    point_at_overlap(&mut app);
+    click_overlap(&mut app);
     let unmerged = app.session.doc().unwrap().doc.clone();
     assert_eq!(app.run(&format!("plugin.{id}.same"), json!({})).unwrap()["background"], true);
     assert!(!app.session.tool_editing(), "the merge is no longer in progress");
@@ -1454,6 +1487,26 @@ fn on_the_web_a_worker_run_starts_after_the_tool_edit_in_progress() {
     plugin_runs::poll(&mut app);
     assert!(app.plugin_runs.running.is_empty());
     assert_eq!(app.session.doc().unwrap().history.undo.last().unwrap().label, "Same", "{}", app.ui.status);
+}
+
+/// One that starts while a worker runs goes before the worker's output, which was made without it
+/// and does not apply.
+#[test]
+fn on_the_web_a_worker_s_output_does_not_apply_after_the_tool_edit_in_progress() {
+    let (mut app, fake) = web_app();
+    let id = "test.ui.web.tooledit.during";
+    install_light(&mut app, id, false, "{}", "");
+    point_at_overlap(&mut app);
+    assert_eq!(app.run("plugin.dialog", json!({"id": id})).unwrap()["background"], true);
+    fake.ready(0);
+    plugin_runs::poll(&mut app);
+    fake.serve(0);
+    click_overlap(&mut app);
+    plugin_runs::poll(&mut app);
+    assert!(app.plugin_runs.running.is_empty());
+    assert!(!app.session.tool_editing(), "the merge applied");
+    assert_eq!(app.session.doc().unwrap().history.undo.last().unwrap().label, "Shape Builder", "nothing after the merge");
+    assert_eq!(app.ui.status, format!("“Test {id}” stopped: the document or the plug-in changed meanwhile: run it again"));
 }
 
 /// The progress window shows the run that holds the documents at once, with Cancel only, also when

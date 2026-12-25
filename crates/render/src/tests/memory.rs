@@ -84,8 +84,7 @@ fn a_moved_repeater_looks_at_the_kept_blend_answers_once_a_frame() {
 }
 
 /// A group in a clip group, moved in each frame: the frames let go of the versions they no longer
-/// draw. A frame that is started and never ended, as those of pattern tiles are, lets go of the
-/// answers kept for them too.
+/// draw. A frame that is started and never ended lets go of the answers kept for them too.
 #[test]
 fn kept_blend_answers_release_old_group_versions() {
     let _fonts = fonts_steady();
@@ -400,6 +399,7 @@ fn kept_images_only_draw_from_the_store_without_decoding() {
     let mut r = Renderer::new();
     let boxed = r.render(&d, 16, 16, quarter, &kept);
     assert!(images::store().peek(&full).is_none(), "not decoded");
+    assert_eq!(boxed.pixels.as_chunks::<4>().0.len(), 16 * 16);
     assert!(boxed.pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 40), "a light box where the image is");
     // A frame at full size decodes the full pixels and makes no mip.
     let _ = Renderer::new().render(&d, 64, 64, Affine::IDENTITY, &RenderOptions { image_mips: true, ..Default::default() });
@@ -1026,6 +1026,33 @@ fn symbol_instances_keep_their_own_stroke_outlines_between_frames() {
     assert_eq!(used_again(&r, &before), (6, 0), "the second frame draws the outlines the first made");
 }
 
+/// The same art fills the same square in two documents: twice its size in the type, or twice its
+/// size in symbol space at its natural size. Its strokes are twice as wide only in the first, and a
+/// renderer that kept the art placed for one draws the other as a new renderer does.
+#[test]
+fn inline_art_kept_for_one_stroke_weight_is_not_drawn_for_another() {
+    let _fonts = fonts_steady();
+    use vectorcraft_doc::text::{CharStyle, InlineArt, TextObject, TextRun};
+    let mut enlarged = Document::new(100.0, 100.0);
+    let art = symbol_art(&mut enlarged);
+    enlarged.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "S".into(), art: Arc::new(art) });
+    // `symbol_art` is 18 pt high.
+    let style = CharStyle { size: 36.0, ..Default::default() };
+    let mut t = TextObject::point(craft_geom::Point::new(30.0, 60.0), "", style.clone());
+    t.runs = vec![TextRun::inline(InlineArt::new("S"), style)];
+    let (layer, id) = (enlarged.layers[0].id, enlarged.alloc_id());
+    enlarged.insert(Some(layer), usize::MAX, Node::new(id, NodeKind::Text(Box::new(t)))).unwrap();
+    let mut natural = enlarged.clone();
+    natural.unknown.insert(vectorcraft_doc::SYMBOL_SIZES.into(), serde_json::json!({ "S": [40.0, 40.0] }));
+    let opts = RenderOptions::default();
+    let frame = |r: &mut Renderer, d: &Document| r.render(d, 100, 100, Affine::IDENTITY, &opts).pixels;
+    let mut kept = Renderer::new();
+    let first = frame(&mut kept, &enlarged);
+    let second = frame(&mut kept, &natural);
+    assert!(first != second, "the strokes have different weights");
+    assert!(second == frame(&mut Renderer::new(), &natural));
+}
+
 /// The art of symbol `I` ([`symbol_art`] with an image over it) is placed again in every frame.
 /// The copies placed for its three unstained instances and for an inline graphic at the art's own
 /// size replace each other's stroke outlines: the renderer keeps one outline for each of the art's
@@ -1571,6 +1598,15 @@ fn draws_as_new(d: &mut Document, before: &RenderOptions, after: &RenderOptions,
     assert!(second != first, "the edit changes the frame");
     assert!(second == Renderer::new().render(d, 200, 100, Affine::IDENTITY, after).pixels, "a new renderer draws the same");
     r
+}
+
+/// Gives the calligraphic brush "3 pt. Round" of `d` another size.
+fn resize_round_brush(d: &mut Document, size: f64) {
+    let mut lib = vectorcraft_brush::library(d);
+    let round = lib.iter_mut().find(|b| b.name == "3 pt. Round").unwrap();
+    let vectorcraft_brush::BrushKind::Calligraphic(c) = &mut round.kind else { panic!("a calligraphic brush") };
+    c.size = size;
+    vectorcraft_brush::store(d, &lib);
 }
 
 /// `d` with symbol `Holder` (a group of `members`) shown by one instance at (100, 50).
@@ -2139,6 +2175,32 @@ fn installing_a_plugin_keeps_what_is_kept_for_other_objects() {
     assert!(Arc::ptr_eq(&before.1, &after.1), "the group's art is kept");
 }
 
+/// The image of a Rasterize effect around a guide that the view hides follows the plug-ins installed: in
+/// the next frame it holds the larger shape that the plug-in installed again draws.
+#[test]
+fn a_rasterize_image_beside_a_hidden_guide_follows_the_plugins_installed() {
+    let _fonts = fonts_steady();
+    use craft_geom::shapes::rectangle;
+    const ID: &str = "test.render.guided";
+    let mut d = Document::new(200.0, 100.0);
+    let plugin = effect(&format!("plugin.{ID}"), serde_json::json!({}));
+    let square = filled(&mut d, rectangle(Rect::new(20.0, 30.0, 60.0, 70.0)), Paint::solid(Color::BLACK), vec![plugin]);
+    let mut guide = filled(&mut d, rectangle(Rect::new(180.0, 10.0, 190.0, 20.0)), Paint::solid(Color::BLACK), vec![]);
+    let NodeKind::Path { guide: is_guide, .. } = &mut guide.kind else { panic!("a path") };
+    *is_guide = true;
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(square), Arc::new(guide)]);
+    group.appearance.effects.push(effect("rasterize", serde_json::json!({"background": "white"})));
+    let d = with_art(d, vec![group]);
+    let opts = RenderOptions { background: None, hide_guides: true, ..Default::default() };
+    let mut r = Renderer::new();
+    install_shape(ID, &triangle(30.0, 40.0, 30.0));
+    let drawn = r.render(&d, 200, 100, Affine::IDENTITY, &opts);
+    assert_eq!(drawn.pixel(90, 45)[3], 0, "the image ends at x 60");
+    install_shape(ID, &triangle(30.0, 40.0, 120.0));
+    let drawn = r.render(&d, 200, 100, Affine::IDENTITY, &opts);
+    assert_eq!(drawn.pixel(90, 45)[3], 255, "the image holds the larger triangle");
+}
+
 /// The art drawn for an object's effects follows the plug-ins installed: in the next frame, a group
 /// with a plug-in effect, the same group feathered (Feather clips to the art's outline), a group
 /// with a Transform effect holding a square with a plug-in effect, an
@@ -2591,13 +2653,7 @@ fn pattern_tiles_draw_edits_to_what_their_art_shows() {
     let brushed = Node::path(d.alloc_id(), craft_geom::shapes::line((2.0, 10.0).into(), (18.0, 10.0).into()), stroke);
     d.patterns.push(tile("Brushed", brushed));
     let painted = filled(&mut d, rectangle(Rect::new(10.0, 10.0, 190.0, 90.0)), pattern_paint("Brushed"), vec![]);
-    edit_draws_as_new(with_art(d, vec![painted]), |d| {
-        let mut lib = vectorcraft_brush::library(d);
-        if let vectorcraft_brush::BrushKind::Calligraphic(c) = &mut lib[0].kind {
-            c.size = 12.0;
-        }
-        vectorcraft_brush::store(d, &lib);
-    });
+    edit_draws_as_new(with_art(d, vec![painted]), |d| resize_round_brush(d, 12.0));
 }
 
 /// Raster effects are made again when a symbol shown inside another symbol changes (a group's drop
@@ -2632,13 +2688,7 @@ fn rasters_draw_symbol_brush_and_image_edits() {
     stroke.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
     let mut brushed = Node::path(d.alloc_id(), line((20.0, 50.0).into(), (180.0, 50.0).into()), stroke);
     brushed.appearance.effects.push(drop_shadow());
-    edit_draws_as_new(with_art(d, vec![brushed]), |d| {
-        let mut lib = vectorcraft_brush::library(d);
-        if let vectorcraft_brush::BrushKind::Calligraphic(c) = &mut lib[0].kind {
-            c.size = 20.0;
-        }
-        vectorcraft_brush::store(d, &lib);
-    });
+    edit_draws_as_new(with_art(d, vec![brushed]), |d| resize_round_brush(d, 20.0));
     // A 16 × 16 image drawn 80 × 80, blurred.
     edit_draws_as_new(blurred_image_doc("swapped", 104), |d| {
         d.images.insert("swapped".into(), ImageBlob::new("image/png", png(16, 16, 105)));
@@ -3249,6 +3299,7 @@ fn a_reduced_cmyk_image_paints_its_own_inks() {
     let inks = Renderer::new().render_region_inks(&d, Rect::new(0.0, 0.0, 8.0, 8.0), 0.25, &on);
     assert_eq!(inks.len(), 2 * 2 * 4, "2 × 2 pixels of four inks");
     for px in inks.as_chunks::<4>().0 {
+        // test-lint: allow all-unguarded a pixel is always four inks
         assert!(px.iter().zip(ink).all(|(a, b)| a.abs_diff(b) <= 1), "{px:?} vs {ink:?}");
     }
 }
@@ -3397,6 +3448,7 @@ fn a_tiled_image_draws_what_the_whole_image_draws() {
     for (i, got) in drawn.as_chunks::<4>().0.iter().enumerate() {
         let (x, y) = (x0 as usize + i % 300, i / 300);
         let want = &whole[(y * w as usize + x) * 4..][..4];
+        // test-lint: allow all-unguarded a pixel is always four inks
         assert!(got.iter().zip(want).all(|(a, b)| a.abs_diff(*b) <= 1), "pixel ({x}, {y}): {got:?}, whole {want:?}");
     }
 }
