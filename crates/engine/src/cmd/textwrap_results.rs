@@ -287,8 +287,7 @@ mod tests {
         ] {
             for keep in [false, true] {
                 let (mut s, t) = page();
-                let ids: Vec<u64> =
-                    objects.iter().zip([100, 160]).map(|(w, y)| rectangle(&mut s, [0, y, 100, 60], "#336699", false, *w)).collect();
+                let ids: Vec<u64> = objects.iter().zip([100, 160]).map(|(w, y)| rectangle(&mut s, [0, y, 100, 60], "#336699", false, *w)).collect();
                 run(&mut s, "select.set", json!({"ids": ids}));
                 let (before, originals) = (lines(&s, t), ids.iter().map(|id| node(&s, *id)).collect::<Vec<_>>());
                 let made = run(&mut s, "object.vectorHalftone", json!({"frequency": 18, "keepOriginal": keep}));
