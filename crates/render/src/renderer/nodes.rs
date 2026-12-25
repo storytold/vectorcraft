@@ -735,7 +735,9 @@ impl Renderer {
         {
             return self.draw_arc(ctx, f, &plain);
         }
-        if !f.opts.outline && !self.knockout && self.object_composite(f, a).0 <= 0.0 && effects::requires_complete_outlines() {
+        // Art at 0% opacity adds nothing, so what it can't draw in full does not count.
+        let strict = effects::requires_complete_outlines() || effects::requires_whole_effects();
+        if !f.opts.outline && !self.knockout && strict && self.object_composite(f, a).0 <= 0.0 {
             return;
         }
         if f.patch_rejected() || self.skipped(f, a) {

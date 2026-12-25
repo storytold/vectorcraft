@@ -7,10 +7,10 @@ use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_render::draws_transparent_bitmap;
 
 use super::analysis::{
-    LiveClipWork, OutlineOutput, Scratch, TOO_MANY_LIVE_OBJECTS, TooManyLiveObjects, clip_outline_path, clips_nothing_shown, clips_unpainted_art,
-    effects_bounds, effects_grid, effects_source, enclosing_transparency, finite, flatten_groups, has_effects, holds_graphics, holds_live_type,
-    masked, outline_text_in_place, outlined_clipping_text, outlined_text_as_drawn, overlapping, painted, painted_clips, reach, shows_nothing,
-    shows_transparent_tiles,
+    Clips, LiveClipWork, OutlineOutput, Scratch, TOO_MANY_LIVE_OBJECTS, TooManyLiveObjects, clip_outline_path, clips_by, clips_nothing_shown,
+    clips_unpainted_art, drop_hidden_art, effects_bounds, effects_grid, effects_source, enclosing_transparency, finite, flatten_groups, has_effects,
+    holds_graphics, holds_live_type, masked, outline_text_in_place, outlined_clipping_text, outlined_text_as_drawn, overlapping, paint_around,
+    painted, painted_clips, reach, shows_nothing, shows_transparent_tiles,
 };
 use super::compose::{
     Builder, CLEAR, Composer, Elem, Fill, Kind, OUTLINE_CORNERS, PlacedRamp, Px, WHITE, grown_clip, painted_outline, smooth_region,
@@ -270,6 +270,68 @@ fn plan_noting(
     }
 }
 
+/// Why an object with a geometry effect that could not be applied in full is not flattened.
+pub(super) const EFFECT_INCOMPLETE: &str = "Flatten Transparency: a geometry effect could not be applied in full";
+
+/// What `evaluate` gives, and whether a geometry effect in it could not be applied in full, which
+/// only counts with [`FlattenOptions::whole_effects`].
+fn noting_incomplete<T>(o: &FlattenOptions, evaluate: impl FnOnce() -> T) -> (T, bool) {
+    if o.whole_effects { effects::noting_incomplete_effects(evaluate) } else { (evaluate(), false) }
+}
+
+/// Which of the objects in the layer of `d`, copies of objects `ids` of `src`, show a geometry effect
+/// that [`effects::bake_document`] could not apply in full, when it left one of them incomplete. Each is
+/// baked on its own. One that bakes in full only without its art that does not show
+/// ([`drop_hidden_art`]) loses that art in `d`, whose effects could otherwise take the limits that the
+/// rest needs. Those that bake in full alone can still reach a limit that they share: each of them that
+/// is baked then counts.
+fn incomplete_roots(d: &mut Document, src: &Document, ids: &[NodeId]) -> Vec<bool> {
+    let fails = |d: &Document, art: Vec<Node>| effects::noting_incomplete_effects(|| effects::bake_document(&isolated_doc(d, art))).1;
+    let mut roots: Vec<Arc<Node>> = d.layers.first().and_then(|l| l.children()).cloned().unwrap_or_default();
+    let mut incomplete: Vec<bool> = roots
+        .iter_mut()
+        .zip(ids)
+        .map(|(root, &id)| {
+            if !fails(d, vec![(**root).clone()]) {
+                return false;
+            }
+            let mut shown = (**root).clone();
+            drop_hidden_art(&mut shown, enclosing_transparency(src, id).1 || paint_around(src, id));
+            if fails(d, vec![shown.clone()]) {
+                return true;
+            }
+            *root = Arc::new(shown);
+            false
+        })
+        .collect();
+    let whole = roots.iter().zip(&incomplete).filter(|(_, incomplete)| !**incomplete).map(|(n, _)| (**n).clone()).collect();
+    if fails(d, whole) {
+        for (incomplete, n) in incomplete.iter_mut().zip(&roots) {
+            *incomplete |= n.visible && effects::needs_bake(n);
+        }
+    }
+    if let Some(children) = d.layers.first_mut().and_then(|l| Arc::make_mut(l).children_mut()) {
+        *children = roots;
+    }
+    incomplete
+}
+
+/// Whether the clipping path of a clip group or clipping layer around object `id` of `src`, which cuts
+/// the flat art of the object, has a geometry effect that could not be applied in full. `known` keeps
+/// what each path gave.
+fn clip_incomplete(src: &Document, id: NodeId, known: &mut HashMap<NodeId, bool>) -> bool {
+    clips_count()
+        && src.ancestry(id).unwrap_or_default().windows(2).any(|pair| {
+            let Some(clip) = src.node(pair[0]).filter(|n| n.clips()).and_then(|n| n.children()?.first()) else { return false };
+            // The clipping path itself is not clipped art.
+            clip.id != pair[1]
+                && *known.entry(clip.id).or_insert_with(|| {
+                    let mut left = vectorcraft_doc::MAX_SYMBOL_NODES;
+                    effects::noting_incomplete_effects(|| clip_outline_path(clip, &mut left)).1
+                })
+        })
+}
+
 /// [`plan_noting`] with `o`'s [`FlattenOptions::overprinting_colorize`] as it is. → the plan, and
 /// the objects flattened groups are composited over, each with the area the group's output covers.
 fn plan_keeping(
@@ -290,7 +352,15 @@ fn plan_keeping(
     vectorcraft_brush::scope_placed_brushes(&mut tmp);
     let reads = tmp.nest_placed_reads();
     // Geometry effects first: what is left on the art are raster effects.
-    let baked = effects::bake_document(&tmp).unwrap_or(tmp);
+    let (mut baked, failed) = noting_incomplete(o, || effects::bake_document(&tmp));
+    // Stop here when canceled: a bake that stopped early is not an effect that failed.
+    vectorcraft_doc::cancel::check()?;
+    let mut incomplete = vec![false; roots.len()];
+    if failed {
+        incomplete = incomplete_roots(&mut tmp, src, roots);
+        baked = effects::bake_document(&tmp);
+    }
+    let baked = baked.unwrap_or(tmp);
     let placed_swatches = baked.private_placed_swatches().clone();
     let art: Vec<Node> = baked.layers[0].children().into_iter().flatten().map(|a| (**a).clone()).collect();
     let mut resources = baked.clone();
@@ -305,8 +375,11 @@ fn plan_keeping(
     let (plain, diagnostics): (Vec<_>, Vec<_>) = art
         .iter()
         .zip(roots)
-        .map(|(n, &id)| {
-            let plain = sc.plain_root(n, src, id, Some(OutlineOutput::new(regions, src, id)));
+        .zip(&mut incomplete)
+        .map(|((n, &id), incomplete)| {
+            // This bakes the effects in the art of symbols, live objects and placed documents.
+            let (plain, failed) = noting_incomplete(o, || sc.plain_root(n, src, id, Some(OutlineOutput::new(regions, src, id))));
+            *incomplete |= failed;
             let refused = (std::mem::take(&mut sc.live_refused), std::mem::take(&mut sc.symbols_refused));
             (plain, (sc.outline_error.take(), refused))
         })
@@ -328,6 +401,16 @@ fn plan_keeping(
         let shows = |r: Rect| r.area() > 0.0 && regions.is_none_or(|rs| rs.iter().any(|page| r.intersect(*page).area() > 0.0));
         if error.is_none() && !shows_nothing(src, roots[i], &plain[i]) && reaches[i].is_some_and(shows) {
             *error = Some(EngineError::Other(TOO_MANY_LIVE_OBJECTS.into()));
+        }
+    }
+    let mut clips = HashMap::new();
+    for (i, error) in outline_errors.iter_mut().enumerate() {
+        if o.whole_effects
+            && error.is_none()
+            && !shows_nothing(src, roots[i], &plain[i])
+            && (incomplete.get(i) == Some(&true) || clip_incomplete(src, roots[i], &mut clips))
+        {
+            *error = Some(EngineError::Other(EFFECT_INCOMPLETE.into()));
         }
     }
     // Baking the art placed documents show can have added images. Unexpanded live art has unknown transparency.
@@ -530,7 +613,12 @@ fn plan_keeping(
                 let (rect, clip) = image_underlap(a.rect, a.clip.clone(), &flat_regions, 1.0 / raster_scale(a.rect, a.ppi));
                 let gapped = clip.is_some() && !a.gapped.is_empty();
                 let around = Around { clip, gapped, edges: SharedEdges::new(a.outline(), &flat_regions) };
-                let raster = render_raster(&baked, &drawn, rect, a.ppi, Some(around), o)?;
+                // Pattern tiles and opacity masks are drawn from their live art.
+                let (raster, incomplete) = noting_incomplete(o, || render_raster(&baked, &drawn, rect, a.ppi, Some(around), o));
+                let raster = raster?;
+                if incomplete {
+                    return Err(EngineError::Other(EFFECT_INCOMPLETE.into()));
+                }
                 if vectorcraft_render::decode_failures() > failed {
                     a.undecoded_anywhere = true;
                     let outline = a.outline();
@@ -909,7 +997,7 @@ impl Kept {
                 for (id, file) in std::mem::take(&mut self.linked) {
                     match d.node(id).map(|n| &n.kind) {
                         Some(NodeKind::PlacedDocument(_)) => files.open(d, id, file)?,
-                        Some(NodeKind::SymbolInstance { .. }) => files.open_symbol(d, id)?,
+                        Some(NodeKind::SymbolInstance { .. }) => files.open_symbol(d, id, o)?,
                         _ => {}
                     }
                 }
@@ -4418,17 +4506,38 @@ fn outline_kept(
     for step in &k.steps {
         let mut lv = vec![];
         if let Step::Text { id, leaf } = *step {
-            let out = match outline_text_in_place(d, id, live_clips, &finish) {
+            // Type on a perspective plane, and type or a live object that holds it that becomes the region
+            // it clips to, lose their effects.
+            let bakes = d.node(id).is_some_and(|n| {
+                n.projection().is_some()
+                    || match clips_by(d, id) {
+                        Clips::Part { live: Some(_), .. } => true,
+                        Clips::Part { live: None, .. } | Clips::Holder(_) => effects::needs_bake(n),
+                        Clips::Nothing => false,
+                    }
+            });
+            // The inline graphics of other type stay instances of their symbols, which keep an effect that
+            // could not be applied in full.
+            let keeps_effects = !bakes && d.node(id).is_some_and(holds_graphics);
+            // One that clips for a group or layer at 0% opacity counts when strokes become outlines.
+            let shows = d.is_visible(id) && !clips_nothing_shown(d, id) && (o.strokes_to_outlines || !clips_unpainted_art(d, id));
+            let before = (o.whole_effects && bakes && !shows).then(|| d.clone());
+            let (out, incomplete) = noting_incomplete(o, || outline_text_in_place(d, id, live_clips, &finish));
+            if incomplete && !keeps_effects {
+                if shows {
+                    return Err(EngineError::Other(EFFECT_INCOMPLETE.into()));
+                }
+                // Type that does not show stays type, with its effects.
+                if let Some(before) = before {
+                    *d = before;
+                    outlined.push(lv);
+                    continue;
+                }
+            }
+            let out = match out {
                 Ok(out) => out,
-                // For output, the plan has reported each of these objects that shows on a page. As
-                // there, one that clips for a group or layer at 0% opacity counts when strokes become
-                // outlines.
-                Err(TooManyLiveObjects)
-                    if regions.is_none()
-                        && d.is_visible(id)
-                        && !clips_nothing_shown(d, id)
-                        && (o.strokes_to_outlines || !clips_unpainted_art(d, id)) =>
-                {
+                // For output, the plan has reported each of these objects that shows on a page.
+                Err(TooManyLiveObjects) if regions.is_none() && shows => {
                     return Err(EngineError::Other(TOO_MANY_LIVE_OBJECTS.into()));
                 }
                 // One that is hidden, clips nothing that shows or is outside the output stays live, its
@@ -4466,7 +4575,13 @@ fn outline_kept(
                 Step::Text { .. } => lv,
             };
             for l in shapes.iter().filter(|l| !matches!(l.kind, NodeKind::Text(_))) {
-                match try_outline_strokes_with_retry(d, brushes, l) {
+                let (outlined, incomplete) = noting_incomplete(o, || try_outline_strokes_with_retry(d, brushes, l));
+                let outlined = match outlined {
+                    // The outlines take the place of the shape and its geometry effects.
+                    Ok((Some(_), _)) if incomplete => Err(EngineError::Other(EFFECT_INCOMPLETE.into())),
+                    outlined => outlined,
+                };
+                match outlined {
                     Ok((Some(new), _)) => put(d, l.id, new, &mut root)?,
                     Err(error) if d.is_visible(l.id) && !OutlineOutput::new(regions, d, l.id).misses(d, l) => return Err(error),
                     // A shape hidden, clipped out or outside the output keeps strokes that cannot be outlined.

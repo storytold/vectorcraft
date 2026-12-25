@@ -465,6 +465,41 @@ fn expand_appearance_keeps_a_plug_in_effect_safe_mode_skips() {
     s.execute("effect.expandAppearance", &json!({})).unwrap();
 }
 
+/// In Safe Mode, Flatten Transparency refuses a transparent object whose plug-in effect it would drop,
+/// its own or in the art of the symbol it places, and flattens it as the effect draws it afterwards.
+#[test]
+fn flatten_transparency_keeps_a_plug_in_effect_safe_mode_skips() {
+    use craft_geom::{PathData, Point, SubPath};
+    let _f = fresh();
+    let mut s = Session::new();
+    let triangle = PathData::single(SubPath::polyline(&[Point::new(20.0, 20.0), Point::new(80.0, 20.0), Point::new(50.0, 70.0)], true));
+    let output = json!({"objects": [{"path": triangle}]}).to_string();
+    let fx = wat::parse_str(tpl::returning(&tpl::manifest("test.sm.flat", "effect", "{}"), &output)).unwrap();
+    s.execute("plugin.install", &json!({"dataBase64": vectorcraft_format::base64_encode(&fx)})).unwrap();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    for symbol in [false, true] {
+        safe_mode::set_active(None);
+        s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 50, "height": 50})).unwrap();
+        s.execute("effect.apply", &json!({"effect": "plugin.test.sm.flat"})).unwrap();
+        if symbol {
+            s.execute("symbol.new", &json!({"name": "fx"})).unwrap();
+        }
+        s.execute("transparency.set", &json!({"opacity": 50})).unwrap();
+
+        safe_mode::set_active(Some(safe_mode::Source::Flag));
+        let before = s.execute("document.inspect", &json!({})).unwrap();
+        let err = s.execute("object.flattenTransparency", &json!({})).unwrap_err().to_string();
+        assert_eq!(err, "Flatten Transparency: a geometry effect could not be applied in full", "symbol: {symbol}");
+        assert_eq!(s.execute("document.inspect", &json!({})).unwrap(), before, "symbol: {symbol}, nothing changes");
+
+        safe_mode::set_active(None);
+        let flat = s.execute("object.flattenTransparency", &json!({})).unwrap();
+        assert!(flat["vector"].as_u64().unwrap() > 0, "symbol: {symbol}: {flat}");
+        s.execute("select.all", &json!({})).unwrap();
+        s.execute("edit.clear", &json!({})).unwrap();
+    }
+}
+
 /// In Safe Mode, Expand Appearance refuses a group whose raster effect makes an image of a plain
 /// instance in it when the instance's symbol art holds a plug-in effect.
 #[test]
