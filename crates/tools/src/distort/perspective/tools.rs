@@ -185,7 +185,7 @@ pub struct PerspectiveSelectionTool {
 /// The selection's perspective bounding box: plane, depth, plane-space rect and the homography
 /// that draws it.
 fn selection_persp_box(cx: &ToolContext, g: &PerspectiveGrid) -> Option<(Plane, f64, Rect, Homography)> {
-    let (plane, depth, rect) = g.plane_bounds(cx.doc, &cx.selection.objects)?;
+    let (plane, depth, rect) = g.resize_bounds(cx.doc, &cx.selection.objects)?;
     Some((plane, depth, rect, g.homography_at(plane, depth)?))
 }
 

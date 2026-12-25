@@ -771,8 +771,15 @@ fn transform_again_keeps_the_choice_of_planes_unless_it_is_given_one() {
     let (r2, l2) = boxes(&s);
     assert_same_box(r2, halved(r1), "right, one plane");
     assert_same_box(l2, l1, "left, one plane");
-    let e = s.execute("object.transformAgain", &json!({"onePlane": "yes"})).unwrap_err();
-    assert!(e.to_string().contains("`onePlane` must be true or false"), "{e}");
+    for v in [json!("yes"), json!(null)] {
+        for (cmd, p) in [("object.transformAgain", json!({"onePlane": v})), ("perspective.transform", json!({"matrix": half, "onePlane": v}))] {
+            let e = s.execute(cmd, &p).unwrap_err();
+            assert!(e.to_string().contains("`onePlane` must be true or false"), "{cmd}: {e}");
+        }
+    }
+    let after = boxes(&s);
+    assert_same_box(after.0, r2, "right, refused");
+    assert_same_box(after.1, l2, "left, refused");
     // The repeat of a resize that changed nothing doesn't put the flat object on a plane.
     s.execute("select.set", &json!({"ids": [right.0, flat.0]})).unwrap();
     s.execute("perspective.transform", &json!({"ids": [right.0], "matrix": [1, 0, 0, 1, 0, 0], "onePlane": true})).unwrap();
@@ -822,15 +829,27 @@ fn a_scale_takes_the_compound_path_of_a_selected_member_on_the_plane() {
     s.execute("select.set", &json!({"ids": [right.0, left.0, hole]})).unwrap();
     let r = s.execute("perspective.transform", &json!({"matrix": [1.1, 0, 0, 1.1, 0, 0]})).unwrap();
     assert_eq!(r, json!({"ids": [right.0, compound]}));
-    // So does a drag of a handle.
+    // So does a drag of a handle. The box it starts from is around the compound path too.
     s.select_tool("perspectiveSelection", ViewInfo::default()).unwrap();
-    let b = plane_box(&s, right, Plane::Right);
+    let on_right = |s: &Session, ids: &[NodeId]| grid(s).plane_bounds(&s.doc().unwrap().doc, ids).unwrap().2;
+    let both = [right, NodeId(compound)];
+    let before = both.map(|id| on_right(&s, &[id]));
+    let b = on_right(&s, &both);
+    assert_ne!(b, before[0], "the compound path reaches past the other object");
     let h = grid(&s).homography(Plane::Right).unwrap();
     let far = |b: Rect| h.apply(Point::new(b.x1, b.y1)).unwrap();
     let (corner, target) = (far(b), far(scaled(b, 1.1)));
     drag(&mut s, &[corner, target, target], Mods::default());
     let (cmd, p) = s.journal.last().unwrap().clone();
     assert_eq!((cmd.as_str(), &p["ids"], &p["onePlane"]), ("perspective.transform", &json!([right.0, compound]), &json!(true)));
+    let about = Point::new(b.x0, b.y0);
+    let resized = |r: Rect| {
+        let [p, q] = [Point::new(r.x0, r.y0), Point::new(r.x1, r.y1)].map(|p| about + (p - about) * 1.1);
+        Rect::from_points(p, q)
+    };
+    for (id, was) in both.into_iter().zip(before) {
+        assert_same_box(on_right(&s, &[id]), resized(was), "about the corner of the box around both");
+    }
 }
 
 /// Snap to Grid (on by default) leaves the arrow keys' step alone: art whose edges are on

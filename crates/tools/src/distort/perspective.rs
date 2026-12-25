@@ -15,7 +15,7 @@
 //!   both vanishing points.
 //! - 3-point: as 2-point, but verticals converge to `vpVertical`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use craft_geom::{Affine, Point, Rect, Vec2};
 use serde::{Deserialize, Serialize};
@@ -498,13 +498,29 @@ impl PerspectiveGrid {
 
     /// The objects among `ids` that a resize of the selection in perspective scales: the ones on the
     /// plane of its perspective box ([`Self::plane_bounds`]), at any depth. A path of a compound path
-    /// on that plane stands for its compound path. `None` when there is no such box.
+    /// on that plane stands for its compound path. Each is listed once. `None` when there is no such box.
     pub fn resized_together(&self, doc: &Document, ids: &[NodeId]) -> Option<Vec<NodeId>> {
         let (plane, ..) = self.plane_bounds(doc, ids)?;
+        Some(self.resized_on(doc, ids, plane))
+    }
+
+    /// The box whose handles resize `ids` in perspective: [`Self::plane_bounds`] of the objects that the
+    /// resize scales ([`Self::resized_together`]).
+    pub fn resize_bounds(&self, doc: &Document, ids: &[NodeId]) -> Option<(Plane, f64, Rect)> {
+        let listed = self.plane_bounds(doc, ids)?;
+        let on_plane = |id: &NodeId| self.attachment_of(doc, *id).is_some_and(|(pl, _)| pl == listed.0);
+        let resized = self.resized_on(doc, ids, listed.0);
+        // Measured again only when a compound path stands for one of its paths.
+        if ids.iter().copied().filter(on_plane).eq(resized.iter().copied()) { Some(listed) } else { self.plane_bounds(doc, &resized) }
+    }
+
+    /// The objects on `plane` that a resize of `ids` scales, each once ([`Self::resized_together`]).
+    fn resized_on(&self, doc: &Document, ids: &[NodeId], plane: Plane) -> Vec<NodeId> {
         let on_plane = |id: &NodeId| self.attachment_of(doc, *id).is_some_and(|(pl, _)| pl == plane);
         let compound = |id: NodeId| doc.parent_of(id).filter(|up| doc.node(*up).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. })));
+        let mut seen = HashSet::new();
         let kept = ids.iter().filter_map(|id| compound(*id).filter(on_plane).or_else(|| Some(*id).filter(on_plane)));
-        Some(kept.collect())
+        kept.filter(|id| seen.insert(*id)).collect()
     }
 
     /// Plane-coordinate extent of a plane: the left plane is `extent` wide, the right one
