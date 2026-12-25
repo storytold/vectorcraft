@@ -380,6 +380,7 @@ impl Session {
         if self.active.is_none() {
             return;
         }
+        self.leave_user_text();
         self.restart_tool();
         let inside = self.draw_inside.take().filter(|_| self.draw_mode == crate::DrawMode::Inside);
         if self.draw_mode == crate::DrawMode::Inside {
@@ -406,7 +407,7 @@ impl Session {
     }
 
     /// Finish the tool's pending work in the current document and give it fresh state.
-    fn restart_tool(&mut self) {
+    pub(crate) fn restart_tool(&mut self) {
         if self.active.is_none() {
             return;
         }
@@ -440,6 +441,7 @@ impl Session {
     /// does, while the current document stays the same (a switch to another view of it). Draw
     /// Inside keeps drawing into the same object.
     pub fn reset_tool(&mut self) {
+        self.leave_user_text();
         self.restart_tool();
     }
 

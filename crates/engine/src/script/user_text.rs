@@ -32,7 +32,8 @@ pub(crate) struct UserText {
     /// the edit as the run ends is part of that step.
     pub(super) run_step: Option<Arc<Document>>,
     /// Whether the person chose a tool that does not take the text over while the script ran, which
-    /// ends the edit, also when they chose `tool` again after it ([`Self::tool_switched`]).
+    /// ends the edit, also when they chose `tool` again after it ([`Self::tool_switched`]), or went
+    /// to another document or view, also when they came back ([`Session::leave_user_text`]).
     left: bool,
 }
 
@@ -85,6 +86,16 @@ impl Session {
         let before = if discarded { None } else { self.tool.replace_text_reselection(None) };
         let (tool, prev_tool) = (self.tool_id(), options["prevTool"].clone());
         Some(UserText { uid, frame, tool, selection, prev_tool, before, new_type, run_step: None, left: false })
+    }
+
+    /// Notes that the person went to another document, or to another view of the same one, while the
+    /// script ran, which ends the edit. A script's own switch is not the person's.
+    pub(crate) fn leave_user_text(&mut self) {
+        if !self.script_in_run
+            && let Some(text) = &mut self.script_user_text
+        {
+            text.left = true;
+        }
     }
 
     /// Whether the tool that held `text`, or the one it was handed to since the run started, is still

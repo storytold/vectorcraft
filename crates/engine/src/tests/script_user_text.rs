@@ -506,6 +506,63 @@ fn a_tool_chosen_again_in_a_run_does_not_have_the_text_again() {
     assert_eq!(in_tool(&s), [json!(id.0), json!(0), json!(3)]);
 }
 
+/// Going to another document or to another view while a script runs ends the edit, also when the
+/// person comes back before the run ends, fails or is stopped. The script's own switch does not.
+#[test]
+fn a_document_left_and_shown_again_in_a_run_does_not_have_the_text_again() {
+    let start = |s: &mut Session, source: &str| {
+        s.script_frames = true;
+        assert_eq!(run(s, source).unwrap()["running"], true);
+    };
+    let pump = |s: &mut Session| (0..10_000).find_map(|_| s.script_pump()).expect("the run ends");
+    let in_front = |s: &mut Session| {
+        s.execute("file.new", &json!({"width": 300, "height": 300})).unwrap();
+        assert!(s.set_active(0));
+    };
+    let leave = |s: &mut Session, name: &str| match name {
+        "another document and back" => assert!(s.set_active(1) && s.set_active(0)),
+        "another document" => assert!(s.set_active(1)),
+        _ => s.reset_tool(),
+    };
+    for name in ["another document and back", "another document", "another view"] {
+        for source in ["vc.log(app.selection.contents);", "throw new Error('no');", "while (true) {}"] {
+            let (mut s, id) = editing(0, 0);
+            in_front(&mut s);
+            select_text(&mut s, "type", id, 7, 4);
+            start(&mut s, source);
+            if source.starts_with("while") {
+                assert!(s.script_pump().is_none());
+                leave(&mut s, name);
+                assert!(s.script_abandon());
+            } else {
+                leave(&mut s, name);
+                assert_eq!(pump(&mut s).is_err(), source.starts_with("throw"), "{name} {source}");
+            }
+            assert_eq!(s.tool_id(), "type", "{name} {source}");
+            assert_eq!(s.tool_options()["editing"], Value::Null, "{name} {source}");
+            assert_eq!(s.docs[0].selection.objects, [id], "{name} {source}");
+        }
+    }
+    // New type is not new any more, and the objects from before it are selected.
+    for (source, stays) in [("vc.log(1);", true), ("app.activeDocument.textFrames[0].contents = '';", false)] {
+        let (mut s, id, rect) = new_type();
+        s.tool_text("new", ViewInfo::default()).unwrap();
+        start(&mut s, source);
+        // A document opened while the script runs is in front until it is closed.
+        s.add_document(Document::new(300.0, 300.0), None);
+        assert!(s.close_document(1));
+        pump(&mut s).unwrap();
+        assert_eq!(s.tool_options()["editing"], Value::Null, "{source}");
+        assert_eq!(s.active().unwrap().doc.node(id).is_some(), stays, "{source}");
+        assert_eq!(selected(&s), [rect], "{source}");
+    }
+    let (mut s, id) = editing(0, 0);
+    in_front(&mut s);
+    select_text(&mut s, "type", id, 7, 4);
+    log(&mut s, "var d = app.activeDocument; app.activeDocument = app.documents[1]; app.activeDocument = d;");
+    assert_eq!(in_tool(&s), [json!(id.0), json!(7), json!(4)]);
+}
+
 /// A type tool and the Eyedropper hand selected characters to each other while a script runs, as
 /// they do without one, so the edit goes on in the tool chosen last, whether the run ends or
 /// fails. An insertion point is not handed over, and no other tool hands characters on.
