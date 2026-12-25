@@ -580,6 +580,14 @@ fn push_run(runs: &mut Vec<TextRun>, text: &str, style: CharStyle) {
     }
 }
 
+/// Append `end` (a space or a line break) set in `style` to `runs` after those of `line`, unless an
+/// ActualText goes on to the next line, or the line's own text ends in it.
+fn end_line(runs: &mut Vec<TextRun>, line: (&TextObject, &LineFacts), end: &str, style: CharStyle) {
+    if !line.1.runs_on && !line.0.runs.last().is_some_and(|r| r.text.ends_with(end)) {
+        push_run(runs, end, style);
+    }
+}
+
 /// The first of lines `texts` with the text `runs` of all of them, and the fonts the file carries
 /// that draw them. `None` when they use more than `MAX_FILE_FONTS` distinct carried fonts.
 pub(crate) fn joined(texts: &[(&TextObject, &LineFacts)], runs: Vec<TextRun>) -> Option<TextObject> {
@@ -651,9 +659,9 @@ fn laid_out(head: &Node, texts: &[(&TextObject, &LineFacts)], b: &Block, justify
         if k + 1 < texts.len() {
             if f.wraps {
                 style.tracking = spacing.tracking + spacing.word;
-                push_run(&mut runs, " ", style);
+                end_line(&mut runs, (t, f), " ", style);
             } else {
-                push_run(&mut runs, "\n", style);
+                end_line(&mut runs, (t, f), "\n", style);
             }
         }
     }
@@ -744,14 +752,18 @@ fn point_type(head: &Node, texts: &[(&TextObject, &LineFacts)], b: &Block) -> Op
     (step <= size * MAX_POINT_LEADING).then_some(())?;
     let leading = set_leading(texts, size, step);
     let mut runs: Vec<TextRun> = vec![];
-    for (k, (t, _)) in texts.iter().enumerate() {
+    for (k, (t, f)) in texts.iter().enumerate() {
         let mut style = CharStyle::default();
         for r in &t.runs {
             style = CharStyle { leading, ..r.style.clone() };
             push_run(&mut runs, &r.text, style.clone());
         }
         if k + 1 < texts.len() {
-            push_run(&mut runs, "\n", style);
+            // Point type breaks its lines only at line breaks, and the replacement has none here.
+            if f.runs_on {
+                return None;
+            }
+            end_line(&mut runs, (t, f), "\n", style);
         }
     }
     let mut t = joined(texts, runs)?;

@@ -31,6 +31,8 @@ use vectorcraft_engine::font_export::{
 };
 use vectorcraft_engine::font_specimen::{COMMAND as SPECIMEN_COMMAND, DEFAULT_SIZES, check_sample_limits, specimen};
 
+#[cfg(not(target_arch = "wasm32"))]
+mod install;
 mod live_preview;
 mod master_view;
 mod window;
@@ -170,6 +172,9 @@ enum Message {
     Error,
     SpecimenSizes,
     Suggestion,
+    /// What an install, an update or a removal did, or why it failed.
+    #[cfg(not(target_arch = "wasm32"))]
+    Installed,
     Warnings,
 }
 
@@ -221,6 +226,10 @@ pub(crate) struct Studio {
     /// The live preview of the drawing and font settings.
     #[serde(skip)]
     live: live_preview::LivePreview,
+    /// The installed font of the drawing.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[serde(skip)]
+    install: install::Install,
     /// The heights of the window's parts in its last frame.
     #[serde(skip)]
     parts: window::Parts,
@@ -768,12 +777,14 @@ impl Studio {
         Ok(())
     }
 
-    /// Drops the preview and the spacing proof of settings that no longer hold, and has the preview drawn again. The
-    /// last picture stays on screen until then.
+    /// Drops the preview and the spacing proof of settings that no longer hold, and has the preview drawn and the
+    /// installed font updated again. The last picture stays on screen until then.
     fn drop_preview(&mut self) {
         self.preview = None;
         self.spacing = None;
         self.live.restart();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.install.changed();
     }
 
     /// Drops everything made from the settings before the user changed them.
@@ -790,12 +801,31 @@ impl Studio {
     }
 
     /// Settings read again from the drawing keep the window state, including its picture, pending preview job,
-    /// measured heights and export format. The pending job becomes stale.
+    /// measured heights, export format and installed font. The pending preview job becomes stale.
     fn keep_window_state(&mut self, before: Studio) {
         self.live = before.live;
         self.live.restart();
         self.parts = before.parts;
         self.export_format = before.export_format;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.install = before.install;
+            self.install.changed();
+        }
+    }
+
+    /// The settings a font is built from, for a job.
+    fn font_settings(&self) -> Studio {
+        Studio {
+            family: self.family.clone(),
+            features: self.features.clone(),
+            sequence: self.sequence.clone(),
+            pairs: self.pairs.clone(),
+            baseline: self.baseline,
+            auto_space: self.auto_space,
+            margin: self.margin,
+            ..Default::default()
+        }
     }
 
     /// The glyphs of these settings in `doc`, checked for an export in the format `ext`. The preview has the format "".
@@ -2270,6 +2300,15 @@ fn kerning_ui(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::Doc
     changed
 }
 
+/// Drops the import choices of a closed Create Font and stops the updates of its installed font.
+fn window_closed(app: &mut VectorcraftApp) {
+    app.ui.font_import_pick = None;
+    app.ui.font_import_collection = None;
+    app.ui.font_import_coverage = None;
+    #[cfg(not(target_arch = "wasm32"))]
+    install::window_closed(app);
+}
+
 /// Shows Create Font as a modeless dialog layer of the window, so the pointer and the wheel over it stay in it.
 pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
@@ -2280,9 +2319,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         app.ui.font_export_warnings.retain(|uid, _| app.session.documents().iter().any(|doc| doc.uid == *uid));
     }
     if !app.ui.font_studio.as_ref().is_some_and(|s| s.open) {
-        app.ui.font_import_pick = None;
-        app.ui.font_import_collection = None;
-        app.ui.font_import_coverage = None;
+        window_closed(app);
         app.ui.font_studio_view.follow_import(false);
         return;
     }
@@ -2322,6 +2359,8 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
             s.suggestion = None;
             s.assign_use_names = false;
             s.live.restart();
+            #[cfg(not(target_arch = "wasm32"))]
+            s.install.changed();
         } else {
             let read = saved.cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_else(|| Studio { margin: 50, ..Default::default() });
             let before = std::mem::replace(&mut s, read);
@@ -2339,6 +2378,8 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         s.preview = None;
         s.spacing = None;
         s.live.drawing_changed();
+        #[cfg(not(target_arch = "wasm32"))]
+        s.install.drawing_changed(st.revision);
         s.mapped.clear();
         s.checked_format = None;
         if s.audit.as_ref().is_some_and(|(revision, _)| *revision != st.revision) {
@@ -2374,6 +2415,8 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         None => dialog,
     };
     let manual_preview = app.jobs().runs_inline();
+    #[cfg(not(target_arch = "wasm32"))]
+    let install = install::shown(&mut s, app);
     let mut contents = window::Contents {
         s: &mut s,
         state: &mut app.ui,
@@ -2382,6 +2425,8 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         active_board,
         lang,
         manual_preview,
+        #[cfg(not(target_arch = "wasm32"))]
+        install,
         revealed: false,
         asked: window::Asked::default(),
     };
@@ -2414,7 +2459,9 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
             }
         }
     });
-    let window::Asked { preview, action, collection, coverage, mut jump, add, assign } = contents.asked;
+    #[cfg(not(target_arch = "wasm32"))]
+    let asked_install = contents.asked.install;
+    let window::Asked { preview, action, collection, coverage, mut jump, add, assign, .. } = contents.asked;
     if measured_width != width {
         s.min_dialog_width = measured_width;
         ctx.request_repaint();
@@ -2485,10 +2532,13 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     apply_coverage_action(app, &mut s, &ctx, coverage, open);
     if open {
         live_preview::update(&mut s, app, &ctx, preview);
+        #[cfg(not(target_arch = "wasm32"))]
+        install::update(&mut s, app, &ctx, asked_install);
     } else {
-        app.ui.font_import_pick = None;
-        app.ui.font_import_collection = None;
-        app.ui.font_import_coverage = None;
+        // `window_closed` reaches only the settings in the window state, and these are not back there yet.
+        #[cfg(not(target_arch = "wasm32"))]
+        s.install.window_closed();
+        window_closed(app);
         clear_panel_error(app);
     }
     s.open = open;

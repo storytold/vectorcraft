@@ -22,6 +22,7 @@ use vectorcraft_doc::{
 
 use super::blends::LiveBlend;
 use super::envelopes::Record;
+use super::meshes::StyledMesh;
 use super::{Writer, Xy, blend_code, clip_path, compound_path, hide, texts};
 use crate::ai_ops;
 use crate::ps;
@@ -248,10 +249,12 @@ fn styled_group(n: &Node, nesting: bool) -> bool {
 }
 
 /// May gradient mesh, blend or envelope `n` be read back live after a drawn look: without fills or
-/// strokes of its own, and a blend without an opacity mask? Whether an envelope of type is written live
-/// is known once its type is ([`Writer::write_envelope`]).
+/// strokes of its own, and a blend without an opacity mask or type in its key objects (the reader
+/// keeps the drawn steps of a styled blend of type, [`crate::import`]'s `drop_styled_waiting_blend`)?
+/// Whether an envelope of type is written live is known once its type is
+/// ([`Writer::write_envelope`]).
 fn live_art_reads(n: &Node) -> bool {
-    n.appearance.items.is_empty() && !(matches!(n.kind, NodeKind::Blend { .. }) && n.extras().mask.is_some())
+    n.appearance.items.is_empty() && !(matches!(n.kind, NodeKind::Blend { .. }) && (n.extras().mask.is_some() || holds_type(n)))
 }
 
 /// Does `n`, or an object in it when it isn't live art ([`is_live`]), need an art style of its own, which
@@ -689,7 +692,7 @@ impl Writer<'_> {
     /// ([`super::texts::TextDoc::set_link`]): each is held by an art style of one paint, its color
     /// with its swatch at its tint or its pattern as placed in the document, which key 5 of a run's
     /// paint names ([`Self::type_paint_style`]), or by none.
-    pub(super) fn link_type_paints(&mut self, texts: &[&vectorcraft_doc::TextObject]) {
+    pub(in crate::ai_editing) fn link_type_paints(&mut self, texts: &[&vectorcraft_doc::TextObject]) {
         for p in self.texts.unlooked_links(texts) {
             let style = self.type_paint_style(&p);
             self.texts.set_link(&p, style);
@@ -1105,7 +1108,9 @@ impl Writer<'_> {
                 "Adobe Zigzag" // brand-ok: the filter's name in the files
             }
             "blur.gaussian" => {
-                d.real("blur", num(p, "radius")?);
+                // The blur's standard deviation (half the radius) in pixels at the raster effects
+                // resolution, 72 to the inch in a file that doesn't give one, as this one doesn't.
+                d.real("blur", num(p, "radius")? / 2.0);
                 "Adobe PSL Gaussian Blur" // brand-ok: the filter's name in the files
             }
             _ => return None,
@@ -1426,12 +1431,12 @@ impl Writer<'_> {
     }
 
     /// What gradient mesh, blend or envelope `n` is written live with, apart from its effects, which its
-    /// art style holds; `None` when it is written as its art ([`Self::mesh_record`],
+    /// art style holds; `None` when it is written as its art ([`Self::styled_mesh`],
     /// [`Self::live_blend`], [`Self::envelope_record`]). A blend's share of the reader's budget is
     /// taken.
     fn live_art(&mut self, n: &Node) -> Option<LiveArt> {
         match &n.kind {
-            NodeKind::Mesh(m) => self.mesh_record(m).map(LiveArt::Mesh),
+            NodeKind::Mesh(m) => self.styled_mesh(n.id, m).map(LiveArt::Mesh),
             NodeKind::Blend { .. } => {
                 let plain = without_effects(n);
                 self.live_blend(&plain).map(|b| LiveArt::Blend(plain, b))
@@ -1698,7 +1703,7 @@ impl Writer<'_> {
             look.extras_mut().mask = None;
         }
         match (&look.kind, live) {
-            (_, Some(LiveArt::Mesh(record))) => self.write_mesh(record, Xy::PLAIN),
+            (_, Some(LiveArt::Mesh(mesh))) => self.mesh_look(mesh),
             (_, Some(LiveArt::Blend(plain, _) | LiveArt::Envelope(plain, _))) => self.drawn_art(plain, Xy::PLAIN, None, false),
             (NodeKind::Group { children, clip: false }, _) => {
                 for c in children {
@@ -1714,7 +1719,7 @@ impl Writer<'_> {
     /// from the look. False when it isn't written: at the object limit.
     fn styled_live(&mut self, live: &LiveArt, xy: Xy) -> bool {
         match live {
-            LiveArt::Mesh(record) => self.styled_mesh(record, xy),
+            LiveArt::Mesh(mesh) => self.write_styled_mesh(mesh, xy),
             LiveArt::Blend(plain, blend) => self.write_blend(blend, plain),
             LiveArt::Envelope(plain, record) => {
                 if !self.write_envelope(record, plain, Xy::PLAIN) {
@@ -1886,10 +1891,10 @@ struct StyleStart {
     images_left_out: bool,
 }
 
-/// What a gradient mesh, blend or envelope is written live with ([`Writer::live_art`]): the mesh's
-/// record, or the blend or envelope without its effects and what its data holds.
+/// What a gradient mesh, blend or envelope is written live with ([`Writer::live_art`]): the mesh
+/// with its record, or the blend or envelope without its effects and what its data holds.
 enum LiveArt {
-    Mesh(String),
+    Mesh(StyledMesh),
     Blend(Node, LiveBlend),
     Envelope(Node, Record),
 }

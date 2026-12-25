@@ -35,6 +35,10 @@
 //!   their dictionaries carry, read by [`assets`].
 //! - Objects on Path: a group whose objects' dictionaries carry ids, and a record of the
 //!   `/Document` dictionary naming them, read by [`on_path`].
+//! - Image Trace: a source image on `%_` lines with the tracing's options in its dictionary, the
+//!   drawn tracing, and the plug-in's `XP`, read by [`trace`].
+//! - Perspective: the grid in the `/Document` dictionary and the plane an object's dictionary puts it
+//!   on, read by [`perspective`].
 //! - Images: `%AI5_BeginRaster`, the colour space `XN`, `[matrix] bounds w h bits type alpha …`
 //!   and the samples after `XI`. 8-bit CMYK samples keep their ink amounts in a CMYK TIFF, and
 //!   an alpha channel that hides part of such an image becomes its opacity mask; other samples
@@ -163,7 +167,9 @@ mod legacy_object;
 mod masks;
 mod on_path;
 mod ops;
+mod perspective;
 mod raster;
+mod trace;
 mod types;
 
 pub(crate) use art::join_and;
@@ -181,17 +187,21 @@ pub(crate) use on_path::on_path_measured;
 #[cfg(test)]
 pub(crate) use ops::array_slots;
 pub(crate) use ops::{ParsedStyle, parse_art_style, parsed_moves_with, parsed_type_color, parsed_type_pattern, read_parsed_style, read_style_list};
+pub(crate) use perspective::{scale_perspective, take_plane};
 #[cfg(test)]
 pub(crate) use raster::with_image_limits;
 pub(crate) use types::BLEND_BUDGET;
 pub(crate) use types::MAX_NODES;
 pub(crate) use types::TYPE_STYLE_UNREAD;
 use types::{
-    BrushArtColors, FLIP, Frame, GState, Kind, MAX_PLACED_DOCUMENT, ObjectState, PatternHead, PendingEnvelope, Place, PlacedTail, Raster, SymbolHead,
+    BlendArt, BrushArtColors, FLIP, Frame, GState, Kind, MAX_PLACED_DOCUMENT, ObjectState, PatternHead, PendingEnvelope, Place, PlacedTail, Raster,
+    SymbolHead, UnreadMarks,
 };
 #[cfg(test)]
 pub use types::{GRAPH_PLAIN, GRAPH_UNENDED, NON_NATIVE_ART, NON_NATIVE_ART_UNREAD, VERSIONED_UNENDED};
 pub use types::{LINKED_PLACEHOLDERS, LINKED_PREVIEWS, PlacedEps, PlacedPage, STYLES_UNREAD, TypeLeftPlain};
+#[cfg(test)]
+pub(crate) use types::{blend_looks, unread_lookups};
 pub(super) use types::{blend_mode, blend_name};
 
 #[path = "legacy_text.rs"]
@@ -259,6 +269,11 @@ pub struct Structure {
     /// The warped text objects and those with dashes aligned to corners, checked against their drawn
     /// looks once their type is laid out.
     pub warped_type: super::envelope::WarpedType,
+    /// The blends whose key objects hold type, made live once their type is in its slots.
+    pub typed_blends: super::blend::TypedBlends,
+    /// The text frames (story and frame) that the key objects of blends held which came in as their
+    /// drawn steps before their type was read.
+    pub frames_of_left_keys: Vec<(u32, usize)>,
     /// The document's graphic styles are those of the file's style list, in place of the defaults.
     pub styles_read: bool,
     /// The paints the text document's characters take in place of their own colors, by the name
@@ -493,6 +508,10 @@ impl InkScan {
     }
 }
 
+/// What [`swatch_names`] finds: the names, the first art styles section, the raster effects
+/// resolution and the [`obj::Names`] to read the data with.
+type SwatchNames<'a> = (ShownNames, Option<&'a [u8]>, Option<f64>, obj::Names);
+
 /// The names the gradients and patterns of the editing data `data` get in the document
 /// ([`ShownNames`]), with the names its other swatches can have reserved first: Registration, the
 /// default swatches of both color modes when the palette the reader keeps is missing or empty, the
@@ -501,10 +520,11 @@ impl InkScan {
 /// content, the prolog, resources, sections it skips (such as symbols and the text document) or
 /// what follows the trailer. The palette the reader keeps is the last one outside those and the
 /// sections it reads on their own. Names that aren't UTF-8 are read in `encoding`. With them, the
-/// first art styles section, and the [`obj::Names`] to read the data with, which hold the
-/// document's color model and, in a CMYK document, the colors of its named colors, those only
-/// symbols' art has too ([`Reader::with_names`] adds the header and style colors).
-fn swatch_names(data: &[u8], encoding: NameEncoding) -> (ShownNames, Option<&[u8]>, obj::Names) {
+/// first art styles section and the raster effects resolution, when the data has them, and the
+/// [`obj::Names`] to read the data with, which hold the document's color model and, in a CMYK
+/// document, the colors of its named colors, those only symbols' art has too
+/// ([`Reader::with_names`] adds the header and style colors).
+fn swatch_names(data: &[u8], encoding: NameEncoding) -> SwatchNames<'_> {
     let (found, complete) = scan_swatch_names(data, encoding, None);
     if complete { found } else { scan_swatch_names(data, encoding, Some(true)).0 }
 }
@@ -512,7 +532,7 @@ fn swatch_names(data: &[u8], encoding: NameEncoding) -> (ShownNames, Option<&[u8
 /// [`swatch_names`] in one pass, and whether it is complete: not when the last color model the data
 /// gives is CMYK but comes after content already passed over in another one. `cmyk` is the
 /// document's color model when it is known, whatever the data gives.
-fn scan_swatch_names(data: &[u8], encoding: NameEncoding, cmyk: Option<bool>) -> ((ShownNames, Option<&[u8]>, obj::Names), bool) {
+fn scan_swatch_names(data: &[u8], encoding: NameEncoding, cmyk: Option<bool>) -> (SwatchNames<'_>, bool) {
     /// The sections the reader reads on their own whose definitions and colors it keeps.
     const READ_APART: &[&str] = &["BeginPattern", "BeginBrushPattern", "BeginPluginObject", "BeginArtStyles", "BeginArtStyleList"];
     let mut names = ShownNames::default();
@@ -538,6 +558,7 @@ fn scan_swatch_names(data: &[u8], encoding: NameEncoding, cmyk: Option<bool>) ->
     let (mut palette_at, mut palette) = (None, None);
     // Where the first art styles section starts, and that section.
     let (mut styles_at, mut styles) = (None, None);
+    let mut ppi = document::RasterPpi::default();
     // A pattern's name is the first string of its definition.
     let mut head = false;
     // ASCII85 data in comment lines is skipped past, as the reader skips it.
@@ -618,6 +639,9 @@ fn scan_swatch_names(data: &[u8], encoding: NameEncoding, cmyk: Option<bool>) ->
             }
             _ => {}
         }
+        if section.is_none() {
+            ppi.token(&t.tok);
+        }
         if decoder.cmyk {
             inks.token(&t.tok, section.map(|s| s.0));
         } else {
@@ -642,7 +666,7 @@ fn scan_swatch_names(data: &[u8], encoding: NameEncoding, cmyk: Option<bool>) ->
     palette.own_names().for_each(|n| names.reserve(n));
     colors.names.iter().for_each(|n| names.reserve(n));
     let complete = !(decoder.cmyk && without_inks);
-    ((names, styles, inks.colors.into_names(&palette)), complete)
+    ((names, styles, ppi.found, inks.colors.into_names(&palette)), complete)
 }
 
 /// What the brushes and brush art read so far give a brushed stroke.
@@ -692,6 +716,16 @@ struct Reader<'a> {
     variables: VariableRead,
     /// The Objects on Path records of the `/Document` dictionary and the ids of the objects.
     on_path: on_path::OnPath,
+    /// The Image Trace object whose source image was read last ([`Reader::end_trace`]).
+    trace: Option<trace::PendingTrace>,
+    /// The last live tracing named, and the file's name for it, which goes to its drawn look when
+    /// that stands for it.
+    trace_name: Option<(NodeId, String)>,
+    /// The linked images whose pixels aren't in the data (`XF`), in reading order: they show a
+    /// placeholder.
+    placeholder_images: Vec<NodeId>,
+    /// The perspective grid of the `/Document` dictionary.
+    perspective: perspective::Perspective,
     /// The Asset Export collection of the `/Document` dictionary and the ids of the objects.
     assets: assets::Assets,
     gradients: HashMap<String, Gradient>,
@@ -741,7 +775,7 @@ struct Reader<'a> {
     unknown: BTreeSet<String>,
     /// What layers that don't show have that this reader doesn't read.
     hidden_unread: BTreeSet<String>,
-    unread: Vec<(NodeId, Vec<String>)>,
+    unread: UnreadMarks,
     /// The art boxes (symbol space) of symbols whose definition can be measured but not read
     /// whole, by their name in the file: their instances come in as the page draws them.
     symbol_bounds: HashMap<String, Rect>,
@@ -796,6 +830,10 @@ struct Reader<'a> {
     blend_record: Option<(usize, Vec<u8>)>,
     /// How many more objects blends may lay out in this import ([`super::blend::live_blend`]).
     blend_budget: usize,
+    /// The blends that wait for the type of their key objects ([`super::blend::TypedBlend`]).
+    typed_blends: Vec<super::blend::TypedBlend>,
+    /// What was found out about the groups that blend records were read after.
+    blend_art: BlendArt,
     /// The group on `%_` lines an envelope's dictionary just took (see [`Reader::drop_envelope_art`]).
     envelope_art: Option<Node>,
     /// The envelope dictionaries whose `AIDeformArtKey` block (`X=` … `X+`) is being read, as how
@@ -884,6 +922,9 @@ struct Reader<'a> {
     mixed_inks: bool,
     /// The art styles (`%AI9_BeginArtStyles`), by name.
     styles: HashMap<String, super::style::ArtStyle>,
+    /// The raster effects resolution the art styles' blurs are read at, found before the
+    /// `/Document` that gives it ([`document::RasterPpi`]).
+    styles_ppi: f64,
     /// The style list (`%AI9_BeginArtStyleList`): the Graphic Styles panel's names, in its order.
     style_list: Vec<Vec<u8>>,
     /// `None` until the style list is read; then whether it holds something other than white space,
@@ -932,6 +973,9 @@ struct Reader<'a> {
     slot_frames: HashMap<NodeId, Option<BezPath>>,
     /// [`Structure::type_clips`].
     type_clips: HashMap<NodeId, NodeId>,
+    /// The frames of type in linked areas used as a mask, each with its thread's first frame: they
+    /// are one clipping path ([`Self::group_linked_type`]).
+    linked_clips: HashMap<NodeId, NodeId>,
     /// The groups (`u` … `U`) whose only object is a text object, or another such group.
     type_groups: HashSet<NodeId>,
     /// The groups whose type took their place, each with that type's slot id
@@ -942,7 +986,8 @@ struct Reader<'a> {
     ungrouped_hidden: HashMap<NodeId, Vec<NodeId>>,
     /// Groups made around one legacy text slot with its own state.
     legacy_slot_groups: HashSet<NodeId>,
-    /// Groups replaced by their clipping text slots, for remapping XML ids in one pass.
+    /// Groups replaced by their clipping text slots, or by the frames of linked type that doesn't clip (the last frame),
+    /// for remapping XML ids and asset members in one pass each.
     legacy_slot_ids: HashMap<NodeId, NodeId>,
     /// The empty groups that stand for legacy text with no art until the container they are in closes
     /// ([`Reader::pop_frame`]), and the empty groups in them.
@@ -1096,11 +1141,12 @@ impl<'a> Reader<'a> {
     /// colors `program_colors`: they count after those of the data's own header.
     fn with_program_header(data: &'a [u8], encoding: NameEncoding, program_colors: &[Named]) -> Self {
         let mut r = Self::new(data);
-        let (names, styles, colors) = swatch_names(data, encoding);
+        let (names, styles, ppi, colors) = swatch_names(data, encoding);
         r.global_names = names;
         r.names = colors;
+        r.styles_ppi = ppi.unwrap_or(super::style::DEFAULT_PPI);
         if let Some(section) = styles {
-            r.styles = super::style::art_styles_in(section, &mut r.names);
+            r.styles = super::style::art_styles_in(section, &mut r.names, r.styles_ppi);
         }
         if r.names.cmyk {
             let of_type: Vec<_> =
@@ -1143,6 +1189,10 @@ impl<'a> Reader<'a> {
             header_done: false,
             variables: VariableRead::default(),
             on_path: on_path::OnPath::default(),
+            trace: None,
+            trace_name: None,
+            placeholder_images: vec![],
+            perspective: perspective::Perspective::default(),
             assets: assets::Assets::default(),
             gradients: HashMap::new(),
             global_names: ShownNames::default(),
@@ -1167,7 +1217,7 @@ impl<'a> Reader<'a> {
             unsupported: BTreeSet::new(),
             unknown: BTreeSet::new(),
             hidden_unread: BTreeSet::new(),
-            unread: Vec::new(),
+            unread: UnreadMarks::default(),
             symbol_bounds: HashMap::new(),
             symbol_names: HashMap::new(),
             arrowheads: HashMap::new(),
@@ -1195,6 +1245,8 @@ impl<'a> Reader<'a> {
             blend_roles: HashMap::new(),
             blend_record: None,
             blend_budget: BLEND_BUDGET,
+            typed_blends: Vec::new(),
+            blend_art: BlendArt::default(),
             envelope_art: None,
             envelope_blocks: Vec::new(),
             envelopes: Vec::new(),
@@ -1225,6 +1277,7 @@ impl<'a> Reader<'a> {
             mesh_undo: None,
             container_undo: None,
             styles: HashMap::new(),
+            styles_ppi: super::style::DEFAULT_PPI,
             style_list: vec![],
             style_list_filled: None,
             style_links: vec![],
@@ -1249,6 +1302,7 @@ impl<'a> Reader<'a> {
             symbol_frames: HashMap::new(),
             slot_frames: HashMap::new(),
             type_clips: HashMap::new(),
+            linked_clips: HashMap::new(),
             type_groups: HashSet::new(),
             ungrouped: HashMap::new(),
             ungrouped_hidden: HashMap::new(),
