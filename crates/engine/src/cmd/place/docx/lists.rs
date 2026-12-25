@@ -52,7 +52,7 @@ pub(in crate::cmd::place) struct Level {
     /// U+0000 is a `%` that stands for itself (an RTF file's; a Word document's text has none).
     pub(in crate::cmd::place) text: String,
     /// The number of the picture bullet that replaces each character of the marker.
-    picture: Option<u32>,
+    pub(in crate::cmd::place) picture: Option<u32>,
     /// What is between the marker and the paragraph's text: a tab, a space or nothing.
     pub(in crate::cmd::place) suffix: &'static str,
     /// The marker ends at the first line's start instead of starting there.
