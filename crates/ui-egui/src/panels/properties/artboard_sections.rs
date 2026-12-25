@@ -28,7 +28,7 @@ use crate::panels::{artboards, transform};
 /// Edit Artboards (the Artboard tool): a Transform section with the active artboard's reference
 /// point, position and size (a new W or H, preset or orientation goes to the selected artboards
 /// in one undo step, skipping locked artboards among the other selected ones), its preset and
-/// orientation, and Move and Scale Artwork with Artboard; then an Artboards section with its
+/// orientation, and Move and Scale Artwork with Artboard with Include Locked and Hidden between them; then an Artboards section with its
 /// name (edited to rename it), the Artboard Options icon, its Fill, Guide Label, display
 /// marks and Video Ruler Pixel Aspect Ratio (also for every selected artboard), New Artboard and Delete Artboard;
 /// Global with Artboard Options' three application preferences; and Quick Actions: Rearrange All and Exit back to the
@@ -555,6 +555,35 @@ mod tests {
         assert_eq!(panel.toggled("Update While Dragging"), Some(Mixed::Same(false)));
     }
 
+    /// Include Locked and Hidden, between Move and Scale Artwork with Artboard, sets the preference without an undo step
+    /// and follows a change made elsewhere. It is dimmed while Move Artwork with Artboard is off.
+    #[test]
+    fn include_locked_and_hidden_sets_the_preference_while_the_art_moves() {
+        let name = "Include Locked and Hidden";
+        let mut panel = Panel::new(three_boards(&[0]), draw);
+        panel.room(egui::vec2(800.0, 900.0));
+        let (original, undo) = (doc(&panel), undo_steps(&panel));
+        let on = |panel: &Panel| panel.app().session.prefs.move_locked_with_artboard;
+        let [before, own, after] = ["Move Artwork with Artboard", name, "Scale Artwork with Artboard"].map(|n| panel.rect(n));
+        assert!(before.bottom() <= own.top() + 0.5 && own.bottom() <= after.top() + 0.5, "{before:?} {own:?} {after:?}");
+        assert_eq!(panel.toggled(name), Some(Mixed::Same(false)));
+        panel.click(name);
+        assert!(on(&panel));
+        assert_eq!(panel.toggled(name), Some(Mixed::Same(true)));
+        assert_eq!(doc(&panel), original);
+        assert_eq!(undo_steps(&panel), undo);
+        panel.app().run("prefs.set", json!({"key": "moveLockedWithArtboard", "value": false})).unwrap();
+        panel.frame();
+        assert_eq!(panel.toggled(name), Some(Mixed::Same(false)), "the box follows a change made elsewhere");
+
+        panel.click("Move Artwork with Artboard");
+        assert!(!panel.enabled(name));
+        panel.click(name);
+        assert!(!on(&panel), "a click on the dimmed box changes nothing");
+        panel.click("Move Artwork with Artboard");
+        assert!(panel.enabled(name));
+    }
+
     /// The Convert to Artboards Offset under Global shows the preference in the General unit. A typed length is a draft
     /// until Enter, which sets the preference without an undo step, and the next Convert to Artboards uses it.
     #[test]
@@ -692,10 +721,12 @@ mod tests {
             panel.paint_at(scale);
             let checks = ["Show Center Mark", "Show Cross Hairs", "Show Video Safe Areas"];
             let global = ["Fade Region Outside Artboard", "Update While Dragging"];
+            let art = ["Move Artwork with Artboard", "Include Locked and Hidden", "Scale Artwork with Artboard"];
+            panel.assert_whole(&art, width);
             panel.assert_whole(&checks, width);
             panel.assert_whole(&global, width);
             panel.assert_whole(&["Guide Label:", RATIO], width);
-            let mut rows: Vec<_> = checks.iter().map(|name| (*name, panel.rect_role(name, Role::CHECK_BOX))).collect();
+            let mut rows: Vec<_> = art.iter().chain(&checks).map(|name| (*name, panel.rect_role(name, Role::CHECK_BOX))).collect();
             rows.push((RATIO, panel.rect_role(RATIO, Role::SPIN_BUTTON)));
             rows.extend(global.iter().map(|name| (*name, panel.rect_role(name, Role::CHECK_BOX))));
             for (name, rect) in &rows {

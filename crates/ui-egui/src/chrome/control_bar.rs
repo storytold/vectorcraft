@@ -24,6 +24,9 @@ use crate::panels::stroke as stroke_panel;
 pub(crate) mod rank {
     /// The Select Similar button and its menu: the first to leave.
     pub const SELECT_SIMILAR: u8 = 1;
+    /// The Artboard tool's Include Locked and Hidden, the first to leave with that tool, which never shows Select
+    /// Similar.
+    pub const LOCKED_ART: u8 = 1;
     /// The Snapping menu.
     pub const SNAPPING: u8 = 2;
     /// The object's inline reference point, X/Y fields and Width/Height fields, in that order, while the type groups

@@ -3735,6 +3735,59 @@ fn the_artboard_tool_s_control_bar_follows_its_two_groups() {
     assert!(bar.shows("Name:") && bar.shows("Move Artwork with Artboard"), "{:?}", bar.names());
 }
 
+/// While the Artboard tool is in use, the Control bar has Include Locked and Hidden between Move and Scale Artwork
+/// with Artboard. A click sets the preference, and the box follows a change made elsewhere. It is dimmed, and a
+/// click leaves the preference as it is, while Move Artwork with Artboard is off.
+#[test]
+fn the_artboard_tool_s_control_bar_includes_locked_and_hidden_art() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let name = "Include Locked and Hidden";
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    app.select_tool("selection");
+    let mut bar = control_shown(app);
+    bar.room(egui::vec2(2400.0, 300.0)).settle();
+    assert!(bar.find(name).is_none(), "the Selection tool does not have it");
+    bar.app().select_tool("artboard");
+    bar.settle();
+    let [before, own, after] = ["Move Artwork with Artboard", name, "Scale Artwork with Artboard"].map(|n| bar.named(n).rect);
+    assert!(before.right() <= own.left() && own.right() <= after.left(), "{before:?} {own:?} {after:?}");
+    let on = |bar: &Shown| bar.app().session.prefs.move_locked_with_artboard;
+    for want in [true, false] {
+        bar.click(name).settle();
+        assert_eq!(on(&bar), want, "a click sets the preference");
+        let target = bar.named(name);
+        assert_eq!(bar.checked(&target), want, "the box shows it");
+    }
+    bar.app().run("prefs.set", json!({"key": "moveLockedWithArtboard", "value": true})).unwrap();
+    let target = bar.settle().named(name);
+    assert!(bar.checked(&target), "the box follows a change made elsewhere");
+    assert!(!bar.tree().is_disabled_key(target.node));
+
+    bar.click("Move Artwork with Artboard").settle();
+    let target = bar.named(name);
+    assert!(bar.tree().is_disabled_key(target.node), "dimmed while Move Artwork with Artboard is off");
+    bar.click_on(&target).settle();
+    assert!(on(&bar), "a click on the dimmed box changes nothing");
+}
+
+/// A Control bar that runs out of room leaves Include Locked and Hidden out before the Snapping menu and before Move and
+/// Scale Artwork with Artboard, which show or go together.
+#[test]
+fn include_locked_and_hidden_leaves_the_control_bar_before_its_neighbors() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    app.select_tool("artboard");
+    let mut bar = control_shown(app);
+    let names = ["Include Locked and Hidden", "Snapping", "Move Artwork with Artboard", "Scale Artwork with Artboard"];
+    let seen = control_bar_widths(&mut bar, &names);
+    assert!(seen.iter().any(|s| s[0]), "a wide bar shows it");
+    assert!(seen.iter().all(|s| !s[0] || (s[1] && s[2])), "it never shows without Snapping and its neighbors");
+    assert!(seen.iter().any(|s| s[1] && s[2] && !s[0]), "some width shows them without it");
+    assert!(seen.iter().all(|s| s[2] == s[3]), "its neighbors show or go together");
+}
+
 /// Whether the Control bar shows each of `names`, at each width from 2400 down to 150 points in 10-point steps.
 fn control_bar_widths(bar: &mut Shown, names: &[&str]) -> Vec<Vec<bool>> {
     (15..=240)
