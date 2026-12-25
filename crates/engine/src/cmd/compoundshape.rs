@@ -168,6 +168,7 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
     let no_area = order.iter().any(|n| adds_no_area(d, n, &hook));
     let style = order.into_iter().find_map(|n| top_style(d, n, &hook));
     let id = s.edit("Make Compound Shape", |d, sel| {
+        super::intertwine::check_joining(d, &roots, C)?;
         let gid = d.alloc_id();
         let id = d.wrap(&roots, |children| {
             let children = children

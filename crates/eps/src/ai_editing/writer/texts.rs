@@ -219,10 +219,10 @@ fn paint(c: &Color, style: Option<&str>) -> V {
 
 /// A paint of type that an art style holds ([`TextDoc::links`]).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum LinkKey {
+pub(super) enum LinkKey {
     /// A color linked to a swatch: the swatch's name and the tint's bits.
     Swatch(String, u32),
-    /// A pattern: its name and the bits of its placement in the document.
+    /// A pattern: its name and the bits of its placement in the document or a symbol's space.
     Pattern(String, [u64; 6]),
 }
 
@@ -277,13 +277,13 @@ fn run_paints(t: &TextObject) -> impl Iterator<Item = Cow<'_, Paint>> {
 }
 
 /// Has a character of type `t` a pattern fill or stroke?
-pub(in crate::ai_editing) fn patterned(t: &TextObject) -> bool {
+pub(super) fn patterned(t: &TextObject) -> bool {
     let pattern = |p: &Paint| matches!(p, Paint::Pattern { .. });
     t.runs.iter().any(|r| !r.text.is_empty() && (pattern(&r.style.fill) || pattern(&r.style.stroke)))
 }
 
 /// Can the text document hold type `t` of object `n` as it is: type it holds ([`holds_type`]) with
-/// no fills, strokes, effects or opacity mask of the object's own?
+/// no fills, strokes or effects of the object's own? Its opacity mask goes in its dictionary.
 pub(in crate::ai_editing) fn holds(n: &Node, t: &TextObject, wrap_held: bool) -> bool {
     plain(n) && holds_type(t, wrap_held)
 }
@@ -480,12 +480,10 @@ fn shape(t: &TextObject) -> Option<PathData> {
     }
 }
 
-/// Has text object `n` no fills, strokes or effects of its own that paint or show, and no opacity
-/// mask (the reader doesn't keep a text object's mask)?
+/// Has text object `n` no fills, strokes or effects of its own that paint or show?
 fn plain(n: &Node) -> bool {
     n.appearance.items.iter().all(|i| !i.visible() || (i.paint().is_none() && !i.effects().iter().any(|e| e.visible)))
         && !n.appearance.effects.iter().any(|e| e.visible)
-        && n.extras().mask.is_none()
 }
 
 /// The area type of `doc` whose wrap shapes the reader of the editing data works out again as they
@@ -1409,7 +1407,9 @@ pub(in crate::ai_editing) struct TextDoc {
     /// placement in the document, looked at so far: the art style that holds each (a style of one
     /// paint, the color with its swatch or the pattern, which key 5 of a run's paint names), `None`
     /// for a color whose link the editing data can't hold ([`super::Writer::link_type_paints`]).
-    links: HashMap<LinkKey, Option<String>>,
+    /// Each symbol's art has its own while it is written, its patterns' placements in the symbol's
+    /// space ([`super::Writer::define_symbol`]).
+    pub(super) links: HashMap<LinkKey, Option<String>>,
     /// The document's color mode, whose color model type's colors are written in
     /// ([`ai_ops::in_mode`]).
     color_mode: ColorMode,
