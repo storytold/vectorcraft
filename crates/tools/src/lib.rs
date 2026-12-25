@@ -990,7 +990,6 @@ pub(crate) mod testutil {
             slices_locked: false,
             auto_add_delete: true,
             select_new_art: true,
-            scissors_cut_width_profile: false,
             select_width_edited_paths: false,
             width_start_arrow: false,
             selection_tolerance: 3.0,
@@ -1011,6 +1010,9 @@ pub(crate) mod testutil {
             snap_tolerance: 2.0,
             handles_multiple: true,
             cmd_drag_scales_handles: false,
+            alt_drag_keeps_copy: false,
+            // The engine has shown each preview a tool asked for, copies included.
+            copy_shown: true,
             corner_widget_max_angle: 177.0,
             move_locked_with_artboard: false,
             pen_rubber_band: true,

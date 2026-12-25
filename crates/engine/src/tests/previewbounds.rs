@@ -1036,7 +1036,6 @@ fn a_groups_own_contour_fill_is_measured_where_it_paints() {
     run(&mut s, "shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 100}));
     run(&mut s, "paint.setStroke", json!({"none": true}));
     let g = NodeId(run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap());
-    run(&mut s, "prefs.set", json!({"key": "showContourGradient", "value": true}));
     run(&mut s, "appearance.addFill", json!({"ids": [g.0]}));
     let gradient = json!({"kind": "contour", "contour": {"direction": "outward", "distance": 14.0}});
     run(&mut s, "paint.setFill", json!({"ids": [g.0], "item": 0, "gradient": gradient}));

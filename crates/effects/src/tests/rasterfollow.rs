@@ -664,7 +664,7 @@ fn a_pinned_transform_keeps_its_reference_point_without_its_raster_effects() {
 
 /// The raster effects stored on a fill's Transform effect follow the object's Transform effect as
 /// they do in the list: when an earlier or a later Transform effect of the fill makes copies, which
-/// holds them back, and when the effect has no distance to scale.
+/// holds them back, when a pixel filter's cells scale, and when a turn leaves a blur as it is.
 #[test]
 fn stored_raster_effects_follow_the_objects_transform_as_listed_ones_do() {
     let path = shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0));
@@ -677,9 +677,14 @@ fn stored_raster_effects_follow_the_objects_transform_as_listed_ones_do() {
             vec![shadow(10.0, 0.0, 0.0), transform(json!({"rotate": 90})), transform(json!({"scaleH": 200, "scaleV": 200, "copies": 1}))],
         ),
         (
-            "a glass",
+            "a pixel filter",
             json!({"scaleH": 300, "scaleV": 300}),
-            vec![fx("distort.glass", json!({"distortion": 20})), transform(json!({"scaleH": 200, "scaleV": 200, "reference": 0}))],
+            vec![fx("pixelate.crystallize", json!({"cellSize": 20})), transform(json!({"scaleH": 200, "scaleV": 200, "reference": 0}))],
+        ),
+        (
+            "a turned blur",
+            json!({"rotate": 90}),
+            vec![fx("blur.gaussian", json!({"radius": 10})), transform(json!({"scaleH": 200, "scaleV": 200, "reference": 0}))],
         ),
     ];
     for (what, owner, effects) in cases {
@@ -2600,6 +2605,20 @@ fn a_skipped_transform_leaves_the_next_ones_reference_point_in_every_pass() {
         let got = painted_bounds(&art);
         assert!(rects_near(&got, &want), "{what}: {got:?}, not {want:?}");
     }
+}
+
+/// The art of a symbol instance whose Transform effect is left out past the budget carries no
+/// visible Pathfinder effect of the instance either, and the shadow is drawn at its own offset.
+#[test]
+fn a_skipped_transform_leaves_the_pathfinder_effect_off_an_instances_art() {
+    let mut n = Node::new(NodeId(48), NodeKind::SymbolInstance { symbol: "Wavy".into(), xf: Affine::IDENTITY });
+    n.appearance.effects = vec![shadow(10.0, 5.0, 4.0), thousandfold(), fx("pathfinder.add", json!({}))];
+    let art = crate::reshape(None, &n, Some(&path_node(45, wavy(30_000), vec![]))).unwrap();
+    let ids: Vec<&str> = art.appearance.effects.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(ids, ["stylize.dropShadow"]);
+    assert!(close(drawn_shadow(&art.appearance.effects), (10.0, 5.0, 4.0)), "on the art {:?}", drawn_shadow(&art.appearance.effects));
+    let drawn = crate::drawn_outer_effects(&n, &art);
+    assert!(close(drawn_shadow(&drawn), (10.0, 5.0, 4.0)), "drawn {:?}", drawn_shadow(&drawn));
 }
 
 /// A fill's own Transform effect left out past the budget, after a Transform effect of that fill

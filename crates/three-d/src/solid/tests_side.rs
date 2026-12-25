@@ -181,6 +181,66 @@ fn a_meshs_side_matches_the_faces_the_canvas_draws() {
     }
 }
 
+/// Every triangle on a numbered wall or bevel takes the surface and the corners, in space and on the
+/// surface laid out flat, of the cell the canvas places a mapped symbol in. The caps carry none, and
+/// neither does a solid without numbered walls.
+#[test]
+fn a_meshs_numbered_surfaces_match_the_cells_the_canvas_draws() {
+    let bounds = Rect::new(0.0, 0.0, 100.0, 60.0);
+    let mut subpaths = square(bounds, None).subpaths;
+    subpaths.extend(craft_geom::shapes::ellipse(Rect::new(30.0, 20.0, 70.0, 40.0)).subpaths);
+    let path = PathData::new(subpaths);
+    let view = View { rotation_x: -25.0, rotation_y: 35.0, rotation_z: 10.0, perspective: 60.0, ..View::default() };
+    let bevel = Bevel { shape: BevelShape::Rounded, width: 6.0, height: 5.0, ..Bevel::default() };
+    // `hidden` draws the faces turned away too, so the canvas has a face for each of the mesh's.
+    let o = Extrude { depth: 40.0, map_surfaces: true, hidden: true, ..Extrude::default() };
+    let round = |v: f64| (v * 1e6).round() as i64;
+    for o in [o, Extrude { bevel: Some(bevel), ..o }, Extrude { bevel: Some(Bevel { inside: true, ..bevel }), cap: false, ..o }] {
+        let solid = extrude_meshed(&path, FillRule::EvenOdd, bounds, o, view).unwrap();
+        let mut drawn: Vec<(usize, [[i64; 5]; 3])> = vec![];
+        for f in &solid.facets {
+            let Some(cell) = &f.cell else { continue };
+            assert_eq!((cell.uv.len(), f.view[0].len()), (4, 4));
+            for t in [[0, 1, 2], [0, 2, 3]] {
+                let mut corners = t.map(|i| {
+                    let (uv, v) = (cell.uv[i], f.view[0][i]);
+                    [round(uv.x), round(uv.y), round(v.0), round(-v.1), round(v.2)]
+                });
+                corners.sort_unstable();
+                drawn.push((cell.surface, corners));
+            }
+        }
+        let (mesh, on) = solid.mesh_numbered().unwrap();
+        assert_eq!(on.len(), mesh.triangles.len());
+        assert_eq!(mesh.triangles, solid.mesh().unwrap().triangles);
+        let mut made: Vec<(usize, [[i64; 5]; 3])> = vec![];
+        for ((t, at), part) in mesh.triangles.iter().zip(&on).zip(&mesh.parts) {
+            let Some((surface, points)) = at else { continue };
+            assert!(!matches!(part, MeshPart::Front | MeshPart::Back), "a cap has no numbered wall");
+            let mut corners = [0, 1, 2].map(|k| {
+                let ([x, y, z], uv) = (mesh.positions[t[k] as usize], points[k]);
+                [round(uv.x), round(uv.y), round(x), round(y), round(z)]
+            });
+            corners.sort_unstable();
+            made.push((*surface, corners));
+        }
+        assert!(!made.is_empty(), "{o:?}");
+        drawn.sort_unstable();
+        made.sort_unstable();
+        assert_eq!(made, drawn, "{o:?}");
+        // The numbers run through every wall and bevel of the solid, after its caps.
+        let mut numbers: Vec<usize> = made.iter().map(|(surface, _)| *surface).collect();
+        numbers.dedup();
+        let caps = if o.cap { 2 } else { 0 };
+        let surfaces = extrude_surfaces(&path, FillRule::EvenOdd, bounds, o).unwrap().len();
+        assert_eq!(numbers, (caps..surfaces).collect::<Vec<_>>(), "{o:?}");
+    }
+    for plain in [Extrude { map_surfaces: false, ..o }, Extrude { depth: 0.0, ..o }, Extrude { twist: 30.0, ..o }] {
+        let (mesh, on) = extrude_meshed(&path, FillRule::EvenOdd, bounds, plain, view).unwrap().mesh_numbered().unwrap();
+        assert!(!mesh.is_empty() && on.is_empty(), "{plain:?}");
+    }
+}
+
 #[test]
 fn the_side_measures_around_the_outline_and_across_the_bevels() {
     let outer = Rect::new(0.0, 0.0, 100.0, 60.0);

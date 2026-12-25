@@ -10,8 +10,10 @@
 //! block inside one, with its `/internalName` in parentheses, the `/localizedName` it is shown with
 //! as hexadecimal text, and `/isOn` 0 when it is left out of playback; each value a step was
 //! recorded with is a `/parameter-N` block inside it, which is counted, whose `/key` (a number),
-//! `/type` (text in parentheses) and `/value` (a number, text in parentheses or hexadecimal text) are
-//! kept, and whose hexadecimal `/value` is checked against its byte count. The set's `/actionCount`, an action's `/eventCount`
+//! `/type` (text in parentheses), `/value` (a whole or real number, text in parentheses or hexadecimal
+//! text) and `/unit` (a number) are kept, and whose hexadecimal `/value` is checked against its byte
+//! count. A step's `/useRulersIn1stQuadrant` is 0 or 1, and so is its `/showDialog`, 1 when the step
+//! opens its dialog during playback. The set's `/actionCount`, an action's `/eventCount`
 //! and a step's `/parameterCount` give how many actions, steps and recorded values follow.
 //! The layout follows the README of Inventsable's Redesigning-Illustrator-Actions-in-Scripting
 //! (https://github.com/Inventsable/Redesigning-Illustrator-Actions-in-Scripting), the forum post
@@ -45,6 +47,8 @@ const MAX_SET_STEPS: usize = 100_000;
 const MAX_VALUES: usize = 100_000;
 /// The longest name kept (bytes).
 const MAX_NAME: usize = 1024;
+/// The longest real number read (bytes); a longer word is no number.
+const MAX_REAL: usize = 64;
 /// The most tokens listed as unread.
 const MAX_UNREAD: usize = 1000;
 /// The longest unread token shown (characters).
@@ -59,14 +63,14 @@ pub fn specs() -> Vec<CommandSpec> {
         "Read Action Set File",
         [],
         None,
-        "{path? | data?: the file's text | dataBase64?, name?: the file's name (default: the path's)} read an action set another app saved as text (.aia, starting \"/version\") without changing anything → {set: the set's /name (else the file's name without its extension, else empty), version, actions: [{name, steps: [{name: the step's /internalName, label: its /localizedName, or null when it has none or it is blank, on: false when /isOn is 0, params: how many /parameter blocks it has, values: [{key: the block's /key, or null, type: its /type, or null, value: its /value when it is a number, or text that is UTF-8 (else null), bytes?: the text's length in bytes}] (the first 100,000 recorded values in the set), line}]}], unread: [{line, text}] (tokens that aren't read, at most 1000), truncated: true when a cap stopped the reading (8 MiB, 16 open blocks, 1,000 actions, 10,000 steps in an action, 100,000 steps in the set; names past 1,024 bytes are cut), when the text ends inside a block or a value or after a field's name, when /actionCount, /eventCount or a step's /parameterCount differs from the actions, steps or recorded values read (a negative count, one too large for a number and one that isn't a number always differ), or when a hexadecimal name, label or recorded /value isn't as many bytes as its count says}. Give exactly one of path, data and dataBase64. Text that doesn't start with /version and a number is an error",
+        "{path? | data?: the file's text | dataBase64?, name?: the file's name (default: the path's)} read an action set another app saved as text (.aia, starting \"/version\") without changing anything → {set: the set's /name (else the file's name without its extension, else empty), version, actions: [{name, steps: [{name: the step's /internalName, label: its /localizedName, or null when it has none or it is blank, on: false when /isOn is 0, params: how many /parameter blocks it has, firstQuadrant?: true when /useRulersIn1stQuadrant is a whole number other than 0, showDialog?: true when /showDialog (the step asks for its values when it plays) is one, values: [{key: the block's /key, or null, type: its /type, or null, value: its /value when it is a number (a whole one that fits 64 bits, or a finite real one of at most 64 bytes), or text that is UTF-8 (else null), bytes?: the text's length in bytes, unit?: the block's /unit}] (the first 100,000 recorded values in the set), line}]}], unread: [{line, text}] (tokens that aren't read, at most 1000), truncated: true when a cap stopped the reading (8 MiB, 16 open blocks, 1,000 actions, 10,000 steps in an action, 100,000 steps in the set; names past 1,024 bytes are cut), when the text ends inside a block or a value or after a field's name, when /actionCount, /eventCount or a step's /parameterCount differs from the actions, steps or recorded values read (a negative count, one too large for a number and one that isn't a number always differ), or when a hexadecimal name, label or recorded /value isn't as many bytes as its count says}. Give exactly one of path, data and dataBase64. Text that doesn't start with /version and a number is an error",
         always,
         read
     )]
 }
 
 /// A step of an action: an `/event-N` block.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct AiaStep {
     /// Its `/internalName`.
     pub name: String,
@@ -74,6 +78,10 @@ pub struct AiaStep {
     pub label: Option<String>,
     /// Its `/isOn`, if it has one.
     pub on: Option<i64>,
+    /// Its `/useRulersIn1stQuadrant`, if it has one.
+    pub first_quadrant: Option<i64>,
+    /// Its `/showDialog`, if it has one.
+    pub show_dialog: Option<i64>,
     /// How many `/parameter-N` blocks it has.
     pub params: usize,
     /// Its `/parameter-N` blocks, in order, while the set keeps at most [`MAX_VALUES`].
@@ -85,26 +93,30 @@ pub struct AiaStep {
 }
 
 /// A value a step was recorded with: a `/parameter-N` block.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct AiaValue {
     /// Its `/key`, if it has one that fits an `i64`.
     pub key: Option<i64>,
     /// Its `/type`, read as UTF-8 with replacement characters, if it has one.
     pub kind: Option<String>,
-    /// Its `/value`, if it is a number that fits an `i64` or text.
+    /// Its `/value`, if it is a number that fits an `i64`, a real number ([`real`]) or text.
     pub value: Option<AiaData>,
+    /// Its `/unit`, if it has one that fits an `i64`.
+    pub unit: Option<i64>,
 }
 
 /// A recorded `/value` that is kept.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum AiaData {
     Int(i64),
+    /// A finite real number.
+    Real(f64),
     /// The bytes of text in parentheses or of hexadecimal text.
     Text(Vec<u8>),
 }
 
 /// An action: an `/action-N` block.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct AiaAction {
     pub name: String,
     pub steps: Vec<AiaStep>,
@@ -113,7 +125,7 @@ pub struct AiaAction {
 }
 
 /// An action set read from text.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct AiaSet {
     pub version: i64,
     /// The set's `/name`, if it has one.
@@ -274,6 +286,15 @@ fn hex_bytes(digits: &[u8]) -> Option<Vec<u8>> {
     digits.chunks(2).map(|pair| Some((nibble(*pair.first()?)? << 4) | nibble(*pair.get(1)?)?)).collect()
 }
 
+/// The real number `word` writes in decimal, with an exponent or without one: `None` when it is
+/// longer than [`MAX_REAL`], isn't one or is too large for an `f64`.
+fn real(word: &[u8]) -> Option<f64> {
+    if word.len() > MAX_REAL || !word.iter().all(|b| b.is_ascii_digit() || b"+-.eE".contains(b)) {
+        return None;
+    }
+    std::str::from_utf8(word).ok()?.parse().ok().filter(|v: &f64| v.is_finite())
+}
+
 /// What a block is.
 enum Kind {
     Action,
@@ -388,8 +409,8 @@ fn set_hex(set: &mut AiaSet, kind: Option<&Kind>, name: Option<&[u8]>, bytes: Op
     }
 }
 
-/// Set the field `name` of the recorded value open on `line` to `token`: its `/key`, `/type` or
-/// `/value`, when the value is `kept`. A hexadecimal `/value` that isn't as many bytes as its count
+/// Set the field `name` of the recorded value open on `line` to `token`: its `/key`, `/type`,
+/// `/value` or `/unit`, when the value is `kept`. A hexadecimal `/value` that isn't as many bytes as its count
 /// says marks `set` truncated, kept or not.
 fn set_param(set: &mut AiaSet, kept: bool, name: Option<&[u8]>, token: Token, line: usize) {
     if name == Some(b"value".as_slice()) && matches!(token, Token::Hex(None)) {
@@ -402,7 +423,9 @@ fn set_param(set: &mut AiaSet, kept: bool, name: Option<&[u8]>, token: Token, li
     match (name, token) {
         (Some(b"key"), Token::Int(key)) => v.key = key,
         (Some(b"type"), Token::Text(t)) => v.kind = Some(String::from_utf8_lossy(&t).into_owned()),
+        (Some(b"unit"), Token::Int(unit)) => v.unit = unit,
         (Some(b"value"), Token::Int(Some(n))) => v.value = Some(AiaData::Int(n)),
+        (Some(b"value"), Token::Other(word)) => v.value = real(&word).map(AiaData::Real),
         (Some(b"value"), Token::Text(t) | Token::Hex(Some(t))) => v.value = Some(AiaData::Text(t)),
         _ => {}
     }
@@ -419,8 +442,8 @@ fn bad_count(set: &mut AiaSet, kind: Option<&Kind>, name: Option<&[u8]>) {
 }
 
 /// Set the field `name` of the block `kind` (the set when `None`) to the integer `value` on `line`:
-/// the set's `/actionCount`, an action's `/eventCount`, a step's `/parameterCount`, or a step's
-/// `/isOn`. A count too large for an `i64` marks the set truncated.
+/// the set's `/actionCount`, an action's `/eventCount`, or a step's `/parameterCount`, `/isOn`,
+/// `/useRulersIn1stQuadrant` or `/showDialog`. A count too large for an `i64` marks the set truncated.
 fn set_int(set: &mut AiaSet, kind: Option<&Kind>, name: Option<&[u8]>, value: Option<i64>, line: usize) {
     if value.is_none() {
         bad_count(set, kind, name);
@@ -440,6 +463,16 @@ fn set_int(set: &mut AiaSet, kind: Option<&Kind>, name: Option<&[u8]>, value: Op
         (Some(Kind::Step), Some(b"isOn")) => {
             if let Some(s) = set.actions.last_mut().and_then(|a| a.steps.last_mut()) {
                 s.on = value;
+            }
+        }
+        (Some(Kind::Step), Some(b"useRulersIn1stQuadrant")) => {
+            if let Some(s) = set.actions.last_mut().and_then(|a| a.steps.last_mut()) {
+                s.first_quadrant = value;
+            }
+        }
+        (Some(Kind::Step), Some(b"showDialog")) => {
+            if let Some(s) = set.actions.last_mut().and_then(|a| a.steps.last_mut()) {
+                s.show_dialog = value;
             }
         }
         (_, Some(_)) => {}
@@ -565,12 +598,16 @@ pub fn read_aia(bytes: &[u8]) -> std::result::Result<AiaSet, String> {
     Ok(set)
 }
 
-/// A recorded value in `actionSet.read`'s answer: `{key, type, value, bytes?}`, the value a number,
-/// text that is UTF-8 (else null) with its length in bytes, or null.
+/// A recorded value in `actionSet.read`'s answer: `{key, type, value, bytes?, unit?}`, the value a
+/// number, text that is UTF-8 (else null) with its length in bytes, or null.
 fn value_json(v: &AiaValue) -> Value {
     let mut out = json!({ "key": v.key, "type": v.kind, "value": null });
+    if let Some(unit) = v.unit {
+        out["unit"] = json!(unit);
+    }
     match &v.value {
         Some(AiaData::Int(n)) => out["value"] = json!(n),
+        Some(AiaData::Real(n)) => out["value"] = json!(n),
         Some(AiaData::Text(t)) => {
             out["value"] = json!(std::str::from_utf8(t).ok());
             out["bytes"] = json!(t.len());
@@ -604,7 +641,15 @@ fn read(_: &mut Session, p: &Value) -> Result<Value> {
                 .map(|s| {
                     let label = s.label.clone().filter(|l| !l.trim().is_empty());
                     let values: Vec<Value> = s.values.iter().map(value_json).collect();
-                    json!({ "name": s.name, "label": label, "on": s.on != Some(0), "params": s.params, "values": values, "line": s.line })
+                    let mut step =
+                        json!({ "name": s.name, "label": label, "on": s.on != Some(0), "params": s.params, "values": values, "line": s.line });
+                    if s.first_quadrant.is_some_and(|q| q != 0) {
+                        step["firstQuadrant"] = json!(true);
+                    }
+                    if s.show_dialog.is_some_and(|d| d != 0) {
+                        step["showDialog"] = json!(true);
+                    }
+                    step
                 })
                 .collect();
             json!({ "name": a.name, "steps": steps })

@@ -126,7 +126,9 @@ pub struct Prefs {
     /// default.
     pub run_startup_scripts: bool,
     pub anti_aliased_artwork: bool,
-    /// General › Gradients › Show Contour Gradient Type.
+    /// General › Gradients › Show Contour Gradient Type: the Gradient and Properties panels offer
+    /// the Contour type. Off, they show it only for a paint that is a contour gradient. Commands
+    /// take contour gradients either way.
     pub show_contour_gradient: bool,
     pub select_same_tint_percent: bool,
     pub show_home_screen: bool,
@@ -263,9 +265,9 @@ pub struct Prefs {
     /// Select the objects the drawing and type tools and their click-to-size dialogs make (on by
     /// default); off, the selection from before stays.
     pub select_newly_drawn_objects: bool,
-    /// When using the Scissors tool with Shift+Alt, split an open path's variable-width profile
-    /// between the two pieces or rotate a closed path's profile so widths stay in place (off by
-    /// default); off, Shift+Alt adds an anchor point like Alt.
+    /// Stored for older preferences files and scripts; nothing reads it. Shift+Alt with the Scissors
+    /// tool always splits an open path's variable-width profile between the two pieces or rotates a
+    /// closed path's profile, so widths stay in place.
     pub scissors_cut_width_profile: bool,
     /// Select an unselected path (or compound path) when the Width tool or its Width Point Edit
     /// dialog modifies its variable-width stroke (off by default); off, the selection from before
@@ -296,6 +298,10 @@ pub struct Prefs {
     /// Selection Cmd/Ctrl-drag of a direction handle scales both handles of its anchor by one
     /// factor, each on its own line. Off (the default), it mirrors the opposite handle.
     pub cmd_drag_scales_handles: bool,
+    /// Selection & Anchor Display › Alt-Drag Keeps the Copy When Alt Is Released First: on, a drag
+    /// that has shown a copy keeps it when Alt is let go before the mouse button. Off (the
+    /// default), Alt at the release of the button decides between a copy and a move.
+    pub alt_drag_keeps_copy: bool,
     pub anchor_size: u32,
     pub handle_style: String,
     pub highlight_anchors_on_hover: bool,
@@ -1072,6 +1078,7 @@ impl Default for Prefs {
             move_locked_with_artboard: false,
             reshape_keeps_handle_angles: false,
             cmd_drag_scales_handles: false,
+            alt_drag_keeps_copy: false,
             anchor_size: 3,
             handle_style: s("solid"),
             highlight_anchors_on_hover: true,

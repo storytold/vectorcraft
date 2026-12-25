@@ -906,6 +906,10 @@ is VectorCraft's own.
   center when the surface changes size. A map past the object's surface count draws nothing and stays in the effect.
 - Mapped art is drawn on the parts of its surface that face the viewer, clipped to the surface, and over a wall, a
   bevel or Revolve's side it bends with the facets. The Wireframe surface draws no mapped art.
+- Export 3D Object writes each mapped surface as a mesh (in glTF, a primitive of the object's one mesh) with a texture of
+  the surface laid out flat, without lighting, so Shade Artwork does not change the file.
+  With Invisible Geometry it writes the mapped surfaces alone, clear around the
+  art ([3D assets in mcp.md](mcp.md#3d-assets)).
 - The canvas, exports, printing and **Object › Expand Appearance** draw the mapped art the same way. Renaming a symbol
   renames it in the maps, copying the object to another document brings the symbols its maps use, and Select All
   Unused counts a symbol a map uses as used.
