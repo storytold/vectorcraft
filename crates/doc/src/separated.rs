@@ -361,6 +361,12 @@ impl ImageBlob {
     /// The spot inks a separated image has plates for, each with its CMYK equivalent; none for
     /// other images. Reads only the TIFF's directories.
     pub fn spot_plates(&self) -> Vec<(String, [f32; 4])> {
+        self.ink_plates().into_iter().filter(|(name, _)| !PROCESS_PLATES.contains(&name.as_str())).collect()
+    }
+
+    /// The process and spot inks a separated image has plates for, in the order of its plates, each
+    /// with its CMYK equivalent; none for other images. Reads only the TIFF's directories.
+    pub fn ink_plates(&self) -> Vec<(String, [f32; 4])> {
         if !self.is_separated() {
             return vec![];
         }
@@ -370,8 +376,7 @@ impl ImageBlob {
             if d.next_image().is_err() {
                 break;
             }
-            let plate = d.get_tag_ascii_string(tiff::tags::Tag::ImageDescription).ok().as_deref().and_then(parse_description);
-            inks.extend(plate.filter(|(name, _)| !PROCESS_PLATES.contains(&name.as_str())));
+            inks.extend(d.get_tag_ascii_string(tiff::tags::Tag::ImageDescription).ok().as_deref().and_then(parse_description));
         }
         inks
     }
@@ -433,7 +438,7 @@ fn read_plates(bytes: &[u8], cancellable: bool) -> Option<Separated> {
         if d.dimensions().ok()? != (w, h) || !matches!(d.colortype().ok()?, tiff::ColorType::Gray(8)) || !Separated::fits(w, h, plates.len() + 1) {
             return None;
         }
-        let data = crate::cmyk::read_samples(&mut d, n, 1)?.into_iter().map(|v| 255 - v).collect();
+        let data = crate::cmyk::gray_samples(&mut d, n)?.into_iter().map(|v| 255 - v).collect();
         plates.push(InkPlate { name, cmyk, data });
         if cancellable {
             crate::cancel::progress_step("Reading image plates");
@@ -543,6 +548,8 @@ mod tests {
         assert_eq!(b.cmyk(), Some(s.composite()));
         assert_eq!(*b.separated().unwrap(), s);
         assert_eq!(b.spot_plates(), [("Spot Orange".to_string(), [0.0, 0.6, 1.0, 0.0])]);
+        assert_eq!(b.ink_plates(), [("Cyan".to_string(), [1.0, 0.0, 0.0, 0.0]), ("Spot Orange".to_string(), [0.0, 0.6, 1.0, 0.0])]);
+        assert!(ImageBlob::cmyk_tiff(&s.composite()).unwrap().ink_plates().is_empty());
         assert!(ImageBlob::cmyk_tiff(&s.composite()).unwrap().spot_plates().is_empty());
         assert!(!ImageBlob::cmyk_tiff(&s.composite()).unwrap().is_separated());
     }

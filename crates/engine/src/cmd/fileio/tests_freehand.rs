@@ -95,6 +95,39 @@ fn freehand_paragraphs_stay_in_one_editable_text_box() {
     assert_eq!(boxes, 1);
 }
 
+/// With the text's own transform applied, the file's path runs from (50, 110) to (150, 110) on
+/// the page.
+#[test]
+fn freehand_text_on_a_path_opens_as_type_on_that_path() {
+    use vectorcraft_doc::{NodeKind, TextKind};
+
+    let bytes = vectorcraft_freehand::synth::text_on_path("Curved", 9);
+    let mut s = Session::new();
+    let result = open_bytes(&mut s, "badge.fh9", &bytes, None).unwrap();
+    assert!(result["warnings"].to_string().contains("text on a path was laid out again"), "{result}");
+    let mut texts = Vec::new();
+    walk(&s.doc().unwrap().doc.layers[0], &mut |n| {
+        if let NodeKind::Text(text) = &n.kind {
+            texts.push((**text).clone());
+        }
+    });
+    let [text] = texts.as_slice() else { panic!("one text, got {}", texts.len()) };
+    assert!(matches!(text.kind, TextKind::OnPath { start: 0.0, end: None, .. }), "{:?}", text.kind);
+    let line = text.type_path().unwrap().bounds().unwrap();
+    for (got, want) in [(line.x0, 50.0), (line.y0, 110.0), (line.x1, 150.0), (line.y1, 110.0)] {
+        assert!((got - want).abs() < 1e-3, "{line:?}");
+    }
+    let ink = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), text)
+        .glyphs
+        .iter()
+        .filter(|g| !g.outline.elements().is_empty())
+        .map(|g| text.xf.transform_rect_bbox(kurbo::Shape::bounding_box(&g.outline)))
+        .reduce(|a, b| a.union(b))
+        .expect("letters");
+    assert!(ink.center().y < line.y0, "the letters stand on the path: {ink:?}");
+    assert!(ink.center().x > line.x0 && ink.center().x < line.x1, "{ink:?}");
+}
+
 /// A 24-bit BMP of 3 by 2 pixels: red in the top-left corner, white elsewhere.
 fn small_bmp() -> Vec<u8> {
     let mut bmp = b"BM".to_vec();

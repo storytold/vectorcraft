@@ -47,16 +47,18 @@ mod symbol_nine_slice;
 pub mod symbol_overrides;
 mod symbol_pixel_aligned;
 mod symbol_registration;
-pub use inline::{InlineBounds, InlineMeasured, InlinePass, MAX_INLINE_DEPTH, SYMBOL_HALF, SYMBOL_SIZES};
+mod symbol_variants;
+pub use inline::{InlineBounds, InlineMeasured, InlinePass, InlinePlacement, MAX_INLINE_DEPTH, SYMBOL_HALF, SYMBOL_SIZES};
 pub use shared::Shared;
 pub use symbol_export_type::{SYMBOL_EXPORT_TYPE, SymbolExportType};
 pub use symbol_nine_slice::{
     EditedNineSlice, InstancePieces, MAX_GUIDE_FRACTION, MAX_SLICE_GROWTH, MIN_CENTER_BAND, NineSliceGuide, NineSliceMap, PAINTED_EFFECTS,
-    SYMBOL_NINE_SLICE, SymbolNineSlice, charge_symbol_art,
+    SYMBOL_NINE_SLICE, SymbolNineSlice, charge_symbol_art, keeps_slices,
 };
 pub use symbol_overrides::SymbolOverride;
 pub use symbol_pixel_aligned::SYMBOL_PIXEL_ALIGNED;
 pub use symbol_registration::{SYMBOL_REGISTRATION, SymbolRegistration};
+pub use symbol_variants::{SYMBOL_VARIANTS, SymbolSwap, SymbolVariant, VariantBases, name_template_sources, name_template_sources_in};
 pub mod links;
 pub mod live;
 pub mod live_paint;
@@ -68,16 +70,18 @@ mod nearest;
 pub use nearest::NearestFinder;
 pub mod node;
 pub mod objects_on_path;
+pub mod open_fills;
 pub mod orient;
 pub mod overprint;
 pub mod pattern;
 pub mod perspective;
 mod pixels;
-pub use pixels::{DarknessAndAlpha, GraySource, MAX_RASTER_ALLOC, PixelPick, bilevel_coverage, header_size};
+pub use pixels::{DarknessAndAlpha, GraySource, ImageObjectSample, MAX_RASTER_ALLOC, NotCmyk, PixelPick, bilevel_coverage, header_size};
 pub mod placed_document;
 pub mod plugin_data;
 pub mod ppi;
 pub mod profiles;
+mod pucker_bloat;
 pub mod puppet;
 pub mod range;
 pub mod rastersettings;
@@ -92,6 +96,7 @@ pub mod repeater_shapes;
 pub mod repeater_sources;
 pub mod repeater_template;
 pub mod resample;
+pub mod segment_length;
 pub mod selection;
 pub mod separated;
 pub mod setup;
@@ -101,7 +106,7 @@ pub mod source_icc;
 pub mod style_libs;
 pub mod swatches;
 mod symbols;
-pub use symbols::SymbolBoxes;
+pub use symbols::{ArtChange, EmptyInstances, SymbolBoxes, without_hidden_members};
 #[cfg(any(test, feature = "symbol-read-count"))]
 #[doc(hidden)]
 pub use symbols::{art_boxes_measured, symbols_read};
@@ -120,7 +125,8 @@ pub(crate) mod skip;
 pub use appearance::StrokeGradientMode;
 pub use appearance::{
     AngleProfile, Appearance, AppearanceItem, ArrowAlign, Arrowhead, CustomArrowhead, Dash, Effect, FillLayer, LineCap, LineJoin, PaintSources,
-    PressureProfile, ProfilePreset, SavedProfile, StepClusters, StrokeAlign, StrokeLayer, WidthProfile, normalize_profile_start,
+    PressureProfile, ProfilePreset, SavedProfile, StepClusters, StrokeAlign, StrokeLayer, WidthProfile, miter_limit_in_range,
+    normalize_profile_start, stroke_width_in_range,
 };
 pub use assets::ExportAsset;
 pub use compound_shape::ShapeMode;
@@ -130,8 +136,8 @@ pub use depth::{MAX_DEPTH, MAX_SYMBOL_NODES};
 pub use document::owns_members_appearance;
 pub use graph::{
     ColumnDesign, ColumnType, DEFAULT_FILLED_LINE_WIDTH, FILLED_LINE_OUTLINE_WIDTH, Fractions, GraphDesign, GraphKind, GraphSpec, LabelRows,
-    LabelStyles, MAX_FILLED_LINE_WIDTH, MAX_GRAPH_CATEGORIES, MAX_GRAPH_SERIES, MIN_FILLED_LINE_WIDTH, PiePosition, PieSort, SeriesPaint, TickLength,
-    ValueAxisSide,
+    LabelStyles, MAX_FILLED_LINE_WIDTH, MAX_GRAPH_CATEGORIES, MAX_GRAPH_SERIES, MIN_FILLED_LINE_WIDTH, PiePosition, PieSort, SeriesPaint,
+    SeriesStrokeStyle, TickLength, ValueAxisSide,
 };
 pub use hit::{Hit, HitKind};
 pub use links::{LinkInfo, PlacementOptions};
@@ -147,6 +153,7 @@ pub use node::changed_nodes;
 pub use node::ellipse_arc_with_anchors;
 pub use node::{
     ClipPaintBounds, Extras, ExtrasMut, ImageObject, LAYER_COLORS, LayerColor, LiveShape, MaskId, Node, NodeExtras, NodeId, NodeKind, OpacityMask,
+    ShapeSource,
 };
 pub use node::{ForeignAttribute, ImageMap, MAX_SVG_SCRIPTS, MAX_TAG_TEXT, MAX_TAGS, ObjectAttributes, ObjectTag, SVG_EVENTS, attribute_copies};
 pub use orient::OrientedBox;
@@ -174,7 +181,7 @@ pub use text::{
 pub use text::{
     CharClass, CompositeClass, CompositeFont, CompositePart, CompositeParts, CustomCharSet, KinsokuSet, MojikumiClass, MojikumiSet, MojikumiSpacing,
 };
-pub use trace::{TraceMade, TraceView};
+pub use trace::{TRACE_NAME, TraceMade, TraceView};
 pub use variables::{DataSet, DataValue, Variable, VariableKind, Variables};
 pub use vectorcraft_color as color;
 
@@ -551,6 +558,13 @@ pub struct Document {
     /// The ruler guides as [`Document::ruler_guides`] lists them: a cache, never saved.
     #[serde(skip)]
     guide_cache: document_guides::GuideCache,
+    /// The objects as Don't Fill Open Paths draws them ([`Document::with_open_fills_hidden`]): a
+    /// cache, never saved.
+    #[serde(skip)]
+    open_fill_cache: open_fills::OpenFillCache,
+    /// This is a document as [`Document::with_open_fills_hidden`] gives it. Never saved.
+    #[serde(skip)]
+    open_fills_hidden: bool,
     /// The symbols that show themselves inline ([`Document::inline_art_bounds`]): a cache, never
     /// saved.
     #[serde(skip)]
@@ -561,6 +575,12 @@ pub struct Document {
     /// find its objects too. Empty otherwise; never saved.
     #[serde(skip)]
     pub mounted_art: Vec<(Arc<Node>, serde_json::Value)>,
+    /// The links given to objects while the document is open: one linked by a command, a copy of a
+    /// linked object ([`Document::set_fresh_id`]), or one whose file was read again since the document
+    /// was read. Any other object has the link it holds. Undo brings back the links of the document it
+    /// brings back. Never saved.
+    #[serde(skip)]
+    pub link_given: links::LinksGiven,
     /// Verified placed art kept alive by an output document and its copies, never saved.
     #[serde(skip)]
     prepared_placed: Arc<BTreeMap<String, Arc<placed_document::ReadDocument>>>,

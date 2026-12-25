@@ -653,9 +653,19 @@ fn text_column(story: u32) -> Vec<u8> {
 }
 
 /// One text on a path and, stored after its letter placement, one triangle, in the layout of
-/// FreeHand `version` (8, 9, 10 or 11). The placement record is 46 bytes in every version here,
-/// so a version 8 file is only for checking that the reader refuses it.
+/// FreeHand `version` (8, 9, 10 or 11). The path runs from (20, 50) to (120, 50) and the text's
+/// own transform moves it by (30, 40) on a page of 200 by 200. The placement record is 46 bytes in
+/// every version here, so a version 8 file is only for checking that the reader refuses it.
 pub fn text_on_path(text: &str, version: u8) -> Vec<u8> {
+    path_text(text, version, true)
+}
+
+/// [`text_on_path`] in FreeHand 9, with the path's id naming the text's story.
+pub fn text_off_its_path(text: &str) -> Vec<u8> {
+    path_text(text, 9, false)
+}
+
+fn path_text(text: &str, version: u8, has_path: bool) -> Vec<u8> {
     let version = version.clamp(8, 11);
     let mut records: Vec<(String, Vec<u8>)> = Vec::new();
     records.push(("MName".into(), mname("pages")));
@@ -665,7 +675,9 @@ pub fn text_on_path(text: &str, version: u8) -> Vec<u8> {
     let story = push(&mut records, "TString", tstring(&[para]));
     // No byte is zero, so a reader that takes a different size misreads the next record.
     let placement = push(&mut records, "PathTextLineInfo", vec![0x5A; 46]);
-    let line = push(&mut records, "TFOnPath", text_in_path(story, placement));
+    let moved = push(&mut records, "Xform", xform_at(30.0, 40.0, version));
+    let track = push(&mut records, "Path", path(0, 0, &[[20.0, 50.0], [120.0, 50.0]]));
+    let line = push(&mut records, "TFOnPath", path_text_object(moved, story, placement, if has_path { track } else { story }));
     let triangle = push(&mut records, "Path", path(0, 1, &[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]]));
     let layer_list = push(&mut records, "MList", list(&[line, triangle]));
     let layer = push(&mut records, "Layer", layer(layer_list, 2));
@@ -677,22 +689,24 @@ pub fn text_on_path(text: &str, version: u8) -> Vec<u8> {
     pack_at(&records, block_id, props, version)
 }
 
-/// A path text object with the id of its letter placement and no frame.
-fn text_in_path(story: u32, placement: u32) -> Vec<u8> {
+/// A path text object with the ids of its letter placement and its path, and no frame.
+fn path_text_object(xform: u32, story: u32, placement: u32, track: u32) -> Vec<u8> {
     let mut w = Buf(Vec::new());
     w.zeros(4);
-    w.u16(1);
+    w.u16(2);
     w.u16(0);
     w.id(0);
     w.id(0);
     w.zeros(8);
-    w.id(0);
+    w.id(xform);
     w.id(story);
     w.id(0);
     // Kind 2 is a record id.
-    w.u16(2);
-    w.u16(0x1399);
-    w.id(placement);
+    for (id, record) in [(0x1399, placement), (0x13D1, track)] {
+        w.u16(2);
+        w.u16(id);
+        w.id(record);
+    }
     w.0
 }
 
@@ -830,13 +844,14 @@ pub fn demo() -> Vec<u8> {
 /// image, in the layout of FreeHand `version` (8, 9, 10 or 11). The picture is 40 by 30 pt and
 /// turned a quarter to the left: its top-left corner is 50 pt from the left of the page and 170 pt
 /// from the top. A group repeats it 60 pt to the right. The file is cut into pieces of 32 bytes,
-/// stored last piece first.
+/// or longer ones when a data list cannot count that many, stored last piece first.
 pub fn placed_image(file: &[u8], version: u8) -> Vec<u8> {
     let version = version.clamp(8, 11);
     let mut records: Vec<(String, Vec<u8>)> = Vec::new();
     records.push(("MName".into(), mname("pages")));
     records.push(("MName".into(), mname("Ink")));
-    let mut pieces: Vec<u32> = file.rchunks(32).map(|piece| push(&mut records, "Data", data(piece))).collect();
+    let size = file.len().div_ceil(usize::from(u16::MAX)).max(32);
+    let mut pieces: Vec<u32> = file.rchunks(size).map(|piece| push(&mut records, "Data", data(piece))).collect();
     pieces.reverse();
     let data = push(&mut records, "DataList", data_list(&pieces, file.len()));
     let turn = push(&mut records, "Xform", matrix_at([0.0, -1.0, 100.0, 1.0, 0.0, 20.0], version));

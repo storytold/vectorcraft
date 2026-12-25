@@ -25,6 +25,7 @@ mod composite;
 mod css_face;
 mod db;
 mod dirs;
+mod document;
 mod face;
 mod glyph_pen;
 mod gsub;
@@ -37,6 +38,8 @@ mod opened;
 mod scan;
 mod stylistic_sets;
 mod traits;
+#[cfg(not(target_arch = "wasm32"))]
+mod type1;
 mod unavailable;
 mod wanted;
 
@@ -51,6 +54,8 @@ use cache::GlyphCache;
 use cache::{CanonicalNames, GlyphColours, GlyphImages};
 pub use composite::{CompositeCoverage, LentCompositeFonts, with_deep_stack};
 use craft::font_catalog::Catalog;
+#[cfg(test)]
+use craft::font_catalog::LocalizedName;
 pub use css_face::{CssFace, CssFaceGap};
 pub use dirs::{
     PlatformFontFiles, app_font_dir, set_app_font_dir, set_platform_font_files, set_platform_font_files_complete, set_user_font_dirs,
@@ -58,6 +63,7 @@ pub use dirs::{
 };
 #[cfg(test)]
 pub(crate) use dirs::{sfnt_of, uses_font_service};
+pub use document::{DocumentFont, DocumentFontFile};
 use face::Instances;
 pub(crate) use face::PathAlignHeights;
 pub(crate) use face::inter_regular;
@@ -73,7 +79,7 @@ use names::SysFallback;
 #[cfg(test)]
 pub use names::THAI_FAMILIES;
 #[cfg(test)]
-use names::{native_family_name, norm, pick_native_label};
+use names::{family_names, norm, pick_native_label};
 pub use opened::OpenedFont;
 #[cfg(all(not(target_arch = "wasm32"), test))]
 pub(crate) use scan::file_face_names_within;
@@ -87,10 +93,10 @@ pub use traits::{FontClass, FontLikeness, FontMatch, FontTraits, GENERIC_FAMILIE
 #[cfg(test)]
 pub(crate) use traits::{alias_lists, face_styles, on_faces_published};
 pub use unavailable::{
-    CARRIED_FONTS_NOTE, CARRIED_STYLES_NOTE, LACKING_GLYPHS_NOTE, MISSING_FONTS_NOTE, MISSING_STYLES_NOTE, OTHER_FACES_NOTE, UnavailableFonts,
-    for_each_text,
+    CARRIED_FONTS_NOTE, CARRIED_STYLES_NOTE, LACKING_GLYPHS_NOTE, MISSING_FONTS_NOTE, MISSING_STYLES_NOTE, OTHER_FACES_NOTE, TYPE1_FONTS_NOTE,
+    UnavailableFonts, for_each_text,
 };
-pub use wanted::{WantedFont, WantedFonts};
+pub use wanted::{LookedAt, WantedFont, WantedFonts};
 
 /// Weak indexes of live file-font resources, by content hash (collisions checked by bytes) and id.
 #[derive(Default)]
@@ -117,6 +123,8 @@ pub struct FontDb {
     /// never depends on what ran before them. The first lookup registers the bundled faces,
     /// read from the binary in place.
     catalog: Arc<Catalog>,
+    /// The faces open documents use from font files where they are ([`FontDb::use_document_fonts`]).
+    documents: RwLock<Vec<document::DocumentFace>>,
     /// Fonts files carried for their type ([`vectorcraft_doc::FileFonts`]): apart from the faces,
     /// so no family name, font menu, fallback or PostScript name lookup finds them.
     pub(super) file_faces: RwLock<FileFaces>,
@@ -154,7 +162,20 @@ pub struct FontDb {
     /// Whether a host's indexes list any family: layout asks nothing of the host, and takes no
     /// lock for it, until one does.
     host_families_given: std::sync::atomic::AtomicBool,
+    /// The folders and files whose Type 1 fonts [`FontDb::unavailable_fonts`] names
+    /// ([`type1`]): those its scan reads when it was made for tests or with
+    /// [`FontDb::with_font_dirs`], else [`system_font_dirs`].
+    #[cfg(not(target_arch = "wasm32"))]
+    type1_dirs: Option<Vec<PathBuf>>,
+    /// The last Type 1 search ([`FontDb::unavailable_fonts`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    type1_cache: Mutex<Option<Type1Search>>,
 }
+
+/// A Type 1 search kept: the catalog's completed scans and the changes of VectorCraft's own font
+/// folders then, and the fonts found.
+#[cfg(not(target_arch = "wasm32"))]
+type Type1Search = ((u64, u64), Arc<Vec<type1::Type1Names>>);
 
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 const OUTLINE_CACHE_MAX: usize = 50_000;
@@ -309,17 +330,68 @@ mod alias_tests {
     /// #394 Preferences › Type › Show Font Names in English: pick the non-English name-table label.
     #[test]
     fn pick_native_label_prefers_a_non_english_name_record() {
+        let named = |language: &str, name: &str| LocalizedName { language: Some(language.into()), name: name.into() };
         assert_eq!(
-            pick_native_label("Hiragino Sans", &[(Some("en".into()), "Hiragino Sans".into()), (Some("ja".into()), "ヒラギノ角ゴシック".into())])
-                .as_deref(),
+            pick_native_label("Hiragino Sans", "en", &[named("en", "Hiragino Sans"), named("ja", "ヒラギノ角ゴシック")]).as_deref(),
             Some("ヒラギノ角ゴシック")
         );
-        assert!(pick_native_label("Source Sans 3", &[(Some("en".into()), "Source Sans 3".into())]).is_none());
+        assert!(pick_native_label("Source Sans 3", "en", &[named("en", "Source Sans 3")]).is_none());
         let font = name_font(HIRAGINO_W3);
         let f = skrifa::FontRef::new(&font).unwrap();
         let (family, _) = face_names(&f).unwrap();
         assert_eq!(family, "Hiragino Sans");
-        assert_eq!(native_family_name(&f, &family).as_deref(), Some("ヒラギノ角ゴシック"));
+        assert_eq!(pick_native_label(&family, "ja", &family_names(&f)).as_deref(), Some("ヒラギノ角ゴシック"));
+    }
+
+    /// Of names in several languages, the label is the one nearest the interface language: its own,
+    /// for Chinese in the same characters before the others, else the first the font lists.
+    #[test]
+    fn pick_native_label_follows_the_interface_language() {
+        let names: Vec<LocalizedName> =
+            [(None, "Untagged"), (Some("ja"), "日本語名"), (Some("zh-Hans"), "简体名"), (Some("zh-TW"), "繁體名"), (Some("ko"), "한국어 이름")]
+                .into_iter()
+                .map(|(language, name)| LocalizedName { language: language.map(str::to_owned), name: name.to_owned() })
+                .collect();
+        let pick = |language: &str, names: &[LocalizedName]| pick_native_label("Example Sans", language, names);
+        for (language, expected) in
+            [("ja", "日本語名"), ("ko", "한국어 이름"), ("zh-hans", "简体名"), ("zh-hant", "繁體名"), ("de", "Untagged"), ("en", "Untagged")]
+        {
+            assert_eq!(pick(language, &names).as_deref(), Some(expected), "{language}");
+        }
+        assert_eq!(pick("zh-hant", &names[..3]).as_deref(), Some("简体名"), "Chinese in the other characters comes before another language");
+        assert_eq!(pick("ja", &[]), None);
+        let german = [LocalizedName { language: Some("de-DE".into()), name: "Example Sans".into() }, names[1].clone()];
+        assert_eq!(pick("de", &german).as_deref(), Some("Example Sans"), "a German name that is the same as the English one");
+    }
+
+    /// A legacy name, which can name one weight, labels the family only in a language that the
+    /// typographic names leave out.
+    #[test]
+    fn family_names_prefer_the_typographic_name_of_a_language() {
+        const DE: u16 = 0x0407;
+        const ZH_TW: u16 = 0x0404;
+        const ZH_HK: u16 = 0x0C04;
+        const ZH_MO: u16 = 0x1404;
+        let names_of = |records| family_names(&skrifa::FontRef::new(&name_font(records)).unwrap());
+        let names = names_of(&[
+            (1, 0, 1, "Example Sans"),
+            (3, EN, 1, "Example Sans Light"),
+            (3, EN, 16, "Example Sans"),
+            (3, DE, 1, "Example Sans Light"),
+            (3, JA, 1, "例ゴシック Light"),
+            (3, ZH_TW, 16, "範例黑體"),
+            (3, ZH_MO, 1, "範例黑體 Light"),
+            (3, ZH_TW, 16, "範例黑體"),
+            (3, ZH_HK, 16, "範例黑體"),
+        ]);
+        let labels: Vec<&str> = names.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(labels, ["Example Sans", "範例黑體", "Example Sans", "例ゴシック Light"], "each once in a language, whatever the regions");
+        assert_eq!(pick_native_label("Example Sans", "de", &names).as_deref(), Some("Example Sans"), "not the weight's name");
+        let names = names_of(&[(3, EN, 16, "Example Sans"), (3, JA, 16, "Example Sans"), (3, JA, 1, "例ゴシック Light")]);
+        assert_eq!(pick_native_label("Example Sans", "en", &names), None, "the font's Japanese name is its English one, not that of a weight");
+        let named = |language: &str, name: &str| LocalizedName { language: Some(language.into()), name: name.into() };
+        let label = pick_native_label("Example Sans", "zh-hant", &[named("zh-TW", "範例黑體"), named("zh-Hant", "範例黑體 Light")]);
+        assert_eq!(label.as_deref(), Some("範例黑體"), "the typographic name is first, whatever the regions");
     }
 
     #[test]

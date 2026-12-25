@@ -2,20 +2,21 @@ use super::compare::{
     FlowedPaths, MAX_DIFFERENCE, MAX_PAGES_COMPARED, MAX_PIXELS_COMPARED, MAX_SOLID_DIFFERENCE, PAST_THE_PAGE, PageComparison, PageView, compare,
     comparison_samples, non_printing_in, on_page, pixels_compared,
 };
+use super::mask_type::{MaskPlaces, MaskType, mask_frames, mask_type_made, masks_hold_type, masks_show_type, take_mask_type};
 use super::plan::{FlowedPathMatches, StoryReads, made_only, made_or_blank, make_slots, plan, readable_all, shows_made_words, spelling};
 use super::slots::{
-    ART_LEFT_OUT, Content, DREW_DIFFERENTLY, Filled, MAX_PAIRS, MAX_PLACE_PAIRS, MAX_SLOTS, MAX_TEXT, OUTLINE_REACH, SlotInfo, TEXT_LEFT_OUT,
-    TYPE_LEFT_OUT, collect_slots, extent, few, fill_slots, letters, see_through, text_objects, words,
+    ART_LEFT_OUT, Content, DREW_DIFFERENTLY, Filled, LineStrokes, MAX_PAIRS, MAX_PLACE_PAIRS, MAX_SLOTS, MAX_TEXT, OUTLINE_REACH, SlotInfo,
+    TEXT_LEFT_OUT, TYPE_LEFT_OUT, box_with_line, collect_slots, extent, few, fill_slots, letters, see_through, text_objects, words,
 };
 use super::symbol_type::{
-    InstanceType, SYMBOL_TYPE_SHARED_PAGE, SymbolType, shows_instance_type, symbol_text_objects, symbol_type_made, symbols_hold_type,
-    take_symbol_type, without_instance_type,
+    InstanceType, SYMBOL_TYPE_SHARED_PAGE, SymbolType, shows_instance_type, symbol_objects, symbol_type_made, symbols_hold_type, take_symbol_type,
+    without_instance_type,
 };
 use super::{
-    Affine, Arc, BTreeSet, Document, Node, NodeId, NodeKind, PathData, Rect, Scaling, Story, Structure, Texts, Unit, VariableKind, Vec2, ai,
+    Affine, Arc, BTreeSet, Document, Imported, Node, NodeId, NodeKind, PathData, Rect, Scaling, Story, Structure, Texts, Unit, VariableKind, Vec2, ai,
 };
 use crate::import::file_fonts::{PageFontBindings, PageFonts, keep_copied_page_fonts};
-use vectorcraft_doc::{ImageBlob, PlacedDocument, Symbol};
+use vectorcraft_doc::{Appearance, ImageBlob, PlacedDocument, Symbol};
 
 /// Which box of the editing copy is the page.
 #[derive(Clone, Copy)]
@@ -56,6 +57,8 @@ pub(super) const PAGE_MOVE: Scaling = Scaling {
     pattern_frame: None,
     keep_fit_when_flat: false,
     repeater_extent: false,
+    stroke_scale: None,
+    keep_box_angle: false,
 };
 
 /// The page (`visible`, the file read as its page) and the place of its area in the layers'
@@ -77,13 +80,16 @@ pub(super) struct Frame<'a> {
     pub(super) more: Vec<(Rect, Rect)>,
     /// The page draws the layers that show and don't print ([`Page::ExportedArt`]).
     pub(super) non_printing: bool,
+    /// The strokes of the outlines of lines on the page.
+    pub(super) lines: LineStrokes,
 }
 
 #[cfg(test)]
 impl<'a> Frame<'a> {
     /// The one page of `page` on `rect`, in the same place in the layers' document.
     pub(super) fn alone(page: &'a Document, rect: Rect) -> Self {
-        Self { page, page_rect: rect, rect, whole: false, pages: vec![(rect, Affine::IDENTITY)], more: vec![], non_printing: false }
+        let pages = vec![(rect, Affine::IDENTITY)];
+        Self { page, page_rect: rect, rect, whole: false, pages, more: vec![], non_printing: false, lines: LineStrokes::new() }
     }
 }
 
@@ -95,7 +101,7 @@ impl<'a> Frame<'a> {
 /// [`layered_ai`]). `names`: the encoding of names that aren't UTF-8.
 pub(super) fn build(
     data: &[u8],
-    visible: Option<&Document>,
+    visible: Option<&Imported>,
     page: Page,
     outlined: bool,
     trust: bool,
@@ -105,12 +111,13 @@ pub(super) fn build(
     // An EPS (its page is its art) draws a Large Canvas page at full size; a `.ai` keeps its art
     // space, as its PDF part may (#2031).
     let large_canvas = page.of_art();
-    let structure = match page {
+    let mut structure = match page {
         Page::Program => ai::read_program(data, large_canvas, visible.is_some(), names)?,
         _ if visible.is_some() => ai::read_over_page(data, large_canvas, names)?,
         _ => ai::read_in(data, large_canvas, names)?,
     };
-    build_from(structure, data, visible, page, outlined, trust, unit)
+    structure.line_strokes = visible.map(|v| v.line_strokes.clone()).unwrap_or_default();
+    build_from(structure, data, visible.map(|v| &v.document), page, outlined, trust, unit)
 }
 
 /// [`build`] without a page, for a `.ai` whose PDF part can't be read, its first page `page`
@@ -130,8 +137,20 @@ pub(super) fn build_on_page(data: &[u8], page: (f64, f64), unit: f64, names: ai:
     let in_units = |r: Option<Rect>, k: f64| k.is_finite() && k > 1.0 && fits(r, k) && !fits(r, 1.0);
     let scale = [unit, structure.canvas_scale].into_iter().find(|&k| in_units(board, k) || (!fits(board, 1.0) && in_units(art, k)));
     let (styles, own_size) = (structure.styles_read, structure.symbols_own_size);
-    let (mut doc, notes) =
-        build_weighing(structure, data, None, None, Page::Artboard, false, false, 1.0, &mut None, &mut ReadText::default(), &mut false, &mut false)?;
+    let (mut doc, notes) = build_weighing(
+        structure,
+        data,
+        None,
+        None,
+        Page::Artboard,
+        false,
+        false,
+        scale.unwrap_or(1.0),
+        &mut None,
+        &mut ReadText::default(),
+        &mut false,
+        &mut false,
+    )?;
     if let Some(k) = scale {
         // The graphic styles read from the file are drawn in its units too.
         scale_read_document(&mut doc, k, styles, own_size);
@@ -164,7 +183,7 @@ pub(super) fn build_without_page(
         return Err(structure);
     };
     let (styles, own_size) = (structure.styles_read, structure.symbols_own_size);
-    let built = build_weighing(structure, data, None, fonts, Page::Artboard, false, false, 1.0, &mut None, text, &mut false, &mut false).map(
+    let built = build_weighing(structure, data, None, fonts, Page::Artboard, false, false, scale, &mut None, text, &mut false, &mut false).map(
         |(mut doc, notes)| {
             if scale != 1.0 {
                 // The graphic styles read from the file are drawn in its units too.
@@ -189,7 +208,7 @@ pub(super) fn alone_scale(structure: &Structure, data: &[u8], pages: &[(f64, f64
 #[derive(Default)]
 pub(super) struct ReadText {
     /// [`ai::text_frames`] of the copy, once scanned.
-    frames: Option<std::collections::HashMap<(u32, usize), kurbo::BezPath>>,
+    frames: Option<Arc<std::collections::HashMap<(u32, usize), kurbo::BezPath>>>,
     /// [`Texts::read`] of the copy, once read: `Some(None)` when it has no text document that can
     /// be read.
     texts: Option<Option<Texts>>,
@@ -211,9 +230,9 @@ impl ReadText {
     }
 
     /// The `/Art` path of each text object of `data` ([`ai::text_frames`]).
-    fn frames(&mut self, data: &[u8]) -> &std::collections::HashMap<(u32, usize), kurbo::BezPath> {
+    fn frames(&mut self, data: &[u8]) -> Arc<std::collections::HashMap<(u32, usize), kurbo::BezPath>> {
         self.forget_in_tests();
-        self.frames.get_or_insert_with(|| ai::text_frames(data))
+        self.frames.get_or_insert_with(|| Arc::new(ai::text_frames(data))).clone()
     }
 
     /// The text document of `data` ([`Texts::read`]), if it has one that can be read, with the widths
@@ -260,32 +279,60 @@ fn nothing_waits_on_page(structure: &Structure) -> bool {
 
 /// Does the text document of `data` (read as `structure`) make the type of every text object, those
 /// that don't show included, with at least one that shows, and none of them type that a look draws?
-/// The frames and the text document are read into `text` when it doesn't have them yet.
+/// Neither may the type of a symbol's art or of an opacity mask's art be left out. The type of the key
+/// objects of blends that wait for it isn't looked at: a blend whose keys don't get theirs keeps its
+/// drawn steps, the page there or not. A story that flows from such a key object into a text object
+/// outside the keys isn't made there ([`leave_later_frames`]). The frames and the text document are
+/// read into `text` when it doesn't have them yet.
 fn type_all_made(structure: &Structure, data: &[u8], text: &mut ReadText) -> bool {
     let mut infos = vec![];
     collect_slots(&structure.doc.layers, true, &mut infos);
+    let of_keys = structure.typed_blends.slots();
+    infos.iter_mut().for_each(|i| i.key = of_keys.contains(&i.id));
+    let own_art = structure.typed_blends.own_art(&structure.doc);
+    let left = [structure.frames_of_left_keys.as_slice(), &mask_frames(own_art.iter().copied())].concat();
+    let broken = stories_broken_by_keys(&infos, &left);
+    infos.retain(|i| !i.key);
     if !infos.iter().any(|i| i.shown) || infos.iter().any(|i| i.look.is_some()) {
         return false;
     }
-    place_frames(&mut infos, &structure.slot_frames, text.frames(data), structure.to_doc);
+    let scanned = text.frames(data);
+    place_frames(&mut infos, &structure.slot_frames, &scanned, structure.to_doc);
     let Some(texts) = text.texts(data, &structure.page_widths) else { return false };
     let mut read = StoryReads::of(Some(texts));
     let template = structure.template.map(|t| ((t[0] + t[2]) / 2.0, (t[1] + t[3]) / 2.0));
     // The symbols' type is made too: the page isn't there to draw it.
     let Some(symbol_text) = symbol_type_made(&structure.doc, &mut read, &structure.slot_frames, template) else { return false };
-    // Each slot needs its story, and the layers and symbols share the text limit.
-    if read.size_of_all(&infos).saturating_add(symbol_text) > MAX_TEXT {
+    let places = MaskPlaces { own: &structure.slot_frames, scanned: &scanned, template, to_doc: structure.to_doc };
+    // Each slot needs its story, and the layers, symbols and masks share the text limit.
+    let Some(text_left) = MAX_TEXT.checked_sub(read.size_of_all(&infos).saturating_add(symbol_text)) else { return false };
+    let own_art = own_art.iter().map(|n| n.id).collect();
+    if !mask_type_made(&structure.doc.layers, &own_art, &mut read, places, text_left) {
         return false;
     }
-    let stories = read.stories(&infos);
+    let mut stories = read.stories(&infos);
+    leave_later_frames(&infos, &broken, &mut stories);
     stories.iter().all(Option::is_some)
         && make_slots(&infos, &stories, template, structure.to_doc, &mut vec![], |_| false).iter().all(Option::is_some)
 }
 
-/// Gives each of `infos` the frame or path of its text object, which `to_doc` takes to the document:
-/// the object's own, by its slot's id ([`Structure::slot_frames`]), or for an object that carries none,
-/// the first that `scanned` ([`ai::text_frames`]) has for its story and frame. Text objects of a file
-/// can share both, so one whose own path can't be read gets none: it keeps its story's frame.
+/// The frame or path in art space of the text object of slot `info`: the object's own, by its slot's
+/// id (`own`, [`Structure::slot_frames`]), or for an object that carries none, the first that
+/// `scanned` ([`ai::text_frames`]) has for its story and frame. Text objects of a file can share
+/// both, so one whose own path can't be read gets none: it keeps its story's frame.
+pub(super) fn frame_path<'a>(
+    info: &SlotInfo,
+    own: &'a std::collections::HashMap<NodeId, Option<kurbo::BezPath>>,
+    scanned: &'a std::collections::HashMap<(u32, usize), kurbo::BezPath>,
+) -> Option<&'a kurbo::BezPath> {
+    match own.get(&info.id) {
+        Some(own) => own.as_ref(),
+        None => info.story.and_then(|story| scanned.get(&(story, info.frame))),
+    }
+}
+
+/// Gives each of `infos` the frame or path of its text object ([`frame_path`]), which `to_doc` takes
+/// to the document.
 fn place_frames(
     infos: &mut [SlotInfo],
     own: &std::collections::HashMap<NodeId, Option<kurbo::BezPath>>,
@@ -293,11 +340,7 @@ fn place_frames(
     to_doc: Affine,
 ) {
     for info in infos {
-        let path = match own.get(&info.id) {
-            Some(own) => own.as_ref(),
-            None => info.story.and_then(|story| scanned.get(&(story, info.frame))),
-        };
-        info.art_path = path.map(|p| PathData::from_bezpath(&(to_doc * p.clone())));
+        info.art_path = frame_path(info, own, scanned).map(|p| PathData::from_bezpath(&(to_doc * p.clone())));
     }
 }
 
@@ -441,6 +484,14 @@ impl<'a> SlotFonts<'a> {
     }
 }
 
+/// The scale of the text styles no type links, and of the Normal ones, in a document drawn `unit`
+/// times as large as its data: beside its page `visible` when that was scaled down to `small`, and
+/// without a page by the caller. The type keeps its lengths and is scaled by its matrix, so the named
+/// styles it links stay in the data's units; these are at the document's size.
+fn unlinked_scale(visible: Option<&Document>, small: Option<&Document>, unit: f64) -> f64 {
+    if visible.is_none() || small.is_some() { unit } else { 1.0 }
+}
+
 /// [`build_from`]. When the layers with their live envelopes don't draw as the page, and don't with
 /// the drawn art of every live envelope put back either, `free` is set to the envelopes of type
 /// (by their place among them, as read) that opened live and that the page doesn't hold against
@@ -450,7 +501,8 @@ impl<'a> SlotFonts<'a> {
 /// `visible` carries (see [`SlotFonts::make`]). `page_inks` is set when the page's notes on mixed
 /// inks can hold for the document: some of it is the page's type or art, the layers' own art
 /// loses inks that its colors mix ([`Structure::mixed_inks`]), or a placed file shows only its
-/// preview, which may lack mixed inks.
+/// preview, which may lack mixed inks. Without a page (`visible`), `unit` is the scale the caller
+/// draws the document at afterwards, which only the text styles take here.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_weighing(
     structure: Box<Structure>,
@@ -483,7 +535,7 @@ pub(super) fn build_weighing(
         placed_elsewhere,
         placed_pages,
         placed_eps,
-        envelopes_drawn,
+        mut envelopes_drawn,
         styles_read,
         text_paints,
         page_widths,
@@ -491,12 +543,15 @@ pub(super) fn build_weighing(
         symbols_own_size,
         template_layers_flagged: _,
         xml_ids,
-        text_looks,
+        mut text_looks,
         type_left_plain,
         bindings,
         bindings_skipped,
         warped_type,
+        mut typed_blends,
+        frames_of_left_keys,
         mixed_inks,
+        line_strokes,
         mut warnings,
     } = *structure;
     *page_inks |= mixed_inks;
@@ -517,6 +572,9 @@ pub(super) fn build_weighing(
     });
     let visible = small.as_deref().or(visible);
     let (mut shown, mut hidden) = (vec![], vec![]);
+    // The outlines of lines in the page's text objects, which hold their strokes until the objects
+    // are matched with the slots.
+    let mut line_outlines = LineStrokes::new();
     // The glyphs the page kept as outlines that no text object of it takes in, one by one.
     let mut lone: Vec<Vec<Arc<Node>>> = vec![];
     let mut frame = None;
@@ -556,10 +614,11 @@ pub(super) fn build_weighing(
         let shift = Affine::translate(Vec2::new(rect.x0 - page_rect.x0, rect.y0 - page_rect.y0));
         for l in &visible.layers {
             if let Some(c) = l.children() {
-                text_objects(c, l.visible, &mut shown, &mut hidden);
+                text_objects(c, l.visible, &line_strokes, &mut shown, &mut hidden);
             }
         }
         let taken: BTreeSet<NodeId> = shown.iter().chain(&hidden).flatten().map(|n| n.id).collect();
+        line_outlines = taken_outlines(visible, &line_strokes, &taken);
         visible.walk(|n| {
             if vectorcraft_pdf::is_glyph_outlines(n) && !taken.contains(&n.id) {
                 lone.push(vec![Arc::new(n.clone())]);
@@ -604,9 +663,7 @@ pub(super) fn build_weighing(
                 Some((board, page)) => Affine::translate(board.rect.origin() - page.origin()),
                 None => shift,
             };
-            for n in object.iter_mut() {
-                Arc::make_mut(n).transform(shift, PAGE_MOVE);
-            }
+            move_object(object, &mut line_outlines, shift);
         }
         // Pages cropped to the art are copies of the first, and a PDF saved with some of the
         // artboards can hold any of them.
@@ -626,16 +683,23 @@ pub(super) fn build_weighing(
             }
             drop_guides_off_boards(&mut doc);
         }
-        frame = Some(Frame { page: visible, page_rect, rect, whole, pages: page_moves, more, non_printing: page.includes_non_printing() });
+        let non_printing = page.includes_non_printing();
+        frame = Some(Frame { page: visible, page_rect, rect, whole, pages: page_moves, more, non_printing, lines: line_strokes });
     }
     let mut infos = vec![];
     collect_slots(&doc.layers, true, &mut infos);
+    let of_keys = typed_blends.slots();
+    infos.iter_mut().for_each(|i| i.key = of_keys.contains(&i.id));
+    let left = [frames_of_left_keys, mask_frames(typed_blends.own_art(&doc))].concat();
+    let broken = stories_broken_by_keys(&infos, &left);
+    blends_sharing_no_story(&mut typed_blends, &mut doc, &mut infos, &mut warnings);
     super::slots::limit_look_slots(&mut doc.layers, &mut infos, shown.len(), outlined);
-    place_frames(&mut infos, &slot_frames, text.frames(data), to_doc);
+    let scanned = text.frames(data);
+    place_frames(&mut infos, &slot_frames, &scanned, to_doc);
     let in_symbols = symbols_hold_type(&doc);
-    // Type asked for as outlines is the page's: the text objects that show, and the symbols' type,
-    // can't be filled.
-    if outlined && (in_symbols || infos.iter().any(|i| i.shown)) {
+    // Type asked for as outlines is the page's: the text objects that show, the symbols' type and that
+    // of the opacity masks of what shows can't be filled.
+    if outlined && (in_symbols || infos.iter().any(|i| i.shown) || doc.layers.iter().any(|l| masks_show_type(l))) {
         return Err("its type is to come in as outlines, which only its page has".into());
     }
     let texts = text.texts_with(data, text_paints, &page_widths);
@@ -643,16 +707,33 @@ pub(super) fn build_weighing(
     // Match shown page text to symbol instances when no layer slot shows. Match hidden page text
     // to instances when the layers have no slots.
     let none_shown = !infos.iter().any(|i| i.shown);
+    let no_slots = infos.iter().all(|i| i.key);
     // Each story is read once, however many text objects name it.
     let mut read = StoryReads::of(texts);
     let mut derived = None;
     let mut page_fonts = SlotFonts::new(SlotFonts::of(fonts, visible.filter(|_| !page.of_art()), &mut derived));
-    let SymbolType { size: symbol_text, instances, removed: symbol_shown, made: symbol_made } = take_symbol_type(
+    let SymbolType { size: symbol_text, instances, removed: symbol_shown, made: symbol_made, filled: symbol_filled } = take_symbol_type(
         &mut doc,
         &mut read,
         (&slot_frames, center),
         &slot_names,
-        [(&mut shown, none_shown), (&mut hidden, infos.is_empty())],
+        [(&mut shown, none_shown), (&mut hidden, no_slots)],
+        &mut page_fonts,
+        &mut warnings,
+    )?;
+    // The sizes of the layers' and the opacity masks' stories are held to the limit before any of them is decoded.
+    // The type of blends' key objects gives way to the masks' ([`slots_within_limits`]).
+    let own_text = read.size_of_all(infos.iter().filter(|i| !i.key));
+    let text_left = MAX_TEXT.checked_sub(own_text.saturating_add(symbol_text)).ok_or("it has too much text")?;
+    // Before the layers' slots are filled: a text object's own opacity mask goes to its type with it.
+    let mask_type = take_mask_type(
+        &mut doc,
+        &mut envelopes_drawn,
+        &mut read,
+        MaskPlaces { own: &slot_frames, scanned: &scanned, template: center, to_doc },
+        &slot_names,
+        &type_clips,
+        text_left,
         &mut page_fonts,
         &mut warnings,
     )?;
@@ -661,15 +742,16 @@ pub(super) fn build_weighing(
     let unread_type = take_unread_type(&doc, frame.as_ref(), &unread, &unread_elsewhere, &mut shown);
     // The page's type that needs no text object of the layers: the layers' own legacy text, or
     // placed files that show it.
-    let as_outlines = page_type_elsewhere(infos.is_empty(), none_shown, &mut shown, &mut hidden, &doc, &placed_elsewhere)?;
+    let as_outlines = page_type_elsewhere(no_slots, none_shown, &mut shown, &mut hidden, &doc, &placed_elsewhere)?;
     take_type_proportions(&mut doc.setup, texts);
-    // The stories' sizes are held to the limit before any is decoded.
-    if read.size_of_all(&infos).saturating_add(symbol_text) > MAX_TEXT {
-        return Err("it has too much text".into());
-    }
-    let stories = read.stories(&infos);
     let template = center;
     let mut notes = warnings;
+    // The stories' sizes are held to the limit before any is decoded.
+    let pieces: usize = shown.iter().map(Vec::len).sum();
+    let text_elsewhere = symbol_text.saturating_add(mask_type.size);
+    let typed_blends = slots_within_limits(typed_blends, &mut doc, &mut infos, &mut read, (text_elsewhere, pieces), &mut notes)?;
+    let mut stories = read.stories(&infos);
+    leave_later_frames(&infos, &broken, &mut stories);
     let made = page_fonts.make(&mut doc, &infos, &stories, (template, to_doc), &mut notes);
     // The page's type that shows outside placed files and visible symbol instances' type.
     let own = (!outlined).then_some(|| without_instance_type(outside_placed_files(&shown, &doc, &placed_elsewhere), instances.shown()));
@@ -688,12 +770,19 @@ pub(super) fn build_weighing(
             && n.visual_bounds().is_some_and(|b| missing.iter().any(|r| !b.inflate(OUTLINE_REACH, OUTLINE_REACH).intersect(*r).is_zero_area()))
     };
     let short = content.iter().filter(|c| matches!(c, Content::Page(p) if p.iter().any(next_to_missing))).count();
-    let framed = place_frame_paint(&mut doc, &infos, &mut content, &type_clips, &mut notes);
+    let clipping = type_clips.values().copied().collect();
+    let framed = place_frame_paint(&mut doc, 0, &infos, &mut content, &clipping, &mut notes);
+    outlines_for_strokes(&mut content, &line_outlines);
+    // The text slots of blends' key objects that aren't merged away. One left without type isn't
+    // counted as text left out: its blend keeps the steps that are drawn.
+    let key_slots: Vec<NodeId> = infos.iter().zip(&content).filter(|(i, c)| i.key && !matches!(c, Content::Merged)).map(|(i, _)| i.id).collect();
     let mut empty = 0;
     let mut layers = std::mem::take(&mut doc.layers);
     let mut made = vec![];
     let mut filled = std::collections::HashMap::new();
     fill_slots(&mut doc, &mut layers, &mut content.into_iter(), &slot_names, &mut empty, &mut made, &mut vec![], &mut filled)?;
+    // Before the frames join: a key's frame without its type isn't a text object either.
+    empty = empty.saturating_sub(key_slots.iter().filter(|id| !filled.contains_key(id)).count()).saturating_add(mask_type.left_out);
     frames_join_slots(framed, &mut filled);
     clip_by_type(&mut layers, &type_clips, &filled);
     doc.layers = layers;
@@ -729,8 +818,10 @@ pub(super) fn build_weighing(
     // other live envelopes, one opens live only where the layers with it draw as the page.
     let warped_type = warped_type.compared(frame.is_some(), &mut notes);
     let bound = [&bound_text, &bound_visible];
-    let ai::TypedSettled { put_back: typed, retyped, .. } =
-        settle_warped_type(warped_type, &mut doc, &filled, &threaded_frames, bound, &mut restyled, &mut notes)?;
+    let ai::TypedSettled { put_back: typed, retyped, ungrouped, .. } =
+        settle_warped_type(warped_type, &mut doc, (&filled, &text_looks), &threaded_frames, bound, &mut restyled, &mut notes)?;
+    // Type that took the place of its group with its look is what a visibility variable binds.
+    ungrouped.iter().for_each(|slot| _ = text_looks.remove(slot));
     // A live envelope's type is the text object it took the place of, under an id of its own: a
     // variable bound to that text object binds the type in the envelope instead.
     let retyped_ids: std::collections::HashMap<NodeId, NodeId> = retyped.iter().copied().collect();
@@ -763,7 +854,7 @@ pub(super) fn build_weighing(
     }
     match frame {
         Some(frame) => {
-            let mut view = PageView::new(&frame).with_flowed_paths(flowed_paths);
+            let mut view = PageView::new(&frame).with_flowed_paths(flowed_paths).with_reflow(reflow);
             view.restyled(&restyled, frame.rect);
             // The placed files' other placement starts from the layers as read: which text the page
             // doesn't draw is weighed again with the images there, since an image that covered a
@@ -773,13 +864,15 @@ pub(super) fn build_weighing(
             let unseen_note = |n: usize| (n > 0).then(|| format!("{n} {UNSEEN_TEXT}"));
             match compare(&frame, &mut view, &doc, reflow) {
                 // Placed files at the other point their data gives, where that draws closer to the
-                // page: a small image in the wrong place differs too little to fail.
+                // page: a small image in the wrong place differs too little to fail. Each is weighed in
+                // the colors that it passes the page check in.
                 Ok(note) => {
                     let closer = other.and_then(|mut other| {
                         let unseen = prune_unseen(&frame, &mut view, &mut other, reflow);
+                        let note = compare(&frame, &mut view, &other, reflow).ok()?;
                         let closer = view.difference_on_every_page(&other, frame.rect, reflow).any
                             < view.difference_on_every_page(&doc, frame.rect, reflow).any;
-                        closer.then(|| compare(&frame, &mut view, &other, reflow).ok()).flatten().map(|note| (other, unseen, note))
+                        closer.then_some((other, unseen, note))
                     });
                     match closer {
                         Some((other, unseen, note)) => {
@@ -807,11 +900,12 @@ pub(super) fn build_weighing(
                         // the placement that draws closer to it. The layers don't draw as the page:
                         // the envelopes of type it holds against them keep their drawn art and their
                         // type, hidden. Where no placement's differing objects can then come in as the
-                        // page's art (an object that holds type isn't replaced), every envelope of type
+                        // page's art (an object whose type shows isn't replaced), every envelope of type
                         // keeps its drawn art, and that is tried again.
                         Err(why) => {
                             let other = other.as_ref().map(|(_, other, unseen)| (&**other, *unseen));
-                            let layers = Placements { doc: &doc, unseen, other, drawn: &envelopes_drawn, places: &places };
+                            let placed = &placed_elsewhere;
+                            let layers = Placements { doc: &doc, unseen, other, placed, drawn: &envelopes_drawn, places: &places };
                             shown.extend(symbol_shown);
                             let found = keep_differing_typed(&frame, &mut view, &layers, &threaded_frames, &shown, reflow, free);
                             let Some((kept, unseen, kept_notes, typed)) = found else {
@@ -830,15 +924,20 @@ pub(super) fn build_weighing(
         }
         None => unmark(&mut doc.layers, true, true, false, &mut vec![]),
     }
+    let typed_blends = blends_left_waiting(typed_blends, &mut doc, &filled, &mut notes);
     doc.limit_depth_noting(&mut notes);
-    bind_variables(&mut doc, &bindings, bindings_skipped, &xml_ids, &filled, [&text_looks, &retyped_ids], &mut notes);
-    if placed_documents(&mut doc, &placed_pages, &placed_eps) {
+    let (skipped, bound) = bind_variables(&mut doc, &bindings, bindings_skipped, &xml_ids, &filled, [&text_looks, &retyped_ids]);
+    settle_typed_blends(typed_blends, &mut doc, &filled, &mut notes);
+    // The bindings of the key objects of a blend that keeps its drawn steps go with those objects.
+    let gone = bound.iter().filter(|b| !is_bound(&doc, b)).count();
+    notes.extend(ai::bindings_note(skipped + gone));
+    if settle_placed(&mut doc, &placed_elsewhere, &placed_pages, &placed_eps) {
         *page_inks = true;
         if !notes.iter().any(|n| n == ai::LINKED_PREVIEWS) {
             notes.push(ai::LINKED_PREVIEWS.to_string());
         }
     }
-    notes.extend(plain_type_note(&doc, &type_left_plain, &filled, &retyped_ids));
+    notes.extend(plain_type_note(&doc, &type_left_plain, [&filled, &symbol_filled], &mask_type, &retyped_ids));
     if small.is_some() {
         scale_read_document(&mut doc, unit, styles_read, symbols_own_size);
     }
@@ -846,18 +945,26 @@ pub(super) fn build_weighing(
         // The text objects made from the text document that the document still holds, with the
         // paragraphs each holds: type the page's art replaced, or an empty frame left out, links no
         // paragraph style.
+        let at = doc.index_paths(made.iter().map(|(_, _, id)| *id));
         let kept = made.iter().filter_map(|(story, frame, id)| {
-            let NodeKind::Text(t) = &doc.node(*id)?.kind else { return None };
+            let NodeKind::Text(t) = &doc.node_at(at.get(id)?)?.kind else { return None };
             Some((read.own_scale(*story, *frame)?, &**t))
         });
+        // The opacity masks' type is made at the art's scale, as the layers' is.
+        let in_masks = mask_type.in_masks(&doc, &read);
+        let kept = kept.chain(in_masks.iter().copied());
         // The symbols' type is made without the art's scale, which the styles are defined at.
         let scale = crate::import::ate::art_scale(to_doc);
-        let in_symbols = symbol_text_objects(&doc);
-        let in_symbols = symbol_made.iter().filter_map(|(story, frame, id)| Some((read.own_scale(*story, *frame)? / scale, *in_symbols.get(id)?)));
+        let in_symbols = symbol_objects(&doc);
+        let in_symbols = symbol_made.iter().filter_map(|(story, frame, id)| {
+            let NodeKind::Text(t) = &in_symbols.get(id)?.kind else { return None };
+            Some((read.own_scale(*story, *frame)? / scale, &**t))
+        });
         let character_scales = crate::import::ate::linked_own_scales(kept.clone().chain(in_symbols.clone()), true);
         let own_scales = crate::import::ate::linked_own_scales(kept.chain(in_symbols), false);
-        doc.char_styles = texts.character_style_defs(scale, &character_scales).into();
-        doc.para_styles = texts.paragraph_style_defs(scale, &own_scales).into();
+        let unlinked = unlinked_scale(visible, small.as_deref(), unit);
+        doc.char_styles = texts.character_style_defs(scale, &character_scales, unlinked).into();
+        doc.para_styles = texts.paragraph_style_defs(scale, &own_scales, unlinked).into();
     }
     // Once the page has had its say (an envelope may get its drawn art and hidden type back), the
     // assets follow the live envelopes left, and their type. Other steps take objects out (a blank
@@ -871,22 +978,163 @@ pub(super) fn build_weighing(
     Ok((doc, notes))
 }
 
+/// Make the blends of type of `doc` live where they come out as their drawn steps
+/// ([`ai::TypedBlends::settle`]), which are what was compared with the page, with a note when
+/// one keeps its steps. A key object that is a text slot is the one text object the slot became.
+fn settle_typed_blends(blends: ai::TypedBlends, doc: &mut Document, filled: &std::collections::HashMap<NodeId, Filled>, notes: &mut Vec<String>) {
+    let part_of = |slot: NodeId| match filled.get(&slot) {
+        Some(f) if f.text != f.objects => None,
+        Some(f) => <[NodeId; 1]>::try_from(f.text.as_slice()).ok().map(|[one]| one),
+        None => Some(slot),
+    };
+    if blends.settle(doc, part_of) > 0 && !notes.iter().any(|n| n == ai::BLEND_DRAWN) {
+        notes.push(ai::BLEND_DRAWN.to_string());
+    }
+}
+
+/// The stories that flow from a frame that only a blend's key object holds into a later frame outside
+/// the keys: once the key objects are gone, the frames left no longer show what they do in the file.
+/// `left` has the frames of the key objects that are gone already ([`Structure::frames_of_left_keys`])
+/// and those in the opacity masks of the others ([`mask_frames`]).
+fn stories_broken_by_keys(infos: &[SlotInfo], left: &[(u32, usize)]) -> BTreeSet<u32> {
+    let frames = |key: bool| infos.iter().filter(move |i| i.key == key).filter_map(|i| Some((i.story?, i.frame)));
+    let others: BTreeSet<(u32, usize)> = frames(false).collect();
+    let breaks = |at: &(u32, usize)| !others.contains(at) && others.range(*at..=(at.0, usize::MAX)).next().is_some();
+    frames(true).chain(left.iter().copied()).filter(breaks).map(|(story, _)| story).collect()
+}
+
+/// Take the story out of each of `infos` that is a later frame of one of the stories `broken`
+/// ([`stories_broken_by_keys`]): the first frame holds a story's type, and the frames left don't flow it
+/// as the file does. The type of the later frames is the page's. A blank story has none.
+fn leave_later_frames(infos: &[SlotInfo], broken: &BTreeSet<u32>, stories: &mut [Option<Arc<Story>>]) {
+    for (info, story) in infos.iter().zip(stories) {
+        let later = info.frame > 0 && info.story.is_some_and(|s| broken.contains(&s));
+        story.take_if(|s| later && !s.is_blank());
+    }
+}
+
+/// Leave in `blends` only those whose key objects share no story with a text object of `doc` outside
+/// the keys, by the text slots `infos`, and have no type in an opacity mask: the others keep their drawn
+/// steps, and their slots go. A blend with threaded type in its keys never opens live, and its key
+/// objects leave `doc`: they go before the layers are compared with the page, so that it is compared
+/// with the type the story then has. Nor does a blend of type with a mask in its keys: they go before
+/// the masks' type is made, so that theirs is neither counted nor noted.
+fn blends_sharing_no_story(blends: &mut ai::TypedBlends, doc: &mut Document, infos: &mut Vec<SlotInfo>, notes: &mut Vec<String>) {
+    let others: BTreeSet<u32> = infos.iter().filter(|i| !i.key).filter_map(|i| i.story).collect();
+    let shared = infos.iter().filter(|i| i.key && i.story.is_some_and(|s| others.contains(&s))).map(|i| i.id);
+    let mut slots: std::collections::HashSet<NodeId> = shared.collect();
+    if !blends.is_empty() {
+        slots.extend(blends.slots_where(doc, masks_hold_type));
+    }
+    let taken = blends.take_as_drawn(&slots);
+    if taken.is_empty() {
+        return;
+    }
+    let slots = taken.slots();
+    settle_typed_blends(taken, doc, &std::collections::HashMap::new(), notes);
+    infos.retain(|i| !slots.contains(&i.id));
+}
+
+/// The blends of type of `doc` that still wait once the text slots `infos` are held to the limits on
+/// text objects and their text (`symbol_text` bytes of it in symbols, `shown` pieces of the page's
+/// type). Where the slots of the blends' own key objects take them past a limit, the blends keep their
+/// drawn steps and those slots go. An error when the other slots hold too much text.
+fn slots_within_limits(
+    blends: ai::TypedBlends,
+    doc: &mut Document,
+    infos: &mut Vec<SlotInfo>,
+    read: &mut StoryReads,
+    (symbol_text, shown): (usize, usize),
+    notes: &mut Vec<String>,
+) -> Result<ai::TypedBlends, String> {
+    let mut too_much_text = |infos: &[SlotInfo]| read.size_of_all(infos).saturating_add(symbol_text) > MAX_TEXT;
+    // Matching the page's type with the text objects stops past `MAX_PAIRS`, key objects counted: they
+    // go only where the others are within it. Past `MAX_PLACE_PAIRS` the text can be refused.
+    let pairs = |slots: usize| slots.saturating_mul(shown);
+    let others = infos.iter().filter(|i| !i.key).count();
+    let too_many = pairs(infos.len()) > MAX_PLACE_PAIRS || (pairs(infos.len()) > MAX_PAIRS && pairs(others) <= MAX_PAIRS);
+    let blends = if infos.iter().any(|i| i.key) && (too_many || too_much_text(infos)) {
+        settle_typed_blends(blends.left_as_drawn(), doc, &std::collections::HashMap::new(), notes);
+        infos.retain(|i| !i.key);
+        ai::TypedBlends::default()
+    } else {
+        blends
+    };
+    if too_much_text(infos) {
+        return Err("it has too much text".into());
+    }
+    Ok(blends)
+}
+
+/// The blends of type of `doc` that still wait once it is about to be brought within the depth limit:
+/// all of them, or none when its layers are too deep. Merging objects would leave a blend's own art, hidden,
+/// among the art round it, so that art leaves first and the blends keep their drawn steps.
+fn blends_left_waiting(
+    blends: ai::TypedBlends,
+    doc: &mut Document,
+    filled: &std::collections::HashMap<NodeId, Filled>,
+    notes: &mut Vec<String>,
+) -> ai::TypedBlends {
+    if blends.is_empty() || !doc.layers_too_deep() {
+        return blends;
+    }
+    settle_typed_blends(blends.left_as_drawn(), doc, filled, notes);
+    ai::TypedBlends::default()
+}
+
 /// The note ([`ai::TYPE_STYLE_UNREAD`]) when `doc` holds type of `left`, which lost the drawing of its
 /// art style, with nothing of the type its look showed beside it, whether as type or as the art drawn
-/// for it. `filled` has what each text slot of the layers became, and `retyped` the type a live
-/// envelope holds in place of a text object.
+/// for it. `layers` and `symbols` have what each text slot of the layers and of the symbols' art
+/// became, `masks` what those in opacity masks did, and `retyped` the type a live envelope holds in
+/// place of a text object.
 fn plain_type_note(
     doc: &Document,
     left: &[ai::TypeLeftPlain],
-    filled: &std::collections::HashMap<NodeId, Filled>,
+    [layers, symbols]: [&std::collections::HashMap<NodeId, Filled>; 2],
+    masks: &MaskType,
     retyped: &std::collections::HashMap<NodeId, NodeId>,
 ) -> Option<String> {
-    let is_type = |id: &NodeId| doc.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Text(_)));
-    let came_in = |slot: &NodeId| filled.get(slot).is_some_and(|f| f.text.iter().any(|id| is_type(id) || retyped.get(id).is_some_and(is_type)));
+    if left.is_empty() {
+        return None;
+    }
+    let in_symbols = symbol_objects(doc);
+    let in_masks = masks.objects_with(left.iter().map(|t| t.slot), doc);
+    let filled = |slot: &NodeId| layers.get(slot).or_else(|| symbols.get(slot)).or_else(|| masks.filled.get(slot));
+    let object = |id: &NodeId| in_symbols.get(id).or_else(|| in_masks.get(id)).copied().or_else(|| doc.node(*id));
+    let type_of = |id: &NodeId| object(id).filter(|n| matches!(n.kind, NodeKind::Text(_)));
+    let types = |f: &Filled| -> Vec<&Node> { f.text.iter().filter_map(|id| type_of(id).or_else(|| retyped.get(id).and_then(type_of))).collect() };
+    let came_in = |slot: &NodeId| filled(slot).is_some_and(|f| !types(f).is_empty());
     // Anything left of the type beside a copy draws there, as other art in the look does: warped type
     // as its drawn look (under its own id), the page's type as outlines, or its painted frame alone.
-    let drawn = |slot: &NodeId| came_in(slot) || filled.get(slot).is_some_and(|f| f.objects.iter().any(|id| doc.node(*id).is_some()));
+    // The type and its frame, which may be a path beside it, are taken together: they draw there
+    // unless all their paints are hidden or fully transparent.
+    let drawn = |slot: &NodeId| {
+        filled(slot).is_some_and(|f| {
+            let objects = f.objects.iter().filter_map(object);
+            objects.chain(types(f)).map(paint_shows).max().is_some_and(|shows| shows != Some(false))
+        })
+    };
     left.iter().any(|t| came_in(&t.slot) && !t.beside.iter().any(drawn)).then(|| ai::TYPE_STYLE_UNREAD.to_string())
+}
+
+/// Does a paint of `n` or of an object in it show? `None` when there is no paint at all, and
+/// `Some(false)` when every fill and stroke is hidden or fully transparent, or in an object that is.
+/// The paints of type are its object's, its frame's and its characters'. An object other than type, a
+/// path, a compound path or a group shows. `n`'s own visibility and opacity don't count.
+fn paint_shows(n: &Node) -> Option<bool> {
+    let shows = |a: &Appearance| a.items.iter().filter(|i| !i.paint().is_none()).map(|i| i.visible() && i.opacity() > 0.0).max();
+    let inside = match (&n.kind, n.children()) {
+        (NodeKind::Text(t), _) => {
+            let characters = t.runs.iter().any(|r| !r.text.is_empty() && (!r.style.fill.is_none() || r.style.has_stroke()));
+            characters.then_some(true).max(t.type_path_paint.as_deref().and_then(shows))
+        }
+        (NodeKind::Path { .. } | NodeKind::Compound { .. }, _) => None,
+        (NodeKind::Group { .. }, Some(children)) => {
+            children.iter().map(|c| if c.visible && c.opacity > 0.0 { paint_shows(c) } else { Some(false) }).max().flatten()
+        }
+        _ => Some(true),
+    };
+    shows(&n.appearance).max(inside)
 }
 
 /// The Asset Export assets holding a text object's slot hold what the slot became (`filled`): its
@@ -903,16 +1151,18 @@ fn assets_follow_slots(doc: &mut Document, filled: &std::collections::HashMap<No
 }
 
 /// The Objects on Path groups of `doc` holding text slots hold what took each slot's place
-/// (`filled`) instead. One whose slot was left empty, or became several objects, is a plain group.
+/// (`filled`) instead. One whose slot was left empty, was removed, or became several objects, is a
+/// plain group.
 fn on_path_follows_slots(doc: &mut Document, filled: &std::collections::HashMap<NodeId, Filled>) {
     let mut groups = vec![];
     doc.walk(|n| {
-        let members = n.extras().objects_on_path.as_deref().map(|o| o.members.as_slice());
-        if members.is_some_and(|m| m.iter().any(|m| filled.contains_key(&m.id))) {
-            groups.push(n.id);
+        let Some(on_path) = n.extras().objects_on_path.as_deref() else { return };
+        let children: std::collections::HashSet<NodeId> = n.children().into_iter().flatten().map(|c| c.id).collect();
+        if on_path.members.iter().any(|m| filled.contains_key(&m.id) || !children.contains(&m.id)) {
+            groups.push((n.id, children));
         }
     });
-    for id in groups {
+    for (id, children) in groups {
         let Some(mut extras) = doc.node_mut(id).map(Node::extras_mut) else { continue };
         let Some(on_path) = extras.objects_on_path.as_mut() else { continue };
         let one = on_path.members.iter_mut().all(|m| match filled.get(&m.id).map(|f| f.objects.as_slice()) {
@@ -921,7 +1171,7 @@ fn on_path_follows_slots(doc: &mut Document, filled: &std::collections::HashMap<
                 true
             }
             Some(_) => false,
-            None => true,
+            None => children.contains(&m.id),
         });
         if !one {
             extras.objects_on_path = None;
@@ -934,8 +1184,9 @@ fn on_path_follows_slots(doc: &mut Document, filled: &std::collections::HashMap<
 /// a live envelope of type, or a text object its type took the place of ([`settle_warped_type`]).
 /// An envelope given its drawn art back holds them again.
 fn assets_follow(doc: &mut Document, retyped: &std::collections::HashMap<NodeId, NodeId>) {
+    let there = doc.index_paths(retyped.values().copied());
     let live: std::collections::HashMap<NodeId, NodeId> =
-        retyped.iter().filter(|(_, new)| doc.node(**new).is_some()).map(|(old, new)| (*old, *new)).collect();
+        retyped.iter().filter(|(_, new)| there.contains_key(new)).map(|(old, new)| (*old, *new)).collect();
     for a in &mut doc.assets {
         if !a.nodes.iter().any(|id| live.contains_key(id)) {
             continue;
@@ -946,10 +1197,11 @@ fn assets_follow(doc: &mut Document, retyped: &std::collections::HashMap<NodeId,
     }
 }
 
-/// The linked images of `pages` and included `eps` still in `doc`, opacity-mask art included, as placed
-/// documents of their page and box. PDF pages keep their previews, and EPS files keep their included
-/// bytes. An image bound to an image variable stays a linked image, the object an image variable binds.
-/// Returns whether an included EPS file stays a linked image that way, showing its preview.
+/// The linked images of `pages` and included `eps` still in `doc`, opacity-mask art and their copies
+/// ([`placed_image`]) included, as placed documents of their page and box. PDF pages keep their previews,
+/// and EPS files keep their included bytes. An image bound to an image variable, and its copies, stay linked
+/// images, the object an image variable binds. Returns whether an included EPS file stays a linked image that
+/// way, showing its preview.
 pub(in crate::import) fn placed_documents(doc: &mut Document, pages: &[ai::PlacedPage], eps: &[ai::PlacedEps]) -> bool {
     if pages.is_empty() && eps.is_empty() {
         return false;
@@ -974,7 +1226,7 @@ fn to_placed_documents(
     eps: &std::collections::HashMap<NodeId, &ai::PlacedEps>,
     images: &mut std::collections::BTreeMap<String, vectorcraft_doc::ImageBlob>,
 ) {
-    if let Some(eps) = eps.get(&n.id)
+    if let Some(eps) = placed_image(n, eps)
         && let NodeKind::Image(im) = &n.kind
         && im.link.is_some()
     {
@@ -982,7 +1234,7 @@ fn to_placed_documents(
         n.kind = NodeKind::PlacedDocument(Box::new(eps.placed.clone()));
     }
     // A box too small to take the image's pixels to (its transform not finite) keeps the linked image.
-    if let Some(page) = pages.get(&n.id)
+    if let Some(page) = placed_image(n, pages)
         && let NodeKind::Image(im) = &n.kind
         && let Some(link) = &im.link
         && let (width, height) = page.size
@@ -1020,26 +1272,22 @@ fn to_placed_documents(
 /// hidden text object went for a live envelope's type, the type in the envelope's contents (the
 /// second map). The two don't meet on one slot: a slot bound to a visibility variable doesn't open
 /// as a live envelope's type ([`settle_warped_type`]). An object is bound when it is of the
-/// variable's kind: type for a text variable, a linked image for an image variable, any object for
-/// a visibility variable. Locked and hidden objects, objects in locked or hidden layers and groups,
-/// and objects on locked artboards keep their bindings. Graph variables and variables of unknown
-/// kind bind nothing. The note counts the bindings that weren't made, with `skipped` more that the
-/// reader left out.
-fn bind_variables(
+/// variable's kind: type for a text variable, a linked image for an image variable, a graph that
+/// came in with its data for a graph variable, any object or layer for a visibility variable.
+/// Locked and hidden objects, objects in locked or hidden layers and groups, and objects on locked
+/// artboards keep their bindings. Variables of unknown kind bind nothing. Returns how many bindings
+/// weren't made, with `skipped` more that the reader left out, and those that `doc` holds: the
+/// objects each binds, and its variable.
+fn bind_variables<'a>(
     doc: &mut Document,
-    bindings: &[ai::BindingRef],
+    bindings: &'a [ai::BindingRef],
     skipped: usize,
     ids: &std::collections::HashMap<String, Option<NodeId>>,
     filled: &std::collections::HashMap<NodeId, Filled>,
     redirected: [&std::collections::HashMap<NodeId, NodeId>; 2],
-    notes: &mut Vec<String>,
-) {
+) -> (usize, Vec<(Vec<NodeId>, &'a str)>) {
     let [text_looks, retyped] = redirected;
     let mut skipped = skipped;
-    if bindings.is_empty() {
-        notes.extend(ai::bindings_note(skipped));
-        return;
-    }
     let mut bound = vec![];
     for b in bindings {
         let kind = doc.variables.variable(&b.variable).map(|v| v.kind);
@@ -1066,6 +1314,7 @@ fn bind_variables(
                 (Some(VariableKind::Visibility), _) => true,
                 (Some(VariableKind::Text), NodeKind::Text(_)) => true,
                 (Some(VariableKind::Image), NodeKind::Image(im)) => im.link.is_some(),
+                (Some(VariableKind::Graph), _) => n.extras().graph.is_some(),
                 _ => false,
             })
         };
@@ -1075,12 +1324,18 @@ fn bind_variables(
             skipped += 1;
         }
     }
-    for (targets, variable) in bound {
+    for (targets, variable) in &bound {
         for id in targets {
-            doc.variables.bind(id, variable);
+            doc.variables.bind(*id, variable);
         }
     }
-    notes.extend(ai::bindings_note(skipped));
+    bound.retain(|b| is_bound(doc, b));
+    (skipped, bound)
+}
+
+/// Does `doc` bind each of these objects to this variable?
+fn is_bound(doc: &Document, (targets, variable): &(Vec<NodeId>, &str)) -> bool {
+    targets.iter().all(|id| doc.variables.bindings.get(id).is_some_and(|names| names.contains(*variable)))
 }
 
 /// The objects of `doc`, text object slots among them, that `bindings` binds to a variable of
@@ -1109,11 +1364,13 @@ fn bound_slots(
 /// envelope ([`bind_variables`]). Returns what the envelopes of type did: each live one's place
 /// among them (in the order they were read) and id, with what takes its place again (its hidden
 /// type, then its drawn art), and each hidden text object a live one's type took the place of, with
-/// the id of that type.
+/// the id of that type. Type with dashes aligned to corners opens with its style live in place of its
+/// drawn look where it draws as that look; `grouped` has the group of each such look and its type, by
+/// the type's slot, and the slots of the type that took its group's place are returned too.
 fn settle_warped_type(
     mut warped: ai::WarpedType,
     doc: &mut Document,
-    filled: &std::collections::HashMap<NodeId, Filled>,
+    (filled, grouped): (&std::collections::HashMap<NodeId, Filled>, &std::collections::HashMap<NodeId, NodeId>),
     threaded: &BTreeSet<NodeId>,
     bound: [&BTreeSet<NodeId>; 2],
     restyled: &mut Vec<Rect>,
@@ -1142,20 +1399,41 @@ fn settle_warped_type(
         }
         Some((id, text))
     };
-    let typed = warped.settle_envelopes(doc, type_of);
+    let mut typed = warped.settle_envelopes(doc, type_of);
     if !typed.kept.is_empty() && !notes.iter().any(|n| n == ai::ENVELOPE_TYPE_DRAWN) {
         notes.push(ai::ENVELOPE_TYPE_DRAWN.into());
     }
+    let dashed = warped.settle_dashed(doc, |slot| filled.get(&slot).and_then(only_text), grouped, threaded, restyled);
+    for id in &dashed.live {
+        // Like other type with an art style, it isn't weighed against the page.
+        if let Some(text) = doc.node_mut(*id)
+            && let Some(name) = text.name.as_deref().and_then(|n| n.strip_prefix(MADE))
+        {
+            text.name = (!name.is_empty()).then(|| name.to_string());
+        }
+    }
+    typed.ungrouped = dashed.ungrouped;
     let replaced = warped.settle(doc, made, threaded, restyled);
     if replaced > 0 {
         notes.push(format!("{}: {replaced}", ai::WARPED_TYPE_DRAWN));
+    }
+    if replaced > 0 || !dashed.live.is_empty() {
         resolve_text_wrap(doc)?;
     }
     Ok(typed)
 }
 
-/// Most anchors copied into the wrap shapes of a file's area type ([`vectorcraft_doc::text::wrap_work`]).
-pub(crate) const MAX_WRAP_WORK: usize = 2_000_000;
+/// The text object that a slot became, where it became that object alone.
+fn only_text(filled: &Filled) -> Option<NodeId> {
+    match (filled.text.as_slice(), filled.objects.as_slice()) {
+        ([text], [object]) if text == object => Some(*text),
+        _ => None,
+    }
+}
+
+/// Most work on the wrap shapes of a file's area type ([`vectorcraft_doc::text::wrap_work`]): the
+/// anchors copied into them, and finding where the members of clipping paths overlap.
+pub(crate) const MAX_WRAP_WORK: usize = vectorcraft_doc::text::MAX_WRAP_WORK;
 
 /// [`relayout_wrapped`], or an error when the wrap shapes would hold more than [`MAX_WRAP_WORK`]
 /// anchors.
@@ -1393,27 +1671,27 @@ fn page_node_has_drawing_state(node: &Node) -> bool {
         || !node.appearance.effects.is_empty()
 }
 
-fn index_page(node: &Arc<Node>, pages: &[Rect], moves: &[Affine], art: &mut Vec<PageArt>, stateful_ancestor: bool) {
-    if !node.visible {
-        return;
-    }
-    let start = art.len();
-    let mut indexed = false;
-    if let Some(bounds) = node.visual_bounds() {
-        let page = page_for(bounds, pages);
-        if let Some(shift) = moves.get(page) {
-            art.push(PageArt { node: Arc::clone(node), bounds: shift.transform_rect_bbox(bounds), page, end: start + 1, stateful_ancestor });
-            indexed = true;
+/// The visible art of `nodes` with its bounds, those of an outline in `lines` its stroke's: the art
+/// of an object that a stretched line reaches out of has the line too. A fill and its outlined line
+/// have the same bounds ([`box_with_line`]), so an object has both or neither.
+fn index_page(nodes: &[Arc<Node>], pages: &[Rect], moves: &[Affine], lines: &LineStrokes, art: &mut Vec<PageArt>, stateful_ancestor: bool) {
+    for (at, node) in nodes.iter().enumerate().filter(|(_, n)| n.visible) {
+        let start = art.len();
+        let mut indexed = false;
+        if let Some(bounds) = box_with_line(nodes, at, |n| lines.get(&n.id).unwrap_or(n).visual_bounds()) {
+            let page = page_for(bounds, pages);
+            if let Some(shift) = moves.get(page) {
+                art.push(PageArt { node: Arc::clone(node), bounds: shift.transform_rect_bbox(bounds), page, end: start + 1, stateful_ancestor });
+                indexed = true;
+            }
         }
-    }
-    if let Some(children) = node.children() {
-        for child in children {
-            index_page(child, pages, moves, art, stateful_ancestor || page_node_has_drawing_state(node));
+        if let Some(children) = node.children() {
+            index_page(children, pages, moves, lines, art, stateful_ancestor || page_node_has_drawing_state(node));
         }
-    }
-    let end = art.len();
-    if indexed && let Some(entry) = art.get_mut(start) {
-        entry.end = end;
+        let end = art.len();
+        if indexed && let Some(entry) = art.get_mut(start) {
+            entry.end = end;
+        }
     }
 }
 
@@ -1554,6 +1832,41 @@ fn unread_error(unread: &[(NodeId, Vec<String>)]) -> String {
     format!("it has {}, which VectorCraft doesn't read from it yet", ai::join_and(&list))
 }
 
+/// The outlines of the lines in `lines` that `page` draws in the text objects with the nodes `taken`.
+fn taken_outlines(page: &Document, lines: &LineStrokes, taken: &BTreeSet<NodeId>) -> LineStrokes {
+    let mut outlines = LineStrokes::new();
+    if !lines.is_empty() {
+        page.walk(|n| {
+            if lines.contains_key(&n.id) && taken.contains(&n.id) {
+                outlines.insert(n.id, Arc::new(n.clone()));
+            }
+        });
+    }
+    outlines
+}
+
+/// Move the page's text object `object` by `shift`, and those of `outlines` whose strokes it has.
+fn move_object(object: &mut [Arc<Node>], outlines: &mut LineStrokes, shift: Affine) {
+    for n in object {
+        Arc::make_mut(n).transform(shift, PAGE_MOVE);
+        if let Some(outline) = outlines.get_mut(&n.id) {
+            Arc::make_mut(outline).transform(shift, PAGE_MOVE);
+        }
+    }
+}
+
+/// Put the lines as the page draws them, `outlines`, in `content` in place of their strokes.
+fn outlines_for_strokes(content: &mut [Content], outlines: &LineStrokes) {
+    for c in content {
+        let Content::Page(parts) = c else { continue };
+        for part in parts {
+            if let Some(outline) = outlines.get(&part.id) {
+                *part = outline.clone();
+            }
+        }
+    }
+}
+
 /// The page's text objects in `shown` that the page objects replacing `doc`'s unread objects hold
 /// (see [`replace_unread`], tried on a copy of `doc` before its text objects are filled), taken out
 /// of `shown`.
@@ -1610,9 +1923,7 @@ fn replace_unread(
         if layer.visible
             && let Some(children) = layer.children()
         {
-            for child in children {
-                index_page(child, &source_pages, &moves, &mut art, false);
-            }
+            index_page(children, &source_pages, &moves, &frame.lines, &mut art, false);
         }
     }
     let mut by_x: Vec<usize> = (0..art.len()).collect();
@@ -1709,6 +2020,7 @@ fn replace_unread(
         replacement.visible = visible;
         replacement.locked = locked;
         let Some(target) = doc.node_mut(*id) else { return Err("an unread object is missing from its layer".into()) };
+        ai::take_plane(&mut replacement, target);
         *target = replacement;
         for kind in kinds {
             *counts.entry(kind.clone()).or_default() += 1;
@@ -1750,10 +2062,11 @@ fn closer_first<T>(
 /// page's art in its bounds, when that makes the two look alike → the document and its notes: the
 /// comparison's, and how many objects were replaced on each layer (by name, in the layers' order).
 /// `None` when only edges or type differ, a difference lies outside every object, more than half
-/// of the objects (or more than [`MAX_DIFFERING`]) hold one, one of them holds type or a wrap
-/// object, the page's art can't replace one of them ([`replace_unread`]), the page's type of a text
-/// object that stays is copied into a replacement, or the two still differ. `shown` is the page's
-/// type drawn by the layers' shown text objects and symbol instances. `reflow` as in [`PageView::difference`].
+/// of the objects (or more than [`MAX_DIFFERING`]) hold one, one of them holds a wrap object, or
+/// type other than what the page leaves out of a group (which stays in it, [`undrawn_in`]), the
+/// page's art can't replace one of them ([`replace_unread`]), the page's type of a text object that
+/// stays is copied into a replacement, or the two still differ. `shown` is the page's type drawn by
+/// the layers' shown text objects and symbol instances. `reflow` as in [`PageView::difference`].
 fn keep_differing(
     doc: &Document,
     frame: &Frame<'_>,
@@ -1810,16 +2123,23 @@ fn keep_differing(
     }
     // A replaced wrap object keeps its wrap options, and the area type is wrapped around the page's
     // art that replaces it. An object inside a replaced group can't keep them, so such a group isn't
-    // replaced. Neither is an object that holds type: the page's art that replaces it would hold
-    // type the page draws for other text objects too.
-    let mut wraps = vec![];
+    // replaced.
+    let (mut wraps, mut type_held) = (vec![], BTreeSet::new());
     for id in &targets {
         let node = doc.node(*id)?;
-        let mut held = matches!(node.kind, NodeKind::Text(_));
-        for child in node.children().into_iter().flatten() {
-            child.walk(&mut |n| held |= n.extras().wrap.is_some() || matches!(n.kind, NodeKind::Text(_)));
+        if matches!(node.kind, NodeKind::Text(_)) {
+            return None;
         }
-        if held {
+        let mut wraps_inside = false;
+        for child in node.children().into_iter().flatten() {
+            child.walk(&mut |n| {
+                wraps_inside |= n.extras().wrap.is_some();
+                if matches!(n.kind, NodeKind::Text(_)) {
+                    type_held.insert(n.id);
+                }
+            });
+        }
+        if wraps_inside {
             return None;
         }
         if let Some(wrap) = node.extras().wrap {
@@ -1830,6 +2150,17 @@ fn keep_differing(
     let replace: Vec<(NodeId, Vec<String>)> = targets.iter().map(|id| (*id, vec![])).collect();
     let mut copied = BTreeSet::new();
     replace_unread(&mut kept, frame, &replace, &[], threaded_frames, &mut copied).ok()?;
+    // An object whose type would go isn't replaced: the page's art that replaces it would hold type
+    // the page draws for other text objects too. Type the page leaves out of a group, as an
+    // envelope's hidden source type, stays in the group.
+    if !type_held.is_empty() {
+        kept.walk(|n| {
+            type_held.remove(&n.id);
+        });
+        if !type_held.is_empty() {
+            return None;
+        }
+    }
     // Text objects and symbol instances that stay draw their page type, so copying it would draw it twice.
     if shown.iter().flatten().any(|n| copied.contains(&n.id)) {
         return None;
@@ -1857,13 +2188,14 @@ fn free_places(places: &[(NodeId, usize)], held: &BTreeSet<NodeId>) -> Vec<usize
 }
 
 /// The layers of [`keep_differing_typed`]: `doc`, `unseen` text objects of it taken out; the placed
-/// files' other placement of it, when it has one, with how many of its text objects were; its live
-/// envelopes, as [`drawn_or_trusted`] takes them; and the place of each live envelope of type
-/// among the envelopes of type, by its id.
+/// files' other placement of it, when it has one, with how many of its text objects were; the moves
+/// that make it, as [`elsewhere`] takes them; its live envelopes, as [`drawn_or_trusted`] takes them;
+/// and the place of each live envelope of type among the envelopes of type, by its id.
 struct Placements<'a> {
     doc: &'a Document,
     unseen: usize,
     other: Option<(&'a Document, usize)>,
+    placed: &'a [(NodeId, Affine)],
     drawn: &'a [(NodeId, Vec<Node>, &'a str)],
     places: &'a [(NodeId, usize)],
 }
@@ -1890,7 +2222,9 @@ fn keep_differing_typed(
 ) -> Option<(Box<Document>, usize, Vec<String>, bool)> {
     let held = held_back(frame, view, layers.doc, layers.drawn, reflow);
     *free = Some(free_places(layers.places, &held));
-    let held_other = layers.other.map(|(other, _)| held_back(frame, view, other, layers.drawn, reflow));
+    // The other placement weighs and gets back the drawn art as it is there.
+    let drawn_other = if layers.other.is_some() { drawn_elsewhere(layers.drawn, layers.placed) } else { vec![] };
+    let held_other = layers.other.map(|(other, _)| held_back(frame, view, other, &drawn_other, reflow));
     let all: BTreeSet<NodeId> = layers.places.iter().map(|(id, _)| *id).collect();
     let fewer = held.len() < all.len() || held_other.as_ref().is_some_and(|h| h.len() < all.len());
     let mut tries = vec![];
@@ -1904,7 +2238,7 @@ fn keep_differing_typed(
         let typed = (type_drawn(&mut base, layers.drawn, &held), held.len() < all.len());
         let other = layers.other.map(|(other, unseen)| {
             let (mut other, held) = (other.clone(), held_other.as_ref().unwrap_or(&held));
-            let typed = (type_drawn(&mut other, layers.drawn, held), held.len() < all.len());
+            let typed = (type_drawn(&mut other, &drawn_other, held), held.len() < all.len());
             (other, unseen, typed)
         });
         let placements = closer_first(frame, view, (base, layers.unseen, typed), other, reflow);
@@ -1979,7 +2313,8 @@ fn slot_content(
     // where every made one draws: that has its limits (the slots of type that looks draw are within
     // them, see `build_from`). A file whose text document makes all but a few text objects is
     // matched only with those few (#9176).
-    let open = infos.iter().zip(&made).filter(|(i, m)| i.look.is_none() && m.is_none()).count();
+    // The page draws no type of a blend's key objects.
+    let open = infos.iter().zip(&made).filter(|(i, m)| i.look.is_none() && !i.key && m.is_none()).count();
     let shown = pages[0].len();
     if open > MAX_SLOTS || open.saturating_mul(shown) > MAX_PAIRS || infos.len().saturating_mul(shown) > MAX_PLACE_PAIRS {
         return Err("it has too many text objects".into());
@@ -2277,26 +2612,160 @@ fn type_drawn(doc: &mut Document, drawn: &[(NodeId, Vec<Node>, &str)], held: &BT
 }
 
 /// `doc` with the placed files `placed` lists at their other placement (see
-/// [`ai::Structure::placed_elsewhere`]): each image's transform followed by its move. `None` when
-/// no listed image survives replacement.
+/// [`ai::Structure::placed_elsewhere`]), those in opacity masks included: each image's transform
+/// followed by its move. `None` when no listed image survives replacement. The listed images all move
+/// together, on the layers and in masks, and so do their copies with ids of their own, as in mask art
+/// copied for each object it masks ([`placed_image`]).
 #[inline(never)]
 fn elsewhere(doc: &Document, placed: &[(NodeId, Affine)]) -> Option<Box<Document>> {
+    let mut doc = moved_elsewhere(doc, placed)?;
+    // Area type wrapped around a moved image flows around it where it now is.
+    relayout_wrapped(&mut doc);
+    Some(doc)
+}
+
+/// [`elsewhere`], with area type still laid out around the images' first placement: for a look at where the
+/// placed files are.
+#[inline(never)]
+fn moved_elsewhere(doc: &Document, placed: &[(NodeId, Affine)]) -> Option<Box<Document>> {
     if placed.is_empty() {
         return None;
     }
+    let layers = PlacedMoves::new(placed).layers_of(doc);
+    if layers.is_empty() {
+        return None;
+    }
     let mut doc = Box::new(doc.clone());
-    let mut moved = false;
-    for (id, shift) in placed {
-        if let Some(NodeKind::Image(im)) = doc.node_mut(*id).map(|n| &mut n.kind) {
-            im.xf *= *shift;
-            moved = true;
+    put_layers(&mut doc, layers);
+    Some(doc)
+}
+
+/// `layers`, each with its index, in place of those of `doc`.
+fn put_layers(doc: &mut Document, layers: Vec<(usize, Arc<Node>)>) {
+    for (i, layer) in layers {
+        if let Some(slot) = doc.layers.get_mut(i) {
+            *slot = layer;
         }
     }
-    // Area type wrapped around a moved image flows around it where it now is.
-    if moved {
-        relayout_wrapped(&mut doc);
+}
+
+/// What `list`, by the ids of the placed files' images, has for the image `n`: for a copy that isn't listed
+/// itself, what it has for the image it was copied from ([`vectorcraft_doc::NodeExtras::placed_image`]).
+fn placed_image<'a, T>(n: &Node, list: &'a std::collections::HashMap<NodeId, T>) -> Option<&'a T> {
+    list.get(&n.id).or_else(|| list.get(&n.extras().placed_image?))
+}
+
+/// [`placed_documents`] of `doc`, whose placed files are where they stay, and then the marks that
+/// [`placed_image`] reads cleared, when a list names a placed file. Returns what [`placed_documents`] does.
+fn settle_placed(doc: &mut Document, placed: &[(NodeId, Affine)], pages: &[ai::PlacedPage], eps: &[ai::PlacedEps]) -> bool {
+    let previews = placed_documents(doc, pages, eps);
+    if !(placed.is_empty() && pages.is_empty() && eps.is_empty()) {
+        let layers = PlacedMoves { forget: true, ..PlacedMoves::new(&[]) }.layers_of(doc);
+        put_layers(doc, layers);
     }
-    moved.then_some(doc)
+    previews
+}
+
+/// `drawn`, the live envelopes with their drawn art (as [`drawn_or_trusted`] takes them), with that art at
+/// the placed files' other placement: an envelope of type has the opacity mask of its drawn art, whose placed
+/// files are at that placement in [`elsewhere`]'s layers.
+fn drawn_elsewhere<'a>(drawn: &[(NodeId, Vec<Node>, &'a str)], placed: &[(NodeId, Affine)]) -> Vec<(NodeId, Vec<Node>, &'a str)> {
+    // The art stands where its envelope does, in a layer at least.
+    let art: Vec<Vec<Arc<Node>>> = drawn.iter().map(|(_, art, _)| art.iter().cloned().map(Arc::new).collect()).collect();
+    let mut moves = PlacedMoves::new(placed);
+    let mut moved = |n: &Arc<Node>| moves.made_in(n, 2).map_or_else(|| Node::clone(n), Arc::unwrap_or_clone);
+    drawn.iter().zip(&art).map(|((id, _, say), art)| (*id, art.iter().map(&mut moved).collect(), *say)).collect()
+}
+
+/// The deepest level [`PlacedMoves`] looks at, a layer being the first and the art of an opacity mask one
+/// below the object it masks: past what the reader of the editing data nests.
+const MAX_PLACED_DEPTH: usize = 320;
+
+#[cfg(test)]
+thread_local! {
+    /// How many objects [`PlacedMoves::made_in`] has looked at on this thread.
+    static PLACED_LOOKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The moves of the placed files' images to their other placement, all made in one walk of the document,
+/// however many they are: on the layers and in the art of opacity masks.
+struct PlacedMoves {
+    /// By the image's id, as [`placed_image`] looks them up.
+    shifts: std::collections::HashMap<NodeId, Affine>,
+    /// Clear the images' marks too ([`settle_placed`]).
+    forget: bool,
+    /// The mask art looked at, by where it is, with what its moves made of it (`None`: it has none). The
+    /// frames of one text object share their mask's art, which is looked at once and stays shared.
+    masks: std::collections::HashMap<*const Node, Option<Arc<Node>>>,
+}
+
+impl PlacedMoves {
+    fn new(placed: &[(NodeId, Affine)]) -> Self {
+        let mut shifts = std::collections::HashMap::with_capacity(placed.len());
+        for (id, shift) in placed {
+            shifts.entry(*id).and_modify(|s| *s *= *shift).or_insert(*shift);
+        }
+        Self { shifts, forget: false, masks: Default::default() }
+    }
+
+    /// The layers of `doc` that [`Self::made_in`] makes others of, each with its index.
+    fn layers_of(mut self, doc: &Document) -> Vec<(usize, Arc<Node>)> {
+        doc.layers.iter().enumerate().filter_map(|(i, l)| Some((i, self.made_in(l, 1)?))).collect()
+    }
+
+    /// `n`, at level `depth` of the document, with the moves of the images in it and in its opacity masks
+    /// made (and their marks cleared, to [`Self::forget`] them), or `None` when it has none: only the objects
+    /// on the way to such an image are copied.
+    fn made_in(&mut self, n: &Arc<Node>, depth: usize) -> Option<Arc<Node>> {
+        if depth > MAX_PLACED_DEPTH {
+            return None;
+        }
+        #[cfg(test)]
+        PLACED_LOOKS.set(PLACED_LOOKS.get() + 1);
+        let shift = if matches!(n.kind, NodeKind::Image(_)) { placed_image(n, &self.shifts).copied() } else { None };
+        let forget = self.forget && n.extras().placed_image.is_some();
+        let mask = n.extras().mask.as_ref().and_then(|m| self.made_in_mask(&m.art, depth + 1));
+        let children: Vec<(usize, Arc<Node>)> =
+            n.children().into_iter().flatten().enumerate().filter_map(|(i, c)| Some((i, self.made_in(c, depth + 1)?))).collect();
+        (shift.is_some() || forget || mask.is_some() || !children.is_empty()).then(|| Self::copy_with(n, shift, forget, mask, children))
+    }
+
+    /// A copy of `n` with its image moved by `shift`, its mark cleared to `forget` it, its opacity mask's art
+    /// replaced by `mask`, and its children by `children` (each with its index). On its own, so that
+    /// [`Self::made_in`] keeps no object on the stack at each level.
+    #[inline(never)]
+    fn copy_with(n: &Node, shift: Option<Affine>, forget: bool, mask: Option<Arc<Node>>, children: Vec<(usize, Arc<Node>)>) -> Arc<Node> {
+        let mut moved = n.clone();
+        if forget {
+            moved.extras_mut().placed_image = None;
+        }
+        if let (Some(shift), NodeKind::Image(im)) = (shift, &mut moved.kind) {
+            im.xf *= shift;
+        }
+        if let Some(art) = mask
+            && let Some(m) = moved.extras_if_any().and_then(|e| e.mask.as_mut())
+        {
+            m.art = art;
+        }
+        if let Some(held) = moved.children_mut() {
+            for (i, child) in children {
+                if let Some(slot) = held.get_mut(i) {
+                    *slot = child;
+                }
+            }
+        }
+        Arc::new(moved)
+    }
+
+    /// [`Self::made_in`] for the art of an opacity mask, looked at once wherever it is shared.
+    fn made_in_mask(&mut self, art: &Arc<Node>, depth: usize) -> Option<Arc<Node>> {
+        if let Some(made) = self.masks.get(&Arc::as_ptr(art)) {
+            return made.clone();
+        }
+        let made = self.made_in(art, depth);
+        self.masks.insert(Arc::as_ptr(art), made.clone());
+        made
+    }
 }
 
 /// The page's type that needs no text object of the layers, taken out of `shown` and `hidden` (the
@@ -2383,15 +2852,18 @@ fn in_placed_files(objects: &[Vec<Arc<Node>>], doc: &Document, placed: &[(NodeId
                 .iter()
                 .all(|o| extent(o).is_some_and(|r| files.iter().any(|f: &Rect| f.inflate(OUTLINE_REACH, OUTLINE_REACH).contains_rect(r))))
     };
-    inside(doc) || elsewhere(doc, placed).is_some_and(|other| inside(&other))
+    inside(doc) || moved_elsewhere(doc, placed).is_some_and(|other| inside(&other))
 }
 
 /// The page's text objects in `objects` that don't lie inside a placed file that shows in `doc`, at
 /// either placement (see [`in_placed_files`]): the placed file's preview has the others.
 fn outside_placed_files(objects: &[Vec<Arc<Node>>], doc: &Document, placed: &[(NodeId, Affine)]) -> Vec<Vec<Arc<Node>>> {
+    if objects.is_empty() {
+        return vec![];
+    }
     let mut files = vec![];
     placed_files(&doc.layers, &mut files);
-    if let Some(other) = elsewhere(doc, placed) {
+    if let Some(other) = moved_elsewhere(doc, placed) {
         placed_files(&other.layers, &mut files);
     }
     if files.is_empty() {
@@ -2477,6 +2949,7 @@ fn last_boards(boards: &[vectorcraft_doc::Artboard], pages: &[Rect]) -> Option<V
 /// those of the page's size (`fits`) that leave an artboard for each later page ([`last_boards`]),
 /// the one whose art draws most like the page, the first of them on a tie. Else (and for an EPS,
 /// whose page is its art) the first artboard (0).
+#[inline(never)]
 fn shown_artboard(doc: &Document, visible: &Document, page: Page, page_rect: Rect, fits: impl Fn(&Rect) -> bool) -> usize {
     if page.of_art() || visible.artboards.len() >= doc.artboards.len() {
         return 0;
@@ -2534,6 +3007,7 @@ fn pages_touched(bounds: Rect, pages: &[Rect], margin: f64) -> Vec<usize> {
 /// later pages together, each page's candidates in order: a page takes the best of its candidates
 /// that were weighed, or its first candidate when none of them were. `None` when the pages have no
 /// such artboards.
+#[inline(never)]
 fn page_boards(doc: &Document, visible: &Document, first: usize, pages: &[Rect]) -> Option<Vec<vectorcraft_doc::Artboard>> {
     let boards = &doc.artboards;
     let same = |j: usize, p: &Rect| boards.get(j).is_some_and(|a| board_fits(a, p));
@@ -2574,8 +3048,8 @@ fn drop_guides_off_boards(doc: &mut Document) {
     doc.retain_guides(&mut vectorcraft_doc::Selection::default(), |g| g.artboard.is_none_or(|id| kept.contains(&id)));
 }
 
-/// Draw `doc`'s layers, artboards and guides `k` times as large, from the origin, with their
-/// strokes, effects and pattern tiles, and with `styles` the strokes and effects of its graphic
+/// Draw `doc`'s layers, artboards, guides and perspective grid `k` times as large, from the origin,
+/// with their strokes, effects and pattern tiles, and with `styles` the strokes and effects of its graphic
 /// styles.
 pub(crate) fn scale_document(doc: &mut Document, k: f64, styles: bool) {
     let a = Affine::scale(k);
@@ -2590,6 +3064,7 @@ pub(crate) fn scale_document(doc: &mut Document, k: f64, styles: bool) {
     for board in &mut doc.artboards {
         board.rect = a.transform_rect_bbox(board.rect);
     }
+    ai::scale_perspective(doc, k);
     if styles {
         for g in doc.graphic_styles.iter_mut() {
             scale_style(g, k);
@@ -2620,13 +3095,22 @@ fn document_scaling() -> Scaling {
 /// A document read in units of `1/k` points drawn at its size: [`scale_document`], and its wrapped
 /// type laid out again. Unless `own_size` (data VectorCraft wrote, whose symbols and opacity masks
 /// that don't move with their object are at their own size), also the art of those masks on the
-/// layers and its symbols ([`scale_symbols`]).
+/// layers and its symbols ([`scale_symbols`]). The scaled strokes are kept within the ranges a
+/// document takes ([`Node::keep_strokes_in_range`]).
 fn scale_read_document(doc: &mut Document, k: f64, styles: bool, own_size: bool) {
     scale_document(doc, k, styles);
+    if styles {
+        for g in doc.graphic_styles.iter_mut() {
+            g.appearance.keep_strokes_in_range();
+        }
+    }
     if !own_size || compact_masks_present(doc) {
         for layer in &mut doc.layers {
             transform_unlinked_masks(Arc::make_mut(layer), Affine::scale(k), document_scaling(), own_size);
         }
+    }
+    for layer in &mut doc.layers {
+        Arc::make_mut(layer).keep_strokes_in_range();
     }
     if !own_size {
         scale_symbols(doc, k);
@@ -2651,7 +3135,8 @@ pub(crate) fn scale_symbols(doc: &mut Document, k: f64) {
 
 /// Draw the art of `symbols` `k` times as large, from each symbol's origin, with its strokes,
 /// effects and pattern tiles, as [`scale_document`] draws the layers. An instance in the art keeps
-/// its own scale and turn: it is placed by its transform times `1/k`.
+/// its own scale and turn: it is placed by its transform times `1/k`. The scaled strokes are kept
+/// within the ranges a document takes ([`Node::keep_strokes_in_range`]).
 pub(crate) fn scale_symbol_art(symbols: &mut [Symbol], k: f64) {
     if !(k.is_finite() && k > 0.0) || k == 1.0 {
         return;
@@ -2661,6 +3146,7 @@ pub(crate) fn scale_symbol_art(symbols: &mut [Symbol], k: f64) {
         let art = Arc::make_mut(&mut s.art);
         art.transform(a, document_scaling());
         transform_unlinked_masks(art, a, document_scaling(), false);
+        art.keep_strokes_in_range();
         scale_wrap_offsets(art, k);
         place_instances_by(&mut s.art, back);
     }
@@ -2783,7 +3269,7 @@ fn unmark(nodes: &mut [Arc<Node>], shown: bool, prints: bool, exported: bool, fo
 /// Make the clipping groups in `layers` that their type clips ([`Structure::type_clips`]) clip by it,
 /// where its slot became one text object (`filled`). The page shows that type by what it clips, so
 /// it is never weighed as type the page doesn't draw ([`prune_unseen`]).
-fn clip_by_type(
+pub(super) fn clip_by_type(
     layers: &mut [Arc<Node>],
     type_clips: &std::collections::HashMap<NodeId, NodeId>,
     filled: &std::collections::HashMap<NodeId, Filled>,
@@ -2812,13 +3298,13 @@ const DEEP_FRAME_UNPAINTED: &str = "the fill and the stroke of a text frame nest
 
 /// Where [`place_frame_paint`] put a frame it made a path of: in a group that takes the slot's place,
 /// or beside what takes it, where the depth limit merges that group away.
-enum PlacedFrame {
+pub(super) enum PlacedFrame {
     Group(NodeId),
     Beside(NodeId),
 }
 
 /// What each slot became (`filled`) holds its frame too.
-fn frames_join_slots(framed: Vec<(NodeId, PlacedFrame)>, filled: &mut std::collections::HashMap<NodeId, Filled>) {
+pub(super) fn frames_join_slots(framed: Vec<(NodeId, PlacedFrame)>, filled: &mut std::collections::HashMap<NodeId, Filled>) {
     for (slot, placed) in framed {
         let objects = &mut filled.entry(slot).or_default().objects;
         match placed {
@@ -2850,17 +3336,19 @@ fn parts_grouped(slot: &Node, parts: &[Arc<Node>]) -> bool {
 /// taller frame too, and where it is the page's the paint is left out. Where the page's parts come with
 /// masks of their own, the frame is one of them, masked as they are. Where a group round them would take
 /// them past the depth limit, it is one of them with no group, or its paint is left out where they
-/// would be grouped for the slot's sake. The frames, by their slot.
-fn place_frame_paint(
+/// would be grouped for the slot's sake. In the art of an opacity mask, held as `doc`'s one layer, on
+/// an object `masked` deep (0 for the layers themselves), a group past the depth limit would take the
+/// mask out, so the paint is left out there. The frames, by their slot.
+pub(super) fn place_frame_paint(
     doc: &mut Document,
+    masked: usize,
     infos: &[SlotInfo],
     content: &mut [Content],
-    type_clips: &std::collections::HashMap<NodeId, NodeId>,
+    clipping: &BTreeSet<NodeId>,
     notes: &mut Vec<String>,
 ) -> Vec<(NodeId, PlacedFrame)> {
     let mut placed = vec![];
     let mut work = FrameWork { left: MAX_FRAME_WORK, skipped: false };
-    let clipping: BTreeSet<NodeId> = type_clips.values().copied().collect();
     let at = doc.index_paths(infos.iter().map(|i| i.id));
     for (info, content) in infos.iter().zip(content) {
         let Some(at) = at.get(&info.id) else { continue };
@@ -2885,6 +3373,12 @@ fn place_frame_paint(
         if clips {
             if !notes.iter().any(|n| n == CLIPPING_FRAME_UNPAINTED) {
                 notes.push(CLIPPING_FRAME_UNPAINTED.into());
+            }
+            continue;
+        }
+        if masked > 0 && masked + at.len() >= vectorcraft_doc::MAX_DEPTH {
+            if !notes.iter().any(|n| n == DEEP_FRAME_UNPAINTED) {
+                notes.push(DEEP_FRAME_UNPAINTED.into());
             }
             continue;
         }
@@ -3397,6 +3891,76 @@ mod candidate_tests {
 
     use vectorcraft_doc::ImageObject;
 
+    /// Type is compared with its drawn look only where its slot became one text object and nothing
+    /// else: not two, not one beside other art, and not one in a group.
+    #[test]
+    fn a_slot_that_became_more_than_a_text_object_has_no_type_of_its_own() {
+        let ids = |ids: &[u64]| -> Vec<NodeId> { ids.iter().copied().map(NodeId).collect() };
+        for (text, objects, only) in
+            [(&[7][..], &[7][..], Some(7)), (&[7], &[7, 8], None), (&[7, 8], &[7, 8], None), (&[7], &[9], None), (&[], &[], None)]
+        {
+            assert_eq!(only_text(&Filled { text: ids(text), objects: ids(objects) }), only.map(NodeId), "{text:?} {objects:?}");
+        }
+    }
+
+    /// An Objects on Path group holds the object that took its slot's place, and is a plain group once
+    /// the slot was removed or became several objects.
+    #[test]
+    fn an_objects_on_path_group_follows_its_slot() {
+        use vectorcraft_doc::objects_on_path::{CENTER, ObjectsOnPath};
+        let group = |held: &[u64]| {
+            let mut doc = Document::new(100.0, 100.0);
+            let child = |id: u64| Node::group(NodeId(id), vec![]);
+            let (slot, tag) = (child(902), child(903));
+            let mut g = Node::group(NodeId(900), held.iter().map(|id| Arc::new(child(*id))).collect());
+            g.extras_mut().objects_on_path = Some(Box::new(ObjectsOnPath::new(NodeId(901), &[&slot, &tag], CENTER, 0.0)));
+            Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().push(Arc::new(g));
+            doc
+        };
+        let members = |held: &[u64], took: Option<&[u64]>| {
+            let mut doc = group(held);
+            let objects = |ids: &[u64]| Filled { text: vec![], objects: ids.iter().copied().map(NodeId).collect() };
+            let filled = took.map(|ids| (NodeId(902), objects(ids))).into_iter().collect();
+            on_path_follows_slots(&mut doc, &filled);
+            let on_path = doc.node(NodeId(900)).unwrap().extras().objects_on_path.as_deref().cloned();
+            on_path.map(|o| o.members.iter().map(|m| m.id.0).collect::<Vec<_>>())
+        };
+        assert_eq!(members(&[901, 902, 903], None), Some(vec![902, 903]));
+        assert_eq!(members(&[901, 904, 903], Some(&[904])), Some(vec![904, 903]));
+        assert_eq!(members(&[901, 904, 905, 903], Some(&[904, 905])), None);
+        assert_eq!(members(&[901, 903], None), None, "the slot was removed");
+    }
+
+    /// The text slots of blends' key objects go where they take the slots past the limit on text or on
+    /// pieces of the page's type, and the other slots stay; those are refused only for their own text.
+    #[test]
+    fn key_slots_past_a_limit_leave_the_other_slots() {
+        let slot = |id: u64, key: bool| SlotInfo {
+            id: NodeId(id),
+            story: u32::try_from(id).ok(),
+            frame: 0,
+            shown: !key,
+            art_path: None,
+            look: None,
+            group: None,
+            key,
+        };
+        let held = |key_text: usize, own_text: usize, pieces: usize| {
+            let (mut doc, mut notes) = (Document::new(100.0, 100.0), vec![]);
+            let mut infos = vec![slot(1, true), slot(2, false)];
+            let mut read = StoryReads::of_sizes(&[(1, key_text), (2, own_text)]);
+            slots_within_limits(ai::TypedBlends::default(), &mut doc, &mut infos, &mut read, (10, pieces), &mut notes)?;
+            Ok::<_, String>(infos.iter().map(|i| i.id.0).collect::<Vec<_>>())
+        };
+        assert_eq!(held(MAX_TEXT - 30, 20, 1), Ok(vec![1, 2]), "within the limits");
+        assert_eq!(held(MAX_TEXT - 29, 20, 1), Ok(vec![2]), "too much text");
+        assert_eq!(held(5, 5, MAX_PAIRS / 2), Ok(vec![1, 2]));
+        assert_eq!(held(5, 5, MAX_PAIRS / 2 + 1), Ok(vec![2]), "too many pieces of the page's type");
+        assert_eq!(held(5, 5, MAX_PAIRS + 1), Ok(vec![1, 2]), "too many for the other slot alone");
+        assert_eq!(held(5, 5, MAX_PLACE_PAIRS / 2 + 1), Ok(vec![2]), "too many to weigh by place");
+        assert_eq!(held(5, MAX_TEXT, 1), Err("it has too much text".to_string()), "its own text");
+    }
+
     /// The pages compared stop where their drawings would take more than the pixels allowed.
     #[test]
     fn the_pages_compared_stop_at_the_pixel_bound() {
@@ -3538,6 +4102,47 @@ mod candidate_tests {
         assert_eq!(shown, Some(vec![0.0, 150.0]));
     }
 
+    /// A page in CMYK shows the artboard of an RGB document whose art draws like it blended in inks:
+    /// a green screened over a gray of black ink leaves no ink there, and is a light green in screen
+    /// colors, in which another artboard, with a smaller white square, draws more like the page. The
+    /// first page and a later one each find it.
+    #[test]
+    fn a_cmyk_page_shows_the_artboard_that_draws_like_it_blended_in_inks() {
+        use vectorcraft_color::{BlendMode, Color};
+        use vectorcraft_doc::ColorMode;
+        let gray = Color::cmyk(0.0, 0.0, 0.0, 0.6);
+        let (green, white) = (Color::cmyk(1.0, 0.0, 1.0, 0.0), Color::cmyk(0.0, 0.0, 0.0, 0.0));
+        // The gray artboard at `x`, with a square of `color` `inset` points inside it.
+        let art = |doc: &mut Document, x: f64, inset: f64, color: Color, blend: BlendMode| {
+            let layer = doc.layers[0].id;
+            for (inset, color, blend) in [(0.0, gray, BlendMode::Normal), (inset, color, blend)] {
+                let square = Rect::new(x, 0.0, x + 100.0, 100.0).inset(-inset);
+                let paint = vectorcraft_color::Paint::solid(color);
+                let look = vectorcraft_doc::Appearance::basic(paint, vectorcraft_color::Paint::None, 0.0);
+                let mut node = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(square), look);
+                node.blend = blend;
+                doc.insert(Some(layer), usize::MAX, node).unwrap();
+            }
+        };
+        let board = |doc: &Document, x0: f64| vectorcraft_doc::Artboard { rect: Rect::new(x0, 0.0, x0 + 100.0, 100.0), ..doc.artboards[0].clone() };
+        let mut doc = Document::new(100.0, 100.0);
+        doc.artboards = [0.0, 150.0, 300.0].map(|x| board(&doc, x)).to_vec();
+        art(&mut doc, 150.0, 30.0, white, BlendMode::Normal);
+        art(&mut doc, 300.0, 20.0, green, BlendMode::Screen);
+        // One page, the middle of its gray without ink.
+        let mut page = Document::new_with_mode(100.0, 100.0, ColorMode::Cmyk);
+        art(&mut page, 0.0, 20.0, white, BlendMode::Normal);
+        let rect = page.artboards[0].rect;
+        assert_eq!(shown_artboard(&doc, &page, Page::Artboard, rect, |r| (r.width() - 100.0).abs() <= 0.5), 2);
+        // The same page after an empty one.
+        let mut pages = Document::new_with_mode(100.0, 100.0, ColorMode::Cmyk);
+        pages.artboards = [0.0, 120.0].map(|x| board(&pages, x)).to_vec();
+        art(&mut pages, 120.0, 20.0, white, BlendMode::Normal);
+        let rects: Vec<Rect> = pages.artboards.iter().map(|a| a.rect).collect();
+        let shown = page_boards(&doc, &pages, 0, &rects).map(|b| b.iter().map(|a| a.rect.x0).collect::<Vec<_>>());
+        assert_eq!(shown, Some(vec![0.0, 300.0]));
+    }
+
     /// A linked image showing a placeholder (`XF`) waits on the page, whose PDF part draws its
     /// pixels: the layers aren't used without it.
     #[test]
@@ -3658,6 +4263,39 @@ mod candidate_tests {
         }
     }
 
+    /// Layers, opacity masks, graphic styles and symbols read in the units of a page scaled up to
+    /// points keep their strokes within the range a document takes.
+    #[test]
+    fn scaling_a_read_document_keeps_its_strokes_in_range() {
+        use vectorcraft_color::Paint;
+        let max = vectorcraft_doc::MAX_COORD;
+        let look = |width: f64| {
+            let mut ap = vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(vectorcraft_color::Color::BLACK), width);
+            if let Some(st) = ap.stroke_mut() {
+                st.dash = Some(vectorcraft_doc::Dash { pattern: vec![width, 2.0], offset: 0.0, align_corners: false });
+            }
+            ap
+        };
+        for (width, want) in [(3.0, 30.0), (max / 2.0, max)] {
+            let mut doc = Document::new(100.0, 100.0);
+            let shape = |id| Node::path(id, craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), look(width));
+            let art = shape(doc.alloc_id());
+            doc.symbols.push(Symbol { name: "Box".into(), art: Arc::new(art), dynamic: false });
+            let mut n = shape(doc.alloc_id());
+            n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(shape(doc.alloc_id()), true)));
+            let id = doc.insert(Some(doc.layers[0].id), 0, n).unwrap();
+            doc.graphic_styles.push(vectorcraft_doc::GraphicStyle::new("Wide", look(width)));
+            scale_read_document(&mut doc, 10.0, true, false);
+            let n = doc.node(id).unwrap();
+            let mask = &n.extras().mask.as_ref().unwrap().art.appearance;
+            let style = &doc.graphic_style("Wide").unwrap().appearance;
+            for (what, ap) in [("object", &*n.appearance), ("mask", &**mask), ("symbol", &*doc.symbols[0].art.appearance), ("style", style)] {
+                let st = ap.stroke().unwrap();
+                assert_eq!((st.width, &st.dash.as_ref().unwrap().pattern[..]), (want, &[want, 20.0][..]), "{what} {width}");
+            }
+        }
+    }
+
     /// Area type in `doc`'s first layer at `index`, in the frame `r`.
     fn insert_area(doc: &mut Document, index: usize, r: Rect) -> NodeId {
         let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "Wrapped", Default::default());
@@ -3701,6 +4339,7 @@ mod candidate_tests {
             assert_eq!(resolve_text_wrap(&mut doc).is_ok(), ok, "{texts} text objects");
             // Nor is anything copied on the way, as the placed files' other placement does.
             relayout_wrapped(&mut doc);
+            // test-lint: allow all-unguarded ids holds one id for each of the 150 or 250 text objects
             assert!(ids.iter().all(|id| wrap_shapes(&doc, *id) == usize::from(ok)), "{texts} text objects");
         }
     }
@@ -3727,9 +4366,45 @@ mod candidate_tests {
             let warped = ai::WarpedType::unchecked(vec![(id, (*look).clone())]);
             let filled = std::collections::HashMap::from([(id, Filled { text: vec![id], objects: vec![id] })]);
             let mut notes = vec![];
-            let settled = settle_warped_type(warped, &mut doc, &filled, &BTreeSet::new(), [&BTreeSet::new(); 2], &mut vec![], &mut notes);
+            let filled = (&filled, &std::collections::HashMap::new());
+            let settled = settle_warped_type(warped, &mut doc, filled, &BTreeSet::new(), [&BTreeSet::new(); 2], &mut vec![], &mut notes);
             assert_eq!(settled.is_ok(), ok, "{texts} text objects");
             assert_eq!(notes, ["warped text objects that came in as drawn art, not as editable type: 1"]);
+        }
+    }
+
+    /// A look that takes the place of warped type takes the type's opacity mask with it, unless it has
+    /// a mask of its own.
+    #[test]
+    fn warped_type_replaced_by_its_look_keeps_its_opacity_mask() {
+        use vectorcraft_color::Color;
+        for own in [false, true] {
+            let mut doc = Document::new(100.0, 100.0);
+            let [on_type, on_look] = [30.0, 60.0].map(|side| {
+                let art = filled_rect(&mut doc, Rect::new(0.0, 0.0, side, side), Color::WHITE);
+                Box::new(vectorcraft_doc::OpacityMask::new(art, true))
+            });
+            let t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(50.0, 50.0), "TILT", Default::default());
+            let mut text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
+            let mut appearance = vectorcraft_doc::Appearance::default();
+            appearance.effects.push(vectorcraft_doc::Effect { id: "warp.arc".into(), params: serde_json::json!({"bend": 40.0}), visible: true });
+            text.appearance = appearance.into();
+            text.extras_mut().mask = Some(on_type);
+            let id = doc.insert(Some(doc.layers[0].id), 0, text).unwrap();
+            let mut look = filled_rect(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0), Color::BLACK);
+            if own {
+                look.extras_mut().mask = Some(on_look);
+            }
+            let warped = ai::WarpedType::unchecked(vec![(id, look)]);
+            let filled = std::collections::HashMap::from([(id, Filled { text: vec![id], objects: vec![id] })]);
+            let mut notes = vec![];
+            let filled = (&filled, &std::collections::HashMap::new());
+            settle_warped_type(warped, &mut doc, filled, &BTreeSet::new(), [&BTreeSet::new(); 2], &mut vec![], &mut notes).unwrap();
+            assert_eq!(notes, ["warped text objects that came in as drawn art, not as editable type: 1"]);
+            let [n] = doc.layers[0].children().unwrap().as_slice() else { panic!("one object") };
+            assert!(matches!(n.kind, NodeKind::Path { .. }), "{n:?}");
+            let side = n.extras().mask.as_ref().and_then(|m| m.art.geometric_bounds()).map(|b| b.width());
+            assert_eq!(side, Some(if own { 60.0 } else { 30.0 }));
         }
     }
 
@@ -3749,8 +4424,8 @@ mod candidate_tests {
     /// An image variable binds the linked image its XML id names, and not an embedded image or a
     /// path; a text variable binds the type a slot became, and not a slot that became two text
     /// objects; a visibility variable binds every object that took a slot's place and is still in
-    /// the document; a graph variable
-    /// binds nothing. A locked object, one in a hidden group and objects on a locked artboard are
+    /// the document, and a layer; a graph variable binds a graph with its data, and not a path or
+    /// a plain group. A locked object, one in a hidden group and objects on a locked artboard are
     /// bound too. Every binding left out, and those the reader left out, are counted in one note.
     #[test]
     fn variable_bindings_take_objects_of_their_kind() {
@@ -3787,6 +4462,10 @@ mod candidate_tests {
         );
         group.visible = false;
         doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+        let (layer, graph) = (doc.layers[0].id, doc.alloc_id());
+        let mut art = Node::group(graph, vec![]);
+        art.extras_mut().graph = Some(Default::default());
+        doc.insert(Some(layer), 0, art).unwrap();
         doc.artboards[0].locked = true;
         let var = |name: &str, kind| Variable { name: name.into(), kind };
         doc.variables = Variables {
@@ -3807,6 +4486,9 @@ mod candidate_tests {
             ("path", Some(path)),
             ("locked", Some(locked)),
             ("inside", Some(inside)),
+            ("layer", Some(layer)),
+            ("graph", Some(graph)),
+            ("group", Some(hidden)),
             ("slot", Some(slot)),
             ("split", Some(split)),
         ]
@@ -3827,19 +4509,258 @@ mod candidate_tests {
             bind("v_text", "split"),
             bind("v_shown", "split"),
             bind("v_shown", "locked"),
+            bind("v_shown", "layer"),
             bind("v_graph", "path"),
+            bind("v_graph", "group"),
+            bind("v_graph", "graph"),
         ];
-        let mut notes = vec![];
-        bind_variables(&mut doc, &refs, 3, &ids, &filled, [&Default::default(), &Default::default()], &mut notes);
+        let (skipped, held) = bind_variables(&mut doc, &refs, 3, &ids, &filled, [&Default::default(), &Default::default()]);
         let sorted = |mut v: Vec<NodeId>| {
             v.sort();
             v
         };
         assert_eq!(sorted(doc.variables.objects_of("v_image")), sorted(vec![linked, inside]));
         assert_eq!(doc.variables.objects_of("v_text"), [made]);
-        assert_eq!(sorted(doc.variables.objects_of("v_shown")), sorted(vec![one, two, locked]));
-        assert!(doc.variables.objects_of("v_graph").is_empty());
-        assert_eq!(notes, ai::bindings_note(4 + 3).into_iter().collect::<Vec<_>>());
+        assert_eq!(sorted(doc.variables.objects_of("v_shown")), sorted(vec![one, two, locked, layer]));
+        assert_eq!(doc.variables.objects_of("v_graph"), [graph]);
+        assert_eq!((skipped, held.len()), (5 + 3, 7));
+        // Of the bindings made, one is lost with its object.
+        doc.variables.bindings.remove(&made);
+        assert_eq!(held.iter().filter(|b| !is_bound(&doc, b)).map(|(targets, _)| targets.clone()).collect::<Vec<_>>(), [vec![made]]);
+    }
+
+    /// What took the place of the assets' objects is looked up in one walk of the document, however much of it
+    /// isn't on the layers: an asset follows what is there.
+    #[test]
+    fn assets_look_up_what_took_their_objects_places_in_one_walk() {
+        let mut doc = Document::new(100.0, 100.0);
+        let there = insert_area(&mut doc, 0, Rect::new(0.0, 0.0, 50.0, 50.0));
+        let old = doc.alloc_id();
+        let gone: Vec<(NodeId, NodeId)> = (0..20).map(|_| (doc.alloc_id(), doc.alloc_id())).collect();
+        let mut retyped: std::collections::HashMap<NodeId, NodeId> = gone.iter().copied().collect();
+        retyped.insert(old, there);
+        doc.assets.push(vectorcraft_doc::ExportAsset { id: 1, name: "Asset".into(), nodes: vec![gone[0].0, old], format_3d: None });
+        let walks = vectorcraft_doc::tree_walks();
+        assets_follow(&mut doc, &retyped);
+        assert_eq!(vectorcraft_doc::tree_walks() - walks, 1, "walks of the document");
+        assert_eq!(doc.assets[0].nodes, [gone[0].0, there]);
+    }
+
+    /// A linked 10 × 10 image at the page's origin.
+    fn linked_image(id: NodeId) -> Node {
+        let link = Some(vectorcraft_doc::LinkInfo::new("/a.png"));
+        let im = ImageObject { key: "k".into(), width: 10, height: 10, xf: Affine::IDENTITY, link, placement: Default::default(), pixels: None };
+        Node::new(id, NodeKind::Image(Box::new(im)))
+    }
+
+    /// How many objects `look` looks at for the placed files' images.
+    fn looks<T>(look: impl FnOnce() -> T) -> (T, usize) {
+        let before = PLACED_LOOKS.get();
+        let made = look();
+        (made, PLACED_LOOKS.get() - before)
+    }
+
+    /// The horizontal place of the image `n`.
+    fn image_x(n: &Node) -> f64 {
+        let NodeKind::Image(im) = &n.kind else { panic!("an image: {:?}", n.kind) };
+        im.xf.as_coeffs()[4]
+    }
+
+    /// The group `owner` whose opacity mask's art is `art`.
+    fn group_masked_by(owner: NodeId, art: Node) -> Node {
+        Node::group(owner, vec![]).with_mask(Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true))))
+    }
+
+    /// The images of placed files in opacity masks move to their other placement in the same walk as those on
+    /// the layers, however many they are: in the mask of a group, a layer, mask art, or an object in mask art.
+    #[test]
+    fn placed_files_in_opacity_masks_move_in_one_walk() {
+        let mut doc = Document::new(1000.0, 100.0);
+        let layer = doc.layers[0].id;
+        let mut placed = vec![];
+        let mut image = |doc: &mut Document| {
+            let id = doc.alloc_id();
+            placed.push((id, Affine::translate(Vec2::new(200.0, 0.0))));
+            linked_image(id)
+        };
+        for i in 0..20 {
+            let (art, owner) = (image(&mut doc), doc.alloc_id());
+            doc.insert(Some(layer), i, group_masked_by(owner, art)).unwrap();
+        }
+        // The art of a mask is itself masked, and so is an object in a group in mask art.
+        let (art, inner, outer) = (image(&mut doc), doc.alloc_id(), doc.alloc_id());
+        doc.insert(Some(layer), 20, group_masked_by(outer, group_masked_by(inner, art))).unwrap();
+        let (art, inner, held, outer) = (image(&mut doc), doc.alloc_id(), doc.alloc_id(), doc.alloc_id());
+        let holder = Node::group(held, vec![Arc::new(group_masked_by(inner, art))]);
+        doc.insert(Some(layer), 21, group_masked_by(outer, holder)).unwrap();
+        // The layer's own mask.
+        let on_layer = image(&mut doc);
+        Arc::make_mut(&mut doc.layers[0]).extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(on_layer, true)));
+        let images = |d: &Document| {
+            let mut xs = vec![];
+            for l in &d.layers {
+                vectorcraft_doc::swatches::walk_with_masks(l, &mut |n| {
+                    if matches!(n.kind, NodeKind::Image(_)) {
+                        xs.push(image_x(n));
+                    }
+                });
+            }
+            xs
+        };
+        let objects: usize = doc.layers.iter().map(|l| l.count_with_masks()).sum();
+        let (moved, looked) = looks(|| elsewhere(&doc, &placed).unwrap());
+        assert_eq!(looked, objects, "each object is looked at once");
+        assert_eq!(images(&moved), [200.0; 23]);
+        assert_eq!(images(&doc), [0.0; 23], "the document keeps the first placement");
+    }
+
+    /// Mask art that several objects share is looked at once, moves for each of them, and stays shared.
+    #[test]
+    fn a_placed_file_in_a_shared_opacity_mask_moves_for_each_object() {
+        let mut doc = Document::new(1000.0, 100.0);
+        let layer = doc.layers[0].id;
+        let [image, one, other] = std::array::from_fn(|_| doc.alloc_id());
+        let first = group_masked_by(one, linked_image(image));
+        let second = Node::group(other, vec![]).with_mask(first.extras().mask.clone());
+        doc.insert(Some(layer), 0, first).unwrap();
+        doc.insert(Some(layer), 1, second).unwrap();
+        let (moved, looked) = looks(|| elsewhere(&doc, &[(image, Affine::translate(Vec2::new(200.0, 0.0)))]).unwrap());
+        assert_eq!(looked, 4, "the layer, the two groups and the art they share");
+        let [a, b] = &moved.layers[0].children().unwrap()[..] else { panic!("two groups") };
+        let art = |n: &Node| n.extras().mask.as_ref().unwrap().art.clone();
+        assert_eq!((image_x(&art(a)), image_x(&art(b))), (200.0, 200.0));
+        assert!(Arc::ptr_eq(&art(a), &art(b)));
+    }
+
+    /// Copies of a placed file's image with ids of their own move to its other placement and come in as the
+    /// placed document it does, all in one walk: in mask art copied for each object it masks, and in the mask
+    /// of a group that keeps the art the page leaves out. The document they come in keeps no mark of them.
+    #[test]
+    fn copies_of_a_placed_file_move_and_come_in_as_it_does() {
+        const COPIES: usize = 50;
+        let mut doc = Document::new(1000.0, 100.0);
+        let layer = doc.layers[0].id;
+        let [image, owner] = std::array::from_fn(|_| doc.alloc_id());
+        let mut file = linked_image(image);
+        file.extras_mut().placed_image = Some(image);
+        let group = group_masked_by(owner, file);
+        let left_out = filled_rect(&mut doc, Rect::new(10.0, 10.0, 20.0, 20.0), vectorcraft_color::Color::BLACK);
+        let kept = with_look(&mut doc, &group, look_of(&group).unwrap(), vec![Arc::new(left_out)], false);
+        let copies: Vec<Node> = (0..COPIES).map(|_| reid_page_art(&mut doc, &group)).collect();
+        for n in [group, kept].into_iter().chain(copies) {
+            doc.insert(Some(layer), 0, n).unwrap();
+        }
+        let files = |d: &Document| {
+            let mut files = vec![];
+            for l in &d.layers {
+                vectorcraft_doc::swatches::walk_with_masks(l, &mut |n| {
+                    if matches!(n.kind, NodeKind::Image(_) | NodeKind::PlacedDocument(_)) {
+                        files.push(n.clone());
+                    }
+                });
+            }
+            files
+        };
+        let ids: BTreeSet<NodeId> = files(&doc).iter().map(|n| n.id).collect();
+        assert_eq!(ids.len(), COPIES + 2, "each copy has an id of its own");
+        let objects: usize = doc.layers.iter().map(|l| l.count_with_masks()).sum();
+        let placed = [(image, Affine::translate(Vec2::new(200.0, 0.0)))];
+        let (moved, looked) = looks(|| elsewhere(&doc, &placed).unwrap());
+        assert_eq!(looked, objects, "each object is looked at once");
+        assert_eq!(files(&moved).iter().map(image_x).collect::<Vec<_>>(), [200.0; COPIES + 2]);
+
+        let mut moved = *moved;
+        let page = ai::PlacedPage { id: image, page: 2, bounding: false, page_box: vectorcraft_doc::PageBox::Media, size: (10.0, 10.0) };
+        assert!(!settle_placed(&mut moved, &placed, &[page], &[]));
+        let documents = files(&moved);
+        assert_eq!(documents.len(), COPIES + 2);
+        for n in &documents {
+            let NodeKind::PlacedDocument(p) = &n.kind else { panic!("a placed document: {:?}", n.kind) };
+            assert_eq!((p.link.page, p.xf.as_coeffs()[4]), (Some(2), 200.0));
+            assert_eq!(n.extras().placed_image, None);
+        }
+    }
+
+    /// A copy of a placed file's image that is listed itself, as a step of a blend of placed files can be,
+    /// makes its own move.
+    #[test]
+    fn a_listed_copy_of_a_placed_file_makes_its_own_move() {
+        let mut doc = Document::new(1000.0, 100.0);
+        let layer = doc.layers[0].id;
+        let [image, step] = std::array::from_fn(|_| doc.alloc_id());
+        for id in [step, image] {
+            let mut file = linked_image(id);
+            file.extras_mut().placed_image = Some(image);
+            doc.insert(Some(layer), 0, file).unwrap();
+        }
+        let across = |x: f64| Affine::translate(Vec2::new(x, 0.0));
+        let moved = elsewhere(&doc, &[(image, across(200.0)), (step, across(300.0))]).unwrap();
+        assert_eq!([image, step].map(|id| image_x(moved.node(id).unwrap())), [200.0, 300.0]);
+    }
+
+    /// Placed files are looked for down to a fixed level of masks in masks: one below it keeps its placement.
+    #[test]
+    fn placed_files_are_looked_for_to_a_fixed_depth() {
+        for (depth, found) in [(MAX_PLACED_DEPTH, true), (MAX_PLACED_DEPTH + 1, false)] {
+            let mut doc = Document::new(1000.0, 100.0);
+            let image = doc.alloc_id();
+            // The layer is the first level and the image the last.
+            let mut n = linked_image(image);
+            for _ in 2..depth {
+                n = group_masked_by(doc.alloc_id(), n);
+            }
+            Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().push(Arc::new(n));
+            let (moved, looked) = looks(|| moved_elsewhere(&doc, &[(image, Affine::translate(Vec2::new(200.0, 0.0)))]));
+            assert_eq!((moved.is_some(), looked), (found, MAX_PLACED_DEPTH), "an image at level {depth}");
+        }
+    }
+
+    /// The placed files' images are looked up in one walk of the document, however many of them aren't on its
+    /// layers. Each move of an image is made, on both of two that share an id, and on one in an opacity mask.
+    #[test]
+    fn placed_files_are_looked_up_in_one_walk() {
+        let mut doc = Document::new(1000.0, 100.0);
+        let layer = doc.layers[0].id;
+        let [once, twice, repeated, masked, owner] = std::array::from_fn(|_| doc.alloc_id());
+        let with_mask = group_masked_by(owner, linked_image(masked));
+        let nodes = [linked_image(once), linked_image(twice), linked_image(repeated), linked_image(repeated), with_mask];
+        for (i, n) in nodes.into_iter().enumerate() {
+            doc.insert(Some(layer), i, n).unwrap();
+        }
+        let aside = Affine::translate(Vec2::new(200.0, 0.0));
+        let mut placed: Vec<(NodeId, Affine)> = [once, twice, repeated, masked, owner, twice].map(|id| (id, aside)).to_vec();
+        placed.extend((0..20).map(|_| (doc.alloc_id(), aside)));
+        let xs = |d: &Document| -> Vec<Option<f64>> {
+            let x = |n: &Node| if let NodeKind::Image(im) = &n.kind { Some(im.xf.as_coeffs()[4]) } else { None };
+            let on_layer = d.layers[0].children().unwrap();
+            on_layer.iter().map(|n| x(n)).chain([x(&on_layer[4].extras().mask.as_ref().unwrap().art)]).collect()
+        };
+
+        // One walk looks at the layer, the five objects on it and the mask's art.
+        let walk = 7;
+        let id_walks = vectorcraft_doc::tree_walks();
+        let (moved, looked) = looks(|| elsewhere(&doc, &placed).unwrap());
+        assert_eq!(looked, walk, "one walk of the document");
+        assert_eq!(xs(&moved), [Some(200.0), Some(400.0), Some(200.0), Some(200.0), None, Some(200.0)]);
+        assert_eq!(xs(&doc), [Some(0.0), Some(0.0), Some(0.0), Some(0.0), None, Some(0.0)], "the document keeps the first placement");
+        assert!(elsewhere(&doc, &placed[6..]).is_none(), "none of the images is in the document");
+
+        // The page's type at the images' first placement, at the other one, and at neither.
+        let object = |x: f64| {
+            let text = craft_geom::shapes::rectangle(Rect::new(x + 2.0, 2.0, x + 8.0, 8.0));
+            vec![Arc::new(Node::path(NodeId(9000), text, Default::default()))]
+        };
+        let (outside, looked) = looks(|| outside_placed_files(&[object(0.0), object(400.0), object(600.0)], &doc, &placed));
+        assert_eq!(outside, [object(600.0)]);
+        assert_eq!(looked, walk, "one walk of the document for the page's type");
+        let (outside, looked) = looks(|| outside_placed_files(&[], &doc, &placed));
+        assert!(outside.is_empty());
+        assert_eq!(looked, 0, "no type to look for");
+        let (inside, looked) = looks(|| in_placed_files(&[object(200.0), object(400.0)], &doc, &placed));
+        assert!(inside);
+        assert_eq!(looked, walk, "one walk of the document for type inside placed files");
+        assert!(!in_placed_files(&[object(600.0)], &doc, &placed));
+        assert_eq!(vectorcraft_doc::tree_walks() - id_walks, 0, "no image is looked up by its id on its own");
     }
 
     /// Area type wrapped around a placed image flows around it at the image's other placement.
@@ -3949,6 +4870,7 @@ mod candidate_tests {
             pages: vec![(first, Affine::IDENTITY), (second, Affine::IDENTITY)],
             more: vec![],
             non_printing: false,
+            lines: LineStrokes::new(),
         };
         let result = replace_unread(&mut doc, &frame, &[(id, vec!["placed files".into()])], &[], &BTreeSet::new(), &mut BTreeSet::new());
         assert_eq!(result.unwrap_err(), "an unread object lies on more than one artboard");
@@ -3979,6 +4901,40 @@ mod candidate_tests {
         *doc.node_mut(id).unwrap() = narrow;
         let result = replace_unread(&mut doc, &frame, &[(id, vec!["placed files".into()])], &[], &BTreeSet::new(), &mut BTreeSet::new());
         assert_eq!(result.unwrap_err(), "an unread object lies on an artboard that has no page");
+    }
+
+    /// An unread object is replaced by a filled shape of the page and its outlined line together: by
+    /// neither when the line's stroke reaches out of the object, though the fill doesn't.
+    #[test]
+    fn a_fill_and_its_outlined_line_replace_an_unread_object_together() {
+        use crate::import::graphics::{LINE_OUTLINE, STROKED_FILL};
+        let shape = Rect::new(20.0, 20.0, 60.0, 60.0);
+        let replaced = |weight: f64| {
+            let mut doc = Document::new(100.0, 100.0);
+            let id = doc.alloc_id();
+            doc.insert(Some(doc.layers[0].id), 0, Node::path(id, craft_geom::shapes::rectangle(shape), Default::default())).unwrap();
+            let mut page = Document::new(100.0, 100.0);
+            let layer = page.layers[0].id;
+            let black = || vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+            let art = |id: NodeId, name: &str, (fill, stroke, weight)| {
+                let look = vectorcraft_doc::Appearance::basic(fill, stroke, weight);
+                let mut n = Node::path(id, craft_geom::shapes::rectangle(shape), look);
+                n.name = Some(name.into());
+                n
+            };
+            let filled = || (black(), vectorcraft_color::Paint::None, 0.0);
+            let (fill, line) = (page.alloc_id(), page.alloc_id());
+            page.insert(Some(layer), 0, art(fill, STROKED_FILL, filled())).unwrap();
+            page.insert(Some(layer), 1, art(line, LINE_OUTLINE, filled())).unwrap();
+            let mut frame = Frame::alone(&page, Rect::new(0.0, 0.0, 100.0, 100.0));
+            let stroke = art(line, LINE_OUTLINE, (vectorcraft_color::Paint::None, black(), weight));
+            frame.lines.insert(line, Arc::new(stroke));
+            replace_unread(&mut doc, &frame, &[(id, vec!["placed files".into()])], &[], &BTreeSet::new(), &mut BTreeSet::new())
+                .map(|_| doc.node(id).and_then(Node::children).map_or(0, Vec::len))
+        };
+        // The stroke reaches half its weight out of the shape, whose bounds allow for 1 pt.
+        assert_eq!(replaced(1.0), Ok(2));
+        assert_eq!(replaced(10.0), Err("an unread object's page art wasn't found in its bounds".into()));
     }
 
     /// A nested placeholder's corner cannot replace its readable sibling.
@@ -4445,7 +5401,7 @@ mod candidate_tests {
 
     /// Where the objects that draw differently from the page are to come in as its art and the
     /// envelopes of type the page doesn't hold stay live, but one of those holds the difference in
-    /// its box (an object that holds type isn't replaced), every envelope of type gets its drawn art
+    /// its box (an object whose type shows isn't replaced), every envelope of type gets its drawn art
     /// back and that is tried again: the layers are still used.
     #[test]
     fn objects_come_in_as_the_page_art_with_every_envelope_of_type_put_back_where_a_live_one_holds_a_difference() {
@@ -4461,11 +5417,10 @@ mod candidate_tests {
         let layer = doc.layers[0].id;
         let square = filled_rect(&mut doc, other, vectorcraft_color::Color::BLACK);
         doc.insert(Some(layer), 0, square).unwrap();
-        // The stand-in holds type, hidden; its drawn art is the two rectangles.
+        // The stand-in holds shown type with no words, which draws nothing; its drawn art is the two
+        // rectangles.
         let style = vectorcraft_doc::CharStyle::default();
-        let mut text =
-            Node::new(doc.alloc_id(), NodeKind::Text(Box::new(vectorcraft_doc::TextObject::point(kurbo::Point::new(12.0, 18.0), "A", style))));
-        text.visible = false;
+        let text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(vectorcraft_doc::TextObject::point(kurbo::Point::new(12.0, 18.0), "", style))));
         let parts = vec![
             Arc::new(filled_rect(&mut doc, a, vectorcraft_color::Color::BLACK)),
             Arc::new(filled_rect(&mut doc, b, vectorcraft_color::Color::BLACK)),
@@ -4480,7 +5435,7 @@ mod candidate_tests {
         let frame = frame_of(&page, false);
         let mut view = PageView::new(&frame);
         assert!(compare(&frame, &mut view, &doc, false).is_err());
-        let layers = Placements { doc: &doc, unseen: 0, other: None, drawn: &drawn, places: &[(id, 0)] };
+        let layers = Placements { doc: &doc, unseen: 0, other: None, placed: &[], drawn: &drawn, places: &[(id, 0)] };
         let mut free = None;
         let found = keep_differing_typed(&frame, &mut view, &layers, &BTreeSet::new(), &[], false, &mut free);
         assert_eq!(free, Some(vec![0]), "the page doesn't hold the envelope");
@@ -4531,6 +5486,34 @@ mod candidate_tests {
         };
         assert!(notes.iter().any(|n| n.starts_with(DREW_DIFFERENTLY) && !n.contains("Over")), "{notes:?}");
         assert_eq!(kept.node(unseen), doc.node(unseen), "the object that draws nothing stays as it was");
+    }
+
+    /// A group that holds type is replaced by the page's art where the type is hidden, as an
+    /// envelope's source type is, and the type stays in it. It isn't where the type shows.
+    #[test]
+    fn a_group_with_hidden_type_comes_in_as_the_page_art_and_keeps_the_type() {
+        for shown in [false, true] {
+            let (page, mut doc, over, _) = page_with_a_dot_under_a_square();
+            doc.node_mut(over).unwrap().visible = false;
+            let group = doc.layers[0].children().unwrap().iter().find(|c| matches!(c.kind, NodeKind::Group { .. })).unwrap().id;
+            // Shown type with no words draws nothing.
+            let words = if shown { "" } else { "A" };
+            let style = vectorcraft_doc::CharStyle::default();
+            let text = vectorcraft_doc::TextObject::point(kurbo::Point::new(12.0, 18.0), words, style);
+            let mut text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+            text.visible = shown;
+            doc.insert(Some(group), 0, text.clone()).unwrap();
+            let frame = frame_of(&page, false);
+            let mut view = PageView::new(&frame);
+            let found = keep_differing(&doc, &frame, &mut view, &BTreeSet::new(), &[], false);
+            if shown {
+                assert!(found.is_none(), "a group with shown type isn't replaced");
+                continue;
+            }
+            let Some((kept, notes)) = found else { panic!("the group comes in as the page's art") };
+            assert!(notes.iter().any(|n| n.starts_with(DREW_DIFFERENTLY)), "{notes:?}");
+            assert_eq!(kept.node(text.id), Some(&text), "the hidden type stays");
+        }
     }
 
     /// The same for an object the page leaves out for another reason: hidden, at 0% opacity itself,
@@ -4789,7 +5772,7 @@ mod candidate_tests {
         let mut view = PageView::new(&frame);
         assert!(held_back(&frame, &mut view, &doc, &drawn, false).is_empty());
         assert_eq!(held_back(&frame, &mut view, &other, &drawn, false), BTreeSet::from([drawn[0].0]));
-        let layers = Placements { doc: &doc, unseen: 0, other: Some((&other, 0)), drawn: &drawn, places: &[(drawn[0].0, 0)] };
+        let layers = Placements { doc: &doc, unseen: 0, other: Some((&other, 0)), placed: &[], drawn: &drawn, places: &[(drawn[0].0, 0)] };
         let mut free = None;
         let found = keep_differing_typed(&frame, &mut view, &layers, &BTreeSet::new(), &[], false, &mut free);
         assert_eq!(free, Some(vec![0]), "the layers as read don't hold the envelope");
@@ -4816,13 +5799,49 @@ mod candidate_tests {
         all.insert_beside(drawn.iter().map(|(id, art, _)| (*id, art.clone())).collect(), true).unwrap();
         assert!(compare(&frame, &mut view, &all, false).is_err(), "with every drawn art put back they don't draw as the page");
         let places = [(drawn[0].0, 0), (drawn[1].0, 1)];
-        let layers = Placements { doc: &doc, unseen: 0, other: None, drawn: &drawn, places: &places };
+        let layers = Placements { doc: &doc, unseen: 0, other: None, placed: &[], drawn: &drawn, places: &places };
         let mut free = None;
         let found = keep_differing_typed(&frame, &mut view, &layers, &BTreeSet::new(), &[], false, &mut free);
         assert_eq!(free, Some(vec![1]));
         let Some((kept, _, notes, typed)) = found else { panic!("the layers aren't used") };
         assert!(typed && kept.node(drawn[0].0).is_none() && kept.node(drawn[1].0).is_some());
         assert!(!notes.iter().any(|n| n.starts_with(DREW_DIFFERENTLY)), "{notes:?}");
+    }
+
+    /// The drawn art put back for an envelope of type has the placed files in its opacity mask where the
+    /// layers it goes to have them: at their first placement, or at the other one.
+    #[test]
+    fn drawn_art_put_back_has_its_masks_placed_files_at_the_placement_chosen() {
+        let (held, kept_live) = (Rect::new(10.0, 10.0, 30.0, 30.0), Rect::new(60.0, 10.0, 80.0, 30.0));
+        let square = |y: f64| Rect::new(60.0, y, 76.0, y + 16.0);
+        // The first envelope is drawn 6 points off its drawn art, which the page draws; the second draws as
+        // the page.
+        let (mut doc, mut drawn) = stand_ins(&[Rect::new(16.0, 10.0, 36.0, 30.0), kept_live], &[held, kept_live]);
+        // Both have one mask that holds a placed file's image. It is off, so the page check draws neither
+        // placement of that image: a square that moves with it stands for the placed files on the layers.
+        let image = doc.alloc_id();
+        let mut mask = vectorcraft_doc::OpacityMask::new(linked_image(image), true);
+        mask.disabled = true;
+        drawn[0].1[0].extras_mut().mask = Some(Box::new(mask.clone()));
+        doc.node_mut(drawn[0].0).unwrap().extras_mut().mask = Some(Box::new(mask));
+        let (layer, file) = (doc.layers[0].id, filled_rect(&mut doc, square(40.0), vectorcraft_color::Color::BLACK));
+        let file = doc.insert(Some(layer), 0, file).unwrap();
+        let placed = [(image, Affine::translate(Vec2::new(200.0, 0.0)))];
+        let mut other = *elsewhere(&doc, &placed).unwrap();
+        other.node_mut(file).unwrap().transform(Affine::translate(Vec2::new(0.0, 20.0)), PAGE_MOVE);
+        let places = [(drawn[0].0, 0), (drawn[1].0, 1)];
+        for (y, x) in [(40.0, 0.0), (60.0, 200.0)] {
+            let page = black_page(&[held, kept_live, square(y)]);
+            let frame = frame_of(&page, false);
+            let mut view = PageView::new(&frame);
+            let layers = Placements { doc: &doc, unseen: 0, other: Some((&other, 0)), placed: &placed, drawn: &drawn, places: &places };
+            let found = keep_differing_typed(&frame, &mut view, &layers, &BTreeSet::new(), &[], false, &mut None);
+            let Some((kept, _, notes, typed)) = found else { panic!("the layers aren't used with the file at {y}") };
+            assert!(typed && kept.node(drawn[0].0).is_none() && !notes.iter().any(|n| n.starts_with(DREW_DIFFERENTLY)), "{notes:?}");
+            assert_eq!(kept.node(file).unwrap().geometric_bounds(), Some(square(y)), "the placement the page draws");
+            let art = kept.node(drawn[0].1[0].id).expect("the drawn art is put back");
+            assert_eq!(image_x(&art.extras().mask.as_ref().unwrap().art), x, "the file in its mask, with the file at {y}");
+        }
     }
 
     /// The editing copy of a 100 × 100 file whose one layer holds a square and `stories` objects of
@@ -4864,6 +5883,259 @@ mod candidate_tests {
         });
         assert_eq!(texts.len(), 12, "{:?}", once.1);
         assert!(texts.iter().enumerate().all(|(i, t)| *t == format!("Story {i}")), "{texts:?}");
+    }
+
+    /// The editing copy of a 100 × 100 file whose one layer holds point type, "Shown", and a blend whose
+    /// two key objects are type, stories 1 and 2, drawn as two squares. The text document has the first
+    /// `stories` of the three.
+    fn blend_of_type(stories: usize) -> Vec<u8> {
+        use crate::import::tests_native::{Story, layer, native_with_text, square, text_object, type_blend, unsplit_text_document};
+        let list: [Story<'_>; 3] = ["Shown\r", "One\r", "Two\r"].map(|t| (t, 0, (8170.0, 8180.0), (0.0, 0.0), 0.0));
+        let body = text_object(0) + &type_blend([text_object(1), text_object(2)], [square(20, 20), square(40, 20)]);
+        native_with_text(&layer("Art", true, &body), &unsplit_text_document(&list[..stories])).into_bytes()
+    }
+
+    /// Layers open without the page though the text document has no type for the key objects of a blend:
+    /// the blend keeps its drawn steps and the rest of the type comes in.
+    #[test]
+    fn layers_open_alone_without_the_type_of_a_blends_keys() {
+        let data = blend_of_type(1);
+        let structure = ai::read_over_page(&data, false, ai::NameEncoding::default()).unwrap();
+        assert_eq!(structure.typed_blends.slots().len(), 2, "{:?}", structure.warnings);
+        let Ok(Ok((doc, notes))) = build_without_page(structure, &data, &[(100.0, 100.0)], 1.0, &mut ReadText::default(), None) else {
+            panic!("didn't open without the page")
+        };
+        let (mut texts, mut blends) = (vec![], 0);
+        doc.walk(|n| match &n.kind {
+            NodeKind::Text(t) => texts.push(t.plain_text()),
+            NodeKind::Blend { .. } => blends += 1,
+            _ => {}
+        });
+        assert_eq!((texts, blends), (vec!["Shown".to_string()], 0), "{notes:?}");
+    }
+
+    /// `art` with the first key object `key` of its blend as a group of the objects `group`.
+    fn with_key(art: &str, key: &str, group: &str) -> Vec<u8> {
+        let commented = |art: &str| -> String { art.replace("%_", "").lines().map(|l| format!("%_{l}\n")).collect() };
+        let out = art.replacen(&commented(key), &commented(&format!("u\n{group}U\n")), 1);
+        assert_ne!(out, art);
+        out.into_bytes()
+    }
+
+    /// The type in the opacity mask of a blend's spine, which a live blend doesn't take, leaves the blend
+    /// waiting for the type of its key objects.
+    #[test]
+    fn only_a_mask_in_a_key_object_takes_a_blend_as_drawn() {
+        use crate::import::tests_native::{masked_by, text_object};
+        let art = String::from_utf8(blend_of_type(3)).unwrap();
+        let spine: String = masked_by(&text_object(0)).replace("%_", "").lines().map(|l| format!("%_{l}\n")).collect();
+        let data = art.replacen("%_U\n%_9 () XW\n", &format!("{spine}%_U\n%_9 () XW\n"), 1);
+        assert_ne!(data, art);
+        let structure = ai::read_over_page(data.as_bytes(), false, ai::NameEncoding::default()).unwrap();
+        assert_eq!(structure.typed_blends.slots().len(), 2, "{:?}", structure.warnings);
+        assert_eq!(structure.typed_blends.own_art(&structure.doc).into_iter().filter(|n| masks_hold_type(n)).count(), 1);
+        assert!(structure.typed_blends.slots_where(&structure.doc, masks_hold_type).is_empty());
+    }
+
+    /// Layers don't open without the page where a story flows from the opacity mask of a blend's key
+    /// object into a text object outside the blend, as from the key object itself.
+    #[test]
+    fn a_story_that_flows_out_of_the_mask_of_a_blends_key_needs_the_page() {
+        use crate::import::tests_native::{frame_object, masked_by, story_from_a_blends_key, text_object};
+        let group = text_object(7) + &masked_by(&frame_object(0, 0));
+        let data = with_key(&story_from_a_blends_key(false), &frame_object(0, 0), &group);
+        let structure = ai::read_over_page(&data, false, ai::NameEncoding::default()).unwrap();
+        assert_eq!(structure.typed_blends.slots().len(), 2, "{:?}", structure.warnings);
+        assert_eq!(mask_frames(structure.typed_blends.own_art(&structure.doc)), [(0, 0)]);
+        assert!(!type_all_made(&structure, &data, &mut ReadText::default()));
+        let built = build_without_page(structure, &data, &[(100.0, 100.0)], 1.0, &mut ReadText::default(), None);
+        assert!(built.is_err(), "opened without the page");
+    }
+
+    /// Layers don't need the type in the opacity masks of a blend's key objects: a blend of type with such a
+    /// mask keeps its drawn steps, and its masks' type is neither made nor noted as left out.
+    #[test]
+    fn layers_open_alone_without_the_type_in_the_masks_of_a_blends_keys() {
+        use crate::import::tests_native::{masked_by, text_object};
+        // The key's mask has a story that the text document doesn't have.
+        let group = text_object(1) + &masked_by(&text_object(7));
+        let data = with_key(&String::from_utf8(blend_of_type(1)).unwrap(), &text_object(1), &group);
+        let structure = ai::read_over_page(&data, false, ai::NameEncoding::default()).unwrap();
+        assert_eq!(structure.typed_blends.slots().len(), 2, "{:?}", structure.warnings);
+        assert_eq!(structure.typed_blends.slots_where(&structure.doc, masks_hold_type).len(), 2);
+        assert!(type_all_made(&structure, &data, &mut ReadText::default()));
+        let Ok(Ok((doc, notes))) = build_without_page(structure, &data, &[(100.0, 100.0)], 1.0, &mut ReadText::default(), None) else {
+            panic!("didn't open without the page")
+        };
+        let (mut texts, mut blends) = (vec![], 0);
+        doc.walk(|n| match &n.kind {
+            NodeKind::Text(t) => texts.push(t.plain_text()),
+            NodeKind::Blend { .. } => blends += 1,
+            _ => {}
+        });
+        assert_eq!((texts, blends), (vec!["Shown".to_string()], 0), "{notes:?}");
+        assert!(notes.iter().any(|n| n == ai::BLEND_DRAWN), "{notes:?}");
+        assert!(!notes.iter().any(|n| n.ends_with(TYPE_LEFT_OUT)), "{notes:?}");
+    }
+
+    /// Layers don't open without the page where a story flows from a blend's key object into a text
+    /// object outside the blend: the page alone has that object's type once the key goes.
+    #[test]
+    fn a_story_that_flows_out_of_a_blends_key_needs_the_page() {
+        for typed in [false, true] {
+            let data = crate::import::tests_native::story_from_a_blends_key(typed).into_bytes();
+            let structure = ai::read_over_page(&data, false, ai::NameEncoding::default()).unwrap();
+            assert_eq!(structure.typed_blends.slots().len(), 2, "{:?}", structure.warnings);
+            let built = build_without_page(structure, &data, &[(100.0, 100.0)], 1.0, &mut ReadText::default(), None);
+            assert!(built.is_err(), "opened without the page, typed steps {typed}");
+            // In a file with a symbol, where the key objects are too deep to stay, they leave as the
+            // layers are read.
+            let symbol = crate::import::tests_native::symbol_def("Dot", "0 0 1 0 k\n0 0 m\n4 0 L\n4 4 L\nf\n", 5);
+            let groups = vectorcraft_doc::MAX_DEPTH - 2;
+            let deep = crate::import::tests_native::story_from_a_blends_key(typed)
+                .replacen("%AI5_BeginLayer", &format!("%AI5_Begin_NonPrinting\n{symbol}%AI5_End_NonPrinting--\n%AI5_BeginLayer"), 1)
+                .replacen("(Art) Ln\n", &format!("(Art) Ln\n{}", "u\n".repeat(groups)), 1)
+                .replacen("\nLB\n", &format!("\n{}LB\n", "U\n".repeat(groups)), 1)
+                .into_bytes();
+            let structure = ai::read_over_page(&deep, false, ai::NameEncoding::default()).unwrap();
+            assert_eq!(structure.doc.symbols.len(), 1);
+            assert_eq!((structure.typed_blends.is_empty(), &structure.frames_of_left_keys[..]), (true, &[(0, 0), (1, 0)][..]));
+            assert!(!type_all_made(&structure, &deep, &mut ReadText::default()), "typed steps {typed}");
+        }
+    }
+
+    /// A story is broken where only a blend's key object has one of its frames and a text object outside
+    /// the keys a later one. Its frames after the first then have no story, but for a blank story's.
+    #[test]
+    fn a_story_with_a_frame_only_a_key_has_is_broken() {
+        let slot = |story: u32, frame: usize, key: bool| SlotInfo {
+            id: NodeId(0),
+            story: Some(story),
+            frame,
+            shown: true,
+            art_path: None,
+            look: None,
+            group: None,
+            key,
+        };
+        let broken = |infos: &[SlotInfo]| stories_broken_by_keys(infos, &[]).into_iter().collect::<Vec<_>>();
+        assert_eq!(broken(&[slot(1, 0, true), slot(1, 1, false)]), [1]);
+        assert_eq!(broken(&[slot(1, 2, true), slot(1, 0, false), slot(1, 1, false), slot(1, 3, false)]), [1]);
+        // The last frame, a frame another object has too, and a story only keys have.
+        assert!(broken(&[slot(1, 0, false), slot(1, 1, true)]).is_empty());
+        assert!(broken(&[slot(1, 0, true), slot(1, 0, false), slot(1, 1, false)]).is_empty());
+        assert!(broken(&[slot(1, 0, true), slot(1, 1, true), slot(2, 1, false)]).is_empty());
+        // The key objects that are gone already count as those that wait.
+        let left = |infos: &[SlotInfo]| stories_broken_by_keys(infos, &[(1, 0)]).into_iter().collect::<Vec<_>>();
+        assert_eq!(left(&[slot(1, 1, false), slot(2, 1, false)]), [1]);
+        assert!(left(&[slot(1, 0, false), slot(1, 1, false)]).is_empty());
+        let infos = [slot(1, 0, false), slot(1, 1, false), slot(2, 1, false), slot(3, 1, false)];
+        let mut stories = ["One", "One", " \r", "Two"].map(Story::of_characters).map(Arc::new).map(Some);
+        leave_later_frames(&infos, &[1, 2].into(), &mut stories);
+        assert_eq!(stories.iter().map(Option::is_some).collect::<Vec<_>>(), [true, false, true, true]);
+    }
+
+    /// The binding of a key object of a blend that keeps its drawn steps goes with the key, and the note
+    /// on the bindings counts it.
+    #[test]
+    fn a_binding_lost_with_a_blends_key_is_noted() {
+        use vectorcraft_doc::{Variable, Variables};
+        let data = blend_of_type(3);
+        let mut structure = ai::read_over_page(&data, false, ai::NameEncoding::default()).unwrap();
+        let key = structure.typed_blends.slots().into_iter().min().expect("a key that is type");
+        structure.xml_ids.insert("key".into(), Some(key));
+        structure.bindings = vec![ai::BindingRef { variable: "Name".into(), target: Some("key".into()) }];
+        structure.doc.variables =
+            Variables { variables: vec![Variable { name: "Name".into(), kind: VariableKind::Text }], ..Default::default() }.into();
+        let Ok(Ok((doc, notes))) = build_without_page(structure, &data, &[(100.0, 100.0)], 1.0, &mut ReadText::default(), None) else {
+            panic!("didn't open without the page")
+        };
+        assert!(doc.variables.bindings.is_empty(), "{:?}", doc.variables);
+        let lost = ai::bindings_note(1).expect("a note");
+        assert_eq!(notes.iter().filter(|n| **n == lost).count(), 1, "{notes:?}");
+    }
+
+    /// An appearance of one black fill.
+    fn one_fill(visible: bool, opacity: f32) -> Appearance {
+        let layer = vectorcraft_doc::FillLayer {
+            visible,
+            opacity,
+            ..vectorcraft_doc::FillLayer::new(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK))
+        };
+        Appearance { items: vec![vectorcraft_doc::AppearanceItem::Fill(layer)], ..Default::default() }
+    }
+
+    /// Point type "Side" with the paint `characters`.
+    fn side_type(id: NodeId, characters: vectorcraft_color::Paint) -> Node {
+        let style = vectorcraft_doc::CharStyle { fill: characters, ..Default::default() };
+        Node::new(id, NodeKind::Text(Box::new(vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "Side", style))))
+    }
+
+    #[test]
+    fn type_with_a_paint_that_shows_on_its_object_frame_or_characters_is_seen() {
+        use vectorcraft_color::{Color, Paint};
+        let (clear, hidden, shown) = (|| one_fill(true, 0.0), || one_fill(false, 1.0), || one_fill(true, 0.5));
+        for (what, object, frame, characters, expected) in [
+            ("a transparent fill", clear(), None, Paint::None, Some(false)),
+            ("a hidden fill", hidden(), None, Paint::None, Some(false)),
+            ("a fill that shows", shown(), None, Paint::None, Some(true)),
+            ("a transparent frame", clear(), Some(clear()), Paint::None, Some(false)),
+            ("a frame that shows", clear(), Some(shown()), Paint::None, Some(true)),
+            ("characters that show", clear(), None, Paint::solid(Color::BLACK), Some(true)),
+            ("no paint at all", Appearance::default(), None, Paint::None, None),
+        ] {
+            let mut node = side_type(NodeId(1), characters);
+            if let NodeKind::Text(text) = &mut node.kind {
+                text.type_path_paint = frame.map(Box::new);
+            }
+            node.appearance = object.into();
+            assert_eq!(paint_shows(&node), expected, "{what}");
+        }
+    }
+
+    /// Type beside type that lost its look may have its frame as a path, in a group with it or
+    /// before it ([`frames_join_slots`]): it draws there when a paint of the frame or the type shows.
+    #[test]
+    fn type_whose_frame_is_a_path_beside_it_draws_when_a_paint_of_either_shows() {
+        use vectorcraft_color::{Color, Paint};
+        // GUARDS: the group of a frame and its type counted as art that draws whatever its paints.
+        for (what, frame, characters, noted) in [
+            ("a transparent frame", one_fill(true, 0.0), Paint::None, true),
+            ("a hidden fill on the frame", one_fill(false, 1.0), Paint::None, true),
+            ("a frame that shows", one_fill(true, 0.5), Paint::None, false),
+            ("characters that show", one_fill(true, 0.0), Paint::solid(Color::BLACK), false),
+            ("no paint at all", Appearance::default(), Paint::None, false),
+        ] {
+            for (grouped, in_symbol) in [(true, false), (false, false), (true, true), (false, true)] {
+                let mut doc = Document::new(100.0, 100.0);
+                let [plain, side, path, group] = [(); 4].map(|()| doc.alloc_id());
+                let frame = Node::path(path, craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), frame.clone());
+                let framed = vec![Arc::new(frame), Arc::new(side_type(side, characters.clone()))];
+                let layer = Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap();
+                layer.push(Arc::new(side_type(plain, Paint::solid(Color::BLACK))));
+                let objects = if grouped {
+                    layer.push(Arc::new(Node::group(group, framed)));
+                    vec![group]
+                } else {
+                    layer.extend(framed);
+                    vec![path, side]
+                };
+                if in_symbol {
+                    let art = Arc::new(Node::group(NodeId(1000), std::mem::take(layer)));
+                    doc.symbols.push(Symbol { name: "Tag".into(), art, dynamic: false });
+                }
+                let (plain_slot, side_slot) = (NodeId(1001), NodeId(1002));
+                let filled = std::collections::HashMap::from([
+                    (plain_slot, Filled { text: vec![plain], objects: vec![plain] }),
+                    (side_slot, Filled { text: vec![side], objects }),
+                ]);
+                let left = [ai::TypeLeftPlain { slot: plain_slot, beside: vec![side_slot] }];
+                let none = std::collections::HashMap::new();
+                let filled = if in_symbol { [&none, &filled] } else { [&filled, &none] };
+                let note = plain_type_note(&doc, &left, filled, &Default::default(), &Default::default());
+                assert_eq!(note.is_some(), noted, "{what}, grouped: {grouped}, in a symbol: {in_symbol}");
+            }
+        }
     }
 
     /// The check and the build of layers that open without the page, 2,000 objects of point type in

@@ -14,7 +14,7 @@ use vectorcraft_doc::text::{CharStyle, TextKind, TextObject, TextRun};
 use vectorcraft_doc::{Artboard, Document, ImageObject, LayerColor, MAX_DEPTH, Node, NodeKind};
 use vectorcraft_freehand::{self as fh, Fill, Item, Path as FhPath, Rgba, Stroke};
 
-use super::load::{err, header_layout, is_raster_image, raster_image};
+use super::load::{err, header_layout, is_raster_image, raster_image_shared};
 use super::{psdread, tgaread};
 use crate::Result;
 use crate::cmd::links::{kept_unread, readable_and_kept};
@@ -37,14 +37,17 @@ struct Builder {
     doc: Document,
     warnings: Vec<String>,
     layer: u8,
-    /// Stored images by the address of their file's bytes, which the drawing keeps alive, or why
-    /// one was left out.
-    images: HashMap<usize, std::result::Result<Stored, &'static str>>,
+    /// Stored images by the address of their file's bytes, or why one was left out. Each entry holds
+    /// its file, so no other file can take the address.
+    images: HashMap<usize, (Arc<Vec<u8>>, StoreResult)>,
     /// What is left of [`IMAGE_BYTES`].
     image_bytes: u64,
     /// Placed images left out so far.
     images_lost: usize,
 }
+
+/// A decoded image file, or why it was left out.
+type StoreResult = std::result::Result<Stored, &'static str>;
 
 /// A decoded image file.
 #[derive(Clone)]
@@ -164,24 +167,25 @@ impl Builder {
     }
 
     fn image_node(&mut self, image: &fh::Image) -> std::result::Result<Arc<Node>, &'static str> {
+        // From a unit square to the parallelogram the file places the picture in. This is checked
+        // first, so an image outside is not stored and takes nothing from the allowance.
+        let place = Affine::new([image.right[0], image.right[1], image.down[0], image.down[1], image.origin[0], image.origin[1]]);
+        if !in_drawing_area(place) {
+            return Err("a placed image outside the drawing area was left out");
+        }
         // Instances of one image file share the stored image, which is decoded once.
         let file = image.file.as_ptr() as usize;
         let Stored { key, width, height, turn, gray } = match self.images.get(&file) {
-            Some(stored) => stored.clone(),
+            Some((_, stored)) => stored.clone(),
             None => {
                 let stored = self.store(&image.file);
-                self.images.insert(file, stored.clone());
+                self.images.insert(file, (Arc::clone(&image.file), stored.clone()));
                 stored
             }
         }?;
-        // The pixel grid fills the parallelogram the file places the picture in.
+        // The pixel grid fills that parallelogram.
         let (w, h) = (f64::from(width.max(1)), f64::from(height.max(1)));
-        let place = Affine::new([image.right[0], image.right[1], image.down[0], image.down[1], image.origin[0], image.origin[1]]);
         let xf = place * turn * Affine::scale_non_uniform(1.0 / w, 1.0 / h);
-        let corners = [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)].map(|(x, y)| xf * Point::new(x, y));
-        if !corners.iter().all(|p| p.x.abs() <= crate::MAX_COORD && p.y.abs() <= crate::MAX_COORD) {
-            return Err("a placed image outside the drawing area was left out");
-        }
         if gray && image.color.is_some_and(|c| c.r > 0.0 || c.g > 0.0 || c.b > 0.0) {
             self.warn("the color of a black-and-white or gray image was left off");
         }
@@ -190,23 +194,31 @@ impl Builder {
     }
 
     /// `file` decoded into the document's images, within what is left of [`IMAGE_BYTES`].
-    fn store(&mut self, file: &[u8]) -> std::result::Result<Stored, &'static str> {
+    fn store(&mut self, file: &Arc<Vec<u8>>) -> StoreResult {
         const PAST_LIMIT: &str = "placed images past the safety limit were left out";
+        const DAMAGED: &str = "a placed image that is damaged or in a format that could not be read was left out";
         // A header can declare sides whose product does not fit.
         let rgba = |w: u32, h: u32| (u64::from(w) * u64::from(h)).saturating_mul(4);
         let left = self.image_bytes;
-        let known = header_layout(file).map(|(_, w, h, _)| rgba(w, h));
+        // A GIF's first frame can be larger than the screen its header gives, and is decoded whole.
+        let frame = gif_first_frame(file).map_or(0, |(w, h)| rgba(w, h));
+        let known = header_layout(file).map(|(_, w, h, _)| rgba(w, h).max(frame));
         let declared = known.or_else(|| psdread::size(file).or_else(|| tgaread::size(file)).map(|(w, h)| rgba(w, h)));
         if left == 0 || declared.is_some_and(|bytes| bytes > left) {
             return Err(PAST_LIMIT);
         }
-        let read = raster_image(file).and_then(|mut r| {
+        let read = raster_image_shared(file).and_then(|mut r| {
             r.blob = readable_and_kept(r.blob, kept_unread(file), false)?;
             Ok(r)
         });
+        // A picture too large to decode whole was not checked above. The renderer reads some of them
+        // at a reduced size.
+        let unchecked = read.as_ref().ok().map(|r| &r.blob).filter(|blob| kept_unread(file) && blob.exceeds_decode_limit());
+        let undrawable = unchecked.is_some_and(|blob| vectorcraft_render::reduced_size(&blob.bytes).is_none());
         let used = match (&read, known) {
             // A picture this large is refused before it is decoded.
             (Err(_), Some(bytes)) if bytes > vectorcraft_doc::MAX_RASTER_ALLOC => 0,
+            (Ok(_), Some(_)) if undrawable => 0,
             (_, Some(bytes)) => bytes,
             (Ok(r), None) => rgba(r.width, r.height),
             // How far the decoder got is not known. A small share stops a drawing full of such
@@ -215,11 +227,18 @@ impl Builder {
             (Err(_), None) => 0,
         };
         self.image_bytes = left.saturating_sub(used);
-        let r = read.map_err(|_| "a placed image that is damaged or in a format that could not be read was left out")?;
         // The other formats give their size only once decoded. That work counts, so a drawing full
         // of pictures past the limit does not decode every one.
-        if used > left {
+        if read.is_ok() && (used > left || undrawable) {
             return Err(PAST_LIMIT);
+        }
+        if unchecked.is_some_and(|blob| !vectorcraft_render::image_decodable(blob)) {
+            return Err(DAMAGED);
+        }
+        let r = read.map_err(|_| DAMAGED)?;
+        // What the picture leaves out of its file, as Place says it.
+        if let Some(note) = &r.note {
+            self.warn(note);
         }
         self.doc.images.entry(r.key.clone()).or_insert(r.blob);
         Ok(Stored { key: r.key, width: r.width, height: r.height, turn: stored_turn(file), gray: is_gray(file) })
@@ -294,6 +313,7 @@ impl Builder {
         if stroke.dash.len() >= 2 {
             layer.dash = Some(Dash { pattern: stroke.dash.clone(), offset: 0.0, align_corners: false });
         }
+        layer.keep_in_range();
         Some(layer)
     }
 
@@ -306,7 +326,10 @@ impl Builder {
         let [a, b, c, d] = text.axes;
         obj.xf = Affine::new([a, b, c, d, text.x, text.y]);
         obj.runs = text.runs.iter().map(|r| TextRun::new(r.text.clone(), style_of(r))).collect();
-        if text.width > 0.5 && text.height > 0.5 && text.width.is_finite() && text.height.is_finite() {
+        if let Some(line) = &text.path {
+            let line = FhPath { subpaths: vec![line.clone()], even_odd: false, fill: Fill::None, stroke: None };
+            obj.kind = TextKind::OnPath { path: path_data(&line), start: 0.0, end: None };
+        } else if text.width > 0.5 && text.height > 0.5 && text.width.is_finite() && text.height.is_finite() {
             obj.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, text.width, text.height)) };
         }
         Some(Arc::new(Node::new(self.doc.alloc_id(), NodeKind::Text(Box::new(obj)))))
@@ -344,6 +367,17 @@ fn levels(n: &Node) -> usize {
     1 + n.children().into_iter().flatten().map(|n| levels(n)).max().unwrap_or(0)
 }
 
+/// How far inside the coordinate limit a placed picture has to end, in points. Dividing by the pixel
+/// size rounds the matrix, which moves an edge by less than this.
+const EDGE_ROUNDING: f64 = 1e-6;
+
+/// Whether the unit square placed by `place` is within the coordinate limit, with room for rounding.
+fn in_drawing_area(place: Affine) -> bool {
+    let limit = crate::MAX_COORD - EDGE_ROUNDING;
+    let corners = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)].map(|(x, y)| place * Point::new(x, y));
+    corners.iter().all(|p| p.x.abs() <= limit && p.y.abs() <= limit)
+}
+
 /// Whether `n` is a path without paint, or a group or blend with nothing to draw in it.
 fn draws_nothing(n: &Node) -> bool {
     match &n.kind {
@@ -369,6 +403,31 @@ fn stored_turn(file: &[u8]) -> Affine {
         8 => [0.0, 1.0, -1.0, 0.0, 1.0, 0.0],
         _ => [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
     })
+}
+
+/// The width and height of the first frame of a GIF, from its image descriptor. `None` for another
+/// format and for a GIF whose blocks do not lead to a frame.
+fn gif_first_frame(file: &[u8]) -> Option<(u32, u32)> {
+    if craft_image_codecs::detect(file) != Some(craft_image_codecs::Format::Gif) {
+        return None;
+    }
+    // The file header, the screen and its color table.
+    let flags = *file.get(10)?;
+    let mut at = 13 + if flags & 0x80 == 0 { 0 } else { 3 << ((flags & 7) + 1) };
+    // Extensions, each a chain of blocks that ends with an empty one.
+    while *file.get(at)? == 0x21 {
+        at += 2;
+        loop {
+            let size = usize::from(*file.get(at)?);
+            at += 1 + size;
+            if size == 0 {
+                break;
+            }
+        }
+    }
+    let descriptor = file.get(at..at + 9).filter(|d| d[0] == 0x2c)?;
+    let side = |at: usize| u32::from(u16::from_le_bytes([descriptor[at], descriptor[at + 1]]));
+    Some((side(5), side(7)))
 }
 
 /// Whether the picture's header says it is black-and-white or gray, or gives it a palette of grays.
@@ -494,7 +553,22 @@ mod tests {
     }
 
     fn placed(file: &[u8]) -> fh::Image {
-        fh::Image { origin: [10.0, 20.0], right: [30.0, 0.0], down: [0.0, 20.0], color: None, file: file.into() }
+        fh::Image { origin: [10.0, 20.0], right: [30.0, 0.0], down: [0.0, 20.0], color: None, file: Arc::new(file.to_vec()) }
+    }
+
+    /// A PNG is stored as it is, in the buffer the reader joined it in. A BMP becomes a PNG, in a
+    /// buffer of its own.
+    #[test]
+    fn a_placed_png_keeps_the_buffer_it_was_read_into() {
+        let bmp = encoded(image::RgbImage::from_pixel(4, 2, image::Rgb([1, 2, 3])).into(), image::ImageFormat::Bmp);
+        for (name, file, shared) in [("png", png([1, 2, 3]), true), ("bmp", bmp, false)] {
+            let mut builder = Builder::new(Document::new(100.0, 80.0));
+            let picture = placed(&file);
+            assert!(builder.image(&picture).is_some(), "{name}: {:?}", builder.warnings);
+            let [blob] = builder.doc.images.values().collect::<Vec<_>>()[..] else { panic!("{name}: one stored image") };
+            assert_eq!(Arc::ptr_eq(&blob.bytes, &picture.file), shared, "{name}");
+            assert_eq!(blob.mime, "image/png", "{name}");
+        }
     }
 
     fn square(fill: Rgba) -> FhPath {
@@ -606,6 +680,56 @@ mod tests {
         assert!(builder.image(&placed(&whole)).is_some());
     }
 
+    /// A PNG of `width` by `height` pixels, cut off at the start of its pixels. `format` holds the
+    /// last header bytes: the bit depth, the color type, two zeros and whether it is interlaced.
+    fn cut_png(width: u32, height: u32, format: [u8; 5]) -> Vec<u8> {
+        let size = [width.to_be_bytes(), height.to_be_bytes()].concat();
+        let header = [b"IHDR".as_slice(), &size, &format].concat();
+        let mut file = b"\x89PNG\r\n\x1a\n".to_vec();
+        for chunk in [header.as_slice(), b"IDAT\x78\x9c", b"IEND"] {
+            let mut crc = flate2::Crc::new();
+            crc.update(chunk);
+            file.extend(u32::try_from(chunk.len() - 4).unwrap().to_be_bytes());
+            file.extend(chunk);
+            file.extend(crc.sum().to_be_bytes());
+        }
+        file
+    }
+
+    #[test]
+    fn a_damaged_picture_too_large_to_decode_whole_is_left_out() {
+        // One column past what may be decoded whole. Pictures this large are read a row at a time.
+        let height = 1024;
+        let width = u32::try_from(vectorcraft_doc::MAX_RASTER_ALLOC / 4 / u64::from(height)).unwrap() + 1;
+        let size = u64::from(width) * u64::from(height) * 4;
+        let red = Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+        let filled = |file: &[u8]| Item::ClipGroup { clip: square(red), children: vec![Item::Image(placed(file))] };
+        let cut = cut_png(width, height, [1, 0, 0, 0, 0]);
+
+        // Without room to read it now, nothing says that it is damaged. Its size alone does not
+        // leave it out.
+        let mut builder = Builder::new(Document::new(100.0, 80.0));
+        let node = vectorcraft_render::with_decode_room(0, || builder.item(&filled(&cut))).unwrap();
+        assert!(matches!(node.kind, NodeKind::Group { clip: true, .. }), "{:?}", node.kind);
+        assert_eq!((builder.warnings.len(), builder.doc.images.len()), (0, 1));
+
+        let mut builder = Builder::new(Document::new(100.0, 80.0));
+        let node = builder.item(&filled(&cut)).unwrap();
+        assert!(matches!(node.kind, NodeKind::Path { clipping: false, .. }), "{:?}", node.kind);
+        assert_eq!(node.appearance.items.len(), 1, "the shape keeps its fill");
+        assert_eq!(builder.warnings, ["a placed image that is damaged or in a format that could not be read was left out"]);
+        assert!(builder.doc.images.is_empty());
+        // Reading its rows is work that counts.
+        assert_eq!(builder.image_bytes, IMAGE_BYTES - size);
+
+        // An interlaced picture is not read a row at a time, so one with more RGB samples than may
+        // be decoded is never drawn. It is not decoded, and takes nothing.
+        let mut builder = Builder::new(Document::new(100.0, 80.0));
+        assert!(builder.image(&placed(&cut_png(width / 2 * 3, height, [8, 2, 0, 0, 1]))).is_none());
+        assert_eq!(builder.warnings, ["placed images past the safety limit were left out"]);
+        assert_eq!((builder.image_bytes, builder.doc.images.len()), (IMAGE_BYTES, 0));
+    }
+
     #[test]
     fn images_past_the_drawings_allowance_are_left_out() {
         let mut builder = Builder::new(Document::new(100.0, 80.0));
@@ -617,6 +741,67 @@ mod tests {
         assert_eq!(builder.warnings, ["placed images past the safety limit were left out"]);
         assert!(builder.image(&first).is_some(), "a stored picture is not counted again");
         assert_eq!((builder.image_bytes, builder.doc.images.len()), (8, 1));
+    }
+
+    #[test]
+    fn a_gif_takes_as_much_as_its_first_frame() {
+        let whole = encoded(image::RgbaImage::from_pixel(4, 2, image::Rgba([9, 9, 9, 255])).into(), image::ImageFormat::Gif);
+        // The header says 1 by 1 pixel; the frame keeps its 4 by 2.
+        let mut small_screen = whole.clone();
+        for at in [6, 8] {
+            small_screen[at..at + 2].copy_from_slice(&1u16.to_le_bytes());
+        }
+        // A second frame, which is not decoded, is cut off in its header.
+        let mut broken_end = small_screen.clone();
+        *broken_end.last_mut().unwrap() = 0x2c;
+        for (name, gif) in [("whole", whole), ("small screen", small_screen), ("broken end", broken_end)] {
+            assert_eq!(gif_first_frame(&gif), Some((4, 2)), "{name}");
+            let mut builder = Builder::new(Document::new(100.0, 80.0));
+            builder.image_bytes = 31;
+            assert!(builder.image(&placed(&gif)).is_none(), "{name}");
+            assert_eq!(builder.warnings, ["placed images past the safety limit were left out"], "{name}");
+            assert_eq!(builder.image_bytes, 31, "{name}: it is not decoded");
+        }
+        assert_eq!(gif_first_frame(&png([9, 9, 9])), None);
+    }
+
+    #[test]
+    fn an_image_outside_the_drawing_area_is_not_stored_or_counted() {
+        let far = crate::MAX_COORD * 2.0;
+        let inside = placed(&png([1, 2, 3]));
+        for outside in [
+            fh::Image { origin: [far, 0.0], ..inside.clone() },
+            fh::Image { right: [0.0, -far], ..inside.clone() },
+            fh::Image { down: [far, 0.0], ..inside.clone() },
+            fh::Image { origin: [0.0, f64::NAN], ..inside.clone() },
+        ] {
+            let mut builder = Builder::new(Document::new(100.0, 80.0));
+            // One 4 by 2 picture takes 32 bytes.
+            builder.image_bytes = 32;
+            assert!(builder.image(&outside).is_none(), "{outside:?}");
+            assert_eq!(builder.warnings, ["a placed image outside the drawing area was left out"]);
+            assert_eq!((builder.image_bytes, builder.doc.images.len()), (32, 0), "{outside:?}");
+            assert!(builder.image(&placed(&png([4, 5, 6]))).is_some(), "the next picture has the whole allowance");
+        }
+    }
+
+    /// A 15th of the limit, times 15, rounds to just past it, so a picture that ends at the limit is
+    /// left out before it is stored.
+    #[test]
+    fn an_image_edge_that_can_round_past_the_limit_is_left_out_before_it_is_stored() {
+        let file = encoded(image::RgbImage::from_pixel(15, 2, image::Rgb([1, 2, 3])).into(), image::ImageFormat::Png);
+        let ending_at = |edge: f64| fh::Image { origin: [0.0, 0.0], right: [edge, 0.0], ..placed(&file) };
+        let mut builder = Builder::new(Document::new(100.0, 80.0));
+
+        assert!(builder.image(&ending_at(crate::MAX_COORD)).is_none());
+        assert_eq!(builder.warnings, ["a placed image outside the drawing area was left out"]);
+        assert_eq!((builder.image_bytes, builder.doc.images.len()), (IMAGE_BYTES, 0));
+
+        let node = builder.image(&ending_at(crate::MAX_COORD - 2.0 * EDGE_ROUNDING)).unwrap();
+        let NodeKind::Image(picture) = &node.kind else { panic!("{:?}", node.kind) };
+        let far = picture.xf * Point::new(15.0, 2.0);
+        assert!(far.x <= crate::MAX_COORD && crate::MAX_COORD - far.x < 3.0 * EDGE_ROUNDING, "{far:?}");
+        assert_eq!(builder.warnings.len(), 1);
     }
 
     /// A 4 by 2 pixel PSD in color mode `mode` (1 gray, 2 indexed) whose eight samples are 0 and 1.
@@ -637,9 +822,10 @@ mod tests {
         for (at, value) in [(416, 2), (418, 4), (420, 2), (422, 4), (424, 14)] {
             pixar[at] = value;
         }
-        // One decoded before its size is known counts even when it is then left out.
-        for (name, file, spent) in [("psd", psd(1, &[]), 0), ("targa", targa, 0), ("pixar", pixar, 31)] {
-            assert!(header_layout(&file).is_none(), "{name}");
+        // One decoded before its size is known counts even when it is then left out. A Targa file has
+        // no signature, and is told by its header.
+        for (name, file, sides, spent) in [("psd", psd(1, &[]), None, 0), ("targa", targa, Some((4, 2)), 0), ("pixar", pixar, None, 31)] {
+            assert_eq!(header_layout(&file).map(|(_, w, h, _)| (w, h)), sides, "{name}");
             for (allowance, kept, left) in [(31, false, 31 - spent), (32, true, 0), (40, true, 8)] {
                 let mut builder = Builder::new(Document::new(100.0, 80.0));
                 builder.image_bytes = allowance;
@@ -649,6 +835,14 @@ mod tests {
                 assert_eq!((builder.image_bytes, builder.doc.images.len()), (left, usize::from(kept)), "{name} {allowance}");
             }
         }
+    }
+
+    #[test]
+    fn a_picture_read_without_all_of_its_file_is_named_in_a_warning() {
+        let mut builder = Builder::new(Document::new(100.0, 80.0));
+        // Color mode 7 is Multichannel, whose plates are read as one picture.
+        assert!(builder.image(&placed(&psd(7, &[]))).is_some());
+        assert_eq!(builder.warnings, [psdread::MULTICHANNEL_NOTE]);
     }
 
     #[test]

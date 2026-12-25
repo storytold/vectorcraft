@@ -12,13 +12,15 @@
 //! small cache by content. Before exporting,
 //! every exporter calls [`Document::with_placed_art`], which adds the resources the art uses
 //! (images, symbols, patterns) under names of their own ([`RESOURCE_PREFIX`]) to a temporary copy
-//! of the document, so they never meet the user's or show in panels. Placed documents inside a
+//! of the document, so they never meet the user's or show in panels. The renderer uses such a copy
+//! for the art that effects and live objects make of placed documents
+//! ([`crate::SymbolBoxes::placed_resources`]). Placed documents inside a
 //! placed document are read the same way, up to [`MAX_DEPTH`] deep (documents that place each
 //! other stop there, showing their previews).
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::Bound;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
@@ -28,7 +30,10 @@ use serde::{Deserialize, Serialize};
 use vectorcraft_color::swatch::{REGISTRATION, registration};
 use vectorcraft_color::{Color, Paint, Swatch};
 
-use crate::{Appearance, AppearanceItem, Document, ImageBlob, ImageObject, LinkInfo, Node, NodeKind, PatternDef, PlacementOptions, Symbol};
+use crate::symbol_nine_slice::{keeps_slices, shown_symbols};
+use crate::{
+    Appearance, AppearanceItem, Document, ImageBlob, ImageObject, LinkInfo, Node, NodeKind, PatternDef, PlacementOptions, Symbol, SymbolNineSlice,
+};
 
 /// A placed document: an artboard of another VectorCraft file, a page of a PDF or `.ai` file, or
 /// an EPS file's art, shown as one locked object.
@@ -105,6 +110,11 @@ impl PlacedDocument {
         Rect::new(0.0, 0.0, self.width, self.height)
     }
 
+    /// The outline of the box in the document, which a clipping path clips by.
+    pub fn frame(&self) -> PathData {
+        craft_geom::shapes::rectangle(self.natural()).transformed(self.xf)
+    }
+
     /// The four corners of the box in the document.
     pub fn corners(&self) -> [craft_geom::Point; 4] {
         let r = self.natural();
@@ -158,7 +168,8 @@ impl PlacedDocument {
         if reserve.is_some_and(|charge| !charge(read.art.count_with_masks())) {
             return None;
         }
-        if let Some(mut g) = place.and_then(|place| place(&FileArt { placed: self, read: &read, xf, scoped_brushes })) {
+        let around = n.extras().placed_around.as_deref().copied();
+        if let Some(mut g) = place.and_then(|place| place(&FileArt { placed: self, read: &read, xf, around, scoped_brushes })) {
             g.id = n.id;
             return Some(g);
         }
@@ -171,12 +182,15 @@ impl PlacedDocument {
         PlacedDocument { key: format!("{}{}", prefix(&outer.key), self.key), ..self.clone() }
     }
 
-    /// The effective read and brush scope used by live expansion.
+    /// The effective read used by live expansion, and whether the brushed strokes of its art name
+    /// this placement ([`crate::StrokeLayer::brush_placement`]): in a document prepared with
+    /// [`Document::scope_placed_brushes`], and while [`BrushOwners`] is alive on this thread.
     pub fn art_read(&self, doc: Option<&Document>) -> (Option<Arc<ReadDocument>>, bool) {
-        match doc.and_then(|d| d.placed_reads.get(&self.key)) {
+        let (read, scoped_brushes) = match doc.and_then(|d| d.placed_reads.get(&self.key)) {
             Some((read, scoped_brushes)) => (read.clone(), scoped_brushes),
-            None => (read_cached(self), false),
-        }
+            None => (doc.and_then(|d| d.placed_reads.named.get(&self.key).cloned()).or_else(|| read_cached(self)), false),
+        };
+        (read, scoped_brushes || names_brush_owners())
     }
 
     /// Mounted art rebased to the file's frame in f64, its placement transform and source origin.
@@ -208,12 +222,15 @@ impl PlacedDocument {
     }
 
     /// Read `e`'s art placed as this object `n` shows it (`n`'s id), its resources renamed with
-    /// `prefix`. Its unlinked opacity masks move with it: the canvas draws the file's art and masks
-    /// together, under the placement.
+    /// `prefix`. Its unlinked opacity masks move with it, and the strokes in the art of its symbols
+    /// scale with it: the canvas draws the file's art, symbols and masks together, under the placement.
+    /// Under a placement that scales, its symbols are shown without their 9-slice guides
+    /// ([`FileArt::show_unsliced`]).
     fn art_node(&self, n: &Node, e: &ReadDocument, m: Affine, prefix: &str, brush_owner: Option<&str>) -> Node {
         let mut g = e.expanded_art().clone();
         rename_resources(&mut g, prefix, brush_owner);
-        crate::pattern::place_art(&mut g, m, true);
+        show_unsliced(&mut g, &e.doc, m, prefix);
+        crate::pattern::place_art(&mut g, m, crate::Scaling { strokes: true, symbol_art_strokes: true, ..Default::default() });
         each_mut(&mut g, &mut |c| crate::pattern::transform_pattern_paints(c, m));
         g.id = n.id;
         g
@@ -234,6 +251,9 @@ pub struct FileArt<'a> {
     pub read: &'a Arc<ReadDocument>,
     /// The transform from the file's coordinates to those of the placed document.
     pub xf: Affine,
+    /// What the Transform effects around the placed document do to its art, when another placed
+    /// document shows it ([`crate::NodeExtras::placed_around`]).
+    pub around: Option<[Affine; 2]>,
     scoped_brushes: bool,
 }
 
@@ -250,10 +270,24 @@ impl FileArt<'_> {
         art
     }
 
+    /// Whether the 9-slice guides of the symbols in the art cut their instances differently once
+    /// the art is placed: they do unless the placement only moves, turns or reflects it.
+    pub fn changes_slices(&self) -> bool {
+        !keeps_slices(self.xf)
+    }
+
+    /// Makes the symbol instances left in `art`, named as [`Self::art`] names them, show their
+    /// symbols without 9-slice guides when [`Self::changes_slices`]: the guides would cut the scale
+    /// of the placement too. An instance at its natural size in the file draws as its file does; one
+    /// resized there scales as a whole.
+    pub fn show_unsliced(&self, art: &mut Node) {
+        show_unsliced(art, &self.read.doc, self.xf, &prefix(&self.placed.key));
+    }
+
     /// `doc` with the resources of [`Self::art`], from the file as read already: `doc` itself when
     /// it holds them.
     pub fn resources<'d>(&self, doc: &'d Document) -> Cow<'d, Document> {
-        if doc.prepared_placement(&self.placed.key) {
+        if doc.prepared_placement(&self.placed.key) || doc.placed_reads.named.contains_key(&self.placed.key) {
             return Cow::Borrowed(doc);
         }
         let mut d = doc.clone();
@@ -397,38 +431,148 @@ impl Document {
     }
 
     /// Every placed document (those in the art they show too) replaced by a plain group of that
-    /// art, for apps that don't know them: call it on [`Self::with_editable_placed_art`]'s copy. Only
-    /// the subtrees holding one are copied.
+    /// art, for apps that don't know them: call it on [`Self::with_editable_placed_art`]'s copy. The
+    /// group carries the placed document's appearance, without the visible Pathfinder effects, which
+    /// would combine the art ([`Node::effects_as_group`]). One in a clipping path, which clips by its
+    /// frame, is replaced by that frame ([`Node::placed_frame`]). A blend of placed documents there gets its steps as keys, because
+    /// the steps between two frames are not the frames of the steps. Once the steps of such blends in
+    /// the document pass [`crate::live::MAX_GENERATED`] objects together, a blend is stored between the
+    /// frames of its keys, and turned keys then clip to another region in those apps. Only the subtrees
+    /// holding one are copied.
     pub fn placed_as_groups(&mut self) {
         fn holds(n: &Node) -> bool {
             let mut hit = false;
             walk_all(n, &mut |c| hit |= matches!(c.kind, NodeKind::PlacedDocument(_)));
             hit
         }
-        fn update(n: &mut Arc<Node>, doc: &Document) {
+        /// The next free id, and how many more objects the steps of blends may add.
+        struct Steps {
+            next_id: u64,
+            objects: usize,
+        }
+        /// Gives the generated objects in `n` ids of their own.
+        fn number(n: &mut Node, next_id: &mut u64) {
+            if n.id.0 == 0 {
+                n.id.0 = *next_id;
+                *next_id = next_id.saturating_add(1);
+            }
+            n.remap_blend_child_ids(|n| {
+                for c in n.children_mut().into_iter().flatten() {
+                    number(Arc::make_mut(c), next_id);
+                }
+            });
+        }
+        /// Blend `n` of placed documents, in a clipping path, with its steps as keys and no steps
+        /// between them. It stays a blend, so its effects and theirs act on the region as before.
+        /// `None` for any other object, and for a blend of more objects than `steps` has left.
+        fn steps_as_keys(n: &Node, steps: &mut Steps) -> Option<Node> {
+            let mut placed = false;
+            if matches!(n.kind, NodeKind::Blend { .. }) {
+                n.walk(&mut |c| placed |= matches!(c.kind, NodeKind::PlacedDocument(_)));
+            }
+            if !placed {
+                return None;
+            }
+            let (left, refused) = (Cell::new(steps.objects), Cell::new(false));
+            let reserve = |objects: usize| {
+                refused.set(refused.get() || objects > left.get());
+                left.set(left.get().saturating_sub(objects));
+                !refused.get()
+            };
+            let hooks = crate::live::Hooks { clipping: true, reserve: Some(&reserve), ..Default::default() };
+            let children = crate::live::expand_live_hooks(n, hooks).into_iter().map(Arc::new).collect();
+            if refused.get() {
+                return None;
+            }
+            steps.objects = left.get();
+            let mut blend = n.clone();
+            // Steps this far apart, in points, leave none between two keys. Specified Steps makes at
+            // least one.
+            let spec = crate::BlendSpec { spacing: crate::BlendSpacing::Distance(1e9), no_spine: true, ..Default::default() };
+            blend.kind = NodeKind::Blend { children, spec: Box::new(spec) };
+            number(&mut blend, &mut steps.next_id);
+            Some(blend)
+        }
+        fn update(n: &mut Arc<Node>, doc: &Document, clipping: bool, steps: &mut Steps) {
             if !holds(n) {
                 return;
             }
-            if matches!(n.kind, NodeKind::PlacedDocument(_)) {
+            if clipping && let Some(blend) = steps_as_keys(n, steps) {
+                *n = Arc::new(blend);
+            }
+            if clipping && let Some(frame) = n.placed_frame() {
+                *n = Arc::new(frame);
+            } else if matches!(n.kind, NodeKind::PlacedDocument(_)) {
                 let mut g = crate::live::expanded_group_hooks(n, crate::live::Hooks { symbols: Some(doc), ..Default::default() });
                 g.appearance = n.appearance.clone();
+                g.appearance.effects = n.effects_as_group();
                 *n = Arc::new(g);
             }
             // The art shown may hold placed documents too.
             let n = Arc::make_mut(n);
             if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
-                update(&mut m.art, doc);
+                update(&mut m.art, doc, false, steps);
             }
-            for c in n.children_mut().into_iter().flatten() {
-                update(c, doc);
+            let clips = n.clips();
+            for (i, c) in n.children_mut().into_iter().flatten().enumerate() {
+                // A clip group gives its clipping path to the region around it, and keeps the art it clips.
+                update(c, doc, if clips { i == 0 } else { clipping }, steps);
             }
         }
         if self.has_placed() {
             let doc = self.clone();
+            let mut steps = Steps { next_id: doc.peek_next_id(), objects: crate::live::MAX_GENERATED };
             for root in roots_mut(self) {
-                update(root, &doc);
+                update(root, &doc, false, &mut steps);
+            }
+            self.drop_unshown_unsliced_copies();
+            self.store_mounted_symbol_placement();
+            // The groups use the resources and swatches that were mounted, so they are the document's own.
+            self.placed_reads.mounted = Default::default();
+            self.placed_reads.private_swatches = Default::default();
+            self.raise_next_id(steps.next_id);
+        }
+    }
+
+    /// Stores the 9-slice guides and natural sizes that the symbols of placed files are mounted with
+    /// as those of the document's own symbols, which a save writes.
+    fn store_mounted_symbol_placement(&mut self) {
+        let held: HashSet<String> = self.symbols.iter().filter(|s| s.name.starts_with(RESOURCE_PREFIX)).map(|s| s.name.clone()).collect();
+        let guides = self.placed_reads.symbol_guides.clone();
+        for (name, guides) in guides.iter().filter(|(name, _)| held.contains(*name)) {
+            self.set_symbol_nine_slice(name, Some(*guides));
+        }
+        let sizes = self.placed_reads.symbol_sizes.clone();
+        for (name, size) in sizes.iter().filter(|(name, _)| held.contains(*name)) {
+            let stored = self.unknown.entry(crate::SYMBOL_SIZES.to_string()).or_insert_with(|| serde_json::json!({}));
+            if let Some(stored) = stored.as_object_mut() {
+                stored.insert(name.clone(), size.clone());
             }
         }
+    }
+
+    /// Drops the symbols' copies without 9-slice guides ([`Self::is_unsliced_copy`]) that no art of
+    /// the document shows.
+    fn drop_unshown_unsliced_copies(&mut self) {
+        if self.placed_reads.unsliced_symbols.is_empty() {
+            return;
+        }
+        let (copies, symbols): (Vec<_>, Vec<_>) = std::mem::take(&mut self.symbols).into_iter().partition(|s| self.is_unsliced_copy(&s.name));
+        self.symbols = symbols;
+        let art: BTreeMap<&str, &Arc<Node>> = copies.iter().map(|s| (s.name.as_str(), &s.art)).collect();
+        let mut shown = BTreeSet::new();
+        let mut left: Vec<&Arc<Node>> = roots(self).collect();
+        while let Some(n) = left.pop() {
+            shown_symbols(n, &mut |name| {
+                if let Some((&name, &art)) = art.get_key_value(name)
+                    && shown.insert(name)
+                {
+                    left.push(art);
+                }
+            });
+        }
+        let kept: Vec<Symbol> = copies.iter().filter(|s| shown.contains(s.name.as_str())).cloned().collect();
+        self.symbols.extend(kept);
     }
 
     /// Placed documents whose key is in `keys` replaced by images of their previews (for output
@@ -635,9 +779,50 @@ pub struct ReadDocument {
     /// `art` with the swatch links it takes in the document that shows it, where they differ
     /// ([`PlacedSwatchLinks`]). `art` is drawn with the swatches of `doc`.
     linked: Option<Arc<Node>>,
+    named: NamedResources,
+}
+
+/// The resources of a read file under the names its placed art asks for ([`RESOURCE_PREFIX`]), made
+/// the first time they are needed ([`ReadDocument::named_resources`]). They are made from the read's
+/// other fields: two reads are equal whether or not they are made, and a clone makes its own. The
+/// second are made while [`BrushOwners`] is alive: the brushed strokes in them name the file.
+#[derive(Default)]
+struct NamedResources([OnceLock<Arc<Document>>; 2]);
+
+impl Clone for NamedResources {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PartialEq for NamedResources {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for NamedResources {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("NamedResources").field(&self.0.each_ref().map(|made| made.get().is_some())).finish()
+    }
 }
 
 impl ReadDocument {
+    /// A document holding only this file's resources, under the names that the art of a placed
+    /// document of `key` asks for. For the key this read was made for they are made once, so the
+    /// art of its symbols and patterns keeps its `Arc`s from frame to frame.
+    fn named_resources(&self, key: &str) -> Arc<Document> {
+        let make = || {
+            let mut d = Document::new(1.0, 1.0);
+            d.layers.clear();
+            d.swatches.clear();
+            d.swatch_groups.clear();
+            add_resources(&mut d, &self.doc, key, &prefix(key));
+            Arc::new(d)
+        };
+        if key == self.key { self.named.0[usize::from(names_brush_owners())].get_or_init(make).clone() } else { make() }
+    }
+
     /// The art to put in the document that shows the file, in place of the placed document.
     fn expanded_art(&self) -> &Node {
         self.linked.as_ref().unwrap_or(&self.art)
@@ -686,7 +871,16 @@ impl Document {
     /// Keep this read with the output document. Its source bytes and resolved child art stay
     /// together even when another instance of the same file is read elsewhere.
     pub fn keep_placed_read(&mut self, p: &PlacedDocument, bytes: Arc<Vec<u8>>, (doc, art, frame): (Document, Node, Rect)) {
-        let read = ReadDocument { key: p.key.clone(), preview: false, bytes, frame, art: Arc::new(art), doc: Arc::new(doc), linked: None };
+        let read = ReadDocument {
+            key: p.key.clone(),
+            preview: false,
+            bytes,
+            frame,
+            art: Arc::new(art),
+            doc: Arc::new(doc),
+            linked: None,
+            named: Default::default(),
+        };
         Arc::make_mut(&mut self.prepared_placed).insert(p.key.clone(), Arc::new(read));
     }
 
@@ -694,6 +888,24 @@ impl Document {
     /// sublayers they hold: editable copies are made from them ([`Self::with_editable_placed_art`]).
     pub fn keep_editable_read(&mut self, doc: Document, art: Arc<Node>) {
         self.editable_read = Some((Arc::new(doc), art));
+    }
+
+    /// This document of a placed file's read and the art it shows, `art`, as the file's own Don't
+    /// Fill Open Paths draws them ([`Self::with_open_fills_hidden`]). When that takes fills away, the
+    /// document keeps the art with them for editable copies ([`Self::keep_editable_read`]).
+    pub fn read_with_open_fills_hidden(self, art: Node) -> (Document, Node) {
+        let shown = match self.with_open_fills_hidden() {
+            std::borrow::Cow::Borrowed(_) => None,
+            std::borrow::Cow::Owned(drawn) => {
+                let shown = drawn.with_open_fills_hidden_in(&art).into_owned();
+                Some((drawn, shown))
+            }
+        };
+        let Some((mut drawn, shown)) = shown else { return (self, art) };
+        if drawn.editable_read.is_none() {
+            drawn.keep_editable_read(self, Arc::new(art));
+        }
+        (drawn, shown)
     }
 
     /// Make this output document's verified reads available while measuring and drawing it.
@@ -712,11 +924,58 @@ impl Document {
         });
         PlacedReadScope(PREPARED.with(|reads| reads.replace(Some(prepared))), std::marker::PhantomData)
     }
+
+    /// The art of placed document `p` of this document read from its file: the read this output
+    /// document keeps, else the file's bytes read now. `None` when only the preview can be had.
+    pub fn read_placed_file(&self, p: &PlacedDocument) -> Option<Arc<ReadDocument>> {
+        if let Some((read, _)) = self.placed_reads.get(&p.key) {
+            return read.clone().filter(|e| !e.preview);
+        }
+        if let Some(read) = prepared_read(&p.key, None).or_else(|| self.prepared_placed.get(&p.key).cloned()) {
+            return (!read.preview).then_some(read);
+        }
+        read(p, &full_bytes(p, self.images.get(&p.key)?)?)
+    }
+
+    /// Keep the reads that the file of `read` has for the placed documents in its art, which joined
+    /// this document, here and in the scope in use ([`Self::use_prepared_placed_reads`]), and which
+    /// of the file's images are saved previews. `renamed`: the keys that changed when the art
+    /// joined, each with its new one. Reads of the same key that are there already stay.
+    pub fn keep_placed_reads_of(&mut self, read: &ReadDocument, renamed: &BTreeMap<String, String>) {
+        let images = &self.images;
+        // A file's image that no art uses did not join, and its key can be another image's here.
+        let joined = |keys: &BTreeSet<String>| {
+            let joined = keys.iter().filter_map(|key| {
+                let here = renamed.get(key).unwrap_or(key);
+                (images.get(here)? == read.doc.images.get(key)?).then(|| here.clone())
+            });
+            joined.collect::<Vec<_>>()
+        };
+        self.placed_preview_keys.extend(joined(&read.doc.placed_preview_keys));
+        self.placed_preview_read_limit.extend(joined(&read.doc.placed_preview_read_limit));
+        self.image_preview_read_limit.extend(joined(&read.doc.image_preview_read_limit));
+        let inner = &read.doc.prepared_placed;
+        if inner.is_empty() {
+            return;
+        }
+        let add = |reads: &mut PreparedReads| {
+            let reads = Arc::make_mut(reads);
+            for (key, e) in inner.iter() {
+                reads.entry(renamed.get(key).unwrap_or(key).clone()).or_insert_with(|| e.clone());
+            }
+        };
+        add(&mut self.prepared_placed);
+        PREPARED.with_borrow_mut(|scope| {
+            if let Some(scope) = scope {
+                add(&mut scope.verified);
+            }
+        });
+    }
 }
 
-fn prepared_read(p: &PlacedDocument, bytes: Option<&Arc<Vec<u8>>>) -> Option<Arc<ReadDocument>> {
+fn prepared_read(key: &str, bytes: Option<&Arc<Vec<u8>>>) -> Option<Arc<ReadDocument>> {
     PREPARED.with_borrow(|reads| {
-        prepared_entry(&reads.as_ref()?.verified, &p.key, MAX_DEPTH).filter(|e| bytes.is_none_or(|b| Arc::ptr_eq(b, &e.bytes))).cloned()
+        prepared_entry(&reads.as_ref()?.verified, key, MAX_DEPTH).filter(|e| bytes.is_none_or(|b| Arc::ptr_eq(b, &e.bytes))).cloned()
     })
 }
 
@@ -733,6 +992,7 @@ fn prepared_entry<'a>(reads: &'a PreparedReads, key: &str, depth: usize) -> Opti
 
 type PlacementFiles = BTreeMap<String, Option<Arc<ReadDocument>>>;
 type MountedBrushArt = BTreeMap<String, BTreeMap<String, (String, Vec<Node>)>>;
+type MountedSwatchLinks = BTreeMap<String, Arc<PlacedSwatchLinks>>;
 /// Placement dependencies of resources owned by a higher layer, such as stored brushes.
 pub type PlacementDependencies = fn(&Document, &[&Node]) -> Vec<PlacedDocument>;
 
@@ -740,13 +1000,31 @@ pub type PlacementDependencies = fn(&Document, &[&Node]) -> Vec<PlacedDocument>;
 pub(crate) struct PlacedReads {
     files: Arc<PlacementFiles>,
     pub(crate) symbol_sizes: Arc<BTreeMap<String, serde_json::Value>>,
+    pub(crate) symbol_guides: Arc<BTreeMap<String, SymbolNineSlice>>,
+    unsliced_symbols: Arc<BTreeSet<String>>,
     brush_art: Arc<MountedBrushArt>,
     brush_dependencies: Option<PlacementDependencies>,
+    /// The reads whose resources [`Document::with_read_resources`] added, by placement key.
+    named: Arc<BTreeMap<String, Arc<ReadDocument>>>,
+    mounted: Arc<MountedNames>,
     /// The document's own swatches by name before mounting, when mounted art links to the
     /// definitions of its file ([`Document::separate_placed_swatches`]).
     own_swatches: Option<Arc<BTreeMap<String, Swatch>>>,
     /// The files' definitions keyed by their private names, with their original names in the swatches.
     private_swatches: Arc<BTreeMap<String, Swatch>>,
+    /// How the art of each mounted file links to swatches, by placement, when
+    /// [`Document::separate_placed_swatches`] tells them apart.
+    swatch_links: Arc<MountedSwatchLinks>,
+}
+
+/// The names of the resources that mounting placed documents added to a prepared document. A
+/// document can hold resources of its own whose names start with [`RESOURCE_PREFIX`] too: a save
+/// for a version before placed documents writes the art they show with such names.
+#[derive(Clone, Default)]
+struct MountedNames {
+    symbols: BTreeSet<String>,
+    patterns: BTreeSet<String>,
+    images: BTreeSet<String>,
 }
 
 /// How the colors of a placed file's art link to swatches in the document that shows it: a link
@@ -841,7 +1119,7 @@ impl PlacedReads {
 }
 
 #[derive(Clone)]
-pub struct PlacedBrushIdentity(Arc<PlacementFiles>, Arc<MountedBrushArt>);
+pub struct PlacedBrushIdentity(Arc<PlacementFiles>, Arc<MountedBrushArt>, Arc<MountedSwatchLinks>);
 
 impl PlacedBrushIdentity {
     fn reads(&self) -> impl Iterator<Item = (&str, Option<*const ReadDocument>)> {
@@ -852,6 +1130,7 @@ impl PlacedBrushIdentity {
 impl PartialEq for PlacedBrushIdentity {
     fn eq(&self, other: &Self) -> bool {
         (Arc::ptr_eq(&self.1, &other.1) || (self.1.is_empty() && other.1.is_empty()))
+            && (Arc::ptr_eq(&self.2, &other.2) || (self.2.is_empty() && other.2.is_empty()))
             && (Arc::ptr_eq(&self.0, &other.0) || (self.0.len() == other.0.len() && self.reads().eq(other.reads())))
     }
 }
@@ -861,6 +1140,7 @@ impl Eq for PlacedBrushIdentity {}
 impl std::hash::Hash for PlacedBrushIdentity {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         (!self.1.is_empty()).then_some(Arc::as_ptr(&self.1)).hash(state);
+        (!self.2.is_empty()).then_some(Arc::as_ptr(&self.2)).hash(state);
         self.0.len().hash(state);
         for read in self.reads() {
             read.hash(state);
@@ -950,7 +1230,7 @@ pub fn read(p: &PlacedDocument, bytes: &Arc<Vec<u8>>) -> Option<Arc<ReadDocument
     if PREVIEWS_ONLY.with(std::cell::Cell::get) {
         return None;
     }
-    if let Some(e) = prepared_read(p, Some(bytes)).or_else(|| cache().get(&p.key, false, Some(bytes))) {
+    if let Some(e) = prepared_read(&p.key, Some(bytes)).or_else(|| cache().get(&p.key, false, Some(bytes))) {
         return Some(e);
     }
     let loader = LOADER.get()?;
@@ -963,6 +1243,7 @@ pub fn read(p: &PlacedDocument, bytes: &Arc<Vec<u8>>) -> Option<Arc<ReadDocument
         art: Arc::new(art),
         doc: Arc::new(doc),
         linked: None,
+        named: Default::default(),
     });
     let mut cache = cache();
     crate::cancel::check().ok()?;
@@ -972,17 +1253,22 @@ pub fn read(p: &PlacedDocument, bytes: &Arc<Vec<u8>>) -> Option<Arc<ReadDocument
 
 /// Read the saved preview, whether its bytes are stored directly or beside the full file.
 pub fn read_saved_preview(p: &PlacedDocument, blob: &ImageBlob) -> Option<Arc<ReadDocument>> {
-    let preview = if blob.is_proxy() { &blob.bytes } else { blob.proxy.as_ref()? };
-    read_preview(p, preview)
+    read_preview(&p.key, p.natural(), saved_preview(blob)?)
 }
 
-/// `p`'s preview (`bytes`) read as art: one image filling the box.
-fn read_preview(p: &PlacedDocument, bytes: &Arc<Vec<u8>>) -> Option<Arc<ReadDocument>> {
-    if let Some(e) = cache().get(&p.key, true, Some(bytes)) {
+/// The bytes of the preview saved in `blob`, stored directly or beside the full file.
+fn saved_preview(blob: &ImageBlob) -> Option<&Arc<Vec<u8>>> {
+    if blob.is_proxy() { Some(&blob.bytes) } else { blob.proxy.as_ref() }
+}
+
+/// The preview (`bytes`) of the placed file of `key` read as art: one image filling a box the size
+/// of `frame`.
+fn read_preview(key: &str, frame: Rect, bytes: &Arc<Vec<u8>>) -> Option<Arc<ReadDocument>> {
+    if let Some(e) = cache().get(key, true, Some(bytes)) {
         return Some(e);
     }
     let (w, h) = image_size(bytes).filter(|(w, h)| *w > 0 && *h > 0)?;
-    let frame = p.natural();
+    let frame = Rect::new(0.0, 0.0, frame.width(), frame.height());
     let mut doc = Document::new(frame.width().max(1.0), frame.height().max(1.0));
     doc.layers.clear();
     doc.swatches.clear();
@@ -993,13 +1279,14 @@ fn read_preview(p: &PlacedDocument, bytes: &Arc<Vec<u8>>) -> Option<Arc<ReadDocu
     let im = ImageObject { key: "preview".into(), width: w, height: h, xf, link: None, placement: Default::default(), pixels: None };
     let art = Node::new(art_id(), NodeKind::Group { children: vec![Arc::new(Node::new(art_id(), NodeKind::Image(Box::new(im))))], clip: false });
     let e = Arc::new(ReadDocument {
-        key: p.key.clone(),
+        key: key.to_string(),
         preview: true,
         bytes: bytes.clone(),
         frame,
         art: Arc::new(art),
         doc: Arc::new(doc),
         linked: None,
+        named: Default::default(),
     });
     let mut cache = cache();
     crate::cancel::check().ok()?;
@@ -1037,18 +1324,57 @@ pub fn crossed() -> bool {
     CROSSED.with(Cell::get)
 }
 
+thread_local! {
+    /// Whether [`PlacedDocument::art`] names the file of each brushed stroke on this thread
+    /// ([`BrushOwners`]).
+    static BRUSH_OWNERS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether [`BrushOwners`] is alive on this thread.
+pub(crate) fn names_brush_owners() -> bool {
+    BRUSH_OWNERS.with(Cell::get)
+}
+
+/// While alive, the brushed strokes in the art that [`PlacedDocument::art`] gives on this thread,
+/// and in the symbols and patterns added for it ([`FileArt::resources`]), name the placement whose
+/// file holds their brush ([`crate::StrokeLayer::brush_placement`]), and
+/// [`Document::placed_brush_owner`] gives that file; once dropped, the setting before it applies
+/// again. A renderer holds one while it draws or measures, so that the art effects and live objects
+/// make of a placed document is drawn with the brushes of its file.
+/// A document that a renderer draws after [`Document::with_placed_art`] is prepared with a guard
+/// alive as well, so that the strokes in its mounted symbols and patterns name their file.
+#[must_use]
+pub struct BrushOwners(bool);
+
+impl BrushOwners {
+    pub fn name() -> Self {
+        Self(BRUSH_OWNERS.with(|b| b.replace(true)))
+    }
+}
+
+impl Drop for BrushOwners {
+    fn drop(&mut self) {
+        BRUSH_OWNERS.with(|b| b.set(self.0));
+    }
+}
+
 /// `p`'s file as read already (else its preview's), without reading it.
 pub fn read_cached(p: &PlacedDocument) -> Option<Arc<ReadDocument>> {
+    read_cached_key(&p.key)
+}
+
+/// [`read_cached`] for the placed document of `key`.
+fn read_cached_key(key: &str) -> Option<Arc<ReadDocument>> {
     // Vector output can only expand art whose resources its collection pass mounted.
     if let Some(read) = PREPARED.with_borrow(|reads| {
         let collected = reads.as_ref()?.collected.as_ref()?;
-        Some(collected.get(&p.key).cloned().flatten())
+        Some(collected.get(key).cloned().flatten())
     }) {
         return read;
     }
-    prepared_read(p, None).or_else(|| {
+    prepared_read(key, None).or_else(|| {
         let mut c = cache();
-        c.get(&p.key, false, None).or_else(|| c.get(&p.key, true, None))
+        c.get(key, false, None).or_else(|| c.get(key, true, None))
     })
 }
 
@@ -1056,13 +1382,22 @@ pub fn read_cached(p: &PlacedDocument) -> Option<Arc<ReadDocument>> {
 /// A preview has different bytes and is deliberately excluded. Callers must sample the preview
 /// stored in their own document when this lookup misses, rather than reuse an unchecked preview.
 pub fn read_cached_file(p: &PlacedDocument, bytes: &Arc<Vec<u8>>) -> Option<Arc<ReadDocument>> {
-    prepared_read(p, Some(bytes)).or_else(|| cache().get(&p.key, false, Some(bytes)))
+    prepared_read(&p.key, Some(bytes)).or_else(|| cache().get(&p.key, false, Some(bytes)))
 }
 
 /// Keep `read` (what [`Loader`] gives), just read from `bytes` for `p` (when it was placed), so
 /// drawing it doesn't read it again.
 pub fn prime(p: &PlacedDocument, bytes: Arc<Vec<u8>>, (doc, art, frame): (Document, Node, Rect)) {
-    cache().insert(Arc::new(ReadDocument { key: p.key.clone(), preview: false, bytes, frame, art: Arc::new(art), doc: Arc::new(doc), linked: None }));
+    cache().insert(Arc::new(ReadDocument {
+        key: p.key.clone(),
+        preview: false,
+        bytes,
+        frame,
+        art: Arc::new(art),
+        doc: Arc::new(doc),
+        linked: None,
+        named: Default::default(),
+    }));
 }
 
 /// The id the read art's own nodes take (their object's, once expanded).
@@ -1090,6 +1425,14 @@ pub fn rename(n: &mut Node, prefix: &str) {
 /// Qualify a mounted brush's resource references and assign its file as their brush owner.
 pub fn rename_with_brushes(n: &mut Node, key: &str) {
     rename_resources(n, &prefix(key), Some(key));
+}
+
+/// Whether `n` refers to an image, a symbol, a pattern, a placed file or another resource that
+/// [`rename`] names.
+pub fn uses_resources(n: &Node) -> bool {
+    let mut renamed = n.clone();
+    rename(&mut renamed, RESOURCE_PREFIX);
+    renamed != *n
 }
 
 fn rename_resources(n: &mut Node, prefix: &str, brush_owner: Option<&str>) {
@@ -1146,6 +1489,39 @@ fn rename_resources(n: &mut Node, prefix: &str, brush_owner: Option<&str>) {
     });
 }
 
+/// The name of the copy without 9-slice guides ([`show_unsliced`]) of a file's symbol `name`, whose
+/// resources are under `prefix`.
+fn unsliced_name(prefix: &str, name: &str) -> String {
+    format!("{}.unsliced/{name}", prefix.strip_suffix('/').unwrap_or(prefix))
+}
+
+/// Points the instances of the symbols `sliced` of a file, inline ones included, at the copies
+/// without 9-slice guides. The names in `n` are under `prefix`.
+fn point_at_unsliced(n: &mut Node, sliced: &HashSet<&str>, prefix: &str) {
+    let rename = |symbol: &mut String| {
+        if let Some(name) = symbol.strip_prefix(prefix).filter(|name| sliced.contains(name)) {
+            *symbol = unsliced_name(prefix, name);
+        }
+    };
+    each_mut(n, &mut |n| match &mut n.kind {
+        NodeKind::SymbolInstance { symbol, .. } => rename(symbol),
+        NodeKind::Text(t) => t.runs.iter_mut().filter_map(|r| r.inline.as_mut()).for_each(|i| rename(&mut i.symbol)),
+        _ => {}
+    });
+}
+
+/// Makes the instances in `art` of a file `doc`, its names under `prefix`, show their symbols
+/// without 9-slice guides when placing it by `xf` scales it.
+fn show_unsliced(art: &mut Node, doc: &Document, xf: Affine, prefix: &str) {
+    if keeps_slices(xf) {
+        return;
+    }
+    let sliced = doc.symbols_with_slices();
+    if !sliced.is_empty() {
+        point_at_unsliced(art, &sliced, prefix);
+    }
+}
+
 /// Most placed documents [`Document::with_placed_art`] reads for one export, nested ones included.
 pub const MAX_PLACED_READS: usize = 256;
 
@@ -1159,7 +1535,8 @@ impl Document {
     /// when only the preview is stored, else the preview), and the resources their art uses added
     /// under names of their own ([`RESOURCE_PREFIX`]); the same for the placed documents in that
     /// art, up to [`MAX_DEPTH`] deep. Borrowed when there is none. (The renderer draws them from
-    /// [`read`] instead.)
+    /// [`read`] instead, and the art that effects and live objects make of them with
+    /// [`crate::SymbolBoxes::placed_resources`].)
     pub fn with_placed_art(&self) -> Cow<'_, Document> {
         self.collect_placed_art(Some(MAX_PLACED_READS), None, false).0
     }
@@ -1168,6 +1545,76 @@ impl Document {
     /// its resources: what [`Self::placed_as_groups`] makes editable groups from.
     pub fn with_editable_placed_art(&self) -> Cow<'_, Document> {
         self.collect_placed_art(Some(MAX_PLACED_READS), None, true).0
+    }
+
+    /// This document with the resources of its placed files that are read already, under the names
+    /// their art asks for once expanded ([`RESOURCE_PREFIX`]), without reading a file: what the art
+    /// that an effect or a live object makes of a placed document is drawn with. The files placed in
+    /// those files, and read already, are included up to [`MAX_DEPTH`] deep, at most
+    /// [`MAX_PLACED_READS`] of them; those past either limit show their saved previews in the copy,
+    /// or nothing without one, as in [`Self::with_placed_art`]. `None` when no resources are
+    /// missing. A document whose placed files are mounted for output ([`Self::with_placed_art`])
+    /// holds their resources.
+    pub(crate) fn with_read_resources(&self) -> Option<Document> {
+        if self.images.is_empty() || self.placed_reads.brush_dependencies.is_some() {
+            return None;
+        }
+        let mut out: Option<Document> = None;
+        // Each pass finds the files placed in those the pass before it added.
+        let mut nested = 0;
+        for _ in 0..=MAX_DEPTH {
+            let d = out.as_ref().unwrap_or(self);
+            let mut found = vec![];
+            for key in read_keys(d) {
+                if d.prepared_placement(&key) || d.placed_reads.named.contains_key(&key) {
+                    continue;
+                }
+                let Some(read) = read_cached_key(&key) else { continue };
+                let depth = nesting(&key);
+                let limited = !read.preview && (depth >= MAX_DEPTH || (depth > 0 && nested >= MAX_PLACED_READS));
+                nested += usize::from(depth > 0 && !read.preview && !limited);
+                found.push((key, read, limited));
+            }
+            if found.is_empty() {
+                break;
+            }
+            let d = out.get_or_insert_with(|| self.clone());
+            for (key, mut read, limited) in found {
+                if limited {
+                    // What its art is made from as well ([`PlacedDocument::art_read`]).
+                    let preview = d.images.get(&key).and_then(|blob| read_preview(&key, read.frame, saved_preview(blob)?));
+                    Arc::make_mut(&mut d.placed_reads.files).insert(key.clone(), preview.clone());
+                    let Some(preview) = preview else { continue };
+                    read = preview;
+                }
+                // Named already, so added under the names they have.
+                add_resources(d, &read.named_resources(&key), &key, "");
+                Arc::make_mut(&mut d.placed_reads.named).insert(key, read);
+            }
+        }
+        out
+    }
+
+    /// The effective reads selected for files nested under `key` in the mounted resources.
+    /// Each nesting level adds a resource prefix, and each parent's key ends with a slash.
+    /// Explicit entries in `files` take precedence, including missing reads at the limits.
+    pub fn nested_resource_reads(&self, key: &str) -> impl Iterator<Item = (&str, Option<Arc<ReadDocument>>)> {
+        let mut nested_prefix = prefix(key);
+        (nesting(key)..MAX_DEPTH).flat_map(move |_| {
+            let keys: BTreeSet<&String> = self
+                .placed_reads
+                .named
+                .range(nested_prefix.clone()..)
+                .map(|(k, _)| k)
+                .take_while(|k| k.starts_with(&nested_prefix))
+                .chain(self.placed_reads.files.range(nested_prefix.clone()..).map(|(k, _)| k).take_while(|k| k.starts_with(&nested_prefix)))
+                .collect();
+            nested_prefix.insert_str(0, RESOURCE_PREFIX);
+            keys.into_iter().map(move |k| {
+                let read = self.placed_reads.files.get(k).cloned().unwrap_or_else(|| self.placed_reads.named.get(k).cloned());
+                (k.as_str(), read)
+            })
+        })
     }
 
     /// Prepare artwork for bitmap print warning inspection. The returned flag indicates that
@@ -1320,6 +1767,7 @@ impl Document {
                 self.swatches.retain(|w| !private.contains_key(&w.name));
                 self.swatches.extend(private.iter().map(|(name, w)| Swatch { name: name.clone(), ..w.clone() }));
                 Arc::make_mut(&mut self.placed_reads.private_swatches).extend(private);
+                Arc::make_mut(&mut self.placed_reads.swatch_links).insert(p.key.clone(), Arc::new(links));
             }
             if limited && e.preview {
                 self.placed_preview_read_limit.insert(format!("{namespace}preview"));
@@ -1367,6 +1815,12 @@ impl Document {
         self.placed_reads.files.get(&p.key)?.as_ref()
     }
 
+    /// The art of the file this prepared document read under `key`, and what the names that art
+    /// uses start with in this document.
+    pub(crate) fn mounted_art(&self, key: &str) -> Option<(&Arc<Node>, String)> {
+        Some((&self.placed_reads.files.get(key)?.as_ref()?.art, prefix(key)))
+    }
+
     /// Whether placement preparation visited this key, even if the file could not be read.
     pub fn prepared_placement(&self, key: &str) -> bool {
         self.placed_reads.files.contains_key(key)
@@ -1378,10 +1832,34 @@ impl Document {
         scoped.into_iter().flat_map(|files| files.iter()).filter_map(|(key, read)| Some((key.as_str(), read.as_ref()?.doc.as_ref())))
     }
 
-    /// The source document of a mounted brush.
-    pub fn placed_brush_owner(&self, key: &str) -> Option<&Document> {
-        self.placed_reads.brush_dependencies?;
-        Some(&self.placed_reads.files.get(key)?.as_ref()?.doc)
+    /// The document that holds the brushes of the art placed under `key`: that of the file mounted
+    /// here, or, when none was mounted under `key`, that of the read whose resources this document
+    /// holds, else that of the file as read already: the read [`PlacedDocument::art_read`] gives.
+    pub fn placed_brush_owner(&self, key: &str) -> Option<Arc<Document>> {
+        let read = match self.placed_reads.files.get(key) {
+            Some(read) => read.clone(),
+            None => self.placed_reads.named.get(key).cloned().or_else(|| read_cached_key(key)),
+        };
+        Some(read?.doc.clone())
+    }
+
+    /// Whether this document holds the resources of the file placed under `key` under the names its
+    /// art asks for ([`RESOURCE_PREFIX`]).
+    pub fn holds_placed_resources(&self, key: &str) -> bool {
+        let prefix = prefix(key);
+        self.prepared_placement(key)
+            || self.placed_reads.named.contains_key(key)
+            || self.symbols.iter().any(|s| s.name.starts_with(&prefix))
+            || self.patterns.iter().any(|p| p.name.starts_with(&prefix))
+            || self.images.range(prefix.clone()..).next().is_some_and(|(k, _)| k.starts_with(&prefix))
+    }
+
+    /// Link the colors of `art`, the art of a brush of the file placed under `key`, as the other art
+    /// of that file links here ([`Self::separate_placed_swatches`]).
+    pub fn relink_mounted_brush_art(&self, key: &str, art: &mut Node) {
+        if let Some(links) = self.placed_reads.swatch_links.get(key) {
+            crate::swatches::map_node_solid_paints(art, &mut |_, link, _| links.relink(link));
+        }
     }
 
     /// Replace the scoped art of one mounted brush for this prepared document.
@@ -1405,23 +1883,63 @@ impl Document {
         }
     }
 
+    /// Copy a symbol's natural size and 9-slice guides to a transient resource name.
+    pub fn copy_symbol_placement(&mut self, source: &Document, from: &str, to: &str) {
+        self.copy_symbol_natural_size(source, from, to);
+        if let Some(guides) = source.symbol_nine_slice(from) {
+            Arc::make_mut(&mut self.placed_reads.symbol_guides).insert(to.to_owned(), guides);
+        }
+    }
+
+    /// Whether symbol `name` is the copy without 9-slice guides of a placed document's symbol, which
+    /// [`Self::with_placed_art`] adds whether an instance shows it or not.
+    pub fn is_unsliced_copy(&self, name: &str) -> bool {
+        self.placed_reads.unsliced_symbols.contains(name)
+    }
+
     /// Identity of the mounted brush library, shared by clones with the same reads.
     pub fn mounted_brush_identity(&self) -> Option<PlacedBrushIdentity> {
         self.placed_reads.brush_dependencies?;
-        Some(PlacedBrushIdentity(self.placed_reads.files.clone(), self.placed_reads.brush_art.clone()))
+        let reads = &self.placed_reads;
+        Some(PlacedBrushIdentity(reads.files.clone(), reads.brush_art.clone(), reads.swatch_links.clone()))
     }
 
     /// Drop the resources [`Self::with_placed_art`] added under its names (what a save leaves out).
+    /// The document's own resources stay, those under such names included.
     pub fn drop_placed_resources(&mut self) {
         self.swatches.retain(|s| !self.placed_reads.private_swatches.contains_key(&s.name));
-        self.placed_reads = PlacedReads::default();
-        self.symbols.retain(|s| !s.name.starts_with(RESOURCE_PREFIX));
-        self.patterns.retain(|p| !p.name.starts_with(RESOURCE_PREFIX));
-        self.images.retain(|k, _| !k.starts_with(RESOURCE_PREFIX));
+        let mounted = std::mem::take(&mut self.placed_reads).mounted;
+        self.symbols.retain(|s| !mounted.symbols.contains(&s.name));
+        self.patterns.retain(|p| !mounted.patterns.contains(&p.name));
+        self.images.retain(|k, _| !mounted.images.contains(k));
         self.placed_preview_keys.retain(|k| !k.starts_with(RESOURCE_PREFIX));
         self.placed_preview_read_limit.retain(|k| !k.starts_with(RESOURCE_PREFIX));
         self.image_preview_read_limit.retain(|k| !k.starts_with(RESOURCE_PREFIX));
     }
+}
+
+/// The keys of the images of `d` that can be placed files read already.
+fn read_keys(d: &Document) -> BTreeSet<String> {
+    let mut keys: BTreeSet<String> = cache().entries.keys().filter(|(k, _)| d.images.contains_key(k)).map(|(k, _)| k.clone()).collect();
+    PREPARED.with_borrow(|reads| {
+        if let Some(reads) = reads {
+            keys.extend(reads.verified.keys().filter(|k| d.images.contains_key(*k)).cloned());
+            // A file placed in a prepared file is found by its name in this document.
+            let nested = d.images.range(RESOURCE_PREFIX.to_string()..).map(|(k, _)| k).take_while(|k| k.starts_with(RESOURCE_PREFIX));
+            keys.extend(nested.filter(|k| prepared_entry(&reads.verified, k, MAX_DEPTH).is_some()).cloned());
+        }
+    });
+    keys
+}
+
+/// How many placed files the file of `key` is placed in.
+fn nesting(mut key: &str) -> usize {
+    let mut n = 0;
+    while let Some(outer) = key.strip_prefix(RESOURCE_PREFIX) {
+        key = outer;
+        n += 1;
+    }
+    n
 }
 
 /// `read` with [`ReadDocument::expanded_art`] linked by `links`; the same read when no link changes.
@@ -1433,11 +1951,13 @@ fn relinked(read: Arc<ReadDocument>, links: &PlacedSwatchLinks) -> Arc<ReadDocum
     }
 }
 
-/// The colors of the symbols and patterns `d` holds under `prefix` linked by `links`. Those of a
-/// document placed in that file are under `placed:<prefix><key>/`, which does not start with
-/// `prefix`: they take the links of their own file.
+/// The colors of the symbols and patterns `d` holds under `prefix` linked by `links`, those of the
+/// symbols' copies without 9-slice guides ([`show_unsliced`]) included. Those of a document placed
+/// in that file are under `placed:<prefix><key>/`, which does not start with `prefix`: they take the
+/// links of their own file.
 pub fn relink_resources(d: &mut Document, prefix: &str, links: &PlacedSwatchLinks) {
-    let symbols = d.symbols.iter_mut().filter(|s| s.name.starts_with(prefix)).map(|s| &mut s.art);
+    let unsliced = unsliced_name(prefix, "");
+    let symbols = d.symbols.iter_mut().filter(|s| s.name.starts_with(prefix) || s.name.starts_with(&unsliced)).map(|s| &mut s.art);
     let tiles = d.patterns.iter_mut().filter(|p| p.name.starts_with(prefix)).flat_map(|p| &mut p.art);
     for art in symbols.chain(tiles) {
         crate::swatches::map_shared_solid_paints(art, &mut |_, link, _| links.relink(link));
@@ -1445,28 +1965,65 @@ pub fn relink_resources(d: &mut Document, prefix: &str, links: &PlacedSwatchLink
 }
 
 /// The resources of `src` (a read file's) added to `d` under `prefix`: symbols, patterns, images;
-/// swatches by name, when `d` has none of that name.
+/// swatches by name, when `d` has none of that name. The brushed strokes in the symbols and patterns
+/// name `key` where those of the placed art do ([`PlacedDocument::art_read`]). The symbols with
+/// 9-slice guides, and those that show them, get a copy without guides for art placed at another
+/// scale ([`show_unsliced`]). A document that a save as groups of art made can hold the symbols
+/// without those copies ([`Document::placed_as_groups`]). With an empty `prefix` they keep their
+/// names and brushes, the copies in `src` are the ones added, and the art of the symbols and patterns
+/// is shared with `src`.
 fn add_resources(d: &mut Document, src: &Document, key: &str, prefix: &str) {
-    let brush_owner = d.placed_reads.brush_dependencies.is_some().then_some(key);
+    let brush_owner = (d.placed_reads.brush_dependencies.is_some() || names_brush_owners()).then_some(key);
+    let rename = |n: &mut Arc<Node>| {
+        if !prefix.is_empty() {
+            rename_resources(Arc::make_mut(n), prefix, brush_owner);
+        }
+    };
+    // Every name added starts with [`RESOURCE_PREFIX`].
+    let taken = |name: &str| name.starts_with(RESOURCE_PREFIX).then(|| name.to_string());
+    let mut symbols: HashSet<String> = d.symbols.iter().filter_map(|s| taken(&s.name)).collect();
+    let sliced = if prefix.is_empty() { HashSet::new() } else { src.symbols_with_slices() };
     for s in &src.symbols {
         let name = format!("{prefix}{}", s.name);
-        if !d.symbols.iter().any(|x| x.name == name) {
-            let mut s = s.clone();
-            rename_resources(Arc::make_mut(&mut s.art), prefix, brush_owner);
-            d.copy_symbol_natural_size(src, &s.name, &name);
+        let copy = sliced.contains(s.name.as_str()).then(|| unsliced_name(prefix, &s.name)).filter(|copy| symbols.insert(copy.clone()));
+        let add = symbols.insert(name.clone());
+        if !add && copy.is_none() {
+            continue;
+        }
+        let mut s = s.clone();
+        rename(&mut s.art);
+        if let Some(copy) = copy {
+            let mut copy = Symbol { name: copy, ..s.clone() };
+            point_at_unsliced(Arc::make_mut(&mut copy.art), &sliced, prefix);
+            d.copy_symbol_natural_size(src, &s.name, &copy.name);
+            Arc::make_mut(&mut d.placed_reads.unsliced_symbols).insert(copy.name.clone());
+            Arc::make_mut(&mut d.placed_reads.mounted).symbols.insert(copy.name.clone());
+            d.symbols.push(copy);
+        }
+        if add {
+            d.copy_symbol_placement(src, &s.name, &name);
+            if src.is_unsliced_copy(&s.name) {
+                Arc::make_mut(&mut d.placed_reads.unsliced_symbols).insert(name.clone());
+            }
+            Arc::make_mut(&mut d.placed_reads.mounted).symbols.insert(name.clone());
             d.symbols.push(Symbol { name, ..s });
         }
     }
+    let mut patterns: HashSet<String> = d.patterns.iter().filter_map(|p| taken(&p.name)).collect();
     for p in &src.patterns {
         let name = format!("{prefix}{}", p.name);
-        if d.pattern(&name).is_none() {
+        if patterns.insert(name.clone()) {
             let mut p = p.clone();
-            p.art.iter_mut().for_each(|a| rename_resources(Arc::make_mut(a), prefix, brush_owner));
+            p.art.iter_mut().for_each(rename);
+            Arc::make_mut(&mut d.placed_reads.mounted).patterns.insert(name.clone());
             d.patterns.push(PatternDef { name, ..p });
         }
     }
     for (k, b) in &src.images {
-        d.images.entry(format!("{prefix}{k}")).or_insert_with(|| b.clone());
+        if let std::collections::btree_map::Entry::Vacant(e) = d.images.entry(format!("{prefix}{k}")) {
+            Arc::make_mut(&mut d.placed_reads.mounted).images.insert(e.key().clone());
+            e.insert(b.clone());
+        }
     }
     d.placed_preview_keys.extend(src.placed_preview_keys.iter().map(|k| format!("{prefix}{k}")));
     d.placed_preview_read_limit.extend(src.placed_preview_read_limit.iter().map(|k| format!("{prefix}{k}")));
@@ -1496,6 +2053,32 @@ mod tests {
         }
     }
 
+    /// An overprint in the art of a placed document, or in a symbol that art uses, counts once the
+    /// file is read; one in a symbol of the file that its art doesn't use never does.
+    #[test]
+    fn overprints_of_a_placed_document_count_once_it_is_read() {
+        let square = |overprint: bool| {
+            let mut look = crate::Appearance::basic(Paint::solid(vectorcraft_color::Color::BLACK), Paint::None, 0.0);
+            look.items.iter_mut().for_each(|i| *i.overprint_mut() = overprint);
+            Arc::new(Node::path(NodeId(9), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look))
+        };
+        for (key, own, symbol) in [("overprint-none", false, false), ("overprint-art", true, false), ("overprint-symbol", false, true)] {
+            let mut file = Document::new(40.0, 20.0);
+            file.symbols.push(Symbol { name: "Badge".into(), art: square(symbol), dynamic: false });
+            file.symbols.push(Symbol { name: "Unused".into(), art: square(true), dynamic: false });
+            let frame = file.artboards[0].rect;
+            let badge = Node::new(NodeId(51), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: Affine::IDENTITY });
+            let art = Node::group(NodeId(0), vec![square(own), Arc::new(badge)]);
+            let p = placed(key);
+            let blob = ImageBlob::new("application/json", key.as_bytes().to_vec());
+            prime(&p, blob.bytes.clone(), (file, art, frame));
+            let mut host = Document::new(200.0, 200.0);
+            host.images.insert(p.key.clone(), blob);
+            host.insert(Some(host.layers[0].id), 0, Node::new(NodeId(7), NodeKind::PlacedDocument(Box::new(p)))).unwrap();
+            assert_eq!(host.with_placed_art().has_overprint(), own || symbol, "{key}");
+        }
+    }
+
     /// Whatever the bytes: a 40×20 artboard showing a symbol instance and, when the bytes say
     /// `nest`, a placed document of key `inner`.
     fn stub_loader(_: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)> {
@@ -1522,6 +2105,227 @@ mod tests {
             children.push(Arc::new(Node::new(NodeId(52), NodeKind::PlacedDocument(Box::new(inner)))));
         }
         Some((d, Node::new(NodeId(0), NodeKind::Group { children, clip: false }), Rect::new(0.0, 0.0, 40.0, 20.0)))
+    }
+
+    /// The symbols of a placed file keep their 9-slice guides in the document prepared for output.
+    /// Art placed at another scale shows the copies without guides of the symbols that have them,
+    /// and of those that show such symbols, in the lines of type too.
+    #[test]
+    fn mounted_symbols_keep_the_9_slice_guides_of_their_file() {
+        let mut host = Document::new(100.0, 100.0);
+        let mut linked = Document::new(40.0, 20.0);
+        let frame = linked.artboards[0].rect;
+        let instance = |symbol: &str| Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+        let square = Node::path(NodeId(41), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), crate::Appearance::default_art());
+        let holder = Node::group(NodeId(42), vec![Arc::new(instance("Panel"))]);
+        for (name, art) in [("Panel", square.clone()), ("Holder", holder), ("Plain", square)] {
+            linked.symbols.push(Symbol { name: name.into(), art: Arc::new(art), dynamic: false });
+        }
+        let guides = SymbolNineSlice::new(0.1, 0.2, 0.3, 0.4).unwrap();
+        linked.set_symbol_nine_slice("Panel", Some(guides));
+        linked.unknown.insert(crate::SYMBOL_SIZES.into(), serde_json::json!({ "Panel": [80.0, 20.0] }));
+        let mut text = crate::TextObject::point(craft_geom::Point::ZERO, "", Default::default());
+        text.runs = vec![crate::TextRun::inline(crate::InlineArt::new("Panel"), Default::default())];
+        let text = Node::new(NodeId(0), NodeKind::Text(Box::new(text)));
+        let art = Node::group(NodeId(0), ["Panel", "Holder", "Plain"].map(instance).into_iter().chain([text]).map(Arc::new).collect());
+
+        let shown = |p: &PlacedDocument, doc: &Document| {
+            let mut names = vec![];
+            for n in p.art_in(&Node::new(NodeId(7), NodeKind::PlacedDocument(Box::new(p.clone()))), Some(doc)) {
+                n.walk(&mut |n| match &n.kind {
+                    NodeKind::SymbolInstance { symbol, .. } => names.push(symbol.clone()),
+                    NodeKind::Text(t) => names.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|i| i.symbol.clone())),
+                    _ => {}
+                });
+            }
+            names
+        };
+        let scaled = placed("sliced");
+        let blob = ImageBlob::new("application/json", b"sliced".to_vec());
+        prime(&scaled, blob.bytes.clone(), (linked, art, frame));
+        host.images.insert(scaled.key.clone(), blob);
+        host.mount_placed_resources([scaled.clone()]);
+
+        assert_eq!(host.symbol_nine_slice("placed:sliced/Panel"), Some(guides));
+        assert_eq!(host.symbol_nine_slice("placed:sliced/Plain"), None);
+        // Twice the size of the file.
+        let copies = ["placed:sliced.unsliced/Panel", "placed:sliced.unsliced/Holder"];
+        assert_eq!(shown(&scaled, &host), [copies[0], copies[1], "placed:sliced/Plain", copies[0]]);
+        assert!(copies.iter().all(|name| host.is_unsliced_copy(name) && host.symbol_nine_slice(name).is_none()));
+        assert_eq!(host.symbol_natural_xf(copies[0]), host.symbol_natural_xf("placed:sliced/Panel"));
+        let holder = host.symbols.iter().find(|s| s.name == copies[1]).unwrap();
+        let NodeKind::SymbolInstance { symbol, .. } = &holder.art.children().unwrap()[0].kind else { panic!("nested instance") };
+        assert_eq!(symbol, copies[0]);
+        // A file for older versions, which holds groups of the art, keeps the copies that art shows.
+        let kept = |d: &Document| d.symbols.iter().filter(|s| host.is_unsliced_copy(&s.name)).map(|s| s.name.clone()).collect::<Vec<_>>();
+        let older = |p: &PlacedDocument| {
+            let mut older = host.clone();
+            let placed = Node::new(NodeId(70), NodeKind::PlacedDocument(Box::new(p.clone())));
+            Arc::make_mut(&mut older.layers[0]).children_mut().unwrap().push(Arc::new(placed));
+            older.placed_as_groups();
+            assert!(!older.has_placed());
+            assert!(older.symbols.iter().any(|s| s.name == "placed:sliced/Holder"));
+            older
+        };
+        assert_eq!(kept(&older(&scaled)), copies);
+        // At the size of the file, turned.
+        let turned = PlacedDocument { width: 40.0, height: 20.0, xf: Affine::new([0.0, 1.0, -1.0, 0.0, 0.0, 0.0]), ..scaled };
+        let names = ["Panel", "Holder", "Plain", "Panel"].map(|name| format!("placed:sliced/{name}"));
+        assert_eq!(shown(&turned, &host), names);
+        // Such a file without the copies, opened again, gets them back with the next placement.
+        let mut reopened = older(&turned);
+        assert!(kept(&reopened).is_empty());
+        reopened.placed_reads = PlacedReads::default();
+        // The file holds the guides that cut the symbols it keeps, and their natural size.
+        assert_eq!(names.each_ref().map(|name| reopened.symbol_nine_slice(name)), [Some(guides), None, None, Some(guides)]);
+        assert_eq!(reopened.symbol_natural_xf(&names[0]), Affine::scale_non_uniform(4.0, 1.0));
+        reopened.mount_placed_resources([turned]);
+        assert_eq!(kept(&reopened), copies);
+        let named = |name: &str| reopened.symbols.iter().filter(|s| s.name == name).count();
+        assert!(names.iter().all(|name| named(name) == 1));
+
+        host.drop_placed_resources();
+        assert_eq!(host.symbol_nine_slice("placed:sliced/Panel"), None);
+        assert!(host.symbols.is_empty());
+    }
+
+    /// The resources of the files read are added under the names their art asks for, those of a file
+    /// placed in one of them too, and keep their `Arc`s from one copy of the document to the next.
+    /// The document itself gets none of them.
+    #[test]
+    fn a_copy_of_the_document_holds_the_resources_of_the_files_read() {
+        set_loader(stub_loader);
+        let mut d = Document::new(100.0, 100.0);
+        let (outer, inner) = (placed("read-resources"), placed("placed:read-resources/inner"));
+        let bytes = Arc::new(b"nest: read resources".to_vec());
+        d.images.insert(outer.key.clone(), ImageBlob { bytes: bytes.clone(), ..ImageBlob::new("application/json", vec![]) });
+        let names = |d: &Document| d.symbols.iter().map(|s| s.name.clone()).collect::<Vec<_>>();
+        assert!(d.with_read_resources().is_none(), "no file is read");
+        read(&outer, &bytes).unwrap();
+        let first = d.with_read_resources().unwrap();
+        assert_eq!(names(&first), ["placed:read-resources/Star"]);
+        assert!(first.images.contains_key("placed:read-resources/pic") && first.images.contains_key(&inner.key));
+        let NodeKind::Image(im) = &first.symbols[0].art.kind else { panic!("the symbol's image") };
+        assert_eq!(im.key, "placed:read-resources/pic", "the symbol's art asks for the file's image");
+        assert!(!first.prepared_placement(&outer.key), "the placed document draws as in the document itself");
+        assert!(first.with_read_resources().is_none(), "nothing is missing from the copy");
+        assert!(names(&d).is_empty() && d.images.len() == 1, "the document is as it was");
+
+        read(&inner, &first.images[&inner.key].bytes).unwrap();
+        let both = d.with_read_resources().unwrap();
+        assert_eq!(names(&both), ["placed:read-resources/Star", "placed:placed:read-resources/inner/Star"]);
+        assert!(Arc::ptr_eq(&both.symbols[0].art, &first.symbols[0].art), "the art made once is shared");
+
+        let boxes = d.symbol_boxes();
+        assert_eq!(boxes.placed_resources().map(|d| names(&d)), Some(names(&both)));
+        let _crossed = Crossed::set(true);
+        assert!(boxes.placed_resources().is_none(), "crossed boxes show no resources");
+    }
+
+    /// The copy of the document that effects draw with holds the symbols of a file read under the
+    /// names they have already, with their 9-slice guides and one copy of each without them.
+    #[test]
+    fn read_resources_keep_the_9_slice_guides_of_their_file() {
+        let mut linked = Document::new(40.0, 20.0);
+        let square = Node::path(NodeId(41), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), crate::Appearance::default_art());
+        linked.symbols.push(Symbol { name: "Panel".into(), art: Arc::new(square), dynamic: false });
+        let guides = SymbolNineSlice::new(0.1, 0.2, 0.3, 0.4).unwrap();
+        linked.set_symbol_nine_slice("Panel", Some(guides));
+        let instance = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Panel".into(), xf: Affine::IDENTITY });
+        let frame = linked.artboards[0].rect;
+        let p = placed("read-sliced");
+        let blob = ImageBlob::new("application/json", b"read sliced".to_vec());
+        prime(&p, blob.bytes.clone(), (linked, instance, frame));
+        let mut d = Document::new(100.0, 100.0);
+        d.images.insert(p.key.clone(), blob);
+
+        let copy = d.with_read_resources().unwrap();
+
+        let names: Vec<_> = copy.symbols.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["placed:read-sliced.unsliced/Panel", "placed:read-sliced/Panel"]);
+        assert_eq!(names.iter().map(|name| copy.symbol_nine_slice(name)).collect::<Vec<_>>(), [None, Some(guides)]);
+        assert_eq!(names.iter().map(|name| copy.is_unsliced_copy(name)).collect::<Vec<_>>(), [true, false]);
+    }
+
+    #[test]
+    fn nested_resource_reads_follow_the_mounted_selection() {
+        set_loader(stub_loader);
+        let outer = placed("nested-selection-outer");
+        let inner = placed(&format!("{}inner", prefix(&outer.key)));
+        let deep = placed(&format!("{}{}deep", RESOURCE_PREFIX.repeat(MAX_DEPTH - 1), prefix(&outer.key)));
+        let missing = placed(&format!("{}{}missing", RESOURCE_PREFIX.repeat(MAX_DEPTH - 1), prefix(&outer.key)));
+        let mut png = vec![];
+        image::RgbaImage::from_pixel(8, 4, image::Rgba([0, 200, 0, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let mut d = Document::new(100.0, 100.0);
+        for p in [&outer, &inner, &deep, &missing] {
+            d.images.insert(p.key.clone(), ImageBlob::new("application/json", b"leaf".to_vec()));
+        }
+        let png = Arc::new(png);
+        d.images.get_mut(&deep.key).unwrap().proxy = Some(png.clone());
+        d.images.get_mut(&inner.key).unwrap().proxy = Some(png);
+        read(&outer, &d.images[&outer.key].bytes).unwrap();
+        let boxes = d.symbol_boxes();
+        let first = boxes.placed_resources().unwrap();
+        assert_eq!(first.nested_resource_reads(&outer.key).count(), 0);
+
+        let full = read(&inner, &d.images[&inner.key].bytes).unwrap();
+        let deep_full = read(&deep, &d.images[&deep.key].bytes).unwrap();
+        read(&missing, &d.images[&missing.key].bytes).unwrap();
+        let mounted = boxes.placed_resources().unwrap();
+        let reads: BTreeMap<_, _> = mounted.nested_resource_reads(&outer.key).collect();
+        assert_eq!(reads.len(), 3);
+        assert!(Arc::ptr_eq(reads[inner.key.as_str()].as_ref().unwrap(), &full));
+        let preview = reads[deep.key.as_str()].as_ref().unwrap();
+        assert!(preview.preview && !Arc::ptr_eq(preview, &deep_full));
+        assert!(reads[missing.key.as_str()].is_none());
+        let again = d.symbol_boxes().placed_resources().unwrap();
+        for (key, read) in again.nested_resource_reads(&outer.key) {
+            assert_eq!(read.as_ref().map(Arc::as_ptr), reads[key].as_ref().map(Arc::as_ptr));
+        }
+
+        // Earlier keys consume the nested read budget, so the inner file shows its preview.
+        let mut crowded = d.clone();
+        for i in 0..MAX_PLACED_READS {
+            let p = placed(&format!("placed:aaa-nested-selection-budget-{i}"));
+            let blob = ImageBlob::new("application/json", b"leaf".to_vec());
+            read(&p, &blob.bytes).unwrap();
+            crowded.images.insert(p.key, blob);
+        }
+        let limited = crowded.symbol_boxes().placed_resources().unwrap();
+        let limited_reads: BTreeMap<_, _> = limited.nested_resource_reads(&outer.key).collect();
+        let limited_inner = limited_reads[inner.key.as_str()].as_ref().unwrap();
+        assert!(limited_inner.preview && !Arc::ptr_eq(limited_inner, &full));
+        let restored = d.symbol_boxes().placed_resources().unwrap();
+        let restored_reads: BTreeMap<_, _> = restored.nested_resource_reads(&outer.key).collect();
+        assert!(Arc::ptr_eq(restored_reads[inner.key.as_str()].as_ref().unwrap(), &full));
+    }
+
+    /// A file placed [`MAX_DEPTH`] files deep shows its saved preview in the copy, with the
+    /// preview's image, or nothing when it has none, though the file itself is read already.
+    #[test]
+    fn read_resources_past_the_depth_limit_are_the_saved_previews() {
+        set_loader(stub_loader);
+        let mut png = vec![];
+        image::RgbaImage::from_pixel(8, 4, image::Rgba([0, 200, 0, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let png = Arc::new(png);
+        for (levels, preview, symbols, images, shown) in
+            [(MAX_DEPTH - 1, true, 1, vec!["pic"], true), (MAX_DEPTH, true, 0, vec!["preview"], true), (MAX_DEPTH, false, 0, vec![], false)]
+        {
+            let p = placed(&format!("{}read-resources-depth-{preview}", RESOURCE_PREFIX.repeat(levels)));
+            let n = Node::new(NodeId(7), NodeKind::PlacedDocument(Box::new(p.clone())));
+            let mut d = Document::new(100.0, 100.0);
+            let blob = ImageBlob { proxy: preview.then(|| png.clone()), ..ImageBlob::new("application/json", b"leaf".to_vec()) };
+            d.images.insert(p.key.clone(), blob);
+            read(&p, &d.images[&p.key].bytes).unwrap();
+            let copy = d.with_read_resources().unwrap();
+            let added: Vec<_> = copy.images.keys().filter_map(|k| k.strip_prefix(&prefix(&p.key))).collect();
+            assert_eq!((copy.symbols.len(), added), (symbols, images), "{levels} levels, a preview: {preview}");
+            assert_eq!(!p.art_in(&n, Some(&copy)).is_empty(), shown, "{levels} levels, a preview: {preview}");
+        }
     }
 
     #[test]
@@ -1610,6 +2414,7 @@ mod tests {
         let mut file = Document::new(40.0, 20.0);
         file.swatches.extend([spot("Own", black), spot("Clash", black), spot("Same", black)]);
         file.symbols.push(Symbol { name: "Badge".into(), art: filled("Own"), dynamic: false });
+        file.set_symbol_nine_slice("Badge", Some(SymbolNineSlice::default()));
         // The file defines neither, though the second ends with the name of one of its swatches.
         let (ghost, ghost_clash) = ("placed:separated-swatches/swatch/Ghost", "placed:separated-swatches/swatch/Clash");
         file.symbols.push(Symbol { name: "Ghost".into(), art: filled(ghost), dynamic: false });
@@ -1642,8 +2447,10 @@ mod tests {
         let mut again = mounted.with_placed_art().into_owned();
         assert_eq!(links(&p.art_in(&n, Some(&again))[0]), relinked);
         for d in [&mounted, &again] {
-            let badge = d.symbols.iter().find(|s| s.name == "placed:separated-swatches/Badge").unwrap();
-            assert_eq!(links(&badge.art), [Some(own.to_owned())]);
+            for name in ["placed:separated-swatches/Badge", "placed:separated-swatches.unsliced/Badge"] {
+                let badge = d.symbols.iter().find(|s| s.name == name).unwrap();
+                assert_eq!(links(&badge.art), [Some(own.to_owned())], "{name}");
+            }
             let ghost = d.symbols.iter().find(|s| s.name == "placed:separated-swatches/Ghost").unwrap();
             assert_eq!(links(&ghost.art), [None]);
             let private: Vec<_> = d.private_placed_swatches().iter().map(|(key, w)| (key.as_str(), w.name.as_str())).collect();
@@ -1730,6 +2537,56 @@ mod tests {
     }
 
     #[test]
+    fn placed_art_names_its_brushes_owner_while_the_guard_is_alive() {
+        let mut host = Document::new(40.0, 20.0);
+        let frame = host.artboards[0].rect;
+        let p = placed("named-brush-owner");
+        assert!(host.placed_brush_owner(&p.key).is_none(), "the file is not read yet");
+        let mut look = crate::Appearance::basic(Paint::None, Paint::solid(vectorcraft_color::Color::BLACK), 1.0);
+        look.stroke_mut().unwrap().brush = Some("Scatter".into());
+        let art = Node::path(NodeId(1), craft_geom::shapes::line((0.0, 10.0).into(), (40.0, 10.0).into()), look);
+        let mut file = Document::new(40.0, 20.0);
+        file.symbols.push(Symbol { name: "Badge".into(), art: Arc::new(art.clone()), dynamic: false });
+        let blob = ImageBlob::new("application/json", b"named-brush-owner".to_vec());
+        prime(&p, blob.bytes.clone(), (file, art, frame));
+        host.images.insert(p.key.clone(), blob);
+        let n = Node::new(NodeId(7), NodeKind::PlacedDocument(Box::new(p.clone())));
+        host.insert(Some(host.layers[0].id), 0, n.clone()).unwrap();
+        let owner = || p.art_in(&n, Some(&host))[0].appearance.stroke().unwrap().brush_placement.clone();
+        let mounted_owner = || {
+            let mounted = host.with_placed_art();
+            let badge = mounted.symbols.iter().find(|s| s.name == "placed:named-brush-owner/Badge").unwrap();
+            badge.art.appearance.stroke().unwrap().brush_placement.clone()
+        };
+        // The symbol in the copies that hold the resources of the files read, which are kept.
+        let boxes = host.symbol_boxes();
+        let resources_owners = || {
+            [host.with_read_resources().map(Arc::new), boxes.placed_resources()].map(|d| {
+                let d = d.unwrap();
+                let badge = d.symbols.iter().find(|s| s.name == "placed:named-brush-owner/Badge").unwrap();
+                badge.art.appearance.stroke().unwrap().brush_placement.as_deref().map(str::to_owned)
+            })
+        };
+        let named = Some(p.key.clone());
+
+        assert_eq!(owner(), None);
+        assert_eq!(mounted_owner(), None);
+        assert_eq!(resources_owners(), [None, None]);
+        {
+            let _outer = BrushOwners::name();
+            drop(BrushOwners::name());
+            assert_eq!(owner().as_deref(), Some(p.key.as_str()));
+            assert_eq!(mounted_owner().as_deref(), Some(p.key.as_str()));
+            assert_eq!(resources_owners(), [named.clone(), named], "copies kept without the guard are not used");
+        }
+        assert_eq!(owner(), None, "once the guard is dropped");
+        assert_eq!(mounted_owner(), None, "once the guard is dropped");
+        assert_eq!(resources_owners(), [None, None], "once the guard is dropped");
+        let read = read_cached(&p).unwrap();
+        assert!(host.placed_brush_owner(&p.key).is_some_and(|d| Arc::ptr_eq(&d, &read.doc)));
+    }
+
+    #[test]
     fn mounted_strokes_retain_exact_source_coordinates_before_rebasing() {
         let mut host = Document::new(100.0, 100.0);
         let p = placed("mounted-stroke-source-coordinates");
@@ -1803,6 +2660,7 @@ mod tests {
             art: art.clone(),
             doc: Arc::new(source),
             linked: None,
+            named: Default::default(),
         });
         let mut doc = Document::new(100.0, 100.0);
         Arc::make_mut(&mut doc.placed_reads.files).insert(placement.key.clone(), Some(read));
@@ -1881,6 +2739,7 @@ mod tests {
                 art: Arc::new(Node::group(NodeId(0), vec![Arc::new(art)])),
                 doc: Arc::new(source),
                 linked: None,
+                named: Default::default(),
             });
             let mut doc = Document::new(100.0, 100.0);
             Arc::make_mut(&mut doc.placed_reads.files).insert(placement.key.clone(), Some(read));
@@ -1965,6 +2824,39 @@ mod tests {
         assert_eq!(serde_json::from_value::<PlacedDocument>(v).unwrap(), trim);
     }
 
+    /// A document can hold resources of its own under names that placed documents' take, as a save for
+    /// a version before placed documents writes them. Only the mounted ones are dropped.
+    #[test]
+    fn dropping_mounted_resources_leaves_the_documents_own() {
+        fn give(d: &mut Document, name: &str) {
+            let art = Arc::new(Node::group(NodeId(60), vec![]));
+            d.symbols.push(Symbol { dynamic: false, name: name.into(), art: art.clone() });
+            d.patterns.push(PatternDef::new(name, vec![art]));
+            d.images.insert(name.into(), ImageBlob::new("image/png", vec![1, 2, 3]));
+        }
+        fn names(d: &Document) -> [Vec<String>; 3] {
+            [
+                d.symbols.iter().map(|s| s.name.clone()).collect(),
+                d.patterns.iter().map(|p| p.name.clone()).collect(),
+                d.images.keys().cloned().collect(),
+            ]
+        }
+        let mut file = Document::new(40.0, 20.0);
+        give(&mut file, "Own");
+        give(&mut file, "Added");
+        let mut d = Document::new(200.0, 200.0);
+        give(&mut d, "placed:doc1-1/Own");
+        let own = names(&d);
+        // Nothing is mounted.
+        d.drop_placed_resources();
+        assert_eq!(names(&d), own);
+        // The file's `Own` has a name that the document uses, and `Added` is mounted.
+        add_resources(&mut d, &file, "doc1-1", &prefix("doc1-1"));
+        assert_eq!(names(&d).map(|names| names.len()), own.each_ref().map(|names| names.len() + 1));
+        d.drop_placed_resources();
+        assert_eq!(names(&d), own);
+    }
+
     #[test]
     fn the_art_and_its_resources_join_only_a_prepared_copy_under_their_own_names() {
         set_loader(stub_loader);
@@ -2004,9 +2896,71 @@ mod tests {
         let mut older = prepared.clone().into_owned();
         older.placed_as_groups();
         assert!(!older.has_placed());
+        // The groups use the resources, so they are not dropped with those only mounted.
+        older.drop_placed_resources();
+        let names: Vec<&str> = older.symbols.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["Star", "placed:doc1-1/Star", "placed:placed:doc1-1/inner/Star"]);
+        assert!(older.images.contains_key("placed:doc1-1/pic"));
         let mut saved = prepared.into_owned();
         saved.drop_placed_resources();
         assert_eq!((saved.symbols.len(), saved.images.len()), (1, 1));
+    }
+
+    /// Images that joined a document from a placed file stay marked as the previews they are, under
+    /// the keys they got. The key of one that did not join marks no other image.
+    #[test]
+    fn previews_in_an_opened_file_stay_marked_under_their_new_keys() {
+        let blob = |bytes: &[u8]| ImageBlob::new("image/png", bytes.to_vec());
+        let mut file = Document::new(40.0, 20.0);
+        for key in ["kept", "clash", "unused", "photo"] {
+            file.images.insert(key.into(), blob(key.as_bytes()));
+        }
+        let previews: BTreeSet<String> = ["kept", "clash", "unused"].map(String::from).into();
+        file.placed_preview_keys = previews.clone();
+        file.placed_preview_read_limit = previews.clone();
+        file.image_preview_read_limit = previews;
+        let read = ReadDocument {
+            key: "file".into(),
+            preview: false,
+            bytes: Default::default(),
+            frame: Rect::new(0.0, 0.0, 40.0, 20.0),
+            art: Arc::new(Node::group(NodeId(0), vec![])),
+            doc: Arc::new(file),
+            linked: None,
+            named: Default::default(),
+        };
+        let mut d = Document::new(200.0, 200.0);
+        for (key, bytes) in [("kept", "kept"), ("clash", "other"), ("clash 2", "clash"), ("unused", "other"), ("photo", "photo")] {
+            d.images.insert(key.into(), blob(bytes.as_bytes()));
+        }
+        d.keep_placed_reads_of(&read, &BTreeMap::from([("clash".into(), "clash 2".into())]));
+        for (what, keys) in [
+            ("preview", &d.placed_preview_keys),
+            ("placed read limit", &d.placed_preview_read_limit),
+            ("image read limit", &d.image_preview_read_limit),
+        ] {
+            assert_eq!(keys.iter().collect::<Vec<_>>(), ["clash 2", "kept"], "{what}");
+        }
+    }
+
+    /// The plain group for a placed document leaves out its visible Pathfinder effect, which does
+    /// nothing on a placed document, and keeps the hidden one.
+    #[test]
+    fn a_placed_document_as_a_group_leaves_out_its_pathfinder_effect() {
+        set_loader(stub_loader);
+        let mut d = Document::new(200.0, 200.0);
+        d.images.insert("doc-effects".into(), ImageBlob::new("application/json", b"leaf: effects".to_vec()));
+        let effect = |id: &str, visible| crate::Effect { id: id.into(), params: serde_json::json!({}), visible };
+        let kept = [effect("pathfinder.divide", false), effect("stylize.dropShadow", true)];
+        let mut n = Node::new(NodeId(7), NodeKind::PlacedDocument(Box::new(placed("doc-effects"))));
+        n.appearance.effects = vec![effect("pathfinder.add", true)];
+        n.appearance.effects.extend(kept.clone());
+        d.insert(d.default_layer(), 0, n).unwrap();
+        let mut older = d.with_editable_placed_art().into_owned();
+        older.placed_as_groups();
+        let group = older.node(NodeId(7)).unwrap();
+        assert!(matches!(group.kind, NodeKind::Group { .. }));
+        assert_eq!(group.appearance.effects, kept);
     }
 
     #[test]
@@ -2099,6 +3053,251 @@ mod tests {
         assert_eq!(empty, 0, "every file of the document is kept read");
     }
 
+    /// Placed document `id`, `right` pt to the right of [`placed`]'s box (10, 10)–(90, 50), whose
+    /// file has been read: its 40×20 artboard shows only a 5 pt square, 10 pt wide as placed. The
+    /// read file is cached under `key`, which each test chooses for itself.
+    fn small_art(key: &str, id: u64, right: f64) -> Node {
+        let mut p = placed(key);
+        p.xf = Affine::translate((right, 0.0)) * p.xf;
+        let square = Node::path(NodeId(1), craft_geom::shapes::rectangle(Rect::new(5.0, 5.0, 10.0, 10.0)), Appearance::default_art());
+        let read = (Document::new(40.0, 20.0), Node::group(NodeId(0), vec![Arc::new(square)]), Rect::new(0.0, 0.0, 40.0, 20.0));
+        prime(&p, Arc::default(), read);
+        Node::new(NodeId(id), NodeKind::PlacedDocument(Box::new(p)))
+    }
+
+    /// Clip group 900 of a square, clipped by `clip`.
+    fn clipped_by(clip: Node) -> Node {
+        let square = Node::path(NodeId(901), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 60.0)), Appearance::default_art());
+        let mut group = Node::group(NodeId(900), vec![Arc::new(clip), Arc::new(square)]);
+        group.set_clips(true);
+        group
+    }
+
+    /// Asserts that `got` is `want` within 1e-6.
+    fn assert_near(got: Option<Rect>, want: Rect, what: &str) {
+        let near = |r: Rect| [r.x0 - want.x0, r.y0 - want.y0, r.x1 - want.x1, r.y1 - want.y1].iter().all(|d| d.abs() < 1e-6);
+        assert!(got.is_some_and(near), "{what}: got {got:?}, want {want:?}");
+    }
+
+    /// The box around the shapes `n` clips to.
+    fn region_box(n: &Node) -> Option<Rect> {
+        n.clip_shapes(None).iter().map(|(path, _)| craft_geom::Shape::bounding_box(path)).reduce(|a, b| a.union(b))
+    }
+
+    /// A placed document in a clipping path clips by its frame, not by its smaller art: directly,
+    /// in a group and as a key of a blend, on the canvas ([`Node::clip_shapes`]), once live art is
+    /// evaluated for an export, and once placed documents become groups for older apps.
+    #[test]
+    fn a_placed_document_in_a_clipping_path_clips_by_its_frame() {
+        let member = |id: u64, right: f64| small_art("clip-frame-region", id, right);
+        let blend = NodeKind::Blend { children: vec![Arc::new(member(2, 0.0)), Arc::new(member(3, 100.0))], spec: Default::default() };
+        for (what, clip, right) in [
+            ("alone", member(2, 0.0), 90.0),
+            ("in a group", Node::group(NodeId(4), vec![Arc::new(member(2, 0.0))]), 90.0),
+            ("in a blend", Node::new(NodeId(5), blend), 190.0),
+        ] {
+            let group = clipped_by(clip);
+            let want = Rect::new(10.0, 10.0, right, 50.0);
+            assert_near(region_box(&group), want, &format!("{what}, on the canvas"));
+            let expanded = crate::live::expand_deep(&group, None);
+            expanded.walk(&mut |n| assert!(!crate::live::is_live(n), "{what}: live art is evaluated"));
+            assert_near(region_box(&expanded), want, &format!("{what}, evaluated"));
+
+            let mut d = Document::new(200.0, 200.0);
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, group).unwrap();
+            d.placed_as_groups();
+            assert!(!d.has_placed(), "{what}");
+            assert_near(region_box(d.node(NodeId(900)).unwrap()), want, &format!("{what}, for older apps"));
+        }
+    }
+
+    /// A clip group in a clipping path clips by its own clipping path, so for older apps that becomes
+    /// the frame, and a placed document it clips becomes its art.
+    #[test]
+    fn a_clip_group_in_a_clipping_path_keeps_the_art_it_clips_for_older_apps() {
+        let member = |id: u64| Arc::new(small_art("clip-frame-nested-group", id, 0.0));
+        let mut inner = Node::group(NodeId(4), vec![member(2), member(3)]);
+        inner.set_clips(true);
+        let group = clipped_by(inner);
+        let want = region_box(&group).unwrap();
+        let mut d = Document::new(200.0, 200.0);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, group).unwrap();
+        d.placed_as_groups();
+        let saved = d.node(NodeId(900)).unwrap();
+        assert_near(region_box(saved), want, "for older apps");
+        let inner = saved.children().unwrap()[0].children().unwrap();
+        assert!(matches!(inner[0].kind, NodeKind::Path { .. }), "the frame clips");
+        let mut painted = false;
+        inner[1].walk(&mut |n| painted |= matches!(n.kind, NodeKind::Path { .. }) && !n.appearance.items.is_empty());
+        assert!(painted, "the clipped placed document keeps its art");
+    }
+
+    /// The steps of a blend turn a placed document from one key to the next, so in a clipping path
+    /// they reach outside a blend of the keys' frames. For older apps the blend keeps the region
+    /// those steps give, and its effects and other settings.
+    #[test]
+    fn a_blend_of_turned_placed_documents_keeps_its_region_for_older_apps() {
+        // Both keys are centered at y 60 pt. The first is 40 pt high and the turned one 80 pt.
+        let key = |id: u64, xf: Affine| {
+            let mut n = small_art("clip-frame-turned-blend", id, 0.0);
+            if let NodeKind::PlacedDocument(p) = &mut n.kind {
+                p.xf = xf;
+            }
+            n.appearance.effects.push(crate::Effect { id: "distort.roughen".into(), params: serde_json::json!({}), visible: true });
+            n
+        };
+        let first = key(2, Affine::translate((20.0, 40.0)));
+        let turned = key(3, Affine::translate((180.0, 20.0)) * Affine::rotate(std::f64::consts::FRAC_PI_2));
+        let blend = |keys: [Node; 2]| {
+            let spec = Box::new(crate::BlendSpec { spacing: crate::BlendSpacing::Steps(1), ..Default::default() });
+            Node::new(NodeId(5), NodeKind::Blend { children: keys.into_iter().map(Arc::new).collect(), spec })
+        };
+        let frames = blend([first.placed_frame().unwrap(), turned.placed_frame().unwrap()]);
+        let mut clip = blend([first, turned]);
+        clip.extras_mut().shape_mode = crate::ShapeMode::Subtract;
+        clip.extras_mut().intertwine = Some(Box::new(craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0))));
+        for id in ["distort.transform", "pathfinder.intersect"] {
+            clip.appearance.effects.push(crate::Effect { id: id.into(), params: serde_json::json!({}), visible: true });
+        }
+        let (appearance, extras) = (clip.appearance.clone(), clip.extras().clone());
+        let framed = clip.with_placed_frames(None).unwrap();
+        let group = clipped_by(clip);
+        let want = region_box(&group).unwrap();
+        // The step starts at y 30 pt, turned halfway, so it is (80 + 40) / √2 pt high.
+        assert!((want.y1 - 30.0 - 120.0 / std::f64::consts::SQRT_2).abs() < 1e-6, "{want:?}");
+        assert!(region_box(&clipped_by(frames)).unwrap().y1 < want.y1 - 1.0, "a blend of the frames is smaller");
+
+        let mut d = Document::new(200.0, 200.0);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, group).unwrap();
+        d.fix_next_id();
+        d.placed_as_groups();
+        assert!(!d.has_placed());
+        let saved = d.node(NodeId(900)).unwrap();
+        assert_near(region_box(saved), want, "for older apps");
+        let member = &saved.children().unwrap()[0];
+        assert!(matches!(member.kind, NodeKind::Blend { .. }) && member.appearance == appearance && member.extras() == &extras);
+        assert_eq!(crate::live::expand_live(member).len(), 3, "the step is a key, with no steps beside it");
+        assert!(member.children().unwrap().iter().all(|c| c.appearance.effects.len() == 1), "the keys and the step keep their effects");
+        // A Pathfinder effect leaves a blend as it is and would cut the members of a group.
+        let effects: Vec<&str> = framed.appearance.effects.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!((effects, framed.extras().shape_mode), (vec!["distort.transform"], crate::ShapeMode::Subtract));
+        let ids: Vec<u64> = member.children().unwrap().iter().map(|c| c.id.0).collect();
+        assert_eq!((ids.len(), ids[0], ids[2]), (3, 2, 3), "the keys keep their ids");
+        assert!(ids[1] > 901 && ids[1] < d.peek_next_id(), "the step has an id of its own: {ids:?}");
+    }
+
+    /// An envelope bends the frame of a placed document in a clipping path as it bends a path of
+    /// that shape.
+    #[test]
+    fn an_envelope_bends_the_frame_of_a_clipping_placed_document() {
+        let region = |clip: Node| {
+            let kind = crate::EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
+            let envelope = NodeKind::Envelope {
+                content: vec![Arc::new(clipped_by(Node::group(NodeId(4), vec![Arc::new(clip)])))],
+                kind: Box::new(kind),
+                fidelity: 50.0,
+                editing: false,
+                options: Default::default(),
+                frame: Box::new(Affine::IDENTITY),
+            };
+            region_box(&crate::live::expand_deep(&Node::new(NodeId(5), envelope), None))
+        };
+        let frame = craft_geom::shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 50.0));
+        let want = region(Node::path(NodeId(2), frame, Appearance::default())).unwrap();
+        assert!(want.width() > 60.0, "the bent frame is wider than the art: {want:?}");
+        let got = region(small_art("clip-frame-envelope", 2, 0.0));
+        assert_near(got, want, "the placed document's region, against a path of its frame");
+    }
+
+    /// The frame that stands for a placed document in a clipping path keeps the object's id,
+    /// effects and clipping mark, and has none of its fills and strokes, which do not paint there.
+    #[test]
+    fn a_placed_frame_keeps_the_object_and_drops_its_paint() {
+        let member = |id: u64, right: f64| small_art("clip-frame-paint", id, right);
+        let mut n = member(2, 0.0);
+        n.appearance.set_fill(Paint::solid(Color::BLACK));
+        n.appearance.effects.push(crate::Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 10}), visible: true });
+        n.set_clipping_path(true);
+        let frame = n.placed_frame().unwrap();
+        assert_eq!((frame.id, frame.is_clipping_path()), (n.id, true));
+        assert!(frame.appearance.items.is_empty());
+        assert_eq!(frame.appearance.effects, n.appearance.effects);
+        assert_eq!(region_box(&frame), region_box(&n));
+        // Art evaluated around it keeps the effects at every level.
+        let effects = |n: &Node| {
+            let mut count = 0;
+            n.walk(&mut |n| count += n.appearance.effects.len());
+            count
+        };
+        let mut blend = Node::new(NodeId(5), NodeKind::Blend { children: vec![Arc::new(n), Arc::new(member(3, 100.0))], spec: Default::default() });
+        blend.appearance.effects.push(frame.appearance.effects[0].clone());
+        let grid = NodeKind::Repeat(crate::RepeatSpec::grid(vec![Arc::new(blend.clone())], 0.0, 0.0));
+        let repeat = Node::new(NodeId(6), grid);
+        let one = effects(&blend.with_placed_frames(None).unwrap());
+        assert!(one >= 2, "the effects of the blend and of its first key");
+        let copies = crate::live::expand_live(&repeat).len();
+        let framed = repeat.with_placed_frames(None).unwrap();
+        assert!(copies > 0 && effects(&framed) >= copies * one, "{copies} copies");
+        framed.walk(&mut |n| assert!(!matches!(n.kind, NodeKind::PlacedDocument(_))));
+
+        let group = Node::group(NodeId(4), vec![Arc::new(frame)]);
+        assert!(group.placed_frame().is_none() && group.with_placed_frames(None).is_none(), "nothing to replace");
+    }
+
+    /// Taking the frames of a clipping blend of placed documents pays the placement budget once for
+    /// each object the blend makes.
+    #[test]
+    fn the_frames_of_a_clipping_blend_spend_its_expanded_object_count() {
+        let children = vec![Arc::new(small_art("clip-frame-budget", 2, 0.0)), Arc::new(small_art("clip-frame-budget", 3, 100.0))];
+        let blend = Node::new(NodeId(5), NodeKind::Blend { children, spec: Default::default() });
+        let mut left = crate::live::expanded_group(&blend, None).count_with_masks();
+        let framed = crate::live::with_placement_work(&mut left, || (blend.with_placed_frames(None), 0));
+        let (framed, _) = framed.expect("one charge for each object");
+        assert_eq!(region_box(&framed.unwrap()), region_box(&blend));
+    }
+
+    /// A hidden member of a group and the source art of a Shaper group add nothing to the region, so
+    /// their live art does not use up the objects that the shown members need, also in the art of
+    /// another live object. With room for them they become their frames too. The first child of a
+    /// clip group clips when it is hidden.
+    #[test]
+    fn placed_documents_outside_the_clipping_region_become_frames_last() {
+        let blend = |id: u64, right: f64| {
+            let key = |id: u64, right: f64| Arc::new(small_art("clip-frame-hidden", id, right));
+            let children = vec![key(id + 1, right), key(id + 2, right + 100.0)];
+            Node::new(NodeId(id), NodeKind::Blend { children, spec: Default::default() })
+        };
+        let count = |n: &Node| crate::live::expanded_group(n, None).count();
+        let shown = Arc::new(blend(20, 50.0));
+        let mut hidden = blend(10, 0.0);
+        hidden.visible = false;
+        let square = Node::path(NodeId(6), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default());
+        let tile = Node::group(NodeId(7), vec![Arc::new(hidden.clone()), Arc::new(square)]);
+        let repeat = Node::new(NodeId(8), NodeKind::Repeat(crate::RepeatSpec::grid(vec![Arc::new(tile)], 0.0, 0.0)));
+        let in_repeat = count(&repeat);
+        let mut shaper = Node::group(NodeId(5), vec![Arc::new(blend(10, 0.0)), shown.clone()]);
+        shaper.extras_mut().shaper = Some(Box::default());
+        for (what, group, room) in [
+            ("a hidden member", Node::group(NodeId(4), vec![Arc::new(hidden), shown.clone()]), 0),
+            ("Shaper source art", shaper, 0),
+            ("a hidden member in a repeat", Node::group(NodeId(4), vec![Arc::new(repeat), shown.clone()]), in_repeat),
+        ] {
+            let want = region_box(&group).unwrap();
+            let framed = crate::live::with_generation_budget(room + count(&shown), || group.with_placed_frames(None)).unwrap();
+            assert_near(region_box(&framed), want, what);
+            let framed = group.with_placed_frames(None).unwrap();
+            framed.walk(&mut |n| assert!(!matches!(n.kind, NodeKind::PlacedDocument(_)), "{what}: frames"));
+        }
+
+        let mut first = small_art("clip-frame-hidden", 2, 0.0);
+        first.visible = false;
+        let framed = clipped_by(first).with_placed_frames(None).unwrap();
+        assert!(matches!(framed.children().unwrap()[0].kind, NodeKind::Path { .. }), "a hidden clipping path becomes its frame");
+    }
+
     #[test]
     fn mounted_aliases_share_reads_and_draw_after_cache_eviction() {
         let mut doc = Document::new(100.0, 100.0);
@@ -2145,6 +3344,30 @@ mod tests {
         let NodeKind::PlacedDocument(p) = &n.kind else { panic!("not a placed document") };
         let art = p.art(n);
         assert_eq!(art.first().and_then(Node::geometric_bounds), Some(Rect::new(10.0, 10.0, 90.0, 50.0)));
+    }
+
+    /// A placed document that clips does so by its frame, also in a blend that clips and where it is
+    /// the hidden clipping path of a nested clip group there.
+    #[test]
+    fn a_placed_document_in_a_live_clipping_path_clips_by_its_frame() {
+        let square = craft_geom::shapes::rectangle(Rect::new(10.0, 5.0, 20.0, 10.0));
+        let art = Node::group(NodeId(50), vec![Arc::new(Node::path(NodeId(51), square, crate::Appearance::default_art()))]);
+        let p = placed("live-clip-art");
+        prime(&p, Arc::new(b"live-clip-art".to_vec()), (Document::new(40.0, 20.0), art, Rect::new(0.0, 0.0, 40.0, 20.0)));
+        let node = Node::new(NodeId(2), NodeKind::PlacedDocument(Box::new(p)));
+        let hidden = Node { visible: false, ..node.clone() };
+        let nested = Node::new(NodeId(3), NodeKind::Group { children: vec![Arc::new(hidden)], clip: true });
+        let bounds = |n: &Node| {
+            let shapes = n.clip_shapes(None);
+            assert_eq!(shapes.len(), 1);
+            craft_geom::Shape::bounding_box(&shapes[0].0)
+        };
+
+        assert_eq!(bounds(&node), Rect::new(10.0, 10.0, 90.0, 50.0), "the frame");
+        for key in [node, nested] {
+            let clip = Node::new(NodeId(1), NodeKind::Blend { children: vec![Arc::new(key)], spec: Default::default() });
+            assert_eq!(bounds(&clip), Rect::new(10.0, 10.0, 90.0, 50.0), "the frame, not the square in the file");
+        }
     }
 
     /// Letting go of a cached read changes [`reads_revision`] as keeping one does: the art the

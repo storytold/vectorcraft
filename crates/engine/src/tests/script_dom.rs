@@ -875,6 +875,67 @@ fn assigning_an_automatic_layer_name_makes_it_authored() {
     assert_eq!(undo_steps(&s), before);
 }
 
+/// A layer's `blendingMode` and `artworkKnockout` read and set the layer's own blend mode and
+/// Knockout Group state, and the value the layer already has adds no undo step.
+#[test]
+fn a_layers_blending_mode_and_artwork_knockout_are_the_layers_own() {
+    let (mut s, a, _) = doc();
+    let lid = s.active().unwrap().doc.layer_containing(a).unwrap();
+    let state = |s: &Session, id: NodeId| {
+        let d = &s.active().unwrap().doc;
+        let n = d.node(id).unwrap();
+        (n.blend.label().to_string(), n.knockout.label().to_string())
+    };
+    let pair = |blend: &str, knockout: &str| (blend.to_string(), knockout.to_string());
+    let steps = undo_steps(&s);
+    let out = log(
+        &mut s,
+        "var l = app.activeDocument.layers[0]; vc.log([l.blendingMode, l.artworkKnockout]);\
+         l.blendingMode = BlendModes.MULTIPLY; l.artworkKnockout = KnockoutState.ENABLED; vc.log([l.blendingMode, l.artworkKnockout]);",
+    );
+    assert_eq!(out, [json!(["BlendModes.NORMAL", "KnockoutState.INHERITED"]), json!(["BlendModes.MULTIPLY", "KnockoutState.ENABLED"])]);
+    assert_eq!(state(&s, lid), pair("Multiply", "on"));
+    assert_eq!(state(&s, a), pair("Normal", "neutral"), "the art in the layer keeps its own");
+    assert_eq!(undo_steps(&s), steps + 1, "one undo step for the run");
+    log(&mut s, "var l = app.activeDocument.layers[0]; l.blendingMode = BlendModes.MULTIPLY; l.artworkKnockout = l.artworkKnockout;");
+    assert_eq!(undo_steps(&s), steps + 1, "the values the layer has add no step");
+    for (value, stored) in [("DISABLED", "off"), ("INHERITED", "neutral")] {
+        let out =
+            log(&mut s, &format!("var l = app.activeDocument.layers[0]; l.artworkKnockout = KnockoutState.{value}; vc.log(l.artworkKnockout);"));
+        assert_eq!(out, [json!(format!("KnockoutState.{value}"))]);
+        assert_eq!(state(&s, lid), pair("Multiply", stored), "{value}");
+    }
+}
+
+/// A value that names no blend mode or no Knockout Group state throws and leaves the layer as it
+/// was, `KnockoutState.Unknown` included.
+#[test]
+fn a_layer_refuses_other_blending_modes_and_knockout_states() {
+    let (mut s, ..) = doc();
+    log(&mut s, "var l = app.activeDocument.layers[0]; l.blendingMode = BlendModes.SCREEN; l.artworkKnockout = KnockoutState.DISABLED;");
+    let steps = undo_steps(&s);
+    for (assign, says) in [
+        ("l.artworkKnockout = KnockoutState.Unknown", "artworkKnockout needs KnockoutState.ENABLED, DISABLED or INHERITED"),
+        ("l.artworkKnockout = 'ENABLED'", "artworkKnockout needs KnockoutState.ENABLED, DISABLED or INHERITED"),
+        ("l.artworkKnockout = true", "artworkKnockout needs KnockoutState.ENABLED, DISABLED or INHERITED"),
+        ("l.blendingMode = 'BlendModes.NOPE'", "blendingMode needs a BlendModes value"),
+        ("l.blendingMode = 5", "blendingMode needs a BlendModes value"),
+    ] {
+        // The error is caught in the script, so the run does not roll back and the values read
+        // after it are the ones the setter left.
+        let out = log(
+            &mut s,
+            &format!(
+                "var l = app.activeDocument.layers[0], e = ''; try {{ {assign}; }} catch (x) {{ e = String(x); }}\
+                 vc.log(e); vc.log([l.blendingMode, l.artworkKnockout]);"
+            ),
+        );
+        assert!(out[0].as_str().is_some_and(|e| e.contains(says)), "{assign}: {out:?}");
+        assert_eq!(out[1], json!(["BlendModes.SCREEN", "KnockoutState.DISABLED"]), "{assign}");
+        assert_eq!(undo_steps(&s), steps, "{assign}");
+    }
+}
+
 /// A layer opacity near the one the layer has, but not the one it reports, is set.
 #[test]
 fn a_layer_opacity_close_to_the_current_one_is_set() {
@@ -1889,16 +1950,14 @@ fn a_film_and_video_startup_preset_shows_the_transparency_grid() {
 #[test]
 fn page_item_members_not_built_yet_throw_on_read_and_assignment() {
     let (mut s, _, _) = doc();
-    for source in [
-        "app.activeDocument.pageItems[0].isIsolated;",
-        "app.activeDocument.pageItems[0].uuid = 'x';",
-        "app.activeDocument.pageItems[0].bringInPerspective(0, 0);",
-    ] {
-        assert!(failure(&mut s, source).contains("is not available yet"), "{source}");
+    for source in ["app.activeDocument.pageItems[0].polarity;", "app.activeDocument.pageItems[0].polarity = PolarityValues.POSITIVE;"] {
+        assert!(failure(&mut s, source).contains("PathItem.polarity is not available yet"), "{source}");
     }
-    assert!(failure(&mut s, "app.activeDocument.gradients = 1;").contains("Document.gradients is not available yet"));
+    assert!(failure(&mut s, "app.activeDocument.patterns = 1;").contains("Document.patterns is not available yet"));
     // A deleted item or an earlier run's document is stale first.
-    let e = failure(&mut s, "var i = app.activeDocument.pageItems[0]; i.remove(); i.isIsolated;");
+    let e = failure(&mut s, "var i = app.activeDocument.pageItems[0]; i.remove(); i.polarity;");
+    assert!(e.contains("Stale page item"), "{e}");
+    let e = failure(&mut s, "var i = app.activeDocument.pageItems[0]; i.remove(); i.sliced;");
     assert!(e.contains("Stale page item"), "{e}");
     run(&mut s, "#targetengine keep\nvar d = app.activeDocument;").unwrap();
     let e = failure(&mut s, "#targetengine keep\nd.layers;");
@@ -3285,7 +3344,7 @@ fn select_tool_makes_the_named_tool_current_when_the_run_ends() {
 #[test]
 fn unsupported_members_say_so() {
     let (mut s, _, _) = doc();
-    assert!(failure(&mut s, "app.activeDocument.gradients;").contains("Document.gradients is not available yet"));
+    assert!(failure(&mut s, "app.activeDocument.patterns;").contains("Document.patterns is not available yet"));
 }
 
 fn layer_names(s: &Session) -> Vec<String> {
@@ -3394,6 +3453,197 @@ fn layer_properties_round_trip_and_reject_bad_values() {
     }
     assert_eq!(format!("{:?}", s.active().unwrap().doc.layers), before);
     assert_eq!(undo_steps(&s), steps);
+}
+
+/// `Layer.sliced` makes the layer an object slice and releases it, each as one undo step, and keeps
+/// the selection.
+#[test]
+fn layer_sliced_makes_and_releases_the_layers_slice() {
+    let (mut s, a, b) = doc();
+    let layer = s.active().unwrap().doc.layers[0].id;
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    let steps = undo_steps(&s);
+    let out = log(&mut s, "var l = app.activeDocument.layers[0]; vc.log(l.sliced); l.sliced = true; vc.log(l.sliced); vc.log('sliced' in l);");
+    assert_eq!(out, [json!(false), json!(true), json!(true)]);
+    assert_eq!(undo_steps(&s), steps + 1);
+    let doc = &s.active().unwrap().doc;
+    assert_eq!(doc.slice_bounds(layer), doc.bounds_of(&[a, b], true));
+    assert!(!doc.is_slice(a) && !doc.is_slice(b));
+    assert_eq!(s.active().unwrap().selection.objects, [a]);
+    // The value it has runs no command.
+    run(&mut s, "app.activeDocument.layers[0].sliced = true;").unwrap();
+    assert_eq!(undo_steps(&s), steps + 1);
+    assert!(failure(&mut s, "app.activeDocument.layers[0].sliced = 1;").contains("true or false"));
+    run(&mut s, "app.activeDocument.layers[0].sliced = false;").unwrap();
+    assert_eq!(undo_steps(&s), steps + 2);
+    assert!(!s.active().unwrap().doc.is_slice(layer));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.active().unwrap().doc.is_slice(layer));
+}
+
+#[test]
+fn layer_sliced_is_refused_on_a_hidden_or_locked_layer() {
+    let (mut s, _, _) = doc();
+    let layer = s.active().unwrap().doc.layers[0].id;
+    let sub = NodeId(s.execute("layer.newSublayer", &json!({"parent": layer.0})).unwrap()["id"].as_u64().unwrap());
+    for (on, off) in [(json!({"locked": true}), json!({"locked": false})), (json!({"visible": false}), json!({"visible": true}))] {
+        let set = |s: &mut Session, id: NodeId, props: &Value| {
+            let mut p = props.clone();
+            p["ids"] = json!([id.0]);
+            s.execute("layer.setProps", &p).unwrap();
+        };
+        // The sublayer itself, then the layer it is in.
+        for id in [sub, layer] {
+            set(&mut s, id, &on);
+            let steps = undo_steps(&s);
+            let e = failure(&mut s, "app.activeDocument.layers[0].layers[0].sliced = true;");
+            assert!(e.contains(&format!("Cannot edit Layer {}", sub.0)) && e.contains("hidden or locked"), "{on}: {e}");
+            // Reading it, and the value it has, are taken.
+            assert_eq!(log(&mut s, "var l = app.activeDocument.layers[0].layers[0]; l.sliced = false; vc.log(l.sliced);"), [json!(false)]);
+            assert_eq!(undo_steps(&s), steps, "{on}");
+            assert!(!s.active().unwrap().doc.is_slice(sub));
+            set(&mut s, id, &off);
+        }
+    }
+    run(&mut s, "app.activeDocument.layers[0].layers[0].sliced = true;").unwrap();
+    assert!(s.active().unwrap().doc.is_slice(sub));
+}
+
+/// `PageItem.sliced` makes the object an object slice with the default options and releases it, with
+/// one undo step for each run, and keeps the selection and the targeted layer.
+#[test]
+fn page_item_sliced_makes_and_releases_the_objects_slice() {
+    let (mut s, a, b) = doc();
+    let layer = s.active().unwrap().doc.layers[0].id;
+    s.execute("layer.target", &json!({"id": layer.0})).unwrap();
+    let selection = |s: &Session| {
+        let sel = &s.active().unwrap().selection;
+        (sel.objects.clone(), sel.target)
+    };
+    let before = selection(&s);
+    assert_eq!(before.1, Some(layer));
+    let steps = undo_steps(&s);
+    // The rectangle made first is the lower one.
+    let out = log(&mut s, "var p = app.activeDocument.pageItems[1]; vc.log(p.sliced); p.sliced = true; vc.log(p.sliced); vc.log('sliced' in p);");
+    assert_eq!(out, [json!(false), json!(true), json!(true)]);
+    assert_eq!(undo_steps(&s), steps + 1);
+    let doc = &s.active().unwrap().doc;
+    assert_eq!(doc.slice_bounds(a), doc.bounds_of(&[a], true));
+    assert_eq!(doc.slice_options(a), Some(&crate::doc::SliceOptions::default()));
+    assert!(!doc.is_slice(b) && !doc.is_slice(layer));
+    assert_eq!(selection(&s), before);
+    // The value it has runs no command, and keeps the slice's options.
+    s.execute("object.slice.select", &json!({"slices": [a.0]})).unwrap();
+    s.execute("object.slice.options", &json!({"name": "logo"})).unwrap();
+    s.execute("layer.target", &json!({"id": layer.0})).unwrap();
+    let steps = undo_steps(&s);
+    run(&mut s, "app.activeDocument.pageItems[1].sliced = true;").unwrap();
+    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(s.active().unwrap().doc.slice_options(a).map(|o| o.name.as_str()), Some("logo"));
+    for value in ["1", "'true'", "null", "undefined"] {
+        let e = failure(&mut s, &format!("app.activeDocument.pageItems[1].sliced = {value};"));
+        assert!(e.contains("sliced must be true or false"), "{value}: {e}");
+    }
+    assert!(s.active().unwrap().doc.is_slice(a));
+    run(&mut s, "app.activeDocument.pageItems[1].sliced = false;").unwrap();
+    assert_eq!(undo_steps(&s), steps + 1);
+    assert!(!s.active().unwrap().doc.is_slice(a));
+    assert_eq!(selection(&s), before);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.active().unwrap().doc.is_slice(a));
+}
+
+/// An object inside a group or a compound path is sliced itself, without the group or compound path.
+/// The changes of one run are one undo step.
+#[test]
+fn page_item_sliced_slices_an_object_inside_a_group_or_compound_path() {
+    for (command, class) in [("object.group", "GroupItem"), ("object.compoundPath.make", "CompoundPathItem")] {
+        let (mut s, a, b) = doc();
+        s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+        s.execute(command, &json!({})).unwrap();
+        let steps = undo_steps(&s);
+        let out = log(
+            &mut s,
+            "var p = app.activeDocument.pageItems; p[1].sliced = true; vc.log(p[0].typename); vc.log(p[1].typename);\
+             for (var i = 0; i < 3; i++) vc.log(p[i].sliced);\
+             p[0].sliced = true; p[1].sliced = false; for (var i = 0; i < 3; i++) vc.log(p[i].sliced);",
+        );
+        let expected = [json!(class), json!("PathItem"), json!(false), json!(true), json!(false), json!(true), json!(false), json!(false)];
+        assert_eq!(out, expected, "{command}");
+        assert_eq!(undo_steps(&s), steps + 1, "{command}");
+        // The container is released, and the path in it stays a slice.
+        let out = log(
+            &mut s,
+            "var p = app.activeDocument.pageItems; p[1].sliced = true; p[0].sliced = false; for (var i = 0; i < 3; i++) vc.log(p[i].sliced);",
+        );
+        assert_eq!(out, [json!(false), json!(true), json!(false)], "{command}");
+        assert_eq!(undo_steps(&s), steps + 2, "{command}");
+    }
+}
+
+/// Changing `PageItem.sliced` is refused on an object that is hidden or locked, itself or by the
+/// group or layer it is in, or is on a locked artboard. The value it has is taken.
+#[test]
+fn page_item_sliced_is_refused_on_protected_objects() {
+    for target in ["locked", "hidden", "locked group", "hidden group", "locked layer", "hidden layer", "artboard"] {
+        for sliced in [false, true] {
+            let (mut s, a, b) = doc();
+            s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+            let g = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+            // The group, then its objects, topmost first.
+            run(&mut s, &format!("app.activeDocument.pageItems[2].sliced = {sliced};")).unwrap();
+            let layer = s.active().unwrap().doc.layer_containing(g).unwrap();
+            s.edit("Protect", |d, _| {
+                let id = match target {
+                    "artboard" => {
+                        d.artboards[0].locked = true;
+                        return Ok(());
+                    }
+                    "locked group" | "hidden group" => g,
+                    "locked layer" | "hidden layer" => layer,
+                    _ => a,
+                };
+                let n = d.node_mut(id).unwrap();
+                if target.starts_with("locked") {
+                    n.locked = true;
+                } else {
+                    n.visible = false;
+                }
+                Ok(())
+            })
+            .unwrap();
+            let steps = undo_steps(&s);
+            let e = failure(&mut s, &format!("app.activeDocument.pageItems[2].sliced = {};", !sliced));
+            let why = if target == "artboard" { "it is on a locked artboard" } else { "hidden or locked" };
+            assert!(e.contains(&format!("Cannot edit PathItem {}", a.0)) && e.contains(why), "{target}, {sliced}: {e}");
+            let out = log(&mut s, &format!("var p = app.activeDocument.pageItems[2]; p.sliced = {sliced}; vc.log(p.sliced);"));
+            assert_eq!(out, [json!(sliced)], "{target}");
+            assert_eq!(undo_steps(&s), steps, "{target}, {sliced}");
+            assert_eq!(s.active().unwrap().doc.is_slice(a), sliced, "{target}");
+        }
+    }
+}
+
+/// Point changes that wait to be written are written before `PageItem.sliced` checks the object, so
+/// a path whose points the script just moved onto a locked artboard is refused.
+#[test]
+fn page_item_sliced_is_refused_on_a_path_just_moved_onto_a_locked_artboard() {
+    let (mut s, _, _) = doc();
+    let c = rect(&mut s, 500.0, 20.0, 30.0, 40.0);
+    s.execute("select.none", &json!({})).unwrap();
+    s.edit("Lock Artboard", |d, _| {
+        d.artboards[0].locked = true;
+        Ok(())
+    })
+    .unwrap();
+    let out = log(
+        &mut s,
+        "var p = app.activeDocument.pathItems[0], q = p.pathPoints; p.sliced = true; p.sliced = false;\
+         for (var i = 0; i < q.length; i++) q[i].anchor = [q[i].anchor[0] - 400, q[i].anchor[1]];\
+         try { p.sliced = true; vc.log('sliced'); } catch (e) { vc.log(e.message); } vc.log(p.sliced);",
+    );
+    assert_eq!(out, [json!(format!("Cannot edit PathItem {}: it is on a locked artboard", c.0)), json!(false)]);
+    assert!(!s.active().unwrap().doc.is_slice(c));
 }
 
 #[test]
@@ -4987,7 +5237,7 @@ fn z_order_position_of_each_layer_lists_them_once() {
 }
 
 /// `groupItems.createFromFile` on a collection whose group is gone reports the stale object before
-/// the member that is not available yet.
+/// it looks at the file.
 #[test]
 fn create_from_file_on_a_stale_group_collection_reports_it_stale() {
     let (mut s, a, b) = doc();
@@ -4996,8 +5246,8 @@ fn create_from_file_on_a_stale_group_collection_reports_it_stale() {
     s.execute("select.none", &json!({})).unwrap();
     let e = failure(&mut s, "var g = app.activeDocument.groupItems[0], c = g.groupItems; g.remove(); c.createFromFile(new File('x.svg'));");
     assert!(e.contains("Stale page item"), "{e}");
-    let e = failure(&mut s, "app.activeDocument.groupItems[0].groupItems.createFromFile(new File('x.svg'));");
-    assert!(e.contains("GroupItems.createFromFile is not available yet"), "{e}");
+    let e = failure(&mut s, "app.activeDocument.groupItems[0].groupItems.createFromFile('x.svg');");
+    assert!(e.contains("imageFile must be a File"), "{e}");
 }
 
 /// Each `getByName` on a layer's `pageItems` is charged to the host budget like one on the
@@ -5683,16 +5933,17 @@ fn every_page_item_has_its_layer_and_members_check_this() {
 }
 
 /// A script that names each visible selected object after its place in `app.selection`, testing
-/// the members it uses with `hasOwnProperty` and `propertyIsEnumerable` first. A member that is not
-/// available yet, such as `isIsolated`, is read only when `hasOwnProperty` reports it, so it is
-/// never read.
+/// the members it uses with `hasOwnProperty` and `propertyIsEnumerable` first. The members of
+/// `later`, which a path, a group and type do not have available yet, are read only when
+/// `hasOwnProperty` reports them, so they are never read.
 const NAME_PICKED: &str = "\
-    var picked = app.selection, k = picked.length, named = 0;\
+    var picked = app.selection, k = picked.length, named = 0, later = ['polarity', 'symbolItems', 'textPath'];\
     if (!k) alert('Select something first.');\
     while (k--) {\
         var obj = picked[k];\
         var usable = obj.propertyIsEnumerable('name') && obj.hasOwnProperty('hidden') && !obj.hidden;\
-        if (obj.hasOwnProperty('isIsolated') && obj.isIsolated) usable = false;\
+        if (obj.hasOwnProperty('sliced') && obj.sliced) usable = false;\
+        for (var m = 0; m < later.length; m++) if (obj.hasOwnProperty(later[m]) && obj[later[m]]) usable = false;\
         if (usable) { obj.name = 'picked ' + k; named += 1; }\
     }\
     if (picked.length && named < picked.length) alert('Some objects were skipped.');";
@@ -5771,9 +6022,9 @@ fn page_items_report_their_available_members_as_their_own() {
          vc.log([p.hasOwnProperty('opacity'), p.hasOwnProperty('typename'), p.hasOwnProperty('duplicate'),\
            Object.prototype.hasOwnProperty.call(p, 'name'), p.propertyIsEnumerable('opacity'), d.hasOwnProperty('selection'),\
            app.hasOwnProperty('activeDocument')]);\
-         vc.log([p.hasOwnProperty('isIsolated'), p.hasOwnProperty('bringInPerspective'), d.hasOwnProperty('gradients'),\
+         vc.log([p.hasOwnProperty('polarity'), p.propertyIsEnumerable('polarity'), d.hasOwnProperty('patterns'),\
            p.hasOwnProperty('nosuch'), p.hasOwnProperty('hasOwnProperty'), p.hasOwnProperty('constructor')]);\
-         vc.log([keys.indexOf('opacity') >= 0, keys.indexOf('typename') >= 0, keys.indexOf('duplicate'), keys.indexOf('isIsolated')]);",
+         vc.log([keys.indexOf('opacity') >= 0, keys.indexOf('typename') >= 0, keys.indexOf('duplicate'), keys.indexOf('polarity')]);",
     );
     assert_eq!(out[0], json!([true, true, true, true, true, true, true]));
     // Members that are not available yet, unknown names and inherited ones are not the object's own.

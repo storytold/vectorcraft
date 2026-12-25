@@ -1,0 +1,1 @@
+A CMYK document printed without a printer profile carries its CMYK profile in the print PDF, and a job that Windows draws is written in sRGB through that profile, so it prints with the colors the canvas shows (#7034, #11389, #14473).
