@@ -487,6 +487,7 @@ fn export_drawings_with(
     if drawings.is_empty() {
         return Ok(vec![]);
     }
+    let _profiles = vectorcraft_render::keep_cmyk_profiles();
     let drawn = doc.with_open_fills_hidden();
     // Where every stroke is a line, the two strokes a blend step can draw for one would be the same
     // line twice, which a machine would cut twice.
