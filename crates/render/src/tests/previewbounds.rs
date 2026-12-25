@@ -510,6 +510,53 @@ fn a_shadow_of_solids_is_measured_where_it_is_painted() {
     }
 }
 
+/// Each copy that a Transform effect makes of solids is measured with the shadow listed before that
+/// effect, turned with the copy: the box of a path, a group or an instance is that of the art written
+/// for export, on the canvas, with Use Preview Bounds and in what a change draws again.
+#[test]
+fn each_copy_of_solids_is_measured_with_its_own_shadow() {
+    let fx = [
+        effect("threeD.extrude", json!({"depth": 60, "rotationX": 0, "rotationY": 45, "rotationZ": 0})),
+        shadow(40.0, 0.0),
+        effect("distort.transform", json!({"rotate": 180, "moveV": 120, "copies": 1})),
+    ];
+    for what in ["a path", "a group", "an instance"] {
+        let mut d = doc();
+        let member = square(&mut d, 170.0, 100.0, 40.0);
+        let n = match what {
+            "a path" => member,
+            "a group" => group(&mut d, vec![member]),
+            _ => instance(&mut d, member, Affine::IDENTITY),
+        };
+        let n = with(n, &fx);
+        let mut alone = d.clone();
+        let id = insert(&mut alone, n.clone());
+        let exported = painted(&effects::bake_document(&alone).unwrap()).unwrap();
+        let reach = crate::fx::painted_reach(&alone.symbol_boxes(), alone.node(id).unwrap()).unwrap();
+        assert!(near(reach, exported, 2.5), "{what}: a change draws {reach:?} again, and the export paints {exported:?}");
+        let measured = assert_measured_as_painted(d, n, 1.5, what);
+        assert!(near(measured, exported, 1.5), "{what}: measured {measured:?}, and the export paints {exported:?}");
+    }
+}
+
+/// The outline of an image on white around copied solids holds the shadow of each copy once.
+#[test]
+fn an_image_on_white_around_copied_solids_holds_each_shadow_once() {
+    let mut d = doc();
+    let n = with(
+        square(&mut d, 100.0, 100.0, 40.0),
+        &[
+            effect("threeD.extrude", json!({"depth": 10, "rotationX": 0, "rotationY": 0, "rotationZ": 0})),
+            shadow(40.0, 0.0),
+            effect("distort.transform", json!({"moveV": 120, "copies": 1})),
+            rasterize(true, false, 0.0),
+        ],
+    );
+    let (outline, _) = crate::fx::drawn_outline(&d.symbol_boxes(), &n).unwrap();
+    let area = outline.bounding_box();
+    assert!(near(area, Rect::new(100.0, 100.0, 180.0, 260.0), 2.5), "{area:?}");
+}
+
 /// Crop Marks draw an Intertwine group with its shadow, and it is measured with its shadow. The marks
 /// count only in an image, as for any other object: outside one they are around the measured art.
 #[test]
@@ -727,16 +774,8 @@ fn an_image_around_an_instance_has_the_room_that_its_own_strokes_leave() {
         n.scale_art_strokes(scale);
         n.extras_mut().symbol_overrides = overrides;
         let outer = with(group(&mut d, vec![n]), &[rasterize(true, false, 0.0)]);
-        // The renderer only estimates the box of an instance that scales its strokes
-        // ([`vectorcraft_doc::SymbolBoxes::quick`]), so the image it paints has at least this room.
-        let expected = Rect::new(90.0, 90.0, 170.0, 170.0);
-        let drawn = crate::drawn_bounds(&d, &outer).unwrap();
-        let id = insert(&mut d, outer);
-        let measured = effects::preview::bounds_of(&d, &[id], true).unwrap();
-        let what = format!("a stroke of {weight} scaled by {scale}");
-        assert!(near(measured, expected, 1e-6) && near(drawn, expected, 1e-6), "{what}: measured {measured:?}, drawn {drawn:?}");
-        let image = painted(&d).unwrap();
-        assert_eq!(image.union(measured), image, "{what}: the image holds the room measured for it");
+        let measured = assert_measured_as_painted(d, outer, 1e-6, &format!("a stroke of {weight} scaled by {scale}"));
+        assert!(near(measured, Rect::new(90.0, 90.0, 170.0, 170.0), 1e-6), "a stroke of {weight} scaled by {scale}: {measured:?}");
     }
 }
 
@@ -823,6 +862,47 @@ fn an_image_has_the_room_of_an_instances_own_stroke() {
     assert!(near(measured, Rect::new(110.0, 110.0, 240.0, 180.0), 1e-6), "{measured:?}");
 }
 
+/// The white image around a scaled or turned instance ends at the strokes in its art, without room for miters that the
+/// art does not have.
+#[test]
+fn an_image_ends_at_the_strokes_of_a_placed_instance() {
+    let at = Affine::translate((200.0, 200.0));
+    let placements = [
+        ("scaled", at * Affine::scale_non_uniform(3.0, 2.0), 1.0, Some(Rect::new(198.0, 198.0, 262.0, 242.0))),
+        ("turned a quarter", at * Affine::rotate(std::f64::consts::FRAC_PI_2), 1.0, Some(Rect::new(178.0, 198.0, 202.0, 222.0))),
+        ("turned", at * Affine::rotate(0.5), 1.0, None),
+        ("with scaled strokes", at, 3.0, Some(Rect::new(194.0, 194.0, 226.0, 226.0))),
+    ];
+    // The group on its own, and with a guide inside the art.
+    for guide in [false, true] {
+        for (what, xf, strokes, expected) in &placements {
+            let what = format!("{what}, with a guide {guide}");
+            let mut d = doc();
+            let art = path(&mut d, shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::basic(black(), black(), 4.0));
+            let mut n = instance(&mut d, art, *xf);
+            n.scale_art_strokes(*strokes);
+            let mut members = vec![n];
+            if guide {
+                let mut line = path(&mut d, shapes::line(Point::new(200.0, 202.0), Point::new(200.0, 204.0)), Appearance::default());
+                if let NodeKind::Path { guide, .. } = &mut line.kind {
+                    *guide = true;
+                }
+                members.push(line);
+            }
+            let outer = with(group(&mut d, members), &[rasterize(true, false, 0.0)]);
+            // The image around the turned square starts between two of the half-point pixels that are read.
+            let tolerance = if expected.is_some() { 1e-6 } else { 0.5 };
+            // The white image alone paints out to the measured box, with no help from the editing box.
+            let mut page = d.clone();
+            insert(&mut page, outer.clone());
+            let drawn = painted(&page).unwrap();
+            let measured = assert_measured_as_painted(d, outer, tolerance, &what);
+            assert!(near(measured, drawn, tolerance), "{what}: measured {measured:?}, painted {drawn:?}");
+            assert!(expected.is_none_or(|e| near(measured, e, 1e-6)), "{what}: {measured:?}");
+        }
+    }
+}
+
 #[test]
 fn an_image_has_the_room_of_a_clipping_path_in_symbol_art() {
     for geometry in [false, true] {
@@ -897,15 +977,8 @@ fn an_image_has_the_room_of_a_clipping_path_in_symbol_art() {
     n.extras_mut().symbol_overrides = vec![vectorcraft_doc::SymbolOverride { stroke: Some(Paint::None), ..Default::default() }];
     n.scale_art_strokes(2.0);
     let outer = with(group(&mut d, vec![n]), &[rasterize(true, false, 0.0)]);
-    // The renderer only estimates the box of an instance that scales its strokes
-    // ([`vectorcraft_doc::SymbolBoxes::quick`]), so the image it paints has at least this room.
-    let expected = Rect::new(140.0, 140.0, 180.0, 180.0);
-    let drawn = crate::drawn_bounds(&d, &outer).unwrap();
-    let id = insert(&mut d, outer);
-    let measured = effects::preview::bounds_of(&d, &[id], true).unwrap();
-    assert!(near(measured, expected, 1e-6) && near(drawn, expected, 1e-6), "measured {measured:?}, drawn {drawn:?}");
-    let image = painted(&d).unwrap();
-    assert_eq!(image.union(measured), image, "the image holds the room measured for it");
+    let measured = assert_measured_as_painted(d, outer, 1e-6, "a shadow inside a stroke taken away");
+    assert!(near(measured, Rect::new(140.0, 140.0, 180.0, 180.0), 1e-6), "{measured:?}");
     // Instances 13 deep, each symbol's art with a hidden member and each instance with an override,
     // count once each, so there are instances left for the last one, whose shadow reaches farthest.
     let mut d = doc();

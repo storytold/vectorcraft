@@ -1491,6 +1491,30 @@ fn rasterize_replaces_selection_with_image() {
     assert_eq!(selected(&s), vec![img]);
 }
 
+/// The image Object › Rasterize makes of type holds the miter spikes of the characters' strokes, which
+/// draw past the type's visual bounds, and ends less than a pixel past them.
+#[test]
+fn rasterize_holds_the_miter_spikes_of_type() {
+    let mut s = session();
+    let t = id_of(&s.execute("text.create", &json!({"x": 100, "y": 200, "text": "V", "size": 100})).unwrap());
+    s.edit("Fixture", |d, _| {
+        let NodeKind::Text(t) = &mut d.node_mut(t).unwrap().kind else { panic!("type") };
+        for r in &mut t.runs {
+            (r.style.stroke, r.style.stroke_width, r.style.stroke_miter_limit) = (Paint::solid(Color::BLACK), 16.0, 10.0);
+        }
+        Ok(())
+    })
+    .unwrap();
+    let visual = s.doc().unwrap().doc.bounds_of(&[t], true).unwrap();
+    let letters = vectorcraft_render::effects::outline_text(&node(&s, t)).unwrap().visual_bounds().unwrap();
+    assert!(letters.x0 < visual.x0 - 2.0, "the spikes {letters:?} pass {visual:?}");
+    sel(&mut s, &[t]);
+    let img = id_of(&s.execute("object.rasterize", &json!({"ppi": 72, "padding": 0})).unwrap());
+    let (image, want) = (node(&s, img).geometric_bounds().unwrap(), visual.union(letters));
+    assert!(image.inflate(1e-6, 1e-6).contains_rect(want), "{image:?} holds {want:?}");
+    assert!(want.inflate(1.0, 1.0).contains_rect(image), "{image:?} is no larger than {want:?} in whole pixels");
+}
+
 /// Object › Rasterize draws no guides, so the image of a group ends at the group's other art.
 #[test]
 fn rasterize_leaves_the_guides_of_a_group_out_of_its_image() {
@@ -4314,6 +4338,38 @@ fn change_case_refuses_a_range_that_splits_a_character() {
     let done = s.execute("type.changeCase", &json!({"case": "upper", "id": t.0, "start": 0, "end": 2})).unwrap();
     assert_eq!(plain(&s, t), "Stop");
     assert_eq!(done["end"], json!(1), "where the changed characters end");
+}
+
+/// Ruby stays over its characters when a case takes more or fewer bytes than the text had, in one
+/// run or several, and when only some characters change.
+#[test]
+fn change_case_keeps_ruby_over_its_characters() {
+    let spans = |s: &Session, t: NodeId| match node(s, t).kind {
+        NodeKind::Text(o) => o.ruby.iter().map(|r| (r.start, r.end)).collect::<Vec<_>>(),
+        _ => panic!("not text"),
+    };
+    for (params, want, ruby) in [
+        (json!({"case": "upper"}), "SX SY", [(1, 2), (3, 5)]),
+        (json!({"case": "title"}), "Sx Sy", [(1, 2), (3, 5)]),
+        (json!({"case": "lower"}), "ſx ſy", [(2, 3), (4, 7)]),
+        (json!({"case": "upper", "start": 0, "end": 2}), "Sx ſy", [(1, 2), (3, 6)]),
+        (json!({"case": "upper", "start": 4, "end": 7}), "ſx SY", [(2, 3), (4, 6)]),
+    ] {
+        for split in [false, true] {
+            let mut s = session();
+            let t = text(&mut s, "ſx ſy");
+            for (start, end) in [(2, 3), (4, 7)] {
+                s.execute("type.ruby", &json!({"id": t.0, "text": "r", "start": start, "end": end})).unwrap();
+            }
+            if split {
+                s.execute("text.setRangeStyle", &json!({"id": t.0, "start": 2, "end": 4, "size": 30})).unwrap();
+            }
+            let mut params = params.clone();
+            params["id"] = json!(t.0);
+            s.execute("type.changeCase", &params).unwrap();
+            assert_eq!((plain(&s, t).as_str(), spans(&s, t)), (want, ruby.to_vec()), "{params} split: {split}");
+        }
+    }
 }
 
 /// #8521: the frames of a threaded story, given in thread order, change case as one text: sentence

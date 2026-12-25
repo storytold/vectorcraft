@@ -67,7 +67,7 @@ pub(super) fn show(ui: &mut egui::Ui, name: &str, sample: Option<&live_preview::
 
 /// The pixels of a picture `size` points across and its pixels per point: those of the screen, or the most that keep each side
 /// within the largest texture side.
-fn raster(ctx: &egui::Context, size: egui::Vec2) -> ([u32; 2], f32) {
+pub(super) fn raster(ctx: &egui::Context, size: egui::Vec2) -> ([u32; 2], f32) {
     let density = crate::canvas::frame_ppp(size, ctx.pixels_per_point(), texture_side(ctx) as usize);
     let pixels = |points: f32| (points * density).round().max(0.) as u32;
     ([pixels(size.x), pixels(size.y)], density)
@@ -140,13 +140,18 @@ fn sample_picture(
 }
 
 /// `art` in `ink` on a transparent picture of `size` pixels with `density` pixels per point.
-fn draw(art: &SampleArt, [width, height]: [u32; 2], density: f32, ink: egui::Color32) -> Result<egui::ColorImage, String> {
-    let density = f64::from(density);
+fn draw(art: &SampleArt, size: [u32; 2], density: f32, ink: egui::Color32) -> Result<egui::ColorImage, String> {
+    let [width, height] = size.map(|side| f64::from(side) / f64::from(density));
     let [r, g, b, _] = ink.to_normalized_gamma_f32();
-    let doc = art.fit(f64::from(width) / density, f64::from(height) / density, f64::from(LARGEST_SAMPLE), Color::from_display_rgb([r, g, b]))?;
+    let doc = art.fit(width, height, f64::from(LARGEST_SAMPLE), Color::from_display_rgb([r, g, b]))?;
+    Ok(render(&doc, size, density))
+}
+
+/// `doc` on a transparent picture of `size` pixels with `density` pixels per point.
+pub(super) fn render(doc: &vectorcraft_doc::Document, [width, height]: [u32; 2], density: f32) -> egui::ColorImage {
     let options = vectorcraft_render::RenderOptions { background: None, artboards: false, ..Default::default() };
-    let image = vectorcraft_render::Renderer::new().render_words(&doc, width, height, Affine::scale(density), &options);
-    Ok(crate::canvas::color_image_owned(image))
+    let image = vectorcraft_render::Renderer::new().render_words(doc, width, height, Affine::scale(f64::from(density)), &options);
+    crate::canvas::color_image_owned(image)
 }
 
 #[cfg(test)]
@@ -167,7 +172,7 @@ mod tests {
     const PICTURE: &str = "Font preview A";
 
     /// `sample` in a font whose letter A is a rectangle.
-    fn art(sample: &str) -> Result<SampleArt, String> {
+    fn picture(sample: &str) -> Result<live_preview::Picture, String> {
         let mut doc = Document::new(500., 1000.);
         doc.artboards[0].name = "A".into();
         let layer = doc.layers[0].id;
@@ -176,13 +181,14 @@ mod tests {
         let node = Node::path(doc.alloc_id(), letter, Appearance::default_art());
         doc.insert(Some(layer), 0, node).map_err(|error| error.to_string())?;
         let features = Features::default();
-        let letters = collect_with_metrics(&doc, "", 800, false, 50, &features, "")?;
-        SampleArt::new(&export(&letters, "Proof", "", "ttf")?, sample, &letters, &features)
+        let letters = collect_with_metrics(&doc, "", 800, false, 50, &features, "ttf")?;
+        let art = SampleArt::new(&export(&letters, "Proof", "", "ttf")?, sample, &letters, &features)?;
+        Ok(live_preview::Picture::new(art, &letters))
     }
 
     /// The pixels of `sample` drawn in a picture of `size`, row by row.
     fn inked(sample: &str, size: [u32; 2], density: f32, ink: egui::Color32) -> Result<Vec<Vec<egui::Color32>>, String> {
-        let image = draw(&art(sample)?, size, density, ink)?;
+        let image = draw(&picture(sample)?.art, size, density, ink)?;
         assert_eq!(image.size, size.map(|side| side as usize));
         Ok(image.pixels.chunks(image.size[0]).map(<[_]>::to_vec).collect())
     }
@@ -263,7 +269,7 @@ mod tests {
     #[test]
     fn the_sample_is_drawn_on_a_job() -> Result<(), String> {
         let (size, ink) = ([200, 112], egui::Color32::WHITE);
-        let source = Request { sample: live_preview::Picture::new(art("A")?), size, density: 1., ink };
+        let source = Request { sample: picture("A")?, size, density: 1., ink };
         let request = ThumbRequest::exact(200., 1.);
         let job = || match source.render(&PAPER, &request) {
             ThumbRender::Later(job) => job,

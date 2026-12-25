@@ -62,11 +62,24 @@ pub fn needs_bake(n: &Node) -> bool {
     needs_own_bake(n) || n.children().is_some_and(|ch| ch.iter().any(|c| needs_bake(c)))
 }
 
+/// Does anything in `n`'s subtree need baking for more than its color adjustments, which leave the
+/// shape as it is?
+pub fn needs_reshaping(n: &Node) -> bool {
+    needs_own_reshaping(n)
+        || n.type_path_shape().is_some_and(|shape| needs_reshaping(&shape))
+        || n.children().is_some_and(|ch| ch.iter().any(|c| needs_reshaping(c)))
+}
+
 /// Does `n` itself need baking, whatever its members need?
 fn needs_own_bake(n: &Node) -> bool {
+    has_adjustment(n) || needs_own_reshaping(n) || n.type_path_shape().is_some_and(|shape| needs_bake(&shape))
+}
+
+/// Does `n` itself need baking for more than color adjustments, whatever its members and the frame
+/// of its type need?
+fn needs_own_reshaping(n: &Node) -> bool {
     crate::has_revolve(n)
         || crate::has_solid(n)
-        || has_adjustment(n)
         || has_crop_marks(n)
         || crate::addons::halftone::has_halftone(n)
         || has_pathfinder(n)
@@ -76,7 +89,6 @@ fn needs_own_bake(n: &Node) -> bool {
         || n.projection().is_some()
         || n.appearance.items.iter().any(|i| has_geometry(item_effects(i)))
         || has_instance_row_raster(n)
-        || n.type_path_shape().is_some_and(|shape| needs_bake(&shape))
 }
 
 fn geometry(n: &Node) -> Option<(PathData, FillRule)> {
@@ -2222,6 +2234,18 @@ fn bake_solids(d: &mut Document, n: &Node, art: Node) -> Node {
     bake_pieces(d, solids_as_drawn(n, art))
 }
 
+/// The baked art of the 3D effect of `n`, when each copy that a Transform effect makes of its solids
+/// carries the raster effects listed before that Transform effect ([`crate::finish_solids`]): a group
+/// of those copies, each a group with its raster effects, with the effects drawn around all of them.
+/// `None` for any other object.
+pub fn expand_carrying_solids(d: &mut Document, n: &Node) -> Option<Node> {
+    if !crate::solids_may_carry_raster(n) {
+        return None;
+    }
+    let art = crate::revolve::expand_revolve_art_in(Some(d), n).or_else(|| crate::solid_art_drawn_in(Some(d), n))?;
+    crate::copies_carry_raster(&art).then(|| bake_solids(d, n, art))
+}
+
 /// `art`, the solids that the 3D effects of `n` draw, with the Knockout Group the canvas draws them
 /// with: the solids of a live object or a symbol instance never knock each other out; those of a
 /// group or layer do as its setting says.
@@ -2503,7 +2527,11 @@ fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline: Option<OutlineS
                     }
                 }
             }
-            _ => piece(ig, rule, it),
+            _ => {
+                let mut made = piece(ig, rule, it);
+                crate::reshape::keep_outlined_stroke(&m.appearance, Arc::make_mut(&mut made));
+                made
+            }
         };
         // A stroke outlined as a filled path draws only that stroke, also when the path has no fill.
         pieces.push(marked(made, outlined(item) || (filled && !item.is_fill())));
