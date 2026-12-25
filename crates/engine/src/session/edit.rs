@@ -443,6 +443,7 @@ pub(crate) fn settle(
     // An edit that makes the canvas infinite is laid out with its limit; one that makes it
     // standard keeps the infinite limit, so the checks see what ends past the standard one.
     let _limit = vectorcraft_doc::canvas::CoordLimit::set(before.coord_limit().max(doc.coord_limit()));
+    cmd::intertwine::settle_moved_copies(before, doc);
     // Global Edit: the other members take what the edit changed about the one it edited.
     if let Some(ge) = global_edit {
         let selected_before = if trimmed.is_none() { before_sel.objects.as_slice() } else { &[] };

@@ -75,6 +75,7 @@ impl Serialize for Node {
             e.clip_paint_bounds.is_none(),
             e.image_quad.is_none(),
             is_default(&e.embedded_profile),
+            is_default(&e.raised_copy),
             generated.is_none(),
         ];
         let mut st = s.serialize_struct("Node", skips.iter().filter(|s| !**s).count())?;
@@ -149,6 +150,7 @@ impl Serialize for Node {
         field!("clip_paint_bounds", &e.clip_paint_bounds);
         field!("image_quad", &e.image_quad);
         field!("embedded_profile", &e.embedded_profile);
+        field!("raised_copy", &e.raised_copy);
         field!("generated", &generated.map(|g| crate::generated::Wire::of(g, self)));
         st.end()
     }
@@ -339,6 +341,9 @@ pub(super) struct NodeWire {
     /// Kept for images only.
     #[serde(default)]
     embedded_profile: bool,
+    /// Kept for clip groups only.
+    #[serde(default)]
+    raised_copy: bool,
     /// Read as it is and checked against the node's kind and art ([`crate::generated`]).
     #[serde(default, deserialize_with = "present_value")]
     generated: Option<serde_json::Value>,
@@ -567,7 +572,6 @@ impl From<NodeWire> for Node {
             outlined_text_stroke: false,
             converted_type: false,
             repeater_copies: false,
-            raised_copy: false,
             slicing_box: None,
             layout_box: None,
             pixelated: w.pixelated,
@@ -612,6 +616,7 @@ impl From<NodeWire> for Node {
             clip_paint_bounds: w.clip_paint_bounds,
             image_quad,
             embedded_profile: w.embedded_profile,
+            raised_copy: w.raised_copy,
             generated: w.generated.and_then(|g| crate::generated::read(g, &mut w.kind)),
             // Non-path clipping marks are restored by the containing mask on read.
             clipping: false,

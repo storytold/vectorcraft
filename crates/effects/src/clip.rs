@@ -76,7 +76,8 @@ pub fn reshaped_clip_outline(clip: &Node) -> Option<Option<(BezPath, FillRule)>>
 /// union, and the group is marked as such pieces
 /// ([`vectorcraft_doc::NodeExtras::clip_pieces`]), so a clipping path that paints still paints
 /// them ([`Node::clip_paint`]). A compound shape or a group or layer with a Pathfinder effect holds
-/// the shapes the operation leaves in place of its members. `None` when nothing in it has a geometry
+/// the shapes the operation leaves in place of its members, and a live object with one in it is the
+/// group of its art, with the operation applied to that art. `None` when nothing in it has a geometry
 /// effect or a Pathfinder operation. Effects on the clip group or around it then reshape the result,
 /// after its own.
 pub(crate) fn with_clip_effects_applied(n: &Node) -> Option<Node> {
@@ -323,6 +324,55 @@ fn clear_paint_beside_glyphs(n: &mut Node) {
     }
 }
 
+/// Is `n` a live object that holds a compound shape, or a group or layer with a Pathfinder effect
+/// other than Trap, whose operation the region it clips to takes ([`operated_live_art`])? A placed
+/// document clips by its frame.
+fn holds_operation(n: &Node) -> bool {
+    fn holds(n: &Node) -> bool {
+        n.children().is_some_and(|ch| ch.iter().any(|c| crate::group::cuts_members(c) || holds(c)))
+    }
+    vectorcraft_doc::live::is_live(n) && !matches!(n.kind, NodeKind::PlacedDocument(_)) && holds(n)
+}
+
+/// Live object `n`, a clipping path or part of one, as the group of the art it clips by when it
+/// [holds an operation](holds_operation), with the live objects in that art evaluated too and the
+/// effects of each on its group. The operations and effects in it are left for
+/// [`clip_effects_applied`], which flattening reaches with the same art. All the objects made count
+/// against one [`vectorcraft_doc::live::MAX_GENERATED`]; a live object past it adds nothing. `None`
+/// for any other object.
+fn operated_live_art(n: &Node) -> Option<Node> {
+    use vectorcraft_doc::intertwine::MarkRaised;
+    use vectorcraft_doc::live;
+
+    // `taken`: an operation around `n` takes what a clip group in it clips as shapes as well.
+    fn evaluated(n: &Node, taken: bool) -> Node {
+        // A placed document in the art of a live object clips by its art.
+        let mut art = if live::is_live(n) {
+            let Some(mut art) = live::expanded_clip_group(n, crate::live::clip_region_hooks(None)) else {
+                return Node { visible: n.visible, ..Node::group(n.id, vec![]) };
+            };
+            // A distorted Repeater's group has its boundary's effects, which run before its own.
+            art.appearance.effects.extend(n.appearance.effects.iter().cloned());
+            art.set_clipping_path(n.is_clipping_path());
+            art.take_shape_mode(n);
+            art
+        } else {
+            n.clone()
+        };
+        let takes = crate::has_pathfinder(&art);
+        let _marks = takes.then(MarkRaised::enter);
+        let (taken, clips) = (taken || takes, art.clips());
+        for (i, c) in art.children_mut().into_iter().flatten().enumerate() {
+            let adds = (clips && i == 0) || (c.visible && (taken || !clips));
+            if adds && live::subtree_has_live(c) {
+                *c = std::sync::Arc::new(evaluated(c, taken));
+            }
+        }
+        art
+    }
+    holds_operation(n).then(|| live::with_generation_budget(live::MAX_GENERATED, || evaluated(n, false)))
+}
+
 /// Does `n`, a clipping path or part of one, or anything it clips by have a visible geometry effect
 /// or a Pathfinder operation that [`clip_effects_applied`] applies (with `items` as it takes it)? A
 /// guide clips nothing, so its effects do not count.
@@ -332,6 +382,7 @@ pub(crate) fn clip_takes_geometry(n: &Node, items: bool) -> bool {
     }
     let compound = matches!(n.kind, NodeKind::Compound { .. });
     crate::group::cuts_members(n)
+        || holds_operation(n)
         || crate::has_geometry(&n.appearance.effects)
         || (items
             && (compound || matches!(n.kind, NodeKind::Path { .. }))
@@ -345,6 +396,9 @@ pub(crate) fn clip_takes_geometry(n: &Node, items: bool) -> bool {
 /// visited in an inline graphic makes that graphic incomplete
 /// ([`crate::reshape::note_inline_art_left`]).
 fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool) -> Option<Node> {
+    if let Some(art) = operated_live_art(n) {
+        return Some(clip_effects_applied(&art, items, take).unwrap_or(art));
+    }
     // A Pathfinder operation takes the members with their own effects, before the effects around them.
     // Each member, at every depth, is visited for it, and the shapes it leaves are then visited as members.
     // The operation also takes the visible art that a nested clip group clips.

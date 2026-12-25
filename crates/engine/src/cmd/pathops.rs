@@ -373,6 +373,12 @@ fn any_leaf(n: &Node, visit: &mut impl FnMut(&Node) -> bool) -> bool {
     }
 }
 
+/// The members of a group that add shapes: all but the marked copies of raised members
+/// ([`vectorcraft_doc::NodeExtras::raised_copy`]), whose shapes the members themselves add.
+fn shape_members(children: &[Arc<Node>]) -> impl Iterator<Item = &Arc<Node>> {
+    children.iter().filter(|c| !c.extras().raised_copy)
+}
+
 /// [`pf_leaves`] of what is shown: a hidden object, and everything inside a hidden group, is
 /// skipped, and a group, layer or compound shape with a Pathfinder effect is the shapes that effect
 /// leaves ([`operated_leaves`]).
@@ -389,7 +395,7 @@ pub(crate) fn shown_pf_leaves(d: &Document, n: &Node, out: &mut Vec<Node>) {
             let hook = |c: &Node| vectorcraft_render::effects::outline_object(Some(d), c);
             match vectorcraft_render::effects::compound_shape_art(Some(d), n, Some(&hook)) {
                 Some(art) => out.push(art),
-                None => children.iter().for_each(|c| shown_pf_leaves(d, c, out)),
+                None => shape_members(children).for_each(|c| shown_pf_leaves(d, c, out)),
             }
         }
         _ => leaves(n, out),
@@ -535,7 +541,7 @@ pub(crate) fn pf_leaves(d: &Document, n: &Node, out: &mut Vec<Node>) {
             let hook = |c: &Node| vectorcraft_render::effects::outline_object(Some(d), c);
             match vectorcraft_render::effects::compound_shape_art(Some(d), n, Some(&hook)) {
                 Some(art) => out.push(art),
-                None => children.iter().for_each(|c| pf_leaves(d, c, out)),
+                None => shape_members(children).for_each(|c| pf_leaves(d, c, out)),
             }
         }
         _ => leaves(n, out),
@@ -613,7 +619,7 @@ fn clipped_pf_leaves(d: &Document, n: &Node, clip: Option<&Arc<Clip>>, precision
         return Ok(());
     }
     if !*clips {
-        return children.iter().try_for_each(|c| clipped_pf_leaves(d, c, clip, precision, out));
+        return shape_members(children).try_for_each(|c| clipped_pf_leaves(d, c, clip, precision, out));
     }
     let Some((first, rest)) = children.split_first() else { return Ok(()) };
     let mut region = match vectorcraft_render::effects::clip_outline(first) {
@@ -629,7 +635,7 @@ fn clipped_pf_leaves(d: &Document, n: &Node, clip: Option<&Arc<Clip>>, precision
         region = Clip { path, rule: FillRule::NonZero, nested: true };
     }
     let region = Arc::new(region);
-    rest.iter().try_for_each(|c| clipped_pf_leaves(d, c, Some(&region), precision, out))
+    shape_members(rest).try_for_each(|c| clipped_pf_leaves(d, c, Some(&region), precision, out))
 }
 
 /// `path`, filled by `rule`, where `clip` shows it: its area intersected with the region, filled
@@ -1971,11 +1977,12 @@ impl<'a> OffsetTargets<'a> {
 }
 
 /// Whether Offset Path works on member `c`, at index `i`, of group `n`: not on a hidden one, nor on a
-/// clipping path or the source shapes of a Shaper Group, which are not drawn. It works on a locked one
-/// only when `whole`: `n` is, or is in, a group whose members make the art together
+/// clipping path or the source shapes of a Shaper Group, which are not drawn, nor on the marked copy of
+/// a raised member ([`vectorcraft_doc::NodeExtras::raised_copy`]), which adds no shape. It works on a
+/// locked one only when `whole`: `n` is, or is in, a group whose members make the art together
 /// ([`offsets_stay_outside`]), and a locked member shapes that art too.
 fn takes_offsets(n: &Node, i: usize, c: &Node, whole: bool) -> bool {
-    c.visible && (whole || !c.locked) && !c.is_clipping_path() && !(i == 0 && (n.clips() || n.extras().shaper.is_some()))
+    c.visible && (whole || !c.locked) && !c.is_clipping_path() && !c.extras().raised_copy && !(i == 0 && (n.clips() || n.extras().shaper.is_some()))
 }
 
 /// Whether `n` is a path that Offset Path works on, or a group with one ([`takes_offsets`]). `whole`

@@ -5377,6 +5377,14 @@ impl Lerp {
         self.step(t, tc, false)
     }
 
+    /// Mark clip group `step` as the copy of a raised member ([`crate::NodeExtras::raised_copy`])
+    /// when both keys are such copies.
+    fn mark_raised(&self, step: &mut Node) {
+        if step.clips() && self.a.extras().raised_copy && self.b.extras().raised_copy {
+            step.extras_mut().raised_copy = true;
+        }
+    }
+
     /// The object of [`Self::at_eased`], with its ids 0 or, with `keep_ids`, with the ids of the
     /// objects of the keys it is made from: of the nearer one where two are paired.
     fn step(&self, t: f64, tc: f64, keep_ids: bool) -> Node {
@@ -5390,6 +5398,7 @@ impl Lerp {
                 let mut g = Node::new(NodeId(0), NodeKind::Group { children, clip: *clip });
                 g.isolate = base.isolate;
                 g.knockout = base.knockout;
+                self.mark_raised(&mut g);
                 g
             }
             Shape::Mesh => {

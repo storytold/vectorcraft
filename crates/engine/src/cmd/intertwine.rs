@@ -21,11 +21,13 @@
 //! and Send to Back where three or more objects overlap:
 //! <https://helpx.adobe.com/illustrator/desktop/manage-objects/reshape-transform-objects/create-intertwined-objects.html>).
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData, Point, SubPath};
 use craft_pathops as po;
 use serde_json::{Value, json};
+use vectorcraft_doc::intertwine::MarkRaised;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 use vectorcraft_tools::intertwine::{
     Face, drawn_order, face_at, faces_in, faces_of, in_intertwine, is_intertwine, nonempty, painted_areas, refused_member,
@@ -274,28 +276,64 @@ pub(crate) fn settle_members(d: &mut Document, placed: &[(NodeId, Option<NodeId>
 
 // ---------- Expand ----------
 
-/// The art that `evaluate` makes for object `id` of `d`, as art of the document. When a compound shape
-/// or a Pathfinder operation around `id` takes its shapes, the areas where an Intertwine in it raises
-/// one member over another stay out of them, as they do while the Intertwine is live.
-pub(super) fn evaluated_for(d: &Document, id: NodeId, evaluate: impl FnOnce() -> Result<Node>) -> Result<Node> {
-    use vectorcraft_doc::intertwine::{MarkRaised, without_raised_copies};
-    use vectorcraft_render::effects::{cuts_members, settle_raised_copies};
+/// Hold what this gives while art is made to replace object `id` of `d` or something in it. In a
+/// compound shape or a group or layer with a Pathfinder effect around `id`, at any depth, the parts
+/// where an Intertwine draws one member over another are marked
+/// ([`vectorcraft_doc::NodeExtras::raised_copy`]), and
+/// [`settle_raised_copies`](vectorcraft_render::effects::settle_raised_copies) leaves them marked. The
+/// operation then takes the same shapes from the art as it took from the live objects, and draws and
+/// measures the same art. `None` elsewhere, which keeps the marks asked for around this call.
+pub(super) fn marks_around(d: &Document, id: NodeId) -> Option<MarkRaised> {
     let around = d.ancestry(id).unwrap_or_default();
-    let taken = around.iter().any(|a| *a != id && d.node(*a).is_some_and(cuts_members));
-    let marks = taken.then(MarkRaised::enter);
-    let mut art = evaluate()?;
-    drop(marks);
-    if taken {
-        art = without_raised_copies(&art).into_owned();
+    let taken = around.iter().any(|a| *a != id && d.node(*a).is_some_and(vectorcraft_render::effects::holds_pathfinder));
+    taken.then(MarkRaised::enter)
+}
+
+/// Clear the marks of the copies of raised members that the edit from `before` to `doc` left outside
+/// every compound shape and every group or layer with a Pathfinder effect: they are clip groups like
+/// others. Only what the edit changed is visited. The art of a symbol, a pattern or an opacity mask
+/// keeps its marks, also while it is edited, since it can be drawn inside such an object.
+pub(crate) fn settle_moved_copies(before: &Document, doc: &mut Arc<Document>) {
+    use vectorcraft_render::effects::holds_pathfinder;
+
+    fn outside(before: &[Arc<Node>], after: &[Arc<Node>], editing: Option<NodeId>, out: &mut Vec<NodeId>) {
+        let by_id = std::cell::OnceCell::new();
+        for (i, n) in after.iter().enumerate() {
+            let old = before.get(i).filter(|old| old.id == n.id).or_else(|| {
+                let by_id = by_id.get_or_init(|| before.iter().map(|old| (old.id, old)).collect::<HashMap<_, _>>());
+                by_id.get(&n.id).copied()
+            });
+            if old.is_some_and(|old| Arc::ptr_eq(old, n)) || editing == Some(n.id) || holds_pathfinder(n) {
+                continue;
+            }
+            if n.extras().raised_copy {
+                out.push(n.id);
+            }
+            let old = old.filter(|old| !holds_pathfinder(old)).and_then(|old| old.children());
+            outside(old.map_or(&[], |ch| ch.as_slice()), n.children().map_or(&[], |ch| ch.as_slice()), editing, out);
+        }
     }
-    settle_raised_copies(&mut art);
+
+    let mut moved = vec![];
+    outside(&before.layers, &doc.layers, super::shaper::editing_layer(doc), &mut moved);
+    for id in moved {
+        if let Some(n) = Arc::make_mut(doc).node_mut(id) {
+            n.extras_mut().raised_copy = false;
+        }
+    }
+}
+
+/// The art that `evaluate` makes for object `id` of `d`, as art of the document ([`marks_around`]).
+pub(super) fn evaluated_for(d: &Document, id: NodeId, evaluate: impl FnOnce() -> Result<Node>) -> Result<Node> {
+    let _marks = marks_around(d, id);
+    let mut art = evaluate()?;
+    vectorcraft_render::effects::settle_raised_copies(&mut art);
     Ok(art)
 }
 
 /// Replace Intertwine group `id` by a plain group of the art it draws
 /// ([`vectorcraft_doc::intertwine::expand`]: its objects, then each part drawn over the others as a
 /// clip group), keeping everything about the group itself; the generated art gets ids of its own.
-/// In a compound shape or a Pathfinder operation, it is a group of the objects alone ([`evaluated_for`]).
 fn expand_group(d: &mut Document, id: NodeId) -> Result<()> {
     let Some(g) = d.node(id).cloned() else { return Ok(()) };
     let NodeKind::Intertwine { children } = &g.kind else { return Ok(()) };

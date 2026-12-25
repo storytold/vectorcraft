@@ -89,15 +89,15 @@ pub use distort::transform_move;
 pub use drawn::{BrushArt, MAX_LOOKED_AT, art_draws};
 pub use group::{
     OutlineHook, PATHFINDER_EFFECT_PRECISION, PATHFINDER_EFFECTS, PATHFINDER_OPTION_KEYS, PATHFINDER_OPTIONS_DOC, PathfinderEffectOptions,
-    compound_shape_area, compound_shape_art, cuts_members, draws_effects, evaluate_container, has_container_appearance, has_pathfinder,
+    compound_shape_area, compound_shape_art, draws_effects, evaluate_container, has_container_appearance, has_pathfinder, holds_pathfinder,
     is_pathfinder, member_leaves, member_shapes, paints, pathfinder_children, pinned_container_appearance, settle_raised_copies, shape_art,
     takes_pathfinder_options, within_budget as pathfinder_within_budget,
 };
 pub use lighting_presets::{LIGHTING_PRESETS, LightingPreset, lighting_preset_params, matching_lighting_preset};
 pub use live::{
-    expand_live, expand_live_deep, expand_live_deep_for_drawing, expand_live_deep_mounted, expand_live_for_drawing, expanded_live_group,
-    expanded_live_group_bounded, expanded_live_group_charged, expanded_live_group_charged_with, expanded_live_group_for_drawing, outline_object,
-    text_outliner,
+    clip_region_hooks, expand_live, expand_live_deep, expand_live_deep_for_drawing, expand_live_deep_mounted, expand_live_for_drawing,
+    expanded_live_group, expanded_live_group_bounded, expanded_live_group_charged, expanded_live_group_charged_with, expanded_live_group_for_drawing,
+    outline_object, text_outliner,
 };
 pub use marks::{CROP_MARKS, crop_marks_art, has_crop_marks};
 pub use params::{blend_mode_id, parse_blend_mode, takes_blend_mode};

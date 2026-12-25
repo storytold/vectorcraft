@@ -1837,6 +1837,8 @@ fn expand_node_except(
     raster: &mut RasterBudget,
 ) {
     let Some(n) = d.node(id).cloned() else { return };
+    // An operation around the object takes the shapes from its art that it took from it live.
+    let _marks = super::intertwine::marks_around(d, id);
     let mut listed = vec![];
     let (at, m) = match clip_place(d, id) {
         Some(ClipPlace::Clips(group)) => (group, expanded_clip_alone(d, group, brushes, skip, &mut listed, raster)),

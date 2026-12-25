@@ -289,6 +289,57 @@ fn a_raised_member_under_trap_expands_to_a_plain_clip_group() {
     assert_eq!(diff, 0, "{diff} pixels differ");
 }
 
+/// Expand of an Intertwine in a group with a Trap effect, which stays, keeps the traps the canvas drew:
+/// the copy of the raised member adds none of its own.
+#[test]
+fn an_intertwine_expands_under_trap_with_the_same_traps() {
+    let mut s = session();
+    let squares = [(50, "#ffff00"), (70, "#0000ff")].map(|(at, color)| {
+        let id = run(&mut s, "shape.rectangle", json!({"x": at, "y": 50, "width": 40, "height": 40}))["id"].as_u64().unwrap();
+        run(&mut s, "paint.setFill", json!({ "color": color }));
+        run(&mut s, "paint.setStroke", json!({"none": true}));
+        id
+    });
+    run(&mut s, "select.set", json!({"ids": squares}));
+    let woven = run(&mut s, "object.intertwine.make", json!({}))["id"].as_u64().unwrap();
+    run(&mut s, "select.set", json!({"ids": [woven]}));
+    let group = run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap();
+    {
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let area = craft_geom::shapes::rectangle(Rect::new(70.0, 30.0, 90.0, 70.0));
+        d.node_mut(NodeId(squares[0])).unwrap().extras_mut().intertwine = Some(Box::new(area));
+    }
+    run(&mut s, "effect.apply", json!({"effect": "pathfinder.trap", "params": {}, "ids": [group]}));
+    let before = render(&s);
+    run(&mut s, "select.set", json!({"ids": [woven]}));
+    run(&mut s, "object.expand", json!({"fill": false, "stroke": false}));
+    assert_eq!(node(&s, NodeId(group)).appearance.effects.len(), 1);
+    // The live objects, clip groups and marked copies in the document.
+    let counts = |s: &Session| {
+        let (mut live, mut clips, mut marked) = (0, 0, 0);
+        for layer in &s.doc().unwrap().doc.layers {
+            layer.walk(&mut |c| {
+                live += usize::from(vectorcraft_doc::live::is_live(c));
+                clips += usize::from(c.clips());
+                marked += usize::from(c.extras().raised_copy);
+            });
+        }
+        (live, clips, marked)
+    };
+    assert_eq!(counts(&s), (0, 1, 1));
+    let diff = differing(&before, &render(&s), 64);
+    assert_eq!(diff, 0, "{diff} pixels differ");
+    // The mark stays while the effect is hidden, and goes with the group: the copy is then a clip
+    // group like any other.
+    run(&mut s, "effect.setParams", json!({"index": 0, "visible": false, "ids": [group]}));
+    assert_eq!(counts(&s), (0, 1, 1), "hidden");
+    run(&mut s, "select.set", json!({"ids": [group]}));
+    run(&mut s, "object.ungroup", json!({}));
+    assert_eq!(counts(&s), (0, 1, 0), "ungrouped");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(counts(&s), (0, 1, 1), "undone");
+}
+
 /// Each copy of a Transform effect draws the drop shadow listed before the effect under itself,
 /// scaled with it, and Expand Appearance keeps those shadows: the square (20..40) has its shadow
 /// 20 pt to its right, and its copy scaled 200 % about the center of the square with its shadow and

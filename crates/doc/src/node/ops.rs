@@ -1366,8 +1366,9 @@ impl Node {
     }
 
     /// Clear the marks that only another kind of node holds: [`crate::NodeExtras::clip_intersect`]
-    /// off a node that is not a plain group, [`crate::NodeExtras::clip_wrapper`] off one that is not
-    /// a clip group, [`crate::NodeExtras::clip_paint_bounds`] off a node that has no matching direct clipping child,
+    /// off a node that is not a plain group, [`crate::NodeExtras::clip_wrapper`] and
+    /// [`crate::NodeExtras::raised_copy`] off one that is not a clip group,
+    /// [`crate::NodeExtras::clip_paint_bounds`] off a node that has no matching direct clipping child,
     /// [`crate::NodeExtras::image_quad`] and [`crate::NodeExtras::embedded_profile`] off one that is
     /// not an image, and [`crate::NodeExtras::art_stroke_scale`] off one that is
     /// not a symbol instance. The native reader clears the same marks by kind, and also
@@ -1380,7 +1381,7 @@ impl Node {
         let e = self.extras();
         let valid_clip_bounds = self.clip_paint_bounds().is_some();
         let stray = (e.clip_intersect && !plain_group)
-            || (e.clip_wrapper && !clip_group)
+            || ((e.clip_wrapper || e.raised_copy) && !clip_group)
             || (e.clip_paint_bounds.is_some() && !valid_clip_bounds)
             || (!image && (e.image_quad.is_some() || e.embedded_profile))
             || (!instance && e.art_stroke_scale.is_some());
@@ -1388,6 +1389,7 @@ impl Node {
             let mut e = self.extras_mut();
             e.clip_intersect &= plain_group;
             e.clip_wrapper &= clip_group;
+            e.raised_copy &= clip_group;
             if !valid_clip_bounds {
                 e.clip_paint_bounds = None;
             }

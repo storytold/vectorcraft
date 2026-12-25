@@ -57,7 +57,7 @@ pub mod importmatches;
 mod info;
 pub(crate) mod inline;
 mod interactivity;
-mod intertwine;
+pub(crate) mod intertwine;
 pub mod kinsokusets;
 pub(crate) mod layer;
 mod layerpanel;

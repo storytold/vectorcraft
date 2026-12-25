@@ -361,8 +361,8 @@ fn expand_envelope(d: &mut Document, id: NodeId) -> Result<()> {
 /// id, name, transparency, opacity mask, object effects and object attributes ([`keep_own_look`]);
 /// the generated pieces get ids of their own. An error when `expand` gives one, when Distort
 /// Appearance needs the outline of a stroke too complex to outline completely, or when a geometry
-/// effect that the distorted content replaces could not be applied in full. The raised areas of an
-/// Intertwine in it stay out of the shapes of a compound shape or a Pathfinder effect
+/// effect that the distorted content replaces could not be applied in full. The raised parts of an
+/// Intertwine in it stay marked for a compound shape or a Pathfinder effect around them
 /// ([`super::super::intertwine::evaluated_for`]).
 pub(in super::super) fn envelope_art(d: &mut Document, n: &Node, expand: impl FnOnce(&Document, &Node) -> Result<Node>) -> Result<Node> {
     use vectorcraft_render::effects::{try_live_outlines, try_whole_effects};

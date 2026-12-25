@@ -168,6 +168,13 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
     let no_area = order.iter().any(|n| adds_no_area(d, n, &hook));
     let style = order.into_iter().find_map(|n| top_style(d, n, &hook));
     let id = s.edit("Make Compound Shape", |d, sel| {
+        // A selected copy of a raised member is a shape like the others selected.
+        for id in &roots {
+            let n = d.node_mut(*id).ok_or(EngineError::NoNode(*id))?;
+            if n.extras().raised_copy {
+                n.extras_mut().raised_copy = false;
+            }
+        }
         let gid = d.alloc_id();
         let id = d.wrap(&roots, |children| {
             let children = children
@@ -247,7 +254,9 @@ fn top_style(d: &Document, n: &Node, hook: effects::OutlineHook) -> Option<Style
     }
     match &n.kind {
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } | NodeKind::Intertwine { children } if !n.is_compound_shape() => {
-            children.iter().rev().find_map(|c| top_style(d, c, hook)).map(|s| s.within(n))
+            // The copy of a raised member adds no shape.
+            let mut shapes = children.iter().rev().filter(|c| !c.extras().raised_copy);
+            shapes.find_map(|c| top_style(d, c, hook)).map(|s| s.within(n))
         }
         NodeKind::SymbolInstance { .. } => effects::member_leaves(Some(d), n, Some(hook)).last().map(style_of),
         _ => {

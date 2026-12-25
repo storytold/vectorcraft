@@ -354,6 +354,7 @@ impl Scratch {
     pub(super) fn plain_root(&mut self, n: &Node, source: &Document, root: NodeId, output: Option<OutlineOutput<'_>>) -> Node {
         let previous = (self.ancestor_opacity, self.parent_knockout);
         (self.ancestor_opacity, self.parent_knockout) = enclosing_transparency(source, root);
+        let _marks = crate::cmd::intertwine::marks_around(source, root);
         let plain = self.plain_in(n, output);
         (self.ancestor_opacity, self.parent_knockout) = previous;
         plain
@@ -438,7 +439,7 @@ impl Scratch {
     /// masks of its contents. The work counts toward the budget that symbol instances share. `None`
     /// past it.
     fn live_art(&mut self, placed: &Node, output: Option<OutlineOutput<'_>>) -> Option<(Node, BTreeSet<NodeId>)> {
-        use vectorcraft_doc::live::{Hooks, expanded_group_charged, generation_refusals};
+        use vectorcraft_doc::live::{expanded_group_charged, generation_refusals};
 
         let xf = self.placed_xf;
         let effect_scale = effects::effect_reach(xf);
@@ -476,16 +477,7 @@ impl Scratch {
         let doc = &self.doc;
         let mut left = usize::try_from(self.symbol_nodes_left).unwrap_or(usize::MAX);
         if self.clipping {
-            let hooks = Hooks {
-                outline: effects::text_outliner(),
-                symbols: Some(doc),
-                clipping: true,
-                visible_appearance_only: true,
-                without_masks: true,
-                takes_shapes: Some(effects::has_pathfinder),
-                ..Default::default()
-            };
-            let art = expanded_group_charged(n, hooks, &mut left);
+            let art = expanded_group_charged(n, effects::clip_region_hooks(Some(doc)), &mut left);
             self.symbol_nodes_left = left as u64;
             return art.and_then(|(art, _)| finish(self, art, BTreeSet::new()));
         }
@@ -824,6 +816,8 @@ impl Scratch {
             // clipping path itself or paints in the region.
             let region_used = !clips_nothing || ch.iter().any(|c| c.visible);
             let mut unused_refused = false;
+            // The art made for a member stays marked for the operation, which takes its shapes later.
+            let _marks = effects::holds_pathfinder(&m).then(vectorcraft_doc::intertwine::MarkRaised::enter);
             let mut children: Vec<Arc<Node>> = ch
                 .iter()
                 .enumerate()
@@ -1442,6 +1436,7 @@ pub(crate) fn outline_text_in_place(
 /// of the live object that holds it in a clipping path (`live`).
 fn outline_text_as(d: &mut Document, id: NodeId, clips: Clips, live: Option<(Node, Node)>, finish: &dyn Fn(&mut Node)) -> Option<OutlinedInPlace> {
     let text = d.node(id).filter(|n| matches!(n.kind, NodeKind::Text(_)))?.clone();
+    let _marks = crate::cmd::intertwine::marks_around(d, id);
     if let Clips::Holder(holder) = clips
         && let Some(out) =
             separate_in_place(d, holder, &text, &|d, n| if matches!(n.kind, NodeKind::Text(_)) { outlined_text_as_drawn(d, n) } else { None }, finish)

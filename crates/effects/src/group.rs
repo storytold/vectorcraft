@@ -143,17 +143,26 @@ pub fn has_pathfinder(n: &Node) -> bool {
             && n.appearance.effects.iter().any(|e| e.visible && is_pathfinder(&e.id)))
 }
 
+/// Is `n` a compound shape, or a group or layer with a Pathfinder effect, shown or hidden? The copies
+/// of raised members in it keep their marks ([`settle_raised_copies`]), also while the effect is hidden.
+pub fn holds_pathfinder(n: &Node) -> bool {
+    n.is_compound_shape()
+        || (matches!(n.kind, NodeKind::Group { clip: false, .. } | NodeKind::Layer { .. })
+            && n.appearance.effects.iter().any(|e| is_pathfinder(&e.id)))
+}
+
 /// Does a Pathfinder operation replace the members of `n`: is it a compound shape, or a group or layer
 /// with a visible Pathfinder effect other than Trap, which only adds traps over its members?
-pub fn cuts_members(n: &Node) -> bool {
+pub(crate) fn cuts_members(n: &Node) -> bool {
     n.is_compound_shape() || (has_pathfinder(n) && n.appearance.effects.iter().any(|e| e.visible && op_of(&e.id).is_some()))
 }
 
-/// Make evaluated art `n` art of a document, which has no marks on the copies of raised members
-/// ([`MarkRaised`]): an object that [`cuts_members`] loses the copies, whose areas would become shapes
-/// of the operation, and any other object, one with Trap included, keeps them, as it draws them.
+/// Make evaluated art `n` art of a document: the copies of raised members keep their marks where a
+/// compound shape or a Pathfinder effect, Trap included, is around them, in `n` or, under
+/// [`MarkRaised`], outside it, and lose them elsewhere
+/// ([`vectorcraft_doc::intertwine::settle_raised_copies`]).
 pub fn settle_raised_copies(n: &mut Node) {
-    vectorcraft_doc::intertwine::settle_raised_copies(n, cuts_members);
+    vectorcraft_doc::intertwine::settle_raised_copies(n, holds_pathfinder);
 }
 
 /// Converts objects that aren't paths (e.g. text) to outline art, if possible. The paths and

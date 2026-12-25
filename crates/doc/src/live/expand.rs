@@ -476,9 +476,11 @@ fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
             let w = if w.hooks.clipping && matches!(n.kind, NodeKind::Compound { .. }) { &contours } else { w };
             let geometry_children = geometry_children(n);
             let clips = n.clips();
-            // In a clipping path, a clip group gives only its first member's region.
+            // In a clipping path, a clip group gives only its first member's region, except in an
+            // object that takes its members as shapes, which takes the clipped art too.
             let visible_only = w.hooks.visible_appearance_only || w.hooks.geometry_only;
-            let region_only = visible_only && w.hooks.clipping && matches!(n.kind, NodeKind::Group { clip: true, .. });
+            let region_only =
+                visible_only && w.hooks.clipping && matches!(n.kind, NodeKind::Group { clip: true, .. }) && !crate::intertwine::MarkRaised::on();
             let _raised = w.hooks.mark_raised_in(n);
             for (index, c) in children.iter_mut().enumerate() {
                 let hidden =
@@ -1182,7 +1184,7 @@ pub fn expanded_group_hooks(n: &Node, hooks: Hooks) -> Node {
 /// [`expanded_group_hooks`] for a clipping path, counted against [`MAX_GENERATED`]. The placement
 /// budget pays once for each object: what the evaluation reserved is not charged again. `None`
 /// when either limit refuses it.
-pub(crate) fn expanded_clip_group(n: &Node, hooks: Hooks) -> Option<Node> {
+pub fn expanded_clip_group(n: &Node, hooks: Hooks) -> Option<Node> {
     let before = PlacementBudget::left();
     let art = expanded_group_hooks(n, hooks);
     let fits = !PlacementBudget::active() || {

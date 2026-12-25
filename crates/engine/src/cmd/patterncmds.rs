@@ -1323,6 +1323,7 @@ impl<'a> RepeatExpansion<'a> {
     /// Flattening a selected descendant uses one placement for all selected source roots.
     pub(super) fn replace_tracking(&mut self, d: &mut Document, id: NodeId, nested: bool, tracked: &mut HashMap<NodeId, Vec<NodeId>>) -> Result<()> {
         let Some(n) = d.node(id).cloned() else { return Ok(()) };
+        let _marks = super::intertwine::marks_around(d, id);
         let mut art = self.copies(d, &n, tracked)?;
         let mut final_ids: HashMap<_, _> = tracked.values().flatten().map(|id| (*id, *id)).collect();
         self.finish_copies(d, &mut art, nested, 0, &mut final_ids)?;
@@ -1373,7 +1374,9 @@ impl<'a> RepeatExpansion<'a> {
     /// draws other steps between groups than between Repeats, and an envelope maps from the box of
     /// its content, which for a turned Repeat is larger than the box of the copies. So a blend with
     /// a Repeat in its keys becomes its steps first, and an envelope with one in its content becomes
-    /// the art it draws. `label` starts the error of an expansion past the limit.
+    /// the art it draws. The parts that Intertwine groups raise stay marked in a compound shape or a
+    /// group with a Pathfinder effect in `art`; the caller holds [`super::intertwine::marks_around`]
+    /// for one around it. `label` starts the error of an expansion past the limit.
     pub(super) fn expand_nested(&mut self, d: &mut Document, art: &mut Node, label: &str) -> Result<()> {
         if !holds_repeat(art) {
             return Ok(());
@@ -1404,6 +1407,8 @@ impl<'a> RepeatExpansion<'a> {
         if let Some(mask) = art.extras_if_any().and_then(|extras| extras.mask.as_mut()) {
             self.expand_nested(d, Arc::make_mut(&mut mask.art), label)?;
         }
+        // `art` need not be in `d`, so what is around its members is known only here.
+        let _marks = vectorcraft_render::effects::holds_pathfinder(art).then(vectorcraft_doc::intertwine::MarkRaised::enter);
         for child in art.children_mut().into_iter().flatten() {
             self.expand_nested(d, Arc::make_mut(child), label)?;
         }
@@ -1592,6 +1597,49 @@ mod expansion_tests {
         let mut inst = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Stamp".into(), xf: Affine::IDENTITY });
         inst.extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::BLACK)));
         inst
+    }
+
+    /// An envelope with a Repeat and an Intertwine becomes its art. The copy of the raised member stays
+    /// marked in a compound shape, although the art is not in the document yet.
+    #[test]
+    fn a_nested_envelope_in_a_compound_shape_keeps_the_marks_on_raised_copies() {
+        use vectorcraft_doc::live::{EnvelopeKind, WARP_NET};
+
+        let square = |id: u64, x: f64| {
+            Node::path(
+                NodeId(id),
+                shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)),
+                Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+            )
+        };
+        for (compound, marks) in [(true, 1), (false, 0)] {
+            let mut back = square(1, 0.0);
+            back.extras_mut().intertwine = Some(Box::new(shapes::rectangle(Rect::new(5.0, -5.0, 10.0, 15.0))));
+            let woven = Node::new(NodeId(3), NodeKind::Intertwine { children: vec![Arc::new(back), Arc::new(square(2, 5.0))] });
+            let repeat = Node::new(NodeId(5), NodeKind::Repeat(RepeatSpec::mirror(vec![Arc::new(square(4, 30.0))], 90.0, 5.0)));
+            let warp = EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: WARP_NET };
+            let envelope = NodeKind::Envelope {
+                content: vec![Arc::new(woven), Arc::new(repeat)],
+                kind: Box::new(warp),
+                fidelity: 50.0,
+                editing: false,
+                options: Default::default(),
+                frame: Box::new(Affine::IDENTITY),
+            };
+            let mut art = Node::group(NodeId(7), vec![Arc::new(Node::new(NodeId(6), envelope))]);
+            art.extras_mut().compound_shape = compound;
+            let mut doc = Document::new(100.0, 100.0);
+            doc.raise_next_id(100);
+            let mut placed = HashSet::new();
+            RepeatExpansion::new(&mut placed).expand_nested(&mut doc, &mut art, "Expand").unwrap();
+            let (mut live, mut clips, mut marked) = (0, 0, 0);
+            art.walk(&mut |n| {
+                live += usize::from(vectorcraft_doc::live::is_live(n));
+                clips += usize::from(n.clips());
+                marked += usize::from(n.extras().raised_copy);
+            });
+            assert_eq!((live, clips, marked), (0, 1, marks), "compound {compound}");
+        }
     }
 
     #[test]

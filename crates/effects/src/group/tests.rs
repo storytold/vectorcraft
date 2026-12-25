@@ -3126,7 +3126,95 @@ fn an_operation_past_its_budget_draws_the_raised_members_of_an_intertwine() {
             let baked = crate::bake::bake_art(&mut Document::new(800.0, 800.0), &g).unwrap();
             assert_eq!(clips_and_raised(&baked), (clips, 0), "{what} of {n} x {n} bars, baked");
         }
+        // The Intertwine expanded in the document draws and leaves out the same copy.
+        let mut g = bars(n);
+        let woven = Arc::make_mut(g.children_mut().unwrap().last_mut().unwrap());
+        let members = {
+            let _marks = MarkRaised::enter();
+            vectorcraft_doc::intertwine::expand(woven.children().unwrap()).into_iter().map(Arc::new).collect()
+        };
+        woven.kind = NodeKind::Group { children: members, clip: false };
+        crate::settle_raised_copies(&mut g);
+        assert_eq!(clips_and_raised(&g), (1, 1), "{n} x {n} bars, expanded");
+        let g = with_effect(g, scaled(50.0));
+        assert_eq!(clips_and_raised(&evaluate_container(None, &g).unwrap()).0, clips, "{n} x {n} bars, expanded and drawn");
     }
+}
+
+/// A clipping path that is an envelope around a compound shape clips to the area the operation leaves,
+/// with a raised member of an Intertwine in it as without one.
+#[test]
+fn an_envelope_around_a_compound_shape_clips_to_the_area_it_leaves() {
+    use vectorcraft_doc::{EnvelopeKind, live};
+    let base = || Arc::new(Node::path(NodeId(40), shapes::rectangle(Rect::new(0.0, -10.0, 20.0, 20.0)), black()));
+    let clipped = |members: Vec<Arc<Node>>| {
+        let mut shape = Node::group(NodeId(41), members);
+        shape.extras_mut().compound_shape = true;
+        shape.appearance = black().into();
+        let warp = EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: live::WARP_NET };
+        let envelope = NodeKind::Envelope {
+            content: vec![Arc::new(shape)],
+            kind: Box::new(warp),
+            fidelity: 50.0,
+            editing: false,
+            options: Default::default(),
+            frame: Box::new(craft_geom::Affine::IDENTITY),
+        };
+        let mut envelope = Node::new(NodeId(42), envelope);
+        envelope.set_clipping_path(true);
+        let (path, rule) = crate::clip_outline(&envelope).unwrap();
+        po::area(&craft_geom::PathData::from_bezpath(&path), rule).abs()
+    };
+    let subtracted = |raised: bool| {
+        let mut woven = raised_squares();
+        if !raised {
+            Arc::make_mut(&mut woven.children_mut().unwrap()[0]).extras_mut().intertwine = None;
+        }
+        woven.extras_mut().shape_mode = ShapeMode::Subtract;
+        clipped(vec![base(), Arc::new(woven)])
+    };
+    let (whole, with, without) = (clipped(vec![base()]), subtracted(true), subtracted(false));
+    // The two squares cover part of the base.
+    assert!(without > 0.0 && without < whole * 0.9, "{without} of {whole}");
+    assert!((with - without).abs() < 1e-6, "{with}, not {without}");
+}
+
+/// With Distort Appearance, a geometry effect of a member of a compound shape bends with the art in a
+/// clipping path as it does in the envelope drawn: the 20 pt square is moved to the middle of the base
+/// first, and then bent there.
+#[test]
+fn an_effect_in_an_envelope_that_clips_bends_with_the_art() {
+    use vectorcraft_doc::{EnvelopeKind, live};
+    let base = Node::path(NodeId(40), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 50.0)), black());
+    let square = Node::path(NodeId(41), shapes::rectangle(Rect::new(0.0, 15.0, 20.0, 35.0)), black());
+    let mut square = with_effect(square, effect("distort.transform", serde_json::json!({"moveH": 90})));
+    square.extras_mut().shape_mode = ShapeMode::Intersect;
+    let mut shape = Node::group(NodeId(42), vec![Arc::new(base), Arc::new(square)]);
+    shape.extras_mut().compound_shape = true;
+    shape.appearance = black().into();
+    let warp = EnvelopeKind::Warp { style: "arc".into(), bend: 50.0, h: 0.0, v: 0.0, horizontal: true, version: live::WARP_NET };
+    let envelope = NodeKind::Envelope {
+        content: vec![Arc::new(shape)],
+        kind: Box::new(warp),
+        fidelity: 100.0,
+        editing: false,
+        options: live::EnvelopeOptions { distort_appearance: true, ..Default::default() },
+        frame: Box::new(craft_geom::Affine::IDENTITY),
+    };
+    let mut envelope = Node::new(NodeId(43), envelope);
+    let drawn = crate::expand_live_deep(None, &envelope);
+    let mut area = None;
+    drawn.walk(&mut |n| {
+        if n.is_compound_shape() {
+            area = compound_shape_area(None, n, None).and_then(|area| area.bounds());
+        }
+    });
+    let want = area.unwrap();
+    envelope.set_clipping_path(true);
+    let (path, _) = crate::clip_outline(&envelope).unwrap();
+    let got = craft_geom::PathData::from_bezpath(&path).bounds().unwrap();
+    let apart = (got.x0 - want.x0).abs() + (got.y0 - want.y0).abs() + (got.x1 - want.x1).abs() + (got.y1 - want.y1).abs();
+    assert!(apart < 1e-3, "{got:?}, not {want:?}");
 }
 
 /// A scaled group and a scaled repeat with an Intertwine give a compound shape the same shapes when a
@@ -3227,7 +3315,7 @@ fn an_operation_in_an_envelope_leaves_raised_areas_out() {
         }
         let mut settled = with[0].clone();
         crate::settle_raised_copies(&mut settled);
-        assert_eq!(clips_and_raised(&settled), (0, 0), "{operation}, in a document");
+        assert_eq!(settled, with[0], "{operation}, in a document");
     }
 }
 

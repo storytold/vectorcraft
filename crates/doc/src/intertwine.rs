@@ -36,6 +36,11 @@ impl MarkRaised {
     pub fn enter() -> Self {
         Self(MARK_RAISED.replace(true))
     }
+
+    /// Is the art evaluated on this thread made for an object that takes its members as shapes?
+    pub(crate) fn on() -> bool {
+        MARK_RAISED.get()
+    }
 }
 
 impl Drop for MarkRaised {
@@ -64,34 +69,32 @@ pub fn without_raised_copies(n: &Node) -> Cow<'_, Node> {
     Cow::Owned(n)
 }
 
-/// Make evaluated art `n` art of a document, which has no marks on the copies of raised members
-/// ([`crate::NodeExtras::raised_copy`]). An object that `takes_shapes` says takes its members as shapes
-/// loses the copies in it. Any other object keeps them, without their marks: it draws them, and they
-/// are clip groups like others in a document. Opacity masks are settled as art of their own.
+/// Make evaluated art `n` art of a document. The copies of raised members keep their marks
+/// ([`crate::NodeExtras::raised_copy`]) in an object that `takes_shapes` says takes its members as
+/// shapes, which leaves them out each time it is evaluated, as it does the copies of a live Intertwine.
+/// They keep them everywhere in `n` while [`MarkRaised`] asks for marks, since `n` is then made for such
+/// an object around it. Other objects only draw the copies, which lose their marks and are clip groups
+/// like others in a document. Opacity masks are settled as art of their own.
 pub fn settle_raised_copies(n: &mut Node, takes_shapes: fn(&Node) -> bool) {
     fn marked(n: &Node) -> bool {
         n.extras().raised_copy || n.extras().mask.as_deref().is_some_and(|m| marked(&m.art)) || n.children().into_iter().flatten().any(|c| marked(c))
     }
-    fn settle(n: &mut Node, takes_shapes: fn(&Node) -> bool) {
-        if n.extras().raised_copy {
+    fn settle(n: &mut Node, takes_shapes: fn(&Node) -> bool, taken: bool) {
+        if !taken && n.extras().raised_copy {
             n.extras_mut().raised_copy = false;
-        }
-        if takes_shapes(n)
-            && let Cow::Owned(without) = without_raised_copies(n)
-        {
-            *n = without;
         }
         if n.extras().mask.as_deref().is_some_and(|m| marked(&m.art))
             && let Some(mask) = n.extras_mut().mask.as_mut()
         {
-            settle(Arc::make_mut(&mut mask.art), takes_shapes);
+            settle(Arc::make_mut(&mut mask.art), takes_shapes, false);
         }
+        let taken = taken || takes_shapes(n);
         for c in n.children_mut().into_iter().flatten().filter(|c| marked(c)) {
-            settle(Arc::make_mut(c), takes_shapes);
+            settle(Arc::make_mut(c), takes_shapes, taken);
         }
     }
     if marked(n) {
-        settle(n, takes_shapes);
+        settle(n, takes_shapes, MarkRaised::on());
     }
 }
 
@@ -252,10 +255,10 @@ mod tests {
         assert_eq!(marks(), [false, false, false]);
     }
 
-    /// Marked copies can be taken out of art, or stay in it without their marks, in groups and opacity
-    /// masks too.
+    /// Marked copies can be taken out of art. In art of a document they stay, marked in an object that
+    /// takes shapes and without their marks elsewhere and in opacity masks.
     #[test]
-    fn marked_copies_are_dropped_or_lose_their_marks() {
+    fn marked_copies_keep_their_marks_where_shapes_are_taken() {
         let mut a = (*square(1, 0.0)).clone();
         a.extras_mut().intertwine = Some(Box::new(shapes::rectangle(Rect::new(5.0, 0.0, 10.0, 10.0))));
         let marked = || {
@@ -277,10 +280,19 @@ mod tests {
         assert_eq!(count(&n), (14, 2));
         // The mask is not part of the art that shapes are taken from.
         assert_eq!(count(&without_raised_copies(&n)), (11, 1));
-        // An object that takes shapes loses the clip group in it, and the mask keeps its own.
+        // The clip group in an object that takes shapes keeps its mark, at any depth. The one in the
+        // mask of that object loses it.
         let mut taken = n.clone();
         settle_raised_copies(&mut taken, |n| n.id == NodeId(4));
-        assert_eq!(count(&taken), (11, 0));
+        assert_eq!(count(&taken), (14, 1));
+        assert!(matches!(without_raised_copies(&taken), Cow::Owned(_)), "the mark left is in the group");
+        // So does art made for such an object around it.
+        let mut made = n.clone();
+        {
+            let _marks = MarkRaised::enter();
+            settle_raised_copies(&mut made, |_| false);
+        }
+        assert_eq!(made, taken);
         settle_raised_copies(&mut n, |_| false);
         assert_eq!(count(&n), (14, 0));
         assert!(matches!(without_raised_copies(&n), Cow::Borrowed(_)));

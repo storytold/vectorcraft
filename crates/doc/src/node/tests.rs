@@ -1581,7 +1581,7 @@ fn clipping_marks_read_only_for_their_container_kind() {
 }
 
 /// A node whose kind changed in place keeps only the marks its new kind holds: the overlap mark
-/// on a plain group, the Release mark on a clip group, and the corners and embedded profile on an
+/// on a plain group, the Release and raised copy marks on a clip group, and the corners and embedded profile on an
 /// image. A native file reads back the same marks.
 #[test]
 fn marks_of_other_kinds_drop_and_reading_drops_the_same() {
@@ -1602,12 +1602,13 @@ fn marks_of_other_kinds_drop_and_reading_drops_the_same() {
         {
             let mut e = n.extras_mut();
             (e.clip_intersect, e.clip_wrapper, e.embedded_profile, e.image_quad) = (true, true, true, Some(quad.clone()));
+            e.raised_copy = true;
         }
         let saved = serde_json::to_value(&n).unwrap();
         n.drop_marks_of_other_kinds();
         let e = n.extras();
         let what = format!("{:?}", n.kind);
-        assert_eq!((e.clip_intersect, e.clip_wrapper), (overlap, wrapper), "{what}");
+        assert_eq!((e.clip_intersect, e.clip_wrapper, e.raised_copy), (overlap, wrapper, wrapper), "{what}");
         assert_eq!(e.embedded_profile, image_marks, "{what}");
         assert_eq!(e.image_quad, image_marks.then(|| quad.clone()), "{what}");
         // A file reads back the same marks, except an image's corners, which it also checks
@@ -1615,6 +1616,7 @@ fn marks_of_other_kinds_drop_and_reading_drops_the_same() {
         let read: Node = serde_json::from_value(saved).unwrap();
         let r = read.extras();
         assert_eq!((r.clip_intersect, r.clip_wrapper, r.embedded_profile), (overlap, wrapper, image_marks), "{what}: read");
+        assert_eq!(r.raised_copy, wrapper, "{what}: read");
         if !image_marks {
             assert!(r.image_quad.is_none(), "{what}: read");
         }

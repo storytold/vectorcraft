@@ -232,7 +232,93 @@ fn expanding_an_intertwine_in_a_compound_shape_keeps_the_area() {
         assert_eq!(live, 0, "bent {bent}: expanded");
         let (after, clips, marked) = area_and_copies(&shape);
         assert!((after - before).abs() < 0.5, "bent {bent}: {after}, not {before}");
-        assert_eq!((clips, marked), (0, 0), "bent {bent}");
+        // The copy of the raised member stays, marked as one that adds no shape.
+        assert_eq!((clips, marked), (1, 1), "bent {bent}");
+        let saved: Node = serde_json::from_value(serde_json::to_value(&shape).unwrap()).unwrap();
+        let (reopened, clips, marked) = area_and_copies(&saved);
+        assert!((reopened - before).abs() < 0.5, "bent {bent}: {reopened} saved, not {before}");
+        assert_eq!((clips, marked), (1, 1), "bent {bent}: saved");
+        // Released, it is a clip group like any other.
+        run(&mut s, "select.set", json!({"ids": [id.0]}));
+        let released = run(&mut s, "object.compoundShape.release", json!({}))["ids"][1].as_u64().unwrap();
+        let (mut clips, mut marked) = (0, 0);
+        node(&s, NodeId(released)).walk(&mut |c| {
+            clips += usize::from(c.clips());
+            marked += usize::from(c.extras().raised_copy);
+        });
+        assert_eq!((clips, marked), (1, 0), "bent {bent}: released");
+    }
+}
+
+/// The marked copy of a raised member in a compound shape adds nothing to Offset Path, and no paint to
+/// a compound shape made of its group: that is the blue of the frontmost member, not the red of the copy.
+#[test]
+fn a_marked_copy_adds_no_offset_and_no_paint() {
+    let expanded = |s: &mut Session| {
+        let (base, group) = square_and_woven(s, true);
+        let woven = node(s, group).children().unwrap()[0].id;
+        run(s, "select.set", json!({"ids": [base.0, group.0]}));
+        run(s, "object.compoundShape.make", json!({}));
+        run(s, "select.set", json!({"ids": [woven.0]}));
+        run(s, "object.expand", json!({"fill": false, "stroke": false}));
+        let (_, clips, marked) = area_and_copies(&node(s, group));
+        assert_eq!((clips, marked), (1, 1));
+        (base, group, woven)
+    };
+    let mut s = Session::new();
+    let (_, _, woven) = expanded(&mut s);
+    run(&mut s, "select.set", json!({"ids": [woven.0]}));
+    let made = run(&mut s, "object.path.offsetPath", json!({"offset": 5}));
+    let mut paths = 0;
+    for id in made["ids"].as_array().unwrap() {
+        node(&s, NodeId(id.as_u64().unwrap())).walk(&mut |n| paths += usize::from(matches!(n.kind, NodeKind::Path { .. })));
+    }
+    assert_eq!(paths, 2);
+
+    let mut s = Session::new();
+    let (base, group, _) = expanded(&mut s);
+    run(&mut s, "select.set", json!({"ids": [base.0, group.0]}));
+    let made = NodeId(run(&mut s, "object.compoundShape.make", json!({}))["id"].as_u64().unwrap());
+    assert_eq!(node(&s, made).appearance.fill_paint().color(), Some(Color::rgb(0.0, 0.0, 1.0)));
+}
+
+/// A Transform effect on a group in a compound shape measures the area where a member of an Intertwine
+/// in the group is raised. Expand of the Intertwine, and Expand and Expand Appearance of the group,
+/// leave the shape where it was, with the same area.
+#[test]
+fn expanding_under_an_effect_in_a_compound_shape_keeps_the_shape_in_place() {
+    for (target, command) in [("Intertwine", "object.expand"), ("group", "object.expand"), ("group", "effect.expandAppearance")] {
+        let what = format!("{command} of the {target}");
+        let mut s = Session::new();
+        let (base, group) = square_and_woven(&mut s, true);
+        let woven = node(&s, group).children().unwrap()[0].clone();
+        let back = woven.children().unwrap()[0].id;
+        // 150 pt past the squares on one side only, so the center of the group moves with it.
+        let raised = craft_geom::shapes::rectangle(craft_geom::Rect::new(50.0, -150.0, 100.0, 100.0));
+        std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(back).unwrap().extras_mut().intertwine = Some(Box::new(raised));
+        run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": {"scaleH": 200, "scaleV": 200}, "ids": [group.0]}));
+        run(&mut s, "select.set", json!({"ids": [base.0, group.0]}));
+        let id = NodeId(run(&mut s, "object.compoundShape.make", json!({"mode": "subtract"}))["id"].as_u64().unwrap());
+        let drawn = |s: &Session| {
+            let path = effects::compound_shape_area(None, &node(s, id), None).unwrap();
+            (area(&path), path.bounds().unwrap())
+        };
+        let (before, at) = drawn(&s);
+        // The squares cover the base from y = 25 down.
+        assert!((before - 15_000.0).abs() < 0.5, "{what}: {before}");
+        run(&mut s, "select.set", json!({"ids": [if target == "group" { group.0 } else { woven.id.0 }]}));
+        let params = if command == "object.expand" { json!({"fill": false, "stroke": false}) } else { json!({}) };
+        run(&mut s, command, params);
+        let shape = node(&s, id);
+        let mut live = 0;
+        shape.walk(&mut |n| live += usize::from(vectorcraft_doc::live::is_live(n)));
+        assert_eq!(live, 0, "{what}");
+        let (_, clips, marked) = area_and_copies(&shape);
+        assert_eq!((clips, marked), (1, 1), "{what}");
+        let (after, now) = drawn(&s);
+        assert!((after - before).abs() < 0.5, "{what}: {after}, not {before}");
+        let corners = (now.origin() - at.origin()).hypot() + (now.x1 - at.x1).abs() + (now.y1 - at.y1).abs();
+        assert!(corners < 1e-6, "{what}: {now:?}, not {at:?}");
     }
 }
 
@@ -255,7 +341,7 @@ fn expanding_an_envelope_around_a_compound_shape_leaves_raised_areas_out() {
         let expanded = (*node(&s, id).children().unwrap()[0]).clone();
         assert!(expanded.is_compound_shape());
         let (after, clips, marked) = area_and_copies(&expanded);
-        assert_eq!((clips, marked), (0, 0), "raised {raised}");
+        assert_eq!((clips, marked), (usize::from(raised), usize::from(raised)), "raised {raised}");
         [area_and_copies(&drawn[0]).0, after]
     });
     let want = areas[1][1];

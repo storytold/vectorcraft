@@ -4,6 +4,7 @@ use craft_geom::SubPath;
 use vectorcraft_doc::handles::{handle_factor, scale_handles, scaled_by};
 use vectorcraft_doc::live::{BlendPairMatches, BlendSpineMode};
 
+use super::super::intertwine::marks_around;
 use super::common::{
     DEFAULT_DISTANCE, DEFAULT_STEPS, ease_param, fix_ids, ids_json, is_blend, orientation_param, percent_param, roots_param, selected_of,
     spacing_param, starts_param, wrap,
@@ -809,6 +810,7 @@ pub(super) fn blend_expand(s: &mut Session, _: &Value) -> Result<Value> {
 /// opacity mask and appearance.
 fn expand_blend(d: &mut Document, id: NodeId) -> Result<()> {
     let Some(n) = d.node(id).filter(|n| is_blend(n)).cloned() else { return Ok(()) };
+    let _marks = marks_around(d, id);
     let mut g = blend_group(n);
     fix_ids(d, &mut g);
     *d.node_mut(id).ok_or(EngineError::NoNode(id))? = g;
@@ -841,6 +843,7 @@ pub(crate) fn expand_blends(d: &mut Document, roots: &[NodeId]) -> Result<()> {
     live::with_generation_budget(live::MAX_GENERATED, || {
         for id in blends {
             let mut n = d.node(id).ok_or(EngineError::NoNode(id))?.clone();
+            let _marks = marks_around(d, id);
             expand_blend_tree(&mut n)?;
             fix_ids(d, &mut n);
             *d.node_mut(id).ok_or(EngineError::NoNode(id))? = n;
@@ -856,6 +859,7 @@ fn expand_blend_tree(n: &mut Node) -> Result<()> {
             return Err(EngineError::Other("Expand: the blends would make too many objects".into()));
         }
     }
+    let _marks = vectorcraft_render::effects::holds_pathfinder(n).then(vectorcraft_doc::intertwine::MarkRaised::enter);
     for child in n.children_mut().into_iter().flatten() {
         expand_blend_tree(Arc::make_mut(child))?;
     }
