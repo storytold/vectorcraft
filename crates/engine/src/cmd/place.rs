@@ -57,6 +57,7 @@ pub(crate) use doc::PRLS_READ;
 
 use std::borrow::Cow;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use craft_geom::{Affine, Homography, Point, Rect, shapes};
 use serde_json::{Value, json};
@@ -69,7 +70,7 @@ use super::{
     CommandSpec, Result, Session, always, bad, bool_or, check_numbers, check_switches, cmd, finite_numbers, has_doc, object_param, str_param,
     switch_or, unique_name,
 };
-use crate::EngineError;
+use crate::{EngineError, Interaction};
 
 const PLACE: &str = "file.place";
 const QUEUE: &str = "file.place.queue";
@@ -1314,8 +1315,10 @@ struct ParentState {
     /// (`DocState::history_restores`), had taken the document back.
     restores: [u64; 2],
     /// For a parent that only a preview has made, how often previews had been taken back
-    /// (`DocState::rollbacks`). Every other parent keeps its id through them.
-    rollbacks: Option<u64>,
+    /// (`DocState::rollbacks`), and the count its interaction shares once it is kept
+    /// (`Interaction::kept_rollbacks`): after that the parent keeps its id through later previews, as
+    /// every other parent does.
+    preview: Option<(u64, Arc<AtomicU64>)>,
     /// For a parent in the layer that shows the symbol being edited, that layer and the serial of
     /// the step that entered symbol editing: leaving it with no change takes the step back.
     editing: Option<(NodeId, Option<u64>)>,
@@ -1326,7 +1329,7 @@ impl ParentState {
         let layer = st.doc.symbol_edit.as_ref().map(|e| e.layer).filter(|l| st.doc.ancestry(parent).unwrap_or_default().contains(l));
         Self {
             restores: [st.reverts, st.history_restores],
-            rollbacks: st.history_document().node(parent).is_none().then_some(st.rollbacks),
+            preview: st.interaction.as_ref().filter(|it| it.doc.node(parent).is_none()).map(|it| (st.rollbacks, it.kept_rollbacks.clone())),
             editing: layer.map(|l| (l, st.history.symbol_edit_return.entry)),
         }
     }
@@ -1337,7 +1340,11 @@ impl ParentState {
         // takes no step back.
         let (shown, entry) = (st.doc.symbol_edit.as_ref().map(|e| e.layer), st.history.symbol_edit_return.entry);
         self.restores == [st.reverts, st.history_restores]
-            && self.rollbacks.is_none_or(|n| n == st.rollbacks)
+            && self.preview.as_ref().is_none_or(|(n, kept)| {
+                let open = st.interaction.as_ref().is_some_and(|it| Arc::ptr_eq(&it.kept_rollbacks, kept));
+                let kept = Some(kept.load(Ordering::Relaxed)).filter(|kept| !open && *kept != Interaction::NOT_KEPT);
+                *n == kept.unwrap_or(st.rollbacks)
+            })
             && self.editing.is_none_or(|(layer, was)| shown == Some(layer) && (entry.is_none() || entry == was))
     }
 }
