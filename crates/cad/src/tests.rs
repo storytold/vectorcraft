@@ -1973,6 +1973,47 @@ fn crop_keeps_area_type_whose_glyphs_hang_past_its_frame_onto_the_region() {
     }
 }
 
+/// Area type right of the region with an inline graphic wider than the region: where a left indent
+/// sets only the graphic on the region, nothing is written, since the drawing leaves it out, also
+/// with characters on both sides of the region. Characters on the region are written.
+#[test]
+fn crop_leaves_out_type_whose_inline_graphic_alone_reaches_the_region() {
+    use vectorcraft_doc::{InlineArt, TextRun};
+    let mut d = text_doc("Plan A", 20.0);
+    let art = path(&mut d, shapes::rectangle(Rect::new(0.0, 0.0, 260.0, 20.0)), Paint::solid(Color::BLACK), Paint::None, 0.0);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(art) });
+    let mark = InlineArt { bounds: d.symbol_art_bounds("Mark"), ..InlineArt::new("Mark") };
+    let id = d.layers[0].children().and_then(|c| c.first()).map(|n| n.id).unwrap();
+    // Where the line starts, and whether characters stand before the graphic as well as after it.
+    for (start, before, written) in [(100.0, false, false), (-100.0, false, true), (-80.0, true, false)] {
+        let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) else { panic!("the type") };
+        t.xf = Affine::IDENTITY;
+        t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(210.0, 10.0, 500.0, 60.0)) };
+        t.para.left_indent = start - 210.0;
+        t.cached_bounds = None;
+        let words = t.runs.iter().find(|r| r.inline.is_none()).cloned().unwrap();
+        t.runs = vec![TextRun::inline(mark.clone(), words.style.clone()), words.clone()];
+        if before {
+            t.runs.insert(0, words);
+        }
+        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        let graphic = layout.inlines[0].bounds;
+        assert!(graphic.x0 < 200.0 && graphic.x1 > 0.0, "the graphic is on the region: {graphic:?}");
+        assert_eq!(layout.glyph_inks().any(|g| g.x0 < 200.0 && g.x1 > 0.0), written, "the characters, from {start}");
+        assert_eq!(layout.glyph_inks().any(|g| g.x1 <= 0.0), before, "characters left of the region, from {start}");
+        // The box saved with the type holds the graphic too.
+        for cached in [None, Some(layout.bounds)] {
+            if let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) {
+                t.cached_bounds = cached;
+            }
+            for preserve in [Preserve::Editability, Preserve::Appearance] {
+                let out = export(&d, &DxfOptions { preserve, crop: true, ..opts(&d) }).unwrap();
+                assert_eq!(!entities(&out).is_empty(), written, "{preserve:?}, from {start}, {cached:?}");
+            }
+        }
+    }
+}
+
 /// An instance stained blue by its fill writes its symbol's red art in blue, as the canvas draws it.
 #[test]
 fn a_stained_instance_is_written_in_its_stained_color() {

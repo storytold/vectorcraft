@@ -841,14 +841,21 @@ impl<'a> Scene<'a> {
 
     /// Can the type in `n`, whose visual box `b` is off the region, paint past that box onto the
     /// region ([`vectorcraft_effects::type_reach_within`])? The pieces of outlined type are tested
-    /// again one by one. Type written as text entities counts its glyphs alone, as a text entity
-    /// has no stroke.
+    /// again one by one. Type written as text entities counts its glyphs alone: a text entity has no
+    /// stroke, and the ruby and the inline graphics in the type are not written.
     fn type_reaches_region(&self, n: &Node, b: Rect) -> bool {
         if let NodeKind::Text(t) = &n.kind
             && !self.outlines_type(t)
         {
-            let glyphs = t.cached_bounds.unwrap_or_else(|| vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds);
-            return (glyphs.width() > 0.0 || glyphs.height() > 0.0) && overlaps(t.xf.transform_rect_bbox(glyphs), self.o.region);
+            let on_region = |glyphs: Rect| overlaps(t.xf.transform_rect_bbox(glyphs), self.o.region);
+            // The layout's box holds the glyphs, so type whose known box is off the region is not
+            // laid out.
+            if t.cached_bounds.is_some_and(|b| !on_region(b)) {
+                return false;
+            }
+            let db = vectorcraft_text::FontDb::global();
+            // One by one: the region can lie between two glyphs.
+            return vectorcraft_text::layout(db, &db.font_heights_resolved(t)).glyph_inks().any(on_region);
         }
         let reach = vectorcraft_effects::type_reach_within(&self.symbols, n);
         reach > 0.0 && overlaps(b.inflate(reach, reach), self.o.region)

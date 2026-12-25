@@ -556,24 +556,33 @@ impl TextLayout {
         self.for_each_ink(|_, ink| bounds = Some(bounds.map_or(ink, |bounds| bounds.union(ink))));
         bounds
     }
+    /// The ink of each of the lines' own glyphs in text space, without ruby and inline graphics: what
+    /// a format that writes type as text draws of it. [`Self::ink_bounds`] is one box round it all.
+    pub fn glyph_inks(&self) -> impl Iterator<Item = Rect> {
+        self.glyphs.iter().flat_map(Self::glyph_ink)
+    }
+    fn outline_ink(g: &PositionedGlyph) -> Option<Rect> {
+        (!g.outline.elements().is_empty()).then(|| {
+            #[cfg(any(test, feature = "test-fonts"))]
+            test_fonts::count_ink_outline();
+            g.outline.bounding_box()
+        })
+    }
+    /// The ink of `g`: its outline, image and color layers, as drawn.
+    fn glyph_ink(g: &PositionedGlyph) -> impl Iterator<Item = Rect> + use<> {
+        let image = g.placed_image().map(|(image, xf)| xf.transform_rect_bbox(image.rect()));
+        let color = g.colour.as_ref().and_then(|c| c.geometric_bounds()).map(|b| g.xf.transform_rect_bbox(b));
+        [Self::outline_ink(g), image, color].into_iter().flatten()
+    }
     fn for_each_ink(&self, mut add: impl FnMut(usize, Rect)) {
-        let outlined = |g: &PositionedGlyph| {
-            (!g.outline.elements().is_empty()).then(|| {
-                #[cfg(any(test, feature = "test-fonts"))]
-                test_fonts::count_ink_outline();
-                g.outline.bounding_box()
-            })
-        };
         for g in &self.glyphs {
-            let image = g.placed_image().map(|(image, xf)| xf.transform_rect_bbox(image.rect()));
-            let colour = g.colour.as_ref().and_then(|c| c.geometric_bounds()).map(|b| g.xf.transform_rect_bbox(b));
-            for ink in [outlined(g), image, colour].into_iter().flatten() {
+            for ink in Self::glyph_ink(g) {
                 add(g.run, ink);
             }
         }
         // Ruby is covered by its line's ascent, but its ink can overhang sideways past the line.
         for g in &self.ruby {
-            if let Some(ink) = outlined(g) {
+            if let Some(ink) = Self::outline_ink(g) {
                 add(g.run, ink);
             }
         }
