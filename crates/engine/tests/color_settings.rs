@@ -4468,6 +4468,107 @@ fn a_cmyk_tiff_read_before_the_policy_changes_stops_showing_through_its_profile(
     }
 }
 
+/// A 4 × 4 TIFF and a 2 × 2 PSD file of 50% magenta and 78% black, both with a transparency channel,
+/// with their names: their inks become RGB as they are decoded.
+#[allow(clippy::unwrap_used, reason = "a test helper: a TIFF that can't be written fails the test")]
+fn see_through_cmyk_files() -> [(&'static str, Vec<u8>); 2] {
+    use vectorcraft_render::encode::tiff::{ByteOrder, Compression, Image, Layout, Photometric, write};
+    let data = [0u8, 128, 0, 200, 128].repeat(16);
+    let image = Image { width: 4, height: 4, data: &data, photometric: Photometric::Separated, samples: 5, bits: 8, alpha: true };
+    let tiff = write(&image, &Layout { byte_order: ByteOrder::Little, compression: Compression::None, ppi: 72.0, icc: None, xmp: None }).unwrap();
+
+    let mut psd = b"8BPS\0\x01\0\0\0\0\0\0".to_vec();
+    psd.extend([0, 5]);
+    psd.extend([0u8, 0, 0, 2].repeat(2));
+    // Eight bits a channel, CMYK, no color mode data and no resources.
+    psd.extend([0, 8, 0, 4]);
+    psd.extend([0; 8]);
+    // The layer count −1 alone: the fifth channel of the merged image is its transparency.
+    psd.extend([0, 0, 0, 6, 0, 0, 0, 2, 0xff, 0xff]);
+    // The merged image, raw: each ink as 255 less its amount, then the transparency, opaque.
+    psd.extend([0, 0]);
+    for channel in [255, 127, 255, 55, 255] {
+        psd.extend([channel; 4]);
+    }
+    [("see-through.tif", tiff), ("see-through.psd", psd)]
+}
+
+/// A CMYK image with transparency, whose inks become RGB as it is decoded, opens with the pixels of a
+/// read under the working CMYK space and black-point compensation in force when it opens, also when
+/// it was read under others, and its notes, name and unsaved state are those of that read too. New
+/// from Template does the same. A canceled second decode leaves it to be done.
+#[test]
+fn an_image_whose_inks_became_rgb_opens_in_the_cmyk_space_in_force() {
+    use vectorcraft_engine::cancel::{CancelToken, scope};
+    use vectorcraft_engine::cmd::fileio::{TemplatePrefs, open_read, open_template, read_for_open_asking, read_for_template};
+    let _g = settings();
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    for (name, file) in see_through_cmyk_files() {
+        for (template, new) in [
+            (false, json!({"cmyk": cms::DEVICE_CMYK})),
+            (true, json!({"cmyk": cms::DEVICE_CMYK})),
+            (false, json!({"bpc": false})),
+            (true, json!({"bpc": false})),
+        ] {
+            let open_now = || {
+                let mut s = session();
+                let r = if template {
+                    open_template(&mut s, name, &file, None).unwrap()
+                } else {
+                    exec(&mut s, "document.open", json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(&file)}))
+                };
+                (s, r)
+            };
+            let case = format!("{name}, template: {template}, {new}");
+            let mut s = session();
+            exec(&mut s, "edit.colorSettings", json!({"cmyk": cms::GENERIC_CMYK, "bpc": true}));
+            let old = only_image(&open_now().0).0.bytes;
+            let mut read = if template {
+                read_for_template(name, &file, None, &TemplatePrefs::default()).unwrap()
+            } else {
+                read_for_open_asking(name, &file, None, &json!({}), false, false, false).unwrap()
+            };
+            assert!(!read.read_left(), "{case}: read through");
+
+            exec(&mut s, "edit.colorSettings", new.clone());
+            assert!(read.read_left(), "{case}: to decode again");
+            let token = CancelToken::new();
+            token.cancel();
+            assert!(scope(&token, None, || read.finish_read()).is_err(), "{case}");
+            assert!(read.read_left(), "{case}: canceled, so left to do");
+            read.finish_read().unwrap();
+            assert!(!read.read_left(), "{case}: done");
+            let r = open_read(&mut s, read).unwrap();
+
+            let (at_once, want) = open_now();
+            let pixels = only_image(&s).0.bytes;
+            assert!(pixels == only_image(&at_once).0.bytes, "{case}: the pixels of a read under the new settings");
+            assert!(pixels != old, "{case}: not those of the first read");
+            assert_eq!(r["warnings"], want["warnings"], "{case}");
+            let (made, direct) = (s.doc().unwrap(), at_once.doc().unwrap());
+            assert_eq!((made.title(), made.is_dirty()), (direct.title(), direct.is_dirty()), "{case}");
+        }
+    }
+}
+
+/// The profiles of the document in front do not color an image that is opened: its inks become RGB
+/// through the working CMYK space.
+#[test]
+fn an_opened_image_does_not_take_the_cmyk_profile_of_the_front_document() {
+    let _g = settings();
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    for (name, file) in see_through_cmyk_files() {
+        let open = json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(&file)});
+        let mut alone = session();
+        exec(&mut alone, "edit.colorSettings", json!({"cmyk": cms::GENERIC_CMYK, "bpc": true}));
+        exec(&mut alone, "document.open", open.clone());
+        let mut s = session();
+        exec(&mut s, "edit.assignProfile", json!({"cmyk": cms::DEVICE_CMYK}));
+        exec(&mut s, "document.open", open);
+        assert!(only_image(&s).0.bytes == only_image(&alone).0.bytes, "{name}");
+    }
+}
+
 /// A CMYK image converts without black-point compensation when a profile's black point can't be
 /// measured, and the reply says so, in an image small enough to convert color by color and in a
 /// larger one.

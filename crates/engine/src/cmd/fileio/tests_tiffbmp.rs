@@ -395,6 +395,68 @@ fn targa_layouts_and_alpha_read() {
     assert!(raster_image(b"nothing an image reader knows").is_err());
 }
 
+/// A file that has no inks, or keeps them, is decoded once, whatever the working CMYK space becomes
+/// before it opens. One whose inks become RGB is decoded once more for each change, or, when it embeds
+/// a CMYK profile, for a change of black-point compensation only.
+#[test]
+fn only_a_file_whose_inks_became_rgb_is_decoded_again() {
+    use vectorcraft_color::cms;
+    use vectorcraft_render::encode::tiff::{ByteOrder, Compression, Image, Layout, Photometric, write};
+    let inks = |alpha: bool, icc: Option<&[u8]>| {
+        let samples = if alpha { 5 } else { 4 };
+        let data = [0u8, 128, 0, 200, 128][..usize::from(samples)].repeat(16);
+        let image = Image { width: 4, height: 4, data: &data, photometric: Photometric::Separated, samples, bits: 8, alpha };
+        write(&image, &Layout { byte_order: ByteOrder::Little, compression: Compression::None, ppi: 72.0, icc, xmp: None }).unwrap()
+    };
+    let mut png = std::io::Cursor::new(vec![]);
+    image::RgbImage::from_pixel(4, 4, image::Rgb([90, 20, 200])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let own = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+    let under = |cmyk: &str, bpc: bool| {
+        let settings = cms::ColorSettings { cmyk: cmyk.into(), bpc, ..Default::default() };
+        std::sync::Arc::new(cms::Cms::new(&settings).unwrap())
+    };
+    for (name, file, decodes) in [
+        ("plain.png", png.into_inner(), [1, 1, 1, 1]),
+        ("inks.tif", inks(false, None), [1, 1, 1, 1]),
+        ("see-through.tif", inks(true, None), [1, 2, 3, 3]),
+        ("own-profile.tif", inks(true, Some(&own)), [1, 1, 2, 2]),
+    ] {
+        load::DECODES.set(0);
+        let mut read = cms::with_active(under(cms::GENERIC_CMYK, true), || read_for_open(name, &file, None, &json!({}), false, false)).unwrap();
+        let mut counts = vec![load::DECODES.get()];
+        for (cmyk, bpc) in [(cms::DEVICE_CMYK, true), (cms::FOGRA51_CMYK, false), (cms::FOGRA51_CMYK, false)] {
+            cms::with_active(under(cmyk, bpc), || read.finish_read()).unwrap();
+            counts.push(load::DECODES.get());
+        }
+        assert_eq!(counts, decodes, "{name}");
+    }
+}
+
+/// A file whose inks became RGB and that can't be decoded again opens in the colors it was read with,
+/// and says so once.
+#[test]
+fn a_file_that_cannot_be_decoded_again_keeps_its_colors_with_a_note() {
+    use vectorcraft_color::cms;
+    use vectorcraft_render::encode::tiff::{ByteOrder, Compression, Image, Layout, Photometric, write};
+    let data = [0u8, 128, 0, 200, 128].repeat(16);
+    let image = Image { width: 4, height: 4, data: &data, photometric: Photometric::Separated, samples: 5, bits: 8, alpha: true };
+    let file = write(&image, &Layout { byte_order: ByteOrder::Little, compression: Compression::None, ppi: 72.0, icc: None, xmp: None }).unwrap();
+    let under = |cmyk: &str| std::sync::Arc::new(cms::Cms::new(&cms::ColorSettings { cmyk: cmyk.into(), ..Default::default() }).unwrap());
+    let pixels = |read: &load::ReadFile| read.document().images.values().map(|blob| blob.bytes.to_vec()).collect::<Vec<_>>();
+    let mut read = cms::with_active(under(cms::GENERIC_CMYK), || read_for_open("see-through.tif", &file, None, &json!({}), false, false)).unwrap();
+    let first = pixels(&read);
+    assert_eq!(first.len(), 1);
+    read.lose_bytes();
+    cms::with_active(under(cms::DEVICE_CMYK), || {
+        assert!(read.read_left(), "to decode again");
+        read.finish_read().unwrap();
+        assert!(!read.read_left(), "it isn't tried again");
+        assert!(pixels(&read) == first, "the colors of the first read");
+        let r = open_read(&mut Session::new(), read).unwrap();
+        assert_eq!(r["warnings"].as_array().unwrap().iter().filter(|w| *w == load::OLD_INK_COLORS).count(), 1, "{r}");
+    });
+}
+
 #[test]
 fn the_formats_are_listed_and_write_one_file_per_artboard() {
     let mut s = Session::new();

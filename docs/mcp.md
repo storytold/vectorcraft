@@ -4055,8 +4055,9 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   the desktop app reads such a file, or a document tagged with a profile, for the user, the policies are applied again
   off the UI thread with the new settings before the document opens, and `file.cancelOpen` drops it. A document whose
   profile question was answered stays as chosen, an image file whose question was answered keeps the answer (`convert`
-  goes into the new working space), and an image whose inks were converted to RGB when it was read (below)
-  keeps those colors. The policies also apply
+  goes into the new working space), and a file whose inks were converted to RGB when it was read (below) is decoded
+  again when the working CMYK space or the black point compensation those inks went through changed, or
+  opens in the colors it was read with, with a warning, when that fails. That is VectorCraft's own rule. The policies also apply
   when a document takes in an RGB or CMYK image as an embedded one (`file.place` without a link,
   `clipboard.importImage`, `links.replaceEmbedded` and `links.embed`) and its file embeds a profile other than the
   document's (the profile it is assigned, else the working space). `off` and
@@ -4079,7 +4080,8 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   CMYK PSD or PSB file placed with `layers: true` follow the policies too, unless they are merged. Its other layers,
   and a CMYK PSD, PSB or TIFF image with transparency, are stored as RGB without a profile when they are read, their
   inks converted through the CMYK profile the file embeds or, without a usable one, the active color settings, whatever
-  `cmykPolicy` is. The images of an RGB PSD or PSB file, its layers included, follow the policies when they carry the
+  `cmykPolicy` is. For a file that is opened these are the working color settings, whatever profiles the document in
+  front is assigned, with the CMYK profile that `profileChoice` assigns the file, if any. The images of an RGB PSD or PSB file, its layers included, follow the policies when they carry the
   file's profile. The policies don't act on what is converted to sRGB from that profile when the file is read: the color
   of a shape that comes in as a path, and the images stored without the profile. A JPEG 2000 or HEIC file is converted to sRGB through its own ICC profile when
   it is read, and stored without a profile. A HEIC file whose ICC profile can't be read, is not of RGB

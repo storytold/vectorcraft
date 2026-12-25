@@ -66,7 +66,8 @@ pub(super) fn decode(bytes: &[u8], max_alloc: u64) -> Result<image::RgbaImage, S
         Some(icc) => Some(IccProfile::from_bytes(None, icc).map_err(|_| "the JPEG 2000 file has an unsupported color space or JPX content")?),
         None => None,
     };
-    let cms = vectorcraft_color::cms::active();
+    // Used for inks without a profile only.
+    let cms = std::cell::LazyCell::new(|| vectorcraft_doc::source_icc::cmyk_source(None));
     let mut rgba = Vec::with_capacity(usize::try_from(rgba_size).map_err(|_| too_large())?);
     if let Some(profile) = profile.as_ref() {
         // Many pixels at a time, which is faster, in buffers that don't grow with the image.

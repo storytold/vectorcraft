@@ -2991,6 +2991,56 @@ fn a_transparent_cmyk_layer_decodes_its_transparency_once() {
     assert_eq!(pixels_of(&s, &image).1.get_pixel(1, 1).0[3], 128);
 }
 
+/// The answer about the profile a layered CMYK file doesn't have stays when the working CMYK space
+/// changes before the file opens. Left without a profile, the layers whose inks became RGB are decoded
+/// again through the new space. Given one, they show through that one, as its other layers do.
+#[test]
+fn an_answered_cmyk_file_decodes_its_transparent_layers_through_the_space_it_opens_in() {
+    use crate::cmd::colormgmt::ProfileChoice;
+    use vectorcraft_color::cms;
+    let ink = |name, alpha| L { inks: Some([255, 127, 255, 55]), ..layer(name, [0, 0, 2, 2], [0, 0, 0, alpha]) };
+    let f = cmyk_file(2, 2, &[ink("Opaque", 255), ink("Faded", 128)], 8, &[]);
+    let under = |cmyk: &str| {
+        let settings = cms::ColorSettings { cmyk: cmyk.into(), ask_missing_open: true, ..Default::default() };
+        std::sync::Arc::new(cms::Cms::new(&settings).unwrap())
+    };
+    let faded = |d: &vectorcraft_doc::Document| {
+        let layer = d.layers.iter().find(|l| name(l) == "Faded").unwrap();
+        let blob = cmyk_blob(d, &layer.children().unwrap()[0]);
+        assert!(!blob.is_cmyk(), "transparency isn't kept with inks");
+        blob.bytes.clone()
+    };
+    let opened = |cmyk: &str| {
+        let (s, r) = cms::with_active(under(cmyk), || open(&f, json!({})));
+        let st = s.doc().unwrap();
+        (faded(&st.doc), r["warnings"].clone(), st.is_dirty())
+    };
+    let (generic, device, coated) = (opened(cms::GENERIC_CMYK), opened(cms::DEVICE_CMYK), opened(cms::FOGRA51_CMYK));
+    assert!(generic.0 != device.0 && generic.0 != coated.0 && device.0 != coated.0, "each space gives the inks other colors");
+    for (choice, first, last) in [(ProfileChoice::Leave, &generic, &coated), (ProfileChoice::Assign(cms::DEVICE_CMYK.into()), &device, &device)] {
+        let mut read = cms::with_active(under(cms::GENERIC_CMYK), || {
+            let mut read = read_for_open_asking("layers.psd", &f, None, &json!({}), false, false, true).unwrap();
+            assert!(read.ask().is_some(), "{choice:?}: the file has no profile");
+            read.answer(choice.clone()).unwrap();
+            read.finish_read().unwrap();
+            read
+        });
+        assert!(faded(read.document()) == first.0, "{choice:?}: as answered");
+        cms::with_active(under(cms::FOGRA51_CMYK), || {
+            read.finish_read().unwrap();
+            assert!(!read.read_left(), "{choice:?}: done");
+            assert!(faded(read.document()) == last.0, "{choice:?}: after the working space changed");
+            // The other answer would put its profile in use for the whole process.
+            if choice == ProfileChoice::Leave {
+                let mut s = Session::new();
+                let r = open_read(&mut s, read).unwrap();
+                assert_eq!(r["profileChoice"], json!({"issue": "missing", "model": "cmyk", "choice": "leave"}));
+                assert_eq!((&r["warnings"], s.doc().unwrap().is_dirty()), (&last.1, last.2), "as opened under the new space");
+            }
+        });
+    }
+}
+
 /// A 16-bit CMYK file's opaque layers keep their 16-bit inks, high and low bytes alike.
 #[test]
 fn sixteen_bit_cmyk_layers_keep_their_inks() {

@@ -3,6 +3,7 @@
 //! CMYK images are drawn from their inks, and an image without a usable gray or RGB profile keeps
 //! its samples as they are.
 
+use std::cell::RefCell;
 use std::sync::Arc;
 
 use image::DynamicImage;
@@ -45,7 +46,53 @@ fn read_profile(icc: Option<&[u8]>, color: bool) -> Option<(&[u8], IccProfile)> 
 pub fn cmyk_source(icc: Option<&[u8]>) -> Arc<Cms> {
     let active = vectorcraft_color::cms::active();
     let own = icc.filter(|icc| crate::cmyk::valid_icc(icc, *b"CMYK")).and_then(|icc| active.with_cmyk_icc(icc).ok());
-    own.map_or(active, Arc::new)
+    let source = InkSource { own: own.is_some(), cms: own.map_or(active, Arc::new) };
+    let cms = Arc::clone(&source.cms);
+    WATCHED.with(|watched| {
+        // A read that used the CMYK space of the settings once depends on it, whatever else it used.
+        if let Some(noted) = watched.borrow_mut().as_mut().filter(|noted| matches!(noted, None | Some(InkSource { own: true, .. }))) {
+            *noted = Some(source);
+        }
+    });
+    cms
+}
+
+/// The color settings a read turned ink amounts into RGB with ([`watch_inks`]).
+#[derive(Clone)]
+pub struct InkSource {
+    cms: Arc<Cms>,
+    /// The CMYK space is the profile the file embeds.
+    own: bool,
+}
+
+impl InkSource {
+    /// Would the inks become other colors in the color settings `now`? With the file's own profile,
+    /// only black-point compensation counts.
+    pub fn changed(&self, now: &Cms) -> bool {
+        if self.own { self.cms.settings().bpc != now.settings().bpc } else { !self.cms.shows_inks_as(now) }
+    }
+}
+
+std::thread_local! {
+    /// What [`watch_inks`] noted so far on this thread. `None` outside it.
+    static WATCHED: RefCell<Option<Option<InkSource>>> = const { RefCell::new(None) };
+}
+
+/// Runs `read` → its result, and the color settings [`cmyk_source`] gave it on this thread: `None`
+/// when it turned no inks into RGB. When it used both the CMYK space of the settings and a profile
+/// of the file, the settings with that space.
+pub fn watch_inks<R>(read: impl FnOnce() -> R) -> (R, Option<InkSource>) {
+    /// Puts back what was noted around this call, when it returns or unwinds.
+    struct Restore(Option<Option<InkSource>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WATCHED.with(|watched| *watched.borrow_mut() = self.0.take());
+        }
+    }
+    let _restore = Restore(WATCHED.with(|watched| watched.borrow_mut().replace(None)));
+    let r = read();
+    let noted = WATCHED.with(|watched| watched.borrow_mut().take()).flatten();
+    (r, noted)
 }
 
 /// How image-derived artwork reads RGB or gray samples in the active document. A matching
