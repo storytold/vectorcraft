@@ -42,7 +42,7 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 
 **Font files are never committed here.** Fonts shared by the Crafting Apps live in [storytold/craft-fonts](https://github.com/storytold/craft-fonts). The small Latin UI/document fonts below predate that rule and stay.
 
-**Optional build input: craft-fonts.** Builds made with `CRAFT_FONTS_DIR=<craft-fonts checkout>` (all official releases) embed the Japanese fonts listed in its [`ATTRIBUTION.md`](https://github.com/storytold/craft-fonts/blob/main/ATTRIBUTION.md): BIZ UDPGothic Regular and Bold, Shippori Mincho Regular and BIZ UDMincho Regular (web builds: BIZ UDPGothic Regular only), all under the SIL Open Font License 1.1. They are not files in this repository; release packages carry each one's `OFL-<family>.txt`. Builds without `CRAFT_FONTS_DIR` embed none of them. Desktop builds with a checkout whose opt-in `fonts/latin-manifest.txt` lists Noto Sans Condensed SemiBold (The Noto Project Authors, SIL Open Font License 1.1, from the [notofonts/latin-greek-cyrillic NotoSans-v2.015 release](https://github.com/notofonts/latin-greek-cyrillic/releases/tag/NotoSans-v2.015)) also embed that face, for document tab titles.
+**Optional build input: craft-fonts.** Builds made with `CRAFT_FONTS_DIR=<craft-fonts checkout>` (all official releases) embed the Japanese fonts listed in its [`ATTRIBUTION.md`](https://github.com/storytold/craft-fonts/blob/main/ATTRIBUTION.md): BIZ UDPGothic Regular and Bold, Shippori Mincho Regular and BIZ UDMincho Regular (web builds: BIZ UDPGothic Regular, and the characters of the language names 简体中文 and 한국어 that it lacks, cut by the build from Noto Sans CJK SC Regular, whose license file the site serves with the whole face), all under the SIL Open Font License 1.1. They are not files in this repository; release packages carry each one's `OFL-<family>.txt`. Builds without `CRAFT_FONTS_DIR` embed none of them. Desktop builds with a checkout whose opt-in `fonts/latin-manifest.txt` lists Noto Sans Condensed SemiBold (The Noto Project Authors, SIL Open Font License 1.1, from the [notofonts/latin-greek-cyrillic NotoSans-v2.015 release](https://github.com/notofonts/latin-greek-cyrillic/releases/tag/NotoSans-v2.015)) also embed that face, for document tab titles.
 
 | Asset | Author | Source | Licence | Notes |
 |---|---|---|---|---|
@@ -177,6 +177,7 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-action-stop.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Actions panel's Stop Playing/Recording (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-actions.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-actual-size.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | View › Actual Size, on a custom toolbar |
+| `assets/icons/dc-add-font-files.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Type › Add Font Files…, on a custom toolbar |
 | `assets/icons/dc-add-points-crossings.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Plug-ins › Path Precision Tools › Add Points at Crossings, on a custom toolbar |
 | `assets/icons/dc-add-selection-as-characters.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Type › Add Selection as Characters…, on a custom toolbar |
 | `assets/icons/dc-al-bottom.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
@@ -256,6 +257,7 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-average.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Path › Average…, on a custom toolbar |
 | `assets/icons/dc-average-join.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Path › Average & Join…, on a custom toolbar |
 | `assets/icons/dc-banner-grommets.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Plug-ins › Cutting Tools › Banner Hems and Grommets…, on a custom toolbar |
+| `assets/icons/dc-basic-shape.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Basic Shape (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-batch-trace-folder.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Plug-ins › Document Tools › Batch Trace Folder, on a custom toolbar |
 | `assets/icons/dc-batch.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Actions panel's Batch… (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-blend-options.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Blend Options… (a Command Palette command), on a custom toolbar |
@@ -330,6 +332,7 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-clear-material.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Clear Material (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-clear-recent.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | File › Open Recent Files › Clear Recent Files, on a custom toolbar |
 | `assets/icons/dc-clear-recent-commands.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Clear Recent Commands (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-clear-size-reference.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Clear Size Reference (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-clear-tabs.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Clear All Tabs (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-clipping-mask.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Clipping Mask › Make, on a custom toolbar |
 | `assets/icons/dc-clipping-mask-edit-contents.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Clipping Mask › Edit Contents, on a custom toolbar |
@@ -354,6 +357,7 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-color-settings.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Edit › Color Settings…, on a custom toolbar |
 | `assets/icons/dc-combine-text.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Plug-ins › Artwork Cleanup › Combine Point Text, on a custom toolbar |
 | `assets/icons/dc-common-tangents.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Plug-ins › Path Precision Tools › Common Tangents…, on a custom toolbar |
+| `assets/icons/dc-compare-fonts.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Type › Compare Fonts…, on a custom toolbar |
 | `assets/icons/dc-composite-fonts.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Type › Composite Fonts…, on a custom toolbar |
 | `assets/icons/dc-compound-path.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Compound Path › Make, on a custom toolbar |
 | `assets/icons/dc-compound-path-release.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Compound Path › Release, on a custom toolbar |
@@ -433,6 +437,8 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-draw-inside.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-draw-normal.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-duplicate.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Edit › Duplicate from the Command Palette, on a custom toolbar |
+| `assets/icons/dc-duplicate-linked.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Duplicate Linked, on a custom toolbar |
+| `assets/icons/dc-duplicate-reverse-slice.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Duplicate and Reverse Slice (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-dxf-options.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | DXF Options Dialog (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-dynamic-text.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Type › Dynamic Text, on a custom toolbar |
 | `assets/icons/dc-edit-bevels.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Edit Bevels (a Command Palette command), on a custom toolbar |
@@ -726,6 +732,7 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-lock-unselected.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Lock Unselected Artwork (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-make-guides.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | View › Guides › Make Guides, on a custom toolbar |
 | `assets/icons/dc-mark-bounds.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Plug-ins › Arrange Tools › Mark Bounds of Each…, on a custom toolbar |
+| `assets/icons/dc-mark-size-reference.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Mark Size Reference (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-mask-image.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Mask an image (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-mask-none.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-match-objects.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Plug-ins › Arrange Tools › Match Objects…, on a custom toolbar |
@@ -740,6 +747,9 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-missing-links.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | View › Show Missing Links, on a custom toolbar |
 | `assets/icons/dc-navigator-options.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Navigator › Panel Options… (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-nearest-swatch.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Plug-ins › Color Effects › Find Nearest Swatch…, on a custom toolbar |
+| `assets/icons/dc-nest-repeat-grid.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Repeat › Nest Repeat › Grid, on a custom toolbar |
+| `assets/icons/dc-nest-repeat-mirror.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Repeat › Nest Repeat › Mirror, on a custom toolbar |
+| `assets/icons/dc-nest-repeat-radial.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Repeat › Nest Repeat › Radial, on a custom toolbar |
 | `assets/icons/dc-nest-shapes.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Plug-ins › Cutting Tools › Nest Shapes…, on a custom toolbar |
 | `assets/icons/dc-new-art-basic.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | New Art Has Basic Appearance (an Appearance panel command in the Command Palette), on a custom toolbar |
 | `assets/icons/dc-new-document-from-state.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | New Document from State from the Command Palette, on a custom toolbar |
@@ -985,8 +995,10 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-retype-preview.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Retype Preview (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-retype-reset.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Reset Retype Panel (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-retype-start.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Type › Retype, on a custom toolbar |
+| `assets/icons/dc-retype-stop-download.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Stop Similar Font Download (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-reverse.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-reverse-path.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Path › Reverse Path Direction, on a custom toolbar |
+| `assets/icons/dc-reverse-slice.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Reverse Slice (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-revert.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | File › Revert, on a custom toolbar |
 | `assets/icons/dc-rgb-percent.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Color panel's Toggle RGB Percent (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-rotate.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
@@ -1130,6 +1142,7 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-snap-to-grid.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | View › Snap to Grid, on a custom toolbar |
 | `assets/icons/dc-snap-to-pixel.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | View › Snap to Pixel, on a custom toolbar |
 | `assets/icons/dc-snap-to-point.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | View › Snap to Point, on a custom toolbar |
+| `assets/icons/dc-snapping-preset.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Snapping Preset (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-sort-objects.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Plug-ins › Arrange Tools › Sort Objects…, on a custom toolbar |
 | `assets/icons/dc-spiral.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-split-crossings.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Plug-ins › Path Precision Tools › Split at Crossings, on a custom toolbar |

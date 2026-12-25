@@ -445,6 +445,28 @@ fn lock_grid_keeps_the_widgets_still_but_planes_switch() {
     assert!((grid(&s).vp_left - (g.vp_left - 50.0)).abs() < 1e-6);
 }
 
+/// Neither the moves of a handle drag nor its release bring back the plane that was active at the press.
+#[test]
+fn a_plane_key_during_a_handle_drag_keeps_its_plane() {
+    let v = ViewInfo::default();
+    for ends in [&[(PointerKind::Drag, 60.0), (PointerKind::Up, 60.0)][..], &[(PointerKind::Up, 60.0)]] {
+        let mut s = session();
+        run(&mut s, "perspective.grid.preset", json!({"kind": 2}));
+        run(&mut s, "perspective.plane.set", json!({"plane": "right"}));
+        s.select_tool("perspectiveGrid", v).unwrap();
+        let g = grid(&s);
+        let send = |s: &mut Session, kind, by: f64| s.pointer(&PointerEvent::new(kind, g.vp_left - by, g.horizon), v).unwrap();
+        send(&mut s, PointerKind::Down, 0.0);
+        send(&mut s, PointerKind::Drag, 40.0);
+        s.tool_key(ToolKey::Digit(2), Mods::default(), v).unwrap();
+        for (kind, by) in ends {
+            send(&mut s, *kind, *by);
+        }
+        assert_eq!(grid(&s).plane, Plane::Ground, "{ends:?}");
+        assert!(near(grid(&s).vp_left, g.vp_left - 60.0), "{ends:?}");
+    }
+}
+
 #[test]
 fn lock_station_point_swings_the_other_vanishing_point() {
     let mut s = session();

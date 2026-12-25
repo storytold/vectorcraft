@@ -22,9 +22,10 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{Affine, Rect};
+use vectorcraft_color::Paint;
 use vectorcraft_doc::links::hash_bytes;
-use vectorcraft_doc::placed_document::{PREVIEW_MAX, PREVIEW_PX_PER_PT, key_for};
-use vectorcraft_doc::{ColorMode, Document, ImageBlob, LinkInfo, Node, NodeKind, PageBox, PlacedDocument, PlacementOptions};
+use vectorcraft_doc::placed_document::{PREVIEW_MAX, PREVIEW_PX_PER_PT, ReadDocument, key_for};
+use vectorcraft_doc::{Appearance, ColorMode, Document, ImageBlob, LinkInfo, Node, NodeKind, PageBox, PlacedDocument, PlacementOptions};
 use vectorcraft_pdf::CropTo;
 
 use super::super::fileio;
@@ -206,6 +207,7 @@ fn loaded_art(
         && let Some(_reading) = Reading::enter(bytes)
     {
         super::super::links::resolve(&mut l.doc, base, false, false);
+        l.clear_resolved_link_warnings();
     }
     vectorcraft_doc::cancel::check()?;
     l.doc.drop_edit_modes();
@@ -978,9 +980,77 @@ fn verified_placed_file(
     None
 }
 
+/// `nodes` (art of `src`) as one group of `d`, placed by `m`, the resources they use joining `d`;
+/// with `clip`, a clip group that clips to that box of the file. → the group, and the keys of
+/// placed documents and images that changed ([`super::adopt::adopt`]).
+fn editable_art(
+    d: &mut Document,
+    src: &mut Document,
+    mut nodes: Vec<Node>,
+    clip: Option<Rect>,
+    m: Affine,
+    cmd: &str,
+) -> Result<(Node, BTreeMap<String, String>)> {
+    super::symbols::fit(src, &mut nodes, m, cmd)?;
+    let renamed = super::adopt::adopt(d, src, &mut nodes, cmd)?;
+    let mut children: Vec<Arc<Node>> = nodes.iter().map(|n| Arc::new(d.reid(n))).collect();
+    if let Some(r) = clip {
+        children.insert(0, Arc::new(super::clip_path(d.alloc_id(), r)));
+    }
+    Ok((super::placed(Node::new(d.alloc_id(), NodeKind::Group { children, clip: clip.is_some() }), m), renamed))
+}
+
+/// How many objects [`expand_read`] adds with `boxed` to give the art of `p`, read as `read`, the box
+/// around `p`: none to art clipped to an upright box, a path to art that isn't clipped, and a path
+/// and a group to art clipped to a turned box.
+pub(in crate::cmd) fn box_nodes(p: &PlacedDocument, read: &ReadDocument) -> u64 {
+    let [a, b, c, d, _, _] = p.xf.as_coeffs();
+    let none = |v: f64| v.abs() < 1e-9;
+    match read.art.clips() {
+        true if (none(b) && none(c)) || (none(a) && none(d)) => 0,
+        true => 2,
+        false => 1,
+    }
+}
+
+/// Placed document `id` in the object tree of `d` replaced by an editable copy of its art, as
+/// [`expand`] gives, from its file as `read` already. Its own fills and strokes are dropped: a
+/// placed document draws only its file's art, and a group would paint them. With `boxed`, art whose
+/// clipping path isn't the box around the placed document ([`box_nodes`]) gets an unpainted path of
+/// that box, so that an envelope around it and type wrapped around it measure what they measured
+/// before. → whether the art has a size to be placed by.
+pub(in crate::cmd) fn expand_read(d: &mut Document, id: NodeId, read: &ReadDocument, boxed: bool, cmd: &str) -> Result<bool> {
+    let n = d.node(id).cloned().ok_or(EngineError::NoNode(id))?;
+    let NodeKind::PlacedDocument(p) = &n.kind else { return Err(bad(cmd, format!("object {} is not a placed document", id.0))) };
+    let Some(m) = p.art_xf(read.frame) else { return Ok(false) };
+    // The art as read is one group, clipped to the frame by its first member unless the art's
+    // bounds are shown.
+    let clips = read.art.clips();
+    let nodes: Vec<Node> = read.art.children().into_iter().flatten().skip(usize::from(clips)).map(|n| Node::clone(n)).collect();
+    let (mut art, renamed) = editable_art(d, &mut Document::clone(&read.doc), nodes, clips.then_some(read.frame), m, cmd)?;
+    d.keep_placed_reads_of(read, &renamed);
+    if boxed && box_nodes(p, read) > 0 {
+        let around = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(p.bounds()), Appearance::basic(Paint::None, Paint::None, 0.0));
+        if clips {
+            // Type wraps by a clip group's clipping path alone.
+            art = Node::group(d.alloc_id(), vec![Arc::new(around), Arc::new(art)]);
+        } else if let Some(children) = art.children_mut() {
+            children.insert(0, Arc::new(around));
+        }
+    }
+    let mut out = n.clone();
+    out.appearance.items.clear();
+    out.appearance.contents_index = None;
+    out.kind = art.kind;
+    *d.node_mut(id).ok_or(EngineError::NoNode(id))? = out;
+    Ok(true)
+}
+
 /// Placed document `id` of `d` replaced by an editable copy of its art, as placing its file
 /// without Link gives (its resources joining `d`, renamed where `d` uses a name for something
 /// else), keeping the object's id, place, name and transparency: Break Link and Object › Expand.
+/// In a clipping path, the copy of a document placed at the bounds of its art is clipped to its
+/// frame, so the path clips to the same region ([`Document::stored_in_clipping_path`]).
 /// A placed document in opacity-mask art or in the art of a symbol, graph design or pattern is
 /// replaced where it is stored.
 pub(crate) fn expand(d: &mut Document, id: NodeId, cmd: &str) -> Result<()> {
@@ -991,16 +1061,10 @@ pub(crate) fn expand(d: &mut Document, id: NodeId, cmd: &str) -> Result<()> {
         .ok_or_else(|| bad(cmd, format!("{} can't be read, or changed since it was read: relink or update it first", p.link.path)))?;
     let mut a = document_art(p.link.name(), &bytes, Some(&p.link.path), p.page(), p.bounding, p.page_box, cmd)?;
     let m = p.art_xf(a.frame).ok_or_else(|| bad(cmd, format!("object {} has no size", id.0)))?;
-    let mut nodes = a.nodes;
-    super::symbols::fit(&mut a.doc, &mut nodes, m, cmd)?;
-    super::adopt::adopt(d, &a.doc, &mut nodes, cmd)?;
-    let mut children: Vec<Arc<Node>> = nodes.iter().map(|n| Arc::new(d.reid(n))).collect();
-    if let Some(r) = a.clip {
-        children.insert(0, Arc::new(super::clip_path(d.alloc_id(), r)));
-    }
-    let art = super::placed(Node::new(d.alloc_id(), NodeKind::Group { children, clip: a.clip.is_some() }), m);
+    // A clipping path clips by the frame, not by the shapes of the art.
+    let clip = a.clip.or_else(|| d.stored_in_clipping_path(id).then_some(a.frame));
     let mut out = n.clone();
-    out.kind = art.kind;
+    out.kind = editable_art(d, &mut a.doc, a.nodes, clip, m, cmd)?.0.kind;
     if d.node(id).is_none() {
         *d.stored_node_mut(id).ok_or(EngineError::NoNode(id))? = out;
         return Ok(());

@@ -95,7 +95,8 @@ fn pane_view(app: &VectorcraftApp, w: Win) -> CanvasView {
 fn fits(app: &VectorcraftApp, w: Win) -> bool {
     let Some(v) = crate::doc_windows::view(app, w) else { return false };
     let extent = pane_view(app, w).extent(Rect::new(0.0, 0.0, 400.0, 300.0));
-    let margin = 2.0 * FIT_MARGIN as f32;
+    // Fit Artboard leaves 30 points on every side.
+    let margin = 60.0;
     let room = v.rect.size() - vec2(margin, margin);
     v.fitted
         && extent.x <= v.rect.width() + 0.01
@@ -269,6 +270,64 @@ fn n_up_shows_that_many_documents_and_keeps_the_rest_under_their_tabs() {
     app.run("document.activate", json!({"index": 4})).unwrap();
     frame(&mut app, &ctx, vec![]);
     assert_eq!(panes(&app).0, [0, 1, 4]);
+}
+
+/// A document that panics in its tiled pane, or in the drop catcher over it, stops in that pane alone, whether it is
+/// the current one or not: the pane shows the error, and the other document's pane goes on and follows its size.
+#[test]
+fn a_tiled_document_that_keeps_panicking_stops_alone() {
+    for (what, failing, whole) in [("canvas", 0, 1), ("canvas", 1, 0), ("drops", 0, 1)] {
+        let mut app = app_with(2);
+        let ctx = crate::testing::ui_context();
+        app.run("window.arrange.tile", json!({"layout": "vertical"})).unwrap();
+        app.caught.failing = Some((what, (failing, 1)));
+        let mut again = vec![];
+        let ((), caught) = crate::testing::expect_caught_panics(|| {
+            for _ in 0..4 {
+                let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0))), ..Default::default() };
+                let mut out = ctx.run_ui(raw, |ui| app.guarded_pass(ui, |app, ui| app.canvas_area(ui)));
+                note_uploads(&mut out.textures_delta);
+                again = crate::tests_labels::flat_painted_shapes(&out.shapes)
+                    .iter()
+                    .filter_map(|shape| match shape {
+                        Shape::Text(text) if text.galley.text() == "Try Again" => Some(text.pos),
+                        _ => None,
+                    })
+                    .collect();
+            }
+        });
+        assert_eq!(caught, ["the document failed", "the document failed"], "the {what} of document {failing} runs twice");
+        let stopped = |app: &VectorcraftApp, i| app.caught.stopped(&crate::doc_windows::window_part(app, (i, 1)));
+        assert!(stopped(&app, failing) && !stopped(&app, whole), "document {failing} stops and document {whole} goes on");
+        assert_eq!(again.len(), 1, "one pane shows the error");
+        let (docs, cells) = panes(&app);
+        assert_eq!(docs, [0, 1], "the panes stay tiled");
+        assert!(cells[failing].contains(again[0]), "the error is in the pane of document {failing}");
+        assert!(fit_of(&app, (whole, 1)).is_some(), "document {whole} keeps fitting its pane");
+    }
+}
+
+/// A document that stopped does not hide the Home screen, and stays stopped after it.
+#[test]
+fn a_stopped_document_leaves_the_home_screen() {
+    let mut app = app_with(1);
+    let ctx = crate::testing::ui_context();
+    app.caught.failing = Some(("canvas", (0, 1)));
+    // Whether the frame shows the error, and its caught panics.
+    let errs = |app: &mut VectorcraftApp| {
+        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0))), ..Default::default() };
+        let (mut out, caught) = crate::testing::expect_caught_panics(|| ctx.run_ui(raw, |ui| app.guarded_pass(ui, |app, ui| app.canvas_area(ui))));
+        note_uploads(&mut out.textures_delta);
+        (crate::tests_labels::shapes_text(&out).contains("Try Again"), caught.len())
+    };
+    for _ in 0..3 {
+        errs(&mut app);
+    }
+    assert_eq!(errs(&mut app), (true, 0), "the document stopped");
+    app.run("app.home", json!({})).unwrap();
+    assert_eq!(errs(&mut app), (false, 0), "the Home screen shows");
+    app.ui.home = None;
+    assert_eq!(errs(&mut app), (true, 0), "the document is still stopped");
 }
 
 /// A document closed before the panes shifts the indices of the ones after it: the document that
@@ -609,6 +668,100 @@ fn a_pane_drop_lands_where_the_button_went_up_and_copies_when_alt_was_held_then(
     assert_eq!(objects(&app, 0), 2, "the square was copied, not moved");
 }
 
+/// A drag into another view of its document that has shown a copy, with Alt let go before the release, drops a copy
+/// there with Alt-Drag Keeps the Copy When Alt Is Released First on, and moves the art with it off. The copy showed on
+/// the canvas before the art first left it, on the canvas after the art came back, or only over the other view, the
+/// first or the second time the art went there. The cursor over the other view shows which. The next drag without Alt
+/// moves the art.
+#[test]
+fn a_copy_carried_into_another_view_is_kept_with_the_preference_on() {
+    #[derive(Clone, Copy, Debug)]
+    enum Shown {
+        BeforeLeaving,
+        AfterComingBack,
+        OverTheOtherView,
+        OverTheOtherViewAgain,
+    }
+    let cases = [Shown::BeforeLeaving, Shown::AfterComingBack, Shown::OverTheOtherView, Shown::OverTheOtherViewAgain];
+    for (keeps, shown) in [false, true].into_iter().flat_map(|keeps| cases.map(|shown| (keeps, shown))) {
+        let what = format!("keeps: {keeps}, shown: {shown:?}");
+        let (mut app, ctx) = tiled_pair();
+        app.run("prefs.set", json!({"key": "altDragKeepsCopy", "value": keeps})).unwrap();
+        app.run("window.newWindow", json!({})).unwrap();
+        app.run("window.arrange.tile", json!({})).unwrap();
+        app_frame(&mut app, &ctx, vec![]);
+        app_frame(&mut app, &ctx, vec![]);
+        let current = crate::doc_windows::current(&app).unwrap();
+        let other = app.canvas.panes.last.iter().map(|(w, _)| *w).find(|w| w.0 == 0 && *w != current).unwrap();
+        let undo = app.session.documents()[0].history.undo.len();
+        grab(&mut app, &ctx, Point::new(100.0, 100.0));
+        let near = app.canvas_view().unwrap().to_screen(Point::new(130.0, 110.0));
+        let (over, _) = in_pane(&app, &ctx, other, Point::new(200.0, 150.0));
+        let to = |at, modifiers| vec![egui::Event::ModifiersChanged(modifiers), egui::Event::PointerMoved(at)];
+        let (none, alt) = (egui::Modifiers::NONE, egui::Modifiers::ALT);
+        if !matches!(shown, Shown::BeforeLeaving) {
+            assert_eq!(app_frame(&mut app, &ctx, to(over, none)), egui::CursorIcon::Move, "{what}: no copy yet");
+        }
+        if matches!(shown, Shown::OverTheOtherViewAgain) {
+            app_frame(&mut app, &ctx, to(near, none));
+            assert_eq!(objects(&app, 0), 1, "{what}: the move goes on");
+        }
+        if matches!(shown, Shown::OverTheOtherView | Shown::OverTheOtherViewAgain) {
+            assert_eq!(app_frame(&mut app, &ctx, to(over + vec2(4.0, 0.0), alt)), egui::CursorIcon::Copy, "{what}");
+        } else {
+            app_frame(&mut app, &ctx, to(near, alt));
+            assert_eq!(objects(&app, 0), 2, "{what}: the copy shows on the canvas");
+        }
+        let (drop, _) = in_pane(&app, &ctx, other, Point::new(250.0, 200.0));
+        let cursor = app_frame(&mut app, &ctx, to(drop, none));
+        assert_eq!(cursor, if keeps { egui::CursorIcon::Copy } else { egui::CursorIcon::Move }, "{what}");
+        app_frame(&mut app, &ctx, vec![button(drop, false)]);
+        app_frame(&mut app, &ctx, vec![]);
+        assert_eq!(crate::doc_windows::current(&app), Some(other), "{what}");
+        assert_eq!(objects(&app, 0), if keeps { 2 } else { 1 }, "{what}");
+        let placed = selected_bounds(&app);
+        assert!((placed.center().x - 250.0).abs() < 0.01 && (placed.center().y - 200.0).abs() < 0.01, "{what}: {placed:?}");
+        assert_eq!(app.session.documents()[0].history.undo.len(), undo + 1, "{what}: one undo step");
+        // The other view is the current window now: the next drag goes back into the first.
+        app_frame(&mut app, &ctx, vec![]);
+        grab(&mut app, &ctx, Point::new(250.0, 200.0));
+        let (back, _) = in_pane(&app, &ctx, current, Point::new(300.0, 220.0));
+        assert_eq!(app_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(back)]), egui::CursorIcon::Move, "{what}: the next drag");
+        app_frame(&mut app, &ctx, vec![button(back, false)]);
+        app_frame(&mut app, &ctx, vec![]);
+        assert_eq!(objects(&app, 0), if keeps { 2 } else { 1 }, "{what}: the next drag copies nothing");
+    }
+}
+
+/// Art that showed a copy over another view of its document, and came back to its own canvas with Alt let go, is
+/// copied there with Alt-Drag Keeps the Copy When Alt Is Released First on, and moved with it off.
+#[test]
+fn a_copy_shown_over_another_view_is_kept_back_on_the_canvas_with_the_preference_on() {
+    for keeps in [false, true] {
+        let (mut app, ctx) = tiled_pair();
+        app.run("prefs.set", json!({"key": "altDragKeepsCopy", "value": keeps})).unwrap();
+        app.run("window.newWindow", json!({})).unwrap();
+        app.run("window.arrange.tile", json!({})).unwrap();
+        app_frame(&mut app, &ctx, vec![]);
+        app_frame(&mut app, &ctx, vec![]);
+        let current = crate::doc_windows::current(&app).unwrap();
+        let other = app.canvas.panes.last.iter().map(|(w, _)| *w).find(|w| w.0 == 0 && *w != current).unwrap();
+        let undo = app.session.documents()[0].history.undo.len();
+        grab(&mut app, &ctx, Point::new(100.0, 100.0));
+        let near = app.canvas_view().unwrap().to_screen(Point::new(130.0, 110.0));
+        let (over, _) = in_pane(&app, &ctx, other, Point::new(200.0, 150.0));
+        let alt = vec![egui::Event::ModifiersChanged(egui::Modifiers::ALT), egui::Event::PointerMoved(over)];
+        assert_eq!(app_frame(&mut app, &ctx, alt), egui::CursorIcon::Copy, "keeps: {keeps}");
+        app_frame(&mut app, &ctx, vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE), egui::Event::PointerMoved(near)]);
+        // The canvas takes the move back once the other view no longer takes the art.
+        app_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(near + vec2(1.0, 0.0))]);
+        app_frame(&mut app, &ctx, vec![button(near + vec2(1.0, 0.0), false)]);
+        app_frame(&mut app, &ctx, vec![]);
+        assert_eq!(objects(&app, 0), if keeps { 2 } else { 1 }, "keeps: {keeps}");
+        assert_eq!(app.session.documents()[0].history.undo.len(), undo + 1, "keeps: {keeps}: one undo step");
+    }
+}
+
 #[test]
 fn art_carried_through_a_tab_drops_into_a_third_documents_pane() {
     let (mut app, ctx) = tiled_pair();
@@ -791,6 +944,151 @@ fn other_panes_draw_their_guides_and_selected_objects() {
     assert!(!crate::canvas::selection::outlines(&app, st).is_empty(), "the selected rectangle is outlined in its pane");
 }
 
+/// Frames of the document area and the floating windows until the views and the windows' fades rest → the shapes the
+/// last one drew.
+fn rested(app: &mut VectorcraftApp, ctx: &egui::Context) -> Vec<Shape> {
+    (0..30).map(|_| frame_with_floats(app, ctx)).last().unwrap()
+}
+
+/// [`frame`], with the floating windows drawn after the document area.
+fn frame_with_floats(app: &mut VectorcraftApp, ctx: &egui::Context) -> Vec<Shape> {
+    let raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0))),
+        max_texture_side: Some(8192),
+        ..Default::default()
+    };
+    let mut out = ctx.run_ui(raw, |ui| {
+        app.canvas_area(ui);
+        crate::doc_windows::show(app, ui);
+    });
+    out.textures_delta.clear();
+    crate::tests_labels::flat_painted_shapes(&out.shapes)
+}
+
+/// Whether `shapes` hold a closed line round the document's rectangle `art` as window `w` shows it.
+fn outlined(app: &VectorcraftApp, shapes: &[Shape], w: Win, art: Rect) -> bool {
+    let view = pane_view(app, w);
+    let at = egui::Rect::from_two_pos(view.to_screen(Point::new(art.x0, art.y0)), view.to_screen(Point::new(art.x1, art.y1)));
+    shapes.iter().any(|shape| {
+        let Shape::Path(path) = shape else { return false };
+        let drawn = egui::Rect::from_points(&path.points);
+        path.closed && (drawn.min - at.min).length() < 0.5 && (drawn.max - at.max).length() < 0.5
+    })
+}
+
+/// A window outlines the selection of its own document whichever document is current, in the panes of Tile and with one
+/// document floated. Frames that change nothing build no marks, and the other window's view does not restart the wait
+/// for the view under the pointer to rest.
+#[test]
+fn each_window_outlines_the_selection_of_its_own_document() {
+    let art = [Rect::new(50.0, 50.0, 150.0, 130.0), Rect::new(220.0, 180.0, 360.0, 240.0)];
+    let mut app = app_with(2);
+    for (i, r) in art.iter().enumerate() {
+        app.run("document.activate", json!({"index": i})).unwrap();
+        let made = app.run("shape.rectangle", json!({"x": r.x0, "y": r.y0, "width": r.width(), "height": r.height()})).unwrap();
+        app.run("select.set", json!({"ids": [made["id"]]})).unwrap();
+    }
+    let ctx = crate::testing::ui_context();
+    for arrange in ["window.arrange.tile", "window.arrange.floatInWindow"] {
+        app.run(arrange, json!({})).unwrap();
+        for current in 0..2 {
+            app.run("document.activate", json!({"index": current})).unwrap();
+            let shapes = rested(&mut app, &ctx);
+            for window in 0..2 {
+                let shown = art.map(|r| outlined(&app, &shapes, (window, 1), r));
+                assert_eq!(shown, [window == 0, window == 1], "{arrange}, document {current} current: the outlines in window {window}");
+            }
+            let built = || crate::canvas::selection::tests::MARKS_BUILT.with(std::cell::Cell::get);
+            let moved = |app: &VectorcraftApp| app.canvas.view_moved.map(|(_, at)| at);
+            let before = (built(), moved(&app));
+            rested(&mut app, &ctx);
+            assert_eq!((built(), moved(&app)), before, "{arrange}, document {current} current: frames that change nothing");
+        }
+    }
+    assert_eq!(app.canvas.pane_memos.len(), 1, "the document that is not current keeps its pane's marks");
+    app.run("window.arrange.consolidateAllWindows", json!({})).unwrap();
+    rested(&mut app, &ctx);
+    assert!(app.canvas.pane_memos.is_empty(), "no window shows a pane");
+}
+
+/// Two windows of one document at different zooms each keep their selection's marks and the mesh drawn from them: frames
+/// that change nothing build neither, while another document is current and while one of the two windows is.
+#[test]
+fn windows_of_one_document_keep_the_marks_each_draws() {
+    let mut app = app_with(2);
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    let made = app.run("shape.rectangle", json!({"x": 50, "y": 50, "width": 100, "height": 80})).unwrap();
+    app.run("select.set", json!({"ids": [made["id"]]})).unwrap();
+    app.select_tool("directSelection");
+    app.run("window.newWindow", json!({})).unwrap();
+    app.run("window.arrange.tile", json!({})).unwrap();
+    let ctx = crate::testing::ui_context();
+    rested(&mut app, &ctx);
+    crate::doc_windows::view_mut(&mut app, (0, 1)).unwrap().zoom *= 2.0;
+    let built = || {
+        use crate::canvas::selection::tests::{MARKS_BUILT, MESHES_BUILT};
+        (MARKS_BUILT.with(std::cell::Cell::get), MESHES_BUILT.with(std::cell::Cell::get))
+    };
+    for current in [1, 0] {
+        app.run("document.activate", json!({"index": current})).unwrap();
+        let start = built();
+        rested(&mut app, &ctx);
+        let before = built();
+        if current == 1 {
+            assert!(before.1 > start.1, "the windows draw meshes of the selection's marks");
+        }
+        rested(&mut app, &ctx);
+        assert_eq!(built(), before, "document {current} current: frames that change nothing");
+    }
+    app.run("document.activate", json!({"index": 1})).unwrap();
+    rested(&mut app, &ctx);
+    assert_eq!((app.canvas.pane_memos.len(), app.canvas.window_memos.len()), (1, 2), "one set for the document, one for each of its windows");
+}
+
+/// A pane draws its document through its own view's Outline or Preview: the white pasteboard and the registration points
+/// of symbol instances show in the window whose view is in Outline, and only there.
+#[test]
+fn outline_view_marks_only_the_window_it_is_on_in() {
+    let mut app = app_with(2);
+    for i in 0..2 {
+        app.run("document.activate", json!({"index": i})).unwrap();
+        app.run("shape.rectangle", json!({"x": 100, "y": 50, "width": 80, "height": 40})).unwrap();
+        app.run("symbol.new", json!({"name": "Corner", "registration": 0})).unwrap();
+        app.run("select.none", json!({})).unwrap();
+    }
+    app.run("window.arrange.tile", json!({})).unwrap();
+    let ctx = crate::testing::ui_context();
+    for outline in 0..2 {
+        app.run("document.activate", json!({"index": outline})).unwrap();
+        app.run("view.outline", json!({})).unwrap();
+        for current in 0..2 {
+            app.run("document.activate", json!({"index": current})).unwrap();
+            let shapes = rested(&mut app, &ctx);
+            for window in 0..2 {
+                let view = pane_view(&app, (window, 1));
+                let (point, corner) = (view.to_screen(Point::new(100.0, 50.0)), view.rect.min + vec2(2.0, 2.0));
+                let arms = shapes.iter().filter(|shape| match shape {
+                    Shape::LineSegment { points: [a, b], .. } => (*a + (*b - *a) / 2.0 - point).length() < 0.1 && (*b - *a).length() < 5.0,
+                    _ => false,
+                });
+                let white = shapes.iter().any(|shape| {
+                    let fill = match shape {
+                        Shape::Path(p) => p.fill,
+                        Shape::Rect(r) => r.fill,
+                        Shape::Mesh(m) if m.texture_id == egui::TextureId::default() => m.vertices.first().map_or(Color32::TRANSPARENT, |v| v.color),
+                        _ => return false,
+                    };
+                    fill == Color32::WHITE && shape.visual_bounding_rect().contains(corner)
+                });
+                let expected = if window == outline { (2, true) } else { (0, false) };
+                assert_eq!((arms.count(), white), expected, "Outline in window {outline}, document {current} current: window {window}");
+            }
+        }
+        app.run("document.activate", json!({"index": outline})).unwrap();
+        app.run("view.outline", json!({})).unwrap();
+    }
+}
+
 /// Another pane crosses a selected linked image from corner to corner, as the current pane does, and outlines a
 /// selected embedded image alone (#9080).
 #[test]
@@ -943,6 +1241,77 @@ fn a_resized_window_fits_the_tiled_documents_again_unless_one_was_zoomed() {
         assert!(fits(&app, (i, 1)), "document {i} fits its smaller pane: {:?}", app.views[i]);
     }
     assert_eq!(app.views[1].zoom, zoomed.zoom, "the zoomed document keeps its zoom");
+}
+
+/// Actual Size asked for in the frame that also fits the view shows 100% and keeps the artboard in the middle of the
+/// pane.
+#[test]
+fn a_zoom_asked_for_before_a_panes_fit_is_centered_on_the_artboard() {
+    let mut app = app_with(2);
+    let ctx = crate::testing::ui_context();
+    // The panes are too narrow for the artboard at 100%, so a fit alone gives another zoom.
+    let size = vec2(800.0, 600.0);
+    frame_in(&mut app, &ctx, vec![], size);
+    app.views[1].center = Point::new(3000.0, 2000.0);
+    app.run("window.arrange.tile", json!({})).unwrap();
+    app.run("view.actualSize", json!({})).unwrap();
+    frame_in(&mut app, &ctx, vec![], size);
+    let v = app.views[1];
+    assert!(v.center.distance(Point::new(200.0, 150.0)) < 1.0, "the 400 × 300 artboard's center: {:?}", v.center);
+    assert!(v.fit_zoom.is_none(), "Actual Size ran, not a fit");
+    let win = (1, 1);
+    let ppp = ctx.pixels_per_point();
+    let scheme = crate::app::view::zoom_scheme(app.print_ppi_of(Some(win)), ppp / ctx.zoom_factor(), app.canvas_of(Some(win)));
+    let percent = |view: &CanvasView| scheme.percent(craft::behavior::canvas::zoom::device(view, ppp));
+    let (shown, fitted) = (percent(&pane_view(&app, win)), percent(&pane_view(&app, (0, 1))));
+    assert!((shown - 100.0).abs() < 1e-9, "Actual Size shows 100%: {shown}");
+    assert!(fitted < 90.0, "the other pane is fitted at {fitted}%");
+}
+
+/// A turn asked for before the first fit turns the view the fit gives inside the rulers, and that view counts as
+/// fitted: the first reading of the display's density keeps its zoom.
+#[test]
+fn a_turn_asked_for_before_the_fit_turns_the_fitted_view() {
+    let shown = |turn: bool| {
+        let mut app = app_with(1);
+        app.run("prefs.set", json!({"key": "displayPrintSize", "value": true})).unwrap();
+        app.ui.view.rulers = true;
+        app.sync_views();
+        app.views[0].fitted = false;
+        app.views[0].request = turn.then_some((craft::ui::canvas::ViewRequest::Command(craft::ui::canvas::ViewCommands::RotateClockwise), None));
+        frame(&mut app, &crate::testing::ui_context(), vec![]);
+        app
+    };
+    let fitted = shown(false).views[0];
+    let mut app = shown(true);
+    let turned = app.views[0];
+    assert!(fitted.rotation == 0.0 && turned.rotation != 0.0, "the view turned by {}°", turned.rotation);
+    assert!((turned.zoom - fitted.zoom).abs() < 1e-6, "the zoom that fits inside the rulers: {} and {}", turned.zoom, fitted.zoom);
+    assert!(app.set_screen_ppi(Some(127.0)));
+    assert_eq!(app.views[0].zoom, turned.zoom, "the display's first reading keeps a fitted view's zoom");
+}
+
+/// The canvas shows a view's zoom divided by UI Scaling and hands it back multiplied again, which can round its last
+/// digits. The view still follows its fit then; a view zoomed by any step does not.
+#[test]
+fn a_view_follows_its_fit_through_the_rounding_of_a_ui_scaling() {
+    let mut app = app_with(1);
+    let (win, size) = ((0, 1), vec2(500.0, 400.0));
+    let area = egui::Rect::from_min_size(Pos2::ZERO, size);
+    let smaller = egui::Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0));
+    let fitted_at = 1.51;
+    app.views[0].zoom = fitted_at;
+    app.views[0].fitted = true;
+    note_fit(&mut app, win, size);
+    let shown = app.views[0].canvas(1.5, area);
+    app.views[0].set_canvas(&shown, 1.5);
+    assert_ne!(app.views[0].zoom, fitted_at, "the zoom is rounded");
+    assert!(follows_fit(&app, win, Some(size)));
+    assert_eq!(refit_resized(&mut app, &[(win, smaller)]), [true], "it fits its smaller area again");
+    app.views[0].fitted = true;
+    app.views[0].zoom = fitted_at * 1.001;
+    assert!(!follows_fit(&app, win, Some(size)));
+    assert_eq!(refit_resized(&mut app, &[(win, smaller)]), [false], "a zoomed view keeps its zoom");
 }
 
 #[test]
