@@ -1545,6 +1545,47 @@ fn canceling_a_swatch_options_preview_keeps_the_new_art_paints() {
     assert_eq!(s.paint.stroke, linked("#00ff00", "Signal"));
 }
 
+/// Several swatches can have one name in an opened file, and a link finds the first: art stays linked to it when a color
+/// group with a later one is deleted or edited, and is unlinked when the first goes away.
+#[test]
+fn art_stays_linked_to_the_first_swatch_of_a_name() {
+    use vectorcraft_color::{Swatch, SwatchGroup};
+    let ink = |hex: &str| Swatch { name: "Ink".into(), paint: Paint::solid(Color::from_hex(hex).unwrap()), global: true, spot: false };
+    for (command, params, stays) in [
+        // Two color groups of one name, of which the second holds a later Ink.
+        ("swatch.delete", json!({"name": "G"}), true),
+        ("swatch.editGroup", json!({"group": "Late", "colors": [null]}), true),
+        ("swatch.editGroup", json!({"group": "Late", "colors": ["#00ff00"]}), true),
+        // A row that keeps the art's color, while the later Ink gets another.
+        ("recolor.apply", json!({"map": {"#2a6fb0": "#2a6fb0"}, "group": "Late", "groupColors": ["#00ff00"]}), true),
+        ("swatch.delete", json!({"names": ["G", "Ink"]}), false),
+        ("swatch.delete", json!({"name": "Ink"}), false),
+    ] {
+        let mut s = session();
+        run(&mut s, "swatch.new", json!({"name": "Ink", "color": "#2a6fb0", "global": true}));
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        for (group, swatches) in [("G", vec![]), ("G", vec![ink("#884400")]), ("Late", vec![ink("#448800")])] {
+            d.swatch_groups.push(SwatchGroup { name: group.into(), swatches });
+        }
+        let a = rect(&mut s);
+        run(&mut s, "paint.setFill", json!({"ids": [a.0], "swatch": "Ink"}));
+        run(&mut s, "select.set", json!({"ids": []}));
+        run(&mut s, "paint.setFill", json!({"swatch": "Ink"}));
+        run(&mut s, "select.set", json!({"ids": [a.0]}));
+        s.active_mut().unwrap().selected_swatches = ["Ink".to_string()].into();
+        run(&mut s, command, params.clone());
+        assert!(doc(&s).swatch("Ink").is_some(), "{command} {params} leaves a swatch named Ink");
+        let expected = if stays { linked("#2a6fb0", "Ink") } else { Paint::solid(Color::from_hex("#2a6fb0").unwrap()) };
+        assert_eq!(fill_of(&s, a), expected, "the art after {command} {params}");
+        assert_eq!(s.paint.fill, expected, "the default fill after {command} {params}");
+        assert_eq!(s.active().unwrap().selected_swatches.contains("Ink"), stays, "the selection after {command} {params}");
+        if stays {
+            run(&mut s, "swatch.edit", json!({"name": "Ink", "color": "#ff0000"}));
+            assert_eq!(fill_of(&s, a), linked("#ff0000", "Ink"), "the art follows the first swatch after {command} {params}");
+        }
+    }
+}
+
 #[test]
 fn deleting_several_swatches_and_groups() {
     let mut s = session();

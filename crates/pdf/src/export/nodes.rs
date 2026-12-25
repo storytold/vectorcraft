@@ -950,20 +950,27 @@ impl Exporter<'_> {
     /// The evaluated form of live object or distorted image `n`, and the image its pieces draw
     /// when `masked` has one. A blend object that knocks out has a knockout group.
     #[inline(never)]
-    fn evaluated(&self, n: &Node, masked: Option<Box<MaskedImage>>) -> (Box<Node>, Option<Box<super::images::PieceImage>>) {
+    fn evaluated(&mut self, n: &Node, masked: Option<Box<MaskedImage>>) -> (Box<Node>, Option<Box<super::images::PieceImage>>) {
         let (image, expanded) = masked.map_or((None, None), |i| (i.image, i.expanded));
+        let mut painted = true;
         let expand = if self.knockout { vectorcraft_effects::expand_knockout_blend_mounted } else { vectorcraft_effects::expand_live_deep_mounted };
         let g = expanded.unwrap_or_else(|| {
             vectorcraft_doc::symbol_overrides::with_source_inks(|| {
-                if let Some(source) = &n.extras().mounted_live_source {
+                let mut art = if let Some(source) = &n.extras().mounted_live_source {
                     let mut art = expand(self.doc, source, craft_geom::Vec2::ZERO);
                     vectorcraft_doc::placed_document::rebase_mounted_art(&mut art, self.mounted_origin);
                     art
                 } else {
                     expand(self.doc, n, self.mounted_origin)
-                }
+                };
+                painted = vectorcraft_effects::paint_groups(Some(self.doc), &mut art);
+                art
             })
         });
+        if !painted {
+            self.mask_art_left_out |= self.in_knockout_mask;
+            self.warn("fills and strokes of groups in live artwork exceeded the live expansion limit");
+        }
         // The pieces draw the image as it is shown, under its color mask's key.
         // The mask's alpha makes the pieces translucent where it is less than opaque.
         let piece = match (&n.kind, image) {
@@ -1036,15 +1043,21 @@ impl Exporter<'_> {
     /// Draw image `im` of node `n` colorized with `p` ([`Self::colorized_image`]), overprinting
     /// when its color does ([`Node::colorize_overprints`]) and opaque when it is
     /// ([`Node::colorize_opaque`]). A paper white color ([`Self::paper_white`])
-    /// that overprints (Discard White Overprint off) puts no ink down, so it paints nothing.
+    /// that overprints (Discard White Overprint off) puts no ink down, so it paints nothing. One
+    /// whose overprint the file can't keep ([`Self::loses_overprint`]) knocks out, with a warning.
     fn colorized(&mut self, s: &mut Surface, n: &Node, im: &vectorcraft_doc::ImageObject, p: &Paint) {
         let overprint = n.colorize_overprints() && self.overprint;
         if overprint && !self.doc.setup.discard_white_overprint && self.paper_white(p) {
             return;
         }
         let preserved_stencil = overprint && n.colorize_clear_on_screen();
+        let lost = overprint && self.loses_overprint(p);
+        let overprint = overprint && !lost;
         match self.colorized_image(im, p, !n.extras().pixelated, overprint, n.colorize_opaque(), preserved_stencil) {
             Some(colorized) => {
+                if lost {
+                    self.warn("images in an overprinting color knock out the art below them in PDF/A files");
+                }
                 let pixelated = n.extras().pixelated;
                 self.overprinting(s, overprint, p, |ex, s| ex.image(s, im, Some(colorized), pixelated));
             }
@@ -1330,8 +1343,19 @@ impl Exporter<'_> {
         let pushes = self.clip_area(s, clip, (opacity, mode), page);
         self.warn("pattern fills nested more than 4 patterns deep, or with tiles too large for PDF, are written as their tiles");
         let tagging = std::mem::take(&mut self.tagging);
+        let slices = vectorcraft_effects::TileSlices::new(doc, def, at, self.mounted_origin);
+        // The art of cut instances counts toward the symbol objects, as `symbol_art` counts it.
+        // Past the limit the instances stay, and `symbol_art` leaves out those that don't fit.
+        let mut fits = true;
         for inst in def.instances_in(at, area) {
-            self.node(s, &inst, area, true);
+            let cut = if fits { slices.cut(&inst) } else { None };
+            let nodes = self.symbol_nodes.saturating_add(cut.as_ref().map_or(0, |_| slices.objects()));
+            fits &= cut.is_none() || nodes <= self.symbol_limit;
+            let cut = cut.filter(|_| fits);
+            if cut.is_some() {
+                self.symbol_nodes = nodes;
+            }
+            self.node(s, cut.as_ref().unwrap_or(&inst), area, true);
         }
         self.tagging = tagging;
         self.tagging.spell_out();
@@ -2104,8 +2128,9 @@ impl<'a, 'd> BrushSearch<'a, 'd> {
             | NodeKind::Intertwine { .. } => {
                 // Each live object is reached once in the art searched (shared art is searched
                 // once); its evaluated art is counted before it is searched.
-                let g = vectorcraft_effects::expand_live_deep(Some(self.doc), n);
-                !self.spend_tree(&g) || g.children().into_iter().flatten().filter(|c| c.visible).any(|c| self.node(c, true, depth))
+                let mut g = vectorcraft_effects::expand_live_deep(Some(self.doc), n);
+                let painted = vectorcraft_doc::live::with_generation_budget(self.left, || vectorcraft_effects::paint_groups(Some(self.doc), &mut g));
+                !painted || !self.spend_tree(&g) || g.children().into_iter().flatten().filter(|c| c.visible).any(|c| self.node(c, true, depth))
             }
             _ => n.children().into_iter().flatten().filter(|c| c.visible).any(|c| self.node(c, true, depth)),
         }

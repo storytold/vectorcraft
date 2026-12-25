@@ -41,19 +41,23 @@
 //!   `v:sampleDataSets` (`i:activeDataSet`, the data set shown) of `v:sampleDataSet` elements
 //!   (`dataSetName`), each holding an element named after each variable it gives a value: a `p`
 //!   element for each line of a text value, a `/Bool` text whether the objects show, a linked file's
-//!   `file://` URL or path. An object bound to a variable without a name gets an XML id and an empty
-//!   `AIArtName`. An object with Crop Marks is written in a group with its marks: the group is bound
+//!   `file://` URL or path, or a graph's `data` element (`numDataColumns`) as a saved variable library
+//!   has it: a `propertyRow` of a corner cell and the series names, and `values` of `row`s, each a
+//!   `value` with the `key` `name` for the category and a `value` for each number, with text for its
+//!   content and the `type` `string` for a label that isn't a number. An object bound to a variable
+//!   without a name gets an XML id and an empty `AIArtName`. An object with Crop Marks is written in a group with its marks: the group is bound
 //!   to its visibility variables, and the type, image or graph in it to its other ones. Bindings to
 //!   type written as outlines, to graphs written as their art and to linked images written as other
-//!   objects, and graph values, values that don't fit their variable, linked files
+//!   objects, and graph values without rows or series, values that don't fit their variable, linked files
 //!   that aren't absolute paths, paths from the root that the reader reads as other paths (`/`
 //!   alone, `/C:…`), drive and network paths with white space at either end, values of variables
 //!   whose names have a colon, and a data set shown that isn't written, are left out, as is what
 //!   the reader leaves out
 //!   (variables and data sets whose names are empty, repeated, longer than 255 characters or start
 //!   or end with white space, variables past 256, data sets past 1,000, bindings past 100,000 or to XML ids longer than
-//!   255 characters, names and values past 8,388,608 bytes in all), and values past 200,000 text
-//!   lines and values in all.
+//!   255 characters, names and values past 8,388,608 bytes in all, and graph values of more than
+//!   10,000 rows, 256 series or 262,144 bytes, or past 8,388,608 bytes of their own), values past
+//!   200,000 text lines and values in all, and graph values past 300,000 XML nodes in all.
 //! - Layers: `%AI5_BeginLayer`, `visible preview unlocked printing dimmed 0 1 colorIndex r g b
 //!   template dimPercent clipping Lb` (14 operands; a color that isn't one of the preset layer colors
 //!   has the index -1; `template` is 1 for a template layer, which is written as not printing and
@@ -146,7 +150,9 @@
 //!   instance with isolation, knockout or knockout shape of its own is written as its art). A
 //!   dynamic symbol's art dictionary also holds `VectorCraftDynamicSymbol` (`/Int`, 1), and the
 //!   dictionary of an instance with changes of its own (`symbol_overrides`) holds
-//!   `VectorCraftSymbolOverrides`, a `/String` of the changes as hex-coded JSON: the format's own
+//!   `VectorCraftSymbolOverrides`, a `/String` of the changes as hex-coded JSON; the symbol an
+//!   instance with nested symbols of its own draws holds `VectorCraftSymbolVariant`, a `/String` of
+//!   its base symbol and the replacements as hex-coded JSON: the format's own
 //!   entries, as other apps' editing data is not documented, read back by this reader and left out by
 //!   others. The
 //!   definitions are at most the reader's 4,096. In a symbol's art, an instance's matrix and
@@ -217,10 +223,12 @@
 //! the first artboard's top-left corner. On the canvas ([`CANVAS_SIZE`] points square, y down) the
 //! artboards together are centered; each artboard's `RulerOrigin` is its top-left corner there, and
 //! `%AI3_TemplateBox` holds the canvas's center in art space. What the form above can't hold is written as plain filled and stroked paths, each such
-//! loss a warning: type the text document can't hold (in opacity masks, pattern tiles, symbols and
-//! art cut to a clipping object, mirrored, turned or unevenly scaled area type and type on a path, inline graphics, ruby,
-//! gradient paint, paint of a pattern that can't be written as a pattern, an appearance of its own that no art style holds or
-//! that is on type in perspective, a thread, a graph, an envelope or a symbol or on a large canvas) as its outlines and its inline graphics'
+//! loss a warning: type the text document can't hold (threaded in opacity masks or there with
+//! attributes the text document doesn't hold, in the opacity masks of symbols' art, in pattern tiles,
+//! large-canvas symbols and art cut to a clipping object, mirrored, turned or unevenly scaled area type
+//! and type on a path, inline graphics, ruby, gradient paint, paint of a pattern that can't be written
+//! as a pattern, an appearance of its own that no art style holds or
+//! that is on type in perspective, a thread, a graph, an envelope, an opacity mask or a symbol or on a large canvas) as its outlines and its inline graphics'
 //! art, the character and paragraph attributes the text document doesn't hold, freeform gradients as
 //! gradient meshes clipped to the shape, gradients along or across a stroke as pieces of the stroke
 //! filled with linear gradients and clipped to its outline, freeform gradients on a large canvas, in
@@ -248,8 +256,8 @@
 //! type, live objects, instances written as their art, shapes with rounded live corners or strokes
 //! written as outlines or brush art,
 //! instances that scale their symbol more than 100 times, instances that stretch symbols painted with
-//! freeform gradients or turn them by other than quarter turns, instances on the layers of a large canvas
-//! and instances of
+//! freeform gradients or turn them by other than quarter turns, instances on the layers of a large canvas,
+//! instances in copies of art without room for their changes or their symbol's name and instances of
 //! symbols past 4,096 as their art (symbol art past [`vectorcraft_doc::MAX_SYMBOL_NODES`] objects
 //! in all left out), instances of symbols the document doesn't have as empty groups, symbols' 9-slice
 //! guides, export types left out, gradient meshes the reader wouldn't read back as
@@ -266,7 +274,10 @@
 //! graphic styles on objects not written with them, brushes the reader wouldn't read back, and every
 //! art style and brush on a large canvas, are left out; art past
 //! [`crate::import::MAX_EDITING_OBJECTS`] objects in all (the most the reader reads), counted as the
-//! reader counts them, is left out.
+//! reader counts them, is left out, and so are copies of the art of symbols, brushes and patterns
+//! (written for an instance, a brushed stroke or a fill that isn't written live) past 4,000,000
+//! anchors and bytes of text in all, and the names of the objects in those copies past 4,000,000
+//! bytes in all.
 //!
 //! The data streams hold the program compressed with Zstandard after `%AI24_ZStandard_Data`, with
 //! the version numbers of the newest files users sent ([`private_data`]). An image written
@@ -302,7 +313,7 @@ use crate::ps;
 
 mod writer;
 mod zstd;
-pub(crate) use writer::{DYNAMIC_KEY, OPAQUE_INK_KEY, OVERRIDES_KEY, PATTERN_SPACE_KEY, hex_decode};
+pub(crate) use writer::{DYNAMIC_KEY, OPAQUE_INK_KEY, OVERRIDES_KEY, PATTERN_SPACE_KEY, VARIANT_KEY, hex_decode};
 
 use writer::Writer;
 
@@ -504,6 +515,8 @@ fn export_held_inner(
     let hidden_moved = moved_from_hidden(doc);
     // The meshes the document holds, before baking copies them.
     let own_meshes = writer::own_meshes(doc);
+    // The symbol instances, before baking makes art of those with live effects.
+    let instances = writer::instance_ids(doc);
     // Live geometry effects as their result, as the PDF part draws them.
     let mut baked = baked(doc);
     if !mask_images.is_empty() {
@@ -546,11 +559,13 @@ fn export_held_inner(
     w.symbols_live = scale == 1.0;
     w.brushes_live = scale == 1.0;
     w.blends_live = scale == 1.0;
+    w.meshes_live = scale == 1.0;
     w.unbaked_blends = unbaked_blends;
     w.unbaked_on_path = unbaked_on_path;
     w.hidden_moved = hidden_moved;
     w.marked = writer::marked_objects(source, doc);
     w.own_meshes = own_meshes;
+    w.instances = instances;
     w.symbol_doc = symbol_doc;
     w.texts.set_para_styles(doc, scale);
     if w.texts.loses_para_styles() {

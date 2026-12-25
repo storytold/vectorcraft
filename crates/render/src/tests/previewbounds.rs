@@ -449,11 +449,11 @@ fn an_image_holds_what_geometry_effects_move_in_a_live_object() {
     }
 }
 
-/// An envelope draws the shadow of an Intertwine group in it, directly, through a symbol instance and
-/// in a shadowed group. The group on its own and in a grid draws no shadow, and an image on white
-/// around it has no room for one.
+/// The shadow of an Intertwine group draws and is measured on its own, in a grid and in an envelope,
+/// directly, through a symbol instance and in a shadowed group, and an image on white around it has
+/// room for the shadow.
 #[test]
-fn the_shadow_of_an_intertwine_group_is_measured_only_in_an_envelope() {
+fn the_shadow_of_an_intertwine_group_is_measured_where_it_is_painted() {
     for holder in ["none", "grid", "envelope"] {
         for (place, in_symbol, grouped) in [("directly", false, false), ("in a symbol", true, false), ("in a shadowed group", false, true)] {
             for image in [false, true] {
@@ -470,19 +470,16 @@ fn the_shadow_of_an_intertwine_group_is_measured_only_in_an_envelope() {
                     assert_measured_as_painted(d, n, 1.5, &what)
                 };
                 let (plain, shadowed) = (made(&[]), made(&[shadow(0.0, 60.0)]));
-                if holder == "envelope" {
-                    assert!(shadowed.y1 > plain.y1 + 50.0, "{what}: {shadowed:?}, without the shadow {plain:?}");
-                } else {
-                    assert!(near(shadowed, plain, 1e-6), "{what}: {shadowed:?}, without the shadow {plain:?}");
-                }
+                assert!(shadowed.y1 > plain.y1 + 50.0, "{what}: {shadowed:?}, without the shadow {plain:?}");
             }
         }
     }
 }
 
-/// Crop Marks draw an Intertwine group without its shadow, and it measures without one.
+/// Crop Marks draw an Intertwine group with its shadow, and it is measured with its shadow. The marks
+/// count only in an image, as for any other object: outside one they are around the measured art.
 #[test]
-fn an_intertwine_group_with_crop_marks_is_measured_without_its_shadow() {
+fn an_intertwine_group_with_crop_marks_is_measured_with_its_shadow() {
     for image in [false, true] {
         let made = |fx: &[Effect]| {
             let mut d = doc();
@@ -493,8 +490,14 @@ fn an_intertwine_group_with_crop_marks_is_measured_without_its_shadow() {
         };
         let marks = effect("cropMarks", json!({}));
         let (plain, shadowed) = (made(std::slice::from_ref(&marks)), made(&[shadow(0.0, 60.0), marks.clone()]));
-        assert!(near(shadowed.1, plain.1, 1e-6), "image {image}: painted {:?}, without the shadow {:?}", shadowed.1, plain.1);
-        assert!(near(shadowed.0, plain.0, 1e-6), "image {image}: measured {:?}, without the shadow {:?}", shadowed.0, plain.0);
+        // The shadow ends at y 230, 60 pt under the squares and below the marks.
+        assert!(plain.1.y1 < 220.0 && shadowed.1.y1 > 229.0, "image {image}: painted {:?}, without the shadow {:?}", shadowed.1, plain.1);
+        if image {
+            assert!(shadowed.0.y1 > 229.0 && shadowed.0.contains_rect(shadowed.1.inflate(-1.0, -1.0)), "the image: measured {:?}", shadowed.0);
+        } else {
+            let unmarked = made(&[shadow(0.0, 60.0)]).1;
+            assert!(near(shadowed.0, unmarked, 1.5), "measured {:?}, painted without the marks {unmarked:?}", shadowed.0);
+        }
     }
 }
 
@@ -690,8 +693,16 @@ fn an_image_around_an_instance_has_the_room_that_its_own_strokes_leave() {
         n.scale_art_strokes(scale);
         n.extras_mut().symbol_overrides = overrides;
         let outer = with(group(&mut d, vec![n]), &[rasterize(true, false, 0.0)]);
-        let measured = assert_measured_as_painted(d, outer, 1e-6, &format!("a stroke of {weight} scaled by {scale}"));
-        assert!(near(measured, Rect::new(90.0, 90.0, 170.0, 170.0), 1e-6), "a stroke of {weight} scaled by {scale}: {measured:?}");
+        // The renderer only estimates the box of an instance that scales its strokes
+        // ([`vectorcraft_doc::SymbolBoxes::quick`]), so the image it paints has at least this room.
+        let expected = Rect::new(90.0, 90.0, 170.0, 170.0);
+        let drawn = crate::drawn_bounds(&d, &outer).unwrap();
+        let id = insert(&mut d, outer);
+        let measured = effects::preview::bounds_of(&d, &[id], true).unwrap();
+        let what = format!("a stroke of {weight} scaled by {scale}");
+        assert!(near(measured, expected, 1e-6) && near(drawn, expected, 1e-6), "{what}: measured {measured:?}, drawn {drawn:?}");
+        let image = painted(&d).unwrap();
+        assert_eq!(image.union(measured), image, "{what}: the image holds the room measured for it");
     }
 }
 
@@ -844,7 +855,8 @@ fn an_image_has_the_room_of_a_clipping_path_in_symbol_art() {
     let measured = assert_measured_as_painted(d, outer, 1e-6, "a shadow inside a hidden square");
     assert!(near(measured, Rect::new(120.0, 120.0, 200.0, 200.0), 1e-6), "{measured:?}");
     // An instance that scales its strokes and takes the only one away has a box without that stroke,
-    // so the shadow that lies inside the stroke of the symbol's art gets its room.
+    // so the shadow that lies inside the stroke of the symbol's art gets its room: the 10 pt it
+    // reaches, which the scale of the strokes does not change.
     let mut d = doc();
     let stroked = path(&mut d, shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::basic(black(), black(), 40.0));
     let mut n = instance(&mut d, with(stroked, &[shadow(10.0, 0.0)]), Affine::translate((150.0, 150.0)));
@@ -853,7 +865,7 @@ fn an_image_has_the_room_of_a_clipping_path_in_symbol_art() {
     let outer = with(group(&mut d, vec![n]), &[rasterize(true, false, 0.0)]);
     // The renderer only estimates the box of an instance that scales its strokes
     // ([`vectorcraft_doc::SymbolBoxes::quick`]), so the image it paints has at least this room.
-    let expected = Rect::new(130.0, 130.0, 190.0, 190.0);
+    let expected = Rect::new(140.0, 140.0, 180.0, 180.0);
     let drawn = crate::drawn_bounds(&d, &outer).unwrap();
     let id = insert(&mut d, outer);
     let measured = effects::preview::bounds_of(&d, &[id], true).unwrap();
@@ -1146,6 +1158,30 @@ fn raster_effects_in_blends_repeats_and_envelopes_measure_as_they_are_painted() 
         let n = if image { with(group(&mut d, vec![n]), &[rasterize(true, false, 0.0)]) } else { n };
         let measured = assert_measured_as_painted(d, n, 1e-6, &format!("a clipped repeater, image {image}"));
         assert!(near(measured, Rect::new(140.0, 140.0, 220.0, 220.0), 1e-6), "{measured:?}");
+    }
+}
+
+/// An image on white around a blend, a grid or a symbol instance has the room of a shadow around the
+/// placed Rasterize image of a square in it. The image is 60 pt to the left of the square and its
+/// shadow is 40 pt to the right, which gives the image on white 100 pt of room on every side.
+#[test]
+fn an_image_holds_the_shadow_around_a_placed_image_in_a_live_object() {
+    let fx = [rasterize(false, false, 0.0), effect("distort.transform", json!({"moveH": -60})), shadow(40.0, 0.0)];
+    for kind in ["blend", "grid", "symbol"] {
+        let made = |fx: &[Effect], d: &mut Document| match kind {
+            "symbol" => {
+                let art = member_square(fx)(d, 0.0);
+                instance(d, art, Affine::IDENTITY)
+            }
+            _ => live_object(d, kind, &member_square(fx)),
+        };
+        let mut d = doc();
+        let plain = made(&[], &mut d).visual_bounds_with(&d.symbol_boxes()).unwrap();
+        let mut d = doc();
+        let n = made(&fx, &mut d);
+        let outer = with(group(&mut d, vec![n]), &[rasterize(true, false, 0.0)]);
+        let measured = assert_measured_as_painted(d, outer, 1.5, kind);
+        assert!(near(measured, plain.inflate(100.0, 100.0), 1.5), "{kind}: {measured:?} around {plain:?}");
     }
 }
 
