@@ -338,7 +338,7 @@ the `transformPatternTiles` preference, which its OK sets). For `selectByPath` i
 tools opens its dialog too (nothing happens without a selection for the first seven), with the transform tools' `origin`
 at their reference point. For `lineSegment`, `arc`, `rectangularGrid` and `polarGrid` it opens the tool's Tool Options: the dialog its
 click opens (kind = the tool id) without `x` and `y`, whose `ui.dialog.confirm` runs
-`tool.setOption {tool, values}` and draws nothing; the next drag with the tool and its click dialog use the values
+`tool.setOption {tool, values}` with the options changed in the dialog and draws nothing; the next drag with the tool and its click dialog use the values
 (the line's `fillLine`, the grids' Default Size `width`, `height` and `reference` too; the arc's and the grids'
 `reference` is an index from 0 to 8, row by row from the top left). For `typeOnPath` and
 `verticalTypeOnPath` it opens Type on a Path Options for the selected type on a path (`key` in `ui.inspect`:
@@ -1426,7 +1426,7 @@ the Eraser; 100) of the tip (Blob Brush, Eraser); the tip keeps its angle on the
 `roundnessVariation` (%, 0 to 100) vary the size, angle and roundness (Blob Brush, Eraser). The three modes are each
 `fixed`, `random`, `pressure`, `tilt`, `bearing`, `rotation` or `stylusWheel`, as `path.blob` and `path.eraseRegion`
 take them. The Paintbrush's `clickDrawsDot` holds the `paintbrushClickDrawsDot` preference. `ui.dialog.confirm` runs
-`tool.setOption {tool, values}`, and `prefs.set` for `clickDrawsDot` when it changed.
+`tool.setOption {tool, values}` with the options changed in the dialog, and `prefs.set` for `clickDrawsDot` when it changed.
 
 `ui.pointer` events also take `holdMs` (0..60000): the pointer then holds still that long, button down, before the
 next event. Twirl, Pucker and Bloat keep applying while held (a repeat of the last point every 0.1 s), exactly as

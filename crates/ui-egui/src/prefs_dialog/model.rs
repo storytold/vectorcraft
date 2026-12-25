@@ -72,8 +72,8 @@ pub(super) const OPTION_DIALOGS: &[(&str, &str, &str)] = &[
 /// Where a setting of [`MOVED`] is changed.
 #[derive(Clone, Copy)]
 pub(super) enum MovedTo {
-    /// The options of a tool, which the row's button opens over the window.
-    Options(&'static str),
+    /// The options of a tool, which the row's button opens over the window, and the field that holds the setting there.
+    Options(&'static str, &'static str),
     /// The dialog, by its title, that a click on the artboard with a tool opens. The row's button chooses the tool.
     Click(&'static str, &'static str),
 }
@@ -82,9 +82,9 @@ pub(super) enum MovedTo {
 /// search lists it on, where it is changed). Such a row says where the setting is and leads there; it shows only
 /// during a search, and Reset Section leaves the setting alone.
 pub(super) const MOVED: &[(&str, &str, MovedTo)] = &[
-    ("easeArcEnds", "General", MovedTo::Options("arc")),
+    ("easeArcEnds", "General", MovedTo::Options("arc", "easeEnds")),
     ("keepEllipseAnchorsLive", "General", MovedTo::Click("ellipse", "Ellipse")),
-    ("paintbrushClickDrawsDot", "General", MovedTo::Options("paintbrush")),
+    ("paintbrushClickDrawsDot", "General", MovedTo::Options("paintbrush", "clickDrawsDot")),
 ];
 
 /// The title of `tool`'s options, as their dialog writes it.
@@ -613,7 +613,7 @@ impl Live<'_> {
     fn moved_row(&self, key: &'static str, to: MovedTo) -> Option<RowSpec<'_>> {
         let sp = spec(key)?;
         let help = match to {
-            MovedTo::Options(tool) => crate::i18n::fmt(tl!("Change this setting in {dialog}."), &[("dialog", &options_title(tool))]),
+            MovedTo::Options(tool, _) => crate::i18n::fmt(tl!("Change this setting in {dialog}."), &[("dialog", &options_title(tool))]),
             MovedTo::Click(tool, dialog) => {
                 let tool = vectorcraft_tools::tool_info(tool).map_or("", |t| tl!(t.label));
                 crate::i18n::fmt(
@@ -637,7 +637,7 @@ impl Live<'_> {
     /// The button of the [`MOVED`] row `key`, with the tool's icon.
     fn moved_button(&mut self, ui: &mut egui::Ui, key: &'static str, to: MovedTo) {
         let (tool, label) = match to {
-            MovedTo::Options(tool) => (tool, format!("{}…", options_title(tool))),
+            MovedTo::Options(tool, _) => (tool, format!("{}…", options_title(tool))),
             MovedTo::Click(tool, _) => {
                 let name = vectorcraft_tools::tool_info(tool).map_or("", |t| tl!(t.label));
                 (tool, crate::i18n::fmt(tl!("Choose the {tool}"), &[("tool", name)]))
@@ -649,7 +649,7 @@ impl Live<'_> {
             return;
         }
         match to {
-            MovedTo::Options(_) => self.open_options(key),
+            MovedTo::Options(..) => self.open_options(key),
             // The artboard takes the click that opens the dialog, so the window closes unless it holds changes to apply.
             MovedTo::Click(tool, _) => match self.app.run("tool.select", json!({ "tool": tool })) {
                 Ok(_) => self.w.leave = !self.differs(),
@@ -729,12 +729,17 @@ impl Live<'_> {
             let opening = Value::Object(form::json_of(&[], &asked.opening));
             let accepted = Value::Object(form::json_of(&[], &answer.fields));
             let changes = option_changes(Some(&opening), &accepted);
-            let verdict = if changes.is_some() && MOVED.iter().any(|moved| moved.0 == asked.group) {
-                // The dialog holds a tool's options beside the preference, and its OK takes all of them.
-                let stored = self.app.session.prefs.to_json()[asked.group].clone();
+            let switch = MOVED.iter().find(|moved| moved.0 == asked.group).and_then(|moved| match moved.2 {
+                MovedTo::Options(_, field) => Some(field),
+                MovedTo::Click(..) => None,
+            });
+            let verdict = if let (Some(switch), Some(changes)) = (switch, &changes) {
+                // The dialog holds a tool's options beside the preference, and its OK takes all the fields.
+                let switched = changes.get(switch).is_some();
                 (asked.ok)(self.app, &answer).map(|()| {
-                    let now = self.app.session.prefs.to_json()[asked.group].clone();
-                    if now != stored {
+                    // Also when a command set the same value meanwhile: OK then replaces a staged reset of the setting.
+                    if switched {
+                        let now = self.app.session.prefs.to_json()[asked.group].clone();
                         self.w.read(asked.group, &now);
                         self.w.opened.set(asked.group, &now);
                     }
@@ -981,6 +986,11 @@ impl PreferencesModel for Live<'_> {
     fn nested(&mut self, ui: &mut egui::Ui) {
         // Called each pass from the window's body, so `ui` is in the window's viewport.
         self.w.viewport = Some(ui.ctx().viewport_id());
+        if let Some(asked) = self.w.options_asked.as_ref().filter(|asked| asked.group == "easeArcEnds")
+            && let Some(dialog) = self.w.nested.get_by_id::<HostedParamDialog>(asked.id)
+        {
+            crate::dialogs::shapes::sync_arc_picture(ui.ctx(), self.app, dialog.fields());
+        }
         self.w.nested.run(ui);
         crate::artcraft_account::answers(self.app, &mut self.w.nested, ui.ctx());
         self.take_answers();

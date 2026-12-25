@@ -27,7 +27,7 @@ use vectorcraft_color::Paint;
 
 use super::form;
 use super::host::{HeldOk, open_held};
-use super::tool_options::{self, length_of, reference_index, reference_param, set_options};
+use super::tool_options::{self, length_of, reference_index, reference_param, set_changed_options, set_options};
 use crate::VectorcraftApp;
 use crate::canvas::rulers::general_lengths;
 
@@ -140,13 +140,14 @@ fn build(
     }
     let params = shape_params(kind, values, general_lengths(app), preview);
     let fields = form::fields_of(&params, values);
+    let opened = option_values(kind, &fields).unwrap_or_default();
     let (key, title) = (kind.to_owned(), title(kind, tool_options));
     let dialog = HostedParamDialog::new(ctx, kind, fields, move |fields: &mut DialogFields| {
         ParamDialog::new(key.clone(), title, params.clone()).values(Bind::bound(fields))
     });
     let (kind, switch) = (kind.to_owned(), kept_switch(app, kind));
     let ok = move |app: &mut VectorcraftApp, result: &ParamResult| {
-        confirm(app, &kind, &result.fields)?;
+        confirm(app, &kind, &opened, &result.fields)?;
         match &switch {
             Some(switch) => tool_options::keep_preference(app, switch.pref, switch.stored, switch.value(&result.fields)),
             None => Ok(()),
@@ -655,14 +656,21 @@ fn option_values(kind: &str, fields: &DialogFields) -> Option<Map<String, Value>
     object(options)
 }
 
-/// OK of the `kind` dialog: Tool Options set the tool's options and draw nothing; a click dialog draws at the
-/// click, then keeps the options and General › Corner Radius. Every refusal comes before the draw, so a refused OK
-/// draws nothing and the dialog stays open for a second OK.
-fn confirm(app: &mut VectorcraftApp, kind: &str, fields: &DialogFields) -> Result<(), String> {
+/// OK of the `kind` dialog, which opened on the options `opened`: Tool Options set the options that changed and draw
+/// nothing; a click dialog draws at the click, then keeps the options and General › Corner Radius. Every refusal comes
+/// before the draw, so a refused OK draws nothing and the dialog stays open for a second OK.
+fn confirm(app: &mut VectorcraftApp, kind: &str, opened: &Map<String, Value>, fields: &DialogFields) -> Result<(), String> {
     let options = option_values(kind, fields);
     let Some(document) = fields.text(CLICK_DOCUMENT) else {
         return match options {
-            Some(options) if OPTION_TOOLS.contains(&kind) => set_options(app, kind, options),
+            Some(options) if OPTION_TOOLS.contains(&kind) => {
+                let mut opened = opened.clone();
+                // A negative length turns the angle too ([`line_length_angle`]): the two are set together.
+                if kind == "lineSegment" && length_of(fields, "length", 100.0) < 0.0 {
+                    opened.retain(|key, _| !matches!(key.as_str(), "length" | "angle"));
+                }
+                set_changed_options(app, kind, &opened, options)
+            }
             _ => Err(format!("the {kind} tool has no options")),
         };
     };
@@ -810,12 +818,18 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         (arc_picture_fields, link)
     });
     if let Some(fields) = &arc_picture_fields {
-        ArcPreviewPrefs::sync(ctx, app, Some(fields));
-        ArcInk::sync(ctx, app, Some(fields));
+        sync_arc_picture(ctx, app, fields);
     }
     if let Some(link) = link {
         app.object_dialogs.shape_link = link;
     }
+}
+
+/// Gives the picture of the open Arc Segment Tool Options, whose fields are `fields`, the current preferences and
+/// colors. A change of the picture is announced in the viewport `ctx` draws.
+pub(crate) fn sync_arc_picture(ctx: &egui::Context, app: &VectorcraftApp, fields: &DialogFields) {
+    ArcPreviewPrefs::sync(ctx, app, Some(fields));
+    ArcInk::sync(ctx, app, Some(fields));
 }
 
 #[cfg(test)]
@@ -1482,6 +1496,36 @@ mod tests {
         press_ok(&mut app, &mut fx, "arc");
         assert_eq!(app.session.tool_options_of("arc")["slope"].as_f64(), Some(20.0));
         assert!(app.session.prefs.ease_arc_ends);
+    }
+
+    /// Tool Options set only the options changed there: one set some other way while the dialog was open stays.
+    #[test]
+    fn tool_options_keep_an_option_set_meanwhile() {
+        for (tool, changed, value, other, meanwhile) in [
+            ("arc", "slope", json!(20.0), "lengthX", json!(64.0)),
+            ("lineSegment", "angle", json!(45.0), "length", json!(64.0)),
+            ("rectangularGrid", "rowSkew", json!(20.0), "width", json!(64.0)),
+        ] {
+            let (mut app, mut fx) = shown();
+            open_options(&mut app, tool).unwrap();
+            settle(&mut app, &mut fx);
+            app.run("tool.setOption", json!({"tool": tool, "values": {other: meanwhile}})).unwrap();
+            set(&app, &fx, tool, changed, value.clone()).unwrap();
+            press_ok(&mut app, &mut fx, tool);
+            let kept = app.session.tool_options_of(tool);
+            assert_eq!((kept[changed].as_f64(), kept[other].as_f64()), (value.as_f64(), meanwhile.as_f64()), "{tool}: {kept}");
+        }
+
+        // A negative length sets the angle with it, also where the length it turns into is the one the dialog opened with.
+        let (mut app, mut fx) = shown();
+        app.run("tool.setOption", json!({"tool": "lineSegment", "values": {"length": 100.0, "angle": 0.0}})).unwrap();
+        open_options(&mut app, "lineSegment").unwrap();
+        settle(&mut app, &mut fx);
+        app.run("tool.setOption", json!({"tool": "lineSegment", "values": {"length": 64.0}})).unwrap();
+        set(&app, &fx, "lineSegment", "length", json!(-100.0)).unwrap();
+        press_ok(&mut app, &mut fx, "lineSegment");
+        let kept = app.session.tool_options_of("lineSegment");
+        assert_eq!((kept["length"].as_f64(), kept["angle"].as_f64()), (Some(100.0), Some(180.0)), "{kept}");
     }
 
     /// With Alt held, Cancel is Reset: it puts the switch back to the preference it opened on.

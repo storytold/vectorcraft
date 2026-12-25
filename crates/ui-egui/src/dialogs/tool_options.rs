@@ -25,6 +25,18 @@ pub(crate) fn set_options(app: &mut VectorcraftApp, tool: &str, values: Map<Stri
     app.run("tool.setOption", json!({"tool": tool, "values": values})).map(|_| ())
 }
 
+/// Sets the options of `tool` its dialog changed: those in `values` that differ from `opened`, the options the dialog
+/// opened with. An option the dialog left alone is not sent, so a value set some other way while it was open stays.
+pub(crate) fn set_changed_options(
+    app: &mut VectorcraftApp,
+    tool: &str,
+    opened: &Map<String, Value>,
+    mut values: Map<String, Value>,
+) -> Result<(), String> {
+    values.retain(|key, value| opened.get(key) != Some(value));
+    if values.is_empty() { Ok(()) } else { set_options(app, tool, values) }
+}
+
 /// Stores the switch `on` of a tool's dialog, which opened on `opened`, in the preference `key` (`prefs.set`). A switch
 /// the dialog left alone stores nothing, so a value set some other way while it was open stays.
 pub(crate) fn keep_preference(app: &mut VectorcraftApp, key: &str, opened: bool, on: bool) -> Result<(), String> {

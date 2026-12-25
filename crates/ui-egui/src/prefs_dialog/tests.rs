@@ -3422,6 +3422,74 @@ fn a_moved_settings_row_opens_the_tools_options() {
     }
 }
 
+/// OK in a tool's options over a pending Reset All Preferences: the setting changed there wins, also when a command set
+/// the same value while the dialog was open. With only another option of the tool changed, the reset still applies.
+#[test]
+fn a_moved_setting_wins_over_a_pending_reset_only_when_changed() {
+    for (key, switch, option, value) in
+        [("easeArcEnds", "easeEnds", "slope", json!(20.0)), ("paintbrushClickDrawsDot", "clickDrawsDot", "fidelity", json!(9.0))]
+    {
+        let mut a = app();
+        open(&mut a, Some("General"));
+        reset_preferences(&mut a, PromptChoice::Proceed);
+        open_options_dialog(&mut a, key);
+        a.run("prefs.set", json!({"key": key, "value": true})).unwrap();
+        answer_options_dialog(&mut a, Some((switch, json!(true))));
+        confirm(&mut a).unwrap();
+        assert_eq!(a.session.prefs.to_json()[key], json!(true), "{key}: the accepted setting survives the reset");
+
+        open(&mut a, Some("General"));
+        reset_preferences(&mut a, PromptChoice::Proceed);
+        open_options_dialog(&mut a, key);
+        answer_options_dialog(&mut a, Some((option, value)));
+        assert_eq!(a.session.prefs.to_json()[key], json!(true), "{key}: the reset waits for OK in Preferences");
+        confirm(&mut a).unwrap();
+        assert_eq!(a.session.prefs.to_json()[key], json!(false), "{key}: the reset still applies");
+    }
+}
+
+/// OK in a tool's options opened from a search sends only what changed there: an option set some other way while the
+/// dialog was open stays.
+#[test]
+fn a_moved_setting_leaves_the_tools_other_options_alone() {
+    for (key, switch, tool, option, value) in [
+        ("easeArcEnds", "easeEnds", "arc", "slope", json!(-30.0)),
+        ("paintbrushClickDrawsDot", "clickDrawsDot", "paintbrush", "fidelity", json!(7.0)),
+    ] {
+        let mut a = app();
+        open(&mut a, Some("General"));
+        open_options_dialog(&mut a, key);
+        a.run("tool.setOption", json!({"tool": tool, "values": {option: value}})).unwrap();
+        answer_options_dialog(&mut a, Some((switch, json!(true))));
+        assert_eq!(a.session.prefs.to_json()[key], json!(true), "{key}");
+        assert_eq!(a.session.tool_options_of(tool)[option], value, "{key}: the later option stays");
+    }
+}
+
+/// The picture in Arc Segment Tool Options follows General › Constrain Angle while the dialog is open over Preferences,
+/// and the change is announced.
+#[test]
+fn the_arc_picture_over_preferences_follows_the_constrain_angle() {
+    use egui::accesskit::Role;
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut a = app();
+    open(&mut a, Some("General"));
+    settled_tree(&mut a);
+    let announced = |a: &mut VectorcraftApp| {
+        (0..3).any(|_| {
+            let message = "The arc preview now follows the changed General preferences.";
+            app_tree(a, vec![]).nodes.iter().any(|(_, node)| node.role() == Role::Status && node.label().is_some_and(|l| l.contains(message)))
+        })
+    };
+    let mut w = a.prefs.take().expect("Preferences is open");
+    model::Live { app: &mut a, w: &mut w }.open_options("easeArcEnds");
+    a.prefs = Some(w);
+    assert!(!announced(&mut a), "opening the dialog announces nothing");
+    a.run("prefs.set", json!({"key": "constrainAngle", "value": 30})).unwrap();
+    assert!(announced(&mut a), "the changed picture is announced");
+    assert!(options_id(&a).is_some(), "the dialog is still open");
+}
+
 /// Reset Section of the page that shows an options row leaves the dialog's options as they are.
 #[test]
 fn reset_section_leaves_the_options_of_an_options_row_alone() {

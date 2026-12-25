@@ -316,15 +316,17 @@ pub(crate) fn dialog(app: &VectorcraftApp, ctx: &egui::Context, tool: &str) -> (
     let fields = form::fields_of(&params(tool, &present), &values);
     let dialog = {
         let (tool, present) = (tool.to_owned(), present.clone());
-        HostedParamDialog::new(ctx, KIND, fields, move |fields| {
+        HostedParamDialog::new(ctx, KIND, fields.clone(), move |fields| {
             ParamDialog::new(KIND, tool_options::title(&tool), params(&tool, &present)).values(Bind::bound(fields))
         })
     };
     let tool = tool.to_owned();
+    let options = move |tool: &str, fields: &DialogFields| -> Map<String, Value> {
+        form::json_of(&params(tool, &present), fields).into_iter().filter(|(key, _)| present.contains(&key.as_str())).collect()
+    };
+    let opened = options(&tool, &fields);
     let ok = move |app: &mut VectorcraftApp, result: &ParamResult| {
-        let values: Map<String, Value> =
-            form::json_of(&params(&tool, &present), &result.fields).into_iter().filter(|(key, _)| present.contains(&key.as_str())).collect();
-        tool_options::set_options(app, &tool, values)?;
+        tool_options::set_changed_options(app, &tool, &opened, options(&tool, &result.fields))?;
         let on = result.fields.bool(CLICK_DOT).filter(|_| tool == "paintbrush").unwrap_or(click_dot);
         tool_options::keep_preference(app, "paintbrushClickDrawsDot", click_dot, on)
     };
