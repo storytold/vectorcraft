@@ -81,7 +81,7 @@ pub(crate) use read::{clip_by_type, is_look_slot};
 pub(crate) use style::{MAX_LISTED, MAX_LISTED_NAME, pathfinder_command, warp_number};
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 /// Least editing data read, decompressed (bytes), whatever the machine: 512 MiB on 64-bit builds (a
 /// 30 MB poker box template with embedded rasters unpacks to 322 MiB), 256 MiB in a 32-bit address

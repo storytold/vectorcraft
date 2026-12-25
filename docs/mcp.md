@@ -3388,7 +3388,18 @@ reader (see EPS and PostScript import). An `.ai` saved without PDF compatibility
 page) opens from its editing data alone: its type is made from the file's text document where it can be (point type,
 area type and type on a path), and what can't be is left out with a warning. Non-native art (the content of a placed
 PDF, which Illustrator shows but doesn't edit and keeps as a PDF inside the editing data) is drawn by the PDF importer,
-as a group named "Non-native art" fitted to the object's box; one whose PDF can't be read is left out with a warning.
+as a group named "Non-native art" fitted to the object's box, turned, slanted or mirrored as the object is placed; one
+whose PDF can't be read, or whose objects take the file past the 4,000,000 that one read of the editing data allows, is
+left out with a warning, and a pattern that holds it isn't kept in a file with page art. A symbol that holds such
+content isn't kept when the PDF can't be read whole or placed, has more than one page, draws nothing or past its page
+(its strokes included), holds type, a pattern or a spot ink, or takes more than the limit for symbols. Its instances
+then come in as the page draws them; a file saved without PDF compatibility has no page art to take their place, and
+one with such an instance doesn't open. A PDF that passes these checks doesn't keep every instance live: one with
+appearance changes of its own, for example, still comes in as the page draws it, as for any other symbol. The limit is
+about a million objects (an eighth of that in the web build) and 256 MB of images for all the symbols in one read of the
+editing data. Each PDF, also one that draws nothing or can't be read, counts as at least a 64th of the objects, so one
+read opens 64 of them at most. An import can read the editing data more than once, such as when its layers can't be
+used, each time with this limit.
 Without editing data it says it can't be opened. `pages` that name every page of a file saved without PDF compatibility
 also open it from its editing data. `file.place` reads it from its editing data too and places the art of the layers
 that show on artboard `page`, clipped to that artboard unless `crop` is `bounding`. This also works for VectorCraft's

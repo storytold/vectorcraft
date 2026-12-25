@@ -427,6 +427,36 @@ fn top_level_symbol_uses_page_art_beside_live_path() {
     assert!(notes.iter().any(|n| n.contains("symbols (1)")), "{notes:?}");
 }
 
+/// An instance of a symbol that holds a placed PDF's content stays live where the page draws the
+/// same art: the content's box is where the page has it.
+#[test]
+fn a_symbol_with_a_placed_pdf_stays_live_beside_its_page() {
+    use super::ai::tests::{placed_pdf, tiny_pdf};
+    // The template box puts art space's origin at canvas (8141.5, 8241.5): the content's box is
+    // -2..2 across and -3..3 down in the symbol, its red half at the top.
+    let pdf = tiny_pdf(10.0, "0 0 1 rg 1 2 4 3 re f 1 0 0 rg 1 5 4 3 re f");
+    let defs = symbol_def("Placed", &placed_pdf(&pdf, -8154.5, 8256.5), 5);
+    let instance = "/SymbolInstance :\n(Placed) /SymbolRef ,\n1 0 0 -1 50 50 /RTransformMatrix\n;\n9 () XW\n";
+    let layers = layer("Live", true, &(square(10, 10) + instance));
+    let art = native(&format!("%AI3_TemplateBox: 50 50 50 50\n%AI5_Begin_NonPrinting\n{defs}%AI5_End_NonPrinting--\n{layers}"));
+    let mut page = pdf_part(10.0, 86.0);
+    let front = page.layers[0].id;
+    for (i, (top, color)) in [(50.0, [0.0, 0.0, 1.0]), (47.0, [1.0, 0.0, 0.0])].into_iter().enumerate() {
+        let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(48.0, top, 52.0, top + 3.0));
+        let [r, g, b] = color;
+        let fill = vectorcraft_doc::FillLayer::new(vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb(r, g, b)));
+        let look = vectorcraft_doc::Appearance { items: vec![vectorcraft_doc::AppearanceItem::Fill(fill)], ..Default::default() };
+        let half = Node::path(page.alloc_id(), path, look);
+        page.insert(Some(front), i + 1, half).unwrap();
+    }
+    let (doc, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0).unwrap();
+    assert!(read, "{notes:?}");
+    assert_eq!(symbol_names(&doc), ["Placed"], "{notes:?}");
+    let objects = doc.layers[0].children().unwrap();
+    assert_eq!(objects.len(), 2, "{notes:?}");
+    assert!(matches!(&objects[1].kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Placed"), "{:?} {notes:?}", objects[1].kind);
+}
+
 #[test]
 fn group_with_only_symbol_instance_uses_page_art() {
     let symbol = format!("%AI14_BeginSymbol\n(Dot) 0 Ae\n{}\n%AI10_EndSymbol\n", square(0, 0));

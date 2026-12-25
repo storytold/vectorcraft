@@ -117,13 +117,14 @@
 //!   have is the object's own appearance, not a link.
 //!
 //! - Symbols: `%AI14_BeginSymbol` (or `%AI10_`), `(name)`, `0 A 0 Xw 0 Ae`, the art (in the
-//!   symbol's space, y down; an image's matrix and a gradient mesh's corners in the canvas's space
-//!   turned y up about art space's origin there, an envelope's contents in its dictionary in the
-//!   canvas's space, y down), a dictionary whose `AI13PatternRegistrationType` is the registration
-//!   point (1 to 9, from the top left, row by row), `%AI10_EndSymbol`; each is read by a reader of
-//!   its own into the document's symbols. `%AI24_BeginSymbolList` (or `%AI10_`) lists their names
-//!   in the Symbols panel's order. An instance: `/SymbolInstance : (name) /SymbolRef , a b c d tx
-//!   ty /RTransformMatrix ;`, the matrix taking the symbol's art to art space; in a symbol's art,
+//!   symbol's space, y down; an image's matrix, a gradient mesh's corners and the space that a
+//!   `/ForeignObject`'s `/RTransform` maps onto in the canvas's space turned y up about art space's
+//!   origin there, an envelope's contents in its dictionary in the canvas's space, y down), a
+//!   dictionary whose `AI13PatternRegistrationType` is the registration point (1 to 9, from the top
+//!   left, row by row), `%AI10_EndSymbol`; each is read by a reader of its own into the document's
+//!   symbols. `%AI24_BeginSymbolList` (or `%AI10_`) lists their names in the Symbols
+//!   panel's order. An instance: `/SymbolInstance : (name) /SymbolRef , a b c d tx ty
+//!   /RTransformMatrix ;`, the matrix taking the symbol's art to art space; in a symbol's art,
 //!   it takes it to art space about the canvas point of art space's origin, as a pattern's
 //!   gradients are. Files of versions 10 to 13 write `a b c d tx ty /TransformMatrix` instead,
 //!   the matrix taking the symbol's art to the canvas (y down, art space's origin at the canvas
@@ -709,6 +710,8 @@ struct Reader<'a> {
     raster: Option<Raster>,
     /// An image was dropped or replaced before it finished.
     images_incomplete: bool,
+    /// The content of a placed PDF was left out.
+    foreign_incomplete: bool,
     /// The samples of the image being read are on `%_` lines (`%_%%BeginData`, or hex digits up to
     /// `%_%AI5_EndRaster`): it is the copy of a styled object there, as the other objects on those
     /// lines are.
@@ -823,6 +826,8 @@ struct Reader<'a> {
     /// The drawn looks of the objects read live in the object on `%_` lines being read
     /// ([`member_looks`]).
     member_looks: member_looks::MemberLooks,
+    /// What the placed PDFs in symbols may still take in this read.
+    symbol_pdfs: art::SymbolPdfs,
     /// Whether this reader reads only what comes before the first layer (swatches, brushes, styles,
     /// symbols) for a file whose layers another reader reads: it makes no more checks once it
     /// reaches the layers, so it spends none of theirs.
@@ -1162,6 +1167,7 @@ impl<'a> Reader<'a> {
             stop_spots: Vec::new(),
             raster: None,
             images_incomplete: false,
+            foreign_incomplete: false,
             image_hidden: false,
             image_link: None,
             place: None,
@@ -1213,6 +1219,7 @@ impl<'a> Reader<'a> {
             dash_checks: super::MAX_DASH_CHECKS,
             look_comparisons: super::brush::MAX_LOOK_COMPARISONS,
             member_looks: member_looks::MemberLooks::new(member_looks::MAX_WORK),
+            symbol_pdfs: art::SymbolPdfs::default(),
             defs_only: false,
             warped_type: Vec::new(),
             dashed_type: Vec::new(),
