@@ -2673,12 +2673,19 @@ fn cyan_to_rgb_red() -> Value {
     json!([{"offset": 0, "color": {"c": 1, "m": 0, "y": 0, "k": 0}}, {"offset": 1, "color": "#ff0000"}])
 }
 
-/// Native stops with an off-center midpoint have an RGB midpoint color on the canvas.
+/// Native stops with an off-center midpoint expand to inks: black alone between two grays.
 #[test]
 fn native_gradient_midpoints_expand_as_the_canvas_draws_them() {
     for (a, b) in [(json!({"c": 1, "m": 0, "y": 0, "k": 0}), json!({"c": 0, "m": 0, "y": 0, "k": 1})), (json!({"gray": 0}), json!({"gray": 1}))] {
         for command in ["objects", "mesh", "create"] {
             let (mut s, id) = cmyk_gradient(json!([{"offset": 0, "midpoint": 0.3, "color": a}, {"offset": 1, "color": b}]));
+            let check = |c: Color| {
+                if a.get("gray").is_some() {
+                    assert!(c.black_ink().is_some(), "{command}: black ink alone between two grays, not {c:?}");
+                } else {
+                    inks(c);
+                }
+            };
             let before = render(&s);
             match command {
                 "objects" => {
@@ -2699,14 +2706,14 @@ fn native_gradient_midpoints_expand_as_the_canvas_draws_them() {
                 let (_, strips) = clip_parts(&result);
                 assert!(!strips.is_empty());
                 for strip in strips {
-                    inks(fill_color(strip));
+                    check(fill_color(strip));
                 }
             } else {
                 let mesh = if command == "create" { &result } else { clip_parts(&result).1[0] };
                 let NodeKind::Mesh(m) = &mesh.kind else { panic!("a mesh: {:?}", mesh.kind) };
                 assert!(!m.points.is_empty());
                 for p in &m.points {
-                    inks(p.color);
+                    check(p.color);
                 }
             }
         }

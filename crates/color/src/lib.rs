@@ -331,6 +331,25 @@ impl Color {
             _ => self.lerp(other, t),
         }
     }
+    /// The amount of black (0..1) of a color of black ink alone: a gray, or a CMYK color without
+    /// cyan, magenta and yellow. `None` for any other color. White in either model is 0.
+    pub fn black_ink(&self) -> Option<f32> {
+        match *self {
+            Color::Gray { k } => Some(k),
+            Color::Cmyk { c, m, y, k } if c <= 0.0 && m <= 0.0 && y <= 0.0 => Some(k),
+            _ => None,
+        }
+    }
+    /// Two colors of black ink alone ([`Color::black_ink`]) mixed at `t` in that ink: a gray
+    /// between two grays, else a CMYK color. `None` when either color has another ink.
+    pub(crate) fn lerp_black(&self, other: &Color, t: f32) -> Option<Color> {
+        let (from, to) = (self.black_ink()?, other.black_ink()?);
+        let k = from + (to - from) * t;
+        Some(match (self, other) {
+            (Color::Gray { .. }, Color::Gray { .. }) => Color::gray(k),
+            _ => Color::cmyk(0.0, 0.0, 0.0, k),
+        })
+    }
     /// The colour model this colour is authored in.
     pub fn model(&self) -> cms::Model {
         match self {
