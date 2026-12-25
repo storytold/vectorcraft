@@ -159,6 +159,8 @@ pub struct SymbolBoxes<'a> {
     /// The art boxes measured so far, by symbol name (`None` for a symbol whose instances are
     /// measured by [`SYMBOL_SQUARE`]).
     measured: RefCell<HashMap<String, Option<ArtBox>>>,
+    /// The symbols whose art boxes these boxes measured and do not share ([`Self::into_shared`]).
+    unshared: RefCell<Vec<String>>,
     /// How deep symbols nest in the art of each symbol checked so far, by symbol name
     /// ([`Self::depth`]).
     depths: RefCell<HashMap<String, Option<usize>>>,
@@ -332,6 +334,14 @@ struct Kept {
     outlined_layers: HashMap<String, bool>,
 }
 
+/// The art boxes that some boxes measured and the nesting depths of the same symbols, for other
+/// boxes of the same symbols to start with ([`SymbolBoxes::with_shared`]).
+#[derive(Default)]
+pub(crate) struct SharedArt {
+    measured: HashMap<String, Option<ArtBox>>,
+    depths: HashMap<String, Option<usize>>,
+}
+
 /// How many sets of symbols [`Document::kept_symbol_boxes`] keeps measurements for on each thread:
 /// clicks can alternate between two open documents.
 const KEPT_SETS: usize = 2;
@@ -424,6 +434,7 @@ impl Document {
             doc: self,
             names: OnceCell::new(),
             measured: RefCell::default(),
+            unshared: RefCell::default(),
             depths: RefCell::default(),
             depth_objects: Cell::new(0),
             outlined_layers: RefCell::default(),
@@ -618,6 +629,26 @@ impl<'a> SymbolBoxes<'a> {
         self
     }
 
+    /// Makes these boxes start with what other boxes of the same symbols measured
+    /// ([`Self::into_shared`]), so that they do not read that art again.
+    pub(crate) fn with_shared(self, shared: SharedArt) -> Self {
+        self.measured.replace(shared.measured);
+        self.depths.replace(shared.depths);
+        self
+    }
+
+    /// The art boxes measured so far and the nesting depths of those symbols. Art boxes whose
+    /// measuring places art within a budget the boxes share are left out, as [`KeptBoxes`] leaves
+    /// them out, with their depths: boxes that measure that art again count it again.
+    pub(crate) fn into_shared(self) -> SharedArt {
+        let (mut measured, mut depths) = (self.measured.into_inner(), self.depths.into_inner());
+        for name in self.unshared.into_inner() {
+            measured.remove(&name);
+            depths.remove(&name);
+        }
+        SharedArt { measured, depths }
+    }
+
     /// The first symbol of the document named `name`, found in time independent of the number of
     /// symbols after the first lookup.
     pub fn symbol(&self, name: &str) -> Option<&'a Symbol> {
@@ -760,6 +791,9 @@ impl<'a> SymbolBoxes<'a> {
             let b =
                 self.measure_art(name, |art| self.in_art(|| self.with_frames(false, || art_box(art, &self.drawn_art(name, art), self)))).flatten();
             self.measured.borrow_mut().insert(name.to_string(), b);
+            if b.is_some_and(|b| b.sliced || b.estimated) {
+                self.unshared.borrow_mut().push(name.to_string());
+            }
             b
         });
         // Art that shows symbols with 9-slice guides is measured by `sliced_visual`.
@@ -880,6 +914,9 @@ impl<'a> SymbolBoxes<'a> {
     /// most `work` objects of it, so that the art can be measured without these boxes. 9-slice guides
     /// are not applied, and an instance that is a clipping path, which clips nothing, stays.
     fn expand_instances(&self, n: &mut Node, work: &mut u64) {
+        if self.copy_limited.get() {
+            return;
+        }
         if let NodeKind::SymbolInstance { symbol, xf } = &n.kind {
             let Some(art) = self.depth(symbol).and(self.symbol_art(symbol)) else { return };
             let Some(left) = work.checked_sub(placement_work(art, false, true, false)) else { return };
@@ -909,8 +946,11 @@ impl<'a> SymbolBoxes<'a> {
     }
 
     /// Runs `measure` on the art of the symbol named `name`. Returns `None` when [`Self::depth`]
-    /// is `None`, without running it.
+    /// is `None` and once a copy was refused ([`Self::copying_at_most`]), without running it.
     pub fn measure_art<R>(&self, name: &str, measure: impl FnOnce(&Arc<Node>) -> R) -> Option<R> {
+        if self.copy_limited.get() {
+            return None;
+        }
         self.depth(name)?;
         let art = self.symbol_art(name)?;
         self.runs.set(self.runs.get() + 1);
@@ -1382,7 +1422,7 @@ impl<'a> SymbolBoxes<'a> {
 
     /// Reserve the work of copying and measuring a group of symbol art that an override shows.
     fn charge_group(&self, group: &Node) -> Option<()> {
-        self.geometric_work.get()?;
+        self.geometric_work.get().filter(|_| !self.copy_limited.get())?;
         self.charge_geometric_work(placement_work(group, self.measures_exact_geometry(), true, self.exact_geometry))?;
         self.may_copy_art(group).then_some(())
     }
@@ -1904,7 +1944,7 @@ impl<'a> SymbolBoxes<'a> {
     /// art, and how far the letters in it can stand from their frames and paths
     /// ([`ArtBox::letters_past`]). `None` where [`Self::sliced_visual`] does not place the art.
     fn measure_sliced(&self, name: &str, xf: Affine) -> Option<(Option<Rect>, f64)> {
-        if !self.art(name)?.sliced {
+        if self.copy_limited.get() || !self.art(name)?.sliced {
             return None;
         }
         let [a, b, c, d, ..] = xf.as_coeffs();

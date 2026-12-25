@@ -9,7 +9,7 @@ use std::sync::{Arc, RwLock, Weak};
 use craft_geom::{Affine, Rect};
 
 use crate::dependencies::dependency_order as components;
-use crate::symbols::SymbolNames;
+use crate::symbols::{SharedArt, SymbolNames};
 use crate::{Document, Node, NodeId, NodeKind, Scaling, Symbol, SymbolBoxes, TextObject, TextRun};
 
 /// The document key under which the app records each symbol's natural size (`{name: [w, h]}`).
@@ -146,7 +146,7 @@ impl Document {
     /// Resolve inline bounds repeatedly against this immutable document, sharing symbol validation
     /// and measurements across text objects.
     pub fn inline_bounds(&self) -> InlineBounds<'_> {
-        InlineBounds { doc: self, cycles: OnceCell::new(), measured: Measured::default() }
+        InlineBounds { doc: self, cycles: OnceCell::new(), measured: Measured::default(), shared: RefCell::default() }
     }
 
     /// `t` with its inline graphics' art bounds resolved from this document's symbols (borrowed
@@ -266,6 +266,8 @@ pub struct InlineBounds<'a> {
     doc: &'a Document,
     cycles: OnceCell<Cycles>,
     measured: Measured,
+    /// What [`Self::measure_within`] has measured of the art that the inline graphics show.
+    shared: RefCell<SharedArt>,
 }
 
 impl InlineBounds<'_> {
@@ -283,7 +285,10 @@ impl InlineBounds<'_> {
     /// Measures the inline graphics of `t` that [`Self::resolve`] has yet to measure, copying at most
     /// `room` objects of symbol art to do it. Returns how many objects that took, with those read to
     /// find how deep symbols nest, or `None` when it takes more. The bounds that needed more are
-    /// not kept.
+    /// not kept. The art that several graphics show is read, measured and counted once, except art
+    /// that holds instances of symbols with 9-slice guides. The check for symbols that show
+    /// themselves, which is made once while the symbols stay as they are and reads all of them, is
+    /// not counted.
     pub fn measure_within(&self, t: &TextObject, room: u64) -> Option<u64> {
         let (cyclic, names) = self.cycles.get_or_init(|| self.doc.inline_cycles());
         let mut spent = 0;
@@ -292,9 +297,11 @@ impl InlineBounds<'_> {
                 continue;
             }
             let left = room - spent;
-            let boxes = self.doc.symbol_boxes().with_names(names).copying_at_most(left);
+            let boxes = self.doc.symbol_boxes().with_names(names).with_shared(self.shared.take()).copying_at_most(left);
             let bounds = self.doc.symbol_art_bounds_in(name, &boxes);
+            // Boxes that needed more hold estimates, which are not shared.
             spent += boxes.spent_of(left)?;
+            self.shared.replace(boxes.into_shared());
             self.measured.0.borrow_mut().insert(name.to_owned(), bounds);
         }
         Some(spent)
@@ -648,6 +655,7 @@ mod tests {
             Arc::make_mut(&mut s.art).scale_art_strokes(2.0);
         }
         add(&mut doc, "Moved", bulk(Affine::translate((5.0, 0.0))));
+        add(&mut doc, "Moved again", bulk(Affine::translate((0.0, 5.0))));
         add(&mut doc, "Scaled", bulk(Affine::scale(2.0)));
         add(&mut doc, "Nested", NodeKind::Text(Box::new(showing(&["Scaled"]))));
         add(&mut doc, "Loop", NodeKind::Text(Box::new(showing(&["Loop"]))));
@@ -662,6 +670,13 @@ mod tests {
             assert!(copied >= moved + 101, "{name}: {copied} when moving the art takes {moved}");
         }
         assert_eq!(spent(&doc, &["Scaled", "Scaled"]), scaled);
+        assert_eq!(spent(&doc, &["Moved", "Moved again"]), moved, "the art that both show is counted once");
+        let boxes_for = |symbols: &[&str]| {
+            let before = crate::art_boxes_measured();
+            spent(&doc, symbols);
+            crate::art_boxes_measured() - before
+        };
+        assert_eq!(boxes_for(&["Moved", "Moved again"]), boxes_for(&["Moved"]), "and measured once");
         // The instance and the 101 objects it shows are read once and copied once.
         let nested = spent(&doc, &["Nested"]);
         assert!(nested >= 204, "the graphic in the graphic's type is copied: {nested}");
@@ -676,6 +691,14 @@ mod tests {
         assert!(most > 101, "the guides cut the art into more pieces: {most}");
         let sliced = spent(&doc, &["Scaled"]);
         assert!(sliced >= moved + most, "{sliced} for {most} pieces");
+        // Past the room, the instances still to be measured do not go through the art they show.
+        let instance = Arc::new(Node::new(doc.alloc_id(), bulk(Affine::scale(2.0))));
+        add(&mut doc, "Many", NodeKind::Group { children: vec![instance; 100], clip: false });
+        let room = 3 * most;
+        let boxes = doc.symbol_boxes().copying_at_most(room);
+        doc.symbol_art_bounds_in("Many", &boxes);
+        assert_eq!(boxes.spent_of(room), None);
+        assert!(boxes.art_measured() < 20, "{} measures of symbol art", boxes.art_measured());
     }
 
     /// The nodes visited since the last call.
