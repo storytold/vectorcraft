@@ -1167,7 +1167,7 @@ mod tests {
         }
         assert_eq!(text_of(&read(r"{\rtf1\ansicpg932 A\'93")), "A\u{FFFD}", "the end of the file");
         // Bytes written as they are, without escapes.
-        let raw = import(b"{\\rtf1\\ansicpg932 \x93\xFA\x96\\'7b}", "file.place").unwrap();
+        let raw = import(b"{\\rtf1\\ansicpg932 \x93\xFA\x96\\'7b}", "file.place").unwrap().0;
         assert_eq!(text_of(&raw), "日本");
     }
 
