@@ -12587,13 +12587,13 @@ a perspective plane or only clips. The objects of its graphics and the outlines 
 not fit, the graphics count as instances of their symbols, which take from that limit too, so the command can fail with
 the message for symbol instances.
 When `textToOutlines` then outlines the type of the objects that the command keeps, type with inline graphics also has
-two limits of its own of 16,000,000 objects each: one for visible type, and one for hidden type and, in EPS, PDF and
-print output, for type outside the exported area. Each counts the objects of the graphics and the outlines of the
-letters. Type in a clipping path that becomes only a region takes nothing from them. Past either limit, graphics become
-instances of their symbols. Type on a perspective plane that has a shape effect cannot use instances. Past the limit for
-visible type, visible type of that kind makes the command fail without changes: "Flatten Transparency: the inline
-graphics of type make too many objects". Past the other limit, and past either one in EPS, PDF and print output, type of
-that kind stays type, without an error.
+two limits of its own of 16,000,000 objects each: one for visible type, and one for hidden type, type at 0% opacity that
+draws nothing and, in EPS, PDF and print output, type outside the exported area. Each counts the objects of the graphics
+and the outlines of the letters. Type in a clipping path that becomes only a region takes nothing from them. Past either
+limit, graphics become instances of their symbols. Type on a perspective plane that has a shape effect cannot use
+instances. Past the limit for visible type, visible type of that kind makes the command fail without changes: "Flatten
+Transparency: the inline graphics of type make too many objects". Past the other limit, and past either one in EPS, PDF
+and print output, type of that kind stays type, without an error.
 The objects the command
 flattens take from the shared limit from back to front, each with the live clipping paths inside it, so art in front is the
 first that no longer fits. The live clipping paths of the clip groups and clipping layers around those objects come
