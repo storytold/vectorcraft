@@ -234,12 +234,15 @@ struct Ctx<'a, 'b> {
     version: u16,
     limits: &'a Limits,
     nodes: usize,
+    /// Nodes of arrowhead art, which do not count in `nodes`: past the limit the art is skipped, and the
+    /// drawing still opens.
+    arrow_nodes: usize,
     items: usize,
 }
 
 pub(crate) fn parse(c: &mut Cur<'_>, types: &[std::rc::Rc<str>], version: u16, limits: &Limits) -> Result<Vec<Rec>, Error> {
     c.set_max_id(types.len());
-    let mut ctx = Ctx { c, version, limits, nodes: 0, items: 0 };
+    let mut ctx = Ctx { c, version, limits, nodes: 0, arrow_nodes: 0, items: 0 };
     let mut recs = Vec::new();
     recs.try_reserve(types.len()).map_err(|_| Error::new("the FreeHand file claims more records than can be read"))?;
     for name in types {
@@ -772,6 +775,11 @@ fn read_nodes(x: &mut Ctx<'_, '_>, count: u32) -> Result<Vec<Node3>, Error> {
         return Err("the FreeHand file claims more path nodes than can be read".into());
     }
     x.nodes += n;
+    node_list(x, n)
+}
+
+/// `n` path nodes. The caller has checked them against a limit.
+fn node_list(x: &mut Ctx<'_, '_>, n: usize) -> Result<Vec<Node3>, Error> {
     let mut nodes = Vec::new();
     nodes.try_reserve(n).map_err(|_| Error::new("the FreeHand file claims more path nodes than can be read"))?;
     for _ in 0..n {
@@ -877,7 +885,14 @@ fn arrow_path(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
     x.c.skip(2)?;
     // Version 8 stores the unused room as well, so the capacity sizes the record there.
     let live = if x.version <= 8 { count.min(capacity) } else { count };
-    let nodes = read_nodes(x, u32::from(live))?;
+    let spent = x.arrow_nodes.saturating_add(usize::from(live));
+    let nodes = if spent > x.limits.max_nodes {
+        x.c.skip(mul_size(u32::from(live), 27, x.limits.max_decompressed)?)?;
+        None
+    } else {
+        x.arrow_nodes = spent;
+        Some(node_list(x, usize::from(live))?)
+    };
     if x.version <= 8 {
         x.c.skip(mul_size(u32::from(capacity - live), 27, x.limits.max_decompressed)?)?;
     }
@@ -1529,7 +1544,7 @@ mod tests {
             let mut bytes = vec![0; size];
             bytes[stop_at..stop_at + 2].copy_from_slice(&1u16.to_be_bytes());
             let mut cursor = Cur::new(&bytes);
-            let mut ctx = Ctx { c: &mut cursor, version: 11, limits: &Limits::default(), nodes: 0, items: 0 };
+            let mut ctx = Ctx { c: &mut cursor, version: 11, limits: &Limits::default(), nodes: 0, arrow_nodes: 0, items: 0 };
             let record = read_one(&mut ctx, name).expect("MX gradient");
             let stops = match record {
                 Rec::Fill(FillRec::Radial { stops, .. } | FillRec::Linear { stops, .. }) => stops,
@@ -1549,7 +1564,7 @@ mod tests {
                 bytes.extend(std::iter::repeat_n(0, tail));
                 bytes.extend_from_slice(&[0, 0, 0, 7]);
                 let mut cursor = Cur::new(&bytes);
-                let mut ctx = Ctx { c: &mut cursor, version, limits: &Limits::default(), nodes: 0, items: 0 };
+                let mut ctx = Ctx { c: &mut cursor, version, limits: &Limits::default(), nodes: 0, arrow_nodes: 0, items: 0 };
                 assert!(matches!(read_one(&mut ctx, "TintColor6"), Ok(Rec::Color(ColorRec::Rgb(0.0, 0.0, 0.0)))), "v{version}");
                 assert!(matches!(read_one(&mut ctx, "AttributeHolder"), Ok(Rec::Holder { parent: 0, value: 7 })), "v{version} {base:?}");
             }
@@ -1563,7 +1578,7 @@ mod tests {
         bytes.extend_from_slice(&[0xff, 0xff, 0xf0, 0x00]);
         bytes.extend_from_slice(&[0, 0, 0, 7]);
         let mut cursor = Cur::new(&bytes);
-        let mut ctx = Ctx { c: &mut cursor, version: 11, limits: &Limits::default(), nodes: 0, items: 0 };
+        let mut ctx = Ctx { c: &mut cursor, version: 11, limits: &Limits::default(), nodes: 0, arrow_nodes: 0, items: 0 };
         assert!(matches!(custom(&mut ctx), Ok(Rec::Fill(FillRec::Custom { color: 0x1_0F00, width: None }))));
         assert!(matches!(read_one(&mut ctx, "AttributeHolder"), Ok(Rec::Holder { parent: 0, value: 7 })));
     }
@@ -1585,7 +1600,7 @@ mod tests {
                     }
                     bytes.extend_from_slice(&[0, 0, 0, 7]);
                     let mut cursor = Cur::new(&bytes);
-                    let mut ctx = Ctx { c: &mut cursor, version, limits: &Limits::default(), nodes: 0, items: 0 };
+                    let mut ctx = Ctx { c: &mut cursor, version, limits: &Limits::default(), nodes: 0, arrow_nodes: 0, items: 0 };
                     let Ok(Rec::Pairs { parent: 5, pairs }) = read_one(&mut ctx, name) else { panic!("{name} v{version} {record:?}") };
                     assert_eq!(pairs, expected, "{name} v{version}");
                     assert!(matches!(read_one(&mut ctx, "AttributeHolder"), Ok(Rec::Holder { parent: 0, value: 7 })), "{name} v{version} {record:?}");
@@ -1597,7 +1612,7 @@ mod tests {
     #[test]
     fn a_version_8_attribute_list_with_more_room_than_the_file_is_refused() {
         let mut cursor = Cur::new(&[0xff, 0xff, 0, 1, 0xff, 0xff, 0, 5, 0, 6, 0, 1, 0, 7]);
-        let mut ctx = Ctx { c: &mut cursor, version: 8, limits: &Limits::default(), nodes: 0, items: 0 };
+        let mut ctx = Ctx { c: &mut cursor, version: 8, limits: &Limits::default(), nodes: 0, arrow_nodes: 0, items: 0 };
         let error = read_one(&mut ctx, "ElemPropLst").unwrap_err().to_string();
         assert_eq!(error, "the FreeHand file is cut off in a record");
     }
@@ -1610,7 +1625,7 @@ mod tests {
                 let mut bytes = crate::synth::blend(parent, lists, paths, (3, [25.0, 75.0]));
                 bytes.extend_from_slice(&[0, 0, 0, 7]);
                 let mut cursor = Cur::new(&bytes);
-                let mut ctx = Ctx { c: &mut cursor, version: 9, limits: &Limits::default(), nodes: 0, items: 0 };
+                let mut ctx = Ctx { c: &mut cursor, version: 9, limits: &Limits::default(), nodes: 0, arrow_nodes: 0, items: 0 };
                 let Ok(Rec::Blend { lists: read, steps }) = read_one(&mut ctx, name) else { panic!("{parent} {paths:?}") };
                 assert_eq!((read, steps), (lists, Some(3)), "{parent} {paths:?}");
                 assert!(matches!(read_one(&mut ctx, "AttributeHolder"), Ok(Rec::Holder { parent: 0, value: 7 })), "{parent} {paths:?}");
@@ -1636,7 +1651,7 @@ mod tests {
         ] {
             let bytes = crate::synth::blend(5, [6, 7, 8], None, (steps, range));
             let mut cursor = Cur::new(&bytes);
-            let mut ctx = Ctx { c: &mut cursor, version: 9, limits: &Limits::default(), nodes: 0, items: 0 };
+            let mut ctx = Ctx { c: &mut cursor, version: 9, limits: &Limits::default(), nodes: 0, arrow_nodes: 0, items: 0 };
             let Ok(Rec::Blend { steps: read, .. }) = read_one(&mut ctx, "NewBlend") else { panic!("{steps} {range:?}") };
             assert_eq!(read, expected, "{steps} {range:?}");
         }
@@ -1648,7 +1663,7 @@ mod tests {
             let mut bytes = vec![0; 46];
             bytes.extend_from_slice(&[0, 0, 0, 7]);
             let mut cursor = Cur::new(&bytes);
-            let mut ctx = Ctx { c: &mut cursor, version, limits: &Limits::default(), nodes: 0, items: 0 };
+            let mut ctx = Ctx { c: &mut cursor, version, limits: &Limits::default(), nodes: 0, arrow_nodes: 0, items: 0 };
             assert!(matches!(read_one(&mut ctx, "PathTextLineInfo"), Ok(Rec::None)), "v{version}");
             assert!(matches!(read_one(&mut ctx, "AttributeHolder"), Ok(Rec::Holder { parent: 0, value: 7 })), "v{version}");
         }
@@ -1664,7 +1679,7 @@ mod tests {
             bytes.extend_from_slice(&[0; 5]);
             bytes.extend_from_slice(&[0, 0, 0, 7]);
             let mut cursor = Cur::new(&bytes);
-            let mut ctx = Ctx { c: &mut cursor, version: 10, limits: &Limits::default(), nodes: 0, items: 0 };
+            let mut ctx = Ctx { c: &mut cursor, version: 10, limits: &Limits::default(), nodes: 0, arrow_nodes: 0, items: 0 };
             assert!(matches!(read_one(&mut ctx, "Block"), Ok(Rec::Block { layers: 6 })), "{first:?}");
             assert!(matches!(read_one(&mut ctx, "AttributeHolder"), Ok(Rec::Holder { parent: 0, value: 7 })), "{first:?}");
         }
@@ -1681,7 +1696,7 @@ mod tests {
         ] {
             let bytes = [0; 128];
             let mut cursor = Cur::new(&bytes);
-            let mut ctx = Ctx { c: &mut cursor, version, limits: &Limits::default(), nodes: 0, items: 0 };
+            let mut ctx = Ctx { c: &mut cursor, version, limits: &Limits::default(), nodes: 0, arrow_nodes: 0, items: 0 };
             let error = read_one(&mut ctx, name).unwrap_err().to_string();
             assert!(error.starts_with(&format!("the FreeHand file has {content}")), "{name}: {error}");
         }
@@ -1693,7 +1708,7 @@ mod tests {
             let mut bytes = vec![0, blocks, 0, 0, 0, 8];
             bytes.extend([7; 12]);
             let mut cursor = Cur::new(&bytes);
-            let mut ctx = Ctx { c: &mut cursor, version: 8, limits: &Limits::default(), nodes: 0, items: 0 };
+            let mut ctx = Ctx { c: &mut cursor, version: 8, limits: &Limits::default(), nodes: 0, arrow_nodes: 0, items: 0 };
             match read_one(&mut ctx, "Data") {
                 Ok(Rec::Data(piece)) => assert!(blocks >= 2 && piece.bytes() == [7; 8], "{blocks} blocks"),
                 Ok(other) => panic!("{blocks} blocks: {other:?}"),
@@ -1719,7 +1734,7 @@ mod tests {
         for max_string in [2, 8] {
             let limits = Limits { max_string, ..Limits::default() };
             let mut cursor = Cur::new(&bytes);
-            let mut ctx = Ctx { c: &mut cursor, version: 11, limits: &limits, nodes: 0, items: 0 };
+            let mut ctx = Ctx { c: &mut cursor, version: 11, limits: &limits, nodes: 0, arrow_nodes: 0, items: 0 };
             if max_string < 8 {
                 assert!(text_blok(&mut ctx).is_err());
             } else {

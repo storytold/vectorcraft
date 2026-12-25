@@ -867,8 +867,40 @@ fn arrowheads_that_are_not_filled_shapes_are_left_off_with_a_warning() {
     ] {
         let what = format!("kind {kind}");
         let doc = read(&synth::arrow_lines(kind, &art, 9), Limits::default()).unwrap_or_else(|e| panic!("{what}: {e}"));
-        assert!(arrow_strokes(&doc, &what).iter().all(|stroke| stroke.start_arrow.is_none() && stroke.end_arrow.is_none()), "{what}");
+        assert_eq!(arrow_ends(&doc, &what), [(false, false); 5], "{what}");
         assert_eq!(doc.warnings, [warning], "{what}");
+    }
+}
+
+/// Whether each stroke of [`arrow_strokes`] has an arrowhead at its start and at its end.
+fn arrow_ends(doc: &crate::Document, what: &str) -> Vec<(bool, bool)> {
+    arrow_strokes(doc, what).iter().map(|stroke| (stroke.start_arrow.is_some(), stroke.end_arrow.is_some())).collect()
+}
+
+/// The paths of the drawing have 14 nodes.
+#[test]
+fn arrowhead_art_does_not_spend_the_nodes_of_the_paths() {
+    let limits = Limits { max_nodes: 14, ..Limits::default() };
+    let art: Vec<[f64; 2]> = [[-0.25, 0.5], [1.0, 0.0], [-0.25, -0.5]].into_iter().cycle().take(15).collect();
+    for version in 8..=11u8 {
+        let what = format!("v{version}");
+        let full = read(&synth::arrow_lines(5, &art[..14], version), limits).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(arrow_ends(&full, &what), [(true, false), (false, true), (true, true), (false, false), (false, false)], "{what}");
+        let past = read(&synth::arrow_lines(5, &art, version), limits).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(arrow_ends(&past, &what), [(false, false); 5], "{what}");
+        assert_eq!(past.warnings, ["arrowheads past the safety limit were left off (4)"], "{what}");
+    }
+}
+
+/// A record counts its points in 16 bits, so art of 65,535 points has no room for one more.
+#[test]
+fn a_synthetic_arrowhead_of_as_many_points_as_a_record_can_count_opens() {
+    let art = vec![[0.0, 0.0]; 65_535];
+    for version in [8, 9] {
+        let what = format!("v{version}");
+        let doc = read(&synth::arrow_lines(5, &art, version), Limits::default()).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(arrow_ends(&doc, &what), [(false, false); 5], "{what}");
+        assert_eq!(doc.warnings, ["arrowheads that are too large or have too many points were left off (4)"], "{what}");
     }
 }
 

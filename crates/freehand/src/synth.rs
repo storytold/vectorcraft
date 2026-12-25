@@ -106,7 +106,8 @@ fn arrow_line(color: u32, dashes: u32, width: f64, arrows: [u32; 2]) -> Vec<u8> 
 fn arrow_path(kind: u16, art: &[[f64; 2]], version: u8) -> Vec<u8> {
     let mut w = Buf(Vec::new());
     let count = u16::try_from(art.len()).unwrap_or(0);
-    w.u16(count.saturating_add(1));
+    let room = count.saturating_add(1);
+    w.u16(room);
     w.id(0);
     w.id(0);
     w.u32(0);
@@ -120,8 +121,8 @@ fn arrow_path(kind: u16, art: &[[f64; 2]], version: u8) -> Vec<u8> {
         node(&mut w, p[0], p[1]);
     }
     if version <= 8 {
-        // Unused room can hold old bytes.
-        w.0.extend_from_slice(&[0x5A; 27]);
+        // Unused room can hold old bytes. A full count leaves none.
+        w.0.extend(std::iter::repeat_n(0x5A, 27 * usize::from(room - count)));
     }
     w.0
 }
@@ -146,7 +147,7 @@ fn elem_at(pairs: &[(u32, u32)], version: u8) -> Vec<u8> {
         w.id(*value);
     }
     if version <= 8 {
-        w.zeros(4);
+        w.zeros(4 * usize::from(room - count));
     }
     w.0
 }

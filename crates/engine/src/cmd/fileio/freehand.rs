@@ -629,6 +629,17 @@ mod tests {
         }
     }
 
+    /// The FreeHand reader leaves such a head off already. One that gets here is not put in the document.
+    #[test]
+    fn an_arrowhead_past_the_document_limits_leaves_its_line_plain() {
+        let head = fh::Subpath { start: [-1.0, -2.0], cubics: vec![[[80.0, 0.0]; 3], [[-1.0, 2.0]; 3]], closed: true };
+        let end_arrow = Some(Arc::new(fh::Arrowhead { outline: head }));
+        let stroke = Stroke { color: Rgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }, width: 1.0, dash: Vec::new(), start_arrow: None, end_arrow };
+        let mut builder = Builder::new(Document::new(100.0, 80.0));
+        assert_eq!(builder.stroke(&stroke).unwrap().end_arrow, None);
+        assert!(builder.warnings.iter().any(|w| w.contains("too large or has too many points")), "{:?}", builder.warnings);
+    }
+
     fn square(fill: Rgba) -> FhPath {
         let line = |x: f64, y: f64| [[x, y]; 3];
         let sides = vec![line(50.0, 0.0), line(50.0, 50.0), line(0.0, 50.0)];

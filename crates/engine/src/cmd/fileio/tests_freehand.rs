@@ -285,7 +285,7 @@ fn a_freehand_arrowhead_past_the_limits_is_left_off_with_a_warning() {
     // 20 units are 80 line widths, and an arrowhead has room for 64.
     let bytes = vectorcraft_freehand::synth::arrow_lines(5, &[[-0.25, 0.5], [20.0, 0.0], [-0.25, -0.5]], 9);
     let (doc, warnings) = freehand::import(&bytes).unwrap();
-    assert!(warnings.iter().any(|w| w == "FreeHand: an arrowhead that is too large or has too many points was left off."), "{warnings:?}");
+    assert_eq!(warnings, ["FreeHand: arrowheads that are too large or have too many points were left off (4)."]);
     let painted = painted_strokes(&doc);
     assert_eq!(painted.len(), 5);
     assert!(painted.iter().all(|(line, heads)| heads.is_empty() && !line.elements().is_empty()));

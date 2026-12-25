@@ -1441,7 +1441,7 @@ fn linear_placement(fh_deg: f64, m: Matrix, subpaths: &[Subpath]) -> Option<(Poi
     (start.is_finite() && end.is_finite()).then_some((start, end))
 }
 
-fn outline_bounds(subpaths: &[Subpath], transform: Affine) -> Option<Rect> {
+pub(crate) fn outline_bounds(subpaths: &[Subpath], transform: Affine) -> Option<Rect> {
     let point = |[x, y]: [f64; 2]| Point::new(x, y);
     let mut bounds: Option<Rect> = None;
     for sub in subpaths {
@@ -2289,7 +2289,7 @@ mod tests {
             fallback: None,
             names: vec![],
             recs: vec![
-                Rec::Arrow(ArrowRec { nodes, kind: 5 }),
+                Rec::Arrow(ArrowRec { nodes: Some(nodes), kind: 5 }),
                 Rec::Stroke(StrokeRec { color: 0, dashes: 0, width: 1.0, arrows, patterned: false, postscript: false }),
             ],
         }
@@ -2309,6 +2309,35 @@ mod tests {
             let lost = shown.iter().filter(|shown| !**shown).count();
             assert_eq!(builder.notes.get("arrowheads past the safety limit were left off").copied().unwrap_or(0), lost, "{max_geometry}");
             assert_eq!(builder.geometry, max_geometry, "the paths keep their own limit");
+        }
+    }
+
+    /// Each step of a blend counts the arrowheads of its strokes, so a stroke must not hold one that the
+    /// document has no room for.
+    #[test]
+    fn strokes_hold_only_arrowheads_that_a_document_has_room_for() {
+        let corners = |tip: f64, back: f64, side: f64| vec![[back, side], [tip, 0.0], [back, -side]];
+        let many = |n: usize| [[0.0, 0.25], [1.0, 0.0]].into_iter().cycle().take(n).collect::<Vec<_>>();
+        // One unit is four line widths, and an arrowhead has room for 64 from its tip.
+        for (what, art, fits) in [
+            ("ahead", corners(15.75, 0.0, 0.5), true),
+            ("too far ahead", corners(16.25, 1.0, 0.5), false),
+            ("behind", corners(-1.0, -15.75, 0.5), true),
+            ("too far behind", corners(-1.0, -16.25, 0.5), false),
+            ("too long", corners(8.0, -8.25, 0.5), false),
+            ("wide", corners(1.0, 0.0, 15.75), true),
+            ("too wide", corners(1.0, 0.0, 16.25), false),
+            ("many points", many(4096), true),
+            ("too many points", many(4097), false),
+        ] {
+            let nodes = art.into_iter().map(|a| Node3 { a, cin: a, cout: a }).collect();
+            let mut file = arrow_file([0, 1]);
+            file.recs[0] = Rec::Arrow(ArrowRec { nodes: Some(nodes), kind: 5 });
+            let mut builder = Builder::new(&file, &Limits::default());
+            let heads = builder.arrowheads(2, &[line(false)]);
+            assert_eq!(heads.map(|head| head.is_some()), [false, fits], "{what}");
+            let lost = builder.notes.get("arrowheads that are too large or have too many points were left off");
+            assert_eq!(lost.copied().unwrap_or(0), usize::from(!fits), "{what}");
         }
     }
 

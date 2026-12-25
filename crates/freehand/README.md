@@ -50,7 +50,8 @@ other, when an object holds text, an image or a blend, when its first or last st
 like the others, when it has more than 1000 steps, when it is nested deeper than a VectorCraft
 document allows, or when its steps are past the safety limit.
 Arrowheads drawn as an outline (`ArrowPath` kinds 2 and 6) are left off, because an arrowhead in
-VectorCraft is a filled shape. So are heads of an unknown kind and heads larger than 64 line widths.
+VectorCraft is a filled shape. So are heads of an unknown kind, heads larger than 64 line widths
+and heads of more than 4096 points. A head that is left off does not count toward the steps of a blend.
 Heads are drawn no smaller than on a line of 0.25 pt, with a warning, and a head whose outline
 crosses itself is filled whole. Heads take their size and direction from the finished line, as the
 stroke's width does, so a group or a symbol that is scaled or mirrored does not scale or mirror them.
@@ -216,7 +217,8 @@ skips. Each inherited or nested style visit spends one unit, and attribute lists
 their length before traversal. Local text frames, font properties and graphic style pairs
 are decoded once per source record. Each instance keeps its transform and overrides.
 Arrowheads have a budget of their own, as large as the geometry budget, and each stroke that shows
-one spends its segments. A head past it is left off with a warning.
+one spends its segments. The nodes of arrowhead art are counted apart from those of paths, with the same
+limit. A head past either limit is left off with a warning.
 A compound path's children spend the same object budget and the same geometry budget
 as any other path, before their points are allocated. The blends of one
 drawing may make 100_000 steps in all. Their art has an allowance as large as the segment limit.
