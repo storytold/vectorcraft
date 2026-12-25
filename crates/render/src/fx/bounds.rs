@@ -888,8 +888,10 @@ fn outline_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     }
 }
 
-/// [`art_bounds`] without brush art.
+/// [`art_bounds`] without brush art. The art made of symbol instances keeps to one limit, as in
+/// [`object_cull_bounds`].
 fn shape_bounds(symbols: &SymbolBoxes, n: &Node, piece: Option<TypeArt>) -> Option<Rect> {
+    let _shared = effects::SharedSymbolArt::enter();
     let inner = piece.map(|t| t.within(n));
     // The visible members of `g` (a Shaper group's first member is its source art, which paints
     // nothing).
@@ -1876,8 +1878,12 @@ fn shown_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, painted_re
 }
 
 /// The existing geometry and object-effect route, also retained in conservative external-art
-/// fallback so an extent proxy cannot discard the exact reach of an object's own effects.
+/// fallback so an extent proxy cannot discard the exact reach of an object's own effects. The art made
+/// of the symbol instances in it, and in all that is measured for it, keeps to one limit
+/// ([`effects::SharedSymbolArt`]): an instance past the limit is measured by the reach kept for its
+/// symbol.
 fn object_cull_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, painted_results: bool, work: &OutputWork) -> Option<Rect> {
+    let _shared = effects::SharedSymbolArt::enter();
     let symbol = match &n.kind {
         NodeKind::SymbolInstance { symbol, .. } => symbols.symbol(symbol).map(|s| dynamic_art(&s.art, n)),
         _ => None,
@@ -3519,8 +3525,12 @@ fn art_effects_reach_in(symbols: &SymbolBoxes, n: &Node, culls: bool, baked: boo
 /// strokes, which an instance that scales its strokes is measured by. A stroke that an override paints
 /// or takes away counts too, which leaves more room than needed around an instance whose own box
 /// already holds the effect. Art with hidden members is measured with and without them
-/// ([`reach_past_scaled_art`]).
+/// ([`reach_past_scaled_art`]). The art made of the symbol instances in it counts toward the limit of the
+/// measure around it ([`object_cull_bounds`]). An instance past that limit is measured where it is
+/// placed, with its own effects and the reach kept for its symbol, so a reach kept after the limit was
+/// passed still leaves room for what the art paints.
 fn art_reach_past(symbols: &SymbolBoxes, symbol: &str, overrides: &[SymbolOverride], strokes: f64, [m0, m1, m2, m3]: [f64; 4], culls: bool) -> f64 {
+    let _shared = effects::SharedSymbolArt::enter();
     let xf = Affine::new([m0, m1, m2, m3, 0.0, 0.0]);
     let past = |shown: &Node, boxes: &[&Node]| {
         let drawn = if culls { cull_bounds(symbols, shown) } else { unspiked_bounds(symbols, shown) };
@@ -3557,14 +3567,27 @@ fn paints_past_measure(n: &Node) -> bool {
 
 /// How far the effects in the art of symbol instance `n` paint past `r`, that art as `n`'s own
 /// geometry effects reshape it ([`effects::reshape`]), on its farthest side: 0 when the art has no
-/// visible effects, and for any other kind of object. The art in `r` is measured without the raster
+/// visible effects. For a live object it is how far the symbol instances that `r` still holds paint
+/// with their own effects, such as those past the limit of [`effects::SharedSymbolArt`], and it is 0
+/// for any other kind of object. The art in `r` is measured without the raster
 /// effects of `n` that `r` carries, by [`cull_bounds_in`] with `after_reshape` false: the effects in
 /// the art of an instance in it are measured before that instance's own geometry effects run. With
 /// `culls`, the art is measured with the room culling leaves, and art that holds type that paints
 /// past its box ([`placed_type_reach`]) is measured too.
 fn reshaped_art_effects_reach(symbols: &SymbolBoxes, n: &Node, r: &Node, culls: bool) -> f64 {
-    let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return 0.0 };
-    if !symbols.has_effects(symbol) && !draws_clips_whole(symbols, n) && !(culls && placed_type_reach(symbols, n) > 0.0) {
+    fn holds_effected_instance(n: &Node) -> bool {
+        let shown = n.children().into_iter().flatten().filter(|c| c.visible);
+        n.children().is_some()
+            && !n.clips()
+            && shown.into_iter().any(|c| matches!(c.kind, NodeKind::SymbolInstance { .. }) && has_object_fx(c) || holds_effected_instance(c))
+    }
+    let measured = match &n.kind {
+        NodeKind::SymbolInstance { symbol, .. } => {
+            symbols.has_effects(symbol) || draws_clips_whole(symbols, n) || (culls && placed_type_reach(symbols, n) > 0.0)
+        }
+        _ => vectorcraft_doc::live::is_live(n) && holds_effected_instance(r),
+    };
+    if !measured {
         return 0.0;
     }
     let piece = |c: &Node| cull_bounds_in(symbols, c, false, false, false, &OutputWork::measuring(!culls));
@@ -5737,6 +5760,53 @@ mod tests {
             let culled = cull_bounds(&symbols, &live).unwrap();
             assert!(culled.contains_rect(expanded_bounds), "clipped {clipped}: {culled:?} holds the expanded art's {expanded_bounds:?}");
         }
+    }
+
+    /// A Transform effect moves an image out of the box of a Distort Appearance envelope that makes it
+    /// ten times as large: the bounds that cull the envelope hold the image where it draws, 100 pt
+    /// past the box. They also hold the image when an instance of a symbol shows it in the envelope,
+    /// and the copies that a Grid Repeat makes of the envelope.
+    #[test]
+    fn an_envelopes_cull_bounds_hold_an_image_its_effect_moves_before_the_bend() {
+        let mut doc = Document::new(200.0, 200.0);
+        let image = vectorcraft_doc::ImageObject {
+            key: "k".into(),
+            width: 10,
+            height: 10,
+            xf: Affine::IDENTITY,
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let mut image = Node::new(NodeId(1), NodeKind::Image(Box::new(image)));
+        image.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 10}), visible: true });
+        // The envelope takes its box from a square around the instance, which the art has to leave.
+        let mut far = image.clone();
+        far.appearance.effects[0].params = json!({"moveH": 100});
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Photo".into(), art: Arc::new(far) });
+        let instance = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Photo".into(), xf: Affine::IDENTITY });
+        let symbols = doc.symbol_boxes();
+        let enveloped = |n: Node| {
+            let points = [(0.0, 0.0), (100.0, 0.0), (0.0, 100.0), (100.0, 100.0)].map(craft_geom::Point::from).to_vec();
+            let kind = Box::new(vectorcraft_doc::EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] });
+            let options = vectorcraft_doc::live::EnvelopeOptions { distort_appearance: true, ..Default::default() };
+            let frame = Box::new(Affine::IDENTITY);
+            let content = vec![Arc::new(n)];
+            Node::new(NodeId(2), NodeKind::Envelope { content, kind, fidelity: 50.0, editing: false, options, frame })
+        };
+        let measured = |n: Node| {
+            let drawn = crate::effects::expand_live_deep(Some(&doc), &n).geometric_bounds().unwrap();
+            (drawn, cull_bounds(&symbols, &n).unwrap())
+        };
+        let repeat = RepeatSpec::grid(vec![Arc::new(enveloped(image.clone()))], 0.0, 0.0);
+        let (drawn, culled) = measured(Node::new(NodeId(4), NodeKind::Repeat(repeat)));
+        assert!(culled.contains_rect(drawn), "copies: {culled:?} holds {drawn:?}");
+        let (drawn, culled) = measured(enveloped(image));
+        assert!((drawn.x0 - 100.0).abs() < 1.0 && (drawn.x1 - 200.0).abs() < 1.0, "{drawn:?}");
+        assert!(culled.contains_rect(drawn), "{culled:?} holds {drawn:?}");
+        let (drawn, culled) = measured(enveloped(instance));
+        assert!(drawn.x1 > 220.0, "{drawn:?}");
+        assert!(culled.contains_rect(drawn), "an instance: {culled:?} holds {drawn:?}");
     }
 
     #[test]

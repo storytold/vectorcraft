@@ -902,7 +902,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   painted with the texture effects, and Paper Cutouts with six original layered-paper styles, two colored cut edges
   and crisp cast shadows; User Defined; Other Library…; `graphicStyle.libraries`,
   `graphicStyle.addFromLibrary`).
-- **Missing:** on-canvas editing of dynamic symbols beyond fill, stroke, opacity and blend, and reading other apps' changes to dynamic symbol instances from `.ai` files beyond the solid fill and stroke paints, opacity and blend of paths and compound paths and the opacity and blend of groups (another change, and any change to type or to an object after type in the symbol's art, is left out with a note; VectorCraft writes and reads its own entries, #8747); brush interpolation in blends, which switch brushes halfway; the Bristle brush warning above 30 strokes and number keys for its paint opacity; and in the Libraries panel Place Linked, dropping text items into type, Copy To and Move To another library, and renaming graphics.
+- **Missing:** on-canvas editing of dynamic symbols beyond fill, stroke, opacity and blend, and reading other apps' changes to dynamic symbol instances from `.ai` files beyond the solid fill and stroke paints, opacity and blend of paths and compound paths and the opacity and blend of groups (another change, and any change to type or to an object after type in the symbol's art, is left out with a note; VectorCraft writes and reads its own entries, #8747); brush interpolation in blends, which switch brushes halfway; the Bristle brush warning above 30 strokes and number keys for its paint opacity; and in the Libraries panel Place Linked, Copy To and Move To another library, and renaming graphics.
 - **Not counted as gaps:** more built-in libraries beyond the twenty-one brush, thirteen graphic-style and twenty-two symbol libraries (original, generated in code, never Adobe's).
 - **Estimate:** 2–12 h (estimated).
 
@@ -961,7 +961,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   Scripts save, export and open documents with `Document.saveAs`, `Document.exportFile`,
   `Document.exportForScreens` and `app.open`, read a document's `fullName`, `path` and `saved`, and close it with
   `Document.close`.
-  Scripts also have each document's linked and embedded images (`placedItems` and `rasterItems`, with `PlacedItem`
+  Scripts also have each document's, layer's and group's linked and embedded images (`placedItems` and `rasterItems`, with `PlacedItem`
   and `RasterItem`), and trace them with `trace()`, which gives the Image Trace object as a `PluginItem` with its
   `TracingObject` and `TracingOptions`; the tracing options VectorCraft has no setting for are still missing.
   `Document.rasterize` and `Document.imageCapture` are there; `RasterizeOptions.convertSpotColors`,
