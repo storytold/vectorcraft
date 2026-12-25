@@ -1,20 +1,22 @@
 //! Plain `mcp` in front of the open window (`crate::agents`): the window gets the calls only while
 //! agents are allowed and it proves it holds the token; otherwise the closed-app choice applies.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
+use std::time::Duration;
 
 use craft::automation::agents::{AgentSettings, Connection, TOKEN_FILE, WhenAppClosed, write_connection};
 use craft::automation::security::{AuthStep, CHALLENGE_METHOD, ServerHandshake};
 use serde_json::{Value, json};
+use vectorcraft_engine::cancel::{self, CancelToken};
 
 use super::{TempFolder, WAIT, wait_while_usable};
 use crate::Backend;
-use crate::agents::{FOLDERS_METHOD, LiveBackend, LiveConfig, ReadAgents, Window};
+use crate::agents::{FOLDERS_METHOD, LiveBackend, LiveConfig, ReadAgents, SIGN_IN_CANCELED, Window};
 
 const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
@@ -270,6 +272,206 @@ fn a_call_that_cannot_reconnect_to_the_window_says_nothing_was_sent() {
     assert!(!e.contains("may or may not have run"), "{e}");
     let sent = app.join().unwrap();
     assert!(sent.contains(CHALLENGE_METHOD) && !sent.contains("engine.execute"), "{sent}");
+}
+
+/// Takes the next connection on `listener`, answers the first `answered` lines of its sign-in and
+/// tells `waiting` once it read the next one, which it leaves unanswered. Returns what the client
+/// sent before it closed the connection.
+fn leave_sign_in_unanswered(listener: &TcpListener, answered: usize, waiting: &mpsc::Sender<()>) -> String {
+    let (mut out, _) = listener.accept().unwrap();
+    out.set_read_timeout(Some(WAIT)).unwrap();
+    let mut reader = BufReader::new(out.try_clone().unwrap());
+    let mut handshake = ServerHandshake::new();
+    let mut sent = String::new();
+    for _ in 0..answered {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        writeln!(out, "{}", handshake.reply(line.trim_end(), TOKEN).0).unwrap();
+        sent.push_str(&line);
+    }
+    reader.read_line(&mut sent).unwrap();
+    waiting.send(()).ok();
+    while reader.read_line(&mut sent).is_ok_and(|n| n > 0) {}
+    sent
+}
+
+/// A token canceled once `when` has a message (or its sender is gone).
+fn canceled_after(when: mpsc::Receiver<()>) -> CancelToken {
+    let token = CancelToken::new();
+    let raise = token.clone();
+    std::thread::spawn(move || {
+        let _ = when.recv();
+        raise.cancel();
+    });
+    token
+}
+
+// The app takes the connection and answers nothing (it is suspended), or stops after the challenge:
+// a canceled call stops waiting for the sign-in, and its request is not sent.
+#[test]
+fn a_call_canceled_during_the_sign_in_stops_and_sends_nothing() {
+    for answered in [0, 1] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut window = Window::new(listener.local_addr().unwrap().port(), TOKEN.into());
+        let (waiting, asked) = mpsc::channel();
+        let app = std::thread::spawn(move || leave_sign_in_unanswered(&listener, answered, &waiting));
+        let e = cancel::scope(&canceled_after(asked), None, || window.call("engine.execute", edit(1))).unwrap_err();
+        assert!(e.contains("canceled") && e.contains("nothing was sent"), "answered {answered}: {e}");
+        assert!(!window.is_usable(), "answered {answered}");
+        let sent = app.join().unwrap();
+        assert_eq!(sent.lines().count(), answered + 1, "{sent}");
+        assert!(sent.contains(CHALLENGE_METHOD) && !sent.contains("engine.execute"), "{sent}");
+    }
+}
+
+// An app that doesn't answer the sign-in in the time given for it is reported, without a cancel.
+#[test]
+fn a_sign_in_the_window_does_not_answer_ends_in_time() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut window = Window::new(listener.local_addr().unwrap().port(), TOKEN.into());
+    window.set_sign_in_timeout(Duration::ZERO);
+    let (waiting, _asked) = mpsc::channel();
+    let app = std::thread::spawn(move || leave_sign_in_unanswered(&listener, 0, &waiting));
+    let e = window.call("engine.execute", edit(1)).unwrap_err();
+    assert!(e.contains("did not answer in time") && e.contains("nothing was sent"), "{e}");
+    let sent = app.join().unwrap();
+    assert!(sent.contains(CHALLENGE_METHOD) && !sent.contains("engine.execute"), "{sent}");
+}
+
+// A canceled step drops the connection of an atomic batch. The batch still signs in again to close
+// its undo group, so later edits don't join it, and a call canceled before it signs in opens nothing.
+#[test]
+fn a_canceled_atomic_batch_still_closes_its_undo_group() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut window = Window::new(listener.local_addr().unwrap().port(), TOKEN.into());
+    let (waiting, asked) = mpsc::channel();
+    let app = std::thread::spawn(move || {
+        let mut end = AppEnd::accept(&listener);
+        let begin = end.request();
+        end.answer(&begin, "");
+        let step = end.request();
+        waiting.send(()).unwrap();
+        // Until the canceled step closed the connection.
+        let after_step = end.rest();
+        let close = AppEnd::accept(&listener).request();
+        listener.set_nonblocking(true).unwrap();
+        let commands = [begin, step, close].map(|r| r["params"]["command"].clone());
+        (commands, after_step, listener)
+    });
+    window.connect().unwrap();
+    // The call that closes the group has longer to sign in than the others.
+    window.set_sign_in_timeout(Duration::ZERO);
+    let token = canceled_after(asked);
+    let steps = json!({"atomic": true, "steps": [{"id": "shape.rectangle", "params": {"width": 1}}]});
+    let r = cancel::scope(&token, None, || crate::tools::call_tool(&mut window, "command_batch", &steps));
+    assert!(r.is_error, "{:?}", r.content);
+    let (commands, after_step, listener) = app.join().unwrap();
+    assert_eq!(commands, ["edit.undoGroup.begin", "shape.rectangle", "edit.undoGroup.end"]);
+    assert_eq!(after_step, "");
+
+    let e = cancel::scope(&token, None, || window.call("engine.execute", edit(2))).unwrap_err();
+    assert!(e.contains("canceled") && e.contains("nothing was sent"), "{e}");
+    assert!(listener.accept().is_err_and(|e| e.kind() == ErrorKind::WouldBlock), "a canceled call connected");
+}
+
+// The same through plain `mcp`, which connects to a window to find it, and signs in to one it has not
+// used yet.
+#[test]
+fn a_canceled_call_looks_for_the_window_only_to_close_an_undo_group() {
+    let dir = TempFolder::new("agents-canceled");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    publish(&dir, listener.local_addr().unwrap().port());
+    let mut b = live(&dir, |_| true, settings_headless, dir.file("Agents"));
+    let token = CancelToken::new();
+    token.cancel();
+    let mut canceled_call = |params| cancel::scope(&token, None, || b.call("engine.execute", params));
+    let e = canceled_call(edit(1)).unwrap_err();
+    assert!(e.contains(SIGN_IN_CANCELED) && e.contains("nothing was sent"), "{e}");
+    assert!(listener.accept().is_err_and(|e| e.kind() == ErrorKind::WouldBlock), "a canceled call connected");
+
+    publish(&dir, fake_window(TOKEN).0);
+    // Sent, whether or not the reply comes before the call stops waiting for it.
+    if let Err(e) = canceled_call(json!({"command": "edit.undoGroup.end", "params": {}})) {
+        assert!(e.contains("the app may still finish"), "{e}");
+    }
+}
+
+// A session without a window has none to look for: a canceled call runs to its next checkpoint there.
+#[test]
+fn a_canceled_call_still_reaches_the_headless_session() {
+    let dir = TempFolder::new("agents-canceled-headless");
+    let mut b = live(&dir, |_| false, settings_error, dir.file("Agents"));
+    b.call("document.inspect", json!({})).unwrap();
+    let token = CancelToken::new();
+    token.cancel();
+    let r = cancel::scope(&token, None, || b.call("document.inspect", json!({})));
+    assert!(r.is_ok(), "{r:?}");
+}
+
+/// An edit longer than the buffers between the two ends of a connection hold.
+fn long_edit() -> Value {
+    json!({"command": "shape.rectangle", "params": {"name": "x".repeat(32 << 20)}})
+}
+
+// The app reads nothing after the sign-in: a canceled call stops waiting for it to take the rest of a
+// long request.
+#[test]
+fn a_call_canceled_while_the_window_does_not_read_it_stops() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut window = Window::new(listener.local_addr().unwrap().port(), TOKEN.into());
+    let (done, held) = mpsc::channel::<()>();
+    let app = std::thread::spawn(move || {
+        let end = AppEnd::accept(&listener);
+        let _ = held.recv_timeout(WAIT);
+        drop(end);
+    });
+    window.connect().unwrap();
+    let token = CancelToken::new();
+    token.cancel();
+    let e = cancel::scope(&token, None, || window.call("engine.execute", long_edit())).unwrap_err();
+    assert!(e.contains("cancelled"), "{e}");
+    assert!(!window.is_usable(), "the rest of the request can't follow on this connection");
+    done.send(()).ok();
+    app.join().unwrap();
+}
+
+// A request the app takes in parts arrives whole, and the connection goes on.
+#[test]
+fn a_long_request_reaches_the_window_whole() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut window = Window::new(listener.local_addr().unwrap().port(), TOKEN.into());
+    let app = std::thread::spawn(move || {
+        let mut end = AppEnd::accept(&listener);
+        let long = end.request();
+        writeln!(end.out, "{}", json!({"id": long["id"], "ok": true, "result": "long"})).unwrap();
+        let next = end.request();
+        end.answer(&next, "");
+        long["params"] == long_edit()
+    });
+    assert_eq!(window.call("engine.execute", long_edit()), Ok(json!("long")));
+    assert_eq!(window.call("engine.execute", edit(2)), Ok(edit(2)));
+    assert!(app.join().unwrap(), "the long request changed on the way");
+}
+
+// The app refuses a too long request after its first part and closes the connection, so the client's
+// write fails: the call still reports the app's reason. (Windows drops what a reset connection held.)
+#[cfg(unix)]
+#[test]
+fn a_refusal_that_ends_the_write_reports_the_reason() {
+    let why = "request exceeds 1048576 bytes";
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut window = Window::new(listener.local_addr().unwrap().port(), TOKEN.into());
+    let app = std::thread::spawn(move || {
+        let mut end = AppEnd::accept(&listener);
+        assert!(!end.reader.fill_buf().unwrap().is_empty());
+        // In one write: the reset drops a part the system still holds back.
+        end.out.write_all(format!("{}\n", json!({"id": null, "ok": false, "error": why})).as_bytes()).unwrap();
+    });
+    let e = window.call("engine.execute", long_edit()).unwrap_err();
+    assert!(e.contains(why) && e.contains("nothing was run"), "{e}");
+    assert!(!e.contains("may or may not have run"), "{e}");
+    app.join().unwrap();
 }
 
 // A request the app read and never answered may have run: it is reported and not sent again, and the
