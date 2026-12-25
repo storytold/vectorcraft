@@ -1296,7 +1296,8 @@ fn a_fill_and_a_stroke_blend_as_their_group_does() {
     assert_eq!(found, [(Normal, vec![Normal, Multiply])]);
 }
 
-/// `bytes` opened by an import of at most `limit` objects.
+/// `bytes` opened by an import of at most `limit` objects, and a quarter as many more that only mask
+/// objects one by one.
 fn read_within(limit: usize, bytes: &[u8]) -> ImportReport {
     let old = crate::import::TEST_MAX_OBJECTS.replace(limit);
     let r = crate::import::read(bytes, &ImportOptions::default());

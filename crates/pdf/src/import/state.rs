@@ -86,8 +86,9 @@ impl Painted {
 pub(super) struct MaskCopy {
     pub(super) objects: usize,
     pub(super) points: usize,
-    /// The points that a copy has of its own from the start: mesh points, bytes of type, and one for each
-    /// subpath. Anchors and the stops of fills and strokes are shared until one of the copies changes.
+    /// The points that a copy has of its own from the start: mesh points, type with the stops of its
+    /// gradients, stops that color an image, one for each subpath and one for each 256 anchors of a path.
+    /// The anchors, and the stops of the fills and strokes of an object, are shared until a copy changes.
     pub(super) unshared: usize,
 }
 

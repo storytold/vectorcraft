@@ -1039,12 +1039,13 @@ mod tests {
         let inner = Arc::new(square(1));
         let shared = Arc::new(Node::group(NodeId(2), vec![masked(3, &inner), masked(4, &inner)]));
         let own = Arc::new(square(5));
-        let mut art = [masked(6, &shared), Arc::new(Node::group(NodeId(7), vec![masked(8, &shared)])), masked(9, &own)];
+        let page = vec![masked(6, &shared), Arc::new(Node::group(NodeId(7), vec![masked(8, &shared)])), masked(9, &own)];
         drop(own);
-        let mut moved = MovedMasks::new();
-        for n in &mut art {
-            shift_art(n, Affine::translate((30.0, 0.0)), &mut moved);
-        }
+        let opened = crate::open_pdf(&pdf(&[PdfPage::new(100.0, 100.0, "")], None), None).unwrap();
+        let mut b = Builder::new(10, Colors::new(&opened.pdf, vec![]), crate::TextAs::default(), false);
+        let mut parts = [(None, page)];
+        assert_eq!(shift_ai_page(&mut parts, &mut b, 0, 30.0, Rect::new(0.0, 0.0, 10.0, 10.0)), 30.0);
+        let [(_, art)] = parts;
         let mask = |n: &Arc<Node>| n.extras().mask.as_deref().cloned().unwrap();
         let first = |n: &Arc<Node>| n.children().and_then(|c| c.first()).cloned().unwrap();
         let (a, b, c) = (mask(&art[0]), mask(&first(&art[1])), mask(&art[2]));

@@ -514,9 +514,9 @@ impl<'p> Builder<'p> {
 
     /// Does the soft mask of the graphics state apply to a fill and a stroke of one path one after the
     /// other, so that it shows? Gives the objects and points it takes to keep the stroke apart: the stroke,
-    /// and for a mask that is not one opacity a copy of it and a group ([`Self::flush_split`]). Straight in a knockout group the stroke replaces the
-    /// fill either way, a type 3 glyph is one object, and a mask that hides or shows all of the stroke lets
-    /// it join the fill.
+    /// and for a mask that is not one opacity a copy of it and a group ([`Self::flush_split`]). Straight in
+    /// a knockout group the stroke replaces the fill either way, a type 3 glyph is one object, and the
+    /// stroke can join the fill under an opaque mask or one that is only black and white.
     fn stroke_split(&self) -> Option<(usize, usize)> {
         if self.open_groups.draws_elements() || self.in_type3_glyph() {
             return None;
@@ -3573,6 +3573,20 @@ mod tests {
             assert_eq!((copy.objects, copy.points), (4, 2 * anchors + 2 + 3));
             // The two subpaths and the three letters.
             assert_eq!(copy.unshared, 2 + 3);
+            // Two objects share a mask counted before, which holds just as many objects as a copy may.
+            let mut counted = HashMap::new();
+            let read = Arc::new(Node::group(b.id(), vec![]));
+            counted.insert(read.id, MaskCopy { objects: MAX_MASKS_IN_MASK, points: 1, unshared: 0 });
+            let masked = |id: NodeId| {
+                let mut n = Node::group(id, vec![]);
+                n.extras_mut().mask = Some(Box::new(OpacityMask { art: Arc::clone(&read), ..OpacityMask::new(Node::group(id, vec![]), true) }));
+                Arc::new(n)
+            };
+            let once = MaskCopy::of(&masked(b.id()), &counted);
+            assert_eq!((once.objects, once.points), (1 + MAX_MASKS_IN_MASK, 1));
+            let children = vec![masked(b.id()), masked(b.id())];
+            let twice = MaskCopy::of(&Node::group(b.id(), children), &counted);
+            assert_eq!((twice.objects, twice.points), (3 + 2 * MAX_MASKS_IN_MASK, usize::MAX));
         });
     }
 
