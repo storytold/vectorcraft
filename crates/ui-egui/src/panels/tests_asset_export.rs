@@ -1091,6 +1091,7 @@ fn a_3d_assets_warnings_stay_when_the_pictures_are_not_written() {
         let (mut app, _, objects) = app(outcome == "web");
         crate::tests::background::with_jobs(&mut app, Arc::new(craft::host::InlineJobs));
         app.session.prefs.background_export = outcome != "foreground";
+        app.services.exists = Some(Arc::new(|p: &str| std::path::Path::new(p).exists()));
         app.services.write_shared = Some(Arc::new(|p, _| Err(format!("{p}: not a new file"))));
         let new_file = crate::testing::new_file_writer();
         app.services.write_new = Some(Arc::new(move |p, b| match (p.ends_with("Flat.png"), outcome) {
@@ -1160,6 +1161,7 @@ fn a_joint_export_cancelled_between_its_halves_leaves_a_newer_status_line() {
         let (mut app, _, objects) = app(false);
         crate::tests::background::threaded(&mut app);
         app.session.prefs.background_export = true;
+        app.services.exists = Some(Arc::new(|p: &str| std::path::Path::new(p).exists()));
         app.services.write_shared = Some(Arc::new(|p, _| Err(format!("{p}: not a new file"))));
         // The worker stops after the mesh's last file until the export is cancelled.
         let (wrote, mesh_written) = mpsc::channel();
