@@ -2918,14 +2918,7 @@ fn art_effects_reach_in(symbols: &SymbolBoxes, n: &Node, culls: bool, baked: boo
 /// or takes away counts too, which leaves more room than needed around an instance whose own box
 /// already holds the effect. Art with hidden members is measured with and without them
 /// ([`reach_past_scaled_art`]).
-fn art_reach_past(
-    symbols: &SymbolBoxes,
-    symbol: &str,
-    overrides: &[SymbolOverride],
-    strokes: f64,
-    [m0, m1, m2, m3]: [f64; 4],
-    culls: bool,
-) -> f64 {
+fn art_reach_past(symbols: &SymbolBoxes, symbol: &str, overrides: &[SymbolOverride], strokes: f64, [m0, m1, m2, m3]: [f64; 4], culls: bool) -> f64 {
     let xf = Affine::new([m0, m1, m2, m3, 0.0, 0.0]);
     let past = |shown: &Node, boxes: &[&Node]| {
         let drawn = if culls { cull_bounds(symbols, shown) } else { unspiked_bounds(symbols, shown) };
