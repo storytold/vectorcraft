@@ -659,8 +659,9 @@ how much there is only once the run has ended.
   Cancel (also Esc) and Continue in Background (`plugin.cancelRuns`, `plugin.hideRuns`). When it is done its result is
   applied as `plugin.run` with the same parameters and objects, as one undo step, unless the document, its
   selection (the picked anchors and segments included) or the plug-in changed meanwhile: then nothing changes, and the
-  status bar says to run it again. On the web it runs in a worker of its own, under the same instruction budget and
-  300 s limit ([The web build](#the-web-build)).
+  status bar says to run it again. A result that is ready while a tool press is held on the canvas waits for the
+  release, and is dropped in the same way if the press or drag changed the document or its selection. On the web it
+  runs in a worker of its own, under the same instruction budget and 300 s limit ([The web build](#the-web-build)).
 - `plugin.run` itself runs a heavy filter where it is called, as it runs any filter: an MCP client waits for it, and
   its `notifications/cancelled` stops it. A script waits for it too: the app draws no frame and
   the script can't be stopped in it until the filter ends.
@@ -676,7 +677,8 @@ one worker for each check and each run (`vectorcraft_plugins::worker` describes 
 - **Installing.** Install Plug-in… and File › Open send the module to a worker, which loads it as the desktop app
   does: its start function, `vc_abi_version` and `vc_manifest` run there. The page then makes the checks that run
   none of the module's code and installs it with the manifest the worker read. A module that fails in the worker is
-  not installed, and the status bar says why. `ui.installPlugin` with module bytes that no worker has checked yet
+  not installed, and the status bar says why. While a tool press is held on the canvas, the install, or the report of
+  its failure, waits for the release, since either may open a dialog. `ui.installPlugin` with module bytes that no worker has checked yet
   returns `{"pending": true}` while the worker checks them, before it is known whether the install needs approval.
   The install then goes on in the app: an approval question, if one is needed, shows in its dialog, and the reply
   to that `ui.installPlugin` does not report it.
