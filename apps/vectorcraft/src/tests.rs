@@ -1023,7 +1023,7 @@ fn help_links_open_through_the_main_windows_link_opener() {
 }
 
 /// The main window's interface takes reduced motion from the system reader it is installed with, also in an X11 window
-/// whose scale carries the desktop's text size, which the interface keeps.
+/// whose scale carries the desktop's text size. The interface keeps that size and sets UI Scaling over it.
 #[test]
 fn the_main_window_follows_the_systems_reduced_motion() {
     use craft::behavior::MotionMode;
@@ -1038,11 +1038,14 @@ fn the_main_window_follows_the_systems_reduced_motion() {
         let windows = Arc::new(craft::window::system::NoWindows);
         let ctx = egui::Context::default();
         craft::ui::install(&ctx, main_window_spec(desktop_shell_info(backend, false), windows, system, |_| Ok(()))).unwrap();
-        let mut app = VectorcraftApp::new(Session::new(), Services::default());
+        let mut session = Session::new();
+        session.execute("prefs.set", &serde_json::json!({"key": "uiScaling", "value": 1.5})).unwrap();
+        let mut app = VectorcraftApp::new(session, Services::default());
         let mut motion = None;
         embed::before_input(&ctx, |out| {
             let input = app.frame_input(out);
             assert_eq!(input.root.scale_choice, ScaleChoice::OverWindow, "the text size stays in the window's scale");
+            assert_eq!(input.root.scale.0, 1.5, "UI Scaling at 1.5");
             motion = Some(input.root.resolved(&ctx).motion);
             input
         });

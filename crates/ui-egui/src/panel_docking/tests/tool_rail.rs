@@ -423,7 +423,11 @@ fn system_contrast_follows_the_systems_setting() {
         h.frames(12);
         assert_eq!(h.app.session.prefs.ui_contrast, "system");
         for on in ["Pencil Tool", "Hide Guides"] {
-            assert_eq!(edged(&h, on), high, "{on} with the system at {asked:?}");
+            if high {
+                assert!(edged(&h, on), "{on} with the system at {asked:?}");
+            } else {
+                assert_eq!(edge_contrast(&h, on), None, "{on} with the system at {asked:?}");
+            }
         }
         assert_eq!(edge_contrast(&h, "Rectangle Tool"), None, "a tool that is not active with the system at {asked:?}");
     }
