@@ -395,14 +395,15 @@ mod tests {
         panel.frame();
         let running = studio(&panel);
         let progress = running.auto_kern.running.as_ref().unwrap().progress.clone();
+        let uid = running.uid.unwrap();
         {
             let mut app = panel.app();
-            app.ui.font_drafts.insert(running.uid.unwrap(), running);
+            app.ui.font_drafts.insert(uid, running);
             app.ui.font_studio = None;
         }
         panel.frame();
         assert!(progress.cancelled());
-        assert!(panel.app().ui.font_drafts.values().all(|draft| draft.auto_kern.running.is_none()));
+        assert!(panel.app().ui.font_drafts[&uid].auto_kern.running.is_none());
     }
 
     #[test]

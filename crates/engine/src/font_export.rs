@@ -1503,7 +1503,7 @@ fn url_path(name: &str) -> String {
 #[derive(serde::Serialize, serde::Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Settings {
-    family: String,
+    pub(crate) family: String,
     #[serde(default)]
     pub(crate) features: Features,
     #[serde(default, rename = "autoSpace")]
