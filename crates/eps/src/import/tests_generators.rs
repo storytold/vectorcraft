@@ -5,7 +5,7 @@
 //! PostScript constructs only.
 
 use craft_geom::{FillRule, Point, Rect};
-use vectorcraft_color::{Color, Paint};
+use vectorcraft_color::{Color, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{ColorMode, Document, Node, NodeKind};
 
 use super::tests::{all, bounds, fill, near, objects, read, stroke};
@@ -1517,4 +1517,157 @@ fn sampled_functions_interpolate_linearly_or_by_cubics() {
     assert!(at(3.0 / 32.0).is_some_and(|v| (v - 0.237).abs() < 0.01), "{cubic:?}");
     assert!(cubic.iter().all(|s| (0.0..=1.0).contains(&s.1)), "{cubic:?}");
     assert!(cubic.iter().any(|s| s.1 == 1.0), "{cubic:?}");
+}
+
+/// A Type 3 radial shading whose start circle is larger than its end circle (`r0 > r1`) uses the
+/// outer circle for its gradient extent and `shading_extent`, places the focal point at the cone
+/// apex when off-center with a non-zero inner radius, and orders stops monotonically from inner
+/// (`t = 1`) to outer (`t = 0`), including stitched hard color transitions.
+#[test]
+fn decreasing_radial_shading_uses_outer_extent_cone_apex_and_monotonic_stops() {
+    // 1. Circle (50, 50, r=30) shrinking to point (50, 50, r=0), unextended.
+    let r = read(
+        "<< /ShadingType 3 /ColorSpace /DeviceRGB /Coords [50 50 30 50 50 0] \
+         /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> shfill",
+    );
+    let n = all(&r.document).into_iter().find(|n| matches!(fill(n), Some(Paint::Gradient(_)))).expect("a gradient fill");
+    let b = bounds(&n);
+    assert!((b.width() - 60.0).abs() < 0.5 && (b.height() - 60.0).abs() < 0.5 && (b.center().x - 50.0).abs() < 0.5, "extent {b:?}");
+    let Some(Paint::Gradient(g)) = fill(&n) else { panic!("expected gradient fill") };
+    let geom = g.geom.as_ref().expect("radial geom");
+    assert!((geom.start.distance(Point::new(50.0, 50.0))) < 1e-4, "start {:?}", geom.start);
+    assert!((geom.end.distance(geom.start) - 30.0).abs() < 1e-4, "radius {:?}", geom.end);
+    assert_eq!(g.gradient.stops.len(), 2);
+    assert!((g.gradient.stops[0].offset - 0.0).abs() < 1e-4 && g.gradient.stops[0].color.to_rgb_uncalibrated()[2] > 0.99);
+    assert!((g.gradient.stops[1].offset - 1.0).abs() < 1e-4 && g.gradient.stops[1].color.to_rgb_uncalibrated()[0] > 0.99);
+
+    // 2. Non-concentric decreasing shading: outer (50, 50, r=40), inner (60, 50, r=10).
+    // Cone apex = (60, 50) + (10, 0) * (10 / 30) = (63.3333..., 50); stops run from 0.25 to 1.0.
+    let r = read(
+        "<< /ShadingType 3 /ColorSpace /DeviceRGB /Coords [50 50 40 60 50 10] \
+         /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> shfill",
+    );
+    let Some(Paint::Gradient(g)) = all(&r.document).into_iter().find_map(|n| fill(&n).cloned()) else { panic!("no gradient") };
+    let geom = g.geom.as_ref().expect("radial geom");
+    assert!((geom.start.distance(Point::new(50.0, 50.0))) < 1e-4, "start {:?}", geom.start);
+    assert!((geom.end.distance(geom.start) - 40.0).abs() < 1e-4, "radius {:?}", geom.end);
+    let focal = geom.focal_point();
+    assert!((focal.x - (60.0 + 10.0 / 3.0)).abs() < 1e-3 && (focal.y - 50.0).abs() < 1e-3, "focal {focal:?}");
+    assert_eq!(g.gradient.stops.len(), 2);
+    assert!((g.gradient.stops[0].offset - 0.25).abs() < 1e-4 && g.gradient.stops[0].color.to_rgb_uncalibrated()[2] > 0.99);
+    assert!((g.gradient.stops[1].offset - 1.0).abs() < 1e-4 && g.gradient.stops[1].color.to_rgb_uncalibrated()[0] > 0.99);
+
+    // 3. Stitched decreasing shading: red on t in [0, 0.5) (outer), blue on t in [0.5, 1] (inner).
+    // In monotonic outer-going order, stops at 0.5 must place blue (inner side) ahead of red (outer side).
+    let r = read(
+        "<< /ShadingType 3 /ColorSpace /DeviceRGB /Coords [50 50 40 50 50 0] \
+         /Function << /FunctionType 3 /Domain [0 1] /Bounds [0.5] /Encode [0 1 0 1] \
+           /Functions [ \
+             << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [1 0 0] /N 1 >> \
+             << /FunctionType 2 /Domain [0 1] /C0 [0 0 1] /C1 [0 0 1] /N 1 >> \
+           ] >> >> shfill",
+    );
+    let Some(Paint::Gradient(g)) = all(&r.document).into_iter().find_map(|n| fill(&n).cloned()) else { panic!("no gradient") };
+    let stops: Vec<(f32, [f32; 3])> = g.gradient.stops.iter().map(|s| (s.offset, s.color.to_rgb_uncalibrated())).collect();
+    assert_eq!(stops.len(), 4, "{stops:?}");
+    assert!((stops[0].0 - 0.0).abs() < 1e-4 && stops[0].1[2] > 0.99, "{stops:?}");
+    assert!((stops[1].0 - 0.5).abs() < 1e-4 && stops[1].1[2] > 0.99, "{stops:?}");
+    assert!((stops[2].0 - 0.5).abs() < 1e-4 && stops[2].1[0] > 0.99, "{stops:?}");
+    assert!((stops[3].0 - 1.0).abs() < 1e-4 && stops[3].1[0] > 0.99, "{stops:?}");
+}
+
+/// The first gradient fill `program` paints, and the bounds of the art it fills.
+fn shaded(program: &str) -> (GradientPaint, Rect) {
+    let r = read(program);
+    let n = all(&r.document).into_iter().find(|n| matches!(fill(n), Some(Paint::Gradient(_)))).expect("a gradient fill");
+    let Some(Paint::Gradient(g)) = fill(&n) else { panic!("{n:?}") };
+    ((**g).clone(), bounds(&n))
+}
+
+/// The coordinates of an axial shading are its two points (`[x0 y0 x1 y1]`), not a radial one's
+/// circles: the gradient runs from the first point to the second.
+#[test]
+fn an_axial_shading_runs_between_its_two_points() {
+    let (g, _) = shaded(
+        "<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [10 20 90 70] \
+         /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> shfill",
+    );
+    let geom = g.geom.expect("a placed gradient");
+    // The document's y runs down from the top of the 100 pt page.
+    assert!(geom.start.distance(Point::new(10.0, 80.0)) < 1e-6, "{geom:?}");
+    assert!(geom.end.distance(Point::new(90.0, 30.0)) < 1e-6, "{geom:?}");
+}
+
+/// The circles of a radial shading come in either order: drawn from its outer circle inwards with
+/// its colors turned around, it gives the gradient and the painted area it gives from its inner
+/// circle outwards.
+#[test]
+fn a_radial_shading_reads_the_same_from_either_circle() {
+    // Red to blue over the first quarter from the inner circle, then green.
+    let outwards = "/Bounds [0.25] /Encode [0 1 0 1] /Functions [ \
+        << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> \
+        << /FunctionType 2 /Domain [0 1] /C0 [0 1 0] /C1 [0 1 0] /N 1 >> ]";
+    let inwards = "/Bounds [0.75] /Encode [0 1 0 1] /Functions [ \
+        << /FunctionType 2 /Domain [0 1] /C0 [0 1 0] /C1 [0 1 0] /N 1 >> \
+        << /FunctionType 2 /Domain [0 1] /C0 [0 0 1] /C1 [1 0 0] /N 1 >> ]";
+    let shade = |from: &str, to: &str, function: &str| {
+        shaded(&format!(
+            "<< /ShadingType 3 /ColorSpace /DeviceRGB /Coords [{from} {to}] \
+             /Function << /FunctionType 3 /Domain [0 1] {function} >> >> shfill"
+        ))
+    };
+    // A point at the center, a point off it, a point outside the circle, and a ring off center.
+    for (inner, outer) in [("50 50 0", "50 50 40"), ("60 50 0", "50 50 40"), ("5 50 0", "60 50 30"), ("60 50 10", "50 50 40")] {
+        let ((a, a_area), (b, b_area)) = (shade(inner, outer, outwards), shade(outer, inner, inwards));
+        let (ga, gb) = (a.geom.expect("a placed gradient"), b.geom.expect("a placed gradient"));
+        assert!(ga.start.distance(gb.start) < 1e-6 && ga.end.distance(gb.end) < 1e-6, "{inner}: {ga:?} {gb:?}");
+        assert!(ga.focal_point().distance(gb.focal_point()) < 1e-6, "{inner}: {ga:?} {gb:?}");
+        assert!(near(a_area, b_area), "{inner}: {a_area:?} {b_area:?}");
+        assert_eq!(a.gradient.stops.len(), 4, "{inner}: {:?}", a.gradient.stops);
+        assert_eq!(b.gradient.stops.len(), 4, "{inner}: {:?}", b.gradient.stops);
+        for (s, t) in a.gradient.stops.iter().zip(&b.gradient.stops) {
+            assert!((s.offset - t.offset).abs() < 1e-5, "{inner}: {s:?} {t:?}");
+            assert!(s.color.to_rgb().iter().zip(t.color.to_rgb()).all(|(x, y)| (x - y).abs() < 1e-3), "{inner}: {s:?} {t:?}");
+        }
+    }
+    // A growing ring off center has its focal point at the apex of its cone too, not at the
+    // center of its inner circle.
+    let (g, _) = shade("60 50 10", "50 50 40", outwards);
+    let focal = g.geom.expect("a placed gradient").focal_point();
+    assert!(focal.distance(Point::new(60.0 + 10.0 / 3.0, 50.0)) < 1e-6, "{focal:?}");
+}
+
+/// A radial shading that extends past the smaller of two circles that don't hold each other colors
+/// the tip of their cone like that circle: it runs along the cone, between the trailing edges of
+/// the start and the end circle. It stays radial when it doesn't extend past its end circle, or
+/// when the smaller circle is inside the larger one but for its rim.
+#[test]
+fn a_radial_shading_extended_to_the_tip_of_its_cone_runs_along_it() {
+    let shade = |coords: &str, extend: &str| {
+        let (g, _) = shaded(&format!(
+            "<< /ShadingType 3 /ColorSpace /DeviceRGB /Coords [{coords}] /Extend [{extend}] \
+             /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> shfill"
+        ));
+        g
+    };
+    for (coords, extend, start, end) in [("30 50 20 60 50 10", "false true", 10.0, 50.0), ("60 50 10 30 50 20", "true true", 70.0, 50.0)] {
+        let g = shade(coords, extend);
+        assert_eq!(g.gradient.kind, GradientKind::Linear, "{coords}");
+        let geom = g.geom.expect("a placed gradient");
+        assert!(geom.start.distance(Point::new(start, 50.0)) < 1e-6 && geom.end.distance(Point::new(end, 50.0)) < 1e-6, "{coords}: {geom:?}");
+        let blue: Vec<(f32, bool)> = g.gradient.stops.iter().map(|s| (s.offset, s.color.to_rgb_uncalibrated()[2] > 0.99)).collect();
+        assert_eq!(blue, [(0.0, false), (1.0, true)], "{coords}");
+    }
+    for (coords, extend) in [("30 50 20 60 50 10", "true false"), ("60 50 10 30 50 20", "true false"), ("30 50 20 49.1 50 1", "false true")] {
+        assert_eq!(shade(coords, extend).gradient.kind, GradientKind::Radial, "{coords} {extend}");
+    }
+    // Its colors stay in the bands the matrix maps them to: here the cone runs up at 45 degrees
+    // and is flattened, and the gradient's vector is square to the flattened bands.
+    let (g, _) = shaded(
+        "[1 0 0 0.5 0 0] concat << /ShadingType 3 /ColorSpace /DeviceRGB /Coords [30 30 20 60 60 10] /Extend [false true] \
+         /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> shfill",
+    );
+    let geom = g.geom.expect("a placed gradient");
+    let (along, band) = (geom.end - geom.start, craft_geom::Vec2::new(1.0, 0.5));
+    assert!(along.hypot() > 1.0 && along.dot(band).abs() < 1e-6, "{geom:?}");
 }

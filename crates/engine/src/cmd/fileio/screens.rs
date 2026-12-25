@@ -570,9 +570,10 @@ fn rows_of(s: &Session, p: &Value, preset: Option<&str>) -> Result<Vec<Row>> {
 /// doesn't read (`{format: png, quality: 80}`), in the wording of a save's note and named as the
 /// request names it (`formats[0].quality`, `settings.png.quality`). The rows and settings the
 /// export writes with are those of `p` (`asked` with a preset or the remembered settings laid
-/// under it). A row's own keys (`scale`, `suffix`…), the keys the export reads for every format
+/// under it). A row's own keys (`ppi`, `scale`, `suffix`…) get none in a row and one in a format's
+/// settings, where the export doesn't use them. The keys the export reads for every format
 /// (`includeArtboardFill`, `richBlack`, `params`) and an artboard choice (the export picks the
-/// artboards) get none, and so does an exporter plug-in's format.
+/// artboards) get none, and neither do the other options of an exporter plug-in's format.
 pub(crate) fn unused_option_notes(asked: &Value, p: &Value) -> Vec<String> {
     let listed = |k: &str| super::FORMATS.iter().filter(|f| f.write).flat_map(|f| f.options).any(|o| o.name == k);
     let own = |k: &str| {
@@ -624,6 +625,13 @@ pub(crate) fn unused_option_notes(asked: &Value, p: &Value) -> Vec<String> {
         // A setting a row reads and doesn't give itself is used. One no row uses is noted when a
         // row doesn't read it, naming the first such row's file.
         for (k, v) in given {
+            // `Row::parse` leaves these out of every format's settings.
+            if ROW_KEYS.contains(&k.as_str()) {
+                if !v.is_null() {
+                    out.push(format!("`settings.{id}.{k}` was not used: only a row of `formats` sets it"));
+                }
+                continue;
+            }
             // A row's own key, null too, replaces the setting.
             let overridden = |row: Option<&Map<String, Value>>| row.is_some_and(|r| r.contains_key(k));
             let used = rows.iter().zip(&unread_by).any(|((_, row), u)| !u.contains(k) && !overridden(*row));
@@ -1012,7 +1020,18 @@ pub(super) fn presets_delete(s: &mut Session, p: &Value) -> Result<Value> {
     if s.prefs.screen_export_presets.len() == before {
         return Err(bad(DELETE, format!("no saved export preset `{name}`")));
     }
+    s.deleted_export_presets.insert(name.to_string());
     Ok(json!({ "deleted": name }))
+}
+
+impl Session {
+    /// Take the names of the saved export presets that `document.exportPresets.delete` (on its own or
+    /// as a step of a batch or an action; a script cannot run it) deleted since the last call. A name is
+    /// listed also when a preset was saved under it again. A frontend that shows which preset is applied
+    /// asks this.
+    pub fn take_deleted_export_presets(&mut self) -> std::collections::BTreeSet<String> {
+        std::mem::take(&mut self.deleted_export_presets)
+    }
 }
 
 /// What `document.exportPresets.export` writes and `document.exportPresets.import` reads.

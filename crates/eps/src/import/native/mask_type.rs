@@ -152,16 +152,16 @@ pub(super) struct MaskType {
 
 impl MaskType {
     /// The objects of `doc`'s layers and of their opacity masks, by id, when one of `slots` is in a mask.
-    pub(super) fn objects_with(&self, slots: impl IntoIterator<Item = NodeId>, doc: &Document) -> HashSet<NodeId> {
-        let mut ids = HashSet::new();
+    pub(super) fn objects_with<'a>(&self, slots: impl IntoIterator<Item = NodeId>, doc: &'a Document) -> HashMap<NodeId, &'a Node> {
+        let mut objects = HashMap::new();
         if slots.into_iter().any(|s| self.filled.contains_key(&s)) {
             for layer in &doc.layers {
                 walk_with_masks(layer, &mut |n| {
-                    ids.insert(n.id);
+                    objects.insert(n.id, n);
                 });
             }
         }
-        ids
+        objects
     }
 
     /// The text objects made that `doc`'s layers still have in their opacity masks, each with its own

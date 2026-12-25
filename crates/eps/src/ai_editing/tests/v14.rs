@@ -113,6 +113,27 @@ fn linked_images_are_embedded() {
     assert_eq!(images_of(&back), want);
 }
 
+/// A linked image with a live Warp is embedded too, so it is a copy of the same linked image written
+/// before it: past the image data limit it is left out whole, as an embedded one is.
+#[test]
+fn a_linked_warped_image_past_the_image_data_limit_is_left_out() {
+    // GUARDS: the copy was looked for among placed files, which version 14 data has none of, and
+    // was written past the limit.
+    let mut doc = photo_doc(|d| linked_warped_photo(d, vec![]));
+    let warped = linked_warped_photo(&mut doc, vec![fx("warp.arc", serde_json::json!({"bend": 40.0}))]);
+    put(&mut doc, warped);
+    let (_, back, warnings) = written(&doc);
+    assert_eq!(back.layers[0].children().unwrap().len(), 2, "{warnings:?}");
+    // Room for the first image's 8 × 8 pixels of three bytes.
+    let was = writer::IMAGE_DATA_LIMIT.with(|l| l.replace(8 * 8 * 3));
+    let (_, back, warnings) = written(&doc);
+    writer::IMAGE_DATA_LIMIT.with(|l| l.set(was));
+    assert!(warnings.iter().any(|w| w == writer::IMAGE_DATA), "{warnings:?}");
+    let art = back.layers[0].children().unwrap();
+    assert_eq!(art.len(), 1);
+    assert!(matches!(art[0].kind, NodeKind::Image(_)), "{:?}", art[0].kind);
+}
+
 /// A stroke's gradient, width profile and Art brush are newer than version 14 or have another form
 /// in it: the stroke is drawn with fills instead, where the newest form keeps it.
 #[test]

@@ -118,6 +118,79 @@ fn control_requests_stay_inside_the_roots() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// Every step of an action that a request plays stays inside the roots, also one that runs after the request: after a
+/// person's OK of a step's dialog, or in a later frame. A step whose dialog a request answers stays inside them too,
+/// when a person plays the action.
+#[test]
+fn the_steps_of_an_action_stay_inside_the_roots_after_the_request() {
+    use crate::panels::actions::{CONTINUE_PLAYBACK, PLAY_AT, PlaybackOptions, PlaybackSpeed, STOP_STEP, tests_support};
+    let (mut app, tx, base) = confined("action-steps");
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let rectangle = json!(["shape.rectangle", {"x": 0, "y": 0, "width": 20, "height": 10}]);
+    let outside = json!(["file.place", {"path": s(base.join("outside/b.svg")), "link": false}]);
+    let stop = json!([STOP_STEP, {"message": "", "allowContinue": true}]);
+    let one = |name: &str, steps: &[&Value], dialogs: &[usize]| json!({"name": name, "steps": steps, "dialog_steps": dialogs});
+    app.ui.actions = action_list(json!([{"name": "set", "actions": [
+        one("dialog", &[&rectangle, &outside], &[0]),
+        one("paced", &[&rectangle, &outside], &[]),
+        one("answered", &[&outside, &rectangle], &[0]),
+        one("continued", &[&stop, &rectangle, &outside], &[]),
+    ]}]));
+    let play = |action: usize| json!({"set": 0, "action": action});
+    let refused = |text: &str| assert!(text.contains("outside the read root"), "{text}");
+    let objects = |app: &VectorcraftApp| app.session.active().unwrap().doc.node_count();
+
+    let r = request(&mut app, &tx, "engine.execute", json!({"command": PLAY_AT, "params": play(0)}));
+    assert_eq!(r["result"]["atDialog"], true, "{r}");
+    let before = objects(&app);
+    let top = open_dialogs(&app).pop().expect("the step's dialog").id;
+    answer_dialog(&mut app, top, &[], true);
+    refused(&app.ui.status);
+    assert_eq!(objects(&app), before + 1, "only the rectangle");
+    assert!(app.ui.action_playing.is_none());
+
+    app.ui.status.clear();
+    app.ui.action_playback = PlaybackOptions { speed: PlaybackSpeed::Step, ..Default::default() };
+    let r = request(&mut app, &tx, "engine.execute", json!({"command": PLAY_AT, "params": play(1)}));
+    assert_eq!(r["result"]["pending"], 1, "{r}");
+    // The first frame shows the step before, and the next one runs the step after it.
+    let play_on = |app: &mut VectorcraftApp| {
+        app.ui.status.clear();
+        tests_support::frame(app, 0.0);
+        tests_support::frame(app, 0.0);
+        refused(&app.ui.status);
+        assert!(app.ui.action_playing.is_none());
+    };
+    play_on(&mut app);
+
+    // A request that lets a person's action play on, at a step's dialog or at a stop, confines the steps after it.
+    app.run(PLAY_AT, play(0)).unwrap();
+    assert_eq!(request(&mut app, &tx, "ui.dialog.confirm", json!({}))["ok"], true);
+    // The window's next pass closes the dialog whose OK the app accepted. Until then no other dialog of a playback opens.
+    let accepted = open_dialogs(&app).pop().expect("the accepted dialog, which the next pass closes").id;
+    answer_dialog(&mut app, accepted, &[], true);
+    assert!(open_dialogs(&app).is_empty(), "the accepted dialog closed");
+    play_on(&mut app);
+    app.run(PLAY_AT, play(3)).unwrap();
+    let r = request(&mut app, &tx, "engine.execute", json!({"command": CONTINUE_PLAYBACK, "params": {}}));
+    assert_eq!(r["result"]["pending"], 1, "{r}");
+    play_on(&mut app);
+    // Continue in the stop's message box, as a request presses it, does the same.
+    app.run(PLAY_AT, play(3)).unwrap();
+    assert_eq!(request(&mut app, &tx, "ui.dialog.confirm", json!({"choice": "proceed"}))["ok"], true);
+    play_on(&mut app);
+
+    app.ui.action_playback = PlaybackOptions::default();
+    app.run(PLAY_AT, play(2)).unwrap();
+    let r = request(&mut app, &tx, "ui.dialog.confirm", json!({}));
+    refused(r["error"].as_str().expect("the request's OK is refused"));
+    let before = objects(&app);
+    let top = open_dialogs(&app).pop().expect("the dialog stays open").id;
+    answer_dialog(&mut app, top, &[], true);
+    assert!(objects(&app) > before + 1, "the person's OK places the file and draws the rectangle: {}", app.ui.status);
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// `app.save` (MCP's `save_file`) writes a native file with the save options it is given, without
 /// asking for them.
 #[test]
@@ -623,6 +696,7 @@ fn control_render_draws_the_trace_view_with_trace_views() {
     let result = pixels(&request(&mut app, &tx, "ui.render", json!({}))["result"]["pngBase64"]);
     let (beside, middle) = (view.get_pixel(10, 10).0, view.get_pixel(50, 50).0);
     assert!(beside[0] < 200 && beside[2] > 245, "the source image beside the disc: {beside:?}");
+    // test-lint: allow all-unguarded a pixel always has three color channels
     assert!(middle[..3].iter().all(|&c| c < 60), "the disc: {middle:?}");
     assert_eq!(result.get_pixel(10, 10).0, [255; 4], "the tracing result on white");
     let _ = std::fs::remove_dir_all(base);
