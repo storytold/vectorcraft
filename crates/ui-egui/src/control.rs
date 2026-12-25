@@ -135,6 +135,12 @@ fn ok(v: Value) -> Reply {
 pub(crate) fn err(e: impl std::fmt::Display) -> Reply {
     Reply::from_result(Err(e.to_string()))
 }
+/// How the error of a request that stopped with a panic starts.
+pub(crate) const INTERNAL_ERROR: &str = "internal error: ";
+/// The reply to a request that stopped with the panic `msg`.
+pub(crate) fn panicked(msg: &str) -> Reply {
+    err(format!("{INTERNAL_ERROR}{msg} (please report this bug)"))
+}
 fn wrap(r: Result<Value, String>) -> Reply {
     Reply::from_result(r)
 }
@@ -1372,7 +1378,7 @@ fn handle_observed(app: &mut VectorcraftApp, ctx: &egui::Context, req: &ControlR
         Ok(reply) => reply,
         Err(msg) => {
             app.session.set_replaying(false);
-            err(format!("internal error: {msg} (please report this bug)"))
+            panicked(&msg)
         }
     };
     let mut reply = match reply {
@@ -1697,9 +1703,9 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
         "ui.inspect" => ok(inspect(app, ctx)),
         "ui.docking" => ok(crate::panel_docking::inspect(app, ctx)),
         // A request that stops with a panic quoting the status text, after clearing the Color Guide's
-        // limit with `forget`.
+        // limit with `forget`. The second name is taken for a dialog request.
         #[cfg(test)]
-        "test.panic" => {
+        "test.panic" | "ui.dialog.testPanic" => {
             if p.get("forget").and_then(Value::as_bool) == Some(true) {
                 app.ui.color_guide_limit.clear();
             }
@@ -1795,7 +1801,8 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             let mut held_set = None;
             let reply = dialogs.with(|host| {
                 // A Color Picker refuses OK when its Recolor Artwork row, Effect Gallery layer or 3D color row changed while
-                // it was open. Missing Fonts refuses a download that can't start.
+                // it was open. Missing Fonts refuses a download that can't start and a document's Fonts folder that can't be
+                // read.
                 if method == "ui.dialog.confirm"
                     && let Err(reason) = crate::dialogs::color_picker::check_confirm(app, host, &params)
                         .and_then(|()| crate::dialogs::missing_fonts::check_confirm(app, host, &params))
@@ -1878,6 +1885,9 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
                 }
             });
             app.held_set = held_set;
+            // Continue in a stop's message box plays on here, where the steps left keep to the request's file access. The
+            // frame's dialog pump runs outside the request.
+            crate::dialogs::actions::take_stop_answer(app);
             reply.unwrap_or_else(|| err(format!("unknown method `{method}`")))
         }
         "ui.resize" => {
@@ -2206,8 +2216,7 @@ fn pointer_events_inner(app: &mut VectorcraftApp, ctx: &egui::Context, p: &Value
                     other => return Err(format!("unknown pointer kind `{other}`")),
                 };
                 PointerEvent::json_check(e)?;
-                let at = |k: &str| crate::menus::opt_number(e, k).map(|n| n.unwrap_or(0.0));
-                Ok((kind, at("x")?, at("y")?, packet_mods(e.get("mods"))?.unwrap_or(base)))
+                Ok((kind, PointerEvent::json_position(e)?, packet_mods(e.get("mods"))?.unwrap_or(base)))
             })
             .collect::<Result<Vec<_>, String>>()
     });
@@ -2228,21 +2237,21 @@ fn pointer_events_inner(app: &mut VectorcraftApp, ctx: &egui::Context, p: &Value
         Ok(held) => held,
         Err(e) => return err(e),
     };
-    for ((e, backquote), (kind, x, y, mods)) in events.iter().zip(held).zip(read) {
+    for ((e, backquote), (kind, at, mods)) in events.iter().zip(held).zip(read) {
         let screen = screen(e);
         if rotating {
-            if let Err(e) = rotate_view_pointer(app, kind, craft_geom::Point::new(x, y), screen, mods.shift) {
+            if let Err(e) = rotate_view_pointer(app, kind, at, screen, mods.shift) {
                 return err(e);
             }
             continue;
         }
         let pos = if screen {
             match canvas {
-                Some(canvas) => canvas.to_doc(egui::pos2(x as f32, y as f32)),
+                Some(canvas) => canvas.to_doc(egui::pos2(at.x as f32, at.y as f32)),
                 None => return err("no canvas yet"),
             }
         } else {
-            craft_geom::Point::new(x, y)
+            at
         };
         // A tilt given in screen axes leans the same way on the page as on the screen.
         let pen = PointerEvent::json_pen(e).map(|q| match &canvas {

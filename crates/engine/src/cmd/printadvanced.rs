@@ -16,9 +16,10 @@ use vectorcraft_doc::marks::outset;
 use vectorcraft_doc::overprint::{DiscardWhite, clear_overprints, darken_overprints};
 use vectorcraft_doc::symbol_overrides::repaints;
 use vectorcraft_doc::{
-    CharStyle, Document, ImageBlob, ImageObject, InlineBounds, Knockout, LayerColor, MAX_INLINE_DEPTH, Node, NodeKind, SymbolBoxes, TextObject, live,
+    CharStyle, Document, ImageBlob, ImageObject, InlineBounds, InlinePlacement, Knockout, LayerColor, MAX_INLINE_DEPTH, Node, NodeKind, SymbolBoxes,
+    TextObject, live,
 };
-use vectorcraft_pdf::{OutputMode, PrintOverprints, PrintSettings};
+use vectorcraft_pdf::{DocumentColors, OutputMode, PrintOverprints, PrintSettings};
 use vectorcraft_render::{AntiAlias, RenderOptions, effects};
 use vectorcraft_text::{FontDb, decorations, layout};
 
@@ -44,7 +45,7 @@ pub(crate) fn flattener(cmd: &str, set: &PrintSettings, saved: &[FlattenerPreset
 /// `rich_black`: Appearance of Black › Printing / Exporting › Output All Blacks as Rich Black.
 #[cfg(test)]
 pub(crate) fn prepare(cmd: &str, doc: &Document, set: &PrintSettings, saved: &[FlattenerPreset], rich_black: bool) -> Result<Option<Document>> {
-    prepare_noting(cmd, doc, set, saved, rich_black, false, &mut PreparedNotes::default())
+    prepare_noting(cmd, doc, set, saved, rich_black, Some(DocumentColors::Profile), &mut PreparedNotes::default())
 }
 
 /// What [`prepare_noting`] reports about the art it prepares for printing.
@@ -62,15 +63,15 @@ pub(crate) struct PreparedNotes {
 /// ([`vectorcraft_pdf::printed_document_noting`]), and the note on an image that couldn't be
 /// decoded and is missing from an image Print as Bitmap or the flattener makes where it shows on
 /// the printed sheets. When the sheets can't be laid out, a decode failure anywhere counts.
-/// `postscript`: the job prints PostScript, which prints the document's colors without the printer
-/// profile.
+/// `colors`: how a PDF job writes a CMYK document's colors without a printer profile; `None` for a
+/// PostScript job, which prints the document's colors and takes no printer profile.
 pub(crate) fn prepare_noting(
     cmd: &str,
     doc: &Document,
     set: &PrintSettings,
     saved: &[FlattenerPreset],
     rich_black: bool,
-    postscript: bool,
+    colors: Option<DocumentColors>,
     output: &mut PreparedNotes,
 ) -> Result<Option<Document>> {
     let composite = set.output.mode == OutputMode::Composite;
@@ -105,8 +106,8 @@ pub(crate) fn prepare_noting(
     }
     // Composite overprints that were discarded or simulated aren't preserved either.
     o.preserve_overprints &= !composite || set.advanced.overprints == PrintOverprints::Preserve;
-    o.converts_process = !vectorcraft_pdf::prints_process_numbers(&printed, set, postscript);
-    o.converted_spots = vectorcraft_pdf::spots_printed_as_process(&printed, set);
+    o.converts_process = !vectorcraft_pdf::prints_process_numbers(&printed, set, colors);
+    o.converted_spots = vectorcraft_pdf::spots_printed_as_process(&printed, set, colors);
     // Artboard sheets don't depend on the art. With artboards ignored the sheets follow the art's
     // bounds, which flattening can change: a damaged image is then checked again on the new sheets.
     let pages = vectorcraft_pdf::preview(&printed, set).ok().map(|pv| super::print::areas(&pv));
@@ -516,7 +517,7 @@ impl<'a> CharacterOutlines<'a> {
                 node,
                 rows,
                 |nodes| self.charge(nodes),
-                |art, xf| self.place_inline(art, xf, depth, inline_depth, rows),
+                |art, placement| self.place_inline(art, placement, depth, inline_depth, rows),
             )?,
             NodeKind::SymbolInstance { symbol, xf } => self.place_instance(node, symbol, *xf, depth, inline_depth)?,
             NodeKind::Blend { .. } => {
@@ -556,7 +557,7 @@ impl<'a> CharacterOutlines<'a> {
     fn place_inline(
         &self,
         art: &Node,
-        xf: Affine,
+        placement: InlinePlacement,
         depth: OutlineDepth,
         inline_depth: u32,
         rows: &effects::InstanceRowEffects,
@@ -577,7 +578,7 @@ impl<'a> CharacterOutlines<'a> {
         let depth = OutlineDepth { clip_groups: None, ..depth };
         let mut placed = art.clone();
         placed.visible = true;
-        placed.transform(xf, true);
+        placement.place(&mut placed);
         self.with_row_transfer(depth, inline_depth + 1, |reserve, outline| {
             self.row_effects.transfer_inline(rows, &mut placed, reserve, outline).then_some(())
         })?;
@@ -607,7 +608,7 @@ impl<'a> CharacterOutlines<'a> {
             // pieces came from character strokes so they still take the instance's stroke effects.
             let result = if clipping {
                 // Clip geometry is independent of the text artwork's drawing limit.
-                self.charge(1).map(|()| effects::outline_clip_glyphs(node, Some(self.inline_bounds)))
+                effects::clipping_type_art(node, self.inline_bounds, |nodes| self.charge(nodes))
             } else if depth.remaining == 0 {
                 self.check_outline_depth(node, depth, inline_depth).map(|()| None)
             } else {

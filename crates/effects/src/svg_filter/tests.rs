@@ -278,8 +278,7 @@ fn middle(data: &[u8], w: usize) -> (Point, f64) {
 #[test]
 fn a_coarse_filter_in_a_stretched_user_space_draws_the_art_in_its_place() {
     let w = 200;
-    // Two units: resvg moves by whole pixels, rounded down.
-    let shift = r#"<filter id="Shift" x="-1" y="-1" width="3" height="3"><feOffset dx="2.1"/></filter>"#;
+    let shift = r#"<filter id="Shift" x="-1" y="-1" width="3" height="3"><feOffset dx="2"/></filter>"#;
     let (sin, cos) = 0.5f64.sin_cos();
     for axes in [[1.0, 0.0, 0.0, 1.25], [0.5, 0.0, 0.0, 1.0], [cos, sin, -sin, cos], [1.0, 0.0, 0.4, 1.0]] {
         for at in 60..70 {
@@ -361,6 +360,227 @@ fn a_coarse_filter_in_a_turned_view_is_cut_at_its_region() {
         assert!(after.distance(center) < 0.5, "{xml}: drawn around {after:?}");
         assert!((drawn / pixels - 1.0).abs() < 0.05, "{xml}: {drawn} pixels");
     }
+}
+
+/// In a view turned by one degree, a flood on coarser pixels fills all of its square, whether the
+/// square is the filter's region or the flood's own subregion.
+#[test]
+fn a_coarse_filter_in_a_slightly_turned_view_reaches_its_far_edges() {
+    let w = 56;
+    let turned = Affine::rotate(1f64.to_radians()) * Affine::scale(0.25) * Affine::translate((-28.0, -28.0));
+    // Its box in the view is just under four coarse pixels wide and starts near the end of one, so
+    // it ends in the fifth.
+    let (from, size) = (-2.06, 3.9);
+    let square = format!(r#"x="{from}" y="{from}" width="{size}" height="{size}""#);
+    let center = turned.inverse() * Point::new(from + 0.5 * size, from + 0.5 * size);
+    for (region, own) in [(square.as_str(), ""), (r#"x="-6" y="-6" width="12" height="12""#, square.as_str())] {
+        let xml = format!(r##"<filter id="F" filterUnits="userSpaceOnUse" {region}><feFlood flood-color="#ff0000" {own}/></filter>"##);
+        let mut data = image(w, w, |_, _| [0, 0, 255, 255]);
+        filter(json!({ "xml": xml })).apply(&mut data, w, w, &PixelSpace { to_doc: turned, ..space(w, w, 0.25, 1.0) });
+        let (after, drawn) = middle(&data, w);
+        assert!(after.distance(center) < 0.2, "{xml}: drawn around {after:?}, not {center:?}");
+        // Four view pixels a unit.
+        let pixels = 16.0 * size * size;
+        assert!((drawn / pixels - 1.0).abs() < 0.03, "{xml}: {drawn} pixels, not {pixels}");
+    }
+}
+
+/// The subregion of the last primitive cuts the result at the view's pixels, as the filter's region
+/// does: on pixels four times as coarse, a flood over 11 to 17 fills those columns and no others.
+/// One that lies past the region leaves nothing.
+#[test]
+fn a_coarse_filter_is_cut_at_its_last_primitives_subregion() {
+    let w = 32;
+    let run = |region: &str, own: &str, axes: serde_json::Value| {
+        let xml = format!(
+            r##"<filter id="F" filterUnits="userSpaceOnUse" y="0" height="8" {region}><feFlood flood-color="#ff0000" y="0" height="8" {own}/></filter>"##
+        );
+        let mut data = image(w, w, |_, _| [0, 0, 255, 255]);
+        filter(json!({ "xml": xml, "axes": axes })).apply(&mut data, w, w, &space(w, w, 0.25, 1.0));
+        [10, 11, 16, 17].map(|x| at(&data, w, x, 16)[3])
+    };
+    let whole = r#"x="0" width="8""#;
+    for (region, own, axes) in [
+        (whole, r#"x="2.75" width="1.5""#, json!(null)),
+        (whole, r#"x="1.375" width="0.75""#, json!([2, 0, 0, 1])),
+        (r#"x="2.75" width="4""#, r#"x="1" width="3.25""#, json!(null)),
+    ] {
+        let [before, first, last, after] = run(region, own, axes);
+        assert!(first > 250 && last > 250, "{region}, {own}: the first and the last column ({first}, {last})");
+        assert!(before < 5 && after < 5, "{region}, {own}: the columns beside it ({before}, {after})");
+    }
+    assert_eq!(run(r#"x="0" width="2""#, r#"x="3" width="2""#, json!(null)), [0; 4]);
+}
+
+/// usvg stops at a primitive whose subregion has no size, so the result is the one before it: the
+/// subregion of the last primitive doesn't cut it.
+#[test]
+fn a_last_primitive_that_is_not_read_cuts_nothing() {
+    let cut = |primitives: &str| filter(json!({ "xml": format!(r#"<filter id="F">{primitives}</filter>"#) })).cut;
+    let own = r#"<feFlood x="1" width="2"/>"#;
+    assert_eq!(cut(&format!("<feFlood/>{own}")), [Some((1.0, 3.0)), None]);
+    assert_eq!(cut(&format!(r#"<feFlood/><feFlood x="1" width="0"/>{own}"#)), [None; 2]);
+    assert_eq!(cut(r#"<feOffset x="1" width="2"/>"#), [None; 2], "resvg doesn't cut an offset");
+    assert_eq!(cut(&format!(r#"{own}<feMergeNode x="4" width="2"/>"#)), [Some((1.0, 3.0)), None], "usvg skips what is no primitive");
+    assert_eq!(cut(&format!(r#"<feFlood/><feMergeNode x="1" width="0"/>{own}"#)), [None; 2], "but stops at one without a size");
+}
+
+/// The primitives whose subregion an `feTile` repeats: by the name of a result, its own or the one
+/// usvg gives it, by the order of the primitives, and through an offset. Others are none.
+#[test]
+fn a_tile_repeats_the_subregion_of_its_input() {
+    let of = |primitives: &str| {
+        let xml = format!(r#"<filter id="F">{primitives}</filter>"#);
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        tiled(&primitives_of(doc.root_element()))
+    };
+    assert_eq!(of(r#"<feFlood result="a"/><feFlood/><feTile in="a"/>"#), [true, false, false]);
+    assert_eq!(of(r#"<feFlood/><feFlood/><feTile in="result1"/>"#), [true, false, false]);
+    assert_eq!(of("<feFlood/><feFlood/><feTile/>"), [false, true, false]);
+    assert_eq!(of(r#"<feFlood/><feFlood/><feTile in="unknown"/>"#), [false, true, false], "read as the one before it");
+    assert_eq!(of("<feFlood/><feOffset/><feTile/>"), [true, true, false]);
+    assert_eq!(of(r#"<feFlood/><feTile in="SourceGraphic"/>"#), [false, false]);
+}
+
+/// On coarser pixels, the subregion of a primitive before the last one is drawn within half of one
+/// of them of its place, wherever its sides fall.
+#[test]
+fn a_coarse_primitive_is_drawn_within_half_a_pixel_of_its_subregion() {
+    let w = 32;
+    for from in [2.0, 2.125, 2.375, 2.625, 2.75, 2.875] {
+        let xml = format!(
+            r##"<filter id="F" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8"><feFlood flood-color="#ff0000" x="{from}" y="0" width="1.5" height="8" result="f"/><feMerge><feMergeNode in="f"/></feMerge></filter>"##
+        );
+        let mut data = image(w, w, |_, _| [0, 0, 255, 255]);
+        filter(json!({ "xml": xml })).apply(&mut data, w, w, &space(w, w, 0.25, 1.0));
+        // Four view pixels a unit: half a coarse pixel is two of them.
+        let (after, place) = (middle(&data, w).0.x, 4.0 * (from + 0.75));
+        assert!((after - place).abs() < 2.1, "from {from}: drawn around {after}, not {place}");
+    }
+}
+
+/// A primitive as wide as what the result is cut to fills it, whether the filter's region or the
+/// last primitive's subregion cuts it: its sides there are not moved to the nearest coarse pixel,
+/// which would leave the edges clear.
+#[test]
+fn a_coarse_primitive_as_large_as_the_result_fills_it() {
+    let w = 32;
+    let (sides, whole) = (r#"x="2.75" y="0" width="1.5" height="8""#, r#"x="0" y="0" width="8" height="8""#);
+    for (region, own) in [(sides, ""), (whole, sides)] {
+        let xml = format!(
+            r##"<filter id="F" filterUnits="userSpaceOnUse" {region}><feFlood flood-color="#ff0000" {sides} result="f"/><feMerge {own}><feMergeNode in="f"/></feMerge></filter>"##
+        );
+        let mut data = image(w, w, |_, _| [0, 0, 255, 255]);
+        filter(json!({ "xml": xml })).apply(&mut data, w, w, &space(w, w, 0.25, 1.0));
+        let [first, last] = [11, 16].map(|x| at(&data, w, x, 16)[3]);
+        assert!(first > 250 && last > 250, "{xml}: the first and the last column ({first}, {last})");
+    }
+}
+
+/// When a primitive has a length in percent, which is not read here, the result is not cut to the
+/// last primitive's subregion at the view's pixels. In a turned view that subregion then stays as
+/// it is: 4 units wide, not grown by the coarse pixels that such a cut would take off again.
+#[test]
+fn a_coarse_subregion_that_does_not_cut_the_result_is_not_grown() {
+    let w = 56;
+    let turned = Affine::rotate(1f64.to_radians()) * Affine::scale(0.25) * Affine::translate((-28.0, -28.0));
+    let run = |width: &str| {
+        let xml = format!(
+            r##"<filter id="F" filterUnits="userSpaceOnUse" x="-6" y="-6" width="12" height="12"><feFlood flood-color="#ff0000" x="-6" y="-6" width="{width}" height="12" result="f"/><feMerge x="-2" y="-2" width="4" height="4"><feMergeNode in="f"/></feMerge></filter>"##
+        );
+        let mut data = image(w, w, |_, _| [0, 0, 255, 255]);
+        filter(json!({ "xml": xml })).apply(&mut data, w, w, &PixelSpace { to_doc: turned, ..space(w, w, 0.25, 1.0) });
+        middle(&data, w).1
+    };
+    // 16 view pixels a side. The upright box around it takes at most a coarse pixel more, 20.
+    let (cut, uncut) = (run("12"), run("100%"));
+    assert!((cut / 256.0 - 1.0).abs() < 0.03, "cut at the view's pixels: {cut}");
+    assert!((256.0 * 0.9..=400.0 * 1.05).contains(&uncut), "cut at the coarse pixels: {uncut}");
+}
+
+/// The subregions of a filter in a view turned a quarter or a half turn go to the lines between the
+/// pixels that they lie nearest to, as in an unturned one.
+#[test]
+fn subregions_go_to_the_nearest_lines_in_any_upright_view() {
+    let whole = (0.0, 20.0);
+    // Each side is written a quarter of a pixel inside its line.
+    let lines = |sides: (f64, f64), cut: (f64, f64), lines: Lines, map: (f64, f64)| {
+        let (lo, hi) = on_lines(sides, cut, lines, map);
+        ((lo - 0.25).round(), (hi + 0.25).round())
+    };
+    for map in [(1.0, 0.0), (-1.0, 0.0), (1.0, 5.0)] {
+        assert_eq!(lines((2.875, 4.375), whole, Lines::Nearest, map), (3.0, 4.0), "{map:?}");
+        assert_eq!(lines((2.875, 4.375), whole, Lines::Around, map), (2.0, 5.0), "{map:?}");
+    }
+    let still = (1.0, 0.0);
+    assert_eq!(lines((2.6, 2.9), whole, Lines::Nearest, still), (2.0, 3.0), "a thin one keeps the pixel it lies in");
+    assert_eq!(lines((2.75, 4.25), (2.75, 20.0), Lines::Nearest, still), (2.0, 4.0), "around a side on the cut's edge");
+    // An `feTile` repeats its input at the input's size: 10 units, wherever they start.
+    assert_eq!(lines((2.75, 12.75), (2.75, 20.0), Lines::Size, still), (3.0, 13.0));
+    assert_eq!(lines((10.5, 20.0), whole, Lines::Size, still), (10.0, 20.0), "10 units to the nearest, not past the region's end");
+    assert_eq!(lines((2.75, 12.75), (3.0, 12.0), Lines::Size, still), (2.0, 13.0), "one that covers the region doesn't repeat");
+    let quarter = Affine::new([0.0, 2.0, -3.0, 0.0, 5.0, 7.0]);
+    assert_eq!((along_axis(quarter, 0), along_axis(quarter, 1)), (Some((2.0, 7.0)), Some((-3.0, 5.0))));
+    assert_eq!(along_axis(Affine::rotate(0.1), 0), None);
+}
+
+/// A side on a line between two coarse pixels takes in neither of the next ones when rounding, as
+/// in a view turned by exactly a quarter turn, leaves it a hair past the line.
+#[test]
+fn a_side_a_hair_past_a_line_lies_on_it() {
+    let hair = 1e-12;
+    let around = Rect::new(1.0 - hair, 1.0 + hair, 3.0 + hair, 3.0 - hair);
+    assert_eq!(whole_pixels(around, Affine::IDENTITY), Some(Rect::new(1.0, 1.0, 3.0, 3.0)));
+    assert_eq!(on_lines((1.0 - hair, 3.0 + hair), (0.0, 8.0), Lines::Around, (1.0, 0.0)), (1.25, 2.75));
+    let thin = whole_pixels(Rect::new(1.0, 1.0, 1.0 + hair, 3.0), Affine::IDENTITY);
+    assert_eq!(thin, Some(Rect::new(1.0, 1.0, 2.0, 3.0)), "at least a pixel");
+}
+
+/// A flood with a gap beside it, tiled across a region that starts inside a coarse pixel: the tile
+/// repeats every four coarse pixels, its own width, to the far end of the region.
+#[test]
+fn a_coarse_tile_repeats_at_its_own_size() {
+    let w = 128;
+    let xml = r##"<filter id="T" filterUnits="userSpaceOnUse" x="2.75" y="0" width="29" height="32"><feFlood flood-color="#ff0000" x="2.75" y="0" width="2" height="32" result="f"/><feMerge x="2.75" y="0" width="4" height="32" result="tile"><feMergeNode in="f"/></feMerge><feTile in="tile"/></filter>"##;
+    let mut data = image(w, w, |_, _| [0, 0, 255, 255]);
+    filter(json!({ "xml": xml })).apply(&mut data, w, w, &space(w, w, 0.25, 1.0));
+    // Inside the first filled half and the first gap, then each six periods of 16 view pixels on.
+    for at_period in [0, 6] {
+        let [filled, clear] = [16, 24].map(|x| at(&data, w, x + 16 * at_period, 64)[3]);
+        assert!(filled > 200 && clear < 55, "period {at_period}: {filled} in the flood, {clear} beside it");
+    }
+}
+
+/// On pixels four times as coarse as the view's, an offset moves the art by the nearest whole ones:
+/// at most two view pixels off, to either side, for a length in user units and in the object's box,
+/// and for a drop shadow, also one that takes the default offset.
+#[test]
+fn a_coarse_offset_goes_to_the_nearest_pixel() {
+    let w = 96;
+    // A square of two units, eight view pixels, on whole coarse pixels.
+    let run = |attributes: &str, primitive: &str, scale: f64| {
+        let xml = format!(r##"<filter id="O" x="-4" y="-4" width="9" height="9" {attributes}>{primitive}</filter>"##);
+        let mut data = image(w, w, |x, y| if (40..48).contains(&x) && (40..48).contains(&y) { [0, 0, 255, 255] } else { [0; 4] });
+        let before = middle(&data, w).0;
+        filter(json!({ "xml": xml, "scale": scale })).apply(&mut data, w, w, &space(w, w, 0.25, 1.0));
+        middle(&data, w).0 - before
+    };
+    let in_box = r#"primitiveUnits="objectBoundingBox""#;
+    for (attributes, primitive, moved) in [
+        ("", r#"<feOffset dx="1.75" dy="-1.75"/>"#, (7.0, -7.0)),
+        ("", r#"<feOffset dx="1.25"/>"#, (5.0, 0.0)),
+        ("", r#"<feOffset dx="0.25"/>"#, (1.0, 0.0)),
+        (in_box, r#"<feOffset dx="0.875"/>"#, (7.0, 0.0)),
+    ] {
+        let by = run(attributes, primitive, 1.0);
+        assert!((by.x - moved.0).abs() < 2.1 && (by.y - moved.1).abs() < 2.1, "{primitive}: moved by {by:?}, not {moved:?}");
+    }
+    // The object stays and its shadow lies beside it, so their middle moves half as far.
+    let shadow = run("", r##"<feDropShadow stdDeviation="0" flood-color="#ff0000" dx="5.75" dy="0"/>"##, 1.0);
+    assert!((shadow.x - 11.5).abs() < 1.05 && shadow.y.abs() < 0.1, "a shadow 23 pixels to the right: {shadow:?}");
+    // The default offset is two units, 7.2 view pixels each way here: past the corner of the object.
+    let default = run("", r##"<feDropShadow stdDeviation="0" flood-color="#ff0000"/>"##, 0.9);
+    assert!((default.x - 3.6).abs() < 1.05 && (default.y - 3.6).abs() < 1.05, "the default offset: {default:?}");
 }
 
 /// A region that usvg reads in its own way ends in the same place on coarser pixels as on the

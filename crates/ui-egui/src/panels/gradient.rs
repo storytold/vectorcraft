@@ -859,8 +859,9 @@ where
 }
 
 /// The Type row: Linear, Radial, Conic, Diamond and Freeform for the paint behind the active
-/// proxy (one of them lit when editing existing gradients). The Gradient panel's and the
-/// Properties panel's.
+/// proxy (one of them lit when editing existing gradients). Contour follows them while Show
+/// Contour Gradient Type is on, or while the paint is a contour gradient, so its type shows. The
+/// Gradient panel's and the Properties panel's.
 pub(crate) fn type_row(app: &mut VectorcraftApp, ui: &mut Ui) {
     let kind = if fill_draft(app).is_some() { None } else { current(app).map(|g| g.gradient.kind) };
     let mut entries = icon_entries([
@@ -870,7 +871,7 @@ pub(crate) fn type_row(app: &mut VectorcraftApp, ui: &mut Ui) {
         (GradientKind::Diamond, "dc-grad-diamond", tl!("Diamond Gradient")),
         (GradientKind::Freeform, "dc-grad-freeform", tl!("Freeform Gradient")),
     ]);
-    if app.session.prefs.show_contour_gradient {
+    if app.session.prefs.show_contour_gradient || kind == Some(GradientKind::Contour) {
         entries.push(Entry::new(GradientKind::Contour, tl!("Contour Gradient")).icon(IconId::new("dc-contour")));
     }
     Row::new().wrap(true).show(ui, |ui, _| {
