@@ -138,8 +138,9 @@ impl Reader<'_> {
     /// an object with no art goes when the container around it closes ([`Self::pop_frame`]). Clipping
     /// paths stay where they clip what is around the object. A lone clipping path is the object
     /// itself too. When more than one node stays in place, a name, mask or transparency after the
-    /// object is not kept.
-    pub(super) fn legacy_text(&mut self, children: Vec<Node>, clips: Vec<usize>) -> Result<(), String> {
+    /// object is not kept. `current`: the art sets no transparency, so what it has is the one current
+    /// before the dictionary.
+    pub(super) fn legacy_text(&mut self, children: Vec<Node>, clips: Vec<usize>, current: bool) -> Result<(), String> {
         let hidden = self.obj_hidden;
         let left_out = !children.iter().any(|n| holds_art(n) || self.unread.last_is(n.id));
         if left_out {
@@ -188,13 +189,13 @@ impl Reader<'_> {
         }
         // What follows is looked for by these ids ([`Self::transparency`], [`Self::art_dictionary`]).
         self.legacy_clip = match art.as_slice() {
-            // One with a transparency of its own keeps it. A path's knockout group setting draws nothing.
-            [n] if !clips.is_empty()
-                && matches!(n.kind, NodeKind::Path { .. } | NodeKind::Text(_))
-                && n.opacity == 1.0
-                && n.blend == BlendMode::Normal =>
-            {
-                Some(n.id)
+            // One with a transparency of its own keeps it, unless it is type that was alone in a compound path: another
+            // compound path takes the one written after it too. A path's knockout group setting draws nothing.
+            [n] if !clips.is_empty() && matches!(n.kind, NodeKind::Path { .. } | NodeKind::Text(_)) => {
+                let look = (n.opacity, n.blend);
+                let inherited = current && look == (self.gs.opacity, self.gs.blend);
+                let takes_it = inherited || look == (1.0, BlendMode::Normal) || self.type_looks.contains_key(&n.id);
+                takes_it.then_some(n.id)
             }
             _ => None,
         };

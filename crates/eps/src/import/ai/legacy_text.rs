@@ -33,8 +33,8 @@ use vectorcraft_text::is_format_control;
 use super::super::super::predefined_cmap::{self, CMapCodes, composite_font};
 use super::super::obj::V;
 use super::art::path_data;
-use super::containers::close;
-use super::{FLIP, GState, HashSet, Kind, Node, NodeId, Reader};
+use super::containers::{FRAME_TRANSPARENCY, close, keep_frame_transparency, look_of};
+use super::{BlendMode, FLIP, GState, HashSet, Kind, Node, NodeId, Reader};
 use crate::latin;
 
 /// Most characters of type read in one file.
@@ -103,6 +103,9 @@ const DIRECTION_CHANGE_LEFT_OUT: &str = "type that changes writing direction ins
 const LINE_BREAKING_LEFT_OUT: &str = "the Line Breaking setting of legacy type was left out";
 /// The warning when a visible text object has characters set with Japanese layout rules (`Xu`, `Tu`) on.
 const JAPANESE_LAYOUT_LEFT_OUT: &str = "the Japanese layout rules of legacy type were left out";
+/// The warning when the transparency (`Xy`) changes between the painted characters of a visible text object.
+const TRANSPARENCY_CHANGE_LEFT_OUT: &str =
+    "type whose opacity or blending mode changes inside a text object opens with those of its first characters";
 /// The manual kerning range `text.setRangeStyle` takes, in 1/1000 em.
 const KERNING_RANGE: (f64, f64) = (-1000.0, 10_000.0);
 /// The soft hyphen a discretionary hyphen (`T+`, `T-`) is read as.
@@ -120,6 +123,8 @@ struct TextPath {
     /// The fill and stroke the frame or path was painted with (`F`, `S`, `B` and their closing
     /// forms): the type path's own ([`TextObject::type_path_paint`]). None for `N` and `n`.
     paint: Option<vectorcraft_doc::Appearance>,
+    /// The opacity and blending mode it was painted with.
+    transparency: (f32, BlendMode),
     /// A requested fill or stroke has an unresolved pattern and no gradient replacing it.
     unread_paint: bool,
     /// The operator that painted the frame or path asked for a stroke, read or not.
@@ -188,7 +193,12 @@ pub(super) struct LegacyText {
     kern_before: Option<f64>,
     /// [`MAX_STYLES`] left part of a run's style out.
     styles_left_out: bool,
-    /// The state when it began (lock, visibility), and whether it began on a `%_` line.
+    /// Characters that its paint shows in were read: they give it its transparency.
+    painted: bool,
+    /// Others after them have another opacity, blending mode or knockout shape.
+    transparency_changes: bool,
+    /// The state when it began (lock, visibility), with the transparency at its first painted
+    /// characters ([`Self::take_transparency`]), and whether it began on a `%_` line.
     gs: GState,
     hidden: bool,
 }
@@ -218,6 +228,43 @@ impl LegacyText {
             Some((last, n)) if *last == vertical => *n += count,
             _ => self.directions.push((vertical, count)),
         }
+    }
+
+    /// Characters are added while `gs` is in force, `painted` when they show their fill or stroke. The
+    /// text object takes the opacity, blending mode and knockout shape of its first painted ones, as a
+    /// path takes those it is painted with. A text object with none has those of its last characters,
+    /// or of its frame ([`Self::keep_frame_transparency`]).
+    /// The format's description doesn't say which count: this is VectorCraft's own rule.
+    fn take_transparency(&mut self, gs: &GState, painted: bool) {
+        let now = (gs.opacity, gs.blend, gs.knockout_shape);
+        if self.painted {
+            self.transparency_changes |= painted && now != (self.gs.opacity, self.gs.blend, self.gs.knockout_shape);
+        } else {
+            (self.gs.opacity, self.gs.blend, self.gs.knockout_shape) = now;
+            self.painted = painted;
+        }
+    }
+
+    /// Put the transparency that its frames, or its path, were painted with on their fill and stroke where it isn't
+    /// the text object's → whether one shows differently for it ([`FRAME_TRANSPARENCY`]). Point type has no type
+    /// path to paint, and type on a path has the first one. Where no characters show, the text object has the opacity
+    /// and blending mode of its first painted frame.
+    fn keep_frame_transparency(&mut self) -> bool {
+        let most = match self.kind {
+            0 => 0,
+            1 => usize::MAX,
+            _ => 1,
+        };
+        let first = self.paths.iter().filter(|p| p.path.is_some()).take(most).find(|p| p.paint.is_some());
+        if let Some(p) = first.filter(|_| !self.painted) {
+            (self.gs.opacity, self.gs.blend) = p.transparency;
+        }
+        let look = (self.gs.opacity, self.gs.blend, false, self.gs.knockout_shape);
+        let mut differs = false;
+        for p in self.paths.iter_mut().filter(|p| p.path.is_some()).take(most) {
+            differs |= p.paint.as_mut().is_some_and(|paint| keep_frame_transparency(paint, p.transparency, look));
+        }
+        differs
     }
 }
 
@@ -1066,7 +1113,7 @@ impl Reader<'_> {
         let start = start.filter(|s| s.is_finite() && *s >= 0.0).unwrap_or(0.0);
         t.past_limit |= t.paths.len() >= MAX_TEXT_PATHS;
         if !t.past_limit {
-            t.paths.push(TextPath { matrix, start, path: None, paint: None, unread_paint: false, stroked: false });
+            t.paths.push(TextPath { matrix, start, ..TextPath::default() });
         }
         t.in_path = true;
     }
@@ -1118,6 +1165,7 @@ impl Reader<'_> {
         {
             p.path = Some((path, kinds));
             p.paint = (!items.is_empty()).then(|| vectorcraft_doc::Appearance { items, ..Default::default() });
+            p.transparency = (gs.opacity, gs.blend);
             p.unread_paint = unread;
             p.stroked = stroke;
         }
@@ -1481,6 +1529,7 @@ impl Reader<'_> {
             2 | 6 => (true, true),
             _ => (false, false),
         };
+        t.take_transparency(gs, (fill || stroke) && decoded.chars().any(shows));
         // A pattern that isn't read leaves its fill or stroke black: the state still has the paint
         // set before it. A gray black (`0 g`) is black ink alone in a CMYK file; which model the
         // file has isn't settled until its end.
@@ -1559,12 +1608,16 @@ impl Reader<'_> {
     /// object's dictionary that follows names the first one ([`Reader::each_linked_frame`]).
     /// Point type is read at its first text path; area type and type on a path at the first one
     /// that has a frame or path (else at the first one, as point type). Patterns that aren't read,
-    /// on a frame or path or on characters, are reported by [`Self::unread_type_paint`].
+    /// on a frame or path or on characters, are reported by [`Self::unread_type_paint`]. Every frame
+    /// has the text object's opacity, blending mode and knockout shape
+    /// ([`LegacyText::take_transparency`]), which its own fill and stroke show with too
+    /// ([`LegacyText::keep_frame_transparency`]).
     pub(super) fn end_text(&mut self, hidden: bool) -> Result<(), String> {
         let Some(mut t) = self.text.take() else { return Ok(()) };
         if t.runs.is_empty() {
             return Ok(());
         }
+        let frame_differs = t.keep_frame_transparency();
         let to_doc = self.space();
         let chars: usize = t.runs.iter().map(|r| r.text.chars().count()).sum();
         let most = (MAX_THREAD_WORK / chars.max(1)).max(1);
@@ -1593,11 +1646,14 @@ impl Reader<'_> {
         }
         // A copy on `%_` lines is not the type the document shows.
         if !(t.hidden || hidden) {
-            if self.type_state.line_breaking {
-                self.warn(LINE_BREAKING_LEFT_OUT);
-            }
-            if t.japanese_layout {
-                self.warn(JAPANESE_LAYOUT_LEFT_OUT);
+            let notes = [
+                (self.type_state.line_breaking, LINE_BREAKING_LEFT_OUT),
+                (t.japanese_layout, JAPANESE_LAYOUT_LEFT_OUT),
+                (t.transparency_changes, TRANSPARENCY_CHANGE_LEFT_OUT),
+                (frame_differs, FRAME_TRANSPARENCY),
+            ];
+            for (_, note) in notes.into_iter().filter(|(applies, _)| *applies) {
+                self.warn(note);
             }
         }
         let mut paras = std::mem::take(&mut t.paras);
@@ -1635,7 +1691,11 @@ impl Reader<'_> {
             }
             // The story of linked areas is all in the first frame, which places its patterns.
             super::ops::place_character_patterns(&mut obj.runs, obj.xf.inverse());
-            nodes.push((self.new_node(NodeKind::Text(Box::new(obj)), &t.gs), unread));
+            let mut node = self.new_node(NodeKind::Text(Box::new(obj)), &t.gs);
+            node.opacity = t.gs.opacity;
+            node.blend = t.gs.blend;
+            node.knockout_shape = t.gs.knockout_shape;
+            nodes.push((node, unread));
         }
         if t.tabs_left_out {
             self.warn(TABS_LEFT_OUT);
@@ -1665,6 +1725,8 @@ impl Reader<'_> {
         if clips && let [first, _, ..] = frames.as_slice() {
             self.linked_clips.extend(frames.iter().map(|id| (*id, *first)));
         }
+        let in_one = nodes.iter().filter(|_| clips && in_compound);
+        self.type_looks.extend(in_one.map(|(n, _)| (n.id, look_of(n))));
         for (node, unread) in nodes.into_iter().rev() {
             if clips && let Some(f) = self.frames.last_mut() {
                 f.clips.push(f.children.len());

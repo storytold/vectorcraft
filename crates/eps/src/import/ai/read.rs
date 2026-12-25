@@ -1014,6 +1014,8 @@ struct Reader<'a> {
     /// The frames of type in linked areas used as a mask, each with its thread's first frame: they
     /// are one clipping path ([`Self::group_linked_type`]).
     linked_clips: HashMap<NodeId, NodeId>,
+    /// The transparency that each legacy text object used as a mask in a compound path was painted with.
+    type_looks: HashMap<NodeId, types::PartState>,
     /// What the type and paths of the clipping paths made of a compound path with type paint, by the
     /// id of the group that clips ([`Self::type_compound`]).
     type_paints: HashMap<NodeId, containers::TypePaint>,
@@ -1355,6 +1357,7 @@ impl<'a> Reader<'a> {
             slot_frames: HashMap::new(),
             type_clips: HashMap::new(),
             linked_clips: HashMap::new(),
+            type_looks: HashMap::new(),
             type_paints: HashMap::new(),
             masked_parts: HashSet::new(),
             type_groups: HashSet::new(),

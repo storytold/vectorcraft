@@ -6407,13 +6407,25 @@ fn the_transparency_after_text_that_is_one_clipping_path_is_its() {
     let clipper = format!("{RED}{}h W f\n", rect_path(2.0, 2.0, 8.0, 8.0));
     let square = format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0));
     let after = "0 0.5 0 0 0 Xy\n0 0 Xd\n6 () XW\n0 1 0 0 0 Xy\n";
-    // Its own transparency, when it has one, stays.
-    for (own, opacity) in [("0 1 0 0 0 Xy\n", 0.5), ("0 0.25 0 0 0 Xy\n", 0.25)] {
+    // Its own transparency, when it has one, stays. The one current before the text isn't its own.
+    for (before, own, opacity) in [("", "0 1 0 0 0 Xy\n", 0.5), ("", "0 0.25 0 0 0 Xy\n", 0.25), ("0 0.25 0 0 0 Xy\n", "", 0.5)] {
         let block = never_updated(&format!("{own}{clipper}"));
-        let a = art(&read_ok(&layer(&format!("q\n{block}{after}{square}Q\n"))).doc);
+        let a = art(&read_ok(&layer(&format!("q\n{before}{block}{after}{square}Q\n"))).doc);
         let [group] = a.as_slice() else { panic!("{a:#?}") };
         let states: Vec<_> = group.children().unwrap().iter().map(|n| (matches!(n.kind, NodeKind::Path { clipping: true, .. }), n.opacity)).collect();
-        assert_eq!(states, [(true, opacity), (false, 1.0)], "{group:#?}");
+        assert_eq!(states, [(true, opacity), (false, 1.0)], "{before}{own}: {group:#?}");
+    }
+    // Type that clips is the same, and a compound path of it alone takes the one after it whatever its own is.
+    let (see_through, text) = ("0 0.25 0 0 0 Xy\n", point_type("7 Tr", "Hi"));
+    for (before, block, opacity) in [
+        (see_through, text.clone(), 0.5),
+        ("", format!("{see_through}{text}"), 0.25),
+        ("", format!("*u\n{see_through}{text}*U\n"), 0.5),
+    ] {
+        let a = art(&read_ok(&layer(&format!("q\n{before}{}{after}{square}Q\n", never_updated(&block)))).doc);
+        let (clip, rest) = clip_and_art(&a[0]);
+        assert!(matches!(clip.kind, NodeKind::Text(_)), "{before}{block}: {clip:?}");
+        assert_eq!((clip.opacity, rest[0].opacity), (opacity, 1.0), "{before}{block}");
     }
 }
 
@@ -9222,6 +9234,159 @@ fn legacy_point_and_path_type_with_several_text_paths_use_the_first() {
     let [(_, only)] = frames.as_slice() else { panic!("one object: {frames:?}") };
     assert!(matches!(only.kind, vectorcraft_doc::TextKind::Point), "{:?}", only.kind);
     assert!(same_matrix(only.xf, r.to_doc * Affine::translate((10.0, 50.0)) * Affine::FLIP_Y), "{:?}", only.xf);
+}
+
+/// The opacity, blending mode and knockout shape of each object of the first layer, bottom to top, with whether it is type.
+fn transparencies(doc: &Document) -> Vec<(bool, f32, BlendMode, bool)> {
+    art(doc).iter().map(|n| (matches!(n.kind, NodeKind::Text(_)), n.opacity, n.blend, n.knockout_shape)).collect()
+}
+
+/// Legacy type has the opacity, blending mode and knockout shape that are current at its first characters, as a path has
+/// those it is painted with: point type, area type, each frame of linked areas and type on a path. They stay current after
+/// it, and an `Xy` after the text object is for what follows.
+#[test]
+fn legacy_type_takes_the_transparency_at_its_first_characters() {
+    let square = format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    let area = format!("1 To\n1 0 0 1 0 40 0 Tp\n{}n\nTP\n0 Tr\n/_Helvetica 12 Tf\n(Area) Tx\nTO\n", rect_path(0.0, 0.0, 50.0, 40.0));
+    let on_path = "2 To\n1 0 0 1 0 0 0 Tp\n0 50 m\n100 50 L\nN\nTP\n0 Tr\n/_Helvetica 12 Tf\n(Path) Tx\nTO\n".to_string();
+    let half = (0.5_f32, BlendMode::Multiply, true);
+    for (text, frames) in [(point_type("", "Point"), 1), (area, 1), (linked_type("0"), 2), (on_path, 1)] {
+        for (after, (opacity, blend, shape)) in [("2 0.25 0 0 0 Xy\n", (0.25, BlendMode::Screen, false)), ("", half)] {
+            let doc = legacy_read(&format!("1 0.5 0 0 1 Xy\n{text}{after}{square}")).doc;
+            let mut expected = vec![(true, half.0, half.1, half.2); frames];
+            expected.push((false, opacity, blend, shape));
+            assert_eq!(transparencies(&doc), expected, "{after}{text}");
+        }
+    }
+    // An `Xy` between two text objects changes the second one alone.
+    let doc = legacy_read(&format!("{}1 0.5 0 0 0 Xy\n{}", point_type("", "A"), point_type("", "B"))).doc;
+    assert_eq!(transparencies(&doc), [(true, 1.0, BlendMode::Normal, false), (true, 0.5, BlendMode::Multiply, false)]);
+    // One in a text object counts before its first characters, and not after them.
+    for (text, opacity) in [(point_type("0 0.5 0 0 0 Xy", "A"), 0.5), (point_type("", "A) Tx\n0 0.5 0 0 0 Xy\n(B"), 1.0)] {
+        let doc = legacy_read(&format!("{text}{square}")).doc;
+        assert_eq!(transparencies(&doc), [(true, opacity, BlendMode::Normal, false), (false, 0.5, BlendMode::Normal, false)], "{text}");
+    }
+}
+
+/// Legacy type read at 50% draws as the same type read at 100% and set to 50%.
+#[test]
+fn legacy_type_with_transparency_draws_as_type_set_to_it() {
+    let square = format!("1 1 0 Xa\n{}f\n", rect_path(0.0, 0.0, 60.0, 100.0));
+    let text = point_type("/_Helvetica 60 Tf", "Hi");
+    let read_with = |state: &str| legacy_read(&format!("{square}{state} 0 0 0 Xy\n{text}")).doc;
+    let (half, mut set) = (render_artboard(&read_with("1 0.5")), read_with("0 1"));
+    assert!(diff(&half, &render_artboard(&set)).max > 50, "the type is see-through");
+    let id = art(&set).last().map(|n| n.id).unwrap();
+    let type_set = set.node_mut(id).unwrap();
+    assert!(matches!(type_set.kind, NodeKind::Text(_)), "{:?}", type_set.kind);
+    (type_set.opacity, type_set.blend) = (0.5, BlendMode::Multiply);
+    assert_eq!(diff(&half, &render_artboard(&set)).max, 0);
+}
+
+/// The transparency of a legacy text object is that of its first characters whose paint shows: neither a space nor
+/// characters without a fill and a stroke set it, though they do for type with nothing else. Another one after those is left
+/// out, with a note, unless only such characters have it.
+#[test]
+fn legacy_type_whose_transparency_changes_takes_that_of_its_first_painted_characters() {
+    const LEFT_OUT: &str = "type whose opacity or blending mode changes inside a text object opens with those of its first characters";
+    let (half, full) = ("0 0.5 0 0 0 Xy\n", "0 1 0 0 0 Xy\n");
+    for (body, opacity, notes) in [
+        (format!("( ) Tx\n{half}(A) Tx\n"), 0.5, vec![]),
+        (format!("3 Tr\n(A) Tx\n0 Tr\n{half}(B) Tx\n"), 0.5, vec![]),
+        (format!("{half}(A) Tx\n{full}( ) Tx\n"), 0.5, vec![]),
+        (format!("{half}(A) Tx\n{full}{half}(B) Tx\n"), 0.5, vec![]),
+        (format!("{half}(A) Tx\n{full}(B) Tx\n{half}(C) Tx\n"), 0.5, vec![LEFT_OUT]),
+        (format!("{full}3 Tr\n(A) Tx\n{half}(B) Tx\n"), 0.5, vec![]),
+        (format!("{full}T+\n{half}(A) Tx\n"), 0.5, vec![]),
+    ] {
+        let text = format!("0 To\n1 0 0 1 10 50 0 Tp\nTP\n0 Tr\n/_Helvetica 12 Tf\n{body}TO\n");
+        let r = legacy_read(&text);
+        assert_eq!(transparencies(&r.doc), [(true, opacity, BlendMode::Normal, false)], "{body}");
+        assert_eq!(r.warnings, notes, "{body}");
+    }
+}
+
+/// The frame of legacy area type keeps the opacity and blending mode it is painted with, on its fill or stroke, when they
+/// aren't those of the characters. See-through type can't hold a frame with others: that has a note.
+#[test]
+fn legacy_area_type_keeps_the_transparency_its_frame_is_painted_with() {
+    let area = |frame: &str, paint: &str, text: &str| {
+        let shape = rect_path(0.0, 0.0, 50.0, 40.0);
+        format!("1 To\n1 0 0 1 0 40 0 Tp\n{frame} 0 0 0 Xy\n{RED}{shape}{paint}\nTP\n{text} 0 0 0 Xy\n0 Tr\n/_Helvetica 12 Tf\n(Area) Tx\nTO\n")
+    };
+    let (full, half, multiply) = ("0 1", "0 0.5", "1 0.25");
+    let plain = (1.0_f32, BlendMode::Normal);
+    for (frame, paint, text, opacity, items, noted) in [
+        (half, "f", half, 0.5, vec![plain], false),
+        (multiply, "f", full, 1.0, vec![(0.25, BlendMode::Multiply)], false),
+        (multiply, "b", full, 1.0, vec![(0.25, BlendMode::Multiply); 2], true),
+        (full, "f", half, 0.5, vec![plain], true),
+        (full, "n", half, 0.5, vec![], false),
+    ] {
+        let r = legacy_read(&area(frame, paint, text));
+        assert_eq!(transparencies(&r.doc), [(true, opacity, BlendMode::Normal, false)], "{frame} {paint} {text}");
+        let t = art_texts(&r.doc).remove(0);
+        let looks: Vec<_> = t.type_path_paint.iter().flat_map(|a| &a.items).map(|i| (i.opacity(), i.blend())).collect();
+        assert_eq!(looks, items, "{frame} {paint} {text}");
+        assert_eq!(r.warnings.iter().any(|w| w.contains("transparency of its own")), noted, "{frame} {paint} {text}: {:?}", r.warnings);
+    }
+    // Where no characters show, the text object has its frame's.
+    let r = legacy_read(&area(half, "f", full).replace("0 Tr", "3 Tr"));
+    assert_eq!((transparencies(&r.doc), r.warnings), (vec![(true, 0.5, BlendMode::Normal, false)], vec![]));
+}
+
+/// See-through legacy type used as a mask clips to its letters, on its own, alone in a compound path and in linked areas,
+/// and what it paints apart from the mask is as see-through. Type in the art of an opacity mask keeps its transparency.
+#[test]
+fn see_through_legacy_type_used_as_a_mask_clips() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let (half, opaque) = ("0 0.5 0 0 0 Xy\n", "0 1 0 0 0 Xy\n");
+    let opacities = |nodes: &[Arc<Node>]| nodes.iter().map(|n| n.opacity).collect::<Vec<_>>();
+    let text = point_type("4 Tr\n/_Helvetica 40 Tf", "Hi");
+    let own = format!("{half}6 () XW\n1 0 0 Xa\n{opaque}");
+    // What is written after a compound path is its, as it is for one of paths: the type takes it in place of its own.
+    for (before, after, opacity, rest) in [
+        ("", opaque.to_string(), 0.5, 1.0),
+        ("*u\n", format!("*U\n{own}"), 0.5, 1.0),
+        ("*u\n", "*U\n".to_string(), 0.5, 0.5),
+        ("*u\n", format!("*U\n{opaque}"), 1.0, 1.0),
+    ] {
+        let r = legacy_read(&format!("q\n{before}{half}{text}{after}{square}Q\n"));
+        assert_eq!(r.warnings, Vec::<String>::new(), "{after}");
+        let a = art(&r.doc);
+        let (clip, under) = clip_and_art(&a[0]);
+        assert!(matches!(clip.kind, NodeKind::Text(_)), "{after}: {clip:?}");
+        assert_eq!((clip.opacity, opacities(under)), (opacity, vec![rest]), "{after}");
+        let [inside, .., outside] = check_clip_area(clip, |lettered, _| lettered);
+        assert!(inside > 0 && outside > 0, "{after}: {inside} {outside}");
+    }
+    // So does type that clips with a path painted with the same one: what both paint has it once.
+    let bar = clip_rect([5.0, 45.0, 60.0, 54.0], true);
+    for (after, opacity, rest) in [(own.as_str(), 0.5, 1.0), ("", 0.5, 0.5), (opaque, 1.0, 1.0)] {
+        let a = art(&legacy_read(&format!("q\n*u\n{half}{text}{bar}*U\n{after}{square}Q\n")).doc);
+        let (clip, under) = clip_and_art(&a[0]);
+        assert_eq!((clip.opacity, opacities(under)), (opacity, vec![opacity, rest]), "{after}");
+        assert_eq!(texts_in(clip).iter().map(|n| n.opacity).collect::<Vec<_>>(), [1.0], "{after}");
+    }
+    // And so does type in a compound path in another one, where what is written after the inner one is the parts'.
+    let a = art(&legacy_read(&format!("q\n*u\n*u\n{half}{text}*U\n{own}*U\n{square}Q\n")).doc);
+    let (clip, under) = clip_and_art(&a[0]);
+    assert_eq!((texts_in(clip)[0].opacity, opacities(under)), (0.5, vec![0.5, 1.0]));
+    // That of a group in the compound path is over the type's own, so the two stay apart from what is written after it.
+    let grouped = format!("q\n*u\nu\n{half}{text}U\n{own}*U\n{own}{square}Q\n");
+    let a = art(&legacy_read(&grouped).doc);
+    let (clip, _) = clip_and_art(&a[0]);
+    assert!(matches!(clip.kind, NodeKind::Group { .. }) && clip.opacity == 0.5, "{clip:?}");
+    assert_eq!(texts_in(clip).iter().map(|n| n.opacity).collect::<Vec<_>>(), [0.25]);
+    let r = legacy_read(&format!("q\n{half}{}{opaque}{square}Q\n", linked_type("7")));
+    assert_eq!(r.warnings, Vec::<String>::new());
+    let a = art(&r.doc);
+    let (clip, _) = clip_and_art(&a[0]);
+    assert_eq!(linked_clip_frames(clip).len(), 2);
+    assert_eq!((clip.opacity, opacities(clip.children().unwrap())), (1.0, vec![0.5, 0.5]));
+    let r = read_ok(&layer(&format!("{square}{}", mask_dictionary(&format!("{half}{}", point_type("", "Hi"))))));
+    let mask = art(&r.doc)[0].extras().mask.clone().expect("the square's opacity mask");
+    assert_eq!(texts_in(&mask.art).iter().map(|n| n.opacity).collect::<Vec<_>>(), [0.5]);
 }
 
 /// The dictionary that follows a threaded text object (version 9 and later): its opacity mask and
