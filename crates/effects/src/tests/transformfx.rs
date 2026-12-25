@@ -1,10 +1,11 @@
 //! The Transform effect's Transform Objects, Transform Patterns and Scale Strokes & Effects
 //! options (#885).
 
-use craft_geom::{Affine, Rect, shapes};
+use craft_geom::{Affine, PathData, Point, Rect, SubPath, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, AppearanceItem, Dash, Document, Effect, Node, NodeId, NodeKind};
+use vectorcraft_doc::arrow::stroke_pieces;
+use vectorcraft_doc::{Appearance, AppearanceItem, Arrowhead, Dash, Document, Effect, Node, NodeId, NodeKind};
 
 use crate::distort::{TransformOptions, transform_map, transform_move};
 use crate::{bake_document, expand_outlined, has_transform_art, has_transform_options, reshape};
@@ -562,6 +563,47 @@ fn copies_with_a_fill_and_a_stroke_are_drawn_one_below_another() {
     assert!(has_transform_art(&fill_only));
     // No copies: nothing to stack.
     assert!(!has_transform_art(&filled_and_stroked(Paint::solid(Color::BLACK), json!({"rotate": 10}))));
+}
+
+#[test]
+fn copies_of_a_line_with_an_arrowhead_each_have_it() {
+    // An open path with one opaque stroke, copied three times.
+    let line = |arrow: Option<Arrowhead>, closed| {
+        let corners = [Point::ZERO, Point::new(100.0, 0.0), Point::new(100.0, 5.0)];
+        let path = PathData::single(SubPath::polyline(&corners, closed));
+        let mut n = Node::path(NodeId(9), path, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0));
+        n.appearance.stroke_mut().unwrap().end_arrow = arrow;
+        n.appearance.effects.push(transform(json!({"moveV": 40, "copies": 3})));
+        n
+    };
+    let n = line(Some(Arrowhead::Triangle), false);
+    let art = reshape(None, &n, None).expect("each copy an object");
+    let copies = leaves(&art);
+    let tops: Vec<f64> = copies.iter().map(|c| c.geometric_bounds().unwrap().y0).collect();
+    assert_eq!(tops, [120.0, 80.0, 40.0, 0.0], "the original on top");
+    for c in &copies {
+        let path = c.path_data().unwrap().to_bezpath();
+        assert_eq!(stroke_pieces(&path, c.appearance.stroke().unwrap()).heads.len(), 1, "an arrowhead on each");
+    }
+    // A group's copies of its only member are made the same way.
+    let mut member = n.clone();
+    let effects = std::mem::take(&mut member.appearance.effects);
+    let mut g = Node::group(NodeId(10), vec![std::sync::Arc::new(member)]);
+    g.appearance.effects = effects;
+    assert_eq!(leaves(&crate::evaluate_container(None, &g).unwrap()).len(), 4);
+
+    // Without arrowheads, or with no end to put one on, one path paints the copies alike.
+    assert!(!has_transform_art(&line(None, false)));
+    assert!(!has_transform_art(&line(Some(Arrowhead::Triangle), true)));
+    // The start arrowhead goes on the first subpath, which is closed here.
+    let mut mixed = line(None, true);
+    let NodeKind::Path { path, .. } = &mut mixed.kind else { panic!("a path") };
+    path.subpaths.push(SubPath::polyline(&[Point::new(0.0, 20.0), Point::new(100.0, 20.0)], false));
+    mixed.appearance.stroke_mut().unwrap().start_arrow = Some(Arrowhead::Triangle);
+    assert!(!has_transform_art(&mixed));
+    let mut brushed = n;
+    brushed.appearance.stroke_mut().unwrap().brush = Some("Charcoal".into());
+    assert!(!has_transform_art(&brushed), "brush art has no arrowheads");
 }
 
 /// A group of two squares side by side, each with a black fill and a white stroke, with the

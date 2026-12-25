@@ -603,22 +603,28 @@ fn path_paint_sample(s: &mut Sampler, levels: &mut [Option<Document>], n: &Node,
     if !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) || n.extras().colorize.is_some() {
         return None;
     }
+    // A fill or stroke with a geometry effect of its own is drawn away from the object's path, so
+    // which paint shows at the point takes the art, whatever the opacity.
+    let own_geometry =
+        kind != HitKind::Outline && n.appearance.items.iter().any(|item| item.visible() && vectorcraft_effects::has_geometry(item.effects()));
     // Nested pattern art can leave partial coverage even when its paint is opaque.
-    if n.opacity >= 1.0 && n.appearance.items.iter().all(|it| !it.visible() || (it.opacity() >= 1.0 && !matches!(it.paint(), Paint::Pattern { .. })))
-    {
+    let opaque = n.opacity >= 1.0
+        && n.appearance.items.iter().all(|it| !it.visible() || (it.opacity() >= 1.0 && !matches!(it.paint(), Paint::Pattern { .. })));
+    if opaque && !own_geometry {
         return None;
     }
-    if kind != HitKind::Outline
-        && (vectorcraft_effects::has_geometry(&n.appearance.effects)
-            || n.appearance.items.iter().any(|item| item.visible() && vectorcraft_effects::has_geometry(item.effects())))
-    {
+    if own_geometry || (kind != HitKind::Outline && vectorcraft_effects::has_geometry(&n.appearance.effects)) {
         s.spend(n.count())?;
-        if let Some(mut art) = path_paint_art(n) {
+        if let Some(mut art) = path_paint_art(s.doc, n) {
             s.spend(art.count())?;
             // Apply object opacity once after composing its paints.
             art.opacity = 1.0;
             s.alpha = 1.0;
             let color = art_color_at(s, levels, [art], p);
+            if opaque && color.is_none() {
+                // A hit beside the art, within the click's tolerance: the object's own paint.
+                return None;
+            }
             let alpha = color.map_or(0.0, |_| s.alpha * n.opacity.clamp(0.0, 1.0));
             return Some((color.unwrap_or(Color::BLACK), alpha));
         }
@@ -672,8 +678,25 @@ fn path_paint_sample(s: &mut Sampler, levels: &mut [Option<Document>], n: &Node,
 
 /// Geometry for sampling, with one path per paint in appearance order. The hit-test
 /// preview groups plain paints together, which can move them below effected paints.
-fn path_paint_art(n: &Node) -> Option<Node> {
+/// A path whose Transform effect makes art of separate objects gives that art, as the canvas
+/// draws it: each copy has its own arrowheads, and its paints lie under those of the copy above.
+fn path_paint_art(doc: &Document, n: &Node) -> Option<Node> {
     use vectorcraft_effects::{GeomContext, apply_geometry_carrying, apply_geometry_with};
+    if vectorcraft_effects::has_transform_art(n)
+        && let Some(mut art) = vectorcraft_effects::reshape(Some(doc), n, None)
+    {
+        // Past a budget an object keeps its effects: its art would be made again without end.
+        let mut left = false;
+        art.walk(&mut |c| left |= vectorcraft_effects::has_transform_art(c));
+        if !left {
+            // Before the raster effects go: a Transform effect of a paint measures those before it.
+            own_effects_applied(doc, &mut art);
+            paints_alone(&mut art);
+            // The hit on the object already took these into account.
+            (art.locked, art.blend) = (false, Default::default());
+            return Some(art);
+        }
+    }
     let (path, rule) = match &n.kind {
         NodeKind::Path { path, rule, .. } => (path.clone(), *rule),
         NodeKind::Compound { children, rule } => {
@@ -702,6 +725,38 @@ fn path_paint_art(n: &Node) -> Option<Node> {
         pieces.push(Arc::new(piece));
     }
     Some(Node::group(n.id, pieces))
+}
+
+/// Give each path in `n` whose fills or strokes have geometry effects of their own its paints as
+/// [`path_paint_art`] makes them. Random effects go by the path's id, which the sampler changes.
+fn own_effects_applied(doc: &Document, n: &mut Node) {
+    if matches!(n.kind, NodeKind::Group { .. }) {
+        for c in n.children_mut().into_iter().flatten() {
+            own_effects_applied(doc, Arc::make_mut(c));
+        }
+    } else if n.opacity >= 1.0
+        && n.appearance.items.iter().any(|item| item.visible() && vectorcraft_effects::has_geometry(item.effects()))
+        && let Some(art) = path_paint_art(doc, n)
+    {
+        *n = art;
+    }
+}
+
+/// Leave only the paints of `n` and the objects in it, and the geometry effects of their fills
+/// and strokes: samples take no color from shadows and other raster effects, nor from masks.
+fn paints_alone(n: &mut Node) {
+    n.appearance.effects.clear();
+    for item in &mut n.appearance.items {
+        item.effects_mut().retain(|e| vectorcraft_effects::is_geometry(&e.id));
+    }
+    if n.extras().mask.is_some() {
+        n.extras_mut().mask = None;
+    }
+    if matches!(n.kind, NodeKind::Group { .. }) {
+        for c in n.children_mut().into_iter().flatten() {
+            paints_alone(Arc::make_mut(c));
+        }
+    }
 }
 
 /// Source-over composition in document inks for CMYK, or display RGB otherwise.
@@ -4023,6 +4078,109 @@ mod tests {
         assert_eq!(at(125.0), Some("#0000ff".to_string()));
     }
 
+    /// A fill or stroke with a Transform effect of its own is sampled where it is drawn, and the
+    /// fill under it where it is not: on an opaque and a translucent object, and on its copies.
+    #[test]
+    fn a_paint_moved_by_its_own_effect_is_sampled_where_it_is_drawn() {
+        use vectorcraft_doc::{AppearanceItem, Effect, FillLayer, StrokeLayer};
+        vectorcraft_doc::hit::set_drawn_art(vectorcraft_effects::preview::drawn_art);
+        let moved = |params: Value| Effect { id: "distort.transform".into(), params, visible: true };
+        let (green, blue) = (Color::rgb(0.0, 1.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+        let fill = AppearanceItem::Fill(FillLayer::new(Paint::solid(blue)));
+        let stroke = AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(blue), 10.0));
+        // Where the blue paint would be without its effect, and where the effect moves it.
+        for (top, from, to) in [(fill, 150.0, 250.0), (stroke, 103.0, 302.0)] {
+            for (opacity, copies) in [(1.0, 0), (1.0, 1), (0.5, 0), (0.5, 1)] {
+                // The square (100, 100)–(200, 200), green under the blue paint, and its copy 120 pt below.
+                let (mut d, id) = doc_with_rect();
+                let n = d.node_mut(id).unwrap();
+                n.opacity = opacity;
+                let mut top = top.clone();
+                top.effects_mut().push(moved(json!({"moveH": 100})));
+                n.appearance.items = vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(green))), top];
+                if copies > 0 {
+                    n.appearance.effects.push(moved(json!({"moveV": 120, "copies": copies})));
+                }
+                let (selection, paint) = (Selection::default(), paint());
+                for copy in 0..=copies {
+                    let y = 150.0 + 120.0 * f64::from(copy);
+                    for (x, color) in [(from, green), (to, blue)] {
+                        let got = sample_color_at(&cx(&d, &selection, &paint), Point::new(x, y)).unwrap().to_rgb();
+                        // Over white paper.
+                        let want = color.to_rgb().map(|c| c * opacity + 1.0 - opacity);
+                        assert!((0..3).map(|i| (got[i] - want[i]).abs()).sum::<f32>() < 0.01, "{opacity} {copies} ({x}, {y}): {got:?}, not {want:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A copy's fill that its own effects move is sampled where the canvas draws it: by a random
+    /// Transform, which goes by the object's id, and by one that measures the shadow before it.
+    #[test]
+    fn a_copys_fill_moved_by_its_own_effects_is_sampled_where_it_is_drawn() {
+        use vectorcraft_doc::{AppearanceItem, Effect, FillLayer};
+        vectorcraft_doc::hit::set_drawn_art(vectorcraft_effects::preview::drawn_art);
+        let fx = |id: &str, params: Value| Effect { id: id.into(), params, visible: true };
+        let blue = Color::rgb(0.0, 0.0, 1.0);
+        let random = vec![fx("distort.transform", json!({"moveH": 3000, "random": true}))];
+        let shadow = vec![fx("stylize.dropShadow", json!({"x": 1000, "y": 0, "blur": 0})), fx("distort.transform", json!({"reflectX": true}))];
+        for own in [random, shadow] {
+            let (mut d, id) = doc_with_rect();
+            let n = d.node_mut(id).unwrap();
+            n.opacity = 0.5;
+            let mut top = AppearanceItem::Fill(FillLayer::new(Paint::solid(blue)));
+            *top.effects_mut() = own.clone();
+            n.appearance.items = vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb(0.0, 1.0, 0.0)))), top];
+            n.appearance.effects.push(fx("distort.transform", json!({"moveV": 120, "copies": 1})));
+            let art = vectorcraft_effects::preview::drawn_art(&d.symbol_boxes(), d.node(id).unwrap()).unwrap();
+            let mut centers = vec![];
+            art.walk(&mut |c| {
+                if c.path_data().is_some() && c.appearance.fill_paint() == Paint::solid(blue) {
+                    centers.push(c.geometric_bounds().unwrap().center());
+                }
+            });
+            assert_eq!(centers.len(), 2, "the original and its copy: {own:?}");
+            let (selection, paint) = (Selection::default(), paint());
+            for at in centers {
+                assert!((at.x - 150.0).abs() > 100.0, "{own:?} moves the fill off the square: {at:?}");
+                // The blue fill at 50% over white paper.
+                let got = sample_color_at(&cx(&d, &selection, &paint), at).unwrap_or_else(|| panic!("{own:?}: no color at {at:?}")).to_rgb();
+                assert!((got[0] - 0.5).abs() < 0.01 && (got[1] - 0.5).abs() < 0.01 && got[2] > 0.99, "{own:?} {at:?}: {got:?}");
+            }
+        }
+    }
+
+    /// Each copy that a Transform effect makes of a line has an arrowhead to sample, and the
+    /// object's opacity counts once where copies overlap.
+    #[test]
+    fn the_arrowheads_of_translucent_copies_are_sampled() {
+        use craft_geom::{PathData, SubPath};
+        use vectorcraft_doc::{Appearance, Arrowhead, Effect};
+        vectorcraft_doc::hit::set_drawn_art(vectorcraft_effects::preview::drawn_art);
+        for step in [20.0, 6.0] {
+            // A blue 4 pt line from (110, 110) to (150, 110) and three copies of it below one
+            // another, over the red square (100, 100)–(200, 200).
+            let (mut d, below) = doc_with_rect();
+            d.node_mut(below).unwrap().appearance = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0).into();
+            let line = PathData::single(SubPath::polyline(&[Point::new(110.0, 110.0), Point::new(150.0, 110.0)], false));
+            let id = d.alloc_id();
+            let mut n = Node::path(id, line, Appearance::basic(Paint::None, Paint::solid(Color::rgb(0.0, 0.0, 1.0)), 4.0));
+            n.opacity = 0.5;
+            n.appearance.stroke_mut().unwrap().end_arrow = Some(Arrowhead::Triangle);
+            n.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveV": step, "copies": 3}), visible: true });
+            d.insert(Some(d.layers[0].id), usize::MAX, n).unwrap();
+            let (selection, paint) = (Selection::default(), paint());
+            let at = |x: f64, y: f64| sample_color_at(&cx(&d, &selection, &paint), Point::new(x, y)).unwrap().to_rgb();
+            for copy in 0..4 {
+                // On the head, beside the line.
+                let got = at(145.0, 114.5 + step * f64::from(copy));
+                assert!((got[0] - 0.5).abs() < 0.01 && got[1] < 0.01 && (got[2] - 0.5).abs() < 0.01, "step {step}, copy {copy}: {got:?}");
+            }
+            assert_eq!(at(180.0, 114.5), [1.0, 0.0, 0.0], "beside the copies");
+        }
+    }
+
     #[test]
     fn translucent_pattern_art_samples_over_the_lower_fill() {
         use vectorcraft_doc::pattern::pattern_paint;
@@ -5023,9 +5181,9 @@ mod tests {
         let mut n = Node::path(NodeId(1), wavy, vectorcraft_doc::Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0));
         *n.appearance.items[0].effects_mut() =
             vec![fx("stylize.dropShadow", json!({"x": 10, "y": 0, "blur": 0})), fx("distort.transform", json!({"reflectX": true}))];
-        let drawn = path_paint_art(&n).unwrap().geometric_bounds().unwrap();
+        let drawn = path_paint_art(&Document::new(100.0, 100.0), &n).unwrap().geometric_bounds().unwrap();
         n.appearance.effects = vec![fx("distort.transform", json!({"scaleH": 100_000, "scaleV": 100_000}))];
-        let sampled = path_paint_art(&n).unwrap().geometric_bounds().unwrap();
+        let sampled = path_paint_art(&Document::new(100.0, 100.0), &n).unwrap().geometric_bounds().unwrap();
         assert!((sampled.x0 - drawn.x0).abs() < 1e-6 && (sampled.x1 - drawn.x1).abs() < 1e-6, "{sampled:?}, not {drawn:?}");
     }
 
