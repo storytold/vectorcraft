@@ -2000,8 +2000,8 @@ A click with Direct Selection or Group Selection on the frame of area type that 
 Selection on an anchor of type on a path that is not selected, selects the type path: `select.typePath {ids, mode?:
 "set"|"add"|"toggle"}` (Shift adds it or removes an already selected type path on a click). `add` and `toggle` keep
 the selected ruler guides, the key guide while a type path stays selected, and the key object while it stays selected
-itself; `set` starts a new selection. When `toggle` takes the last type path away, the guides stay selected and none is
-the key.
+together with another object or a ruler guide; `set` starts a new selection. When `toggle` takes the last type path away,
+the guides stay selected and none is the key.
 With Direct Selection, a drag reshapes it. Point type has no type path, and `select.typePath` refuses it, type in
 perspective, other objects and targets that are hidden, locked or outside the isolated object. A rejected request
 leaves the previous selection unchanged. Attaching selected type to perspective ends type path mode and keeps the
@@ -8662,7 +8662,10 @@ square to their line; `copy` leaves them and selects the moved copies), and `gui
 index given twice counts once; a hidden or locked guide among them is an error and nothing is deleted) or the
 selected ones → `{count}`; each is one undo step. An `indexes` list of `guide.select`, `guide.remove` or
 `guide.setLayer` holds at most 10,000 entries; a longer one is an error. With guides selected, `edit.clear` (Delete) deletes them and `object.nudge` (the
-arrow keys) nudges them. Object › Lock › Selection (`object.lock`) and Object › Hide › Selection (`object.hide`) lock
+arrow keys) nudges them. A nudge moves them along the page's axes, also beside art or anchors that General › Constrain
+Angle moves along turned axes, or by `gridDelta` when it is given. Transform Again repeats the guides' step after a
+nudge of art or path anchors with them. A nudge of guides alone, or with a curved segment among the selected segments, does
+not change what Transform Again repeats. Object › Lock › Selection (`object.lock`) and Object › Hide › Selection (`object.hide`) lock
 or hide the selected guides on their own, with the selected art, in one undo step, except in isolation mode.
 `object.unlockAll` and `object.showAll` with the default scope, outside isolation mode, also unlock or show the
 guides locked or hidden on their own and select them as guides.
@@ -13345,7 +13348,8 @@ that art holds stay instances; an instance that is a clipping path or in one, wh
 stays an instance too: one in an envelope there stays undistorted, and a repeat's copies with sampled colors stay
 linked; a hidden or locked instance's art stays hidden or locked), outlines type, turns live shapes into paths, turns gradient meshes, those in blends, repeats and envelopes included,
 into groups of flat-colored pieces in their place in the stacking order (as `object.mesh.expand` does) and bakes effects.
-Blends become groups of their steps, and the blends inside those steps also become groups. Blends in the opacity mask
+Blends become groups of their steps, and the blends inside those steps also become groups. Symbol instances in the
+steps stay instances, those in a placed document's art included. Blends in the opacity mask
 art of an expanded object stay live. If these blends would exceed the shared generation limit, Expand returns an error and leaves the artwork as it was.
 A mesh's perspective plane, Text Wrap and any effect that could not be baked stay on its group. The pieces are cut and
 colored as in SVG export. If the mesh has no see-through points, and neither it nor a group it is in has Text Wrap,
@@ -13460,6 +13464,10 @@ overprintStroke?, showCenter?, imageMap?, url?, note?, ids?}` sets them in one u
 paths and compound paths, and `path.reverse {reversed?}` makes subpaths run counter-clockwise (true) or clockwise
 (false). When every subpath of a path or compound path turns alike, its strokes' width profiles (left and right swapped) and pen
 pressure, tilt, bearing, rotation and wheel turn with it, so the strokes draw as before. SVG export wraps an object with a URL in `<a xlink:href>`, and SVG import reads `<a href>` links back.
+The image map of a JPEG export (`imageMap`) leaves out, with a warning, an object whose URL is a `javascript:`,
+`vbscript:`, `data:` or `file:` one, and links to any other URL, relative ones such as `page.html` included. When no other object has a link, the export
+writes no image map, and `action.batch` counts the map's name only after a step that can change the URL
+and with `useArtboards: false`.
 
 With Show Center on, a selected object's center point is drawn at the center that a live rectangle, ellipse, polygon
 or star was drawn about (for a triangle that was not scaled unevenly or sheared, the point its three vertices are
@@ -18720,9 +18728,13 @@ Saving the file in the app updates the open documents that place it. `links.embe
 turns one into the editable copy placing without link gives, its symbols, patterns, swatches and images joining
 the document; so does `object.expand`. The copy of a document cropped to its artboard or page is clipped to it
 everywhere. The copy of a document placed at the bounds of its art is clipped to the placed document's frame in a
-clipping path, by which the path keeps clipping. A tint or gradient swatch linked to a swatch that the document defines
-differently joins without that link. Another editable copy of the file uses the swatches, images, patterns and
-brushes that the first one brought. The strokes, effects, pattern tiles and opacity masks in the art of its symbols
+clipping path, by which the path keeps clipping. `object.expand` turns a blend that holds placed documents into its
+steps first, so each step is an editable copy placed as the canvas draws it. The objects of those copies count toward
+the generation limit that the blends share (see Expand). A tint or gradient swatch linked to a swatch that the document
+defines differently joins without that link. Another editable copy of the file uses the swatches, images, patterns and
+brushes that the first one brought.
+
+The strokes, effects, pattern tiles and opacity masks in the art of the file's symbols
 take the size and place of the placed art. When the placement scales width and height by different amounts, stroke
 widths and the distances of effects take the mean scale, the square root of the two multiplied, so a Transform effect
 that moves art along one axis can leave it in another place than the placed file shows. A symbol whose art changes
@@ -18732,6 +18744,18 @@ symbols that show it, for instances turned or sized differently. It is refused w
 file, when those extra definitions hold more objects or path anchors than a file may, with type, meshes, appearances
 and other object data counted as the anchors they take the memory of, or when the symbols are drawn in over 65,536
 turns and sizes, or in fewer when their art holds many instances (VectorCraft's own limits).
+
+`object.expand` fits the symbols of a file to all the copies it makes of that file together, the steps of blends
+included, and copies for which a symbol draws the same share its definition. The strokes in a symbol's art scale with
+each step without another definition. Effect distances and the size of a symbol with 9-slice guides need a definition
+for each scale, and pattern tiles and unlinked opacity masks one for each place, turn or size. The limits
+above are then for all those copies together, and the turns and sizes are counted for each copy. When the copies
+differ in place, turn or size, or only some of them are in the art of symbol instances that Expand expands, the limit
+is 4,096 definitions besides one for each symbol of the file. Otherwise it stays 1024. Expand makes the copies in the
+art of those instances last. When the other copies all have one place, turn and size, they are still limited to 1024,
+and the 4,096 is for them and the copies in the instances' art together. A definition that copies in the
+art of those instances and other copies both need counts twice. Past a limit, Expand returns an error and leaves the
+artwork as it was: expand fewer copies at once, or a blend with fewer steps.
 
 `links.info {metadataOnly: true}` returns a placed document's stored `id`, `fileName`, `format`,
 `document: true`, `pageWidth`, `pageHeight`, and optional `page`. It does not read or check the source file,
