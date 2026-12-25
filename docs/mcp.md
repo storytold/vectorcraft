@@ -13264,11 +13264,16 @@ paper color, or white, with the artboards hidden; and white in Outline view. A t
 document counts as no art, unless it or a container of it has a fill, stroke or live effect. A click between the shapes
 of a symbol instance's art copies from the instance, and a Shift-click there samples what shows through, the paper
 included, unless the instance has a stroke or live effect or is in perspective, or a container of it has a fill, stroke
-or live effect. What a live effect such as a drop shadow draws outside its object, and brush art away from its stroke,
-are not sampled: the click takes the art or paper under them. A click where no art shows samples no paper, and does
-nothing, on the transparency grid, outside every artboard, with Alt, while a pick is armed (`stop`, `freeformPoint` or
-`brushKeyColor`), while a pattern is edited, while View Opacity Mask shows a mask, or for a fill while gradient mesh
-points are picked. An Alt-click or an armed pick on art works as usual.
+or live effect. A click in a gap of a path's pattern copies from the path, and a Shift-click there samples what shows
+through. It takes no paper there when the path has a live effect, a brush draws a stroke of it, or a container of it has
+a fill, stroke or live effect. Tiles, symbols and placed documents whose art has a Transform effect with `random` give no
+paper in their gaps, except when the effect is only in template layers that View > Hide Template hides. Those layers are
+not sampled, also in a pattern's tiles: a click that samples a color takes the art or paper under them, and a plain click
+on the path with the pattern still copies from the path. What a live effect such as a drop shadow draws outside its object, and brush art away from its stroke, are not sampled,
+also when the object is in a pattern's tile or a symbol's art: the click takes the art or paper under them. A click where
+no art shows samples no paper, and does nothing, on the transparency grid, outside every artboard, with Alt, while a pick
+is armed (`stop`, `freeformPoint` or `brushKeyColor`), while a pattern is edited, while View Opacity Mask shows a mask,
+or for a fill while gradient mesh points are picked. An Alt-click or an armed pick on art works as usual.
 The Eyedropper converts gray and RGB pixels with a usable embedded ICC profile to sRGB before averaging them.
 Color sampling of solid path fills and strokes combines paint opacity with the artwork beneath,
 for both native and placed art. CMYK samples combine ink amounts. In preview, translucent fills use their generated
