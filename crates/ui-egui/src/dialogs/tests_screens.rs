@@ -382,6 +382,27 @@ fn the_dialogs_own_rows_and_settings_get_no_unused_option_notes() {
     assert!(unused.is_empty(), "{unused:?}");
 }
 
+/// A resolution kept in a format's settings, which no file uses, is left out of the dialog, from the
+/// document's settings and from a preset. The format's other settings and the row's resolution stay.
+#[test]
+fn a_resolution_in_kept_format_settings_is_left_out_of_the_dialog() {
+    let (mut app, _) = app(1, true);
+    let kept = json!({"formats": [{"format": "png", "scale": "300ppi"}], "settings": {"png": {"ppi": 150, "interlaced": true}}});
+    app.run("assets.settings.set", kept.clone()).unwrap();
+    app.run("document.exportPresets.save", json!({"name": "Print", "settings": kept})).unwrap();
+    open(&mut app);
+    let opened = values(&app);
+    let mut applied = opened.clone();
+    applied.insert("formats".into(), json!([{"format": "png", "scale": "1x", "suffix": ""}]));
+    applied.insert("settings".into(), json!({}));
+    screen_formats::apply_preset(&mut applied, &preset(&mut app, "Print")).unwrap();
+    for (from, fields) in [("document", &opened), ("preset", &applied)] {
+        let png = &fields["settings"]["png"];
+        assert_eq!((png.get("ppi"), &png["interlaced"]), (None, &json!(true)), "{from}: {png}");
+        assert_eq!(fields["formats"][0]["scale"], "300ppi", "{from}");
+    }
+}
+
 #[test]
 fn checked_artboards_read_as_a_range() {
     let (mut app, _) = app(5, false);
@@ -768,7 +789,8 @@ fn cancel_stops_the_export_before_its_next_file() {
 }
 
 /// With Background Export turned off, an export into the same folder is written after the one in
-/// the background.
+/// the background, and the interface does not wait for either. Its files hold the artwork as it was
+/// when the export was asked for, and an action that starts to record meanwhile gets no step for it.
 #[test]
 fn an_export_made_at_once_waits_for_one_in_the_background() {
     let gate = Gate::default();
@@ -780,10 +802,21 @@ fn an_export_made_at_once_waits_for_one_in_the_background() {
     background_export(&mut app, false);
     let waited = gate.open_on_wait();
     let r = app.run("file.exportForScreens", p).unwrap();
-    assert!(waited.get(), "the export made at once waited for the one in the background");
-    assert!(app.background.jobs.is_empty(), "the export in the background was written first");
+    assert_eq!(r, json!({"background": true, "queued": true}));
+    assert!(!waited.get(), "the interface waited for the export in the background");
     let file = format!("{folder}/Artboard-1.svg");
-    assert_eq!((written(&files), r["files"].clone()), (vec![file.clone()], json!([file])));
+    assert!(!std::path::Path::new(&file).exists());
+    let start = app.session.journal.len();
+    app.ui.recording = Some((0, "Take".into(), start));
+    app.run("shape.rectangle", json!({"x": 1, "y": 1, "width": 5, "height": 5})).unwrap();
+    gate.open();
+    background::wait_all(&mut app);
+    // The one in the background goes through its own writer, and the one made at once writes the file.
+    assert_eq!(written(&files), [file.as_str()]);
+    assert_eq!(std::fs::read(&file).unwrap(), files.lock().unwrap()[0].1, "both hold the same artwork");
+    let steps: Vec<String> = app.session.journal_for_action(start).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(steps, ["shape.rectangle"]);
+    assert!(app.ui.recording.is_some());
     assert_eq!(app.ui.status, format!("Exported 1 file to {folder}"));
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1277,24 +1310,52 @@ impl Window {
         nodes.iter().filter_map(|(_, n)| n.label().map(str::to_string)).collect()
     }
 
-    /// The center of the control of `role` named `label`.
-    fn at(&mut self, app: &mut VectorcraftApp, label: &str, role: Role) -> egui::Pos2 {
+    /// The bounds of the control of `role` named `label`, with the frame they are from.
+    fn bounds(&mut self, app: &mut VectorcraftApp, label: &str, role: Role) -> (egui::Rect, egui::FullOutput) {
         self.run(app, vec![]);
         let out = self.run(app, vec![]);
-        let nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
+        let nodes = out.platform_output.accesskit_update.as_ref().map(|u| u.nodes.as_slice()).unwrap_or_default();
         let (_, n) =
             nodes.iter().find(|(_, n)| n.label() == Some(label) && n.role() == role).unwrap_or_else(|| panic!("no {role:?} named {label:?}"));
         let b = n.bounds().expect("bounds");
-        egui::pos2((b.x0 + b.x1) as f32 * 0.5, (b.y0 + b.y1) as f32 * 0.5)
+        let rect = egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32));
+        (rect, out)
+    }
+
+    /// The center of the control of `role` named `label`.
+    fn at(&mut self, app: &mut VectorcraftApp, label: &str, role: Role) -> egui::Pos2 {
+        self.bounds(app, label, role).0.center()
+    }
+
+    /// Presses and releases the primary button at `at`.
+    fn click(&mut self, app: &mut VectorcraftApp, at: egui::Pos2) {
+        for pressed in [true, false] {
+            let button = egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            self.run(app, vec![egui::Event::PointerMoved(at), button]);
+        }
     }
 
     /// Clicks the control of `role` named `label`.
     fn press(&mut self, app: &mut VectorcraftApp, label: &str, role: Role) {
         let at = self.at(app, label, role);
-        for pressed in [true, false] {
-            let button = egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
-            self.run(app, vec![egui::Event::PointerMoved(at), button]);
-        }
+        self.click(app, at);
+        self.run(app, vec![]);
+    }
+
+    /// Double-clicks the name painted on the tile or row named `label`.
+    fn double_click_name(&mut self, app: &mut VectorcraftApp, label: &str) {
+        let (item, out) = self.bounds(app, label, Role::ListItem);
+        // A long name is cut in its middle, so its start finds it. The dialog paints over the window, so the last such
+        // text inside the item is the item's own.
+        let start = label.chars().next().expect("a name");
+        let name = crate::tests_labels::text_shapes(&out)
+            .into_iter()
+            .filter(|(t, _)| t.galley.text().starts_with(start))
+            .map(|(t, transform)| (transform * t.visual_bounding_rect()).center())
+            .rfind(|at| item.contains(*at))
+            .unwrap_or_else(|| panic!("no name painted on {label:?}"));
+        self.click(app, name);
+        self.click(app, name);
         self.run(app, vec![]);
     }
 
@@ -1317,6 +1378,13 @@ impl Window {
         self.run(app, vec![]);
         let update = self.run(app, vec![]).platform_output.accesskit_update?;
         update.nodes.iter().find(|(id, _)| *id == update.focus).and_then(|(_, n)| n.label().map(str::to_string))
+    }
+
+    /// Whether the keyboard focus is in a text field, after the frame that lays the dialogs out.
+    fn in_text_field(&mut self, app: &mut VectorcraftApp) -> bool {
+        self.run(app, vec![]);
+        let update = self.run(app, vec![]).platform_output.accesskit_update.expect("an accessibility tree");
+        update.nodes.iter().any(|(id, n)| *id == update.focus && n.role() == Role::TextInput)
     }
 
     /// Types `text` where the focus is.
@@ -1873,6 +1941,73 @@ fn renaming_an_asset_after_export_selection_renames_it() {
         assert!(log.borrow().is_empty(), "{view}: renaming must not export");
         app.run("edit.undo", json!({})).unwrap();
         assert_eq!(asset(&app), old, "{view}: Undo restores the name");
+    }
+}
+
+/// A double click on an artboard's name opens it for typing in the grid and in the list: Enter renames the artboard
+/// (undoable), Escape cancels only the name, and neither changes the checked artboards, exports or closes the dialog.
+#[test]
+fn double_clicking_an_artboard_name_in_export_for_screens_renames_it() {
+    for view in ["grid", "list"] {
+        let (mut app, log) = app(2, true);
+        let name = |app: &VectorcraftApp| app.session.active().unwrap().doc.artboards[0].name.clone();
+        let mut w = Window::default();
+        w.names(&mut app);
+        open(&mut app);
+        set(&mut app, "view", json!(view));
+        let (old, before) = (name(&app), field(&app, "boards"));
+        w.double_click_name(&mut app, &format!("1  {old}"));
+        w.type_text(&mut app, "Cover");
+        w.key(&mut app, egui::Key::Enter);
+        assert_eq!(name(&app), "Cover", "{view}: the typed name renames the artboard");
+        w.double_click_name(&mut app, "1  Cover");
+        assert!(w.in_text_field(&mut app), "{view}: the second double click opens the name for typing");
+        w.type_text(&mut app, "Discard");
+        w.key(&mut app, egui::Key::Escape);
+        assert_eq!(name(&app), "Cover", "{view}: Escape keeps the name");
+        assert_eq!(kind(&app).as_deref(), Some(export_for_screens::KIND), "{view}: the dialog stays open");
+        assert_eq!(field(&app, "boards"), before, "{view}: the checked artboards stay");
+        assert!(log.borrow().is_empty(), "{view}: renaming must not export");
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(name(&app), old, "{view}: Undo restores the name");
+    }
+}
+
+/// A double click on an asset's name on the Assets tab opens it for typing in the grid and in the list: Enter renames
+/// the asset (undoable), Escape cancels only the name, and neither changes the checked assets, exports or closes the
+/// dialog.
+#[test]
+fn double_clicking_an_asset_name_in_export_for_screens_renames_it() {
+    for view in ["grid", "list"] {
+        let (mut app, log) = app(1, true);
+        let badge = app.run("assets.add", json!({"name": "Badge"})).unwrap()["assets"][0].as_u64().unwrap();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap();
+        app.run("assets.add", json!({"name": "Banner"})).unwrap();
+        let names = |app: &VectorcraftApp| app.session.active().unwrap().doc.assets.iter().map(|a| a.name.clone()).collect::<Vec<_>>();
+        let mut w = Window::default();
+        w.names(&mut app);
+        open(&mut app);
+        set(&mut app, "view", json!(view));
+        set(&mut app, "tab", json!("assets"));
+        set(&mut app, "assets", json!([badge]));
+        let before = field(&app, "assets");
+        // Badge is checked and Banner is not.
+        for (old, new, all) in [("Badge", "Logo", ["Logo", "Banner"]), ("Banner", "Header", ["Logo", "Header"])] {
+            w.double_click_name(&mut app, old);
+            w.type_text(&mut app, new);
+            w.key(&mut app, egui::Key::Enter);
+            assert_eq!(names(&app), all, "{view}: the typed name renames the asset");
+        }
+        w.double_click_name(&mut app, "Logo");
+        assert!(w.in_text_field(&mut app), "{view}: the last double click opens the name for typing");
+        w.type_text(&mut app, "Discard");
+        w.key(&mut app, egui::Key::Escape);
+        assert_eq!(names(&app), ["Logo", "Header"], "{view}: Escape keeps the name");
+        assert_eq!(kind(&app).as_deref(), Some(export_for_screens::KIND), "{view}: the dialog stays open");
+        assert_eq!(field(&app, "assets"), before, "{view}: the checked assets stay");
+        assert!(log.borrow().is_empty(), "{view}: renaming must not export");
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(names(&app), ["Logo", "Banner"], "{view}: Undo restores the name");
     }
 }
 

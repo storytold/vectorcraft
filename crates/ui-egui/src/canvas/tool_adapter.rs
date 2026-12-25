@@ -355,6 +355,14 @@ pub(crate) fn busy_tool(app: &VectorcraftApp) -> bool {
     app.session.tool_busy() && !app.session.tool_wants_text()
 }
 
+/// Whether an edit on the canvas is under way: an open interaction, or a tool that drags with the button down.
+/// Background work that changes the document or activates another waits for its end, and so does the progress window,
+/// which would block the input that ends it.
+pub(crate) fn edit_in_progress(app: &VectorcraftApp) -> bool {
+    let session = &app.session;
+    session.in_interaction() || (session.tool_busy() && session.pointer_held())
+}
+
 /// The engine's key for the letter or digit key `key`, from its physical name (`KeyA`, `Digit5`).
 fn engine_key(chord: Chord) -> Option<(EngineKey, bool)> {
     let shift = chord.mods.shift;
@@ -549,10 +557,11 @@ impl CanvasTool for SessionTool<'_> {
         let before = self.app().session.tool_id();
         dispatch(&mut self.app(), &PointerEvent { kind: follow, ..up }, self.view);
         // A double click on type switched a selection tool to the Type tool: the caret goes where the type was
-        // clicked, so typing edits it at once.
+        // clicked, so typing edits it at once, on a port of the type too.
         let switched = follow == PointerKind::DoubleClick && before != "type" && self.app().session.tool_id() == "type";
         if switched {
             self.app().session.set_tool_option("prevTool", &json!(before));
+            self.app().session.set_tool_option("editAtPress", &json!(true));
             for kind in [PointerKind::Down, PointerKind::Up] {
                 // Without Cmd, so the Type tool takes the click instead of lending a selection tool.
                 let mut ev = pointer_event(kind, pointer, cx);
@@ -1146,10 +1155,29 @@ fn drop_lost_press(app: &mut VectorcraftApp, ui: &Ui, pass: &ToolPass) {
     if app.canvas.grab.is_none() || ToolHost::in_gesture(ui.ctx(), pass.id) || ui.input(|i| i.pointer.any_down()) {
         return;
     }
+    drop_press(app);
+}
+
+/// Drops the press the canvas gave the tool, as the tool drops a press the framework cancels.
+pub(crate) fn drop_press(app: &mut VectorcraftApp) {
     app.canvas.grab = None;
     let view = app.view_info();
     let r = app.session.drop_tool_press(view).map(|()| vec![]);
     apply_requests(app, r);
+}
+
+/// Ends what the tool started between presses, such as the picks of a dimension, as Escape does. The Circle tool's
+/// first Escape only empties the value typed for the circle, so a tool that is still busy gets a second one.
+pub(crate) fn end_picks(app: &mut VectorcraftApp) {
+    for _ in 0..2 {
+        let view = app.view_info();
+        let r = app.session.tool_key(EngineKey::Escape, Mods::default(), view);
+        apply_requests(app, r);
+        // A key made while the tool computes an edit waits for that edit.
+        if !busy_tool(app) || app.session.tool_editing() {
+            break;
+        }
+    }
 }
 
 /// The optional Space-and-move gesture. Pressed buttons still belong to the tool host.

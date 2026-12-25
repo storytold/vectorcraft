@@ -7,7 +7,7 @@ use kurbo::{Affine, CubicBez, ParamCurveExtrema, Point, Rect, Vec2};
 
 use crate::Error;
 use crate::container::{self, Limits};
-use crate::records::{ColorRec, FillRec, GradNote, IDENTITY, Matrix, Node3, Prop, RawFile, Rec, ShapeRec, StrokeRec};
+use crate::records::{ColorRec, FillRec, GradNote, IDENTITY, Matrix, Node3, Prop, RawFile, Rec, ShapeRec, StrokeRec, TextRec};
 
 /// Red, green, blue and alpha, each 0…1.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -81,7 +81,8 @@ pub struct TextRun {
     pub color: Rgba,
 }
 
-/// A text object. `x` and `y` are the top-left of the box in y-down points.
+/// A text object. `x` and `y` are the top-left of the box in y-down points, or the start of the
+/// path the text runs along.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Text {
     pub x: f64,
@@ -91,6 +92,9 @@ pub struct Text {
     /// Local right and down axes in document points, including scale and shear.
     pub axes: [f64; 4],
     pub runs: Vec<TextRun>,
+    /// The path the text runs along from its start, measured from (`x`, `y`) along `axes`. `None`
+    /// for text in a box or at a point.
+    pub path: Option<Subpath>,
 }
 
 /// One object on a layer, back to front within its parent.
@@ -142,10 +146,10 @@ pub fn read(bytes: &[u8], limits: Limits) -> Result<Document, Error> {
 
 fn build(raw: &RawFile, limits: &Limits) -> Result<Document, Error> {
     let mut b = Builder::new(raw, limits);
-    if raw.names.iter().any(|name| name.as_ref() == "PathTextLineInfo") {
-        b.note_once("placement of text on a path was left out");
-    }
     let (pages, matrix) = b.pages()?;
+    if let Some(page) = pages.first() {
+        b.corner = [page.x, page.y];
+    }
     let ids = b.list(b.block_layers());
     b.spend_work(ids.len())?;
     let mut layers = Vec::new();
@@ -153,6 +157,9 @@ fn build(raw: &RawFile, limits: &Limits) -> Result<Document, Error> {
         if let Some(layer) = b.layer(id, matrix)? {
             layers.push(layer);
         }
+    }
+    if layers.is_empty() {
+        b.note("no layers were found, so no art was read");
     }
     let warnings = b.notes.into_iter().map(|(k, n)| format!("{k} ({n})")).collect();
     Ok(Document { pages, layers, warnings })
@@ -182,6 +189,8 @@ struct Builder<'a> {
     text_styles: HashMap<u32, (&'a str, f64, Rgba)>,
     stack: Vec<u32>,
     mask_only: bool,
+    /// Top left of the first page, where text that has lost its path is placed.
+    corner: [f64; 2],
 }
 
 impl<'a> Builder<'a> {
@@ -208,6 +217,7 @@ impl<'a> Builder<'a> {
             text_styles: HashMap::new(),
             stack: Vec::new(),
             mask_only: false,
+            corner: [0.0, 0.0],
         }
     }
 
@@ -397,7 +407,7 @@ impl<'a> Builder<'a> {
                 }
                 Ok(out)
             }
-            Step::Text(text) => Ok(self.text_item(id, text, matrix).into_iter().collect()),
+            Step::Text(text) => Ok(self.text_item(id, text, matrix)?.into_iter().collect()),
             Step::Image => {
                 self.note("placed images were left out");
                 Ok(Vec::new())
@@ -606,8 +616,17 @@ impl<'a> Builder<'a> {
         self.one(group, mul(matrix, local))
     }
 
-    fn text_item(&mut self, id: u32, text: &crate::records::TextRec, matrix: Matrix) -> Option<Item> {
+    fn text_item(&mut self, id: u32, text: &TextRec, matrix: Matrix) -> Result<Option<Item>, Error> {
         let m = mul(matrix, self.xform(text.xform));
+        let on_path = self.raw.name(id) == "TFOnPath";
+        if on_path {
+            if let Some(line) = self.text_line(text)? {
+                return Ok(self.text_along(text, m, line));
+            }
+            if prop_num(&text.props, 0x134C).or_else(|| prop_num(&text.props, 0x13DC)).is_none() {
+                return Ok(self.unplaced_text(text));
+            }
+        }
         let [left, top, width, height] = *self.frames.entry(id).or_insert_with(|| {
             [
                 prop_num(&text.props, 0x134C).unwrap_or(0.0),
@@ -617,17 +636,71 @@ impl<'a> Builder<'a> {
             ]
         });
         let origin = apply(m, [left, top]);
-        let axes = [m[0], m[3], -m[1], -m[4]];
+        let axes = text_axes(m);
         if !origin.iter().chain(axes.iter()).all(|v| v.is_finite()) {
+            self.note("non-finite text coordinates were left out");
+            return Ok(None);
+        }
+        let runs = self.runs(text.text, text.attrs);
+        if runs.iter().all(|r| r.text.is_empty()) {
+            return Ok(None);
+        }
+        if on_path {
+            self.note("text whose path could not be read was placed at its stored frame");
+        }
+        // Glyph and frame coordinates run downwards from the FreeHand box top.
+        Ok(Some(Item::Text(Text { x: origin[0], y: origin[1], width, height, axes, runs, path: None })))
+    }
+
+    /// The path a `TFOnPath` record names, in the record's own coordinates. `None` when the id is
+    /// missing, names something other than a path, or names a path with no length. Every visit
+    /// keeps its geometry charge, because each one builds the path again even when no text uses it.
+    fn text_line(&mut self, text: &TextRec) -> Result<Option<Subpath>, Error> {
+        let raw = self.raw;
+        let Some(Rec::Path { closed, nodes, .. }) = prop_ref(&text.props, 0x13D1).and_then(|id| raw.get(id)) else { return Ok(None) };
+        self.charge_geometry(segment_count(nodes.len(), *closed))?;
+        Ok(subpath(nodes, *closed)?.filter(|sub| sub.cubics.iter().flatten().any(|p| *p != sub.start)))
+    }
+
+    /// Text along `line`. The letters stand on the left of the path's direction in FreeHand's y-up
+    /// space, and flipping the path with them keeps them on that side.
+    fn text_along(&mut self, text: &TextRec, m: Matrix, mut line: Subpath) -> Option<Item> {
+        let start = line.start;
+        let axes = text_axes(m);
+        let placed = std::iter::once(&start).chain(line.cubics.iter().flatten()).all(|p| finite_pt(apply(m, *p)));
+        if !(placed && axes.iter().all(|v| v.is_finite())) {
             self.note("non-finite text coordinates were left out");
             return None;
         }
+        let mut runs = self.runs(text.text, text.attrs);
+        let joined = join_lines(&mut runs);
+        if runs.is_empty() {
+            return None;
+        }
+        self.note(
+            "text on a path was laid out again from the start of its path, without its stored letter positions, and letters past the end of the path are hidden",
+        );
+        if joined {
+            self.note("text on a path with more than one line was joined into one line");
+        }
+        line.start = [0.0, 0.0];
+        for p in line.cubics.iter_mut().flatten() {
+            *p = [p[0] - start[0], start[1] - p[1]];
+        }
+        let [x, y] = apply(m, start);
+        Some(Item::Text(Text { x, y, width: 0.0, height: 0.0, axes, runs, path: Some(line) }))
+    }
+
+    /// Text that has lost its path, upright with its first line at the top left of the first page.
+    fn unplaced_text(&mut self, text: &TextRec) -> Option<Item> {
         let runs = self.runs(text.text, text.attrs);
         if runs.iter().all(|r| r.text.is_empty()) {
             return None;
         }
-        // Glyph and frame coordinates run downwards from the FreeHand box top.
-        Some(Item::Text(Text { x: origin[0], y: origin[1], width, height, axes, runs }))
+        self.note("text whose path could not be read was placed at the top left of the first page");
+        let size = runs.iter().map(|r| r.size).fold(0.0, f64::max);
+        let [x, y] = self.corner;
+        Some(Item::Text(Text { x, y: y + size, width: 0.0, height: 0.0, axes: [1.0, 0.0, 0.0, 1.0], runs, path: None }))
     }
 
     fn runs(&mut self, story: u32, defaults: u32) -> Vec<TextRun> {
@@ -1189,6 +1262,36 @@ fn mul(a: Matrix, b: Matrix) -> Matrix {
     ]
 }
 
+/// Put the lines of `runs` on one line, with a space for the breaks between two of them. Breaks
+/// before the first line and after the last are dropped, and so are runs left empty. True when
+/// there was more than one line.
+fn join_lines(runs: &mut Vec<TextRun>) -> bool {
+    let (mut started, mut broken, mut joined) = (false, false, false);
+    for run in runs.iter_mut() {
+        let mut line = String::with_capacity(run.text.len());
+        for c in run.text.chars() {
+            if c == '\n' {
+                broken = started;
+                continue;
+            }
+            if broken {
+                line.push(' ');
+                joined = true;
+            }
+            (started, broken) = (true, false);
+            line.push(c);
+        }
+        run.text = line;
+    }
+    runs.retain(|run| !run.text.is_empty());
+    joined
+}
+
+/// The right and down axes of text placed by `m`, for [`Text::axes`].
+fn text_axes(m: Matrix) -> [f64; 4] {
+    [m[0], m[3], -m[1], -m[4]]
+}
+
 fn apply(m: Matrix, p: [f64; 2]) -> [f64; 2] {
     [m[0] * p[0] + m[1] * p[1] + m[2], m[3] * p[0] + m[4] * p[1] + m[5]]
 }
@@ -1450,7 +1553,7 @@ enum Step<'a> {
     Shape(ShapeRec),
     Symbol { class: u32, matrix: Matrix },
     Blend([u32; 3]),
-    Text(&'a crate::records::TextRec),
+    Text(&'a TextRec),
     Image,
     Guides,
     Other(String),
@@ -1521,10 +1624,10 @@ mod tests {
         };
         let matrix = [0.0, -2.0, 30.0, -1.0, 0.5, 40.0];
         let mut builder = Builder::new(&file, &Limits::default());
-        let Some(Item::Text(t)) = builder.text_item(4, &column, matrix) else { panic!("text") };
+        let Some(Item::Text(t)) = builder.text_item(4, &column, matrix).unwrap() else { panic!("text") };
         let corner = [t.x + t.axes[0] * t.width + t.axes[2] * t.height, t.y + t.axes[1] * t.width + t.axes[3] * t.height];
         assert_eq!(corner, apply(matrix, [90.0, -60.0]));
-        let Some(Item::Text(other)) = builder.text_item(4, &column, IDENTITY) else { panic!("second instance") };
+        let Some(Item::Text(other)) = builder.text_item(4, &column, IDENTITY).unwrap() else { panic!("second instance") };
         assert_eq!((other.width, other.height), (t.width, t.height));
         assert_ne!(other.axes, t.axes);
         assert_eq!(builder.frames.len(), 1);
@@ -1762,9 +1865,135 @@ mod tests {
             props: vec![Prop { kind: 0, id: 0x134C, num: 4 << 16 }, Prop { kind: 0, id: 0x13DC, num: 4 << 16 }],
         };
         let text_budget = builder.text_budget;
-        assert!(builder.text_item(1, &column, matrix).is_none());
+        assert!(builder.text_item(1, &column, matrix).unwrap().is_none());
         assert_eq!(builder.text_budget, text_budget);
         assert!(builder.notes.contains_key("non-finite text coordinates were left out"));
-        assert!(builder.text_item(1, &column, IDENTITY).is_some());
+        assert!(builder.text_item(1, &column, IDENTITY).unwrap().is_some());
+    }
+
+    /// Record 1 is `line`, record 4 a story that reads "Ink", and record 5 a `TFOnPath`.
+    fn path_text_file(line: Rec) -> RawFile {
+        RawFile {
+            version: 11,
+            names: ["Path", "TextBlok", "Paragraph", "TString", "TFOnPath"].map(Into::into).to_vec(),
+            block_id: 0,
+            props_id: 0,
+            fallback: None,
+            recs: vec![
+                line,
+                Rec::Str("Ink".into()),
+                Rec::Paragraph(crate::records::ParaRec { block: 2, runs: vec![] }),
+                Rec::Story { paras: vec![3] },
+            ],
+        }
+    }
+
+    fn line_through(points: &[[f64; 2]], closed: bool) -> Rec {
+        let nodes = points.iter().map(|&a| Node3 { a, cin: a, cout: a }).collect();
+        Rec::Path { style: 0, closed, even_odd: false, nodes }
+    }
+
+    fn on_line(props: Vec<Prop>) -> TextRec {
+        TextRec { xform: 0, text: 4, attrs: 0, props }
+    }
+
+    fn line_id(num: u32) -> Prop {
+        Prop { kind: 2, id: 0x13D1, num }
+    }
+
+    #[test]
+    fn a_text_line_lands_where_the_groups_matrix_puts_the_path() {
+        let points = [[10.0, 20.0], [40.0, 20.0], [40.0, 60.0]];
+        let turned_and_mirrored = [0.0, -2.0, 30.0, -1.0, 0.5, 40.0];
+        for closed in [false, true] {
+            let file = path_text_file(line_through(&points, closed));
+            let mut builder = Builder::new(&file, &Limits::default());
+            let Some(Item::Text(t)) = builder.text_item(5, &on_line(vec![line_id(1)]), turned_and_mirrored).unwrap() else { panic!("text") };
+            let line = t.path.expect("a path");
+            assert_eq!(line.closed, closed);
+            assert_eq!([t.x, t.y], apply(turned_and_mirrored, points[0]));
+            let placed: Vec<_> = std::iter::once(line.start)
+                .chain(line.cubics.iter().map(|c| c[2]))
+                .map(|p| [t.x + t.axes[0] * p[0] + t.axes[2] * p[1], t.y + t.axes[1] * p[0] + t.axes[3] * p[1]])
+                .collect();
+            let back = closed.then_some(points[0]);
+            let want: Vec<_> = points.into_iter().chain(back).map(|p| apply(turned_and_mirrored, p)).collect();
+            assert_eq!(placed, want);
+        }
+    }
+
+    #[test]
+    fn text_without_a_usable_path_goes_to_the_first_pages_corner() {
+        let straight = || line_through(&[[900.0, 900.0], [950.0, 900.0]], false);
+        for (what, line, props) in [
+            ("no id", straight(), vec![]),
+            ("an id past the records", straight(), vec![line_id(77)]),
+            ("an id of another record", straight(), vec![line_id(2)]),
+            ("a path with no nodes", line_through(&[], false), vec![line_id(1)]),
+            ("a path with no length", line_through(&[[900.0, 900.0], [900.0, 900.0]], true), vec![line_id(1)]),
+        ] {
+            let file = path_text_file(line);
+            let mut builder = Builder::new(&file, &Limits::default());
+            builder.corner = [300.0, 50.0];
+            let Some(Item::Text(t)) = builder.text_item(5, &on_line(props), [1.0, 0.0, -5000.0, 0.0, -1.0, 5000.0]).unwrap() else {
+                panic!("{what}")
+            };
+            assert_eq!((t.x, t.path), (300.0, None), "{what}");
+            assert_eq!(t.y, 50.0 + t.runs[0].size, "{what}");
+            assert!(builder.notes.contains_key("text whose path could not be read was placed at the top left of the first page"), "{what}");
+        }
+    }
+
+    #[test]
+    fn path_text_without_a_path_keeps_a_stored_frame() {
+        let file = path_text_file(line_through(&[], false));
+        let left = || Prop { kind: 0, id: 0x134C, num: 30 << 16 };
+        let top = || Prop { kind: 0, id: 0x13DC, num: 70 << 16 };
+        for (props, corner) in [(vec![left(), top()], [30.0, 70.0]), (vec![left()], [30.0, 0.0]), (vec![top()], [0.0, 70.0])] {
+            let mut builder = Builder::new(&file, &Limits::default());
+            builder.corner = [300.0, 50.0];
+            let Some(Item::Text(t)) = builder.text_item(5, &on_line(props), IDENTITY).unwrap() else { panic!("text at {corner:?}") };
+            assert_eq!([t.x, t.y], corner);
+            assert!(builder.notes.contains_key("text whose path could not be read was placed at its stored frame"), "{:?}", builder.notes);
+        }
+    }
+
+    #[test]
+    fn overflowing_text_lines_do_not_expand_the_story() {
+        let file = path_text_file(line_through(&[[4.0, 4.0], [8.0, 4.0]], false));
+        let mut builder = Builder::new(&file, &Limits::default());
+        let huge = [f64::MAX / 2.0, 0.0, 0.0, 0.0, f64::MAX / 2.0, 0.0];
+        let text_budget = builder.text_budget;
+        assert!(builder.text_item(5, &on_line(vec![line_id(1)]), huge).unwrap().is_none());
+        assert_eq!(builder.text_budget, text_budget);
+        assert!(builder.notes.contains_key("non-finite text coordinates were left out"));
+    }
+
+    /// Text that draws nothing, or whose path has no length, still builds the path on each visit.
+    #[test]
+    fn every_visit_of_a_text_line_spends_geometry() {
+        let bent = || line_through(&[[4.0, 4.0], [8.0, 4.0], [8.0, 8.0]], false);
+        let flat = || line_through(&[[4.0, 4.0]; 3], false);
+        let text = || on_line(vec![line_id(1)]);
+        for (what, line, record) in [("shown", bent(), text()), ("no story", bent(), TextRec { text: 0, ..text() }), ("no length", flat(), text())] {
+            let file = path_text_file(line);
+            let mut builder = Builder::new(&file, &Limits { max_geometry: 5, ..Limits::default() });
+            assert!(builder.text_item(5, &record, IDENTITY).is_ok(), "{what}");
+            assert!(builder.text_item(5, &record, IDENTITY).is_ok(), "{what}");
+            let error = builder.text_item(5, &record, IDENTITY).unwrap_err().to_string();
+            assert_eq!(error, "the FreeHand file claims more path geometry than can be read", "{what}");
+        }
+    }
+
+    #[test]
+    fn only_text_with_a_second_line_warns_that_its_lines_were_joined() {
+        for (paras, joined) in [(vec![3], false), (vec![5, 3, 5], false), (vec![3, 3], true)] {
+            let mut file = path_text_file(line_through(&[[0.0, 0.0], [90.0, 0.0]], false));
+            file.recs[3] = Rec::Story { paras: paras.clone() };
+            file.recs.push(Rec::Paragraph(crate::records::ParaRec { block: 0, runs: vec![] }));
+            let mut builder = Builder::new(&file, &Limits::default());
+            assert!(builder.text_item(5, &on_line(vec![line_id(1)]), IDENTITY).unwrap().is_some(), "{paras:?}");
+            assert_eq!(builder.notes.contains_key("text on a path with more than one line was joined into one line"), joined, "{paras:?}");
+        }
     }
 }

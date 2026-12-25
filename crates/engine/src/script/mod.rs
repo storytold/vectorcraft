@@ -56,6 +56,10 @@
 //! `Document.print` to a printer prepares its job in memory; the session holds the jobs of a run
 //! only after the run's changes are kept, for the frontend to send once the person approves them
 //! ([`printing`]).
+//!
+//! `app.saveWorkspace` and the other workspace methods change the run's copy of the frontend's
+//! workspaces; the session holds the changes of a run that is kept, for the frontend to make
+//! ([`workspaces`]).
 
 pub mod actions;
 pub mod console;
@@ -66,6 +70,7 @@ pub mod include;
 pub mod palettes;
 pub mod printing;
 pub mod scriptui;
+pub mod workspaces;
 
 pub use dialogs::{DialogAnswer, DialogKind, ScriptDialog};
 pub use palettes::{ScriptPalette, Waiting};
@@ -191,6 +196,7 @@ pub fn refused_to_scripts(id: &str) -> bool {
         "text.addFontFiles",
         "text.findFontFiles",
         "text.rescanFonts",
+        "text.useDocumentFonts",
         "links.findFiles",
         "file.place.queue",
         "color.loadProfile",
@@ -2233,6 +2239,20 @@ impl Session {
         std::mem::take(&mut self.script_prints)
     }
 
+    /// The changes to the workspaces the kept runs made, in order, which the session no longer
+    /// holds: the frontend makes them ([`workspaces`]).
+    pub fn take_script_workspace_changes(&mut self) -> Vec<workspaces::WorkspaceChange> {
+        std::mem::take(&mut self.script_workspace_changes)
+    }
+
+    /// Adds to the last run's report (`workspaceError`) why the frontend left out changes the run
+    /// made to the workspaces.
+    pub fn report_script_workspace_error(&mut self, error: &str) {
+        if let Some(report) = self.script_report.as_mut().and_then(Value::as_object_mut) {
+            report.insert("workspaceError".into(), json!(error));
+        }
+    }
+
     /// The Script Console: the lines of this session's runs, oldest first.
     pub fn script_console(&self) -> &console::Console {
         &self.script_console
@@ -2632,6 +2652,7 @@ impl Session {
         // The printers the frontend listed are this run's alone, and a run may not print while
         // jobs an earlier run prepared still wait for the person.
         host.dom.start_printing(self.script_printers.take(), !self.script_prints.is_empty());
+        host.dom.workspaces.start(self.script_workspaces.take());
         *link.borrow_mut() = Some(host.clone());
         let args = match to_data(&Value::Object(request.args), &DataLimits::default(), 0, &mut (0, 0)) {
             Ok(args) => args,
@@ -3010,6 +3031,7 @@ impl Session {
             report["prints"] = json!(prints.len());
             self.script_prints = prints;
         }
+        self.script_workspace_changes.extend(host.dom.workspaces.take_changes());
         let rejections = rejections_report(host, &job.realm);
         if let (false, Some(o)) = (rejections.is_empty(), report.as_object_mut()) {
             o.insert("unhandledRejections".into(), Value::Array(rejections));

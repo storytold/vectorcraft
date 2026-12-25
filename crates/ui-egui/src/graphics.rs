@@ -19,6 +19,8 @@ use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use craft::theme::ModeChoice;
+
 use crate::VectorcraftApp;
 
 /// Raised by the host when the window's graphics device is lost (from any thread), read on the UI
@@ -104,6 +106,20 @@ impl VectorcraftApp {
         self.session.documents().iter().filter(|st| st.is_dirty()).all(|st| st.recovery.as_ref().is_some_and(|c| st.same_content(&c.doc)))
     }
 
+    /// The window, whose graphics device is lost ([`Self::graphics_lost`]), was asked to close. It
+    /// can't show the Save Changes question: [`Self::close_decision`] closes it once the files being
+    /// written in the background are done, or at once when it is asked again. The modified
+    /// documents keep their recovery copies for the next launch.
+    pub fn close_without_questions(&mut self) {
+        crate::unsaved::close_unseen(self);
+    }
+
+    /// Whether the host closes the window now: Quit has nothing left to ask or to wait for, whatever
+    /// the status bar shows since.
+    pub fn quits(&self) -> bool {
+        self.ui.status == "quit" || self.close_waits.quits()
+    }
+
     /// Textures live in one egui context. When the host hands the app a new one (it started again
     /// after losing its graphics), everything uploaded to the old one is made again: the fonts and
     /// theme, the canvas, the place cursor's thumbnails and every [`TexCache`]. The host hands it
@@ -116,6 +132,12 @@ impl VectorcraftApp {
             return;
         }
         ctx.add_plugin(crate::menus::model::MenuInputPass);
+        // egui follows the system's light or dark mode until it is given one. The root's `EguiStyle::Theme` gives it the
+        // interface theme's only where the two differ, so without this a later change of the system's mode would show.
+        ctx.set_theme(match crate::theme::root_theme(&self.session.prefs).1 {
+            ModeChoice::Light => egui::Theme::Light,
+            _ => egui::Theme::Dark,
+        });
         if self.context != 0 {
             // These questions belong to the adopted context's dialog host. Its replacement
             // cannot deliver their answers: cancel them before file polling can wait on them.
@@ -274,6 +296,26 @@ mod tests {
         }
         let canvas = app.canvas.texture.as_ref().map(egui::TextureHandle::id).expect("the canvas is drawn again");
         assert_eq!(texture_name(&new, canvas).as_deref(), Some("canvas"), "uploaded to the new context");
+    }
+
+    /// egui's own style is that of the interface theme, also when the system's mode changes while the app runs.
+    #[test]
+    fn the_interface_theme_sets_eguis_style_in_either_system_mode() {
+        use egui::Theme;
+
+        let mut app = app();
+        let ctx = crate::testing::ui_context();
+        for (brightness, theme) in [("mediumDark", Theme::Dark), ("light", Theme::Light)] {
+            app.session.prefs.ui_brightness = brightness.into();
+            for system in [Theme::Dark, Theme::Light] {
+                for _ in 0..2 {
+                    let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0)));
+                    let raw = egui::RawInput { screen_rect, system_theme: Some(system), ..Default::default() };
+                    crate::testing::app_frame(&mut app, &ctx, raw);
+                }
+                assert_eq!(ctx.theme(), theme, "{brightness} on a {system:?} system");
+            }
+        }
     }
 
     #[test]
