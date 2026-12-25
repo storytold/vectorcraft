@@ -25,6 +25,8 @@ use crate::{Node, NodeId, NodeKind};
 thread_local! {
     /// Are the copies of raised members marked ([`MarkRaised`])?
     static MARK_RAISED: Cell<bool> = const { Cell::new(false) };
+    /// Does [`settle_raised_copies`] leave every mark ([`KeepRaised`])?
+    static KEEP_RAISED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Until it is dropped, Intertwine groups on this thread expand with their copies of raised members
@@ -47,6 +49,23 @@ impl MarkRaised {
 impl Drop for MarkRaised {
     fn drop(&mut self) {
         MARK_RAISED.set(self.0);
+    }
+}
+
+/// Until it is dropped, [`settle_raised_copies`] on this thread leaves the marks in art as they are.
+/// Unlike [`MarkRaised`], it marks no more copies. It is held for the art of a symbol, a pattern or an
+/// opacity mask, which can be drawn inside an object that takes its members as shapes.
+pub struct KeepRaised(bool);
+
+impl KeepRaised {
+    pub fn enter() -> Self {
+        Self(KEEP_RAISED.replace(true))
+    }
+}
+
+impl Drop for KeepRaised {
+    fn drop(&mut self) {
+        KEEP_RAISED.set(self.0);
     }
 }
 
@@ -83,7 +102,8 @@ pub fn without_raised_copies(n: &Node) -> Cow<'_, Node> {
 /// shapes, which leaves them out each time it is evaluated, as it does the copies of a live Intertwine.
 /// They keep them everywhere in `n` while [`MarkRaised`] asks for marks, since `n` is then made for such
 /// an object around it. Other objects only draw the copies, which lose their marks and are clip groups
-/// like others in a document. Opacity masks are settled as art of their own.
+/// like others in a document. Opacity masks are settled as art of their own. While [`KeepRaised`] is
+/// held, all marks stay.
 pub fn settle_raised_copies(n: &mut Node, takes_shapes: fn(&Node) -> bool) {
     fn marked(n: &Node) -> bool {
         n.extras().raised_copy || n.extras().mask.as_deref().is_some_and(|m| marked(&m.art)) || n.children().into_iter().flatten().any(|c| marked(c))
@@ -102,7 +122,7 @@ pub fn settle_raised_copies(n: &mut Node, takes_shapes: fn(&Node) -> bool) {
             settle(Arc::make_mut(c), takes_shapes, taken);
         }
     }
-    if marked(n) {
+    if !KEEP_RAISED.get() && marked(n) {
         settle(n, takes_shapes, MarkRaised::on());
     }
 }
@@ -370,6 +390,12 @@ mod tests {
             settle_raised_copies(&mut made, |_| false);
         }
         assert_eq!(made, taken);
+        // Art of a symbol, a pattern or a mask keeps every mark.
+        {
+            let _keep = KeepRaised::enter();
+            settle_raised_copies(&mut n, |_| false);
+        }
+        assert_eq!(count(&n), (14, 2));
         settle_raised_copies(&mut n, |_| false);
         assert_eq!(count(&n), (14, 0));
         assert!(matches!(without_raised_copies(&n), Cow::Borrowed(_)));
