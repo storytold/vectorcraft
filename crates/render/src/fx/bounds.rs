@@ -153,20 +153,26 @@ pub(crate) fn effected_path_carrying(doc: &Document, n: &Node, bp: &BezPath) -> 
     apply_carrying(&n.appearance.effects, bp, &GeomContext { doc: Some(doc), ..GeomContext::of(n) })
 }
 
-/// `n`, a path or compound path whose own Rasterize effect is followed by Transform effects that
-/// move or copy its image ([`effects::rasterize_stage`]), with those Transform effects hidden, and
-/// the maps they place the image by, the lowest first ([`effects::stage_maps`]): the image is made
-/// of that node's art on its own pixel grid, then drawn through each map. `None` for any other
-/// object, when the node without those Transform effects is drawn through its art
-/// ([`has_object_fx`]: Crop Marks, a 3D effect…), other than a [`effects::placed_image_group`], and
-/// when the art before the Transform effects is empty.
+/// `n`, a path, compound path, type or image whose own Rasterize effect is followed by Transform
+/// effects that move or copy its image ([`effects::rasterize_stage`]), with those Transform effects
+/// hidden, and the maps they place the image by, the lowest first ([`effects::stage_maps`]): the
+/// image is made of that node's art on its own pixel grid, then drawn through each map. `None` for
+/// any other object, when a path without those Transform effects is drawn through its art
+/// ([`has_object_fx`]: Crop Marks, a 3D effect…), other than a [`effects::placed_image_group`], for
+/// type and images that [`effects::art_stage_maps`] gives no places, and when the art before the
+/// Transform effects is empty.
 pub(crate) fn rasterize_stage(doc: &Document, n: &Node) -> Option<(Node, Vec<Affine>)> {
-    if !has_fx(n) {
+    let art = stages_art(n);
+    if !art && !has_fx(n) {
         return None;
     }
     let at = effects::rasterize_stage(&n.appearance.effects, n.id.0)?;
     let mut stage = n.clone();
     stage.appearance.effects = effects::staged_effects(&n.appearance.effects, &at, n.id.0);
+    if art {
+        let maps = effects::art_stage_maps(Some(doc), &stage, &n.appearance.effects, &at)?;
+        return Some((stage, maps));
+    }
     if has_object_fx(&stage) && effects::placed_image_group(&stage).is_none() {
         return None;
     }
@@ -180,11 +186,26 @@ pub(crate) fn rasterize_stage(doc: &Document, n: &Node) -> Option<(Node, Vec<Aff
     Some((stage, maps))
 }
 
-/// The outline, with its fill rule, that raster effects on `n`, a path or compound path, clip to
-/// when a Rasterize effect drew it as an image: the box of an image on white, else the outline of
-/// the art in the image, in every place the Transform effects after it put the image. `None` when no
-/// Rasterize effect on white is listed and no Transform effect moves the image, so that they clip to
-/// the path.
+/// Is `n` type or an image, whose Rasterize image ([`rasterize_stage`]) is made of its art
+/// ([`Renderer::fx_art`]) instead of a path?
+pub(super) fn stages_art(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Text(_) | NodeKind::Image(_))
+}
+
+/// The outline of the art in the image of `stage` ([`rasterize_stage`]), that of the art drawn for
+/// type or an image, with its fill rule.
+fn stage_outline(symbols: &SymbolBoxes, stage: &Node) -> Option<Outline> {
+    if stages_art(stage) {
+        return effects::clip_outline_for_output(&Renderer::new().fx_art(symbols, &Arc::new(stage.clone()), false));
+    }
+    effects::clip_outline_for_output(stage)
+}
+
+/// The outline, with its fill rule, that raster effects on `n`, a path, compound path, type or
+/// image, clip to when a Rasterize effect drew it as an image: the box of an image on white, else the
+/// outline of the art in the image, in every place the Transform effects after it put the image.
+/// `None` when no Rasterize effect on white is listed and no Transform effect moves the image, so
+/// that they clip to the art.
 pub(super) fn image_outline(symbols: &SymbolBoxes, n: &Node) -> Option<(BezPath, FillRule)> {
     let (outline, maps) = image_places(symbols, n)?;
     Some(effects::placed_outline(&outline, &maps))
@@ -206,7 +227,7 @@ fn image_places(symbols: &SymbolBoxes, n: &Node) -> Option<(Outline, Vec<Affine>
         return white(&group).or_else(|| image_places(symbols, group.children()?.first()?));
     }
     if let Some((stage, maps)) = rasterize_stage(doc, n) {
-        let (outline, inner) = image_places(symbols, &stage).or_else(|| Some((effects::clip_outline_for_output(&stage)?, vec![Affine::IDENTITY])))?;
+        let (outline, inner) = image_places(symbols, &stage).or_else(|| Some((stage_outline(symbols, &stage)?, vec![Affine::IDENTITY])))?;
         return Some((outline, effects::nested_places(&maps, &inner)));
     }
     white(n)
@@ -1730,6 +1751,11 @@ fn measured_cull_bounds_in(
         NodeKind::PlacedDocument(p) if work.remaining.get() == 0 => placed_fallback_bounds(symbols, n, p, after_reshape, brush, work),
         NodeKind::SymbolInstance { .. } if work.remaining.get() == 0 => symbol_fallback_bounds(symbols, n, after_reshape, brush, work),
         _ if has_fx(n) => visual_bounds_in(symbols, n, work.drawn),
+        _ if stages_art(n)
+            && let Some(b) = staged_cull_bounds(symbols, n, &|n| cull_bounds_in(symbols, n, after_reshape, brush, painted_results, work)) =>
+        {
+            b
+        }
         _ if !has_object_fx(n)
             && let Some(b) = letters_bounds(symbols, n, after_reshape, painted_results, work) =>
         {
@@ -1769,6 +1795,18 @@ fn measured_cull_bounds_in(
         NodeKind::Intertwine { .. } => craft_geom::union_opt(plain_cull_bounds_in(symbols, n, false), placed_live_effect_bounds(symbols, n)),
         _ => shown_bounds(symbols, n, after_reshape, painted_results, work),
     }
+}
+
+/// How far type or an image `n` reaches with its Rasterize image in the places that the Transform
+/// effects after it put it in ([`rasterize_stage`]), with the raster effects that paint around them
+/// ([`effects::placed_image_group`]); `measure` measures the object in the image, or the group.
+/// `None` when no Transform effect places an image of `n`.
+fn staged_cull_bounds(symbols: &SymbolBoxes, n: &Node, measure: &dyn Fn(&Node) -> Option<Rect>) -> Option<Option<Rect>> {
+    if let Some(group) = effects::placed_image_group(n) {
+        return Some(measure(&group));
+    }
+    let (stage, maps) = rasterize_stage(symbols.document(), n)?;
+    Some(measure(&stage).and_then(|b| staged_reach(&maps, b)))
 }
 
 /// What type, or a live object that draws some, paints, when `work` asks for its letters: the union

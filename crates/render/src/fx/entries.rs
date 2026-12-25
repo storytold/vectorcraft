@@ -199,6 +199,12 @@ impl StagePlaces {
     pub(super) fn holds(&self, group: &Arc<Node>) -> bool {
         matches!(self.group.get(), Some(Some(g)) if Arc::ptr_eq(g, group))
     }
+
+    /// Whether `a` is the stage and is not kept across frames, so that its places share what is made
+    /// of it.
+    pub(super) fn is_unkept_stage(&self, a: &Arc<Node>) -> bool {
+        !self.kept && Arc::ptr_eq(&self.stage, a)
+    }
 }
 
 /// The band pixels of a [`Kept`] image.
