@@ -1244,6 +1244,44 @@ fn composite_simulation_darkens_overprinting_character_fills_and_strokes() {
     }
 }
 
+/// A composite that simulates overprinting draws overprinting characters that isolate blending in one
+/// isolated group more, where their Darken finds nothing below them.
+#[test]
+fn composite_simulation_keeps_the_overprint_of_isolating_type_in_a_group() {
+    let groups = |isolate: bool| {
+        let style = vectorcraft_doc::CharStyle { fill: Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0)), overprint_fill: true, ..Default::default() };
+        let text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(20.0, 60.0), "Hi", style);
+        let mut n = Node::new(vectorcraft_doc::NodeId(0), NodeKind::Text(Box::new(text)));
+        n.isolate = isolate;
+        let out = job(&over_cyan(vec![n]), json!({"advanced": {"overprints": "simulate"}}));
+        let pdf = String::from_utf8_lossy(&out.bytes).replace(' ', "");
+        assert!(pdf.contains("/Darken"), "isolate {isolate}");
+        pdf.matches("/Itrue").count()
+    };
+    assert_eq!(groups(true), groups(false) + 1);
+}
+
+/// A brushed stroke that overprints in a path that isolates blending covers the ink below the path
+/// on a plate its color has no ink on, where its gray is paper white.
+#[test]
+fn an_isolating_overprinting_brushed_stroke_covers_the_inks_below_on_separations() {
+    let inked = |isolate: bool| {
+        let mut look = Appearance::basic(Paint::None, Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0)), 10.0);
+        let stroke = look.stroke_mut().unwrap();
+        (stroke.brush, stroke.overprint) = (Some("3 pt. Round".into()), true);
+        let mut n = Node::path(vectorcraft_doc::NodeId(0), shapes::line((20.0, 50.0).into(), (180.0, 50.0).into()), look);
+        n.isolate = isolate;
+        let d = over_cyan(vec![n]);
+        assert!(d.setup.discard_white_overprint);
+        let opts = PrintOptions { settings: settings(json!({"output": {"mode": "separations"}})), ..Default::default() };
+        assert!(plan(&d, &opts).unwrap().plates[0].brush_plate.is_some());
+        let out = job(&d, json!({"output": {"mode": "separations"}}));
+        String::from_utf8_lossy(&out.bytes).replace(' ', "").matches("/Itrue").count()
+    };
+    // The cyan plate and the yellow plate each get a group.
+    assert!(inked(true) >= inked(false) + 2);
+}
+
 #[test]
 fn a_type_objects_own_black_fill_overprints_on_separations() {
     // No character fill: the type object's own fill paints the characters.

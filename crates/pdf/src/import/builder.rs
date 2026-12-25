@@ -518,7 +518,8 @@ impl<'p> Builder<'p> {
                 // Isolation only shows with blending or overprinting inside; knockout with several
                 // objects.
                 let tiles = isolate && tiles_blend(&children, &self.blending_patterns);
-                let isolate = isolate && (tiles || Node::children_blend(&children, &mut |c| c.blends_through()) || children_overprint(&children));
+                let overprint = isolate && children_overprint(&children);
+                let isolate = isolate && (tiles || overprint || Node::children_blend(&children, &mut |c| c.blends_through()));
                 let knockout = knockout && children.len() > 1;
                 if knockout {
                     children.iter_mut().for_each(|c| lift_opacity(Arc::make_mut(c)));
@@ -531,16 +532,17 @@ impl<'p> Builder<'p> {
                     None
                 } else if let [only] = children.as_slice()
                     && !only.is_container()
-                    && (!isolate || isolates_inside(only, tiles))
+                    && (!isolate || isolates_inside(only, tiles || overprint))
                     && !knockout
                     && (mask.is_none() || only.extras().mask.is_none())
                 {
                     // A single object in a group: fold opacity, blend and mask into the object. In an
-                    // isolated group its fill or stroke blends, inside an object that isolates it.
+                    // isolated group its fill or stroke blends or overprints, inside an object that
+                    // isolates it.
                     let mut only = (**only).clone();
                     if isolate {
                         let inside = std::mem::replace(&mut only.blend, BlendMode::Normal);
-                        for item in &mut only.appearance.items {
+                        for item in only.appearance.items.iter_mut().filter(|_| inside != BlendMode::Normal) {
                             match item {
                                 AppearanceItem::Fill(f) => f.blend = inside,
                                 AppearanceItem::Stroke(st) => st.blend = inside,
@@ -2225,11 +2227,12 @@ fn lift_opacity(n: &mut Node) {
 }
 
 /// Whether the path `n`, alone in an isolated group, draws the same without the group when it isolates
-/// blending and its fills and strokes take its blend mode: one that paints in Normal with tiles that
-/// blend (`tiles`), or one with a single fill or stroke. A fill and a stroke would also blend with
-/// each other.
-fn isolates_inside(n: &Node, tiles: bool) -> bool {
-    matches!(n.kind, NodeKind::Path { .. }) && if n.blend == BlendMode::Normal { tiles } else { n.appearance.items.len() == 1 }
+/// blending and its fills and strokes take its blend mode: one in Normal whose fills and strokes
+/// overprint or paint with tiles that blend (`mixes`), or one with a single fill or stroke. A fill and
+/// a stroke would also blend with each other. A path that isolates already keeps the blend mode of its
+/// fill apart from its own.
+fn isolates_inside(n: &Node, mixes: bool) -> bool {
+    matches!(n.kind, NodeKind::Path { .. }) && if n.blend == BlendMode::Normal { mixes } else { !n.isolate && n.appearance.items.len() == 1 }
 }
 
 /// Whether a visible object among `nodes` paints with one of `patterns`, directly or through members
@@ -2244,16 +2247,17 @@ fn tiles_blend(nodes: &[Arc<Node>], patterns: &HashSet<String>) -> bool {
         })
 }
 
-/// Whether a visible fill or stroke among `children` overprints, characters' and colorized
-/// images' too, directly or through children that don't isolate. In an isolated group an
+/// Whether a colorized image among `children` overprints, or a visible fill or stroke, characters'
+/// too, directly or through children, of an object that doesn't isolate. In an isolated group an
 /// overprinting object is drawn on the group's empty backdrop, so it covers the inks of the art
 /// below the group that it does not paint; without isolation it leaves them.
 fn children_overprint(children: &[Arc<Node>]) -> bool {
     children.iter().any(|c| {
-        c.visible
-            && (c.colorize_overprints()
-                || c.appearance.items.iter().any(|i| i.visible() && i.overprint())
+        let inside = || {
+            c.appearance.items.iter().any(|i| i.visible() && i.overprint())
                 || matches!(&c.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.style.overprint_fill || r.style.overprint_stroke))
-                || (!c.isolate && c.children().is_some_and(|ch| children_overprint(ch))))
+                || c.children().is_some_and(|ch| children_overprint(ch))
+        };
+        c.visible && (c.colorize_overprints() || (!c.isolate && inside()))
     })
 }
