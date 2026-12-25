@@ -575,6 +575,12 @@ The rule does not report a check for any ink (`p[3] > 0`, `*p != Color32::WHITE`
 
 The rule does not report an object that has no fill either, because a symbol instance has its effects on such a row. It does not report a test that sets the stroke, replaces the entries or passes `&mut n` on, an `edit` of the same file that names a paint, assigns the entry or passes it on, or an `edit` of another file whose name says that it paints, such as `with_stroke`. When the missing stroke is the point of the test, write `// test-lint: allow unpainted-stroke <reason>` above the edit.
 
+### Bounds of paths that draw nothing
+
+`doc.walk(|n| if matches!(n.kind, NodeKind::Path { .. }) { boxes.extend(n.geometric_bounds()) })` takes a path without a fill and a stroke like any other. A test that compares the boxes passes when the art loses its paint, and fails when an unpainted path is added that changes nothing on the page. The lint also fails on a hit of `unpainted-bounds`, which reports a `walk` in test code whose closure keeps the bounds of the paths with `push`, `extend` or `union` and reads nothing else of an object than its kind and its bounds. Take only the paths that draw, `n.appearance.has_drawn_fill() || n.appearance.has_drawn_stroke()`, or assert in the closure that each path does. The appearance of a compound path paints its members, whose own appearance can be empty, so take the `NodeKind::Compound` there. When the test also has to notice a path without paint, keep whether each path draws next to its bounds.
+
+The rule does not report a closure that reads the appearance, the id or the name of the object, that reads a field of the path or passes the object or its path to a function, that takes other objects than paths too, that takes only clipping paths, that has a `match`, an `else`, a `return` or a `!`, or that only counts paths. When a path without paint is the point of the test, write `// test-lint: allow unpainted-bounds <reason>` above the `walk`.
+
 ### Objects a test looks up by id
 
 A new document counts ids from 2, and `Document::insert` does not raise the count to the id of the object it takes. `bake_document` and `bake` give the art they make the next ids, so `out.node(NodeId(900))` can be a piece of another object once there is enough art. The lint also fails on a hit of `written-id`, which reports two lookups:
@@ -768,8 +774,7 @@ the switch; source artwork, source history and the internal clipboard are preser
 to the source tab resumes a move (Alt copies). Escape or release outside the canvas cancels.
 Changing the source revision or unexpectedly changing/closing the destination cancels a stale
 transfer; focus loss, touch cancellation and multitouch cancel too. Moving tabs under a stationary
-pointer does not activate further tabs until the pointer moves. The close icon does not activate a tab during a drag. Overflow-menu hover activation and
-dragging into a floating document window that is an OS window of its own remain outside this change.
+pointer does not activate further tabs until the pointer moves. The close icon does not activate a tab during a drag. Overflow-menu hover activation remains outside this change.
 
 Under Window › Arrange › Tile, a Selection move released over another document's pane copies the
 artwork into that document through `edit.dropSelection`, with no tab hover first. The pane becomes
@@ -793,12 +798,30 @@ current document floats copies it into the main window's document. A floating wi
 another view of the source document takes a move, and Alt copies. The release is taken at the start
 of the frame, before any canvas sees it, so a release in the first frame over a window still drops the
 artwork. A release on a window's title bar, rulers or scroll bars, or after Escape, changes neither
-document. A floating window that is an OS window of its own, the default on Windows, macOS and X11,
-does not take the artwork: its pointer positions are in that window's points, not the main window's.
+document.
+
+A floating window that is an OS window of its own, the default on Windows, macOS and X11, takes
+artwork dragged from the main window or from another document's OS window, and artwork dragged out
+of it lands in the main window's document or another OS window's. Only the window the button was
+pressed in receives the pointer, so its position is converted through the desktop place and pixel
+density of both windows. The rules are the ones above: another document gets a copy, another view of
+the same document gets a move or, with Alt, a copy, and the document that takes the artwork gains one
+undo step and becomes the current one, its window with the keyboard. The frontmost window under the
+pointer takes the artwork: a document, panel or tab in a window behind another one there takes
+nothing, and neither does a window that was minimized or closed during the drag. The source then
+keeps its artwork where it was, as it does after Escape or a release between the windows. The app
+takes the window that had the keyboard last for the frontmost one, so with a window manager that does
+not raise a clicked window, a window that looks to be in front can take nothing where it overlaps the
+source's. An OS window takes the artwork once it has drawn a frame with the pointer over it; a
+release before that changes nothing. Dragging between separate windows is VectorCraft's own behavior.
+Wayland tells an app neither where its windows are nor where the pointer is outside them, so
+documents float inside the main window there.
 Evidence: the `doc_windows` tests drive real pointer frames from the main window's canvas into a
 floating window (rotated and zoomed, and in the frame the pointer arrives), from a floating window
 into the main window's pane, into a floating view of the same document, and onto a title bar and
-after Escape, and check that no OS window's pane is noted.
+after Escape. `doc_windows/os_drag_tests.rs` does the same between OS windows, in both directions and
+from one to another, on displays of different density, by a rest on a tab of the main window,
+over a window that covers those tabs, and over a covered, minimized or closed window.
 The cited regressions assert the internal clipboard; they do not exercise the native
 system-clipboard adapter. Tab activation resets the Selection tool through
 `Session::set_active`; gesture regressions verify it is idle after switching, dropping

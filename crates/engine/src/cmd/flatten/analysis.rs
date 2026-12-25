@@ -228,6 +228,9 @@ struct ImageAlpha {
 
 impl ImageAlpha {
     fn extend(&mut self, d: &Document, o: &mut FlattenOptions, mut classify: impl FnMut(&ImageBlob) -> bool) {
+        if let Some(over_white) = &mut o.over_white {
+            over_white.extend(d);
+        }
         let Some(keys) = &mut o.no_transparency else { return };
         // Scratch only adds image keys; unchanged length means every entry was visited.
         if self.checked.len() == d.images.len() {
@@ -1155,7 +1158,7 @@ pub(super) fn shows_transparent_tiles(d: &Document, n: &Node, o: &FlattenOptions
         return false;
     }
     let empty = BTreeSet::new();
-    let keys = o.no_transparency.as_ref().unwrap_or(&empty);
+    let keys = o.see_through_keys().unwrap_or(&empty);
     crate::cmd::expand::holds_transparent_image_patterns(d, n, keys, &|d, n| o.counts_colorize(d, n), true)
 }
 

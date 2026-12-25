@@ -8,7 +8,7 @@ use serde_json::Value;
 use vectorcraft_doc::color::{BlendMode, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node, NodeId, NodeKind, OpacityMask};
 use vectorcraft_three_d::{
-    Bevel, BevelProfile, BevelShape, DepthPlane, Extrude, Facet, Inflate, MAX_OBJECT_FACES, Mesh, MeshedSolid, PlanarFace, SolidFaces, View,
+    Bevel, BevelProfile, BevelShape, DepthPlane, Extrude, Facet, Inflate, MAX_OBJECT_FACES, Mesh, MeshPart, MeshedSolid, PlanarFace, SolidFaces, View,
 };
 
 #[cfg(test)]
@@ -3424,10 +3424,11 @@ pub struct SolidMesh {
     /// for a pattern.
     pub color: [f32; 4],
     /// The gradient or pattern the mesh is painted with, over the art it is built from; `None` for
-    /// a solid color or a library surface, and for the side of a Revolve that carries graphics.
+    /// a solid color or a library surface. A side that shows graphics takes one color instead
+    /// ([`MeshGraphics::unrolled`]).
     pub paint: Option<MeshPaint>,
-    /// The graphics mapped onto the mesh when it is the part of a solid's planar face that carries
-    /// some ([`split_graphics`]); `None` otherwise.
+    /// The graphics mapped onto the mesh when it is the part of a solid's planar face or side that
+    /// carries some ([`split_graphics`]); `None` otherwise.
     pub graphics: Option<MeshGraphics>,
     /// The surface's Roughness and Metallic ([`MATERIAL`]); [`vectorcraft_three_d::Material::DEFAULT`]
     /// for the 3D (Classic) effects.
@@ -3458,21 +3459,81 @@ impl SolidMesh {
     }
 }
 
+/// A corner of a mesh's triangle: its position, its normal and its texture coordinates.
+type MeshCorner = ([f64; 3], [f64; 3], [f64; 2]);
+
+/// The triangles of `mesh` that `on` gives a point for each corner of, from a triangle's index, its
+/// part and its corners, as a mesh of their own with those points in the order of its positions,
+/// then the other triangles.
+fn take_triangles(mesh: &Mesh, on: impl Fn(usize, MeshPart, &[MeshCorner; 3]) -> Option<[Point; 3]>) -> (Mesh, Vec<Point>, Mesh) {
+    let (mut taken, mut points, mut rest) = (Mesh::default(), vec![], Mesh::default());
+    let corner = |i: u32| {
+        let i = i as usize;
+        Some((*mesh.positions.get(i)?, *mesh.normals.get(i)?, *mesh.uvs.get(i)?))
+    };
+    for (k, (&[a, b, c], part)) in mesh.triangles.iter().zip(&mesh.parts).enumerate() {
+        let (Some(a), Some(b), Some(c)) = (corner(a), corner(b), corner(c)) else { continue };
+        let corners = [a, b, c];
+        let into = match on(k, *part, &corners) {
+            Some(at) => {
+                points.extend(at);
+                &mut taken
+            }
+            None => &mut rest,
+        };
+        let base = into.positions.len() as u32;
+        for (m, n, uv) in corners {
+            into.positions.push(m);
+            into.normals.push(n);
+            into.uvs.push(uv);
+        }
+        into.triangles.push([base, base + 1, base + 2]);
+        into.parts.push(*part);
+    }
+    (taken, points, rest)
+}
+
 /// The parts of `mesh`, a solid that 3D effect `id` with parameters `p` built about `bounds`, painted
-/// `color` from a fill or stroke at `opacity`: for each planar face that carries graphics (Extrude &
-/// Bevel's caps, the plane), the triangles on it as a mesh of their own with the art point of each
-/// corner ([`MeshGraphics`]), then the rest. Revolve's meshes are split by their side instead
-/// (`revolve::surface_meshes`), so a Revolve's mesh stays plain here.
-fn split_graphics(id: &str, p: &Value, bounds: Rect, mesh: Mesh, (color, opacity): ([f32; 4], f32)) -> Vec<SolidMesh> {
+/// `color` from a fill or stroke at `opacity`: the triangles without graphics, then for each planar
+/// face that carries graphics (Extrude & Bevel's caps, the plane) the triangles on it as a mesh of
+/// their own with the art point of each corner ([`MeshGraphics`]), then those of Extrude & Bevel's
+/// side that carry the side's graphics, with the point of the side unrolled each corner shows, by
+/// which the canvas places the graphics ([`graphics::surface_parts`]). `side` holds those points
+/// for each triangle ([`MeshedSolid::mesh_surface`]) of the solid that carries the side's graphics
+/// ([`side_carrier`]); it is empty for any other solid. Revolve's meshes are split by their side
+/// instead (`revolve::surface_meshes`), so a Revolve's mesh stays plain here.
+fn split_graphics(
+    id: &str,
+    p: &Value,
+    bounds: Rect,
+    (mesh, side): vectorcraft_three_d::SurfaceMesh,
+    (color, opacity): ([f32; 4], f32),
+) -> Vec<SolidMesh> {
     let list = graphics::mapped_graphics(p);
     if list.is_empty() || !takes_graphics(id) || id == crate::REVOLVE {
         return vec![SolidMesh::plain(mesh, color)];
     }
     let view = view_options(p);
+    let with_graphics = |mesh: Mesh, face: PlanarFace, center: Point, art: Vec<Point>| {
+        let unrolled = face == PlanarFace::Side;
+        // The canvas draws a cap's graphics over the solid at the fill's or stroke's opacity
+        // ([`placed_graphics`]), and the side's within the solid's surface, which takes the opacity
+        // as one ([`surface_with_parts`]).
+        let (opacity, object) = if unrolled { (1.0, opacity.clamp(0.0, 1.0)) } else { (opacity, 1.0) };
+        let graphics = MeshGraphics { face, graphics: list.clone(), center, unrolled, art, opacity, object };
+        SolidMesh { graphics: Some(graphics), ..SolidMesh::plain(mesh, color) }
+    };
     let mut rest = mesh;
+    let mut on_side = None;
+    if !side.is_empty() {
+        let (taken, art, left) = take_triangles(&rest, |k, _, _| side.get(k).copied().flatten());
+        rest = left;
+        on_side = (!taken.is_empty()).then(|| with_graphics(taken, PlanarFace::Side, Point::ZERO, art));
+    }
     let mut out = vec![];
     for face in PlanarFace::ALL {
-        if !list.iter().any(|g| g.face == face) {
+        // A plane has only a front.
+        if !list.iter().any(|g| g.face == face) || is_plane(id) && face != PlanarFace::Front {
             continue;
         }
         let on_mesh = if id == ROTATE {
@@ -3481,36 +3542,17 @@ fn split_graphics(id: &str, p: &Value, bounds: Rect, mesh: Mesh, (color, opacity
             vectorcraft_three_d::extrude_mesh_face(bounds, extrude_options(p), view, face)
         };
         let Some(on_mesh) = on_mesh else { continue };
-        let (mut taken, mut left, mut art) = (Mesh::default(), Mesh::default(), vec![]);
-        for (t, part) in rest.triangles.iter().zip(&rest.parts) {
-            let corner = |i: u32| {
-                let i = i as usize;
-                Some((*rest.positions.get(i)?, *rest.normals.get(i)?, *rest.uvs.get(i)?))
-            };
-            let Some(corners) = t.iter().map(|&i| corner(i)).collect::<Option<Vec<_>>>() else { continue };
-            let points: Option<Vec<Point>> = corners.iter().map(|(m, n, _)| on_mesh.art_point(*m, *n)).collect();
-            let into = match points {
-                Some(points) => {
-                    art.extend(points);
-                    &mut taken
-                }
-                None => &mut left,
-            };
-            let base = into.positions.len() as u32;
-            for (m, n, uv) in corners {
-                into.positions.push(m);
-                into.normals.push(n);
-                into.uvs.push(uv);
-            }
-            into.triangles.push([base, base + 1, base + 2]);
-            into.parts.push(*part);
-        }
+        // A bevel of no height lies in its cap's plane, and carries none of the cap's graphics.
+        let (taken, art, left) = take_triangles(&rest, |_, part, [a, b, c]| {
+            let point = |(m, n, _): &MeshCorner| on_mesh.art_point(*m, *n).filter(|_| matches!(part, MeshPart::Front | MeshPart::Back));
+            Some([point(a)?, point(b)?, point(c)?])
+        });
         rest = left;
         if !taken.is_empty() {
-            let graphics = MeshGraphics { face, graphics: list.clone(), center: bounds.center(), art, opacity, object: 1.0 };
-            out.push(SolidMesh { graphics: Some(graphics), ..SolidMesh::plain(taken, color) });
+            out.push(with_graphics(taken, face, bounds.center(), art));
         }
     }
+    out.extend(on_side);
     if !rest.is_empty() {
         out.insert(0, SolidMesh::plain(rest, color));
     }
@@ -3572,7 +3614,8 @@ fn meshes_for(fx: &Effect, shapes: &[Profile], total: &mut usize, limit: usize, 
     let mut out = vec![];
     // The mesh of `item` on `shape`, built about `bounds`. A solid's parts with and without graphics
     // count together against the limit.
-    let mut keep = |out: &mut Vec<SolidMesh>, (mesh, projection): (Mesh, _), (item, shape): (&AppearanceItem, &Profile), bounds: Rect| {
+    type Built = (vectorcraft_three_d::SurfaceMesh, Option<vectorcraft_three_d::MeshProjection>);
+    let mut keep = |out: &mut Vec<SolidMesh>, (mesh, projection): Built, (item, shape): (&AppearanceItem, &Profile), bounds: Rect| {
         let (paint, opacity, blend) = paint_of(item, shape.opacity);
         if rendered && !shadow::casts(opacity) {
             return Ok(());
@@ -3586,7 +3629,8 @@ fn meshes_for(fx: &Effect, shapes: &[Profile], total: &mut usize, limit: usize, 
         for s in shapes {
             for item in &s.items {
                 let (area, rule) = region(&s.path, s.rule, item);
-                keep(&mut out, vectorcraft_three_d::plane_meshed(&area, rule, b, view)?, (item, s), b)?;
+                let (mesh, projection) = vectorcraft_three_d::plane_meshed(&area, rule, b, view)?;
+                keep(&mut out, ((mesh, vec![]), projection), (item, s), b)?;
             }
         }
         return Ok(out);
@@ -3599,15 +3643,17 @@ fn meshes_for(fx: &Effect, shapes: &[Profile], total: &mut usize, limit: usize, 
         let shapes: Vec<(&PathData, FillRule)> = parts.iter().map(|(_, _, area, rule, _, _)| (area, *rule)).collect();
         vectorcraft_three_d::inflate_meshed(&shapes, bounds, inflate_options(&p), view)
     });
+    // The solid that takes the graphics on Extrude & Bevel's side lays its side out for them.
+    let carrier = side_carrier(&fx.id, &p, &parts, bounds);
     let mut kept = 0usize;
-    for (item, _, area, rule, _, member) in &parts {
+    for (k, (item, _, area, rule, _, member)) in parts.iter().enumerate() {
         let item: &AppearanceItem = item;
         let Some(shape) = shapes.get(*member) else { continue };
         #[cfg(test)]
         SOLIDS_BUILT.with(|n| n.set(n.get() + 1));
         let built = match inflated.as_mut() {
             Some(each) => each.next().unwrap_or_else(|| Ok(MeshedSolid::default())),
-            None => vectorcraft_three_d::extrude_meshed(area, *rule, bounds, extrude, view),
+            None => vectorcraft_three_d::extrude_meshed(area, *rule, bounds, Extrude { map_surface: carrier == Some(k), ..extrude }, view),
         };
         // A stroke the art leaves out is left out of the meshes too. The faces of the solids kept
         // count together against the object's limit.
@@ -3620,7 +3666,7 @@ fn meshes_for(fx: &Effect, shapes: &[Profile], total: &mut usize, limit: usize, 
         if kept > object_face_limit() {
             return Err(vectorcraft_three_d::TOO_COMPLEX_SOLID.to_string());
         }
-        match solid.mesh() {
+        match solid.mesh_surface() {
             Ok(mesh) => {
                 keep(&mut out, (mesh, solid.projection()), (item, shape), bounds)?;
             }

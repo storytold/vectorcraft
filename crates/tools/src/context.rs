@@ -360,9 +360,6 @@ pub struct ToolContext<'a> {
     /// and the type tools select again what was selected before a new path or type object once it
     /// is finished.
     pub select_new_art: bool,
-    /// Selection & Anchor Display → Cut Width Profiles with Scissors (Shift+Alt) (off by default):
-    /// on, Shift+Alt with the Scissors tool splits/rotates variable-width profiles.
-    pub scissors_cut_width_profile: bool,
     /// Selection & Anchor Display → Select Paths Edited with Width Tool (off by default): on,
     /// modifying an unselected path's variable-width stroke with the Width tool selects it.
     pub select_width_edited_paths: bool,
@@ -399,6 +396,9 @@ pub struct ToolContext<'a> {
     /// General → Paintbrush Click Draws a Dot: a Paintbrush click that does not drag, with no named
     /// brush, draws a dot at the click (`path.freehand` with `dot: true`).
     pub paintbrush_click_dot: bool,
+    /// General → Corner Tool Uses Last Corner Radius: a Corner Tool drag that sizes a corner leaves
+    /// its final radius in the tool for the next click.
+    pub corner_tool_last_radius: bool,
     /// Selection & Anchor Display → Command Click to Select Objects Behind: once a Cmd/Ctrl press
     /// with the Selection tool has armed it ([`Self::behind_armed`]), a Cmd/Ctrl-click selects the
     /// object under the selected one, the next click the one under that.

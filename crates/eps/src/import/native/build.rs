@@ -817,7 +817,8 @@ pub(super) fn build_weighing(
                         // keeps its drawn art, and that is tried again.
                         Err(why) => {
                             let other = other.as_ref().map(|(_, other, unseen)| (&**other, *unseen));
-                            let layers = Placements { doc: &doc, unseen, other, drawn: &envelopes_drawn, places: &places };
+                            let placed = &placed_elsewhere;
+                            let layers = Placements { doc: &doc, unseen, other, placed, drawn: &envelopes_drawn, places: &places };
                             shown.extend(symbol_shown);
                             let found = keep_differing_typed(&frame, &mut view, &layers, &threaded_frames, &shown, reflow, free);
                             let Some((kept, unseen, kept_notes, typed)) = found else {
@@ -838,7 +839,7 @@ pub(super) fn build_weighing(
     }
     doc.limit_depth_noting(&mut notes);
     bind_variables(&mut doc, &bindings, bindings_skipped, &xml_ids, &filled, [&text_looks, &retyped_ids], &mut notes);
-    if placed_documents(&mut doc, &placed_pages, &placed_eps) {
+    if settle_placed(&mut doc, &placed_elsewhere, &placed_pages, &placed_eps) {
         *page_inks = true;
         if !notes.iter().any(|n| n == ai::LINKED_PREVIEWS) {
             notes.push(ai::LINKED_PREVIEWS.to_string());
@@ -977,8 +978,9 @@ fn on_path_follows_slots(doc: &mut Document, filled: &std::collections::HashMap<
 /// a live envelope of type, or a text object its type took the place of ([`settle_warped_type`]).
 /// An envelope given its drawn art back holds them again.
 fn assets_follow(doc: &mut Document, retyped: &std::collections::HashMap<NodeId, NodeId>) {
+    let there = doc.index_paths(retyped.values().copied());
     let live: std::collections::HashMap<NodeId, NodeId> =
-        retyped.iter().filter(|(_, new)| doc.node(**new).is_some()).map(|(old, new)| (*old, *new)).collect();
+        retyped.iter().filter(|(_, new)| there.contains_key(new)).map(|(old, new)| (*old, *new)).collect();
     for a in &mut doc.assets {
         if !a.nodes.iter().any(|id| live.contains_key(id)) {
             continue;
@@ -989,10 +991,11 @@ fn assets_follow(doc: &mut Document, retyped: &std::collections::HashMap<NodeId,
     }
 }
 
-/// The linked images of `pages` and included `eps` still in `doc`, opacity-mask art included, as placed
-/// documents of their page and box. PDF pages keep their previews, and EPS files keep their included
-/// bytes. An image bound to an image variable stays a linked image, the object an image variable binds.
-/// Returns whether an included EPS file stays a linked image that way, showing its preview.
+/// The linked images of `pages` and included `eps` still in `doc`, opacity-mask art and their copies
+/// ([`placed_image`]) included, as placed documents of their page and box. PDF pages keep their previews,
+/// and EPS files keep their included bytes. An image bound to an image variable, and its copies, stay linked
+/// images, the object an image variable binds. Returns whether an included EPS file stays a linked image that
+/// way, showing its preview.
 pub(in crate::import) fn placed_documents(doc: &mut Document, pages: &[ai::PlacedPage], eps: &[ai::PlacedEps]) -> bool {
     if pages.is_empty() && eps.is_empty() {
         return false;
@@ -1017,7 +1020,7 @@ fn to_placed_documents(
     eps: &std::collections::HashMap<NodeId, &ai::PlacedEps>,
     images: &mut std::collections::BTreeMap<String, vectorcraft_doc::ImageBlob>,
 ) {
-    if let Some(eps) = eps.get(&n.id)
+    if let Some(eps) = placed_image(n, eps)
         && let NodeKind::Image(im) = &n.kind
         && im.link.is_some()
     {
@@ -1025,7 +1028,7 @@ fn to_placed_documents(
         n.kind = NodeKind::PlacedDocument(Box::new(eps.placed.clone()));
     }
     // A box too small to take the image's pixels to (its transform not finite) keeps the linked image.
-    if let Some(page) = pages.get(&n.id)
+    if let Some(page) = placed_image(n, pages)
         && let NodeKind::Image(im) = &n.kind
         && let Some(link) = &im.link
         && let (width, height) = page.size
@@ -1219,8 +1222,9 @@ fn only_text(filled: &Filled) -> Option<NodeId> {
     }
 }
 
-/// Most anchors copied into the wrap shapes of a file's area type ([`vectorcraft_doc::text::wrap_work`]).
-pub(crate) const MAX_WRAP_WORK: usize = 2_000_000;
+/// Most work on the wrap shapes of a file's area type ([`vectorcraft_doc::text::wrap_work`]): the
+/// anchors copied into them, and finding where the members of clipping paths overlap.
+pub(crate) const MAX_WRAP_WORK: usize = vectorcraft_doc::text::MAX_WRAP_WORK;
 
 /// [`relayout_wrapped`], or an error when the wrap shapes would hold more than [`MAX_WRAP_WORK`]
 /// anchors.
@@ -1922,13 +1926,14 @@ fn free_places(places: &[(NodeId, usize)], held: &BTreeSet<NodeId>) -> Vec<usize
 }
 
 /// The layers of [`keep_differing_typed`]: `doc`, `unseen` text objects of it taken out; the placed
-/// files' other placement of it, when it has one, with how many of its text objects were; its live
-/// envelopes, as [`drawn_or_trusted`] takes them; and the place of each live envelope of type
-/// among the envelopes of type, by its id.
+/// files' other placement of it, when it has one, with how many of its text objects were; the moves
+/// that make it, as [`elsewhere`] takes them; its live envelopes, as [`drawn_or_trusted`] takes them;
+/// and the place of each live envelope of type among the envelopes of type, by its id.
 struct Placements<'a> {
     doc: &'a Document,
     unseen: usize,
     other: Option<(&'a Document, usize)>,
+    placed: &'a [(NodeId, Affine)],
     drawn: &'a [(NodeId, Vec<Node>, &'a str)],
     places: &'a [(NodeId, usize)],
 }
@@ -1955,7 +1960,9 @@ fn keep_differing_typed(
 ) -> Option<(Box<Document>, usize, Vec<String>, bool)> {
     let held = held_back(frame, view, layers.doc, layers.drawn, reflow);
     *free = Some(free_places(layers.places, &held));
-    let held_other = layers.other.map(|(other, _)| held_back(frame, view, other, layers.drawn, reflow));
+    // The other placement weighs and gets back the drawn art as it is there.
+    let drawn_other = if layers.other.is_some() { drawn_elsewhere(layers.drawn, layers.placed) } else { vec![] };
+    let held_other = layers.other.map(|(other, _)| held_back(frame, view, other, &drawn_other, reflow));
     let all: BTreeSet<NodeId> = layers.places.iter().map(|(id, _)| *id).collect();
     let fewer = held.len() < all.len() || held_other.as_ref().is_some_and(|h| h.len() < all.len());
     let mut tries = vec![];
@@ -1969,7 +1976,7 @@ fn keep_differing_typed(
         let typed = (type_drawn(&mut base, layers.drawn, &held), held.len() < all.len());
         let other = layers.other.map(|(other, unseen)| {
             let (mut other, held) = (other.clone(), held_other.as_ref().unwrap_or(&held));
-            let typed = (type_drawn(&mut other, layers.drawn, held), held.len() < all.len());
+            let typed = (type_drawn(&mut other, &drawn_other, held), held.len() < all.len());
             (other, unseen, typed)
         });
         let placements = closer_first(frame, view, (base, layers.unseen, typed), other, reflow);
@@ -2342,26 +2349,160 @@ fn type_drawn(doc: &mut Document, drawn: &[(NodeId, Vec<Node>, &str)], held: &BT
 }
 
 /// `doc` with the placed files `placed` lists at their other placement (see
-/// [`ai::Structure::placed_elsewhere`]): each image's transform followed by its move. `None` when
-/// no listed image survives replacement.
+/// [`ai::Structure::placed_elsewhere`]), those in opacity masks included: each image's transform
+/// followed by its move. `None` when no listed image survives replacement. The listed images all move
+/// together, on the layers and in masks, and so do their copies with ids of their own, as in mask art
+/// copied for each object it masks ([`placed_image`]).
 #[inline(never)]
 fn elsewhere(doc: &Document, placed: &[(NodeId, Affine)]) -> Option<Box<Document>> {
+    let mut doc = moved_elsewhere(doc, placed)?;
+    // Area type wrapped around a moved image flows around it where it now is.
+    relayout_wrapped(&mut doc);
+    Some(doc)
+}
+
+/// [`elsewhere`], with area type still laid out around the images' first placement: for a look at where the
+/// placed files are.
+#[inline(never)]
+fn moved_elsewhere(doc: &Document, placed: &[(NodeId, Affine)]) -> Option<Box<Document>> {
     if placed.is_empty() {
         return None;
     }
+    let layers = PlacedMoves::new(placed).layers_of(doc);
+    if layers.is_empty() {
+        return None;
+    }
     let mut doc = Box::new(doc.clone());
-    let mut moved = false;
-    for (id, shift) in placed {
-        if let Some(NodeKind::Image(im)) = doc.node_mut(*id).map(|n| &mut n.kind) {
-            im.xf *= *shift;
-            moved = true;
+    put_layers(&mut doc, layers);
+    Some(doc)
+}
+
+/// `layers`, each with its index, in place of those of `doc`.
+fn put_layers(doc: &mut Document, layers: Vec<(usize, Arc<Node>)>) {
+    for (i, layer) in layers {
+        if let Some(slot) = doc.layers.get_mut(i) {
+            *slot = layer;
         }
     }
-    // Area type wrapped around a moved image flows around it where it now is.
-    if moved {
-        relayout_wrapped(&mut doc);
+}
+
+/// What `list`, by the ids of the placed files' images, has for the image `n`: for a copy that isn't listed
+/// itself, what it has for the image it was copied from ([`vectorcraft_doc::NodeExtras::placed_image`]).
+fn placed_image<'a, T>(n: &Node, list: &'a std::collections::HashMap<NodeId, T>) -> Option<&'a T> {
+    list.get(&n.id).or_else(|| list.get(&n.extras().placed_image?))
+}
+
+/// [`placed_documents`] of `doc`, whose placed files are where they stay, and then the marks that
+/// [`placed_image`] reads cleared, when a list names a placed file. Returns what [`placed_documents`] does.
+fn settle_placed(doc: &mut Document, placed: &[(NodeId, Affine)], pages: &[ai::PlacedPage], eps: &[ai::PlacedEps]) -> bool {
+    let previews = placed_documents(doc, pages, eps);
+    if !(placed.is_empty() && pages.is_empty() && eps.is_empty()) {
+        let layers = PlacedMoves { forget: true, ..PlacedMoves::new(&[]) }.layers_of(doc);
+        put_layers(doc, layers);
     }
-    moved.then_some(doc)
+    previews
+}
+
+/// `drawn`, the live envelopes with their drawn art (as [`drawn_or_trusted`] takes them), with that art at
+/// the placed files' other placement: an envelope of type has the opacity mask of its drawn art, whose placed
+/// files are at that placement in [`elsewhere`]'s layers.
+fn drawn_elsewhere<'a>(drawn: &[(NodeId, Vec<Node>, &'a str)], placed: &[(NodeId, Affine)]) -> Vec<(NodeId, Vec<Node>, &'a str)> {
+    // The art stands where its envelope does, in a layer at least.
+    let art: Vec<Vec<Arc<Node>>> = drawn.iter().map(|(_, art, _)| art.iter().cloned().map(Arc::new).collect()).collect();
+    let mut moves = PlacedMoves::new(placed);
+    let mut moved = |n: &Arc<Node>| moves.made_in(n, 2).map_or_else(|| Node::clone(n), Arc::unwrap_or_clone);
+    drawn.iter().zip(&art).map(|((id, _, say), art)| (*id, art.iter().map(&mut moved).collect(), *say)).collect()
+}
+
+/// The deepest level [`PlacedMoves`] looks at, a layer being the first and the art of an opacity mask one
+/// below the object it masks: past what the reader of the editing data nests.
+const MAX_PLACED_DEPTH: usize = 320;
+
+#[cfg(test)]
+thread_local! {
+    /// How many objects [`PlacedMoves::made_in`] has looked at on this thread.
+    static PLACED_LOOKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The moves of the placed files' images to their other placement, all made in one walk of the document,
+/// however many they are: on the layers and in the art of opacity masks.
+struct PlacedMoves {
+    /// By the image's id, as [`placed_image`] looks them up.
+    shifts: std::collections::HashMap<NodeId, Affine>,
+    /// Clear the images' marks too ([`settle_placed`]).
+    forget: bool,
+    /// The mask art looked at, by where it is, with what its moves made of it (`None`: it has none). The
+    /// frames of one text object share their mask's art, which is looked at once and stays shared.
+    masks: std::collections::HashMap<*const Node, Option<Arc<Node>>>,
+}
+
+impl PlacedMoves {
+    fn new(placed: &[(NodeId, Affine)]) -> Self {
+        let mut shifts = std::collections::HashMap::with_capacity(placed.len());
+        for (id, shift) in placed {
+            shifts.entry(*id).and_modify(|s| *s *= *shift).or_insert(*shift);
+        }
+        Self { shifts, forget: false, masks: Default::default() }
+    }
+
+    /// The layers of `doc` that [`Self::made_in`] makes others of, each with its index.
+    fn layers_of(mut self, doc: &Document) -> Vec<(usize, Arc<Node>)> {
+        doc.layers.iter().enumerate().filter_map(|(i, l)| Some((i, self.made_in(l, 1)?))).collect()
+    }
+
+    /// `n`, at level `depth` of the document, with the moves of the images in it and in its opacity masks
+    /// made (and their marks cleared, to [`Self::forget`] them), or `None` when it has none: only the objects
+    /// on the way to such an image are copied.
+    fn made_in(&mut self, n: &Arc<Node>, depth: usize) -> Option<Arc<Node>> {
+        if depth > MAX_PLACED_DEPTH {
+            return None;
+        }
+        #[cfg(test)]
+        PLACED_LOOKS.set(PLACED_LOOKS.get() + 1);
+        let shift = if matches!(n.kind, NodeKind::Image(_)) { placed_image(n, &self.shifts).copied() } else { None };
+        let forget = self.forget && n.extras().placed_image.is_some();
+        let mask = n.extras().mask.as_ref().and_then(|m| self.made_in_mask(&m.art, depth + 1));
+        let children: Vec<(usize, Arc<Node>)> =
+            n.children().into_iter().flatten().enumerate().filter_map(|(i, c)| Some((i, self.made_in(c, depth + 1)?))).collect();
+        (shift.is_some() || forget || mask.is_some() || !children.is_empty()).then(|| Self::copy_with(n, shift, forget, mask, children))
+    }
+
+    /// A copy of `n` with its image moved by `shift`, its mark cleared to `forget` it, its opacity mask's art
+    /// replaced by `mask`, and its children by `children` (each with its index). On its own, so that
+    /// [`Self::made_in`] keeps no object on the stack at each level.
+    #[inline(never)]
+    fn copy_with(n: &Node, shift: Option<Affine>, forget: bool, mask: Option<Arc<Node>>, children: Vec<(usize, Arc<Node>)>) -> Arc<Node> {
+        let mut moved = n.clone();
+        if forget {
+            moved.extras_mut().placed_image = None;
+        }
+        if let (Some(shift), NodeKind::Image(im)) = (shift, &mut moved.kind) {
+            im.xf *= shift;
+        }
+        if let Some(art) = mask
+            && let Some(m) = moved.extras_if_any().and_then(|e| e.mask.as_mut())
+        {
+            m.art = art;
+        }
+        if let Some(held) = moved.children_mut() {
+            for (i, child) in children {
+                if let Some(slot) = held.get_mut(i) {
+                    *slot = child;
+                }
+            }
+        }
+        Arc::new(moved)
+    }
+
+    /// [`Self::made_in`] for the art of an opacity mask, looked at once wherever it is shared.
+    fn made_in_mask(&mut self, art: &Arc<Node>, depth: usize) -> Option<Arc<Node>> {
+        if let Some(made) = self.masks.get(&Arc::as_ptr(art)) {
+            return made.clone();
+        }
+        let made = self.made_in(art, depth);
+        self.masks.insert(Arc::as_ptr(art), made.clone());
+        made
+    }
 }
 
 /// The page's type that needs no text object of the layers, taken out of `shown` and `hidden` (the
@@ -2448,15 +2589,18 @@ fn in_placed_files(objects: &[Vec<Arc<Node>>], doc: &Document, placed: &[(NodeId
                 .iter()
                 .all(|o| extent(o).is_some_and(|r| files.iter().any(|f: &Rect| f.inflate(OUTLINE_REACH, OUTLINE_REACH).contains_rect(r))))
     };
-    inside(doc) || elsewhere(doc, placed).is_some_and(|other| inside(&other))
+    inside(doc) || moved_elsewhere(doc, placed).is_some_and(|other| inside(&other))
 }
 
 /// The page's text objects in `objects` that don't lie inside a placed file that shows in `doc`, at
 /// either placement (see [`in_placed_files`]): the placed file's preview has the others.
 fn outside_placed_files(objects: &[Vec<Arc<Node>>], doc: &Document, placed: &[(NodeId, Affine)]) -> Vec<Vec<Arc<Node>>> {
+    if objects.is_empty() {
+        return vec![];
+    }
     let mut files = vec![];
     placed_files(&doc.layers, &mut files);
-    if let Some(other) = elsewhere(doc, placed) {
+    if let Some(other) = moved_elsewhere(doc, placed) {
         placed_files(&other.layers, &mut files);
     }
     if files.is_empty() {
@@ -3964,6 +4108,240 @@ mod candidate_tests {
         assert_eq!(notes, ai::bindings_note(4 + 3).into_iter().collect::<Vec<_>>());
     }
 
+    /// What took the place of the assets' objects is looked up in one walk of the document, however much of it
+    /// isn't on the layers: an asset follows what is there.
+    #[test]
+    fn assets_look_up_what_took_their_objects_places_in_one_walk() {
+        let mut doc = Document::new(100.0, 100.0);
+        let there = insert_area(&mut doc, 0, Rect::new(0.0, 0.0, 50.0, 50.0));
+        let old = doc.alloc_id();
+        let gone: Vec<(NodeId, NodeId)> = (0..20).map(|_| (doc.alloc_id(), doc.alloc_id())).collect();
+        let mut retyped: std::collections::HashMap<NodeId, NodeId> = gone.iter().copied().collect();
+        retyped.insert(old, there);
+        doc.assets.push(vectorcraft_doc::ExportAsset { id: 1, name: "Asset".into(), nodes: vec![gone[0].0, old], format_3d: None });
+        let walks = vectorcraft_doc::tree_walks();
+        assets_follow(&mut doc, &retyped);
+        assert_eq!(vectorcraft_doc::tree_walks() - walks, 1, "walks of the document");
+        assert_eq!(doc.assets[0].nodes, [gone[0].0, there]);
+    }
+
+    /// A linked 10 × 10 image at the page's origin.
+    fn linked_image(id: NodeId) -> Node {
+        let link = Some(vectorcraft_doc::LinkInfo::new("/a.png"));
+        let im = ImageObject { key: "k".into(), width: 10, height: 10, xf: Affine::IDENTITY, link, placement: Default::default(), pixels: None };
+        Node::new(id, NodeKind::Image(Box::new(im)))
+    }
+
+    /// How many objects `look` looks at for the placed files' images.
+    fn looks<T>(look: impl FnOnce() -> T) -> (T, usize) {
+        let before = PLACED_LOOKS.get();
+        let made = look();
+        (made, PLACED_LOOKS.get() - before)
+    }
+
+    /// The horizontal place of the image `n`.
+    fn image_x(n: &Node) -> f64 {
+        let NodeKind::Image(im) = &n.kind else { panic!("an image: {:?}", n.kind) };
+        im.xf.as_coeffs()[4]
+    }
+
+    /// The group `owner` whose opacity mask's art is `art`.
+    fn group_masked_by(owner: NodeId, art: Node) -> Node {
+        Node::group(owner, vec![]).with_mask(Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true))))
+    }
+
+    /// The images of placed files in opacity masks move to their other placement in the same walk as those on
+    /// the layers, however many they are: in the mask of a group, a layer, mask art, or an object in mask art.
+    #[test]
+    fn placed_files_in_opacity_masks_move_in_one_walk() {
+        let mut doc = Document::new(1000.0, 100.0);
+        let layer = doc.layers[0].id;
+        let mut placed = vec![];
+        let mut image = |doc: &mut Document| {
+            let id = doc.alloc_id();
+            placed.push((id, Affine::translate(Vec2::new(200.0, 0.0))));
+            linked_image(id)
+        };
+        for i in 0..20 {
+            let (art, owner) = (image(&mut doc), doc.alloc_id());
+            doc.insert(Some(layer), i, group_masked_by(owner, art)).unwrap();
+        }
+        // The art of a mask is itself masked, and so is an object in a group in mask art.
+        let (art, inner, outer) = (image(&mut doc), doc.alloc_id(), doc.alloc_id());
+        doc.insert(Some(layer), 20, group_masked_by(outer, group_masked_by(inner, art))).unwrap();
+        let (art, inner, held, outer) = (image(&mut doc), doc.alloc_id(), doc.alloc_id(), doc.alloc_id());
+        let holder = Node::group(held, vec![Arc::new(group_masked_by(inner, art))]);
+        doc.insert(Some(layer), 21, group_masked_by(outer, holder)).unwrap();
+        // The layer's own mask.
+        let on_layer = image(&mut doc);
+        Arc::make_mut(&mut doc.layers[0]).extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(on_layer, true)));
+        let images = |d: &Document| {
+            let mut xs = vec![];
+            for l in &d.layers {
+                vectorcraft_doc::swatches::walk_with_masks(l, &mut |n| {
+                    if matches!(n.kind, NodeKind::Image(_)) {
+                        xs.push(image_x(n));
+                    }
+                });
+            }
+            xs
+        };
+        let objects: usize = doc.layers.iter().map(|l| l.count_with_masks()).sum();
+        let (moved, looked) = looks(|| elsewhere(&doc, &placed).unwrap());
+        assert_eq!(looked, objects, "each object is looked at once");
+        assert_eq!(images(&moved), [200.0; 23]);
+        assert_eq!(images(&doc), [0.0; 23], "the document keeps the first placement");
+    }
+
+    /// Mask art that several objects share is looked at once, moves for each of them, and stays shared.
+    #[test]
+    fn a_placed_file_in_a_shared_opacity_mask_moves_for_each_object() {
+        let mut doc = Document::new(1000.0, 100.0);
+        let layer = doc.layers[0].id;
+        let [image, one, other] = std::array::from_fn(|_| doc.alloc_id());
+        let first = group_masked_by(one, linked_image(image));
+        let second = Node::group(other, vec![]).with_mask(first.extras().mask.clone());
+        doc.insert(Some(layer), 0, first).unwrap();
+        doc.insert(Some(layer), 1, second).unwrap();
+        let (moved, looked) = looks(|| elsewhere(&doc, &[(image, Affine::translate(Vec2::new(200.0, 0.0)))]).unwrap());
+        assert_eq!(looked, 4, "the layer, the two groups and the art they share");
+        let [a, b] = &moved.layers[0].children().unwrap()[..] else { panic!("two groups") };
+        let art = |n: &Node| n.extras().mask.as_ref().unwrap().art.clone();
+        assert_eq!((image_x(&art(a)), image_x(&art(b))), (200.0, 200.0));
+        assert!(Arc::ptr_eq(&art(a), &art(b)));
+    }
+
+    /// Copies of a placed file's image with ids of their own move to its other placement and come in as the
+    /// placed document it does, all in one walk: in mask art copied for each object it masks, and in the mask
+    /// of a group that keeps the art the page leaves out. The document they come in keeps no mark of them.
+    #[test]
+    fn copies_of_a_placed_file_move_and_come_in_as_it_does() {
+        const COPIES: usize = 50;
+        let mut doc = Document::new(1000.0, 100.0);
+        let layer = doc.layers[0].id;
+        let [image, owner] = std::array::from_fn(|_| doc.alloc_id());
+        let mut file = linked_image(image);
+        file.extras_mut().placed_image = Some(image);
+        let group = group_masked_by(owner, file);
+        let left_out = filled_rect(&mut doc, Rect::new(10.0, 10.0, 20.0, 20.0), vectorcraft_color::Color::BLACK);
+        let kept = with_look(&mut doc, &group, look_of(&group).unwrap(), vec![Arc::new(left_out)], false);
+        let copies: Vec<Node> = (0..COPIES).map(|_| reid_page_art(&mut doc, &group)).collect();
+        for n in [group, kept].into_iter().chain(copies) {
+            doc.insert(Some(layer), 0, n).unwrap();
+        }
+        let files = |d: &Document| {
+            let mut files = vec![];
+            for l in &d.layers {
+                vectorcraft_doc::swatches::walk_with_masks(l, &mut |n| {
+                    if matches!(n.kind, NodeKind::Image(_) | NodeKind::PlacedDocument(_)) {
+                        files.push(n.clone());
+                    }
+                });
+            }
+            files
+        };
+        let ids: BTreeSet<NodeId> = files(&doc).iter().map(|n| n.id).collect();
+        assert_eq!(ids.len(), COPIES + 2, "each copy has an id of its own");
+        let objects: usize = doc.layers.iter().map(|l| l.count_with_masks()).sum();
+        let placed = [(image, Affine::translate(Vec2::new(200.0, 0.0)))];
+        let (moved, looked) = looks(|| elsewhere(&doc, &placed).unwrap());
+        assert_eq!(looked, objects, "each object is looked at once");
+        assert_eq!(files(&moved).iter().map(image_x).collect::<Vec<_>>(), [200.0; COPIES + 2]);
+
+        let mut moved = *moved;
+        let page = ai::PlacedPage { id: image, page: 2, bounding: false, page_box: vectorcraft_doc::PageBox::Media, size: (10.0, 10.0) };
+        assert!(!settle_placed(&mut moved, &placed, &[page], &[]));
+        let documents = files(&moved);
+        assert_eq!(documents.len(), COPIES + 2);
+        for n in &documents {
+            let NodeKind::PlacedDocument(p) = &n.kind else { panic!("a placed document: {:?}", n.kind) };
+            assert_eq!((p.link.page, p.xf.as_coeffs()[4]), (Some(2), 200.0));
+            assert_eq!(n.extras().placed_image, None);
+        }
+    }
+
+    /// A copy of a placed file's image that is listed itself, as a step of a blend of placed files can be,
+    /// makes its own move.
+    #[test]
+    fn a_listed_copy_of_a_placed_file_makes_its_own_move() {
+        let mut doc = Document::new(1000.0, 100.0);
+        let layer = doc.layers[0].id;
+        let [image, step] = std::array::from_fn(|_| doc.alloc_id());
+        for id in [step, image] {
+            let mut file = linked_image(id);
+            file.extras_mut().placed_image = Some(image);
+            doc.insert(Some(layer), 0, file).unwrap();
+        }
+        let across = |x: f64| Affine::translate(Vec2::new(x, 0.0));
+        let moved = elsewhere(&doc, &[(image, across(200.0)), (step, across(300.0))]).unwrap();
+        assert_eq!([image, step].map(|id| image_x(moved.node(id).unwrap())), [200.0, 300.0]);
+    }
+
+    /// Placed files are looked for down to a fixed level of masks in masks: one below it keeps its placement.
+    #[test]
+    fn placed_files_are_looked_for_to_a_fixed_depth() {
+        for (depth, found) in [(MAX_PLACED_DEPTH, true), (MAX_PLACED_DEPTH + 1, false)] {
+            let mut doc = Document::new(1000.0, 100.0);
+            let image = doc.alloc_id();
+            // The layer is the first level and the image the last.
+            let mut n = linked_image(image);
+            for _ in 2..depth {
+                n = group_masked_by(doc.alloc_id(), n);
+            }
+            Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().push(Arc::new(n));
+            let (moved, looked) = looks(|| moved_elsewhere(&doc, &[(image, Affine::translate(Vec2::new(200.0, 0.0)))]));
+            assert_eq!((moved.is_some(), looked), (found, MAX_PLACED_DEPTH), "an image at level {depth}");
+        }
+    }
+
+    /// The placed files' images are looked up in one walk of the document, however many of them aren't on its
+    /// layers. Each move of an image is made, on both of two that share an id, and on one in an opacity mask.
+    #[test]
+    fn placed_files_are_looked_up_in_one_walk() {
+        let mut doc = Document::new(1000.0, 100.0);
+        let layer = doc.layers[0].id;
+        let [once, twice, repeated, masked, owner] = std::array::from_fn(|_| doc.alloc_id());
+        let with_mask = group_masked_by(owner, linked_image(masked));
+        let nodes = [linked_image(once), linked_image(twice), linked_image(repeated), linked_image(repeated), with_mask];
+        for (i, n) in nodes.into_iter().enumerate() {
+            doc.insert(Some(layer), i, n).unwrap();
+        }
+        let aside = Affine::translate(Vec2::new(200.0, 0.0));
+        let mut placed: Vec<(NodeId, Affine)> = [once, twice, repeated, masked, owner, twice].map(|id| (id, aside)).to_vec();
+        placed.extend((0..20).map(|_| (doc.alloc_id(), aside)));
+        let xs = |d: &Document| -> Vec<Option<f64>> {
+            let x = |n: &Node| if let NodeKind::Image(im) = &n.kind { Some(im.xf.as_coeffs()[4]) } else { None };
+            let on_layer = d.layers[0].children().unwrap();
+            on_layer.iter().map(|n| x(n)).chain([x(&on_layer[4].extras().mask.as_ref().unwrap().art)]).collect()
+        };
+
+        // One walk looks at the layer, the five objects on it and the mask's art.
+        let walk = 7;
+        let id_walks = vectorcraft_doc::tree_walks();
+        let (moved, looked) = looks(|| elsewhere(&doc, &placed).unwrap());
+        assert_eq!(looked, walk, "one walk of the document");
+        assert_eq!(xs(&moved), [Some(200.0), Some(400.0), Some(200.0), Some(200.0), None, Some(200.0)]);
+        assert_eq!(xs(&doc), [Some(0.0), Some(0.0), Some(0.0), Some(0.0), None, Some(0.0)], "the document keeps the first placement");
+        assert!(elsewhere(&doc, &placed[6..]).is_none(), "none of the images is in the document");
+
+        // The page's type at the images' first placement, at the other one, and at neither.
+        let object = |x: f64| {
+            let text = craft_geom::shapes::rectangle(Rect::new(x + 2.0, 2.0, x + 8.0, 8.0));
+            vec![Arc::new(Node::path(NodeId(9000), text, Default::default()))]
+        };
+        let (outside, looked) = looks(|| outside_placed_files(&[object(0.0), object(400.0), object(600.0)], &doc, &placed));
+        assert_eq!(outside, [object(600.0)]);
+        assert_eq!(looked, walk, "one walk of the document for the page's type");
+        let (outside, looked) = looks(|| outside_placed_files(&[], &doc, &placed));
+        assert!(outside.is_empty());
+        assert_eq!(looked, 0, "no type to look for");
+        let (inside, looked) = looks(|| in_placed_files(&[object(200.0), object(400.0)], &doc, &placed));
+        assert!(inside);
+        assert_eq!(looked, walk, "one walk of the document for type inside placed files");
+        assert!(!in_placed_files(&[object(600.0)], &doc, &placed));
+        assert_eq!(vectorcraft_doc::tree_walks() - id_walks, 0, "no image is looked up by its id on its own");
+    }
+
     /// Area type wrapped around a placed image flows around it at the image's other placement.
     #[test]
     fn wrap_shapes_follow_an_image_to_its_other_placement() {
@@ -4602,7 +4980,7 @@ mod candidate_tests {
         let frame = frame_of(&page, false);
         let mut view = PageView::new(&frame);
         assert!(compare(&frame, &mut view, &doc, false).is_err());
-        let layers = Placements { doc: &doc, unseen: 0, other: None, drawn: &drawn, places: &[(id, 0)] };
+        let layers = Placements { doc: &doc, unseen: 0, other: None, placed: &[], drawn: &drawn, places: &[(id, 0)] };
         let mut free = None;
         let found = keep_differing_typed(&frame, &mut view, &layers, &BTreeSet::new(), &[], false, &mut free);
         assert_eq!(free, Some(vec![0]), "the page doesn't hold the envelope");
@@ -4911,7 +5289,7 @@ mod candidate_tests {
         let mut view = PageView::new(&frame);
         assert!(held_back(&frame, &mut view, &doc, &drawn, false).is_empty());
         assert_eq!(held_back(&frame, &mut view, &other, &drawn, false), BTreeSet::from([drawn[0].0]));
-        let layers = Placements { doc: &doc, unseen: 0, other: Some((&other, 0)), drawn: &drawn, places: &[(drawn[0].0, 0)] };
+        let layers = Placements { doc: &doc, unseen: 0, other: Some((&other, 0)), placed: &[], drawn: &drawn, places: &[(drawn[0].0, 0)] };
         let mut free = None;
         let found = keep_differing_typed(&frame, &mut view, &layers, &BTreeSet::new(), &[], false, &mut free);
         assert_eq!(free, Some(vec![0]), "the layers as read don't hold the envelope");
@@ -4938,13 +5316,49 @@ mod candidate_tests {
         all.insert_beside(drawn.iter().map(|(id, art, _)| (*id, art.clone())).collect(), true).unwrap();
         assert!(compare(&frame, &mut view, &all, false).is_err(), "with every drawn art put back they don't draw as the page");
         let places = [(drawn[0].0, 0), (drawn[1].0, 1)];
-        let layers = Placements { doc: &doc, unseen: 0, other: None, drawn: &drawn, places: &places };
+        let layers = Placements { doc: &doc, unseen: 0, other: None, placed: &[], drawn: &drawn, places: &places };
         let mut free = None;
         let found = keep_differing_typed(&frame, &mut view, &layers, &BTreeSet::new(), &[], false, &mut free);
         assert_eq!(free, Some(vec![1]));
         let Some((kept, _, notes, typed)) = found else { panic!("the layers aren't used") };
         assert!(typed && kept.node(drawn[0].0).is_none() && kept.node(drawn[1].0).is_some());
         assert!(!notes.iter().any(|n| n.starts_with(DREW_DIFFERENTLY)), "{notes:?}");
+    }
+
+    /// The drawn art put back for an envelope of type has the placed files in its opacity mask where the
+    /// layers it goes to have them: at their first placement, or at the other one.
+    #[test]
+    fn drawn_art_put_back_has_its_masks_placed_files_at_the_placement_chosen() {
+        let (held, kept_live) = (Rect::new(10.0, 10.0, 30.0, 30.0), Rect::new(60.0, 10.0, 80.0, 30.0));
+        let square = |y: f64| Rect::new(60.0, y, 76.0, y + 16.0);
+        // The first envelope is drawn 6 points off its drawn art, which the page draws; the second draws as
+        // the page.
+        let (mut doc, mut drawn) = stand_ins(&[Rect::new(16.0, 10.0, 36.0, 30.0), kept_live], &[held, kept_live]);
+        // Both have one mask that holds a placed file's image. It is off, so the page check draws neither
+        // placement of that image: a square that moves with it stands for the placed files on the layers.
+        let image = doc.alloc_id();
+        let mut mask = vectorcraft_doc::OpacityMask::new(linked_image(image), true);
+        mask.disabled = true;
+        drawn[0].1[0].extras_mut().mask = Some(Box::new(mask.clone()));
+        doc.node_mut(drawn[0].0).unwrap().extras_mut().mask = Some(Box::new(mask));
+        let (layer, file) = (doc.layers[0].id, filled_rect(&mut doc, square(40.0), vectorcraft_color::Color::BLACK));
+        let file = doc.insert(Some(layer), 0, file).unwrap();
+        let placed = [(image, Affine::translate(Vec2::new(200.0, 0.0)))];
+        let mut other = *elsewhere(&doc, &placed).unwrap();
+        other.node_mut(file).unwrap().transform(Affine::translate(Vec2::new(0.0, 20.0)), PAGE_MOVE);
+        let places = [(drawn[0].0, 0), (drawn[1].0, 1)];
+        for (y, x) in [(40.0, 0.0), (60.0, 200.0)] {
+            let page = black_page(&[held, kept_live, square(y)]);
+            let frame = frame_of(&page, false);
+            let mut view = PageView::new(&frame);
+            let layers = Placements { doc: &doc, unseen: 0, other: Some((&other, 0)), placed: &placed, drawn: &drawn, places: &places };
+            let found = keep_differing_typed(&frame, &mut view, &layers, &BTreeSet::new(), &[], false, &mut None);
+            let Some((kept, _, notes, typed)) = found else { panic!("the layers aren't used with the file at {y}") };
+            assert!(typed && kept.node(drawn[0].0).is_none() && !notes.iter().any(|n| n.starts_with(DREW_DIFFERENTLY)), "{notes:?}");
+            assert_eq!(kept.node(file).unwrap().geometric_bounds(), Some(square(y)), "the placement the page draws");
+            let art = kept.node(drawn[0].1[0].id).expect("the drawn art is put back");
+            assert_eq!(image_x(&art.extras().mask.as_ref().unwrap().art), x, "the file in its mask, with the file at {y}");
+        }
     }
 
     /// The editing copy of a 100 × 100 file whose one layer holds a square and `stories` objects of

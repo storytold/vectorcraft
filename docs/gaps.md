@@ -614,7 +614,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   the composer choice and diacritic positions in `.ai`, EPS and PDF files.
 - **Missing, advanced type:** the Mojikumi Settings dialog (custom mojikumi sets are done through commands and the
   Paragraph panel's menu), import and export of `.mjk` files, and the TsumeGumi and BetaGumi presets; the Retype
-  panel's scan mode and its script menu; and Retype recognition depth. Retype (#4934) lists the exactly matching
+  panel's scan mode; and Retype recognition depth. Retype (#4934) lists the exactly matching
   fonts, installed fonts not yet loaded included, near matches from loaded fonts, and fonts for readable lettering in
   a placed image; `type.retype` takes near matches within a tolerance and words outlined as one compound path, in
   installed fonts not yet loaded too, and the text in a selected placed image when its letters stand apart, dark on a
@@ -899,7 +899,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   painted with the texture effects, and Paper Cutouts with six original layered-paper styles, two colored cut edges
   and crisp cast shadows; User Defined; Other Library…; `graphicStyle.libraries`,
   `graphicStyle.addFromLibrary`).
-- **Missing:** on-canvas editing of dynamic symbols beyond fill, stroke, opacity and blend, and reading other apps' dynamic symbol records from `.ai` files (VectorCraft writes and reads its own, #8747); brush interpolation in blends, which switch brushes halfway; the Bristle brush warning above 30 strokes and number keys for its paint opacity; and in the Libraries panel Place Linked, text assets, Copy To and Move To another library, editing and renaming graphics, and Add To My Library in New Swatch.
+- **Missing:** on-canvas editing of dynamic symbols beyond fill, stroke, opacity and blend, and reading other apps' dynamic symbol records from `.ai` files (VectorCraft writes and reads its own, #8747); brush interpolation in blends, which switch brushes halfway; the Bristle brush warning above 30 strokes and number keys for its paint opacity; and in the Libraries panel Place Linked, editing text items and dropping them into type, Copy To and Move To another library, editing and renaming graphics, and Add To My Library in New Swatch.
 - **Not counted as gaps:** more built-in libraries beyond the twenty-one brush, thirteen graphic-style and twenty-two symbol libraries (original, generated in code, never Adobe's).
 - **Estimate:** 2–12 h (estimated).
 
@@ -915,8 +915,8 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   ray-traced rendering, exact visibility for intersecting and concave surfaces in the shaded view, Rendered mode for
   gradients, patterns, mapped graphics and group masks,
   and in 3D export some gradients and patterns (exported in one color: the list is under 3D assets in [mcp.md](mcp.md#3d-assets)),
-  graphics on the sides of Extrude & Bevel and Map Art on the Classic effects (graphics on planes and Extrude & Bevel's
-  caps are exported as textures). Turntable is counted under [G18](#g18-generative-ai-features).
+  and Map Art on the Classic effects (graphics on planes, on Extrude & Bevel's caps and side and on Revolve's side are
+  exported as textures). Turntable is counted under [G18](#g18-generative-ai-features).
 - **Impact:** specialist.
 - **Estimate:** 20–37 h; plan in `plan/` before coding.
 
@@ -1144,9 +1144,9 @@ rendering, swatch conflicts, cancellation, rotated/zoomed views and target Undo/
 coverage (`tests_document_drag`, `tests_clipboard`). Under Window › Arrange › Tile, a release over
 another document's pane copies the artwork into that document as well, and a release over another
 view of the source document moves it (`canvas::panes` tests). A release over a floating document
-window drawn inside the main window, or over the main window's pane while the current document
-floats, does the same (`doc_windows` tests); a floating window that is an OS window of its own does
-not take the artwork yet. Overflow-menu drag remains separate. Scores and hours unchanged. [Behavior and command details](development.md#drag-artwork-between-document-tabs-2026-10-22).
+window, whether an OS window of its own or drawn inside the main window, or over the main window's
+pane while the current document floats, does the same, between displays of different pixel density
+too (`doc_windows` tests). Overflow-menu drag remains separate. Scores and hours unchanged. [Behavior and command details](development.md#drag-artwork-between-document-tabs-2026-10-22).
 
 ## Pathfinder › Trap (2026-10-23)
 

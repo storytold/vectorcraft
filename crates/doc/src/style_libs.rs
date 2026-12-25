@@ -459,7 +459,7 @@ fn painted_sketched() -> Vec<GraphicStyle> {
                     "strokeDetail": 9.0,
                     "texture": "canvas",
                     "scaling": 100.0,
-                    "relief": 5.0,
+                    "relief": 45.0,
                     "lightDirection": "topLeft",
                     "invert": false
                 }),
