@@ -1424,9 +1424,10 @@ impl Renderer {
     }
 
     /// The raster effects drawn around `art`, art [`Self::fx_art`] made with one of its object's
-    /// Transform effects left out ([`Renderer::drawn_effects`]); `None` for any other art, which
+    /// Transform effects left out, or of a 3D effect whose copies carry the object's raster effects
+    /// ([`effects::finish_solids`], [`Renderer::drawn_effects`]); `None` for any other art, which
     /// has its object's own ([`effects::outer_effects`]).
-    fn effects_around(&self, art: &Arc<Node>) -> Option<&[vectorcraft_doc::Effect]> {
+    pub(crate) fn effects_around(&self, art: &Arc<Node>) -> Option<&[vectorcraft_doc::Effect]> {
         let (held, drawn) = self.drawn_effects.get(&(Arc::as_ptr(art) as usize))?;
         std::ptr::eq(held.as_ptr(), Arc::as_ptr(art)).then_some(drawn.as_slice())
     }
@@ -1517,7 +1518,12 @@ impl Renderer {
         {
             self.shown_measured += 1;
         }
-        let b = if self.holds_three_d_art(art) { three_d_art_bounds_without(symbols, art, items) } else { drawn_bounds_without(symbols, a, items) };
+        let b = if self.holds_three_d_art(art) {
+            three_d_art_bounds_without(symbols, art, items)
+        } else {
+            // The image is as large as this box: see [`rasterize_bounds`].
+            drawn_bounds_without(&symbols.unmeasured(), a, items)
+        };
         if cache {
             if self.shown_bounds.len() >= (2 * self.shown_kept).max(1024) {
                 self.shown_bounds.retain(|_, e| e.0.strong_count() > 0);
@@ -1558,6 +1564,11 @@ impl Renderer {
     fn make_fx_art(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>) -> Arc<Node> {
         #[cfg(test)]
         FX_ARTS_MADE.set(FX_ARTS_MADE.get() + 1);
+        effects::drawing_three_d_members(self.three_d_draft, || self.built_fx_art(symbols, a))
+    }
+
+    /// [`Self::make_fx_art`], with the 3D art of a group's members as it is drawn.
+    fn built_fx_art(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>) -> Arc<Node> {
         let placed = crate::placed_document::shown_resources(symbols, a);
         let placed_symbols = placed.as_deref().map(|d| d.symbol_boxes().quick());
         let symbols = placed_symbols.as_ref().unwrap_or(symbols);
@@ -1599,7 +1610,7 @@ impl Renderer {
             },
         };
         let has_three_d = effects::has_revolve(a) || effects::has_solid(a);
-        let mut art = if has_three_d { effects::evaluate_container(Some(doc), &art).unwrap_or(art) } else { art };
+        let (mut art, around) = if has_three_d { effects::finish_solids(Some(doc), art) } else { (art, None) };
         // A 3D effect on a fill or stroke that built nothing (Revolve after Roughen, a solid too
         // complex) draws the item as without it: left in the art, it would draw the art as an
         // object with effects again, and that art again, without end.
@@ -1618,10 +1629,10 @@ impl Renderer {
             effects::pin_transforms(&mut art);
         }
         // Its raster effects are drawn around it; kept here when they are not its object's own.
-        let drawn = match effects::drawn_outer_effects(a, &art) {
+        let drawn = around.or_else(|| match effects::drawn_outer_effects(a, &art) {
             std::borrow::Cow::Owned(drawn) => Some(drawn),
             std::borrow::Cow::Borrowed(_) => None,
-        };
+        });
         art.appearance.effects.retain(|e| path && effects::is_geometry(&e.id));
         let mut art = art.with_mask(None);
         art.opacity = 1.0;

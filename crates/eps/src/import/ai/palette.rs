@@ -136,12 +136,12 @@ pub(super) fn palette(data: &[u8], names: &mut Names) -> Palette {
                 cell = None;
             }
             "Bg" if in_gradient => {
-                if let Some(name) = last_text(&vals, names) {
+                if let Some(name) = last_string(&vals).and_then(|v| names.paint(v)) {
                     cell = Some(Entry { cell: Cell::Gradient(name.clone()), name });
                 }
             }
             "BB" => in_gradient = false,
-            "p" => cell = first_text(&vals, names).map(|name| Entry { cell: Cell::Pattern(name.clone()), name }),
+            "p" => cell = first_string(&vals).and_then(|v| names.paint(v)).map(|name| Entry { cell: Cell::Pattern(name.clone()), name }),
             "Xs" | "Xz" | "XS" | "XZ" => cell = None,
             "g" | "k" | "x" | "Xa" | "Xx" | "Xk" => {
                 cell = paint::color_op_in(w, &vals, names).and_then(|(p, named)| match named {
@@ -152,7 +152,7 @@ pub(super) fn palette(data: &[u8], names: &mut Names) -> Palette {
             "Pg" => {
                 cell = None;
                 // Capped as swatches are: a file of many `Pg` would make as many empty groups.
-                if let Some(name) = first_text(&vals, names)
+                if let Some(name) = first_string(&vals).and_then(|v| names.text(v))
                     && out.groups.len() < MAX_SWATCHES
                 {
                     out.groups.push((name, Vec::new()));
@@ -160,10 +160,10 @@ pub(super) fn palette(data: &[u8], names: &mut Names) -> Palette {
             }
             "Pc" => {
                 // The name before `Pc`, or the one the paint gives; `[Registration]` and the other
-                // built-in swatches every document has are left out. A color's name is shortened as the
+                // built-in swatches every document has are left out. The name is shortened as the
                 // paints linked to it have it.
                 let color = matches!(&cell, Some(Entry { cell: Cell::Color { .. }, .. }));
-                let name = last_string(&vals).and_then(|v| if color { names.swatch(v) } else { names.text(v) });
+                let name = last_string(&vals).and_then(|v| if color { names.swatch(v) } else { names.paint(v) });
                 if let Some(mut e) = cell.take()
                     && !name.as_ref().is_some_and(|n| n.starts_with('['))
                     && count < MAX_SWATCHES
@@ -195,12 +195,8 @@ fn push(vals: &mut Vec<V>, v: V) {
     }
 }
 
-fn first_text(vals: &[V], names: &mut Names) -> Option<String> {
-    vals.iter().find(|v| matches!(v, V::Str(_))).and_then(|v| names.text(v))
-}
-
-fn last_text(vals: &[V], names: &mut Names) -> Option<String> {
-    last_string(vals).and_then(|v| names.text(v))
+fn first_string(vals: &[V]) -> Option<&V> {
+    vals.iter().find(|v| matches!(v, V::Str(_)))
 }
 
 fn last_string(vals: &[V]) -> Option<&V> {
@@ -229,6 +225,28 @@ mod tests {
         let p = super::palette(format!("0 0 Pb\n0 1 1 0 ({long}) 0 x\n({long})\nPc\n0 1 1 0 ({long}) 0 x\nPc\nPB\n").as_bytes(), &mut names);
         let swatch = color(&short, Color::cmyk(0.0, 1.0, 1.0, 0.0), true, true);
         assert_eq!(p.swatches, [swatch.clone(), swatch]);
+        assert_eq!(names.notes(), [SWATCH_NAMES_SHORTENED]);
+    }
+
+    /// A gradient's or pattern's long name is shortened in its paint and before `Pc` alike, so the
+    /// swatch is still named by its paint; a swatch's own long name leaves the note.
+    #[test]
+    fn a_long_gradient_or_pattern_name_matches_its_swatch() {
+        use super::super::obj::{MAX_SWATCH_NAME, SWATCH_NAMES_SHORTENED, short_swatch_name};
+        let long = "x".repeat(MAX_SWATCH_NAME + 1);
+        let short = short_swatch_name(&long).unwrap();
+        let (shade, dots) = (
+            format!("Bb\n2 ({long}) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB\n({long})\nPc\n"),
+            format!("({long}) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n({long})\nPc\n"),
+        );
+        let mut names = Names::default();
+        let p = super::palette(format!("0 0 Pb\n{shade}{dots}PB\n").as_bytes(), &mut names);
+        let entry = |cell: Cell| Entry { name: short.clone(), cell };
+        assert_eq!(p.swatches, [entry(Cell::Gradient(short.clone())), entry(Cell::Pattern(short.clone()))]);
+        assert_eq!(p.own_names().count(), 0);
+        let own = format!("0 0 Pb\n(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n({long})\nPc\nPB\n");
+        let p = super::palette(own.as_bytes(), &mut names);
+        assert_eq!(p.swatches, [Entry { name: short.clone(), cell: Cell::Pattern("Dots".into()) }]);
         assert_eq!(names.notes(), [SWATCH_NAMES_SHORTENED]);
     }
 

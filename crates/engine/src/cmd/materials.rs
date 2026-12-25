@@ -484,7 +484,8 @@ fn apply_surface(s: &mut Session, p: &Value, surface: Option<SurfaceMaterial>) -
         } else {
             stack.push(effect.clone());
         }
-        if rendered && let Some(warning) = effects::rendered_warning(doc, &candidate) {
+        // The effects of a group around the object do not stop its material: the object has it outside them.
+        if rendered && let Some(warning) = effects::own_rendered_warning(doc, &candidate) {
             return Err(bad(C, warning));
         }
         if found.is_some_and(|(_, _, old)| old == &effect) {

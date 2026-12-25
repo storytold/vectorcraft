@@ -149,8 +149,9 @@ fn step_swatch(n: usize, current: Option<usize>, forward: bool) -> Option<usize>
     }
 }
 
-/// Is no Shift, Alt, Cmd or Ctrl held? The arrows step swatches only then.
-fn plain(mods: Mods) -> bool {
+/// Is no Shift, Alt, Cmd or Ctrl held? The arrows step swatches, and the number keys set a Bristle
+/// brush's paint opacity, only then.
+pub(crate) fn plain(mods: Mods) -> bool {
     !(mods.shift || mods.alt || mods.cmd || mods.ctrl)
 }
 
