@@ -179,12 +179,15 @@ pub(super) fn import(bytes: &[u8], cmd: &str) -> Result<(Story, Vec<String>)> {
     let mut text = main_text(&wd, &pieces, fib.ccp_text, cmd)?;
     let main = text.len();
     let anchors = boxes::anchor_places(&text, boxes::Owner::MainText, &fib);
-    let boxes = boxes::append(&mut text, (boxes::Owner::MainText, &anchors, 0), (&wd, &table), &pieces, &fib, cmd)?;
-    let notes = notes::append(&mut text, main, (&wd, &table), &pieces, &fib, cmd)?;
-    let headers = headers::append(&mut text, (&wd, &table), &pieces, &fib, &mut prl_left, cmd)?;
+    // The characters the document stores in the texts counted so far, also of ones that can't be read
+    // or are not placed.
+    let mut stored = fib.ccp_text as usize;
+    let boxes = boxes::append(&mut text, (boxes::Owner::MainText, &anchors), (&wd, &table), &pieces, &fib, &mut stored, cmd)?;
+    let notes = notes::append(&mut text, main, (&wd, &table), &pieces, &fib, &mut stored, cmd)?;
+    let headers = headers::append(&mut text, (&wd, &table), &pieces, &fib, &mut prl_left, &mut stored, cmd)?;
     // Without the headers and footers, their text boxes are left out with them.
     let header_boxes = match &headers {
-        Some(h) => boxes::append(&mut text, (boxes::Owner::Headers, &h.anchors, h.left_out), (&wd, &table), &pieces, &fib, cmd)?,
+        Some(h) => boxes::append(&mut text, (boxes::Owner::Headers, &h.anchors), (&wd, &table), &pieces, &fib, &mut stored, cmd)?,
         None => Some(vec![]),
     };
     let chpx = match fib.part(&table, PLCF_BTE_CHPX, cmd)? {
