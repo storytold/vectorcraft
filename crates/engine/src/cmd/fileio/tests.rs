@@ -2328,6 +2328,34 @@ fn a_symbol_instance_crop_leaves_out_template_art_that_another_instance_keeps() 
     }
 }
 
+/// The crop of exported type that shows a symbol as an inline graphic goes by the file, which holds
+/// the type alone: an effect on an instance that isn't exported reads the symbol without its template
+/// sublayer, but the graphic keeps its place, and so do the letters after it.
+#[test]
+fn an_inline_graphic_crop_is_the_same_beside_an_instance_with_an_effect() {
+    use vectorcraft_doc::{
+        CharStyle, Node, TextObject,
+        text::{InlineArt, TextRun},
+    };
+
+    let (mut doc, beside, _) = dressed_instance("fill", Sublayer::Template);
+    // Nothing in the symbol's art reads its template sublayer.
+    std::sync::Arc::make_mut(&mut doc.symbols[0].art).appearance = Default::default();
+    let mut text = TextObject::point(craft_geom::Point::new(10.0, 50.0), "A", CharStyle::default());
+    let style = text.runs[0].style.clone();
+    let after = TextRun { text: "HOME".into(), ..text.runs[0].clone() };
+    text.runs.extend([TextRun::inline(InlineArt::new("S"), style), after]);
+    let text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+    let id = text.id;
+    doc.insert(Some(doc.layers[0].id), 0, text).unwrap();
+    doc.resolve_inline_art();
+
+    let alone = super::export::export_crop(&doc, &[id]).unwrap();
+    let effect = vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true };
+    doc.node_mut(beside).unwrap().appearance.effects.push(effect);
+    assert_eq!(super::export::export_crop(&doc, &[id]), Some(alone));
+}
+
 /// A PDF of the art's bounds draws a layer's own appearance without its template sublayers, as the
 /// bounds measure it.
 #[test]

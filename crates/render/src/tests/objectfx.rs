@@ -614,6 +614,28 @@ fn live_squares() -> [(&'static str, Node); 4] {
         .map(|(name, kind)| (name, Node::new(NodeId(500), kind)))
 }
 
+/// A Transform effect that doubles a blend, envelope, repeat or Intertwine group scales the shadows of
+/// the objects in it too: a square drawn from x 10 to 50 has its shadow from x 60 to 100, which also
+/// draws in a view that holds only the shadow.
+#[test]
+fn a_scaled_live_object_draws_its_members_shadow_in_a_view_of_it_alone() {
+    let shadow = fx("stylize.dropShadow", json!({"x": 25, "y": 0, "blur": 0, "opacity": 100, "mode": "normal"}));
+    for (name, mut live) in live_squares() {
+        for c in live.children_mut().into_iter().flatten() {
+            Arc::make_mut(c).appearance.effects.push(shadow.clone());
+        }
+        live.appearance.effects.push(fx("distort.transform", json!({"scaleH": 200, "scaleV": 200})));
+        let d = doc_with(Document::new(100.0, 100.0), live);
+        let img = render(&d);
+        assert!(lum(img.pixel(15, 30)) < 100, "{name}: the scaled square is drawn");
+        assert!(lum(img.pixel(90, 30)) < 100, "{name}: its scaled shadow is drawn");
+        // The view holds 85 to 95 points across and 25 to 35 down.
+        let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+        let part = Renderer::new().render(&d, 10, 10, Affine::translate((-85.0, -25.0)), &opts);
+        assert!(lum(part.pixel(5, 5)) < 100, "{name}: the shadow is drawn in a view of it alone");
+    }
+}
+
 /// The effects of a blend, envelope, repeat or Intertwine group in an envelope draw, with Distort
 /// Appearance off and on: a drop shadow 40 points to the right shows, also in a view that holds only
 /// the shadow, where a group's shadow shows as well.
@@ -774,16 +796,12 @@ fn a_narrow_outline_view_draws_a_live_objects_clipped_member_past_the_clip() {
 }
 
 /// The same in Preview for a clipping layer whose own Preview is off, in a live object with and
-/// without a Transform effect that moves the object 20 points right. An Intertwine group draws none
-/// of its own effects.
+/// without a Transform effect that moves the object 20 points right.
 #[test]
 fn a_narrow_view_draws_a_live_objects_outlined_layer_past_its_clip() {
     for (name, live, x) in live_with_far_art(&far_outlined_layer()) {
         let d = doc_with(Document::new(800.0, 100.0), live.clone());
         assert_eq!(draws_edge_at(&d, x, false), (true, true), "{name}: the rectangle's edge at x {x}");
-        if name == "intertwine" {
-            continue;
-        }
         let mut moved = live;
         moved.appearance.effects.push(fx("distort.transform", json!({"moveH": 20})));
         let d = doc_with(Document::new(800.0, 100.0), moved);
@@ -811,9 +829,7 @@ fn a_rasterize_effect_holds_an_outlined_layers_art_past_its_clip() {
     let NodeKind::Layer { children, .. } = &mut layer.kind else { panic!("a layer") };
     children.push(content.clone());
     let containers = [("group", Node::group(NodeId(500), vec![content.clone()]), 500.0), ("layer", layer, 500.0)];
-    // An Intertwine group outside an envelope draws no Rasterize effect of its own.
-    let live = live_with_far_art(&content).into_iter().filter(|(name, ..)| *name != "intertwine");
-    for (name, holder, x) in containers.into_iter().chain(live) {
+    for (name, holder, x) in containers.into_iter().chain(live_with_far_art(&content)) {
         for moved in [0.0, 20.0] {
             let (mut holder, x) = (holder.clone(), x + moved);
             if moved > 0.0 {

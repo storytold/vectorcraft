@@ -184,6 +184,7 @@ mod types;
 
 pub(crate) use art::join_and;
 use art::{included_document, preview_png};
+pub(crate) use containers::with_parts;
 pub use document::{
     BindingRef, Brushes, GraphicStyles, PaletteSwatches, Symbols, VariableRead, active_artboard, artboards, bindings_note, brushes, graphic_styles,
     palette, symbols, variables,
@@ -990,8 +991,8 @@ struct Reader<'a> {
     /// Groups of a text object and its look (see [`Self::style_marker`]), which aren't a look, each
     /// with the text object's slot id.
     text_looks: HashMap<NodeId, NodeId>,
-    /// [`Structure::type_left_plain`].
-    type_left_plain: Vec<TypeLeftPlain>,
+    /// [`Structure::type_left_plain`]: the [`TypeLeftPlain::beside`] list of each slot.
+    type_left_plain: HashMap<NodeId, Vec<NodeId>>,
     /// How many more slots the [`TypeLeftPlain::beside`] lists of `type_left_plain` may hold in all.
     type_beside: usize,
     /// The text slots in [`Self::hidden_ids`] that came in with an object that replaced or joined its
@@ -1382,7 +1383,7 @@ impl<'a> Reader<'a> {
             ruler_guides: HashMap::new(),
             compound_groups: HashSet::new(),
             text_looks: HashMap::new(),
-            type_left_plain: Vec::new(),
+            type_left_plain: HashMap::new(),
             type_beside: types::MAX_NODES,
             kept_type: HashSet::new(),
             pen_samples: HashSet::new(),
