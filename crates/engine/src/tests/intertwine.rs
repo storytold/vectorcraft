@@ -508,6 +508,8 @@ fn the_canvas_draws_the_groups_own_effects_as_on_its_expanded_art() {
 fn a_container_draws_the_groups_own_effect_once() {
     use vectorcraft_doc::{BlendSpacing, BlendSpec, EnvelopeKind, RepeatKind, RepeatSpec};
 
+    type Case<'a> = (&'a str, &'a dyn Fn(&Node) -> NodeKind);
+
     let down = [("distort.transform", json!({"moveV": 40}))];
     let live = with_effects(woven(None), &down);
     let plain = with_effects(vectorcraft_render::effects::expanded_live_group(None, &woven(None)), &down);
@@ -533,7 +535,7 @@ fn a_container_draws_the_groups_own_effect_once() {
         fidelity: 50.0,
         editing: false,
     };
-    let cases: [(&str, &dyn Fn(&Node) -> NodeKind); 4] = [
+    let cases: [Case; 4] = [
         ("group", &|n| NodeKind::Group { children: vec![Arc::new(n.clone())], clip: false }),
         ("repeat", &grid),
         ("blend", &blend),
