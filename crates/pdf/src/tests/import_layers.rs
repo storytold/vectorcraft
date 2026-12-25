@@ -147,8 +147,9 @@ fn with_forms(content: &str, entries: &str, [form, inner]: [&str; 2], config: &s
 /// `layer`, and `/MC1` the one that doesn't print.
 fn with_group(layer: Option<&str>, opacity: f32, bbox: &str, entries: &str, content: &str) -> Vec<u8> {
     let (objs, catalog, [a, b]) = groups(1, "");
+    let font = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
     let dict = format!(
-        "/Type /XObject /Subtype /Form /BBox [{bbox}] /Group << /S /Transparency {entries} >> /Resources << /Properties << /MC0 {a} 0 R /MC1 {b} 0 R >> >>"
+        "/Type /XObject /Subtype /Form /BBox [{bbox}] /Group << /S /Transparency {entries} >> /Resources << {font} /Properties << /MC0 {a} 0 R /MC1 {b} 0 R >> >>"
     );
     let resources = format!("/ExtGState << /H << /ca {opacity} >> >> /XObject << /X0 {} 0 R >>", first_extra(1) + 2);
     let page = PdfPage { resources, ..PdfPage::new(100.0, 100.0, "/H gs /X0 Do") };
@@ -347,6 +348,49 @@ fn art_of_a_hidden_layer_stays_hidden_in_one_group_with_other_art() {
         assert_eq!(printed, shows[shows.len() - prints..], "{content}");
         assert_eq!(r.warnings.iter().any(|w| w.contains(PRINTS)), warns, "{content}");
     }
+}
+
+/// A line of type of a hidden layer doesn't become one object with the visible line set like it above
+/// or below it in the same transparency group.
+#[test]
+fn a_hidden_line_of_type_stays_apart_from_a_visible_one() {
+    let hidden = ocg("Off", "/Usage << /View << /ViewState /OFF >> >>");
+    let line = |y: f64, text: &str| format!("BT /F1 12 Tf 10 {y} Td ({text}) Tj ET");
+    let off = |line: String| format!("/OC /MC0 BDC {line} EMC");
+    let (one, two) = (line(50.0, "One"), line(36.0, "Two"));
+    for (content, expected) in [
+        (format!("{} {two}", off(one.clone())), [("One", false), ("Two", true)]),
+        (format!("{one} {}", off(two.clone())), [("One", true), ("Two", false)]),
+    ] {
+        let d = import(&with_group(Some(&hidden), 0.5, "0 0 100 100", "", &content)).unwrap();
+        let mut lines = vec![];
+        d.walk(|n| {
+            if let NodeKind::Text(t) = &n.kind {
+                lines.push((t.plain_text(), n.visible));
+            }
+        });
+        assert_eq!(lines, expected.map(|(text, visible)| (text.to_string(), visible)), "{content}");
+    }
+}
+
+/// Clips nested as deep as groups can be are split by layer. Past that the art inside stays in one
+/// group, which prints, with a warning.
+#[test]
+fn a_clip_nested_too_deep_to_split_by_layer_prints_whole() {
+    let printed = |levels: usize| {
+        // Each clip cuts the left edge of the one in it.
+        let clips: String = (0..levels).rev().map(|i| format!("q {} 45 40 40 re W n ", 45.0 + 0.1 * i as f64)).collect();
+        let r =
+            import_with_report(&with_forms(&format!("{clips}{NOTE} {ONE} {}", "Q ".repeat(levels)), "", ["", ""], "", 1), &ImportOptions::default())
+                .unwrap();
+        let mut art = colors_by_print(&r.document);
+        art.sort_by_key(|(_, prints)| *prints);
+        (art, r.warnings.iter().any(|w| w.contains(PRINTS)))
+    };
+    let (red, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+    let deepest = crate::import_scan::MAX_NESTING + 1;
+    assert_eq!(printed(deepest), (vec![(blue, false), (red, true)], false));
+    assert_eq!(printed(deepest + 1), (vec![(blue, true), (red, true)], true));
 }
 
 #[test]

@@ -144,11 +144,11 @@ impl PageClips {
 }
 
 /// The path the line `n` goes along and its stroke, when `n` is nothing else (no fill, mask or
-/// blending, fully opaque). Type has a stroke of one weight: a line drawn as its own outline
+/// blending, fully opaque, not hidden). Type has a stroke of one weight: a line drawn as its own outline
 /// (`outlined`) has the stroke of its mean weight.
 fn line_of<'a>(n: &Node, outlined: &'a OutlinedLines) -> Option<(Cow<'a, BezPath>, StrokeLayer)> {
     let NodeKind::Path { path, clipping: false, guide: false, live: None, .. } = &n.kind else { return None };
-    if n.extras().mask.is_some() || n.opacity < 0.999 || n.blend != BlendMode::Normal {
+    if !n.visible || n.extras().mask.is_some() || n.opacity < 0.999 || n.blend != BlendMode::Normal {
         return None;
     }
     match (outlined.get(&n.id), n.appearance.items.as_slice()) {
@@ -188,7 +188,7 @@ fn join_strokes(nodes: &mut Vec<Arc<Node>>, lines: &HashMap<NodeId, LineFacts>, 
         let (ink, areas) = nodes
             .get(i)
             .filter(|n| matches!(n.kind, NodeKind::Text(_)) && n.appearance.items.is_empty())
-            .filter(|n| n.blend == BlendMode::Normal && n.extras().mask.is_none())
+            .filter(|n| n.visible && n.blend == BlendMode::Normal && n.extras().mask.is_none())
             .and_then(|n| lines.get(&n.id))
             .map_or((&[][..], &[][..]), |f| (f.ink.as_slice(), f.ink_areas.as_slice()));
         let k = ink.len();
@@ -368,12 +368,12 @@ fn join_fills_and_strokes(nodes: &mut Vec<Arc<Node>>, lines: &HashMap<NodeId, Li
     nodes.extend(kept.into_iter().map(|(n, _)| n));
 }
 
-/// `n` as a line that can be part of a longer type object: horizontal point type, with what its
-/// line told, its characters and appearance items painted in plain colors or unpainted (a
-/// gradient or pattern is placed in each line's own space).
+/// `n` as a line that can be part of a longer type object: horizontal point type that isn't hidden,
+/// with what its line told, its characters and appearance items painted in plain colors or
+/// unpainted (a gradient or pattern is placed in each line's own space).
 fn line<'a>(n: &'a Node, lines: &'a HashMap<NodeId, LineFacts>) -> Option<(&'a TextObject, &'a LineFacts)> {
     let NodeKind::Text(t) = &n.kind else { return None };
-    let point = matches!(t.kind, TextKind::Point) && !t.vertical && n.extras().mask.is_none() && !t.runs.is_empty();
+    let point = matches!(t.kind, TextKind::Point) && !t.vertical && n.visible && n.extras().mask.is_none() && !t.runs.is_empty();
     let plain = |p: &Paint| matches!(p, Paint::None | Paint::Solid { .. });
     (point && t.runs.iter().all(|r| plain(&r.style.fill) && plain(&r.style.stroke)) && n.appearance.items.iter().all(|i| plain(i.paint())))
         .then_some(())?;
