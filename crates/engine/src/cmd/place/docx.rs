@@ -160,12 +160,8 @@ fn import_within(bytes: &[u8], limits: pictures::Limits, cmd: &str) -> Result<(S
         return Err(bad(cmd, "not a Word document: its main part is not a WordprocessingML document"));
     }
     let folder = main.rfind('/').and_then(|i| main.get(..=i)).unwrap_or_default();
-    let mut room = Room::after(&zip, &main, MAX_PART);
-    let notes = notes::read(&zip, &main, &doc, &mut room, cmd);
-    let mut r = Reader { pictures: pictures::Drawings::new(&zip, &main, limits, cmd)?, notes: notes::Notes::new(&notes), ..Reader::default() };
-    if notes.iter().flatten().any(|part| part.is_ok()) {
-        r.notes.numbering = numbers::read(&zip, &main, &doc, &mut room, cmd);
-    }
+    let notes;
+    let mut r = Reader { pictures: pictures::Drawings::new(&zip, &main, limits, cmd)?, ..Reader::default() };
     // What is left out because the package lacks a part that a relationship names.
     let mut missing = vec![];
     let mut named = |kind: &str, default: &str, what: &str| -> Result<String> {
@@ -195,6 +191,13 @@ fn import_within(bytes: &[u8], limits: pictures::Limits, cmd: &str) -> Result<(S
         r.styles(&parse(&xml, &styles, cmd)?);
     }
     if let Some(body) = child(&doc, "body") {
+        // The styles tell which references are in hidden text.
+        let mut room = Room::after(&zip, &main, MAX_PART);
+        notes = notes::read(&zip, &main, r.refers(body), &mut room, cmd);
+        r.notes = notes::Notes::new(&notes);
+        if notes.iter().flatten().any(|part| part.is_ok()) {
+            r.notes.numbering = numbers::read(&zip, &main, &doc, &mut room, cmd);
+        }
         r.block(body, 0);
         r.text_boxes();
         r.place_notes(cmd);
@@ -528,6 +531,7 @@ impl Para {
 }
 
 /// A style of the styles part.
+#[derive(Clone)]
 struct Style {
     based_on: Option<String>,
     run: RunProps,
