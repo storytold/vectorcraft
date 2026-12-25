@@ -140,7 +140,7 @@ impl<'t> Source<'t> {
         }
         let mut room = MAX_STYLES;
         *resolved = variables::resolve(source.svg, &source.scan.markers, &source.xml, &mut room);
-        let Some(variables::Resolved { svg, warnings, unread }) = resolved else { return Ok(source) };
+        let Some(variables::Resolved { svg, warnings, unread, .. }) = resolved else { return Ok(source) };
         Ok(match Source::of(svg) {
             Ok(resolved) => {
                 source.unread.extend(unread);

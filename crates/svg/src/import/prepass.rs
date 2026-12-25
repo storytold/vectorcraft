@@ -151,6 +151,13 @@ impl Edits {
         self.list.iter().filter(|(r, _)| !r.is_empty()).any(|(r, text)| made.insert(r.start, text).is_some_and(|other| other != text))
     }
 
+    /// The bytes of the texts [`Edits::apply`] doesn't write, as they replace what another already does
+    /// (where an entity repeats the element).
+    pub(super) fn repeated(&self) -> usize {
+        let mut made = HashSet::new();
+        self.list.iter().filter(|(r, _)| !r.is_empty() && !made.insert(r.start)).map(|(_, text)| text.len()).sum()
+    }
+
     /// `svg` with the edits made; overlapping ones and ranges off character boundaries are
     /// skipped.
     pub(super) fn apply(mut self, svg: &str) -> Cow<'_, str> {
@@ -436,12 +443,14 @@ fn not_rules(svg: &str, xml: &roxmltree::Document, css: &css::Styles, edits: &mu
 
 /// `svg` (its XML `xml`) with what its style sheets set in `style` attributes instead, so that attributes
 /// written later don't change what the selectors match. The text that takes comes out of `room`, in
-/// bytes; `None`, with none left, when it is more.
-pub(super) fn without_sheets(svg: &str, xml: &roxmltree::Document, warnings: &mut Vec<String>, room: &mut usize) -> Option<String> {
+/// bytes; `None`, with none left, when it is more. With it, the bytes written again for elements an entity
+/// repeats ([`Edits::repeated`]).
+pub(super) fn without_sheets(svg: &str, xml: &roxmltree::Document, warnings: &mut Vec<String>, room: &mut usize) -> Option<(String, usize)> {
     let mut edits = Edits::default();
     not_rules(svg, xml, &css::Styles::new(xml), &mut edits, room)?;
     id_styles::preserve_within(svg, xml, &mut edits, warnings, room).ok()?;
-    Some(edits.apply(svg).into_owned())
+    let repeated = edits.repeated();
+    Some((edits.apply(svg).into_owned(), repeated))
 }
 
 /// The elements that are objects (what [`hidden_objects`] shows).
