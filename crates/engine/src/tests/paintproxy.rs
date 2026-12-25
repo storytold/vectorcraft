@@ -708,7 +708,7 @@ fn the_draw_mode_follows_the_edited_paint_when_the_default_is_solid() {
     s.execute("paint.editGradient", &json!({"ids": [t.0], "kind": "freeform", "mode": "points"})).unwrap();
     s.paint.fill = default.clone();
     s.execute("paint.editGradient", &json!({"ids": [t.0], "mode": "lines"})).unwrap();
-    assert!(modes(&s, t).iter().all(|mode| *mode == Some(FreeformMode::Lines)), "the whole type object");
+    assert_eq!(modes(&s, t), [Some(FreeformMode::Lines); 3], "the whole type object");
     assert_eq!(s.paint.fill, default);
 }
 

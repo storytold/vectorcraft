@@ -3922,7 +3922,9 @@ line?}`, `setPoint {index?, …}`, `deletePoint {index?}`, `addLine {points}`, `
 characters selected by the Type tool and no `ids`, `id` or `item`, `paint.editGradient`, `paint.setGradientGeom`,
 `gradient.presets.apply` and the point and line commands change only those characters (after Select All in threaded
 text, those of every frame), on the `stroke` param's kind or else the active proxy's, and leave the default for new
-art as it is. When a
+art as it is. In `paint.setGradientGeom`, `index` is an alias of `item`, so a call that gives it edits that appearance
+item instead of the characters. With `defaultsOnly: true`, `paint.editGradient` and `gradient.presets.apply` change
+only the default for new art and leave the characters as they are. When a
 whole text object's characters supply the paint, `paint.editGradient`, `paint.setGradientGeom` and the point and
 line commands use the runs containing text, or the insertion style for empty text. The Gradient panel compares
 those same runs when deciding whether to show the existing gradient or offer a replacement. The color of a point colored along
