@@ -1142,6 +1142,36 @@ fn the_stroke_well_is_a_ring_as_in_the_tools_proxy() {
     assert_eq!(looks(show), (true, false), "the Color panel paints the stroke as a ring, not a filled square");
 }
 
+/// Two selected objects whose fills and strokes both differ: the Fill and the Stroke each show "?", and the Stroke keeps
+/// its ring, so the two are told apart (#14303). When only the strokes differ, only the Stroke shows "?".
+#[test]
+fn mixed_wells_show_a_question_mark_and_the_stroke_keeps_its_ring() {
+    use crate::tests::panel_harness::{Panel, assert_mixed_fill_and_ring, assert_only_the_stroke_mixed};
+    let selected = |second_fill: &str| {
+        let mut app = app();
+        let first = app.session.active().unwrap().selection.objects[0].0;
+        let second = app.run("shape.rectangle", json!({"x": 80, "y": 10, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap();
+        for (id, fill, stroke) in [(first, "#336699", "#cc3311"), (second, second_fill, "#118833")] {
+            app.run("paint.setFill", json!({"ids": [id], "color": fill})).unwrap();
+            app.run("paint.setStroke", json!({"ids": [id], "color": stroke})).unwrap();
+        }
+        app.run("select.set", json!({"ids": [first, second]})).unwrap();
+        app
+    };
+    let check = |view: &str, draw: fn(&mut VectorcraftApp, &mut Ui)| {
+        let (both, _) = Panel::new(selected("#ffcc00"), draw).paint_at(1.0);
+        assert_mixed_fill_and_ring(&both, view);
+        let (strokes, _) = Panel::new(selected("#336699"), draw).paint_at(1.0);
+        assert_only_the_stroke_mixed(&strokes, &both, view);
+    };
+    check("the Tools proxy", crate::panels::proxy);
+    check("the Color panel", show);
+    check("the Control bar's chips", |app, ui| {
+        crate::panels::paint_chip(app, ui, false);
+        crate::panels::paint_chip(app, ui, true);
+    });
+}
+
 /// With the Color or the Gradient panel open as a pop-out, each frame at rest runs one pass of the window: no frame
 /// runs a second pass that egui discards.
 #[test]
