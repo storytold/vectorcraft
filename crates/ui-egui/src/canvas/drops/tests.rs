@@ -423,23 +423,139 @@ fn a_foreign_swatch_dropped_off_the_art_places_an_unlinked_rectangle_there() {
     assert_eq!(*color, Color::from_hex("#ff0000").unwrap());
 }
 
+/// A foreign swatch from a document whose revert count changed places nothing.
+#[test]
+fn a_reverted_foreign_swatch_dropped_off_the_art_places_nothing() {
+    let (mut app, ctx) = app_with_canvas();
+    app.run("swatch.new", json!({"name": "Ink", "color": "#ff0000", "global": true})).unwrap();
+    let (document, reverts) = {
+        let st = app.session.active().unwrap();
+        (st.uid, st.reverts)
+    };
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    frame(&mut app, &ctx, vec![]);
+    let payload = Payload::Panel(PanelDrag::Paint {
+        paint: Paint::solid(Color::from_hex("#ff0000").unwrap()),
+        params: json!({"swatch": "Ink"}),
+        rows: Some(SwatchRows {
+            document,
+            reverts: reverts + 1,
+            grabbed: "Ink".into(),
+            names: vec!["Ink".into()],
+            groups: false,
+            unlinked_process_color: false,
+            held: Default::default(),
+        }),
+        library: None,
+        source: None,
+    });
+    let n = undo_len(&app);
+    drop_at(&mut app, payload, Point::new(250.0, 180.0), DropOperation::Move).unwrap();
+    assert_eq!(undo_len(&app), n, "a stale foreign revert count places nothing");
+}
+
+/// A foreign Lab spot swatch with `spot_use_lab` off stamps its shown CMYK color, not stored Lab.
+#[test]
+fn a_foreign_lab_spot_swatch_with_cmyk_display_places_cmyk() {
+    let (mut app, ctx) = app_with_canvas();
+    let lab = Color::Lab { l: 55.0, a: 60.0, b: 35.0 };
+    app.run("swatch.new", json!({"name": "SpotLab", "color": {"l": 55.0, "a": 60.0, "b": 35.0}, "spot": true})).unwrap();
+    let expected = {
+        let st = app.session.active_mut().unwrap();
+        std::sync::Arc::make_mut(&mut st.doc).spot_use_lab = false;
+        st.doc.linked_color(lab, true)
+    };
+    assert!(matches!(expected, Color::Cmyk { .. }), "{expected:?}");
+    let (document, reverts) = {
+        let st = app.session.active().unwrap();
+        (st.uid, st.reverts)
+    };
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    frame(&mut app, &ctx, vec![]);
+    let payload = Payload::Panel(PanelDrag::Paint {
+        paint: Paint::solid(lab),
+        params: json!({"swatch": "SpotLab"}),
+        rows: Some(SwatchRows {
+            document,
+            reverts,
+            grabbed: "SpotLab".into(),
+            names: vec!["SpotLab".into()],
+            groups: false,
+            unlinked_process_color: false,
+            held: Default::default(),
+        }),
+        library: None,
+        source: None,
+    });
+    drop_at(&mut app, payload, Point::new(250.0, 180.0), DropOperation::Move).unwrap();
+    let st = app.session.active().unwrap();
+    let [placed] = st.selection.objects.as_slice() else { panic!("one object selected: {:?}", st.selection.objects) };
+    let fill = st.doc.node(*placed).unwrap().appearance.fill_paint();
+    assert!(matches!(&fill, Paint::Solid { swatch: None, color: Color::Cmyk { .. }, .. }), "expected CMYK shown color: {fill:?}");
+}
+
+/// Swatch stamps keep their exact 20x10mm size and centre when Align New Objects to Pixel Grid is on.
+#[test]
+fn a_color_swatch_dropped_off_the_art_ignores_pixel_grid_alignment() {
+    let (mut app, _ctx) = app_with_canvas();
+    app.run("document.setup", json!({"alignNewObjectsToPixelGrid": true})).unwrap();
+    app.run("swatch.new", json!({"name": "Brick", "color": "#ed1c24"})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    let at = Point::new(250.3, 220.7);
+    let payload = swatch_drop(&app, vec!["Brick"]);
+    drop_at(&mut app, payload, at, DropOperation::Move).unwrap();
+    let st = app.session.active().unwrap();
+    let [placed] = st.selection.objects.as_slice() else { panic!("one object selected: {:?}", st.selection.objects) };
+    let b = st.doc.node(*placed).unwrap().geometric_bounds().unwrap();
+    let (w, h) = (20.0 * 72.0 / 25.4, 10.0 * 72.0 / 25.4);
+    assert!((b.width() - w).abs() < 1e-6 && (b.height() - h).abs() < 1e-6, "{b:?}");
+    assert!((b.center() - at).hypot() < 1e-6, "{b:?} centred on {at:?}");
+}
+
+/// Stamping swatches inside an already-open `edit.undoGroup.begin` joins that group without closing it early.
+#[test]
+fn swatch_drop_inside_an_open_undo_group_keeps_it_open() {
+    let (mut app, _ctx) = app_with_canvas();
+    app.run("swatch.new", json!({"name": "Brick", "color": "#ed1c24"})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    let n = undo_len(&app);
+    app.run("edit.undoGroup.begin", json!({"label": "Outer"})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20, "select": false})).unwrap();
+    let payload = swatch_drop(&app, vec!["Brick"]);
+    drop_at(&mut app, payload, Point::new(250.0, 220.0), DropOperation::Move).unwrap();
+    assert!(app.session.active().unwrap().undo_group.is_some(), "outer undo group must stay open");
+    app.run("shape.rectangle", json!({"x": 40, "y": 10, "width": 20, "height": 20, "select": false})).unwrap();
+    app.run("edit.undoGroup.end", json!({})).unwrap();
+    let st = app.session.active().unwrap();
+    assert_eq!(undo_len(&app), n + 1, "all edits share the outer undo step");
+    assert_eq!(st.history.undo.last().unwrap().label, "Outer");
+}
+
 /// A pattern row in a multi-drop fills its rectangle with the pattern instead of placing tile art
-/// (a plain swatch stamps flat, as on art).
+/// (a plain swatch stamps flat, as on art), whichever row was grabbed first.
 #[test]
 fn a_pattern_row_in_a_multi_drop_fills_its_rectangle_there() {
     let (mut app, _ctx) = app_with_canvas();
     let tile = app.run("shape.rectangle", json!({"x": 300, "y": 20, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
     app.run("object.pattern.make", json!({"ids": [tile], "name": "Checks", "edit": false})).unwrap();
-    app.run("swatch.new", json!({"name": "Red", "color": "#ed1c24"})).unwrap();
+    app.run("swatch.new", json!({"name": "Brick", "color": "#ed1c24"})).unwrap();
     app.run("select.none", json!({})).unwrap();
     let at = Point::new(200.0, 200.0);
-    let payload = swatch_drop(&app, vec!["Red", "Checks"]);
+    let payload = swatch_drop(&app, vec!["Brick", "Checks"]);
     drop_at(&mut app, payload, at, DropOperation::Move).unwrap();
     let st = app.session.active().unwrap();
     assert_eq!(st.selection.objects.len(), 2);
     let fills: Vec<_> = st.selection.objects.iter().map(|id| st.doc.node(*id).unwrap().appearance.fill_paint()).collect();
     assert!(matches!(&fills[0], Paint::Solid { swatch: None, .. }), "a plain swatch stamps flat: {fills:?}");
     assert!(matches!(&fills[1], Paint::Pattern { pattern, .. } if pattern == "Checks"), "{fills:?}");
+    // Reverse order: pattern swatch grabbed first still stamps both rows.
+    let reverse = swatch_drop(&app, vec!["Checks", "Brick"]);
+    drop_at(&mut app, reverse, Point::new(200.0, 260.0), DropOperation::Move).unwrap();
+    let st = app.session.active().unwrap();
+    assert_eq!(st.selection.objects.len(), 2, "grabbing the pattern first still stamps both rows");
+    let fills: Vec<_> = st.selection.objects.iter().map(|id| st.doc.node(*id).unwrap().appearance.fill_paint()).collect();
+    assert!(matches!(&fills[0], Paint::Pattern { pattern, .. } if pattern == "Checks"), "{fills:?}");
+    assert!(matches!(&fills[1], Paint::Solid { swatch: None, .. }), "a plain swatch stamps flat: {fills:?}");
 }
 
 /// A swatch drag of the rows `names` in the active document: the grabbed row's

@@ -96,7 +96,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Rectangle",
             [],
             None,
-            "{x, y, width, height, onLayer?: layer id|null (draw normally on this layer), radius?: pt, rotation?: deg clockwise about the centre (0: upright), select?: bool = true (false keeps the prior selection)} → {id}",
+            "{x, y, width, height, onLayer?: layer id|null (draw normally on this layer), radius?: pt, rotation?: deg clockwise about the centre (0: upright), align?: bool = true (false ignores Align New Objects to Pixel Grid), select?: bool = true (false keeps the prior selection)} → {id}",
             has_doc,
             rectangle
         ),
@@ -513,8 +513,9 @@ fn rectangle(s: &mut Session, p: &Value) -> Result<Value> {
         xf: rect_transform(r, p, "shape.rectangle")?,
     };
     let label = if radius > 0.0 { "Rounded Rectangle" } else { "Rectangle" };
+    let align = switch_or(p, "align", true, "shape.rectangle")?;
     let select = switch_or(p, "select", true, "shape.rectangle")?;
-    add_art_turned(s, label, path_kind(live.to_path(), Some(live)), f64_or(p, "rotation", 0.0), true, select)
+    add_art_turned(s, label, path_kind(live.to_path(), Some(live)), f64_or(p, "rotation", 0.0), align, select)
 }
 
 /// The most anchors `shape.ellipse` draws, as many as a polygon's sides.

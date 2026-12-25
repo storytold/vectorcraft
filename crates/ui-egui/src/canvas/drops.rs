@@ -453,9 +453,9 @@ pub(crate) fn apply_drop(app: &mut VectorcraftApp, drop: &Dropped) -> Result<(),
         Payload::Style(_) => Ok(()),
         // Swatch rows of contents File › Revert replaced apply and place nothing.
         Payload::Panel(drag @ PanelDrag::Paint { .. }) if drag.stale_rows(app.session.active().map(|st| (st.uid, st.reverts))) => Ok(()),
-        // A pattern swatch from the Swatches panel dropped where there is no art: a copy of its tile art with its tile.
-        Payload::Panel(PanelDrag::Paint { paint: vectorcraft_color::Paint::Pattern { pattern, .. }, rows: Some(_), .. })
-            if hit().is_none() && no_art_at(app, at, zoom) =>
+        // A lone pattern swatch from the Swatches panel dropped where there is no art: a copy of its tile art with its tile.
+        Payload::Panel(PanelDrag::Paint { paint: vectorcraft_color::Paint::Pattern { pattern, .. }, rows: Some(rows), .. })
+            if rows.names.len() == 1 && hit().is_none() && no_art_at(app, at, zoom) =>
         {
             run(app, "pattern.placeArt", json!({"name": pattern, "x": at.x, "y": at.y}))
         }
@@ -544,21 +544,32 @@ const SWATCH_STAMP_H: f64 = 10.0 * 72.0 / 25.4;
 fn place_swatch_rects(app: &mut VectorcraftApp, rows: &crate::panel_drag::SwatchRows, at: Point) -> Result<(), String> {
     let run = |app: &mut VectorcraftApp, id: &str, params: Value| app.run(id, params).map(drop_value).map_err(|e| e.to_string());
     // Each row resolved live: this document's swatch, or the other document's
-    // when the drag started there and it is still open.
+    // when the drag started there and File › Revert has not replaced it.
     let fills: Vec<Value> = {
         let Some(st) = app.session.active() else { return Ok(()) };
         let home = st.uid == rows.document;
         rows.names
             .iter()
             .filter_map(|name| {
-                let doc = if home { &st.doc } else { app.session.documents().iter().find(|d| d.uid == rows.document).map(|d| &d.doc)? };
-                let paint = doc.swatch(name).map(|w| w.paint.clone())?;
-                if paint.is_none() {
+                let doc = if home {
+                    &st.doc
+                } else {
+                    app.session.documents().iter().find(|d| d.uid == rows.document && d.reverts == rows.reverts).map(|d| &d.doc)?
+                };
+                let w = doc.swatch(name)?;
+                if w.paint.is_none() {
                     return None;
                 }
                 if home || name.as_str() == vectorcraft_color::swatch::REGISTRATION {
                     return Some(json!({"swatch": name}));
                 }
+                let spot = w.tint_of().and_then(|(base, _)| doc.swatch(base)).map_or(w.spot, |b| b.spot);
+                let paint = match &w.paint {
+                    vectorcraft_color::Paint::Solid { color, swatch: None, .. } if spot => {
+                        vectorcraft_color::Paint::solid(doc.linked_color(*color, true))
+                    }
+                    p => p.clone(),
+                };
                 match &paint {
                     vectorcraft_color::Paint::Solid { .. } | vectorcraft_color::Paint::Gradient(_) => {
                         Some(crate::panel_drag::unlinked_params(&paint).unwrap_or_else(|| crate::panels::paint_params(&paint)))
@@ -571,18 +582,17 @@ fn place_swatch_rects(app: &mut VectorcraftApp, rows: &crate::panel_drag::Swatch
     if fills.is_empty() {
         return Ok(());
     }
-    run(app, "edit.undoGroup.begin", json!({"label": "Place Swatch Art"}))?;
-    let cancel = |app: &mut VectorcraftApp| {
-        run(app, "edit.undoGroup.end", json!({"cancel": true})).ok();
+    let Some(scope) = app.session.begin_named_undo_scope(Some("Place Swatch Art".into())) else {
+        return Ok(());
     };
-    let (w, h, n) = (SWATCH_STAMP_W, SWATCH_STAMP_H, fills.len() as f64);
-    let mut ids: Vec<u64> = Vec::new();
-    for (i, mut fill) in fills.into_iter().enumerate() {
-        let placed: Result<u64, String> = (|| {
+    let result: Result<(), String> = (|| {
+        let (w, h, n) = (SWATCH_STAMP_W, SWATCH_STAMP_H, fills.len() as f64);
+        let mut ids: Vec<u64> = Vec::new();
+        for (i, mut fill) in fills.into_iter().enumerate() {
             let id = app
                 .run(
                     "shape.rectangle",
-                    json!({"x": at.x - n * w / 2.0 + i as f64 * w, "y": at.y - h / 2.0, "width": w, "height": h, "select": false}),
+                    json!({"x": at.x - n * w / 2.0 + i as f64 * w, "y": at.y - h / 2.0, "width": w, "height": h, "align": false, "select": false}),
                 )
                 .map_err(|e| e.to_string())?["id"]
                 .as_u64()
@@ -591,18 +601,12 @@ fn place_swatch_rects(app: &mut VectorcraftApp, rows: &crate::panel_drag::Swatch
             fill["focus"] = json!(false);
             run(app, "paint.setFill", fill)?;
             run(app, "paint.setStroke", json!({"ids": [id], "none": true, "focus": false}))?;
-            Ok(id)
-        })();
-        match placed {
-            Ok(id) => ids.push(id),
-            Err(e) => {
-                cancel(app);
-                return Err(e);
-            }
+            ids.push(id);
         }
-    }
-    run(app, "select.set", json!({"ids": ids}))?;
-    run(app, "edit.undoGroup.end", json!({})).map(|_| ())
+        run(app, "select.set", json!({"ids": ids}))
+    })();
+    app.session.end_undo_scope(scope, result.is_err());
+    result
 }
 
 /// A command's result is no use to a drop.
