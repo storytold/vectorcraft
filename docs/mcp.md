@@ -3044,7 +3044,10 @@ Omitted options use the dialog defaults. Nonpositive resolutions are rejected wh
 Export As goes through `options` too: for PNG, JPEG and WebP `useArtboards: true` writes one file per artboard (all,
 or `range`), named `<file>-<artboard>.<ext>`, and returns `{path, files}` (a PDF keeps them as pages of one file; an
 SVG writes one file per artboard of a `range`); `useArtboards: false` exports the bounds of the visible art with what
-its effects and the brush art of its brushed strokes paint, the effects of groups, type and images included. An SVG
+its effects and the brush art of its brushed strokes paint, the effects of groups, type and images included. Type is
+measured by the outlines of its letters with the joins and caps of their strokes, and blank type adds nothing. Type
+keeps its layout box under an effect that paints by the size of that box: Rasterize, an SVG filter, Radial Blur, and
+an inverted Vector Halftone without Clip to Art. An SVG
 of a document without artboards and `clipboard.exportSvg` are sized the same way. An SVG sized by its art that
 keeps hidden art (`hiddenLayers: true`) is large enough for that art too, except the hidden members of compound shapes
 and Pathfinder effects, which the file does not hold. One written as SVG Tiny has no room for the shadows, glows, blurs
@@ -18229,7 +18232,8 @@ of its art, as one clipped group. A PDF, `.ai` or `.ait` page read from `path` (
 `textAs: "outlines"`) is a placed document the same way, showing page `page` clipped to its `crop` box (or its
 art's bounds); with `link: false` it is placed as one clipped group. An EPS file, a PostScript file or a PostScript `.ai` read from `path` is a placed document
 too, showing the art `link: false` places (clipped to its bounding box, or its art's bounds with `crop: "bounding"`);
-with `link: false` or from `dataBase64` it is one group. A placed document's art and symbols draw, on the canvas and in
+with `link: false` or from `dataBase64` it is one group. The art's bounds of a placed file hold its type by its
+layout box. A placed document's art and symbols draw, on the canvas and in
 every output, without the template sublayers inside a layer, group, blend, envelope, repeat or Intertwine object with a
 fill, stroke or effect of its own; the art of an opacity mask is read on its own, also on a clipping path. The saved
 preview is the exception: the canvas can show it until the file is read again, and output draws it, with a warning, when

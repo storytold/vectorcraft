@@ -2358,6 +2358,11 @@ pub fn outline_art(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>) 
     outline_art_with(doc, doc, n, symbol_art, &outline_text, (&SymbolNodes::default(), &[], None), false)
 }
 
+/// [`outline_art`], returning `None` if a limit left inline artwork out ([`placed_inline`]).
+pub fn outline_art_with_complete_inlines(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>) -> Option<Node> {
+    with_complete_inlines(|| outline_art(doc, n, symbol_art))
+}
+
 /// [`outline_art`] with live objects evaluated through `outline` inside the art of the symbols
 /// named in `shown` ([`resolved`]), or given as `symbol_art` when `n` is a live object that is
 /// evaluated already; with
