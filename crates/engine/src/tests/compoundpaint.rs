@@ -965,11 +965,13 @@ fn hidden_paint_on_copies_past_the_budget_refuses_expanding() {
     assert_eq!(s.doc().unwrap().history.undo.len(), steps);
 }
 
-/// Expand Brush Strokes on a compound shape whose copies do not carry a shadow of their own is refused
+/// Expand Brush Strokes on a compound shape whose copies do not carry a shadow of their own makes the
+/// brush art around all the copies, draws as before, keeps the shape editable and gives the group the
+/// shadow. With Scale Strokes & Effects on, each copy is an object of its own: the command is refused
 /// while a brushed stroke draws, and leaves the shape as it was. With the Transform effect hidden, or
-/// the stroke at an opacity of 0, the shape stays editable, and the group takes the shadow.
+/// the stroke at an opacity of 0, it is not refused.
 #[test]
-fn brush_art_on_copies_that_carry_no_shadow_refuses_expanding() {
+fn brush_art_goes_around_copies_that_carry_no_shadow_unless_they_scale_strokes() {
     use vectorcraft_doc::{AppearanceItem, Effect};
 
     fn ids(effects: &[Effect]) -> Vec<&str> {
@@ -1000,6 +1002,26 @@ fn brush_art_on_copies_that_carry_no_shadow_refuses_expanding() {
         if case == "hidden shadow" {
             edit(&mut s, &|ap| hide(ap, SHADOW));
         }
+        let render = |s: &Session| {
+            let opts = vectorcraft_render::RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+            vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 200, 100, craft_geom::Affine::IDENTITY, &opts)
+        };
+        let (plain, drawn) = (s.doc().unwrap().doc.clone(), render(&s));
+        let out = run(&mut s, "object.expandBrush", json!({"ids": [shape.0]}));
+        let group = s.doc().unwrap().doc.node(NodeId(out["ids"][0].as_u64().unwrap())).unwrap();
+        let [kept, art] = group.children().unwrap().as_slice() else { panic!("{case}: the editable shape and the brush art") };
+        assert!(kept.is_compound_shape() && !vectorcraft_brush::has_brush(kept), "{case}");
+        assert_eq!((ids(&kept.appearance.effects), ids(&group.appearance.effects)), (vec![TRANSFORM], vec![SHADOW]), "{case}");
+        let reach = art.geometric_bounds().unwrap();
+        assert!(reach.x0 < 5.0 && reach.x1 > 135.0, "{case}: around both copies, {reach:?}");
+        let far = drawn.pixels.iter().zip(render(&s).pixels.iter()).filter(|(a, b)| a.abs_diff(**b) > 64).count();
+        assert_eq!(far, 0, "{case}: it draws as the shape did");
+        s.doc_mut().unwrap().doc = plain;
+
+        edit(&mut s, &|ap| {
+            let transform = ap.effects.iter_mut().find(|e| e.id == TRANSFORM).unwrap();
+            transform.params["strokes"] = json!(true);
+        });
         let (before, steps) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
         let e = s.execute("object.expandBrush", &json!({"ids": [shape.0]})).unwrap_err().to_string();
         assert!(e.contains("turn off the effect that groups"), "{case}: {e}");
