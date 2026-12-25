@@ -981,23 +981,26 @@ fn verified_placed_file(
 }
 
 /// `nodes` (art of `src`) as one group of `d`, placed by `m`, the resources they use joining `d`;
-/// with `clip`, a clip group that clips to that box of the file. → the group, and the keys of
-/// placed documents and images that changed ([`super::adopt::adopt`]).
-fn editable_art(
-    d: &mut Document,
-    src: &mut Document,
-    mut nodes: Vec<Node>,
-    clip: Option<Rect>,
-    m: Affine,
-    cmd: &str,
-) -> Result<(Node, BTreeMap<String, String>)> {
+/// with `clip`, a clip group that clips to that box of the file.
+fn editable_art(d: &mut Document, src: &mut Document, mut nodes: Vec<Node>, clip: Option<Rect>, m: Affine, cmd: &str) -> Result<EditableArt> {
     super::symbols::fit(src, &mut nodes, m, cmd)?;
     let renamed = super::adopt::adopt(d, src, &mut nodes, cmd)?;
-    let mut children: Vec<Arc<Node>> = nodes.iter().map(|n| Arc::new(d.reid(n))).collect();
+    let (mut children, threads) = super::copies(d, &nodes, &src.text_threads);
     if let Some(r) = clip {
         children.insert(0, Arc::new(super::clip_path(d.alloc_id(), r)));
     }
-    Ok((super::placed(Node::new(d.alloc_id(), NodeKind::Group { children, clip: clip.is_some() }), m), renamed))
+    let art = super::placed(Node::new(d.alloc_id(), NodeKind::Group { children, clip: clip.is_some() }), m);
+    Ok(EditableArt { art, threads, renamed })
+}
+
+/// A placed document's art as a group of another document ([`editable_art`]).
+struct EditableArt {
+    /// The group.
+    art: Node,
+    /// The threads among its frames ([`super::copies`]), which the document doesn't have yet.
+    threads: Vec<Vec<NodeId>>,
+    /// The keys of placed documents and images that changed ([`super::adopt::adopt`]).
+    renamed: BTreeMap<String, String>,
 }
 
 /// How many objects [`expand_read`] adds with `boxed` to give the art of `p`, read as `read`, the box
@@ -1027,7 +1030,8 @@ pub(in crate::cmd) fn expand_read(d: &mut Document, id: NodeId, read: &ReadDocum
     // bounds are shown.
     let clips = read.art.clips();
     let nodes: Vec<Node> = read.art.children().into_iter().flatten().skip(usize::from(clips)).map(|n| Node::clone(n)).collect();
-    let (mut art, renamed) = editable_art(d, &mut Document::clone(&read.doc), nodes, clips.then_some(read.frame), m, cmd)?;
+    // Threaded frames stay apart, each with the text it shows: a thread would flow again.
+    let EditableArt { mut art, renamed, .. } = editable_art(d, &mut Document::clone(&read.doc), nodes, clips.then_some(read.frame), m, cmd)?;
     d.keep_placed_reads_of(read, &renamed);
     if boxed && box_nodes(p, read) > 0 {
         let around = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(p.bounds()), Appearance::basic(Paint::None, Paint::None, 0.0));
@@ -1064,8 +1068,9 @@ pub(crate) fn expand(d: &mut Document, id: NodeId, cmd: &str) -> Result<()> {
     let m = p.art_xf(a.frame).ok_or_else(|| bad(cmd, format!("object {} has no size", id.0)))?;
     // A clipping path clips by the frame, not by the shapes of the art.
     let clip = a.clip.or_else(|| d.stored_in_clipping_path(id).then_some(a.frame));
+    let EditableArt { art, threads, .. } = editable_art(d, &mut a.doc, a.nodes, clip, m, cmd)?;
     let mut out = n.clone();
-    out.kind = editable_art(d, &mut a.doc, a.nodes, clip, m, cmd)?.0.kind;
+    out.kind = art.kind;
     out.appearance.effects = n.effects_as_group();
     if d.node(id).is_none() {
         *d.stored_node_mut(id).ok_or(EngineError::NoNode(id))? = out;
@@ -1074,5 +1079,7 @@ pub(crate) fn expand(d: &mut Document, id: NodeId, cmd: &str) -> Result<()> {
     let (par, index, _) = d.position(id).ok_or(EngineError::NoNode(id))?;
     d.remove(id)?;
     d.insert(par, index, out)?;
+    // Threads join frames of the layers only, not of art stored elsewhere.
+    d.text_threads.extend(threads);
     Ok(())
 }

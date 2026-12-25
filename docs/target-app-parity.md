@@ -1137,7 +1137,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 - Word import leaves out headers, footers, notes, comments and pictures that are only linked, and `.doc` import also leaves out floating pictures, list numbers and bullets;
 
-- the spot channels of 8- and 16-bit Multichannel PSD and PSB files come in printed together as one RGB image, without plates of their own, 32-bit Multichannel files are refused, and EPS CIDFonts that the file neither carries nor sets over a predefined CMap are not drawn
+- the spot channels of 8- and 16-bit Multichannel PSD and PSB files come in printed together as one RGB image, without plates of their own, 32-bit Multichannel files are refused, and EPS CIDFonts that the file doesn't carry are not drawn when neither a predefined CMap nor a known character collection gives their characters
 
 <a id="parity-area-file-formats-basis"></a>
 

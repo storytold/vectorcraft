@@ -1142,6 +1142,35 @@ fn an_svg_is_placed_by_its_art_without_template_sublayers() {
     }
 }
 
+/// Batch centers a file it places in the open document by the bounds of its art, which leave out the
+/// template sublayers that an effect of a symbol or a group would read.
+#[test]
+fn a_batch_places_files_by_their_art_without_template_sublayers() {
+    for (kind, source) in [("symbol", dressed_symbol_source as fn(&str, &str, Sublayer)), ("group", dressed_group_source)] {
+        let [art, template, empty] = [Sublayer::Art, Sublayer::Template, Sublayer::EmptyTemplate].map(|sublayer| {
+            let dir = vectorcraft_testkit::TempDir::new("batch-template-bounds");
+            source(&dir.join("card.vectorcraft").to_string_lossy(), "distort.transform", sublayer);
+            let mut s = session();
+            let commands = json!([{"command": "object.unlockAll"}]);
+            let r = s.execute("action.batch", &json!({"folder": dir.to_string_lossy(), "placeInSameDocument": true, "commands": commands})).unwrap();
+            assert_eq!((&r["count"], &r["failed"]), (&json!(1), &json!(0)), "{r}");
+            let doc = &s.doc().unwrap().doc;
+            // Where the first path or symbol instance lands.
+            let mut at = None;
+            doc.node(NodeId(r["processed"][0]["placed"].as_u64().unwrap())).unwrap().walk(&mut |n| {
+                at = at.or(match &n.kind {
+                    NodeKind::Path { .. } => n.geometric_bounds().map(|b| b.origin()),
+                    NodeKind::SymbolInstance { xf, .. } => Some(xf.translation().to_point()),
+                    _ => None,
+                });
+            });
+            at.expect("the art")
+        });
+        assert_eq!(template, empty, "{kind}: a template sublayer is left out");
+        assert_ne!(art, empty, "{kind}: an ordinary sublayer counts");
+    }
+}
+
 #[test]
 fn a_placed_document_is_vectors_in_every_output() {
     let dir = Folder::new("placed-outputs");

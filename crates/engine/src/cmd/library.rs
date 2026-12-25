@@ -1910,7 +1910,7 @@ fn use_pattern(s: &mut Session, data: &Value, stroke: bool, only: bool) -> Resul
 
 /// Run `f`'s commands as one undo step, or as part of the step of an undo group open in the active
 /// document, and undo them together when it fails ([`Session::begin_undo_scope`]).
-fn in_one_step<T>(s: &mut Session, f: impl FnOnce(&mut Session) -> Result<T>) -> Result<T> {
+pub(crate) fn in_one_step<T>(s: &mut Session, f: impl FnOnce(&mut Session) -> Result<T>) -> Result<T> {
     let scope = s.begin_undo_scope();
     let r = f(s);
     if let Some(scope) = scope {

@@ -621,6 +621,7 @@ fn pattern_place_art(s: &mut Session, p: &Value) -> Result<Value> {
         let art = d.reid(&art);
         let id = art.id;
         d.insert(parent, usize::MAX, art)?;
+        super::intertwine::check_placed(d, &[id], C)?;
         sel.set([id]);
         Ok(id)
     })?;
@@ -1104,11 +1105,16 @@ fn pattern_transform(s: &mut Session, p: &Value) -> Result<Value> {
 
 // ---------- Repeat ----------
 
-/// A compound assembles paths from direct members and cannot draw a Repeat. Wrapping uses
-/// the last root's parent, which must be checked before removing any members.
+/// A compound assembles paths from direct members and cannot draw a Repeat, and an Intertwine group
+/// can't hold one. Wrapping uses the last root's parent, which must be checked before removing any
+/// members.
 pub(super) fn check_repeat_parent(doc: &Document, roots: &[NodeId], command: &str) -> Result<()> {
-    if roots.last().and_then(|id| doc.parent_of(*id)).and_then(|id| doc.node(id)).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. })) {
+    let parent = roots.last().and_then(|id| doc.parent_of(*id));
+    if parent.and_then(|id| doc.node(id)).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. })) {
         return Err(bad(command, "a Repeat cannot be placed inside a compound path"));
+    }
+    if parent.is_some_and(|id| vectorcraft_tools::intertwine::in_intertwine(doc, id)) {
+        return Err(bad(command, "a Repeat can't be intertwined"));
     }
     Ok(())
 }
