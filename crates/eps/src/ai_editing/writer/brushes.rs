@@ -58,8 +58,6 @@ pub(super) struct Brushes {
     sections: usize,
     /// A brush of the document was left out.
     left_out: bool,
-    /// How many objects were written with a brush on their stroke.
-    pub live_written: usize,
     /// The brushes written as the reader reads them, for checking art styles; made once, when
     /// the first style is checked ([`Writer::brushed_style_reads`]).
     read: Option<crate::import::BrushesRead>,
@@ -586,7 +584,7 @@ impl Writer<'_> {
     /// out.
     pub(in crate::ai_editing) fn brush_blocks(&mut self) -> (String, String) {
         let stored = self.doc.unknown.contains_key(vectorcraft_brush::DOC_KEY);
-        if !stored && self.brush_set.live_written == 0 {
+        if !stored && !self.styles.brush_used() {
             return (String::new(), String::new());
         }
         self.brush_set();

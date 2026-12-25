@@ -477,6 +477,7 @@ impl Writer<'_> {
         self.definition_objects = mark.charges.kept_objects;
         self.definition_symbol_nodes = mark.charges.kept_symbol_nodes;
         self.definition_links = mark.charges.kept_links;
+        self.styles.forget_uses(mark.charges.styled);
         self.definition_undistorted = mark.charges.kept_undistorted;
         self.give_back(mark.charges, &removed);
         self.bound.truncate(mark.bound);
