@@ -34,6 +34,33 @@ pub(in crate::ai_editing) const PANEL_EMPTY: &str =
 pub(in crate::ai_editing) const WARPED_IMAGES: &str = "images with a Warp after the first 256 envelopes, images with a Warp and objects of type with a Warp are written as their drawn look, without their Warp, in the editing data for other apps";
 pub(in crate::ai_editing) const STYLE_LINKS: &str = "links to graphic styles are left out of the editing data for other apps on type written as its outlines, images, symbol instances, knockout shapes and other objects that aren't written with their graphic style";
 
+/// Where a symbol's art is written ([`Writer::live_envelopes`]).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Place {
+    /// Whether the instances it is written for only move it.
+    moved: bool,
+    /// Whether it is in a symbol's definition.
+    in_symbol: bool,
+    /// How deep, as [`Writer::nest`].
+    nest: u32,
+}
+
+/// The envelopes counted for the art of each symbol in each place it is written.
+type PlacedEnvelopes = HashMap<(String, Place), usize>;
+
+/// `f` with the envelopes in `n` that may be written live, and with the symbol instances and the type
+/// in it, which may show more.
+fn envelopes(n: &Node, doc: &Document, f: &mut dyn FnMut(&Node)) {
+    match &n.kind {
+        NodeKind::Envelope { .. } if super::envelopes::recorded(n, doc) => f(n),
+        NodeKind::SymbolInstance { .. } | NodeKind::Text(_) => f(n),
+        NodeKind::Envelope { .. } => {}
+        NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. }
+            if children.first().is_none_or(|c| super::clip_path(c).is_none()) => {}
+        _ => n.children().into_iter().flatten().for_each(|c| envelopes(c, doc, f)),
+    }
+}
+
 /// How many objects of `doc`'s layers, opacity masks, symbols and pattern tiles are linked to a
 /// graphic style.
 pub(in crate::ai_editing) fn style_links(doc: &Document) -> usize {
@@ -1204,20 +1231,11 @@ impl Writer<'_> {
     /// The comparisons of type under a Warp for this file: with its artboards and the box of its art,
     /// or an EPS's page, beside its envelopes and images with a Warp, which the reader compares with
     /// them first. Envelopes in opacity masks, pattern tiles, art cut to a clipping object and other
-    /// envelopes' contents are not among them, nor are those the reader opens in another shape: they
-    /// are written as their art ([`super::ENVELOPES`]).
-    fn warped_type_save(&self) -> crate::import::WarpedTypeSave {
-        // The envelopes in `n` that may be written live, and the symbol instances in it.
-        fn envelopes(n: &Node, f: &mut dyn FnMut(&Node)) {
-            match &n.kind {
-                NodeKind::Envelope { .. } if super::envelopes::recorded(n) => f(n),
-                NodeKind::SymbolInstance { .. } => f(n),
-                NodeKind::Envelope { .. } => {}
-                NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. }
-                    if children.first().is_none_or(|c| super::clip_path(c).is_none()) => {}
-                _ => n.children().into_iter().flatten().for_each(|c| envelopes(c, f)),
-            }
-        }
+    /// envelopes' contents are not among them, nor are those the reader opens in another shape, those
+    /// of threaded type or type with text wrap options, or those of any type in a symbol's definition:
+    /// they are written as their art ([`super::ENVELOPES`]).
+    fn warped_type_save(&mut self) -> crate::import::WarpedTypeSave {
+        let limit = crate::import::ENVELOPE_CHECKS;
         let doc = self.doc;
         let symbols = doc.symbol_boxes();
         let drawn = || doc.layers.iter().filter(|l| l.visible).filter_map(|l| l.visual_bounds_with(&symbols)).reduce(|a, b| a.union(b));
@@ -1225,29 +1243,72 @@ impl Writer<'_> {
         let reach = |n: &Node| craft_geom::union_opt(n.visual_bounds_with(&symbols), vectorcraft_render::effect_bounds(&symbols, n));
         let mut others: Vec<Option<Rect>> = self.styled.values().filter(|n| warped_image(n)).map(|n| reach(n)).collect();
         // Those of the symbols' art, and of its and the patterns' opacity masks, wherever they show.
-        let mut held: HashMap<&str, usize> = HashMap::new();
+        let mut held = HashMap::new();
         for s in &doc.symbols {
-            let mut count = 0;
-            envelopes(&s.art, &mut |n| count += usize::from(matches!(n.kind, NodeKind::Envelope { .. })));
-            held.insert(&s.name, count);
-            others.extend(std::iter::repeat_n(None, count));
+            let defined = self.symbol_envelopes(&s.name, Place { moved: true, in_symbol: true, nest: 1 }, &mut held);
+            others.extend(std::iter::repeat_n(None, defined.min(limit.saturating_sub(others.len()))));
         }
         for l in &doc.layers {
-            envelopes(l, &mut |n| match &n.kind {
-                // An instance written as its art writes the envelopes in it again.
-                NodeKind::SymbolInstance { symbol, xf } => {
-                    let count = held.get(symbol.as_str()).copied().unwrap_or(0);
-                    let room = crate::import::ENVELOPE_CHECKS.saturating_sub(others.len());
-                    if count > 0 && room > 0 && !(self.symbols_live && self.instance_holds(n, symbol, *xf)) {
-                        others.extend(std::iter::repeat_n(reach(n), count.min(room)));
-                    }
+            envelopes(l, doc, &mut |n| {
+                let count = self.live_envelopes(n, Place { moved: true, in_symbol: false, nest: 0 }, &mut held);
+                let room = limit.saturating_sub(others.len());
+                if count > 0 && room > 0 {
+                    others.extend(std::iter::repeat_n(reach(n), count.min(room)));
                 }
-                _ => others.push(reach(n)),
             });
         }
         let definitions = self.symbol_styled.values().chain(self.pattern_styled.values()).flat_map(HashMap::values);
         others.extend(definitions.filter(|n| warped_image(n)).map(|_| None));
         crate::import::WarpedTypeSave::new(doc.artboards.iter().map(|a| a.rect).chain(art), &others)
+    }
+
+    /// The envelopes that the art of symbol `name` may be written with live at `place`, up to the
+    /// reader's checks ([`crate::import::ENVELOPE_CHECKS`]); `held` keeps those worked out.
+    fn symbol_envelopes(&mut self, name: &str, place: Place, held: &mut PlacedEnvelopes) -> usize {
+        if place.nest >= super::MAX_NEST {
+            return 0;
+        }
+        let key = (name.to_string(), place);
+        if let Some(known) = held.get(&key) {
+            return *known;
+        }
+        let doc = self.doc;
+        let mut count = 0;
+        if let Some(sym) = doc.symbols.iter().find(|s| s.name == name) {
+            envelopes(&sym.art, doc, &mut |n| {
+                if count < crate::import::ENVELOPE_CHECKS {
+                    count += self.live_envelopes(n, place, held);
+                }
+            });
+        }
+        count = count.min(crate::import::ENVELOPE_CHECKS);
+        held.insert(key, count);
+        count
+    }
+
+    /// The envelopes that `n`, one of [`envelopes`], may be written with live at `place`: itself, but
+    /// for one of type in a symbol's definition, or those of the art of the symbols that an instance
+    /// written as its art ([`Self::keeps_definition`]) and type's inline graphics show.
+    fn live_envelopes(&mut self, n: &Node, place: Place, held: &mut PlacedEnvelopes) -> usize {
+        match &n.kind {
+            NodeKind::Envelope { .. } => usize::from(!(place.in_symbol && super::envelopes::of_type(n))),
+            NodeKind::SymbolInstance { symbol, xf } => {
+                let moved = place.moved && super::symbols::only_moves(*xf);
+                let count = self.symbol_envelopes(symbol, Place { moved, nest: place.nest + 1, ..place }, held);
+                // A definition with an envelope takes only instances that move it.
+                if count > 0 && moved && self.keeps_definition(n, symbol, *xf, place.in_symbol) { 0 } else { count }
+            }
+            NodeKind::Text(t) => {
+                let mut count = 0;
+                for i in t.runs.iter().filter_map(|r| r.inline.as_ref()) {
+                    if count < crate::import::ENVELOPE_CHECKS {
+                        count += self.symbol_envelopes(&i.symbol, Place { moved: false, nest: place.nest + 1, ..place }, held);
+                    }
+                }
+                count
+            }
+            _ => 0,
+        }
     }
 
     /// Writes object `n` (as baking left it; `orig` before baking) with an art style, when there is

@@ -9934,6 +9934,74 @@ fn only_envelopes_written_live_take_checks_from_warped_type() {
     }
 }
 
+/// An envelope of type with text wrap options and one of type in a symbol's definition, which are
+/// written as their art, leave the last check to type with a Warp. An envelope in the definition whose
+/// type is only in an envelope it holds is written live with that type as art, so it takes the check,
+/// as one written on the layer does for a scaled instance of the symbol or an inline graphic.
+#[test]
+fn envelopes_of_type_written_as_their_art_take_no_check_from_warped_type() {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    let limit = crate::import::ENVELOPE_CHECKS;
+    let points = [(30.0, 10.0), (170.0, 0.0), (30.0, 90.0), (170.0, 90.0)].map(kurbo::Point::from).to_vec();
+    let kind = EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] };
+    for (case, stays) in [("moved", true), ("clipped", true), ("nested", false), ("scaled", false), ("inline", false), ("scaled inside", false)] {
+        // The envelope of the symbol "Inner" takes a check in its own definition.
+        let limit = if case == "scaled inside" { limit - 1 } else { limit };
+        let mut doc = Document::new(200.0, 100.0);
+        let mut n = label(&mut doc, 60.0, 60.0, "First");
+        n.appearance.effects = vec![fx("warp.arc", serde_json::json!({"bend": 40.0}))];
+        put(&mut doc, n);
+        for _ in 0..limit - 1 {
+            let envelope = envelope_node(&mut doc, kind.clone(), 50.0, false, EnvelopeOptions::NEW);
+            put(&mut doc, envelope);
+        }
+        let mut wrapped = typed_envelope_node(&mut doc, kind.clone(), false);
+        let NodeKind::Envelope { content, .. } = &mut wrapped.kind else { unreachable_envelope() };
+        let text = Arc::make_mut(content.last_mut().unwrap());
+        text.extras_mut().wrap = Some(vectorcraft_doc::TextWrap { offset: 6.0, invert: false });
+        put(&mut doc, wrapped);
+        let mut art = typed_envelope_node(&mut doc, kind.clone(), false);
+        if case == "nested" {
+            let mut outer = envelope_node(&mut doc, kind.clone(), 50.0, false, EnvelopeOptions::NEW);
+            let NodeKind::Envelope { content, .. } = &mut outer.kind else { unreachable_envelope() };
+            content.push(Arc::new(art));
+            art = outer;
+        } else if case == "clipped" {
+            let NodeKind::Envelope { content, .. } = &mut art.kind else { unreachable_envelope() };
+            let mask = shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 100.0));
+            let mut children = vec![Arc::new(Node::path(doc.alloc_id(), mask, Appearance::default()))];
+            children.append(content);
+            content.push(Arc::new(Node::new(doc.alloc_id(), NodeKind::Group { children, clip: true })));
+        } else if case == "scaled inside" {
+            // A scaled instance of a symbol that shows "Inner" without scaling it.
+            let inner = envelope_node(&mut doc, kind.clone(), 50.0, false, EnvelopeOptions::NEW);
+            doc.symbols.push(Symbol { dynamic: false, name: "Inner".into(), art: Arc::new(inner) });
+            let through = instance(&mut doc, "Inner", Affine::IDENTITY);
+            doc.symbols.push(Symbol { dynamic: false, name: "Through".into(), art: Arc::new(through) });
+            art = instance(&mut doc, "Through", Affine::scale(0.5));
+        }
+        doc.symbols.push(Symbol { dynamic: false, name: "Worded".into(), art: Arc::new(art) });
+        let placed = if case == "inline" {
+            let mut holder = label(&mut doc, 20.0, 90.0, "Holder");
+            let NodeKind::Text(t) = &mut holder.kind else { panic!("not type") };
+            let style = t.runs[0].style.clone();
+            t.runs.push(vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new("Worded"), style));
+            holder
+        } else {
+            let scale = if case == "scaled" { 0.5 } else { 1.0 };
+            instance(&mut doc, "Worded", Affine::translate((10.0, 5.0)) * Affine::scale(scale))
+        };
+        put(&mut doc, placed);
+        let (p, warnings) = private_data(&doc, &opts()).unwrap();
+        assert!(warnings.iter().any(|w| w == writer::ENVELOPES), "{case}: {warnings:?}");
+        let (back, notes) = crate::ai_alone(&p.data).unwrap();
+        let on_layer = back.layers[0].children().unwrap();
+        let live = on_layer.iter().filter(|n| matches!(n.kind, NodeKind::Envelope { .. })).count();
+        let typed = on_layer.iter().filter(|n| matches!(n.kind, NodeKind::Text(_))).count();
+        assert_eq!((live, typed), (limit - 1, usize::from(stays)), "{case}: {notes:?}");
+    }
+}
+
 /// A radial gradient of two stops, the outer one see-through.
 fn glow() -> Gradient {
     ramp(GradientKind::Radial, &[(0.0, Color::rgb(1.0, 1.0, 0.0), 1.0, 0.5), (1.0, Color::rgb(0.1, 0.2, 0.8), 0.25, 0.5)])
