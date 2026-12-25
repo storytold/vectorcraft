@@ -286,9 +286,9 @@
 //! art style and brush on a large canvas, are left out; art past
 //! [`crate::import::MAX_EDITING_OBJECTS`] objects in all (the most the reader reads), counted as the
 //! reader counts them, is left out, and so are copies of the art of symbols, brushes and patterns
-//! (written for an instance, a brushed stroke or a fill that isn't written live) past 4,000,000
-//! anchors and bytes of text in all, and the names of the objects in those copies past 4,000,000
-//! bytes in all.
+//! (written for an instance, a brushed stroke or a fill that isn't written live) and the copies that
+//! Transform effects, repeats and blends make past 4,000,000 anchors and bytes of text in all, and the
+//! names of the objects in copies of the art of symbols, brushes and patterns past 4,000,000 bytes in all.
 //!
 //! The data streams hold the program compressed with Zstandard after `%AI24_ZStandard_Data`, with
 //! the version numbers of the newest files users sent ([`private_data`]). An image written
@@ -545,11 +545,6 @@ fn export_held_inner(
     let applied_groups = writer::applied_groups(doc);
     let mut styled = writer::styled_objects(doc);
     let (mut symbol_styled, mut pattern_styled) = writer::styled_definitions(doc);
-    let mask_images = if scale == 1.0 {
-        bake_styled_masks(doc, std::iter::once(&mut styled).chain(symbol_styled.values_mut()).chain(pattern_styled.values_mut()))
-    } else {
-        BTreeMap::new()
-    };
     let own_styles = doc.graphic_styles != Document::new(1.0, 1.0).graphic_styles;
     let links = writer::style_links(doc);
     // The blends baking leaves as they are, which may be written live.
@@ -561,8 +556,16 @@ fn export_held_inner(
     let own_meshes = writer::own_meshes(doc);
     // The symbol instances, before baking makes art of those with live effects.
     let instances = writer::instance_ids(doc);
-    // Live geometry effects as their result, as the PDF part draws them.
-    let mut baked = baked(doc);
+    // Live geometry effects as their result, as the PDF part draws them, in the masks of the objects
+    // with art styles too. The copies they make have the room that the writer has for copies.
+    let ((mask_images, mut baked), copies) = vectorcraft_effects::with_copied_anchor_limit(writer::copied_anchor_limit(), || {
+        let mask_images = if scale == 1.0 {
+            bake_styled_masks(doc, std::iter::once(&mut styled).chain(symbol_styled.values_mut()).chain(pattern_styled.values_mut()))
+        } else {
+            BTreeMap::new()
+        };
+        (mask_images, baked(doc))
+    });
     if !mask_images.is_empty() {
         baked.get_or_insert_with(|| doc.clone()).images.extend(mask_images);
     }
@@ -612,6 +615,7 @@ fn export_held_inner(
     w.marked = writer::marked_objects(source, doc);
     w.own_meshes = own_meshes;
     w.instances = instances;
+    w.take_baked_copies(copies);
     w.symbol_doc = symbol_doc;
     w.symbol_grids = crate::symbol_guides::grids(symbol_doc, &symbol_cuts, &|n| writer::outlined_stroke(n, o.version));
     w.texts.set_para_styles(doc, scale);
@@ -836,6 +840,7 @@ fn with_outer_template_sublayers(copy: &Document, doc: &Document) -> Option<Docu
 
 /// [`baked`], with what a layer's own fills, strokes and effects make of its template sublayers.
 fn baked_whole(doc: &Document) -> Option<Document> {
+    vectorcraft_effects::bake_copies_again();
     let art = baked_art(doc);
     baked_masks(art.as_ref().unwrap_or(doc), true).or(art)
 }
@@ -1410,6 +1415,8 @@ fn bake_styled_masks<'a>(doc: &Document, styled: impl Iterator<Item = &'a mut wr
         }
         let mut copy = doc.clone();
         copy.layers = round;
+        // A mask in another's art was baked in it before, and is baked with the document again.
+        vectorcraft_effects::bake_copies_again();
         if let Some(new) = baked_masks(&copy, false) {
             for (was, new) in copy.layers.iter().zip(&new.layers) {
                 if let (Some(was), Some(new)) = (was.extras().mask.as_ref(), new.extras().mask.as_ref()) {
