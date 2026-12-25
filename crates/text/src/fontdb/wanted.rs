@@ -127,7 +127,7 @@ impl WantedFonts {
         });
         let names = FaceStyle {
             family: face.family.clone(),
-            native_family: face.native_family.clone(),
+            family_names: face.family_names.clone(),
             style: face.style.clone(),
             keys: face.keys.clone(),
             variations: Vec::new(),

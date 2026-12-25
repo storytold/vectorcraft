@@ -24,26 +24,30 @@ pub fn painted_bounds_with(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     brush_fx::cull_bounds(symbols, n)
 }
 
-/// The bounds an image of everything `n` paints needs: [`painted_bounds`], with the brush art measured as
-/// it is drawn where those leave room for it.
+/// The bounds an image or a picture of all that `n` paints is sized by: [`painted_bounds`], or for art
+/// with brushed strokes its [`output_bounds`], which hold the brush art drawn and leave no room for the
+/// points it can run to at corners. `n` itself counts as visible.
 pub fn painted_extent(doc: &Document, n: &Node) -> Option<Rect> {
     as_drawn(doc, n, painted_extent_with)
 }
 
 /// [`painted_extent`] with symbol instances measured by their art in `symbols`.
 pub fn painted_extent_with(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
-    let _brushes = BrushOwners::name();
-    if brush_fx::holds_brushed(symbols, n) {
-        craft_geom::union_opt(effect_bounds(symbols, n), drawn_bounds_with(symbols, n))
-    } else {
-        painted_bounds_with(symbols, n)
+    if !brush_fx::holds_brushed(symbols, n) {
+        return painted_bounds_with(symbols, n);
     }
+    if n.visible {
+        return output_bounds(symbols, n);
+    }
+    let mut shown = n.clone();
+    shown.visible = true;
+    output_bounds(symbols, &shown)
 }
 
 /// [`painted_bounds`] of `n` without the room it leaves for brush art past the brushed strokes of
 /// `n` and of a symbol instance's art (the brush art of the objects in a blend, envelope or repeat
-/// still counts, as far as it is drawn). A group or layer without effects of its own that does not
-/// clip is measured by its members, leaving out the transparent source art of a Shaper group as
+/// still counts). A group or layer without effects of its own that does not clip is measured by
+/// its members, leaving out the transparent source art of a Shaper group as
 /// [`Node::visual_bounds_with`] does; one with a Pathfinder effect is measured by its members, and
 /// also by the effect's painted result pieces, which can draw past them. A clipping layer with a Pathfinder
 /// effect is measured by the region its clip shows and by the result's objects that paint past
@@ -51,7 +55,24 @@ pub fn painted_extent_with(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
 /// conservative viewport bounds after the shared output placement limit.
 pub fn effect_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     let _brushes = BrushOwners::name();
-    effect_bounds_with(symbols, n, None, None)
+    brush_fx::sizing(symbols, n, |symbols| effect_bounds_with(symbols, n, None, None))
+}
+
+/// [`effect_bounds`] of `n` without any brush art, in live objects, symbol art, placed documents and
+/// under effects too: each brushed stroke is measured by its width. The dots of a Vector Halftone
+/// still count where the brush art they are made from puts them.
+pub fn effect_bounds_without_brush_art(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    // `symbols` may have kept measures of symbol art with its brush art.
+    let symbols = symbols.unmeasured();
+    brush_fx::without_brush_art(|| effect_bounds(&symbols, n))
+}
+
+/// [`effect_bounds`] of `n` grown to the brush art its brushed strokes draw, and to that of the
+/// objects, symbol instances and placed documents in it: what an export crops to so that it holds
+/// all of `n`.
+pub fn output_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    let _brushes = BrushOwners::name();
+    brush_fx::sizing(symbols, n, |symbols| craft_geom::union_opt(effect_bounds(symbols, n), fx::brush_art_bounds(symbols, n)))
 }
 
 impl crate::Renderer {
@@ -120,35 +141,18 @@ pub(crate) fn effect_bounds_with(
             })
         }
         _ => match (renderer, held) {
-            (Some(r), Some(a)) => {
-                // Bounds that measured brush art are kept for the pass, as measuring makes it. The key, odd
-                // where an address is even, sets them apart from those kept for the object without its
-                // hidden members.
-                let key = Arc::as_ptr(a) as usize | 1;
-                if let Some((node, b)) = r.pass_bounds.get(&key)
-                    && Arc::ptr_eq(node, a)
-                {
-                    return *b;
-                }
-                // Viewport bounds include unpainted Pathfinder pieces and leave room for brush
-                // art. External art can contain Pathfinder results even when the instance or placed
-                // document does not. Reuse viewport bounds only without those dependencies, or for
-                // an object's own 3D art.
-                let brushed = brush_fx::holds_brushed(symbols, a);
-                let three_d = crate::node_checks::measures_three_d(n) && brush_fx::pad(symbols, a) == 0.0;
-                if three_d
-                    || (!brushed
-                        && !crate::node_checks::holds_pathfinder(n)
+            // Viewport bounds include unpainted Pathfinder pieces and leave room for brush art, at
+            // the corners of its paths too. External art can contain Pathfinder results even when the
+            // instance or placed document does not. Reuse viewport bounds only without those
+            // dependencies, or for an object's own 3D art.
+            (Some(r), Some(a))
+                if !brush_fx::holds_brushed(symbols, a)
+                    && ((!crate::node_checks::holds_pathfinder(n)
                         && !crate::node_checks::holds_instance(n)
                         && !crate::node_checks::holds_placed_document(n))
-                {
-                    return r.bounds_of(symbols, a);
-                }
-                let b = fx::effect_cull_bounds(symbols, n);
-                if brushed {
-                    r.pass_bounds.insert(key, (a.clone(), b));
-                }
-                b
+                        || crate::node_checks::measures_three_d(n)) =>
+            {
+                r.bounds_of(symbols, a)
             }
             _ => fx::effect_cull_bounds(symbols, n),
         },
@@ -356,25 +360,62 @@ pub(crate) fn retain_painted_results(doc: &Document, source: &Node, art: &mut No
 
 /// Bounds of what `n` draws with its own and its members' geometry effects applied and with the
 /// reach of its own and its members' raster effects, measured as [`Node::visual_bounds_with`]
-/// measures art without effects: what Object › Rasterize makes its image over.
+/// measures art without effects. The brush art of a clipping path, of a blend, envelope or repeat
+/// and of a placed document can reach past it ([`drawn_bounds_with_brush_art`]).
 pub fn drawn_bounds(doc: &Document, n: &Node) -> Option<Rect> {
     as_drawn(doc, n, drawn_bounds_with)
+}
+
+/// [`drawn_bounds_with_brush_art`] of `n` without the template layers and the paths made into guides in
+/// it, which an export leaves out: what Object › Rasterize makes its image over. `None` when `n` draws
+/// nothing else.
+pub fn rasterize_bounds(doc: &Document, n: &Node) -> Option<Rect> {
+    as_drawn(doc, n, rasterize_bounds_with)
+}
+
+/// [`rasterize_bounds`] with symbol instances and placed files measured as [`drawn_bounds_with`]
+/// measures them.
+pub fn rasterize_bounds_with(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    let items = crate::view_items::ViewItems::EXPORT;
+    let drawn = with_placed_resources(symbols, n, |symbols| fx::painted_reach_without(symbols, n, items));
+    craft_geom::union_opt(drawn, fx::brush_art_bounds_without(symbols, n, items))
+}
+
+/// Does art that [`rasterize_bounds`] of `n` measures lie in `area`? The gap between the members of a
+/// plain group or layer holds none; any other object fills its box.
+pub fn rasterizes_in(doc: &Document, n: &Node, area: Rect) -> bool {
+    as_drawn(doc, n, |symbols, n| {
+        with_placed_resources(symbols, n, |symbols| fx::paints_in_without(symbols, n, crate::view_items::ViewItems::EXPORT, area))
+    })
 }
 
 /// [`drawn_bounds`] with symbol instances measured by their art in `symbols` (made with
 /// [`Document::symbol_boxes`]). Art that shows placed files is measured with the resources of the
 /// files read, as the canvas draws it.
 pub fn drawn_bounds_with(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    with_placed_resources(symbols, n, |symbols| fx::painted_reach(symbols, n))
+}
+
+/// `measure` with `symbols`, or with the resources of the files read when `n` shows placed files.
+fn with_placed_resources<R>(symbols: &SymbolBoxes, n: &Node, measure: impl FnOnce(&SymbolBoxes) -> R) -> R {
     let _brushes = BrushOwners::name();
     // Asked first, as `symbols` keep the answer: without a file read, `n` is not walked.
     let placed = symbols.placed_resources().filter(|_| crate::placed_document::shows_placed_document(symbols, n));
     let placed = placed.as_deref().map(Document::symbol_boxes);
-    fx::painted_reach(placed.as_ref().unwrap_or(symbols), n)
+    brush_fx::sizing(placed.as_ref().unwrap_or(symbols), n, measure)
 }
 
 /// [`drawn_bounds_with`] without the reach of `n`'s own raster effects: what they run on.
 pub fn effect_source_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     fx::drawn_bounds(symbols, n)
+}
+
+/// [`drawn_bounds`] of `n` grown to the brush art its brushed strokes draw, and to that of the
+/// objects, symbol instances and placed documents in it, as [`output_bounds`] takes it in: what a
+/// picture of `n` alone covers. Without brush art it is [`drawn_bounds`], which leaves less room around
+/// some live objects and type than [`output_bounds`].
+pub fn drawn_bounds_with_brush_art(doc: &Document, n: &Node) -> Option<Rect> {
+    as_drawn(doc, n, |symbols, n| craft_geom::union_opt(drawn_bounds_with(symbols, n), fx::brush_art_bounds(symbols, n)))
 }
 
 /// For a path or compound path whose own Rasterize effect is followed by Transform effects that
@@ -387,7 +428,8 @@ pub fn rasterize_stage(doc: &Document, n: &Node) -> Option<(Node, Vec<craft_geom
 }
 
 /// The outline, with `n`'s geometry effects applied, that the canvas clips `n`'s Rasterize with
-/// Create Clipping Mask to. Object › Rasterize's clipping mask follows it.
+/// Create Clipping Mask to: after a Rasterize effect on white, the box of its image in each place it
+/// is drawn. Object › Rasterize's clipping mask follows it.
 pub fn drawn_outline(doc: &Document, n: &Node) -> Option<(BezPath, FillRule)> {
     as_drawn(doc, n, fx::drawn_outline)
 }

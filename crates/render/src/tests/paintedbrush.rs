@@ -29,6 +29,19 @@ fn install(id: &str) {
     vectorcraft_plugins::registry::install_bytes(&module).unwrap();
 }
 
+/// Installs live-effect plug-in `id`, which declares `appearanceOutput` too and returns the piece
+/// of [`install`] with `opacity` and `effects`.
+fn install_dressed(id: &str, opacity: f64, effects: &serde_json::Value) {
+    use vectorcraft_plugins::wat as tpl;
+    let paint = serde_json::to_value(Paint::solid(Color::BLACK)).unwrap();
+    let piece = json!({"path": square_at(120.0), "strokes": [{"paint": paint, "width": 10.0}], "opacity": opacity, "effects": effects});
+    let manifest = format!(
+        r#"{{"id":"{id}","name":"Test {id}","version":"1","kind":"effect","api":3,"paintOutput":true,"appearanceOutput":true,"params":{{}}}}"#
+    );
+    let module = wat::parse_str(tpl::returning(&manifest, &json!({"objects": [piece]}).to_string())).unwrap();
+    vectorcraft_plugins::registry::install_bytes(&module).unwrap();
+}
+
 /// A document whose brush `3 pt. Round` paints a round nib 10 pt across for each point of stroke
 /// weight: 100 pt across on a piece's 10 pt stroke, reaching from 70 to 190 across the piece.
 fn document() -> Document {
@@ -105,6 +118,46 @@ fn a_painted_piece_s_brush_art_is_in_its_drawn_bounds() {
     let b = crate::drawn_bounds(&d, &n).unwrap();
     assert!(b.x0 > 65.0 && b.x0 < 75.0 && b.x1 > 185.0 && b.x1 < 195.0, "{b:?}");
     vectorcraft_plugins::registry::remove(ID);
+}
+
+/// The bounds an export crops to hold the brush art of a piece, from 70 to 190, but not of a piece
+/// at 0% opacity, also when the piece is in a group for its own Offset Path effect.
+#[test]
+fn a_piece_at_no_opacity_adds_no_brush_art_to_the_output_bounds() {
+    const ID: &str = "test.render.paintedbrush.opacity";
+    for effects in [json!([]), json!([{"id": "path.offsetPath", "params": {"offset": 1.0}}])] {
+        for opacity in [0.5, 0.0] {
+            install_dressed(ID, opacity, &effects);
+            let mut d = document();
+            let n = source(&mut d, ID, false, true);
+            let d = with(d, n);
+            let (output, plain) = (crate::encode::output_bounds(&d).unwrap(), crate::encode::art_bounds(&d).unwrap());
+            let what = format!("opacity {opacity}, effects {effects}: {output:?}, {plain:?}");
+            assert!(plain.x0 > 100.0 && plain.x1 < 160.0, "{what}");
+            if opacity > 0.0 {
+                assert!(output.x0 < 75.0 && output.x1 > 185.0, "{what}");
+            } else {
+                assert_eq!(output, plain, "{what}");
+            }
+            vectorcraft_plugins::registry::remove(ID);
+        }
+    }
+}
+
+/// The bounds an export crops to hold the shadow of a piece's brush art, 100 pt to the right of the
+/// art from 70 to 190, also when the shadow is on the group made for the piece's Offset Path effect.
+#[test]
+fn a_piece_s_own_shadow_is_in_the_output_bounds() {
+    const ID: &str = "test.render.paintedbrush.shadow";
+    let shadow = json!({"id": "stylize.dropShadow", "params": {"x": 100.0, "y": 0.0, "blur": 0.0}});
+    for effects in [json!([shadow]), json!([{"id": "path.offsetPath", "params": {"offset": 1.0}}, shadow])] {
+        install_dressed(ID, 1.0, &effects);
+        let mut d = document();
+        let n = source(&mut d, ID, false, true);
+        let output = crate::encode::output_bounds(&with(d, n)).unwrap();
+        vectorcraft_plugins::registry::remove(ID);
+        assert!(output.x0 < 75.0 && output.x1 > 285.0 && output.x1 < 340.0, "effects {effects}: {output:?}");
+    }
 }
 
 /// An instance of a symbol whose art is the path, and a one-by-one grid repeat of it, are drawn
@@ -427,7 +480,7 @@ fn culling_leaves_room_for_the_corners_effects_around_a_brushed_line_make() {
         };
         let d = with(d, n);
         let n = d.layers[0].children().unwrap()[0].clone();
-        let drawn = crate::drawn_bounds(&d, &n).unwrap();
+        let drawn = crate::drawn_bounds_with_brush_art(&d, &n).unwrap();
         // The turns reach 40 pt from the line, and the room of a stroke without corners is 24 pt.
         assert!(drawn.y0 < 100.0 - 40.0 - 25.0, "{what}: the points reach past the room of a straight stroke: {drawn:?}");
         let culled = crate::painted_bounds(&d, &n).unwrap();
@@ -451,9 +504,10 @@ fn culling_leaves_room_for_the_corners_effects_around_a_brushed_line_make() {
 #[test]
 fn bounds_that_size_art_hold_a_brushed_corner_without_its_room() {
     let corner = [(0.0, 100.0), (60.0, 100.0), (6.0, 125.0)];
-    // The point is 46 pt to the right of the corner, and past the other sides the bar's edge, 10 pt.
-    // The envelope bends the corner sharper, and its point farther. The room is over 100 pt.
-    let near = |b: craft_geom::Rect| (30.0..75.0).contains(&(b.x1 - 60.0)) && b.x0 > -20.0;
+    // The point is 46 pt to the right of the corner. Past the other sides is the bar's edge, 10 pt, or for
+    // a live object 24 pt of room. The envelope bends the corner sharper, and its point farther. The room at
+    // the corner is over 100 pt.
+    let near = |b: craft_geom::Rect| (30.0..75.0).contains(&(b.x1 - 60.0)) && b.x0 > -40.0;
     for what in ["instance", "repeat", "blend", "envelope"] {
         let (mut d, n) = barred(&corner);
         let n = match what {
@@ -482,14 +536,12 @@ fn bounds_that_size_art_hold_a_brushed_corner_without_its_room() {
         let n = d.layers[0].children().unwrap()[0].clone();
         let culled = crate::painted_bounds(&d, &n).unwrap();
         assert!(culled.x1 > 60.0 + 90.0, "{what}: the culled box leaves room: {culled:?}");
-        let mut sized = vec![crate::drawn_bounds(&d, &n), crate::painted_extent(&d, &n)];
-        if what != "instance" {
-            sized.extend([crate::encode::art_bounds(&d), crate::encode::art_bounds_on(&d, d.artboards[0].rect)]);
-        }
+        let sized = [crate::painted_extent(&d, &n), crate::drawn_bounds_with_brush_art(&d, &n), crate::encode::output_bounds(&d)];
         for (i, b) in sized.into_iter().enumerate() {
             assert!(b.is_some_and(near), "{what}, {i}: {b:?}");
         }
-        // A thumbnail shows the art across all its width or height, but for a margin of a pixel.
+        // A thumbnail shows the art across most of its width or height: with the room at the corner it
+        // would take under half.
         let thumb = Renderer::new().render_node_thumbnail(&d, &n, 100, Some([255; 4])).unwrap();
         let dark = |x: u32, y: u32| thumb.pixel(x, y)[0] < 200;
         let across = |along: &dyn Fn(u32, u32) -> bool| {
@@ -497,7 +549,7 @@ fn bounds_that_size_art_hold_a_brushed_corner_without_its_room() {
             shown.last().zip(shown.first()).map_or(0, |(b, a)| b - a)
         };
         let shown = across(&|x, y| dark(x, y)).max(across(&|y, x| dark(x, y)));
-        assert!(shown > 80, "{what}: the art takes {shown} of the thumbnail's 100 pixels");
+        assert!(shown > 60, "{what}: the art takes {shown} of the thumbnail's 100 pixels");
     }
 }
 
@@ -523,7 +575,7 @@ fn a_repeats_own_zig_zag_is_in_the_bounds_that_size_it() {
     n.appearance.effects.push(fx);
     let d = with(d, n);
     let n = d.layers[0].children().unwrap()[0].clone();
-    for b in [crate::drawn_bounds(&d, &n), crate::painted_extent(&d, &n), crate::encode::art_bounds(&d)] {
+    for b in [crate::painted_extent(&d, &n), crate::drawn_bounds_with_brush_art(&d, &n), crate::encode::output_bounds(&d)] {
         assert!(b.is_some_and(|b| b.inflate(0.5, 0.5).union(want) == b.inflate(0.5, 0.5)), "{b:?} holds {want:?}");
     }
 }
@@ -558,6 +610,7 @@ fn a_brushed_type_frame_is_sized_by_its_art() {
     let (d, _) = barred(&[]);
     let n = framed_type();
     let b = crate::painted_extent(&d, &n).unwrap();
-    // The bar reaches 10 pt past the frame, and its points 14 pt diagonally: the room is 34 pt.
-    assert!(b.x0 < 91.0 && b.x0 > 80.0 && b.x1 > 129.0 && b.x1 < 140.0, "{b:?}");
+    // The bar reaches 10 pt past the frame, and its points 14 pt diagonally. Sizes leave 24 pt around
+    // type's frame, and culling 34 pt for the points.
+    assert!(b.x0 < 91.0 && b.x0 > 70.0 && b.x1 > 129.0 && b.x1 < 150.0, "{b:?}");
 }

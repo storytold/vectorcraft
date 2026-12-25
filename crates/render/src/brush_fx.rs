@@ -11,6 +11,7 @@
 //! the art of a symbol or pattern changes, the pieces of brushes and strokes that can show one are
 //! made again. The pieces made for the last two sets of symbols and patterns are kept.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Weak};
@@ -31,6 +32,31 @@ pub(crate) struct Entry {
     /// The definitions the pieces were made with, when they can show symbol or pattern art
     /// ([`shows_definitions`]).
     definitions: Option<Arc<Definitions>>,
+}
+
+/// The cache key of brush art: node id, stroke item index, [`path_key`] of the stroked path,
+/// coverage mode.
+type BrushKey = (u64, usize, u64, bool);
+
+/// The area of brush art ([`Renderer::brush_area`]) and what it was measured with: the path, the
+/// stroke, the inputs of a raster of the object (the brush library among them), and the stroke
+/// trimming key with the placed documents' reads revision.
+pub(crate) struct ArtBounds {
+    path: BezPath,
+    stroke: StrokeLayer,
+    inputs: crate::fx::Inputs,
+    at: (u64, u64),
+    /// `None` when the art paints nothing.
+    area: Option<BrushArea>,
+}
+
+/// Where brush art paints.
+#[derive(Clone)]
+pub(crate) struct BrushArea {
+    pub bounds: Rect,
+    /// The outline of the art to fill non-zero, and whether the art can leave parts of it clear
+    /// ([`crate::fx::pieces_outline`]), when it was asked for.
+    pub outline: Option<(Arc<BezPath>, bool)>,
 }
 
 /// The names and art of a document's patterns and symbols ([`definitions`]), the art held weakly as
@@ -93,11 +119,17 @@ pub(crate) struct BrushCache {
     /// validated for before them: one frame draws the document and its copy with the resources of
     /// the placed files read ([`Renderer::with_placed_resources`]) by turns.
     definitions: [Arc<Definitions>; 2],
-    /// Brush art per (node id, stroke item index, [`path_key`] of the stroked path, coverage mode).
-    pub(crate) entries: FrameCache<(u64, usize, u64, bool), Entry>,
-    /// How many times [`Renderer::draw_brush`] made brush art.
+    /// Brush art per stroke and path.
+    pub(crate) entries: FrameCache<BrushKey, Entry>,
+    /// The areas of the brush art of strokes with effects of their own, kept apart from the art so
+    /// that a frame that draws a kept image needs no art, whether or not `entries` has room for it.
+    pub(crate) bounds: FrameCache<BrushKey, ArtBounds>,
+    /// How many times [`Renderer::brush_pieces`] made brush art.
     #[cfg(test)]
     pub(crate) made: usize,
+    /// How many times [`Renderer::brush_area`] measured brush art.
+    #[cfg(test)]
+    pub(crate) measured: usize,
 }
 
 impl Default for BrushCache {
@@ -115,8 +147,11 @@ impl Default for BrushCache {
             placed: false,
             definitions: Default::default(),
             entries: FrameCache::new(lru::BRUSH_BUDGET, 512),
+            bounds: FrameCache::new(lru::BRUSH_BOUNDS_BUDGET, 0),
             #[cfg(test)]
             made: 0,
+            #[cfg(test)]
+            measured: 0,
         }
     }
 }
@@ -209,6 +244,7 @@ impl BrushCache {
     /// the placed files that no frame looked up for a few frames and no kept brush art was made with.
     pub(crate) fn sweep(&mut self, stamp: u64) {
         self.entries.sweep(stamp);
+        self.bounds.sweep(stamp);
         self.files.retain(|_, kept| {
             let held = || kept.brushes.values().flatten().any(|(brush, _)| Arc::strong_count(brush) > 1);
             kept.file.strong_count() > 0 && (stamp.saturating_sub(kept.used) <= 3 || held())
@@ -288,40 +324,108 @@ pub(crate) fn path_cull_bounds(symbols: &SymbolBoxes, n: &Node, visual: impl FnO
 /// ([`crate::fx::painted_brush_width`]), at the corners those strokes turn at, and 0 when neither
 /// has one. An instance that scales the
 /// strokes in its art ([`Node::art_stroke_scale`]) scales that width too. The room for `n`'s own strokes
-/// is [`vectorcraft_brush::reach`], which the exports leave too.
+/// is [`vectorcraft_brush::reach`], which the exports leave too. 0 while [`without_brush_art`] measures.
 pub(crate) fn pad(symbols: &SymbolBoxes, n: &Node) -> f64 {
     pad_inside(symbols, n, brush_room::Reshaping::Keeps)
 }
 
-/// [`pad`] of `n` in objects that do `around` to the corners of the art in them.
-pub(crate) fn pad_inside(symbols: &SymbolBoxes, n: &Node, around: brush_room::Reshaping) -> f64 {
-    let own = vectorcraft_brush::reach_inside(n, around);
-    let art = match &n.kind {
-        NodeKind::SymbolInstance { symbol, xf } => {
-            let pieces = crate::fx::painted_brush_width(symbols, symbol).map(|w| w * n.art_stroke_scale());
-            let tip = || {
-                let tip = symbols.instance_brush_tip(n, symbol).max(crate::fx::painted_brush_tip(symbols, symbol));
-                around.tip(symbols.placed_brush_tip(n, symbol, tip, *xf))
-            };
-            symbols.instance_brush_width(n, symbol).into_iter().chain(pieces).reduce(f64::max).map(|w| brush_room::room(w, tip()))
-        }
-        _ => None,
-    };
-    art.map_or(own, |room| own.max(room))
+/// [`pad`] without the room for the points brush art runs to at corners: how far the art's edges can
+/// paint. Bounds that measure what is drawn leave this much, and hold the points by the art itself
+/// ([`crate::output_bounds`]).
+pub(crate) fn edge_pad(symbols: &SymbolBoxes, n: &Node) -> f64 {
+    if BRUSH_ART_LEFT_OUT.get() {
+        return 0.0;
+    }
+    let art = widest_in_art(symbols, n).map(|w| brush_room::room(w, 1.0));
+    vectorcraft_brush::edge_reach(n).max(art.unwrap_or(0.0))
 }
 
-/// The box of the brush art that the brushed strokes of `n` and of the objects in it draw, for bounds
-/// that measure art instead of leaving room for it ([`crate::effects::brush_art_box`]).
-pub(crate) fn art_box(symbols: &SymbolBoxes, n: &Node) -> Option<Option<Rect>> {
-    let brushes = vectorcraft_brush::BrushLookup::default();
-    let mut left = crate::effects::MAX_LOOKED_AT;
-    let mut brush = |path: &BezPath, st: &StrokeLayer, left: &mut usize| brushes.box_along(symbols, path, st, left);
-    crate::effects::brush_art_box(symbols.document(), n, &mut left, &mut brush)
+/// The widest brushed stroke in the art of symbol instance `n`. `None` for any other object and when
+/// that art has none.
+fn widest_in_art(symbols: &SymbolBoxes, n: &Node) -> Option<f64> {
+    let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
+    let pieces = crate::fx::painted_brush_width(symbols, symbol).map(|w| w * n.art_stroke_scale());
+    symbols.instance_brush_width(n, symbol).into_iter().chain(pieces).reduce(f64::max)
+}
+
+/// [`pad`] of `n` in objects that do `around` to the corners of the art in them.
+pub(crate) fn pad_inside(symbols: &SymbolBoxes, n: &Node, around: brush_room::Reshaping) -> f64 {
+    if BRUSH_ART_LEFT_OUT.get() || POINTS_LEFT_OUT.get() {
+        return edge_pad(symbols, n);
+    }
+    let own = vectorcraft_brush::reach_inside(n, around);
+    let art = widest_in_art(symbols, n).map(|w| {
+        let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return brush_room::room(w, 1.0) };
+        let tip = symbols.instance_brush_tip(n, symbol).max(crate::fx::painted_brush_tip(symbols, symbol));
+        brush_room::room(w, around.tip(symbols.placed_brush_tip(n, symbol, tip, *xf)))
+    });
+    art.map_or(own, |room| own.max(room))
 }
 
 /// Does `n`, an object in it or the art of a symbol they show draw a brushed stroke?
 pub(crate) fn holds_brushed(symbols: &SymbolBoxes, n: &Node) -> bool {
     n.try_walk(&mut |c| if pad(symbols, c) > 0.0 { std::ops::ControlFlow::Break(()) } else { std::ops::ControlFlow::Continue(()) }).is_break()
+}
+
+thread_local! {
+    /// Set while [`without_brush_art`] measures.
+    static BRUSH_ART_LEFT_OUT: Cell<bool> = const { Cell::new(false) };
+    /// Set while [`without_points`] measures.
+    static POINTS_LEFT_OUT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// What `measure` returns when [`pad`] is [`edge_pad`], so that what it sizes gets no room for points
+/// that brush art may not draw. [`SymbolBoxes`] keep what they measure, so `measure` needs its own,
+/// or ones that are not culled by later ([`sizing`]).
+pub(crate) fn without_points<T>(measure: impl FnOnce() -> T) -> T {
+    leaving_out(&POINTS_LEFT_OUT, true, measure)
+}
+
+/// `measure` of `n` [`without_points`], with symbol boxes of its own when `n` holds a brushed stroke.
+pub(crate) fn sizing<T>(symbols: &SymbolBoxes, n: &Node, measure: impl FnOnce(&SymbolBoxes) -> T) -> T {
+    if POINTS_LEFT_OUT.get() || !holds_brushed(symbols, n) {
+        return measure(symbols);
+    }
+    let own = symbols.unmeasured();
+    without_points(|| measure(&own))
+}
+
+/// What `measure` returns when [`pad`], [`art_bounds`] and the art bounds of paths
+/// ([`measures_brush_art`]) leave out brush art, so each brushed stroke is measured by its width.
+/// [`SymbolBoxes`] keep what they measure: `measure` needs its own.
+pub(crate) fn without_brush_art<T>(measure: impl FnOnce() -> T) -> T {
+    leaving_out(&BRUSH_ART_LEFT_OUT, true, measure)
+}
+
+/// What `make` returns with brush art in every measure, also when [`without_brush_art`] measures: for
+/// art that is kept for drawing.
+pub(crate) fn with_brush_art<T>(make: impl FnOnce() -> T) -> T {
+    leaving_out(&BRUSH_ART_LEFT_OUT, false, make)
+}
+
+fn leaving_out<T>(what: &'static std::thread::LocalKey<Cell<bool>>, out: bool, run: impl FnOnce() -> T) -> T {
+    struct Restore(&'static std::thread::LocalKey<Cell<bool>>, bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            self.0.set(self.1);
+        }
+    }
+    let _restore = Restore(what, what.replace(out));
+    run()
+}
+
+/// Do bounds take in brush art of `n`: it has a brushed stroke, and [`without_brush_art`] is not measuring?
+pub(crate) fn measures_brush_art(n: &Node) -> bool {
+    !BRUSH_ART_LEFT_OUT.get() && vectorcraft_brush::has_brush(n)
+}
+
+/// The visual bounds of `n` with the art its brushed strokes draw ([`vectorcraft_brush::expand`]).
+/// `None` when it draws none, and while [`without_brush_art`] measures.
+pub(crate) fn art_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    if !measures_brush_art(n) {
+        return None;
+    }
+    vectorcraft_brush::expand(symbols.document(), n)?.visual_bounds_with(symbols)
 }
 
 pub use vectorcraft_brush::instance_art;
@@ -346,7 +450,100 @@ fn path_key(bp: &BezPath) -> u64 {
     h.finish()
 }
 
+/// The key of the brush art along `bp` of the stroke that comes from item `source` of `n`.
+fn brush_key(f: &Frame, n: &Node, bp: &BezPath, source: &AppearanceItem) -> BrushKey {
+    // Coverage drawing can normalize an owned copy of a stroke. Identify its original item
+    // so two brushed rows of the same node still have independent cached pieces.
+    let idx = n.appearance.items.iter().position(|i| std::ptr::eq(i, source)).unwrap_or(usize::MAX);
+    (n.id.0, idx, path_key(bp), f.opts.coverage_opacity)
+}
+
 impl Renderer {
+    /// The brush that stroke `st` draws with in the document of `f`, and the stroke to draw
+    /// ([`BrushCache::stroke`]); `None` without a brush or when it is unknown.
+    fn stroke_brush<'a>(&mut self, f: &Frame, st: &'a StrokeLayer) -> Option<(Arc<Brush>, std::borrow::Cow<'a, StrokeLayer>)> {
+        st.brush.as_ref()?;
+        self.brushes.library(f.doc, self.stamp);
+        self.brushes.stroke(f.doc, st)
+    }
+
+    /// Where the brush art of stroke `st` of `n` along `bp` paints, with its outline when `outlined`
+    /// asks for it, measured once while it is used and nothing the art is made from or shows
+    /// changes. `source` is the item of `n` that `st` comes from. `None` when the stroke has no
+    /// brush or an unknown one, and when its art paints nothing.
+    pub(crate) fn brush_area(
+        &mut self,
+        f: &Frame,
+        n: &Node,
+        bp: &BezPath,
+        st: &StrokeLayer,
+        source: &AppearanceItem,
+        outlined: bool,
+    ) -> Option<BrushArea> {
+        st.brush.as_ref()?;
+        // The inputs hold the key of the brush library, so a hit needs no brush: another document
+        // drawn in the frame (a placed file) parses the library again with new brushes.
+        let inputs = self.raster_inputs(f, n, crate::fx::Reads::of(n));
+        let at = (crate::effects::stroke::trim_key(), vectorcraft_doc::placed_document::reads_revision());
+        let (key, stamp) = (brush_key(f, n, bp, source), self.stamp);
+        if let Some(e) = self.brushes.bounds.get(&key, stamp)
+            && e.at == at
+            && e.inputs == inputs
+            && e.stroke == *st
+            && e.path == *bp
+            && e.area.as_ref().is_none_or(|a| !outlined || a.outline.is_some())
+        {
+            return e.area.clone();
+        }
+        #[cfg(test)]
+        {
+            self.brushes.measured += 1;
+        }
+        let (pieces, _) = self.brush_pieces(f, n, bp, st, source)?;
+        // Drawing the art notes any stroke lobe fallback in it.
+        let area = crate::effects::stroke::without_lobe_fallback(|| {
+            let bounds = crate::fx::pieces_bounds(f.symbols, &pieces)?;
+            let outline = outlined.then(|| {
+                let (outline, loose) = crate::fx::pieces_outline(f.symbols, &pieces, bounds, f.opts.solid_dashes);
+                (Arc::new(outline), loose)
+            });
+            Some(BrushArea { bounds, outline })
+        });
+        let outline = area.as_ref().and_then(|a| a.outline.as_ref()).map_or(0, |(g, _)| lru::path_bytes(g));
+        let bytes = size_of::<(BrushKey, ArtBounds)>() + lru::path_bytes(bp) + outline;
+        let entry = ArtBounds { path: bp.clone(), stroke: st.clone(), inputs, at, area: area.clone() };
+        self.brushes.bounds.insert(key, entry, bytes, stamp);
+        area
+    }
+
+    /// The brush art of stroke `st` of `n` along `bp`, from the brush cache when it holds it, and
+    /// whether the cache keeps it. `source` is the item of `n` that `st` comes from. `None` when the
+    /// stroke has no brush or an unknown one.
+    fn brush_pieces(&mut self, f: &Frame, n: &Node, bp: &BezPath, st: &StrokeLayer, source: &AppearanceItem) -> Option<(Arc<Vec<Arc<Node>>>, bool)> {
+        let (brush, st) = self.stroke_brush(f, st)?;
+        let st = st.as_ref();
+        let (key, stamp) = (brush_key(f, n, bp, source), self.stamp);
+        let definitions = &self.brushes.definitions[0];
+        if let Some(e) = self.brushes.entries.get(&key, stamp)
+            && Arc::ptr_eq(&e.brush, &brush)
+            && e.definitions.as_ref().is_none_or(|made_with| Arc::ptr_eq(made_with, definitions))
+            && e.stroke == *st
+            && e.path == *bp
+        {
+            return Some((e.pieces.clone(), true));
+        }
+        #[cfg(test)]
+        {
+            self.brushes.made += 1;
+        }
+        let pieces: Arc<Vec<Arc<Node>>> = Arc::new(vectorcraft_brush::stroke_pieces(f.doc, &brush, bp, st).into_iter().map(Arc::new).collect());
+        let bytes = size_of::<Entry>() + lru::path_bytes(bp) + pieces.iter().map(|p| lru::node_bytes(p)).sum::<usize>();
+        let definitions = shows_definitions(&brush, st).then(|| definitions.clone());
+        let entry = Entry { path: bp.clone(), stroke: st.clone(), brush, pieces: pieces.clone(), definitions };
+        let kept = self.brushes.entries.insert(key, entry, bytes, stamp);
+        Some((pieces, kept))
+    }
+
     /// Paint stroke `st` of `n` (outline `bp`) with its brush. Returns false when the brush is
     /// unknown (the caller then draws a plain stroke). The brush of a placed file whose art uses
     /// images, patterns or symbols that the document does not hold gives way to the document's own
@@ -360,45 +557,13 @@ impl Renderer {
         st: &StrokeLayer,
         source: &AppearanceItem,
     ) -> bool {
-        if st.brush.is_none() {
-            return false;
-        }
-        self.brushes.library(f.doc, self.stamp);
-        let Some((brush, st)) = self.brushes.stroke(f.doc, st) else { return false };
-        let st = st.as_ref();
-        // Coverage drawing can normalize an owned copy of a stroke. Identify its original item
-        // so two brushed rows of the same node still have independent cached pieces.
-        let idx = n.appearance.items.iter().position(|i| std::ptr::eq(i, source)).unwrap_or(usize::MAX);
-        let key = (n.id.0, idx, path_key(bp), f.opts.coverage_opacity);
-        let stamp = self.stamp;
         let (pieces, kept, blend) = if let Some(plate) = f.brush_plate {
-            let (pieces, blend) = vectorcraft_brush::drawing_pieces(f.doc, &brush, bp, st, Some(plate));
+            let Some((brush, st)) = self.stroke_brush(f, st) else { return false };
+            let (pieces, blend) = vectorcraft_brush::drawing_pieces(f.doc, &brush, bp, &st, Some(plate));
             (Arc::new(pieces.into_iter().map(Arc::new).collect()), false, blend)
         } else {
-            let definitions = &self.brushes.definitions[0];
-            match self.brushes.entries.get(&key, stamp) {
-                Some(e)
-                    if Arc::ptr_eq(&e.brush, &brush)
-                        && e.definitions.as_ref().is_none_or(|made_with| Arc::ptr_eq(made_with, definitions))
-                        && e.stroke == *st
-                        && e.path == *bp =>
-                {
-                    (e.pieces.clone(), true, st.blend)
-                }
-                _ => {
-                    #[cfg(test)]
-                    {
-                        self.brushes.made += 1;
-                    }
-                    let pieces: Arc<Vec<Arc<Node>>> =
-                        Arc::new(vectorcraft_brush::stroke_pieces(f.doc, &brush, bp, st).into_iter().map(Arc::new).collect());
-                    let bytes = size_of::<Entry>() + lru::path_bytes(bp) + pieces.iter().map(|p| lru::node_bytes(p)).sum::<usize>();
-                    let definitions = shows_definitions(&brush, st).then(|| definitions.clone());
-                    let entry = Entry { path: bp.clone(), stroke: st.clone(), brush, pieces: pieces.clone(), definitions };
-                    let kept = self.brushes.entries.insert(key, entry, bytes, stamp);
-                    (pieces, kept, st.blend)
-                }
-            }
+            let Some((pieces, kept)) = self.brush_pieces(f, n, bp, st, source) else { return false };
+            (pieces, kept, st.blend)
         };
         let mut draw = |r: &mut Self, c: &mut RenderContext, fr: &Frame| r.draw_brush_pieces(c, fr, &pieces, kept);
         if st.opacity < 1.0 || blend != vectorcraft_color::BlendMode::Normal {

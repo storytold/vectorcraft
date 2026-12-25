@@ -1572,9 +1572,16 @@ pub fn stroke_pieces(doc: &Document, brush: &Brush, bp: &BezPath, stroke: &Strok
     drawing_pieces(doc, brush, bp, stroke, None).0
 }
 
+/// The size of type `t` beside the anchors of paths, for a limit on copies: a byte of its text and of
+/// its ruby readings counts as an anchor, and a run without text as one byte.
+pub fn type_size(t: &vectorcraft_doc::TextObject) -> usize {
+    let runs = t.runs.iter().fold(0usize, |n, r| n.saturating_add(r.text.len().max(1)));
+    t.ruby.iter().fold(runs, |n, r| n.saturating_add(r.text.len()))
+}
+
 /// [`stroke_pieces`] of a brush with art of its own ([`Brush::has_art`]) for a caller that looks at
-/// no more than `left` objects and anchors: the pieces come off it as they are made, and none is
-/// made once it is 0. The last piece can hold more than was left.
+/// no more than `left` objects, anchors and bytes of type ([`type_size`]): the pieces come off it as
+/// they are made, and none is made once it is 0. The last piece can hold more than was left.
 pub fn stroke_pieces_within(doc: &Document, brush: &Brush, bp: &BezPath, stroke: &StrokeLayer, left: &mut usize) -> Vec<Node> {
     let mut used = 0;
     let mut budget = BrushSymbolBudget::new(&mut used, vectorcraft_doc::MAX_SYMBOL_NODES);
@@ -2057,14 +2064,21 @@ pub fn reach(n: &Node) -> f64 {
 
 /// [`reach`] of `n` in objects that do `around` to the corners of the art in them.
 pub fn reach_inside(n: &Node, around: Reshaping) -> f64 {
+    widest_painted(n).map_or(0.0, |w| brush_room::room(w, around.tip(brush_room::tip(n))))
+}
+
+/// [`reach`] of `n` without the room for the points brush art runs to at corners.
+pub fn edge_reach(n: &Node) -> f64 {
+    widest_painted(n).map_or(0.0, |w| brush_room::room(w, 1.0))
+}
+
+/// The widest stroke of `n`, when it has a visible brushed stroke with a paint.
+fn widest_painted(n: &Node) -> Option<f64> {
     let paints = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.visible && s.brush.is_some() && !s.paint.is_none());
     let frame = n.type_path_shape();
     let items = || n.appearance.items.iter().chain(frame.iter().flat_map(|shape| shape.appearance.items.iter()));
-    if !items().any(paints) {
-        return 0.0;
-    }
-    let w = items().filter_map(|i| if let AppearanceItem::Stroke(s) = i { Some(s.brush_weight()) } else { None }).fold(1.0, f64::max);
-    brush_room::room(w, around.tip(brush_room::tip(n)))
+    let weight = |i: &AppearanceItem| if let AppearanceItem::Stroke(s) = i { Some(s.brush_weight()) } else { None };
+    items().any(paints).then(|| items().filter_map(weight).fold(1.0, f64::max))
 }
 
 /// The largest [`reach`] of `n` and of the objects in it: the members of its groups, layers and
