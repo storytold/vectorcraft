@@ -2552,6 +2552,20 @@ fn selection_options_commands_set_the_preferences() {
     assert!(st.history.undo.is_empty() && !st.is_dirty(), "a preference is no edit of the document");
 }
 
+/// Settings that hold a selection box rule this version does not have show Touching, the rule the tool then follows,
+/// and choosing Touching saves it.
+#[test]
+fn an_unknown_selection_box_rule_shows_as_touching() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.session.prefs.marquee_selection = "lasso".into();
+    let none = json!({});
+    assert_eq!(checked(&app, "selectionOptions.boxTouching", &none), Some(true));
+    assert_eq!(checked(&app, "selectionOptions.boxEnclosed", &none), Some(false));
+    assert_eq!(checked(&app, "selectionOptions.boxDirectional", &none), Some(false));
+    app.run("selectionOptions.boxTouching", json!({})).unwrap();
+    assert_eq!(app.session.prefs.marquee_selection, "touching");
+}
+
 /// Edit › Keyboard Shortcuts lists the Selection Options commands under Window › Control, with no key of their own.
 #[test]
 fn selection_options_commands_take_a_shortcut() {

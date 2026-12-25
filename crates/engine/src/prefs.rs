@@ -930,6 +930,15 @@ fn is_zero(v: &u32) -> bool {
 }
 
 impl Prefs {
+    /// The rule of the Selection tool's box. A saved rule this version does not have means Touching.
+    pub fn marquee_mode(&self) -> vectorcraft_tools::MarqueeMode {
+        match self.marquee_selection.as_str() {
+            "enclosed" => vectorcraft_tools::MarqueeMode::Enclosed,
+            "directional" => vectorcraft_tools::MarqueeMode::Directional,
+            _ => vectorcraft_tools::MarqueeMode::Touching,
+        }
+    }
+
     /// The screen checkerboard appearance for a document. Visibility is its own View setting.
     pub fn transparency_grid_appearance(&self, setup: &DocSetup) -> (GridSize, [Color; 2]) {
         if self.transparency_grid_override {
