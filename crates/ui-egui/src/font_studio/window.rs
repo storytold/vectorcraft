@@ -285,10 +285,12 @@ impl Contents<'_> {
     /// Scrolls the start of the message at `rect` to the top of the view, in place of the focused control. A view that
     /// shows the message and is not scrolling away from it stays. The view can still be scrolling to that control: egui
     /// ends a scroll without an alignment short of its target by the last step of the scroll in progress, and an aligned
-    /// one at the exact place.
+    /// one at the exact place. The view only scrolls up and down, so a message wider than the view, or one a fraction of
+    /// a point past its edge, is in sight too.
     fn scroll_to_message(&mut self, ui: &egui::Ui, rect: egui::Rect) {
         let scrolling = self.s.reveal.take().is_some() || self.revealed;
-        if scrolling || !ui.clip_rect().contains_rect(rect) {
+        let view = ui.clip_rect().expand(0.5);
+        if scrolling || rect.top() < view.top() || rect.bottom() > view.bottom() {
             ui.scroll_to_rect(rect, Some(egui::Align::Min));
         }
     }
@@ -360,8 +362,8 @@ impl Contents<'_> {
     fn glyphs(&mut self, ui: &mut egui::Ui, st: &vectorcraft_engine::DocState) -> bool {
         let lang = self.lang;
         let tr = |text: &'static str| crate::i18n::tr(lang, text);
-        ui.label(tr("Use closed paths on one artboard per glyph. The artboard width sets the default advance."));
-        ui.label(tr("Name each artboard A, B, U+0043, etc. or enter the characters in order."));
+        Text::new(tr("Use closed paths on one artboard per glyph. The artboard width sets the default advance.")).show(ui);
+        Text::new(tr("Name each artboard A, B, U+0043, etc. or enter the characters in order.")).show(ui);
         let mut changed = false;
         let s = &mut *self.s;
         FieldGroup::new(tr("Glyphs")).show(ui, |ui, _| {
@@ -384,13 +386,13 @@ impl Contents<'_> {
                 ("Mark anchors (choose top or bottom)", &mut self.s.features.mark_anchors),
             ] {
                 let label = tr(caption);
-                ui.label(label);
+                Text::new(label).show(ui);
                 let before = value.clone();
                 TextField::new(label, Bind::bound(&mut *value)).lines(2).tab_inserts(false).escape_keeps().show(ui);
                 changed |= *value != before;
             }
-            ui.label(tr("Use @anchor to align a mark to the first component's matching base anchor."));
-            ui.label(tr("Composed glyphs use the first component's advance and metrics."));
+            Text::new(tr("Use @anchor to align a mark to the first component's matching base anchor.")).show(ui);
+            Text::new(tr("Composed glyphs use the first component's advance and metrics.")).show(ui);
         });
         changed
     }
@@ -399,9 +401,9 @@ impl Contents<'_> {
     fn import(&mut self, ui: &mut egui::Ui) {
         let lang = self.lang;
         let tr = |text: &'static str| crate::i18n::tr(lang, text);
-        section_header(ui, tr("Import font outlines")).default_open(self.st.is_none()).show(ui, |ui| {
+        section_from(ui, tr("Import font outlines"), self.st.is_none(), |ui| {
             let label = tr("Characters to import");
-            ui.label(label);
+            Text::new(label).show(ui);
             let choosing = self.state.font_import_collection.is_some() || self.state.font_import_coverage.is_some();
             TextField::new(label, Bind::bound(&mut self.s.import_characters)).enabled(!choosing).show(ui);
             if Button::new(tr("Choose TTF, OTF, WOFF, WOFF2, TTC, or OTC")).enabled(!choosing).show(ui).clicked() {
@@ -428,9 +430,9 @@ impl Contents<'_> {
         let s = &mut *self.s;
         let assign = &mut self.asked.assign;
         section(ui, tr("Assign glyph artboards"), |ui| {
-            ui.label(tr("Select artboards with the Artboard tool. Enter one character per artboard in document order."));
+            Text::new(tr("Select artboards with the Artboard tool. Enter one character per artboard in document order.")).show(ui);
             let label = tr("Characters to assign");
-            ui.label(label);
+            Text::new(label).show(ui);
             TextField::new(label, Bind::bound(&mut s.assign_characters)).show(ui);
             let saved_sequence = saved.and_then(|settings| settings.get("sequence")).and_then(Value::as_str).unwrap_or("");
             if !saved_sequence.is_empty() {
@@ -438,7 +440,7 @@ impl Contents<'_> {
             }
             let draft_sequence = !s.sequence.is_empty() && s.sequence != saved_sequence;
             if draft_sequence {
-                ui.label(tr("Clear or save the character sequence before assigning glyphs."));
+                Text::new(tr("Clear or save the character sequence before assigning glyphs.")).show(ui);
             }
             let saved_fitted = saved.map(|settings| settings.get("autoSpace").and_then(Value::as_bool).unwrap_or(false));
             if saved_fitted.is_some_and(|fitted| fitted != s.auto_space) {
@@ -499,7 +501,7 @@ impl Contents<'_> {
             }
         });
         if s.auto_space && !s.features.glyph_metrics.is_empty() {
-            ui.label(tr("Custom glyph metrics override margin fitting. Reset a glyph's metrics to use the fitted margins."));
+            Text::new(tr("Custom glyph metrics override margin fitting. Reset a glyph's metrics to use the fitted margins.")).show(ui);
         }
         section(ui, tr("Font metrics"), |ui| {
             let baseline = s.baseline.unwrap_or(800) as i16;
@@ -512,24 +514,18 @@ impl Contents<'_> {
             ] {
                 ui.horizontal_wrapped(|ui| {
                     let mut enabled = field.is_some();
-                    let toggle = ui.checkbox(&mut enabled, tr(caption));
-                    if toggle.changed() {
+                    Checkbox::new(Bind::bound(&mut enabled)).label(tr(caption)).show(ui);
+                    if enabled != field.is_some() {
                         *field = enabled.then_some(initial.clamp(*range.start(), *range.end()));
                         changed = true;
                     }
                     if let Some(value) = field {
-                        changed |= ui.add(egui::DragValue::new(value).range(range)).labelled_by(toggle.id).changed();
+                        changed |= number_field(ui, tr(caption), value, range).1;
                     }
                 });
             }
-            ui.horizontal_wrapped(|ui| {
-                let label = ui.label(tr("Line gap"));
-                changed |= ui.add(egui::DragValue::new(&mut metrics.line_gap).range(0..=16000)).labelled_by(label.id).changed();
-            });
-            ui.horizontal_wrapped(|ui| {
-                let label = ui.label(tr("Space advance"));
-                changed |= ui.add(egui::DragValue::new(&mut metrics.space_advance).range(0..=16000)).labelled_by(label.id).changed();
-            });
+            ui.horizontal_wrapped(|ui| changed |= captioned_number(ui, tr("Line gap"), &mut metrics.line_gap, 0..=16000));
+            ui.horizontal_wrapped(|ui| changed |= captioned_number(ui, tr("Space advance"), &mut metrics.space_advance, 0..=16000));
             let line_height =
                 i32::from(metrics.ascent.unwrap_or(baseline)) - i32::from(metrics.descent.unwrap_or(baseline - 1000)) + i32::from(metrics.line_gap);
             Notice::new(Tone::Neutral, format!("{} {line_height}", tr("Line height in font units")))
@@ -539,9 +535,9 @@ impl Contents<'_> {
         });
         section(ui, tr("Glyph metrics"), |ui| {
             let label = tr("Character for custom metrics");
-            ui.label(label);
+            Text::new(label).show(ui);
             let character = TextField::new(label, Bind::bound(&mut s.metric_character)).limit(None).escape_keeps().show(ui).response.id;
-            if ui.button(tr("Set custom metrics")).clicked() {
+            if Button::new(tr("Set custom metrics")).show(ui).clicked() {
                 match s.set_custom_metrics(&st.doc) {
                     Ok(()) => changed = true,
                     Err(error) => {
@@ -551,29 +547,15 @@ impl Contents<'_> {
                 }
             }
             let mut remove = None;
-            egui::ScrollArea::vertical().id_salt("imported-glyph-metrics").max_height(170.).show(ui, |ui| {
+            control_list(ui, "imported-glyph-metrics", 170., |ui, view| {
                 for (ch, metrics) in &mut s.features.glyph_metrics {
                     ui.push_id(*ch, |ui| {
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(ch.to_string());
-                            let advance = ui.label(format!("{} {ch}", tr("Advance")));
-                            let advance = ui.add(egui::DragValue::new(&mut metrics.advance).range(0..=16000)).labelled_by(advance.id);
-                            if advance.gained_focus() {
-                                advance.scroll_to_me(None);
-                            }
-                            changed |= advance.changed();
-
-                            let bearing = ui.label(format!("{} {ch}", tr("Left bearing")));
-                            let bearing = ui.add(egui::DragValue::new(&mut metrics.left_bearing).range(-16000..=16000)).labelled_by(bearing.id);
-                            if bearing.gained_focus() {
-                                bearing.scroll_to_me(None);
-                            }
-                            changed |= bearing.changed();
-
-                            let reset = ui.button(format!("{} {ch}", tr("Reset metrics")));
-                            if reset.gained_focus() {
-                                reset.scroll_to_me(None);
-                            }
+                            Text::new(ch.to_string()).show(ui);
+                            changed |= listed_number(ui, view, &format!("{} {ch}", tr("Advance")), &mut metrics.advance, 0..=16000);
+                            changed |= listed_number(ui, view, &format!("{} {ch}", tr("Left bearing")), &mut metrics.left_bearing, -16000..=16000);
+                            let reset = Button::new(format!("{} {ch}", tr("Reset metrics"))).show(ui);
+                            reveal_in_list(&reset, view);
                             if reset.clicked() {
                                 remove = Some((*ch, reset.has_focus()));
                             }
@@ -603,22 +585,17 @@ impl Contents<'_> {
         FieldGroup::new(tr("Kerning")).show(ui, |ui, _| {
             changed |= text_row(ui, tr("Kerning (AV -60, To -30)"), &mut s.pairs);
         });
-        ui.horizontal_wrapped(|ui| {
-            slider_in_row(ui, s.gap.get_or_insert(50), 0..=500, tr("Target gap"));
-            if Button::new(tr("Suggest Kerning")).show(ui).clicked() {
-                *action = Some("kern");
-            }
-        });
-        ui.label(tr("Suggestions use the first 80 characters before substitutions and keep existing pairs."));
+        captioned_slider(ui, s.gap.get_or_insert(50), 0..=500, tr("Target gap"));
+        if Button::new(tr("Suggest Kerning")).show(ui).clicked() {
+            *action = Some("kern");
+        }
+        Text::new(tr("Suggestions use the first 80 characters before substitutions and keep existing pairs.")).show(ui);
         changed |= kerning_ui(ui, s, &st.doc, &FrameGlyphMapping::new(), lang);
         section(ui, tr("Apply kerning to groups"), |ui| {
-            let left = ui.label(tr("Left characters"));
-            ui.text_edit_singleline(&mut s.kern_left).labelled_by(left.id);
-            let right = ui.label(tr("Right characters"));
-            ui.text_edit_singleline(&mut s.kern_right).labelled_by(right.id);
-            let amount = ui.label(tr("Kerning adjustment in font units"));
-            ui.add(egui::DragValue::new(&mut s.kern_delta)).labelled_by(amount.id);
-            if ui.button(tr("Set all combinations")).clicked() {
+            captioned_text(ui, tr("Left characters"), &mut s.kern_left);
+            captioned_text(ui, tr("Right characters"), &mut s.kern_right);
+            captioned_number(ui, tr("Kerning adjustment in font units"), &mut s.kern_delta, i16::MIN..=i16::MAX);
+            if Button::new(tr("Set all combinations")).show(ui).clicked() {
                 *action = Some("kern-group");
             }
         });
@@ -632,7 +609,7 @@ impl Contents<'_> {
         let tr = |text: &'static str| crate::i18n::tr(lang, text);
         let s = &mut *self.s;
         let mut changed = false;
-        section_header(ui, tr("Family style")).default_open(true).show(ui, |ui| {
+        section_from(ui, tr("Family style"), true, |ui| {
             let entries = [Style::Regular, Style::Italic, Style::Bold, Style::BoldItalic].map(|style| Entry::new(style, tr(style.label())));
             let style =
                 Select::new(tr("Style"), Bind::given(s.features.style), &entries).show(ui).events.committed().copied().unwrap_or(s.features.style);
@@ -647,30 +624,22 @@ impl Contents<'_> {
             }
             if matches!(style, Style::Italic | Style::BoldItalic) {
                 ui.horizontal_wrapped(|ui| {
-                    let label = ui.label(tr("Italic angle in degrees"));
-                    changed |= ui.add(egui::DragValue::new(&mut s.features.italic_angle).range(-45..=45)).labelled_by(label.id).changed();
+                    changed |= captioned_number(ui, tr("Italic angle in degrees"), &mut s.features.italic_angle, -45..=45);
                 });
             }
             if !s.features.weight_masters.is_empty() || !s.features.intermediate_masters.is_empty() {
-                ui.label(tr("Named weight instances"));
+                Text::new(tr("Named weight instances")).show(ui);
                 let weight = s.instance_weight.get_or_insert(700);
-                ui.horizontal_wrapped(|ui| {
-                    let weight_label = ui.label(tr("Weight"));
-                    ui.add(egui::DragValue::new(weight).range(401..=900)).labelled_by(weight_label.id);
-                    let name_label = ui.label(tr("Style name"));
-                    // An id scope here would limit the field to the rest of the row, so the field carries its own id.
-                    let name = egui::TextEdit::singleline(&mut s.instance_name).id_salt((s.uid, "instance-name"));
-                    ui.add(name).labelled_by(name_label.id);
-                    if ui.add_enabled(!s.instance_name.trim().is_empty(), egui::Button::new(tr("Set instance"))).clicked() {
-                        s.features.weight_instances.insert(*weight, s.instance_name.trim().to_owned());
-                        changed = true;
-                    }
-                });
+                ui.horizontal_wrapped(|ui| captioned_number(ui, tr("Weight"), weight, 401..=900));
+                captioned_text(ui, tr("Style name"), &mut s.instance_name);
+                if Button::new(tr("Set instance")).enabled(!s.instance_name.trim().is_empty()).show(ui).clicked() {
+                    s.features.weight_instances.insert(*weight, s.instance_name.trim().to_owned());
+                    changed = true;
+                }
                 if (401..900).contains(weight) {
                     let mut rules = s.features.intermediate_masters.get(weight).cloned().unwrap_or_default();
-                    let label = ui.label(tr("Intermediate master rules at this weight (A=B)"));
-                    let editor = ui.push_id((s.uid, *weight), |ui| ui.text_edit_singleline(&mut rules).labelled_by(label.id));
-                    if editor.inner.changed() {
+                    let label = tr("Intermediate master rules at this weight (A=B)");
+                    if ui.push_id(*weight, |ui| captioned_text(ui, label, &mut rules)).inner {
                         if rules.trim().is_empty() {
                             s.features.intermediate_masters.remove(weight);
                         } else {
@@ -683,8 +652,8 @@ impl Contents<'_> {
             let mut remove = None;
             for (weight, name) in &s.features.weight_instances {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(format!("{weight} {name}"));
-                    if ui.button(format!("{} {weight} {name}", tr("Remove instance"))).clicked() {
+                    Text::new(format!("{weight} {name}")).show(ui);
+                    if Button::new(format!("{} {weight} {name}", tr("Remove instance"))).id_salt(("remove-instance", *weight)).show(ui).clicked() {
                         remove = Some(*weight);
                     }
                 });
@@ -696,8 +665,8 @@ impl Contents<'_> {
             let mut remove_master = None;
             for (weight, rules) in &s.features.intermediate_masters {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(format!("{weight} {rules}"));
-                    if ui.button(format!("{} {weight}", tr("Remove master"))).clicked() {
+                    Text::new(format!("{weight} {rules}")).show(ui);
+                    if Button::new(format!("{} {weight}", tr("Remove master"))).id_salt(("remove-master", *weight)).show(ui).clicked() {
                         remove_master = Some(*weight);
                     }
                 });
@@ -706,14 +675,15 @@ impl Contents<'_> {
                 s.features.intermediate_masters.remove(&weight);
                 changed = true;
             }
-            changed |= ui.checkbox(&mut s.features.width_axis, tr("Width axis")).changed();
+            changed |= captioned_check(ui, tr("Width axis"), true, &mut s.features.width_axis);
             if s.features.width_axis {
                 changed |= captioned_slider(ui, &mut s.features.preview_width, 75..=100, tr("Preview width (%)"));
             }
             let upright = matches!(s.features.style, Style::Regular | Style::Bold);
-            changed |= ui.add_enabled(upright || s.features.slant_axis, egui::Checkbox::new(&mut s.features.slant_axis, tr("Slant axis"))).changed();
+            let slants = upright || s.features.slant_axis;
+            changed |= captioned_check(ui, tr("Slant axis"), slants, &mut s.features.slant_axis);
             if !upright {
-                ui.label(tr("The slant axis requires upright base outlines."));
+                Text::new(tr("The slant axis requires upright base outlines.")).show(ui);
             }
             if s.features.slant_axis {
                 changed |= captioned_slider(ui, &mut s.features.preview_slant, -12..=0, tr("Preview slant (degrees)"));
@@ -721,14 +691,12 @@ impl Contents<'_> {
         });
         let layers = format!("{} · C@gradient", tr("Color layers (A=B#FF0000+C#0066FF)"));
         let f = &mut s.features;
-        let label = ui.label(tr("Weight masters (A=B)"));
-        changed |= ui.text_edit_singleline(&mut f.weight_masters).labelled_by(label.id).changed();
+        changed |= captioned_text(ui, tr("Weight masters (A=B)"), &mut f.weight_masters);
         if !f.weight_masters.is_empty() {
-            ui.label(tr("Match the regular and heavy outlines point for point. Export variable fonts as TTF, OTF, WOFF or WOFF2."));
+            Text::new(tr("Match the regular and heavy outlines point for point. Export variable fonts as TTF, OTF, WOFF or WOFF2.")).show(ui);
             changed |= captioned_slider(ui, &mut f.preview_weight, 400..=900, tr("Preview weight"));
         }
-        let label = ui.label(layers);
-        changed |= ui.text_edit_singleline(&mut f.layers).labelled_by(label.id).changed();
+        changed |= captioned_text(ui, &layers, &mut f.layers);
         changed |= edit_palettes(ui, s, &st.doc, lang);
         if !s.features.weight_masters.trim().is_empty() || !s.features.intermediate_masters.is_empty() {
             let (inspect, jump) = s.master_view.show(ui, lang);
@@ -748,13 +716,13 @@ impl Contents<'_> {
         let s = &mut *self.s;
         let action = &mut self.asked.action;
         let mut changed = false;
-        section_header(ui, tr("OpenType features")).default_open(true).show(ui, |ui| {
-            ui.label(tr("Map each source and replacement to an artboard. Separate rules with commas."));
+        section_from(ui, tr("OpenType features"), true, |ui| {
+            Text::new(tr("Map each source and replacement to an artboard. Separate rules with commas.")).show(ui);
             ui.horizontal_wrapped(|ui| {
-                if ui.button(tr("Import Feature File…")).clicked() {
+                if Button::new(tr("Import Feature File…")).show(ui).clicked() {
                     *action = Some("fea-import");
                 }
-                if ui.button(tr("Export Feature File…")).clicked() {
+                if Button::new(tr("Export Feature File…")).show(ui).clicked() {
                     *action = Some("fea-export");
                 }
             });
@@ -764,8 +732,7 @@ impl Contents<'_> {
                 ("Ligature carets in font units (ﬃ=200+400)", &mut f.ligature_carets),
                 ("Alternates (A=BC)", &mut f.alternates),
             ] {
-                let label = ui.label(tr(title));
-                changed |= ui.text_edit_singleline(field).labelled_by(label.id).changed();
+                changed |= captioned_text(ui, tr(title), field);
             }
             if !f.alternates.is_empty() {
                 changed |= captioned_slider(ui, &mut f.preview_alternate, 0..=32, tr("Preview alternate (0 for original)"));
@@ -776,16 +743,12 @@ impl Contents<'_> {
                     ("Fractions (1/2=½)", &mut f.fractions),
                     ("Contextual alternates (ABA=C)", &mut f.contextual),
                 ] {
-                    let label = ui.label(tr(caption));
-                    changed |= ui.text_edit_singleline(rules).labelled_by(label.id).changed();
+                    changed |= captioned_text(ui, tr(caption), rules);
                 }
                 let number = s.editing_set.get_or_insert(1);
-                let label = ui.label(tr("Stylistic set"));
-                ui.add(egui::DragValue::new(number).range(1..=20)).labelled_by(label.id);
+                captioned_number(ui, tr("Stylistic set"), number, 1..=20);
                 let mut rules = f.stylistic_sets.get(number).cloned().unwrap_or_default();
-                let label = ui.label(tr("Replacements (A=B)"));
-                let editor = ui.push_id((s.uid, *number), |ui| ui.text_edit_singleline(&mut rules).labelled_by(label.id));
-                if editor.inner.changed() {
+                if ui.push_id(*number, |ui| captioned_text(ui, tr("Replacements (A=B)"), &mut rules)).inner {
                     if rules.trim().is_empty() {
                         f.stylistic_sets.remove(number);
                     } else {
@@ -798,7 +761,7 @@ impl Contents<'_> {
                 tags.push((format!("ss{number:02}"), tr("Preview this stylistic set").to_owned()));
                 for (tag, label) in tags {
                     let mut active = f.preview_features.contains(&tag);
-                    if ui.checkbox(&mut active, label).changed() {
+                    if captioned_check(ui, &label, true, &mut active) {
                         if active {
                             f.preview_features.push(tag);
                         } else {
@@ -819,7 +782,7 @@ impl Contents<'_> {
         let tr = |text: &'static str| crate::i18n::tr(lang, text);
         let metadata = &mut self.s.features.metadata;
         let mut changed = false;
-        section_header(ui, tr("Font metadata")).default_open(true).show(ui, |ui| {
+        section_from(ui, tr("Font metadata"), true, |ui| {
             for (caption, value) in [
                 ("Version (for example 1.025)", &mut metadata.version),
                 ("Designer", &mut metadata.designer),
@@ -829,17 +792,13 @@ impl Contents<'_> {
                 ("Trademark", &mut metadata.trademark),
                 ("License website", &mut metadata.license_url),
             ] {
-                let label = tr(caption);
-                ui.label(label);
-                let before = value.clone();
-                TextField::new(label, Bind::bound(&mut *value)).limit(None).escape_keeps().show(ui);
-                changed |= *value != before;
+                changed |= captioned_text(ui, tr(caption), value);
             }
             for (caption, value) in
                 [("Copyright", &mut metadata.copyright), ("Description", &mut metadata.description), ("License text", &mut metadata.license)]
             {
                 let label = tr(caption);
-                ui.label(label);
+                Text::new(label).show(ui);
                 let before = value.clone();
                 TextField::new(label, Bind::bound(&mut *value)).lines(2).tab_inserts(false).escape_keeps().show(ui);
                 changed |= *value != before;
@@ -1015,7 +974,7 @@ impl Contents<'_> {
             found(Message::SpecimenSizes, notice(ui, Tone::Good, message));
         }
         if !s.mapped.is_empty() {
-            ui.label(&s.mapped);
+            Text::new(s.mapped.clone()).show(ui);
         }
         if let Some((added, missing, full)) = &s.suggestion {
             let status = if *full {
@@ -1052,7 +1011,7 @@ impl Contents<'_> {
 mod tests {
     use craft::ui::contract::Role;
 
-    use super::super::tests::{choose_export, font_action, open_tab, settle_preview, studio_with_a_clean_glyph};
+    use super::super::tests::{choose_export, font_action, open_section, open_tab, settle_preview, studio_with_a_clean_glyph};
     use super::*;
     use crate::tests::panel_harness::Panel;
 
@@ -1079,6 +1038,54 @@ mod tests {
             }
             let (sample, setting, export) = (panel.rect("Sample"), panel.rect(control), panel.rect("Export TTF"));
             assert!(sample.bottom() <= setting.top() && setting.bottom() <= export.top(), "{tab}: {sample:?}, {setting:?}, {export:?}");
+        }
+    }
+
+    /// The contrast of the painted `text` with the last opaque rectangle painted before it over its center. `shapes` come
+    /// last painted first.
+    fn text_contrast(shapes: &[egui::Shape], text: &str) -> f64 {
+        let rgba = |color: egui::Color32| craft::theme::Rgba(color.to_srgba_unmultiplied());
+        let (at, shape) = shapes
+            .iter()
+            .enumerate()
+            .find_map(|(i, shape)| match shape {
+                egui::Shape::Text(shape) if shape.galley.text() == text => Some((i, shape)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{text} is painted"));
+        let center = shape.visual_bounding_rect().center();
+        let ground = shapes[at..].iter().find_map(|shape| match shape {
+            egui::Shape::Rect(rect) if rect.rect.contains(center) && rect.fill.a() == 255 => Some(rect.fill),
+            _ => None,
+        });
+        let ink = shape.override_text_color.unwrap_or_else(|| match shape.galley.job.sections.first().map(|section| section.format.color) {
+            Some(color) if color != egui::Color32::PLACEHOLDER => color,
+            _ => shape.fallback_color,
+        });
+        craft::theme::contrast_ratio(rgba(ink), rgba(ground.unwrap_or_else(|| panic!("{text} has a fill under it"))))
+    }
+
+    /// Captions, a field's value, a button and a section title read on the interface theme while the system is in the
+    /// other mode.
+    #[test]
+    fn text_reads_on_the_interface_theme_in_the_other_system_mode() {
+        let mut panel = studio_with_a_clean_glyph();
+        if let Some(studio) = panel.app().ui.font_studio.as_mut() {
+            studio.features.glyph_metrics.insert('A', GlyphMetrics { advance: 617, left_bearing: 20 });
+        }
+        open_tab(&mut panel, "Spacing");
+        open_section(&mut panel, "Glyph metrics");
+        for (brightness, system) in [("light", egui::Theme::Dark), ("mediumDark", egui::Theme::Light)] {
+            panel.app().session.prefs.ui_brightness = brightness.into();
+            // The fixture reports no system mode, so egui takes this one for it.
+            panel.ctx().options_mut(|options| options.fallback_theme = system);
+            panel.advance(1.);
+            panel.frame();
+            let (shapes, _) = panel.paint_at(1.);
+            for text in ["Baseline from top (1,000 units)", "Glyph metrics", "Advance A", "617", "Reset metrics A"] {
+                let contrast = text_contrast(&shapes, text);
+                assert!(contrast >= 4.5, "{brightness} on a {system:?} system: {text} at {contrast:.2}");
+            }
         }
     }
 
@@ -1120,7 +1127,7 @@ mod tests {
         let at = |panel: &Panel| (panel.rect("Sample"), panel.rect("Export TTF"), panel.rect("Designer").top());
         let (sample, export, setting) = at(&panel);
         assert!(dialog(&panel).contains_rect(sample) && dialog(&panel).contains_rect(export));
-        panel.scroll_at(egui::pos2(sample.center().x, (panel.rect("Font metadata").bottom() + export.top()) / 2.), -200.);
+        panel.scroll_at(egui::pos2(sample.center().x, (panel.rect_role("Font metadata", Role::BUTTON).bottom() + export.top()) / 2.), -200.);
         panel.advance(1.);
         panel.frame();
         let (sample_after, export_after, setting_after) = at(&panel);
@@ -1156,7 +1163,7 @@ mod tests {
                 panel.frame();
             }
         };
-        panel.focus("Import font outlines");
+        panel.focus_role("Import font outlines", Role::BUTTON);
         settle(&mut panel);
         assert!(!in_sight(&panel, "Sample"), "the import is below the sample");
         panel.key(egui::Key::Enter, egui::Modifiers::NONE);
@@ -1441,7 +1448,8 @@ mod tests {
             style.animation_time = 0.;
             style.scroll_animation = egui::style::ScrollAnimation::none();
         });
-        panel.exact_window(egui::vec2(1200., 700.)).frame();
+        // The window leaves more than half of its height to the settings, so the export row stays in place below them.
+        panel.exact_window(egui::vec2(1200., 1000.)).frame();
         panel.frame();
         font_action(&mut panel, "Check");
         // Supply a long report while keeping the glyph usable for the spacing proof.
@@ -1475,6 +1483,8 @@ mod tests {
             panel.frame();
         }
         assert!(visible(&panel, report));
+        let last = panel.rect("Z  U+005A Go to glyph artboard");
+        assert!(last.top() > button.bottom(), "the report is longer than the settings' view, so the proof starts out of sight");
         font_action(&mut panel, "Spacing proof");
         panel.advance(1.);
         panel.frame();

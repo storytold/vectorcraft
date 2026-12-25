@@ -602,12 +602,26 @@ impl SameContent {
             std::ptr::eq(last.as_ptr(), Arc::as_ptr(now)) && replaced.iter().any(|d| std::ptr::eq(d.as_ptr(), Arc::as_ptr(doc)))
         })
     }
+    /// Whether `a` and `b` have the same content: they are one document, or one chain holds both.
+    fn same(&self, a: &Arc<Document>, b: &Arc<Document>) -> bool {
+        let holds = |(last, replaced): &(std::sync::Weak<Document>, Vec<std::sync::Weak<Document>>), doc: &Arc<Document>| {
+            std::iter::once(last).chain(replaced).any(|d| std::ptr::eq(d.as_ptr(), Arc::as_ptr(doc)))
+        };
+        Arc::ptr_eq(a, b) || self.chains.iter().any(|chain| holds(chain, a) && holds(chain, b))
+    }
 }
 
 impl DocState {
     /// Keep the document fonts used by this document alive while a snapshot uses them.
     pub fn document_fonts(&self) -> Option<Arc<cmd::documentfonts::DocumentFonts>> {
         cmd::documentfonts::snapshot_fonts(self)
+    }
+
+    /// How many times Export for Screens settings were prepared for this document. The document keeps
+    /// the settings of the export prepared last, also when an earlier one is written after it
+    /// ([`cmd::fileio::ScreenExportSettings::remember`]).
+    pub fn screen_exports_started(&self) -> u64 {
+        self.exports_started
     }
 
     /// The document on the current history row, before any interaction preview.
@@ -895,6 +909,10 @@ impl DocState {
         let art = self.doc.without_template_sublayers();
         indices.iter().filter_map(|i| art.artboards.get(*i)).any(|a| !a.locked && r.art_bounds_on(&art, a.rect).is_some())
     }
+    /// Whether the document has a size marked for resizes to snap to (`select.markSizeReference`).
+    pub fn has_size_reference(&self) -> bool {
+        self.snap_size_reference.is_some()
+    }
     /// Unsaved changes: the document differs from the saved one (selection changes and changes that
     /// are not edits to save don't count, [`DocState::same_content`]).
     pub fn is_dirty(&self) -> bool {
@@ -913,6 +931,23 @@ impl DocState {
     /// that changes that are not edits to save replaced since ([`DocState::change_unsaved`]).
     pub fn same_content(&self, doc: &Arc<Document>) -> bool {
         Arc::ptr_eq(&self.doc, doc) || self.unsaved_changes.holds(&self.doc, doc)
+    }
+    /// The document a save or a recovery copy writes: the one now, or while a dialog's live preview
+    /// is on show ([`Interaction::dialog_preview`]) the one the preview started from, since the
+    /// dialog has not confirmed its values.
+    pub fn confirmed_doc(&self) -> &Arc<Document> {
+        self.interaction.as_ref().filter(|it| it.dialog_preview).map_or(&self.doc, |it| &it.doc)
+    }
+    /// Whether [`DocState::confirmed_doc`] has unsaved changes: [`DocState::is_dirty`] without what
+    /// only a dialog's live preview shows.
+    pub fn has_unsaved_work(&self) -> bool {
+        !self.confirmed_same_content(&self.saved_doc)
+    }
+    /// Whether `doc` counts as having the content of [`DocState::confirmed_doc`]. A change that is
+    /// not an edit to save can replace the document on show and the saved one while the preview's
+    /// baseline stays, so either can be the later one.
+    pub fn confirmed_same_content(&self, doc: &Arc<Document>) -> bool {
+        self.unsaved_changes.same(self.confirmed_doc(), doc)
     }
     /// Make a change that is not an edit to save with `f`, without an undo step: editing state that
     /// is never saved, or type laid out again after a font scan (which can also refit the frame of

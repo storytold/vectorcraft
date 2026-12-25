@@ -277,6 +277,9 @@ struct Queued {
     scope: ScopeHandle,
     /// A control client asked for it.
     automated: bool,
+    /// It goes on from a control request's answer, with no reply that tells what fails
+    /// ([`crate::app::DialogWork::after_reply`]).
+    after_reply: bool,
     /// The files a replace question allowed the request to replace.
     allowance: crate::io::save::Allowance,
     start: Start,
@@ -304,6 +307,8 @@ pub struct Background {
     /// [`crate::state::UiState::status_sets`] right after Cancel Save set its line, or after a save
     /// it reached set the line that followed it; `None` before any Cancel Save.
     pub(crate) save_cancel_line: Option<u64>,
+    /// The same for Cancel Export and the exports it reached.
+    pub(crate) export_cancel_line: Option<u64>,
     /// The completing job's starting generation and pending line, and the refusal's generation.
     displaced_status: Option<(u64, String, u64)>,
     /// Lookups started with [`look_up`] that have not reported.
@@ -656,9 +661,10 @@ pub fn in_foreground<T>(app: &mut VectorcraftApp, f: impl FnOnce(&mut Vectorcraf
 }
 
 /// Whether a control client asked for what runs now, and waits for its answer: the work that has to
-/// follow the jobs in progress blocks until they are done instead of being queued.
+/// follow the jobs in progress blocks until they are done instead of being queued. No client waits for what a
+/// dialog pump runs after a request ([`crate::app::DialogWork::after_reply`]).
 pub(crate) fn answers_client(app: &VectorcraftApp) -> bool {
-    app.background.foreground || app.automation_asked()
+    app.background.foreground || (app.automation_asked() && !app.dialog_work.after_reply())
 }
 
 /// Whether a save or an export of the document in front has to be queued ([`queue`]) behind the jobs
@@ -747,6 +753,7 @@ pub(crate) fn queue_for(
     let allowance = crate::io::save::take_allowance(app);
     let scope = ScopeHandle::capture();
     let automated = app.automation_asked();
+    let after_reply = automated && !app.file_asks.automated() && app.dialog_work.after_reply();
     let queued = Queued {
         waits,
         kind,
@@ -759,6 +766,7 @@ pub(crate) fn queue_for(
         flow: false,
         scope,
         automated,
+        after_reply,
         allowance,
         start: Box::new(start),
     };
@@ -808,7 +816,7 @@ fn ready(app: &VectorcraftApp, i: usize) -> bool {
 /// in front comes back unless the work asks a question first. The work was asked for before the request
 /// being answered and the action that records now, so neither takes it for its own.
 fn run_queued(app: &mut VectorcraftApp, at: usize, queued: Queued) {
-    let Queued { doc, scope, automated, allowance, start, view, .. } = queued;
+    let Queued { doc, scope, automated, after_reply, allowance, start, view, .. } = queued;
     let position = |app: &VectorcraftApp, uid: u64| app.session.documents().iter().position(|d| d.uid == uid);
     let Some(index) = position(app, doc) else {
         app.status(crate::file_asks::closed());
@@ -827,14 +835,15 @@ fn run_queued(app: &mut VectorcraftApp, at: usize, queued: Queued) {
     // A panic caught further up still leaves this state as it was.
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         scope.run(|| {
-            crate::file_asks::as_automated(app, automated, |app| {
+            let start = |app: &mut VectorcraftApp| {
                 crate::io::save::give_allowance(app, allowance);
                 let r = start(app)?;
                 if view {
                     crate::io::save::view_written(app, &r);
                 }
                 Ok::<_, String>(r)
-            })
+            };
+            app.after_reply(after_reply, |app| crate::file_asks::as_automated(app, automated && !after_reply, start))
         })
     }));
     app.ui.recording = recording;
@@ -1094,6 +1103,8 @@ pub(crate) fn show_print_failure(app: &mut VectorcraftApp, show: impl FnOnce(&mu
 /// the callback can report a new line with the refusal in its notes. A failure without a new line
 /// goes in the refusal's notes.
 fn apply(app: &mut VectorcraftApp, job: Job, r: Result<Value, String>) {
+    // The line an export sets in place of Cancel Export's is replaced by the next export it reached.
+    let cancel_line = job.kind == Kind::Export && job.cancelled() && app.background.export_cancel_line == Some(app.ui.status_sets);
     let Job { label, sets, line, failure_note_at, then, .. } = job;
     let shown = status_unchanged(app, sets, &line);
     let before = app.ui.status_sets;
@@ -1102,6 +1113,9 @@ fn apply(app: &mut VectorcraftApp, job: Job, r: Result<Value, String>) {
     let previous = std::mem::replace(&mut app.background.displaced_status, displaced);
     let result = then(app, r);
     app.background.displaced_status = previous;
+    if cancel_line {
+        app.background.export_cancel_line = Some(app.ui.status_sets);
+    }
 
     let Some((_, refusal)) = refusal else {
         if let Err(e) = result
@@ -1186,7 +1200,7 @@ pub(crate) fn shown(app: &VectorcraftApp) -> Option<export_progress::Shown> {
         }
     };
     Some(export_progress::Shown {
-        title: format!("{}…", crate::i18n::msg(&first.label)),
+        title: format!("{}…", crate::i18n::msg_job(&first.label)),
         step: tl!("Encoding and writing the file…").to_string(),
         fraction,
         counts,
