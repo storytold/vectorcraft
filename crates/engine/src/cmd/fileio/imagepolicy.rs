@@ -100,8 +100,8 @@ impl ImageProfile {
             "heif" | "avif" | "jpeg2000" | "jxl" => false,
             "psd" | "psb" => psdread::untagged_rgb(file),
             "pcraft" => pcraftread::untagged_rgb(file),
-            // Grays that are read as RGB.
-            "bmp" => !bmp_is_gray(file).unwrap_or(false),
+            // Grays that are read as RGB, and a BMP's profile, which its reader leaves out.
+            "bmp" => !bmp_names_profile(file) && !bmp_is_gray(file).unwrap_or(false),
             "pcx" => !pcxread::is_gray(file),
             "pxr" => !pxrread::is_gray(file),
             "tga" => !tgaread::is_gray(file),
@@ -364,19 +364,23 @@ impl ImagePolicies {
 
     /// The images `nodes` show, opacity masks included, with the pixels `blobs` holds, as
     /// [`Self::embedded`] takes them in → those it changed, by the key they had, and its notes, each
-    /// once.
+    /// once. Those of opacity masks hold amounts of coverage, so they are not given a profile that
+    /// was assigned.
     pub(crate) fn images_of<'a, N: Borrow<Node> + 'a>(
         &self,
         nodes: impl IntoIterator<Item = &'a N>,
         blobs: &BTreeMap<String, ImageBlob>,
     ) -> Result<(BTreeMap<String, RasterImage>, Vec<String>)> {
         let mut images = vec![];
+        let assigns = self.assigns_rgb();
+        let mut found = |n: &'a Node| {
+            if let NodeKind::Image(im) = &n.kind {
+                images.push(im);
+            }
+        };
         for n in nodes {
-            vectorcraft_doc::swatches::walk_with_masks(n.borrow(), &mut |n| {
-                if let NodeKind::Image(im) = &n.kind {
-                    images.push(im);
-                }
-            });
+            let n: &'a Node = n.borrow();
+            if assigns { n.walk(&mut found) } else { vectorcraft_doc::swatches::walk_with_masks(n, &mut found) }
         }
         let (mut made, mut notes) = (BTreeMap::new(), vec![]);
         for im in images {
@@ -617,6 +621,12 @@ fn rgb_icc(bytes: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     Some(decoder.icc_profile().ok().flatten().unwrap_or_default())
+}
+
+/// Does BMP `file` embed an ICC profile or link to one? A 124-byte header has the color space type
+/// `MBED` or `LINK` then, stored with its last letter first.
+fn bmp_names_profile(file: &[u8]) -> bool {
+    file.get(14..18) == Some(&124u32.to_le_bytes()[..]) && matches!(file.get(70..74), Some(b"DEBM" | b"KNIL"))
 }
 
 /// Is every color in the color table of BMP `file` a gray? The format has no gray type, so that is

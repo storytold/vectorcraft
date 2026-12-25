@@ -2350,6 +2350,28 @@ fn rgb_layers_carry_the_embedded_profile() {
     }
 }
 
+/// An RGB profile assigned as a file without one opens goes to the images of its layers, whose color
+/// numbers stay. The image of a layer mask holds amounts of coverage and carries none, as it does
+/// in a file with a profile.
+#[test]
+fn an_assigned_profile_leaves_the_layer_masks_alone() {
+    use super::tests_psdread::tagged_png;
+    let mut masked = layer("Masked", [0, 0, 2, 2], [200, 40, 90, 255]);
+    masked.mask = Some(([0, 0, 1, 1], 0, 0, vec![128]));
+    let wide = vectorcraft_color::cms::WIDE_GAMUT_RGB;
+    let icc = vectorcraft_color::cms::icc_bytes(wide).unwrap();
+    let (s, r) = open(&file(4, 4, &[masked], 8, false, false), json!({"profileChoice": "assign", "assignProfile": wide}));
+    assert_eq!(r["profileChoice"], json!({"issue": "missing", "model": "rgb", "choice": "assign"}), "{r}");
+    let d = &s.doc().unwrap().doc;
+    let (stored, px) = tagged_png(cmyk_blob(d, &d.layers[0].children().unwrap()[0]));
+    assert!(stored.as_deref() == Some(&icc[..]), "the layer carries the assigned profile");
+    assert_eq!(px.get_pixel(0, 0).0, [200, 40, 90, 255], "the layer's numbers");
+    let mask = d.layers[0].extras().mask.as_deref().expect("a mask");
+    let (stored, px) = tagged_png(cmyk_blob(d, &mask.art));
+    assert!(stored.is_none(), "the mask carries no profile");
+    assert_eq!(px.get_pixel(0, 0).0, [128, 128, 128, 255], "the mask's coverage");
+}
+
 /// A Grayscale fill keeps its tone in a file tagged with a profile of another curve: 50% black is
 /// half of sRGB's range, linear 0.214, which ProPhoto RGB's gamma of 1.8 stores as 108.
 #[test]

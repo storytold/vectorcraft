@@ -4047,7 +4047,7 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   palette of any other file counts as RGB), for one that embeds the working space, for one with a
   profile when the choice is about a missing one or the reverse, for one read into other colors than its
   file stores (JPEG 2000, HEIC, AVIF and JPEG XL without a stored profile, CMYK with transparency), and for one read
-  without the profile its file has (`.pcraft`). `warnings` say whether the image's RGB
+  without the profile its file has (`.pcraft`, BMP). `warnings` say whether the image's RGB
   or CMYK profile was left out, or which profile its colors were converted into, and the document opens with unsaved
   changes when its image changed. The policies also apply when a document takes in an RGB or CMYK
   image as an embedded one (`file.place` without a link, `clipboard.importImage`, `links.replaceEmbedded` and

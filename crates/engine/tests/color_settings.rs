@@ -3851,6 +3851,17 @@ fn the_question_about_an_image_file_is_about_its_image() {
     let mut table = [[90; 3]; 256];
     let core_gray = bmp(true, &table);
     table[255] = [90, 90, 91];
+    // A BMP file of one 24-bit pixel with a 124-byte header of the color space type `kind`.
+    let typed_bmp = |kind: &[u8; 4]| {
+        let mut file = b"BM".to_vec();
+        for field in [142u32, 0, 138, 124, 1, 1, 0x0018_0001, 0, 4] {
+            file.extend(field.to_le_bytes());
+        }
+        file.resize(138, 0);
+        file[70..74].copy_from_slice(kind);
+        file.extend([90, 20, 200, 0]);
+        file
+    };
     let mut rgb_bmp = std::io::Cursor::new(Vec::new());
     image::RgbImage::from_pixel(4, 4, image::Rgb([90; 3])).write_to(&mut rgb_bmp, image::ImageFormat::Bmp).unwrap();
     // Inks with an alpha channel are read into RGB.
@@ -3879,6 +3890,9 @@ fn the_question_about_an_image_file_is_about_its_image() {
         ("core-gray.bmp", core_gray, None),
         ("core-color.bmp", bmp(true, &table), Some((missing, Rgb, None, "assignWorking"))),
         ("rgb.bmp", rgb_bmp.into_inner(), Some((missing, Rgb, None, "assignWorking"))),
+        ("srgb.bmp", typed_bmp(b"BGRs"), Some((missing, Rgb, None, "assignWorking"))),
+        ("embedded.bmp", typed_bmp(b"DEBM"), None),
+        ("linked.bmp", typed_bmp(b"KNIL"), None),
         ("press.tif", magenta_cmyk_tiff(Some(&press)), Some((mismatch, Cmyk, name_of(&press), "discard"))),
         ("own.tif", magenta_cmyk_tiff(Some(&own_press)), None),
         ("plain.tif", magenta_cmyk_tiff(None), Some((missing, Cmyk, None, "leave"))),
