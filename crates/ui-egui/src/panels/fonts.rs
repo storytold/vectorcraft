@@ -39,8 +39,10 @@ enum Model {
 #[derive(Default)]
 pub struct Runtime {
     model: Model,
-    /// The scans of the installed fonts at the last [`Runtime::fonts_scanned`], or `None` while the panel was closed.
-    scans: Option<u64>,
+    /// The scans of the installed fonts the open documents have taken up, as of the last [`Runtime::fonts_scanned`].
+    scans: u64,
+    /// The panel showed an install or removal, running or just ended, since the last [`Runtime::fonts_scanned`].
+    worked: bool,
     /// The store a test installs into, in place of the shared one.
     #[cfg(test)]
     store: Option<Arc<dyn Installer>>,
@@ -57,23 +59,38 @@ impl Runtime {
         shared.map_or_else(|| Arc::new(NoStore) as Arc<dyn Installer>, |store| Arc::new(store))
     }
 
-    /// Whether the installed fonts were scanned again since the last look. The panel scans them after an install or a
-    /// removal, and the app's font watch then finds nothing new. False while the panel is closed.
+    /// Whether the installed fonts were scanned again since the last look while the panel installed or removed fonts. It
+    /// scans them after each one, and the app's font watch then finds nothing new. Scans made while the panel does
+    /// neither are left to whoever made them: the watch, or a command that lays the documents out itself.
     pub(crate) fn fonts_scanned(&mut self) -> bool {
-        let scans = (!matches!(self.model, Model::Closed)).then(|| catalog().completed_scans());
+        let worked = std::mem::take(&mut self.worked) || self.is_busy();
+        if !worked && matches!(self.model, Model::Closed) {
+            return false;
+        }
+        let scans = catalog().completed_scans();
         let before = std::mem::replace(&mut self.scans, scans);
         // The first scan adds no font to an open document.
-        before.is_some_and(|before| before != 0) && scans.is_some() && scans != before
+        worked && before != 0 && scans != before
     }
 
-    /// Drops the panel and its font list, unless an install or removal has not shown how it ended: the panel shows that
-    /// when it opens again.
-    fn close(&mut self) {
-        let busy = match &self.model {
+    /// Counts the one scan that `text.rescanFonts` made as taken up. A scan the panel made meanwhile stays for the next
+    /// [`Runtime::fonts_scanned`].
+    pub(crate) fn command_scanned(&mut self) {
+        self.scans += 1;
+    }
+
+    /// Whether an install or removal is running, or has not shown how it ended.
+    fn is_busy(&self) -> bool {
+        match &self.model {
             Model::Open(panel) => panel.is_busy(),
             Model::Closed | Model::Reading { .. } => false,
-        };
-        if !busy {
+        }
+    }
+
+    /// Drops the panel and its font list, unless it [is busy](Self::is_busy): the panel shows how the install or removal
+    /// ended when it opens again.
+    fn close(&mut self) {
+        if !self.is_busy() {
             self.model = Model::Closed;
         }
     }
@@ -141,8 +158,12 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         return;
     };
     panel.set_selected_text(selected.as_deref());
+    // The panel stops being busy in the frame that shows how an install ended.
+    let before = panel.is_busy();
     let applied = FontsPanelView::new(panel).show(ui).apply;
+    let worked = before || panel.is_busy();
     let settings = panel.settings().clone();
+    app.fonts_panel.worked |= worked;
     if app.ui.fonts_panel != settings {
         app.ui.fonts_panel = settings;
     }

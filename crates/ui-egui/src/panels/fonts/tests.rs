@@ -270,20 +270,62 @@ fn open_documents_take_up_a_font_the_panel_installed() {
         NodeKind::Text(text) => text.cached_bounds,
         _ => panic!("type"),
     };
-    let edited = panel.app().session.edit("Make the bounds stale", |doc, _| {
-        let NodeKind::Text(text) = &mut doc.node_mut(id).unwrap().kind else { panic!("type") };
-        text.cached_bounds = Some(stale);
-        Ok(())
-    });
-    edited.unwrap();
+    let make_stale = |app: &mut VectorcraftApp| {
+        let edited = app.session.edit("Make the bounds stale", |doc, _| {
+            let NodeKind::Text(text) = &mut doc.node_mut(id).unwrap().kind else { panic!("type") };
+            text.cached_bounds = Some(stale);
+            Ok(())
+        });
+        edited.unwrap();
+    };
+    make_stale(&mut panel.app());
     panel.app().follow_fonts();
     assert_eq!(bounds(&panel.app()), Some(stale), "no scan, no layout");
+    catalog().rescan();
+    panel.app().follow_fonts();
+    assert_eq!(bounds(&panel.app()), Some(stale), "a scan the panel did not make is left to whoever made it");
 
+    // The install ends while a script holds the documents, and the panel closes before the script ends.
+    panel.app().session.script_frames = true;
+    panel.app().run("script.run", json!({"source": "$.writeln('running')", "name": "fonts.js"})).unwrap();
     panel.click("Install");
     panel.frame();
-    panel.app().follow_fonts();
     assert!(FontDb::global().menu_family_list().iter().any(|family| family == FETCHED));
+    panel.app().follow_fonts();
+    assert_eq!(bounds(&panel.app()), Some(stale), "the layout stays while the script runs");
+    panel.app().fonts_panel.close();
+    assert!(matches!(panel.app().fonts_panel.model, Model::Closed), "the install has shown how it ended");
+    assert!(panel.app().session.script_abandon());
+    panel.app().follow_fonts();
     assert!(bounds(&panel.app()).is_some_and(|bounds| bounds.width() > stale.width()), "{:?}", bounds(&panel.app()));
+    let journal = panel.app().session.journal_for_action(0);
+    assert!(journal.iter().all(|(id, _)| id != "text.rescanFonts"), "a recorded action holds no scan: {journal:?}");
+
+    make_stale(&mut panel.app());
+    panel.app().follow_fonts();
+    assert_eq!(bounds(&panel.app()), Some(stale), "the documents are laid out once for one install");
+}
+
+/// A second install that ends while the documents are laid out for the first is taken up after it. The scans are the
+/// whole process's, so this runs in one of its own.
+#[test]
+fn a_scan_during_the_layout_of_an_earlier_one_is_not_lost() {
+    if !crate::testing::in_own_process("panels::fonts::tests::a_scan_during_the_layout_of_an_earlier_one_is_not_lost") {
+        return;
+    }
+    catalog().rescan();
+    let mut panel = Runtime { scans: catalog().completed_scans(), ..Runtime::default() };
+    let mut look = |scans: usize| {
+        for _ in 0..scans {
+            catalog().rescan();
+        }
+        panel.command_scanned();
+        panel.worked = true;
+        panel.fonts_scanned()
+    };
+    assert!(!look(1), "the command's own scan");
+    assert!(look(2), "the command's scan and an install's");
+    assert!(!look(1), "both were taken up");
 }
 
 #[test]

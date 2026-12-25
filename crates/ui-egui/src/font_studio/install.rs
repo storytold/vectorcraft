@@ -416,11 +416,8 @@ impl Report {
         let before = revision(app);
         // An error can still have changed the store, when only the copy for other programs failed.
         if matches!(result, Ok(Done::Installed { lists_behind: true, .. })) || self.fonts.generation() != self.generation {
-            let journaled = app.session.journal.len();
             app.fonts_changed.store(true, Ordering::Release);
             app.follow_fonts();
-            // A recorded action holds no font install, so it holds no scan for one either.
-            app.session.take_back_journaled(journaled, "text.rescanFonts");
         }
         let after = revision(app);
         let canceled = self.canceled();
