@@ -1523,10 +1523,12 @@ An **importer** gets the bytes of the file being opened, as they are (not JSON),
 - `fills`, `strokes`: the object's fills and strokes in paint order (bottom first); `null` is no paint. A stroke has its
   `paint`, `width` in points, `join` (`"miter"`, `"round"` or `"bevel"`), `cap` (`"butt"`, `"round"` or `"square"`)
   and `miterLimit`. Paints use the native file format's form: `{"type": "solid", "color", "swatch"?, "tint"?}`,
-  `{"type": "gradient", "gradient": {"kind": "Linear"|"Radial"|"Freeform", "stops": [{offset, color, opacity,
-  midpoint, swatch?, tint?, plates?}], "dither"?, "method"?: "Perceptual"|"HueClockwise"|"HueCounterclockwise"}, "geom"?, "angle", "freeform"?}`, `{"type": "pattern", "pattern",
-  "xf"?}`. Colours are `{"model": "rgb", r, g, b}`, `{"model": "cmyk", c, m, y, k}`, `{"model": "gray", k}` (ink: 0
-  white, 1 black) or `{"model": "lab", l, a, b}`; components 0–1 except Lab's.
+  `{"type": "gradient", "gradient": {"kind": "Linear"|"Radial"|"Conic"|"Diamond"|"Freeform"|"Contour", "stops": [{offset,
+  color, opacity, midpoint, swatch?, tint?, plates?}], "dither"?, "method"?: "Perceptual"|"HueClockwise"|"HueCounterclockwise",
+  "spread"?: "Repeat"|"Reflect", "repeats"?: 1–100}, "geom"?, "angle", "freeform"?, "contour"?: {"distance", "direction":
+  "inward"|"outward"}}`, `{"type": "pattern", "pattern", "xf"?}`. Without `spread` the end colors carry on past the ends
+  (`"Pad"`), and without `repeats` the stops run once. Colours are `{"model": "rgb", r, g, b}`,
+  `{"model": "cmyk", c, m, y, k}`, `{"model": "gray", k}` (ink: 0 white, 1 black) or `{"model": "lab", l, a, b}`; components 0–1 except Lab's.
 - `effects` (filters): the object's own effects in order, as its effect records: `id` (as `effect.list` lists it, or
   `plugin.<id>` for a live-effect plug-in), `params` and `visible`. Its fills' and strokes' own effects aren't listed.
 - `bounds`: `[x0, y0, x1, y1]`, the geometric bounds (read only).
@@ -1895,7 +1897,7 @@ is a piece drawn by itself, in the order returned, with paints of its own:
   ignored, as is a top-level `notice`. Any other key (`opacity`, `effects`, `guide`, `locked`, `name`, a top-level
   `documentData`…) refuses the result (an effect that declares `appearanceOutput` also takes `opacity`, `blend` and
   `effects`, [below](#opacity-blending-and-effects-on-pieces)), as does a key that a paint, its color, a gradient stop,
-  a gradient's placement or a freeform point does not have, such as `opacity` on a solid paint.
+  a gradient's placement or contour, or a freeform point does not have, such as `opacity` on a solid paint.
 - `fills` and `strokes` take the forms a filter returns ([Input](#input)). A piece without `fills` (or `strokes`) is
   painted with the ones the effect was given; an empty list paints none. Given ones replace the object's in order, as
   a filter's output sets them: an existing fill or stroke keeps its own effects, opacity and blending, and a new stroke
@@ -1919,8 +1921,9 @@ is a piece drawn by itself, in the order returned, with paints of its own:
   it was.
 - The result is checked whole before any of it is drawn: the limits of a filter's output (100,000 objects, 4,000,000
   anchors, 256 fills and 256 strokes per piece, 256 stops per gradient), finite numbers in range with nothing clamped
-  (color components, tints, offsets, opacities, midpoints 0.13 to 0.87, stops in order of `offset`, stroke
-  widths 0 to 1,000 pt, miter limits 1 to 500), and every swatch a solid paint, gradient or stop links to and every
+  (color components, tints, offsets, opacities, midpoints 0.13 to 0.87, stops in order of `offset`, `spread` one of
+  its names, `repeats` a whole number from 1 to 100, a gradient's `aspect` 0.01 to 100 or, for a conic one, also -100
+  to -0.01, contour distances above 0 and at most 4,000,000 pt, stroke widths 0 to 1,000 pt, miter limits 1 to 500), and every swatch a solid paint, gradient or stop links to and every
   pattern named in the document. A gradient stop's `plates` need that stop's own link to a spot swatch of the document;
   the gradient's `swatch` does not link its stops. One fault refuses the whole result: that step of the stack draws
   its input as it was, the effect record stays, and `plugin.info`'s `lastError` names the plug-in and the field, for

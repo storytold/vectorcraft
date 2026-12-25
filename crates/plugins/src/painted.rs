@@ -20,7 +20,8 @@
 
 use craft_geom::{FillRule, PathData};
 use serde_json::{Map, Value};
-use vectorcraft_color::{BlendMode, Color, Paint};
+use vectorcraft_color::gradient::MAX_REPEATS;
+use vectorcraft_color::{BlendMode, Color, ContourGradient, GradientKind, GradientSpread, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, LineCap, LineJoin};
 
 use crate::objects::{MAX_COORD, MAX_ITEMS, MAX_OBJECTS, MAX_STROKE_WIDTH, MITER_LIMIT, OutStroke, check_point, out_err};
@@ -403,9 +404,24 @@ fn each(v: Option<&Value>, at: &str, f: impl Fn(&Value, &str) -> Result<()>) -> 
     v.and_then(Value::as_array).into_iter().flatten().enumerate().try_for_each(|(i, e)| f(e, &format!("{at}[{i}]")))
 }
 
+/// Refuses a `spread` of gradient `g` that is not a spread's name and a `repeats` that is not a
+/// whole number from 1 to [`MAX_REPEATS`]. Deserializing a gradient reads an unknown spread as Pad
+/// and rounds and clamps a repeat count, as it does for a file.
+fn spread_values(g: &Value, at: &str) -> Result<()> {
+    if g.get("spread").is_some_and(|s| s.as_str().and_then(GradientSpread::parse).is_none()) {
+        return Err(out_err(&format!("{at}.spread"), "`spread` must be \"Pad\", \"Repeat\" or \"Reflect\""));
+    }
+    let whole = |n: &f64| n.fract() == 0.0 && within(*n, 1.0, f64::from(MAX_REPEATS));
+    if g.get("repeats").is_some_and(|n| n.as_f64().filter(whole).is_none()) {
+        return Err(out_err(&format!("{at}.repeats"), format!("`repeats` must be a whole number from 1 to {MAX_REPEATS}")));
+    }
+    Ok(())
+}
+
 /// Refuses an unknown key at any level of paint `v`: the paint itself, its colors, a gradient's
-/// stops, placement and freeform points. Deserializing a paint drops unknown keys, so a key such
-/// as `opacity` on a solid paint would otherwise be accepted and do nothing.
+/// stops, placement, freeform points and contour. Deserializing a paint drops unknown keys, so a
+/// key such as `opacity` on a solid paint would otherwise be accepted and do nothing. A gradient's
+/// spread and repeat count are checked here too ([`spread_values`]).
 fn paint_keys(v: &Value, at: &str) -> Result<()> {
     match v.get("type").and_then(Value::as_str) {
         Some("none") => only_keys(v, at, &["type"]),
@@ -415,10 +431,11 @@ fn paint_keys(v: &Value, at: &str) -> Result<()> {
         }
         Some("pattern") => only_keys(v, at, &["type", "pattern", "xf"]),
         Some("gradient") => {
-            only_keys(v, at, &["type", "gradient", "geom", "angle", "swatch", "freeform"])?;
+            only_keys(v, at, &["type", "gradient", "geom", "angle", "swatch", "freeform", "contour"])?;
             if let Some(g) = v.get("gradient") {
                 let at = format!("{at}.gradient");
-                only_keys(g, &at, &["kind", "stops", "dither", "method"])?;
+                only_keys(g, &at, &["kind", "stops", "dither", "method", "spread", "repeats"])?;
+                spread_values(g, &at)?;
                 each(g.get("stops"), &format!("{at}.stops"), |s, at| {
                     only_keys(s, at, &["offset", "color", "opacity", "midpoint", "swatch", "tint", "plates"])?;
                     s.get("color").map_or(Ok(()), |c| color_keys(c, &format!("{at}.color")))
@@ -428,6 +445,9 @@ fn paint_keys(v: &Value, at: &str) -> Result<()> {
                 let at = format!("{at}.geom");
                 only_keys(geom, &at, &["start", "end", "aspect", "focal"])?;
                 ["start", "end", "focal"].into_iter().try_for_each(|k| point_keys(geom.get(k), &format!("{at}.{k}")))?;
+            }
+            if let Some(contour) = v.get("contour") {
+                only_keys(contour, &format!("{at}.contour"), &["distance", "direction"])?;
             }
             if let Some(ff) = v.get("freeform") {
                 let at = format!("{at}.freeform");
@@ -445,8 +465,9 @@ fn paint_keys(v: &Value, at: &str) -> Result<()> {
 }
 
 /// A paint as the filter form has it (`null`: none), checked rather than clamped: colors, tints,
-/// stops, opacities, midpoints and placements in range, and a gradient stop's `plates` only on a
-/// stop linked to a swatch ([`check_references`] checks that the swatch is a spot swatch).
+/// stops, opacities, midpoints, spreads, repeat counts, placements and contour distances in range,
+/// and a gradient stop's `plates` only on a stop linked to a swatch ([`check_references`] checks
+/// that the swatch is a spot swatch).
 fn paint(v: &Value, at: &str) -> Result<Paint> {
     if v.is_null() {
         return Ok(Paint::None);
@@ -493,9 +514,16 @@ fn paint(v: &Value, at: &str) -> Result<Paint> {
                 if let Some(f) = geom.focal {
                     check_point(f, &format!("{at}.geom.focal"))?;
                 }
-                if !within(geom.aspect, 0.01, 100.0) {
-                    return Err(out_err(&format!("{at}.geom.aspect"), "`aspect` must be from 0.01 to 100"));
+                // A conic's negative aspect mirrors its sweep.
+                let conic = g.gradient.kind == GradientKind::Conic;
+                if !within(if conic { geom.aspect.abs() } else { geom.aspect }, 0.01, 100.0) {
+                    let why = if conic { "`aspect` must be from 0.01 to 100, or from -100 to -0.01" } else { "`aspect` must be from 0.01 to 100" };
+                    return Err(out_err(&format!("{at}.geom.aspect"), why));
                 }
+            }
+            if g.contour.is_some_and(|c| !c.valid()) {
+                let why = format!("`distance` must be above 0 and at most {}", ContourGradient::MAX_DISTANCE);
+                return Err(out_err(&format!("{at}.contour.distance"), why));
             }
             if let Some(ff) = &g.freeform {
                 if ff.points.len() > MAX_ITEMS || ff.lines.len() > MAX_ITEMS || ff.lines.iter().any(|l| l.len() > MAX_ITEMS) {

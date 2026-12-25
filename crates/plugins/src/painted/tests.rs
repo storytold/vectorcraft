@@ -237,6 +237,63 @@ fn unknown_keys_inside_a_paint_are_refused_by_field() {
     );
 }
 
+/// An object's gradients, as the effect is given them, may be handed back in a piece unchanged: a
+/// spread with its repeat count, a mirrored conic's negative aspect and a contour's settings.
+#[test]
+fn a_gradient_the_effect_was_given_is_taken_back_unchanged() {
+    use craft_geom::Point;
+    use vectorcraft_color::{ContourDirection, Gradient, GradientGeom, GradientPaint};
+    let of = |kind, spread, repeats| GradientPaint::new(Gradient { kind, spread, repeats, ..Gradient::default() });
+    let mut mirrored = of(GradientKind::Conic, GradientSpread::Reflect, MAX_REPEATS);
+    mirrored.geom = Some(GradientGeom { start: Point::new(5.0, 5.0), end: Point::new(10.0, 5.0), aspect: -0.5, focal: None });
+    let mut contour = of(GradientKind::Contour, GradientSpread::Pad, 1);
+    contour.contour = Some(ContourGradient { distance: 18.0, direction: ContourDirection::Outward });
+    let fills = [mirrored, contour].map(|g| Paint::Gradient(Box::new(g))).to_vec();
+    let banded = Paint::Gradient(Box::new(of(GradientKind::Linear, GradientSpread::Repeat, 3)));
+    let mut items: Vec<_> = fills.iter().map(|f| AppearanceItem::Fill(FillLayer::new(f.clone()))).collect();
+    items.push(AppearanceItem::Stroke(StrokeLayer::new(banded.clone(), 2.0)));
+    let (given_fills, given_strokes) = crate::objects::paint_lists(&Appearance { items, ..Appearance::default() });
+    let pieces = decode(&out(json!([{"path": square(), "fills": given_fills, "strokes": given_strokes}])), Scope::Object, FillRule::NonZero).unwrap();
+    assert_eq!(pieces[0].fills, Some(fills));
+    assert_eq!(pieces[0].strokes.as_ref().unwrap()[0].paint, banded);
+}
+
+/// A spread, a repeat count, an aspect or a contour setting a gradient cannot have refuses the
+/// result and is named; it is not read as the nearest one it can have.
+#[test]
+fn gradient_spread_aspect_and_contour_faults_are_refused_by_field() {
+    let fill = |kind: &str, gradient: Value, extra: Value| {
+        let mut g = json!({"type": "gradient", "gradient": {"kind": kind, "stops": [{"offset": 0, "color": {"model": "gray", "k": 0}}]}});
+        g["gradient"].as_object_mut().unwrap().extend(gradient.as_object().unwrap().clone());
+        g.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        g
+    };
+    let repeats = |n: Value| fill("Linear", json!({"spread": "Repeat", "repeats": n}), json!({}));
+    let aspect = |kind: &str, a: f64| fill(kind, json!({}), json!({"geom": {"start": {"x": 0, "y": 0}, "end": {"x": 1, "y": 0}, "aspect": a}}));
+    let contour = |c: Value| fill("Contour", json!({}), json!({"contour": c}));
+    let read = |fill: &Value| decode(&out(json!([{"path": square(), "fills": [fill]}])), Scope::Object, FillRule::NonZero);
+    for (fill, at) in [
+        (fill("Linear", json!({"spread": "Bounce"}), json!({})), "gradient.spread"),
+        (fill("Linear", json!({"spread": null}), json!({})), "gradient.spread"),
+        (repeats(json!(0)), "gradient.repeats"),
+        (repeats(json!(2.5)), "gradient.repeats"),
+        (repeats(json!(MAX_REPEATS + 1)), "gradient.repeats"),
+        (repeats(json!("3")), "gradient.repeats"),
+        (aspect("Conic", -0.001), "geom.aspect"),
+        (aspect("Radial", -0.5), "geom.aspect"),
+        (contour(json!({"distance": 0, "direction": "inward"})), "contour.distance"),
+        (contour(json!({"distance": 2.0 * ContourGradient::MAX_DISTANCE, "direction": "inward"})), "contour.distance"),
+        (contour(json!({"distance": 5, "direction": "inward", "width": 2})), "contour.width"),
+    ] {
+        let e = read(&fill).unwrap_err().to_string();
+        assert!(e.contains(&format!("objects[0].fills[0].{at}:")), "{at}: {e}");
+    }
+    let taken = [repeats(json!(1)), repeats(json!(MAX_REPEATS)), aspect("Conic", -100.0), contour(json!({"distance": 5, "direction": "inward"}))];
+    for fill in taken {
+        assert!(read(&fill).is_ok(), "{fill}");
+    }
+}
+
 /// The swatches and patterns a piece's paints name must be in the document.
 #[test]
 fn named_swatches_and_patterns_must_exist() {
