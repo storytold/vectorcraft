@@ -723,7 +723,7 @@ fn scan_swatch_names(data: &[u8], encoding: NameEncoding, cmyk: Option<bool>) ->
             // A palette's names are those of the palette kept, as the palette reads them.
             _ if skip.is_some() || palette_at.is_some() || section.is_some_and(|s| !s.3 && s.0 != "BeginSymbol") => continue,
             Tok::Str(s) | Tok::Hex(s) if std::mem::take(&mut head) => {
-                let text = decoder.bytes(s);
+                let text = decoder.paint_bytes(s);
                 if !text.contains('\n') {
                     names.reserve(&text);
                 }

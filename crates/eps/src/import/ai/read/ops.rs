@@ -595,7 +595,7 @@ impl<'a> Reader<'a> {
         } else {
             self.gs.stroke_for = SetFor::Next;
         }
-        let name = vals.iter().find(|v| matches!(v, V::Str(_))).and_then(|v| self.names.text(v));
+        let name = vals.iter().find(|v| matches!(v, V::Str(_))).and_then(|v| self.names.paint(v));
         let Some(tile) = name.as_deref().and_then(|n| self.pattern_tiles.get(n)).copied() else {
             self.unread_pattern(w);
             return;
