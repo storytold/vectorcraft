@@ -349,10 +349,15 @@ pub(in super::super) const ENVELOPE_STROKE_TOO_COMPLEX: &str = "Expand Envelope:
 pub(in super::super) const ENVELOPE_EFFECT_INCOMPLETE: &str = "Expand Envelope: a geometry effect could not be applied in full";
 
 /// Replace envelope `id` by the group of its distorted content ([`envelope_art`]). An error leaves
-/// the envelope unchanged.
+/// the envelope unchanged. In a clipping path, symbol instances add nothing to the region and stay
+/// undistorted instances, and the art of each placed document is clipped to its bent frame, so the
+/// path clips to the same region.
 fn expand_envelope(d: &mut Document, id: NodeId) -> Result<()> {
+    use vectorcraft_render::effects::{expanded_clipping_live_group, expanded_live_group};
     let n = d.node(id).cloned().ok_or(EngineError::NoNode(id))?;
-    let g = envelope_art(d, &n, |doc, n| Ok(vectorcraft_render::effects::expanded_live_group(Some(doc), n)))?;
+    let clips = crate::cmd::brushsym::InstanceClip::of(d, id).adds_nothing;
+    let framed = d.stored_in_clipping_path(id);
+    let g = envelope_art(d, &n, |doc, n| Ok(if clips { expanded_clipping_live_group(doc, n, framed) } else { expanded_live_group(Some(doc), n) }))?;
     *d.node_mut(id).ok_or(EngineError::NoNode(id))? = g;
     Ok(())
 }

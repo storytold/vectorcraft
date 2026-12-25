@@ -116,6 +116,14 @@ fn grown(b: Option<Rect>, reach: f64) -> Option<Rect> {
     if reach > 0.0 { b.map(|b| b.inflate(reach, reach)) } else { b }
 }
 
+/// The points of patch (`r`, `c`) of valid mesh `m` in the order a Type 6 shading lists them: down
+/// the left edge (v), along the bottom (u), back up the right edge and back along the top.
+fn patch_points(m: &vectorcraft_doc::live::GradientMesh, r: usize, c: usize) -> [(f32, f32); 12] {
+    let (left, bottom, right, top) = (m.edge_v(r, c), m.edge_u(r + 1, c), m.edge_v(r, c + 1), m.edge_u(r, c));
+    [left.p0, left.p1, left.p2, left.p3, bottom.p1, bottom.p2, bottom.p3, right.p2, right.p1, right.p0, top.p2, top.p1]
+        .map(|p| (p.x as f32, p.y as f32))
+}
+
 /// Can the patch shade its own outline without folding across it? The differences of adjacent
 /// tensor control points bound each directional derivative in a convex cone. If every pair of
 /// derivatives has the same strict orientation, averaging them along any segment keeps them
@@ -184,7 +192,10 @@ impl Exporter<'_> {
         }
         // Mask art is a picture of its own: it takes no part in a knockout group around the object,
         // and has no inks to overprint (its characters do not darken either). A reader doesn't read
-        // its characters.
+        // its characters. The canvas masks with the brightness of its colors on screen, so a black
+        // stays black instead of the color its black ink prints.
+        let ink_colors = std::mem::take(&mut self.ink_colors);
+        let rich_black = std::mem::take(&mut self.rich_black);
         let tagging = std::mem::take(&mut self.tagging);
         let knockout = std::mem::take(&mut self.knockout);
         let overprint = std::mem::take(&mut self.overprint);
@@ -193,6 +204,7 @@ impl Exporter<'_> {
         let brush_plate = self.brush_plate.take();
         let shared_masks = std::mem::take(&mut self.shared_masks);
         self.node(&mut ms, &m.art, page, true);
+        (self.ink_colors, self.rich_black) = (ink_colors, rich_black);
         self.tagging = tagging;
         self.shared_masks = shared_masks;
         self.brush_plate = brush_plate;
@@ -709,8 +721,9 @@ impl Exporter<'_> {
         }
         self.warn_raster(&n.appearance.effects, || format!("{} objects", n.kind_label().to_lowercase()));
         let container = n.is_container() && !matches!(n.kind, NodeKind::Compound { .. });
-        // Whether this container's children knock each other out (a knockout group is written as a group).
-        let knockout = n.knocks_out(self.knockout);
+        // Whether this container's children knock each other out (a knockout group is written as a
+        // group). The steps of a blend object do as the children of a group ([`Self::live_art`]).
+        let knockout = n.knocks_out(self.knockout) || (matches!(n.kind, NodeKind::Blend { .. }) && n.knockout.resolve(self.knockout));
         let enclosing = std::mem::replace(&mut self.knockout, knockout);
         // A reader can leave out a transparency group in which nothing is painted.
         let unpainted = self.doc.hides_open_fills() && vectorcraft_doc::open_fills::holds_only_outlines(n);
@@ -907,6 +920,9 @@ impl Exporter<'_> {
 
     /// Draw live object or distorted image `n` as its evaluated (expanded) form, an image as
     /// `masked` has it. A gradient mesh is a smooth patch shading where it can be written as one.
+    /// The steps of a blend object that knocks out are the elements of a knockout group, as on the
+    /// canvas, unless they look the same drawn over each other: opaque steps do, and so do those
+    /// whose translucency is in their fills and strokes ([`Self::knockout_adds_nothing`]).
     #[inline(never)]
     fn live_art(&mut self, s: &mut Surface, n: &Node, page: Rect, masked: Option<Box<MaskedImage>>) {
         match &n.kind {
@@ -920,8 +936,10 @@ impl Exporter<'_> {
         vectorcraft_doc::live::with_generation_budget(generation_limit(), || {
             let (g, piece) = self.evaluated(n, masked);
             let outer = piece.map(|p| self.piece_image.replace(*p));
-            for c in g.children().into_iter().flatten() {
-                self.node(s, c, page, false);
+            if let Some(children) = g.children() {
+                // Only a blend object gets here with this set, and the caller sets it back.
+                self.knockout &= g.knockout == vectorcraft_doc::Knockout::On && !self.knockout_adds_nothing(children);
+                self.children(s, children, page);
             }
             if let Some(outer) = outer {
                 self.piece_image = outer;
@@ -930,18 +948,19 @@ impl Exporter<'_> {
     }
 
     /// The evaluated form of live object or distorted image `n`, and the image its pieces draw
-    /// when `masked` has one.
+    /// when `masked` has one. A blend object that knocks out has a knockout group.
     #[inline(never)]
     fn evaluated(&self, n: &Node, masked: Option<Box<MaskedImage>>) -> (Box<Node>, Option<Box<super::images::PieceImage>>) {
         let (image, expanded) = masked.map_or((None, None), |i| (i.image, i.expanded));
+        let expand = if self.knockout { vectorcraft_effects::expand_knockout_blend_mounted } else { vectorcraft_effects::expand_live_deep_mounted };
         let g = expanded.unwrap_or_else(|| {
             vectorcraft_doc::symbol_overrides::with_source_inks(|| {
                 if let Some(source) = &n.extras().mounted_live_source {
-                    let mut art = vectorcraft_effects::expand_live_deep_mounted(self.doc, source, craft_geom::Vec2::ZERO);
+                    let mut art = expand(self.doc, source, craft_geom::Vec2::ZERO);
                     vectorcraft_doc::placed_document::rebase_mounted_art(&mut art, self.mounted_origin);
                     art
                 } else {
-                    vectorcraft_effects::expand_live_deep_mounted(self.doc, n, self.mounted_origin)
+                    expand(self.doc, n, self.mounted_origin)
                 }
             })
         });
@@ -954,6 +973,38 @@ impl Exporter<'_> {
             _ => None,
         };
         (Box::new(g), piece)
+    }
+
+    /// Whether a knockout group of `children` looks the same with its elements drawn over each
+    /// other: each one above another is as opaque as its knockout shape ([`paints_as_shape`]) and
+    /// does not blend with or overprint what is below it. A neutral element would knock out its own
+    /// members in the group, so it needs the group.
+    #[inline(never)]
+    fn knockout_adds_nothing(&self, children: &[std::sync::Arc<Node>]) -> bool {
+        let elements = Node::knockout_elements(children);
+        let neutral = |c: &Node| c.is_container() && !matches!(c.kind, NodeKind::Compound { .. }) && c.knockout == vectorcraft_doc::Knockout::Neutral;
+        elements.iter().all(|c| !neutral(c)) && elements.iter().skip(1).all(|c| paints_as_shape(c) && self.draws_over(c, false))
+    }
+
+    /// Whether `n` is paths, and groups of them, in solid colors and gradients that neither blend
+    /// with nor overprint what is below them, the art of their brushes included. In brush art
+    /// (`in_brush`), a brushed stroke counts as one that may.
+    fn draws_over(&self, n: &Node, in_brush: bool) -> bool {
+        let item = |i: &AppearanceItem| {
+            let paint = matches!(i.paint(), Paint::None | Paint::Solid { .. } | Paint::Gradient(_));
+            let brush = match i {
+                AppearanceItem::Stroke(st) if st.brush.is_some() => {
+                    !in_brush && self.brushes.stroke(self.doc, st).is_none_or(|b| b.art().into_iter().all(|art| self.draws_over(art, true)))
+                }
+                _ => true,
+            };
+            !i.visible() || (paint && brush && i.blend() == BlendMode::Normal && !i.overprint() && i.effects().is_empty())
+        };
+        matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Group { .. })
+            && n.blend == BlendMode::Normal
+            && n.appearance.effects.is_empty()
+            && n.appearance.items.iter().all(item)
+            && n.children().into_iter().flatten().all(|c| !c.visible || self.draws_over(c, in_brush))
     }
 
     /// Write mounted art at its local scale, rebased before converting geometry to f32.
@@ -1026,22 +1077,33 @@ impl Exporter<'_> {
         if !writable(s, Affine::IDENTITY, bounds) {
             return false;
         }
+        // An unfolded single patch shades its own outline. Filling that exact outline makes some
+        // readers antialias it twice and leave seams where patches touch. Keep the outline for
+        // folded geometry and for meshes with more than one patch, which can overlap themselves.
+        let fills_bounds = m.rows == 1 && m.cols == 1 && unfolded_patch(patch_points(m, 0, 0));
+        let ink_mixed = if self.plain_rgb {
+            let mut inks = m.clone();
+            for p in &mut inks.points {
+                p.color = self.ink_color(&p.color);
+                // Points linked to different swatches would mix as display colors.
+                (p.swatch, p.tint) = (None, 1.0);
+            }
+            Some(ink_mixed_mesh(&inks).unwrap_or(inks))
+        } else {
+            None
+        };
+        let m = ink_mixed.as_ref().unwrap_or(m);
         let colors: Vec<krilla::color::Color> = self.mesh_spots(m).unwrap_or_else(|| {
             let page: Vec<vectorcraft_color::Color> = m.points.iter().map(|p| self.page_color(&p.color)).collect();
             let mixed = page.windows(2).any(|w| w[0].model() != w[1].model());
             let rgb = page.iter().any(|c| matches!(c, vectorcraft_color::Color::Rgb { .. } | vectorcraft_color::Color::Lab { .. }));
             page.iter().map(|c| if mixed && rgb { color(&self.out.in_rgb(c, self.convert)) } else { color(c) }).collect()
         });
-        let pt = |p: craft_geom::Point| (p.x as f32, p.y as f32);
         let mut patches = Vec::with_capacity(m.rows as usize * m.cols as usize);
         for r in 0..m.rows as usize {
             for c in 0..m.cols as usize {
-                // The corners in the order a Type 6 shading lists them: down the left edge (v),
-                // along the bottom (u), back up the right edge and back along the top.
                 let corners = [m.idx(r, c), m.idx(r + 1, c), m.idx(r + 1, c + 1), m.idx(r, c + 1)];
-                let (left, bottom, right, top) = (m.edge_v(r, c), m.edge_u(r + 1, c), m.edge_v(r, c + 1), m.edge_u(r, c));
-                let points =
-                    [left.p0, left.p1, left.p2, left.p3, bottom.p1, bottom.p2, bottom.p3, right.p2, right.p1, right.p0, top.p2, top.p1].map(pt);
+                let points = patch_points(m, r, c);
                 let Some(colors) =
                     corners.iter().map(|&i| colors.get(i).cloned()).collect::<Option<Vec<_>>>().and_then(|v| <[_; 4]>::try_from(v).ok())
                 else {
@@ -1050,13 +1112,7 @@ impl Exporter<'_> {
                 patches.push(krilla::paint::MeshPatch { points, colors, opacities: [NormalizedF32::ONE; 4] });
             }
         }
-        // An unfolded single patch shades its own outline. Filling that exact outline makes some
-        // readers antialias it twice and leave seams where patches touch. Keep the outline for
-        // folded geometry and for meshes with more than one patch, which can overlap themselves.
-        let bounds_path = match patches.as_slice() {
-            [patch] if unfolded_patch(patch.points) => to_path(s, &bounds.inflate(1.0, 1.0).to_path(0.1)),
-            _ => None,
-        };
+        let bounds_path = if fills_bounds { to_path(s, &bounds.inflate(1.0, 1.0).to_path(0.1)) } else { None };
         let Some(path) = bounds_path.or_else(|| to_path(s, &m.outline().to_bezpath())) else { return false };
         let mesh = krilla::paint::MeshGradient { patches, transform: xf(Affine::IDENTITY), anti_alias: false };
         s.set_stroke(None);
@@ -1068,6 +1124,9 @@ impl Exporter<'_> {
 
     /// Report an expanded mesh's lost ink only when its piece is written.
     fn warn_mesh_ink_loss(&mut self, n: &Node) {
+        if self.plain_rgb {
+            return;
+        }
         if n.extras().mesh_ink_sources.as_ref().is_some_and(|sources| {
             sources.iter().any(|(_, name)| {
                 name.as_deref().is_some_and(|name| name == vectorcraft_color::swatch::REGISTRATION || self.doc.swatch(name).is_some_and(|w| w.spot))
@@ -1176,10 +1235,11 @@ impl Exporter<'_> {
     /// inks ([`Self::perceptual_spot`]), a conic gradient that can't be a sweep shading (in
     /// PDF/A, or with more than [`super::paint::MAX_SWEEP_STOPS`] stops), a diamond gradient
     /// (four linear gradients, [`Self::diamond`]), or a linear or radial gradient that repeats or
-    /// reflects (its stops repeated over the area, [`Self::padded`])?
+    /// reflects (its stops repeated over the area, [`Self::padded`])? A missing pattern is one on a
+    /// separation's plate, where [`Self::area`] draws nothing for it: its gray would be plate ink.
     pub(super) fn area_paint(&self, p: &Paint, fill: bool) -> bool {
         match p {
-            Paint::Pattern { pattern, .. } => self.doc.pattern(pattern).is_some(),
+            Paint::Pattern { pattern, .. } => self.brush_plate.is_some() || self.doc.pattern(pattern).is_some(),
             Paint::Gradient(g) => {
                 let sweep_unwritable = || !self.sweeps || g.gradient.expanded().nth(super::paint::MAX_SWEEP_STOPS).is_some();
                 (g.draws_as_pixels(fill) && !self.perceptual_spot(g, fill))
@@ -1246,8 +1306,9 @@ impl Exporter<'_> {
         }
     }
 
-    /// [`Self::area`] of pattern `name` placed by `at`. Pattern art may be painted with patterns
-    /// itself, so this is part of the walk that [`Self::measured_children`] describes.
+    /// [`Self::area`] of pattern `name` placed by `at`; nothing, with a warning, when it is missing.
+    /// Pattern art may be painted with patterns itself, so this is part of the walk that
+    /// [`Self::measured_children`] describes.
     #[inline(never)]
     fn pattern_area(
         &mut self,
@@ -1258,20 +1319,22 @@ impl Exporter<'_> {
         area: Rect,
         page: Rect,
     ) {
+        let doc = self.doc;
+        let Some(def) = doc.pattern(name) else {
+            self.warn("fills and strokes with a missing pattern are left out of plates");
+            return;
+        };
         if self.pattern_fill(s, clip, (name, at), (opacity, mode), page) {
             return;
         }
         let pushes = self.clip_area(s, clip, (opacity, mode), page);
-        let doc = self.doc;
-        if let Some(def) = doc.pattern(name) {
-            self.warn("pattern fills nested more than 4 patterns deep, or with tiles too large for PDF, are written as their tiles");
-            let tagging = std::mem::take(&mut self.tagging);
-            for inst in def.instances_in(at, area) {
-                self.node(s, &inst, area, true);
-            }
-            self.tagging = tagging;
-            self.tagging.spell_out();
+        self.warn("pattern fills nested more than 4 patterns deep, or with tiles too large for PDF, are written as their tiles");
+        let tagging = std::mem::take(&mut self.tagging);
+        for inst in def.instances_in(at, area) {
+            self.node(s, &inst, area, true);
         }
+        self.tagging = tagging;
+        self.tagging.spell_out();
         for _ in 0..pushes {
             s.pop();
         }
@@ -1335,6 +1398,54 @@ impl Exporter<'_> {
         });
     }
 
+    /// Paint character stroke `st` of the glyphs `bp`, whose text space `text_xf` places, in a space
+    /// enlarged to about the size the stroke is shown at ([`stroke::enlarged_for_writer`]).
+    /// `bounds` places its unplaced gradients. False, with nothing painted, for a stroke that
+    /// [`Self::stroke`] writes in text space.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn enlarged_stroke(
+        &mut self,
+        s: &mut Surface,
+        bp: &BezPath,
+        st: &StrokeLayer,
+        page: Rect,
+        bounds: Rect,
+        overprint: PaintOverprint,
+        text_xf: Affine,
+    ) -> bool {
+        let area = self.area_paint(&st.paint, false) && st.path_gradient().is_none();
+        let Some((enlarged, region)) = stroke::enlarged_for_writer(bp, FillRule::NonZero, st, text_xf, area) else { return false };
+        let (bp, st) = (&enlarged.path, &enlarged.stroke);
+        // Tiles written one by one take only their placement from the paint's transform, so enlarging
+        // it would thin the strokes in them.
+        if let Paint::Pattern { pattern, xf } = &st.paint
+            && self.doc.pattern(pattern).is_some_and(|def| !super::paint::writes_tiling(def, *xf, self.pattern_depth))
+        {
+            return false;
+        }
+        let bounds = Affine::scale(enlarged.scale).transform_rect_bbox(bounds);
+        let space = text_xf * Affine::scale(enlarged.scale.recip());
+        let transform = xf(space);
+        let Some(region) = region else {
+            s.push_transform(&transform);
+            let path = to_path(s, bp);
+            s.pop();
+            let Some(path) = path else { return false };
+            enlarged.outlined(|| {
+                self.stroke(s, (bp, None), &path, FillRule::NonZero, st, page, bounds, overprint, Some(&transform));
+            });
+            return true;
+        };
+        // The page in the enlarged space. A transform that draws nothing has none.
+        let page = if space.determinant().abs() > 0.0 { space.inverse().transform_rect_bbox(page) } else { page };
+        overprint.draw_non_contour(self, s, &st.paint, |ex, s| {
+            s.push_transform(&transform);
+            ex.stroke_area(s, bp, FillRule::NonZero, st, bounds, overprint, page, Some(region));
+            s.pop();
+        });
+        true
+    }
+
     fn contour_stroke_left_out(&mut self) {
         if let Some(incomplete) = &mut self.image_left_out {
             *incomplete = true;
@@ -1344,8 +1455,19 @@ impl Exporter<'_> {
         }
     }
 
+    /// Paint the area of stroke `st` along `bp`: `outlined`, when the caller has it.
     #[allow(clippy::too_many_arguments)]
-    fn stroke_area(&mut self, s: &mut Surface, bp: &BezPath, rule: FillRule, st: &StrokeLayer, bounds: Rect, overprint: PaintOverprint, page: Rect) {
+    fn stroke_area(
+        &mut self,
+        s: &mut Surface,
+        bp: &BezPath,
+        rule: FillRule,
+        st: &StrokeLayer,
+        bounds: Rect,
+        overprint: PaintOverprint,
+        page: Rect,
+        outlined: Option<craft_geom::PathData>,
+    ) {
         // The area the stroke paints (dashes, caps, joins, profile, arrowheads, alignment), as
         // Outline Stroke makes it, painted with the pattern's tiles or the gradient's image (a
         // gradient along or across the stroke is written as slices below).
@@ -1360,7 +1482,9 @@ impl Exporter<'_> {
         } else {
             false
         };
-        let region = if contour {
+        let region = if let Some(region) = outlined {
+            region
+        } else if contour {
             match stroke::contour_region(&geometry, rule, st, 0.0) {
                 Ok(region) => region,
                 Err(_) => {
@@ -1405,7 +1529,7 @@ impl Exporter<'_> {
         page: Rect,
     ) {
         if self.area_paint(&st.paint, false) && st.path_gradient().is_none() {
-            self.stroke_area(s, bp, r, st, bounds, overprint, page);
+            self.stroke_area(s, bp, r, st, bounds, overprint, page, None);
             return;
         }
         let Some(paint) = self.paint(s, &st.paint, st.paint_bounds(bounds)) else { return };
@@ -1585,6 +1709,37 @@ impl Exporter<'_> {
         }
         pushes
     }
+}
+
+/// How often [`ink_mixed_mesh`] halves the patches of a mesh.
+const INK_HALVINGS: usize = 3;
+/// The most patches [`ink_mixed_mesh`] makes.
+const MAX_INK_PATCHES: u64 = 4096;
+
+/// `m` with its patches cut into smaller ones whose corners hold the mixed inks, for a file that
+/// mixes the corner colors in RGB where the canvas mixes CMYK ones in their inks. `None` for a
+/// mesh of other colors or of one color, and for one of too many patches to cut.
+fn ink_mixed_mesh(m: &vectorcraft_doc::live::GradientMesh) -> Option<vectorcraft_doc::live::GradientMesh> {
+    let cmyk = m.points.iter().all(|p| matches!(p.color, vectorcraft_color::Color::Cmyk { .. }));
+    if !cmyk || m.points.windows(2).all(|w| w[0].color == w[1].color) {
+        return None;
+    }
+    let mut fine = None;
+    for _ in 0..INK_HALVINGS {
+        let from = fine.as_ref().unwrap_or(m);
+        if u64::from(from.rows) * u64::from(from.cols) * 4 > MAX_INK_PATCHES {
+            break;
+        }
+        let mut cut = from.clone();
+        for r in (0..from.rows as usize).rev() {
+            cut.insert_row(r, 0.5);
+        }
+        for c in (0..from.cols as usize).rev() {
+            cut.insert_col(c, 0.5);
+        }
+        fine = Some(cut);
+    }
+    fine
 }
 
 /// Opens the blend mode and the transparency group `n` is drawn with (`container` when it is a
@@ -2047,6 +2202,34 @@ mod tests {
     use vectorcraft_doc::{Appearance, NodeId, Symbol, SymbolOverride};
 
     use super::*;
+
+    #[test]
+    fn a_cmyk_mesh_is_cut_into_patches_that_hold_its_mixed_inks() {
+        use vectorcraft_color::Color;
+        use vectorcraft_doc::live::{GradientMesh, MeshAppearance};
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 80.0, 80.0));
+        let mesh = |size: u32, right: Color| {
+            let mut m = GradientMesh::for_path(&square, size, size, Color::cmyk(1.0, 0.0, 0.0, 0.0), MeshAppearance::Flat, 0.0).unwrap();
+            let last = m.idx(0, size as usize);
+            m.points[last].color = right;
+            let last = m.idx(size as usize, size as usize);
+            m.points[last].color = right;
+            m
+        };
+        let yellow = Color::cmyk(0.0, 0.0, 1.0, 0.0);
+        let cut = ink_mixed_mesh(&mesh(1, yellow)).unwrap();
+        assert_eq!((cut.rows, cut.cols, cut.is_valid()), (8, 8, true));
+        let middle = &cut.points[cut.idx(4, 4)];
+        assert!((middle.p - craft_geom::Point::new(40.0, 40.0)).hypot() < 1e-6, "{:?}", middle.p);
+        let Color::Cmyk { c, m, y, k } = middle.color else { panic!("{:?}", middle.color) };
+        assert!((c - 0.5).abs() < 1e-3 && (y - 0.5).abs() < 1e-3 && m == 0.0 && k == 0.0, "{:?}", middle.color);
+        // One color, RGB colors and a mesh of many patches are written as they are.
+        assert!(ink_mixed_mesh(&mesh(1, Color::cmyk(1.0, 0.0, 0.0, 0.0))).is_none());
+        assert!(ink_mixed_mesh(&mesh(1, Color::rgb(1.0, 0.0, 0.0))).is_none());
+        assert!(ink_mixed_mesh(&mesh(40, yellow)).is_none());
+        // A mesh halfway to the limit is cut fewer times.
+        assert_eq!(ink_mixed_mesh(&mesh(20, yellow)).unwrap().rows, 40);
+    }
 
     #[test]
     fn overprinting_brush_stamps_share_the_pdf_symbol_limit() {

@@ -1,5 +1,6 @@
 use craft_geom::Shape;
 use vectorcraft_color::BlendMode;
+use vectorcraft_doc::SeriesStrokeStyle;
 use vectorcraft_doc::swatches::walk_with_masks;
 
 use super::axis::radar_axis;
@@ -32,6 +33,23 @@ pub(super) fn series_marks(g: &GraphSpec, i: usize, series_fill: bool, stroke: P
     let stroke = slot.and_then(|p| p.stroke.clone()).unwrap_or(stroke);
     let width = if slot.is_some_and(|p| p.stroke.is_some()) { slot.and_then(|p| p.stroke_width).unwrap_or(width) } else { width };
     (fill, stroke, width)
+}
+
+/// The caps, joins, miter limit and dashes series `i` keeps with its stroke, as its marks are drawn with them
+/// ([`vectorcraft_doc::SeriesPaint::stroke_style`]). `None` when it keeps no stroke or only the default ones.
+pub(super) fn series_stroke_style(g: &GraphSpec, i: usize) -> Option<&SeriesStrokeStyle> {
+    g.series_paints.get(i).filter(|p| p.stroke.is_some())?.stroke_style.as_ref()
+}
+
+/// Give the stroke of `n`, a path drawn for a series, the series' kept `style`. Other art, such as a graph design, keeps
+/// its own strokes.
+pub(super) fn style_series_path(style: &SeriesStrokeStyle, n: &mut Arc<Node>) {
+    if !matches!(n.kind, NodeKind::Path { .. }) || n.appearance.stroke().is_none() {
+        return;
+    }
+    if let Some(st) = Arc::make_mut(n).appearance.stroke_mut() {
+        style.apply(st);
+    }
 }
 
 /// The paths directly inside series `i`'s group (`items`) with the series' kept fill and stroke opacity and blend mode on
@@ -220,12 +238,21 @@ pub(crate) fn shown_paint(node: &Node, fill: bool) -> (Paint, f64) {
     }
 }
 
-/// Copy the paint of the topmost visible fill (`true`) or stroke (`false`), and a stroke's weight, of generated series
-/// art just edited (`edited`: each object with the kind of row, later entries replacing earlier ones) into that series'
-/// fill or stroke; art left without such a row keeps no paint. Gradients, patterns and swatch links are kept as
-/// [`Paint`], not reduced to a solid color. A series that draws Filled Lines bands stores no stroke: its
-/// bands keep their own outline. Called inside the same document edit, so both undo together. Returns whether a series'
-/// captured fill or stroke changed.
+/// The caps, joins, miter limit and dashes of the topmost visible stroke of `node`, as a graph keeps them for a series:
+/// `None` for the default ones, for a stroke without paint and without such a stroke.
+pub(crate) fn shown_stroke_style(node: &Node) -> Option<SeriesStrokeStyle> {
+    match node.appearance.items.iter().rev().find(|it| !it.is_fill() && it.visible()) {
+        Some(vectorcraft_doc::AppearanceItem::Stroke(st)) if !st.paint.is_none() => SeriesStrokeStyle::of(st),
+        _ => None,
+    }
+}
+
+/// Copy the paint of the topmost visible fill (`true`) or stroke (`false`), and a stroke's weight, caps, joins, miter
+/// limit and dashes, of generated series art just edited (`edited`: each object with the kind of row, later entries
+/// replacing earlier ones) into that series' fill or stroke; art left without such a row keeps no paint. Gradients,
+/// patterns and swatch links are kept as [`Paint`], not reduced to a solid color. A series that draws Filled Lines bands
+/// stores no stroke: its bands keep their own outline. Called inside the same document edit, so both undo together.
+/// Returns whether a series' captured fill or stroke changed.
 pub(crate) fn capture_series_top_paints(doc: &mut Document, edited: &[(NodeId, bool)]) -> bool {
     if edited.is_empty() {
         return false;
@@ -259,7 +286,8 @@ pub(crate) fn capture_series_top_paints(doc: &mut Document, edited: &[(NodeId, b
         };
         let (paint, width) = shown_paint(node, *fill);
         let width = (!*fill).then_some(width);
-        captures.push((r.graph, r.index, *fill, paint, width, paint_box(node, width)));
+        let style = if *fill { None } else { shown_stroke_style(node) };
+        captures.push(Capture { graph: r.graph, index: r.index, fill: *fill, paint, width, style, from: paint_box(node, width) });
     }
     store_series_paints(doc, captures)
 }
@@ -425,15 +453,24 @@ pub(super) fn with_series_gradients(g: &GraphSpec, i: usize, mut items: Vec<Arc<
     items
 }
 
-/// A paint taken from a series mark: graph, series index, fill or stroke, paint, stroke weight and the mark's
-/// [`paint_box`].
-type Capture = (NodeId, usize, bool, Paint, Option<f64>, Option<Rect>);
+/// A paint taken from a mark of series `index` of a graph: its fill's (`fill`), or its stroke's with the stroke's weight
+/// and [`shown_stroke_style`].
+struct Capture {
+    graph: NodeId,
+    index: usize,
+    fill: bool,
+    paint: Paint,
+    width: Option<f64>,
+    style: Option<SeriesStrokeStyle>,
+    /// The mark's [`paint_box`].
+    from: Option<Rect>,
+}
 
 /// Store each capture in its series; a gradient is kept relative to the unit box ([`unit_box_paint`]). Returns whether a
 /// series' captured fill or stroke differs from what the graph stored before the first capture.
 fn store_series_paints(doc: &mut Document, captures: Vec<Capture>) -> bool {
     let mut before = SeriesPaintsBefore::new();
-    for (graph, index, fill, paint, width, from) in captures {
+    for Capture { graph, index, fill, paint, width, style, from } in captures {
         let Some(spec) = doc.node_mut(graph).and_then(|n| n.extras_if_any().and_then(|e| e.graph.as_deref_mut())) else { continue };
         before.entry(graph).or_insert_with(|| spec.series_paints.clone());
         // `index` is below the graph's series count (`series_members`).
@@ -449,10 +486,12 @@ fn store_series_paints(doc: &mut Document, captures: Vec<Capture>) -> bool {
                 (slot.fill, slot.fill_unit_box) = (Some(paint), unit);
             }
         } else {
+            // A stroke drawn on the marks replaces the empty one the series' line had.
+            slot.no_line &= paint.is_none();
             if !drawn {
                 (slot.stroke, slot.stroke_unit_box) = (Some(paint), unit);
             }
-            slot.stroke_width = width;
+            (slot.stroke_width, slot.stroke_style) = (width, style);
         }
     }
     settle_series_paints(doc, before)
