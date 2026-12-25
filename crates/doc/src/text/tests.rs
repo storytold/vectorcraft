@@ -514,7 +514,7 @@ fn a_character_styles_null_miter_limit_becomes_the_largest() {
     use serde_json::{Value, json};
     let mut d = crate::Document::new(100.0, 100.0);
     for attrs in [json!({"stroke_miter_limit": null, "leading": null}), json!({"stroke_miter_limit": 4.0}), json!({"size": 12.0})] {
-        d.char_styles.push(TextStyleDef { name: "Inked".into(), attrs: attrs.as_object().cloned().unwrap() });
+        d.char_styles.push(TextStyleDef::new("Inked", attrs.as_object().cloned().unwrap()));
     }
     d.keep_values_in_range();
     let limits: Vec<Option<f64>> = d.char_styles.iter().map(|s| s.attrs.get("stroke_miter_limit").and_then(Value::as_f64)).collect();

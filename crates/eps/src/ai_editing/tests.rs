@@ -9105,7 +9105,7 @@ fn in_paragraph_styles(size: (f64, f64), styles: &[(&str, serde_json::Value)], p
     let mut doc = Document::new(size.0, size.1);
     doc.para_styles = styles
         .iter()
-        .map(|(name, attrs)| vectorcraft_doc::TextStyleDef { name: name.to_string(), attrs: attrs.as_object().unwrap().clone() })
+        .map(|(name, attrs)| vectorcraft_doc::TextStyleDef::new(name.to_string(), attrs.as_object().unwrap().clone()))
         .collect::<Vec<_>>()
         .into();
     let lines: Vec<String> = (0..paras.len()).map(|i| format!("Line {i}")).collect();
@@ -9599,7 +9599,7 @@ fn patterned_type_in_a_patterned_character_style_keeps_its_pattern_and_style() {
     let dots = patterned("Dots", Affine::translate((3.0, 7.0)));
     let mut doc = named_patterns(&["Dots"], vec![]);
     let attrs = json!({"fill": dots, "stroke": dots, "tracking": 5.0});
-    doc.char_styles = vec![vectorcraft_doc::TextStyleDef { name: "Body".into(), attrs: attrs.as_object().unwrap().clone() }].into();
+    doc.char_styles = vec![vectorcraft_doc::TextStyleDef::new("Body", attrs.as_object().unwrap().clone())].into();
     let run =
         vectorcraft_doc::CharStyle { style_name: Some("Body".into()), fill: dots.clone(), stroke: dots, tracking: 5.0, ..style(24.0, Color::BLACK) };
     let n = text_node(&mut doc, vectorcraft_doc::TextObject::point(craft_geom::Point::new(20.0, 80.0), "Dots", run));
