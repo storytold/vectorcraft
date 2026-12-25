@@ -406,8 +406,10 @@ pub struct Renderer {
     /// allocation (not its contents) alive.
     three_d_bounds: PtrMap<usize, ThreeDArt>,
     /// By the art's address, the art made with one of its object's Transform effects left out past
-    /// the effect budget, held weakly, and the object's raster effects as they are drawn around it
-    /// ([`effects::drawn_outer_effects`]). Entries whose art is gone go when another is added.
+    /// the effect budget, or of a 3D effect whose copies carry the object's raster effects, held
+    /// weakly, and the object's raster effects as they are drawn around it
+    /// ([`effects::drawn_outer_effects`], [`effects::finish_solids`]). Entries whose art is gone go
+    /// when another is added.
     drawn_effects: PtrMap<usize, (std::sync::Weak<Node>, Vec<vectorcraft_doc::Effect>)>,
     /// How many entries `three_d_bounds` kept when it last let go of the art no longer held: it
     /// does so again when it holds twice as many.
