@@ -171,8 +171,11 @@ fn compound_shape_area(n: &Node, limits: &mut ShapeLimits) -> Option<PathData> {
             return None;
         }
         segments += 1 + path.subpaths.iter().map(|s| s.segment_count()).sum::<usize>();
-        parts.push((path, rule));
-        modes.push(c.extras().shape_mode);
+        // A member without points takes no part, and does not start the area.
+        if !path.is_empty() {
+            parts.push((path, rule));
+            modes.push(c.extras().shape_mode);
+        }
         if pairs(segments) > limits.room || pairs(parts.len()) > MAX_SHAPE_PAIRS {
             return None;
         }
@@ -914,6 +917,24 @@ mod tests {
             let b = path.bounds().expect("an area");
             let off = [b.x0 - x0, b.x1 - x1, b.y0, b.y1 - 10.0, craft_pathops::area(path, FillRule::NonZero) - area];
             assert!(off.iter().fold(0.0, |m: f64, v: &f64| m.max(v.abs())) < 1e-6, "{mode:?}: {off:?}");
+        }
+    }
+
+    /// A member without points takes no part in the area, under another member or over it.
+    #[test]
+    fn a_compound_shape_at_the_cap_leaves_out_a_member_without_points() {
+        let empty = || Node::path(NodeId(702), PathData::default(), Default::default());
+        for (mode, at) in [(ShapeMode::Intersect, 1), (ShapeMode::Subtract, 0)] {
+            let mut bar = bar(701, 0.0, 10.0);
+            bar.extras_mut().shape_mode = mode;
+            let mut members = vec![bar];
+            members.insert(at, empty());
+            members[at].extras_mut().shape_mode = mode;
+            let d = in_group_at_cap(compound_shape(members));
+            assert_eq!(held(&d), [700], "{mode:?}");
+            let kept = d.node(NodeId(700)).expect("the shape stays");
+            let area = craft_pathops::area(kept.path_data().expect("one path"), FillRule::NonZero).abs();
+            assert!((area - 100.0).abs() < 1e-6, "{mode:?}: {area}");
         }
     }
 

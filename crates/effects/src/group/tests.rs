@@ -6787,16 +6787,27 @@ fn a_collapsed_member_with_point_free_leaves_takes_part_without_area() {
 }
 
 /// A member of a compound shape that only has paths without points takes no part, alone or in an
-/// Intertwine. One that its effect shrinks to nothing takes part without area.
+/// Intertwine. One that its effect shrinks to nothing takes part without area, and so does a compound
+/// shape whose members leave none.
 #[test]
 fn a_member_without_points_takes_no_part_in_a_compound_shape() {
     let empty = || Arc::new(Node::path(NodeId(2), PathData::default(), black()));
     let woven = |member| Arc::new(Node::new(NodeId(11), NodeKind::Intertwine { children: vec![member] }));
     let gone = sq_with_fill_effect(2, 0.0, effect("path.offsetPath", serde_json::json!({"offset": -10})));
     let gone = Arc::new(with_effect(Node::group(NodeId(12), vec![gone]), effect("pathfinder.add", serde_json::json!({}))));
-    for (what, mut member, want) in
-        [("a path", empty(), 100.0), ("an Intertwine", woven(empty()), 100.0), ("an Intertwine shrunk to nothing", woven(gone), 0.0)]
-    {
+    let shape_of = |mut front: Arc<Node>| {
+        Arc::make_mut(&mut front).extras_mut().shape_mode = ShapeMode::Intersect;
+        let mut shape = Node::group(NodeId(13), vec![sq(14, 0.0, Color::BLACK), front]);
+        shape.extras_mut().compound_shape = true;
+        Arc::new(shape)
+    };
+    for (what, mut member, want) in [
+        ("a path", empty(), 100.0),
+        ("an Intertwine", woven(empty()), 100.0),
+        ("an Intertwine shrunk to nothing", woven(gone), 0.0),
+        ("a compound shape without area", shape_of(sq(15, 50.0, Color::BLACK)), 0.0),
+        ("a compound shape beside a path without points", shape_of(empty()), 100.0),
+    ] {
         Arc::make_mut(&mut member).extras_mut().shape_mode = ShapeMode::Intersect;
         let mut shape = Node::group(NodeId(10), vec![sq(1, 0.0, Color::BLACK), member]);
         shape.extras_mut().compound_shape = true;

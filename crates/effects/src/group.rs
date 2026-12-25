@@ -1002,8 +1002,9 @@ fn compound_shape_area_in(doc: Option<&Document>, n: &Node, hook: Option<Outline
     for c in n.children()? {
         let before = all.len();
         leaves(doc, c, hook, nodes, &mut all);
-        // A member that only gives paths without points takes no part ([`takes_part`]).
-        if all.iter().skip(before).all(|l| has_no_points(l) && !is_empty_operand(l)) {
+        // A member that only gives paths without points takes no part ([`takes_part`]). A compound shape whose
+        // members leave no area has points, and takes part without area.
+        if all.iter().skip(before).all(|l| has_no_points(l) && !is_empty_operand(l)) && !has_visible_geometry(doc, c, hook, nodes, false) {
             all.truncate(before);
         } else {
             members.push((shape_op(c.extras().shape_mode), all.len() - before));
