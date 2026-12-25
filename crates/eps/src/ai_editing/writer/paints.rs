@@ -13,7 +13,7 @@ use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientSt
 use vectorcraft_doc::pattern::MAX_TILE_DEPTH;
 use vectorcraft_doc::{AppearanceItem, Document, FillLayer, Node, NodeKind, PatternDef, StrokeLayer, SymbolBoxes, TileType};
 
-use super::folds::{Fold, TileForm};
+use super::folds::{Fold, NestedForm, TileForm};
 use super::{MAX_NEST, Writer, Xy};
 use crate::ai_ops::{self, average, unit};
 use crate::gradient_key::gradient_key;
@@ -712,7 +712,7 @@ impl Writer<'_> {
     /// What pattern `name`'s definition holds and how deep its tiles nest ([`tile_levels`]); `None`
     /// when neither its tile nor one period of its tiling can be the definition's. Worked out once
     /// for each pattern.
-    fn tile_form(&self, name: &str) -> Option<(TileForm, u32)> {
+    fn tile_form(&self, name: &str) -> NestedForm {
         let mut checked = self.pattern_forms.borrow_mut();
         let forms = checked.entry(std::ptr::from_ref(self.doc)).or_default();
         if let Some(&form) = forms.get(name) {

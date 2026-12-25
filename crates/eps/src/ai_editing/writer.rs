@@ -359,10 +359,9 @@ pub(super) struct Writer<'a> {
     next_gradient: u64,
     /// The pattern definitions written, each after those its art uses.
     patterns: paints::PatternDefs,
-    /// What each pattern's definition holds and how deep its tiles nest ([`paints::tile_levels`]), by
-    /// document and pattern name (`None`: it can't be defined). Symbol definitions can temporarily
-    /// use a different document ([`Self::define_symbol`]).
-    pattern_forms: RefCell<HashMap<*const Document, HashMap<String, Option<(folds::TileForm, u32)>>>>,
+    /// What each pattern's definition holds and how deep its tiles nest, by document and pattern name.
+    /// Symbol definitions can temporarily use a different document ([`Self::define_symbol`]).
+    pattern_forms: RefCell<HashMap<*const Document, HashMap<String, folds::NestedForm>>>,
     /// The patterns whose definitions are being written.
     defining: Vec<String>,
     /// Writing the palette: the definitions it adds are for its swatches only.
