@@ -476,8 +476,8 @@ impl Refused {
 const MAX_LINK_RETRIES: usize = 8;
 
 /// Bake and write the editing data, retrying with type outlined if needed. Whether no art was left
-/// out for the object limit comes with it, apart from the patterns only graphic styles use. Graphic
-/// styles with pattern fills whose names are in `refused` are left out. When such a style has no
+/// out for the limits on objects and image data comes with it, apart from the patterns only graphic
+/// styles use. Graphic styles with pattern fills whose names are in `refused` are left out. When such a style has no
 /// room and a later one of its name that an object is linked to is written in its place, the data is
 /// written again with the name refused, so that the object keeps its link. When art was left out and
 /// objects were written with styles that the list then has no place for, the data is written again
@@ -592,7 +592,7 @@ fn export_held_inner(
         if again_whole {
             // Why the styles refused are left out. Without the links to styles past the list, what is
             // written again gives its own reasons.
-            for limit in [writer::OBJECT_LIMIT, writer::SYMBOL_LIMIT] {
+            for limit in writer::SAVE_LIMITS {
                 if whole && w.warnings.iter().any(|x| x == limit) && !out.warnings.iter().any(|x| x == limit) {
                     out.warnings.push(limit.to_string());
                 }

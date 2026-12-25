@@ -1116,7 +1116,7 @@ impl Writer<'_> {
     /// The style text of graphic style `g`, `None` when the reader wouldn't read it as it is. The
     /// definitions only the panel's styles use are written with those only the palette uses. A style
     /// that isn't written leaves no definition behind, no objects counted for one and no warning but
-    /// the object limit's and the symbol art limit's ([`Self::definitions_rollback`]).
+    /// those of the limits art was left out for ([`Self::definitions_rollback`]).
     fn panel_text(&mut self, g: &GraphicStyle) -> Option<String> {
         let mark = self.definitions_mark();
         let was = std::mem::replace(&mut self.in_palette, true);

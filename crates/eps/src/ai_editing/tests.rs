@@ -13657,11 +13657,9 @@ fn a_graphic_style_with_a_brick_pattern_keeps_its_place() {
 fn graphic_styles_with_gradients_and_patterns_the_data_cant_hold_are_left_out() {
     let mut doc = Document::new(200.0, 100.0);
     let grid = dots(&mut doc, "Dots");
-    // A tile whose height the file rounds to nothing.
-    let line = square(&mut doc, Rect::new(1.0, 0.00001, 5.0, 0.00003), Color::BLACK);
-    let thin =
-        vectorcraft_doc::PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 0.00004), ..vectorcraft_doc::PatternDef::new("Thin", vec![Arc::new(line)]) };
-    doc.patterns.extend([grid, thin]);
+    // Neither its tile nor one repeat of its tiles holds art.
+    let bare = vectorcraft_doc::PatternDef { art: vec![], ..dots(&mut doc, "Bare") };
+    doc.patterns.extend([grid, bare]);
     let kept = vectorcraft_doc::GraphicStyle::new("Kept", Appearance::basic(black_fill(), Paint::None, 0.0));
     *doc.graphic_styles = vec![kept.clone()];
     let base = export_ai_editing(&doc, &opts()).unwrap();
@@ -13700,7 +13698,7 @@ fn graphic_styles_with_gradients_and_patterns_the_data_cant_hold_are_left_out() 
         ("a pattern the document doesn't have under a gradient", over_missing),
         ("a gradient stroke", Appearance::basic(black_fill(), graded(GradientKind::Linear), 2.0)),
         ("a pattern stroke", Appearance::basic(black_fill(), pattern("Dots"), 2.0)),
-        ("a pattern whose tile has no height as written", filled(pattern("Thin"))),
+        ("a pattern without art", filled(pattern("Bare"))),
         ("a pattern the document doesn't have", filled(pattern("Missing"))),
         ("a pattern under Scribble", scribbled),
     ] {
@@ -13794,6 +13792,37 @@ fn a_graphic_style_left_out_for_its_second_pattern_gives_back_the_room_of_its_fi
     let (back, _) = crate::ai_alone(&out.program).unwrap();
     let names: Vec<String> = back.graphic_styles.iter().map(|g| g.name.clone()).collect();
     assert_eq!(names, ["Plain", "Later"]);
+}
+
+/// A graphic style whose pattern's images go past the limit on image data is left out, and the save
+/// gives that limit as the reason, not the object limit: also where the data is written again for the
+/// link of an object to a later style of its name.
+#[test]
+fn a_graphic_style_whose_pattern_goes_past_the_image_data_limit_says_so() {
+    let mut doc = overlapping_images(seeded_png(6, (7, 7)), 0);
+    let style = |id: u32, paint: Paint| {
+        let ap = Appearance::basic(paint, Paint::None, 0.0);
+        vectorcraft_doc::GraphicStyle { id, ..vectorcraft_doc::GraphicStyle::new("Twin", ap) }
+    };
+    let woven = || style(8, Paint::Pattern { pattern: "Weave".into(), xf: Affine::IDENTITY });
+    let mut n = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 40.0)), Appearance::basic(black_fill(), Paint::None, 0.0));
+    n.extras_mut().graphic_style = Some(9);
+    put(&mut doc, n);
+    // The definition holds four copies of 147 bytes after a line end.
+    for (limit, fits) in [(4 * 149, true), (4 * 149 - 1, false)] {
+        for later in [false, true] {
+            *doc.graphic_styles = std::iter::once(woven()).chain(later.then(|| style(9, black_fill()))).collect();
+            let was = writer::IMAGE_DATA_LIMIT.with(|l| l.replace(limit));
+            let (out, back) = (export_ai_editing(&doc, &opts()).unwrap(), read_back(&doc));
+            writer::IMAGE_DATA_LIMIT.with(|l| l.set(was));
+            let warned = |w: &str| out.warnings.iter().any(|x| x == w);
+            assert_eq!(warned(writer::IMAGE_DATA), !fits, "{limit} {later}: {:?}", out.warnings);
+            assert!(!warned(writer::OBJECT_LIMIT), "{limit} {later}: {:?}", out.warnings);
+            assert_eq!(back.pattern("Weave").is_some(), fits, "{limit} {later}");
+            let linked = linked_style(&back, &back.layers[0].children().unwrap()[0]);
+            assert_eq!(linked, (later && !fits).then_some("Twin"), "{limit} {later}");
+        }
+    }
 }
 
 /// A graphic style written because the pattern-filled one of its name before it has no room keeps the

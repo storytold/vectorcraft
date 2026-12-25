@@ -13,7 +13,7 @@ use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientSt
 use vectorcraft_doc::{AppearanceItem, Document, FillLayer, Node, NodeKind, PatternDef, StrokeLayer, SymbolBoxes, TileType};
 
 use super::folds::{Fold, TileForm};
-use super::{Charges, MAX_NEST, OBJECT_LIMIT, Writer, Xy};
+use super::{Charges, MAX_NEST, SAVE_LIMITS, Writer, Xy};
 use crate::ai_ops::{self, average, unit};
 use crate::gradient_key::gradient_key;
 use crate::ps;
@@ -436,11 +436,10 @@ impl Writer<'_> {
 
     /// The gradient and pattern definitions as they were at `mark` ([`Self::definitions_mark`]): those
     /// written since are taken back with the objects counted for them, the art styles their tiles'
-    /// masks name and the warnings given since, apart from the object limit's and the symbol art
-    /// limit's when they left art out.
+    /// masks name and the warnings given since, apart from those of the limits art was left out for
+    /// ([`SAVE_LIMITS`]).
     pub(super) fn definitions_rollback(&mut self, mark: DefinitionsMark) {
-        let limited = self.left_out_since(mark.charges);
-        let symbols_limited = self.symbols_left_out != mark.charges.symbols_left_out;
+        let limits = SAVE_LIMITS.map(|limit| self.warnings.iter().skip(mark.warnings).any(|w| w == limit).then_some(limit));
         let removed = self.patterns.truncate(mark.patterns);
         // No definition written since `mark` stays: nothing it was charged is kept. A tile's art
         // defines no symbol here. Styles with pattern fills are written after [`Self::symbols`], which
@@ -456,11 +455,8 @@ impl Writer<'_> {
         self.styles.truncate(mark.styles);
         self.gradient_rollback(mark.gradients);
         self.warnings.truncate(mark.warnings);
-        if limited {
-            self.warn(OBJECT_LIMIT);
-        }
-        if symbols_limited {
-            self.warn(super::SYMBOL_LIMIT);
+        for limit in limits.into_iter().flatten() {
+            self.warn(limit);
         }
     }
 
