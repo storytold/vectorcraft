@@ -306,6 +306,7 @@ fn count_cubics(items: &[Item]) -> usize {
         .map(|item| match item {
             Item::Group(kids) => count_cubics(kids),
             Item::ClipGroup { clip, children } => path_cubics(clip) + count_cubics(children),
+            Item::Blend { ends, .. } => count_cubics(&ends[..]),
             Item::Path(path) | Item::Compound(path) => path_cubics(path),
             Item::Text(_) | Item::Image(_) => 0,
         })
@@ -318,6 +319,7 @@ fn count_paths(items: &[Item]) -> usize {
         .map(|item| match item {
             Item::Path(_) => 1,
             Item::Group(kids) | Item::ClipGroup { children: kids, .. } => count_paths(kids),
+            Item::Blend { ends, .. } => count_paths(&ends[..]),
             Item::Compound(_) | Item::Text(_) | Item::Image(_) => 0,
         })
         .sum()
@@ -546,6 +548,7 @@ fn has_path(items: &[Item]) -> bool {
     items.iter().any(|item| match item {
         Item::Path(_) => true,
         Item::Group(kids) | Item::ClipGroup { children: kids, .. } => has_path(kids),
+        Item::Blend { ends, .. } => has_path(&ends[..]),
         Item::Compound(_) | Item::Text(_) | Item::Image(_) => false,
     })
 }
@@ -699,6 +702,7 @@ fn text_of(doc: &crate::Document) -> String {
                     }
                 }
                 Item::Group(kids) | Item::ClipGroup { children: kids, .. } => walk(kids, out),
+                Item::Blend { ends, .. } => walk(&ends[..], out),
                 Item::Path(_) | Item::Compound(_) | Item::Image(_) => {}
             }
         }
@@ -828,12 +832,13 @@ fn a_blend_of_groups_opens_with_the_art_stored_after_it() {
             Item::Path(path) => path.subpaths[0].start,
             other => panic!("v{version}: {other:?}"),
         };
-        let [Item::Group(first), Item::Group(second), triangle] = doc.layers[0].items.as_slice() else { panic!("v{version}: {:?}", doc.layers) };
+        let [Item::Blend { ends, steps: 3 }, triangle] = doc.layers[0].items.as_slice() else { panic!("v{version}: {:?}", doc.layers) };
+        let [Item::Group(first), Item::Group(second)] = &**ends else { panic!("v{version}: {ends:?}") };
         let starts = |items: &[Item]| items.iter().map(start).collect::<Vec<_>>();
         assert_eq!(starts(first), [[10.0, 80.0], [10.0, 60.0]], "v{version}");
         assert_eq!(starts(second), [[100.0, 80.0], [100.0, 60.0]], "v{version}");
         assert_eq!(start(triangle), [0.0, 100.0], "v{version}");
-        assert_eq!(doc.warnings, ["blends were drawn without their steps (1)"], "v{version}");
+        assert!(doc.warnings.is_empty(), "v{version}: {:?}", doc.warnings);
     }
 }
 
