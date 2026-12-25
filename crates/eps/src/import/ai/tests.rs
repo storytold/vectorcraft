@@ -8942,6 +8942,8 @@ fn linked_clip_frames(clip: &Arc<Node>) -> Vec<vectorcraft_doc::NodeId> {
 }
 
 const MASK_NOT_CLIPPED: &str = "some type used as a mask in linked areas, wraparound text or a compound path doesn't clip";
+/// The warning when grouped paths in a compound path with type lose the opacity mask of their group.
+const PATHS_MASK_LEFT_OUT: &str = "some opacity masks of grouped paths in a compound path with type were left out";
 
 /// Area type in linked areas set in rendering mode 7 is one mask (§5.7, §15.5.3): its frames, still threaded, are one
 /// clipping path, a group in the first place of what it clips, directly in the clipping group, in a group of its own
@@ -9126,8 +9128,8 @@ fn legacy_linked_area_type_used_as_a_mask_clips_inside_many_clipping_paths() {
 }
 
 /// Type in a mask rendering mode that can't be a clipping path doesn't clip, with a warning: the type of wraparound text,
-/// type in a compound path, and area type with linked areas some of which are past the reader's limits, or in an opacity
-/// mask's art, through whose frames the story isn't laid out.
+/// and area type with linked areas that are in a compound path, some of which are past the reader's limits, or in an
+/// opacity mask's art, through whose frames the story isn't laid out.
 #[test]
 fn legacy_type_used_as_a_mask_that_cannot_clip_is_left_unclipped() {
     const WARNING: &str = MASK_NOT_CLIPPED;
@@ -9156,15 +9158,13 @@ fn legacy_type_used_as_a_mask_that_cannot_clip_is_left_unclipped() {
     let NodeKind::Group { children: wrap, clip: false } = &children[0].kind else { panic!("{:?}", children[0].kind) };
     assert!(matches!(wrap[0].kind, NodeKind::Text(_)) && wrap.len() == 2, "{wrap:?}");
     assert!(r.warnings.iter().any(|w| w == WARNING), "{:?}", r.warnings);
-    // A compound path: its type is no clipping subpath, and the compound path doesn't clip the group.
-    let r = legacy_read(&format!("q\n*u\n{}f\n{}*U\n{square}Q\n", rect_path(0.0, 0.0, 30.0, 30.0), point_type("7 Tr", "Hi")));
-    assert_eq!(unclipped_texts(&art(&r.doc)), 1);
-    assert!(r.warnings.iter().any(|w| w == WARNING), "{:?}", r.warnings);
-    // The same with the type in a group inside the compound path or the wraparound text.
-    let grouped = format!("u\n{}U\n", point_type("7 Tr", "Hi"));
-    let r = legacy_read(&format!("q\n*u\n{}f\n{grouped}*U\n{square}Q\n", rect_path(0.0, 0.0, 30.0, 30.0)));
-    assert_eq!(unclipped_texts(&art(&r.doc)), 1);
-    assert!(r.warnings.iter().any(|w| w == WARNING), "{:?}", r.warnings);
+    // Linked areas in a compound path, or in a group in one: the compound path doesn't clip the group.
+    for (open, close) in [("*u", "*U"), ("*u\nu", "U\n*U")] {
+        let r = legacy_read(&format!("q\n{open}\n{}f\n{linked}{close}\n{square}Q\n", rect_path(0.0, 0.0, 30.0, 30.0)));
+        assert_eq!(unclipped_texts(&art(&r.doc)), 2, "{open}");
+        assert!(r.warnings.iter().any(|w| w == WARNING), "{open}: {:?}", r.warnings);
+    }
+    // The type in a group inside the wraparound text.
     let grouped = format!("u\n{area}U\n");
     let r = legacy_read(&format!("q\n*w\n{grouped}{square}*W\nQ\n"));
     assert_eq!(unclipped_texts(&art(&r.doc)), 1);
@@ -9181,6 +9181,616 @@ fn legacy_type_used_as_a_mask_that_cannot_clip_is_left_unclipped() {
     let Some(m) = wrap.iter().find_map(|n| n.extras().mask.clone()) else { panic!("{wrap:?}") };
     let NodeKind::Group { children: in_mask, clip: true } = &m.art.kind else { panic!("{:?}", m.art.kind) };
     assert!(matches!(in_mask[0].kind, NodeKind::Text(_)) && in_mask.len() == 2, "{in_mask:?}");
+}
+
+/// The clipping path and the other children of the clipping group `n`.
+#[track_caller]
+fn clip_and_art(n: &Node) -> (&Arc<Node>, &[Arc<Node>]) {
+    let NodeKind::Group { children, clip: true } = &n.kind else { panic!("a clipping group: {:?}", n.kind) };
+    let Some(split) = children.split_first() else { panic!("an empty group") };
+    split
+}
+
+/// The text objects in `n`.
+fn texts_in(n: &Node) -> Vec<&Node> {
+    let mut texts = vec![];
+    n.walk(&mut |n| {
+        if matches!(n.kind, NodeKind::Text(_)) {
+            texts.push(n);
+        }
+    });
+    texts
+}
+
+/// Whether what `n` clips to covers `p`.
+fn covers(area: &Option<(kurbo::BezPath, craft_geom::FillRule)>, p: Point) -> bool {
+    area.as_ref().is_some_and(|(path, rule)| {
+        let winding = kurbo::Shape::winding(path, p);
+        if *rule == craft_geom::FillRule::EvenOdd { winding % 2 != 0 } else { winding != 0 }
+    })
+}
+
+/// Check that `clip`, made of type, covers the points of a 70 by 70 point grid that `inside` says: it gets whether the
+/// letters of the type cover the point, and the point. Points within 0.1 points of a letter's edge are left out. Returns
+/// how many points are in the letters and in the clip, in one of the two alone (the letters first), and in neither.
+#[track_caller]
+fn check_clip_area(clip: &Node, inside: impl Fn(bool, Point) -> bool) -> [usize; 4] {
+    let letters: Vec<_> = texts_in(clip).into_iter().map(vectorcraft_effects::clip_outline).collect();
+    let area = vectorcraft_effects::clip_outline(clip);
+    let in_letters = |p: Point| letters.iter().any(|l| covers(l, p));
+    let mut counts = [0; 4];
+    for (x, y) in (0..70).flat_map(|x| (0..70).map(move |y| (x, y))) {
+        let p = Point::new(f64::from(x) + 0.5, f64::from(y) + 0.5);
+        let lettered = in_letters(p);
+        if [(0.1, 0.0), (-0.1, 0.0), (0.0, 0.1), (0.0, -0.1)].iter().any(|d| in_letters(p + *d) != lettered) {
+            continue;
+        }
+        let clipped = covers(&area, p);
+        assert_eq!(clipped, inside(lettered, p), "{p:?}, in a letter: {lettered}");
+        counts[usize::from(!lettered) * 2 + usize::from(!clipped)] += 1;
+    }
+    counts
+}
+
+/// A rectangle (art space) as a clipping path, drawn clockwise on screen, against the letters of type, or, `with` them,
+/// counterclockwise.
+fn clip_rect([x0, y0, x1, y1]: [f64; 4], with: bool) -> String {
+    let path = if with { format!("{x0} {y0} m\n{x1} {y0} L\n{x1} {y1} L\n{x0} {y1} L\n{x0} {y0} L\n") } else { rect_path(x0, y0, x1, y1) };
+    format!("{path}h\nW\nn\n")
+}
+
+/// The sides of a rectangle, and whether it winds with the letters of type ([`clip_rect`]).
+type WoundRect = ([f64; 4], bool);
+
+/// Legacy type used as a mask in a compound path (§5.3.5, §5.6.2 and §5.7 of the version 7 specification) clips the
+/// clipping group with the compound path's paths, by its fill rule, and stays type. Under the nonzero winding number rule a
+/// path that winds against the letters cuts them.
+#[test]
+fn legacy_type_used_as_a_mask_in_a_compound_path_clips_with_its_paths() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let text = point_type("7 Tr\n/_Helvetica 40 Tf", "HO");
+    // Over the lower part of the letters, over their left part, and beside them, the last with a hole.
+    let (low, left, beside, hole) = ([5.0, 45.0, 65.0, 60.0], [5.0, 40.0, 25.0, 90.0], [5.0, 32.0, 60.0, 44.0], [10.0, 35.0, 50.0, 41.0]);
+    let cases: [(&str, &[WoundRect]); 7] = [
+        ("one path that cuts", &[(low, false)]),
+        ("one path that adds", &[(low, true)]),
+        ("no path", &[]),
+        ("a ring beside the letters", &[(beside, true), (hole, false)]),
+        ("two paths that cut", &[(low, false), (beside, false)]),
+        ("paths that wind both ways", &[(low, false), (left, true)]),
+        ("two paths over each other that cut", &[(low, false), (left, false)]),
+    ];
+    for (name, rects) in cases {
+        for even_odd in [false, true] {
+            for type_first in [false, true] {
+                let paths: String = rects.iter().map(|(r, with)| clip_rect(*r, *with)).collect();
+                let parts = if type_first { format!("{text}{paths}") } else { format!("{paths}{text}") };
+                let r = legacy_read(&format!("{} XR\nq\n*u\n{parts}*U\n{square}Q\n", u8::from(even_odd)));
+                let label = format!("{name}, even-odd {even_odd}, type first {type_first}");
+                assert_eq!(r.warnings, Vec::<String>::new(), "{label}");
+                let a = art(&r.doc);
+                let (clip, rest) = clip_and_art(&a[0]);
+                assert!(matches!(rest, [n] if matches!(n.kind, NodeKind::Path { clipping: false, .. })), "{label}: {rest:?}");
+                assert_eq!(texts_in(clip).len(), 1, "{label}: {clip:?}");
+                let [both, letters, clipped, neither] = check_clip_area(clip, |lettered, p| {
+                    // The document has y down from the top of the artboard.
+                    let over = |[x0, y0, x1, y1]: [f64; 4]| (x0..x1).contains(&p.x) && (y0..y1).contains(&(100.0 - p.y));
+                    let windings = rects.iter().filter(|(r, _)| over(*r)).map(|(_, with)| if *with { 1 } else { -1 });
+                    let winding = i32::from(lettered) + windings.sum::<i32>();
+                    if even_odd { winding % 2 != 0 } else { winding != 0 }
+                });
+                assert!(both > 0 && neither > 0, "{label}: {both} {neither}");
+                assert_eq!(clipped > 0, !rects.is_empty(), "{label}");
+                let cuts = rects.iter().any(|(r, with)| (even_odd || !*with) && r[3] > 50.0);
+                assert_eq!(letters > 0, cuts, "{label}");
+            }
+        }
+    }
+}
+
+/// Type alone in a compound path is the clipping path itself, also in a group, a clipping group or a compound path in it,
+/// and so is a path alone in a clipping group there a part of the compound path. Several text objects clip together.
+#[test]
+fn legacy_type_used_as_a_mask_alone_or_grouped_in_a_compound_path_clips() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let text = point_type("7 Tr", "Hi");
+    let alone = [text.clone(), format!("u\n{text}U\n"), format!("q\n{text}Q\n"), format!("u\nq\n{text}Q\nU\n"), format!("*u\n{text}*U\n")];
+    for parts in alone {
+        let r = legacy_read(&format!("q\n*u\n{parts}*U\n{square}Q\n"));
+        let a = art(&r.doc);
+        let (clip, rest) = clip_and_art(&a[0]);
+        assert!(matches!(clip.kind, NodeKind::Text(_)) && clip.visible && rest.len() == 1, "{parts}: {:?}", a[0]);
+        assert_eq!(r.warnings, Vec::<String>::new(), "{parts}");
+    }
+    let path = clip_rect([5.0, 40.0, 30.0, 44.0], true);
+    let grouped = [
+        format!("u\n{path}{text}U\n"),
+        format!("q\n{path}Q\nq\n{text}Q\n"),
+        format!("*u\n{path}{text}*U\n"),
+        format!("*u\n{path}*U\n{text}"),
+        format!("{text}u\n*u\n{path}*U\nU\n"),
+        format!("q\n*u\n{path}*U\nQ\n{text}"),
+    ];
+    for parts in grouped {
+        let r = legacy_read(&format!("q\n*u\n{parts}*U\n{square}Q\n"));
+        let a = art(&r.doc);
+        let (clip, rest) = clip_and_art(&a[0]);
+        assert_eq!((texts_in(clip).len(), rest.len()), (1, 1), "{parts}: {:?}", a[0]);
+        let [both, letters, clipped, neither] =
+            check_clip_area(clip, |lettered, p| lettered || ((5.0..30.0).contains(&p.x) && (56.0..60.0).contains(&p.y)));
+        assert!(both > 0 && letters == 0 && clipped > 0 && neither > 0, "{parts}: {both} {letters} {clipped} {neither}");
+        assert_eq!(r.warnings, Vec::<String>::new(), "{parts}");
+    }
+    let second = text.replace("1 0 0 1 10 50 0 Tp", "1 0 0 1 10 20 0 Tp");
+    let r = legacy_read(&format!("q\n*u\n{text}{second}*U\n{square}Q\n"));
+    let a = art(&r.doc);
+    let (clip, _) = clip_and_art(&a[0]);
+    assert_eq!(texts_in(clip).len(), 2, "{clip:?}");
+    assert!(check_clip_area(clip, |lettered, _| lettered)[0] > 0);
+    // Type of a space alone has no letters: the path that would cut them clips by its own area. A text object without
+    // characters is left out, and the compound path is one of paths.
+    let bar = clip_rect([5.0, 45.0, 60.0, 54.0], false);
+    let in_bar = |p: Point| (5.0..60.0).contains(&p.x) && (46.0..55.0).contains(&p.y);
+    for (empty, texts) in [(point_type("7 Tr", " "), 1), (text.replace("(Hi) Tx\n", ""), 0)] {
+        let r = legacy_read(&format!("q\n*u\n{empty}{bar}*U\n{square}Q\n"));
+        let a = art(&r.doc);
+        let (clip, rest) = clip_and_art(&a[0]);
+        assert_eq!((texts_in(clip).len(), rest.len()), (texts, 1), "{empty}: {:?}", a[0]);
+        let counts = check_clip_area(clip, |_, p| in_bar(p));
+        assert_eq!(counts.map(|n| n > 0), [false, false, true, true], "{empty}: {counts:?}");
+        assert_eq!(r.warnings, Vec::<String>::new(), "{empty}");
+    }
+    // A compound path that its layer ends in isn't read, as one of paths isn't.
+    let e = read(type_stream7(&format!("q\n*u\n{bar}{text}")).as_bytes()).unwrap_err();
+    assert!(e.contains("closes something it didn't open"), "{e}");
+    // Two over each other clip where either is, and a path that cuts them cuts both.
+    let over = text.replace("1 0 0 1 10 50 0 Tp", "1 0 0 1 12 50 0 Tp");
+    let r = legacy_read(&format!("q\n*u\n{text}{over}{}*U\n{square}Q\n", clip_rect([5.0, 45.0, 60.0, 54.0], false)));
+    let a = art(&r.doc);
+    let counts = check_clip_area(clip_and_art(&a[0]).0, |lettered, p| lettered != ((5.0..60.0).contains(&p.x) && (46.0..55.0).contains(&p.y)));
+    assert_eq!(counts.map(|n| n > 0), [true; 4], "{counts:?}");
+    // The paths of a compound path in it that paint differently cut once each, and their fills stay under the art.
+    let filled = |ink: &str, [x0, y0, x1, y1]: [f64; 4]| format!("{ink} Xa\n{}h\nW\nf\n", rect_path(x0, y0, x1, y1));
+    let inner = format!("*u\n{}{}*U\n", filled("0 1 0", [5.0, 45.0, 13.0, 54.0]), filled("0 0 1", [15.0, 45.0, 60.0, 54.0]));
+    let r = legacy_read(&format!("q\n*u\n{inner}{text}*U\n{square}Q\n"));
+    let a = art(&r.doc);
+    let (clip, rest) = clip_and_art(&a[0]);
+    let cut = |p: Point| ((5.0..13.0).contains(&p.x) || (15.0..60.0).contains(&p.x)) && (46.0..55.0).contains(&p.y);
+    let counts = check_clip_area(clip, |lettered, p| lettered != cut(p));
+    assert_eq!((counts.map(|n| n > 0), rest.len()), ([true; 4], 2), "{counts:?}");
+    // A clipping group in it that nests two paths has no place in it: the type doesn't clip.
+    let r = legacy_read(&format!("q\n*u\nq\n{path}{path}Q\n{text}*U\n{square}Q\n"));
+    assert!(r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), "{:?}", r.warnings);
+    // Nor does it with a compound path under an opacity mask of its own.
+    let mask = format!("%_/ArtDictionary :\n%_/Mask :\n%_X=\n{}%_X+\n%_(Art) ,\n%_; (AI9_Mask) ,\n%_;\n", on_hidden_lines(&square));
+    let r = legacy_read(&format!("q\n*u\n*u\n{path}*U\n{mask}{text}*U\n{square}Q\n"));
+    assert!(r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), "{:?}", r.warnings);
+    // Nor with a group of painted paths under one. A mask of a group that paints nothing, or a disabled one, hides nothing.
+    let bars = [[5.0, 40.0, 30.0, 44.0], [35.0, 40.0, 60.0, 44.0]].map(|bar| clip_rect(bar, true).replace("W\nn\n", "f\n")).concat();
+    let unpainted = bars.replace("f\n", "n\n");
+    let disabled = mask.replace("%_; (AI9_Mask) ,\n", "%_1 /Bool (Disabled) ,\n%_; (AI9_Mask) ,\n");
+    let masked = [
+        (format!("u\n{bars}U\n{mask}"), false),
+        (format!("u\n{unpainted}U\n{mask}"), true),
+        (format!("u\n{bars}U\n{disabled}"), true),
+        (format!("*u\n{path}*U\n{disabled}"), true),
+    ];
+    for (parts, clips) in masked {
+        let r = legacy_read(&format!("q\n*u\n{parts}{text}*U\n{square}Q\n"));
+        let warned = [MASK_NOT_CLIPPED, PATHS_MASK_LEFT_OUT].map(|warning| r.warnings.iter().any(|w| w == warning));
+        assert_eq!(warned, [!clips; 2], "{parts}: {:?}", r.warnings);
+    }
+    // Nor with a compound path of parts under one, nor beside art that a compound path doesn't draw: type to be shown.
+    let shown = second.replace("7 Tr", "0 Tr");
+    for parts in [format!("*u\n{path}{text}*U\n{mask}"), format!("{text}{shown}"), format!("u\n{text}{shown}U\n{path}")] {
+        let r = legacy_read(&format!("q\n*u\n{parts}*U\n{square}Q\n"));
+        assert!(r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), "{parts}: {:?}", r.warnings);
+    }
+    // A clipping group in a compound path of a layer clips nothing around the compound path.
+    let doc = legacy_read(&format!("{square}*u\nq\n{path}Q\n{square}*U\n")).doc;
+    let NodeKind::Layer { clip: false, .. } = &doc.layers[0].kind else { panic!("{:?}", doc.layers[0].kind) };
+    let doc = legacy_read(&format!("{square}*u\nq\n{text}Q\n{square}*U\n")).doc;
+    let NodeKind::Layer { clip: false, .. } = &doc.layers[0].kind else { panic!("{:?}", doc.layers[0].kind) };
+    // Type with a path in a clipping group in another compound path isn't a part of either: it doesn't clip.
+    let r = legacy_read(&format!("q\n*u\nq\n*u\n{path}{text}*U\nQ\n*U\n{square}Q\n"));
+    assert!(r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), "{:?}", r.warnings);
+    // Without a clipping group the compound path clips its layer, as a `W` path does.
+    let doc = legacy_read(&format!("{square}*u\n{path}{text}*U\n")).doc;
+    let NodeKind::Layer { children, clip: true, .. } = &doc.layers[0].kind else { panic!("{:?}", doc.layers[0].kind) };
+    assert_eq!((children.len(), texts_in(&children[0]).len()), (2, 1));
+}
+
+/// A path with as much area on one side of its crossing as on the other winds neither way as a whole. It adds what it
+/// encloses to a compound clipping path with type, also beside paths that wind both ways.
+#[test]
+fn a_figure_eight_in_a_compound_clipping_path_with_type_clips() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let text = point_type("7 Tr\n/_Helvetica 40 Tf", "Hi");
+    let (against, with) = (clip_rect([5.0, 45.0, 60.0, 54.0], false), clip_rect([40.0, 30.0, 60.0, 40.0], true));
+    let in_against = |p: Point| (5.0..60.0).contains(&p.x) && (46.0..55.0).contains(&p.y);
+    let in_with = |p: Point| (40.0..60.0).contains(&p.x) && (60.0..70.0).contains(&p.y);
+    // Some of these areas are 0 but for rounding, on either side of it.
+    for (dx, dy) in [(0.0, 0.0), (0.1, 0.3), (0.2, 0.1), (0.3, 0.6), (0.7, 0.2)] {
+        let (x0, x1, y0, y1) = (5.0 + dx, 25.0 + dx, 35.0 + dy, 41.0 + dy);
+        let eight = format!("{x0} {y0} m\n{x1} {y1} L\n{x1} {y0} L\n{x0} {y1} L\nh\nW\nn\n");
+        let r = legacy_read(&format!("q\n*u\n{text}{against}{with}{eight}*U\n{square}Q\n"));
+        assert_eq!(r.warnings, Vec::<String>::new(), "{dx} {dy}");
+        let a = art(&r.doc);
+        let in_eight = |p: Point| (x0..x1).contains(&p.x) && (p.y - (62.0 - dy)).abs() < 0.3 * (p.x - (15.0 + dx)).abs();
+        let counts = check_clip_area(clip_and_art(&a[0]).0, |lettered, p| lettered != in_against(p) || in_with(p) || in_eight(p));
+        assert_eq!(counts.map(|n| n > 0), [true; 4], "{dx} {dy}: {counts:?}");
+    }
+    // Paths over each of its loops, all winding with the letters, cancel neither.
+    let eight = "5 35 m\n25 41 L\n25 35 L\n5 41 L\nh\nW\nn\n";
+    let over = format!("{}{}", clip_rect([5.0, 36.0, 12.0, 40.0], true), clip_rect([18.0, 36.0, 25.0, 40.0], true));
+    let r = legacy_read(&format!("q\n*u\n{text}{eight}{over}*U\n{square}Q\n"));
+    assert_eq!(r.warnings, Vec::<String>::new());
+    let a = art(&r.doc);
+    let in_eight = |p: Point| (5.0..25.0).contains(&p.x) && (p.y - 62.0).abs() < 0.3 * (p.x - 15.0).abs();
+    let in_over = |p: Point| ((5.0..12.0).contains(&p.x) || (18.0..25.0).contains(&p.x)) && (60.0..64.0).contains(&p.y);
+    let counts = check_clip_area(clip_and_art(&a[0]).0, |lettered, p| lettered || in_eight(p) || in_over(p));
+    assert_eq!(counts.map(|n| n > 0), [true, false, true, true], "{counts:?}");
+}
+
+/// The last path that paints says the fill rule of a compound clipping path with type, also where its fill is read apart
+/// from it, as that of a compound path in it is.
+#[test]
+fn the_painted_path_of_a_compound_clipping_path_with_type_sets_its_fill_rule() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let text = point_type("7 Tr\n/_Helvetica 40 Tf", "Hi");
+    let filled = format!("1 XR\n0 1 0 Xa\n{}h\nW\nf\n", rect_path(5.0, 30.0, 40.0, 44.0));
+    let paths = format!("{filled}0 XR\n{}", clip_rect([20.0, 34.0, 60.0, 60.0], false));
+    for paths in [paths.clone(), format!("*u\n{paths}*U\n")] {
+        let r = legacy_read(&format!("q\n*u\n{paths}{text}*U\n{square}Q\n"));
+        assert_eq!(r.warnings, Vec::<String>::new(), "{paths}");
+        let a = art(&r.doc);
+        let (clip, _) = clip_and_art(&a[0]);
+        let in_filled = |p: Point| (5.0..40.0).contains(&p.x) && (56.0..70.0).contains(&p.y);
+        let in_plain = |p: Point| (20.0..60.0).contains(&p.x) && (40.0..66.0).contains(&p.y);
+        let counts = check_clip_area(clip, |lettered, p| lettered ^ in_filled(p) ^ in_plain(p));
+        assert_eq!(counts.map(|n| n > 0), [true; 4], "{paths}: {counts:?}");
+    }
+}
+
+/// What the type and the paths of a compound clipping path paint stays: fills under the clipped art, inside the clipping
+/// group, and strokes over it, outside the group. The clipping path itself paints nothing.
+#[test]
+fn legacy_type_used_as_a_mask_in_a_compound_path_keeps_its_paint() {
+    let (black, red) = (Some(Color::cmyk(0.0, 0.0, 0.0, 1.0)), Some(Color::rgb(1.0, 0.0, 0.0)));
+    let (green, blue) = (Some(Color::rgb(0.0, 1.0, 0.0)), Some(Color::rgb(0.0, 0.0, 1.0)));
+    let square = format!("1 1 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let rect = format!("0 1 0 Xa\n0 0 1 XA\n2 w\n{}h\nW\nB\n", rect_path(5.0, 45.0, 60.0, 55.0));
+    for (mode, fills, strokes) in [("4", black, None), ("5", None, red), ("6", black, red), ("7", None, None)] {
+        let text = point_type(&format!("{mode} Tr\n1 0 0 XA\n1 w"), "Hi");
+        let r = legacy_read(&format!("q\n*u\n{rect}{text}*U\n{square}Q\n"));
+        assert_eq!(r.warnings, Vec::<String>::new(), "{mode} Tr");
+        let a = art(&r.doc);
+        let NodeKind::Group { children, clip: false } = &a[0].kind else { panic!("{mode} Tr: {:?}", a[0].kind) };
+        let Some((group, over)) = children.split_first() else { panic!("{mode} Tr: an empty group") };
+        let (clip, under) = clip_and_art(group);
+        let [text] = texts_in(clip)[..] else { panic!("{mode} Tr: {clip:?}") };
+        assert_eq!(run_paint(text), (None, None), "{mode} Tr");
+        clip.walk(&mut |n| assert!(!matches!(n.kind, NodeKind::Compound { .. }) || n.appearance.items.is_empty(), "{mode} Tr: {n:?}"));
+        // The square is the art. Under it are the path's fill and then the type's.
+        let Some((art, under)) = under.split_last() else { panic!("{mode} Tr: no art") };
+        assert_eq!(fill(art).color(), Some(Color::rgb(1.0, 1.0, 0.0)), "{mode} Tr");
+        assert_eq!((fill(&under[0]).color(), under[0].appearance.stroke().is_none()), (green, true), "{mode} Tr");
+        assert_eq!(under[1..].iter().map(|n| run_paint(n)).collect::<Vec<_>>(), fills.map(|c| (Some(c), None)).into_iter().collect::<Vec<_>>());
+        assert_eq!((fill(&over[0]), over[0].appearance.stroke().map(|s| s.paint.color())), (Paint::None, Some(blue)), "{mode} Tr");
+        assert_eq!(over[1..].iter().map(|n| run_paint(n)).collect::<Vec<_>>(), strokes.map(|c| (None, Some(c))).into_iter().collect::<Vec<_>>());
+        let mut ids = std::collections::HashSet::new();
+        a[0].walk(&mut |n| assert!(ids.insert(n.id), "{mode} Tr: {:?} appears twice", n.id));
+    }
+    // A path between two text objects paints over the first one and under the second one.
+    let (first, second) = (point_type("4 Tr\n1 0 0 Xa", "Hi"), point_type("4 Tr\n0 0 1 Xa", "Hi"));
+    let doc = legacy_read(&format!("q\n*u\n{first}{rect}{second}*U\n{square}Q\n")).doc;
+    let a = art(&doc);
+    let NodeKind::Group { children, clip: false } = &a[0].kind else { panic!("{:?}", a[0].kind) };
+    let (_, under) = clip_and_art(&children[0]);
+    let fills: Vec<_> = under.iter().map(|n| if matches!(n.kind, NodeKind::Text(_)) { run_paint(n).0 } else { fill(n).color() }).collect();
+    assert_eq!(fills, [red, green, blue, Some(Color::rgb(1.0, 1.0, 0.0))]);
+    // The transparency after the compound path is that of all it paints.
+    let text = point_type("6 Tr\n1 0 0 XA\n1 w", "Hi");
+    let doc = legacy_read(&format!("q\n*u\n{rect}{text}*U\n0 0.5 0 0 0 Xy\n6 () XW\n1 0 0 Xa\n0 1 0 0 0 Xy\n{square}Q\n")).doc;
+    let a = art(&doc);
+    let NodeKind::Group { children, clip: false } = &a[0].kind else { panic!("{:?}", a[0].kind) };
+    let (_, under) = clip_and_art(&children[0]);
+    let opacities = |nodes: &[Arc<Node>]| nodes.iter().map(|n| n.opacity).collect::<Vec<_>>();
+    assert_eq!((opacities(under), opacities(&children[1..])), (vec![0.5, 0.5, 1.0], vec![0.5, 0.5]));
+    let doc = legacy_read(&format!("q\n*u\n{text}*U\n0 0.5 0 0 0 Xy\n6 () XW\n1 0 0 Xa\n0 1 0 0 0 Xy\n{square}Q\n")).doc;
+    let a = art(&doc);
+    let (clip, rest) = clip_and_art(&a[0]);
+    assert!(matches!(clip.kind, NodeKind::Text(_)), "{:?}", clip.kind);
+    assert_eq!((clip.opacity, opacities(rest)), (0.5, vec![1.0]));
+    // So is that after a compound path or a group in it, whose parts are its own.
+    for (open, close) in [("*u", "*U"), ("u", "U")] {
+        let inner = format!("{open}\n{rect}{text}{close}\n0 0.5 0 0 0 Xy\n6 () XW\n0 1 0 0 0 Xy\n");
+        let doc = legacy_read(&format!("q\n*u\n{inner}*U\n1 0 0 Xa\n{square}Q\n")).doc;
+        let a = art(&doc);
+        let NodeKind::Group { children, clip: false } = &a[0].kind else { panic!("{open}: {:?}", a[0].kind) };
+        let (_, under) = clip_and_art(&children[0]);
+        assert_eq!((opacities(under), opacities(&children[1..])), (vec![0.5, 0.5, 1.0], vec![0.5, 0.5]), "{open}");
+    }
+    // And after a group of paths alone, in another group or not: the paths' fill has it.
+    let bar = rect.replace("W\nB\n", "f\n");
+    let state = "0 0.5 0 0 0 Xy\n6 () XW\n0 1 0 0 0 Xy\n";
+    for inner in [format!("u\n{bar}U\n{state}"), format!("u\nu\n{bar}U\nU\n{state}")] {
+        let doc = legacy_read(&format!("q\n*u\n{inner}{}*U\n1 0 0 Xa\n{square}Q\n", point_type("7 Tr", "Hi"))).doc;
+        let a = art(&doc);
+        assert_eq!(opacities(clip_and_art(&a[0]).1), [0.5, 1.0], "{inner}");
+    }
+    // It is over that of the parts: a group's that is the current one, with no `Xy` after the group, and a compound path's
+    // around another one of type alone. Set twice for one group, the last one counts. Type alone in a clipping group takes
+    // that group's, also where it is the current one.
+    let half = "0 0.5 0 0 0 Xy\n";
+    let grouped = |state: &str| format!("u\n{text}{half}{rect}U\n{state}6 () XW\n0 1 0 0 0 Xy\n*U\n");
+    let alone = format!("*u\n{text}*U\n{half}6 () XW\n*U\n{half}6 () XW\n0 1 0 0 0 Xy\n");
+    let cases = [
+        (grouped("0 0 Xd\n"), vec![0.5, 0.25]),
+        (grouped(&format!("0 0 Xd\n{half}")), vec![0.5, 0.25]),
+        (grouped(&format!("0 0.25 0 0 0 Xy\n{half}")), vec![0.5, 0.25]),
+        (alone, vec![0.25]),
+        (format!("q\n{text}{half}Q\n0 0 Xd\n6 () XW\n0 1 0 0 0 Xy\n{rect}*U\n"), vec![0.5, 1.0]),
+    ];
+    for (inner, parts) in cases {
+        let doc = legacy_read(&format!("q\n*u\n{inner}1 0 0 Xa\n{square}Q\n")).doc;
+        let a = art(&doc);
+        let NodeKind::Group { children, clip: false } = &a[0].kind else { panic!("{inner}: {:?}", a[0].kind) };
+        let (_, under) = clip_and_art(&children[0]);
+        assert_eq!((opacities(under), opacities(&children[1..])), ([&parts[..], &[1.0]].concat(), parts), "{inner}");
+    }
+    // Where it clips its layer, the strokes over it leave the layer's ruler guide a guide.
+    let doc = legacy_read(&format!("*u\n{rect}{text}*U\n{square}{}", guide_line(0.0, 30.0, 200.0, 30.0, "N"))).doc;
+    assert_eq!(guide_lines(&doc), [Guide { artboard: Some(1), layer: Some(doc.layers[0].id), ..Guide::new(false, 70.0) }]);
+    // Hidden with the text of an older version whose art it is.
+    let object = never_updated(&format!("0 Xw\n*u\n{rect}{text}*U\n"));
+    let doc = legacy_read(&format!("q\n1 Xw\n{object}0 Xw\n{square}Q\n")).doc;
+    fn shown(n: &Node) -> usize {
+        match &n.kind {
+            _ if !n.visible => 0,
+            NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => children.iter().map(|c| shown(c)).sum(),
+            _ => 1,
+        }
+    }
+    assert_eq!(shown(&doc.layers[0]), 1, "the square alone: {:?}", doc.layers[0]);
+}
+
+/// The painted frame of area type in a compound clipping path shows whole: it is under the clipping group, also where the
+/// compound path is a multi-layer mask.
+#[test]
+fn the_frame_of_type_used_as_a_mask_in_a_compound_path_is_not_clipped() {
+    let green = Some(Color::rgb(0.0, 1.0, 0.0));
+    let frame = rect_path(0.0, 0.0, 50.0, 40.0);
+    let area = format!("1 To\n1 0 0 1 0 40 0 Tp\n0 1 0 Xa\n{frame}f\nTP\n7 Tr\n/_Helvetica 12 Tf\n(Area) Tx\nTO\n");
+    let compound = format!("*u\n{}{area}*U\n", clip_rect([60.0, 5.0, 70.0, 15.0], true));
+    let doc = legacy_read(&format!("q\n{compound}1 0 0 Xa\n{}f\nQ\n", rect_path(0.0, 0.0, 100.0, 100.0))).doc;
+    let a = art(&doc);
+    let NodeKind::Group { children, clip: false } = &a[0].kind else { panic!("{:?}", a[0].kind) };
+    let masked_doc = read7(&format!("{}{}Mb\n{compound}Md\n{}MB\n{END7}", begin7("A", 1), masked(5.0), masked(15.0))).doc;
+    let layer = masked_doc.layers[0].children().unwrap();
+    assert_eq!(layer.len(), 3, "{layer:?}");
+    for nodes in [children.as_slice(), &layer[1..]] {
+        let [behind, group] = nodes else { panic!("{nodes:?}") };
+        let mut fills = vec![];
+        behind.walk(&mut |n| fills.extend(n.appearance.fill().and_then(|f| f.paint.color())));
+        assert_eq!(fills, Vec::from_iter(green));
+        let (clip, art) = clip_and_art(group);
+        assert_eq!((texts_in(clip).len(), art.len()), (1, 1));
+    }
+}
+
+/// A multi-layer mask can be a compound path with type. Each layer has a copy of it, with its strokes over the layer's
+/// masked objects. Its fills are painted once. So it is with type alone, in a compound path or not.
+#[test]
+fn a_multi_layer_mask_can_be_a_compound_path_with_type() {
+    let red = Some(Color::rgb(1.0, 0.0, 0.0));
+    let text = point_type("6 Tr\n1 0 0 XA\n1 w", "Hi");
+    let cut = format!("*u\n{}{text}*U\n", clip_rect([5.0, 45.0, 60.0, 55.0], false));
+    for (mask, shape) in [(cut, true), (format!("*u\n{text}*U\n"), false), (text, false)] {
+        let body = format!("{}Mb\n{mask}Md\n{}{END7}{}{}MB\n{END7}", begin7("A", 1), masked(15.0), begin7("B", 1), masked(30.0));
+        let doc = read7(&body).doc;
+        assert_eq!(doc.layers.len(), 2, "{mask}");
+        for (l, fills) in [(0, 1), (1, 0)] {
+            let [group, over] = doc.layers[l].children().unwrap().as_slice() else { panic!("layer {l}: {:?}", doc.layers[l]) };
+            let (clip, art) = clip_and_art(group);
+            let [letters] = texts_in(clip)[..] else { panic!("layer {l}: {clip:?}") };
+            assert_eq!((run_paint(letters), clip.is_compound_shape()), ((None, None), shape), "layer {l}: {mask}");
+            assert_eq!(art.iter().filter(|n| matches!(n.kind, NodeKind::Text(_))).count(), fills, "layer {l}: {mask}");
+            assert_eq!(art.len(), fills + 1, "layer {l}: {mask}");
+            assert_eq!(run_paint(over), (None, red), "layer {l}: {mask}");
+        }
+        let mut ids = std::collections::HashSet::new();
+        for l in &doc.layers {
+            l.walk(&mut |n| assert!(ids.insert(n.id), "{:?} appears twice: {mask}", n.id));
+        }
+    }
+}
+
+/// Type in a compound path that is past the limits doesn't clip, with a warning, and the file opens: letters that its paths
+/// cut with more characters than a live shape takes, and groups that leave no level for the clipping path's members.
+#[test]
+fn legacy_type_used_as_a_mask_in_a_compound_path_past_the_limits_is_left_unclipped() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let rect = |with| clip_rect([5.0, 45.0, 60.0, 55.0], with);
+    let long = point_type("7 Tr", &"a".repeat(20_000));
+    let r = legacy_read(&format!("q\n*u\n{long}{}*U\n{square}Q\n", rect(false)));
+    let a = art(&r.doc);
+    let (clip, _) = clip_and_art(&a[0]);
+    assert!(matches!(clip.kind, NodeKind::Compound { .. }), "the compound path's own path clips: {:?}", clip.kind);
+    assert_eq!(r.warnings, [MASK_NOT_CLIPPED]);
+    // The type stays beside the compound path with its paint, whether another path of that clips or not.
+    let painted = long.replace("7 Tr", "4 Tr");
+    let doc = legacy_read(&format!("q\n*u\n{painted}{}*U\n{square}Q\n", rect(false))).doc;
+    let a = art(&doc);
+    let (clip, rest) = clip_and_art(&a[0]);
+    let [text, _] = rest else { panic!("the type and the square: {} objects", rest.len()) };
+    assert_eq!((texts_in(clip).len(), run_paint(text).0.is_some()), (0, true));
+    // It paints in the file's order with the path's fill, and the transparency after the compound path is theirs too. In a
+    // group the compound path clips the clipping group around it.
+    let filled = rect(false).replace("W\nn\n", "W\nf\n");
+    let after = "0 0.5 0 0 0 Xy\n6 () XW\n0 1 0 0 0 Xy\n";
+    for (open, state, close, opacity) in [("*u\n", "", "*U\n", 1.0), ("*u\n", after, "*U\n", 0.5), ("u\n*u\n", "", "*U\nU\n", 1.0)] {
+        // Whether each object that the compound path clips is type, with its opacity. The fill under all the type is the
+        // compound path's own.
+        let (text, path, square_of) = ((true, opacity), (false, opacity), (false, 1.0));
+        for (parts, clipped) in [(format!("{painted}{filled}"), vec![text, path, square_of]), (format!("{filled}{painted}"), vec![text, square_of])] {
+            let doc = legacy_read(&format!("q\n{open}{parts}{close}{state}{square}Q\n")).doc;
+            let a = art(&doc);
+            let (clip, rest) = clip_and_art(&a[0]);
+            assert!(matches!(clip.kind, NodeKind::Compound { .. }), "{open}{state}: {:?}", clip.kind);
+            let kinds: Vec<_> = rest.iter().map(|n| (matches!(n.kind, NodeKind::Text(_)), n.opacity)).collect();
+            assert_eq!((kinds, clip.appearance.fill().is_some()), (clipped.clone(), clipped.len() == 2), "{open}{state}");
+        }
+    }
+    let bar = rect(false).replace("W\nn\n", "f\n");
+    for (parts, at) in [(format!("{painted}{bar}"), 0), (format!("{bar}{painted}"), 1)] {
+        let doc = legacy_read(&format!("q\n*u\n{parts}*U\n{square}Q\n")).doc;
+        let a = art(&doc);
+        let members = a[0].children().unwrap()[0].children().unwrap();
+        assert_eq!(members.len(), 2, "the type is number {at}");
+        assert!(run_paint(&members[at]).0.is_some() && matches!(members[1 - at].kind, NodeKind::Compound { .. }), "the type is number {at}");
+    }
+    // The strokes that the letters paint don't count toward the limits. Each of these letters is a run of its own, with a
+    // stroke over the letters beside it that is an area of its own where the type is placed unevenly.
+    let runs = "/_Helvetica 12 Tf\n(H) Tx\n/_Helvetica 13 Tf\n(H) Tx\n".repeat(1500);
+    let stroked = point_type("5 Tr\n1 0 0 XA\n40 w", "H").replace("1 0 0 1 10 50 0 Tp", "2 0 0 1 10 50 0 Tp").replace("(H) Tx\n", &runs);
+    let r = legacy_read(&format!("q\n*u\n{stroked}{}*U\n{square}Q\n", rect(false)));
+    assert_eq!(r.warnings, Vec::<String>::new());
+    let a = art(&r.doc);
+    let NodeKind::Group { children, clip: false } = &a[0].kind else { panic!("{:?}", a[0].kind) };
+    let (clip, _) = clip_and_art(&children[0]);
+    let [text] = texts_in(clip)[..] else { panic!("one text object") };
+    let NodeKind::Text(t) = &text.kind else { panic!("{:?}", text.kind) };
+    assert_eq!((clip.is_compound_shape(), t.runs.len(), children.len()), (true, 3000, 2));
+    // A path that cuts nothing takes any number of them.
+    let r = legacy_read(&format!("q\n*u\n{long}{}*U\n{square}Q\n", rect(true)));
+    let a = art(&r.doc);
+    assert_eq!(texts_in(clip_and_art(&a[0]).0).len(), 1);
+    assert_eq!(r.warnings, Vec::<String>::new());
+    // The layer, the groups, the clipping group, the group over it that strokes need, the clipping path, a compound path and
+    // a path.
+    let most = vectorcraft_doc::MAX_DEPTH - 6;
+    for (groups, clips) in [(most, true), (most + 1, false)] {
+        let parts = format!("{}{}", point_type("7 Tr", "Hi"), rect(false).replace("W\n", ""));
+        let r = legacy_read(&format!("{}q\n*u\n{parts}*U\n{square}Q\n{}", "u\n".repeat(groups), "U\n".repeat(groups)));
+        let mut node = art(&r.doc)[0].clone();
+        for _ in 0..groups {
+            let only = node.children().unwrap()[0].clone();
+            node = only;
+        }
+        let NodeKind::Group { children, clip } = &node.kind else { panic!("{:?}", node.kind) };
+        assert_eq!((*clip, children.len()), (clips, 2), "{groups} groups");
+        assert_eq!(r.warnings, if clips { vec![] } else { vec![MASK_NOT_CLIPPED] }, "{groups} groups");
+    }
+    // Clipping paths too many to nest are read as one, without the type among them, which stays with its paint.
+    let paths = format!("{}h\nW\nn\n", rect_path(0.0, 0.0, 80.0, 80.0)).repeat(vectorcraft_doc::MAX_DEPTH);
+    for text in [format!("*u\n{}{}*U\n", point_type("4 Tr", "Hi"), rect(false)), point_type("4 Tr", "Hi")] {
+        let r = legacy_read(&format!("q\n{paths}{text}{square}Q\n"));
+        let a = art(&r.doc);
+        let (clip, rest) = clip_and_art(&a[0]);
+        assert!(matches!(clip.kind, NodeKind::Path { clipping: true, .. }), "{text}: {:?}", clip.kind);
+        let painted = rest.iter().filter(|n| matches!(n.kind, NodeKind::Text(_)) && run_paint(n).0.is_some()).count();
+        assert_eq!(painted, 1, "{text}: {rest:?}");
+        assert!(r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), "{text}: {:?}", r.warnings);
+    }
+}
+
+/// Type that doesn't clip with the paths of its compound path keeps the transparency of the group it is in, also where the
+/// paths have the same one of their own. The transparency after the compound path is over it, and replaces the paths'.
+#[test]
+fn the_transparency_after_a_compound_path_is_over_that_of_type_beside_its_paths() {
+    let half = "0 0.5 0 0 0 Xy\n";
+    let grouped = format!("u\n{}U\n{half}", point_type("4 Tr", &"a".repeat(20_000)));
+    let rect = clip_rect([5.0, 45.0, 60.0, 55.0], false);
+    // The paths clip: the opacity of the type, the path's fill and the square.
+    let filled = rect.replace("W\nn\n", "W\nf\n");
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let doc = legacy_read(&format!("q\n*u\n{grouped}{filled}*U\n0 0.25 0 0 0 Xy\n6 () XW\n0 1 0 0 0 Xy\n{square}Q\n")).doc;
+    let a = art(&doc);
+    let kinds: Vec<_> = clip_and_art(&a[0]).1.iter().map(|n| (matches!(n.kind, NodeKind::Text(_)), n.opacity)).collect();
+    assert_eq!(kinds, [(true, 0.125), (false, 0.25), (false, 1.0)]);
+    // One equal to the path's own is over the type's too, and one written for the layer is the layer's alone.
+    let cases = [
+        ("6 () XW\n".to_owned(), [0.5, 0.5], 1.0),
+        (format!("{half}6 () XW\n"), [0.25, 0.5], 1.0),
+        (format!("{half}7 () XW\n"), [0.5, 0.5], 0.5),
+        (format!("{half}6 () XW\n{half}7 () XW\n"), [0.25, 0.5], 0.5),
+    ];
+    for (state, [text, fill], layer_opacity) in cases {
+        let doc = legacy_read(&format!("{square}*u\n{grouped}{filled}*U\n{state}")).doc;
+        let NodeKind::Layer { children, clip: true, .. } = &doc.layers[0].kind else { panic!("{state}: {:?}", doc.layers[0].kind) };
+        let kinds: Vec<_> = children[1..].iter().map(|n| (matches!(n.kind, NodeKind::Text(_)), n.opacity)).collect();
+        assert_eq!((kinds, doc.layers[0].opacity), (vec![(true, text), (false, fill), (false, 1.0)], layer_opacity), "{state}");
+    }
+    // They don't, and the compound path is a group with the type: the opacity of that group, the type and the path. One
+    // written for the layer is the layer's, also after the compound path's own.
+    let bar = rect.replace("W\nn\n", "f\n");
+    let (quarter, plugin) = ("0 0.25 0 0 0 Xy\n0 0 Xd\n", "(Adobe Planar Group) 1 0 0 XP\n");
+    let cases = [
+        ("0 0 Xd\n6 () XW\n".to_owned(), [1.0, 0.5, 0.5], 1.0),
+        (format!("{quarter}6 () XW\n"), [0.25, 0.5, 1.0], 1.0),
+        (format!("{quarter}7 () XW\n"), [1.0, 0.5, 0.5], 0.25),
+        (format!("{half}0 0 Xd\n6 () XW\n{quarter}7 () XW\n"), [0.5, 0.5, 1.0], 0.25),
+        // It is the drawn art of a plug-in group, which takes the transparency after its end, or the current one.
+        (format!("{plugin}{quarter}6 () XW\n"), [0.25, 0.5, 1.0], 1.0),
+        (format!("{plugin}{quarter}7 () XW\n"), [1.0, 0.5, 0.5], 0.25),
+        (format!("{plugin}0 0 Xd\n6 () XW\n"), [0.5, 0.5, 1.0], 1.0),
+    ];
+    for (state, opacities, layer_opacity) in cases {
+        let doc = legacy_read(&format!("*u\n{grouped}{bar}*U\n{state}")).doc;
+        let group = &art(&doc)[0];
+        let [text, path] = group.children().unwrap().as_slice() else { panic!("{state}: {:?}", group.kind) };
+        assert!(matches!((&text.kind, &path.kind), (NodeKind::Text(_), NodeKind::Compound { .. })), "{state}: {:?}", group.kind);
+        assert_eq!(([group.opacity, text.opacity, path.opacity], doc.layers[0].opacity), (opacities, layer_opacity), "{state}");
+    }
+}
+
+/// Type in a group with a path in a compound path keeps the opacity mask of that group, and of each group around it, where
+/// it doesn't clip and goes beside the paths. Type outside the group has none of them.
+#[test]
+fn type_beside_a_compound_paths_paths_keeps_the_opacity_masks_of_its_groups() {
+    let bar = clip_rect([5.0, 45.0, 60.0, 55.0], false).replace("W\nn\n", "f\n");
+    let art_of_mask = on_hidden_lines(&format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0)));
+    let mask = format!("%_/ArtDictionary :\n%_/Mask :\n%_X=\n{art_of_mask}%_X+\n%_(Art) ,\n%_; (AI9_Mask) ,\n%_;\n");
+    let text = point_type("4 Tr", "Hi");
+    let masked = format!("u\n{text}{bar}U\n{mask}");
+    for (parts, masks) in [(masked.clone(), 1), (format!("u\n{masked}U\n{mask}"), 2)] {
+        let r = legacy_read(&format!("*u\n{text}{parts}*U\n"));
+        for warning in [MASK_NOT_CLIPPED, PATHS_MASK_LEFT_OUT] {
+            assert!(r.warnings.iter().any(|w| w == warning), "{masks}: {:?}", r.warnings);
+        }
+        let a = art(&r.doc);
+        let [outside, inside, _path] = a[0].children().unwrap().as_slice() else { panic!("{masks}: {:?}", a[0].kind) };
+        let found = [outside, inside].map(|n| {
+            let mut found = 0;
+            n.walk(&mut |n| found += usize::from(n.extras().mask.is_some()));
+            (texts_in(n).len(), found)
+        });
+        assert_eq!(found, [(1, 0), (1, masks)]);
+    }
+    // So does type to be shown that a compound path in the group clips.
+    let (shown, clipping) = (text.replace("4 Tr", "0 Tr"), clip_rect([5.0, 45.0, 60.0, 55.0], false));
+    let doc = legacy_read(&format!("*u\nu\n*u\n{shown}{clipping}*U\n{text}U\n{mask}*U\n")).doc;
+    let texts: Vec<bool> = texts_in(&doc.layers[0]).iter().map(|n| n.extras().mask.is_some()).collect();
+    assert_eq!(texts, [true; 2]);
+}
+
+/// An opacity mask written again for a group of type alone in a compound path replaces the one before, and the type clips.
+#[test]
+fn the_last_opacity_mask_of_a_group_of_type_in_a_compound_path_counts() {
+    let square = rect_path(0.0, 0.0, 100.0, 100.0);
+    let mask = |color: &str| {
+        let art_of_mask = on_hidden_lines(&format!("{color} Xa\n{square}f\n"));
+        format!("%_/ArtDictionary :\n%_/Mask :\n%_X=\n{art_of_mask}%_X+\n%_(Art) ,\n%_; (AI9_Mask) ,\n%_;\n")
+    };
+    let (first, last, text) = (mask("0 0 0"), mask("1 1 1"), point_type("4 Tr", "Hi"));
+    let r = legacy_read(&format!("q\n*u\nu\n{text}U\n{first}{last}*U\n1 0 0 Xa\n{square}f\nQ\n"));
+    assert!(!r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), "{:?}", r.warnings);
+    let a = art(&r.doc);
+    let (_, clipped) = clip_and_art(&a[0]);
+    let [painted, _square] = clipped else { panic!("the type's fill and the square: {clipped:?}") };
+    let mask = painted.extras().mask.clone().expect("the group's mask");
+    assert_eq!((fill(&mask.art).color(), mask.art.extras().mask.is_some()), (Some(Color::rgb(1.0, 1.0, 1.0)), false));
 }
 
 /// The text objects in `nodes` and the groups and compound paths under them, checking that nothing among them clips.
@@ -19536,6 +20146,42 @@ fn a_hidden_objects_drawn_look_shows_what_it_draws_when_it_is_shown() {
     }
 }
 
+/// The look of a hidden group whose Transform makes copies can hold the group and each copy in a
+/// group written as shown. Where all the group's members are hidden, that look is compared with what
+/// its groups hold shown, and shows it when it stays. A member hidden in a shown group stays hidden.
+#[test]
+fn a_hidden_group_shows_what_its_copies_hold_in_shown_groups() {
+    // GUARDS: the groups made for the copies counted as shown members, so the look drew nothing.
+    let red = Color::rgb(1.0, 0.0, 0.0);
+    let filled = |x: f64| format!("{RED}{}f\n", copied_square(x));
+    let in_shown_group = |art: &str| format!("0 Xw\nu\n1 Xw\n{art}U\n1 Xw\n");
+    let copies = |xs: [f64; 2]| xs.map(|x| in_shown_group(&filled(x))).concat();
+    let (plain, nested) = (format!("u\n{}U\n", filled(0.0)), format!("u\n{}U\n", in_shown_group(&filled(0.0))));
+    let deeper = format!("u\n{nested}U\n");
+    let styles = distort_styles("Adobe Transform", &copied(1, 10.0), None);
+    for (what, look, own, style, live, expected) in [
+        ("copies as the effect makes them", copies([10.0, 0.0]), &plain, "Bent", true, vec![]),
+        ("an empty group beside them", copies([10.0, 0.0]) + "0 Xw\nu\nU\n1 Xw\n", &plain, "Bent", true, vec![]),
+        ("a copy on the other side", copies([-10.0, 0.0]), &plain, "Bent", false, vec![red, red]),
+        // Both draw nothing: the group's own shown group holds a member hidden for itself.
+        ("a member in a shown group", copies([10.0, 0.0]), &nested, "Bent", true, vec![]),
+        ("a member in a shown group in a hidden one", copies([10.0, 0.0]), &deeper, "Bent", true, vec![]),
+        // The look has states of its own, which all stay.
+        ("shown art beside a copy", format!("{}0 Xw\n{}1 Xw\n", in_shown_group(&filled(10.0)), filled(0.0)), &plain, "Bent", false, vec![red]),
+        ("a style that makes no copies", copies([10.0, 0.0]), &plain, "Unlisted", false, vec![]),
+    ] {
+        let object = bent_object(&look, own).replace("(Bent) XW", &format!("({style}) XW"));
+        let r = read_ok(&format!("{styles}{}", layer(&format!("1 Xw\n{object}0 Xw\n"))));
+        let a = art(&r.doc);
+        assert_eq!((a.len(), a[0].visible, a[0].appearance.effects.len()), (1, false, usize::from(live)), "{what}: {a:#?}");
+        if !live {
+            assert_eq!(fills_when_shown(&a[0]), expected, "{what}: {a:#?}");
+            // The groups written as shown are shown.
+            assert!(a[0].children().unwrap().iter().all(|c| c.visible), "{what}: {a:#?}");
+        }
+    }
+}
+
 /// The look an object keeps, shown or hidden, holds an envelope's source type, hidden beside the
 /// envelope's drawn art. An envelope all on `%_` lines is a copy, and the look holds none of it.
 #[test]
@@ -20004,6 +20650,29 @@ fn live_graph() -> String {
     format!("%_Gs\n%_100 200 300 100 Gb\n{LIVE_STYLE}{LIVE_DIALOG}{LIVE_AXES}{LIVE_TABLE}u\n{}U\n%_GS\n", live_art())
 }
 
+/// The axis lines of [`live_art`]: the plot's left and bottom edges.
+const LEFT_EDGE: &str = "100 200 m\n100 100 L\n300 100 L\nS\n";
+
+/// Axis lines on the plot's right and bottom edges.
+const RIGHT_EDGE: &str = "300 200 m\n300 100 L\n100 100 L\nS\n";
+
+/// Axis lines on the plot's left, bottom and right edges.
+const BOTH_EDGES: &str = "100 200 m\n100 100 L\n300 100 L\n300 200 L\nS\n";
+
+/// [`LIVE_DIALOG`] with `useBothAxis` 1.
+const BOTH_DIALOG: &str = "%_10 2 0 1 90 80 0 Gd\n";
+
+/// `text`, a graph with the axis lines [`LEFT_EDGE`], with the axis lines `edges`.
+fn with_edges(text: &str, edges: &str) -> String {
+    assert!(text.contains(LEFT_EDGE), "{text}");
+    text.replace(LEFT_EDGE, edges)
+}
+
+/// `art` in a clip group that shows the box `x0 y0 x1 y1`.
+fn clipped_ops((x0, y0, x1, y1): (f64, f64, f64, f64), art: &str) -> String {
+    format!("q\n{}h\nW\nn\n{art}Q\n", rect_path(x0, y0, x1, y1))
+}
+
 /// The graphs in `doc`'s art, and the series groups tagged in them.
 fn live_graphs(doc: &Document) -> (Vec<Node>, usize) {
     let (mut graphs, mut tagged) = (vec![], 0);
@@ -20173,13 +20842,36 @@ fn graphs_the_model_cant_keep_stay_plain_art() {
         ("eleven dialog values", live_graph().replace(LIVE_DIALOG, "%_10 2 0 0 90 80 0 0 0 0 0 Gd\n")),
         ("a fourth axis", live_graph().replace(LIVE_AXES, &format!("{LIVE_AXES}%_8 () Ga\n%_0 14 0 0 0 0 0 () GA\n"))),
         ("ten axis values", live_graph().replace("%_0 14 0 0 0 0 0 () GA", "%_0 14 0 0 0 0 0 () 0 0 GA")),
-        ("a pie graph", live_graph().replace("%_5 0 0 14", "%_8 0 0 14")),
-        ("a scatter graph", live_graph().replace("%_5 0 0 14", "%_9 0 0 14")),
+        ("a pie graph without wedges", live_graph().replace("%_5 0 0 14", "%_8 0 0 14")),
+        ("a scatter graph with a series for each column", live_graph().replace("%_5 0 0 14", "%_9 0 0 14").replace("%_0 13 0", "%_0 14 0")),
         ("type 11", live_graph().replace("%_5 0 0 14", "%_11 0 0 14")),
         ("legends in wedges", live_graph().replace("%_5 0 0 14", "%_5 0 0 15")),
-        ("the right axis", live_graph().replace("6 44 Gy", "6 45 Gy")),
+        ("the right axis, the left one drawn", live_graph().replace("6 44 Gy", "6 45 Gy")),
+        ("the left axis, the right one drawn", with_edges(&live_graph(), RIGHT_EDGE)),
+        ("the right axis without the bottom one", with_edges(&live_graph().replace("6 44 Gy", "6 45 Gy"), "300 200 m\n300 100 L\n100 105 L\nS\n")),
+        ("the right axis, both drawn", with_edges(&live_graph().replace("6 44 Gy", "6 45 Gy"), BOTH_EDGES)),
+        ("the left axis, both drawn", with_edges(&live_graph(), BOTH_EDGES)),
+        (
+            "the left axis, a part of the right one drawn",
+            with_edges(&live_graph(), &format!("{LEFT_EDGE}{}", clipped_ops((250.0, 120.0, 320.0, 180.0), RIGHT_EDGE))),
+        ),
+        (
+            // Beside a fill as large as the plot, which the art of a graph takes in.
+            "the axes hidden by a clip group",
+            with_edges(
+                &live_graph(),
+                &format!("{}f\n{}", rect_path(100.0, 100.0, 300.0, 200.0), clipped_ops((150.0, 120.0, 200.0, 180.0), LEFT_EDGE)),
+            ),
+        ),
         ("lines as shapes 0 pt wide", live_graph().replace("%_5 0 0 14 0 1 0 0 6", "%_5 0 0 14 0 1 1 0 0")),
-        ("both axes alike", live_graph().replace(LIVE_DIALOG, "%_10 2 0 1 90 80 0 Gd\n")),
+        ("both axes alike, the right one not drawn", live_graph().replace(LIVE_DIALOG, BOTH_DIALOG)),
+        ("both axes alike, the left one not drawn", with_edges(&live_graph().replace(LIVE_DIALOG, BOTH_DIALOG), RIGHT_EDGE)),
+        ("both axes of 2", with_edges(&live_graph().replace(LIVE_DIALOG, "%_10 2 0 2 90 80 0 Gd\n"), BOTH_EDGES)),
+        (
+            // Its own values are kept with the graph, which holds 100 divisions at most.
+            "a left axis of 101 divisions beside the right one",
+            with_edges(&live_graph().replace("6 44 Gy", "6 45 Gy").replace("%_0 14 0 0 0 2 0 ( units)", "%_1 14 0 101 1 2 0 ( units)"), RIGHT_EDGE),
+        ),
         ("a subscription", live_graph().replace(LIVE_DIALOG, &format!("{LIVE_DIALOG}%_0 0 1 1 1 Gj\n"))),
         ("a customization", live_graph().replace("GC\n", "GC\n%_2 Gt\n%_(Bars) GD\n%_GT\n")),
         ("customizations without their version", live_graph().replace("GC\n", "GC\n%_Gt\n%_GT\n")),
@@ -20230,6 +20922,231 @@ fn graphs_the_model_cant_keep_stay_plain_art() {
     }
 }
 
+/// The arc of `quarters` quarter circles of radius `r` around `x` 150, clockwise from quarter `from`
+/// (0 is the top): the point it starts at, and its curves.
+fn arc_ops(x: f64, r: f64, from: usize, quarters: usize) -> (String, String) {
+    let dir = |q: usize| [(0.0, 1.0), (1.0, 0.0), (0.0, -1.0), (-1.0, 0.0)][q % 4];
+    let at = |(ax, ay): (f64, f64), (bx, by): (f64, f64)| format!("{:.4} {:.4}", x + r * (ax + 0.5523 * bx), 150.0 + r * (ay + 0.5523 * by));
+    let curves = (from..from + quarters)
+        .map(|q| format!("{} {} {} C\n", at(dir(q), dir(q + 1)), at(dir(q + 1), dir(q)), at(dir(q + 1), (0.0, 0.0))))
+        .collect();
+    (at(dir(from), (0.0, 0.0)), curves)
+}
+
+/// A pie's wedge, from its center out, along its arc ([`arc_ops`]) and back.
+fn wedge_ops(x: f64, r: f64, from: usize, quarters: usize) -> String {
+    let (start, curves) = arc_ops(x, r, from, quarters);
+    format!("{x} 150 m\n{start} L\n{curves}{x} 150 L\nf\n")
+}
+
+/// A pie graph on the plot 100 100 300 200 with style record `style`, of the table rows `rows` (Q1 to
+/// Q3), whose series East and West are drawn as the paths `east` and `west`.
+fn pie_graph(style: &str, rows: [&str; 3], east: &str, west: &str) -> String {
+    let [a, b, c] = rows;
+    format!(
+        "%_Gs\n%_100 200 300 100 Gb\n{style}{LIVE_DIALOG}{LIVE_AXES}%_4 3 1 1 Gz\n%_() Gc (East) Gc (West) Gc\n\
+         %_(Q1) Gc {a} (Q2) Gc {b} (Q3) Gc {c} Gc GC\n\
+         u\nu\n0.5 0 0 0 k\n{east}U\n%_2 1 0 0 Go\nu\n0 0.5 0 0 k\n{west}U\n%_2 2 0 0 Go\nU\n%_GS\n"
+    )
+}
+
+/// A pie graph's style record: a legend beside the pies.
+const PIE_STYLE: &str = "%_8 0 0 14 0 1 0 0 6 44 Gy\n";
+
+/// [`pie_graph`] of three pies of radius 30: a quarter and three, two halves, and a whole circle.
+fn even_pies(style: &str) -> String {
+    let east = [wedge_ops(135.0, 30.0, 0, 1), wedge_ops(200.0, 30.0, 0, 2), wedge_ops(265.0, 30.0, 0, 4)].concat();
+    let west = [wedge_ops(135.0, 30.0, 1, 3), wedge_ops(200.0, 30.0, 2, 2)].concat();
+    pie_graph(style, ["1 3", "2 2", "4 0"], &east, &west)
+}
+
+/// A pie graph (type 8) keeps its table, its legend's place (`pieLegendStyle` 14 beside it, 15 in the
+/// wedges, 16 none) and each series' paint. Its pies are the wedges around one center each: of one
+/// size they are Even, of different sizes sized by their totals, and their order gives the sort. A pie
+/// of one value is a circle, with or without the line to its center.
+#[test]
+fn a_pie_graph_whose_records_read_whole_keeps_its_data_and_settings() {
+    use vectorcraft_doc::{PiePosition, PieSort};
+    let live = |text: &str| {
+        let r = read(stream7(&layer7("Graph", text)).as_bytes()).unwrap();
+        assert!(r.warnings.is_empty(), "{text}: {:?}", r.warnings);
+        let a = art(&r.doc);
+        assert_eq!(a.len(), 1, "{text}");
+        let index: Vec<_> = a[0].children().unwrap().iter().map(|k| k.extras().series_index).collect();
+        assert_eq!(index, [Some(0), Some(1)], "{text}");
+        a[0].extras().graph.clone().unwrap_or_else(|| panic!("{text}: a live graph"))
+    };
+    for (legend, shown, wedges) in [(14, true, false), (15, true, true), (16, false, false)] {
+        let g = live(&even_pies(&PIE_STYLE.replace(" 14 ", &format!(" {legend} "))));
+        assert_eq!((g.kind, g.legend, g.pie_legend_in_wedges), (GraphKind::Pie, shown, wedges), "legend {legend}");
+        assert_eq!(g.pie_position, PiePosition::Even, "legend {legend}");
+        assert_eq!((g.series.as_slice(), g.categories.len()), (&["East".to_string(), "West".to_string()][..], 3));
+        assert_eq!(g.cells(), [[Some(1.0), Some(3.0)], [Some(2.0), Some(2.0)], [Some(4.0), Some(0.0)]]);
+        let fills: Vec<_> = g.series_paints.iter().map(|p| p.fill.clone()).collect();
+        assert_eq!(fills, [Some(Paint::solid(Color::cmyk(0.5, 0.0, 0.0, 0.0))), Some(Paint::solid(Color::cmyk(0.0, 0.5, 0.0, 0.0)))]);
+        assert!((g.rect.width() - 200.0).abs() < 1e-9 && (g.rect.height() - 100.0).abs() < 1e-9, "{:?}", g.rect);
+    }
+    // Pie percentages that are not shown.
+    assert_eq!(live(&even_pies(&PIE_STYLE.replace(" 44 ", " 44 0 2 "))).kind, GraphKind::Pie);
+    // The whole circle without the line to its center.
+    let (start, curves) = arc_ops(265.0, 30.0, 0, 4);
+    let circle = even_pies(PIE_STYLE).replace(&wedge_ops(265.0, 30.0, 0, 4), &format!("{start} m\n{curves}f\n"));
+    assert_eq!(live(&circle).pie_position, PiePosition::Even);
+    // Totals 4, 4 and 16.
+    let east = [wedge_ops(135.0, 15.0, 0, 1), wedge_ops(200.0, 15.0, 0, 4), wedge_ops(265.0, 30.0, 0, 2)].concat();
+    let west = [wedge_ops(135.0, 15.0, 1, 3), wedge_ops(265.0, 30.0, 2, 2)].concat();
+    assert_eq!(live(&pie_graph(PIE_STYLE, ["1 3", "4 0", "8 8"], &east, &west)).pie_position, PiePosition::Ratio);
+    // West's wedge first in the first pie, where it is the largest, and in the second, where the two are
+    // equal: the first pie's order. With East's first in the second pie, each pie is in its own order.
+    assert_eq!(live(&even_pies(PIE_STYLE)).pie_sort, PieSort::None);
+    for (second, sort) in [(2, PieSort::First), (0, PieSort::All)] {
+        let east = [wedge_ops(135.0, 30.0, 3, 1), wedge_ops(200.0, 30.0, second, 2), wedge_ops(265.0, 30.0, 0, 4)].concat();
+        let west = [wedge_ops(135.0, 30.0, 0, 3), wedge_ops(200.0, 30.0, 2 - second, 2)].concat();
+        assert_eq!(live(&pie_graph(PIE_STYLE, ["1 3", "2 2", "4 0"], &east, &west)).pie_sort, sort);
+    }
+    // A legend swatch in its series' group is no wedge.
+    let swatch = format!("{}f\nU\n%_2 1 0 0 Go", rect_path(310.0, 180.0, 318.0, 188.0));
+    assert_eq!(live(&even_pies(PIE_STYLE).replace("U\n%_2 1 0 0 Go", &swatch)).pie_position, PiePosition::Even);
+}
+
+/// A pie graph that shows percentages, holds a negative value, or whose wedges are not one pie for
+/// each row in the plot keeps its drawn art as plain objects, with one note.
+#[test]
+fn pie_graphs_the_model_cant_keep_stay_plain_art() {
+    let pies = even_pies(PIE_STYLE);
+    let half = wedge_ops(200.0, 30.0, 0, 2);
+    // East's or West's wedges, the first pie's a quarter turn on.
+    let turned = |series: usize| match series {
+        0 => [wedge_ops(135.0, 30.0, 1, 1), wedge_ops(200.0, 30.0, 0, 2), wedge_ops(265.0, 30.0, 0, 4)].concat(),
+        _ => [wedge_ops(135.0, 30.0, 2, 3), wedge_ops(200.0, 30.0, 2, 2)].concat(),
+    };
+    // The pies of `even_pies` with the radii `r`.
+    let sized = |r: [f64; 3], rows: [&str; 3]| {
+        let east = [wedge_ops(135.0, r[0], 0, 1), wedge_ops(200.0, r[1], 0, 2), wedge_ops(265.0, r[2], 0, 4)].concat();
+        let west = [wedge_ops(135.0, r[0], 1, 3), wedge_ops(200.0, r[1], 2, 2)].concat();
+        pie_graph(PIE_STYLE, rows, &east, &west)
+    };
+    // Two pies of different sizes on one center.
+    let east = [wedge_ops(200.0, 30.0, 0, 1), wedge_ops(200.0, 20.0, 0, 2), wedge_ops(265.0, 30.0, 0, 4)].concat();
+    let west = [wedge_ops(200.0, 30.0, 1, 3), wedge_ops(200.0, 20.0, 2, 2)].concat();
+    let cases = [
+        ("percentages", even_pies(&PIE_STYLE.replace(" 44 ", " 44 1 2 "))),
+        ("legend style 17", even_pies(&PIE_STYLE.replace(" 14 ", " 17 "))),
+        ("a negative value", pies.replace("Gc 1 3 (Q2)", "Gc 1 -3 (Q2)")),
+        ("a pie past the plot", pies.replace(&wedge_ops(265.0, 30.0, 0, 4), &wedge_ops(290.0, 30.0, 0, 4))),
+        // In the plot, 9 pt from the middle of the third row's share, and 10 pt below the plot's middle.
+        ("a pie off its row's place", pies.replace(&wedge_ops(265.0, 30.0, 0, 4), &wedge_ops(258.0, 30.0, 0, 4))),
+        ("pies off the plot's middle", pies.replace("%_100 200 300 100 Gb", "%_100 220 300 100 Gb")),
+        ("a row without its pie", pies.replace(&wedge_ops(265.0, 30.0, 0, 4), "")),
+        ("a pie without its row", pies.replace("Gc 4 0 Gc", "Gc 0 0 Gc")),
+        ("pies on one center", pie_graph(PIE_STYLE, ["1 3", "2 2", "4 0"], &east, &west)),
+        ("the largest total with the smallest pie", sized([30.0, 30.0, 15.0], ["1 3", "2 2", "16 0"])),
+        ("equal totals with pies of two sizes", sized([15.0, 30.0, 30.0], ["1 3", "2 2", "16 0"])),
+        ("a pie turned from the top", pie_graph(PIE_STYLE, ["1 3", "2 2", "4 0"], &turned(0), &turned(1))),
+        ("wedges that aren't their values", pies.replace("Gc 1 3 (Q2)", "Gc 2 3 (Q2)")),
+        // The first curve's control points moved 10 pt, one each way, which leaves its ends and its middle
+        // on the circle.
+        ("a circle off its curve", pies.replace("281.5690 180.0000 295.0000 166.5690", "291.5690 180.0000 285.0000 166.5690")),
+        ("a wedge off its curve", pies.replace("216.5690 180.0000 230.0000 166.5690", "226.5690 180.0000 220.0000 166.5690")),
+        ("a value without its wedge", pies.replace(&wedge_ops(200.0, 30.0, 2, 2), "")),
+        ("a value with two wedges", pies.replace(&half, &half.repeat(2))),
+        ("a wedge of another size than its pie", pies.replace(&half, &wedge_ops(200.0, 28.0, 0, 2))),
+        // Half the second pie, its arc once around too much: the same ends, but it fills the whole circle.
+        ("a wedge that goes around once too often", pies.replace(&wedge_ops(200.0, 30.0, 2, 2), &wedge_ops(200.0, 30.0, 2, 6))),
+        ("a triangle beside the wedges", pies.replace(&half, &format!("{half}310 180 m\n318 180 L\n314 188 L\nf\n"))),
+        ("a wedge of three sides", pies.replace(&half, &half.replacen("200 150 m\n", "200 150 m\n205 160 L\n", 1))),
+        ("a wedge of two paths", pies.replace(&half, &half.replacen("200 150 m\n", "190 140 m\n195 145 L\n200 150 m\n", 1))),
+    ];
+    for (what, text) in cases {
+        let r = read(stream7(&layer7("Graph", &text)).as_bytes()).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(r.warnings, [GRAPH_PLAIN], "{what}");
+        assert_eq!(live_graphs(&r.doc), (vec![], 0), "{what}");
+        let kids = art(&r.doc)[0].children().map(Vec::len);
+        assert_eq!(kids, Some(2), "{what}: the drawn art is kept");
+    }
+}
+
+/// A scatter graph's bottom axis in [`LIVE_AXES`]' place: a value axis with a short tick mark at each
+/// value.
+fn scatter_axes() -> String {
+    LIVE_AXES.replace("%_0 13 0 0 0 0 1 () GA", "%_0 14 0 0 0 0 0 () GA")
+}
+
+/// `text`, [`live_graph`] or a graph of its shape, as a scatter graph with style record `style`: series
+/// East and West, a pair of y and x columns each, tagged by the columns `tags`.
+fn as_scatter(text: &str, style: &str, tags: [usize; 2]) -> String {
+    let table = "%_3 5 1 1 Gz\n%_() Gc (East) Gc () Gc (West) Gc () Gc\n%_(Q1) Gc 5 3 1 2 (Q2) Gc 7 8 4 () Gc GC\n";
+    // The first series' tag is the first one left once the second's is replaced.
+    text.replace(LIVE_STYLE, style)
+        .replace(LIVE_AXES, &scatter_axes())
+        .replace(LIVE_TABLE, table)
+        .replace("%_2 2 0 0 Go", &format!("%_2 {} 0 0 Go", tags[1]))
+        .replacen("%_2 1 0 0 Go", &format!("%_2 {} 0 0 Go", tags[0]), 1)
+}
+
+/// A scatter graph's style record: marks joined by lines.
+const SCATTER_STYLE: &str = "%_9 0 0 14 1 1 0 0 6 44 Gy\n";
+
+/// A scatter graph (type 9) keeps its table, a pair of y and x columns for each series, and a paint
+/// for each pair. Its series are tagged by the first column of their pair or by their number, with or
+/// without the label column counted. Its bottom axis' ticks are not kept as category ticks.
+#[test]
+fn a_scatter_graph_whose_records_read_whole_keeps_its_data_and_settings() {
+    let live = |text: &str| {
+        let r = read(stream7(&layer7("Graph", text)).as_bytes()).unwrap();
+        assert!(r.warnings.is_empty(), "{text}: {:?}", r.warnings);
+        let a = art(&r.doc);
+        let index: Vec<_> = a[0].children().unwrap().iter().map(|k| k.extras().series_index).collect();
+        assert_eq!(index, [Some(0), Some(1), None], "{text}");
+        a[0].extras().graph.clone().unwrap_or_else(|| panic!("{text}: a live graph"))
+    };
+    for tags in [[1, 3], [0, 2], [1, 2], [0, 1]] {
+        let g = live(&as_scatter(&live_graph(), SCATTER_STYLE, tags));
+        assert_eq!((g.kind, g.mark_points, g.connect_points), (GraphKind::Scatter, true, true), "{tags:?}");
+        assert_eq!(g.series, ["East", "", "West", ""], "{tags:?}");
+        assert_eq!(g.cells(), [[Some(5.0), Some(3.0), Some(1.0), Some(2.0)], [Some(7.0), Some(8.0), Some(4.0), None]], "{tags:?}");
+        assert_eq!(g.series_paints.len(), 2, "{tags:?}");
+        assert_eq!((g.category_tick_length, g.category_tick_marks), (TickLength::None, 1), "{tags:?}");
+    }
+    // A series draws its line unfilled beside its filled marks.
+    let text = live_graph().replacen(&series_mark(), &series_mark_and_outline(), 1);
+    assert_eq!(live(&as_scatter(&text, SCATTER_STYLE, [1, 3])).kind, GraphKind::Scatter);
+    // Lines drawn as shapes, whose thin black outline is not the series' stroke.
+    let style = "%_9 0 0 14 1 1 1 0 8 44 Gy\n";
+    let g = live(&as_scatter(&band_graph(LIVE_STYLE), style, [1, 3]));
+    assert_eq!((g.filled_lines, g.line_width), (true, Some(8.0)));
+    let strokes: Vec<_> = g.series_paints.iter().map(|p| (p.stroke.clone(), p.stroke_width)).collect();
+    assert_eq!(strokes, [(None, None), (None, None)]);
+}
+
+/// A scatter graph whose series are not tagged one for each pair, or whose bottom axis has set values,
+/// text or tick marks the model draws otherwise, keeps its drawn art as plain objects, with one note.
+#[test]
+fn scatter_graphs_the_model_cant_keep_stay_plain_art() {
+    let graph = |tags| as_scatter(&live_graph(), SCATTER_STYLE, tags);
+    let bottom = |before: &str, end: &str| graph([1, 3]).replacen("%_1 () Ga\n%_0 14 0 0 0 0 0 () GA", &format!("%_1 ({before}) Ga\n%_{end} GA"), 1);
+    let cases = [
+        ("tagged by an x column", graph([1, 4])),
+        ("tagged past the pairs", graph([1, 5])),
+        ("tagged twice", graph([1, 1])),
+        ("set values", bottom("", "1 14 0 10 5 0 0 ()")),
+        ("text before its values", bottom("$", "0 14 0 0 0 0 0 ()")),
+        ("text after its values", bottom("", "0 14 0 0 0 0 0 (m)")),
+        ("no tick marks", bottom("", "0 13 0 0 0 0 0 ()")),
+        ("tick marks across the plot", bottom("", "0 15 0 0 0 0 0 ()")),
+        ("three tick marks a value", bottom("", "0 14 0 0 0 3 0 ()")),
+        ("legends in wedges", graph([1, 3]).replace("%_9 0 0 14", "%_9 0 0 15")),
+        ("a plot the axes aren't on", graph([1, 3]).replace("%_100 200 300 100 Gb", "%_50 200 300 100 Gb")),
+    ];
+    for (what, text) in cases {
+        let r = read(stream7(&layer7("Graph", &text)).as_bytes()).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(r.warnings, [GRAPH_PLAIN], "{what}");
+        assert_eq!(live_graphs(&r.doc), (vec![], 0), "{what}");
+        let kids = art(&r.doc)[0].children().map(Vec::len);
+        assert_eq!(kids, Some(3), "{what}: the drawn art is kept");
+    }
+}
+
 /// A graph in a group or a clipping group keeps its data on its own group, not the container's; of
 /// two graphs in one layer, each is kept or left plain on its own, and the note is given once.
 #[test]
@@ -20252,6 +21169,927 @@ fn graphs_are_kept_one_by_one_wherever_they_are() {
     assert_eq!(a.len(), 3);
     let live: Vec<bool> = a.iter().map(|n| n.extras().graph.is_some()).collect();
     assert_eq!(live, [true, false, true]);
+}
+
+/// The layers of a graph design's definition ([`pattern7`]), its tile 20 points square: a red square 2
+/// points inside the tile, and a black 1-point line that ends 10 points above it.
+const DESIGN_LAYERS: &str = "(0 O 0 R) @\n(1 0 0 Xa 2 2 m 2 18 L 18 18 L 18 2 L f) &\n(0 O 0 R 0 0 0 1 K) @\n(1 w 10 18 m 10 30 L S) &\n";
+
+/// A copy of a graph design at `x`, in a group of its own, tagged as one data bar.
+fn design_copy(x: f64) -> String {
+    format!("u\n0 0 0 1 k\n{}f\nU\n%_4 1 0 0 Go\n", rect_path(x, 100.0, x + 20.0, 150.0))
+}
+
+/// [`live_graph`] with the customizations `customs`, each of its series drawn as the column `marks` gives.
+fn customized(customs: &str, marks: [String; 2]) -> String {
+    let [east, west] = marks;
+    live_graph()
+        .replace(LIVE_TABLE, &format!("{LIVE_TABLE}%_2 Gt\n{customs}%_GT\n"))
+        .replace(&series_bar(110.0), &east)
+        .replace(&series_bar(140.0), &west)
+}
+
+/// [`customized`], both series drawn with copies of a design.
+fn designed_columns(customs: &str) -> String {
+    customized(customs, [design_copy(110.0), design_copy(140.0)])
+}
+
+/// [`customized`], both series drawn as plain bars.
+fn plain_columns(customs: &str) -> String {
+    customized(customs, [series_bar(110.0), series_bar(140.0)])
+}
+
+/// Whether `doc` has a swatch of a pattern.
+fn has_pattern_swatch(doc: &Document) -> bool {
+    doc.swatches.iter().any(|w| matches!(w.paint, Paint::Pattern { .. }))
+}
+
+/// The customizations of a graph's columns (appendix A.3, `GD`, `Ge`, `Gx`) set each series' column
+/// design: its type, the value a copy of a repeating one stands for, and how its last copy ends. The
+/// pattern definition they name becomes a graph design, and no pattern or swatch.
+#[test]
+fn a_graphs_column_designs_come_in_with_each_type() {
+    use vectorcraft_doc::{ColumnDesign, ColumnType, Fractions, GraphDesign};
+    let setup = pattern7("Bars", DESIGN_LAYERS);
+    for (design, column_type, each, fractions) in [
+        ("%_(Bars) 6 0 0 GD\n", ColumnType::Vertical, ColumnDesign::EACH, Fractions::Chop),
+        ("%_(Bars) 7 16 0 GD\n", ColumnType::Uniform, ColumnDesign::EACH, Fractions::Chop),
+        ("%_(Bars) 8 16 0 GD\n%_2.5 Ge\n", ColumnType::Repeating, 2.5, Fractions::Chop),
+        ("%_(Bars) 8 17 0 GD\n%_1 Ge\n", ColumnType::Repeating, 1.0, Fractions::Scale),
+        ("%_(Bars) 9 0 0 GD\n", ColumnType::Sliding, ColumnDesign::EACH, Fractions::Chop),
+    ] {
+        let s = pattern_read7(&setup, &layer7("Graph", &designed_columns(&format!("{design}%_1 2 Gx\n%_GX\n"))));
+        assert_eq!(s.warnings.len(), 0, "{design}: {:?}", s.warnings);
+        let (graphs, tagged) = live_graphs(&s.doc);
+        assert_eq!((graphs.len(), tagged), (1, 2), "{design}");
+        let g = graphs[0].extras().graph.clone().unwrap();
+        let want = ColumnDesign { design: "Bars".into(), column_type, each, fractions };
+        assert_eq!(g.series_columns, vec![Some(want); 2], "{design}");
+        assert_eq!(g.series_markers.len(), 0, "{design}");
+        assert_eq!(g.series_paints, vec![vectorcraft_doc::SeriesPaint::default(); 2], "{design}: copies give no paint");
+        let mut copies = 0;
+        graphs[0].walk(&mut |n| copies += usize::from(n.extras().graph_design_art));
+        assert_eq!(copies, 2, "{design}: the copies are the design's");
+        // The design: the tile as its frame, then the art, what reaches past the tile included.
+        assert_eq!(s.doc.graph_designs.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["Bars"]);
+        let art = &s.doc.graph_designs[0].art;
+        assert_eq!(GraphDesign::frame(art), Some(Rect::new(0.0, -20.0, 20.0, 0.0)));
+        let members = art.children().unwrap();
+        assert_eq!(members.len(), 3, "{design}");
+        assert!(fill(&members[0]).is_none() && members[0].appearance.stroke().is_none(), "the frame isn't painted");
+        assert_eq!(fill(&members[1]).color(), Some(Color::rgb(1.0, 0.0, 0.0)));
+        assert_eq!(members[1].geometric_bounds(), Some(Rect::new(2.0, -18.0, 18.0, -2.0)));
+        assert_eq!(members[2].geometric_bounds(), Some(Rect::new(10.0, -30.0, 10.0, -18.0)));
+        assert_eq!(s.doc.patterns.len(), 0, "{design}");
+        assert!(!has_pattern_swatch(&s.doc), "{design}");
+    }
+}
+
+/// A customization's target sets which series take its design: the whole graph (0), all series (1),
+/// one series (2) by its column (`Gl`), and for mark designs all marks (5) or one series' marks (6).
+/// Each parameter keeps its value until it is given again, and a later customization replaces an
+/// earlier one.
+#[test]
+fn a_graphs_customizations_set_designs_for_the_series_they_name() {
+    let setup = format!("{}{}", pattern7("Bars", DESIGN_LAYERS), pattern7("Dots", DESIGN_LAYERS));
+    let bars = "%_(Bars) 6 16 0 GD\n";
+    let (b, d) = (Some("Bars"), Some("Dots"));
+    for (customs, want) in [
+        (format!("{bars}%_0 3 Gx\n%_GX\n"), vec![b, b]),
+        (format!("{bars}%_1 3 Gx\n%_GX\n"), vec![b, b]),
+        (format!("{bars}%_5 3 Gx\n%_GX\n"), vec![b, b]),
+        (format!("{bars}%_1 Gl\n%_2 3 Gx\n%_GX\n"), vec![None, b]),
+        (format!("{bars}%_0 Gl\n%_6 3 Gx\n%_GX\n"), vec![b]),
+        // The second one sets the column only.
+        (format!("%_1 Gl\n{bars}%_2 3 Gx\n%_GX\n%_0 Gl\n%_GX\n"), vec![b, b]),
+        (format!("{bars}%_1 3 Gx\n%_GX\n%_(Dots) 6 16 0 GD\n%_1 Gl\n%_2 3 Gx\n%_GX\n"), vec![b, d]),
+        // Parameters only other customizations use.
+        (format!("%_10 Gr\n%_5 Gv\n{bars}%_1 3 Gx\n%_GX\n"), vec![b, b]),
+        // No customization.
+        (String::new(), vec![]),
+    ] {
+        let s = pattern_read7(&setup, &layer7("Graph", &plain_columns(&customs)));
+        assert_eq!(s.warnings.len(), 0, "{customs}: {:?}", s.warnings);
+        let (graphs, _) = live_graphs(&s.doc);
+        assert_eq!(graphs.len(), 1, "{customs}");
+        let g = graphs[0].extras().graph.clone().unwrap();
+        assert_eq!(g.series_markers.iter().map(Option::as_deref).collect::<Vec<_>>(), want, "{customs}");
+        assert_eq!(g.series_columns.len(), 0, "{customs}");
+    }
+    // One series drawn with a design beside one with plain columns.
+    let one = customized("%_(Bars) 6 16 0 GD\n%_1 Gl\n%_2 2 Gx\n%_GX\n", [series_bar(110.0), design_copy(140.0)]);
+    let s = pattern_read7(&setup, &layer7("Graph", &one));
+    assert_eq!(s.warnings.len(), 0, "{:?}", s.warnings);
+    let g = live_graphs(&s.doc).0[0].extras().graph.clone().unwrap();
+    assert_eq!(g.series_columns.iter().map(|c| c.as_ref().map(|c| c.design.as_str())).collect::<Vec<_>>(), [None, b]);
+    assert_eq!(g.series_paints[0].fill, Some(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0))), "the plain series keeps its paint");
+}
+
+/// A graph whose customizations hold something else, name a design the setup doesn't define, or ask
+/// for more copies than a graph may draw keeps its drawn art as plain objects, with one note, and
+/// makes no graph design.
+#[test]
+fn graphs_with_customizations_the_model_cant_keep_stay_plain_art() {
+    let setup = pattern7("Bars", DESIGN_LAYERS);
+    let apply = "%_1 2 Gx\n%_GX\n";
+    let cases = [
+        ("a design type past the list", designed_columns(&format!("%_(Bars) 10 16 0 GD\n{apply}"))),
+        ("a design type before the list", designed_columns(&format!("%_(Bars) 5 16 0 GD\n{apply}"))),
+        ("a partial type that isn't one", designed_columns(&format!("%_(Bars) 6 15 0 GD\n{apply}"))),
+        ("a design turned in the legend", designed_columns(&format!("%_(Bars) 6 16 1 GD\n{apply}"))),
+        ("a design the setup doesn't define", designed_columns(&format!("%_(Stars) 6 16 0 GD\n{apply}"))),
+        ("an empty name", designed_columns(&format!("%_() 6 16 0 GD\n{apply}"))),
+        ("no design", designed_columns(apply)),
+        ("repeating copies without a value", designed_columns(&format!("%_(Bars) 8 16 0 GD\n{apply}"))),
+        ("repeating copies of 0", designed_columns(&format!("%_(Bars) 8 16 0 GD\n%_0 Ge\n{apply}"))),
+        ("repeating copies of -1", designed_columns(&format!("%_(Bars) 8 16 0 GD\n%_-1 Ge\n{apply}"))),
+        ("repeating copies without a partial type", designed_columns(&format!("%_(Bars) 8 0 0 GD\n%_1 Ge\n{apply}"))),
+        ("too many copies", designed_columns(&format!("%_(Bars) 8 16 0 GD\n%_0.00001 Ge\n{apply}"))),
+        ("a column past the table", designed_columns("%_(Bars) 6 16 0 GD\n%_2 Gl\n%_2 2 Gx\n%_GX\n")),
+        ("one series without its legend", designed_columns("%_(Bars) 6 16 0 GD\n%_4 2 Gx\n%_GX\n")),
+        ("all marks as a column design's target", designed_columns("%_(Bars) 6 16 0 GD\n%_5 2 Gx\n%_GX\n")),
+        ("a customization without a design", plain_columns("%_(Bars) 6 16 0 GD\n%_1 0 Gx\n%_GX\n")),
+        ("a graph type set for a series", plain_columns("%_(Bars) 6 16 0 GD\n%_1 1 Gx\n%_GX\n")),
+        ("a paint given to a series drawn with copies", designed_columns(&format!("%_(Bars) 6 16 0 GD\n{apply}%_1 Gp\n%_1 Gl\n%_2 0 Gx\n%_GX\n"))),
+        ("a customization that isn't applied", plain_columns("%_(Bars) 6 16 0 GD\n%_1 3 Gx\n")),
+        ("operands before GX", plain_columns("%_(Bars) 6 16 0 GD\n%_1 3 Gx\n%_1 GX\n")),
+        ("a plain column in a series with a design", customized(&format!("%_(Bars) 6 16 0 GD\n{apply}"), [design_copy(110.0), series_bar(140.0)])),
+        ("copies in a series without a design", designed_columns("")),
+    ];
+    for (what, text) in cases {
+        let s = pattern_read7(&setup, &layer7("Graph", &text));
+        assert_eq!(s.warnings, [GRAPH_PLAIN], "{what}");
+        assert_eq!(live_graphs(&s.doc), (vec![], 0), "{what}");
+        assert_eq!(s.doc.graph_designs.len(), 0, "{what}");
+        assert_eq!(s.doc.patterns.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Bars"], "{what}: the definition stays a pattern");
+        assert_eq!(art(&s.doc)[0].children().map(Vec::len), Some(3), "{what}: the drawn art is kept");
+    }
+}
+
+/// The one live graph of a file whose layer holds `text`, read without a warning.
+fn one_live_graph(text: &str) -> Box<vectorcraft_doc::GraphSpec> {
+    let r = read(stream7(&layer7("Graph", text)).as_bytes()).unwrap_or_else(|e| panic!("{text}: {e}"));
+    assert_eq!(r.warnings.len(), 0, "{text}: {:?}", r.warnings);
+    let (graphs, tagged) = live_graphs(&r.doc);
+    assert_eq!((graphs.len(), tagged), (1, 2), "{text}");
+    graphs[0].extras().graph.clone().unwrap_or_else(|| panic!("{text}: a live graph"))
+}
+
+/// The series West drawn as a magenta line 1 pt wide.
+fn west_line() -> String {
+    "0 1 0 0 K\n1 w\n140 120 m\n180 150 L\nS\n%_5 2 0 0 Go\n".to_string()
+}
+
+/// A customization that sets a graph style (`Gy` with `Gx`'s customization 1) gives the series it names,
+/// or all of them, a type of their own; the one set last stays. The settings of its lines are the graph's.
+#[test]
+fn a_graphs_customizations_set_the_type_of_the_series_they_name() {
+    let line = "%_7 0 0 14 0 1 0 0 6 44 Gy\n";
+    let (column, lines) = (GraphKind::Column, GraphKind::Line);
+    for (customs, kind, kinds) in [
+        (format!("%_1 Gl\n{line}%_2 1 Gx\n%_GX\n"), column, vec![None, Some(lines)]),
+        // A style of all series is the graph's.
+        (format!("{line}%_1 1 Gx\n%_GX\n%_0 Gl\n{LIVE_STYLE}%_2 1 Gx\n%_GX\n"), lines, vec![Some(column)]),
+        (format!("%_0 Gl\n{line}%_2 1 Gx\n%_GX\n{LIVE_STYLE}%_0 1 Gx\n%_GX\n%_1 Gl\n{line}%_2 1 Gx\n%_GX\n"), column, vec![None, Some(lines)]),
+    ] {
+        let g = one_live_graph(&customized(&customs, [series_bar(110.0), west_line()]));
+        assert_eq!((g.kind, &g.series_kinds), (kind, &kinds), "{customs}");
+        assert_eq!((g.value_axis, g.separate_scales), (vectorcraft_doc::ValueAxisSide::Left, false), "{customs}");
+        assert_eq!(g.series_paints[0].fill, Some(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0))), "{customs}");
+        let stroke = (g.series_paints[1].stroke.clone(), g.series_paints[1].stroke_width);
+        assert_eq!(stroke, (Some(Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0))), Some(1.0)), "{customs}");
+        assert!(!g.mark_points && g.connect_points && !g.filled_lines, "{customs}: {g:?}");
+    }
+    // The legends go across the top when the whole graph's style puts them there. The series' styles hold
+    // the value as a placeholder.
+    let top = "%_5 0 0 14 0 1 0 1 6 44 Gy\n";
+    for (customs, across_top) in [
+        (format!("{top}%_0 1 Gx\n%_GX\n"), true),
+        (format!("{top}%_0 1 Gx\n%_GX\n{LIVE_STYLE}%_1 Gl\n%_2 1 Gx\n%_GX\n"), true),
+        (format!("{top}%_1 1 Gx\n%_GX\n"), false),
+    ] {
+        let g = one_live_graph(&plain_columns(&customs));
+        assert_eq!((g.kind, g.series_kinds.len(), g.legend_across_top), (column, 0, across_top), "{customs}");
+    }
+    // Lines drawn as shapes, 8 pt wide, with marks, in a graph of columns whose own style has neither.
+    let filled = "%_1 Gl\n%_7 0 0 14 1 1 1 0 8 44 Gy\n%_2 1 Gx\n%_GX\n";
+    let g = one_live_graph(&customized(filled, [series_bar(110.0), band_series(140.0)]));
+    assert_eq!((g.mark_points, g.filled_lines, g.line_width), (true, true, Some(8.0)));
+    assert_eq!(g.series_paints[1].stroke, None, "the bands' outline isn't the series' stroke");
+}
+
+/// A graph style measures its series against the right axis (`whichAxis` 45). A graph with series on both
+/// axes has a scale of its own on each, its series' groups tagged on theirs or on none.
+#[test]
+fn a_graphs_series_on_both_axes_have_separate_scales() {
+    let right = LIVE_STYLE.replace("44 Gy", "45 Gy");
+    let one = plain_columns(&format!("%_1 Gl\n{right}%_2 1 Gx\n%_GX\n"));
+    for (what, text) in [
+        ("tagged on the right axis", one.replace("%_2 2 0 0 Go", "%_2 2 0 4 Go")),
+        ("tagged on no axis", one.clone()),
+        // `useBothAxis` means something only while all series are on one axis.
+        ("both axes alike", one.replace(LIVE_DIALOG, "%_10 2 0 1 90 80 0 Gd\n")),
+        ("the graph's own style on the right axis", plain_columns(&format!("{LIVE_STYLE}%_0 Gl\n%_2 1 Gx\n%_GX\n")).replacen(LIVE_STYLE, &right, 1)),
+    ] {
+        let g = one_live_graph(&text);
+        assert_eq!((g.value_axis, g.separate_scales, g.right_series.as_slice()), (vectorcraft_doc::ValueAxisSide::Both, true, &[1][..]), "{what}");
+        assert_eq!(g.series_kinds.len(), 0, "{what}");
+    }
+    // A tag that names the other axis doesn't fit the style.
+    for (tag, plain) in [("%_2 1 0 2 Go", false), ("%_2 2 0 2 Go", true)] {
+        let text = one.replace(&tag.replace("0 2 Go", "0 0 Go"), tag);
+        let r = read(stream7(&layer7("Graph", &text)).as_bytes()).unwrap();
+        assert_eq!((r.warnings.len(), live_graphs(&r.doc).0.is_empty()), (usize::from(plain), plain), "{tag}: {:?}", r.warnings);
+    }
+}
+
+/// A graph with every series on one axis (`whichAxis` 44 left, 45 right) has its value axis on that side, or
+/// with `useBothAxis` (`Gd`'s fourth value) 1 on both, which show the values of the axis with the series. The
+/// values of the other axis are kept as those of the scale that isn't shown, and each axis keeps its own tick
+/// marks and text.
+#[test]
+fn a_graph_with_every_series_on_one_axis_keeps_its_value_axes() {
+    use vectorcraft_doc::ValueAxisSide::{Both, Left, Right};
+    // Set values on the left axis, 0 to 100 in 4, and on the right one, 10 to 20 in 2.
+    let axes = LIVE_AXES
+        .replace("%_0 14 0 0 0 2 0 ( units) GA", "%_1 14 0 100 25 2 0 ( units) GA")
+        .replace("%_4 () Ga\n%_0 14 0 0 0 0 0 () GA", "%_4 (+) Ga\n%_1 15 10 20 5 3 0 (%) GA");
+    let (left, right) = ((4, Some(0.0), Some(100.0)), (2, Some(10.0), Some(20.0)));
+    let on_right = LIVE_STYLE.replace("44 Gy", "45 Gy");
+    let tags_right = |text: &str| text.replace("%_2 1 0 0 Go", "%_2 1 0 4 Go").replace("%_2 2 0 0 Go", "%_2 2 0 4 Go");
+    let set = |style: &str, dialog: &str, edges: &str| {
+        with_edges(&live_graph().replace(LIVE_STYLE, style).replace(LIVE_DIALOG, dialog).replace(LIVE_AXES, &axes), edges)
+    };
+    let right_alone = set(&on_right, LIVE_DIALOG, RIGHT_EDGE);
+    let all: &[usize] = &[0, 1];
+    let one: &[usize] = &[];
+    for (what, text, sides, own, other) in [
+        ("on the right", right_alone.clone(), (Right, false, one), right, left),
+        ("tagged on the right", tags_right(&right_alone), (Right, false, one), right, left),
+        (
+            "set on the right by a customization",
+            set(LIVE_STYLE, LIVE_DIALOG, RIGHT_EDGE).replace(LIVE_TABLE, &format!("{LIVE_TABLE}%_2 Gt\n{on_right}%_1 1 Gx\n%_GX\n%_GT\n")),
+            (Right, false, one),
+            right,
+            left,
+        ),
+        ("on the left, both shown", set(LIVE_STYLE, BOTH_DIALOG, BOTH_EDGES), (Both, false, one), left, right),
+        ("on the right, both shown", tags_right(&set(&on_right, BOTH_DIALOG, BOTH_EDGES)), (Both, true, all), left, right),
+    ] {
+        let g = one_live_graph(&text);
+        assert_eq!((g.value_axis, g.separate_scales, g.right_series.as_slice()), sides, "{what}");
+        assert_eq!((g.ticks, g.axis_min, g.axis_max), own, "{what}");
+        assert_eq!((g.right_ticks, g.right_axis_min, g.right_axis_max), other, "{what}");
+        assert_eq!((g.prefix.as_str(), g.suffix.as_str(), g.tick_length, g.tick_marks), ("$", " units", TickLength::Short, 2), "{what}");
+        let right_look = (g.right_prefix.as_str(), g.right_suffix.as_str(), g.right_tick_length, g.right_tick_marks);
+        assert_eq!(right_look, ("+", "%", TickLength::Full, 3), "{what}");
+    }
+    // A line on the side without a value axis: a full-length tick mark of the categories, on either side, a
+    // stroked mark of a series, a frame around the plot, or a line that a clip group hides.
+    let hidden = format!("{LEFT_EDGE}{}", clipped_ops((150.0, 120.0, 200.0, 180.0), RIGHT_EDGE));
+    let frame = format!("{LEFT_EDGE}{}S\n", rect_path(100.0, 100.0, 300.0, 200.0));
+    let ticks = |style: &str| with_edges(&live_graph().replace(LIVE_STYLE, style).replace("%_0 13 0", "%_0 15 0"), BOTH_EDGES);
+    let edge_mark = format!("0 0 0 1 k\n0 0 0 1 K\n{}B\n", rect_path(280.0, 100.0, 300.0, 200.0));
+    for (what, text, side) in [
+        ("a tick mark on the right", ticks(LIVE_STYLE), Left),
+        ("a tick mark on the left", ticks(&on_right), Right),
+        ("a mark on the right", live_graph().replacen(&series_bar(140.0), &edge_mark, 1), Left),
+        ("a frame around the plot", with_edges(&live_graph(), &frame), Left),
+        ("a hidden line on the right", with_edges(&live_graph(), &hidden), Left),
+    ] {
+        assert_eq!(one_live_graph(&text).value_axis, side, "{what}");
+    }
+    // A series tagged on the axis it isn't measured against.
+    let left_tagged_right = tags_right(&set(LIVE_STYLE, BOTH_DIALOG, BOTH_EDGES));
+    let r = read(stream7(&layer7("Graph", &left_tagged_right)).as_bytes()).unwrap();
+    assert_eq!((r.warnings.as_slice(), live_graphs(&r.doc)), (&[GRAPH_PLAIN.to_string()][..], (vec![], 0)));
+}
+
+/// The value axis of a scatter graph is on the right or on both sides too. The model has a scatter graph's
+/// series on its left scale, so the right axis' values shown on both sides are that scale's. With a series on
+/// each axis the graph stays plain.
+#[test]
+fn a_scatter_graphs_value_axis_goes_on_either_side() {
+    use vectorcraft_doc::ValueAxisSide::{Both, Right};
+    let scatter = |axis: u8, dialog: &str, edges: &str| {
+        let text = as_scatter(&live_graph(), &SCATTER_STYLE.replace("44 Gy", &format!("{axis} Gy")), [1, 3]);
+        let right_values = "%_4 () Ga\n%_1 14 0 8 2 0 0 () GA";
+        with_edges(&text.replace(LIVE_DIALOG, dialog).replace("%_4 () Ga\n%_0 14 0 0 0 0 0 () GA", right_values), edges)
+    };
+    let (none, right) = ((0, None, None), (4, Some(0.0), Some(8.0)));
+    for (what, text, side, own, other) in [
+        ("on the right", scatter(45, LIVE_DIALOG, RIGHT_EDGE), Right, right, none),
+        ("on the left, both shown", scatter(44, BOTH_DIALOG, BOTH_EDGES), Both, none, right),
+        ("on the right, both shown", scatter(45, BOTH_DIALOG, BOTH_EDGES), Both, right, none),
+    ] {
+        let g = one_live_graph(&text);
+        assert_eq!((g.kind, g.value_axis, g.separate_scales, g.right_series.len()), (GraphKind::Scatter, side, false, 0), "{what}");
+        assert_eq!((g.ticks, g.axis_min, g.axis_max), own, "{what}");
+        assert_eq!((g.right_ticks, g.right_axis_min, g.right_axis_max), other, "{what}");
+    }
+    let one_on_right = format!("GC\n%_2 Gt\n%_2 Gl\n{}%_2 1 Gx\n%_GX\n%_GT\n", SCATTER_STYLE.replace("44 Gy", "45 Gy"));
+    let mixed = scatter(44, LIVE_DIALOG, BOTH_EDGES).replacen("GC\n", &one_on_right, 1);
+    let r = read(stream7(&layer7("Graph", &mixed)).as_bytes()).unwrap();
+    assert_eq!((r.warnings.as_slice(), live_graphs(&r.doc)), (&[GRAPH_PLAIN.to_string()][..], (vec![], 0)));
+}
+
+/// A painted value axis on the right, or on both sides, gives the graph the stroke its lines are drawn with,
+/// and a graph whose two value axes are drawn with two strokes stays plain.
+#[test]
+fn painted_axis_lines_on_the_right_keep_their_stroke() {
+    let customs = "%_1 Gp\n%_4 Gi\n%_17 0 Gx\n%_GX\n";
+    let cyan = "0.5 0 0 0 K\n2 w";
+    let stroke = Some((Some(Paint::solid(Color::cmyk(0.5, 0.0, 0.0, 0.0))), Some(2.0)));
+    let right = with_edges(&stroked_axes(customs, cyan).replacen("44 Gy", "45 Gy", 1), RIGHT_EDGE);
+    let both = with_edges(&stroked_axes(customs, cyan).replace(LIVE_DIALOG, BOTH_DIALOG), BOTH_EDGES);
+    for (what, text) in [("right", right), ("both", both)] {
+        let rows = one_live_graph(&text).label_styles.axis_rows.clone();
+        assert_eq!(rows.map(|r| (r.paint.stroke, r.paint.stroke_width)), stroke, "{what}");
+    }
+    let two = format!("{LEFT_EDGE}0 0 0 1 K\n300 200 m\n300 100 L\nS\n");
+    let text = with_edges(&stroked_axes(customs, cyan).replace(LIVE_DIALOG, BOTH_DIALOG), &two);
+    let r = read(stream7(&layer7("Graph", &text)).as_bytes()).unwrap();
+    assert_eq!((r.warnings.as_slice(), live_graphs(&r.doc)), (&[GRAPH_PLAIN.to_string()][..], (vec![], 0)));
+}
+
+/// A pie graph has no value axis, and keeps the one its records give for another type.
+#[test]
+fn a_pie_graph_keeps_the_side_of_its_value_axis() {
+    use vectorcraft_doc::ValueAxisSide::{Both, Right};
+    let style = PIE_STYLE.replace("44 Gy", "45 Gy");
+    for (text, side) in [
+        (even_pies(&style), Right),
+        (even_pies(PIE_STYLE).replace(LIVE_DIALOG, BOTH_DIALOG), Both),
+        (even_pies(&style).replace(LIVE_DIALOG, BOTH_DIALOG), Both),
+    ] {
+        let g = one_live_graph(&text);
+        assert_eq!((g.kind, g.value_axis, g.separate_scales, g.right_series.len()), (GraphKind::Pie, side, false, 0), "{text}");
+    }
+}
+
+/// A paint style customization (`1 Gp`) of all series, one, its marks or its legend's leaves the graph
+/// live, its paint operators on `%_` lines painting nothing: the drawn art gives the series' paint.
+#[test]
+fn a_painted_series_keeps_the_paint_its_art_has() {
+    let magenta = series_bar(140.0).replace("0 0 0 1 k", "0 1 0 0 k");
+    let paint = "%_1 Gl\n%_0 A\n%_0 0.5 0.5 0 k 0 O\n%_-- w [4 2] 0 d 0 i 0 J 0 j 4 M\n%_1 0 1 0 0 Gf\n%_1 Gp\n";
+    let targets = [1, 2, 3, 4, 5, 6, 7, 8, 19];
+    for target in targets {
+        let g = one_live_graph(&customized(&format!("{paint}%_{target} 0 Gx\n%_GX\n"), [series_bar(110.0), magenta.clone()]));
+        let fills: Vec<_> = g.series_paints.iter().map(|p| p.fill.clone()).collect();
+        let want = [Color::cmyk(0.0, 0.0, 0.0, 1.0), Color::cmyk(0.0, 1.0, 0.0, 0.0)].map(|c| Some(Paint::solid(c)));
+        assert_eq!(fills, want, "{target}");
+        assert_eq!(g.label_styles, vectorcraft_doc::LabelStyles::default(), "{target}");
+    }
+}
+
+/// [`plain_columns`] with its axis lines stroked by the operators `stroke`, after the customizations
+/// `customs`.
+fn stroked_axes(customs: &str, stroke: &str) -> String {
+    let axes = "0 0 0 1 K\n100 200 m\n100 100 L\n300 100 L\nS\n";
+    let text = plain_columns(customs);
+    assert!(text.contains(axes));
+    text.replace(axes, &format!("{stroke}\n100 200 m\n100 100 L\n300 100 L\nS\n"))
+}
+
+/// A paint style customization of an axis' line or tick marks makes the graph keep the stroke its art
+/// draws them with. Without one, the axis lines keep the graph's default stroke.
+#[test]
+fn painted_axis_lines_keep_the_stroke_their_art_has() {
+    let paint = "%_0.5 0 0 0 K\n%_2 w\n%_0 1 0 1 0 Gf\n%_1 Gp\n";
+    let cyan = Paint::solid(Color::cmyk(0.5, 0.0, 0.0, 0.0));
+    for part in
+        ["%_10 0 Gx", "%_1 Gi\n%_11 0 Gx", "%_2 Gi\n%_12 0 Gx", "%_2 Gi\n%_17 0 Gx", "%_4 Gi\n%_23 0 Gx", "%_2 Gi\n%_24 0 Gx", "%_2 Gi\n%_25 0 Gx"]
+    {
+        let g = one_live_graph(&stroked_axes(&format!("{paint}{part}\n%_GX\n"), "0.5 0 0 0 K\n2 w"));
+        let rows = g.label_styles.axis_rows.clone().unwrap_or_else(|| panic!("{part}: rows"));
+        assert_eq!((rows.paint.stroke, rows.paint.stroke_width, rows.paint.fill), (Some(cyan.clone()), Some(2.0), Some(Paint::None)), "{part}");
+    }
+    let g = one_live_graph(&stroked_axes("", "0.5 0 0 0 K\n2 w"));
+    assert_eq!(g.label_styles.axis_rows, None);
+    // A miter limit of 4 leaves the lines' right angle as pointed as the graph's own limit does.
+    let g = one_live_graph(&stroked_axes(&format!("{paint}%_2 Gi\n%_17 0 Gx\n%_GX\n"), "0.5 0 0 0 K\n2 w\n4 M"));
+    assert!(g.label_styles.axis_rows.is_some());
+    // Black lines around a clip group's window, all hidden, aren't among the axis lines.
+    let hidden = clipped_ops((150.0, 120.0, 200.0, 180.0), &format!("0 0 0 1 K\n1 w\n{RIGHT_EDGE}"));
+    let text = stroked_axes(&format!("{paint}%_2 Gi\n%_17 0 Gx\n%_GX\n"), "0.5 0 0 0 K\n2 w");
+    let g = one_live_graph(&with_edges(&text, &format!("{LEFT_EDGE}{hidden}")));
+    assert_eq!(g.label_styles.axis_rows.map(|r| (r.paint.stroke, r.paint.stroke_width)), Some((Some(cyan), Some(2.0))));
+}
+
+/// A graph whose customized series or parts the model can't hold keeps its drawn art as plain objects,
+/// with one note.
+#[test]
+fn customized_series_and_parts_the_model_cant_keep_stay_plain_art() {
+    let style = |series: usize, style: &str| format!("%_{series} Gl\n{style}%_2 1 Gx\n%_GX\n");
+    let line = "%_7 0 0 14 0 1 0 0 6 44 Gy\n";
+    let right = LIVE_STYLE.replace("44 Gy", "45 Gy");
+    let paint = |part: &str| plain_columns(&format!("%_0 1 0 0 k\n%_1 0 1 0 0 Gf\n%_1 Gp\n{part}\n%_GX\n"));
+    let axis = "%_1 Gp\n%_2 Gi\n%_17 0 Gx\n%_GX\n";
+    let dashed = format!("{}[]0 d\n", series_bar(110.0).replace("k\n", "k\n0 0 0 1 K\n[4 2]0 d\n").replace("f\n", "B\n"));
+    let two_dashed = |customs: &str| customized(customs, [dashed.clone(), dashed.clone()]);
+    // Their miter limit cuts off the right angles of the bars, which a graph draws pointed.
+    let two_cut = |customs: &str| two_dashed(customs).replace("[4 2]0 d", "1 M").replace("[]0 d", "10 M");
+    let cases = [
+        ("a scatter series in a column graph", plain_columns(&style(1, "%_9 0 0 14 0 1 0 0 6 44 Gy\n"))),
+        ("a pie series in a column graph", plain_columns(&style(1, "%_8 0 0 14 0 1 0 0 6 44 Gy\n"))),
+        ("a type that isn't one", plain_columns(&style(1, "%_11 0 0 14 0 1 0 0 6 44 Gy\n"))),
+        ("an axis that isn't one", plain_columns(&style(1, "%_5 0 0 14 0 1 0 0 6 46 Gy\n"))),
+        ("a style of nine values", plain_columns(&style(1, "%_5 0 0 14 0 1 0 0 6 Gy\n"))),
+        ("a drop shadow on one series", plain_columns(&style(1, "%_5 1 0 14 0 1 0 0 6 44 Gy\n"))),
+        ("a scatter graph's style on all series of a column graph", plain_columns("%_9 0 0 14 0 1 0 0 6 44 Gy\n%_1 1 Gx\n%_GX\n")),
+        ("one series with its first row in front", plain_columns(&style(1, "%_5 0 1 14 0 1 0 0 6 44 Gy\n"))),
+        (
+            "lines with marks beside lines without",
+            customized(&format!("{}{}", style(0, line), style(1, &line.replace("14 0 1", "14 1 1"))), [west_line(), west_line()]),
+        ),
+        ("every series on the right axis, the left one drawn", plain_columns(&format!("{right}%_1 1 Gx\n%_GX\n"))),
+        ("a style for a series past the table", plain_columns(&style(2, line))),
+        ("a style for one series without its legend", plain_columns(&format!("%_1 Gl\n{line}%_3 1 Gx\n%_GX\n"))),
+        ("a style that is never set", plain_columns("%_1 Gl\n%_2 1 Gx\n%_GX\n")),
+        ("a column series drawn as a line", customized("", [series_bar(110.0), west_line()])),
+        ("the paint of the whole graph", paint("%_0 0 Gx")),
+        ("the paint of an axis with its labels", paint("%_2 Gi\n%_9 0 Gx")),
+        ("the paint of an axis' labels", paint("%_2 Gi\n%_13 0 Gx")),
+        ("the paint of the legends' text", paint("%_15 0 Gx")),
+        ("the paint of the category labels", paint("%_20 0 Gx")),
+        ("the paint of the shadow", paint("%_22 0 Gx")),
+        ("the paint of the top axis", paint("%_8 Gi\n%_17 0 Gx")),
+        ("the paint of no axis", paint("%_17 0 Gx")),
+        ("the paint of a series past the table", paint("%_2 Gl\n%_2 0 Gx")),
+        ("a paint added to another", paint("%_1 G+\n%_2 0 Gx")),
+        ("a series moved", paint("%_0 Gp\n%_2 0 Gx")),
+        ("a series' character style", paint("%_10 Gp\n%_2 0 Gx")),
+        ("a locked series", paint("%_1 A\n%_2 0 Gx")),
+        ("an operator that isn't a style's", paint("%_0 0 m\n%_2 0 Gx")),
+        ("a painted series with dashes", two_dashed("%_1 Gp\n%_1 0 Gx\n%_GX\n")),
+        ("a painted series with its corners cut off", two_cut("%_1 Gp\n%_1 0 Gx\n%_GX\n")),
+        ("painted axis lines with dashes", stroked_axes(axis, "0 0 0 1 K\n[4 2]0 d")),
+        ("painted axis lines with their corner cut off", stroked_axes(axis, "0 0 0 1 K\n1 M")),
+        ("painted axis lines of two weights", stroked_axes(axis, "0 0 0 1 K\n100 100 m\n95 100 L\nS\n3 w")),
+    ];
+    for (what, text) in cases {
+        let r = read(stream7(&layer7("Graph", &text)).as_bytes()).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(r.warnings, [GRAPH_PLAIN], "{what}");
+        assert_eq!(live_graphs(&r.doc), (vec![], 0), "{what}");
+        let drawn = text.matches("\nS\n").count() + text.matches("\nf\n").count() + text.matches("\nB\n").count();
+        let mut paths = 0;
+        r.doc.walk(|n| paths += usize::from(matches!(n.kind, NodeKind::Path { .. })));
+        assert_eq!(paths, drawn, "{what}: the drawn art is kept");
+    }
+    // Without a customization of its paint, a dashed series or one with its corners cut off leaves the
+    // graph live, as does a painted one with a miter limit that cuts none off.
+    let uncut = two_cut("%_1 Gp\n%_1 0 Gx\n%_GX\n").replace("1 M\n", "4 M\n");
+    for (what, text) in [("dashed", two_dashed("")), ("cut off", two_cut("")), ("painted, uncut", uncut)] {
+        let r = read(stream7(&layer7("Graph", &text)).as_bytes()).unwrap();
+        assert_eq!((r.warnings.len(), live_graphs(&r.doc).0.len()), (0, 1), "{what}: {:?}", r.warnings);
+    }
+}
+
+/// Point type `text` at `x`, `y` in art space, `size` points and in the CMYK color `color`.
+fn label7((x, y): (f64, f64), text: &str, size: f64, color: &str) -> String {
+    format!("0 To\n1 0 0 1 {x} {y} 0 Tp\nTP\n0 Tr\n{color} k\n/_Helvetica {size} Tf\n({text}) Tx\nTO\n")
+}
+
+/// The labels of the graph [`live_graph`]: two values in 7 pt magenta, three category names in 8 pt yellow
+/// and two series names in 11 pt cyan.
+fn labels7() -> String {
+    let values = [100.0, 150.0].map(|y| label7((70.0, y), &format!("${} units", (y - 100.0) / 10.0), 7.0, "0 1 0 0"));
+    let categories = [("Q1", 120.0), ("Q2", 180.0), ("Q3", 240.0)].map(|(name, x)| label7((x, 86.0), name, 8.0, "0 0 1 0"));
+    let legend = [("East", 190.0), ("West", 178.0)].map(|(name, y)| label7((326.0, y), name, 11.0, "1 0 0 0"));
+    [values.concat(), categories.concat(), legend.concat()].concat()
+}
+
+/// [`plain_columns`] with the labels `labels` beside its axis lines.
+fn labeled_columns(customs: &str, labels: &str) -> String {
+    with_edges(&plain_columns(customs), &format!("{LEFT_EDGE}{labels}"))
+}
+
+/// The size and fill of the style graph `g` keeps for its values, its categories and its legend.
+fn label_styles7(g: &vectorcraft_doc::GraphSpec) -> [Option<(f64, Paint)>; 3] {
+    let l = &g.label_styles;
+    [&l.values, &l.categories, &l.legend].map(|st| st.as_ref().map(|st| (st.size, st.fill.clone())))
+}
+
+/// A paint style (`1 Gp`) or a character style (`10 Gp`) of a graph's labels makes the graph keep the style
+/// its art draws the labels of that kind in: the values of the left or the right axis, all or one of them
+/// (`Gv`, which comes after `GX`, gives its value), the category names by their axis, all or one, and the
+/// legend, all or one series'. The other kinds keep none.
+#[test]
+fn customized_labels_keep_the_style_their_art_has() {
+    let cmyk = |c, m, y, k| Paint::solid(Color::cmyk(c, m, y, k));
+    let drawn = [(7.0, cmyk(0.0, 1.0, 0.0, 0.0)), (8.0, cmyk(0.0, 0.0, 1.0, 0.0)), (11.0, cmyk(1.0, 0.0, 0.0, 0.0))];
+    for (target, end, kind) in [
+        ("%_2 Gi\n%_13 0 Gx", "", 0),
+        ("%_4 Gi\n%_13 0 Gx", "", 0),
+        ("%_2 Gi\n%_14 0 Gx", "%_5 Gv\n", 0),
+        ("%_1 Gi\n%_13 0 Gx", "", 1),
+        ("%_20 0 Gx", "", 1),
+        ("%_1 Gr\n%_21 0 Gx", "", 1),
+        ("%_15 0 Gx", "", 2),
+        ("%_1 Gl\n%_16 0 Gx", "", 2),
+    ] {
+        for part in [1, 10] {
+            let customs = format!("%_0 1 0 0 k\n%_/_Helvetica 7 5 2 Tf\n%_1 0 1 0 0 Gf\n%_{part} Gp\n{target}\n%_GX\n{end}");
+            let g = one_live_graph(&labeled_columns(&customs, &labels7()));
+            let mut want = [None, None, None];
+            want[kind] = Some(drawn[kind].clone());
+            assert_eq!(label_styles7(&g), want, "{part} Gp {target}");
+            assert_eq!(g.label_styles.legend_fill_set, kind == 2, "{part} Gp {target}");
+        }
+    }
+    let every = "%_10 Gp\n%_2 Gi\n%_13 0 Gx\n%_GX\n%_20 0 Gx\n%_GX\n%_15 0 Gx\n%_GX\n";
+    assert_eq!(label_styles7(&one_live_graph(&labeled_columns(every, &labels7()))), drawn.clone().map(Some), "three styles in one graph");
+    // The values of both axes have one style.
+    let right = label7((306.0, 150.0), "5", 7.0, "0 1 0 0");
+    let both = labeled_columns("%_10 Gp\n%_4 Gi\n%_13 0 Gx\n%_GX\n", &format!("{}{right}", labels7())).replace(LIVE_DIALOG, BOTH_DIALOG);
+    let g = one_live_graph(&both.replace("300 100 L\nS\n", "300 100 L\n300 200 L\nS\n"));
+    assert_eq!((g.value_axis, label_styles7(&g)[0].clone()), (vectorcraft_doc::ValueAxisSide::Both, Some(drawn[0].clone())));
+    // Labels no customization names keep none.
+    assert_eq!(one_live_graph(&labeled_columns("", &labels7())).label_styles, vectorcraft_doc::LabelStyles::default());
+}
+
+/// The bottom axis of a scatter graph is a value axis, so its labels have the values' style, and a pie graph's
+/// legend in its wedges keeps the black fill its labels have.
+#[test]
+fn customized_labels_of_scatter_and_pie_graphs_keep_their_style() {
+    let points = [label7((70.0, 150.0), "$5 units", 7.0, "0 1 0 0"), label7((150.0, 86.0), "5", 7.0, "0 1 0 0")].concat();
+    let scatter = as_scatter(&with_edges(&live_graph(), &format!("{LEFT_EDGE}{points}")), SCATTER_STYLE, [1, 3]);
+    let g = one_live_graph(&scatter.replacen(" Gc GC\n", " Gc GC\n%_2 Gt\n%_10 Gp\n%_1 Gi\n%_13 0 Gx\n%_GX\n%_GT\n", 1));
+    assert_eq!((g.kind, label_styles7(&g)), (GraphKind::Scatter, [Some((7.0, Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0)))), None, None]));
+    let names = [label7((120.0, 150.0), "East", 9.0, "0 0 0 1"), label7((150.0, 150.0), "West", 9.0, "0 0 0 1")].concat();
+    let pie = even_pies(&PIE_STYLE.replace(" 14 ", " 15 ")).replacen(" Gc GC\n", " Gc GC\n%_2 Gt\n%_10 Gp\n%_15 0 Gx\n%_GX\n%_GT\n", 1);
+    let g = one_live_graph(&pie.replacen("%_2 2 0 0 Go\n", &format!("%_2 2 0 0 Go\nu\n{names}U\n"), 1));
+    assert_eq!((g.kind, label_styles7(&g)), (GraphKind::Pie, [None, None, Some((9.0, Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0))))]));
+    assert!(g.pie_legend_in_wedges && !g.picks_legend_fill());
+}
+
+/// Legend labels with a character style that are drawn before any color, in a file that nowhere sets the black
+/// of its color mode, keep that black without the mark of a fill set on them.
+#[test]
+fn a_legend_drawn_before_any_color_keeps_the_default_black() {
+    let names = [("East", 190.0), ("West", 178.0)].map(|(name, y)| label7((326.0, y), name, 11.0, "").replace(" k\n", "")).concat();
+    let text = plain_columns("%_10 Gp\n%_15 0 Gx\n%_GX\n").replace("%_GT\nu\n", &format!("%_GT\nu\nu\n{names}U\n"));
+    let text = text.replace("0 0 0 1 k", "1 0 0 0 k").replace("0 0 0 1 K", "1 0 0 0 K");
+    assert!(text.contains(&names), "{text}");
+    let g = one_live_graph(&text);
+    assert_eq!(label_styles7(&g), [None, None, Some((11.0, black_ink()))]);
+    assert!(!g.label_styles.legend_fill_set, "{:?}", g.label_styles);
+}
+
+/// Customized labels that a graph would draw otherwise when its data changes leave it plain art with its
+/// type, and one note: labels of one kind in two styles, turned or on a hidden layer of paint, text that is
+/// none of the graph's labels, a target or part the model holds nothing for, and damaged records.
+#[test]
+fn customized_labels_the_model_cant_keep_stay_plain_art() {
+    let values = "%_10 Gp\n%_2 Gi\n%_13 0 Gx\n%_GX\n";
+    let with = |customs: &str, more: &str| labeled_columns(customs, &format!("{}{more}", labels7()));
+    let turned = label7((70.0, 120.0), "$2 units", 7.0, "0 1 0 0").replace("1 0 0 1 70", "0 1 -1 0 70");
+    let cases = [
+        ("two sizes", with(values, &label7((70.0, 120.0), "$2 units", 9.0, "0 1 0 0"))),
+        ("two fills", with(values, &label7((70.0, 120.0), "$2 units", 7.0, "0 0 0 1"))),
+        ("a turned label", with(values, &turned)),
+        ("a size no graph draws", with(values, "").replace("/_Helvetica 7 Tf", "/_Helvetica 1297 Tf")),
+        ("a title", with(values, &label7((150.0, 210.0), "Sales", 14.0, "0 0 0 1"))),
+        ("a title like a value label", with(values, &label7((150.0, 210.0), "$5 units", 7.0, "0 1 0 0"))),
+        ("labels that aren't drawn", labeled_columns(values, "")),
+        ("the labels of the top axis", with(&values.replace("%_2 Gi", "%_8 Gi"), "")),
+        ("the labels of no axis", with(&values.replace("%_2 Gi\n", ""), "")),
+        ("the legend of a series past the table", with("%_10 Gp\n%_2 Gl\n%_16 0 Gx\n%_GX\n", "")),
+        ("a style added to another", with(&format!("%_1 G+\n{values}"), "")),
+        ("labels moved", with(&values.replace("%_10 Gp", "%_0 Gp"), "")),
+        ("a paragraph style", with(&values.replace("%_10 Gp", "%_11 Gp"), "")),
+        ("the character style of the whole graph", with("%_10 Gp\n%_0 0 Gx\n%_GX\n", "")),
+        ("a value that isn't a number", with(&format!("{values}%_(5) Gv\n"), "")),
+        ("a customization never applied", with(&values.replace("%_GX\n", ""), "")),
+    ];
+    for (what, text) in cases {
+        let r = read(stream7(&layer7("Graph", &text)).as_bytes()).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(r.warnings, [GRAPH_PLAIN], "{what}");
+        assert_eq!(live_graphs(&r.doc), (vec![], 0), "{what}");
+        let mut labels = 0;
+        r.doc.walk(|n| labels += usize::from(matches!(n.kind, NodeKind::Text(_))));
+        assert_eq!(labels, text.matches("TO\n").count(), "{what}: the type is kept");
+    }
+}
+
+/// A graph whose labels are type of the text document gets their styles once the document has that type. When
+/// no label shows a style the graph is plain art after all, with one note, and a design no other graph
+/// uses is a pattern with a swatch again.
+#[test]
+fn a_graph_whose_labels_dont_show_their_style_later_is_plain_art_without_its_designs() {
+    let slot = "/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n0 /StoryIndex ,\n;\n";
+    let design = "%_(Bars) 6 0 0 GD\n%_1 2 Gx\n%_GX\n";
+    let styled = designed_columns(&format!("{design}%_0 0 Gx\n%_10 Gp\n%_2 Gi\n%_13 0 Gx\n%_GX\n"));
+    let labeled = with_edges(&styled, &format!("{LEFT_EDGE}{slot}"));
+    for (more, designs) in [(String::new(), 0), (designed_columns(design), 1)] {
+        let s = pattern_read7(&pattern7("Bars", DESIGN_LAYERS), &layer7("Graph", &format!("{labeled}{more}")));
+        let Structure { mut doc, graph_labels, warnings: mut notes, .. } = s;
+        assert_eq!((notes.len(), live_graphs(&doc).0.len(), doc.graph_designs.len()), (0, 1 + designs, 1), "{notes:?}");
+        settle_label_styles(&mut doc, graph_labels, &mut notes);
+        assert_eq!(notes, [GRAPH_PLAIN]);
+        assert_eq!((live_graphs(&doc).0.len(), doc.graph_designs.len()), (designs, designs));
+        assert_eq!((doc.patterns.len(), has_pattern_swatch(&doc)), (1 - designs, designs == 0));
+    }
+    // Another pattern of the design's name that the document got in between keeps the name.
+    let mut s = pattern_read7(&pattern7("Bars", DESIGN_LAYERS), &layer7("Graph", &labeled));
+    s.doc.patterns.push(vectorcraft_doc::PatternDef::new("Bars", vec![]));
+    settle_label_styles(&mut s.doc, s.graph_labels, &mut vec![]);
+    assert_eq!(s.doc.patterns.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Bars", "Bars 2"]);
+    let painted = s.doc.swatches_iter().any(|s| matches!(&s.paint, Paint::Pattern { pattern, .. } if pattern == "Bars 2"));
+    assert!(painted, "the swatch paints with the design's pattern");
+    // A graph in an opacity mask keeps the design it uses.
+    let both = format!("{labeled}{}", designed_columns(design));
+    let mut s = pattern_read7(&pattern7("Bars", DESIGN_LAYERS), &layer7("Graph", &both));
+    let layer = Arc::make_mut(&mut s.doc.layers[0]);
+    let graph = layer.children_mut().and_then(Vec::pop).expect("the graph without label styles");
+    assert!(graph.extras().graph.is_some(), "{graph:#?}");
+    layer.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(Arc::unwrap_or_clone(graph), false)));
+    settle_label_styles(&mut s.doc, s.graph_labels, &mut vec![]);
+    assert_eq!((live_graphs(&s.doc).0.len(), s.doc.graph_designs.len(), s.doc.patterns.len()), (0, 1, 0));
+}
+
+/// A graph in a group of an opacity mask is live, but one whose labels are type of the text document and have a
+/// style comes in as its art, with the note: only the graphs of the layers get such styles later.
+#[test]
+fn a_graph_in_an_opacity_mask_with_styled_labels_of_the_text_document_is_plain_art() {
+    let slot = "/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n0 /StoryIndex ,\n;\n";
+    let styled = plain_columns("%_0 0 Gx\n%_10 Gp\n%_2 Gi\n%_13 0 Gx\n%_GX\n");
+    for (graph, live) in [(live_graph(), 1), (styled, 0)] {
+        let graph = with_edges(&graph, &format!("{LEFT_EDGE}{slot}"));
+        let mask = format!("/ArtDictionary :\n/Mask :\nX=\nu\n{graph}U\nX+\n(Art) ,\n1 /Bool (Clipping) ,\n; (AI9_Mask) ,\n;\n");
+        // The graph's records are on `%_` lines already.
+        let mask = on_hidden_lines(&mask).replace("%_%_", "%_");
+        let r = read(stream7(&layer7("Graph", &format!("{RED}{}f\n{mask}", rect_path(100.0, 100.0, 300.0, 200.0)))).as_bytes()).unwrap();
+        assert_eq!(r.warnings.iter().filter(|w| *w == GRAPH_PLAIN).count(), 1 - live, "{:?}", r.warnings);
+        let mut found = 0;
+        for layer in &r.doc.layers {
+            vectorcraft_doc::swatches::walk_with_masks(layer, &mut |n| found += usize::from(n.extras().graph.is_some()));
+        }
+        assert_eq!(found, live);
+    }
+}
+
+/// The pattern that such a design becomes again links to the file's graphic styles, and to the numbered name of
+/// a named color whose own name a gradient swatch of the palette has, as every other pattern does.
+#[test]
+fn a_design_that_is_a_pattern_again_keeps_its_links_to_swatches_and_styles() {
+    let gradient = "%AI5_BeginGradient: (Brand)\n(Brand) 0 2 Bd\n[\n%_1 0 50 0 Bs\n%_0 0 50 100 Bs\nBD\n%AI5_EndGradient\n";
+    let palette = "%AI5_BeginPalette\n0 0 Pb\nBb\n2 (Brand) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB\n(Brand)\nPc\nPB\n%AI5_EndPalette\n";
+    let styles = styles_and_list(&[fill_style("Blue", "0 0 0 0 0 0 1 Xa\n")], &["Blue"]);
+    let layers = format!(
+        "(0 O 0 R 0 1 1 0 \\(Brand\\) 0 x) @\n(2 2 m 2 18 L 18 18 L 18 2 L f) &\n(0 O 0 R 0 0 0 1 k 0 0 0 1 K) @\n(\r{}) &\n",
+        styled_square("Blue").replace('\n', "\r")
+    );
+    let slot = "/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n0 /StoryIndex ,\n;\n";
+    let styled = designed_columns("%_(Bars) 6 0 0 GD\n%_1 2 Gx\n%_GX\n%_0 0 Gx\n%_10 Gp\n%_2 Gi\n%_13 0 Gx\n%_GX\n");
+    let graph = layer7("Graph", &with_edges(&styled, &format!("{LEFT_EDGE}{slot}")));
+    let Structure { mut doc, graph_labels, .. } = pattern_read7(&format!("{gradient}{palette}{styles}{}", pattern7("Bars", &layers)), &graph);
+    assert_eq!((live_graphs(&doc).0.len(), doc.graph_designs.len(), doc.patterns.len()), (1, 1, 0));
+    settle_label_styles(&mut doc, graph_labels, &mut vec![]);
+    let def = doc.pattern("Bars").expect("the design's pattern");
+    let [colored, square] = def.art.as_slice() else { panic!("{:#?}", def.art) };
+    assert!(matches!(fill(colored), Paint::Solid { swatch: Some(link), .. } if link == "Brand 2"), "{colored:#?}");
+    assert!(matches!(doc.swatch("Brand 2").map(|s| &s.paint), Some(Paint::Solid { .. })));
+    assert_eq!(square.extras().graphic_style, Some(1), "{square:#?}");
+}
+
+/// The art of such a pattern painted before any color is in the black of the document's color mode, in a file
+/// that nowhere sets that black, as the graph design made from it is.
+#[test]
+fn a_design_that_is_a_pattern_again_takes_the_black_of_the_color_mode() {
+    let slot = "/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n0 /StoryIndex ,\n;\n";
+    let styled = designed_columns("%_(Bars) 6 0 0 GD\n%_1 2 Gx\n%_GX\n%_0 0 Gx\n%_10 Gp\n%_2 Gi\n%_13 0 Gx\n%_GX\n");
+    let graph = with_edges(&styled, &format!("{LEFT_EDGE}{slot}")).replace("0 0 0 1 k", "1 0 0 0 k").replace("0 0 0 1 K", "1 0 0 0 K");
+    let setup = pattern7("Bars", "(0 O 0 R) @\n(2 2 m 2 18 L 18 18 L 18 2 L f) &\n");
+    let Structure { mut doc, graph_labels, .. } = pattern_read7(&setup, &layer7("Graph", &graph));
+    assert_eq!(doc.color_mode, ColorMode::Cmyk);
+    assert_eq!((live_graphs(&doc).0.len(), doc.graph_designs.len(), doc.patterns.len()), (1, 1, 0));
+    assert_eq!(fill(&doc.graph_designs[0].art.children().unwrap()[1]), black_ink());
+    settle_label_styles(&mut doc, graph_labels, &mut vec![]);
+    assert_eq!(fill(&doc.pattern("Bars").expect("the design's pattern").art[0]), black_ink());
+}
+
+/// A graph applies 4,096 customizations at most, those of series' styles and paints counted with the rest.
+#[test]
+fn a_graphs_customizations_have_a_limit() {
+    let styles = |n: usize| plain_columns(&format!("{LIVE_STYLE}%_1 1 Gx\n{}%_1 Gp\n%_1 0 Gx\n%_GX\n", "%_GX\n".repeat(n)));
+    for (n, live) in [(4_095, 1), (4_096, 0)] {
+        let r = read(stream7(&layer7("Graph", &styles(n))).as_bytes()).unwrap();
+        assert_eq!(live_graphs(&r.doc).0.len(), live, "{n}: {:?}", r.warnings);
+    }
+}
+
+/// A column of no length is a plain rectangle in a series with a column design too, and gives the
+/// series its paint.
+#[test]
+fn a_flat_column_stays_in_a_series_with_a_column_design() {
+    let flat = format!("{}0 1 0 0 k\n{}f\n%_4 1 1 0 Go\n", design_copy(110.0), rect_path(170.0, 100.0, 190.0, 100.0));
+    let text = customized("%_(Bars) 6 16 0 GD\n%_1 2 Gx\n%_GX\n", [flat, design_copy(140.0)]);
+    let s = pattern_read7(&pattern7("Bars", DESIGN_LAYERS), &layer7("Graph", &text));
+    assert_eq!(s.warnings.len(), 0, "{:?}", s.warnings);
+    let g = live_graphs(&s.doc).0[0].extras().graph.clone().unwrap();
+    assert_eq!(g.series_paints.iter().map(|p| p.fill.clone()).collect::<Vec<_>>(), [Some(Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0))), None]);
+}
+
+/// A connected line graph whose art shows only copies of its marker design keeps an empty stroke for a series
+/// with neighboring values (East), as one that shows only plain marks does.
+#[test]
+fn a_connected_line_graph_that_shows_only_marker_designs_keeps_its_line_empty() {
+    let text = designed_columns("%_(Bars) 6 16 0 GD\n%_1 3 Gx\n%_GX\n").replace(LIVE_STYLE, "%_7 0 0 14 1 1 0 0 6 44 Gy\n");
+    let s = pattern_read7(&pattern7("Bars", DESIGN_LAYERS), &layer7("Graph", &text));
+    assert_eq!(s.warnings.len(), 0, "{:?}", s.warnings);
+    let g = live_graphs(&s.doc).0[0].extras().graph.clone().unwrap();
+    assert_eq!(g.series_markers.iter().map(Option::as_deref).collect::<Vec<_>>(), [Some("Bars"); 2]);
+    assert_eq!(g.series_paints.iter().map(|p| p.stroke.clone()).collect::<Vec<_>>(), [Some(Paint::None), None]);
+}
+
+/// Graphs that name one definition share one graph design. A name another design shows is numbered. A
+/// definition that art paints with too stays a pattern beside the design.
+#[test]
+fn graphs_share_their_designs_and_a_painted_pattern_stays_one() {
+    let vertical = |name: &str| designed_columns(&format!("%_({name}) 6 16 0 GD\n%_1 2 Gx\n%_GX\n"));
+    // The second name shows as the first once its spaces are trimmed.
+    let setup = format!("{}{}", pattern7("Bars", DESIGN_LAYERS), pattern7(" Bars", DESIGN_LAYERS));
+    let painted = format!("(Bars) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n{}f\n", rect_path(0.0, 0.0, 50.0, 50.0));
+    let body = format!("{}{}{}{painted}", vertical("Bars"), vertical(" Bars"), vertical("Bars"));
+    let s = pattern_read7(&setup, &layer7("Graph", &body));
+    assert_eq!(s.warnings.len(), 0, "{:?}", s.warnings);
+    let used: Vec<String> = live_graphs(&s.doc)
+        .0
+        .iter()
+        .map(|n| n.extras().graph.as_ref().and_then(|g| g.series_columns[0].as_ref()).map(|c| c.design.clone()).unwrap_or_default())
+        .collect();
+    assert_eq!(used, ["Bars", "Bars 2", "Bars"]);
+    assert_eq!(s.doc.graph_designs.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["Bars", "Bars 2"]);
+    assert_eq!(s.doc.patterns.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Bars"]);
+}
+
+/// The copies of all graphs of a file count together: graphs whose copies are each within the limit
+/// for one graph stay live until the file's limit is reached, and the rest are plain art.
+#[test]
+fn the_copies_of_a_files_graphs_have_one_limit() {
+    // The series' values, 16 and 9 in all, take 25,000 copies, with one more for each of three values and
+    // a legend swatch in each series.
+    let customs = "%_(Bars) 8 16 0 GD\n%_0.001 Ge\n%_1 2 Gx\n%_GX\n";
+    let graph = designed_columns(customs);
+    let s = pattern_read7(&pattern7("Bars", DESIGN_LAYERS), &layer7("Graph", &graph.repeat(8)));
+    let live = live_graphs(&s.doc).0.len();
+    let cost = 25_008 * (s.doc.graph_designs[0].art.count_with_masks() + 2);
+    assert!(cost <= 200_000, "one graph is within its limit: {cost}");
+    assert_eq!(live, 1_000_000 / cost);
+    assert_eq!(s.warnings, [GRAPH_PLAIN]);
+    // Graphs that stay plain for another reason, their axes drawn off the plot's edges, take none of it.
+    let plain = graph.replace("100 200 m\n100 100 L\n300 100 L\n", "100 200 m\n120 120 L\n300 120 L\n");
+    let s = pattern_read7(&pattern7("Bars", DESIGN_LAYERS), &layer7("Graph", &format!("{}{graph}", plain.repeat(8))));
+    assert_eq!(live_graphs(&s.doc).0.len(), 1);
+    assert_eq!(art(&s.doc).last().map(|n| n.extras().graph.is_some()), Some(true));
+}
+
+/// Graphs that name one design and stay plain art take its objects once from the file's limit: made for
+/// each of these graphs, the design would be 5,700,000 objects, past the 4,000,000 a file may hold.
+#[test]
+fn graphs_that_stay_plain_make_their_design_once() {
+    let square = rect_path(0.0, 0.0, 20.0, 20.0);
+    let squares = format!("{square}f\n").repeat(1_900);
+    let setup = format!("%AI3_BeginPattern: (Bars)\n(Bars) 0 0 20 20\n0 A\n0 Xw\n{RED}{squares}E\n%AI3_EndPattern\n");
+    let graph = designed_columns("%_(Bars) 6 16 0 GD\n%_1 2 Gx\n%_GX\n");
+    // Its axes are drawn off the plot's edges.
+    let plain = graph.replace("100 200 m\n100 100 L\n300 100 L\n", "100 200 m\n120 120 L\n300 120 L\n");
+    assert_ne!(plain, graph);
+    let s = pattern_read7(&setup, &layer7("Graph", &format!("{}{graph}", plain.repeat(3_000))));
+    assert_eq!(art(&s.doc).len(), 3_001);
+    assert_eq!(live_graphs(&s.doc).0.len(), 1);
+    assert_eq!(s.doc.graph_designs.len(), 1);
+    assert!(s.doc.graph_designs[0].art.count() > 1_900);
+}
+
+/// A pattern that an art style paints with stays a pattern beside the design a graph makes of it, when a
+/// later section of art styles leaves the style out too: art read before that section may have the style.
+#[test]
+fn a_pattern_of_a_replaced_art_style_stays_beside_the_design() {
+    let graph = layer7("Graph", &designed_columns("%_(Bars) 6 16 0 GD\n%_1 2 Gx\n%_GX\n"));
+    let bars = pattern7("Bars", DESIGN_LAYERS);
+    let style = tiled_style("Bars", "0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0]");
+    let replaced = format!("{style}%AI9_BeginArtStyles\n%AI9_EndArtStyles\n");
+    for (what, styles, patterns) in [("no style", "", vec![]), ("a style", &*style, vec!["Bars"]), ("a replaced style", &*replaced, vec!["Bars"])] {
+        let s = pattern_read7(&format!("{styles}{bars}"), &graph);
+        assert_eq!(s.doc.graph_designs.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["Bars"], "{what}");
+        assert_eq!(s.doc.patterns.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), patterns, "{what}");
+    }
+}
+
+/// The art of an opacity mask counts among the objects a copy of a design draws, in the limit for one
+/// graph and in the file's: without it, a design of one masked object would count as one.
+#[test]
+fn a_designs_opacity_mask_art_counts_towards_the_limits() {
+    // One square, the design's frame, with a mask that holds a group of `n` squares.
+    let setup = |n: usize| {
+        let square = rect_path(0.0, 0.0, 20.0, 20.0);
+        let mask_art: String = format!("1 g\n{}", format!("{square}f\n").repeat(n)).lines().map(|l| format!("%_{l}\n")).collect();
+        let mask = format!("%_/ArtDictionary :\n%_/Mask :\n%_X=\n{mask_art}%_X+\n%_(Art) ,\n%_1 /Bool (Clipping) ,\n%_; (AI9_Mask) ,\n%_;\n");
+        format!("%AI3_BeginPattern: (Bars)\n(Bars) 0 0 20 20\n0 A\n0 Xw\n{RED}{square}f\n{mask}E\n%AI3_EndPattern\n")
+    };
+    // The series' values, 16 and 9 in all, take 200 copies, with one more for each of three values and a
+    // legend swatch in each series.
+    let graph = designed_columns("%_(Bars) 8 16 0 GD\n%_0.125 Ge\n%_1 2 Gx\n%_GX\n");
+    let cost = |n: usize| 208 * (n + 2 + 2);
+    let s = pattern_read7(&setup(900), &layer7("Graph", &graph.repeat(8)));
+    assert_eq!(s.doc.graph_designs.iter().map(|d| (d.art.count(), d.art.count_with_masks())).collect::<Vec<_>>(), [(1, 902)]);
+    assert!(cost(900) <= 200_000, "one graph is within its limit: {}", cost(900));
+    assert_eq!(live_graphs(&s.doc).0.len(), 1_000_000 / cost(900));
+    assert!(s.warnings.iter().any(|w| w == GRAPH_PLAIN), "{:?}", s.warnings);
+    let s = pattern_read7(&setup(1000), &layer7("Graph", &graph));
+    assert!(cost(1000) > 200_000, "one graph is past its limit: {}", cost(1000));
+    assert_eq!(live_graphs(&s.doc), (vec![], 0));
+    assert_eq!(s.doc.graph_designs.len(), 0);
+    assert!(s.warnings.iter().any(|w| w == GRAPH_PLAIN), "{:?}", s.warnings);
+}
+
+/// A design may have 2,000 objects: those of the pattern's art, with a group around several and a
+/// rectangle behind art that isn't framed by the tile, each counted only when the design has it.
+#[test]
+fn a_design_of_the_most_objects_opens_live_and_one_more_does_not() {
+    let graph = designed_columns("%_(Bars) 6 16 0 GD\n%_1 2 Gx\n%_GX\n");
+    let framed = format!("{}f\n", rect_path(0.0, 0.0, 20.0, 20.0));
+    let inside = format!("{}f\n", rect_path(2.0, 2.0, 18.0, 18.0));
+    let masked = |n: usize| {
+        let mask_art: String = format!("1 g\n{}", framed.repeat(n)).lines().map(|l| format!("%_{l}\n")).collect();
+        format!("{framed}%_/ArtDictionary :\n%_/Mask :\n%_X=\n{mask_art}%_X+\n%_(Art) ,\n%_1 /Bool (Clipping) ,\n%_; (AI9_Mask) ,\n%_;\n")
+    };
+    // Each kind of art, and how many squares of it make a design of 2,000 objects.
+    type Art<'a> = &'a dyn Fn(usize) -> String;
+    let cases: [(&str, usize, Art); 3] = [
+        ("one square, the tile's size, with a mask that holds a group of squares", 1_998, &masked),
+        ("squares the tile's size", 1_999, &|n| framed.repeat(n)),
+        ("squares inside the tile", 1_998, &|n| inside.repeat(n)),
+    ];
+    for (what, most, art) in cases {
+        let open = |n: usize| {
+            let setup = format!("%AI3_BeginPattern: (Bars)\n(Bars) 0 0 20 20\n0 A\n0 Xw\n{RED}{}E\n%AI3_EndPattern\n", art(n));
+            pattern_read7(&setup, &layer7("Graph", &graph))
+        };
+        let s = open(most);
+        assert!(!s.warnings.iter().any(|w| w == GRAPH_PLAIN), "{what}: {:?}", s.warnings);
+        assert_eq!(s.doc.graph_designs.iter().map(|d| d.art.count_with_masks()).collect::<Vec<_>>(), [2_000], "{what}");
+        assert_eq!(live_graphs(&s.doc).0.len(), 1, "{what}");
+        let s = open(most + 1);
+        assert!(s.warnings.iter().any(|w| w == GRAPH_PLAIN), "{what}: {:?}", s.warnings);
+        assert_eq!((live_graphs(&s.doc).0.len(), s.doc.graph_designs.len()), (0, 0), "{what}");
+    }
+}
+
+/// A file that has room for its art but not for the design its graph uses beside it opens with all of its
+/// art, the graph plain: the design takes no room from the squares after the graph.
+#[test]
+fn a_graph_design_takes_no_room_from_the_art_after_the_graph() {
+    let after = format!("{}f\n", rect_path(10.0, 10.0, 20.0, 20.0)).repeat(3);
+    let graph = designed_columns("%_(Bars) 6 16 0 GD\n%_1 2 Gx\n%_GX\n");
+    let data = pattern_stream7(&pattern7("Bars", DESIGN_LAYERS), &layer7("Graph", &(graph + &after)));
+    let whole = objects_read(data.as_bytes()).unwrap();
+    // What opens when `room` objects may still be read: whether the graph is live, and the objects.
+    let open = |room: usize| {
+        let s = super::read::read_after(data.as_bytes(), MAX_EDITING_OBJECTS - room)?;
+        let live = live_graphs(&s.doc).0.len() == 1;
+        assert_eq!((s.warnings.iter().any(|w| w == GRAPH_PLAIN), s.doc.graph_designs.is_empty()), (!live, !live), "{room}: {:?}", s.warnings);
+        Ok::<_, String>((live, art(&s.doc).len()))
+    };
+    assert_eq!(open(whole), Ok((true, 4)));
+    let design = read(data.as_bytes()).unwrap().doc.graph_designs[0].art.count_with_masks();
+    for less in 1..=design {
+        assert_eq!(open(whole - less), Ok((false, 4)), "{less} objects less, of a design of {design}");
+    }
+    assert!(open(whole - design - 1).is_err(), "no room for the art");
+}
+
+/// A placed PDF that has room without the design a graph uses is read, and the graph is plain: art left
+/// out at the object limit doesn't count as read, so the count alone doesn't show that the design took its
+/// room.
+#[test]
+fn a_graph_design_takes_no_room_from_a_placed_pdf_after_the_graph() {
+    let after = placed_pdf(&tiny_pdf(10.0, "1 0 0 rg 1 2 4 6 re f"), 0.0, 30.0);
+    let graph = designed_columns("%_(Bars) 6 16 0 GD\n%_1 2 Gx\n%_GX\n");
+    let data = pattern_stream7(&pattern7("Bars", DESIGN_LAYERS), &layer7("Graph", &(graph + &after)));
+    let whole = objects_read(data.as_bytes()).unwrap();
+    for (room, live) in [(whole, true), (whole - 1, false)] {
+        let s = super::read::read_after(data.as_bytes(), MAX_EDITING_OBJECTS - room).unwrap();
+        assert_eq!(live_graphs(&s.doc).0.len() == 1, live, "{room} of {whole}: {:?}", s.warnings);
+        assert!(!s.warnings.iter().any(|w| w.starts_with(read::NON_NATIVE_ART_UNREAD)), "{room} of {whole}: {:?}", s.warnings);
+    }
+    // One before the graph that has no room is left out whether the design is made or not, so the graph is live.
+    let squares: String = (0..200).map(|i| format!("0.{i:03} 0 1 rg 1 {} 4 1 re f ", 2 + i % 5)).collect();
+    let before = placed_pdf(&tiny_pdf(10.0, &squares), 0.0, 30.0);
+    let graph = designed_columns("%_(Bars) 6 16 0 GD\n%_1 2 Gx\n%_GX\n");
+    let data = pattern_stream7(&pattern7("Bars", DESIGN_LAYERS), &layer7("Graph", &(before + &graph)));
+    let mut left_out = 0;
+    for room in 190..210 {
+        let Ok(s) = super::read::read_after(data.as_bytes(), MAX_EDITING_OBJECTS - room) else { continue };
+        if s.warnings.iter().any(|w| w.starts_with(read::NON_NATIVE_ART_UNREAD)) {
+            left_out += 1;
+            assert_eq!(live_graphs(&s.doc).0.len(), 1, "room for {room}: {:?}", s.warnings);
+        }
+    }
+    assert!((1..20).contains(&left_out), "{left_out}");
 }
 
 /// Editing data in the legacy format (`%AI5_FileFormat 2.0`, ten `Lb` operands), then `body`.

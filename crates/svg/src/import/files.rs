@@ -935,6 +935,7 @@ impl Files {
         // past the other limits causes the whole SVG to be refused. Selector tests count whether
         // or not the image is shown.
         let (spent, cost) = self.measured(&xml, left)?;
+        let moves = budget::moves(&xml);
         // The colors usvg can't read, as in the SVG holding it (`import`).
         let (colored, unread, dropped) = colors::readable_counting(text, &xml);
         // What changing them adds counts as text read, whether or not it is used, and each time where an
@@ -1001,6 +1002,10 @@ impl Files {
             }
             None => (text, xml, cost),
         };
+        // The rules put in order again in style sheets that the changes above emptied stay counted.
+        let left_out = budget::moves_left_out(moves, &xml);
+        self.set_spent(self.spent().add(left_out));
+        let spent = spent.add(left_out);
         let Some(height) = depth::height(&xml, left) else { return leave_out(&self.too_deep, true) };
         // usvg's parser would overflow on it, as on the SVG holding it (`import`).
         super::convolve_matrices_ok(&xml).ok()?;
@@ -1423,6 +1428,25 @@ mod tests {
         };
         assert!(tests("blue").1 > 0);
         assert_eq!(tests("lab(1 2 3)"), tests("blue"));
+    }
+
+    /// The rules that the style sheets of an SVG image put in order again stay counted when its custom
+    /// properties are worked out and its style sheets emptied.
+    #[test]
+    fn rules_moved_in_style_sheets_emptied_for_variables_still_count() {
+        let sheets = "<style>#a{stroke:blue;fill:var(--x)}#b{fill:blue}</style><style>[fill]{stroke:red;--x:red}</style>";
+        let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2">{sheets}<path id="a" fill="green" d="M0 0h1v1z"/></svg>"#);
+        let xml = crate::import::parse(&svg).unwrap();
+        let mut room = MAX_NESTED_SVG_TEXT as usize;
+        let resolved = variables::resolve(&svg, &svg, &xml, &mut room).unwrap();
+        let moves = budget::moves(&xml);
+        assert!(moves.rule_tests > 0);
+        assert_eq!(budget::moves(&crate::import::parse(&resolved.svg).unwrap()).rule_tests, 0, "{}", resolved.svg);
+        let files = Files::default();
+        let resolver = files.resolver(1);
+        let kind = (resolver.resolve_data)("image/svg+xml", Arc::new(svg.into_bytes()), &usvg::Options::default());
+        assert!(matches!(kind, Some(ImageKind::SVG(_))));
+        assert!(files.spent().rule_tests >= moves.rule_tests, "{:?}", files.spent());
     }
 
     /// An SVG image that usvg rejects still counts its selector tests.

@@ -211,6 +211,10 @@ panic = "deny"
 todo = "deny"
 unimplemented = "deny"
 unreachable = "deny"
+# A `while` that compares floats can run for billions of passes, or never end once its step no longer
+# changes the value. Count the passes, or allow the loop with what bounds it. A nursery lint: check its
+# hits when the toolchain moves.
+while_float = "deny"
 
 # Workspace crates keep line tables, so panics and backtraces name file and line; dependencies
 # carry no debug info. Full debug info would make the dev target dir several times larger.
@@ -234,6 +238,9 @@ inherits = "release"
 codegen-units = 16
 
 [patch.crates-io]
+# kurbo 0.13.1 with craft-libs' fixes (vendor/kurbo): a point's winding is right beside a cubic that is almost a
+# quadratic, and the stroker skips zero tangents.
+kurbo = { git = "https://github.com/storytold/craft-libs", rev = "9129302cc99c0d4507a998b56cb1ff6d8370cf6e" }
 hayro-syntax = { git = "https://github.com/storytold/craft-libs", rev = "9129302cc99c0d4507a998b56cb1ff6d8370cf6e" }
 hayro-interpret = { git = "https://github.com/storytold/craft-libs", rev = "9129302cc99c0d4507a998b56cb1ff6d8370cf6e" }
 hayro-jbig2 = { git = "https://github.com/storytold/craft-libs", rev = "9129302cc99c0d4507a998b56cb1ff6d8370cf6e" }

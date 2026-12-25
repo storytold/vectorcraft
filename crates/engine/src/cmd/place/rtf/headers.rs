@@ -159,7 +159,7 @@ impl Numbers {
         let fonts = r.fonts.iter().map(|(n, name)| (*n, *names.entry(name.clone()).or_insert(*n))).collect();
         // The default color is black.
         let mut values = HashMap::from([([0; 3], no_color)]);
-        let colors = (0..).zip(&r.colors).filter_map(|(n, rgb)| rgb.map(|rgb| (n, *values.entry(rgb).or_insert(n)))).collect();
+        let colors = (0..).zip(r.colors.iter()).filter_map(|(n, rgb)| rgb.map(|rgb| (n, *values.entry(rgb).or_insert(n)))).collect();
         Self { default_font: r.default_font, fonts, colors, no_font, no_color }
     }
 
@@ -192,7 +192,8 @@ impl Reader {
                 left_out.push((h, shown));
                 continue;
             }
-            let r = self.header(bytes, &h, NO_NOTES);
+            let mut r = self.header(bytes, &h, NO_NOTES);
+            let lists = std::mem::take(&mut r.lists);
             self.hidden_notes |= r.hidden_notes;
             self.nested_notes |= r.nested_notes;
             self.nested_headers |= r.nested_headers;
@@ -203,6 +204,7 @@ impl Reader {
                 self.full = true;
                 // Its own numbers can be past the most.
                 self.numbers = self.numbers.max(r.numbers);
+                self.lists.end_header(&lists);
                 return out;
             }
             let numbered = r.counts != NO_NOTES.0;
@@ -214,6 +216,8 @@ impl Reader {
                     r.content(&same)
                 })
             });
+            // Its markers count once, though it can have been read twice.
+            self.lists.end_header(&lists);
             if self.full {
                 return out;
             }
@@ -250,7 +254,10 @@ impl Reader {
             in_header: true,
             ansicpg: Some(h.page),
             default_font: self.default_font,
+            fonts: Rc::clone(&self.fonts),
             font_sets: Rc::clone(&self.font_sets),
+            colors: Rc::clone(&self.colors),
+            lists: self.lists.for_header(),
             group: Group { uc: h.uc, ..Group::default() },
             stack: vec![Group::default()],
             counts,
@@ -258,7 +265,7 @@ impl Reader {
             ..Reader::default()
         };
         r.read(bytes.get(h.start..h.end).unwrap_or_default());
-        r.cut_short();
+        r.end_reading();
         r
     }
 
@@ -288,6 +295,14 @@ impl Reader {
                 }
                 same
             });
+            // The words that gave a paragraph its marker, which is placed, and an indent of 0 that the
+            // file writes out don't either.
+            for p in &mut flow.paras {
+                (p.ls, p.ilvl, p.pn, p.table) = (0, 0, None, false);
+                for indent in [&mut p.left, &mut p.right, &mut p.first] {
+                    indent.get_or_insert(0);
+                }
+            }
             (flow.spans, flow.paras, numbers)
         }))
     }
