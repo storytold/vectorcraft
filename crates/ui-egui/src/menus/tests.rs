@@ -2517,15 +2517,18 @@ fn the_reset_constrain_angle_command_sets_the_angle_to_0() {
 #[test]
 fn the_print_size_and_reset_constrain_angle_commands_refuse_parameters() {
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
-    app.run("prefs.set", json!({"key": "constrainAngle", "value": 30.0})).unwrap();
     let print_size = app.session.prefs.display_print_size;
-    for id in ["view.printSize", "view.resetConstrainAngle"] {
-        for params in [json!({"on": true}), json!(5)] {
-            let refused = app.run(id, params.clone()).unwrap_err().to_string();
-            assert!(refused.contains("takes no parameters"), "{id} {params}: {refused}");
+    // At 0 there is nothing to reset, and a parameter is refused all the same.
+    for angle in [30.0, 0.0] {
+        app.run("prefs.set", json!({"key": "constrainAngle", "value": angle})).unwrap();
+        for id in ["view.printSize", "view.resetConstrainAngle"] {
+            for params in [json!({"on": true}), json!(5)] {
+                let refused = app.run(id, params.clone()).unwrap_err().to_string();
+                assert!(refused.contains("takes no parameters"), "{id} {params}: {refused}");
+            }
         }
+        assert_eq!((app.session.prefs.display_print_size, app.session.prefs.constrain_angle), (print_size, angle));
     }
-    assert_eq!((app.session.prefs.display_print_size, app.session.prefs.constrain_angle), (print_size, 30.0));
 }
 
 /// The command is listed in Edit › Keyboard Shortcuts without a key and takes one the user types; with the

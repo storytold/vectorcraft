@@ -244,8 +244,8 @@ fn timings_content(app: &VectorcraftApp, format: &craft::i18n::Format, ui: &mut 
     });
 }
 
-/// The button that shows Constrain Angle's `angle` (degrees) to two decimals while it is not 0. An angle nearer to 0 than
-/// 0.01° shows as 0.01° or -0.01°, never as 0°. Returns whether it was clicked, which sets the angle back to 0
+/// The button that shows Constrain Angle's `angle` (degrees) with up to two decimals while it is not 0. An angle nearer to
+/// 0 than 0.01° shows as 0.01° or -0.01°, never as 0°. Returns whether it was clicked, which sets the angle back to 0
 /// (`view.resetConstrainAngle`).
 fn constrain_angle_button(angle: f64, ui: &mut Ui) -> bool {
     let shown = Env::of(ui).units().text(UnitKind::Degrees, angle.abs().max(0.01).copysign(angle), 0..=2);

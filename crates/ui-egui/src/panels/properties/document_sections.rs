@@ -69,11 +69,14 @@ pub(super) fn document_sections(app: &mut VectorcraftApp, ui: &mut Ui) {
                         app.run("prefs.set", json!({ "key": key, "value": value })).ok();
                     }
                 };
+                // Another edit already ended this one and kept its value.
+                let settled = event.id().is_some_and(|id| app.settled_previews.contains(&id));
                 crate::edits::apply_event(app, &event, &EditPath::Scope, &mut set);
                 // A preference is outside the document's undo scope, so a canceled edit puts the value it began from back
-                // here. A value set elsewhere stays, and so does the last value of a field that left the panel mid-edit: its
-                // cancel only comes when the field shows again.
+                // here. A value set elsewhere stays, and so do the value of a settled edit and the last value of a field
+                // that left the panel mid-edit: its cancel only comes when the field shows again.
                 if let EditEvent::Cancel { reason, before: Some(Mixed::Same(before)), .. } = &event
+                    && !settled
                     && !reason.document_moved()
                     && *reason != CancelReason::Removed
                 {
@@ -611,6 +614,13 @@ pub(super) mod tests {
             assert_eq!(set(&panel), Some(45.0), "{name}: the typed value applies while it is typed");
             panel.key(egui::Key::Escape, egui::Modifiers::NONE);
             assert_eq!(set(&panel), Some(5.0), "{name}: Escape puts the old value back");
+            // An edit of another field that ends this one keeps its value, and Escape leaves that value.
+            panel.focus_role(name, Role::SPIN_BUTTON);
+            panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+            panel.type_text("46");
+            crate::edits::settle_other_preview(&mut panel.app(), None);
+            panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+            assert_eq!(set(&panel), Some(46.0), "{name}: Escape leaves the value of an edit that already ended");
             // A value set elsewhere while the field is typed in ends the edit and stays.
             panel.focus_role(name, Role::SPIN_BUTTON);
             panel.key(egui::Key::A, egui::Modifiers::COMMAND);
