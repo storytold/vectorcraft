@@ -347,6 +347,7 @@ pub(super) fn layer_color_param(v: &Value) -> std::result::Result<LayerColor, St
 /// stored as the object name ([`vectorcraft_doc::xml_id`]).
 fn apply_options(n: &mut Node, p: &Value, xml_id: bool) {
     if let Some(v) = str_param(p, "name") {
+        super::buildcmds::keep_live_paint(n);
         if v.trim().is_empty() {
             // A layer keeps a name; an object goes back to its generated `<Kind>` one.
             if !n.is_layer() {

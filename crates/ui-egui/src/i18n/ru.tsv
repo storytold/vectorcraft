@@ -1654,6 +1654,18 @@ file-filter	Templates	Шаблоны
 	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	Это имя носит шрифт, установленный вне хранилища шрифтов. Чтобы установить этот шрифт, удалите тот средствами системы.
 	Sample Text	Образец текста
 @id	fontsBrowse.script	Письменность
+	Browse	Обзор
+	Category	Категория
+	Install	Установить
+	Installed	Установлено
+@id	fontsBrowse.tabInstalled	Установленные
+	Source	Источник
+	Sample	Образец
+@id	fontsPanel.display	Акцидентные
+@id	fontPicker.scriptFilter	Письменность
+@id	fontPicker.classScript	Каллиграфические
+@id	fontsBrowse.variable	Вариативный
+@id	fontPicker.formatVariable	Вариативный
 	Search fonts	Поиск шрифтов
 	Search installed fonts	Поиск установленных шрифтов
 	Selected text	Выделенный текст

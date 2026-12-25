@@ -169,6 +169,43 @@ fn geometry_effects_are_deterministic() {
     }
 }
 
+/// #14834: with Bevel joins, a live Offset Path that insets a shape with inward corners leaves what
+/// Round joins leave, plus the part between the arc at each of those corners and its flat cut.
+#[test]
+fn a_live_bevel_inset_keeps_a_shape_with_inward_corners() {
+    let corners = [
+        (0.0, 0.0),
+        (50.0, 0.0),
+        (100.0, 90.0),
+        (150.0, 0.0),
+        (200.0, 0.0),
+        (200.0, 200.0),
+        (150.0, 200.0),
+        (150.0, 130.0),
+        (100.0, 190.0),
+        (50.0, 130.0),
+        (50.0, 200.0),
+        (0.0, 200.0),
+    ]
+    .map(Point::from);
+    let letter_m = PathData::single(SubPath::polyline(&corners, true));
+    let area = |p: &PathData| craft_pathops::area(p, craft_geom::FillRule::NonZero);
+    // The angle that the outline turns by at each inward corner.
+    let turns = [2, 7, 9].map(|i| {
+        let (a, b) = ((corners[i] - corners[i - 1]).normalize(), (corners[i + 1] - corners[i]).normalize());
+        a.dot(b).acos()
+    });
+    for d in [11.0, 20.0, 23.0] {
+        let inset = |joins: &str| run("path.offsetPath", json!({"offset": -d, "joins": joins}), &letter_m);
+        let (round, bevel) = (inset("round"), inset("bevel"));
+        // The part of a circle of radius `d` between an arc of `turn` and the arc's chord.
+        let cuts: f64 = turns.iter().map(|turn| d * d / 2.0 * (turn - turn.sin())).sum();
+        let (kept, more) = (area(&round), area(&bevel) - area(&round));
+        assert!(kept > 0.0, "inset by {d}: Round joins leave the shape");
+        assert!(close(more, cuts, 0.02 * cuts), "inset by {d}: Bevel joins leave {more} more than Round joins, not {cuts}");
+    }
+}
+
 /// The effects that symbol art across 9-slice guides draws once around all its cells are raster
 /// effects that do not reshape it.
 #[test]

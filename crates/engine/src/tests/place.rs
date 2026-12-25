@@ -2180,7 +2180,8 @@ fn a_clipped_top_level_group_stays_clipped() {
 
 /// The knockout setting of an exported layer comes along when Place and `clipboard.importSvg` leave
 /// the layer out: its objects arrive in one knockout group, a clip group for a clipping layer. A
-/// hidden sublayer arrives in it as a hidden group.
+/// hidden sublayer, which takes that setting from the layer, arrives in it as a hidden group with
+/// Knockout on.
 #[test]
 fn an_exported_knockout_layer_is_placed_and_pasted_as_a_knockout_group() {
     for clip in [false, true] {
@@ -2220,10 +2221,15 @@ fn an_exported_knockout_layer_is_placed_and_pasted_as_a_knockout_group() {
             s.doc().unwrap().doc.walk(|n| {
                 if n.knockout == Knockout::On {
                     let hidden = n.children().unwrap().iter().filter(|c| !c.visible && matches!(c.kind, NodeKind::Group { .. })).count();
-                    groups.push((matches!(n.kind, NodeKind::Group { clip: c, .. } if c == clip), n.children().unwrap().len(), hidden));
+                    let clips = match n.kind {
+                        NodeKind::Group { clip, .. } => Some(clip),
+                        _ => None,
+                    };
+                    groups.push((clips, n.visible, n.children().unwrap().len(), hidden));
                 }
             });
-            assert_eq!(groups, [(true, if clip { 4 } else { 3 }, 1)], "{what}, clip {clip}: {svg}");
+            let want = [(Some(clip), true, if clip { 4 } else { 3 }, 1), (Some(false), false, 1, 0)];
+            assert_eq!(groups, want, "{what}, clip {clip}: {svg}");
         }
     }
 }
@@ -2277,13 +2283,18 @@ fn a_placed_knockout_layer_leaves_its_guides_and_template_sublayers_out() {
 
 /// The group that takes the place of a knockout layer adds a level: art that was as deep as a
 /// document allows is merged to fit, with a warning, so that it can still be pasted.
-/// `clipboard.importSvg` lists the warning.
+/// `clipboard.importSvg` lists the warning. Import leaves out paths without paint, and a group that
+/// takes the layer's setting is part of the layer's group, so the path is painted and the groups
+/// have Knockout off.
 #[test]
 fn grouping_a_knockout_layer_keeps_its_art_within_the_depth_limit() {
     let mut d = Document::new(100.0, 100.0);
-    let mut art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0)), Appearance::default());
-    for _ in 0..vectorcraft_doc::MAX_DEPTH - 2 {
+    let look = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+    let mut art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0)), look);
+    for i in 0..vectorcraft_doc::MAX_DEPTH - 2 {
         art = Node::group(d.alloc_id(), vec![art.into()]);
+        art.name = Some(format!("Group {i}"));
+        art.knockout = Knockout::Off;
     }
     let layer = d.layers[0].id;
     d.insert(Some(layer), 0, art).unwrap();
@@ -2299,8 +2310,18 @@ fn grouping_a_knockout_layer_keeps_its_art_within_the_depth_limit() {
     let [group] = d.layers[0].children().unwrap().as_slice() else { panic!("one group") };
     assert!(matches!(group.kind, NodeKind::Group { clip: false, .. }) && group.knockout == Knockout::On, "{group:?}");
 
-    let loaded = session().execute("clipboard.importSvg", &json!({"svg": svg})).unwrap();
+    let mut s = session();
+    let loaded = s.execute("clipboard.importSvg", &json!({"svg": svg})).unwrap();
     assert_eq!(loaded, json!({"count": 1, "warnings": warnings}));
+    s.execute("edit.pasteInPlace", &json!({})).unwrap();
+    let pasted = &s.doc().unwrap().doc;
+    let (mut knockouts, mut paths) = (0, 0);
+    pasted.walk(|n| {
+        knockouts += usize::from(n.knockout == Knockout::On);
+        paths += usize::from(matches!(n.kind, NodeKind::Path { .. }));
+    });
+    assert_eq!((knockouts, paths), (1, 1));
+    assert!(!pasted.too_deep(None));
 }
 
 /// The objects of a layer arrive without the layer's lock, and pasting takes those of hidden layers
