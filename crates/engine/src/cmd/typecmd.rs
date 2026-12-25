@@ -899,19 +899,19 @@ pub(crate) fn with_contour_scale_warning(mut result: Value, skipped: &[(u64, &'s
     result
 }
 
-/// A path (or compound path) of `outline`, a piece of type `t`'s outline in text space, painted as
-/// run `run` and placed in the document as the canvas paints it ([`paint_type_piece`]: unplaced
-/// gradients fitted to `bounds`, the layout's bounds, stroke weights scaled by the type's
+/// A path (or compound path) of `outline`, a piece of the outline of type `n` (`t`) in text space,
+/// painted as run `run` and placed in the document as the canvas paints it ([`paint_run_piece`]:
+/// unplaced gradients fitted to `bounds`, the layout's bounds, stroke weights scaled by the type's
 /// transform), followed by a path (or compound path) filled with the run's stroke when the type's
 /// transform is not a similarity; empty when the piece has no path.
-fn type_piece(d: &mut Document, t: &TextObject, bounds: kurbo::Rect, run: usize, outline: &kurbo::BezPath) -> Vec<Node> {
+fn type_piece(d: &mut Document, n: &Node, t: &TextObject, bounds: kurbo::Rect, run: usize, outline: &kurbo::BezPath) -> Vec<Node> {
     let path = PathData::from_bezpath(outline);
     if path.is_empty() {
         return vec![];
     }
     let st = t.runs.get(run).map(|r| r.style.clone()).unwrap_or_else(|| t.first_style());
     let mut node = shape_node(d, path, None);
-    let stroke = vectorcraft_render::effects::paint_type_piece(&mut node, &st, bounds, t.xf);
+    let stroke = vectorcraft_render::effects::paint_run_piece(n, &mut node, &st, bounds, t.xf);
     let mut out = vec![node];
     if let Some(s) = stroke
         && let Some(path) = s.path_data()
@@ -1242,13 +1242,14 @@ fn outline_runs_in_place(d: &mut Document, n: &Node, pieces: &HashSet<NodeId>, p
 /// The group takes `seed`, the id of the type its paint was separated from, which seeds random
 /// effects, when no other object has it, and otherwise `n`'s id. It keeps the type's name,
 /// visibility, lock, transparency, opacity mask and effects, live. Type without letters or bars
-/// becomes an empty path with them. The id of the replacement.
+/// becomes an empty path with them. The type's strokes stay as hidden strokes when an Outline Stroke
+/// effect takes their settings ([`Node::only_fills`]). The id of the replacement.
 fn outline_reshaped_clip_in_place(d: &mut Document, n: &Node, seed: NodeId) -> Result<NodeId> {
-    let runs = vectorcraft_render::effects::clipping_text_runs(n).filter(|runs| runs.children().is_some_and(|c| !c.is_empty()));
+    let runs = vectorcraft_render::effects::clipping_text_runs(&n.only_fills()).filter(|runs| runs.children().is_some_and(|c| !c.is_empty()));
     let mut g = match runs {
         Some(runs) => {
             let mut g = d.reid(&runs);
-            clear_paint(&mut g);
+            clear_fills(&mut g);
             g
         }
         None => Node::path(n.id, PathData::default(), Appearance::default()),
@@ -1263,11 +1264,11 @@ fn outline_reshaped_clip_in_place(d: &mut Document, n: &Node, seed: NodeId) -> R
     Ok(gid)
 }
 
-/// Clear the fills and strokes of `n` and everything in it.
-fn clear_paint(n: &mut Node) {
-    n.appearance.items.clear();
+/// Clear the fills of `n` and everything in it.
+fn clear_fills(n: &mut Node) {
+    n.appearance.items.retain(|i| !i.is_fill());
     for c in n.children_mut().into_iter().flatten() {
-        clear_paint(Arc::make_mut(c));
+        clear_fills(Arc::make_mut(c));
     }
 }
 
@@ -1283,7 +1284,7 @@ fn outline_children(d: &mut Document, n: &Node, t: &TextObject, lay: &vectorcraf
     for (gi, g) in lay.glyphs.iter().enumerate() {
         'glyph: {
             if letters {
-                children.extend(type_piece(d, t, lay.bounds, g.run, &g.outline).into_iter().take(1).map(unpainted));
+                children.extend(type_piece(d, n, t, lay.bounds, g.run, &g.outline).into_iter().take(1).map(unpainted));
                 break 'glyph;
             }
             // Inline graphics become instances of their symbols, in place.
@@ -1310,7 +1311,7 @@ fn outline_children(d: &mut Document, n: &Node, t: &TextObject, lay: &vectorcraf
                 children.push(Arc::new(d.reid(&art)));
                 break 'glyph;
             }
-            children.extend(type_piece(d, t, lay.bounds, g.run, &g.outline).into_iter().map(Arc::new));
+            children.extend(type_piece(d, n, t, lay.bounds, g.run, &g.outline).into_iter().map(Arc::new));
         }
         run_end.insert(g.run, children.len());
     }
@@ -1321,7 +1322,7 @@ fn outline_children(d: &mut Document, n: &Node, t: &TextObject, lay: &vectorcraf
     for g in &lay.ruby {
         // After the glyphs of its run and of the runs before it.
         let at = run_end.range(..=g.run).map(|(_, end)| *end).max().unwrap_or(0);
-        let piece = type_piece(d, t, lay.bounds, g.run, &g.outline).into_iter();
+        let piece = type_piece(d, n, t, lay.bounds, g.run, &g.outline).into_iter();
         if letters {
             ruby.extend(piece.take(1).map(|node| (at, unpainted(node))));
         } else {
@@ -1349,7 +1350,7 @@ fn outline_children(d: &mut Document, n: &Node, t: &TextObject, lay: &vectorcraf
     let bars = if letters { vec![] } else { vectorcraft_text::decorations(lay, vectorcraft_text::FontDb::global(), t) };
     for (run, bar) in bars {
         all.extend(bar.iter());
-        children.extend(type_piece(d, t, lay.bounds, run, &bar).into_iter().map(Arc::new));
+        children.extend(type_piece(d, n, t, lay.bounds, run, &bar).into_iter().map(Arc::new));
     }
     // The object's own fills and strokes (not its characters') paint the whole outline:
     // those below the Characters row under the characters, the others over them, with
@@ -1429,9 +1430,12 @@ fn outline_selected_texts(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId
                 if !reshaped {
                     *d.node_mut(parts.id).ok_or(EngineError::NoNode(tid))? = Node { id: parts.id, ..without_paint(&n) };
                 } else if !on_plane && n.projection().is_none() {
-                    let effects = n.appearance.effects.clone();
-                    let mut clip = Node { id: parts.id, ..without_paint(&n) };
-                    clip.appearance.effects = effects;
+                    // An Outline Stroke effect goes on taking the settings of the type's strokes.
+                    let mut unstroked = n.only_fills();
+                    let (mut items, effects) = (std::mem::take(&mut unstroked.appearance.items), n.appearance.effects.clone());
+                    items.retain(|i| !i.is_fill());
+                    let mut clip = Node { id: parts.id, ..without_paint(&unstroked) };
+                    (clip.appearance.items, clip.appearance.effects) = (items, effects);
                     *d.node_mut(parts.id).ok_or(EngineError::NoNode(tid))? = clip;
                 }
                 for id in parts.painted.iter().map(|p| p.id).chain([parts.id]).rev() {

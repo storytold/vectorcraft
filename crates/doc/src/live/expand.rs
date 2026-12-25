@@ -362,6 +362,51 @@ fn carry_look(from: &Node, mut to: Node) -> Node {
     to
 }
 
+/// `art`, what an envelope bends in place of `from`, with the look of `from` ([`carry_look`]), marked
+/// when `from` is type ([`mark_bent_type`]), but not in a clipping path, which clips by flat outlines.
+fn art_to_bend(from: &Node, art: Node, clipping: bool) -> Node {
+    let art = carry_look(from, art);
+    if matches!(from.kind, NodeKind::Text(_)) && !clipping { mark_bent_type(from, art) } else { art }
+}
+
+/// `outlines`, the group of the outlines of type `from`, marked as such, with the outlines that the
+/// type's own fills and strokes paint and its painted frame marked too
+/// ([`crate::NodeExtras::bent_type`]). The frame comes first, then the outline of the fills and
+/// strokes below the characters. That of those above them comes last.
+fn mark_bent_type(from: &Node, mut outlines: Node) -> Node {
+    let (below, above) = from.appearance.split_contents();
+    let own_paint = usize::from(!below.is_empty()) + usize::from(!above.is_empty());
+    outlines.extras_mut().bent_type = Some(crate::BentType::Outlines { own_paint });
+    let children = outlines.children().map(Vec::as_slice).unwrap_or_default();
+    let frame = from.type_path_shape();
+    let framed = frame.as_ref().and_then(Node::path_data).is_some_and(|path| children.first().and_then(|c| c.path_data()) == Some(path));
+    let paints = |i: usize, items: &[AppearanceItem]| children.get(i).is_some_and(|c| paints_as(c, items));
+    let first = Some(usize::from(framed)).filter(|i| paints(*i, below));
+    let last = children.len().checked_sub(1).filter(|i| paints(*i, above));
+    for (i, c) in outlines.children_mut().into_iter().flatten().enumerate() {
+        let mark = if framed && i == 0 {
+            crate::BentType::Frame
+        } else if first == Some(i) || last == Some(i) {
+            crate::BentType::OwnPaint
+        } else {
+            continue;
+        };
+        Arc::make_mut(c).extras_mut().bent_type = Some(mark);
+    }
+    outlines
+}
+
+/// Is `piece` a path with the paints of `items`, a type's own fills and strokes? Its gradients can be
+/// placed where those of `items` are not.
+fn paints_as(piece: &Node, items: &[AppearanceItem]) -> bool {
+    let painted = &piece.appearance.items;
+    let same = |a: &AppearanceItem, b: &AppearanceItem| {
+        let paint = a.paint() == b.paint() || matches!((a.paint(), b.paint()), (Paint::Gradient(_), Paint::Gradient(_)));
+        paint && a.is_fill() == b.is_fill() && a.visible() == b.visible() && a.opacity() == b.opacity()
+    };
+    !items.is_empty() && piece.path_data().is_some() && painted.len() == items.len() && painted.iter().zip(items).all(|(a, b)| same(a, b))
+}
+
 /// Give `to`, the group of the flat pieces of `from`, the effects of `from`
 /// ([`Node::effects_on_pieces`]). With a 3D effect only on a fill or stroke of `from`, each piece
 /// that carries it builds faces of its own, and the visible Pathfinder effects of `from` go on
@@ -499,7 +544,7 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
                 && let Some(o) = w.hooks.outline_node(n)
             {
                 let d = Warper { type_outlines: d.type_outlines || matches!(n.kind, NodeKind::Text(_)), ..d };
-                return d.map_generated(&carry_look(n, o), before);
+                return d.map_generated(&art_to_bend(n, o, w.hooks.clipping), before);
             }
         }
         // Its art is plain, so it warps at this depth.
