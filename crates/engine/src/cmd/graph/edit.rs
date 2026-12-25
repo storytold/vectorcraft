@@ -8,10 +8,11 @@ use vectorcraft_doc::pattern::MaskScope;
 use super::axis::{MAX_TICK_MARKS, count_given, one_line};
 use super::data::apply_data;
 use super::generate::{calculated_axes, children_bounds, generate};
+use super::labels::defaults_in_mode;
 use super::series::{picked_series, reselect_series};
 use super::{
-    Affine, Document, EngineError, GraphKind, GraphSpec, Node, NodeId, Rect, Result, Session, TickLength, Value, ValueAxisSide, bad, f64_req, json,
-    named_id, number_or, switch_or, text_param,
+    Affine, Document, EngineError, GraphKind, GraphSpec, Node, NodeId, Paint, Rect, Result, Session, TickLength, Value, ValueAxisSide, bad, f64_req,
+    json, named_id, number_or, switch_or, text_param,
 };
 
 /// An axis bound `p` gives for `key`: `None` when left out, `Some(None)` for null (calculated from the data), or the
@@ -180,9 +181,10 @@ fn place_design_patterns(n: &mut Node, a: Affine, in_design: bool) {
 /// The art of a graph drawn again from `spec` (whose plot rect has taken any move or scale since the last generation,
 /// [`carry_moves`]) in the frame of the graph's own axes, and turned with the graph onto the page, so a rotated graph
 /// stays rotated; the boxes of the new art stand at the graph's own box angle. `spec` takes the frame's angle, and its
-/// kept bounds become those of the new art in that frame.
+/// kept bounds become those of the new art in that frame. The default colors it keeps become those of `d`'s color mode.
 fn redrawn(d: &mut Document, spec: &mut GraphSpec, frame: &Frame) -> Vec<Arc<Node>> {
     spec.angle = frame.angle;
+    defaults_in_mode(spec, d.color_mode);
     let mut children = generate(d, spec);
     spec.placed = children_bounds(&children);
     spec.placed_art = art_bounds(&children);
@@ -261,6 +263,7 @@ pub(super) fn create(s: &mut Session, p: &Value) -> Result<Value> {
         g.name = Some(format!("{} Graph", kind.label()));
         d.insert(parent, usize::MAX, g)?;
         regenerate(d, gid, spec)?;
+        crate::cmd::intertwine::check_placed(d, &[gid], C)?;
         sel.set([gid]);
         Ok(gid)
     })?;
@@ -378,6 +381,44 @@ fn query_type_options(spec: &GraphSpec, count: usize, picked: &[usize]) -> Value
     fields
 }
 
+/// Set aside the empty stroke each series of `spec` keeps when `stored` drew the series without lines and `spec` draws it
+/// with lines, so it has the line a new graph draws: the empty stroke says that its columns, areas or wedges have no
+/// outline. The series gets the empty stroke back when it is drawn without lines again and keeps no other stroke. A
+/// series drawn with lines before and after keeps its empty stroke, and so does one whose own line was given it and that
+/// was drawn without lines in between ([`vectorcraft_doc::SeriesPaint::no_line`]).
+fn draw_new_lines(stored: &GraphSpec, spec: &mut GraphSpec) {
+    let lines = |g: &GraphSpec, i: usize| matches!(g.series_kind(i), GraphKind::Line | GraphKind::Scatter | GraphKind::Radar);
+    let drawn: Vec<(bool, bool)> = (0..spec.series_paints.len()).map(|i| (lines(stored, i), lines(spec, i))).collect();
+    for (slot, drawn) in spec.series_paints.iter_mut().zip(drawn) {
+        let empty = slot.stroke.as_ref().is_some_and(Paint::is_none);
+        match drawn {
+            (false, true) if !std::mem::take(&mut slot.no_line) && empty => {
+                (slot.stroke, slot.stroke_width, slot.stroke_style, slot.stroke_unit_box) = (None, None, None, false);
+                slot.no_outline = true;
+            }
+            (true, false) => {
+                slot.no_line = empty;
+                if std::mem::take(&mut slot.no_outline) && slot.stroke.is_none() {
+                    slot.stroke = Some(Paint::None);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Drop the stroke overprint of each series of `spec` that keeps no stroke when only one of `stored` and `spec` draws the
+/// series with a white separator, the default stroke of stacked segments, area bands and pie wedges: the overprint was set
+/// on the default stroke of the other type, and a line's would make the separators vanish in print.
+fn drop_default_stroke_overprint(stored: &GraphSpec, spec: &mut GraphSpec) {
+    let separated =
+        |g: &GraphSpec, i: usize| matches!(g.series_kind(i), GraphKind::StackedColumn | GraphKind::StackedBar | GraphKind::Area | GraphKind::Pie);
+    let changed: Vec<bool> = (0..spec.series_paints.len()).map(|i| separated(stored, i) != separated(spec, i)).collect();
+    for (slot, changed) in spec.series_paints.iter_mut().zip(changed) {
+        slot.stroke_overprint &= !(changed && slot.stroke.is_none());
+    }
+}
+
 pub(super) fn set_type(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "graph.setType";
     let id = target(s, p, C)?;
@@ -456,6 +497,14 @@ pub(super) fn set_type(s: &mut Session, p: &Value) -> Result<Value> {
                 spec.series_kinds.pop();
             }
         }
+        if spec.kind != stored.kind || spec.series_kinds != stored.series_kinds {
+            // The strokes the series keep are defaults of the type they were drawn in, which the redraw no longer sees.
+            let mut drawn = stored.clone();
+            defaults_in_mode(&mut drawn, s.doc()?.doc.color_mode);
+            spec.series_paints = drawn.series_paints;
+        }
+        draw_new_lines(&stored, &mut spec);
+        drop_default_stroke_overprint(&stored, &mut spec);
     }
     if let Some(v) = new_axis {
         let side = ValueAxisSide::parse(v).ok_or_else(|| bad(C, format!("unknown value axis `{v}` (left, right or both)")))?;

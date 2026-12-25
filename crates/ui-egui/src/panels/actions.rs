@@ -5,15 +5,15 @@
 //! The panel is the framework's [`ActionsPanel`]. It reports events; this module runs the app's
 //! commands for them and keeps the current set in step with the selection.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use craft::automation::actions::{Action, ActionStep};
+use craft::automation::actions::{Action, ActionList, ActionStep};
 use craft::automation::ui::actions::{
-    ActionMove, ActionPlace, ActionSelection, ActionsEvent, ActionsHost, ActionsPanel, ActionsPanelCommands, ShortcutChoice, StepCells,
+    ActionMove, ActionPlace, ActionSelection, ActionsEvent, ActionsHost, ActionsPanel, ActionsPanelCommands, DIALOG_COLUMN, ShortcutChoice, StepCells,
 };
 use craft::behavior::Buttons;
 use craft::keymap::CommandRef;
-use craft::ui::contract::SweepStep;
+use craft::ui::contract::{SweepStep, ToggleEdit};
 use serde_json::{Value, json};
 
 use crate::{UiState, VectorcraftApp};
@@ -25,10 +25,14 @@ pub(crate) mod menu;
 pub(crate) mod model;
 pub(crate) mod playback;
 pub(crate) use model::prefs;
+mod recorded;
 mod recording;
+mod step_dialogs;
 #[cfg(test)]
 pub(crate) mod tests_support;
 
+#[cfg(test)]
+mod tests_dialogs;
 #[cfg(test)]
 mod tests_edits;
 #[cfg(test)]
@@ -41,6 +45,8 @@ mod tests_limits;
 mod tests_menu;
 #[cfg(test)]
 mod tests_playback;
+#[cfg(test)]
+mod tests_recorded;
 #[cfg(test)]
 mod tests_recording;
 #[cfg(test)]
@@ -64,8 +70,11 @@ pub use playback::{
 pub(crate) use playback::{KnownCommands, add_script_actions, has_stop, is_ui_step, shown_text, step_place, stop_params, unknown_commands};
 pub use recording::{START_RECORDING, STOP_RECORDING, record, stop};
 pub(crate) use recording::{
-    WriteSnapshot, WrittenStep, after_journaled_edit, after_recorded_command, before_recorded_command, recording_id, recording_start,
+    WriteSnapshot, WrittenStep, WrittenSteps, after_journaled_edit, after_recorded_command, before_recorded_command, recording_id, recording_start,
 };
+pub(crate) use step_dialogs::DialogStepsCache;
+use step_dialogs::{DialogSteps, dialog_steps};
+pub use step_dialogs::{STEP_DIALOGS, set_step_dialogs};
 
 /// The error a canceled file dialog reports; it is not worth a status line.
 const CANCELLED: &str = "cancelled";
@@ -78,6 +87,16 @@ pub(crate) struct IncludePreview {
     disabled: Vec<(usize, BTreeSet<usize>)>,
 }
 
+/// The marks from before the press that is held on the include or dialog cells.
+#[derive(Clone, Debug)]
+pub(crate) struct FlippedMarks {
+    /// The list's revision after the last flip of the press.
+    revision: u64,
+    /// The excluded steps or, with true, the steps whose dialog was on, of each action (its list index) that the press
+    /// flipped a mark of.
+    before: BTreeMap<(bool, usize), BTreeSet<usize>>,
+}
+
 /// What the framework panel asks of the app while it draws. It holds copies, never `app.ui`, so the
 /// panel can borrow the list and its state for the same pass.
 struct ActionHost {
@@ -86,16 +105,18 @@ struct ActionHost {
     /// The steps the journal holds since that recording started.
     pending: Vec<ActionStep>,
     playing: bool,
+    with_dialog: DialogSteps,
 }
 
 impl ActionHost {
-    fn of(app: &VectorcraftApp) -> Self {
+    fn of(app: &mut VectorcraftApp) -> Self {
+        let with_dialog = dialog_steps(app);
         let recording = app.ui.recording_into.as_deref().and_then(|name| app.ui.actions.actions().iter().position(|a| a.name == name));
         let pending = recording
             .and_then(|_| recording::recording_start(app))
             .map(|start| model::steps_from(app.session.journal_for_action(start)))
             .unwrap_or_default();
-        Self { recording, pending, playing: app.ui.action_playing.is_some() }
+        Self { recording, pending, playing: app.ui.action_playing.is_some(), with_dialog }
     }
 }
 
@@ -108,6 +129,10 @@ impl ActionsHost for ActionHost {
             SELECT_OBJECT_STEP => crate::i18n::fmt(tl!("Select Object: {note}"), &[("note", first_line("note"))]),
             id => vectorcraft_engine::find_command(id).map_or_else(|| id.to_string(), |c| crate::i18n::t_id(id, c.label).to_string()),
         }
+    }
+
+    fn has_dialog(&self, action: usize, step: usize) -> bool {
+        self.with_dialog.contains(&(action, step))
     }
 
     fn shortcut(&self, action: &Action) -> Option<ShortcutChoice> {
@@ -134,9 +159,10 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     let press = craft::ui::runtime::pointer::press_state(ui.ctx());
     if press.press.is_some() {
         app.ui.action_include_preview = None;
+        app.ui.action_flipped = None;
     }
     let UiState { actions_panel, actions, .. } = &mut app.ui;
-    let output = ActionsPanel::new(actions_panel, actions).host(&host).step_cells(StepCells::Include).enabled(enabled).show(ui);
+    let output = ActionsPanel::new(actions_panel, actions).host(&host).step_cells(StepCells::IncludeAndGroupDialog).enabled(enabled).show(ui);
     // The current set is where a recording goes and what Set Options renames: the set of the
     // selected row, and unchanged when nothing is selected.
     let current = match &app.ui.actions_panel.selected {
@@ -160,6 +186,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         || app.ui.action_include_preview.as_ref().is_some_and(|preview| preview.revision != app.ui.actions.revision())
     {
         app.ui.action_include_preview = None;
+    }
+    if !press.buttons.contains(Buttons::PRIMARY) {
+        app.ui.action_flipped = None;
     }
 }
 
@@ -372,44 +401,106 @@ fn reorder(app: &mut VectorcraftApp, mv: ActionMove) -> Result<(), String> {
     }
 }
 
-/// Applies one step of an include-cell press or sweep.
-fn toggle(app: &mut VectorcraftApp, step: SweepStep<ActionSelection>) -> Result<(), String> {
-    let (edit, show_only) = match step {
-        SweepStep::Flip(edit) | SweepStep::Restore(edit) => (edit, false),
-        SweepStep::ShowOnly(edit) => (edit, true),
-        SweepStep::UndoShowOnly(edit) => return undo_show_only(app, edit.key),
-        _ => return Ok(()),
-    };
-    let list = &app.ui.actions;
-    let params = match &edit.key {
-        ActionSelection::Set(name) => {
-            let set = list.sets().iter().position(|s| *s == name.as_str()).ok_or("no such action set")?;
-            json!({ "set": set, "included": edit.on })
-        }
-        ActionSelection::Action(action) => {
-            let (set, at) = located(list, *action)?;
-            json!({ "set": set, "action": at, "included": edit.on })
-        }
-        ActionSelection::Step(action, step) => {
-            let (set, at) = located(list, *action)?;
-            json!({ "set": set, "action": at, "step": step, "included": edit.on, "others": show_only })
-        }
-        _ => return Ok(()),
-    };
-    if !show_only {
-        return run(app, INCLUDE_STEPS, params);
-    }
-
-    let targets = match &edit.key {
+/// The list indexes of the actions that the row `key` is or holds.
+fn actions_of(list: &ActionList, key: &ActionSelection) -> Vec<usize> {
+    match key {
         ActionSelection::Set(name) => model::members(list, name),
         ActionSelection::Action(action) | ActionSelection::Step(action, _) => vec![*action],
-        _ => return Ok(()),
-    };
-    let disabled = targets.into_iter().filter_map(|i| list.action(i).map(|action| (i, action.disabled.clone()))).collect();
+        _ => Vec::new(),
+    }
+}
+
+/// Applies one step of a press or sweep of the include or dialog cells.
+fn toggle(app: &mut VectorcraftApp, step: SweepStep<ActionSelection>) -> Result<(), String> {
+    match step {
+        SweepStep::Flip(edit) => flip(app, &edit.key, edit.column == DIALOG_COLUMN, edit.on),
+        SweepStep::Restore(edit) => restore(app, &edit.key, edit.column == DIALOG_COLUMN),
+        SweepStep::ShowOnly(edit) => show_only(app, edit),
+        SweepStep::UndoShowOnly(edit) => undo_show_only(app, edit.key),
+        _ => Ok(()),
+    }
+}
+
+/// An Alt press on an include cell: a step's applies to the other steps of its action, an action's or a set's to all of
+/// its steps.
+fn show_only(app: &mut VectorcraftApp, edit: ToggleEdit<ActionSelection>) -> Result<(), String> {
+    let mut params = row_params(&app.ui.actions, &edit.key)?;
+    params["included"] = json!(edit.on);
+    if matches!(edit.key, ActionSelection::Step(..)) {
+        params["others"] = json!(true);
+    }
+    let list = &app.ui.actions;
+    let disabled = actions_of(list, &edit.key).into_iter().filter_map(|i| list.action(i).map(|action| (i, action.disabled.clone()))).collect();
     let revision = list.revision();
     run(app, INCLUDE_STEPS, params)?;
     let applied_revision = app.ui.actions.revision();
     app.ui.action_include_preview = (revision != applied_revision).then_some(IncludePreview { cell: edit.key, revision: applied_revision, disabled });
+    Ok(())
+}
+
+/// The params that name the row `key` in [`INCLUDE_STEPS`] and [`STEP_DIALOGS`].
+fn row_params(list: &ActionList, key: &ActionSelection) -> Result<Value, String> {
+    Ok(match key {
+        ActionSelection::Set(name) => {
+            let set = list.sets().iter().position(|s| *s == name.as_str()).ok_or("no such action set")?;
+            json!({ "set": set })
+        }
+        ActionSelection::Action(action) => {
+            let (set, at) = located(list, *action)?;
+            json!({ "set": set, "action": at })
+        }
+        ActionSelection::Step(action, step) => {
+            let (set, at) = located(list, *action)?;
+            json!({ "set": set, "action": at, "step": step })
+        }
+        _ => return Err("no such action set".into()),
+    })
+}
+
+/// The marks from before the held press, for as long as nothing else changed the list.
+fn marks_before(app: &mut VectorcraftApp) -> Option<BTreeMap<(bool, usize), BTreeSet<usize>>> {
+    let revision = app.ui.actions.revision();
+    app.ui.action_flipped.take().filter(|held| held.revision == revision).map(|held| held.before)
+}
+
+/// Flips the include cell of the row `key`, or its dialog cell with `dialog`, to `on`. The marks of its actions are kept
+/// first, unless the press flipped one of them before, so that [`restore`] gives a mixed row its mix back.
+fn flip(app: &mut VectorcraftApp, key: &ActionSelection, dialog: bool, on: bool) -> Result<(), String> {
+    let mut params = row_params(&app.ui.actions, key)?;
+    let (command, state) = if dialog { (STEP_DIALOGS, "dialog") } else { (INCLUDE_STEPS, "included") };
+    params[state] = json!(on);
+    let mut before = marks_before(app).unwrap_or_default();
+    let list = &app.ui.actions;
+    for at in actions_of(list, key) {
+        if let Some(action) = list.action(at) {
+            before.entry((dialog, at)).or_insert_with(|| if dialog { action.dialogs.clone() } else { action.disabled.clone() });
+        }
+    }
+    let flipped = run(app, command, params);
+    app.ui.action_flipped = Some(FlippedMarks { revision: app.ui.actions.revision(), before });
+    flipped
+}
+
+/// Gives the steps of the row `key`, whose include cell or, with `dialog`, dialog cell was flipped, their marks from
+/// before the press.
+fn restore(app: &mut VectorcraftApp, key: &ActionSelection, dialog: bool) -> Result<(), String> {
+    // A later edit can move or replace the indexed rows. Leave that edit intact.
+    let Some(before) = marks_before(app) else { return Ok(()) };
+    // The recording's measured file size counts the flipped marks; measure the restored set again.
+    app.ui.recording_base = None;
+    let list = &mut app.ui.actions;
+    for at in actions_of(list, key) {
+        let Some(marks) = before.get(&(dialog, at)) else { continue };
+        let steps = match key {
+            ActionSelection::Step(_, step) => *step..step + 1,
+            _ => 0..list.step_count(at),
+        };
+        for step in steps {
+            let marked = marks.contains(&step);
+            if dialog { list.set_dialog(at, step, marked) } else { list.set_step(at, step, !marked) }.map_err(|err| err.to_string())?;
+        }
+    }
+    app.ui.action_flipped = Some(FlippedMarks { revision: list.revision(), before });
     Ok(())
 }
 
@@ -445,7 +536,7 @@ mod tests {
     use serde_json::json;
     use vectorcraft_engine::Session;
 
-    use super::{BUTTON_MODE, START_RECORDING, STOP_RECORDING, show, tests_support};
+    use super::{ActionSelection, BUTTON_MODE, START_RECORDING, STOP_RECORDING, flip, restore, show, tests_support};
     use crate::{UiState, VectorcraftApp};
 
     const ORIGINAL: [[bool; 3]; 3] = [[true, false, true], [false, true, true], [true, false, false]];
@@ -470,6 +561,11 @@ mod tests {
             }
         }
         app.ui.actions_panel.expanded.insert("Primary".into());
+        panel_of(app)
+    }
+
+    /// The panel of `app`, drawn and settled.
+    fn panel_of(app: VectorcraftApp) -> (Fixture, Rc<RefCell<VectorcraftApp>>) {
         let app = Rc::new(RefCell::new(app));
         let drawn = Rc::clone(&app);
         let mut fixture = Fixture::new(move |ui| show(&mut drawn.borrow_mut(), ui));
@@ -511,6 +607,97 @@ mod tests {
         fixture.key(Key::Escape, Modifiers::NONE).idle(2);
         assert_eq!(includes(&app), ORIGINAL);
         fixture.release_at(to);
+    }
+
+    #[test]
+    fn include_sweep_escape_restores_the_mixed_steps_of_each_crossed_action() {
+        let (mut fixture, app) = include_panel();
+        let from = include_center(&fixture, "Primary");
+        let to = include_center(&fixture, "Sibling");
+        fixture.drag_hold_at(from, to - from);
+        let swept = includes(&app);
+        assert!(swept[0].iter().all(|on| *on == swept[0][0]), "the press gives every step of Primary one state: {swept:?}");
+        assert_ne!(swept[0], ORIGINAL[0]);
+        fixture.key(Key::Escape, Modifiers::NONE).idle(2);
+        assert_eq!(includes(&app), ORIGINAL);
+        fixture.release_at(to);
+    }
+
+    /// A panel of the set "Moves", whose action "Mixed" holds two moves, the second with its dialog on, and a copy.
+    fn dialog_panel() -> (Fixture, Rc<RefCell<VectorcraftApp>>) {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.ui.actions = ActionList::new();
+        let step = |dx: u32| ("object.move", json!({"dx": dx, "dy": 0}));
+        tests_support::push_set(&mut app, "Moves", vec![tests_support::action("Mixed", &[step(1), step(2), ("edit.copy", json!({}))])]);
+        app.ui.actions.set_dialog(0, 1, true).unwrap();
+        app.ui.actions_panel.expanded.insert("Mixed".into());
+        panel_of(app)
+    }
+
+    fn dialog_center(fixture: &Fixture, row: &str) -> Option<Pos2> {
+        fixture.by_label(&format!("Show dialog during playback: {row}")).map(|node| node.center())
+    }
+
+    fn dialogs(app: &RefCell<VectorcraftApp>) -> Vec<usize> {
+        app.borrow().ui.actions.action(0).unwrap().dialogs.iter().copied().collect()
+    }
+
+    #[test]
+    fn dialog_cells_turn_on_the_steps_that_have_a_dialog() {
+        let (mut fixture, app) = dialog_panel();
+        let copy = vectorcraft_engine::find_command("edit.copy").unwrap().label;
+        assert!(dialog_center(&fixture, copy).is_none(), "a step with no values to change has no dialog cell");
+        for row in ["Mixed", "Moves"] {
+            let cell = dialog_center(&fixture, row).unwrap_or_else(|| panic!("missing dialog cell for {row}"));
+            fixture.click_at(cell).idle(1);
+            assert_eq!(dialogs(&app), [0, 1], "a click on the mixed cell of {row} turns every dialog on");
+            fixture.click_at(cell).idle(1);
+            assert_eq!(dialogs(&app), [0usize; 0], "a second click turns them off");
+            app.borrow_mut().ui.actions.set_dialog(0, 1, true).unwrap();
+            fixture.settle();
+        }
+    }
+
+    #[test]
+    fn dialog_press_escape_restores_the_mixed_steps_of_the_row() {
+        let (mut fixture, app) = dialog_panel();
+        for row in ["Mixed", "Moves"] {
+            let cell = dialog_center(&fixture, row).unwrap_or_else(|| panic!("missing dialog cell for {row}"));
+            fixture.drag_hold_at(cell, egui::Vec2::ZERO);
+            assert_eq!(dialogs(&app), [0, 1]);
+            fixture.key(Key::Escape, Modifiers::NONE).idle(2);
+            assert_eq!(dialogs(&app), [1], "Escape restores the steps of {row}");
+            fixture.release_at(cell);
+        }
+    }
+
+    #[test]
+    fn a_canceled_sweep_restores_the_marks_of_rows_that_overlap_and_of_rows_after_a_refused_one() {
+        let (_fixture, app) = dialog_panel();
+        let app = &mut *app.borrow_mut();
+        tests_support::push_set(app, "Copies", vec![tests_support::action("Copy", &[("edit.copy", json!({}))])]);
+        let (step, action, set) = (ActionSelection::Step(0, 0), ActionSelection::Action(0), ActionSelection::Set("Moves".into()));
+        let copies = ActionSelection::Set("Copies".into());
+        for rows in [[&step, &action], [&action, &set], [&copies, &set]] {
+            let refused = rows.into_iter().filter(|key| flip(app, key, true, true).is_err()).count();
+            assert_eq!(refused, usize::from(rows[0] == &copies), "only the set whose steps have no dialog is refused");
+            assert_eq!(app.ui.actions.action(0).unwrap().dialogs, [0, 1].into());
+            for key in rows {
+                restore(app, key, true).unwrap();
+            }
+            assert_eq!(app.ui.actions.action(0).unwrap().dialogs, [1].into(), "{rows:?}");
+        }
+    }
+
+    #[test]
+    fn dialog_press_escape_leaves_a_later_edit_of_the_steps() {
+        let (mut fixture, app) = dialog_panel();
+        let cell = dialog_center(&fixture, "Mixed").expect("the action's dialog cell");
+        fixture.drag_hold_at(cell, egui::Vec2::ZERO);
+        app.borrow_mut().ui.actions.set_dialog(0, 1, false).unwrap();
+        fixture.key(Key::Escape, Modifiers::NONE).idle(2);
+        assert_eq!(dialogs(&app), [0], "the marks from before the press do not replace the later ones");
+        fixture.release_at(cell);
     }
 
     #[test]

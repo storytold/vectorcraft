@@ -79,6 +79,19 @@ pub(crate) fn without_placed_reads<T>(mut run: impl FnMut() -> T) -> T {
     }
 }
 
+/// Held by a test that counts which memoized views of the window run: while it is, only this thread changes the
+/// installed plug-ins and the fonts. Both are the whole process's, and tests run in parallel. A plug-in another test
+/// installs or removes moves the generation of the menus' catalog, a new keymap is built from it, and every view that
+/// read a shortcut runs once more, as the tool rail does for its tooltips. The control bar's and the docked columns'
+/// versions hold the plug-ins' revision and the fonts' generation as well. It waits for the first scan of the installed
+/// fonts, which the app starts and which changes that generation when it ends.
+pub(crate) fn steady_inputs() -> SteadyInputs {
+    (vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global()), vectorcraft_plugins::steady::steady_plugins())
+}
+
+/// What [`steady_inputs`] holds.
+pub(crate) type SteadyInputs = (vectorcraft_text::test_fonts::SteadyFonts, vectorcraft_plugins::steady::SteadyPlugins);
+
 /// One frame of the whole app on `ctx` as the hosts run it (kb.C26): the app has the window's context, as the hosts
 /// hand it when they create the app, gives the input of the frame
 /// (`embed::before_input`, once, as the hosts call it), the window draws with `raw`, and the app takes what the runtime
@@ -119,12 +132,34 @@ pub(crate) fn part_frame_uploads(
     out
 }
 
-/// Fails the test in which [`crate::VectorcraftApp::tick`] or [`crate::VectorcraftApp::ui`] caught the panic `msg`.
+thread_local! {
+    /// The panics the app caught in the running [`expect_caught_panics`], `None` outside one.
+    static EXPECTED: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `run`, in which the app may catch panics: what it gives, and the messages of the panics the app caught.
+pub(crate) fn expect_caught_panics<T>(run: impl FnOnce() -> T) -> (T, Vec<String>) {
+    /// Ends the expectation, also when `run` panics.
+    struct Scope;
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            EXPECTED.set(None);
+        }
+    }
+    let _scope = Scope;
+    EXPECTED.set(Some(Vec::new()));
+    let out = run();
+    (out, EXPECTED.take().unwrap_or_default())
+}
+
+/// Fails the test in which [`crate::VectorcraftApp::tick`] or [`crate::VectorcraftApp::ui`] caught the panic `msg`,
+/// unless it expects one ([`expect_caught_panics`]).
 /// The app shows the panic in the status bar and goes on, so without this a test passes over it, the replay audit's
 /// report of a difference (`craft::ui::testing::audit_replays`) included.
 #[track_caller]
-pub(crate) fn fail_on_caught_panic(msg: &str) -> ! {
-    panic!("the app caught a panic: {msg}")
+pub(crate) fn note_caught_panic(msg: &str) {
+    let expected = EXPECTED.with_borrow_mut(|caught| caught.as_mut().map(|caught| caught.push(msg.to_owned())).is_some());
+    assert!(expected, "the app caught a panic: {msg}");
 }
 
 /// The app takes what the runtime gathered on `ctx` since the last frame began and runs the commands it fired, as the

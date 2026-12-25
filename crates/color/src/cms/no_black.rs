@@ -83,7 +83,12 @@ impl NoBlackTable {
 
 /// The value at `at` (0..1 along each axis) of `table`, a grid of `steps` steps an axis, mixed
 /// linearly from the entries around it. `solve` gives an entry the first time it is read.
-fn mix<const N: usize>(table: &mut Vec<Option<[f32; 3]>>, steps: usize, at: [f32; N], solve: impl Fn([f32; N]) -> [f32; 3]) -> [f32; 3] {
+pub(super) fn mix<const N: usize, const M: usize>(
+    table: &mut Vec<Option<[f32; M]>>,
+    steps: usize,
+    at: [f32; N],
+    solve: impl Fn([f32; N]) -> [f32; M],
+) -> [f32; M] {
     if table.is_empty() {
         table.resize((0..N).fold(1, |n, _| n * (steps + 1)), None);
     }
@@ -92,7 +97,7 @@ fn mix<const N: usize>(table: &mut Vec<Option<[f32; 3]>>, steps: usize, at: [f32
         let low = (x as usize).min(steps - 1);
         (low, x - low as f32)
     });
-    let mut out = [0.0f32; 3];
+    let mut out = [0.0f32; M];
     for corner in 0..1usize << N {
         let (mut weight, mut index, mut entry) = (1.0f32, 0, [0.0f32; N]);
         for (axis, ((low, part), value)) in cell.iter().zip(&mut entry).enumerate() {

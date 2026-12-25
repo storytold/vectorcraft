@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use craft_geom::{Rect, Shape, shapes};
+use craft_geom::{PathData, Rect, Shape, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeId, NodeKind};
@@ -83,6 +83,31 @@ fn an_expanded_clipping_path_keeps_its_region() {
 
     assert!(expanded_clip(&clipping_path(5, vec![])).is_none());
     assert!(expanded_clip(&Node::group(NodeId(6), vec![Arc::new(hidden)])).is_none());
+}
+
+/// A symbol instance in the clipping path of opacity mask art, alone or in a Repeat, adds nothing
+/// to the region where the instances in the mask become art, and one among the clipped art becomes
+/// its symbol's art.
+#[test]
+fn an_instance_in_a_masks_clipping_path_adds_nothing_to_the_region() {
+    let instance = |id: u64| Arc::new(Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: "Wide".into(), xf: craft_geom::Affine::IDENTITY }));
+    let mut doc = Document::new(400.0, 400.0);
+    let look = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0);
+    let wide = Node::path(NodeId(20), shapes::rectangle(Rect::new(0.0, 0.0, 300.0, 300.0)), look);
+    doc.symbols.push(vectorcraft_doc::Symbol { name: "Wide".into(), art: Arc::new(wide), dynamic: false });
+    let repeat = Node::new(NodeId(4), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![instance(5)], 20.0, 20.0)));
+    for (what, member) in [("instance", instance(3)), ("repeat", Arc::new(repeat))] {
+        let clip = Node::group(NodeId(1), vec![Arc::new(clipping_path(2, vec![])), member]);
+        let mut art = clip_group(6, clip);
+        art.children_mut().unwrap().push(instance(7));
+        let mut n = Node::path(NodeId(8), shapes::rectangle(Rect::new(50.0, 50.0, 150.0, 150.0)), Appearance::default_art());
+        n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+        let mut left = 1_000;
+        assert!(crate::draw_mask_art(&doc, &mut n, &mut left, false, &|_| true), "{what}");
+        let members = n.extras().mask.as_ref().unwrap().art.children().unwrap().clone();
+        assert_eq!(bounds(&members[0]), Rect::new(50.0, 50.0, 150.0, 150.0), "{what}");
+        assert!(matches!(members[2].kind, NodeKind::Group { .. }), "{what}: the clipped instance becomes art: {:?}", members[2]);
+    }
 }
 
 /// A brushed stroke of a clipping path becomes its brush art beside the region.
@@ -652,6 +677,235 @@ fn a_painted_clipping_paths_fill_and_stroke_effects_apply_before_the_effects_aro
     assert_eq!(stroke.children().map(|ch| ch.len()), Some(1), "only the stroke's group: {stroke:?}");
 }
 
+/// The weights of the strokes in `n`, at every depth.
+fn stroke_widths(n: &Node) -> Vec<f64> {
+    let own = n.appearance.items.iter().filter_map(|i| match i {
+        vectorcraft_doc::AppearanceItem::Stroke(s) => Some(s.width),
+        vectorcraft_doc::AppearanceItem::Fill(_) => None,
+    });
+    own.chain(n.children().into_iter().flatten().flat_map(|c| stroke_widths(c))).collect()
+}
+
+fn same_box(a: Rect, b: Rect) -> bool {
+    [(a.x0, b.x0), (a.y0, b.y0), (a.x1, b.x1), (a.y1, b.y1)].iter().all(|(a, b)| (a - b).abs() < 1e-6)
+}
+
+/// The same 100 pt square at (50, 50) as a clipping path and as an unmarked compound path, with a
+/// black fill and a blue 2 pt stroke.
+fn painted_clips() -> [(&'static str, Node); 2] {
+    let square = Node::path(NodeId(4), shapes::rectangle(Rect::new(50.0, 50.0, 150.0, 150.0)), Appearance::default());
+    let compound = Node::new(NodeId(3), NodeKind::Compound { children: vec![Arc::new(square)], rule: craft_geom::FillRule::NonZero });
+    [("path", clipping_path(3, vec![])), ("compound path", compound)].map(|(what, mut n)| {
+        n.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::rgb(0.0, 0.0, 1.0)), 2.0).into();
+        (what, n)
+    })
+}
+
+/// A Transform effect with Scale Strokes & Effects on scales the stroke a clipping path paints, on
+/// the canvas and in an export alike, whether the path or its stroke has the effect.
+#[test]
+fn a_clipping_paths_stroke_scales_alike_on_the_canvas_and_in_an_export() {
+    let scale = || fx("distort.transform", json!({"scaleH": 200, "scaleV": 200, "strokes": true}));
+    for (what, clip) in painted_clips() {
+        for own in [true, false] {
+            let mut clip = clip.clone();
+            if own {
+                clip.appearance.effects.push(scale());
+            } else {
+                clip.appearance.stroke_mut().unwrap().effects.push(scale());
+            }
+            let canvas = crate::reshape(None, &clip.clip_paint().stroke.unwrap(), None);
+            let canvas = canvas.unwrap_or_else(|| panic!("{what}, own {own}: the canvas draws the stroke at its own weight"));
+            let mut d = Document::new(400.0, 400.0);
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, clip_group(2, clip.clone())).unwrap();
+            let baked = baked_clip(&d);
+            if own {
+                assert!(matches!(baked.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }), "{what}: one shape stays one path: {baked:?}");
+            }
+            let paint = baked.clip_paint();
+            let exported = paint.stroke.unwrap();
+            for (at, stroke) in [("canvas", &canvas), ("export", &exported)] {
+                let widths = stroke_widths(stroke);
+                assert!(!widths.is_empty() && widths.iter().all(|w| (w - 4.0).abs() < 1e-6), "{what}, own {own}, {at}: {widths:?}");
+                let b = stroke.geometric_bounds().unwrap();
+                assert!(b.x0.abs() < 1e-6 && (b.x1 - 200.0).abs() < 1e-6, "{what}, own {own}, {at}: {b:?}");
+            }
+            let fill = paint.fill.unwrap().geometric_bounds().unwrap();
+            assert!((fill.width() - if own { 200.0 } else { 100.0 }).abs() < 1e-6, "{what}, own {own}: {fill:?}");
+            let (canvas, exported) = (bounds(&clip), bounds(&baked));
+            assert!(same_box(canvas, exported), "{what}, own {own}: the region: {canvas:?} {exported:?}");
+            assert!(same_box(canvas, Rect::new(0.0, 0.0, 200.0, 200.0)), "{what}, own {own}: {canvas:?}");
+        }
+    }
+}
+
+/// Each copy that a clipping path's Transform effect makes has its own stroke weight, and the
+/// region is that of every copy. The transparency stays on what the path paints.
+#[test]
+fn a_clipping_paths_copies_scale_their_strokes_alike_on_the_canvas_and_in_an_export() {
+    for (what, mut clip) in painted_clips() {
+        clip.opacity = 0.5;
+        clip.appearance.effects.push(fx("distort.transform", json!({"scaleH": 200, "scaleV": 200, "moveH": 200, "copies": 1, "strokes": true})));
+        let mut d = Document::new(400.0, 400.0);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, clip_group(2, clip.clone())).unwrap();
+        let baked = baked_clip(&d);
+        let canvas = crate::reshape(None, &clip.clip_paint().stroke.unwrap(), None);
+        let canvas = canvas.unwrap_or_else(|| panic!("{what}: the canvas draws the copies at one weight"));
+        let paint = baked.clip_paint();
+        for (at, stroke) in [("canvas", &canvas), ("export", &paint.stroke.unwrap())] {
+            let mut widths = stroke_widths(stroke);
+            widths.sort_by(f64::total_cmp);
+            assert_eq!(widths, [2.0, 4.0], "{what}, {at}");
+        }
+        assert!(paint.fill.is_some(), "{what}: the fill still paints");
+        fn opacity(n: &Node) -> f64 {
+            f64::from(n.opacity) * n.children().and_then(|ch| ch.first()).map_or(1.0, |c| opacity(c))
+        }
+        assert!((opacity(&baked) - 0.5).abs() < 1e-6, "{what}: the opacity applies once: {baked:?}");
+        for b in [bounds(&clip), bounds(&baked)] {
+            assert!(same_box(b, Rect::new(50.0, 0.0, 400.0, 200.0)), "{what}: the region of both copies: {b:?}");
+        }
+    }
+}
+
+/// The fill of a clipping path takes the path's 6 pt stroke for an Outline Stroke effect when a
+/// Transform effect with Scale Strokes & Effects on copies it too, and its pieces hold no strokes.
+#[test]
+fn a_clipping_paths_copied_fill_covers_the_region_that_outline_stroke_gives() {
+    for (what, mut clip) in painted_clips() {
+        clip.appearance.stroke_mut().unwrap().width = 6.0;
+        clip.appearance.effects.push(fx("path.outlineStroke", json!({})));
+        clip.appearance.effects.push(fx("distort.transform", json!({"moveH": 200, "copies": 1, "strokes": true})));
+        let region = bounds(&clip);
+        assert!(near_rect(region, Rect::new(47.0, 47.0, 353.0, 153.0)), "{what}: {region:?}");
+        let mut d = Document::new(400.0, 400.0);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, clip_group(2, clip.clone())).unwrap();
+        let baked = baked_clip(&d);
+        assert!(near_rect(bounds(&baked), region), "{what}: the exported region is {:?}, want {region:?}", bounds(&baked));
+        let fill = baked.clip_paint().fill.unwrap();
+        assert!(stroke_widths(&fill).is_empty(), "{what}: {fill:?}");
+        let fill = fill.geometric_bounds().unwrap();
+        assert!(near_rect(fill, region), "{what}: the fill covers {fill:?}, the region is {region:?}");
+    }
+}
+
+/// The stroke that an Outline Stroke effect on a clipping path's fill takes adds no shape of its own
+/// to the region of a scaled path: the gap between the fill's outline and an inset stroke stays out.
+#[test]
+fn the_stroke_that_a_clipping_paths_fill_outlines_adds_nothing_to_the_region() {
+    for (what, mut clip) in painted_clips() {
+        clip.appearance.effects.push(fx("distort.transform", json!({"scaleH": 200, "scaleV": 200, "strokes": true})));
+        clip.appearance.fill_mut().unwrap().effects.push(fx("path.outlineStroke", json!({})));
+        let stroke = clip.appearance.stroke_mut().unwrap();
+        stroke.width = 6.0;
+        stroke.effects.push(fx("path.offsetPath", json!({"offset": -20})));
+        let (region, rule) = clip_outline(&clip).unwrap();
+        let holds = |x: f64| {
+            let winding = region.winding(craft_geom::Point::new(x, 100.0));
+            if rule == craft_geom::FillRule::EvenOdd { winding % 2 != 0 } else { winding != 0 }
+        };
+        // The scaled square's left edge is at 0: the 12 pt outline is around it. Scale Strokes & Effects
+        // doubles the inset as well, so the stroke's path starts at 40.
+        for (x, inside) in [(-9.0, false), (-3.0, true), (3.0, true), (13.0, false), (37.0, false), (43.0, true), (100.0, true)] {
+            assert_eq!(holds(x), inside, "{what}: at {x}");
+        }
+        let mut d = Document::new(400.0, 400.0);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, clip_group(2, clip)).unwrap();
+        let stroke = baked_clip(&d).clip_paint().stroke.and_then(|n| n.geometric_bounds()).unwrap();
+        assert!(same_box(stroke, Rect::new(40.0, 40.0, 160.0, 160.0)), "{what}: the exported stroke {stroke:?}");
+    }
+}
+
+/// A stroke whose own Transform effect scales it follows the copies that the clipping path's
+/// Transform effect makes to the same places on the canvas and in an export.
+#[test]
+fn a_strokes_scaling_transform_draws_a_clipping_paths_copies_in_one_place() {
+    for (what, mut clip) in painted_clips() {
+        clip.appearance.effects.push(fx("distort.transform", json!({"moveH": 200, "copies": 1})));
+        let stroke = clip.appearance.stroke_mut().unwrap();
+        stroke.opacity = 0.5;
+        stroke.effects.push(fx("distort.transform", json!({"scaleH": 200, "scaleV": 200, "strokes": true})));
+        let mut d = Document::new(400.0, 400.0);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, clip_group(2, clip.clone())).unwrap();
+        let baked = baked_clip(&d);
+        let canvas = crate::reshape(None, &clip.clip_paint().stroke.unwrap(), None).and_then(|n| n.geometric_bounds()).unwrap();
+        let exported = baked.clip_paint().stroke.and_then(|n| n.geometric_bounds()).unwrap();
+        assert!(same_box(canvas, exported), "{what}: {canvas:?} {exported:?}");
+        let region = bounds(&clip);
+        assert!(same_box(region, bounds(&baked)) && same_box(region, canvas), "{what}: the region {region:?}, the stroke {canvas:?}");
+    }
+}
+
+/// An export draws the pieces that a live-effect plug-in paints on a clipping path when the canvas
+/// does, which is when a Transform effect scales its strokes.
+#[test]
+fn an_export_draws_a_clipping_paths_plug_in_paints_as_the_canvas_does() {
+    fn paints_green(n: &Node, green: &Paint) -> bool {
+        n.appearance.items.iter().any(|i| matches!(i, vectorcraft_doc::AppearanceItem::Fill(f) if f.paint == *green))
+            || n.children().into_iter().flatten().any(|c| paints_green(c, green))
+    }
+    let id = "test.effects.clip.painted";
+    let green = Paint::solid(Color::rgb(0.0, 1.0, 0.0));
+    let piece = shapes::rectangle(Rect::new(80.0, 80.0, 120.0, 120.0));
+    super::painted::install_painting(id, &json!({"objects": [{"path": piece, "fills": [green.clone()]}]}));
+    for strokes in [true, false] {
+        let mut clip = clipping_path(3, vec![fx(&format!("plugin.{id}"), json!({}))]);
+        clip.appearance.items = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::rgb(0.0, 0.0, 1.0)), 2.0).items;
+        let scale = fx("distort.transform", json!({"scaleH": 200, "scaleV": 200, "strokes": strokes}));
+        clip.appearance.stroke_mut().unwrap().effects.push(scale);
+        let mut d = Document::new(400.0, 400.0);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, clip_group(2, clip.clone())).unwrap();
+        let paint = clip.clip_paint();
+        for (what, part) in [("fill", paint.fill), ("stroke", paint.stroke)] {
+            assert_eq!(crate::has_painted_effects(&part.unwrap()), strokes, "the canvas's {what}");
+        }
+        assert_eq!(bake_document(&d).unwrap().layers.iter().any(|l| paints_green(l, &green)), strokes, "the export");
+    }
+    vectorcraft_plugins::registry::remove(id);
+}
+
+/// A thousand overlapping copies, which are too many to unite, still clip by where they lie.
+#[test]
+fn a_clipping_paths_copies_past_the_limit_still_clip() {
+    let points: Vec<_> = (0..20)
+        .map(|k| {
+            let (radius, angle) = (if k % 2 == 0 { 50.0 } else { 30.0 }, f64::from(k) * std::f64::consts::TAU / 20.0);
+            craft_geom::Point::new(100.0 + radius * angle.cos(), 100.0 + radius * angle.sin())
+        })
+        .collect();
+    let mut clip = clipping_path(3, vec![fx("distort.transform", json!({"moveH": 0.1, "copies": 1000, "strokes": true}))]);
+    if let NodeKind::Path { path, .. } = &mut clip.kind {
+        *path = PathData::single(craft_geom::SubPath::polyline(&points, true));
+    }
+    clip.appearance.items = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::rgb(0.0, 0.0, 1.0)), 2.0).items;
+    let b = bounds(&clip);
+    assert!((b.x0 - 50.0).abs() < 2.0 && (b.x1 - 250.0).abs() < 2.0, "{b:?}");
+}
+
+/// The Offset Path of a clipping path's fill still grows the region when the path's own Transform
+/// effect scales its strokes, and an export clips by the same region.
+#[test]
+fn a_fills_offset_grows_the_clip_that_a_stroke_scaling_transform_scales() {
+    for (what, mut clip) in painted_clips() {
+        clip.appearance.effects.push(fx("distort.transform", json!({"scaleH": 200, "scaleV": 200, "strokes": true})));
+        for item in clip.appearance.items.iter_mut().filter(|i| i.is_fill()) {
+            item.effects_mut().push(fx("path.offsetPath", json!({"offset": 10})));
+        }
+        let mut d = Document::new(400.0, 400.0);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, clip_group(2, clip.clone())).unwrap();
+        let (canvas, exported) = (bounds(&clip), bounds(&baked_clip(&d)));
+        assert!(canvas.x0 < -9.0 && canvas.x1 > 209.0, "{what}: the scaled square is 200 pt across without the offset: {canvas:?}");
+        assert!(same_box(canvas, exported), "{what}: {canvas:?} {exported:?}");
+    }
+}
+
 #[test]
 fn a_painted_clipping_paths_stroke_keeps_the_width_its_transform_scales_it_to() {
     // A compound clipping path with a 2 pt stroke whose Transform scales strokes to 200 % without
@@ -665,21 +919,12 @@ fn a_painted_clipping_paths_stroke_keeps_the_width_its_transform_scales_it_to() 
             s.effects.push(fx("distort.transform", scale.clone()));
         }
     }
-    fn widths(n: &Node, out: &mut Vec<f64>) {
-        for item in &n.appearance.items {
-            if let vectorcraft_doc::AppearanceItem::Stroke(s) = item {
-                out.push(s.width);
-            }
-        }
-        n.children().into_iter().flatten().for_each(|c| widths(c, out));
-    }
     let mut d = Document::new(400.0, 400.0);
     let layer = d.layers[0].id;
     d.insert(Some(layer), 0, clip_group(2, clip)).unwrap();
     let baked = baked_clip(&d);
     let stroke = baked.clip_paint().stroke.unwrap();
-    let mut found = vec![];
-    widths(&stroke, &mut found);
+    let found = stroke_widths(&stroke);
     assert!(!found.is_empty() && found.iter().all(|w| (w - 4.0).abs() < 1e-6), "{found:?} {stroke:?}");
     // The stroke is still drawn where the path lies, as the Transform does not move the object.
     let bounds = stroke.geometric_bounds().unwrap();
@@ -1332,6 +1577,108 @@ fn type_takes_part_in_a_clipping_groups_pathfinder_effect_by_the_glyphs_it_clips
         let want = (around, around.area() - glyph_area);
         assert_extent(extent(&clip), want, &format!("on the canvas, {case}"));
         assert_extent(extent(&exported_clip(&clip).1), want, &format!("exported, {case}"));
+    }
+}
+
+/// A Pathfinder effect on clipping type does nothing: the type clips by the letters of all its runs,
+/// as its geometry effect reshapes them, where Subtract would leave the first run alone.
+#[test]
+fn a_pathfinder_effect_on_clipping_type_leaves_its_letters_apart() {
+    let mut clip = painted_type(4, true, false);
+    if let NodeKind::Text(t) = &mut clip.kind {
+        let first = t.runs[0].style.clone();
+        t.runs = vec![vectorcraft_doc::TextRun::new("II", first.clone()), vectorcraft_doc::TextRun::new("II", first)];
+    }
+    clip.appearance.effects.push(fx("path.offsetPath", json!({"offset": 1})));
+    let want = extent(&clip);
+    clip.appearance.effects.push(fx("pathfinder.subtract", json!({})));
+    assert_extent(extent(&clip), want, "clipping type");
+}
+
+/// Type with a geometry effect clips to the region of its glyph outlines, as it does without the
+/// effect: the art of its color glyphs is no part of it.
+#[test]
+fn color_glyph_art_adds_nothing_to_the_region_of_type_with_a_geometry_effect() {
+    use vectorcraft_text::test_fonts::{COLOUR_CHAR, colr_family, colr_font};
+    vectorcraft_text::FontDb::global().add_font(colr_font(false).expect("the test font builds"));
+    let mut plain = painted_type(4, true, false);
+    if let NodeKind::Text(t) = &mut plain.kind {
+        for r in &mut t.runs {
+            r.text = format!("{COLOUR_CHAR}I");
+            (r.style.font_family, r.style.font_style) = (colr_family(false).into(), "Regular".into());
+        }
+    }
+    let mut moved = plain.clone();
+    moved.appearance.effects.push(fx("distort.transform", json!({"moveH": 30.0})));
+    let paths = |n: &Node| n.children().unwrap().iter().filter(|c| matches!(c.kind, NodeKind::Path { .. })).count();
+    let runs = crate::clipping_text_runs(&moved).unwrap();
+    assert_eq!((paths(&runs), runs.children().unwrap().len()), (1, 1), "the outlines of the run alone");
+    let doc = Document::new(400.0, 400.0);
+    let art = crate::clipping_type_art(&moved, &doc.inline_bounds(), |_| Ok::<_, ()>(())).unwrap().unwrap();
+    assert_eq!((paths(&art), art.children().unwrap().len()), (1, 1), "the outlines of the run alone");
+    let (region, area) = extent(&plain);
+    assert_extent(extent(&moved), (region + craft_geom::Vec2::new(30.0, 0.0), area), "with the effect");
+}
+
+/// An Outline Stroke effect without a width gives clipping type the region of its characters'
+/// strokes, 2 pt wide here, in print artwork as on the canvas, and the print outlines paint nothing.
+#[test]
+fn print_outlines_of_clipping_type_keep_the_stroke_that_outline_stroke_takes() {
+    let doc = Document::new(400.0, 400.0);
+    let mut even = painted_type(4, true, true);
+    even.appearance.effects.push(fx("path.outlineStroke", json!({})));
+    let mut uneven = even.clone();
+    if let NodeKind::Text(t) = &mut uneven.kind {
+        t.xf = craft_geom::Affine::scale_non_uniform(1.0, 1.5) * t.xf;
+    }
+    // On type placed unevenly the effect takes its own 1 pt, on the canvas as well.
+    for (case, text, strokes) in [("even", even, 1), ("uneven", uneven, 0)] {
+        let art = crate::clipping_type_art(&text, &doc.inline_bounds(), |_| Ok::<_, ()>(())).unwrap().unwrap();
+        let mut kept = 0;
+        art.walk(&mut |n| {
+            assert!(!n.appearance.items.iter().any(crate::paints), "{case}: {n:?}");
+            kept += n.appearance.items.iter().filter(|i| matches!(i, vectorcraft_doc::AppearanceItem::Stroke(s) if !s.paint.is_none())).count();
+        });
+        assert_eq!(kept, strokes, "{case}");
+        let runs = crate::clipping_text_runs(&text).unwrap();
+        let [art, runs] = [art, runs].map(|mut n| {
+            n.appearance.effects = text.appearance.effects.clone();
+            extent(&n)
+        });
+        assert_extent(art, runs, case);
+    }
+}
+
+/// The fill of clipping type with an Outline Stroke effect without a width covers the region the
+/// type clips to, 6 pt strokes here, or 1 pt for type placed unevenly, on the canvas and in an export.
+#[test]
+fn the_fill_of_clipping_type_covers_the_region_that_outline_stroke_gives() {
+    let mut even = painted_type(4, true, true);
+    if let NodeKind::Text(t) = &mut even.kind {
+        t.runs[0].style.stroke_width = 6.0;
+    }
+    let letters = bounds(&even);
+    even.appearance.effects.push(fx("path.outlineStroke", json!({})));
+    assert!(bounds(&even).width() > letters.width() + 5.0, "the region takes the 6 pt strokes");
+    let mut uneven = even.clone();
+    if let NodeKind::Text(t) = &mut uneven.kind {
+        t.xf = craft_geom::Affine::scale_non_uniform(1.0, 1.5) * t.xf;
+    }
+    for (case, text) in [("even", even), ("uneven", uneven)] {
+        let region = bounds(&text);
+        let fill = text.clip_paint().fill.unwrap();
+        let drawn = crate::reshape::reshape(None, &fill, None).unwrap();
+        assert!(paints(&drawn, true) && !paints(&drawn, false), "{case}: only the fill paints: {drawn:?}");
+        let drawn = drawn.geometric_bounds().unwrap();
+        assert!(near_rect(drawn, region), "{case}: the fill covers {drawn:?}, the region is {region:?}");
+
+        let mut doc = Document::new(400.0, 400.0);
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), 0, clip_group(2, text)).unwrap();
+        let baked = bake_document(&doc).unwrap();
+        let (exported, fill, ..) = painted_clip(&baked.layers[0]).unwrap();
+        assert!(near_rect(exported, region), "{case}: the exported region is {exported:?}, want {region:?}");
+        assert!(near_rect(fill.unwrap(), region), "{case}: the exported fill covers {fill:?}, the region is {region:?}");
     }
 }
 

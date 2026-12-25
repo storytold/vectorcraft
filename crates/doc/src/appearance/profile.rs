@@ -604,16 +604,27 @@ impl AngleProfile {
         if v.is_finite() { v } else { 0.0 }
     }
 
+    /// How far a pen angle turns from `from` to `to`, in degrees, the shorter way round. Half a turn
+    /// goes counter-clockwise (180°), also where rounding makes it a little less or more.
+    pub fn turn(from: f64, to: f64) -> f64 {
+        let turn = craft_geom::normalize_deg(to - from);
+        if turn.abs() > 180.0 - 1e-9 { 180.0 } else { turn }
+    }
+
     /// A profile from (position, degrees) samples in order along the stroke: non-finite ones are
-    /// dropped, each sample is joined to the one before it the shorter way round, and the curve is
-    /// simplified to within 1° and kept to [`PressureProfile::MAX_POINTS`]. `None` without a sample.
+    /// dropped, each sample is joined to the one before it the shorter way round ([`Self::turn`]),
+    /// and the curve is simplified to within 1° and kept to [`PressureProfile::MAX_POINTS`]. `None`
+    /// without a sample.
     pub fn from_samples(samples: impl IntoIterator<Item = (f64, f64)>) -> Option<Self> {
         let mut prev: Option<f64> = None;
         let pts: Vec<(f64, f64)> = samples
             .into_iter()
             .filter(|(t, a)| t.is_finite() && a.is_finite())
             .map(|(t, a)| {
-                let a = prev.map_or(craft_geom::normalize_deg(a), |p| p + craft_geom::normalize_deg(a - p));
+                // Whole turns are added to the sample itself, so the sums' rounding does not move one
+                // at ±180°, where a brush's value jumps.
+                let raw = craft_geom::normalize_deg(a);
+                let a = prev.map_or(raw, |p| raw + 360.0 * ((p + Self::turn(p, raw) - raw) / 360.0).round());
                 prev = Some(a);
                 (t.clamp(0.0, 1.0), a)
             })
@@ -638,7 +649,7 @@ impl AngleProfile {
         let end = old.map_or(Some(0.0), |o| o.points.last().map(|p| p.1));
         let added = added.map(|a| {
             let shift = match (end, a.points.first()) {
-                (Some(end), Some(&(_, start))) => end + craft_geom::normalize_deg(start - end) - start,
+                (Some(end), Some(&(_, start))) => end + Self::turn(end, start) - start,
                 _ => 0.0,
             };
             Self { points: a.points.iter().map(|&(t, v)| (t, v + shift)).collect() }

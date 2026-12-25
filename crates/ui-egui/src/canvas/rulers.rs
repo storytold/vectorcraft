@@ -165,6 +165,12 @@ pub(super) fn strips(zero: Point, kind: BodyKind) -> Rulers<'static> {
     Rulers::new(tl!("Rulers"), Bind::given(zero)).units(units()).interactive(kind == BodyKind::Live)
 }
 
+/// The part of a canvas's `area` inside its rulers, where it draws the view.
+pub(super) fn inside(ui: &Ui, area: egui::Rect) -> egui::Rect {
+    let (_, _, corner) = Rulers::strips(ui, area);
+    egui::Rect::from_min_max(corner.max, area.max)
+}
+
 /// A drag in progress, kept between passes: what it started in, and whether it no longer counts.
 #[derive(Clone, Copy)]
 struct Drag {

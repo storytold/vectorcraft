@@ -13,7 +13,7 @@ use vectorcraft_doc::overprint::{OverprintBlack, is_paper_white};
 use vectorcraft_doc::{ColorMode, Node, NodeKind};
 
 use super::super::super::colorcmds::{Recolor, Scope, keeping_series_paint};
-use super::super::super::overprint::edit_counted;
+use super::super::super::overprint::{edit_counted, keeping_graph_overprint};
 use super::super::super::{bad, checked_ids_or_selection, number_or, switch_or, text_param};
 use crate::{Result, Session};
 
@@ -157,19 +157,22 @@ pub(super) fn run(s: &mut Session, p: &Value) -> Result<Value> {
                 true
             };
             let scope = Scope { fill: fixes.fill, stroke: fixes.stroke, images: false, patterns: false };
-            ink = keeping_series_paint(d, &ids, |d| Ok(Recolor::with_links(scope, &|c| fixes.limit(c), &links).run(d, &ids)))?;
+            ink = keeping_series_paint(d, &ids, |d| Recolor::with_links(scope, &|c| fixes.limit(c), &links).run(d, &ids))?;
         }
         if !fixes.remove_white_overprint && fixes.overprint_black <= 0.0 {
             return Ok(ink);
         }
         let (spots, inks) = (d.spot_names(), d.spot_ink_names());
-        for id in &ids {
-            if let Some(n) = d.node_mut(*id) {
-                let (w, b) = fixes.overprint(n, &black, &spots, &inks);
-                (white, blacks) = (white + w, blacks + b);
+        let overprinted = keeping_graph_overprint(d, &ids, |d| {
+            for id in &ids {
+                if let Some(n) = d.node_mut(*id) {
+                    let (w, b) = fixes.overprint(n, &black, &spots, &inks);
+                    (white, blacks) = (white + w, blacks + b);
+                }
             }
-        }
-        Ok(ink + white + blacks)
+            white + blacks
+        });
+        Ok(ink + overprinted)
     })?;
     Ok(json!({ "changed": changed, "inkLimited": ink, "whiteOverprintRemoved": white, "blackOverprinted": blacks }))
 }

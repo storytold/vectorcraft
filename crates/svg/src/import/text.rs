@@ -1936,6 +1936,7 @@ impl Ctx {
         let mut obj = TextObject::point(Point::ZERO, "", CharStyle::default());
         let mut breaks: Vec<Break> = vec![];
         let mut para_styles: Vec<ParaStyle> = vec![];
+        let mut placed = false;
         let mut rest = vec![];
         if let Some((tp, followed)) = path {
             let bp = &followed.path;
@@ -2064,17 +2065,18 @@ impl Ctx {
             let whole = cells.clone();
             let mut ys = vec![];
             let (b, p, unplaced) = place(&mut cells, &x, &y, &dx, &dy, &drop, &anchor_of, &pin, &mut obj, &mut ys);
+            placed = places_characters(&x, &b);
             (breaks, para_styles) = (b, p);
             if !unplaced.is_empty() {
                 // One object cannot put every absolutely placed character on its x: the text becomes
                 // several, the first of them `obj`.
                 let mut pieces = split(&whole, &x, &y, &dx, &dy, &drop, &ys, &anchor_of, &pin, unplaced).into_iter();
                 if let Some(first) = pieces.next() {
-                    (obj, cells, breaks, para_styles) = (first.obj, first.cells, first.breaks, first.paras);
+                    (obj, cells, breaks, para_styles, placed) = (first.obj, first.cells, first.breaks, first.paras, first.placed);
                 }
                 rest = pieces
                     .map(|mut p| {
-                        let servers = finish(&mut p.obj, &p.cells, &p.breaks, p.paras, &pin);
+                        let servers = finish(&mut p.obj, &p.cells, &p.breaks, p.paras, &pin, p.placed);
                         (p.obj, servers)
                     })
                     .collect();
@@ -2084,7 +2086,7 @@ impl Ctx {
                 ));
             }
         }
-        let servers = finish(&mut obj, &cells, &breaks, para_styles, &pin);
+        let servers = finish(&mut obj, &cells, &breaks, para_styles, &pin, placed);
         // The placeholder covers the text (laid out when a paint server needs its bounding box).
         let bounds = |o: &TextObject| if paints.is_empty() { o.bounds() } else { Some(o.xf.transform_rect_bbox(measure(o).bounds)) };
         let b = rest.iter().filter_map(|(o, _)| bounds(o)).fold(bounds(&obj), |all, b| Some(all.map_or(b, |a| a.union(b)))).unwrap_or_default();
@@ -2147,9 +2149,15 @@ pub(super) fn size_scale(t: &TextObject, xf: Affine) -> f64 {
 }
 
 /// Make text space `k` times larger and the transform `1 / k` times smaller, so the type draws
-/// the same at `k` times its size (and leading, baseline shift, character strokes and path): the
-/// size the Character panel shows is the size it draws at.
+/// the same at `k` times its size (and leading, baseline shift, indents, character strokes and
+/// path): the size the Character panel shows is the size it draws at. The character strokes'
+/// numbers, now at their last scale, are kept within the ranges a document takes.
 pub(super) fn fold_scale(t: &mut TextObject, k: f64) {
+    // The indents that put lines on their own anchors ([`place`], [`keep_reader_anchors`]).
+    for p in std::iter::once(&mut t.para).chain(&mut t.paras) {
+        p.left_indent *= k;
+        p.right_indent *= k;
+    }
     for r in &mut t.runs {
         let st = &mut r.style;
         st.size *= k;
@@ -2157,6 +2165,7 @@ pub(super) fn fold_scale(t: &mut TextObject, k: f64) {
         st.baseline_shift *= k;
     }
     t.scale_char_strokes(k);
+    t.runs.iter_mut().for_each(|r| r.style.keep_stroke_in_range());
     let up = Affine::scale(k);
     match &mut t.kind {
         TextKind::OnPath { path, .. } | TextKind::Area { frame: path } => path.transform(up),
@@ -2230,15 +2239,25 @@ fn place(
 }
 
 /// Gives `obj` the runs of `cells` with `breaks`, its paragraph styles and its paragraph
-/// directions; returns the paint indices of its runs.
-fn finish(obj: &mut TextObject, cells: &[Cell], breaks: &[Break], para_styles: Vec<ParaStyle>, pin: &dyn Fn(&mut TextObject)) -> Vec<Key> {
+/// directions; returns the paint indices of its runs. `placed`: its characters are placed on their
+/// own ([`places_characters`]), so [`lines`] put each line where a reader draws it.
+fn finish(
+    obj: &mut TextObject,
+    cells: &[Cell],
+    breaks: &[Break],
+    para_styles: Vec<ParaStyle>,
+    pin: &dyn Fn(&mut TextObject),
+    placed: bool,
+) -> Vec<Key> {
     let (runs, servers) = assemble(cells, breaks).0;
     obj.runs = runs;
     if !para_styles.is_empty() {
         obj.set_paragraph_styles(para_styles);
     }
     pin(obj);
-    keep_reader_anchors(obj);
+    if !placed {
+        keep_reader_anchors(obj);
+    }
     servers
 }
 
@@ -2248,6 +2267,8 @@ struct Piece {
     cells: Vec<Cell>,
     breaks: Vec<Break>,
     paras: Vec<ParaStyle>,
+    /// [`places_characters`] of the piece.
+    placed: bool,
 }
 
 /// How many times [`split`] cuts a piece before the characters kerning cannot place; a piece that
@@ -2291,9 +2312,10 @@ fn split(
         let mut pdy = dy[r.clone()].to_vec();
         pdy[0] = 0.0;
         let mut obj = TextObject::point(Point::ZERO, "", CharStyle::default());
-        let (breaks, paras, unplaced) =
-            place(&mut cells, &x[r.clone()], &py, &dx[r.clone()], &pdy, &drop[r], &|j| anchor_of(s + j), pin, &mut obj, &mut vec![]);
-        (Piece { obj, cells, breaks, paras }, unplaced.into_iter().map(|j| s + j).collect::<Vec<_>>())
+        let px = &x[r.clone()];
+        let (breaks, paras, unplaced) = place(&mut cells, px, &py, &dx[r.clone()], &pdy, &drop[r], &|j| anchor_of(s + j), pin, &mut obj, &mut vec![]);
+        let placed = places_characters(px, &breaks);
+        (Piece { obj, cells, breaks, paras, placed }, unplaced.into_iter().map(|j| s + j).collect::<Vec<_>>())
     };
     let mut done = vec![];
     let mut todo = vec![(0..cells.len(), unplaced, 0)];
@@ -2543,52 +2565,83 @@ fn lines(
     (Justify::Left, line_left[0], starts, unplaced)
 }
 
-/// Centred and right-aligned lines of point type `obj` where a reader draws them. `text-anchor`
-/// aligns a line's advance, which ends after the letter spacing of its last character (SVG
-/// export anchors lines so); VectorCraft aligns a line without that tracking
-/// ([`vectorcraft_text::LineInfo::trailing`]). Each such line moves back by its share of it: the
-/// type moves when every line moves alike, otherwise each paragraph's right indent takes the
-/// tracking (a line of imported point type is a paragraph). A right-to-left paragraph's lines
-/// keep all their tracking in the layout (`trailing` is 0), so they stay where they are and their
-/// whole advance sits on the anchor. Browsers add that letter spacing
+/// Whether text with these `x` positions and line `breaks` has characters placed on their own
+/// inside a line: each line after the first starts at an x of its own, and any other x is one.
+fn places_characters(x: &[Option<f64>], breaks: &[Break]) -> bool {
+    x.iter().skip(1).flatten().count() > breaks.len()
+}
+
+/// Lines of point type `obj` where a reader draws them. `text-anchor` aligns a line's whole
+/// advance, with the spaces at its end and the letter spacing after its last character (SVG
+/// export anchors lines so). VectorCraft leaves that tracking out
+/// ([`vectorcraft_text::LineInfo::trailing`]), and also the spaces at the end of a right-to-left
+/// line, which it draws left of the line, or after a right-to-left character. Each line moves by
+/// how far the edge or middle it is aligned by is from that of its advance: the type moves when
+/// every line moves alike, otherwise each paragraph's indent takes the move (a line of imported
+/// point type is a paragraph). Browsers add the letter spacing after the last character
 /// today; CSS WG issue 1518 and Firefox bugs 1907305 and 1913554 may drop it at a line's end.
 fn keep_reader_anchors(obj: &mut TextObject) {
-    let share = |j: Justify| match j {
-        Justify::Center => 0.5,
-        Justify::Right => 1.0,
-        _ => 0.0,
-    };
-    // Laid out only when a line may move: tracked type with a centred or right-aligned paragraph.
-    if !matches!(obj.kind, TextKind::Point)
-        || obj.vertical
-        || obj.runs.iter().all(|r| r.style.tracking == 0.0)
-        || obj.paragraph_styles().iter().all(|p| share(p.justify) == 0.0)
-    {
+    if !matches!(obj.kind, TextKind::Point) || obj.vertical {
         return;
     }
+    let aligned = |j: Justify| matches!(j, Justify::Center | Justify::Right);
     let plain = obj.plain_text();
-    // Each line's paragraph, its tracking left out and how far that moves it.
-    let lines: Vec<(usize, f64, f64)> = measure(obj)
+    let mut styles = obj.paragraph_styles();
+    // Laid out only when a line may move: a centered or right-aligned one that is tracked or ends in
+    // a space, or a right-to-left one that ends in a space. A line separator (U+2028) ends a line too.
+    let tracked = obj.runs.iter().any(|r| r.style.tracking != 0.0);
+    let space = |c: char| c.is_whitespace() || c == '\u{200B}';
+    let may_move = plain.split('\n').zip(&styles).any(|(para, style)| {
+        let spaced = para.split('\u{2028}').any(|line| line.ends_with(space));
+        (aligned(style.justify) && (tracked || spaced)) || (spaced && vectorcraft_text::paragraph_is_rtl(para, style.direction))
+    });
+    if !may_move {
+        return;
+    }
+    let lay = measure(obj);
+    // Each line's paragraph and how far right the line moves. A blank line or one of only spaces
+    // draws nothing, so it needs no move and no indent of its own.
+    // The lines are in text order, so each one's paragraph is counted on from the line before.
+    let (mut para, mut counted) = (0, 0);
+    let mut lines: Vec<(usize, f64)> = lay
         .lines
         .iter()
-        .map(|l| {
-            let para = plain.get(..l.start).map_or(0, |before| before.matches('\n').count());
-            let trailing = if l.trailing.is_finite() { l.trailing } else { 0.0 };
-            (para, trailing, share(obj.para_at(para).justify) * trailing)
+        .filter(|l| plain.get(l.start..l.end).is_some_and(|line| !line.chars().all(space)))
+        .filter_map(|l| {
+            para += plain.get(counted..l.start)?.matches('\n').count();
+            counted = l.start;
+            // A line's glyphs are laid out in the order they are drawn, from the left.
+            let glyphs = lay.glyphs.get(l.glyph_start..l.glyph_end)?;
+            let (first, last) = (glyphs.first()?, glyphs.last()?);
+            let left = l.x0 - first.origin.x;
+            let right = l.x1 - l.trailing - (last.origin.x + last.advance);
+            let moves = match styles.get(para)?.justify {
+                Justify::Center => (left + right) / 2.0,
+                Justify::Right => right,
+                _ => left,
+            };
+            Some((para, finite(moves)))
         })
         .collect();
-    let Some(&(_, _, first)) = lines.first() else { return };
-    if first == 0.0 && lines.iter().all(|l| l.2 == 0.0) {
+    // A line separator (U+2028) breaks a paragraph into several lines, which share its indents: its
+    // first line keeps its anchor.
+    lines.dedup_by_key(|l| l.0);
+    let Some(&(_, first)) = lines.first() else { return };
+    // Less than this is rounding.
+    const EPS: f64 = 1e-9;
+    if lines.iter().all(|l| l.1.abs() < EPS) {
         return;
     }
-    if lines.iter().all(|l| (l.2 - first).abs() < 1e-9) {
-        obj.xf *= Affine::translate((-first, 0.0));
+    if lines.iter().all(|l| (l.1 - first).abs() < EPS) {
+        obj.xf *= Affine::translate((first, 0.0));
         return;
     }
-    let mut styles = obj.paragraph_styles();
-    for &(para, trailing, moves) in &lines {
-        if let Some(style) = styles.get_mut(para).filter(|_| moves != 0.0) {
-            style.right_indent += trailing;
+    for &(para, moves) in lines.iter().filter(|l| l.1.abs() >= EPS) {
+        let Some(style) = styles.get_mut(para) else { continue };
+        match style.justify {
+            Justify::Center => style.right_indent -= 2.0 * moves,
+            Justify::Right => style.right_indent -= moves,
+            _ => style.left_indent += moves,
         }
     }
     obj.set_paragraph_styles(styles);
