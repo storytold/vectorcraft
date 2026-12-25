@@ -810,19 +810,20 @@ fn complete_plane_strokes<T>(prepare: impl FnOnce() -> T) -> Result<T> {
 /// ([`vectorcraft_render::effects::reshape_type_checked`]). Its inline graphics stay symbol
 /// instances while the type's geometry effects are all Transform effects, which place an instance
 /// as they move its letters; any other geometry effect bends them, so they become their art
-/// reshaped with the letters, as the canvas draws them. Type in a clipping path has no graphics in
-/// `outlines` ([`outline_children`]), so only its glyphs give the clipping region.
+/// reshaped with the letters, as the canvas draws them. Type in a clipping path (`clipping`) has no
+/// graphics in `outlines` ([`outline_children`]), and its color glyphs give their outlines in place
+/// of their art, so only its glyphs give the clipping region.
 /// The group keeps the type's name, transparency, opacity mask, raster effects and plane
 /// attachment. Returns an error when reshaping fails, its geometry effects cannot be applied in
 /// full, or a limit leaves the art of an inline graphic out.
-fn outlines_on_plane(d: &mut Document, n: &Node, outlines: &Node) -> Result<Node> {
+fn outlines_on_plane(d: &mut Document, n: &Node, outlines: &Node, clipping: bool) -> Result<Node> {
     use vectorcraft_render::effects;
 
     let incomplete = || EngineError::Other(INCOMPLETE_PLANE_OUTLINES.into());
     let has_instances = outlines.children().into_iter().flatten().any(|c| matches!(c.kind, NodeKind::SymbolInstance { .. }));
     let reshape_inline_art = has_instances && bends_inline_graphics(n);
-    let runs =
-        if !reshape_inline_art && effects::has_geometry(&n.appearance.effects) { complete_plane_strokes(|| effects::outline_text(n))? } else { None };
+    let flat = || if clipping { effects::clipping_text_runs(n) } else { effects::outline_text(n) };
+    let runs = if !reshape_inline_art && effects::has_geometry(&n.appearance.effects) { complete_plane_strokes(flat)? } else { None };
     let mut g = if reshape_inline_art {
         effects::reshape_type_with_inline_art_checked(d, n).ok_or_else(incomplete)?
     } else if let Some(mut runs) = runs {
@@ -1367,7 +1368,7 @@ fn outline_selected_texts(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId
             } else if on_plane {
                 // The separated paint still uses the original type's id for random effects.
                 n.id = seed;
-                outlines_on_plane(d, &n, &g)?
+                outlines_on_plane(d, &n, &g, clipping)?
             } else {
                 super::flatten::carry(&n, g)
             };

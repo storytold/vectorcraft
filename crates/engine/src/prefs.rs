@@ -298,6 +298,10 @@ pub struct Prefs {
     /// Selection Cmd/Ctrl-drag of a direction handle scales both handles of its anchor by one
     /// factor, each on its own line. Off (the default), it mirrors the opposite handle.
     pub cmd_drag_scales_handles: bool,
+    /// Selection & Anchor Display › Alt-Drag Keeps the Copy When Alt Is Released First: on, a drag
+    /// that has shown a copy keeps it when Alt is let go before the mouse button. Off (the
+    /// default), Alt at the release of the button decides between a copy and a move.
+    pub alt_drag_keeps_copy: bool,
     pub anchor_size: u32,
     pub handle_style: String,
     pub highlight_anchors_on_hover: bool,
@@ -1074,6 +1078,7 @@ impl Default for Prefs {
             move_locked_with_artboard: false,
             reshape_keeps_handle_angles: false,
             cmd_drag_scales_handles: false,
+            alt_drag_keeps_copy: false,
             anchor_size: 3,
             handle_style: s("solid"),
             highlight_anchors_on_hover: true,
