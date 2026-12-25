@@ -49,6 +49,7 @@ pub fn cancel_exports(app: &mut VectorcraftApp) -> Value {
     let n = app.background.cancel_exports();
     if n > 0 {
         app.status(EXPORT_CANCELLED);
+        app.background.export_cancel_line = Some(app.ui.status_sets);
     }
     json!({ "cancelled": n })
 }
@@ -307,6 +308,9 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
     // before the edits that follow it, from the document it wrote.
     let enabled = app.session.prefs.background_export && app.ui.recording.is_none();
     let failed = target.clone();
+    forget_stopped_notes(app);
+    // The status bar's count before the export's own "Exporting…" line.
+    let sets = app.ui.status_sets;
     // The step an action records once the files are written: the engine command with the options
     // the export ran with, the format it wrote (an SVG given a .svgz name is compressed) and its
     // file. A download on the web writes no file that a played step could write again.
@@ -331,7 +335,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
         let replaces = r.as_ref().map(ReplaceAsk::replaces).unwrap_or_default();
         // An export whose files were all written before the Cancel arrived is reported as written.
         if (r.is_err() || !replaces.is_empty()) && asked.cancelled() {
-            app.status(EXPORT_CANCELLED);
+            show_cancelled(app, sets, &started, vec![]);
             return Ok(json!({ "cancelled": true }));
         }
         let r = r.inspect_err(|e| report_write_error(app, true, &failed, e))?;
@@ -622,6 +626,7 @@ pub(crate) fn write_output(
     let written_format = format.unwrap_or(ext).to_string();
     let bytes = take_output(&mut v)?;
     let write = move |app: &mut VectorcraftApp, path: String| {
+        forget_stopped_notes(app);
         let step = written_step(app, recorded.as_ref(), &path)?;
         let (_, written) = crate::dialogs::export_as::record_write(export_as_scope, || write_reporting(app, &path, &bytes))?;
         if let Some(written) = written {
@@ -681,6 +686,7 @@ pub fn export_pdf(app: &mut VectorcraftApp, mut params: Value) -> Result<Value, 
     let bytes = take_output(&mut v)?;
     let export_as_scope = app.export_as_scope;
     let finish = move |app: &mut VectorcraftApp, path: String| {
+        forget_stopped_notes(app);
         let step = written_step(app, recorded.as_ref(), &path)?;
         let (_, written) = crate::dialogs::export_as::record_write(export_as_scope, || write_reporting(app, &path, &bytes))?;
         if let Some(written) = written {
@@ -795,6 +801,7 @@ pub(crate) fn export_files_then(
     then: Option<crate::dialogs::confirm::Then>,
     retry: Option<crate::dialogs::confirm::Then>,
 ) -> Result<Value, String> {
+    forget_stopped_notes(app);
     let asking = ReplaceAsk::for_params(app, "", &params);
     let (again, p) = (id.to_string(), params.clone());
     let open_location = params.get("openLocation").and_then(Value::as_bool).unwrap_or(false);
@@ -1077,11 +1084,13 @@ fn write_prepared(
             None => e,
         })
     };
+    // The status bar's count before the export's own "Exporting…" line.
+    let sets = app.ui.status_sets;
     background::run_with_progress(app, enabled, label, None, Some(progress), work, move |app, r| {
         let replaces = r.as_ref().map(ReplaceAsk::replaces).unwrap_or_default();
         // Files written before the Cancel arrived stay in the folder.
         if (r.is_err() || !replaces.is_empty()) && asked.cancelled() {
-            app.status(EXPORT_CANCELLED);
+            show_cancelled(app, sets, &started, vec![]);
             return Ok(json!({ "cancelled": true }));
         }
         if !replaces.is_empty() {
@@ -1176,12 +1185,63 @@ fn report_exported(app: &mut VectorcraftApp, r: Value, folder: &str, hidden: Opt
     Ok(r)
 }
 
+/// Puts `notes` before the warnings of the reply `r`.
+fn prepend_notes(r: &mut Value, mut notes: Vec<String>) {
+    if !notes.is_empty() {
+        notes.extend(notes_of(r));
+        r["warnings"] = json!(notes);
+    }
+}
+
+/// Shows the warnings `notes` of the meshes downloaded before the pictures of the reply `r`, and
+/// the pictures' own after them, in the status bar.
+pub(crate) fn report_after_meshes(app: &mut VectorcraftApp, mut r: Value, notes: Vec<String>) {
+    if notes.is_empty() {
+        return;
+    }
+    prepend_notes(&mut r, notes);
+    let name = r["name"].as_str().or_else(|| r["files"][0]["name"].as_str()).unwrap_or("Export.zip");
+    report_saved(app, name.rsplit('/').next().unwrap_or(name), &r);
+}
+
+/// Shows `status`, that the rest of an export failed or was cancelled, in the status bar. The
+/// warnings `notes` of the meshes written before that are listed after it in the bar's hover.
+pub(crate) fn stop_after_meshes(app: &mut VectorcraftApp, status: String, mut notes: Vec<String>) {
+    if notes.is_empty() {
+        return app.status(status);
+    }
+    notes.insert(0, status.clone());
+    show_with_notes(app, status, notes);
+}
+
+/// Shows that an export was cancelled, as [`stop_after_meshes`] does with `notes`, while the bar has
+/// the Cancel's own line, the line of another export it reached, or this export's `started` line, set
+/// after the count was `sets`. A line set since by something else stays, with its notes.
+fn show_cancelled(app: &mut VectorcraftApp, sets: u64, started: &str, notes: Vec<String>) {
+    if app.background.export_cancel_line == Some(app.ui.status_sets) || background::status_unchanged(app, sets, started) {
+        stop_after_meshes(app, EXPORT_CANCELLED.into(), notes);
+    }
+}
+
+/// Drops the hover notes that [`stop_after_meshes`] kept for an earlier export: the status bar would
+/// show them again with a later message of the same text.
+fn forget_stopped_notes(app: &mut VectorcraftApp) {
+    if app.ui.script_print_failure_notes.is_empty() {
+        app.ui.status_notes.take_if(|(status, notes)| notes.first() == Some(status));
+    }
+}
+
 /// A prepared joint export; its pictures are encoded on the export lane before either half writes.
 pub(crate) struct JointAssets {
     files: StagedFiles,
     export: Option<ScreenExport>,
     meshes: Value,
     pictures: Value,
+    /// How many of the files are the mesh export's. They come first.
+    mesh_files: usize,
+    /// The warnings of the mesh export, reported before those of the pictures, and also when the
+    /// export stops after writing the mesh files.
+    mesh_notes: Vec<String>,
     reply: Value,
     folder: String,
     written: usize,
@@ -1191,6 +1251,12 @@ pub(crate) struct JointAssets {
 }
 
 impl JointAssets {
+    /// The mesh export's warnings once all its files, which are written first, are there: a warning
+    /// does not name its asset, so before that it may be about one that is not written.
+    fn written_mesh_notes(&self) -> Vec<String> {
+        if self.written >= self.mesh_files { self.mesh_notes.clone() } else { vec![] }
+    }
+
     /// Check the prepared paths before starting a worker, without encoding pictures on the UI thread.
     pub(crate) fn replaced(&self, asking: &ReplaceAsk) -> Vec<String> {
         let mut files = asking.files(&self.files.entries.iter().map(|(p, _, _)| p.clone()).collect::<Vec<_>>());
@@ -1226,6 +1292,8 @@ impl JointAssets {
         let rules = asking.rules();
         let new_file = app.services.write_new.clone();
         let label = format!("Exporting {}", fileio::file_name(&self.folder));
+        // The status bar's count before the export's own "Exporting…" line.
+        let (failing, sets) = (label.clone(), app.ui.status_sets);
         let state = Arc::new(Mutex::new(Some(self)));
         let prepared = state.clone();
         background::run_with_progress(
@@ -1256,6 +1324,7 @@ impl JointAssets {
                         batch.reply = export
                             .write(&mut |p, b| batch.files.push(p, b).map_err(vectorcraft_engine::EngineError::Other))
                             .map_err(|e| e.to_string())?;
+                        prepend_notes(&mut batch.reply, batch.mesh_notes.clone());
                     }
                     // Encoding and a pending question can outlive directory identities.
                     let mut destinations = std::collections::HashSet::new();
@@ -1295,12 +1364,37 @@ impl JointAssets {
                 let batch = state.lock().unwrap_or_else(PoisonError::into_inner).take().ok_or("nothing to export")?;
                 let replaces = result.as_ref().map(ReplaceAsk::replaces).unwrap_or_default();
                 if (result.is_err() || !replaces.is_empty()) && asked.cancelled() {
-                    app.status(EXPORT_CANCELLED);
+                    show_cancelled(app, sets, &format!("{failing}…"), batch.written_mesh_notes());
                     return Ok(json!({"cancelled": true}));
                 }
-                let reply = result?;
+                // A line set since by something else stays.
+                let shown = background::status_unchanged(app, sets, &format!("{failing}…"));
+                let at_once = app.ui.status_sets == sets;
+                let notes = batch.written_mesh_notes();
+                let failed = move |app: &mut VectorcraftApp, e: &str, notes: Vec<String>| {
+                    // The text that the background worker, or the caller of an export made at once, reports.
+                    if shown && !notes.is_empty() {
+                        stop_after_meshes(app, if at_once { e.to_string() } else { format!("{failing} failed: {e}") }, notes);
+                    }
+                };
+                let reply = match result {
+                    Ok(reply) => reply,
+                    Err(e) => {
+                        failed(app, &e, notes);
+                        return Err(e);
+                    }
+                };
                 if !replaces.is_empty() {
-                    return batch.ask(app, asking, replaces).map(|()| Value::Null);
+                    let folder = batch.folder.clone();
+                    if let Err(e) = batch.ask(app, asking, replaces) {
+                        failed(app, &e, notes);
+                        return Err(e);
+                    }
+                    // Cancel leaves the mesh files there, so their warnings are shown with the question.
+                    if shown && !notes.is_empty() {
+                        report_saved(app, &folder, &json!({ "warnings": notes }));
+                    }
+                    return Ok(Value::Null);
                 }
                 let open = batch.pictures["openLocation"].as_bool().unwrap_or(false);
                 let reply = report_exported(app, reply, &batch.folder, None, open)?;
@@ -1342,6 +1436,7 @@ impl JointAssets {
 
 /// Stage the mesh's returned bytes and prepare the picture snapshot for encoding on the export lane.
 pub(crate) fn stage_joint_assets(app: &mut VectorcraftApp, mut meshes: Value, pictures: Value) -> Result<JointAssets, String> {
+    forget_stopped_notes(app);
     let mut original = meshes.clone();
     if let Some(o) = original.as_object_mut() {
         o.remove("openLocation");
@@ -1370,10 +1465,12 @@ pub(crate) fn stage_joint_assets(app: &mut VectorcraftApp, mut meshes: Value, pi
     app.session.take_back_journaled(at, "assets.export");
     let export = export.map_err(|e| e.to_string())?;
     Ok(JointAssets {
+        mesh_files: files.entries.len(),
         files,
         export: Some(export),
         meshes: original,
         pictures,
+        mesh_notes: notes_of(&r),
         reply: Value::Null,
         folder,
         written: 0,

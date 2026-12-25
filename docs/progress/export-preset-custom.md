@@ -1,0 +1,1 @@
+The Asset Export panel menu and the Format Presets menu of Export for Screens start their preset list with Custom, which is checked while no export preset is applied (#14008). Choosing Custom, or the checked preset again, turns the preset off and keeps the format rows and the other settings. Headline numbers unchanged.

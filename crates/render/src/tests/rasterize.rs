@@ -904,6 +904,32 @@ fn what_effects_paint_around_placed_images_is_measured_once() {
     }
 }
 
+/// What many placed images reach is kept when the frames that end started before the last ones that
+/// used it, as the tiles of a pattern end them, and dropped once those frames are old.
+#[test]
+fn many_placed_images_stay_measured_when_older_frames_end() {
+    let shadow = ("stylize.dropShadow", json!({"blur": 0}));
+    let fx = [("rasterize", hard(json!({"background": "white"}))), ("distort.transform", json!({"moveH": 5})), shadow];
+    let mut d = doc(triangle(), &fx, 72.0);
+    let n = (*d.layers[0].children().unwrap()[0]).clone();
+    let layer = d.layers[0].id;
+    // More than the renderer keeps without dropping any.
+    for _ in 0..299 {
+        let id = d.alloc_id();
+        d.insert(Some(layer), 0, Node { id, ..n.clone() }).unwrap();
+    }
+    let mut renderer = Renderer::new();
+    renderer.threads = 1;
+    for _ in 0..6 {
+        renderer.render(&d, 40, 40, Affine::IDENTITY, &RenderOptions { background: None, artboards: false, ..Default::default() });
+    }
+    assert_eq!(renderer.fx_reach.len(), 300);
+    renderer.end_frames_since(0);
+    assert_eq!(renderer.fx_reach.len(), 300);
+    renderer.end_frames_since(renderer.stamp + 1);
+    assert!(renderer.fx_reach.is_empty());
+}
+
 /// A symbol that the brush of a placed image shows grows, and the raster effects after the
 /// Transform effect are painted around the larger art in the next frame.
 #[test]
