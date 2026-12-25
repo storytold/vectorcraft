@@ -11600,6 +11600,30 @@ fn paragraph_formats_are_kept_when_the_graph_is_drawn_again() {
     assert_eq!(kept.justification.word_spacing, [60.0, 70.0, 80.0]);
 }
 
+/// An Eyedropper pick of paragraph attributes alone puts a label in the picked paragraph style with the character
+/// attributes that style gives, and the graph keeps both for the labels of that kind.
+#[test]
+fn a_picked_paragraph_styles_characters_are_kept_when_the_graph_is_drawn_again() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "column");
+    let source = s.execute("text.create", &json!({"x": 500, "y": 500, "text": "Source"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paraStyle.new", &json!({"name": "Wide", "attrs": {}, "charAttrs": {"tracking": 40.0}})).unwrap();
+    s.execute("paraStyle.apply", &json!({"name": "Wide", "id": source})).unwrap();
+    let label = text_id(&s, id, "Axes", "4");
+    // A style applied to the label alone, which the graph does not keep.
+    s.execute("paraStyle.new", &json!({"name": "Body", "attrs": {}, "charAttrs": {"tracking": 10.0}})).unwrap();
+    s.execute("paraStyle.apply", &json!({"name": "Body", "id": label.0})).unwrap();
+    let picks = json!({"appearance": false, "character": false, "paragraph": true});
+    s.execute("appearance.copyFrom", &json!({"source": source, "ids": [label.0], "apply": picks})).unwrap();
+    s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,-1,6"})).unwrap();
+    for (text, style, tracking) in [("4", Some("Wide"), 40.0), ("0", Some("Wide"), 40.0), ("Q1", None, 0.0)] {
+        let label = text_id(&s, id, "Axes", text);
+        let NodeKind::Text(t) = &s.doc().unwrap().doc.node(label).unwrap().kind else { panic!("not text") };
+        assert_eq!((t.para.style_name.as_deref(), t.runs[0].style.tracking), (style, tracking), "{text}");
+    }
+}
+
 #[test]
 fn a_legend_across_top_spaces_its_labels_by_their_kept_paragraph_settings() {
     let mut s = Session::new();

@@ -427,7 +427,7 @@ fn style_objects_made_before_file_revert_go_stale_even_when_the_style_is_back() 
 fn a_run_names_at_most_4096_styles() {
     let (mut s, _) = doc_with("Hello");
     let mut d = (*s.active().unwrap().doc).clone();
-    let defs: Vec<TextStyleDef> = (0..4100).map(|i| TextStyleDef { name: format!("S{i}"), attrs: Default::default() }).collect();
+    let defs: Vec<TextStyleDef> = (0..4100).map(|i| TextStyleDef::new(format!("S{i}"), Default::default())).collect();
     d.char_styles = defs.into();
     s.doc_mut().unwrap().doc = std::sync::Arc::new(d);
     let out = log(&mut s, &format!("{DOC} for (var i = 0; i < 4096; i++) cs[i]; vc.log(cs[0] === undefined); vc.log(cs.length);"));

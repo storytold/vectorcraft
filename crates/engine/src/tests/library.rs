@@ -4,6 +4,7 @@
 
 use serde_json::{Value, json};
 use vectorcraft_doc::{CanvasKind, MAX_COORD_INFINITE};
+use vectorcraft_tools::{PointerEvent, PointerKind};
 
 use crate::*;
 
@@ -966,6 +967,165 @@ fn text_styles_come_from_the_selected_type_and_apply_in_one_step() {
     run(&mut s, "charStyle.new", json!({"name": name, "attrs": {"size": 5}}));
     let r = run(&mut s, "library.use", json!({"library": lib, "kind": "charStyle", "item": name}));
     assert_eq!(r["style"], format!("{name} 2"));
+}
+
+/// A paragraph style in a library keeps the character attributes it gives: they are listed, and a
+/// document it is used in gets them with the style.
+#[test]
+fn a_library_paragraph_style_keeps_its_character_attributes() {
+    let mut s = session();
+    let lib = run(&mut s, "library.create", json!({}))["id"].as_str().unwrap().to_string();
+    let t = run(&mut s, "text.create", json!({"x": 10, "y": 50, "text": "Heading", "size": 31}))["id"].clone();
+    run(&mut s, "select.set", json!({"ids": [t]}));
+    let name = run(&mut s, "library.add", json!({"library": lib, "kind": "paraStyle"}))["name"].as_str().unwrap().to_string();
+    let got = run(&mut s, "library.get", json!({"library": lib}))["paraStyles"][0].clone();
+    assert_eq!((got["name"].as_str(), got["charAttrs"]["size"].as_f64()), (Some(name.as_str()), Some(31.0)));
+    run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+    let u = run(&mut s, "text.create", json!({"x": 10, "y": 50, "text": "Body"}))["id"].clone();
+    run(&mut s, "select.set", json!({"ids": [u]}));
+    let r = run(&mut s, "library.use", json!({"library": lib, "kind": "paraStyle", "item": name}));
+    assert_eq!(r["style"], name);
+    assert_eq!(run_size(&s, &u), 31.0);
+    let def = &s.doc().unwrap().doc.para_styles[0];
+    assert_eq!((def.name.as_str(), json!(def.char_attrs)), (name.as_str(), got["charAttrs"].clone()));
+    // One that differs from the document's style only in them comes in numbered.
+    run(&mut s, "paraStyle.setAttrs", json!({"name": name, "charAttrs": {"size": 5.0}}));
+    let r = run(&mut s, "library.use", json!({"library": lib, "kind": "paraStyle", "item": name}));
+    assert_eq!(r["style"], format!("{name} 2"));
+}
+
+/// A library style whose characters are painted with a pattern keeps the pattern: used, or added to
+/// the character styles, in a document without it, the pattern comes along in the same undo step,
+/// numbered where the document has another one of that name. An item whose pattern does not read
+/// changes nothing. Without [`crate::cmd::library::LibraryStyle::data`] the documents get a style
+/// that paints with a pattern they do not have.
+#[test]
+fn a_library_text_style_brings_the_pattern_of_its_characters() {
+    // Type in a new document whose pattern "Dots", when it has one, is a square `side` points wide.
+    let document = |s: &mut Session, side: Option<f64>| {
+        run(s, "file.new", json!({"width": 300, "height": 300}));
+        if let Some(side) = side {
+            let sq = run(s, "shape.rectangle", json!({"x": 0, "y": 0, "width": side, "height": side}))["id"].clone();
+            make_pattern(s, &sq, "Dots");
+        }
+        let t = run(s, "text.create", json!({"x": 10, "y": 50, "text": "Dotted"}))["id"].clone();
+        run(s, "select.set", json!({"ids": [t]}));
+        t
+    };
+    let undo = |s: &Session| s.doc().unwrap().history.undo.len();
+    let fill = |s: &Session, id: &Value| match &s.doc().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap().kind {
+        vectorcraft_doc::NodeKind::Text(t) => t.runs[0].style.fill.clone(),
+        _ => panic!("not text"),
+    };
+    let mut s = session();
+    let lib = run(&mut s, "library.create", json!({}))["id"].as_str().unwrap().to_string();
+    for kind in ["charStyle", "paraStyle"] {
+        // Type in no character style: a paragraph style leaves out the pattern of a character style.
+        let t = document(&mut s, Some(10.0));
+        run(&mut s, "paint.setFill", json!({"swatch": "Dots", "ids": [t]}));
+        let add = json!({"library": lib, "kind": kind, "name": "Dotted"});
+        assert_eq!(run(&mut s, "library.add", add.clone())["existing"], false);
+        assert_eq!(run(&mut s, "library.add", add)["existing"], true, "{kind}: the same style is kept once");
+        for (side, name) in [(None, "Dots"), (Some(6.0), "Dots 2")] {
+            let t = document(&mut s, side);
+            let steps = undo(&s);
+            run(&mut s, "library.use", json!({"library": lib, "kind": kind, "item": "Dotted"}));
+            assert!(s.doc().unwrap().doc.pattern(name).is_some(), "{kind}: {name}");
+            assert!(matches!(fill(&s, &t), vectorcraft_color::Paint::Pattern { ref pattern, .. } if pattern == name), "{kind}: {name}");
+            assert_eq!(undo(&s), steps + 1, "{kind}: one undo step");
+            let r = run(&mut s, "library.use", json!({"library": lib, "kind": kind, "item": "Dotted"}));
+            assert_eq!(r["style"], "Dotted", "{kind}: the document's style is the item's");
+            assert_eq!(s.doc().unwrap().doc.patterns.len(), if side.is_some() { 2 } else { 1 }, "{kind}: its pattern too");
+        }
+    }
+    // The same pattern made again, its art under another id, is the same item; an item kept without
+    // its pattern, as an older file has it, gets the pattern.
+    document(&mut s, None);
+    run(&mut s, "shape.rectangle", json!({"x": 90, "y": 90, "width": 5, "height": 5}));
+    let sq = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10}))["id"].clone();
+    make_pattern(&mut s, &sq, "Dots");
+    let t = run(&mut s, "text.create", json!({"x": 10, "y": 50, "text": "Dotted"}))["id"].clone();
+    run(&mut s, "paint.setFill", json!({"swatch": "Dots", "ids": [t]}));
+    run(&mut s, "select.set", json!({"ids": [t]}));
+    let attrs = run(&mut s, "library.get", json!({"library": lib}))["charStyles"][0]["attrs"].clone();
+    let old = json!({"name": "Old", "charStyles": [{"name": "Dotted", "attrs": attrs}]});
+    let old = run(&mut s, "library.import", json!({"data": old.to_string()}))["id"].as_str().unwrap().to_string();
+    for lib in [&lib, &old] {
+        assert_eq!(run(&mut s, "library.add", json!({"library": lib, "kind": "charStyle"}))["existing"], true);
+        assert!(!s.libraries.get(lib).unwrap().char_styles[0].data.is_empty());
+    }
+    document(&mut s, None);
+    let steps = undo(&s);
+    run(&mut s, "library.addToCharacterStyles", json!({"library": lib, "item": "Dotted"}));
+    assert!(s.doc().unwrap().doc.pattern("Dots").is_some());
+    assert_eq!(undo(&s), steps + 1);
+    run(&mut s, "edit.undo", json!({}));
+    let data = json!({"name": "Bad", "charStyles": [{"name": "Dotted", "attrs": {"size": 9.0}, "data": "AAAA"}]});
+    let bad = run(&mut s, "library.import", json!({"data": data.to_string()}))["id"].as_str().unwrap().to_string();
+    let before = s.doc().unwrap().doc.clone();
+    assert!(before.pattern("Dots").is_none(), "undone with the style");
+    assert!(s.execute("library.use", &json!({"library": bad, "kind": "charStyle", "item": "Dotted"})).is_err());
+    assert!(s.execute("library.addToCharacterStyles", &json!({"library": bad, "item": "Dotted"})).is_err());
+    assert_eq!(s.doc().unwrap().doc, before);
+}
+
+/// A library style painted with a pattern keeps its composite font in the document that has it, and
+/// the pattern keeps its global color in a document that gives that name another one. With the style's
+/// font imported along with its patterns the font gets another name; with the colors merged the
+/// pattern is red.
+#[test]
+fn a_library_text_style_with_a_pattern_keeps_its_font_and_colors() {
+    let mut s = session();
+    run(&mut s, "swatch.new", json!({"name": "Ink", "color": "#0000ff", "global": true}));
+    let dot = run(&mut s, "shape.ellipse", json!({"x": 0, "y": 0, "width": 10, "height": 10}))["id"].clone();
+    run(&mut s, "paint.setFill", json!({"swatch": "Ink", "ids": [dot]}));
+    make_pattern(&mut s, &dot, "Dots");
+    let font = json!({"name": "Mix", "parts": {"kanji": {"font": "Source Sans 3"}, "roman": {"font": "Inter"}}});
+    run(&mut s, "type.compositeFonts.set", json!({"fonts": [font]}));
+    let t = run(&mut s, "text.create", json!({"x": 10, "y": 50, "text": "Dotted", "font": "Mix"}))["id"].clone();
+    run(&mut s, "paint.setFill", json!({"swatch": "Dots", "ids": [t]}));
+    run(&mut s, "select.set", json!({"ids": [t]}));
+    run(&mut s, "library.add", json!({"kind": "charStyle", "name": "Dotted"}));
+    run(&mut s, "library.use", json!({"kind": "charStyle", "item": "Dotted"}));
+    assert_eq!(s.doc().unwrap().doc.char_styles[0].attrs["font_family"], "Mix");
+    run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+    run(&mut s, "swatch.new", json!({"name": "Ink", "color": "#ff0000", "global": true}));
+    for _ in 0..2 {
+        run(&mut s, "library.addToCharacterStyles", json!({"item": "Dotted"}));
+        let doc = &s.doc().unwrap().doc;
+        assert_eq!((doc.patterns.len(), doc.char_styles.len()), (1, 1));
+        assert_eq!(doc.pattern("Dots").unwrap().art[0].appearance.fill_paint().color().unwrap().to_hex(), "#0000ff");
+    }
+}
+
+/// Text typed but not yet applied, with Performance › Real-time Drawing and Editing off, stays when
+/// a library style brings a pattern. Without the settling in `relink_style` the type is empty.
+#[test]
+fn a_library_text_style_with_a_pattern_keeps_the_typing() {
+    let v = ViewInfo::default();
+    for (id, p) in [("library.use", json!({"kind": "charStyle", "item": "Dotted"})), ("library.addToCharacterStyles", json!({"item": "Dotted"}))] {
+        let mut s = session();
+        let sq = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10}))["id"].clone();
+        make_pattern(&mut s, &sq, "Dots");
+        let t = run(&mut s, "text.create", json!({"x": 10, "y": 50, "text": "Dotted"}))["id"].clone();
+        run(&mut s, "paint.setFill", json!({"swatch": "Dots", "ids": [t]}));
+        run(&mut s, "select.set", json!({"ids": [t]}));
+        run(&mut s, "library.add", json!({"kind": "charStyle", "name": "Dotted"}));
+        run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+        s.prefs.real_time_drawing = false;
+        s.prefs.placeholder_text = false;
+        s.select_tool("type", v).unwrap();
+        for k in [PointerKind::Down, PointerKind::Up] {
+            s.pointer(&PointerEvent::new(k, 50.0, 100.0), v).unwrap();
+        }
+        let typed = s.doc().unwrap().selection.objects[0];
+        s.tool_text("Typed", v).unwrap();
+        run(&mut s, id, p);
+        let doc = &s.doc().unwrap().doc;
+        assert!(doc.pattern("Dots").is_some(), "{id}");
+        let Some(vectorcraft_doc::NodeKind::Text(t)) = doc.node(typed).map(|n| &n.kind) else { panic!("{id}: no text") };
+        assert_eq!(t.plain_text(), "Typed", "{id}");
+    }
 }
 
 /// A library with the character and paragraph styles of 31 pt type, an undo group opened in the

@@ -1143,7 +1143,7 @@ fn color_management_policies_keep_take_off_or_convert_a_tagged_profile() {
     {
         let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
         d.artboards[0].color = Some(paper);
-        let mut style = vectorcraft_doc::TextStyleDef { name: "Inked".into(), attrs: Default::default() };
+        let mut style = vectorcraft_doc::TextStyleDef::new("Inked", Default::default());
         style.attrs.insert("fill".into(), serde_json::to_value(vectorcraft_color::Paint::solid(paper)).unwrap());
         d.char_styles.push(style);
         let paint = d.node(free).unwrap().appearance.fill().unwrap().paint.clone();

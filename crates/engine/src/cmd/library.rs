@@ -11,7 +11,8 @@
 //! A gradient is kept without the placement it had on its art, and fits each object it paints. A
 //! pattern is kept as a native document holding one swatch's worth of the pattern (its
 //! definition and the resources its art uses) and a thumbnail; using it adds the pattern to the
-//! document, as its swatch, and paints the selection with it.
+//! document, as its swatch, and paints the selection with it. A text style whose characters are
+//! painted with patterns is kept with them, and using it adds them to the document.
 //!
 //! A color theme holds the 1 to 5 colors of a color group of the Swatches panel, and is added to
 //! a document's swatches as a color group.
@@ -25,6 +26,7 @@ use vectorcraft_color::swatch::{REGISTRATION, registration};
 use vectorcraft_color::{Color, GradientPaint, Paint, Swatch, SwatchGroup};
 use vectorcraft_doc::{Appearance, CanvasKind, Node, NodeId, TextStyleDef};
 
+use super::textstyles::StyleAttrs;
 use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd, color_value, has_doc, ids_param, index_opt, ok, point_param, str_param};
 use crate::Clipboard;
 
@@ -60,9 +62,9 @@ pub struct Library {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub color_themes: Vec<LibraryTheme>,
     #[serde(default)]
-    pub char_styles: Vec<TextStyleDef>,
+    pub char_styles: Vec<LibraryStyle>,
     #[serde(default)]
-    pub para_styles: Vec<TextStyleDef>,
+    pub para_styles: Vec<LibraryStyle>,
     #[serde(default)]
     pub graphics: Vec<LibraryGraphic>,
     /// Files written before gradients and patterns have none.
@@ -191,6 +193,17 @@ pub struct LibraryPattern {
     /// A PNG of one swatch's worth of the pattern, at most 256 pixels a side, base64.
     #[serde(default)]
     pub thumbnail: String,
+}
+
+/// A character or paragraph style.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LibraryStyle {
+    #[serde(flatten)]
+    pub def: TextStyleDef,
+    /// A native document, base64, holding the patterns its characters are painted with and the
+    /// resources their art uses; empty when they are painted with none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub data: String,
 }
 
 /// The libraries of a session ([`Session::libraries`]).
@@ -347,8 +360,8 @@ impl Library {
     /// Every item as (kind, key: its name, a graphic's id, name shown): colors, color themes,
     /// gradients and patterns, then character and paragraph styles, then graphics.
     pub fn items(&self) -> impl Iterator<Item = (ItemKind, &str, &str)> {
-        fn styles(kind: ItemKind, list: &[TextStyleDef]) -> impl Iterator<Item = (ItemKind, &str, &str)> {
-            list.iter().map(move |t| (kind, t.name.as_str(), t.name.as_str()))
+        fn styles(kind: ItemKind, list: &[LibraryStyle]) -> impl Iterator<Item = (ItemKind, &str, &str)> {
+            list.iter().map(move |t| (kind, t.def.name.as_str(), t.def.name.as_str()))
         }
         self.colors
             .iter()
@@ -400,8 +413,8 @@ impl Library {
             ItemKind::ColorTheme => set(self.color_themes.iter_mut().map(|t| &mut t.name), from, name),
             ItemKind::Gradient => set(self.gradients.iter_mut().map(|g| &mut g.name), from, name),
             ItemKind::Pattern => set(self.patterns.iter_mut().map(|p| &mut p.name), from, name),
-            ItemKind::CharStyle => set(self.char_styles.iter_mut().map(|t| &mut t.name), from, name),
-            ItemKind::ParaStyle => set(self.para_styles.iter_mut().map(|t| &mut t.name), from, name),
+            ItemKind::CharStyle => set(self.char_styles.iter_mut().map(|t| &mut t.def.name), from, name),
+            ItemKind::ParaStyle => set(self.para_styles.iter_mut().map(|t| &mut t.def.name), from, name),
             ItemKind::Graphic => {
                 if let Some(g) = self.graphics.iter_mut().find(|g| g.id == from) {
                     g.name = name.to_string();
@@ -432,8 +445,8 @@ impl Library {
             ItemKind::ColorTheme => shift(&mut self.color_themes, |t| t.name.as_str(), from, to_key, after),
             ItemKind::Gradient => shift(&mut self.gradients, |g| g.name.as_str(), from, to_key, after),
             ItemKind::Pattern => shift(&mut self.patterns, |p| p.name.as_str(), from, to_key, after),
-            ItemKind::CharStyle => shift(&mut self.char_styles, |c| c.name.as_str(), from, to_key, after),
-            ItemKind::ParaStyle => shift(&mut self.para_styles, |c| c.name.as_str(), from, to_key, after),
+            ItemKind::CharStyle => shift(&mut self.char_styles, |c| c.def.name.as_str(), from, to_key, after),
+            ItemKind::ParaStyle => shift(&mut self.para_styles, |c| c.def.name.as_str(), from, to_key, after),
             ItemKind::Graphic => shift(&mut self.graphics, |g| g.id.as_str(), from, to_key, after),
             ItemKind::Unknown => {}
         }
@@ -490,8 +503,8 @@ impl Library {
                 p.thumbnail.clear();
             }
         }
-        uniquify(self.char_styles.iter_mut().map(|t| &mut t.name), "Character Style", " ", false, true);
-        uniquify(self.para_styles.iter_mut().map(|t| &mut t.name), "Paragraph Style", " ", false, true);
+        uniquify(self.char_styles.iter_mut().map(|t| &mut t.def.name), "Character Style", " ", false, true);
+        uniquify(self.para_styles.iter_mut().map(|t| &mut t.def.name), "Paragraph Style", " ", false, true);
         uniquify(self.graphics.iter_mut().map(|g| &mut g.name), "Graphic", " ", false, false);
         uniquify(self.graphics.iter_mut().map(|g| &mut g.id), "graphic", "-", false, false);
         uniquify(self.groups.iter_mut().map(|g| &mut g.name), "Group", " ", true, false);
@@ -763,7 +776,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Library",
             [],
             None,
-            "{library?: id or name (default: the current library)} → {id, name, graphics: [{id, name, width, height, thumbnail: PNG base64}], colors: [{name, hex, color, spot: ink name or null, tint: 0..1}], colorThemes: [{name, colors: [as `colors`]}], gradients: [{name, gradient: {gradient: {kind, stops}, angle}}], patterns: [{name, pattern: its name in the item, thumbnail: PNG base64}], charStyles: [{name, attrs}], paraStyles: [{name, attrs}], groups: [{name, items: [{kind: color|colorTheme|gradient|pattern|charStyle|paraStyle|graphic, item: name (graphic: id)}]}] (an item is in one group at most; the others are ungrouped)}",
+            "{library?: id or name (default: the current library)} → {id, name, graphics: [{id, name, width, height, thumbnail: PNG base64}], colors: [{name, hex, color, spot: ink name or null, tint: 0..1}], colorThemes: [{name, colors: [as `colors`]}], gradients: [{name, gradient: {gradient: {kind, stops}, angle}}], patterns: [{name, pattern: its name in the item, thumbnail: PNG base64}], charStyles: [{name, attrs}], paraStyles: [{name, attrs, charAttrs: the character attributes the style gives}], groups: [{name, items: [{kind: color|colorTheme|gradient|pattern|charStyle|paraStyle|graphic, item: name (graphic: id)}]}] (an item is in one group at most; the others are ungrouped)}",
             always,
             get
         ),
@@ -808,7 +821,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add to Library",
             [],
             None,
-            "{library?: id or name (default: the current library, made when there is none), kind: graphic|fillColor|strokeColor|fillGradient|strokeGradient|fillPattern|strokePattern|charStyle|paraStyle|colorTheme, ids?: objects (default: the selection), name?, colorGroup?: name (colorTheme, required: the document's color group to add), color?: colour (a colour to add, instead of the selection's; #rrggbbaa and #rgba are refused), swatch?: a gradient or pattern swatch of the document (fillGradient…strokePattern: added instead of the selection's paint; with `color`, the swatch it is: the item takes its name, and a spot swatch is kept as a spot colour), tint?: 0..100 (with `color` and a spot `swatch`: its %), group?: name, before?: item | after?: item (an item of the same kind)} add an item from the selection: graphic: a copy of the objects with every resource they use; fillColor/strokeColor: the first selected object's solid fill/stroke colour (else the default fill/stroke), a colour linked to a spot swatch kept as a spot colour (the swatch's name, its colour and the tint), named after its swatch, else by its values (hex for RGB, else \"C=10 M=20 Y=30 K=0\", \"Gray K=40\" or \"L=52 a=70 b=-30\"); fillGradient/strokeGradient: the first selected object's fill/stroke gradient (else the default's), without its placement or swatch links, named after its swatch, else \"Gradient\"; fillPattern/strokePattern: the first selected object's fill/stroke pattern (else the default's) with the resources its art uses, named after it; charStyle/paraStyle: the selected text's character/paragraph attributes (the Type tool's range, else the first selected text object); colorTheme: the colors of color group `colorGroup`, named after it, each with its swatch's name and its own color model, a spot swatch and a tint of one kept as a spot color, a tint of Registration with `spot` \"[Registration]\" (a group with no color or more than 5 is refused). A new item goes into `group` (default: none) and, with `before` or `after`, just before or after that item in the order its kind is shown in, as dropping it among the Libraries panel's items does; an item the library already has (same kind and contents) isn't added again, nor moved → {library, kind, name: the item's in the library (cut to 256 characters, and numbered when another item of its kind has it), id?: graphic id, existing: bool, group?: name or null (a new item's)}",
+            "{library?: id or name (default: the current library, made when there is none), kind: graphic|fillColor|strokeColor|fillGradient|strokeGradient|fillPattern|strokePattern|charStyle|paraStyle|colorTheme, ids?: objects (default: the selection), name?, colorGroup?: name (colorTheme, required: the document's color group to add), color?: colour (a colour to add, instead of the selection's; #rrggbbaa and #rgba are refused), swatch?: a gradient or pattern swatch of the document (fillGradient…strokePattern: added instead of the selection's paint; with `color`, the swatch it is: the item takes its name, and a spot swatch is kept as a spot colour), tint?: 0..100 (with `color` and a spot `swatch`: its %), group?: name, before?: item | after?: item (an item of the same kind)} add an item from the selection: graphic: a copy of the objects with every resource they use; fillColor/strokeColor: the first selected object's solid fill/stroke colour (else the default fill/stroke), a colour linked to a spot swatch kept as a spot colour (the swatch's name, its colour and the tint), named after its swatch, else by its values (hex for RGB, else \"C=10 M=20 Y=30 K=0\", \"Gray K=40\" or \"L=52 a=70 b=-30\"); fillGradient/strokeGradient: the first selected object's fill/stroke gradient (else the default's), without its placement or swatch links, named after its swatch, else \"Gradient\"; fillPattern/strokePattern: the first selected object's fill/stroke pattern (else the default's) with the resources its art uses, named after it; charStyle/paraStyle: the selected text's character/paragraph attributes (the Type tool's range, else the first selected text object), with the patterns its characters are painted with and the resources their art uses; colorTheme: the colors of color group `colorGroup`, named after it, each with its swatch's name and its own color model, a spot swatch and a tint of one kept as a spot color, a tint of Registration with `spot` \"[Registration]\" (a group with no color or more than 5 is refused). A new item goes into `group` (default: none) and, with `before` or `after`, just before or after that item in the order its kind is shown in, as dropping it among the Libraries panel's items does; an item the library already has (same kind and contents) isn't added again, nor moved → {library, kind, name: the item's in the library (cut to 256 characters, and numbered when another item of its kind has it), id?: graphic id, existing: bool, group?: name or null (a new item's)}",
             has_doc,
             add
         ),
@@ -817,7 +830,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Use Library Item",
             [],
             None,
-            "{library?, kind, item: name (graphic: id or name), center?: [x, y] (graphic; default: the first artboard's centre), to?: fill|stroke (colors, gradients, patterns; default: the kind's), defaultsOnly?: bool (colors, gradients, patterns: paint only the defaults, as with paint.setFill's; the journal records it for an item used while the Live Paint Bucket is the active tool), recorded?: the item as it was when used (recorded in the journal so a replay matches)} graphic: place a copy centred on `center`, its resources pasted along (in a document in CMYK mode its RGB colors become CMYK, as edit.paste brings them), selected, one undo step; colors and gradients: paint the selection (and the defaults) as paint.setFill/paint.setStroke, a gradient fitting each object; a spot color links to the document's spot swatch of its ink's name, added when the document has none of that colour (a name taken by another colour gets a number), one undo step; patterns: add the pattern and its swatch to the document under the item's name (a name the document gives another pattern or swatch, or that a pattern or swatch the item's art uses has, gets a number; the same pattern is reused, whatever name the document gives it, or, when its art links to the document's own color of a name, under the item's name, the pattern's name in the item or a numbered copy of one; a global or spot color its art links to whose name the document gives another color comes in numbered, or as the document's numbered copy of the same color, and the pattern links to it) and paint the selection (and the defaults) with it, one undo step; charStyle/paraStyle: add the style to the document (a name taken by different attributes gets a number; a character style's color linked to a swatch that isn't a global or spot swatch of the document keeps the color it shows, unlinked) and apply it to the selected text, one undo step; colorTheme: refused (library.addToSwatches adds one) → {kind, ids?, style?}",
+            "{library?, kind, item: name (graphic: id or name), center?: [x, y] (graphic; default: the first artboard's centre), to?: fill|stroke (colors, gradients, patterns; default: the kind's), defaultsOnly?: bool (colors, gradients, patterns: paint only the defaults, as with paint.setFill's; the journal records it for an item used while the Live Paint Bucket is the active tool), recorded?: the item as it was when used (recorded in the journal so a replay matches)} graphic: place a copy centred on `center`, its resources pasted along (in a document in CMYK mode its RGB colors become CMYK, as edit.paste brings them), selected, one undo step; colors and gradients: paint the selection (and the defaults) as paint.setFill/paint.setStroke, a gradient fitting each object; a spot color links to the document's spot swatch of its ink's name, added when the document has none of that colour (a name taken by another colour gets a number), one undo step; patterns: add the pattern and its swatch to the document under the item's name (a name the document gives another pattern or swatch, or that a pattern or swatch the item's art uses has, gets a number; the same pattern is reused, whatever name the document gives it, or, when its art links to the document's own color of a name, under the item's name, the pattern's name in the item or a numbered copy of one; a global or spot color its art links to whose name the document gives another color comes in numbered, or as the document's numbered copy of the same color, and the pattern links to it) and paint the selection (and the defaults) with it, one undo step; charStyle/paraStyle: add the style to the document (a name taken by different attributes gets a number; a character style's color linked to a swatch that isn't a global or spot swatch of the document keeps the color it shows, unlinked; the patterns its characters are painted with come along, a pattern whose name the document gives another one under a number) and apply it to the selected text, one undo step; colorTheme: refused (library.addToSwatches adds one) → {kind, ids?, style?}",
             has_doc,
             use_item
         ),
@@ -844,7 +857,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add to Character Styles",
             [],
             None,
-            "{library?, item: a character style's name, recorded?: the style as it was when added (recorded in the journal so a replay matches)} add a library character style to the document's character styles without applying it (no text needs to be selected): a document style of that name with the same attributes is reused, a name taken by different attributes gets a number; a color linked to a swatch that isn't a global or spot swatch of the document keeps the color it shows, unlinked; a new style is one undo step, a reused one none → {style: its name in the document, existing: bool}",
+            "{library?, item: a character style's name, recorded?: the style as it was when added (recorded in the journal so a replay matches)} add a library character style to the document's character styles without applying it (no text needs to be selected): a document style of that name with the same attributes is reused, a name taken by different attributes gets a number; a color linked to a swatch that isn't a global or spot swatch of the document keeps the color it shows, unlinked; its patterns come along as library.use brings them; a new style is one undo step, a reused one none unless it gets back a pattern the document lost → {style: its name in the document, existing: bool}",
             has_doc,
             add_to_char_styles
         ),
@@ -980,8 +993,8 @@ fn get(s: &mut Session, p: &Value) -> Result<Value> {
         "colorThemes": lib.color_themes.iter().map(|t| json!({"name": t.name, "colors": t.colors.iter().map(color).collect::<Vec<_>>()})).collect::<Vec<_>>(),
         "gradients": lib.gradients.iter().map(|g| json!({"name": g.name, "gradient": g.gradient})).collect::<Vec<_>>(),
         "patterns": lib.patterns.iter().map(|p| json!({"name": p.name, "pattern": p.pattern, "thumbnail": p.thumbnail})).collect::<Vec<_>>(),
-        "charStyles": lib.char_styles.iter().map(|t| json!({"name": t.name, "attrs": t.attrs})).collect::<Vec<_>>(),
-        "paraStyles": lib.para_styles.iter().map(|t| json!({"name": t.name, "attrs": t.attrs})).collect::<Vec<_>>(),
+        "charStyles": lib.char_styles.iter().map(|LibraryStyle { def: t, .. }| json!({"name": t.name, "attrs": t.attrs})).collect::<Vec<_>>(),
+        "paraStyles": lib.para_styles.iter().map(|LibraryStyle { def: t, .. }| json!({"name": t.name, "attrs": t.attrs, "charAttrs": t.char_attrs})).collect::<Vec<_>>(),
         "groups": lib.groups,
     }))
 }
@@ -1036,7 +1049,9 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         Kind::CharStyle | Kind::ParaStyle => {
             let para = kind == Kind::ParaStyle;
             let attrs = super::textstyles::selected_style_attrs(s, para)?.ok_or_else(|| bad(C, "select some type first"))?;
-            Item::Style(para, attrs)
+            let patterns = super::clipboard::resources::pattern_resources(&s.doc()?.doc, if para { &attrs.chars } else { &attrs.attrs });
+            let data = patterns.map(|d| vectorcraft_format::base64_encode(&vectorcraft_format::save(&d, false))).unwrap_or_default();
+            Item::Style(para, attrs, data)
         }
     };
     let place = Placement::of(p, C)?;
@@ -1102,15 +1117,24 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
                 lib.patterns.push(pat);
                 placed(lib, &place, ItemRef { kind: item_kind, item: key }, v)?
             }
-            Item::Style(para, attrs) => {
+            Item::Style(para, style, data) => {
                 let list = if para { &mut lib.para_styles } else { &mut lib.char_styles };
-                if let Some(old) = list.iter().find(|o| o.attrs == attrs) {
-                    return Ok(json!({ "name": old.name, "existing": true }));
+                let chars = if para { &style.chars } else { &style.attrs };
+                let same = |o: &&mut LibraryStyle| {
+                    let attrs = o.def.attrs == style.attrs && o.def.char_attrs == style.chars;
+                    attrs && (o.data.is_empty() || same_style_patterns(chars, &o.data, &data))
+                };
+                if let Some(old) = list.iter_mut().find(same) {
+                    // A style kept without its patterns, as older files have it, gets them.
+                    if old.data.is_empty() {
+                        old.data = data;
+                    }
+                    return Ok(json!({ "name": old.def.name, "existing": true }));
                 }
                 full(list.len())?;
-                let base = given.clone().unwrap_or_else(|| style_name(&attrs, para));
-                let name = unique(&base, |n| list.iter().any(|o| o.name == n));
-                list.push(TextStyleDef { name: name.clone(), attrs });
+                let base = given.clone().unwrap_or_else(|| style_name(&style.attrs, para));
+                let name = unique(&base, |n| list.iter().any(|o| o.def.name == n));
+                list.push(LibraryStyle { def: style.def(name.clone()), data });
                 placed(lib, &place, ItemRef { kind: item_kind, item: name.clone() }, json!({ "name": name, "existing": false }))?
             }
         })
@@ -1145,7 +1169,8 @@ enum Item {
     Gradient(LibraryGradient),
     /// The pattern, and the document its data holds.
     Pattern(LibraryPattern, Box<vectorcraft_doc::Document>),
-    Style(bool, Map<String, Value>),
+    /// Whether it is a paragraph style, what it sets, and the [`LibraryStyle::data`] of its patterns.
+    Style(bool, StyleAttrs, String),
 }
 
 /// The selected objects (or `ids`) as a library graphic (its id and name set by the caller).
@@ -1372,8 +1397,7 @@ fn use_item(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 Kind::CharStyle | Kind::ParaStyle => {
                     let list = if kind == Kind::ParaStyle { &lib.para_styles } else { &lib.char_styles };
-                    let t = list.iter().find(|t| t.name == item).ok_or_else(missing)?;
-                    json!({ "name": t.name, "attrs": t.attrs })
+                    recorded_style(list.iter().find(|t| t.def.name == item).ok_or_else(missing)?)
                 }
             };
             s.note_journal("recorded", data.clone());
@@ -1438,20 +1462,26 @@ fn use_item(s: &mut Session, p: &Value) -> Result<Value> {
         Kind::CharStyle | Kind::ParaStyle => {
             let para = kind == Kind::ParaStyle;
             let name = data.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()).unwrap_or("Style").to_string();
-            let mut attrs = data.get("attrs").and_then(Value::as_object).cloned().unwrap_or_default();
-            let doc = &s.doc()?.doc;
-            if !para {
-                unlink_missing_swatches(doc, &mut attrs);
-            }
+            let map = |key: &str| data.get(key).and_then(Value::as_object).cloned().unwrap_or_default();
+            let mut item = StyleAttrs { attrs: map("attrs"), chars: if para { map("charAttrs") } else { Map::new() } };
+            let added = relink_style(s, &data, if para { &mut item.chars } else { &mut item.attrs }, C)?;
+            let doc = added.as_ref().unwrap_or(&s.doc()?.doc);
             // Compared in the form the document stores them in.
-            let attrs = super::textstyles::stored_style_attrs(doc, para, &attrs).unwrap_or(attrs);
+            let item = super::textstyles::stored_style_attrs(doc, para, &item).unwrap_or(item);
             // The document's style of that name when it is the same; else a new one.
-            let same = super::textstyles::style_attrs(doc, para, &name).is_some_and(|a| a == attrs);
+            let same = super::textstyles::style_definition(doc, para, &name).is_some_and(|a| a == item);
             let style = if same { name } else { free_style_name(doc, para, &name) };
             let prefix = if para { "paraStyle" } else { "charStyle" };
+            let mut new = json!({ "name": style, "attrs": item.attrs });
+            if !item.chars.is_empty() {
+                new["charAttrs"] = Value::Object(item.chars);
+            }
             in_one_step(s, |s| {
+                if let Some(added) = added {
+                    add_patterns(s, added)?;
+                }
                 if !same {
-                    s.execute(&format!("{prefix}.new"), &json!({ "name": style, "attrs": attrs }))?;
+                    s.execute(&format!("{prefix}.new"), &new)?;
                 }
                 s.execute(&format!("{prefix}.apply"), &json!({ "name": style }))
             })?;
@@ -1634,8 +1664,8 @@ fn remove_item(s: &mut Session, p: &Value) -> Result<Value> {
             Kind::ColorTheme => lib.color_themes.retain(|t| t.name != r.item),
             Kind::FillGradient | Kind::StrokeGradient => lib.gradients.retain(|g| g.name != r.item),
             Kind::FillPattern | Kind::StrokePattern => lib.patterns.retain(|x| x.name != r.item),
-            Kind::CharStyle => lib.char_styles.retain(|t| t.name != r.item),
-            Kind::ParaStyle => lib.para_styles.retain(|t| t.name != r.item),
+            Kind::CharStyle => lib.char_styles.retain(|t| t.def.name != r.item),
+            Kind::ParaStyle => lib.para_styles.retain(|t| t.def.name != r.item),
         }
         lib.ungroup(&r);
         Ok(())
@@ -1694,25 +1724,97 @@ fn add_to_char_styles(s: &mut Session, p: &Value) -> Result<Value> {
             let id = library_id(s, p, C)?;
             let item = str_param(p, "item").ok_or_else(|| bad(C, "missing `item`"))?;
             let lib = s.libraries.get(&id).ok_or_else(|| bad(C, format!("no library `{id}`")))?;
-            let t = lib.char_styles.iter().find(|t| t.name == item).ok_or_else(|| bad(C, format!("the library has no item `{item}`")))?;
-            let data = json!({ "name": t.name, "attrs": t.attrs });
+            let t = lib.char_styles.iter().find(|t| t.def.name == item).ok_or_else(|| bad(C, format!("the library has no item `{item}`")))?;
+            let data = recorded_style(t);
             s.note_journal("recorded", data.clone());
             data
         }
     };
     let name = data.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()).unwrap_or("Style").to_string();
     let mut attrs = data.get("attrs").and_then(Value::as_object).cloned().ok_or_else(|| bad(C, "the library item is damaged"))?;
-    let doc = &s.doc()?.doc;
-    unlink_missing_swatches(doc, &mut attrs);
+    let added = relink_style(s, &data, &mut attrs, C)?;
+    let doc = added.as_ref().unwrap_or(&s.doc()?.doc);
     // Compared in the form the document stores them in.
-    let attrs = super::textstyles::stored_style_attrs(doc, false, &attrs).unwrap_or(attrs);
+    let item = StyleAttrs { attrs, chars: Map::new() };
+    let StyleAttrs { attrs, .. } = super::textstyles::stored_style_attrs(doc, false, &item).unwrap_or(item);
     // The document's style of that name when it is the same; else a new one, which isn't applied.
-    if super::textstyles::style_attrs(doc, false, &name).is_some_and(|a| a == attrs) {
+    let same = super::textstyles::style_attrs(doc, false, &name).is_some_and(|a| a == attrs);
+    if same && added.is_none() {
         return Ok(json!({ "style": name, "existing": true }));
     }
-    let style = free_style_name(doc, false, &name);
-    s.execute("charStyle.new", &json!({ "name": style, "attrs": attrs }))?;
-    Ok(json!({ "style": style, "existing": false }))
+    let style = if same { name } else { free_style_name(doc, false, &name) };
+    in_one_step(s, |s| {
+        // The document's own style of that name gets back a pattern the document no longer holds.
+        if let Some(added) = added {
+            add_patterns(s, added)?;
+        }
+        if !same {
+            s.execute("charStyle.new", &json!({ "name": style, "attrs": attrs }))?;
+        }
+        Ok(())
+    })?;
+    Ok(json!({ "style": style, "existing": same }))
+}
+
+/// Library style `t` as the journal records it: `{name, attrs, charAttrs?, data?}`.
+fn recorded_style(t: &LibraryStyle) -> Value {
+    let mut data = json!({ "name": t.def.name, "attrs": t.def.attrs });
+    if !t.def.char_attrs.is_empty() {
+        data["charAttrs"] = json!(t.def.char_attrs);
+    }
+    if !t.data.is_empty() {
+        data["data"] = json!(t.data);
+    }
+    data
+}
+
+/// Relink `attrs`, the character attributes of library style `item` ([`recorded_style`]), to
+/// the active document: colors as [`unlink_missing_swatches`] does, and patterns as
+/// [`import_patterns`](super::clipboard::resources::import_patterns) does (the same pattern there is
+/// used, any other comes in under a free name with what its art uses) → that document with the
+/// patterns it lacked, or `None` when it lacked none.
+fn relink_style(s: &mut Session, item: &Value, attrs: &mut Map<String, Value>, cmd: &str) -> Result<Option<vectorcraft_doc::Document>> {
+    let Some(data) = str_param(item, "data").filter(|d| !d.is_empty()) else {
+        unlink_missing_swatches(&s.doc()?.doc, attrs);
+        return Ok(None);
+    };
+    let src = style_patterns(data).ok_or_else(|| bad(cmd, "the library item is damaged"))?;
+    // The typing `s.edit` would settle first is settled now, so the document [`add_patterns`]
+    // installs has it.
+    if !s.previewing && super::typing_in_progress(s) {
+        super::settle_interaction(s)?;
+    }
+    let doc = &s.doc()?.doc;
+    let mut with: vectorcraft_doc::Document = (**doc).clone();
+    super::clipboard::resources::import_patterns(&src, &mut with, attrs)?;
+    // After the import: a link to a swatch the patterns bring stays, now and when the style is used
+    // again.
+    unlink_missing_swatches(&with, attrs);
+    Ok((with != **doc).then_some(with))
+}
+
+/// The document [`LibraryStyle::data`] holds.
+fn style_patterns(data: &str) -> Option<vectorcraft_doc::Document> {
+    vectorcraft_format::base64_decode(data).and_then(|bytes| vectorcraft_format::load(&bytes).ok())
+}
+
+/// Whether the patterns that style attributes `attrs` paint with are the same in the
+/// [`LibraryStyle::data`] `old` and `new`, whatever ids their art has.
+fn same_style_patterns(attrs: &Map<String, Value>, old: &str, new: &str) -> bool {
+    if old == new {
+        return true;
+    }
+    let (Some(old), Some(new)) = (style_patterns(old), style_patterns(new)) else { return false };
+    let mut painted = ["fill", "stroke"].iter().filter_map(|k| super::textstyles::attr_pattern(attrs, k));
+    painted.all(|n| super::patternlib::holds_pattern_as(&new, &old, &n, &n))
+}
+
+/// Make the active document `with`, which is it with the patterns of a library style added.
+fn add_patterns(s: &mut Session, with: vectorcraft_doc::Document) -> Result<()> {
+    s.edit("Add to Swatches", |d, _| {
+        *d = with;
+        Ok(())
+    })
 }
 
 /// Color group `colorGroup` of the document as a library color theme named after it: each swatch's
@@ -1860,7 +1962,8 @@ fn ink_in(d: &vectorcraft_doc::Document, ink: &str, color: Color, numbered: bool
     d.swatches_iter().filter(|w| copy(&w.name) && !other(&w.name)).find(same).map(|w| w.name.clone())
 }
 
-/// Unlink a library character style's `fill` and `stroke` colors (solid, and each gradient stop)
+/// Unlink the `fill` and `stroke` colors (solid, and each gradient stop) of a library style's
+/// character attributes
 /// from swatches that are not global or spot swatches of `doc`: an unlinked color keeps the color
 /// it shows at full tint, and an unlinked stop has no process plates, as [`clean_gradient`] keeps
 /// a library gradient's stops. A link to a

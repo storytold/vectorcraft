@@ -125,6 +125,9 @@ pub struct Clipboard {
     pub graphic_styles: Vec<GraphicStyle>,
     pub char_styles: Vec<TextStyleDef>,
     pub para_styles: Vec<TextStyleDef>,
+    /// What [`Self::char_styles`] and [`Self::para_styles`] lie over. Pasting leaves it behind: the
+    /// document pasted into has its own.
+    pub normal_type: NormalType,
     /// Brushes the objects' strokes use.
     pub brushes: Vec<Brush>,
     /// Graph designs the copied graphs draw their columns, bars or markers with. Pasting adds the
@@ -184,6 +187,29 @@ pub struct Clipboard {
     /// The canvas of the document the objects came from: its coordinate limit bounds the Auto Size
     /// frames measured again here.
     pub source_canvas: vectorcraft_doc::CanvasKind,
+}
+
+/// The Normal styles of the document a copy was made in, by which its other text styles are read.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct NormalType {
+    /// `[Normal Character Style]`, when the document redefined it.
+    pub char_style: Option<TextStyleDef>,
+    /// `[Normal Paragraph Style]`, when the document redefined it.
+    pub para_style: Option<TextStyleDef>,
+    /// The fill of type that no style gives any ([`Document::normal_char_default_color`]).
+    pub color: Option<vectorcraft_color::Color>,
+}
+
+impl NormalType {
+    fn of(d: &Document) -> Self {
+        let named = |defs: &[TextStyleDef], name: &str| defs.iter().find(|s| s.name == name).cloned();
+        Self {
+            char_style: named(&d.char_styles, super::textstyles::NORMAL_CHAR),
+            para_style: named(&d.para_styles, super::textstyles::NORMAL_PARA),
+            color: d.normal_char_default_color,
+        }
+    }
 }
 
 /// The layer an object was copied from, as Paste Remembers Layers finds it again: the top-level
@@ -623,6 +649,7 @@ impl Clipboard {
             graphic_styles: d.graphic_styles.to_vec(),
             char_styles: d.char_styles.to_vec(),
             para_styles: d.para_styles.to_vec(),
+            normal_type: self.normal_type.clone(),
             brushes: vectorcraft_brush::library(d),
             graph_designs: d.graph_designs.clone(),
             composite_fonts: d.composite_fonts.to_vec(),
@@ -677,6 +704,7 @@ impl Clipboard {
         }
         // Conversion is for a paste of the objects.
         clip.type_range = None;
+        clip.normal_type = NormalType::default();
         clip
     }
 

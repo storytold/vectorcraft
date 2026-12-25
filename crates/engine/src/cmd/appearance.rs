@@ -28,6 +28,7 @@ use craft_geom::{Affine, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::appearance::SharedStack;
+use vectorcraft_doc::text::{TypeChanges, TypeStyles};
 use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, Document, FillLayer, Node, NodeKind, ParaStyle, StrokeLayer};
 use vectorcraft_tools::builder::{edges, faces, is_live_paint};
 
@@ -2517,7 +2518,23 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
     // What a graph keeps for the kind of a label whose whole text took the pick: the attributes the pick gave its
     // characters, with a picked gradient fitted to each label, and the picked paragraph attributes.
     let source_rows = picked.placed(None);
+    let kept_para = picked.text.as_ref().filter(|_| attrs.paragraph).map(|(_, para)| para);
+    // The characters of paragraphs that take another paragraph style take what it sets, and so do those a graph keeps
+    // for the kind of such a label. `label_styles`: the paragraph style the graph keeps for each target label.
+    let styles = TypeStyles::of(&s.doc()?.doc);
+    let label_styles: HashMap<NodeId, Option<String>> = if kept_para.is_some() && !append && styles.holds_chars() {
+        super::graph::kept_label_para_styles(&s.doc()?.doc, target_ids())
+    } else {
+        HashMap::new()
+    };
+    let label_changes = std::cell::RefCell::new(TypeChanges::new(styles.clone(), styles.clone()));
+    let mut changes = TypeChanges::new(styles.clone(), styles);
     let kept_text = |id: NodeId, st: &mut CharStyle| {
+        if let (Some(from), Some(para)) = (label_styles.get(&id), kept_para)
+            && let Some(followed) = label_changes.borrow_mut().follow(from.as_deref(), para.style_name.as_deref(), st)
+        {
+            *st = followed;
+        }
         if let Some(cs) = characters.get(&id) {
             Picked::characters(st, cs);
         }
@@ -2529,11 +2546,11 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
             st.stroke = super::gradient::unplaced(&st.stroke);
         }
     };
-    let kept_para = picked.text.as_ref().filter(|_| attrs.paragraph).map(|(_, para)| para);
-    // Only a pick that applies character attributes or the paints, overprint and stroke options characters take changes
-    // what a kind keeps for its characters.
+    // Only a pick that applies character attributes, a paragraph style or the paints, overprint and stroke options
+    // characters take changes what a kind keeps for its characters.
     let (f, k) = (attrs.appearance.fill, attrs.appearance.stroke);
     let to_characters = (attrs.character && picked.text.is_some())
+        || !label_styles.is_empty()
         || f.color
         || f.overprint
         || k.color
@@ -2561,10 +2578,21 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
             for &(id, range) in &ranges {
                 let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) else { return Err(EngineError::NoNode(id)) };
                 let (start, end) = range.unwrap_or((0, vectorcraft_text::edit::runs_len(&t.runs)));
+                // The characters follow the picked paragraph style before they and their paragraphs take the pick.
+                let picked_para = picked.text.as_ref().filter(|_| attrs.paragraph).map(|(_, para)| para);
+                let leading_at = picked_para.and_then(|para| {
+                    let paras = t.paragraphs_in(start, end);
+                    super::textstyles::follow_paragraph_style(t, &mut changes, paras, &para.style_name)
+                });
                 picked.type_attrs(t, Some((start, end)), &attrs, characters.get(&id));
                 let placed = picked.placed(Some(t.local_bounds()));
                 vectorcraft_text::edit::style_range(&mut t.runs, start, end, |st| run_attrs(st, &placed, &attrs.appearance));
-                super::typecmd::refresh_bounds(t);
+                // With Block on, a leading the picked paragraph style gives goes to the line gap, which
+                // a pick of character attributes leaves as it is.
+                match leading_at.filter(|_| !attrs.character) {
+                    Some(at) => super::typecmd::refresh_with_given_leading(t, at),
+                    None => super::typecmd::refresh_bounds(t),
+                }
             }
             check_text_bounds(d)?;
             let labels = super::graph::capture_label_text(d, &whole, kept_text, kept_para)?;
@@ -2585,11 +2613,13 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
                     // own; a row's effects go with the row.
                     Some(_) => {
                         let effects = n.appearance.effects.len();
+                        picked.follow_paragraphs(n, &attrs_for(id), append, &mut changes);
                         picked.apply(n, &attrs_for(id), append, characters.get(id), Focal::default(), false);
                         n.appearance.effects.truncate(effects);
                     }
                     None => {
                         let focal = focal.get(id).copied().unwrap_or_default();
+                        picked.follow_paragraphs(n, &attrs_for(id), append, &mut changes);
                         picked.apply(n, &attrs_for(id), append, characters.get(id), focal, !labels.contains(id));
                     }
                 }
@@ -2999,6 +3029,21 @@ impl Picked {
         let positioned = self.appearance.has_positioned_gradient() || self.own.as_ref().is_some_and(|o| o.characters.has_positioned_gradient());
         if positioned && (character.is_some() || para.is_some()) {
             super::typecmd::refresh_bounds(t);
+        }
+    }
+
+    /// Before [`Self::apply`] gives type `n` the picked paragraph attributes: its characters follow
+    /// from their paragraph style to the picked one. Character attributes the pick copies go over that.
+    /// With Block on, a leading the picked style gives goes to the frame's line gap, which a pick of
+    /// character attributes leaves as it is.
+    fn follow_paragraphs(&self, n: &mut Node, a: &EyedropperAttrs, append: bool, changes: &mut TypeChanges) {
+        if let (NodeKind::Text(t), Some((_, para))) = (&mut n.kind, self.text.as_ref().filter(|_| a.paragraph && !append))
+            && let Some(at) = super::textstyles::follow_paragraph_style(t, changes, 0..usize::MAX, &para.style_name)
+            && !a.character
+        {
+            // The lines are fitted with the picked indents.
+            t.set_all_paras(para.clone());
+            super::typecmd::given_leading_to_line_gap(t, at);
         }
     }
 

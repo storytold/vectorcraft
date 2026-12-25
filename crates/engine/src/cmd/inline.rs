@@ -127,11 +127,13 @@ fn insert_inline(s: &mut Session, p: &Value) -> Result<Value> {
     let caret = s.edit("Insert Inline Symbol", |d, _| {
         let mut art = InlineArt { scale, baseline_shift: shift, ..InlineArt::new(symbol.clone()) };
         art.bounds = d.inline_art_bounds(&symbol);
+        let styles = vectorcraft_doc::text::TypeStyles::of(d);
         let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) else { return Err(EngineError::NoNode(id)) };
+        let around = edit::ParagraphEdit::of(t, a, b);
         let style = edit::insertion_style(&t.runs, a, b);
-        let caret = edit::replace_range_styled(&mut t.runs, a, b, &[TextRun::inline(art, style)]);
-        // The inline character is one plain-text byte range: ruby over it follows the text.
-        t.ruby_after_replace(a, b, vectorcraft_doc::text::INLINE_CHAR.len_utf8());
+        // The paragraph styles and the ruby follow the text, as `text.editRange` moves them.
+        let caret = edit::replace_text(t, a, b, "", Some(&[TextRun::inline(art, style)]));
+        around.follow(t, caret, true, &styles);
         refresh_bounds(t);
         Ok(caret)
     })?;

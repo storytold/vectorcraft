@@ -1030,7 +1030,7 @@ impl Texts {
                     }
                     at = sheet_index(entry.get("5"), &self.char_sheets).and_then(|i| self.char_sheets.get(i));
                 }
-                (!attrs.is_empty() || name != NORMAL_CHAR_STYLE).then(|| TextStyleDef { name: name.clone(), attrs })
+                (!attrs.is_empty() || name != NORMAL_CHAR_STYLE).then(|| TextStyleDef::new(name, attrs))
             })
             .collect()
     }
@@ -1046,7 +1046,7 @@ impl Texts {
             .filter_map(|(sheet, name)| {
                 let name = name.as_ref()?;
                 let style = para_style(&self.para(Some(sheet)), scale * own_scales.get(name).copied().unwrap_or(1.0));
-                Some(TextStyleDef { name: name.clone(), attrs: style.style_attrs() })
+                Some(TextStyleDef::new(name, style.style_attrs()))
             })
             .collect()
     }

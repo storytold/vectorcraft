@@ -273,7 +273,7 @@ fn the_sample_payload_pastes() {
     assert_eq!(clip.images.len(), 1);
     assert_eq!(clip.source_artboard, Some(Rect::new(0.0, 0.0, 612.0, 792.0)));
     let dropped = report.dropped();
-    for f in [Feature::Other(fixtures::SAMPLE_REQUIREMENT.into()), Feature::Profile, Feature::Table, Feature::InlineTable, Feature::ParaStyle] {
+    for f in [Feature::Other(fixtures::SAMPLE_REQUIREMENT.into()), Feature::Profile, Feature::Table, Feature::InlineTable] {
         assert!(dropped.contains(&f), "{f:?} not in {dropped:?}");
     }
     // Its point, threaded and on-path text pastes as type.
@@ -329,12 +329,40 @@ fn the_sample_payload_pastes() {
     let b = table.geometric_bounds().unwrap();
     assert!((b.width() - 210.0).abs() < 1.5 && (b.height() - 56.0).abs() < 1.5, "{b:?}");
 
-    // The header cells keep the `Table Head` paragraph style's link and the look it gives.
-    assert!(clip.para_styles.iter().any(|s| s.name == "Table Head"), "{:?}", clip.para_styles);
+    // The header cells keep the `Table Head` paragraph style's link and the look it gives, and the
+    // style its character attributes.
+    assert!(!dropped.contains(&Feature::ParaStyle), "{dropped:?}");
+    let head = clip.para_styles.iter().find(|s| s.name == "Table Head").unwrap();
+    assert_eq!(head.char_attrs.get("size"), Some(&serde_json::json!(10.0)));
+    assert_eq!(head.char_attrs.get("fill"), Some(&serde_json::to_value(Paint::solid(Color::rgb(1.0, 1.0, 1.0))).unwrap()));
+    assert!(clip.para_styles.iter().any(|s| s.name == "Body" && s.char_attrs.is_empty()), "{:?}", clip.para_styles);
     let item = cells.iter().find(|t| t.plain_text() == "Item").unwrap();
     assert_eq!(item.para_at(0).style_name.as_deref(), Some("Table Head"));
     assert_eq!(item.para_at(0).justify, Justify::Center);
     assert_eq!((item.runs[0].style.size, item.runs[0].style.fill.clone()), (10.0, Paint::solid(Color::rgb(1.0, 1.0, 1.0))));
+}
+
+/// A copied style is written with what the document's Normal styles give type in it, also after the
+/// copy went through the private flavour, and the Normal styles themselves are not pasted. Without
+/// [`super::super::NormalType`] the tracking is 0.
+#[test]
+fn a_copied_paragraph_style_keeps_what_the_normal_styles_give_it() {
+    let mut s = crate::Session::new();
+    let mut run = |id: &str, p: serde_json::Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+    run("file.new", json!({"width": 200, "height": 200}));
+    let id = run("text.create", json!({"x": 10, "y": 50, "text": "Body"}))["id"].as_u64().unwrap();
+    run("charStyle.setAttrs", json!({"name": "[Normal Character Style]", "attrs": {"baseline_shift": 3.0}}));
+    run("paraStyle.setAttrs", json!({"name": "[Normal Paragraph Style]", "charAttrs": {"tracking": 40.0}}));
+    run("paraStyle.new", json!({"name": "Body", "attrs": {}, "charAttrs": {"size": 24.0}}));
+    run("paraStyle.apply", json!({"name": "Body", "id": id}));
+    let doc = &s.doc().unwrap().doc;
+    let clip = Clipboard::gather(doc, vec![doc.node(NodeId(id)).unwrap().clone()]);
+    assert_eq!(clip.para_styles.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Body"]);
+    for clip in [Clipboard::from_private(&clip.to_private()).unwrap(), clip] {
+        let payload = to_objects(&clip);
+        let chars = payload.para_styles.iter().find(|p| p.name == "Body").and_then(|p| p.char.as_ref()).unwrap();
+        assert_eq!((chars.size, chars.tracking, chars.baseline_shift), (24.0, 40.0, 3.0));
+    }
 }
 
 fn styled(size: f64, color: Color) -> CharStyle {

@@ -18,7 +18,7 @@ use vectorcraft_doc::{Artboard, CanvasKind, Guide, NodeId, SymbolVariant, TypeFr
 #[cfg(feature = "craft-objects")]
 use craft_objects::Report;
 
-use super::{Clipboard, SourceLayer, SymbolOptions};
+use super::{Clipboard, NormalType, SourceLayer, SymbolOptions};
 #[cfg(feature = "craft-objects")]
 use super::{OBJECTS, objects};
 use crate::cmd::{Result, bad};
@@ -59,6 +59,9 @@ struct Side {
     colors_converted: bool,
     units: Unit,
     type_range: Option<TypeFragment>,
+    /// Left out by versions that do not write it.
+    #[serde(default)]
+    normal_type: NormalType,
     /// Standard in a copy from a version that did not write it.
     #[serde(default)]
     source_canvas: CanvasKind,
@@ -126,6 +129,7 @@ impl Clipboard {
             colors_converted: self.colors_converted,
             units: self.units,
             type_range: self.type_range.as_deref().cloned(),
+            normal_type: self.normal_type.clone(),
             source_canvas: self.source_canvas,
         };
         let mut out = ClipboardWriter { bytes: Vec::new(), max_bytes };
@@ -201,6 +205,7 @@ impl Clipboard {
             units: side.units,
             dont_fill_open_paths: d.setup.dont_fill_open_paths,
             type_range: side.type_range.map(Arc::new),
+            normal_type: side.normal_type,
             type_measured: d.type_measured.clone(),
             source_canvas: side.source_canvas,
             ..Clipboard::default()

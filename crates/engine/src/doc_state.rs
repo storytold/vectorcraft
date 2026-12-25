@@ -116,9 +116,9 @@ pub struct DocState {
     /// (`variable.highlight`). A name, so renaming a variable moves the highlight with it.
     pub variables_highlight: Option<String>,
     /// The character settings chosen with no type selected, which the Type tools give the type they
-    /// make next: the attributes that differ from `[Normal Character Style]`, in the form
-    /// `charStyle.new` takes (`text.newTypeStyle`). Kept while the document is open: not saved, not
-    /// undoable.
+    /// make next: the attributes that differed from what the Normal character and paragraph styles
+    /// give when they were chosen, in the form `charStyle.new` takes (`text.newTypeStyle`). Kept
+    /// while the document is open: not saved, not undoable.
     pub new_type_attrs: Arc<serde_json::Map<String, Value>>,
     /// The order of the Variables panel's list: the column it is sorted by, and whether it is
     /// reversed. Panel state: not saved, not undoable (`variable.sort`).

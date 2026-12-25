@@ -432,6 +432,12 @@ pub(crate) fn refresh_with_given_leading(t: &mut TextObject, at: usize) {
     }
 }
 
+/// Move the leading the character at `at` was just given to the line gap of area type with Block on,
+/// as [`refresh_with_given_leading`] does, for a caller that refreshes the type itself.
+pub(crate) fn given_leading_to_line_gap(t: &mut TextObject, at: usize) {
+    block::given_leading_to_line_gap(t, at);
+}
+
 /// [`refresh_bounds`] for a document that is opening: the first frame takes the layout
 /// ([`vectorcraft_text::take_kept_layout`]) instead of laying the object out again.
 pub(crate) fn refresh_bounds_for_first_frame(t: &mut TextObject) {

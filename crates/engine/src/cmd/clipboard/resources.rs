@@ -486,7 +486,9 @@ impl Used {
             Res::Symbol => todo.extend(named(&ix.symbols, defs.symbols, |s| &s.name, name).map(|s| Source::Node(&s.art))),
             Res::Pattern => todo.extend(named(&ix.patterns, defs.patterns, |p| &p.name, name).flat_map(|p| p.art.iter().map(|a| Source::Node(a)))),
             Res::CharStyle => todo.extend(named(&ix.char_styles, defs.char_styles, |s| &s.name, name).map(|s| Source::Attrs(&s.attrs))),
-            Res::ParaStyle => todo.extend(named(&ix.para_styles, defs.para_styles, |s| &s.name, name).map(|s| Source::Attrs(&s.attrs))),
+            Res::ParaStyle => todo.extend(
+                named(&ix.para_styles, defs.para_styles, |s| &s.name, name).flat_map(|s| [Source::Attrs(&s.attrs), Source::Attrs(&s.char_attrs)]),
+            ),
             // A scatter or art brush's art, a pattern brush's tiles.
             Res::Brush => todo.extend(named(&ix.brushes, defs.brushes.get(), |b| &b.name, name).flat_map(|b| b.art().into_iter().map(Source::Node))),
             Res::GraphDesign => todo.extend(named(&ix.graph_designs, defs.graph_designs, |g| &g.name, name).map(|g| Source::Node(&g.art))),
@@ -882,6 +884,11 @@ impl Relink {
             }
         }
     }
+    /// Relink what a character or paragraph style sets.
+    fn style(&self, s: &mut TextStyleDef) {
+        self.attrs(&mut s.attrs);
+        self.attrs(&mut s.char_attrs);
+    }
     fn attrs(&self, a: &mut Map<String, Value>) {
         if let Some(Value::String(family)) = a.get_mut(STYLE_FAMILY) {
             self.fonts.rename(family);
@@ -1181,7 +1188,10 @@ impl<'c> Def<'c> {
             }
         };
         match self {
-            Def::Style(_, s) => attrs_refs(&s.attrs, &mut g),
+            Def::Style(_, s) => {
+                attrs_refs(&s.attrs, &mut g);
+                attrs_refs(&s.char_attrs, &mut g);
+            }
             Def::Symbol(s, _) => node_refs(&s.art, &mut g),
             Def::Pattern(p) => p.art.iter().for_each(|a| node_refs(a, &mut g)),
             Def::Brush(b) => b.art().into_iter().for_each(|a| node_refs(a, &mut g)),
@@ -1204,9 +1214,9 @@ impl<'c> Def<'c> {
         match self {
             Def::Style(res, s) => {
                 let theirs = if *res == Res::CharStyle { &d.char_styles } else { &d.para_styles };
-                let mut attrs = s.attrs.clone();
-                r.attrs(&mut attrs);
-                theirs.iter().any(|x| x.name == name && x.attrs == attrs)
+                let mut s = (*s).clone();
+                r.style(&mut s);
+                theirs.iter().any(|x| x.name == name && x.attrs == s.attrs && x.char_attrs == s.char_attrs)
             }
             Def::Symbol(s, options) => d.symbols.iter().any(|x| {
                 x.name == name
@@ -1522,6 +1532,7 @@ impl Clipboard {
             graphic_styles: src.graphic_styles.iter().filter(|g| g.id != 0 && used.styles.contains(&g.id)).cloned().collect(),
             char_styles: pick(Res::CharStyle, &src.char_styles),
             para_styles: pick(Res::ParaStyle, &src.para_styles),
+            normal_type: super::NormalType::of(src),
             brushes,
             graph_designs: src.graph_designs.iter().filter(|g| used.has(Res::GraphDesign, &g.name)).cloned().collect(),
             set_densities: src.set_densities_of(&nodes),
@@ -1721,7 +1732,7 @@ impl Clipboard {
             match def {
                 Def::Style(r, def) => {
                     let mut s = def.clone();
-                    out.relink.attrs(&mut s.attrs);
+                    out.relink.style(&mut s);
                     let theirs = if r == Res::CharStyle { &mut d.char_styles } else { &mut d.para_styles };
                     let p = place(theirs, &s, same_doc, |a, b| !fresh && a == b);
                     if let Some(name) = p.new_name(&def.name) {
@@ -1840,8 +1851,8 @@ impl Clipboard {
         for (r, name, def) in added_styles {
             let theirs = if r == Res::CharStyle { &mut d.char_styles } else { &mut d.para_styles };
             if let Some(s) = theirs.iter_mut().find(|s| s.name == name) {
-                s.attrs = def.attrs.clone();
-                out.relink.attrs(&mut s.attrs);
+                *s = TextStyleDef { name, ..def.clone() };
+                out.relink.style(s);
             }
         }
         for s in d.symbols.iter_mut().filter(|s| added_symbols.contains(&s.name)) {
@@ -2395,6 +2406,17 @@ pub(crate) fn import_looks(
     look: &Appearance,
     attrs: &Map<String, Value>,
 ) -> Result<(Appearance, Map<String, Value>)> {
+    import_looks_with(src, d, look, attrs, &SwatchChoices::default())
+}
+
+/// [`import_looks`], with `choices` for a global or spot color whose name `d` gives another color.
+fn import_looks_with(
+    src: &Document,
+    d: &mut Document,
+    look: &Appearance,
+    attrs: &Map<String, Value>,
+    choices: &SwatchChoices,
+) -> Result<(Appearance, Map<String, Value>)> {
     let library = OnceCell::new();
     let defs = Defs::of(src, &library);
     let mut used = Used::default();
@@ -2403,13 +2425,40 @@ pub(crate) fn import_looks(
     // names other filters, as a pasted object's are.
     let carrier = Node::path(vectorcraft_doc::NodeId(0), craft_geom::PathData::default(), look.clone());
     let clip = Clipboard::with_used(src, &used, &library, vec![carrier]);
-    let out = clip.import_used(d, &used, &SwatchChoices::default(), false)?;
+    let out = clip.import_used(d, &used, choices, false)?;
     // Graphs in the symbols added draw with the designs `d` kept, as pasted ones do.
     crate::cmd::graph::redraw_symbols_with_designs(d, &out.added_symbols, &out.kept_designs);
     let (mut look, mut attrs) = (look.clone(), attrs.clone());
     out.relink.appearance(&mut look);
     out.relink.attrs(&mut attrs);
     Ok((look, attrs))
+}
+
+/// The character attributes of `attrs` that paint with a pattern, without its font and other paints.
+fn pattern_paints(attrs: &Map<String, Value>) -> Map<String, Value> {
+    let painted = |(k, _): &(&String, &Value)| crate::cmd::textstyles::attr_pattern(attrs, k).is_some();
+    attrs.iter().filter(painted).map(|(k, v)| (k.clone(), v.clone())).collect()
+}
+
+/// Add to `d` the patterns that the character attributes `attrs` paint with, from `src`
+/// ([`pattern_resources`]), and relink `attrs` to them. A global or spot color of their art keeps
+/// its color, under a number where `d` gives its name another one.
+pub(crate) fn import_patterns(src: &Document, d: &mut Document, attrs: &mut Map<String, Value>) -> Result<()> {
+    let (_, paints) = import_looks_with(src, d, &Appearance::default(), &pattern_paints(attrs), &SwatchChoices::add_all())?;
+    attrs.extend(paints);
+    Ok(())
+}
+
+/// A document holding the patterns that the character attributes `attrs` of `src` paint with and
+/// the resources their art uses, for [`import_patterns`] to add to another document. `None` when
+/// they paint with no pattern of `src`.
+pub(crate) fn pattern_resources(src: &Document, attrs: &Map<String, Value>) -> Option<Document> {
+    let paints = pattern_paints(attrs);
+    let library = OnceCell::new();
+    let mut used = Used::default();
+    used.follow(&Defs::of(src, &library), vec![Source::Attrs(&paints)]);
+    let clip = Clipboard::with_used(src, &used, &library, vec![]);
+    (!clip.patterns.is_empty()).then(|| clip.to_document())
 }
 
 /// The resources graph designs `names` of `src` use, through the definitions they lead to.

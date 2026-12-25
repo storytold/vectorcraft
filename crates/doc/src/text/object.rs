@@ -876,8 +876,8 @@ impl crate::Document {
     fn keep_style_dimensions_in_range(&mut self) {
         // Styles store the attributes they set by their serialized names (a number, or null for
         // Auto leading); a number is rewritten only when it changes.
-        for def in self.char_styles.iter_mut() {
-            let num = |k: &str| def.attrs.get(k).and_then(serde_json::Value::as_f64);
+        for attrs in self.char_styles.iter_mut().map(|s| &mut s.attrs).chain(self.para_styles.iter_mut().map(|s| &mut s.char_attrs)) {
+            let num = |k: &str| attrs.get(k).and_then(serde_json::Value::as_f64);
             let mut st = CharStyle { leading: num("leading"), ..CharStyle::default() };
             st.size = num("size").unwrap_or(st.size);
             st.h_scale = num("h_scale").unwrap_or(st.h_scale);
@@ -901,7 +901,7 @@ impl crate::Document {
                 ("warichuCharsAfter", super::WARICHU_BREAK_CHARS, 1.0),
             ];
             for (key, range, default) in whole {
-                if let Some(old) = def.attrs.get_mut(key)
+                if let Some(old) = attrs.get_mut(key)
                     && old.is_number()
                     && old.as_u64().is_none_or(|v| !range.contains(&u8::try_from(v).unwrap_or(u8::MAX)))
                 {
@@ -928,7 +928,7 @@ impl crate::Document {
                 ("leading", st.leading),
             ];
             for (k, v) in kept {
-                if let Some(old) = def.attrs.get_mut(k)
+                if let Some(old) = attrs.get_mut(k)
                     && old.is_number()
                     && old.as_f64() != v
                 {

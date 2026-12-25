@@ -792,6 +792,18 @@ pub(crate) fn graph_labels_among(doc: &Document, ids: &[NodeId]) -> std::collect
     ids.iter().copied().filter(|id| graph_label_of(doc, *id, &mut own).is_some()).collect()
 }
 
+/// The paragraph style the graph keeps for the kind of each generated label among `ids` (`None`: the Normal one),
+/// which the label itself may differ from until the graph is drawn again.
+pub(crate) fn kept_label_para_styles(doc: &Document, ids: impl Iterator<Item = NodeId>) -> HashMap<NodeId, Option<String>> {
+    let mut own = HashMap::new();
+    ids.filter_map(|id| {
+        let (graph, role) = graph_label_of(doc, id, &mut own)?;
+        let spec = doc.node(graph)?.extras().graph.as_deref()?;
+        Some((id, label_para(&spec.label_styles, role).style_name))
+    })
+    .collect()
+}
+
 /// The graph and kind of generated label `id`, as [`graph_labels`] finds it. Only the graphs among its parent and
 /// grandparent are read, with no pass over the document; `own` keeps each graph's labels read so far.
 fn graph_label_of(doc: &Document, id: NodeId, own: &mut HashMap<NodeId, HashMap<NodeId, Role>>) -> Option<(NodeId, Role)> {
