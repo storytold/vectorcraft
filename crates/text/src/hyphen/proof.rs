@@ -7,7 +7,8 @@
 //! script, or one that neither a pack nor these rules cover, stays whole.
 //!
 //! craft-proof keeps the patterns of a pack in memory until the installed packs change. It reads no
-//! pattern file over 64 MB, and gives no break points for a word of more than 4,096 characters.
+//! pattern file over 64 MB, and a pack's patterns give no break points for a word of more than 4,096
+//! characters. The Bulgarian, Turkish and Russian rules break such a word.
 
 use craft_proof::hyphen::{Patterns, ProofLang, Source, installed_run_breaks, word_breaks_in};
 use unicode_normalization::UnicodeNormalization;
