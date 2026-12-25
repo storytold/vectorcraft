@@ -225,6 +225,70 @@ fn a_piece_whose_art_has_an_effect_is_cut_whole() {
     }
 }
 
+/// The clip of a piece does not bound the art of the opacity mask on the image in it: the image is
+/// cut only where the clip shows it, and an image in its mask is cut whole.
+#[test]
+fn the_opacity_mask_of_a_piece_is_cut_whole() {
+    let clip = Node::path(NodeId(20), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::default());
+    let mut masked = image();
+    masked.extras_mut().mask = Some(Box::new(OpacityMask::new(Node { id: NodeId(107), ..image() }, true)));
+    let mut piece = Node::new(NodeId(21), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(masked)], clip: true });
+    piece.extras_mut().warp_piece = true;
+    let art = expand_live(None, &enveloped(piece, squeeze(), EnvelopeOptions::default()));
+    let cut = |n: &Node| n.children().into_iter().flatten().filter(|c| c.extras().warp_piece).count();
+    let mut counts = vec![];
+    for n in &art {
+        n.walk(&mut |n| {
+            if let Some(mask) = n.extras().mask.as_ref() {
+                counts.push((cut(n), cut(&mask.art)));
+            }
+        });
+    }
+    let every = 2 * CELLS * CELLS;
+    assert_eq!(counts.len(), 1, "{counts:?}");
+    let (shown, in_mask) = counts[0];
+    assert!((1..every).contains(&shown), "{shown} pieces of the image");
+    assert_eq!(in_mask, every, "pieces of the image in its mask");
+}
+
+/// An image or mesh with a geometry effect in a linked opacity mask in the envelope masks where a path
+/// with the same box and effect does, in the art the canvas draws and in the art an export writes.
+#[test]
+fn effects_in_a_linked_opacity_mask_apply_before_the_bend() {
+    let mask_art = |art: &Node| {
+        let mut found = None;
+        art.walk(&mut |n| {
+            if let Some(mask) = n.extras().mask.as_ref() {
+                found = Some(Arc::clone(&mask.art));
+            }
+        });
+        found.unwrap()
+    };
+    for (envelope, kind) in kinds() {
+        let masks = |n: Node| {
+            let mut masked = Node { id: NodeId(105), ..path() };
+            masked.extras_mut().mask = Some(Box::new(OpacityMask::new(with_effects(n, &[halved()]), true)));
+            let mut doc = Document::new(400.0, 400.0);
+            let layer = doc.layers[0].id;
+            doc.insert(Some(layer), 0, enveloped(masked, kind.clone(), bending())).unwrap();
+            let only = |d: &Document| Arc::clone(&d.layers[0].children().unwrap()[0]);
+            let canvas = mask_art(&expand_live_deep_for_drawing(Some(&doc), &only(&doc)));
+            // The exporters bake the document first, which leaves the art of this mask as it is.
+            let baked = bake_document(&doc);
+            let written = baked.as_ref().unwrap_or(&doc);
+            [("canvas", canvas), ("export", mask_art(&expand_live_deep(Some(written), &only(written))))]
+        };
+        let expected = masks(path()).map(|(_, art)| shown(&art).unwrap());
+        for (object, n) in objects() {
+            for ((to, art), expected) in masks(n).into_iter().zip(expected) {
+                assert_eq!(effects_in(&art), Vec::<String>::new(), "{object}, {envelope}, {to}");
+                let bounds = shown(&art).unwrap();
+                assert!(apart(bounds, expected) < 0.5, "{object}, {envelope}, {to}: {bounds:?} and {expected:?}");
+            }
+        }
+    }
+}
+
 /// A Warp effect leaves the images uncut when the evaluation has no room for what the envelope makes
 /// of their pieces, so each image is still drawn.
 #[test]
