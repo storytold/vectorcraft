@@ -521,6 +521,41 @@ fn copies_too_far_off_take_nothing_from_a_placement_limit() {
     assert_eq!((made, left), (Some((1, 0)), 10));
 }
 
+/// Copies that are built as shapes of their own and then as one outline, past the faces or the
+/// shapes of one object, take nothing from a placement limit. Those that stay apart take their count
+/// from it once, although those of a clipping group are measured first.
+#[test]
+fn copies_built_again_as_one_outline_take_nothing_from_a_placement_limit() {
+    const LIMIT: usize = 100;
+    let fx = (INFLATE, &json!({}));
+    let copied = with(filled_square(red_to_blue()), "distort.transform", json!({"moveH": 10.0, "copies": 5}));
+    // The shapes `build` makes and what they leave of the limit.
+    let made = |build: &dyn Fn() -> usize| {
+        let mut left = LIMIT;
+        let shapes = vectorcraft_doc::live::with_placement_work(&mut left, || (build(), 0)).map(|(shapes, _)| shapes);
+        (shapes, left)
+    };
+    let (path, rule) = profile(&copied).unwrap();
+    let object = || solid_shapes(&copied, (path.clone(), rule), solid_paints(&copied), &copied.appearance.effects, fx).len();
+    let group = plain_group(20, vec![copied.clone()]);
+    let group = || solid_members(&group, "", &[], fx).unwrap().len();
+    let resolved = |n: &Node| members(&resolve_for(None, n, "", Some(fx)).unwrap(), "").unwrap().len();
+    let clip = clip_group(21, Rect::new(0.0, 0.0, 400.0, 400.0), copied.clone());
+    let copied_clip = with(with(clip.clone(), "distort.transform", json!({"moveV": 150.0, "copies": 1})), INFLATE, json!({}));
+    let (clip, copied_clip) = (|| resolved(&clip), || resolved(&copied_clip));
+    let ways: [(&str, &dyn Fn() -> usize); 4] = [("object", &object), ("group", &group), ("clip", &clip), ("copied clip", &copied_clip)];
+    for (what, build) in ways {
+        assert_eq!(made(build), (Some(6), LIMIT - 6), "{what}: apart");
+        let _limit = super::tests::FaceLimit::set(1);
+        assert_eq!(made(build), (Some(1), LIMIT), "{what}: past the faces");
+    }
+    // The copies are apart when they are met, and the objects after them pass the most shapes.
+    let mut many = vec![copied.clone()];
+    many.resize(MAX_MEMBERS, rect(1, 0.0, 0.0, 10.0, 10.0, 0.0));
+    let many = plain_group(90, many);
+    assert_eq!(made(&|| members(&many, "").unwrap().len()), (Some(MAX_MEMBERS), LIMIT), "past the shapes");
+}
+
 /// A gradient fill under another fill splits the copies only for Rotate, which draws every fill:
 /// the solids of the other effects take the top one, a solid color here.
 #[test]

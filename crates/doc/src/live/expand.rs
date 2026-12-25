@@ -1920,6 +1920,26 @@ impl RepeaterCharges {
     }
 }
 
+/// What the placement limit running here ([`with_placement_work`]) had left when this was made
+/// ([`Self::now`]), for art that is measured or made another way and not kept.
+#[derive(Clone, Copy)]
+pub struct PlacementCharges(Option<PlacementWork>);
+
+impl PlacementCharges {
+    pub fn now() -> Self {
+        Self(PLACEMENT_BUDGET.get())
+    }
+
+    /// Take back what the limit was charged since, and its refusal. The limit must be the one that was
+    /// running then, and nothing made since may be kept. One on the work ([`counts_work`]) keeps both,
+    /// as the work was done.
+    pub fn take_back(self) {
+        if !counts_work() {
+            PLACEMENT_BUDGET.set(self.0);
+        }
+    }
+}
+
 /// Reserve the nodes a live-expansion hook will generate before it allocates them.
 /// The estimate runs only during bounded placement.
 pub fn reserve_placement_work(count: impl FnOnce() -> usize) -> bool {
@@ -2192,6 +2212,28 @@ mod placement_tests {
             assert!(!without_second_charge(refusals, || reserve_placement_work(|| 1)), "the placement was refused");
             ((), 0)
         });
+    }
+
+    /// Art that is not kept takes nothing from a limit on the objects of the result, also when the
+    /// limit refused some of it. A limit on the work keeps what it took, and its refusal.
+    #[test]
+    fn art_that_is_not_kept_takes_only_from_a_limit_on_the_work() {
+        // Makes `tried` objects that are not kept, then five that are.
+        let build = |tried: usize| {
+            let charges = PlacementCharges::now();
+            let fits = reserve_placement_work(|| 3) && reserve_placement_work(|| tried - 3);
+            charges.take_back();
+            (fits, reserve_placement_work(|| 5))
+        };
+        for (tried, fits) in [(4, true), (11, false)] {
+            let mut left = 10;
+            assert_eq!(with_placement_work(&mut left, || (build(tried), 0)), Some(((fits, true), 0)), "{tried} objects not kept");
+            assert_eq!(left, 5, "{tried} objects not kept: only the five kept are charged");
+        }
+        let mut left = 10;
+        assert_eq!(with_inner_placement_work(&mut left, || (build(4), 0)), Some(((true, true), 0)));
+        assert_eq!(left, 1, "the four objects not kept are charged as well");
+        assert!(with_inner_placement_work(&mut 10, || (build(11), 0)).is_none(), "the refusal stays");
     }
 
     fn image_envelope() -> Node {

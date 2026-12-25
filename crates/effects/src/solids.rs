@@ -905,10 +905,9 @@ fn members_apart(n: &Node, label: &str, room: Room) -> Result<Vec<Profile>, Stri
         walk(n, 1.0, &[], &mut w)?;
         Ok(w.out)
     };
-    let shapes = build(room)?;
     // The objects after separate copies can take the shapes past the limit: the copies of each are
     // one outline then.
-    if shapes.len() > MAX_MEMBERS { build(room.none()) } else { Ok(shapes) }
+    carried::apart_or_whole(room, build, |made| made.as_ref().is_ok_and(|shapes| shapes.len() > MAX_MEMBERS))
 }
 
 /// Can 3D effect `id` (Revolve included, [`is_three_d`]) with parameters `p` draw `n`? Checked
