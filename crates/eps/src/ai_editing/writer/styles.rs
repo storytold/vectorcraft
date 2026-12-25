@@ -1900,16 +1900,21 @@ impl Writer<'_> {
     /// `orig`, cut short since `c` ([`Styling::Cut`]), is written again without its style. An image
     /// without its effects needs less room, so nothing is missing yet: art and images left out since
     /// then no longer count, nor do the images written without their shadows since
-    /// ([`Self::image_effects_short`]), and the warning about images goes. A definition written since
-    /// stays, and has all of its art, but the images in it that had no room for their shadows still
-    /// count. Not when one fell short, which may not be tried again. At `c`, `image_left_out` was whether
-    /// an image was left out, and `shortfalls` how often definitions fell short.
+    /// ([`Self::image_effects_short`]) and the objects written without their effects
+    /// ([`Self::effects_left_out`]), and the warnings about them go. A definition written since stays,
+    /// and has all of its art, but the images and objects in it still count. Not when one fell short,
+    /// which may not be tried again. At `c`, `image_left_out` was whether an image was left out, and
+    /// `shortfalls` how often definitions fell short.
     fn image_effects_back(&mut self, orig: &Node, c: super::Charges, image_left_out: bool, shortfalls: usize) {
         if !live_effects_image(orig) || self.shortfalls != shortfalls {
             return;
         }
         self.forget_left_out(c);
         self.image_effects_short = c.image_effects_short + (self.definition_image_effects_short - c.kept_image_effects_short);
+        self.effects_left_out = c.effects_left_out + (self.definition_effects_left_out - c.kept_effects_left_out);
+        if self.effects_left_out == 0 {
+            self.warnings.retain(|w| w != super::EFFECTS);
+        }
         if !image_left_out {
             self.image_left_out = false;
             self.warnings.retain(|w| w != super::images::IMAGE_DATA);

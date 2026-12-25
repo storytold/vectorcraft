@@ -243,6 +243,9 @@ struct Charges {
     /// [`Writer::image_effects_short`], and those of them in the definitions written.
     image_effects_short: usize,
     kept_image_effects_short: usize,
+    /// [`Writer::effects_left_out`], and those of them in the definitions written.
+    effects_left_out: usize,
+    kept_effects_left_out: usize,
     /// [`Writer::painted`], and the Repeaters written without their distortion with those of them in
     /// the definitions written.
     painted: usize,
@@ -396,6 +399,10 @@ pub(super) struct Writer<'a> {
     image_effects_short: usize,
     /// How many of those are in the pattern and symbol definitions written.
     definition_image_effects_short: usize,
+    /// How many objects were written without their effects ([`Self::effects`], [`EFFECTS`]), and how
+    /// many of them are in the pattern and symbol definitions written.
+    effects_left_out: usize,
+    definition_effects_left_out: usize,
     /// An image was left out for the limit on image data.
     image_left_out: bool,
     /// How many times a definition fell short of a limit ([`Self::shortfall`]).
@@ -855,6 +862,8 @@ impl<'a> Writer<'a> {
             definition_image_shape_bytes: 0,
             image_effects_short: 0,
             definition_image_effects_short: 0,
+            effects_left_out: 0,
+            definition_effects_left_out: 0,
             image_left_out: false,
             shortfalls: 0,
             definition_objects: 0,
@@ -1004,6 +1013,8 @@ impl<'a> Writer<'a> {
             kept_image_shape_bytes: self.definition_image_shape_bytes,
             image_effects_short: self.image_effects_short,
             kept_image_effects_short: self.definition_image_effects_short,
+            effects_left_out: self.effects_left_out,
+            kept_effects_left_out: self.definition_effects_left_out,
             painted: self.painted,
             undistorted: self.undistorted,
             kept_undistorted: self.definition_undistorted,
@@ -1077,6 +1088,7 @@ impl<'a> Writer<'a> {
         self.definition_drawn_warps = c.kept_drawn_warps + (self.drawn_warps - c.drawn_warps);
         self.definition_image_shape_bytes = c.kept_image_shape_bytes + (self.image_shape_bytes - c.image_shape_bytes);
         self.definition_image_effects_short = c.kept_image_effects_short + (self.image_effects_short - c.image_effects_short);
+        self.definition_effects_left_out = c.kept_effects_left_out + (self.effects_left_out - c.effects_left_out);
         self.definition_undistorted = c.kept_undistorted + (self.undistorted - c.undistorted);
         self.definition_freeform_patches = c.kept_freeform_patches + (c.freeform_patches - self.freeform_patches);
         self.definition_piece_stops = c.kept_piece_stops + (c.piece_stops - self.piece_stops);
@@ -1395,6 +1407,7 @@ impl<'a> Writer<'a> {
         self.hidden_effects(n);
         let items = n.appearance.items.iter().filter(|i| i.visible()).flat_map(|i| i.effects());
         if n.appearance.effects.iter().chain(items).any(|e| e.visible) {
+            self.effects_left_out += 1;
             self.warn(EFFECTS);
         }
     }
