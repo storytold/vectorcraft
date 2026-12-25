@@ -207,6 +207,8 @@ enum Found {
 
 /// What a job reports.
 enum News {
+    /// A reading found the account with this identifier on the list, or none.
+    ListHas(Option<String>),
     /// A reading found this account on the list; its balance follows.
     Listed(Who),
     /// A reading found this session in the store.
@@ -383,6 +385,8 @@ pub struct Runtime {
     from_other_app: Option<String>,
     /// Whether the shared list had an account when another part of the window first asked ([`signed_out`]).
     listed: Option<bool>,
+    /// The identifier of the account on the shared list when `account` was read.
+    listed_id: Option<String>,
     sign_in: Option<SignIn>,
     /// The person pressed Sign In elsewhere in the window: the page starts the sign-in when it is next drawn.
     sign_in_asked: bool,
@@ -420,6 +424,7 @@ impl Default for Runtime {
             focused: false,
             from_other_app: None,
             listed: None,
+            listed_id: None,
             sign_in: None,
             sign_in_asked: false,
             sign_out: None,
@@ -498,7 +503,7 @@ pub(crate) fn access(app: &VectorcraftApp) -> Access {
     }
 }
 
-/// Whether nobody is signed in, for a part of the window that shows it before the page has read the account. Then the
+/// Whether nobody is signed in, for a part of the window that shows it. Before the page has read the account, the
 /// shared list of accounts says it. The list is read once, and again after the window got the focus ([`tick`]). One that
 /// can't be read counts as nobody. That sends nothing, and the password storage asks for nothing.
 pub(crate) fn signed_out(app: &mut VectorcraftApp) -> bool {
@@ -531,9 +536,13 @@ fn remember(app: &mut VectorcraftApp, mark: String) {
 fn read(host: &ArtCraftHost, failed_before: bool, cancel: &CancelToken, report: &Reporter) -> Found {
     let (id, name) = match host.store.listed() {
         Ok(Some(listed)) => listed,
-        Ok(None) => return Found::Nobody(SignedOut::ByChoice),
+        Ok(None) => {
+            report.send(News::ListHas(None));
+            return Found::Nobody(SignedOut::ByChoice);
+        }
         Err(_) => return Found::Unread,
     };
+    report.send(News::ListHas(Some(id.clone())));
     let Some(who) = Who::new(id, &name) else { return Found::Nobody(SignedOut::NotAccepted) };
     report.send(News::Listed(who.clone()));
     if cancel.is_cancelled() {
@@ -893,6 +902,11 @@ fn ask_identity(app: &mut VectorcraftApp, nested: Option<&mut DialogHost>, ctx: 
 fn take(app: &mut VectorcraftApp, mut nested: Option<&mut DialogHost>, ctx: &Context, Update { job, news }: Update) {
     let reading = app.artcraft_account.read.as_ref().filter(|read| read.job == job).map(|read| read.asked);
     match news {
+        News::ListHas(id) => {
+            if reading.is_some() {
+                app.artcraft_account.listed_id = id;
+            }
+        }
         News::Listed(who) => {
             let runtime = &mut app.artcraft_account;
             if reading.is_some() && matches!(runtime.account, None | Some(Account::SignedOut(SignedOut::ByChoice))) {
@@ -941,6 +955,7 @@ fn take(app: &mut VectorcraftApp, mut nested: Option<&mut DialogHost>, ctx: &Con
                 runtime.sign_in = None;
             }
             runtime.from_other_app = None;
+            runtime.listed_id = Some(who.id.clone());
             runtime.shown = Some(who.id);
             // Turned off while it was being saved: the page reads it when ArtCraft is on again.
             runtime.account = app.ui.artcraft.on.then(|| Account::SignedIn(SignedIn::new(who.name, Balance::Loading)));
@@ -968,6 +983,7 @@ fn take(app: &mut VectorcraftApp, mut nested: Option<&mut DialogHost>, ctx: &Con
             runtime.failures = 0;
             runtime.last = None;
             runtime.from_other_app = None;
+            runtime.listed_id = None;
             runtime.account = Some(Account::SignedOut(SignedOut::ByChoice));
             match sign_out_dialog(app, nested, job) {
                 Some(dialog) => dialog.finish(),
@@ -1144,6 +1160,25 @@ fn clear_copied_link(app: &mut VectorcraftApp) {
     }
 }
 
+/// Forgets the account that was read when the shared list has another one now, or none: until the page reads it again,
+/// the list says whether somebody is signed in ([`access`], [`signed_out`]). An account whose password storage is locked
+/// stays, since reading it again can ask for the password. A job that runs brings its own answer.
+fn forget_if_changed(app: &mut VectorcraftApp) {
+    let Some(host) = host(app) else { return };
+    let runtime = &mut app.artcraft_account;
+    if runtime.read.is_some() || runtime.sign_in.is_some() || matches!(runtime.account, None | Some(Account::Locked(_))) {
+        return;
+    }
+    // A list that can't be read says nothing about who is signed in.
+    let Ok(listed) = host.store.listed() else { return };
+    let id = listed.map(|(id, _)| id);
+    if id != runtime.listed_id {
+        runtime.listed = Some(id.is_some());
+        runtime.listed_id = id;
+        runtime.account = None;
+    }
+}
+
 /// Once a frame: takes the jobs' news and shows it.
 pub(crate) fn tick(app: &mut VectorcraftApp, ctx: &Context) {
     if app.services.artcraft.is_none() {
@@ -1152,6 +1187,7 @@ pub(crate) fn tick(app: &mut VectorcraftApp, ctx: &Context) {
     // Another Craft app may have signed in or out while the person was there.
     if ctx.input(|i| i.events.contains(&egui::Event::WindowFocused(true))) {
         app.artcraft_account.listed = None;
+        forget_if_changed(app);
     }
     prefs_dialog::with_nested(app, |app, mut nested| {
         if nested.is_none() {

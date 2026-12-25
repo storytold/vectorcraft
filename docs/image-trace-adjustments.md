@@ -233,9 +233,10 @@ presets, Noise, the path tolerance and the smallest region that Auto Color keeps
 the picture, so they keep their meaning. The setting is stored with the trace and in presets that are saved, it
 does not turn the preset into Custom, and existing traces stay as they are.
 
-In the params of `imageTrace.make` or `imageTrace.makeAndExpand`, `"enlarge": true` asks for it. It is off when
-omitted. The reply's `enlarge` says what came of it: `used`, `tooLarge`, `photo`, `signedOut`, `refused` or
-`failed`. A command never downloads the model's file and can't sign anyone in; without either, the picture is
+In the params of `imageTrace.make` or `imageTrace.makeAndExpand`, `"enlarge": true` asks for it. Left
+out, it is off, unless the saved preset that the command names has it on; `"enlarge": false` turns that off.
+The reply's `enlarge` says what came of it: `used`, `tooLarge`, `photo`, `signedOut`, `refused` or `failed`. A
+command never downloads the model's file and can't sign anyone in; without either, the picture is
 traced at its own size. Like every command, it answers when the trace is done, and enlarging adds up to several
 seconds for a 512 × 512 picture. The web app has no AI Enlarge.
 

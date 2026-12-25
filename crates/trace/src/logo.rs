@@ -29,7 +29,7 @@ mod unmix;
 pub(crate) use bezier::{fit_cubics, tangent};
 pub(crate) use geom::{Cubic, all_within, resample_closed, resample_open, sample_cubics, smooth_closed, smooth_pinned, wide_pinned_kernel};
 pub(crate) use march::{area2 as loop_area2, link as loop_edges};
-pub(crate) use outline::{Stats, Style, fit_open, fit_outline};
+pub(crate) use outline::{Stats, Style, fit_open, fit_outline, hard_edges};
 pub(crate) use palette::parse_hex;
 pub(crate) use pipeline::trace_logo;
 pub(crate) use restore::RestoreParams;

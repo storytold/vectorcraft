@@ -3,7 +3,7 @@
 use super::field::{blur_plane, upsample};
 use super::geom::{Cubic, finite};
 use super::march::{area2, contours};
-use super::outline::{Stats, Style, fit_outline};
+use super::outline::{Stats, Style, fit_outline, hard_edges};
 use super::palette::{WHITE_MIN, auto_palette, flat_fraction, fold_tones, parse_hex, unexplained_colours};
 use super::restore::RestoreParams;
 use super::thin::{beside_strokes, thin_colours};
@@ -30,8 +30,6 @@ const SAME_COLOUR: f64 = 12.0;
 const MAX_COLOURS: usize = 10;
 /// Neighbouring colours overlap by this many working pixels so no hairline gap can open.
 const OVERLAP: f64 = 0.06;
-/// The tolerance of Paths 0, in working pixels, for an image at its own size.
-const LOOSEST_TOL: f64 = 0.04 + 0.2;
 /// A traced outline whose area (in source pixels squared) is below this paints nothing.
 const NO_AREA: f64 = 1e-6;
 
@@ -75,6 +73,7 @@ fn style(params: &TraceParams, factor: usize) -> Style {
     let pixel = (f64::from(params.enlarged_by) / factor as f64).max(1.0);
     Style {
         tol: pixel * (0.04 + 0.2 * (1.0 - paths)),
+        hard: hard_edges(pixel),
         corner_deg: 90.0 - 55.0 * corners,
         snap: params.snap_curves_to_lines,
         restore: Some(RestoreParams::default()),
@@ -571,9 +570,8 @@ pub(crate) fn trace_logo(img: &Raster, params: &TraceParams, max_anchors: usize)
     }
     let mut style = style(params, factor);
     if aliased {
-        // No anti-aliasing means the edge position is only known to about half a pixel. A tolerance that an enlarged
-        // image makes looser than that needs no more.
-        style.tol = (style.tol * 2.5).min(style.tol.max(2.5 * LOOSEST_TOL));
+        // No anti-aliasing means the edge position is only known to about half a pixel.
+        style.tol *= style.hard;
         style.circle_tol *= 1.8;
         style.line_tol *= 1.8;
         style.sigma = 0.9;
@@ -693,6 +691,20 @@ mod tests {
         assert_eq!(tol(&p.enlarged(4), 2), 2.0 * tol(&p, 1));
         // An image at its own size keeps the tolerance of the working size.
         assert_eq!(tol(&p, 2), tol(&p, 1));
+    }
+
+    #[test]
+    fn paths_counts_on_hard_edges_at_every_size() {
+        let p = crate::preset("Flat Logo").unwrap();
+        let tol = |paths: f64, size: u32, factor| {
+            let style = style(&TraceParams { paths, ..p.clone() }.enlarged(size), factor);
+            style.tol * style.hard
+        };
+        for (size, factor) in [(1, 1), (4, 1), (4, 2)] {
+            let steps = [0.0, 50.0, 65.0, 80.0, 100.0].map(|paths| tol(paths, size, factor));
+            assert!(steps.is_sorted_by(|loose, tight| loose > tight), "enlarged {size} times, averaged by {factor}: {steps:?}");
+            assert!(steps[4] >= tol(100.0, 1, 1), "no closer than at its own size: {steps:?}");
+        }
     }
 
     #[test]

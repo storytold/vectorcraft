@@ -252,6 +252,19 @@ fn a_command_asks_for_it_and_never_downloads() {
     assert_eq!(stand.asked().len(), 2);
 }
 
+/// Use ArtCraft in This App, turned off, also counts for a trace that was started before and has not come to its
+/// picture.
+#[test]
+fn a_trace_that_waits_does_not_enlarge_once_artcraft_is_off() {
+    let (mut app, stand, _news) = app(true, Does::Enlarges);
+    let (waits, _) = for_trace(&app, true).unwrap();
+    app.ui.artcraft.on = false;
+    tick(&mut app);
+    let picture = TraceImage { width: 1, height: 1, rgba: vec![0, 0, 0, 255] };
+    assert!(matches!(waits.enlarge(&picture, &|| true), Err(EnlargeFault::SignedOut)));
+    assert!(stand.asked().is_empty());
+}
+
 /// A trace that automation starts in the window is a command's, not the person's.
 #[test]
 fn automation_in_the_window_neither_turns_it_on_nor_downloads() {

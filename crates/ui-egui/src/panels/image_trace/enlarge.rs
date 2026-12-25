@@ -221,8 +221,18 @@ pub(crate) fn row_of_selection(app: &mut VectorcraftApp) -> Option<EnlargeRow> {
 fn selected(app: &mut VectorcraftApp) -> (std::sync::Arc<Target>, Value) {
     let target = target(app);
     let stored = target.stored.as_ref().filter(|_| target.is_trace).map(|stored| stored["params"].clone());
-    let params = stored.or_else(|| presets(app).presets.first().map(|preset| preset.1.clone()));
-    (target, params.unwrap_or_default())
+    let mut params = stored.or_else(|| presets(app).presets.first().map(|preset| preset.1.clone())).unwrap_or_default();
+    // While the object is traced again, the box is as that trace has it.
+    if let Some(on) = running(app, &target) {
+        params["enlarge"] = json!(on);
+    }
+    (target, params)
+}
+
+/// The setting that a person's trace of the Image Trace object `target` runs with, when it has one.
+fn running(app: &VectorcraftApp, target: &Target) -> Option<bool> {
+    let (doc, id) = target.object.filter(|_| target.is_trace)?;
+    crate::trace_runs::asked_enlarge(app, doc, id)
 }
 
 /// Shows [`row_of_selection`]. An image's setting is the preference that the Image Trace button follows. An Image Trace
@@ -239,8 +249,11 @@ pub(crate) fn show_for_selection(app: &mut VectorcraftApp, ui: &mut Ui) {
     if !target.is_trace {
         return;
     }
-    let on = if let Asked::Set(on) = asked { on } else { row.on };
-    params["enlarge"] = json!(on);
+    if let (Asked::Set(on), Some(_), Some((doc, id))) = (asked, running(app, &target), target.object) {
+        // The trace that runs starts again with the rest of its settings.
+        return crate::trace_runs::set_enlarge(app, doc, id, on);
+    }
+    params["enlarge"] = json!(if let Asked::Set(on) = asked { on } else { row.on });
     let stored = target.stored.clone().unwrap_or_default();
     // (A preset that was deleted since: the settings are complete, so they are traced over Default.)
     let name = stored["preset"].as_str().unwrap_or("Default");

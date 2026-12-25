@@ -203,12 +203,13 @@ pub(crate) fn for_trace(app: &VectorcraftApp, person: bool) -> Option<(ForTrace,
 
 /// Once a frame: takes who is signed in, and gives the engine the model for the traces that commands make.
 pub(crate) fn tick(app: &mut VectorcraftApp) {
-    if !offered(app) {
+    let offered = offered(app);
+    // A trace that waits or runs asks this too, also after ArtCraft was turned off.
+    let access = if offered { crate::artcraft_account::access(app) } else { Access::SignedOut };
+    *app.ai_enlarge.0.access.lock().unwrap_or_else(PoisonError::into_inner) = access;
+    if !offered {
         app.session.trace_enlarger = None;
-        return;
-    }
-    *app.ai_enlarge.0.access.lock().unwrap_or_else(PoisonError::into_inner) = crate::artcraft_account::access(app);
-    if app.session.trace_enlarger.is_none() {
+    } else if app.session.trace_enlarger.is_none() {
         app.session.trace_enlarger = for_trace(app, false).map(|(enlarger, _)| Arc::new(enlarger) as _);
     }
 }

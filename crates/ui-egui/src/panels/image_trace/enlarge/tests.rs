@@ -50,9 +50,30 @@ fn the_row_asks_the_shared_list_while_the_account_is_not_read() {
         assert_eq!((shown.line, shown.signed_out), (line, !listed));
         stand_in::unread(&mut app, !listed);
         assert_eq!(row_of_selection(&mut app), Some(shown), "asked once");
-        let input = egui::RawInput { events: vec![egui::Event::WindowFocused(true)], ..Default::default() };
-        egui::Context::default().run_ui(input, |ui| artcraft_account::tick(&mut app, ui.ctx())).textures_delta.clear();
+        come_back(&mut app);
         assert_eq!(row_of_selection(&mut app).unwrap().signed_out, listed, "another app signed in or out");
+    }
+}
+
+/// The person comes back to the window.
+fn come_back(app: &mut VectorcraftApp) {
+    let input = egui::RawInput { events: vec![egui::Event::WindowFocused(true)], ..Default::default() };
+    egui::Context::default().run_ui(input, |ui| artcraft_account::tick(app, ui.ctx())).textures_delta.clear();
+    ai_enlarge::tick(app);
+}
+
+/// An account that the page has read counts until another app signs in or out.
+#[test]
+fn a_sign_in_or_out_in_another_app_counts_once_the_person_is_back() {
+    for signed_in in [true, false] {
+        let (mut app, _) = app(20, !signed_in, Does::Enlarges);
+        come_back(&mut app);
+        assert_eq!(row_of_selection(&mut app).unwrap().signed_out, signed_in, "nothing changed");
+        stand_in::elsewhere(&mut app, signed_in);
+        come_back(&mut app);
+        assert_eq!(row_of_selection(&mut app).unwrap().signed_out, !signed_in);
+        let made = app.run("imageTrace.make", json!({"preset": "Default", "params": {"enlarge": true}})).unwrap();
+        assert_eq!(made["enlarge"], if signed_in { "used" } else { "signedOut" });
     }
 }
 
@@ -291,6 +312,32 @@ fn quick_actions_and_properties_have_the_row() {
             assert_eq!(stored(&panel), Value::Null, "a picture waits for Image Trace");
             assert!(stand.asked.lock().unwrap().is_empty());
         }
+    }
+}
+
+/// The box in Properties shows what the running trace of an Image Trace object was asked for, so a second press takes
+/// it back. After Cancel it is as the object has it.
+#[test]
+fn the_box_in_properties_shows_the_setting_of_the_running_trace() {
+    for cancel in [false, true] {
+        let (mut app, _) = app(20, true, Does::Takes);
+        app.run("imageTrace.make", json!({"preset": "Default", "params": {"enlarge": false}})).unwrap();
+        app.trace_runs.off_the_ui_thread = true;
+        let mut panel = Panel::new(app, properties::show);
+        assert!(!on(&panel));
+        panel.click(ROW);
+        assert!(on(&panel), "the trace runs with it");
+        if cancel {
+            crate::trace_runs::cancel_all(&mut panel.app());
+            panel.frame();
+        } else {
+            panel.click(ROW);
+        }
+        assert!(!on(&panel));
+        assert!(crate::trace_runs::wait_until_done(&mut panel.app(), GIVE_UP), "the traces end");
+        crate::trace_runs::poll(&mut panel.app());
+        panel.frame();
+        assert_eq!((&stored(&panel)["params"]["enlarge"], on(&panel)), (&json!(false), false), "cancel: {cancel}");
     }
 }
 

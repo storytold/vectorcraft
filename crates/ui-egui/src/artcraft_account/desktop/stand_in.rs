@@ -70,4 +70,10 @@ pub(crate) fn person(app: &mut VectorcraftApp, signed_in: bool) {
     } else {
         Account::SignedOut(SignedOut::ByChoice)
     });
+    app.artcraft_account.listed_id = signed_in.then(|| "user_1".into());
+}
+
+/// Another Craft app signs somebody in, or out: the shared list changes, and the window has not looked at it.
+pub(crate) fn elsewhere(app: &mut VectorcraftApp, signed_in: bool) {
+    app.services.artcraft.as_mut().unwrap().store = Arc::new(Listed(signed_in));
 }

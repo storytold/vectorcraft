@@ -1089,6 +1089,15 @@ fn an_enlarged_image_is_fitted_as_closely_as_its_own_size() {
         let p = TraceParams { paths, ..p.clone() };
         assert_eq!(tol(&p.enlarged(4)), 4.0 * tol(&p), "Paths {paths}");
     }
+    // Hard edges too, which are followed more loosely.
+    let hard = |paths: f64, size: u32| {
+        let style = TraceParams { paths, ..p.clone() }.enlarged(size).outline_style();
+        style.tol * style.hard
+    };
+    for size in [1, 2, 4] {
+        let steps = [0.0, 15.0, 30.0, 50.0, 92.0].map(|paths| hard(paths, size));
+        assert!(steps.is_sorted_by(|loose, tight| loose > tight), "enlarged {size} times: {steps:?}");
+    }
     // The stroke width is a length in every mode; Black and White keeps the rest.
     let line = preset("Outline").unwrap();
     let large = line.enlarged(4);

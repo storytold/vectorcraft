@@ -247,9 +247,9 @@ impl TraceParams {
     }
 
     /// How outlines are fitted: Paths sets how closely the curves follow the edge (0.08 px at 100,
-    /// 0.33 px at 50, 0.78 px at 0; pixels of the original in an enlarged image) and, in Black and White below 100, how long the bumps along an
-    /// edge are that are smoothed away (longer on a larger image), Corners the turn that makes a
-    /// corner (35° at 100, 90° at 0).
+    /// 0.33 px at 50, 0.78 px at 0; pixels of the original in an enlarged image) and, in Black and
+    /// White below 100, how long the bumps along an edge are that are smoothed away (longer on a
+    /// larger image), Corners the turn that makes a corner (35° at 100, 90° at 0).
     /// Straight edges are always lines; Snap Curves To Lines also straightens slightly curved ones,
     /// makes parts of circles true arcs, and makes lines within 2.5° of level or upright exactly so.
     pub(crate) fn outline_style(&self) -> logo::Style {
@@ -262,6 +262,7 @@ impl TraceParams {
         logo::Style {
             step: 0.25,
             tol,
+            hard: logo::hard_edges(pixel),
             // A looser tolerance than Paths 0 gives without an enlargement needs as much more room, or its fits would
             // count as strayed.
             max_dev: max_dev.max(max_dev * tol / LOOSEST_TOL),
