@@ -439,3 +439,151 @@ fn stale_rules_can_be_removed_individually_after_an_older_editor_extends_a_path(
     reopened.execute("object.move", &move_path).unwrap();
     assert!(kinds(&reopened).is_empty());
 }
+
+fn positions(s: &Session, p: Pick) -> Vec<Point> {
+    s.doc().unwrap().doc.node(p.node).unwrap().path_data().unwrap().subpaths[p.sub].anchors.iter().map(|a| a.p).collect()
+}
+
+#[test]
+fn reversing_and_joining_keep_the_fixed_endpoints_and_directed_dimensions() {
+    for join in [false, true] {
+        for (kind, part, value) in [
+            (Fix, Part::Object, ""),
+            (Fix, Part::Segment(0), ""),
+            (DistanceX, Part::Object, "60"),
+            (DistanceY, Part::Segment(0), "-35"),
+            (Angle, Part::Object, "55"),
+        ] {
+            let mut s = session();
+            let a = path(&mut s, "M30 90 L90 55");
+            let b = path(&mut s, "M130 140 L230 140");
+            let edge = Pick { part, ..a };
+            if kind == Angle {
+                rule(&mut s, kind, &[b, edge], value);
+            } else {
+                rule(&mut s, kind, &[edge], value);
+            }
+            let mut expected = positions(&s, a);
+            expected.reverse();
+            let second = positions(&s, b);
+            if join {
+                s.execute("path.join", &json!({"ids":[a.node,b.node],"subpaths":[0,0],"ends":["first","first"]})).unwrap();
+                expected.extend(second);
+            } else {
+                s.execute("path.reverse", &json!({"ids":[a.node]})).unwrap();
+                assert_eq!(positions(&s, b), second);
+            }
+            assert_eq!(positions(&s, a), expected, "{kind:?} {part:?}, join {join}");
+            let state = s.execute("parametric.inspect", &json!({})).unwrap();
+            assert_eq!(state["sketch"]["rules"][0]["expression"], value);
+            if kind == Fix {
+                s.execute("object.move", &json!({"ids":[a.node],"dx":5,"dy":10})).unwrap();
+                for (p, q) in positions(&s, a).iter().zip(&expected).take(2) {
+                    near(p.distance(*q), 0.);
+                }
+            } else {
+                near(state["measurements"][0].as_f64().unwrap(), value.parse().unwrap());
+            }
+        }
+    }
+}
+
+#[test]
+fn a_reversed_dimension_still_uses_its_formula_after_reopening() {
+    let mut s = session();
+    let a = path(&mut s, "M10 20 L70 20");
+    let b = path(&mut s, "M120 50 L160 90");
+    let size = |s: &mut Session, x: &str| s.execute("parametric.edit", &json!({"action":"parameter","name":"width","expression":x})).unwrap();
+    size(&mut s, "30");
+    rule(&mut s, DistanceX, &[a], "width * 2");
+    rule(&mut s, Angle, &[a, b], "45");
+    s.execute("path.reverse", &json!({"ids":[a.node,b.node]})).unwrap();
+    let mut reopened = Session::new();
+    reopened.add_document(load(&save_file(&s.doc().unwrap().doc)).unwrap(), None);
+    size(&mut reopened, "45");
+    near(num(&reopened, DistanceX, &[a]), -90.);
+    reopened.execute("path.reverse", &json!({"ids":[a.node]})).unwrap();
+    reopened.execute("parametric.edit", &json!({"action":"update","index":1,"expression":"55","reference":false})).unwrap();
+    near(num(&reopened, Angle, &[a, b]), 125.);
+    let doc = &reopened.doc().unwrap().doc;
+    let angle = &Sketch::load(doc).unwrap().rules[1];
+    near(angle.measure(doc).unwrap(), 55.);
+    let Some(display::Guide::Angular { a: start, b: end, c, d }) = angle.guide(doc) else { panic!("missing angle guide") };
+    near((end - start).cross(d - c).atan2((end - start).dot(d - c)).to_degrees().abs(), 55.);
+}
+
+#[test]
+fn join_within_one_node_keeps_both_segments_when_the_lower_subpath_is_removed() {
+    let mut s = session();
+    let a = path(&mut s, "M30 80 L90 50 M150 20 L210 45");
+    let first = Pick { part: Part::Segment(0), ..a };
+    let second = Pick { sub: 1, ..first };
+    rule(&mut s, DistanceX, &[first], "60");
+    rule(&mut s, Fix, &[second], "");
+    let mut expected = positions(&s, second);
+    expected.reverse();
+    expected.extend(positions(&s, first).into_iter().rev());
+    s.execute("path.join", &json!({"ids":[a.node,a.node],"subpaths":[1,0],"ends":["first","last"]})).unwrap();
+    assert_eq!(positions(&s, a), expected);
+    near(s.execute("parametric.inspect", &json!({})).unwrap()["measurements"][0].as_f64().unwrap(), 60.);
+}
+
+#[test]
+fn making_a_compound_path_keeps_the_fixed_contour_and_anchor_on_the_hole() {
+    let mut s = session();
+    let outer = path(&mut s, "M0 0 H200 V200 H0 Z");
+    let inner = path(&mut s, "M20 20 H90 V90 H20 Z");
+    rule(&mut s, Fix, &[inner], "");
+    rule(&mut s, Fix, &[anchor(inner, 0)], "");
+    let mut expected = positions(&s, inner);
+    expected.reverse();
+    s.execute("select.set", &json!({"ids":[outer.node,inner.node]})).unwrap();
+    s.execute("object.compoundPath.make", &json!({})).unwrap();
+    assert_eq!(positions(&s, inner), expected);
+    let doc = &s.doc().unwrap().doc;
+    let rules = Sketch::load(doc).unwrap().rules;
+    assert_eq!(location(doc, rules[1].picks[0]), expected.last().copied());
+}
+
+#[test]
+fn two_unsatisfied_rules_with_valid_topology_can_be_removed_one_at_a_time() {
+    let mut s = session();
+    let a = path(&mut s, "M20 0 L80 40");
+    let mut old = (*s.doc().unwrap().doc).clone();
+    rule(&mut s, Horizontal, &[a], "");
+    rule(&mut s, DistanceX, &[a], "100");
+    old.unknown.insert(KEY.into(), s.doc().unwrap().doc.unknown[KEY].clone());
+    let mut reopened = Session::new();
+    reopened.add_document(load(&save_file(&old)).unwrap(), None);
+    let before = positions(&reopened, a);
+    for remaining in [1, 0] {
+        let doc = &reopened.doc().unwrap().doc;
+        let sketch = Sketch::load(doc).unwrap();
+        assert!(sketch.rules.iter().all(|r| r.matches_topology(doc)));
+        assert!(solve::validate(doc, &sketch).is_err());
+        reopened.execute("parametric.edit", &json!({"action":"remove","index":0})).unwrap();
+        assert_eq!(kinds(&reopened).len(), remaining);
+        assert_eq!(positions(&reopened, a), before);
+    }
+}
+
+#[test]
+fn a_fixed_polyline_keeps_its_original_spans_through_a_join_and_reversal() {
+    let mut s = session();
+    let a = path(&mut s, "M10 20 L50 30 L100 80");
+    let b = path(&mut s, "M150 50 L200 60");
+    rule(&mut s, Fix, &[a], "");
+    let fixed = positions(&s, a);
+    let mut expected = positions(&s, b);
+    expected.reverse();
+    expected.extend_from_slice(&fixed);
+    s.execute("path.join", &json!({"ids":[a.node,b.node],"subpaths":[0,0],"ends":["first","first"]})).unwrap();
+    s.execute("path.reverse", &json!({"ids":[a.node]})).unwrap();
+    assert_eq!(positions(&s, a), expected);
+    s.execute("object.move", &json!({"ids":[a.node],"dx":20,"dy":10})).unwrap();
+    let after = positions(&s, a);
+    assert_ne!(after[0], expected[0]);
+    for (a, b) in after[2..].iter().zip(fixed) {
+        near(a.distance(b), 0.);
+    }
+}

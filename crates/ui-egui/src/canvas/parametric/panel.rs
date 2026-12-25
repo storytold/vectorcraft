@@ -73,7 +73,7 @@ pub(super) fn inline_dimension(app: &mut VectorcraftApp, ui: &mut Ui, space: &Ca
     let bounds = space.view.rect;
     if let Some(anchor) = model::label_point(doc, &ed.picks) {
         let cutout = Rect::from_center_size(at, vec2(122., 30.));
-        measurements::paint(&ui.painter().with_clip_rect(bounds), space, doc, ed.kind, &ed.picks, space.view.to_screen(anchor), cutout);
+        measurements::paint(&ui.painter().with_clip_rect(bounds), space, ed.guide(doc, sketch), space.view.to_screen(anchor), cutout);
     }
     let mut save = false;
     let mut cancel = false;

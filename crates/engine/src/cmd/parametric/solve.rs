@@ -1,6 +1,6 @@
 //! Damped least-squares projection in artwork space. Only features referenced
 //! by a rule are adjustable. All trial documents stay inside Session::edit.
-use super::{Document, Feature, Kind, Part, Pick, Point, Result, Rule, Shape, Sketch, allowed, err, expr, features, geometry};
+use super::{Document, Feature, Kind, Part, Pick, Point, Result, Rule, Shape, Sketch, allowed, err, expr, geometry};
 use Kind::*;
 use craft_geom::{Affine, Vec2, kurbo::ParamCurveArclen};
 use std::collections::BTreeSet;
@@ -403,6 +403,14 @@ fn variables(doc: &Document, before: Option<&Document>, active: &[(&Rule, f64)],
                     _ => indices.extend((0..n).map(|i| (p.sub, i))),
                 }
             }
+            for (r, _) in active {
+                if r.fixed_spans() > 1
+                    && let [Pick { node, sub, part: Part::Segment(start) }] = r.picks.as_slice()
+                    && *node == id
+                {
+                    indices.extend((*start..=*start + r.fixed_spans()).map(|i| (*sub, i % path.subpaths[*sub].anchors.len())));
+                }
+            }
             for (s, i) in indices {
                 let a = &path.subpaths[s].anchors[i];
                 let prev = old.and_then(|p| p.subpaths.get(s)).and_then(|sp| sp.anchors.get(i));
@@ -442,7 +450,7 @@ fn variables(doc: &Document, before: Option<&Document>, active: &[(&Rule, f64)],
 fn errors(doc: &Document, active: &[(&Rule, f64)]) -> Result<Vec<f64>> {
     let mut out = vec![];
     for &(r, t) in active {
-        let g = features(doc, &r.picks)?;
+        let g = r.features(doc)?;
         if !allowed(r.kind, &g) {
             return Err(err("Remove the incompatible constraint before changing the shape type."));
         }
@@ -517,7 +525,7 @@ fn orient(doc: &mut Document, r: &Rule, values: &expr::Values) -> Result<()> {
     if r.reference || !matches!(r.kind, Horizontal | Vertical | Parallel | Perpendicular | Angle | Collinear) {
         return Ok(());
     }
-    let g = features(doc, &r.picks)?;
+    let g = r.features(doc)?;
     if !allowed(r.kind, &g) || g.iter().any(|f| f.shape != Shape::Line) {
         return Ok(());
     }
@@ -532,6 +540,7 @@ fn orient(doc: &mut Document, r: &Rule, values: &expr::Values) -> Result<()> {
     }
     let i = if let Part::Segment(i) = part { i } else { 0 };
     let j = (i + 1) % path.subpaths[sub].anchors.len();
+    let (i, j) = if r.turned & (1 << index) != 0 { (j, i) } else { (i, j) };
     let line = &g[index];
     let length = line.a.distance(line.b);
     let dir = direction(line)?;
@@ -589,7 +598,7 @@ fn evaluate<'a>(doc: &Document, sketch: &'a Sketch, vars: &expr::Values) -> Resu
         if !r.matches_topology(doc) {
             return Err(err("Remove the affected rules in Parametric Relations before changing the path structure."));
         }
-        let geo = features(doc, &r.picks)?;
+        let geo = r.features(doc)?;
         if !allowed(r.kind, &geo) {
             return Err(err("Choose compatible geometry or release the affected constraints."));
         }

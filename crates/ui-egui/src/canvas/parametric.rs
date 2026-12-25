@@ -64,6 +64,13 @@ enum Stage {
 }
 
 impl Editor {
+    fn guide(&self, doc: &Document, sketch: &Sketch) -> Option<model::display::Guide> {
+        match self.index {
+            Some(i) => sketch.rules.get(i)?.guide(doc),
+            None => model::display::guide(doc, self.kind, &self.picks),
+        }
+    }
+
     fn submit(&mut self, app: &mut VectorcraftApp, position: Option<craft_geom::Point>) -> bool {
         let args = if let Some(index) = self.index {
             json!({"action":"update","index":index,"expression":self.field,"reference":self.reference})
@@ -632,7 +639,7 @@ pub(super) fn intercept(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpa
                     start(app, k, picks, None);
                 }
             } else {
-                app.sketch.error = "Choose another compatible edge or point.".into()
+                app.sketch.error = tl!("Choose another compatible edge or point.").into()
             }
         } else if select
             && !cmd
@@ -685,7 +692,7 @@ fn names(picks: &[Pick]) -> String {
 }
 fn formatted(doc: &Document, sketch: &Sketch, r: &model::Rule) -> String {
     let title = r.kind.title(doc, &r.picks);
-    let Ok(v) = model::measure(doc, r.kind, &r.picks) else { return title.to_string() };
+    let Ok(v) = r.measure(doc) else { return title.to_string() };
     let label = model::display::number(sketch, r.kind, &r.expression, Some(v), r.reference);
     format!("{title}  {label}")
 }
@@ -721,7 +728,7 @@ fn draw_labels(app: &mut VectorcraftApp, ui: &Ui, space: &CanvasSpace, doc: &Doc
         {
             at = space.view.to_screen(p + craft_geom::Vec2::new(offset[0], offset[1])) - vec2(0., 28.) + (now - from)
         }
-        let Ok(measured) = model::measure(doc, r.kind, &r.picks) else { continue };
+        let Ok(measured) = r.measure(doc) else { continue };
         let value = model::display::number(sketch, r.kind, &r.expression, Some(measured), r.reference);
         let galley = painter.layout_no_wrap(value, egui::FontId::proportional(14.), text);
         let mut rect = Rect::from_center_size(at, galley.size() + vec2(10., 5.));
@@ -733,7 +740,7 @@ fn draw_labels(app: &mut VectorcraftApp, ui: &Ui, space: &CanvasSpace, doc: &Doc
         if !space.view.rect.intersects(rect) {
             continue;
         }
-        measurements::paint(&painter, space, doc, r.kind, &r.picks, anchor, rect);
+        measurements::paint(&painter, space, r.guide(doc), anchor, rect);
         measurements::number(&painter, rect.center(), galley);
         labels.push((rect, i));
     }
@@ -761,11 +768,18 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace, c
         && ui.ctx().layer_id_at(at).is_none_or(|layer| layer == ui.layer_id())
     {
         let painter = ui.painter().with_clip_rect(bounds);
-        let actual = if ed.reference { model::measure(&doc, ed.kind, &ed.picks).ok() } else { None };
+        let actual = if ed.reference {
+            match ed.index.and_then(|i| sketch.rules.get(i)) {
+                Some(rule) => rule.measure(&doc).ok(),
+                None => model::measure(&doc, ed.kind, &ed.picks).ok(),
+            }
+        } else {
+            None
+        };
         let value = model::display::number(&sketch, ed.kind, &ed.field, actual, ed.reference);
         let galley = painter.layout_no_wrap(value, egui::FontId::proportional(14.), measurements::INK);
         let rect = Rect::from_center_size(at, galley.size() + vec2(10., 5.));
-        measurements::paint(&painter, space, &doc, ed.kind, &ed.picks, space.view.to_screen(p), rect);
+        measurements::paint(&painter, space, ed.guide(&doc, &sketch), space.view.to_screen(p), rect);
         measurements::number(&painter, at, galley);
     }
     if let Some(tool) = app.sketch.dimension {
@@ -786,9 +800,12 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace, c
             .movable(false)
             .show(ui.ctx(), |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    ui.label(format!("{}   ·   Click the next feature   ·   Esc cancels", kind.label()));
+                    use craft::ui::{contract::Show as _, display::Text};
+                    let name = tl!(kind.label());
+                    let hint = tl!("Click the next feature   ·   Esc cancels");
+                    Text::new(format!("{name}   ·   {hint}")).show(ui);
                     if !app.sketch.error.is_empty() {
-                        ui.label(&app.sketch.error);
+                        Text::new(app.sketch.error.clone()).show(ui);
                     }
                 });
             });

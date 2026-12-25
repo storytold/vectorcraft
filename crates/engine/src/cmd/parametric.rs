@@ -151,6 +151,10 @@ pub struct Rule {
     fixed: Vec<f64>,
     #[serde(default)]
     topology: Vec<usize>,
+    // Bits identify directed picks that now run opposite to the authored dimension.
+    // Keep the formula unchanged, including references to named parameters.
+    #[serde(default)]
+    turned: u8,
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Sketch {
@@ -160,6 +164,35 @@ pub struct Sketch {
     pub parameters: BTreeMap<String, String>,
 }
 impl Rule {
+    // A fixed path joined to another path still fixes exactly its original
+    // spans, starting at the remapped segment. Keep a single removable rule.
+    fn fixed_spans(&self) -> usize {
+        if self.kind == Fix { self.fixed.len().saturating_sub(8) / 8 } else { 0 }
+    }
+
+    fn features(&self, doc: &Document) -> Result<Vec<Feature>> {
+        if let [p] = self.picks.as_slice()
+            && matches!(p.part, Part::Segment(_))
+            && self.fixed_spans() > 1
+        {
+            return Ok(vec![geometry::read_spans(doc, *p, self.fixed_spans())?]);
+        }
+        let mut g = features(doc, &self.picks)?;
+        for (i, f) in g.iter_mut().enumerate() {
+            if self.turned & (1 << i) != 0 {
+                std::mem::swap(&mut f.a, &mut f.b);
+            }
+        }
+        Ok(g)
+    }
+    /// Measure the same directed ends as when the dimension was made.
+    pub fn measure(&self, doc: &Document) -> Result<f64> {
+        measured(self.kind, &self.features(doc)?)
+    }
+    pub fn guide(&self, doc: &Document) -> Option<display::Guide> {
+        display::from_features(self.kind, &self.features(doc).ok()?)
+    }
+
     pub fn matches_topology(&self, doc: &Document) -> bool {
         self.picks.len() == self.topology.len()
             && self.picks.iter().zip(&self.topology).all(|(&pick, &stamp)| geometry::topology(doc, pick).ok() == Some(stamp))
@@ -249,11 +282,13 @@ pub fn choices(doc: &Document, picks: &[Pick]) -> Vec<Kind> {
     Kind::ALL.iter().copied().filter(|&kind| allowed(kind, &geo)).collect()
 }
 pub fn measure(doc: &Document, kind: Kind, picks: &[Pick]) -> Result<f64> {
-    let geo = features(doc, picks)?;
-    if !kind.dimension() || !allowed(kind, &geo) {
+    measured(kind, &features(doc, picks)?)
+}
+fn measured(kind: Kind, geo: &[Feature]) -> Result<f64> {
+    if !kind.dimension() || !allowed(kind, geo) {
         return Err(err("Choose compatible geometry for this dimension."));
     }
-    solve::measure(kind, &geo)
+    solve::measure(kind, geo)
 }
 pub fn label_point(doc: &Document, picks: &[Pick]) -> Option<Point> {
     let mut sum = Point::ZERO;
@@ -266,7 +301,7 @@ fn inspect(s: &mut Session, _: &Value) -> Result<Value> {
     let st = s.doc()?;
     let sketch = Sketch::load(&st.doc)?;
     let picks = selection(&st.selection);
-    let measurements: Vec<_> = sketch.rules.iter().map(|r| measure(&st.doc, r.kind, &r.picks).ok()).collect();
+    let measurements: Vec<_> = sketch.rules.iter().map(|r| r.measure(&st.doc).ok()).collect();
     Ok(json!({"sketch":sketch,"selection":picks,"choices":choices(&st.doc,&picks),"measurements":measurements,"values":sketch.values()?}))
 }
 
@@ -343,7 +378,7 @@ fn command(s: &mut Session, p: &Value) -> Result<Value> {
                 let fixed = if kind == Fix { geo[0].coordinates() } else { vec![] };
                 let topology = picks.iter().map(|p| geometry::topology(doc, *p)).collect::<Result<_>>()?;
                 changed = Some(sketch.rules.len());
-                sketch.rules.push(Rule { kind, picks, expression, reference, offset, fixed, topology });
+                sketch.rules.push(Rule { kind, picks, expression, reference, offset, fixed, topology, turned: 0 });
             }
             Edit::Update { index, expression, reference } => {
                 let r = sketch.rules.get_mut(index).ok_or_else(missing)?;
@@ -423,12 +458,22 @@ impl Sketch {
         self.rules.iter().flat_map(|r| &r.picks).any(|p| doc.node(p.node) != before.node(p.node))
     }
 
+    // Recovery in an older file may take several removals. Only skip validation
+    // when deleting a rule left every other rule, parameter and picked node intact.
+    fn only_removed_rule(&self, before: &Document, doc: &Document) -> bool {
+        let Ok(mut old) = Sketch::load(before) else { return false };
+        if old.rules.len() != self.rules.len() + 1 || old.parameters != self.parameters || old.geometry_changed(before, doc) {
+            return false;
+        }
+        let index = old.rules.iter().zip(&self.rules).position(|(a, b)| a != b).unwrap_or(self.rules.len());
+        old.rules.remove(index);
+        old.rules == self.rules
+    }
+
     // Dependent artwork can move after the solve. Refuse conflicts here:
     // moving that geometry again would leave the bindings out of date.
     pub(crate) fn validate_refresh(&self, before: &Document, doc: &Document) -> Result<()> {
-        if self.geometry_changed(before, doc)
-            || (doc.unknown.get(KEY) != before.unknown.get(KEY) && self.rules.iter().all(|r| r.matches_topology(doc)))
-        {
+        if self.geometry_changed(before, doc) || (doc.unknown.get(KEY) != before.unknown.get(KEY) && !self.only_removed_rule(before, doc)) {
             solve::validate(doc, self)?;
         }
         Ok(())

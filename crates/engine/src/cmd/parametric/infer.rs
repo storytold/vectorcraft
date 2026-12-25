@@ -215,7 +215,7 @@ fn candidate(doc: &Document, id: NodeId, sub: usize, hint: &Value) -> Option<Rul
         return None;
     }
     let topology = picks.iter().map(|p| geometry::topology(doc, *p)).collect::<Result<Vec<_>>>().ok()?;
-    let rule = Rule { kind, picks, topology, expression: String::new(), reference: false, fixed: vec![], offset: [0.; 2] };
+    let rule = Rule { kind, picks, topology, turned: 0, expression: String::new(), reference: false, fixed: vec![], offset: [0.; 2] };
     let mut errors = vec![];
     solve::residual(&rule, &g, 0., &mut errors).ok()?;
     errors.iter().all(|x| x.abs() < 1e-6).then_some(rule)
@@ -223,8 +223,13 @@ fn candidate(doc: &Document, id: NodeId, sub: usize, hint: &Value) -> Option<Rul
 
 // Keep references attached to the same physical features when the Pen
 // continues from the first endpoint or joins a second path.
-fn reverse_part(part: Part, stamp: usize) -> Part {
+fn reverse_part(part: Part, stamp: usize, fixed_spans: usize) -> Part {
     let n = stamp / 2;
+    // The last segment of a fixed run becomes its first.
+    let part = match part {
+        Part::Segment(i) if fixed_spans > 1 => Part::Segment(i.saturating_add(fixed_spans - 1)),
+        _ => part,
+    };
     match part {
         Part::Anchor(i) if i < n => Part::Anchor(n - 1 - i),
         Part::Segment(i) if stamp % 2 == 1 && i < n && n >= 2 => Part::Segment((2 * n - 2 - i) % n),
@@ -233,16 +238,54 @@ fn reverse_part(part: Part, stamp: usize) -> Part {
     }
 }
 
-fn remap(doc: &mut Document, mut visit: impl FnMut(&mut Pick, &mut usize) -> Result<()>) -> Result<()> {
+// A reversal exchanges both ends of every cubic, including its handles. In a
+// closed contour the closing span stays last. Check against the saved target
+// before refreshing derived data (a live shape may now be a plain path).
+fn reverse_fixed(doc: &Document, pick: Pick, stamp: usize, fixed: &mut Vec<f64>, spans: usize) -> Result<()> {
+    let feature = geometry::read_spans(doc, pick, spans)?;
+    let mut coords = feature.coordinates();
+    let stale = || super::err("Release Fix before changing the fixed path.");
+    if fixed.len() != coords.len() {
+        return Err(stale());
+    }
+    // Feature::coordinates stores the derived header, then four (x,y) pairs per span.
+    let spans = &mut fixed[8..];
+    if spans.is_empty() {
+        return Ok(());
+    }
+    spans.as_chunks_mut::<2>().0.reverse();
+    if pick.part == Part::Object && stamp % 2 == 1 {
+        spans.rotate_left(8);
+    }
+    if spans.iter().zip(&coords[8..]).any(|(a, b)| (a - b).abs() > 1e-6) {
+        return Err(stale());
+    }
+    coords[8..].copy_from_slice(spans);
+    *fixed = coords;
+    Ok(())
+}
+
+fn remap(doc: &mut Document, mut visit: impl FnMut(&mut Pick, &mut usize, usize) -> Result<bool>) -> Result<()> {
     if !Sketch::present(doc) {
         return Ok(());
     }
     let Ok(mut sketch) = Sketch::load(doc) else { return Ok(()) };
     let mut changed = false;
     for r in &mut sketch.rules {
-        for (pick, stamp) in r.picks.iter_mut().zip(&mut r.topology) {
+        let spans = r.fixed_spans();
+        let directed = r.kind == Angle || (matches!(r.kind, DistanceX | DistanceY) && r.picks.len() == 1);
+        for (i, (pick, stamp)) in r.picks.iter_mut().zip(&mut r.topology).enumerate() {
             let before = (*pick, *stamp);
-            visit(pick, stamp)?;
+            let turn = visit(pick, stamp, spans)?;
+            if turn && matches!(pick.part, Part::Object | Part::Segment(_)) {
+                if r.kind == Fix {
+                    reverse_fixed(doc, *pick, *stamp, &mut r.fixed, spans)?;
+                    changed = true;
+                } else if directed {
+                    r.turned ^= 1 << i;
+                    changed = true;
+                }
+            }
             changed |= before != (*pick, *stamp);
         }
     }
@@ -253,11 +296,12 @@ fn remap(doc: &mut Document, mut visit: impl FnMut(&mut Pick, &mut usize) -> Res
     sketch.save(doc)
 }
 pub(crate) fn reversed(doc: &mut Document, turned: &std::collections::BTreeMap<NodeId, Vec<bool>>) -> Result<()> {
-    remap(doc, |p, stamp| {
-        if turned.get(&p.node).and_then(|flip| flip.get(p.sub)) == Some(&true) {
-            p.part = reverse_part(p.part, *stamp)
+    remap(doc, |p, stamp, spans| {
+        let turn = turned.get(&p.node).and_then(|flip| flip.get(p.sub)) == Some(&true);
+        if turn {
+            p.part = reverse_part(p.part, *stamp, spans)
         }
-        Ok(())
+        Ok(turn)
     })
 }
 pub(crate) fn joined(
@@ -270,8 +314,9 @@ pub(crate) fn joined(
     if !Sketch::present(doc) {
         return Ok(());
     }
-    let joined_stamp = geometry::topology(doc, Pick { node: a, sub: sa, part: Part::Object })?;
-    remap(doc, |p, stamp| {
+    let joined_sub = sa - usize::from(a == b && sb < sa);
+    let joined_stamp = geometry::topology(doc, Pick { node: a, sub: joined_sub, part: Part::Object })?;
+    remap(doc, |p, stamp, spans| {
         let (turn, shift, count) = if (p.node, p.sub) == (a, sa) {
             (ra, 0, counts[0])
         } else if (p.node, p.sub) == (b, sb) {
@@ -280,21 +325,21 @@ pub(crate) fn joined(
             if p.node == b && p.sub > sb {
                 p.sub -= 1;
             }
-            return Ok(());
+            return Ok(false);
         };
         if *stamp != count * 2 {
             return Err(super::err("Remove the stale rule before joining these paths."));
         }
-        let part = if p.part == Part::Object && *stamp == 4 { Part::Segment(0) } else { p.part };
-        p.part = match if turn { reverse_part(part, *stamp) } else { part } {
+        let part = if p.part == Part::Object && (*stamp == 4 || spans > 1 && spans == count.saturating_sub(1)) { Part::Segment(0) } else { p.part };
+        p.part = match if turn { reverse_part(part, *stamp, spans) } else { part } {
             Part::Anchor(i) if i < count => Part::Anchor(i + shift),
             Part::Segment(i) if i < count.saturating_sub(1) => Part::Segment(i + shift),
             _ => return Err(super::err("Release the whole-path relation before joining these paths.")),
         };
         *stamp = joined_stamp;
         p.node = a;
-        p.sub = sa;
-        Ok(())
+        p.sub = joined_sub;
+        Ok(turn)
     })
 }
 

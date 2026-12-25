@@ -1,6 +1,6 @@
 //! Dimension marks live only in the editor. Projection and extension lines
 //! move with the text. The ends that are measured stay on the geometry.
-use super::{CanvasSpace, DistanceToLine, Document, DoubledDistance, Kind, Pick, Pos2, ProfileFirst, ProfileSecond, Rect, model, vec2};
+use super::{CanvasSpace, DistanceToLine, Document, DoubledDistance, Pos2, ProfileFirst, ProfileSecond, Rect, model, vec2};
 use egui::{Color32, Painter, Stroke};
 use model::display::Guide;
 
@@ -152,11 +152,11 @@ impl Pen<'_> {
     }
 }
 
-pub(super) fn paint(p: &Painter, space: &CanvasSpace, doc: &Document, kind: Kind, picks: &[Pick], anchor: Pos2, rect: Rect) {
+pub(super) fn paint(p: &Painter, space: &CanvasSpace, guide: Option<Guide>, anchor: Pos2, rect: Rect) {
     let at = rect.center();
     let pen = Pen(p, rect);
     let screen = |p| space.view.to_screen(p);
-    match model::display::guide(doc, kind, picks) {
+    match guide {
         Some(Guide::Linear { a, b, axis }) => pen.span(at, screen(a), screen(b), screen(a + axis * 100.) - screen(a)),
         Some(Guide::Radial { center, radius, diameter }) => {
             let c = screen(center);
@@ -187,7 +187,7 @@ pub(super) fn paint(p: &Painter, space: &CanvasSpace, doc: &Document, kind: Kind
 }
 pub(super) fn default_center(space: &CanvasSpace, doc: &Document, r: &model::Rule, anchor: Pos2) -> Pos2 {
     let screen = |p| space.view.to_screen(p);
-    if let Some(Guide::Linear { a, b, axis }) = model::display::guide(doc, r.kind, &r.picks) {
+    if let Some(Guide::Linear { a, b, axis }) = r.guide(doc) {
         let v = (screen(a + axis * 100.) - screen(a)).normalized();
         let n = vec2(v.y, -v.x);
         let a = screen(a);

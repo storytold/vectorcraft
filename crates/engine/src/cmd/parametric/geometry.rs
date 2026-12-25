@@ -68,6 +68,10 @@ pub(super) fn topology(doc: &Document, p: Pick) -> Result<usize> {
     Ok(2 * sub.anchors.len() + usize::from(sub.closed))
 }
 pub(super) fn read(doc: &Document, p: Pick) -> Result<Feature> {
+    read_spans(doc, p, 1)
+}
+
+pub(super) fn read_spans(doc: &Document, p: Pick, spans: usize) -> Result<Feature> {
     let node = doc.node(p.node).ok_or_else(missing)?;
     let NodeKind::Path { path, live, .. } = &node.kind else { return Err(missing()) };
     let sub = path.subpaths.get(p.sub).ok_or_else(missing)?;
@@ -90,7 +94,7 @@ pub(super) fn read(doc: &Document, p: Pick) -> Result<Feature> {
         return Ok(g);
     }
     let range = match p.part {
-        Part::Segment(i) if i < count => i..i + 1,
+        Part::Segment(i) if (1..=512).contains(&spans) && spans <= count.saturating_sub(i) => i..i + spans,
         Part::Object if path.subpaths.len() == 1 && count <= 512 => 0..count,
         _ => return Err(err("Choose an individual segment on a compound or complex path.")),
     };

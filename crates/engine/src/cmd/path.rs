@@ -1663,6 +1663,7 @@ fn join_subpaths_in_node(d: &mut Document, id: NodeId, (sa, sb): (usize, usize),
     let path = path_mut(d, id)?;
     let mut x = path.subpaths.get(sa).cloned().ok_or_else(|| EngineError::Other("join needs open paths".into()))?;
     let mut y = path.subpaths.get(sb).cloned().ok_or_else(|| EngineError::Other("join needs open paths".into()))?;
+    let counts = [x.anchors.len(), y.anchors.len()];
     if x.closed || y.closed {
         return Err(EngineError::Other("join needs open paths".into()));
     }
@@ -1681,6 +1682,7 @@ fn join_subpaths_in_node(d: &mut Document, id: NodeId, (sa, sb): (usize, usize),
             l.h_out = first.h_out;
         }
     }
+    let offset = x.anchors.len() - usize::from(y.anchors.len() < counts[1]);
     x.anchors.extend(y.anchors);
     if let Some(smooth) = join_kind {
         join_point(&mut x, junction, smooth);
@@ -1696,7 +1698,7 @@ fn join_subpaths_in_node(d: &mut Document, id: NodeId, (sa, sb): (usize, usize),
         }
         path.subpaths.remove(sb);
     }
-    Ok(())
+    super::parametric::infer::joined(d, (id, sa, rx), (id, sb, ry), offset, counts)
 }
 
 /// Join open paths into a single path, or close an open path, preserving compound path structure.

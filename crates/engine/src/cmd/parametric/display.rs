@@ -17,8 +17,11 @@ pub fn segment(doc: &Document, pick: Pick) -> Option<(Point, Point)> {
 }
 
 pub fn guide(doc: &Document, kind: Kind, picks: &[Pick]) -> Option<Guide> {
-    let g = features(doc, picks).ok()?;
-    if !kind.dimension() || !allowed(kind, &g) {
+    from_features(kind, &features(doc, picks).ok()?)
+}
+
+pub(super) fn from_features(kind: Kind, g: &[super::Feature]) -> Option<Guide> {
+    if !kind.dimension() || !allowed(kind, g) {
         return None;
     }
     let f = &g[0];
@@ -32,7 +35,7 @@ pub fn guide(doc: &Document, kind: Kind, picks: &[Pick]) -> Option<Guide> {
     };
     match kind {
         Distance | DistanceX | DistanceY => {
-            let (a, b) = solve::pair(&g);
+            let (a, b) = solve::pair(g);
             let axis = match kind {
                 DistanceX => Vec2::new(1., 0.),
                 DistanceY => Vec2::new(0., 1.),
@@ -41,7 +44,7 @@ pub fn guide(doc: &Document, kind: Kind, picks: &[Pick]) -> Option<Guide> {
             span(a, b, axis)
         }
         DistanceToLine | DoubledDistance => {
-            let (line, other) = solve::line_other(&g);
+            let (line, other) = solve::line_other(g);
             let p = other.center;
             let foot = project(p, line.a, line.b);
             let from = if kind == DoubledDistance { foot + (foot - p) } else { foot };
