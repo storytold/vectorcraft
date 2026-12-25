@@ -258,6 +258,8 @@ fn language_tags_are_read_as_type_stores_them() {
         ("en", None),
         ("en-AU", Some("en-AU")),
         (" TR ", Some("tr")),
+        ("EL", Some("el")),
+        ("Uk", Some("uk")),
         ("fr-CA", Some("fr-CA")),
         ("x-unknown", Some("x-unknown")),
         (longest, Some(longest)),

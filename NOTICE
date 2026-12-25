@@ -164,14 +164,21 @@ Copyright (C) 2016 Santhosh Thottingal, used under the MIT license option.
 Original copyright and full license notices are preserved in each hyph-*.tex file.
 Source: hyphenation/tex-hyphen, commit 5684c0f51c0b81133db2efbe60a408b4155a3ff5.
 
-French, Spanish, Dutch, Danish and Finnish hyphenation patterns (crates/text/patterns/), from the
-same commit, unmodified, under the MIT License (for Danish, the selected option):
+French, Spanish, Dutch, Danish, Finnish, Estonian, Lithuanian, Slovak, Slovenian, Greek and Ukrainian
+hyphenation patterns (crates/text/patterns/), from the same commit, unmodified, under the MIT License
+(for Danish, Estonian, Slovenian, Greek and Ukrainian, the selected option):
 
 hyph-fr.tex: Copyright (C) 1994-2002 Daniel Flipo, Bernard Gaulle, 2016 Arthur Reutenauer
 hyph-es.tex: Copyright (C) 1993, 1997 Javier Bezos, 2001-2019 Javier Bezos, CervanTeX
 hyph-nl.tex: Copyright (C) 1996 Piet Tutelaers
 hyph-da.tex: Copyright (C) 1994 Frank Jensen
 hyph-fi-x-school.tex: Copyright (C) 2020 Teemu Likonen, Arthur Rosendahl
+hyph-et.tex: Copyright (C) 2004-2015 Enn Saar
+hyph-lt.tex: Copyright (C) 1992 Sigitas Tolušis, Yannis Haralambous
+hyph-sk.tex: Copyright (C) 1992 Jana Chlebíková
+hyph-sl.tex: Copyright (C) 1990 Matjaž Vrečko
+hyph-el-monoton.tex: Copyright (C) 2008-2011 Dimitrios Filippou
+hyph-uk.tex: Copyright (C) 1998-2001 Maksym Polyakov
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
 

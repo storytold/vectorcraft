@@ -1304,6 +1304,12 @@ fn bundled_language_runs_hyphenate_with_both_composers() {
         ("nl", "De arbeidsongeschiktheidsverzekering betaalt."),
         ("da", "En speciallægepraksisplanlægning begynder."),
         ("fi", "Se kansainvälistymissuunnitelma alkaa."),
+        ("et", "Uus raamatukoguhoidjatele mõeldud."),
+        ("lt", "Tai nebeprisikiškiakopūsteliaujantiesiems skirta."),
+        ("sk", "Pri najneobhospodarovávateľnejšieho poli."),
+        ("sl", "Iz najneprilagodljivejšega kraja."),
+        ("el", "Το ηλεκτροεγκεφαλογράφημα τελείωσε."),
+        ("uk", "Ця електроенцефалографія почалася."),
     ] {
         breaks_at_the_languages_points(language, text);
     }

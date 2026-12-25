@@ -105,19 +105,40 @@ impl Quotes {
     /// Double-quote pairs offered by Document Setup.
     pub const DOUBLE_CHOICES: &[[char; 2]] = &[['“', '”'], ['„', '“'], ['„', '”'], ['”', '”'], ['«', '»'], ['»', '«'], ['「', '」'], ['"', '"']];
     /// Single-quote pairs offered by Document Setup.
-    pub const SINGLE_CHOICES: &[[char; 2]] = &[['‘', '’'], ['‚', '‘'], ['‚', '’'], ['’', '’'], ['‹', '›'], ['›', '‹'], ['『', '』'], ['\'', '\'']];
+    pub const SINGLE_CHOICES: &[[char; 2]] = &[
+        ['‘', '’'],
+        ['‚', '‘'],
+        ['‚', '’'],
+        ['’', '’'],
+        ['“', '”'],
+        ['„', '“'],
+        ['«', '»'],
+        ['»', '«'],
+        ['‹', '›'],
+        ['›', '‹'],
+        ['『', '』'],
+        ['\'', '\''],
+    ];
 
-    /// Is `c` one of these opening quotes? A typographic glyph that is also a closing quote does not
-    /// count; a straight quote has no direction, so it still opens.
-    fn is_open(&self, c: char) -> bool {
-        (c == self.double[0] || c == self.single[0]) && (c.is_ascii() || (c != self.double[1] && c != self.single[1]))
+    /// Is `c`, after `prev`, one of these opening quotes? A typographic glyph that is also a closing
+    /// quote counts only where text starts; a straight quote has no direction, so it still opens.
+    fn is_open(&self, c: char, prev: Option<char>) -> bool {
+        let closes = c == self.double[1] || c == self.single[1];
+        (c == self.double[0] || c == self.single[0]) && (c.is_ascii() || !closes || Self::text_starts_after(prev))
     }
 
-    /// A quote opens after nothing, whitespace, an opening bracket, a dash or another opening quote.
-    /// `quote_opened` says whether `prev` is a quote this conversion just produced, and if so whether
-    /// it opened; that settles glyphs which serve as both opening and closing quote.
-    fn opens(&self, prev: Option<char>, quote_opened: Option<bool>) -> bool {
-        prev.is_none_or(|p| p.is_whitespace() || matches!(p, '(' | '[' | '{' | '—' | '–') || quote_opened.unwrap_or_else(|| self.is_open(p)))
+    /// Does text start after `prev`: nothing, whitespace, an opening bracket or a dash?
+    fn text_starts_after(prev: Option<char>) -> bool {
+        prev.is_none_or(|p| p.is_whitespace() || matches!(p, '(' | '[' | '{' | '—' | '–'))
+    }
+
+    /// A quote opens where text starts and after another opening quote. `before` is the two
+    /// characters before it, the nearer one last. `quote_opened` says whether the nearer one is a
+    /// quote this conversion just produced, and if so whether it opened; that settles glyphs which
+    /// serve as both opening and closing quote.
+    fn opens(&self, before: [Option<char>; 2], quote_opened: Option<bool>) -> bool {
+        let [first, prev] = before;
+        Self::text_starts_after(prev) || quote_opened.unwrap_or_else(|| prev.is_some_and(|p| self.is_open(p, first)))
     }
 
     /// The straight quote a typed curly quote stands for: `"` for `”` (U+201D) and nothing else.
@@ -130,31 +151,52 @@ impl Quotes {
         (c == '”').then_some('"')
     }
 
-    /// Does a quote typed after `prev` (the character before it, `None` at the start) open?
-    pub fn opens_after(&self, prev: Option<char>) -> bool {
-        self.opens(prev, None)
+    /// Does a quote typed after `before` (the two characters before it, the nearer one last, `None`
+    /// at the start) open?
+    pub fn opens_after(&self, before: [Option<char>; 2]) -> bool {
+        self.opens(before, None)
     }
 
     /// `text` with straight quotes (`"` and `'`) replaced by these quotes: opening or closing by
-    /// context (an apostrophe is a closing single quote). `prev` is the character before `text`,
-    /// and is updated to its last character, so text can be converted in pieces.
-    pub fn apply(&self, text: &str, prev: &mut Option<char>) -> String {
+    /// context. A `'` between two letters is an apostrophe, `’`; one after the last letter of a word
+    /// is a closing single quote. `before` is the two characters before `text`, the nearer one last,
+    /// and is updated to its last two, so text can be converted in pieces; `next` is the character
+    /// after `text`.
+    pub fn apply(&self, text: &str, before: &mut [Option<char>; 2], next: Option<char>) -> String {
         let mut out = String::with_capacity(text.len());
         let mut quote_opened = None;
-        for c in text.chars() {
+        let mut chars = text.chars().peekable();
+        while let Some(c) = chars.next() {
             quote_opened = match c {
-                '"' | '\'' => Some(self.opens(*prev, quote_opened)),
+                '"' | '\'' => Some(self.opens(*before, quote_opened)),
                 _ => None,
             };
             let r = match (c, quote_opened) {
                 ('"', Some(open)) => self.double[usize::from(!open)],
+                ('\'', Some(false)) if self.is_apostrophe(before[1], chars.peek().copied().or(next)) => '’',
                 ('\'', Some(open)) => self.single[usize::from(!open)],
                 (c, _) => c,
             };
             out.push(r);
-            *prev = Some(r);
+            *before = [before[1], Some(r)];
         }
         out
+    }
+
+    /// Is a `'` between `prev` and `next` an apostrophe: between two letters, whose accents may be
+    /// characters of their own? The letters are Latin, Greek, Cyrillic or Armenian ones: Japanese and
+    /// other scripts go on right after a closing quote. Single quotes that are one and the same
+    /// character (`'…'`) keep it.
+    fn is_apostrophe(&self, prev: Option<char>, next: Option<char>) -> bool {
+        let letter = |c: char| c.is_alphabetic() && matches!(c, ..'\u{590}' | '\u{1e00}'..='\u{1fff}');
+        self.single[0] != self.single[1] && prev.is_some_and(|c| letter(c) || matches!(c, '\u{300}'..='\u{36f}')) && next.is_some_and(letter)
+    }
+
+    /// Is `quote`, between `prev` and `next`, a closing single quote where an apostrophe belongs? A
+    /// `'` typed at the end of the text closes, and a letter typed after it makes it an apostrophe.
+    /// A character that also closes double quotes stays a quote.
+    pub fn closed_as_apostrophe(&self, prev: Option<char>, quote: char, next: Option<char>) -> bool {
+        quote == self.single[1] && quote != '’' && quote != self.double[1] && self.is_apostrophe(prev, next)
     }
 }
 
@@ -176,8 +218,23 @@ pub const LANGUAGES: &[(&str, &str, Quotes)] = &[
     ("Swedish", "sv", Quotes { double: ['”', '”'], single: ['’', '’'] }),
     ("Finnish", "fi", Quotes { double: ['”', '”'], single: ['’', '’'] }),
     ("Norwegian", "nb", Quotes { double: ['«', '»'], single: ['‘', '’'] }),
+    // The quotes of Icelandic, Estonian, Latvian, Lithuanian, Slovak, Slovenian, Hungarian,
+    // Romanian, Greek and Ukrainian: CLDR (`delimiters` in is.xml, et.xml, lv.xml, lt.xml, sk.xml,
+    // sl.xml, hu.xml, ro.xml, el.xml and uk.xml of
+    // https://github.com/unicode-org/cldr/blob/main/common/main/). lv.xml has none of its own
+    // (`↑↑↑`, inherited) and takes root's, and so do the closing double quotes of hu.xml and ro.xml.
+    ("Icelandic", "is", Quotes { double: ['„', '“'], single: ['‚', '‘'] }),
+    ("Estonian", "et", Quotes { double: ['„', '“'], single: ['‚', '‘'] }),
+    ("Latvian", "lv", Quotes::ENGLISH),
+    ("Lithuanian", "lt", Quotes { double: ['„', '“'], single: ['„', '“'] }),
     ("Polish", "pl", Quotes { double: ['„', '”'], single: ['‚', '’'] }),
     ("Czech", "cs", Quotes { double: ['„', '“'], single: ['‚', '‘'] }),
+    ("Slovak", "sk", Quotes { double: ['„', '“'], single: ['‚', '‘'] }),
+    ("Slovenian", "sl", Quotes { double: ['„', '“'], single: ['‚', '‘'] }),
+    ("Hungarian", "hu", Quotes { double: ['„', '”'], single: ['»', '«'] }),
+    ("Romanian", "ro", Quotes { double: ['„', '”'], single: ['«', '»'] }),
+    ("Greek", "el", Quotes { double: ['«', '»'], single: ['“', '”'] }),
+    ("Ukrainian", "uk", Quotes { double: ['«', '»'], single: ['„', '“'] }),
     ("Russian", "ru", Quotes { double: ['«', '»'], single: ['„', '“'] }),
     // „…“ at either level: CLDR (https://github.com/unicode-org/cldr/blob/main/common/main/bg.xml,
     // `delimiters`). Shaped as `bg`, fonts draw their Bulgarian forms (`locl` for `BGR`, #5945).
@@ -455,6 +512,8 @@ mod tests {
             assert_eq!((char_language(name), char_language(&tag.to_uppercase())), (Ok(Some(tag)), Ok(Some(tag))), "{name}");
             assert_eq!(char_language_name(Some(tag)), Some(name));
         }
+        assert_eq!((char_language("Greek"), char_language("EL")), (Ok(Some("el")), Ok(Some("el"))));
+        assert_eq!((char_language("ukrainian"), char_language_name(Some("uk"))), (Ok(Some("uk")), Some("Ukrainian")));
         // Every entry has a tag of its own, and a name of its own.
         for (i, (n, t, _)) in LANGUAGES.iter().enumerate() {
             assert!(LANGUAGES.iter().skip(i + 1).all(|(n2, t2, _)| n2 != n && t2 != t), "{n} {t}");
@@ -465,50 +524,102 @@ mod tests {
     /// quotes as single ones, and the context carried across pieces converted apart.
     #[test]
     fn quotes_open_and_close_by_context() {
-        let mut prev = None;
-        assert_eq!(Quotes::ENGLISH.apply("\"Hi,\" it's 'x'", &mut prev), "“Hi,” it’s ‘x’");
+        assert_eq!(quoted(Quotes::ENGLISH, "\"Hi,\" it's 'x'"), "“Hi,” it’s ‘x’");
         let german = language_quotes("german").unwrap();
-        let mut prev = Some('(');
-        assert_eq!(german.apply("\"a\"", &mut prev), "„a“");
-        assert_eq!(prev, Some('“'));
+        let mut before = [None, Some('(')];
+        assert_eq!(german.apply("\"a\"", &mut before, None), "„a“");
+        assert_eq!(before, [Some('a'), Some('“')]);
         // Serbian closes high (”), with ’ on both sides of an inner quote; Croatian as German.
         for name in ["Serbian: Cyrillic", "Serbian: Latin"] {
-            let mut prev = None;
-            assert_eq!(language_quotes(name).unwrap().apply("\"a 'b' c\"", &mut prev), "„a ’b’ c”", "{name}");
+            assert_eq!(quoted(language_quotes(name).unwrap(), "\"a 'b' c\""), "„a ’b’ c”", "{name}");
         }
-        let mut prev = None;
-        assert_eq!(language_quotes("croatian").unwrap().apply("\"a 'b' c\"", &mut prev), "„a ‚b‘ c“");
+        assert_eq!(quoted(language_quotes("croatian").unwrap(), "\"a 'b' c\""), "„a ‚b‘ c“");
         // Sanskrit, Nepali, Assamese, Konkani and Sindhi take CLDR root's quotes.
         for name in ["Sanskrit", "Nepali", "Assamese", "Konkani", "Sindhi"] {
-            let mut prev = None;
-            assert_eq!(language_quotes(name).unwrap().apply("\"a 'b' c\"", &mut prev), "“a ‘b’ c”", "{name}");
+            assert_eq!(quoted(language_quotes(name).unwrap(), "\"a 'b' c\""), "“a ‘b’ c”", "{name}");
+        }
+        // Hungarian and Romanian point the inner pair opposite ways; Lithuanian has one pair.
+        for (name, expected) in
+            [("Hungarian", "„a »b« c”"), ("Romanian", "„a «b» c”"), ("Lithuanian", "„a „b“ c“"), ("Greek", "«a “b” c»"), ("Ukrainian", "«a „b“ c»")]
+        {
+            assert_eq!(quoted(language_quotes(name).unwrap(), "\"a 'b' c\""), expected, "{name}");
         }
         // Only a typed `”` stands for a straight quote; the other curly quotes stay as typed.
         assert_eq!(Quotes::typed_as_straight('”'), Some('"'));
         assert!(['“', '„', '‘', '’', '‚', '"', '\'', '«', '»', '「', 'a'].iter().all(|&c| Quotes::typed_as_straight(c).is_none()));
         // A quote opens at the start and after a space, and closes after a letter.
-        assert!(Quotes::ENGLISH.opens_after(None) && Quotes::ENGLISH.opens_after(Some(' ')));
-        assert!(!Quotes::ENGLISH.opens_after(Some('a')));
+        assert!(Quotes::ENGLISH.opens_after([None, None]) && Quotes::ENGLISH.opens_after([Some('a'), Some(' ')]));
+        assert!(!Quotes::ENGLISH.opens_after([Some(' '), Some('a')]));
         // Bulgarian: „…“ at either level, as CLDR has it.
-        let mut prev = None;
-        assert_eq!(language_quotes("bulgarian").unwrap().apply("\"a 'b' c\"", &mut prev), "„a „b“ c“");
+        assert_eq!(quoted(language_quotes("bulgarian").unwrap(), "\"a 'b' c\""), "„a „b“ c“");
         // Converting in pieces keeps the context.
-        let mut prev = None;
-        let a = Quotes::ENGLISH.apply("\"", &mut prev);
-        let b = Quotes::ENGLISH.apply("\"", &mut prev);
+        let mut before = [None; 2];
+        let a = Quotes::ENGLISH.apply("\"", &mut before, None);
+        let b = Quotes::ENGLISH.apply("\"", &mut before, None);
         assert_eq!((a.as_str(), b.as_str()), ("“", "“"));
+        // Also where the opening double quote is the closing single one: it opens where text starts.
+        let shared = Quotes { double: ['»', '«'], single: ['«', '»'] };
+        let mut before = [None; 2];
+        let typed: String = ["\"", "'", "a", "'", "\""].iter().map(|piece| shared.apply(piece, &mut before, None)).collect();
+        assert_eq!(typed, "»«a»«");
+    }
+
+    /// `text`, all the text there is, with its straight quotes replaced by `quotes`.
+    fn quoted(quotes: Quotes, text: &str) -> String {
+        quotes.apply(text, &mut [None; 2], None)
+    }
+
+    /// A `'` between two letters is `’` in every language, inside a single quotation too, and one
+    /// after the last letter of a word closes.
+    #[test]
+    fn an_apostrophe_between_letters_is_not_a_closing_quote() {
+        for (name, text, expected) in [
+            ("Ukrainian", "бур'ян і \"сім'я\"", "бур’ян і «сім’я»"),
+            ("Ukrainian", "'бур'ян'", "„бур’ян“"),
+            // A stress mark of its own between the letter and the apostrophe.
+            ("Ukrainian", "а\u{301}'я", "а\u{301}’я"),
+            ("French", "l'eau 'non' d'or", "l’eau ‹non› d’or"),
+            ("German", "Geht's 'gut'?", "Geht’s ‚gut‘?"),
+            ("German", "'Guten\nMorgen'", "‚Guten\nMorgen‘"),
+            ("Bulgarian", "'a \"b\" c'", "„a „b“ c“"),
+            ("English: USA", "it's 'x'", "it’s ‘x’"),
+            // Japanese sets no space after a closing quote.
+            ("Japanese", "\"'東京'と言った\"", "「『東京』と言った」"),
+        ] {
+            assert_eq!(quoted(language_quotes(name).unwrap(), text), expected, "{name}: {text}");
+        }
+        // Where the text ends at the quote, the character after it decides.
+        let ukrainian = language_quotes("Ukrainian").unwrap();
+        for (next, expected) in [(Some('я'), "’"), (Some(' '), "“"), (None, "“")] {
+            assert_eq!(ukrainian.apply("'", &mut [Some('у'), Some('р')], next), expected, "before {next:?}");
+        }
+        // A closing quote typed before its next letter counts as an apostrophe, unless it also closes
+        // double quotes.
+        assert!(ukrainian.closed_as_apostrophe(Some('р'), '“', Some('я')));
+        assert!(!ukrainian.closed_as_apostrophe(Some('р'), '“', Some(' ')));
+        assert!(!ukrainian.closed_as_apostrophe(Some('р'), '»', Some('я')));
+        assert!(!language_quotes("Bulgarian").unwrap().closed_as_apostrophe(Some('р'), '“', Some('я')));
+        // Straight single quotes stay straight.
+        let straight = Quotes { double: ['«', '»'], single: ['\'', '\''] };
+        assert_eq!(quoted(straight, "it's 'x'"), "it's 'x'");
+    }
+
+    /// Document Setup's quote menus offer the quotes of every language.
+    #[test]
+    fn every_languages_quotes_are_choices() {
+        for (name, _, quotes) in LANGUAGES {
+            assert!(Quotes::DOUBLE_CHOICES.contains(&quotes.double), "{name}: {:?}", quotes.double);
+            assert!(Quotes::SINGLE_CHOICES.contains(&quotes.single), "{name}: {:?}", quotes.single);
+        }
     }
 
     #[test]
     fn closing_quote_equal_to_other_kinds_opening_quote_still_closes() {
         let q = Quotes { double: ['”', '”'], single: ['‘', '’'] };
-        let mut prev = None;
-        assert_eq!(q.apply("'\"a\"'", &mut prev), "‘”a”’");
+        assert_eq!(quoted(q, "'\"a\"'"), "‘”a”’");
         let q = Quotes { double: ['"', '"'], single: ['‘', '’'] };
-        let mut prev = None;
-        assert_eq!(q.apply("'\"a\"'", &mut prev), "‘\"a\"’");
-        let mut prev = None;
-        assert_eq!(q.apply("\"'a'\"", &mut prev), "\"‘a’\"");
+        assert_eq!(quoted(q, "'\"a\"'"), "‘\"a\"’");
+        assert_eq!(quoted(q, "\"'a'\""), "\"‘a’\"");
     }
 
     #[test]

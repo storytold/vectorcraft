@@ -225,6 +225,11 @@ impl Tool for TypeTool {
             let copied = self.copied_type(cx);
             return self.replace(cx, "", Some(copied));
         }
+        // A letter that makes the closing quote before it an apostrophe takes its place with it.
+        if let Some(quote) = self.apostrophe_before(cx, &s) {
+            (self.anchor, self.caret) = (quote, self.sel().1);
+            return self.replace(cx, &format!("’{s}"), None);
+        }
         let mut out = self.replace(cx, &s, None);
         if list_space {
             out.extend(self.start_typed_list(cx));

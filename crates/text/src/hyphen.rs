@@ -9,11 +9,12 @@
 //! [`set_hyphenation_exceptions`].
 //!
 //! Each run hyphenates in its own language ([`vectorcraft_doc::CharStyle::language`]). English
-//! uses the rules above; eleven Indian languages and French, Spanish, Dutch, Danish and Finnish use
-//! bundled hyph-utf8 patterns; German, Polish, Portuguese, Italian, Bulgarian, Turkish and Russian
-//! use craft-proof's patterns and rules (German, Polish, Portuguese and Italian only in builds that
-//! embed their patterns). Other languages only break at user exceptions. Breaks in every language
-//! but English preserve Unicode grapheme boundaries.
+//! uses the rules above; eleven Indian languages and French, Spanish, Dutch, Danish, Finnish,
+//! Estonian, Lithuanian, Slovak, Slovenian, Greek and Ukrainian use bundled hyph-utf8 patterns;
+//! German, Polish, Portuguese, Italian, Bulgarian, Turkish and Russian use craft-proof's patterns
+//! and rules (German, Polish, Portuguese and Italian only in builds that embed their patterns).
+//! Other languages only break at user exceptions. Breaks in every language but English preserve
+//! Unicode grapheme boundaries.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -301,9 +302,9 @@ pub(crate) fn points_for(word: &str, opts: &HyphenationOptions, language: Langua
     points
 }
 
-/// An apostrophe or a single closing quotation mark.
+/// An apostrophe, a single closing quotation mark or the modifier letter apostrophe (U+02BC).
 fn is_apostrophe(c: char) -> bool {
-    matches!(c, '\'' | '’')
+    matches!(c, '\'' | '’' | 'ʼ')
 }
 
 /// Whether every letter of `word` is a capital. Combining marks and apostrophes have no case, so a
@@ -513,14 +514,68 @@ mod tests {
         }
         for tag in bundled::TAGS {
             // "İ" lowercases to "i" and a combining dot, so it is not the "i" of the patterns.
-            for word in ["Łódzkaliano", "родина", "typographİe", "typographI\u{307}e", "typo\u{200d}graphy", "", "a", "'", "’’"] {
+            for word in ["Łódzkaliano", "съезд", "typographİe", "typographI\u{307}e", "typo\u{200d}graphy", "", "a", "'", "’’"] {
                 assert!(hyphen_points_for_language(word, &open(), Some(tag)).is_empty(), "{tag}: {word}");
             }
         }
     }
 
-    /// French patterns read an apostrophe; in the other languages the letters on each side of one
-    /// break as words of their own. A decomposed word breaks as its composed spelling.
+    /// Estonian, Lithuanian, Slovak, Slovenian, Greek and Ukrainian break at their bundled patterns,
+    /// with regional tags too, and leave the letters their pattern file asks for on each side.
+    #[test]
+    fn estonian_to_ukrainian_break_at_their_own_patterns() {
+        for (tags, word, points) in [
+            (["et", "et-EE"], "sõnaraamat", vec![2, 4, 7]),
+            (["et", "ET"], "raamatukogu", vec![3, 5, 7]),
+            // The patterns give ar-vu-ti; three letters stay after a break.
+            (["et", "et-EE"], "arvuti", vec![2]),
+            (["lt", "lt-LT"], "vaikas", vec![3]),
+            (["lt", "LT"], "žodynas", vec![2, 4]),
+            (["sk", "sk-SK"], "Slovensko", vec![3, 6]),
+            (["sk", "sk-SK"], "počítač", vec![2, 4]),
+            // An exception word of the Slovak file, me-tó-da, with three letters after a break.
+            (["sk", "SK"], "metóda", vec![2]),
+            // A letter no Slovak pattern names.
+            (["sk", "sk-SK"], "stĺpček", vec![4]),
+            (["sl", "sl-SI"], "knjižnica", vec![4, 7]),
+            (["sl", "SL"], "Ljubljana", vec![3, 7]),
+            (["el", "el-GR"], "άνθρωπος", vec![2, 5]),
+            (["el", "EL-cy"], "σχολείο", vec![3, 6]),
+            (["uk", "uk-UA"], "українська", vec![4, 6]),
+            (["uk", "UK"], "словник", vec![4]),
+        ] {
+            for tag in tags {
+                assert_eq!(hyphen_points_for_language(word, &open(), Some(tag)), points, "{tag}: {word}");
+            }
+        }
+        // A letter the language does not use, and in Greek a letter with a breathing, keep the word whole.
+        for (tag, word) in [("et", "arvutiq"), ("lt", "vaikasx"), ("sk", "počítačq"), ("sl", "knjižnicać"), ("el", "ἄνθρωπος"), ("uk", "словникы")] {
+            assert!(hyphen_points_for_language(word, &open(), Some(tag)).is_empty(), "{tag}: {word}");
+        }
+        // Capitals, which Greek writes without accents, stay whole; one capital keeps the points.
+        assert!(hyphen_points_for_language("ΑΝΘΡΩΠΟΣ", &open(), Some("el")).is_empty());
+        assert_eq!(hyphen_points_for_language("Άνθρωπος", &open(), Some("el")), vec![2, 5]);
+        // The paragraph's own limits still apply: σχο-λεί-ο keeps the point with three letters on each side.
+        assert_eq!(hyphen_points_for_language("σχολείο", &HyphenationOptions::default(), Some("el")), vec![3]);
+    }
+
+    /// Latvian, Hungarian, Romanian and Icelandic have no bundled patterns: a word stays whole, and an
+    /// exception still marks its break points.
+    #[test]
+    fn languages_without_bundled_patterns_take_exceptions() {
+        for tag in ["lv", "hu", "ro", "is"] {
+            assert!(!language_has_patterns(Some(tag)), "{tag}");
+            assert!(hyphen_points_for_language("tipografija", &open(), Some(tag)).is_empty(), "{tag}");
+        }
+        with_exceptions("tipo-grafija", || {
+            for tag in ["lv", "hu", "ro", "is"] {
+                assert_eq!(hyphen_points_for_language("tipografija", &open(), Some(tag)), vec![4], "{tag}");
+            }
+        });
+    }
+
+    /// French, Greek and Ukrainian patterns read an apostrophe; in the other languages the letters on
+    /// each side of one break as words of their own. A decomposed word breaks as its composed spelling.
     #[test]
     fn bundled_languages_take_apostrophes_and_decomposed_letters() {
         for (tag, word, points) in [
@@ -536,8 +591,18 @@ mod tests {
             ("nl", "programma’s", vec![3, 7]),
             ("nl", "'programma", vec![4, 8]),
             ("es", "tipografi\u{301}a", vec![2, 4, 7]),
+            // Ukrainian keeps the apostrophe with the letter before it, in each of its three characters.
+            ("uk", "бур'ян", vec![4]),
+            ("uk", "бур’ян", vec![4]),
+            ("uk", "бурʼян", vec![4]),
+            ("uk", "здоров’я", vec![3]),
+            ("uk", "Украі\u{308}нська", vec![4, 7]),
+            ("el", "α\u{301}νθρωπος", vec![3, 6]),
         ] {
             assert_eq!(hyphen_points_for_language(word, &open(), Some(tag)), points, "{tag}: {word}");
+        }
+        for word in ["БУР'ЯН", "БУР’ЯН", "БУРʼЯН"] {
+            assert!(hyphen_points_for_language(word, &open(), Some("uk")).is_empty(), "all capitals: {word}");
         }
     }
 
@@ -651,7 +716,10 @@ mod tests {
         for l in [Some("ca"), Some("sv"), Some("hr"), Some("cs"), Some("nb"), Some("fil"), Some("eng"), Some("x-unknown"), Some(""), Some("é")] {
             assert!(!language_has_patterns(l), "{l:?}");
         }
-        for l in ["bg", "tr", "ru", "BG-bg", "tr-CY", "ru-RU", "fr", "es", "nl", "da", "fi", "FR-ca", "es-419"] {
+        for l in ["bg", "tr", "ru", "BG-bg", "tr-CY", "ru-RU", "FR-ca", "es-419"] {
+            assert!(language_has_patterns(Some(l)), "{l}");
+        }
+        for l in bundled::TAGS {
             assert!(language_has_patterns(Some(l)), "{l}");
         }
         for (l, embedded) in [("de", Patterns::de()), ("pl", Patterns::pl()), ("pt", Patterns::pt()), ("it", Patterns::it())] {

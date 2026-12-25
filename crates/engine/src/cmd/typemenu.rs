@@ -39,7 +39,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Smart Punctuation…",
             ["Type"],
             None,
-            "{fiLigatures?: false (ff, fi, ffi → the ligatures U+FB00, U+FB01, U+FB03), flLigatures?: false (ff, fl, ffl → U+FB00, U+FB02, U+FB04), quotes?: true (straight quotes become the Document Setup quotes), spaces?: false (two or more spaces after a period → one), dashes?: true (-- → en dash, --- → em dash), ellipsis?: true (... → …), fractions?: false (1/2, 1/4, 3/4 and the other fractions Unicode encodes as one character, with no digit, slash or decimal point next to them, → ½, ¼, ¾ …), scope?: \"selection\"|\"document\"} the selected type, or every text object with scope document or nothing selected; a ligature or a fraction is written only where the run's font has a glyph for it. Nothing to replace records no undo step → {changed: text objects changed, replaced: {fiLigatures, flLigatures, quotes, spaces, dashes, ellipses, fractions}: how many of each were replaced}",
+            "{fiLigatures?: false (ff, fi, ffi → the ligatures U+FB00, U+FB01, U+FB03), flLigatures?: false (ff, fl, ffl → U+FB00, U+FB02, U+FB04), quotes?: true (straight quotes become the Document Setup quotes, and ' between two letters ’), spaces?: false (two or more spaces after a period → one), dashes?: true (-- → en dash, --- → em dash), ellipsis?: true (... → …), fractions?: false (1/2, 1/4, 3/4 and the other fractions Unicode encodes as one character, with no digit, slash or decimal point next to them, → ½, ¼, ¾ …), scope?: \"selection\"|\"document\"} the selected type, or every text object with scope document or nothing selected; a ligature or a fraction is written only where the run's font has a glyph for it. Nothing to replace records no undo step → {changed: text objects changed, replaced: {fiLigatures, flLigatures, quotes, spaces, dashes, ellipses, fractions}: how many of each were replaced}",
             has_doc,
             smart_punctuation
         ),
@@ -459,8 +459,8 @@ struct PunctCounts {
 /// The text before the run being rewritten, across the runs of one text object.
 #[derive(Default)]
 struct PunctState {
-    /// The character before the run.
-    prev: Option<char>,
+    /// The two characters before the run, the nearer one last.
+    before: [Option<char>; 2],
     /// The number of spaces since the last period, while only spaces follow it.
     after_period: Option<usize>,
     /// An inline graphic comes right before the run.
@@ -632,7 +632,7 @@ fn smarten(text: &str, style: &CharStyle, next: [Option<char>; 2], o: &Punct, st
         .is_some_and(|f| f.covers(c))
     };
     if o.fractions && s.contains('/') {
-        let before = if st.after_graphic { None } else { st.prev };
+        let before = if st.after_graphic { None } else { st.before[1] };
         s = expert_fractions(&s, before, next, &mut covers, &mut n.fractions);
     }
     st.after_graphic = false;
@@ -641,12 +641,12 @@ fn smarten(text: &str, style: &CharStyle, next: [Option<char>; 2], o: &Punct, st
     }
     match &o.quotes {
         Some(q) => {
-            let out = q.apply(&s, &mut st.prev);
+            let out = q.apply(&s, &mut st.before, next[0]);
             n.quotes += s.chars().zip(out.chars()).filter(|(a, b)| a != b).count();
             out
         }
         None => {
-            st.prev = s.chars().last().or(st.prev);
+            st.before = s.chars().fold(st.before, |[_, prev], c| [prev, Some(c)]);
             s
         }
     }

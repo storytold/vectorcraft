@@ -23073,7 +23073,10 @@ the same paragraph, as Shift+Enter does; `char: "paragraphReturn"` inserts a lin
 
 - `fiLigatures` (default `false`): ff, fi and ffi become the ligature characters U+FB00, U+FB01 and U+FB03.
 - `flLigatures` (default `false`): ff, fl and ffl become U+FB00, U+FB02 and U+FB04. The longest match is taken first.
-- `quotes` (default `true`): straight quotes become the Document Setup quotes.
+- `quotes` (default `true`): straight quotes become the Document Setup quotes. A `'` between two
+  letters is an apostrophe and becomes `’`; one after the last letter of a word becomes the closing single quote. With
+  straight single quotes picked in Document Setup it stays `'`. Quotes typed with Use Typographer's Quotes on follow
+  the same rule: the closing quote becomes `’` when a letter is typed after it.
 - `spaces` (default `false`): two or more spaces after a period become one.
 - `dashes` (default `true`): `--` becomes an en dash and `---` an em dash.
 - `ellipsis` (default `true`): `...` becomes an ellipsis.
@@ -23208,9 +23211,10 @@ Hunspell dictionary, hyphenation patterns and licence texts, published by storyt
 `language-packs-2`, whose `index.json` VectorCraft pins by its sha256). They are installed into the font store folder
 the Craft apps share, so a pack installed in another Craft app is used here too. A language's dictionary is looked up
 in an installed pack, then in the system's Hunspell dictionaries. German, Polish, Portuguese and Italian text also
-hyphenates from its installed pack. French, Spanish, Dutch, Danish, Finnish and the eleven Indian languages with
-bundled patterns hyphenate without a pack and do not read a pack's patterns. The desktop app and `vectorcraft-cli`
-read the installed packs; the web app has none, and no `proof.*` commands.
+hyphenates from its installed pack. French, Spanish, Dutch, Danish, Finnish, Estonian, Lithuanian, Slovak,
+Slovenian, Greek, Ukrainian and the eleven Indian languages with bundled patterns hyphenate without a pack and do not
+read a pack's patterns. The desktop app and `vectorcraft-cli` read the installed packs; the web app has none, and no
+`proof.*` commands.
 
 - `proof.packs {refresh?}` lists the packs of the index fetched last (`packs`, each with `locale`, `name`, `size` in
   bytes, `licence`, `class`, `spelling`, `hyphenation` and `installed`), the packs in use (`installed`), the installs

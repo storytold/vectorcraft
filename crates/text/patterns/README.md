@@ -1,10 +1,10 @@
 # Hyphenation patterns
 
-The sixteen `hyph-*.tex` files are unmodified upstream files from
+The twenty-two `hyph-*.tex` files are unmodified upstream files from
 [hyphenation/tex-hyphen](https://github.com/hyphenation/tex-hyphen/tree/5684c0f51c0b81133db2efbe60a408b4155a3ff5/hyph-utf8/tex/generic/hyph-utf8/patterns/tex),
 pinned at commit `5684c0f51c0b81133db2efbe60a408b4155a3ff5`.
 
-## French, Spanish, Dutch, Danish and Finnish
+## European languages
 
 | File | Copyright | License |
 |---|---|---|
@@ -13,17 +13,29 @@ pinned at commit `5684c0f51c0b81133db2efbe60a408b4155a3ff5`.
 | `hyph-nl.tex` | 1996 Piet Tutelaers | MIT |
 | `hyph-da.tex` | 1994 Frank Jensen | MIT (the LPPL option is not selected) |
 | `hyph-fi-x-school.tex` | 2020 Teemu Likonen, Arthur Rosendahl | MIT |
+| `hyph-et.tex` | 2004-2015 Enn Saar | MIT (the LPPL option is not selected) |
+| `hyph-lt.tex` | 1992 Sigitas Tolušis, Yannis Haralambous | MIT |
+| `hyph-sk.tex` | 1992 Jana Chlebíková | MIT |
+| `hyph-sl.tex` | 1990 Matjaž Vrečko | MIT (the LPPL option is not selected) |
+| `hyph-el-monoton.tex` | 2008-2011 Dimitrios Filippou | MIT (the LPPL option is not selected) |
+| `hyph-uk.tex` | 1998-2001 Maksym Polyakov | MIT (the LPPL option is not selected) |
 
-The Dutch and Finnish files name the MIT license without its text, which is in
-the repository's `NOTICE`.
+The Dutch, Finnish, Slovak, Greek and Ukrainian files name the MIT license
+without its text, which is in the repository's `NOTICE`.
 
 `src/hyphen/bundled.rs` reads them with craft-proof's pattern reader, the
-exception words of `\hyphenation{…}` included, and keeps two letters on each
-side of a break. A word with a letter its language does not use stays whole. In
+exception words of `\hyphenation{…}` included. The fewest letters before and
+after a break are the file's `hyphenmins` for typesetting: 2 and 3 in Estonian
+and Slovak, 1 and 1 in Greek, 2 and 2 in the others. The Finnish and Lithuanian
+files give none for typesetting and also take 2 and 2. A word with a letter its
+language does not use stays whole. In
 Dutch there is no break before a letter with a diaeresis, because Dutch spelling
 drops the diaeresis there (`coördinatie`, `co-ordinatie`) and a break only adds
 a hyphen. The Finnish patterns divide syllables as schools teach them and do not
-know where the parts of a compound word meet.
+know where the parts of a compound word meet. The Greek patterns are the ones for
+monotonic spelling, so a word with the breathings and accents of polytonic
+spelling stays whole. In a Ukrainian word the apostrophe stays with the letter
+before it (`бур'-ян`), in any of its characters `'`, `’` and `ʼ`.
 
 The hyph-utf8 files of these languages in the Language menu are not bundled:
 
@@ -38,6 +50,10 @@ The hyph-utf8 files of these languages in the Language menu are not bundled:
 None of these licenses is on the
 [allowlist](https://github.com/storytold/craft-contrib/blob/main/standards/licences.md).
 The same is true of the general Finnish file, `hyph-fi.tex`.
+
+Icelandic, Latvian, Hungarian and Romanian are also in the Language menu without
+bundled patterns. A word in one of them breaks only where the Exceptions list
+marks it.
 
 ## Indian languages
 

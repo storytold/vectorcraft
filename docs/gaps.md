@@ -693,7 +693,8 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   are. Estimate unchanged.
 - **Done:** Hyphenation › Default Language is the language of new type, unless Document Setup chose one, and each
   run hyphenates in its own language (Character panel). English, eleven Indian languages, French, Spanish,
-  Dutch, Danish, Finnish, Bulgarian, Turkish and Russian have break points, and German, Polish, Portuguese and
+  Dutch, Danish, Finnish, Estonian, Lithuanian, Slovak, Slovenian, Greek, Ukrainian, Bulgarian, Turkish and
+  Russian have break points, and German, Polish, Portuguese and
   Italian have them in builds that embed their patterns; other languages stay whole apart from the Exceptions
   list (#394, #4947).
 - **Done (2026-11-20):** Properties panel Quick Actions include contextual text actions when live type is selected: Create Outlines (`type.createOutlines`), Retype (`ui.retype`), and Find and Replace… (`ui.findAndReplace`), while retaining standard actions (Arrange: Bring to Front, Lock) and suppressing path-only actions (Offset Path, Simplify) for type-only selections. Tests in `crates/ui-egui/src/panels/properties/tests.rs`.

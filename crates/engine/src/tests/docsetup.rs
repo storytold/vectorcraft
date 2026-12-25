@@ -198,6 +198,47 @@ fn the_further_indian_languages_are_document_and_text_languages() {
     }
 }
 
+/// Icelandic, Estonian, Latvian, Lithuanian, Slovak, Slovenian, Hungarian, Romanian, Greek and
+/// Ukrainian: each is a document language that types its own quotes, new type takes its tag, each can
+/// be set on a text by name or tag, and a saved document keeps both.
+#[test]
+fn the_further_european_languages_are_document_and_text_languages() {
+    let mut s = session();
+    let id = create_text(&mut s, "a");
+    for (name, tag, quoted) in [
+        ("Icelandic", "is", "„a ‚b‘“"),
+        ("Estonian", "et", "„a ‚b‘“"),
+        ("Latvian", "lv", "“a ‘b’”"),
+        ("Lithuanian", "lt", "„a „b““"),
+        ("Slovak", "sk", "„a ‚b‘“"),
+        ("Slovenian", "sl", "„a ‚b‘“"),
+        ("Hungarian", "hu", "„a »b«”"),
+        ("Romanian", "ro", "„a «b»”"),
+        ("Greek", "el", "«a “b”»"),
+        ("Ukrainian", "uk", "«a „b“»"),
+    ] {
+        s.execute("document.setup", &json!({"language": name.to_lowercase()})).unwrap();
+        assert_eq!(setup(&s).language, name);
+        let typed = type_at(&mut s, 50.0, 50.0, &["\"", "a", " ", "'", "b", "'", "\""]);
+        assert_eq!(text(&s, typed).plain_text(), quoted, "typed in {name}");
+        assert_eq!(text(&s, typed).runs[0].style.language.as_deref(), Some(tag), "new type in {name}");
+        let saved = vectorcraft_format::save(&s.doc().unwrap().doc, false);
+        let back = vectorcraft_format::load(&saved).unwrap();
+        assert_eq!((back.setup.language.as_str(), &back.setup.quotes), (name, &setup(&s).quotes), "{name} saved");
+        let NodeKind::Text(reopened) = &back.node(typed).unwrap().kind else { panic!("{name}: no text") };
+        assert_eq!(reopened.runs[0].style.language.as_deref(), Some(tag), "{name} text saved");
+        s.execute("select.set", &json!({"ids": [typed.0]})).unwrap();
+        s.execute("edit.clear", &json!({})).unwrap();
+        s.execute("document.setup", &json!({"language": "English: USA"})).unwrap();
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute("text.setFormat", &json!({"language": name})).unwrap();
+        assert_eq!(text(&s, id).runs[0].style.language.as_deref(), Some(tag), "{name} by name");
+        s.execute("text.setFormat", &json!({"language": "English: USA"})).unwrap();
+        s.execute("text.setFormat", &json!({"language": tag.to_uppercase()})).unwrap();
+        assert_eq!(text(&s, id).runs[0].style.language.as_deref(), Some(tag), "{name} by tag");
+    }
+}
+
 #[test]
 fn typographers_quotes_setting_changes_typed_quotes() {
     let mut s = session();
@@ -257,6 +298,45 @@ fn smart_punctuation_uses_the_document_quotes() {
     let id = create_text(&mut s, "\"oui\" 'non'");
     s.execute("type.smartPunctuation", &json!({"scope": "document"})).unwrap();
     assert_eq!(text(&s, id).plain_text(), "«oui» ‹non›");
+}
+
+/// An apostrophe between two letters, typed or converted by Smart Punctuation, is `’` in a language
+/// whose closing single quote is another character, inside a single quotation and across runs too.
+/// The quotation still closes with its own quote, and what was typed is one undo step.
+#[test]
+fn an_apostrophe_between_letters_is_set_as_one_in_every_document_language() {
+    let mut s = session();
+    s.execute("document.setup", &json!({"language": "Ukrainian"})).unwrap();
+    let id = type_at(&mut s, 50.0, 50.0, &["'", "б", "у", "р", "'", "я", "н", "'"]);
+    assert_eq!(text(&s, id).plain_text(), "„бур’ян“");
+    assert_eq!(text(&s, id).runs.len(), 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.doc().unwrap().doc.node(id).is_none_or(|n| matches!(&n.kind, NodeKind::Text(t) if t.plain_text().is_empty())));
+    s.execute("document.setup", &json!({"language": "French"})).unwrap();
+    let id = type_at(&mut s, 50.0, 100.0, &["l", "'", "e", "a", "u"]);
+    assert_eq!(text(&s, id).plain_text(), "l’eau");
+    // A letter composed as marked text (a dead key) counts once it is committed.
+    let v = ViewInfo::default();
+    s.select_tool("type", v).unwrap();
+    for k in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(k, 50.0, 200.0), v).unwrap();
+    }
+    let id = s.doc().unwrap().selection.objects[0];
+    s.tool_typed_text("l", v).unwrap();
+    s.tool_typed_text("'", v).unwrap();
+    s.tool_preedit("^", None, v).unwrap();
+    s.tool_typed_text("î", v).unwrap();
+    s.tool_key(ToolKey::Escape, Default::default(), v).unwrap();
+    assert_eq!(text(&s, id).plain_text(), "l’î");
+    // A letter from the Glyphs panel leaves the quote before it as it is.
+    let id = enter_at(&mut s, 50.0, 150.0, &["l", "'", "e"], false);
+    assert_eq!(text(&s, id).plain_text(), "l›e");
+    // Inside a quotation, in a run of its own next to a letter of the following run.
+    let id = create_text(&mut s, "'d'or'");
+    s.execute("text.setRangeStyle", &json!({"id": id.0, "start": 2, "end": 3, "size": 30})).unwrap();
+    assert_eq!(text(&s, id).runs.len(), 3);
+    s.execute("type.smartPunctuation", &json!({"scope": "document"})).unwrap();
+    assert_eq!(text(&s, id).plain_text(), "‹d’or›");
 }
 
 #[test]

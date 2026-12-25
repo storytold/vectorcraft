@@ -504,23 +504,23 @@ impl TypeTool {
             return None;
         }
         // Use Typographer's Quotes (Document Setup): a typed straight quote becomes the document's
-        // opening or closing quote, by the character before it. A `”` typed alone (the macOS Serbian
-        // Cyrillic layout's only double quote) becomes the opening quote where one opens, and stays
-        // `”` where one closes.
+        // opening or closing quote, or an apostrophe, by the characters around it. A `”` typed alone
+        // (the macOS Serbian Cyrillic layout's only double quote) becomes the opening quote where one
+        // opens, and stays `”` where one closes.
         let setup = &cx.doc.setup;
         if setup.typographers_quotes {
             let mut chars = s.chars();
             if let (Some(c), None) = (chars.next(), chars.next()) {
                 if matches!(c, '"' | '\'') {
-                    let mut prev = self.char_before(cx, self.caret.min(self.anchor));
-                    return Some(setup.quotes.apply(&s, &mut prev));
+                    let (mut before, next) = self.chars_around(cx);
+                    return Some(setup.quotes.apply(&s, &mut before, next));
                 }
                 if cx.typed_from_keyboard
                     && let Some(q) = Quotes::typed_as_straight(c)
                 {
-                    let mut prev = self.char_before(cx, self.caret.min(self.anchor));
-                    if setup.quotes.opens_after(prev) {
-                        return Some(setup.quotes.apply(&q.to_string(), &mut prev));
+                    let (mut before, next) = self.chars_around(cx);
+                    if setup.quotes.opens_after(before) {
+                        return Some(setup.quotes.apply(&q.to_string(), &mut before, next));
                     }
                 }
             }
@@ -528,24 +528,40 @@ impl TypeTool {
         Some(s)
     }
 
-    /// The character just before byte `at` in the edited plain text, walked run by run (the quote
-    /// direction needs one character, not a copy of the whole text).
-    fn char_before(&self, cx: &ToolContext, at: usize) -> Option<char> {
-        let segments = self.plain_segments(cx)?;
-        let mut acc = 0usize;
-        let mut prev = None;
-        for segment in &segments {
-            let end = acc + segment.len();
-            if at <= acc {
-                break;
-            }
-            let local = at.min(end).saturating_sub(acc);
-            if let Some((_, c)) = segment.char_indices().take_while(|(i, _)| *i < local).last() {
-                prev = Some(c);
-            }
-            acc = end;
+    /// Where the closing single quote before the selection starts, when `s`, typed over the
+    /// selection, begins with a letter that makes it an apostrophe
+    /// ([`Quotes::closed_as_apostrophe`]) and takes the quote's look.
+    fn apostrophe_before(&self, cx: &ToolContext, s: &str) -> Option<usize> {
+        let setup = &cx.doc.setup;
+        if !cx.typed_from_keyboard || !setup.typographers_quotes {
+            return None;
         }
-        prev
+        let ([before, Some(quote)], _) = self.chars_around(cx) else { return None };
+        if !setup.quotes.closed_as_apostrophe(before, quote, s.chars().next()) {
+            return None;
+        }
+        let (start, end) = self.sel();
+        let at = start.checked_sub(quote.len_utf8())?;
+        let t = self.current(cx)?;
+        let look = |from| edit::typed_style(&t, from, end, || TypeStyles::of(cx.doc));
+        (look(at) == look(start)).then_some(at)
+    }
+
+    /// The two characters before the selection of the edited plain text and the one after it, read
+    /// run by run without copying the text.
+    fn chars_around(&self, cx: &ToolContext) -> ([Option<char>; 2], Option<char>) {
+        let (start, end) = self.sel();
+        let mut before = [None, None];
+        let mut at = 0usize;
+        for c in self.plain_segments(cx).unwrap_or_default().into_iter().flat_map(str::chars) {
+            if at < start {
+                before = [before[1], Some(c)];
+            } else if at >= end {
+                return (before, Some(c));
+            }
+            at += c.len_utf8();
+        }
+        (before, None)
     }
 
     /// The edited object as it currently is (with the typing session's runs). A session the
