@@ -174,6 +174,11 @@ pub(crate) fn prepare_noting(
     } else {
         output_notes.undecoded
     };
+    // With artboards ignored, the sheets are laid over all of the art.
+    let ignored = matches!(set.artboards, vectorcraft_pdf::PrintArtboards::Ignore);
+    if output_notes.lost_inks || (ignored && output_notes.lost_inks_anywhere) {
+        output.losses.push(super::flatten::INKS_IN_RGB.to_owned());
+    }
     if undecoded {
         output.losses.push(super::rasterfx::UNDECODED.to_owned());
     }

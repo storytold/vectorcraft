@@ -2003,7 +2003,7 @@ fn draw_image(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around: Around
             let painted = painted_outline(&covered, width as usize, region.origin(), 1.0 / scale, OUTLINE_CORNERS);
             vectorcraft_doc::cancel::check()?;
             // Past the size of a CMYK image, or scattered over too many pixels to clip to: drawn in
-            // screen colors, below.
+            // screen colors, below, which the output notes ([`OutputNotes::lost_inks`]).
             if let Some(painted) = painted
                 && let Some(blob) = Inks::new(width, height, inks.pixels).and_then(|i| i.into_cmyk_tiff(None, None))
             {
@@ -2542,6 +2542,11 @@ pub(crate) struct OutputNotes {
     pub(crate) undecoded: bool,
     /// An image in the art couldn't be decoded and is missing from an image, wherever that image is.
     pub(crate) undecoded_anywhere: bool,
+    /// An image that was to hold ink amounts ([`FlattenOptions::ink_images`]) is in RGB: its painted
+    /// pixels have too many corners to clip to, or it is past the size of a CMYK image.
+    pub(crate) lost_inks: bool,
+    /// [`Self::lost_inks`], wherever that image is.
+    pub(crate) lost_inks_anywhere: bool,
 }
 
 /// The part of a page that the clipping around an object leaves visible.
@@ -3527,7 +3532,8 @@ fn shows_on(path: &PathData, regions: Option<&[Rect]>) -> bool {
 }
 
 /// The flattening of `doc`, with outline failures and the gradient and gap notes limited to `regions`
-/// and the page-specific undecoded-image note limited to `note_regions` (each anywhere when `None`).
+/// and the page-specific undecoded-image note and the lost-inks note limited to `note_regions` (each
+/// anywhere when `None`).
 fn flatten_expanded_with(
     doc: &Document,
     o: &FlattenOptions,
@@ -3563,6 +3569,14 @@ fn flatten_expanded_with(
     notes.covers_gaps = areas().flat_map(|a| &a.loose).any(|path| shows_on(path, regions));
     notes.undecoded = areas().flat_map(|a| &a.undecoded).any(|path| shows_on(path, note_regions));
     notes.undecoded_anywhere = areas().any(|a| a.undecoded_anywhere);
+    if o.makes_ink_images(&d) {
+        let in_rgb = |f: &&Flat| f.raster.as_ref().is_some_and(|r| r.blob.mime == "image/png");
+        // By its bounds: an outline this detailed can be too complex to intersect with a page.
+        for rect in plan.flat.iter().filter(in_rgb).filter_map(|f| f.area.as_ref()).map(|a| a.rect) {
+            notes.lost_inks_anywhere = true;
+            notes.lost_inks |= note_regions.is_none_or(|rs| rs.iter().any(|r| rect.intersect(*r).area() > 0.0));
+        }
+    }
     if plan.flat.is_empty() && !plan.work.iter().any(|k| k.changes) {
         if changed {
             if o.no_transparency.is_some() {

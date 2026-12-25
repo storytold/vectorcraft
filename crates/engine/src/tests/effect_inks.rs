@@ -179,6 +179,38 @@ fn a_flattener_preset_keeps_the_inks_of_an_effect_image_and_the_art_under_it() {
     }
 }
 
+/// The 160,000 separate squares under a mask have 640,000 corners, more than an image is clipped to,
+/// so their image is in RGB, and EPS and print say so. An image of 100 squares is not noted.
+#[test]
+fn an_image_of_too_many_separate_pixels_for_its_inks_is_noted() {
+    for (rows, noted) in [(10, false), (400, true)] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 384, "height": 384, "colorMode": "cmyk"})).unwrap();
+        s.edit("Squares", |d, _| {
+            // At 300 ppi, squares of 2 pixels with gaps of 2 pixels.
+            let at = |i: u32| craft_geom::Point::new(f64::from(i % rows) * 0.96, f64::from(i / rows) * 0.96);
+            let square = |i| craft_geom::shapes::rectangle(craft_geom::Rect::from_origin_size(at(i), (0.48, 0.48)));
+            let squares = craft_geom::PathData::new((0..rows * rows).flat_map(|i| square(i).subpaths).collect());
+            let page = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 384.0, 384.0));
+            let white = Appearance::basic(Paint::solid(Color::rgb(1.0, 1.0, 1.0)), Paint::None, 0.0);
+            let mask = OpacityMask::new(Node::path(d.alloc_id(), page, white), true);
+            let look = Appearance::basic(Paint::solid(cmyk(BLACK.0)), Paint::None, 0.0);
+            let art = Node::path(d.alloc_id(), squares, look).with_mask(Some(Box::new(mask)));
+            let layer = d.default_layer().unwrap();
+            d.insert(Some(layer), 0, art)?;
+            Ok(())
+        })
+        .unwrap();
+        let eps = json!({"previewFormat": "none", "thumbnails": false, "flattenerPreset": "medium"});
+        let print = json!({"format": "postscript", "flattenerPreset": "medium"});
+        for (command, params) in [("document.exportEps", eps), ("file.print", print)] {
+            let reply = s.execute(command, &params).unwrap();
+            let warnings = reply["warnings"].as_array().unwrap();
+            assert_eq!(warnings.iter().any(|w| w == crate::cmd::flatten::INKS_IN_RGB), noted, "{command}, {rows} rows: {warnings:?}");
+        }
+    }
+}
+
 /// A feathered object in a pattern tile fades on its plate in PostScript, whose patterns hold no
 /// opacity masks.
 #[test]

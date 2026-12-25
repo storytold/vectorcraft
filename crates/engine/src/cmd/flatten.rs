@@ -91,3 +91,7 @@ pub(crate) const GRADIENTS_RASTERIZED: &str = "gradients or meshes that meet tra
 /// The export warning given when the outline of a flattened opaque image can cover gaps in its art.
 pub(crate) const GAPS_COVERED: &str =
     "transparent art is too complex to outline exactly: its opaque image can cover gaps in the art, which simpler paths or clipping paths avoid";
+
+/// The warning given when the image of flattened art in a CMYK document is written in RGB, in print and EPS.
+pub(crate) const INKS_IN_RGB: &str =
+    "transparent art is too detailed for a CMYK image: it is written as an RGB image, so its colors can print in other inks, black in all four";
