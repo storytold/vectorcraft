@@ -32,6 +32,13 @@ impl Session {
         });
         // Clicks find an image's own fills and strokes where their effects draw them.
         vectorcraft_doc::hit::set_image_paint(vectorcraft_render::effects::image_paint);
+        // Clicks and marquees find the letters that stand out of a type area or off a type path.
+        vectorcraft_doc::hit::set_letter_boxes(vectorcraft_render::effects::preview::letter_boxes);
+        // An image that a renderer found it can't decode covers nothing.
+        vectorcraft_doc::hit::set_image_decodes(
+            |blob| vectorcraft_render::image_known_decodable(blob) != Some(false),
+            vectorcraft_render::undecodable_images_noted,
+        );
         vectorcraft_doc::hit::set_text_outline(|symbols, text, reserve, place_inline| {
             vectorcraft_render::effects::outline_text_with_inlines(
                 symbols,
@@ -39,7 +46,7 @@ impl Session {
                 text,
                 &vectorcraft_render::effects::InstanceRowEffects::default(),
                 |count| reserve(count).then_some(()).ok_or(()),
-                |art, xf| Ok(place_inline(art, xf)),
+                |art, placement| Ok(place_inline(art, placement)),
             )
             .ok()
             .flatten()
@@ -122,6 +129,7 @@ impl Session {
             replaying: false,
             shape_drawn: false,
             prefs_resets: Vec::new(),
+            deleted_export_presets: Default::default(),
             saved_files: Vec::new(),
             tool_panic: None,
             tool_resets: 0,
@@ -137,6 +145,7 @@ impl Session {
             gradient_mid: None,
             gradient_midpoint_writes: 0,
             active_appearance_item: None,
+            appearance_item_writes: 0,
             eyedropper_sample: None,
             last_solid: Color::WHITE,
             last_gradient: GradientPaint::new(Default::default()),
@@ -175,6 +184,8 @@ impl Session {
             plugin_files: None,
             #[cfg(not(target_arch = "wasm32"))]
             own_dirs: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            own_fonts: None,
             panel_states: Default::default(),
             plugin_checked: Vec::new(),
             plugin_calling: None,
@@ -207,6 +218,7 @@ impl Session {
             place_queue_roots: None,
             place_queue_loads: 0,
             image_hand_off: None,
+            embed_hand_off: None,
             trace_hand_off: None,
             centerline_hand_off: None,
             concept: Default::default(),
@@ -233,6 +245,7 @@ impl Session {
             pointer_held: false,
             holds_previews: false,
             sampled_preview: None,
+            feeds_samples: false,
             tool_drag: None,
             ended_gesture: false,
             press_drag: None,
@@ -279,6 +292,8 @@ impl Session {
             script_unfenced: None,
             script_printers: None,
             script_prints: Vec::new(),
+            script_workspaces: None,
+            script_workspace_changes: Vec::new(),
             window_views: vec![],
             script_copy_first: cfg!(target_arch = "wasm32"),
         }
@@ -518,17 +533,23 @@ impl Session {
     /// holds for the type in symbol definitions, pattern tiles, graph designs and opacity masks too,
     /// not only in the layers (#1738).
     pub(crate) fn refresh_text_bounds(doc: &mut Document) -> Vec<String> {
+        Self::refresh_text_bounds_after_font_load(doc, false)
+    }
+
+    /// Refresh text bounds before opening, including already measured type when fonts were loaded.
+    pub(crate) fn refresh_text_bounds_after_font_load(doc: &mut Document, fonts_loaded: bool) -> Vec<String> {
         // The document is not open yet: the limit set is another document's.
         let _limit = vectorcraft_doc::canvas::CoordLimit::set(doc.coord_limit());
-        let mut warnings = Self::refresh_text_bounds_keeping_wrap(doc);
+        let mut warnings = Self::refresh_text_bounds_keeping_wrap(doc, fonts_loaded);
         if let Some(warning) = cmd::textwrap::refresh_after_measurement(doc) {
             warnings.push(warning.into());
         }
         warnings
     }
 
-    /// [`Session::refresh_text_bounds`] with area type left in the wrap shapes it is stored with.
-    pub(crate) fn refresh_text_bounds_keeping_wrap(doc: &mut Document) -> Vec<String> {
+    /// [`Session::refresh_text_bounds_after_font_load`] with area type left in the wrap shapes it is
+    /// stored with.
+    pub(crate) fn refresh_text_bounds_keeping_wrap(doc: &mut Document, fonts_loaded: bool) -> Vec<String> {
         // The document is not open yet: the limit set is another document's.
         let _limit = vectorcraft_doc::canvas::CoordLimit::set(doc.coord_limit());
         // The fonts files carried for their type draw it ([`vectorcraft_doc::FileFonts`]).
@@ -537,7 +558,11 @@ impl Session {
         doc.resolve_inline_art();
         let mut uncached = |t: &TextObject| t.cached_bounds.is_none();
         for tree in text_trees_mut(doc) {
-            each_text_where(tree, &mut uncached, &mut cmd::typecmd::refresh_bounds_for_first_frame);
+            if fonts_loaded {
+                remeasure_tree(tree);
+            } else {
+                each_text_where(tree, &mut uncached, &mut cmd::typecmd::refresh_bounds_for_first_frame);
+            }
         }
         // The symbols' type is measured now: the inline graphics showing those symbols take their
         // art's measured size, a symbol's type before the type that shows that symbol inline.
@@ -855,6 +880,8 @@ impl Session {
         st.view = old.view.clone();
         st.new_type_attrs.clone_from(old.chosen_new_type_attrs());
         st.layers_open = old.layers_open.clone();
+        // The fonts from the files that came with the document stay in use.
+        st.document_fonts = old.document_fonts.clone();
         let old = std::mem::replace(&mut self.docs[index], st);
         if let Some(stash) = &mut self.batch_stash {
             stash.docs.push(old);
@@ -938,6 +965,8 @@ impl Session {
             self.forget_concept_jobs(uid);
             self.font_reflow_selection_lost.remove(&uid);
         }
+        // Fonts from the document's own files that another open document is drawn in stay with that one.
+        cmd::documentfonts::hand_over(&mut self.docs, index);
         let old = self.docs.remove(index);
         if let Some(stash) = &mut self.batch_stash {
             stash.docs.push(old);

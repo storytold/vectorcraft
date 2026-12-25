@@ -123,6 +123,12 @@ pub struct Interaction {
     /// A transform or a perspective edit with `copy` keeps the copies it made of the snapshot here
     /// ([`PreviewCopies`]).
     pub(crate) copies: Option<Arc<PreviewCopies>>,
+    /// Whether the last preview made a copy. One that failed, or that asked for a copy and changed
+    /// nothing, made none.
+    pub(crate) preview_copied: bool,
+    /// Whether this interaction has shown a copy: a preview made one, and it was the last of its batch
+    /// where [`crate::Session::pointer_samples`] fed one.
+    pub(crate) copy_shown: bool,
     /// The bounding box of `selection` in `doc`, measured once for a move drag
     /// ([`crate::Session::move_drag_box`]): each step offsets it by the drag's move.
     pub(crate) move_box: std::sync::OnceLock<Option<vectorcraft_doc::OrientedBox>>,
@@ -511,6 +517,10 @@ pub struct UndoScope {
     pub(crate) new_type: NewTypeStart,
     /// The active Appearance row when the scope began.
     pub(crate) appearance_item: Option<crate::cmd::appearance::ActiveItem>,
+    /// [`Session::appearance_item_writes`] when the scope began, if the interaction in progress had moved that row. A
+    /// canceled joined scope keeps what the interaction changed by then, so the row goes back to where it was moved
+    /// unless one was chosen since.
+    pub(crate) preview_moved_row: Option<u64>,
     /// Enclosing step metadata, restored when a joined scope is canceled.
     pub(crate) row_metadata: Option<(Option<Option<crate::cmd::appearance::ActiveItem>>, bool)>,
     pub(crate) row_remaps: u64,

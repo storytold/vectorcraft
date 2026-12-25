@@ -22,13 +22,13 @@ use vectorcraft_doc::live::{
     Coons, EnvelopeKind, EnvelopeOptions, GradientMesh, H_DOWN, H_LEFT, H_RIGHT, H_UP, MeshPoint, PreserveShape, WARP_NET, envelope_content_boxes,
     envelope_grid, envelope_stroke_margin, top_object_orientation, top_object_subpath, warp_grid,
 };
-use vectorcraft_doc::{Document, Node, NodeKind};
+use vectorcraft_doc::{Node, NodeKind};
 
 use super::{EnvelopeContents, MAX_NEST, Writer, Xy, hide};
-use crate::import::{DEFORM_PLUGIN, EnvelopeGridPoint as GridPoint, envelope_outline, envelope_upright, warp_number};
+use crate::import::{DEFORM_PLUGIN, EnvelopeGridPoint as GridPoint, envelope_outline, envelope_upright, holds_type, warp_number};
 use crate::ps;
 
-pub(in crate::ai_editing) const ENVELOPES: &str = "envelopes whose type is threaded, has text wrap options or is written as its outlines, envelopes without contents, envelopes in opacity masks, pattern tiles, art cut to a clipping object or other envelopes' contents, envelopes in a turned or mirrored frame, warps drawn without their style's net, meshes and top objects that the data would open in another shape, envelopes with a Fidelity that isn't a whole number, envelopes that map from a box other than their contents' bounds with or without strokes or keep bounds margins with Distort Appearance off, envelopes after the first 256 envelopes and images with a Warp, and envelopes nested more than 8 deep are written as their art in the editing data for other apps";
+pub(in crate::ai_editing) const ENVELOPES: &str = "envelopes whose type is threaded, has text wrap options or is written as its outlines, envelopes holding symbols painted with freeform gradients or gradients along or across strokes, envelopes without contents, envelopes in opacity masks, pattern tiles, art cut to a clipping object or other envelopes' contents, envelopes in a turned or mirrored frame, warps drawn without their style's net, meshes and top objects that the data would open in another shape, envelopes with a Fidelity that isn't a whole number, envelopes that map from a box other than their contents' bounds with or without strokes or keep bounds margins with Distort Appearance off, envelopes after the first 256 envelopes and images with a Warp, and envelopes nested more than 8 deep are written as their art in the editing data for other apps";
 
 /// The most rows or columns of an envelope's grid written (Make with Mesh's own limit, and the
 /// reader's).
@@ -52,20 +52,6 @@ struct Record {
 /// The `XP` that ends an envelope, after its distorted art.
 pub(super) fn plugin_line() -> String {
     format!("{} 1 0 0 XP", ps::bytes(DEFORM_PLUGIN.as_bytes()))
-}
-
-/// Does `n`, or anything in it, hold type?
-fn holds_type(n: &Node) -> bool {
-    matches!(n.kind, NodeKind::Text(_)) || n.children().is_some_and(|c| c.iter().any(|k| holds_type(k)))
-}
-
-/// Is all the type in `n`, and in anything in it, type the reader can make an envelope's contents
-/// of: none of it is a frame of threaded type or has text wrap options.
-fn type_reads_back(n: &Node, doc: &Document) -> bool {
-    match &n.kind {
-        NodeKind::Text(_) => n.extras().wrap.is_none() && !doc.text_threads.iter().any(|th| th.contains(&n.id)),
-        _ => n.children().is_none_or(|c| c.iter().all(|k| type_reads_back(k, doc))),
-    }
 }
 
 /// The record of envelope `n` (its parts given), or `None` where the reader would open it in
@@ -355,6 +341,15 @@ fn top_object_grid(path: &PathData, corners: Option<[u32; 4]>) -> Option<(usize,
 }
 
 impl Writer<'_> {
+    /// Is all the type in `n`, and in anything in it, type the reader can make an envelope's contents
+    /// of: none of it is a frame of threaded type or has text wrap options.
+    fn enveloped_type_reads_back(&mut self, n: &Node) -> bool {
+        match &n.kind {
+            NodeKind::Text(_) => n.extras().wrap.is_none() && self.thread_of(n.id).is_none(),
+            _ => n.children().is_none_or(|c| c.iter().all(|k| self.enveloped_type_reads_back(k))),
+        }
+    }
+
     /// Envelope `n`, of transparency `xy`, as a live envelope (see the module's form), outside opacity
     /// masks' art, pattern tiles and art cut to a clipping object. On a large canvas it is written at
     /// the document's reduced size, its saved box size included, which the reader reads at the
@@ -362,14 +357,15 @@ impl Writer<'_> {
     /// envelope's contents again.
     /// False, writing nothing, where it is written as its art instead: where the reader would open it
     /// in another shape, or with its type as drawn art (threaded type, type with text wrap options,
-    /// type written as its outlines), or some of it is left out for the object limit
+    /// type written as its outlines), or its contents hold a live instance of a symbol painted with
+    /// gradients it draws as their average color, or some of it is left out for the object limit
     /// ([`Self::take_objects`]).
     pub(super) fn envelope(&mut self, n: &Node, xy: Xy) -> bool {
         let NodeKind::Envelope { content, kind, fidelity, editing, options, frame } = &n.kind else { return false };
         if self.hidden > 0 || self.clip.is_some() || self.nest >= MAX_NEST || self.checks_left == 0 {
             return false;
         }
-        if content.iter().any(|c| holds_type(c)) && !content.iter().all(|c| type_reads_back(c, self.doc)) {
+        if content.iter().any(|c| holds_type(c)) && !content.iter().all(|c| self.enveloped_type_reads_back(c)) {
             return false;
         }
         let Some(record) = record(n, content, kind, *fidelity, *editing, options, **frame) else { return false };
@@ -388,6 +384,8 @@ impl Writer<'_> {
         let defined = self.defined_symbols.len();
         self.nest += 1;
         self.hidden += 1;
+        let flat = std::mem::replace(&mut self.flat_gradients, true);
+        let art_before = std::mem::take(&mut self.wrote_gradient_art);
         // The group before the dictionary: the grid, or the contents while they are edited.
         let outer = std::mem::take(&mut self.body);
         let opened = self.open_group("u");
@@ -426,6 +424,9 @@ impl Writer<'_> {
         let _ = writeln!(self.body, "%_X+\n%_ (AIDeformArtKey) ,\n%_{} /Int (AIDeformStyle) ,\n%_;\n%_\n%_9 () XW", record.style);
         // Type in the contents written as its outlines would open as drawn art, not as type.
         let outlines = self.outlined != outlined;
+        // Live instances in the contents would draw the gradients their symbols keep, and the drawn
+        // art the average colors, so the reader would keep the drawn art.
+        let gradient_art = std::mem::replace(&mut self.wrote_gradient_art, art_before);
         self.hidden -= 1;
         self.nest -= 1;
         // The distorted art, which takes the envelope's lock, visibility, transparency, name and
@@ -433,7 +434,8 @@ impl Writer<'_> {
         // wrap options stay in the art's dictionary.
         self.state(n.locked, !n.visible);
         self.drawn_art(n, xy, None, false);
-        if !opened || outlines || self.left_out_since(charges) {
+        self.flat_gradients = flat;
+        if !opened || outlines || gradient_art || self.left_out_since(charges) {
             let lines = self.body.split_off(start);
             self.give_back(charges, &lines);
             self.bound.truncate(bound);
@@ -444,7 +446,7 @@ impl Writer<'_> {
             }
             // The warnings of art written as its art again are that art's.
             if !self.left_out_since(charges) {
-                self.warnings.truncate(warnings);
+                self.warnings_back(warnings);
             }
             (self.state, self.gs, self.block_end) = (state, gs, usize::MAX);
             return false;
