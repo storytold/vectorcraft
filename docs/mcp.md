@@ -23148,11 +23148,13 @@ read the installed packs; the web app has none, and no `proof.*` commands.
   failure of each locale (`errors`; `""` is the index fetch), whether downloading is on (`downloads`), a test index
   used instead of the pinned one (`indexOverride`, from `CRAFT_LANGUAGE_PACK_INDEX`) and whether there is a store to
   install into (`available`), and the languages of the front document's visible, unlocked type that have no
-  dictionary (`missing`: each `lang` with its pack's `locale`, `null` before the index is first fetched; a language the
-  fetched index has no pack for is left out). `refresh: true` fetches the index again.
+  dictionary (`missing`: each `lang` with the `locale` of the pack that has one, `null` before the index is first
+  fetched, and `hyphenation`, `true` when the language has no break points without the pack and gets them from it; a
+  language the fetched index has no dictionary for is left out). `refresh: true` fetches the index again.
 - `proof.installPack {locale}` downloads a pack, checks its sha256 and installs it (fetching the index first when it
-  doesn't list the locale). Every open document is laid out and checked again with it. `locale` is the pack's tag,
-  like `nl` or `pt-br` (`pt_BR` reads as `pt-br`).
+  doesn't list the locale). Every open document is laid out and checked again with it: spelling uses its dictionary,
+  and German, Italian, Polish and Portuguese type hyphenates with its patterns, if it has any. In other languages it
+  adds no break points. `locale` is the pack's tag, like `nl` or `pt-br` (`pt_BR` reads as `pt-br`).
 - `proof.removePack {locale}` removes an installed pack, not while it installs.
 
 Installs and index fetches need downloading on. Only the person using a Craft app turns it on, with their own click
