@@ -1848,31 +1848,47 @@ fn pasted_fill(s: &Session, r: &serde_json::Value) -> vectorcraft_color::Color {
     fill_of(s, vectorcraft_doc::NodeId(r["ids"][0].as_u64().unwrap()))
 }
 
-fn cmyk_without_saturation_readback() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+/// A CMYK profile whose Relative Colorimetric table separates black into an infinite amount of
+/// black ink, so its black point can't be measured. Colors that take under 80% black get none.
+fn cmyk_without_measurable_black() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let mut bytes = cms::icc_bytes(cms::GENERIC_CMYK)?.to_vec();
-    let count = u32::from_be_bytes(bytes[128..132].try_into()?) as usize;
-    let (tags, _) = bytes[132..132 + 12 * count].as_chunks_mut::<12>();
-    let tag = tags.iter_mut().find(|tag| &tag[..4] == b"A2B2").ok_or("the profile has no A2B2 tag")?;
-    // Hide the readback table while retaining the Saturation separator and both Relative tables.
-    tag[..4].copy_from_slice(b"test");
+    let word = |bytes: &[u8], at: usize| Ok::<_, std::array::TryFromSliceError>(u32::from_be_bytes(bytes[at..at + 4].try_into()?) as usize);
+    let count = word(&bytes, 128)?;
+    let entry = (0..count).map(|i| 132 + 12 * i).find(|at| bytes[*at..].starts_with(b"B2A1")).ok_or("the profile has no B2A1 tag")?;
+    let (start, size) = (word(&bytes, entry + 4)?, word(&bytes, entry + 8)?);
+    let mut table = bytes[start..start + size].to_vec();
+    // The ink curves move to the end of a copy of the table: three that change nothing, and
+    // (100k - 80)^100 for black ink.
+    let curves = u32::try_from(table.len())?;
+    table[28..32].copy_from_slice(&curves.to_be_bytes());
+    table.extend(b"curv\0\0\0\0\0\0\0\0".repeat(3));
+    table.extend(b"para\0\0\0\0\0\x01\0\0");
+    for value in [100i32, 100, -80] {
+        table.extend((value << 16).to_be_bytes());
+    }
+    let place = [u32::try_from(bytes.len())?, u32::try_from(table.len())?];
+    bytes[entry + 4..entry + 12].copy_from_slice(&place.map(u32::to_be_bytes).concat());
+    bytes.extend(table);
+    let size = u32::try_from(bytes.len())?;
+    bytes[..4].copy_from_slice(&size.to_be_bytes());
     Ok(bytes)
 }
 
 #[test]
 fn open_revert_and_paste_report_skipped_cmyk_black_point_compensation() {
     const SOURCE: &str = "Test Complete CMYK";
-    const DEST: &str = "Test CMYK Without Saturation Readback";
+    const DEST: &str = "Test CMYK Without Measurable Black";
     let _g = settings();
     let _reset_source = ColorSettingsReset { profile: Some(SOURCE), paths: vec![] };
     let _reset_dest = ColorSettingsReset { profile: Some(DEST), paths: vec![] };
     let dir = fresh_dir("cmyk-compensation-unavailable");
     let path = dir.join("tagged.vectorcraft");
     let source = cms::icc_bytes(cms::FOGRA51_CMYK).unwrap();
-    let dest = cmyk_without_saturation_readback().unwrap();
+    let dest = cmyk_without_measurable_black().unwrap();
     cms::register_icc(&source, Some(SOURCE.into())).unwrap();
     cms::register_icc(&dest, Some(DEST.into())).unwrap();
     let mut s = session();
-    exec(&mut s, "edit.colorSettings", json!({"cmyk": DEST, "intent": "saturation", "bpc": true, "cmykPolicy": "convert"}));
+    exec(&mut s, "edit.colorSettings", json!({"cmyk": DEST, "intent": "relative", "bpc": true, "cmykPolicy": "convert"}));
     exec(&mut s, "file.new", json!({"width": 100, "height": 100, "colorMode": "cmyk"}));
     exec(&mut s, "edit.assignProfile", json!({"cmyk": SOURCE}));
     let id = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
@@ -1883,7 +1899,7 @@ fn open_revert_and_paste_report_skipped_cmyk_black_point_compensation() {
     exec(&mut s, "edit.copy", json!({}));
     exec(&mut s, "file.new", json!({"width": 100, "height": 100, "colorMode": "cmyk"}));
 
-    let intent = cms::Intent::Saturation;
+    let intent = cms::Intent::RelativeColorimetric;
     let without_bpc = cms::Cms::new(&cms::ColorSettings { bpc: false, ..cms::ColorSettings::default() }).unwrap();
     let expected = without_bpc.with_cmyk_icc(&source).unwrap().convert_into(&without_bpc.with_cmyk_icc(&dest).unwrap(), &original, intent);
     let warns_bpc = |warning: &serde_json::Value| warning.as_str().is_some_and(|w| w.contains("without black-point compensation"));
@@ -1910,14 +1926,14 @@ fn gradient_mesh_warns_when_cmyk_black_point_compensation_is_skipped() {
     use image::ImageEncoder as _;
     use vectorcraft_doc::{NodeId, NodeKind};
 
-    const DEST: &str = "Test Mesh CMYK Without Saturation Readback";
+    const DEST: &str = "Test Mesh CMYK Without Measurable Black";
     let _g = settings();
     let _reset = ColorSettingsReset { profile: Some(DEST), paths: vec![] };
     let dir = fresh_dir("mesh-compensation-unavailable");
-    let dest = cmyk_without_saturation_readback().unwrap();
+    let dest = cmyk_without_measurable_black().unwrap();
     cms::register_icc(&dest, Some(DEST.into())).unwrap();
     let mut s = session();
-    exec(&mut s, "edit.colorSettings", json!({"cmyk": DEST, "intent": "saturation", "bpc": true}));
+    exec(&mut s, "edit.colorSettings", json!({"cmyk": DEST, "intent": "relative", "bpc": true}));
     exec(&mut s, "file.new", json!({"width": 100, "height": 100, "colorMode": "cmyk"}));
     let without_bpc = cms::Cms::new(&cms::ColorSettings { bpc: false, ..cms::ColorSettings::default() }).unwrap().with_cmyk_icc(&dest).unwrap();
     let multi_path = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
@@ -1927,7 +1943,7 @@ fn gradient_mesh_warns_when_cmyk_black_point_compensation_is_skipped() {
         Ok(())
     })
     .unwrap();
-    let intent = cms::Intent::Saturation;
+    let intent = cms::Intent::RelativeColorimetric;
     let rgb = [50u8, 200, 50];
     let values = rgb.map(|v| f32::from(v) / 255.0);
     for profile in [None, Some(cms::DISPLAY_P3)] {
@@ -3651,14 +3667,14 @@ fn a_cmyk_tiff_read_before_the_policy_changes_stops_showing_through_its_profile(
 /// larger one.
 #[test]
 fn an_image_converted_without_black_point_compensation_is_reported() {
-    const DEST: &str = "Test Image CMYK Without Saturation Readback";
+    const DEST: &str = "Test Image CMYK Without Measurable Black";
     let _g = settings();
     let _reset = ColorSettingsReset { profile: Some(DEST), paths: vec![] };
-    cms::register_icc(&cmyk_without_saturation_readback().unwrap(), Some(DEST.into())).unwrap();
+    cms::register_icc(&cmyk_without_measurable_black().unwrap(), Some(DEST.into())).unwrap();
     let source = cms::icc_bytes(cms::FOGRA51_CMYK).unwrap();
     for (bpc, side) in [(true, 16), (true, 300), (false, 16)] {
         let mut s = session();
-        exec(&mut s, "edit.colorSettings", json!({"cmyk": DEST, "intent": "saturation", "bpc": bpc, "cmykPolicy": "convert"}));
+        exec(&mut s, "edit.colorSettings", json!({"cmyk": DEST, "intent": "relative", "bpc": bpc, "cmykPolicy": "convert"}));
         let tiff = cmyk_tiff(side, [0, 255, 0, 0], Some(&source));
         let r = exec(&mut s, "file.place", json!({"name": "magenta.tif", "dataBase64": b64(&tiff)}));
         let images = &s.doc().unwrap().doc.images;

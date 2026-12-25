@@ -109,6 +109,9 @@ pub(super) struct Asked {
     pub(super) add: Option<char>,
     /// Whether to assign the selected glyph artboards.
     pub(super) assign: bool,
+    /// What to do with the installed font, and who asked.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) install: Option<(install::Asked, crate::font_downloads::Caller)>,
 }
 
 /// The Create Font window's contents for one frame.
@@ -127,6 +130,9 @@ pub(super) struct Contents<'a> {
     pub(super) lang: crate::i18n::Lang,
     /// Whether preview jobs run inline.
     pub(super) manual_preview: bool,
+    /// What the controls of the installed font show; `None` hides them.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) install: Option<install::Shown>,
     /// Whether an outline report or a spacing proof starts to scroll into view in this frame.
     pub(super) revealed: bool,
     /// The actions requested in this frame.
@@ -833,6 +839,8 @@ impl Contents<'_> {
         self.messages(ui, scrolls);
         let s = &mut *self.s;
         let action = &mut self.asked.action;
+        #[cfg(not(target_arch = "wasm32"))]
+        let (installed, asked_install) = (self.install, &mut self.asked.install);
         let format = s.export_format.unwrap_or(EXPORTS[0]);
         let entries = EXPORTS.map(|ext| Entry::new(ext, tr(export_name(ext))));
         let narrow = ui.available_width() < NARROW_SELECT;
@@ -856,13 +864,24 @@ impl Contents<'_> {
                 *action = Some(s.export_format.unwrap_or(EXPORTS[0]));
             }
         };
+        // The web build has no font store.
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut install = |ui: &mut egui::Ui| {
+            if let Some(asked) = installed.and_then(|shown| install::controls(ui, shown, lang)) {
+                *asked_install = Some((asked, crate::dialogs::missing_fonts::download::caller(ui)));
+            }
+        };
         if narrow {
             ui.horizontal_wrapped(|ui| actions(ui, action));
             export(ui, action);
+            #[cfg(not(target_arch = "wasm32"))]
+            ui.horizontal_wrapped(install);
         } else {
             Row::new().wrap(true).show(ui, |ui, _| {
                 actions(ui, action);
                 export(ui, action);
+                #[cfg(not(target_arch = "wasm32"))]
+                install(ui);
             });
         }
     }
@@ -913,6 +932,15 @@ impl Contents<'_> {
         }
         if let Some(error) = &s.outline_error {
             found(Message::Error, show_error(ui, lang, error).rect);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Some(done) = s.install.done {
+                found(Message::Installed, notice(ui, Tone::Good, tr(done).to_owned()));
+            }
+            if let Some(error) = &s.install.error {
+                found(Message::Installed, show_error(ui, lang, error).rect);
+            }
         }
         if let Some(warnings) = self.st.and_then(|st| self.state.font_export_warnings.get(&st.uid)) {
             let warnings: Vec<_> = warnings.iter().map(|warning| crate::i18n::tr(lang, warning)).collect();

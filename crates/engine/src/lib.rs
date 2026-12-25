@@ -20,6 +20,8 @@ mod font_formats;
 mod font_gradients;
 mod font_import;
 pub use font_import::{FontOutlineBrowse, FontOutlineCoverage};
+#[cfg(not(target_arch = "wasm32"))]
+pub mod font_install;
 mod font_metadata;
 mod font_opentype;
 mod font_spacing;
@@ -296,6 +298,9 @@ pub struct Session {
     /// A desktop worker may parse an ambientCG archive before its matching install command.
     #[cfg(not(target_arch = "wasm32"))]
     pub prepared_material_source: Option<cmd::materials::ambientcg::PreparedDownload>,
+    /// Where Create Font and `document.installFont` install fonts; `None` until the app sets it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub own_fonts: Option<Arc<font_install::OwnFonts>>,
     /// The graph designs of the documents loaded as swatch libraries (Window → Swatch Libraries →
     /// Other Library…), for the Graph Column and Graph Marker dialogs; not saved.
     pub graph_design_libraries: cmd::swatchlib::DesignLibraries,
@@ -747,7 +752,8 @@ pub(crate) use command_sets::SELECTS_GIVEN_IDS;
 #[cfg(test)]
 use command_sets::given_ids;
 pub use command_sets::{
-    DRAWS_NEW_ART, DRAWS_SHAPE, FIT_ACTIVE_ARTBOARD, ON_ACTIVE_ARTBOARD, journaled_file_query, waits_for_plugin_loads, waits_for_tool_edit,
+    DRAWS_NEW_ART, DRAWS_SHAPE, FIT_ACTIVE_ARTBOARD, ON_ACTIVE_ARTBOARD, journaled_file_query, refreshes_fonts, waits_for_plugin_loads,
+    waits_for_tool_edit,
 };
 pub use doc_state::{DocState, LastSelectionCommand, LayersReveal, Moved, OpenRows, RecalledSelection, WindowView};
 pub use error::{EngineError, READ_ONLY_LOCATION, Result, SCRIPT_BUSY};

@@ -1014,9 +1014,12 @@ pub(crate) fn reselect(app: &mut VectorcraftApp, back: &Reselect) {
 /// the image replaces the internal clipboard, the objects selected when the paste started are
 /// selected again, and the paste command runs as it runs at once ([`VectorcraftApp::run`]), into
 /// the layer that was current when it started, with its errors in the status bar. A Copy or Cut
-/// made since the paste started keeps the internal clipboard it made.
+/// made since the paste started keeps the internal clipboard it made, and so does a
+/// `clipboard.import*` command.
 fn finish_paste(app: &mut VectorcraftApp, paste: Paste) {
-    let kept = (app.clipboard_publishing.latest() != paste.copied).then(|| app.session.clipboard.clone());
+    let import = app.session.clipboard.import.number();
+    let imported = import.is_some() && import != paste.clipboard.import.number();
+    let kept = (imported || app.clipboard_publishing.latest() != paste.copied).then(|| app.session.clipboard.clone());
     let mut source = None;
     // What another app copied replaces the internal clipboard; the formats of the app's last copy then
     // belong to a Copy or Cut made since the paste started, when there is one.
