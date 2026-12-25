@@ -3175,12 +3175,21 @@ mod tests {
         assert!(linked(&"a".repeat(3199)) - linked("a") >= 5 * (1 + 8) * 100, "an href");
     }
 
-    /// Without a resource only `inherit` tells that one value may be read for many elements, and the
-    /// links of a filter outside every resource count as nothing made. The first two assertions give 0
-    /// without each, and the last gives 100 when only the element counts, not its runs of text.
+    /// Without a resource only `inherit` and a style sheet tell that one value may be read for many
+    /// elements, and the links of a filter outside every resource count as nothing made. The assertions
+    /// for these give 0 without each, and the last gives 100 when only the element counts, not its runs
+    /// of text.
     #[test]
     fn long_values_of_the_drawing_itself_count() {
         let long = long_value();
+        for name in ["transform", "opacity", "clip-path", "mask"] {
+            let sheet = format!("<style>.a{{{name}:{long}}}</style>{}<rect/>", "<rect class='a'/>".repeat(5));
+            assert_eq!(counted(&sheet), (0, 5 * 100), "{name} from a style sheet");
+            // What one element gives itself is read once, with the element.
+            assert_eq!(counted(&format!("<rect {name}='{long}'/>")), (0, 0), "{name} of one element");
+        }
+        // usvg doesn't take a size from a style sheet.
+        assert_eq!(counted(&format!("<style>rect{{width:{long}}}</style><rect/><rect/>")), (0, 0), "a size from a style sheet");
         let inherited = "<g opacity='inherit'/>".repeat(5);
         assert_eq!(counted(&format!("<g opacity='{long}'>{inherited}</g>")), (0, (1 + 5) * 100), "a parent");
         assert_eq!(counted(&format!("<g filter='{}'/>", "url(#x) ".repeat(400))), (0, 100), "a filter");

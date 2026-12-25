@@ -124,6 +124,21 @@ const OWN: [&str; 75] = [
     "systemLanguage",
 ];
 
+/// Those of [`OWN`] that usvg takes from a style sheet (`is_presentation` in `parser/svgtree/mod.rs`).
+const STYLED: [&str; 11] = [
+    "transform",
+    "transform-origin",
+    "opacity",
+    "clip-path",
+    "mask",
+    "filter",
+    "stop-color",
+    "stop-opacity",
+    "flood-color",
+    "flood-opacity",
+    "lighting-color",
+];
+
 /// What reading the long values of an element counts as, in [`SHARES`] of an element read.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Reads {
@@ -340,11 +355,11 @@ pub(super) fn is_long(n: XNode) -> bool {
     n.attributes().any(|a| a.value().len() > SHORT / 2 || a.value().contains("inherit")) && Given::of(n, &[]).is_long()
 }
 
-/// May those of `rule`?
+/// May those of `rule`? It can give one value to many elements, each of which usvg reads it for.
 pub(super) fn is_long_rule(rule: &simplecss::Rule) -> bool {
     let mut given = Given::default();
     given.add_rule(rule);
-    given.is_long()
+    given.is_long() || rule.declarations.iter().any(|d| STYLED.contains(&d.name) && long(d.value) > 0)
 }
 
 /// What is around an element.
