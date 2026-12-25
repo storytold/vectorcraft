@@ -1223,9 +1223,10 @@ fn rasterize_whole_art(doc: &vectorcraft_doc::Document, nodes: Vec<Node>, p: &Va
     if let Ok(image) = effects::try_whole_effects(|| rasterize_art(doc, nodes.clone(), p, cmd, true, false)) {
         return image;
     }
-    let mut shown: Vec<Node> = nodes.iter().filter(|n| n.opacity > 0.0).cloned().collect();
+    // In a page knockout group, art at 0% opacity still removes the art below it.
+    let mut shown: Vec<Node> = nodes.iter().filter(|n| n.opacity > 0.0 || doc.page_knockout).cloned().collect();
     for n in &mut shown {
-        super::flatten::drop_hidden_art(n, false);
+        super::flatten::drop_hidden_art(n, doc.page_knockout);
     }
     effects::try_whole_effects(|| rasterize_art_showing(doc, nodes.clone(), Some(shown), p, cmd, true, false))
         .map_err(|_| EngineError::Other(RASTERIZE_INCOMPLETE.into()))??;
