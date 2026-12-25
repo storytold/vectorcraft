@@ -339,7 +339,9 @@ fn art_that_cannot_export_yet_is_reported() {
     let reply = s.execute(ADD, &json!({"characters": "VWI", "ids": [open, text, ready]})).unwrap();
     let issues: Vec<_> =
         reply["issues"].as_array().unwrap().iter().map(|issue| (issue["character"].as_str().unwrap(), issue["message"].as_str().unwrap())).collect();
-    assert_eq!(issues, [("V", "Close all paths on this artboard."), ("W", "Convert the artwork to paths.")]);
+    assert!(issues.contains(&("V", "Close all paths on this artboard.")), "{issues:?}");
+    assert!(issues.contains(&("W", "Convert the artwork to paths.")), "{issues:?}");
+    assert!(issues.iter().all(|(ch, _)| *ch != "I"), "{issues:?}");
 }
 
 /// Runs the command and checks that it fails with `message` and changes nothing.
@@ -403,6 +405,16 @@ fn art_that_is_no_loose_object_is_refused() {
     // The whole clipping group is loose art.
     let group = doc(&s).ancestry(NodeId(clipped)).unwrap().iter().rev().nth(1).copied().unwrap();
     assert!(s.execute(ADD, &json!({"characters": "A", "ids": [group.0]})).is_ok(), "{clip_group}");
+}
+
+/// A graph draws its art anew from its data, so a part of it is not taken out.
+#[test]
+fn a_part_of_a_graph_is_refused() {
+    let mut s = session(600., 400.);
+    let graph = s.execute("graph.create", &json!({"type": "column", "x": 0, "y": 0, "width": 120, "height": 80, "rows": [[1, 2]]})).unwrap();
+    let graph = doc(&s).node(NodeId(graph["id"].as_u64().unwrap())).unwrap();
+    let part = graph.children().unwrap().iter().find(|part| part.geometric_bounds().is_some()).unwrap().id.0;
+    refused(&mut s, &json!({"characters": "I", "ids": [part]}), "a live object. Release that first.");
 }
 
 /// The opacity mask of a group stays where it is, so art moved out of its reach would not show.

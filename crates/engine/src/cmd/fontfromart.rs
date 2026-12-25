@@ -346,14 +346,18 @@ fn characters_of(session: &Session, ids: Vec<NodeId>, cmd: &str) -> Result<Vec<A
     Ok(reading_order(items))
 }
 
-/// Whether art in `parent` still shows after a move to another place: `parent` is a layer or a group that does not clip
-/// or mask what is in it.
+/// Whether art in `parent` can move to another place and still show: `parent` is a layer or a group that does not clip
+/// or mask what is in it, and does not draw it anew as a graph, an Image Trace object and a Shaper group do.
 fn holds_loose_art(parent: &Node) -> bool {
+    let extras = parent.extras();
     matches!(parent.kind, NodeKind::Layer { .. } | NodeKind::Group { .. })
         && !parent.clips()
         && !parent.is_compound_shape()
         && !parent.is_template()
-        && parent.extras().mask.as_ref().is_none_or(|mask| mask.disabled)
+        && extras.mask.as_ref().is_none_or(|mask| mask.disabled)
+        && extras.graph.is_none()
+        && extras.trace.is_none()
+        && extras.shaper.is_none()
 }
 
 /// The box of what `node` draws, without its strokes. As in font export, hidden objects and guides in a group do not
