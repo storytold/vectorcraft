@@ -870,6 +870,21 @@ fn a_move_in_a_story_passes_a_locked_frame_its_text_flows_into() {
     assert_eq!(plain(&s, ids[0]) + &plain(&s, ids[1]), "twoone ");
 }
 
+/// A copy put after the paragraph break that ends a frame goes into the next frame, as added text
+/// does, so only a lock on that frame refuses it.
+#[test]
+fn a_copy_after_a_break_between_frames_goes_into_the_second_one() {
+    let copy = "st.words[1].duplicate(st.paragraphs[1], ElementPlacement.PLACEBEFORE)";
+    let (mut s, a, b) = threaded("one\ntwo");
+    assert_eq!((plain(&s, a), plain(&s, b)), ("one\n".into(), "two".into()));
+    run(&mut s, &format!("{HELPERS} var st = f.story; st.textFrames[0].locked = true; {copy};")).unwrap();
+    assert_eq!((plain(&s, a), plain(&s, b)), ("one\n".into(), "twotwo".into()));
+    let (mut s, a, b) = threaded("one\ntwo");
+    let out = log(&mut s, &format!("{HELPERS} var st = f.story; st.textFrames[1].locked = true; vc.log(thrown(function () {{ {copy}; }}));"));
+    assert!(out[0].as_str().is_some_and(|m| m.contains("Cannot edit TextFrame")), "{out:?}");
+    assert_eq!((plain(&s, a), plain(&s, b)), ("one\n".into(), "two".into()));
+}
+
 /// The words of every frame of the story go in one undo step, and the story's ranges keep their
 /// place.
 #[test]
