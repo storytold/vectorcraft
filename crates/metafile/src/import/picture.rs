@@ -38,7 +38,7 @@ use std::sync::{Arc, Weak};
 
 use craft_geom::{Affine, BezPath, FillRule, PathData, PathEl, Point, Rect, Shape, shapes};
 use craft_metafile::{Cap, ClipPath, HAlign, Item, Join, LineStyle, Seg, VAlign};
-use vectorcraft_color::Paint;
+use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::clipnest::{Clip, Drawn, MAX_NEST, deep_clips, nest};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, CharStyle, Dash, Document, FillLayer, ImageBlob, ImageObject, Justify, LayerColor, LineCap, LineJoin, Node, NodeId,
@@ -155,6 +155,8 @@ struct Mapper {
     region: Option<MadeRegion>,
     pending: Option<Pending>,
     averaged: Averaged,
+    /// How the objects being added, the strokes waiting included, mix with those below.
+    blend: BlendMode,
 }
 
 fn color(c: [u8; 4]) -> Paint {
@@ -198,6 +200,7 @@ impl Mapper {
             region: None,
             pending: None,
             averaged: HashMap::new(),
+            blend: BlendMode::Normal,
         }
     }
 
@@ -283,6 +286,7 @@ impl Mapper {
             return self.warn(FAR_AWAY);
         }
         node.id = self.doc.alloc_id();
+        node.blend = self.blend;
         self.out.push((clips, node));
     }
 
@@ -347,6 +351,15 @@ impl Mapper {
             *rule = if even_odd { FillRule::EvenOdd } else { FillRule::NonZero };
         }
         Some(n)
+    }
+
+    /// Add an item that mixes with those below it by `blend`.
+    fn blended(&mut self, item: Item, blend: BlendMode) {
+        if blend != self.blend {
+            self.flush();
+            self.blend = blend;
+        }
+        self.item(item);
     }
 
     fn item(&mut self, item: Item) {
@@ -1181,15 +1194,28 @@ pub(crate) fn import(bytes: &[u8]) -> Result<Imported, String> {
     Ok(m.finish(kind, lost))
 }
 
-/// Turn a metafile picture into a document.
-pub(crate) fn convert(pic: craft_metafile::Picture) -> crate::Picture {
+fn blend_mode(b: craft_metafile::Blend) -> BlendMode {
+    use craft_metafile::Blend;
+    match b {
+        Blend::Darken => BlendMode::Darken,
+        Blend::Lighten => BlendMode::Lighten,
+        Blend::Multiply => BlendMode::Multiply,
+        Blend::Screen => BlendMode::Screen,
+        Blend::Difference => BlendMode::Difference,
+        _ => BlendMode::Normal,
+    }
+}
+
+/// Turn a metafile picture into a document. `blends` holds how each item mixes with those below
+/// it; the items after its end draw over them.
+pub(crate) fn convert(pic: craft_metafile::Picture, blends: Vec<Option<craft_metafile::Blend>>) -> crate::Picture {
     let mut m = Mapper::new(f64::from(pic.width), f64::from(pic.height), (1.0, 1.0));
     if pic.truncated {
         m.warn(PICT_TRUNCATED);
     }
     let lost = Lost { skipped: pic.skipped_records, images: pic.dropped_images, clips: pic.ignored_clips, rops: pic.unplayed_raster_ops };
-    for item in pic.items {
-        m.item(item);
+    for (item, blend) in pic.items.into_iter().zip(blends.into_iter().chain(std::iter::repeat(None))) {
+        m.blended(item, blend.map_or(BlendMode::Normal, blend_mode));
     }
     let imported = m.finish(Kind::Wmf, lost);
     let mut p = crate::Picture { document: imported.document, warnings: imported.warnings };

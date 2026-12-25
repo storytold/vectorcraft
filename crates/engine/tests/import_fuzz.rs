@@ -4514,7 +4514,20 @@ fn pict_of(ops: &[(u16, Vec<u8>)]) -> Vec<u8> {
     b
 }
 
-/// A picture with shapes, a region, text, a pattern and a packed pixel map.
+/// The data of a picture's `CompressedQuickTime` opcode: a 4 × 4 image at 1:1, in the QuickTime
+/// format `codec`, that holds `data`.
+fn quicktime(codec: &[u8; 4], depth: i16, data: &[u8]) -> Vec<u8> {
+    let matrix = be16(&[1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0x4000, 0]);
+    // The matte and its rectangle, the transfer mode, the source rectangle, accuracy and mask.
+    let place = be16(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 0, 0, 0, 0]);
+    let start = [be16(&[0, 86]), codec.to_vec(), vec![0; 24], be16(&[4, 4]), vec![0; 8], (data.len() as u32).to_be_bytes().to_vec()].concat();
+    let description = [start, vec![0; 34], be16(&[depth, -1])].concat();
+    let image = [vec![0; 2], matrix, place, description, data.to_vec()].concat();
+    [(image.len() as u32).to_be_bytes().to_vec(), image].concat()
+}
+
+/// A picture with shapes, one of them inverted and one in a mode that adds its color, a region,
+/// text, a pattern, a packed pixel map and QuickTime images.
 fn pict_sample() -> Vec<u8> {
     let region = [be16(&[36, 0, 0, 20, 20]), be16(&[0, 0, 20, 0x7FFF, 10, 10, 20, 0x7FFF, 20, 0, 10, 0x7FFF, 0x7FFF])].concat();
     let table = be16(&[0, 0, 0, 1, 0, -1, 0, 0, 1, 0, 0, -1]);
@@ -4546,10 +4559,18 @@ fn pict_sample() -> Vec<u8> {
         (0x0D, be16(&[12])),
         (0x28, [be16(&[80, 10]), vec![3], b"abc".to_vec()].concat()),
         (0x98, pixmap),
+        (0x33, be16(&[0, 0, 10, 10])),
+        (0x1F, be16(&[0x4000, 0x4000, 0x4000])),
+        (0x08, be16(&[41])),
+        (0x31, be16(&[0, 0, 10, 10])),
+        // One color; four units of two bytes a line; one color.
+        (0x8200, quicktime(b"rpza", 16, &[0xE1, 0, 0, 7, 0xA0, 0x7C, 0])),
+        (0x8200, quicktime(b"rle ", 16, &[&[0; 6][..], &[1, 0xFC, 0x7C, 0, 0xFF].repeat(4)].concat())),
+        (0x8200, quicktime(b"smc ", 8, &[0xE1, 0, 0, 6, 0x60, 255])),
     ])
 }
 
-/// The sample the mutations start from opens with art and an image.
+/// The sample the mutations start from opens with art and its images.
 #[test]
 fn the_pict_sample_opens() {
     let l = vectorcraft_engine::cmd::fileio::load("x.pct", &pict_sample()).unwrap();
@@ -4561,13 +4582,14 @@ fn the_pict_sample_opens() {
         vectorcraft_doc::NodeKind::Text(_) => texts += 1,
         _ => {}
     });
-    assert!(paths > 8 && images == 1 && texts == 1, "{paths} paths, {images} images, {texts} texts, warnings {:?}", l.warnings);
+    assert!(paths > 8 && images == 4 && texts == 1, "{paths} paths, {images} images, {texts} texts, warnings {:?}", l.warnings);
 }
 
 /// PICT opcodes VectorCraft reads, and reserved ones it skips.
-const PICT_OPS: [u16; 40] = [
-    0x01, 0x03, 0x04, 0x07, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x12, 0x13, 0x14, 0x1A, 0x1B, 0x20, 0x21, 0x22, 0x23, 0x28, 0x29, 0x2A, 0x2B, 0x2C, 0x30,
-    0x31, 0x38, 0x41, 0x51, 0x61, 0x71, 0x81, 0x90, 0x91, 0x98, 0x99, 0x9A, 0x9B, 0xA1, 0x8200, 0x0024,
+const PICT_OPS: [u16; 50] = [
+    0x01, 0x03, 0x04, 0x05, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x12, 0x13, 0x14, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F, 0x20, 0x21, 0x22, 0x23,
+    0x28, 0x29, 0x2A, 0x2B, 0x2C, 0x30, 0x31, 0x33, 0x38, 0x41, 0x51, 0x61, 0x71, 0x73, 0x81, 0x83, 0x90, 0x91, 0x98, 0x99, 0x9A, 0x9B, 0xA1, 0x8200,
+    0x8201, 0x0024,
 ];
 
 proptest! {

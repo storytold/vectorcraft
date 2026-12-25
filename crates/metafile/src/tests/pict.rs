@@ -1,8 +1,9 @@
 //! QuickDraw pictures read from hand-built opcodes: versions 1 and 2, with and without the file's
-//! application data; shapes, lines, regions, patterns, text, bitmaps, pixel maps and QuickTime
-//! JPEG images; and pictures that are cut short, damaged or never end.
+//! application data; shapes, lines, regions, patterns, text, bitmaps, pixel maps, transfer modes
+//! and QuickTime images; and pictures that are cut short, damaged or never end.
 
 use craft_geom::{Point, Rect};
+use vectorcraft_color::BlendMode;
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind};
 
 use crate::import_pict;
@@ -408,6 +409,88 @@ fn quicktime_jpeg_images_are_placed_by_their_matrix() {
     assert!(r > 240 && g < 16 && b < 16, "{r} {g} {b}");
     assert!(near(n.geometric_bounds().unwrap(), Rect::new(10.0, 5.0, 18.0, 9.0), 1e-9));
     assert!(p.warnings.iter().any(|w| w.contains("couldn't be read was left out")), "{:?}", p.warnings);
+}
+
+/// The objects of `d` other than clipping paths, with their blending modes.
+fn blends(d: &Document) -> Vec<(Option<[u8; 3]>, BlendMode)> {
+    paths(d).iter().map(|n| (fill_rgb(n).or_else(|| stroke(n).map(|s| s.0)), n.blend)).collect()
+}
+
+const WHITE: Option<[u8; 3]> = Some([255; 3]);
+
+#[test]
+fn an_inverted_shape_is_a_white_difference_over_white_paper() {
+    let ops = [fg(0xFFFF, 0, 0), (0x31, rect(0, 0, 20, 20)), (0x33, rect(10, 10, 30, 30)), (0x31, rect(40, 40, 50, 50))];
+    let p = import_pict(&v2([0, 0, 50, 50], &ops)).unwrap();
+    assert!(p.warnings.is_empty(), "{:?}", p.warnings);
+    let red = (Some([255, 0, 0]), BlendMode::Normal);
+    assert_eq!(blends(&p.document), [(WHITE, BlendMode::Normal), red, (WHITE, BlendMode::Difference), red]);
+    let v = paths(&p.document);
+    assert_eq!(v[0].geometric_bounds(), v[2].geometric_bounds(), "the paper is as large as the shape");
+}
+
+#[test]
+fn lines_text_and_clipped_images_take_their_blending_mode() {
+    let clip = [be(&[10]), rect(0, 0, 40, 40)].concat();
+    let bitmap = [be(&[2]), rect(0, 0, 1, 16), rect(0, 0, 1, 16), rect(0, 0, 1, 16), be(&[2]), vec![0xFF, 0]].concat();
+    let ops = [
+        (0x01, clip),
+        (0x08, be(&[10])),
+        (0x20, be(&[10, 10, 10, 30])),
+        (0x08, be(&[8])),
+        (0x20, be(&[20, 10, 20, 30])),
+        (0x05, be(&[2])),
+        (0x28, [be(&[30, 10]), vec![1], b"A".to_vec()].concat()),
+        (0x90, bitmap),
+    ];
+    let p = import_pict(&v2([0, 0, 50, 50], &ops)).unwrap();
+    assert!(p.warnings.is_empty(), "{:?}", p.warnings);
+    let kind = |n: &Node| match &n.kind {
+        NodeKind::Path { clipping: false, .. } => Some("path"),
+        NodeKind::Text(_) => Some("text"),
+        NodeKind::Image(_) => Some("image"),
+        NodeKind::Group { .. } => Some("group"),
+        _ => None,
+    };
+    let found: Vec<_> = all(&p.document).iter().filter_map(|n| Some((kind(n)?, n.blend))).collect();
+    let (normal, invert) = (BlendMode::Normal, BlendMode::Difference);
+    // The paper of the line, the text and the bitmap (its outline), then the drawings, in one
+    // clipping group.
+    let want = [("group", normal), ("path", normal), ("text", normal), ("path", normal)];
+    assert_eq!(found, [&want[..], &[("path", invert), ("path", normal), ("text", invert), ("image", invert)]].concat());
+}
+
+#[test]
+fn spaces_in_a_copy_mode_fill_their_cells() {
+    let objects = |mode: i16| {
+        let green = (0x1B, be(&[0, -1, 0]));
+        let text = [be(&[30, 10]), vec![3], b"   ".to_vec()].concat();
+        let p = import_pict(&v2([0, 0, 50, 50], &[green, (0x05, be(&[mode])), (0x28, text)])).unwrap();
+        all(&p.document).iter().map(fill_rgb).collect::<Vec<_>>()
+    };
+    // srcCopy paints the background color behind the letters; srcOr draws only the letters.
+    assert_eq!(objects(0), [Some([0, 255, 0])]);
+    assert!(objects(1).is_empty());
+}
+
+#[test]
+fn a_mode_drawn_only_nearly_is_a_warning() {
+    // addOver, whose sum wraps around.
+    let file = |n: usize| v2([0, 0, 50, 50], &[&[(0x08, be(&[34])), fg(0xFFFF, 0, 0)][..], &vec![(0x31, rect(0, 0, 9, 9)); n]].concat());
+    let warnings = |n| import_pict(&file(n)).unwrap().warnings;
+    assert_eq!(warnings(1), ["1 drawing in a transfer mode that VectorCraft can only approximate may look different"]);
+    assert_eq!(warnings(2), ["2 drawings in a transfer mode that VectorCraft can only approximate may look different"]);
+}
+
+#[test]
+fn an_uncompressed_quicktime_image_opens_as_an_image() {
+    let mut q = quicktime(b"raw ", [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], 2, 1, &[255, 0, 0, 0, 0, 255]);
+    // Its depth, before the color table id: 24 bits a pixel.
+    q[154..156].copy_from_slice(&be(&[24]));
+    let p = import_pict(&v2([0, 0, 50, 50], &[(0x8200, q)])).unwrap();
+    assert!(p.warnings.is_empty(), "{:?}", p.warnings);
+    let imgs = images(&p.document);
+    assert_eq!((imgs.len(), imgs[0].1.as_raw().as_slice()), (1, &[255, 0, 0, 255, 0, 0, 255, 255][..]));
 }
 
 /// An image whose matrix flattens it is left out, and adds nothing to the document's images.

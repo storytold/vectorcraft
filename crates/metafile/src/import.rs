@@ -89,11 +89,19 @@ pub(crate) use picture::import;
 
 /// Read a QuickDraw picture (PICT, versions 1 and 2) through `craft_metafile`.
 pub(crate) fn import_pict(bytes: &[u8]) -> Result<crate::Picture, String> {
-    let pic = craft_metafile::parse_pict(bytes).map_err(|e| match e {
+    let mut pic = craft_metafile::parse_pict_blended(bytes).map_err(|e| match e {
         craft_metafile::Error::NotPict => "not a PICT file".to_string(),
         _ => "the PICT file is damaged".to_string(),
     })?;
-    Ok(picture::convert(pic))
+    let near = std::mem::take(&mut pic.picture.unplayed_raster_ops);
+    let mut p = picture::convert(pic.picture, pic.blends);
+    if near > 0 {
+        p.warnings.push(format!(
+            "{near} drawing{} in a transfer mode that VectorCraft can only approximate may look different",
+            if near == 1 { "" } else { "s" }
+        ));
+    }
+    Ok(p)
 }
 
 /// The longer side of a CGM picture without a metric scale, points (8 inches).
@@ -103,7 +111,7 @@ const CGM_SIDE: f64 = 576.0;
 pub(crate) fn import_cgm(bytes: &[u8]) -> Result<crate::Picture, String> {
     let cgm = craft_metafile::parse_cgm(bytes, CGM_SIDE).map_err(|e| e.to_string())?;
     let n = cgm.notes;
-    let mut p = picture::convert(cgm.picture);
+    let mut p = picture::convert(cgm.picture, vec![]);
     let notes = [
         (n.fills_approximated, "hatch, pattern and interpolated fills were filled with their fill color"),
         (n.more_pictures, "the file holds more than one picture: only the first was read"),
