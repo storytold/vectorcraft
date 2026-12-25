@@ -6,12 +6,16 @@
 //! link that leads back, it drops the link and starts again, from the first element of the SVG. The
 //! copies `<use>`s show are gone through like any other element. It also reads the `filter` of the
 //! element each `feImage` shows, drawn or not.
+//!
+//! A link names the last element with its id. In a copy a `<use>` shows, only the spans of a text keep
+//! their ids. A paint leads back to a pattern when it names the id of the pattern, also when another
+//! element with that id is the last one.
 
 use std::collections::{HashMap, HashSet};
 
 use usvg::roxmltree;
 
-use super::{BREAKABLE, FILTER, Measure, PAINTS, Reader, SERVERS, Shows, XNode, circles, is_part, spans, svg_name, urls};
+use super::{BREAKABLE, FILTER, Measure, PAINTS, Reader, SERVERS, Shows, XNode, circles, id_of, is_part, shown_id, spans, svg_name, urls};
 
 /// How many elements looked at in a search count as one element read: usvg only looks for one
 /// attribute of each.
@@ -57,12 +61,30 @@ pub(super) fn count<'a, 'i>(reader: &mut Reader<'a, 'i, '_>, held: &Held<'a, 'i>
     // usvg reads the whole `filter` of what each `feImage` shows, to see whether it names the filter
     // the `feImage` is in.
     let mut bytes = 0u64;
-    for (image, times) in held.elements.iter().zip(&held.times).filter(|(n, _)| svg_name(**n) == Some("feImage")) {
-        if let Some(shown) = reader.shown_by(*image) {
-            bytes = bytes.saturating_add(reader.filter_bytes(shown).saturating_mul(*times));
-        }
+    let images: Vec<_> = held.elements.iter().zip(&held.times).filter(|(n, _)| svg_name(**n) == Some("feImage")).collect();
+    let filters = if images.is_empty() { vec![] } else { filter_bytes(reader, held) };
+    for (image, times) in images {
+        let shown = shown_id(*image).and_then(|id| held.ids.get(id)).and_then(|at| filters.get(*at));
+        bytes = bytes.saturating_add(shown.copied().unwrap_or(0).saturating_mul(*times));
     }
     (all / LOOKS).saturating_add(bytes / FILTER_BYTES)
+}
+
+/// The bytes of the `filter` that each of the elements `held` may have as its own: with `inherit`, usvg
+/// copies the value of what holds it, of which the longest counts.
+fn filter_bytes<'a, 'i>(reader: &mut Reader<'a, 'i, '_>, held: &Held<'a, 'i>) -> Vec<u64> {
+    let holders = reversed(&held.to);
+    let mut bytes = vec![0u64; held.elements.len()];
+    // Each after those that hold it.
+    for at in held.order.iter().copied() {
+        let Some(own) = held.elements.get(at).map(|n| reader.own(*n)[FILTER]) else { continue };
+        let around = holders.get(at).filter(|_| own.inherits).into_iter().flatten().filter_map(|holder| bytes.get(*holder));
+        let all = around.copied().max().unwrap_or(0).saturating_add(own.value.map_or(0, |value| value.len() as u64));
+        if let Some(n) = bytes.get_mut(at) {
+            *n = all;
+        }
+    }
+    bytes
 }
 
 /// The elements that each element names by one property.
@@ -80,6 +102,8 @@ struct Value {
     /// The element that gives it.
     of: usize,
     names: Vec<usize>,
+    /// The patterns with the ids a paint names, as indexes into [`Held::patterns`].
+    patterns: Vec<usize>,
     /// The values around it, which count too when `inherit` may stand for them: one for each element
     /// that holds the one with the value, a `<use>` that shows it included.
     around: Vec<usize>,
@@ -99,7 +123,8 @@ impl Names {
         for at in held.order.iter().copied() {
             let Some(own) = held.elements.get(at).map(|n| reader.own(*n)[prop]) else { continue };
             let ids = own.value.map(|value| urls(prop, value)).unwrap_or_default();
-            let names: Vec<usize> = ids.into_iter().filter_map(|id| reader.ids.get(id)).filter_map(|n| held.at_its_place(*n)).collect();
+            let names: Vec<usize> = ids.iter().filter_map(|id| held.ids.get(id)).copied().collect();
+            let patterns: Vec<usize> = ids.iter().filter(|_| prop < PAINTS).filter_map(|id| held.patterns_at.get(id)).copied().collect();
             let passes = prop < PAINTS && own.value.is_none() && !own.inherits;
             let mut around: Vec<usize> = vec![];
             if own.inherits || passes {
@@ -114,7 +139,7 @@ impl Names {
                     let looks = names.iter().filter_map(|to| held.sizes.get(*to)).fold(0, |sum: u64, n| sum.saturating_add(*n));
                     let of_all = |by: fn(&Value) -> u64, own: u64| around.iter().filter_map(|at| values.get(*at)).map(by).fold(own, u64::max);
                     let (looks, most) = (of_all(|value| value.looks, looks), of_all(|value| value.most, names.len() as u64));
-                    values.push(Value { of: at, names, around, looks, most });
+                    values.push(Value { of: at, names, patterns, around, looks, most });
                     Some(values.len() - 1)
                 }
             };
@@ -135,18 +160,27 @@ impl Names {
                 *searched = true;
             }
         }
-        // The elements and values that lead to each other by any copy. The values follow the elements.
+        // The elements and values that lead to each other by any copy. The values follow the elements,
+        // and then the patterns of each id.
         let (first, taken) = (held.to.len(), held.to.len() + self.values.len());
+        let named = |value: &Value, patterns: usize| -> Vec<usize> {
+            value.names.iter().copied().chain(value.patterns.iter().map(|at| patterns + at)).collect()
+        };
         let mut to = held.to.clone();
         for (to, value) in to.iter_mut().zip(&self.of) {
             to.extend(value.map(|value| first + value));
         }
-        to.extend(self.values.iter().map(|value| value.names.iter().copied().chain(value.around.iter().map(|value| first + value)).collect()));
+        to.extend(self.values.iter().map(|value| {
+            let mut to = named(value, taken);
+            to.extend(value.around.iter().map(|value| first + value));
+            to
+        }));
+        to.extend(held.patterns.iter().cloned());
         let by_any = groups(&to);
         // Of those, a copy takes a value only from what holds that copy, so a link leads back when what
         // it names leads to the element that gives the value, or to one with the value that something
         // names: not when it leads to another copy only. Here what each value names follows the
-        // elements, and then each value as one taken from around.
+        // elements, then each value as one taken from around, and then the patterns of each id.
         let mut to = held.to.clone();
         for ((to, given), searched) in to.iter_mut().zip(&self.given).zip(&searched) {
             to.extend(given.filter(|_| *searched).map(|value| taken + value));
@@ -156,8 +190,9 @@ impl Names {
                 to.push(first + at);
             }
         }
-        to.extend(self.values.iter().map(|value| value.names.clone()));
+        to.extend(self.values.iter().map(|value| named(value, taken + self.values.len())));
         to.extend(self.values.iter().enumerate().map(|(at, value)| value.around.iter().map(|value| taken + value).chain([first + at]).collect()));
+        to.extend(held.patterns.iter().cloned());
         let group_of = groups(&to);
         // Whether each value leads back, or one around it does: those come before it.
         let mut leads: Vec<bool> = vec![];
@@ -202,14 +237,28 @@ fn reversed(to: &[Vec<usize>]) -> Vec<Vec<usize>> {
     back
 }
 
+/// How usvg reads an element.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum As {
+    /// With all it holds.
+    Whole,
+    /// Inside a text, with its spans only.
+    Span,
+    /// As the `<use>` another `<use>` shows, whose own link leads back to that one: with nothing in it.
+    Alone,
+}
+
 /// The elements usvg makes something of, and what each holds, by index.
 pub(super) struct Held<'a, 'i> {
     /// The root first, also those `<use>`s copy from where usvg reads nothing else.
     pub(super) elements: Vec<XNode<'a, 'i>>,
-    /// By whether it is inside a text, where usvg reads only its spans.
-    index: HashMap<(roxmltree::NodeId, bool), usize>,
-    /// Those inside a text where they stand.
-    in_texts: HashSet<roxmltree::NodeId>,
+    index: HashMap<(roxmltree::NodeId, As), usize>,
+    /// The element a link to each id names: the last one usvg makes with it.
+    ids: HashMap<&'a str, usize>,
+    /// The patterns of each id, in the order of `patterns_at`.
+    patterns: Vec<Vec<usize>>,
+    /// Where in `patterns` those of an id are.
+    patterns_at: HashMap<&'a str, usize>,
     /// The elements inside each, and what a `<use>` shows.
     to: Vec<Vec<usize>>,
     /// Each element before those it holds.
@@ -224,10 +273,12 @@ impl<'a, 'i> Held<'a, 'i> {
     /// Of `root` and what it holds.
     pub(super) fn new(measure: &Measure<'a, 'i>, root: XNode<'a, 'i>) -> Self {
         let (mut elements, mut index, mut to, mut sizes) = (vec![], HashMap::new(), vec![], vec![]);
-        // With what holds each, and whether it is inside a text.
-        let mut stack = vec![(root, None, false)];
-        while let Some((n, holder, in_text)) = stack.pop() {
-            let known = index.get(&(n.id(), in_text)).copied();
+        // How usvg reads each.
+        let mut read = vec![];
+        // With what holds each. The last of what an element holds is read first.
+        let mut stack = vec![(root, None, As::Whole)];
+        while let Some((n, holder, how)) = stack.pop() {
+            let known = index.get(&(n.id(), how)).copied();
             let at = known.unwrap_or(elements.len());
             if let Some(list) = holder.and_then(|holder: usize| to.get_mut(holder)) {
                 let list: &mut Vec<usize> = list;
@@ -236,25 +287,25 @@ impl<'a, 'i> Held<'a, 'i> {
             if known.is_some() {
                 continue;
             }
-            index.insert((n.id(), in_text), at);
+            index.insert((n.id(), how), at);
             elements.push(n);
+            read.push(how);
             to.push(vec![]);
             // Each run of text is an element too.
             let name = svg_name(n);
             let runs = if matches!(name, Some("text" | "tspan" | "textPath")) { n.children().filter(|c| c.is_text()).count() } else { 0 };
-            let mut size = 1 + runs as u64;
+            sizes.push(1 + runs as u64);
             if name == Some("use") {
                 match measure.shows(n) {
-                    Shows::All(shown) => stack.push((shown, Some(at), false)),
-                    Shows::Bare(_) => size = 2,
-                    Shows::Nothing => {}
+                    Shows::Bare(shown) if how != As::Alone => stack.push((shown, Some(at), As::Alone)),
+                    Shows::All(shown) if how != As::Alone => stack.push((shown, Some(at), As::Whole)),
+                    _ => {}
                 }
-            } else if in_text || name == Some("text") {
-                stack.extend(spans(n).map(|c| (c, Some(at), true)));
+            } else if how == As::Span || name == Some("text") {
+                stack.extend(spans(n).map(|c| (c, Some(at), As::Span)));
             } else {
-                stack.extend(n.children().filter(is_part).map(|c| (c, Some(at), false)));
+                stack.extend(n.children().filter(is_part).map(|c| (c, Some(at), As::Whole)));
             }
-            sizes.push(size);
         }
         let order: Vec<usize> = circles(&to, &reversed(&to)).into_iter().flatten().collect();
         let mut times = vec![0u64; elements.len()];
@@ -275,14 +326,34 @@ impl<'a, 'i> Held<'a, 'i> {
                 *size = size.saturating_add(inside);
             }
         }
-        let mut in_texts = HashSet::new();
-        // Each after what it is in.
-        for n in root.descendants().filter(|n| n.is_element()) {
-            if n.parent().is_some_and(|p| in_texts.contains(&p.id()) || svg_name(p) == Some("text")) {
-                in_texts.insert(n.id());
+        let (mut ids, mut patterns, mut patterns_at) = (HashMap::new(), vec![], HashMap::new());
+        // From the last element usvg makes to the first, each after those it holds, with whether it is
+        // part of a copy and whether what it holds was gone through. The ids in what was gone through
+        // before are all known.
+        let mut seen = HashSet::new();
+        let mut stack = vec![(0, false, false)];
+        while let Some((at, copied, done)) = stack.pop() {
+            let (Some(n), Some(how), Some(inside)) = (elements.get(at).copied(), read.get(at), to.get(at)) else { continue };
+            if !done {
+                if seen.insert((at, copied)) {
+                    stack.push((at, copied, true));
+                    let copied = copied || svg_name(n) == Some("use");
+                    stack.extend(inside.iter().rev().map(|to| (*to, copied, false)));
+                }
+                continue;
+            }
+            let Some(id) = id_of(n).filter(|_| !copied || *how == As::Span) else { continue };
+            ids.entry(id).or_insert(at);
+            if svg_name(n) == Some("pattern") {
+                let new = patterns.len();
+                let list = *patterns_at.entry(id).or_insert(new);
+                if list == new {
+                    patterns.push(vec![]);
+                }
+                patterns.get_mut(list).into_iter().for_each(|list: &mut Vec<usize>| list.push(at));
             }
         }
-        Held { elements, index, in_texts, to, order, sizes, times }
+        Held { elements, index, ids, patterns, patterns_at, to, order, sizes, times }
     }
 
     /// How many times usvg makes each element as one of those `inside`, or in one of them.
@@ -304,20 +375,14 @@ impl<'a, 'i> Held<'a, 'i> {
         all
     }
 
-    /// The index of `n` where it stands, in a text or not: usvg leaves out the id of the copy a `<use>`
-    /// shows.
-    fn at_its_place(&self, n: XNode) -> Option<usize> {
-        self.index.get(&(n.id(), self.in_texts.contains(&n.id()))).copied().or_else(|| self.at(n))
-    }
-
-    /// The index of `n`, of the one outside a text when there are two.
-    fn at(&self, n: XNode) -> Option<usize> {
-        [false, true].into_iter().find_map(|in_text| self.index.get(&(n.id(), in_text))).copied()
-    }
-
     /// Is `n` one of the elements?
     pub(super) fn holds(&self, n: XNode) -> bool {
-        self.at(n).is_some()
+        [As::Whole, As::Span, As::Alone].into_iter().any(|how| self.index.contains_key(&(n.id(), how)))
+    }
+
+    /// The element a link to each id names.
+    pub(super) fn named(&self) -> HashMap<&'a str, XNode<'a, 'i>> {
+        self.ids.iter().filter_map(|(id, at)| Some((*id, *self.elements.get(*at)?))).collect()
     }
 
     /// The largest product of the factors `by`, one for each element, along elements that hold one

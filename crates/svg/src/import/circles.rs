@@ -453,7 +453,7 @@ struct Reader<'a, 'i, 'm> {
     held: &'m Held<'a, 'i>,
     /// The style sheets' rules that give any of [`PROPS`].
     rules: Vec<&'m simplecss::Rule<'a>>,
-    /// The last element of each id.
+    /// The last element usvg makes with each id: a span may be one in the copy of a text.
     ids: HashMap<&'a str, XNode<'a, 'i>>,
     /// The ids more than one element has.
     repeated: HashSet<&'a str>,
@@ -570,10 +570,10 @@ pub(super) fn measure(xml: &roxmltree::Document) -> Option<Reuse> {
     }
     let held = Held::new(&measure, xml.root_element());
     let base = curves::base(&measure, &held);
-    let (mut ids, mut repeated) = (HashMap::new(), HashSet::new());
+    let (mut ids, mut repeated) = (HashSet::new(), HashSet::new());
     for n in &elements {
         if let Some(id) = id_of(*n)
-            && ids.insert(id, *n).is_some()
+            && !ids.insert(id)
         {
             repeated.insert(id);
         }
@@ -600,7 +600,7 @@ pub(super) fn measure(xml: &roxmltree::Document) -> Option<Reuse> {
         rules: measure.rules().iter().filter(gives).collect(),
         measure: &measure,
         held: &held,
-        ids,
+        ids: held.named(),
         repeated,
         own: HashMap::new(),
         givers: vec![],
@@ -1043,14 +1043,6 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
         }
         self.ways.extend(path.into_iter().rev().zip(after + 1..).map(|(at, length)| (at, (rest, length))));
         self.ways.get(&n.id()).copied().unwrap_or((rest, after))
-    }
-
-    /// The bytes of the `filter` that `n` may have as its own: with `inherit`, usvg copies the value
-    /// around it.
-    fn filter_bytes(&mut self, n: XNode<'a, 'i>) -> u64 {
-        let taken = self.taken_there(n, FILTER);
-        let givers = [(n, false)].into_iter().chain(self.sources(taken));
-        givers.filter_map(|(e, _)| self.own(e)[FILTER].value).map(|v| v.len() as u64).sum()
     }
 
     /// What gives the elements in `source` the property at index `prop` for `inherit`, by index into
@@ -1605,10 +1597,11 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
         }
     }
 
-    /// Links filter `node` to the elements its `feImage`s show.
+    /// Links filter `node` to the elements its `feImage`s show. usvg makes nothing of a span one names.
     fn link_images(&mut self, at: usize, node: XNode<'a, 'i>) {
+        let is_span = |n: &XNode| svg_name(*n) != Some("text") && is_in_text(*n);
         for image in node.children().filter(|c| svg_name(*c) == Some("feImage")) {
-            if let Some(target) = self.shown_by(image) {
+            if let Some(target) = self.shown_by(image).filter(|n| !is_span(n)) {
                 let to = self.part(target, true);
                 self.add_link(Link { from: at, to, own: None, kind: Kind::Other }, Times::used(1, 1));
             }
@@ -3319,6 +3312,101 @@ mod tests {
             searched(&format!("{rects}{pattern}<g fill='{fill}'><text><a id='t'>{spans}</a></text></g><use href='#t'/>"))
         };
         assert!(text("url(#p)") - text("red") >= 10 * 1600 / 16);
+    }
+
+    /// usvg finds a paint that leads back to a pattern by the id of the pattern, also when another
+    /// element is the last with that id. Without that the first assertion gives (407 + 207) / 16: no
+    /// link leads back, and the search never starts again.
+    #[test]
+    fn a_paint_leads_back_to_each_pattern_with_the_id_it_names() {
+        let pattern = |id: &str, inside: &str| format!("<pattern id='{id}' width='4' height='4'>{inside}</pattern>");
+        let rects = |n: usize, id: &str| format!("<rect width='2' height='2' fill='url(#{id})'/>").repeat(n);
+        let last = pattern("a", "<rect/>");
+        // All 104 elements, the 101 of the first pattern, the last one's 2 for each of its 100 links, and
+        // the 2 of the last one, again for each link. The search for `stroke` has no links.
+        let twice = format!("{}{last}", pattern("a", &rects(100, "a")));
+        assert_eq!(searched(&twice), ((104 + 101 + 200 + 2) * 101 + 104 + 101 + 2) / 16);
+        // The last one needn't be a pattern.
+        let group = format!("{}<g id='a'><rect/></g>", pattern("a", &rects(100, "a")));
+        assert_eq!(searched(&group), ((104 + 101 + 200) * 101 + 104 + 101) / 16);
+        // Through another pattern: the 100 links in it, and the one to it.
+        let through = format!("{}{}{last}", pattern("a", &rects(1, "b")), pattern("b", &rects(100, "a")));
+        assert_eq!(searched(&through), ((106 + 2 + 101 + 101 + 200 + 2) * 102 + 106 + 2 + 101 + 2) / 16);
+        // With an id of its own, nothing leads back to the first.
+        let other = format!("{}{last}", pattern("b", &rects(100, "a")));
+        assert_eq!(searched(&other), (2 * (104 + 101 + 2) + 200) / 16);
+    }
+
+    /// The spans of a text a `<use>` shows keep their ids in the copy, so a link names the one in the last
+    /// copy, unless another element with the id comes after it. Without the ids of the copy, the first
+    /// assertion lacks the 100 * 1001, and the second has 100 * 1 instead.
+    #[test]
+    fn a_link_names_the_span_in_the_last_copy_of_a_text() {
+        let text = format!("<text id='t'><tspan id='x'>{}</tspan></text>", "<tspan/>".repeat(1000));
+        let pattern = format!("<pattern id='p' width='4' height='4'>{}</pattern>", "<rect width='2' height='2' fill='url(#x)'/>".repeat(100));
+        let (group, copy) = ("<g id='x'/>", "<use href='#t'/>");
+        // The text is read nowhere but in the copy: 1,105 elements, of which 101 in the pattern.
+        let only = format!("<metadata>{text}</metadata>{pattern}{copy}");
+        assert_eq!(searched(&only), (2 * (1105 + 101) + 100 * 1001) / 16);
+        // With the text where it stands, and a group with the id of the span.
+        let before = format!("<defs>{text}</defs>{group}{pattern}{copy}");
+        assert_eq!(searched(&before), (2 * (2109 + 101) + 100 * 1001) / 16);
+        let after = format!("<defs>{text}</defs>{pattern}{copy}{group}");
+        assert_eq!(searched(&after), (2 * (2109 + 101) + 100) / 16);
+    }
+
+    /// A `feImage` shows the span in the last copy of a text too, with the `filter` that copy takes from the
+    /// `<use>`. The first assertion fails when the filter is looked for where the text stands. The second
+    /// one fails when the rectangle counts as the one shown: usvg drops the filter of that one only.
+    #[test]
+    fn a_filter_image_shows_the_span_in_the_last_copy_of_a_text() {
+        let long = "url(#g) ".repeat(400);
+        let bytes = |given: &str| {
+            let images = "<feImage href='#x'/>".repeat(100);
+            let text = "<defs><text id='t' filter='inherit'><tspan id='x' filter='inherit'/></text></defs>";
+            searched(&format!("<filter id='f'>{images}</filter>{text}<use href='#t' {given}/>"))
+        };
+        // 3,200 bytes for each of the 100.
+        assert_eq!(bytes(&format!("filter='{long}'")) - bytes(""), 100 * 3200 / 32);
+        let read = |id: &str| {
+            let text = format!("<defs><text id='t'><tspan id='{id}'>a</tspan></text></defs>");
+            let rect = "<rect id='x' width='2' height='2' filter='url(#f)'/>";
+            counted(&format!("{text}<filter id='f'><feImage href='#x'/></filter>{rect}<use href='#t'/>")).1
+        };
+        assert!(read("x") > read("y"));
+    }
+
+    /// usvg makes nothing of a span a `feImage` names, so an `<a>` in a text leads into no circle, where it
+    /// stands or in a copy. It fails when the `<a>` counts as the group it is outside a text.
+    #[test]
+    fn a_link_in_a_text_a_filter_image_names_makes_no_circle() {
+        let resources = "<mask id='m'><rect width='2' height='2' filter='url(#f)'/></mask><filter id='f'><feImage href='#x'/></filter>";
+        let rect = "<rect width='2' height='2' filter='url(#f)'/>";
+        for (around, copy) in [("defs", ""), ("metadata", "<use href='#t'/>")] {
+            let text = "<text id='t'><a id='x' mask='url(#m)'>a</a></text>";
+            assert_read(&format!("<{around}>{text}</{around}>{resources}{copy}{rect}"));
+        }
+        // Outside a text it is a group.
+        assert!(is_endless(&format!("<defs><a id='x' mask='url(#m)'><rect width='2' height='2'/></a></defs>{resources}{rect}")));
+    }
+
+    /// A `<use>` that shows a `<use>` of itself shows it with nothing in it, and usvg goes through what that
+    /// one names too. Each assertion lacks 100 * 1001 when it doesn't count.
+    #[test]
+    fn a_use_shown_alone_is_searched_for_what_it_names() {
+        for (name, prop, times) in [("pattern", "fill", 2), ("clipPath", "clip-path", 1), ("mask", "mask", 1), ("filter", "filter", 1)] {
+            let uses = |id: &str, to: &str, given: &str| (0..100).map(|i| format!("<use id='{id}{i}' href='#{to}{i}' {given}/>")).collect::<String>();
+            let body = |inside: &str, shown: &str| {
+                let last = format!("<{name} id='b'>{}</{name}>", "<rect width='2' height='2'/>".repeat(1000));
+                format!("<{name} id='a'>{}</{name}><defs>{}</defs>{last}", uses("u", "v", inside), uses("v", "u", shown))
+            };
+            // All 1,404 elements, and those in the two resources, once for each property that names them.
+            let all = times * (1404 + 201 + 1001);
+            let link = format!("{prop}='url(#b)'");
+            assert_eq!(searched(&body("", &link)), (all + 100 * 1001) / 16, "{name}");
+            // It takes a value from the `<use>` that shows it too.
+            assert_eq!(searched(&body(&link, &format!("{prop}='inherit'"))), (all + 200 * 1001) / 16, "{name}");
+        }
     }
 
     /// Two copies in each of 18 levels, each with a value of its own besides `inherit`, give the
