@@ -334,7 +334,8 @@ fn holds_operation(n: &Node) -> bool {
 
 /// Live object `n`, a clipping path or part of one, as the group of the art it clips by when it
 /// [holds an operation](holds_operation), with the live objects in that art evaluated too and the
-/// effects of each on its group. The operations and effects in it are left for
+/// effects of each on its group, but for its visible Pathfinder effects, which do nothing on a live
+/// object ([`crate::group::effects_for_art`]). The operations and effects in it are left for
 /// [`clip_effects_applied`], which flattening reaches with the same art. All the objects made count
 /// against one [`vectorcraft_doc::live::MAX_GENERATED`]; a live object past it adds nothing. `None`
 /// for any other object.
@@ -350,7 +351,7 @@ fn operated_live_art(n: &Node) -> Option<Node> {
                 return Node { visible: n.visible, ..Node::group(n.id, vec![]) };
             };
             // A distorted Repeater's group has its boundary's effects, which run before its own.
-            art.appearance.effects.extend(n.appearance.effects.iter().cloned());
+            art.appearance.effects.extend(crate::group::effects_for_art(n));
             art.set_clipping_path(n.is_clipping_path());
             art.take_shape_mode(n);
             art

@@ -3212,6 +3212,46 @@ fn an_envelope_around_a_compound_shape_clips_to_the_area_it_leaves() {
     assert!((with - without).abs() < 1e-6, "{with}, not {without}");
 }
 
+/// A Pathfinder effect on an envelope that clips does nothing, also when the envelope holds a compound
+/// shape: it clips to that shape and the square beside it, where Subtract would leave the shape alone.
+/// The compound shape in it still subtracts.
+#[test]
+fn a_pathfinder_effect_on_a_clipping_envelope_leaves_its_art_apart() {
+    use vectorcraft_doc::{EnvelopeKind, live};
+    let clipped = |content: Vec<Arc<Node>>, effects: &[Effect]| {
+        let warp = EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: live::WARP_NET };
+        let envelope = NodeKind::Envelope {
+            content,
+            kind: Box::new(warp),
+            fidelity: 50.0,
+            editing: false,
+            options: Default::default(),
+            frame: Box::new(craft_geom::Affine::IDENTITY),
+        };
+        let mut envelope = Node::new(NodeId(42), envelope);
+        envelope.appearance.effects.extend(effects.iter().cloned());
+        envelope.set_clipping_path(true);
+        let (path, rule) = crate::clip_outline(&envelope).unwrap();
+        po::area(&craft_geom::PathData::from_bezpath(&path), rule).abs()
+    };
+    let shape = |mode: ShapeMode| {
+        let mut front = sq(2, 5.0, Color::BLACK);
+        Arc::make_mut(&mut front).extras_mut().shape_mode = mode;
+        let mut shape = Node::group(NodeId(41), vec![sq(1, 0.0, Color::BLACK), front]);
+        shape.extras_mut().compound_shape = true;
+        shape.appearance = black().into();
+        Arc::new(shape)
+    };
+    let subtract = effect("pathfinder.subtract", serde_json::json!({}));
+    let content = |mode| vec![shape(mode), sq(3, 20.0, Color::BLACK)];
+    let without = clipped(content(ShapeMode::Subtract), &[]);
+    let added = clipped(content(ShapeMode::Add), &[]);
+    // Before the bend, the art is 15 pt wide in all, and 25 pt when the shape adds its members.
+    assert!(without > 0.0 && without < added * 0.8, "{without} of {added}");
+    let with = clipped(content(ShapeMode::Subtract), &[subtract]);
+    assert!((with - without).abs() < 1e-6, "{with}, not {without}");
+}
+
 /// With Distort Appearance, a geometry effect of a member of a compound shape bends with the art in a
 /// clipping path as it does in the envelope drawn: the 20 pt square is moved to the middle of the base
 /// first, and then bent there.
@@ -5200,6 +5240,43 @@ fn a_reshaped_group_with_an_empty_nested_operation_takes_part_without_area() {
     let outer = Node::group(NodeId(12), vec![Arc::new(Node::group(NodeId(13), vec![Arc::new(inner)]))]);
     let moved = with_effect(outer, effect("distort.transform", serde_json::json!({"moveH": 20})));
     assert_eq!(combined(vec![sq(3, 0.0, Color::BLACK), Arc::new(moved)], "pathfinder.intersect"), (0.0, None));
+}
+
+/// A group with an Intertwine takes part without area where the same group of the plain members does:
+/// when its effect leaves nothing of them, and when a nested operation on a member leaves nothing. An
+/// Intertwine without geometry takes no part.
+#[test]
+fn an_intertwine_that_effects_leave_nothing_of_takes_part_without_area() {
+    let intertwine = |members: Vec<Arc<Node>>| Arc::new(Node::new(NodeId(32), NodeKind::Intertwine { children: members }));
+    let group = |member: Arc<Node>, e: Effect| Arc::new(with_effect(Node::group(NodeId(33), vec![member]), e));
+    let inset = || effect("path.offsetPath", serde_json::json!({"offset": -10}));
+    let moved = || effect("distort.transform", serde_json::json!({"moveH": 20}));
+    let nested = Node::group(NodeId(11), vec![sq(1, 0.0, Color::BLACK), sq(2, 20.0, Color::BLACK)]);
+    let nested = Arc::new(with_effect(nested, effect("pathfinder.intersect", serde_json::json!({}))));
+    let point_free = Arc::new(Node::path(NodeId(1), PathData::default(), black()));
+    for (what, member, want) in [
+        ("inset", group(Arc::new(raised_squares()), inset()), 0.0),
+        ("a nested operation", group(intertwine(vec![nested]), moved()), 0.0),
+        ("no geometry", group(intertwine(vec![point_free]), inset()), 100.0),
+    ] {
+        let (got, _) = combined(vec![sq(3, 0.0, Color::BLACK), member], "pathfinder.intersect");
+        assert!((got - want).abs() < 0.01, "{what}: {got}, not {want}");
+    }
+}
+
+/// The marked copy of a raised member alone is no geometry for a nested operation: the group takes no
+/// part. Without its mark, the copy is a clip group whose shapes take part.
+#[test]
+fn a_nested_operation_on_a_marked_copy_alone_takes_no_part() {
+    for (marked, want) in [(true, 100.0), (false, 0.0)] {
+        let members = vec![sq(1, 20.0, Color::BLACK), sq(2, 20.0, Color::BLACK)];
+        let mut copy = Node::new(NodeId(0), NodeKind::Group { children: members, clip: true });
+        copy.extras_mut().raised_copy = marked;
+        let nested = Node::group(NodeId(11), vec![Arc::new(copy)]);
+        let nested = with_effect(nested, effect("pathfinder.subtract", serde_json::json!({})));
+        let (got, _) = combined(vec![sq(3, 0.0, Color::BLACK), Arc::new(nested)], "pathfinder.intersect");
+        assert!((got - want).abs() < 0.01, "marked {marked}: {got}, not {want}");
+    }
 }
 
 /// The geometry effects of a member's only fill reshape it before the operation, once: the result

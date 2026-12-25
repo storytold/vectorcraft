@@ -455,8 +455,9 @@ fn source_symbol_art(n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes) -
 /// Symbol art examined by the check counts against the evaluation's budget in `nodes`.
 /// `outlined` means that the enclosing art evaluation outlines type even without a hook.
 fn has_visible_geometry(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes, outlined: bool) -> bool {
-    // An image drawn with its own effects supplies none, as one without effects does.
-    if !n.visible || nodes.spent() || crate::reshape::is_drawn_image(n) {
+    // An image drawn with its own effects supplies none, as one without effects does. Nor does the
+    // copy of a raised member, whose member is beside it.
+    if !n.visible || n.extras().raised_copy || nodes.spent() || crate::reshape::is_drawn_image(n) {
         return false;
     }
     match &n.kind {
@@ -475,7 +476,8 @@ fn has_visible_geometry(doc: Option<&Document>, n: &Node, hook: Option<OutlineHo
             let art = source_symbol_art(n, hook, nodes);
             art.is_some_and(|art| in_symbol_of(n, || has_visible_geometry(doc, &art, hook, nodes, true)))
         }
-        NodeKind::Intertwine { .. } => hook.and_then(|h| h(n)).is_some_and(|art| has_visible_geometry(doc, &art, None, nodes, false)),
+        // It takes part as its members, and type in it as it does beside it.
+        NodeKind::Intertwine { children } => children.iter().any(|c| has_visible_geometry(doc, c, hook, nodes, outlined)),
         NodeKind::Mesh(_) | NodeKind::PlacedDocument(_) => {
             let art = crate::reshape::outlined_members_with(None, doc, n, hook.unwrap_or(&crate::outline_text), nodes);
             // One that a limit leaves as it is has no paths.
@@ -500,7 +502,7 @@ fn has_visible_geometry(doc: Option<&Document>, n: &Node, hook: Option<OutlineHo
 /// `nodes`. The objects of a symbol instance or placed document examined for operations are counted
 /// on their own.
 fn holds_operation(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes) -> bool {
-    if !n.visible || nodes.spent() {
+    if !n.visible || n.extras().raised_copy || nodes.spent() {
         return false;
     }
     // The check covers the descendants too: an operation inside `n` on visible geometry gives `n` that geometry.
@@ -508,7 +510,12 @@ fn holds_operation(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, 
         return has_visible_geometry(doc, n, hook, nodes, false);
     }
     match &n.kind {
-        NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) => {
+        NodeKind::Group { .. }
+        | NodeKind::Layer { .. }
+        | NodeKind::Intertwine { .. }
+        | NodeKind::Blend { .. }
+        | NodeKind::Envelope { .. }
+        | NodeKind::Repeat(_) => {
             // The original shapes of a Shaper group are not drawn.
             let sources = usize::from(n.extras().shaper.is_some() && !n.clips());
             n.children().is_some_and(|ch| ch.iter().skip(sources).any(|c| holds_operation(doc, c, hook, nodes)))
@@ -803,8 +810,8 @@ fn reshaped_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nod
     }
 }
 
-/// The effects of symbol instance `n` for the group of its art: all but its visible Pathfinder effects,
-/// which do nothing on an instance and would combine the members of the group.
+/// The effects of `n`, a symbol instance or a live object, for the group of its art: all but its visible
+/// Pathfinder effects, which do nothing on such an object and would combine the members of the group.
 pub(crate) fn effects_for_art(n: &Node) -> Vec<vectorcraft_doc::Effect> {
     n.appearance.effects.iter().filter(|e| !(e.visible && is_pathfinder(&e.id))).cloned().collect()
 }
