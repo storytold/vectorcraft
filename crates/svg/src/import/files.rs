@@ -991,7 +991,15 @@ impl Files {
             Cow::Borrowed(_) => None,
         };
         let cost = match &edited {
-            Some(edited) => self.measure_edited(edited, cost, spent)?,
+            Some(edited) => match self.measure_edited(edited, cost, spent) {
+                Ok(cost) => cost,
+                // An image that nests too deep is left out, whatever other limit it is past, except the
+                // selector tests: past those, how deep it nests can't be measured.
+                Err(e) if !matches!(e, SvgError::StylesTooComplex) && depth::height(edited, left).is_none() => {
+                    return leave_out(&self.too_deep, true);
+                }
+                past => self.within_limits(past)?,
+            },
             None => cost,
         };
         let Some(reuse) = circles::measure(edited.as_ref().unwrap_or(&xml)) else { return leave_out(&self.endless, true) };
@@ -1060,15 +1068,14 @@ impl Files {
     /// of `cost`, what it would make of the text without them: the edits can write what the style sheets
     /// give in `style`s, which every copy of an element gets, and add a clip path. Of the selector tests
     /// of the two texts, the most counts. How deep it nests is measured after this, on the same text
-    /// ([`super::height_as_read`]). `None` when it is past a limit after `spent`
-    /// ([`Files::within_limits`]).
-    fn measure_edited(&self, edited: &roxmltree::Document, cost: budget::Cost, spent: budget::Cost) -> Option<budget::Cost> {
+    /// ([`super::height_as_read`]). An error when it is past a limit after `spent`.
+    fn measure_edited(&self, edited: &roxmltree::Document, cost: budget::Cost, spent: budget::Cost) -> Result<budget::Cost, SvgError> {
         let most =
             |c: budget::Cost, than: budget::Cost| budget::Cost { tests: c.tests.max(than.tests), rule_tests: c.rule_tests.max(than.rule_tests), ..c };
         let (result, tests) = budget::check_spending(edited, budget::Cost::limits().less(spent), usize::MAX);
         // When the image isn't shown, only the tests made here count, not those usvg would make for each copy.
         self.set_spent(most(spent.add(tests), self.spent()));
-        self.within_limits(result).map(|edited| most(edited, cost))
+        result.map(|edited| most(edited, cost))
     }
 }
 
@@ -1849,6 +1856,32 @@ mod tests {
         let (shown, too_deep, spent) = show(&format!(r#" {}="true""#, crate::export::MIXES));
         assert!(!shown && too_deep && (1..30 * 30).contains(&spent.rule_tests), "{spent:?}");
         assert_eq!((spent.elements, spent.bytes), (0, 0));
+    }
+
+    /// An SVG image whose edited text both nests too deep and has more elements than are left, here for
+    /// the clip path given to a marked group ([`crate::export::MIXES`]), is left out, and the SVG showing
+    /// it is not refused. With room for its depth, the elements refuse the SVG.
+    #[test]
+    fn an_svg_image_too_deep_and_too_large_after_its_edits_is_left_out() {
+        let svg = doc(&format!(r#"<g><g {}="true"/></g><g><g><rect width="1" height="1"/></g></g>"#, crate::export::MIXES));
+        let most = budget::Cost::limits();
+        let own = budget::check(&super::super::parse(&svg).unwrap(), most, usize::MAX).unwrap().elements;
+        // Whether the image is shown, with room for its own text's elements and `levels` of depth, whether
+        // it is noted as too deep, and the files.
+        let show = |levels: usize| {
+            let files = Files::default();
+            files.set_spent(budget::Cost { elements: most.elements - own, ..budget::Cost::default() });
+            let bytes = Arc::new(svg.clone().into_bytes());
+            let kind = (files.resolver(MAX_ELEMENT_DEPTH - levels).resolve_data)("image/svg+xml", bytes, &usvg::Options::default());
+            (matches!(kind, Some(ImageKind::SVG(_))), files.too_deep.load(Ordering::Relaxed), files)
+        };
+        // The four levels of its own text: the clip path makes a fifth.
+        let (shown, too_deep, files) = show(4);
+        assert!(!shown && too_deep && files.refused().is_none(), "{:?}", files.refused());
+        assert_eq!(files.spent().elements, most.elements - own);
+        let (shown, too_deep, files) = show(10);
+        let too_large = matches!(files.refused(), Some(SvgError::TooLarge(_) | SvgError::TooLargeForMemory(..)));
+        assert!(!shown && !too_deep && too_large, "{:?}", files.refused());
     }
 
     /// What an SVG image uses is followed in the text usvg reads: with a group marked as not isolated
