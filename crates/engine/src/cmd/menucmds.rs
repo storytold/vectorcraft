@@ -190,7 +190,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Rearrange All Artboards…",
             ["Object", "Artboards"],
             None,
-            "{layout?: gridByRow|gridByColumn|row|column (gridByRow; byColumn?: true is gridByColumn), order?: leftToRight|rightToLeft (leftToRight: right-to-left mirrors the order along the rows), columns?: n (2; the rows for gridByColumn; row and column ignore it), spacing?: pt (20), moveArtwork?: true (each object of a layer or sublayer moves with the artboard its center is on, else the one it overlaps most, else the one whose bleed holds it, as artboard.move takes art; locked and hidden art, and art on a locked artboard, only with lockedAndHidden), patterns?: bool (Transform Patterns: pattern fills and strokes transform with the art; default: prefs transformPatternTiles), lockedAndHidden?: bool (default: prefs moveLockedWithArtboard), byColumn?: bool (an older way to ask for layout gridByColumn), indices?: [n] (lay out only these artboards, in document order; the others and their art and guides stay where they are), at?: [x, y] (the grid's top-left)} lay the artboards out in their order, the grid's top-left at `at`, else at the first artboard's laid out; a locked artboard stays where it is and keeps its place in the grid → {artboards, rows, columns; with indices also indices and moved, the count of artboards that moved}",
+            "{layout?: gridByRow|gridByColumn|row|column (gridByRow; byColumn?: true is gridByColumn), order?: leftToRight|rightToLeft|topToBottom|bottomToTop (leftToRight; right-to-left mirrors the order along the rows; topToBottom and bottomToTop only with layout column: bottomToTop puts the first artboard at the bottom, and every other order puts it at the top), columns?: n (2; the rows for gridByColumn; row and column ignore it), spacing?: pt (20; below minus a grid row's height, the step past that row goes up instead of down, and below minus a grid column's width, the step past that column goes left instead of right; `at` is still the top-left of the cell in the grid's first row and column), moveArtwork?: true (each object of a layer or sublayer moves with the artboard its center is on, else the one it overlaps most, else the one whose bleed holds it, as artboard.move takes art; locked and hidden art, and art on a locked artboard, only with lockedAndHidden), patterns?: bool (Transform Patterns: pattern fills and strokes transform with the art; default: prefs transformPatternTiles), lockedAndHidden?: bool (default: prefs moveLockedWithArtboard), byColumn?: bool (an older way to ask for layout gridByColumn), indices?: [n] (lay out only these artboards, in document order; the others and their art and guides stay where they are), at?: [x, y] (the grid's top-left)} lay the artboards out in their order, the grid's top-left at `at`, else at the first artboard's laid out (with bottomToTop and no `at`, the column goes up from the first artboard, which stays where it is); a locked artboard stays where it is and keeps its place in the grid → {artboards, rows, columns; with indices also indices and moved, the count of artboards that moved}",
             has_doc,
             rearrange_artboards
         ),
@@ -944,9 +944,23 @@ impl Rasterized {
     }
 }
 
+/// The bounds of what each of `nodes` draws in the image Object › Rasterize makes of them, which
+/// leaves out guides and template layers ([`vectorcraft_render::rasterize_bounds`]), and whether they
+/// draw anything. When the nodes hold nothing else, the guides and template layers are measured, and
+/// the image is blank.
+fn rasterize_bounds(doc: &vectorcraft_doc::Document, nodes: &[Node]) -> (Vec<Rect>, bool) {
+    let doc = doc.with_open_fills_hidden();
+    let symbols = doc.symbol_boxes();
+    let measured = |measure: fn(&vectorcraft_doc::SymbolBoxes, &Node) -> Option<Rect>| -> Vec<Rect> {
+        nodes.iter().filter_map(|n| measure(&symbols, &doc.with_open_fills_hidden_in(n))).collect()
+    };
+    let drawn = measured(vectorcraft_render::rasterize_bounds_with);
+    if drawn.is_empty() { (measured(vectorcraft_render::drawn_bounds_with), false) } else { (drawn, true) }
+}
+
 /// Object › Rasterize's image of `nodes` (drawn also where hidden) with the params `p` of command
 /// `cmd`, each defaulting to `doc`'s raster effects settings: over the bounds of what the art draws
-/// ([`vectorcraft_render::drawn_bounds`]) and the room around them, in whole pixels. With `inks`,
+/// ([`rasterize_bounds`]) and the room around them, in whole pixels. With `inks`,
 /// a CMYK document's colour model makes a CMYK image ([`cmyk_raster`]); otherwise images are PNGs,
 /// greyscale for the Grayscale and Bitmap colour models (an opaque Bitmap image is a 1-bit TIFF).
 /// `fine_images` draws it as finely as its images need ([`RenderOptions::fine_images`]).
@@ -997,10 +1011,8 @@ pub(crate) fn rasterize_art(
             n
         })
         .collect();
-    // What the art draws, its geometry effects applied.
-    let each: Vec<Rect> = vectorcraft_render::effects::stroke::without_lobe_fallback(|| {
-        nodes.iter().filter_map(|n| vectorcraft_render::drawn_bounds(doc, n)).collect()
-    });
+    // What the art draws, its geometry effects and brushes applied.
+    let (each, draws) = vectorcraft_render::effects::stroke::without_lobe_fallback(|| rasterize_bounds(doc, &nodes));
     let b = each.iter().fold(None, |acc, r| craft_geom::union_opt(acc, Some(*r)));
     let drawn = b.ok_or_else(|| bad(cmd, "selection has no bounds"))?;
     let mut b = drawn.inflate(pad, pad);
@@ -1012,12 +1024,15 @@ pub(crate) fn rasterize_art(
         }
         let clip_rect = Rect::new(x0, y0, x1, y1);
         // The rectangle must reach the art itself, not only the padding around it or the gap
-        // between two of the selected objects.
+        // between two of the selected objects or between the members of a group.
         let reaches = |r: &Rect| {
             let on = r.intersect(clip_rect);
             on.width() > 0.0 && on.height() > 0.0
         };
-        if !each.iter().any(reaches) {
+        let art_in = || {
+            vectorcraft_render::effects::stroke::without_lobe_fallback(|| nodes.iter().any(|n| vectorcraft_render::rasterizes_in(doc, n, clip_rect)))
+        };
+        if !each.iter().any(reaches) || draws && !art_in() {
             return Err(bad(cmd, "clipBounds does not overlap the art"));
         }
         clip_bounds = Some(clip_rect);
@@ -1030,7 +1045,7 @@ pub(crate) fn rasterize_art(
         let nearest = pixels.round();
         let error = 8.0 * f64::EPSILON * (lo.abs() + hi.abs()) * scale;
         let pixels = if (pixels - nearest).abs() <= error { nearest } else { pixels };
-        pixels.ceil().max(1.0)
+        vectorcraft_render::effects::Rasterize::whole_pixels(pixels)
     };
     let region = Rect::new(b.x0, b.y0, b.x0 + px(b.x0, b.x1) / scale, b.y0 + px(b.y0, b.y1) / scale);
     // Create Clipping Mask: the image is clipped to the art's outline with its geometry effects
@@ -2162,7 +2177,7 @@ fn convert_to_artboards(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn rearrange_artboards(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "artboard.rearrange";
-    use super::newdoc::ArtboardLayout as L;
+    use super::newdoc::{ArtboardLayout as L, ArtboardOrder as Order};
     // A value given (not null) must be one of the names.
     let named = |key: &str| p.get(key).filter(|v| !v.is_null()).map(|v| v.as_str().unwrap_or_default());
     let by_column = switch_or(p, "byColumn", false, CMD)?;
@@ -2171,11 +2186,12 @@ fn rearrange_artboards(s: &mut Session, p: &Value) -> Result<Value> {
         None if by_column => L::GridByColumn,
         None => L::GridByRow,
     };
-    let rtl = match named("order") {
-        None => false,
-        Some(o) if o.eq_ignore_ascii_case("leftToRight") => false,
-        Some(o) if o.eq_ignore_ascii_case("rightToLeft") => true,
-        Some(_) => return Err(bad(CMD, "order must be leftToRight or rightToLeft")),
+    let order = match named("order") {
+        None => Order::default(),
+        // Only one column has a top and a bottom to start at.
+        Some(o) => Order::parse(o)
+            .filter(|o| !o.is_vertical() || layout == L::Column)
+            .ok_or_else(|| bad(CMD, "order must be leftToRight or rightToLeft, or with layout column also topToBottom or bottomToTop"))?,
     };
     let count = s.doc()?.doc.artboards.len();
     // `indices` lays out only those artboards, in document order; left out, every artboard.
@@ -2199,8 +2215,17 @@ fn rearrange_artboards(s: &mut Session, p: &Value) -> Result<Value> {
     let rects: Vec<Rect> = laid.iter().filter_map(|i| d.artboards.get(*i)).map(|a| a.rect).collect();
     let sizes: Vec<(f64, f64)> = rects.iter().map(|r| (r.width(), r.height())).collect();
     // The grid's top-left: `at`, else the first artboard laid out's.
-    let origin = at.unwrap_or_else(|| rects.first().map_or(Point::ZERO, |r| r.origin()));
-    let (origins, rows, cols) = super::newdoc::rearrange_grid(&sizes, origin, layout, lines, spacing, rtl);
+    let start = rects.first().map_or(Point::ZERO, |r| r.origin());
+    let (mut origins, rows, cols) = super::newdoc::rearrange_grid(&sizes, at.unwrap_or(start), layout, lines, spacing, order);
+    // Without `at`, a column from bottom to top goes up from the first artboard, which stays where it is.
+    if at.is_none()
+        && order == Order::BottomToTop
+        && let Some(&first) = origins.first()
+    {
+        for o in &mut origins {
+            *o = start + (*o - first);
+        }
+    }
     // A locked artboard stays where it is, and keeps its place in the grid; an artboard not laid
     // out stays where it is.
     let mut deltas = vec![Vec2::ZERO; count];

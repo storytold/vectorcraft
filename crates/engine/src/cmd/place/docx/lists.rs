@@ -6,6 +6,10 @@
 //! a period after it, or a dot, circle, square or dash bullet, followed by a tab. Every other
 //! marker (`1)`, `2.1`, `Step 4:`) is placed as text at the start of the paragraph, at most
 //! [`MAX_MARKER`] bytes of it. The definitions kept stop at [`MAX_LISTS`] bytes.
+//!
+//! The marker of a level with a picture bullet (`w:lvlPicBulletId`, §17.9.9) is the text that its
+//! picture replaces, a picture for each character of it. [`Reader::marker`] places the pictures, or
+//! that text when the picture can't be placed.
 
 use std::collections::HashMap;
 
@@ -40,6 +44,8 @@ struct Level {
     format: Format,
     /// The marker, `%1` to `%9` standing for the numbers of levels 1 to 9.
     text: String,
+    /// The number of the picture bullet that replaces each character of the marker.
+    picture: Option<u32>,
     /// What is between the marker and the paragraph's text: a tab, a space or nothing.
     suffix: &'static str,
     /// The marker ends at the first line's start instead of starting there.
@@ -62,6 +68,8 @@ struct Definition {
     stands_for: Option<String>,
     /// The number of the last paragraph at each level.
     counts: [Option<u32>; LIST_LEVELS],
+    /// The [`Lists::story`] that `counts` are of.
+    story: u32,
 }
 
 /// A list instance (`w:num`), which paragraphs name.
@@ -72,6 +80,8 @@ struct Num {
     starts: [Option<u32>; LIST_LEVELS],
     /// The levels of [`Self::starts`] a paragraph has started at.
     started: [bool; LIST_LEVELS],
+    /// The [`Lists::story`] that `started` is of.
+    story: u32,
     /// The levels it replaces.
     levels: Vec<Level>,
 }
@@ -83,12 +93,21 @@ pub(super) struct Lists {
     nums: Vec<Num>,
     /// The place in [`Self::nums`] of each `w:numId`.
     num_ids: HashMap<u32, usize>,
+    /// How many times every list has started again ([`Self::start_again`]).
+    story: u32,
     /// The bytes `definitions` and `nums` take.
     kept: usize,
-    /// A marker's number is in Arabic digits instead of its own format ([`Format::Other`]).
-    other_numbers: bool,
+    /// What the markers placed changed.
+    changed: Changed,
+}
+
+/// What the text of a marker changed.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Changed {
+    /// A number is in Arabic digits instead of its own format ([`Format::Other`]).
+    number: bool,
     /// A symbol font's bullet that no list bullet is like is a dot.
-    other_bullets: bool,
+    bullet: bool,
 }
 
 /// The marker of a paragraph of a list.
@@ -97,6 +116,12 @@ pub(super) struct Marker {
     /// paragraph's number.
     pub(super) list: Option<ParaList>,
     pub(super) text: String,
+    /// The number of the picture bullet that replaces the marker's characters, and how many it
+    /// replaces.
+    pub(super) picture: Option<(u32, usize)>,
+    /// What `text` changed. A marker with a picture bullet has the text placed, and a warning of this
+    /// ([`Lists::tell`]), only when the picture isn't.
+    pub(super) changed: Changed,
     /// What is between the marker and the paragraph's text.
     pub(super) suffix: &'static str,
     /// The marker ends at the first line's start instead of starting there.
@@ -118,11 +143,23 @@ impl Lists {
         true
     }
 
+    /// Every list starts again at its next paragraph. [`Self::count`] forgets a list's numbers when it
+    /// counts one, so this costs the same for any number of lists.
+    pub(super) fn start_again(&mut self) {
+        self.story = self.story.saturating_add(1);
+    }
+
+    /// A marker is placed whose text `changed` something.
+    pub(super) fn tell(&mut self, changed: Changed) {
+        self.changed.number |= changed.number;
+        self.changed.bullet |= changed.bullet;
+    }
+
     /// What the markers written changed.
     pub(super) fn warnings(&self) -> Vec<String> {
         let numbers = "the Word document's list numbers in a format VectorCraft doesn't have were written in Arabic digits";
         let bullets = "the Word document's list bullets from a symbol font that no list bullet is like were placed as dots";
-        [(self.other_numbers, numbers), (self.other_bullets, bullets)].into_iter().filter(|(told, _)| *told).map(|(_, w)| w.to_string()).collect()
+        [(self.changed.number, numbers), (self.changed.bullet, bullets)].into_iter().filter(|(told, _)| *told).map(|(_, w)| w.to_string()).collect()
     }
 
     /// Level `index` of list instance `num`.
@@ -144,18 +181,29 @@ impl Lists {
     }
 
     /// Counts a paragraph at level `index` of list instance `num`, and its number. The instances of
-    /// one definition count on from each other, except that one which gives the level a start takes
-    /// it at its first paragraph there. A level before this one that no paragraph has counted is at
-    /// its start, and the next paragraph there counts on from it. The levels after this one start
-    /// again, unless their `w:lvlRestart` says otherwise.
+    /// one definition count on from each other, except that one which gives the level a
+    /// `w:startOverride` takes it at its first paragraph there. The `w:start` of a level that an
+    /// instance replaces is only for a level that hasn't started or starts again, as in a `.doc`
+    /// document, whose list takes a new start only from an override flagged as one
+    /// (<https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-doc/361e48e1-ae56-4b62-a950-01664b2cc006>).
+    /// A level before this one that no paragraph has counted is at its start, and the next
+    /// paragraph there counts on from it. The levels after this one start again, unless their
+    /// `w:lvlRestart` says otherwise.
     fn count(&mut self, num: usize, index: usize) -> Option<u32> {
         let start = self.start(num, index);
         let level_starts: [u32; LIST_LEVELS] = std::array::from_fn(|l| self.start(num, l));
         let restarts: [bool; LIST_LEVELS] =
             std::array::from_fn(|l| l > index && index < self.level(num, l).and_then(|v| v.restart).filter(|&r| r <= l).unwrap_or(l));
         let n = self.nums.get_mut(num)?;
+        if n.story != self.story {
+            (n.started, n.story) = ([false; LIST_LEVELS], self.story);
+        }
         let starts = n.starts.get(index)?.is_some() && !std::mem::replace(n.started.get_mut(index)?, true);
-        let counts = &mut self.definitions.get_mut(n.definition)?.counts;
+        let definition = self.definitions.get_mut(n.definition)?;
+        if definition.story != self.story {
+            (definition.counts, definition.story) = ([None; LIST_LEVELS], self.story);
+        }
+        let counts = &mut definition.counts;
         let count = counts.get_mut(index)?;
         let number = match *count {
             Some(c) if !starts => c.saturating_add(1),
@@ -182,25 +230,31 @@ impl Lists {
         let level = self.level(num, index)?;
         let mut run = level.run;
         if run.hidden == Some(true) {
-            return Some(Marker { list: None, text: String::new(), suffix: level.suffix, right: false, run, not_in_mark_font: false });
+            let (suffix, text) = (level.suffix, String::new());
+            let changed = Changed::default();
+            return Some(Marker { list: None, text, picture: None, changed, suffix, right: false, run, not_in_mark_font: false });
         }
+        let replaced = |text: &str| level.picture.zip(Some(text.chars().count())).filter(|(_, n)| *n > 0);
         let list_level = u8::try_from(index + 1).ok()?;
-        let (mut other_number, mut other_bullet) = (false, false);
+        let mut changed = Changed::default();
         let name = |font: Option<usize>| font.and_then(|i| fonts.get(i)).map_or("", String::as_str);
+        let picture;
         let (list, text) = if level.format == Format::Bullet {
+            picture = replaced(&level.text);
             match bullet(&level.text, name(run.font.or(mark))) {
                 _ if blank(&level.text) => (None, String::new()),
                 Some((b, alike)) => {
                     // The bullet's own character is in the text's font.
                     run.font = None;
-                    other_bullet = !alike;
+                    changed.bullet = !alike;
                     (Some(ParaList::bulleted(b)), b.character().to_string())
                 }
                 None => (None, level.text.clone()),
             }
         } else {
             let (text, other) = self.number_text(num, level, index, number);
-            other_number = other;
+            changed.number = other;
+            picture = replaced(&text);
             let style = match level.format {
                 Format::Number(style) if !level.legal => style,
                 _ => NumberStyle::Arabic,
@@ -214,9 +268,10 @@ impl Lists {
         let symbols = text.chars().all(|c| matches!(c, '\0'..='\u{FF}' | '\u{F000}'..='\u{F0FF}'));
         run.font = run.font.filter(|_| symbols || symbol_font(name(run.font)).is_none());
         let not_in_mark_font = !symbols && symbol_font(name(mark)).is_some();
-        let marker = Marker { list, text, suffix: level.suffix, right: level.right, run, not_in_mark_font };
-        self.other_numbers |= other_number;
-        self.other_bullets |= other_bullet;
+        let marker = Marker { list, text, picture, changed, suffix: level.suffix, right: level.right, run, not_in_mark_font };
+        if picture.is_none() {
+            self.tell(changed);
+        }
         Some(marker)
     }
 
@@ -388,7 +443,7 @@ impl Reader<'_> {
             if !self.lists.keep(size_of::<(Num, u32, usize)>()) {
                 break;
             }
-            let mut num = Num { definition, starts: [None; LIST_LEVELS], started: [false; LIST_LEVELS], levels: vec![] };
+            let mut num = Num { definition, starts: [None; LIST_LEVELS], started: [false; LIST_LEVELS], story: 0, levels: vec![] };
             for over in n.elements().filter(|n| local(n) == Some("lvlOverride")) {
                 if let Some(start) = level_index(over).and_then(|i| num.starts.get_mut(i)) {
                     *start = start.or(number(over, "startOverride"));
@@ -419,6 +474,7 @@ impl Reader<'_> {
                 start: number(lvl, "start").unwrap_or(0),
                 format: format(lvl),
                 text,
+                picture: number(lvl, "lvlPicBulletId"),
                 suffix: match child(lvl, "suff").and_then(|s| attr(s, "val")) {
                     Some("space") => " ",
                     Some("nothing") => "",

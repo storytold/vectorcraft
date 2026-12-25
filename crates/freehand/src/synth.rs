@@ -99,19 +99,23 @@ fn elem(pairs: &[(u32, u32)]) -> Vec<u8> {
     elem_at(pairs, 9)
 }
 
+/// An attribute list with room for one pair more than it holds. Only version 8 stores the empty
+/// room.
 fn elem_at(pairs: &[(u32, u32)], version: u8) -> Vec<u8> {
     let mut w = Buf(Vec::new());
-    // Version 8 has no leading skip. The first u16 is the pair count.
-    if version >= 9 {
-        w.u16(0);
-    }
-    w.u16(u16::try_from(pairs.len()).unwrap_or(0));
-    w.u16(0);
+    let count = u16::try_from(pairs.len()).unwrap_or(0);
+    let room = count.saturating_add(1);
+    w.u16(room);
+    w.u16(count);
+    w.u16(room);
     w.id(0);
     w.id(0);
     for (name, value) in pairs {
         w.id(*name);
         w.id(*value);
+    }
+    if version <= 8 {
+        w.zeros(4);
     }
     w.0
 }
@@ -955,6 +959,28 @@ pub fn with_pict_header(picture: &[u8]) -> Result<Vec<u8>, &'static str> {
     Ok(pack_at(&[("Data", data.0)], 0, 0, 8))
 }
 
+/// A MacBinary II file called `name` (at most 63 bytes are kept) that holds `data` and a short
+/// resource fork, each padded to 128 bytes.
+pub fn macbinary(name: &[u8], data: &[u8]) -> Vec<u8> {
+    let name = &name[..name.len().min(63)];
+    let resources = [0x5A; 40];
+    let mut file = vec![0; 128];
+    file[1] = name.len() as u8;
+    file[2..2 + name.len()].copy_from_slice(name);
+    file[65..73].copy_from_slice(b"AGD6FH11");
+    file[83..87].copy_from_slice(&(data.len() as u32).to_be_bytes());
+    file[87..91].copy_from_slice(&(resources.len() as u32).to_be_bytes());
+    // The version that wrote the file and the oldest one that can read it.
+    file[122..124].fill(129);
+    let checksum = crate::macbinary::crc16(&file[..124]);
+    file[124..126].copy_from_slice(&checksum.to_be_bytes());
+    for fork in [data, &resources] {
+        file.extend_from_slice(fork);
+        file.resize(file.len().next_multiple_of(128), 0);
+    }
+    file
+}
+
 /// The same drawing as [`demo`], stored with the layout of FreeHand `version` (8, 9, 10 or 11).
 pub fn demo_at(version: u8) -> Vec<u8> {
     let version = version.clamp(8, 11);
@@ -1008,6 +1034,64 @@ fn tint6_at([r, g, b]: [u16; 3], base: u32, version: u8) -> Vec<u8> {
     w.0
 }
 
+/// A blend of two groups with three steps, and a triangle on top of it. As in a FreeHand file, the
+/// record names the two groups, then the paths of the first group and those of the second, and has
+/// an entry for each of those paths. The triangle and the layer are stored after the blend.
+pub fn blend_of_groups(version: u8) -> Vec<u8> {
+    let version = version.clamp(8, 11);
+    let mut records: Vec<(String, Vec<u8>)> = Vec::new();
+    records.push(("MName".into(), mname("pages")));
+    records.push(("MName".into(), mname("Ink")));
+    let square = |x: f64, y: f64| path(0, 1, &[[x, y], [x + 10.0, y], [x + 10.0, y + 10.0], [x, y + 10.0]]);
+    let mut groups = Vec::new();
+    let mut paths = Vec::new();
+    for x in [10.0, 100.0] {
+        let own = [20.0, 40.0].map(|y| push(&mut records, "Path", square(x, y)));
+        let children = push(&mut records, "MList", list(&own));
+        groups.push(push(&mut records, "Group", group(children, 0)));
+        let copies = [20.0, 40.0].map(|y| push(&mut records, "Path", square(x, y)));
+        paths.push(push(&mut records, "List", list(&copies)));
+    }
+    let objects = push(&mut records, "MList", list(&groups));
+    let blend = push(&mut records, "MultiBlend", blend(1, [objects, paths[0], paths[1]], Some(4), (3, [25.0, 75.0])));
+    let triangle = push(&mut records, "Path", path(0, 1, &[[0.0, 0.0], [30.0, 0.0], [15.0, 40.0]]));
+    let layer_list = push(&mut records, "MList", list(&[blend, triangle]));
+    let layer = push(&mut records, "Layer", layer(layer_list, 2));
+    let layers = push(&mut records, "MList", list(&[layer]));
+    let page_id = push(&mut records, "VMpObj", page(0.0, 0.0, 200.0, 100.0));
+    let pages = push(&mut records, "MList", list(&[page_id]));
+    let props = push(&mut records, "PropLst", prop_list(1, pages));
+    let block_id = push(&mut records, "Block", block_at(layers, layer, version));
+    pack_at(&records, block_id, props, version)
+}
+
+/// A `MultiBlend` record with an entry for each of `paths`, or a `NewBlend` record without them.
+/// It has `steps` steps, the first and the last at the percentages in `range`.
+pub(crate) fn blend(parent: u32, lists: [u32; 3], paths: Option<u16>, (steps, range): (u32, [f64; 2])) -> Vec<u8> {
+    let mut w = Buf(Vec::new());
+    if let Some(paths) = paths {
+        w.u16(paths);
+    }
+    w.id(0);
+    w.id(parent);
+    w.zeros(8);
+    for id in lists {
+        w.id(id);
+    }
+    w.u32(steps);
+    // No filler byte is zero, so a reader that takes a different size misreads the next record.
+    let filler = |n| std::iter::repeat_n(0x5A, n);
+    w.0.extend(filler(4));
+    for percent in range {
+        w.fixed(percent);
+    }
+    w.0.extend(filler(10));
+    if let Some(paths) = paths {
+        w.0.extend(filler(6 + 6 * usize::from(paths)));
+    }
+    w.0
+}
+
 /// A compound path that names itself.
 pub fn cyclic_compound() -> Vec<u8> {
     let mut records: Vec<(String, Vec<u8>)> = Vec::new();
@@ -1032,6 +1116,7 @@ pub fn fuzz_seeds() -> Vec<(String, Vec<u8>)> {
     let mut seeds: Vec<_> = (8..=11).map(|v| (format!("demo-v{v}.fh"), demo_at(v))).collect();
     seeds.extend([
         ("hidden.fh".into(), hidden_layer()),
+        ("macbinary.fh".into(), macbinary(b"Drawing", &demo_at(11))),
         ("content.fh".into(), content_fill()),
         ("empty-group.fh".into(), empty_group_and_content_fill()),
         ("nested.fh".into(), nested_groups(4)),
@@ -1042,6 +1127,7 @@ pub fn fuzz_seeds() -> Vec<(String, Vec<u8>)> {
         ("placed-image.fh".into(), placed_image(b"any image file", 9)),
         ("near-ids.fh".into(), far_ids(0, 10)),
         ("far-ids.fh".into(), far_ids(65_300, 9)),
+        ("blend-of-groups.fh".into(), blend_of_groups(9)),
         ("cyclic-compound.fh".into(), cyclic_compound()),
     ]);
     seeds

@@ -185,8 +185,10 @@ pub(crate) enum Rec {
         class: u32,
         matrix: Matrix,
     },
+    /// `steps` is how many steps lie evenly between the objects, or `None` when that is not known.
     Blend {
         lists: [u32; 3],
+        steps: Option<u32>,
     },
     Text(TextRec),
     Story {
@@ -560,15 +562,18 @@ fn prop_list(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
     Ok(Rec::Pairs { parent: 0, pairs })
 }
 
+/// The attributes of an object or a style, headed like [`prop_list`] in every version.
 fn elem_props(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
-    if x.version >= 9 {
-        x.c.skip(2)?;
-    }
+    let capacity = x.c.u16()?;
     let count = x.c.u16()?;
     x.c.skip(2)?;
     let parent = x.c.id()?;
     let _name = x.c.id()?;
     let pairs = read_pairs(x, count)?;
+    if x.version <= 8 {
+        let extra = u32::from(capacity.saturating_sub(count));
+        x.c.skip(mul_size(extra, 4, x.limits.max_decompressed)?)?;
+    }
     Ok(Rec::Pairs { parent, pairs })
 }
 
@@ -760,7 +765,7 @@ fn composite(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
 fn read_nodes(x: &mut Ctx<'_, '_>, count: u32) -> Result<Vec<Node3>, Error> {
     let n = usize::try_from(count).unwrap_or(usize::MAX);
     let need = n.saturating_mul(27);
-    if n > x.limits.max_items || x.nodes.saturating_add(n) > x.limits.max_items || (n >= 1024 && need > x.c.remaining()) {
+    if x.nodes.saturating_add(n) > x.limits.max_nodes || (n >= 1024 && need > x.c.remaining()) {
         return Err("the FreeHand file claims more path nodes than can be read".into());
     }
     x.nodes += n;
@@ -1306,13 +1311,32 @@ fn symbol_library(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
     Ok(Rec::None)
 }
 
-fn new_blend(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
+/// The head both blend records share. The lists hold the blended objects, then the paths of the
+/// first object and those of the last.
+fn blend_lists(x: &mut Ctx<'_, '_>) -> Result<[u32; 3], Error> {
     let _style = x.c.id()?;
     let _parent = x.c.id()?;
     x.c.skip(8)?;
-    let lists = [x.c.id()?, x.c.id()?, x.c.id()?];
-    x.c.skip(26)?;
-    Ok(Rec::Blend { lists })
+    Ok([x.c.id()?, x.c.id()?, x.c.id()?])
+}
+
+/// The 26 bytes both blend records have after their lists: the number of steps, then where the
+/// first and the last step sit between the two objects, in percent. `None` when the steps are not
+/// spaced evenly from one object to the other, or their number is not one a live blend takes.
+fn blend_steps(x: &mut Ctx<'_, '_>) -> Result<Option<u32>, Error> {
+    let steps = x.c.u32()?;
+    x.c.skip(4)?;
+    let (first, last) = (x.c.fixed()?, x.c.fixed()?);
+    x.c.skip(10)?;
+    let gap = 100.0 / (f64::from(steps) + 1.0);
+    // FreeHand stores the percentages a few 65536ths off.
+    let even = (first - gap).abs() < 0.01 && (last - (100.0 - gap)).abs() < 0.01;
+    Ok((even && (1..=1000).contains(&steps)).then_some(steps))
+}
+
+fn new_blend(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
+    let lists = blend_lists(x)?;
+    Ok(Rec::Blend { lists, steps: blend_steps(x)? })
 }
 
 fn tab_table(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
@@ -1425,16 +1449,15 @@ fn master_matrix(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
     Ok(Rec::None)
 }
 
+/// A blend of groups: a [`new_blend`] record, then six bytes and a six-byte entry for each path in
+/// its last two lists.
 fn multi_blend(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
     let count = u32::from(x.c.u16()?);
-    let _ = x.c.id()?;
-    x.c.skip(8)?;
-    let _ = x.c.id()?;
-    let _ = x.c.id()?;
-    let _ = x.c.id()?;
-    let tail = mul_size(count, 6, x.limits.max_decompressed)?.saturating_add(32);
+    let lists = blend_lists(x)?;
+    let steps = blend_steps(x)?;
+    let tail = mul_size(count, 6, x.limits.max_decompressed)?.saturating_add(6);
     x.c.skip(tail)?;
-    Ok(Rec::None)
+    Ok(Rec::Blend { lists, steps })
 }
 
 fn blend_object(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
@@ -1542,6 +1565,80 @@ mod tests {
         let mut ctx = Ctx { c: &mut cursor, version: 11, limits: &Limits::default(), nodes: 0, items: 0 };
         assert!(matches!(custom(&mut ctx), Ok(Rec::Fill(FillRec::Custom { color: 0x1_0F00, width: None }))));
         assert!(matches!(read_one(&mut ctx, "AttributeHolder"), Ok(Rec::Holder { parent: 0, value: 7 })));
+    }
+
+    #[test]
+    fn an_attribute_list_leaves_the_next_record_aligned_in_every_version() {
+        // Two pairs in a list with room for two, two in a list with room for three, and none.
+        let full = [0, 2, 0, 2, 0, 2, 0, 5, 0, 6, 0, 1, 0, 7, 0, 2, 0, 9];
+        let spare = [0, 3, 0, 2, 0, 3, 0, 5, 0, 6, 0, 1, 0, 7, 0, 2, 0, 9];
+        let empty = [0, 0, 0, 0, 0, 0, 0, 5, 0, 6];
+        let two = [(1, 7), (2, 9)];
+        for name in ["ElemPropLst", "StylePropLst"] {
+            for version in 8..=11 {
+                for (record, unused, expected) in [(&full[..], 0, &two[..]), (&spare[..], 4, &two[..]), (&empty[..], 0, &[][..])] {
+                    let mut bytes = record.to_vec();
+                    if version == 8 {
+                        // Not zero, so a reader that takes it for a record is caught.
+                        bytes.extend(std::iter::repeat_n(0x5A, unused));
+                    }
+                    bytes.extend_from_slice(&[0, 0, 0, 7]);
+                    let mut cursor = Cur::new(&bytes);
+                    let mut ctx = Ctx { c: &mut cursor, version, limits: &Limits::default(), nodes: 0, items: 0 };
+                    let Ok(Rec::Pairs { parent: 5, pairs }) = read_one(&mut ctx, name) else { panic!("{name} v{version} {record:?}") };
+                    assert_eq!(pairs, expected, "{name} v{version}");
+                    assert!(matches!(read_one(&mut ctx, "AttributeHolder"), Ok(Rec::Holder { parent: 0, value: 7 })), "{name} v{version} {record:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_version_8_attribute_list_with_more_room_than_the_file_is_refused() {
+        let mut cursor = Cur::new(&[0xff, 0xff, 0, 1, 0xff, 0xff, 0, 5, 0, 6, 0, 1, 0, 7]);
+        let mut ctx = Ctx { c: &mut cursor, version: 8, limits: &Limits::default(), nodes: 0, items: 0 };
+        let error = read_one(&mut ctx, "ElemPropLst").unwrap_err().to_string();
+        assert_eq!(error, "the FreeHand file is cut off in a record");
+    }
+
+    #[test]
+    fn a_blend_with_extended_ids_leaves_the_next_record_aligned() {
+        for (parent, lists) in [(5, [6, 7, 8]), (0x1_0F00, [0x1_0F01, 7, 0x1_0F02])] {
+            for paths in [None, Some(0), Some(1), Some(102)] {
+                let name = if paths.is_some() { "MultiBlend" } else { "NewBlend" };
+                let mut bytes = crate::synth::blend(parent, lists, paths, (3, [25.0, 75.0]));
+                bytes.extend_from_slice(&[0, 0, 0, 7]);
+                let mut cursor = Cur::new(&bytes);
+                let mut ctx = Ctx { c: &mut cursor, version: 9, limits: &Limits::default(), nodes: 0, items: 0 };
+                let Ok(Rec::Blend { lists: read, steps }) = read_one(&mut ctx, name) else { panic!("{parent} {paths:?}") };
+                assert_eq!((read, steps), (lists, Some(3)), "{parent} {paths:?}");
+                assert!(matches!(read_one(&mut ctx, "AttributeHolder"), Ok(Rec::Holder { parent: 0, value: 7 })), "{parent} {paths:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_blend_has_a_step_count_only_when_its_steps_are_evenly_spaced() {
+        for (steps, range, expected) in [
+            // The percentages of 13 steps as FreeHand writes them, a little more than a fourteenth.
+            (13, [f64::from(0x0007_2495) / 65536.0, f64::from(0x005C_DB6B) / 65536.0], Some(13)),
+            (1, [50.0, 50.0], Some(1)),
+            (1000, [100.0 / 1001.0, 100_000.0 / 1001.0], Some(1000)),
+            // The range starts late, ends early, or belongs to another number of steps.
+            (3, [40.0, 75.0], None),
+            (3, [25.0, 60.0], None),
+            (4, [25.0, 75.0], None),
+            // More steps than a live blend takes, or none.
+            (1001, [100.0 / 1002.0, 100_100.0 / 1002.0], None),
+            (0, [100.0, 0.0], None),
+            (u32::MAX, [0.0, 100.0], None),
+        ] {
+            let bytes = crate::synth::blend(5, [6, 7, 8], None, (steps, range));
+            let mut cursor = Cur::new(&bytes);
+            let mut ctx = Ctx { c: &mut cursor, version: 9, limits: &Limits::default(), nodes: 0, items: 0 };
+            let Ok(Rec::Blend { steps: read, .. }) = read_one(&mut ctx, "NewBlend") else { panic!("{steps} {range:?}") };
+            assert_eq!(read, expected, "{steps} {range:?}");
+        }
     }
 
     #[test]

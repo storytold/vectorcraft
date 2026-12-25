@@ -203,6 +203,27 @@ fn a_placed_image_that_cannot_be_decoded_leaves_the_rest_of_the_drawing() {
     assert_eq!(paths, 1);
 }
 
+#[test]
+fn a_blend_opens_live_with_its_steps_between_its_objects() {
+    use vectorcraft_doc::NodeKind;
+
+    let (doc, warnings) = freehand::import(&vectorcraft_freehand::synth::blend_of_groups(9)).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let layer = doc.layers[0].children().unwrap();
+    let [blend, triangle] = layer.as_slice() else { panic!("{layer:?}") };
+    assert!(matches!(triangle.kind, NodeKind::Path { .. }), "{:?}", triangle.kind);
+    let NodeKind::Blend { children, spec } = &blend.kind else { panic!("{:?}", blend.kind) };
+    assert_eq!(blend.knockout, vectorcraft_doc::Knockout::On, "translucent steps do not show through each other");
+    let boxes: Vec<_> = vectorcraft_doc::live::blend_expand(children, spec).iter().map(|n| n.geometric_bounds().unwrap()).collect();
+    let [first, .., last] = boxes.as_slice() else { panic!("{boxes:?}") };
+    assert_eq!(boxes.len(), 5, "two groups and three steps");
+    assert!(last.x0 > first.x1, "the groups stand apart: {boxes:?}");
+    for (i, found) in boxes.iter().enumerate() {
+        let wanted = *first + (last.origin() - first.origin()) * (i as f64 / 4.0);
+        assert!((found.origin() - wanted.origin()).hypot() < 1e-6 && (found.size() - wanted.size()).to_vec2().hypot() < 1e-6, "step {i}: {found:?}");
+    }
+}
+
 fn walk(n: &vectorcraft_doc::Node, f: &mut impl FnMut(&vectorcraft_doc::Node)) {
     f(n);
     if let Some(kids) = n.children() {
@@ -240,6 +261,19 @@ fn freehand_is_readable_and_not_writable() {
     assert!(s.execute("document.export", &json!({"format":"freehand"})).is_err());
     let sniffed = open_bytes(&mut s, "renamed.bin", &vectorcraft_freehand::synth::demo(), None).unwrap();
     assert_eq!(sniffed["format"], "freehand");
+}
+
+#[test]
+fn a_freehand_drawing_in_a_macbinary_file_opens_by_any_name() {
+    let file = vectorcraft_freehand::synth::macbinary(b"Drawing", &vectorcraft_freehand::synth::demo_at(11));
+    for name in ["drawing.fh11", "renamed.bin"] {
+        let mut s = Session::new();
+        let opened = open_bytes(&mut s, name, &file, None).unwrap();
+        assert_eq!(opened["format"], "freehand", "{name}");
+    }
+    // The same wrapper around something else is not taken for a drawing.
+    let other = vectorcraft_freehand::synth::macbinary(b"FreeHand11 notes", b"plain text");
+    assert!(detect("renamed.bin", &other).is_none());
 }
 
 #[test]

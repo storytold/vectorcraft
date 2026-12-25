@@ -1,8 +1,8 @@
 //! PSD export: a layered bitmap at 8 bits per channel, written from the format's public
-//! specification. The file holds the header, the resolution, colour profile and slices resources,
-//! the layer records and their channels (PackBits row by row; groups as section dividers), then the
-//! merged image, which readers that skip layers show. RGB, CMYK (stored as 255 − ink, as the
-//! format keeps inks) or grayscale.
+//! specification. The file holds the header, the resolution, colour profile, slices and XMP
+//! resources, the layer records and their channels (PackBits row by row; groups as section
+//! dividers), then the merged image, which readers that skip layers show. RGB, CMYK (stored as
+//! 255 − ink, as the format keeps inks) or grayscale.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -304,7 +304,7 @@ fn resource(out: &mut Vec<u8>, id: u16, data: &[u8]) -> Result<(), String> {
 }
 
 /// Everything a PSD file holds.
-struct File {
+struct File<'a> {
     width: u32,
     height: u32,
     model: ColorModel,
@@ -317,6 +317,8 @@ struct File {
     icc: Option<Arc<[u8]>>,
     /// Image resource 1050's data, when the file has slices.
     slices: Option<Vec<u8>>,
+    /// The XMP packet, when the file has one.
+    xmp: Option<&'a str>,
 }
 
 /// Refuse a size the format can't store.
@@ -327,7 +329,7 @@ fn check_size(w: u32, h: u32) -> Result<(), String> {
     Ok(())
 }
 
-impl File {
+impl File<'_> {
     fn write(&self) -> Result<Vec<u8>, String> {
         let (w, h) = (self.width, self.height);
         check_size(w, h)?;
@@ -348,7 +350,7 @@ impl File {
         // No colour mode data.
         out.extend(0u32.to_be_bytes());
         // Image resources: the resolution (16.16 fixed point, pixels per inch shown in inches), the
-        // profile, the slices.
+        // profile, the slices, the XMP packet.
         let ppi = if self.ppi.is_finite() && self.ppi > 0.0 { self.ppi } else { 72.0 };
         let fixed = (ppi.min(30_000.0) * 65536.0).round() as u32;
         let res = [fixed.to_be_bytes(), [0, 1, 0, 1], fixed.to_be_bytes(), [0, 1, 0, 1]].concat();
@@ -359,6 +361,9 @@ impl File {
         }
         if let Some(slices) = &self.slices {
             resource(&mut resources, SLICES, slices)?;
+        }
+        if let Some(xmp) = self.xmp {
+            resource(&mut resources, XMP, xmp.as_bytes())?;
         }
         out.extend(len32(resources.len())?.to_be_bytes());
         out.extend(resources);
@@ -415,19 +420,19 @@ fn icc(o: &PsdOptions) -> Result<Option<Arc<[u8]>>, String> {
 }
 
 /// `img` as a flat PSD: the merged image alone, on white where it is transparent (CMYK separated
-/// from the screen colours; [`export`] draws inks).
-pub fn encode(img: &Rendered, ppi: f64, o: &PsdOptions) -> Result<Vec<u8>, String> {
+/// from the screen colours; [`export`] draws inks), holding the XMP packet `xmp`, if any.
+pub fn encode(img: &Rendered, ppi: f64, xmp: Option<&str>, o: &PsdOptions) -> Result<Vec<u8>, String> {
     let inks = (o.color_model == ColorModel::Cmyk).then(|| jpeg::separated(img));
     let merged = planes(o.color_model, &img.to_straight(), inks.as_deref(), true, false);
-    File { width: img.width, height: img.height, model: o.color_model, merged, alpha: false, records: vec![], ppi, icc: icc(o)?, slices: None }
+    File { width: img.width, height: img.height, model: o.color_model, merged, alpha: false, records: vec![], ppi, icc: icc(o)?, slices: None, xmp }
         .write()
 }
 
 /// `region` of `doc` as a PSD with `opts` (see [`PsdOptions`]). The merged image is the export's
 /// render; with Write Layers each part is also drawn alone as its own layer, cropped to what it
 /// paints, its opacity and blend mode in the layer's record. The user and object slices that reach
-/// into `region` are written with or without layers ([`slices`]). Returned with the file: what its
-/// layers hold and lose.
+/// into `region` are written with or without layers ([`slices`]), and so is the XMP packet of `opts`.
+/// Returned with the file: what its layers hold and lose.
 pub(crate) fn export(r: &mut Renderer, doc: &Document, region: Rect, opts: &RasterExportOptions) -> Result<(Vec<u8>, LayerReport), String> {
     export_within(r, doc, region, opts, MAX_LAYER_BYTES)
 }
@@ -511,12 +516,16 @@ pub(crate) fn export_within(
         merged.pop();
         alpha = false;
     }
-    let file = File { width, height, model: o.color_model, merged, alpha, records, ppi: opts.ppi, icc: icc(o)?, slices }.write()?;
+    let xmp = opts.xmp.as_deref();
+    let file = File { width, height, model: o.color_model, merged, alpha, records, ppi: opts.ppi, icc: icc(o)?, slices, xmp }.write()?;
     Ok((file, report))
 }
 
 /// The image resource that holds the slices.
 const SLICES: u16 = 1050;
+
+/// The image resource that holds the XMP packet, as UTF-8 (ISO 16684-3).
+const XMP: u16 = 1060;
 
 /// The most slices one file holds (as many as `document.open` reads).
 pub(crate) const MAX_SLICES: usize = 10_000;
@@ -891,7 +900,9 @@ impl Parts<'_> {
         if self.below.is_empty() || self.base.page_knockout {
             return false;
         }
-        let bounds = if reaches_beyond(n) { Some(self.canvas()) } else { super::drawn_bounds(symbols, n).and_then(|b| self.pixels(b)) };
+        // With its brush art, as `draw` measures the layers.
+        let painted = || craft_geom::union_opt(super::drawn_bounds(symbols, n), fx::brush_art_bounds(symbols, n));
+        let bounds = if reaches_beyond(n) { Some(self.canvas()) } else { painted().and_then(|b| self.pixels(b)) };
         bounds.is_some_and(|b| self.below.iter().any(|r| r.x0 < b.x1 && b.x0 < r.x1 && r.y0 < b.y1 && b.y0 < r.y1))
     }
 
@@ -956,7 +967,7 @@ impl Parts<'_> {
         self.base.layers = vec![Arc::new(layer)];
         let (region, s) = (self.region, self.scale);
         // `base` is drawn as it is held.
-        let bounds = if whole { Some(self.canvas()) } else { super::art_bounds_as_held(&self.base).and_then(|b| self.pixels(b)) };
+        let bounds = if whole { Some(self.canvas()) } else { super::output_bounds_as_held(&self.base).and_then(|b| self.pixels(b)) };
         let colors = self.colors();
         let Some(Rect { x0, y0, x1, y1 }) = bounds else { return Record::empty(name, colors) };
         let sub = Rect::new(region.x0 + x0 / s, region.y0 + y0 / s, region.x0 + x1 / s, region.y0 + y1 / s);

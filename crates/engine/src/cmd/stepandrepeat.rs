@@ -405,6 +405,7 @@ fn apply_bridged_cut(
     }
     // Check inherited paint where the cut will be repeated, inside the rollbackable edit.
     if output.is_none() && roots.len() > 1 {
+        super::intertwine::check_joining(doc, roots, CMD)?;
         *roots = vec![group_nodes(doc, roots)?];
     }
     // Measure bridges against the stroke the cut will actually use.
@@ -653,6 +654,7 @@ fn step_and_repeat(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(CMD, format!("the copies would hold more than {MAX_COPIED_OBJECTS} objects")));
         }
         if roots.len() > 1 {
+            super::intertwine::check_joining(d, &roots, CMD)?;
             roots = vec![group_nodes(d, &roots)?];
         }
         // Every copy is made first, and all of them go in with one insertion.
