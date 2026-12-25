@@ -73,6 +73,13 @@ const KEYS: [&str; 19] = [
 /// The Paintbrush's switch that shows and sets the `paintbrushClickDrawsDot` preference.
 const CLICK_DOT: &str = "clickDrawsDot";
 
+/// What Paintbrush Click Draws a Dot does: its tool tip, and words a search in Preferences finds it by.
+pub(crate) fn click_dot_help() -> &'static str {
+    tl!(
+        "Clicking with the Paintbrush tool without dragging draws a dot with the current stroke, when no named brush is applied. When off, a click draws nothing."
+    )
+}
+
 /// The top of the Fidelity slider, in the tool's unit (screen pixels for the Pencil, Paintbrush
 /// and Smooth, points for the Blob Brush); it starts at the lowest Fidelity the tool takes,
 /// and the field takes up to 100.
@@ -268,9 +275,7 @@ fn params(tool: &str, present: &[&str]) -> Vec<Param> {
         }
     }
     if tool == "paintbrush" {
-        rows.push(check(CLICK_DOT, tl!("Paintbrush Click Draws a Dot")).tooltip(tl!(
-            "Clicking with the Paintbrush tool without dragging draws a dot with the current stroke, when no named brush is applied. When off, a click draws nothing."
-        )));
+        rows.push(check(CLICK_DOT, tl!("Paintbrush Click Draws a Dot")).tooltip(click_dot_help()));
     }
     for (key, label, default) in
         [("closeWithin", tl!("Close paths when ends are within:"), 15.0), ("editWithin", tl!("Edit selected paths within:"), 12.0)]

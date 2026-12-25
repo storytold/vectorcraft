@@ -3346,10 +3346,11 @@ fn a_search_lists_the_settings_kept_in_the_tools_dialogs() {
     let mut a = app();
     let ctx = a.ui_ctx.clone().expect("a window context");
     open(&mut a, Some("General"));
-    for (key, words, place) in [
-        ("easeArcEnds", "ease arc", "Arc Segment Tool Options"),
-        ("keepEllipseAnchorsLive", "ellipses with other anchor", "click the artboard"),
-        ("paintbrushClickDrawsDot", "draws a dot", "Paintbrush Tool Options"),
+    // Each is found by its name and by a word of what it does, which only the dialog's tool tip says.
+    for (key, words, does, place) in [
+        ("easeArcEnds", "ease arc", "thick stroke", "Arc Segment Tool Options"),
+        ("keepEllipseAnchorsLive", "ellipses with other anchor", "pie", "click the artboard"),
+        ("paintbrushClickDrawsDot", "draws a dot", "named brush", "Paintbrush Tool Options"),
     ] {
         set_field(&mut a, "__search", json!("")).unwrap();
         frame(&mut a, &ctx);
@@ -3362,6 +3363,9 @@ fn a_search_lists_the_settings_kept_in_the_tools_dialogs() {
         with_pages(&mut a, |pages| {
             let listed = craft::ui::patterns::preferences::list_pages(pages, &matcher);
             assert!(listed.iter().any(|page| pages[page.index].id == "General"), "{key}: the search lists General");
+            let row = pages.iter().flat_map(|page| &page.groups).flat_map(|group| &group.rows).find(|row| row.key == key).unwrap();
+            let does_matcher = craft::i18n::matcher::Matcher::new(&craft::i18n::Folder::new("en"), does);
+            assert!(craft::ui::patterns::preferences::matches(&does_matcher, "", row.keywords, ""), "{key}: {}", row.keywords);
         });
     }
 }

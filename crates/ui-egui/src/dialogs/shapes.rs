@@ -231,6 +231,20 @@ fn kept_switch(app: &VectorcraftApp, kind: &str) -> Option<KeptSwitch> {
     }
 }
 
+/// What Ease Arc Ends Toward the Chord does: its tool tip, and words a search in Preferences finds it by.
+pub(crate) fn ease_ends_help() -> &'static str {
+    tl!(
+        "Open arcs with a slope between 0 and 100, or 0 and −100, leave their ends partly along the line between the ends, so they turn less sharply there and a thick stroke shows less of a hook. When off, each end leaves along its base axis."
+    )
+}
+
+/// What Keep Ellipses with Other Anchor Counts Live does: its tool tip, and words a search in Preferences finds it by.
+pub(crate) fn live_help() -> &'static str {
+    tl!(
+        "An ellipse drawn with more or fewer than 4 anchor points stays a live shape, so you can still cut it into a pie with its widgets or angles. When off, it is drawn as a plain path."
+    )
+}
+
 /// The rows of the `kind` dialog over its start `values`. Arc Tool Options show a preview.
 fn shape_params(kind: &str, values: &Map<String, Value>, lengths: LengthUnits, preview: bool) -> Vec<Param> {
     match kind {
@@ -240,9 +254,7 @@ fn shape_params(kind: &str, values: &Map<String, Value>, lengths: LengthUnits, p
                 "roundedRectangle" => params.push(Param::number("radius", tl!("Radius:"), 0.0, 1.0, 3).length(lengths)),
                 "ellipse" => {
                     params.push(Param::new("anchors", tl!("Anchors:"), ParamKind::int(None, None, 4)));
-                    params.push(Param::new("live", tl!("Keep Ellipses with Other Anchor Counts Live"), ParamKind::bool(false)).tooltip(tl!(
-                        "An ellipse drawn with more or fewer than 4 anchor points stays a live shape, so you can still cut it into a pie with its widgets or angles. When off, it is drawn as a plain path."
-                    )));
+                    params.push(Param::new("live", tl!("Keep Ellipses with Other Anchor Counts Live"), ParamKind::bool(false)).tooltip(live_help()));
                 }
                 _ => {}
             }
@@ -303,9 +315,7 @@ fn arc_params(lengths: LengthUnits, preview: bool) -> Vec<Param> {
         Param::new("slope", tl!("Slope:"), ParamKind::range(-100.0, 100.0, 50.0, SliderScale::Linear))
             .marks_labelled([(-100.0, tl!("Concave")), (100.0, tl!("Convex"))]),
         Param::new("fillArc", tl!("Fill Arc"), ParamKind::bool(false)),
-        Param::new("easeEnds", tl!("Ease Arc Ends Toward the Chord"), ParamKind::bool(false)).tooltip(tl!(
-            "Open arcs with a slope between 0 and 100, or 0 and −100, leave their ends partly along the line between the ends, so they turn less sharply there and a thick stroke shows less of a hook. When off, each end leaves along its base axis."
-        )),
+        Param::new("easeEnds", tl!("Ease Arc Ends Toward the Chord"), ParamKind::bool(false)).tooltip(ease_ends_help()),
     ];
     if preview {
         params.push(Param::custom("preview", tl!("Preview"), |ui, fields, _| arc_picture(ui, fields)).full_width());

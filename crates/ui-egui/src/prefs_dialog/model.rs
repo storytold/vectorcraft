@@ -622,7 +622,16 @@ impl Live<'_> {
                 )
             }
         };
-        Some(self.row(key, tl!(sp.label), sp.label, RowKind::Custom).help(intern(help)))
+        // The dialog says what the setting does; a search finds the row by those words too.
+        let does = match key {
+            "easeArcEnds" => crate::dialogs::shapes::ease_ends_help(),
+            "keepEllipseAnchorsLive" => crate::dialogs::shapes::live_help(),
+            "paintbrushClickDrawsDot" => crate::dialogs::freehand::click_dot_help(),
+            _ => "",
+        };
+        let mut row = self.row(key, tl!(sp.label), sp.label, RowKind::Custom).help(intern(help));
+        row.keywords = intern(format!("{} {does}", row.keywords));
+        Some(row)
     }
 
     /// The button of the [`MOVED`] row `key`, with the tool's icon.
