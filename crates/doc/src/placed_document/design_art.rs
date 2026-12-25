@@ -21,7 +21,7 @@ pub(super) fn fit_designs(d: &mut Document, before: &Document) {
     for (i, was) in before.graph_designs.iter().enumerate() {
         let Some(design) = d.graph_designs.get(i).filter(|g| past(g) && !past(was)) else { continue };
         let mut art = design.art.clone();
-        // A later save drops the symbols whose names start with the prefix.
+        // Names that start with the prefix are those of the resources of placed files.
         let name = if was.name.is_empty() || was.name.starts_with(RESOURCE_PREFIX) { "Design" } else { &was.name };
         let names = names.get_or_insert_with(|| FreeNames::of(d));
         placements_as_symbols(&mut art, &was.art, d, names, name, false);
@@ -167,7 +167,7 @@ mod tests {
 
     use super::*;
     use crate::placed_document::PageBox;
-    use crate::{ImageBlob, LinkInfo, NodeId, OpacityMask, PlacedDocument};
+    use crate::{ImageBlob, LinkInfo, LiveShape, NodeId, OpacityMask, PlacedDocument};
 
     fn square(id: u64, r: Rect) -> Node {
         Node::path(NodeId(id), shapes::rectangle(r), Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 2.0))
@@ -428,6 +428,44 @@ mod tests {
         d.graphic_styles.push(crate::GraphicStyle::new("Solid", appearance));
         d.unknown.insert("brushes".into(), json!([{"art": [{"kind": {"symbolInstance": {"symbol": "Coin 2"}}}]}]));
         assert_eq!(FreeNames::of(&d).take("Coin"), "Coin 3");
+    }
+
+    /// An instance cuts the live corners of its symbol's art again as it stretches the art out of the
+    /// square, so they stay as round as the placed document shows them.
+    #[test]
+    fn live_corners_stay_circular_in_a_box_that_is_not_square() {
+        let mut d = Document::new(200.0, 200.0);
+        // Its corners have a radius of 5, shown at twice the size.
+        let live = LiveShape::Rectangle {
+            w: 30.0,
+            h: 15.0,
+            radii: [5.0; 4],
+            kinds: Default::default(),
+            radii_relative: false,
+            xf: Affine::translate((4.0, 3.0)),
+        };
+        let mut rounded = Node::path(NodeId(0), live.to_path(), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let NodeKind::Path { live: slot, .. } = &mut rounded.kind else { panic!("a path") };
+        *slot = Some(Box::new(live));
+        let mut squares = vec![square(0, Rect::new(0.0, 0.0, 40.0, 20.0)); GraphDesign::MAX_NODES + 1];
+        squares[1] = rounded;
+        let n = placement_of(&mut d, 7, squares);
+        design(&mut d, "Coin", Node::group(NodeId(8), vec![Arc::new(n)]));
+
+        let older = saved_for_older_apps(&d);
+        let (name, xf) = instance_of(&older.graph_designs[0].art.children().unwrap()[0]);
+        let symbol = older.symbols.iter().find(|s| s.name == name).unwrap();
+        let shown = older.place_symbol_art(name, &symbol.art, xf).unwrap();
+        let mut paths = vec![];
+        shown.walk(&mut |n| paths.extend(n.live_shape().and(n.path_data()).filter(|p| p.subpaths[0].anchors.len() == 8)));
+        let [path] = paths[..] else { panic!("one rounded rectangle: {}", paths.len()) };
+        // The placed document's box starts at (10, 10).
+        let expected = shapes::rounded_rectangle(Rect::new(18.0, 16.0, 78.0, 46.0), 10.0);
+        for (a, e) in path.subpaths[0].anchors.iter().zip(expected.subpaths[0].anchors.iter()) {
+            for (p, q) in [(a.p, e.p), (a.h_in, e.h_in), (a.h_out, e.h_out)] {
+                assert!((p - q).hypot() < 1e-6, "{p:?} for {q:?}");
+            }
+        }
     }
 
     /// A graph fits the design by the instance's box, so a thin placed document keeps its size.
