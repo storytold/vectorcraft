@@ -5929,13 +5929,14 @@ through `$`:
   `Cannot add an object to a Live Paint group` from their `add()` and the shape methods, and nothing is made; a Live
   Paint group that is hidden or locked, or that is in a hidden or locked layer or group, throws the hidden-or-locked
   error above instead. A `PathItem` (https://ai-scripting.docsforadobe.dev/jsobjref/PathItem/) adds to the page item
-  members `pathPoints`, `closed`, `evenodd`, `area` (negative for a path that runs counterclockwise), `length`,
+  members `pathPoints`, `closed`, `evenodd`, `area` (negative for a path that runs counterclockwise),
+  `polarity` (a `PolarityValues` value; https://ai-scripting.docsforadobe.dev/jsobjref/scripting-constants/), `length`,
   `guides`, `clipping`, `selectedPathPoints`, `setEntirePath(points)`, `filled`, `fillColor`, `fillOverprint`,
   `stroked`, `strokeColor`, `strokeOverprint`, `strokeWidth`, `strokeCap`, `strokeJoin`, `strokeMiterLimit` (1 to
   500), `strokeDashes` and `strokeDashOffset`, and takes the page item transforms above. The
   geometry changes through `path.setAnchors`, the fill and stroke through `paint.setFill` and `paint.setStroke`, the
   stroke options through `stroke.set`, the fill rule through `path.setFillRule`, overprint through
-  `object.setOverprint`.
+  `object.setOverprint`, and the direction through `path.reverse`.
   Script path paint and stroke edits pass `objectOnly: true` with explicit `ids` to keep new-art paint, the active proxy
   and remembered colors during execution and replay. `paint.setFill`, `paint.setStroke` and `stroke.set` accept
   this option with `ids` or `id`; it cannot be combined with `defaultsOnly: true`. Changes to the
@@ -5974,7 +5975,13 @@ through `$`:
   and `Transformation` hold strings such as `"StrokeCap.ROUNDENDCAP"`.
   VectorCraft's own rules: a point's index counts across the path's subpaths; `closed` is true when every subpath is
   closed, and assigning it opens or closes them all. An empty path keeps an assigned closure state for its first
-  subpath. `setEntirePath` takes at most 100,000 points and gives corner
+  subpath. `polarity` is `PolarityValues.NEGATIVE` while `area` is negative and `PolarityValues.POSITIVE` otherwise.
+  Assigning the other value reverses every subpath of the path, so holes in it stay holes; its selected anchors and
+  segments stay selected, and points read before throw `Stale path point`. A path with no area always reads `POSITIVE`
+  and is reversed each time `NEGATIVE` is assigned. Assigning the value the path has, or any value on a path that is
+  the same reversed (such as one with no points or one corner point), runs no command. Assigning a guide the value it does not have
+  throws an error that says it is not available yet or, while guides are locked, a `Cannot edit` error that ends in
+  `guides are locked`. `setEntirePath` takes at most 100,000 points and gives corner
   points with no handles, keeping the path closed when it was; moving `anchor` leaves its handles where they are, and
   `pointType` changes only the type; `PathPoints.add()` adds a corner point at the last point, or at `[0, 0]`; a point
   whose index is past the end of its path throws `Stale path point`, and so does a point read before the script removed
@@ -6036,7 +6043,7 @@ through `$`:
   the origin, 1,000,000,000 pt on an infinite canvas) throws a range
   error when it is given, and the path keeps its points. A path in a compound path or compound shape reads the fill, stroke and overprint of that compound path or
   shape, which the paint commands paint in its place. A change to a path's paint or stroke leaves the paint for new
-  art, the active Fill or Stroke proxy and Recent Colors as they were. `transform` and `polarity` are not available
+  art, the active Fill or Stroke proxy and Recent Colors as they were. `transform` and `resolution` are not available
   yet.
 - A `Document`'s default paint members (https://ai-scripting.docsforadobe.dev/jsobjref/Document/) read and set what
   the next object drawn gets, as `appearance.newArt` reports it, the same for every open document: `defaultFillColor`,
@@ -13536,8 +13543,14 @@ its y axis `[c, d]`, before `scale`; absent or `[1, 0, 0, 1]`, the document's ax
 back with `[1, 0, 0, 1]`, since the commands refuse `null`; each number -1000 to 1000 and `a·d - b·c` at least
 0.001 from 0, or the command refuses it), its object bounding box the drawn object's, and at the Document Raster Effects resolution when the view is finer. The
 filter runs on coarser pixels when a morphology radius or kernel unit would span more than 32 of them, or a standard
-deviation more than 512. On pixels coarser than the view's, the result is cut to the filter region at the view's
-pixels, except for a filter that is cut at its own pixels: one with an `feImage`, with
+deviation more than 512. The `dx` and `dy` of an `feOffset` or `feDropShadow` move by the nearest whole pixels the
+filter runs on. On pixels coarser than the view's, the result is cut to the filter region, and to the last primitive's
+own `x` and `width` and `y` and `height` (not an `feOffset`'s, and not when a primitive's is a percentage or in em or
+ex), at the view's pixels; the sides of another primitive's go to the nearest of the filter's own pixels, except in a
+turned view. A side on the edge that the result is cut to, or past it, goes outward to the end of the pixel it lies in,
+and a subregion that rounding would leave without a size covers one pixel. The input of an `feTile` has its width and
+height rounded to the nearest whole pixels instead of each side, at least one, and the tiles repeat at that size; an
+input at least as large as the filter region covers every pixel it touches. A filter is cut at its own pixels alone when it is one with an `feImage`, with
 `primitiveUnits="objectBoundingBox"`, with an `feTurbulence` whose `stitchTiles` is `stitch`, with a primitive that
 has only one of `x` and `width` or of `y` and `height`, or whose region has a value with a space in it or, in the
 object's bounding box, a unit. With `axes`, the filter runs on pixels lined up with its own axes, so offsets, blurs and the
