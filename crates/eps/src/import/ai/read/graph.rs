@@ -1034,7 +1034,7 @@ fn series_paints(art: &Node, tags: &HashMap<NodeId, u32>, drawn: &dyn Fn(usize) 
         (line || fills.len() == paths.len()).then_some(())?;
         slot.fill = fill;
         // Marks alone without a stroke have the graph's own strokes too.
-        if line && paths.iter().all(|p| drawn_line_style(p)) && default_strokes(series, &lines, &marks) {
+        if line && paths.iter().all(|p| drawn_line_style(p)) && default_strokes(series, &lines, &marks, cmyk) {
             continue;
         }
         (slot.stroke, slot.stroke_width, slot.stroke_style) = match one_stroke(&lines, &marks)? {
@@ -1239,7 +1239,7 @@ impl<'a> Reader<'a> {
                 let painted = live.as_ref().is_some_and(|r| r.painted.get(s).is_some());
                 Drawn { line, bands: line && spec.filled_lines, design: draws_design(&spec, s), painted }
             };
-            let Some(paints) = series_paints(art, &tags, &drawn, self.color_model == Some(true)) else { return false };
+            let Some(paints) = series_paints(art, &tags, &drawn, self.cmyk_header) else { return false };
             spec.series_paints = paints;
             keep_empty_lines(&mut spec, art, &tags);
             spec.placed = Some(placed);

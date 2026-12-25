@@ -2969,7 +2969,7 @@ impl<'a> Writer<'a> {
             return self.line(&s);
         }
         if let Some(name) = swatch
-            && let Some((full, spot)) = full_color(self.doc, name)
+            && let Some((full, spot)) = ai_ops::full_color(self.doc, name)
         {
             let mut s = String::new();
             self.named(&mut s, name, full, *tint, spot, stroke);
@@ -3135,14 +3135,6 @@ fn holds_text(art: &Node) -> bool {
 /// `n`'s geometric bounds, when they are finite.
 fn finite_bounds(n: &Node) -> Option<craft_geom::Rect> {
     n.geometric_bounds().filter(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite()))
-}
-
-/// The full color of the spot or global swatch `name`, which a color linked to it is written by, and
-/// whether it is a spot color; `None` for another swatch, whose colors are written as plain colors.
-fn full_color(doc: &Document, name: &str) -> Option<(Color, bool)> {
-    let sw = doc.swatch(name).filter(|s| s.global || s.spot)?;
-    let Paint::Solid { color, swatch: None, .. } = sw.paint else { return None };
-    Some((color, sw.spot))
 }
 
 /// The gradient of paint `p`, when it has one.

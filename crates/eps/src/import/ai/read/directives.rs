@@ -292,6 +292,7 @@ impl<'a> Reader<'a> {
             // The data is read again in the mode given.
             self.done |= self.mode_assumed && self.color_model != model;
             self.set_color_model(model);
+            self.cmyk_header = model == Some(true);
         }
         Ok(())
     }

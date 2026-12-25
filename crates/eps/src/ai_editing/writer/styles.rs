@@ -1862,7 +1862,7 @@ fn in_document_colors<'a>(doc: &Document, ap: &'a Appearance) -> Cow<'a, Appeara
             AppearanceItem::Stroke(s) => &mut s.paint,
         };
         if let Paint::Solid { color, swatch, .. } = paint
-            && !swatch.as_deref().is_some_and(|name| name == REGISTRATION || super::full_color(doc, name).is_some())
+            && !swatch.as_deref().is_some_and(|name| name == REGISTRATION || ai_ops::full_color(doc, name).is_some())
         {
             *color = ai_ops::in_mode(*color, doc.color_mode);
         }

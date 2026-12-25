@@ -214,20 +214,12 @@ impl Writer<'_> {
         Some(LiveBlend { keys: given.clone(), ids, spine: part, record, steps })
     }
 
-    /// `n` with its colors in the document's color model ([`ai_ops::in_mode`]), as the reader reads
-    /// them back. In a CMYK document it reads a color linked to a global or spot swatch of an RGB
-    /// color as a tint of that color's CMYK equivalent; a link to another such swatch keeps its color.
+    /// `n` with its colors in the document's color model, as the reader reads them back
+    /// ([`ai_ops::linked_in_mode`]).
     fn colors_as_written(&self, mut n: Arc<Node>) -> Arc<Node> {
         let doc = self.doc;
         if doc.color_mode == ColorMode::Cmyk {
-            map_node_colors(Arc::make_mut(&mut n), &mut |c, link| {
-                let full = link.and_then(|(name, tint)| Some((super::full_color(doc, name)?.0, tint)));
-                match full {
-                    Some((full @ Color::Rgb { .. }, tint)) => ai_ops::in_mode(full, doc.color_mode).tinted(tint),
-                    Some(_) => *c,
-                    None => ai_ops::in_mode(*c, doc.color_mode),
-                }
-            });
+            map_node_colors(Arc::make_mut(&mut n), &mut |c, link| ai_ops::linked_in_mode(doc, *c, link));
         }
         n
     }

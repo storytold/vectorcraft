@@ -17183,20 +17183,38 @@ fn a_cmyk_documents_live_art_of_rgb_colors_stays_live_where_it_draws_the_same() 
     assert!(sample::same(&graphs[0].0, &again[0].0), "saved again");
 }
 
-/// In a CMYK document, a graph whose lines have the default colors in black ink beside markers without
-/// a stroke stays live. With lines in the RGB default colors, whose CMYK equivalents are not a graph's
-/// default colors, it is written as its art, with the warning, and opens as that art.
+/// In a CMYK document, a graph whose lines have the default colors beside markers without a stroke
+/// stays live, with the colors in black ink and with the RGB ones, which are written in CMYK.
 #[test]
-fn a_cmyk_documents_default_graph_lines_stay_live_in_black_ink_alone() {
+fn a_cmyk_documents_default_graph_lines_stay_live() {
     use crate::ai_graph::sample;
-    for (case, live) in [("line with markers in black ink", true), ("line with markers", false)] {
+    for case in ["line with markers in black ink", "line with markers"] {
         let mut doc = sample_graph(case);
         doc.color_mode = vectorcraft_doc::ColorMode::Cmyk;
         let out = export_ai_editing(&doc, &opts()).unwrap();
-        let kept = !out.warnings.iter().any(|w| w == writer::GRAPHS);
+        assert!(!out.warnings.iter().any(|w| w == writer::GRAPHS), "{case}: {:?}", out.warnings);
         let read = sample::graphs(&read_back(&doc));
-        assert_eq!((kept, read.len()), (live, usize::from(live)), "{case}: {:?}", out.warnings);
-        assert!(read.iter().all(|g| sample::same(&sample::graphs(&doc)[0].0, &g.0)), "{case}: {read:?}");
+        assert_eq!(read.len(), 1, "{case}");
+        assert!(sample::same(&sample::graphs(&doc)[0].0, &read[0].0), "{case}: {read:?}");
+    }
+}
+
+/// In a CMYK document a freeform gradient of RGB points is written as a gradient mesh of the CMYK
+/// equivalents of the colors it shows.
+#[test]
+fn a_cmyk_documents_rgb_freeform_gradient_is_a_mesh_of_cmyk_colors() {
+    let red_to_blue = [(0.0, Color::rgb(1.0, 0.0, 0.0), 1.0, 0.5), (1.0, Color::rgb(0.0, 0.0, 1.0), 1.0, 0.5)];
+    let g = GradientPaint::new(ramp(GradientKind::Freeform, &red_to_blue));
+    let at = Rect::new(10.0, 10.0, 90.0, 50.0);
+    let mut doc = one_object(shapes::rectangle(at), vec![AppearanceItem::Fill(FillLayer::new(Paint::Gradient(Box::new(g.clone()))))]);
+    doc.color_mode = ColorMode::Cmyk;
+    let back = read_back(&doc);
+    let children = back.layers[0].children().unwrap();
+    let NodeKind::Group { children, clip: true } = &children[0].kind else { panic!("{:?}", children[0].kind) };
+    for p in &mesh_of(&children[1]).points {
+        assert!(matches!(p.color, Color::Cmyk { .. }), "{:?}", p.color);
+        let want = crate::ai_ops::in_mode(freeform_shows(&g, at, p.p).0, ColorMode::Cmyk).to_rgb();
+        assert!(p.color.to_rgb().iter().zip(want).all(|(a, b)| (a - b).abs() < 5e-3), "{:?} shows as {want:?}", p.color);
     }
 }
 
