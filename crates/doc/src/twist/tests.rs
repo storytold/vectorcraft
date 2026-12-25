@@ -167,9 +167,11 @@ fn a_version_1_style_library_has_its_twist_angles_negated() {
     let brush = json!({"name": "B", "type": "art", "art": {"appearance": twisted}});
     let lib = StyleLibrary { name: "L".into(), styles: vec![GraphicStyle::new("G", twisted)], brushes: vec![brush], ..Default::default() };
     let text = crate::style_libs::write(&lib);
-    assert!(text.contains(r#""version": 2"#), "{text}");
-    assert_eq!(crate::style_libs::read(&text, "x").unwrap(), lib, "a version 2 file reads as written");
-    let old = crate::style_libs::read(&text.replacen(r#""version": 2"#, r#""version": 1"#, 1), "x").unwrap();
+    assert!(text.contains(r#""version": 3"#), "{text}");
+    assert_eq!(crate::style_libs::read(&text, "x").unwrap(), lib, "a version 3 file reads as written");
+    let version_2 = text.replacen(r#""version": 3"#, r#""version": 2"#, 1);
+    assert_eq!(crate::style_libs::read(&version_2, "x").unwrap(), lib, "a version 2 file turned clockwise");
+    let old = crate::style_libs::read(&text.replacen(r#""version": 3"#, r#""version": 1"#, 1), "x").unwrap();
     let fx = &old.styles[0].appearance.effects;
     assert_eq!(fx[0].params, json!({"angle": -30.0}));
     assert_eq!(fx[1], lib.styles[0].appearance.effects[1]);
