@@ -384,7 +384,10 @@ pub struct Prefs {
     pub type_path_angle_ticks: bool,
     pub anchor_path_labels: bool,
     pub measurement_labels: bool,
+    /// Kept for saved preferences and `prefs.set`; nothing reads it. Shift and Alt over a curve always show its normals
+    /// with the Measure & Inspect tool.
     pub measure_curve_normals: bool,
+    /// Measure & Inspect Tool Options › Curve Normal Divisions: the equal steps of a segment that Shift shows normals at.
     pub measure_curve_normal_divisions: u32,
     pub spacing_guides: bool,
     pub drawing_spacing_guides: bool,
@@ -1122,7 +1125,7 @@ impl Default for Prefs {
             anchor_path_labels: true,
             measurement_labels: true,
             measure_curve_normals: false,
-            measure_curve_normal_divisions: 20,
+            measure_curve_normal_divisions: vectorcraft_tools::addons::measure_inspect::DIVISIONS,
             spacing_guides: true,
             drawing_spacing_guides: false,
             distance_guides: true,

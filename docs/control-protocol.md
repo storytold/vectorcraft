@@ -1296,6 +1296,10 @@ then the tool's options `detail`, `simplify` and `simplifyOn` (Warp, Twirl, Puck
 `vertical` (Wrinkle, %), and `showBrush`. `ui.dialog.confirm` runs `tool.setOption {tool, values}`. `ui.pointer`
 events take `pressure` (0..1, default 1): it is the Liquify intensity while Use Pressure Pen is on.
 
+Measure & Inspect Tool Options: double-clicking the tool (`tool.options {tool: "measureInspect"}`) opens a
+`pathToolOptions` dialog. Its one field is `measureCurveNormalDivisions` (2 to 1000; 20): how many equal divisions of a
+curve Shift shows normals at. `ui.dialog.confirm` runs `prefs.set {key: "measureCurveNormalDivisions", value}`.
+
 Freehand Tool Options: double-clicking the Pencil, Paintbrush, Smooth, Blob Brush or Eraser tool
 (`tool.options {tool: "pencil"}`) opens a `freehandOptions` dialog. Its fields are `tool` and the options the tool
 keeps: `fidelity` (screen pixels for the Pencil, Paintbrush and Smooth, the same at any zoom; pt for the Blob Brush), `fill` (Pencil, Paintbrush), `keepSelected` (Pencil,

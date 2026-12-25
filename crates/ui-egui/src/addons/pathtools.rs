@@ -307,8 +307,12 @@ fn show_inspector(app: &mut VectorcraftApp, ui: &mut Ui) {
 
 /// Tools whose options the dialog edits.
 pub fn has_options(tool: &str) -> bool {
-    [anchor_eraser::ID, extend_path::ID, tangent_circle_tool::ID, trim::ID].contains(&tool)
+    [anchor_eraser::ID, extend_path::ID, measure_inspect::ID, tangent_circle_tool::ID, trim::ID].contains(&tool)
 }
+
+/// The preference that Curve Normal Divisions in Measure & Inspect Tool Options sets, which is also the row's key. It is
+/// not a tool option: the tool's options are its last measurement.
+const CURVE_NORMAL_DIVISIONS: &str = "measureCurveNormalDivisions";
 
 /// The dialog's values from a tool's options object.
 fn fields_of(options: &Value) -> DialogFields {
@@ -336,6 +340,11 @@ fn options_params(tool: &str, lengths: LengthUnits) -> Vec<Param> {
     }
     if tool == trim::ID {
         return vec![Param::new("join", tl!("Join"), ParamKind::bool(true))];
+    }
+    if tool == measure_inspect::ID {
+        let (lo, hi) = measure_inspect::DIVISIONS_RANGE;
+        let kind = ParamKind::int(Some(i64::from(lo)), Some(i64::from(hi)), i64::from(measure_inspect::DIVISIONS));
+        return vec![Param::new(CURVE_NORMAL_DIVISIONS, tl!("Curve Normal Divisions"), kind)];
     }
     if tool == tangent_circle_tool::ID {
         let (lo, hi) = tangent_circle_tool::RADIUS_RANGE;
@@ -367,20 +376,44 @@ fn options_params(tool: &str, lengths: LengthUnits) -> Vec<Param> {
 /// The labels of the Tangent Circle tool's colors ([`tangent_circle_tool::COLORS`]), in its order.
 const TANGENT_CIRCLE_COLORS: [&str; 6] = ["Red", "Blue", "Magenta", "Green", "Black", "Gray"];
 
-/// Open the options of add-on tool `tool` with its current values. OK sets them; when the tool refuses one, the dialog
+/// The values the options dialog of `tool` opens with.
+fn options_fields(app: &VectorcraftApp, tool: &str) -> DialogFields {
+    if tool != measure_inspect::ID {
+        return fields_of(&app.session.tool_options_of(tool));
+    }
+    let (lo, hi) = measure_inspect::DIVISIONS_RANGE;
+    let mut fields = DialogFields::new();
+    // The number the tool draws with: a saved one outside the range is held to it there too.
+    fields.set(CURVE_NORMAL_DIVISIONS, FieldValue::Int(i64::from(app.session.prefs.measure_curve_normal_divisions.clamp(lo, hi))));
+    fields
+}
+
+/// OK of Measure & Inspect Tool Options: stores the number of divisions unless it is the stored one. `prefs.set` refuses
+/// a value outside the range.
+fn set_curve_normal_divisions(app: &mut VectorcraftApp, fields: &DialogFields) -> Result<(), String> {
+    let value = json!(fields.get(CURVE_NORMAL_DIVISIONS));
+    if value == json!(app.session.prefs.measure_curve_normal_divisions) {
+        return Ok(());
+    }
+    app.run("prefs.set", json!({ "key": CURVE_NORMAL_DIVISIONS, "value": value })).map(|_| ())
+}
+
+/// Open the options of add-on tool `tool` with its current values. OK sets them; when one is refused, the dialog
 /// stays open with the reason.
 pub fn open_options(app: &mut VectorcraftApp, tool: &str) -> Result<Value, String> {
     let ctx = app.ui_ctx.clone().ok_or("no window")?;
-    let label = vectorcraft_tools::tool_info(tool).map_or("", |t| t.label);
-    let title = crate::i18n::fmt(tl!("{tool} Options"), &[("tool", tl!(label))]);
+    let title = crate::dialogs::tool_options::title(tool);
     let lengths = general_lengths(app);
-    let fields = fields_of(&app.session.tool_options_of(tool));
+    let fields = options_fields(app, tool);
     let tool = tool.to_owned();
     let shown = tool.clone();
     let dialog = HostedParamDialog::new(&ctx, KIND, fields, move |fields| {
         ParamDialog::new(KIND, Label::from(title.clone()), options_params(&shown, lengths)).values(Bind::bound(fields))
     });
     open_held(app, dialog, move |app, answer| {
+        if tool == measure_inspect::ID {
+            return set_curve_normal_divisions(app, &answer.fields);
+        }
         let values: Map<String, Value> = answer.fields.iter().filter_map(|(k, v)| Some((k.to_owned(), serde_json::to_value(v).ok()?))).collect();
         app.run("tool.setOption", json!({ "tool": tool, "values": values })).map(|_| ())
     })
