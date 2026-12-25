@@ -768,6 +768,10 @@ pub(crate) struct Profile {
     pub(crate) scopes: Vec<Scope>,
     /// The paints of `items` that the geometry effects moved where the outline does not tell.
     pub(crate) adrift: Adrift,
+    /// For a piece that a clipping path left of a shape, the paints that its meshes show in one
+    /// color ([`vectorcraft_doc::NodeExtras::mesh_one_color`]). The copies of a Transform effect are
+    /// shapes of their own for them too, as they are on the canvas.
+    pub(crate) one_color: Adrift,
     /// The box its gradients fit where it is not the box of its outline, until a geometry effect
     /// moves them: that of type ([`mesh_paint::type_box`]), and of the shape a clipping path cut the
     /// outline from ([`vectorcraft_doc::NodeExtras::gradient_box`]).
@@ -782,7 +786,8 @@ pub(crate) struct Profile {
 impl Profile {
     /// The outline `path` of an object of its own, filled under `rule` and painted with `items`.
     pub(crate) fn new(path: PathData, rule: FillRule, items: Vec<AppearanceItem>) -> Self {
-        Self { path, rule, items, opacity: 1.0, scopes: vec![], adrift: Adrift::default(), fit: None, share: 1, is_copy: false }
+        let (adrift, one_color) = (Adrift::default(), Adrift::default());
+        Self { path, rule, items, opacity: 1.0, scopes: vec![], adrift, one_color, fit: None, share: 1, is_copy: false }
     }
 
     /// The box its gradients fit; `None` for an outline without bounds. It is the box of the outline
@@ -866,9 +871,9 @@ fn members_apart(n: &Node, label: &str, room: Room) -> Result<Vec<Profile>, Stri
                 let first = w.out.len();
                 walk(c, opacity, &scopes, w)?;
                 // The group's own geometry effects reshape its members together, as it is drawn.
-                let room = w.room();
+                // The shapes they make take the place of those members.
                 let mut shapes = w.out.split_off(first);
-                carried::reshape(&c.appearance.effects, &mut shapes, &GeomContext::of(c), room);
+                carried::reshape(&c.appearance.effects, &mut shapes, &GeomContext::of(c), w.room());
                 w.out.append(&mut shapes);
                 continue;
             }
@@ -895,9 +900,15 @@ fn members_apart(n: &Node, label: &str, room: Room) -> Result<Vec<Profile>, Stri
         }
         Ok(())
     }
-    let mut w = Walk { label, room, out: vec![], objects: 0, keys: 0 };
-    walk(n, 1.0, &[], &mut w)?;
-    Ok(w.out)
+    let build = |room| -> Result<Vec<Profile>, String> {
+        let mut w = Walk { label, room, out: vec![], objects: 0, keys: 0 };
+        walk(n, 1.0, &[], &mut w)?;
+        Ok(w.out)
+    };
+    let shapes = build(room)?;
+    // The objects after separate copies can take the shapes past the limit: the copies of each are
+    // one outline then.
+    if shapes.len() > MAX_MEMBERS { build(room.none()) } else { Ok(shapes) }
 }
 
 /// Can 3D effect `id` (Revolve included, [`is_three_d`]) with parameters `p` draw `n`? Checked
@@ -3794,7 +3805,8 @@ fn meshes_for(
             // With Invisible Geometry a wall shows its mapped art alone, on no paint.
             let bare = maps.as_ref().is_some_and(|m| m.bare) && part.graphics.as_ref().is_some_and(|g| g.unrolled);
             let shown = surface.is_none() && !bare;
-            let paint = if shown { MeshPaint::of(item, shape.gradient_box(), shape.adrift, opacity, || art_of(&part.mesh, bounds)) } else { None };
+            let paint =
+                if shown { MeshPaint::of(item, shape.gradient_box(), shape.in_one_color(), opacity, || art_of(&part.mesh, bounds)) } else { None };
             let averaged = shown && paint.is_none() && is_picture(item.paint());
             // On an end the picture draws the paint itself, with the opacity of its own stops.
             if let Some(g) = part.graphics.as_mut().filter(|g| g.map.is_some() && !g.unrolled && paint.is_some()) {
