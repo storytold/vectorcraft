@@ -1725,6 +1725,34 @@ fn moving_an_instance_in_perspective_places_and_snaps_its_art() {
     }
 }
 
+/// Snap to Grid lands an edge of the type's own box on a gridline when a move ends 0.3 pt past it, and
+/// moves the type as it moves a path that fills that box.
+#[test]
+fn moving_type_in_perspective_snaps_its_own_box() {
+    let (mut s, _) = persp_session();
+    let id = NodeId(s.execute("text.create", &json!({"x": 430, "y": 400, "text": "HELLO", "size": 48})).unwrap()["id"].as_u64().unwrap());
+    let flat = node(&s, id).geometric_bounds().unwrap();
+    let plain = insert(&mut s, |d| box_path(d, flat));
+    for id in [id, plain] {
+        s.execute("perspective.attach", &json!({"ids": [id.0], "plane": "right"})).unwrap();
+    }
+    assert_same_box(plane_box(&s, id), plane_box(&s, plain), "attached");
+    let g = grid(&s);
+    let b = box_on_plane(&s, id);
+    let page = g.homography(Plane::Right).unwrap().inverse().unwrap().map_rect_bbox(node(&s, id).geometric_bounds().unwrap()).unwrap();
+    assert!(page.height() > b.height() + 1.0, "{page:?} covers more than {b:?}");
+    let past = (b.y0 / g.cell).ceil() * g.cell + 0.3 - b.y0;
+    let [from, to] = [b.center(), b.center() + craft_geom::Vec2::new(0.0, past)].map(|q| g.to_page(Plane::Right, q).unwrap());
+    for id in [id, plain] {
+        let p = json!({"ids": [id.0], "from": [from.x, from.y], "to": [to.x, to.y], "snap": true});
+        s.execute("perspective.move", &p).unwrap();
+    }
+    let got = box_on_plane(&s, id);
+    let off = [got.y0, got.y1].map(|v| (v - (v / g.cell).round() * g.cell).abs());
+    assert!(off[0].min(off[1]) < 1e-6, "{got:?} has no edge on a gridline {} pt apart", g.cell);
+    assert_same_box(got, box_on_plane(&s, plain), "snapped");
+}
+
 /// A repeat of an instance is projected about the center of the instance's art.
 #[test]
 fn attaching_a_repeat_of_an_instance_measures_its_art() {

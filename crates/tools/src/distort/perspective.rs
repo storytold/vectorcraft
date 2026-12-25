@@ -477,8 +477,9 @@ impl PerspectiveGrid {
     }
 
     /// The plane-space bounds of the attached objects among `ids` lying on the plane of the first
-    /// one: (that plane, the first one's depth, bounds). Symbol instances are measured by their
-    /// symbols' art.
+    /// one: (that plane, the first one's depth, bounds). Type is measured by its own box on the plane,
+    /// symbol instances by the box of their symbols' art there, and images and placed documents by their
+    /// frame.
     pub fn plane_bounds(&self, doc: &Document, ids: &[NodeId]) -> Option<(Plane, f64, Rect)> {
         let symbols = doc.symbol_boxes();
         let mut out: Option<(Plane, f64, Rect)> = None;
@@ -792,12 +793,10 @@ pub fn release(n: &mut Node) {
     }
 }
 
-/// The bounds of what `n` draws, mapped by `hi`: paths by their mapped curves, symbol instances by
-/// the corners of the box their art is drawn in ([`Node::projected_corners`]), or of
-/// [`Node::geometric_bounds`] when their projection puts part of that box behind the viewer, clip
-/// groups by their clipping path, other objects by the corners of [`super::bounds_in_perspective`].
-/// When its clip groups and layers show none of it, those are measured by all of their members
-/// instead, so that it can still be moved. `None` when part of it maps beyond the horizon.
+/// The bounds of what `n` draws, mapped by `hi`: paths by their mapped curves, clip groups by their
+/// clipping path, other objects by the corners that [`super::plane_corners`] gives them. When its clip
+/// groups and layers show none of it, those are measured by all of their members instead, so that it
+/// can still be moved. `None` when part of it maps beyond the horizon.
 fn mapped_bounds(n: &Node, hi: &Homography, symbols: &SymbolBoxes) -> Option<Rect> {
     let mut mapped = MappedBounds { hi, symbols, shown: true, bounds: None };
     mapped.add(n)?;
@@ -838,11 +837,7 @@ impl MappedBounds<'_, '_> {
         match &n.kind {
             NodeKind::Path { path, .. } => self.add_path(path),
             NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => children.first().map_or(Some(()), |clip| self.add_clip(clip)),
-            NodeKind::SymbolInstance { .. } => {
-                let square = || n.geometric_bounds().map(super::rect_corners);
-                self.add_corners(n.projected_corners(self.symbols).or_else(square))
-            }
-            _ => self.add_corners(super::bounds_in_perspective(n, self.symbols).map(super::rect_corners)),
+            _ => self.add_corners(super::plane_corners(n, self.symbols)),
         }
     }
 
@@ -871,16 +866,18 @@ impl MappedBounds<'_, '_> {
     }
 
     /// The union of the shapes `clip` clips by ([`Node::clip_shapes`]): its paths and compound paths
-    /// by their mapped curves, other objects by the corners of [`Node::clip_box`].
+    /// by their mapped curves, type by its own box, images and placed documents by their frame, other
+    /// objects by the corners of [`Node::clip_box`].
     fn add_clip_shapes(&mut self, clip: &Arc<Node>) -> Option<()> {
         if let NodeKind::Group { children, clip: true } = &clip.kind {
             return children.first().map_or(Some(()), |c| self.add_clip_shapes(c));
         }
         for c in clip.clip_objects() {
-            if matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
-                self.add(c)?;
-            } else {
-                self.add_corners(c.clip_box(Some(self.symbols)).map(super::rect_corners))?;
+            match c.kind {
+                NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_) | NodeKind::Image(_) | NodeKind::PlacedDocument(_) => {
+                    self.add(c)?;
+                }
+                _ => self.add_corners(c.clip_box(Some(self.symbols)).map(super::rect_corners))?,
             }
         }
         Some(())
@@ -1667,6 +1664,174 @@ mod tests {
         let page = hi.map_rect_bbox(d.node(path).unwrap().geometric_bounds().unwrap()).unwrap();
         assert!(page.height() > want.height() + 1.0, "{page:?} covers more than {want:?}");
         let got = g.plane_bounds(&d, &[clip]).unwrap().2;
+        for (a, b) in [(got.x0, want.x0), (got.y0, want.y0), (got.x1, want.x1), (got.y1, want.y1)] {
+            assert!((a - b).abs() < 1e-6, "{got:?}, not {want:?}");
+        }
+    }
+
+    /// The perspective box of type is that of a path that fills the type's box and was projected with
+    /// it, also in a group, in a blend and as a clipping path, and after a turn on the plane. The page
+    /// box of the type covers a part of the plane at least 50 pt taller. The points that have to be in
+    /// front of the viewer are the corners of the same box.
+    #[test]
+    fn plane_bounds_measure_type_by_its_own_box_on_the_plane() {
+        use vectorcraft_doc::{TextKind, TextObject};
+        let mut d = Document::new(800.0, 600.0);
+        let layer = d.layers[0].id;
+        grid(2).store(&mut d);
+        let g = PerspectiveGrid::current(&d);
+        let place = Rect::new(450.0, 360.0, 550.0, 400.0);
+        let mut point = TextObject::point(Point::new(450.0, 390.0), "Type", Default::default());
+        point.cached_bounds = Some(Rect::new(0.0, -30.0, 100.0, 10.0));
+        let mut area = point.clone();
+        area.xf = Affine::IDENTITY;
+        area.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(place) };
+        assert_eq!([point.bounds(), area.bounds()], [Some(place); 2]);
+        let boxed = |d: &mut Document, r: Rect| {
+            let path = craft_geom::shapes::rectangle(r);
+            Node::path(d.alloc_id(), path, vectorcraft_doc::Appearance::default_art())
+        };
+        let text = |d: &mut Document, t: &TextObject| Node::new(d.alloc_id(), NodeKind::Text(Box::new(t.clone())));
+        let group = |children: Vec<Node>, clip: bool| NodeKind::Group { children: children.into_iter().map(Arc::new).collect(), clip };
+        let large = Rect::new(440.0, 350.0, 560.0, 410.0);
+        let in_group = group(vec![text(&mut d, &point)], false);
+        let keys = [text(&mut d, &point), text(&mut d, &area)].map(Arc::new).to_vec();
+        let blend = NodeKind::Blend { children: keys, spec: Box::default() };
+        let clip = group(vec![text(&mut d, &point), boxed(&mut d, large)], true);
+        // The clipping path is where the type and a larger path overlap.
+        let members = [text(&mut d, &point), boxed(&mut d, large)].map(Arc::new).to_vec();
+        let mut overlap = Node::group(d.alloc_id(), members);
+        overlap.extras_mut().clip_intersect = true;
+        let clip_by_overlap = group(vec![overlap, boxed(&mut d, large)], true);
+        let objects = [
+            ("point type", NodeKind::Text(Box::new(point))),
+            ("area type", NodeKind::Text(Box::new(area))),
+            ("type in a group", in_group),
+            ("a blend of type", blend),
+            ("type as a clipping path", clip),
+            ("type in an overlap that clips", clip_by_overlap),
+        ];
+        let path = group(vec![boxed(&mut d, place)], false);
+        let mut add = |kind: NodeKind| {
+            let mut n = Node::new(d.alloc_id(), kind);
+            set_attachment(&mut n, Plane::Right, 0.0);
+            d.insert(Some(layer), 0, n).unwrap()
+        };
+        let path = add(path);
+        let objects = objects.map(|(what, kind)| (what, add(kind)));
+        let attach = g.keep_shape_homography(Plane::Right, place).unwrap();
+        let turn = Affine::translate((-40.0, 20.0)) * Affine::rotate(20f64.to_radians());
+        let turn = g.transform_map(Plane::Right, 0.0, turn, 0.0).unwrap();
+        let hi = g.homography_at(Plane::Right, 0.0).unwrap().inverse().unwrap();
+        for (step, map) in [("attached", attach), ("turned", turn)] {
+            for id in objects.iter().map(|(_, id)| *id).chain([path]) {
+                assert!(super::super::project_node(d.node_mut(id).unwrap(), &map));
+            }
+            let want = g.plane_bounds(&d, &[path]).unwrap().2;
+            let page = hi.map_rect_bbox(d.node(path).unwrap().geometric_bounds().unwrap()).unwrap();
+            assert!(page.height() > want.height() + 50.0, "{step}: {page:?} covers more than {want:?}");
+            for (what, id) in &objects {
+                let got = g.plane_bounds(&d, &[*id]).unwrap().2;
+                for (a, b) in [(got.x0, want.x0), (got.y0, want.y0), (got.x1, want.x1), (got.y1, want.y1)] {
+                    assert!((a - b).abs() < 1e-6, "{what}, {step}: {got:?}, not {want:?}");
+                }
+            }
+            let symbols = d.symbol_boxes();
+            for (what, id) in &objects[..2] {
+                let n = d.node(*id).unwrap();
+                let mut points = vec![];
+                super::super::collect_points_with(n, &symbols, &mut points);
+                assert_eq!(points, n.projected_corners(&symbols).unwrap(), "{what}, {step}");
+            }
+        }
+    }
+
+    /// The perspective box of a turned image or placed document is that of a path along its frame, also
+    /// when it is a clipping path. The page box of the frame covers a part of the plane at least 10 pt
+    /// taller.
+    #[test]
+    fn plane_bounds_measure_a_turned_image_and_placed_document_by_their_frame() {
+        let mut d = Document::new(800.0, 600.0);
+        let layer = d.layers[0].id;
+        grid(2).store(&mut d);
+        let g = PerspectiveGrid::current(&d);
+        let xf = Affine::translate((450.0, 350.0)) * Affine::rotate(20f64.to_radians());
+        let frame = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)).transformed(xf);
+        let image = vectorcraft_doc::ImageObject {
+            key: "turned-image".into(),
+            width: 100,
+            height: 50,
+            xf,
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let page = vectorcraft_doc::PlacedDocument {
+            link: vectorcraft_doc::LinkInfo::new("page.pdf"),
+            key: "turned-page".into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 100.0,
+            height: 50.0,
+            xf,
+            placement: Default::default(),
+        };
+        let kinds = [("an image", NodeKind::Image(Box::new(image))), ("a placed document", NodeKind::PlacedDocument(Box::new(page)))];
+        let add = |d: &mut Document, mut n: Node| {
+            set_attachment(&mut n, Plane::Right, 0.0);
+            d.insert(Some(layer), 0, n).unwrap()
+        };
+        let path = Node::path(d.alloc_id(), frame.clone(), vectorcraft_doc::Appearance::default_art());
+        let path = add(&mut d, path);
+        let mut objects = vec![];
+        for (what, kind) in kinds {
+            let alone = Node::new(d.alloc_id(), kind.clone());
+            objects.push((what.to_string(), add(&mut d, alone)));
+            let clipped = craft_geom::shapes::rectangle(Rect::new(430.0, 340.0, 560.0, 440.0));
+            let clipped = Node::path(d.alloc_id(), clipped, vectorcraft_doc::Appearance::default_art());
+            let children = [Node::new(d.alloc_id(), kind), clipped].map(Arc::new).to_vec();
+            let clip = Node::new(d.alloc_id(), NodeKind::Group { children, clip: true });
+            objects.push((format!("{what} as a clipping path"), add(&mut d, clip)));
+        }
+        let want = g.plane_bounds(&d, &[path]).unwrap().2;
+        let hi = g.homography_at(Plane::Right, 0.0).unwrap().inverse().unwrap();
+        let page = hi.map_rect_bbox(frame.bounds().unwrap()).unwrap();
+        assert!(page.height() > want.height() + 10.0, "{page:?} covers more than {want:?}");
+        for (what, id) in &objects {
+            let got = g.plane_bounds(&d, &[*id]).unwrap().2;
+            for (a, b) in [(got.x0, want.x0), (got.y0, want.y0), (got.x1, want.x1), (got.y1, want.y1)] {
+                assert!((a - b).abs() < 1e-6, "{what}: {got:?}, not {want:?}");
+            }
+        }
+    }
+
+    /// Type whose projection puts part of its box behind the viewer has the perspective box of its flat
+    /// box, and the corners of that flat box have to be in front of the viewer.
+    #[test]
+    fn plane_bounds_of_type_partly_behind_the_viewer_are_those_of_its_flat_box() {
+        let mut d = Document::new(800.0, 600.0);
+        let layer = d.layers[0].id;
+        grid(2).store(&mut d);
+        let g = PerspectiveGrid::current(&d);
+        let place = Rect::new(450.0, 360.0, 550.0, 400.0);
+        let mut text = vectorcraft_doc::TextObject::point(Point::new(450.0, 390.0), "Type", Default::default());
+        text.cached_bounds = Some(Rect::new(0.0, -30.0, 100.0, 10.0));
+        let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+        // Points to the right of x = 500 are behind the viewer.
+        let projection = Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, -0.002, 0.0, 1.0]);
+        n.extras_mut().perspective = Some(Box::new(PerspectiveAttachment { projection, ..Default::default() }));
+        let path = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(place), vectorcraft_doc::Appearance::default_art());
+        let [id, path] = [n, path].map(|mut n| {
+            set_attachment(&mut n, Plane::Right, 0.0);
+            d.insert(Some(layer), 0, n).unwrap()
+        });
+        let symbols = d.symbol_boxes();
+        let n = d.node(id).unwrap();
+        assert!(n.projected_corners(&symbols).is_none(), "part of the box is behind the viewer");
+        let mut points = vec![];
+        super::super::collect_points_with(n, &symbols, &mut points);
+        assert_eq!(points, super::super::rect_corners(place));
+        let [got, want] = [id, path].map(|id| g.plane_bounds(&d, &[id]).unwrap().2);
         for (a, b) in [(got.x0, want.x0), (got.y0, want.y0), (got.x1, want.x1), (got.y1, want.y1)] {
             assert!((a - b).abs() < 1e-6, "{got:?}, not {want:?}");
         }

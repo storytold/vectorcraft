@@ -234,15 +234,13 @@ pub fn collect_points(n: &Node, out: &mut Vec<Point>) {
 /// The points that [`project_node_with`] needs in front of the viewer. That is every anchor and handle
 /// it maps, those of blend spines, hidden objects and the clipped art of clip groups included: a point
 /// beyond the horizon has no place on the plane, drawn or not. The objects it moves as a whole count
-/// by what they draw: a symbol instance by the corners of the box of its art
-/// ([`Node::projected_corners`]), or of its [`Node::geometric_bounds`] when its projection puts part of
-/// that box behind the viewer, and other objects by the corners of [`bounds_in_perspective`]. What an
-/// envelope or a repeat is made from is left out.
+/// by the four corners of a box around what they draw: type and symbol instances by those of their own
+/// box ([`Node::projected_corners`]), images and placed documents by those of their frame, others by
+/// those of [`bounds_in_perspective`]. What an envelope or a repeat is made from is left out.
 pub fn collect_points_with(n: &Node, symbols: &SymbolBoxes, out: &mut Vec<Point>) {
     if let Some((spine, _)) = blend_spine(n) {
         collect_path(&spine, out);
     }
-    let opposite = |b: Rect| [Point::new(b.x0, b.y0), Point::new(b.x1, b.y1)];
     match &n.kind {
         NodeKind::Path { path, .. } => collect_path(path, out),
         NodeKind::Layer { children, .. }
@@ -254,12 +252,21 @@ pub fn collect_points_with(n: &Node, symbols: &SymbolBoxes, out: &mut Vec<Point>
                 collect_points_with(c, symbols, out);
             }
         }
-        NodeKind::SymbolInstance { .. } => match n.projected_corners(symbols) {
-            Some(corners) => out.extend(corners),
-            None => out.extend(n.geometric_bounds().into_iter().flat_map(opposite)),
-        },
-        NodeKind::Envelope { .. } | NodeKind::Repeat(_) => out.extend(bounds_in_perspective(n, symbols).into_iter().flat_map(rect_corners)),
-        _ => out.extend(bounds_in_perspective(n, symbols).into_iter().flat_map(opposite)),
+        _ => out.extend(plane_corners(n, symbols).into_iter().flatten()),
+    }
+}
+
+/// The page points that stand for `n` on a plane when it is moved as a whole. Type and a symbol
+/// instance count by the corners of their own box through their projection
+/// ([`Node::projected_corners`]), or by those of their [`Node::geometric_bounds`] when the projection
+/// puts part of that box behind the viewer. An image and a placed document count by the corners of
+/// their frame, turned or slanted with it, and other objects by those of [`bounds_in_perspective`].
+fn plane_corners(n: &Node, symbols: &SymbolBoxes) -> Option<[Point; 4]> {
+    match &n.kind {
+        NodeKind::Text(_) | NodeKind::SymbolInstance { .. } => n.projected_corners(symbols).or_else(|| n.geometric_bounds().map(rect_corners)),
+        NodeKind::Image(_) => n.image_corners(),
+        NodeKind::PlacedDocument(p) => Some(p.corners()),
+        _ => bounds_in_perspective(n, symbols).map(rect_corners),
     }
 }
 
