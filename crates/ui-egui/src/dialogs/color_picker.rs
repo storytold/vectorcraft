@@ -50,6 +50,9 @@ use crate::panels::three_d::{ColorRow, answer_color};
 use crate::panels::{color_json, color_key, srgba, swatch_paint_params};
 use crate::{VectorcraftApp, screen_color};
 
+/// The characters a proxy shows the paint of ([`vectorcraft_engine::Session::proxy_text_selection`]).
+type Characters = Option<(NodeId, usize, usize, bool)>;
+
 /// What a picker's OK writes.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Target {
@@ -58,10 +61,19 @@ pub(crate) enum Target {
     /// The stroke proxy of the document it opened in (`None` with no document open).
     Stroke { document: Option<u64>, reverts: u64 },
     /// The active stop of the gradient in the fill or stroke proxy; `defaults_only`: the gradient is
-    /// the default for new art, and no object changes.
-    GradientStop { document: Option<u64>, reverts: u64, stroke: bool, owner: Option<(NodeId, Option<usize>)>, defaults_only: bool, index: usize },
-    /// The active point of the freeform gradient in the fill or stroke proxy.
-    FreeformPoint { document: Option<u64>, reverts: u64, stroke: bool, owner: Option<(NodeId, Option<usize>)>, index: usize },
+    /// the default for new art, and no object changes. `characters`: the Type tool's selected characters
+    /// that show it; `owner` is then `None`, and the edit names no object.
+    GradientStop {
+        document: Option<u64>,
+        reverts: u64,
+        stroke: bool,
+        owner: Option<(NodeId, Option<usize>)>,
+        characters: Characters,
+        defaults_only: bool,
+        index: usize,
+    },
+    /// The active point of the freeform gradient in the fill or stroke proxy (`characters`: as for a stop).
+    FreeformPoint { document: Option<u64>, reverts: u64, stroke: bool, owner: Option<(NodeId, Option<usize>)>, characters: Characters, index: usize },
     /// The background color of the artboard with this id, whose number can change while the picker is open.
     Artboard { document: u64, reverts: u64, artboard: u32 },
     /// A colour row `key` of the open dialog `parent`.
@@ -101,22 +113,28 @@ impl Target {
     /// and row it opened on (the selection changed, or a row was removed or reordered so another
     /// row sits at its index), its preview and OK would land on an unrelated gradient. The same goes
     /// for one opened on the default for new art when art comes behind the proxy, or when a text
-    /// range supplies a solid color or None while the object and row stay the same. An artboard's
-    /// picker has nothing to color once its artboard is gone.
+    /// range supplies a solid color or None while the object and row stay the same, or for one opened on
+    /// selected characters when others are selected. An artboard's picker has nothing to color once its
+    /// artboard is gone.
     fn paint_row_problem(&self, app: &VectorcraftApp) -> Option<&'static str> {
-        let (stroke, owner, defaults_only) = match self {
+        let (stroke, owner, characters, defaults_only) = match self {
             Self::Artboard { artboard, .. } => return artboard_index(app, *artboard).is_none().then(|| tl!("This artboard was removed.")),
-            Self::GradientStop { stroke, owner, defaults_only, .. } => (*stroke, *owner, *defaults_only),
-            Self::FreeformPoint { stroke, owner, .. } => (*stroke, *owner, false),
+            Self::GradientStop { stroke, owner, characters, defaults_only, .. } => (*stroke, *owner, *characters, *defaults_only),
+            Self::FreeformPoint { stroke, owner, characters, .. } => (*stroke, *owner, *characters, false),
             _ => return None,
         };
-        let current_owner = app.session.proxy_source_id(stroke);
-        let character_color = app.session.proxy_text_selection().is_some() && {
+        let selected = app.session.proxy_text_selection();
+        let character_color = selected.is_some() && {
             let (fill, line) = crate::panels::current_paints(app);
             !matches!(if stroke { line } else { fill }, Paint::Gradient(_))
         };
-        (character_color || current_owner != owner || defaults_only != gradient_defaults_only(app, stroke, current_owner))
-            .then(|| tl!("The gradient changed while the Color Picker was open. Reopen this dialog to continue."))
+        let moved = if characters.is_some() {
+            selected != characters || app.session.tool_paints(stroke)
+        } else {
+            let current_owner = app.session.proxy_source_id(stroke);
+            current_owner != owner || defaults_only != gradient_defaults_only(app, stroke, current_owner)
+        };
+        (character_color || moved).then(|| tl!("The gradient changed while the Color Picker was open. Reopen this dialog to continue."))
     }
 }
 
@@ -369,6 +387,9 @@ fn proxy_target(app: &VectorcraftApp, stroke: bool, paint: Option<Paint>) -> (Ta
     let in_front = stroke != app.session.fill_active;
     let owner = app.session.proxy_source_id(stroke);
     let defaults_only = gradient_defaults_only(app, stroke, owner);
+    // Selected characters are edited through the selection, not through the type object that holds them.
+    let characters = app.session.proxy_text_selection().filter(|_| !defaults_only);
+    let owner = owner.filter(|_| characters.is_none());
     match paint {
         Paint::Solid { color, .. } => (fallback, color, Unchanged::Paint(paint)),
         Paint::Gradient(g) if !defaults_only && crate::panels::gradient::proxy_edits_points(app, &g, stroke) => {
@@ -376,7 +397,7 @@ fn proxy_target(app: &VectorcraftApp, stroke: bool, paint: Option<Paint>) -> (Ta
             if !f.points.is_empty() {
                 let index = app.session.selected_freeform_point().filter(|i| in_front && *i < f.points.len()).unwrap_or(0);
                 let color = f.points[index].color;
-                return (Target::FreeformPoint { document, reverts, stroke, owner, index }, color, Unchanged::Keep(color));
+                return (Target::FreeformPoint { document, reverts, stroke, owner, characters, index }, color, Unchanged::Keep(color));
             }
             let color = app.session.last_solid;
             (fallback, color, Unchanged::Keep(color))
@@ -384,7 +405,7 @@ fn proxy_target(app: &VectorcraftApp, stroke: bool, paint: Option<Paint>) -> (Ta
         Paint::Gradient(g) if !g.gradient.stops.is_empty() => {
             let index = app.session.selected_stop().filter(|_| in_front).unwrap_or(0).min(g.gradient.stops.len() - 1);
             let color = g.gradient.stops[index].color;
-            (Target::GradientStop { document, reverts, stroke, owner, defaults_only, index }, color, Unchanged::Keep(color))
+            (Target::GradientStop { document, reverts, stroke, owner, characters, defaults_only, index }, color, Unchanged::Keep(color))
         }
         Paint::Gradient(_) => {
             let color = app.session.last_solid;
@@ -1498,7 +1519,7 @@ fn set_owner(params: &mut Value, owner: Option<(NodeId, Option<usize>)>) {
 /// Current stops of the gradient targeted by the picker, so edits to other stops while the picker
 /// is open are preserved on preview and OK.
 fn current_gradient_stops(app: &VectorcraftApp, stroke: bool, owner: Option<(NodeId, Option<usize>)>) -> Option<Vec<GradientStop>> {
-    let paint = owner.and_then(|(id, item)| app.session.active()?.doc.node(id)?.appearance.paint_at(item, !stroke).cloned()).unwrap_or_else(|| {
+    let paint = owner.and_then(|(id, item)| app.session.active()?.doc.node(id)?.proxy_paint_only(stroke, item).cloned()).unwrap_or_else(|| {
         let (f, s) = crate::panels::current_paints(app);
         if stroke { s } else { f }
     });

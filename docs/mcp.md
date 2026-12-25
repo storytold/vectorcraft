@@ -1786,8 +1786,8 @@ Appearance item, they recolor the active proxy's fills or strokes of the objects
 `paint.lastGradient` re-apply the last solid color or gradient, and `paint.recent` returns the recent colors that every
 paint command (and the eyedropper) feeds: up to 30, newest first and each once, kept across documents for the session.
 `paint.proxies` returns what the proxies show: the fill and stroke, which one is active, and whether the selected
-objects' fills or strokes differ (`fillMixed` / `strokeMixed`, drawn as a "?" proxy). When the selected characters
-have only solid colors or None for a proxy, that proxy shows their first paint and compares only those characters.
+objects' fills or strokes differ (`fillMixed` / `strokeMixed`, drawn as a "?" proxy). While the Type tool has
+characters selected, each proxy shows the first selected character's paint and compares only those characters.
 When a whole text object's characters supply the paint, the proxy shows the first nonempty run and compares all
 nonempty runs. Empty text shows its insertion paint.
 
@@ -3917,7 +3917,11 @@ CSS palette export skips contour swatches.
 object (coloured along the stops; `mode: "points"|"lines"` is the Draw toggle). `paint.freeform.get` lists the points
 (document coordinates), lines and the selected point; `paint.freeform.addPoint {at, color?, opacity?, spread?,
 line?}`, `setPoint {index?, …}`, `deletePoint {index?}`, `addLine {points}`, `splitLine {line, segment, t?}` and
-`selectPoint {index|null}` edit them (`index` defaults to the selected point; each edit is one undo step). When a
+`selectPoint {index|null}` edit them (`index` defaults to the selected point; each edit is one undo step). With
+characters selected by the Type tool and no `ids`, `id` or `item`, `paint.editGradient`, `paint.setGradientGeom`,
+`gradient.presets.apply` and the point and line commands change only those characters (after Select All in threaded
+text, those of every frame), on the `stroke` param's kind or else the active proxy's, and leave the default for new
+art as it is. When a
 whole text object's characters supply the paint, `paint.editGradient`, `paint.setGradientGeom` and the point and
 line commands use the runs containing text, or the insertion style for empty text. The Gradient panel compares
 those same runs when deciding whether to show the existing gradient or offer a replacement. The color of a point colored along
@@ -17871,7 +17875,8 @@ path's direction; an inside or outside stroke spans the side it shows on). Acros
 stroke's join does: to a miter's point, in an arc round a round join, straight over a bevel. Along a closed path, the
 start and end colors meet on the bisector of the corner it starts at. `paint.editGradient {stroke: true,
 strokeMode: "within"|"along"|"across"}` sets it (the Gradient panel's Stroke buttons), and `document.inspect` reports it
-as `strokeOptions.gradientMode`. Width profiles, dashes and arrowheads keep working: the gradient runs on through gaps
+as `strokeOptions.gradientMode`. A gradient on the stroke of characters selected by the Type tool lies within it:
+`along` and `across` are errors there. Width profiles, dashes and arrowheads keep working: the gradient runs on through gaps
 and into the heads. Outline Stroke and Expand turn such a stroke into gradient meshes clipped to its outline; SVG and PDF
 write it as slices of linear gradients clipped to the outline (`vectorcraft_svg::export_with_report` and the PDF
 report warn about it).

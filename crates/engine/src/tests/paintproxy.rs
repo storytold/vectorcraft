@@ -544,8 +544,223 @@ fn new_art_paints_follow_the_character_range_when_objects_are_reselected() {
     select_characters(&mut s, t, 2, 5);
     reset(&mut s);
     select(&mut s);
-    assert_eq!(s.proxy_mixed(), (false, true));
-    assert_eq!(defaults(&s), (Color::from_hex("#800080"), red.color()), "a gradient stroke uses the whole-object comparison");
+    assert_eq!(s.proxy_mixed(), (false, false), "only the selected characters' gradient strokes count");
+    assert_eq!(s.paint.fill.color(), Color::from_hex("#800080"));
+    assert!(matches!(s.paint.stroke, Paint::Gradient(_)), "new art takes the characters' gradient stroke");
+}
+
+/// "ABCDEF" in one linear gradient fill, with the Type tool editing it and "CD" selected. The
+/// default for new art is a solid red.
+fn gradient_text(s: &mut Session) -> NodeId {
+    s.execute("appearance.setNewArtBasic", &json!({"on": true})).unwrap();
+    let r = s.execute("text.create", &json!({"x": 10, "y": 150, "text": "ABCDEF"})).unwrap();
+    let t = NodeId(r["id"].as_u64().unwrap());
+    let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]);
+    s.execute("paint.setFill", &json!({"ids": [t.0], "gradient": {"kind": "linear", "stops": stops}})).unwrap();
+    s.execute("select.set", &json!({"ids": [t.0]})).unwrap();
+    s.fill_active = true;
+    s.paint.fill = Paint::solid(Color::rgb8(255, 0, 0));
+    select_characters(s, t, 2, 4);
+    t
+}
+
+/// Each run of `t` that holds text, with its fill (or stroke).
+fn run_paints(s: &Session, t: NodeId, stroke: bool) -> Vec<(String, Paint)> {
+    let NodeKind::Text(text) = &node(s, t).kind else { panic!("not text") };
+    let paint = |r: &vectorcraft_doc::TextRun| if stroke { r.style.stroke.clone() } else { r.style.fill.clone() };
+    text.runs.iter().filter(|r| !r.text.is_empty()).map(|r| (r.text.clone(), paint(r))).collect()
+}
+
+fn undo_steps(s: &Session) -> usize {
+    s.doc().unwrap().history.undo.len()
+}
+
+#[test]
+fn gradient_edits_change_only_the_selected_characters() {
+    let edits = [
+        ("paint.editGradient", json!({"kind": "radial"})),
+        ("paint.editGradient", json!({"angle": 45})),
+        ("paint.editGradient", json!({"reverse": true})),
+        ("paint.editGradient", json!({"stop": {"index": 0, "color": "#00ff00"}})),
+        ("paint.editGradient", json!({"stops": [{"offset": 0, "color": "#00ff00"}, {"offset": 1, "color": "#ffff00"}]})),
+        ("paint.setGradientGeom", json!({"start": [10, 140], "end": [40, 160]})),
+    ];
+    for (anchor, caret) in [(2, 4), (4, 2)] {
+        for (cmd, params) in &edits {
+            let mut s = session();
+            let t = gradient_text(&mut s);
+            select_characters(&mut s, t, anchor, caret);
+            let before = run_paints(&s, t, false);
+            let [(_, original)] = before.as_slice() else { panic!("one run") };
+            let (steps, default) = (undo_steps(&s), s.paint.fill.clone());
+            let r = s.execute(cmd, params).unwrap();
+            assert_eq!(r["ids"], json!([t.0]), "{cmd} {params}");
+            let after = run_paints(&s, t, false);
+            let texts: Vec<&str> = after.iter().map(|(text, _)| text.as_str()).collect();
+            assert_eq!(texts, ["AB", "CD", "EF"], "{cmd} {params}");
+            assert_eq!((&after[0].1, &after[2].1), (original, original), "{cmd} {params}: the other characters");
+            assert_ne!(after[1].1, *original, "{cmd} {params}: the selected characters");
+            assert_eq!(s.paint.fill, default, "{cmd} {params}: the default for new art");
+            assert_eq!(s.proxy_paints().0, after[1].1, "{cmd} {params}: the proxy follows the selected characters");
+            assert_eq!(undo_steps(&s), steps + 1, "{cmd} {params}: one undo step");
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(run_paints(&s, t, false), before, "{cmd} {params}");
+        }
+    }
+}
+
+#[test]
+fn a_gradient_edit_that_changes_no_selected_character_makes_no_undo_step() {
+    let mut s = session();
+    let t = gradient_text(&mut s);
+    let (steps, before) = (undo_steps(&s), run_paints(&s, t, false));
+    s.execute("paint.editGradient", &json!({"kind": "linear"})).unwrap();
+    s.execute("paint.editGradient", &json!({"stop": {"index": 0, "color": "#ff0000"}})).unwrap();
+    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(run_paints(&s, t, false), before);
+    assert!(s.execute("paint.editGradient", &json!({"spread": "sideways"})).is_err());
+    assert_eq!(run_paints(&s, t, false), before);
+}
+
+#[test]
+fn a_caret_and_named_targets_edit_the_whole_type() {
+    for named in ["caret", "ids", "item"] {
+        let mut s = session();
+        let t = gradient_text(&mut s);
+        let mut params = json!({"kind": "radial"});
+        match named {
+            "ids" => params["ids"] = json!([t.0]),
+            "item" => params["item"] = json!(null),
+            _ => select_characters(&mut s, t, 3, 3),
+        }
+        s.execute("paint.editGradient", &params).unwrap();
+        let after = run_paints(&s, t, false);
+        assert_eq!(after.len(), 1, "{named}");
+        assert!(matches!(&after[0].1, Paint::Gradient(g) if g.gradient.kind == vectorcraft_color::GradientKind::Radial), "{named}");
+    }
+}
+
+#[test]
+fn a_gradient_stroke_for_selected_characters_gets_a_weight() {
+    let mut s = session();
+    let t = gradient_text(&mut s);
+    s.edit("Unpainted strokes", |doc, _| {
+        let NodeKind::Text(text) = &mut doc.node_mut(t).unwrap().kind else { panic!("not text") };
+        for run in &mut text.runs {
+            (run.style.stroke, run.style.stroke_width) = (Paint::None, 0.0);
+        }
+        Ok(())
+    })
+    .unwrap();
+    let fills = run_paints(&s, t, false);
+    s.execute("paint.editGradient", &json!({"stroke": true, "kind": "linear"})).unwrap();
+    let strokes = run_paints(&s, t, true);
+    let gradients: Vec<bool> = strokes.iter().map(|(_, p)| matches!(p, Paint::Gradient(_))).collect();
+    assert_eq!(gradients, [false, true, false]);
+    let NodeKind::Text(text) = &node(&s, t).kind else { panic!("not text") };
+    let weights: Vec<f64> = text.runs.iter().map(|r| r.style.stroke_width).collect();
+    assert_eq!(weights, [0.0, 1.0, 0.0]);
+    let after: Vec<Paint> = run_paints(&s, t, false).into_iter().map(|(_, p)| p).collect();
+    assert_eq!(after, vec![fills[0].1.clone(); 3], "the fills stay");
+}
+
+#[test]
+fn the_selected_gradient_stop_does_not_follow_the_selection_to_other_characters() {
+    let mut s = session();
+    let t = gradient_text(&mut s);
+    s.execute("gradient.selectStop", &json!({"index": 1})).unwrap();
+    assert_eq!(s.selected_stop(), Some(1));
+    select_characters(&mut s, t, 0, 2);
+    assert_eq!(s.selected_stop(), None);
+    select_characters(&mut s, t, 2, 4);
+    assert_eq!(s.selected_stop(), Some(1), "the same characters show their stop again");
+}
+
+#[test]
+fn a_gradient_preset_goes_to_the_selected_characters() {
+    let mut s = session();
+    let t = gradient_text(&mut s);
+    let original = run_paints(&s, t, false)[0].1.clone();
+    let name = s.execute("gradient.presets.list", &json!({})).unwrap()["presets"][0]["name"].clone();
+    s.execute("gradient.presets.apply", &json!({"name": name})).unwrap();
+    let after = run_paints(&s, t, false);
+    assert_eq!(after.len(), 3);
+    assert_eq!((&after[0].1, &after[2].1), (&original, &original));
+    assert_ne!(after[1].1, original);
+}
+
+#[test]
+fn freeform_points_are_edited_on_the_selected_characters() {
+    let mut s = session();
+    let t = gradient_text(&mut s);
+    s.execute("paint.editGradient", &json!({"ids": [t.0], "kind": "freeform"})).unwrap();
+    select_characters(&mut s, t, 2, 4);
+    let original = run_paints(&s, t, false)[0].1.clone();
+    s.execute("paint.freeform.setPoint", &json!({"index": 0, "color": "#00ff00"})).unwrap();
+    let after = run_paints(&s, t, false);
+    assert_eq!(after.len(), 3);
+    assert_eq!((&after[0].1, &after[2].1), (&original, &original));
+    assert_ne!(after[1].1, original);
+    let green = Color::from_hex("#00ff00").unwrap();
+    assert_eq!(s.proxy_freeform(false).unwrap().0.points[0].color, green);
+    select_characters(&mut s, t, 0, 2);
+    assert_ne!(s.proxy_freeform(false).unwrap().0.points[0].color, green, "other characters show their own points");
+}
+
+#[test]
+fn a_named_row_keeps_its_own_selected_point_while_characters_are_selected() {
+    let mut s = session();
+    let t = gradient_text(&mut s);
+    s.execute("appearance.addFill", &json!({"ids": [t.0]})).unwrap();
+    s.execute("paint.editGradient", &json!({"ids": [t.0], "item": 0, "kind": "freeform"})).unwrap();
+    select_characters(&mut s, t, 2, 4);
+    let added = s.execute("paint.freeform.addPoint", &json!({"item": 0, "at": [30, 145]})).unwrap()["index"].as_u64().unwrap();
+    s.execute("paint.freeform.deletePoint", &json!({"item": 0, "index": 0})).unwrap();
+    s.execute("paint.freeform.setPoint", &json!({"item": 0, "color": "#00ff00"})).unwrap();
+    let Some(Paint::Gradient(g)) = node(&s, t).appearance.paint_at(Some(0), true).cloned() else { panic!("no gradient row") };
+    let points = &g.freeform.as_ref().unwrap().points;
+    assert_eq!(Some(points[added as usize - 1].color), Color::from_hex("#00ff00"));
+}
+
+#[test]
+fn a_point_added_to_the_named_type_is_not_the_selected_characters_point() {
+    let mut s = session();
+    let t = gradient_text(&mut s);
+    s.execute("paint.editGradient", &json!({"ids": [t.0], "kind": "freeform"})).unwrap();
+    select_characters(&mut s, t, 2, 4);
+    s.execute("paint.freeform.selectPoint", &json!({"index": 0})).unwrap();
+    assert_eq!(s.selected_freeform_point(), Some(0));
+    s.execute("paint.freeform.addPoint", &json!({"ids": [t.0], "at": [30, 145]})).unwrap();
+    assert_eq!(s.selected_freeform_point(), None, "the new point is the type object's");
+}
+
+#[test]
+fn stroke_modes_do_not_apply_to_selected_characters() {
+    let mut s = session();
+    let t = gradient_text(&mut s);
+    s.execute("paint.editGradient", &json!({"stroke": true, "kind": "linear"})).unwrap();
+    let before = run_paints(&s, t, true);
+    assert_eq!(s.proxy_stroke_mode(), None);
+    assert!(s.execute("paint.editGradient", &json!({"stroke": true, "strokeMode": "along"})).is_err());
+    assert_eq!(run_paints(&s, t, true), before);
+}
+
+#[test]
+fn select_all_leaves_out_a_frame_without_text() {
+    let mut s = session();
+    let r = s.execute("text.create", &json!({"x": 10, "y": 10, "text": "AB", "area": {"width": 150, "height": 60}})).unwrap();
+    let a = NodeId(r["id"].as_u64().unwrap());
+    let b = rect(&mut s);
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    s.execute("paint.editGradient", &json!({"ids": [a.0], "kind": "freeform"})).unwrap();
+    let NodeKind::Text(empty) = &node(&s, b).kind else { panic!("expected text frame") };
+    assert!(empty.plain_text().is_empty());
+    select_characters(&mut s, a, 0, 2);
+    s.set_tool_option("selectAll", &json!({"story": [a.0, b.0], "editing": a.0}));
+    s.execute("paint.freeform.setPoint", &json!({"index": 0, "color": "#00ff00"})).unwrap();
+    assert_eq!(Some(s.proxy_freeform(false).unwrap().0.points[0].color), Color::from_hex("#00ff00"));
+    assert_eq!(s.execute("paint.editGradient", &json!({"kind": "radial"})).unwrap()["ids"], json!([a.0]));
 }
 
 #[test]
@@ -643,6 +858,12 @@ fn character_proxies_compare_a_story_in_thread_order() {
     s.set_tool_option("selectAll", &json!({"story": [a.0, b.0], "editing": b.0}));
     assert_eq!(s.proxy_paints().0, red);
     assert_eq!(s.proxy_mixed(), (true, false));
+
+    let r = s.execute("paint.editGradient", &json!({"kind": "radial"})).unwrap();
+    assert_eq!(r["ids"], json!([a.0, b.0]), "every frame of the story");
+    for id in [a, b] {
+        assert!(run_paints(&s, id, false).iter().all(|(_, paint)| matches!(paint, Paint::Gradient(_))));
+    }
 }
 
 #[test]

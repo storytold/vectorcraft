@@ -211,7 +211,11 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     // changes (as paint.editGradient chooses).
     let for_tool = super::paint::tool_gradient_params(s, p, C)?;
     let p = for_tool.as_ref().unwrap_or(p);
-    let stroke = edits_stroke(s, p, item_target(s, p, C)?, !s.fill_active, C)?;
+    let item = item_target(s, p, C)?;
+    let stroke = match super::gradient::characters_edit_stroke(s, p, C)? {
+        Some(stroke) => stroke,
+        None => edits_stroke(s, p, item, !s.fill_active, C)?,
+    };
     let g = &preset.gradient;
     let mut edit = p.clone();
     let Some(o) = edit.as_object_mut() else { return Err(bad(C, "params must be an object")) };

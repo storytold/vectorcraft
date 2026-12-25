@@ -2184,12 +2184,18 @@ fn proxy_color(s: &Session, given_opacity: bool, below: bool, targets_layer_row:
         let mut drawn = vec![];
         let mut adjusted = vec![];
         let spots = effects::addons::duotone::swatch_kinds(&st.doc);
-        for n in st.selection.subjects().iter().filter_map(|id| st.doc.node(*id)).filter(|n| shown(n.id)) {
-            for (n, item) in shown_sources(st, n, active, stroke).into_iter().filter(|(c, _)| shown(c.id)) {
+        // Characters selected with the Type tool are measured alone, in the paint the proxy shows for them.
+        let ranges = if targets_layer_row { vec![] } else { super::gradient::character_ranges(s) };
+        let characters = !ranges.is_empty();
+        let subjects = if characters { ranges.into_iter().map(|(id, ..)| id).collect() } else { st.selection.subjects().to_vec() };
+        for n in subjects.iter().filter_map(|id| st.doc.node(*id)).filter(|n| shown(n.id)) {
+            let sources = if characters { vec![(n, None)] } else { shown_sources(st, n, active, stroke) };
+            for (n, item) in sources.into_iter().filter(|(c, _)| shown(c.id)) {
                 let d = drawn_settings(s, n, item, stroke)?;
                 let paint = super::paint::proxy_paint(n, stroke, item);
-                // Picked mesh points have their own colors instead of an appearance row's paint.
-                let source = if points.iter().any(|(id, _)| *id == n.id) { proxy.clone() } else { linked_paint_color(s, &paint) };
+                // Picked mesh points and selected characters have their own colors instead of an appearance row's paint.
+                let own = characters || points.iter().any(|(id, _)| *id == n.id);
+                let source = if own { proxy.clone() } else { linked_paint_color(s, &paint) };
                 if measured.is_none() {
                     measured = source.clone();
                 }

@@ -563,6 +563,56 @@ fn a_gradient_picker_rejects_a_change_to_solid_character_paint() {
     assert_eq!(app.ui.status, "The gradient changed while the Color Picker was open. Reopen this dialog to continue.");
 }
 
+#[test]
+fn a_gradient_picker_opened_on_characters_recolors_only_them() {
+    let (mut app, ctx) = app();
+    let id = app.run("text.create", json!({"x": 20, "y": 100, "text": "AABBCC"})).unwrap()["id"].as_u64().unwrap();
+    app.run("paint.setFill", json!({"ids": [id], "gradient": {"kind": "linear"}})).unwrap();
+    app.run("text.setRangeStyle", json!({"id": id, "start": 0, "end": 2, "fill": "#8030c0"})).unwrap();
+    let pick = |app: &mut VectorcraftApp, anchor, caret| {
+        app.select_tool("type");
+        app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": anchor, "caret": caret}));
+    };
+    let runs = |app: &VectorcraftApp| {
+        let vectorcraft_doc::NodeKind::Text(text) = &app.session.doc().unwrap().doc.node(NodeId(id)).unwrap().kind else { panic!("text fixture") };
+        text.runs.iter().map(|run| (run.text.clone(), run.style.fill.clone())).collect::<Vec<_>>()
+    };
+    pick(&mut app, 2, 4);
+    let before = runs(&app);
+    app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+    frame(&mut app, &ctx);
+    let target = app.color_dialogs.pickers.last().unwrap().target.clone();
+    assert!(matches!(target, Target::GradientStop { owner: None, characters: Some(_), defaults_only: false, .. }), "{target:?}");
+    assert!(target.paint_row_problem(&app).is_none());
+    pick(&mut app, 4, 6);
+    assert!(target.paint_row_problem(&app).is_some(), "other characters with the same gradient");
+    pick(&mut app, 2, 4);
+    set_hex(&mut app, &ctx, "#008000");
+    ok(&mut app, &ctx);
+    let after = runs(&app);
+    let texts: Vec<&str> = after.iter().map(|(text, _)| text.as_str()).collect();
+    assert_eq!(texts, ["AA", "BB", "CC"]);
+    assert_eq!(after[0].1, before[0].1, "the solid characters");
+    assert_eq!(after[2].1, before[1].1, "the other gradient characters");
+    let Paint::Gradient(g) = &after[1].1 else { panic!("the selected characters keep a gradient") };
+    assert!(g.gradient.stops.iter().any(|stop| stop.color.to_hex() == "#008000"));
+}
+
+#[test]
+fn a_gradient_picker_opened_on_type_keeps_its_gradient_when_characters_are_selected() {
+    let (mut app, _) = app();
+    let id = app.run("text.create", json!({"x": 20, "y": 100, "text": "AABB"})).unwrap()["id"].as_u64().unwrap();
+    app.run("paint.setFill", json!({"ids": [id], "gradient": {"kind": "linear"}})).unwrap();
+    let owner = app.session.proxy_source_id(false);
+    let original = current_gradient_stops(&app, false, owner).unwrap();
+    app.select_tool("type");
+    app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 2, "caret": 4}));
+    let stops = json!([{"offset": 0, "color": "#00ff00"}, {"offset": 1, "color": "#ffff00"}]);
+    app.run("paint.editGradient", json!({"stops": stops})).unwrap();
+    assert_ne!(current_gradient_stops(&app, false, None).unwrap(), original, "the proxy shows the selected characters");
+    assert_eq!(current_gradient_stops(&app, false, owner).unwrap(), original, "the type object's own gradient");
+}
+
 /// The paint shown by the fill (or stroke) proxy.
 fn paint_of(app: &VectorcraftApp, stroke: bool) -> Paint {
     let (fill, line) = crate::panels::current_paints(app);

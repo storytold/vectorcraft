@@ -107,6 +107,26 @@ fn gradient_only_selected_characters_keep_the_existing_edit_path() {
 }
 
 #[test]
+fn the_type_buttons_change_only_the_selected_characters_gradient() {
+    let mut app = app(json!({"gradient": {}}));
+    app.session.select_tool("type", Default::default()).unwrap();
+    let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "ABCDEF"})).unwrap()["id"].as_u64().unwrap();
+    app.run("paint.setFill", json!({"ids": [id], "gradient": {"kind": "linear"}})).unwrap();
+    app.session.apply_actions(vec![vectorcraft_tools::Action::Notify("text.editNew".into())]).unwrap();
+    app.session.set_tool_option("select", &json!({"start": 2, "end": 4}));
+    let kinds = |app: &VectorcraftApp| {
+        let vectorcraft_doc::NodeKind::Text(text) = &app.session.doc().unwrap().doc.node(NodeId(id)).unwrap().kind else { panic!("text fixture") };
+        let kind = |paint: &Paint| if let Paint::Gradient(g) = paint { Some(g.gradient.kind) } else { None };
+        text.runs.iter().map(|run| (run.text.clone(), kind(&run.style.fill))).collect::<Vec<_>>()
+    };
+    let expected = [("AB", GradientKind::Linear), ("CD", GradientKind::Radial), ("EF", GradientKind::Linear)];
+    let mut rig = Rig::new(app);
+    rig.click("Radial Gradient");
+    assert_eq!(kinds(&rig.app()), expected.map(|(text, kind)| (text.to_string(), Some(kind))));
+    assert_eq!(current(&rig.app()).map(|g| g.gradient.kind), Some(GradientKind::Radial), "the panel shows the selected characters' gradient");
+}
+
+#[test]
 fn add_to_swatches_requires_a_drawing_even_when_the_default_gradient_remains() {
     let enabled = |app: &VectorcraftApp| {
         let mut states = CommandStates::new();

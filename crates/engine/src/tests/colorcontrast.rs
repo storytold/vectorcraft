@@ -68,6 +68,50 @@ fn the_background_is_the_locked_art_behind_the_selected_type() {
 }
 
 #[test]
+fn characters_selected_by_the_type_tool_are_measured_alone() {
+    let mut s = session();
+    let r = s.execute("text.create", &json!({"x": 60, "y": 70, "text": "AABBCC", "size": 24, "color": "#ff0000"})).unwrap();
+    let id = r["id"].as_u64().unwrap();
+    let red = ratio(&s.execute("color.contrast", &json!({"against": "#ffffff"})).unwrap());
+    let stops = json!([{"offset": 0, "color": "#0000ff"}, {"offset": 1, "color": "#000000"}]);
+    let mut measured = |start: usize, paint: Value| {
+        s.select_tool("type", Default::default()).unwrap();
+        s.set_tool_option("textSelection", &json!({"editing": id, "anchor": start, "caret": start + 2}));
+        s.execute("paint.setFill", &paint).unwrap();
+        ratio(&s.execute("color.contrast", &json!({"against": "#ffffff"})).unwrap())
+    };
+    let blue = vectorcraft_color::wcag::contrast_ratio([0.0, 0.0, 1.0], [1.0; 3]);
+    assert!((red - blue).abs() > 1.0);
+    let gradient = measured(2, json!({"gradient": {"kind": "linear", "stops": stops}}));
+    assert!((gradient - blue).abs() < 1e-3, "{gradient}");
+    let solid = measured(4, json!({"color": "#0000ff"}));
+    assert!((solid - blue).abs() < 1e-3, "{solid}");
+}
+
+#[test]
+fn select_all_in_threaded_text_measures_every_frame() {
+    let mut s = session();
+    let r = s.execute("text.create", &json!({"x": 10, "y": 10, "text": "First frame ".repeat(20), "area": {"width": 100, "height": 40}})).unwrap();
+    let a = r["id"].as_u64().unwrap();
+    let r = s.execute("shape.rectangle", &json!({"x": 10, "y": 80, "width": 100, "height": 50})).unwrap();
+    let b = r["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    s.execute("paint.setFill", &json!({"ids": [a, b], "color": "#000000"})).unwrap();
+    s.select_tool("type", Default::default()).unwrap();
+    let select_all = |s: &mut Session| {
+        s.set_tool_option("textSelection", &json!({"editing": b, "anchor": 0, "caret": 1}));
+        s.set_tool_option("selectAll", &json!({"story": [a, b], "editing": b}));
+    };
+    select_all(&mut s);
+    assert!(s.execute("color.contrast", &json!({"against": "#ffffff"})).is_ok());
+    s.execute("transparency.set", &json!({"ids": [b], "opacity": 50})).unwrap();
+    select_all(&mut s);
+    let e = s.execute("color.contrast", &json!({"against": "#ffffff"})).unwrap_err().to_string();
+    assert!(e.contains("colors differ"), "{e}");
+}
+
+#[test]
 fn a_translucent_fill_counts_at_the_opacity_it_is_drawn_with() {
     let mut s = session();
     s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap();
