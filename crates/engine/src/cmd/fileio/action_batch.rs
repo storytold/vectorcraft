@@ -3665,6 +3665,32 @@ mod tests {
         }
     }
 
+    /// A symbol instance with a URL and an Image Map shape counts where its symbol's art shows: a
+    /// `rect` that shows only the stroke in the art numbers the name, and one past the stroke does not.
+    #[test]
+    fn batch_reserves_an_image_map_where_the_export_shows_the_art_of_a_mapped_symbol_instance() {
+        let src = tmp("keep-map-symbol-src");
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 20, "height": 20})).unwrap();
+        // The path ends at 8 pt and its 4 pt stroke at 10 pt.
+        s.execute("shape.rectangle", &json!({"x": 2, "y": 2, "width": 6, "height": 6})).unwrap();
+        s.execute("stroke.set", &json!({"weight": 4})).unwrap();
+        s.execute("symbol.new", &json!({"name": "Box"})).unwrap();
+        s.execute("attributes.set", &json!({"url": "https://example.com/a", "imageMap": "rectangle"})).unwrap();
+        s.execute("document.save", &json!({"path": src.join("a.vectorcraft").to_string_lossy()})).unwrap();
+        let plain: &[&str] = &["a.html", "a.jpg"];
+        let numbered: &[&str] = &["a-2.html", "a-2.jpg", "a.html"];
+        for (tag, rect, expected) in [("stroke", [9, 2, 10, 10], numbered), ("past", [11, 2, 9, 10], plain)] {
+            let dest = tmp(&format!("keep-map-symbol-{tag}"));
+            std::fs::write(dest.join("a.html"), b"keep").unwrap();
+            let export = json!({"command": "document.export", "params": {"format": "jpg", "imageMap": "client", "rect": rect}});
+            let r = batch_into(&src, &dest, json!({}), json!([export]));
+            assert_eq!(r["failed"], 0, "{tag}: {r}");
+            assert_eq!(std::fs::read(dest.join("a.html")).unwrap(), b"keep", "{tag}: {r}");
+            assert_eq!(file_names(&dest), expected, "{tag}: {r}");
+        }
+    }
+
     /// A later number of an export counts what is already in the destination folder as the first one
     /// does: a file with the name of its image map and a link that leads nowhere.
     #[test]
