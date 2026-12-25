@@ -1576,7 +1576,7 @@ fn input_that_retypes_the_selection_leaves_a_dialog_preview_on_show() {
             let steps = s.doc().unwrap().history.undo.len();
             s.begin_interaction("Format").unwrap();
             s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
-            s.preview("text.setFormat", &json!({"ids": [id], "leftIndent": 40, "tracking": 100})).unwrap();
+            s.preview("text.setFormat", &json!({"ids": [id], "leftIndent": 40})).unwrap();
             let shown = s.doc().unwrap().doc.clone();
             assert_ne!(shown, before, "{case}: the preview shows");
 
@@ -3451,6 +3451,34 @@ fn reapplied_page_bounds_preview_reports_only_actual_pixel_snapping() {
         s.preview("object.transform", &matrix).unwrap();
         let edit = s.execute("appearance.setItem", &json!({"ids": [other.0], "index": 1, "weight": 5})).unwrap();
         assert!(edit.get("previewWarning").is_none(), "{edit}");
+        s.cancel_interaction().unwrap();
+    }
+}
+
+/// Smart Guides: a move lines up with another object until a command hides that object, or a patch removes
+/// it, during the drag.
+#[test]
+fn a_move_stops_lining_up_with_art_hidden_during_the_drag() {
+    for removed in [false, true] {
+        let (mut s, target, other) = two_squares(true);
+        let smart = || ViewInfo { smart_guides: true, ..view() };
+        let left = |s: &Session| s.doc().unwrap().doc.node(target).unwrap().geometric_bounds().unwrap().x0;
+        let drag = |s: &mut Session| s.pointer(&PointerEvent::new(PointerKind::Drag, 38.5, 238.0), smart()).unwrap();
+        s.select_tool("selection", smart()).unwrap();
+        // Between the corner widgets, 10 pt in from the square's corners, which a press within 5 pt takes.
+        s.pointer(&PointerEvent::new(PointerKind::Down, 110.0, 120.0), smart()).unwrap();
+        drag(&mut s);
+        let edge = s.doc().unwrap().doc.node(other).unwrap().geometric_bounds().unwrap().x1;
+        assert_eq!(left(&s), edge, "in line with the other square");
+        if removed {
+            let base = s.execute("document.inspect", &json!({})).unwrap();
+            let patch = json!({"uid": base["uid"], "revision": base["revision"], "identity": base["identity"], "remove": [other.0]});
+            s.execute("document.patch", &patch).unwrap();
+        } else {
+            s.execute("object.hide", &json!({"ids": [other.0]})).unwrap();
+        }
+        drag(&mut s);
+        assert_eq!(left(&s), 100.0 + (38.5 - 110.0), "where the pointer took it, removed {removed}");
         s.cancel_interaction().unwrap();
     }
 }

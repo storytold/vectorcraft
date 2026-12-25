@@ -58,7 +58,7 @@ pub(crate) fn threaded(app: &mut VectorcraftApp) {
 }
 
 /// An app whose thread-safe writer records files once `gate` opens.
-fn app(gate: Gate) -> (VectorcraftApp, Files) {
+pub(super) fn app(gate: Gate) -> (VectorcraftApp, Files) {
     let files = Files::default();
     let f = files.clone();
     let services = Services {
@@ -150,6 +150,145 @@ fn exports_run_in_the_background_and_the_preference_turns_both_off() {
     assert!(io::export(&mut app, Some("svg"), Some("/out/b.svg".into()), &json!({})).is_err());
     assert!(app.run("file.save", json!({"path": "/docs/x.vectorcraft"})).is_err());
     assert!(app.background.jobs.is_empty());
+}
+
+/// Starts a Background Export of the document in front to the SVG file `path`.
+fn start_export(app: &mut VectorcraftApp, path: &str) {
+    let r = io::export(app, Some("svg"), Some(path.into()), &json!({})).unwrap();
+    assert_eq!(r["background"].as_bool(), Some(true), "{r}");
+}
+
+/// The commands journaled from entry `start` on, each with the `path` in its params.
+fn journaled(app: &VectorcraftApp, start: usize) -> Vec<(String, Option<String>)> {
+    app.session.journal.since(start).iter().map(|(id, p)| (id.clone(), p["path"].as_str().map(str::to_string))).collect()
+}
+
+/// A journal entry of command `id` for the file `path`.
+fn step_of(id: &str, path: &str) -> (String, Option<String>) {
+    (id.into(), Some(path.into()))
+}
+
+/// Background exports that wait behind a save and behind each other each journal their step, in the
+/// order the files are finished.
+#[test]
+fn background_exports_behind_a_save_and_an_export_keep_their_steps() {
+    let gate = Gate::default();
+    let (mut app, files) = app(gate.clone());
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let start = app.session.journal.len();
+    let r = app.run("file.save", json!({"path": "/docs/a.vectorcraft"})).unwrap();
+    assert_eq!(r["background"].as_bool(), Some(true), "{r}");
+    start_export(&mut app, "/out/a.svg");
+    start_export(&mut app, "/out/b.svg");
+    assert_eq!(app.background.jobs.len(), 3);
+    assert_eq!(app.session.journal.len(), start, "no file is finished yet");
+    gate.open();
+    background::wait_all(&mut app);
+    assert_eq!(written(&files), ["/docs/a.vectorcraft", "/out/a.svg", "/out/b.svg"]);
+    let steps = [step_of("document.save", "/docs/a.vectorcraft"), step_of("document.export", "/out/a.svg"), step_of("document.export", "/out/b.svg")];
+    assert_eq!(journaled(&app, start), steps);
+}
+
+/// An edit or an undo made after an export was prepared leaves out that export's step, whether it is
+/// journaled before or after the step of a file written meanwhile, and an export prepared after it
+/// keeps its step.
+#[test]
+fn an_edit_between_background_exports_leaves_out_only_the_earlier_step() {
+    for (edit, params) in [("shape.rectangle", json!({"x": 20, "y": 0, "width": 10, "height": 10})), ("edit.undo", json!({}))] {
+        for after_a_step in [false, true] {
+            let gate = Gate::default();
+            let (mut app, files) = app(gate.clone());
+            app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+            app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+            let start = app.session.journal.len();
+            app.run("file.save", json!({"path": "/docs/a.vectorcraft"})).unwrap();
+            start_export(&mut app, "/out/a.svg");
+            if after_a_step {
+                gate.open();
+                background::wait_until(&mut app, |app| app.background.jobs.len() == 1);
+                assert_eq!(journaled(&app, start), [step_of("document.save", "/docs/a.vectorcraft")], "{edit}");
+            }
+            app.session.execute(edit, &params).unwrap();
+            start_export(&mut app, "/out/b.svg");
+            gate.open();
+            background::wait_all(&mut app);
+            assert_eq!(written(&files), ["/docs/a.vectorcraft", "/out/a.svg", "/out/b.svg"], "{edit}, {after_a_step}");
+            let (save, edited) = (step_of("document.save", "/docs/a.vectorcraft"), (edit.to_string(), None));
+            let [first, second] = if after_a_step { [save, edited] } else { [edited, save] };
+            assert_eq!(journaled(&app, start), [first, second, step_of("document.export", "/out/b.svg")], "{edit}, {after_a_step}");
+        }
+    }
+}
+
+/// The step of a file made from another document leaves out the step of the export behind it, which
+/// would play on that document. The next export of the same document keeps its step.
+#[test]
+fn a_background_export_behind_one_of_another_document_is_not_journaled() {
+    let gate = Gate::default();
+    let (mut app, files) = app(gate.clone());
+    for _ in 0..2 {
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    }
+    let start = app.session.journal.len();
+    start_export(&mut app, "/out/a.svg");
+    app.session.set_active(0);
+    start_export(&mut app, "/out/b.svg");
+    app.session.set_active(1);
+    start_export(&mut app, "/out/c.svg");
+    gate.open();
+    background::wait_all(&mut app);
+    assert_eq!(written(&files), ["/out/a.svg", "/out/b.svg", "/out/c.svg"]);
+    assert_eq!(journaled(&app, start), [step_of("document.export", "/out/a.svg"), step_of("document.export", "/out/c.svg")]);
+}
+
+/// Entries taken out of the journal after an export was prepared leave out its step, although the
+/// save before it added one entry.
+#[test]
+fn a_background_export_is_not_journaled_after_the_journal_was_cut() {
+    let gate = Gate::default();
+    let (mut app, files) = app(gate.clone());
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    app.run("file.save", json!({"path": "/docs/a.vectorcraft"})).unwrap();
+    start_export(&mut app, "/out/a.svg");
+    let len = app.session.journal.len();
+    app.session.journal.truncate(len - 1);
+    app.session.journal.push(("object.group".into(), json!({})));
+    gate.open();
+    background::wait_all(&mut app);
+    assert_eq!(written(&files), ["/docs/a.vectorcraft", "/out/a.svg"]);
+    assert_eq!(journaled(&app, len), [step_of("document.save", "/docs/a.vectorcraft")]);
+}
+
+/// A background export that fails or is canceled journals nothing, and the export behind it keeps
+/// its step.
+#[test]
+fn a_background_export_without_a_file_does_not_leave_out_the_next_step() {
+    for canceled in [false, true] {
+        let gate = Gate::default();
+        let (mut app, files) = app(gate.clone());
+        let write = app.services.write_shared.take().unwrap();
+        app.services.write_shared = Some(Arc::new(move |p: &str, b: &[u8]| {
+            if !canceled && p == "/out/a.svg" {
+                return Err("the disk is full".into());
+            }
+            write(p, b)
+        }));
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        let start = app.session.journal.len();
+        // The worker holds the save until the gate opens, so neither export has started yet.
+        app.run("file.save", json!({"path": "/docs/a.vectorcraft"})).unwrap();
+        start_export(&mut app, "/out/a.svg");
+        start_export(&mut app, "/out/b.svg");
+        if canceled {
+            app.background.jobs[1].progress.as_ref().unwrap().cancel();
+        }
+        gate.open();
+        background::wait_all(&mut app);
+        assert_eq!(written(&files), ["/docs/a.vectorcraft", "/out/b.svg"], "canceled: {canceled}");
+        let steps = [step_of("document.save", "/docs/a.vectorcraft"), step_of("document.export", "/out/b.svg")];
+        assert_eq!(journaled(&app, start), steps, "canceled: {canceled}");
+    }
 }
 
 /// A Background Export with a file per artboard checks for files there from its worker: one with
@@ -353,21 +492,6 @@ fn a_cancel_after_a_streamed_save_is_filled_cancels_it() {
     assert!(st.is_dirty() && st.path.is_none(), "the canceled save left the document as it was");
 }
 
-#[test]
-fn quitting_waits_for_background_saves() {
-    let gate = Gate::default();
-    let (mut app, files) = app(gate.clone());
-    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
-    app.run("file.save", json!({"path": "/docs/q.vectorcraft"})).unwrap();
-    let waited = gate.open_on_wait();
-    // Without waiting, the document would still count as modified and Quit would ask about it.
-    let r: Value = app.run("app.quit", json!({})).unwrap();
-    assert!(waited.get(), "Quit waited for the save");
-    assert!(r.is_null(), "{r}");
-    assert_eq!(app.ui.status, "quit");
-    assert_eq!(written(&files), ["/docs/q.vectorcraft"]);
-}
-
 /// The status bar's texts in one headless frame.
 pub(super) fn status_bar_texts(app: &mut VectorcraftApp) -> Vec<String> {
     let ctx = crate::testing::ui_context();
@@ -392,7 +516,7 @@ fn the_status_bar_shows_progress() {
 }
 
 /// An app whose thread-safe writer fails with `e` once `gate` opens.
-fn failing(gate: Gate, e: &'static str) -> VectorcraftApp {
+pub(super) fn failing(gate: Gate, e: &'static str) -> VectorcraftApp {
     let services = Services {
         write: Some(Box::new(|_: &str, _: &[u8]| Err("the UI thread must not write here".into()))),
         write_shared: Some(Arc::new(move |_: &str, _: &[u8]| {
@@ -511,7 +635,7 @@ fn a_background_failure_does_not_replace_a_newer_status() {
 
 /// An app with a control channel: its UI-thread writer records files (or fails with `fail`), and
 /// its thread-safe writer does the same once `gate` opens.
-fn controlled(gate: Gate, fail: Option<&'static str>) -> (VectorcraftApp, std::sync::mpsc::Sender<ControlRequest>, Files) {
+pub(super) fn controlled(gate: Gate, fail: Option<&'static str>) -> (VectorcraftApp, std::sync::mpsc::Sender<ControlRequest>, Files) {
     controlled_with(gate, fail, None)
 }
 
@@ -553,7 +677,7 @@ fn controlled_with(
 }
 
 /// One request through the control channel, as the app's frame drains it.
-fn request(app: &mut VectorcraftApp, tx: &std::sync::mpsc::Sender<ControlRequest>, method: &str, params: Value) -> Value {
+pub(super) fn request(app: &mut VectorcraftApp, tx: &std::sync::mpsc::Sender<ControlRequest>, method: &str, params: Value) -> Value {
     let (req, reply) = ControlRequest::new(method, params);
     tx.send(req).unwrap();
     app.run_control(&crate::testing::ui_context());
