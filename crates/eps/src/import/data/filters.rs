@@ -606,7 +606,7 @@ mod tests {
     #[test]
     fn a_cmyk_jpeg_without_the_memory_for_its_inks_is_refused() {
         let jpeg = blank_cmyk_jpeg(16, 8);
-        let read = |room| vectorcraft_doc::cmyk::with_image_room(room, || dct(&jpeg)).map(|(_, _, channels)| channels);
+        let read = |room| vectorcraft_doc::cmyk::with_image_room(room, || dct(&jpeg, &mut Cost::default())).map(|(_, _, channels)| channels);
         assert!(matches!(read(16 * 8 * 4 - 1), Err(PsError::Limit(_))));
         assert!(matches!(read(16 * 8 * 4), Ok(4)));
     }
