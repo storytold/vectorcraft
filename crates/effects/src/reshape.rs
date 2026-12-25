@@ -3677,13 +3677,14 @@ fn as_art_opts(
     symbol_art: Option<&Node>,
     outline: OutlineHook,
     within: (&SymbolNodes, &[String], Option<ReserveArtwork<'_>>),
-    flags: (bool, Option<&mut bool>),
+    (apart, complete): (bool, Option<&mut bool>),
 ) -> Option<Node> {
-    as_art_carrying(symbols, paint_doc, n, symbol_art, outline, within, flags).map(|(art, _)| art)
+    as_art_carrying(symbols, paint_doc, n, symbol_art, outline, within, (apart, true, complete)).map(|(art, _)| art)
 }
 
 /// [`as_art_opts`], and the Transform effects of `n` left out of the art
-/// ([`crate::Carry::hide_skipped`]).
+/// ([`crate::Carry::hide_skipped`]). Without `pieces`, the fills and strokes in the art keep the
+/// effects of their own that [`transform_items`] makes objects of.
 fn as_art_carrying(
     symbols: Option<&Document>,
     paint_doc: Option<&Document>,
@@ -3691,7 +3692,7 @@ fn as_art_carrying(
     symbol_art: Option<&Node>,
     outline: OutlineHook,
     (nodes, shown, reserve): (&SymbolNodes, &[String], Option<ReserveArtwork<'_>>),
-    (apart, mut complete): (bool, Option<&mut bool>),
+    (apart, pieces, mut complete): (bool, bool, Option<&mut bool>),
 ) -> Option<(Node, crate::Carry)> {
     let is_type = matches!(n.kind, NodeKind::Text(_));
     if let Some(t) = copied_raster_at(n) {
@@ -3699,7 +3700,8 @@ fn as_art_carrying(
         let (whole, mut copied) = (Cell::new(true), true);
         let outlined = |s: &Node| {
             let mut ok = true;
-            let art = as_art_carrying(symbols, paint_doc, s, symbol_art, outline, (nodes, shown, reserve), (apart, checked.then_some(&mut ok)));
+            let flags = (apart, pieces, checked.then_some(&mut ok));
+            let art = as_art_carrying(symbols, paint_doc, s, symbol_art, outline, (nodes, shown, reserve), flags);
             whole.set(whole.get() && ok);
             art
         };
@@ -3713,7 +3715,7 @@ fn as_art_carrying(
             }
             flat
         });
-        let art = copied_raster_art(paint_doc, flat.as_ref().unwrap_or(n), t, (apart, true), &outlined, check);
+        let art = copied_raster_art(paint_doc, flat.as_ref().unwrap_or(n), t, (apart, pieces), &outlined, check);
         if let Some(complete) = complete.filter(|_| !(copied && whole.get())) {
             *complete = false;
             return None;
@@ -3829,7 +3831,9 @@ fn as_art_carrying(
     if apart {
         hoist_copies(&mut art);
     }
-    transform_items(&mut art, paint_doc);
+    if pieces {
+        transform_items(&mut art, paint_doc);
+    }
     project_onto_plane(&mut art, n, paint_doc);
     // The art is a group with `n`'s id (for an image without fills or strokes that paint, a clip
     // group).
@@ -4121,13 +4125,13 @@ fn push_measured_paths(n: &Node, out: &mut PathData) {
 
 /// What the effects `fx` make of the art of `n`, type or an image, as one path with the box that
 /// the next effect takes its reference point from ([`reshape_leaves_checked`]): type without its
-/// inline graphics when it has letters, and an image by its frame. With the [`crate::Carry`] of
-/// that pass.
+/// inline graphics when it has letters, and an image by its frame. The effects of the fills and
+/// strokes of `n` leave that box as it is. With the [`crate::Carry`] of that pass.
 fn measured_art(doc: Option<&Document>, n: &Node, fx: &[Effect]) -> (PathData, crate::Carry) {
     let mut one = n.clone();
     one.appearance.effects = fx.to_vec();
     let within: (&SymbolNodes, &[String], Option<ReserveArtwork<'_>>) = (&SymbolNodes::default(), &[], None);
-    let Some((art, carry)) = as_art_carrying(doc, doc, &one, None, &outline_text, within, (false, None)) else {
+    let Some((art, carry)) = as_art_carrying(doc, doc, &one, None, &outline_text, within, (false, false, None)) else {
         return Default::default();
     };
     let paths = |art: &Node| {

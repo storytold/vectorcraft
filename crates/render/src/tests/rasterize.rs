@@ -1128,6 +1128,53 @@ fn a_transform_after_rasterize_moves_the_image_of_type_and_images() {
     }
 }
 
+/// A Transform effect after a Rasterize effect of type or an image turns the image about the center of
+/// the letters or of the image's frame, also when a stroke's own effects move or copy the stroke away
+/// from them.
+#[test]
+fn a_moved_stroke_leaves_the_center_that_rasterized_type_and_images_turn_about() {
+    let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
+    let turn = || ("distort.transform", json!({"rotate": 30}));
+    let away = |params: Value| ("distort.transform", params);
+    let rows = [
+        vec![away(json!({"moveH": 40}))],
+        vec![away(json!({"moveH": 40, "strokes": true}))],
+        vec![away(json!({"moveH": 40, "patterns": true}))],
+        vec![hard_shadow(), away(json!({"moveH": 40, "copies": 1}))],
+    ];
+    for art in ARTS {
+        let plain = art_doc(art, &[vec![white_raster(), turn()]]);
+        let (_, maps) = crate::rasterize_stage(&plain, &first(&plain)).unwrap();
+        let [map] = maps[..] else { panic!("{art:?}: one place, {maps:?}") };
+        for row in &rows {
+            let what = format!("{art:?} {row:?}");
+            // The object with the effects `fx` and a stroke with the effects of `row`. A stroke of an
+            // image paints the shape that Outline Object gives it.
+            let stroked = |fx: Vec<(&str, Value)>| {
+                let mut d = art_doc(art, &[fx]);
+                let mut stroke = AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), 2.0));
+                let shape = matches!(art, Art::Image).then(|| ("path.outlineObject", json!({})));
+                let own = shape.into_iter().chain(row.iter().cloned());
+                stroke.effects_mut().extend(own.map(|(id, params)| Effect { id: id.into(), params, visible: true }));
+                let l = d.layers[0].id;
+                Arc::make_mut(&mut d.children_mut(Some(l)).unwrap()[0]).appearance.items = vec![stroke];
+                d
+            };
+            let before = stroked(vec![white_raster()]);
+            let b = crate::drawn_bounds(&before, &first(&before)).unwrap();
+            assert!(b.x0 < 15.0 && b.x1 > 60.0, "{what}: the stroke is drawn 40 pt away, {b:?}");
+
+            let d = stroked(vec![white_raster(), turn()]);
+            let (_, placed) = crate::rasterize_stage(&d, &first(&d)).unwrap();
+            assert_eq!(placed.len(), 1, "{what}");
+            let off = placed[0].as_coeffs().iter().zip(&map.as_coeffs()).filter(|(a, b)| (*a - *b).abs() > 1e-6).count();
+            assert_eq!(off, 0, "{what}: {placed:?} {map:?}");
+            let want = Renderer::new().render(&before, 300, 300, Affine::scale(3.0) * map, &opts);
+            assert_same_picture(&draw(&d, 3.0, 300), &want, &what);
+        }
+    }
+}
+
 /// A Rasterize effect after a Transform effect makes its image of the moved type or image, as one on
 /// a group around it does, and a hidden Transform effect after it leaves its image where it is.
 #[test]
