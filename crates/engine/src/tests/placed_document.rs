@@ -845,6 +845,249 @@ fn without_link_or_a_file_a_document_places_as_an_editable_copy() {
     assert!(!s.doc().unwrap().doc.has_placed());
 }
 
+/// The looks [`layer_look_source`] gives its layer.
+const LAYER_LOOKS: [&str; 5] = ["blend", "shadow", "scale", "mask", "fill"];
+
+/// A 100×80 pt document at `path`: a blue rectangle, and above it a locked layer `Look` that holds
+/// two overlapping red squares and has the look `kind`, one of [`LAYER_LOOKS`] or none. Returns the
+/// document.
+fn layer_look_source(path: &str, kind: Option<&str>) -> Document {
+    use vectorcraft_doc::{Effect, LayerColor, OpacityMask};
+
+    let mut d = Document::new(100.0, 80.0);
+    let square = |d: &mut Document, r: Rect, c: [u8; 3]| Node::path(d.alloc_id(), shapes::rectangle(r), look(c));
+    let below = square(&mut d, Rect::new(0.0, 30.0, 100.0, 80.0), [80, 140, 230]);
+    let bottom = d.layers[0].id;
+    d.insert(Some(bottom), 0, below).unwrap();
+    let mut layer = Node::layer(d.alloc_id(), "Look", LayerColor::Preset(1));
+    let squares = [Rect::new(10.0, 10.0, 40.0, 40.0), Rect::new(25.0, 25.0, 60.0, 60.0)];
+    *layer.children_mut().unwrap() = squares.map(|r| std::sync::Arc::new(square(&mut d, r, RED))).into();
+    layer.locked = true;
+    match kind {
+        Some("blend") => (layer.opacity, layer.blend) = (0.5, vectorcraft_color::BlendMode::Multiply),
+        Some("shadow") => {
+            let params = json!({"mode": "normal", "opacity": 100, "x": 20, "y": 10, "blur": 0, "color": "#000000"});
+            layer.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params, visible: true });
+        }
+        Some("scale") => {
+            // About the center of all the art of the layer.
+            let params = json!({"scaleH": 50, "scaleV": 50});
+            layer.appearance.effects.push(Effect { id: "distort.transform".into(), params, visible: true });
+        }
+        Some("mask") => {
+            let art = square(&mut d, Rect::new(20.0, 20.0, 50.0, 50.0), [255, 255, 255]);
+            layer = layer.with_mask(Some(Box::new(OpacityMask::new(art, true))));
+        }
+        Some("fill") => layer.appearance.set_fill(Paint::solid(Color::rgb(0.0, 1.0, 0.0))),
+        Some(other) => panic!("no look `{other}`"),
+        None => {}
+    }
+    d.layers.push(std::sync::Arc::new(layer));
+    write(path, &vectorcraft_format::save_file(&d));
+    d
+}
+
+/// A session with an empty 100×80 pt document.
+fn page_session() -> Session {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 80})).unwrap();
+    s
+}
+
+/// The first artboard of the active document as an export draws it, 1 px per point.
+fn page_picture(s: &mut Session) -> Vec<u8> {
+    let png = decode(&s.execute("document.serialize", &json!({"format": "png", "ppi": 72})).unwrap());
+    image::load_from_memory(&png).unwrap().into_rgba8().into_raw()
+}
+
+/// The file at `path` opened, drawn by [`page_picture`].
+fn opened_picture(path: &str) -> Vec<u8> {
+    let mut s = Session::new();
+    open(&mut s, path);
+    page_picture(&mut s)
+}
+
+/// The largest difference between a channel of `a` and that of `b`.
+fn largest_change(a: &[u8], b: &[u8]) -> u8 {
+    assert_eq!(a.len(), b.len(), "the same size");
+    a.iter().zip(b).map(|(x, y)| x.abs_diff(*y)).max().unwrap_or(0)
+}
+
+/// The groups named `Look` in the object `id`.
+fn look_groups(s: &Session, id: &Value) -> Vec<Node> {
+    let mut found = vec![];
+    s.doc().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap().walk(&mut |n| {
+        if n.name.as_deref() == Some("Look") {
+            assert!(matches!(n.kind, NodeKind::Group { .. }), "{:?}", n.kind);
+            found.push(n.clone());
+        }
+    });
+    found
+}
+
+/// A layer with a look of its own keeps it, on a group with the layer's name, in the copy
+/// `link: false` places, in a linked placed document and in the copy Break Link makes of that. Each
+/// draws as the opened file does, and one undo takes the placed copy away.
+#[test]
+fn placed_art_keeps_the_look_of_its_layer() {
+    let dir = Folder::new("placed-layer-look");
+    let plain = dir.file("plain.vectorcraft");
+    layer_look_source(&plain, None);
+    let plain = opened_picture(&plain);
+    for kind in LAYER_LOOKS {
+        let src = dir.file(&format!("{kind}.vectorcraft"));
+        let source = layer_look_source(&src, Some(kind));
+        let layer = &source.layers[1];
+        let want = opened_picture(&src);
+        assert!(largest_change(&want, &plain) > 60, "{kind}: the look shows in the opened file");
+        let check = |s: &mut Session, id: &Value, what: &str| {
+            let change = largest_change(&page_picture(s), &want);
+            assert!(change <= 3, "{kind}, {what}: drawn {change} off the opened file");
+            let groups = look_groups(s, id);
+            assert_eq!(groups.len(), 1, "{kind}, {what}");
+            let g = &groups[0];
+            assert_eq!((g.opacity, g.blend, g.locked), (layer.opacity, layer.blend, false), "{kind}, {what}");
+            assert_eq!(g.appearance.items, layer.appearance.items, "{kind}, {what}");
+            let effects = |n: &Node| n.appearance.effects.iter().map(|e| e.id.clone()).collect::<Vec<_>>();
+            assert_eq!(effects(g), effects(layer), "{kind}, {what}");
+            assert_eq!(g.extras().mask.is_some(), kind == "mask", "{kind}, {what}");
+            assert_eq!(g.children().unwrap().len(), 2, "{kind}, {what}");
+        };
+
+        let mut s = page_session();
+        let empty = page_picture(&mut s);
+        let r = s.execute("file.place", &json!({"path": src, "link": false})).unwrap();
+        check(&mut s, &r["ids"][0], "a copy");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(changed_pixels(&page_picture(&mut s), &empty), (0, None), "{kind}: one undo step");
+
+        let mut s = page_session();
+        let r = s.execute("file.place", &json!({"path": src})).unwrap();
+        assert_eq!(r["linked"], true, "{r}");
+        let change = largest_change(&page_picture(&mut s), &want);
+        assert!(change <= 3, "{kind}, linked: drawn {change} off the opened file");
+        let r = s.execute("links.embed", &json!({"ids": r["ids"]})).unwrap();
+        check(&mut s, &r["embedded"][0], "Break Link");
+    }
+}
+
+/// The objects of a layer without a look of its own are placed without a group for the layer.
+#[test]
+fn a_layer_without_a_look_places_as_its_objects() {
+    let dir = Folder::new("placed-plain-layer");
+    let src = dir.file("plain.vectorcraft");
+    layer_look_source(&src, None);
+    let mut s = page_session();
+    let r = s.execute("file.place", &json!({"path": src, "link": false})).unwrap();
+    assert!(look_groups(&s, &r["ids"][0]).is_empty(), "no group for the layer");
+    let mut held = (0, 0);
+    s.doc().unwrap().doc.node(NodeId(r["ids"][0].as_u64().unwrap())).unwrap().walk(&mut |n| match n.kind {
+        NodeKind::Group { .. } => held.0 += 1,
+        NodeKind::Path { .. } => held.1 += 1,
+        _ => {}
+    });
+    assert_eq!(held, (1, 4), "the placed clip group with its clipping path, the rectangle and both squares");
+}
+
+/// An artboard cuts a layer with a look and the art draws as in the opened file. A layer with an
+/// opacity, or with a hidden effect, keeps the objects on the artboard. One with an effect that shows
+/// keeps those beside it too: one casts a shadow on the artboard, and all of them set the center a
+/// Transform effect scales about. A layer that has all its art beside the artboard gives no group.
+#[test]
+fn an_artboard_cuts_the_art_of_a_layer_with_a_look() {
+    let dir = Folder::new("placed-cut-layer-look");
+    for (kind, shown, held) in [("blend", true, 2), ("shadow", false, 2), ("shadow", true, 4), ("scale", true, 4)] {
+        let src = dir.file(&format!("cut-{kind}-{shown}.vectorcraft"));
+        let mut d = layer_look_source(&src, Some(kind));
+        for effect in &mut std::sync::Arc::make_mut(&mut d.layers[1]).appearance.effects {
+            effect.visible = shown;
+        }
+        for r in [Rect::new(-15.0, 45.0, -5.0, 65.0), Rect::new(300.0, 10.0, 320.0, 30.0)] {
+            let n = Node::path(d.alloc_id(), shapes::rectangle(r), look(RED));
+            std::sync::Arc::make_mut(&mut d.layers[1]).children_mut().unwrap().push(std::sync::Arc::new(n));
+        }
+        let far = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(300.0, 50.0, 320.0, 70.0)), look(RED));
+        let mut away = Node::layer(d.alloc_id(), "Away", vectorcraft_doc::LayerColor::Preset(2));
+        away.opacity = 0.5;
+        away.children_mut().unwrap().push(std::sync::Arc::new(far));
+        d.layers.push(std::sync::Arc::new(away));
+        write(&src, &vectorcraft_format::save_file(&d));
+
+        let mut s = page_session();
+        let r = s.execute("file.place", &json!({"path": src, "link": false})).unwrap();
+        let kept: Vec<usize> = look_groups(&s, &r["ids"][0]).iter().map(|g| g.children().unwrap().len()).collect();
+        assert_eq!(kept, [held], "{kind}, shown: {shown}");
+        let mut away = 0;
+        s.doc().unwrap().doc.walk(|n| away += usize::from(n.name.as_deref() == Some("Away")));
+        assert_eq!(away, 0, "{kind}: the layer with all its art beside the artboard");
+        let change = largest_change(&page_picture(&mut s), &opened_picture(&src));
+        assert!(change <= 3, "{kind}: drawn {change} off the opened file");
+    }
+}
+
+/// A file placed at its art's bounds has the size of its objects: a shadow of their layer adds
+/// nothing, and the copy Break Link makes keeps the objects at their size.
+#[test]
+fn the_shadow_of_a_layer_leaves_the_size_of_a_file_placed_at_its_bounds() {
+    let dir = Folder::new("placed-bounds-layer-look");
+    let src = dir.file("bounds.vectorcraft");
+    let mut d = layer_look_source(&src, Some("shadow"));
+    d.layers.remove(0);
+    write(&src, &vectorcraft_format::save_file(&d));
+    let mut s = page_session();
+    let r = s.execute("file.place", &json!({"path": src, "crop": "bounding"})).unwrap();
+    let id = NodeId(r["ids"][0].as_u64().unwrap());
+    let p = placed(&s, id);
+    assert!(p.bounding && (p.width - 50.0).abs() < 1e-6 && (p.height - 50.0).abs() < 1e-6, "{p:?}");
+    s.execute("links.embed", &json!({"ids": [id.0]})).unwrap();
+    let groups = look_groups(&s, &r["ids"][0]);
+    let sizes: Vec<f64> = groups.iter().flat_map(|g| g.children().unwrap()).map(|n| n.geometric_bounds().unwrap().width()).collect();
+    assert_eq!(sizes.len(), 2);
+    assert!((sizes[0] - 30.0).abs() < 1e-6 && (sizes[1] - 35.0).abs() < 1e-6, "{sizes:?}");
+}
+
+/// The group for a layer's look adds a level to an editable copy: art that then nests too deep is
+/// merged with a warning by Break Link and Object › Expand, as File › Place does.
+#[test]
+fn an_editable_copy_of_deep_art_in_a_layer_with_a_look_is_merged() {
+    use vectorcraft_doc::depth::{MAX_DEPTH, merged_note};
+
+    let dir = Folder::new("placed-deep-layer-look");
+    let src = dir.file("deep.vectorcraft");
+    let mut d = layer_look_source(&src, Some("blend"));
+    let mut art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(70.0, 10.0, 90.0, 30.0)), look(RED));
+    // The layer is 1 deep and the square one level short of the limit.
+    for _ in 0..MAX_DEPTH - 3 {
+        art = Node::group(d.alloc_id(), vec![std::sync::Arc::new(art)]);
+    }
+    std::sync::Arc::make_mut(&mut d.layers[1]).children_mut().unwrap().push(std::sync::Arc::new(art));
+    assert!(!d.too_deep(None), "the file is within the limit");
+    write(&src, &vectorcraft_format::save_file(&d));
+    let want = opened_picture(&src);
+    for command in ["links.embed", "object.expand"] {
+        let mut s = page_session();
+        let r = s.execute("file.place", &json!({"path": src})).unwrap();
+        s.execute("select.set", &json!({"ids": r["ids"]})).unwrap();
+        let reply = s.execute(command, &json!({})).unwrap();
+        let noted = match command {
+            "links.embed" => reply["warnings"] == json!([merged_note()]),
+            _ => reply["warning"].as_str().is_some_and(|w| w.contains(&merged_note())),
+        };
+        assert!(noted, "{command}: {reply}");
+        assert!(!s.doc().unwrap().doc.too_deep(None), "{command}");
+        let change = largest_change(&page_picture(&mut s), &want);
+        assert!(change <= 3, "{command}: drawn {change} off the opened file");
+    }
+    // A hidden placed document is merged too, and stays hidden.
+    let mut s = page_session();
+    let r = s.execute("file.place", &json!({"path": src})).unwrap();
+    s.execute("object.hide", &json!({"ids": r["ids"]})).unwrap();
+    let reply = s.execute("links.embed", &json!({"ids": r["ids"]})).unwrap();
+    assert_eq!(reply["warnings"], json!([merged_note()]));
+    let copy = s.doc().unwrap().doc.node(NodeId(r["ids"][0].as_u64().unwrap())).unwrap();
+    assert!(!copy.visible && matches!(copy.kind, NodeKind::Group { .. }), "{:?}", copy.kind);
+}
+
 /// What the sublayer in the art of [`dressed_art`] is.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Sublayer {

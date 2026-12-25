@@ -102,7 +102,7 @@ fn process_tag() -> u64 {
 
 /// Whether `layer` changes how its art draws: hidden, clipping, transparent, masked, or with fills,
 /// strokes or effects of its own.
-fn layer_looks(layer: &Node) -> bool {
+pub(super) fn layer_looks(layer: &Node) -> bool {
     let plain = Node::new(layer.id, NodeKind::Group { children: vec![], clip: false });
     !layer.visible
         || matches!(layer.kind, NodeKind::Layer { clip: true, .. })
