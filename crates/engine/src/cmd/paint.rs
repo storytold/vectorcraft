@@ -2851,7 +2851,8 @@ fn set_part_and_props(s: &mut Session, command: &str, params: &Value, props: ser
 /// Run `f`, the edits of one command, as one undo step, and take them all back when one is refused.
 /// Typing in progress ends first, as an undo step of its own, unless `f` is refused before its first
 /// edit or changes nothing. During an interaction, whose edits record no step, a refusal puts back
-/// the document and selection `f` started from.
+/// the document and selection `f` started from, and the interaction's step names its objects as it
+/// did before `f`.
 fn edits_as_one(s: &mut Session, f: impl Fn(&mut Session) -> Result<Value>) -> Result<Value> {
     if !s.previewing && super::typing_in_progress(s) {
         let mut unchanged = false;
@@ -2865,8 +2866,8 @@ fn edits_as_one(s: &mut Session, f: impl Fn(&mut Session) -> Result<Value>) -> R
         }
         super::settle_interaction(s)?;
     }
-    let Some((uid, doc, selection)) = s.active().filter(|st| st.interaction.is_some()).map(|st| (st.uid, st.doc.clone(), st.selection.clone()))
-    else {
+    let started = s.active().and_then(|st| st.interaction.as_ref().map(|it| (st.uid, st.doc.clone(), st.selection.clone(), it.suppress_subject)));
+    let Some((uid, doc, selection, suppress_subject)) = started else {
         return super::library::in_one_step(s, f);
     };
     let r = f(s);
@@ -2875,6 +2876,9 @@ fn edits_as_one(s: &mut Session, f: impl Fn(&mut Session) -> Result<Value>) -> R
     {
         st.doc = doc;
         st.selection = selection;
+        if let Some(it) = &mut st.interaction {
+            it.suppress_subject = suppress_subject;
+        }
         st.revision += 1;
         super::globaledit::follow_history(st);
     }
