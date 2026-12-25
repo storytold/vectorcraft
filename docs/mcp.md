@@ -11621,9 +11621,10 @@ brings the resources its art uses. The result's `library: {id, items: [{kind, na
 the same contents that was already there. An item's `name` is its name in the library, which can differ from the
 swatch's: an item already there keeps its name, and a new one is cut to 256 characters and gets a number when the library
 has another item of its kind with that name. The library is saved before the swatches are made: when it can't be saved, the
-command is an error, no swatch is made and there is no undo step. The undo step of the swatches doesn't take the items
+command is an error, no swatch is made and there is no undo step for one. Typing in progress is kept as a step of its own
+before that, as before any other edit. The undo step of the swatches doesn't take the items
 out of the library, nor does a `command.batch` that rolls back after a later step fails. An action records and plays the
-swatches without the library; steps a client gives `command.batch` or `action.batch` itself use it, for `action.batch`
+swatches without the library, also those in a recorded Batch run; steps a client gives `command.batch` or `action.batch` itself use it, for `action.batch`
 on every file or data set. Scripts and plug-ins can't give either param. The dialog's check box is off each time it
 opens, and its new library name starts as "My Library", with a number when a library has that name.
 

@@ -900,6 +900,7 @@ fn a_full_library_finds_the_items_it_has_and_refuses_new_ones() {
         ("library.add", "library", json!({"kind": "graphic", "ids": [square]})),
         ("library.add", "library", json!({"kind": "charStyle"})),
         ("library.add", "library", json!({"kind": "paraStyle"})),
+        ("library.add", "library", json!({"kind": "text", "ids": [t]})),
     ];
     // Whether the library had the item already.
     let add_to = |s: &mut Session, lib: &Value, (id, key, p): &(&str, &str, Value)| {
@@ -929,6 +930,9 @@ fn a_full_library_finds_the_items_it_has_and_refuses_new_ones() {
     let style = vectorcraft_doc::TextStyleDef { name: "Other".into(), attrs: Default::default() };
     fill_up(&mut full.char_styles, style.clone());
     fill_up(&mut full.para_styles, style);
+    let mut text = has.texts[0].clone();
+    (text.name, text.data, text.thumbnail) = ("Other".into(), String::new(), String::new());
+    fill_up(&mut full.texts, text);
     // The same with another item in place of the one it had.
     let mut others = full.clone();
     others.colors[9_999] = others.colors[0].clone();
@@ -937,6 +941,7 @@ fn a_full_library_finds_the_items_it_has_and_refuses_new_ones() {
     others.graphics[9_999] = others.graphics[0].clone();
     others.char_styles[9_999] = others.char_styles[0].clone();
     others.para_styles[9_999] = others.para_styles[0].clone();
+    others.texts[9_999] = others.texts[0].clone();
     let [full, others] = [full, others].map(|lib| run(&mut s, "library.import", json!({"data": serde_json::to_string(&lib).unwrap()}))["id"].clone());
 
     for step in &steps {
@@ -972,6 +977,61 @@ fn a_saved_new_swatch_step_makes_the_swatch_without_the_library() {
         assert!(other.doc().unwrap().doc.swatch(name).is_some(), "{name}");
     }
     assert!(other.libraries.all().is_empty());
+}
+
+/// The steps a client gives `action.batch` use the library, and an action that records the batch
+/// keeps them without it.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_recorded_batch_run_leaves_the_library_out_of_its_new_swatch_steps() {
+    let mut s = session();
+    run(&mut s, "dataset.new", json!({"name": "First"}));
+    let start = s.journal.len();
+    let steps = json!([
+        {"command": "swatch.new", "params": {"name": "Sky", "color": "#336699", "newLibrary": "Brand"}},
+        {"command": "swatch.new", "params": {"name": "Sea", "color": "#003366", "addToLibrary": "Brand"}},
+    ]);
+    let r = run(&mut s, "action.batch", json!({"source": "datasets", "commands": steps}));
+    assert_eq!(r["failed"], 0, "{r}");
+    let names: Vec<String> = colors_of(&run(&mut s, "library.get", json!({"library": "Brand"}))).into_iter().map(|(n, ..)| n).collect();
+    assert_eq!(names, ["Sky", "Sea"]);
+
+    let action = s.journal_for_action(start);
+    let (_, recorded) = action.iter().find(|(id, _)| id == "action.batch").unwrap();
+    let plain = json!([
+        {"command": "swatch.new", "params": {"name": "Sky", "color": "#336699"}},
+        {"command": "swatch.new", "params": {"name": "Sea", "color": "#003366"}},
+    ]);
+    assert_eq!(recorded["commands"], plain);
+}
+
+/// Typing in progress is kept as a step of its own before the library is written, as before every
+/// edit: a library that can't be saved leaves the typed text and makes no step for the swatch.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_library_that_cannot_be_saved_leaves_the_text_being_typed() {
+    let dir = vectorcraft_testkit::TempDir::new("library-new-swatch-typing");
+    let mut s = session();
+    s.libraries.set_dir(Some(dir.to_string_lossy().to_string()));
+    let lib = run(&mut s, "library.create", json!({"name": "Kept"}))["id"].as_str().unwrap().to_string();
+    let file = dir.join(format!("{lib}.vclibrary"));
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    let t = run(&mut s, "text.create", json!({"x": 10, "y": 50, "text": "A"}))["id"].clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    s.begin_interaction("Typing").unwrap();
+    s.preview("text.setText", &json!({"id": t, "text": "AB"})).unwrap();
+
+    assert!(s.execute("swatch.new", &json!({"name": "Sky", "color": "#336699", "addToLibrary": lib})).is_err());
+    let text = |s: &Session| match &s.doc().unwrap().doc.node(vectorcraft_doc::NodeId(t.as_u64().unwrap())).unwrap().kind {
+        vectorcraft_doc::NodeKind::Text(t) => t.plain_text(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(text(&s), "AB");
+    let steps: Vec<&str> = s.doc().unwrap().history.undo[undo..].iter().map(|u| u.label.as_str()).collect();
+    assert_eq!(steps, ["Typing"]);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(text(&s), "A");
 }
 
 /// A script makes swatches but can't put them in a library, as it can't run the `library.`

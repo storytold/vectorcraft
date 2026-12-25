@@ -123,7 +123,7 @@ pub(crate) fn svg_source_unchanged(id: &str, result: &Value) -> bool {
     id == "document.editSvgSource" && result.get("changed").and_then(Value::as_u64) == Some(0)
 }
 
-/// `p`, the params of command `id`, without its [`REPLAY_ONLY`] values or batch step flags for files already written.
+/// `p`, the params of command `id` and those of a batch's steps, without their [`REPLAY_ONLY`] values or batch step flags for files already written.
 /// A `select.all` `editing` id becomes true: the action does not name the frame of this document.
 pub(crate) fn strip_replay_only(id: &str, p: &mut Value) {
     let strip = |id: &str, p: &mut Value| {
@@ -146,7 +146,7 @@ pub(crate) fn strip_replay_only(id: &str, p: &mut Value) {
     };
     strip(id, p);
     // Batches don't nest: one level of steps.
-    if id == "command.batch"
+    if matches!(id, "command.batch" | "action.batch")
         && let Some(Value::Array(steps)) = p.get_mut("commands")
     {
         for step in steps {
