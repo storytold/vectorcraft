@@ -1550,9 +1550,18 @@ fn put_type(n: &mut Node, texts: &HashMap<NodeId, Node>) {
 /// The visual box of what `n` draws when it shows, symbol instances measured by their art in `symbols`
 /// ([`Node::visual_bounds_with`]): the hidden members of groups, at any depth, add nothing to it. One at
 /// 0% opacity does only where a group round it has a fill or stroke that draws, which is drawn along it.
+/// The template layers in it add nothing either, as no page draws them.
 pub(crate) fn shown_bounds(n: &Node, symbols: Option<&SymbolBoxes>) -> Option<Rect> {
+    /// `n` with the template layers in it hidden; `None` when it has none. A clipping object gives a clipped
+    /// group its box, and a template layer in one adds to the region it clips to, so those stay.
+    fn without_templates(n: &Node) -> Option<Node> {
+        let (NodeKind::Group { children, clip: false } | NodeKind::Layer { children, clip: false, .. }) = &n.kind else { return None };
+        let hidden = |c: &Node| if c.is_template() { Some(Node { visible: false, ..c.clone() }) } else { without_templates(c) };
+        let changed: Vec<_> = children.iter().enumerate().filter_map(|(i, c)| Some((i, Arc::new(hidden(c)?)))).collect();
+        (!changed.is_empty()).then(|| super::with_parts(n, None, changed))
+    }
     fn within(n: &Node, symbols: Option<&SymbolBoxes>, painted: bool) -> Option<Rect> {
-        if let NodeKind::Group { clip: false, .. } = n.kind {
+        if let NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. } = n.kind {
             let painted = painted || n.appearance.has_drawn_fill() || n.appearance.has_drawn_stroke();
             let shown = n.editing_children().iter().filter(|c| c.visible && (painted || c.opacity > 0.0));
             return n.visual_of_measured_members(shown.map(|c| (c.as_ref(), within(c, symbols, painted))), symbols);
@@ -1562,7 +1571,7 @@ pub(crate) fn shown_bounds(n: &Node, symbols: Option<&SymbolBoxes>) -> Option<Re
             None => n.visual_bounds(),
         }
     }
-    within(n, symbols, false)
+    within(without_templates(n).as_ref().unwrap_or(n), symbols, false)
 }
 
 /// Add to `out` the ids of `n` and what is in it, unless hidden.
