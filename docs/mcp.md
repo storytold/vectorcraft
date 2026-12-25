@@ -13409,6 +13409,10 @@ overprintStroke?, showCenter?, imageMap?, url?, note?, ids?}` sets them in one u
 paths and compound paths, and `path.reverse {reversed?}` makes subpaths run counter-clockwise (true) or clockwise
 (false). When every subpath of a path or compound path turns alike, its strokes' width profiles (left and right swapped) and pen
 pressure, tilt, bearing, rotation and wheel turn with it, so the strokes draw as before. SVG export wraps an object with a URL in `<a xlink:href>`, and SVG import reads `<a href>` links back.
+The image map of a JPEG export (`imageMap`) leaves out, with a warning, an object whose URL is a `javascript:`,
+`vbscript:`, `data:` or `file:` one, and links to any other URL, relative ones such as `page.html` included. When no other object has a link, the export
+writes no image map, and `action.batch` counts the map's name only after a step that can change the URL
+and with `useArtboards: false`.
 
 With Show Center on, a selected object's center point is drawn at the center that a live rectangle, ellipse, polygon
 or star was drawn about (for a triangle that was not scaled unevenly or sheared, the point its three vertices are
