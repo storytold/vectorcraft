@@ -3075,8 +3075,15 @@ fn an_answered_cmyk_file_opens_after_its_assigned_profile_is_removed() {
         return;
     }
     const ASSIGNED: &str = "Test CMYK Assigned Then Removed";
-    let f = cmyk_file(2, 2, &[L { inks: Some([255, 127, 255, 55]), ..layer("Faded", [0, 0, 2, 2], [0, 0, 0, 128]) }], 8, &[]);
-    let pixels = |d: &vectorcraft_doc::Document| cmyk_blob(d, &d.layers[0].children().unwrap()[0]).bytes.clone();
+    let ink = |name, alpha| L { inks: Some([255, 127, 255, 55]), ..layer(name, [0, 0, 2, 2], [0, 0, 0, alpha]) };
+    // The opaque layer keeps its inks, which the profile question is about.
+    let f = cmyk_file(2, 2, &[ink("Opaque", 255), ink("Faded", 128)], 8, &[]);
+    let pixels = |d: &vectorcraft_doc::Document| {
+        let layer = d.layers.iter().find(|l| name(l) == "Faded").unwrap();
+        let blob = cmyk_blob(d, &layer.children().unwrap()[0]);
+        assert!(!blob.is_cmyk(), "transparency isn't kept with inks");
+        blob.bytes.clone()
+    };
     let set = |cmyk: &str| cms::set_active(&cms::ColorSettings { cmyk: cmyk.into(), ask_missing_open: true, ..Default::default() }).unwrap();
     // Removed once the layer was decoded through it, or before that.
     for decoded in [true, false] {
