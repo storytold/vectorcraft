@@ -613,11 +613,12 @@ fn disabling_fit_preserves_other_base_scaling_modes() {
     let base = folder("fit-false");
     let mut s = session(&base);
     let dir = data_folder(&mut s, &base);
+    // The bounds of each path, and whether it draws.
     let boxes = |path: &Path| {
         let mut boxes = Vec::new();
         vectorcraft_pdf::import(&std::fs::read(path).unwrap()).unwrap().walk(|node| {
             if let Some(bounds) = node.path_data().and_then(|p| p.bounds()) {
-                boxes.push(bounds);
+                boxes.push((bounds, node.appearance.has_drawn_fill() || node.appearance.has_drawn_stroke()));
             }
         });
         boxes
@@ -644,7 +645,7 @@ fn disabling_fit_preserves_other_base_scaling_modes() {
                 ),
             );
             let expected = boxes(&dir.join("want.pdf"));
-            assert!(!expected.is_empty());
+            assert!(expected.iter().any(|(_, draws)| *draws), "{mode}: nothing on the page draws: {expected:?}");
             assert_eq!(boxes(&out), expected, "{mode}, preset: {preset}");
             assert_eq!(pages(&out).len() as u64, want["pages"].as_u64().unwrap());
         }
@@ -735,7 +736,6 @@ fn options_that_are_not_available_throw() {
         ("o.PPDName = '/etc/cups/ppd/office.ppd';", "PrintOptions.PPDName is not available yet"),
         ("j.name = 'Job';", "PrintJobOptions.name is not available yet"),
         ("j.printArea = PrintingBounds.ARTWORKBOUNDS;", "PrintingBounds.ARTWORKBOUNDS is not available yet"),
-        ("o.colorSeparationOptions.colorSeparationMode = PrintColorSeparationMode.INRIPSEPARATION;", "INRIPSEPARATION is not available yet"),
         ("o.colorManagementOptions.colorProfileMode = PrintColorProfile.PRINTERPROFILE;", "PRINTERPROFILE is not available yet"),
         ("o.colorSeparationOptions.inkList = [];", "PrintColorSeparationOptions.inkList is not available yet"),
         ("o.fontOptions.downloadFonts = PrintFontDownloadMode.DOWNLOADCOMPLETE;", "PrintFontOptions.downloadFonts is not available yet"),
@@ -1016,6 +1016,7 @@ fn option_groups_print_what_their_settings_print() {
         ),
         ("o.coordinateOptions.orientation = PrintOrientation.LANDSCAPE;", json!({"autoRotate": false, "orientation": "landscape"})),
         ("o.colorSeparationOptions.colorSeparationMode = PrintColorSeparationMode.HOSTBASEDSEPARATION;", json!({"output": {"mode": "separations"}})),
+        ("o.colorSeparationOptions.colorSeparationMode = PrintColorSeparationMode.INRIPSEPARATION;", json!({"output": {"mode": "inRipSeparations"}})),
         (
             "var m = o.pageMarksOptions; m.trimMarks = true; m.registrationMarks = true; m.trimMarksWeight = 1;",
             json!({"marks": {"trim": true, "registration": true, "weight": 1.0}}),

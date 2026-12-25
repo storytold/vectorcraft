@@ -33,35 +33,37 @@
 //!   a space after it, since a row is one paragraph. The marker goes before the paragraph's first
 //!   character, so a paragraph without text has none outside a table, but is counted.
 //! - Pictures ([`pictures`]): each one, inline or anchored, is an inline graphic where it is in the
-//!   text, or where its anchor is.
+//!   text, or where its anchor is. An embedded object is its preview picture.
 //! - Text boxes (`w:txbxContent`, of a DrawingML or a VML shape, in groups and drawing canvases
 //!   too): their text is placed after the main text, box after box in the order of their anchors,
 //!   each from a new paragraph and without blank paragraphs at its end. A text box inside another
 //!   comes right after it. This order is VectorCraft's own.
 //!
 //! Hidden text (`w:vanish`), deleted text, table rows and cells, and field instructions, with the
-//! pictures and text boxes anchored in them, hidden shapes, the shapes themselves, charts, objects,
-//! symbol characters (`w:sym`), note and comment references, headers, footers, notes and comments
-//! are left out. A package with more than [`MAX_FILES`] files, an XML part that unpacks to more
-//! than [`MAX_PART`] bytes or nests elements more than [`MAX_NESTING`] deep, and a document with
-//! more than [`MAX_BOXES`] text boxes, or whose main text and text boxes together have more than
-//! [`MAX_PARAGRAPHS`] paragraphs, [`MAX_RUNS`] runs of one formatting or [`text::MAX_TEXT`] bytes
-//! of text (list markers placed as text included) are refused; a document whose numbering part
-//! can't be read is placed without its lists, with a warning. Tables, content controls and other
-//! containers nested more than [`MAX_DEPTH`] deep are skipped, and so are fields nested deeper.
+//! pictures and text boxes anchored in them, hidden shapes, the shapes themselves, charts, objects
+//! without a preview picture, symbol characters (`w:sym`), note and comment references, headers,
+//! footers, notes and comments are left out. A package with more than [`MAX_FILES`] files, an XML
+//! part that unpacks to more than [`MAX_PART`] bytes or nests elements more than [`MAX_NESTING`]
+//! deep, and a document with more than [`MAX_BOXES`] text boxes, or whose main text and text boxes
+//! together have more than [`MAX_PARAGRAPHS`] paragraphs, [`MAX_RUNS`] runs of one formatting or
+//! [`text::MAX_TEXT`] bytes of text (list markers placed as text included) are refused; a document
+//! whose numbering part can't be read is placed without its lists, with a warning. So is one whose
+//! package lacks the numbering, styles or theme part that a relationship names, without what that
+//! part holds. Tables, content controls and other containers nested more than [`MAX_DEPTH`] deep are
+//! skipped, and so are fields nested deeper.
 
 use std::collections::HashMap;
 
 use craft_xml::{Canonical, Doctype, El, Limits, Names, Options};
 use vectorcraft_doc::text::{INLINE_CHAR, Kashida, ListCounts, ParaList};
-use vectorcraft_doc::{CharPosition, CharStyle, InlineArt, Justify, ParaDirection, ParaStyle, ScriptMetrics, TabAlign, TabStop, TextRun};
+use vectorcraft_doc::{CharPosition, CharStyle, Justify, ParaDirection, ParaStyle, ScriptMetrics, TabAlign, TabStop, TextRun};
 
 use super::text::{self, Story};
 use super::{EngineError, Paint, Result, bad, fileio};
 use crate::cmd::fileio::zip::{self, Archive, ReadError};
 
 mod lists;
-mod pictures;
+pub(super) mod pictures;
 
 /// Word documents as `file.place` reports them (not a format `document.open` reads).
 pub(super) const FORMAT: fileio::Format = fileio::Format {
@@ -149,23 +151,34 @@ fn import_within(bytes: &[u8], limits: pictures::Limits, cmd: &str) -> Result<(S
     }
     let folder = main.rfind('/').and_then(|i| main.get(..=i)).unwrap_or_default();
     let mut r = Reader { pictures: pictures::Drawings::new(&zip, &main, limits, cmd)?, ..Reader::default() };
-    let theme = relationship(&zip, &main, "theme", cmd)?.unwrap_or_else(|| format!("{folder}theme/theme1.xml"));
+    // What is left out because the package lacks a part that a relationship names.
+    let mut missing = vec![];
+    let mut named = |kind: &str, default: &str, what: &str| -> Result<String> {
+        let Some(name) = relationship(&zip, &main, kind, cmd)? else { return Ok(format!("{folder}{default}")) };
+        if !zip.contains(&name) {
+            // The name is kept as short as a font's.
+            missing.push(format!("the Word document's {what} were left out: its package has no `{}`", font_name(&name)));
+        }
+        Ok(name)
+    };
+    let theme = named("theme", "theme/theme1.xml", "theme fonts")?;
     if let Some(xml) = part(&zip, &theme, cmd)? {
         r.theme_fonts(&parse(&xml, &theme, cmd)?);
     }
     // Read before the styles, which name its lists. A document whose numbering part can't be read
     // is placed without its lists.
-    let numbering = relationship(&zip, &main, "numbering", cmd)?.unwrap_or_else(|| format!("{folder}numbering.xml"));
+    let lists = "list numbers, bullets and list indents";
+    let numbering = named("numbering", "numbering.xml", lists)?;
     let mut unread = None;
     match part(&zip, &numbering, cmd).and_then(|xml| xml.map(|xml| parse(&xml, &numbering, cmd)).transpose()) {
         Ok(Some(doc)) => r.numbering(&doc),
         Ok(None) => {}
         Err(e) => {
             let why = if let EngineError::BadParams { msg, .. } = e { msg } else { e.to_string() };
-            unread = Some(format!("the Word document's list numbers, bullets and list indents were left out: {why}"));
+            unread = Some(format!("the Word document's {lists} were left out: {why}"));
         }
     }
-    let styles = relationship(&zip, &main, "styles", cmd)?.unwrap_or_else(|| format!("{folder}styles.xml"));
+    let styles = named("styles", "styles.xml", "styles")?;
     if let Some(xml) = part(&zip, &styles, cmd)? {
         r.styles(&parse(&xml, &styles, cmd)?);
     }
@@ -176,7 +189,7 @@ fn import_within(bytes: &[u8], limits: pictures::Limits, cmd: &str) -> Result<(S
     // Pictures aren't read after Cancel.
     vectorcraft_doc::cancel::check()?;
     let boxes = r.boxes_placed.then(|| "the Word document's text boxes were placed after its text".to_string());
-    let warnings = unread.into_iter().chain(r.lists.warnings()).chain(boxes).chain(r.pictures.warnings()).collect();
+    let warnings = missing.into_iter().chain(unread).chain(r.lists.warnings()).chain(boxes).chain(r.pictures.warnings()).collect();
     Ok((r.finish(cmd)?, warnings))
 }
 
@@ -978,7 +991,7 @@ impl<'a> Reader<'a> {
                     _ => {}
                 },
                 // A hidden picture's file isn't read.
-                Some("drawing" | "pict") | None if !self.skipped(&chars) => {
+                Some("drawing" | "pict" | "object") | None if !self.skipped(&chars) => {
                     let found = self.pictures.read(c);
                     for picture in found.pictures {
                         self.put(INLINE_CHAR, Chars { picture: Some(picture), ..chars });
@@ -1193,17 +1206,26 @@ impl<'a> Reader<'a> {
 
     /// The text read, without blank paragraphs at its end, and each paragraph's attributes.
     fn finish(mut self, cmd: &str) -> Result<Story> {
-        if self.full {
-            return Err(bad(
+        let too_much = || {
+            bad(
                 cmd,
                 format!(
                     "the Word document has too much text or formatting to place as type (at most {MAX_PARAGRAPHS} paragraphs, {MAX_RUNS} runs, {MAX_BOXES} text boxes and {} MB of text)",
                     text::MAX_TEXT >> 20
                 ),
-            ));
+            )
+        };
+        if self.full {
+            return Err(too_much());
         }
-        let last = self.pending.take().map_or(self.para, |(para, _)| para);
-        self.paras.push(last);
+        let last = self.pending.take();
+        // Where all of the text was blank, [`Self::end_story`] has counted its last paragraph.
+        let counted = usize::from(last.is_none() && self.dropped.paras > 0);
+        self.paras.push(last.map_or(self.para, |(para, _)| para));
+        // [`Self::flush`] doesn't count the last paragraph, which no text follows.
+        if self.paras.len() + self.dropped.paras > MAX_PARAGRAPHS + counted {
+            return Err(too_much());
+        }
         let mut all: String = self.spans.iter().map(|(s, _)| s.as_str()).collect();
         while self.paras.len() > 1
             && let Some(at) = all.rfind('\n')
@@ -1255,11 +1277,7 @@ impl<'a> Reader<'a> {
             }
             let style = self.style(chars);
             if let Some(picture) = chars.picture {
-                // Its size and symbol are known when it is placed.
-                let art = InlineArt { baseline_shift: style.baseline_shift, ..InlineArt::new("") };
-                let plain = CharPosition::Normal;
-                let style = CharStyle { baseline_shift: 0.0, underline: false, strikethrough: false, small_caps: None, position: plain, ..style };
-                runs.push(TextRun::inline(art, style));
+                runs.push(super::pictures::run(style));
                 pictures.shown.push(picture);
                 continue;
             }
@@ -1427,6 +1445,37 @@ mod tests {
         let plain = story("<w:r><w:t>\u{A0}</w:t></w:r>");
         assert_eq!(dropped("a", vec![&plain; 3]), (9, 3, 0));
         assert_eq!(dropped("", vec![&plain; 3]), (9, 3, 1));
+    }
+
+    /// The last paragraph counts towards the most paragraphs, after text and after blank text boxes,
+    /// and that of blank text boxes without text around them counts once.
+    #[test]
+    fn the_last_paragraph_counts_towards_the_most_paragraphs() {
+        let places = |n: usize| {
+            let mut r = Reader::default();
+            for _ in 0..n {
+                r.flush();
+                r.push('a', Chars::default());
+                r.pending = Some((Para::default(), Chars::default()));
+            }
+            r.finish("test").is_ok()
+        };
+        assert!(places(MAX_PARAGRAPHS));
+        assert!(!places(MAX_PARAGRAPHS + 1));
+        let story = |paragraphs: &str| parse(&format!(r#"<w:txbxContent xmlns:w="{}">{paragraphs}</w:txbxContent>"#, W[0]), "box", "test").unwrap();
+        let blank = |n: usize| story(&"<w:p/>".repeat(n));
+        let half = MAX_PARAGRAPHS / 2;
+        let (first, text) = (blank(half), story("<w:p><w:r><w:t>Box</w:t></w:r></w:p>"));
+        let boxes_place = |second: usize, last: Option<&El>| {
+            let second = blank(second);
+            let mut r = Reader { boxes: [&first, &second].into_iter().chain(last).collect(), ..Reader::default() };
+            r.text_boxes();
+            r.finish("test").is_ok()
+        };
+        assert!(boxes_place(half - 1, Some(&text)));
+        assert!(!boxes_place(half, Some(&text)));
+        assert!(boxes_place(half, None));
+        assert!(!boxes_place(half + 1, None));
     }
 
     /// Text after blank text that has the most runs goes on in the last of them where it has the

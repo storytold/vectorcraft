@@ -461,6 +461,28 @@ fn eps_export_writes_a_colorized_image_in_its_spot_ink_without_flattening() {
     assert!(out["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("transparency is flattened")), "{}", out["warnings"]);
 }
 
+/// A colorized grayscale image with half-transparent pixels prints in its ink over art of a process
+/// color.
+#[test]
+fn eps_export_writes_a_see_through_colorized_image_in_its_spot_ink() {
+    let mut s = session();
+    let half = png(image::DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_raw(2, 1, vec![0, 255, 0, 128]).unwrap()));
+    let id = image(&mut s, "gray", half);
+    s.execute("paint.setFill", &json!({"swatch": "Ink", "ids": [id.0]})).unwrap();
+    let under = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 2, "height": 1})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ffdd00", "ids": [under]})).unwrap();
+    s.execute("object.arrange.sendToBack", &json!({})).unwrap();
+    let out = s.execute("document.exportEps", &json!({"previewFormat": "none", "useArtboards": false})).unwrap();
+    assert!(out["warnings"].as_array().unwrap().iter().all(|w| !w.as_str().unwrap().contains("transparency is flattened")), "{}", out["warnings"]);
+    let bytes = vectorcraft_format::base64_decode(out["dataBase64"].as_str().unwrap()).unwrap();
+    let ps = String::from_utf8_lossy(&bytes);
+    assert!(ps.contains("/VCsp0 [/Separation (Ink) cvn"), "the Ink plate");
+    // The color space set last before the image's own two pixels.
+    let (before, _) = ps.split_once("/Width 2 /Height 1 ").expect("the image keeps its pixels");
+    let (space, _) = before.rsplit_once(" setcolorspace").expect("the image's color space");
+    assert!(space.ends_with("VCsp0"), "the image prints on the Ink plate");
+}
+
 #[test]
 fn eps_export_still_flattens_a_colorize_paint_on_a_color_image() {
     let mut s = session();
