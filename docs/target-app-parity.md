@@ -1147,7 +1147,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 - the spot channels of opaque 8-bit RGB, grayscale and CMYK PSD and PSB files are kept: written in the open pull request [#11014](https://github.com/storytold/vectorcraft/pull/11014), not in `main` yet;
 
-- `.ai` saves can write the editing copy in the form of version 14: written in the open pull request [#14025](https://github.com/storytold/vectorcraft/pull/14025), not in `main` yet;
+- `.ai` saves can write the editing copy in the form of versions 14, 15 and 16;
 
 - `.ai` and EPS files open with gradient strokes in art styles, and groups with their own fill or stroke live: written in the open pull requests [#6063](https://github.com/storytold/vectorcraft/pull/6063) and [#6059](https://github.com/storytold/vectorcraft/pull/6059), not in `main` yet, which opens them as their drawn look;
 
