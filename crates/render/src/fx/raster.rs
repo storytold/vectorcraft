@@ -1205,6 +1205,8 @@ pub(crate) struct PixelEntry {
     pub(super) failed: crate::paint::DecodeFailures,
     /// Whether a trimmed stroke fell back to keeping its lobes in the raster.
     pub(super) lobe_fallback: bool,
+    /// The pattern tiles in the raster.
+    pub(super) nesting: crate::pattern::Nesting,
     /// How many Rasterize band fallbacks each draw of this raster reports.
     pub(super) rasterize_band_fallbacks: u64,
     /// The banded request the raster was made for: a hit needs the same one.

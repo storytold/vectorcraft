@@ -904,6 +904,33 @@ fn transparency_in_pattern_tiles_puts_a_cmyk_page_in_a_group() {
     }
 }
 
+/// A freeform gradient is drawn from its own points: one that is see-through asks for the page's group,
+/// whatever its stops say.
+#[test]
+fn see_through_freeform_points_put_a_cmyk_page_in_a_group() {
+    use vectorcraft_color::{Freeform, FreeformPoint, Gradient, GradientKind, GradientPaint};
+    let mut gradient = GradientPaint::new(Gradient { kind: GradientKind::Freeform, ..Gradient::default() });
+    let clear = FreeformPoint { opacity: 0.5, ..FreeformPoint::new(Point::new(30.0, 50.0), Color::BLACK) };
+    gradient.freeform = Some(Freeform { points: vec![clear, FreeformPoint::new(Point::new(70.0, 50.0), Color::WHITE)], ..Default::default() });
+    assert_eq!(gradient.gradient.stops.iter().map(|s| s.opacity).collect::<Vec<_>>(), [1.0, 1.0]);
+    let mut d = magenta(ColorMode::Cmyk);
+    add(&mut d, square(|n| n.appearance.set_fill(Paint::Gradient(Box::new(gradient)))));
+    assert_eq!(page_group(&d, 0), "isolated");
+}
+
+/// A hidden object of a tile is not written, so its blending does not count for the page's group.
+#[test]
+fn hidden_objects_of_a_pattern_tile_open_no_cmyk_page_group() {
+    use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+    for (visible, group) in [(true, "open"), (false, "isolated")] {
+        let mut d = magenta(ColorMode::Cmyk);
+        let tile = vec![Arc::new(filled(0.5, BlendMode::Normal)), Arc::new(Node { visible, ..filled(1.0, BlendMode::Multiply) })];
+        d.patterns.push(PatternDef::new("Tile", tile));
+        add(&mut d, square(|n| n.appearance.set_fill(pattern_paint("Tile"))));
+        assert_eq!(page_group(&d, 0), group, "the blending object is visible: {visible}");
+    }
+}
+
 #[test]
 fn a_pattern_paints_transform_decides_how_its_blending_counts_for_the_cmyk_page_group() {
     use vectorcraft_doc::pattern::PatternDef;
@@ -952,11 +979,14 @@ fn a_pattern_paints_transform_decides_how_its_blending_counts_for_the_cmyk_page_
 
 #[test]
 fn a_pattern_written_as_its_tiles_counts_apart_from_its_tiling() {
-    use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
-    // In its tiling, the innermost paint of the first pattern is past the nesting limit, so its
-    // blending is isolated. In its tile instances, that paint is one level higher and is a tiling.
-    let placed = |xf: Affine| square(|n| n.appearance.set_fill(Paint::Pattern { pattern: "Level 1".into(), xf }));
-    let (tiling, tiles) = (placed(Affine::IDENTITY), placed(Affine::translate((2e9, 0.0))));
+    use vectorcraft_doc::pattern::PatternDef;
+    // In the tiling, the inner paint is past the PDF number limits, so it is written as tile
+    // instances that isolate its blending. The tile instances may be drawn already placed, and the
+    // inner paint with them, which can make it a tiling pattern.
+    let paint = |name: &str, xf: Affine| Paint::Pattern { pattern: name.into(), xf };
+    let far = Affine::translate((2e9, 0.0));
+    let placed = |xf: Affine| square(|n| n.appearance.set_fill(paint("Outer", xf)));
+    let (tiling, tiles) = (placed(Affine::IDENTITY), placed(far * Affine::scale(2e3)));
     for (name, objects, group) in [
         ("tiling", vec![&tiling], "isolated"),
         ("tiles", vec![&tiles], "open"),
@@ -964,14 +994,12 @@ fn a_pattern_written_as_its_tiles_counts_apart_from_its_tiling() {
         ("tiles, then tiling", vec![&tiles, &tiling], "open"),
     ] {
         let mut d = magenta(ColorMode::Cmyk);
-        d.patterns.push(PatternDef::new("Level 5", vec![Arc::new(filled(1.0, BlendMode::Multiply))]));
-        for level in 1..5 {
-            let inner = square(|n| {
-                let fill = n.appearance.fill_mut().unwrap();
-                (fill.paint, fill.opacity) = (pattern_paint(&format!("Level {}", level + 1)), if level == 4 { 0.5 } else { 1.0 });
-            });
-            d.patterns.push(PatternDef::new(&format!("Level {level}"), vec![Arc::new(inner)]));
-        }
+        d.patterns.push(PatternDef::new("Tile", vec![Arc::new(filled(1.0, BlendMode::Multiply))]));
+        let inner = square(|n| {
+            let fill = n.appearance.fill_mut().unwrap();
+            (fill.paint, fill.opacity) = (paint("Tile", far), 0.5);
+        });
+        d.patterns.push(PatternDef::new("Outer", vec![Arc::new(inner)]));
         for in_symbol in [false, true] {
             let mut d = d.clone();
             for (i, n) in objects.iter().enumerate() {
@@ -998,21 +1026,24 @@ fn a_nested_pattern_paint_in_tile_instances_keeps_its_transform_for_the_cmyk_pag
     add(&mut d, square(|n| n.appearance.set_fill(far("Outer"))));
     assert_eq!(own_page_group(&d), "isolated", "two patterns placed far away");
 
-    // The outer paint draws tile instances, and the next four paints draw tilings. The innermost
-    // paint reaches the nesting limit and isolates its blending.
-    for in_symbol in [false, true] {
-        let mut d = magenta(ColorMode::Cmyk);
-        d.patterns.push(PatternDef::new("Level 6", vec![Arc::new(filled(1.0, BlendMode::Multiply))]));
-        for level in 1..6 {
-            let inner = square(|n| {
-                let fill = n.appearance.fill_mut().unwrap();
-                (fill.paint, fill.opacity) = (pattern_paint(&format!("Level {}", level + 1)), if level == 5 { 0.5 } else { 1.0 });
-            });
-            let inner = if in_symbol && level == 1 { symbol(&mut d, "Art", inner) } else { inner };
-            d.patterns.push(PatternDef::new(&format!("Level {level}"), vec![Arc::new(inner)]));
+    // The outer paint draws tile instances, which count as a level of nesting, and the paints in them
+    // draw tilings. The innermost paint of five patterns is past the nesting limit and is written as
+    // one color, which does not blend below 100% opacity.
+    for (levels, group) in [(4, "open"), (5, "isolated")] {
+        for in_symbol in [false, true] {
+            let mut d = magenta(ColorMode::Cmyk);
+            d.patterns.push(PatternDef::new(&format!("Level {levels}"), vec![Arc::new(filled(1.0, BlendMode::Multiply))]));
+            for level in 1..levels {
+                let inner = square(|n| {
+                    let fill = n.appearance.fill_mut().unwrap();
+                    (fill.paint, fill.opacity) = (pattern_paint(&format!("Level {}", level + 1)), if level == levels - 1 { 0.5 } else { 1.0 });
+                });
+                let inner = if in_symbol && level == 1 { symbol(&mut d, "Art", inner) } else { inner };
+                d.patterns.push(PatternDef::new(&format!("Level {level}"), vec![Arc::new(inner)]));
+            }
+            add(&mut d, square(|n| n.appearance.set_fill(far("Level 1"))));
+            assert_eq!(own_page_group(&d), group, "{levels} nested patterns, in symbol: {in_symbol}");
         }
-        add(&mut d, square(|n| n.appearance.set_fill(far("Level 1"))));
-        assert_eq!(own_page_group(&d), "isolated", "six nested patterns, in symbol: {in_symbol}");
     }
 }
 

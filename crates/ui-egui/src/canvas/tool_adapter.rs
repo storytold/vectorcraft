@@ -54,6 +54,18 @@ const BRACKETS_C: &[Chord] = &[Chord::plain(Key::OpenBracket), Chord::plain(Key:
 const CLOSE_BRACKET: &[Chord] = &[Chord::plain(Key::CloseBracket)];
 const PLANES: &[Chord] =
     &[Chord::plain(Key::Num1), Chord::plain(Key::Num2), Chord::plain(Key::Num3), Chord::plain(Key::Num4), Chord::plain(Key::Num5)];
+const DIGITS: &[Chord] = &[
+    Chord::plain(Key::Num0),
+    Chord::plain(Key::Num1),
+    Chord::plain(Key::Num2),
+    Chord::plain(Key::Num3),
+    Chord::plain(Key::Num4),
+    Chord::plain(Key::Num5),
+    Chord::plain(Key::Num6),
+    Chord::plain(Key::Num7),
+    Chord::plain(Key::Num8),
+    Chord::plain(Key::Num9),
+];
 const TAB: &[Chord] = &[Chord::plain(Key::Tab)];
 const HOME_END: &[Chord] = &[Chord::plain(Key::Home), Chord::plain(Key::End)];
 const LETTER_E: &[Chord] = &[Chord::plain(Key::E)];
@@ -688,6 +700,10 @@ impl CanvasTool for SessionTool<'_> {
             (true, true, false, true) => BRACKETS_C,
             (true, true, false, false) => BRACKETS,
             (false, true, ..) => CLOSE_BRACKET,
+            // Presentation Mode only shows the document: its number keys edit nothing.
+            _ if app.ui.screen_mode == 3 && claim(&mut app, EngineKey::Digit(1)) => &[],
+            // The Paintbrush's number keys set a Bristle brush's paint opacity; no plane has the 0.
+            _ if claim(&mut app, EngineKey::Digit(0)) => DIGITS,
             _ if claim(&mut app, EngineKey::Digit(1)) => PLANES,
             _ if claim(&mut app, EngineKey::Tab) => TAB,
             _ if claim(&mut app, EngineKey::Home) => HOME_END,
@@ -781,7 +797,13 @@ impl CanvasTool for SessionTool<'_> {
                 {
                     return true;
                 }
-                engine_key(*chord).is_some_and(|(k, shift)| self.send_key(k, Mods { shift, ..held }) || self.busy_key(k)) || self.again(*chord)
+                engine_key(*chord).is_some_and(|(k, shift)| {
+                    // The canvas keeps a number key only plain, or for a gesture. With no gesture to constrain, or none
+                    // left, it goes plain: Cmd pressed later in the frame does not take it from the tool.
+                    let plain = matches!(k, EngineKey::Digit(_)) && !busy_tool(&self.app());
+                    let mods = if plain { Mods::default() } else { Mods { shift, ..held } };
+                    self.send_key(k, mods) || self.busy_key(k)
+                }) || self.again(*chord)
             }
             ToolKey::AltTap => self.send_key(EngineKey::AltTap, held),
             _ => false,

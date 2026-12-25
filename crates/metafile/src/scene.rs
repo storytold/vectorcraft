@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Shape, Vec2};
+use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Shape};
 use kurbo::PathEl;
 use vectorcraft_color::freeform::{painted_box, spread_scale};
 use vectorcraft_color::{BlendMode, Color, GradientKind, GradientPaint, Paint};
@@ -16,7 +16,7 @@ use vectorcraft_doc::coverage::gradient_has_positive_opacity;
 use vectorcraft_doc::{
     AppearanceItem, Dash, Document, ImageBlob, ImageObject, Knockout, LineCap, LineJoin, Node, NodeKind, StrokeLayer, SymbolBoxes,
 };
-use vectorcraft_effects::{TileSlices, stroke};
+use vectorcraft_effects::stroke;
 
 use craft_metafile::write::Image;
 
@@ -87,6 +87,10 @@ pub(crate) struct Pen {
     pub dash: Option<Dash>,
 }
 
+/// One object of a pattern's tile and the placement that maps it from the tile's own space into the
+/// space of what the pattern fills.
+type Tile<'t> = (Affine, &'t Node);
+
 /// One drawing operation, in document space.
 #[derive(Clone, Debug)]
 pub(crate) enum Op {
@@ -120,6 +124,25 @@ pub(crate) enum Op {
         rule: FillRule,
     },
     Unclip,
+}
+
+impl Op {
+    /// Place this operation, drawn in the space of a pattern's tile, by the tile's placement `m`.
+    fn place(&mut self, m: Affine) {
+        match self {
+            Op::Fill { path, .. } | Op::Clip { path, .. } | Op::Unpainted { path } => path.apply_affine(m),
+            Op::Stroke { path, pen } => {
+                path.apply_affine(m);
+                let k = m.determinant().abs().sqrt();
+                pen.width *= k;
+                if let Some(dash) = &mut pen.dash {
+                    dash.scale(k);
+                }
+            }
+            Op::Image { xf, .. } => *xf = m * *xf,
+            Op::Unclip => {}
+        }
+    }
 }
 
 fn overlaps(a: Rect, b: Rect) -> bool {
@@ -176,7 +199,12 @@ pub(crate) struct Scene<'a> {
     /// The art boxes of `doc`'s symbols, which the walk measures symbol instances by when it
     /// leaves out objects outside the region ([`SymbolBoxes::quick`]).
     symbols: SymbolBoxes<'a>,
+    /// The region objects off it are left out by, in the space being drawn in: the document's, or
+    /// a pattern tile's own ([`Self::tile`]).
     region: Rect,
+    /// Maps the space being drawn in into the document: the placements of the pattern tiles around
+    /// the current object.
+    placed: Affine,
     /// The format clips (EMF).
     clips: bool,
     /// The writer outlines plain strokes at a minimum device width (PICT).
@@ -190,6 +218,8 @@ pub(crate) struct Scene<'a> {
     opacity: f32,
     /// Symbols, brush art and pattern tiles being written inside one another.
     nest: u32,
+    /// Pattern tiles being written inside one another.
+    pattern_depth: u32,
     /// Pattern tiles left to write ([`MAX_TILES`]).
     tiles_left: usize,
     /// Pixels of gradient images left to write ([`MAX_GRADIENT_PIXELS`]).
@@ -198,7 +228,8 @@ pub(crate) struct Scene<'a> {
     /// so each tile draws the same parts (the fill's clip still trims them).
     whole_tiles: bool,
     /// While the pieces of a distorted image are written: the box of the clips around the current
-    /// object (`Some(None)` before the first), to which each piece's image is cropped.
+    /// object (`Some(None)` before the first), to which each piece's image is cropped. It is in the
+    /// document's space, also inside a tile.
     crop: Option<Option<Rect>>,
     /// How many fills, strokes and images were written: art that adds none draws nothing.
     painted: usize,
@@ -217,6 +248,7 @@ impl<'a> Scene<'a> {
             doc,
             symbols: doc.symbol_boxes().quick(),
             region,
+            placed: Affine::IDENTITY,
             clips,
             outline_pen: false,
             ops: vec![],
@@ -225,6 +257,7 @@ impl<'a> Scene<'a> {
             brushes: Default::default(),
             opacity: 1.0,
             nest: 0,
+            pattern_depth: 0,
             tiles_left: MAX_TILES,
             gradient_px_left: MAX_GRADIENT_PIXELS,
             whole_tiles: false,
@@ -366,7 +399,7 @@ impl<'a> Scene<'a> {
                 // doesn't, at the affine placement nearest its corners.
                 // Each piece stores only the pixels inside its clips.
                 Some(_) if self.clips => {
-                    let g = vectorcraft_effects::expand_live_deep(Some(self.doc), n);
+                    let g = vectorcraft_effects::expand_live_deep_placed(self.doc, n, self.placed);
                     let outer = self.crop.replace(None);
                     for c in g.children().into_iter().flatten() {
                         self.node(c, false);
@@ -404,7 +437,7 @@ impl<'a> Scene<'a> {
             | NodeKind::Intertwine { .. } => {
                 let written = vectorcraft_effects::WrittenArt { masks: false, ..Default::default() };
                 let undistorted = vectorcraft_effects::holds_distorted_repeater(self.doc, n, written);
-                let g = vectorcraft_effects::expand_live_deep(Some(self.doc), n);
+                let g = vectorcraft_effects::expand_live_deep_placed(self.doc, n, self.placed);
                 for c in g.children().into_iter().flatten() {
                     self.node(c, false);
                 }
@@ -474,7 +507,7 @@ impl<'a> Scene<'a> {
         let outer_crop = self.crop;
         if let Some((path, rule)) = outline {
             if let Some(c) = self.crop {
-                let b = path.bounding_box();
+                let b = (self.placed * &path).bounding_box();
                 self.crop = Some(Some(c.map_or(b, |c| c.intersect(b))));
             }
             self.ops.push(Op::Clip { path, rule });
@@ -580,47 +613,50 @@ impl<'a> Scene<'a> {
                 }
             }
             Paint::Pattern { pattern, xf }
+                if self.clips && self.doc.pattern(pattern).is_some_and(|def| def.nests_too_deep(*xf, self.pattern_depth)) =>
+            {
+                self.stand_in_fill(bp, rule, pattern, opacity, vectorcraft_doc::pattern::NESTED_WARNING);
+            }
+            Paint::Pattern { pattern, xf }
                 if self.clips
                     && self.nest < MAX_NEST
                     && self.tiles_left > 0
                     && let Some(def) = self.doc.pattern(pattern) =>
             {
                 let area = bp.bounding_box().intersect(self.region);
-                let tiles = def.instances_in(*xf, area);
-                if tiles.len() > self.tiles_left {
+                let offsets = def.offsets_placed(*xf, area);
+                let count = offsets.len().saturating_mul(shown_art(def).count());
+                if count > self.tiles_left {
                     self.tiles_left = 0;
-                    self.warn(TOO_MANY_TILES);
-                    self.flat_fill(bp, rule, paint, opacity);
-                    return;
+                    return self.stand_in_fill(bp, rule, pattern, opacity, TOO_MANY_TILES);
                 }
                 // One fill past the limit takes nothing from what the others have left.
-                if tiles.is_empty()
-                    && let Some(def) = self.doc.pattern(pattern).filter(|def| def.exceeds_tile_limit(*xf, area))
-                {
-                    let paint = def.stand_in_paint(false).map_or_else(|| Paint::solid(Color::gray(0.5)), |(p, _)| p);
-                    if !paint.is_none() {
-                        self.warn(DENSE_PATTERNS);
-                        self.flat_fill(bp, rule, &paint, opacity);
-                    }
-                    return;
+                if offsets.is_empty() && def.exceeds_tile_limit(*xf, area) {
+                    return self.stand_in_fill(bp, rule, pattern, opacity, DENSE_PATTERNS);
                 }
-                self.tiles_left -= tiles.len();
+                self.tiles_left -= count;
+                let mut tiles: Vec<Tile<'_>> = Vec::with_capacity(count);
+                for o in offsets {
+                    let m = *xf * def.instance_xf(o);
+                    tiles.extend(shown_art(def).map(|art| (m, art)));
+                }
                 // Tiles that can't overlap one another (grid and brick tilings whose art stays in
                 // its tile) may be merged: see `merge_tiles`.
-                let per_tile = tiles_apart(def).then_some(def.art.len());
-                let slices = TileSlices::new(self.doc, def, *xf, Vec2::ZERO);
+                let per_tile = tiles_apart(def).then(|| shown_art(def).count());
                 let (first, outer, painted) = (self.ops.len(), self.opacity, self.painted);
                 self.opacity *= opacity.clamp(0.0, 1.0);
                 self.ops.push(Op::Clip { path: bp.clone(), rule });
                 self.nest += 1;
+                self.pattern_depth += 1;
                 let merged = if let Some(per_tile) = per_tile {
-                    self.try_merge_tiles(&tiles, per_tile, &slices)
+                    self.try_merge_tiles(&tiles, per_tile)
                 } else {
                     let whole = std::mem::replace(&mut self.whole_tiles, false);
-                    tiles.iter().for_each(|t| self.tile(t, &slices));
+                    tiles.iter().for_each(|t| self.tile(*t));
                     self.whole_tiles = whole;
                     false
                 };
+                self.pattern_depth -= 1;
                 self.nest -= 1;
                 if self.painted > painted {
                     self.warn(if merged { PATTERN_SHAPES } else { PATTERN_TILES });
@@ -629,18 +665,36 @@ impl<'a> Scene<'a> {
                 self.opacity = outer;
                 self.note_overlapping_images(opacity, first);
             }
+            Paint::Pattern { pattern, .. } => {
+                let used_up = self.clips && self.nest < MAX_NEST && self.tiles_left == 0 && self.doc.pattern(pattern).is_some();
+                self.stand_in_fill(bp, rule, pattern, opacity, if used_up { TOO_MANY_TILES } else { FLAT_PATTERNS });
+            }
             p => self.flat_fill(bp, rule, p, opacity),
         }
     }
 
-    /// Write art `n` of a pattern's placed tile.
-    fn tile(&mut self, n: &Node, slices: &TileSlices) {
-        self.node(slices.cut(n).as_ref().unwrap_or(n), true);
+    /// The paint that stands in for pattern `name` where its tiles aren't written: gray for a missing
+    /// one and for art without a color to take. `None` for art that paints nothing.
+    fn stand_in(&self, name: &str) -> Option<vectorcraft_doc::StandIn> {
+        let doc = self.doc;
+        let found = doc.pattern(name).and_then(|def| def.stand_in_paint(false, &|st| self.brushes.stroke(doc, st).is_some()));
+        Some(found.unwrap_or_else(|| vectorcraft_doc::StandIn::plain(Paint::solid(Color::gray(0.5))))).filter(|found| !found.paint.is_none())
+    }
+
+    /// Fill `bp` with the paint that stands in for pattern `name` ([`Self::stand_in`]), and give
+    /// `warning`; nothing for art that paints nothing.
+    fn stand_in_fill(&mut self, bp: &BezPath, rule: FillRule, name: &str, opacity: f32, warning: &str) {
+        let Some(found) = self.stand_in(name) else { return };
+        self.warn(warning);
+        if found.blend != BlendMode::Normal {
+            self.warn(BLENDING);
+        }
+        self.flat_fill(bp, rule, &found.paint, opacity * found.opacity);
     }
 
     /// Try whole tiles first. If they cannot merge, replay the visible parts with the
     /// original budgets and diagnostics.
-    fn try_merge_tiles(&mut self, tiles: &[Node], per_tile: usize, slices: &TileSlices) -> bool {
+    fn try_merge_tiles(&mut self, tiles: &[Tile<'_>], per_tile: usize) -> bool {
         let (first, whole, left, gradient_px, warned, painted) =
             (self.ops.len(), self.whole_tiles, self.tiles_left, self.gradient_px_left, self.warnings.len(), self.painted);
         self.whole_tiles = true;
@@ -651,7 +705,7 @@ impl<'a> Scene<'a> {
                     if i.is_multiple_of(per_tile) {
                         chunks.push(self.ops.len());
                     }
-                    self.tile(tile, slices);
+                    self.tile(*tile);
                 }
             })
         });
@@ -667,8 +721,21 @@ impl<'a> Scene<'a> {
         self.gradient_px_left = gradient_px;
         self.warnings.truncate(warned);
         self.painted = painted;
-        tiles.iter().for_each(|t| self.tile(t, slices));
+        tiles.iter().for_each(|t| self.tile(*t));
         false
+    }
+
+    /// Write one object of a pattern's tile. It is drawn in the space the tile's art is stored in
+    /// and what it wrote is then placed, as the canvas draws it: its strokes, dashes, brush art and
+    /// symbols take the pattern's scale with it.
+    fn tile(&mut self, (m, art): Tile<'_>) {
+        let (region, placed) = (self.region, self.placed);
+        self.region = m.inverse().transform_rect_bbox(region);
+        self.placed = placed * m;
+        let start = self.ops.len();
+        self.node(art, true);
+        self.ops.iter_mut().skip(start).for_each(|op| op.place(m));
+        (self.region, self.placed) = (region, placed);
     }
 
     /// Fill `bp` with one colour for `paint` at `opacity`.
@@ -678,8 +745,8 @@ impl<'a> Scene<'a> {
         self.paint(Op::Fill { path: bp.clone(), rule, rgb, paint: solid(paint) });
     }
 
-    /// One colour for a paint: a solid colour, the average of a gradient's stops, or a pattern's
-    /// first solid fill. `None` for no paint and for a gradient whose every colour is at 0% opacity.
+    /// One colour for a paint: a solid colour or the average of a gradient's stops. `None` for no
+    /// paint and for a gradient whose every colour is at 0% opacity.
     fn flat(&mut self, p: &Paint) -> Option<[u8; 3]> {
         match p {
             Paint::None => None,
@@ -692,11 +759,8 @@ impl<'a> Scene<'a> {
                 let sum = stops.iter().map(|s| rgb_of(&s.color)).fold([0.0; 3], |a, c| [0, 1, 2].map(|i| a[i] + f64::from(c[i])));
                 Some(sum.map(|v| (v / n).round().clamp(0.0, 255.0) as u8))
             }
-            Paint::Pattern { pattern, .. } => {
-                self.warn(FLAT_PATTERNS);
-                let first = self.doc.pattern(pattern).and_then(|def| def.first_solid());
-                Some(first.map_or([128; 3], |c| rgb_of(&c)))
-            }
+            // The callers write the paint that stands in for it ([`Self::stand_in`]).
+            Paint::Pattern { .. } => None,
         }
     }
 
@@ -706,25 +770,45 @@ impl<'a> Scene<'a> {
     /// gradients' images would pass [`MAX_GRADIENT_PIXELS`] in all; from then on every gradient is.
     fn gradient(&mut self, bp: &BezPath, rule: FillRule, g: &GradientPaint, opacity: f32, bounds: Rect) -> bool {
         let area = bp.bounding_box().intersect(self.region);
-        let long = area.width().max(area.height());
-        if !(long > 1e-9 && long.is_finite()) {
+        // As fine across and down as the size a tile's placement draws the image at asks for.
+        let [a, b, c, d, ..] = self.placed.as_coeffs();
+        let (width, height) = (area.width() * a.hypot(b), area.height() * c.hypot(d));
+        if !(width.max(height) > 1e-9 && area.is_finite() && width.is_finite() && height.is_finite()) {
             return true;
         }
-        let k = (self.doc.raster_effects_ppi / 72.0).min(MAX_GRADIENT_PX / long);
+        // The gradient of a tiny tile is sampled enlarged: one this short counts as having no length.
+        let side = area.width().max(area.height());
+        let up = if side < 1e-6 { side.recip() } else { 1.0 };
+        let enlarged = |p: Point| (p.to_vec2() * up).to_point();
+        let large = |r: Rect| Rect::from_points(enlarged(r.origin()), enlarged(Point::new(r.x1, r.y1)));
+        let painted = painted_box(large(bounds));
+        if painted.is_none() && g.gradient.kind == GradientKind::Freeform {
+            return true;
+        }
+        let k = (self.doc.raster_effects_ppi / 72.0).min(MAX_GRADIENT_PX / width.max(height));
         let along = |len: f64| (len * k).ceil().clamp(1.0, MAX_GRADIENT_PX) as u16;
-        let (cols, rows) = (along(area.width()), along(area.height()));
+        let (cols, rows) = (along(width), along(height));
         let px = usize::from(cols) * usize::from(rows);
         if px > self.gradient_px_left {
             self.gradient_px_left = 0;
             return false;
         }
         self.gradient_px_left -= px;
-        let pixels: Vec<u8> = if g.gradient.kind == GradientKind::Freeform {
-            let Some(b) = painted_box(bounds) else { return true };
-            let field = g.freeform_on(b).model_field(spread_scale(b));
-            field.display_grid(area, cols, rows).flat_map(|(c, a)| [q(c[0]), q(c[1]), q(c[2]), q(a)]).collect()
+        let pixels: Vec<u8> = if let Some(b) = painted.filter(|_| g.gradient.kind == GradientKind::Freeform) {
+            let mut placed = g.freeform_on(b);
+            if up != 1.0 && g.has_freeform_points() {
+                placed.to_mut().transform(Affine::scale(up));
+            }
+            let field = placed.model_field(spread_scale(b));
+            field.display_grid(large(area), cols, rows).flat_map(|(c, a)| [q(c[0]), q(c[1]), q(c[2]), q(a)]).collect()
         } else {
             let geom = g.resolve(bounds);
+            let geom = vectorcraft_color::GradientGeom {
+                start: enlarged(geom.start),
+                end: enlarged(geom.end),
+                focal: geom.focal.map(enlarged),
+                aspect: geom.aspect,
+            };
             let shown = vectorcraft_doc::inks::shown_gradient_paint(self.doc, g);
             let (sample, spread) = (shown.gradient.sampler(), g.gradient.spreader());
             let (cw, ch) = (area.width() / f64::from(cols), area.height() / f64::from(rows));
@@ -732,7 +816,7 @@ impl<'a> Scene<'a> {
                 .flat_map(|i| {
                     let (x, y) = (i % usize::from(cols), i / usize::from(cols));
                     let p = Point::new(area.x0 + (x as f64 + 0.5) * cw, area.y0 + (y as f64 + 0.5) * ch);
-                    let t = spread(geom.param_at(g.gradient.kind, p));
+                    let t = spread(geom.param_at(g.gradient.kind, enlarged(p)));
                     let t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
                     let (c, a) = sample(t as f32);
                     c.to_rgba8(a)
@@ -766,27 +850,40 @@ impl<'a> Scene<'a> {
             self.warn(NESTED);
         }
         // A pen paints one colour along the path itself: anything else is the stroke's outline,
-        // filled.
+        // filled. So is one in a tile that is stretched or slanted, which no round pen draws.
         let flat_paint = matches!(st.paint, Paint::Solid { .. }) || !self.clips;
-        let plain = if self.outline_pen { stroke::is_plain(st) } else { stroke::is_plain_along(bp, st) };
+        let round = stroke::placed_width_scale(self.placed).is_some();
+        let plain = round && if self.outline_pen { stroke::is_plain(st) } else { stroke::is_plain_along_placed(bp, st, self.placed) };
         if !plain || !flat_paint {
-            let region = stroke::outline_region(&PathData::from_bezpath(bp), rule, st).to_bezpath();
+            let region = stroke::outline_region_placed(&PathData::from_bezpath(bp), rule, st, self.placed).to_bezpath();
             if !region.elements().is_empty() || !stroke::is_plain(st) || !flat_paint {
                 self.fill(&region, FillRule::NonZero, &st.paint, st.opacity, st.paint_bounds(bounds));
                 return;
             }
             self.warn(STROKE_PEN);
         }
-        let Some(rgb) = self.flat(&st.paint) else { return };
-        self.check_opacity(st.opacity);
+        let found = match &st.paint {
+            Paint::Pattern { pattern, .. } => {
+                let Some(found) = self.stand_in(pattern) else { return };
+                self.warn(FLAT_PATTERNS);
+                if found.blend != BlendMode::Normal {
+                    self.warn(BLENDING);
+                }
+                Some(found)
+            }
+            _ => None,
+        };
+        let (paint, opacity) = found.as_ref().map_or((&st.paint, 1.0), |found| (&found.paint, found.opacity));
+        let Some(rgb) = self.flat(paint) else { return };
+        self.check_opacity(st.opacity * opacity);
         let pen = Pen {
             rgb,
-            paint: solid(&st.paint),
+            paint: solid(paint),
             width: st.width,
             cap: st.cap,
             join: st.join,
             miter: st.miter_limit,
-            dash: st.dash.clone().filter(|d| d.is_dashed()),
+            dash: st.dash.clone().filter(|d| d.is_drawn()),
         };
         self.paint(Op::Stroke { path: bp.clone(), pen });
     }
@@ -803,7 +900,7 @@ impl<'a> Scene<'a> {
         let (dw, dh) = (f64::from(img.width), f64::from(img.height));
         let xf = im.xf * Affine::scale_non_uniform(f64::from(im.width.max(1)) / dw, f64::from(im.height.max(1)) / dh);
         let (img, xf) = match self.crop.flatten() {
-            Some(c) => match cropped(&img, xf, c) {
+            Some(c) => match cropped(&img, self.placed * xf, c) {
                 Some((part, x0, y0)) => (Arc::new(part), xf * Affine::translate((f64::from(x0), f64::from(y0)))),
                 None => return,
             },
@@ -877,8 +974,13 @@ fn cropped(img: &Image, xf: Affine, clip: Rect) -> Option<(Image, u32, u32)> {
 fn tiles_apart(def: &vectorcraft_doc::PatternDef) -> bool {
     use vectorcraft_doc::TileType;
     let tiling = matches!(def.tile_type, TileType::Grid | TileType::BrickByRow { .. } | TileType::BrickByColumn { .. });
-    let inside = def.art.iter().all(|a| painted_bounds(a).is_some_and(|b| def.tile.inflate(INSIDE_TOL, INSIDE_TOL).contains_rect(b)));
-    tiling && !def.art.is_empty() && inside
+    let inside = shown_art(def).all(|a| painted_bounds(a).is_some_and(|b| def.tile.inflate(INSIDE_TOL, INSIDE_TOL).contains_rect(b)));
+    tiling && shown_art(def).next().is_some() && inside
+}
+
+/// The objects of a tile of `def`, without hidden ones, as on the canvas.
+fn shown_art(def: &vectorcraft_doc::PatternDef) -> impl Iterator<Item = &Node> {
+    def.art.iter().map(|a| &**a).filter(|a| a.visible)
 }
 
 /// The extent `n` paints: a clipping group's clip path, else its visual bounds.

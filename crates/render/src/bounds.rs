@@ -357,8 +357,10 @@ pub(crate) fn retain_painted_results(doc: &Document, source: &Node, art: &mut No
 
 /// Bounds of what `n` draws with its own and its members' geometry effects applied and with the
 /// reach of its own and its members' raster effects, measured as [`Node::visual_bounds_with`]
-/// measures art without effects. The brush art of a clipping path, of a blend, envelope or repeat
-/// and of a placed document can reach past it ([`drawn_bounds_with_brush_art`]).
+/// measures art without effects, and type that can draw past that box (miter spikes, underline and
+/// strikethrough bars, letters outside its area or off its path) by its outlines. The brush art of a
+/// clipping path, of a blend, envelope or repeat and of a placed document can reach past it
+/// ([`drawn_bounds_with_brush_art`]).
 pub fn drawn_bounds(doc: &Document, n: &Node) -> Option<Rect> {
     as_drawn(doc, n, drawn_bounds_with)
 }
@@ -415,10 +417,10 @@ pub fn drawn_bounds_with_brush_art(doc: &Document, n: &Node) -> Option<Rect> {
     as_drawn(doc, n, |symbols, n| craft_geom::union_opt(drawn_bounds_with(symbols, n), fx::brush_art_bounds(symbols, n)))
 }
 
-/// For a path or compound path whose own Rasterize effect is followed by Transform effects that
-/// move or copy the art ([`crate::effects::rasterize_stage`]): `n` with those Transform effects
-/// hidden, which the image is made of, and the maps they place the image by, the lowest first
-/// (one per copy, the original's last). The canvas draws the image on its own pixel grid and
+/// For a path, compound path, type or image whose own Rasterize effect is followed by Transform
+/// effects that move or copy the art ([`crate::effects::rasterize_stage`]): `n` with those Transform
+/// effects hidden, which the image is made of, and the maps they place the image by, the lowest
+/// first (one per copy, the original's last). The canvas draws the image on its own pixel grid and
 /// places it, and the room around the art, through each map. `None` for other objects.
 pub fn rasterize_stage(doc: &Document, n: &Node) -> Option<(Node, Vec<craft_geom::Affine>)> {
     fx::rasterize_stage(doc, n)
