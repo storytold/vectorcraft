@@ -290,6 +290,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "When you drag a curved segment, both of its handles keep their directions and only change length; a handle pushed through its anchor makes that anchor a corner. Shift-drag overrides this and bends perpendicular to the chord, which can change both handle directions.",
     ),
     (
+        "reshapeBendsNearPointer",
+        "When you drag a curved segment, the handle nearer the pointer moves more, so the curve bends mostly where you grab it. Off, both handles move alike. Keep Handle Angles When Reshaping Segments and Shift-drag override this.",
+    ),
+    (
         "cmdDragScalesHandles",
         "With the Direct Selection tool, a Cmd/Ctrl-drag of a direction handle lengthens or shortens both handles of its anchor by the same percentage and keeps their directions. When off, it mirrors the opposite handle at the same length.",
     ),

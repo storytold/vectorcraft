@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use craft_geom::{Affine, Anchor, AnchorKind, Anchors, PathData, Point, SubPath, Vec2};
+use craft_pathops::addons::{ReshapeMode, reshape_segment};
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::{drawn_transform, drawn_transforms};
 use vectorcraft_doc::{AnchorRef, Document, Node, NodeId, NodeKind, Scaling, SegmentRef, Selection};
@@ -557,15 +558,53 @@ pub(crate) fn interpolates_handles(s: &mut Session, p: &Value, cmd: &str) -> Res
     Ok(on)
 }
 
-/// Keep Handle Angles: does a segment reshape keep its handles' directions (`keepAngles` param,
-/// else Selection & Anchor Display › Keep Handle Angles When Reshaping Segments)? Noted in the journal as
-/// [`interpolates_handles`] notes its param, and a saved step without it bends as it did before
-/// the preference existed.
-pub(crate) fn keeps_handle_angles(s: &mut Session, p: &Value, cmd: &str) -> Result<bool> {
-    let default = s.prefs.reshape_keeps_handle_angles && !s.replaying();
-    let on = switch_or(p, "keepAngles", default, cmd)?;
-    s.note_journal("keepAngles", json!(on));
-    Ok(on)
+/// How a segment reshape (`path.reshapeSegment`, `object.blend.spine.reshapeSegment`) moves the
+/// segment's handles.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SegmentBend {
+    /// Both move alike.
+    Even,
+    /// The one nearer the grabbed point moves more.
+    NearPointer,
+    /// Both keep their directions and only change length.
+    KeepAngles,
+    /// Both stand at right angles to the line between the anchors (Shift).
+    Perpendicular,
+}
+
+impl SegmentBend {
+    /// The bend the params ask for: `perpendicular` wins over `keepAngles`, and that over
+    /// `nearPointer`. The last two default to their preferences in Selection & Anchor Display. They are
+    /// noted in the journal as [`interpolates_handles`] notes its param, and a saved step without
+    /// one bends as it did before its preference existed.
+    pub(crate) fn from_params(s: &mut Session, p: &Value, cmd: &str) -> Result<Self> {
+        let live = !s.replaying();
+        let perpendicular = switch_or(p, "perpendicular", false, cmd)?;
+        let keep_angles = switch_or(p, "keepAngles", live && s.prefs.reshape_keeps_handle_angles, cmd)?;
+        let near_pointer = switch_or(p, "nearPointer", live && s.prefs.reshape_bends_near_pointer, cmd)?;
+        s.note_journal("keepAngles", json!(keep_angles));
+        s.note_journal("nearPointer", json!(near_pointer));
+        Ok(if perpendicular {
+            Self::Perpendicular
+        } else if keep_angles {
+            Self::KeepAngles
+        } else if near_pointer {
+            Self::NearPointer
+        } else {
+            Self::Even
+        })
+    }
+
+    /// Bend segment `seg` of `sp` so its point at `t` moves by `dv`. False when it can't.
+    pub(crate) fn apply(self, sp: &mut SubPath, seg: usize, t: f64, dv: Vec2) -> bool {
+        match self {
+            Self::Perpendicular => sp.bend_segment_perpendicular(seg, t, dv),
+            Self::KeepAngles => sp.bend_segment_keeping_angles(seg, t, dv),
+            // A straight segment always bows evenly: handles pulled out of its anchors would curl its ends (#9225).
+            Self::NearPointer if !sp.segment_is_line(seg) => reshape_segment(sp, seg, t, dv, ReshapeMode::Free),
+            Self::NearPointer | Self::Even => sp.bend_segment(seg, t, dv),
+        }
+    }
 }
 
 /// [`transform_selected`] on the active document's selection, as one undo step `label`. A

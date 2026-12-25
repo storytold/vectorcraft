@@ -4,6 +4,7 @@ use craft_geom::SubPath;
 use vectorcraft_doc::handles::{handle_factor, scale_handles, scaled_by};
 use vectorcraft_doc::live::{BlendPairMatches, BlendSpineMode};
 
+use super::super::path::SegmentBend;
 use super::common::{
     DEFAULT_DISTANCE, DEFAULT_STEPS, ease_param, fix_ids, ids_json, is_blend, orientation_param, percent_param, roots_param, selected_of,
     spacing_param, starts_param, wrap,
@@ -435,8 +436,7 @@ pub(super) fn spine_reshape_segment(s: &mut Session, p: &Value) -> Result<Value>
     if !(t.is_finite() && dv.x.is_finite() && dv.y.is_finite() && dv.hypot() < 1e9) {
         return Err(bad(C, "t, dx and dy must be finite"));
     }
-    let perpendicular = switch_or(p, "perpendicular", false, C)?;
-    let keep_angles = crate::cmd::path::keeps_handle_angles(s, p, C)?;
+    let bend = SegmentBend::from_params(s, p, C)?;
     edit_spine(s, p, C, "Reshape Spine", |sp, _, _, splits, displayed| {
         if seg >= displayed.segment_count() {
             return Err(bad(C, "no such spine segment"));
@@ -446,19 +446,12 @@ pub(super) fn spine_reshape_segment(s: &mut Session, p: &Value) -> Result<Value>
         // its handles. Bound that fraction as well as the cubic parameter near a pin.
         let t = if !divided {
             t
-        } else if !perpendicular && sp.segment_is_line(seg) {
+        } else if bend != SegmentBend::Perpendicular && sp.segment_is_line(seg) {
             line_parameter(line_fraction(t).clamp(0.01, 0.99))
         } else {
             t.clamp(0.01, 0.99)
         };
-        let bent = if perpendicular {
-            sp.bend_segment_perpendicular(seg, t, dv)
-        } else if keep_angles {
-            sp.bend_segment_keeping_angles(seg, t, dv)
-        } else {
-            sp.bend_segment(seg, t, dv)
-        };
-        if bent { Ok(()) } else { Err(bad(C, "no such spine segment")) }
+        if bend.apply(sp, seg, t, dv) { Ok(()) } else { Err(bad(C, "no such spine segment")) }
     })?;
     ok()
 }

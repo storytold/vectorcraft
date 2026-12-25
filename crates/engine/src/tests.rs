@@ -15,6 +15,7 @@ mod assets;
 mod assets_3d;
 mod attributes;
 mod bboxrotate;
+mod bend_near_pointer;
 mod bevels;
 pub(crate) mod blendfidelity;
 mod blendopts;

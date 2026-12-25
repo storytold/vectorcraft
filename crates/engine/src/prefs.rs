@@ -294,6 +294,10 @@ pub struct Prefs {
     /// directions and only change length; a handle pushed through its anchor makes that anchor a
     /// corner. Shift overrides this with perpendicular bending. Off (the default), they move with the drag.
     pub reshape_keeps_handle_angles: bool,
+    /// Selection & Anchor Display › Bend Segments Most Near the Pointer: the default of the
+    /// `nearPointer` param of the same commands. On, the handle nearer the grabbed point of a curved
+    /// segment moves more; Keep Handle Angles and Shift win over it. Off (the default), both move alike.
+    pub reshape_bends_near_pointer: bool,
     /// Selection & Anchor Display › Cmd/Ctrl-Drag Scales Both Handles in Proportion: on, a Direct
     /// Selection Cmd/Ctrl-drag of a direction handle scales both handles of its anchor by one
     /// factor, each on its own line. Off (the default), it mirrors the opposite handle.
@@ -1073,6 +1077,7 @@ impl Default for Prefs {
             zoom_to_selection: true,
             move_locked_with_artboard: false,
             reshape_keeps_handle_angles: false,
+            reshape_bends_near_pointer: false,
             cmd_drag_scales_handles: false,
             anchor_size: 3,
             handle_style: s("solid"),
