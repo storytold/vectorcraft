@@ -673,26 +673,30 @@ fn a_cmyk_document_s_flattened_gradient_has_cmyk_stops() {
     assert!(!grads.is_empty());
     assert!(grads.iter().flat_map(|g| &g.gradient.stops).all(|st| matches!(st.color, Color::Cmyk { .. })));
     assert!(changed(&before, &picture(&s)) < 0.01);
-    // Black ink from 0% to 100% at half opacity: every stop is black ink alone.
-    let mut s = Session::new();
-    run(&mut s, "file.new", json!({"width": 200, "height": 200, "colorMode": "cmyk"}));
-    let g = rect(&mut s, 10.0, 10.0, 100.0, 100.0, "#000000");
-    let stops = json!([{"offset": 0, "color": {"c": 0, "m": 0, "y": 0, "k": 0}}, {"offset": 1, "color": {"c": 0, "m": 0, "y": 0, "k": 100}}]);
-    run(&mut s, "paint.setFill", json!({"ids": [g], "gradient": {"kind": "linear", "stops": stops}}));
-    run(&mut s, "transparency.set", json!({"ids": [g], "opacity": 50}));
-    let (ids, _, rasterized) = flatten(&mut s, json!({"ids": [g], "preset": "high"}));
-    assert_eq!(rasterized, 0);
-    let [grad] = &region_gradients(&s, ids[0])[..] else { panic!("one gradient region") };
-    assert!(!grad.gradient.stops.is_empty());
-    let (mut smallest, mut largest) = (f32::INFINITY, f32::NEG_INFINITY);
-    for st in &grad.gradient.stops {
-        let Color::Cmyk { c, m, y, k } = st.color else { panic!("a CMYK stop: {:?}", st.color) };
-        assert!(c.max(m).max(y) < 1e-3 && k <= 0.5 + 1e-3, "{:?}", st.color);
-        smallest = smallest.min(k);
-        largest = largest.max(k);
+    // Black ink from 0% to 100% at half opacity: every stop is black ink alone, also around a
+    // midpoint moved off center.
+    for midpoint in [0.5, 0.25] {
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 200, "height": 200, "colorMode": "cmyk"}));
+        let g = rect(&mut s, 10.0, 10.0, 100.0, 100.0, "#000000");
+        let (white, black) = (json!({"c": 0, "m": 0, "y": 0, "k": 0}), json!({"c": 0, "m": 0, "y": 0, "k": 100}));
+        let stops = json!([{"offset": 0, "midpoint": midpoint, "color": white}, {"offset": 1, "color": black}]);
+        run(&mut s, "paint.setFill", json!({"ids": [g], "gradient": {"kind": "linear", "stops": stops}}));
+        run(&mut s, "transparency.set", json!({"ids": [g], "opacity": 50}));
+        let (ids, _, rasterized) = flatten(&mut s, json!({"ids": [g], "preset": "high"}));
+        assert_eq!(rasterized, 0);
+        let [grad] = &region_gradients(&s, ids[0])[..] else { panic!("one gradient region") };
+        assert!(!grad.gradient.stops.is_empty());
+        let (mut smallest, mut largest) = (f32::INFINITY, f32::NEG_INFINITY);
+        for st in &grad.gradient.stops {
+            let Color::Cmyk { c, m, y, k } = st.color else { panic!("a CMYK stop: {:?}", st.color) };
+            assert!(c.max(m).max(y) < 1e-3 && k <= 0.5 + 1e-3, "midpoint {midpoint}: {:?}", st.color);
+            smallest = smallest.min(k);
+            largest = largest.max(k);
+        }
+        assert!(largest >= 0.45, "largest K: {largest}");
+        assert!(smallest <= 0.05, "smallest K: {smallest}");
     }
-    assert!(largest >= 0.45, "largest K: {largest}");
-    assert!(smallest <= 0.05, "smallest K: {smallest}");
 }
 
 /// A rasterized area is stored as a PNG written with fast compression: its zlib header (RFC 1950)
