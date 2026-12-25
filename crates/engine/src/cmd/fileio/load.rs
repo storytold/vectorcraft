@@ -373,17 +373,17 @@ fn from_editing_data_alone(
 /// [`from_editing_data_alone`] of `decoded`, the editor's copy already read and decoded, or why it
 /// can't be decoded, with `widths`, the widths the file's PDF part gives the characters of its
 /// fonts, which tell installed copies of a font apart, and any PDF fonts to use when fitting text.
-fn editing_copy_alone(
+/// A canceled read is [`EngineError::Cancelled`], not editing data that can't be read.
+pub(super) fn editing_copy_alone(
     decoded: &std::result::Result<Vec<u8>, String>,
     opts: &LoadOptions,
     widths: vectorcraft_pdf::PageWidths,
     fonts: Option<&vectorcraft_eps::PageFonts>,
 ) -> Result<(Document, Vec<String>)> {
-    decoded
-        .as_ref()
-        .map_err(Clone::clone)
-        .and_then(|data| vectorcraft_eps::ai_alone_decoded_with_fonts(data, opts.legacy_names, widths, fonts))
-        .map_err(|why| err(format!("this file was saved without PDF compatibility, and its editing data can't be read ({why})")))
+    let read =
+        decoded.as_ref().map_err(Clone::clone).and_then(|data| vectorcraft_eps::ai_alone_decoded_with_fonts(data, opts.legacy_names, widths, fonts));
+    vectorcraft_doc::cancel::check()?;
+    read.map_err(|why| err(format!("this file was saved without PDF compatibility, and its editing data can't be read ({why})")))
 }
 
 /// Does a file opened with `opts` read the editor's own copy of its art: no pages picked, and
@@ -1833,6 +1833,26 @@ pub fn open_template(s: &mut Session, name: &str, bytes: &[u8], path: Option<&st
     Ok(reply)
 }
 
+/// The native document `bytes`, which something other than a file holds (a library), as a new
+/// active document called `title`, without a file of its own and without unsaved changes →
+/// [`open_bytes`]'s result.
+pub(crate) fn open_stored(s: &mut Session, title: &str, bytes: &[u8]) -> Result<Value> {
+    let opts = LoadOptions::default();
+    let mut loaded = load_with("Stored.vectorcraft", bytes, &opts)?;
+    if loaded.format.id != "vectorcraft" {
+        return Err(err("not a VectorCraft document"));
+    }
+    loaded.doc.template = false;
+    loaded.doc.title = title.to_string();
+    loaded.doc.metadata.title = None;
+    let base = crate::cmd::links::LinkBase::file(None);
+    let links = crate::cmd::links::resolve(&mut loaded.doc, base, s.prefs.update_links == "automatically", s.prefs.low_res_proxy_eps);
+    vectorcraft_doc::cancel::check()?;
+    loaded.clear_resolved_link_warnings();
+    finish_type(&mut loaded, None, false)?;
+    open_loaded(s, loaded, links, None, &opts, false, false)
+}
+
 /// Make a loaded file the new active document; `links` is what became of its linked files, `opts`
 /// are the options it was read with, and `policy_changed` says whether the color management
 /// policies changed it (it then opens with unsaved changes).
@@ -1851,6 +1871,7 @@ fn open_loaded(
         warnings,
         restored,
         converted,
+        preview_only,
         native_pdf_compatible,
         native_has_preview,
         svg_physical_size,
@@ -1940,6 +1961,7 @@ fn open_loaded(
     st.import_losses = losses;
     st.links_from = read_from;
     st.opened_text_as = text_as;
+    st.preview_only = preview_only;
     // Pages opened as links show the file's own text, and a PDF part that can't be read may leave
     // the editor's copy alone.
     st.opened_from_pdf_content = format.id == "pdf" && !restored && !editing_data && !editor_copy && !opts.link_pages;
@@ -2072,11 +2094,13 @@ pub(crate) fn is_raster_image(bytes: &[u8]) -> bool {
 /// Decode an image's header (and, for formats stored as PNG, its pixels). CMYK TIFFs are kept as
 /// they are, with their ink amounts ([`ImageBlob::cmyk`]), except that ones storing one plane per
 /// ink are written again with their inks together ([`vectorcraft_doc::cmyk::stored_cmyk_tiff`]);
-/// CMYK TIFFs with an alpha channel, which the decoder can't read, become RGBA in the active color
-/// settings' CMYK, whichever of their extra channels is the alpha
-/// ([`vectorcraft_doc::cmyk::extra_samples_tiff_rgba`]). Opaque CMYK PSD/PSB merged images retain
-/// 8- or 16-bit inks and their CMYK ICC profile as TIFF, within the native CMYK pixel and allocation limits;
-/// other CMYK composites use the RGBA decoder's allocation limit ([`psdread`]).
+/// CMYK TIFFs with an alpha channel, which the decoder can't read, become RGBA through the CMYK
+/// profile they embed or, without a usable one, the active color settings' CMYK, whichever of their
+/// extra channels is the alpha ([`vectorcraft_doc::cmyk::extra_samples_tiff_srgb`]). Opaque CMYK
+/// PSD/PSB merged images retain 8- or 16-bit inks and their CMYK ICC profile as TIFF, within the
+/// native CMYK pixel and allocation limits; other CMYK composites use the RGBA decoder's allocation
+/// limit and convert as those TIFFs do, and RGB ones keep the RGB ICC profile their file embeds
+/// ([`psdread::decode_tagged`]).
 /// 1-bit TIFFs compressed with CCITT Group 3, which the decoder can't read either, become RGBA
 /// too ([`vectorcraft_doc::cmyk::group3_tiff_rgba`]).
 /// Grayscale TIFFs with an alpha channel or other extra channels, which the decoder can't read
@@ -2139,8 +2163,8 @@ fn read_raster(bytes: &[u8], shared: Option<&std::sync::Arc<Vec<u8>>>) -> Result
             img.clip = clip;
             return Ok(img);
         }
-        let cms = vectorcraft_color::cms::active();
-        let mut img = as_png(psdread::decode(bytes, MAX_RASTER_ALLOC, |c| cms.cmyk_to_srgb(c, false)).map_err(err)?, None, ppi)?;
+        let (img, icc) = psdread::decode_tagged(bytes, MAX_RASTER_ALLOC).map_err(err)?;
+        let mut img = samples_png(img.into(), icc, ppi)?;
         img.note = psdread::is_multichannel(bytes).then(|| psdread::MULTICHANNEL_NOTE.into());
         return Ok(png_with_clip(img, psdread::clipping_path(bytes)));
     }
@@ -2181,27 +2205,24 @@ fn read_raster(bytes: &[u8], shared: Option<&std::sync::Arc<Vec<u8>>>) -> Result
     let quarter = orientation.is_some_and(|o| o.to_exif() >= 5);
     let shown_ppi = ppi.map(|(x, y)| if quarter { (y, x) } else { (x, y) });
     if let Some(orientation) = orientation.filter(|_| matches!(f.id, "jpg" | "tiff"))
-        && let Some((tiff, size)) = vectorcraft_doc::cmyk::turned_cmyk(bytes, orientation, shown_ppi)
+        && let Some((tiff, size)) = vectorcraft_doc::cmyk::turned_cmyk(bytes, orientation, shown_ppi).map_err(err)?
     {
         return stored(tiff, "image/tiff", size, shown_ppi);
     }
     let kept = match f.id {
         _ if turned => None,
         "png" | "jpg" | "gif" | "webp" => Some(shared.cloned().unwrap_or_else(|| bytes.to_vec().into())),
-        "tiff" => vectorcraft_doc::cmyk::stored_cmyk_tiff(bytes, ppi).map(Into::into),
+        "tiff" => vectorcraft_doc::cmyk::stored_cmyk_tiff(bytes, ppi).map_err(err)?.map(Into::into),
         _ => None,
     };
     if let Some(kept) = kept {
         let size = vectorcraft_doc::header_size(bytes).ok_or_else(|| err("the image's size can't be read"))?;
         return stored(kept, f.mime, size, ppi);
     }
-    let extra_samples = || {
-        let cms = vectorcraft_color::cms::active();
-        vectorcraft_doc::cmyk::extra_samples_tiff_rgba(bytes, |c| cms.cmyk_to_srgb(c, false))
-    };
+    let extra_samples = || vectorcraft_doc::cmyk::extra_samples_tiff_srgb(bytes);
     // The ICC profile of the samples the image decoder reads; the other readers give sRGB pixels.
     let mut icc = None;
-    let mut img = match (f.id == "tiff").then(extra_samples).flatten() {
+    let mut img = match (f.id == "tiff").then(extra_samples).transpose().map_err(err)?.flatten() {
         Some(img) => image::DynamicImage::ImageRgba8(img),
         None => match (f.id == "tiff").then(|| vectorcraft_doc::cmyk::group3_tiff_rgba(bytes)).flatten() {
             Some(read) => image::DynamicImage::ImageRgba8(read.map_err(err)?),
@@ -2310,7 +2331,7 @@ pub fn texture_image(bytes: &[u8]) -> Result<String> {
     if u64::from(width) * u64::from(height) * 4 > MAX_RASTER_ALLOC {
         return Err(err(format!("an image of {width} × {height} pixels is too large to draw")));
     }
-    let texture = match blob.cmyk() {
+    let texture = match blob.try_cmyk().map_err(err)? {
         Some(inks) => {
             let cms = vectorcraft_color::cms::active();
             let rgba: Vec<u8> = (inks.data.as_chunks::<4>().0.iter())

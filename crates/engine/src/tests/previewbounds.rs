@@ -641,6 +641,23 @@ fn reflected_group_copies_carry_their_own_shadows() {
 }
 
 #[test]
+fn reflected_group_copies_carry_their_fills_shadows() {
+    let mut s = session();
+    let id = rect(&mut s, 100.0, 100.0, 0.0);
+    let g = NodeId(run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap());
+    run(&mut s, "appearance.addFill", json!({"ids": [g.0]}));
+    run(&mut s, "paint.setFill", json!({"ids": [g.0], "item": 0, "color": "#000000"}));
+    run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "params": shadow(30.0, 0.0, 0.0), "ids": [g.0], "item": 0}));
+    let copies = json!({"moveH": 200, "reflectX": true, "copies": 1});
+    run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": copies, "ids": [g.0], "item": null}));
+    preview(&mut s, true);
+    // The reflected copy's shadow falls to its left, inside the box.
+    let art = geometric(&s, id).union(geometric(&s, id) + craft_geom::Vec2::new(200.0, 0.0));
+    let v = s.transform_bounds(&[g]).unwrap();
+    assert!(near(v, art, 1e-6), "{v:?}");
+}
+
+#[test]
 fn a_group_fill_shadow_follows_the_group_transform_and_its_own_offset_path() {
     let mut s = session();
     rect(&mut s, 100.0, 100.0, 0.0);
@@ -1224,6 +1241,30 @@ fn blends_envelopes_and_repeats_are_measured_with_the_geometry_effects_of_their_
     preview(&mut s, true);
     let v = s.transform_bounds(&[id]).unwrap();
     assert!(near(v, Rect::new(90.0, 90.0, 210.0, 210.0), 1e-6), "{v:?}");
+}
+
+#[test]
+fn blends_envelopes_and_repeats_are_measured_with_the_raster_effects_of_their_objects() {
+    // Each 100 pt square casts a shadow without blur 30 pt below it.
+    let shadowed = |s: &mut Session, x: f64| square_with(s, x, "stylize.dropShadow", shadow(0.0, 30.0, 0.0), None);
+    let makes = [
+        ("object.repeat.grid", json!({})),
+        ("object.blend.make", json!({"steps": 1})),
+        ("object.envelope.makeWithWarp", json!({"style": "arc", "bend": 0})),
+    ];
+    for (command, params) in makes {
+        let mut s = session();
+        let mut ids = vec![shadowed(&mut s, 0.0).0];
+        if command == "object.blend.make" {
+            ids.push(shadowed(&mut s, 200.0).0);
+        }
+        run(&mut s, "select.set", json!({"ids": ids}));
+        let id = NodeId(run(&mut s, command, params)["id"].as_u64().unwrap());
+        let plain = s.transform_bounds(&[id]).unwrap();
+        preview(&mut s, true);
+        let v = s.transform_bounds(&[id]).unwrap();
+        assert!(near(v, Rect::new(plain.x0, plain.y0, plain.x1, plain.y1 + 30.0), 1e-6), "{command}: {v:?}, without the shadows {plain:?}");
+    }
 }
 
 #[test]

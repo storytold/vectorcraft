@@ -5,13 +5,42 @@ use super::{
     LinkedImage, Node, Paint, PathData, Point, Props, Rect, StrokeAlign, StrokeLayer, StrokeSpace, Writer, Written, WrittenShape, base64_encode,
     blend_css, css, fmt_num, stroke,
 };
+use std::borrow::Cow;
 use vectorcraft_doc::symbol_overrides::dynamic_art;
 use vectorcraft_doc::{NodeKind, SymbolBoxes};
 
-/// Image `b` as SVG viewers show it: PNG, JPEG, GIF, WebP and SVG as they are, other formats (a
-/// CMYK TIFF) as PNG.
-fn web_image(b: &ImageBlob) -> std::borrow::Cow<'_, ImageBlob> {
-    use std::borrow::Cow;
+/// The warning for embedded CMYK images.
+const CMYK_IMAGES: &str = "SVG has only RGB colors: CMYK images are written as sRGB";
+/// The warning for CMYK images the file only links to.
+const CMYK_LINKS: &str = "SVG links to CMYK images: browsers show them in other colors or not at all. Embed the images to write them as sRGB";
+
+/// CMYK image `b` in sRGB, with the colors the canvas shows ([`vectorcraft_render::cmyk_rgba`]):
+/// a JPEG stays a JPEG, as a photo is many times larger as PNG; other images become PNG. `None`
+/// for other images and when its inks can't be read.
+fn cmyk_web_image(b: &ImageBlob, embedded: bool) -> Option<ImageBlob> {
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType};
+    let (width, height, mut data) = vectorcraft_render::cmyk_rgba(b, embedded)?;
+    let opaque = data.as_chunks::<4>().0.iter().all(|p| p[3] == 255);
+    if opaque {
+        // The RGB samples move up in place.
+        for i in 0..data.len() / 4 {
+            data.copy_within(4 * i..4 * i + 3, 3 * i);
+        }
+        data.truncate(data.len() / 4 * 3);
+    }
+    let layout = if opaque { ChannelLayout::Rgb } else { ChannelLayout::Rgba };
+    let image = Image::from_raw(width, height, layout, SampleType::U8, data).ok()?;
+    if vectorcraft_doc::cmyk::jpeg_components(&b.bytes).is_some() {
+        // The samples were compressed once already: high quality with whole chroma adds little loss.
+        let opts = EncodeOptions { jpeg_quality: 95, jpeg_chroma_subsampling: false, ..EncodeOptions::default() };
+        return Some(ImageBlob::new("image/jpeg", craft_image_codecs::encode(&image, Format::Jpeg, &opts).ok()?));
+    }
+    Some(ImageBlob::png(craft_image_codecs::encode(&image, Format::Png, &EncodeOptions::default()).ok()?))
+}
+
+/// Image `b` as SVG viewers show it: PNG, JPEG, GIF, WebP and SVG as they are, other formats as
+/// PNG.
+fn web_image(b: &ImageBlob) -> Cow<'_, ImageBlob> {
     if matches!(b.mime.as_str(), "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp" | "image/svg+xml") {
         return Cow::Borrowed(b);
     }
@@ -250,19 +279,33 @@ impl Writer<'_> {
     }
 
     /// The `href` of image `im`: its file with [`ImageMode::Link`] (or when its pixels are
-    /// missing), else its bytes. `None` when it has neither.
-    pub(super) fn image_href(&mut self, im: &vectorcraft_doc::ImageObject) -> Option<String> {
+    /// missing), else its bytes, a CMYK image's converted to sRGB as the canvas shows them (through
+    /// its own profile with `embedded`). `None` when it has neither.
+    pub(super) fn image_href(&mut self, im: &vectorcraft_doc::ImageObject, embedded: bool) -> Option<String> {
         if let Some(link) = self.external_image_link(im) {
             return Some(link.path.clone());
         }
         let blob = self.doc.image_blob(im).filter(|b| !b.bytes.is_empty())?;
+        if blob.is_cmyk() {
+            // SVG Source only names its images, so none is converted for it.
+            if self.opts.editor_markers {
+                return Some(self.blob_href(blob));
+            }
+            if let Some(image) = cmyk_web_image(blob, embedded) {
+                self.warn(CMYK_IMAGES);
+                return Some(self.blob_href(&image));
+            }
+        }
         Some(self.blob_href(&web_image(blob)))
     }
 
     /// Report that image object `im` is written: each object that shows it, also those that share
     /// one `<image>`.
-    pub(super) fn note_image(&self, im: &vectorcraft_doc::ImageObject) {
+    pub(super) fn note_image(&mut self, im: &vectorcraft_doc::ImageObject) {
         if let Some(link) = self.external_image_link(im) {
+            if self.doc.image_blob(im).is_some_and(ImageBlob::is_cmyk) {
+                self.warn(CMYK_LINKS);
+            }
             if let Some(observe) = self.observe_image {
                 observe(self.doc, &im.key, super::ImageSource::External { link, blob: self.doc.image_blob(im) });
             }
@@ -888,7 +931,7 @@ impl Writer<'_> {
         // element after its filter, so they go on the outermost filter's group. Without one they
         // stay on the object.
         let mut fade = Some(css::transparency(n).into_iter().filter(|(k, _)| matches!(*k, "opacity" | "mix-blend-mode")).collect());
-        let mixes = self.mixes(n);
+        let mixes = self.wrapper_mixes(n);
         let (opened, live_filter_written) = self.open_filters(n, &n.appearance.effects, &mut fade, mixes);
         if fade.is_none() {
             inner.opacity = 1.0;
@@ -918,7 +961,7 @@ impl Writer<'_> {
     /// Open one `<g filter>` per visible raster effect of `effects` (an object's, or one fill or
     /// stroke's) on `n`, outermost last effect. The outermost one takes `fade`, the opacity and
     /// blend mode of `n` ([`Self::open_filter`]); it is left when no filter is written. Each has
-    /// the attribute `mixes` ([`Self::mixes`]). Returns how many groups to close and whether a live
+    /// the attribute `mixes` ([`Self::wrapper_mixes`]). Returns how many groups to close and whether a live
     /// SVG filter was written.
     pub(super) fn open_filters(&mut self, n: &Node, effects: &[vectorcraft_doc::Effect], fade: &mut Option<Props>, mixes: &str) -> (usize, bool) {
         use vectorcraft_effects::RasterFx;
@@ -1192,7 +1235,10 @@ fn box_with_type(symbols: &SymbolBoxes, n: &Node, to: Option<(Affine, bool)>, le
     }
     let base = if to.is_some() { None } else { visual };
     let members = match &n.kind {
-        NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => children.iter().take(1).collect(),
+        NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } if !children.is_empty() => {
+            let clip = box_with_type(symbols, &vectorcraft_effects::clipping_type(&children[0]), to, left);
+            return craft_geom::union_opt(base, clip);
+        }
         NodeKind::Group { .. } | NodeKind::Layer { .. } => n.drawn_children().collect(),
         _ => vec![],
     };

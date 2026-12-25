@@ -360,6 +360,42 @@ pub(crate) fn with_attrs<T: Serialize + DeserializeOwned>(base: &T, attrs: &Map<
     serde_json::from_value(Value::Object(m)).map_err(|e| bad(cmd, e.to_string()))
 }
 
+/// Are `a` and `b` the same attribute value, with a whole number and a float of the same value (`2`
+/// and `2.0`) the same at any depth? A file's style keeps its numbers as saved, while the
+/// attributes of type ([`char_attrs`], [`para_attrs`]) and those the commands store are floats.
+pub fn same_attr(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => x == y || ((x.is_f64() || y.is_f64()) && x.as_f64() == y.as_f64()),
+        (Value::Array(x), Value::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(x, y)| same_attr(x, y)),
+        (Value::Object(x), Value::Object(y)) => same_attrs(x, y),
+        _ => a == b,
+    }
+}
+
+/// Do `a` and `b` set the same attributes to the same values ([`same_attr`])?
+fn same_attrs(a: &Map<String, Value>, b: &Map<String, Value>) -> bool {
+    a.len() == b.len() && a.iter().all(|(k, v)| b.get(k).is_some_and(|w| same_attr(v, w)))
+}
+
+/// Is a character (`para`: paragraph) style that stores the attributes `stored` already the style
+/// `attrs` gives ([`same_attrs`])? One whose attributes do not read (a file's `6.0` for a count) is
+/// not, so that `attrs` can take its place.
+pub(crate) fn same_style(para: bool, stored: &Map<String, Value>, attrs: &Map<String, Value>) -> bool {
+    let reads = || match para {
+        true => with_attrs(&ParaStyle::default(), stored, "").is_ok(),
+        false => with_attrs(&CharStyle::default(), stored, "").is_ok(),
+    };
+    stored == attrs || (same_attrs(stored, attrs) && reads())
+}
+
+/// [`same_attr`] of two attributes that may be missing: two missing ones are the same.
+fn same_given(a: Option<&Value>, b: Option<&Value>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => same_attr(a, b),
+        _ => a.is_none() && b.is_none(),
+    }
+}
+
 /// `cur` after its style changed from `old` to `new`: attributes still equal to the old style's
 /// value (for one the old style does not set, the value of `old_base`, what the text had under
 /// it) take the new value, and removed attributes return to `base`; overrides stay. `attrs`
@@ -381,13 +417,13 @@ fn restyle<T: Serialize + DeserializeOwned + Clone>(
     let (own_font, own_postscript) = (FONT.map(|k| m.get(k).cloned()), m.get(FONT_POSTSCRIPT).cloned());
     let own_selectors = font_selectors().map(|(k, _)| m.get(k).cloned());
     for (k, v) in new {
-        if m.get(k) == old.get(k).or_else(|| old_base.get(k)) {
+        if same_given(m.get(k), old.get(k).or_else(|| old_base.get(k))) {
             m.insert(k.clone(), v.clone());
         }
     }
     for (k, v) in old {
         if !new.contains_key(k)
-            && m.get(k) == Some(v)
+            && same_given(m.get(k), Some(v))
             && let Some(base_value) = base.get(k)
         {
             m.insert(k.clone(), base_value.clone());
@@ -404,7 +440,7 @@ fn restyle<T: Serialize + DeserializeOwned + Clone>(
             if let Some(v) = new.get(k).or_else(|| base.get(k)) {
                 m.insert(k.into(), v.clone());
             }
-        } else if !fits && !new.contains_key(k) && own.as_ref() == old.get(k) {
+        } else if !fits && !new.contains_key(k) && same_given(own.as_ref(), old.get(k)) {
             // Also one the old style gave with the base's own value.
             m.insert(k.into(), none);
         }
@@ -423,7 +459,8 @@ fn restyle<T: Serialize + DeserializeOwned + Clone>(
         if !has(old) && !has(new) {
             continue;
         }
-        let follows = pair(if has(old) { old } else { old_base }, keys) == own;
+        let was = if has(old) { old } else { old_base };
+        let follows = keys.iter().zip(&own).all(|(&k, own)| same_given(was.get(k), own.as_ref()));
         let to = if !follows {
             own
         } else if has(new) {
@@ -453,7 +490,7 @@ fn font_change(before: &CharStyle, mut st: CharStyle, attrs: &Map<String, Value>
     if st.font_postscript.as_ref().is_some_and(|v| attrs.get("font_postscript") != Some(&json!(v))) {
         st.font_postscript = None;
     }
-    if !st.font_axes.is_empty() && attrs.get("fontAxes") != Some(&json!(st.font_axes)) {
+    if !st.font_axes.is_empty() && !same_given(attrs.get("fontAxes"), Some(&json!(st.font_axes))) {
         st.font_axes.clear();
     }
     st
@@ -605,7 +642,7 @@ fn update_users(d: &mut Document, kind: Kind, name: &str, old: &Map<String, Valu
         let old_leading = old
             .get("leading")
             .or_else(|| old_base.get("leading"))
-            .filter(|_| block && old.get("leading") != new.get("leading"))
+            .filter(|_| block && !same_given(old.get("leading"), new.get("leading")))
             .and_then(|v| serde_json::from_value::<Option<f64>>(v.clone()).ok());
         match kind {
             Kind::Char => {
@@ -1125,7 +1162,7 @@ fn apply(s: &mut Session, p: &Value, kind: Kind) -> Result<Value> {
 fn redefine_to(s: &mut Session, kind: Kind, name: &str, new_attrs: Map<String, Value>, verb: &str) -> Result<Value> {
     let d = &s.doc()?.doc;
     let old = kind.attrs(d, name).ok_or_else(|| bad(&kind.cmd(verb), format!("no style `{name}`")))?;
-    if new_attrs == old {
+    if same_style(kind == Kind::Para, &old, &new_attrs) {
         return ok();
     }
     let name = name.to_string();
@@ -1148,7 +1185,7 @@ fn set_definition(d: &mut Document, kind: Kind, name: &str, old: &Map<String, Va
 /// overrides. Nothing changes when `attrs` is the current definition.
 pub(crate) fn redefine_normal_char(d: &mut Document, attrs: &Map<String, Value>) -> Result<()> {
     let old = Kind::Char.attrs(d, NORMAL_CHAR).unwrap_or_default();
-    if *attrs == old {
+    if same_style(false, &old, attrs) {
         return Ok(());
     }
     set_definition(d, Kind::Char, NORMAL_CHAR, &old, attrs)
@@ -1189,7 +1226,7 @@ fn edit_style(s: &mut Session, p: &Value, kind: Kind) -> Result<Value> {
     if to != name && kind.attrs(d, &to).is_some() {
         return Err(bad(&c, format!("a style named `{to}` already exists")));
     }
-    if to == name && attrs == old {
+    if to == name && same_style(kind == Kind::Para, &old, &attrs) {
         return ok();
     }
     s.edit(if kind == Kind::Char { "Character Style Options" } else { "Paragraph Style Options" }, |d, _| {
