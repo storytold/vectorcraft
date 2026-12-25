@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use craft_geom::{FillRule, PathData};
+use craft_geom::{FillRule, PathData, SubPath};
 use craft_pathops::Join;
 use kurbo::{BezPath, Point, Shape};
 use serde_json::json;
@@ -158,17 +158,22 @@ fn overlapping_transform_copies_are_offset_together() {
     }
 }
 
-/// Copies that a Transform mirrors wind the other way, and are united with the others all the same.
+/// Copies that a Transform mirrors wind the other way, and are united with the others all the same, also
+/// when the path has a subpath without anchors, which the copies leave out.
 #[test]
 fn mirrored_copies_are_offset_together() {
     let square = path("M0 0h20v20h-20z");
+    let mut with_empty = square.clone();
+    with_empty.subpaths.push(SubPath::default());
     let effects = [fx("distort.transform", json!({"moveH": 10, "reflectX": true, "copies": 1})), fx("path.offsetPath", json!({"offset": 2}))];
     let ctx = GeomContext { rule: FillRule::EvenOdd, ..GeomContext::default() };
-    let out = apply_geometry_with(&effects, &square, square.bounds().unwrap(), &ctx);
     let bare = apply_geometry_with(&effects[..1], &square, square.bounds().unwrap(), &ctx).bounds().unwrap();
     assert!(bare.width() > 20.0 && bare.width() < 60.0, "the copies overlap: {bare:?}");
     let area = (bare.width() + 4.0) * (bare.height() + 4.0);
-    assert!(out.subpaths.len() == 1 && close(out.subpaths[0].area().abs(), area, 0.1), "{out:?}");
+    for square in [square, with_empty] {
+        let out = apply_geometry_with(&effects, &square, square.bounds().unwrap(), &ctx);
+        assert!(out.subpaths.len() == 1 && close(out.subpaths[0].area().abs(), area, 0.1), "{out:?}");
+    }
 }
 
 /// An Offset Path of 0 leaves the copies before it as they are.

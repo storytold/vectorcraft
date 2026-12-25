@@ -307,6 +307,19 @@ impl Saves {
         self.watch.known_now(save_key(uid), path);
     }
 
+    /// Whether another program changed document `uid`'s file at `path` since the app last read or
+    /// wrote it, for a save that may not ask. Waits for the comparison. A file that the current
+    /// file-access scope may not read is compared by its stamp alone.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn changed_on_disk(&self, uid: u64, path: &Path) -> bool {
+        let key = save_key(uid);
+        if may_read(ScopeHandle::capture(), path) {
+            self.watch.check_disk(&key, path, None).wait()
+        } else {
+            self.watch.check_stamp(&key, path).wait()
+        }
+    }
+
     /// Stops tracking document `uid`'s file (the document closed).
     #[cfg(not(target_arch = "wasm32"))]
     fn forget(&mut self, uid: u64) {

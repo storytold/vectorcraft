@@ -347,6 +347,9 @@ fn window_escape(app: &mut VectorcraftApp, ctx: &egui::Context, first_escape: Op
     if crate::canvas::font_comparison::cancel(app) {
         return;
     }
+    if crate::canvas::context_widget::close(app) {
+        return;
+    }
     // An Escape the tool claims (the Type tool ends its edit and goes back to the tool used before) is only the tool's.
     let view = app.view_info();
     if app.session.tool_claims_key(ToolKey::Escape, view) {
@@ -566,8 +569,12 @@ fn menu_target(c: &CommandRef) -> Option<(String, serde_json::Value)> {
 }
 
 /// What a click on the menu bar's or the canvas menu's row `c` runs ([`crate::menus::click_target`]): a "…" row with
-/// params opens its dialog on them (Clean Up…). `None` for a command that no menu fired.
+/// params opens its dialog on them (Clean Up…). A key given to such a row runs the same
+/// ([`crate::shortcut_editor::item_row_target`]). `None` for a command that neither fired.
 fn clicked_row(app: &VectorcraftApp, source: FireSource, c: &CommandRef) -> Option<(String, serde_json::Value)> {
+    if source == FireSource::Key {
+        return crate::shortcut_editor::item_row_target(&c.id, &c.params);
+    }
     if source != FireSource::Menu || c.params.as_object().is_none_or(serde_json::Map::is_empty) {
         return None;
     }

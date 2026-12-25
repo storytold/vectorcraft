@@ -64,9 +64,12 @@ pub(crate) fn offsets<'a>(later: impl IntoIterator<Item = &'a Effect>) -> bool {
 }
 
 /// `path`, filled by `rule`, as a Transform effect copies it when an Offset Path comes later: the outline
-/// of what it fills, which [`united`] can put together with its copies.
+/// of what it fills, which [`united`] can put together with its copies. Without the subpaths that have no
+/// anchors, which the copies leave out, so that each copy has as many subpaths as the path.
 pub(crate) fn to_copy(path: PathData, rule: FillRule) -> PathData {
-    fill_outline(&path, rule, false).unwrap_or(path)
+    let mut outline = fill_outline(&path, rule, false).unwrap_or(path);
+    crate::distort::drop_empty_subpaths(&mut outline);
+    outline
 }
 
 /// `copies`, which a Transform effect made of a path from [`to_copy`] filled by `rule`, for an Offset

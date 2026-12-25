@@ -94,6 +94,7 @@ pub mod repeater_shapes;
 pub mod repeater_sources;
 pub mod repeater_template;
 pub mod resample;
+pub mod segment_length;
 pub mod selection;
 pub mod separated;
 pub mod setup;
@@ -103,7 +104,7 @@ pub mod source_icc;
 pub mod style_libs;
 pub mod swatches;
 mod symbols;
-pub use symbols::SymbolBoxes;
+pub use symbols::{ArtChange, SymbolBoxes};
 #[cfg(any(test, feature = "symbol-read-count"))]
 #[doc(hidden)]
 pub use symbols::{art_boxes_measured, symbols_read};

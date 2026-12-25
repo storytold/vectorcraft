@@ -1246,13 +1246,19 @@ fn same_shape(a: &Node, b: &Node, marks: Marks, pairs: &Cell<usize>) -> bool {
         }
         if ways && let Some(t) = t.get(j) {
             // An area under 1 square point says nothing about the way a subpath runs.
-            let (x, y) = (s.area(), t.area());
+            let (x, y) = (filled_area(s), filled_area(t));
             let known = x.abs().min(y.abs()) > 1.0;
             same_way |= known && (x < 0.0) == (y < 0.0);
             other_way |= known && (x < 0.0) != (y < 0.0);
         }
         !(same_way && other_way)
     })
+}
+
+/// The signed area that subpath `s` fills: an open one is filled as if a line closed it.
+fn filled_area(s: &SubPath) -> f64 {
+    let ends = s.anchors.last().zip(s.anchors.first()).filter(|_| !s.closed);
+    s.area() + ends.map_or(0.0, |(end, start)| 0.5 * end.p.to_vec2().cross(start.p.to_vec2()))
 }
 
 /// Take `n` from `left`; false, with `left` as it was, when it has fewer.

@@ -744,6 +744,20 @@ fn a_cancelled_open_does_not_recover_from_editing_data() {
     assert!(matches!(read, Err(crate::EngineError::Cancelled)), "{read:?}");
 }
 
+/// A canceled read of the editing data of a `.ai` saved without PDF compatibility is a cancel, not
+/// editing data that can't be read.
+#[test]
+fn a_canceled_read_of_editing_data_alone_is_a_cancel() {
+    use vectorcraft_doc::cancel::{self, CancelToken};
+    let decoded = Ok(vectorcraft_testkit::ai::sample_data());
+    let read = || super::load::editing_copy_alone(&decoded, &LoadOptions::default(), Default::default(), None);
+    assert!(read().is_ok());
+    let token = CancelToken::new();
+    token.cancel();
+    let canceled = cancel::scope(&token, None, read);
+    assert!(matches!(canceled, Err(crate::EngineError::Cancelled)), "{canceled:?}");
+}
+
 #[test]
 fn a_canceled_page_read_does_not_retry_the_file() {
     use crate::EngineError;
