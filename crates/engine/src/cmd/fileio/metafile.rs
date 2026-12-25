@@ -71,9 +71,11 @@ pub(super) fn encode_flattening(
     let outs = if trims_inner_lobes() { with_raster_lobe_fallbacks(write) } else { write() }.map_err(|e| bad(C, e))?;
     let mut enc = Encoded::default();
     // The writer makes the dots of the whole document too.
-    enc.warnings.extend(super::export::uncut_strokes_warning_over(doc, &rects, false, uncut_before).map(str::to_owned));
+    let hidden = super::export::HiddenArtwork::Omitted;
+    enc.warnings.extend(super::export::uncut_strokes_warning_over(doc, &rects, hidden, uncut_before).map(str::to_owned));
     for (b, out) in boards.into_iter().zip(outs) {
         enc.files.push((Some(b), out.bytes));
+        enc.metafile_changes_look |= out.changes_look;
         for w in out.warnings {
             if !enc.warnings.contains(&w) {
                 enc.warnings.push(w);
@@ -86,6 +88,7 @@ pub(super) fn encode_flattening(
     let regions: Vec<craft_geom::Rect> = enc.files.iter().filter_map(|(b, _)| b.and_then(|b| doc.artboards.get(b))).map(|a| a.rect).collect();
     enc.warnings.extend(crate::cmd::fonts::export_overflow_warning(doc, &doc.layers, Some(&regions)));
     enc.warnings.extend(band.map(str::to_owned));
+    enc.areas = Some(regions);
     Ok(enc)
 }
 
