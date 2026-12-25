@@ -1834,6 +1834,32 @@ fn the_color_chip_opens_the_stop_a_location_scrub_moves() {
     assert_eq!(rig.app().session.selected_stop(), Some(2), "the chip selects the moved stop for its popover");
 }
 
+/// The stop popover opened on the neighbor of a stop that a Location gesture moved keeps that neighbor selected, also
+/// when another edit wrote to the gesture's preview, and the gesture's later events change nothing.
+#[test]
+fn the_popover_keeps_its_stop_after_another_edit_continues_a_location_gesture() {
+    let mut app = crate::testing::windowed(app(json!({"gradient": {"stops": four_stops()}})));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[80.0]), true);
+    let recolored = json!([
+        {"offset": 0, "color": "#ff0000"},
+        {"offset": 0.6, "color": "#404040"},
+        {"offset": 0.8, "color": "#808080"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": recolored})).unwrap();
+    assert_eq!(app.session.shown_stop(), Some(2), "the other edit keeps the gray stop where the gesture moved it");
+    gradient_stop::open_at(&mut app, 1, Anchor::Opener(egui::Rect::from_min_size(pos2(200.0, 200.0), vec2(16.0, 16.0))));
+    assert!(!app.session.in_interaction(), "opening the popover ends the preview");
+    assert!(!end_lost_location_scrub(&mut app), "the next panel pass loses no stop");
+    let mut end = EditEvents::new();
+    end.push(EditEvent::commit(GestureId::default(), Mixed::Same(Some(40.0)), Some(90.0)));
+    apply_location(&mut app, &end, true);
+    let expected = vec![(0.0, "#ff0000".to_owned()), (60.0, "#404040".to_owned()), (80.0, "#808080".to_owned()), (100.0, "#000000".to_owned())];
+    assert_eq!(stops_and_selection(&app), (expected, Some(1)), "the popover's stop stays selected");
+    assert!(app.settled_previews.is_empty(), "the gesture's end clears its record");
+}
+
 /// The eyedropper selects the stop a Location scrub is moving before sampling its color.
 #[test]
 fn the_eyedropper_samples_into_the_stop_a_location_scrub_moves() {

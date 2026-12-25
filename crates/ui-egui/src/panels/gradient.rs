@@ -746,6 +746,16 @@ pub(crate) fn retire_selected_location_scrub(app: &mut VectorcraftApp) {
     }
 }
 
+/// Discards the remaining events of a Location gesture whose written preview is no longer open, leaving the selection to
+/// the edit that ended the preview.
+pub(crate) fn retire_ended_location_scrub(app: &mut VectorcraftApp) {
+    if app.ui.gradient_panel.location_scrub.as_ref().is_some_and(|s| s.interaction.is_some() && !owns_location_interaction(s, app))
+        && let Some(s) = app.ui.gradient_panel.location_scrub.as_mut()
+    {
+        s.retired = true;
+    }
+}
+
 /// The stop the panel shows as selected among `stops`: while a Location gesture's preview is the open interaction
 /// (or the gesture has written none yet during an open interaction), the moved stop's index, or `None` if it cannot be
 /// uniquely identified. Otherwise, the stop the session shows as selected ([`vectorcraft_engine::Session::shown_stop`])
@@ -1859,6 +1869,7 @@ fn apply_location(app: &mut VectorcraftApp, events: &EditEvents<Option<f64>>, is
                         apply_event(app, event, &EditPath::Preview, &mut |_: &mut VectorcraftApp, _: &Option<f64>, _| {});
                     }
                 }
+                app.settled_previews.remove(id);
                 app.ui.gradient_panel.location_scrub = None;
             }
             continue;
@@ -1867,6 +1878,7 @@ fn apply_location(app: &mut VectorcraftApp, events: &EditEvents<Option<f64>>, is
         if end_stale_location_scrub(app, event, &stops) {
             if let EditEvent::Commit { id, .. } | EditEvent::Cancel { id, .. } = event {
                 crate::edits::forget_preview(app, *id);
+                app.settled_previews.remove(id);
                 app.ui.gradient_panel.location_scrub = None;
             }
             continue;

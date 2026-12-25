@@ -50,7 +50,7 @@ use vectorcraft_tools::params::color_json;
 
 use crate::VectorcraftApp;
 use crate::panels::color::indicator_color;
-use crate::panels::gradient::{edit_point, edit_stop, edits_points, select_stop, shown_points};
+use crate::panels::gradient::{edit_point, edit_stop, edits_points, retire_ended_location_scrub, select_stop, shown_points};
 use crate::panels::{HeldSize, Live, active_paint, c32, held_size};
 
 /// The dialog kind of the gradient stop popover.
@@ -819,23 +819,33 @@ pub(crate) fn follow_swatch_rename(app: &VectorcraftApp, uid: u64, from: &str, t
 
 /// Selects the stop at `index` of the active gradient, as it is on show, for the popover. A preview that shows a stop as
 /// selected ends first and keeps what it shows as its own undo step, so `index` stays that stop's index and the popover's
-/// edits build on the preview; a preview that a tool drag began or joined stays open for that drag. An error means the
-/// preview could not be kept and nothing was selected.
+/// edits build on the preview; a preview that a tool drag began or joined stays open for that drag and shows this stop.
+/// An error means the preview could not be kept, and the selected stop and the shown one stay as they were.
 fn select_shown(app: &mut VectorcraftApp, index: usize) -> Result<(), String> {
+    let interaction = |app: &VectorcraftApp| app.session.active().and_then(|st| Some((st.uid, st.interaction.as_ref()?.id)));
     if app.session.previews_stop() {
+        let previewed = interaction(app);
         let gestures: Vec<_> = app.edit_previews.keys().copied().collect();
         crate::edits::settle_other_preview(app, None);
-        // The preview of an edit without a gesture, or one that another edit wrote to after its gesture.
-        if app.session.previews_stop() && !app.session.interaction_joined_by_tool() {
+        // Still open: the preview of an edit without a gesture, one that another edit wrote to after its gesture, or one
+        // whose commit failed.
+        if interaction(app) == previewed && !app.session.interaction_joined_by_tool() {
             app.session.commit_interaction().map_err(|e| e.to_string())?;
-            // The gestures that wrote to it apply no more values.
+            // The gestures that wrote to it apply no more values, and a Location gesture among them no longer selects
+            // the stop it moved.
             app.settled_previews.extend(gestures);
+            retire_ended_location_scrub(app);
             app.sync_views();
         }
     }
+    let previewing = app.session.previews_stop();
     if app.session.selected_stop() != Some(index) || app.session.shown_stop() != Some(index) {
-        // An index past the last stop selects nothing, and `selected` then finds nothing to edit.
         select_stop(app, Some(index));
+    }
+    if previewing {
+        // Selecting ended the open preview's choice of a stop. Showing this stop there keeps the popover's edits, which
+        // name it by its index in the preview, on top of what the preview moved.
+        app.session.preview_stop(Some(index));
     }
     Ok(())
 }
@@ -2731,19 +2741,26 @@ mod tests {
     /// index 2 and shows it there.
     fn app_previewing_a_moved_stop() -> VectorcraftApp {
         let mut app = app();
-        let ramp = |green: f64, blue: f64| {
-            let (green, blue) = (json!({"offset": green, "color": "#00ff00"}), json!({"offset": blue, "color": "#0000ff"}));
-            let middle = if green["offset"].as_f64() < blue["offset"].as_f64() { [green, blue] } else { [blue, green] };
-            let [second, third] = middle;
-            json!([{"offset": 0, "color": "#ffffff"}, second, third, {"offset": 1, "color": "#000000"}])
-        };
-        app.run("paint.editGradient", json!({"stops": ramp(0.5, 0.7)})).unwrap();
+        let stops = json!([
+            {"offset": 0, "color": "#ffffff"}, {"offset": 0.5, "color": "#00ff00"}, {"offset": 0.7, "color": "#0000ff"},
+            {"offset": 1, "color": "#000000"},
+        ]);
+        app.run("paint.editGradient", json!({"stops": stops})).unwrap();
         app.run("gradient.selectStop", json!({"index": 1})).unwrap();
         app.begin_interaction("Gradient").unwrap();
-        app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": ramp(0.8, 0.7)})).unwrap();
+        preview_the_moved_stop(&mut app);
+        app
+    }
+
+    /// Previews the green stop past its blue neighbor in the open interaction and shows it at index 2.
+    fn preview_the_moved_stop(app: &mut VectorcraftApp) {
+        let stops = json!([
+            {"offset": 0, "color": "#ffffff"}, {"offset": 0.7, "color": "#0000ff"}, {"offset": 0.8, "color": "#00ff00"},
+            {"offset": 1, "color": "#000000"},
+        ]);
+        app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": stops})).unwrap();
         assert!(app.session.preview_stop(Some(2)));
         assert_eq!((app.session.selected_stop(), app.session.shown_stop()), (Some(1), Some(2)), "the preview shows the moved stop");
-        app
     }
 
     /// Each stop of the active gradient as its color, opacity and location in percent.
@@ -2833,6 +2850,34 @@ mod tests {
         let faded = [("#ffffff", 1.0, 0.0), ("#0000ff", 0.25, 70.0), ("#00ff00", 1.0, 80.0), ("#000000", 1.0, 100.0)];
         assert_eq!(listed(&app), listed_as(faded), "the blue stop takes the opacity and the green stop stays moved");
         assert_eq!(app.session.selected_stop(), Some(1));
+    }
+
+    /// Opening the popover does not end a preview that a tool drag has joined: the drag keeps it, and the popover opens
+    /// on the stop it shows. An edit there goes to that stop and keeps the preview's move.
+    #[test]
+    fn opening_the_popover_leaves_a_preview_a_tool_drag_joined_open() {
+        use vectorcraft_engine::ViewInfo;
+        use vectorcraft_engine::tools::{PointerEvent, PointerKind};
+
+        let mut app = app_previewing_a_moved_stop();
+        let view = ViewInfo::default();
+        app.session.select_tool("selection", view).unwrap();
+        app.session.pointer(&PointerEvent::new(PointerKind::Down, 150.0, 120.0), view).unwrap();
+        app.session.pointer(&PointerEvent::new(PointerKind::Drag, 165.0, 125.0), view).unwrap();
+        preview_the_moved_stop(&mut app);
+        assert!(app.session.interaction_joined_by_tool(), "the tool drag joins the preview");
+        let undo = app.session.active().unwrap().history.undo.len();
+        open_at(&mut app, 2, opener());
+        assert!(is_open(&app));
+        assert!(app.session.interaction_joined_by_tool(), "the drag's preview stays open");
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo, "opening the popover adds no undo step");
+        assert_eq!((app.session.selected_stop(), app.session.shown_stop()), (Some(2), Some(2)), "the shown stop is the selected one");
+
+        let ctx = ctx(&app);
+        file_fields(&app, PopoverFields { opacity: Some(25.0), ..Default::default() });
+        host::pump(&mut app, &ctx);
+        let faded = [("#ffffff", 1.0, 0.0), ("#0000ff", 1.0, 70.0), ("#00ff00", 0.25, 80.0), ("#000000", 1.0, 100.0)];
+        assert_eq!(listed(&app), listed_as(faded), "the moved green stop takes the opacity");
     }
 
     /// The Color Picker opened from the popover starts at the color of the stop a preview moved, and its OK recolors
