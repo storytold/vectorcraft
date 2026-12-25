@@ -17,21 +17,28 @@ use vectorcraft_color::Color;
 use vectorcraft_color::cms::PROCESS_PLATES;
 use vectorcraft_doc::live::{GradientMesh, H_DOWN, H_LEFT, H_RIGHT, H_UP, MeshPoint};
 
-use super::obj::V;
-
-/// The most patches read from one mesh (files users sent have up to 97 × 72).
-const MAX_PATCHES: usize = 16_384;
-/// The most points kept from one mesh: a patch with anchors on its edges is cut into cells, up to
-/// 34 × 34 points, so the patch cap alone doesn't bound them.
-const MAX_POINTS: usize = MAX_PATCHES * 16;
+use super::obj::{Names, V};
 
 /// The largest grid `/Size` read as one mesh, a side.
-pub(crate) const MAX_SIDE: usize = 128;
+pub(crate) const MAX_SIDE: usize = 256;
+/// The most patches read from one mesh: the largest grid's (files users sent have up to 97 × 72).
+const MAX_PATCHES: usize = MAX_SIDE * MAX_SIDE;
+/// The most patches of a mesh that don't make one grid ([`MeshReader::one_mesh`]) that come in as
+/// separate meshes.
+pub(super) const MAX_SEPARATE: usize = 16_384;
+/// The most points kept from one mesh, four for each patch of the largest grid: a patch with
+/// anchors on its edges is cut into cells, up to 34 × 34 points, so the patch cap alone doesn't
+/// bound them.
+const MAX_POINTS: usize = MAX_PATCHES * 4;
+
 /// The most inks of an `/NChannel` colour space read.
 const MAX_INKS: usize = 32;
 /// The most rows or columns a mesh stitched from its patches may have once the lines through the
 /// anchors on its patches' edges are added.
-const MAX_LINES: usize = 256;
+const MAX_LINES: usize = MAX_SIDE;
+/// How far apart the colors, a channel, or the opacities two patches give a point they share may
+/// be: half an 8-bit step, which covers rounding in the file.
+const SHARED_TOLERANCE: f32 = 0.5 / 255.0;
 
 /// A patch as read: its place in the grid (`/P`), its corners and the anchors on its edges.
 #[derive(Debug, Clone)]
@@ -47,8 +54,8 @@ pub(super) enum NotOne {
     /// They don't say where they are in it (no `/Size` or `/P`, or ones that don't add up): read
     /// as separate patches, as files that don't say are.
     Unplaced,
-    /// They fill the grid but don't join up (corners or edge anchors that don't meet, or more
-    /// lines than are kept).
+    /// They fill the grid but don't join up (corners or edge anchors that don't meet, or that meet
+    /// in different colors or opacities, or more lines than are kept).
     Unjoined,
 }
 
@@ -81,20 +88,21 @@ struct Ink {
 }
 
 impl Ink {
-    /// The ink in the form [`ink`] reads.
-    fn read(a: &[V]) -> Option<Ink> {
+    /// The ink in the form [`ink`] reads, colored as `names` has it.
+    fn read(a: &[V], names: &Names) -> Option<Ink> {
         let name = a.iter().find(|v| matches!(v, V::Str(_))).and_then(V::text).unwrap_or_default();
         let spot = match a.last().and_then(V::text).as_deref() {
             Some("Spot") => true,
             Some("Process") => false,
             _ => !PROCESS_PLATES.contains(&name.as_str()),
         };
-        Some(Ink { color: ink(a)?, name, spot })
+        Some(Ink { color: ink(a, names)?, name, spot })
     }
 }
 
 impl Space {
-    fn read(value: Option<&V>) -> Space {
+    /// The space `value` gives, the inks it names colored as `names` has them ([`ink`]).
+    fn read(value: Option<&V>, names: &Names) -> Space {
         match value {
             Some(v @ (V::Name(_) | V::Str(_))) => match v.text().as_deref() {
                 Some("DeviceGray") => Space::Gray,
@@ -103,11 +111,11 @@ impl Space {
                 _ => Space::Other,
             },
             Some(V::Arr(a)) => match a.last().and_then(V::text).as_deref() {
-                Some("Process" | "Spot") => Ink::read(a).map_or(Space::Other, |i| Space::Inks(vec![i])),
+                Some("Process" | "Spot") => Ink::read(a, names).map_or(Space::Other, |i| Space::Inks(vec![i])),
                 Some("NChannel") => {
                     let inks: Vec<&Vec<V>> = a.iter().filter_map(|v| if let V::Arr(i) = v { Some(i) } else { None }).collect();
                     let count = a.len().checked_sub(2).and_then(|i| a.get(i)).and_then(V::num);
-                    let read: Option<Vec<Ink>> = inks.iter().map(|i| Ink::read(i)).collect();
+                    let read: Option<Vec<Ink>> = inks.iter().map(|i| Ink::read(i, names)).collect();
                     match read {
                         Some(read) if !read.is_empty() && read.len() <= MAX_INKS && count == Some(read.len() as f64) => Space::Inks(read),
                         _ => Space::Other,
@@ -180,12 +188,14 @@ impl Space {
 }
 
 /// A named colour or ink's full colour: `[c m y k /DeviceCMYK (name) /kind]` or `[r g b /DeviceRGB …]`.
-pub(super) fn ink(a: &[V]) -> Option<Color> {
+/// The RGB form has no CMYK values, so it takes the CMYK color `names` keeps for the name, which the
+/// swatch and the art of that name have too.
+pub(super) fn ink(a: &[V], names: &Names) -> Option<Color> {
     let at = a.iter().position(|v| matches!(v, V::Name(_)))?;
     let nums: Vec<f32> = a.get(..at)?.iter().map(|v| v.num().filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0) as f32)).collect::<Option<_>>()?;
     match (a.get(at).and_then(V::text).as_deref(), nums.as_slice()) {
         (Some("DeviceCMYK"), &[c, m, y, k]) => Some(Color::cmyk(c, m, y, k)),
-        (Some("DeviceRGB"), &[r, g, b]) => Some(Color::rgb(r, g, b)),
+        (Some("DeviceRGB"), &[r, g, b]) => Some(a.get(at + 1).and_then(|name| names.ink(name)).unwrap_or(Color::rgb(r, g, b))),
         _ => None,
     }
 }
@@ -229,13 +239,18 @@ pub(super) struct MeshReader {
 }
 
 impl MeshReader {
-    /// `value /key X#`; `to_doc`: art space → the document.
+    /// [`Self::entry_in`] outside a document: an ink keeps the color its own entry gives.
     pub fn entry(&mut self, vals: &[V], to_doc: Affine) {
+        self.entry_in(vals, to_doc, &Names::default());
+    }
+
+    /// `value /key X#`; `to_doc`: art space → the document; `names`: the document's named colors.
+    pub fn entry_in(&mut self, vals: &[V], to_doc: Affine, names: &Names) {
         let Some(at) = vals.iter().rposition(|v| matches!(v, V::Name(_))) else { return };
         let key = vals.get(at).and_then(V::text).unwrap_or_default();
         let value = at.checked_sub(1).and_then(|i| vals.get(i));
         match key.as_str() {
-            "CS" => (self.space, self.noted) = (Space::read(value), 0),
+            "CS" => (self.space, self.noted) = (Space::read(value, names), 0),
             "Type" => self.kind = value.and_then(V::text),
             "Size" => self.size = pair(value),
             "P" => self.at = pair(value),
@@ -274,15 +289,15 @@ impl MeshReader {
                 let corners = std::mem::take(&mut self.corners);
                 let anchors = std::mem::take(&mut self.anchors);
                 let at = self.at.take();
-                if let Some(c) = self.read_corners(&corners, to_doc)
-                    && self.cells.len() < MAX_PATCHES
-                {
-                    self.cells.push(Cell { at, corners: c, anchors: anchors.clone() });
-                }
                 match self.patch(&corners, &anchors, to_doc) {
                     Some(m) if self.patches.len() < MAX_PATCHES && self.points + m.points.len() <= MAX_POINTS => {
                         self.points += m.points.len();
                         self.patches.push(m);
+                        // A patch past the caps leaves no cell: its anchors would take memory for a
+                        // mesh that isn't read.
+                        if let Some(corners) = self.read_corners(&corners, to_doc) {
+                            self.cells.push(Cell { at, corners, anchors });
+                        }
                     }
                     _ => self.unread = true,
                 }
@@ -436,8 +451,22 @@ fn union(a: &[f64], b: &[f64]) -> Vec<f64> {
     c
 }
 
+/// Whether two patches give a point they share one color: in the same model, each channel within
+/// [`SHARED_TOLERANCE`]. A patch mixes its colors by their models, so a color that looks the same in
+/// another model is another color.
+fn same_color(a: &Color, b: &Color) -> bool {
+    let near = |x: &[f32], y: &[f32]| x.iter().zip(y).all(|(x, y)| (x - y).abs() <= SHARED_TOLERANCE);
+    match (a, b) {
+        (Color::Gray { k }, Color::Gray { k: k2 }) => near(&[*k], &[*k2]),
+        (Color::Rgb { r, g, b }, Color::Rgb { r: r2, g: g2, b: b2 }) => near(&[*r, *g, *b], &[*r2, *g2, *b2]),
+        (Color::Cmyk { c, m, y, k }, Color::Cmyk { c: c2, m: m2, y: y2, k: k2 }) => near(&[*c, *m, *y, *k], &[*c2, *m2, *y2, *k2]),
+        _ => a == b,
+    }
+}
+
 /// The patches `cells`, each at `at` (row, column) of a `rows` × `cols` grid, as one mesh; `None`
-/// when their shared points don't meet, a value isn't finite, or the mesh would be too large.
+/// when their shared points don't meet or differ in color or opacity (a mesh point has one of
+/// each), a value isn't finite, or the mesh would be too large.
 fn stitch(cells: &[Cell], at: &[(usize, usize)], rows: usize, cols: usize) -> Option<GradientMesh> {
     // The cuts each row and column of patches takes: those of every patch in it.
     let (mut col_cuts, mut row_cuts) = (vec![vec![0.0, 1.0]; cols], vec![vec![0.0, 1.0]; rows]);
@@ -476,8 +505,12 @@ fn stitch(cells: &[Cell], at: &[(usize, usize)], rows: usize, cols: usize) -> Op
             match slot {
                 None => *slot = Some(q),
                 Some(had) => {
-                    // A point two patches share: where both have it.
-                    if (had.p - q.p).hypot() > 1e-6 * (1.0 + had.p.to_vec2().hypot()) {
+                    // A point two patches share: where both have it, in the color and opacity both
+                    // give it.
+                    if (had.p - q.p).hypot() > 1e-6 * (1.0 + had.p.to_vec2().hypot())
+                        || !same_color(&had.color, &q.color)
+                        || (had.opacity - q.opacity).abs() > SHARED_TOLERANCE
+                    {
                         return None;
                     }
                     // Its handles towards each side come from the patch on that side.
@@ -800,10 +833,10 @@ mod tests {
             patch(&mut reader, &[0.5, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0]);
         }
         assert!(reader.unread && reader.patches.len() == MAX_PATCHES);
-        // Patches cut into cells count by their points.
+        // Patches cut into cells count by their points, and one past the cap is not kept.
         let mut reader = MeshReader { points: MAX_POINTS - 3, ..MeshReader::default() };
         patch(&mut reader, &[0.5, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0]);
-        assert!(reader.unread && reader.patches.is_empty());
+        assert!(reader.unread && reader.patches.is_empty() && reader.cells.is_empty());
         // NaN passes `clamp`: a non-finite opacity or colour leaves the patch unread.
         for bad in [[0.5, f64::NAN], [f64::INFINITY, 1.0]] {
             let mut reader = MeshReader::default();
@@ -880,6 +913,14 @@ mod tests {
             let at: Vec<(usize, usize)> = (0..n).map(|i| (0, i)).collect();
             assert_eq!(stitch(&r.cells, &at, 1, n).is_some(), kept, "{n} columns");
         }
+    }
+
+    /// A mesh of the largest `/Size` comes in as one mesh; a larger one as separate patches.
+    #[test]
+    fn a_mesh_of_the_largest_size_is_one_mesh() {
+        let mesh = Grid::new(256, 1).read([256.0, 1.0]).one_mesh().unwrap();
+        assert_eq!((mesh.rows, mesh.cols), (1, 256));
+        assert_eq!(Grid::new(257, 1).read([257.0, 1.0]).one_mesh(), Err(NotOne::Unplaced));
     }
 
     /// A 2 × 2 mesh comes in as one mesh of 9 shared points, each where the patches put it, with
@@ -991,6 +1032,25 @@ mod tests {
             c.corners[0].0 = Point::new(10.0, 1.0);
         }
         assert_eq!(r.one_mesh().unwrap_err(), NotOne::Unjoined);
+    }
+
+    /// Patches that give a point they share different colors, color models or opacities stay
+    /// separate, each with its own; a difference as small as rounding in the file joins.
+    #[test]
+    fn patches_that_meet_in_different_colors_or_opacities_stay_separate() {
+        // The second patch's first corner is the first one's fourth: gray 0.75, opaque.
+        let with = |color: Color, opacity: f32| {
+            let mut r = Grid::new(2, 1).read([2.0, 1.0]);
+            let corner = &mut r.cells[1].corners[0];
+            assert_eq!((corner.3, corner.4), (Color::gray(0.75), 1.0));
+            (corner.3, corner.4) = (color, opacity);
+            r.one_mesh()
+        };
+        for (color, opacity) in [(Color::gray(0.0), 1.0), (Color::cmyk(0.0, 0.0, 0.0, 0.75), 1.0), (Color::gray(0.75), 0.5)] {
+            assert_eq!(with(color, opacity).unwrap_err(), NotOne::Unjoined, "{color:?} at {opacity}");
+        }
+        let mesh = with(Color::gray(0.7501), 0.9999).unwrap();
+        assert_eq!((mesh.rows, mesh.cols), (1, 2));
     }
 
     fn nums(v: &[f64]) -> V {

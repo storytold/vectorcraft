@@ -337,7 +337,7 @@ fn report() -> String {
     let sizes: Vec<u32> = std::env::var("TRACE_QUALITY_MP")
         .unwrap_or_else(|_| "1,4,16".into())
         .split(',')
-        .filter_map(|s| s.trim().parse::<f64>().ok())
+        .map(|s| s.trim().parse::<f64>().expect("TRACE_QUALITY_MP holds numbers"))
         .map(|mp| (mp.sqrt() * 1024.0).round() as u32)
         .collect();
     let (photo, badge) = (inputs.iter().find(|i| i.name == "photo-like").unwrap(), inputs.iter().find(|i| i.name == "four-colour badge").unwrap());
@@ -360,9 +360,11 @@ fn report() -> String {
 fn quality_report() {
     // One ignored test owns the allocator's cost measurements. Selecting this class
     // here avoids a second ignored test allocating concurrently with those measurements.
+    // test-lint: allow env-gate-unset a report run by hand, which picks the class to measure with it
     if std::env::var("TRACE_QUALITY_CLASS").as_deref() == Ok("centre-lines") {
         let md = centre_lines::report();
         println!("{md}");
+        // test-lint: allow env-gate-unset a report run by hand; the variable names the file to write it to
         if let Ok(path) = std::env::var("TRACE_QUALITY_REPORT") {
             std::fs::write(path, md).unwrap();
         }
@@ -379,6 +381,7 @@ fn quality_report() {
             assert_eq!(found, 0, "{name} with Gradients on {} at {size} px, {variant:?}", input.name);
         }
     }
+    // test-lint: allow env-gate-unset a report run by hand; the variable names the file to write it to
     if let Ok(path) = std::env::var("TRACE_QUALITY_REPORT") {
         std::fs::write(path, md).unwrap();
     }

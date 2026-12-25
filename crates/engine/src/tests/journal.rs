@@ -90,6 +90,7 @@ fn recorded_actions_leave_out_the_artboard_the_app_passes() {
     for (id, p) in &steps {
         s.execute(id, p).unwrap();
     }
+    assert_eq!(s.journal.since(start).len(), 8, "{:?}", s.journal.since(start));
     assert!(s.journal.since(start).iter().all(|(_, p)| p["artboard"] == json!(1)), "the journal keeps it: {:?}", s.journal.since(start));
     let action = s.journal_for_action(start);
     assert_eq!(action.len(), steps.len());
@@ -1308,6 +1309,30 @@ fn artboard_switch_orientation_records_whether_locked_art_goes_along() {
     t.execute("artboard.switchOrientation", &json!({"scaleArt": true, "lockedAndHidden": false})).unwrap();
     assert_eq!(t.journal.last().unwrap().1["lockedAndHidden"], json!(false));
     assert!(t.execute("artboard.switchOrientation", &json!({"strokes": "yes"})).is_err());
+}
+
+/// `artboard.convertToArtboards` records the offset it used, so a replay makes the same artboards whatever the
+/// preference is then. A step saved without one plays back at the object's bounds.
+#[test]
+fn convert_to_artboards_records_its_offset() {
+    let drawn = |offset: f64| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 200, "created": null})).unwrap();
+        s.prefs.convert_to_artboards_offset = offset;
+        s.execute("shape.rectangle", &json!({"x": 1000, "y": 0, "width": 100, "height": 50})).unwrap();
+        s
+    };
+    let mut s = drawn(12.0);
+    s.execute("artboard.convertToArtboards", &json!({})).unwrap();
+    assert_eq!(s.journal.last().unwrap().1["offset"], json!(12.0));
+    let r = replayed(&s);
+    assert_eq!(r.prefs.convert_to_artboards_offset, 0.0);
+    assert_eq!(documents(&r), documents(&s));
+
+    let mut older = drawn(12.0);
+    older.set_replaying(true);
+    older.execute("artboard.convertToArtboards", &json!({})).unwrap();
+    assert_eq!(older.doc().unwrap().doc.artboards[1].rect, craft_geom::Rect::new(1000.0, 0.0, 1100.0, 50.0));
 }
 
 /// Every open document of `s`, as JSON.
@@ -2610,6 +2635,32 @@ fn a_move_drag_is_named_for_whether_it_copied() {
         s.commit_interaction().unwrap();
         assert_eq!(last(&s).as_deref(), Some(label), "begun as {begin}, copy: {copy}");
     }
+}
+
+/// The same for a drag of a ruler guide, and of an object with the Perspective Selection tool.
+#[test]
+fn a_guide_or_perspective_drag_is_named_for_whether_it_copied() {
+    fn check(s: &mut Session, cmd: &str, params: &Value, names: [&str; 2]) {
+        let [moved, copied] = names;
+        for (begin, copy, label) in [(moved, true, copied), (copied, false, moved), (moved, false, moved), (copied, true, copied)] {
+            let steps = s.doc().unwrap().history.undo.len();
+            let mut params = params.clone();
+            params["copy"] = json!(copy);
+            s.begin_interaction(begin).unwrap();
+            s.preview(cmd, &params).unwrap();
+            s.commit_interaction().unwrap();
+            let undo = &s.doc().unwrap().history.undo;
+            assert_eq!((undo.len(), undo.last().unwrap().label.as_str()), (steps + 1, label), "{cmd} begun as {begin}, copy: {copy}");
+        }
+    }
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    s.execute("guide.add", &json!({"vertical": true, "pos": 100})).unwrap();
+    s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
+    check(&mut s, "guide.move", &json!({"dx": 5, "dy": 0}), ["Move Guide", "Copy Guide"]);
+
+    let (mut s, _) = super::persp_select::persp_session();
+    check(&mut s, "perspective.move", &json!({"from": [480, 410], "to": [500, 415]}), ["Move in Perspective", "Copy in Perspective"]);
 }
 
 /// An interaction begun as "Width Point" or "Copy Width Point" names its undo step for the

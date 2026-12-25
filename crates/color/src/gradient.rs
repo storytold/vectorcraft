@@ -768,6 +768,11 @@ impl Gradient {
     /// (`None` on the stops in between), and each stop of a Perceptual or hue curve in between
     /// with the index of the stop before it and its mix position.
     fn expanded_with_stops(&self) -> impl Iterator<Item = CurveStop> + '_ {
+        self.expanded_mixed(move |a, b, v| self.method.mix(a, b, v))
+    }
+    /// [`Self::expanded_with_stops`], with `mix` giving the colors in between two stops of
+    /// different colors.
+    fn expanded_mixed<'a>(&'a self, mix: impl Fn(&Color, &Color, f32) -> Color + Copy + 'a) -> impl Iterator<Item = CurveStop> + 'a {
         // Direct interpolation matches `sample` only for strictly increasing offsets.
         let increasing = self.stops.windows(2).all(|w| w[0].offset < w[1].offset);
         // Otherwise (repeated or unsorted offsets) each midpoint is looked up as `sample` would
@@ -775,7 +780,7 @@ impl Gradient {
         let reach = if increasing || !self.method.is_classic() { None } else { Some(StopReach::new(&self.stops)) };
         // Two stops of the same color mix to that color, as it is: a mix through display RGB or
         // OKLab would change its model or round its numbers.
-        let mix = move |a: &Color, b: &Color, v| if a == b { *a } else { self.method.mix(a, b, v) };
+        let mix = move |a: &Color, b: &Color, v| if a == b { *a } else { mix(a, b, v) };
         self.stops.iter().enumerate().flat_map(move |(i, s)| {
             let next = self.stops.get(i + 1);
             let off_centre = (s.midpoint - 0.5).abs() > 1e-3;
@@ -978,8 +983,8 @@ impl Gradient {
     pub fn span(&self, from: f32, to: f32) -> Gradient {
         self.span_mixed(from, to, &|a, b, v| self.method.mix(a, b, v))
     }
-    /// [`Self::span`] for ink planes: where an end is between two CMYK or two gray stops of a
-    /// Classic gradient, its color keeps the amounts of ink the gradient has there.
+    /// [`Self::span`] for ink planes: where an end or a midpoint is between two CMYK or two gray
+    /// stops of a Classic gradient, its color keeps the amounts of ink the gradient has there.
     pub fn span_in_inks(&self, from: f32, to: f32) -> Gradient {
         self.span_mixed(from, to, &|a, b, v| match (a, b) {
             (Color::Cmyk { .. }, Color::Cmyk { .. }) | (Color::Gray { .. }, Color::Gray { .. }) if self.method.is_classic() => {
@@ -988,7 +993,8 @@ impl Gradient {
             _ => self.method.mix(a, b, v),
         })
     }
-    /// [`Self::span`], with `mix` giving the colors at its ends that are between two stops.
+    /// [`Self::span`], with `mix` giving the colors at its ends and midpoints that are between two
+    /// stops.
     fn span_mixed(&self, from: f32, to: f32, mix: &dyn Fn(&Color, &Color, f32) -> Color) -> Gradient {
         if to < from {
             let mut g = self.span_mixed(to, from, mix);
@@ -1013,7 +1019,7 @@ impl Gradient {
             copied(offset, color, opacity, source)
         };
         let d = to - from;
-        let expanded: Vec<_> = self.expanded_with_stops().collect();
+        let expanded: Vec<_> = self.expanded_mixed(mix).collect();
         // Where stops share the offset `from` (a sharp step, as where the runs of a repeating
         // gradient meet), the piece starts with the color after the step; sampling gives the one
         // before it.
@@ -1558,6 +1564,29 @@ impl GradientGeom {
             geom.transform(frame, GradientKind::Linear);
             (fan(frame, r, from, to), geom)
         }))
+    }
+
+    /// The linear gradient closest to a file's shading between two circles (center and radius, the
+    /// start circle first) on a narrow cone, for one that extends (`extend`: before the start, past
+    /// the end) past the smaller circle, on to the tip of the cone. A radial gradient's focal point
+    /// stays inside its extent, so it would give that tip the color of the larger circle. This one
+    /// runs between the points where the circles' trailing edges cross the line through their
+    /// centers: on that line its colors are the shading's, and away from it they are the further
+    /// off the wider the cone. `None` for any other shading, among them one that doesn't extend
+    /// past its end circle and has the smaller circle at its start: inside the end circle it shows
+    /// the circles' leading edges.
+    pub fn along_cone(start: (Point, f64), end: (Point, f64), extend: [bool; 2]) -> Option<GradientGeom> {
+        // The most the radii may differ, as a part of the distance between the centers: the sides
+        // of the cone then meet at 60 degrees or less.
+        const NARROW: f64 = 0.5;
+        let ((c0, r0), (c1, r1)) = (start, end);
+        let tip = extend[1] && (r0 > r1 || extend[0]);
+        let d = (c1 - c0).hypot();
+        if !tip || r0.min(r1) <= 1e-9 || !d.is_finite() || d < 1e-9 || (r1 - r0).abs() > d * NARROW {
+            return None;
+        }
+        let u = (c1 - c0) / d;
+        Some(GradientGeom { start: c0 - u * r0, end: c1 - u * r1, aspect: 1.0, focal: None })
     }
 
     /// The map that squashes a radial gradient's circle (centre `start`, radius the vector's
