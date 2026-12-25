@@ -1833,6 +1833,26 @@ pub fn open_template(s: &mut Session, name: &str, bytes: &[u8], path: Option<&st
     Ok(reply)
 }
 
+/// The native document `bytes`, which something other than a file holds (a library), as a new
+/// active document called `title`, without a file of its own and without unsaved changes →
+/// [`open_bytes`]'s result.
+pub(crate) fn open_stored(s: &mut Session, title: &str, bytes: &[u8]) -> Result<Value> {
+    let opts = LoadOptions::default();
+    let mut loaded = load_with("Stored.vectorcraft", bytes, &opts)?;
+    if loaded.format.id != "vectorcraft" {
+        return Err(err("not a VectorCraft document"));
+    }
+    loaded.doc.template = false;
+    loaded.doc.title = title.to_string();
+    loaded.doc.metadata.title = None;
+    let base = crate::cmd::links::LinkBase::file(None);
+    let links = crate::cmd::links::resolve(&mut loaded.doc, base, s.prefs.update_links == "automatically", s.prefs.low_res_proxy_eps);
+    vectorcraft_doc::cancel::check()?;
+    loaded.clear_resolved_link_warnings();
+    finish_type(&mut loaded, None, false)?;
+    open_loaded(s, loaded, links, None, &opts, false, false)
+}
+
 /// Make a loaded file the new active document; `links` is what became of its linked files, `opts`
 /// are the options it was read with, and `policy_changed` says whether the color management
 /// policies changed it (it then opens with unsaved changes).
@@ -1851,6 +1871,7 @@ fn open_loaded(
         warnings,
         restored,
         converted,
+        preview_only,
         native_pdf_compatible,
         native_has_preview,
         svg_physical_size,
@@ -1940,6 +1961,7 @@ fn open_loaded(
     st.import_losses = losses;
     st.links_from = read_from;
     st.opened_text_as = text_as;
+    st.preview_only = preview_only;
     // Pages opened as links show the file's own text, and a PDF part that can't be read may leave
     // the editor's copy alone.
     st.opened_from_pdf_content = format.id == "pdf" && !restored && !editing_data && !editor_copy && !opts.link_pages;
@@ -2072,11 +2094,13 @@ pub(crate) fn is_raster_image(bytes: &[u8]) -> bool {
 /// Decode an image's header (and, for formats stored as PNG, its pixels). CMYK TIFFs are kept as
 /// they are, with their ink amounts ([`ImageBlob::cmyk`]), except that ones storing one plane per
 /// ink are written again with their inks together ([`vectorcraft_doc::cmyk::stored_cmyk_tiff`]);
-/// CMYK TIFFs with an alpha channel, which the decoder can't read, become RGBA in the active color
-/// settings' CMYK, whichever of their extra channels is the alpha
-/// ([`vectorcraft_doc::cmyk::extra_samples_tiff_rgba`]). Opaque CMYK PSD/PSB merged images retain
-/// 8- or 16-bit inks and their CMYK ICC profile as TIFF, within the native CMYK pixel and allocation limits;
-/// other CMYK composites use the RGBA decoder's allocation limit ([`psdread`]).
+/// CMYK TIFFs with an alpha channel, which the decoder can't read, become RGBA through the CMYK
+/// profile they embed or, without a usable one, the active color settings' CMYK, whichever of their
+/// extra channels is the alpha ([`vectorcraft_doc::cmyk::extra_samples_tiff_srgb`]). Opaque CMYK
+/// PSD/PSB merged images retain 8- or 16-bit inks and their CMYK ICC profile as TIFF, within the
+/// native CMYK pixel and allocation limits; other CMYK composites use the RGBA decoder's allocation
+/// limit and convert as those TIFFs do, and RGB ones keep the RGB ICC profile their file embeds
+/// ([`psdread::decode_tagged`]).
 /// 1-bit TIFFs compressed with CCITT Group 3, which the decoder can't read either, become RGBA
 /// too ([`vectorcraft_doc::cmyk::group3_tiff_rgba`]).
 /// Grayscale TIFFs with an alpha channel or other extra channels, which the decoder can't read
@@ -2139,8 +2163,8 @@ fn read_raster(bytes: &[u8], shared: Option<&std::sync::Arc<Vec<u8>>>) -> Result
             img.clip = clip;
             return Ok(img);
         }
-        let cms = vectorcraft_color::cms::active();
-        let mut img = as_png(psdread::decode(bytes, MAX_RASTER_ALLOC, |c| cms.cmyk_to_srgb(c, false)).map_err(err)?, None, ppi)?;
+        let (img, icc) = psdread::decode_tagged(bytes, MAX_RASTER_ALLOC).map_err(err)?;
+        let mut img = samples_png(img.into(), icc, ppi)?;
         img.note = psdread::is_multichannel(bytes).then(|| psdread::MULTICHANNEL_NOTE.into());
         return Ok(png_with_clip(img, psdread::clipping_path(bytes)));
     }
@@ -2195,10 +2219,7 @@ fn read_raster(bytes: &[u8], shared: Option<&std::sync::Arc<Vec<u8>>>) -> Result
         let size = vectorcraft_doc::header_size(bytes).ok_or_else(|| err("the image's size can't be read"))?;
         return stored(kept, f.mime, size, ppi);
     }
-    let extra_samples = || {
-        let cms = vectorcraft_color::cms::active();
-        vectorcraft_doc::cmyk::extra_samples_tiff_rgba(bytes, |c| cms.cmyk_to_srgb(c, false))
-    };
+    let extra_samples = || vectorcraft_doc::cmyk::extra_samples_tiff_srgb(bytes);
     // The ICC profile of the samples the image decoder reads; the other readers give sRGB pixels.
     let mut icc = None;
     let mut img = match (f.id == "tiff").then(extra_samples).transpose().map_err(err)?.flatten() {

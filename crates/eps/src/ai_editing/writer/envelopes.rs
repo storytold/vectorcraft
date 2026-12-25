@@ -376,6 +376,7 @@ impl Writer<'_> {
         let start = self.body.len();
         let (state, gs, charges, bound, assets) = (self.state, self.gs, self.charges(), self.bound.len(), self.asset_order.len());
         let (outlined, texts, warnings) = (self.outlined, self.texts.written(), self.warnings.len());
+        let typed = self.typed_definitions;
         self.nest += 1;
         self.hidden += 1;
         let flat = std::mem::replace(&mut self.flat_gradients, true);
@@ -434,7 +435,8 @@ impl Writer<'_> {
             self.give_back(charges, &lines);
             self.bound.truncate(bound);
             self.assets_back(assets);
-            self.texts.take_back(texts);
+            self.replaced_since(charges);
+            self.texts_back(texts, typed);
             // The warnings of art written as its art again are that art's.
             if !self.left_out_since(charges) {
                 self.warnings.truncate(warnings);

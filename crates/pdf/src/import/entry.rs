@@ -55,6 +55,10 @@ pub(super) const TOO_MANY_OBJECTS: &str = "the file draws more objects than can 
 pub(super) const CLIPS_LEFT_OUT: &str =
     "the file draws more objects than can be imported: art cut by a clipping path larger than its artboard opened unclipped";
 
+/// Warning: [`MAX_KEPT_LENGTH`] parted see-through glyphs that text knockout keeps one element.
+pub(super) const GLYPHS_PARTED: &str =
+    "some see-through text kept as outlines was too long to stay one object: its glyphs may show through each other where they overlap";
+
 /// [`MAX_OBJECTS`], lowered by tests that need an import past it.
 #[cfg(not(test))]
 pub(super) fn max_objects() -> usize {
@@ -69,6 +73,27 @@ thread_local! {
 #[cfg(test)]
 pub(super) fn max_objects() -> usize {
     TEST_MAX_OBJECTS.with(std::cell::Cell::get)
+}
+
+/// The longest the outlines of the glyphs kept until they are written are together, in path elements
+/// (about 230 MB): past it they are written, and the glyphs after them are kept anew. A glyph of
+/// type has about 30, so this is some 140,000 glyphs with nothing else drawn between them.
+const MAX_KEPT_LENGTH: usize = 1 << 22;
+
+/// [`MAX_KEPT_LENGTH`], lowered by tests that need glyphs past it.
+#[cfg(not(test))]
+pub(super) fn max_kept_length() -> usize {
+    MAX_KEPT_LENGTH
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_MAX_KEPT_LENGTH: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_KEPT_LENGTH) };
+}
+
+#[cfg(test)]
+pub(super) fn max_kept_length() -> usize {
+    TEST_MAX_KEPT_LENGTH.with(std::cell::Cell::get)
 }
 
 /// The step name an import of more than one page reports through

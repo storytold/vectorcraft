@@ -45,7 +45,7 @@ fn part(r: &mut Renderer, old: &Document, d: &Document, (x, y): (f64, f64)) -> R
 /// What `step` returns from a run in which nothing changed that makes a renderer let go of the
 /// bounds it keeps: placed files read, fonts and plug-ins. Other tests can change those while
 /// `step` runs, so it runs up to 100 times.
-fn with_bounds_kept<T>(mut step: impl FnMut() -> T) -> T {
+pub(super) fn with_bounds_kept<T>(mut step: impl FnMut() -> T) -> T {
     let revisions = || (vectorcraft_doc::placed_document::reads_revision(), vectorcraft_text::layout_inputs(), crate::effects::plugin_revision());
     for _ in 0..100 {
         let before = revisions();

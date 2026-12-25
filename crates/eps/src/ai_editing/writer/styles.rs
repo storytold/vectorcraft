@@ -20,6 +20,7 @@ use vectorcraft_doc::{
     Appearance, AppearanceItem, Document, Effect, FillLayer, GraphicStyle, Knockout, Node, NodeId, NodeKind, StrokeLayer, TextObject,
 };
 
+use super::copies::long_text;
 use super::{Writer, Xy, blend_code, compound_path, hide, texts};
 use crate::ai_ops;
 use crate::ps;
@@ -1156,16 +1157,17 @@ impl Writer<'_> {
         // written before the marks: the stories of type in those masks go with the group.
         self.define_asked_symbols(n);
         let (charges, body, state, gs) = (self.charges(), self.body.len(), self.state, self.gs);
-        let (bound, assets, texts) = (self.bound.len(), self.asset_order.len(), self.texts.written());
+        let (bound, assets) = (self.bound.len(), self.asset_order.len());
+        let (texts, typed) = (self.texts.written(), self.typed_definitions);
         if self.styled_object(&pieces(n), applied, name, None) && !self.left_out_since(charges) {
             return true;
         }
         let lines = self.body.split_off(body);
         self.give_back(charges, &lines);
-        self.left_out = charges.left_out;
+        self.forget_left_out(charges);
         self.bound.truncate(bound);
         self.assets_back(assets);
-        self.texts.take_back(texts);
+        self.texts_back(texts, typed);
         (self.state, self.gs, self.block_end) = (state, gs, usize::MAX);
         self.applied_groups.remove(&n.id);
         false
@@ -1259,7 +1261,7 @@ impl Writer<'_> {
         if on_layers && type_style_reads(orig) {
             #[cfg(test)]
             TYPE_STYLES_TRIED.set(TYPE_STYLES_TRIED.get() + 1);
-            let before = self.texts.written();
+            let (before, definitions) = (self.texts.written(), self.typed_definitions);
             let typed = self.styled_type(orig.id, t);
             name = typed.as_ref().and_then(|_| self.object_style(n, orig));
             let written = match (&name, &typed) {
@@ -1267,7 +1269,7 @@ impl Writer<'_> {
                 _ => false,
             };
             if !written {
-                self.texts.take_back(before);
+                self.texts_back(before, definitions);
             }
         }
         if name.is_none() && !holds_type(n) {
@@ -1315,11 +1317,12 @@ impl Writer<'_> {
     /// a placed file with its path, folder and preview; type as the text object of its story,
     /// `typed`), its name, opacity mask and visibility variables and, for type, text variables; then
     /// `1 (name) XW`.
-    /// The look's group and the object itself are counted first ([`Self::take_objects`]), and an
-    /// image written before is checked against the limit on image data after writing: without room
-    /// for the objects or for all the image's pixels, nothing is written (false), and the object
-    /// counts neither as written with its graphic style nor as written with a brush on its stroke.
-    /// An image written as an image takes one of the reader's checks ([`Self::check_left`]).
+    /// The look's group, the object itself and in a copy of art the style's name are counted first
+    /// ([`Self::take_art`]), and an image written before is checked against the limit on image data
+    /// after writing: without room for the objects, the name or all the image's pixels, nothing is
+    /// written (false), and the object counts neither as written with its graphic style nor as written
+    /// with a brush on its stroke. An image written as an image takes one of the reader's checks
+    /// ([`Self::check_left`]).
     fn styled_object(&mut self, n: &Node, orig: &Node, name: &str, typed: Option<&StyledType>) -> bool {
         let own = match &orig.kind {
             NodeKind::Path { path, .. } => super::object_count(path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count()),
@@ -1335,7 +1338,7 @@ impl Writer<'_> {
             false
         };
         let charges = self.charges();
-        if !self.take_objects(1 + own) {
+        if !self.take_art(1 + own, long_text(name.len())) {
             return false;
         }
         let start = self.body.len();
@@ -1458,7 +1461,7 @@ impl Writer<'_> {
             self.root_entries = root_entries.flatten();
             self.instance_entries = instance_entries.flatten();
             self.blend_role = blend_role.flatten();
-            self.left_out = charges.left_out + 1;
+            (self.left_out, self.left_out_anchors) = (charges.left_out + 1, charges.left_out_anchors);
             self.warn(super::images::IMAGE_DATA);
             return false;
         }

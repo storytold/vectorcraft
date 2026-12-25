@@ -270,6 +270,12 @@ fn stretched_strokes_of_type_stay_with_it() {
     // A line that a strong stretch makes reach 16 pt past the letters, and one of its mean weight
     // less than 6 pt.
     let (show, path) = ("2 50 moveto (H) show", "2 50 moveto (H) false charpath");
+    let letter = super::tests::read(&format!("8 1 scale /Helvetica findfont 8 scalefont setfont {path} fill")).document;
+    let letter = super::tests::objects(&letter);
+    // The outline, without the point that `moveto` leaves before it.
+    let outline = letter[0].path_data().unwrap().subpaths.iter().filter(|s| s.anchors.len() > 1).flat_map(|s| &s.anchors);
+    let (left, right) = outline.fold((f64::MAX, f64::MIN), |(l, r), a| (l.min(a.p.x), r.max(a.p.x)));
+    let letter = right - left;
     for (body, want) in [
         (format!("{show} {path} 4 setlinewidth stroke"), &["text", "path"][..]),
         (format!("{path} gsave fill grestore 4 setlinewidth stroke {show}"), &["path", "path", "text"]),
@@ -281,7 +287,8 @@ fn stretched_strokes_of_type_stay_with_it() {
         // It comes in as the page draws it, not as the even stroke it is matched by.
         let words = r.document.layers[1].children().unwrap();
         let widest = words.iter().filter(|n| n.appearance.stroke().is_none()).filter_map(|n| n.geometric_bounds()).map(|b| b.width());
-        assert!(widest.fold(0.0, f64::max) > 70.0, "{body}: {words:?}");
+        let past = widest.fold(0.0, f64::max) - letter;
+        assert!((past - 2.0 * 16.0).abs() < 0.05, "{body}: {past} pt wider than the letter: {words:?}");
     }
 }
 
@@ -4676,6 +4683,12 @@ fn type_comes_from_a_text_document_whose_end_is_split_across_two_lines() {
     assert_eq!(texts[0].plain_text(), "Hi there");
 }
 
+/// The attributes that the paragraph style Heading of these tests sets, its left indent alone, where
+/// that is `left_indent`.
+fn set_by_heading(left_indent: f64) -> serde_json::Map<String, serde_json::Value> {
+    serde_json::Map::from_iter([("left_indent".to_string(), serde_json::json!(left_indent))])
+}
+
 #[test]
 fn editing_data_keeps_named_paragraph_styles_and_local_overrides() {
     let stories = [("Styled\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0), ("Plain\r", 0, (8200.0, 8160.0), (0.0, 0.0), 0.0)];
@@ -4697,9 +4710,9 @@ fn editing_data_keeps_named_paragraph_styles_and_local_overrides() {
     assert_eq!(names(&result.document), ["Back", "Spare"], "{:?}", result.warnings);
     let catalog = &result.document.para_styles;
     let heading = catalog.iter().find(|style| style.name == "Heading").expect("the named sheet is in the document catalog");
-    assert_eq!(heading.attrs["left_indent"], serde_json::json!(8.0));
-    assert_eq!(heading.attrs["space_before"], serde_json::json!(3.0));
-    assert_eq!(heading.attrs["hyphenate"], serde_json::json!(false));
+    assert_eq!(heading.attrs, set_by_heading(8.0), "Normal's attributes aren't the style's own");
+    let normal = catalog.iter().find(|style| style.name == "[Normal Paragraph Style]").expect("Normal is in the document catalog");
+    assert_eq!((&normal.attrs["space_before"], &normal.attrs["hyphenate"]), (&serde_json::json!(3.0), &serde_json::json!(false)));
     let texts = text_of(&result.document.layers[1]);
     assert_eq!(texts.len(), 2);
     assert_eq!(texts[0].para.style_name.as_deref(), Some("Heading"));
@@ -4725,7 +4738,8 @@ fn editing_data_keeps_named_character_styles_and_local_overrides() {
     let catalog = &result.document.char_styles;
     assert_eq!(catalog.iter().map(|style| style.name.as_str()).collect::<Vec<_>>(), ["[Normal Character Style]", "Title"]);
     assert_eq!(catalog[1].attrs["size"], serde_json::json!(18.0));
-    assert_eq!(catalog[1].attrs["tracking"], serde_json::json!(21.0));
+    assert_eq!(catalog[0].attrs["tracking"], serde_json::json!(21.0));
+    assert!(!catalog[1].attrs.contains_key("tracking"), "Normal's attributes aren't those of the style based on it");
     assert_eq!(catalog[1].attrs["fontAxes"], serde_json::json!({}));
     let text = text_of(&result.document.layers[1]);
     assert_eq!(text.len(), 2);
@@ -4877,7 +4891,7 @@ fn paragraph_styles_follow_the_scale_of_a_symbols_type() {
         let para = &texts[0].para;
         assert_eq!((para.left_indent, para.space_before), space, "{what}");
         let heading = d.para_styles.iter().find(|s| s.name == "Heading").expect("Heading is in the catalog");
-        assert_eq!(heading.attrs, para.style_attrs(), "{what}");
+        assert_eq!(heading.attrs, set_by_heading(para.left_indent), "{what}");
     };
     let art = native_with_text(&format!("{defs}{layers}"), &heading_document(&[(2.0, "Styled\r")]));
     let r = import(&eps(&page_square(10, 10), &art)).unwrap();
@@ -4916,25 +4930,23 @@ fn paragraph_styles_are_defined_at_the_scale_of_the_type_that_links_them() {
     let para = &texts[0].para;
     assert_eq!(para.style_name.as_deref(), Some("Heading"));
     assert_eq!((para.left_indent, para.space_before), (16.0, 6.0));
-    assert_eq!(heading(&catalog), para.style_attrs(), "the linked paragraph has no overrides");
+    assert_eq!(heading(&catalog), set_by_heading(16.0), "the linked paragraph has no overrides");
 
     let (catalog, texts) = heading_type_at_scales(&[(1.0, styled)]);
     assert_eq!((texts[0].para.left_indent, texts[0].para.space_before), (8.0, 3.0));
-    assert_eq!(heading(&catalog), texts[0].para.style_attrs());
+    assert_eq!(heading(&catalog), set_by_heading(8.0));
 
     // Type at several scales: the style takes the scale most of it has; a tie goes to scale 1.
     let (catalog, texts) = heading_type_at_scales(&[(1.0, styled), (0.5, styled), (0.5, styled)]);
     assert_eq!(texts.len(), 3);
-    assert_eq!(heading(&catalog), texts[1].para.style_attrs());
-    assert_eq!(heading(&catalog)["left_indent"], serde_json::json!(4.0));
+    assert_eq!((texts[1].para.left_indent, heading(&catalog)), (4.0, set_by_heading(4.0)));
     let (catalog, texts) = heading_type_at_scales(&[(0.5, styled), (1.0, styled)]);
-    assert_eq!(heading(&catalog), texts[1].para.style_attrs());
-    assert_eq!(heading(&catalog)["left_indent"], serde_json::json!(8.0));
+    assert_eq!((texts[1].para.left_indent, heading(&catalog)), (8.0, set_by_heading(8.0)));
 
     // Blank point type makes no text object, so its scale doesn't count.
     let (catalog, texts) = heading_type_at_scales(&[(1.0, styled), (2.0, "  \r"), (2.0, "  \r")]);
     assert_eq!(texts.len(), 1);
-    assert_eq!(heading(&catalog), texts[0].para.style_attrs());
+    assert_eq!((texts[0].para.left_indent, heading(&catalog)), (8.0, set_by_heading(8.0)));
 }
 
 /// Threaded area type holds its story's paragraphs in its first frame: the frames after it, empty,
@@ -4970,7 +4982,7 @@ fn empty_threaded_frames_do_not_set_the_scale_of_the_styles_they_do_not_hold() {
     let heading_para = texts[0].para_at(1);
     assert_eq!(heading_para.style_name.as_deref(), Some("Heading"));
     let heading = r.document.para_styles.iter().find(|s| s.name == "Heading").expect("Heading is in the catalog");
-    assert_eq!(heading.attrs, heading_para.style_attrs(), "the linked paragraph has no overrides");
+    assert_eq!((heading_para.left_indent, &heading.attrs), (8.0, &set_by_heading(8.0)), "the linked paragraph has no overrides");
 }
 
 /// The type a live envelope holds counts for the scale of the paragraph style it links, as the text
