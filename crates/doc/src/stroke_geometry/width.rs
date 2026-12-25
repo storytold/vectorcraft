@@ -118,6 +118,41 @@ pub(super) fn outline_spans(
     (out, lobes)
 }
 
+/// The outline of the two segments `segs` of a longer subpath (`closed`: a closed one), with the join
+/// the whole subpath's outline has where they meet, `at` a fraction of the subpath's length `total`
+/// (1 where a closed one closes). It stops square at the far ends of the two and keeps its inner lobes.
+pub(super) fn corner_outline(
+    segs: [PathSeg; 2],
+    (at, total): (f64, f64),
+    closed: bool,
+    width: f64,
+    profile: &WidthProfile,
+    st: &StrokeLayer,
+    tol: f64,
+) -> BezPath {
+    let ctx = Ctx { cap: LineCap::Butt, ..Ctx::new(width, profile, st, tol, false) };
+    let flat = ctx.flatten(&segs, false);
+    let mut out = BezPath::new();
+    let distances = chord_distances(&flat.pts, false);
+    let (Some(corner), Some(whole)) = (flat.seg_of.iter().position(|&seg| seg == 1), distances.last()) else { return out };
+    // Measured along the flattened pieces, so that the corner is exactly `at`, where the profile can step.
+    let before = distances[corner];
+    let span = (at - before / total, at + (whole - before) / total);
+    ctx.subpath(&mut out, &flat, &segs, (false, closed), span, Lobes::Cutoff);
+    out
+}
+
+/// Where each of the segments `segs` of a subpath (`closed`: a closed one) starts in the outline that
+/// [`corner_outline`] is part of: fractions of the length of the flattened subpath, and that length.
+pub(super) fn starts_along(segs: &[PathSeg], closed: bool, width: f64, profile: &WidthProfile, st: &StrokeLayer, tol: f64) -> (Vec<f64>, f64) {
+    let flat = Ctx::new(width, profile, st, tol, false).flatten(segs, closed);
+    let distances = chord_distances(&flat.pts, closed);
+    let total = distances.last().copied().unwrap_or_default().max(1e-12);
+    // The flattened pieces follow the segments' order.
+    let piece = |seg: usize| flat.seg_of.partition_point(|of| *of < seg);
+    ((0..segs.len()).map(|seg| distances.get(piece(seg)).map_or(1.0, |d| d / total)).collect(), total)
+}
+
 /// Left normal in y-down space (left of the direction of travel).
 pub(super) fn left(t: Vec2) -> Vec2 {
     Vec2::new(t.y, -t.x)
