@@ -115,6 +115,59 @@ fn ai_files_save_each_artboard_too_and_reopen_editable() {
     assert_eq!((d.artboards.len(), d.artboards[0].name.as_str(), objects(d)), (1, "C", 1));
 }
 
+/// The warnings of a `.ai` copy of the document with the options `p`.
+fn ai_copy_warnings(s: &mut Session, mut p: Value) -> Vec<String> {
+    p["format"] = json!("ai");
+    let r = s.execute("file.saveCopy", &p).unwrap();
+    r["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap().to_string()).collect()
+}
+
+/// A story threaded from artboard A to artboard B is type in the file of both and outlines in the
+/// file of each, which holds one of its frames: a warning says so once and names the artboards.
+#[test]
+fn a_loss_that_only_artboard_files_have_names_their_artboards() {
+    let mut s = three_boards();
+    let story = "The quick brown fox jumps over the lazy dog.";
+    let first = json!({"x": 10, "y": 50, "text": story, "size": 8, "area": {"width": 80, "height": 20}});
+    let a = s.execute("text.create", &first).unwrap()["id"].as_u64().unwrap();
+    s.execute("text.thread.add", &json!({"from": a, "rect": [210, 50, 80, 40]})).unwrap();
+    let whole = ai_copy_warnings(&mut s, json!({}));
+    let mut added = |p: Value| {
+        let mut warnings = ai_copy_warnings(&mut s, p);
+        warnings.retain(|w| !whole.contains(w));
+        warnings
+    };
+    let both = added(json!({"separateArtboards": true}));
+    assert_eq!(both.len(), 1, "{both:?}");
+    assert!(both[0].starts_with("in the files of artboards “A”, “B”: "), "{both:?}");
+    assert!(both[0].contains("written as its outlines"), "{both:?}");
+    let one = added(json!({"separateArtboards": true, "range": "2-3"}));
+    assert_eq!(one.len(), 1, "{one:?}");
+    assert!(one[0].starts_with("in the file of artboard “B”: "), "{one:?}");
+}
+
+/// What the file of the whole document already reports is not reported again for the artboards'
+/// files: neither a page's size, which names the artboard by its number, nor missing fonts, which
+/// are listed.
+#[test]
+fn artboard_files_repeat_no_warning_of_the_whole_file() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    s.execute("artboard.new", &json!({"x": 200, "y": 0, "width": 100, "height": 15_000})).unwrap();
+    for (x, font) in [(10, "Nonexistent Sans One"), (210, "Nonexistent Sans Two")] {
+        s.execute("text.create", &json!({"x": x, "y": 50, "text": "Hi", "font": font})).unwrap();
+    }
+    for pdf in [true, false] {
+        let whole = ai_copy_warnings(&mut s, json!({"pdfCompatible": pdf}));
+        assert!(whole.iter().any(|w| w.starts_with("the page of artboard 2 is ")), "{whole:?}");
+        assert!(!pdf || whole.iter().any(|w| w.contains("Nonexistent Sans One, Nonexistent Sans Two")), "{whole:?}");
+        assert_eq!(ai_copy_warnings(&mut s, json!({"pdfCompatible": pdf, "separateArtboards": true})), whole);
+    }
+    // Version 14 holds no artboard names: these are the ones artboards get by their number.
+    let whole = ai_copy_warnings(&mut s, json!({"aiVersion": "14"}));
+    assert_eq!(ai_copy_warnings(&mut s, json!({"aiVersion": "14", "separateArtboards": true})), whole);
+}
+
 #[test]
 fn a_linked_pngs_bytes_are_embedded() {
     let dir = Folder::new("include-linked");

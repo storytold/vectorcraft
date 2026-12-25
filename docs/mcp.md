@@ -20529,6 +20529,9 @@ or in `options` (`file.formatOptions {format}` lists them with their values):
   `<name>-<artboard>.<ext>` beside the file: that artboard and the art touching it, also where geometry effects such as
   Transform draw it. A layer whose own geometry effects draw on the artboard is kept whole. The result's `files` lists
   every file written, the master file first (without a path: `files: [{name, dataBase64}]`). 3 artboards give 4 files.
+  `warnings` lists the master file's warnings, then those that only the artboards' files give, naming up to three
+  artboards (`in the files of artboards “A”, “B”: …`). A warning that the master file gives is not repeated for an
+  artboard's file, also where that file gives it about another object.
   The save checks every destination before writing. If any destination is a directory, an existing read-only file, or
   one the file-access policy refuses, it leaves every file unwritten. The same check applies to EPS saves that write
   multiple files. A write that the operating system refuses later can still leave some of the files written.

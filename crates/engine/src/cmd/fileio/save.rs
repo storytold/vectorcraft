@@ -789,6 +789,77 @@ fn separate_boards(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result<V
     Ok(picked.unwrap_or_else(|| (0..n).collect()))
 }
 
+/// The notes that the artboards' own files (`separateArtboards`) give and the file of the whole
+/// document doesn't, each once with the artboards whose files give it.
+#[derive(Default)]
+struct ArtboardNotes(Vec<(String, Vec<usize>)>);
+
+impl ArtboardNotes {
+    /// The most artboards a note names; it counts the others.
+    const NAMED: usize = 3;
+
+    /// Add the notes `given` by the file of artboard `board` that `whole`, the file of the whole
+    /// document, doesn't give. The caller reports [`STROKE_OUTLINE_LOBES`] for all the files at once.
+    fn add(&mut self, board: usize, given: Vec<String>, whole: &Encoded) {
+        for text in given {
+            let text = numbered_in_document(text, board);
+            // The whole file's own note tells of names that were given: an artboard's file finds
+            // "Artboard 2" where it has artboard 1.
+            let names = text.starts_with("artboard names are left out");
+            if text == STROKE_OUTLINE_LOBES || names || whole.warnings.iter().chain(&whole.setting_notes).any(|w| covers(w, &text)) {
+                continue;
+            }
+            match self.0.iter_mut().find(|(t, _)| *t == text) {
+                Some((_, boards)) if boards.last() == Some(&board) => {}
+                Some((_, boards)) => boards.push(board),
+                None => self.0.push((text, vec![board])),
+            }
+        }
+    }
+
+    /// The notes, each naming its artboards as `doc` does.
+    fn texts(self, doc: &Document) -> impl Iterator<Item = String> {
+        self.0.into_iter().map(|(text, boards)| {
+            let name = |b: &usize| match doc.artboards.get(*b).map(|a| a.name.trim()).filter(|n| !n.is_empty()) {
+                Some(name) => format!("“{name}”"),
+                None => (b + 1).to_string(),
+            };
+            let names = boards.iter().take(Self::NAMED).map(name).collect::<Vec<_>>().join(", ");
+            match boards.len() {
+                1 => format!("in the file of artboard {names}: {text}"),
+                n if n <= Self::NAMED => format!("in the files of artboards {names}: {text}"),
+                n => format!("in the files of artboards {names} and {} more: {text}", n - Self::NAMED),
+            }
+        })
+    }
+}
+
+/// Parts of the notes that count or list what they are about: RGB colors and images in a CMYK
+/// document, placed documents and linked images written as their previews, and missing fonts.
+const COUNTING: [&[&str]; 4] =
+    [&[vectorcraft_pdf::CMYK_DOCUMENT], &["placed document", " output as "], &["linked image", " output as "], &["that aren't available"]];
+
+/// Whether `whole`, a note of the file of the whole document, says what `note` of an artboard's
+/// file says. One that counts or lists things ([`COUNTING`]) has those on every artboard, one on a
+/// large canvas has every graphic style, and one on an undistorted repeater has the group effects
+/// left out.
+fn covers(whole: &str, note: &str) -> bool {
+    use vectorcraft_render::effects::{GROUP_EFFECTS_LEFT_OUT, REPEATER_UNDISTORTED};
+    whole == note
+        || COUNTING.iter().any(|parts| parts.iter().all(|part| whole.contains(part) && note.contains(part)))
+        || (whole.starts_with("on a large canvas, no graphic styles") && note.contains("graphic styles"))
+        || (whole == REPEATER_UNDISTORTED && note == GROUP_EFFECTS_LEFT_OUT)
+}
+
+/// `note`, given by a file that holds only artboard `board` of a document, with that artboard's
+/// number in the document: a note on a page's size counts the artboards of its own file.
+fn numbered_in_document(note: String, board: usize) -> String {
+    match note.strip_prefix("the page of artboard 1 is ") {
+        Some(rest) => format!("the page of artboard {} is {rest}", board + 1),
+        None => note,
+    }
+}
+
 /// `doc` reduced to artboard `i` and the art on it (Save each artboard to a separate file):
 /// objects that touch the artboard ([`keep_on`]), in their layers; resources are kept. `drawn` is
 /// measured from `doc`.
@@ -1293,15 +1364,21 @@ impl SaveJob {
     /// Encode the file → it (and, with `separateArtboards`, a file per artboard after it), with
     /// the notes ([`Self::document_warnings`] first, then the encoder's own notes: PDF options not
     /// applied yet…, the other way around for a VectorCraft file or template, then the plan's notes
-    /// on its params, which are notes on the options).
+    /// on its params, which are notes on the options). A note that only artboards' files give names
+    /// those artboards ([`ArtboardNotes`]).
     pub fn encode(&self) -> Result<Encoded> {
         let (encoded, fallback) = with_lobe_fallback(|| -> Result<Encoded> {
             let mut enc = self.encode_one(&self.doc)?;
             let drawn = if self.boards.is_empty() { DrawnBoxes::default() } else { DrawnBoxes::of(&self.doc) };
+            let (mut lost, mut settings) = (ArtboardNotes::default(), ArtboardNotes::default());
             for &b in &self.boards {
                 let one = self.encode_one(&artboard_doc(&self.doc, b, &drawn))?;
+                lost.add(b, one.warnings, &enc);
+                settings.add(b, one.setting_notes, &enc);
                 enc.files.extend(one.files.into_iter().map(|(_, bytes)| (Some(b), bytes)));
             }
+            enc.warnings.extend(lost.texts(&self.doc));
+            enc.setting_notes.extend(settings.texts(&self.doc));
             Ok(enc)
         });
         let mut enc = encoded?;
@@ -1903,7 +1980,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             "Save Document",
             [],
             None,
-            "{path?, format?: vectorcraft|template|pdf|svg|svgz|ai|eps (default: the path's extension, else the document's own format), options?: {…the format's options, see file.formatOptions; default: as last saved}, useRememberedOptions?: bool (default true; false uses format defaults for omitted options, including native pdfCompatible: true, preview: true and compress: false), rememberCompression?: bool (VectorCraft documents and templates only, default true. With false, `compress` applies to this write and later saves use the preference unless given `compress`), svg?: {…SVG options} (an SVG save keeps hidden layers, display:none, unless hiddenLayers is false), …the SVG and PDF options given flat instead (an option given flat or in svg and in options with different values is an error), compress?: bool (native, also in options: gzip; default: the useCompression preference unless useRememberedOptions is false; warnings name an option given flat or in options that the file doesn't read: a legacy .ai reads only its own options, and other .ai files don't read outlineText, hiddenObjects, transparentImages or preserveEditing), version?: 1..6 (default: in a save in the document's current format that gives no option the format reads and leaves useRememberedOptions on, the version of the document's last save since it was opened or created, when its canvas still goes with it; otherwise 6 for a document on an infinite canvas and 5 for one on a standard canvas; lower for older VectorCraft versions; 1 and 2 are never compressed; a document on an infinite canvas can't be saved below 6), preview?: true (embed a PNG of the first artboard, at most 1024 px, for file browsers; false leaves it out), precision?: 0..9 (native: round path anchors and handles to this many decimal places, a smaller file; colors, transforms and type stay exact; default: exact, and a later save without it writes exactly again), separateArtboards?: false (native and .ai: also save each artboard of `range` to <name>-<artboard>.<ext> beside the file, holding that artboard and the art touching it; the result's files lists every file written), range?: \"1-3, 5\"|\"all\" (default; with separateArtboards), includeLinked?: false (keep linked files' own pixels, not just their previews; they stay linked), embedProfiles?: true (carry the ICC profiles loaded from files that the document is tagged with; opening the file installs them where missing), pdfCompatible?: true (native: also carry a PDF of every artboard; false omits it) | true for .ai (false: blank pages, only the native document; a .ai file's compress, default true, is its compression.compressText), modified?: Unix seconds|null (the File Info modified date, and created date when there is none, a save to a file stamps; default now, recorded in the journal so a replay matches; null: leave the dates)} → {path, format, bytes, warnings, files?: [path…] (the file and its artboards' files), linked?: [path…] (images an SVG links to)}. Save writes one artboard, except a .ai file and EPS (below): a .ai file is a PDF-compatible file of every artboard carrying the native document (preserveEditing always on; PDF options flat or in options), which document.open restores exactly, on the active artboard (the app's, else the one the document opened on; with editingData: false, the first); separateArtboards writes more files, one per artboard; an access-rule, file-type (a directory), read-only (an existing read-only file) or destination-collision failure found before writing leaves every file unchanged; a later write failure can leave earlier files written. EPS takes the options of document.exportEps: by default one file whose bounding box fits the visible art (the first artboard when no art shows), carrying the whole editable document; useArtboards: true (also when artboard, artboards or range names artboards; file.formatOptions then reports it true) makes the chosen artboard the page, drawn with its background color (without Use Artboards, only the first artboard's page when no art shows has its color), and with two or more chosen the file at the path is the central file of the visible art (again the first artboard when none shows) and each artboard is also written to <name>_<artboard>.eps beside it, holding that artboard; selectedOnly is refused; its PostScript appearance flattens transparency, as EPS requires. Without a path it writes the document's own file in its own format: a document opened from or saved as SVG/PDF/EPS saves as that again (warnings name what the format loses). A document with more than 30 bristle brush strokes saves with a warning, and so does an effect setting a lower version can't hold: a Pucker & Bloat amount past 100% either way below version 5 (saved at 100%), a Color Halftone radius outside 4 to 127 pt below version 4 (saved at 4 or 127 pt); a reply sent before a background save has written the file leaves these two out. No path known (never saved, converted from an older version, restored by Data Recovery, or another format) → {dataBase64, format, name, folder?, warnings} and the document stays modified. A document library.editGraphic opened, saved without a path, format or option, puts its art back into the library instead of a file, while the library holds the graphic (a script's save never does) → {library, kind: graphic, item, name, warnings}. Under automation read roots, a reply leaves out the document's own file outside them when no path is given (files and linked then name the files by their file names), and a suggested folder outside them; an svg or svgz save (a document whose own format is SVG or SVGZ included), and a save whose file carries the native document (vectorcraft, template, eps, ai but a version 7 file, pdf of every artboard with preserveEditing on and useArtboards not false), is refused, before any file is written, while the document links a JavaScript file outside them (svgInteractivity; a URL is not checked), or while the file would name a linked image's file outside them (images: link, preserveEditing, or an image whose pixels the document doesn't hold; a URL is not checked), also by file.saveAs and file.saveCopy. A key that no save format takes, beside the path or in options, and an unknown key inside a PDF option's object or svg, are refused. A terminal filesystem permission/read-only refusal returns READ_ONLY_LOCATION: followed by the reason; recovery-copy failures keep their original error. Non-UI callers never open a save panel",
+            "{path?, format?: vectorcraft|template|pdf|svg|svgz|ai|eps (default: the path's extension, else the document's own format), options?: {…the format's options, see file.formatOptions; default: as last saved}, useRememberedOptions?: bool (default true; false uses format defaults for omitted options, including native pdfCompatible: true, preview: true and compress: false), rememberCompression?: bool (VectorCraft documents and templates only, default true. With false, `compress` applies to this write and later saves use the preference unless given `compress`), svg?: {…SVG options} (an SVG save keeps hidden layers, display:none, unless hiddenLayers is false), …the SVG and PDF options given flat instead (an option given flat or in svg and in options with different values is an error), compress?: bool (native, also in options: gzip; default: the useCompression preference unless useRememberedOptions is false; warnings name an option given flat or in options that the file doesn't read: a legacy .ai reads only its own options, and other .ai files don't read outlineText, hiddenObjects, transparentImages or preserveEditing), version?: 1..6 (default: in a save in the document's current format that gives no option the format reads and leaves useRememberedOptions on, the version of the document's last save since it was opened or created, when its canvas still goes with it; otherwise 6 for a document on an infinite canvas and 5 for one on a standard canvas; lower for older VectorCraft versions; 1 and 2 are never compressed; a document on an infinite canvas can't be saved below 6), preview?: true (embed a PNG of the first artboard, at most 1024 px, for file browsers; false leaves it out), precision?: 0..9 (native: round path anchors and handles to this many decimal places, a smaller file; colors, transforms and type stay exact; default: exact, and a later save without it writes exactly again), separateArtboards?: false (native and .ai: also save each artboard of `range` to <name>-<artboard>.<ext> beside the file, holding that artboard and the art touching it; the result's files lists every file written, and a warning that only artboards' files give names those artboards), range?: \"1-3, 5\"|\"all\" (default; with separateArtboards), includeLinked?: false (keep linked files' own pixels, not just their previews; they stay linked), embedProfiles?: true (carry the ICC profiles loaded from files that the document is tagged with; opening the file installs them where missing), pdfCompatible?: true (native: also carry a PDF of every artboard; false omits it) | true for .ai (false: blank pages, only the native document; a .ai file's compress, default true, is its compression.compressText), modified?: Unix seconds|null (the File Info modified date, and created date when there is none, a save to a file stamps; default now, recorded in the journal so a replay matches; null: leave the dates)} → {path, format, bytes, warnings, files?: [path…] (the file and its artboards' files), linked?: [path…] (images an SVG links to)}. Save writes one artboard, except a .ai file and EPS (below): a .ai file is a PDF-compatible file of every artboard carrying the native document (preserveEditing always on; PDF options flat or in options), which document.open restores exactly, on the active artboard (the app's, else the one the document opened on; with editingData: false, the first); separateArtboards writes more files, one per artboard; an access-rule, file-type (a directory), read-only (an existing read-only file) or destination-collision failure found before writing leaves every file unchanged; a later write failure can leave earlier files written. EPS takes the options of document.exportEps: by default one file whose bounding box fits the visible art (the first artboard when no art shows), carrying the whole editable document; useArtboards: true (also when artboard, artboards or range names artboards; file.formatOptions then reports it true) makes the chosen artboard the page, drawn with its background color (without Use Artboards, only the first artboard's page when no art shows has its color), and with two or more chosen the file at the path is the central file of the visible art (again the first artboard when none shows) and each artboard is also written to <name>_<artboard>.eps beside it, holding that artboard; selectedOnly is refused; its PostScript appearance flattens transparency, as EPS requires. Without a path it writes the document's own file in its own format: a document opened from or saved as SVG/PDF/EPS saves as that again (warnings name what the format loses). A document with more than 30 bristle brush strokes saves with a warning, and so does an effect setting a lower version can't hold: a Pucker & Bloat amount past 100% either way below version 5 (saved at 100%), a Color Halftone radius outside 4 to 127 pt below version 4 (saved at 4 or 127 pt); a reply sent before a background save has written the file leaves these two out. No path known (never saved, converted from an older version, restored by Data Recovery, or another format) → {dataBase64, format, name, folder?, warnings} and the document stays modified. A document library.editGraphic opened, saved without a path, format or option, puts its art back into the library instead of a file, while the library holds the graphic (a script's save never does) → {library, kind: graphic, item, name, warnings}. Under automation read roots, a reply leaves out the document's own file outside them when no path is given (files and linked then name the files by their file names), and a suggested folder outside them; an svg or svgz save (a document whose own format is SVG or SVGZ included), and a save whose file carries the native document (vectorcraft, template, eps, ai but a version 7 file, pdf of every artboard with preserveEditing on and useArtboards not false), is refused, before any file is written, while the document links a JavaScript file outside them (svgInteractivity; a URL is not checked), or while the file would name a linked image's file outside them (images: link, preserveEditing, or an image whose pixels the document doesn't hold; a URL is not checked), also by file.saveAs and file.saveCopy. A key that no save format takes, beside the path or in options, and an unknown key inside a PDF option's object or svg, are refused. A terminal filesystem permission/read-only refusal returns READ_ONLY_LOCATION: followed by the reason; recovery-copy failures keep their original error. Non-UI callers never open a save panel",
             has_doc,
             |s, p| save(s, SaveMode::Save, p)
         ),
