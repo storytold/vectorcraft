@@ -85,6 +85,10 @@ const MAX_LINE_WIDTH: f64 = 100.0;
 /// The most a rich black shows of a display channel, uncalibrated ([`outlines_band`]).
 const RICH_BLACK: f32 = 0.05;
 
+/// The most a color read from a CMYK document's file may show off a series' default color in a channel
+/// and be taken as it ([`cmyk_default`]).
+pub(crate) const NEAR_DEFAULT: f32 = 0.05;
+
 /// The last line of a graph's customizations.
 const END_CUSTOM: &str = "%_GT\n";
 
@@ -1151,7 +1155,7 @@ fn series_groups(
                 ((p.fill.is_some() || p.fill_overprint) && fill.is_none()) || (paints.is_empty() && stroke)
             });
         // A design's copies are groups, which have no line of their own.
-        let default = line && paths.iter().all(|p| drawn_line_style(p)) && default_strokes(s, &lines, &marks, cmyk.is_some());
+        let default = line && paths.iter().all(|p| drawn_line_style(p)) && default_strokes(s, &lines, &marks, cmyk.map(|_| 0.0));
         (default || one_stroke(&lines, &marks).is_some()).then_some(())?;
         tags.insert(c.id, format!("%_2 {} 0 {axis} Go", s * step + first_col));
     }
@@ -1163,16 +1167,26 @@ fn series_groups(
 /// color of either color mode, as written, and 1 pt wide, and no stroke on its `marks` (those of its
 /// filled paths). The caps, joins, miter limit and dashes are not looked at ([`drawn_line_style`]).
 /// `cmyk`: the lines are as the editing data of a CMYK document holds them, which has the RGB default
-/// colors in CMYK ([`in_mode`]).
-pub(crate) fn default_strokes(series: usize, lines: &[Option<Line>], marks: &[Option<Line>], cmyk: bool) -> bool {
-    let [rgb, ink] = [ColorMode::Rgb, ColorMode::Cmyk].map(|mode| default_series_color(series, mode));
-    let colors = [if cmyk { in_mode(rgb, ColorMode::Cmyk) } else { rgb }, ink].map(as_written);
-    lines.iter().all(|line| {
-        line.as_ref().is_some_and(|(paint, width, _)| {
-            matches!(paint, Paint::Solid { color: c, swatch: None, .. } if colors.contains(&as_written(*c)))
-                && (width - SERIES_LINE_WIDTH).abs() < 5e-5
-        })
-    }) && marks.iter().all(Option::is_none)
+/// colors in CMYK, taken as [`cmyk_default`] takes them within this much of a channel.
+pub(crate) fn default_strokes(series: usize, lines: &[Option<Line>], marks: &[Option<Line>], cmyk: Option<f32>) -> bool {
+    let colors = [ColorMode::Rgb, ColorMode::Cmyk].map(|mode| as_written(default_series_color(series, mode)));
+    let default = |paint: &Paint| {
+        matches!(paint, Paint::Solid { color: c, swatch: None, .. } if colors.contains(&as_written(*c)))
+            || cmyk.is_some_and(|within| cmyk_default(series, paint, within))
+    };
+    lines.iter().all(|line| line.as_ref().is_some_and(|(paint, width, _)| default(paint) && (width - SERIES_LINE_WIDTH).abs() < 5e-5))
+        && marks.iter().all(Option::is_none)
+}
+
+/// Whether `paint` is the CMYK equivalent of the default color of series `series` in an RGB document,
+/// as the editing data of a CMYK document holds it ([`in_mode`]): that color, or one of cyan, magenta
+/// and yellow with any black that shows within `within` of it in each channel. The equivalent depends
+/// on the CMYK profile, and a file can be read with another one than it was written with.
+pub(crate) fn cmyk_default(series: usize, paint: &Paint, within: f32) -> bool {
+    let Paint::Solid { color, swatch: None, .. } = paint else { return false };
+    let default = in_mode(default_series_color(series, ColorMode::Rgb), ColorMode::Cmyk);
+    let near = || color.to_rgb().iter().zip(default.to_rgb()).all(|(a, b)| (a - b).abs() <= within);
+    *color == default || (matches!(color, Color::Cmyk { c, m, y, .. } if c.min(*m).min(*y) > 0.0) && near())
 }
 
 /// Whether path `p`'s strokes have butt caps, miter joins and no dashes, as the lines a graph draws.
@@ -2833,6 +2847,25 @@ mod tests {
             open.line_to(p);
         }
         assert!(!square(&node(craft_geom::PathData::from_bezpath(&open))), "an open path");
+    }
+
+    /// A series' lines are the graph's own in the default color of either color mode, and in a CMYK
+    /// document's file also in the CMYK equivalent of the RGB default or a mix of inks that shows close
+    /// to it, as another profile gives.
+    #[test]
+    fn default_lines_in_a_cmyk_documents_file() {
+        let default = |color: Color, cmyk: Option<f32>| default_strokes(1, &[Some((Paint::solid(color), 1.0, None))], &[None], cmyk);
+        let [rgb, ink] = [ColorMode::Rgb, ColorMode::Cmyk].map(|mode| default_series_color(1, mode));
+        for color in [rgb, ink] {
+            assert!([None, Some(0.0), Some(NEAR_DEFAULT)].into_iter().all(|cmyk| default(color, cmyk)), "{color:?}");
+        }
+        let written = in_mode(rgb, ColorMode::Cmyk);
+        assert!(default(written, Some(0.0)) && default(written, Some(NEAR_DEFAULT)), "{written:?}");
+        let Color::Cmyk { c, m, y, k } = written else { panic!("{written:?}") };
+        let off = |by: f32| Color::cmyk(c + 0.01, m + 0.01, y + 0.01, (k + by).min(1.0));
+        assert!(!default(off(0.01), Some(0.0)) && default(off(0.01), Some(NEAR_DEFAULT)), "{:?}", off(0.01));
+        assert!(!default(off(0.4), Some(NEAR_DEFAULT)), "a darker gray");
+        assert!(!default(off(0.01), None), "in an RGB document's file");
     }
 
     /// A table's cells go fifteen to a record, with one string at most in each.

@@ -17196,6 +17196,10 @@ fn a_cmyk_documents_default_graph_lines_stay_live() {
         let read = sample::graphs(&read_back(&doc));
         assert_eq!(read.len(), 1, "{case}");
         assert!(sample::same(&sample::graphs(&doc)[0].0, &read[0].0), "{case}: {read:?}");
+        // The graph draws the lines and the markers again in one color.
+        for (s, paint) in read[0].0.series_paints.iter().enumerate() {
+            assert_eq!((&paint.fill, &paint.stroke), (&None, &None), "{case}, series {s}");
+        }
     }
 }
 

@@ -41,9 +41,9 @@ use super::legacy_object::only_kept;
 use super::types::{GRAPH_OPS, GRAPH_PLAIN, GRAPH_UNENDED, Kind, MAX_NODES};
 use super::{Affine, AppearanceItem, BlendMode, Node, NodeId, NodeKind, Paint, Reader, Rect, V, obj};
 use crate::ai_graph::{
-    CATEGORIES, Edges, LEGEND, Line, PerKind, UNCLIPPED, VALUES, axis_edges, axis_rows, axis_stroke, band_outline, columns_per_series,
-    default_strokes, drawn_line_style, drawn_styles, draws_any, draws_design, draws_lines, edges_drawn, edges_without_axis, flat, framed_by, masked,
-    members, one_stroke, pie_layout, series_overprint, square, stroke_shows,
+    CATEGORIES, Edges, LEGEND, Line, NEAR_DEFAULT, PerKind, UNCLIPPED, VALUES, axis_edges, axis_rows, axis_stroke, band_outline, cmyk_default,
+    columns_per_series, default_strokes, drawn_line_style, drawn_styles, draws_any, draws_design, draws_lines, edges_drawn, edges_without_axis, flat,
+    framed_by, masked, members, one_stroke, pie_layout, series_overprint, square, stroke_shows,
 };
 
 /// Most cells of a graph's table, its label row and column included.
@@ -985,7 +985,9 @@ struct Drawn {
 /// and marks have the strokes the graph draws by default ([`default_strokes`], [`drawn_line_style`]), and a
 /// series with a band and no stroke on its other paths, keep no stroke at all: the graph draws their lines
 /// in its own color and 1 pt wide, and their marks without a stroke, unless [`keep_empty_lines`] keeps the
-/// line of a series of marks alone empty. A series drawn with a graph design (`design`) has a group for
+/// line of a series of marks alone empty. In a CMYK document's file the marks of the former keep no fill
+/// either when it is the CMYK equivalent of the default color ([`cmyk_default`]).
+/// A series drawn with a graph design (`design`) has a group for
 /// each copy of it, which gives no paint, beside its lines and bands or its [`flat`] columns; with copies
 /// alone it keeps no paint but such an empty line. `None` when the strokes differ otherwise, a band has
 /// another outline or line style, such a series has another mark, the group, its own appearance or a member is
@@ -1034,7 +1036,12 @@ fn series_paints(art: &Node, tags: &HashMap<NodeId, u32>, drawn: &dyn Fn(usize) 
         (line || fills.len() == paths.len()).then_some(())?;
         slot.fill = fill;
         // Marks alone without a stroke have the graph's own strokes too.
-        if line && paths.iter().all(|p| drawn_line_style(p)) && default_strokes(series, &lines, &marks, cmyk) {
+        if line && paths.iter().all(|p| drawn_line_style(p)) && default_strokes(series, &lines, &marks, cmyk.then_some(NEAR_DEFAULT)) {
+            // Marks in the CMYK equivalent of the default color stay the color of the lines when the graph
+            // draws both again.
+            if cmyk && slot.fill.as_ref().is_some_and(|fill| cmyk_default(series, fill, NEAR_DEFAULT)) {
+                slot.fill = None;
+            }
             continue;
         }
         (slot.stroke, slot.stroke_width, slot.stroke_style) = match one_stroke(&lines, &marks)? {
