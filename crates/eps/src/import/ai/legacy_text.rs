@@ -104,8 +104,7 @@ const LINE_BREAKING_LEFT_OUT: &str = "the Line Breaking setting of legacy type w
 /// The warning when a visible text object has characters set with Japanese layout rules (`Xu`, `Tu`) on.
 const JAPANESE_LAYOUT_LEFT_OUT: &str = "the Japanese layout rules of legacy type were left out";
 /// The warning when the transparency (`Xy`) changes between the painted characters of a visible text object.
-const TRANSPARENCY_CHANGE_LEFT_OUT: &str =
-    "type whose opacity or blending mode changes inside a text object opens with those of its first characters";
+const TRANSPARENCY_CHANGE_LEFT_OUT: &str = "type whose transparency changes inside a text object opens with that of its first characters";
 /// The manual kerning range `text.setRangeStyle` takes, in 1/1000 em.
 const KERNING_RANGE: (f64, f64) = (-1000.0, 10_000.0);
 /// The soft hyphen a discretionary hyphen (`T+`, `T-`) is read as.
@@ -1725,8 +1724,11 @@ impl Reader<'_> {
         if clips && let [first, _, ..] = frames.as_slice() {
             self.linked_clips.extend(frames.iter().map(|id| (*id, *first)));
         }
-        let in_one = nodes.iter().filter(|_| clips && in_compound);
-        self.type_looks.extend(in_one.map(|(n, _)| (n.id, look_of(n))));
+        // Type alone in a clipping group in a compound path is one of its parts too ([`Reader::is_type_part`]).
+        let mut outer = self.frames.iter().rev().take_while(|f| !matches!(f.kind, Kind::Mask | Kind::Layer(_)));
+        if clips && outer.any(|f| matches!(f.kind, Kind::Compound)) {
+            self.type_looks.extend(nodes.iter().map(|(n, _)| (n.id, look_of(n))));
+        }
         for (node, unread) in nodes.into_iter().rev() {
             if clips && let Some(f) = self.frames.last_mut() {
                 f.clips.push(f.children.len());

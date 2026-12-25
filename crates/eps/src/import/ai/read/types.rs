@@ -262,6 +262,8 @@ pub(super) struct AddedParts {
     pub(super) last: NodeId,
     /// The transparency that each has without the container's.
     pub(super) own: Vec<PartState>,
+    /// The entry that each had in [`Reader::type_looks`].
+    pub(super) looks: Vec<Option<PartState>>,
     /// Do they have the container's transparency?
     pub(super) set: bool,
 }

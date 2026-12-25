@@ -298,12 +298,20 @@ impl<'a> Reader<'a> {
 
     /// Add `kids`, the objects of a container of `kind` that ends, to the open container, those at `clips` as clipping paths
     /// of it. What is written about the container after its end is then about them all ([`Self::last_parts`]).
-    fn add_parts(&mut self, kind: &Kind, kids: Vec<Node>, clips: &[usize], hidden: bool) -> Result<(), String> {
+    fn add_parts(&mut self, kind: &Kind, mut kids: Vec<Node>, clips: &[usize], hidden: bool) -> Result<(), String> {
         let clips: HashSet<usize> = clips.iter().copied().collect();
         let last = kids.last().map(|n| n.id);
-        // What is written after a compound path takes the place of the transparency its parts were all painted with.
-        let painted = matches!(kind, Kind::Compound) && self.painted_look(kids.iter()).is_some();
-        let own = kids.iter().map(|n| if painted { NO_TRANSPARENCY } else { look_of(n) }).collect();
+        // What is written after a compound path takes the place of the transparency its parts were all painted with, which a
+        // clipping group has in place of the path in it.
+        let painted = if matches!(kind, Kind::Compound) { self.painted_look(kids.iter()) } else { None };
+        if let Some(look) = painted {
+            for n in kids.iter_mut().filter(|n| matches!(n.kind, NodeKind::Group { clip: true, .. })) {
+                clear_look(n);
+                (n.opacity, n.blend, n.isolate, n.knockout_shape) = look;
+            }
+        }
+        let own = kids.iter().map(|n| if painted.is_some() { NO_TRANSPARENCY } else { look_of(n) }).collect();
+        let looks = kids.iter().map(|n| self.type_looks.get(&n.id).copied()).collect();
         for (i, kid) in kids.into_iter().enumerate() {
             if clips.contains(&i)
                 && let Some(parent) = self.frames.last_mut()
@@ -313,7 +321,7 @@ impl<'a> Reader<'a> {
             self.add(kid, hidden)?;
         }
         if let Some(parent) = self.frames.last_mut() {
-            parent.parts = last.map(|last| AddedParts { last, own, set: false });
+            parent.parts = last.map(|last| AddedParts { last, own, looks, set: false });
         }
         self.group_ended = !matches!(kind, Kind::Compound);
         Ok(())
@@ -343,15 +351,19 @@ impl<'a> Reader<'a> {
         let mut types = vec![];
         if let Some((parts, added)) = self.last_parts() {
             added.set = true;
-            for (n, own) in parts.iter_mut().zip(&added.own) {
+            for ((n, own), look) in parts.iter_mut().zip(&added.own).zip(&added.looks) {
                 (n.opacity, n.blend, n.isolate, n.knockout_shape) = *own;
                 take_transparency(n, state);
-                types.extend((is_type(n) && state != NO_TRANSPARENCY).then_some(n.id));
+                types.extend(look.map(|look| (n.id, look)));
             }
         }
-        // Such type doesn't show as it was painted.
-        for id in types {
-            self.type_looks.remove(&id);
+        // Type with a transparency from the container doesn't show as it was painted.
+        for (id, look) in types {
+            if state == NO_TRANSPARENCY {
+                self.type_looks.insert(id, look);
+            } else {
+                self.type_looks.remove(&id);
+            }
         }
         true
     }
@@ -818,16 +830,17 @@ impl<'a> Reader<'a> {
     fn take_painted_look(&self, types: &mut [Node], rest: &mut [Indexed]) -> PartState {
         let Some(look) = self.painted_look(types.iter().chain(rest.iter().map(|(_, n)| n))) else { return NO_TRANSPARENCY };
         for n in types.iter_mut().chain(rest.iter_mut().map(|(_, n)| n)) {
-            (n.opacity, n.blend, n.isolate, n.knockout_shape) = NO_TRANSPARENCY;
+            clear_look(n);
         }
         look
     }
 
-    /// The one transparency that `parts`, type that clips and paths, were all painted with. `None` when they differ, when
-    /// the type has its transparency from a container, or without type.
+    /// The one transparency that `parts`, type that clips and paths, also in groups ([`paths_look`]), were all painted with.
+    /// `None` when they differ, when the type has its transparency from a container, or without type.
     fn painted_look<'n>(&self, mut parts: impl Iterator<Item = &'n Node> + Clone) -> Option<PartState> {
-        let look = self.type_looks.get(&parts.clone().find(|n| is_type(n))?.id)?;
-        parts.all(|n| look_of(n) == *look && (!is_type(n) || self.type_looks.get(&n.id) == Some(look))).then_some(*look)
+        let look = *self.type_looks.get(&parts.clone().find(|n| is_type(n))?.id)?;
+        let as_painted = |n: &Node| look_of(n) == look && self.type_looks.get(&n.id) == Some(&look);
+        parts.all(|n| if is_type(n) { as_painted(n) } else { paths_look(n, look) }).then_some(look)
     }
 
     /// Move what `n`, a member of a clipping path made of type and paths, paints to `paint`, as objects of their own that
@@ -2862,6 +2875,27 @@ fn take_transparency(n: &mut Node, (opacity, blend, isolate, knockout_shape): Pa
     }
     n.isolate |= isolate;
     n.knockout_shape |= knockout_shape;
+}
+
+/// Were the paths in `n`, a member of a compound path with type, all painted with `look`? A clipping group has a transparency
+/// of its own over that of its path. One of a plain group doesn't count: [`ungrouped`] leaves it out.
+fn paths_look(n: &Node, look: PartState) -> bool {
+    match &n.kind {
+        NodeKind::Group { children, clip: false } => children.iter().all(|c| paths_look(c, look)),
+        NodeKind::Group { children, clip: true } if look_of(n) == NO_TRANSPARENCY => children.iter().all(|c| paths_look(c, look)),
+        NodeKind::Group { children, clip: true } => look_of(n) == look && children.iter().all(|c| paths_look(c, NO_TRANSPARENCY)),
+        _ => look_of(n) == look,
+    }
+}
+
+/// Take the transparency off `n`, a member of a compound path with type, and off the paths in it where it is a group.
+fn clear_look(n: &mut Node) {
+    (n.opacity, n.blend, n.isolate, n.knockout_shape) = NO_TRANSPARENCY;
+    if matches!(n.kind, NodeKind::Group { .. }) {
+        for c in n.children_mut().into_iter().flatten() {
+            clear_look(Arc::make_mut(c));
+        }
+    }
 }
 
 /// Does `n`, a member of a compound path with type, only hold paths of it: a compound path in it, or a clipping group with
