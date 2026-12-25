@@ -51,7 +51,6 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "easeArcEnds",
                     "keepEllipseAnchorsLive",
                     "paintbrushClickDrawsDot",
-                    "cornerToolUsesLastRadius",
                 ],
             ),
             section(
@@ -88,7 +87,16 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "repeaterResizeChangesCount",
                 ],
             ),
-            section("Artboards", &["fadeRegionOutsideArtboard", "artboardUpdateWhileDragging", "convertToArtboardsOffset", "moveLockedWithArtboard"]),
+            section(
+                "Artboards",
+                &[
+                    "fadeRegionOutsideArtboard",
+                    "artboardUpdateWhileDragging",
+                    "convertToArtboardsOffset",
+                    "moveLockedWithArtboard",
+                    "artboardsPanelSelectsTool",
+                ],
+            ),
             section(
                 "Display",
                 &[
@@ -145,6 +153,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "ctrlClickSelectsBehind",
                     "keepDrawingToolDuringSelectionHold",
                     "zoomToSelection",
+                    "arrowKeysNudgeAfterLayersClick",
                     "reshapeKeepsHandleAngles",
                     "cmdDragScalesHandles",
                     "altDragKeepsCopy",
@@ -246,12 +255,10 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                 ],
             ),
             section("Highlights and Labels", &["smartGuideColor", "objectHighlighting", "anchorPathLabels", "measurementLabels"]),
-            section("Measure & Inspect", &["measureCurveNormals", "measureCurveNormalDivisions"]),
             section(
                 "Snapping",
                 &[
                     "allowSnapping",
-                    "snapToSizeReference",
                     "snapToLastLocation",
                     "snapMovedNearest",
                     "snappingTolerance",
@@ -322,7 +329,6 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "backgroundExport",
                     "exportAsRasterOptions",
                     "exportForScreensExtended",
-                    "exportSelectionPerObject",
                     "useCompression",
                     "hostSaveInPlace",
                     "saveToFileAutomatically",

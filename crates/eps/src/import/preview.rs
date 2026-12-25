@@ -123,10 +123,11 @@ fn metafile_doc(wmf: &[u8], frame: Rect) -> Option<Document> {
     {
         std::sync::Arc::make_mut(layer).extras_mut().auto_layer_name = Some(1);
     }
+    let scaling = vectorcraft_doc::Scaling { strokes: true, patterns: true, ..Default::default() };
     for layer in &mut doc.layers {
         let layer = std::sync::Arc::make_mut(layer);
         for n in layer.children_mut().into_iter().flatten() {
-            std::sync::Arc::make_mut(n).transform(a, true);
+            std::sync::Arc::make_mut(n).transform(a, scaling);
         }
         layer.keep_strokes_in_range();
     }
@@ -159,7 +160,7 @@ mod tests {
         let max = vectorcraft_doc::MAX_COORD;
         // CreatePenIndirect: a solid black pen 1,000 units wide, 1,000 to the inch.
         let wmf = wmf_rectangle_with(1000, vec![0x02FA, 0, 1000, 0, 0, 0]);
-        for (stretch, want) in [(2.0, 144.0), (20_000.0, max)] {
+        for (stretch, want) in [(2.0, 144.0), (60_000.0, max)] {
             let doc = metafile_doc(&wmf, Rect::new(0.0, 0.0, 72.0 * stretch, 72.0 * stretch)).unwrap();
             let mut widths = vec![];
             doc.walk(|n| widths.extend(n.appearance.stroke().map(|st| st.width)));

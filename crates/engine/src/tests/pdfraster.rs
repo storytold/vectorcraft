@@ -630,6 +630,26 @@ fn pdf_resolution_cap_stays_quiet_when_small_effect_meets_requested_ppi() {
     assert!(r.warnings.is_empty(), "{:?}", r.warnings);
 }
 
+/// The image of a Rasterize effect has the resolution that effect asks for, so one coarser than the
+/// document's raster effects is not the cap's: alone, moved, or made of an earlier one's image.
+#[test]
+fn a_coarse_rasterize_effect_is_not_reported_as_capped() {
+    let coarse = || Effect { params: json!({"useDocumentResolution": false, "resolution": 36}), ..fine_rasterize() };
+    let turned = || Effect { id: "distort.transform".into(), params: json!({"rotate": 30}), visible: true };
+    for list in [vec![coarse()], vec![coarse(), turned()], vec![fine_rasterize(), turned(), coarse()]] {
+        let mut d = Document::new(50.0, 50.0);
+        d.raster_effects_ppi = 300.0;
+        let mut n = rect(&mut d, Rect::new(10.0, 10.0, 30.0, 30.0), Color::BLACK);
+        n.appearance.effects = list.clone();
+        add(&mut d, n);
+
+        let r = crate::cmd::rasterfx::export_pdf_with_report(&d, &Default::default()).unwrap();
+
+        assert!(String::from_utf8_lossy(&r.bytes).contains("/Subtype/Image"), "{list:?}");
+        assert!(r.warnings.is_empty(), "{list:?}: {:?}", r.warnings);
+    }
+}
+
 /// The group a shadow's image and an image go into does not take the image's embedded-profile
 /// flag; the image inside keeps it.
 #[test]

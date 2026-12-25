@@ -3071,8 +3071,13 @@ mod tests {
         panel.app().run(&command.id, command.params).unwrap();
         panel.frame();
         assert_eq!(stops(&panel.app()), before, "the pick edits nothing");
-        let inks = feed(&panel.app(), &selected(&panel.app()).unwrap(), None).values;
+        let target = selected(&panel.app()).unwrap();
+        let inks = feed(&panel.app(), &target, None).values;
         assert_eq!(inks.model, "cmyk");
+        // The frame above gave the popover the picked mode after it had drawn. This one draws it.
+        panel.frame();
+        assert!(!panel.painted("CMYK Sliders").is_empty(), "the popover shows the picked mode");
+        assert!(panel.painted("RGB Sliders").is_empty(), "the popover no longer shows the mode before the pick");
         drag_black_up(&mut panel);
         let Color::Cmyk { c, m, y, k } = stops(&panel.app())[1].color else { panic!("the edit stores inks") };
         assert!(k > inks.values[3] / 100.0, "the dragged ink changed");

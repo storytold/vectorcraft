@@ -103,6 +103,60 @@ fn a_brushed_strokes_blur_draws_with_the_art_of_its_brush() {
     }
 }
 
+/// The fifth of patterns inside one another draws one color, gray where its art is painted with
+/// another pattern, so it draws even when that pattern is empty.
+#[test]
+fn a_pattern_nested_too_deep_draws_as_its_one_color() {
+    for (levels, draws) in [(4, false), (5, true)] {
+        let mut d = Document::new(100.0, 100.0);
+        let patterned = |level: u32| {
+            let mut n = square(1, vec![]);
+            n.appearance.fill_mut().unwrap().paint = Paint::Pattern { pattern: level.to_string(), xf: Affine::IDENTITY };
+            n
+        };
+        for level in 1..=levels {
+            d.patterns.push(PatternDef::new(&level.to_string(), vec![Arc::new(patterned(level + 1))]));
+        }
+        d.patterns.push(PatternDef::new(&(levels + 1).to_string(), vec![]));
+        let drawn = art_draws(&d, &patterned(1), false, &mut { MAX_LOOKED_AT }, &mut |_, _, _| None);
+        assert_eq!(drawn, draws, "{levels} patterns inside one another");
+    }
+}
+
+/// The search for the one color of a pattern nested too deep takes the objects of its art off those
+/// left to look at, and the pattern counts as drawing when they are more.
+#[test]
+fn the_color_of_a_pattern_nested_too_deep_is_looked_for_within_the_limit() {
+    let mut d = Document::new(100.0, 100.0);
+    let filled = |paint: Paint| {
+        let mut n = square(1, vec![]);
+        n.appearance.fill_mut().unwrap().paint = paint;
+        Arc::new(n)
+    };
+    let pattern = |level: u32| Paint::Pattern { pattern: level.to_string(), xf: Affine::IDENTITY };
+    for level in 1..=4 {
+        d.patterns.push(PatternDef::new(&level.to_string(), vec![filled(pattern(level + 1))]));
+    }
+    d.patterns.push(PatternDef::new("5", vec![filled(Paint::None); 100]));
+    for (limit, draws) in [(MAX_LOOKED_AT, false), (50, true)] {
+        let mut left = limit;
+        assert_eq!(art_draws(&d, &filled(pattern(1)), false, &mut left, &mut |_, _, _| None), draws, "{limit} objects");
+        assert!(limit - left >= 50, "{left} of {limit} left");
+    }
+}
+
+/// A pattern placed by a transform without an inverse draws nothing, as on the canvas.
+#[test]
+fn a_pattern_placed_without_an_inverse_does_not_draw() {
+    let mut d = Document::new(100.0, 100.0);
+    d.patterns.push(PatternDef::new("Tile", vec![Arc::new(square(1, vec![]))]));
+    for (xf, draws) in [(Affine::IDENTITY, true), (Affine::scale(0.0), false)] {
+        let mut n = square(2, vec![]);
+        n.appearance.fill_mut().unwrap().paint = Paint::Pattern { pattern: "Tile".into(), xf };
+        assert_eq!(art_draws(&d, &n, false, &mut { MAX_LOOKED_AT }, &mut |_, _, _| None), draws, "{xf:?}");
+    }
+}
+
 /// Art draws when a fill or stroke of it does, however deep it is in containers, clipping groups,
 /// symbols, patterns and live objects. Art at 0% opacity counts only for a file that holds it.
 #[test]
@@ -2404,9 +2458,10 @@ fn a_groups_only_fill_makes_hidden_paths_when_it_is_hidden() {
     }
 }
 
-/// The copies of a Shaper group with a fill of its own are placed about the faces, with a shadow
-/// listed before the Transform effect and without one, though the fill paints the original shapes
-/// too. With a geometry effect listed after the copies as well, one shadow paints around them all.
+/// The copies of a Shaper group with a fill of its own are placed about the faces, though the fill
+/// paints the original shapes too, and about the faces with their shadow when one is listed before
+/// the Transform effect. With a geometry effect listed after the copies as well, one shadow paints
+/// around them all.
 #[test]
 fn the_copies_of_a_shaper_group_with_its_own_fill_are_made_about_its_faces() {
     let own_fill = |effects: Vec<Effect>| {
@@ -2415,9 +2470,10 @@ fn the_copies_of_a_shaper_group_with_its_own_fill_are_made_about_its_faces() {
         g
     };
     let halved = || transform(json!({"scaleH": 50, "copies": 1}));
-    // The face 0..25 scaled 50 % about the middle of 0..75.
-    let face = Rect::new(18.75, 0.0, 31.25, 50.0);
-    for effects in [vec![halved()], vec![shadow(10.0, 0.0, 4.0), halved()]] {
+    // The face 0..25 scaled 50 % about the middle of the faces, 0..75, and about that of the faces
+    // with their shadow, which reaches 14 pt past them (0..89).
+    for (effects, left) in [(vec![halved()], 18.75), (vec![shadow(10.0, 0.0, 4.0), halved()], 22.25)] {
+        let face = Rect::new(left, 0.0, left + 12.5, 50.0);
         let art = crate::evaluate_container(None, &own_fill(effects.clone())).unwrap();
         let mut found = 0;
         art.walk(&mut |c| {
@@ -2428,12 +2484,12 @@ fn the_copies_of_a_shaper_group_with_its_own_fill_are_made_about_its_faces() {
         assert!(found > 0, "{} effects", effects.len());
     }
     let art = crate::evaluate_container(None, &own_fill(vec![shadow(10.0, 0.0, 4.0), halved()])).unwrap();
-    let want = [Rect::new(18.75, 0.0, 106.25, 50.0), Rect::new(0.0, 0.0, 175.0, 50.0)];
+    let want = [Rect::new(22.25, 0.0, 109.75, 50.0), Rect::new(0.0, 0.0, 175.0, 50.0)];
     assert!(rects_close(&copy_bounds(&art), &want), "{:?}", copy_bounds(&art));
-    // Copies of copies: the faces reach 0..175 together, and the fill 0..275.
+    // Copies of copies: the faces reach 0..175 together, 0..189 with the shadow, and the fill 0..275.
     let twice = own_fill(vec![shadow(10.0, 0.0, 4.0), transform(json!({"moveH": 100, "copies": 1})), halved()]);
     let art = crate::evaluate_container(None, &twice).unwrap();
-    let want = [Rect::new(43.75, 0.0, 181.25, 50.0), Rect::new(0.0, 0.0, 275.0, 50.0)];
+    let want = [Rect::new(47.25, 0.0, 184.75, 50.0), Rect::new(0.0, 0.0, 275.0, 50.0)];
     assert!(rects_close(&copy_bounds(&art), &want), "{:?}", copy_bounds(&art));
     let turned = own_fill(vec![shadow(10.0, 0.0, 4.0), halved(), transform(json!({"rotate": 90}))]);
     assert_eq!(crate::outer_effects(&turned).len(), 3);
@@ -3027,6 +3083,22 @@ fn a_skipped_transform_leaves_the_pathfinder_effect_off_an_instances_art() {
     assert!(close(drawn_shadow(&drawn), (10.0, 5.0, 4.0)), "drawn {:?}", drawn_shadow(&drawn));
 }
 
+/// The shadow of a group whose Transform effect is left out past the budget is drawn at its own
+/// offset when the group has a Pathfinder effect too, hidden or not, which its art does not carry.
+#[test]
+fn a_skipped_transform_keeps_the_shadow_of_a_group_with_a_pathfinder_effect() {
+    let add = |visible| Effect { visible, ..fx("pathfinder.add", json!({})) };
+    let with = |visible| group(46, vec![path_node(45, wavy(30_000), vec![])], vec![shadow(10.0, 5.0, 4.0), thousandfold(), add(visible)]);
+    let hidden = with(false);
+    let art = crate::evaluate_container(None, &hidden).unwrap();
+    let ids: Vec<&str> = art.appearance.effects.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(ids, ["stylize.dropShadow"]);
+    for (what, n) in [("hidden", hidden), ("visible", with(true))] {
+        let drawn = crate::drawn_outer_effects(&n, &art);
+        assert!(close(drawn_shadow(&drawn), (10.0, 5.0, 4.0)), "{what}: {:?}", drawn_shadow(&drawn));
+    }
+}
+
 /// A fill's own Transform effect left out past the budget, after a Transform effect of that fill
 /// that makes it a piece of its own (Transform Patterns), leaves the piece and the shadow before it
 /// as they were. One within the budget scales both.
@@ -3567,4 +3639,160 @@ fn type_carries_its_fills_shadow_on_each_copy() {
             assert!(lefts.len() == 2 && (lefts[1] - lefts[0] - 100.0).abs() < 1e-6, "{what}: {how} {lefts:?}");
         }
     }
+}
+
+/// `n` with one more fill of its own, or a 4 pt stroke with `stroke`, whose own effects are `row`.
+fn with_row(mut n: Node, stroke: bool, row: Vec<Effect>) -> Node {
+    n.appearance.items.extend(one_row(square(0, vec![]), stroke, row).appearance.items.iter().cloned());
+    n
+}
+
+/// Check that each copy in `art` has one shadow at the offset and blur `want` and `blurs` give it,
+/// the last copy first.
+fn assert_row_shadows(art: &Node, want: &[(f64, f64)], blurs: &[f64], what: &str) {
+    assert!(near(&shadows_in(art), want), "{what}: {:?}", shadows_in(art));
+    let b = shadow_blurs_in(art);
+    assert!(b.len() == blurs.len() && b.iter().zip(blurs).all(|(x, y)| (x - y).abs() < 1e-9), "{what}: blurs {b:?}");
+}
+
+/// Each copy that a group's or layer's Transform effect makes has the group's or layer's own fill or
+/// stroke, which carries its shadow moved, turned, reflected and scaled with that copy, once with
+/// Scale Strokes & Effects on: drawn and baked.
+#[test]
+fn each_copy_of_a_groups_or_layers_transform_carries_its_own_fills_or_strokes_shadow() {
+    for (params, want, blurs) in copying_cases() {
+        for (is_layer, stroke) in [(false, false), (false, true), (true, false), (true, true)] {
+            let what = format!("layer {is_layer}, stroke {stroke}: {params}");
+            let (members, effects) = (vec![square(201, vec![])], vec![transform(params.clone())]);
+            let n = if is_layer { layer(200, members, effects) } else { group(200, members, effects) };
+            let n = with_row(n, stroke, vec![shadow(10.0, 0.0, 4.0)]);
+            assert!(crate::copies_carry_raster(&n), "{what}");
+            let art = crate::evaluate_container(None, &n).unwrap();
+            assert_eq!(art.children().map_or(0, Vec::len), want.len(), "{what}: the copies");
+            assert_eq!(paths_in(&art), 2 * want.len(), "{what}: a member and its paint in each copy");
+            assert_row_shadows(&art, &want, &blurs, &what);
+            assert_row_shadows(&baked(n), &want, &blurs, &format!("{what}, baked"));
+        }
+    }
+}
+
+/// The shadow of a group's own fill turns with each copy beside the group's own shadow listed before
+/// the Transform effect, under two Transform effects that both make copies, and with a guide among
+/// the group's members, which the copies leave out. A shadow listed after the Transform effect
+/// paints once around all the copies.
+#[test]
+fn a_groups_fill_shadow_turns_with_each_copy_beside_the_groups_other_effects() {
+    let turn = || transform(json!({"rotate": 90, "copies": 1}));
+    let mut guide = square(212, vec![]);
+    if let NodeKind::Path { guide, .. } = &mut guide.kind {
+        *guide = true;
+    }
+    let twice = [(0.0, -10.0), (0.0, -10.0), (10.0, 0.0), (10.0, 0.0)];
+    let cases = [
+        ("own shadow", vec![], vec![shadow(0.0, 20.0, 0.0), turn()], vec![(20.0, 0.0), (0.0, -10.0), (0.0, 20.0), (10.0, 0.0)]),
+        ("two copying effects", vec![], vec![transform(json!({"moveH": 100, "copies": 1})), turn()], twice.to_vec()),
+        ("a guide", vec![guide], vec![turn()], vec![(0.0, -10.0), (10.0, 0.0)]),
+        ("later shadow", vec![], vec![turn(), shadow(0.0, 5.0, 0.0)], vec![(0.0, 5.0), (0.0, -10.0), (10.0, 0.0)]),
+    ];
+    for (what, mut members, effects, want) in cases {
+        members.push(square(211, vec![]));
+        let g = with_row(group(210, members, effects), false, vec![shadow(10.0, 0.0, 0.0)]);
+        let art = crate::evaluate_container(None, &g).unwrap();
+        assert!(near(&shadows_in(&art), &want), "{what}: {:?}", shadows_in(&art));
+    }
+}
+
+/// Each copy that the Transform effect of a compound shape, of a group with a Pathfinder effect
+/// listed before or after it, or of a Shaper group makes has the object's own fill, which carries its
+/// shadow turned with that copy: on the united shape, or on each of a Shaper group's two original
+/// shapes and two faces.
+#[test]
+fn each_copy_of_combined_members_carries_its_own_fills_shadow() {
+    let add = || fx("pathfinder.add", json!({}));
+    let turn = || transform(json!({"rotate": 90, "copies": 1}));
+    let mut compound = group(200, overlapping(201), vec![turn()]);
+    compound.extras_mut().compound_shape = true;
+    let cases = [
+        ("compound shape", compound, 1),
+        ("group, Pathfinder first", group(200, overlapping(201), vec![add(), turn()]), 1),
+        ("group, Pathfinder last", group(200, overlapping(201), vec![turn(), add()]), 1),
+        ("Shaper group", shaper(200, vec![turn()]), 4),
+    ];
+    for (what, n, shapes) in cases {
+        let n = with_row(n, false, vec![shadow(10.0, 0.0, 0.0)]);
+        assert!(crate::copies_carry_raster(&n), "{what}");
+        let art = crate::evaluate_container(None, &n).unwrap();
+        assert_eq!(art.children().map_or(0, Vec::len), 2, "{what}: the copies");
+        let want = [vec![(0.0, -10.0); shapes], vec![(10.0, 0.0); shapes]].concat();
+        assert!(near(&shadows_in(&art), &want), "{what}: {:?}", shadows_in(&art));
+    }
+}
+
+/// Copies of a group that stop at the effect budget each keep the shadow of the group's own fill.
+#[test]
+fn a_painted_groups_copies_past_the_budget_each_keep_their_fills_shadow() {
+    let g = group(220, vec![path_node(221, wavy(30_000), vec![])], vec![transform(json!({"moveV": 50, "copies": 1000}))]);
+    let g = with_row(g, false, vec![shadow(1.0, 0.5, 0.0)]);
+    let art = crate::evaluate_container(None, &g).unwrap();
+    let copies = art.children().map_or(0, Vec::len);
+    assert!(copies > 1 && copies < 1001, "{copies}");
+    assert_eq!(shadows_in(&art).len(), copies);
+}
+
+/// Each copy that a Transform effect makes of type, an image or a symbol instance carries the shadow
+/// of the object's own fill, turned, reflected and scaled with that copy, the last copy lowest:
+/// drawn and expanded. An image's fill paints the shape that its Convert to Shape effect gives it,
+/// and an instance's fill passes its shadow on to the symbol's art. In perspective, the copies of an
+/// instance and of type carry the shadow at the same offsets and blurs. Built without fonts, type
+/// lays out no glyphs and only the image and the instance are checked.
+#[test]
+fn each_copy_of_type_an_image_or_a_symbol_instance_carries_its_fills_shadow() {
+    let fonts = fonts();
+    if !fonts {
+        eprintln!("type skipped: built without fonts (enable vectorcraft-text's bundled-fonts to run it)");
+    }
+    let shape = || fx("convertToShape.rectangle", json!({"relative": true, "extraW": 0, "extraH": 0}));
+    for (params, want, blurs) in copying_cases() {
+        let effects = || vec![transform(params.clone())];
+        let row = || vec![shadow(10.0, 0.0, 4.0)];
+        let (inst, art) = instance(231, effects());
+        let inst = with_row(inst, false, row());
+        let mut objects = vec![
+            ("image", with_row(image(230, effects()), false, vec![shape(), shadow(10.0, 0.0, 4.0)]), None),
+            ("instance in perspective", in_perspective(inst.clone()), Some(art.clone())),
+            ("instance", inst, Some(art)),
+        ];
+        if fonts {
+            let letters = with_row(type_node(232, effects()), false, row());
+            objects.push(("type in perspective", in_perspective(letters.clone()), None));
+            objects.push(("type", letters, None));
+        }
+        for (kind, n, symbol) in objects {
+            assert!(crate::copies_carry_raster(&n), "{kind} {params}");
+            let symbol = symbol.as_ref();
+            for (how, drawn) in [("drawn", crate::reshape(None, &n, symbol)), ("expanded", expand_outlined(None, &n, symbol))] {
+                let drawn = drawn.unwrap_or_else(|| panic!("{kind} {params}: {how}"));
+                assert_row_shadows(&drawn, &want, &blurs, &format!("{kind} {params}: {how}"));
+            }
+        }
+    }
+}
+
+/// A symbol instance's fill with a geometry effect and a shadow reshapes the art of all the copies
+/// as one piece and gives it the same shadows, whether the fill has a paint or not.
+#[test]
+fn an_instances_fill_with_a_geometry_effect_draws_the_same_with_and_without_a_paint() {
+    let [painted, unpainted] = [Paint::solid(Color::BLACK), Paint::None].map(|paint| {
+        let (mut n, art) = instance(233, vec![transform(json!({"rotate": 90, "copies": 1}))]);
+        let effects = vec![transform(json!({"moveH": 5})), shadow(10.0, 0.0, 0.0)];
+        n.appearance
+            .items
+            .push(vectorcraft_doc::AppearanceItem::Fill(vectorcraft_doc::FillLayer { effects, ..vectorcraft_doc::FillLayer::new(paint.clone()) }));
+        assert!(!crate::copies_carry_raster(&n), "{paint:?}");
+        let drawn = crate::reshape(None, &n, Some(&art)).unwrap_or_else(|| panic!("{paint:?}"));
+        (paths_in(&drawn), shadows_in(&drawn))
+    });
+    assert!(!painted.1.is_empty(), "the shadow is drawn");
+    assert_eq!(painted.0, unpainted.0, "the paths");
+    assert!(near(&painted.1, &unpainted.1), "{painted:?} {unpainted:?}");
 }
