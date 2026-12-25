@@ -758,7 +758,8 @@ fn outlining_warped_type_in_perspective_bends_its_inline_graphic() {
 /// Create Outlines and Expand of warped type in perspective give an inline graphic's member in
 /// Rendered mode as the image the canvas draws, beside the letters' paths, in one undo step. The
 /// document holds the pixels, saved and opened again too. Without Rendered mode, and where Offset
-/// Path on the type, on its layer or in the graphic reshapes paths only, it gives its shaded faces.
+/// Path on the type, on its layer or in the graphic reshapes paths only, it gives its shaded faces. The
+/// Offset Path of a layer with a fill of its own does not reach the member's 3D art.
 #[test]
 fn outlining_type_in_perspective_keeps_the_image_of_a_rendered_member() {
     use vectorcraft_doc::Effect;
@@ -770,6 +771,7 @@ fn outlining_type_in_perspective_keeps_the_image_of_a_rendered_member() {
             ("shaded", false, "warp.arc", false),
             ("rendered in an offset group", true, "warp.arc", false),
             ("rendered on an offset layer", true, "warp.arc", false),
+            ("rendered on an offset layer with a fill", true, "warp.arc", true),
             ("rendered in offset type", true, "path.offsetPath", false),
         ] {
             let art = |d: &mut vectorcraft_doc::Document| {
@@ -780,10 +782,15 @@ fn outlining_type_in_perspective_keeps_the_image_of_a_rendered_member() {
             s.execute("perspective.attach", &json!({"ids": [id.0], "plane": "right"})).unwrap();
             let params = if on_type == "warp.arc" { json!({"bend": 60}) } else { json!({"offset": 2}) };
             s.execute("effect.apply", &json!({"ids": [id.0], "effect": on_type, "params": params})).unwrap();
-            if what == "rendered on an offset layer" {
+            if what.starts_with("rendered on an offset layer") {
                 let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
                 let layer = d.ancestry(id).unwrap()[0];
-                d.node_mut(layer).unwrap().appearance.effects.push(offset());
+                let layer = d.node_mut(layer).unwrap();
+                if what.ends_with("with a fill") {
+                    let blue = vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb(0.2, 0.4, 0.6));
+                    layer.appearance = vectorcraft_doc::Appearance::basic(blue, vectorcraft_color::Paint::None, 0.0).into();
+                }
+                layer.appearance.effects.push(offset());
             }
             let doc = s.doc().unwrap().doc.clone();
             let on_canvas = || vectorcraft_render::effects::reshape(Some(&doc), doc.node(id).unwrap(), None).unwrap();

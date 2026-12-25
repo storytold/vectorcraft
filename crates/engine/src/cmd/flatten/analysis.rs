@@ -1230,9 +1230,21 @@ pub(crate) fn with_three_d_art<T>(faces: bool, f: impl FnOnce() -> T) -> T {
     if faces { f() } else { effects::drawing_three_d_members(false, f) }
 }
 
-/// Whether a group, layer or live object around object `id` of `d` is one that [`draws_faces`].
+/// Whether the art of object `id` of `d` draws 3D effects in Rendered mode as their shaded faces for the
+/// objects around it: one of them [`draws_faces`]. The members of a group or layer with a fill or stroke of
+/// its own keep their 3D effects past its effects and those of the groups and layers around it, so these
+/// do not count, except a Pathfinder or 3D effect, which takes the paths of the members.
 pub(crate) fn around_draws_faces(d: &Document, id: NodeId) -> bool {
-    d.ancestry(id).into_iter().flatten().any(|a| a != id && d.node(a).is_some_and(draws_faces))
+    let mut kept = false;
+    for n in d.ancestry(id).into_iter().flatten().rev().filter(|a| *a != id).filter_map(|a| d.node(a)) {
+        let container = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
+        kept |= container && n.appearance.items.iter().any(effects::paints);
+        let takes_paths = !container || effects::has_pathfinder(n) || effects::has_solid(n) || effects::has_revolve(n);
+        if draws_faces(n) && (takes_paths || !kept) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether the art in `n` draws 3D effects in Rendered mode as their shaded faces: `n` reshapes,
@@ -3642,12 +3654,21 @@ mod tests {
     }
 
     /// A root converted without its layer gives the image of a rendered member in its symbol's art,
-    /// or its shaded faces when the layer has an effect that reshapes paths only.
+    /// or its shaded faces when the layer has an effect that reshapes paths only. That effect does not
+    /// reach the 3D art on a layer, or in a group on it, with a fill of its own. A Pathfinder effect takes
+    /// the paths there too.
     #[test]
     fn rendered_members_in_a_root_follow_the_effects_of_its_layer() {
         use serde_json::json;
 
-        for (layer_effect, image) in [(None, true), (Some("path.offsetPath"), false)] {
+        for (layer_effects, paints, image) in [
+            (&[] as &[&str], None, true),
+            (&["path.offsetPath"], None, false),
+            (&["path.offsetPath"], Some("layer"), true),
+            (&["path.offsetPath"], Some("group"), true),
+            (&["pathfinder.add"], Some("layer"), false),
+            (&[effects::CROP_MARKS, "path.offsetPath"], None, false),
+        ] {
             let mut d = Document::new(200.0, 200.0);
             let solid = group_with_solid(&mut d, Rect::new(50.0, 50.0, 100.0, 100.0), true);
             d.symbols.push(vectorcraft_doc::Symbol { name: "Solid".into(), art: Arc::new(solid), dynamic: false });
@@ -3655,16 +3676,22 @@ mod tests {
             root.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 10}), visible: true });
             let layer = d.layers[0].id;
             let id = root.id;
-            d.insert(Some(layer), 0, root.clone()).unwrap();
-            if let Some(effect) = layer_effect {
+            let group = Node::group(d.alloc_id(), vec![Arc::new(root.clone())]);
+            let holder = group.id;
+            d.insert(Some(layer), 0, group).unwrap();
+            if let Some(paints) = paints {
+                let look = black_square(&mut d, Rect::ZERO).appearance;
+                d.node_mut(if paints == "layer" { layer } else { holder }).unwrap().appearance = look;
+            }
+            for effect in layer_effects {
                 let params = json!({"offset": 2});
-                d.node_mut(layer).unwrap().appearance.effects.push(Effect { id: effect.into(), params, visible: true });
+                d.node_mut(layer).unwrap().appearance.effects.push(Effect { id: (*effect).into(), params, visible: true });
             }
 
             let plain = Scratch::new(d.clone(), Default::default()).plain_root(&root, &d, id, None);
 
             let (images, paths) = images_and_paths(&plain);
-            assert_eq!((images, paths > 0), (usize::from(image), !image), "{layer_effect:?}");
+            assert_eq!((images, paths > 0), (usize::from(image), !image), "{layer_effects:?}, painted: {paints:?}");
         }
     }
 

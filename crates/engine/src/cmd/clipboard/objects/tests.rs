@@ -1210,7 +1210,8 @@ fn groups_with_paint_of_their_own_copy_as_paths() {
 
 /// A compound shape without a fill, in a group with a fill, becomes its area: the group paints that
 /// area once, and the shape's members, which the canvas does not draw, are not there. On its own the
-/// shape is written with that area as its fallback.
+/// shape is written with that area as its fallback. Without room for the area it is written without
+/// its members too.
 #[test]
 fn a_compound_shape_copies_as_its_area() {
     use super::budget::SymbolBudget;
@@ -1238,6 +1239,12 @@ fn a_compound_shape_copies_as_its_area() {
     let Some(Fallback::Nodes(nodes)) = node.fallback else { panic!("{:?}", node.fallback) };
     let CoKind::Group(area) = &nodes[0].kind else { panic!("{nodes:?}") };
     assert!(matches!(&area.children[..], [CoNode { kind: CoKind::Path(p), .. }] if p.fills.is_empty() && !p.subpaths.is_empty()), "{area:?}");
+
+    let mut w = super::write::Writer::new(&clip, usize::MAX);
+    w.symbols = SymbolBudget::with_room(0);
+    let node = w.node(&shape, false, super::write::Mode::Full, &mut vec![]).unwrap();
+    assert!(!matches!(node.fallback, Some(Fallback::Nodes(_))), "{:?}", node.fallback);
+    assert!(matches!(&node.kind, CoKind::Group(group) if group.children.is_empty()), "{:?}", node.kind);
 }
 
 /// A group whose own fill has an effect stays as it is with the painted groups in it, whose fills would

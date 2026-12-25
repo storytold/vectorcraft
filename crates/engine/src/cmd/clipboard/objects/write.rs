@@ -302,7 +302,7 @@ impl<'a> Writer<'a> {
         // Written as an empty group: only its fallback has its art.
         let undrawn = match &n.kind {
             NodeKind::SymbolInstance { .. } => own.contains(&needs::LIVE_OBJECT),
-            NodeKind::Group { .. } => is_warped_image(n),
+            NodeKind::Group { .. } => is_warped_image(n) || n.is_compound_shape(),
             _ => false,
         };
         // A reader may fall back an entire story if any frame needs an unsupported feature.
@@ -375,6 +375,7 @@ impl<'a> Writer<'a> {
                 // It draws the area its members make, not the members.
                 if n.is_compound_shape() {
                     own.push(needs::LIVE_OBJECT);
+                    return Some(CoKind::Group(Group::default()));
                 }
                 CoKind::Group(self.group(children, *clip, n.isolate, knockout, mode, own))
             }
