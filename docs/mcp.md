@@ -8053,6 +8053,11 @@ area, nor do objects, fills, or strokes at 0% opacity. Symbol instances, images,
 objects overlap by the bounds they are drawn in. The 3D effects of paths, type and groups, every raster effect,
 opacity masks and inline graphics in type do not change the areas.
 
+A geometry effect on an Intertwine group itself reshapes the objects and the parts drawn over others together, as it does
+in the plain group Object › Expand makes. The group's raster effects draw around all of that art, the copies of a
+Transform effect included. The overlap areas are found before the group's own effects, so `at` and `area`, and the
+Intertwine tool, take places on the objects as they are without them.
+
 `layer.move` and `node.move` add objects to an Intertwine group: an object placed inside the group or beside one of its
 members becomes a member, drawn in its row's order, with no arranged areas; the other members keep theirs. An object
 placed in a group that is a member becomes part of that member and is drawn with it. An object that is or holds an Intertwine group, a Repeat, a graph or a Live Paint group is refused, as

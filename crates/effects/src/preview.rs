@@ -5,7 +5,8 @@
 //! or compound path is given as its effected geometry, and a fill or stroke with geometry effects
 //! of its own paints its own geometry. Type, images, live objects and symbol instances are given as
 //! their reshaped art ([`reshape`]), and a symbol instance is also given as its reshaped art when
-//! its symbol's art has geometry effects. Groups and layers with geometry or Pathfinder effects of
+//! its symbol's art has geometry effects. For clicks, the raised parts of an Intertwine group keep
+//! the ids of the objects they are drawn from ([`intertwine_group`]). Groups and layers with geometry or Pathfinder effects of
 //! their own, or with a fill or stroke of their own that has geometry effects or paints members
 //! with geometry effects, are given as their evaluated art ([`evaluate_container`]). Blends,
 //! envelopes and repeats whose objects have geometry effects are given as their evaluated art
@@ -1653,6 +1654,8 @@ impl<'s, 'd> Drawn<'s, 'd> {
                 placed.visible = n.visible;
                 Some((placed, true))
             }
+            // A click finds the member it hits by the id of the art, so the raised parts keep theirs.
+            NodeKind::Intertwine { children } if !self.three_d && reshapes(n) => required(evaluate_container(doc, &intertwine_group(n, children))),
             _ if reshapes(n) => required(reshape(doc, n, None)),
             NodeKind::Text(_) if self.trim => self.trimmed_type_path_art(n).map(|art| (art, true)),
             NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) => {
@@ -1683,11 +1686,19 @@ impl<'s, 'd> Drawn<'s, 'd> {
             return None;
         }
         let mut m = n.clone();
+        let raises = matches!(n.kind, NodeKind::Intertwine { .. });
         let children = m.children_mut()?;
         for (i, mut c) in drawn {
             if let Some(slot) = children.get_mut(i) {
                 // Generating preview art cannot reveal a hidden member.
                 c.visible &= slot.visible;
+                // A click in an overlap area takes the member that is drawn on top there.
+                if raises && vectorcraft_doc::intertwine::tier_areas(slot).next().is_some() {
+                    let of = slot.extras();
+                    let mut extras = c.extras_mut();
+                    extras.intertwine = of.intertwine.clone();
+                    extras.intertwine_tiers = of.intertwine_tiers.clone();
+                }
                 *slot = Arc::new(c);
             }
         }
@@ -1812,6 +1823,19 @@ fn unstroked(clip: &Node) -> Node {
         }
     }
     n
+}
+
+/// Intertwine group `n` of `children` as a plain group of its art with its visible geometry effects
+/// and every raised part under the ids of the member it is drawn from
+/// ([`vectorcraft_doc::intertwine::expand_keeping_ids`]).
+fn intertwine_group(n: &Node, children: &[Arc<Node>]) -> Node {
+    let art = vectorcraft_doc::intertwine::expand_keeping_ids(children).into_iter().map(Arc::new).collect();
+    let mut group = Node::group(n.id, art);
+    group.visible = n.visible;
+    (group.opacity, group.blend, group.isolate) = (n.opacity, n.blend, n.isolate);
+    group.extras_mut().mask = n.extras().mask.clone();
+    group.appearance.effects = geometry_effects(n).into_iter().cloned().collect();
+    group
 }
 
 /// Whether `n` itself has a geometry effect that [`Drawn::own_art`] applies, its own or one of its
