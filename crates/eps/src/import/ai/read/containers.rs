@@ -7,7 +7,7 @@ use super::{
     AppearanceItem, Arc, BezPath, BlendMode, FillRule, HashMap, HashSet, LayerColor, Node, NodeId, NodeKind, Obj, Paint, PathData, PathEl, Rc,
     Reader, V, obj,
 };
-use crate::import::ai::envelope::WarpedLook;
+use crate::import::ai::envelope::{DashedLook, WarpedLook};
 use kurbo::Point;
 use vectorcraft_doc::{TextKind, TextObject, TextWrap, VariableKind};
 
@@ -709,8 +709,8 @@ impl<'a> Reader<'a> {
     }
 
     /// Gives the text slots of `copy`, a copy of `read` with ids of its own, the names, frames, paint,
-    /// clipped groups, unread styles and looks of warped type that those of `read` have. A look's copy
-    /// has ids of its own too.
+    /// clipped groups, groups with a look, unread styles, styles with dashes aligned to corners and looks
+    /// of warped type that those of `read` have. A look's copy has ids of its own too.
     pub(super) fn copy_slots(&mut self, read: &Node, copy: &Node) {
         if !holds_text_slot(read, 0) && !masks_with_text_slot(read, 0) {
             return;
@@ -729,6 +729,9 @@ impl<'a> Reader<'a> {
             copied(&mut self.ungrouped_looks, from, to);
             if let Some(slot) = self.type_clips.get(&from).and_then(|slot| ids.get(slot)).copied() {
                 self.type_clips.insert(to, slot);
+            }
+            if let Some(slot) = self.text_looks.get(&from).and_then(|slot| ids.get(slot)).copied() {
+                self.text_looks.insert(to, slot);
             }
             if let Some(beside) = self.type_left_plain.get(&from) {
                 // Past the budget the type is noted whatever is beside it ([`Self::style_marker`]).
@@ -752,6 +755,21 @@ impl<'a> Reader<'a> {
             self.warped_slots.insert(slot, self.warped_type.len());
             self.warped_type.push(WarpedLook { slot, look, left_out: None });
         }
+        // Type with dashes aligned to corners is in the copy over the copy of its look, and as many wait as
+        // there are checks left, as in [`Self::style_marker`].
+        let room = self.dash_checks.saturating_sub(self.dashed_type.len());
+        let dashed: Vec<DashedLook> = self
+            .dashed_type
+            .iter()
+            .filter_map(|d| {
+                let (slot, look) = (*ids.get(&d.slot)?, *ids.get(&d.look)?);
+                let mut styled = Node::clone(&d.styled);
+                styled.id = slot;
+                Some(DashedLook { slot, look, characters: d.characters, style: d.style.clone(), styled: Arc::new(styled) })
+            })
+            .take(room)
+            .collect();
+        self.dashed_type.extend(dashed);
     }
 
     pub(super) fn end_layer(&mut self) -> Result<(), String> {
@@ -843,7 +861,20 @@ impl<'a> Reader<'a> {
         // whether it is shown or not and whether guides show, and a group doesn't draw a hidden member or a left-out guide.
         let art = match children.as_slice() {
             [only] if !clip && only.visible && !matches!(only.kind, NodeKind::Path { guide: true, .. }) => only.clone(),
-            _ => Arc::new(self.new_node(NodeKind::Group { children, clip }, &f.gs)),
+            all => {
+                // Shown type over a look that it may take the place of once it is laid out
+                // ([`crate::import::ai::envelope::DashedLook`]): where it does, it is the art itself too, and
+                // takes the group's transparency and lock, which are none.
+                let styled = match all {
+                    [look, object] if !clip && object.visible && !object.locked && object.knockout == vectorcraft_doc::Knockout::Neutral => {
+                        self.dashed_type.last().filter(|d| (d.look, d.slot) == (look.id, object.id)).map(|d| d.slot)
+                    }
+                    _ => None,
+                };
+                let group = self.new_node(NodeKind::Group { children, clip }, &f.gs);
+                self.text_looks.extend(styled.map(|slot| (group.id, slot)));
+                Arc::new(group)
+            }
         };
         self.gs = f.gs;
         self.pending_unread_fill = f.pending_unread_fill;

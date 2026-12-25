@@ -1151,8 +1151,9 @@ type SlotMaps<'a> =
 /// Warped type stays type where its live warp draws as its look, where a text variable binds it
 /// (`bound_text`, by slot), and in the frames of threaded type (`threaded`). Elsewhere the look takes
 /// its place, and one note says how many did. The comparisons with the page leave out the boxes in
-/// `restyled`. Type in the masks of `drawn`, the drawn art kept aside for live envelopes, is settled
-/// too. No variable binds type in a mask ([`bind_variables`]), so none keeps it type. Type whose look
+/// `restyled`. Type in opacity masks is settled too, warped or with dashes aligned to corners, that in
+/// the masks of `drawn`, the drawn art kept aside for live envelopes, included. No variable binds type in
+/// a mask ([`bind_variables`]), so none keeps it type. Type whose look
 /// can't take its place stays type, with a note ([`ai::WARPED_TYPE_KEPT`]). Fails as
 /// [`resolve_text_wrap`] does when the looks give the wrap shapes too many anchors. Before that,
 /// the envelopes of type open live where they draw as their drawn art, with the type of their text
@@ -1207,7 +1208,20 @@ fn settle_warped_type(
     if !typed.kept.is_empty() && !notes.iter().any(|n| n == ai::ENVELOPE_TYPE_DRAWN) {
         notes.push(ai::ENVELOPE_TYPE_DRAWN.into());
     }
-    let dashed = warped.settle_dashed(doc, |slot| filled.get(&slot).and_then(only_text), grouped, threaded, restyled);
+    // Art kept aside is as deep as the envelope it can take the place of.
+    let envelopes = drawn.iter().map(|(id, _)| *id).chain(typed.put_back.iter().map(|(_, id, _)| *id));
+    let depths: std::collections::HashMap<NodeId, usize> = doc.index_paths(envelopes).into_iter().map(|(id, at)| (id, at.len())).collect();
+    // One that isn't in the layers itself (in a mask's art, say) counts as an object of a layer.
+    let depth = |id: &NodeId| depths.get(id).copied().unwrap_or(2);
+    let of_type = typed.put_back.iter_mut().flat_map(|(_, id, nodes)| nodes.iter_mut().map(move |n| (*id, n)));
+    let mut aside: Vec<(usize, &mut Node)> = drawn.iter_mut().map(|(id, n)| (*id, n)).chain(of_type).map(|(id, n)| (depth(&id), n)).collect();
+    // Warped type comes first: in masks both take from the same share of each page.
+    let (replaced, kept) = warped.settle_with(doc, &mut aside, made, threaded, restyled);
+    if kept > 0 {
+        notes.push(format!("{}: {kept}", ai::WARPED_TYPE_KEPT));
+    }
+    let made_alone = |slot| in_masks.get(&slot).or_else(|| filled.get(&slot)).and_then(only_text);
+    let dashed = warped.settle_dashed(doc, &mut aside, made_alone, grouped, threaded, restyled);
     for id in &dashed.live {
         // Like other type with an art style, it isn't weighed against the page.
         if let Some(text) = doc.node_mut(*id)
@@ -1217,17 +1231,6 @@ fn settle_warped_type(
         }
     }
     typed.ungrouped = dashed.ungrouped;
-    // Art kept aside is as deep as the envelope it can take the place of.
-    let envelopes = drawn.iter().map(|(id, _)| *id).chain(typed.put_back.iter().map(|(_, id, _)| *id));
-    let depths: std::collections::HashMap<NodeId, usize> = doc.index_paths(envelopes).into_iter().map(|(id, at)| (id, at.len())).collect();
-    // One that isn't in the layers itself (in a mask's art, say) counts as an object of a layer.
-    let depth = |id: &NodeId| depths.get(id).copied().unwrap_or(2);
-    let of_type = typed.put_back.iter_mut().flat_map(|(_, id, nodes)| nodes.iter_mut().map(move |n| (*id, n)));
-    let mut aside: Vec<(usize, &mut Node)> = drawn.iter_mut().map(|(id, n)| (*id, n)).chain(of_type).map(|(id, n)| (depth(&id), n)).collect();
-    let (replaced, kept) = warped.settle_with(doc, &mut aside, made, threaded, restyled);
-    if kept > 0 {
-        notes.push(format!("{}: {kept}", ai::WARPED_TYPE_KEPT));
-    }
     if replaced > 0 {
         notes.push(format!("{}: {replaced}", ai::WARPED_TYPE_DRAWN));
     }

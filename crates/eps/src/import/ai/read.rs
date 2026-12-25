@@ -738,8 +738,8 @@ struct Reader<'a> {
     ruler_guides: HashMap<NodeId, (Point, Point)>,
     /// Legacy compound member groups, even when followed by the generic `9 () XW` marker.
     compound_groups: HashSet<NodeId>,
-    /// Groups of a text object and its look (see [`Self::style_marker`]), which aren't a look, each
-    /// with the text object's slot id.
+    /// Groups of a text object and its look (see [`Self::style_marker`] and, for the art of an opacity
+    /// mask, [`Self::end_mask`]), which aren't a look, each with the text object's slot id.
     text_looks: HashMap<NodeId, NodeId>,
     /// [`Structure::type_left_plain`]: the [`TypeLeftPlain::beside`] list of each slot.
     type_left_plain: HashMap<NodeId, Vec<NodeId>>,
