@@ -1346,6 +1346,67 @@ fn layer_move_keeps_a_lone_members_group_with_its_own_opacity() {
     assert_eq!(kids(&s, g), [a, b]);
 }
 
+/// A member path that `text.createInPath` turns into type in a layer leaves its Intertwine group, and
+/// the group left with one member is taken apart, as when the path is moved out.
+#[test]
+fn type_made_in_a_layer_from_a_member_path_cleans_up_membership() {
+    let mut s = session();
+    let (g, a, b) = intertwined(&mut s);
+    arrange(&mut s, json!({"at": [50, 30]}));
+    let layer = parent(&s, g).unwrap();
+    let params = json!({"path": b.0, "mode": "onPath", "text": "a", "parent": layer.0});
+    let made = id_of(&s.execute("text.createInPath", &params).unwrap());
+    assert!(s.doc().unwrap().doc.node(g).is_none());
+    assert_eq!(kids(&s, layer), [a, made]);
+    assert!(!has_areas(&s, a));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(kids(&s, g), [a, b]);
+}
+
+/// A file's art goes into an Intertwine group only when the group takes what it holds, placed in a
+/// member's group or, with `replace`, in a member's place.
+#[test]
+fn a_placed_file_that_holds_a_repeat_is_refused_in_an_intertwine_group() {
+    let dir = Folder::new("intertwine-repeat");
+    // One file holds a rectangle, the other a Repeat of one.
+    let mut o = session();
+    let tile = id_of(&o.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 5, "height": 5})).unwrap());
+    let (plain, repeat) = (dir.file("plain.vectorcraft"), dir.file("repeat.vectorcraft"));
+    write(&plain, &vectorcraft_format::save_file(&o.doc().unwrap().doc));
+    o.execute("object.repeat.grid", &json!({"ids": [tile.0], "rows": 2, "cols": 2})).unwrap();
+    write(&repeat, &vectorcraft_format::save_file(&o.doc().unwrap().doc));
+
+    let mut s = session();
+    let (a, b) = rings(&mut s);
+    let p = id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 5, "height": 5})).unwrap());
+    select(&mut s, &[p]);
+    let pg = id_of(&s.execute("object.group", &json!({})).unwrap());
+    select(&mut s, &[a, b, pg]);
+    let g = id_of(&s.execute("object.intertwine.make", &json!({})).unwrap());
+    let refused = |s: &mut Session, command: &str, params: Value| {
+        let (before, undo) = (s.doc().unwrap().doc.clone(), undo_len(s));
+        let err = s.execute(command, &params).unwrap_err();
+        assert!(err.to_string().contains("a Repeat can't be intertwined"), "{command} {params}: {err}");
+        assert!(s.doc().unwrap().doc == before, "{command} {params}: the document is as it was");
+        assert_eq!(undo_len(s), undo, "{command} {params}: no undo step");
+    };
+    refused(&mut s, "file.place", json!({"path": repeat, "link": false, "parent": pg.0}));
+    select(&mut s, &[b]);
+    refused(&mut s, "file.place", json!({"path": repeat, "link": false, "replace": true}));
+
+    // A linked document is one object, and the group takes it. It takes a copy of the plain file too.
+    let place = |s: &mut Session, params: Value| NodeId(s.execute("file.place", &params).unwrap()["ids"][0].as_u64().unwrap());
+    let linked = place(&mut s, json!({"path": repeat, "parent": pg.0}));
+    let copy = place(&mut s, json!({"path": plain, "link": false, "parent": pg.0}));
+    assert_eq!(kids(&s, pg), [p, linked, copy]);
+    select(&mut s, &[b]);
+    let new = place(&mut s, json!({"path": plain, "link": false, "replace": true}));
+    assert_eq!(kids(&s, g), [a, new, pg]);
+    // Outside the group, the Repeat goes in too.
+    let layer = parent(&s, g).unwrap();
+    place(&mut s, json!({"path": repeat, "link": false, "parent": layer.0}));
+}
+
 #[test]
 fn node_move_and_send_to_current_layer_clean_up_membership() {
     let mut s = session();

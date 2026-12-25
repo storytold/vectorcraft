@@ -524,6 +524,285 @@ fn a_file_read_apart_from_the_session_replaces_what_was_selected_when_place_star
     }
 }
 
+/// Opens the art of a new symbol for editing → the layer that shows it.
+fn symbol_layer(s: &mut Session) -> Value {
+    s.execute("shape.rectangle", &json!({"x": 100, "y": 50, "width": 80, "height": 40})).unwrap();
+    let instance = s.execute("symbol.new", &json!({"name": "Box"})).unwrap()["id"].clone();
+    s.execute("symbol.edit", &json!({"id": instance})).unwrap()["layer"].clone()
+}
+
+/// A blue image read for `parent`.
+fn read_for(s: &mut Session, parent: &Value) -> crate::cmd::place::PlaceRead {
+    let p = with(file("blue.png", &png(8, 8, [0, 0, 255, 255], None)), json!({"parent": parent}));
+    s.prepare_place(&p).unwrap().read().unwrap()
+}
+
+/// A file read apart from the session for a `parent` goes into that group, or into the layer of the
+/// symbol being edited, after an ordinary drag: its second preview takes back what the first one
+/// drew, and the parent stays. So does a group that only a preview had made when the file was read,
+/// once that preview is kept.
+#[test]
+fn a_file_read_for_a_parent_goes_into_it_after_a_drag() {
+    for made_by in ["a step", "a preview", "symbol editing"] {
+        let mut s = session();
+        let parent = match made_by {
+            "a step" => s.execute("object.newGroup", &json!({})).unwrap()["id"].clone(),
+            "a preview" => {
+                s.begin_interaction("Group").unwrap();
+                s.preview("object.newGroup", &json!({})).unwrap()["id"].clone()
+            }
+            _ => symbol_layer(&mut s),
+        };
+        let read = read_for(&mut s, &parent);
+        if made_by == "a preview" {
+            s.commit_interaction().unwrap();
+        }
+        let rollbacks = s.doc().unwrap().rollbacks;
+        s.begin_interaction("Rectangle").unwrap();
+        for width in [10, 20] {
+            s.preview("shape.rectangle", &json!({"x": 50, "y": 50, "width": width, "height": 10})).unwrap();
+        }
+        s.commit_interaction().unwrap();
+        assert!(s.doc().unwrap().rollbacks > rollbacks, "{made_by}");
+        let placed = s.place_read(read).unwrap()["ids"][0].clone();
+        assert_eq!(node(&s, &parent).children().unwrap().last().map(|n| json!(n.id.0)), Some(placed), "{made_by}");
+    }
+}
+
+/// An undo, a canceled or replaced preview and symbol editing left with no change take back the group
+/// or layer they made: a file read for it goes nowhere, even when a new group has its id.
+#[test]
+fn a_file_read_for_a_parent_that_was_taken_back_is_not_placed() {
+    for made_by in ["a step", "a preview", "a replaced preview", "symbol editing"] {
+        let mut s = session();
+        let parent = match made_by {
+            "a step" => s.execute("object.newGroup", &json!({})).unwrap()["id"].clone(),
+            "a preview" | "a replaced preview" => {
+                s.begin_interaction("Group").unwrap();
+                s.preview("object.newGroup", &json!({})).unwrap()["id"].clone()
+            }
+            _ => symbol_layer(&mut s),
+        };
+        let read = read_for(&mut s, &parent);
+        match made_by {
+            "a step" => drop(s.execute("edit.undo", &json!({})).unwrap()),
+            "a preview" => s.cancel_interaction().unwrap(),
+            "a replaced preview" => {}
+            _ => drop(s.execute("symbol.exitEditing", &json!({})).unwrap()),
+        }
+        let next = if made_by == "a replaced preview" {
+            let group = s.preview("object.newGroup", &json!({})).unwrap()["id"].clone();
+            s.commit_interaction().unwrap();
+            group
+        } else {
+            s.execute("object.newGroup", &json!({})).unwrap()["id"].clone()
+        };
+        assert_eq!(next, parent, "{made_by}: the next group takes the id");
+        let before = snapshot(&s);
+        let err = s.place_read(read).unwrap_err();
+        assert!(err.to_string().contains("the id may name another layer or group"), "{made_by}: {err}");
+        assert!(snapshot(&s) == before, "{made_by}: nothing placed, selected or journaled");
+    }
+}
+
+/// A command that keeps the preview that made the group and then panics brings the preview back. When
+/// the next preview fails and the interaction ends with nothing to keep, the group is gone: a file
+/// read for it goes nowhere, even when a new group has its id.
+#[test]
+fn a_file_read_for_a_parent_whose_kept_preview_was_rolled_back_is_not_placed() {
+    let mut s = session();
+    s.begin_interaction("Group").unwrap();
+    let parent = s.preview("object.newGroup", &json!({})).unwrap()["id"].clone();
+    let read = read_for(&mut s, &parent);
+    let r = s.run_guarded("test.panic", |s| {
+        s.commit_interaction()?;
+        s.run_nested(|_| panic!("boom"))
+    });
+    assert!(matches!(r, Err(crate::EngineError::Internal { .. })), "the panic is returned as an internal error");
+    assert!(s.in_interaction(), "the preview is back");
+    assert!(s.preview("unknown.command", &json!({})).is_err(), "an unknown preview command returns an error");
+    s.commit_interaction().unwrap();
+    assert_eq!(s.execute("object.newGroup", &json!({})).unwrap()["id"], parent, "the next group takes the id");
+    let before = snapshot(&s);
+    let err = s.place_read(read).unwrap_err();
+    assert!(err.to_string().contains("the id may name another layer or group"), "{err}");
+    assert!(snapshot(&s) == before, "nothing placed, selected or journaled");
+}
+
+/// A command that draws and then panics puts the preview that made the group back as it was: a file read
+/// for the group goes into it once the preview is kept, and nowhere when another preview replaced it.
+#[test]
+fn a_file_read_for_a_previewed_parent_goes_into_it_after_a_command_panicked() {
+    for replaced in [false, true] {
+        let mut s = session();
+        s.begin_interaction("Group").unwrap();
+        let parent = s.preview("object.newGroup", &json!({})).unwrap()["id"].clone();
+        let read = read_for(&mut s, &parent);
+        let (rollbacks, shown) = (s.doc().unwrap().rollbacks, s.doc().unwrap().doc.clone());
+        let r = s.run_guarded("test.panic", |s| {
+            s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 10, "height": 10}))?;
+            panic!("boom")
+        });
+        assert!(matches!(r, Err(crate::EngineError::Internal { .. })), "the panic is returned as an internal error");
+        let st = s.doc().unwrap();
+        assert_eq!(st.rollbacks, rollbacks + 1, "the rectangle was taken back");
+        assert!(Arc::ptr_eq(&st.doc, &shown), "the same preview is on show again");
+        if replaced {
+            assert_eq!(s.preview("object.newGroup", &json!({})).unwrap()["id"], parent, "the next preview's group takes the id");
+        }
+        s.commit_interaction().unwrap();
+        if replaced {
+            let before = snapshot(&s);
+            let err = s.place_read(read).unwrap_err();
+            assert!(err.to_string().contains("the id may name another layer or group"), "{err}");
+            assert!(snapshot(&s) == before, "nothing placed, selected or journaled");
+        } else {
+            let placed = s.place_read(read).unwrap()["ids"][0].clone();
+            assert_eq!(node(&s, &parent).children().unwrap().last().map(|n| json!(n.id.0)), Some(placed));
+        }
+    }
+}
+
+/// A command from outside a tool's drag that puts the drag's preview back, keeps it and then panics takes
+/// the group the preview made away again: a file read for it goes nowhere, even when a new group has its id.
+#[test]
+fn a_file_read_for_a_parent_whose_set_aside_preview_was_kept_and_rolled_back_is_not_placed() {
+    let mut s = session();
+    s.begin_interaction("Group").unwrap();
+    s.active_mut().unwrap().interaction.as_mut().unwrap().tool = true;
+    let parent = s.preview("object.newGroup", &json!({})).unwrap()["id"].clone();
+    let read = read_for(&mut s, &parent);
+    let r = s.outside_interaction("test.panic", &json!({}), |s| {
+        s.run_guarded("test.panic", |s| {
+            s.put_back_interaction();
+            s.commit_interaction()?;
+            s.run_nested(|_| panic!("boom"))
+        })
+    });
+    assert!(matches!(r, Err(crate::EngineError::Internal { .. })), "the panic is returned as an internal error");
+    assert!(!s.in_interaction(), "the command kept the preview before it panicked");
+    assert_eq!(s.execute("object.newGroup", &json!({})).unwrap()["id"], parent, "the next group takes the id");
+    let before = snapshot(&s);
+    let err = s.place_read(read).unwrap_err();
+    assert!(err.to_string().contains("the id may name another layer or group"), "{err}");
+    assert!(snapshot(&s) == before, "nothing placed, selected or journaled");
+}
+
+/// An undo group's one step can enter symbol editing and make a group outside the symbol's layer.
+/// Leaving symbol editing with no change takes that step back: a file read for the group goes nowhere,
+/// even when a new group has its id.
+#[test]
+fn a_file_read_for_a_parent_made_in_the_step_that_entered_symbol_editing_is_not_placed_after_leaving() {
+    for previewed in [false, true] {
+        let mut s = session();
+        s.execute("shape.rectangle", &json!({"x": 100, "y": 50, "width": 80, "height": 40})).unwrap();
+        let instance = s.execute("symbol.new", &json!({"name": "Box"})).unwrap()["id"].clone();
+        let outside = json!({"parent": s.doc().unwrap().doc.default_layer().unwrap().0});
+        s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+        s.execute("symbol.edit", &json!({"id": instance})).unwrap();
+        let parent = if previewed {
+            s.begin_interaction("Group").unwrap();
+            s.preview("object.newGroup", &outside).unwrap()["id"].clone()
+        } else {
+            s.execute("object.newGroup", &outside).unwrap()["id"].clone()
+        };
+        let read = read_for(&mut s, &parent);
+        if previewed {
+            s.commit_interaction().unwrap();
+        }
+        s.execute("symbol.exitEditing", &json!({})).unwrap();
+        s.execute("edit.undoGroup.end", &json!({})).unwrap();
+        assert!(s.doc().unwrap().doc.node(NodeId(parent.as_u64().unwrap())).is_none(), "previewed {previewed}: the group is gone");
+        let taken = (0..10).any(|_| s.execute("object.newGroup", &json!({})).unwrap()["id"] == parent);
+        assert!(taken, "previewed {previewed}: a new group takes the id");
+        let before = snapshot(&s);
+        let err = s.place_read(read).unwrap_err();
+        assert!(err.to_string().contains("the id may name another layer or group"), "previewed {previewed}: {err}");
+        assert!(snapshot(&s) == before, "previewed {previewed}: nothing placed, selected or journaled");
+    }
+}
+
+/// A group made in a step of its own while a symbol is edited, in another layer, stays when symbol
+/// editing ends, and when it is entered again and left with no change: a file read for it goes into it.
+#[test]
+fn a_file_read_for_a_parent_goes_into_it_after_a_later_symbol_editing_is_left() {
+    let mut s = session();
+    s.execute("shape.rectangle", &json!({"x": 100, "y": 50, "width": 80, "height": 40})).unwrap();
+    let instance = s.execute("symbol.new", &json!({"name": "Box"})).unwrap()["id"].clone();
+    let outside = json!({"parent": s.doc().unwrap().doc.default_layer().unwrap().0});
+    s.execute("symbol.edit", &json!({"id": instance})).unwrap();
+    let parent = s.execute("object.newGroup", &outside).unwrap()["id"].clone();
+    let read = read_for(&mut s, &parent);
+    s.execute("symbol.exitEditing", &json!({})).unwrap();
+    let taken_back = s.doc().unwrap().symbol_entries_taken_back.len();
+    s.execute("symbol.edit", &json!({"id": instance})).unwrap();
+    s.execute("symbol.exitEditing", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().symbol_entries_taken_back.len(), taken_back + 1, "the second entry is taken back");
+    let placed = s.place_read(read).unwrap()["ids"][0].clone();
+    assert_eq!(node(&s, &parent).children().unwrap().last().map(|n| json!(n.id.0)), Some(placed));
+}
+
+/// A file can hold a group whose id is past every id that new nodes get. Entering symbol editing and
+/// leaving it with no change frees only the ids that entering took: a file read for that group goes
+/// into it.
+#[test]
+fn a_file_read_for_a_parent_with_an_id_past_the_new_ones_goes_into_it_after_symbol_editing_is_left() {
+    let mut s = session();
+    let st = s.active_mut().unwrap();
+    let layer = st.doc.default_layer();
+    let past = NodeId((1 << 62) + 1);
+    let group = Node::new(past, NodeKind::Group { children: vec![], clip: false });
+    Arc::make_mut(&mut st.doc).insert(layer, usize::MAX, group).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 100, "y": 50, "width": 80, "height": 40})).unwrap();
+    let instance = s.execute("symbol.new", &json!({"name": "Box"})).unwrap()["id"].clone();
+    let parent = json!(past.0);
+    let read = read_for(&mut s, &parent);
+    assert!(s.doc().unwrap().doc.peek_next_id() < past.0, "new nodes get lower ids");
+    let taken_back = s.doc().unwrap().symbol_entries_taken_back.len();
+    s.execute("symbol.edit", &json!({"id": instance})).unwrap();
+    s.execute("symbol.exitEditing", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().symbol_entries_taken_back.len(), taken_back + 1, "the entry is taken back");
+    let placed = s.place_read(read).unwrap()["ids"][0].clone();
+    assert_eq!(node(&s, &parent).children().unwrap().last().map(|n| json!(n.id.0)), Some(placed));
+}
+
+/// A command from outside a tool's drag that changes nothing sets the drag's preview aside and puts it
+/// back as it was, before and after a file is read for the group the preview made: the file goes into
+/// the group once the preview is kept, and nowhere when another preview replaced it.
+#[test]
+fn a_file_read_for_a_previewed_parent_goes_into_it_after_the_preview_was_set_aside() {
+    for replaced in [false, true] {
+        let mut s = session();
+        s.execute("shape.rectangle", &json!({"x": 100, "y": 50, "width": 80, "height": 40})).unwrap();
+        s.begin_interaction("Group").unwrap();
+        s.active_mut().unwrap().interaction.as_mut().unwrap().tool = true;
+        let parent = s.preview("object.newGroup", &json!({})).unwrap()["id"].clone();
+        let set_aside = |s: &mut Session| {
+            let (rollbacks, shown) = (s.doc().unwrap().rollbacks, s.doc().unwrap().doc.clone());
+            s.execute("css.export", &json!({"scope": "all", "unnamed": true})).unwrap();
+            let st = s.doc().unwrap();
+            assert_eq!(st.rollbacks, rollbacks + 1, "the export set the preview aside");
+            assert!(Arc::ptr_eq(&st.doc, &shown), "the same preview is on show again");
+        };
+        set_aside(&mut s);
+        let read = read_for(&mut s, &parent);
+        set_aside(&mut s);
+        if replaced {
+            assert_eq!(s.preview("object.newGroup", &json!({})).unwrap()["id"], parent, "the next preview's group takes the id");
+        }
+        s.commit_interaction().unwrap();
+        if replaced {
+            let before = snapshot(&s);
+            let err = s.place_read(read).unwrap_err();
+            assert!(err.to_string().contains("the id may name another layer or group"), "{err}");
+            assert!(snapshot(&s) == before, "nothing placed, selected or journaled");
+        } else {
+            let placed = s.place_read(read).unwrap()["ids"][0].clone();
+            assert_eq!(node(&s, &parent).children().unwrap().last().map(|n| json!(n.id.0)), Some(placed));
+        }
+    }
+}
+
 /// Every open document with its art, selection and undo steps, and the journal, tool and tool
 /// options: what a refused hand-off leaves as it was.
 type Snapshot = (Vec<(u64, Arc<vectorcraft_doc::Document>, Vec<NodeId>, usize)>, usize, &'static str, Value);
