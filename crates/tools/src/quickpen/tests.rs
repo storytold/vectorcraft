@@ -533,6 +533,21 @@ fn drawing_line(a: Point, b: Point) -> (Document, NodeId, QuickPenTool) {
     (d, id, t)
 }
 
+/// The next piece's label stays right of and below the pointer in a view turned with Rotate View.
+#[test]
+fn the_measurement_label_stays_beside_the_pointer_in_a_turned_view() {
+    let (d, id, _) = drawing_line(pt(300.0, 300.0), pt(400.0, 350.0));
+    let (s, p) = (Selection { objects: vec![id], ..Selection::default() }, paint());
+    let c = ToolContext { smart_guides: false, ..cx(&d, &s, &p) };
+    let to = pt(450.0, 250.0);
+    check_label_beside_point("quickPen", &c, |c| {
+        let drawing = Drawing { id: Some(id), seen: Seen::of(&d, id), ..Default::default() };
+        let mut t = QuickPenTool { drawing: Some(drawing), ..Default::default() };
+        t.pointer(c, &PointerEvent::new(PointerKind::Move, to.x, to.y));
+        (Box::new(t), to)
+    });
+}
+
 /// With Snap to Pixel on, Smart Guides label the anchor that a press takes, of the path being drawn or
 /// of a selected one, not what the whole pixel beside it lines up with.
 #[test]

@@ -64,6 +64,7 @@ use serde_json::{Map, Value, json};
 use vectorcraft_doc::canvas::coord_limit;
 
 use crate::guides::{DrawSnap, Leave};
+use crate::select::past_mark;
 use crate::value_box::{Typed, ValueBox, ValueEdit, ValueKind, direction};
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
@@ -955,7 +956,7 @@ impl Tool for CircleTool {
         }
         let color = crate::draw2::FEEDBACK;
         let circle = drawn_circle(&points, self.centered, self.options.standard_anchors);
-        let label = |p: Point, text: String| Overlay::Measure { p: p + Vec2::new(cx.tol(12.0), cx.tol(12.0)), text };
+        let label = |p: Point, text: String| Overlay::Measure { p: past_mark(cx, p), text };
         let values = self.value_box(cx, circle);
         if let Some((c, r)) = circle {
             // The path the release draws: with `standardAnchors` off, the one with an anchor at each

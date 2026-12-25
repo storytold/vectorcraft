@@ -1625,14 +1625,31 @@ pub(crate) fn screen_offset(cx: &ToolContext, d: Vec2) -> (f64, f64) {
 /// How far a drag's label moves right and down on screen to clear the mark beside the crosshair.
 const PAST_MARK_PX: f64 = 12.0;
 
-/// Where the label of a drag goes with the pointer at `p` (where the crosshair is, not the point it
-/// snapped to) so that the mark beside the crosshair does not cover it: [`PAST_MARK_PX`] right and
-/// down on screen, also in a turned view.
+/// Where the label beside `p` goes: [`PAST_MARK_PX`] right and down on screen, also in a turned view.
+/// For a tool whose cursor has a mark beside the crosshair, `p` is where the pointer is, not the
+/// point it snapped to, so that the mark does not cover the label.
 pub(crate) fn past_mark(cx: &ToolContext, p: Point) -> Point {
     match cx.screen {
         Some(s) if s.right.hypot2() > 0.0 && s.down.hypot2() > 0.0 => p + (s.right + s.down) * PAST_MARK_PX,
         _ => p + Vec2::new(cx.tol(PAST_MARK_PX), cx.tol(PAST_MARK_PX)),
     }
+}
+
+/// Where the label of box `r` goes: [`past_mark`] of the corner that shows farthest right and down on
+/// screen, so the label stays outside the box in a turned view too. In a view that is not turned
+/// that is the box's bottom-right corner. Where two corners show equally far, in a view turned 135°,
+/// the label keeps to the same one while the box changes size.
+pub(crate) fn past_box(cx: &ToolContext, r: Rect) -> Point {
+    /// How much farther (screen points) a corner shows before it takes the label: more than the
+    /// rounding of two equal reaches.
+    const FARTHER_PX: f64 = 0.01;
+    let reach = |c: Point| {
+        let (x, y) = screen_offset(cx, c - r.center());
+        x + y
+    };
+    let corners = [Point::new(r.x0, r.y1), Point::new(r.x0, r.y0), Point::new(r.x1, r.y0)];
+    let corner = corners.into_iter().fold(Point::new(r.x1, r.y1), |best, c| if reach(c) > reach(best) + FARTHER_PX { c } else { best });
+    past_mark(cx, corner)
 }
 
 /// The handle of box `b` whose centre is within `reach` screen points of `p` along each screen

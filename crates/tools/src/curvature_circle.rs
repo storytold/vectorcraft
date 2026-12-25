@@ -34,6 +34,7 @@ use vectorcraft_doc::NodeId;
 use vectorcraft_doc::canvas::coord_limit;
 
 use crate::option_check;
+use crate::select::past_mark;
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
 pub const ID: &str = "curvatureCircle";
@@ -330,7 +331,7 @@ impl Tool for CurvatureCircleTool {
                 o.push(Overlay::Anchor { p: c.at, color, filled: true, size: 6.0 });
                 if cx.measurement_labels && self.options.annotate_radius {
                     let star = if c.nominal { "*" } else { "" };
-                    o.push(Overlay::Measure { p: c.at + Vec2::new(cx.tol(12.0), cx.tol(12.0)), text: format!("R: {}{star}", cx.len(r)) });
+                    o.push(Overlay::Measure { p: past_mark(cx, c.at), text: format!("R: {}{star}", cx.len(r)) });
                 }
             }
             Some(Found::Refused(text, at)) => o.push(Overlay::Label { p: at, text: text.into(), color }),

@@ -815,6 +815,27 @@ fn clicks_go_on_from_a_current_end_and_the_other_end_closes() {
     assert!(matches!(edit_op(&a[0]), Some(("extend", v)) if v["end"] == "start" && v["from"] == "keep"), "{a:?}");
 }
 
+/// The label stays right of and below the pointer in a view turned with Rotate View, both going on
+/// from the current end of a selected path and while drawing one.
+#[test]
+fn the_measurement_label_stays_beside_the_pointer_in_a_turned_view() {
+    let p = paint();
+    let to = pt(650.0, 60.0);
+    let hover = |mut t: CurvatureTool, c: &ToolContext| -> (Box<dyn Tool>, Point) {
+        t.pointer(c, &PointerEvent::new(PointerKind::Move, to.x, to.y));
+        (Box::new(t), to)
+    };
+    let (d, id) = doc_with(wave());
+    let s = selected(id, Some(4));
+    check_label_beside_point("from a selected path's end", &quiet(&d, &s, &p), |c| hover(CurvatureTool::default(), c));
+    let (d, id) = doc_with(SubPath::polyline(&[pt(100.0, 100.0), pt(200.0, 150.0)], false));
+    let s = selected(id, None);
+    let pts = [(pt(100.0, 100.0), false), (pt(200.0, 150.0), false)];
+    check_label_beside_point("a path being drawn", &quiet(&d, &s, &p), |c| {
+        hover(CurvatureTool { id: Some(id), pts: pts.to_vec(), ..CurvatureTool::default() }, c)
+    });
+}
+
 /// With Enable Rubber Band for the Curvature tool off, the preview curve is hidden but
 /// Measurement Labels still shows the readout, both while drawing a path and going on from the
 /// current end of a selected one.

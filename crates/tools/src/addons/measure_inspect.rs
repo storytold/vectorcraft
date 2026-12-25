@@ -6,13 +6,14 @@
 //! and Alt the one at the pointer. Readouts are in the document's units; nothing is drawn into the
 //! document (`addon.pathtools.inspect` gives agents the same readouts).
 
-use craft_geom::{Point, Vec2};
+use craft_geom::Point;
 use craft_pathops::addons::pathtools::{Inspection, inspect};
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::{HitOptions, hit_test};
 use vectorcraft_doc::{NodeId, Unit};
 
 use crate::guides::DrawSnap;
+use crate::select::past_mark;
 use crate::xform::measure;
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
@@ -137,11 +138,10 @@ impl Tool for MeasureInspectTool {
 
     fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
         let mut out = vec![];
-        let off = Vec2::new(cx.tol(14.0), cx.tol(14.0));
         if let Some((a, b)) = self.line.filter(|(a, b)| a != b) {
             let (dist, ang, dx, dy) = measure(a, b);
             out.push(Overlay::Line { a, b, color: CYAN, dashed: false });
-            out.push(Overlay::Measure { p: b + off, text: format!("D: {}\nAngle: {ang:.1}°\n{}", cx.len(dist), cx.offset_label(dx, dy)) });
+            out.push(Overlay::Measure { p: past_mark(cx, b), text: format!("D: {}\nAngle: {ang:.1}°\n{}", cx.len(dist), cx.offset_label(dx, dy)) });
         }
         if let Some((id, i)) = self.hover.as_ref().filter(|_| !self.dragging) {
             if let Some(sp) =
@@ -156,7 +156,7 @@ impl Tool for MeasureInspectTool {
             }
             let at = i.anchor.as_ref().map_or(i.point, |a| a.p);
             out.push(Overlay::Anchor { p: at, color: ORANGE, filled: i.anchor.is_some(), size: 6.0 });
-            out.push(Overlay::Measure { p: at + off, text: readout(cx, i) });
+            out.push(Overlay::Measure { p: past_mark(cx, at), text: readout(cx, i) });
         }
         out.extend(self.snap.guides().iter().filter(|_| self.dragging).cloned());
         out
@@ -182,6 +182,7 @@ impl Tool for MeasureInspectTool {
 mod tests {
     use super::*;
     use crate::testutil::*;
+    use craft_geom::Vec2;
     use vectorcraft_doc::{CharStyle, Document, Node, NodeKind, Selection, TextObject};
     use vectorcraft_text::{FontDb, layout as layout_text};
 

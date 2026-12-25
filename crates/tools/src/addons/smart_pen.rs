@@ -25,7 +25,7 @@
 
 use std::borrow::Cow;
 
-use craft_geom::{Anchor, BezPath, Point, Rect, SubPath, Vec2, constrain_angle_from};
+use craft_geom::{Anchor, BezPath, Point, Rect, SubPath, constrain_angle_from};
 use craft_pathops::addons::pathtools::SMOOTH_RATIO;
 use craft_pathops::addons::pen::{leave_handle, straighten_segment};
 use serde_json::{Value, json};
@@ -36,6 +36,7 @@ use crate::direct::hit_handle_over;
 use crate::draw2::{anchor_in, hit_segment, segment_in, shown_paths};
 use crate::guides::{DrawSnap, Leave};
 use crate::pen::{PulledHandles, active_path, close_drag, continue_from, end_point, first_anchor, open_end_at};
+use crate::select::past_mark;
 use crate::{Action, Cursor, Mods, Overlay, PixelOp, PointerEvent, PointerKind, Tool, ToolContext, ToolKey, drawn};
 
 /// The tool's id.
@@ -641,7 +642,7 @@ impl Tool for SmartPenTool {
                 && cx.measurement_labels
                 && last.distance(h) > 1e-9
             {
-                o.push(Overlay::Measure { p: h + Vec2::new(cx.tol(12.0), cx.tol(12.0)), text: cx.segment_measure_label(last, h) });
+                o.push(Overlay::Measure { p: past_mark(cx, h), text: cx.segment_measure_label(last, h) });
             }
         }
         if !self.busy()

@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::{LiveShape, Node, NodeKind, ellipse_arc_with_anchors};
 
 use crate::guides::{DrawSnap, Leave};
+use crate::select::past_mark;
 use crate::shape::{box_params, space_moves, turned_box};
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
@@ -1108,7 +1109,7 @@ impl Tool for Box3dTool {
     fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
         let mut o = self.snap.guides().to_vec();
         if let Some(s) = self.start.filter(|_| self.began && cx.measurement_labels) {
-            let p = self.last + Vec2::new(cx.tol(12.0), cx.tol(12.0));
+            let p = past_mark(cx, self.last);
             let (r, _) = turned_box(s, self.last, self.mods, cx.constrain_angle);
             o.push(Overlay::Measure { p, text: cx.size_label(r.width(), r.height()) });
         }

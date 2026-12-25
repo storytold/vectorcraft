@@ -28,6 +28,7 @@ use vectorcraft_doc::{NodeId, Selection};
 
 use super::{FEEDBACK, anchor_in, curvature_spline, editable_paths, end_handle, segment_in, smooth_handles};
 use crate::guides::{DrawSnap, Leave, Targets};
+use crate::select::past_mark;
 use crate::{Action, Cursor, DrawingSelection, Mods, Overlay, PixelOp, PointerEvent, PointerKind, Tool, ToolContext, ToolKey, drawn};
 
 /// The command that edits a selected path.
@@ -920,7 +921,7 @@ impl Tool for CurvatureTool {
                     o.push(Overlay::Path { path: bp, color: FEEDBACK, width: 1.0, dashed: false });
                 }
                 if cx.measurement_labels && e.p.distance(h) > 1e-9 {
-                    o.push(Overlay::Measure { p: h + Vec2::new(cx.tol(12.0), cx.tol(12.0)), text: cx.segment_measure_label(e.p, h) });
+                    o.push(Overlay::Measure { p: past_mark(cx, h), text: cx.segment_measure_label(e.p, h) });
                 }
             }
             return o;
@@ -939,7 +940,7 @@ impl Tool for CurvatureTool {
                 && cx.measurement_labels
                 && from.distance(h) > 1e-9
             {
-                o.push(Overlay::Measure { p: h + Vec2::new(cx.tol(12.0), cx.tol(12.0)), text: cx.segment_measure_label(*from, h) });
+                o.push(Overlay::Measure { p: past_mark(cx, h), text: cx.segment_measure_label(*from, h) });
             }
         }
         for (i, (p, _)) in self.pts.iter().enumerate() {

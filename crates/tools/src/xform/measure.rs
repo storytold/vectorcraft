@@ -3,11 +3,12 @@
 //! document is never changed. Escape during a drag cancels it: the result of the drag before
 //! comes back.
 
-use craft_geom::{Point, Vec2};
+use craft_geom::Point;
 use serde_json::{Value, json};
 
 use super::CYAN;
 use crate::guides::DrawSnap;
+use crate::select::past_mark;
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
 #[derive(Default)]
@@ -99,10 +100,7 @@ impl Tool for MeasureTool {
         // Measurement Labels decides the readout; the line the tool draws stays.
         if cx.measurement_labels {
             let (dist, ang, dx, dy) = measure(a, b);
-            out.push(Overlay::Measure {
-                p: b + Vec2::new(cx.tol(12.0), cx.tol(12.0)),
-                text: format!("D: {}\nAngle: {ang:.1}°\n{}", cx.len(dist), cx.offset_label(dx, dy)),
-            });
+            out.push(Overlay::Measure { p: past_mark(cx, b), text: format!("D: {}\nAngle: {ang:.1}°\n{}", cx.len(dist), cx.offset_label(dx, dy)) });
         }
         out.extend(guides);
         out
@@ -129,7 +127,7 @@ mod tests {
     use crate::testutil::*;
     use crate::{GlyphSnap, ScreenFrame};
     use craft_geom::kurbo::{ParamCurve, Shape};
-    use craft_geom::{Affine, Rect};
+    use craft_geom::{Affine, Rect, Vec2};
     use vectorcraft_doc::{CharStyle, Document, Node, NodeKind, Selection, TextObject};
     use vectorcraft_text::{FontDb, layout as layout_text};
 
