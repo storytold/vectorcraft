@@ -61,13 +61,7 @@ thread_local! {
 /// About how many dashes [`dash`] cuts `bp` into with the pattern `d`, without making them; 0 for a
 /// line it leaves solid.
 pub fn dash_count(bp: &BezPath, d: &Dash) -> usize {
-    let period: f64 = d.pattern.iter().sum();
-    if !d.is_drawn() || !period.is_finite() {
-        return 0;
-    }
-    let length: f64 = subpaths(bp).into_iter().flat_map(|(r, _)| segments(&bp.elements()[r])).map(|s| s.arclen(ARCLEN_ACCURACY)).sum();
-    let entries = length / period * d.pattern.len() as f64;
-    if entries <= MAX_DASHES { (entries / 2.0).ceil() as usize } else { 0 }
+    Layout::of(bp, d).map_or(0, |l| l.dashes(d.offset))
 }
 
 /// Apply dash pattern `d` to `bp`. `None` when the pattern is invalid (a negative or non-finite
@@ -82,39 +76,9 @@ pub fn dash(bp: &BezPath, d: &Dash) -> Option<Dashed> {
 /// running onto a segment left out ends where that segment starts and goes on from where the next
 /// kept segment starts. Segments left out still count toward the limit on the number of dashes.
 pub fn dash_kept(bp: &BezPath, d: &Dash, keep: &dyn Fn(&PathSeg) -> bool) -> Option<Dashed> {
-    if d.pattern.iter().any(|v| !v.is_finite() || *v < 0.0) || !d.offset.is_finite() {
-        return None;
-    }
-    let mut pat = d.pattern.clone();
-    if !pat.iter().any(|v| *v > MIN_ENTRY) {
-        return None;
-    }
-    // An odd pattern repeats with dashes and gaps swapped (as in SVG and PDF).
-    if pat.len() % 2 == 1 {
-        pat.extend_from_within(..);
-    }
-    let period: f64 = pat.iter().sum();
-    // Finite entries can still sum to infinity, which would never leave the phase loop below.
-    if !period.is_finite() {
-        return None;
-    }
     #[cfg(test)]
     DASH_BUILDS.with(|builds| builds.set(builds.get() + 1));
-    let plans: Vec<Plan> = subpaths(bp)
-        .into_iter()
-        .map(|(r, closed)| {
-            let segs = segments(&bp.elements()[r]);
-            let lens = segs.iter().map(|s| s.arclen(ARCLEN_ACCURACY)).collect();
-            if d.align_corners { Plan::fitted(segs, lens, closed, period) } else { Plan::exact(segs, lens, closed, period) }
-        })
-        .collect();
-    if plans.iter().map(|p| p.periods).sum::<f64>() * pat.len() as f64 > MAX_DASHES {
-        return None;
-    }
-    let restarts = |p: &Plan| p.restart.iter().filter(|r| **r).count() as f64;
-    if plans.iter().map(|p| (p.periods.ceil().max(1.0) + restarts(p)) * pat.len() as f64).sum::<f64>() > MAX_STEPS {
-        return None;
-    }
+    let Layout { pat, period, plans } = Layout::of(bp, d)?;
     // Where an exact pattern starts: `offset` into it.
     let mut off = d.offset.rem_euclid(period);
     let mut ix0 = 0;
@@ -135,6 +99,105 @@ pub fn dash_kept(bp: &BezPath, d: &Dash, keep: &dyn Fn(&PathSeg) -> bool) -> Opt
         out.dot_sub.resize(out.dots.len(), sub_ix);
     }
     Some(out)
+}
+
+/// How a pattern runs along a path.
+struct Layout {
+    /// The pattern's entries, a dash first and an even number of them.
+    pat: Vec<f64>,
+    /// Their sum.
+    period: f64,
+    /// Each subpath's part.
+    plans: Vec<Plan>,
+}
+
+impl Layout {
+    /// How `d` runs along `bp`; `None` for a line that is drawn solid ([`dash`]).
+    fn of(bp: &BezPath, d: &Dash) -> Option<Self> {
+        if d.pattern.iter().any(|v| !v.is_finite() || *v < 0.0) || !d.offset.is_finite() {
+            return None;
+        }
+        let mut pat = d.pattern.clone();
+        if !pat.iter().any(|v| *v > MIN_ENTRY) {
+            return None;
+        }
+        // An odd pattern repeats with dashes and gaps swapped (as in SVG and PDF).
+        if pat.len() % 2 == 1 {
+            pat.extend_from_within(..);
+        }
+        let period: f64 = pat.iter().sum();
+        // Finite entries can still sum to infinity, which has no phase for the pattern's offset.
+        if !period.is_finite() {
+            return None;
+        }
+        let plans = subpaths(bp)
+            .into_iter()
+            .map(|(r, closed)| {
+                let segs = segments(&bp.elements()[r]);
+                let lens = segs.iter().map(|s| s.arclen(ARCLEN_ACCURACY)).collect();
+                if d.align_corners { Plan::fitted(segs, lens, closed, period) } else { Plan::exact(segs, lens, closed, period) }
+            })
+            .collect();
+        let layout = Self { pat, period, plans };
+        let restarts = |p: &Plan| p.restart.iter().filter(|r| **r).count() as f64;
+        let steps: f64 = layout.plans.iter().map(|p| (p.periods.ceil().max(1.0) + restarts(p)) * layout.pat.len() as f64).sum();
+        (layout.entries() <= MAX_DASHES && steps <= MAX_STEPS).then_some(layout)
+    }
+
+    /// About how many of the pattern's entries, dashes and gaps, the path holds.
+    fn entries(&self) -> f64 {
+        self.plans.iter().map(|p| p.periods).sum::<f64>() * self.pat.len() as f64
+    }
+
+    /// How many dashes and dots the path holds, give or take one for each subpath. An exact pattern
+    /// starts `offset` into it.
+    fn dashes(&self, offset: f64) -> usize {
+        let mut at = 0.0;
+        // Where each dash of a period starts and ends.
+        let (starts, ends): (Vec<f64>, Vec<f64>) = self
+            .pat
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|[dash, gap]| {
+                let start = at;
+                at += dash + gap;
+                (start, start + dash)
+            })
+            .unzip();
+        // How many dashes start before `x`, a place along the repeated pattern, and whether it lies
+        // past the start of one, within it.
+        let before = |x: f64| {
+            let whole = (x / self.period).floor().max(0.0);
+            let x = x - whole * self.period;
+            let started = starts.partition_point(|s| *s < x);
+            let within = started > 0 && ends[started - 1] > x;
+            ((whole as usize).saturating_mul(starts.len()).saturating_add(started), within)
+        };
+        let mut count = 0usize;
+        for plan in &self.plans {
+            let (mut i, mut joins) = (0, false);
+            while i < plan.segs.len() {
+                let j = (i + 1..plan.segs.len()).find(|&j| plan.restart[j]).unwrap_or(plan.segs.len());
+                let from = if plan.restart[i] { self.pat[0] / 2.0 } else { offset.rem_euclid(self.period) };
+                let run: f64 = plan.lens[i..j].iter().sum();
+                let (first, starts_within) = before(from);
+                let (last, ends_within) = before(from + run / plan.scale[i] - EPS);
+                count = count.saturating_add(last.saturating_sub(first));
+                // A dash runs on into the next run between corners, and through the start of a closed
+                // subpath.
+                if i == 0 {
+                    count = count.saturating_add(usize::from(starts_within));
+                    joins = plan.closed && (starts_within || starts.contains(&from));
+                }
+                if j == plan.segs.len() && joins && ends_within {
+                    count = count.saturating_sub(1);
+                }
+                i = j;
+            }
+        }
+        count
+    }
 }
 
 /// How the pattern runs along one subpath.

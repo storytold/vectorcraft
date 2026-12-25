@@ -251,4 +251,44 @@ fn a_long_pattern_restarted_on_many_short_subpaths_draws_solid() {
     }
     let d = Dash { pattern, offset: 0.0, align_corners: false };
     assert!(dash(&b, &d).is_none());
+    assert_eq!(dash_count(&b, &d), 0);
+}
+
+/// The count of dashes is within one of those made, also where dashes fitted to corners put a whole
+/// period on every run shorter than the pattern, and where the path ends before a pattern's long gap.
+#[test]
+fn dashes_are_counted_as_they_are_made() {
+    let staircase = |close: bool| {
+        let mut b = BezPath::new();
+        b.move_to((0.0, 0.0));
+        for i in 0..50 {
+            let at = f64::from(i) * 10.0;
+            b.line_to((at + 10.0, at));
+            b.line_to((at + 10.0, at + 10.0));
+        }
+        if close {
+            b.close_path();
+        }
+        b
+    };
+    // Fifty dashes, the last before a gap longer than the path.
+    let mut bunched = vec![1.0; 100];
+    bunched[99] = 10_000.0;
+    for close in [false, true] {
+        let path = staircase(close);
+        for (align_corners, offset) in [(false, 0.0), (false, 7.5), (true, 0.0)] {
+            for pattern in [vec![30.0, 10.0], vec![30.0], vec![0.0, 40.0], vec![3.0, 2.0], bunched.clone()] {
+                let d = Dash { pattern, offset, align_corners };
+                let made = dash(&path, &d).expect("dashed");
+                let (made, counted) = (made.spans.len() + made.dots.len(), dash_count(&path, &d));
+                assert!(made.abs_diff(counted) <= 1, "closed {close}, {d:?}: {counted} for {made}");
+                if align_corners {
+                    assert!(counted >= 100, "one for each of the hundred steps: {d:?}, {counted}");
+                }
+            }
+        }
+        let fine = Dash { pattern: vec![0.001, 0.001], offset: 0.0, align_corners: true };
+        assert!(dash(&path, &fine).is_none());
+        assert_eq!(dash_count(&path, &fine), 0, "a line drawn solid");
+    }
 }

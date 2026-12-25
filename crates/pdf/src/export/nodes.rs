@@ -283,17 +283,25 @@ impl Exporter<'_> {
         // those masks hold no more than [`MAX_KNOCKOUT_MASK_OBJECTS`] objects and no brushed stroke.
         if several
             && !elements.iter().skip(1).all(|(c, _)| shape_is_coverage(c))
-            && let Some(masks) = self.element_masks(s, &elements, page)
+            && let Some(ElementMasks { masks, tiled }) = self.element_masks(s, &elements, page)
         {
             if isolated {
                 s.push_isolated();
             }
-            for ((c, m), mask) in elements.iter().zip(masks) {
+            let mut undrawn = total(&tiled);
+            for (((c, m), mask), tiled) in elements.iter().zip(masks).zip(tiled) {
                 let masked = mask.is_some();
                 if let Some(mask) = mask {
                     s.push_mask(mask);
                 }
+                // Each element leaves the ones still to be drawn room for the tiles that the masks
+                // below them were cut to.
+                undrawn -= tiled;
+                let left = self.tile_work.left();
+                let kept = undrawn.min(left);
+                self.tile_work.give_back(left - kept);
                 self.measured_node(s, c, page, false, Some(m));
+                self.tile_work.give_back(self.tile_work.left() + kept);
                 if masked {
                     s.pop();
                 }
@@ -338,7 +346,7 @@ impl Exporter<'_> {
     /// The soft mask each element of a knockout group is drawn through (`None` for one that needs
     /// none), or no masks, with a warning, when the group is written as a PDF knockout group.
     #[inline(never)]
-    fn element_masks(&mut self, s: &mut Surface, elements: &[(&Node, Measured)], page: Rect) -> Option<Vec<Option<krilla::mask::Mask>>> {
+    fn element_masks(&mut self, s: &mut Surface, elements: &[(&Node, Measured)], page: Rect) -> Option<ElementMasks> {
         let search = || BrushSearch {
             overprints: self.overprint || self.darken_overprints,
             plate: self.brush_plate.is_some(),
@@ -384,16 +392,20 @@ impl Exporter<'_> {
         let tiles_before = self.mask_tiles().left();
         let undrawn: Vec<MaskId> = self.shared_masks.iter().filter(|(_, drawn)| drawn.is_none()).map(|(id, _)| *id).collect();
         let mut masks = Vec::with_capacity(above.len());
+        let mut tiled = vec![0; elements.len()];
         for above in above {
-            let shapes: Vec<_> = above.into_iter().filter_map(|j| held[j]).collect();
-            masks.push((!shapes.is_empty()).then(|| self.knockout_mask(s, &shapes, page)));
+            let (at, shapes): (Vec<usize>, Vec<_>) = above.into_iter().filter_map(|j| Some((j, held[j]?))).unzip();
+            masks.push((!shapes.is_empty()).then(|| {
+                let (mask, sizes) = self.knockout_mask(s, &shapes, page);
+                at.into_iter().zip(sizes).for_each(|(j, size)| tiled[j] = size.max(tiled[j]));
+                mask
+            }));
             if self.mask_art_left_out {
                 break;
             }
         }
         // The elements the masks stand for need as much room for their own tiles.
-        let tiled = tiles_before.saturating_sub(self.mask_tiles().left());
-        let left_out = std::mem::replace(&mut self.mask_art_left_out, outer) || tiled > self.tile_work.left();
+        let left_out = std::mem::replace(&mut self.mask_art_left_out, outer) || total(&tiled) > self.tile_work.left();
         if left_out {
             self.mask_art_left_out |= self.in_knockout_mask && self.mask_objects > MAX_KNOCKOUT_MASK_OBJECTS;
             *self.mask_counter() = before;
@@ -408,7 +420,7 @@ impl Exporter<'_> {
         if hides {
             self.warn(KNOCKOUT_HIDES);
         }
-        Some(masks)
+        Some(ElementMasks { masks, tiled })
     }
 
     /// [`Self::measured_children`] of a plain group or layer. When they are the pieces of a
@@ -496,8 +508,9 @@ impl Exporter<'_> {
     /// A luminosity mask of the elements `shapes`, bottom first, for an element below them
     /// ([`Self::knockout_mask_art`]). The symbol instances in the copies count toward
     /// [`Exporter::mask_symbol_nodes`], not toward the objects the visible art may draw. A
-    /// knockout mask drawn inside another one counts toward the same objects as the outer one.
-    fn knockout_mask(&mut self, s: &mut Surface, shapes: &[KnockoutShape], page: Rect) -> krilla::mask::Mask {
+    /// knockout mask drawn inside another one counts toward the same objects as the outer one. Also
+    /// what the pattern tiles of each shape hold.
+    fn knockout_mask(&mut self, s: &mut Surface, shapes: &[KnockoutShape], page: Rect) -> (krilla::mask::Mask, Vec<usize>) {
         if self.in_knockout_mask {
             return self.knockout_mask_art(s, shapes, page);
         }
@@ -533,7 +546,7 @@ impl Exporter<'_> {
     /// P ÷ (1 − A), a Color Dodge of P with A ([`Self::cover_of_elements`]), and P itself where
     /// every [`KnockoutShape::level`] is 0. The levels stay below 255 because readers differ on
     /// the Color Dodge of black with white: P is 0 where A is 1.
-    fn knockout_mask_art(&mut self, s: &mut Surface, shapes: &[KnockoutShape], page: Rect) -> krilla::mask::Mask {
+    fn knockout_mask_art(&mut self, s: &mut Surface, shapes: &[KnockoutShape], page: Rect) -> (krilla::mask::Mask, Vec<usize>) {
         let transform = s.group_transform();
         let mut sb = s.stream_builder();
         let mut ms = Surface::stream(sb.surface());
@@ -546,7 +559,9 @@ impl Exporter<'_> {
         }
         cover(&mut ms, page, 255, 1.0);
         let mut alphas = Vec::with_capacity(if dodge { shapes.len() } else { 0 });
+        let mut tiled = Vec::with_capacity(shapes.len());
         for &element in shapes {
+            let room = self.tile_work.left();
             let KnockoutShape { node: c, measured, .. } = element;
             let shape = if c.knockout_shape {
                 c.clone()
@@ -572,6 +587,7 @@ impl Exporter<'_> {
             if dodge {
                 alphas.push((element, alpha.clone()));
             }
+            tiled.push(room.saturating_sub(self.tile_work.left()));
             ms.push_mask(krilla::mask::Mask::new(alpha, krilla::mask::MaskType::Alpha));
             cover(&mut ms, page, 0, 1.0);
             ms.pop();
@@ -586,7 +602,7 @@ impl Exporter<'_> {
         }
         ms.pop();
         ms.finish();
-        krilla::mask::Mask::new(sb.finish(), krilla::mask::MaskType::Luminosity)
+        (krilla::mask::Mask::new(sb.finish(), krilla::mask::MaskType::Luminosity), tiled)
     }
 
     /// How opaque elements of a knockout group are together, as a gray level: black, then each
@@ -1304,15 +1320,18 @@ impl Exporter<'_> {
         }
     }
 
-    /// Whether the file has room for the tiles of `def`, placed by `at`, that reach `area`, written one
-    /// by one ([`TileWork::reserve`](vectorcraft_effects::TileWork::reserve)).
+    /// Whether the page, or the copy of the art being written on it, has room for the tiles of `def`,
+    /// placed by `at`, that reach `area`, written one by one
+    /// ([`TileWork::reserve`](vectorcraft_effects::TileWork::reserve)).
     #[inline(never)]
     fn tiles_fit(&mut self, def: &vectorcraft_doc::PatternDef, at: Affine, area: Rect) -> bool {
         let doc = self.doc;
         let writer = TileWriter {
             masks: true,
             type_outlines: self.outline_text,
+            inline_depth: super::MAX_INLINE_DEPTH,
             clear: true,
+            trimmed_outlines: true,
             clipped_strokes: true,
             shaded_meshes: true,
             deep_symbols: true,
@@ -1795,6 +1814,19 @@ pub(crate) const KNOCKOUT_BRUSHES: &str = "knockout groups with brushed strokes 
 /// below it hides all that its knockout shape covers ([`KnockoutShape::level`]).
 pub(crate) const KNOCKOUT_HIDES: &str = "partly transparent elements of knockout groups that blend, overprint or have brushed strokes or too many objects in \
      their opacity masks hide too much of the elements below them";
+
+/// The soft masks of a knockout group's elements ([`Exporter::element_masks`]).
+struct ElementMasks {
+    /// The mask each element is drawn through, if it needs one.
+    masks: Vec<Option<krilla::mask::Mask>>,
+    /// What the pattern tiles of each element hold in a mask of one below it; 0 for one in no mask.
+    tiled: Vec<usize>,
+}
+
+/// The sum of `sizes`, which can't overflow.
+fn total(sizes: &[usize]) -> usize {
+    sizes.iter().fold(0, |sum, size| sum.saturating_add(*size))
+}
 
 /// What the soft masks of a knockout group's elements hold ([`knockout_masks`]).
 struct MaskedElements {
@@ -2301,6 +2333,49 @@ mod tests {
             assert_eq!(exporter.warnings.iter().any(|w| w == KNOCKOUT_SHAPES), knocks_out, "{visible}, {masks}: {:?}", exporter.warnings);
             assert_eq!(exporter.tile_work.left(), visible % 6, "{visible}, {masks}: the visible tile is written where it fits");
             assert_eq!(exporter.mask_tile_work.left(), if knocks_out { masks } else { 0 }, "{visible}, {masks}");
+        }
+    }
+
+    /// With room for one tile on the page and one in the masks, a pattern fill below another one in a
+    /// knockout group is the one written in one color: its mask is cut to the tile of the other. With
+    /// room for two, both keep their tiles, also where the upper one is in the masks of two elements.
+    #[test]
+    fn a_fill_that_knocks_out_the_ones_below_keeps_the_room_for_its_tiles() {
+        let page = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let red = Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0));
+        let square = |r: Rect, fill: Paint| Node::path(NodeId(0), shapes::rectangle(r), Appearance::basic(fill, Paint::None, 0.0));
+        let mut doc = Document::new(100.0, 100.0);
+        let tile = Rect::new(0.0, 0.0, 2e9, 2e9);
+        let art = Arc::new(square(Rect::new(30.0, 30.0, 50.0, 50.0), red.clone()));
+        doc.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Large", vec![art]) });
+        let large = Paint::Pattern { pattern: "Large".into(), xf: Affine::IDENTITY };
+        let settings = crate::PdfSettings::default();
+        for (between, room, flat) in [(false, 6, true), (true, 12, false)] {
+            let mut above = square(Rect::new(20.0, 20.0, 60.0, 60.0), large.clone());
+            above.opacity = 0.5;
+            let mut elements = vec![Arc::new(square(Rect::new(10.0, 10.0, 70.0, 70.0), large.clone())), Arc::new(above)];
+            if between {
+                elements.insert(1, Arc::new(square(Rect::new(40.0, 40.0, 45.0, 45.0), red.clone())));
+            }
+            let mut group = Node::group(NodeId(0), elements);
+            group.knockout = vectorcraft_doc::Knockout::On;
+            let mut exporter = Exporter::new(&doc, &settings);
+            exporter.tile_work = vectorcraft_effects::TileWork::with_limit(room);
+            exporter.mask_tile_work = vectorcraft_effects::TileWork::with_limit(room);
+            let mut pdf = krilla::Document::new();
+            let mut written = pdf.start_page_with(krilla::page::PageSettings::from_wh(100.0, 100.0).unwrap());
+            let mut surface = Surface::page(written.surface(), 100.0);
+            exporter.node(&mut surface, &group, page, true);
+            surface.finish();
+            written.finish();
+            assert!(!exporter.warnings.iter().any(|w| w == KNOCKOUT_SHAPES), "{:?}", exporter.warnings);
+            assert_eq!(exporter.warnings.iter().any(|w| w == TILES_TOO_DETAILED), flat, "{:?}", exporter.warnings);
+            assert_eq!((exporter.tile_work.left(), exporter.mask_tile_work.left()), (0, 0), "room for {room}");
+            let pixels = vectorcraft_testkit::raster::render_artboard(&crate::import(&pdf.finish().unwrap()).unwrap());
+            // Around the tile's art, only the one color paints.
+            for at in [15, 25] {
+                vectorcraft_testkit::raster::assert_rgb(&pixels, at, at, if flat { [255, 0, 0] } else { [255; 3] }, 4);
+            }
         }
     }
 

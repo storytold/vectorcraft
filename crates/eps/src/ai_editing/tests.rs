@@ -2461,32 +2461,89 @@ fn a_group_fill_in_a_pattern_tile_is_written() {
 }
 
 /// A pattern fill written as its tiles (its tiles aren't a grid) that would place more tiles than
-/// a fill places is written as the shape filled gray, as a pattern that isn't found is, instead of
-/// as nothing.
+/// a fill places is written as the shape filled as its art is, instead of as nothing.
 #[test]
-fn a_pattern_fill_of_too_many_tiles_is_written_gray() {
+fn a_pattern_fill_of_too_many_tiles_is_written_in_its_arts_color() {
     let mut doc = Document::new(1200.0, 1200.0);
     let layer = doc.layers[0].id;
-    let dot = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 0.5, 0.5)), Appearance::basic(solid(Color::BLACK), Paint::None, 0.0));
+    let red = solid(Color::rgb(1.0, 0.0, 0.0));
+    let mut dot = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 0.5, 0.5)), Appearance::basic(red.clone(), Paint::None, 0.0));
+    dot.opacity = 0.5;
+    dot.blend = BlendMode::Multiply;
     let tiny = vectorcraft_doc::PatternDef {
         tile: Rect::new(0.0, 0.0, 1.0, 1.0),
         tile_type: vectorcraft_doc::TileType::BrickByRow { offset: 0.5 },
         ..vectorcraft_doc::PatternDef::new("Tiny", vec![Arc::new(dot)])
     };
     doc.patterns.push(tiny);
-    let filled = Node::path(
-        doc.alloc_id(),
-        shapes::rectangle(Rect::new(100.0, 100.0, 1100.0, 1100.0)),
-        Appearance::basic(Paint::Pattern { pattern: "Tiny".into(), xf: Affine::IDENTITY }, Paint::None, 0.0),
-    );
-    doc.insert(Some(layer), usize::MAX, filled).unwrap();
+    // The art's blending mode reaches what is below an opaque fill, not what is below a translucent one.
+    for opacity in [1.0, 0.8] {
+        let mut filled = Node::path(
+            doc.alloc_id(),
+            shapes::rectangle(Rect::new(100.0, 100.0, 1100.0, 1100.0)),
+            Appearance::basic(Paint::Pattern { pattern: "Tiny".into(), xf: Affine::IDENTITY }, Paint::None, 0.0),
+        );
+        filled.opacity = opacity;
+        doc.insert(Some(layer), usize::MAX, filled).unwrap();
+    }
     let back = read_back(&doc);
     let mut all = vec![];
     paths(back.layers[0].children().unwrap(), &mut all);
-    let gray = paint(&solid(Color::gray(0.5)));
-    assert!(all.iter().any(|p| p.appearance.items.iter().any(|i| paint(i.paint()) == gray)), "{}", all.len());
+    let red = paint(&red);
+    for (opacity, blend) in [(0.5, BlendMode::Multiply), (0.4, BlendMode::Normal)] {
+        let drawn = |p: &Node, i: &AppearanceItem| {
+            let mode = if p.blend == BlendMode::Normal { i.blend() } else { p.blend };
+            paint(i.paint()) == red && (p.opacity * i.opacity() - opacity).abs() < 0.01 && mode == blend
+        };
+        assert!(all.iter().any(|p| p.appearance.items.iter().any(|i| drawn(p, i))), "{opacity} {blend:?}: {all:?}");
+    }
     let out = export_ai_editing(&doc, &opts()).unwrap();
     assert!(out.warnings.iter().any(|w| w == writer::PATTERN_TILES), "{:?}", out.warnings);
+    // A path filled with art that paints nothing stays, with its name.
+    Arc::make_mut(&mut doc.patterns[0].art[0]).appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
+    let mut named = doc.layers[0].children().unwrap()[0].as_ref().clone();
+    named.id = doc.alloc_id();
+    named.name = Some("Panel".into());
+    doc.insert(Some(layer), usize::MAX, named).unwrap();
+    let back = read_back(&doc);
+    let mut all = vec![];
+    paths(back.layers[0].children().unwrap(), &mut all);
+    let panel = all.iter().find(|p| p.name.as_deref() == Some("Panel")).unwrap();
+    assert_eq!(panel.appearance.items.iter().filter(|i| !i.paint().is_none()).count(), 0, "{panel:?}");
+}
+
+/// A pattern fill written as its tiles, which hold more objects and points than the data has left,
+/// is written in its art's color with a warning, and one that just fits keeps its tiles.
+#[test]
+fn a_pattern_fill_with_too_much_in_its_tiles_is_written_as_one_color() {
+    let mut doc = Document::new(200.0, 100.0);
+    let area = Rect::new(20.0, 20.0, 80.0, 80.0);
+    let dot = square(&mut doc, Rect::new(2.0, 2.0, 6.0, 6.0), Color::rgb(1.0, 0.0, 0.0));
+    let bricks = vectorcraft_doc::PatternDef {
+        tile: Rect::new(0.0, 0.0, 10.0, 10.0),
+        tile_type: vectorcraft_doc::TileType::BrickByRow { offset: 0.5 },
+        ..vectorcraft_doc::PatternDef::new("Bricks", vec![Arc::new(dot)])
+    };
+    // The tile, the square and its four points.
+    let room = bricks.offsets_covering(area).len() * 6;
+    doc.patterns.push(bricks);
+    let fill = FillLayer::new(Paint::Pattern { pattern: "Bricks".into(), xf: Affine::IDENTITY });
+    let filled = painted(&mut doc, shapes::rectangle(area), vec![AppearanceItem::Fill(fill)]);
+    put(&mut doc, filled);
+    let written = |doc: &Document, limit: usize| {
+        let mut w = writer::Writer::new(doc, Affine::FLIP_Y, (0.0, 0.0));
+        w.tile_work = vectorcraft_effects::TileWork::with_limit(limit);
+        doc.layers.iter().for_each(|layer| w.layer(layer));
+        (w.body.matches("\nf\n").count(), w.warnings.iter().any(|w| w == writer::PATTERN_DETAIL))
+    };
+    let (tiles, warned) = written(&doc, room);
+    assert!(tiles > 30 && !warned, "{tiles} squares, warned {warned}");
+    assert_eq!(written(&doc, room - 1), (1, true));
+    // The data holds the art of a disabled opacity mask in every tile, so it counts as well.
+    let mut mask = OpacityMask::new(doc.patterns[0].art[0].as_ref().clone(), true);
+    mask.disabled = true;
+    Arc::make_mut(&mut doc.patterns[0].art[0]).extras_mut().mask = Some(Box::new(mask));
+    assert_eq!(written(&doc, room), (1, true));
 }
 
 /// A pattern fill written as its tiles whose art lies far from its tile (as images in the tiles of

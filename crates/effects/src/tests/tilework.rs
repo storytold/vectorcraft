@@ -2,11 +2,11 @@
 
 use std::sync::Arc;
 
-use craft_geom::{Affine, BezPath, Rect, shapes};
+use craft_geom::{Affine, BezPath, PathData, Rect, shapes};
 use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{
-    Appearance, Dash, Document, Node, NodeId, NodeKind, OpacityMask, PatternDef, RepeatKind, RepeatSpec, StrokeAlign, StrokeLayer, Symbol,
-    pattern::MAX_TILE_WORK,
+    Appearance, CharStyle, Dash, Document, InlineArt, Node, NodeId, NodeKind, OpacityMask, PatternDef, RepeatKind, RepeatSpec, StrokeAlign,
+    StrokeLayer, Symbol, TextObject, TextRun, pattern::MAX_TILE_WORK,
 };
 
 use crate::*;
@@ -34,6 +34,32 @@ fn size(doc: &Document, art: Node, writer: TileWriter) -> usize {
     100_000 - work.left()
 }
 
+/// Type that is one inline graphic showing `symbol`.
+fn marked(symbol: &str) -> Node {
+    let mut t = TextObject::point(kurbo::Point::ZERO, "", CharStyle::default());
+    t.runs = vec![TextRun::inline(InlineArt::new(symbol), CharStyle::default())];
+    Node::new(NodeId(5), NodeKind::Text(Box::new(t)))
+}
+
+/// A symbol that shows itself inline is an empty slot, and graphics inside others count only as deep
+/// as the writer draws them.
+#[test]
+fn a_tile_counts_inline_graphics_as_deep_as_they_are_drawn() {
+    let mut doc = Document::new(100.0, 100.0);
+    let framed = |inside: &str| Node::group(NodeId(6), vec![Arc::new(square(red(), Paint::None)), Arc::new(marked(inside))]);
+    for (name, art) in [("Loop", framed("Loop")), ("Outer", framed("Inner")), ("Inner", square(red(), Paint::None))] {
+        doc.symbols.push(Symbol { name: name.into(), art: Arc::new(art), dynamic: false });
+    }
+    let of = |symbol: &str, inline_depth: u32| size(&doc, marked(symbol), TileWriter { inline_depth, ..TileWriter::default() });
+    let empty = of("Missing", 4);
+    assert_eq!(of("Loop", 4), empty);
+    assert_eq!(of("Outer", 0), empty);
+    // The group, its square with four points, and the type.
+    let outer = empty + 6 + (empty - 1);
+    assert_eq!(of("Outer", 1), outer);
+    assert_eq!(of("Outer", 2), outer + 5);
+}
+
 #[test]
 fn a_tile_counts_its_objects_and_the_points_of_each_paint() {
     let mut doc = Document::new(100.0, 100.0);
@@ -58,6 +84,13 @@ fn a_tile_counts_its_objects_and_the_points_of_each_paint() {
     assert_eq!(of(group, plain), 12);
     let instance = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY });
     assert!(of(instance, plain) >= 7, "the symbol's art");
+    // The graphics in type count where the writer draws them, whether or not the type is outlined.
+    for (type_outlines, inline_depth) in [(false, 0), (false, 1), (true, 0), (true, 1)] {
+        let writer = TileWriter { type_outlines, inline_depth, ..plain };
+        let marked = |symbol: &str| of(marked(symbol), writer);
+        let square = if inline_depth == 0 { 0 } else { 5 };
+        assert_eq!(marked("S"), marked("Missing") + square, "outlined {type_outlines}, {inline_depth} deep");
+    }
     let mut repeat = RepeatSpec::grid(vec![Arc::new(square(red(), Paint::None))], 5.0, 5.0);
     let RepeatKind::Grid { rows, cols, .. } = &mut repeat.kind else { panic!("expected a grid") };
     (*rows, *cols) = (3, 3);
@@ -103,9 +136,41 @@ fn a_tile_counts_its_objects_and_the_points_of_each_paint() {
     inside.appearance.stroke_mut().unwrap().align = StrokeAlign::Inside;
     assert_eq!(of(inside.clone(), plain), 86);
     assert_eq!(of(inside, TileWriter { clipped_strokes: true, ..plain }), 6);
+    // Dashes the format's pen can't draw are lines of their own.
+    let drawn_by = |pen: DashPen| of(dashed(), TileWriter { dash_pen: Some(pen), ..plain });
+    assert_eq!(drawn_by(DashPen::from_start(2, 1.0)), 6);
+    assert_eq!(drawn_by(DashPen::from_start(1, 1.0)), 86, "more dashes and gaps than the pen takes");
+    assert_eq!(drawn_by(DashPen::from_start(2, 1.5)), 86, "shorter ones than the pen takes");
+    assert_eq!(DashPen::from_start(16, 1.01), DashPen::from_start(16, 1.04), "one measurement for near scales");
+    let mut shifted = dashed();
+    shifted.appearance.stroke_mut().unwrap().dash.as_mut().unwrap().offset = 0.5;
+    assert_eq!(of(shifted, TileWriter { dash_pen: Some(DashPen::from_start(2, 1.0)), ..plain }), 86, "a pen starts at the start of the path");
+    // Eight dashes and gaps that repeat two are a list of two; ten of ten points are a list of ten.
+    let listed = |pattern: &[f64]| {
+        let mut n = dashed();
+        n.appearance.stroke_mut().unwrap().dash.as_mut().unwrap().pattern = pattern.to_vec();
+        of(n, TileWriter { dash_pen: Some(DashPen::Repeating(6)), ..plain })
+    };
+    assert_eq!(listed(&[1.0; 8]), 6);
+    assert_eq!(listed(&[1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.5, 1.5]), 86);
+    // One dash along a turn tighter than half the width is a shape where inner lobes are left out.
+    let turn = || {
+        let mut bp = BezPath::new();
+        bp.move_to((30.0, 0.0));
+        let arc = kurbo::Arc::new(kurbo::Point::ZERO, (30.0, 30.0), 0.0, 1.5 * std::f64::consts::PI, 0.0);
+        arc.to_cubic_beziers(0.01, |a, b, c| bp.curve_to(a, b, c));
+        let mut n = Node::path(NodeId(1), PathData::from_bezpath(&bp), Appearance::basic(Paint::None, red(), 150.0));
+        n.appearance.stroke_mut().unwrap().dash = Some(Dash { pattern: vec![1000.0, 1.0], offset: 0.0, align_corners: false });
+        n
+    };
+    let trimmed = |on: bool, writer: TileWriter| stroke::with_trim_inner_lobes(on, || of(turn(), writer));
+    let outlines = TileWriter { trimmed_outlines: true, ..plain };
+    assert_eq!(trimmed(true, outlines), trimmed(false, outlines) + 4);
+    assert_eq!(trimmed(true, plain), trimmed(false, plain), "a writer that keeps it a line");
     let mut disabled = masked();
     disabled.extras_mut().mask.as_mut().unwrap().disabled = true;
-    assert_eq!(of(disabled, TileWriter { masks: true, ..plain }), 6);
+    assert_eq!(of(disabled.clone(), TileWriter { masks: true, ..plain }), 6);
+    assert_eq!(of(disabled, TileWriter { masks: true, disabled_masks: true, ..plain }), 11);
     let conic = || square(Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Conic, stops.clone())))), Paint::None);
     assert_eq!(of(conic(), plain), 6);
     assert_eq!(of(conic(), TileWriter { conic_wedges: 360, ..plain }), 6 + 4 * 360);

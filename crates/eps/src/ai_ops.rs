@@ -179,14 +179,13 @@ pub(crate) fn window_samples(samples: &[u8], w: u32, channels: usize, [x0, y0, x
     out
 }
 
-/// The shortest equivalent dash list the AI reader can hold. Odd lists repeat twice before
-/// dash/gap parity repeats. Keep at most six effective lengths: longer lists can make the
-/// reader reject the entire file (#10476). Compare exactly, so no dash or gap changes length.
+/// The most lengths in a dash list the AI reader can hold: longer lists can make it reject the entire
+/// file (#10476).
+pub(crate) const DASH_LIST: usize = 6;
+
+/// The shortest equivalent dash list the AI reader can hold ([`DASH_LIST`]).
 pub(crate) fn dash_pattern(pattern: &[f64]) -> Option<&[f64]> {
-    (1..=pattern.len().min(6))
-        .filter(|n| n % 2 == 0 || *n <= 3)
-        .find(|n| pattern.len().is_multiple_of(*n) && pattern.iter().enumerate().all(|(i, v)| *v == pattern[i % n]))
-        .map(|n| &pattern[..n])
+    vectorcraft_effects::DashPen::shortest_list(pattern, DASH_LIST)
 }
 
 /// Invalid or empty dashes already draw solid; valid dashes need an exact short representation.

@@ -6,7 +6,7 @@ use craft_geom::FillRule;
 use vectorcraft_doc::color::{GradientKind, Paint};
 use vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
 use vectorcraft_doc::pattern::MAX_TILE_WORK;
-use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind, PatternDef, StrokeAlign, StrokeLayer, live};
+use vectorcraft_doc::{AppearanceItem, Dash, Document, Node, NodeKind, PatternDef, StrokeAlign, StrokeLayer, TextObject, live};
 
 use crate::drawn::{BrushArt, MAX_NEST, item_path};
 use crate::stroke::{self, without_lobe_fallback};
@@ -23,14 +23,24 @@ pub struct TileWriter {
     pub hidden: bool,
     /// The art of opacity masks.
     pub masks: bool,
+    /// With [`Self::masks`], that of disabled masks too.
+    pub disabled_masks: bool,
     /// Type as its glyph outlines.
     pub type_outlines: bool,
+    /// How deep the inline graphics in type are written inside one another; 0 for a writer that leaves
+    /// them out.
+    pub inline_depth: u32,
     /// Objects, fills and strokes at 0% opacity.
     pub clear: bool,
     /// Paths that are guides.
     pub guides: bool,
     /// Every stroke as its outline, which has a shape for each dash.
     pub stroke_outlines: bool,
+    /// A stroke that may leave out an inner lobe ([`stroke::trims_inner_lobes`]) as its outline.
+    pub trimmed_outlines: bool,
+    /// The dashed lines the format's pen draws; each dash of any other line is a line or a shape of its
+    /// own. `None` for a format whose pen draws every pattern of dashes.
+    pub dash_pen: Option<DashPen>,
     /// Strokes aligned to a side of their path, and those with a gradient within them, as strokes
     /// inside a clip, and a gradient along or across a stroke as its slices.
     pub clipped_strokes: bool,
@@ -41,6 +51,48 @@ pub struct TileWriter {
     pub deep_symbols: bool,
     /// How many wedges a turn of a conic gradient is written as; 0 for a writer that draws it whole.
     pub conic_wedges: usize,
+}
+
+/// The patterns of dashes a format's pen draws.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DashPen {
+    /// Those that start at the start of the path, with at most `entries` dashes and gaps once an odd
+    /// number of them is doubled, none shorter than 2 to the power of `shortest` sixteenths, in the
+    /// tile's points.
+    FromStart { entries: usize, shortest: i32 },
+    /// Those that repeat a list of at most this many dashes and gaps ([`Self::shortest_list`]).
+    Repeating(usize),
+}
+
+impl DashPen {
+    /// [`Self::FromStart`] with dashes and gaps of at least `shortest`, rounded up by less than 5% so
+    /// that the tile of a pattern placed at many scales is measured only a few times.
+    pub fn from_start(entries: usize, shortest: f64) -> Self {
+        Self::FromStart { entries, shortest: (shortest.log2() * 16.0).ceil() as i32 }
+    }
+
+    /// Whether the pen draws `dash`. A line the pattern leaves solid counts as drawn.
+    pub fn draws(self, dash: &Dash) -> bool {
+        let count = dash.pattern.len();
+        !dash.is_drawn()
+            || match self {
+                Self::FromStart { entries, shortest } => {
+                    let shortest = (f64::from(shortest) / 16.0).exp2();
+                    dash.offset.abs() < 1e-9 && count + count % 2 <= entries && dash.pattern.iter().all(|entry| *entry >= shortest)
+                }
+                Self::Repeating(most) => Self::shortest_list(&dash.pattern, most).is_some(),
+            }
+    }
+
+    /// The shortest list of dashes and gaps that `pattern` repeats, exactly equal. `None` for one of
+    /// more than `most`, where a list of an odd number counts twice: dashes and gaps swap places when
+    /// it repeats.
+    pub fn shortest_list(pattern: &[f64], most: usize) -> Option<&[f64]> {
+        (1..=pattern.len().min(most))
+            .filter(|n| n % 2 == 0 || 2 * n <= most)
+            .find(|n| pattern.len().is_multiple_of(*n) && pattern.iter().enumerate().all(|(i, v)| *v == pattern[i % n]))
+            .map(|n| &pattern[..n])
+    }
 }
 
 /// What the tiles of the pattern fills on one page may still hold: objects, path points and characters
@@ -120,7 +172,7 @@ impl TileWork {
 
 /// The size of one tile of `def`; `None` for more than `most`.
 fn tile_size(doc: &Document, def: &PatternDef, writer: TileWriter, most: usize, brush_art: BrushArt<'_>) -> Option<usize> {
-    let mut measure = Measure { doc, writer, brush_art, left: most, copies: live::MAX_GENERATED, nest: 0 };
+    let mut measure = Measure { doc, writer, brush_art, left: most, copies: live::MAX_GENERATED, nest: 0, inlines: 0 };
     // Live art that is being drawn around the tile keeps its own budget.
     let (budget, refusals) = (live::generation_left(), live::generation_refusals());
     live::restore_generation(None);
@@ -141,6 +193,8 @@ struct Measure<'a> {
     copies: usize,
     /// Symbols measured inside one another.
     nest: u32,
+    /// Those of them that are inline graphics.
+    inlines: u32,
 }
 
 impl Measure<'_> {
@@ -162,7 +216,7 @@ impl Measure<'_> {
             return false;
         }
         if self.writer.masks
-            && let Some(mask) = n.extras().mask.as_deref().filter(|m| !m.disabled)
+            && let Some(mask) = n.extras().mask.as_deref().filter(|m| self.writer.disabled_masks || !m.disabled)
             && !self.node(&mask.art, true)
         {
             return false;
@@ -184,12 +238,11 @@ impl Measure<'_> {
                 if !self.take(t.runs.iter().map(|r| r.text.len()).sum()) {
                     return false;
                 }
-                if self.writer.type_outlines {
-                    return crate::outline_text(n).is_none_or(|o| self.node(&o, true));
+                // The outlines leave out the inline graphics.
+                if self.writer.type_outlines && !crate::outline_text(n).is_none_or(|o| self.node(&o, true)) {
+                    return false;
                 }
-                let doc = self.doc;
-                let mut inline = t.runs.iter().filter_map(|r| r.inline.as_ref());
-                inline.all(|i| doc.symbols.iter().find(|s| s.name == i.symbol).is_none_or(|sym| self.nested(|m| m.node(&sym.art, true))))
+                self.inline_art(t)
             }
             NodeKind::SymbolInstance { symbol, xf } => {
                 let doc = self.doc;
@@ -220,6 +273,27 @@ impl Measure<'_> {
         }
     }
 
+    /// Take the art of the inline graphics in `t` that the writer draws. A symbol that shows itself
+    /// inline has no bounds and is an empty slot.
+    fn inline_art(&mut self, t: &TextObject) -> bool {
+        if self.inlines >= self.writer.inline_depth || t.runs.iter().all(|r| r.inline.is_none()) {
+            return true;
+        }
+        let doc = self.doc;
+        let t = doc.inline_resolved(t);
+        self.inlines += 1;
+        let fits = t.runs.iter().filter_map(|r| r.inline.as_ref()).filter(|i| i.bounds.is_some()).all(|i| {
+            let Some(sym) = doc.symbols.iter().find(|s| s.name == i.symbol) else { return true };
+            self.nested(|m| {
+                let Some(copies) = m.copies.checked_sub(sym.art.count_with_masks()) else { return false };
+                m.copies = copies;
+                m.node(&sym.art, true)
+            })
+        });
+        self.inlines -= 1;
+        fits
+    }
+
     /// Whether `item` is written. One that overprints without a paint takes the points of its path, as
     /// it does on the separation plates it puts ink on.
     fn writes(&self, item: &AppearanceItem) -> bool {
@@ -230,7 +304,7 @@ impl Measure<'_> {
     }
 
     /// How many points stroke `st` along `n` takes beyond those of its path: about four for each dash
-    /// that is written as a shape, and those of the slices of a gradient along or across it.
+    /// that is written as a shape or a line of its own, and those of the slices of a gradient along or across it.
     fn stroke_points(&self, n: &Node, st: &StrokeLayer) -> usize {
         let clipped = self.writer.clipped_strokes;
         let sliced = clipped && st.path_gradient().is_some();
@@ -246,8 +320,16 @@ impl Measure<'_> {
         if clipped {
             pen.align = StrokeAlign::Center;
         }
-        let outlined = self.writer.stroke_outlines || area_paint || !stroke::is_plain(&pen);
-        let dash = st.dash.as_ref().filter(|_| outlined);
+        // Whether a lobe is large enough to leave out depends on the placed size, so any may be.
+        let trimmed = || {
+            let width = stroke::aligned_width(st, stroke::is_closed(&path));
+            self.writer.trimmed_outlines && stroke::trims_inner_lobes() && stroke::may_have_inner_lobe(&path, st, width)
+        };
+        let shapes = |dash: &Dash| {
+            let cut = self.writer.dash_pen.is_some_and(|pen| !pen.draws(dash));
+            self.writer.stroke_outlines || area_paint || cut || !stroke::is_plain(&pen) || trimmed()
+        };
+        let dash = st.dash.as_ref().filter(|dash| shapes(dash));
         let mut points = dash.map_or(0, |dash| stroke::dash_count(&path, dash).saturating_mul(4));
         if sliced && let Some(written) = stroke::written_slices(&path, FillRule::NonZero, st, &[]) {
             // A slice is an object too.

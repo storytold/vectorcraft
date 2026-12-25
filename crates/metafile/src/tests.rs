@@ -1363,6 +1363,39 @@ fn a_pattern_with_too_much_in_its_tiles_is_written_as_one_color() {
     assert_eq!(run(nested(), all - 1), (63 * 4 + 1, true), "the last square is one color");
 }
 
+/// The dashes of a line in a pattern's tile that no EMF pen draws, which the file holds as lines of
+/// their own, count toward what the tiles may hold. Those a pen draws don't.
+#[test]
+fn dashes_cut_for_an_emf_count_toward_the_tiles_limit() {
+    let page = Rect::new(0.0, 0.0, 80.0, 80.0);
+    let cases = [
+        ("a pen's dashes", vec![1.0, 1.0], 0.0, 1.0, 0),
+        ("an offset", vec![1.0, 1.0], 0.5, 1.0, 5),
+        ("a short gap", vec![1.0, 0.01], 0.0, 1.0, 8),
+        ("short dashes at full size", vec![0.02, 0.02], 0.0, 1.0, 0),
+        ("short dashes at half size", vec![0.02, 0.02], 0.0, 0.5, 200),
+    ];
+    for (name, dashes, offset, scale, cut) in cases {
+        let native = craft_metafile::write::Dash { pattern: dashes.iter().map(|v| v * scale).collect(), offset: offset * scale };
+        assert_eq!(native.emf_pen_draws(), cut == 0, "{name}");
+        let xf = Affine::scale(scale);
+        let mut line = path(shapes::line(Point::new(1.0, 5.0), Point::new(9.0, 5.0)), Paint::None, red(), 1.0);
+        line.appearance.stroke_mut().unwrap().dash = Some(Dash { pattern: dashes, offset, align_corners: false });
+        let mut d = doc_with(80.0, 80.0, vec![path(shapes::rectangle(page), Paint::Pattern { pattern: "tile".into(), xf }, Paint::None, 0.0)]);
+        let def = PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 10.0), ..PatternDef::new("tile", vec![Arc::new(line)]) };
+        // The tile, the line, its two points and four for each dash cut.
+        let room = def.offsets_placed(xf, page).len() * (4 + 4 * cut);
+        d.patterns.push(def);
+        let lines = |limit: usize| {
+            let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, true).with_tile_work(limit).run();
+            let lines = ops.iter().any(|op| matches!(op, crate::scene::Op::Stroke { .. }));
+            (lines, warnings.iter().any(|w| w == vectorcraft_effects::TILES_TOO_DETAILED))
+        };
+        assert_eq!(lines(room), (true, false), "{name}: they just fit");
+        assert_eq!(lines(room - 1), (false, true), "{name}: one point too many");
+    }
+}
+
 /// A 24 pt tile clipped to itself, red on its left half and white on its right: the striped
 /// pattern of #3911.
 fn stripes(name: &str, extra: Option<Node>) -> PatternDef {

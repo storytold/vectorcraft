@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use craft_geom::{Affine, AnchorKind, FillRule, PathData, Rect, shapes};
+use craft_geom::{Affine, AnchorKind, FillRule, PathData, Point, Rect, shapes};
 use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, ImageBlob, ImageObject, Node, NodeKind};
 
@@ -3848,6 +3848,34 @@ fn a_pattern_with_too_much_in_its_tiles_is_written_as_one_color() {
     assert_eq!(run(true, 216 + 36 * 24), (36 * 4, false));
     assert_eq!(run(true, 216 + 10 * 24), (10 * 4 + 26, true), "the first ten squares keep their tiles");
     assert_eq!(run(true, 215), (1, true));
+}
+
+/// A line in a pattern's tile with more dashes and gaps than a file can list is written as a shape for
+/// each dash, and they count toward what the tiles may hold. Dashes that repeat a short list don't.
+#[test]
+fn dashes_a_file_cannot_list_count_toward_the_tiles_limit() {
+    let page = Rect::new(20.0, 20.0, 80.0, 80.0);
+    // Eight dashes and gaps in 5 points: about seven dashes along the 8 points of the line.
+    for (dashes, shapes_cut) in [(vec![1.0, 0.5, 0.75, 0.5, 0.5, 0.5, 0.75, 0.5], 7), (vec![1.0; 8], 0)] {
+        let mut doc = Document::new(200.0, 100.0);
+        let mut line = shape(&mut doc, shapes::line(Point::new(1.0, 5.0), Point::new(9.0, 5.0)), Paint::None, red());
+        line.appearance.stroke_mut().unwrap().dash = Some(vectorcraft_doc::Dash { pattern: dashes, offset: 0.0, align_corners: false });
+        let def =
+            vectorcraft_doc::PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 10.0), ..vectorcraft_doc::PatternDef::new("Lines", vec![Arc::new(line)]) };
+        // The tile, the line, its two points and four for each shape.
+        let room = def.offsets_placed(Affine::IDENTITY, page).len() * (4 + 4 * shapes_cut);
+        doc.patterns.push(def);
+        let lines = Paint::Pattern { pattern: "Lines".into(), xf: Affine::IDENTITY };
+        let n = shape(&mut doc, shapes::rectangle(page), lines, Paint::None);
+        doc.insert(doc.default_layer(), 0, n).unwrap();
+        let flat = |limit: usize| {
+            let mut w = Writer::new(&doc, Affine::IDENTITY, &LegacyAiOptions::default());
+            w.tile_work = vectorcraft_effects::TileWork::with_limit(limit);
+            assert!(doc.layers.iter().any(|l| w.layer(l)));
+            w.warnings.iter().any(|w| w == vectorcraft_effects::TILES_TOO_DETAILED)
+        };
+        assert_eq!([flat(room), flat(room - 1)], [false, true], "{shapes_cut} shapes a line");
+    }
 }
 
 /// The symbols and pattern tiles that a placed document's art uses are in that document, and the file

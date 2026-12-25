@@ -14,7 +14,7 @@ use vectorcraft_color::freeform::{painted_box, spread_scale};
 use vectorcraft_color::{BlendMode, Color, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::coverage::gradient_has_positive_opacity;
 use vectorcraft_doc::{AppearanceItem, Dash, Document, ImageObject, LineCap, LineJoin, Node, NodeKind, PatternDef, StrokeLayer, SymbolBoxes};
-use vectorcraft_effects::{TILES_TOO_DETAILED, TileWork, TileWriter, stroke};
+use vectorcraft_effects::{DashPen, TILES_TOO_DETAILED, TileWork, TileWriter, stroke};
 
 use craft_metafile::write::Image;
 
@@ -23,6 +23,10 @@ const MAX_NEST: u32 = 8;
 /// Most pattern tiles written in all. One fill tiles at most 250,000 (`PatternDef::offsets_covering`),
 /// but a tile whose art is filled with a pattern again multiplies that at every level of nesting.
 const MAX_TILES: usize = 250_000;
+/// The most dashes and gaps in the pattern of an EMF pen, and the shortest of them in points: half
+/// a device unit of 0.01 mm, which rounds to one (`craft_metafile::write::Dash::emf_pen_draws`).
+pub(crate) const PEN_DASHES: usize = 16;
+pub(crate) const PEN_SHORTEST_DASH: f64 = 0.5 * 72.0 / 2540.0;
 /// Most pixels along a side of a gradient's image (its colours are smooth).
 const MAX_GRADIENT_PX: f64 = 512.0;
 /// Most pixels of gradient images written in all (about 256 MB of RGBA). One gradient's image is
@@ -614,10 +618,12 @@ impl<'a> Scene<'a> {
     }
 
     /// Whether the file has room for `count` tiles of `def`, placed by `paint_xf`
-    /// ([`TileWork::reserve`]). No round pen draws the strokes in tiles that are stretched or slanted.
+    /// ([`TileWork::reserve`]). No round pen draws the strokes in tiles that are stretched or slanted,
+    /// and dashes an EMF pen can't draw are cut into lines when the file is written.
     fn tiles_fit(&mut self, def: &PatternDef, paint_xf: Affine, count: usize) -> bool {
-        let stroke_outlines = stroke::placed_width_scale(self.placed * paint_xf).is_none();
-        let writer = TileWriter { type_outlines: true, stroke_outlines, ..TileWriter::default() };
+        let scale = stroke::placed_width_scale(self.placed * paint_xf);
+        let dash_pen = scale.map(|scale| DashPen::from_start(PEN_DASHES, PEN_SHORTEST_DASH / scale));
+        let writer = TileWriter { type_outlines: true, stroke_outlines: scale.is_none(), trimmed_outlines: true, dash_pen, ..TileWriter::default() };
         let doc = self.doc;
         let brushes = self.brushes.get_or_insert_with(|| vectorcraft_brush::library(doc));
         let mut art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| {

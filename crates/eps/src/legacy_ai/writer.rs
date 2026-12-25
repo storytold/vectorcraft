@@ -13,7 +13,7 @@ use super::{CONIC, CONIC_WEDGES, DEEP_DISTORTED, DIAMOND, GRAPHS, HUE_STOPS, IMA
 use crate::gradient_key::gradient_key;
 use crate::scene::PATTERN_TILES;
 use vectorcraft_doc::PatternDef;
-use vectorcraft_effects::{TILES_TOO_DETAILED, TileWork, TileWriter};
+use vectorcraft_effects::{DashPen, TILES_TOO_DETAILED, TileWork, TileWriter};
 
 #[cfg(test)]
 thread_local! {
@@ -724,11 +724,13 @@ impl<'a> Writer<'a> {
 
     /// Whether the file has room for `count` tiles of `def`, placed by `paint_xf`
     /// ([`TileWork::reserve`]). A brushed stroke is written as its outline, so it has no pieces to
-    /// count, and so is every stroke in a tile that is stretched or slanted ([`Self::direct_stroke`]).
+    /// count, and so is every stroke in a tile that is stretched or slanted ([`Self::direct_stroke`])
+    /// and one whose dashes a file can't list ([`ai_ops::dash_fits`]).
     fn tiles_fit(&mut self, def: &PatternDef, paint_xf: Affine, count: usize) -> bool {
         let writer = TileWriter {
             guides: true,
             stroke_outlines: stroke::placed_width_scale(self.to_art * paint_xf).is_none(),
+            dash_pen: Some(DashPen::Repeating(ai_ops::DASH_LIST)),
             hidden: self.in_hidden || !matches!(self.hidden, HiddenObjects::Omit),
             type_outlines: self.outline_text,
             conic_wedges: CONIC_WEDGES,

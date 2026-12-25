@@ -1211,8 +1211,13 @@ impl<'a> Scene<'a> {
     /// its characters when a print job's fonts show it.
     fn tiles_fit(&mut self, def: &PatternDef, count: usize) -> bool {
         let doc = self.doc;
-        let writer =
-            TileWriter { type_outlines: self.fonts.is_none(), clipped_strokes: true, conic_wedges: CONIC_WEDGE_COUNT, ..TileWriter::default() };
+        let writer = TileWriter {
+            type_outlines: self.fonts.is_none(),
+            trimmed_outlines: true,
+            clipped_strokes: true,
+            conic_wedges: CONIC_WEDGE_COUNT,
+            ..TileWriter::default()
+        };
         let brushes = &self.brushes;
         let mut art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| {
             let (brush, path) = (brushes.stroke(doc, st)?, path?);

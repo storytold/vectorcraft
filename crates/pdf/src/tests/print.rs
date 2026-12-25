@@ -536,8 +536,8 @@ fn every_copy_on_a_sheet_writes_the_same_pattern_tiles() {
     w.absorb(ex);
     let (bytes, ..) = w.finish(&mut std::collections::HashSet::new(), false).unwrap();
     let p = pages(&bytes);
-    // The second fill of each copy is one color.
-    let flat = |x: f64| p[0].1.iter().filter(|(r, _)| near(*r, Rect::new(x + 50.0, 0.0, x + 90.0, 40.0))).count();
+    // `doc` puts each rectangle below the one before, so the first is drawn last, as one color.
+    let flat = |x: f64| p[0].1.iter().filter(|(r, _)| near(*r, Rect::new(x, 0.0, x + 40.0, 40.0))).count();
     let tile = |x: f64| p[0].1.iter().filter(|(r, _)| near(*r, Rect::new(x, 0.0, x + 90.0, 20.0))).count();
     assert_eq!([flat(0.0), flat(200.0)], [1, 1], "{:?}", p[0].1);
     assert_eq!([tile(0.0), tile(200.0)], [1, 1], "{:?}", p[0].1);
