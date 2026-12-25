@@ -323,20 +323,28 @@ impl Node {
     /// What this object paints as the clipping path of a clip group, shared by the renderer and
     /// the SVG and PDF writers: its fills, painted behind the clipped art, and its strokes, painted
     /// over it (unclipped). Each part is this object keeping only those appearance items (type:
-    /// also only its characters' fills or strokes). A type path is returned separately as background
-    /// artwork, outside the glyph clip. `None` where it paints nothing, as right after
-    /// Make Clipping Mask. When a Transform effect of the object, or of a fill or stroke that
-    /// paints, scales strokes or moves patterns, the parts are ordinary art, without the mark of a
-    /// clipping path, so the effect draws them as it draws any path. Only paths,
-    /// compound paths and type paint as clipping paths, and so does a group of the pieces a
-    /// clipping path's fills and strokes draw ([`crate::NodeExtras::clip_pieces`]), even after
-    /// effects around it split or copy those pieces into groups: each part is then that group
-    /// keeping only the pieces of those fills or strokes.
+    /// also only its characters' fills or strokes). The fills keep the strokes as hidden strokes
+    /// when an Outline Stroke effect takes its settings from them. A type path is returned
+    /// separately as background artwork, outside the glyph clip. `None` where it paints nothing, as
+    /// right after Make Clipping Mask. When a Transform effect of the object, or of a fill or stroke
+    /// that paints, scales strokes or moves patterns, the parts are ordinary art, without the mark of
+    /// a clipping path, so the effect draws them as it draws any path. Only paths, compound paths and
+    /// type paint as clipping paths, and so does a group of the pieces a clipping path's fills and
+    /// strokes draw ([`crate::NodeExtras::clip_pieces`]), even after effects around it split or copy
+    /// those pieces into groups: each part is then that group keeping only the pieces of those fills
+    /// or strokes.
     pub fn clip_paint(&self) -> ClipPaint {
+        self.clip_paint_on(false)
+    }
+
+    /// [`Self::clip_paint`]. In a document separated for one plate (`plate`), an overprinting fill or
+    /// stroke without a paint counts as one that paints: it puts no ink on that plate
+    /// ([`crate::PatternDef::stand_in_paint`]).
+    pub(crate) fn clip_paint_on(&self, plate: bool) -> ClipPaint {
         use crate::appearance::AppearanceItem;
         let item = |fill: bool, i: &AppearanceItem| match i {
-            AppearanceItem::Fill(f) => fill && f.visible && !f.paint.is_none(),
-            AppearanceItem::Stroke(s) => !fill && s.visible && !s.paint.is_none() && s.width > 0.0,
+            AppearanceItem::Fill(f) => fill && f.visible && (!f.paint.is_none() || (plate && f.overprint)),
+            AppearanceItem::Stroke(s) => !fill && s.visible && (!s.paint.is_none() || (plate && s.overprint)) && s.width > 0.0,
         };
         if matches!(self.kind, NodeKind::Group { clip: false, .. }) && self.extras().clip_pieces {
             let part = |fill: bool| {
@@ -361,20 +369,9 @@ impl Node {
             transforms_paint(&self.appearance.effects) || self.appearance.items.iter().any(|i| item(i.is_fill(), i) && transforms_paint(i.effects()));
         let part = |fill: bool| {
             paints(fill).then(|| {
-                let mut n = self.clone();
-                for i in (0..n.appearance.items.len()).rev() {
-                    if matches!(n.appearance.items[i], AppearanceItem::Fill(_)) != fill {
-                        n.appearance.remove_item(i);
-                    }
-                }
+                let mut n = if fill { self.only_fills() } else { self.only_strokes() };
                 if as_art {
                     n.set_clipping_path(false);
-                }
-                if let NodeKind::Text(t) = &mut n.kind {
-                    t.type_path_paint = None;
-                    for r in &mut t.runs {
-                        *(if fill { &mut r.style.stroke } else { &mut r.style.fill }) = vectorcraft_color::Paint::None;
-                    }
                 }
                 n
             })
@@ -382,10 +379,9 @@ impl Node {
         let (fill, stroke) = (part(true), part(false));
         let background =
             self.type_path_shape().filter(|frame| self.visible && frame.appearance.items.iter().any(|i| item(i.is_fill(), i))).map(|mut frame| {
-                let effects = self.effects_on_pieces();
-                if !effects.is_empty() {
+                if !self.effects_on_pieces().is_empty() {
                     let mut outer = Node::group(self.id, vec![std::sync::Arc::new(frame)]);
-                    outer.appearance.effects = effects;
+                    outer.take_effects_on_pieces(self);
                     frame = outer;
                 }
                 frame.visible = self.visible;
@@ -404,6 +400,65 @@ impl Node {
             });
         ClipPaint { background, fill, stroke }
     }
+
+    /// This path, compound path or type with only its fills: without its strokes, its characters'
+    /// strokes and its type path. When a visible Outline Stroke effect of the object or of a fill
+    /// takes its settings from the strokes, they stay as hidden strokes without effects, and the
+    /// characters keep the weight of their strokes for it
+    /// ([`crate::NodeExtras::hidden_text_strokes`]). Type placed unevenly keeps neither: the
+    /// effect outlines a 1 pt stroke there, as it does for the region the type clips to.
+    pub fn only_fills(&self) -> Node {
+        use crate::appearance::AppearanceItem;
+        let outlines = |effects: &[crate::Effect]| effects.iter().any(|e| e.visible && e.id == "path.outlineStroke");
+        let even = !matches!(&self.kind, NodeKind::Text(t) if !crate::text::is_similarity(t.xf));
+        let of_object = even && outlines(&self.appearance.effects);
+        let keep = of_object || even && self.appearance.items.iter().any(|i| i.is_fill() && outlines(i.effects()));
+        let mut n = self.clone();
+        for i in (0..n.appearance.items.len()).rev() {
+            let AppearanceItem::Stroke(s) = &mut n.appearance.items[i] else { continue };
+            if keep {
+                s.visible = false;
+                s.effects.clear();
+            } else {
+                n.appearance.remove_item(i);
+            }
+        }
+        // The fills of type that has them already keep the weights they have.
+        let kept = self.extras().hidden_text_strokes;
+        let mut weights = false;
+        if let NodeKind::Text(t) = &mut n.kind {
+            t.type_path_paint = None;
+            weights = of_object && !kept && t.runs.iter().any(|r| r.style.has_stroke());
+            for r in &mut t.runs {
+                if weights && !r.style.has_stroke() {
+                    r.style.stroke_width = 0.0;
+                }
+                r.style.stroke = vectorcraft_color::Paint::None;
+            }
+        }
+        if weights {
+            n.extras_mut().hidden_text_strokes = true;
+        }
+        n
+    }
+
+    /// This path, compound path or type with only its strokes: without its fills, its characters'
+    /// fills and its type path.
+    pub fn only_strokes(&self) -> Node {
+        let mut n = self.clone();
+        for i in (0..n.appearance.items.len()).rev() {
+            if n.appearance.items[i].is_fill() {
+                n.appearance.remove_item(i);
+            }
+        }
+        if let NodeKind::Text(t) = &mut n.kind {
+            t.type_path_paint = None;
+            for r in &mut t.runs {
+                r.style.fill = vectorcraft_color::Paint::None;
+            }
+        }
+        n
+    }
 }
 
 /// Do `effects` hold a visible Transform effect with Transform Patterns or Scale Strokes & Effects on?
@@ -414,7 +469,8 @@ fn transforms_paint(effects: &[crate::Effect]) -> bool {
 
 /// `n`, a group of a clipping path's pieces or one of them, keeping only the pieces of its fills
 /// (`fill`) or of its strokes, at every depth of the groups an effect put them in; `None` when it
-/// holds none. `paints` is set when one of the kept fills or strokes paints.
+/// holds none. A hidden stroke beside a fill, whose width an effect around the pieces takes, makes no
+/// piece of a stroke. `paints` is set when one of the kept fills or strokes paints.
 fn pieces_of(n: &Node, fill: bool, paints_item: &dyn Fn(&crate::appearance::AppearanceItem) -> bool, paints: &mut bool) -> Option<Node> {
     use crate::appearance::AppearanceItem;
     if let NodeKind::Group { children, clip: false } = &n.kind {
@@ -429,7 +485,12 @@ fn pieces_of(n: &Node, fill: bool, paints_item: &dyn Fn(&crate::appearance::Appe
         return Some(m);
     }
     let items = &n.appearance.items;
-    if !items.iter().any(|i| matches!(i, AppearanceItem::Fill(_)) == fill) {
+    let filled = items.iter().any(AppearanceItem::is_fill);
+    let held = |i: &AppearanceItem| match i {
+        AppearanceItem::Fill(_) => fill,
+        AppearanceItem::Stroke(s) => !fill && (s.visible || !filled),
+    };
+    if !items.iter().any(held) {
         return None;
     }
     *paints |= items.iter().any(paints_item);
@@ -441,7 +502,8 @@ fn pieces_of(n: &Node, fill: bool, paints_item: &dyn Fn(&crate::appearance::Appe
 pub struct ClipPaint {
     /// A text frame or type path, painted once behind the glyph clip without clipping to it.
     pub background: Option<Node>,
-    /// The clipping path with only its fills: painted behind the clipped art (inside the clip).
+    /// The clipping path with only its fills, and hidden strokes where an Outline Stroke effect
+    /// takes its settings from them: painted behind the clipped art (inside the clip).
     pub fill: Option<Node>,
     /// The clipping path with only its strokes: painted over the clipped art, not clipped.
     pub stroke: Option<Node>,

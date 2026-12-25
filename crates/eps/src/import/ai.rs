@@ -23,6 +23,7 @@ mod brush;
 mod envelope;
 mod frames;
 mod lex;
+mod masked_type;
 mod mesh;
 mod obj;
 mod paint;
@@ -35,6 +36,7 @@ use std::io::Read as _;
 use super::lex::find;
 use crate::ps;
 
+pub(crate) use blend::blend_lays_turned;
 #[cfg(any(test, feature = "work-count"))]
 pub use blend::blend_work;
 pub(crate) use blend::{DRAWN as BLEND_DRAWN, MAX_KEY_SLOTS, MAX_TYPED_BLENDS, TypedBlends, holds_type, texts_in, type_as_read, wrapped_around};
@@ -54,7 +56,7 @@ pub(crate) use envelope::{MAX_ANY as ENVELOPE_MAX_ANY, MAX_SOLID as ENVELOPE_MAX
 pub(crate) use envelope::{MAX_CHECKED, MAX_DASH_CHECKS};
 #[cfg(test)]
 pub(crate) use envelope::{OPEN_WORK_LIMIT, SAVE_WORK_LIMIT};
-pub(crate) use envelope::{TypedSettled, WARPED_TYPE_DRAWN, WarpedType, WarpedTypeSave, bends_path, save_work, warps};
+pub(crate) use envelope::{TypedSettled, WARPED_TYPE_DRAWN, WARPED_TYPE_KEPT, WarpedType, WarpedTypeSave, bends_path, save_work, warps};
 #[cfg(test)]
 pub(crate) use frames::TEXT_FRAME_SCANS;
 pub(crate) use frames::text_frames;
@@ -82,7 +84,7 @@ pub(crate) use read::{INSTANCE_CHANGES_LEFT_OUT, TYPE_STYLE_UNREAD};
 #[cfg(test)]
 pub(crate) use style::ART_STYLE_PARSES;
 
-pub(crate) use read::{clip_by_type, is_look_slot};
+pub(crate) use read::{clip_by_type, is_look_slot, with_parts};
 pub(crate) use style::{MAX_LISTED, MAX_LISTED_NAME, MAX_PATH_WARPS, path_row_takes, pathfinder_command, warp_number};
 
 #[cfg(test)]

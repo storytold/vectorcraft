@@ -27,6 +27,7 @@ use vectorcraft_render::proof;
 #[cfg(not(target_arch = "wasm32"))]
 use super::EngineError;
 use super::dimension::cmyk_ink;
+use super::graph::each_kept_paint;
 use super::{CommandSpec, Result, Session, always, bad, cmd, color_value, has_doc, switch_or, targets, text_param};
 
 pub mod proof_file;
@@ -66,7 +67,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Color Settings…",
             ["Edit"],
             Some("Cmd+Shift+K"),
-            "{rgb?: profile, cmyk?: profile (built in: \"VectorCraft Generic CMYK (SWOP-like)\" (default), \"VectorCraft Coated CMYK (FOGRA51)\" and \"VectorCraft Uncoated CMYK (FOGRA52)\" (computed from Fogra's characterization data), \"Device CMYK (uncalibrated)\"), intent?: \"perceptual\"|\"relative\"|\"saturation\"|\"absolute\", bpc?: bool, rgbPolicy?: \"off\"|\"preserveEmbedded\"|\"convert\", cmykPolicy?: \"off\"|\"preserveEmbedded\"|\"convert\"|\"preserveNumbers\", askMismatchOpen?: bool, askMismatchPaste?: bool, askMissingOpen?: bool (all false by default)} set the working spaces, the color management policies and the Ask boxes → {rgb, cmyk, intent, bpc, rgbPolicy, cmykPolicy, askMismatchOpen, askMismatchPaste, askMissingOpen, profiles: [{name, kind, builtin}]}. With askMismatchOpen or askMissingOpen on, the desktop app's File › Open asks what to do when the profile of a document's color mode is not the working space, or it has none (document.open takes the answer as profileChoice; it never asks); with askMismatchPaste on, Paste asks whether colors copied from a document with another profile keep their numbers or convert (edit.paste takes it as profileMismatch; see clipboard.profileMismatch). A policy decides what opening a document (document.open, file.newFromTemplate, file.revert) does with an RGB or CMYK profile it is tagged with that is not the working space: preserveEmbedded (default) keeps it; off and preserveNumbers take it off and keep the color numbers; convert converts the colors of that model into the working space with the intent and bpc and takes it off. The open reply's warnings name each profile taken off or converted and report skipped black-point compensation. A document a policy changed opens with unsaved changes. The policies also decide what embedding an RGB or CMYK image (file.place, clipboard.importImage, links.replaceEmbedded, links.embed) does with a profile its file embeds that is not the document's (see file.place). The desktop app and vectorcraft-cli keep them in `Color Settings.json` next to the preferences and use them again at the next start (not with VECTORCRAFT_NO_PREFS); saved settings naming a profile that is gone leave the defaults",
+            "{rgb?: profile, cmyk?: profile (built in: \"VectorCraft Generic CMYK (SWOP-like)\" (default), \"VectorCraft Coated CMYK (FOGRA51)\" and \"VectorCraft Uncoated CMYK (FOGRA52)\" (computed from Fogra's characterization data), \"Device CMYK (uncalibrated)\"), intent?: \"perceptual\"|\"relative\"|\"saturation\"|\"absolute\", bpc?: bool, rgbPolicy?: \"off\"|\"preserveEmbedded\"|\"convert\", cmykPolicy?: \"off\"|\"preserveEmbedded\"|\"convert\"|\"preserveNumbers\", askMismatchOpen?: bool, askMismatchPaste?: bool, askMissingOpen?: bool (all false by default)} set the working spaces, the color management policies and the Ask boxes → {rgb, cmyk, intent, bpc, rgbPolicy, cmykPolicy, askMismatchOpen, askMismatchPaste, askMissingOpen, profiles: [{name, kind, builtin}]}. With askMismatchOpen or askMissingOpen on, the desktop app's File › Open asks what to do when the profile of a document's color mode is not the working space, or it has none (document.open takes the answer as profileChoice; it never asks); with askMismatchPaste on, Paste asks whether colors copied from a document with another profile keep their numbers or convert (edit.paste takes it as profileMismatch; see clipboard.profileMismatch). A policy decides what opening a document (document.open, file.newFromTemplate, file.revert) does with an RGB or CMYK profile it is tagged with that is not the working space: preserveEmbedded (default) keeps it; off and preserveNumbers take it off and keep the color numbers; convert converts the colors of that model into the working space with the intent and bpc and takes it off. The open reply's warnings name each profile taken off or converted and report skipped black-point compensation. A document a policy changed opens with unsaved changes. A raster image file opened, or used as a template, whose RGB or CMYK image embeds a profile other than the document's follows the policies as an embedded image does, and the document is not tagged with the image's profile. The policies also decide what embedding an RGB or CMYK image (file.place, clipboard.importImage, links.replaceEmbedded, links.embed) does with a profile its file embeds that is not the document's (see file.place). The desktop app and vectorcraft-cli keep them in `Color Settings.json` next to the preferences and use them again at the next start (not with VECTORCRAFT_NO_PREFS); saved settings naming a profile that is gone leave the defaults",
             always,
             color_settings
         ),
@@ -1523,33 +1524,20 @@ fn map_effect_colors(a: &mut vectorcraft_doc::Appearance, f: &mut dyn FnMut(&Col
 }
 
 /// `f` applied to the series paints, the label styles and the line rows that graph `g` keeps, which
-/// its marks, labels and lines take each time it is drawn again.
+/// its marks, labels and lines take each time it is drawn again. A default color kept with a size, a
+/// weight or an opacity becomes the default of the color mode that `f` converts it to.
 fn map_graph_colors(g: &mut vectorcraft_doc::GraphSpec, f: &mut dyn FnMut(&Color, proof::Link) -> Color) {
-    for p in g.series_paints.iter_mut() {
-        for paint in [&mut p.fill, &mut p.stroke].into_iter().flatten() {
-            map_paint_colors(paint, f);
+    // A legend fill of the labels' own stays theirs when `f` makes it black. The default black legend fill stays the
+    // default, so the labels on dark pie wedges are still drawn white.
+    g.label_styles.mark_own_legend_fill();
+    each_kept_paint(g, &mut |paint, defaults| match defaults.and_then(|d| Some((d, d.shown(paint)?))) {
+        Some((d, shown)) => {
+            if let Some(color) = d.like(&f(&shown, None)) {
+                *paint = Paint::solid(color);
+            }
         }
-    }
-    let styles = &mut g.label_styles;
-    // A legend fill of the labels' own stays theirs when `f` makes it black. The default black legend fill stays black,
-    // so the labels on dark pie wedges are still drawn white.
-    styles.mark_own_legend_fill();
-    let own = styles.legend_fill_is_own();
-    for (st, fill) in [(&mut styles.values, true), (&mut styles.categories, true), (&mut styles.legend, own)] {
-        let Some(st) = st else { continue };
-        if fill {
-            map_paint_colors(&mut st.fill, f);
-        }
-        map_paint_colors(&mut st.stroke, f);
-    }
-    for r in [&mut styles.values_rows, &mut styles.categories_rows, &mut styles.legend_rows, &mut styles.axis_rows, &mut styles.ring_rows]
-        .into_iter()
-        .flatten()
-    {
-        for paint in [&mut r.paint.fill, &mut r.paint.stroke].into_iter().flatten() {
-            map_paint_colors(paint, f);
-        }
-    }
+        None => map_paint_colors(paint, f),
+    });
 }
 
 /// `f` applied to solid, gradient-stop and freeform-control colors, with any swatch link.

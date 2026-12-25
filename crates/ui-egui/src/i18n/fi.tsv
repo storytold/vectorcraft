@@ -4642,6 +4642,18 @@ effect	Points	Pisteet
 	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	Fonttivaraston ulkopuolelle asennetulla fontilla on tämä nimi. Jos haluat asentaa tämän fontin, poista se ensin järjestelmän fonttityökaluilla.
 	Sample Text	Näyteteksti
 @id	fontsBrowse.script	Kirjoitusjärjestelmä
+	Browse	Selaa
+	Category	Luokka
+	Install	Asenna
+	Installed	Asennettu
+@id	fontsBrowse.tabInstalled	Asennetut
+	Source	Lähde
+	Sample	Näyte
+@id	fontsPanel.display	Otsikkofontit
+@id	fontPicker.scriptFilter	Kirjoitusjärjestelmä
+@id	fontPicker.classScript	Kaunokirjoitus
+@id	fontsBrowse.variable	Muuttuva
+@id	fontPicker.formatVariable	Muuttuva
 	Search fonts	Etsi fontteja
 	Search installed fonts	Etsi asennettuja fontteja
 	Selected text	Valittu teksti

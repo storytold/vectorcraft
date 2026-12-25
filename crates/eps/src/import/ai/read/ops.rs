@@ -1,10 +1,10 @@
 use super::containers::{close, drop_waiting_blends_in_last};
+use super::directives::masks_with_text_slot;
 use super::document::slot_of;
 use super::legacy_object::{LEGACY_TEXT, is_legacy_text, last_kept, legacy_data_end};
 use super::member_looks::{MemberLooks, Moves, PutBack};
 use super::types::{
-    BLENDS, FLIP, Frame, GRAPH_UNENDED, IGNORED, Kind, MAX_DEPTH, MAX_NODES, MAX_TAG_TEXT, MAX_TAGS, ObjectState, Place, SetFor, TypeLeftPlain,
-    URL_TAG, line_width,
+    BLENDS, FLIP, Frame, GRAPH_UNENDED, IGNORED, Kind, MAX_DEPTH, MAX_NODES, MAX_TAG_TEXT, MAX_TAGS, ObjectState, Place, SetFor, URL_TAG, line_width,
 };
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BlendMode, CustomArrowhead, Dash, FillLayer, FillRule, Global, Gradient, GradientDef, HashMap, HashSet,
@@ -594,7 +594,7 @@ impl<'a> Reader<'a> {
         } else {
             self.gs.stroke_for = SetFor::Next;
         }
-        let name = vals.iter().find(|v| matches!(v, V::Str(_))).and_then(|v| self.names.text(v));
+        let name = vals.iter().find(|v| matches!(v, V::Str(_))).and_then(|v| self.names.paint(v));
         let Some(tile) = name.as_deref().and_then(|n| self.pattern_tiles.get(n)).copied() else {
             self.unread_pattern(w);
             return;
@@ -902,18 +902,30 @@ impl<'a> Reader<'a> {
             self.layer_state = None;
         }
         // The type that a text object's look draws is the object's own, whatever comes of its style.
-        let mut type_copies = 0;
+        // The look is on plain lines and the object on `%_` lines. Where all is on `%_` lines, as in an
+        // opacity mask, a group can come before a text object with no look of its own: there only the
+        // `1 () XW` that ends an object with a look says that the group is its look.
+        let (mut type_copies, mut drawn_type) = (0, None);
         if after
+            && (!hidden || code == 1.0)
             && let Some(f) = self.frames.last_mut()
             && let [.., look, object] = f.children.as_mut_slice()
             && slot_of(object.name.as_deref()).is_some()
             && !super::is_look_slot(object.name.as_deref())
             && self.hidden_ids.contains(&object.id)
             && self.hidden_ids.contains(&look.id) == hidden
-            && matches!(look.kind, NodeKind::Group { clip: false, .. })
+            && matches!(look.kind, NodeKind::Group { clip: false, .. } | NodeKind::Image(_))
         {
             type_copies = strip_look_type(look);
+            // `1 () XW` says that the object has a look, which may draw its type as paths or as an image.
+            // A hidden object's look, hidden with it, draws once the object is shown.
+            let (ids, states) = ((&self.hidden_ids, &self.kept_type), (&self.own_states, &self.joined_hidden));
+            let has_look = code == 1.0 && !self.text_looks.contains_key(&look.id) && draws_once_shown(look, hidden, ids, states);
+            drawn_type = (type_copies > 0 || has_look).then_some(object.id);
         }
+        // That look draws the frame too, where it shows ([`Reader::text_frame`]): the frame is painted
+        // only where the style takes the look's place.
+        let drawn_frame = drawn_type.and_then(|id| self.painted_frames.remove(&id).map(|frame| (id, frame)));
         if code != 1.0 || style.is_empty() || !after {
             return;
         }
@@ -1077,6 +1089,7 @@ impl<'a> Reader<'a> {
         };
         if let Some(appearance) = appearance {
             paints.take_art(read);
+            self.painted_frames.extend(drawn_frame);
             let Some(object) = f.children.pop() else { return };
             // The look goes, and the blends in it that wait for their type with it.
             drop_waiting_blends_in_last(&mut f.children, &mut self.typed_blends, &mut self.blend_art);
@@ -1093,7 +1106,7 @@ impl<'a> Reader<'a> {
             }
             // Warped type is checked against its look once it is laid out. The look stands in for
             // the type only when it holds all that the object draws: not when it draws nothing or
-            // draws type of its own.
+            // draws type of its own, in its opacity masks too.
             if slot_of(object.name.as_deref()).is_some() && crate::import::ai::envelope::warps(&appearance) && self.warped_type.len() < MAX_NODES {
                 let mut saved = look.clone();
                 // When the object itself is on `%_` lines, every child of its look is too, so the
@@ -1101,8 +1114,10 @@ impl<'a> Reader<'a> {
                 if !hidden {
                     strip(&mut saved, &self.hidden_ids, &self.kept_type);
                 }
-                if type_copies == 0 && !holds_type(&saved) && saved.visual_bounds().is_some() && draws_art(&saved, 0) {
+                let typed = type_copies > 0 || holds_type(&saved) || masks_with_text_slot(&saved, 0);
+                if !typed && saved.visual_bounds().is_some() && draws_art(&saved, 0) {
                     take_attributes(&mut saved, &object);
+                    self.warped_slots.insert(object.id, self.warped_type.len());
                     self.warped_type.push(crate::import::ai::envelope::WarpedLook { slot: object.id, look: saved, left_out });
                 }
             }
@@ -1146,6 +1161,11 @@ impl<'a> Reader<'a> {
             // A text object stays the type it is: over what else its look draws, or in place of a
             // look that was only its type. Its transparency is written on its look.
             let empty = look.children().is_some_and(|c| c.is_empty());
+            // A look that draws has the frame already (`drawn_frame` above). One that draws nothing leaves the
+            // object its frame's paint. Type that an outer look draws keeps none of its own.
+            if super::is_look_slot(object.name.as_deref()) {
+                self.painted_frames.remove(&object.id);
+            }
             show_look_members(look, &self.own_states, &self.joined_hidden);
             // The copies of the type its look drew went. One copy beside other art is the
             // characters themselves, under the style's drawing that stays; more copies, or a look
@@ -1165,7 +1185,7 @@ impl<'a> Reader<'a> {
                     Some(left) => self.type_beside = left,
                     None => beside = vec![],
                 }
-                self.type_left_plain.push(TypeLeftPlain { slot: object.id, beside });
+                self.type_left_plain.insert(object.id, beside);
             }
             // As many wait as there are checks left, those that later take none among them.
             let dashed = dashed.filter(|_| self.dashed_type.len() < self.dash_checks);

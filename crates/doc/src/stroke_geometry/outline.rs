@@ -10,11 +10,12 @@
 
 use std::cell::{OnceCell, RefCell};
 
-use crate::{LineCap, LineJoin, StrokeAlign, StrokeLayer, WidthProfile};
+use crate::image_quad::max_stretch;
+use crate::{Dash, LineCap, LineJoin, StrokeAlign, StrokeLayer, WidthProfile};
 use craft_geom::hit::{fill_contains, stroke_contains};
 use craft_geom::{FillRule, PathData, Point, SubPath};
 use craft_pathops::{BoolOp, DEFAULT_PRECISION, PathOpsError, stroke_region, try_boolean, try_unite_all};
-use kurbo::{BezPath, Line, ParamCurve, ParamCurveNearest, PathEl, PathSeg, Rect, Shape};
+use kurbo::{Affine, BezPath, Line, ParamCurve, ParamCurveNearest, PathEl, PathSeg, Rect, Shape};
 
 use super::expand::expand_lobes;
 use super::width::{corner_outline, flatten, starts_along};
@@ -66,6 +67,22 @@ pub fn is_plain(st: &StrokeLayer) -> bool {
 /// which a plain stroke would paint?
 pub fn is_plain_along(bp: &BezPath, st: &StrokeLayer) -> bool {
     is_plain(st) && (!trims_inner_lobes() || lobe_outline(bp, st, st.width, OUTLINE_TOL).is_none())
+}
+
+/// [`is_plain_along`] for a stroke that `placed` places: whether it has an inner lobe is decided at
+/// the size `placed` enlarges it to.
+pub fn is_plain_along_placed(bp: &BezPath, st: &StrokeLayer, placed: Affine) -> bool {
+    is_plain(st) && enlarged(bp, st, placed).map_or_else(|| is_plain_along(bp, st), |(path, st, _)| is_plain_along(&path, &st))
+}
+
+/// How many times wider a stroke along a path is once the path and its stroke are placed by `a`.
+/// `None` where `a` widens it more in one direction than in another (or flattens it): no pen of one
+/// width draws that, only the stroke's placed outline does.
+pub fn placed_width_scale(a: Affine) -> Option<f64> {
+    let [a, b, c, d, ..] = a.as_coeffs();
+    let (x, y) = (a.hypot(b), c.hypot(d));
+    let tol = 1e-9 * x.max(y);
+    (x.is_finite() && y.is_finite() && x > 0.0 && (x - y).abs() <= tol && (a * c + b * d).abs() <= tol * x).then_some(x)
 }
 
 /// Dashes a plain stroke can't draw like the canvas: fitted to corners, or zero-length dashes
@@ -493,6 +510,58 @@ impl Written {
             }
             WrittenShape::Fill(fills) => fills.iter().map(Shape::bounding_box).fold(path_bounds, |a, b| a.union(b)),
         }
+    }
+}
+
+/// `path` and `st` as large as `placed` draws them, and what takes that size back to their own
+/// space. `None` where `placed` doesn't enlarge them.
+pub(super) fn enlarged(path: &BezPath, st: &StrokeLayer, placed: Affine) -> Option<(BezPath, StrokeLayer, Affine)> {
+    let k = max_stretch(placed);
+    if !(k > 1.0 && k.is_finite()) {
+        return None;
+    }
+    // A head at the least weight ([`StrokeLayer::arrow_weight`]) is that size before it is enlarged.
+    let head = |end: bool, scale: f64| {
+        let (weight, least) = (st.width * scale / 100.0, st.arrow_weight(end));
+        let raised = 100.0 * least / st.width;
+        if least > weight && raised.is_finite() { raised } else { scale }
+    };
+    let arrow_scale = (head(false, st.arrow_scale.0), head(true, st.arrow_scale.1));
+    // Dashes too short to draw at their own size stay a solid line.
+    let dash = st.dash.clone().filter(Dash::is_drawn);
+    let mut st = StrokeLayer { width: st.width * k, arrow_scale, dash, ..st.clone() };
+    if let Some(dash) = &mut st.dash {
+        dash.scale(k);
+    }
+    Some((Affine::scale(k) * path, st, Affine::scale(k.recip())))
+}
+
+/// [`for_writer`] for a stroke the writer draws under `placed`: its outlines are as close to the
+/// stroke there as other outlines are, however much `placed` enlarges them.
+pub fn for_writer_placed(bp: &BezPath, rule: FillRule, st: &StrokeLayer, placed: Affine) -> Written {
+    let Some((path, large, back)) = enlarged(bp, st, placed) else { return for_writer(bp, rule, st) };
+    let mut written = for_writer(&path, rule, &large);
+    match &mut written.shape {
+        WrittenShape::Stroke { width } => *width *= st.width / large.width,
+        WrittenShape::Fill(fills) => fills.iter_mut().for_each(|fill| fill.apply_affine(back)),
+    }
+    written
+}
+
+/// [`outline_region`] for a stroke that `placed` places: as close to the stroke there as other
+/// outlines are, however much `placed` enlarges it.
+pub fn outline_region_placed(path: &PathData, rule: FillRule, st: &StrokeLayer, placed: Affine) -> PathData {
+    match enlarged(&path.to_bezpath(), st, placed) {
+        Some((large, st, back)) => outline_region(&PathData::from_bezpath(&large), rule, &st).transformed(back),
+        None => outline_region(path, rule, st),
+    }
+}
+
+/// [`contour_region`] for a stroke that `placed` places, as [`outline_region_placed`] makes it.
+pub fn contour_region_placed(path: &PathData, rule: FillRule, st: &StrokeLayer, placed: Affine) -> Result<PathData, PathOpsError> {
+    match enlarged(&path.to_bezpath(), st, placed) {
+        Some((large, st, back)) => contour_region(&PathData::from_bezpath(&large), rule, &st, 0.0).map(|region| region.transformed(back)),
+        None => contour_region(path, rule, st, 0.0),
     }
 }
 

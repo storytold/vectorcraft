@@ -348,30 +348,37 @@ pub fn mounted_source_xf(n: &Node, xf: Affine, origin: craft_geom::Vec2) -> Opti
 /// coordinate space. Its document-anchored patterns and the masks that did not move with it
 /// ([`crate::pattern::MaskScope`]) still use the source space.
 pub fn rebase_materialized_art(art: &mut Node, origin: craft_geom::Vec2) {
-    if origin == craft_geom::Vec2::ZERO {
+    place_materialized_art(art, Affine::translate(-origin));
+}
+
+/// Move the document-anchored patterns of `art`, and the masks that did not move with it
+/// ([`crate::pattern::MaskScope`]), by `frame`. `art` was materialized from a definition for an
+/// object that `frame` had already placed, as it places an object in a pattern's tile.
+pub fn place_materialized_art(art: &mut Node, frame: Affine) {
+    if frame == Affine::IDENTITY {
         return;
     }
-    fn rebase(n: &mut Node, translate: Affine, scaling: crate::Scaling, outer: crate::pattern::MaskScope) {
+    fn place(n: &mut Node, frame: Affine, scaling: crate::Scaling, outer: crate::pattern::MaskScope) {
         let scope = outer.at(n);
-        crate::pattern::transform_pattern_paints(n, translate);
+        crate::pattern::transform_pattern_paints(n, frame);
         if let Some(g) = n.extras_if_any().and_then(|e| e.generated.as_deref_mut()) {
-            g.pattern_transform = translate * g.pattern_transform;
+            g.pattern_transform = frame * g.pattern_transform;
         }
         if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
             let moved = scope.moves(mask);
             let art = Arc::make_mut(&mut mask.art);
             if moved {
-                rebase(art, translate, scaling, scope.mask_art());
+                place(art, frame, scaling, scope.mask_art());
             } else {
-                crate::pattern::place_art(art, translate, scaling);
+                crate::pattern::place_art(art, frame, scaling);
             }
         }
         for child in n.children_mut().into_iter().flatten() {
-            rebase(Arc::make_mut(child), translate, scaling, scope);
+            place(Arc::make_mut(child), frame, scaling, scope);
         }
     }
     let scaling = crate::Scaling { patterns: true, ..Default::default() };
-    rebase(art, Affine::translate(-origin), scaling, crate::pattern::MaskScope::default());
+    place(art, frame, scaling, crate::pattern::MaskScope::default());
 }
 
 /// The names the resources of the art stored under `key` take in a prepared document.
