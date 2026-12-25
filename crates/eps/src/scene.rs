@@ -10,6 +10,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Vec2};
 use kurbo::Shape;
 use vectorcraft_color::cms::PROCESS_PLATES;
+use vectorcraft_color::cms::lab::{D50, Lab, XYZ_TO_SRGB, lab_to_roots, lab_to_srgb, roots_to_lab};
 use vectorcraft_color::{BlendMode, Color, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::separated::{InkPlate, Separated};
 use vectorcraft_doc::{
@@ -223,13 +224,79 @@ impl Space {
 
 /// The color space a gradient's stops are written in: a process space, or one defined in the
 /// setup (a spot color's Separation space or a DeviceN space of spot and process inks) by name,
-/// with its number of components. At Level 2 it can be the tints of spot inks of these RGB colors
-/// at 100%, written in RGB as the inks printed over each other ([`overprinted`]).
+/// with its number of components. At Level 2 it can be the tints of spot inks that let this light
+/// through at 100%, written in RGB as the inks printed over each other ([`InkLight::overprinted`]).
 #[derive(Clone, Debug, PartialEq)]
 enum GradientSpace {
     Process(Space),
     Inks(String, usize),
-    Overprint(Vec<[f32; 3]>),
+    Overprint(InkLight),
+}
+
+/// What spot inks with an RGB alternate let through at 100%, printed over each other in a gradient
+/// as the canvas shows them (`vectorcraft_color::Gradient::with_spot_mixes`).
+#[derive(Clone, Debug, PartialEq)]
+enum InkLight {
+    /// The inks' RGB colors.
+    Rgb(Vec<[f32; 3]>),
+    /// The cube roots of the inks' light ([`lab_to_roots`]), when every one is a Lab color.
+    Lab(Vec<[f32; 3]>),
+}
+
+impl InkLight {
+    /// The light of inks of `colors`, each with the RGB color of its alternate.
+    fn of(colors: &[(Color, [f32; 3])]) -> Self {
+        let roots = |c: &Color| if let Color::Lab { l, a, b } = *c { Some(lab_to_roots(Lab::new(l, a, b))) } else { None };
+        match colors.iter().map(|(c, _)| roots(c)).collect() {
+            Some(roots) => InkLight::Lab(roots),
+            None => InkLight::Rgb(colors.iter().map(|(_, rgb)| *rgb).collect()),
+        }
+    }
+
+    fn inks(&self) -> &[[f32; 3]] {
+        match self {
+            InkLight::Rgb(inks) | InkLight::Lab(inks) => inks,
+        }
+    }
+
+    /// The RGB color of `tints` of the inks printed over each other: each component is the product
+    /// of the light each ink leaves of it, as [`Self::tint_transform`] works it out.
+    fn overprinted(&self, tints: &[f32]) -> [f32; 3] {
+        let through =
+            self.inks().iter().zip(tints).fold([1.0; 3], |left, (ink, tint)| std::array::from_fn(|j| left[j] * (1.0 - tint * (1.0 - ink[j]))));
+        match self {
+            InkLight::Rgb(_) => through,
+            InkLight::Lab(_) => lab_to_srgb(roots_to_lab(through)),
+        }
+    }
+
+    /// The tint transform of a DeviceN space of the inks with a DeviceRGB alternate.
+    fn tint_transform(&self) -> String {
+        let mut code = format!("{{{} array astore", self.inks().len());
+        for j in 0..3 {
+            code.push_str(" 1");
+            for (i, light) in self.inks().iter().enumerate().filter(|(_, l)| l[j] != 1.0) {
+                let _ = write!(code, " {} index {i} get {} mul 1 exch sub mul", j + 1, ps::num(light_taken(light[j])));
+            }
+        }
+        code.push_str(" 4 -1 roll pop");
+        if let InkLight::Lab(_) = self {
+            // Each cube root to its share of white's light, through Lab's straight stretch near black.
+            code.push_str(" 3 {dup 0.206897 gt {3 exp} {0.137931 sub 0.128419 mul} ifelse 3 1 roll} repeat");
+            for (j, row) in XYZ_TO_SRGB.iter().enumerate() {
+                for (k, (m, white)) in row.iter().zip(D50).enumerate() {
+                    // The sum so far is above the shares from the second one on.
+                    let (depth, add) = if k == 0 { (2 + j, "") } else { (3 + j - k, " add") };
+                    let _ = write!(code, " {depth} index {} mul{add}", ps::num(f64::from(m * white)));
+                }
+                code.push_str(" dup 0 lt {pop 0} if dup 1 gt {pop 1} if");
+                code.push_str(" dup 0.003131 le {12.92 mul} {0.416667 exp 1.055 mul 0.055 sub} ifelse");
+            }
+            code.push_str(" 6 3 roll pop pop pop");
+        }
+        code.push('}');
+        code
+    }
 }
 
 impl GradientSpace {
@@ -237,7 +304,7 @@ impl GradientSpace {
         match self {
             GradientSpace::Process(s) => s.n(),
             GradientSpace::Inks(_, n) => *n,
-            GradientSpace::Overprint(inks) => inks.len(),
+            GradientSpace::Overprint(light) => light.inks().len(),
         }
     }
 
@@ -292,13 +359,6 @@ impl SpotInk {
 /// How much of the light of an RGB component an ink of component `v` takes away at 100%.
 fn light_taken(v: f32) -> f64 {
     1.0 - f64::from(v)
-}
-
-/// The RGB color of `tints` of the spot inks `inks` (their RGB colors at 100%) printed over each
-/// other: each component is the product of the light each ink leaves of it, as the tint transform
-/// of [`Scene::device_n_space`] works it out.
-fn overprinted(inks: &[[f32; 3]], tints: &[f32]) -> [f32; 3] {
-    inks.iter().zip(tints).fold([1.0; 3], |left, (ink, tint)| std::array::from_fn(|j| left[j] * (1.0 - tint * (1.0 - ink[j]))))
 }
 
 /// One drawing of an overprinting solid paint or colorized image: the name of the color space it is
@@ -693,14 +753,18 @@ impl<'a> Scene<'a> {
         }
     }
 
-    /// The RGB alternate of spot swatch `name` ([`Self::rgb_alternate`]), without defining its
-    /// Separation space; `None` when it has a CMYK one or `name` isn't a spot swatch.
-    fn spot_rgb(&self, name: &str) -> Option<[f32; 3]> {
-        if name == vectorcraft_color::swatch::REGISTRATION {
-            return None;
-        }
-        let sw = self.doc.swatch(name).filter(|s| s.spot)?;
-        self.rgb_alternate(&self.doc.linked_color(sw.paint.color()?, true), &colorant_name(self.doc, name, self.in_rip))
+    /// What the spot swatches `names` let through, without defining their Separation spaces; `None`
+    /// when one has no RGB alternate ([`Self::rgb_alternate`]) or isn't a spot swatch.
+    fn ink_light(&self, names: &[String]) -> Option<InkLight> {
+        let color = |name: &String| {
+            if name == vectorcraft_color::swatch::REGISTRATION {
+                return None;
+            }
+            let sw = self.doc.swatch(name).filter(|s| s.spot)?;
+            let color = self.doc.linked_color(sw.paint.color()?, true);
+            Some((color, self.rgb_alternate(&color, &colorant_name(self.doc, name, self.in_rip))?))
+        };
+        Some(InkLight::of(&names.iter().map(color).collect::<Option<Vec<_>>>()?))
     }
 
     /// Draw with `draw` in solid paint `p`: once in its color, or, for a process color overprinting
@@ -1659,7 +1723,7 @@ impl<'a> Scene<'a> {
             if !process.is_empty() {
                 return None;
             }
-            GradientSpace::Overprint(names.iter().map(|n| self.spot_rgb(n)).collect::<Option<_>>()?)
+            GradientSpace::Overprint(self.ink_light(&names)?)
         } else {
             let Some(space) = self.device_n_space(&process, &names) else {
                 self.warn(SPOT_GRADIENTS_SHARED);
@@ -1704,14 +1768,12 @@ impl<'a> Scene<'a> {
             }
         }
         let mut spot_inks = vec![];
-        let mut lights: Vec<[f32; 3]> = vec![];
         for name in names {
             let i = self.spot_space(name)?;
             spot_inks.push(i);
             let spot = self.spots.get(i)?;
             colorants.push(spot.colorant.clone());
             weights.push(spot.cmyk);
-            lights.extend(spot.rgb);
         }
         let mut def = String::from("[/DeviceN [");
         for (i, c) in colorants.iter().enumerate() {
@@ -1723,16 +1785,8 @@ impl<'a> Scene<'a> {
         }
         // The tint transform: the components into an array, then each component of the alternate.
         let n = weights.len();
-        if lights.len() == n {
-            // Each RGB component is the product of the light each ink leaves of it.
-            let _ = write!(def, "] /DeviceRGB {{{n} array astore");
-            for j in 0..3 {
-                def.push_str(" 1");
-                for (i, light) in lights.iter().enumerate().filter(|(_, l)| l[j] < 1.0) {
-                    let _ = write!(def, " {} index {i} get {} mul 1 exch sub mul", j + 1, ps::num(light_taken(light[j])));
-                }
-            }
-            def.push_str(" 4 -1 roll pop}]");
+        if let Some(light) = self.ink_light(names).filter(|_| process.is_empty()) {
+            let _ = write!(def, "] /DeviceRGB {}]", light.tint_transform());
         } else {
             // Each CMYK ink is the sum of the components times their amounts of it.
             let _ = write!(def, "] /DeviceCMYK {{{n} array astore");
@@ -2160,8 +2214,8 @@ impl<'a> Scene<'a> {
                 push_nums(&mut self.body, &c.iter().map(|v| f64::from(*v)).collect::<Vec<_>>());
                 self.line("setcolor");
             }
-            GradientSpace::Overprint(inks) => {
-                let [r, g, b] = overprinted(inks, c);
+            GradientSpace::Overprint(light) => {
+                let [r, g, b] = light.overprinted(c);
                 self.set_ink(Ink::Process(Space::Rgb, [r, g, b, 0.0].map(unit)));
             }
         }
