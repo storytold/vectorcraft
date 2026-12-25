@@ -20,6 +20,7 @@ use vectorcraft_doc::live::{GradientMesh, envelope_grid, envelope_outline, outli
 use vectorcraft_doc::{Document, EnvelopeKind, Node, NodeId, NodeKind};
 
 use crate::drawn::on_canvas;
+use crate::select::past_mark;
 use crate::{Action, Mods, Overlay, ToolContext, ToolKey};
 
 const FEEDBACK: [u8; 3] = [0x4f, 0x9d, 0xff];
@@ -603,7 +604,7 @@ impl MeshEdit {
             && let Some(at) = d.at
         {
             let delta = at + d.offset - d.origin;
-            out.push(Overlay::Measure { p: at + Vec2::new(cx.tol(12.0), cx.tol(12.0)), text: cx.offset_label(delta.x, delta.y) });
+            out.push(Overlay::Measure { p: past_mark(cx, at), text: cx.offset_label(delta.x, delta.y) });
         }
         out
     }
@@ -887,6 +888,20 @@ mod tests {
         let want = on.offset_label(10.0, -10.0);
         assert!(t.overlays(&on).iter().any(|o| matches!(o, Overlay::Measure { text, .. } if text == &want)));
         assert!(!t.overlays(&off).iter().any(|o| matches!(o, Overlay::Measure { .. })));
+    }
+
+    /// A mesh point's label stays right of and below the pointer in a view turned with Rotate View.
+    #[test]
+    fn a_mesh_drags_label_stays_beside_the_pointer_in_a_turned_view() {
+        let (d, _) = doc_with_envelope();
+        let (s, p) = (Selection::default(), paint());
+        let c = ToolContext { smart_guides: false, ..cx(&d, &s, &p) };
+        check_label_beside_point("mesh", &c, |c| {
+            let mut t = crate::meshblend::create("mesh").unwrap();
+            t.pointer(c, &PointerEvent::new(PointerKind::Down, 200.0, 100.0));
+            t.pointer(c, &PointerEvent::new(PointerKind::Drag, 210.0, 90.0));
+            (t, Point::new(210.0, 90.0))
+        });
     }
 
     /// A 2×2 gradient mesh over the 100..200 square, its points 50 apart.

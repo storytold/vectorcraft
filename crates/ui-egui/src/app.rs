@@ -14,7 +14,7 @@ use craft::ui::list::{CommandHighlight, ThumbRows};
 use craft::ui::menu::{MenuTitleLook, MenuTitlePad};
 use craft::ui::patterns::form_dialogs::PresetCardLook;
 use craft::ui::primitives::DrawingCursorLook;
-use craft::ui::runtime::cursor::ToolCursorSize;
+use craft::ui::runtime::cursor::{BrushTipMarks, ToolCursorSize};
 use craft::ui::runtime::drag::{self, OsFiles};
 use craft::ui::runtime::egui::style::EguiStyle;
 use craft::ui::runtime::env::{AltCodeKeys, RootEnv, Scale, ScrubDrags, WindowKey, WordsOverride, with_env};
@@ -1033,6 +1033,7 @@ impl VectorcraftApp {
         // The commands this pass's keys fired run after the window's own keys, as they did in the next frame,
         // and the pass egui runs again shows what they did. A Copy among them publishes its text now.
         self.run_key_fired_in_pass(&ctx);
+        dialogs::script_run::ask_print_over_text(self, &ctx);
         self.flush_clipboard_out();
         self.note_presented(&ctx, pass);
         self.note_paste_origin(&ctx);
@@ -1262,6 +1263,8 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     root.values.set(DrawingCursorLook::Monochrome);
     // At the framework's compact size: about as tall as the system's arrow, with whole-pixel lines at every display scale.
     root.values.set(ToolCursorSize::Compact);
+    // A brush tip too large for a cursor image, or partly under a panel, keeps its center mark in the ring's own frame.
+    root.values.set(BrushTipMarks::WithRing);
     root.sizes = theme::app_sizes();
     root.values.set(view::zoom_scheme(print, native_ppp, vectorcraft_engine::doc::CanvasKind::Standard));
     root.values.set(if prefs.scrub_numeric_fields { ScrubDrags::LabelOnly } else { ScrubDrags::Off });

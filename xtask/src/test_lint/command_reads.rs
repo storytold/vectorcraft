@@ -1,0 +1,1295 @@
+//! The `command-params` step: the params texts of the engine's commands against the code that runs them
+//! and the tests that call them.
+//!
+//! `Session::execute` refuses a parameter that the command's params text does not list. When the code
+//! of a command reads such a parameter, every use of it fails, and for a command in `UNCHECKED` the text
+//! hides it. The step reads the whole tree, because an edit of a text breaks tests that the change does
+//! not touch. It reports two things:
+//!
+//! - A key that the code of a command reads and its text does not list ([`unlisted_reads`]).
+//! - A key that a test gives a command and its text does not list: every hit of the `unlisted-param` rule
+//!   ([`command_params`]), not only those in changed lines.
+//!
+//! A read is `p.get("key")`, `p.contains_key("key")` or `p["key"]`, with a literal or a constant, where
+//! `p` is the second parameter of what runs the command. The parameters are followed as an argument (`p`
+//! or `&p`) into the functions of the engine that take them, also where such a function takes the key
+//! (`bool_or(p, "key", false)`). A call that can lead to another crate (`serde_json::to_value(p)`) is not
+//! followed, and a name that the code has given another value is not read as the parameter.
+//!
+//! Several commands can reach one read, and a function can ask for a key that only some of them take. The
+//! step reports a read only when none of the commands that reach it lists the key or leaves its keys open,
+//! and when it can tell that nothing else reaches it: each place that names one of the functions on the
+//! way is a call that it followed. It leaves out a read that code leaves to saved steps ([`SAVED`]): saved
+//! steps are not checked and can hold keys of their own.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
+use std::rc::Rc;
+
+use super::command_specs::{self, Code, Spec, text_of};
+use super::flow::{Span, arguments, callables, path_start, plain_let, type_name, unborrowed};
+use super::reach::param_spans;
+use super::shared_process::type_head;
+use super::{
+    File, Lines, Rule, allows, angle_end, blank, bound_at, calls_at, cfg_requires_test, closure_param_patterns, closure_params_end, command_params,
+    contains, enclosing_block, find, in_regions, is_assignment, is_ident, is_scanned, is_test_file, mask, matching, parallel, read_all, skip_ws,
+    split_args, statement_start, test_regions, tests_in, words,
+};
+
+const ENGINE: &str = "crates/engine/src/";
+
+/// What code calls to know that a saved step runs.
+const SAVED: &[&[u8]] = &[b"replaying", b"restoring_selection"];
+
+/// How many names, each given to the next, the answer to that is followed through.
+const NAMES: usize = 4;
+
+/// A function of the engine that is not a method.
+struct Function {
+    /// The index of its [`Code`].
+    code: usize,
+    name: String,
+    /// The type of the `impl` it is in.
+    of_type: Option<String>,
+    params: Vec<String>,
+    /// Whether each parameter is a JSON value or a map of them.
+    values: Vec<bool>,
+    span: Span,
+    body: Span,
+}
+
+/// A place in the engine's code, and the function around it.
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct Site {
+    code: usize,
+    at: usize,
+    function: Option<usize>,
+}
+
+/// The key that a read asks for, or that a call gives to a function.
+#[derive(Clone)]
+enum Key {
+    Written(String, Site),
+    /// The parameter of the function that holds it.
+    Param(usize),
+    Unknown,
+}
+
+/// What a function, or what runs a command, does with its parameters.
+#[derive(Default)]
+struct Uses {
+    /// The key of each read, and whether only a saved step gets there.
+    reads: Vec<(Key, bool)>,
+    calls: Vec<Call>,
+}
+
+struct Call {
+    callee: usize,
+    /// The parameter of the callee that gets the command's parameters.
+    param: usize,
+    keys: Vec<Key>,
+    /// Whether only a saved step gets there.
+    saved: bool,
+}
+
+/// The keys that a call gives, one for each parameter of the function.
+type Given = Vec<Option<(String, Site)>>;
+
+/// A function to read next: its index, the parameter that gets the command's parameters, the keys given,
+/// and whether only a saved step gets there.
+type Next = (usize, usize, Given, bool);
+
+/// The reads of a command: where each key is written, the key, and whether only a saved step reads it.
+type Reads = HashSet<(Site, String, bool)>;
+
+/// What an import names. Each item of `use {serde_json::Value, super::b};` has a path of its own and counts
+/// as an import of its own.
+#[derive(Clone, Copy)]
+struct Import {
+    /// Its path, without the `use`.
+    path: Span,
+    /// The block that gets its names, or the whole file.
+    scope: Span,
+    /// Whether it has no `cfg`, and so is in every build.
+    always: bool,
+}
+
+impl Import {
+    /// Whether the code at `at` gets its names. `None` is a place that is not known, which can get them.
+    fn reaches(&self, at: Option<usize>) -> bool {
+        at.is_none_or(|at| self.scope.0 <= at && at <= self.scope.1)
+    }
+}
+
+/// The imports of a file outside its test code.
+struct Imports {
+    /// From the engine.
+    own: Vec<Import>,
+    /// From elsewhere.
+    others: Vec<Import>,
+}
+
+struct Engine {
+    codes: Vec<Code>,
+    /// [`Code::m`] without test code, imports and macros that [`command_specs`] writes out.
+    shipped: Vec<Vec<u8>>,
+    functions: Vec<Function>,
+    by_name: HashMap<String, Vec<usize>>,
+    /// The names of the engine's modules.
+    modules: HashSet<String>,
+    /// The names that imports from the engine give with `as`.
+    aliases: HashSet<String>,
+    /// The imports of each file.
+    imports: Vec<Imports>,
+    /// The imports of each file from other crates.
+    foreign: Vec<Vec<Span>>,
+    /// The names of the constants of each file.
+    declared: Vec<HashSet<String>>,
+    /// The string constants of each file, and those of all files that have the same text wherever they are.
+    consts: Vec<HashMap<String, String>>,
+    common: HashMap<String, String>,
+    /// The names of the functions followed, by where they are.
+    followed: HashSet<(usize, usize)>,
+    /// The functions whose code calls each function followed.
+    callers: HashMap<usize, HashSet<Option<usize>>>,
+    uses: HashMap<(usize, usize), Rc<Uses>>,
+}
+
+/// A read of a key that no command which reaches it lists.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Unlisted {
+    pub(super) path: String,
+    pub(super) line: usize,
+    pub(super) key: String,
+    /// The ids of the commands.
+    pub(super) commands: Vec<String>,
+}
+
+impl Unlisted {
+    fn show(&self) -> String {
+        let ids: Vec<String> = self.commands.iter().take(5).map(|id| format!("`{id}`")).collect();
+        let more = self.commands.len().saturating_sub(ids.len());
+        let more = if more == 0 { String::new() } else { format!(" and {more} more") };
+        format!("{}:{}: reads `{}`, which the params text of {}{more} does not list", self.path, self.line, self.key, ids.join(", "))
+    }
+}
+
+/// The `command-params` step.
+pub fn run(root: &Path) -> Result<(), String> {
+    let files: Vec<String> = crate::repo_files(root)?.into_iter().filter(|p| is_scanned(p)).collect();
+    let sources = read_all(root, &files)?;
+    let Checked { commands, reads, only_theirs, unlisted } = unlisted_reads(&sources);
+    if commands == 0 || only_theirs == 0 {
+        return Err(format!("command-params: {commands} commands found under {ENGINE}, with {only_theirs} reads to check"));
+    }
+    let given = unlisted_in_tests(&sources);
+    if unlisted.is_empty() && given.is_empty() {
+        println!(
+            "command-params: the params texts of {commands} commands list what the tests give them and what their code reads ({only_theirs} of {reads} reads checked)"
+        );
+        return Ok(());
+    }
+    let shown: Vec<String> = unlisted.iter().map(Unlisted::show).chain(given).collect();
+    Err(format!(
+        "command-params: {} parameter(s) missing from a params text:\n{}\nList the key in the `{{…}}` the text starts with (a key named only in the prose after it is refused), or take it out of the test.",
+        shown.len(),
+        shown.join("\n")
+    ))
+}
+
+/// The hits of `unlisted-param` in all of `sources`.
+fn unlisted_in_tests(sources: &[(String, String)]) -> Vec<String> {
+    let params = command_params::listed(sources);
+    let hits = parallel::map(sources, |(path, src)| {
+        if !command_params::runs_commands(src.as_bytes()) {
+            return vec![];
+        }
+        let file = File::new(path, src);
+        let mut hits = command_params::hits(&file, &params);
+        if !hits.is_empty() {
+            let allows = allows(src, &file.m);
+            hits.retain(|h| !allows.iter().any(|&(line, rule)| rule == Rule::UnlistedParam && line + 1 >= h.first && line <= h.line));
+        }
+        hits.iter().map(super::Hit::show).collect()
+    });
+    hits.into_iter().flatten().collect()
+}
+
+/// What [`unlisted_reads`] checked.
+struct Checked {
+    commands: usize,
+    /// How many reads the commands reach.
+    reads: usize,
+    /// How many of them nothing else reaches.
+    only_theirs: usize,
+    unlisted: Vec<Unlisted>,
+}
+
+/// The keys that the code of the commands of `sources` reads and their texts do not list.
+fn unlisted_reads(sources: &[(String, String)]) -> Checked {
+    let (declaring, specs) = command_specs::specs(sources);
+    let params = command_params::keys_of(&specs);
+    let mut engine = Engine::new(sources, declaring);
+    let mut reached: BTreeMap<(Site, String), Vec<(usize, bool)>> = BTreeMap::new();
+    for (i, spec) in specs.iter().enumerate() {
+        for (site, key, saved) in engine.reads_of(spec) {
+            reached.entry((site, key)).or_default().push((i, saved));
+        }
+    }
+    let open = engine.open(sources);
+    let mut found = vec![];
+    let (reads, mut only_theirs) = (reached.len(), 0);
+    for ((site, key), commands) in reached {
+        if commands.iter().all(|&(_, saved)| saved) || site.function.is_some_and(|f| open.contains(&f)) {
+            continue;
+        }
+        only_theirs += 1;
+        let listed = |id: &str| params.get(id).is_none_or(|keys| keys.contains(&key));
+        if commands.iter().any(|&(i, _)| listed(&specs[i].id)) {
+            continue;
+        }
+        let code = &engine.codes[site.code];
+        let line = code.used_at.unwrap_or_else(|| Lines::new(&code.src).of(site.at));
+        let mut commands: Vec<String> = commands.into_iter().filter(|&(_, saved)| !saved).map(|(i, _)| specs[i].id.clone()).collect();
+        commands.sort();
+        commands.dedup();
+        found.push(Unlisted { path: code.path.clone(), line, key, commands });
+    }
+    found.sort();
+    found.dedup();
+    Checked { commands: specs.len(), reads, only_theirs, unlisted: found }
+}
+
+impl Engine {
+    /// `declaring`: the code of the commands, whose indexes the commands hold.
+    fn new(sources: &[(String, String)], declaring: Vec<Code>) -> Engine {
+        let read: HashSet<String> = declaring.iter().filter(|code| code.used_at.is_none()).map(|code| code.path.clone()).collect();
+        let more = sources.iter().filter(|(path, _)| path.starts_with(ENGINE) && !is_test_file(path) && !read.contains(path));
+        let mut codes = declaring;
+        codes.extend(more.map(|(path, src)| Code { path: path.clone(), used_at: None, src: src.clone(), m: mask(src) }));
+        let read = |code: &Code| {
+            let tests = test_code(code);
+            let imports: Vec<Import> = import_paths(&code.m).into_iter().filter(|import| !in_regions(&tests, import.path.0)).collect();
+            (shipped(code, &tests), imports)
+        };
+        let (shipped, imported): (Vec<Vec<u8>>, Vec<Vec<Import>>) = parallel::map(&codes, read).into_iter().unzip();
+        let modules: HashSet<String> =
+            codes.iter().flat_map(|code| modules(&code.m).into_iter().chain([module_name(&code.path).to_owned()])).collect();
+        let split = |(code, all): (&Code, &Vec<Import>)| {
+            let (own, others): (Vec<usize>, Vec<usize>) = (0..all.len()).partition(|&i| starts_in_engine(&code.m, all, i, &modules, &mut vec![]));
+            let pick = |of: Vec<usize>| -> Vec<Import> { of.into_iter().map(|i| all[i]).collect() };
+            Imports { own: pick(own), others: pick(others) }
+        };
+        let imports_of: Vec<Imports> = codes.iter().zip(&imported).map(split).collect();
+        let mut aliases = HashSet::<String>::new();
+        for (code, imports) in codes.iter().zip(&imports_of) {
+            aliases.extend(imports.own.iter().flat_map(|import| new_names(&code.m, import.path)));
+        }
+        let functions: Vec<Function> = (0..codes.len()).filter(|&i| codes[i].used_at.is_none()).flat_map(|i| functions(i, &shipped[i])).collect();
+        let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, function) in functions.iter().enumerate() {
+            by_name.entry(function.name.clone()).or_default().push(i);
+        }
+        let consts: Vec<HashMap<String, String>> = codes.iter().map(|code| command_specs::constants(&code.src, &code.m)).collect();
+        let mut common: HashMap<String, Option<String>> = HashMap::new();
+        let declared: Vec<HashSet<String>> = codes.iter().map(|code| command_specs::constant_names(&code.src, &code.m)).collect();
+        for (names, consts) in declared.iter().zip(&consts) {
+            for name in names {
+                let text = consts.get(name);
+                common.entry(name.clone()).and_modify(|seen| *seen = seen.take().filter(|seen| Some(seen) == text)).or_insert_with(|| text.cloned());
+            }
+        }
+        let common = common.into_iter().filter_map(|(name, text)| Some((name, text?))).collect();
+        let (followed, callers, uses) = (HashSet::new(), HashMap::new(), HashMap::new());
+        let is_foreign = |m: &[u8], span: Span| !matches!(&*import_root(m, span), "super" | "crate" | "self");
+        let foreign_of = |code: &Code| -> Vec<Span> {
+            import_paths(&code.m).into_iter().map(|import| import.path).filter(|&span| is_foreign(&code.m, span)).collect()
+        };
+        let foreign = codes.iter().map(foreign_of).collect();
+        Engine {
+            codes,
+            shipped,
+            functions,
+            by_name,
+            modules,
+            aliases,
+            imports: imports_of,
+            foreign,
+            declared,
+            consts,
+            common,
+            followed,
+            callers,
+            uses,
+        }
+    }
+
+    /// The functions that the path `path` in `code` can name.
+    fn named(&self, path: &str, code: Option<usize>) -> Vec<usize> {
+        let mut parts = path.rsplit("::");
+        let of_name = self.by_name.get(parts.next().unwrap_or_default()).map_or(&[][..], Vec::as_slice);
+        let within = parts.next().filter(|part| !matches!(*part, "super" | "self" | "crate"));
+        let kind = within.filter(|part| part.starts_with(char::is_uppercase));
+        let is_of_kind = |f: &Function| match (kind, f.of_type.as_deref()) {
+            (Some(kind), Some(of_type)) => of_type == kind || kind == "Self",
+            (kind, of_type) => kind.is_none() && of_type.is_none(),
+        };
+        let all: Vec<usize> = of_name.iter().copied().filter(|&i| is_of_kind(&self.functions[i])).collect();
+        let module = if kind.is_some() { parts.next().filter(|part| !matches!(*part, "super" | "self" | "crate")) } else { within };
+        let file_of = |i: usize| self.codes[self.functions[i].code].path.as_str();
+        let nearer: Vec<usize> = match module {
+            Some(module) => all.iter().copied().filter(|&i| module_name(file_of(i)) == module).collect(),
+            // What a file declares comes before what it imports. The code a macro stands for is in its file.
+            None => {
+                let bare = !path.starts_with("super::") && !path.starts_with("crate::");
+                let here = code.filter(|_| bare).map(|code| self.codes[code].path.as_str());
+                all.iter().copied().filter(|&i| Some(file_of(i)) == here).collect()
+            }
+        };
+        if nearer.is_empty() { all } else { nearer }
+    }
+
+    /// The function that the path `path` at `at` in `code` names. `None` when it can name several, or
+    /// something that is not a function of the engine.
+    fn only(&self, path: &str, code: usize, at: usize) -> Option<usize> {
+        let named = self.named(path, Some(code));
+        (named.len() == 1 && self.is_of_engine(path, named[0], code, at)).then(|| named[0])
+    }
+
+    /// Whether the first name of `path` at `at` in `code` is one of the engine, so that the path can lead
+    /// to `function`: `serde_json::to_value` is not the engine's `to_value`.
+    fn is_of_engine(&self, path: &str, function: usize, code: usize, at: usize) -> bool {
+        let root = path.split("::").next().unwrap_or_default();
+        if matches!(root, "crate" | "super" | "self" | "Self") {
+            return true;
+        }
+        let Some((m, imports)) = self.imports_of(code) else { return false };
+        // `::serde_json::to_value` starts at another crate.
+        if root.is_empty() {
+            return false;
+        }
+        let at = self.place(code, at);
+        let is_module = root != path && !root.starts_with(char::is_uppercase);
+        let Function { code: its_code, span: (its_start, _), .. } = self.functions[function];
+        // `use serde_json::to_value;` in a function comes before the `to_value` of the file around it.
+        let hides =
+            |import: &Import| at.is_some() && import.always && import.reaches(at) && !import.reaches(Some(its_start)) && gives_first(m, import, path);
+        if !is_module && self.codes[its_code].path == self.codes[code].path && !imports.others.iter().any(hides) {
+            return true;
+        }
+        // Where the innermost block that imports the name starts. An import in a block comes before those
+        // around it.
+        let nearest = |of: &[Import]| {
+            let giving = of.iter().filter(|import| import.reaches(at) && gives_first(m, import, path));
+            giving.map(|import| at.map_or(0, |_| import.scope.0)).max()
+        };
+        let (own, other) = (nearest(&imports.own), nearest(&imports.others));
+        if own.is_some() || other.is_some() {
+            return own >= other;
+        }
+        if is_module { self.modules.contains(root) } else { imports.own.iter().any(|import| import.reaches(at) && gives_items(m, import.path)) }
+    }
+
+    /// The masked source of the file of `code`, and its imports. The code a macro stands for has those of
+    /// its file.
+    fn imports_of(&self, code: usize) -> Option<(&[u8], &Imports)> {
+        let file = &self.codes[code].path;
+        let of_file = self.codes.iter().position(|code| code.used_at.is_none() && code.path == *file)?;
+        Some((self.codes[of_file].m.as_slice(), &self.imports[of_file]))
+    }
+
+    /// Where `at` in `code` is in its file. The code a macro stands for has no place there.
+    fn place(&self, code: usize, at: usize) -> Option<usize> {
+        self.codes[code].used_at.is_none().then_some(at)
+    }
+
+    /// Whether `path` at `at` in `code` can still lead to `function` when [`Engine::is_of_engine`] does not
+    /// find that it does. An import from the engine can be next to one for some builds only, or start at a
+    /// name that another file gives a module: `use super::*; use helper::size;`, where the parent has
+    /// `use b as helper;`.
+    fn can_be_of_engine(&self, path: &str, function: usize, code: usize, at: usize) -> bool {
+        let Some((m, imports)) = self.imports_of(code) else { return false };
+        let at = self.place(code, at);
+        let root = path.split("::").next().unwrap_or_default();
+        let own = imports.own.iter().filter(|import| import.reaches(at));
+        let others = imports.others.iter().filter(|import| import.reaches(at));
+        let gets_items = own.clone().any(|import| gives_items(m, import.path));
+        let renamed = |import: &&Import| gets_items && self.aliases.contains(&import_root(m, import.path));
+        // `use serde_json::to_value;` gives the name before a `use helper::*;` next to it can, and before
+        // any import of a block around its own.
+        let hidden = |block: usize, all: bool| {
+            others.clone().any(|other| {
+                let nearer = other.scope.0 > block || (all && other.scope.0 == block);
+                nearer && other.always && (at.is_some() || other.scope.0 == 0) && gives_first(m, other, path)
+            })
+        };
+        let here = root == path && self.codes[self.functions[function].code].path == self.codes[code].path;
+        if here && !hidden(0, false) {
+            return true;
+        }
+        // The first name of a longer path is one of a module.
+        let can_be_item = root == path || self.modules.contains(root) || self.aliases.contains(root);
+        others.clone().filter(renamed).chain(own).any(|import| {
+            let block = import.scope.0;
+            (gives_first(m, import, path) && !hidden(block, false)) || (can_be_item && gives_items(m, import.path) && !hidden(block, true))
+        })
+    }
+
+    /// The keys that the code of a command reads, with where each is written.
+    fn reads_of(&mut self, spec: &Spec) -> Reads {
+        let mut found = Reads::new();
+        let mut next: Vec<Next> = vec![];
+        let mut seen = HashSet::new();
+        let (from, to) = unborrowed(&self.codes[spec.code].m, spec.run);
+        let m = &self.codes[spec.code].m;
+        if m.get(from) == Some(&b'|') {
+            let Some(close) = closure_params_end(m, from, to) else { return found };
+            let list = String::from_utf8_lossy(&m[from + 1..close]).into_owned();
+            let Some(name) = closure_param_patterns(&list).get(1).map(|name| name.trim().to_owned()) else { return found };
+            let uses = self.uses(spec.code, None, &name, &[], (close + 1, to));
+            self.step(&uses, None, (&Given::new(), false), &mut found, &mut next);
+        } else {
+            let path = self.codes[spec.code].src[from..to].to_owned();
+            let Some(run) = self.only(&path, spec.code, from).filter(|&run| self.functions[run].params.len() > 1) else { return found };
+            let name = to - path.rsplit("::").next().unwrap_or_default().len();
+            self.followed.insert((spec.code, name));
+            self.callers.entry(run).or_default().insert(None);
+            next.push((run, 1, vec![None; self.functions[run].params.len()], false));
+        }
+        while let Some(at) = next.pop() {
+            if !seen.insert(at.clone()) {
+                continue;
+            }
+            let (function, param, given, saved) = at;
+            let uses = self.uses_of(function, param);
+            self.step(&uses, Some(function), (&given, saved), &mut found, &mut next);
+        }
+        found
+    }
+
+    /// Adds what `uses` reads to `found` and what it calls to `next`. Its function got the keys `given`,
+    /// and `saved` tells whether only a saved step gets to it.
+    fn step(&mut self, uses: &Uses, function: Option<usize>, (given, saved): (&Given, bool), found: &mut Reads, next: &mut Vec<Next>) {
+        let written = |key: &Key| match key {
+            Key::Written(key, site) => Some((key.clone(), site.clone())),
+            Key::Param(i) => given.get(*i).cloned().flatten(),
+            Key::Unknown => None,
+        };
+        found.extend(uses.reads.iter().filter_map(|(key, here)| written(key).map(|(key, site)| (site, key, saved || *here))));
+        for call in &uses.calls {
+            self.callers.entry(call.callee).or_default().insert(function);
+            next.push((call.callee, call.param, call.keys.iter().map(written).collect(), saved || call.saved));
+        }
+    }
+
+    fn uses_of(&mut self, function: usize, param: usize) -> Rc<Uses> {
+        if let Some(uses) = self.uses.get(&(function, param)) {
+            return uses.clone();
+        }
+        let f = &self.functions[function];
+        let (code, name, params, (open, close)) = (f.code, f.params[param].clone(), f.params.clone(), f.body);
+        let uses = Rc::new(self.uses(code, Some(function), &name, &params, (open + 1, close)));
+        self.uses.insert((function, param), uses.clone());
+        uses
+    }
+
+    /// What the code `from..to` of the function `function` does with the parameters that `name` holds.
+    /// `params` are the parameters that can hold a key.
+    fn uses(&mut self, code: usize, function: Option<usize>, name: &str, params: &[String], (from, to): Span) -> Uses {
+        let mut uses = Uses::default();
+        if name.is_empty() || !name.bytes().all(is_ident) {
+            return uses;
+        }
+        let m = &self.shipped[code];
+        // A function inside this one has parameters of its own.
+        let inner: Vec<Span> = self.functions.iter().filter(|f| f.code == code && from <= f.span.0 && f.span.1 <= to).map(|f| f.span).collect();
+        // `let key = other(key);` and `key = other(key);` give the name another value.
+        let again = |name: &str, at: usize| bound_at(&m[from..to], name.as_bytes(), at - from) || assigned_before(m, name, (from, at));
+        let holds = |at: usize| !inner.iter().any(|&(from, to)| from <= at && at <= to) && !again(name, at);
+        let key = |span: Span| {
+            let (from, to) = unborrowed(m, span);
+            let text = &self.codes[code].src[from..to];
+            if let Some(i) = params.iter().position(|param| param == text) {
+                return if again(text, from) { Key::Unknown } else { Key::Param(i) };
+            }
+            let written = text_of(&self.codes[code].src, m, span, &self.consts[code], 0).or_else(|| self.constant(text, code).cloned());
+            written.map_or(Key::Unknown, |key| Key::Written(key, Site { code, at: from, function }))
+        };
+        for at in words(m, name.as_bytes(), from, to) {
+            let end = skip_ws(m, at + name.len());
+            let whole = !m[..at].trim_ascii_end().ends_with(b".") || m[..at].trim_ascii_end().ends_with(b"..");
+            if !whole || !holds(at) {
+                continue;
+            }
+            let span = if m.get(end) == Some(&b'[') {
+                matching(m, end).map(|close| (end + 1, close))
+            } else if m.get(end) == Some(&b'.') {
+                let method = skip_ws(m, end + 1);
+                let reads =
+                    [&b"get"[..], b"contains_key"].iter().any(|name| words(m, name, method, method + name.len() + 1).first() == Some(&method));
+                reads.then(|| arguments(m, method)).filter(|args| args.len() == 1).map(|args| args[0])
+            } else {
+                None
+            };
+            if let Some(span) = span {
+                uses.reads.push((key(span), saved_only(m, (from, to), at)));
+            }
+        }
+        let mut followed = vec![];
+        for (at, callee, method) in calls_at(m, from, to) {
+            if method || callee.ends_with('!') || !self.by_name.contains_key(&callee) {
+                continue;
+            }
+            let args = arguments(m, at);
+            let passed = args.iter().position(|&arg| {
+                let (from, to) = unborrowed(m, arg);
+                &m[from..to] == name.as_bytes() && holds(from)
+            });
+            let Some(param) = passed else { continue };
+            let path = String::from_utf8_lossy(&m[path_start(m, at)..at + callee.len()]).into_owned();
+            let Some(callee) = self.only(&path, code, at) else { continue };
+            let f = &self.functions[callee];
+            if f.params.len() != args.len() || !f.values[param] {
+                continue;
+            }
+            followed.push((code, at));
+            uses.calls.push(Call { callee, param, keys: args.into_iter().map(key).collect(), saved: saved_only(m, (from, to), at) });
+        }
+        self.followed.extend(followed);
+        uses
+    }
+
+    /// The text of the constant that `path` names in `code`. A name that files give different texts is
+    /// known only in its own file and by its module.
+    fn constant(&self, path: &str, code: usize) -> Option<&String> {
+        let (module, name) = path.rsplit_once("::").map_or(("self", path), |(module, name)| (module.rsplit("::").next().unwrap_or_default(), name));
+        let root = path.split("::").next().unwrap_or_default();
+        let foreign = |&(from, to): &Span| {
+            let m = &self.codes[code].m;
+            // `use vectorcraft_tools::*;` can give a name alone.
+            !words(m, root.as_bytes(), from, to).is_empty() || (root == path && !self.declared[code].contains(name) && m[from..to].contains(&b'*'))
+        };
+        if root.is_empty() || root.starts_with("vectorcraft_") || self.foreign[code].iter().any(foreign) {
+            return None;
+        }
+        match module {
+            // One that the file declares twice has no text of its own, and is not the one of another file.
+            "self" | "Self" if self.declared[code].contains(name) => self.consts[code].get(name),
+            "self" | "Self" | "super" | "crate" => self.common.get(name),
+            _ if module.starts_with(char::is_uppercase) => self.common.get(name),
+            _ => {
+                let of_module = self.codes.iter().zip(&self.consts).filter(|(code, _)| code.used_at.is_none() && module_name(&code.path) == module);
+                let texts: Vec<&String> = of_module.filter_map(|(_, consts)| consts.get(name)).collect();
+                texts.first().copied().filter(|_| texts.len() == 1)
+            }
+        }
+    }
+
+    /// The functions followed that code can also reach another way: a call that was not followed, a use
+    /// of the function as a value, or a call from such a function.
+    fn open(&self, sources: &[(String, String)]) -> HashSet<usize> {
+        let mut names: HashMap<&str, Vec<usize>> = HashMap::new();
+        for &function in self.callers.keys() {
+            names.entry(self.functions[function].name.as_str()).or_default().push(function);
+        }
+        let mut open = HashSet::new();
+        for (code, m) in self.shipped.iter().enumerate() {
+            let Code { path: file, used_at, m: all, .. } = &self.codes[code];
+            let imports = imports(all);
+            for (at, name) in names_in(m) {
+                let Some(functions) = names.get(name) else { continue };
+                if self.followed.contains(&(code, at)) {
+                    continue;
+                }
+                let path = String::from_utf8_lossy(&m[path_start(m, at)..at + name.len()]).into_owned();
+                let named = self.named(&path, Some(code));
+                let given = used_at.is_some() || can_be_of_another_file(all, &imports, &path);
+                let here = |i: usize| self.codes[self.functions[i].code].path == *file;
+                // The engine can give a type of another crate functions of its own, in an `impl` of a trait.
+                let reaches = |i: usize| {
+                    path.starts_with(char::is_uppercase) || self.is_of_engine(&path, i, code, at) || self.can_be_of_engine(&path, i, code, at)
+                };
+                open.extend(functions.iter().copied().filter(|&i| named.contains(&i) && (given || here(i)) && reaches(i)));
+            }
+        }
+        // Another crate can call a function of the engine with parameters of its own.
+        let users: Vec<&(String, String)> = sources
+            .iter()
+            .filter(|(path, src)| !path.starts_with(ENGINE) && !is_test_file(path) && contains(src.as_bytes(), b"vectorcraft_engine"))
+            .collect();
+        let used = parallel::map(&users, |(path, src)| {
+            let code = Code { path: path.clone(), used_at: None, src: String::new(), m: mask(src) };
+            let (m, imports) = (shipped(&code, &test_code(&code)), imports(&code.m));
+            let uses = names_in(&m).into_iter().filter(|(_, name)| names.contains_key(name));
+            let paths = uses.map(|(at, name)| String::from_utf8_lossy(&m[path_start(&m, at)..at + name.len()]).into_owned());
+            paths.filter(|path| can_be_of_another_file(&code.m, &imports, path)).collect::<HashSet<_>>()
+        });
+        for path in used.into_iter().flatten() {
+            open.extend(self.named(&path, None).into_iter().filter(|i| self.callers.contains_key(i)));
+        }
+        loop {
+            let from_open = |callers: &HashSet<Option<usize>>| callers.iter().flatten().any(|caller| open.contains(caller));
+            let more: Vec<usize> = self.callers.iter().filter(|(f, callers)| !open.contains(*f) && from_open(callers)).map(|(&f, _)| f).collect();
+            if more.is_empty() {
+                return open;
+            }
+            open.extend(more);
+        }
+    }
+}
+
+/// Whether the code `within` leaves the read or call at `at` to saved steps, or can: `if s.replaying() {
+/// p.get("key") }` does, and the same with `!s.replaying()` does not.
+fn saved_only(m: &[u8], within: Span, at: usize) -> bool {
+    let to = read_end(m, at, within.1);
+    let leaves = |asked: usize| {
+        let from = asked - m[..asked].iter().rev().take_while(|&&c| is_ident(c) || matches!(c, b'.' | b':')).count();
+        let end = m[asked..].iter().position(|&c| c == b')').map_or(asked, |i| asked + i + 1);
+        leaves_to_saved(m, (within.0, to), at, (from, end), false, 0)
+    };
+    SAVED.iter().flat_map(|name| words(m, name, within.0, to)).any(leaves)
+}
+
+/// Whether the condition `asked`, which holds for saved steps, or for the other steps when `fresh`, can
+/// leave `at` to saved steps.
+fn leaves_to_saved(m: &[u8], within: Span, at: usize, asked: Span, fresh: bool, names: usize) -> bool {
+    let start = statement_start(m, within.0, asked.0);
+    let fresh = fresh != m[start..asked.0].trim_ascii_end().ends_with(b"!");
+    if asked.0 > at {
+        // `!s.replaying()` in the arguments of the call is a default for the other steps.
+        let list = at + m[at..].iter().take_while(|&&c| is_ident(c)).count();
+        return !fresh || m[list] != b'(' || matching(m, list).is_some_and(|close| close < asked.0);
+    }
+    if start == statement_start(m, within.0, at) {
+        return !m[skip_ws(m, asked.1)..].starts_with(if fresh { b"&&" } else { b"||" });
+    }
+    let first = skip_ws(m, start);
+    let given = m[first..].starts_with(b"let ").then(|| plain_let(m, first)).flatten().filter(|&(_, (_, end))| end <= at);
+    if let Some((name, (value, end))) = given {
+        // `let offset = if s.replaying() { 0.0 } else { 1.0 };` gives no condition.
+        return names < NAMES
+            && !m[value..end].contains(&b'{')
+            && words(m, name.as_bytes(), end, within.1).into_iter().any(|used| {
+                let used = (used, used + name.len());
+                leaves_to_saved(m, within, at, used, fresh, names + 1)
+            });
+    }
+    let block = |from: usize| {
+        let open = from + m[from..].iter().position(|&c| matches!(c, b'{' | b'}' | b';')).filter(|&i| m[from + i] == b'{')?;
+        Some((open, matching(m, open)?))
+    };
+    let Some((open, close)) = block(asked.1) else { return false };
+    // `if !(s.replaying() || other) { … }`: which steps get there is not told.
+    if contains(&m[start..asked.0], b"!(") {
+        return true;
+    }
+    if at < close || !fresh {
+        return at < close && !fresh;
+    }
+    let mut last = close;
+    while let Some((_, close)) = m[skip_ws(m, last + 1)..].starts_with(b"else").then(|| block(last + 1)).flatten() {
+        last = close;
+    }
+    at < last || [&b"return"[..], b"break", b"continue"].iter().any(|word| !words(m, word, open, close).is_empty())
+}
+
+/// The end of the statement at `at`, or of the block that holds it, before `end`.
+fn read_end(m: &[u8], at: usize, end: usize) -> usize {
+    let mut i = at;
+    while i < end {
+        match m[i] {
+            b';' | b'}' => return i,
+            open @ (b'(' | b'[' | b'{') => {
+                i = matching(m, i).map_or(end, |close| close + 1);
+                let next = skip_ws(m, i);
+                if open == b'{' && m.get(next).copied().is_some_and(is_ident) && !m[next..].starts_with(b"else") {
+                    return i.min(end);
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    end
+}
+
+/// The name of the module that a file holds.
+fn module_name(path: &str) -> &str {
+    let path = path.strip_suffix(".rs").unwrap_or(path);
+    path.strip_suffix("/mod").unwrap_or(path).rsplit('/').next().unwrap_or_default()
+}
+
+/// The names of the modules that a file declares.
+fn modules(m: &[u8]) -> Vec<String> {
+    let name = |at: usize| {
+        let from = skip_ws(m, at + "mod".len());
+        String::from_utf8_lossy(&m[from..from + m[from..].iter().take_while(|&&c| is_ident(c)).count()]).into_owned()
+    };
+    words(m, b"mod", 0, m.len()).into_iter().map(name).filter(|name| !name.is_empty()).collect()
+}
+
+/// Whether the code `from..at` gives `name` another value, or lends it to code that can (`&mut name`), in
+/// a statement that ends before `at`.
+fn assigned_before(m: &[u8], name: &str, (from, at): Span) -> bool {
+    words(m, name.as_bytes(), from, at).into_iter().any(|used| {
+        let head = m[from..used].trim_ascii_end();
+        // `let mut key = …` declares, `row.key = …` is a field, and `log!(key = …)` names an argument.
+        let other = [&b"let"[..], b"mut", b".", b"(", b","].iter().any(|end| head.ends_with(end));
+        let set = !other && is_assignment(m, skip_ws(m, used + name.len()));
+        (set || head.ends_with(b"&mut")) && read_end(m, used, at) < at
+    })
+}
+
+/// The test code of a file, each part from the `#` of its first attribute.
+fn test_code(code: &Code) -> Vec<Span> {
+    let m = &code.m;
+    let tests = if code.used_at.is_none() { test_regions(&code.path, m, &tests_in(m)) } else { vec![] };
+    // A region that `#[cfg(test)]` starts begins at `cfg`.
+    let start = |from: usize| m[..from].iter().rposition(|&c| c == b'#').filter(|_| m[from..].starts_with(b"cfg")).unwrap_or(from);
+    // `#[cfg(test)] use super::draw;` has no block, and is in none of the regions.
+    let import = |(from, to): Span| {
+        // In `#[cfg_attr(windows, cfg(test))]` the `cfg` counts for some builds only.
+        let only_test = |&(open, close): &Span| is_attribute(m, open) && cfg_requires_test(&m[open + 1..close]);
+        import_cfgs(m, from).iter().any(only_test).then(|| (item_start(m, from), to))
+    };
+    let imports = if code.used_at.is_none() { imports(m) } else { vec![] };
+    tests.into_iter().map(|(from, to)| (start(from), to)).chain(imports.into_iter().filter_map(import)).collect()
+}
+
+/// The masked source without the test code `tests`, imports and the macros that [`command_specs`] writes
+/// out.
+fn shipped(code: &Code, tests: &[Span]) -> Vec<u8> {
+    let mut m = code.m.clone();
+    // An import that gives a function another name stays, so that the function counts as named there.
+    let imports = imports(&m).into_iter().filter(|&(from, to)| words(&m, b"as", from, to).is_empty());
+    let gone: Vec<Span> = tests.iter().copied().chain(imports).chain(command_specs::templates(&code.m)).collect();
+    // With its last bracket, so that the brackets around it still match.
+    for (from, to) in gone {
+        blank(&mut m, from, to + 1);
+    }
+    m
+}
+
+/// The imports of a file, each up to its `;`. The `use<…>` of a return type is none.
+fn imports(m: &[u8]) -> Vec<Span> {
+    let import = |at: usize| (m.get(skip_ws(m, at + "use".len())) != Some(&b'<')).then(|| find(m, b";", at)).flatten().map(|end| (at, end));
+    words(m, b"use", 0, m.len()).into_iter().filter_map(import).collect()
+}
+
+/// What the imports of a file name. A `use super::*;` in a `mod a { … }` of the file is left out: it gives the
+/// names of the file, whose imports reach the code in the module here anyway.
+fn import_paths(m: &[u8]) -> Vec<Import> {
+    let read = |(from, to): Span| {
+        let around = enclosing_block(m, from);
+        let block = around.and_then(|(open, _)| Some((open, matching(m, open)?)));
+        let (scope, always) = (block.unwrap_or((0, m.len())), import_cfgs(m, from).is_empty());
+        let in_module = around.is_some_and(|(open, start)| !words(m, b"mod", start, open).is_empty());
+        let of_file = move |&(from, to): &Span| in_module && m[from..to].iter().filter(|c| !c.is_ascii_whitespace()).eq(b"super::*");
+        let paths = items(m, (from + "use".len(), to)).into_iter().filter(move |path| !of_file(path));
+        paths.map(move |path| Import { path, scope, always })
+    };
+    imports(m).into_iter().flat_map(read).collect()
+}
+
+/// The items of the import `from..to` when it is a list, or the import itself.
+fn items(m: &[u8], (from, to): Span) -> Vec<Span> {
+    let first = skip_ws(m, from);
+    let close = (m.get(first) == Some(&b'{')).then(|| matching(m, first)).flatten();
+    close.map_or_else(|| vec![(first, to)], |close| split_args(m, first + 1, close).into_iter().flat_map(|item| items(m, item)).collect())
+}
+
+/// Where the item whose `use` is at `from` starts, with its attributes.
+fn item_start(m: &[u8], from: usize) -> usize {
+    m[..from].iter().rposition(|&c| matches!(c, b';' | b'{' | b'}')).map_or(0, |end| end + 1)
+}
+
+/// The brackets of each `cfg(…)` of the import whose `use` is at `from`, also of one in a `cfg_attr`.
+fn import_cfgs(m: &[u8], from: usize) -> Vec<Span> {
+    let brackets = |at: usize| {
+        let open = skip_ws(m, at + "cfg".len());
+        (m.get(open) == Some(&b'(')).then(|| matching(m, open)).flatten().map(|close| (open, close))
+    };
+    words(m, b"cfg", item_start(m, from), from).into_iter().filter_map(brackets).collect()
+}
+
+/// Whether the `cfg(…)` with its bracket at `open` is an attribute itself: `#[cfg(…)]`.
+fn is_attribute(m: &[u8], open: usize) -> bool {
+    let head = m[..open].trim_ascii_end().strip_suffix(b"cfg").and_then(|head| head.trim_ascii_end().strip_suffix(b"["));
+    head.is_some_and(|head| head.trim_ascii_end().ends_with(b"#"))
+}
+
+/// The first name of the path of an import. Empty for `use ::serde_json::Value`.
+fn import_root(m: &[u8], (from, _): Span) -> String {
+    let from = skip_ws(m, from);
+    String::from_utf8_lossy(&m[from..from + m[from..].iter().take_while(|&&c| is_ident(c)).count()]).into_owned()
+}
+
+/// Whether the import `at` of the imports `all` of a file starts at a module of the engine. Another import
+/// can give the first name of its path: `use super::size as other; use other::read;`. `modules` are the
+/// names of the engine's modules, and `seen` the imports that led here.
+fn starts_in_engine(m: &[u8], all: &[Import], at: usize, modules: &HashSet<String>, seen: &mut Vec<usize>) -> bool {
+    let root = import_root(m, all[at].path);
+    if matches!(&*root, "crate" | "super" | "self") || modules.contains(&root) {
+        return true;
+    }
+    seen.push(at);
+    !root.is_empty() && (0..all.len()).any(|i| !seen.contains(&i) && gives_name(m, all[i].path, &root) && starts_in_engine(m, all, i, modules, seen))
+}
+
+/// Whether an import gives its file all items of a module: `use super::*;`, but not `use Kind::*;`, which
+/// gives the variants of an enum.
+fn gives_items(m: &[u8], (from, to): Span) -> bool {
+    m[from..to].iter().enumerate().filter(|&(_, &c)| c == b'*').any(|(i, _)| {
+        let head = m[from..from + i].trim_ascii_end();
+        let head = head.strip_suffix(b"::").unwrap_or(head).trim_ascii_end();
+        let name = head.len() - head.iter().rev().take_while(|&&c| is_ident(c)).count();
+        !head[name..].first().is_some_and(u8::is_ascii_uppercase)
+    })
+}
+
+/// Whether an import gives its file the name `name`: `use a::name;`, `use a::b as name;` or
+/// `use a::name::{self, b};`, but not `use name::b;`.
+fn gives_name(m: &[u8], (from, to): Span, name: &str) -> bool {
+    let ends = |at: usize| matches!(m.get(skip_ws(m, at)), Some(b',' | b'}' | b';'));
+    words(m, name.as_bytes(), from, to).into_iter().any(|at| {
+        let next = skip_ws(m, at + name.len());
+        let list = m[next..].starts_with(b"::").then(|| skip_ws(m, next + 2)).filter(|&open| m.get(open) == Some(&b'{'));
+        let itself = list.map(|open| skip_ws(m, open + 1)).filter(|&first| words(m, b"self", first, to).first() == Some(&first));
+        ends(next) || itself.is_some_and(|first| ends(first + "self".len()))
+    })
+}
+
+/// Whether an import gives the first name of `path`. For a name alone it has to give a function: a module or
+/// a macro can have the same name, as in `use vectorcraft_render::size; size::reset(); size(p);`.
+fn gives_first(m: &[u8], import: &Import, path: &str) -> bool {
+    let name = path.split("::").next().unwrap_or_default();
+    let given = gives_name(m, import.path, name);
+    if !given || name != path {
+        return given;
+    }
+    let imports = imports(m);
+    // `use a::{size::b, c};` has a `size::` that is not the name imported here.
+    let is_part = |at: usize| {
+        let around = imports.iter().find(|&&(from, to)| from <= at && at <= to);
+        m[..at].trim_ascii_end().ends_with(b"::") || around.is_some_and(|&(from, _)| skip_ws(m, from + "use".len()) != at)
+    };
+    let is_no_function = |at: usize| {
+        let next = skip_ws(m, at + name.len());
+        let is_macro = m.get(next) == Some(&b'!') && m.get(next + 1) != Some(&b'=');
+        // `size::<f64>(v)` calls a function.
+        let is_module = m[next..].starts_with(b"::") && m.get(skip_ws(m, next + 2)) != Some(&b'<');
+        (is_macro || is_module) && !is_part(at)
+    };
+    !words(m, name.as_bytes(), import.scope.0, import.scope.1).into_iter().any(is_no_function)
+}
+
+/// The names that an import gives with `as`.
+fn new_names(m: &[u8], (from, to): Span) -> Vec<String> {
+    let name = |at: usize| {
+        let from = skip_ws(m, at + "as".len());
+        String::from_utf8_lossy(&m[from..from + m[from..].iter().take_while(|&&c| is_ident(c)).count()]).into_owned()
+    };
+    words(m, b"as", from, to).into_iter().map(name).collect()
+}
+
+/// Whether `path` in the file `m` can name a function of another file. A name alone does only when one of
+/// the `imports` can give it: else it is a variable, or a function of the file.
+fn can_be_of_another_file(m: &[u8], imports: &[Span], path: &str) -> bool {
+    path.contains("::") || imports.iter().any(|&(from, to)| m[from..to].contains(&b'*') || !words(m, path.as_bytes(), from, to).is_empty())
+}
+
+/// The functions of a file that are no methods.
+fn functions(code: usize, m: &[u8]) -> Vec<Function> {
+    let read = |c: super::flow::Callable| {
+        let after = skip_ws(m, skip_ws(m, c.span.0 + "fn".len()) + c.name.len());
+        let list = if m.get(after) == Some(&b'<') { skip_ws(m, angle_end(m, after)) } else { after };
+        let parts = param_spans(m, (list + 1, matching(m, list)?));
+        let values: Vec<bool> = parts.iter().map(|&(from, to)| !words(m, b"Value", from, to).is_empty()).collect();
+        let method = c.params.first().is_some_and(|first| first.rsplit(['&', ' ']).next() == Some("self"));
+        // The `,` after the last parameter of a list over several lines gives one more, without a name.
+        let mut params = c.params;
+        params.truncate(params.len() - usize::from(params.last().is_some_and(String::is_empty)));
+        (values.len() == params.len() && !method).then_some(())?;
+        let of_type = type_head(m, c.span.0).map(|head| type_name(m, head));
+        Some(Function { code, name: c.name, of_type, params, values, span: c.span, body: c.body })
+    };
+    callables(m).into_iter().filter(|c| c.scope.is_none()).filter_map(read).collect()
+}
+
+/// The names in `m` that can be a function: not a field, a method, a label, or a name being declared.
+fn names_in(m: &[u8]) -> Vec<(usize, &str)> {
+    let mut found = vec![];
+    let mut at = 0;
+    while at < m.len() {
+        if !is_ident(m[at]) {
+            at += 1;
+            continue;
+        }
+        let end = at + m[at..].iter().take_while(|&&c| is_ident(c)).count();
+        let (head, next) = (m[..at].trim_ascii_end(), skip_ws(m, end));
+        let member = head.ends_with(b".") && !head.ends_with(b"..");
+        let declared =
+            [&b"fn"[..], b"mod"].iter().any(|word| head.strip_suffix(*word).is_some_and(|head| !head.last().copied().is_some_and(is_ident)));
+        let label = m.get(next) == Some(&b':') && m.get(next + 1) != Some(&b':');
+        let part = m[next..].starts_with(b"::") && m.get(skip_ws(m, next + 2)) != Some(&b'<');
+        if !member && !declared && !label && !part && !m[at].is_ascii_digit() {
+            found.push((at, std::str::from_utf8(&m[at..end]).unwrap_or_default()));
+        }
+        at = end;
+    }
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Unlisted, unlisted_in_tests, unlisted_reads};
+
+    fn found(files: &[(&str, &str)]) -> Vec<Unlisted> {
+        let files: Vec<(String, String)> = files.iter().map(|(path, src)| ((*path).to_owned(), (*src).to_owned())).collect();
+        let checked = unlisted_reads(&files);
+        assert!(checked.commands > 0, "the example declares a command");
+        checked.unlisted
+    }
+
+    /// The keys reported in a file with the commands `specs` and the functions `code`.
+    fn keys(specs: &str, code: &str) -> Vec<String> {
+        let src = format!("pub fn specs() -> Vec<CommandSpec> {{\n    vec![\n{specs}\n    ]\n}}\n{code}");
+        found(&[("crates/engine/src/cmd/a.rs", &src)]).into_iter().map(|read| read.key).collect()
+    }
+
+    const SET: &str = "        cmd!(\"a.set\", \"Set\", [], None, \"{width: pt} sets it; `height` too\", ok, set),";
+
+    #[test]
+    fn a_read_that_the_params_text_does_not_list_is_reported_at_its_line() {
+        let src = format!(
+            "pub fn specs() -> Vec<CommandSpec> {{\n    vec![\n{SET}\n    ]\n}}\nfn set(s: &mut Session, p: &Value) -> Result<Value> {{\n    let width = p.get(\"width\");\n    let height = p.get(\"height\");\n    s.set(width, height)\n}}\n"
+        );
+        let expected = Unlisted { path: "crates/engine/src/cmd/a.rs".into(), line: 8, key: "height".into(), commands: vec!["a.set".into()] };
+        let found = found(&[("crates/engine/src/cmd/a.rs", &src)]);
+        assert_eq!(found, [expected], "the prose after the object lists nothing");
+        assert_eq!(found[0].show(), "crates/engine/src/cmd/a.rs:8: reads `height`, which the params text of `a.set` does not list");
+    }
+
+    #[test]
+    fn each_form_of_a_read_is_followed_through_the_functions_that_take_the_parameters() {
+        for code in [
+            "fn set(s: &mut Session, p: &Value) { p.contains_key(\"height\"); }",
+            "fn set(s: &mut Session, p: &Value) { s.put(&p[\"height\"]); }",
+            "const HEIGHT: &str = \"height\";\nfn set(s: &mut Session, p: &Value) { p.get(HEIGHT); }",
+            "fn set(s: &mut Session, p: &Value) { size(1, p); }\nfn size(n: usize, given: &Map<String, Value>) { given.get(\"height\"); }",
+            "fn set(s: &mut Session, p: &Value) { number(p, \"height\"); number(p, \"width\"); }\nfn number(p: &Value, key: &str) { p.get(key); }",
+            "fn set(s: &mut Session, p: &Value) { a(p); }\nfn a(p: &Value) { b(p); }\nfn b(p: &Value) { if p.get(\"height\").is_some() { a(p); } }",
+            "fn set(s: &mut Session, p: &Value) { Size::read(p); }\nimpl Size {\n    fn read(p: &Value) -> Size { Size(p.get(\"height\")) }\n}",
+            "fn set(\n    s: &mut Session,\n    p: &Value,\n) {\n    p.get(\"height\");\n}",
+            "fn all(s: &Session) -> impl Fn() + use<> { let n = s.len(); move || n }\nfn set(s: &mut Session, p: &Value) { p.get(\"height\"); }",
+        ] {
+            assert_eq!(keys(SET, code), ["height"], "{code}");
+            assert!(keys(&SET.replace("width: pt", "width: pt, height?"), code).is_empty(), "the text lists it: {code}");
+            assert!(keys(&SET.replace("width: pt", "width: pt, …the rest"), code).is_empty(), "the text takes any key: {code}");
+        }
+        let closure = SET.replace("ok, set", "ok, |s, p| s.put(p.get(\"height\"))");
+        assert_eq!(keys(&closure, ""), ["height"]);
+        assert!(keys(&closure.replace("|s, p|", "|s, _|"), "").is_empty(), "the `p` of the closure is not the command's");
+    }
+
+    #[test]
+    fn a_function_of_another_file_is_followed_by_its_module() {
+        let src = format!("pub fn specs() -> Vec<CommandSpec> {{\n    vec![\n{}\n    ]\n}}\n", SET.replace("ok, set", "ok, super::size::set"));
+        let size = "pub(super) fn set(s: &mut Session, p: &Value) { p.get(\"height\"); }\n";
+        let other = "pub(super) fn set(s: &mut Session, p: &Value) { p.get(\"depth\"); }\n";
+        let files =
+            [("crates/engine/src/cmd/a.rs", src.as_str()), ("crates/engine/src/cmd/size.rs", size), ("crates/engine/src/cmd/color.rs", other)];
+        let read: Vec<(String, String)> = found(&files).into_iter().map(|read| (read.path, read.key)).collect();
+        assert_eq!(read, [("crates/engine/src/cmd/size.rs".to_owned(), "height".to_owned())]);
+    }
+
+    #[test]
+    fn a_function_of_a_type_is_the_one_of_the_file_before_one_of_another_file() {
+        let code = |key: &str| format!("impl Size {{\n    fn of(p: &Value) -> Size {{ Size(p.get(\"{key}\")) }}\n}}\n");
+        let set = "fn set(s: &mut Session, p: &Value) { Size::of(p); }\n";
+        let src = format!("pub fn specs() -> Vec<CommandSpec> {{\n    vec![\n{SET}\n    ]\n}}\n{set}{}", code("height"));
+        let read = found(&[("crates/engine/src/cmd/a.rs", &src), ("crates/engine/src/cmd/size.rs", &code("depth"))]);
+        assert_eq!(read.into_iter().map(|read| read.key).collect::<Vec<_>>(), ["height"]);
+    }
+
+    #[test]
+    fn a_call_that_can_lead_to_another_crate_is_not_followed() {
+        let size =
+            "pub(super) fn to_value(p: &Value) { p.get(\"height\"); }\nimpl Size {\n    pub(super) fn read(p: &Value) { p.get(\"height\"); }\n}\n";
+        let read = |imports: &str, call: &str| {
+            let src = format!(
+                "{imports}\npub fn specs() -> Vec<CommandSpec> {{\n    vec![\n{SET}\n    ]\n}}\nfn set(s: &mut Session, p: &Value) {{ {call}; }}\n"
+            );
+            let found = found(&[("crates/engine/src/cmd/a.rs", &src), ("crates/engine/src/cmd/size.rs", size)]);
+            found.into_iter().map(|read| read.key).collect::<Vec<_>>()
+        };
+        for (imports, call) in [
+            ("", "serde_json::to_value(p)"),
+            ("use super::*;", "serde_json::to_value(p)"),
+            ("", "::serde_json::to_value(p)"),
+            ("use serde_json::to_value;", "to_value(p)"),
+            ("use super::*;\nuse serde_json::{Value, to_value};", "to_value(p)"),
+            ("use vectorcraft_doc::size;", "size::to_value(p)"),
+            ("use vectorcraft_doc::Size;", "Size::read(p)"),
+            // Whether the module has the function is not told.
+            ("use serde_json::to_value;", "use super::color::*; to_value(p)"),
+            // A closure, and an import of the test code only.
+            ("", "let to_value = |p: &Value| s.put(p); to_value(p)"),
+            ("#[cfg(test)]\nmod tests {\n    use super::*;\n}", "let to_value = |p: &Value| s.put(p); to_value(p)"),
+        ] {
+            assert!(read(imports, call).is_empty(), "{imports} {call}");
+        }
+        let both = read("", "super::size::to_value(p); serde_json::to_value(p)");
+        assert_eq!(both, ["height"], "a call into another crate is no other way to the function of the engine");
+        for (imports, call) in [
+            ("", "super::size::to_value(p)"),
+            ("use super::size;", "size::to_value(p)"),
+            ("use super::size as other;", "other::to_value(p)"),
+            ("use super::size::to_value;", "to_value(p)"),
+            ("mod size;\nuse size::to_value;", "to_value(p)"),
+            ("use super::*;", "to_value(p)"),
+            ("use super::size::Size;", "Size::read(p)"),
+            // An import from a module gives other names than the one of the module.
+            ("use super::size;", "use vectorcraft_doc::size::Kind; size::to_value(p)"),
+        ] {
+            assert_eq!(read(imports, call), ["height"], "{imports} {call}");
+        }
+        let own = "fn set(s: &mut Session, p: &Value) { serde_json::to_value(p); }\nfn to_value(p: &Value) { p.get(\"height\"); }";
+        assert!(keys(SET, own).is_empty(), "the function of the file is not the one of the crate");
+        let own = "fn set(s: &mut Session, p: &Value) { use serde_json::to_value; to_value(p); }\nfn to_value(p: &Value) { p.get(\"height\"); }";
+        assert!(keys(SET, own).is_empty(), "the import in the function comes before the function of the file");
+        let own = "fn set(s: &mut Session, p: &Value) { to_value(p); }\nfn to_value(p: &Value) { p.get(\"height\"); }\nfn other() { use serde_json::to_value; }";
+        assert_eq!(keys(SET, own), ["height"], "the import is in another function");
+        let own = |call: &str| {
+            format!(
+                "fn set(s: &mut Session, p: &Value) {{ size(p); }}\nfn size(p: &Value) {{ p.get(\"height\"); }}\nfn draw() {{ use vectorcraft_render::size; {call}size(&json!({{\"height\": 1}})); }}"
+            )
+        };
+        assert_eq!(keys(SET, &own("")), ["height"], "the import gives the function");
+        assert_eq!(keys(SET, &own("size::<f64>(1.0); ")), ["height"], "a function can have types");
+        for call in ["size::reset(); ", "size!(1); "] {
+            assert!(keys(SET, &own(call)).is_empty(), "the import gives no function, and the call is to the one of the file: {call}");
+        }
+        let own =
+            "fn set(s: &mut Session, p: &Value) { use vectorcraft_render::size; size::reset(); size(p); }\nfn size(p: &Value) { p.get(\"height\"); }";
+        assert_eq!(keys(SET, own), ["height"], "the import gives a module");
+    }
+
+    #[test]
+    fn a_name_that_is_given_another_value_is_not_the_parameter() {
+        let number =
+            |body: &str| format!("fn set(s: &mut Session, p: &Value) {{ number(p, \"height\"); }}\nfn number(p: &Value, mut key: &str) {{ {body} }}");
+        for code in [
+            number("key = \"width\"; p.get(key);"),
+            number("if key.is_empty() { key = \"width\"; } p.get(key);"),
+            number("if key.is_empty() { key = \"width\" } p.get(key);"),
+            number("rename(&mut key); p.get(key);"),
+            "fn set(s: &mut Session, mut p: &Value) { p = s.given(); p.get(\"height\"); }".to_owned(),
+            "fn set(s: &mut Session, mut p: &Value) { p = s.given(); size(p); }\nfn size(p: &Value) { p.get(\"height\"); }".to_owned(),
+        ] {
+            assert!(keys(SET, &code).is_empty(), "{code}");
+        }
+        for code in [
+            number("p.get(key); key = \"width\"; p.get(key);"),
+            number("if key == \"width\" { return; } p.get(key);"),
+            number("log!(key = 1); row.key = 1; p.get(key);"),
+            "fn set(s: &mut Session, mut p: &Value) { p = p.get(\"height\"); }".to_owned(),
+        ] {
+            assert_eq!(keys(SET, &code), ["height"], "{code}");
+        }
+    }
+
+    #[test]
+    fn a_read_that_a_command_with_the_key_reaches_too_is_not_reported() {
+        let both = format!("{SET}\n        cmd!(\"a.fit\", \"Fit\", [], None, \"{{height}}\", ok, set),");
+        assert!(keys(&both, "fn set(s: &mut Session, p: &Value) { p.get(\"height\"); }").is_empty());
+        let neither = format!("{SET}\n        cmd!(\"a.fit\", \"Fit\", [], None, \"{{depth}}\", ok, set),");
+        assert_eq!(keys(&neither, "fn set(s: &mut Session, p: &Value) { p.get(\"height\"); }"), ["height"]);
+    }
+
+    #[test]
+    fn a_read_in_a_function_that_other_code_reaches_is_not_reported() {
+        let size = "fn size(p: &Value) { p.get(\"height\"); }\n";
+        for code in [
+            // The engine gives the function a value of its own.
+            "fn set(s: &mut Session, p: &Value) { size(p); }\nfn draw() { size(&json!({\"height\": 1})); }",
+            "fn set(s: &mut Session, p: &Value) { size(p); }\nfn draw(all: &[Value]) { all.iter().for_each(size); }",
+            "fn set(s: &mut Session, p: &Value) { let p = &with_height(p); size(p); }",
+            "fn set(s: &mut Session, p: &Value) { all(p).for_each(|p| size(p)); }",
+            // The function that runs the command itself.
+            "fn set(s: &mut Session, p: &Value) { size(p); }\nfn draw(s: &mut Session) { set(s, &json!({\"height\": 1})); }",
+        ] {
+            assert!(keys(SET, &format!("{size}{code}")).is_empty(), "{code}");
+        }
+        let src = format!(
+            "pub fn specs() -> Vec<CommandSpec> {{\n    vec![\n{SET}\n    ]\n}}\npub {size}fn set(s: &mut Session, p: &Value) {{ size(p); }}\n"
+        );
+        let user = "use vectorcraft_engine::cmd::a;\nfn draw() { a::size(&json!({\"height\": 1})); }\n";
+        assert_eq!(found(&[("crates/engine/src/cmd/a.rs", &src)]).len(), 1);
+        assert!(found(&[("crates/engine/src/cmd/a.rs", &src), ("crates/ui-egui/src/a.rs", user)]).is_empty(), "another crate calls it");
+        let user = "fn draw(all: &[Value]) { all.iter().for_each(vectorcraft_engine::cmd::a::size); }\nfn size() {}\n";
+        assert!(found(&[("crates/engine/src/cmd/a.rs", &src), ("crates/ui-egui/src/a.rs", user)]).is_empty(), "another crate passes it on");
+    }
+
+    #[test]
+    fn an_import_through_a_name_that_another_import_gives_leads_where_that_one_does() {
+        let set = "fn set(s: &mut Session, p: &Value) { super::b::size(p); }\n";
+        let src = format!("pub fn specs() -> Vec<CommandSpec> {{\n    vec![\n{SET}\n    ]\n}}\n{set}");
+        let size = "pub(super) fn size(p: &Value) { p.get(\"height\"); }\n";
+        let read = |parent: &str, imports: &str, call: &str| {
+            let user = format!("{imports}\nfn draw() {{ {call}(&json!({{\"height\": 1}})); }}\n");
+            let files = [
+                ("crates/engine/src/cmd/mod.rs", parent),
+                ("crates/engine/src/cmd/a.rs", src.as_str()),
+                ("crates/engine/src/cmd/b.rs", size),
+                ("crates/engine/src/cmd/c.rs", user.as_str()),
+            ];
+            found(&files).into_iter().map(|read| read.key).collect::<Vec<_>>()
+        };
+        let renamed = "mod b;\nuse b as helper;";
+        for (parent, imports, call) in [
+            ("mod b;", "use super::b as helper;\nuse helper::size;", "size"),
+            ("mod b;", "use super::{b as helper};\nuse helper::*;", "size"),
+            ("mod b;", "use super::b::{self as helper};\nuse helper::size;", "size"),
+            ("mod b;", "use crate::cmd as up;\nuse up::b as helper;\nuse helper::size;", "size"),
+            ("mod b;", "use inner::size;\nuse helper::inner;\nuse super::other as helper;", "size"),
+            (renamed, "use super::*;\nuse helper::size;", "size"),
+            (renamed, "use super::*;", "helper::size"),
+            (renamed, "use super::*;\nuse helper::*;\nuse serde_json::Value;", "size"),
+            // An import in another function, and one of the test code.
+            (renamed, "use super::*;\nuse helper::*;\nfn other(v: &Value) { use serde_json::size; size(v); }", "size"),
+            (renamed, "use super::*;\nuse helper::*;\n#[cfg(test)]\nuse serde_json::size;", "size"),
+            ("mod b;", "use super::b::*;\n#[cfg(all(test, unix))]\n#[allow(unused)]\npub(crate) use serde_json::size;", "size"),
+            // An import for some builds only, and one that comes before those of the file.
+            (renamed, "use super::*;\n#[cfg(windows)]\nuse serde_json::size;\n#[cfg(not(windows))]\nuse helper::*;", "size"),
+            (renamed, "use super::*;\nuse serde_json::size;\nfn other(v: &Value) { use helper::*; size(v); }", "size"),
+            ("mod b;", "use super::b::*;\nfn other(v: &Value) { use serde_json::size; size(v); }", "size"),
+            ("mod b;", "use super::b::*;\n#[cfg(windows)]\nuse serde_json::size;", "size"),
+            ("mod b;", "use serde_json::size;", "use super::b::*; size"),
+            // The `cfg` counts for the builds of the `cfg_attr` only.
+            ("mod b;", "#[cfg_attr(any(), cfg(test))]\nuse super::b::size;", "size"),
+            ("mod b;\nuse crate::cmd as up;\nuse b as helper;", "use super::*;\nuse up::helper;", "helper::size"),
+            // Each item of a list has a path of its own.
+            ("mod b;", "use {super::b as helper};\nuse helper::*;", "size"),
+            ("mod b;", "use {serde_json::to_value, super::b::size};", "size"),
+            ("mod b;", "use {serde_json::to_value, {super::b::{self as helper}}};\nuse helper::size;", "size"),
+        ] {
+            assert!(read(parent, imports, call).is_empty(), "the engine gives the function a value of its own: {imports} {call}");
+        }
+        for (parent, imports, call) in [
+            ("mod b;", "use serde_json as helper;\nuse helper::size;", "size"),
+            // The file gets no names of its parent, or gives the name to another crate itself.
+            (renamed, "use helper::size;", "size"),
+            (renamed, "use vectorcraft_doc::*;", "helper::size"),
+            (renamed, "use super::*;\nuse serde_json as helper;", "helper::size"),
+            // An import of the name comes before one of all items.
+            (renamed, "use super::*;\nuse helper::*;\nuse serde_json::size;", "size"),
+            ("mod b;", "use {super::b, serde_json::size};", "size"),
+            // An import in the function that has the call comes before those of the file, and one in another
+            // function gives nothing.
+            (renamed, "use super::*;\nuse helper::*;", "use serde_json::size; size"),
+            (renamed, "use super::*;\nuse helper::size;", "use serde_json::size; size"),
+            ("mod b;", "use super::b::size;", "use serde_json::size; size"),
+            ("mod b;", "use serde_json::size;\nfn other() { use super::b::size; }", "size"),
+            // The `size::` is one of another path.
+            ("mod b;", "use super::b::*;\nuse serde_json::size;\nuse vectorcraft_doc::{size::Kind, Node};", "size"),
+            // The module gets the names of the file.
+            ("mod b;", "use serde_json::size;\nmod needs {\n    use super::*;\n    fn draw(v: &Value) { size(v); }\n}", "size"),
+            // The variants of an enum are no functions.
+            ("mod b;", "use super::Kind;\nuse Kind::*;", "size"),
+        ] {
+            assert_eq!(read(parent, imports, call), ["height"], "another crate has the function: {imports} {call}");
+        }
+    }
+
+    #[test]
+    fn a_read_for_a_saved_step_is_not_reported() {
+        for code in [
+            "fn set(s: &mut Session, p: &Value) { let old = s.replaying() && p.get(\"height\").is_some(); }",
+            "fn set(s: &mut Session, p: &Value) {\n    if !s.replaying() {\n        return;\n    }\n    p.get(\"height\");\n}",
+            "fn set(s: &mut Session, p: &Value) { if !s.replaying() { s.fit(); } else { p.get(\"height\"); } }",
+            "fn set(s: &mut Session, p: &Value) { let fresh = !s.replaying(); let old = !fresh && p.get(\"height\").is_some(); }",
+            "fn set(s: &mut Session, p: &Value) { let ok = !s.replaying() || p.get(\"height\").is_some(); }",
+            // The function that reads the key does not ask.
+            "fn set(s: &mut Session, p: &Value) { if s.replaying() { old(p); } }\nfn old(p: &Value) { p.get(\"height\"); }",
+        ] {
+            assert!(keys(SET, code).is_empty(), "{code}");
+        }
+        for code in [
+            "fn set(s: &mut Session, p: &Value) { if !s.replaying() { p.get(\"height\"); } }",
+            "fn set(s: &mut Session, p: &Value) { s.keep(s.on && !s.replaying()); p.get(\"height\"); }",
+            "fn set(s: &mut Session, p: &Value) { let least = if s.replaying() { 0 } else { 1 }; s.put(p.get(\"height\"), least); }",
+            "fn set(s: &mut Session, p: &Value) { if s.replaying() { return old(s); } p.get(\"height\"); }",
+            "fn set(s: &mut Session, p: &Value) { let on = s.on && !s.replaying(); on_or(p, \"height\", on); }\nfn on_or(p: &Value, key: &str, on: bool) { p.get(key); }",
+            // The end of the function is the end of the statement.
+            "fn set(s: &mut Session, p: &Value) { s.put(p.get(\"height\")) }\nfn other(s: &mut Session) { if s.replaying() { s.stop(); } }",
+        ] {
+            assert_eq!(keys(SET, code), ["height"], "the other steps read it: {code}");
+        }
+    }
+
+    #[test]
+    fn a_read_after_test_code_in_a_function_is_reported() {
+        let code = "fn set(s: &mut Session, p: &Value) {\n    #[cfg(test)]\n    if let Some(run) = HOOK.take() {\n        run(p.get(\"depth\"));\n    }\n    p.get(\"height\");\n}";
+        assert_eq!(keys(SET, code), ["height"]);
+    }
+
+    #[test]
+    fn a_constant_is_read_from_the_module_that_its_path_names() {
+        let src = format!(
+            "const KEY: &str = \"height\";\npub fn specs() -> Vec<CommandSpec> {{\n    vec![\n{SET}\n    ]\n}}\nfn set(s: &mut Session, p: &Value) {{ p.get(size::KEY); }}\n"
+        );
+        let size = |key: &str| format!("pub const KEY: &str = \"{key}\";\n");
+        let read = |key: &str| found(&[("crates/engine/src/cmd/a.rs", &src), ("crates/engine/src/cmd/size.rs", &size(key))]);
+        assert!(read("width").is_empty(), "the text lists the key of the module");
+        assert_eq!(read("depth").into_iter().map(|read| read.key).collect::<Vec<_>>(), ["depth"]);
+    }
+
+    #[test]
+    fn a_name_with_another_text_is_not_read_as_the_constant_of_another_file() {
+        for code in [
+            "fn set(s: &mut Session, p: &Value) { const KEY: &str = \"width\"; p.get(KEY); }\nfn other() { const KEY: &str = \"left\"; }\n",
+            "use vectorcraft_tools::{KEY, size};\nfn set(s: &mut Session, p: &Value) { p.get(KEY); }\n",
+            "fn set(s: &mut Session, p: &Value) { p.get(vectorcraft_tools::b::KEY); }\n",
+        ] {
+            let src = format!("pub fn specs() -> Vec<CommandSpec> {{\n    vec![\n{SET}\n    ]\n}}\n{code}");
+            let read = found(&[("crates/engine/src/cmd/a.rs", &src), ("crates/engine/src/cmd/b.rs", "const KEY: &str = \"depth\";\n")]);
+            assert!(read.is_empty(), "{code}: {read:?}");
+        }
+        let given =
+            "fn set(s: &mut Session, p: &Value) { number(p, \"height\"); }\nfn number(p: &Value, key: &str) { let key = other(key); p.get(key); }";
+        assert!(keys(SET, given).is_empty(), "the function reads another key than the one it gets");
+    }
+
+    #[test]
+    fn a_command_of_a_macro_is_reported_at_the_use_of_the_macro() {
+        let made = super::command_specs::tests::MADE.replace("|s, p| set(s, p, $kind)", "|s, p| s.set(p.get(\"charAttrs\"), $kind)");
+        let read = found(&[("crates/engine/src/cmd/textstyles.rs", &made)]);
+        let expected = Unlisted {
+            path: "crates/engine/src/cmd/textstyles.rs".into(),
+            line: 15,
+            key: "charAttrs".into(),
+            commands: vec!["charStyle.set".into()],
+        };
+        assert_eq!(read, [expected], "the text of paraStyle.set lists it");
+    }
+
+    #[test]
+    fn a_test_that_gives_a_command_an_unlisted_parameter_is_reported_wherever_it_is() {
+        let made = super::command_specs::tests::MADE.to_owned();
+        let test = |allow: &str| {
+            format!(
+                "#[test]\nfn t() {{\n    let mut s = session();\n{allow}    s.execute(\"charStyle.set\", &json!({{\"name\": \"A\", \"charAttrs\": 1}})).unwrap();\n}}\n"
+            )
+        };
+        let files =
+            |src: String| [("crates/engine/src/cmd/textstyles.rs".to_owned(), made.clone()), ("crates/ui-egui/src/x_tests.rs".to_owned(), src)];
+        let shown = unlisted_in_tests(&files(test("")));
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        assert!(
+            shown[0].starts_with("crates/ui-egui/src/x_tests.rs:4:") && shown[0].contains("`charStyle.set` does not list `charAttrs`"),
+            "{shown:?}"
+        );
+        assert!(unlisted_in_tests(&files(test("    // test-lint: allow unlisted-param the test is about the key\n"))).is_empty());
+        assert!(unlisted_in_tests(&files(test("").replace("charStyle.set", "paraStyle.set"))).is_empty(), "the text lists it");
+    }
+}

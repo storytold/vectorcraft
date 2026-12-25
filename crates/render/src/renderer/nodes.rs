@@ -349,16 +349,17 @@ impl Renderer {
             // an object whose 3D effect builds nothing (Revolve on a group, a solid too complex) is
             // drawn otherwise, measured as below.
             _ if measures_three_d(a)
-                && let Some(b) = {
+                && let Some((b, art)) = {
                     let art = self.measured_fx_art(symbols, a);
-                    self.three_d_art_bounds(symbols, &art)
+                    self.three_d_art_bounds(symbols, &art).map(|b| (b, art))
                 } =>
             {
                 // Culling leaves room for brush art as for any object ([`brush_fx::cull_bounds`]);
                 // the measure is made again when the brush library changes ([`Self::check_symbols`]).
                 self.note_brush_library(symbols);
                 let pad = brush_fx::pad(symbols, a);
-                b.map(|b| fx::with_own_raster_reach(symbols, a, b).inflate(pad, pad))
+                let around = self.effects_around(&art).unwrap_or_else(|| effects::outer_effects(a));
+                b.map(|b| fx::with_reach_around(symbols, around, a.id, b).inflate(pad, pad))
             }
             // The fallback measures the whole subtree without going through the cached
             // child traversal above. Reject cold measurement before entering it.
@@ -452,7 +453,8 @@ impl Renderer {
     /// of objects that hold a placed document or a symbol instance. Drop the bounds of objects
     /// that hold type, a placed document or a symbol instance when the fonts have changed
     /// ([`vectorcraft_text::layout_inputs`]): they measured the art shown before. The same rules
-    /// apply to bounds kept for a pass over artboards.
+    /// apply to bounds kept for a pass over artboards. The places of the Rasterize images of type are
+    /// dropped when the fonts have changed ([`crate::fx::rasterize_stage`]).
     pub(crate) fn check_reads_and_fonts(&mut self) {
         let reads = vectorcraft_doc::placed_document::reads_revision();
         if reads != self.placed_reads {
@@ -472,6 +474,8 @@ impl Renderer {
             self.pass_result_art.retain(|_, e| !crate::holds_type(&e.0) && !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
             self.geom.retain(|_, e| !crate::holds_type(&e.node) && !crate::holds_placed_document(&e.node) && !holds_instance(&e.node));
             self.forget_wide_layers(|n| crate::holds_type(n) || crate::holds_placed_document(n) || holds_instance(n));
+            // The places of the Rasterize image of type follow the outlines of its glyphs.
+            self.fx_stages.retain(|_, e| !crate::holds_type(&e.0));
         }
     }
 
@@ -502,6 +506,7 @@ impl Renderer {
         if !same || !same_scales {
             let shows_symbols = |n: &Node| holds_instance(n) || holds_inline_graphic(n);
             self.geom.retain(|_, e| !shows_symbols(&e.node));
+            self.fx_stages.retain(|_, e| !shows_symbols(&e.0));
             self.forget_wide_layers(shows_symbols);
             self.symbols = doc.symbols.iter().map(|s| (s.name.clone(), Arc::downgrade(&s.art))).collect();
         }

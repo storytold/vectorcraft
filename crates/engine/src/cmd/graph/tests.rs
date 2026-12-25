@@ -7865,6 +7865,79 @@ fn graph_column_params_are_checked_and_designs_too_big_are_drawn_plain() {
     }
 }
 
+/// The art of the opacity masks in a design counts among the objects its copies add: a marker design, a column design's
+/// legend swatch and its totals are each past the budget by their mask's art alone, and the graph draws its default marks.
+/// The groups the copies are drawn in count as well.
+#[test]
+fn a_designs_opacity_mask_art_counts_towards_the_objects_its_copies_add() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, Document, GraphDesign, Node, OpacityMask, TextObject};
+    // How many copies graph `g` draws of the design "Masked", a square with the total "%31" on it when `total`. The
+    // total, or else the square, has an opacity mask that holds `objects` objects.
+    let copies = |g: GraphSpec, objects: usize, total: bool| {
+        let mut d = Document::new(800.0, 800.0);
+        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+        let part = Arc::new(Node::path(d.alloc_id(), square.clone(), Appearance::default()));
+        let mask = Node::group(d.alloc_id(), vec![part; objects - 1]);
+        assert_eq!(mask.count(), objects);
+        let mut art = Node::path(d.alloc_id(), square, Appearance::default());
+        if total {
+            let text = TextObject::point(craft_geom::Point::new(0.0, 5.0), "%31", CharStyle::default());
+            let mut text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+            text.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+            art = Node::group(d.alloc_id(), vec![Arc::new(art), Arc::new(text)]);
+        } else {
+            art.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+        }
+        d.graph_designs.push(GraphDesign { name: "Masked".into(), art: Arc::new(art) });
+        let mut drawn = 0;
+        for n in super::generate(&mut d, &g) {
+            n.walk(&mut |n| drawn += usize::from(n.extras().graph_design_art));
+        }
+        drawn
+    };
+    // One marker for each value: 150 copies of 1,502 objects, the group of the single path included, are past 200,000.
+    let line = |values: usize| GraphSpec {
+        kind: GraphKind::Line,
+        rows: vec![vec![1.0]; values],
+        series_markers: vec![Some("Masked".into())],
+        ..GraphSpec::default()
+    };
+    assert_eq!(copies(line(3), 1_500, false), 3, "markers within the budget");
+    assert_eq!(copies(line(150), 1_500, false), 0, "markers past it");
+    // 100 copies of 1,991 objects are within the budget; the legend's swatch, when the graph draws one, is a copy more
+    // and takes them past it.
+    let named = |label: &str, legend: bool| GraphSpec { series: vec![label.into()], legend, ..line(100) };
+    assert_eq!(copies(line(100), 1_989, false), 100, "no labels, so no legend");
+    assert_eq!(copies(named("A", false), 1_989, false), 100, "the legend is off");
+    assert_eq!(copies(named("", true), 1_989, false), 100, "a blank label has no swatch");
+    assert_eq!(copies(named("A", true), 1_989, false), 0, "a swatch past the budget");
+    assert_eq!(copies(named("A", true), 1_978, false), 101, "a swatch within it");
+    // The group each copy of a single path gets counts too: 101 copies of 1,981 objects are 200,081, and would be
+    // 199,980 without it.
+    assert_eq!(copies(line(101), 1_979, false), 0, "markers past the budget with their groups");
+    assert_eq!(copies(line(100), 1_998, false), 100, "markers of exactly 200,000 objects");
+    let column = |value: f64, series: Vec<String>| GraphSpec {
+        rows: vec![vec![value]],
+        axis_min: Some(0.0),
+        axis_max: Some(50.0),
+        series,
+        series_columns: vec![Some(ColumnDesign { design: "Masked".into(), ..ColumnDesign::default() })],
+        ..GraphSpec::default()
+    };
+    // A column of 0 draws no copy of its design, the legend swatch does.
+    let swatch = || column(0.0, vec!["A".into()]);
+    assert_eq!(copies(swatch(), 100, false), 1, "a legend swatch within the budget");
+    assert_eq!(copies(swatch(), 200_000, false), 0, "a legend swatch past it");
+    assert_eq!(copies(column(35.0, vec![]), 100, true), 1, "a total within the budget");
+    assert_eq!(copies(column(35.0, vec![]), 200_000, true), 0, "a total past it");
+    // A swatch of a single path and a column are each a group too: the square and its mask alone are 200,000 objects.
+    for (graph, what) in [(swatch(), "a legend swatch"), (column(35.0, vec![]), "a column")] {
+        assert_eq!(copies(graph.clone(), 199_998, false), 1, "{what} of exactly 200,000 objects with its group");
+        assert_eq!(copies(graph, 199_999, false), 0, "{what} past the budget with its group");
+    }
+}
+
 /// A column design with totals: a 10 × 10 rectangle at the back, type "%31" set from 2 points above its top, and a
 /// group of type "Votes" inside it and type "%02 and %00" set from 4 points below it, with a horizontal guide line 5
 /// points from the top when `guide`, saved as `name`. Returns the points the two totals are set from.
@@ -12319,8 +12392,99 @@ fn a_graph_opened_from_ai_keeps_its_data_for_editing() {
     }
 }
 
+/// Pie graphs with each legend, of one size or sized by their totals, or sorted, scatter graphs with
+/// points joined by lines or by filled lines or not joined, and a line graph, saved as `.ai` in either
+/// form, open again with their settings, without a warning about graphs, and take new data in place.
+/// Stacked pies, pies with a Sort that doesn't show in their wedges, and pies moved since they were
+/// drawn, are saved as their art, with the warning.
+#[test]
+fn drawn_pie_scatter_and_line_graphs_saved_as_ai_open_with_their_settings() {
+    let dir = vectorcraft_testkit::temp_dir("graph-ai-pie-scatter");
+    let cases = [
+        ("pie", json!({"pieLegend": "standard"}), true),
+        ("pie", json!({"pieLegend": "wedges"}), true),
+        ("pie", json!({"pieLegend": "none"}), true),
+        ("pie", json!({"piePosition": "ratio"}), true),
+        ("pie", json!({"piePosition": "stacked"}), false),
+        ("pie", json!({"pieSort": "all"}), true),
+        // In the first row's order, the wedges of these pies are in the table's order.
+        ("pie", json!({"pieSort": "first"}), false),
+        ("scatter", json!({"connectPoints": true}), true),
+        ("scatter", json!({"connectPoints": false}), true),
+        ("scatter", json!({"filledLines": true, "lineWidth": 8.0}), true),
+        ("line", json!({"connectPoints": true}), true),
+    ];
+    for (i, (ty, options, live)) in cases.into_iter().enumerate() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        let csv = ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,1,6";
+        let id = s.execute("graph.create", &json!({"type": ty, "x": 100, "y": 100, "width": 300, "height": 200, "csv": csv})).unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        let mut params = options.clone();
+        params["id"] = json!(id);
+        s.execute("graph.setType", &params).unwrap();
+        let written = spec(&s, NodeId(id));
+        for (name, version) in [("v7.ai", Some("7")), ("pdf.ai", None)] {
+            let path = dir.join(format!("{i}-{name}"));
+            let mut p = json!({"path": path, "format": "ai"});
+            if let Some(v) = version {
+                p["aiVersion"] = json!(v);
+            }
+            let r = s.execute("file.saveAs", &p).unwrap();
+            let notes = r["warnings"].as_array().cloned().unwrap_or_default();
+            let warned = notes.iter().any(|w| w.as_str().is_some_and(|w| w.starts_with("graphs are written as their art")));
+            assert_eq!(warned, !live, "{ty} {options} {name}: {r}");
+            let mut again = Session::new();
+            again.execute("document.open", &json!({"path": path})).unwrap();
+            let mut found = vec![];
+            again.doc().unwrap().doc.walk(|n| found.extend(n.extras().graph.is_some().then_some(n.id)));
+            assert_eq!(found.len(), usize::from(live), "{ty} {options} {name}");
+            let Some(&gid) = found.first() else { continue };
+            let g = spec(&again, gid);
+            let settings = |g: &GraphSpec| {
+                let lines = (g.connect_points, g.filled_lines, g.line_width);
+                (g.kind, g.legend, g.pie_legend_in_wedges, g.pie_position, g.pie_sort, lines, g.series.clone(), g.cells())
+            };
+            assert_eq!(settings(&g), settings(&written), "{ty} {options} {name}");
+            again.execute("select.set", &json!({"ids": [gid.0]})).unwrap();
+            again.execute("graph.setData", &json!({"id": gid.0, "csv": ",2024,2025\nQ1,8,1\nQ2,2,7"})).unwrap();
+            let after = spec(&again, gid);
+            assert_eq!((after.kind, after.rows.as_slice()), (written.kind, &[vec![8.0, 1.0], vec![2.0, 7.0]][..]), "{ty} {options} {name}");
+            assert!((after.rect.width() - written.rect.width()).abs() < 0.01, "{ty} {options} {name}: {:?}", after.rect);
+            if ty != "pie" && g.connect_points && !g.filled_lines {
+                // Drawn again, each series has its 1 pt line in its default color, and markers without a stroke.
+                for series in 0..if ty == "line" { 2 } else { 1 } {
+                    let (lines, marks): (Vec<_>, Vec<_>) =
+                        series_parts(&again, gid, series).into_iter().partition(|p| p.appearance.fill_paint().is_none());
+                    assert_eq!(lines.len(), 1, "{ty} {name}: series {series}");
+                    let color = super::default_series_color(series as usize, again.doc().unwrap().doc.color_mode);
+                    assert_eq!(lines[0].appearance.stroke_paint().color(), Some(color), "{ty} {name}");
+                    assert_eq!(lines[0].appearance.stroke_width(), 1.0, "{ty} {name}: series {series}");
+                    // Two data points and the legend swatch.
+                    assert_eq!(marks.len(), 3, "{ty} {name}: series {series}");
+                    for mark in &marks {
+                        assert!(mark.appearance.stroke_paint().is_none(), "{ty} {name}: series {series}: {:?}", mark.appearance);
+                    }
+                }
+            }
+        }
+    }
+    // A pie graph moved since it was drawn: its records would give the plot where it was.
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let pie = json!({"type": "pie", "x": 100, "y": 100, "width": 300, "height": 200, "csv": ",2024,2025\nQ1,3,2"});
+    let id = s.execute("graph.create", &pie).unwrap()["id"].clone();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.execute("object.move", &json!({"dx": 20, "dy": 0})).unwrap();
+    let r = s.execute("file.saveAs", &json!({"path": dir.join("moved.ai"), "format": "ai", "aiVersion": "7"})).unwrap();
+    let notes = r["warnings"].as_array().cloned().unwrap_or_default();
+    assert!(notes.iter().any(|w| w.as_str().is_some_and(|w| w.starts_with("graphs are written as their art"))), "{r}");
+}
+
 /// A graph the graph tools draw, of each type, saved as `.ai` in either form, opens again as the same
-/// graph exactly when the save gives no warning about graphs; a column graph does.
+/// graph exactly when the save gives no warning about graphs; column, stacked column, line, area,
+/// scatter and pie graphs do.
 #[test]
 fn a_drawn_graph_saved_as_ai_opens_as_a_graph_unless_the_save_warns() {
     let dir = vectorcraft_testkit::temp_dir("graph-ai-save");
@@ -12354,8 +12518,90 @@ fn a_drawn_graph_saved_as_ai_opens_as_a_graph_unless_the_save_warns() {
             }
         }
     }
-    for ty in ["column", "stackedColumn", "area"] {
+    for ty in ["column", "stackedColumn", "line", "area", "scatter", "pie"] {
         assert!(live.contains(&format!("{ty} v7.ai")) && live.contains(&format!("{ty} pdf.ai")), "{ty}: {live:?}");
+    }
+}
+
+/// Graphs drawn with column designs of each type and with marker designs, saved as `.ai` in either form,
+/// open again with their designs and the options of each series, without a warning about graphs. New data
+/// then draws the same copies as in the document that was saved.
+#[test]
+fn graphs_drawn_with_designs_saved_as_ai_draw_them_again() {
+    let dir = vectorcraft_testkit::temp_dir("graph-ai-designs");
+    let column = |ty: &str, options: serde_json::Value| (ty.to_string(), "graph.column", options);
+    let cases = [
+        column("column", json!({"columnType": "vertical"})),
+        column("stackedColumn", json!({"columnType": "uniform"})),
+        column("column", json!({"columnType": "repeating", "each": 2, "fractions": "chop"})),
+        column("column", json!({"columnType": "repeating", "each": 0.75, "fractions": "scale"})),
+        column("column", json!({"columnType": "sliding", "seriesIndexes": [1]})),
+        ("line".to_string(), "graph.marker", json!({})),
+        ("scatter".to_string(), "graph.marker", json!({})),
+    ];
+    // The bounds of the copies of designs in graph `id`.
+    let copies = |s: &Session, id: NodeId| {
+        let mut out = vec![];
+        s.doc().unwrap().doc.node(id).unwrap().walk(&mut |n| {
+            if n.extras().graph_design_art {
+                out.push(n.geometric_bounds().unwrap());
+            }
+        });
+        out
+    };
+    let data = |s: &mut Session, id: NodeId| {
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,4,1\nQ2,2,7"})).unwrap();
+    };
+    for (i, (ty, command, options)) in cases.into_iter().enumerate() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        save_design(&mut s, "Square");
+        let csv = ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,1,6";
+        let id = s.execute("graph.create", &json!({"type": ty, "x": 100, "y": 100, "width": 300, "height": 200, "csv": csv})).unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        let id = NodeId(id);
+        let mut params = options.clone();
+        params["id"] = json!(id.0);
+        params["design"] = json!("Square");
+        s.execute(command, &params).unwrap();
+        let written = spec(&s, id);
+        let mut opened = vec![];
+        for (name, version) in [("v7.ai", Some("7")), ("pdf.ai", None)] {
+            let path = dir.join(format!("{i}-{name}"));
+            let mut p = json!({"path": path, "format": "ai"});
+            if let Some(v) = version {
+                p["aiVersion"] = json!(v);
+            }
+            let r = s.execute("file.saveAs", &p).unwrap();
+            let notes = r["warnings"].as_array().cloned().unwrap_or_default();
+            assert!(
+                !notes.iter().any(|w| w.as_str().is_some_and(|w| w.starts_with("graphs are written as their art"))),
+                "{ty} {options} {name}: {r}"
+            );
+            let mut again = Session::new();
+            again.execute("document.open", &json!({"path": path})).unwrap();
+            let mut found = vec![];
+            again.doc().unwrap().doc.walk(|n| found.extend(n.extras().graph.is_some().then_some(n.id)));
+            assert_eq!(found.len(), 1, "{ty} {options} {name}");
+            let g = spec(&again, found[0]);
+            assert_eq!((&g.series_columns, &g.series_markers), (&written.series_columns, &written.series_markers), "{ty} {options} {name}");
+            let d = &again.doc().unwrap().doc;
+            assert_eq!(d.graph_designs.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(), ["Square"], "{ty} {options} {name}");
+            data(&mut again, found[0]);
+            opened.push((name, copies(&again, found[0])));
+        }
+        data(&mut s, id);
+        let want = copies(&s, id);
+        assert!(want.len() >= 3, "{ty} {options}: a copy for each value and the swatch: {want:?}");
+        for (name, got) in opened {
+            assert_eq!(got.len(), want.len(), "{ty} {options} {name}");
+            for (a, b) in got.iter().zip(&want) {
+                let apart = (a.x0 - b.x0).abs().max((a.y0 - b.y0).abs()).max((a.x1 - b.x1).abs()).max((a.y1 - b.y1).abs());
+                assert!(apart < 0.05, "{ty} {options} {name}: {a:?}, not {b:?}");
+            }
+        }
     }
 }
 
@@ -12407,6 +12653,172 @@ fn a_drawn_graph_with_filled_lines_saved_as_ai_opens_with_them() {
                     assert!(line, "{width:?} {name}: series {series} draws no thin line");
                 }
             }
+        }
+    }
+}
+
+/// Graphs the graph tools draw with a series of another type, one series or all on the right axis, the value axis on the
+/// right or on both sides, and painted axis lines, saved as `.ai` in either form, open again as the same graphs without a
+/// warning about graphs. New data then draws as many marks for each series, and as many axis lines with the same stroke,
+/// as in the document that was saved.
+#[test]
+fn drawn_graphs_with_customized_series_and_axes_saved_as_ai_open_with_them() {
+    let dir = vectorcraft_testkit::temp_dir("graph-ai-customized");
+    let line = json!({"seriesIndexes": [1], "type": "line"});
+    let right = json!({"seriesIndexes": [1], "valueAxis": "right"});
+    let both = json!({"valueAxis": "both", "separateScales": true});
+    // The two axes have different numbers of divisions, so the count of tick marks tells which scale is shown.
+    let values = json!({
+        "ticks": 4, "axisMin": 0, "axisMax": 800, "tickMarks": 2, "suffix": " l",
+        "rightTicks": 7, "rightAxisMin": 0, "rightAxisMax": 1400, "rightPrefix": "r ",
+    });
+    let cases = [
+        ("a line", "column", vec![line.clone()], false),
+        ("a filled line", "stackedColumn", vec![line.clone(), json!({"filledLines": true, "lineWidth": 8.0})], false),
+        ("a column in an area graph", "area", vec![json!({"seriesIndexes": [0], "type": "column"})], false),
+        ("the right axis", "column", vec![right.clone(), both.clone()], false),
+        ("a line on the right axis with painted axis lines", "column", vec![line, right, both.clone()], true),
+        ("painted axis lines", "line", vec![], true),
+        ("the value axis on the right", "column", vec![json!({"valueAxis": "right"})], false),
+        ("the value axis on the right with its values and painted axis lines", "column", vec![json!({"valueAxis": "right"}), values.clone()], true),
+        ("the value axis on both sides", "area", vec![json!({"valueAxis": "both"})], false),
+        (
+            "the value axis on both sides with its values and painted axis lines",
+            "stackedColumn",
+            vec![json!({"valueAxis": "both"}), values.clone()],
+            true,
+        ),
+        ("every series on the right axis", "column", vec![json!({"seriesIndexes": [0, 1], "valueAxis": "right"}), both, values], false),
+    ];
+    for (i, (what, ty, options, painted)) in cases.into_iter().enumerate() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        let csv = ",2024,2025\nQ1,3,200\nQ2,5,400\nQ3,1,600";
+        let id = s.execute("graph.create", &json!({"type": ty, "x": 100, "y": 100, "width": 300, "height": 200, "csv": csv})).unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        let id = NodeId(id);
+        for mut options in options {
+            options["id"] = json!(id.0);
+            s.execute("graph.setType", &options).unwrap_or_else(|e| panic!("{what}: {options}: {e}"));
+        }
+        if painted {
+            let lines: Vec<u64> = line_nodes(&s, id).iter().map(|n| n.id.0).collect();
+            s.execute("paint.setStroke", &json!({"ids": lines, "color": "#0000ff"})).unwrap();
+        }
+        let written = spec(&s, id);
+        assert_eq!(written.label_styles.axis_rows.is_some(), painted, "{what}");
+        let customized = written.series_kinds.len() + written.right_series.len() > 0;
+        assert!(ty == "line" || customized || written.value_axis != vectorcraft_doc::ValueAxisSide::Left, "{what}: a customized series or axis");
+        let axes = |g: &GraphSpec| {
+            let rows = g.label_styles.axis_rows.clone().map(|r| r.paint);
+            rows.map(|p| (p.stroke.and_then(|p| p.color()).map(|c| c.to_hex()), p.stroke_width))
+        };
+        let series = |g: &GraphSpec| {
+            let kinds = [g.series_kind(0), g.series_kind(1)];
+            let scales = [(g.ticks, g.axis_min, g.axis_max, g.tick_marks), (g.right_ticks, g.right_axis_min, g.right_axis_max, g.right_tick_marks)];
+            let text = [&g.prefix, &g.suffix, &g.right_prefix, &g.right_suffix].map(String::clone);
+            (g.kind, kinds, g.filled_lines, g.line_width, g.value_axis, g.separate_scales, g.right_series.clone(), scales, text)
+        };
+        // Each series' marks and the axis lines after new data.
+        let redraw = |s: &mut Session, id: NodeId| {
+            s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+            s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,4,100\nQ2,2,700"})).unwrap();
+            let looks = line_nodes(s, id).iter().map(line_look).collect::<Vec<_>>();
+            (marks_of(s, id, 0).len(), marks_of(s, id, 1).len(), looks)
+        };
+        let mut opened = vec![];
+        for (name, version) in [("v7.ai", Some("7")), ("pdf.ai", None)] {
+            let path = dir.join(format!("{i}-{name}"));
+            let mut p = json!({"path": path, "format": "ai"});
+            if let Some(v) = version {
+                p["aiVersion"] = json!(v);
+            }
+            let r = s.execute("file.saveAs", &p).unwrap();
+            let notes = r["warnings"].as_array().cloned().unwrap_or_default();
+            assert!(!notes.iter().any(|w| w.as_str().is_some_and(|w| w.starts_with("graphs are written as their art"))), "{what} {name}: {r}");
+            let mut again = Session::new();
+            again.execute("document.open", &json!({"path": path})).unwrap();
+            let mut found = vec![];
+            again.doc().unwrap().doc.walk(|n| found.extend(n.extras().graph.is_some().then_some(n.id)));
+            assert_eq!(found.len(), 1, "{what} {name}");
+            let g = spec(&again, found[0]);
+            assert_eq!((series(&g), axes(&g)), (series(&written), axes(&written)), "{what} {name}");
+            opened.push((name, redraw(&mut again, found[0])));
+        }
+        let want = redraw(&mut s, id);
+        for (name, got) in opened {
+            assert_eq!(got, want, "{what} {name}");
+        }
+    }
+}
+
+/// Graphs whose labels are set in 12 pt with tracking, the legend in 7 pt red, saved as `.ai` in either form, open
+/// again as graphs that keep a character style for each kind of label they draw. New data then draws the labels in
+/// the same styles as in the document that was saved.
+#[test]
+fn graphs_with_label_styles_saved_as_ai_draw_their_labels_in_them_again() {
+    let dir = vectorcraft_testkit::temp_dir("graph-ai-labels");
+    let labels = |s: &Session, id: NodeId| {
+        let mut out = vec![];
+        s.doc().unwrap().doc.node(id).unwrap().walk(&mut |n| {
+            if let NodeKind::Text(t) = &n.kind {
+                out.push((n.id, t.plain_text(), t.runs[0].style.clone()));
+            }
+        });
+        out
+    };
+    let looks = |s: &Session, id: NodeId| {
+        let look = |(_, text, st): (NodeId, String, CharStyle)| (text, st.size, st.tracking, st.fill.color().map(|c| c.to_hex()));
+        labels(s, id).into_iter().map(look).collect::<Vec<_>>()
+    };
+    // Whether the graph keeps a style for its values, its categories and its legend.
+    let cases = [("column", [true; 3]), ("pie", [false, true, true]), ("scatter", [true, false, true])];
+    for (ty, kinds) in cases {
+        let kept = |g: &GraphSpec| [&g.label_styles.values, &g.label_styles.categories, &g.label_styles.legend].map(Option::is_some);
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        let csv = ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,1,6";
+        let id = s.execute("graph.create", &json!({"type": ty, "x": 100, "y": 100, "width": 300, "height": 200, "csv": csv})).unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        let id = NodeId(id);
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute("text.setStyle", &json!({"size": 12, "tracking": 50})).unwrap();
+        let legend: Vec<u64> = labels(&s, id).iter().filter(|(_, text, _)| text.starts_with("202")).map(|(id, ..)| id.0).collect();
+        assert!(!legend.is_empty(), "{ty}: a legend");
+        s.execute("select.set", &json!({"ids": legend})).unwrap();
+        s.execute("text.setStyle", &json!({"size": 7, "fill": "#ff0000"})).unwrap();
+        assert_eq!(kept(&spec(&s, id)), kinds, "{ty}");
+        let redraw = |s: &mut Session, id: NodeId| {
+            s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+            s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,4,1\nQ2,2,7"})).unwrap();
+            looks(s, id)
+        };
+        let mut opened = vec![];
+        for (name, version) in [("v7.ai", Some("7")), ("pdf.ai", None)] {
+            let path = dir.join(format!("{ty}-{name}"));
+            let mut p = json!({"path": path, "format": "ai"});
+            if let Some(v) = version {
+                p["aiVersion"] = json!(v);
+            }
+            let r = s.execute("file.saveAs", &p).unwrap();
+            let notes = r["warnings"].as_array().cloned().unwrap_or_default();
+            assert!(!notes.iter().any(|w| w.as_str().is_some_and(|w| w.starts_with("graphs are written as their art"))), "{ty} {name}: {r}");
+            let mut again = Session::new();
+            again.execute("document.open", &json!({"path": path})).unwrap();
+            let mut found = vec![];
+            again.doc().unwrap().doc.walk(|n| found.extend(n.extras().graph.is_some().then_some(n.id)));
+            assert_eq!(found.len(), 1, "{ty} {name}");
+            assert_eq!(kept(&spec(&again, found[0])), kinds, "{ty} {name}");
+            opened.push((name, redraw(&mut again, found[0])));
+        }
+        let want = redraw(&mut s, id);
+        let red = Some("#ff0000".to_string());
+        let has = |size: f64, fill: Option<&String>| want.iter().any(|(_, s, _, f)| *s == size && fill.is_none_or(|fill| f.as_ref() == Some(fill)));
+        assert!(has(12.0, None) && has(7.0, red.as_ref()), "{ty}: {want:?}");
+        for (name, got) in opened {
+            assert_eq!(got, want, "{ty} {name}");
         }
     }
 }
@@ -12938,7 +13350,8 @@ fn overprint_black_is_kept_for_legend_labels_converted_to_grayscale() {
         let some_labels = ["a", "b"].map(|name| text_id(&s, id, "Legend", name).0);
         let ids = if some { json!(some_labels) } else { json!([id.0]) };
         s.execute("edit.colors.toGrayscale", &json!({"ids": ids})).unwrap();
-        s.execute("edit.colors.overprintBlack", &json!({"ids": [id.0]})).unwrap();
+        // Full black ink shows lighter than black, so its gray is below 100%.
+        s.execute("edit.colors.overprintBlack", &json!({"ids": [id.0], "percentage": 85})).unwrap();
         for name in ["b", "c"] {
             assert!(label_run_style(&s, id, "Legend", name).overprint_fill, "{name}, some: {some}");
         }
@@ -13178,12 +13591,14 @@ fn a_native_file_keeps_a_series_overprint() {
     again.execute("document.open", &json!({"path": path})).unwrap();
     let id = graph_ids(&again)[0];
     assert_eq!(kept_overprint(&again, id, 0), (true, false));
+    again.execute("select.set", &json!({"ids": [id.0]})).unwrap();
     again.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,4,2\nQ2,1,4\nQ3,2,6"})).unwrap();
     assert_eq!(overprints(&series_parts(&again, id, 0)), vec![(true, false); 4]);
 }
 
 /// A graph whose series overprints, saved as `.ai` in either form, opens as the same graph, and a data change draws the series
-/// with it again. One whose marks differ opens as plain art. Overprint on the axis lines and labels leaves it a graph.
+/// with it again. One whose marks differ opens as plain art from a version 7 file, and as the same graph from the PDF form,
+/// which carries the document itself. Overprint on the axis lines and labels leaves it a graph.
 #[test]
 fn an_overprinting_series_saved_as_ai_overprints_after_a_data_change() {
     let dir = vectorcraft_testkit::temp_dir("graph-ai-overprint");
@@ -13209,10 +13624,13 @@ fn an_overprinting_series_saved_as_ai_overprints_after_a_data_change() {
                 let mut again = Session::new();
                 again.execute("document.open", &json!({"path": path})).unwrap();
                 let graphs = graph_ids(&again);
-                // Without a redraw only the first of the series' marks overprints, unless the whole graph was set.
-                assert_eq!(graphs.len(), usize::from(redrawn || whole), "{case}");
+                // Without a redraw only the first of the series' marks overprints, unless the whole graph was set. The PDF form
+                // carries the document itself, so its graph opens with such marks too.
+                assert_eq!(graphs.len(), usize::from(redrawn || whole || version.is_none()), "{case}");
                 let Some(gid) = graphs.first().copied() else { continue };
                 assert_eq!(kept_overprint(&again, gid, 0), (true, true), "{case}");
+                assert_eq!(overprints(&series_parts(&again, gid, 0)), overprints(&series_parts(&s, id, 0)), "{case}: as saved");
+                again.execute("select.set", &json!({"ids": [gid.0]})).unwrap();
                 again.execute("graph.setData", &json!({"id": gid.0, "csv": ",2024,2025\nQ1,1,2\nQ2,2,4\nQ3,3,6"})).unwrap();
                 assert_eq!(overprints(&series_parts(&again, gid, 0)), vec![(true, true); 4], "{case}");
                 assert_eq!(overprints(&series_parts(&again, gid, 1))[0].0, whole, "{case}: the other series");

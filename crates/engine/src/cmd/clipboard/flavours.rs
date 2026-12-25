@@ -422,6 +422,25 @@ impl Clipboard {
         Some(lines.join("\n"))
     }
 
+    /// The bytes of [`Self::text`], counted without making the text.
+    pub(crate) fn text_len(&self) -> Option<usize> {
+        let nodes = &self.nodes;
+        if nodes.is_empty() || !nodes.iter().all(type_only) {
+            return None;
+        }
+        // Each object after the first adds a line break.
+        let (mut bytes, mut objects) = (0, 0);
+        for n in nodes {
+            n.walk(&mut |c| {
+                if let NodeKind::Text(t) = &c.kind {
+                    bytes += t.runs.iter().map(|r| r.text.len()).sum::<usize>();
+                    objects += 1;
+                }
+            });
+        }
+        Some(bytes + objects - 1)
+    }
+
     /// The objects as a document whose one artboard is the box of their pictures: what they draw,
     /// brush art and effects included ([`fileio::svg_art_page_bounds`]). Objects that draw nothing,
     /// and art that reaches past the largest canvas, get their visual bounds ([`Self::bounds`], which
@@ -793,7 +812,10 @@ impl std::fmt::Debug for ImportedImage {
 /// stores as PNG are decoded and encoded here, and Color Settings' policies apply through the color
 /// settings of the document in front ([`fileio::ImagePolicies`]).
 pub fn read_image(bytes: &[u8]) -> Result<ImageRead> {
-    let image = fileio::raster_image(bytes).map_err(|e| bad("clipboard.importImage", e.to_string()))?;
+    let image = fileio::raster_image(bytes).map_err(|e| match e {
+        EngineError::Cancelled => e,
+        e => bad("clipboard.importImage", e.to_string()),
+    })?;
     let policies = fileio::ImagePolicies::with(vectorcraft_color::cms::active());
     let (mut img, note) = policies.embedded(image.clone())?;
     img.blob = links::readable_and_kept(img.blob, links::kept_unread(bytes), false).map_err(|e| bad("clipboard.importImage", e.to_string()))?;
@@ -959,6 +981,12 @@ impl ArtRead {
     /// What the read noted.
     pub fn warnings(&self) -> &[String] {
         &self.warnings
+    }
+
+    /// Leaves the read's notes out of what the pastes of the art report, for a caller that shows
+    /// them another way.
+    pub fn keep_notes_out_of_pastes(&mut self) {
+        self.clip.read_warnings.clear();
     }
 }
 
@@ -1170,6 +1198,7 @@ fn objects_of(loaded: &mut fileio::Loaded, cmd: &str, fonts: u64) -> Result<Clip
     if clip.is_empty() {
         return Err(bad(cmd, "the picture has no objects"));
     }
+    clip.read_warnings.clone_from(&loaded.warnings);
     Ok(clip)
 }
 
@@ -1210,10 +1239,11 @@ fn import_pdf(s: &mut Session, p: &Value) -> Result<Value> {
     };
     doc.type_measured.set(fonts);
     doc.drop_edit_modes();
-    let clip = Clipboard::from_document(&doc);
+    let mut clip = Clipboard::from_document(&doc);
     if clip.is_empty() {
         return Err(bad(C, format!("page {page} of the PDF has no objects")));
     }
+    clip.read_warnings.clone_from(&warnings);
     let count = s.load_clipboard(clip, p)?;
     Ok(json!({ "count": count, "warnings": warnings }))
 }

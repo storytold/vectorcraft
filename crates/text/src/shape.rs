@@ -116,7 +116,7 @@ pub(crate) struct SGlyph {
     /// decided for the whole segment it was shaped in ([`joins`]): on a curved path it is bent
     /// along the path so its joins meet.
     pub cursive: bool,
-    /// Pattern language of this glyph's source run (unknown languages only use user exceptions).
+    /// Hyphenation language of this glyph's source run (text in no language only uses user exceptions).
     pub hyphen_language: crate::hyphen::Language,
 }
 
@@ -1809,6 +1809,15 @@ fn is_mark(c: char) -> bool {
         || matches!(c, '\u{200C}' | '\u{200D}' | '\u{FE00}'..='\u{FE0F}')
 }
 
+/// The hyphenation language of the run at `run`, set in `st`. `last` keeps the run asked for last and
+/// its language, so that a run's language tag is read once and not for each of its glyphs.
+fn run_language(last: &mut Option<(usize, crate::hyphen::Language)>, run: usize, st: &CharStyle) -> crate::hyphen::Language {
+    match *last {
+        Some((of, language)) if of == run => language,
+        _ => last.insert((run, crate::hyphen::Language::from_tag(st.language.as_deref()))).1,
+    }
+}
+
 /// Shape `seg` and append its glyphs to `out`. Each glyph takes the tracking, kerning, baseline
 /// shift, rotation and leading of its own source run. The font's kerning pairs apply after the
 /// characters with automatic kerning: the manual value replaces the font's pair after its
@@ -2173,9 +2182,11 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
         chosen_apart.dedup();
         return shape_apart(chosen_apart, out);
     }
+    let mut hyphen_run = None;
     for (gi, &(gid, cl, xa, xo, yo)) in raw.iter().enumerate() {
         let cl = cl as usize;
         let (run, gst) = run_at(cl);
+        let hyphen_language = run_language(&mut hyphen_run, run, gst);
         // A glyph of a harakat styled apart takes its own character's run (paint and diacritic
         // positions only).
         let (run, run_st) = match chars.get(gi).map(|&c| run_at(c as usize)) {
@@ -2279,7 +2290,7 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
             vertical_roman: gst.standard_vertical_roman,
             upright: false,
             cursive,
-            hyphen_language: crate::hyphen::Language::from_tag(gst.language.as_deref()),
+            hyphen_language,
         });
         // Tsume takes its share of the blank space beside the cluster's ink once the cluster is
         // complete, along the line. In vertical type a glyph that stands upright is measured down

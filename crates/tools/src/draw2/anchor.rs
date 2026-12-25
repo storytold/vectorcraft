@@ -277,6 +277,7 @@ fn scissors_nearest_point(cx: &ToolContext, raw: Point) -> Option<Point> {
         if cx.snap_to_grid {
             let stride = cx.grid_step().max(total / 256.0);
             let mut s = want;
+            #[allow(clippy::while_float, reason = "`stride` is at least 1/256 of the length")]
             while s <= total - want {
                 ts.push(c.inv_arclen(s, 1e-3));
                 s += stride;

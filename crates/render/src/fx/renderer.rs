@@ -3,11 +3,12 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use crate::addons::halftone::{add_uncut_strokes, uncut_strokes};
 use crate::effects::stroke::{note_lobe_fallback, with_lobe_fallback};
 use crate::frame::FxArtWarnings;
+use crate::pattern::with_nesting;
 use crate::view_items::ViewItems;
 
 use super::bounds::{
     brush_art_bounds_before_raster_without, cull_bounds, dotted, drawn_bounds, drawn_bounds_without, drawn_box, effected_path_carrying,
-    holds_view_items, image_outline, node_bezpath, rasterize_stage, three_d_art_bounds_without, with_brush_art,
+    holds_view_items, image_outline, node_bezpath, rasterize_stage, stages_art, three_d_art_bounds_without, with_brush_art,
 };
 use super::entries::{
     Content, Drawn, FX_RASTER_BUDGET, FxGeom, Inputs, Kept, Made, PlacedImages, PlacedReach, Reads, Shadow, ShadowEntry, StagePlaces,
@@ -38,18 +39,38 @@ const PLACEMENT_SLOT_SHIFT: u32 = 20;
 /// The outline of the images in a group of placed images ([`Renderer::placed_reach`]).
 pub(super) type PlacedOutline = Option<Arc<(BezPath, FillRule)>>;
 
-/// What the placements of a [`effects::placed_image_group`] share while they are drawn, if anything.
+/// What the placements of a [`effects::placed_image_group`], or of type or an image that a Rasterize
+/// image is made of, share while they are drawn, if anything.
 #[derive(Default)]
 struct GroupImages {
-    /// The image that a Rasterize effect of the group makes.
+    /// The image that its Rasterize effect makes.
     image: Option<std::rc::Rc<Kept>>,
-    /// The images placed in it.
+    /// The images placed in that of a group.
     inside: Option<PlacedImages>,
+    /// Whether it is a group.
+    group: bool,
+}
+
+/// What [`Renderer::draw_fx_group`] draws.
+#[derive(Clone, Copy)]
+enum FxDraw {
+    /// An object whose own image no Transform effect places.
+    Object,
+    /// Type or an image, in one of the places of its image ([`Renderer::draw_staged`]).
+    Stage,
+    /// A [`effects::placed_image_group`].
+    Group,
 }
 
 /// Placements inside one another count through ([`Renderer::draw_staged`]), and each one has slots
 /// of its own where a `usize` has 32 bits.
 const _: () = assert!(effects::MAX_IMAGE_DRAWS <= 1 << (u32::BITS - PLACEMENT_SLOT_SHIFT));
+
+/// Is `n` an image, or the [`effects::placed_image_group`] of one, which has the image's id?
+fn paints_image(n: &Node) -> bool {
+    let holds = |c: &Arc<Node>| c.id == n.id && matches!(c.kind, NodeKind::Image(_));
+    matches!(n.kind, NodeKind::Image(_)) || n.children().and_then(|c| c.first()).is_some_and(holds)
+}
 
 /// Blend object `a` as the group of its steps, the live objects in them kept as the canvas draws
 /// them, when it can knock them out and that shows. `None` for any other object, and under a
@@ -62,8 +83,8 @@ fn knockout_steps(doc: &vectorcraft_doc::Document, a: &Node) -> Option<Node> {
 impl FxArtWarnings {
     fn capture<T>(make: impl FnOnce() -> T) -> (T, Self) {
         let before = uncut_strokes();
-        let (art, lobes) = with_lobe_fallback(make);
-        (art, Self { lobes, uncut: uncut_strokes().wrapping_sub(before) })
+        let ((art, lobes), nesting) = with_nesting(|| with_lobe_fallback(make));
+        (art, Self { lobes, uncut: uncut_strokes().wrapping_sub(before), nesting })
     }
 
     fn replay(self) {
@@ -71,10 +92,11 @@ impl FxArtWarnings {
             note_lobe_fallback();
         }
         add_uncut_strokes(self.uncut);
+        self.nesting.note();
     }
 
     fn combine(self, other: Self) -> Self {
-        Self { lobes: self.lobes || other.lobes, uncut: self.uncut.wrapping_add(other.uncut) }
+        Self { lobes: self.lobes || other.lobes, uncut: self.uncut.wrapping_add(other.uncut), nesting: self.nesting.union(other.nesting) }
     }
 }
 
@@ -218,7 +240,7 @@ impl Renderer {
         }
         let hit = self.shadows.get_mut(&key).filter(|e| exact(e));
         let left_out_at;
-        let (image, x, y, scale, moved, cropped, showed_still, band_work_fallback) = match hit {
+        let (image, x, y, scale, moved, cropped, nesting, band_work_fallback) = match hit {
             Some(e) => {
                 e.stamp = stamp;
                 self.stats.moved += usize::from(e.moved);
@@ -233,7 +255,7 @@ impl Renderer {
                 }
                 let p = f.view * e.anchor;
                 let (charge, cropped) = (e.charge.clone(), e.view.map(|v| v.served(f.view)));
-                let hit = (e.image.clone(), (p.x + e.rel.0).round(), (p.y + e.rel.1).round(), e.scale, e.moved, cropped, false, false);
+                let hit = (e.image.clone(), (p.x + e.rel.0).round(), (p.y + e.rel.1).round(), e.scale, e.moved, cropped, e.nesting, false);
                 self.repeat_raster_work(content, &charge);
                 left_out_at = charge.left_out_at();
                 hit
@@ -327,20 +349,17 @@ impl Renderer {
                 let band_fallbacks = rasterize_band_fallbacks();
                 let outer_image_left_out = self.image_left_out.replace(false);
                 let pattern_images_left_out = crate::pattern::images_left_out();
-                let stills = crate::pattern::stills_in_draft();
                 let work_fallbacks = band_work_fallbacks();
                 #[cfg(test)]
                 note_silhouette();
                 let work = self.start_raster_work(content);
                 let side = tile_raster_side(self.tile_side, cropped.map(|_| spread + around / f.own_px()), whole, 1.0 / scale);
                 let tile = std::mem::replace(&mut self.tile_side, side);
-                let ((), lobe_fallback) = with_lobe_fallback(|| self.inside_layer(|r| paint(r, &mut off, &shifted(&crop, dx, dy))));
+                let (((), lobe_fallback), nesting) =
+                    with_nesting(|| with_lobe_fallback(|| self.inside_layer(|r| paint(r, &mut off, &shifted(&crop, dx, dy)))));
                 self.tile_side = tile;
                 let charge = self.end_raster_work(content, work);
                 left_out_at = charge.left_out_at();
-                // A draft silhouette around a pattern tile kept at stored quality, or grey, is not
-                // what later drafts draw: its shadow is not kept for later frames.
-                let showed_still = crate::pattern::stills_in_draft() != stills;
                 let failed = crate::paint::DecodeFailures::since(decoded);
                 let image_left_out = self.image_left_out.unwrap_or(false) || crate::pattern::images_left_out() > pattern_images_left_out;
                 self.image_left_out = outer_image_left_out.map(|outer| outer || image_left_out);
@@ -407,6 +426,7 @@ impl Renderer {
                     moved,
                     failed,
                     lobe_fallback,
+                    nesting,
                     rasterize_band_fallbacks: rasterize_band_fallbacks().wrapping_sub(band_fallbacks),
                     band_request,
                     charge,
@@ -418,19 +438,18 @@ impl Renderer {
                 let band_work_fallback = band_work_fallbacks() != work_fallbacks;
                 // A cancelled export drew part of the silhouette: it is not kept for later frames.
                 if !vectorcraft_doc::cancel::is_cancelled()
-                    && !showed_still
                     && !band_work_fallback
                     && matches!(self.rasterize_band, None | Some(crate::RasterizeBand::Drawing))
                 {
                     self.shadows.insert(key, entry);
                     self.trim_fx_rasters(FX_RASTER_BUDGET);
                 }
-                (image, x0, y0, scale, moved, cropped, showed_still, band_work_fallback)
+                (image, x0, y0, scale, moved, cropped, nesting, band_work_fallback)
             }
         };
         self.stats.view_sized += usize::from(cropped.is_some() || scale != 1.0);
         let at = Affine::translate((x, y)) * Affine::scale(scale);
-        Some(Shadow { image, at, mode, moved, cropped, showed_still, band_work_fallback, left_out_at })
+        Some(Shadow { image, at, mode, moved, cropped, nesting, band_work_fallback, left_out_at })
     }
 
     /// Draw shadow raster `s` through `to`, from the view the raster was made for to the one `ctx`
@@ -438,7 +457,7 @@ impl Renderer {
     /// pass per shadow. A full-size raster drawn as made sits on whole pixels, so the cheapest
     /// sampler is exact.
     fn draw_shadow(&mut self, ctx: &mut RenderContext, s: &Shadow, to: Affine) {
-        crate::pattern::note_still_in_draft(s.showed_still);
+        s.nesting.note();
         note_band_work_fallback(s.band_work_fallback);
         let (w, h) = (s.image.width() as f64, s.image.height() as f64);
         let at = to * s.at;
@@ -649,7 +668,7 @@ impl Renderer {
         if !f.opts.outline
             && let Some(stage) = self.rasterize_stage_of(f, n, self.fx_owner.as_ref().filter(|o| std::ptr::eq(&***o, n)).cloned())
         {
-            return self.draw_staged(ctx, f, stage, bp, rule);
+            return self.draw_staged(ctx, f, stage, Some((bp, rule)));
         }
         // The node `draw_arc` is drawing gets its geometry from the cache: `bp` is its own path,
         // made from the node alone, so the effects give the same result every frame while the
@@ -741,24 +760,23 @@ impl Renderer {
         Some((stage, maps, true))
     }
 
-    /// Draw `stage`, the node a path's Rasterize image is made from ([`rasterize_stage`]), through
+    /// Draw `stage`, the node an object's Rasterize image is made from ([`rasterize_stage`]), through
     /// each of `maps`, the Transform effects after that Rasterize effect, the lowest first: its art
     /// and its image, on the image's own pixel grid, move with each map. A map that flattens the
-    /// art leaves nothing to draw. `bp` is the path's own path; with `kept`, `stage` is kept across
-    /// frames and so are the geometry and rasters drawn for it. With more than one map, the image
-    /// is made once for all of them ([`Kept::for_placements`]), and so are the images placed in it
-    /// that charge no symbols and no band pixels, outside Rasterize bands ([`PlacedImages`]); each
-    /// placement keeps its own rasters in its own cache slots. The painted bounds of `stage`, and
-    /// what is made of one that is not kept, are made once for all of them too ([`StagePlaces`]).
-    /// Drawn inside the placements of another image, a kept `stage` has its painted bounds taken
-    /// once for all of those as well.
+    /// art leaves nothing to draw. `shape` is a path's own path with its fill rule, and `None` for
+    /// type and images; with `kept`, `stage` is kept across frames and so are the geometry and
+    /// rasters drawn for it. With more than one map, the image is made once for all of them
+    /// ([`Kept::for_placements`]), and so are the images placed in it that charge no symbols and no
+    /// band pixels, outside Rasterize bands ([`PlacedImages`]); each placement keeps its own rasters
+    /// in its own cache slots. The painted bounds of `stage`, and what is made of one that is not
+    /// kept, are made once for all of them too ([`StagePlaces`]). Drawn inside the placements of
+    /// another image, a kept `stage` has its painted bounds taken once for all of those as well.
     fn draw_staged(
         &mut self,
         ctx: &mut RenderContext,
         f: &Frame,
         (stage, maps, kept): (Arc<Node>, Arc<[Affine]>, bool),
-        bp: &BezPath,
-        rule: FillRule,
+        shape: Option<(&BezPath, FillRule)>,
     ) {
         let around = self.fx_placed.take();
         let images = around.or_else(|| (maps.len() > 1).then(PlacedImages::default));
@@ -788,7 +806,10 @@ impl Renderer {
             self.fx_place = place.wrapping_mul(maps.len()).wrapping_add(k);
             self.fx_placement = shared.clone();
             self.fx_placed = placed.clone();
-            self.draw_shape_fx(ctx, &fr, &stage, bp, rule);
+            match shape {
+                Some((bp, rule)) => self.draw_shape_fx(ctx, &fr, &stage, bp, rule),
+                None => self.draw_staged_art(ctx, &fr, &stage, kept),
+            }
             self.fx_placement = None;
             self.fx_placed = None;
             self.fx_owner = outer;
@@ -797,6 +818,30 @@ impl Renderer {
         self.fx_places = outer_places;
         if let Some(images) = images {
             images.drop_unshared(colors, self.rasterize_band.is_some());
+        }
+    }
+
+    /// Draw type or an image `a` with its Rasterize image in the places that the Transform effects
+    /// after it put it in. `false`, with nothing drawn, when no Transform effect places an image of
+    /// `a` ([`rasterize_stage`]), and for any other object. With `cache`, `a` is held in its
+    /// document.
+    fn draw_staged_object(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>, cache: bool) -> bool {
+        if !stages_art(a) {
+            return false;
+        }
+        let Some(stage) = self.rasterize_stage_of(f, a, cache.then(|| a.clone())) else { return false };
+        self.draw_staged(ctx, f, stage, None);
+        true
+    }
+
+    /// Draw `stage`, type or an image that a Rasterize image is made of, in one of the places of that
+    /// image ([`Self::draw_staged`]): its art with its raster effects, or the images that earlier
+    /// Transform effects place in it with the raster effects around them
+    /// ([`effects::placed_image_group`]). With `kept`, `stage` is kept across frames.
+    fn draw_staged_art(&mut self, ctx: &mut RenderContext, f: &Frame, stage: &Arc<Node>, kept: bool) {
+        match self.placed_group_of(stage, kept.then(|| stage.clone())) {
+            Some((group, kept)) => self.draw_placed_group(ctx, f, &group, kept),
+            None => self.draw_fx_group(ctx, f, stage, kept, FxDraw::Stage),
         }
     }
 
@@ -829,14 +874,14 @@ impl Renderer {
         Some((group, true))
     }
 
-    /// Draw `group`, a path's Rasterize image in the places the Transform effects after it put it,
+    /// Draw `group`, an object's Rasterize image in the places the Transform effects after it put it,
     /// with the raster effects listed after those ([`effects::placed_image_group`]) painted around
-    /// all of them, inside the transparency group of the path. With `kept`, `group` is kept across
+    /// all of them, inside the transparency group of the object. With `kept`, `group` is kept across
     /// frames and so are the rasters drawn for it. The image that a Rasterize effect of the group
     /// makes, and the images placed in it, are the ones that the placements of the group share
     /// ([`Self::draw_staged`]).
     fn draw_placed_group(&mut self, ctx: &mut RenderContext, f: &Frame, group: &Arc<Node>, kept: bool) {
-        self.draw_fx_group(ctx, f, group, kept, true);
+        self.draw_fx_group(ctx, f, group, kept, FxDraw::Group);
     }
 
     /// The reach and the [`drawn_bounds`] of `group` ([`effects::placed_image_group`]) without its
@@ -1047,20 +1092,27 @@ impl Renderer {
             && let Some(stage) = self.rasterize_stage_of(f, a, cache.then(|| a.clone()))
             && let Some(bp) = node_bezpath(a)
         {
-            return self.draw_staged(ctx, f, stage, &bp, *rule);
+            return self.draw_staged(ctx, f, stage, Some((&bp, *rule)));
         }
-        self.draw_fx_group(ctx, f, a, cache, false);
+        if !f.opts.outline && self.draw_staged_object(ctx, f, a, cache) {
+            return;
+        }
+        self.draw_fx_group(ctx, f, a, cache, FxDraw::Object);
     }
 
-    /// The art of `a` and the raster effects around it ([`Self::draw_object_fx_art`]). With `placed`,
-    /// `a` is a [`effects::placed_image_group`].
-    fn draw_fx_group(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>, cache: bool, placed: bool) {
-        // One of several placements of the image that a group's Rasterize effect makes
-        // ([`Self::draw_placed_group`]). What the group holds is not one of them, but holds the
-        // images that they share.
+    /// The art of `a` and the raster effects around it ([`Self::draw_object_fx_art`]). `draws` tells
+    /// what `a` is.
+    fn draw_fx_group(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>, cache: bool, draws: FxDraw) {
+        // One of several placements of the image that the Rasterize effect of a group, of type or of
+        // an image makes ([`Self::draw_placed_group`], [`Self::draw_staged_art`]). What a group holds
+        // is not one of them, but holds the images that they share.
         let (image, inside) = (self.fx_placement.take(), self.fx_placed.take());
-        let images = placed.then_some(GroupImages { image, inside });
-        let places = self.fx_places.clone().filter(|p| p.holds(a));
+        let images = match draws {
+            FxDraw::Object => None,
+            FxDraw::Stage => Some(GroupImages { image, inside: None, group: false }),
+            FxDraw::Group => Some(GroupImages { image, inside, group: true }),
+        };
+        let places = self.fx_places.clone().filter(|p| p.holds(a) || p.is_unkept_stage(a));
         let art = match &places {
             Some(places) => places.shared_art(|| self.group_art(f, a, cache)),
             None => self.group_art(f, a, cache),
@@ -1118,7 +1170,8 @@ impl Renderer {
     }
 
     /// Draws `art`, what [`Self::draw_fx_group`] made of `a`, with the object's raster effects. With
-    /// `placed`, `a` is a [`effects::placed_image_group`].
+    /// `placed`, `a` is a [`effects::placed_image_group`], or type or an image in one of the places of
+    /// its image.
     fn draw_made_fx_art(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>, cache: bool, art: &Arc<Node>, placed: Option<GroupImages>) {
         // Restore COLR foregrounds from source paints after the same live adjustments,
         // including adjustments inherited from a containing group or symbol instance.
@@ -1158,12 +1211,13 @@ impl Renderer {
             .any(|x| matches!(x, RasterFx::Feather { .. } | RasterFx::InnerGlow { .. }) || matches!(x, RasterFx::Rasterize(r) if r.clipping_mask));
         // Around the images that a [`effects::placed_image_group`] places, they clip to the outline
         // of those images.
-        let measured = placed.is_some().then(|| self.placed_reach(f.symbols, a, cache, clipped));
+        let group = placed.as_ref().is_some_and(|images| images.group);
+        let measured = group.then(|| self.placed_reach(f.symbols, a, cache, clipped));
         let (reach, outline) = match &measured {
             Some((reach, _, outline)) => (*reach, outline.clone()),
             None => (cull_bounds(f.symbols, art), None),
         };
-        let GroupImages { image, inside } = placed.unwrap_or_default();
+        let GroupImages { image, inside, .. } = placed.unwrap_or_default();
         match reach {
             Some(reach) if !f.opts.outline && !rfx.is_empty() => {
                 let region = outline.or_else(|| clipped.then(|| self.clip_of(art)).flatten());
@@ -1190,7 +1244,7 @@ impl Renderer {
                         None if rasterizes && holds_view_items(f.symbols, a, ViewItems::EXPORT) => {
                             self.shown_bounds_with_brush_art(f, a, art, undrawn, cache)
                         }
-                        None => rasterizes.then(|| self.rasterize_bounds(f, a, None, cache)).flatten(),
+                        None => rasterizes.then(|| self.image_bounds(f, a, cache)).flatten(),
                     }
                 };
                 // A symbol's art can change while the instance doesn't: no cached shadows.
@@ -1309,7 +1363,6 @@ impl Renderer {
             self.measured_bytes = self.measured_bytes.saturating_sub(crate::lru::node_bytes(&m.1));
             (m.1, m.2, m.3)
         });
-        let stills = crate::pattern::stills_in_draft();
         let (art, warnings) = match measured {
             Some((art, was, warnings)) => {
                 let now = match &found {
@@ -1325,9 +1378,7 @@ impl Renderer {
             }
             None => FxArtWarnings::capture(|| self.make_fx_art(symbols, a)),
         };
-        // Art made around a pattern tile kept at stored quality, or grey, in a draft (Vector
-        // Halftone's dots) is not what later drafts make: it is not kept.
-        if cache && crate::pattern::stills_in_draft() == stills {
+        if cache {
             let bytes = crate::lru::node_bytes(&art);
             self.fx_arts.insert(key, (a.clone(), art.clone(), found, warnings), bytes, self.stamp);
         }
@@ -1358,16 +1409,14 @@ impl Renderer {
             warnings.replay();
             return art.clone();
         }
-        let stills = crate::pattern::stills_in_draft();
         let (art, warnings) = FxArtWarnings::capture(|| self.make_fx_art(symbols, a));
         // Art held for an object before (made from what it read then) gives way.
         if let Some(old) = self.measured.remove(&key) {
             self.measured_bytes = self.measured_bytes.saturating_sub(crate::lru::node_bytes(&old.1));
         }
         let bytes = crate::lru::node_bytes(&art);
-        // Within a budget: past it, what is measured is made again to draw it. Art made around a
-        // pattern tile kept at stored quality in a draft is made again too ([`Self::fx_art`]).
-        if self.measured_bytes + bytes <= self.measured_budget && crate::pattern::stills_in_draft() == stills {
+        // Within a budget: past it, what is measured is made again to draw it.
+        if self.measured_bytes + bytes <= self.measured_budget {
             self.measured_bytes += bytes;
             self.measured.insert(key, (a.clone(), art.clone(), now, warnings));
         }
@@ -1375,9 +1424,10 @@ impl Renderer {
     }
 
     /// The raster effects drawn around `art`, art [`Self::fx_art`] made with one of its object's
-    /// Transform effects left out ([`Renderer::drawn_effects`]); `None` for any other art, which
+    /// Transform effects left out, or of a 3D effect whose copies carry the object's raster effects
+    /// ([`effects::finish_solids`], [`Renderer::drawn_effects`]); `None` for any other art, which
     /// has its object's own ([`effects::outer_effects`]).
-    fn effects_around(&self, art: &Arc<Node>) -> Option<&[vectorcraft_doc::Effect]> {
+    pub(crate) fn effects_around(&self, art: &Arc<Node>) -> Option<&[vectorcraft_doc::Effect]> {
         let (held, drawn) = self.drawn_effects.get(&(Arc::as_ptr(art) as usize))?;
         std::ptr::eq(held.as_ptr(), Arc::as_ptr(art)).then_some(drawn.as_slice())
     }
@@ -1430,6 +1480,15 @@ impl Renderer {
         b
     }
 
+    /// The bounds of the Rasterize image of `a` ([`Self::rasterize_bounds`]), measured once for all the
+    /// places of a stage that is not kept across frames ([`Self::draw_staged`]).
+    fn image_bounds(&mut self, f: &Frame, a: &Arc<Node>, cache: bool) -> Option<Rect> {
+        match self.places_of(a) {
+            Some(places) => *places.painted.get_or_init(|| rasterize_bounds(f.symbols, a)),
+            None => self.rasterize_bounds(f, a, None, cache),
+        }
+    }
+
     /// [`Self::shown_bounds`] of `a` with the brush art of the objects in it, which the bounds of the
     /// art of a 3D effect hold already.
     fn shown_bounds_with_brush_art(&mut self, f: &Frame, a: &Arc<Node>, art: &Arc<Node>, items: ViewItems, cache: bool) -> Option<Rect> {
@@ -1459,7 +1518,12 @@ impl Renderer {
         {
             self.shown_measured += 1;
         }
-        let b = if self.holds_three_d_art(art) { three_d_art_bounds_without(symbols, art, items) } else { drawn_bounds_without(symbols, a, items) };
+        let b = if self.holds_three_d_art(art) {
+            three_d_art_bounds_without(symbols, art, items)
+        } else {
+            // The image is as large as this box: see [`rasterize_bounds`].
+            drawn_bounds_without(&symbols.unmeasured(), a, items)
+        };
         if cache {
             if self.shown_bounds.len() >= (2 * self.shown_kept).max(1024) {
                 self.shown_bounds.retain(|_, e| e.0.strong_count() > 0);
@@ -1500,6 +1564,11 @@ impl Renderer {
     fn make_fx_art(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>) -> Arc<Node> {
         #[cfg(test)]
         FX_ARTS_MADE.set(FX_ARTS_MADE.get() + 1);
+        effects::drawing_three_d_members(self.three_d_draft, || self.built_fx_art(symbols, a))
+    }
+
+    /// [`Self::make_fx_art`], with the 3D art of a group's members as it is drawn.
+    fn built_fx_art(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>) -> Arc<Node> {
         let placed = crate::placed_document::shown_resources(symbols, a);
         let placed_symbols = placed.as_deref().map(|d| d.symbol_boxes().quick());
         let symbols = placed_symbols.as_ref().unwrap_or(symbols);
@@ -1541,7 +1610,7 @@ impl Renderer {
             },
         };
         let has_three_d = effects::has_revolve(a) || effects::has_solid(a);
-        let mut art = if has_three_d { effects::evaluate_container(Some(doc), &art).unwrap_or(art) } else { art };
+        let (mut art, around) = if has_three_d { effects::finish_solids(Some(doc), art) } else { (art, None) };
         // A 3D effect on a fill or stroke that built nothing (Revolve after Roughen, a solid too
         // complex) draws the item as without it: left in the art, it would draw the art as an
         // object with effects again, and that art again, without end.
@@ -1560,10 +1629,10 @@ impl Renderer {
             effects::pin_transforms(&mut art);
         }
         // Its raster effects are drawn around it; kept here when they are not its object's own.
-        let drawn = match effects::drawn_outer_effects(a, &art) {
+        let drawn = around.or_else(|| match effects::drawn_outer_effects(a, &art) {
             std::borrow::Cow::Owned(drawn) => Some(drawn),
             std::borrow::Cow::Borrowed(_) => None,
-        };
+        });
         art.appearance.effects.retain(|e| path && effects::is_geometry(&e.id));
         let mut art = art.with_mask(None);
         art.opacity = 1.0;
@@ -1896,9 +1965,10 @@ impl Renderer {
             paint(self, ctx, f);
         }
         // Above the content: inner glows, clipped to its outline. An image's glow follows its
-        // visible pixels, not its frame (#5308), as does that of brush art that is not only paths.
+        // visible pixels, not its frame (#5308), in the places of its Rasterize image as well, as does
+        // that of brush art that is not only paths.
         let Some((g, rule)) = content.outline else { return };
-        let pixels = content.loose || matches!(content.node.kind, NodeKind::Image(_));
+        let pixels = content.loose || paints_image(content.node);
         // Brush art casts its glow at full opacity, as the outline of paths does.
         let solid = content.loose.then(|| crate::RenderOptions { coverage_opacity: true, ..f.opts.clone() });
         for fx in rfx {
