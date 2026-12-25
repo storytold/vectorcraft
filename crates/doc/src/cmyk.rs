@@ -1925,6 +1925,16 @@ mod tests {
         assert_eq!([r0, g0, b0], [r1, g1, b1], "both pixels have the new color");
     }
 
+    /// A CMYK image with alpha is already CMYK, so a conversion to CMYK leaves it as it is.
+    #[test]
+    fn converting_an_alpha_cmyk_tiff_to_cmyk_leaves_it_as_it_is() {
+        use vectorcraft_color::cms;
+
+        let b = ImageBlob::new("image/tiff", extras_tiff::<Cmyk6x8>(&[2, 0], &[0, 255, 0, 0, 128, 11]));
+        assert!(!b.is_cmyk(), "the color type names the alpha");
+        assert!(b.convert_to_cmyk(false, |c| c.in_model(cms::Model::Cmyk)).is_ok_and(|new| new.is_none()));
+    }
+
     fn assert_alpha_cmyk_recolor_uses_enabled_profile<C: tiff::encoder::colortype::ColorType>(
         extra: &[u16],
         samples: &[C::Inner],

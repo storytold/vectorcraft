@@ -6883,6 +6883,11 @@ lighting	Light	光源
 	Artboard {n} of {total}	工作區域 {n} / {total}
 	File {n} of {total}	檔案 {n} / {total}
 	Encoding and writing the file…	正在編碼並寫入檔案…
+@msg	Opening {name}	正在開啟 {name}
+@msg	Converting {name}	正在轉換 {name}
+	Reading the file…	正在讀取檔案…
+	Page {n} of {total}	頁面 {n} / {total}
+@plural	{n} more file waiting|{n} more files waiting	另有 {n} 個檔案等待中
 @plural	{n} more export waiting|{n} more exports waiting	另有 {n} 個匯出等待中
 	Continue in Background	在背景繼續
 	Cancel Export	取消匯出
