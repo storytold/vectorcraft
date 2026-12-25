@@ -176,13 +176,7 @@ pub fn reach_past_art(art: &Node, overrides: &[SymbolOverride], xf: Affine, reac
 /// [`reach_past_art`] for an instance that scales the strokes of the art by `strokes`
 /// ([`Node::art_stroke_scale`]). The box of an instance that scales them is that of the art with the
 /// overrides and the scaled strokes, so the reach is measured past that box alone.
-pub fn reach_past_scaled_art(
-    art: &Node,
-    overrides: &[SymbolOverride],
-    strokes: f64,
-    xf: Affine,
-    reach: impl Fn(&Node, &[&Node]) -> f64,
-) -> f64 {
+pub fn reach_past_scaled_art(art: &Node, overrides: &[SymbolOverride], strokes: f64, xf: Affine, reach: impl Fn(&Node, &[&Node]) -> f64) -> f64 {
     if strokes == 1.0 {
         return reach_past_art(art, overrides, xf, reach);
     }
