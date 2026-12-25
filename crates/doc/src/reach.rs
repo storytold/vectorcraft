@@ -3268,8 +3268,9 @@ mod tests {
             for (end, step) in [(0.0, -1.0), (200.0, 1.0)] {
                 for (i, j) in (-4..16_i32).flat_map(|i| (-14..15_i32).map(move |j| (i, j))) {
                     let p = Point::new(end + step * 1.7 * f64::from(i), 1.9 * f64::from(j) + 0.3);
-                    // Leave out points too close to the edge for the flattened outline to tell.
-                    if craft_geom::hit::stroke_contains(&drawn, 0.0, 0.2, p) {
+                    // Leave out points near the edge: the curves fitted through the outline's points round
+                    // the corner where a side meets its cap.
+                    if craft_geom::hit::stroke_contains(&drawn, 0.0, 0.6, p) {
                         continue;
                     }
                     let inside = fill_contains(&drawn, FillRule::NonZero, p);
