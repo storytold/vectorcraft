@@ -92,7 +92,7 @@ pub(super) fn separation_ink(vals: &[V], names: &mut Names) -> Option<(Paint, Op
         return None;
     }
     let color = super::mesh::ink(a, names)?;
-    let name = names.text(name)?;
+    let name = names.swatch(name)?;
     if name == "None" {
         return None;
     }
@@ -147,7 +147,7 @@ fn named(vals: &[V], rgb: Option<bool>, names: &mut Names) -> Option<(Paint, Opt
         let [c, m, y, k] = before.get(from..from + 4)? else { return None };
         Color::cmyk(unit(*c), unit(*m), unit(*y), unit(*k))
     };
-    let name = names.text(name)?;
+    let name = names.swatch(name)?;
     let paint = Paint::Solid { color: color.tinted(tint), swatch: Some(name.clone()), tint };
     Some((paint, Some(Named { name, color, tint, spot: true })))
 }
@@ -275,9 +275,8 @@ pub(super) struct ColorNames {
     /// The colors of each section of brush art, by the art's name, with the section's number.
     brush_art: HashMap<String, (usize, Inks)>,
     brush_sections: usize,
-    /// The names of the art the brushes read so far use, and how many brushes those are.
-    used_brush_art: HashSet<String>,
-    brushes: usize,
+    /// The brushes read so far.
+    brushes: Vec<super::brush::BrushDraft>,
     /// The colors are collected, not the names.
     collect_inks: bool,
     /// The head of a pattern or a symbol comes next.
@@ -366,23 +365,16 @@ impl ColorNames {
         self.def = None;
     }
 
-    /// Keep the art names from a brush object the reader can parse.
+    /// Keep the brush of an object the reader can parse.
     pub fn plugin_object(&mut self, section: &[u8]) {
-        use super::brush::{self, DraftKind};
-        if !self.decoder.cmyk || self.brushes >= brush::MAX_BRUSHES {
+        use super::brush;
+        if !self.decoder.cmyk || self.brushes.len() >= brush::MAX_BRUSHES {
             return;
         }
         let Some((kind, Some(name), params)) = brush::plugin_strings(section, &self.decoder) else { return };
         let Some(tool) = brush::tool(&kind) else { return };
         let Ok(draft) = brush::parse_tool_object(tool, &self.decoder.quiet(&name), &params) else { return };
-        self.brushes += 1;
-        match draft.kind {
-            DraftKind::Scatter { art, .. } | DraftKind::Art { art, .. } => {
-                self.used_brush_art.insert(art);
-            }
-            // Pattern brushes aren't kept.
-            _ => {}
-        }
+        self.brushes.push(draft);
     }
 
     /// The document is CMYK or not (`%AI9_ColorModel`).
@@ -394,7 +386,18 @@ impl ColorNames {
     /// take: a name's swatch in `palette`, else the color found here.
     pub fn into_names(mut self, palette: &super::palette::Palette) -> Names {
         self.end_brush_art();
-        let mut sections: Vec<_> = self.brush_art.into_iter().filter(|(name, _)| self.used_brush_art.contains(name)).map(|(_, art)| art).collect();
+        // As [`super::brush::kept_brushes`] takes them, the Pattern brushes after the others: not one whose
+        // tiles aren't all known, that names art the file doesn't hold or named as one before it.
+        let (pattern, others): (Vec<_>, Vec<_>) = self.brushes.iter().partition(|b| matches!(b.kind, super::brush::DraftKind::Pattern { .. }));
+        let (mut kept, mut used) = (HashSet::new(), HashSet::new());
+        for b in others.into_iter().chain(pattern) {
+            if let Some(art) = b.kind.copies().filter(|art| art.iter().all(|name| self.brush_art.contains_key(*name)))
+                && kept.insert(b.name.as_str())
+            {
+                used.extend(art);
+            }
+        }
+        let mut sections: Vec<_> = self.brush_art.into_iter().filter(|(name, _)| used.contains(name.as_str())).map(|(_, art)| art).collect();
         sections.sort_by_key(|(place, _)| *place);
         for (name, (color, rank)) in sections.into_iter().flat_map(|(_, inks)| inks) {
             keep_ink(&mut self.inks, &name, color, rank);

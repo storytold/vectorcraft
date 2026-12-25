@@ -94,8 +94,8 @@ fn family_names(d: &Document) -> Result<BTreeSet<String>> {
         }
         Ok(())
     })?;
-    for style in view.char_styles.iter_mut().chain(view.para_styles.iter_mut()) {
-        if let Some(Value::String(family)) = style.attrs.get_mut("font_family") {
+    for attrs in view.char_styles.iter_mut().chain(view.para_styles.iter_mut()).flat_map(|style| [&mut style.attrs, &mut style.char_attrs]) {
+        if let Some(Value::String(family)) = attrs.get_mut("font_family") {
             note(family);
         }
     }

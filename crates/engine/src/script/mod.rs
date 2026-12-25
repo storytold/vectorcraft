@@ -197,6 +197,8 @@ pub fn refused_to_scripts(id: &str) -> bool {
         "text.findFontFiles",
         "text.rescanFonts",
         "text.useDocumentFonts",
+        "document.installFont",
+        "document.removeInstalledFont",
         "links.findFiles",
         "file.place.queue",
         "color.loadProfile",
@@ -610,19 +612,20 @@ impl Choices {
 /// The preferences after a run: `current`, the session's, which the app may have changed while the
 /// run went on, with each preference the run changed from `start` set to the run's value. A
 /// preference the run emptied, which is then left out of the saved form, is left out of the result.
-/// The values scripts store with `app.preferences` are merged the same way one key at a time.
+/// The values scripts store with `app.preferences` are merged the same way one key at a time, and the
+/// perspective grid presets the run imported are added to the saved ones.
 fn merged_prefs(start: &crate::Prefs, run: &crate::Prefs, current: &crate::Prefs) -> crate::Prefs {
-    const SCRIPT_KEYS: &str = "scriptPreferences";
+    const MERGED_BELOW: [&str; 2] = ["scriptPreferences", "perspectivePresets"];
     let (Ok(Value::Object(start_json)), Ok(Value::Object(run_json)), Ok(Value::Object(mut out))) =
         (serde_json::to_value(start), serde_json::to_value(run), serde_json::to_value(current))
     else {
         return current.clone();
     };
-    for key in start_json.keys().filter(|k| *k != SCRIPT_KEYS && !run_json.contains_key(*k)) {
+    for key in start_json.keys().filter(|k| !MERGED_BELOW.contains(&k.as_str()) && !run_json.contains_key(*k)) {
         out.remove(key);
     }
     for (key, value) in run_json {
-        if key != SCRIPT_KEYS && start_json.get(&key) != Some(&value) {
+        if !MERGED_BELOW.contains(&key.as_str()) && start_json.get(&key) != Some(&value) {
             out.insert(key, value);
         }
     }
@@ -636,6 +639,7 @@ fn merged_prefs(start: &crate::Prefs, run: &crate::Prefs, current: &crate::Prefs
             script.insert(key.clone(), value.clone());
         }
     }
+    cmd::perspgrid::merge_run_presets(&start.perspective_presets, &run.perspective_presets, &mut merged.perspective_presets);
     merged
 }
 
@@ -1329,10 +1333,25 @@ struct Job {
     /// The documents open when the run began, by [`DocState::uid`].
     start_uids: Vec<u64>,
     name: String,
-    /// The file-access scope `script.run` came in, which every slice runs in.
+    /// The file-access scope `script.run` came in, which every slice runs in, narrowed by each answer ([`Job::answered`]).
     scope: crate::file_access::ScopeHandle,
     /// The script has ended, and the run waits for the person's growth answer before it is kept.
     finished: bool,
+}
+
+impl Job {
+    /// Holds the rest of the run to the file access of the caller that answers what the run waits at as well: a script
+    /// that a person started goes on inside the automation roots once a control request answers its dialog. The files it
+    /// has open are held to them too.
+    fn answered(&mut self) {
+        self.scope = self.scope.clone().within_current();
+        let written = self.scope.clone().run(|| {
+            let mut disk = self.host.disk.borrow_mut();
+            disk.hold_to_roots();
+            disk.take_written()
+        });
+        self.host.note_written(written);
+    }
 }
 
 /// The `Data` for a JSON value, within `limits`. When it does not fit, the error is the place in
@@ -1669,7 +1688,8 @@ pub(crate) type StyleLists =
 /// ([`note_style_lists`]): each open document's lists as the last step left them, the styles a step
 /// removed or renamed (a document's uid, whether it is a paragraph style, and the name), and the
 /// documents a step reverted. It also holds each open document as the last step left it, and the
-/// swatches, symbols, graphic styles and brushes a step removed or renamed.
+/// swatches, symbols, graphic styles and brushes a step removed or renamed, and the gradient
+/// swatches whose stops it changed.
 #[derive(Clone, Default)]
 pub(crate) struct StyleTrail {
     lists: Vec<StyleLists>,
@@ -1678,7 +1698,11 @@ pub(crate) struct StyleTrail {
     /// Whether the run holds resource objects, so that the steps note what they remove.
     watch_resources: bool,
     docs: Vec<(u64, Arc<crate::Document>)>,
-    pub(in crate::script) resources_gone: std::collections::HashSet<(u64, dom::ResourceKind, String)>,
+    /// Whether the step now running is a `swatch.merge`, an undo or a redo, which can end the link of
+    /// a gradient stop in another way than by removing the swatch it names. Taken by
+    /// [`note_resources`].
+    pub(crate) relinked: bool,
+    pub(in crate::script) resources_gone: std::collections::HashSet<(u64, dom::ResourceGone, String)>,
     /// The resource names the steps compared, charged to the run with the check that follows.
     pub(crate) resources_scanned: u64,
 }
@@ -1727,10 +1751,12 @@ pub(crate) fn note_style_lists(s: &mut Session) {
 }
 
 /// After a step of a batch a script runs, and after each command it runs: notes the swatches,
-/// symbols, styles and brushes the documents no longer have, when the run holds objects for them
-/// ([`dom::after_kept_command`]). A document the trail already compared is not compared again.
+/// symbols, styles and brushes the documents no longer have, and the gradient swatches whose stops
+/// changed, when the run holds objects for them ([`dom::after_kept_command`]). A document the trail
+/// already compared is not compared again.
 fn note_resources(s: &mut Session) {
     let trail = &mut s.script_style_trail;
+    let relinked = std::mem::take(&mut trail.relinked);
     if !trail.watch_resources {
         return;
     }
@@ -1741,10 +1767,10 @@ fn note_resources(s: &mut Session) {
             continue;
         };
         if !Arc::ptr_eq(&last.1, &st.doc) {
-            let (gone, scanned) = dom::resources_gone(&last.1, &st.doc);
+            let (gone, scanned) = dom::resources_gone(&last.1, &st.doc, relinked);
             trail.resources_scanned = trail.resources_scanned.saturating_add(scanned);
-            for (kind, name) in gone {
-                trail.resources_gone.insert((st.uid, kind, name));
+            for (what, name) in gone {
+                trail.resources_gone.insert((st.uid, what, name));
             }
             last.1 = st.doc.clone();
         }
@@ -2117,6 +2143,13 @@ impl Session {
         self.script_key.is_some() || !self.script_queue.is_empty()
     }
 
+    /// How many runs started in this session, which is the number of the run that started last. A
+    /// caller that waits for the run it started compares it, since another run replaces that run's
+    /// report ([`Self::script_report`]).
+    pub fn script_run_count(&self) -> u64 {
+        self.script_runs
+    }
+
     /// The named engine of the running script.
     fn running_engine(&self) -> Option<String> {
         self.script_key.as_ref().and_then(|k| with_job(k, |j| j.engine.clone())).flatten()
@@ -2324,6 +2357,9 @@ impl Session {
             if let Some(dialogs::OnYes::ExternalScriptWarningOff) = j.host.dialogs.take_approved() {
                 j.world.choices.prefs.show_external_script_warning = false;
             }
+            if given {
+                j.answered();
+            }
             given
         })
         .unwrap_or(false)
@@ -2352,7 +2388,12 @@ impl Session {
     /// waits, when nothing waits or the dialog cannot take the event ([`scriptui::check_event`]).
     pub fn script_window_answer(&mut self, event: UiEvent) -> std::result::Result<(), String> {
         let Some(k) = self.script_key.as_ref().filter(|_| !self.script_stop.is_set()) else { return Err("no script dialog waits".into()) };
-        with_job(k, |j| j.host.dialogs.window_answer(&mut j.realm, event)).unwrap_or_else(|| Err("no script dialog waits".into()))
+        with_job(k, |j| {
+            j.host.dialogs.window_answer(&mut j.realm, event)?;
+            j.answered();
+            Ok(())
+        })
+        .unwrap_or_else(|| Err("no script dialog waits".into()))
     }
 
     /// The file dialog (`File.openDialog`, `File.saveDialog`, `Folder.selectDialog` and the objects'
@@ -2376,9 +2417,18 @@ impl Session {
             if let Err(e) = j.realm.answer(data) {
                 j.host.disk.borrow_mut().failed = Some(e);
             }
+            j.answered();
             true
         })
         .unwrap_or(false)
+    }
+
+    /// Holds the rest of the running script to the file access of the caller as well, as an answer to its dialog does:
+    /// for an event that waits until the script can take it.
+    pub fn script_answer_queued(&mut self) {
+        if let Some(k) = &self.script_key {
+            with_job(k, Job::answered);
+        }
     }
 
     /// The name of the running script.
@@ -2395,6 +2445,7 @@ impl Session {
                     h.continues.set(h.continues.get() + 1);
                     h.allowance_objects.set(h.allowance_objects.get().saturating_add(growth_objects()));
                     h.allowance_bytes.set(h.allowance_bytes.get().saturating_add(growth_bytes()));
+                    j.answered();
                 }
             });
         }

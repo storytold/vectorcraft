@@ -497,6 +497,7 @@ fn show_windows(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
             // In an OS window of its own, a Copy or Cut that the window's labels copy nothing for runs on the art.
             if ui.ctx().viewport_id() != egui::ViewportId::ROOT {
                 crate::shortcuts::leave_to_labels(app, ui.ctx());
+                crate::panels::layers::end_on_press(app, ui.ctx());
             }
             // A press anywhere on the window, its title bar and tab included, makes its document current.
             pressed = pressed_on_layer(ui);
@@ -641,5 +642,7 @@ fn pressed_on_layer(ui: &egui::Ui) -> bool {
     at.is_some_and(|at| ui.ctx().layer_id_at(at) == Some(ui.layer_id()))
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod os_drag_tests;
 #[cfg(test)]
 mod tests;

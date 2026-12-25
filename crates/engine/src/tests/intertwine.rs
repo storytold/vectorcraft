@@ -8,6 +8,7 @@ use vectorcraft_render::Rendered;
 
 use super::previewbounds::{steady_live_inputs, with_steady_reads};
 use crate::tests_clip::{hit, id_of, render, select, session};
+use crate::tests_links::{Folder, write};
 use crate::*;
 
 /// Ring A (red, centre 35,50) and ring B (blue, centre 65,50), radius 25, 8 pt strokes, no fill:
@@ -583,6 +584,400 @@ fn layer_move_rejects_unsupported_intertwine_members_atomically() {
     assert_eq!(kids(&s, pg), [p, f]);
 }
 
+/// `command` is refused because it would put `what` in an Intertwine group, and changes nothing.
+fn refused(s: &mut Session, command: &str, params: Value, what: &str) {
+    let (before, undo) = (s.doc().unwrap().doc.clone(), undo_len(s));
+    let err = s.execute(command, &params).map(|r| format!("{command} {params} gave {r}")).unwrap_err();
+    assert!(err.to_string().contains(&format!("{what} can't be intertwined")), "{command} {params}: {err}");
+    assert!(s.doc().unwrap().doc == before, "{command} {params}: the document is as it was");
+    assert_eq!(undo_len(s), undo, "{command} {params}: no undo step");
+}
+
+/// A grid Repeat of a small square at (`x`, 0).
+fn repeat_at(s: &mut Session, x: f64) -> NodeId {
+    let tile = id_of(&s.execute("shape.rectangle", &json!({"x": x, "y": 0, "width": 4, "height": 4})).unwrap());
+    id_of(&s.execute("object.repeat.grid", &json!({"ids": [tile.0], "rows": 2, "cols": 2})).unwrap())
+}
+
+/// The rings and a group of one square made into an Intertwine group: (group, a, b, the square's group).
+fn intertwined_with_group(s: &mut Session) -> (NodeId, NodeId, NodeId, NodeId) {
+    let (a, b) = rings(s);
+    let p = id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 90, "width": 5, "height": 5})).unwrap());
+    select(s, &[p]);
+    let pg = id_of(&s.execute("object.group", &json!({})).unwrap());
+    select(s, &[a, b, pg]);
+    let g = id_of(&s.execute("object.intertwine.make", &json!({})).unwrap());
+    (g, a, b, pg)
+}
+
+/// Pasting puts art in an Intertwine group beside a selected member, or in the isolated group of a
+/// member, only when the Intertwine group can hold it.
+#[test]
+fn pasted_art_an_intertwine_group_cannot_hold_is_refused() {
+    let mut s = session();
+    let repeat = repeat_at(&mut s, 0.0);
+    let (g, a, b, pg) = intertwined_with_group(&mut s);
+    select(&mut s, &[repeat]);
+    s.execute("edit.copy", &json!({})).unwrap();
+    select(&mut s, &[b]);
+    refused(&mut s, "edit.pasteInFront", json!({}), "a Repeat");
+    refused(&mut s, "edit.pasteInBack", json!({}), "a Repeat");
+    s.execute("object.isolate", &json!({"id": pg.0})).unwrap();
+    for command in ["edit.paste", "edit.pasteInPlace", "edit.pasteOnAllArtboards"] {
+        refused(&mut s, command, json!({}), "a Repeat");
+    }
+    s.execute("object.exitIsolation", &json!({})).unwrap();
+    // Beside the Intertwine group the Repeat goes in, and a ring's copy goes in beside a member.
+    select(&mut s, &[g]);
+    s.execute("edit.pasteInFront", &json!({})).unwrap();
+    select(&mut s, &[a]);
+    s.execute("edit.copy", &json!({})).unwrap();
+    let pasted = NodeId(s.execute("edit.pasteInFront", &json!({})).unwrap()["ids"][0].as_u64().unwrap());
+    assert_eq!(kids(&s, g), [a, pasted, b, pg]);
+}
+
+/// New graphs, graph designs, and pattern and brush art go into the isolated group, which an
+/// Intertwine group can hold.
+#[test]
+fn new_art_an_intertwine_group_cannot_hold_is_refused_in_its_isolated_group() {
+    let mut s = session();
+    let repeat = repeat_at(&mut s, 0.0);
+    s.execute("object.pattern.make", &json!({"ids": [repeat.0], "name": "Tiles", "edit": false})).unwrap();
+    s.execute("brush.new", &json!({"type": "art", "name": "Band", "ids": [repeat.0]})).unwrap();
+    s.execute("graph.design", &json!({"new": "Marker", "ids": [repeat.0]})).unwrap();
+    let (_, _, _, pg) = intertwined_with_group(&mut s);
+    s.execute("object.isolate", &json!({"id": pg.0})).unwrap();
+    let graph = json!({"type": "column", "x": 10, "y": 10, "width": 50, "height": 50});
+    refused(&mut s, "graph.create", graph.clone(), "a graph");
+    refused(&mut s, "graph.design", json!({"paste": "Marker"}), "a Repeat");
+    refused(&mut s, "pattern.placeArt", json!({"name": "Tiles"}), "a Repeat");
+    refused(&mut s, "brush.placeArt", json!({"name": "Band"}), "a Repeat");
+    s.execute("object.exitIsolation", &json!({})).unwrap();
+    s.execute("graph.create", &graph).unwrap();
+}
+
+/// A member made into art that an Intertwine group can't hold is refused.
+#[test]
+fn members_are_not_made_into_repeats_or_live_paint_groups() {
+    let mut s = session();
+    let (g, a, b) = intertwined(&mut s);
+    for command in ["object.repeat.grid", "object.repeat.radial", "object.repeat.mirror"] {
+        refused(&mut s, command, json!({"ids": [b.0]}), "a Repeat");
+    }
+    refused(&mut s, "object.repeater.make", json!({"ids": [a.0, b.0]}), "a Repeat");
+    refused(&mut s, "livePaint.make", json!({"ids": [a.0]}), "a Live Paint group");
+    // The Intertwine group itself can be repeated.
+    s.execute("object.repeat.grid", &json!({"ids": [g.0]})).unwrap();
+}
+
+/// Commands that wrap several objects put the result where the topmost one was. With a member on
+/// top, that is in the Intertwine group.
+#[test]
+fn wrapping_a_member_with_an_object_its_intertwine_group_cannot_hold_is_refused() {
+    let mut s = session();
+    let repeat = repeat_at(&mut s, 0.0);
+    let grouped = repeat_at(&mut s, 20.0);
+    select(&mut s, &[grouped]);
+    let group = id_of(&s.execute("object.group", &json!({})).unwrap());
+    let (_, a, b) = intertwined(&mut s);
+    select(&mut s, &[repeat, b]);
+    for (command, params) in [
+        ("object.group", json!({})),
+        ("object.clippingMask.make", json!({})),
+        ("object.blend.make", json!({})),
+        ("object.envelope.makeWithWarp", json!({})),
+        ("object.envelope.makeWithMesh", json!({})),
+        ("object.stepAndRepeat", json!({"columns": 2})),
+        ("effect.apply", json!({"effect": "pathfinder.add"})),
+    ] {
+        refused(&mut s, command, params, "a Repeat");
+    }
+    select(&mut s, &[group, b]);
+    refused(&mut s, "object.compoundShape.make", json!({}), "a Repeat");
+    // The top object is the mask or the envelope's shape, and the others are wrapped.
+    select(&mut s, &[repeat, a, b]);
+    refused(&mut s, "object.envelope.makeWithTopObject", json!({}), "a Repeat");
+    refused(&mut s, "transparency.makeOpacityMask", json!({}), "a Repeat");
+}
+
+/// Make Blend takes the keys of a blend among the objects as its own. A Repeat among those keys goes
+/// in the Intertwine group with them.
+#[test]
+fn a_blend_with_a_key_an_intertwine_group_cannot_hold_is_not_taken_into_a_members_blend() {
+    let mut s = session();
+    let repeat = repeat_at(&mut s, 0.0);
+    let square = id_of(&s.execute("shape.rectangle", &json!({"x": 20, "y": 0, "width": 4, "height": 4})).unwrap());
+    let blend = id_of(&s.execute("object.blend.make", &json!({"ids": [repeat.0, square.0]})).unwrap());
+    let squares = [40, 60].map(|x| id_of(&s.execute("shape.rectangle", &json!({"x": x, "y": 0, "width": 4, "height": 4})).unwrap()));
+    let plain = id_of(&s.execute("object.blend.make", &json!({"ids": [squares[0].0, squares[1].0]})).unwrap());
+    let (g, a, b) = intertwined(&mut s);
+    refused(&mut s, "object.blend.make", json!({"ids": [blend.0, b.0]}), "a Repeat");
+    // A blend whose keys can be intertwined goes in.
+    let made = id_of(&s.execute("object.blend.make", &json!({"ids": [plain.0, b.0]})).unwrap());
+    assert_eq!(kids(&s, made), [squares[0], squares[1], b]);
+    assert_eq!(kids(&s, g), [a, made]);
+}
+
+/// A file can hold an Intertwine group with a Repeat in it. Its members can still be grouped, and a
+/// plain opacity mask on the Repeat released, since neither brings a refused object in.
+#[test]
+fn members_already_in_an_intertwine_group_can_be_grouped_and_unmasked() {
+    let mut s = session();
+    let repeat = repeat_at(&mut s, 0.0);
+    let mask = id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 8, "height": 8})).unwrap());
+    select(&mut s, &[repeat, mask]);
+    s.execute("transparency.makeOpacityMask", &json!({})).unwrap();
+    let (g, a, b) = intertwined(&mut s);
+    let mut d = (*s.doc().unwrap().doc).clone();
+    d.move_node(repeat, Some(g), 0).unwrap();
+    s.doc_mut().unwrap().doc = std::sync::Arc::new(d);
+    s.execute("transparency.releaseOpacityMask", &json!({"ids": [repeat.0]})).unwrap();
+    assert_eq!(kids(&s, g).len(), 4);
+    select(&mut s, &[repeat, a]);
+    let group = id_of(&s.execute("object.group", &json!({})).unwrap());
+    assert_eq!(kids(&s, group), [repeat, a]);
+    assert_eq!(kids(&s, g)[1..], [group, b]);
+    // Another Intertwine group doesn't take the Repeat.
+    let (inner, first, other) = intertwined(&mut s);
+    select(&mut s, &[repeat, other]);
+    refused(&mut s, "object.group", json!({}), "a Repeat");
+    // Nor does one nested in the group that holds the Repeat, as a file can have it.
+    put_in(&mut s, g, &[inner]);
+    refused(&mut s, "object.group", json!({}), "a Repeat");
+    select(&mut s, &[first, other]);
+    let group = id_of(&s.execute("object.group", &json!({})).unwrap());
+    assert_eq!(kids(&s, group), [first, other]);
+}
+
+/// The tiles of a pattern fill hold the Repeat that the pattern was made from.
+#[test]
+fn expanding_a_pattern_fill_whose_tiles_cannot_be_intertwined_is_refused() {
+    let mut s = session();
+    let repeat = repeat_at(&mut s, 0.0);
+    s.execute("object.pattern.make", &json!({"ids": [repeat.0], "name": "Tiles", "edit": false})).unwrap();
+    let (_, _, b) = intertwined(&mut s);
+    s.execute("paint.setFill", &json!({"ids": [b.0], "swatch": "Tiles"})).unwrap();
+    select(&mut s, &[b]);
+    refused(&mut s, "object.expand", json!({"stroke": false}), "a Repeat");
+}
+
+/// Expand of a symbol instance leaves alone the copies of a graph that a file already holds in a
+/// Repeat in the Intertwine group.
+#[test]
+fn expand_beside_a_graph_already_in_an_intertwine_group_is_not_refused() {
+    let mut s = session();
+    let graph = json!({"type": "column", "x": 10, "y": 10, "width": 50, "height": 50});
+    let graph = id_of(&s.execute("graph.create", &graph).unwrap());
+    let graph = id_of(&s.execute("object.repeat.grid", &json!({"ids": [graph.0], "rows": 2, "cols": 1})).unwrap());
+    let square = id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 8, "height": 8})).unwrap());
+    let instance = id_of(&s.execute("symbol.new", &json!({"ids": [square.0], "name": "Dot"})).unwrap());
+    let (g, _, _) = intertwined(&mut s);
+    put_in(&mut s, g, &[graph, instance]);
+    select(&mut s, &[graph, instance]);
+    s.execute("object.expand", &json!({"fill": false, "stroke": false})).unwrap();
+    let kept = s.doc().unwrap().doc.node(g).unwrap();
+    assert!(!kept.children().unwrap().iter().any(|c| matches!(c.kind, NodeKind::SymbolInstance { .. })), "the instance is art");
+}
+
+/// A graph from a symbol instance that a blur makes an image of doesn't count as a new graph: the
+/// copies of the graph that the group already holds are still taken. Without the blur it does.
+#[test]
+fn expand_takes_a_new_graph_that_its_blur_makes_an_image() {
+    for blurred in [true, false] {
+        let mut s = session();
+        let graph_at = |s: &mut Session, x: i32| {
+            id_of(&s.execute("graph.create", &json!({"type": "column", "x": x, "y": 10, "width": 50, "height": 50})).unwrap())
+        };
+        let kept = graph_at(&mut s, 10);
+        let kept = id_of(&s.execute("object.repeat.grid", &json!({"ids": [kept.0], "rows": 2, "cols": 1})).unwrap());
+        let graph = graph_at(&mut s, 80);
+        if blurred {
+            let blur = json!({"ids": [graph.0], "effect": "blur.gaussian", "params": {"radius": 2}, "item": null});
+            s.execute("effect.apply", &blur).unwrap();
+        }
+        let instance = id_of(&s.execute("symbol.new", &json!({"ids": [graph.0], "name": "Chart"})).unwrap());
+        let (g, _, _) = intertwined(&mut s);
+        put_in(&mut s, g, &[kept, instance]);
+        select(&mut s, &[kept, instance]);
+        let expand = json!({"fill": false, "stroke": false});
+        if blurred {
+            s.execute("object.expand", &expand).unwrap();
+            let mut graphs = 0;
+            s.doc().unwrap().doc.node(g).unwrap().walk(&mut |n| graphs += usize::from(n.extras().graph.is_some()));
+            assert_eq!(graphs, 2, "the copies of the graph that the group held");
+        } else {
+            refused(&mut s, "object.expand", expand, "a graph");
+        }
+    }
+}
+
+/// A sampled instance of a graph's symbol becomes a graph when Expand places its Repeat's copies:
+/// a graph elsewhere in the group, or in the Repeat, doesn't let it in. A linked instance beside a
+/// graph in the Repeat stays linked, and the copies of that graph are taken.
+#[test]
+fn expand_refuses_a_graph_that_a_repeat_makes_of_a_sampled_instance() {
+    for (sampled, together) in [(true, false), (true, true), (false, true)] {
+        let mut s = session();
+        let graph_at = |s: &mut Session, x: i32| {
+            id_of(&s.execute("graph.create", &json!({"type": "column", "x": x, "y": 10, "width": 50, "height": 50})).unwrap())
+        };
+        let kept = graph_at(&mut s, 10);
+        let graph = graph_at(&mut s, 80);
+        let instance = id_of(&s.execute("symbol.new", &json!({"ids": [graph.0], "name": "Chart"})).unwrap());
+        let mut d = (*s.doc().unwrap().doc).clone();
+        if sampled {
+            let color = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+            d.node_mut(instance).unwrap().extras_mut().repeater_color = Some(Box::new(color));
+        }
+        s.doc_mut().unwrap().doc = std::sync::Arc::new(d);
+        let repeated = if together { vec![kept.0, instance.0] } else { vec![instance.0] };
+        let repeat = id_of(&s.execute("object.repeat.grid", &json!({"ids": repeated, "rows": 2, "cols": 1})).unwrap());
+        let (g, _, _) = intertwined(&mut s);
+        let members = if together { vec![repeat] } else { vec![kept, repeat] };
+        put_in(&mut s, g, &members);
+        select(&mut s, &members);
+        let expand = json!({"fill": false, "stroke": false});
+        if sampled {
+            refused(&mut s, "object.expand", expand, "a graph");
+        } else {
+            s.execute("object.expand", &expand).unwrap();
+        }
+    }
+}
+
+/// Moves `ids` into Intertwine group `g`, as a file can hold them there.
+fn put_in(s: &mut Session, g: NodeId, ids: &[NodeId]) {
+    let mut d = (*s.doc().unwrap().doc).clone();
+    for id in ids {
+        d.move_node(*id, Some(g), usize::MAX).unwrap();
+    }
+    s.doc_mut().unwrap().doc = std::sync::Arc::new(d);
+}
+
+/// A graph or Repeat that a file already holds in an Intertwine group doesn't let Expand bring
+/// another one in, from a symbol instance (a graph, and copies of one in a Repeat), an instance with
+/// an effect or a pattern fill.
+#[test]
+fn expand_refuses_new_art_of_a_kind_its_intertwine_group_already_holds() {
+    let mut s = session();
+    let graph_at =
+        |s: &mut Session, x: i32| id_of(&s.execute("graph.create", &json!({"type": "column", "x": x, "y": 10, "width": 50, "height": 50})).unwrap());
+    let kept = graph_at(&mut s, 10);
+    let graph = graph_at(&mut s, 80);
+    let single = id_of(&s.execute("symbol.new", &json!({"ids": [graph.0], "name": "Chart"})).unwrap());
+    let graph = graph_at(&mut s, 150);
+    let repeat = id_of(&s.execute("object.repeat.grid", &json!({"ids": [graph.0], "rows": 2, "cols": 1})).unwrap());
+    let several = id_of(&s.execute("symbol.new", &json!({"ids": [repeat.0], "name": "Charts"})).unwrap());
+    let (g, _, _) = intertwined(&mut s);
+    put_in(&mut s, g, &[kept, single, several]);
+    for instance in [single, several] {
+        select(&mut s, &[kept, instance]);
+        refused(&mut s, "object.expand", json!({"fill": false, "stroke": false}), "a graph");
+    }
+    // With an effect, the instance becomes art when Expand bakes the effect.
+    select(&mut s, &[single]);
+    s.execute("effect.apply", &json!({"effect": "distort.roughen"})).unwrap();
+    select(&mut s, &[kept, single]);
+    refused(&mut s, "object.expand", json!({"fill": false, "stroke": false}), "a graph");
+
+    let mut s = session();
+    let repeat = repeat_at(&mut s, 0.0);
+    s.execute("object.pattern.make", &json!({"ids": [repeat.0], "name": "Tiles", "edit": false})).unwrap();
+    let kept = repeat_at(&mut s, 20.0);
+    let (g, _, b) = intertwined(&mut s);
+    s.execute("paint.setFill", &json!({"ids": [b.0], "swatch": "Tiles"})).unwrap();
+    put_in(&mut s, g, &[kept]);
+    select(&mut s, &[kept, b]);
+    refused(&mut s, "object.expand", json!({"object": false, "stroke": false}), "a Repeat");
+}
+
+/// The art of a symbol instance or of an opacity mask stays out of the Intertwine group that holds
+/// the object when the group can't hold that art.
+#[test]
+fn art_brought_out_of_a_member_is_refused_when_it_cannot_be_intertwined() {
+    let mut s = session();
+    let masked = id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 60, "width": 8, "height": 8})).unwrap());
+    let mask = repeat_at(&mut s, 0.0);
+    select(&mut s, &[masked, mask]);
+    s.execute("transparency.makeOpacityMask", &json!({})).unwrap();
+    let repeat = repeat_at(&mut s, 20.0);
+    let made = s.execute("symbol.new", &json!({"ids": [repeat.0], "name": "Tiles"})).unwrap();
+    let instance = id_of(&made);
+    let (g, a, b) = intertwined(&mut s);
+    for id in [masked, instance] {
+        s.execute("node.move", &json!({"id": id.0, "parent": g.0})).unwrap();
+    }
+    refused(&mut s, "transparency.releaseOpacityMask", json!({"ids": [masked.0]}), "a Repeat");
+    refused(&mut s, "symbol.breakLink", json!({"ids": [instance.0]}), "a Repeat");
+    refused(&mut s, "symbol.delete", json!({"name": made["name"]}), "a Repeat");
+    // Expand makes the Repeat a plain group, which the Intertwine group takes.
+    select(&mut s, &[instance]);
+    s.execute("object.expand", &json!({"fill": false, "stroke": false})).unwrap();
+    assert_eq!(kids(&s, g).len(), 4);
+    assert_eq!(kids(&s, g)[..3], [a, b, masked]);
+}
+
+/// A placed document in an Intertwine group becomes its art only when the group can hold the art:
+/// where it is a member, and in the art of a symbol made from the group.
+#[test]
+fn a_placed_document_whose_art_cannot_be_intertwined_stays_placed() {
+    let dir = Folder::new("intertwine-embed");
+    let file = |name: &str, made: &dyn Fn(&mut Session)| {
+        let mut o = session();
+        made(&mut o);
+        let path = dir.file(name);
+        write(&path, &vectorcraft_format::save_file(&o.doc().unwrap().doc));
+        path
+    };
+    let plain = file("plain.vectorcraft", &|o| {
+        o.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 5, "height": 5})).unwrap();
+    });
+    let repeat = file("repeat.vectorcraft", &|o| {
+        repeat_at(o, 10.0);
+    });
+    let graph = file("graph.vectorcraft", &|o| {
+        o.execute("graph.create", &json!({"type": "column", "x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+    });
+
+    let mut s = session();
+    let (g, a, b) = intertwined(&mut s);
+    let [plain, repeat, graph] = [plain, repeat, graph].map(|path| {
+        let id = NodeId(s.execute("file.place", &json!({"path": path})).unwrap()["ids"][0].as_u64().unwrap());
+        s.execute("node.move", &json!({"id": id.0, "parent": g.0})).unwrap();
+        id
+    });
+    refused(&mut s, "links.embed", json!({"ids": [repeat.0]}), "a Repeat");
+    refused(&mut s, "links.embed", json!({"ids": [plain.0, graph.0]}), "a graph");
+    let expand = json!({"fill": false, "stroke": false});
+    select(&mut s, &[graph]);
+    refused(&mut s, "object.expand", expand.clone(), "a graph");
+
+    // In a symbol's art too.
+    select(&mut s, &[g]);
+    s.execute("symbol.new", &json!({"name": "Woven"})).unwrap();
+    // The stored art has ids of its own, in the same order.
+    let mut stored = vec![];
+    s.doc().unwrap().doc.symbols[0].art.walk(&mut |n| {
+        if matches!(n.kind, NodeKind::PlacedDocument(_)) {
+            stored.push(n.id.0);
+        }
+    });
+    refused(&mut s, "links.embed", json!({"ids": [stored[1]]}), "a Repeat");
+    s.execute("links.embed", &json!({"ids": [stored[0]]})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    // The group takes the plain file's art, and the Repeat as the plain group Expand makes of it.
+    s.execute("links.embed", &json!({"ids": [plain.0]})).unwrap();
+    select(&mut s, &[repeat]);
+    s.execute("object.expand", &expand).unwrap();
+    assert_eq!(kids(&s, g).len(), 5);
+    assert_eq!(kids(&s, g)[..3], [a, b, plain]);
+    // Expand of the Intertwine group itself makes it a plain group, which holds the graph.
+    select(&mut s, &[g]);
+    s.execute("object.expand", &expand).unwrap();
+}
+
 #[test]
 fn layer_move_clears_areas_when_member_leaves() {
     let mut s = session();
@@ -603,6 +998,25 @@ fn layer_move_clears_areas_when_member_leaves() {
     assert_eq!(kids(&s, g), [a, b, c]);
     assert!(has_areas(&s, a));
     assert!(red(&render(&s), 50, 30));
+}
+
+/// Collect in New Layer takes a member out of its Intertwine group as a row drag does: the member
+/// drops its areas, and the group left with one member is replaced by it.
+#[test]
+fn collecting_a_member_in_a_new_layer_settles_the_intertwine_it_leaves() {
+    let mut s = session();
+    let (g, a, b) = intertwined(&mut s);
+    arrange(&mut s, json!({"at": [50, 30]}));
+    assert!(has_areas(&s, a));
+    let layer = parent(&s, g).unwrap();
+    let undo = undo_len(&s);
+    let col = id_of(&s.execute("layer.collectInNew", &json!({"ids": [a.0]})).unwrap());
+    assert_eq!((kids(&s, layer), kids(&s, col)), (vec![b, col], vec![a]));
+    assert!(!has_areas(&s, a), "ordinary art again");
+    assert_eq!(undo_len(&s), undo + 1, "one undo step");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(kids(&s, g), [a, b]);
+    assert!(has_areas(&s, a));
 }
 
 #[test]

@@ -1,6 +1,9 @@
 //! The Create Font preview, drawn on request or shortly after the settings change.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use vectorcraft_engine::font_sample::SampleArt;
 
 use super::Studio;
 use crate::VectorcraftApp;
@@ -11,13 +14,24 @@ const DELAY: f64 = 0.3;
 /// The family name the preview is built with while the Family field is empty.
 const UNNAMED: &str = "Preview";
 
-/// A drawn preview: a picture for each line of the sample, and the line it shows.
+/// The sample set in the font of some settings.
 #[derive(Clone, Debug)]
 pub(super) struct Picture {
-    /// The picture of each sample line.
-    pub(super) rows: Vec<Arc<egui::ColorImage>>,
-    /// The text shown in each picture.
+    /// The outlines of the sample.
+    pub(super) art: Arc<SampleArt>,
+    /// The text of each line.
     pub(super) lines: Vec<String>,
+    /// A number no other picture has.
+    pub(super) serial: u64,
+}
+
+impl Picture {
+    /// The picture of `art`.
+    pub(super) fn new(art: SampleArt) -> Self {
+        static SERIAL: AtomicU64 = AtomicU64::new(0);
+        let lines = art.texts().map(str::to_owned).collect();
+        Self { art: Arc::new(art), lines, serial: SERIAL.fetch_add(1, Ordering::Relaxed) }
+    }
 }
 
 /// A preview job that has not reported.
@@ -94,17 +108,7 @@ impl Studio {
     /// The settings the preview reads, for a job.
     fn preview_settings(&self) -> Studio {
         let family = if self.family.trim().is_empty() { UNNAMED.to_owned() } else { self.family.clone() };
-        Studio {
-            family,
-            features: self.features.clone(),
-            sequence: self.sequence.clone(),
-            pairs: self.pairs.clone(),
-            sample: self.sample.clone(),
-            baseline: self.baseline,
-            auto_space: self.auto_space,
-            margin: self.margin,
-            ..Default::default()
-        }
+        Studio { family, sample: self.sample.clone(), ..self.font_settings() }
     }
 
     /// The preview and mapped characters of these settings for `doc`.
@@ -171,7 +175,7 @@ fn finish(app: &mut VectorcraftApp, uid: u64, ticket: &Arc<()>, drawn: Result<(P
         return;
     }
     let drawn = drawn.map(|(picture, mapped)| {
-        studio.preview = Some(picture.rows.clone());
+        studio.preview = Some(picture.art.clone());
         studio.mapped = mapped;
         picture
     });

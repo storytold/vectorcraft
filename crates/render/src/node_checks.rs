@@ -164,11 +164,28 @@ pub(crate) fn holds_instance(n: &Node) -> bool {
     holds
 }
 
+/// Does `n` hold type with an inline graphic, which draws the art of a symbol?
+pub(crate) fn holds_inline_graphic(n: &Node) -> bool {
+    let mut holds = false;
+    n.walk(&mut |c| holds |= matches!(&c.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some())));
+    holds
+}
+
+/// Does `n` hold a brushed stroke, on an object or on the type path of type?
+pub(crate) fn holds_brushed_stroke(n: &Node) -> bool {
+    let brushed = |a: &vectorcraft_doc::Appearance| a.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some()));
+    let mut holds = false;
+    n.walk(&mut |c| {
+        holds |= brushed(&c.appearance) || matches!(&c.kind, NodeKind::Text(t) if t.type_path_appearance().is_some_and(brushed));
+    });
+    holds
+}
+
 /// Is `a` left out of a frame `doc` draws with `opts`, before any culling: hidden, a template or
 /// guide the view hides, a ruler guide (the canvas draws those), drawn hidden, or the instance its
 /// symbol is being edited from?
 pub(crate) fn left_out(opts: &crate::RenderOptions, doc: &vectorcraft_doc::Document, a: &Node) -> bool {
-    let view_item = a.is_ruler_guide() || a.hidden_by_view(opts.skip_templates || opts.hide_templates, opts.skip_templates || opts.hide_guides);
+    let view_item = a.is_ruler_guide() || crate::view_items::ViewItems::left_out(opts).hold(a);
     !a.visible || view_item || opts.hidden.contains(&a.id) || edited_instance(opts, doc, a.id)
 }
 

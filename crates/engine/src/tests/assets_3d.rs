@@ -2,9 +2,14 @@
 //! the mesh file (USDA by default, USDZ, glTF or OBJ), and `assets.export3D` writes them, apart from
 //! the picture assets `assets.export` writes.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
+use vectorcraft_doc::cancel::{self, CancelToken};
 
+use crate::cmd::MeshExport;
 use crate::cmd::fileio::TextureBudget;
 use crate::*;
 
@@ -377,6 +382,419 @@ fn export_3d_paints_graphics_mapped_onto_a_revolves_side_in_every_format() {
     assert!(g["meshes"].as_array().unwrap().iter().any(|m| !m["primitives"][0]["attributes"]["TEXCOORD_0"].is_null()));
 }
 
+/// A blue 100 × 100 square extruded 40 pt straight on, with the red 10 × 20 graphic "Mark" mapped
+/// onto its side `x` pt clockwise from its top's middle, collected as a 3D asset named "Box" in
+/// `format`.
+fn wrapped(format: &str, x: f64) -> (Session, u64) {
+    let (mut s, asset) = mapped(format);
+    let id = s.doc().unwrap().doc.asset(asset).unwrap().nodes[0].0;
+    run(&mut s, "select.set", json!({"ids": [id]}));
+    let side = json!([{"symbol": "Mark", "face": "side", "x": x}]);
+    run(&mut s, "effect.setParams", json!({"index": 0, "params": {"depth": 40.0, "graphics": side}}));
+    (s, asset)
+}
+
+/// The meshes of the object of 3D asset `asset`.
+fn meshes_of(s: &Session, asset: u64) -> Vec<vectorcraft_render::effects::SolidMesh> {
+    let d = &s.doc().unwrap().doc;
+    vectorcraft_render::effects::three_d_meshes_in(Some(d), d.node(d.asset(asset).unwrap().nodes[0]).unwrap()).unwrap()
+}
+
+#[test]
+fn export_3d_paints_graphics_mapped_onto_an_extrudes_side_in_every_format() {
+    for (format, names) in [
+        ("usda", vec!["Box.usda", "Box-texture-1.png"]),
+        ("usdz", vec!["Box.usdz"]),
+        ("gltf", vec!["Box.gltf"]),
+        ("obj", vec!["Box.obj", "Box.mtl", "Box-texture-1.png"]),
+    ] {
+        let (mut s, _) = wrapped(format, 0.0);
+        let out = files(&run(&mut s, "assets.export3D", json!({"textureSize": 128})));
+        assert_eq!(out.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), names, "{format}");
+    }
+    // The side unrolled is 400 pt around the outline by the 40 pt of the walls: 512 × 52 pixels,
+    // blue with the red graphic at its place around the outline, half way across the walls.
+    let scale: f64 = 512.0 / 400.0;
+    let middle = (20.0 * scale) as u32;
+    for x in [0.0, 100.0] {
+        let (mut s, asset) = wrapped("usda", x);
+        let parts = meshes_of(&s, asset);
+        let frame = parts[1].graphics.as_ref().unwrap().art_bounds().unwrap();
+        let out = files(&run(&mut s, "assets.export3D", json!({"textureSize": 512})));
+        let picture = &out[1].1;
+        assert_eq!(image::load_from_memory(picture).unwrap().to_rgba8().dimensions(), (512, (40.0 * scale).ceil() as u32));
+        let at = |x: f64| pixel(picture, ((x - frame.x0) * scale) as u32, middle);
+        assert!(is_red(at(x)) && is_blue(at(x - 20.0)) && is_blue(at(x + 20.0)), "{x}: {:?}", at(x));
+        let usda = String::from_utf8(out[0].1.clone()).unwrap();
+        assert_eq!((usda.matches("def Mesh").count(), usda.matches("UsdUVTexture").count()), (2, 1), "the caps and the side");
+    }
+    // An OBJ's texture coordinates stay inside the picture, and its material shows it.
+    let (mut s, _) = wrapped("obj", 0.0);
+    let out = files(&run(&mut s, "assets.export3D", json!({"textureSize": 128})));
+    let obj = String::from_utf8(out[0].1.clone()).unwrap();
+    let vt: Vec<f64> = obj.lines().filter_map(|l| l.strip_prefix("vt ")).flat_map(|l| l.split(' ').map(|v| v.parse::<f64>().unwrap())).collect();
+    assert!(!vt.is_empty());
+    for v in &vt {
+        assert!((-1e-9..=1.0 + 1e-9).contains(v), "{v}");
+    }
+    assert!(String::from_utf8(out[1].1.clone()).unwrap().contains("map_Kd -clamp on Box-texture-1.png"));
+    // glTF embeds the picture, and USDZ stores it after the layer.
+    let (mut s, _) = wrapped("gltf", 0.0);
+    let out = files(&run(&mut s, "assets.export3D", json!({"textureSize": 128})));
+    let g: Value = serde_json::from_slice(&out[0].1).unwrap();
+    let parts = &g["meshes"][0]["primitives"];
+    assert_eq!((g["images"].as_array().map(Vec::len), parts.as_array().map(Vec::len)), (Some(1), Some(2)));
+    let (mut s, _) = wrapped("usdz", 0.0);
+    let out = files(&run(&mut s, "assets.export3D", json!({"textureSize": 128})));
+    assert!(out[0].1.windows(4).any(|w| w == b"\x89PNG"));
+}
+
+/// The picture of the side with graphics of the object of 3D asset `asset`, 128 pixels long.
+fn side_picture(s: &Session, asset: u64) -> Vec<u8> {
+    let parts = meshes_of(s, asset);
+    let side = parts.iter().position(|p| p.graphics.as_ref().is_some_and(|g| g.unrolled)).unwrap();
+    let (budget, reads) = (&mut TextureBudget::default(), &mut crate::cmd::fileio::TextureReads::default());
+    let made = crate::cmd::fileio::textures(&s.doc().unwrap().doc, &parts, 128, budget, reads).unwrap();
+    made[side].as_ref().unwrap().png.to_vec()
+}
+
+/// The colors at the two ends of the top of the side's picture ([`side_picture`]), away from the
+/// graphic.
+fn side_ends(s: &Session, asset: u64) -> [[u8; 4]; 2] {
+    let picture = side_picture(s, asset);
+    let (w, _) = image::load_from_memory(&picture).unwrap().to_rgba8().dimensions();
+    [pixel(&picture, 2, 1), pixel(&picture, w - 3, 1)]
+}
+
+/// The canvas draws a side's graphics within its surface, which takes the opacity of the fill as
+/// one: the graphic and the side around it are equally clear.
+#[test]
+fn a_sides_picture_takes_the_opacity_of_the_fill_once() {
+    for ((mut s, asset), name) in [(wrapped("usda", 0.0), "extrude"), (revolved("usda", json!({}), 0.0), "revolve")] {
+        let d = &s.doc().unwrap().doc;
+        let id = d.asset(asset).unwrap().nodes[0];
+        let fill = d.node(id).unwrap().appearance.items.iter().position(|i| matches!(i, vectorcraft_doc::AppearanceItem::Fill(_))).unwrap();
+        run(&mut s, "select.set", json!({"ids": [id.0]}));
+        run(&mut s, "transparency.set", json!({"item": fill, "opacity": 50}));
+        let picture = image::load_from_memory(&side_picture(&s, asset)).unwrap().to_rgba8();
+        let (mut red, mut blue) = (0, 0);
+        for p in picture.pixels() {
+            let [r, _, b, a] = p.0;
+            assert!((120..=135).contains(&a), "{name}: {p:?}");
+            red += usize::from(r > 200 && b < 50);
+            blue += usize::from(b > 200 && r < 50);
+        }
+        assert!(red > 0 && blue > 0, "{name}: {red} {blue}");
+    }
+}
+
+/// A graphic whose bounds overlap the side but whose filled area lies past its corner does not show
+/// on it, and the side keeps its gradient.
+#[test]
+fn a_side_keeps_its_gradient_beside_a_graphic_past_its_corner() {
+    let (mut s, asset) = wrapped("usda", 0.0);
+    let id = s.doc().unwrap().doc.asset(asset).unwrap().nodes[0].0;
+    // The half of a 10 × 10 square toward its bottom right corner.
+    let half = run(&mut s, "path.create", json!({"d": "M310 300L310 310L300 310Z"}))["id"].clone();
+    run(&mut s, "threeD.addGraphic", json!({"name": "Half", "ids": [half]}));
+    fill_with_gradient(&mut s, asset, red_to_blue());
+    let side = meshes_of(&s, asset).iter().find_map(|p| p.graphics.as_ref()?.art_bounds()).unwrap();
+    // The side's bottom right corner is 3 pt into the square's bounds, then 7 pt.
+    for (past, shows) in [(2.0, false), (-2.0, true)] {
+        let graphic = json!([{"symbol": "Half", "face": "side", "x": side.x1 + past, "y": side.y1 + past}]);
+        run(&mut s, "select.set", json!({"ids": [id]}));
+        run(&mut s, "effect.setParams", json!({"index": 0, "params": {"graphics": graphic}}));
+        let [a, b] = side_ends(&s, asset);
+        assert_eq!((is_red(a), is_blue(b), a == b), (!shows, !shows, shows), "{past}: {a:?} {b:?}");
+    }
+}
+
+/// The side of a solid with a gradient takes the average of its stops under the graphics it shows,
+/// and keeps the gradient when it shows none: each lies past the side, or its symbol is gone.
+#[test]
+fn a_side_takes_one_color_only_under_graphics_that_show_on_it() {
+    for ((mut s, asset), face) in [(wrapped("usda", 0.0), "side"), (revolved("usda", json!({}), 0.0), "front")] {
+        fill_with_gradient(&mut s, asset, red_to_blue());
+        let [a, b] = side_ends(&s, asset);
+        assert!(a == b && !is_red(a) && !is_blue(a), "{face}: {a:?} {b:?}");
+        let away = json!([{"symbol": "Mark", "face": face, "y": 5000.0}]);
+        run(&mut s, "effect.setParams", json!({"index": 0, "params": {"graphics": away}}));
+        let [a, b] = side_ends(&s, asset);
+        assert!(is_red(a) && is_blue(b), "{face}: {a:?} {b:?}");
+        let shown = json!([{"symbol": "Mark", "face": face}]);
+        run(&mut s, "effect.setParams", json!({"index": 0, "params": {"graphics": shown}}));
+        run(&mut s, "symbol.delete", json!({"name": "Mark"}));
+        let [a, b] = side_ends(&s, asset);
+        assert!(is_red(a) && is_blue(b), "{face}: {a:?} {b:?}");
+    }
+}
+
+/// Art that draws nothing does not show on a side: a fill with no opacity and a gradient that is
+/// clear all over leave the side its gradient, as a graphic and as Map Art, though they lie on it.
+#[test]
+fn a_side_keeps_its_gradient_under_art_that_draws_nothing() {
+    let on_side = |symbol: &str| json!({"graphics": [{"symbol": symbol, "face": "side"}]});
+    let on_wall = |symbol: &str| json!({"mapArt": [{"surface": 3, "symbol": symbol}]});
+    for ((mut s, asset), wall) in [(wrapped("usda", 0.0), false), (classic("usda", json!({})), true)] {
+        let clear = json!({"stops": [{"offset": 0, "color": "#ff0000", "opacity": 0}, {"offset": 1, "color": "#ff0000", "opacity": 0}]});
+        for (name, fill) in [("Clear", json!({"gradient": clear})), ("Faint", json!({"color": "#ff0000"}))] {
+            let art = run(&mut s, "path.create", json!({"d": "M300 300L310 300L310 310L300 310Z"}))["id"].as_u64().unwrap();
+            run(&mut s, "paint.setFill", fill);
+            if name == "Faint" {
+                let node = s.doc().unwrap().doc.node(vectorcraft_doc::NodeId(art)).unwrap();
+                let item = node.appearance.items.iter().position(|i| matches!(i, vectorcraft_doc::AppearanceItem::Fill(_))).unwrap();
+                run(&mut s, "transparency.set", json!({"item": item, "opacity": 0}));
+            }
+            run(&mut s, "threeD.addGraphic", json!({"name": name, "ids": [art]}));
+        }
+        // It runs across the diagonal, so it changes along every wall.
+        let mut gradient = red_to_blue();
+        gradient["angle"] = json!(45);
+        fill_with_gradient(&mut s, asset, gradient);
+        for (symbol, shows) in [("Mark", true), ("Faint", false), ("Clear", false)] {
+            let params = if wall { on_wall(symbol) } else { on_side(symbol) };
+            run(&mut s, "effect.setParams", json!({"index": 0, "params": params}));
+            // One color lies under art that shows. The gradient has a different one along the side.
+            let picture = image::load_from_memory(&side_picture(&s, asset)).unwrap().to_rgba8();
+            let start = picture.get_pixel(2, 1);
+            let one_color = (2..picture.width() - 2).all(|x| picture.get_pixel(x, 1) == start);
+            assert_eq!(one_color, shows, "{params}");
+        }
+    }
+}
+
+/// The picture of the side counts its pixels before it is drawn, and one pixel too many refuses the
+/// export.
+#[test]
+fn the_texture_of_an_extrudes_side_counts_against_the_pixels_of_one_export() {
+    let (s, asset) = wrapped("gltf", 0.0);
+    let d = &s.doc().unwrap().doc;
+    let parts = meshes_of(&s, asset);
+    let make = |pixels: u64| {
+        let mut budget = TextureBudget { pixels, ..Default::default() };
+        let made = crate::cmd::fileio::textures(d, &parts, 512, &mut budget, &mut crate::cmd::fileio::TextureReads::default());
+        (made.map(|made| made.iter().map(Option::is_some).collect::<Vec<_>>()), budget.pixels)
+    };
+    let max = crate::cmd::fileio::MAX_TEXTURE_PIXELS;
+    let (made, picture) = make(0);
+    assert!(made == Ok(vec![false, true]) && picture > 0, "the caps have no picture");
+    assert_eq!(make(max - picture), (made, max));
+    let (refused, _) = make(max - picture + 1);
+    assert!(refused.unwrap_err().contains("textureSize"));
+}
+
+/// The object of [`mapped`] with Extrude & Bevel (Classic) 40 pt deep in place of its effect, seen
+/// straight on, with `params` over it.
+fn classic(format: &str, params: Value) -> (Session, u64) {
+    let (mut s, asset) = mapped(format);
+    let id = s.doc().unwrap().doc.asset(asset).unwrap().nodes[0].0;
+    run(&mut s, "select.set", json!({"ids": [id]}));
+    run(&mut s, "effect.remove", json!({"index": 0}));
+    let mut p = json!({"rotationX": 0.0, "rotationY": 0.0, "rotationZ": 0.0, "depth": 40.0});
+    p.as_object_mut().unwrap().extend(params.as_object().unwrap().clone());
+    run(&mut s, "effect.apply", json!({"effect": "threeD.classicExtrude", "params": p}));
+    (s, asset)
+}
+
+/// Map Art on the front, the back and a wall is a picture on a mesh of each surface, in every format.
+#[test]
+fn export_3d_paints_map_art_on_the_surfaces_of_a_classic_solid_in_every_format() {
+    let maps = json!({"mapArt": [{"surface": 1, "symbol": "Mark"}, {"surface": 2, "symbol": "Mark", "x": 30}, {"surface": 3, "symbol": "Mark"}]});
+    for (format, names) in [
+        ("usda", vec!["Box.usda", "Box-texture-1.png", "Box-texture-2.png", "Box-texture-3.png"]),
+        ("usdz", vec!["Box.usdz"]),
+        ("gltf", vec!["Box.gltf"]),
+        ("obj", vec!["Box.obj", "Box.mtl", "Box-texture-1.png", "Box-texture-2.png", "Box-texture-3.png"]),
+    ] {
+        let (mut s, _) = classic(format, maps.clone());
+        let out = files(&run(&mut s, "assets.export3D", json!({"textureSize": 128})));
+        assert_eq!(out.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), names, "{format}");
+        let text = String::from_utf8_lossy(&out[0].1);
+        match format {
+            "usda" => assert_eq!((text.matches("def Mesh").count(), text.matches("UsdUVTexture").count()), (4, 3)),
+            "usdz" => assert_eq!(out[0].1.windows(4).filter(|w| *w == b"\x89PNG").count(), 3),
+            "gltf" => {
+                let g: Value = serde_json::from_str(&text).unwrap();
+                let parts = &g["meshes"][0]["primitives"];
+                assert_eq!((g["images"].as_array().map(Vec::len), parts.as_array().map(Vec::len)), (Some(3), Some(4)));
+            }
+            _ => assert_eq!(String::from_utf8_lossy(&out[1].1).matches("map_Kd").count(), 3),
+        }
+    }
+    let (mut s, _) = classic("usda", maps);
+    let out = files(&run(&mut s, "assets.export3D", json!({"textureSize": 128})));
+    let (front, back, wall) = (&out[1].1, &out[2].1, &out[3].1);
+    let at = |pt: f64| (pt * 1.28) as u32;
+    assert!(is_red(pixel(front, 64, 64)) && is_blue(pixel(front, 2, 2)), "{:?}", pixel(front, 64, 64));
+    // 30 pt to the right as seen from behind is to the left in the art's plane.
+    assert!(is_red(pixel(back, at(20.0), 64)) && is_blue(pixel(back, 64, 64)), "{:?}", pixel(back, at(20.0), 64));
+    // The wall is 100 pt along the outline and 40 pt deep.
+    assert_eq!(image::load_from_memory(wall).unwrap().to_rgba8().dimensions(), (128, 52));
+    assert!(is_red(pixel(wall, 64, at(20.0))) && is_blue(pixel(wall, 2, 2)), "{:?}", pixel(wall, 64, at(20.0)));
+}
+
+/// Invisible Geometry leaves the mapped surfaces alone, clear around their art; with no art on any
+/// surface there is nothing to export.
+#[test]
+fn invisible_geometry_exports_the_mapped_art_on_clear_faces() {
+    let maps = json!([{"surface": 1, "symbol": "Mark"}, {"surface": 3, "symbol": "Mark"}]);
+    let gradient = json!({"stops": [{"offset": 0, "color": "#0000ff"}, {"offset": 1, "color": "#0000ff"}]});
+    for fill in [json!({"color": "#0000ff"}), json!({"gradient": gradient})] {
+        let (mut s, _) = classic("usda", json!({"mapInvisible": true, "mapArt": maps}));
+        run(&mut s, "paint.setFill", fill.clone());
+        let out = files(&run(&mut s, "assets.export3D", json!({"textureSize": 128})));
+        assert_eq!(out.len(), 3, "{fill}");
+        for (picture, y) in [(&out[1].1, 64), (&out[2].1, 25)] {
+            assert!(is_red(pixel(picture, 64, y)), "{fill}: {:?}", pixel(picture, 64, y));
+            assert_eq!(pixel(picture, 2, 2)[3], 0, "{fill}");
+        }
+        let usda = String::from_utf8(out[0].1.clone()).unwrap();
+        assert_eq!((usda.matches("def Mesh").count(), usda.matches("opacity.connect").count()), (2, 2), "{fill}");
+    }
+    let (mut s, _) = classic("usda", json!({"mapInvisible": true, "mapArt": [{"surface": 40, "symbol": "Mark"}]}));
+    let e = s.execute("assets.export3D", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("Invisible Geometry"), "{e}");
+}
+
+/// Give symbol "Mark" more straight sides than the Map Art of one object may draw.
+fn crowd(s: &mut Session) {
+    use vectorcraft_doc::{Appearance, Node, NodeId};
+    let mut path = craft_geom::BezPath::new();
+    path.move_to((0.0, 0.0));
+    for i in 1..=400_000 {
+        path.line_to((f64::from(i) * 0.0001, f64::from(i % 2)));
+    }
+    let red = Appearance::basic(Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+    let art = Node::path(NodeId(0), craft_geom::PathData::from_bezpath(&path), red);
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    d.symbols.iter_mut().find(|m| m.name == "Mark").unwrap().art = std::sync::Arc::new(art);
+}
+
+/// Map Art that an export leaves out past its drawing limits is one warning of the export, however
+/// many objects lose theirs. A canceled export gives none, and neither does a missing symbol.
+#[test]
+fn map_art_past_its_limits_is_one_warning_of_the_export() {
+    let maps = json!({"mapArt": [{"surface": 3, "symbol": "Mark"}]});
+    let (mut s, _) = classic("usda", maps.clone());
+    let other = run(&mut s, "path.create", json!({"d": "M250 100L300 100L300 150L250 150Z"}))["id"].clone();
+    run(&mut s, "effect.apply", json!({"effect": "threeD.classicExtrude", "params": maps}));
+    run(&mut s, "layer.setProps", json!({"id": other, "name": "Lid"}));
+    run(&mut s, "assets.add3D", json!({"ids": [other], "format": "usda"}));
+    let made = |s: &mut Session| {
+        let r = run(s, "assets.export3D", json!({"textureSize": 128}));
+        (files(&r).into_iter().map(|(name, _)| name).collect::<Vec<_>>(), r["warnings"].clone())
+    };
+    let (names, warnings) = made(&mut s);
+    assert_eq!((names.len(), warnings), (4, Value::Null), "{names:?}");
+    crowd(&mut s);
+    let (names, warnings) = made(&mut s);
+    assert_eq!(names, ["Box.usda", "Lid.usda"]);
+    assert_eq!(warnings, json!(["Map Art past an object's drawing limits is left out: simplify the symbols' art or map fewer surfaces"]));
+    // Canceled once the first object's art is left out.
+    let export = s.prepare_mesh_export(&json!({})).unwrap();
+    let token = CancelToken::new();
+    let canceled = token.clone();
+    let sink: cancel::ProgressSink = Rc::new(move |done, _, _| {
+        if done == 1 {
+            canceled.cancel();
+        }
+    });
+    let r = cancel::scope(&token, Some(sink), || write_prepared(&export));
+    assert!(matches!(r, Err(EngineError::Cancelled)), "{r:?}");
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).symbols.clear();
+    assert_eq!(made(&mut s), (vec!["Box.usda".to_string(), "Lid.usda".to_string()], Value::Null));
+}
+
+/// With Invisible Geometry, an object whose Map Art is past its drawing limits is refused: the solid
+/// it hides is not written in the art's place.
+#[test]
+fn invisible_geometry_with_map_art_past_its_limits_is_refused() {
+    let (mut s, _) = classic("usda", json!({"mapInvisible": true, "mapArt": [{"surface": 1, "symbol": "Mark"}]}));
+    crowd(&mut s);
+    let e = s.execute("assets.export3D", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("Box can't be exported in 3D") && e.contains("its mapped art is past the drawing limits"), "{e}");
+}
+
+/// The transparent stops of a gradient apply to a face and the art mapped onto it together, as on
+/// the canvas.
+#[test]
+fn a_transparent_gradient_covers_the_map_art_on_its_face() {
+    let (mut s, _) = classic("usda", json!({"mapArt": [{"surface": 1, "symbol": "Mark"}, {"surface": 3, "symbol": "Mark"}]}));
+    let half = json!({"stops": [{"offset": 0, "color": "#0000ff", "opacity": 50}, {"offset": 1, "color": "#0000ff", "opacity": 50}]});
+    run(&mut s, "paint.setFill", json!({"gradient": half}));
+    let out = files(&run(&mut s, "assets.export3D", json!({"textureSize": 128})));
+    // The gradient's picture on the other surfaces comes first, then the front's and the wall's.
+    assert_eq!(out.len(), 4);
+    for (picture, y) in [(&out[2].1, 64), (&out[3].1, 25)] {
+        let (on, around) = (pixel(picture, 64, y), pixel(picture, 2, 2));
+        assert!(on[0] > 200 && on[2] < 50 && (120..=135).contains(&on[3]), "{on:?}");
+        assert!(around[2] > 200 && around[0] < 50 && (120..=135).contains(&around[3]), "{around:?}");
+    }
+}
+
+/// The facet of a bevel with Map Art is written in more than its two triangles, each corner with a
+/// place in the picture. It keeps them with art on a wall alone, and with a map past its end, where
+/// the picture is the one of its gradient.
+#[test]
+fn export_3d_divides_a_bevel_with_map_art() {
+    let lines = |surface: u32, y: f64| {
+        let map = json!([{"surface": surface, "symbol": "Mark", "y": y}]);
+        let (mut s, asset) = classic("obj", json!({"bevel": "classic", "bevelHeight": 10, "mapArt": map}));
+        fill_with_gradient(&mut s, asset, red_to_blue());
+        let out = files(&run(&mut s, "assets.export3D", json!({"textureSize": 128})));
+        let text = String::from_utf8_lossy(&out[0].1).into_owned();
+        ["f ", "v ", "vt "].map(|start| text.lines().filter(|l| l.starts_with(start)).count())
+    };
+    let (wall, bevel, past) = (lines(3, 0.0), lines(7, 0.0), lines(7, 5000.0));
+    assert!(bevel[0] > wall[0], "{} and {} triangles", bevel[0], wall[0]);
+    assert_eq!(past[0], wall[0]);
+    for [triangles, corners, places] in [wall, bevel, past] {
+        assert_eq!((corners, places), (triangles * 3, triangles * 3));
+    }
+}
+
+/// The opacity of the fill applies once to a face and the art mapped onto it, as on the canvas: the
+/// art and the face around it are equally clear.
+#[test]
+fn a_mapped_surfaces_picture_takes_the_opacity_of_the_fill_once() {
+    let (mut s, asset) = classic("usda", json!({"mapArt": [{"surface": 1, "symbol": "Mark"}, {"surface": 3, "symbol": "Mark"}]}));
+    let d = &s.doc().unwrap().doc;
+    let object = d.node(d.asset(asset).unwrap().nodes[0]).unwrap();
+    let fill = object.appearance.items.iter().position(|i| matches!(i, vectorcraft_doc::AppearanceItem::Fill(_))).unwrap();
+    run(&mut s, "transparency.set", json!({"item": fill, "opacity": 50}));
+    let out = files(&run(&mut s, "assets.export3D", json!({"textureSize": 128})));
+    assert_eq!(out.len(), 3, "the front's picture and the wall's");
+    for (picture, y) in [(&out[1].1, 64), (&out[2].1, 25)] {
+        let (on, around) = (pixel(picture, 64, y), pixel(picture, 2, 2));
+        assert!(on[0] > 200 && on[2] < 50 && (120..=135).contains(&on[3]), "{on:?}");
+        assert!(around[2] > 200 && around[0] < 50 && (120..=135).contains(&around[3]), "{around:?}");
+    }
+}
+
+/// Walls of one size with the same map share one picture, whose pixels count against the limit of
+/// one export before it is drawn.
+#[test]
+fn equal_mapped_walls_share_a_picture_counted_before_it_is_drawn() {
+    let walls = json!([{"surface": 3, "symbol": "Mark"}, {"surface": 5, "symbol": "Mark"}, {"surface": 6, "symbol": "Mark", "x": 20}]);
+    let (s, asset) = classic("usda", json!({"mapArt": walls}));
+    let d = &s.doc().unwrap().doc;
+    let parts = meshes_of(&s, asset);
+    let make = |pixels: u64| {
+        let mut budget = TextureBudget { pixels, ..Default::default() };
+        let made = crate::cmd::fileio::textures(d, &parts, 128, &mut budget, &mut crate::cmd::fileio::TextureReads::default());
+        (made.map(|made| made.iter().map(|t| t.as_ref().map(|t| t.png.clone())).collect::<Vec<_>>()), budget.pixels)
+    };
+    let (made, pixels) = make(0);
+    let made = made.unwrap();
+    assert_eq!(made.iter().map(Option::is_some).collect::<Vec<_>>(), [false, true, true, true]);
+    assert_eq!(made[1], made[2]);
+    assert!(made[1] != made[3], "the third wall's art lies elsewhere");
+    assert_eq!(pixels, 2 * 128 * 52);
+    let max = crate::cmd::fileio::MAX_TEXTURE_PIXELS;
+    assert!(make(max - pixels).0.is_ok());
+    assert!(make(max - pixels + 1).0.unwrap_err().contains("textureSize"));
+}
+
 #[test]
 fn a_partial_revolve_keeps_its_cut_sides_plain_beside_its_textured_side() {
     let (mut s, asset) = revolved("usda", json!({"angle": 270.0}), 0.0);
@@ -412,7 +830,7 @@ fn a_revolved_groups_graphics_export_on_its_longest_members_side_only() {
     let textured: Vec<usize> = parts.iter().enumerate().filter(|(_, p)| p.graphics.is_some()).map(|(k, _)| k).collect();
     assert_eq!(textured, [0], "the taller member's side");
     // A half-opaque member: as on the canvas, its opacity applies to its side and the graphics
-    // together, and the graphics keep the opacity of the fill.
+    // together, with that of the fill.
     run(&mut s, "transparency.set", json!({"ids": [a], "opacity": 50}));
     let d = &s.doc().unwrap().doc;
     let parts = vectorcraft_render::effects::three_d_meshes_in(Some(d), d.node(vectorcraft_doc::NodeId(g)).unwrap()).unwrap();
@@ -702,6 +1120,193 @@ fn a_gradients_picture_past_the_limits_leaves_its_one_color() {
         Err::<(), _>("no solid")
     });
     assert_eq!((refused.err(), tries), (Some("no solid"), 1));
+    // Nor is one that was canceled, and it keeps no picture.
+    let token = CancelToken::new();
+    let mut tries = 0;
+    let stopped = cancel::scope(&token, None, || {
+        TextureBudget::export(|budget| {
+            tries += 1;
+            assert_eq!(make(budget), 1);
+            token.cancel();
+            Err::<(), _>("cancelled")
+        })
+    });
+    assert_eq!((stopped.err(), tries), (Some("cancelled"), 1));
+    let none = cancel::scope(&token, None, || {
+        crate::cmd::fileio::textures(d, &parts, 128, &mut TextureBudget::default(), &mut crate::cmd::fileio::TextureReads::default()).err()
+    });
+    assert_eq!(none.as_deref(), Some("cancelled"));
+}
+
+/// `(path, bytes)` of each file an export makes.
+type Made = Vec<(String, Vec<u8>)>;
+
+/// What a prepared export replies, and the files it makes.
+fn write_prepared(export: &MeshExport) -> Result<(Value, Made)> {
+    let mut made = vec![];
+    let reply = export.write(&mut |path, bytes| {
+        made.push((path.to_string(), bytes.to_vec()));
+        Ok(())
+    })?;
+    Ok((reply, made))
+}
+
+/// A prepared export gives the reply and the files of the command without writing any, and holds the
+/// document as it was when it was prepared.
+#[test]
+fn a_prepared_3d_export_holds_the_document_as_it_was() {
+    let dir = vectorcraft_testkit::TempDir::new("prepared-3d-export");
+    for zip in [false, true] {
+        let mut s = session();
+        let a = extruded(&mut s, 10.0, "Box");
+        run(&mut s, "assets.add3D", json!({"ids": [a], "format": "obj"}));
+        let out = dir.join(if zip { "zipped" } else { "loose" });
+        let p = json!({"folder": out.to_string_lossy().replace('\\', "/"), "zip": zip});
+        let prepared = s.prepare_mesh_export(&p).unwrap();
+        assert!(s.mesh_hand_off.is_none());
+        let (reply, made) = write_prepared(&prepared).unwrap();
+        assert_eq!(made.len(), if zip { 1 } else { 2 });
+        assert!(!out.exists(), "the caller writes the files");
+        assert_eq!(run(&mut s, "assets.export3D", p.clone()), reply);
+        for (path, bytes) in &made {
+            assert_eq!(&std::fs::read(path).unwrap(), bytes, "{path}");
+        }
+        run(&mut s, "select.set", json!({"ids": [a]}));
+        run(&mut s, "object.move", json!({"dx": 5, "dy": 0}));
+        run(&mut s, "effect.setParams", json!({"index": 0, "params": {"depth": 60}}));
+        assert_ne!(write_prepared(&s.prepare_mesh_export(&p).unwrap()).unwrap().1, made, "the edit changes the files");
+        assert_eq!(write_prepared(&prepared).unwrap(), (reply, made));
+        // A refused one leaves commands writing as before.
+        assert!(s.prepare_mesh_export(&json!({"assets": [999]})).is_err());
+        assert!(s.mesh_hand_off.is_none());
+    }
+}
+
+/// A prepared export keeps its document's profiles and composite fonts when another document's are
+/// in use by the time it is written.
+#[test]
+fn a_prepared_3d_export_keeps_its_colors_and_composite_fonts() {
+    use vectorcraft_color::cms;
+    use vectorcraft_doc::text::{CharStyle, TextObject};
+    use vectorcraft_doc::{CompositeFont, CompositePart, CompositeParts, Node, NodeKind};
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session();
+    let a = extruded(&mut s, 10.0, "Box");
+    run(&mut s, "paint.setFill", json!({"color": "#336699"}));
+    run(&mut s, "assets.add3D", json!({"ids": [a]}));
+    let wide = cms::ColorSettings { rgb: cms::PROPHOTO_RGB.into(), ..Default::default() };
+    let wide = std::sync::Arc::new(cms::Cms::new(&wide).unwrap());
+    let (want, prepared) = cms::with_active(wide, || {
+        let want = write_prepared(&s.prepare_mesh_export(&json!({})).unwrap()).unwrap();
+        (want, s.prepare_mesh_export(&json!({})).unwrap())
+    });
+    let plain = cms::Cms::new(&cms::ColorSettings::default()).unwrap();
+    cms::with_active(std::sync::Arc::new(plain), || {
+        assert_ne!(write_prepared(&s.prepare_mesh_export(&json!({})).unwrap()).unwrap(), want, "the profiles change the files");
+        assert_eq!(write_prepared(&prepared).unwrap(), want);
+    });
+
+    let mut s = session();
+    let mut part = CompositePart::new(vectorcraft_text::FALLBACK_FAMILY, "Regular");
+    part.size = 50.0;
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    d.composite_fonts.push(CompositeFont { name: "Half size".into(), parts: CompositeParts::all(part), custom: Vec::new() });
+    let style = CharStyle { font_family: "Half size".into(), size: 36.0, ..Default::default() };
+    let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(craft_geom::Point::new(10.0, 60.0), "HH", style))));
+    let (layer, id) = (d.layers[0].id, text.id.0);
+    d.insert(Some(layer), 0, text).unwrap();
+    run(&mut s, "select.set", json!({"ids": [id]}));
+    run(&mut s, "effect.apply", json!({"effect": "threeD.extrude", "params": {"depth": 20.0}}));
+    run(&mut s, "assets.add3D", json!({"ids": [id]}));
+    let half = write_prepared(&s.prepare_mesh_export(&json!({})).unwrap()).unwrap();
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).composite_fonts.clear();
+    let missing = write_prepared(&s.prepare_mesh_export(&json!({})).unwrap()).unwrap();
+    assert_ne!(half, missing, "the document's own composite font sets the type");
+}
+
+/// A cancel stops an export of 3D assets before its next asset, with none of its files given.
+#[test]
+fn a_canceled_3d_export_gives_no_file() {
+    let mut s = session();
+    let ids = [10.0, 100.0].map(|x| extruded(&mut s, x, "Box"));
+    run(&mut s, "assets.add3D", json!({"ids": ids}));
+    let export = s.prepare_mesh_export(&json!({})).unwrap();
+    assert_eq!(write_prepared(&export).unwrap().1.len(), 2);
+    for stop in [0, 1] {
+        let token = CancelToken::new();
+        let steps = Rc::new(RefCell::new(vec![]));
+        let (canceled, seen) = (token.clone(), steps.clone());
+        let sink: cancel::ProgressSink = Rc::new(move |done, total, what| {
+            seen.borrow_mut().push((done, total, what.to_string()));
+            if done == stop {
+                canceled.cancel();
+            }
+        });
+        let mut given = 0;
+        let r = cancel::scope(&token, Some(sink), || {
+            export.write(&mut |_, _| {
+                given += 1;
+                Ok(())
+            })
+        });
+        assert!(matches!(r, Err(EngineError::Cancelled)), "{r:?}");
+        assert_eq!(given, 0);
+        let want: Vec<_> = (0..=stop).map(|done| (done, 2, crate::cmd::ASSET_STEP.to_string())).collect();
+        assert_eq!(*steps.borrow(), want);
+    }
+}
+
+/// A cancel that comes once the meshes are made, while the command looks for files to replace,
+/// leaves no file and no folder.
+#[test]
+fn a_3d_export_canceled_before_its_first_write_leaves_no_file() {
+    let mut s = session();
+    let ids = [10.0, 100.0].map(|x| extruded(&mut s, x, "Box"));
+    run(&mut s, "assets.add3D", json!({"ids": ids}));
+    let dir = vectorcraft_testkit::TempDir::new("mesh-late-cancel");
+    let out = dir.join("new");
+    let token = CancelToken::new();
+    let canceled = token.clone();
+    s.replace_check = Some(std::sync::Arc::new(move |_| {
+        canceled.cancel();
+        false
+    }));
+    let r = cancel::scope(&token, None, || s.execute("assets.export3D", &json!({"folder": out.to_str().unwrap()})));
+    assert!(token.is_cancelled(), "the files are looked for once their names are known");
+    assert!(matches!(r, Err(EngineError::Cancelled)), "{r:?}");
+    assert!(!out.exists(), "a canceled export makes no folder");
+}
+
+/// A cancel that comes while the first file is written, here when the command asks once more whether
+/// to replace the one at its path, keeps every file that is there.
+#[test]
+fn a_3d_export_canceled_during_its_first_write_keeps_the_files_there() {
+    let mut s = session();
+    let ids = [10.0, 100.0].map(|x| extruded(&mut s, x, "Box"));
+    run(&mut s, "assets.add3D", json!({"ids": ids}));
+    let dir = vectorcraft_testkit::TempDir::new("mesh-write-cancel");
+    let params = json!({"folder": dir.to_str().unwrap()});
+    let r = run(&mut s, "assets.export3D", params.clone());
+    let paths: Vec<_> = r["files"].as_array().unwrap().iter().map(|p| p.as_str().unwrap().to_string()).collect();
+    assert!(paths.len() > 1, "{paths:?}");
+    for path in &paths {
+        std::fs::write(path, b"before").unwrap();
+    }
+    let token = CancelToken::new();
+    let (canceled, asked) = (token.clone(), std::sync::Mutex::new(vec![]));
+    s.replace_check = Some(std::sync::Arc::new(move |path| {
+        let mut asked = asked.lock().unwrap();
+        if asked.iter().any(|p| p == path) {
+            canceled.cancel();
+        }
+        asked.push(path.to_string());
+        false
+    }));
+    let r = cancel::scope(&token, None, || s.execute("assets.export3D", &params));
+    assert!(matches!(r, Err(EngineError::Cancelled)), "{r:?}");
+    for path in &paths {
+        assert_eq!(std::fs::read(path).unwrap(), b"before", "{path}");
+    }
 }
 
 #[test]

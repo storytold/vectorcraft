@@ -3664,6 +3664,25 @@ fn materialized_brush_stamp_keeps_symbols_beyond_structural_depth() {
     assert!(art.visible && art.path_data().is_some());
 }
 
+/// The group that replaces a symbol instance in a brush stamp takes its effects without its
+/// Pathfinder effect, which does nothing on an instance.
+#[test]
+fn materialized_brush_symbols_leave_out_an_instances_pathfinder_effect() {
+    let mut doc = Document::new(20.0, 20.0);
+    doc.setup.discard_white_overprint = true;
+    let symbols = std::collections::BTreeMap::from([("S".to_string(), Arc::new(rect_art(10.0, 4.0)))]);
+    let plate = vectorcraft_doc::BrushPlate::with_source_symbols(|_| {}, Some(vectorcraft_doc::overprint::DiscardWhite::of(&doc)), symbols);
+    let mut stamp = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY });
+    for id in ["pathfinder.add", "stylize.dropShadow"] {
+        stamp.appearance.effects.push(vectorcraft_doc::Effect { id: id.into(), params: json!({}), visible: true });
+    }
+    let mut used = 0;
+    let mut budget = BrushSymbolBudget::new(&mut used, vectorcraft_doc::MAX_SYMBOL_NODES);
+    materialize_brush_symbols(&mut stamp, &doc, &plate, &mut budget, 0);
+    assert!(matches!(stamp.kind, NodeKind::Group { .. }));
+    assert_eq!(stamp.appearance.effects.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["stylize.dropShadow"]);
+}
+
 /// A symbol instance at the root of an opacity mask is filtered like one among the children: when
 /// its symbol draws a brushed stroke the mask goes (it would run the brush again from inside the
 /// mask, without end), and a mask whose root symbol is plain stays.
@@ -3813,6 +3832,25 @@ fn pieces_stop_at_the_callers_limit() {
             assert_eq!((pieces.len(), left), (count, 0), "{:?}: a limit of {limit}, {each} a piece", brush.kind);
         }
     }
+}
+
+/// A piece made of type comes off the caller's limit as one object and each byte of its text: with room
+/// for three pieces of two letters, three are made.
+#[test]
+fn pieces_of_type_come_off_the_callers_limit_by_their_text() {
+    // GUARDS: type took one object off the limit however long its text.
+    let doc = Document::new(1.0, 1.0);
+    let art = type_art(Paint::solid(Color::BLACK), Paint::None);
+    let brush = Brush { name: "b".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) };
+    let path = line(0.0, 0.0, 1000.0, 0.0);
+    let within = |mut left: usize| {
+        let pieces = brush.art_along(&doc, Some(&path), &stroke(1.0), &mut left).unwrap();
+        (pieces.len(), left)
+    };
+    let (all, left) = within(1_000_000);
+    assert!(all > 9, "{all} pieces");
+    assert_eq!(1_000_000 - left, 3 * all);
+    assert_eq!(within(9), (3, 0));
 }
 
 /// Pieces sized by the stroke's width profile come off the caller's limit too, with the outlines

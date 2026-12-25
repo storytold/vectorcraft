@@ -311,32 +311,90 @@ fn a_black_ink_background_of_a_soft_mask_is_the_clip_option() {
 }
 
 /// Blending in the art of a mask doesn't reach its gray backdrop, and a backdrop hidden by the art
-/// is left out of it.
+/// is left out of it. Blended art with nothing below it in the mask opens in Normal mode instead.
 #[test]
 fn a_gray_backdrop_of_a_soft_mask_is_apart_from_its_art() {
     let g = first_extra(1);
-    let blended = |mode: &str| {
+    let mask = |mode: BlendMode, content: &str| {
         let group = stream(
             &format!(
                 "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceRGB >> \
-                 /Resources << /ExtGState << /B << /BM /{mode} >> >> >>"
+                 /Resources << /ExtGState << /B << /BM /{mode:?} >> >> >>"
             ),
-            "/B gs 0.5 0.5 0.5 rg 40 40 20 20 re f",
+            content,
         );
-        one_page(
+        let page = one_page(
             "/GS0 gs 1 0 0 rg 0 0 100 100 re f",
             &format!("/ExtGState << /GS0 << /SMask << /Type /Mask /S /Luminosity /BC [0.4 0.4 0.4] /G {g} 0 R >> >> >>"),
             &[&group],
-        )
+        );
+        the_mask(&open(&page)).1.art
     };
-    for mode in ["Normal", "Multiply", "Screen"] {
-        let (_, m) = the_mask(&open(&blended(mode)));
-        let art = m.art.children().expect("the backdrop and the art");
-        assert_eq!(art.len(), 2, "{mode}");
-        assert_eq!(art[1].isolate, mode != "Normal", "{mode}");
+    // The blend modes in `n` other than Normal.
+    let blends = |n: &Node| {
+        let mut out = vec![];
+        n.walk(&mut |n| out.extend(Some(n.blend).filter(|b| *b != BlendMode::Normal)));
+        out
+    };
+    let square = "/B gs 0.5 0.5 0.5 rg 40 40 20 20 re f";
+    for mode in [BlendMode::Normal, BlendMode::Multiply, BlendMode::Screen] {
+        // Over another square: the two are in an isolated group on the backdrop.
+        let art = mask(mode, &format!("0.7 0.7 0.7 rg 30 30 20 20 re f {square}"));
+        assert_eq!(mask_fills(&art).len(), 3, "{mode:?}");
+        let above = art.children().expect("the backdrop and the art").get(1..).unwrap_or_default();
+        if mode == BlendMode::Normal {
+            assert!(blends(&art).is_empty() && !above.iter().any(|n| n.isolate));
+        } else {
+            let [group] = above else { panic!("{mode:?}: one group: {above:#?}") };
+            assert!(group.isolate && mask_fills(group).len() == 2, "{mode:?}");
+            assert_eq!(blends(group), [mode]);
+        }
+        // Alone: the square on the backdrop.
+        let art = mask(mode, square);
+        let [_, alone] = art.children().expect("the backdrop and the art").as_slice() else { panic!("{mode:?}: {art:#?}") };
+        assert!(!alone.isolate && blends(&art).is_empty(), "{mode:?}");
+        assert_eq!(mask_fills(&art).len(), 2, "{mode:?}");
     }
     let hidden = masked("/S /Luminosity /BC [0.4 0.4 0.4]", "0.7 0.7 0.7 rg 0 0 100 100 re f 1 1 1 rg 40 40 20 20 re f");
     assert_eq!(mask_fills(&the_mask(&open(&hidden)).1.art).len(), 2);
+}
+
+/// A black or white background of a soft mask that has a blend mode, as the art above it does, stays in
+/// the mask's art, where the art above blends with it. It opens in Normal mode, with nothing below it.
+#[test]
+fn a_background_of_a_soft_mask_with_a_blend_mode_stays_below_the_art_that_blends_with_it() {
+    let g = first_extra(1);
+    // On the page, red shows at (10, 50) through the background, and at (50, 50) through the square.
+    let (red, half, none) = ([255, 0, 0], [255, 128, 128], [255; 3]);
+    // The gray of the background and of the square, and the colors on the page.
+    for (mode, background, square, outside, inside) in [
+        // 0 * 1 = 0, and 1 * 0.5 = 0.5.
+        (BlendMode::Multiply, 0, 1.0, none, none),
+        (BlendMode::Multiply, 1, 0.5, red, half),
+        // 1 + 0.5 - 1 * 0.5 = 1, and 0 + 0.5 - 0 = 0.5.
+        (BlendMode::Screen, 1, 0.5, red, red),
+        (BlendMode::Screen, 0, 0.5, none, half),
+        // |1 - 1| = 0.
+        (BlendMode::Difference, 1, 1.0, red, none),
+    ] {
+        let case = format!("{mode:?} on {background}");
+        let group = stream(
+            &format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceGray >> \
+                 /Resources << /ExtGState << /B << /BM /{mode:?} >> >> >>"
+            ),
+            &format!("/B gs {background} g 0 0 100 100 re f {square} g 40 40 20 20 re f"),
+        );
+        let resources = format!("/ExtGState << /GS0 << /SMask << /Type /Mask /S /Luminosity /G {g} 0 R >> >> >>");
+        let d = open(&one_page("/GS0 gs 1 0 0 rg 0 0 100 100 re f", &resources, &[&group]));
+        let (_, m) = the_mask(&d);
+        let [below, above] = m.art.children().expect("the background and the square").as_slice() else { panic!("{case}: {:#?}", m.art) };
+        assert_eq!((below.blend, above.blend), (BlendMode::Normal, mode), "{case}");
+        let drawn = vectorcraft_testkit::raster::render_artboard(&d);
+        for (at, want) in [(10, outside), (50, inside)] {
+            vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
+        }
+    }
 }
 
 /// A gray backdrop reaches as far as what is masked shows: past an artboard on the trim box, and
@@ -484,6 +542,34 @@ fn a_transfer_function_reaches_the_gradients_and_images_of_a_soft_mask() {
     let [v, ..] = r.document.images[&im.key].sample(0.5, 0.5, 1).unwrap();
     assert!(v.abs_diff(32) <= 1, "{v}");
     assert!(!notes_transfer(&r), "{:?}", r.warnings);
+
+    // Art with a blend mode at the bottom of the mask has nothing to blend with: a shape, a gradient that
+    // ends at x = 80, and that one in an isolated group.
+    let bounded = "/Shading << /S << /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 80 0] /Extend [false false] /Function << /FunctionType 2 /Domain [0 1] /C0 [0.5] /C1 [0.5] /N 1 >> >> >>";
+    let form = stream(
+        &format!(
+            "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /I true >> /Resources << /ExtGState << /Mul << /BM /Multiply >> >> {bounded} >>"
+        ),
+        "/Mul gs /S sh",
+    );
+    let resources = format!("{bounded} /XObject << /X {{0}} >>");
+    for content in ["/Mul gs 0.5 g 0 0 80 100 re f", "/Mul gs /S sh", "/X Do"] {
+        let r = transferred("Luminosity", cube, content, &resources, &[&form]);
+        assert!(!notes_transfer(&r), "{content}: {:?}", r.warnings);
+        let mut read = 0;
+        the_mask(&r.document).1.art.walk(&mut |n| {
+            assert_eq!(n.blend, BlendMode::Normal, "{content}");
+            let Some(f) = n.appearance.fill() else { return };
+            let color = match &f.paint {
+                Paint::Gradient(g) => g.gradient.sample(0.5).0,
+                paint => paint.color().expect("a gradient or a solid fill"),
+            };
+            let lum = crate::import_mask::luminance(&color);
+            assert!((lum - 0.125).abs() < 0.01, "{content}: {lum}");
+            read += 1;
+        });
+        assert_eq!(read, 1, "{content}");
+    }
 
     let cell =
         stream("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 9 9] /XStep 9 /YStep 9 /Resources << >>", "1 g 0 0 5 5 re f");
@@ -688,6 +774,978 @@ fn half_opaque_elements_of_a_knockout_group_knock_out_the_whole_area_they_paint(
         vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, [128, 128, 255], 4);
     }
     vectorcraft_testkit::raster::assert_rgb(&drawn, 33, 50, [255, 0, 0], 4);
+}
+
+/// A page that draws a yellow square, if `yellow`, and a form over it: a red square and then `ops`, a
+/// knockout group or not, cut to the box from 0, 0 to `width`, 100. The graphics states /H and /Q are
+/// 50% and 25% opaque, /M is 50% and multiplies, /S has a soft mask, 50% left of x = 30, and that of /I
+/// is one image, 50% left of x = 50. /X1 is a group of a blue rectangle and a black one over its right
+/// half.
+fn drawn_in_a_form(knockout: bool, yellow: bool, width: u32, ops: &str) -> Document {
+    let x = first_extra(1);
+    let form = stream(
+        &format!(
+            "/Type /XObject /Subtype /Form /BBox [0 0 {width} 100] /Group << /S /Transparency /K {knockout} >> /Resources << /XObject << /X1 {} 0 R >> /ExtGState << /H << /ca 0.5 >> /Q << /ca 0.25 /BM /Normal >> /M << /ca 0.5 /BM /Multiply >> /S << /SMask << /S /Luminosity /G {} 0 R >> >> /I << /SMask << /S /Luminosity /G {} 0 R >> >> >> >>",
+            x + 1,
+            x + 2,
+            x + 3
+        ),
+        &format!("1 0 0 rg 0 0 100 100 re f {ops}"),
+    );
+    let group =
+        stream("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency >>", "0 0 1 rg 10 40 40 20 re f 0 g 30 40 20 20 re f");
+    let [mask, image_mask] = ["0.5 g 0 0 30 100 re f 1 g 30 0 70 100 re f", "100 0 0 100 0 0 cm BI /W 2 /H 1 /BPC 8 /CS /G /F /AHx ID 80FF> EI"]
+        .map(|ops| stream("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceGray >>", ops));
+    let below = if yellow { "1 1 0 rg 0 0 100 100 re f" } else { "" };
+    open(&one_page(&format!("{below} /X0 Do"), &format!("/XObject << /X0 {x} 0 R >>"), &[&form, &group, &mask, &image_mask]))
+}
+
+/// How many objects each clip group of `d` holds, its clipping path left out.
+fn clip_groups(d: &Document) -> Vec<usize> {
+    all(d).iter().filter(|n| matches!(n.kind, NodeKind::Group { clip: true, .. })).map(|n| n.children().unwrap().len() - 1).collect()
+}
+
+/// How many objects each knockout group of `d` holds.
+fn knockout_groups(d: &Document) -> Vec<usize> {
+    all(d).iter().filter(|n| n.knockout == Knockout::On).map(|n| n.children().unwrap().len()).collect()
+}
+
+/// A clipping path that cuts the top corners of the page off.
+const CORNERS_CUT: &str = "-20 0 m 120 0 l 50 140 l h W n";
+
+/// Objects of different opacities or blend modes in a clipping path of a knockout group are elements of
+/// that group, as those drawn with no clip are (ISO 32000-1, 8.5.4 and 11.4.6): each hides the art of the
+/// group below it. Each case has the clip groups the objects open in, and the colors at 50 pt of the
+/// height.
+#[test]
+fn objects_of_different_opacities_in_a_clip_replace_the_art_of_a_knockout_group_below_them() {
+    let (red, half_blue, light_green) = ([255, 0, 0], [128, 128, 255], [191, 255, 191]);
+    let blue = "/H gs 0 0 1 rg 10 40 40 20 re f";
+    let green = "/Q gs 0 1 0 rg 30 40 40 20 re f";
+    type Colors = Vec<(u32, [u8; 3])>;
+    let cases: [(&str, bool, String, Vec<usize>, Colors); 5] = [
+        (
+            "two opacities",
+            false,
+            format!("q {CORNERS_CUT} {blue} {green} Q"),
+            vec![1, 1],
+            vec![(5, red), (20, half_blue), (40, light_green), (60, light_green), (80, red)],
+        ),
+        (
+            "an opaque object below",
+            false,
+            format!("q {CORNERS_CUT} 0 g 0 40 100 20 re f {blue} Q"),
+            vec![1, 1],
+            vec![(7, [0, 0, 0]), (20, half_blue), (80, [0, 0, 0])],
+        ),
+        (
+            // The inner clip leaves the green right of x = 57.5.
+            "a clip in a clip",
+            false,
+            format!("q {CORNERS_CUT} {blue} q 25 0 m 90 0 l 90 100 l h W n {green} Q Q"),
+            vec![1, 1, 1],
+            vec![(20, half_blue), (40, half_blue), (53, red), (65, light_green), (80, red)],
+        ),
+        (
+            // Cyan multiplied with the yellow below the knockout group is green.
+            "a blend mode",
+            true,
+            format!("q {CORNERS_CUT} /M gs 0 1 1 rg 10 40 40 20 re f {green} Q"),
+            vec![1, 1],
+            vec![(5, red), (20, [128, 255, 0]), (40, [191, 255, 0]), (60, [191, 255, 0])],
+        ),
+        (
+            "a group",
+            false,
+            format!("q {CORNERS_CUT} {green} /H gs /X1 Do Q"),
+            vec![1, 1],
+            vec![(5, red), (20, half_blue), (40, [128, 128, 128]), (60, light_green), (80, red)],
+        ),
+    ];
+    for (case, yellow, ops, clips, colors) in cases {
+        let d = drawn_in_a_form(true, yellow, 100, &ops);
+        assert_eq!(clip_groups(&d), clips, "{case}");
+        // The red square, and each clip group that is in no other.
+        assert_eq!(knockout_groups(&d), [3], "{case}");
+        let drawn = vectorcraft_testkit::raster::render_artboard(&d);
+        for (at, want) in colors {
+            vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
+        }
+    }
+}
+
+/// An object with a soft mask in a clipping path of a knockout group hides the art of the group below it
+/// where the mask lets half of it show too, as one drawn with no clip does. The mask's art is two
+/// rectangles, or one image.
+#[test]
+fn a_masked_object_in_a_clip_replaces_the_art_of_a_knockout_group_below_it() {
+    for (state, image) in [("S", false), ("I", true)] {
+        let blue = format!("/{state} gs 0 0 1 rg 10 40 40 20 re f");
+        let [clipped, open] = [format!("q {CORNERS_CUT} {blue} Q"), blue].map(|ops| drawn_in_a_form(true, false, 100, &ops));
+        assert_eq!((clip_groups(&clipped), clip_groups(&open)), (vec![1], vec![]), "{state}");
+        let mut masked = vec![];
+        clipped.walk(|n| {
+            if let Some(m) = &n.extras().mask {
+                masked.push((n.is_container(), matches!(m.art.kind, NodeKind::Image(_))));
+            }
+        });
+        assert_eq!(masked, [(true, image)], "{state}: the clip group has the mask, and the object in it none");
+        let [clipped, open] = [clipped, open].map(|d| vectorcraft_testkit::raster::render_artboard(&d));
+        for at in [5, 20, 40, 60] {
+            vectorcraft_testkit::raster::assert_rgb(&clipped, at, 50, open.over_white(at, 50), 4);
+        }
+        let half = clipped.over_white(20, 50);
+        assert!(half[0].abs_diff(half[1]) <= 4, "{state}: blue on white, with no red: {half:?}");
+    }
+}
+
+/// How the knockout group of [`glyphs_in_a_knockout_group`] is drawn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Round {
+    /// Straight on the page.
+    Page,
+    /// In another knockout group, after the art given ([`UNDER`], [`BESIDE`], or none).
+    Knockout(&'static str),
+    /// The same, in a group between the two that does not knock out.
+    PlainInKnockout(&'static str),
+    /// Over a yellow square in a group that does not knock out, in a knockout group with [`BESIDE`].
+    OverYellowInKnockout,
+    /// A group that does not knock out instead, in a knockout group with [`BESIDE`].
+    PlainAlone,
+}
+
+/// A green square over the whole page.
+const UNDER: &str = "0 0.5 0 rg 0 0 100 100 re f";
+/// A black square in the top right corner of the page, away from the glyphs.
+const BESIDE: &str = "0 g 90 90 5 5 re f";
+
+/// A page that draws a knockout group with `ops`, in `round`. /T3 is a Type 3 font whose glyphs a and b
+/// are a blue square and a green one of the font's size, and whose glyph c is a yellow one with a 50%
+/// white square of half its size on its middle. The graphics states /H and /Q are 50% and 25% opaque,
+/// and /M multiplies. The page draws `below` under it all.
+fn glyphs_in_a_knockout_group(below: &str, round: Round, ops: &str) -> Document {
+    let x = first_extra(1);
+    let group = "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /K true >>";
+    let own = if round == Round::PlainAlone { group.replace(" /K true", "") } else { group.to_string() };
+    let inner = stream(
+        &format!("{own} /Resources << /Font << /T3 {} 0 R >> /ExtGState << /H << /ca 0.5 >> /Q << /ca 0.25 >> /M << /BM /Multiply >> >> >>", x + 2),
+        ops,
+    );
+    let (next, other) = match round {
+        Round::Page => (x, ""),
+        Round::Knockout(other) => (x, other),
+        Round::PlainInKnockout(other) => (x + 6, other),
+        Round::OverYellowInKnockout => (x + 6, BESIDE),
+        Round::PlainAlone => (x, BESIDE),
+    };
+    let outer = stream(&format!("{group} /Resources << /XObject << /X1 {next} 0 R >> >>"), &format!("{other} /X1 Do"));
+    let yellow = if round == Round::OverYellowInKnockout { "1 1 0 rg 0 0 100 100 re f" } else { "" };
+    let plain = stream(
+        &format!("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency >> /Resources << /XObject << /X1 {x} 0 R >> >>"),
+        &format!("{yellow} /X1 Do"),
+    );
+    let font = format!(
+        "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << /a {} 0 R /b {} 0 R /c {} 0 R >> /Encoding << /Type /Encoding /Differences [97 /a /b /c] >> /FirstChar 97 /LastChar 99 /Widths [1000 1000 1000] /Resources << /ExtGState << /H << /ca 0.5 >> >> >> >>",
+        x + 3,
+        x + 4,
+        x + 5
+    );
+    let [a, b] = ["0 0 1", "0 1 0"].map(|color| stream("", &format!("1000 0 d0 {color} rg 0 0 1000 1000 re f")));
+    let c = stream("", "1000 0 d0 1 1 0 rg 0 0 1000 1000 re f /H gs 1 g 250 250 500 500 re f");
+    let drawn = if round == Round::Page { x } else { x + 1 };
+    open(&one_page(&format!("{below} /X0 Do"), &format!("/XObject << /X0 {drawn} 0 R >>"), &[&inner, &outer, &font, &a, &b, &c, &plain]))
+}
+
+/// The art of one glyph of a Type 3 font is one element of a knockout group: a see-through object in it
+/// shows the glyph's own art below it, and not that of the group.
+#[test]
+fn the_objects_of_one_type3_glyph_show_through_each_other_in_a_knockout_group() {
+    let (red, yellow, pale, green) = ([255, 0, 0], [255, 255, 0], [255, 255, 128], [0, 255, 0]);
+    // The glyph c is from x = 10 to 30, and its white square from 15 to 25.
+    let one = "BT /T3 20 Tf 10 40 Td (c) Tj ET";
+    let two = "BT /T3 20 Tf 10 40 Td [(c) 0 (b)] TJ ET";
+    for (below, beside) in [("", [255; 3]), ("1 0 0 rg 0 0 100 100 re f", red)] {
+        for (glyphs, next) in [(one, beside), (two, green)] {
+            let d = glyphs_in_a_knockout_group("", Round::Page, &format!("{below} {glyphs}"));
+            let drawn = vectorcraft_testkit::raster::render_artboard(&d);
+            for (at, want) in [(5, beside), (12, yellow), (20, pale), (28, yellow), (40, next), (60, beside)] {
+                vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
+            }
+        }
+    }
+}
+
+/// See-through glyphs of a Type 3 font in a group that does not knock out, in a knockout group, show
+/// through each other.
+#[test]
+fn type3_glyphs_in_a_plain_group_in_a_knockout_group_show_through_each_other() {
+    let d = glyphs_in_a_knockout_group("", Round::PlainAlone, "/H gs BT /T3 20 Tf 10 40 Td (a) Tj ET BT /T3 20 Tf 20 40 Td (b) Tj ET");
+    let drawn = vectorcraft_testkit::raster::render_artboard(&d);
+    // Half green over half blue on white.
+    for (at, want) in [(5, [255; 3]), (15, [128, 128, 255]), (25, [64, 191, 128]), (35, [128, 255, 128]), (60, [255; 3])] {
+        vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
+    }
+}
+
+/// See-through glyphs of a Type 3 font, which open as a group of their art, are elements of the
+/// knockout group they are drawn in: each replaces the art below it and the glyphs before it, whether a
+/// clip cuts them or not.
+#[test]
+fn see_through_type3_glyphs_replace_the_art_of_a_knockout_group_below_them() {
+    let (red, half_blue, half_green, light_green) = ([255, 0, 0], [128, 128, 255], [128, 255, 128], [191, 255, 191]);
+    // The first glyph is from x = 10 to 30, and the second from 20 to 40 or from 30 to 50.
+    let one_opacity = "/H gs BT /T3 20 Tf 10 40 Td [(a) 500 (b)] TJ ET";
+    let two = "BT /T3 20 Tf 10 40 Td /H gs (a) Tj /Q gs (b) Tj ET";
+    for clip in ["", CORNERS_CUT] {
+        for (glyphs, colors) in [
+            (one_opacity, [(5, red), (15, half_blue), (25, half_green), (35, half_green), (60, red)]),
+            (two, [(5, red), (20, half_blue), (40, light_green), (45, light_green), (60, red)]),
+        ] {
+            let d = glyphs_in_a_knockout_group("", Round::Page, &format!("1 0 0 rg 0 0 100 100 re f q {clip} {glyphs} Q"));
+            let drawn = vectorcraft_testkit::raster::render_artboard(&d);
+            for (at, want) in colors {
+                vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
+            }
+            if clip.is_empty() {
+                let mut groups = all(&d);
+                groups.retain(|n| n.name.as_deref() == Some("<g>"));
+                assert!(!groups.is_empty(), "{glyphs}");
+                for g in groups {
+                    assert!(g.passes_knockout_through(), "{glyphs}: the group of the glyphs stays neutral");
+                }
+            }
+        }
+    }
+}
+
+/// Glyphs of a Type 3 font that are all the art of a knockout group, or beside other art of it, replace
+/// each other, and the art of a knockout group round it. The outer group has art below the glyphs, art
+/// beside them, or no other art.
+#[test]
+fn type3_glyphs_in_a_knockout_group_replace_each_other_and_the_art_round_it_below_them() {
+    let one_opacity = "/H gs BT /T3 20 Tf 10 40 Td [(a) 500 (b)] TJ ET";
+    let two = "BT /T3 20 Tf 10 40 Td /H gs (a) Tj /Q gs (b) Tj ET";
+    let (dark, white, half_blue, half_green, light_green) = ([0, 128, 0], [255; 3], [128, 128, 255], [128, 255, 128], [191, 255, 191]);
+    let rounds = [
+        (Round::Page, white),
+        (Round::Knockout(UNDER), dark),
+        (Round::Knockout(BESIDE), white),
+        (Round::Knockout(""), white),
+        (Round::PlainInKnockout(UNDER), dark),
+        (Round::PlainInKnockout(BESIDE), white),
+        (Round::PlainInKnockout(""), white),
+    ];
+    for (round, beside) in rounds {
+        for clip in ["", CORNERS_CUT] {
+            for (glyphs, colors) in [
+                (one_opacity, [(5, beside), (15, half_blue), (25, half_green), (35, half_green), (60, beside)]),
+                (two, [(5, beside), (20, half_blue), (40, light_green), (45, light_green), (60, beside)]),
+            ] {
+                for other in ["", "0 g 90 90 5 5 re f"] {
+                    let d = glyphs_in_a_knockout_group("", round, &format!("{other} q {clip} {glyphs} Q"));
+                    let drawn = vectorcraft_testkit::raster::render_artboard(&d);
+                    for (at, want) in colors {
+                        vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Glyphs of a Type 3 font that are all the art of a knockout group blend with the page below it, also
+/// when it is in another knockout group, or in a group in one, and replace each other, whether a clip cuts
+/// them or not.
+#[test]
+fn blended_type3_glyphs_alone_in_a_knockout_group_blend_with_the_page() {
+    let (yellow, dark) = ([255, 255, 0], [0, 128, 0]);
+    let rounds = [
+        (Round::Page, 1, yellow),
+        (Round::Knockout(UNDER), 2, dark),
+        (Round::Knockout(BESIDE), 2, yellow),
+        (Round::Knockout(""), 1, yellow),
+        (Round::PlainInKnockout(UNDER), 2, dark),
+        (Round::PlainInKnockout(BESIDE), 2, yellow),
+        (Round::PlainInKnockout(""), 1, yellow),
+    ];
+    for (round, elements, beside) in rounds {
+        for clip in ["", CORNERS_CUT] {
+            let glyphs = format!("q {clip} /M gs BT /T3 20 Tf 10 40 Td [(a) 500 (b)] TJ ET Q");
+            let d = glyphs_in_a_knockout_group("1 1 0 rg 0 0 100 100 re f", round, &glyphs);
+            assert_eq!(knockout_groups(&d), [elements], "{round:?}: the glyphs are one group");
+            let drawn = vectorcraft_testkit::raster::render_artboard(&d);
+            // Blue multiplied with yellow is black, and green stays.
+            for (at, want) in [(5, beside), (15, [0, 0, 0]), (25, [0, 255, 0]), (35, [0, 255, 0]), (60, beside)] {
+                vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
+            }
+        }
+    }
+}
+
+/// Blended glyphs of a Type 3 font that are all the art of a knockout group blend with the art below them
+/// in a group round it that does not knock out, in another knockout group.
+#[test]
+fn blended_type3_glyphs_blend_with_the_art_of_a_group_between_two_knockout_groups() {
+    let d = glyphs_in_a_knockout_group("", Round::OverYellowInKnockout, "/M gs BT /T3 20 Tf 10 40 Td [(a) 0 (b)] TJ ET");
+    let drawn = vectorcraft_testkit::raster::render_artboard(&d);
+    let yellow = [255, 255, 0];
+    // Blue multiplied with yellow is black, and green stays.
+    for (at, want) in [(5, yellow), (20, [0, 0, 0]), (40, [0, 255, 0]), (60, yellow)] {
+        vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
+    }
+}
+
+/// The box of a knockout group's form, and clips in it, that hold all of its art go round the knockout
+/// group, whose elements replace each other.
+#[test]
+fn a_clip_round_all_the_art_of_a_knockout_group_keeps_it_knocking_out() {
+    let art = "/H gs 0 0 1 rg 10 40 40 20 re f /Q gs 0 1 0 rg 30 40 40 20 re f";
+    let d = drawn_in_a_form(true, false, 60, art);
+    assert_eq!((clip_groups(&d), knockout_groups(&d)), (vec![1], vec![3]), "the knockout group, and the three objects in it");
+    let drawn = vectorcraft_testkit::raster::render_artboard(&d);
+    for (at, want) in [(5, [255, 0, 0]), (20, [128, 128, 255]), (40, [191, 255, 191]), (55, [191, 255, 191]), (80, [255, 255, 255])] {
+        vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
+    }
+    // One object in the box has nothing to knock out.
+    let d = drawn_in_a_form(true, false, 60, "");
+    assert_eq!((clip_groups(&d), knockout_groups(&d)), (vec![1], vec![]));
+}
+
+/// Objects of a group that a knockout group's form draws are one element of the knockout group together,
+/// and show through each other (ISO 32000-1, 11.4.6), whether the box of the form is a clip round them
+/// or holds them.
+#[test]
+fn a_group_in_the_box_of_a_knockout_group_does_not_knock_itself_out() {
+    let x = first_extra(1);
+    for (knockout_width, isolated) in [(60, true), (60, false), (100, true), (100, false)] {
+        let form = stream(
+            &format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 {knockout_width} 100] /Group << /S /Transparency /K true >> /Resources << /XObject << /X1 {} 0 R >> >>",
+                x + 1
+            ),
+            "/X1 Do",
+        );
+        // The box of the group holds its art, or cuts it too.
+        for width in [100, 55] {
+            let case = format!("{knockout_width}, {isolated}, {width}");
+            let d = open(&one_page("/X0 Do", &format!("/XObject << /X0 {x} 0 R >>"), &[&form, &two_in_a_group(width, isolated, 0.5)]));
+            assert!(knockout_groups(&d).is_empty(), "{case}");
+            assert!(all(&d).iter().all(|n| n.knockout == Knockout::Neutral), "{case}: the group's objects, without the group");
+            let drawn = vectorcraft_testkit::raster::render_artboard(&d);
+            for (at, want) in [(20, [255, 128, 128]), (40, [128, 64, 191]), (52, [128, 128, 255])] {
+                vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
+            }
+        }
+    }
+}
+
+/// A group among other elements in the box of a knockout group's form does not keep them from knocking
+/// each other out. It stays one element when its objects show through each other and no art of the
+/// knockout group is below it.
+#[test]
+fn elements_beside_a_group_in_the_box_of_a_knockout_group_replace_each_other() {
+    let x = first_extra(1);
+    let form = stream(
+        &format!(
+            "/Type /XObject /Subtype /Form /BBox [0 0 60 100] /Group << /S /Transparency /K true >> /Resources << /XObject << /X1 {} 0 R >> /ExtGState << /Q << /ca 0.25 >> >> >>",
+            x + 1
+        ),
+        "0 g 10 70 20 20 re f /X1 Do /Q gs 0 1 0 rg 10 70 20 20 re f",
+    );
+    for isolated in [true, false] {
+        for (opacity, elements, over) in [(0.5, 3, [128, 64, 191]), (1.0, 4, [0, 0, 255])] {
+            let case = format!("{isolated}, {opacity}");
+            let d = open(&one_page("/X0 Do", &format!("/XObject << /X0 {x} 0 R >>"), &[&form, &two_in_a_group(100, isolated, opacity)]));
+            assert_eq!((clip_groups(&d), knockout_groups(&d)), (vec![1], vec![elements]), "{case}");
+            let drawn = vectorcraft_testkit::raster::render_artboard(&d);
+            // Green on white and not on the black square, and the blue rectangle over the red one.
+            for (at, want) in [((20, 20), [191, 255, 191]), ((40, 50), over), ((70, 50), [255, 255, 255])] {
+                vectorcraft_testkit::raster::assert_rgb(&drawn, at.0, at.1, want, 4);
+            }
+        }
+    }
+}
+
+/// Does the import say that it took a group of a knockout group apart?
+fn notes_group_taken_apart(r: &ImportReport) -> bool {
+    r.warnings.iter().any(|w| w.contains("was taken apart"))
+}
+
+/// The objects of a group over other art of its knockout group are elements of that group: none of the
+/// art below shows through them, whether the box of the form cuts the art or not. The import says so.
+#[test]
+fn a_see_through_group_over_other_art_of_a_knockout_group_replaces_it() {
+    let x = first_extra(1);
+    for (width, isolated) in [(60, true), (60, false), (100, true), (100, false)] {
+        let form = stream(
+            &format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 {width} 100] /Group << /S /Transparency /K true >> /Resources << /XObject << /X1 {} 0 R >> >>",
+                x + 1
+            ),
+            "0 0.5 0 rg 0 0 100 100 re f /X1 Do",
+        );
+        let r = open_with(&one_page("/X0 Do", &format!("/XObject << /X0 {x} 0 R >>"), &[&form, &two_in_a_group(100, isolated, 0.5)]), |_| {});
+        assert!(notes_group_taken_apart(&r), "{width}, {isolated}: {:?}", r.warnings);
+        let d = r.document;
+        assert_eq!(knockout_groups(&d), [3], "{width}, {isolated}");
+        let drawn = vectorcraft_testkit::raster::render_artboard(&d);
+        // Red alone, and blue in place of it, on white with no green.
+        for (at, want) in [(5, [0, 128, 0]), (20, [255, 128, 128]), (40, [128, 128, 255])] {
+            vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
+        }
+    }
+}
+
+/// Art that leaves the place of a group free, round it or cut away by a clip, is not below it.
+#[test]
+fn art_beside_a_see_through_group_in_a_knockout_group_leaves_it_whole() {
+    let x = first_extra(1);
+    for (beside, elements) in [("0 g 0 0 5 5 re f 80 90 10 10 re f", 3), ("q 0 0 m 5 0 l 8 100 l 0 100 l h W n 0 g 0 0 100 100 re f Q", 2)] {
+        let form = stream(
+            &format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /K true >> /Resources << /XObject << /X1 {} 0 R >> >>",
+                x + 1
+            ),
+            &format!("{beside} /X1 Do"),
+        );
+        let r = open_with(&one_page("/X0 Do", &format!("/XObject << /X0 {x} 0 R >>"), &[&form, &two_in_a_group(100, false, 0.5)]), |_| {});
+        assert!(!notes_group_taken_apart(&r), "{beside}: {:?}", r.warnings);
+        let d = r.document;
+        assert_eq!(knockout_groups(&d), [elements], "{beside}");
+        let drawn = vectorcraft_testkit::raster::render_artboard(&d);
+        for (at, want) in [(20, [255, 128, 128]), (40, [128, 64, 191])] {
+            vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
+        }
+    }
+}
+
+/// A group none of whose objects lets the art below it show stays whole: that art is in a gap between
+/// them, or an opaque object of the group is between the two.
+#[test]
+fn a_group_that_hides_the_art_below_it_in_a_knockout_group_stays_whole() {
+    let x = first_extra(1);
+    type Colors = [(u32, [u8; 3]); 3];
+    let cases: [(&str, &str, &str, Colors); 2] = [
+        (
+            "a gap",
+            "0 g 60 40 10 20 re f",
+            "/H gs 1 0 0 rg 10 40 40 20 re f 0 0 1 rg 30 40 20 20 re f 80 40 10 20 re f",
+            [(40, [128, 64, 191]), (65, [0, 0, 0]), (85, [128, 128, 255])],
+        ),
+        (
+            "an opaque object",
+            "0 0.5 0 rg 0 0 100 100 re f",
+            "1 1 0 rg 10 30 60 40 re f /H gs 0 0 1 rg 20 40 30 20 re f",
+            [(5, [0, 128, 0]), (15, [255, 255, 0]), (40, [128, 128, 128])],
+        ),
+    ];
+    for (case, below, ops, colors) in cases {
+        let form = stream(
+            &format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /K true >> /Resources << /XObject << /X1 {} 0 R >> >>",
+                x + 1
+            ),
+            &format!("{below} /X1 Do"),
+        );
+        let group = stream(
+            "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency >> /Resources << /ExtGState << /H << /ca 0.5 >> >> >>",
+            ops,
+        );
+        let d = open(&one_page("/X0 Do", &format!("/XObject << /X0 {x} 0 R >>"), &[&form, &group]));
+        assert_eq!(knockout_groups(&d), [2], "{case}");
+        let drawn = vectorcraft_testkit::raster::render_artboard(&d);
+        for (at, want) in colors {
+            vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
+        }
+    }
+}
+
+/// The art of a group between two knockout groups shows through the elements of the inner one, which
+/// are drawn on it (ISO 32000-1, 11.4.6).
+#[test]
+fn a_group_between_two_knockout_groups_shows_through_the_inner_one() {
+    let x = first_extra(1);
+    let form = |knockout: bool, next: usize, ops: &str| {
+        stream(
+            &format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /K {knockout} >> /Resources << /XObject << /X1 {} 0 R >> >>",
+                x + next
+            ),
+            ops,
+        )
+    };
+    let outer = form(true, 1, "0 g 90 90 5 5 re f /X1 Do");
+    let between = form(false, 2, "0 0.5 0 rg 0 0 80 80 re f /X1 Do");
+    let inner = form(true, 3, "0 g 0 0 5 5 re f /X1 Do");
+    let d = open(&one_page("/X0 Do", &format!("/XObject << /X0 {x} 0 R >>"), &[&outer, &between, &inner, &two_in_a_group(100, false, 0.5)]));
+    assert_eq!(knockout_groups(&d), [2, 2]);
+    let drawn = vectorcraft_testkit::raster::render_artboard(&d);
+    // Half of red on the green, and half of blue on both.
+    for (at, want) in [(5, [0, 128, 0]), (20, [128, 64, 0]), (40, [64, 32, 128])] {
+        vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
+    }
+}
+
+/// A group in a knockout group that is in another one replaces the art of the outer one below it too.
+#[test]
+fn a_see_through_group_two_knockout_groups_deep_replaces_the_art_of_both() {
+    let x = first_extra(1);
+    let form = |ops: &str| {
+        stream(
+            &format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /K true >> /Resources << /XObject << /X1 {} 0 R /X2 {} 0 R >> /ExtGState << /Q << /ca 0.25 >> >> >>",
+                x + 1,
+                x + 2
+            ),
+            ops,
+        )
+    };
+    let (outer, inner) = (form("0 0.5 0 rg 0 0 100 100 re f /X1 Do"), form("/X2 Do /Q gs 1 1 0 rg 70 40 20 20 re f"));
+    let d = open(&one_page("/X0 Do", &format!("/XObject << /X0 {x} 0 R >>"), &[&outer, &inner, &two_in_a_group(100, false, 0.5)]));
+    assert_eq!(knockout_groups(&d), [4], "the square, and the elements of the inner group");
+    let drawn = vectorcraft_testkit::raster::render_artboard(&d);
+    for (at, want) in [(5, [0, 128, 0]), (20, [255, 128, 128]), (40, [128, 128, 255]), (80, [255, 255, 191])] {
+        vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
+    }
+}
+
+/// Objects two clips deep in a group beside other art of it show through each other too.
+#[test]
+fn objects_in_clips_of_a_group_in_a_knockout_group_show_through_each_other() {
+    let x = first_extra(1);
+    let form = stream(
+        &format!(
+            "/Type /XObject /Subtype /Form /BBox [0 0 60 100] /Group << /S /Transparency /K true >> /Resources << /XObject << /X1 {} 0 R >> >>",
+            x + 1
+        ),
+        "0 g 10 70 20 20 re f /X1 Do",
+    );
+    let group = stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency >> /Resources << /ExtGState << /H << /ca 0.5 >> >> >>",
+        &format!(
+            "0 g 10 10 20 20 re f q {CORNERS_CUT} 0 30 m 45 30 l 45 70 l 0 70 l h W n /H gs 1 0 0 rg 10 40 40 20 re f 0 0 1 rg 30 40 40 20 re f Q"
+        ),
+    );
+    let d = open(&one_page("/X0 Do", &format!("/XObject << /X0 {x} 0 R >>"), &[&form, &group]));
+    assert_eq!(knockout_groups(&d), [2], "the black square and the group");
+    let drawn = vectorcraft_testkit::raster::render_artboard(&d);
+    for (at, want) in [(20, [255, 128, 128]), (40, [128, 64, 191]), (55, [255, 255, 255])] {
+        vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
+    }
+}
+
+/// The form of a group, cut to the box from 0, 0 to `width`, 100, that does not knock out: a red
+/// rectangle and a blue one over its right half, both as opaque as `opacity`. The reader draws one that
+/// is not `isolated` without a layer.
+fn two_in_a_group(width: u32, isolated: bool, opacity: f32) -> String {
+    stream(
+        &format!(
+            "/Type /XObject /Subtype /Form /BBox [0 0 {width} 100] /Group << /S /Transparency /I {isolated} >> /Resources << /ExtGState << /H << /ca {opacity} >> >> >>"
+        ),
+        "/H gs 1 0 0 rg 10 40 40 20 re f 0 0 1 rg 30 40 40 20 re f",
+    )
+}
+
+/// The clip round the art of a knockout group that is an element of another knockout group makes no
+/// element of its own either.
+#[test]
+fn a_clipped_knockout_group_in_a_knockout_group_replaces_the_art_below_it() {
+    let x = first_extra(1);
+    let outer = stream(
+        &format!(
+            "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /K true >> /Resources << /XObject << /X1 {} 0 R >> >>",
+            x + 1
+        ),
+        "1 0 0 rg 0 0 100 100 re f /X1 Do",
+    );
+    let inner = stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 60 100] /Group << /S /Transparency /K true >> /Resources << /ExtGState << /H << /ca 0.5 >> /Q << /ca 0.25 >> >> >>",
+        "/H gs 0 0 1 rg 10 40 40 20 re f /Q gs 0 1 0 rg 30 40 40 20 re f",
+    );
+    let d = open(&one_page("/X0 Do", &format!("/XObject << /X0 {x} 0 R >>"), &[&outer, &inner]));
+    assert_eq!((clip_groups(&d), knockout_groups(&d)), (vec![1, 1], vec![3]));
+    let drawn = vectorcraft_testkit::raster::render_artboard(&d);
+    for (at, want) in [(5, [255, 0, 0]), (20, [128, 128, 255]), (40, [191, 255, 191]), (55, [191, 255, 191]), (80, [255, 0, 0])] {
+        vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
+    }
+}
+
+/// The contents of a knockout group in another one replace the art below it also when they all have the
+/// same opacity, whether the box of the inner form cuts them or not.
+#[test]
+fn a_knockout_group_of_one_opacity_in_a_knockout_group_replaces_the_art_below_it() {
+    let x = first_extra(1);
+    let outer = stream(
+        &format!(
+            "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /K true >> /Resources << /XObject << /X1 {} 0 R >> >>",
+            x + 1
+        ),
+        "0 0.5 0 rg 0 0 100 100 re f /X1 Do",
+    );
+    for (width, clips, at_60) in [(100, vec![], [128, 128, 255]), (55, vec![1], [0, 128, 0])] {
+        let inner = stream(
+            &format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 {width} 100] /Group << /S /Transparency /K true >> /Resources << /ExtGState << /H << /ca 0.5 >> >> >>"
+            ),
+            "/H gs 1 0 0 rg 10 40 40 20 re f 0 0 1 rg 30 40 40 20 re f",
+        );
+        let d = open(&one_page("/X0 Do", &format!("/XObject << /X0 {x} 0 R >>"), &[&outer, &inner]));
+        assert_eq!((clip_groups(&d), knockout_groups(&d)), (clips, vec![2, 2]), "{width}");
+        let drawn = vectorcraft_testkit::raster::render_artboard(&d);
+        // Red alone, and blue in place of it, on white with no green.
+        for (at, want) in [(5, [0, 128, 0]), (20, [255, 128, 128]), (40, [128, 128, 255]), (60, at_60), (80, [0, 128, 0])] {
+            vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
+        }
+    }
+}
+
+/// A page that draws `below` and then the first of `forms`, each a transparency group: whether it knocks
+/// out, the width of its box, and what it draws, where /X1 is the second of them, /X2 the third and so on.
+/// The graphics states /H and /Q are 50% and 25% opaque in Normal mode, /M multiplies, /HM and /QM do both,
+/// and /S has a soft mask, 50% left of x = 30.
+fn forms_in_each_other(below: &str, forms: &[(bool, u32, &str)]) -> Document {
+    let x = first_extra(1);
+    let next: String = (1..forms.len()).map(|i| format!("/X{i} {} 0 R ", x + i)).collect();
+    let states = format!(
+        "/H << /ca 0.5 /BM /Normal >> /Q << /ca 0.25 /BM /Normal >> /M << /ca 1 /BM /Multiply >> /HM << /ca 0.5 /BM /Multiply >> /QM << /ca 0.25 /BM /Multiply >> /S << /SMask << /S /Luminosity /G {} 0 R >> >>",
+        x + forms.len()
+    );
+    let form = |(knockout, width, ops): &(bool, u32, &str)| {
+        stream(
+            &format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 {width} 100] /Group << /S /Transparency /K {knockout} >> /Resources << /XObject << {next} >> /ExtGState << {states} >> >>"
+            ),
+            ops,
+        )
+    };
+    let mut objects: Vec<String> = forms.iter().map(form).collect();
+    objects.push(stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceGray >>",
+        "0.5 g 0 0 30 100 re f 1 g 30 0 70 100 re f",
+    ));
+    let objects: Vec<&str> = objects.iter().map(String::as_str).collect();
+    open(&one_page(&format!("{below} /X0 Do"), &format!("/XObject << /X0 {x} 0 R >>"), &objects))
+}
+
+/// The blend mode of a form in a knockout group reaches the page also when its only art is a group with a
+/// soft mask.
+#[test]
+fn a_blended_form_round_a_masked_group_in_a_knockout_group_blends_with_the_page() {
+    let squares = "0 0 1 rg 10 40 40 20 re f 0 1 1 rg 30 40 40 20 re f";
+    let outer = format!("{BESIDE} /M gs /X1 Do");
+    let d = forms_in_each_other("1 1 0 rg 0 0 100 100 re f", &[(true, 100, &outer), (true, 100, "/S gs /X2 Do"), (true, 100, squares)]);
+    let drawn = vectorcraft_testkit::raster::render_artboard(&d);
+    // Multiplied with the yellow (1, 1, 0), blue is (0, 0, 0), at 50% in the mask on the yellow
+    // (0.5, 0.5, 0). Cyan, where the mask shows all, is (0, 1, 0).
+    for (at, want) in [(7, [255, 255, 0]), (20, [128, 128, 0]), (40, [0, 255, 0]), (60, [0, 255, 0]), (80, [255, 255, 0])] {
+        vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
+    }
+}
+
+/// A form with a soft mask or an opacity whose only art is another group replaces the art of the knockout
+/// group it is in, whatever the opacity of that art (ISO 32000-1, 11.4.6 and 11.6.4.4): it is one element
+/// of that group, whose shape the mask and the opacities leave as it is. The other group knocks out, or
+/// has the opacity of its own. The box of the form holds the art, or cuts it.
+#[test]
+fn a_masked_form_round_one_group_replaces_the_art_of_a_knockout_group_below_it() {
+    let squares = "0 0 1 rg 10 40 40 20 re f 0 1 0 rg 30 40 40 20 re f";
+    let see_through = format!("/H gs {squares}");
+    // Blue is at 25% on white where the mask or the form has 50%, 255 - 0.25 * 255 = 191, and green at 50%
+    // or 25%. Neither mixes with the other, nor with the art below.
+    let states = [("S", [191, 191, 255], [128, 255, 128]), ("H", [191, 191, 255], [191, 255, 191])];
+    for (other, beside) in [(UNDER, [0, 128, 0]), (BESIDE, [255; 3]), ("", [255; 3])] {
+        for (state, blue, green) in states {
+            for (inner_knocks_out, draw, art) in [(true, "/X2 Do", see_through.as_str()), (false, "/H gs /X2 Do", squares)] {
+                for (knockout, width) in [(true, 100), (true, 65), (false, 100), (false, 65)] {
+                    let outer = format!("{other} /{state} gs /X1 Do");
+                    let d = forms_in_each_other("", &[(true, 100, &outer), (knockout, width, draw), (inner_knocks_out, 100, art)]);
+                    let drawn = vectorcraft_testkit::raster::render_artboard(&d);
+                    let cut = if width == 65 { beside } else { green };
+                    for (at, want) in [(7, beside), (20, blue), (40, green), (60, green), (68, cut), (80, beside)] {
+                        vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The contents of a knockout group in another one blend with the page below both (ISO 32000-1, 11.4.6),
+/// also when they all have the same opacity, or their group has it. A clip cuts them or not.
+#[test]
+fn blended_objects_of_a_knockout_group_in_a_knockout_group_reach_the_page() {
+    let yellow = "1 1 0 rg 0 0 100 100 re f";
+    let blue_and_cyan = "0 0 1 rg 10 40 40 20 re f 0 1 1 rg 30 40 40 20 re f";
+    // Multiplied with the yellow (1, 1, 0), blue is (0, 0, 0) and cyan (0, 1, 0). At 50% on the yellow
+    // they are (0.5, 0.5, 0) and (0.5, 1, 0). The cyan has the blue below it knocked out.
+    let half = ([128, 128, 0], [128, 255, 0]);
+    let opaque = ([0, 0, 0], [0, 255, 0]);
+    for (other, beside) in [(UNDER, [0, 128, 0]), (BESIDE, [255, 255, 0]), ("", [255, 255, 0])] {
+        for (outer, inner, (blue, cyan)) in [("", "/HM", half), ("/H gs", "/M", half), ("", "/M", opaque)] {
+            for clip in ["", CORNERS_CUT] {
+                let outer = format!("{other} {outer} /X1 Do");
+                let d = forms_in_each_other(yellow, &[(true, 100, &outer), (true, 100, &format!("{clip} {inner} gs {blue_and_cyan}"))]);
+                let drawn = vectorcraft_testkit::raster::render_artboard(&d);
+                for (at, want) in [(7, beside), (20, blue), (40, cyan), (60, cyan), (80, beside)] {
+                    vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
+                }
+            }
+        }
+        // Blue and green glyphs and a cyan rectangle beside them: green multiplied with the yellow is
+        // green, (0.5, 1, 0) at 50% on it.
+        let ops = "/H gs /M gs BT /T3 20 Tf 10 40 Td (ab) Tj ET 0 1 1 rg 60 40 20 20 re f";
+        let drawn = vectorcraft_testkit::raster::render_artboard(&glyphs_in_a_knockout_group(yellow, Round::Knockout(other), ops));
+        for (at, want) in [(5, beside), (20, half.0), (40, half.1), (55, beside), (70, half.1), (85, beside)] {
+            vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
+        }
+    }
+}
+
+/// A yellow page with a form over it, a knockout group or not: a magenta square and then `ops`. /X1 is a
+/// group of `inner` that does not knock out. Everything else is cyan: the patterns and shadings /L, an
+/// axial gradient from x = 15 to 45 only, /R, a radial one in a circle of that width, /T, a mesh of two
+/// triangles that make the rectangle from 15, 30 to 45, 70, and /O, a mesh of one triangle that covers
+/// x = 12 to 88 up to y = 60. The graphics state /M multiplies, /H is 50% opaque, /HM is both,
+/// and /SM multiplies through a soft mask that is 50% left of x = 30.
+fn shadings_in_a_form(knockout: bool, ops: &str, inner: &str) -> Document {
+    let x = first_extra(1);
+    let gradient = |kind: u32, coords: &str| {
+        format!(
+            "<< /ShadingType {kind} /ColorSpace /DeviceRGB /Coords [{coords}] /Extend [false false] /Function << /FunctionType 2 /Domain [0 1] /C0 [0 1 1] /C1 [0 1 1] /N 1 >> >>"
+        )
+    };
+    let shadings =
+        [("L", gradient(2, "15 0 45 0")), ("R", gradient(3, "30 50 0 30 50 15")), ("T", format!("{} 0 R", x + 3)), ("O", format!("{} 0 R", x + 4))];
+    let named: String = shadings.iter().map(|(name, sh)| format!("/{name} {sh} ")).collect();
+    let patterns: String = shadings.iter().map(|(name, sh)| format!("/{name} << /PatternType 2 /Shading {sh} >> ")).collect();
+    let form = |knockout: bool, ops: &str| {
+        stream(
+            &format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /K {knockout} >> /Resources << /XObject << /X1 {} 0 R >> /Shading << {named} >> /Pattern << {patterns} >> /ExtGState << /M << /BM /Multiply >> /H << /ca 0.5 /CA 0.5 >> /HM << /ca 0.5 /CA 0.5 /BM /Multiply >> /SM << /BM /Multiply /SMask << /S /Luminosity /G {} 0 R >> >> >> >>",
+                x + 1,
+                x + 2
+            ),
+            ops,
+        )
+    };
+    let mask = stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceGray >>",
+        "0.5 g 0 0 30 100 re f 1 g 30 0 70 100 re f",
+    );
+    let mesh = |corners: &[[u8; 2]]| stream(TRIANGLE_MESH, &hex(&corners.iter().flat_map(|[x, y]| [0, *x, *y, 0, 255, 255]).collect::<Vec<u8>>()));
+    let two = mesh(&[[15, 30], [45, 30], [45, 70], [15, 30], [45, 70], [15, 70]]);
+    let one = mesh(&[[0, 0], [100, 0], [50, 250]]);
+    let outer = form(knockout, &format!("1 0 1 rg 0 0 100 100 re f {ops}"));
+    let extra = [&outer, &form(false, inner), &mask, &two, &one];
+    open(&one_page("1 1 0 rg 0 0 100 100 re f /X0 Do", &format!("/XObject << /X0 {x} 0 R >>"), &extra.map(String::as_str)))
+}
+
+/// What paints x = 15 to 45 of [`shadings_in_a_form`] at 50 pt of the height, and opens as a group: a
+/// gradient in a clip group of the area it paints, and a mesh of several patches or in a clip group.
+const BOUNDED_SHADINGS: [&str; 9] = [
+    "/Pattern cs /L scn 10 40 40 20 re f",
+    "/Pattern cs /R scn 10 40 40 20 re f",
+    "/Pattern cs /T scn 10 25 40 50 re f",
+    "/Pattern cs /T scn 10 40 40 20 re f",
+    "/Pattern cs /O scn 15 40 30 20 re f",
+    "/Pattern CS /L SCN 20 w 10 50 m 50 50 l S",
+    "/Pattern CS /T SCN 20 w 10 50 m 50 50 l S",
+    "10 40 40 20 re W n /L sh",
+    "/T sh",
+];
+
+/// How many objects of `d` multiply.
+fn multiplied(d: &Document) -> usize {
+    all(d).iter().filter(|n| n.blend == BlendMode::Multiply).count()
+}
+
+/// A gradient that does not extend past its ends and a mesh blend with the art below them as one object, in
+/// the blend mode of the graphics state (ISO 32000-1, 11.3.5 and 11.6.3), at its opacity and through its
+/// soft mask, whether a clip cuts them or not. In a knockout group they replace the art of the group below
+/// them and blend with what is below the group (11.4.6).
+#[test]
+fn gradients_and_meshes_that_open_as_groups_keep_the_blend_mode_of_the_graphics_state() {
+    // Cyan (0, 1, 1) multiplied with the magenta (1, 0, 1) is (0, 0, 1), and with the yellow (1, 1, 0) of
+    // the page (0, 1, 0). At 50% that is (0.5, 0, 1) on the magenta and (0.5, 1, 0) on the yellow.
+    let (blue, half_blue) = ([0, 0, 255], [128, 0, 255]);
+    let (green, half_green) = ([0, 255, 0], [128, 255, 0]);
+    // The graphics state and the colors at x = 20 and 40.
+    let cases = [
+        (false, "M", [blue, blue]),
+        (false, "HM", [half_blue, half_blue]),
+        (false, "SM", [half_blue, blue]),
+        (true, "M", [green, green]),
+        (true, "HM", [half_green, half_green]),
+    ];
+    for shading in BOUNDED_SHADINGS {
+        for (knockout, state, [left, right]) in cases {
+            for clip in ["", CORNERS_CUT] {
+                let d = shadings_in_a_form(knockout, &format!("q {clip} /{state} gs {shading} Q"), "");
+                assert_eq!(multiplied(&d), 1, "{shading} in {state}, {knockout}: the blend mode is there once");
+                let drawn = vectorcraft_testkit::raster::render_artboard(&d);
+                for (at, want) in [(7, [255, 0, 255]), (20, left), (40, right), (55, [255, 0, 255])] {
+                    vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
+                }
+            }
+        }
+    }
+}
+
+/// In a knockout group the object that has the blend mode of such a gradient or mesh has the soft mask of
+/// the graphics state too: neither is left inside the element.
+#[test]
+fn a_masked_gradient_or_mesh_in_a_knockout_group_has_its_mask_and_blend_mode_on_one_object() {
+    for shading in BOUNDED_SHADINGS {
+        for clip in ["", CORNERS_CUT] {
+            let d = shadings_in_a_form(true, &format!("q {clip} /SM gs {shading} Q"), "");
+            assert_eq!(multiplied(&d), 1, "{shading}");
+            assert_eq!(the_mask(&d).0.blend, BlendMode::Multiply, "{shading}");
+        }
+    }
+}
+
+/// A blended gradient or mesh that is all the art of a form drawn at 50% blends with the art below the
+/// form, and with the page when the form is an element of a knockout group.
+#[test]
+fn a_blended_gradient_or_mesh_alone_in_a_see_through_form_blends_with_the_art_below_it() {
+    for shading in BOUNDED_SHADINGS {
+        // As at 50% in the test above.
+        for (knockout, want) in [(false, [128, 0, 255]), (true, [128, 255, 0])] {
+            let d = shadings_in_a_form(knockout, "/H gs /X1 Do", &format!("/M gs {shading}"));
+            assert_eq!(multiplied(&d), 1, "{shading}");
+            let drawn = vectorcraft_testkit::raster::render_artboard(&d);
+            for (at, want) in [(7, [255, 0, 255]), (20, want), (40, want), (55, [255, 0, 255])] {
+                vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
+            }
+        }
+    }
+}
+
+/// A page that draws `below` and then a knockout group: `other` and then `ops`, in a knockout group of its
+/// own if `nested`. The patterns /P and /G are blue and green gradients of one color each, and /E is the
+/// blue one from x = 15 to 45 only. The glyphs a and b of the Type 3 font /T3 are /P and /G through an
+/// image mask that paints the left half of the em. The graphics state /H is 50% opaque, /HM multiplies
+/// too, and /S has a soft mask that is 50% left of x = 60.
+fn stencils_in_a_knockout_group(below: &str, other: &str, nested: bool, ops: &str) -> Document {
+    let x = first_extra(1);
+    let pattern = |from: u32, to: u32, extend: bool, color: &str| {
+        format!(
+            "<< /PatternType 2 /Shading << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [{from} 0 {to} 0] /Extend [{extend} {extend}] /Function << /FunctionType 2 /Domain [0 1] /C0 [{color}] /C1 [{color}] /N 1 >> >> >>"
+        )
+    };
+    let patterns =
+        format!("/Pattern << /P {} /G {} /E {} >>", pattern(0, 100, true, "0 0 1"), pattern(0, 100, true, "0 1 0"), pattern(15, 45, false, "0 0 1"));
+    let group = format!(
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /K true >> /Resources << /XObject << /X1 {} 0 R >> /Font << /T3 {} 0 R >> {patterns} /ExtGState << /H << /ca 0.5 >> /HM << /ca 0.5 /BM /Multiply >> /S << /SMask << /S /Luminosity /G {} 0 R >> >> >> >>",
+        x + 1,
+        x + 2,
+        x + 5
+    );
+    let outer = stream(&group, &format!("{other} {}", if nested { "/X1 Do" } else { ops }));
+    let inner = stream(&group, ops);
+    let font = format!(
+        "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << /a {} 0 R /b {} 0 R >> /Encoding << /Type /Encoding /Differences [97 /a /b] >> /FirstChar 97 /LastChar 98 /Widths [1000 1000] /Resources << {patterns} >> >>",
+        x + 3,
+        x + 4
+    );
+    let [a, b] = ["P", "G"].map(|p| stream("", &format!("1000 0 d0 /Pattern cs /{p} scn q 1000 0 0 1000 0 0 cm {LEFT_STENCIL} Q")));
+    let mask = stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceGray >>",
+        "0.5 g 0 0 60 100 re f 1 g 60 0 40 100 re f",
+    );
+    open(&one_page(&format!("{below} /X0 Do"), &format!("/XObject << /X0 {x} 0 R >>"), &[&outer, &inner, &font, &a, &b, &mask]))
+}
+
+/// An image mask over the unit square that paints its left half.
+const LEFT_STENCIL: &str = "BI /W 8 /H 1 /IM true /BPC 1 /F /AHx ID 0F> EI";
+
+/// An image mask painted with a gradient replaces the art of a knockout group below it where it paints,
+/// and leaves the art where it does not: the mask is its shape (ISO 32000-1, 8.9.6.2 and 11.4.6).
+#[test]
+fn an_image_mask_painted_with_a_gradient_leaves_the_art_of_a_knockout_group_beside_it() {
+    let yellow = "1 1 0 rg 0 0 100 100 re f";
+    // The mask is from x = 10 to 50, and paints up to 30.
+    let area = format!("q 40 0 0 20 10 40 cm {LEFT_STENCIL} Q");
+    // Blue at 50% on white is (0.5, 0.5, 1), and at 50% of 50% (0.75, 0.75, 1). Multiplied with the yellow
+    // (1, 1, 0) it is (0, 0, 0), at 50% on the yellow (0.5, 0.5, 0).
+    let cases = [
+        ("", "/H gs /Pattern cs /P scn", [128, 128, 255]),
+        ("", "/H gs /Pattern cs /E scn", [128, 128, 255]),
+        ("", "/S gs /H gs /Pattern cs /P scn", [191, 191, 255]),
+        (yellow, "/HM gs /Pattern cs /P scn", [128, 128, 0]),
+    ];
+    for (below, paint, blue) in cases {
+        let page = if below.is_empty() { [255; 3] } else { [255, 255, 0] };
+        for (other, beside) in [(UNDER, [0, 128, 0]), (BESIDE, page), ("", page)] {
+            for clip in ["", CORNERS_CUT] {
+                let d = stencils_in_a_knockout_group(below, other, false, &format!("{clip} {paint} {area}"));
+                let drawn = vectorcraft_testkit::raster::render_artboard(&d);
+                for (at, want) in [(7, beside), (20, blue), (40, beside), (47, beside), (80, beside)] {
+                    vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
+                }
+            }
+        }
+    }
+}
+
+/// The glyphs of a Type 3 font that are image masks painted with a gradient replace each other, and the
+/// art below them, where they paint. Alone in a knockout group in another one they do too.
+#[test]
+fn type3_glyphs_of_image_masks_painted_with_a_gradient_replace_each_other_where_they_paint() {
+    // The glyph a paints from x = 10 to 30 of its em from 10 to 50, and b from 20 to 40 of 20 to 60.
+    let glyphs = "/H gs BT /T3 40 Tf 10 40 Td (a) Tj 10 0 Td (b) Tj ET";
+    let (blue, green) = ([128, 128, 255], [128, 255, 128]);
+    for (other, beside) in [(UNDER, [0, 128, 0]), (BESIDE, [255; 3]), ("", [255; 3])] {
+        for nested in [false, true] {
+            for clip in ["", CORNERS_CUT] {
+                let d = stencils_in_a_knockout_group("", other, nested, &format!("{clip} {glyphs}"));
+                let drawn = vectorcraft_testkit::raster::render_artboard(&d);
+                for (at, want) in [(7, beside), (15, blue), (25, green), (35, green), (47, beside), (57, beside), (80, beside)] {
+                    vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
+                }
+            }
+        }
+    }
+}
+
+/// A group with an opacity of its own in a knockout group does not knock out as that group does: its
+/// flag is its own (ISO 32000-1, 11.6.6), whether the knockout group's box cuts the art or not.
+#[test]
+fn a_see_through_group_in_a_knockout_group_does_not_knock_itself_out() {
+    let x = first_extra(1);
+    for width in [100, 60] {
+        let form = stream(
+            &format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 {width} 100] /Group << /S /Transparency /K true >> /Resources << /XObject << /X1 {} 0 R >> /ExtGState << /H << /ca 0.5 >> >> >>",
+                x + 1
+            ),
+            "0 g 0 0 5 5 re f /H gs /X1 Do",
+        );
+        let d = open(&one_page("/X0 Do", &format!("/XObject << /X0 {x} 0 R >>"), &[&form, &two_in_a_group(100, true, 0.5)]));
+        assert_eq!(knockout_groups(&d), [2], "{width}: the black square and the group");
+        // Half of red under blue, 50% opaque each, on white.
+        let drawn = vectorcraft_testkit::raster::render_artboard(&d);
+        vectorcraft_testkit::raster::assert_rgb(&drawn, 40, 50, [191, 159, 223], 4);
+    }
+}
+
+/// A clip group outside a knockout group, and one whose objects have one opacity, stay one clip group.
+/// The second takes the opacity.
+#[test]
+fn a_clip_group_outside_a_knockout_group_or_of_one_opacity_stays_whole() {
+    let clip_group = |d: &Document| {
+        let groups: Vec<Node> = all(d).into_iter().filter(|n| matches!(n.kind, NodeKind::Group { clip: true, .. })).collect();
+        let [g] = groups.as_slice() else { panic!("one clip group: {groups:?}") };
+        let opacities = |n: &Node| [n.opacity, n.appearance.fill().map_or(1.0, |f| f.opacity)].map(|o| (o * 100.0).round());
+        (opacities(g), g.children().unwrap()[1..].iter().map(|n| opacities(n)).collect::<Vec<_>>())
+    };
+    let ops = |second: &str| format!("q {CORNERS_CUT} /H gs 0 0 1 rg 10 40 40 20 re f /{second} gs 0 1 0 rg 30 40 40 20 re f Q");
+    let d = drawn_in_a_form(false, false, 100, &ops("Q"));
+    assert!(knockout_groups(&d).is_empty());
+    assert_eq!(clip_group(&d), ([100.0, 100.0], vec![[100.0, 50.0], [100.0, 25.0]]));
+    let d = drawn_in_a_form(true, false, 100, &ops("H"));
+    assert_eq!(knockout_groups(&d), [2]);
+    assert_eq!(clip_group(&d), ([50.0, 100.0], vec![[100.0, 100.0], [100.0, 100.0]]));
 }
 
 #[test]
@@ -2094,8 +3152,9 @@ fn gradients_and_patterns_on_type_stay_where_the_file_puts_them() {
             let page = all(&d).iter().find_map(|n| n.appearance.fill().map(|f| f.paint.clone())).expect("the rectangle");
             let t = texts(&d);
             assert_eq!(t.iter().any(|t| t.file_fonts.is_some()), font == "/F2");
-            // A tiling pattern leaves each glyph's fill and its stroke text objects of their own.
-            let on_path = place.matches("Tm").count() > 1 && paint != "/Tiles";
+            // The cell of a tiling pattern is read again for each glyph, and the line stays open
+            // over that: letters each at an angle of their own are type on a path in any paint.
+            let on_path = place.matches("Tm").count() > 1;
             assert_eq!(t.iter().any(|t| matches!(t.kind, TextKind::OnPath { .. })), on_path, "{paint} in {place}");
             for (what, of) in [("fill", (|s| &s.fill) as fn(&CharStyle) -> &Paint), ("stroke", |s| &s.stroke)] {
                 let painted: Vec<_> = t
@@ -2192,24 +3251,28 @@ fn different_outlines_filled_and_stroked_stay_apart() {
 }
 
 #[test]
-fn a_stroke_under_a_stretched_transform_stays_a_stroke() {
-    // Stretched twice as wide: the stroke keeps its average width (√2 × 2 pt) rather than
-    // becoming a filled outline.
+fn a_stroke_under_a_stretched_transform_has_the_weight_of_each_direction() {
+    // Stretched twice as wide: the level leg is 2 pt thick and the upright one 4 pt.
     let d = open(&one_page("0 0 1 RG 2 w q 2 0 0 1 0 0 cm 10 10 m 40 10 l 40 40 l S Q", "", &[]));
     let objs = objects(&d);
     assert_eq!(objs.len(), 1);
-    assert!(objs[0].appearance.fill().is_none());
-    let st = objs[0].appearance.stroke().expect("a stroke");
-    assert!((st.width - 2.0 * 2f64.sqrt()).abs() < 1e-6, "{}", st.width);
-    let b = objs[0].geometric_bounds().unwrap();
-    assert!((b.x0 - 20.0).abs() < 1e-6 && (b.x1 - 80.0).abs() < 1e-6, "{b:?}");
+    assert!(objs[0].appearance.stroke().is_none());
+    assert_eq!(fill_color(&objs[0]), Some(Color::rgb(0.0, 0.0, 1.0)));
+    assert!(near(objs[0].geometric_bounds().unwrap(), Rect::new(20.0, 60.0, 82.0, 91.0)), "{:?}", objs[0].geometric_bounds());
 }
 
-/// A nonuniform stroke can reach the page although its path is entirely outside it and the
-/// usual editable average-width stroke would lose that visible strip.
+/// A nonuniform stroke can reach the page although its path is entirely outside it and a stroke of
+/// its average width would lose that visible strip.
 #[test]
 fn a_stretched_stroke_whose_path_misses_the_page_keeps_its_visible_art() {
+    // A straight line takes the weight across it, 16 pt, and reaches 2 pt into the page.
     let d = open(&one_page("0 G 8 w q 2 0 0 1 0 0 cm -3 20 m -3 80 l S Q", "", &[]));
+    let objs = objects(&d);
+    assert_eq!(objs.len(), 1);
+    assert!(objs[0].appearance.stroke().is_some_and(|st| (st.width - 16.0).abs() < 1e-6), "{:?}", objs[0].appearance);
+
+    // One that ends in round caps has no one weight.
+    let d = open(&one_page("0 G 8 w 1 J q 2 0 0 1 0 0 cm -3 20 m -3 80 l S Q", "", &[]));
     let objs = objects(&d);
     let stroke = objs.iter().find(|n| n.appearance.fill().is_some() && n.appearance.stroke().is_none()).expect("visible stroke artwork");
     let path = stroke.path_data().expect("a painted path").to_bezpath();
@@ -2247,7 +3310,8 @@ fn an_off_page_corner_keeps_its_stretched_stroke() {
 /// A bounded dashed outline retains both visible dashes and gaps in the strip.
 #[test]
 fn a_bounded_dashed_stroke_keeps_its_visible_gaps() {
-    let d = open(&one_page("0 G 8 w [4 4] 0 d q 2 0 0 1 0 0 cm -3 20 m -3 80 l S Q", "", &[]));
+    // The line turns off at its end, far from the strip: straight, it would stay a stroke.
+    let d = open(&one_page("0 G 8 w [4 4] 0 d q 2 0 0 1 0 0 cm -3 20 m -3 80 l -30 80 l S Q", "", &[]));
     let objs = objects(&d);
     assert_eq!(objs.len(), 1);
     let art = &objs[0];

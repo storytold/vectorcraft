@@ -110,6 +110,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                     ],
                 ),
                 c("Export Selection…", "file.exportSelection"),
+                c("Export Selection as Multiple Assets…", "file.exportSelectionMultiple"),
                 Sep,
                 c("Package…", "ui.packageDialog"),
                 sub("Scripts", crate::scripts_menu::items()),
@@ -564,12 +565,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 c("Kinsoku Shori Settings…", crate::dialogs::kinsoku_sets::COMMAND),
                 sub(
                     "Change Case",
-                    vec![
-                        cp("UPPERCASE", "type.changeCase", json!({"case": "upper"})),
-                        cp("lowercase", "type.changeCase", json!({"case": "lower"})),
-                        cp("Title Case", "type.changeCase", json!({"case": "title"})),
-                        cp("Sentence case", "type.changeCase", json!({"case": "sentence"})),
-                    ],
+                    crate::keymap::CHANGE_CASES.iter().map(|&(label, case)| cp(label, "type.changeCase", json!({ "case": case }))).collect(),
                 ),
                 c("Smart Punctuation…", "type.smartPunctuation"),
                 sub(
@@ -803,6 +799,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 sub("Workspace", crate::workspaces::menu_items(&listed.workspaces)),
                 Sep,
                 c("Control", "window.control"),
+                c("Document Bar", "window.documentBar"),
                 c("Help Bar", "window.helpBar"),
                 c("Contextual Task Bar", "window.taskBar"),
                 c("Quick Pen Toolbar", "window.quickPenToolbar"),

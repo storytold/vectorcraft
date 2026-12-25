@@ -115,6 +115,31 @@ fn pencil_ends_still_snap_to_pixels_and_alt_lines_to_the_grid_too() {
     }
 }
 
+/// The Pencil shows no Smart Guides where Snap to Pixel puts the ends of its stroke or of its Alt
+/// line on another object's corners.
+#[test]
+fn pencil_ends_on_whole_pixels_show_no_smart_guides() {
+    let (d, _) = doc_with_rect();
+    let s = Selection::default();
+    let p = paint();
+    let c = ToolContext { snap_to_pixel: true, ..cx(&d, &s, &p) };
+    for alt in [false, true] {
+        let mods = Mods { alt, ..Mods::default() };
+        let mut t = GestureTool::new("pencil");
+        for (kind, x, y) in
+            [(PointerKind::Move, 100.2, 99.8), (PointerKind::Down, 100.2, 99.8), (PointerKind::Drag, 151.4, 300.0), (PointerKind::Drag, 200.3, 199.9)]
+        {
+            t.pointer(&c, &PointerEvent::new(kind, x, y).with_mods(mods));
+            assert!(t.snap.guides().is_empty(), "alt={alt} {kind:?}: {:?}", t.snap.guides());
+        }
+        let acts = t.pointer(&c, &PointerEvent::new(PointerKind::Up, 200.3, 199.9).with_mods(mods));
+        let Some(Action::Preview(_, v)) = acts.first() else { panic!("{acts:?}") };
+        let points = v["points"].as_array().unwrap();
+        assert_eq!(points.last(), Some(&json!([200.0, 200.0])), "alt={alt}: {v}");
+        assert!(t.snap.guides().is_empty(), "alt={alt}: {:?}", t.snap.guides());
+    }
+}
+
 /// #852: the Paintbrush sends each point's pen pressure; a mouse (always fully pressed) and
 /// the Pencil send plain points.
 #[test]
@@ -4404,6 +4429,25 @@ fn a_tip_reads_the_wheel_only_with_a_value_on_stylus_wheel() {
     t.set_option("sizeMode", &json!("stylusWheel"));
     t.set_option("sizeVariation", &json!(4));
     assert!(t.reads_wheel(&cx), "the Blob Brush's size on Stylus Wheel");
+}
+
+#[test]
+fn a_tip_reads_the_pen_only_with_a_value_that_varies_with_it() {
+    assert!(GestureTool::new("paintbrush").reads_pen(), "its strokes record the pen");
+    for id in ["pencil", "blobBrush", "eraser"] {
+        assert!(!GestureTool::new(id).reads_pen(), "{id} at its defaults");
+    }
+    let mut t = GestureTool::new("eraser");
+    t.set_option("angleMode", &json!("tilt"));
+    assert!(!t.reads_pen(), "Tilt with no Variation");
+    t.set_option("angleVariation", &json!(20));
+    assert!(t.reads_pen(), "the Eraser's angle on Tilt");
+    t.set_option("angleMode", &json!("random"));
+    assert!(!t.reads_pen(), "Random takes nothing from the pen");
+    let mut t = GestureTool::new("blobBrush");
+    t.set_option("sizeMode", &json!("pressure"));
+    t.set_option("sizeVariation", &json!(4));
+    assert!(t.reads_pen(), "the Blob Brush's size on Pressure");
 }
 
 /// The pressure message a release gives, if any.

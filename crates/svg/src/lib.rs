@@ -67,10 +67,15 @@
 //! * `<mask>` imports as a luminance opacity mask; a mask we exported keeps its options and art
 //!   (its `data-vectorcraft-mask="noclip invert"` lists the options that differ from clipping and
 //!   not inverted). A mask's filter that only makes its art white (how cairo writes a group's opacity)
-//!   becomes white art. Nested clip paths (`<clipPath clip-path>`) are clip groups in clip groups.
+//!   becomes white art. A group our export marked as a knockout group is one again, without the
+//!   groups that draw its elements through masks (`knockout` in the same attribute), unless another
+//!   app changed the file. Nested clip paths (`<clipPath clip-path>`) are clip groups in clip groups.
 //! * Filters that are a Gaussian blur, a drop shadow (`feDropShadow` or the usual chains of offset,
 //!   blur, flood or colour matrix, composite and merge), a glow or a feather (as we export them)
 //!   become those live effects; other filters are ignored (reported as warnings).
+//! * A path with neither fill nor stroke is left out, unless it is an open path that Don't Fill Open
+//!   Paths left unpainted in our export (it has a `data-vc-unpainted` attribute). One that a `<use>`
+//!   shows, such as a symbol's, is left out as well.
 //! * `<pattern>` becomes a pattern swatch (its content clipped to the tile) painted with the
 //!   pattern's placement.
 //! * `<symbol>` with `<use>` becomes a symbol and its instances. A `<use>` that shows the symbol
@@ -117,7 +122,7 @@ pub mod source;
 
 const EXPLICIT_ID: &str = "data-vc-explicit-id";
 
-pub use css::{CssOptions, CssRule, CssSheet, CssUnits, css_rules};
+pub use css::{CssOptions, CssRule, CssSheet, CssUnits, css_rules, css_rules_with};
 pub use path_data::parse_svg_path;
 
 use serde::{Deserialize, Serialize};
@@ -287,6 +292,12 @@ pub struct ExportOptions {
     /// it (the engine's `artboard`/`range`/`useArtboards` params), so it is not deserialized.
     #[serde(skip)]
     pub artboard: Option<usize>,
+    /// The bounds of all art for a file without an artboard, as the caller measures what the art
+    /// draws. `None` measures the art by its paths and plain strokes ([`Document::art_bounds`]),
+    /// without brush art or effects written as filters. Callers set it with `artboard`, so it is not
+    /// deserialized either.
+    #[serde(skip)]
+    pub art_bounds: Option<craft_geom::Rect>,
     /// The file is the one artboard `artboard` names, exported on its own (Export As with Use
     /// Artboards, Export for Screens, Asset Export, an `artboard`/`range` param): its `<title>` is
     /// the artboard's name, else (unnamed) the document's title (#3544). Off, the file stands for
@@ -339,10 +350,13 @@ pub struct ExportOptions {
     /// its licence allows (whole where it forbids subsetting, left out where it forbids
     /// embedding). Not with outlined text or the Tiny profile. Type in a font only the document
     /// carries is written as outlines, with a warning, unless the font is embedded here with every
-    /// glyph the type uses.
+    /// glyph the type uses. Bidirectional type that needs the kerning, ligatures or joined, mirrored
+    /// or placed glyphs a subset leaves out, or that uses a font left out of the file, is written as
+    /// outlines, with a warning, too.
     pub embed_fonts: bool,
     /// Whether a font [`Self::embed_fonts`] can only embed whole may be: one it refuses is left out
-    /// with a warning. `None` embeds them all. Callers set it, so it is not deserialized.
+    /// with a warning, and bidirectional type, or type in a font only the document carries, that uses
+    /// it is written as outlines. `None` embeds them all. Callers set it, so it is not deserialized.
     #[serde(skip)]
     pub may_embed_whole: Option<WholeFontCheck>,
     /// Include Variable Data: write the document's text variables, its data sets and the object
@@ -356,6 +370,7 @@ impl Default for ExportOptions {
         Self {
             editor_markers: false,
             artboard: Some(0),
+            art_bounds: None,
             artboard_title: false,
             styling: Styling::PresentationAttributes,
             decimals: 3,
@@ -453,6 +468,10 @@ pub enum SvgError {
     /// Its elements nest (references followed) deeper than the reader goes.
     #[error("the SVG's elements are nested more than {0} deep")]
     TooDeep(usize),
+    /// What it draws uses a pattern, mask, clip path or filter that uses itself through others, or
+    /// markers that use each other and nest too deep.
+    #[error("the SVG's patterns, masks, clip paths, filters or markers use each other in a circle")]
+    EndlessLinks,
     /// SVGZ data unpacks to more than the reader takes (a guard against decompression bombs).
     #[error("SVG parse error: {0}")]
     TooBig(String),
@@ -707,7 +726,40 @@ pub fn import_finding_with_sizing(
     ids: &std::collections::HashSet<String>,
     sizing: ImportSizing,
 ) -> Result<(Document, Vec<String>, Found), SvgError> {
+    import_noting_placeholders(svg, opts, ids, sizing).map(|r| (r.document, r.warnings, r.found))
+}
+
+/// [`import_finding_with_sizing`], also returning the placeholders the document shows for linked
+/// images that weren't read, so a caller that reads their files itself can take their warnings back.
+pub fn import_noting_placeholders(
+    svg: &str,
+    opts: &ImportOptions,
+    ids: &std::collections::HashSet<String>,
+    sizing: ImportSizing,
+) -> Result<Imported, SvgError> {
     vectorcraft_text::with_deep_stack(|| import::import_finding(svg, opts, MAX_NODES, ids, sizing))
+}
+
+/// What [`import_noting_placeholders`] makes of an SVG.
+#[derive(Debug)]
+pub struct Imported {
+    /// The document the SVG holds.
+    pub document: Document,
+    /// Notes about unsupported or approximated features, those of `placeholders` included.
+    pub warnings: Vec<String>,
+    /// The objects made of the elements looked for.
+    pub found: Found,
+    /// The placeholders the document shows, one for each href that names an unread file.
+    pub placeholders: Vec<LinkPlaceholder>,
+}
+
+/// A placeholder an imported document shows for a linked image that wasn't read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkPlaceholder {
+    /// The key of the placeholder in [`Document::images`]. Hrefs that name one file share it.
+    pub key: String,
+    /// Its warning, as [`Imported::warnings`] has it.
+    pub warning: String,
 }
 
 /// The object made of each element [`import_finding`] looked for, by element id.

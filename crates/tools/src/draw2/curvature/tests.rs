@@ -640,6 +640,25 @@ fn press(t: &mut CurvatureTool, cx: &ToolContext, x: f64, y: f64, alt: bool) -> 
     a
 }
 
+/// With Snap to Pixel on, Smart Guides label the point that a press takes, of the path being drawn or
+/// of a selected one, not what the whole pixel beside it lines up with.
+#[test]
+fn a_hover_on_a_point_labels_it_with_snap_to_pixel() {
+    let points = [pt(100.0, 100.0), pt(200.0, 150.0)];
+    let (d, id) = doc_with(SubPath::polyline(&points, false));
+    let (s, p) = (selected(id, None), paint());
+    let c = ToolContext { snap_to_pixel: true, ..cx(&d, &s, &p) };
+    let drawing = CurvatureTool { id: Some(id), pts: points.map(|p| (p, false)).to_vec(), ..CurvatureTool::default() };
+    for (mut t, active) in [(drawing, true), (CurvatureTool::default(), false)] {
+        assert_eq!(t.active(&c).is_some(), active);
+        for at in points {
+            t.pointer(&c, &PointerEvent::new(PointerKind::Move, at.x + 3.2, at.y + 0.1));
+            let guides = t.snap.guides();
+            assert!(matches!(guides, [Overlay::Label { p, text, .. }] if *p == at && text == "anchor"), "active {active}, {at:?}: {guides:?}");
+        }
+    }
+}
+
 /// The op and params of a `path.curvatureEdit` action.
 fn edit_op(a: &Action) -> Option<(&str, &Value)> {
     match a {
