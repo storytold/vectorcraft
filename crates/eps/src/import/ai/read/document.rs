@@ -916,8 +916,10 @@ fn style_list_has_content(data: &[u8]) -> bool {
 
 /// The symbols of a `.ai` file's editing data, as [`symbols`] reads them.
 pub struct Symbols {
-    /// The symbols in the Symbols panel's order, each with its Symbol Options › Registration.
-    pub symbols: Vec<(Symbol, vectorcraft_doc::SymbolRegistration)>,
+    /// The symbols in the Symbols panel's order, each with its Symbol Options.
+    pub symbols: Vec<(Symbol, crate::symbol_guides::Options)>,
+    /// The warning when a symbol whose 9-slice guides are on doesn't have them.
+    pub guides_warning: Option<String>,
     /// The image blobs the symbols' art shows, by key.
     pub images: std::collections::BTreeMap<String, ImageBlob>,
     /// The global and spot colors the symbols' art is linked to, as swatches, as [`read`] adds
@@ -943,6 +945,7 @@ pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names) -> Optio
     if r.doc.symbols.is_empty() {
         return None;
     }
+    let guides_warning = crate::symbol_guides::settle(&mut r.doc, &r.symbol_guides);
     let space = r.ensure_space();
     let (styles, mut ids, _) = r.graphic_styles(space);
     r.settle_definitions(&mut []);
@@ -973,8 +976,8 @@ pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names) -> Optio
     let symbols = std::mem::take(&mut shown.symbols)
         .into_iter()
         .map(|s| {
-            let reg = r.doc.symbol_registration(&s.name);
-            (s, reg)
+            let options = crate::symbol_guides::Options::of(&r.doc, &s.name);
+            (s, options)
         })
         .collect::<Vec<_>>();
     let used: Vec<&str> = symbols
@@ -984,7 +987,7 @@ pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names) -> Optio
         .chain(art_names(symbols.iter().map(|(s, _)| &*s.art)))
         .collect();
     names.absorb_among(std::mem::take(&mut r.names), &used);
-    Some(Symbols { symbols, images, swatches, canvas_scale: r.canvas_scale, own_size: r.symbols_own_size })
+    Some(Symbols { symbols, guides_warning, images, swatches, canvas_scale: r.canvas_scale, own_size: r.symbols_own_size })
 }
 
 impl Reader<'_> {
@@ -1251,6 +1254,23 @@ fn text_wrap(o: &Obj, scale: f64) -> Option<TextWrap> {
 }
 
 impl<'a> Reader<'a> {
+    /// The export type and 9-slice guides of the symbol being defined ([`crate::symbol_guides`]), in
+    /// the dictionary after its art.
+    fn symbol_options(&mut self, o: &Obj) {
+        let Some(head) = self.symbol.as_mut().filter(|_| self.frames.len() == 1) else { return };
+        if typed(o, crate::symbol_guides::EXPORT_TYPE_KEY, "Int") == Some(f64::from(crate::symbol_guides::GRAPHIC)) {
+            head.graphic = true;
+        }
+        if boolean(o, crate::symbol_guides::ENABLED_KEY) == Some(true) {
+            // Another value among the first four leaves no usable grid: the numbers after it would
+            // take the places of other guides.
+            head.guides = Some(match o.get(crate::symbol_guides::GRID_KEY) {
+                Some([V::Num(left), V::Num(right), V::Num(top), V::Num(bottom), ..]) => Some([*left, *right, *top, *bottom]),
+                _ => None,
+            });
+        }
+    }
+
     /// An object's dictionary: its name (`AIArtName`, or the XML id `AI10_ArtUID`), the opacity
     /// mask it may carry, and in a pattern's definition the mark of the tile's box
     /// (`AIPattern_Editor_Backing_Tile_Rect`), which leaves that box out of the art. An error when
@@ -1273,6 +1293,7 @@ impl<'a> Reader<'a> {
         {
             head.registration = Some(*r);
         }
+        self.symbol_options(o);
         if self.frames.len() == 1
             && let Some(head) = self.symbol.as_mut()
             && o.nums(crate::ai_editing::DYNAMIC_KEY).first().is_some_and(|v| *v != 0.0)
@@ -1977,6 +1998,7 @@ impl<'a> Reader<'a> {
         // in data VectorCraft wrote.
         if let Some(s) = self.symbol_scale() {
             crate::import::scale_symbols(&mut doc, s);
+            crate::symbol_guides::scale(&mut self.symbol_guides, s);
         }
         // The active artboard, when it is not the first (the default).
         let active = self.active_board.filter(|i| *i > 0 && *i < self.artboards.len());
@@ -2214,6 +2236,7 @@ impl<'a> Reader<'a> {
             page_widths: Default::default(),
             canvas_scale: self.canvas_scale,
             symbols_own_size: self.symbols_own_size,
+            symbol_guides: self.symbol_guides,
             template_layers_flagged: self.template_layers_flagged,
             xml_ids: self.xml_ids,
             text_looks: self.text_looks.into_iter().map(|(group, slot)| (slot, group)).collect(),

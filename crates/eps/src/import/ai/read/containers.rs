@@ -11,6 +11,7 @@ use super::{
     AppearanceItem, Arc, BezPath, BlendMode, ColorMode, FillRule, HashMap, HashSet, LayerColor, Node, NodeId, NodeKind, Obj, Paint, PathData, PathEl,
     Rc, Reader, V, obj,
 };
+use crate::import::ai::envelope::WarpedLook;
 use kurbo::Point;
 use vectorcraft_doc::{TextKind, TextObject, TextWrap, VariableKind};
 
@@ -976,16 +977,19 @@ impl<'a> Reader<'a> {
     }
 
     /// What [`Self::copy_slots`] copies for object `id` when it is a text slot: the points of its frame, as it is and
-    /// painted, and its name.
+    /// painted, its name and the look of its warped type.
     fn slot_weight(&self, id: NodeId) -> usize {
         let frame = self.slot_frames.get(&id).and_then(Option::as_ref).map_or(0, |f| f.elements().len());
         let painted = self.painted_frames.get(&id).and_then(|(f, _)| f.path_data()).map_or(0, PathData::anchor_count);
         let name = self.slot_names.get(&id).map_or(0, String::len);
-        frame.saturating_add(painted).saturating_add(name)
+        // A look holds no text slot, so this goes no deeper.
+        let look = self.warped_slots.get(&id).and_then(|i| self.warped_type.get(*i)).map_or(0, |w| self.copy_weight(&w.look, 1));
+        [painted, name, look].into_iter().fold(frame, usize::saturating_add)
     }
 
     /// Gives the text slots of `copy`, a copy of `read` with ids of its own, the names, frames, paint,
-    /// clipped groups and unread styles that those of `read` have.
+    /// clipped groups, unread styles and looks of warped type that those of `read` have. A look's copy
+    /// has ids of its own too.
     pub(super) fn copy_slots(&mut self, read: &Node, copy: &Node) {
         if !holds_text_slot(read, 0) && !masks_with_text_slot(read, 0) {
             return;
@@ -997,12 +1001,16 @@ impl<'a> Reader<'a> {
         }
         let mut ids = HashMap::new();
         pair_ids(read, copy, &mut ids, 0);
-        for (&from, &to) in &ids {
+        // Mask art that several objects share is copied for each of them. The slot in copy `n` of a clipping
+        // group, and the type beside a slot in its copy `n`, are those of the same copy.
+        let copies = ids.iter().flat_map(|(from, copies)| copies.iter().enumerate().map(move |(n, to)| (*from, n, *to)));
+        let same_copy = |slot: &NodeId, n: usize| ids.get(slot).and_then(|copies| copies.get(n)).copied();
+        for (from, n, to) in copies {
             copied(&mut self.slot_names, from, to);
             copied(&mut self.slot_frames, from, to);
             copied(&mut self.painted_frames, from, to);
             copied(&mut self.ungrouped_looks, from, to);
-            if let Some(slot) = self.type_clips.get(&from).and_then(|slot| ids.get(slot)).copied() {
+            if let Some(slot) = self.type_clips.get(&from).and_then(|slot| same_copy(slot, n)) {
                 self.type_clips.insert(to, slot);
             }
             if let Some(beside) = self.type_left_plain.get(&from) {
@@ -1010,12 +1018,23 @@ impl<'a> Reader<'a> {
                 let beside = match self.type_beside.checked_sub(beside.len()) {
                     Some(left) => {
                         self.type_beside = left;
-                        beside.iter().map(|slot| ids.get(slot).copied().unwrap_or(*slot)).collect()
+                        beside.iter().map(|slot| same_copy(slot, n).unwrap_or(*slot)).collect()
                     }
                     None => vec![],
                 };
                 self.type_left_plain.insert(to, beside);
             }
+        }
+        // In the order they were read, which the import settles them in.
+        let looks = ids.iter().filter_map(|(from, copies)| Some((*self.warped_slots.get(from)?, copies)));
+        let mut warped: Vec<(usize, NodeId)> = looks.flat_map(|(at, copies)| copies.iter().map(move |to| (at, *to))).collect();
+        warped.sort_unstable();
+        for (at, slot) in warped {
+            let Some(read) = self.warped_type.get(at).map(|w| w.look.clone()).filter(|_| self.warped_type.len() < MAX_NODES) else { continue };
+            let mut look = self.doc.reid(&read);
+            self.reid_masks(&mut look, 0);
+            self.warped_slots.insert(slot, self.warped_type.len());
+            self.warped_type.push(WarpedLook { slot, look, left_out: None });
         }
     }
 
@@ -1521,6 +1540,7 @@ impl<'a> Reader<'a> {
             // instances have no box either.
             for (file, named) in left {
                 self.doc.set_symbol_registration(&named, vectorcraft_doc::SymbolRegistration::CENTER);
+                self.doc.clear_symbol_export_type(&named);
                 let Some(file) = file else { continue };
                 self.symbol_names.remove(&file);
             }
@@ -3117,6 +3137,59 @@ mod tests {
         reader.nodes = MAX_NODES - one;
         assert!(reader.fill_apart(&mut outer).is_err());
         assert_eq!(reader.slot_frames.len(), 2);
+    }
+
+    /// Two objects can share the art of one opacity mask. In a copy of both each has mask art of its own, and the type in
+    /// each keeps its name, frame, paint, look, the group it clips and the type beside it, all of its own copy.
+    #[test]
+    fn copies_of_mask_art_that_objects_share_each_keep_what_their_type_has() {
+        let mut reader = Reader::new(&[]);
+        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+        let slot = |reader: &mut Reader<'_>, name: &str| {
+            let mut n = Node::group(reader.doc.alloc_id(), vec![]);
+            n.name = Some(format!("{}{name}", super::super::document::TEXT_SLOT));
+            n
+        };
+        let (clipping, beside) = (slot(&mut reader, "0:0"), slot(&mut reader, "1:0"));
+        let (text, other) = (clipping.id, beside.id);
+        let clipped = Node::group(reader.doc.alloc_id(), vec![Arc::new(clipping)]);
+        reader.type_clips.insert(clipped.id, text);
+        reader.slot_names.insert(text, "Title".into());
+        reader.slot_frames.insert(text, Some(square.to_bezpath()));
+        reader.painted_frames.insert(text, (Node::path(NodeId(900), square.clone(), Default::default()), false));
+        reader.ungrouped_looks.insert(text, (0.5, BlendMode::Normal, false, false));
+        reader.type_left_plain.insert(text, vec![other]);
+        reader.warped_slots.insert(text, 0);
+        reader.warped_type.push(WarpedLook { slot: text, look: Node::path(NodeId(901), square.clone(), Default::default()), left_out: None });
+        let art = Arc::new(Node::group(reader.doc.alloc_id(), vec![Arc::new(clipped), Arc::new(beside)]));
+        let masked: Vec<Arc<Node>> = (0..2)
+            .map(|_| {
+                let mut n = Node::path(reader.doc.alloc_id(), square.clone(), Default::default());
+                let mask = vectorcraft_doc::OpacityMask { art: art.clone(), clip: true, invert: false, disabled: false, linked: true };
+                n.extras_mut().mask = Some(Box::new(mask));
+                Arc::new(n)
+            })
+            .collect();
+        let read = Node::group(reader.doc.alloc_id(), masked);
+        let mut copy = reader.doc.reid(&read);
+        reader.reid_masks(&mut copy, 0);
+        reader.copy_slots(&read, &copy);
+        let mut seen = HashSet::new();
+        for (i, c) in copy.children().unwrap().iter().enumerate() {
+            let in_mask = c.extras().mask.as_ref().unwrap().art.children().unwrap().clone();
+            let [group, beside] = in_mask.as_slice() else { panic!("{in_mask:#?}") };
+            let text = group.children().unwrap()[0].id;
+            assert!(seen.insert(text), "{i}");
+            // GUARDS: only the last copy had them.
+            assert_eq!(reader.slot_names.get(&text).map(String::as_str), Some("Title"), "{i}");
+            assert!(reader.slot_frames.contains_key(&text) && reader.painted_frames.contains_key(&text), "{i}");
+            assert!(reader.ungrouped_looks.contains_key(&text), "{i}");
+            assert_eq!(reader.type_clips.get(&group.id), Some(&text), "{i}");
+            assert_eq!(reader.type_left_plain.get(&text), Some(&vec![beside.id]), "{i}");
+            let look = reader.warped_slots.get(&text).and_then(|at| reader.warped_type.get(*at));
+            assert_eq!(look.map(|w| w.slot), Some(text), "{i}");
+        }
+        assert_eq!(reader.warped_type.len(), 3);
     }
 
     /// What was found out about a container is looked up again once a style takes objects out of it, at

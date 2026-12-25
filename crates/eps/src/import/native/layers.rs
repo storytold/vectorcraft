@@ -909,7 +909,7 @@ fn data_scale(doc: &Document, unit: f64, canvas: f64, boards: &[(String, Rect)],
 }
 
 /// `doc` (a file read as its page or PDF part, in place of its layers) with the symbols of its
-/// editing data `data` ([`ai::symbols`]), their registration points, the images their art shows and
+/// editing data `data` ([`ai::symbols`]), their Symbol Options, the images their art shows and
 /// the global and spot colors it is linked to that `doc` has no such swatch for (a color whose name
 /// another swatch has takes that swatch's place when it is a default swatch and not `own_palette`,
 /// the swatches being those of the editing data's palette, and else comes in under a free variant
@@ -934,8 +934,9 @@ fn use_symbols(
     if !doc.symbols.is_empty() {
         return;
     }
-    let Some(ai::Symbols { symbols, images, swatches, canvas_scale, own_size }) = ai::symbols(data, doc, names) else { return };
-    let (mut symbols, registrations): (Vec<_>, Vec<_>) = symbols.into_iter().unzip();
+    let Some(ai::Symbols { symbols, guides_warning, images, swatches, canvas_scale, own_size }) = ai::symbols(data, doc, names) else { return };
+    warnings.extend(guides_warning);
+    let (mut symbols, options): (Vec<_>, Vec<_>) = symbols.into_iter().unzip();
     let k = match page {
         _ if own_size => None,
         LibraryPage::Eps(_) => Some(canvas_scale),
@@ -949,13 +950,13 @@ fn use_symbols(
     }
     let renamed = merge_file_inks(doc, swatches, !own_palette, Some(style_inks));
     let mut follow = |_: &mut vectorcraft_color::Color, link: &mut Option<String>, _: &mut f32| follow_ink(&renamed, link);
-    for (mut symbol, registration) in symbols.into_iter().zip(registrations) {
+    for (mut symbol, options) in symbols.into_iter().zip(options) {
         let mut art = reid_page_art(doc, &symbol.art);
         if !renamed.is_empty() {
             vectorcraft_doc::swatches::map_node_solid_paints(&mut art, &mut follow);
         }
         symbol.art = Arc::new(art);
-        doc.set_symbol_registration(&symbol.name, registration);
+        options.give(doc, &symbol.name);
         doc.symbols.push(symbol);
     }
     // Symbols that hold instances of themselves can't be drawn: those instances go.

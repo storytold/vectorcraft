@@ -2973,10 +2973,10 @@ fn a_text_s_slot_in_an_opacity_mask_holds_the_paint_of_its_frame() {
     }
 }
 
-/// In an opacity mask the drawn look of a text object is on `%_` lines as the object is. Where the
-/// look stays, it draws the frame, so the object's slot doesn't hold the frame's paint as well. A look
-/// that holds no copy of the type is told by the `1 (…) XW` after the object, and one that draws
-/// nothing leaves the frame its paint.
+/// In an opacity mask the drawn look of a text object is on `%_` lines as the object is, and
+/// `1 (…) XW` after the object says that it has one. Where the look stays, it draws the frame, so the
+/// object's slot doesn't hold the frame's paint as well, whether or not the look holds a copy of the
+/// type. A look that draws nothing leaves the frame its paint.
 #[test]
 fn a_text_s_slot_after_its_look_in_an_opacity_mask_does_not_paint_its_frame_again() {
     let square = rect_path(0.0, 0.0, 10.0, 10.0);
@@ -2988,7 +2988,7 @@ fn a_text_s_slot_after_its_look_in_an_opacity_mask_does_not_paint_its_frame_agai
     let object = framed_text(0, 0.0, RED, "f");
     let cases = [
         (&typed, "", true),
-        (&typed, "6 () XW\n", false),
+        (&typed, "6 () XW\n", true),
         (&typed, "1 () XW\n", false),
         (&typed, "1 (Unlisted) XW\n", false),
         (&paths, "", true),
@@ -2998,6 +2998,8 @@ fn a_text_s_slot_after_its_look_in_an_opacity_mask_does_not_paint_its_frame_agai
         (&image, "", true),
         (&image, "1 () XW\n", false),
         (&unpainted, "1 () XW\n", true),
+        // GUARDS: a style that isn't read took the frame's paint with it.
+        (&unpainted, "1 (Unlisted) XW\n", true),
     ];
     for (look, style, painted) in cases {
         let mask = format!("/ArtDictionary :\n/Mask :\nX=\n{look}{object}{style}X+\n(Art) ,\n1 /Bool (Clipping) ,\n; (AI9_Mask) ,\n;\n");
@@ -3006,6 +3008,33 @@ fn a_text_s_slot_after_its_look_in_an_opacity_mask_does_not_paint_its_frame_agai
         assert_eq!(in_mask.len(), 2, "{look}{style:?}: {in_mask:#?}");
         let frames = frame_paints(&in_mask);
         assert_eq!(frames.iter().map(Option::is_some).collect::<Vec<_>>(), [painted], "{look}{style:?}: {frames:#?}");
+    }
+    // A hidden object's look is hidden with it, and draws once the object is shown.
+    for (look, style, painted) in [(&unpainted, "1 (Unlisted) XW\n", true), (&paths, "1 (Unlisted) XW\n", false), (&paths, "1 () XW\n", false)] {
+        let shown = format!("0 Xw\n{RED}{}f\n", rect_path(20.0, 0.0, 30.0, 10.0));
+        let in_mask = format!("1 Xw\n{look}{object}{style}{shown}");
+        let mask = format!("/ArtDictionary :\n/Mask :\nX=\n{in_mask}X+\n(Art) ,\n1 /Bool (Clipping) ,\n; (AI9_Mask) ,\n;\n");
+        let a = art(&read_ok(&layer(&format!("{RED}{}f\n{}", rect_path(0.0, 0.0, 80.0, 80.0), on_hidden_lines(&mask)))).doc);
+        let in_mask = a[0].extras().mask.as_ref().unwrap().art.children().unwrap().clone();
+        let frames = frame_paints(&in_mask);
+        assert_eq!(frames.iter().map(Option::is_some).collect::<Vec<_>>(), [painted], "hidden, {look}{style:?}: {in_mask:#?}");
+    }
+}
+
+/// In an opacity mask, where all the art is on `%_` lines, a group before a text object is that
+/// object's look only where the text object ends with `1 (…) XW`. Any other group keeps its slots of
+/// type, also when the text object has a transparency of its own.
+#[test]
+fn a_group_before_a_text_object_in_an_opacity_mask_is_its_look_only_with_the_marker() {
+    let group = format!("u\n{RED}{}f\n/AI11Text :\n1 /FreeUndo ,\n;\nU\n9 () XW\n", rect_path(20.0, 0.0, 30.0, 10.0));
+    let object = framed_text(0, 0.0, RED, "f");
+    for (end, looks_type) in [("", false), ("6 () XW\n", false), ("0 0.5 0 0 0 Xy\n0 0 Xd\n6 () XW\n", false), ("1 (Unlisted) XW\n", true)] {
+        let mask = format!("/ArtDictionary :\n/Mask :\nX=\n{group}{object}{end}X+\n(Art) ,\n1 /Bool (Clipping) ,\n; (AI9_Mask) ,\n;\n");
+        let a = art(&read_ok(&layer(&format!("{RED}{}f\n{}", rect_path(0.0, 0.0, 80.0, 80.0), on_hidden_lines(&mask)))).doc);
+        let in_mask = a[0].extras().mask.as_ref().unwrap().art.children().unwrap().clone();
+        let [group, text] = in_mask.as_slice() else { panic!("{end:?}: {in_mask:#?}") };
+        let kept = group.children().unwrap().iter().filter(|c| super::is_look_slot(c.name.as_deref())).count();
+        assert_eq!((kept == 0, text.type_path_shape().is_none()), (looks_type, looks_type), "{end:?}: {in_mask:#?}");
     }
 }
 
@@ -12776,7 +12805,7 @@ fn a_symbol_library_without_layers_gives_its_symbols() {
     let read = super::symbols(data.as_bytes(), &doc, &mut Names::default()).expect("the library's symbols");
     let names: Vec<&str> = read.symbols.iter().map(|(s, _)| s.name.as_str()).collect();
     assert_eq!(names, ["Tile", "Pair", "Dot", "Pic"]);
-    let registrations: Vec<u8> = read.symbols.iter().map(|(_, r)| r.0).collect();
+    let registrations: Vec<u8> = read.symbols.iter().map(|(_, options)| options.registration.0).collect();
     let center = vectorcraft_doc::SymbolRegistration::CENTER.0;
     assert_eq!(registrations, [center, center, 0, center]);
     let Some(((tile, _), (pair, _))) = read.symbols.first().zip(read.symbols.get(1)) else { panic!("two symbols") };
@@ -15288,6 +15317,31 @@ fn warped_type_past_the_budget_comes_in_as_its_look() {
     assert!(matches!(kept.kind, NodeKind::Group { .. } | NodeKind::Path { .. }), "{kept:#?}");
     assert_eq!((kept.name.as_deref(), kept.visible, kept.locked), (Some("Type 1"), true, false));
     assert_eq!(kept.extras().wrap, Some(wrap));
+}
+
+/// Warped type in an opacity mask takes its checks from the budget of the type on the layers, in the
+/// order the two were read. The look of a masked text object takes that object's mask, as settled.
+#[test]
+fn warped_type_in_a_mask_shares_the_budget_of_checks() {
+    let settled = |checks: usize, mask_first: bool| {
+        let (mut doc, mut looks) = warped_type_doc(2);
+        let (on_layer, in_mask) = (looks[0].slot, looks[1].slot);
+        let text = Arc::unwrap_or_clone(doc.remove(in_mask).unwrap());
+        doc.node_mut(on_layer).unwrap().extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(text, true)));
+        if mask_first {
+            looks.reverse();
+        }
+        let warped = super::envelope::WarpedType { looks, checks, ..Default::default() };
+        let replaced = warped.settle(&mut doc, Some, &Default::default(), &mut vec![]);
+        let object = doc.node(on_layer).unwrap();
+        let mask = &object.extras().mask.as_ref().unwrap().art;
+        assert_eq!((mask.id, mask.name.as_deref()), (in_mask, Some("Type 1")));
+        (replaced, matches!(object.kind, NodeKind::Text(_)), matches!(mask.kind, NodeKind::Text(_)))
+    };
+    assert_eq!(settled(2, false), (0, true, true));
+    assert_eq!(settled(1, false), (1, true, false));
+    assert_eq!(settled(1, true), (1, false, true));
+    assert_eq!(settled(0, false), (2, false, false));
 }
 
 /// White warped type is checked as other type is: seen on white it looks like nothing, so the check

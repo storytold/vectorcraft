@@ -190,23 +190,26 @@ private editing data. VectorCraft:
   relative to the document's and a preview; images that can't be decoded or have more than 33,554,432 pixels are
   written as their outlines filled mid gray, images of 16 bits a channel at 8 bits, and linked images in opacity
   masks, pattern tiles and symbols as embedded images, each with a warning. Every symbol is written as a symbol
-  definition (its art, its registration point and its place in the Symbols panel's order, nested symbols included)
+  definition (its art, its registration point, its export type, its 9-slice guides, with the art at its natural
+  size, and its place in the Symbols panel's order, nested symbols included)
   and its instances as symbol instances with their matrix, name, hide, lock, opacity, blending mode and opacity
   mask; instances with a fill, appearance changes (a dynamic symbol's instance only when its changes take more than
   1 MiB, or omitting paths or compound paths without anchors removes a changed part, shifts its index or leaves a
   root group with one kept child, regardless of its state or the override path), isolation, knockout or knockout
-  shape of their own, instances of symbols with 9-slice guides or pattern paint, instances in pattern tiles or in art cut to a clipping object,
-  instances scaled almost flat, instances that turn, mirror or scale symbols holding type, live objects,
+  shape of their own, instances of symbols with pattern paint, instances in pattern tiles or in art cut to a clipping object,
+  instances scaled almost flat, instances that turn, mirror or scale symbols whose 9-slice guides are left out,
+  that have such guides and freeform gradients, or that hold type, live objects,
   instances written as their art, shapes with rounded live corners or strokes written as outlines or brush art,
-  instances that scale their symbol more than 100 times, instances that stretch symbols painted with freeform gradients
-  or turn them by other than quarter turns, and instances on the layers of a large canvas are written as their art. Pattern fills in
+  instances that scale their symbol or the part between its 9-slice guides more than 100 times, instances that stretch
+  symbols painted with freeform gradients or turn them by other than quarter turns, and instances on the layers of a
+  large canvas are written as their art. Pattern fills in
   large-canvas symbol art are written as their tiles cut to the shape. On normal canvases, supported pattern
   fills in symbol definitions retain the shared pattern resource and their affine; VectorCraft declares that
   coordinate convention in its own dictionary entry, while unmarked foreign symbol patterns keep the reader's
   conservative fallback. Tile fallback transforms stroke outlines with the full pattern affine, including
   strokes in opacity masks. Symbols past 4,096 are written only as their
-  instances' art, and symbols' 9-slice guides and export types are left out, each with a
-  warning. A dynamic symbol instance whose only changes of its own are its parts' changes is not written as its
+  instances' art, and the 9-slice guides of symbols whose art has no width, no height, brushed strokes, strokes
+  written as outlines that change its size or live effects that change its shape are left out, each with a warning. A dynamic symbol instance whose only changes of its own are its parts' changes is not written as its
   art when it otherwise qualifies: it stays a live instance. The symbol's dynamic type and the instance's changes
   are written in VectorCraft's own entries, which VectorCraft reads back and other apps leave out; writing the
   changes gives a warning, and writing the dynamic type alone does not. The changes name the symbol's parts by
@@ -412,7 +415,9 @@ private editing data. VectorCraft:
   an art style is written as type; around one written with a path for each fill and stroke, one with a gradient fill,
   one with a brush on a stroke or one with dashes fitted to corners, it is written as outlines. A dynamic symbol's
   instance is written as its art when it changes the fill or stroke of a part written as several paths, of a part with a
-  stroke written as its outline or of a part with a gradient written as a gradient mesh or as pieces of its stroke, anything of a part whose one shown fill or stroke has an opacity or a blending mode of
+  stroke written as its outline, of a part with a gradient written as a gradient mesh or as pieces of its stroke or of type with
+  a fill, stroke or effect on the type object itself, when it gives unstroked type a stroke that isn't 1 pt wide at the size the
+  symbol is written at, or when it changes anything of a part whose one shown fill or stroke has an opacity or a blending mode of
   its own, anything in a clipping group whose clipping path's fills are paths of their own, or a clipping path whose
   strokes are paths of their own. A group with a Pathfinder effect is
   written as its drawn look when a path whose paint the effect uses is written as several paths, or has an opacity or a
@@ -487,7 +492,12 @@ private editing data. VectorCraft:
   the effect live, and type that draws differently, or that the file's limit of checks has no check left for, opens
   as that art, with one note that counts them. Type stays live without a comparison when the saved art paints
   nothing or draws type of its own, in frames of threaded type, when a text variable binds it, and when its text
-  object doesn't come in as one text object.
+  object doesn't come in as one text object. Warped type in an opacity mask is compared the same way, within the
+  same limit. Type stays, with a note, where that art would nest past the depth limit in a mask, or where the type
+  clips its group and that art would clip by more than the letters: it draws the type's painted frame, the shape
+  an effect gives one fill or stroke, crop marks, or a stroke as filled shapes (Outline Stroke, Scribble, a brush, a
+  width profile, an inside or outside alignment, dashes aligned to corners), or it holds more than painted paths,
+  such as an image.
   Legacy `.ai` type keeps its manual kerning pairs (`Tk`, `TK`: the kerning after the character before the
   pair, or at a line's start the space before its first character), its discretionary hyphens (`T+`, `T-`) as
   soft hyphens and its hyphenation language (`XL`); a line breaking value (`TG`) and Japanese layout rules
@@ -644,7 +654,7 @@ Gradient meshes in the editing data keep each point's own color where a patch's 
 | Text `.txt` | place, export | open as a new letter-size document, place (Text Import Options for both) | yes | place reads Unicode and ANSI, and Shift JIS, GB2312, Chinese Big 5, Cyrillic, GB18030, Greek, Turkish, Baltic and Central European through the WHATWG Encoding Standard's decoders (VectorCraft's own mapping); `tests/textimport.rs`, `place/text.rs`; fuzzed (`text_import_fuzz.rs`) |
 | RTF `.rtf` | place | open as a new letter-size document, place (area type with fonts, size, bold, italic, underline, strikethrough, caps, superscript and subscript, color, alignment, indents and paragraph spacing) | no | `tests/textimport.rs`, `place/rtf.rs`; fuzzed (`text_import_fuzz.rs`); 8-bit text reads in the code page the font table (`\cpg`, `\fcharset`) or the document (`\ansicpg`, `\ansi`, `\mac`, `\pc`, `\pca`) names (874, 1250 to 1258, 437, 737, 850, 852, 857, 866, Mac Roman, and the double-byte 932, 936, 949 and 950; another counts as not named); open refuses a file that ends inside a group, and place takes the text read before the end |
 | Word `.docx` | place | open as a new letter-size document, place (area type with the document's styles and its fonts, size, bold, italic, underline, strikethrough, caps, superscript and subscript, color, alignment, indents, paragraph spacing, list numbers and bullets, pictures, compressed `.emz` and `.wmz` metafiles and the preview pictures of embedded objects as inline graphics, and text boxes, footnotes, endnotes, headers and footers after the text) | no | `tests/textimport.rs`, `tests/docx_pictures.rs`, `tests/docx_notes.rs`, `tests/docx_headers.rs`, `place/docx.rs`, `place/docx/lists.rs`, `place/docx/pictures.rs`, `place/docx/notes.rs`, `place/docx/headers.rs`; fuzzed (`text_import_fuzz.rs`); shapes and charts are left out |
-| Word `.doc` | place | open as a new letter-size document, place (area type with the same formatting as `.docx` except list numbers and bullets, from the style sheet's styles, direct formatting and the piece table, with the text of text boxes after the main text; Word 97 and later, fast-saved documents included; inline pictures as inline graphics) | no | `tests/textimport.rs`, `tests/textimport/doc_pictures.rs`, `place/doc.rs`, `place/doc/pictures.rs`; fuzzed (`text_import_fuzz.rs`); floating pictures and shapes, headers, footers, notes and comments are left out with a warning; encrypted documents are refused |
+| Word `.doc` | place | open as a new letter-size document, place (area type with the same formatting as `.docx` except list numbers and bullets, from the style sheet's styles, direct formatting and the piece table, with the text of text boxes, footnotes, endnotes, headers and footers after the main text; Word 97 and later, fast-saved documents included; inline pictures as inline graphics) | no | `tests/textimport.rs`, `tests/textimport/doc_pictures.rs`, `place/doc.rs`, `place/doc/pictures.rs`; fuzzed (`text_import_fuzz.rs`); floating pictures, shapes and comments are left out with a warning; encrypted documents are refused |
 | CSS | export (CSS Properties) | — | yes | |
 | OBJ / USDA / glTF | 3D export | — | yes, also USDZ (a 3D asset of Asset Export: `assets.add3D`, `assets.export3D`) | each solid of an object with Extrude & Bevel, Revolve, Inflate or Rotate is a triangle mesh of its faces before projection, at the object's 3D rotation, y up, with a two-sided material in its paint's color; glTF 2.0 is one `.gltf` with its buffer embedded, in meters; USDA and OBJ are in points (USDA says its `metersPerUnit`), OBJ with an `.mtl`; USDZ stores the USDA uncompressed on a 64-byte boundary; tests in `crates/three-d/src/mesh/tests.rs`, `crates/engine/src/cmd/fileio/mesh3d/tests.rs` and `crates/engine/src/tests/assets_3d.rs` |
 | Affinity `.af`, `.afdesign`, `.afpub` | no | yes (beyond Illustrator) | no (#665) | 51 pinned files, [affinity-validation.md](affinity-validation.md) |
