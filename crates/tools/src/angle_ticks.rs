@@ -137,10 +137,10 @@ impl Oval {
         } else {
             // The major axis, then the axis nearest the page's horizontal.
             let mut phi = 0.5 * (2.0 * b).atan2(a - d);
-            while phi > std::f64::consts::FRAC_PI_4 {
+            if phi > std::f64::consts::FRAC_PI_4 {
                 phi -= std::f64::consts::FRAC_PI_2;
             }
-            while phi <= -std::f64::consts::FRAC_PI_4 {
+            if phi <= -std::f64::consts::FRAC_PI_4 {
                 phi += std::f64::consts::FRAC_PI_2;
             }
             phi

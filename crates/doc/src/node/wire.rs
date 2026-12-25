@@ -557,6 +557,7 @@ impl From<NodeWire> for Node {
             drawn_object: false,
             drawn_instance: false,
             image_marks: None,
+            measured_by_last: false,
             inside_symbols: None,
             kept_shape: false,
             mesh_grid: None,
