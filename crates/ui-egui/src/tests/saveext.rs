@@ -433,6 +433,26 @@ fn a_name_given_its_extension_asks_before_replacing_a_file_there() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The OK of the question about a file there saves the document that asked, also when another one was made active while
+/// the question was open.
+#[test]
+fn the_replace_question_saves_the_document_that_asked() {
+    let (mut app, picker, dir) = on_disk("front");
+    let card = dir.join("card.vectorcraft");
+    std::fs::write(&card, b"the old card").unwrap();
+    app.run("file.new", json!({"width": 200, "height": 160})).unwrap();
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    let asked = app.session.active().unwrap().uid;
+    save_with(&mut app, &picker, "file.save", json!({}), (&in_dir(&dir, "card"), None));
+    assert!(replace_asked(&app).is_some(), "Save asks before replacing card.vectorcraft");
+    app.run("document.activate", json!({"index": 1})).unwrap();
+    answer_replace(&mut app, true);
+    assert_ne!(std::fs::read(&card).unwrap(), b"the old card", "OK replaces it");
+    let paths: Vec<_> = app.session.documents().iter().map(|d| (d.uid == asked, d.path.is_some())).collect();
+    assert_eq!(paths, [(true, true), (false, false)], "{}", app.ui.status);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A name given its extension writes at once when no file is there, and a name typed with its
 /// extension writes at once too (the save panel checked that file itself).
 #[test]

@@ -204,8 +204,17 @@ wrapped_dialog!(MissingFontQuestion, StandardPrompt, MISSING_FONT_EDIT);
 pub(crate) struct ReplaceFilesPrompt(StandardPrompt);
 wrapped_dialog!(ReplaceFilesPrompt, StandardPrompt, REPLACE_FILES);
 
+impl ReplaceFilesPrompt {
+    /// The question's number ([`ReplaceFiles::number`]).
+    pub(crate) fn number(&self) -> Option<u64> {
+        self.0.tag_as::<ReplaceFiles>().map(|asked| asked.number)
+    }
+}
+
 /// The tag of the question whether a save or export may replace files ([`ask_replace_files`]).
 pub(crate) struct ReplaceFiles {
+    /// The question's number in [`crate::io::save::Saves::replace_unanswered`]: later questions have higher ones.
+    pub(crate) number: u64,
     /// The uid of the document that asked.
     pub(crate) doc: u64,
     /// The files that are there and which the question names.
@@ -382,8 +391,11 @@ pub(crate) fn ask_replace_files_noting(app: &mut VectorcraftApp, doc: u64, files
     };
     let name = |f: &String| vectorcraft_engine::cmd::fileio::file_name(f);
     let first = files.first().map(name).unwrap_or_default();
+    app.saves.replace_count += 1;
+    let number = app.saves.replace_count;
     let prompt =
         StandardPrompt::replace_file(first, None).paragraph(note.to_string()).lines(files.iter().skip(1).map(|f| name(f).into())).tag(ReplaceFiles {
+            number,
             doc,
             files: files.to_vec(),
             allowed: allowed.to_vec(),
@@ -394,8 +406,7 @@ pub(crate) fn ask_replace_files_noting(app: &mut VectorcraftApp, doc: u64, files
     // Asked when a Background Save or Export ends: a dialog open then stays, and this waits its turn
     // (however many messages wait: the save or export needs the answer).
     dialogs.with(|host| open_or_wait(host, ReplaceFilesPrompt(prompt)));
-    app.saves.replace_count += 1;
-    app.saves.replace_unanswered.push((doc, app.saves.replace_count));
+    app.saves.replace_unanswered.push((doc, number));
     app.saves.replace_asked = true;
 }
 

@@ -1219,11 +1219,8 @@ fn proceed(app: &mut VectorcraftApp, step: SaveStep<SaveKey>) -> Result<Value, S
 /// made into the file the picked type names, asking before it replaces a file the panel did not
 /// ask about.
 fn write_step(app: &mut VectorcraftApp, uid: u64, path: &str, target: SaveTarget, file_type: Option<usize>) -> Result<Value, String> {
-    let index = app.session.documents().iter().position(|d| d.uid == uid).ok_or(file_asks::closed())?;
     let front = app.session.active().map(|d| d.uid).filter(|front| *front != uid);
-    if app.session.active_index() != Some(index) {
-        app.run("document.activate", json!({ "index": index }))?;
-    }
+    to_front(app, uid)?;
     let (mode, params, ask, suggested, retrying, retry, picked_ext) = {
         let done = app.saves.done.get_mut(&uid).ok_or(file_asks::closed())?;
         // `None` without a picked type: the typed or suggested extension decides (Windows reports no type).
@@ -1255,7 +1252,21 @@ fn write_step(app: &mut VectorcraftApp, uid: u64, path: &str, target: SaveTarget
         let folder = Path::new(&answered).parent().map(Path::to_path_buf);
         return ask_again(app, mode, &params, ask, target, retrying, (name, folder));
     }
-    replaces_unasked(app, &answered, &path, move |app, path| finish_picked(app, mode, &params, ask, &path, retrying, false))
+    replaces_unasked(app, &answered, &path, move |app, path| {
+        // A control request can bring another document to the front while the replace question is open.
+        to_front(app, uid)?;
+        finish_picked(app, mode, &params, ask, &path, retrying, false)
+    })
+}
+
+/// Makes document `uid` the active one; an error when it is closed.
+#[cfg(not(target_arch = "wasm32"))]
+fn to_front(app: &mut VectorcraftApp, uid: u64) -> Result<(), String> {
+    let index = app.session.documents().iter().position(|d| d.uid == uid).ok_or(file_asks::closed())?;
+    if app.session.active_index() != Some(index) {
+        app.run("document.activate", json!({ "index": index }))?;
+    }
+    Ok(())
 }
 
 #[cfg(not(target_arch = "wasm32"))]

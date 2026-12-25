@@ -509,12 +509,34 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     run_replace_answer(app, files);
 }
 
-/// The answer of the replace-files question, once, with that question; it then no longer counts as unanswered.
+/// The answer of the replace-files question, once, with that question; it then no longer counts as unanswered. The
+/// questions open in the order asked, so one asked before the question answered or open now went with a window's
+/// replaced graphics context: it is dropped with what follows its save.
 fn take_replace_answer(app: &mut VectorcraftApp) -> Option<(DialogResult<PromptAnswer>, Option<SaveQuestion>)> {
-    let files = app.dialogs()?.with(|host| host.take::<ReplaceFilesPrompt>())?;
+    let (files, open) = app.dialogs()?.with(|host| {
+        let files = host.take::<ReplaceFilesPrompt>();
+        (files, host.get::<ReplaceFilesPrompt>().and_then(ReplaceFilesPrompt::number))
+    });
+    // OK says which question it answers. Cancel does not: it answers the oldest one left.
+    let answered = match &files {
+        Some(DialogResult::Ok(answer)) => answer.tag::<ReplaceFiles>().map(|asked| asked.number),
+        _ => None,
+    };
     let unanswered = &mut app.saves.replace_unanswered;
-    let question = unanswered.drain(..1.min(unanswered.len())).next().map(|(_, number)| SaveQuestion::ReplaceFiles(number));
-    Some((files, question))
+    let question = files.is_some().then(|| answered.or(unanswered.first().map(|(_, number)| *number))).flatten();
+    let first = answered.or(open).unwrap_or(0);
+    let mut lost = Vec::new();
+    unanswered.retain(|(_, number)| {
+        let left = Some(*number) != question;
+        if left && *number < first {
+            lost.push(*number);
+        }
+        left && *number >= first
+    });
+    for number in lost {
+        drop_asked(app, SaveQuestion::ReplaceFiles(number));
+    }
+    Some((files?, question.map(SaveQuestion::ReplaceFiles)))
 }
 
 /// Settles the replace-files question that was answered since the last frame, for a command that reads
