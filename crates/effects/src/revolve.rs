@@ -137,9 +137,9 @@ pub fn validate_revolve(n: &Node, p: &Value) -> Result<(), String> {
     validate_revolve_in(None, n, p)
 }
 
-/// [`validate_revolve`] with the symbols of `doc`: a symbol instance, a blend, an envelope, a
-/// repeat and a clipping group revolve the art they show ([`resolve_for`]), cut for Revolve whatever
-/// 3D effect `n` carries now.
+/// [`validate_revolve`] with the symbols of `doc`: a symbol instance, a live object other than a
+/// placed document and a clipping group revolve the art they show ([`resolve_for`]), cut for Revolve
+/// whatever 3D effect `n` carries now.
 pub fn validate_revolve_in(doc: Option<&Document>, n: &Node, p: &Value) -> Result<(), String> {
     validate_in(doc, n, REVOLVE, p)
 }
@@ -846,9 +846,9 @@ pub fn revolve_art(n: &Node) -> Option<Node> {
     revolve_art_in(None, n)
 }
 
-/// [`revolve_art`] with the symbols of `doc`: a symbol instance, a blend, an envelope, a repeat
-/// and a clipping group, alone or in a group, revolve the art they show ([`resolve_for`]). `None`
-/// too when that art can't be resolved.
+/// [`revolve_art`] with the symbols of `doc`: a symbol instance, a live object other than a placed
+/// document and a clipping group, alone or in a group, revolve the art they show ([`resolve_for`]).
+/// `None` too when that art can't be resolved.
 pub fn revolve_art_in(doc: Option<&Document>, n: &Node) -> Option<Node> {
     art_reporting(doc, n, false, Build::Vector, &mut None)
 }
