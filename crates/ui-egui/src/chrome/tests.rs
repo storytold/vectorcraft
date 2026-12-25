@@ -3635,13 +3635,15 @@ fn the_selection_options_menu_leaves_before_align_and_transform() {
 }
 
 /// The Selection tool's hint, with and without a Repeater's handles, names the key that switches the selection box's
-/// rule during a drag.
+/// rule during a drag. It comes after the hint to duplicate, which a narrow Help Bar would cut off otherwise.
 #[test]
 fn the_selection_hints_name_the_key_that_switches_the_selection_box() {
     for tool in ["selection", "selection.repeater"] {
         let hint = super::tool_hint(tool, false).unwrap();
-        let after = hint.iter().position(|(text, bold)| *bold && text == "E").and_then(|key| hint.get(key + 1));
-        assert!(after.is_some_and(|(text, _)| text.contains("selection box")), "{tool}: {hint:?}");
+        let key = hint.iter().position(|(text, bold)| *bold && text == "E").unwrap_or_else(|| panic!("{tool}: {hint:?}"));
+        assert!(hint.get(key + 1).is_some_and(|(text, _)| text.contains("selection box")), "{tool}: {hint:?}");
+        let duplicate = hint.iter().position(|(text, _)| text.contains("to duplicate"));
+        assert!(duplicate.is_some_and(|at| at < key), "{tool}: {hint:?}");
     }
 }
 

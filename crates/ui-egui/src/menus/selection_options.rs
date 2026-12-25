@@ -127,7 +127,7 @@ pub(crate) fn option(id: &str) -> Option<&'static SelectionOption> {
 }
 
 /// Runs the command of `option`: chooses its rule for the selection box, or turns its switch the other way. Returns the
-/// rule or whether the switch is on. The saved rule stays as it is.
+/// rule or whether the switch is on. Choosing the saved rule again writes nothing.
 pub(super) fn run(app: &mut VectorcraftApp, option: &SelectionOption, params: &Value) -> Result<Value, String> {
     if !params.is_null() && params.as_object().is_none_or(|p| !p.is_empty()) {
         return Err(format!("{} takes no parameters", option.id));

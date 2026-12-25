@@ -1125,9 +1125,9 @@ fn a_tool_card_shows_what_the_tool_does_and_what_its_keys_do() {
     assert_eq!(plain(&lines[0]), "Click the object to select");
     let shift = crate::keymap::chord_text("Shift+Click");
     assert_eq!(lines[1], vec![(shift.clone(), true), (" to select multiple objects".to_string(), false)]);
-    assert_eq!(lines[2][0], ("E".to_string(), true), "the key that switches the selection box's rule: {lines:?}");
-    assert!(plain(&lines[2]).contains("selection box"), "{lines:?}");
-    assert!(plain(&lines[3]).ends_with(" the object to duplicate"), "{lines:?}");
+    assert!(plain(&lines[2]).ends_with(" the object to duplicate"), "{lines:?}");
+    assert_eq!(lines[3][0], ("E".to_string(), true), "the key that switches the selection box's rule: {lines:?}");
+    assert!(plain(&lines[3]).contains("selection box"), "{lines:?}");
     // A segment that runs on past a key keeps its pieces on one line.
     let warp = card::lines("warp", false);
     assert_eq!(warp.len(), 2, "{warp:?}");
