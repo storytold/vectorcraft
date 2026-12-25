@@ -10304,7 +10304,7 @@ fn type_whose_appearance_a_style_cant_hold_is_written_as_its_outlines() {
         n.appearance = Appearance { items, effects, contents_index: None }.into();
         n
     }
-    let cases: [(&str, Make); 28] = [
+    let cases: [(&str, Make); 29] = [
         ("characters with a pattern in rows like bricks", |doc| {
             *doc = named_patterns(&["Dots"], vec![]);
             for def in doc.patterns.iter_mut() {
@@ -10382,6 +10382,16 @@ fn type_whose_appearance_a_style_cant_hold_is_written_as_its_outlines() {
         }),
         ("one gradient on a fill and a stroke", |doc| {
             let n = with(doc, vec![graded_fill(sunset()), graded_stroke(sunset(), 2.0)], vec![]);
+            put(doc, n);
+        }),
+        ("a very short gradient on a fill and back on a stroke", |doc| {
+            let start = craft_geom::Point::new(50.0, 50.0);
+            let short = |x: f64| {
+                let geom = vectorcraft_color::GradientGeom { start, end: craft_geom::Point::new(50.0 + x, 50.0), aspect: 1.0, focal: None };
+                gradient_paint(sunset(), Some(geom), None)
+            };
+            let items = vec![AppearanceItem::Fill(FillLayer::new(short(0.0004))), AppearanceItem::Stroke(StrokeLayer::new(short(-0.0004), 2.0))];
+            let n = with(doc, items, vec![]);
             put(doc, n);
         }),
         ("a gradient that a Transform moves", |doc| {

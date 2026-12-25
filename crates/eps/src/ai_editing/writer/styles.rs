@@ -1627,14 +1627,17 @@ fn same_pattern_place(a: &Affine, b: &Affine) -> bool {
     a.as_coeffs().iter().zip(b.as_coeffs()).enumerate().all(|(i, (a, b))| (a - b).abs() <= if i < 4 { 1e-6 } else { 1e-3 })
 }
 
-/// Do gradients placed at `a` and `b` lie at the same place, to a thousandth of a point?
+/// Do gradients placed at `a` and `b` lie at the same place, to a thousandth of a point, and run the
+/// same way however short they are, as the reader asks of them?
 fn same_place(a: &GradientGeom, b: &GradientGeom) -> bool {
     let near = |p: Point, q: Point| (p - q).hypot() <= 1e-3;
     let focal = match (a.focal, b.focal) {
         (Some(p), Some(q)) => near(p, q),
         (p, q) => p.is_none() && q.is_none(),
     };
-    focal && near(a.start, b.start) && near(a.end, b.end) && (a.aspect - b.aspect).abs() <= 1e-6
+    let (u, v) = (a.end - a.start, b.end - b.start);
+    let same_way = u.cross(v).abs() <= 0.1 * u.dot(v);
+    focal && near(a.start, b.start) && near(a.end, b.end) && same_way && (a.aspect - b.aspect).abs() <= 1e-6
 }
 
 /// The outline a path's or compound path's style places a gradient fill on.
