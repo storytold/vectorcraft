@@ -650,6 +650,18 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "",
         "{} set the constrainAngle preference to 0, as a click on the angle in the status bar does; it changes nothing at 0 → null",
     ),
+    (
+        "window.applicationFrame",
+        "Application Frame",
+        "",
+        "{on?: bool} macOS desktop app: true keeps the bars, panels and documents in one window; false leaves the bars and docked panels at the edges of the screen, lets the desktop show between them and puts each document in a window of its own; the documents that floated for it go back under their tabs when it is on again, and one that floated before stays in its window; a full screen mode shows the window until it ends; without `on` it toggles; saved with the preferences; an error on other platforms and when the window is not drawn with Metal; returns the saved setting",
+    ),
+    (
+        "window.applicationBar",
+        "Application Bar",
+        "",
+        "{on?: bool} macOS desktop app: shows or hides the bar at the top of the screen while the Application Frame is off, and is an error while it is on; a full screen mode does not use the setting until it ends; without `on` it toggles; saved with the preferences; returns the saved setting",
+    ),
     ("window.control", "Control", "", "{}"),
     ("window.helpBar", "Help Bar", "", "{} toggle the tool-help strip independently of the status bar; returns the new visibility"),
     (

@@ -2090,6 +2090,38 @@ fn an_icon_flyout_opened_by_a_click_leaves_the_keys_to_the_canvas() {
     }
 }
 
+/// Each Tab hides or shows the panels while a document is open, also after it closed the flyout of a clicked icon and
+/// after it brought a floating panel back: neither the icon nor the floating panel keeps the key.
+#[test]
+fn every_tab_hides_or_shows_the_panels_after_a_flyout_or_a_floating_panel() {
+    let toggles = |h: &mut Harness, case: &str| {
+        let mut shown = panels_shown(&h.app);
+        assert!(shown, "{case}: the panels show first");
+        for press in 1..=6 {
+            h.press(egui::Key::Tab, egui::Modifiers::NONE);
+            h.frames(3);
+            let now = panels_shown(&h.app);
+            assert_ne!(now, shown, "{case}: Tab {press} hides or shows the panels, with the focus on {:?}", h.focused_node());
+            shown = now;
+        }
+    };
+
+    let mut h = Harness::new();
+    h.app.run("window.collapseDock", json!({"collapsed": true})).unwrap();
+    h.frames(1);
+    h.click(h.icon("transform").expect("the Transform icon").center());
+    h.frames(3);
+    assert_eq!(h.app.ui.open_panel.as_deref(), Some("transform"), "the icon opens its flyout");
+    toggles(&mut h, "an open flyout");
+
+    let mut h = Harness::new();
+    h.app.run("window.panel.float", json!({"panel": "swatches"})).unwrap();
+    h.frames(3);
+    h.click(h.tab("swatches").expect("the floating Swatches tab").center());
+    h.frames(3);
+    toggles(&mut h, "a floating panel");
+}
+
 /// A panel the Window menu floats opens tall enough for its content: every control of Asset Export
 /// and Fold Lines, every Image Trace control down to the top of its Advanced section, and every
 /// control 3D and Materials shows for an extruded object, lies between the body's top and bottom,
