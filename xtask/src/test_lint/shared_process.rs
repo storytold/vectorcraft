@@ -123,7 +123,8 @@ pub(super) fn isolated(file: &File, t: &TestFn, at: usize) -> bool {
         let branch = (open, close);
         let variables = [given("var", (from, to), true), given("var_os", (from, to), true)];
         // `std::env::args().any(|a| a == NAME)` compares after the call.
-        let arguments: Vec<_> = words(m, b"args", from, to).into_iter().map(|at| names(file, (at, to))).collect();
+        let reads = [&b"args"[..], b"args_os"].into_iter().flat_map(|call| words(m, call, from, to));
+        let arguments: Vec<_> = reads.map(|at| names(file, (at, to))).collect();
         // The comparison decides alone: a closure's block holds nothing else.
         !["&&", "||", ";"].iter().any(|other| text.contains(other))
             && !any(&["if", "match"], (from, to))
@@ -220,7 +221,7 @@ fn unmarked_value(condition: &str) -> Option<bool> {
     }
     // `args().any(|a| a == NAME)`, and the same with `all` and `!=`. `args().skip(1)` passes over the
     // path of the program.
-    let (_, rest) = call_of(condition, &["args"]).filter(|(args, _)| args.is_empty())?;
+    let (_, rest) = call_of(condition, &["args", "args_os"]).filter(|(args, _)| args.is_empty())?;
     let rest = rest.strip_prefix(".skip(1)").unwrap_or(rest);
     let compares = |predicate: String, op: &str, value: bool| {
         let (argument, body) = predicate.strip_prefix('|')?.split_once('|')?;
@@ -428,6 +429,8 @@ struct Import {
     name: String,
     /// The path it stands for; for `*`, the path of the module.
     path: Vec<String>,
+    /// The `use` statement.
+    span: Span,
 }
 
 /// The names of the `use` tree in `m[from..to]`, each with the path it stands for.
@@ -475,6 +478,9 @@ struct Seen {
     open: usize,
     /// All lookups so far.
     count: usize,
+    /// The `use` statements that the lookups went through. A `*` and the scope around a block give what no
+    /// other import of the scope names, so each import there is one of them.
+    uses: BTreeSet<Span>,
 }
 
 /// The statics and imports of a file, to work out which static a path names.
@@ -516,6 +522,14 @@ impl Scope {
     pub(super) fn leads_to(&self, file: &File, path: &str, at: usize) -> Option<Vec<String>> {
         let parts: Vec<String> = path.split("::").map(str::to_owned).collect();
         self.follow(&scope_at(&file.m, at), &parts, true, &mut Seen::default()).ok()
+    }
+
+    /// The `use` statements that lead `path` at `at` to an item. Empty when the file leads to none.
+    pub(super) fn led_by(&self, file: &File, path: &str, at: usize) -> BTreeSet<Span> {
+        let parts: Vec<String> = path.split("::").map(str::to_owned).collect();
+        let mut seen = Seen::default();
+        let found = self.follow(&scope_at(&file.m, at), &parts, true, &mut seen);
+        found.map_or(BTreeSet::new(), |_| seen.uses)
     }
 
     /// Whether an import that writes `name` out is in scope at `at`: in its module, or in a block
@@ -570,9 +584,10 @@ impl Scope {
                 continue;
             }
             let mut names = vec![];
-            use_tree(m, (from, statement_end(m, from)), &[], &mut names);
+            let span = (at, statement_end(m, from));
+            use_tree(m, (from, span.1), &[], &mut names);
             let scope = scope_at(m, at);
-            imports.extend(names.into_iter().map(|(name, path)| Import { scope: scope.clone(), name, path }));
+            imports.extend(names.into_iter().map(|(name, path)| Import { scope: scope.clone(), name, path, span }));
         }
         // `tests/it/sub.rs` is the module `sub` of the crate that `tests/it/main.rs` starts.
         let beside = || file.path.split_once("tests/").and_then(|(_, path)| path.split_once('/'));
@@ -638,7 +653,16 @@ impl Scope {
             return Ok([&self.crate_path(&child), rest].concat());
         }
         let imported = self.imported(here, path, globs, seen);
-        if imported.is_err() && in_block(here) { self.find(&here[..here.len() - 1], path, true, seen) } else { imported }
+        if imported.is_ok() || !in_block(here) {
+            return imported;
+        }
+        seen.uses.extend(self.uses_in(here));
+        self.find(&here[..here.len() - 1], path, true, seen)
+    }
+
+    /// The `use` statements written in the scope `here`.
+    fn uses_in(&self, here: &[String]) -> impl Iterator<Item = Span> {
+        self.imports.iter().filter(move |i| i.scope == here).map(|i| i.span)
     }
 
     /// The one static that `path` names through the imports written in `here`. An import that names
@@ -649,6 +673,7 @@ impl Scope {
         if by_name.is_empty() {
             return if globs { self.starred(here, path, seen) } else { Err(Miss::Unknown) };
         }
+        seen.uses.extend(by_name.iter().map(|import| import.span));
         let named = by_name.into_iter().map(|import| {
             let target = [&import.path, rest].concat();
             let inside = if import.path.first() == Some(first) {
@@ -676,6 +701,9 @@ impl Scope {
             if inside(&[String::new()]).is_err() {
                 named.push(inside(path));
             }
+        }
+        if named.iter().any(Result::is_ok) {
+            seen.uses.extend(self.uses_in(here));
         }
         the_one(named)
     }
@@ -945,7 +973,7 @@ fn parameters(m: &[u8], f: usize, open: usize) -> Vec<String> {
     let Some(list) = (f..open).find(|&p| m[p] == b'(') else { return vec![] };
     let Some(close) = matching(m, list) else { return vec![] };
     let name = |(a, b): Span| norm(&m[a..b]).split(':').next().unwrap_or_default().trim_start_matches(['&', '*']).to_owned();
-    split_args(m, list + 1, close).into_iter().map(name).collect()
+    super::reach::param_spans(m, (list + 1, close)).into_iter().map(name).collect()
 }
 
 /// The type whose `impl` block holds the function at `f`.
@@ -1479,6 +1507,7 @@ mod tests {
             "!std::env::args().any(|a| a == NAME)",
             "std::env::args().all(|a| a != NAME)",
             "!std::env::args().skip(1).any(|a| a == NAME)",
+            "!std::env::args_os().any(|a| a == NAME)",
         ] {
             assert_eq!(when(unmarked), (0, 1), "the shared process takes the branch: {unmarked}");
         }
@@ -1495,6 +1524,7 @@ mod tests {
             "std::env::args().any(|a| a == NAME)",
             "std::env::args().any(|a| &a == NAME)",
             "std::env::args().skip(1).any(|a| a == NAME)",
+            "std::env::args_os().any(|a| a == NAME)",
         ] {
             assert_eq!(when(marked), (1, 0), "the shared process passes the branch over: {marked}");
         }

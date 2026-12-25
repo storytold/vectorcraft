@@ -11,12 +11,12 @@ use super::state::{
     bounds, gray_png, grouped, may_overlap, mean_scale, opacity_in_range, paints, round3, stroke_layer, touches, type_stroke,
 };
 use super::{
-    Affine, Appearance, AppearanceItem, Arc, BezPath, BfString, BlendMode, BottomCover, CacheKey, Color, Colors, Families, FillLayer, FillRule,
-    FunctionBudget, FunctionPaint, HashMap, HashSet, ImageBlob, ImageObject, Knockout, Look, MaskSpec, MaskType, Native, Node, NodeId, NodeKind,
-    OpacityMask, Paint, PathData, PathDrawMode, Pattern, PatternDef, Placement, Rect, Scan, Shape, SoftMask, StrokeProps, TextAs, TextKnockout,
-    TextLine, TextOverprint, TilingPattern, Upright, Walked, cell_blend, clipped, contains, extend_clip, fold_stop_opacity, function_paint,
-    gradient_shape, gray_backdrop, hides_backdrop, holds_blending_cell, is_black_and_white, is_rectangle, luminance, mask_spec, mesh_shading,
-    shading_gradient,
+    Affine, Appearance, AppearanceItem, Arc, BezPath, BfString, BlendMode, BottomCover, CacheKey, CellBlends, Color, Colors, Families, FillLayer,
+    FillRule, FunctionBudget, FunctionPaint, HashMap, HashSet, ImageBlob, ImageObject, Knockout, Look, MaskSpec, MaskType, Native, Node, NodeId,
+    NodeKind, OpacityMask, Paint, PathData, PathDrawMode, Pattern, PatternDef, Placement, Rect, Scan, Shape, SoftMask, StrokeProps, TextAs,
+    TextKnockout, TextLine, TextOverprint, TilingPattern, Upright, Walked, cell_blend, clipped, contains, extend_clip, fold_stop_opacity,
+    function_paint, gradient_shape, gray_backdrop, hides_backdrop, holds_blending_cell, is_black_and_white, is_rectangle, luminance, mask_spec,
+    mesh_shading, shading_gradient,
 };
 use crate::import_fonts::program_facts;
 use crate::import_text::{in_reading_order, outlines_glyph};
@@ -637,6 +637,30 @@ impl<'p> Builder<'p> {
             || children_overprint(children)
     }
 
+    /// The object `only` of a group with the opacity, blend mode and mask of the group. In an isolated
+    /// group its fill or stroke blends or overprints, inside an object that isolates it
+    /// ([`isolates_inside`]).
+    fn folded(&mut self, only: &Node, opacity: f32, blend: BlendMode, mask: Option<OpacityMask>, isolate: bool) -> Node {
+        let mut only = only.clone();
+        if isolate {
+            let inside = std::mem::replace(&mut only.blend, BlendMode::Normal);
+            for item in only.appearance.items.iter_mut().filter(|_| inside != BlendMode::Normal) {
+                match item {
+                    AppearanceItem::Fill(f) => f.blend = inside,
+                    AppearanceItem::Stroke(st) => st.blend = inside,
+                }
+            }
+            only.isolate = true;
+        }
+        only.opacity *= opacity;
+        if blend != BlendMode::Normal {
+            only.blend = blend;
+        }
+        let Some(m) = mask else { return only };
+        let m = self.fresh_mask(m);
+        fold_stop_opacity(&only, &m).unwrap_or_else(|| only.with_mask(Some(Box::new(m))))
+    }
+
     pub(super) fn pop_frame(&mut self) {
         if self.stack.len() <= 1 {
             return;
@@ -747,23 +771,14 @@ impl<'p> Builder<'p> {
                     None
                 } else if let [only] = children.as_slice()
                     && (!only.is_container() || (blend == BlendMode::Normal && self.open_groups.draws_elements() && blended_shading(only)))
-                    && !isolate
+                    && (!isolate || isolates_inside(only, &self.cell_blends))
                     && !knockout
                     && (mask.is_none() || only.extras().mask.is_none())
                 {
                     // A single object in a group: fold opacity, blend and mask into the object. In a
                     // knockout group that goes for a blended gradient or mesh in a clip group or a group
                     // of patches too: left in this group, it does not blend with the art below.
-                    let mut only = (**only).clone();
-                    only.opacity *= opacity;
-                    if blend != BlendMode::Normal {
-                        only.blend = blend;
-                    }
-                    if let Some(m) = mask {
-                        let m = self.fresh_mask(m);
-                        only = fold_stop_opacity(&only, &m).unwrap_or_else(|| only.with_mask(Some(Box::new(m))));
-                    }
-                    Some(only)
+                    Some(self.folded(only, opacity, blend, mask, isolate))
                 } else if merges && let [only] = children.as_slice() {
                     let mut only = (**only).clone();
                     only.opacity *= opacity;
@@ -1999,7 +2014,8 @@ impl<'p> Builder<'p> {
         let spec = match art {
             Some(mut art) => {
                 // A cover the file blends is art, not the Clip option: what is above may blend with it.
-                let blended = art.first().is_some_and(|n| n.blend != BlendMode::Normal);
+                // So is one that isolates its blending.
+                let blended = art.first().is_some_and(|n| n.blend != BlendMode::Normal || n.isolate);
                 unblend_bottom(&mut art);
                 let backdrop = luminance(&crate::import_color::backdrop_color(&m.background_color()));
                 let gray = gray_backdrop(m);
@@ -3051,8 +3067,13 @@ fn shared_opacity(runs: &[GlyphRun]) -> Option<f32> {
 /// Moves the opacity that all the fills and strokes of `n` share to the object. An element of a PDF
 /// knockout group knocks out all of the area it paints, whatever its constant alpha (ISO 32000-1,
 /// 11.6.4.4; the reader does not report `/AIS`). An object's opacity does not lessen what it knocks
-/// out, and that of its fills, strokes and contents does. Different opacities stay where they are.
+/// out, and that of its fills, strokes and contents does. Different opacities stay where they are, and
+/// so do those of a path that isolates its blending: it was drawn in a group of its own
+/// ([`isolates_inside`]), where its fill shows through its stroke.
 fn lift_opacity(n: &mut Node) {
+    if n.isolate && n.appearance.items.len() > 1 {
+        return;
+    }
     let mut opacities = n.appearance.items.iter().map(AppearanceItem::opacity);
     let Some(opacity) = opacities.next().filter(|o| *o < 1.0) else { return };
     if !opacities.all(|o| o == opacity) {
@@ -3225,15 +3246,19 @@ fn unwrap_clips(children: &mut Vec<Arc<Node>>, depth: usize) -> Vec<Node> {
 }
 
 /// Gives the bottom object of `art`, the art of a soft mask, and of each group that is at its bottom the
-/// Normal blend mode: they have nothing below them to blend with, as blending in the art doesn't reach the
-/// backdrop of the mask.
+/// Normal blend mode, and so the bottom fill or stroke of a path there ([`isolates_inside`]): they have
+/// nothing below them to blend with, as blending in the art doesn't reach the backdrop of the mask.
 fn unblend_bottom(art: &mut [Arc<Node>]) {
     let Some(bottom) = art.first_mut() else { return };
     let n = Arc::make_mut(bottom);
     n.blend = BlendMode::Normal;
     // Below its stroke, which blends with it, is the fill ([`Builder::blends_rows`]).
-    if let Some(fill) = n.appearance.fill_mut() {
-        fill.blend = BlendMode::Normal;
+    if matches!(n.kind, NodeKind::Path { .. }) {
+        match n.appearance.items.first_mut() {
+            Some(AppearanceItem::Fill(f)) => f.blend = BlendMode::Normal,
+            Some(AppearanceItem::Stroke(st)) => st.blend = BlendMode::Normal,
+            None => {}
+        }
     }
     if let NodeKind::Group { children, clip } = &mut n.kind {
         // The first child of a clip group is its clip.
@@ -3304,17 +3329,33 @@ fn hides_all_below(n: &Arc<Node>) -> bool {
         && n.appearance.items.iter().all(|i| i.opacity() >= 0.999 && i.blend() == BlendMode::Normal && opaque(i.paint()))
 }
 
-/// Whether a visible fill or stroke among `children` overprints, characters' and colorized
-/// images' too, directly or through children that don't isolate. In an isolated group an
+/// Whether the path `n`, alone in an isolated group, draws the same without the group when it isolates
+/// blending and its fills and strokes take its blend mode: one in Normal whose own fills and strokes
+/// overprint, blend ([`Builder::blends_rows`]) or are painted with one of `cells`, or one with a single
+/// fill or stroke. A fill and a stroke that take the blend mode would also blend with each other. A path
+/// that isolates already keeps the blend mode of its fill apart from its own.
+fn isolates_inside(n: &Arc<Node>, cells: &CellBlends) -> bool {
+    let alone = std::slice::from_ref(n);
+    matches!(n.kind, NodeKind::Path { .. })
+        && if n.blend == BlendMode::Normal {
+            n.blends_through() || holds_blending_cell(alone, cells) || children_overprint(alone)
+        } else {
+            !n.isolate && n.appearance.items.len() == 1
+        }
+}
+
+/// Whether a colorized image among `children` overprints, or a visible fill or stroke, characters'
+/// too, directly or through children, of an object that doesn't isolate. In an isolated group an
 /// overprinting object is drawn on the group's empty backdrop, so it covers the inks of the art
 /// below the group that it does not paint; without isolation it leaves them.
 fn children_overprint(children: &[Arc<Node>]) -> bool {
     children.iter().any(|c| {
-        c.visible
-            && (c.colorize_overprints()
-                || c.appearance.items.iter().any(|i| i.visible() && i.overprint())
+        let inside = || {
+            c.appearance.items.iter().any(|i| i.visible() && i.overprint())
                 || matches!(&c.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.style.overprint_fill || r.style.overprint_stroke))
-                || (!c.isolate && c.children().is_some_and(|ch| children_overprint(ch))))
+                || c.children().is_some_and(|ch| children_overprint(ch))
+        };
+        c.visible && (c.colorize_overprints() || (!c.isolate && inside()))
     })
 }
 

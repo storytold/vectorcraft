@@ -566,6 +566,34 @@ fn each_copys_shadow_on_a_group_flattens_under_that_copy() {
     assert_eq!(seen.len(), count, "each object has an id of its own");
 }
 
+/// The shadow at half opacity of a path or a group with a 3D effect is as dark in the PDF, drawn
+/// again, as on the canvas, under the square (20..60) and under the copy that a Transform effect
+/// listed after the shadow makes 80 pt down: each has one shadow, 70 pt to its right.
+#[test]
+fn the_shadow_of_a_copied_solid_is_written_to_pdf_once() {
+    let effect = |id: &str, params: serde_json::Value| Effect { id: id.into(), params, visible: true };
+    for grouped in [false, true] {
+        let mut d = Document::new(200.0, 200.0);
+        let square = rect(&mut d, Rect::new(20.0, 30.0, 60.0, 70.0), Color::rgb(1.0, 0.0, 0.0));
+        let mut n = if grouped { Node::group(d.alloc_id(), vec![Arc::new(square)]) } else { square };
+        n.appearance.effects = vec![
+            effect("threeD.extrude", json!({"depth": 10, "rotationX": 0, "rotationY": 0, "rotationZ": 0})),
+            effect("stylize.dropShadow", json!({"x": 70, "y": 0, "blur": 0, "opacity": 50, "mode": "normal", "color": "#000000"})),
+            effect("distort.transform", json!({"moveV": 80, "copies": 1})),
+        ];
+        add(&mut d, n);
+        let written = crate::cmd::rasterfx::export_pdf_with_report(&d, &Default::default()).unwrap();
+        for (what, img) in [("the canvas", render(&d)), ("the PDF", render(&vectorcraft_pdf::import(&written.bytes).unwrap()))] {
+            for y in [50, 130] {
+                let gray = img.pixel(110, y);
+                assert!((116..=140).contains(&gray[0]), "grouped {grouped}, {what} at y {y}: {gray:?} is not one shadow");
+                let past = img.pixel(180, y);
+                assert!(past[0] > 250, "grouped {grouped}, {what} at y {y}: {past:?} past the shadow");
+            }
+        }
+    }
+}
+
 #[test]
 fn pdf_resolution_cap_warns_once_for_original_object_when_appearance_items_split() {
     let mut d = Document::new(300.0, 300.0);
@@ -590,6 +618,31 @@ fn pdf_resolution_cap_warns_once_for_original_object_when_appearance_items_split
     let warning = &r.warnings[0];
     assert!(warning.contains(&format!("object {}", id.0)) && warning.contains("Large original"), "{warning}");
     assert!(warning.contains("requested 2400.0 ppi") && warning.contains("achieved 1268.7 ppi"), "{warning}");
+}
+
+/// The image that a Transform effect moves is made of a piece without a name when a shadow is listed
+/// after them. The warning still names the object. The strip is longer than one side of an image can
+/// be at this resolution.
+#[test]
+fn pdf_resolution_cap_names_the_object_whose_moved_image_has_a_shadow() {
+    let mut d = Document::new(1300.0, 100.0);
+    d.raster_effects_ppi = 2400.0;
+    let mut n = rect(&mut d, Rect::new(20.0, 20.0, 1220.0, 22.0), Color::BLACK);
+    let id = n.id;
+    n.name = Some("Long strip".into());
+    n.appearance.effects = vec![
+        Effect { id: effects::RASTERIZE.into(), params: json!({}), visible: true },
+        Effect { id: "distort.transform".into(), params: json!({"moveV": 10}), visible: true },
+        Effect { params: json!({"x": 1.0, "y": 1.0, "blur": 0.0}), ..shadow() },
+    ];
+    assert!(effects::placed_image_group(&n).is_some(), "the shadow paints around the moved image");
+    add(&mut d, n);
+
+    let r = crate::cmd::rasterfx::export_pdf_with_report(&d, &Default::default()).unwrap();
+
+    let capped: Vec<_> = r.warnings.iter().filter(|w| w.contains("requested 2400.0 ppi")).collect();
+    assert_eq!(capped.len(), 1, "{:?}", r.warnings);
+    assert!(capped[0].contains(&format!("object {} (Long strip):", id.0)), "{:?}", r.warnings);
 }
 
 #[test]

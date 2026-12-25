@@ -203,7 +203,9 @@
 //! - Graphs, as the reader reads them (`read/graph.rs`): a graph on the layers whose records the
 //!   reader reads back as the same graph ([`crate::ai_graph`]) is written as its group between
 //!   `%_Gs`, its functional records and `%_GS`, each series' group tagged `Go` right after its end;
-//!   any other graph, and a graph with art left out, as its art, with a warning.
+//!   any other graph, and a graph with art left out, as its art, with a warning. The column and marker
+//!   designs it uses are pattern definitions after the patterns ([`crate::ai_graph`]), except on a large
+//!   canvas and for a design with the name of a pattern, whose graphs are written as their art.
 //! - Objects on Path groups, as the reader reads them (`read/on_path.rs`): the group as any other,
 //!   its members' `/ArtDictionary`s with their `Persistent ID` and their part in it (`KeyPath`, or
 //!   `ConstraintArtOrderId` and `BBAccumRotation`), and a record naming them, with Pivot and Rotate,
@@ -493,7 +495,9 @@ fn export_within(doc: &Document, o: &AiEditingOptions, max_objects: usize) -> Re
 /// [`export_within`]; with `keep_wraps`, wrapped area type the reader wraps the same is written as
 /// type ([`writer::wraps_held`]). When such type is written and art is left out at the object
 /// limit, the wrap objects above it may be among what is left out, and the document is written
-/// again with that type as its outlines.
+/// again with that type as its outlines. When a graph's designs are defined and art is left out, it is
+/// written again with the graphs drawn with designs as their art, so that the definitions take no room
+/// from the art.
 fn export_held(
     source: &Document,
     o: &AiEditingOptions,
@@ -503,7 +507,7 @@ fn export_held(
 ) -> Result<AiEditingOutput, String> {
     use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
-    let (out, fallback) = with_lobe_fallback(|| export_held_inner(source, o, max_objects, keep_wraps, eps_page));
+    let (out, fallback) = with_lobe_fallback(|| export_held_inner(source, o, max_objects, (keep_wraps, true), eps_page));
     let mut out = out?;
     if fallback {
         out.warnings.push(STROKE_OUTLINE_LOBES.into());
@@ -511,12 +515,13 @@ fn export_held(
     Ok(out)
 }
 
-/// Bake and write the editing data, retrying with type outlined if needed.
+/// Bake and write the editing data, retrying with the graphs that use designs as their art, or with
+/// type outlined, if needed.
 fn export_held_inner(
     source: &Document,
     o: &AiEditingOptions,
     max_objects: usize,
-    keep_wraps: bool,
+    (keep_wraps, designs_live): (bool, bool),
     eps_page: Option<Rect>,
 ) -> Result<AiEditingOutput, String> {
     let drawn = source.with_open_fills_hidden();
@@ -595,6 +600,8 @@ fn export_held_inner(
     w.symbols_live = scale == 1.0;
     w.brushes_live = scale == 1.0;
     w.blends_live = scale == 1.0;
+    w.designs_live = designs_live && scale == 1.0;
+    w.symbols_ahead = designs_live;
     w.meshes_live = scale == 1.0;
     w.unbaked_blends = unbaked_blends;
     w.unbaked_on_path = unbaked_on_path;
@@ -635,8 +642,11 @@ fn export_held_inner(
         w.layer(layer);
     }
     w.mask_canvas_scale = 1.0;
+    if w.designs_cut_art() {
+        return export_held_inner(source, o, max_objects, (keep_wraps, false), eps_page);
+    }
     if w.wrapped_type_cut() {
-        return export_held_inner(source, o, max_objects, false, eps_page);
+        return export_held_inner(source, o, max_objects, (false, designs_live), eps_page);
     }
     // The symbols no instance uses too; their art adds definitions.
     w.symbols();
@@ -645,6 +655,9 @@ fn export_held_inner(
     // The palette first: its gradient and pattern swatches add definitions.
     let mut palette = String::new();
     w.palette(&mut palette);
+    if w.designs_cut_art() {
+        return export_held_inner(source, o, max_objects, (keep_wraps, false), eps_page);
+    }
     // Once every definition is written: their opacity masks' art keeps links too.
     if scale == 1.0 {
         w.lost_links(links);
