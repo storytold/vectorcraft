@@ -7007,6 +7007,28 @@ fn an_instance_with_its_own_effect_in_a_clipping_path_is_no_leaf() {
     assert!(widths.iter().all(|w| *w < 25.0), "{widths:?}");
 }
 
+/// The same instance as a member of an Intertwine in that group takes no part either, while the other
+/// member does.
+#[test]
+fn an_instance_with_its_own_effect_in_an_intertwine_in_a_clipping_path_is_no_leaf() {
+    let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let wide = Node::path(NodeId(20), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 10.0)), look);
+    let mut doc = Document::new(100.0, 100.0);
+    doc.symbols.push(vectorcraft_doc::Symbol { name: "Wide".into(), art: Arc::new(wide), dynamic: false });
+    let mut instance = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Wide".into(), xf: craft_geom::Affine::IDENTITY });
+    instance.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: serde_json::json!({"offset": 2}), visible: true });
+    let intertwine = Node::new(NodeId(6), NodeKind::Intertwine { children: vec![sq(2, 0.0, Color::BLACK), Arc::new(instance)] });
+    let mut region = Node::group(NodeId(1), vec![Arc::new(intertwine)]);
+    region.appearance.effects.push(Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 10}), visible: true });
+    let mut clipped = Node::group(NodeId(4), vec![Arc::new(region), sq(5, 5.0, Color::BLACK)]);
+    clipped.set_clips(true);
+    let hook = |n: &Node| crate::outline_object(Some(&doc), n);
+    let leaves = member_leaves(Some(&doc), &clipped, Some(&hook));
+    let widths: Vec<_> = leaves.iter().filter_map(|l| l.geometric_bounds()).map(|b| b.width()).collect();
+    assert_eq!(widths.len(), 2, "the square that clips and the one it clips: {widths:?}");
+    assert!(widths.iter().all(|w| *w < 25.0), "{widths:?}");
+}
+
 /// The opacity mask of an object in a clipping path draws its symbol instances with their own effects,
 /// as any other mask does: here in a repeat with an effect of its own.
 #[test]
