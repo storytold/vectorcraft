@@ -36,8 +36,8 @@ use crate::reshape::SymbolNodes;
 mod three_d;
 pub use three_d::{drawing_three_d_members, evaluate_container_unprojected, measuring_three_d_members};
 pub(crate) use three_d::{
-    has_paths_only_effects_around, keeping_three_d_members, limiting_dropped_work, mask_shows_faces, measured_bounds, measuring_beside_members,
-    take_measured_art, with_three_d_members_drawn,
+    drawn_mask_follows, draws_as_member, first_member, has_paths_only_effects_around, keeping_three_d_members, limiting_dropped_work,
+    mask_shows_faces, measured_bounds, measuring_beside_members, reshapes_three_d_members, stays, take_measured_art, with_three_d_members_drawn,
 };
 
 /// Effect ids of the Pathfinder submenu with their operation, in Illustrator's menu order.
