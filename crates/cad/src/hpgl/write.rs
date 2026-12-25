@@ -887,7 +887,8 @@ impl<'a> Walk<'a> {
         if self.copies_left.get() == 0 {
             return vec![];
         }
-        if placed.art_read(Some(self.doc)).0.is_some_and(|read| !self.charge_copy(&read.art)) {
+        let baked = self.doc.baked_placed_art(&placed.key);
+        if placed.art_read(Some(self.doc)).0.is_some_and(|read| !self.charge_copy(baked.unwrap_or(&read.art))) {
             return vec![];
         }
         placed.art_in(n, Some(self.doc))

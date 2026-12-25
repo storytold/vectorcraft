@@ -12975,8 +12975,10 @@ of its own or has effects on its fill or stroke. It also does not count what is 
 fill or stroke of a group or layer paints, or for a 3D or Vector Halftone effect, or Repeaters that are only in an
 opacity mask. Print as Bitmap draws each Repeater with its distortion and effects, so it gives no such warning. A legacy
 `.ai` file (`aiVersion`) holds each
-distorted Repeater that it includes undistorted, and other files hold those in the art of linked placed documents that
-way, with the same warning. Outside placed documents, the art of an EPS file keeps the distortion, as an image when
+distorted Repeater that it includes undistorted, with the same warning. In the other files, a Repeater in the art of a
+linked placed document keeps its distortion within the same limit, which counts it before the document's own Repeaters,
+and once however often the file is placed. It is written undistorted, with the warning, when it is in an opacity mask or a
+pattern tile of the placed art. Outside placed documents, the art of an EPS file keeps the distortion, as an image when
 the Repeater does not fit. Print as Bitmap and flattened transparency draw such a Repeater. The exception is a Repeater
 in color separations with `colorizer: "backdropContent"`, or one whose repeated art holds such a Repeater or a symbol
 instance that the separations recolor. It is expanded before the transparency is flattened, so it is written without the

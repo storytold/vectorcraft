@@ -1029,7 +1029,8 @@ impl Exporter<'_> {
         let Some(read) = self.doc.mounted_placement(p) else { return };
         vectorcraft_doc::live::with_generation_budget(generation_limit(), || {
             use vectorcraft_doc::live::charge_generated;
-            if !charge_generated(1) || !charge_generated(read.art.count()) {
+            let shown = self.doc.baked_placed_art(&p.key).unwrap_or(&read.art);
+            if !charge_generated(1) || !charge_generated(shown.count()) {
                 self.mask_art_left_out |= self.in_knockout_mask;
                 self.warn("placed artwork exceeded the live expansion limit");
                 return;

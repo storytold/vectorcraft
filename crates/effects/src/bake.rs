@@ -381,9 +381,9 @@ impl Default for WrittenArt {
 
 /// Whether a writer that expands `n`, a live object, expands a distorted Repeater with it, whose
 /// copies it makes without the boundary's effects. Baking leaves one live when its copies do not fit
-/// in what the distorted Repeaters of the export may generate, and bakes nothing in the art of a
-/// placed document, which `doc` holds the read of. A Repeater that makes no copies does not count, and
-/// neither does one in its source.
+/// in what the distorted Repeaters of the export may generate, those in the art of placed documents
+/// included ([`bake_placed_files`]). `doc` holds that art. A Repeater that makes no copies does not
+/// count, and neither does one in its source.
 ///
 /// Only the art that the expansion uses up counts: `n`, the live objects and placed documents in it,
 /// and what an envelope bends into its own art, which also takes in symbols, opacity masks that are
@@ -567,7 +567,12 @@ fn holds_repeater(doc: &Document, n: &Node, in_blend: bool, written: WrittenArt)
                     let p = within.map_or_else(|| (**p).clone(), |(outer, _)| p.within(outer));
                     p.art_read(Some(self.doc)).0.is_some_and(|read| {
                         let bent = p.art_xf(read.frame).map_or(bent, |xf| self.placed(bent, xf));
-                        self.files.insert((p.key.clone(), bent)) && self.holds(&read.art, false, bent, Some((&p, &read.doc)))
+                        // Baked art names the resources that the document holds.
+                        let (art, within) = match self.doc.baked_placed_art(&p.key) {
+                            Some(art) => (&**art, None),
+                            None => (&*read.art, Some((&p, &*read.doc))),
+                        };
+                        self.files.insert((p.key.clone(), bent)) && self.holds(art, false, bent, within)
                     })
                 }
                 NodeKind::SymbolInstance { symbol, xf } => self.symbol(symbol, n, self.placed(bent, *xf), within),
@@ -962,6 +967,87 @@ fn repeater_symbols(d: &Document, layers: WrittenLayers) -> HashSet<String> {
         |art| holds_distorted_repeater(d, art, charged_art(layers.with_hidden())),
         |art, names| shown_instances(art, false, layers, &mut |symbol| names.push(symbol.to_owned())),
     )
+}
+
+/// The keys of the placed files that the layers of `d` show, a file after those placed in it: also in
+/// the art of symbols and enabled opacity masks. What the export does not write is left out
+/// ([`unwritten`]), and hidden objects in a bake that places no symbols, except in a blend. So are
+/// clipping paths, in which a placed document clips by its frame.
+fn shown_files(d: &Document) -> Vec<String> {
+    struct Files<'a> {
+        doc: &'a Document,
+        /// The art of the symbols not looked through yet, by name.
+        symbols: HashMap<&'a str, &'a Node>,
+        seen: HashSet<String>,
+        keys: Vec<String>,
+    }
+    impl Files<'_> {
+        fn add(&mut self, n: &Node, in_blend: bool) {
+            let left_out = if PLACING.with_borrow(Option::is_some) { unwritten(n) } else { !n.visible };
+            if left_out && !in_blend || n.is_template() {
+                return;
+            }
+            if let Some(mask) = n.extras().mask.as_ref().filter(|m| !m.disabled) {
+                self.add(&mask.drawn_art(), false);
+            }
+            let members = match &n.kind {
+                NodeKind::PlacedDocument(p) => {
+                    if self.seen.insert(p.key.clone())
+                        && let Some(art) = self.doc.placed_file_art(&p.key)
+                    {
+                        self.add(&art, false);
+                        self.keys.push(p.key.clone());
+                    }
+                    return;
+                }
+                NodeKind::SymbolInstance { symbol, .. } => {
+                    if let Some(art) = self.symbols.remove(symbol.as_str()) {
+                        self.add(art, false);
+                    }
+                    return;
+                }
+                NodeKind::Repeat(r) => r.repeated(),
+                _ => n.children().map_or(&[][..], Vec::as_slice),
+            };
+            let blend = shows_hidden_members(n, in_blend);
+            for c in members.iter().skip(usize::from(n.clips())) {
+                self.add(c, blend);
+            }
+        }
+    }
+    let symbols = d.symbols.iter().map(|s| (s.name.as_str(), &*s.art)).collect();
+    let mut files = Files { doc: d, symbols, seen: HashSet::new(), keys: vec![] };
+    for l in &d.layers {
+        files.add(l, false);
+    }
+    files.keys
+}
+
+/// Bakes the art of the placed files in `d`, a [`Document::with_placed_art`] copy, that shows a
+/// distorted Repeater, in the coordinates of the file: whatever expands a placed document then places
+/// the baked art ([`Document::bake_placed_art`]). The Repeaters in the art of an opacity mask or a
+/// pattern stay live, as those of `d` do. Each file is baked once, however often it is placed. Baked art
+/// that a writer could not draw whole, of as many objects as one evaluation may generate
+/// ([`vectorcraft_doc::live::MAX_GENERATED`]), is left out. Returns whether any art changed.
+fn bake_placed_files(d: &mut Document) -> bool {
+    // The symbols of the files are among those of the document.
+    let distorted = |art: &Node| holds(art, &is_distorted_repeater);
+    if !d.mounted_files().any(|read| distorted(&read.art)) && !d.symbols.iter().any(|s| distorted(&s.art)) {
+        return false;
+    }
+    let written = WrittenArt { hidden: writes_hidden(), masks: false, ..Default::default() };
+    let mut changed = false;
+    for key in shown_files(d) {
+        let Some(art) = d.placed_file_art(&key).filter(|art| holds_repeater(d, art, false, written) || shows_repeater_symbol(art, false)) else {
+            continue;
+        };
+        let baked = one_deeper(|| bake_node(d, &art));
+        if let Some(art) = baked.filter(|art| art.count_with_masks() < vectorcraft_doc::live::MAX_GENERATED) {
+            d.bake_placed_art(&key, art);
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// The names of the symbols of `d` whose art `own` tells, and of those whose art draws an instance
@@ -2560,6 +2646,12 @@ pub fn bake_document(doc: &Document) -> Option<Document> {
     bake(doc, None)
 }
 
+/// [`bake_document`] for a caller that takes the art of the placed documents that stay from their files
+/// itself. The distorted Repeaters in those take nothing from what the others may generate.
+pub fn bake_document_leaving_files(doc: &Document) -> Option<Document> {
+    bake_with(doc, None, false)
+}
+
 /// `n`, art drawn in `doc` with the resources `doc` holds already (a placed document's art in a
 /// [`Document::with_placed_art`] copy), with its live geometry effects baked into plain paths;
 /// `None` when there is nothing to do.
@@ -2685,7 +2777,13 @@ pub(crate) fn uncounted<T>(f: impl FnOnce() -> T) -> T {
 /// [`bake_document`], or with `placing` [`bake_document_placing_symbols`] with that `clip_slices`,
 /// [`Placing::most_nodes`] and [`Placing::layers`].
 fn bake(doc: &Document, placing: Option<(bool, u64, WrittenLayers)>) -> Option<Document> {
-    let placed = doc.with_placed_art();
+    bake_with(doc, placing, true)
+}
+
+/// [`bake`]. `files`: whether the art of the placed files is baked too ([`bake_placed_files`]).
+fn bake_with(doc: &Document, placing: Option<(bool, u64, WrittenLayers)>, files: bool) -> Option<Document> {
+    let mut placed = doc.with_placed_art();
+    let layers = placing.map(|(_, _, layers)| layers);
     let placing = placing.map(|(clip_slices, most_nodes, layers)| {
         let symbols = drawn_symbols(&placed);
         // Only placed art is measured.
@@ -2711,10 +2809,26 @@ fn bake(doc: &Document, placing: Option<(bool, u64, WrittenLayers)>) -> Option<D
         CLIPPING_PATH.with(|c| c.replace(false)),
     );
     let _repeaters = RepeaterBudget::enter();
+    NESTED_NODES.with(|c| c.set(0));
+    NESTED_DROPPED.with(|c| c.set(0));
+    // First, so that what is baked around a placed document takes its baked art in. A document
+    // without placed files is borrowed here.
+    if files
+        && let Cow::Owned(d) = &mut placed
+        && bake_placed_files(d)
+        && let Some(layers) = layers
+    {
+        let repeaters = repeater_symbols(d, layers);
+        PLACING.with_borrow_mut(|p| {
+            if let Some(placing) = p.as_mut().and_then(Rc::get_mut) {
+                placing.repeaters = repeaters;
+            }
+        });
+    }
     if !placed.layers.iter().any(|l| needs_bake(l) || holds_placed_symbol(l)) {
         return match placed {
-            std::borrow::Cow::Owned(d) => Some(d),
-            std::borrow::Cow::Borrowed(_) => None,
+            Cow::Owned(d) => Some(d),
+            Cow::Borrowed(_) => None,
         };
     }
     let mut d = placed.into_owned();

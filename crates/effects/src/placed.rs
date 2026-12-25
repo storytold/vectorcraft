@@ -62,8 +62,8 @@ pub fn place_from_file(n: &mut Node, xf: Affine, effect_scale: f64) {
 pub(crate) fn file_art(doc: &Document, file: &FileArt<'_>, outline: OutlineHook, nodes: &SymbolNodes, shown: &[String]) -> Option<Node> {
     let resized = resized(file);
     let around = Later::around(file);
-    let corrected = around != Later::NONE && follows_around(&file.read.art);
-    if !(holds_instance(&file.read.art) || resized && holds_sized_effect(&file.read.art) || corrected) {
+    let corrected = around != Later::NONE && follows_around(file.source());
+    if !(holds_instance(file.source()) || resized && holds_sized_effect(file.source()) || corrected) {
         return None;
     }
     let host = file.resources(doc);
@@ -74,7 +74,7 @@ pub(crate) fn file_art(doc: &Document, file: &FileArt<'_>, outline: OutlineHook,
     if around != Later::NONE {
         // The art of these symbols counts as that of the others does.
         if nodes.left() > 0 {
-            let live = LiveInstances { leave_reshaped: true, ..LiveInstances::new(&host, placed_symbols(file, true)) };
+            let live = LiveInstances { leave_reshaped: true, ..LiveInstances::new(&host, placed_symbols(&host, file, true)) };
             live.nodes.restart_with(nodes.left());
             live.outline_in(&mut art, &mut shown.to_vec(), 0);
             nodes.restart_with(live.nodes.left());
@@ -102,8 +102,8 @@ pub(crate) fn file_art(doc: &Document, file: &FileArt<'_>, outline: OutlineHook,
 pub(crate) fn live_art(doc: Option<&Document>, file: &FileArt<'_>) -> Option<Node> {
     let around = Later::around(file);
     let resized = resized(file) || around != Later::NONE;
-    let sized = resized && holds_sized_effect(&file.read.art) || around != Later::NONE && follows_around(&file.read.art);
-    let placed = doc.filter(|_| resized || file.xf != Affine::IDENTITY).map(|doc| (doc, placed_symbols(file, resized)));
+    let sized = resized && holds_sized_effect(file.source()) || around != Later::NONE && follows_around(file.source());
+    let placed = doc.filter(|_| resized || file.xf != Affine::IDENTITY).map(|doc| (doc, placed_symbols(doc, file, resized)));
     let placed = placed.filter(|(_, symbols)| !symbols.is_empty());
     if !sized && placed.is_none() {
         return None;
@@ -128,8 +128,12 @@ pub(crate) fn live_art(doc: Option<&Document>, file: &FileArt<'_>) -> Option<Nod
     Some(art)
 }
 
-/// [`symbols_to_place`] for the art of `file`, by the names the symbols have in that art.
-fn placed_symbols(file: &FileArt<'_>, resized: bool) -> HashSet<String> {
+/// [`symbols_to_place`] for the art of `file`, by the names the symbols have in that art. `doc` holds
+/// the symbols of baked art under those names.
+fn placed_symbols(doc: &Document, file: &FileArt<'_>, resized: bool) -> HashSet<String> {
+    if let Some(art) = file.baked {
+        return symbols_to_place(doc, art, resized, file.changes_slices()).into_iter().map(str::to_owned).collect();
+    }
     let prefix = format!("{}{}/", vectorcraft_doc::placed_document::RESOURCE_PREFIX, file.placed.key);
     let symbols = symbols_to_place(&file.read.doc, &file.read.art, resized, file.changes_slices());
     symbols.into_iter().map(|name| format!("{prefix}{name}")).collect()

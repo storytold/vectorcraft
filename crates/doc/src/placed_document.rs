@@ -164,16 +164,15 @@ impl PlacedDocument {
         }
         let (read, scoped_brushes) = self.art_read(doc);
         let read = read?;
-        let xf = self.art_xf(read.frame)?;
-        if reserve.is_some_and(|charge| !charge(read.art.count_with_masks())) {
+        let baked = doc.and_then(|d| d.baked_placed_art(&self.key)).map(Arc::as_ref);
+        let around = n.extras().placed_around.as_deref().copied();
+        let file = FileArt { placed: self, read: &read, xf: self.art_xf(read.frame)?, around, baked, scoped_brushes };
+        if reserve.is_some_and(|charge| !charge(file.source().count_with_masks())) {
             return None;
         }
-        let around = n.extras().placed_around.as_deref().copied();
-        if let Some(mut g) = place.and_then(|place| place(&FileArt { placed: self, read: &read, xf, around, scoped_brushes })) {
-            g.id = n.id;
-            return Some(g);
-        }
-        Some(self.art_node(n, &read, xf, &prefix(&self.key), scoped_brushes.then_some(self.key.as_str())))
+        let mut g = place.and_then(|place| place(&file)).unwrap_or_else(|| file.placed_art());
+        g.id = n.id;
+        Some(g)
     }
 
     /// This object as it is in the art that `outer` shows, which a prepared document keeps under a
@@ -196,15 +195,13 @@ impl PlacedDocument {
     /// Mounted art rebased to the file's frame in f64, its placement transform and source origin.
     /// Writers keep local stroke widths and can use the origin to preserve coordinate-based seeds.
     pub fn mounted_art(&self, doc: &Document) -> Option<(Node, Affine, craft_geom::Vec2)> {
-        let (read, scoped_brushes) = doc.placed_reads.get(&self.key)?;
-        let read = read.as_ref()?;
+        let read = doc.mounted_placement(self)?;
         let transform = self.frame_scale(read.frame)?;
         let origin = read.frame.origin().to_vec2();
         if !origin.is_finite() {
             return None;
         }
-        let mut art = read.expanded_art().clone();
-        rename_resources(&mut art, &prefix(&self.key), scoped_brushes.then_some(self.key.as_str()));
+        let mut art = doc.placed_file_art(&self.key)?;
         if origin != craft_geom::Vec2::ZERO {
             rebase_mounted_art(&mut art, origin);
         }
@@ -219,21 +216,6 @@ impl PlacedDocument {
         let path = PathData::new(vec![SubPath::polyline(&q, true), SubPath::polyline(&[q[0], q[2]], false), SubPath::polyline(&[q[1], q[3]], false)]);
         let stroke = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
         Node::group(n.id, vec![Arc::new(Node::path(art_id(), path, stroke))])
-    }
-
-    /// Read `e`'s art placed as this object `n` shows it (`n`'s id), its resources renamed with
-    /// `prefix`. Its unlinked opacity masks move with it, and the strokes in the art of its symbols
-    /// scale with it: the canvas draws the file's art, symbols and masks together, under the placement.
-    /// Under a placement that scales, its symbols are shown without their 9-slice guides
-    /// ([`FileArt::show_unsliced`]).
-    fn art_node(&self, n: &Node, e: &ReadDocument, m: Affine, prefix: &str, brush_owner: Option<&str>) -> Node {
-        let mut g = e.expanded_art().clone();
-        rename_resources(&mut g, prefix, brush_owner);
-        show_unsliced(&mut g, &e.doc, m, prefix);
-        crate::pattern::place_art(&mut g, m, crate::Scaling { strokes: true, symbol_art_strokes: true, ..Default::default() });
-        each_mut(&mut g, &mut |c| crate::pattern::transform_pattern_paints(c, m));
-        g.id = n.id;
-        g
     }
 
     /// An image object showing preview `bytes` (stored under this object's key) in this object's
@@ -254,6 +236,8 @@ pub struct FileArt<'a> {
     /// What the Transform effects around the placed document do to its art, when another placed
     /// document shows it ([`crate::NodeExtras::placed_around`]).
     pub around: Option<[Affine; 2]>,
+    /// What baking made of the art ([`Document::bake_placed_art`]).
+    pub baked: Option<&'a Node>,
     scoped_brushes: bool,
 }
 
@@ -265,9 +249,25 @@ impl FileArt<'_> {
     /// The art in the file's coordinates, its resources named as [`Document::with_placed_art`]
     /// adds them.
     pub fn art(&self) -> Node {
-        let mut art = self.read.expanded_art().clone();
-        rename_resources(&mut art, &prefix(&self.placed.key), self.scoped_brushes.then_some(self.placed.key.as_str()));
-        art
+        self.baked.cloned().unwrap_or_else(|| named_art(self.read, &self.placed.key, self.scoped_brushes))
+    }
+
+    /// The art in the file's coordinates to look through: its resources have the names of
+    /// [`Self::art`] when it is baked, else those of the file.
+    pub fn source(&self) -> &Node {
+        self.baked.unwrap_or(&self.read.art)
+    }
+
+    /// [`Self::art`] placed by [`Self::xf`]. Its unlinked opacity masks move with it, and the strokes
+    /// in the art of its symbols scale with it: the canvas draws the file's art, symbols and masks
+    /// together, under the placement. Under a placement that scales, its symbols are shown without
+    /// their 9-slice guides ([`Self::show_unsliced`]).
+    fn placed_art(&self) -> Node {
+        let mut g = self.art();
+        self.show_unsliced(&mut g);
+        crate::pattern::place_art(&mut g, self.xf, crate::Scaling { strokes: true, symbol_art_strokes: true, ..Default::default() });
+        each_mut(&mut g, &mut |c| crate::pattern::transform_pattern_paints(c, self.xf));
+        g
     }
 
     /// Whether the 9-slice guides of the symbols in the art cut their instances differently once
@@ -834,6 +834,19 @@ impl ReadDocument {
     fn expanded_art(&self) -> &Node {
         self.linked.as_ref().unwrap_or(&self.art)
     }
+
+    /// Whether this and `other`, reads for the same key, give the same art to a document.
+    fn shows_as(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.bytes, &other.bytes) && self.preview == other.preview && self.expanded_art() == other.expanded_art()
+    }
+}
+
+/// The art of `read`, mounted under `key`, in the file's coordinates, its resources named as
+/// [`Document::with_placed_art`] adds them. With `scoped_brushes` its brushed strokes name `key`.
+fn named_art(read: &ReadDocument, key: &str, scoped_brushes: bool) -> Node {
+    let mut art = read.expanded_art().clone();
+    rename_resources(&mut art, &prefix(key), scoped_brushes.then_some(key));
+    art
 }
 
 /// The document and art of a read with the template sublayers that drawing leaves out.
@@ -1006,6 +1019,8 @@ pub type PlacementDependencies = fn(&Document, &[&Node]) -> Vec<PlacedDocument>;
 #[derive(Clone, Default)]
 pub(crate) struct PlacedReads {
     files: Arc<PlacementFiles>,
+    /// What baking made of the art of files in `files` ([`Document::bake_placed_art`]).
+    baked: Arc<BTreeMap<String, Arc<Node>>>,
     pub(crate) symbol_sizes: Arc<BTreeMap<String, serde_json::Value>>,
     pub(crate) symbol_guides: Arc<BTreeMap<String, SymbolNineSlice>>,
     unsliced_symbols: Arc<BTreeSet<String>>,
@@ -1535,6 +1550,10 @@ pub const MAX_PLACED_READS: usize = 256;
 impl Document {
     /// Resolve a writer's linked brushes in their own files and mount the placements they use.
     pub fn scope_placed_brushes(&mut self, dependencies: PlacementDependencies) {
+        if self.placed_reads.brush_dependencies.is_none() {
+            // The brushed strokes of baked art name no file.
+            self.placed_reads.baked = Default::default();
+        }
         self.placed_reads.brush_dependencies = Some(dependencies);
     }
 
@@ -1764,7 +1783,10 @@ impl Document {
                 (Some(e), Some(links)) => Some(relinked(e, links)),
                 (read, _) => read,
             };
-            Arc::make_mut(&mut self.placed_reads.files).insert(p.key.clone(), read.clone());
+            let before = Arc::make_mut(&mut self.placed_reads.files).insert(p.key.clone(), read.clone());
+            if self.placed_reads.baked.contains_key(&p.key) && !before.flatten().zip(read.as_ref()).is_some_and(|(a, b)| a.shows_as(b)) {
+                Arc::make_mut(&mut self.placed_reads.baked).remove(&p.key);
+            }
             let Some(e) = read else { continue };
             add_resources(self, &e.doc, &p.key, &namespace);
             if let Some(links) = links {
@@ -1826,6 +1848,37 @@ impl Document {
     /// uses start with in this document.
     pub(crate) fn mounted_art(&self, key: &str) -> Option<(&Arc<Node>, String)> {
         Some((&self.placed_reads.files.get(key)?.as_ref()?.art, prefix(key)))
+    }
+
+    /// The art of the file mounted under `key` in the file's coordinates, its resources named as this
+    /// document has them: what [`Self::bake_placed_art`] set, else the art of the file.
+    pub fn placed_file_art(&self, key: &str) -> Option<Node> {
+        let (read, scoped_brushes) = self.placed_reads.get(key)?;
+        let read = read.as_ref()?;
+        let named = || named_art(read, key, scoped_brushes || names_brush_owners());
+        Some(self.baked_placed_art(key).map_or_else(named, |art| (**art).clone()))
+    }
+
+    /// What [`Self::bake_placed_art`] set for the file mounted under `key`. `None` where brushed strokes
+    /// are to name their files ([`BrushOwners`]) and those of the baked art do not, because it was baked
+    /// before [`Self::scope_placed_brushes`].
+    pub fn baked_placed_art(&self, key: &str) -> Option<&Arc<Node>> {
+        let named = self.placed_reads.brush_dependencies.is_some() || !names_brush_owners();
+        self.placed_reads.baked.get(key).filter(|_| named)
+    }
+
+    /// The files that this prepared document read.
+    pub fn mounted_files(&self) -> impl Iterator<Item = &Arc<ReadDocument>> {
+        self.placed_reads.files.values().flatten()
+    }
+
+    /// Show `art`, made from [`Self::placed_file_art`], in place of the art of the file mounted under
+    /// `key` wherever this document or a writer expands a placed document with that key. The canvas
+    /// draws the file itself. Mounting another read of the file under `key` drops `art`.
+    pub fn bake_placed_art(&mut self, key: &str, art: Node) {
+        if matches!(self.placed_reads.files.get(key), Some(Some(_))) {
+            Arc::make_mut(&mut self.placed_reads.baked).insert(key.to_owned(), Arc::new(art));
+        }
     }
 
     /// Whether placement preparation visited this key, even if the file could not be read.
@@ -2541,6 +2594,56 @@ mod tests {
 
         let (art, _, _) = p.mounted_art(&host).unwrap();
         assert_eq!(owner(&art).as_deref(), Some(p.key.as_str()));
+    }
+
+    /// Baked art is what a placed document expands to in place of the art of its file, under the same
+    /// placement, until another read is mounted for its key or brushes start to name their files.
+    #[test]
+    fn baked_placed_art_is_shown_until_the_file_changes() {
+        let (key, frame) = ("baked-art", Rect::new(0.0, 0.0, 40.0, 40.0));
+        let mut p = placed(key);
+        p.xf = Affine::translate((10.0, 20.0));
+        let square = |side: f64| Node::path(NodeId(1), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, side, side)), Default::default());
+        let art = |side: f64| Node::group(NodeId(0), vec![Arc::new(square(side))]);
+        let read = |host: &mut Document, bytes: &[u8], side: f64| {
+            let blob = ImageBlob::new("application/json", bytes.to_vec());
+            prime(&p, blob.bytes.clone(), (Document::new(40.0, 40.0), art(side), frame));
+            host.images.insert(key.into(), blob);
+        };
+        let mut host = Document::new(200.0, 200.0);
+        read(&mut host, b"one", 10.0);
+        let n = Node::new(NodeId(7), NodeKind::PlacedDocument(Box::new(p.clone())));
+        host.insert(Some(host.layers[0].id), 0, n.clone()).unwrap();
+        let mut d = host.with_placed_art().into_owned();
+        // The placement makes the 40 pt wide file 80 pt wide.
+        let shown = |d: &Document| p.art_in(&n, Some(d))[0].geometric_bounds().unwrap();
+        assert_eq!(d.placed_file_art(key), Some(art(10.0)));
+        assert_eq!(shown(&d), Rect::new(10.0, 20.0, 30.0, 30.0));
+
+        d.bake_placed_art(key, art(20.0));
+        d.bake_placed_art("not mounted", art(20.0));
+        assert!(d.baked_placed_art("not mounted").is_none());
+        assert_eq!(d.placed_file_art(key), Some(art(20.0)));
+        assert_eq!(shown(&d), Rect::new(10.0, 20.0, 50.0, 40.0));
+        assert_eq!(p.mounted_art(&d).unwrap().0, art(20.0));
+        assert_eq!(*d.mounted_placement(&p).unwrap().art, art(10.0), "the read stays");
+
+        // Where strokes are to name their files, the art of the file is shown.
+        let owners = BrushOwners::name();
+        assert!(d.baked_placed_art(key).is_none());
+        assert_eq!(shown(&d), Rect::new(10.0, 20.0, 30.0, 30.0));
+        drop(owners);
+
+        // Mounting the same read again keeps it.
+        let mut again = d.with_placed_art().into_owned();
+        assert_eq!(shown(&again), shown(&d));
+        let mut scoped = d.clone();
+        scoped.scope_placed_brushes(|_, _| vec![]);
+        assert!(scoped.baked_placed_art(key).is_none(), "the baked strokes name no file");
+        read(&mut again, b"two", 30.0);
+        let changed = again.with_placed_art();
+        assert!(changed.baked_placed_art(key).is_none());
+        assert_eq!(shown(&changed), Rect::new(10.0, 20.0, 70.0, 50.0));
     }
 
     #[test]

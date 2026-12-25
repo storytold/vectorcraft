@@ -2557,6 +2557,192 @@ fn distorted_repeaters_of_clipping_placed_documents_share_the_allowance() {
     drop(budget);
 }
 
+/// Object `id`, a 100 × 100 document placed by `xf`, read as `file` with the art `art`. `d` gets its
+/// file as `key`.
+fn placed_in(d: &mut Document, key: &str, id: u64, xf: Affine, (file, art): (Document, Node)) -> Node {
+    let p = PlacedDocument {
+        link: vectorcraft_doc::LinkInfo::new("repeater.vectorcraft"),
+        key: key.into(),
+        bounding: false,
+        page_box: Default::default(),
+        width: 100.0,
+        height: 100.0,
+        xf,
+        placement: Default::default(),
+    };
+    let blob = vectorcraft_doc::ImageBlob::new("application/json", vec![48]);
+    let read = (file, Node::group(NodeId(0), vec![Arc::new(art)]), Rect::new(0.0, 0.0, 100.0, 100.0));
+    vectorcraft_doc::placed_document::prime(&p, blob.bytes.clone(), read);
+    d.images.insert(p.key.clone(), blob);
+    Node::new(NodeId(id), NodeKind::PlacedDocument(Box::new(p)))
+}
+
+/// [`placed_in`] of a file that shows a distorted Repeater.
+fn placed_repeater(d: &mut Document, key: &str, id: u64, xf: Affine) -> Node {
+    placed_in(d, key, id, xf, (Document::new(100.0, 100.0), distorted_repeater(900)))
+}
+
+/// The boxes of the paths that a writer expands `n`, an object of `d`, into.
+fn written_boxes(d: &Document, n: &Node) -> Vec<Rect> {
+    let mut boxes = vec![];
+    crate::expand_live_deep(Some(d), n).walk(&mut |c| {
+        if let NodeKind::Path { path, .. } = &c.kind {
+            boxes.extend(path.bounds());
+        }
+    });
+    boxes
+}
+
+fn assert_boxes(got: &[Rect], want: &[Rect], what: &str) {
+    let same = !want.is_empty() && got.len() == want.len() && got.iter().zip(want).all(|(a, b)| near_rect(*a, *b));
+    assert!(same, "{what}: {got:?}, not {want:?}");
+}
+
+/// The boxes of the paths that the distorted Repeater 900 becomes in an export, placed by `xf`.
+fn exported_copies(xf: Affine) -> Vec<Rect> {
+    let out = bake_document(&doc_with(distorted_repeater(900))).unwrap();
+    let mut copies = out.node(NodeId(900)).unwrap().clone();
+    copies.transform(xf, true);
+    written_boxes(&out, &copies)
+}
+
+/// A distorted Repeater in a placed document keeps its distortion on export: it is evaluated at the
+/// size of its file, and its copies are placed with the file, wherever the export shows the file. The
+/// placed document itself stays, for the writer to place.
+#[test]
+fn a_distorted_repeater_in_a_placed_document_is_baked_as_its_file_shows_it() {
+    let turned = Affine::translate((30.0, 40.0)) * Affine::rotate(0.5) * Affine::scale_non_uniform(2.0, 0.5);
+    for (xf, wrap) in [(Affine::IDENTITY, "a layer"), (turned, "a layer"), (turned, "a symbol"), (turned, "a mask"), (turned, "an envelope")] {
+        let mut d = doc_with(Node::group(NodeId(700), vec![]));
+        let n = placed_repeater(&mut d, "repeater-baked-in-file", 701, xf);
+        let layer = d.layers[0].id;
+        let shown = match wrap {
+            "a symbol" => {
+                add_symbol(&mut d, "Placed", n.clone());
+                instance(702, "Placed", Affine::IDENTITY)
+            }
+            "a mask" => {
+                let mut masked = Node::path(NodeId(702), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+                // The art of a mask is drawn even when it is a hidden object.
+                let mut art = n.clone();
+                art.visible = false;
+                masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+                masked
+            }
+            "an envelope" => envelope(n.clone(), false),
+            _ => n.clone(),
+        };
+        let id = shown.id;
+        d.insert(Some(layer), 0, shown).unwrap();
+        for placing in [None, Some((true, u64::MAX, ALL))] {
+            let what = format!("in {wrap}, placed by {xf:?}, placing {placing:?}");
+            let out = bake(&d, placing).unwrap();
+            assert_boxes(&written_boxes(&out, &n), &exported_copies(xf), &what);
+            assert!(!found(&out, &n) && !found(&out, out.node(id).unwrap()), "{what}: no Repeater is left for a writer");
+            if wrap == "a layer" {
+                assert!(matches!(out.node(id).unwrap().kind, NodeKind::PlacedDocument(_)), "{what}");
+            }
+            // A copy prepared again keeps the baked art.
+            assert!(!found(&out.with_placed_art(), &n), "{what}: prepared again");
+        }
+    }
+}
+
+/// The art of a file placed in a placed file is baked for the name that the document has it under.
+#[test]
+fn a_distorted_repeater_in_a_file_placed_in_a_placed_file_is_baked() {
+    let (outer, inner) = (Affine::translate((5.0, 0.0)) * Affine::rotate(0.25), Affine::translate((30.0, 40.0)) * Affine::scale(0.5));
+    let mut d = doc_with(Node::group(NodeId(700), vec![]));
+    let mut file = Document::new(100.0, 100.0);
+    let nested = placed_repeater(&mut file, "repeater-inner", 950, inner);
+    // Mounting the outer file reads the inner one again, under this name.
+    let NodeKind::PlacedDocument(p) = &nested.kind else { panic!("a placed document") };
+    let mounted = PlacedDocument { key: "placed:repeater-outer/repeater-inner".into(), ..(**p).clone() };
+    let art = Node::group(NodeId(0), vec![Arc::new(distorted_repeater(900))]);
+    let read = (Document::new(100.0, 100.0), art, Rect::new(0.0, 0.0, 100.0, 100.0));
+    vectorcraft_doc::placed_document::prime(&mounted, file.images["repeater-inner"].bytes.clone(), read);
+    let n = placed_in(&mut d, "repeater-outer", 701, outer, (file, nested));
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, n.clone()).unwrap();
+    assert!(found(&d.with_placed_art(), &n), "before baking");
+    let out = bake_document(&d).unwrap();
+    assert!(!found(&out, &n));
+    assert_boxes(&written_boxes(&out, &n), &exported_copies(outer * inner), "the copies in the inner file");
+}
+
+/// The steps of a blend and the copies of a Repeat of placed documents hold the baked art, and lie
+/// where they lie between the frames of the placed documents.
+#[test]
+fn baked_placed_art_keeps_the_layout_of_a_blend_and_a_repeat() {
+    let mut d = doc_with(Node::group(NodeId(700), vec![]));
+    let [first, last] = [(701, 0.0), (702, 300.0)].map(|(id, x)| placed_repeater(&mut d, "repeater-layout", id, Affine::translate((x, 0.0))));
+    let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(1), ..Default::default() };
+    let steps = Node::new(NodeId(810), NodeKind::Blend { children: vec![Arc::new(first.clone()), Arc::new(last)], spec: Box::new(spec) });
+    let layer = d.layers[0].id;
+    for n in [steps, grid(first)] {
+        let mut d = d.clone();
+        d.insert(Some(layer), 0, n.clone()).unwrap();
+        let mut places = vec![];
+        crate::expanded_live_group(Some(&d.with_placed_art()), &n).walk(&mut |c| {
+            if let NodeKind::PlacedDocument(p) = &c.kind {
+                places.push(p.xf);
+            }
+        });
+        assert!(places.len() > 2, "{places:?}");
+        let want: Vec<Rect> = places.into_iter().flat_map(exported_copies).collect();
+        let out = bake_document(&d).unwrap();
+        assert_boxes(&written_boxes(&out, out.node(n.id).unwrap()), &want, "the copies");
+    }
+}
+
+/// The Repeater in a placed document stays live where its copies do not fit in the allowance, and where
+/// the export leaves the placed document out. A writer that expands it there finds it.
+#[test]
+fn a_repeater_in_a_placed_document_stays_live_without_room_or_when_it_is_left_out() {
+    let hidden = WrittenLayers { hidden_objects: true, ..Default::default() };
+    for (what, room, visible, layers, live) in [
+        ("shown", 100_000, true, WrittenLayers::default(), false),
+        ("shown, no room", 0, true, WrittenLayers::default(), true),
+        ("hidden", 100_000, false, WrittenLayers::default(), true),
+        ("hidden, but written", 100_000, false, hidden, false),
+    ] {
+        let mut d = doc_with(Node::group(NodeId(700), vec![]));
+        let n = placed_repeater(&mut d, "repeater-stays-live", 701, Affine::IDENTITY);
+        let mut placed = n.clone();
+        placed.visible = visible;
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, placed).unwrap();
+        let out = with_repeater_allowance(room, || bake(&d, Some((true, u64::MAX, layers)))).unwrap();
+        assert_eq!(found(&out, &n), live, "{what}");
+    }
+}
+
+/// The Repeater of a placed document takes its share of the allowance before the document's own. One in
+/// a clipping path, which clips by its frame, takes nothing, and neither does any when the caller takes
+/// the art from the files itself.
+#[test]
+fn placed_documents_whose_art_is_not_used_leave_the_allowance_to_the_others() {
+    let budget = RepeaterBudget::enter();
+    let before = REPEATER_LEFT.with(std::cell::Cell::get).unwrap();
+    assert!(bake_object(&mut doc_with(distorted_repeater(900)), &distorted_repeater(900)).is_some());
+    let cost = before - REPEATER_LEFT.with(std::cell::Cell::get).unwrap();
+    drop(budget);
+    for (what, clips, leaves_files, live) in
+        [("shown", false, false, true), ("a clipping path", true, false, false), ("taken from the file", false, true, false)]
+    {
+        let mut d = doc_with(distorted_repeater(900));
+        let placed = placed_repeater(&mut d, "repeater-allowance", 701, Affine::IDENTITY);
+        let square = Node::path(NodeId(702), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        let mut group = Node::group(NodeId(700), vec![Arc::new(placed), Arc::new(square)]);
+        group.set_clips(clips);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, group).unwrap();
+        let bake = if leaves_files { bake_document_leaving_files } else { bake_document };
+        let out = with_repeater_allowance(cost, || bake(&d)).unwrap();
+        assert_eq!(matches!(out.node(NodeId(900)).unwrap().kind, NodeKind::Repeat(_)), live, "{what}");
+    }
+}
+
 /// The copies of a distorted Repeater stay apart under a Pathfinder effect of the Repeater's own,
 /// which does nothing on a Repeater. Intersect would leave nothing of copies that lie apart.
 #[test]
