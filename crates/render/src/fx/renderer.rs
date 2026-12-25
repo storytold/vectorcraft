@@ -3,8 +3,12 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use crate::addons::halftone::{add_uncut_strokes, uncut_strokes};
 use crate::effects::stroke::{note_lobe_fallback, with_lobe_fallback};
 use crate::frame::FxArtWarnings;
+use crate::view_items::ViewItems;
 
-use super::bounds::{cull_bounds, dotted, drawn_bounds, drawn_box, effected_path_carrying, node_bezpath, rasterize_stage, with_brush_art};
+use super::bounds::{
+    brush_art_bounds_before_raster_without, cull_bounds, dotted, drawn_bounds, drawn_bounds_without, drawn_box, effected_path_carrying,
+    holds_view_items, node_bezpath, rasterize_stage, three_d_art_bounds_without, with_brush_art,
+};
 use super::entries::{Content, Drawn, FX_RASTER_BUDGET, FxGeom, Inputs, Kept, Made, Reads, Shadow, ShadowEntry};
 use super::pixels::{FilterReach, crop_budget};
 use super::predicates::{evaluates_live, is_container, rasterize_bounds, reads_outside, shifted};
@@ -894,9 +898,26 @@ impl Renderer {
                 // A 3D effect's art is in hand: Rasterize takes its bounds, measured once while it is
                 // kept, without building it again.
                 let rasterizes = rfx.iter().any(|x| matches!(x, RasterFx::Rasterize(_)));
-                let bounds = match rasterizes.then(|| self.three_d_art_bounds(f.symbols, art)).flatten() {
-                    Some(b) => b,
-                    None => rasterizes.then(|| self.rasterize_bounds(f, a, cache)).flatten(),
+                // The image leaves out the guides and template layers that the frame does.
+                let undrawn = ViewItems::left_out(f.opts);
+                let bounds = if rasterizes && holds_view_items(f.symbols, a, undrawn) {
+                    let Some(b) = self.shown_bounds_with_brush_art(f, a, art, undrawn, cache) else {
+                        // The frame draws none of the art: there is no image to make over it.
+                        self.draw_fx_art(ctx, f, a, art);
+                        self.made_again = outer;
+                        return;
+                    };
+                    Some(b)
+                } else {
+                    match rasterizes.then(|| self.three_d_art_bounds(f.symbols, art)).flatten() {
+                        Some(b) => b,
+                        // Finding the area that inverted dots fill unites the outlines of the art, so the
+                        // box is kept from frame to frame.
+                        None if rasterizes && holds_view_items(f.symbols, a, ViewItems::EXPORT) => {
+                            self.shown_bounds_with_brush_art(f, a, art, undrawn, cache)
+                        }
+                        None => rasterizes.then(|| self.rasterize_bounds(f, a, None, cache)).flatten(),
+                    }
                 };
                 // A symbol's art can change while the instance doesn't: no cached shadows.
                 let cache = (cache && !matches!(a.kind, NodeKind::SymbolInstance { .. })).then_some(0);
@@ -958,6 +979,7 @@ impl Renderer {
         self.geom.retain(|_, e| !Reads::of(&e.node).three_d);
         self.forget_wide_layers(|n| Reads::of(n).three_d);
         self.fx_arts.retain(|e| !Reads::of(&e.0).three_d);
+        self.shown_bounds.retain(|_, e| e.0.upgrade().is_some_and(|n| !Reads::of(&n).three_d));
         let mut freed = 0;
         self.measured.retain(|_, m| {
             let held = Reads::of(&m.0).three_d;
@@ -1095,28 +1117,78 @@ impl Renderer {
         Some(b)
     }
 
-    /// The bounds of the Rasterize image of `a` ([`rasterize_bounds`]). With `cache`, they are
-    /// measured once while `a` is kept and what its raster and its art read from outside it
-    /// ([`Self::raster_inputs`], [`Self::outside_found`]) stays the same and no placed file is read.
-    fn rasterize_bounds(&mut self, f: &Frame, a: &Arc<Node>, cache: bool) -> Option<Rect> {
+    /// The bounds of the Rasterize image of `a` ([`rasterize_bounds`]), or with `items` those of the
+    /// brush art in `a` without these view items ([`brush_art_bounds_before_raster_without`]). With
+    /// `cache`, they are measured once while `a` is kept and what its raster and its art read from
+    /// outside it ([`Self::raster_inputs`], [`Self::outside_found`]) stays the same and no placed file
+    /// is read.
+    fn rasterize_bounds(&mut self, f: &Frame, a: &Arc<Node>, items: Option<ViewItems>, cache: bool) -> Option<Rect> {
         let symbols = f.symbols;
+        let measure = || match items {
+            Some(items) => brush_art_bounds_before_raster_without(symbols, a, items),
+            None => rasterize_bounds(symbols, a),
+        };
         if !cache {
-            return rasterize_bounds(symbols, a);
+            return measure();
         }
-        let key = Arc::as_ptr(a) as usize;
-        let inputs = self.raster_inputs(f, a, Reads::of(a));
-        // The key of what the art reads holds the files placed in it, not those placed in them.
-        let at = (effects::stroke::trim_key(), vectorcraft_doc::placed_document::reads_revision());
-        let found = self.outside_found(symbols, a);
-        if let Some((node, (was, was_at, was_found), b)) = self.rasterize_bounds.get(&key)
-            && std::ptr::eq(node.as_ptr(), Arc::as_ptr(a))
-            && (was, *was_at) == (&inputs, at)
-            && was_found.as_ref().map(|f| f.0) == found.as_ref().map(|f| f.0)
-        {
+        let ptr = Arc::as_ptr(a) as usize;
+        let key = crate::RasterizeKey {
+            items,
+            mode: crate::placed_document::LayerMode::now(),
+            inputs: self.raster_inputs(f, a, Reads::of(a)),
+            // The key of what the art reads holds the files placed in it, not those placed in them.
+            at: (effects::stroke::trim_key(), vectorcraft_doc::placed_document::reads_revision()),
+            found: self.outside_found(symbols, a),
+        };
+        if let Some((_, _, b)) = self.rasterize_bounds.get(&ptr).filter(|e| std::ptr::eq(e.0.as_ptr(), Arc::as_ptr(a)) && e.1 == key) {
             return *b;
         }
-        let b = rasterize_bounds(symbols, a);
-        self.rasterize_bounds.insert(key, (Arc::downgrade(a), (inputs, at, found), b));
+        let b = measure();
+        self.rasterize_bounds.insert(ptr, (Arc::downgrade(a), key, b));
+        b
+    }
+
+    /// [`Self::shown_bounds`] of `a` with the brush art of the objects in it, which the bounds of the
+    /// art of a 3D effect hold already.
+    fn shown_bounds_with_brush_art(&mut self, f: &Frame, a: &Arc<Node>, art: &Arc<Node>, items: ViewItems, cache: bool) -> Option<Rect> {
+        let shown = self.shown_bounds(f.symbols, a, art, items, cache);
+        if self.holds_three_d_art(art) {
+            return shown;
+        }
+        craft_geom::union_opt(shown, self.rasterize_bounds(f, a, Some(items), cache))
+    }
+
+    /// Is `art`, made by [`Self::fx_art`], the art of a 3D effect?
+    fn holds_three_d_art(&self, art: &Arc<Node>) -> bool {
+        self.three_d_bounds.get(&(Arc::as_ptr(art) as usize)).is_some_and(|e| std::ptr::eq(e.0.as_ptr(), Arc::as_ptr(art)))
+    }
+
+    /// The bounds of what `a` draws without the view `items` in it, which its frame leaves out
+    /// ([`drawn_bounds_without`]), measured on `art`, the art [`Self::fx_art`] made for it, when that
+    /// is a 3D effect's. With `cache`, measured once while `a` is held and what it reads stays the same.
+    pub(super) fn shown_bounds(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>, art: &Arc<Node>, items: ViewItems, cache: bool) -> Option<Rect> {
+        let at = (super::raster::doc_raster_ppi(symbols.document()).to_bits(), self.brushes.library_key(symbols.document(), self.stamp));
+        let key = crate::ShownKey { items, mode: crate::placed_document::LayerMode::now(), at, outside: self.outside_key(symbols, a) };
+        let ptr = Arc::as_ptr(a) as usize;
+        if cache && let Some((_, _, b)) = self.shown_bounds.get(&ptr).filter(|e| std::ptr::eq(e.0.as_ptr(), Arc::as_ptr(a)) && e.1 == key) {
+            return *b;
+        }
+        #[cfg(test)]
+        {
+            self.shown_measured += 1;
+        }
+        let b = if self.holds_three_d_art(art) { three_d_art_bounds_without(symbols, art, items) } else { drawn_bounds_without(symbols, a, items) };
+        if cache {
+            if self.shown_bounds.len() >= (2 * self.shown_kept).max(1024) {
+                self.shown_bounds.retain(|_, e| e.0.strong_count() > 0);
+                self.shown_kept = self.shown_bounds.len();
+                #[cfg(test)]
+                {
+                    self.shown_sweeps += 1;
+                }
+            }
+            self.shown_bounds.insert(ptr, (Arc::downgrade(a), key, b));
+        }
         b
     }
 

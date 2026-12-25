@@ -106,7 +106,7 @@ pub mod source_icc;
 pub mod style_libs;
 pub mod swatches;
 mod symbols;
-pub use symbols::SymbolBoxes;
+pub use symbols::{ArtChange, SymbolBoxes};
 #[cfg(any(test, feature = "symbol-read-count"))]
 #[doc(hidden)]
 pub use symbols::{art_boxes_measured, symbols_read};

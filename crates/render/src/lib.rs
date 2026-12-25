@@ -84,10 +84,43 @@ type MeasuredArt = (Arc<Node>, Arc<Node>, Option<u64>, frame::FxArtWarnings);
 type ThreeDArt = (std::sync::Weak<Node>, Option<((u64, u64), Option<Rect>)>);
 
 /// An object with a Rasterize effect ([`Renderer::rasterize_bounds`]), held weakly, what the bounds
-/// of its image were measured with (the inputs of its raster, the stroke trimming key with the placed
-/// documents' reads revision, and what its art reads from outside it, with the file reads that key is
-/// made from), and those bounds.
-type RasterizeBounds = (std::sync::Weak<Node>, (fx::Inputs, (u64, u64), Option<live::Found>), Option<Rect>);
+/// of its image were measured with, and those bounds.
+type RasterizeBounds = (std::sync::Weak<Node>, RasterizeKey, Option<Rect>);
+
+/// What the bounds that [`Renderer::rasterize_bounds`] keeps depend on.
+struct RasterizeKey {
+    /// The view items left out when the bounds are of the brush art alone.
+    items: Option<view_items::ViewItems>,
+    mode: Option<placed_document::LayerMode>,
+    /// The inputs of the object's raster.
+    inputs: fx::Inputs,
+    /// The stroke trimming key with the placed documents' reads revision.
+    at: (u64, u64),
+    /// What the object's art reads from outside it, with the file reads that key is made from.
+    found: Option<live::Found>,
+}
+
+impl PartialEq for RasterizeKey {
+    fn eq(&self, other: &Self) -> bool {
+        let outside = |k: &Self| k.found.as_ref().map(|f| f.0);
+        (self.items, self.mode, self.at) == (other.items, other.mode, other.at) && self.inputs == other.inputs && outside(self) == outside(other)
+    }
+}
+
+/// An object that holds view items its frame leaves out ([`Renderer::shown_bounds`]), held weakly,
+/// what its box was measured with, and the box.
+type ShownBounds = (std::sync::Weak<Node>, ShownKey, Option<Rect>);
+
+/// What the box of an object without the view items its frame leaves out depends on.
+#[derive(Clone, Copy, PartialEq)]
+struct ShownKey {
+    items: view_items::ViewItems,
+    mode: Option<placed_document::LayerMode>,
+    /// The bits of the raster effects resolution, and the key of the brush library.
+    at: (u64, u64),
+    /// The key of what the object's art reads from outside it, `None` when it reads nothing.
+    outside: Option<u64>,
+}
 
 /// A node whose Rasterize image the Transform effects after it place ([`fx::rasterize_stage`]):
 /// the node, the node it draws its image from, the maps that place the image, and the frame it
@@ -113,11 +146,20 @@ impl InkPanReuse {
     }
 }
 
-/// Exact child culling bounds for one flat layer, in drawing order. An entry without
+/// Exact child culling bounds for one flat layer, in drawing order, each with the most that the
+/// child's strokes drawn wider can paint past them ([`MemberBox::hairlines`]). An entry without
 /// boxes remembers that the layer needs ordinary traversal.
 struct FlatLayerBounds {
     layer: std::sync::Weak<Node>,
-    children: Option<Arc<[Rect]>>,
+    children: Option<Arc<[(Rect, f64)]>>,
+}
+
+/// The cull bounds of a member of a wide layer, and the most that its strokes drawn wider at any
+/// zoom can paint past them, in output pixels ([`Renderer::hairlines_of`]).
+#[derive(Clone, Copy)]
+struct MemberBox {
+    bounds: Option<Rect>,
+    hairlines: f64,
 }
 
 /// The cull bounds of the members of a wide layer, in drawing order, as `layer` holds them. A
@@ -126,7 +168,7 @@ struct FlatLayerBounds {
 /// ([`Document::raster_ppi`]) they were measured at, and `stamp` the frame they were last used in.
 struct WideLayerBoxes {
     layer: Arc<Node>,
-    boxes: Arc<[Option<Option<Rect>>]>,
+    boxes: Arc<[Option<MemberBox>]>,
     raster_ppi: u64,
     stamp: u64,
 }
@@ -187,6 +229,17 @@ pub struct Renderer {
     /// keeps the art's allocation, so no other art can get its address, and does not keep the
     /// art's content.
     symbols: Vec<(String, std::sync::Weak<Node>)>,
+    /// The 9-slice guides and natural sizes of the symbols of that document, as it stores them:
+    /// they set the scales at which instances and inline graphics draw character strokes.
+    symbol_scales: [Option<vectorcraft_brush::serde_json::Value>; 2],
+    /// The reach of widened strokes measured in the documents at the addresses `reaches_of` (two
+    /// when an edit is measured), one entry for each zoom asked for, so that objects that show the
+    /// same symbol walk its art once (see [`Self::reach_past`]).
+    reaches: Vec<changed::SymbolReach>,
+    reaches_of: Vec<usize>,
+    /// How many times [`Self::reach_past`] has measured an object.
+    #[cfg(test)]
+    reaches_measured: usize,
     /// The plug-in revision ([`effects::plugin_revision`]) that `geom`, `fx_geom` and `fx_arts` were
     /// last checked against (see [`Self::check_plugins`]).
     plugin_revision: u64,
@@ -343,8 +396,23 @@ pub struct Renderer {
     #[cfg(test)]
     three_d_sweeps: usize,
     /// The bounds of the Rasterize images of objects drawn through their art, by the object's
-    /// address. Entries whose object is gone are swept when a frame ends (`let_go_of_measured`).
+    /// address, or of the brush art in them for an object in `shown_bounds`. Entries whose object is
+    /// gone are swept when a frame ends (`let_go_of_measured`).
     rasterize_bounds: PtrMap<usize, RasterizeBounds>,
+    /// The boxes of the Rasterize images of objects that hold guides or template layers their frame
+    /// leaves out, by the object's address ([`Self::shown_bounds`]). Entries whose object is gone are
+    /// swept when a frame ends and when the map reaches twice the size it kept at the last sweep (at
+    /// least 1024).
+    shown_bounds: PtrMap<usize, ShownBounds>,
+    /// How many entries `shown_bounds` kept when it last let go of the objects that are gone: it does
+    /// so again when it holds twice as many.
+    shown_kept: usize,
+    /// How many times `shown_bounds` was swept for objects that are gone between frames.
+    #[cfg(test)]
+    shown_sweeps: usize,
+    /// How many boxes were measured for `shown_bounds`.
+    #[cfg(test)]
+    shown_measured: usize,
     /// Symbol art as instances and inline graphics draw it (see [`Self::placed_art`]).
     placed_arts: FrameCache<PlacedKey, PlacedEntry>,
     /// The bitmap clock of [`placed_document`] when this frame first drew a placed document from
@@ -527,10 +595,12 @@ mod shared_masks;
 mod stacked;
 mod text_geom;
 mod threads;
+mod view_items;
 
 pub use bounds::{
     drawn_bounds, drawn_bounds_with, drawn_bounds_with_brush_art, drawn_outline, drawn_outlines, effect_bounds, effect_bounds_without_brush_art,
-    effect_source_bounds, output_bounds, painted_bounds, painted_bounds_with, rasterize_stage,
+    effect_source_bounds, output_bounds, painted_bounds, painted_bounds_with, rasterize_bounds, rasterize_bounds_with, rasterize_stage,
+    rasterizes_in,
 };
 pub use frame::FrameStats;
 use frame::{

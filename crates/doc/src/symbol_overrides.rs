@@ -179,6 +179,16 @@ pub fn reach_past_art(art: &Node, overrides: &[SymbolOverride], xf: Affine, reac
     drawn.max(alike).max(reach(&changed, &[&plain, &changed]))
 }
 
+/// [`reach_past_art`] for an instance that scales the strokes of the art by `strokes`
+/// ([`Node::art_stroke_scale`]). The box of an instance that scales them is that of the art with the
+/// overrides and the scaled strokes, so the reach is measured past that box alone.
+pub fn reach_past_scaled_art(art: &Node, overrides: &[SymbolOverride], strokes: f64, xf: Affine, reach: impl Fn(&Node, &[&Node]) -> f64) -> f64 {
+    if strokes == 1.0 {
+        return reach_past_art(art, overrides, xf, reach);
+    }
+    reach_past_art(&art_to_measure(art, overrides, strokes), &[], xf, reach)
+}
+
 /// A copy of each object of symbol art `art` that `overrides` changes, with that change.
 pub fn changed_parts<'a>(art: &'a Node, overrides: &'a [SymbolOverride]) -> impl Iterator<Item = Node> + 'a {
     overrides.iter().filter_map(|o| {
@@ -402,6 +412,20 @@ pub fn dynamic_art(art: &Node, inst: &Node) -> Node {
 /// ([`Node::art_stroke_scale`] other than 1), so that it cannot share the art as the symbol has it.
 pub fn scales_art_strokes(inst: &Node) -> bool {
     inst.art_stroke_scale() != 1.0
+}
+
+/// Symbol art `art` with `overrides` on it and its strokes then scaled by `k`, as an instance with
+/// those overrides and that [`Node::art_stroke_scale`] shows it, to measure how far its effects
+/// reach. The art itself without overrides at a scale of 1.
+pub fn art_to_measure<'a>(art: &'a Node, overrides: &[SymbolOverride], k: f64) -> std::borrow::Cow<'a, Node> {
+    let mut shown = std::borrow::Cow::Borrowed(art);
+    if !overrides.is_empty() {
+        apply(shown.to_mut(), overrides);
+    }
+    if k != 1.0 {
+        scale_strokes_in(shown.to_mut(), k, MaskScope::default());
+    }
+    shown
 }
 
 /// Multiply the stroke weights and dash lengths of `n` and of every object in it by `k`, including

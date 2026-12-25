@@ -215,7 +215,7 @@ pub(crate) fn shown_state_with(
                 app.session.active().is_some_and(|d| !d.selection.is_empty())
             })
         && (id != crate::addons::select::link_status::COMMAND || crate::addons::select::link_status::enabled(app, p))
-        && (id != super::snapping_presets::COMMAND || p.get("preset").and_then(Value::as_str) != Some("custom"))
+        && !super::snapping_presets::is_status(id, p)
         && (id != "effect.dialog" || crate::dialogs::effect::can_open(app, p.get("effect").and_then(Value::as_str).unwrap_or_default()))
         && (!matches!(id, "object.repeat.radial" | "object.repeat.grid" | "object.repeat.mirror")
             || p.get("nest").and_then(Value::as_bool) != Some(true)

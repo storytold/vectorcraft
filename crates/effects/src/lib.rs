@@ -82,8 +82,9 @@ pub use bake::{
     fresh_ids_with, holds_distorted_repeater, is_undistorted_group, needs_bake, try_bake_appearance,
 };
 pub use clip::{
-    PieceAlpha, WarpSeams, clip_has_effects, clip_members, clip_outline, clip_outline_for_output, clip_paints, expand_clipping, expanded_clip,
-    geometric_clip_outline, knockout_silhouette, outline_clip_glyphs, reshaped_clip_outline, warp_pieces_translucent, warp_pieces_translucent_under,
+    PieceAlpha, WarpSeams, clip_has_effects, clip_members, clip_outline, clip_outline_for_output, clip_paint_effects, clip_paints, expand_clipping,
+    expanded_clip, geometric_clip_outline, knockout_silhouette, outline_clip_glyphs, reshaped_clip_outline, warp_pieces_translucent,
+    warp_pieces_translucent_under, without_clipped_raster,
 };
 pub use distort::{
     TransformGrowth, forget_reference_maps, has_reference_maps, keep_reference_maps, pick_reference, transform_growth, transform_move,

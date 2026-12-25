@@ -1756,7 +1756,7 @@ impl UiState {
         if !legacy.is_empty() {
             self.shortcut_sets = crate::keymap::stored::legacy(&legacy.overrides, legacy.set.as_deref(), &legacy.holds);
         }
-        crate::shortcut_editor::drop_saved_clicks(&mut self.shortcut_sets);
+        crate::shortcut_editor::clean_saved_sets(&mut self.shortcut_sets);
         self
     }
 
