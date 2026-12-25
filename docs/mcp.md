@@ -21712,11 +21712,20 @@ effect, flat and unlit. Every face shows the point of the art it is made from: a
 with the twist and taper undone, a Revolve's surface the point of the profile that sweeps through it, and a Revolve's
 end cap the paint of its rim. Transparent stops and a pattern's gaps are clear in the texture. This placement is
 VectorCraft's own rule. A gradient fitted to type fits its layout, and art inside a clipping path keeps the part of the
-gradient that the clipping path shows. A contour gradient, a gradient along or across a stroke, a freeform gradient on
-type or on art inside a clipping path, a gradient on art that a Transform, Free Distort or Warp effect changes before the
-3D effect, a pattern on art that a Transform effect with Transform Patterns changes before it, and the paint of a Revolve's or
-an Extrude & Bevel's side that shows graphics are exported in one color, the average of the gradient's stops, or gray
-for a pattern. So is a pattern that the document does not have. A solid with a library surface has no texture of its
+gradient that the clipping path shows. The effects before the 3D effect, of the object, its groups, and its fill or
+stroke, move the paint as they move it on flat art: a gradient follows Transform, Free Distort and the Warp effects, and
+a pattern follows Transform with Transform Patterns on. When that gives a paint that the 3D effect draws a different
+place on each copy of a Transform effect, each copy is a solid of its own; otherwise, as for a pattern with Transform
+Patterns off, the copies are one solid. One Transform makes at most 64 such solids. Past that, when the copies of an
+Extrude & Bevel or Inflate would have more faces than one object takes, when the group would pass the 4,096 shapes that
+an effect takes, and before a 3D (Classic) effect, the copies are one solid. They are one solid too, however
+many there are, when the 3D effect is on a fill or stroke, with the Transform on the object or on that fill or stroke. A
+paint that would differ between copies that are one solid is one color: a gradient, and a pattern with Transform Patterns on. A contour gradient, a gradient along or across a
+stroke, a freeform gradient on type, on art inside a clipping path or on art that one of these effects moves, and the
+paint of a Revolve's or an Extrude & Bevel's side that shows graphics are exported in one color, the average of the
+gradient's stops, or gray for a pattern, and `warnings` says so. A pattern that the document does not have is gray
+without a warning, except where copies that are one solid would each have it in a different place: `warnings` then
+reports it as a paint in one color. A solid with a library surface has no texture of its
 gradient or pattern either: the surface's own base color replaces the paint, and a surface without one takes the paint's
 one color.
 Graphics mapped onto a plane or onto Extrude & Bevel's front or back cap (`threeD.mapGraphic`) are exported as a PNG
@@ -21790,8 +21799,8 @@ picture, and leaves them out. Graphics mapped onto an object with a library surf
 shows its own maps. The reply's `warnings` names certain changes and omissions, such as maps scaled down to
 4096 pixels along a side, and is not a full list. No warning is added for maps left out because they have no effect on
 the surface, for a factor drawn into a picture (a color in OBJ, or a normal map's strength in OBJ, USDA and USDZ),
-for a mirror image that OBJ draws beside a picture, or for a gradient or pattern exported in one color because of its
-kind or its place, such as a contour gradient. The pictures of one
+for a mirror image that OBJ draws beside a picture, or for a gradient or pattern exported in one color under a library
+surface. The pictures of one
 asset with a library surface take at most 128 MiB, and so does a whole `.gltf` file, which holds them as base64. In OBJ,
 USDA and USDZ, where a picture that several materials share counts once, they also hold at most 536,870,912 pixels, the
 PNG maps prepared for them take at most 128 MiB, and drawing them takes at most 2,147,483,648 pixels, equal pictures
