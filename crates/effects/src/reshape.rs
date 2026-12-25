@@ -4187,7 +4187,7 @@ pub(crate) fn reshape_leaves_as(art: &mut Node, mut drawn: Node, fx: &[&Effect],
         let effect = owner.iter().position(|x| std::ptr::eq(x, *e));
         let e = effect.and_then(|i| applied.get(i)).unwrap_or(e);
         let (seed, room) = (art.id.0, copy_room(art));
-        let params = params_on(&applied, e, seed, measured, measure);
+        let params = params_on(&applied, e, measured, seed, measure);
         let step = Step { e, params: &params, bounds, seed, effect, apart: false, rows: false, doc, wholes: &wholes, held: false, strict, room };
         let ran = step.run(art, max, &mut used, copy_whole, None, false, 0);
         if !ran.complete() && strict {
