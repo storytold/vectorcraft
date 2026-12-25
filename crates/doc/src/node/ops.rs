@@ -882,9 +882,13 @@ impl Node {
                 });
                 craft_geom::union_opt(b, spec.spine.as_ref().and_then(|s| s.bounds()).map(|r| r.inflate(o, o)))
             }
-            NodeKind::Envelope { content, .. } => {
+            NodeKind::Envelope { content, kind, frame, options, .. } => {
                 let o = crate::live::max_outset_enveloped(content, symbols);
-                self.geometric(symbols).map(|b| b.inflate(o, o))
+                let b = match symbols {
+                    Some(symbols) => crate::live::envelope_drawn_bounds(content, kind, **frame, *options, symbols),
+                    None => self.geometric(None),
+                };
+                b.map(|b| b.inflate(o, o))
             }
             NodeKind::Repeat(r) if symbols.is_some_and(SymbolBoxes::measures_exact_geometry) => r.bounds_in_frame(symbols?, Affine::IDENTITY, true),
             NodeKind::Repeat(r) => {
