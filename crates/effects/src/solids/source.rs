@@ -49,6 +49,13 @@ pub(crate) fn image_refusal(label: &str) -> String {
     format!("{label} can't build a solid from an image: trace it first with Object › Image Trace › Make.")
 }
 
+/// [`image_refusal`] for an image in the art of the placed file `file`.
+fn placed_image_refusal(label: &str, file: &str) -> String {
+    format!(
+        "{label} can't build a solid from an image in the placed document \"{file}\": trace it first with Object › Image Trace › Make in that file."
+    )
+}
+
 /// The quads each side of a gradient mesh's patch is cut into for its pieces, as Expand cuts it.
 const MESH_SUBDIVISION: usize = 8;
 
@@ -243,7 +250,7 @@ fn resolve_with<'a>(doc: Option<&Document>, n: &'a Node, label: &str, every_fill
         return Ok(without_originals(n));
     }
     let unmounted = doc.is_some_and(|d| shows_placed_document(&d.symbol_boxes(), n));
-    let mut r = Resolver { host: doc, unmounted, mounted: None, label, every_fill, place, leaves: 0, work: 0, cuts: 0, shown: None };
+    let mut r = Resolver { host: doc, unmounted, mounted: None, label, every_fill, place, leaves: 0, work: 0, cuts: 0, shown: None, file: None };
     let children = r.content(n, 0);
     #[cfg(test)]
     WORK.with(|w| w.set(r.work));
@@ -307,6 +314,8 @@ struct Resolver<'a> {
     cuts: usize,
     /// Inside clipping groups, what their clipping paths show together.
     shown: Option<Shown>,
+    /// Inside the art of a placed document, the name of its file, for the refusal of an image there.
+    file: Option<String>,
 }
 
 /// The clipping paths around the art being listed, outermost first, with the box of what they
@@ -347,6 +356,14 @@ impl Resolver<'_> {
         format!("{} can't build solids from this art: its symbol instances, live objects and clipping groups hold too many objects", self.label)
     }
 
+    /// The error for an image in the art, which names the placed file that holds it.
+    fn no_images(&self) -> String {
+        match &self.file {
+            Some(file) => placed_image_refusal(self.label, file),
+            None => image_refusal(self.label),
+        }
+    }
+
     /// `f` run on the art of `c`. The effects of an object or group can move its art into a clip,
     /// so inside one with effects no image is left out for lying outside the clip ([`Self::shown`]).
     fn inside<T>(&mut self, c: &Node, f: impl FnOnce(&mut Self) -> Result<T, String>) -> Result<T, String> {
@@ -372,7 +389,7 @@ impl Resolver<'_> {
             return Ok(true);
         }
         if corners.iter().any(|p| !p.x.is_finite() || !p.y.is_finite()) {
-            return Err(image_refusal(self.label));
+            return Err(self.no_images());
         }
         let clips = shown.clips.clone();
         let mut left = PathData::single(SubPath::polyline(&corners, true));
@@ -467,7 +484,10 @@ impl Resolver<'_> {
                 if self.work.saturating_add(read.art.count_with_masks()) > MAX_WORK {
                     return Err(self.too_much_work());
                 }
-                self.evaluated(n, depth)
+                let outer = self.file.replace(p.link.name().to_string());
+                let art = self.evaluated(n, depth);
+                self.file = outer;
+                art
             }
             _ if n.clips() => {
                 let Some((first, rest)) = kids(n).split_first() else { return Ok(vec![]) };
@@ -531,7 +551,7 @@ impl Resolver<'_> {
                     changed = true;
                     continue;
                 }
-                return Err(image_refusal(self.label));
+                return Err(self.no_images());
             }
             if resolves(c) {
                 let kids = self.inside(c, |r| r.content(c, depth))?;

@@ -455,17 +455,18 @@ solids are ([Groups](#groups)), turned about one shared axis.
   as a group's do. Inside a clipping group, a group's geometry effects reshape its members before the clip cuts them.
 - A placed document builds from the art of its file inside its crop, with the symbols and patterns of that file, also
   where the document has others of the same names, and with the art of the files placed in that file. Expanding it
-  leaves the effect on a group of that art, which draws the same solids. A placed document whose file is missing, or
-  one nested in more files than drawing reads, is refused by name: relink or update it in the Links panel. So is a
-  group or an envelope that holds one, also where a clipping path hides it, unless it is hidden itself or is the
-  clipping path. Without a solid it draws as it does with no 3D effect. So does a linked file that the canvas has not
+  leaves the effect on a group of that art, which draws the same solids. A placed document whose file is missing is
+  refused by name: relink or update it in the Links panel. So is one nested in more files than drawing reads: place
+  fewer files inside one another. So is a group or an envelope that holds one, also where a clipping path hides it,
+  unless it is hidden itself or is the clipping path. Without a solid it draws as it does with no 3D effect. So does a linked file that the canvas has not
   read yet, as after opening a document that stores only its preview: the solid shows once the file is read, which a
   zoom past the preview's resolution or an export does. In Outline mode it shows its crossed box.
 - Art whose symbol instances, live objects and clipping groups take more than 262,144 objects to go through (counting
   hidden objects, and a symbol's art once for each instance that shows it) is refused. The art of a placed document
   counts before it is copied.
 - The objects stay live: editing the clipping path, the blend's keys, the mesh's points or the symbol reshapes the solid.
-- An image is refused, alone, in a group or in the art of a placed document: trace it first with Object › Image Trace › Make. The help page routes
+- An image is refused, alone, in a group or in the art of a placed document: trace it first with Object › Image Trace › Make.
+  The error for one in a placed document, alone or in a group, names the file to trace it in. The help page routes
   images to 3D through Image Trace ([Create 3D vector artwork](https://helpx.adobe.com/illustrator/desktop/special-effects-styles/create-3d-graphics/create-3d-vector-artwork.html)).
   A hidden image in a group is left out like any hidden member. An image in a clipping group is left out when its
   frame, as its transform places it, lies wholly outside the area that every clipping path around it fills together

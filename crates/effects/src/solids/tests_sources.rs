@@ -901,24 +901,36 @@ fn a_placed_document_past_the_work_limit_is_refused_before_its_art_is_copied() {
     }
 }
 
-/// A placed document whose art holds an image is refused with Image Trace named, and one whose file
-/// isn't read with the file named, alone, in a group and in an Intertwine. Each draws as without the
-/// effect.
+/// A placed document whose art holds an image is refused with that file and Image Trace named, also
+/// when another placed file shows it, and one whose file isn't read with the file named, alone, in a
+/// group and in an Intertwine. Each draws as without the effect.
 #[test]
 fn a_placed_document_with_an_image_or_no_file_is_refused_by_name() {
     let mut d = document();
     let pictured = Node::group(NodeId(0), vec![Arc::new(rect(0, 0.0, 0.0, 10.0, 10.0, 0.0)), Arc::new(image(0))]);
+    let (outer, inner) = (placement("solid-image-outer"), placement("solid-image-inner"));
+    place(&mut document(), &inner.within(&outer), 0, (Document::new(40.0, 30.0), pictured.clone()));
+    let mut file = Document::new(40.0, 30.0);
+    file.images.insert(inner.key.clone(), vectorcraft_doc::ImageBlob::new("application/json", inner.within(&outer).key.into_bytes()));
+    let holds = plain_group(0, vec![Node::new(NodeId(0), NodeKind::PlacedDocument(Box::new(inner)))]);
+    let nested = place(&mut d, &outer, 42, (file, holds));
     let pictured = place(&mut d, &placement("solid-image"), 42, (Document::new(40.0, 30.0), pictured));
     let missing = Node::new(NodeId(42), NodeKind::PlacedDocument(Box::new(placement("solid-missing"))));
-    let cases = [(pictured, "Object › Image Trace › Make"), (missing, "the placed document \"solid-missing.vectorcraft\": its file isn't read")];
-    for (placed, message) in cases {
+    let traced =
+        |file: &str| format!("an image in the placed document \"{file}.vectorcraft\": trace it first with Object › Image Trace › Make in that file.");
+    let cases = [
+        (pictured, traced("solid-image")),
+        (nested, traced("solid-image-inner")),
+        (missing, "the placed document \"solid-missing.vectorcraft\": its file isn't read".to_string()),
+    ];
+    for (placed, message) in &cases {
         let group = Node::group(NodeId(40), vec![Arc::new(rect(41, 0.0, 0.0, 10.0, 10.0, 0.0)), Arc::new(placed.clone())]);
         let woven = Node::new(NodeId(40), NodeKind::Intertwine { children: vec![Arc::new(placed.clone())] });
         for id in TYPES {
-            for n in [&placed, &group, &woven] {
+            for n in [placed, &group, &woven] {
                 let n = with(n.clone(), id, json!({}));
                 let err = validate_three_d_in(Some(&d), &n, id, &json!({})).unwrap_err();
-                assert!(err.contains(message), "{id}: {err}");
+                assert!(err.contains(message.as_str()), "{id}: {err}");
                 assert!(art(&d, &n, id).is_none(), "{id}");
             }
         }
