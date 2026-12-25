@@ -2859,6 +2859,24 @@ fn collect_named_and_nominal_shapes(
     Ok(nominal)
 }
 
+/// Reports a `glyph:` artboard whose outline does not fit with `margin` on each side. One that is empty or not ready for
+/// export passes, since it can be finished later.
+pub(crate) fn check_named_margins(doc: &Document, baseline: u16, margin: u16) -> Result<(), String> {
+    if named_glyph_artboards(doc)?.is_empty() {
+        return Ok(());
+    }
+    let doc = &*doc.without_edit_modes();
+    let ArtboardMapping { named_boards, .. } = map_artboards(doc, "", baseline, true, OutlineUse::Preview, &Features::default())?;
+    let boards: Vec<_> = named_boards.iter().map(|(name, rect, matrix)| (name.as_str(), *rect, *matrix)).collect();
+    for (name, paths) in collect_glyph_shapes(doc, &boards, |_| false, false)? {
+        let Ok(outline) = resolved_fill(name, &paths) else { continue };
+        if !outline.is_empty() && crate::font_design::has_fill(&outline).unwrap_or(false) {
+            crate::font_spacing::spacing_from_visible(&outline, &outline, margin).map_err(|error| format!("{error}\n{name}"))?;
+        }
+    }
+    Ok(())
+}
+
 /// The box that takes the place of a glyph that is not drawn yet on the artboard `rect`, in font units: about as high as
 /// a capital letter, in the middle of the glyph's advance.
 fn stand_in(rect: craft_geom::Rect, baseline: i16) -> BezPath {

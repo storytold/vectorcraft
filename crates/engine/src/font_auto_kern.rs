@@ -197,6 +197,8 @@ impl Font {
         if mapped.is_empty() {
             return Ok(Self { letters, kerned: Vec::new(), italic_angle: features.italic_angle });
         }
+        // The kerning reads no named glyph, but the margin is saved for them too.
+        crate::font_export::check_named_margins(doc, settings.baseline, settings.margin)?;
         // An artboard without artwork has nothing to kern yet, and neither has a glyph composed of one.
         let recipes = crate::font_components::sources_by_target(&features.components)?;
         let drawn: String = mapped.chars().filter(|&ch| is_drawn(ch, &letters, &recipes)).collect();
@@ -235,7 +237,7 @@ fn takes_kerning(ch: char) -> bool {
     !grid
         && !private
         && ch != '_'
-        && !vectorcraft_text::retype::is_nonspacing_mark(ch)
+        && !vectorcraft_text::retype::is_combining_mark(ch)
         && !vectorcraft_text::char_is_rtl(ch.encode_utf8(&mut [0; 4]), None, 0)
 }
 
@@ -599,6 +601,41 @@ mod tests {
             let error = session.execute(COMMAND, &json!({"family": "Proof", "margin": 500})).unwrap_err().to_string();
             assert!(error.contains(message), "{error}");
             assert_eq!(saved(&session), Value::Null);
+        }
+    }
+
+    #[test]
+    fn a_named_glyph_beside_mapped_ones_must_take_the_margin() {
+        let bar: &[(f64, f64)] = &[(-7450., 100.), (8050., 100.), (8050., 800.), (-7450., 800.)];
+        let glyphs = session(&[('A', TRIANGLE), ('V', WEDGE), ('B', bar), ('C', &[])]);
+        let mut doc = (*glyphs.active().unwrap().doc).clone();
+        doc.artboards[2].name = "glyph:bar".into();
+        doc.artboards[3].name = "glyph:sketch".into();
+        let mut open = BezPath::new();
+        open.move_to((2200., 100.));
+        open.line_to((2600., 100.));
+        open.line_to((2400., 800.));
+        let layer = doc.layers[0].id;
+        let node = Node::path(doc.alloc_id(), PathData::from_bezpath(&open), Appearance::default_art());
+        doc.insert(Some(layer), 0, node).unwrap();
+        let mut session = Session::new();
+        session.add_document(doc, None);
+        let error = session.execute(COMMAND, &json!({"family": "Proof", "margin": 500})).unwrap_err().to_string();
+        assert!(error.contains("16,000-unit advance.\nbar"), "{error}");
+        assert_eq!(saved(&session), Value::Null);
+
+        // The bar fits with a smaller margin, and the open path on the other artboard can be closed later.
+        run(&mut session, json!({"family": "Proof", "margin": 60}));
+        assert!(kern_of(&session, "AV").is_some());
+    }
+
+    #[test]
+    fn a_combining_mark_with_a_width_gets_no_pairs() {
+        // U+0903 is a spacing mark. It has the shape of the letter U+092A, which is kerned.
+        let mut session = session(&[('\u{915}', TRIANGLE), ('\u{92a}', WEDGE), ('\u{903}', WEDGE)]);
+        run(&mut session, json!({"family": "Proof"}));
+        for (pair, is_kerned) in [("\u{915}\u{92a}", true), ("\u{92a}\u{915}", true), ("\u{915}\u{903}", false), ("\u{903}\u{915}", false)] {
+            assert_eq!(kern_of(&session, pair).is_some(), is_kerned, "{}", pair.escape_unicode());
         }
     }
 
