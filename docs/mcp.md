@@ -6451,12 +6451,13 @@ through `$`:
   `Stale text font`. Each read of a member that gives a range gives a new object, so setting one range's `length`
   leaves the others as they are. `add` without a relative object inserts after the collection's last item, and
   `addBefore` before its first; with one, a text range or the text frame of the same frame, `PLACEBEFORE` and
-  `PLACEATBEGINNING` insert at its start and `PLACEAFTER`, `PLACEATEND` or no location at its end. An added word is
+  `PLACEATBEGINNING` insert at its start and `PLACEAFTER`, `PLACEATEND` or no location at its end. The relative object
+  can also be an insertion point of that frame, and every location is then the point itself. An added word is
   kept apart from the characters next to it by a space, and an added paragraph by a paragraph break; adding an empty
   string runs no command. `changeCaseTo` runs `type.changeCase` on the range's characters; the words and sentences
   around them decide the capitals of title and sentence case, and a range it leaves as it is makes no undo step.
   `duplicate` and `move` put the range's text, with its character and paragraph attributes and its ruby, before or after
-  a text range or a text frame of the same document, the locations meaning what they mean for `add`, with no space or
+  a text range, a text frame or an insertion point of the same document, the locations meaning what they mean for `add`, with no space or
   paragraph break added. Ruby goes with the text only when the range holds all the characters it is over; the text of a
   range that holds some of them is put there without it. `duplicate` without a relative object puts the copy directly
   after the range. Both return the
@@ -6625,8 +6626,8 @@ through `$`:
   when a paragraph break ends that frame there, or the first frame at the start of the story. When the break ends the
   story's text, the text goes past a hidden or locked frame into the empty one after it as text added there does
   (below). `add` and `addBefore` on
-  its `characters`, `words` and `paragraphs` insert text as on a frame's; `relativeObject` is then a text range of the story, or a frame of it or
-  text of that frame. Text added where one frame's text ends and the next one's starts goes into the first of the two,
+  its `characters`, `words` and `paragraphs` insert text as on a frame's; `relativeObject` is then a text range or an insertion point of the story, or a frame of it or
+  text or an insertion point of that frame. Text added where one frame's text ends and the next one's starts goes into the first of the two,
   or into the second after a paragraph break, and takes the character attributes of the character before it. When
   the break ends the story's text and its frame is hidden or locked, text goes into the empty frame that follows if
   that frame can be edited (it is not hidden or locked, in a hidden or locked layer or group, or on a locked artboard)
