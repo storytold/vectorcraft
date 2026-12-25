@@ -792,10 +792,11 @@ pub fn release(n: &mut Node) {
 }
 
 /// The bounds of `n` mapped by `hi`: paths by their mapped curves, symbol instances by the corners
-/// of the box their art is drawn in ([`Node::projected_corners`]), or of [`Node::geometric_bounds`]
-/// when their projection puts part of that box behind the viewer, other objects by their boxes'
-/// corners. The content of an envelope does not count. `None` when part of `n` maps beyond the
-/// horizon.
+/// of the box their art is drawn in ([`Node::projected_corners`]), other objects by their boxes'
+/// corners with the instances in them measured the same way. Where their projection puts part of
+/// that box behind the viewer, or `hi` maps part of it beyond the horizon, the corners of
+/// [`Node::geometric_bounds`] stand in for it. The content of an envelope does not count. `None`
+/// when a path or one of those corners maps beyond the horizon.
 fn mapped_bounds(n: &Node, hi: &Homography, symbols: &SymbolBoxes) -> Option<Rect> {
     let mut acc: Option<Rect> = None;
     let mut ok = true;
@@ -814,19 +815,25 @@ fn mapped_bounds(n: &Node, hi: &Homography, symbols: &SymbolBoxes) -> Option<Rec
         }
         NodeKind::Layer { .. } | NodeKind::Group { .. } | NodeKind::Compound { .. } | NodeKind::Blend { .. } => {}
         NodeKind::SymbolInstance { .. } => {
+            let mapped = |corners: [Point; 4]| {
+                let [p, q, r, s] = corners.map(|corner| hi.apply(corner));
+                Some(Rect::from_points(p?, q?).union(Rect::from_points(r?, s?)))
+            };
             let square = || c.geometric_bounds().map(|b| [(b.x0, b.y0), (b.x1, b.y0), (b.x1, b.y1), (b.x0, b.y1)].map(Point::from));
-            for q in c.projected_corners(symbols).or_else(square).into_iter().flatten() {
-                match hi.apply(q) {
-                    Some(v) => acc = craft_geom::union_opt(acc, Some(Rect::from_points(v, v))),
-                    None => ok = false,
-                }
+            match c.projected_corners(symbols).and_then(mapped).or_else(|| square().and_then(mapped)) {
+                Some(b) => acc = craft_geom::union_opt(acc, Some(b)),
+                None => ok = false,
             }
         }
-        _ => match super::bounds_in_perspective(c, symbols).map(|b| hi.map_rect_bbox(b)) {
-            Some(Some(b)) => acc = craft_geom::union_opt(acc, Some(b)),
-            Some(None) => ok = false,
-            None => {}
-        },
+        _ => {
+            let before_horizon = || hi.map_rect_bbox(super::bounds_before_horizon(c, symbols, hi)?);
+            let by_squares = || hi.map_rect_bbox(c.geometric_bounds()?);
+            match super::bounds_in_perspective(c, symbols).map(|b| hi.map_rect_bbox(b).or_else(before_horizon).or_else(by_squares)) {
+                Some(Some(b)) => acc = craft_geom::union_opt(acc, Some(b)),
+                Some(None) => ok = false,
+                None => {}
+            }
+        }
     });
     if ok { acc } else { None }
 }
@@ -1497,6 +1504,44 @@ mod tests {
             for (a, b) in [(got.x0, want.x0), (got.y0, want.y0), (got.x1, want.x1), (got.y1, want.y1)] {
                 assert!((a - b).abs() < 1e-6, "{xf:?}: {got:?}, not {want:?}");
             }
+        }
+    }
+
+    /// A symbol instance whose art reaches past the horizon of its plane keeps a perspective box: the box
+    /// of the 20 pt square that an instance without art has. So does a repeat of one, and an instance beside
+    /// it in the repeat still counts by its art.
+    #[test]
+    fn plane_bounds_keep_an_instance_whose_art_reaches_past_the_horizon() {
+        let (mut d, _) = doc_with_rect();
+        let layer = d.layers[0].id;
+        for (name, art) in [("Long", Rect::new(-1e5, -10.0, 1e5, 10.0)), ("Beside", Rect::new(20.0, 10.0, 40.0, 30.0))] {
+            let art = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(art), vectorcraft_doc::Appearance::default_art());
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: name.into(), art: std::sync::Arc::new(art) });
+        }
+        grid(2).store(&mut d);
+        let g = PerspectiveGrid::current(&d);
+        let hi = g.homography_at(Plane::Left, 0.0).unwrap().inverse().unwrap();
+        assert!([-1e5, 1e5].iter().any(|x| hi.apply(Point::new(150.0 + x, 150.0)).is_none()), "the art reaches past the horizon");
+        for (repeated, beside) in [(false, false), (true, false), (true, true)] {
+            let [long, none] = ["Long", "None"].map(|symbol| {
+                let instance =
+                    |id, symbol: &str| Node::new(id, NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::translate((150.0, 150.0)) });
+                let mut n = instance(d.alloc_id(), symbol);
+                if repeated {
+                    let kind = vectorcraft_doc::RepeatKind::Mirror { angle: 90.0, center: Point::new(150.0, 150.0) };
+                    let mut source = vec![std::sync::Arc::new(n)];
+                    if beside {
+                        source.push(std::sync::Arc::new(instance(d.alloc_id(), "Beside")));
+                    }
+                    n = Node::new(d.alloc_id(), NodeKind::Repeat(vectorcraft_doc::RepeatSpec { kind, source }));
+                }
+                set_attachment(&mut n, Plane::Left, 0.0);
+                let id = n.id;
+                d.insert(Some(layer), 0, n).unwrap();
+                id
+            });
+            let want = g.plane_bounds(&d, &[none]).expect("the square is before the horizon");
+            assert_eq!(g.plane_bounds(&d, &[long]), Some(want), "repeated: {repeated}, beside another: {beside}");
         }
     }
 

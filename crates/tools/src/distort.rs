@@ -87,8 +87,24 @@ fn projects_finitely(n: &Node, h: &Homography) -> bool {
 /// its art from `symbols`, or as [`Node::geometric_bounds`] measures it when its projection puts part
 /// of its art behind the viewer.
 pub fn bounds_in_perspective(n: &Node, symbols: &SymbolBoxes) -> Option<Rect> {
+    bounds_without_art(n, symbols, &|c| is_behind(c, symbols))
+}
+
+/// [`bounds_in_perspective`] that also measures an instance as [`Node::geometric_bounds`] does when `h`
+/// maps part of its art beyond the horizon.
+fn bounds_before_horizon(n: &Node, symbols: &SymbolBoxes, h: &Homography) -> Option<Rect> {
+    let is_past = |c: &Node| {
+        matches!(c.kind, NodeKind::SymbolInstance { .. })
+            && c.projected_corners(symbols).is_none_or(|corners| corners.into_iter().any(|p| h.apply(p).is_none()))
+    };
+    bounds_without_art(n, symbols, &is_past)
+}
+
+/// The geometric bounds of `n` with each symbol instance in it measured by its art from `symbols`, or as
+/// [`Node::geometric_bounds`] measures it where `left_out` holds for it.
+fn bounds_without_art(n: &Node, symbols: &SymbolBoxes, left_out: &dyn Fn(&Node) -> bool) -> Option<Rect> {
     let mut any = false;
-    n.walk(&mut |c| any |= is_behind(c, symbols));
+    n.walk(&mut |c| any |= left_out(c));
     if !any {
         return n.geometric_bounds_with(symbols);
     }
@@ -99,7 +115,7 @@ pub fn bounds_in_perspective(n: &Node, symbols: &SymbolBoxes) -> Option<Rect> {
         missing.push('?');
     }
     let mut n = n.clone();
-    without_art_behind(&mut n, symbols, &missing);
+    leave_out_art(&mut n, left_out, &missing);
     n.geometric_bounds_with(symbols)
 }
 
@@ -108,17 +124,17 @@ fn is_behind(n: &Node, symbols: &SymbolBoxes) -> bool {
     matches!(n.kind, NodeKind::SymbolInstance { .. }) && n.projection().is_some() && n.projected_corners(symbols).is_none()
 }
 
-/// Makes the instances in `n` that are behind the viewer ([`is_behind`]) instances of the symbol
-/// `missing`. They keep the name that a Repeater's template finds them by.
-fn without_art_behind(n: &mut Node, symbols: &SymbolBoxes, missing: &str) {
-    if is_behind(n, symbols) {
+/// Makes the symbol instances in `n` that `left_out` holds for instances of the symbol `missing`. They
+/// keep the name that a Repeater's template finds them by.
+fn leave_out_art(n: &mut Node, left_out: &dyn Fn(&Node) -> bool, missing: &str) {
+    if left_out(n) {
         n.name = vectorcraft_doc::repeater_template::template_name(n).map(str::to_string);
         if let NodeKind::SymbolInstance { symbol, .. } = &mut n.kind {
             *symbol = missing.into();
         }
     }
     for c in n.children_mut().into_iter().flatten() {
-        without_art_behind(Arc::make_mut(c), symbols, missing);
+        leave_out_art(Arc::make_mut(c), left_out, missing);
     }
 }
 
