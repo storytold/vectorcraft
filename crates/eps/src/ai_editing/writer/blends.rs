@@ -183,8 +183,7 @@ impl Writer<'_> {
         // Between a group and an object it doesn't blend with member by member (a clipping group and
         // a path), a step can be a copy of the group painted with fills and strokes of its own. They
         // are written as art among the members of the group, so the reader compares the steps with
-        // that art: it looks for a fill of a step on the group itself, and keeps the drawn steps of
-        // a blend with one there.
+        // that art.
         let paint = steps.iter().map(|s| paint_objects_in(self.doc, s)).fold(0, usize::saturating_add);
         let mut painted = || steps.iter_mut().all(|s| vectorcraft_effects::paint_groups(Some(self.doc), Arc::make_mut(s)));
         if paint > 0 && !(self.has_room(paint) && painted()) {
@@ -196,6 +195,12 @@ impl Writer<'_> {
         let mut budget = self.blend_budget;
         let read = blend_reads(keys, &ids, part.as_ref(), &record, &drawn, &mut budget)?;
         if read != written {
+            return None;
+        }
+        // The reader lays out a group's own fill on the group, which matches no fill drawn as art in
+        // it, whichever way the step is turned. It then takes the orientation from the steps'
+        // centers, which are the same for both but for rounding.
+        if paint > 0 && !crate::import::blend_lays_turned(keys, &read, &drawn) {
             return None;
         }
         // The reader matches the contours anew, so a blend that keeps other matches is written

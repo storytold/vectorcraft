@@ -35,6 +35,7 @@ use std::io::Read as _;
 use super::lex::find;
 use crate::ps;
 
+pub(crate) use blend::blend_lays_turned;
 #[cfg(any(test, feature = "work-count"))]
 pub use blend::blend_work;
 pub(crate) use blend::{DRAWN as BLEND_DRAWN, MAX_KEY_SLOTS, MAX_TYPED_BLENDS, TypedBlends, holds_type, texts_in, type_as_read, wrapped_around};

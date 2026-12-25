@@ -23747,8 +23747,8 @@ fn blends_write_the_same_bytes_again() {
 /// subpaths, a compound path key with a member of two subpaths (which the editing copy writes
 /// otherwise); a clipping group key that clips by a group; clipping group keys of which one
 /// clipping path is filled and the other has a fill of no paint; a clipping group and a path,
-/// with a step that has the clipping group with the path's fill (with no such step, or each in a
-/// group, they come back live); a hidden key; a key holding a blend; keys with gradient fills
+/// each alone or in a group, with a step that has the clipping group with the path's fill (with no
+/// such step, they come back live); a hidden key; a key holding a blend; keys with gradient fills
 /// (whose steps the reader can't compare); more than 62 keys; a spine of two parts; and step counts
 /// on the edge of rounding (Smooth Color of one color with
 /// edges four and a half key widths apart, Specified Distance of two and a half steps, and 0.03 pt
@@ -24091,10 +24091,8 @@ fn blends_the_reader_cant_read_are_written_as_their_steps() {
                 blend_of(doc, keys, BlendSpec { spacing: BlendSpacing::Steps(3), ..BlendSpec::default() })
             }),
         ),
-        // A group holding a clipping group and a group holding a path: the first step holds the
-        // clipping group with the path's fill, drawn as art in it.
         (
-            "live",
+            "a group holding a clipping group and a group holding a path, whose first step holds the clipping group with the path's fill",
             Box::new(|doc: &mut Document| {
                 let keys = window_and_square(doc).map(|n| Arc::new(Node::group(doc.alloc_id(), vec![n]))).into();
                 blend_of(doc, keys, BlendSpec { spacing: BlendSpacing::Steps(3), ..BlendSpec::default() })
@@ -24232,15 +24230,17 @@ fn with_own(mut n: Node, change: impl FnOnce(&mut Node)) -> Node {
     n
 }
 
-/// Three steps between a clipping group on the left and a square with paint `look`, each in a group
-/// of its own when `grouped`. The first step is the clipping group with the square's paint as its
-/// own. What the clipping group clips has a fill and no stroke row.
-fn blend_with_a_painted_step(doc: &mut Document, look: &Appearance, grouped: bool) -> Node {
+/// Three steps between a clipping group on the left, with fills and strokes `own` of its own, and a
+/// square with paint `look`, each in a group of its own when `grouped`. The first step is the
+/// clipping group with the square's paint as its own. What the clipping group clips has a fill and
+/// no stroke row.
+fn blend_with_a_painted_step(doc: &mut Document, own: &[AppearanceItem], look: &Appearance, grouped: bool) -> Node {
     let mut clip = clipping(doc, shapes::rectangle(Rect::new(20.0, 20.0, 40.0, 40.0)));
     clip.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
     let red = Appearance { items: vec![AppearanceItem::Fill(FillLayer::new(solid(Color::rgb(1.0, 0.0, 0.0))))], ..Appearance::default() };
     let inside = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(15.0, 15.0, 45.0, 45.0)), red);
-    let window = group(doc, vec![clip, inside], true);
+    let mut window = group(doc, vec![clip, inside], true);
+    window.appearance = Appearance { items: own.to_vec(), ..Appearance::default() }.into();
     let square = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(120.0, 20.0, 140.0, 40.0)), look.clone());
     let mut keys = vec![Arc::new(window), Arc::new(square)];
     if grouped {
@@ -24251,26 +24251,36 @@ fn blend_with_a_painted_step(doc: &mut Document, look: &Appearance, grouped: boo
 
 /// The fill and stroke that a step of a blend between a clipping group and a path has of its own are
 /// written as art in the clipping group, so the steps draw as on the canvas: a fill, a stroke, both,
-/// and two fills of which one is at half opacity in Multiply. That holds on a layer, in a symbol and
-/// in an opacity mask, and on a layer with each key in a group. On a layer with the keys in no group,
-/// the blend comes back live when its step has a stroke alone.
+/// and two fills of which one is at half opacity in Multiply (the step has both when the clipping
+/// group has two fills of no paint, else the top one). That holds on a layer, in a symbol and in an
+/// opacity mask, and on a layer with each key in a group. On a layer, the blend comes back live when
+/// its step has a stroke alone.
 #[test]
 fn a_step_that_is_a_clipping_group_keeps_the_fill_and_stroke_of_its_own() {
     let yellow = || Color::rgb(1.0, 1.0, 0.0);
     let stroke = |c: Color| AppearanceItem::Stroke(StrokeLayer::new(solid(c), 12.0));
     let half = FillLayer { opacity: 0.5, blend: BlendMode::Multiply, ..FillLayer::new(solid(Color::rgb(0.0, 1.0, 1.0))) };
     let rows = |items: Vec<AppearanceItem>| Appearance { items, ..Appearance::default() };
+    let two = rows(vec![AppearanceItem::Fill(FillLayer::new(solid(yellow()))), AppearanceItem::Fill(half)]);
+    let unpainted = || AppearanceItem::Fill(FillLayer::new(Paint::None));
+    // The rows of the clipping group, the paint of the square, the rows of the step that paint, and
+    // whether the blend comes back live.
     let looks = [
-        ("fill", Appearance::basic(solid(yellow()), Paint::None, 0.0), false),
-        ("stroke", rows(vec![stroke(yellow())]), true),
-        ("fill and stroke", Appearance::basic(solid(yellow()), solid(Color::rgb(0.0, 0.0, 1.0)), 12.0), false),
-        ("two fills", rows(vec![AppearanceItem::Fill(FillLayer::new(solid(yellow()))), AppearanceItem::Fill(half)]), false),
+        ("fill", vec![], Appearance::basic(solid(yellow()), Paint::None, 0.0), 1, false),
+        ("stroke", vec![], rows(vec![stroke(yellow())]), 1, true),
+        ("fill and stroke", vec![], Appearance::basic(solid(yellow()), solid(Color::rgb(0.0, 0.0, 1.0)), 12.0), 2, false),
+        ("the top one of two fills", vec![], two.clone(), 1, false),
+        ("two fills", vec![unpainted(), unpainted()], two, 2, false),
     ];
-    for (what, look, live) in &looks {
+    for (what, own, look, painted, live) in &looks {
         for (context, grouped) in [("layer", false), ("layer", true), ("symbol", false), ("opacity mask", false)] {
             let what = format!("{what} on a {context}, grouped {grouped}");
             let mut doc = Document::new(400.0, 200.0);
-            let blend = blend_with_a_painted_step(&mut doc, look, grouped);
+            let blend = blend_with_a_painted_step(&mut doc, own, look, grouped);
+            let steps = vectorcraft_effects::expand_live_deep(Some(&doc), &blend);
+            let first = &steps.children().unwrap()[1];
+            let step = if grouped { &first.children().unwrap()[0] } else { first };
+            assert_eq!(step.appearance.items.iter().filter(|i| vectorcraft_effects::paints(i)).count(), *painted, "{what}");
             let n = match context {
                 "symbol" => {
                     doc.symbols.push(Symbol { dynamic: false, name: "Fade".into(), art: Arc::new(blend) });
@@ -24286,10 +24296,42 @@ fn a_step_that_is_a_clipping_group_keeps_the_fill_and_stroke_of_its_own() {
             put(&mut doc, n);
             let back = read_back(&doc);
             assert_eq!(drawn_apart(&doc, &back), 0, "{what}");
-            if context == "layer" && !grouped {
+            if context == "layer" {
                 let first = &back.layers[0].children().unwrap()[0];
                 assert_eq!(matches!(first.kind, NodeKind::Blend { .. }), *live, "{what}: {:?}", first.kind);
             }
+        }
+    }
+}
+
+/// On a curved spine, a blend whose first step holds a clipping group with a fill of its own, drawn
+/// as art in it, is written as its steps with a warning: the reader can't tell from them which way
+/// they are turned. One whose step has a stroke alone comes back live, turned as it was. Both draw as
+/// on the canvas.
+#[test]
+fn a_blend_with_a_painted_step_on_a_curved_spine_opens_turned_as_drawn() {
+    let yellow = || solid(Color::rgb(1.0, 1.0, 0.0));
+    let stroke = Appearance { items: vec![AppearanceItem::Stroke(StrokeLayer::new(yellow(), 6.0))], ..Appearance::default() };
+    let curve = PathData::from_bezpath(&kurbo::BezPath::from_vec(vec![
+        kurbo::PathEl::MoveTo((30.0, 30.0).into()),
+        kurbo::PathEl::CurveTo((60.0, 110.0).into(), (100.0, 110.0).into(), (130.0, 30.0).into()),
+    ]));
+    for (what, look, live) in [("fill", Appearance::basic(yellow(), Paint::None, 0.0), false), ("stroke", stroke, true)] {
+        for orientation in [BlendOrientation::AlignToPage, BlendOrientation::AlignToPath] {
+            let what = format!("{what}, {orientation:?}");
+            let mut doc = Document::new(400.0, 200.0);
+            let mut n = blend_with_a_painted_step(&mut doc, &[], &look, true);
+            let NodeKind::Blend { spec, .. } = &mut n.kind else { panic!("a blend") };
+            (spec.spacing, spec.spine, spec.orientation) = (BlendSpacing::Steps(2), Some(curve.clone()), orientation);
+            put(&mut doc, n);
+            let out = export_ai_editing(&doc, &opts()).unwrap();
+            assert_eq!(out.warnings.iter().any(|w| w == writer::BLENDS), !live, "{what}: {:?}", out.warnings);
+            let back = read_back(&doc);
+            let blends = blends_in(&back);
+            let read: Vec<BlendOrientation> =
+                blends.iter().filter_map(|b| if let NodeKind::Blend { spec, .. } = &b.kind { Some(spec.orientation) } else { None }).collect();
+            assert_eq!(read, if live { vec![orientation] } else { vec![] }, "{what}");
+            assert_eq!(drawn_apart(&doc, &back), 0, "{what}");
         }
     }
 }
@@ -24301,7 +24343,7 @@ fn a_step_that_is_a_clipping_group_keeps_the_fill_and_stroke_of_its_own() {
 fn the_paint_of_a_blends_steps_counts_toward_the_object_limit() {
     let mut doc = Document::new(400.0, 200.0);
     let look = Appearance::basic(solid(Color::rgb(1.0, 1.0, 0.0)), Paint::None, 0.0);
-    let n = blend_with_a_painted_step(&mut doc, &look, false);
+    let n = blend_with_a_painted_step(&mut doc, &[], &look, false);
     put(&mut doc, n);
     let limited = |out: &AiEditingOutput| out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT);
     let all = export_ai_editing(&doc, &opts()).unwrap();
