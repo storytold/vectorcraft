@@ -944,8 +944,9 @@ impl<'a> Reader<'a> {
         if hidden {
             self.hidden_ids.insert(fill.id);
         }
-        // How deep what the fill holds is: the container that `n` clips is one under the open frames, and the fill is in it.
-        let inside = self.nesting() + 3;
+        // How deep what the fill holds is at most: the container that `n` clips is one under the open frames, or two for
+        // a mask's art, and the fill is in it.
+        let inside = self.nesting() + 4;
         // A compound clipping path's subpaths: copies with ids of their own, linked to the same swatches, that don't clip.
         for c in fill.children_mut().into_iter().flatten() {
             let mut copy = self.doc.reid(c);
@@ -1010,8 +1011,9 @@ impl<'a> Reader<'a> {
     /// of warped type that those of `read` have, and the objects of opacity masks in `copy` the looks kept for
     /// those of `read` ([`Reader::masked_looks`]). A look's copy has ids of its own too. An object whose look has
     /// no room for a copy comes in as that look in `copy`, and the note on drawn looks counts it. So does `copy`
-    /// itself only where it is all of a mask's art (`whole`). `copy` goes at least `depth` deep in the document: an
-    /// object whose look would go past the depth limit there stays, with no look kept.
+    /// itself only where it is all of a mask's art (`whole`). `copy` goes `depth` deep in the document, or less: an
+    /// object whose look would go past the depth limit there stays, with no look kept, as one does whose place takes
+    /// no other. What those draw apart from their looks isn't counted.
     pub(super) fn copy_slots(&mut self, read: &Node, copy: &mut Node, whole: bool, depth: usize) {
         let mut drawn = self.copy_masked_looks(read, copy);
         if holds_text_slot(read, 0) || masks_with_text_slot(read, 0) {
@@ -1020,8 +1022,8 @@ impl<'a> Reader<'a> {
         self.drawn_looks += put_looks_in(copy, whole, &mut drawn, depth);
     }
 
-    /// [`Self::copy_slots`] for the text slots of `copy`.
-    fn copy_type(&mut self, read: &Node, copy: &Node, depth: usize) {
+    /// [`Self::copy_slots`] for the text slots of `copy`, which goes `level` deep in the document.
+    fn copy_type(&mut self, read: &Node, copy: &Node, level: usize) {
         fn copied<T: Clone>(of: &mut HashMap<NodeId, T>, from: NodeId, to: NodeId) {
             if let Some(v) = of.get(&from).cloned() {
                 of.insert(to, v);
@@ -1061,12 +1063,14 @@ impl<'a> Reader<'a> {
         let looks = ids.iter().filter_map(|(from, copies)| Some((*self.warped_slots.get(from)?, copies)));
         let mut warped: Vec<(usize, NodeId)> = looks.flat_map(|(at, copies)| copies.iter().map(move |to| (at, *to))).collect();
         warped.sort_unstable();
+        // No slot is deeper than the deepest object of the copy, which the looks put in here are checked for.
+        let slot_level = if warped.is_empty() { level } else { level + depth(copy) - 1 };
         for (at, slot) in warped {
             let Some(read) = self.warped_type.get(at).map(|w| w.look.clone()).filter(|_| self.warped_type.len() < MAX_NODES) else { continue };
             let mut look = self.doc.reid(&read);
             self.reid_masks(&mut look, 0);
             let mut drawn = self.copy_masked_looks(&read, &look);
-            self.drawn_looks += put_looks_in(&mut look, false, &mut drawn, depth);
+            self.drawn_looks += put_looks_in(&mut look, false, &mut drawn, slot_level);
             self.warped_slots.insert(slot, self.warped_type.len());
             self.warped_type.push(WarpedLook { slot, look, left_out: None });
         }
