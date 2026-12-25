@@ -427,14 +427,15 @@ private editing data. VectorCraft:
   type bound to text variables, the linked images bound to image variables and the graphs written with their data
   bound to graph variables. Type, a linked image or a graph with Crop Marks is written in a group with its marks: the
   group is bound to the visibility variables, and the object in it to the others. Bindings to type written as
-  outlines and to graphs written as their art, graph values, values that don't fit their variable, linked files that
+  outlines and to graphs written as their art, graph values without rows or series, values that don't fit their variable, linked files that
   aren't absolute paths, the path `/` alone and paths from the root whose first part starts like a drive (`/C:`),
   drive and network paths with white space at either end, values of variables whose names have a colon, and a data
   set shown that isn't one of the data sets written are left out, with a
   warning, as are variables and data sets whose names are empty, repeated, longer than 255 characters or start or
   end with white space, variables past 256, data sets past 1,000, bindings past 100,000 or to objects whose XML ids are
-  longer than 255 characters, values past 200,000 text lines and values in all, and names and values past
-  8,388,608 bytes in all ([variables](https://helpx.adobe.com/illustrator/desktop/automate-visualize-data/automate-actions/work-with-variables.html)).
+  longer than 255 characters, values past 200,000 text lines and values in all, names and values past
+  8,388,608 bytes in all, and graph values of more than 10,000 rows, 256 series or 262,144 bytes, or past
+  300,000 XML nodes or 8,388,608 bytes in all ([variables](https://helpx.adobe.com/illustrator/desktop/automate-visualize-data/automate-actions/work-with-variables.html)).
 - **Writes** a PDF-compatible `.ai` whose editing copy has the form of version 14 (Save As › `ai` › Version:
   PDF-compatible (version 14), `aiVersion: "14"`; scripts name it `Compatibility.ILLUSTRATOR14`, one of the versions the
   [scripting constants](https://ai-scripting.docsforadobe.dev/jsobjref/scripting-constants/) list, and an older version
@@ -655,7 +656,7 @@ An object in a pattern's art or in a brush's art takes the file's art styles in 
 
 A one-, two- or three-point perspective grid in the editing data opens as the document's perspective grid, shown or hidden as in the file, and the objects the file puts on its planes are attached to those planes at their depths. Type and symbols on a plane open once, as outlines on that plane. The document's grid has one opacity, so the left wall's is used, and the grid's unit is not read. A plane moved behind the viewer stays in its first place, and the objects there are on no plane. A grid with values it can't be drawn with is left out, and so is the grid of a file that opens from its PDF part alone.
 
-Names in the editing data that aren't UTF-8 (layers, objects, artboards, colors, gradients, patterns, graphic styles, swatches, brushes, symbols, variables and data sets) are read as Windows-1252 unless `legacyNameEncoding` (`convert --legacy-name-encoding`) picks `macintosh`, `windows-949`, `shift_jis`, `gbk` or `big5`; the open result's warnings list the first three such names as read and count the rest. The text values of data sets are read in the same encoding.
+Names in the editing data that aren't UTF-8 (layers, objects, artboards, colors, gradients, patterns, graphic styles, swatches, brushes, symbols, variables and data sets) are read as Windows-1252 unless `legacyNameEncoding` (`convert --legacy-name-encoding`) picks `macintosh`, `windows-949`, `shift_jis`, `gbk` or `big5`; the open result's warnings list the first three such names as read and count the rest. The text values and graph labels of data sets are read in the same encoding.
 
 Gradient meshes in the editing data keep each point's own color where a patch's corners differ in color model. A mesh whose patches give a point they share different colors or opacities (more than half an 8-bit step apart, or in different color models) opens as a group of its patches, each with its own, with a warning; one of more than 16,384 patches is not read, as with patches that don't meet. In a symbol's art, a gradient mesh's corners and an envelope's grid are read in the space an image's matrix is read in there, and an envelope's contents in its dictionary in the canvas's space with y down. In a file without a template box such a mesh or grid is not read, and its symbol's instances open as the page draws them, as with an image there. An envelope in a symbol's art whose grid and contents are in the symbol's own space, as earlier VectorCraft builds wrote them, opens as the art it draws.
 

@@ -76,6 +76,7 @@ pub(crate) use expand::{
     expanded_clip_group, expanded_for_measuring, expanded_with_placed_frames, max_char_reach, max_outset, max_outset_enveloped, max_outset_turned,
     placement_counts_anchors, placement_size, warp_image_pieces,
 };
+pub use expand::{fits_generation, fits_placement_work};
 #[cfg(test)]
 use mesh::grid_eval;
 pub use mesh::{
@@ -1748,7 +1749,7 @@ mod tests {
         n.set_image_corners([(0.0, 0.0), (400.0, 30.0), (380.0, 300.0), (20.0, 200.0)].map(Point::from)).unwrap();
         // With 4 cells the overlap is less than 2% of a side.
         for cells in [4_usize, 8, 32] {
-            let g = warp_image_pieces(&n, &im, &|p| p, cells, (false, false), Some(0.5), None);
+            let g = warp_image_pieces(&n, &im, &|p| p, (cells, None), (false, false), Some(0.5), None);
             let pieces = g.children().unwrap();
             assert_eq!(pieces.len(), 2 * cells * cells);
             for (at, piece) in pieces.iter().enumerate() {

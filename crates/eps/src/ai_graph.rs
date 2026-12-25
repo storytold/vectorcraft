@@ -29,7 +29,7 @@ use craft_geom::{Affine, PathData, Rect};
 use kurbo::{ParamCurve, PathSeg, Point, Vec2};
 use vectorcraft_color::{BlendMode, Color, GradientKind, Paint};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, CharStyle, DEFAULT_FILLED_LINE_WIDTH, Document, FILLED_LINE_OUTLINE_WIDTH, FillLayer, GraphKind, GraphSpec,
+    Appearance, AppearanceItem, CharStyle, ColorMode, DEFAULT_FILLED_LINE_WIDTH, Document, FILLED_LINE_OUTLINE_WIDTH, FillLayer, GraphKind, GraphSpec,
     LabelRows, LabelStyles, LineCap, LineJoin, MAX_GRAPH_CATEGORIES, MAX_GRAPH_SERIES, MIN_FILLED_LINE_WIDTH, Node, NodeId, NodeKind, PiePosition,
     PieSort, SERIES_LINE_WIDTH, SeriesPaint, SeriesStrokeStyle, StrokeLayer, TextObject, TickLength, ValueAxisSide, default_series_color,
     graph::graph_art_without_type,
@@ -628,22 +628,29 @@ fn settings_kept(g: &GraphSpec) -> bool {
 }
 
 /// Whether a graph draws labels and axis lines that keep `styles` as it draws those that keep none
-/// (9 pt black type, 0.5 pt black lines), overprint aside. The records have no place for that
-/// overprint: the written art shows it, and the graph read back draws them without it once it is
-/// drawn again.
+/// (9 pt black type, 0.5 pt black lines, in RGB black or, as in a CMYK document, in black ink),
+/// overprint aside. The records have no place for that overprint: the written art shows it, and the
+/// graph read back draws them without it once it is drawn again.
 fn default_labels(styles: &LabelStyles) -> bool {
     let mut l = styles.clone();
-    let black = || Paint::solid(Color::BLACK);
-    let text = CharStyle { size: 9.0, fill: black(), ..CharStyle::default() };
+    let blacks = [Color::BLACK, Color::cmyk(0.0, 0.0, 0.0, 1.0)].map(Paint::solid);
+    let text = |st: &CharStyle| {
+        let st = CharStyle { overprint_fill: false, overprint_stroke: false, ..st.clone() };
+        blacks.iter().any(|black| st == CharStyle { size: 9.0, fill: black.clone(), ..CharStyle::default() })
+    };
     for slot in [&mut l.values, &mut l.categories, &mut l.legend] {
-        if slot.as_ref().is_some_and(|st| CharStyle { overprint_fill: false, overprint_stroke: false, ..st.clone() } == text) {
+        if slot.as_ref().is_some_and(text) {
             *slot = None;
         }
     }
-    let line = SeriesPaint { fill: Some(Paint::None), stroke: Some(black()), stroke_width: Some(0.5), ..SeriesPaint::default() };
+    let line = |black: &Paint| {
+        let paint = SeriesPaint { fill: Some(Paint::None), stroke: Some(black.clone()), stroke_width: Some(0.5), ..SeriesPaint::default() };
+        LabelRows { paint, ..LabelRows::default() }
+    };
     if let Some(mut rows) = l.axis_rows.take() {
         (rows.paint.fill_overprint, rows.paint.stroke_overprint) = (false, false);
-        l.axis_rows = (rows != LabelRows { paint: line, ..LabelRows::default() }).then_some(rows);
+        let default = blacks.iter().any(|black| rows == line(black));
+        l.axis_rows = (!default).then_some(rows);
     }
     l == LabelStyles::default()
 }
@@ -823,13 +830,14 @@ fn series_groups(children: &[std::sync::Arc<Node>], g: &GraphSpec, right: &[bool
 
 /// Whether series `series` of a line or scatter graph has the strokes the graph draws when the series
 /// keeps none: each of its `lines` (the strokes of its paths without a fill) in the series' default
-/// color, as written, and 1 pt wide, and no stroke on its `marks` (those of its filled paths). The
-/// caps, joins, miter limit and dashes are not looked at ([`drawn_line_style`]).
+/// color of either color mode, as written, and 1 pt wide, and no stroke on its `marks` (those of its
+/// filled paths). The caps, joins, miter limit and dashes are not looked at ([`drawn_line_style`]).
 pub(crate) fn default_strokes(series: usize, lines: &[Option<Line>], marks: &[Option<Line>]) -> bool {
-    let color = as_written(default_series_color(series));
+    let colors = [ColorMode::Rgb, ColorMode::Cmyk].map(|mode| as_written(default_series_color(series, mode)));
     lines.iter().all(|line| {
         line.as_ref().is_some_and(|(paint, width, _)| {
-            matches!(paint, Paint::Solid { color: c, swatch: None, .. } if as_written(*c) == color) && (width - SERIES_LINE_WIDTH).abs() < 5e-5
+            matches!(paint, Paint::Solid { color: c, swatch: None, .. } if colors.contains(&as_written(*c)))
+                && (width - SERIES_LINE_WIDTH).abs() < 5e-5
         })
     }) && marks.iter().all(Option::is_none)
 }
@@ -1156,11 +1164,16 @@ pub(crate) mod sample {
     use craft_geom::{PathData, Point, Rect, shapes};
     use vectorcraft_color::{Color, Paint};
     use vectorcraft_doc::{
-        ColumnDesign, ColumnType, Document, Fractions, GraphDesign, GraphKind, GraphSpec, LabelRows, Node, PiePosition, PieSort, TickLength,
-        ValueAxisSide,
+        ColorMode, ColumnDesign, ColumnType, Document, Fractions, GraphDesign, GraphKind, GraphSpec, LabelRows, Node, PiePosition, PieSort,
+        TickLength, ValueAxisSide,
     };
 
-    use super::{Appearance, columns_per_series, default_series_color, draws_design, draws_lines};
+    use super::{Appearance, columns_per_series, draws_design, draws_lines};
+
+    /// The default color of series `i` in an RGB document.
+    fn default_series_color(i: usize) -> Color {
+        super::default_series_color(i, ColorMode::Rgb)
+    }
 
     /// A graph of kind `kind`: series East and West, categories Q1 to Q3, West blank in Q2, on the
     /// plot 100 100 300 250.
@@ -1629,6 +1642,7 @@ pub(crate) mod sample {
                 of(GraphKind::Pie, &|g| g.set_cells(vec![vec![Some(5.0), Some(3.0)], vec![Some(0.0), None], vec![Some(4.0), Some(6.0)]])),
             ),
             ("line with markers", with_markers(GraphKind::Line, &default_series_color)),
+            ("line with markers in black ink", with_markers(GraphKind::Line, &|s| super::default_series_color(s, ColorMode::Cmyk))),
             ("scatter with markers", with_markers(GraphKind::Scatter, &default_series_color)),
             ("a miter limit that cuts off no corner", with_markers_mitered(GraphKind::Line, &default_series_color, Some(4.0))),
             ("scatter", of(GraphKind::Scatter, &|_| {})),
@@ -2015,7 +2029,8 @@ mod tests {
     }
 
     /// A graph whose labels and axis lines keep no formatting but overprint is written with its records; one whose labels
-    /// are also set in another size, or whose lines are also heavier, is not.
+    /// are also set in another size, or whose lines are also heavier, is not. Black ink, the black of a CMYK document,
+    /// counts as RGB black does.
     #[test]
     fn overprint_kept_for_labels_and_axis_lines_does_not_stop_the_records() {
         let written = |change: &dyn Fn(&mut LabelStyles)| {
@@ -2023,16 +2038,18 @@ mod tests {
             change(&mut g.label_styles);
             records(&sample::graph(&mut vectorcraft_doc::Document::new(400.0, 300.0), g), Affine::IDENTITY).is_some()
         };
-        let text = |size: f64| Some(CharStyle { size, fill: Paint::solid(Color::BLACK), overprint_fill: true, ..CharStyle::default() });
-        let line = |width: f64| {
-            let stroke = Some(Paint::solid(Color::BLACK));
-            let paint = SeriesPaint { fill: Some(Paint::None), stroke, stroke_width: Some(width), stroke_overprint: true, ..SeriesPaint::default() };
-            Some(LabelRows { paint, ..LabelRows::default() })
-        };
-        assert!(written(&|l| (l.values, l.categories, l.legend) = (text(9.0), text(9.0), text(9.0))), "overprinting labels");
-        assert!(written(&|l| l.axis_rows = line(0.5)), "overprinting axis lines");
-        assert!(!written(&|l| l.values = text(12.0)), "larger labels");
-        assert!(!written(&|l| l.axis_rows = line(2.0)), "heavier axis lines");
+        for black in [Color::BLACK, Color::cmyk(0.0, 0.0, 0.0, 1.0)] {
+            let text = |size: f64| Some(CharStyle { size, fill: Paint::solid(black), overprint_fill: true, ..CharStyle::default() });
+            let line = |width: f64| {
+                let (fill, stroke) = (Some(Paint::None), Some(Paint::solid(black)));
+                let paint = SeriesPaint { fill, stroke, stroke_width: Some(width), stroke_overprint: true, ..SeriesPaint::default() };
+                Some(LabelRows { paint, ..LabelRows::default() })
+            };
+            assert!(written(&|l| (l.values, l.categories, l.legend) = (text(9.0), text(9.0), text(9.0))), "overprinting labels, {black:?}");
+            assert!(written(&|l| l.axis_rows = line(0.5)), "overprinting axis lines, {black:?}");
+            assert!(!written(&|l| l.values = text(12.0)), "larger labels, {black:?}");
+            assert!(!written(&|l| l.axis_rows = line(2.0)), "heavier axis lines, {black:?}");
+        }
     }
 
     /// A graph whose axis lines overprint is written with its records: only the marks of its series

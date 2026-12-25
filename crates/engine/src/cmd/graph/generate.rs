@@ -13,7 +13,8 @@ use super::series::{
     with_series_overprint,
 };
 use super::{
-    Arc, BezPath, Color, Document, GraphKind, GraphSpec, Justify, Node, NodeKind, Paint, PathData, Point, Rect, TickLength, ValueAxisSide, shapes,
+    Arc, BezPath, Document, GraphKind, GraphSpec, Justify, Node, NodeKind, Paint, PathData, Point, Rect, TickLength, ValueAxisSide, default_white,
+    shapes,
 };
 
 /// Build the graph's children: with each series' column design (Object › Graph › Column) when the document has it,
@@ -407,15 +408,16 @@ impl<'a> Plot<'a> {
     }
 
     fn mark(&self, i: usize, series_fill: bool, stroke: Paint, width: f64) -> (Paint, Paint, f64) {
-        series_marks(self.g, i, series_fill, stroke, width)
+        series_marks(self.g, i, series_fill, stroke, width, self.b.d.color_mode)
     }
 
     /// The stroke paint and width series `s`'s filled marks and its legend swatch get when the series keeps no stroke
     /// of its own: a white line between stacked segments, area bands and pie wedges, none on other marks.
     fn mark_stroke(&self, s: usize) -> (Paint, f64) {
+        let white = Paint::solid(default_white(self.b.d.color_mode));
         match self.kind(s) {
-            GraphKind::StackedColumn | GraphKind::StackedBar | GraphKind::Area => (Paint::solid(Color::WHITE), 0.25),
-            GraphKind::Pie => (Paint::solid(Color::WHITE), 0.5),
+            GraphKind::StackedColumn | GraphKind::StackedBar | GraphKind::Area => (white, 0.25),
+            GraphKind::Pie => (white, 0.5),
             _ => (Paint::None, 0.0),
         }
     }
@@ -520,7 +522,8 @@ impl<'a> Plot<'a> {
         let at = ring.centre + dir(mid) * (ring.hole + (ring.rad - ring.hole) * 0.62);
         let t = self.b.label(Role::Legend, Point::new(at.x, at.y + self.ls * 0.35), &label, Justify::Center, true);
         // White on a dark wedge, unless the legend labels were given a colour of their own.
-        self.wedge_labels.push(if dark && picks_legend_fill(self.g) { whiten_text(&t) } else { t });
+        let mode = self.b.d.color_mode;
+        self.wedge_labels.push(if dark && picks_legend_fill(self.g) { whiten_text(&t, mode) } else { t });
     }
 
     /// The pie's category name.
