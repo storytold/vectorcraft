@@ -397,13 +397,16 @@ fn a_background_of_a_soft_mask_with_a_blend_mode_stays_below_the_art_that_blends
     }
 }
 
+/// The graphics states of [`blended_mask`].
+fn blend_modes() -> String {
+    ["Normal", "Multiply", "Screen", "Exclusion", "Difference"].iter().map(|mode| format!("/{mode} << /BM /{mode} >> ")).collect()
+}
+
 /// A page filling a red square through a luminosity mask that draws `mask`, with the graphics states
 /// `/Normal`, `/Multiply`, `/Screen`, `/Exclusion` and `/Difference`, and `/X0` and `/X1`, the forms of
 /// `more`.
 fn blended_mask(mask: &str, more: &[&str]) -> Vec<u8> {
-    let g = first_extra(1);
-    let modes: String =
-        ["Normal", "Multiply", "Screen", "Exclusion", "Difference"].iter().map(|mode| format!("/{mode} << /BM /{mode} >> ")).collect();
+    let (g, modes) = (first_extra(1), blend_modes());
     let forms: String = (0..more.len()).map(|i| format!("/X{i} {} 0 R ", g + 1 + i)).collect();
     let group = stream(
         &format!(
@@ -623,6 +626,278 @@ fn blended_mask_art_of_an_earlier_file_opens_apart_from_the_backdrop() {
         let d = open(pdf.as_bytes());
         assert_eq!((mask_layers(&d).len(), the_mask(&d).1.clip), (if here { 1 } else { 2 }, true), "{producer}");
         assert_lets_through(&d, 0.0, if here { 1.0 } else { 0.0 });
+    }
+}
+
+/// The resources of a page of [`pattern_page`], a cell or a mask: the graphics states of
+/// [`blended_mask`], and the patterns `/P0`, `/P1` and on, of which there are `count`, from object `first`.
+fn pattern_resources(first: usize, count: usize) -> String {
+    let patterns: String = (0..count).map(|i| format!("/P{i} {} 0 R ", first + i)).collect();
+    format!("/ExtGState << {} >> /Pattern << {patterns} >>", blend_modes())
+}
+
+/// The tiling patterns that draw `cells`, one after another from object `first`, with a tile of 20 × 20
+/// pt and a bounding box `width` pt wide and 20 pt high.
+fn tilings(first: usize, width: u32, cells: &[&str]) -> Vec<String> {
+    let resources = pattern_resources(first, cells.len());
+    let dict =
+        format!("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 {width} 20] /XStep 20 /YStep 20 /Resources << {resources} >>");
+    cells.iter().map(|content| stream(&dict, content)).collect()
+}
+
+/// A page drawing `content` with the patterns of [`tilings`].
+fn pattern_page(content: &str, width: u32, cells: &[&str]) -> Vec<u8> {
+    let first = first_extra(1);
+    let tilings = tilings(first, width, cells);
+    one_page(content, &pattern_resources(first, cells.len()), &tilings.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
+/// A page filling a red square through a luminosity mask: a rectangle of gray `cover` over the page, and
+/// the square from 40 to 60 in the first pattern of `cells`.
+fn pattern_mask(cover: f32, cells: &[&str]) -> Vec<u8> {
+    let g = first_extra(1);
+    let resources = pattern_resources(g + 1, cells.len());
+    let group = stream(
+        &format!("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceRGB >> /Resources << {resources} >>"),
+        &format!("{cover} g 0 0 100 100 re f /Pattern cs /P0 scn 40 40 20 20 re f"),
+    );
+    let tilings = tilings(g + 1, 20, cells);
+    let extra: Vec<&str> = std::iter::once(&group).chain(&tilings).map(String::as_str).collect();
+    let resources = format!("/ExtGState << /GS0 << /SMask << /Type /Mask /S /Luminosity /G {g} 0 R >> >> >>");
+    one_page("/GS0 gs 1 0 0 rg 0 0 100 100 re f", &resources, &extra)
+}
+
+/// The blend modes of the painted objects of `art`, from the bottom up.
+fn painted_blends(art: &[Arc<Node>]) -> Vec<BlendMode> {
+    let mut out = vec![];
+    for n in art {
+        n.walk(&mut |n| out.extend((!n.appearance.items.is_empty()).then_some(n.blend)));
+    }
+    out
+}
+
+/// In a mask whose colors change after it is read, a cell keeps its blend mode: the art of an alpha mask is
+/// white, and a transfer function maps the plain art of its mask also with such a pattern in it.
+#[test]
+fn a_pattern_that_blends_leaves_a_recolored_mask_as_it_is() {
+    let g = first_extra(1);
+    for (kind, cell, outside, inside) in [
+        // Everything in the group is opaque.
+        ("/S /Alpha", "/Difference gs 1 g 0 0 20 20 re f", 1.0, Some(1.0)),
+        // 0.5 to the power of 3 is 0.125.
+        ("/S /Luminosity /TR << /FunctionType 2 /Domain [0 1] /N 3 >>", "/Multiply gs 0.5 g 0 0 20 20 re f", 0.125, None),
+    ] {
+        let resources = pattern_resources(g + 1, 1);
+        let group = stream(
+            &format!("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceRGB >> /Resources << {resources} >>"),
+            "0.5 g 0 0 100 100 re f /Pattern cs /P0 scn 40 40 20 20 re f",
+        );
+        let tilings = tilings(g + 1, 20, &[cell]);
+        let extra: Vec<&str> = std::iter::once(&group).chain(&tilings).map(String::as_str).collect();
+        let resources = format!("/ExtGState << /GS0 << /SMask << /Type /Mask {kind} /G {g} 0 R >> >> >>");
+        let d = open(&one_page("/GS0 gs 1 0 0 rg 0 0 100 100 re f", &resources, &extra));
+        let (_, m) = the_mask(&d);
+        assert_eq!(painted_blends(&[m.art]), [BlendMode::Normal; 2], "{kind}");
+        let drawn = vectorcraft_testkit::raster::render_artboard(&d);
+        for (at, through) in [(10, Some(outside)), (50, inside)] {
+            if let Some(through) = through {
+                let other = ((1.0_f32 - through) * 255.0).round() as u8;
+                vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, [255, other, other], 4);
+            }
+        }
+    }
+}
+
+/// Each object of `d` painted with a pattern: its blend mode, and those of the objects of its cell.
+fn patterned(d: &Document) -> Vec<(BlendMode, Vec<BlendMode>)> {
+    all(d)
+        .iter()
+        .filter_map(|n| {
+            let Paint::Pattern { pattern, .. } = n.appearance.items.first()?.paint() else { return None };
+            Some((n.blend, painted_blends(&d.pattern(pattern)?.art)))
+        })
+        .collect()
+}
+
+/// Two strips of a cell, apart from each other: a gray one in Normal mode and a white one that multiplies.
+const MIXED_CELL: &str = "0.5 g 0 0 8 20 re f /Multiply gs 1 g 12 0 8 20 re f";
+
+/// A cell blends with what is below its pattern (ISO 32000-1, 11.6.7), so the black or white rectangle at
+/// the bottom of a soft mask is art below a pattern whose cell blends with it, as it is below a plain
+/// object: also after two round trips, and in a file read under another app's name.
+#[test]
+fn a_background_of_a_soft_mask_that_a_pattern_blends_with_stays_in_its_art() {
+    for (mode, cover, square, kept, inside) in [
+        (BlendMode::Normal, 0.0, 0.5, false, 0.5),
+        // 0 * 1 = 0, and 1 * 0.5 = 0.5.
+        (BlendMode::Multiply, 0.0, 1.0, true, 0.0),
+        (BlendMode::Multiply, 1.0, 0.5, false, 0.5),
+        // 1 + 0.5 - 1 * 0.5 = 1, and 0 + 0.5 - 0 = 0.5.
+        (BlendMode::Screen, 1.0, 0.5, true, 1.0),
+        (BlendMode::Screen, 0.0, 0.5, false, 0.5),
+    ] {
+        let cell = format!("/{mode:?} gs {square} g 0 0 20 20 re f");
+        // The cell itself, and a cell that is painted with it.
+        for cells in [vec![cell.as_str()], vec!["/Pattern cs /P1 scn 0 0 20 20 re f", cell.as_str()]] {
+            let case = format!("{mode:?} of {square} on {cover}, {} cells", cells.len());
+            let mut d = open(&pattern_mask(cover, &cells));
+            for round in 0..3 {
+                let written = open(&from_another_app(export(&d, &PdfOptions::uncompressed()).unwrap()));
+                for d in [&d, &written] {
+                    let (_, m) = the_mask(d);
+                    let blends = painted_blends(&[m.art]);
+                    if kept {
+                        assert_eq!(blends, [BlendMode::Normal, mode], "{case}, round {round}");
+                    } else {
+                        assert_eq!((blends.len(), m.clip), (1, cover == 0.0), "{case}, round {round}: {blends:?}");
+                    }
+                    assert_lets_through(d, cover, inside);
+                }
+                d = roundtrip(&d);
+            }
+        }
+    }
+}
+
+/// Where only a part of a cell blends, the cell keeps its blend modes, and the rectangle below the pattern
+/// stays for them. That goes for a pattern painted with that one or with itself too.
+#[test]
+fn a_background_of_a_soft_mask_that_a_part_of_a_pattern_blends_with_stays_in_its_art() {
+    let around = "/Pattern cs /P1 scn 0 0 20 20 re f";
+    let itself = "/Multiply gs 1 g 0 0 8 20 re f /Normal gs /Pattern cs /P0 scn 12 0 8 20 re f";
+    for (cells, cover, objects) in [
+        (vec![MIXED_CELL], 0.0, 2),
+        (vec![MIXED_CELL], 1.0, 1),
+        (vec![around, MIXED_CELL], 0.0, 2),
+        (vec![around, MIXED_CELL], 1.0, 1),
+        (vec![itself], 0.0, 2),
+    ] {
+        let mut d = open(&pattern_mask(cover, &cells));
+        for round in 0..3 {
+            let (_, m) = the_mask(&d);
+            let blends = painted_blends(&[m.art]);
+            assert_eq!(blends, vec![BlendMode::Normal; objects], "{cells:?} on {cover}, round {round}");
+            assert_eq!(m.clip, cover == 0.0, "{cells:?} on {cover}, round {round}");
+            d = roundtrip(&d);
+        }
+    }
+}
+
+/// The blend mode that all of a cell has goes to the object painted with the pattern, whose tile is a
+/// picture of its own on the canvas. The cell keeps its blend modes where its objects blend with each
+/// other or differ in them, where it reaches onto the next tile, and in an object with a blend mode of its
+/// own.
+#[test]
+fn an_object_painted_with_a_pattern_has_the_blend_mode_of_all_of_the_cell() {
+    use BlendMode::{Multiply, Normal};
+    let whole = "/Multiply gs 0 1 1 rg 0 0 20 20 re f";
+    let fill = "/Pattern cs /P0 scn 40 40 20 20 re f";
+    let stroke = "/Pattern CS /P0 SCN 20 w 40 50 m 60 50 l S";
+    // Cyan (0, 1, 1) multiplied with the yellow (1, 1, 0) of the page is (0, 1, 0).
+    let green = Some([0, 255, 0]);
+    for (case, ops, width, cell, object, art, drawn) in [
+        ("a fill", fill, 20, whole, Multiply, vec![Normal], green),
+        ("a stroke", stroke, 20, whole, Multiply, vec![Normal], green),
+        ("apart", fill, 20, "/Multiply gs 0 1 1 rg 0 0 4 20 re f 6 0 14 20 re f", Multiply, vec![Normal; 2], green),
+        ("in a clip", fill, 20, "0 0 m 20 0 l 20 20 l 0 16 l h W n /Multiply gs 0 1 1 rg 0 0 20 20 re f", Multiply, vec![Normal], green),
+        ("overlapping", fill, 20, "/Multiply gs 0 1 1 rg 0 0 12 20 re f 8 0 12 20 re f", Normal, vec![Multiply; 2], None),
+        ("mixed", fill, 20, MIXED_CELL, Normal, vec![Normal, Multiply], None),
+        ("past its tile", fill, 30, "/Multiply gs 0 1 1 rg 0 0 30 20 re f", Normal, vec![Multiply], None),
+        (
+            "a stencil with a blend mode of its own",
+            "/Multiply gs /Pattern cs /P0 scn q 20 0 0 20 40 40 cm BI /W 1 /H 1 /IM true /F /AHx ID 00> EI Q",
+            20,
+            "/Difference gs 0 1 1 rg 0 0 20 20 re f",
+            Multiply,
+            vec![BlendMode::Difference],
+            None,
+        ),
+        ("a blend mode of its own", "/Multiply gs /Pattern cs /P0 scn 40 40 20 20 re f", 20, whole, Multiply, vec![Multiply], None),
+    ] {
+        let d = open(&pattern_page(&format!("1 1 0 rg 0 0 100 100 re f {ops}"), width, &[cell]));
+        assert_eq!(patterned(&d), [(object, art)], "{case}");
+        if let Some(want) = drawn {
+            vectorcraft_testkit::raster::assert_rgb(&vectorcraft_testkit::raster::render_artboard(&d), 50, 50, want, 4);
+        }
+    }
+    // Read often, the pattern has one swatch for the objects that take its blend mode and one for the rest.
+    let often = format!("{}/Multiply gs {fill}", format!("{fill} ").repeat(20));
+    let mut want = vec![(Multiply, vec![Normal]); 20];
+    want.push((Multiply, vec![Multiply]));
+    assert_eq!(patterned(&open(&pattern_page(&often, 20, &[whole]))), want);
+}
+
+/// The operator that fills and strokes a path is a knockout group (ISO 32000-1, 11.7.4.4): the stroke
+/// replaces the fill, and the blend mode of the cell of its pattern blends it with what is below both. A
+/// stroke of its own blends with a fill that is drawn before it.
+#[test]
+fn a_stroke_over_the_fill_of_its_path_blends_with_it_only_as_the_file_says() {
+    let cyan = "/Multiply gs 0 1 1 rg 0 0 20 20 re f";
+    let (page, square) = ("1 1 0 rg 0 0 100 100 re f", "40 40 20 20 re");
+    // The blend modes of the objects over the yellow page, and the colors at x = 37 and 43, where the
+    // stroke is outside and inside the square.
+    let (red, green, black) = ([255, 0, 0], [0, 255, 0], [0, 0, 0]);
+    let (normal, multiply) = (BlendMode::Normal, BlendMode::Multiply);
+    for (ops, blends, outside, inside) in [
+        // Cyan multiplied with the yellow page is green, also where the stroke covers the black fill.
+        (format!("0 g /Pattern CS /P0 SCN 10 w {square} B"), vec![normal, multiply], green, green),
+        (format!("/Pattern cs /P0 scn /Pattern CS /P0 SCN 10 w {square} B"), vec![multiply; 2], green, green),
+        // The same with a stroke of its own: cyan multiplied with the black fill is black.
+        (format!("0 g {square} f /Pattern CS /P0 SCN 10 w {square} S"), vec![normal, multiply], green, black),
+        // Red multiplied with the yellow is red, and with the green of the fill it is black.
+        (format!("/Pattern cs /P0 scn {square} f /Multiply gs 1 0 0 RG 10 w {square} S"), vec![multiply; 2], red, black),
+    ] {
+        let d = open(&pattern_page(&format!("{page} {ops}"), 20, &[cyan]));
+        let objects: Vec<Node> = all(&d).into_iter().filter(|n| !n.appearance.items.is_empty()).collect();
+        assert_eq!(objects.iter().skip(1).map(|n| n.blend).collect::<Vec<_>>(), blends, "{ops}");
+        let drawn = vectorcraft_testkit::raster::render_artboard(&d);
+        for (at, want) in [(37, outside), (43, inside)] {
+            vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
+        }
+    }
+}
+
+/// A pattern whose cell always draws the same is read only so often, also when some of what it paints
+/// takes the blend mode of the cell and the rest has one of its own.
+#[test]
+fn a_blending_pattern_in_two_uses_is_not_read_for_each_object() {
+    let square = "/Pattern cs /P0 scn 40 40 20 20 re f";
+    let ops = format!("{square} /Multiply gs {square} /Normal gs ").repeat(200);
+    let bytes = pattern_page(&ops, 20, &["/Multiply gs 0 1 1 rg 0 0 20 20 re f"]);
+    // The 400 objects and up to 50 readings of the cell, each one object.
+    let old = crate::import::TEST_MAX_OBJECTS.replace(450);
+    let r = crate::import::read(&bytes, &ImportOptions::default());
+    crate::import::TEST_MAX_OBJECTS.set(old);
+    let r = r.unwrap();
+    assert_eq!((patterned(&r.document).len(), r.document.patterns.len()), (400, 2), "{:?}", r.warnings);
+}
+
+/// The swatches of a file this app wrote open as they were, also those with a blend mode in their art. The
+/// same file under another app's name shows what its patterns say.
+#[test]
+fn a_swatch_with_a_blend_mode_in_its_art_opens_as_it_was() {
+    let mut art = rect(Rect::new(0.0, 0.0, 20.0, 20.0), Color::rgb(0.0, 1.0, 1.0));
+    art.blend = BlendMode::Multiply;
+    let mut blank = Document::new(100.0, 100.0);
+    blank.patterns.push(vectorcraft_doc::PatternDef::new("Blended", vec![Arc::new(art)]));
+    let mut square = rect(Rect::new(40.0, 40.0, 60.0, 60.0), Color::BLACK);
+    square.appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Blended"));
+    let written = |opacity: f32| {
+        let (mut d, mut square) = (blank.clone(), square.clone());
+        square.opacity = opacity;
+        add(&mut d, square);
+        export(&d, &PdfOptions::uncompressed()).unwrap()
+    };
+    assert_eq!(patterned(&open(&from_another_app(written(1.0)))), [(BlendMode::Multiply, vec![BlendMode::Normal])]);
+    for opacity in [1.0, 0.5] {
+        let d = open(&written(opacity));
+        assert_eq!(patterned(&d), [(BlendMode::Normal, vec![BlendMode::Multiply])], "{opacity}");
+        // The object itself is see-through, with no group round it.
+        let objects = all(&d);
+        assert!(!objects.iter().any(|n| n.isolate || matches!(n.kind, NodeKind::Group { .. })), "{opacity}: {objects:?}");
+        let square = objects.iter().find(|n| !n.appearance.items.is_empty()).unwrap();
+        let shown = square.opacity * square.appearance.fill().unwrap().opacity;
+        assert!((shown - opacity).abs() < 0.01, "{opacity}: {shown}");
     }
 }
 
@@ -1835,6 +2110,24 @@ fn a_blended_gradient_or_mesh_alone_in_a_see_through_form_blends_with_the_art_be
             assert_eq!(multiplied(&d), 1, "{shading}");
             let drawn = vectorcraft_testkit::raster::render_artboard(&d);
             for (at, want) in [(7, [255, 0, 255]), (20, want), (40, want), (55, [255, 0, 255])] {
+                vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
+            }
+        }
+    }
+}
+
+/// A blended object in a clip that is all the art of a form drawn at 50% in a knockout group blends with
+/// the page, as it does without the clip.
+#[test]
+fn a_blended_object_in_a_clip_alone_in_a_see_through_form_blends_with_the_page() {
+    let plain = ["0 1 1 rg 10 40 40 20 re f", "/Pattern cs /L scn 10 40 40 20 re f", "/Pattern cs /T scn 10 25 40 50 re f"];
+    for object in plain {
+        for clip in ["", CORNERS_CUT, "-20 0 m 120 0 l 50 140 l h W n 0 0 m 100 0 l 100 90 l 0 100 l h W n"] {
+            let d = shadings_in_a_form(true, "/H gs /X1 Do", &format!("q {clip} /M gs {object} Q"));
+            assert_eq!(multiplied(&d), 1, "{object} in {clip}");
+            let drawn = vectorcraft_testkit::raster::render_artboard(&d);
+            // Cyan at 50% multiplied with the yellow of the page, and the magenta of the group beside it.
+            for (at, want) in [(7, [255, 0, 255]), (20, [128, 255, 0]), (40, [128, 255, 0]), (55, [255, 0, 255])] {
                 vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
             }
         }

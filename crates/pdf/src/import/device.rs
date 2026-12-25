@@ -237,7 +237,10 @@ impl<'a> Device<'a> for Builder<'_> {
         }
         let pd = PathData::from_bezpath(&bp);
         let stroke = matches!(draw_mode, PathDrawMode::Stroke(_));
-        let (paint, opacity) = self.paint(paint, stroke, walked);
+        let tiled = matches!(paint, craft::pdf::interpret::Paint::Pattern(p) if matches!(p.as_ref(), Pattern::Tiling(_)));
+        let (paint, opacity, cell_blend) = self.path_paint(paint, stroke, walked);
+        let blends =
+            cell_blend != BlendMode::Normal || matches!(&paint, super::Paint::Pattern { pattern, .. } if self.cell_blends.contains_key(pattern));
         // A gradient that doesn't extend past its ends paints only between them.
         let width = match draw_mode {
             PathDrawMode::Stroke(p) => line_width(p, mean_scale(transform)),
@@ -260,7 +263,8 @@ impl<'a> Device<'a> for Builder<'_> {
                 if let NodeKind::Path { rule: r, .. } = &mut n.kind {
                     *r = fill_rule(*rule);
                 }
-                self.last_fill = Some((n.id, bp));
+                n.blend = cell_blend;
+                self.last_fill = (cell_blend == BlendMode::Normal).then_some((n.id, bp));
                 let n = wrap(self, n);
                 self.push_node(n);
             }
@@ -272,11 +276,12 @@ impl<'a> Device<'a> for Builder<'_> {
                     self.last_fill = None;
                     let mut fill = FillLayer::new(paint);
                     (fill.opacity, fill.overprint) = (opacity, overprint);
-                    let art = Node::path(
+                    let mut art = Node::path(
                         self.id(),
                         PathData::from_bezpath(&outline),
                         Appearance { items: vec![AppearanceItem::Fill(fill)], ..Default::default() },
                     );
+                    art.blend = cell_blend;
                     self.push_node(art);
                     return;
                 }
@@ -293,6 +298,8 @@ impl<'a> Device<'a> for Builder<'_> {
                 if band.is_none()
                     && let Some(last) = last
                     && let Some((id, outline)) = fill
+                    // One in a see-through or blending tiling pattern blends with the fill or replaces it.
+                    && !(tiled && (opacity < 0.999 || blends))
                     && last.id == id
                     && last.blend == blend
                     // Opacity or a mask of its own came from a transparency group the fill was
@@ -310,7 +317,8 @@ impl<'a> Device<'a> for Builder<'_> {
                     last.appearance.items.push(AppearanceItem::Stroke(st));
                     return;
                 }
-                let n = Node::path(self.id(), pd, Appearance { items: vec![AppearanceItem::Stroke(st)], ..Default::default() });
+                let mut n = Node::path(self.id(), pd, Appearance { items: vec![AppearanceItem::Stroke(st)], ..Default::default() });
+                n.blend = cell_blend;
                 let n = wrap(self, n);
                 self.push_node(n);
             }

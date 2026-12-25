@@ -6,6 +6,7 @@
 //! rectangle under the art. An alpha mask that is one rectangle of constant opacity over everything
 //! is plain opacity.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use craft::pdf::interpret::{MaskType, SoftMask};
@@ -105,28 +106,72 @@ pub(crate) fn contains(outer: Rect, inner: Rect) -> bool {
 }
 
 /// What an opaque black or white rectangle over everything at the bottom of a luminosity mask is.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum BottomCover {
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum BottomCover<'a> {
     /// Art.
     Art,
     /// The backdrop, which gives Clip. The PDF export draws one below the art and puts art that blends
     /// in an isolated group. Files of earlier versions have such art right on the backdrop.
     Backdrop,
-    /// The backdrop, or art when what is above blends with it ([`blends_with_bottom`]).
-    Told,
+    /// The backdrop, or art when what is above blends with it ([`blends_with_bottom`]), as the cells
+    /// given blend with what is below their pattern.
+    Told(&'a CellBlends),
+}
+
+/// Which covers the art in a pattern's cell changes color by blending with ([`changes_on`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CellBlend {
+    black: bool,
+    white: bool,
+}
+
+/// The patterns, by name, whose cells blend with what is below the pattern: a cell is a group that is not
+/// isolated (ISO 32000-1, 11.6.7).
+pub(crate) type CellBlends = HashMap<String, CellBlend>;
+
+/// How `art`, the art of a pattern's cell, blends with what is below the pattern; `None` when it does not.
+/// `cells`: the patterns read before it, which are all that it can be painted with.
+pub(crate) fn cell_blend(art: &[Arc<Node>], cells: &CellBlends) -> Option<CellBlend> {
+    let found = CellBlend { black: changes_on(art, true, cells), white: changes_on(art, false, cells) };
+    (found.black || found.white).then_some(found)
+}
+
+/// Does `art` hold a pattern whose cell blends with what is below the art?
+pub(crate) fn holds_blending_cell(art: &[Arc<Node>], cells: &CellBlends) -> bool {
+    !cells.is_empty() && cell_blend(art, cells).is_some()
 }
 
 /// Does the art above the bottom object of `art`, a `black` or a white cover, change color by blending
 /// with it? Art below another opaque cover doesn't show, and the art above that one blends with that one.
-/// Multiply on white, and Screen and Exclusion on black, give the color drawn (ISO 32000-1, 11.3.5).
-fn blends_with_bottom(art: &[Arc<Node>], black: bool, page: Rect) -> bool {
+fn blends_with_bottom(art: &[Arc<Node>], black: bool, page: Rect, cells: &CellBlends) -> bool {
     let Some((_, above)) = art.split_first() else { return false };
     if above.iter().any(|n| n.blend == BlendMode::Normal && hides_backdrop(std::slice::from_ref(n), page)) {
         return false;
     }
+    changes_on(above, black, cells)
+}
+
+/// Is a fill or a stroke of `n`, its characters' included, a pattern whose cell changes color on a `black`
+/// or a white cover?
+fn paints_blending_cell(n: &Node, black: bool, cells: &CellBlends) -> bool {
+    if cells.is_empty() {
+        return false;
+    }
+    let blends = |p: &Paint| {
+        let Paint::Pattern { pattern, .. } = p else { return false };
+        cells.get(pattern).is_some_and(|c| if black { c.black } else { c.white })
+    };
+    n.appearance.items.iter().any(|i| i.visible() && blends(i.paint()))
+        || matches!(&n.kind, NodeKind::Text(t)
+            if t.runs.iter().any(|r| blends(&r.style.fill) || (r.style.stroke_width > 0.0 && blends(&r.style.stroke))))
+}
+
+/// Does `art` change color by blending with a `black` or a white cover right below it? Multiply on white,
+/// and Screen and Exclusion on black, give the color drawn (ISO 32000-1, 11.3.5).
+fn changes_on(art: &[Arc<Node>], black: bool, cells: &CellBlends) -> bool {
     let same: &[BlendMode] =
         if black { &[BlendMode::Normal, BlendMode::Screen, BlendMode::Exclusion] } else { &[BlendMode::Normal, BlendMode::Multiply] };
-    let mut left: Vec<&Arc<Node>> = above.iter().collect();
+    let mut left: Vec<&Arc<Node>> = art.iter().collect();
     while let Some(n) = left.pop() {
         if !n.visible {
             continue;
@@ -140,6 +185,7 @@ fn blends_with_bottom(art: &[Arc<Node>], black: bool, page: Rect) -> bool {
         match n.children() {
             Some(children) if !matches!(n.kind, NodeKind::Compound { .. }) => left.extend(children),
             _ if n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none() && !same.contains(&i.blend())) => return true,
+            _ if paints_blending_cell(n, black, cells) => return true,
             _ => {}
         }
     }
@@ -169,7 +215,7 @@ fn unisolated(mut art: Vec<Arc<Node>>) -> Vec<Arc<Node>> {
 /// what a cover at the bottom of the art is.
 pub(crate) fn mask_spec(
     mut art: Vec<Arc<Node>>,
-    bottom: BottomCover,
+    bottom: BottomCover<'_>,
     alpha: bool,
     backdrop: f32,
     inverted: bool,
@@ -209,7 +255,7 @@ pub(crate) fn mask_spec(
             let keep = match bottom {
                 BottomCover::Art => true,
                 BottomCover::Backdrop => false,
-                BottomCover::Told => blends_with_bottom(&art, black, page),
+                BottomCover::Told(cells) => blends_with_bottom(&art, black, page, cells),
             };
             if !keep {
                 clip = black;

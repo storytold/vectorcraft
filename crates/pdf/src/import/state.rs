@@ -1,9 +1,9 @@
 use super::cid::{CidText, FontInfo};
 use super::entry::max_kept_length;
 use super::{
-    Affine, Arc, BezPath, BlendMode, Colors, Dash, Families, FillRule, FontNames, FunctionBudget, HashMap, HashSet, ImageBlob, LineCap, LineFacts,
-    LineJoin, LumaData, MaskSpec, Node, NodeId, Paint, PathData, PathEl, PatternDef, Rect, Scan, StrokeLayer, StrokeProps, TextAs, TextLine,
-    TypeStroke,
+    Affine, Arc, BezPath, BlendMode, CellBlends, Colors, Dash, Families, FillRule, FontNames, FunctionBudget, HashMap, HashSet, ImageBlob, LineCap,
+    LineFacts, LineJoin, LumaData, MaskSpec, Node, NodeId, Paint, PathData, PathEl, PatternDef, Rect, Scan, StrokeLayer, StrokeProps, TextAs,
+    TextLine, TypeStroke,
 };
 use crate::import_fonts::FileFontGlyphs;
 use crate::import_scan::{ImageScope, TextKnockout, hash128};
@@ -408,9 +408,26 @@ pub(super) struct HeldStroke {
     pub(super) first: (usize, usize),
 }
 
-/// How often a tiling pattern was read, and the art (as its paints) each reading drew with the
-/// swatch made for it.
-pub(super) type PatternReadings = (u32, Vec<(Vec<Paint>, String)>);
+/// How often a tiling pattern was read, and the swatches made for its readings.
+pub(super) type PatternReadings = (u32, Vec<CellSwatch>);
+
+/// The swatch made for a reading of a tiling pattern.
+pub(super) struct CellSwatch {
+    /// The art the reading drew, as its paints ([`paints`]).
+    pub(super) paints: Vec<Paint>,
+    pub(super) name: String,
+    /// The blend mode that all of the cell's art has ([`Builder::tiling`]), or Normal.
+    pub(super) blend: BlendMode,
+    /// Whether the objects painted with the swatch have that blend mode rather than its art.
+    pub(super) lifted: bool,
+}
+
+impl CellSwatch {
+    /// The blend mode of an object painted with the swatch.
+    pub(super) fn object_blend(&self) -> BlendMode {
+        if self.lifted { self.blend } else { BlendMode::Normal }
+    }
+}
 
 /// A run of Type 3 glyph graphics preserved inside a named group.
 #[derive(Clone, Debug)]
@@ -584,9 +601,11 @@ pub(super) struct Builder<'p> {
     pub(super) mask: Option<Arc<MaskSpec>>,
     pub(super) masked: Vec<Arc<Node>>,
     pub(super) masks: HashMap<u128, Arc<MaskSpec>>,
-    /// Pattern swatches made, and per (pattern, stroke) the art signatures read and their names.
+    /// Pattern swatches made, and per (pattern, stroke) the readings that made them.
     pub(super) patterns: Vec<PatternDef>,
     pub(super) pattern_keys: HashMap<(u128, bool), PatternReadings>,
+    /// The swatches of `patterns` whose cells blend with what is below the pattern.
+    pub(super) cell_blends: CellBlends,
     /// Per function-based shading (and the inks it paints with): what it comes in as, read once.
     pub(super) function_paints: HashMap<(u128, Option<Vec<String>>), Paint>,
     /// What is left of the import's function evaluations for those shadings.
@@ -631,7 +650,12 @@ pub(super) struct Builder<'p> {
     /// mask's luminance is their alpha, as whitened vector art's is (cairo, and so Inkscape,
     /// rasterizes masks into such images).
     pub(super) white_images: bool,
-    /// The last filled path: its node and its outline (a stroke of the same outline joins it).
+    /// Reading the art of a soft mask whose colors are then changed object by object: an alpha mask turns
+    /// white, and a transfer function maps each color. The cells of patterns, which stay as they are,
+    /// keep their blend modes there: a blend of changed and unchanged colors is not what the file draws.
+    pub(super) keeps_cells: bool,
+    /// The last filled path: its node and its outline (a stroke of the same outline joins it). None for
+    /// one with the blend mode of a pattern's cell, which a stroke of its own blends with.
     pub(super) last_fill: Option<(NodeId, BezPath)>,
     /// What each line of type made tells beyond its text object ([`crate::import_lines`]).
     pub(super) lines: HashMap<NodeId, LineFacts>,
