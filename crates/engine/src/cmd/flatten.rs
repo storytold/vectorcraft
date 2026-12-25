@@ -10,7 +10,10 @@
 //! ([`compose::Builder::leave_out_hidden`]). Where the paints are solid, one exact color represents
 //! the region: those paints composited as the renderer composites them ([`Composer`], blend modes by
 //! [`composite`]; a placed document's are those of the art it shows), with white under the finished art (or nothing with Preserve Alpha); in CMYK documents their inks
-//! composite, plane by plane ([`cmyk_planes`]), and the color is CMYK. Each constant region becomes a path
+//! composite, plane by plane ([`cmyk_planes`]), and the color is CMYK. With Preserve Overprints, spot
+//! inks composite on planes of their own ([`compose::SpotInks`]): a region with one of them gets a
+//! tint of its swatch, and one that a CMYK document mixes with process inks a gradient of two equal
+//! stops, each with the tint and the process plates. Each constant region becomes a path
 //! filled with that flat color. A region with one eligible linear or radial gradient keeps its
 //! geometry and gets stops fitted to its sampled composite colors. Other gradients, patterns,
 //! images, opacity masks and raster effects are rendered into one image per group,
@@ -45,6 +48,7 @@ use vectorcraft_render::effects;
 use super::edit::roots_of;
 use super::menucmds::{MAX_PIXELS, isolated_doc, unique_key};
 use super::pathops::{leaves, node_path, separate, shape_node, stroke_brush, try_outline_strokes_with_retry};
+use super::rasterfx::blends_inks;
 use super::{CommandSpec, EngineError, Result, Session, always, bad, bool_or, cmd, has_doc, str_param, targets, unique_name};
 
 mod analysis;
@@ -87,6 +91,9 @@ pub use report::{FlattenReport, Highlight, Overprints, report};
 
 /// The export warning given when flattening writes a gradient or mesh as an image.
 pub(crate) const GRADIENTS_RASTERIZED: &str = "gradients or meshes that meet transparency are written as images: see the flattener preset";
+
+/// The warning given when flattening writes art in a spot ink in process inks.
+pub(crate) const SPOTS_IN_PROCESS: &str = "some transparent art in spot colors is written in process colors, without its spot inks";
 
 /// The export warning given when the outline of a flattened opaque image can cover gaps in its art.
 pub(crate) const GAPS_COVERED: &str =

@@ -56,7 +56,7 @@ impl ImageKey {
 
 /// A colorized image's pixels: one color in every pixel, shown as much as its soft mask says, or,
 /// opaque, each pixel the color at its own tint, with the pixels' own alpha as the soft mask when
-/// they have one.
+/// they have one. Also the plates of an image with spot inks ([`Exporter::separated_image`]).
 #[derive(Clone, Hash)]
 struct Tinted {
     color: Arc<Vec<u8>>,
@@ -271,6 +271,47 @@ impl Exporter<'_> {
         self.images.insert(cache, img.clone());
         img
     }
+
+    /// Image `blob` placed `size` points wide and high in a DeviceN space of its process inks and its
+    /// spot inks, when it holds a spot plate ([`vectorcraft_doc::separated`]) that has ink and a
+    /// spot swatch of its name; a plate without one prints as its process equivalent. `None` for
+    /// other images and where the file can't hold the plates (its colors are RGB, it is a PDF/A file,
+    /// it converts inks from the image's own profile, or the inks don't share a DeviceN space): those
+    /// are written in their composite colors.
+    fn separated_image(&mut self, blob: &vectorcraft_doc::ImageBlob, size: (f64, f64), interpolate: bool) -> Option<Image> {
+        if !blob.is_separated() || self.plain_rgb || self.out.standard == Standard::PdfA2b || crate::images::declares_icc(blob) {
+            return None;
+        }
+        let out = self.out.clone();
+        let image = blob.separated()?;
+        let mut kept: Vec<(&vectorcraft_doc::separated::InkPlate, Colorant)> = vec![];
+        for plate in image.spots().filter(|p| p.data.iter().any(|v| *v > 0)) {
+            if let Some((name, full)) = self.spot_ink(&plate.name) {
+                kept.push((plate, Colorant::Spot { name, alternate: cmyk::Color::new_f32(full[0], full[1], full[2], full[3]) }));
+            }
+        }
+        if kept.is_empty() {
+            return None;
+        }
+        let plates: Vec<_> = kept.iter().map(|(plate, _)| *plate).collect();
+        let (width, height, inks, spots) = crate::images::plates_sized(&image, &plates, size, self.compression)?;
+        let inks = match out.cmyk_pixels().map(|p| p.convert(&inks)) {
+            None => inks,
+            Some((inks, ImageColorspace::Cmyk)) => inks,
+            Some(_) => return None,
+        };
+        let inks = inks.as_chunks::<4>().0;
+        let process: Vec<usize> = (0..4).filter(|&i| inks.iter().any(|px| px[i] > 0)).collect();
+        let colorants = process.iter().map(|&i| Colorant::Process(Process::ALL[i])).chain(kept.into_iter().map(|(_, ink)| ink));
+        let device_n = DeviceNSpace::new(colorants)?;
+        let mut color = Vec::with_capacity(tinted_color_len(device_n.colorants().len(), inks.len())?);
+        for (i, px) in inks.iter().enumerate() {
+            color.extend(process.iter().map(|&ink| px[ink]).chain(spots.iter().map(|plate| plate[i])));
+        }
+        let space = ImageColorspace::DeviceN;
+        Image::from_custom(Tinted { color: Arc::new(color), alpha: None, width, height, space, device_n: Some(device_n) }, interpolate).ok()
+    }
+
     /// Image `im` placed `size` points wide and high, resampled and compressed as the Compression
     /// settings say ([`crate::images::recode`], [`crate::images::recode_cmyk`] for CMYK images);
     /// cached by key (and size when images are resampled). With `interpolate` (and the export's
@@ -294,6 +335,11 @@ impl Exporter<'_> {
             return i.clone();
         }
         let doc = self.doc;
+        let blob = doc.image_blob(im).filter(|_| !self.left_out.contains(key));
+        if let Some(img) = blob.and_then(|blob| self.separated_image(blob, size, interpolate)) {
+            self.images.insert(cache, Some(img.clone()));
+            return Some(img);
+        }
         let out = self.out.clone();
         let profiles = out.source_profiles();
         let then = out.converts_tagged_pixels().then_some(&*out);

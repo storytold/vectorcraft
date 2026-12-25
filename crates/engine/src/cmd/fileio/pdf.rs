@@ -16,7 +16,9 @@ use vectorcraft_pdf::{
 use vectorcraft_render::RenderOptions;
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
-use super::super::flatten::{FlattenOptions, GAPS_COVERED, GRADIENTS_RASTERIZED, OutputNotes, flatten_document_noting_in, see_through_images};
+use super::super::flatten::{
+    FlattenOptions, GAPS_COVERED, GRADIENTS_RASTERIZED, OutputNotes, SPOTS_IN_PROCESS, flatten_document_noting_in, see_through_images,
+};
 use super::super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, has_doc, str_param, switch_or, text_param};
 use super::{ArtboardPick, FormatOption, Note, note_texts, write_or_return};
 use crate::EngineError;
@@ -846,6 +848,9 @@ fn encode_carrying_at(
         if flat_notes.covers_gaps {
             notes.push(Note::loss(GAPS_COVERED));
         }
+        if flat_notes.spots {
+            notes.push(Note::loss(SPOTS_IN_PROCESS));
+        }
     }
     // The flattener, the editing data and the PDF pages can report the same loss.
     let fallback = fallback.then(|| STROKE_OUTLINE_LOBES.to_string());
@@ -912,7 +917,7 @@ fn flattener_options(cmd: &str, set: &PdfSettings, p: &Value) -> Result<Option<F
 /// their regions and keep no alpha, and discarded overprints are dropped. → the document to write
 /// (`None`: `doc` as it is), the flattener's options when it was flattened, and whether an image
 /// made on the pages holds a gradient or mesh, can cover gaps in its art or misses an image that
-/// couldn't be decoded.
+/// couldn't be decoded, and whether art in a spot ink on them is in process inks.
 fn flatten_for(
     cmd: &str,
     doc: &Document,
@@ -921,9 +926,12 @@ fn flatten_for(
     regions: &[craft_geom::Rect],
 ) -> Result<(Option<Document>, Option<FlattenOptions>, OutputNotes)> {
     let Some(mut o) = flattener_options(cmd, set, p)? else { return Ok((None, None, OutputNotes::default())) };
+    o.discards_overprints = o.preserve_overprints && set.advanced.overprint == Overprint::Discard;
     o.preserve_overprints &= set.advanced.overprint == Overprint::Preserve;
     o.no_transparency = Some(see_through_images(doc));
     o.converts_process = !vectorcraft_pdf::keeps_process_numbers(doc, set);
+    o.process_images = !vectorcraft_pdf::keeps_spot_plates(doc, set);
+    o.process_mixes = o.process_images;
     // Without soft masks a rasterized area can't be a rectangle with see-through pixels around
     // its art: it is clipped to its regions (opaque inside them). Rasters keep no alpha either.
     o.clip_complex_regions = true;

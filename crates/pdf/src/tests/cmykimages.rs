@@ -569,6 +569,47 @@ fn image_doc(blob: ImageBlob, w: u32, h: u32) -> Document {
     d
 }
 
+/// The colorants and samples of each DeviceN image in `pdf`.
+fn device_n_images(pdf: &[u8]) -> Vec<(Vec<String>, Vec<u8>)> {
+    let mut found = vec![];
+    for o in Pdf::new(Arc::new(pdf.to_vec())).unwrap().objects() {
+        let Object::Stream(s) = o else { continue };
+        if s.dict().get::<Name<'_>>(b"Subtype").is_none_or(|n| n.as_ref() != b"Image") {
+            continue;
+        }
+        let Some(space) = s.dict().get::<Array<'_>>(b"ColorSpace") else { continue };
+        let mut entries = space.flex_iter();
+        if entries.next::<Name<'_>>().is_some_and(|n| n.as_ref() == b"DeviceN") {
+            let names = entries.next::<Array<'_>>().unwrap().iter::<Name<'_>>().map(|n| n.as_str().to_string()).collect();
+            found.push((names, s.decoded().unwrap().into_owned()));
+        }
+    }
+    found
+}
+
+/// A composite PDF file writes an image with spot plates in the process inks and the spot inks it
+/// has. A plate without a spot swatch prints as its process equivalent. A PDF/A file, and one in
+/// RGB, have the image's composite colors.
+#[test]
+fn a_composite_pdf_keeps_the_spot_plates_of_an_image() {
+    use vectorcraft_doc::separated::{InkPlate, Separated};
+    let plate = |name: &str, cmyk: [f32; 4], data: [u8; 2]| InkPlate { name: name.into(), cmyk, data: data.to_vec() };
+    let plates = vec![
+        plate("Cyan", [0.0; 4], [255, 0]),
+        plate("Spot Orange", [0.0, 0.6, 1.0, 0.0], [128, 0]),
+        plate("Spot Gray", [0.0, 0.0, 0.0, 1.0], [0, 255]),
+    ];
+    let mut d = image_doc(ImageBlob::separated_tiff(&Separated::new(2, 1, plates).unwrap(), None, &[]).unwrap(), 2, 1);
+    let written = |d: &Document, settings: serde_json::Value| device_n_images(&export_with_report(d, &opts(settings)).unwrap().bytes);
+    assert!(written(&d, json!({})).is_empty(), "no spot swatches");
+    d.swatches.push(Swatch { name: "Spot Orange".into(), paint: Paint::solid(Color::cmyk(0.0, 0.6, 1.0, 0.0)), global: true, spot: true });
+    let names = ["Cyan", "Black", "Spot Orange"].map(String::from).to_vec();
+    assert_eq!(written(&d, json!({})), [(names, vec![255, 0, 128, 0, 255, 0])]);
+    for settings in [json!({"standard": "pdfA2b"}), json!({"output": {"conversion": "destination", "destination": SRGB}})] {
+        assert!(written(&d, settings.clone()).is_empty(), "{settings}");
+    }
+}
+
 /// An image placed from a DCS file prints each of its plates on its own ink: a spot plate on its
 /// spot ink's plate, or as its process equivalent when spots print as process. Its composite, the
 /// CMYK samples every other reader sees, never prints on a separation.

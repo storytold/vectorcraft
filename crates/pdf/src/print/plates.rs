@@ -18,6 +18,7 @@ use vectorcraft_doc::overprint::{
 };
 use vectorcraft_doc::placed_document::RESOURCE_PREFIX;
 use vectorcraft_doc::repeater_template::template_name_in;
+use vectorcraft_doc::separated::{InkPlate, Separated};
 use vectorcraft_doc::swatches::{node_paints, override_paints};
 use vectorcraft_doc::{
     AppearanceItem, ColorMode, CopiedArtIds, Document, ImageBlob, Node, NodeKind, PatternDef, PlacedDocument, SYMBOL_EXPORT_TYPE, SYMBOL_NINE_SLICE,
@@ -25,7 +26,7 @@ use vectorcraft_doc::{
 };
 
 use super::{DEFAULT_FREQUENCY, InkSettings, OutputMode, PrintInk, PrintSettings, overprint_black_spots};
-use crate::output::CmykImages;
+use crate::output::{CmykImages, separated_again};
 
 /// The options of [`super::PrintOutput::inks`] by ink name, the first for a name winning: looked
 /// up, not searched for each ink.
@@ -129,6 +130,35 @@ pub fn in_separation_spaces<T>(doc: &Document, set: &PrintSettings, write: impl 
     cms::with_active(own, write)
 }
 
+/// Separates the process inks of the images with spot plates that flattening `doc` made for `flat`
+/// again, as a job of `set` without Preserve CMYK Numbers does with a CMYK image: such a job prints
+/// an image that holds plates as it is, which is right for the plates of a placed DCS file only.
+pub fn separate_flattened_images(flat: &mut Document, doc: &Document, set: &PrintSettings) {
+    if set.color.preserve_numbers || !set.output.mode.separates() {
+        return;
+    }
+    let mut made = flat.images.iter_mut().filter(|(key, blob)| blob.is_separated() && !doc.images.contains_key(*key)).peekable();
+    if made.peek().is_none() {
+        return;
+    }
+    let pixels = separated_again(&separation_cms(doc, set), set.color.intent);
+    for (_, blob) in made {
+        let Some(image) = blob.separated() else { continue };
+        let [c, m, y, k] = cms::PROCESS_PLATES.map(|ink| image.coverage(ink, &|_| true));
+        let inks: Vec<u8> = (0..c.len()).flat_map(|i| [c[i], m[i], y[i], k[i]]).collect();
+        let (inks, _) = pixels.convert(&inks);
+        let process = cms::PROCESS_PLATES.iter().enumerate().map(|(i, ink)| InkPlate {
+            name: (*ink).into(),
+            cmyk: [0.0; 4],
+            data: inks.iter().skip(i).step_by(4).copied().collect(),
+        });
+        let plates = process.chain(image.spots().cloned()).collect();
+        if let Some(separated) = Separated::new(image.width, image.height, plates).and_then(|image| ImageBlob::separated_tiff(&image, None, &[])) {
+            *blob = separated;
+        }
+    }
+}
+
 /// `doc` with the spot swatches that `set` converts to process ([`converted_spots`]) as process
 /// swatches, so they have no ink of their own.
 pub(super) fn without_converted_spots(doc: &Document, set: &PrintSettings) -> Document {
@@ -205,9 +235,20 @@ impl PlateColors {
         inks(doc, &self.cms, c, link, self.intent).on_plate(plate)
     }
 
+    /// The process plates `plates` of a spot stop as the job prints them: without Preserve Numbers
+    /// they are separated again, as [`Self::ink`] does a CMYK color.
+    fn stop_plates(&self, doc: &Document, plates: StopPlates) -> StopPlates {
+        let [c, m, y, k] = plates?;
+        if self.preserve_numbers || [c, m, y, k].iter().all(|v| *v <= 0.0) {
+            return plates;
+        }
+        Some(cms::PROCESS_PLATES.map(|plate| self.ink(doc, plate, &Color::cmyk(c, m, y, k), None)))
+    }
+
     /// A stop can print a spot tint alongside its own process plates. Converting that spot to
     /// process layers its equivalent over the stop's process coverage.
     fn stop_ink(&self, doc: &Document, plate: &str, c: &Color, link: Link, plates: StopPlates) -> f32 {
+        let plates = self.stop_plates(doc, plates);
         let own = stop_inks(doc, &self.cms, c, link, plates, self.intent);
         let (Some(_), Some((name, tint))) = (plates, own.spot.as_ref()) else {
             return self.ink(doc, plate, c, link);
@@ -243,6 +284,7 @@ impl PlateColors {
                 return;
             }
             if swatch.as_deref().is_some_and(|name| !self.converts(name) && doc.swatch(name).is_some_and(|s| s.spot && s.paint.color().is_some())) {
+                *plates = self.stop_plates(doc, *plates);
                 return;
             }
             let link = swatch.as_deref().map(|s| (s, *tint));
@@ -1525,6 +1567,43 @@ mod mask_tests {
     use super::*;
     use crate::{ImportOptions, ImportReport, import_with_report};
     use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
+
+    /// Without Preserve CMYK Numbers, the process inks that flattening puts beside a spot ink, in a
+    /// gradient's stops and in images, separate as a flat color of the same amounts does. The plates
+    /// of an image that the document held before are kept.
+    #[test]
+    fn process_inks_beside_a_spot_ink_separate_again() {
+        let mut doc = Document::new(10.0, 10.0);
+        doc.color_mode = ColorMode::Cmyk;
+        let mut set = PrintSettings::default();
+        set.output.mode = OutputMode::Separations;
+        set.color.profile = cms::FOGRA51_CMYK.into();
+        let black = [0.0, 0.0, 0.0, 1.0];
+        let kept = Separator::new(&doc, &set, false).colors;
+        assert_eq!(kept.stop_plates(&doc, Some(black)), Some(black), "Preserve CMYK Numbers");
+        set.color.preserve_numbers = false;
+        let colors = Separator::new(&doc, &set, false).colors;
+        let flat = cms::PROCESS_PLATES.map(|plate| colors.ink(&doc, plate, &Color::cmyk(0.0, 0.0, 0.0, 1.0), None));
+        assert!(flat.iter().zip(black).any(|(a, b)| (a - b).abs() > 0.05), "black alone separates into other amounts: {flat:?}");
+        assert_eq!(colors.stop_plates(&doc, Some(black)), Some(flat));
+        assert_eq!(colors.stop_plates(&doc, Some([0.0; 4])), Some([0.0; 4]));
+
+        let plate = |name: &str, cmyk: [f32; 4], value: u8| InkPlate { name: name.into(), cmyk, data: vec![value] };
+        let spot = plate("Spot", [0.0, 1.0, 0.0, 0.0], 128);
+        let image = Separated::new(1, 1, vec![plate("Black", [0.0; 4], 255), spot.clone()]).unwrap();
+        let blob = ImageBlob::separated_tiff(&image, None, &[]).unwrap();
+        doc.images.insert("placed".into(), blob.clone());
+        let mut out = doc.clone();
+        out.images.insert("flattened".into(), blob);
+        separate_flattened_images(&mut out, &doc, &set);
+        assert_eq!(out.images["placed"].bytes, doc.images["placed"].bytes);
+        let made = out.images["flattened"].separated().unwrap();
+        assert_eq!(made.spots().cloned().collect::<Vec<_>>(), [spot]);
+        for (plate, want) in cms::PROCESS_PLATES.iter().zip(flat) {
+            let got = f32::from(made.coverage(plate, &|_| true)[0]) / 255.0;
+            assert!((got - want).abs() < 0.02, "{plate}: {got}, not {want}");
+        }
+    }
 
     #[test]
     fn preparing_a_brush_mask_keeps_unrecognized_library_entries() {

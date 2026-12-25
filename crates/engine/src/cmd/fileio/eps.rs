@@ -14,8 +14,8 @@ use vectorcraft_eps::{EpsOptions, Level, Overprint, Preview, Raster};
 use vectorcraft_render::{RenderOptions, Rendered};
 
 use super::super::flatten::{
-    FlattenOptions, GRADIENTS_RASTERIZED, OverWhite, brush_art_shows_transparency, expand_transparent_tile_images, flatten_expanded_noting_in,
-    placed_art_shows_transparency, symbol_art_shows_transparency,
+    FlattenOptions, GRADIENTS_RASTERIZED, OverWhite, SPOTS_IN_PROCESS, brush_art_shows_transparency, expand_transparent_tile_images,
+    flatten_expanded_noting_in, placed_art_shows_transparency, symbol_art_shows_transparency,
 };
 use super::super::{CommandSpec, EngineError, Result, Session, bad, bool_or, cmd, has_doc, str_param, switch_or};
 use super::{ArtboardPick, Encoded, FormatOption};
@@ -162,6 +162,7 @@ fn parse(p: &Value) -> Result<Settings> {
     let d = EpsOptions::default();
     let overprint = choice("overprints", q.overprints.clone(), Overprint::from_id, d.overprint, "preserve or discard")?;
     let mut flatten = flattener(&q, &[])?;
+    flatten.discards_overprints = flatten.preserve_overprints && overprint == Overprint::Discard;
     flatten.preserve_overprints &= overprint == Overprint::Preserve;
     // The writer draws colorized images in their ink.
     flatten.keeps_colorize = true;
@@ -431,6 +432,7 @@ fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Enco
     // over other art they are flattened with it.
     set.flatten.over_white = Some(OverWhite::of(doc, set.eps.level == Level::Three)?);
     set.flatten.ink_images = true;
+    set.flatten.process_images = set.eps.level != Level::Three;
     let expanded = expand_transparent_tile_images(doc, &set.flatten)?;
     let source = expanded.as_ref().unwrap_or(doc);
     // Template layers are not written, so transparency in them does not count.
@@ -469,6 +471,9 @@ fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Enco
     }
     if flat_notes.gradients {
         enc.warnings.push(GRADIENTS_RASTERIZED.into());
+    }
+    if flat_notes.spots {
+        enc.warnings.push(SPOTS_IN_PROCESS.into());
     }
     // An image the flattener draws into a raster on the pages is not one the EPS writer checks.
     if flat_notes.undecoded {

@@ -189,6 +189,55 @@ fn only_blends_compatible_with_white_plate_replacement_keep_inks() {
     }
 }
 
+/// Art whose inks can't be told apart counts as spot art when only a definition it draws, or a
+/// file placed in it, is painted in a spot ink that isn't converted.
+#[test]
+fn flattened_art_finds_the_spot_inks_of_what_it_draws() {
+    let mut d = document();
+    let all = BTreeSet::new();
+    d.patterns.push(PatternDef::new("Tile", vec![Arc::new(square(Paint::solid(Color::WHITE)))]));
+    let mut mixing = square(Paint::solid(Color::BLACK));
+    mixing.blend = BlendMode::Screen;
+    let art = Node::group(NodeId(107), vec![Arc::new(mixing), Arc::new(square(pattern()))]);
+    assert!(matches!(FlattenedSpots::of(&d, &art, &all), FlattenedSpots::None), "a tile in process colors");
+    Arc::make_mut(&mut d.patterns[0].art[0]).appearance.items[0] = AppearanceItem::Fill(FillLayer::new(ink()));
+    assert!(matches!(FlattenedSpots::of(&d, &art, &all), FlattenedSpots::Mixed), "a tile in a spot ink");
+    assert!(matches!(FlattenedSpots::of(&d, &art, &["Ink".to_owned()].into()), FlattenedSpots::None), "a converted ink");
+
+    let dir = crate::tests_links::Folder::new("spots-of-placed-files");
+    for (name, spot) in [("spot.vectorcraft", true), ("process.vectorcraft", false)] {
+        let mut file = crate::tests_links::session();
+        file.execute("swatch.new", &json!({"name": "Ink", "color": "#cc0066", "spot": spot})).unwrap();
+        file.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 40, "height": 40})).unwrap();
+        file.execute("paint.setFill", &json!({"swatch": "Ink"})).unwrap();
+        crate::tests_links::save(&mut file, &dir.file(name));
+        let mut s = crate::tests_links::session();
+        let id = crate::tests_links::place(&mut s, &dir.file(name));
+        let host = &s.doc().unwrap().doc;
+        let found = FlattenedSpots::of(host, host.node(id).unwrap(), &all);
+        assert!(if spot { matches!(found, FlattenedSpots::Mixed) } else { matches!(found, FlattenedSpots::None) }, "{name}");
+    }
+}
+
+/// Flattened art keeps as many spot inks as one color space of the files holds beside the four
+/// process inks.
+#[test]
+fn flattened_art_keeps_as_many_inks_as_a_color_space_holds() {
+    let mut d = document();
+    for (count, keeps) in [(28, true), (29, false)] {
+        let members = (0..count).map(|i| {
+            let name = format!("Ink {i}");
+            if d.swatch(&name).is_none() {
+                d.swatches.push(vectorcraft_color::Swatch { name: name.clone(), paint: Paint::solid(Color::BLACK), global: true, spot: true });
+            }
+            Arc::new(square(Paint::Solid { color: Color::BLACK, swatch: Some(name), tint: 1.0 }))
+        });
+        let art = Node::group(NodeId(107), members.collect());
+        let found = FlattenedSpots::of(&d, &art, &BTreeSet::new());
+        assert!(if keeps { matches!(found, FlattenedSpots::Kept(_)) } else { matches!(found, FlattenedSpots::Mixed) }, "{count} inks");
+    }
+}
+
 fn pixels(rgba: [u8; 4]) -> ImageBlob {
     let img = craft_image_codecs::Image::from_raw(1, 1, ChannelLayout::Rgba, SampleType::U8, rgba.to_vec()).unwrap();
     ImageBlob::png(craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &Default::default()).unwrap())

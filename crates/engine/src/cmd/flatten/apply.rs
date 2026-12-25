@@ -1,11 +1,16 @@
 use std::collections::{HashMap, HashSet};
 
 use vectorcraft_brush::{Brush, BrushKind, BrushLookup};
+use vectorcraft_color::cms::PROCESS_PLATES;
+use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
 use vectorcraft_doc::coverage;
+use vectorcraft_doc::inks::{spot_color, swatch_ink};
 use vectorcraft_doc::open_fills::OpenFill;
 use vectorcraft_doc::pattern::MaskScope;
+use vectorcraft_doc::separated::{InkPlate, MAX_NAME, Separated};
 use vectorcraft_render::draws_transparent_bitmap;
 
+use super::super::rasterfx::{self, FlattenedSpots};
 use super::analysis::{
     LiveClipWork, OutlineOutput, Scratch, TOO_MANY_LIVE_OBJECTS, TooManyLiveObjects, clip_outline_path, clips_nothing_shown, clips_unpainted_art,
     effects_bounds, effects_grid, effects_source, enclosing_transparency, finite, flatten_groups, has_effects, holds_graphics, holds_live_type,
@@ -13,7 +18,8 @@ use super::analysis::{
     shows_transparent_tiles,
 };
 use super::compose::{
-    Builder, CLEAR, Composer, Elem, Fill, Kind, OUTLINE_CORNERS, PlacedRamp, Px, WHITE, grown_clip, painted_outline, smooth_region,
+    Builder, CLEAR, Composer, Elem, Fill, Kind, OUTLINE_CORNERS, PROCESS_PLANE, PlacedRamp, Px, RegionSpots, SPOT_PLANE, SpotInks, WHITE, grown_clip,
+    painted_outline, smooth_region,
 };
 use super::files::{Files, Holds};
 use super::options::FlattenOptions;
@@ -42,6 +48,11 @@ pub(super) struct Plan {
 }
 
 impl Plan {
+    /// Whether it writes art in a kept spot ink in process inks in one of `regions` (`None`: anywhere).
+    pub(super) fn mixes_spots(&self, regions: Option<&[Rect]>) -> bool {
+        self.flat.iter().flat_map(|f| &f.mixed_spots).any(|path| shows_on(path, regions))
+    }
+
     /// Puts the art of each layer of `d` that flattening keeps in the place of the layer, in paint
     /// order: such a layer paints nothing, and the outline and overprint options `o` change the
     /// objects in it one by one. A sublayer that holds the art of a clipping layer
@@ -76,6 +87,8 @@ pub(super) struct Flat {
     /// The open paths in it that Document Setup › Don't Fill Open Paths leaves unpainted: they stay
     /// as paths without paint ([`unpainted_paths`]).
     outlines: Vec<PathData>,
+    /// Where art in a spot ink is composited in process inks.
+    mixed_spots: Vec<PathData>,
 }
 
 /// The visible open paths in `n` (as plain art) that only paint nothing because Don't Fill Open Paths
@@ -178,7 +191,54 @@ struct Raster {
     /// The outline of the pixels the art paints, when the image's [`Around::gapped`] is set or it is
     /// one of [`FlattenOptions::ink_images`]. `None` when that outline has too many corners.
     painted: Option<PathData>,
+    /// Whether it holds art in a spot ink as process colors.
+    mixed_spots: bool,
 }
+
+impl Raster {
+    /// Names the spot plates of its image, when that has any, as `resolve` says: `None` keeps a
+    /// plate's name, and a swatch the document can't take (`Some(None)`) mixes its plate into the
+    /// process inks, as a name no spot plate can have does.
+    fn rename_spots(&mut self, mut resolve: impl FnMut(&str) -> Option<Option<String>>) -> Result<()> {
+        if !self.blob.is_separated() {
+            return Ok(());
+        }
+        let takes = |name: &String| name.len() <= MAX_NAME && !PROCESS_PLATES.contains(&name.as_str());
+        let names: Vec<(String, Option<String>)> =
+            self.blob.spot_plates().into_iter().filter_map(|(key, _)| resolve(&key).map(|name| (key, name.filter(takes)))).collect();
+        let Some(image) = self.blob.separated().filter(|_| !names.is_empty()) else { return Ok(()) };
+        let mut kept: Vec<InkPlate> = vec![];
+        for plate in image.spots() {
+            let name = match names.iter().find(|(key, _)| *key == plate.name) {
+                Some((_, Some(name))) => name.clone(),
+                Some((_, None)) => {
+                    self.mixed_spots = true;
+                    continue;
+                }
+                None => plate.name.clone(),
+            };
+            // Two placed files can define the same ink: they share its plate. Art knocks out the ink
+            // under it on both plates, so a pixel that both print on holds their sum.
+            match kept.iter_mut().find(|p| p.name == name) {
+                Some(same) => same.data.iter_mut().zip(&plate.data).for_each(|(a, b)| *a = a.saturating_add(*b)),
+                None => kept.push(InkPlate { name, ..plate.clone() }),
+            }
+        }
+        let own = |name: &str| !matches!(names.iter().find(|(key, _)| key == name), Some((_, None)));
+        let process = PROCESS_PLATES.iter().map(|ink| {
+            let data = image.coverage_as(ink, &own, &|p| p.cmyk);
+            InkPlate { name: (*ink).into(), cmyk: [0.0; 4], data }
+        });
+        let plates = process.chain(kept).collect();
+        self.blob = Separated::new(image.width, image.height, plates)
+            .and_then(|image| ImageBlob::separated_tiff(&image, None, &[]))
+            .ok_or_else(|| EngineError::Other(SEPARATED_IMAGE.into()))?;
+        Ok(())
+    }
+}
+
+/// The error given when an image with spot plates can't be written.
+const SEPARATED_IMAGE: &str = "Flatten Transparency: an image with spot plates can't be written";
 
 /// What surrounds a group's image.
 #[derive(Default)]
@@ -332,6 +392,10 @@ fn plan_keeping(
     // Geometry effects first: what is left on the art are raster effects.
     let baked = effects::bake_document(&tmp).unwrap_or(tmp);
     let placed_swatches = baked.private_placed_swatches().clone();
+    // The art of placed files names a converted ink by the private name of its swatch.
+    let mut own = o.clone();
+    own.converted_spots.extend(placed_swatches.iter().filter(|(_, w)| o.converted_spots.contains(&w.name)).map(|(key, _)| key.clone()));
+    let o = &own;
     let art: Vec<Node> = baked.layers[0].children().into_iter().flatten().map(|a| (**a).clone()).collect();
     let mut resources = baked.clone();
     // Mounted resource definitions are not destination swatches. Resolve only definitions
@@ -548,10 +612,17 @@ fn plan_keeping(
             // The largest pixels the group can be drawn in.
             let px = 1.0 / raster_scale(extent, o.line_art_ppi.min(o.gradient_ppi).max(1.0));
             let grid = effects::PixelGrid { px, line: 72.0 / src.raster_ppi() };
-            flatten_group(&plain.iter().collect::<Vec<_>>(), o, cmyk, grid, clip_art)
+            let spots = o.keeps_spots().then(|| SpotInks {
+                doc: &baked,
+                placed: &sc.placed_swatches,
+                converted: &o.converted_spots,
+                images: cmyk && !o.process_images && (o.makes_ink_images(src) || o.clips_opaque_images()),
+                names: vec![],
+            });
+            flatten_group(&plain.iter().collect::<Vec<_>>(), spots, o, cmyk, grid, clip_art)
         });
         vectorcraft_doc::cancel::check()?;
-        let Some((mut flat_regions, mut area)) = group.flatten() else {
+        let Some((mut flat_regions, mut area, mixed_spots)) = group.flatten() else {
             // Transparent art that its clip groups or clipping layers hide entirely draws nothing:
             // it is removed. A symbol instance left as it is has no bounds of its own to tell that by.
             let hides = |i: usize| see_through[i] && !symbols_refused[i] && reach(&plain[i]).is_some() && reach(&clipped[i]).is_none();
@@ -562,7 +633,7 @@ fn plan_keeping(
             if !hidden.is_empty() {
                 let outlines = outlines(&hidden);
                 let roots = hidden.iter().map(|&i| roots[i]).collect();
-                out.flat.push(Flat { roots, regions: vec![], area: None, raster: None, lines: None, outlines });
+                out.flat.push(Flat { roots, regions: vec![], area: None, raster: None, lines: None, outlines, mixed_spots: vec![] });
             }
             out.kept.extend(left.iter().map(|&i| roots[i]));
             continue;
@@ -643,16 +714,32 @@ fn plan_keeping(
             underlap(&mut flat_regions);
             vectorcraft_doc::cancel::check()?;
         }
-        out.flat.push(Flat { roots: ids, regions: flat_regions, area, raster, lines, outlines: outlines(&g) });
+        out.flat.push(Flat { roots: ids, regions: flat_regions, area, raster, lines, outlines: outlines(&g), mixed_spots });
     }
     let mut resolved = std::collections::BTreeMap::new();
     for flat in &mut out.flat {
-        for (_, fill) in &mut flat.regions {
+        for (path, fill) in &mut flat.regions {
+            let mut unlinked = false;
             fill.paint.map_links(&mut |_, link, _| {
-                let Some(key) = link.as_ref().filter(|key| sc.placed_swatches.contains_key(*key)) else { return false };
-                *link = resolve_placed_swatch(key, src, &sc.placed_swatches, &mut out.swatches, &mut resolved);
+                let Some((key, w)) = link.as_ref().and_then(|key| Some((key, sc.placed_swatches.get(key)?))) else { return false };
+                let name = resolve_placed_swatch(key, src, &sc.placed_swatches, &mut out.swatches, &mut resolved);
+                unlinked |= name.is_none() && swatch_ink(w).is_some_and(|_| o.keeps_spots() && !o.converted_spots.contains(key));
+                *link = name;
                 true
             });
+            if unlinked {
+                flat.mixed_spots.push(path.clone());
+            }
+        }
+        if let Some(raster) = &mut flat.raster {
+            let resolve = |key: &str| {
+                let placed = sc.placed_swatches.contains_key(key);
+                placed.then(|| resolve_placed_swatch(key, src, &sc.placed_swatches, &mut out.swatches, &mut resolved))
+            };
+            raster.rename_spots(resolve)?;
+            if raster.mixed_spots {
+                flat.mixed_spots.extend(flat.area.as_ref().map(Area::outline));
+            }
         }
     }
     let mut files = Files::new();
@@ -1475,9 +1562,18 @@ fn opaque_and_under(src: &Document, roots: &[NodeId], g: &[usize], groups: &[Nod
 
 /// The regions and the image area replacing one group of overlapping objects (`plain`: the art as
 /// composited; `cmyk`: in a CMYK document; `grid`: the pixels it is drawn in; `clip_art`: the image
-/// is clipped to the art with Clip Complex Regions off too); `None` when it paints nothing.
-fn flatten_group(plain: &[&Node], o: &FlattenOptions, cmyk: bool, grid: effects::PixelGrid, clip_art: bool) -> Option<(Regions, Option<Area>)> {
-    let mut b = Builder { cmyk, grid, see_through_images: o.no_transparency.as_ref(), ..Default::default() };
+/// is clipped to the art with Clip Complex Regions off too); `None` when it paints nothing. With
+/// `spots`, its spot inks composite on plates of their own. Also returns the regions where art in
+/// one of them is in process inks all the same.
+fn flatten_group(
+    plain: &[&Node],
+    spots: Option<SpotInks>,
+    o: &FlattenOptions,
+    cmyk: bool,
+    grid: effects::PixelGrid,
+    clip_art: bool,
+) -> Option<(Regions, Option<Area>, Vec<PathData>)> {
+    let mut b = Builder { cmyk, grid, see_through_images: o.no_transparency.as_ref(), spots, ..Default::default() };
     let elems: Vec<Elem> = plain.iter().filter_map(|n| b.elem(n)).collect();
     if b.shapes.is_empty() {
         return None;
@@ -1498,11 +1594,13 @@ fn flatten_group(plain: &[&Node], o: &FlattenOptions, cmyk: bool, grid: effects:
     // an area paints nothing.
     let (silhouette, loose) = (regions.is_empty() && (clip_art || o.clips_opaque_images())).then(|| b.silhouette(&elems)).unzip();
     if silhouette.as_ref().is_some_and(PathData::is_empty) {
-        return Some((vec![], None));
+        return Some((vec![], None, vec![]));
     }
     let all = over || regions.is_empty() || o.rasterize_all(regions.len());
     let mut vector: Vec<(usize, RegionFill)> = vec![];
     let mut complex: Vec<usize> = vec![];
+    let mut mixed: Vec<usize> = vec![];
+    let spots = b.spots.as_ref();
     let mut gradients_only = !all;
     for (k, r) in regions.iter().enumerate() {
         // Art outside the clipping path of its clip group draws nothing there.
@@ -1510,15 +1608,19 @@ fn flatten_group(plain: &[&Node], o: &FlattenOptions, cmyk: bool, grid: effects:
         let unflat: Vec<usize> = r.sources.iter().filter(shown).copied().filter(|&i| b.kinds[i] != Kind::Vector).collect();
         let fill = match unflat.as_slice() {
             _ if all => Filled::Complex,
-            [] => region_fill(&elems, &r.sources, o, cmyk),
+            [] => region_fill(&elems, &r.sources, spots, o, cmyk),
             // The one gradient there composites with constant art: its colors make a gradient.
             [i] if smooth_region(&elems, &r.sources) => {
-                b.ramps[*i].as_deref().map_or(Filled::Complex, |g| ramp_fill(&elems, &r.sources, &r.path, g, o, cmyk))
+                b.ramps[*i].as_deref().map_or(Filled::Complex, |g| ramp_fill(&elems, &r.sources, &r.path, g, spots, o, cmyk))
             }
             _ => Filled::Complex,
         };
         match fill {
             Filled::Paint(f) => vector.push((k, f)),
+            Filled::Mixed(f) => {
+                mixed.push(k);
+                vector.push((k, f));
+            }
             Filled::Nothing => {}
             Filled::Complex => {
                 gradients_only &= r.sources.iter().filter(shown).all(|&i| b.kinds[i].is_gradient());
@@ -1598,8 +1700,11 @@ fn flatten_group(plain: &[&Node], o: &FlattenOptions, cmyk: bool, grid: effects:
             undecoded_anywhere: false,
         }
     });
+    // One the image took in is the image's to keep or mix.
+    let in_image: HashSet<usize> = complex.iter().copied().collect();
+    let mixed = mixed.into_iter().filter(|k| !in_image.contains(k)).map(|k| regions[k].path.clone()).collect();
     let vector = vector.into_iter().map(|(k, f)| (regions[k].path.clone(), f)).collect();
-    Some((vector, area))
+    Some((vector, area, mixed))
 }
 
 #[cfg(test)]
@@ -1661,6 +1766,8 @@ pub(crate) fn with_clips_ignored<T>(f: impl FnOnce() -> T) -> T {
 enum Filled {
     /// A region of this paint.
     Paint(RegionFill),
+    /// A region of this paint, in process colors though a kept spot ink paints it.
+    Mixed(RegionFill),
     /// Nothing paints it.
     Nothing,
     /// It is rasterized.
@@ -1684,16 +1791,59 @@ struct Composited {
 fn region_color<'a>(c: &mut Composer<'a>, elems: &'a [Elem], o: &FlattenOptions, cmyk: bool) -> Composited {
     c.plane = 0;
     let alone = c.eval(elems, CLEAR);
-    // The white goes under the finished art, as under the renderer's: blend modes read only the art.
-    let on_page = |p: Px| if o.preserve_alpha { p } else { composite(BlendMode::Normal, WHITE, p) };
-    let px = on_page(alone);
+    let px = on_page(alone, o);
     let rgb = [px[0], px[1], px[2]];
     // The K plane composites the same way.
     let k = cmyk.then(|| {
         c.plane = 1;
-        on_page(c.eval(elems, CLEAR))[0]
+        on_page(c.eval(elems, CLEAR), o)[0]
     });
     Composited { inks: k.map(|k| planes_cmyk(rgb, k)), px, k, painted: alone[3] >= 0.5 / 255.0 }
+}
+
+/// The art's pixel `p` over white, or as it is with Preserve Alpha. The white goes under the
+/// finished art, as under the renderer's: blend modes read only the art.
+fn on_page(p: Px, o: &FlattenOptions) -> Px {
+    if o.preserve_alpha { p } else { composite(BlendMode::Normal, WHITE, p) }
+}
+
+/// Less ink than this rounds to none.
+const NO_INK: f32 = 0.5 / 255.0;
+
+/// What a region whose spot inks are kept prints.
+struct Printed {
+    /// Its process inks without the spot inks: C, M, Y and K in a CMYK document, else how much
+    /// display R, G and B they take from white, and 0.
+    process: [f32; 4],
+    /// Per spot ink there, its place in [`SpotInks::names`] and its amount.
+    spots: Vec<(usize, f32)>,
+}
+
+impl Printed {
+    /// What the region `c` composites on the plates of `spots`, each plate by itself as
+    /// [`region_color`] composites the colors.
+    fn of<'a>(c: &mut Composer<'a>, elems: &'a [Elem], spots: &RegionSpots, o: &FlattenOptions, cmyk: bool) -> Self {
+        let mut plane = |plane: usize| {
+            c.plane = plane;
+            let [x, y, z, _] = on_page(c.eval(elems, CLEAR), o);
+            [x, y, z]
+        };
+        let color = plane(PROCESS_PLANE);
+        let k = if cmyk { plane(PROCESS_PLANE + 1)[0] } else { 1.0 };
+        let spots = spots.inks.iter().map(|&ink| (ink, (1.0 - plane(SPOT_PLANE + ink)[0]).clamp(0.0, 1.0))).collect();
+        Printed { process: planes_cmyk(color, k), spots }
+    }
+}
+
+/// The spot tint `amount` of swatch `name`, whose ink is `ink`.
+fn spot_tint(name: &str, ink: Color, amount: f32) -> Paint {
+    Paint::Solid { color: ink.tinted(amount), swatch: Some(name.to_owned()), tint: amount }
+}
+
+/// A stop at `offset` that prints `amount` of the ink of swatch `name` over the process inks
+/// `process`, and shows `color`.
+fn mixed_stop(offset: f32, name: &str, amount: f32, process: [f32; 4], color: Color) -> GradientStop {
+    GradientStop { swatch: Some(name.to_owned()), tint: amount, plates: Some(process), ..GradientStop::new(offset, color) }
 }
 
 /// The display color `rgb` of flat art as `o` writes it: gray ink on a plate, else working RGB.
@@ -1701,31 +1851,68 @@ fn flat_color(rgb: [f32; 3], o: &FlattenOptions) -> Color {
     if o.plate { Color::from_display_rgb_in(rgb, vectorcraft_color::cms::Model::Gray) } else { Color::from_display_rgb(rgb) }
 }
 
-/// The flat color of a region covered by `sources` (CMYK in a `cmyk` document).
-fn region_fill(elems: &[Elem], sources: &[usize], o: &FlattenOptions, cmyk: bool) -> Filled {
+/// The flat color of a region covered by `sources` (CMYK in a `cmyk` document), with the kept
+/// `spots`.
+fn region_fill(elems: &[Elem], sources: &[usize], spots: Option<&SpotInks>, o: &FlattenOptions, cmyk: bool) -> Filled {
     let mut c = Composer::new(sources);
-    let Composited { inks, px, k, painted } = region_color(&mut c, elems, o, cmyk);
+    let got = region_color(&mut c, elems, o, cmyk);
     if c.unsampled {
         return Filled::Complex;
     }
-    if !painted {
+    if !got.painted {
         return Filled::Nothing;
     }
-    let color = inks.map_or_else(|| flat_color([px[0], px[1], px[2]], o), |[c, m, y, k]| Color::cmyk(c, m, y, k));
-    original_or_process(c.top, color, px, k, o)
+    flat_fill(&mut c, elems, &got, spots, o, cmyk)
 }
 
-/// Retain an unchanged solid ink; the gradient caller handles its own overprint.
-fn original_or_process(top: Option<&Fill>, color: Color, px: Px, k: Option<f32>, o: &FlattenOptions) -> Filled {
+/// The paint of a region of one color, `got`, which `c` composited: the paint on top where it shows
+/// as it is, a tint of the one spot ink that prints there, with the process inks it mixes with in a
+/// CMYK document, or the color in process inks. The gradient caller handles its own overprint.
+fn flat_fill<'a>(c: &mut Composer<'a>, elems: &'a [Elem], got: &Composited, spots: Option<&SpotInks>, o: &FlattenOptions, cmyk: bool) -> Filled {
+    let px = got.px;
     let rgb = [px[0], px[1], px[2]];
+    let fill = |paint, overprint| RegionFill { paint, alpha: px[3], overprint, line: 0 };
+    let used = spots.and_then(|spots| Some((spots, RegionSpots::of(elems, c.sources)?)));
+    let printed = used.as_ref().filter(|(_, used)| used.by_plate).map(|(_, used)| Printed::of(c, elems, used, o, cmyk));
     // A paint showing as it is keeps its colour (spot, process, swatch) and overprint.
     let near = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-3);
-    let same = |f: &Fill| px[3] >= 1.0 - 1e-4 && near(&f.planes[0], &rgb) && k.is_none_or(|k| near(&f.planes[1][..1], &[k]));
-    let (paint, overprint) = match top {
-        Some(f) if matches!(f.paint, Paint::Solid { .. }) && o.preserve_overprints && same(f) => (f.paint.clone(), f.overprint),
-        _ => (Paint::solid(color), false),
+    let same = |f: &Fill| {
+        px[3] >= 1.0 - 1e-4
+            && near(&f.planes[0], &rgb)
+            && got.k.is_none_or(|k| near(&f.planes[1][..1], &[k]))
+            && printed.as_ref().is_none_or(|p| {
+                near(&f.solid_process(cmyk), &p.process) && p.spots.iter().all(|&(ink, amount)| near(&[f.solid_tint(ink)], &[amount]))
+            })
     };
-    Filled::Paint(RegionFill { paint, alpha: px[3], overprint, line: 0 })
+    if let Some(f) = c.top
+        && matches!(f.paint, Paint::Solid { .. })
+        && o.preserve_overprints
+        && same(f)
+    {
+        return Filled::Paint(fill(f.paint.clone(), f.overprint));
+    }
+    let color = got.inks.map_or_else(|| flat_color(rgb, o), |[c, m, y, k]| Color::cmyk(c, m, y, k));
+    let process = fill(Paint::solid(color), false);
+    let Some((spots, _)) = used else { return Filled::Paint(process) };
+    let Some(Printed { process: under, spots: amounts }) = printed else { return Filled::Mixed(process) };
+    let mut inked = amounts.into_iter().filter(|(_, amount)| *amount >= NO_INK);
+    let Some((ink, amount)) = inked.next() else { return Filled::Paint(process) };
+    if inked.next().is_some() {
+        // Only an image can hold more than one spot ink.
+        return if spots.images { Filled::Complex } else { Filled::Mixed(process) };
+    }
+    let name = &spots.names[ink];
+    let Some(solid) = spots.color(name) else { return Filled::Mixed(process) };
+    if under.iter().all(|v| *v < NO_INK) {
+        return Filled::Paint(fill(spot_tint(name, solid, amount), false));
+    }
+    if !cmyk || o.process_mixes {
+        return Filled::Mixed(process);
+    }
+    // Only a gradient's stop prints process inks with a spot ink.
+    let stops = [0.0, 1.0].map(|at| mixed_stop(at, name, amount, under, color)).to_vec();
+    let paint = GradientPaint::new(Gradient::new(GradientKind::Linear, stops));
+    Filled::Paint(fill(Paint::Gradient(Box::new(paint)), false))
 }
 
 /// Most stops a region's gradient ([`ramp_fill`]) gets.
@@ -1738,20 +1925,34 @@ const RAMP_TOLERANCE: f32 = 1.0 / 255.0;
 /// Halvings of a span between two stops of a region's gradient, at most.
 const RAMP_DEPTH: u32 = 12;
 
-/// A color of a region's gradient: its channels (display R, G, B and 0, or C, M, Y and K) and alpha.
-type RampColor = [f32; 5];
+/// A color of a region's gradient: its channels (display R, G, B and 0, or C, M, Y and K), then
+/// with kept spot inks those of the process inks alone and the amount of spot ink, and its alpha.
+type RampColor = [f32; 10];
 
 /// The region covered by `sources` where `g` (placed in the document) is the only art without a
 /// flat color: `g`'s geometry with stops of the colors the art composites at each place along
 /// it (CMYK in a `cmyk` document), where the colors between those stops stay within
 /// [`RAMP_TOLERANCE`] of the art's with at most [`RAMP_STOPS`] stops. Rasterized where they don't.
-fn ramp_fill(elems: &[Elem], sources: &[usize], path: &PathData, placed: &PlacedRamp, o: &FlattenOptions, cmyk: bool) -> Filled {
-    use vectorcraft_color::{Gradient, GradientPaint, GradientStop};
+/// Where one of the kept `spots` prints, the stops are its tints, with the process inks it mixes
+/// with in a CMYK document.
+fn ramp_fill(
+    elems: &[Elem],
+    sources: &[usize],
+    path: &PathData,
+    placed: &PlacedRamp,
+    spots: Option<&SpotInks>,
+    o: &FlattenOptions,
+    cmyk: bool,
+) -> Filled {
     let g = &placed.paint;
     let Some(places) = &placed.places else { return Filled::Complex };
+    let used = spots.and_then(|spots| Some((spots, RegionSpots::of(elems, sources)?)));
+    // The most of each spot ink there, by its place in the inks of `used`.
+    let mut most = vec![0.0f32; used.as_ref().map_or(0, |(_, used)| used.inks.len())];
     let mut failed = false;
     let mut painted = false;
     let mut first_sample = None;
+    let mut first_inks: Option<Vec<(usize, f32)>> = None;
     let mut constant = true;
     let mut overprint = o.preserve_overprints;
     let mut at = |t: f32| -> RampColor {
@@ -1763,8 +1964,21 @@ fn ramp_fill(elems: &[Elem], sources: &[usize], path: &PathData, placed: &Placed
         // Keep overprint only while every sampled color and alpha still equals the top
         // source gradient. Composed colors already include the paint underneath them.
         overprint &= c.top.is_some_and(|f| f.overprint && f.unchanged_at(t, &got.px, got.k));
-        let [a, b, c, d] = got.inks.unwrap_or([got.px[0], got.px[1], got.px[2], 0.0]);
-        let sample = [a, b, c, d, got.px[3].min(1.0)];
+        let alpha = got.px[3].min(1.0);
+        let mut sample: RampColor = [0.0; 10];
+        sample[..4].copy_from_slice(&got.inks.unwrap_or([got.px[0], got.px[1], got.px[2], 0.0]));
+        if let Some((_, used)) = used.as_ref().filter(|(_, used)| used.by_plate) {
+            let printed = Printed::of(&mut c, elems, used, o, cmyk);
+            sample[4..8].copy_from_slice(&printed.process);
+            sample[8] = printed.spots.iter().map(|(_, amount)| amount).sum();
+            for (most, (_, amount)) in most.iter_mut().zip(&printed.spots) {
+                *most = most.max(amount * alpha);
+            }
+            // Inks of one color can trade places under a color and a sum that stay the same.
+            let first = first_inks.get_or_insert_with(|| printed.spots.clone());
+            constant &= first.iter().zip(&printed.spots).all(|((_, a), (_, b))| (a - b).abs() <= RAMP_TOLERANCE);
+        }
+        sample[9] = alpha;
         constant &= near_ramp(first_sample.get_or_insert(sample), &sample);
         sample
     };
@@ -1796,29 +2010,54 @@ fn ramp_fill(elems: &[Elem], sources: &[usize], path: &PathData, placed: &Placed
     if stops.len() > RAMP_STOPS || failed {
         return Filled::Complex;
     }
-    if !painted || stops.iter().all(|(_, c)| c[4] < 0.5 / 255.0) {
+    if !painted || stops.iter().all(|(_, c)| c[9] < NO_INK) {
         return Filled::Nothing;
     }
-    let color = |[a, b, c, d, _]: RampColor| if cmyk { Color::cmyk(a, b, c, d) } else { flat_color([a, b, c], o) };
     // Art over the gradient that hides it leaves one color.
-    if let Some((_, first)) = stops.first().copied()
-        && constant
-    {
+    if constant {
         let mut c = Composer::new(sources);
         c.along = Some(0.0);
         let got = region_color(&mut c, elems, o, cmyk);
-        return match original_or_process(c.top, color(first), got.px, got.k, o) {
+        return match flat_fill(&mut c, elems, &got, spots, o, cmyk) {
             Filled::Paint(f) => Filled::Paint(RegionFill { overprint: f.overprint || overprint, ..f }),
+            Filled::Mixed(f) => Filled::Mixed(RegionFill { overprint: f.overprint || overprint, ..f }),
             other => other,
         };
     }
-    let stops = stops.into_iter().map(|(t, c)| GradientStop { opacity: c[4], ..GradientStop::new(t, color(c)) }).collect();
+    let mut mixed = false;
+    // The one spot ink that prints there: its swatch, its color, and whether it is alone.
+    let mut ink = None;
+    if let Some((spots, used)) = &used {
+        let mut inked = used.inks.iter().zip(&most).filter(|(_, most)| **most >= NO_INK).map(|(ink, _)| &spots.names[*ink]);
+        let alone = stops.iter().all(|(_, c)| c[4..8].iter().all(|v| *v * c[9] < NO_INK));
+        match (inked.next(), inked.next()) {
+            _ if !used.by_plate => mixed = true,
+            (None, _) => {}
+            (Some(name), None) if alone || (cmyk && !o.process_mixes) => {
+                ink = spots.color(name).map(|color| (name, color, alone));
+                mixed = ink.is_none();
+            }
+            (Some(_), Some(_)) if spots.images => return Filled::Complex,
+            _ => mixed = true,
+        }
+    }
+    let color = |[a, b, c, d, ..]: RampColor| if cmyk { Color::cmyk(a, b, c, d) } else { flat_color([a, b, c], o) };
+    let stop = |(t, c): (f32, RampColor)| {
+        let stop = match ink {
+            Some((name, solid, true)) => GradientStop { swatch: Some(name.clone()), tint: c[8], ..GradientStop::new(t, solid.tinted(c[8])) },
+            Some((name, _, false)) => mixed_stop(t, name, c[8], [c[4], c[5], c[6], c[7]], color(c)),
+            None => GradientStop::new(t, color(c)),
+        };
+        GradientStop { opacity: c[9], ..stop }
+    };
+    let stops = stops.into_iter().map(stop).collect();
     let gradient = Gradient { stops, spread: g.gradient.spread, repeats: g.gradient.repeats, ..Gradient::new(g.gradient.kind, vec![]) };
     let paint = GradientPaint { geom: g.geom, angle: g.angle, ..GradientPaint::new(gradient) };
     if paint.gradient.is_spread() && !path.bounds().is_some_and(|b| spread_fits(&paint, b)) {
         return Filled::Complex;
     }
-    Filled::Paint(RegionFill { paint: Paint::Gradient(Box::new(paint)), alpha: 1.0, overprint, line: 0 })
+    let fill = RegionFill { paint: Paint::Gradient(Box::new(paint)), alpha: 1.0, overprint, line: 0 };
+    if mixed { Filled::Mixed(fill) } else { Filled::Paint(fill) }
 }
 
 /// Whether a file can hold gradient `paint` over `bounds`. Writers unroll spread gradients over the
@@ -1833,11 +2072,11 @@ pub(super) fn spread_fits(paint: &vectorcraft_color::GradientPaint, bounds: Rect
 }
 
 /// Fit the span using the endpoint retained in the output, retrying the source jump if needed.
-fn append_span(
-    at: &mut impl FnMut(f32) -> RampColor,
-    (t0, first): (f32, RampColor),
-    (t1, last): (f32, RampColor),
-    stops: &mut Vec<(f32, RampColor)>,
+fn append_span<const N: usize>(
+    at: &mut impl FnMut(f32) -> [f32; N],
+    (t0, first): (f32, [f32; N]),
+    (t1, last): (f32, [f32; N]),
+    stops: &mut Vec<(f32, [f32; N])>,
 ) -> bool {
     let retained = stops.last().filter(|(t, c)| *t == t0 && near_ramp(c, &first)).map(|(_, c)| *c);
     let start = retained.unwrap_or_else(|| {
@@ -1869,26 +2108,28 @@ fn append_span(
     stops.len() <= RAMP_STOPS
 }
 
-/// Whether colors `a` and `b` of a region's gradient look alike: their alphas, and their channels
-/// as much as each shows (times its alpha), within [`RAMP_TOLERANCE`].
-fn near_ramp(a: &RampColor, b: &RampColor) -> bool {
-    (a[4] - b[4]).abs() <= RAMP_TOLERANCE && (0..4).all(|i| (a[i] * a[4] - b[i] * b[4]).abs() <= RAMP_TOLERANCE)
+/// Whether colors `a` and `b` of a region's gradient (their channels, then their alpha) look and
+/// print alike: their alphas, and their channels as much as each shows (times its alpha), within
+/// [`RAMP_TOLERANCE`].
+fn near_ramp<const N: usize>(a: &[f32; N], b: &[f32; N]) -> bool {
+    let (alpha, other) = (a[N - 1], b[N - 1]);
+    (alpha - other).abs() <= RAMP_TOLERANCE && a.iter().zip(b).take(N - 1).all(|(a, b)| (a * alpha - b * other).abs() <= RAMP_TOLERANCE)
 }
 
 /// Adds to `stops` (in order) the stops between `(t0, c0)` and `(t1, c1)` that keep the colors
 /// in between, which `at` gives, within [`RAMP_TOLERANCE`] of the straight mix of the two: none
 /// when the mix is close enough, else the halfway stop and those on either side of it. `false`
 /// when [`RAMP_DEPTH`] halvings or [`RAMP_STOPS`] stops don't get close enough.
-fn split(
-    at: &mut impl FnMut(f32) -> RampColor,
-    (t0, c0): (f32, RampColor),
-    (t1, c1): (f32, RampColor),
+fn split<const N: usize>(
+    at: &mut impl FnMut(f32) -> [f32; N],
+    (t0, c0): (f32, [f32; N]),
+    (t1, c1): (f32, [f32; N]),
     depth: u32,
-    stops: &mut Vec<(f32, RampColor)>,
+    stops: &mut Vec<(f32, [f32; N])>,
 ) -> bool {
     // Mixed as the renderer mixes a gradient's stops: color and alpha each on its own.
-    let mix = |u: f32| -> RampColor { std::array::from_fn(|i| c0[i] + (c1[i] - c0[i]) * u) };
-    let off = |u: f32, c: &RampColor| !near_ramp(&mix(u), c);
+    let mix = |u: f32| -> [f32; N] { std::array::from_fn(|i| c0[i] + (c1[i] - c0[i]) * u) };
+    let off = |u: f32, c: &[f32; N]| !near_ramp(&mix(u), c);
     let half = at((t0 + t1) / 2.0);
     if !off(0.5, &half) && !off(0.25, &at(t0 + (t1 - t0) * 0.25)) && !off(0.75, &at(t0 + (t1 - t0) * 0.75)) {
         return true;
@@ -1999,17 +2240,66 @@ fn draw_image(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around: Around
     };
     let paper = if o.preserve_alpha { 0 } else { 255 };
     let fallbacks = vectorcraft_render::rasterize_band_fallbacks;
+    let (width, height) = vectorcraft_render::region_pixels(region, scale);
+    // The spot inks the art keeps, and the art with its process inks alone, for an ink image that
+    // can hold their plates.
+    let whole = Node::group(NodeId(0), art.iter().cloned().map(Arc::new).collect());
+    let spots = if o.keeps_spots() { FlattenedSpots::of(doc, &whole, &o.converted_spots) } else { FlattenedSpots::None };
+    let kept = match &spots {
+        FlattenedSpots::Kept(s)
+            if !o.process_images
+                && s.inks().all(|ink| ink.len() <= MAX_NAME)
+                && Separated::fits(width, height, s.inks().count() + PROCESS_PLATES.len()) =>
+        {
+            Some(s)
+        }
+        _ => None,
+    };
+    let process = kept.map(|s| {
+        let (d, art) = s.process(doc, &whole);
+        isolated_doc(&d, vec![art])
+    });
+    // The plates of the kept spot inks that print there, by how much `cover`, premultiplied
+    // coverage, hides each pixel when the image has hard edges.
+    let plates = |r: &mut vectorcraft_render::Renderer, bands: bool, cover: Option<&[u8]>| -> Result<Vec<InkPlate>> {
+        let Some(spots) = kept else { return Ok(vec![]) };
+        let cms = vectorcraft_color::cms::active();
+        let opts = vectorcraft_render::RenderOptions { background: Some([255; 4]), coverage_bands: bands, ..opts.clone() };
+        let mut plates = vec![];
+        for ink in spots.inks() {
+            let Some(color) = spot_color(doc, ink) else { continue };
+            let (d, art) = spots.plate(doc, &whole, ink);
+            let before = fallbacks();
+            let mut plate = vectorcraft_render::Renderer::new().render_region_with(&isolated_doc(&d, vec![art]), region, scale, &opts).pixels;
+            vectorcraft_doc::cancel::check()?;
+            mend(r, &mut plate, 255, bands, fallbacks() != before)?;
+            let mut data = rasterfx::coverage(&plate);
+            if let Some(cover) = cover.filter(|_| !o.anti_alias) {
+                for (v, k) in data.iter_mut().zip(alphas(cover)) {
+                    *v = whole_pixel(*v, k);
+                }
+            }
+            if data.iter().any(|v| *v > 0) {
+                plates.push(InkPlate { name: ink.to_owned(), cmyk: cms.to_cmyk(&color, cms.settings().intent), data });
+            }
+        }
+        Ok(plates)
+    };
     if no_alpha && doc.color_mode == ColorMode::Cmyk {
         // Drawn as inks over the paper: as screen colours, the file would separate them again,
         // and a CMYK colour comes back with other inks (K moves into C, M and Y).
         let before = fallbacks();
-        let mut inks = r.render_region_inks(&tmp, region, scale, &opts);
+        let mut inks = match &process {
+            Some(process) => vectorcraft_render::Renderer::new().render_region_inks(process, region, scale, &opts),
+            None => r.render_region_inks(&tmp, region, scale, &opts),
+        };
         vectorcraft_doc::cancel::check()?;
         mend(&mut r, &mut inks, 0, false, fallbacks() != before)?;
-        let (width, height) = vectorcraft_render::region_pixels(region, scale);
+        let plates = plates(&mut r, false, None)?;
         // Past the size of a CMYK image: drawn in screen colours, below.
-        if let Some(blob) = Inks::new(width, height, inks).and_then(|i| ImageBlob::cmyk_tiff(&i)) {
-            return Ok((Raster { blob, width, height, xf, clip, painted: None }, false));
+        if let Some(blob) = Inks::new(width, height, inks).and_then(|i| ink_image(i, plates)) {
+            let mixed_spots = kept.is_none() && prints_spots(doc, &whole, &spots, region, clip.as_ref(), scale)?;
+            return Ok((Raster { blob, width, height, xf, clip, painted: None, mixed_spots }, false));
         }
     }
     // The drawing stops early when cancelled, so each check below comes before its image is used.
@@ -2037,7 +2327,13 @@ fn draw_image(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around: Around
         if ink_amounts {
             // The file writes the image over the paper, so it is opaque here, in the inks the art
             // puts down, and clipped to the pixels the art covers.
-            let drawn = r.render_region_inks_and_coverage(&tmp, &coverage_doc, region, scale, &opts, coverage_opacity);
+            let drawn = match &process {
+                Some(process) => {
+                    let mut r = vectorcraft_render::Renderer::new();
+                    r.render_region_inks_and_coverage(process, &coverage_doc, region, scale, &opts, coverage_opacity)
+                }
+                None => r.render_region_inks_and_coverage(&tmp, &coverage_doc, region, scale, &opts, coverage_opacity),
+            };
             vectorcraft_doc::cancel::check()?;
             let vectorcraft_render::RegionCoverage { art: mut inks, coverage: mut cover, coverage_bands } = drawn;
             mend(&mut r, &mut inks.pixels, 0, coverage_bands, fallbacks() != before)?;
@@ -2049,18 +2345,19 @@ fn draw_image(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around: Around
             if !o.anti_alias {
                 // A pixel is the art's whole color or none of it.
                 for (px, k) in inks.pixels.as_chunks_mut::<4>().0.iter_mut().zip(alphas(&cover.pixels)) {
-                    *px = if k >= 128 { px.map(|v| ((u32::from(v) * 255 + u32::from(k) / 2) / u32::from(k)).min(255) as u8) } else { [0; 4] };
+                    *px = px.map(|v| whole_pixel(v, k));
                 }
             }
-            let (width, height) = (inks.width, inks.height);
+            let plates = plates(&mut r, coverage_bands, Some(&cover.pixels))?;
             let painted = painted_outline(&covered, width as usize, region.origin(), 1.0 / scale, OUTLINE_CORNERS);
             vectorcraft_doc::cancel::check()?;
             // Past the size of a CMYK image, or scattered over too many pixels to clip to: drawn in
             // screen colors, below.
             if let Some(painted) = painted
-                && let Some(blob) = Inks::new(width, height, inks.pixels).and_then(|i| i.into_cmyk_tiff(None, None))
+                && let Some(blob) = Inks::new(width, height, inks.pixels).and_then(|i| ink_image(i, plates))
             {
-                return Ok((Raster { blob, width, height, xf, clip, painted: Some(painted) }, coverage_bands));
+                let mixed_spots = kept.is_none() && prints_spots(doc, &whole, &spots, region, clip.as_ref(), scale)?;
+                return Ok((Raster { blob, width, height, xf, clip, painted: Some(painted), mixed_spots }, coverage_bands));
             }
         }
         let drawn = r.render_region_and_coverage(&tmp, &coverage_doc, region, scale, &opts, coverage_opacity);
@@ -2113,8 +2410,60 @@ fn draw_image(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around: Around
     let opts = craft_image_codecs::EncodeOptions { png_compression: craft_image_codecs::PngCompression::Fast, ..Default::default() };
     let png = craft_image_codecs::encode(&raw, craft_image_codecs::Format::Png, &opts)
         .map_err(|e| EngineError::Other(format!("Flatten Transparency: {e}")))?;
-    let raster = Raster { blob: ImageBlob::new("image/png", png), width: img.width, height: img.height, xf, clip, painted: None };
+    let mixed_spots = prints_spots(doc, &whole, &spots, region, clip.as_ref(), scale)?;
+    let raster = Raster { blob: ImageBlob::new("image/png", png), width: img.width, height: img.height, xf, clip, painted: None, mixed_spots };
     Ok((raster, coverage_bands))
+}
+
+/// Ink amount `v` of a pixel of an image with hard edges that the art hides `k` of: the art's whole
+/// color or none of it.
+fn whole_pixel(v: u8, k: u8) -> u8 {
+    if k >= 128 { ((u32::from(v) * 255 + u32::from(k) / 2) / u32::from(k)).min(255) as u8 } else { 0 }
+}
+
+/// The CMYK image of process inks `inks`, with the spot plates `plates` when there are any. `None`
+/// when it can't be written.
+fn ink_image(inks: Inks, plates: Vec<InkPlate>) -> Option<ImageBlob> {
+    if plates.is_empty() {
+        return inks.into_cmyk_tiff(None, None);
+    }
+    let process = PROCESS_PLATES.iter().enumerate().map(|(i, name)| {
+        let data = inks.data.as_chunks::<4>().0.iter().map(|px| px[i]).collect();
+        InkPlate { name: (*name).into(), cmyk: [0.0; 4], data }
+    });
+    let image = Separated::new(inks.width, inks.height, process.chain(plates).collect())?;
+    ImageBlob::separated_tiff(&image, None, &[])
+}
+
+/// Whether one of the spot inks `spots` of `art`, art of `doc`, prints in the part of `region` that
+/// `clip` shows; always for inks that can't be told apart. It is drawn at `scale` pixels per point,
+/// two at most. Fails on cancellation.
+fn prints_spots(doc: &Document, art: &Node, spots: &FlattenedSpots, region: Rect, clip: Option<&PathData>, scale: f64) -> Result<bool> {
+    let spots = match spots {
+        FlattenedSpots::None => return Ok(false),
+        FlattenedSpots::Mixed => return Ok(true),
+        FlattenedSpots::Kept(spots) | FlattenedSpots::Process(spots) => spots,
+    };
+    // Smooth edges show hairlines thinner than a pixel. With a clip the edges are hard: a pixel on the
+    // edge that the clip shares with other art is on one side of it.
+    let opts = vectorcraft_render::RenderOptions {
+        background: Some([255; 4]),
+        skip_templates: true,
+        anti_alias: if clip.is_some() { vectorcraft_render::AntiAlias::None } else { Default::default() },
+        ..Default::default()
+    };
+    for ink in spots.inks() {
+        let (mut d, mut art) = spots.plate(doc, art, ink);
+        if let Some(clip) = clip {
+            art = rasterfx::clip_group(&mut d, clip.clone(), FillRule::NonZero, art);
+        }
+        let plate = vectorcraft_render::Renderer::new().render_region_with(&isolated_doc(&d, vec![art]), region, scale.min(2.0), &opts);
+        vectorcraft_doc::cancel::check()?;
+        if rasterfx::coverage(&plate.pixels).iter().any(|v| *v > 0) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether drawing `part` at the flattening raster's scale counts an image decode failure.
@@ -2591,6 +2940,8 @@ pub(crate) struct OutputNotes {
     pub(crate) gradients: bool,
     /// The outline of an opaque image can cover gaps in its art.
     pub(crate) covers_gaps: bool,
+    /// Art in a spot ink that stays apart went into process inks.
+    pub(crate) spots: bool,
     /// An image in the art couldn't be decoded and is missing from an image.
     pub(crate) undecoded: bool,
     /// An image in the art couldn't be decoded and is missing from an image, wherever that image is.
@@ -3614,6 +3965,7 @@ fn flatten_expanded_with(
     notes.flattened = !plan.flat.is_empty();
     notes.gradients = areas().flat_map(|a| &a.gradients).any(|path| shows_on(path, regions));
     notes.covers_gaps = areas().flat_map(|a| &a.loose).any(|path| shows_on(path, regions));
+    notes.spots = plan.mixes_spots(regions);
     notes.undecoded = areas().flat_map(|a| &a.undecoded).any(|path| shows_on(path, note_regions));
     notes.undecoded_anywhere = areas().any(|a| a.undecoded_anywhere);
     if plan.flat.is_empty() && !plan.work.iter().any(|k| k.changes) {
@@ -4367,8 +4719,11 @@ fn lend_swatches(d: &mut Document, plan: &Plan) {
     if plan.swatches.is_empty() {
         return;
     }
-    let mut linked: BTreeSet<String> = BTreeSet::new();
+    // The image plates of a spot ink name its swatch too.
+    let plates = plan.flat.iter().filter_map(|f| f.raster.as_ref()).flat_map(|r| r.blob.spot_plates());
+    let mut linked: BTreeSet<String> = plates.map(|(name, _)| name).collect();
     let mut paints: Vec<Paint> = plan.flat.iter().flat_map(|f| &f.regions).map(|(_, f)| f.paint.clone()).collect();
+    paints.extend(plan.swatches.iter().filter(|w| linked.contains(&w.name)).map(|w| w.paint.clone()));
     while let Some(mut paint) = paints.pop() {
         paint.map_links(&mut |_, link, _| {
             if let Some(name) = link
@@ -7465,6 +7820,32 @@ mod tests {
         }
     }
 
+    /// Two placed files' plates of one ink become one plate with the ink of both.
+    #[test]
+    fn plates_of_one_ink_add_up_to_one_plate() {
+        let plate = |name: &str, data: &[u8]| InkPlate { name: name.into(), cmyk: [0.0, 1.0, 0.0, 0.0], data: data.to_vec() };
+        let mut plates: Vec<InkPlate> = PROCESS_PLATES.iter().map(|ink| plate(ink, &[0, 0])).collect();
+        plates.extend([plate("first", &[100, 200]), plate("second", &[80, 100])]);
+        let blob = ImageBlob::separated_tiff(&Separated::new(2, 1, plates).unwrap(), None, &[]).unwrap();
+        let mut raster = Raster { blob, width: 2, height: 1, xf: Affine::IDENTITY, clip: None, painted: None, mixed_spots: false };
+        raster.rename_spots(|_| Some(Some("Gold".into()))).unwrap();
+        let image = raster.blob.separated().unwrap();
+        assert_eq!(image.spots().map(|p| (p.name.as_str(), p.data.as_slice())).collect::<Vec<_>>(), [("Gold", &[180u8, 255][..])]);
+        assert!(!raster.mixed_spots);
+    }
+
+    /// A line in a spot ink that is much thinner than a pixel is found, so the warning on it is given.
+    #[test]
+    fn a_hairline_in_a_spot_ink_prints_that_ink() {
+        let mut d = Document::new(40.0, 20.0);
+        let color = Color::cmyk(0.0, 1.0, 0.0, 0.0);
+        d.swatches.push(Swatch { name: "Gold".into(), paint: Paint::solid(color), global: true, spot: true });
+        let look = Appearance::basic(spot_tint("Gold", color, 1.0), Paint::None, 0.0);
+        let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.2, 5.0, 10.4, 15.0)), look);
+        let spots = FlattenedSpots::of(&d, &art, &BTreeSet::new());
+        assert!(prints_spots(&d, &art, &spots, Rect::new(0.0, 0.0, 40.0, 20.0), None, 1.0).unwrap());
+    }
+
     /// The image that a CMYK document prints with is opaque, in the inks of its art,
     /// and clipped to the pixels the art covers: without anti-aliasing, those it covers at least half
     /// of, at the art's whole color. In an RGB document, and with Preserve Alpha, it is a PNG with
@@ -7581,7 +7962,7 @@ mod ramp_tests {
             let mut builder = Builder::default();
             let elem = builder.elem(&n).unwrap();
             let output = if empty { PathData::default() } else { path };
-            let filled = ramp_fill(&[elem], &[0], &output, builder.ramps[0].as_deref().unwrap(), &FlattenOptions::default(), false);
+            let filled = ramp_fill(&[elem], &[0], &output, builder.ramps[0].as_deref().unwrap(), None, &FlattenOptions::default(), false);
             assert_eq!(matches!(filled, Filled::Complex), invalid || empty);
         }
     }
@@ -7610,9 +7991,9 @@ mod ramp_tests {
             let elem = builder.elem(&n).unwrap();
             let options = FlattenOptions::default();
             let filled = if ramp {
-                ramp_fill(&[elem], &[0], &path, builder.ramps[0].as_deref().unwrap(), &options, false)
+                ramp_fill(&[elem], &[0], &path, builder.ramps[0].as_deref().unwrap(), None, &options, false)
             } else {
-                region_fill(&[elem], &[0], &options, false)
+                region_fill(&[elem], &[0], None, &options, false)
             };
             let Filled::Paint(fill) = filled else { panic!("a painted region") };
             [0.0, 0.25, 0.5, 0.75, 1.0].map(|t| match &fill.paint {
@@ -7633,9 +8014,9 @@ mod ramp_tests {
     fn ramp_fit_rejects_invalid_boundaries_and_omits_unpainted_regions() {
         let mut placed = PlacedRamp { paint: vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default()), places: None };
         let options = FlattenOptions::default();
-        assert!(matches!(ramp_fill(&[], &[], &PathData::default(), &placed, &options, false), Filled::Complex));
+        assert!(matches!(ramp_fill(&[], &[], &PathData::default(), &placed, None, &options, false), Filled::Complex));
         placed.places = Some(vec![0.0, 1.0]);
-        assert!(matches!(ramp_fill(&[], &[], &PathData::default(), &placed, &options, false), Filled::Nothing));
+        assert!(matches!(ramp_fill(&[], &[], &PathData::default(), &placed, None, &options, false), Filled::Nothing));
     }
 
     #[test]

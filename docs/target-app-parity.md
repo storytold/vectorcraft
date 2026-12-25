@@ -468,7 +468,7 @@ Performance changes count as improvements to existing workflows.
 | File formats | Existing AI, EPS and PDF exchange workflows; mirrored type import and live symbol type save ([#13091](https://github.com/storytold/vectorcraft/pull/13091), [#13111](https://github.com/storytold/vectorcraft/pull/13111)) | `.ai` save and `.ai`/EPS open of more live constructs, the rest of FreeHand, PDF text over several lines, older `.ai` versions, linked pictures of Word documents, `.doc` lists and pictures in a group or filling a shape, Multichannel PSD |
 | Guides, grids and snapping | Smart Guides retain in-range spacing candidates ([#13311](https://github.com/storytold/vectorcraft/pull/13311)); nearest-point distance optimization ([#13308](https://github.com/storytold/vectorcraft/pull/13308)) | Comparison with 30.0's floating Snapping panel |
 | Export | Asset Export and 3D asset collection avoid unnecessary ID work ([#13402](https://github.com/storytold/vectorcraft/pull/13402), [#13465](https://github.com/storytold/vectorcraft/pull/13465)); the last successful format and artboard choices are remembered ([#13139](https://github.com/storytold/vectorcraft/pull/13139)) | Save for Web Output Settings |
-| Print and color management | Solo separation ink uses its ink color ([#11711](https://github.com/storytold/vectorcraft/pull/11711)); Smooth Color plate alignment ([#13497](https://github.com/storytold/vectorcraft/pull/13497)); In-RIP Separations | In-RIP Separations of overprinting freeform and contour gradients and of placed DCS spot plates |
+| Print and color management | Solo separation ink uses its ink color ([#11711](https://github.com/storytold/vectorcraft/pull/11711)); Smooth Color plate alignment ([#13497](https://github.com/storytold/vectorcraft/pull/13497)); In-RIP Separations | In-RIP Separations of overprinting freeform and contour gradients, and at Level 2 of placed DCS spot plates |
 | Automation | Actions, Variables and scripting workflows; type-path paint targets replay ([#13126](https://github.com/storytold/vectorcraft/pull/13126)) | More script members, AppleScript and VBScript, more `.aia` steps with values, two Batch options |
 | UI chrome | Dockable Quick Actions and Attributes flyout correction ([#13351](https://github.com/storytold/vectorcraft/pull/13351), [#13423](https://github.com/storytold/vectorcraft/pull/13423)); Preferences size and profile default colors ([#13495](https://github.com/storytold/vectorcraft/pull/13495), [#13498](https://github.com/storytold/vectorcraft/pull/13498)) | More Properties controls per selection, context menus in the remaining panels, macOS Application Frame and Application Bar, Discover articles |
 | Libraries, Links and Package | Library selection avoids idle name copies ([#13382](https://github.com/storytold/vectorcraft/pull/13382)) | Place Linked, editing text items and dropping them into type, Copy To and Move To, renaming graphics |
@@ -1285,7 +1285,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 **Main gaps**
 
-- In-RIP Separations: freeform and contour gradients set to overprint knock out the process inks below them, and the spot plates of placed DCS files print in process colors
+- In-RIP Separations: freeform and contour gradients set to overprint knock out the process inks below them, and the spot plates of placed DCS files print in process colors at Level 2 or without a spot swatch of their ink
 
 <a id="parity-area-print-colour-management-separations-flattener-basis"></a>
 

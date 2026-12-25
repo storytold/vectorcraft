@@ -433,6 +433,32 @@ fn gradients_name_only_the_spot_inks_of_stops_that_color_what_draws() {
     assert!(text.contains("[/DeviceN[/Cyan/Gold]"), "{text}");
 }
 
+/// The process plates of a spot stop are converted as the page's CMYK colors are.
+#[test]
+fn a_destination_converts_the_process_plates_of_a_spot_stop() {
+    let ink = Color::cmyk(0.1, 0.2, 0.3, 0.4);
+    let mut d = doc(ColorMode::Cmyk, &[]);
+    d.swatches.push(Swatch { name: "Gold".into(), paint: Paint::solid(Color::cmyk(0.0, 0.2, 0.8, 0.1)), global: true, spot: true });
+    let stop = |offset| GradientStop { plates: Some([0.1, 0.2, 0.3, 0.4]), ..gold_stop(offset, 0.6) };
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, vec![stop(0.0), stop(1.0)]))));
+    let l = d.layers[0].id;
+    let n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 110.0, 30.0)), Appearance::basic(paint, Paint::None, 0.0));
+    d.insert(Some(l), 0, n).unwrap();
+    // The process inks and the Gold at the start of the DeviceN shading.
+    let start = |conversion: &str| -> Vec<f32> {
+        let bytes = pdf(&d, json!({"output": {"conversion": conversion, "destination": DEVICE_CMYK}})).bytes;
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let starts =
+            text.split("/C0[").skip(1).map(|t| t.split(']').next().unwrap().split_whitespace().map(|v| v.parse().unwrap()).collect::<Vec<f32>>());
+        starts.into_iter().find(|v| v.len() == 5).unwrap_or_else(|| panic!("no shading of five inks: {text}"))
+    };
+    assert!(close(&start("preserveNumbers"), &[0.1, 0.2, 0.3, 0.4, 0.6]));
+    let mut expected = to_cmyk(DEVICE_CMYK).lab_to_cmyk(cms::active().lab(&ink), cms::active_settings().intent).to_vec();
+    expected.push(0.6);
+    let converted = start("destination");
+    assert!(close(&converted, &expected), "{converted:?} vs {expected:?}");
+}
+
 #[test]
 fn converting_to_rgb_turns_cmyk_into_rg() {
     let ink = Color::cmyk(0.0, 1.0, 1.0, 0.0);

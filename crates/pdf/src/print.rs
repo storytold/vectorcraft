@@ -45,7 +45,7 @@ use vectorcraft_doc::overprint::{DiscardWhite, OverprintBlack, clear_appearance_
 use vectorcraft_doc::{ColorMode, Document, Node, NodeKind};
 
 pub use layout::{MAX_COPIES_PER_SHEET, MAX_TILES, TileGrid};
-pub use plates::{InklessImages, document_inks, in_separation_spaces, print_inks};
+pub use plates::{InklessImages, document_inks, in_separation_spaces, print_inks, separate_flattened_images};
 pub use settings::*;
 pub use tiling::{TilingPage, tiling};
 
@@ -834,6 +834,16 @@ pub fn prints_process_numbers(doc: &Document, set: &PrintSettings, colors: Optio
     let Some(colors) = colors else { return true };
     let (output, advanced) = composite_pdf(doc, set, colors, doc.has_overprint());
     crate::keeps_process_numbers(doc, &PdfSettings { output, advanced, ..Default::default() })
+}
+
+/// Whether printing `doc` with `set` as a PDF whose colors are `colors` prints the spot plates of its
+/// images: separations do, and a composite page does as [`crate::keeps_spot_plates`] says.
+pub fn prints_spot_plates(doc: &Document, set: &PrintSettings, colors: DocumentColors) -> bool {
+    if set.output.mode.separates() {
+        return true;
+    }
+    let (output, advanced) = composite_pdf(doc, set, colors, doc.has_overprint());
+    crate::keeps_spot_plates(doc, &PdfSettings { output, advanced, ..Default::default() })
 }
 
 /// The spot inks of `doc` that printing with `set` puts on the process plates: those separations

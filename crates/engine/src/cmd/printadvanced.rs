@@ -136,17 +136,28 @@ pub(crate) fn prepare_noting(
     if composite && set.advanced.overprints == PrintOverprints::Simulate {
         outline_simulated_characters(cmd, printed.to_mut(), MAX_CHARACTER_OUTLINE_WORK)?;
     }
-    // Composite overprints that were discarded or simulated aren't preserved either.
+    // Composite overprints that were discarded or simulated aren't preserved either. Discarding them
+    // leaves the spot inks.
+    o.discards_overprints = o.preserve_overprints && composite && set.advanced.overprints == PrintOverprints::Discard;
     o.preserve_overprints &= !composite || set.advanced.overprints == PrintOverprints::Preserve;
+    o.converts_spots = !composite && set.output.spots_to_process;
     o.converts_process = !vectorcraft_pdf::prints_process_numbers(&printed, set, format.colors());
     o.converted_spots = vectorcraft_pdf::spots_printed_as_process(&printed, set, format.colors());
     // Level 3 masks fully clear pixels out; Level 2 writes them white too.
     o.over_white = format.level().map(|level| OverWhite::of(&printed, level == Level::Three)).transpose()?;
     o.ink_images = true;
+    o.process_images = match format {
+        JobFormat::Pdf(colors) => !vectorcraft_pdf::prints_spot_plates(&printed, set, colors),
+        JobFormat::PostScript(level) => level != Level::Three,
+    };
+    o.process_mixes = o.process_images && matches!(format, JobFormat::Pdf(_));
     // Artboard sheets don't depend on the art. With artboards ignored the sheets follow the art's
     // bounds, which flattening can change: a damaged image is then checked again on the new sheets.
     let pages = vectorcraft_pdf::preview(&printed, set).ok().map(|pv| super::print::areas(&pv));
-    let (flat, output_notes) = flatten_document_noting_undecoded(&printed, &o, pages.as_deref())?;
+    let (mut flat, output_notes) = flatten_document_noting_undecoded(&printed, &o, pages.as_deref())?;
+    if let Some(flat) = &mut flat {
+        vectorcraft_pdf::separate_flattened_images(flat, &printed, set);
+    }
     output.images_flattened = format.level().is_some() && images_flattened(&printed, &o, &output_notes);
     let undecoded = if matches!(set.artboards, vectorcraft_pdf::PrintArtboards::Ignore) {
         let after = vectorcraft_pdf::preview(flat.as_ref().unwrap_or(&printed), set).ok().map(|pv| super::print::areas(&pv));
@@ -168,6 +179,9 @@ pub(crate) fn prepare_noting(
     };
     if undecoded {
         output.losses.push(super::rasterfx::UNDECODED.to_owned());
+    }
+    if output_notes.spots {
+        output.losses.push(super::flatten::SPOTS_IN_PROCESS.to_owned());
     }
     Ok(Some(flat.unwrap_or_else(|| printed.into_owned())))
 }

@@ -1531,14 +1531,29 @@ fn a_placed_dcs_image_on_an_in_rip_page_keeps_its_process_plates() {
     };
     let written = |plates: Vec<InkPlate>| {
         let out = in_rip(&placed(plates), serde_json::json!({}), Level::Three);
-        (cmyk_pixels(&out), out.warnings.iter().any(|w| w.contains("spot plates of placed DCS files")))
+        (cmyk_pixels(&out), out.warnings.iter().any(|w| w.contains("spot plates of images print in process colors")))
     };
     assert_eq!(written(vec![black.clone()]), (vec![[0, 0, 0, 64], [0, 0, 0, 192]], false));
-    // A spot plate prints in process colors over them, with a warning.
-    assert_eq!(written(vec![black.clone(), gold]), (vec![[0, 0, 0, 64], [0, 51, 255, 192]], true));
-    // One with a swatch prints in the color the document's conversion gives the swatch.
+    // A spot plate without a swatch prints in process colors over them, with a warning.
+    assert_eq!(written(vec![black.clone(), gold.clone()]), (vec![[0, 0, 0, 64], [0, 51, 255, 192]], true));
+    // One with a spot swatch keeps its own ink in Level 3 PostScript.
     let ink = InkPlate { name: "Ink".into(), cmyk: [0.0, 0.0, 0.0, 1.0], data: vec![0, 255] };
-    let mut d = placed(vec![black, ink]);
+    let mut d = placed(vec![black, gold, ink]);
+    let out = in_rip(&d, serde_json::json!({}), Level::Three);
+    let ps = text(&out);
+    assert!(ps.contains("/VCdn0 [/DeviceN [/Cyan /Magenta /Yellow /Black (Ink) cvn ]"), "{ps}");
+    assert!(ps.contains("VCdn0 setcolorspace"), "{ps}");
+    let samples = ps::inflate(&crate::tests::image_data(&ps), 1 << 28).unwrap();
+    assert_eq!(samples, [[0, 0, 0, 64, 0], [0, 51, 255, 192, 255]].concat());
+    assert!(out.warnings.iter().any(|w| w.contains("spot plates of images")), "Gold is in process colors: {:?}", out.warnings);
+    let two = in_rip(&d, serde_json::json!({}), Level::Two);
+    assert!(!text(&two).contains("/DeviceN") && two.warnings.iter().any(|w| w.contains("spot plates of images")), "{:?}", two.warnings);
+    // One with a process swatch prints in the color the document's conversion gives the swatch.
+    d = placed(vec![
+        InkPlate { name: "Black".into(), cmyk: [0.0, 0.0, 0.0, 1.0], data: vec![64, 192] },
+        InkPlate { name: "Ink".into(), cmyk: [0.0, 0.0, 0.0, 1.0], data: vec![0, 255] },
+    ]);
+    d.swatches.iter_mut().filter(|w| w.name == "Ink").for_each(|w| w.spot = false);
     let cyan = |n: &mut Node| n.appearance.set_fill(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)));
     d.brush_plate = Some(vectorcraft_doc::BrushPlate::new(cyan, None));
     let device = DeviceInk { name: "Black".into(), spot: false, print: true, frequency: 60.0, angle: 45.0 };

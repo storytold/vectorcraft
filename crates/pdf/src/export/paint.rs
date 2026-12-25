@@ -446,7 +446,15 @@ impl Exporter<'_> {
                 _ if !d => {}
                 Some(_) => {
                     if let Some(p) = s.plates {
-                        v[..4].copy_from_slice(&p.map(|t| t.clamp(0.0, 1.0)));
+                        v = p.map(|t| t.clamp(0.0, 1.0));
+                        // Converted as the CMYK colors of the page are.
+                        let own = Color::cmyk(v[0], v[1], v[2], v[3]);
+                        let cmyk_doc = doc.color_mode == vectorcraft_doc::ColorMode::Cmyk;
+                        if !paper(&own)
+                            && let Color::Cmyk { c, m, y, k } = self.out.color(&self.ink_color(&own), self.intent, cmyk_doc, self.convert)
+                        {
+                            v = [c, m, y, k];
+                        }
                     }
                 }
                 None if self.paper_stop(s) => {}

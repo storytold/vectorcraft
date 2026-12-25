@@ -10,15 +10,141 @@ use serde_json::{Map, Value, json};
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{BlendMode, Color, Paint, cms};
 use vectorcraft_doc::inks::{spot_color, visit_node_colors};
+use vectorcraft_doc::placed_document::{MAX_PLACED_READS, ReadDocument};
 use vectorcraft_doc::separated::MAX_PLATES;
+use vectorcraft_doc::swatches::{node_paints, override_paints};
 use vectorcraft_doc::symbol_overrides::root_shown;
 use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, Document, Effect, ImageBlob, Node, NodeKind, OpacityMask, RasterColorModel};
 use vectorcraft_render::effects::{self, PixelFx, RasterFx};
 
 use super::inks::{InkPixels, divided};
 
+/// The most inks a DeviceN color space has in PDF and PostScript, which write an image with spot
+/// plates in one.
+const MAX_DEVICE_N: usize = 32;
+
+/// The spot inks of art that flattening draws as an image.
+pub(in crate::cmd) enum FlattenedSpots {
+    None,
+    /// Each prints on a plate of its own.
+    Kept(Spots),
+    /// They print in process inks: the art has raster effects, which keep none by the document's
+    /// settings.
+    Process(Spots),
+    /// They print in process inks: the art has effects or blending modes that mix the inks, or too
+    /// many inks.
+    Mixed,
+}
+
+impl FlattenedSpots {
+    /// The spot inks of `art` in `d` but those of `converted`, which print in process inks.
+    pub(in crate::cmd) fn of(d: &Document, art: &Node, converted: &BTreeSet<String>) -> FlattenedSpots {
+        let mut found = Found::default();
+        if !found.visit(d, art, true) {
+            // The visit stopped before it saw all of the art.
+            return if paints_spots(d, art, converted) { FlattenedSpots::Mixed } else { FlattenedSpots::None };
+        }
+        let inks: Vec<String> = found.inks.into_iter().filter(|ink| !converted.contains(ink)).collect();
+        if inks.is_empty() {
+            return FlattenedSpots::None;
+        }
+        if inks.len() + cms::PROCESS_PLATES.len() > MAX_DEVICE_N {
+            return FlattenedSpots::Mixed;
+        }
+        let look = &d.raster_effects;
+        let kept = !found.raster_effects || (look.preserve_spot_colors && look.color_model == RasterColorModel::Document);
+        let spots = Spots { inks, symbols: found.symbols, patterns: found.patterns };
+        if kept { FlattenedSpots::Kept(spots) } else { FlattenedSpots::Process(spots) }
+    }
+}
+
+/// Whether `art` of `d`, or a symbol, pattern, brush or placed document it draws, is painted in a
+/// spot ink but those of `converted`.
+fn paints_spots(d: &Document, art: &Node, converted: &BTreeSet<String>) -> bool {
+    // The files placed in the art, and those placed in them.
+    let mut files = vec![];
+    let mut found = Drawn::new(d).paints_spots(art, converted, &mut files);
+    let mut next = 0;
+    while let Some(file) = files.get(next).filter(|_| !found).cloned() {
+        found = Drawn::new(&file.doc).paints_spots(&file.art, converted, &mut files);
+        next += 1;
+    }
+    found
+}
+
+/// The definitions of `doc` that art of it draws, each looked at once.
+struct Drawn<'a> {
+    doc: &'a Document,
+    brushes: vectorcraft_brush::BrushLookup,
+    symbols: BTreeSet<String>,
+    patterns: BTreeSet<String>,
+    /// Brushes by the placement they are from and their name.
+    brushed: BTreeSet<(Option<Arc<str>>, Option<String>)>,
+}
+
+impl<'a> Drawn<'a> {
+    fn new(doc: &'a Document) -> Self {
+        Drawn { doc, brushes: Default::default(), symbols: BTreeSet::new(), patterns: BTreeSet::new(), brushed: BTreeSet::new() }
+    }
+
+    /// [`paints_spots`] without the files placed in `art`, which `files` gets.
+    fn paints_spots(&mut self, art: &Node, converted: &BTreeSet<String>, files: &mut Vec<Arc<ReadDocument>>) -> bool {
+        let mut waiting = vec![art.clone()];
+        while let Some(mut art) = waiting.pop() {
+            let mut found = false;
+            visit_node_colors(&mut art, &mut |_, swatch, _, _| {
+                found |= swatch.as_ref().is_some_and(|name| !converted.contains(name) && spot_color(self.doc, name).is_some());
+            });
+            if found {
+                return true;
+            }
+            art.walk(&mut |n| {
+                self.definitions(n, &mut waiting);
+                if let NodeKind::PlacedDocument(p) = &n.kind
+                    && files.len() < MAX_PLACED_READS
+                    && let Some(read) = p.art_read(Some(self.doc)).0
+                    && !files.iter().any(|f| Arc::ptr_eq(f, &read))
+                {
+                    files.push(read);
+                }
+            });
+        }
+        false
+    }
+
+    /// Adds the art of the symbols, patterns and brushes that `n` itself draws to `waiting`.
+    fn definitions(&mut self, n: &Node, waiting: &mut Vec<Node>) {
+        let symbols: Vec<&String> = match &n.kind {
+            NodeKind::SymbolInstance { symbol, .. } => vec![symbol],
+            NodeKind::Text(t) => t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|a| &a.symbol).collect(),
+            _ => vec![],
+        };
+        for name in symbols {
+            if self.symbols.insert(name.clone()) {
+                waiting.extend(self.doc.symbols.iter().find(|s| s.name == *name).map(|s| (*s.art).clone()));
+            }
+        }
+        for p in node_paints(n).chain(override_paints(n)) {
+            if let Paint::Pattern { pattern, .. } = p
+                && self.patterns.insert(pattern.clone())
+            {
+                waiting.extend(self.doc.patterns.iter().find(|p| p.name == *pattern).into_iter().flat_map(|p| &p.art).map(|n| (**n).clone()));
+            }
+        }
+        for item in &n.appearance.items {
+            if let AppearanceItem::Stroke(l) = item
+                && l.brush.is_some()
+                && self.brushed.insert((l.brush_placement.clone(), l.brush.clone()))
+                && let Some(brush) = self.brushes.stroke(self.doc, l)
+            {
+                waiting.extend(brush.art().into_iter().cloned());
+            }
+        }
+    }
+}
+
 /// The spot inks some art is painted with.
-pub(super) struct Spots {
+pub(in crate::cmd) struct Spots {
     /// Their swatches' names: at least one, at most [`MAX_PLATES`].
     inks: Vec<String>,
     /// The symbols and patterns the art shows, by name.
@@ -70,14 +196,39 @@ impl Spots {
         let (mut out, mut art) = (d.clone(), art.clone());
         let mut white = BTreeMap::new();
         for s in out.symbols.iter_mut().filter(|s| self.symbols.contains(&s.name)) {
-            recolor(d, Arc::make_mut(&mut s.art), ink, &mut white);
+            self.recolor(d, Arc::make_mut(&mut s.art), ink, &mut white);
         }
         for n in out.patterns.iter_mut().filter(|p| self.patterns.contains(&p.name)).flat_map(|p| &mut p.art) {
-            recolor(d, Arc::make_mut(n), ink, &mut white);
+            self.recolor(d, Arc::make_mut(n), ink, &mut white);
         }
-        recolor(d, &mut art, ink, &mut white);
+        self.recolor(d, &mut art, ink, &mut white);
         out.images.extend(white);
         (out, art)
+    }
+
+    /// Recolor `n` and its members as the plate of spot ink `ink`, or in process colors
+    /// (`None`). `white` takes the images a plate shows in white (no ink), by key.
+    fn recolor(&self, d: &Document, n: &mut Node, ink: Option<&str>, white: &mut BTreeMap<String, ImageBlob>) {
+        let c = cms::active();
+        visit_node_colors(n, &mut |color, swatch, tint, plates| {
+            let name = swatch.as_deref();
+            let spot = name.is_some_and(|s| self.inks.iter().any(|ink| ink == s));
+            *color = match ink {
+                Some(ink) => {
+                    let amount = if name == Some(ink) || name == Some(REGISTRATION) { *tint } else { 0.0 };
+                    let gray = if amount.is_finite() { 1.0 - amount.clamp(0.0, 1.0) } else { 1.0 };
+                    let [r, g, b] = c.srgb_to_rgb([gray; 3]);
+                    Color::Rgb { r, g, b }
+                }
+                // A gradient stop's process plates print with its spot tint.
+                None if spot => plates.map_or(Color::WHITE, |[c, m, y, k]| Color::cmyk(c, m, y, k)),
+                None => return,
+            };
+            (*swatch, *tint, *plates) = (None, 1.0, None);
+        });
+        if ink.is_some() {
+            uncolor(d, n, white);
+        }
     }
 }
 
@@ -87,6 +238,8 @@ struct Found {
     inks: BTreeSet<String>,
     symbols: BTreeSet<String>,
     patterns: BTreeSet<String>,
+    /// Whether raster effects draw in the art.
+    raster_effects: bool,
 }
 
 impl Found {
@@ -108,7 +261,7 @@ impl Found {
         let own = blends_inks(n.blend)
             && e.color_mask.is_none()
             && e.mask.as_ref().is_none_or(|m| plain(&m.art))
-            && n.appearance.effects.iter().all(keeps_inks)
+            && self.effects(&n.appearance.effects)
             && n.appearance.items.iter().all(|i| self.item(d, i));
         let shown = own
             && match &n.kind {
@@ -138,7 +291,13 @@ impl Found {
             AppearanceItem::Stroke(l) => (l.blend, l.brush.is_some()),
         };
         // A brush's art has colors of its own.
-        !brushed && blends_inks(blend) && item.effects().iter().all(keeps_inks) && self.paint(d, item.paint())
+        !brushed && blends_inks(blend) && self.effects(item.effects()) && self.paint(d, item.paint())
+    }
+
+    /// Whether all of `effects` treat every ink alike ([`keeps_inks`]).
+    fn effects(&mut self, effects: &[Effect]) -> bool {
+        self.raster_effects |= effects.iter().any(|e| e.visible && effects::is_raster(&e.id));
+        effects.iter().all(keeps_inks)
     }
 
     fn paint(&mut self, d: &Document, p: &Paint) -> bool {
@@ -163,7 +322,7 @@ fn plain(n: &Node) -> bool {
 /// Does blending mode `mode` work with the white that replaces colors absent from a plate?
 /// Normal knocks out the ink below; Multiply, Darken and Color Burn leave it there. Other modes
 /// either change that ink or combine channels, so their art falls back to process colors.
-fn blends_inks(mode: BlendMode) -> bool {
+pub(in crate::cmd) fn blends_inks(mode: BlendMode) -> bool {
     matches!(mode, BlendMode::Normal | BlendMode::Multiply | BlendMode::Darken | BlendMode::ColorBurn)
 }
 
@@ -182,31 +341,6 @@ fn keeps_inks(e: &Effect) -> bool {
             RasterFx::Pixel(_) => false,
             shadow_or_glow => shadow_or_glow.mode().is_none_or(blends_inks),
         })
-}
-
-/// Recolor `n` and its members as the plate of spot ink `ink`, or in process colors
-/// (`None`). `white` takes the images a plate shows in white (no ink), by key.
-fn recolor(d: &Document, n: &mut Node, ink: Option<&str>, white: &mut BTreeMap<String, ImageBlob>) {
-    let c = cms::active();
-    visit_node_colors(n, &mut |color, swatch, tint, plates| {
-        let name = swatch.as_deref();
-        let spot = name.is_some_and(|s| spot_color(d, s).is_some());
-        *color = match ink {
-            Some(ink) => {
-                let amount = if (spot && name == Some(ink)) || name == Some(REGISTRATION) { *tint } else { 0.0 };
-                let gray = if amount.is_finite() { 1.0 - amount.clamp(0.0, 1.0) } else { 1.0 };
-                let [r, g, b] = c.srgb_to_rgb([gray; 3]);
-                Color::Rgb { r, g, b }
-            }
-            // A gradient stop's process plates print with its spot tint.
-            None if spot => plates.map_or(Color::WHITE, |[c, m, y, k]| Color::cmyk(c, m, y, k)),
-            None => return,
-        };
-        (*swatch, *tint, *plates) = (None, 1.0, None);
-    });
-    if ink.is_some() {
-        uncolor(d, n, white);
-    }
 }
 
 /// Make the shadows, glows and images of `n` and its members leave no ink on a spot plate.
@@ -264,7 +398,7 @@ fn uncolor_effect(e: &mut Effect) {
 }
 
 /// How much spot ink each pixel of a plate rendered as premultiplied RGBA8 holds.
-pub(super) fn coverage(plate: &[u8]) -> Vec<u8> {
+pub(in crate::cmd) fn coverage(plate: &[u8]) -> Vec<u8> {
     plate.as_chunks::<4>().0.iter().map(|p| p[3].saturating_sub(p[0])).collect()
 }
 

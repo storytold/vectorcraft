@@ -35,11 +35,12 @@ use image::imageops::FilterType;
 use image::{DynamicImage, ExtendedColorType, ImageDecoder, ImageFormat, ImageReader};
 use krilla::image::{BitsPerComponent, CustomImage, Image, ImageColorspace};
 
-use vectorcraft_color::cms::{IccProfile, Intent};
+use vectorcraft_color::cms::{IccProfile, Intent, PROCESS_PLATES};
 use vectorcraft_doc::ImageBlob;
 use vectorcraft_doc::cmyk::{Inks, jpeg_components};
 pub(crate) use vectorcraft_doc::cmyk::{MAX_ICC, valid_icc};
 use vectorcraft_doc::resample::{Resample, premultiply, resized, unpremultiply};
+use vectorcraft_doc::separated::{InkPlate, Separated};
 
 use crate::output::{CmykPixels, Pixels};
 use crate::{CompressionSettings, Downsample, ImageCodec, JpegQuality, MonoCodec};
@@ -1748,6 +1749,32 @@ fn resampled_inks(inks: Inks, alpha: Option<Vec<u8>>, r: &Rule, to: (u32, u32)) 
         unpremultiply(&mut inks, a);
     }
     Ok((inks, alpha))
+}
+
+/// An image's width and height, its ink amounts (four bytes a pixel) and its spot plates (one byte
+/// a pixel each).
+type InksAndPlates = (u32, u32, Vec<u8>, Vec<Vec<u8>>);
+
+/// The spot plates `kept` of separated image `image` placed `size` points wide and high, and its
+/// process inks with its other spot plates in them, resampled as the Compression settings `c` ask
+/// for color images. `None` when they can't be read or are more pixels than are written
+/// ([`MAX_EMBED_PIXELS`]).
+pub(crate) fn plates_sized(image: &Separated, kept: &[&InkPlate], size: (f64, f64), c: &CompressionSettings) -> Option<InksAndPlates> {
+    let rule = rule(c, Kind::Color);
+    let to = sized(&rule, (image.width, image.height), size);
+    if u64::from(to.0) * u64::from(to.1) > max_embed_pixels() {
+        return None;
+    }
+    let own = |name: &str| kept.iter().any(|p| p.name == name);
+    let [c, m, y, k] = PROCESS_PLATES.map(|plate| image.coverage(plate, &own));
+    let inks = c.into_iter().zip(m).zip(y).zip(k).flat_map(|(((c, m), y), k)| [c, m, y, k]).collect();
+    let (inks, _) = resampled_inks(Inks::new(image.width, image.height, inks)?, None, &rule, to).ok()?;
+    let plate = |p: &&InkPlate| {
+        let gray = image::GrayImage::from_raw(image.width, image.height, p.data.clone())?;
+        Some(resample(DynamicImage::ImageLuma8(gray), &rule, to).into_luma8().into_raw())
+    };
+    let plates = kept.iter().map(plate).collect::<Option<Vec<_>>>()?;
+    Some((to.0, to.1, inks, plates))
 }
 
 /// The most one image read here may allocate (bytes), as the image reader allows by default.
