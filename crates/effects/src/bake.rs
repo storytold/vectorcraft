@@ -166,6 +166,10 @@ thread_local! {
     static REPEATER_LEFT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// Inside [`keeping_spot_blends`]: blends between different spot colors stay live.
     static KEEP_SPOT_BLENDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether [`bake_node`] is baking the contents of an object that [`keeping_spot_blends`] keeps
+    /// live. The Repeats in it stay live too: a blend pairs the members of a group with others, but
+    /// not a Repeat, so a group of copies in its place would change the steps.
+    static IN_SPOT_BLEND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Whether [`charged_to_repeaters`] is baking a distorted Repeater or a live object, whose
     /// copies' own distorted Repeaters and live objects are charged to the same allowance.
     static IN_REPEATER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -575,9 +579,8 @@ fn with_own_look(mut m: Node, n: &Node) -> Node {
 ///
 /// `None` for other objects, for a distorted Repeater ([`bake_distorted_repeater`]), inside an
 /// object the export leaves out ([`UNWRITTEN`]), for an envelope in a clipping path, which the writers
-/// evaluate as a region, for a blend or envelope whose spot colors a caller keeps
-/// ([`keeping_spot_blends`]) and when the art does not fit in the allowance; the contents of `n` are
-/// then baked and `n` stays live.
+/// evaluate as a region, for one that a caller keeps live and what is in it ([`IN_SPOT_BLEND`]), and
+/// when the art does not fit in the allowance; the contents of `n` are then baked and `n` stays live.
 fn bake_live_contents(d: &mut Document, n: &Node) -> Option<Node> {
     fn reshapes(n: &Node) -> bool {
         reshapes_own(n) || n.children().is_some_and(|ch| ch.iter().any(|c| reshapes(c)))
@@ -588,14 +591,12 @@ fn bake_live_contents(d: &mut Document, n: &Node) -> Option<Node> {
             _ => n.children().is_some_and(|ch| ch.iter().any(|c| holds(c))),
         }
     }
-    let repeat = matches!(n.kind, NodeKind::Repeat(_));
-    if !(repeat || matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Envelope { .. }))
+    if !matches!(n.kind, NodeKind::Repeat(_) | NodeKind::Blend { .. } | NodeKind::Envelope { .. })
         || is_distorted_repeater(n)
         || UNWRITTEN.with(std::cell::Cell::get)
         || (baking_clipping_path() && matches!(n.kind, NodeKind::Envelope { .. }))
+        || IN_SPOT_BLEND.with(std::cell::Cell::get)
         || !holds(n)
-        // The copies of a Repeat keep the blends in them live.
-        || (!repeat && KEEP_SPOT_BLENDS.with(std::cell::Cell::get) && blends_spots(d, n))
     {
         return None;
     }
@@ -1067,6 +1068,17 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
     }
     if let Some(m) = keeping_type.or_else(|| evaluate_container(Some(d), n)) {
         return Some(bake_pieces(d, m));
+    }
+    // The copies of a Repeat keep the blends in them live, so a Repeat can become its copies.
+    if KEEP_SPOT_BLENDS.with(std::cell::Cell::get)
+        && !IN_SPOT_BLEND.with(std::cell::Cell::get)
+        && matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Envelope { .. })
+        && blends_spots(d, n)
+    {
+        IN_SPOT_BLEND.with(|c| c.set(true));
+        let out = bake_object(d, n);
+        IN_SPOT_BLEND.with(|c| c.set(false));
+        return out;
     }
     if let Some(m) = bake_distorted_repeater(d, n).or_else(|| bake_live_contents(d, n)) {
         return Some(m);
@@ -2060,8 +2072,9 @@ pub fn bake_document(doc: &Document) -> Option<Document> {
 }
 
 /// Runs `f` with each [`bake_document`] and [`bake_art`] in it leaving blends between different spot
-/// colors, and the envelopes they are in, live, for a caller that separates the document: it gives the
-/// keys of a blend the grays of each plate, and the steps then blend ink by ink.
+/// colors, and the envelopes they are in, live with their contents baked, for a caller that separates
+/// the document: it gives the keys of a blend the grays of each plate, and the steps then blend ink by
+/// ink.
 pub fn keeping_spot_blends<T>(f: impl FnOnce() -> T) -> T {
     struct Outer(bool);
     impl Drop for Outer {
