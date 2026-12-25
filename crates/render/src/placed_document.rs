@@ -463,16 +463,19 @@ impl LayerMode {
     /// Draw and measure in this mode on this thread until the guard returned is dropped.
     pub(crate) fn enter(self) -> InMode {
         let crossed = vectorcraft_doc::placed_document::Crossed::set(self.outline && !self.images);
-        InMode { was: MODE.with(|m| m.replace(Some(self))), _crossed: crossed }
+        let brushes = vectorcraft_doc::placed_document::BrushOwners::name();
+        InMode { was: MODE.with(|m| m.replace(Some(self))), _crossed: crossed, _brushes: brushes }
     }
 }
 
-/// While alive: art on this thread is drawn and measured in a [`LayerMode`]; once dropped, in the
-/// mode before it.
+/// While alive: art on this thread is drawn and measured in a [`LayerMode`], and the art made of a
+/// placed document with the brushes of its file ([`vectorcraft_doc::placed_document::BrushOwners`]);
+/// once dropped, in the mode before it.
 #[must_use]
 pub(crate) struct InMode {
     was: Option<LayerMode>,
     _crossed: vectorcraft_doc::placed_document::Crossed,
+    _brushes: vectorcraft_doc::placed_document::BrushOwners,
 }
 
 impl Drop for InMode {
