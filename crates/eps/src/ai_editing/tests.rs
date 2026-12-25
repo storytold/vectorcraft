@@ -1194,10 +1194,15 @@ fn the_palette_starts_with_registration() {
     assert_eq!(cell[1], "([Registration]) Pc");
     doc.color_mode = vectorcraft_doc::ColorMode::Cmyk;
     assert!(program(&doc).contains("0 0 Pb\n1 1 1 1 ([Registration]) 0 Xs\n([Registration]) Pc\n"));
-    // It's the built-in swatch: reading back adds no swatch.
+    // It's the built-in swatch: reading back adds no swatch. The RGB process color comes back in its
+    // CMYK values.
     let mut back = read_back(&doc);
     back.swatch_mut("Sky").unwrap().paint = solid(SKY);
-    assert_eq!(swatches(&back), swatches(&doc));
+    let teal = crate::ai_ops::in_mode(Color::rgb(0.0, 0.5, 0.5), doc.color_mode);
+    assert!(matches!(teal, Color::Cmyk { .. }), "{teal:?}");
+    let mut want = doc.clone();
+    want.swatch_mut("Teal").unwrap().paint = solid(teal);
+    assert_eq!(swatches(&back), swatches(&want));
 }
 
 /// A CMYK document's spot color defined in RGB is written with its CMYK equivalent, and opens again
