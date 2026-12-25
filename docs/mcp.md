@@ -11302,7 +11302,8 @@ Sack (`texture.texturizer`), Cracked Glaze (`texture.craquelure`), Mosaic Floor 
 styles in the `graphicStyle.list` shape (`library` is an id or a name). `graphicStyle.addFromLibrary {library, name? |
 names?}` copies styles into the document's Graphic Styles as one undo step (no names: the whole library); styles the
 document already has (same name and look) are reported under `existing`, a name another look has gets a number, and
-the patterns and brushes the styles paint with come along. If a matching style names a missing brush that the library
+the patterns and brushes the styles paint with come along, including the brushes the strokes in those patterns' tiles
+use (a tile that comes in names each brush as the document does). If a matching style names a missing brush that the library
 supplies under that name, the style is reused and the brush is restored in the same undo step. Otherwise, a brush the
 document already has under any name is used as it is. An incoming brush gets a number when its name belongs to a different
 brush or is referenced by a document stroke whose brush is missing. That reservation includes type paths, opacity masks,
@@ -11317,7 +11318,7 @@ of the document; the next object still takes the look that was set, and is not l
 that the undo takes out with the style is not drawn on that object. Setting a style the
 document already has with all its library brushes is not an undo step. With `apply`, an empty `ids` list or a library without styles is refused before anything is added.
 Clicking a style in the library panel runs this with `apply: true`. Library thumbnails use only the brushes in that
-library. Library styles keep placed gradients in unit-box
+library, for a style whose only brushed strokes are in its pattern tiles too. Library styles keep placed gradients in unit-box
 space, so each object gets them at the same place relative to its bounds.
 
 Painted and Sketched (`painted-sketched`) holds Washed Blue, Bristle Ochre, Pastel Heather, Charcoal Shade, Ink
@@ -11337,12 +11338,15 @@ cut edges and a hard, unblurred cast shadow. The colors and shadow offsets are V
 ```
 `graphicStyle.saveLibrary {path?, names?, name?, user?}` writes the document's styles as a `.vcstyles` library (JSON:
 the styles unlinked from swatches, with their opacity, blend mode, isolate and knockout, and the patterns and brushes
-they paint with). Brush art is unlinked from swatches and graphic styles, and pattern brush tiles are detached from
+they paint with, the brushes the strokes in those patterns' tiles use included). Brush art is unlinked from swatches and graphic styles, and pattern brush tiles are detached from
 their source swatches. Without `path` it returns `{data}`, and `user: true` saves into the user library folder of the desktop app
-(category `user`, User Defined). A style whose pattern tile contains an image or placed document causes the library
-save to stop before writing. Save the drawing to keep the tile's artwork, or save a selection of styles that use other tiles.
+(category `user`, User Defined). A style whose pattern tile holds an object other than a path, compound path or group (an
+image or placed document, for example) causes the library save to stop before writing. So does one whose tile uses a
+swatch, another pattern, a symbol or image in a 3D effect, a brush the document doesn't have or a brush of a placed
+file, in the tile's Shaper edits too. A missing brush that only a Shaper look that is never drawn names (a face's, or an edge's
+that a later edit replaced or erased) doesn't stop it. Save the drawing to keep the tile's artwork, or save a selection of styles that use other tiles.
 So does a style whose brush art holds an object other than a path, compound path or group (an image, type or a
-gradient mesh, for example), or uses a symbol, a pattern or another brush. A document loaded as a library leaves
+gradient mesh, for example), or uses a symbol or image in a 3D effect, a pattern or another brush. A document loaded as a library leaves
 such a brush out, and adding its style gives the missing brush warning when the document has no brush of that name.
 `graphicStyle.loadLibrary {path? | data? | dataBase64?, name?}` loads a `.vcstyles`
 file, or another document's graphic styles, as a library to add from (a `.ai` or EPS whose editing data holds graphic
