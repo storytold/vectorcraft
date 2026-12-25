@@ -221,7 +221,7 @@ impl Line {
     }
 
     /// The color of [`Self::default_stroke`].
-    fn default_color(self, mode: ColorMode) -> Color {
+    pub(super) fn default_color(self, mode: ColorMode) -> Color {
         match self {
             Line::Axis => default_black(mode),
             Line::Ring => default_gray(0.6, 0.4, mode),
@@ -270,6 +270,7 @@ fn apply_label_rows(n: &mut Node, kept: &vectorcraft_doc::LabelRows) {
         let mut f = FillLayer::new(paint.clone());
         f.opacity = unit(rows.fill_opacity).unwrap_or(1.0);
         f.blend = rows.fill_blend.unwrap_or_default();
+        f.overprint = rows.fill_overprint;
         AppearanceItem::Fill(f)
     });
     let stroke = rows.stroke.as_ref().map(|paint| {
@@ -277,6 +278,7 @@ fn apply_label_rows(n: &mut Node, kept: &vectorcraft_doc::LabelRows) {
         let mut st = StrokeLayer::new(paint.clone(), width);
         st.opacity = unit(rows.stroke_opacity).unwrap_or(1.0);
         st.blend = rows.stroke_blend.unwrap_or_default();
+        st.overprint = rows.stroke_overprint;
         AppearanceItem::Stroke(st)
     });
     let items: Vec<AppearanceItem> = if kept.stroke_under { [stroke, fill] } else { [fill, stroke] }.into_iter().flatten().collect();
@@ -507,12 +509,14 @@ pub(super) fn blank_label(s: &str) -> bool {
     s.chars().all(|c| c == '|')
 }
 
-/// Text node `t` with its characters painted `colour`.
-pub(super) fn recolour_text(t: &Arc<Node>, colour: Color) -> Arc<Node> {
+/// Text node `t` with characters in color mode `mode`'s white whose fill knocks out: a white that overprints does not show
+/// in print.
+pub(super) fn whiten_text(t: &Arc<Node>, mode: ColorMode) -> Arc<Node> {
     let mut n = (**t).clone();
     if let NodeKind::Text(text) = &mut n.kind {
         for run in &mut text.runs {
-            run.style.fill = Paint::solid(colour);
+            run.style.fill = Paint::solid(default_white(mode));
+            run.style.overprint_fill = false;
         }
     }
     Arc::new(n)
