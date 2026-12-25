@@ -7675,8 +7675,40 @@ steps of a blend that fades, nest no masks in each other. Where partly transpare
 most eight masks nest; past those, the lowest elements hide too much of the art under their partly transparent parts, and
 the export reports a warning. A group whose masks would hold more than 65,536 objects (PDF) or shapes (SVG), or that has
 more than 2,048 elements, is written as a PDF knockout group or a plain SVG group instead, and the export reports a
-warning. An SVG group that needs no masks has neither limit. In PDF, the masks of the knockout groups inside the art that
+warning. An SVG group has neither limit when no element above its lowest has its own opacity or opacity mask, other than
+one that defines the element's knockout shape. With such an element, the limit of 2,048 elements applies even when no
+elements overlap and the group needs no masks. In PDF, the masks of the knockout groups inside the art that
 a group's masks draw count toward that group's 65,536 objects.
+
+SVG export marks a knockout group that import can restore, and SVG import reads a marked group back as a knockout group
+without its masks. The group can hold paths, compound paths, placed raster images, and groups of them, without effects
+or opacity masks of their own. Fills and strokes can have solid colors, patterns, and the linear and radial gradients
+that SVG writes without an image. Strokes can be centered or inside, and have no brush, arrowheads or gradient along or
+across them. Export leaves the mark out, and import reads any masks as opacity masks, when:
+
+- an element is outside this set, is a linked image with images exported as links, or has an opacity below 0.05%;
+- a knockout clip group has a filled clipping path;
+- an element has `knockoutShape: true` with opacity;
+- an element is itself a group with a single translucent member that import can fold into it (a clip group cannot);
+- the group knocks out only because a group around it that is not marked does, and it needs no masks and none
+  of its elements above the lowest blends;
+- a page knockout group holds layers, needs no masks, and no layer above the lowest blends, so that the layers come back
+  as layers.
+
+SVG isolates every knockout group. The mark of a group keeps its Isolate Blending setting, which comes back with it. An
+unmarked group comes back with Isolate Blending on. A marked group in a symbol comes back in the symbol's art.
+
+A page knockout group that is marked comes back as one knockout group in `Layer 1`, and the page's own setting stays
+off. A neutral group in a knockout group that has no opacity, blend mode or other setting of its own is not kept: its
+members come back as elements of the group around it. Place and `clipboard.importSvg` leave the layers of a file out,
+and put the objects of a knockout layer in one knockout group, without its guides and template sublayers.
+That group adds a level: `warnings` of both commands reports art that is then too deep and is merged or left out.
+When editable art of any file nests too deep where `file.place` puts it (inside an isolated group, or in place of an object in
+groups), the deepest objects are merged into the group around them, and symbol instances and pattern paints drawn too deep are
+left out; `warnings` reports both. A place where the art's group fits but nothing in it does is still refused.
+
+A file that VectorCraft exported before it wrote these marks, or whose text changed since, also keeps its masks as
+opacity masks. Changed line endings and changes in `<metadata>` do not count, unless they add a `<style>` element.
 
 Groups are not isolated unless Isolate Blending is on: a blend mode inside a group with opacity, a blend mode, an
 opacity mask, knockout or a clip reaches the art below the group, on screen and in PDF (a knockout group's elements
