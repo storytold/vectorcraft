@@ -25488,6 +25488,10 @@ the `up` is a click, wherever it is.
 `press_key` Escape during a move, a resize or a plane widget drag cancels it and puts the objects and the
 grid back. The arrow keys nudge a selection in perspective by the keyboard increment (`perspective.nudge`; Shift ×10,
 Ctrl/Cmd ÷10 (`fine`), Shift+Ctrl/Cmd one increment, Alt copies); Snap to Grid doesn't pull a nudge onto the gridlines. Object › Transform › Transform Again repeats the last perspective move or scale in plane space.
+The perspective box holds the selected objects on the plane of the first one. It leaves out a path that reaches past
+the horizon of its plane. When other objects are selected with that path, a drag, the handles, the arrow keys and
+Transform Again leave it where it is, and so do `perspective.move` and `perspective.transform` without `ids`. To edit
+the path, press on it, which selects it alone, or name it in `ids`.
 
 ```json
 {"name":"pointer_gesture","arguments":{"tool":"perspectiveSelection","events":[{"kind":"down","x":480,"y":410},{"kind":"drag","x":470,"y":405}]}}

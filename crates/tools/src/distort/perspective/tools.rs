@@ -171,7 +171,8 @@ enum SelDrag {
 /// The Perspective Selection tool: selects, moves (Shift constrains to plane-space 45° directions,
 /// Alt copies; press 5 while dragging to move perpendicular to the plane) and scales (bounding-box
 /// handles; Shift proportional, Alt from the center) objects within their perspective planes; the
-/// arrow keys nudge them in perspective.
+/// arrow keys nudge them in perspective. A selected object that the perspective box leaves out stays
+/// where it is ([`PerspectiveGrid::editable_together`]).
 #[derive(Default)]
 pub struct PerspectiveSelectionTool {
     drag: SelDrag,
@@ -274,7 +275,7 @@ impl Tool for PerspectiveSelectionTool {
                 if let Some((plane, depth, rect, h)) = selection_persp_box(cx, &g)
                     && let Some(handle) = persp_handle_at(rect, &h, p, cx.tol(5.0))
                 {
-                    self.drag = SelDrag::Scale { ids: cx.selection.objects.clone(), plane, depth, rect, handle };
+                    self.drag = SelDrag::Scale { ids: g.editable_together(cx.doc, &cx.selection.objects), plane, depth, rect, handle };
                     return vec![Action::Begin("Scale in Perspective".into())];
                 }
                 let Some(hit) = vectorcraft_doc::hit::hit_test(cx.doc, p, cx.hit_options()) else {
@@ -282,8 +283,10 @@ impl Tool for PerspectiveSelectionTool {
                 };
                 let top = hit.top_object(cx.isolation);
                 let mut acts = vec![];
-                let ids = if cx.selection.objects.contains(&top) {
-                    cx.selection.objects.clone()
+                // A press on a selected object that the perspective box leaves out selects it alone.
+                let together = g.editable_together(cx.doc, &cx.selection.objects);
+                let ids = if together.contains(&top) {
+                    together
                 } else {
                     acts.push(Action::Exec("select.set".into(), json!({"ids": [top.0]})));
                     vec![top]

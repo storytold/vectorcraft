@@ -733,6 +733,123 @@ fn arrow_keys_nudge_in_perspective() {
     assert!(s.execute("perspective.nudge", &json!({"dx": 0, "dy": 0})).is_err());
 }
 
+/// [`persp_session`] with a second rectangle on the right plane that reaches past its horizon, below
+/// the first and clear of it: the session, the first rectangle and the second, which is not selected.
+fn session_with_a_crossing_path() -> (Session, NodeId, NodeId) {
+    let (mut s, id) = persp_session();
+    let g = grid(&s);
+    // The horizon of the right plane is the upright line through its vanishing point.
+    let r = s.execute("shape.rectangle", &json!({"x": 650, "y": 500, "width": g.vp_right + 6.0 - 650.0, "height": 40})).unwrap();
+    let crossing = NodeId(r["id"].as_u64().unwrap());
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    persp::set_attachment(doc.node_mut(crossing).unwrap(), Plane::Right, 0.0);
+    let hi = g.homography(Plane::Right).unwrap().inverse().unwrap();
+    let before = path_anchors(&s, crossing).into_iter().filter(|p| hi.apply(*p).is_some()).count();
+    assert_eq!(before, 2, "two corners before the horizon and two past it");
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.select_tool("perspectiveSelection", ViewInfo::default()).unwrap();
+    (s, id, crossing)
+}
+
+fn path_anchors(s: &Session, id: NodeId) -> Vec<Point> {
+    s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().anchors().map(|(_, _, a)| a.p).collect()
+}
+
+/// The perspective box of a selection leaves out a path that reaches past the horizon, and so does
+/// every edit of the selection: each one makes the document it makes with the other object selected alone.
+#[test]
+fn edits_in_perspective_act_on_what_the_box_holds() {
+    let v = ViewInfo::default();
+    // Drags between two points of the right plane.
+    let drag_on_plane = |s: &mut Session, from: Point, to: Point, mods: Mods| {
+        let h = grid(s).homography(Plane::Right).unwrap();
+        let (from, to) = (h.apply(from).unwrap(), h.apply(to).unwrap());
+        drag(s, &[from, to, to], mods);
+    };
+    let alt = Mods { alt: true, ..Default::default() };
+    type Edit<'a> = &'a dyn Fn(&mut Session, Rect);
+    let edits: [(&str, Edit); 7] = [
+        ("resize", &|s, b| drag_on_plane(s, Point::new(b.x1, b.y1), Point::new(b.x0 + 2.0 * b.width(), b.y0 + 2.0 * b.height()), Mods::default())),
+        ("snapped move", &|s, b| {
+            s.execute("perspective.grid.snap", &json!({"on": true})).unwrap();
+            drag_on_plane(s, b.center(), b.center() + Vec2::new(25.3, 11.7), Mods::default());
+        }),
+        ("copy", &|s, b| drag_on_plane(s, b.center(), b.center() + Vec2::new(80.0, 0.0), alt)),
+        ("nudge", &|s, _| {
+            s.tool_key(ToolKey::Right, Mods::default(), v).unwrap();
+        }),
+        ("nudged copy", &|s, _| {
+            s.tool_key(ToolKey::Right, alt, v).unwrap();
+        }),
+        ("transform command", &|s, _| {
+            s.execute("perspective.transform", &json!({"matrix": [1.2, 0, 0, 1.2, 5, 0]})).unwrap();
+        }),
+        ("move command and Transform Again", &|s, _| {
+            s.execute("perspective.move", &json!({"from": [480, 410], "to": [490, 412]})).unwrap();
+            s.execute("object.transformAgain", &json!({})).unwrap();
+        }),
+    ];
+    for (what, edit) in edits {
+        let run = |mixed: bool| {
+            let (mut s, id, crossing) = session_with_a_crossing_path();
+            if mixed {
+                s.execute("select.set", &json!({"ids": [crossing.0, id.0]})).unwrap();
+            }
+            let (doc, n) = (s.doc().unwrap().doc.clone(), undo_len(&s));
+            let b = bounds_of(&plane_pts(&s, id, Plane::Right, 0.0));
+            edit(&mut s, b);
+            assert!(s.doc().unwrap().doc != doc, "{what}: an edit");
+            (s.doc().unwrap().doc.clone(), undo_len(&s) - n)
+        };
+        assert!(run(true) == run(false), "{what}: the path past the horizon stays out of the edit");
+    }
+}
+
+/// A move of a path past the horizon and a flat object, which the move attaches, leaves the path where
+/// it is, and so does Transform Again, when the flat object is in perspective.
+#[test]
+fn a_flat_object_moves_without_the_path_past_the_horizon() {
+    let (mut s, id, crossing) = session_with_a_crossing_path();
+    s.execute("perspective.release", &json!({"ids": [id.0]})).unwrap();
+    s.execute("select.set", &json!({"ids": [crossing.0, id.0]})).unwrap();
+    let path = path_anchors(&s, crossing);
+    let mut flat = path_anchors(&s, id);
+    for (command, params) in
+        [("perspective.move", json!({"from": [480, 410], "to": [490, 412], "plane": "right"})), ("object.transformAgain", json!({}))]
+    {
+        s.execute(command, &params).unwrap();
+        assert_eq!(attached(&s, id), Some((Plane::Right, 0.0)), "{command}");
+        assert_eq!(path_anchors(&s, crossing), path, "{command}: the path stays");
+        let moved = path_anchors(&s, id);
+        assert_ne!(moved, flat, "{command}: the other object moves");
+        flat = moved;
+    }
+}
+
+/// A path past the horizon can still be edited: a press on it in a mixed selection selects it alone
+/// and drags it, and a command that names it acts on it with the others.
+#[test]
+fn a_path_past_the_horizon_moves_when_pressed_or_named() {
+    let (mut s, id, crossing) = session_with_a_crossing_path();
+    s.execute("select.set", &json!({"ids": [crossing.0, id.0]})).unwrap();
+    let (other, path) = (path_anchors(&s, id), path_anchors(&s, crossing));
+    let at = Point::new(700.0, 520.0);
+    drag(&mut s, &[at, at - Vec2::new(10.0, 0.0), at - Vec2::new(10.0, 0.0)], Mods::default());
+    assert_eq!(s.doc().unwrap().selection.objects, vec![crossing]);
+    let moved = path_anchors(&s, crossing);
+    assert_ne!(moved, path, "the pressed path moves");
+    assert_eq!(path_anchors(&s, id), other, "the other object stays");
+    // Alone it has no perspective box, so the arrow keys have no step for it.
+    assert!(s.execute("perspective.nudge", &json!({"dx": 1, "dy": 0})).is_err());
+    // Selected alone or named, the commands act on it.
+    s.execute("perspective.transform", &json!({"matrix": [1, 0, 0, 1, 5, 0]})).unwrap();
+    let alone = path_anchors(&s, crossing);
+    assert_ne!(alone, moved, "selected alone");
+    s.execute("perspective.transform", &json!({"ids": [crossing.0, id.0], "matrix": [1, 0, 0, 1, 5, 0]})).unwrap();
+    assert_ne!(path_anchors(&s, crossing), alone, "named");
+    assert_ne!(path_anchors(&s, id), other, "named with it");
+}
+
 #[test]
 fn selecting_an_attached_object_switches_to_its_plane() {
     let (mut s, id) = persp_session();

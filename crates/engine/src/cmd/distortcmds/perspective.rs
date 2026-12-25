@@ -156,6 +156,17 @@ pub(super) fn roots(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
     }
 }
 
+/// The objects a move or transform in perspective acts on: those `p` names, else the selection's
+/// roots without the ones its perspective box leaves out ([`PerspectiveGrid::editable_together`]).
+fn edited_roots(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
+    let ids = roots(s, p)?;
+    if named_ids(p)?.is_some() {
+        return Ok(ids);
+    }
+    let d = &s.doc()?.doc;
+    Ok(grid_of(d).editable_together(d, &ids))
+}
+
 /// Map `n` with `h` (type and symbols in perspective keep their art and are drawn through it),
 /// failing if any point would leave the plane's visible side or a projection would not be finite.
 /// `symbols` measures the symbol instances.
@@ -393,7 +404,7 @@ fn matrix_json(m: Affine) -> Value {
 
 pub(super) fn persp_move(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "perspective.move";
-    let ids = roots(s, p)?;
+    let ids = edited_roots(s, p)?;
     let from = point_param(p, "from").ok_or_else(|| bad(C, "missing from"))?;
     let to = point_param(p, "to").ok_or_else(|| bad(C, "missing to"))?;
     if ![from.x, from.y, to.x, to.y].iter().all(|v| v.is_finite()) {
@@ -496,7 +507,7 @@ pub(super) fn persp_transform(s: &mut Session, p: &Value) -> Result<Value> {
     if !m.as_coeffs().iter().all(|v| v.is_finite()) || m.determinant().abs() < 1e-12 || !dz.is_finite() {
         return Err(bad(C, "matrix must be finite and invertible, depth finite"));
     }
-    let ids = roots(s, p)?;
+    let ids = edited_roots(s, p)?;
     let fallback = plane_param(&grid_of(&s.doc()?.doc), p, C).ok();
     let copy = switch_or(p, "copy", false, C)?;
     let step = |g: &PerspectiveGrid, pl: Plane, depth: f64| -> Result<(Homography, f64)> {
@@ -520,7 +531,7 @@ pub(super) fn persp_transform(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Object › Transform › Transform Again after a perspective move or scale: the same plane-space
-/// transform on the selection.
+/// transform on the selection, without the objects its perspective box leaves out.
 pub(crate) fn transform_again(s: &mut Session, again: &Value) -> Result<Value> {
     let mut p = again.clone();
     if let Some(o) = p.as_object_mut() {
@@ -641,7 +652,7 @@ pub(super) fn plane_match(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// `perspective.nudge`, the arrow keys with the Perspective Selection tool: the selection moves
 /// within its plane by [`nudge_step`](crate::cmd::object::nudge_step), measured on the page at the
-/// centre of its perspective box, without Snap to Grid.
+/// centre of its perspective box, without Snap to Grid. What the box leaves out stays where it is.
 pub(super) fn persp_nudge(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "perspective.nudge";
     let (dx, dy) = (number_or(p, "dx", 0.0, C)?, number_or(p, "dy", 0.0, C)?);
@@ -650,10 +661,11 @@ pub(super) fn persp_nudge(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let k = crate::cmd::object::nudge_step(s.prefs.keyboard_increment, switch_or(p, "big", false, C)?, switch_or(p, "fine", false, C)?);
     let copy = switch_or(p, "copy", false, C)?;
-    let ids = selected_roots(s)?;
+    let selected = selected_roots(s)?;
     // The step is measured on the page at the centre of the selection's perspective box.
     let st = s.doc()?;
     let g = grid_of(&st.doc);
+    let ids = g.editable_together(&st.doc, &selected);
     let (plane, depth, rect) = g.plane_bounds(&st.doc, &ids).ok_or_else(|| EngineError::Other("the selection isn't in perspective".into()))?;
     let from = g.homography_at(plane, depth).and_then(|h| h.apply(rect.center())).ok_or_else(beyond_horizon)?;
     let to = from + craft_geom::Vec2::new(dx.clamp(-1.0, 1.0), dy.clamp(-1.0, 1.0)) * k;

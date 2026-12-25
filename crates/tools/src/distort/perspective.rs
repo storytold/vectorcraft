@@ -15,7 +15,7 @@
 //!   both vanishing points.
 //! - 3-point: as 2-point, but verticals converge to `vpVertical`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use craft_geom::{Affine, Point, Rect, Vec2};
 use serde::{Deserialize, Serialize};
@@ -477,7 +477,8 @@ impl PerspectiveGrid {
 
     /// The plane-space bounds of the attached objects among `ids` lying on the plane of the first
     /// one: (that plane, the first one's depth, bounds). Symbol instances are measured by their
-    /// symbols' art.
+    /// symbols' art. An object that reaches past the horizon of its plane has no bounds there and is
+    /// left out.
     pub fn plane_bounds(&self, doc: &Document, ids: &[NodeId]) -> Option<(Plane, f64, Rect)> {
         let symbols = doc.symbol_boxes();
         let mut out: Option<(Plane, f64, Rect)> = None;
@@ -486,14 +487,45 @@ impl PerspectiveGrid {
             if out.is_some_and(|o| o.0 != pl) {
                 continue;
             }
-            let hi = self.homography_at(pl, depth).and_then(|h| h.inverse());
-            let Some(b) = hi.zip(doc.node(*id)).and_then(|(hi, n)| mapped_bounds(n, &hi, &symbols)) else { continue };
+            let Ok(Some(b)) = self.bounds_at(doc, *id, (pl, depth), &symbols) else { continue };
             out = Some(match out {
                 Some((p, d, r)) => (p, d, r.union(b)),
                 None => (pl, depth, b),
             });
         }
         out
+    }
+
+    /// The objects among `ids` that an edit of the selection in perspective acts on: all of them but
+    /// the ones that reach past the horizon of their plane, which [`Self::plane_bounds`] leaves out of
+    /// the perspective box, and the ones inside those. `ids` as they are when that leaves no object, or
+    /// only attached ones without geometry. An object that is not in perspective yet counts as one
+    /// before the horizon: the edit attaches it.
+    pub fn editable_together(&self, doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
+        let symbols = doc.symbol_boxes();
+        let (mut past, mut empty) = (HashSet::new(), HashSet::new());
+        for id in ids {
+            match self.attachment_of(doc, *id).map(|at| self.bounds_at(doc, *id, at, &symbols)) {
+                Some(Err(PastHorizon)) => past.insert(*id),
+                Some(Ok(None)) => empty.insert(*id),
+                Some(Ok(Some(_))) | None => continue,
+            };
+        }
+        if past.is_empty() {
+            return ids.to_vec();
+        }
+        let paths = doc.index_paths(ids.iter().copied());
+        // The line of an object starts at its layer and ends with the object itself.
+        let line = |id: &NodeId| paths.get(id).and_then(|path| doc.ancestry_at(path)).unwrap_or_default();
+        let left_out = |id: &NodeId| line(id).iter().any(|a| past.contains(a));
+        let kept: Vec<NodeId> = ids.iter().copied().filter(|id| !left_out(id)).collect();
+        if kept.iter().all(|id| empty.contains(id)) { ids.to_vec() } else { kept }
+    }
+
+    /// The bounds of object `id` on the plane and at the depth `at`; `None` when it has no geometry.
+    fn bounds_at(&self, doc: &Document, id: NodeId, at: (Plane, f64), symbols: &SymbolBoxes) -> Result<Option<Rect>, PastHorizon> {
+        let hi = self.homography_at(at.0, at.1).and_then(|h| h.inverse()).ok_or(PastHorizon)?;
+        doc.node(id).map_or(Ok(None), |n| mapped_bounds(n, &hi, symbols))
     }
 
     /// Plane-coordinate extent of a plane: the left plane is `extent` wide, the right one
@@ -791,13 +823,17 @@ pub fn release(n: &mut Node) {
     }
 }
 
+/// An object reaches past the horizon of its plane, or its plane lies behind the viewer: it has no
+/// bounds on the plane.
+struct PastHorizon;
+
 /// The bounds of `n` mapped by `hi`: paths by their mapped curves, symbol instances by the corners
 /// of the box their art is drawn in ([`Node::projected_corners`]), other objects by their boxes'
 /// corners with the instances in them measured the same way. Where their projection puts part of
 /// that box behind the viewer, or `hi` maps part of it beyond the horizon, the corners of
 /// [`Node::geometric_bounds`] stand in for it. The content of an envelope does not count. `None`
-/// when a path or one of those corners maps beyond the horizon.
-fn mapped_bounds(n: &Node, hi: &Homography, symbols: &SymbolBoxes) -> Option<Rect> {
+/// when `n` has no geometry, [`PastHorizon`] when a path or one of those corners maps beyond the horizon.
+fn mapped_bounds(n: &Node, hi: &Homography, symbols: &SymbolBoxes) -> Result<Option<Rect>, PastHorizon> {
     let mut acc: Option<Rect> = None;
     let mut ok = true;
     super::walk_outside_envelopes(n, &mut |c| match &c.kind {
@@ -835,7 +871,7 @@ fn mapped_bounds(n: &Node, hi: &Homography, symbols: &SymbolBoxes) -> Option<Rec
             }
         }
     });
-    if ok { acc } else { None }
+    if ok { Ok(acc) } else { Err(PastHorizon) }
 }
 
 /// Is `p` inside the convex quad `q` (either winding; a point on an edge is inside)?
@@ -1542,6 +1578,56 @@ mod tests {
             });
             let want = g.plane_bounds(&d, &[none]).expect("the square is before the horizon");
             assert_eq!(g.plane_bounds(&d, &[long]), Some(want), "repeated: {repeated}, beside another: {beside}");
+        }
+    }
+
+    /// A path that reaches past the horizon is left out of an edit of it and other objects, and so are
+    /// a group that holds such a path and the members of that group. Objects on other planes, flat ones
+    /// and an empty group stay in. A selection of nothing else is edited.
+    #[test]
+    fn edits_leave_out_a_path_past_the_horizon_beside_other_objects() {
+        let (mut d, left) = doc_with_rect();
+        let layer = d.layers[0].id;
+        let mut add = |rect: Rect, plane: Option<Plane>| {
+            let id = d.alloc_id();
+            let mut n = Node::path(id, craft_geom::shapes::rectangle(rect), vectorcraft_doc::Appearance::default_art());
+            if let Some(plane) = plane {
+                set_attachment(&mut n, plane, 0.0);
+            }
+            d.insert(Some(layer), 0, n).unwrap();
+            id
+        };
+        // The horizon of the left plane is the upright line through its vanishing point, at x 16.
+        let crossing = add(Rect::new(0.0, 100.0, 60.0, 140.0), Some(Plane::Left));
+        let right = add(Rect::new(500.0, 300.0, 560.0, 340.0), Some(Plane::Right));
+        let flat = add(Rect::new(300.0, 20.0, 340.0, 60.0), None);
+        set_attachment(d.node_mut(left).unwrap(), Plane::Left, 0.0);
+        let mut add_group = |rects: &[Rect]| {
+            let children: Vec<_> = rects
+                .iter()
+                .map(|r| Node::path(d.alloc_id(), craft_geom::shapes::rectangle(*r), vectorcraft_doc::Appearance::default_art()))
+                .map(std::sync::Arc::new)
+                .collect();
+            let member = children.first().map(|c| c.id);
+            let mut n = Node::new(d.alloc_id(), NodeKind::Group { children, clip: false });
+            set_attachment(&mut n, Plane::Left, 0.0);
+            let id = n.id;
+            d.insert(Some(layer), 0, n).unwrap();
+            (id, member)
+        };
+        let (empty, _) = add_group(&[]);
+        let (group, member) = add_group(&[Rect::new(100.0, 300.0, 140.0, 340.0), Rect::new(0.0, 300.0, 60.0, 340.0)]);
+        let member = member.unwrap();
+        grid(2).store(&mut d);
+        let g = PerspectiveGrid::current(&d);
+        assert_eq!(g.plane_bounds(&d, &[crossing]), None);
+        assert_eq!(g.plane_bounds(&d, &[crossing, left]), g.plane_bounds(&d, &[left]), "the box leaves it out");
+        assert_eq!(g.editable_together(&d, &[crossing, left, right, flat, empty]), [left, right, flat, empty]);
+        assert_eq!(g.editable_together(&d, &[right, crossing]), [right]);
+        assert_eq!(g.editable_together(&d, &[crossing, flat]), [flat]);
+        assert_eq!(g.editable_together(&d, &[member, left, group]), [left], "a member stays with its group");
+        for ids in [vec![crossing], vec![group, member], vec![crossing, empty], vec![flat], vec![]] {
+            assert_eq!(g.editable_together(&d, &ids), ids);
         }
     }
 
