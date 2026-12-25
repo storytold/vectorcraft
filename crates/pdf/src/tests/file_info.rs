@@ -185,6 +185,40 @@ fn an_unreadable_xmp_packet_leaves_the_information_dictionary() {
     assert_eq!(file_info(b"%PDF-1.7\nnot a PDF", None), None);
 }
 
+/// The Producer that tells a file this app wrote is the property of the packet, as an element or as an
+/// attribute and under any prefix, not text in the packet that reads like one.
+#[test]
+fn the_producer_is_the_property_of_the_xmp_packet() {
+    let element = |name: &str| format!("<pdf:Producer>{name}</pdf:Producer>");
+    let ours = element("VectorCraft");
+    let nested = format!("<h:From xmlns:h=\"urn:example:history\"><rdf:Description>{ours}</rdf:Description></h:From>");
+    for (case, info, xmp, here) in [
+        ("element", None, description("", &ours), true),
+        ("first name", None, description("", &element("DrawCraft")), true),
+        ("attribute", None, description("pdf:Producer=\"VectorCraft\"", ""), true),
+        (
+            "another prefix",
+            None,
+            "<rdf:Description xmlns:p=\"http://ns.adobe.com/pdf/1.3/\"><p:Producer>VectorCraft</p:Producer></rdf:Description>".into(),
+            true,
+        ),
+        (
+            "another namespace",
+            None,
+            "<rdf:Description xmlns:pdf=\"urn:example:pdf\"><pdf:Producer>VectorCraft</pdf:Producer></rdf:Description>".into(),
+            false,
+        ),
+        ("another app", None, description("", &element("Another App")), false),
+        ("comment", None, description("", &format!("<!-- {ours} -->{}", element("Another App"))), false),
+        ("comment alone", None, description("", &format!("<!-- {ours} -->")), false),
+        ("another resource", None, description("", &nested), false),
+        ("information dictionary", Some("/Producer (Another App)"), description("", &ours), false),
+    ] {
+        let file = crate::pages::open(&pdf(info, Some(&packet(&xmp))), None).unwrap();
+        assert_eq!(crate::file_info::written_here(&file), here, "{case}");
+    }
+}
+
 #[test]
 fn an_xmp_packet_nested_too_deep_leaves_the_information_dictionary() {
     // The creator's `rdf:li` is 6 deep (`x:xmpmeta`, `rdf:RDF`, `rdf:Description`, `dc:creator`,
