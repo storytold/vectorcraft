@@ -309,14 +309,16 @@ impl KeptKey {
     }
 }
 
-/// Art boxes, nesting depths, outlined layers and the name index measured by boxes made by
-/// [`Document::kept_symbol_boxes`], kept for the next ones made for the same symbols.
+/// Art boxes, nesting depths, outlined layers, the boxes of inline graphics and the name index
+/// measured by boxes made by [`Document::kept_symbol_boxes`], kept for the next ones made for the
+/// same symbols.
 struct Kept {
     key: KeptKey,
     names: Option<Arc<SymbolNames>>,
     measured: HashMap<String, Option<ArtBox>>,
     depths: HashMap<String, Option<usize>>,
     outlined_layers: HashMap<String, bool>,
+    inline_drawn: HashMap<Placing, Option<Rect>>,
 }
 
 /// How many sets of symbols [`Document::kept_symbol_boxes`] keeps measurements for on each thread:
@@ -380,7 +382,8 @@ impl Drop for KeptBoxes<'_> {
             }
         }
         measured.retain(|_, a| a.is_none_or(|a| !a.sliced && !a.estimated));
-        let mut kept = Kept { key, names: b.names.get().cloned(), measured, depths, outlined_layers };
+        let inline_drawn = b.inline_drawn.take();
+        let mut kept = Kept { key, names: b.names.get().cloned(), measured, depths, outlined_layers, inline_drawn };
         // Nothing is kept while the thread ends or the list is in use.
         let _ = KEPT.try_with(|k| {
             if let Ok(mut k) = k.try_borrow_mut() {
@@ -395,6 +398,10 @@ impl Drop for KeptBoxes<'_> {
                     }
                     for (name, o) in other.outlined_layers {
                         kept.outlined_layers.entry(name).or_insert(o);
+                    }
+                    let room = MAX_MEASURED_PLACEMENTS.saturating_sub(kept.inline_drawn.len());
+                    for (placing, drawn) in other.inline_drawn.into_iter().take(room) {
+                        kept.inline_drawn.entry(placing).or_insert(drawn);
                     }
                 }
                 k.insert(0, kept);
@@ -482,6 +489,7 @@ impl Document {
                         measured: e.measured.clone(),
                         depths: e.depths.clone(),
                         outlined_layers: e.outlined_layers.clone(),
+                        inline_drawn: e.inline_drawn.clone(),
                     })
                 } else {
                     Some(k.remove(i))
@@ -498,6 +506,7 @@ impl Document {
                 *boxes.measured.get_mut() = e.measured;
                 *boxes.depths.get_mut() = e.depths;
                 *boxes.outlined_layers.get_mut() = e.outlined_layers;
+                *boxes.inline_drawn.get_mut() = e.inline_drawn;
                 e.key
             }
             None => KeptKey::of(self, inputs),
@@ -4209,6 +4218,30 @@ mod tests {
         assert!(key.is_of(&d, (0, false)));
         d.unknown.insert(SYMBOL_SIZES.into(), serde_json::json!({ "S 0": [8.0, 8.0] }));
         assert!(!key.is_of(&d, (0, false)), "the natural size changed");
+    }
+
+    /// The art of an inline graphic can take long to measure, so hit tests measure it at one size
+    /// once, and again after a symbol's art changes.
+    #[test]
+    fn measured_inline_graphics_are_kept_until_the_symbols_change() {
+        use crate::{CharStyle, InlineArt, TextObject, TextRun};
+        let mut d = Document::new(100.0, 100.0);
+        d.unknown.insert(SYMBOL_SIZES.into(), serde_json::json!({ "Square": [4.0, 4.0] }));
+        let square = rect(&mut d, Rect::new(-10.0, -10.0, 10.0, 10.0), 6.0);
+        symbol(&mut d, "Square", vec![square]);
+        let style = CharStyle { size: 52.0, ..Default::default() };
+        let mut t = TextObject::point(Point::ZERO, "", style.clone());
+        t.runs = vec![TextRun::inline(InlineArt { bounds: d.symbol_art_bounds("Square"), ..InlineArt::new("Square") }, style)];
+        KEPT.with_borrow_mut(Vec::clear);
+        let outset = d.kept_symbol_boxes().inline_outset(&t);
+        assert!((outset - 24.0).abs() < 1e-6, "{outset}");
+        let next = d.kept_symbol_boxes();
+        assert_eq!(next.inline_drawn.borrow().len(), 1, "the next boxes start with the measurement");
+        assert_eq!(next.inline_outset(&t), outset);
+        drop(next);
+        // Without its stroke, the art stays in its room.
+        d.symbols[0].art = Arc::new(rect(&mut d, Rect::new(-1.0, -1.0, 1.0, 1.0), 0.0));
+        assert_eq!(d.kept_symbol_boxes().inline_outset(&t), 0.0);
     }
 
     #[test]
