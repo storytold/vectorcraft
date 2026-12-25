@@ -2221,7 +2221,7 @@ fn art_for(
                     None => lighting,
                 };
                 match build {
-                    Build::Bounds => rendered::bounds_art(doc, n.id, &lighting, &meshes, settings, apart).map(|art| art.map(|art| (vec![], art))),
+                    Build::Bounds => rendered::bounds_art_apart(doc, n.id, &lighting, &meshes, settings, apart).map(Some),
                     Build::Draw | Build::Draft => rendered::art_apart(doc, n.id, &lighting, &meshes, settings, apart).map(Some),
                     _ => rendered::art(doc, n.id, &lighting, &meshes, settings, apart, true).map(|art| art.map(|art| (vec![], art))),
                 }
