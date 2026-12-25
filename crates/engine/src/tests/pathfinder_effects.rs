@@ -200,6 +200,20 @@ fn an_object_its_effect_leaves_nothing_of_is_an_operand_without_area() {
     assert_area(area_of(&mut s, "unite"), 10_000.0);
 }
 
+/// A group with a Pathfinder effect around a Shaper group that has one too and shows no face draws
+/// nothing: Intersect leaves it out, original shapes included.
+#[test]
+fn a_shaper_group_without_a_face_takes_no_part() {
+    let mut s = session();
+    let originals = bar(&mut s, 0.0, 100.0, red());
+    let shaper = group(&mut s, &[originals], "pathfinder.add");
+    edit(&mut s, shaper, |n| n.extras_mut().shaper = Some(Box::default()));
+    let around = group(&mut s, &[shaper], "pathfinder.add");
+    let (a, b) = (bar(&mut s, 100.0, 200.0, yellow()), bar(&mut s, 150.0, 250.0, yellow()));
+    select(&mut s, &[around, a, b]);
+    assert_area(area_of(&mut s, "intersect"), 5_000.0);
+}
+
 /// A compound shape's pieces have its fill, opacity and blend mode: with Outline, the outlines of a
 /// ring take part filled, the hole included, as on the canvas.
 #[test]
@@ -265,6 +279,106 @@ fn a_result_takes_the_name_of_the_member_the_effect_leaves() {
     }
 }
 
+/// Each piece that Merge leaves has the name of a member that shows in it, not that of another member
+/// with the same fill, which lies elsewhere or is hidden behind the art in front.
+#[test]
+fn a_piece_that_merge_leaves_has_the_name_of_a_member_that_shows_in_it() {
+    // The red bars are at 0 to 20 and 60 to 80; the blue bar covers the first one or lies between.
+    for (left, right, want) in [(30.0, 50.0, vec!["back", "between", "front"]), (0.0, 50.0, vec!["between", "front"])] {
+        let mut s = session();
+        let members = [bar(&mut s, 0.0, 20.0, red()), bar(&mut s, left, right, blue()), bar(&mut s, 60.0, 80.0, red())];
+        for (id, name) in members.iter().zip(["back", "between", "front"]) {
+            edit(&mut s, *id, |n| n.name = Some(name.into()));
+        }
+        let g = group(&mut s, &members, "pathfinder.merge");
+        let pieces = operated_leaves(&s.doc().unwrap().doc, &node(&s, g)).unwrap();
+        let mut names: Vec<&str> = pieces.iter().filter_map(|p| p.name.as_deref()).collect();
+        names.sort_unstable();
+        assert_eq!(names, want, "the blue bar from {left} to {right}: {pieces:?}");
+    }
+}
+
+/// A Shaper group with `original` as the original shape it keeps, drawing `face`.
+fn shaper_group(s: &mut Session, original: NodeId, face: NodeId) -> NodeId {
+    select(s, &[original, face]);
+    s.execute("object.group", &json!({})).unwrap();
+    let g = s.doc().unwrap().selection.objects[0];
+    edit(s, g, |n| n.extras_mut().shaper = Some(Box::default()));
+    assert_eq!(node(s, g).children().unwrap()[0].id, original);
+    g
+}
+
+/// A Shaper group inside a group with an effect names the result after what it draws, not after the
+/// original shapes it keeps.
+#[test]
+fn a_nested_shaper_groups_original_shapes_name_no_result() {
+    for effect in ["pathfinder.add", "pathfinder.subtract"] {
+        for face_name in [Some("face"), None] {
+            let mut s = session();
+            let (original, face) = (bar(&mut s, 0.0, 100.0, red()), bar(&mut s, 0.0, 100.0, blue()));
+            edit(&mut s, original, |n| n.name = Some("original".into()));
+            edit(&mut s, face, |n| n.name = face_name.map(str::to_string));
+            let shaper = shaper_group(&mut s, original, face);
+            let g = group(&mut s, &[shaper], effect);
+            let far = bar(&mut s, 200.0, 300.0, yellow());
+            select(&mut s, &[g, far]);
+            assert_eq!(run(&mut s, "minusFront").unwrap().name.as_deref(), face_name, "{effect}");
+        }
+    }
+}
+
+/// A Shaper group without an effect takes part in the panel's operations, Trap and a compound
+/// shape's paint as what it draws, whether it is selected or inside a selected group.
+#[test]
+fn a_shaper_groups_original_shapes_take_no_part_in_the_panels_operations() {
+    for nested in [false, true] {
+        let mut s = session();
+        let (original, face) = (bar(&mut s, 0.0, 50.0, yellow()), bar(&mut s, 50.0, 100.0, blue()));
+        let shaper = shaper_group(&mut s, original, face);
+        assert_eq!(shape_count(&node(&s, shaper)), 1);
+        let mut root = shaper;
+        if nested {
+            select(&mut s, &[shaper]);
+            s.execute("object.group", &json!({})).unwrap();
+            root = s.doc().unwrap().selection.objects[0];
+        }
+        select(&mut s, &[root]);
+        let e = s.execute("object.pathfinder.trap", &json!({})).unwrap_err().to_string();
+        assert!(e.contains("select two or more objects"), "nested: {nested}: {e}");
+        let over = bar(&mut s, 0.0, 60.0, red());
+        select(&mut s, &[root, over]);
+        assert_area(area_of(&mut s, "intersect"), 1_000.0);
+    }
+
+    // One without a face gives a compound shape no paint.
+    let mut s = session();
+    let back = bar(&mut s, 0.0, 100.0, red());
+    let (original, face) = (bar(&mut s, 0.0, 50.0, yellow()), bar(&mut s, 50.0, 100.0, blue()));
+    let shaper = shaper_group(&mut s, original, face);
+    edit(&mut s, shaper, |n| n.children_mut().unwrap().truncate(1));
+    select(&mut s, &[back, shaper]);
+    let made = s.execute("object.compoundShape.make", &json!({"mode": "add"})).unwrap();
+    assert_eq!(node(&s, NodeId(made["id"].as_u64().unwrap())).appearance.fill_paint(), red());
+}
+
+/// A group whose symbol instance has an effect that leaves nothing is an operand without area:
+/// Intersect refuses and leaves the art as it was.
+#[test]
+fn an_instance_its_effect_leaves_nothing_of_is_an_operand_without_area() {
+    let mut s = session();
+    let apart = [bar(&mut s, 0.0, 50.0, red()), bar(&mut s, 100.0, 150.0, red())];
+    let gone = group(&mut s, &apart, "pathfinder.intersect");
+    select(&mut s, &[gone]);
+    let instance = NodeId(s.execute("symbol.new", &json!({"name": "Apart"})).unwrap()["id"].as_u64().unwrap());
+    let around = group(&mut s, &[instance], "pathfinder.add");
+    let (a, b) = (bar(&mut s, 100.0, 200.0, yellow()), bar(&mut s, 150.0, 250.0, yellow()));
+    let before = s.doc().unwrap().doc.clone();
+    select(&mut s, &[around, a, b]);
+    let e = area_of(&mut s, "intersect").unwrap_err();
+    assert!(e.contains("empty result"), "{e}");
+    assert_eq!(s.doc().unwrap().doc, before);
+}
+
 /// The traps of a Trap effect are operands of an Intersect effect after it, as on the canvas, which
 /// draws far less than the 5,000 sq pt where the two members overlap.
 #[test]
@@ -325,6 +439,15 @@ fn past_the_effects_budget_the_members_take_part() {
         shown_pf_leaves(d, &g, &mut lv);
         assert_eq!(lv.len(), 259, "compound: {compound}");
     }
+    // The members that come back for a Shaper group do not hold its original shapes.
+    let originals = std::sync::Arc::new(Node::group(NodeId(998), vec![bars(0)]));
+    let mut g = Node::group(NodeId(999), std::iter::once(originals).chain((0..260).map(bars)).collect());
+    g.extras_mut().shaper = Some(Box::default());
+    g.appearance.effects.push(Effect { id: "pathfinder.subtract".into(), params: json!({}), visible: true });
+    assert!(operated_leaves(d, &g).is_none(), "Shaper group");
+    let mut lv = vec![];
+    shown_pf_leaves(d, &g, &mut lv);
+    assert_eq!(lv.len(), 259, "Shaper group");
 }
 
 /// A clipping layer in a group takes part as its effect leaves it: the canvas combines the clipping
@@ -349,6 +472,12 @@ fn a_clipping_layers_effect_combines_its_clipping_path_with_the_members() {
         Ok(())
     })
     .unwrap();
+    // Trap finds the edge at 150, which lies outside the clipping path.
+    let beside = bar(&mut s, 150.0, 200.0, yellow());
+    select(&mut s, &[g, beside]);
+    s.execute("object.pathfinder.trap", &json!({"thickness": 2})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+
     select(&mut s, &[g]);
     let n = run(&mut s, "unite").unwrap();
     assert_area(Ok(area(&n)), 15_000.0);
@@ -418,6 +547,162 @@ fn trap_and_stencil_bridges_journal_the_stroke_trimming_they_used() {
         s.execute("object.pathfinder.trap", &params).unwrap();
         assert_eq!(journaled(&s), ("object.pathfinder.trap".to_string(), used));
     }
+}
+
+/// An overlapping red and a blue bar made one object by a command.
+type Made = fn(&mut Session) -> NodeId;
+
+/// `command` run on two overlapping bars, red from 0 to 100 and blue from 50 to 150: the object it
+/// makes.
+fn made(s: &mut Session, command: &str, params: Value) -> NodeId {
+    let bars = [bar(s, 0.0, 100.0, red()), bar(s, 50.0, 150.0, blue())];
+    select(s, &bars);
+    let r = s.execute(command, &params).unwrap();
+    NodeId(r["id"].as_u64().unwrap())
+}
+
+fn envelope(s: &mut Session) -> NodeId {
+    made(s, "object.envelope.makeWithMesh", json!({"rows": 1, "cols": 1}))
+}
+
+fn blend(s: &mut Session) -> NodeId {
+    made(s, "object.blend.make", json!({"steps": 1}))
+}
+
+fn repeat(s: &mut Session) -> NodeId {
+    made(s, "object.repeat.grid", json!({"rows": 1, "cols": 2, "hSpacing": 20, "vSpacing": 20}))
+}
+
+/// The commands that give an object's art back or make it plain, with what makes such an object and
+/// whether the art still draws as the object did.
+const TAKEN_APART: [(&str, Made, bool); 6] = [
+    ("object.envelope.release", envelope, false),
+    ("object.envelope.expand", envelope, true),
+    ("object.blend.release", blend, false),
+    ("object.blend.expand", blend, true),
+    ("object.repeat.release", repeat, false),
+    ("object.repeat.expand", repeat, true),
+];
+
+/// The colors at the red bar's left end and the blue bar's right end.
+fn ends(s: &Session) -> [[u8; 4]; 2] {
+    let img = vectorcraft_render::Renderer::new().render_region(&s.doc().unwrap().doc, Rect::new(0.0, 0.0, 150.0, 100.0), 1.0, true);
+    [img.pixel(5, 50), img.pixel(145, 50)]
+}
+
+/// How many groups and layers of the document combine their members by a Pathfinder effect.
+fn combining(s: &Session) -> usize {
+    let mut count = 0;
+    s.doc().unwrap().doc.walk(|n| count += usize::from(vectorcraft_render::effects::has_pathfinder(n)));
+    count
+}
+
+/// A visible Pathfinder effect on an envelope, a blend or a repeat does nothing, and the command that
+/// takes the object apart leaves the art it leaves without the effect.
+#[test]
+fn taking_an_object_apart_does_not_combine_its_art_by_the_objects_effect() {
+    for (command, make, draws_the_same) in TAKEN_APART {
+        let [plain, with_effect] = [false, true].map(|effect| {
+            let mut s = session();
+            let id = make(&mut s);
+            if effect {
+                add_effect(&mut s, id, "pathfinder.add", true);
+            }
+            let before = ends(&s);
+            assert_ne!(before[0], before[1], "{command}: the object draws both bars");
+            select(&mut s, &[id]);
+            s.execute(command, &json!({})).unwrap();
+            if draws_the_same {
+                assert_eq!(ends(&s), before, "{command}, effect: {effect}");
+            }
+            assert_eq!(combining(&s), 0, "{command}, effect: {effect}");
+            s.doc().unwrap().doc.layers.clone()
+        });
+        assert!(with_effect == plain, "{command} gives the art it gives without the effect");
+    }
+}
+
+/// An envelope or a repeat draws flat with a 3D effect, which gives a Pathfinder effect no faces to
+/// combine, so the group that takes its place carries the 3D effect alone. The faces of a blend are
+/// combined, and its group carries both.
+#[test]
+fn taking_an_object_with_a_3d_effect_apart_combines_only_the_faces_of_a_blend() {
+    for (command, make, _) in TAKEN_APART {
+        let mut s = session();
+        let id = make(&mut s);
+        add_effect(&mut s, id, "threeD.extrude", true);
+        add_effect(&mut s, id, "pathfinder.add", true);
+        select(&mut s, &[id]);
+        s.execute(command, &json!({})).unwrap();
+        let mut listed = vec![];
+        s.doc().unwrap().doc.walk(|n| listed.extend(n.appearance.effects.iter().map(|e| e.id.clone())));
+        let blend = command.starts_with("object.blend.");
+        let kept: &[&str] = if blend { &["threeD.extrude", "pathfinder.add"] } else { &["threeD.extrude"] };
+        assert_eq!(listed, kept, "{command}");
+        assert_eq!(combining(&s), usize::from(blend), "{command}");
+    }
+}
+
+/// A hidden Pathfinder effect stays listed on the group that carries the object's effects.
+#[test]
+fn taking_an_object_apart_keeps_its_hidden_pathfinder_effect_listed() {
+    for (command, make, _) in TAKEN_APART {
+        let mut s = session();
+        let id = make(&mut s);
+        add_effect(&mut s, id, "pathfinder.add", false);
+        select(&mut s, &[id]);
+        s.execute(command, &json!({})).unwrap();
+        let mut listed = vec![];
+        s.doc().unwrap().doc.walk(|n| listed.extend(n.appearance.effects.iter().map(|e| (e.id.clone(), e.visible))));
+        assert_eq!(listed, [("pathfinder.add".to_string(), false)], "{command}");
+    }
+}
+
+/// A group in an envelope keeps its Pathfinder effect and still combines its members after Release.
+#[test]
+fn release_envelope_keeps_the_effect_of_a_group_in_it() {
+    let mut s = session();
+    let bars = [bar(&mut s, 0.0, 100.0, red()), bar(&mut s, 50.0, 150.0, blue())];
+    let g = group(&mut s, &bars, "pathfinder.add");
+    select(&mut s, &[g]);
+    let r = s.execute("object.envelope.makeWithMesh", &json!({"rows": 1, "cols": 1})).unwrap();
+    let id = NodeId(r["id"].as_u64().unwrap());
+    add_effect(&mut s, id, "pathfinder.add", true);
+    select(&mut s, &[id]);
+    s.execute("object.envelope.release", &json!({})).unwrap();
+    let mut united = vec![];
+    s.doc().unwrap().doc.walk(|n| {
+        if vectorcraft_render::effects::has_pathfinder(n) {
+            united.push(n.children().map(Vec::len));
+        }
+    });
+    assert_eq!(united, [Some(2)], "only the group of the two bars");
+}
+
+/// Outline Stroke puts the fill and the outlined stroke of a path in a group, without the path's
+/// visible Pathfinder effect. One part alone is no group and keeps the effect listed.
+#[test]
+fn outline_stroke_does_not_combine_a_fill_and_its_stroke_by_the_paths_effect() {
+    let outlined = |fill: Paint, visible: bool| {
+        let mut s = session();
+        let id = bar(&mut s, 0.0, 100.0, red());
+        edit(&mut s, id, |n| n.appearance = Appearance::basic(fill, blue(), 10.0).into());
+        add_effect(&mut s, id, "pathfinder.add", visible);
+        select(&mut s, &[id]);
+        let r = s.execute("object.path.outlineStroke", &json!({})).unwrap();
+        let n = node(&s, NodeId(r["ids"][0].as_u64().unwrap()));
+        assert_eq!(combining(&s), 0);
+        n
+    };
+    let both = outlined(red(), true);
+    assert_eq!(both.children().map(Vec::len), Some(2), "the fill and the outlined stroke");
+    assert!(both.appearance.effects.is_empty());
+    let hidden = outlined(red(), false);
+    assert_eq!(hidden.children().map(Vec::len), Some(2));
+    assert_eq!(hidden.appearance.effects.len(), 1, "a hidden effect stays listed");
+    let stroke = outlined(Paint::None, true);
+    assert!(!matches!(stroke.kind, NodeKind::Group { .. }));
+    assert_eq!(stroke.appearance.effects.len(), 1);
 }
 
 /// Stencil Bridges names the effect when it leaves nothing of the art.

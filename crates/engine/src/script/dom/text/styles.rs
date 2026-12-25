@@ -19,6 +19,11 @@
 //! - A style's `characterAttributes` and `paragraphAttributes` read `undefined` for an attribute the
 //!   style does not set. Setting one redefines the style: text in the style takes the new value
 //!   where it had the style's old one and keeps its other changes.
+//! - A style's `fillColor` and `strokeColor` take and give the color objects a text range's do. A
+//!   style that sets no color reads `undefined` and leaves the text's own, or the Normal style's
+//!   where `applyTo` clears overrides; one set to a `NoColor` takes the paint away. A `strokeColor`
+//!   that gives the style another color also gives a style whose `strokeWeight` is not set, or is
+//!   0, the Normal style's weight, or 1 point where that is 0 too.
 //! - `applyTo(text, clearingOverrides)` takes a text range, a text frame, or the characters, words
 //!   or paragraphs of one, in the style's document. A character style styles exactly that text and
 //!   changes nothing on an empty range; a paragraph style styles every paragraph the text touches.
@@ -35,16 +40,19 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use craft_geom::Point;
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{CharStyle, Shared, TextObject, TextStyleDef};
 use vectorcraft_js::{Data, HostClass, HostError, HostFunction, HostMember, MemberInfo, host_ref};
 
 use super::{
-    ATTRS, Answer, Attr, Doc, Host, Link, NOT_FOUND, PARA_ATTRS, ParaAttr, Span, arg, attr_param, class, command, doc_of, doc_ref, float, font_ref,
-    function, get, handle_of, item_of, method, named, num, on_doc, para_param, para_range, property, range_ref, resolve, span_of, styles_in, text,
-    text_of, this_range, typename_of, usize_of, whole_span, with_doc,
+    ATTRS, Answer, Attr, Doc, Host, Link, NOT_FOUND, PARA_ATTRS, ParaAttr, Span, arg, attr_param, attr_type, class, colors, command, doc_of, doc_ref,
+    float, font_ref, function, get, handle_of, item_of, method, named, num, on_doc, para_param, para_range, property, range_ref, resolve, span_of,
+    styles_in, text, text_of, this_range, typename_of, usize_of, whole_span, with_doc,
 };
 use crate::DocState;
+use crate::cmd::newart::stored_color_in;
 use crate::cmd::textstyles::{NORMAL_CHAR, NORMAL_PARA, style_attrs};
 use crate::script::dom::{Described, returns, typed};
 
@@ -329,13 +337,13 @@ fn style_remove(h: &Host, a: &[Data]) -> Answer {
     Ok(Data::Undefined)
 }
 
-/// The text a style is applied to: a text range, a text frame, or the characters, words or
-/// paragraphs of one.
+/// The text a style is applied to: a text range, a text frame, or the characters, words,
+/// paragraphs, lines or text ranges of one.
 fn target_span(h: &Host, d: &Data) -> std::result::Result<Span, HostError> {
     if handle_of(d, "TextFrame").is_some() {
         return Ok(whole_span(h, item_of(h, d)?)?.1);
     }
-    const TEXT: [&str; 4] = ["TextRange", "Characters", "Words", "Paragraphs"];
+    const TEXT: [&str; 6] = ["TextRange", "Characters", "Words", "Paragraphs", "Lines", "TextRanges"];
     if !TEXT.iter().any(|c| handle_of(d, c).is_some()) {
         return Err(HostError::Type("applyTo takes a TextRange or a TextFrame".into()));
     }
@@ -355,8 +363,12 @@ fn style_apply_to(h: &Host, a: &[Data]) -> Answer {
     if target.item.doc.uid != style.doc.uid {
         return Err(HostError::Error("the text is in another document than the style".into()));
     }
-    let (index, s, e, _) = resolve(h, target)?;
+    // Lines take the style whole, whatever part of them the range they are of touches. The break
+    // that ends the last line puts an empty line's paragraph in the range a paragraph style takes.
+    let whole = if handle_of(arg(a, 1), "Lines").is_some() { super::lists::whole_lines(h, target, style.para)? } else { Some(target) };
     super::refuse_protected(h, target.item, "TextFrame")?;
+    let Some(target) = whole else { return Ok(Data::Undefined) };
+    let (index, s, e, _) = resolve(h, target)?;
     h.charge_call(16 + (e - s) as u64)?;
     let (start, end) = if style.para {
         let (_, ba, bb) = para_range(&index, s, e);
@@ -375,8 +387,9 @@ fn style_apply_to(h: &Host, a: &[Data]) -> Answer {
 
 // ---- the attributes of a style ----
 
-/// The style attribute each `text.setRangeStyle` parameter `attr_param` gives sets.
-const CHAR_KEYS: [(&str, &str); 11] = [
+/// The style attribute each `text.setRangeStyle` parameter `attr_param` gives sets, but for the
+/// colors, which [`write_color`] sets.
+const CHAR_KEYS: [(&str, &str); 12] = [
     ("size", "size"),
     ("leading", "leading"),
     ("tracking", "tracking"),
@@ -388,6 +401,7 @@ const CHAR_KEYS: [(&str, &str); 11] = [
     ("strikethrough", "strikethrough"),
     ("font", "font_family"),
     ("style", "font_style"),
+    ("strokeWidth", "stroke_width"),
 ];
 
 /// The script's `Justification` members and the alignments a paragraph style stores.
@@ -409,9 +423,15 @@ fn attrs_of(h: &Host, a: &[Data], para: bool) -> std::result::Result<(Style, Map
     Ok((style, attrs))
 }
 
+/// The paint the character style attributes `m` set as `key` (`fill` or `stroke`).
+fn paint_of(m: &Map<String, Value>, key: &str) -> Option<Paint> {
+    m.get(key).and_then(|v| Paint::deserialize(v).ok())
+}
+
 fn char_value(h: &Host, attr: Attr, m: &Map<String, Value>) -> Data {
     let n = |k: &str| m.get(k).and_then(Value::as_f64).map_or(Data::Undefined, num);
     let b = |k: &str| m.get(k).and_then(Value::as_bool).map_or(Data::Undefined, Data::Bool);
+    let color = |k: &str| paint_of(m, k).map_or(Data::Undefined, |p| colors::of_paint(&p));
     match attr {
         Attr::Size => n("size"),
         Attr::Leading => n("leading"),
@@ -431,8 +451,9 @@ fn char_value(h: &Host, attr: Attr, m: &Map<String, Value>) -> Data {
             Some(family) => font_ref(h, family, m.get("font_style").and_then(Value::as_str).unwrap_or("Regular")),
             None => Data::Undefined,
         },
-        // A style's colors and stroke weight are not available yet (`char_members`).
-        Attr::FillColor | Attr::StrokeColor | Attr::StrokeWeight => Data::Undefined,
+        Attr::FillColor => color("fill"),
+        Attr::StrokeColor => color("stroke"),
+        Attr::StrokeWeight => n("stroke_width"),
     }
 }
 
@@ -462,8 +483,35 @@ fn redefine(h: &Host, style: &Style, old: &Map<String, Value>, attrs: Map<String
     Ok(Data::Undefined)
 }
 
+/// `fillColor = …` and `strokeColor = …`: sets the paint `key` (`fill` or `stroke`) of `style` to
+/// the color object `v`, an RGB color as the style's document stores it. A new stroke color
+/// also gives a style whose weight is not set, or is 0, the Normal style's weight, or 1 point
+/// where that is 0 too.
+fn write_color(h: &Host, style: &Style, old: &Map<String, Value>, key: &str, name: &str, v: &Data) -> Answer {
+    let color = colors::assigned(v, name)?;
+    let store = |c: Color| with_doc(h, style.doc, |_, st| stored_color_in(&st.doc, c));
+    if paint_of(old, key).is_some_and(|now| colors::unchanged(v, color, &now, store)) {
+        return Ok(Data::Undefined);
+    }
+    let mut attrs = old.clone();
+    attrs.insert(key.to_string(), json!(color.map_or(Paint::None, |c| Paint::solid(store(c)))));
+    let weight = |m: &Map<String, Value>| m.get("stroke_width").and_then(Value::as_f64).filter(|w| *w != 0.0);
+    if key == "stroke" && color.is_some() && weight(old).is_none() {
+        let normal = with_doc(h, style.doc, |_, st| style_attrs(&st.doc, false, NORMAL_CHAR));
+        attrs.insert("stroke_width".into(), json!(normal.and_then(|m| weight(&m)).unwrap_or(1.0)));
+    }
+    redefine(h, style, old, attrs)
+}
+
 fn write_char(h: &Host, a: &[Data], attr: Attr, name: &str) -> Answer {
     let (style, old) = attrs_of(h, a, false)?;
+    match attr {
+        Attr::FillColor => return write_color(h, &style, &old, "fill", name, arg(a, 1)),
+        Attr::StrokeColor => return write_color(h, &style, &old, "stroke", name, arg(a, 1)),
+        // A number the style has is kept, also one a file or a command gave it past the script's range.
+        _ if matches!(arg(a, 1), Data::Number(_)) && *arg(a, 1) == char_value(h, attr, &old) => return Ok(Data::Undefined),
+        _ => {}
+    }
     // `autoLeading = false` keeps the leading auto leading gives the style's size in a paragraph
     // with the default justification.
     let base = CharStyle::default();
@@ -542,15 +590,7 @@ fn char_members(link: &Link) -> Vec<Described> {
     ATTRS
         .iter()
         .map(|&(name, attr)| {
-            if matches!(attr, Attr::FillColor | Attr::StrokeColor | Attr::StrokeWeight) {
-                return super::super::later(link, "CharacterAttributes", name);
-            }
-            let data_type = match attr {
-                Attr::AutoLeading | Attr::Underline | Attr::StrikeThrough => "boolean",
-                Attr::TextFont => "TextFont",
-                _ => "number",
-            };
-            (name.to_string(), charged(link, move |h, a| read_char(h, a, attr), move |h, a| write_char(h, a, attr, name)), typed(data_type))
+            (name.to_string(), charged(link, move |h, a| read_char(h, a, attr), move |h, a| write_char(h, a, attr, name)), typed(attr_type(attr)))
         })
         .collect()
 }
@@ -661,7 +701,7 @@ fn list_by_name(h: &Host, a: &[Data]) -> Answer {
     let (of, para) = list_of(h, arg(a, 0))?;
     let Data::String(name) = arg(a, 1) else { return Err(HostError::Type("give a name, as a string".into())) };
     if name.len() > super::super::MAX_TEXT_BYTES {
-        return Err(HostError::Range("the name is too long".into()));
+        return Err(HostError::Range(super::super::NAME_TOO_LONG.into()));
     }
     let (doc, names) = listed(h, &of, para)?;
     match names.iter().find(|n| *n == name) {
@@ -679,6 +719,11 @@ fn list_index(h: &Host, a: &[Data]) -> Answer {
         },
         _ => Err(HostError::Type("give a name or an index".into())),
     }
+}
+
+/// `collection[key]`: a position, or a name as `getByName` reads it.
+fn list_key(h: &Host, a: &[Data]) -> Answer {
+    super::super::at_key(a, |a| list_at(h, a), |a| list_by_name(h, a))
 }
 
 /// The document of a document's collection; a range's collection cannot be changed.
@@ -791,7 +836,7 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
                 ("add", method(l, list_add), returns(item, &[("name", "string")])),
                 ("removeAll", method(l, list_remove_all), returns("undefined", &[])),
             ]),
-            Some(function(l, list_at)),
+            Some(function(l, list_key)),
         )
     };
     let mut chars = named(vec![("typename", get(l, attrs_typename_char), typed("string"))]);

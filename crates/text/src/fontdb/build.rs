@@ -9,7 +9,7 @@ pub(super) fn instanced(face: &FontFace, variations: Vec<Variation>, id: u32) ->
     let weight = variations.iter().find(|(t, _)| t == b"wght").map_or(face.weight, |(_, v)| *v);
     let spec = FaceStyle {
         family: face.family.clone(),
-        native_family: face.native_family.clone(),
+        family_names: face.family_names.clone(),
         style: face.style.clone(),
         keys: face.keys.clone(),
         variations,
@@ -20,6 +20,7 @@ pub(super) fn instanced(face: &FontFace, variations: Vec<Variation>, id: u32) ->
     let mut f = make_face(face.bytes.clone(), face.index, spec, face.path.clone())?;
     f.id = id;
     f.file_stamp = face.file_stamp;
+    f.real_path.clone_from(&face.real_path);
     // Programs run at one location, so only their absence holds for the new one.
     f.programs = face.programs.get().filter(|p| !p.are_needed()).cloned().map(Into::into).unwrap_or_default();
     Some(f)
@@ -31,7 +32,7 @@ pub(super) fn instanced(face: &FontFace, variations: Vec<Variation>, id: u32) ->
 pub(super) fn make_face(bytes: FontBytes, index: u32, spec: FaceStyle, path: Option<std::path::PathBuf>) -> Option<FontFace> {
     let data = bytes.as_slice();
     let f = skrifa::FontRef::from_index(data, index).ok()?;
-    let FaceStyle { family, native_family, style, keys, variations, weight, italic, traits } = spec;
+    let FaceStyle { family, family_names, style, keys, variations, weight, italic, traits } = spec;
     let version = name(&f, &[StringId::VERSION_STRING]).unwrap_or_default();
     // A named instance: outlines, metrics and advances at its axis settings.
     let location = if variations.is_empty() { Location::default() } else { f.axes().location(variations.iter().map(|(t, v)| (Tag::new(t), *v))) };
@@ -57,7 +58,7 @@ pub(super) fn make_face(bytes: FontBytes, index: u32, spec: FaceStyle, path: Opt
         traits,
         id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
         family,
-        native_family,
+        family_names,
         style,
         version,
         weight: weight.unwrap_or(a.weight.value()),
@@ -78,6 +79,7 @@ pub(super) fn make_face(bytes: FontBytes, index: u32, spec: FaceStyle, path: Opt
         sorted_kern,
         path,
         file_stamp: None,
+        real_path: None,
         programs: std::sync::OnceLock::new(),
         plans: std::sync::Mutex::new(Vec::new()),
         ideographic_centre: std::sync::OnceLock::new(),

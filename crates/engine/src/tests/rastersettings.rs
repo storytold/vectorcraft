@@ -409,14 +409,20 @@ fn expand_rasterize_then_transform_matches_canvas() {
     }
     // A Transform effect that scales the image to nothing leaves nothing in PDF export, as the
     // canvas draws nothing.
-    let mut s = session();
-    let r = red_rectangle(&mut s);
-    let raster = json!({"useDocumentResolution": false, "resolution": 72, "background": "white", "addAround": 2});
-    s.execute("effect.apply", &json!({"effect": "rasterize", "params": raster, "ids": [r.0]})).unwrap();
-    s.execute("effect.apply", &json!({"effect": "distort.transform", "params": {"scaleH": 0}, "ids": [r.0]})).unwrap();
-    let flat = crate::flatten_raster_effects(&s.doc().unwrap().doc).unwrap();
-    let n = &flat.layers[0].children().unwrap()[0];
-    assert!(matches!(&n.kind, vectorcraft_doc::NodeKind::Group { children, .. } if children.is_empty()), "{:?}", n.kind);
+    // So does one with a blur or another Rasterize after it.
+    for last in [None, Some("blur.gaussian"), Some("rasterize")] {
+        let mut s = session();
+        let r = red_rectangle(&mut s);
+        let raster = json!({"useDocumentResolution": false, "resolution": 72, "background": "white", "addAround": 2});
+        s.execute("effect.apply", &json!({"effect": "rasterize", "params": raster, "ids": [r.0]})).unwrap();
+        s.execute("effect.apply", &json!({"effect": "distort.transform", "params": {"scaleH": 0}, "ids": [r.0]})).unwrap();
+        if let Some(last) = last {
+            s.execute("effect.apply", &json!({"effect": last, "params": {}, "ids": [r.0]})).unwrap();
+        }
+        let flat = crate::flatten_raster_effects(&s.doc().unwrap().doc).unwrap();
+        let n = &flat.layers[0].children().unwrap()[0];
+        assert!(matches!(&n.kind, vectorcraft_doc::NodeKind::Group { children, .. } if children.is_empty()), "{last:?}: {:?}", n.kind);
+    }
 }
 
 /// With copies, the Transform effect after Rasterize places the one image on the original and on
@@ -475,6 +481,160 @@ fn expand_rasterize_then_copying_transform_places_the_image_on_each_copy() {
         let d = &s.doc().unwrap().doc;
         check(d, d.node(r).unwrap(), "Expand Appearance");
     }
+}
+
+/// With a Drop Shadow after the Transform effect, PDF export keeps the image Object › Rasterize
+/// makes of the art, placed through the Transform effect's map, over an image of its shadow. With a
+/// blur after it, PDF export and Expand Appearance make one image of the object.
+#[test]
+fn raster_effects_after_the_transform_export_around_the_placed_image() {
+    let mut o = session();
+    red_rectangle(&mut o);
+    let made = id(&o.execute("object.rasterize", &json!({"ppi": 72, "background": "white", "addAround": 2})).unwrap());
+    let od = &o.doc().unwrap().doc;
+    let (w, h, xf, png, _) = rasterized(od, od.node(made).unwrap());
+    let about = |m: craft_geom::Affine| craft_geom::Affine::translate((70.5, 65.25)) * m * craft_geom::Affine::translate((-70.5, -65.25));
+    let raster = json!({"useDocumentResolution": false, "resolution": 72, "background": "white", "addAround": 2});
+    let turn = json!({"rotate": 30});
+    let listed = |last: &str| {
+        let mut s = session();
+        let r = red_rectangle(&mut s);
+        for (effect, params) in [("rasterize", &raster), ("distort.transform", &turn), (last, &json!({}))] {
+            s.execute("effect.apply", &json!({"effect": effect, "params": params, "ids": [r.0]})).unwrap();
+        }
+        (s, r)
+    };
+    let (s, r) = listed("stylize.dropShadow");
+    let flat = crate::flatten_raster_effects(&s.doc().unwrap().doc).unwrap();
+    let n = &flat.layers[0].children().unwrap()[0];
+    assert_eq!(n.id, r);
+    let NodeKind::Group { children, clip: false } = &n.kind else { panic!("a group, {:?}", n.kind_label()) };
+    let [shadow, image] = &children[..] else { panic!("the shadow and the image: {}", children.len()) };
+    assert!(matches!(shadow.kind, NodeKind::Image(_)), "{:?}", shadow.kind_label());
+    let (w2, h2, xf2, png2, _) = rasterized(&flat, image);
+    assert_eq!((w2, h2), (w, h));
+    assert!(png2 == png, "the same pixels");
+    let want = about(craft_geom::Affine::rotate(-30f64.to_radians())) * xf;
+    let diffs: Vec<f64> = xf2.as_coeffs().iter().zip(want.as_coeffs()).map(|(a, b)| (a - b).abs()).collect();
+    assert_eq!(diffs.len(), 6);
+    assert!(diffs.iter().all(|&d| d < 1e-6), "{xf2:?} {want:?}");
+    let mut ids = std::collections::HashSet::new();
+    n.walk(&mut |c| assert!(ids.insert(c.id), "id {:?} twice", c.id));
+
+    let (mut s, r) = listed("blur.gaussian");
+    let flat = crate::flatten_raster_effects(&s.doc().unwrap().doc).unwrap();
+    rasterized(&flat, &flat.layers[0].children().unwrap()[0]);
+    s.execute("effect.expandAppearance", &json!({"ids": [r.0]})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    rasterized(d, d.node(r).unwrap());
+}
+
+/// SVG export draws a Drop Shadow after the Transform effect with a filter, on a group that holds the
+/// placed image. With a blur after the Transform effect, it holds one image of the object.
+#[test]
+fn a_shadow_after_the_transform_stays_a_filter_around_the_placed_image_in_svg() {
+    let raster = json!({"useDocumentResolution": false, "resolution": 72, "background": "white", "addAround": 2});
+    let flat = |last: Option<&str>| {
+        let mut s = session();
+        let r = red_rectangle(&mut s);
+        for (effect, params) in [("rasterize", &raster), ("distort.transform", &json!({"rotate": 30}))] {
+            s.execute("effect.apply", &json!({"effect": effect, "params": params, "ids": [r.0]})).unwrap();
+        }
+        if let Some(last) = last {
+            s.execute("effect.apply", &json!({"effect": last, "params": {}, "ids": [r.0]})).unwrap();
+        }
+        crate::cmd::rasterfx::flatten_pixel_effects(&s.doc().unwrap().doc).unwrap()
+    };
+    // The images in the document's one object, and the visible effects that object keeps.
+    let read = |d: &Document| {
+        let n = &d.layers[0].children().unwrap()[0];
+        let mut images = vec![];
+        n.walk(&mut |c| {
+            if let NodeKind::Image(im) = &c.kind {
+                images.push((im.xf, d.images[&im.key].bytes.to_vec()));
+            }
+        });
+        let live: Vec<String> = n.appearance.effects.iter().filter(|e| e.visible).map(|e| e.id.clone()).collect();
+        (matches!(n.kind, NodeKind::Group { clip: false, .. }), images, live)
+    };
+    let (_, alone, live) = read(&flat(None));
+    assert_eq!((alone.len(), live.len()), (1, 0));
+    let (group, images, live) = read(&flat(Some("stylize.dropShadow")));
+    assert!(group, "a group");
+    assert_eq!(live, ["stylize.dropShadow"]);
+    assert!(images == alone, "the same image in the same place, {} of them", images.len());
+    let (_, blurred, live) = read(&flat(Some("blur.gaussian")));
+    assert_eq!((blurred.len(), live.len()), (1, 0));
+    assert!(blurred != alone, "blurred");
+}
+
+/// A list of nine Rasterize effects, each followed by a Transform effect, which nests eight placed
+/// images in the last one, and a longer list export as the image that the last one places.
+#[test]
+fn a_long_list_of_placed_images_exports_one_image() {
+    let mut s = session();
+    let r = red_rectangle(&mut s);
+    let effect = |id: &str, params: Value| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+    let raster = || effect("rasterize", json!({"useDocumentResolution": false, "resolution": 72, "background": "white"}));
+    for n in [9, 39] {
+        let mut d = (*s.doc().unwrap().doc).clone();
+        let pairs = std::iter::repeat_with(|| [raster(), effect("distort.transform", json!({"moveH": 1}))]).take(n).flatten();
+        d.node_mut(r).unwrap().appearance.effects = pairs.collect();
+        let flat = crate::flatten_raster_effects(&d).unwrap();
+        let (w, h, xf, ..) = rasterized(&flat, &flat.layers[0].children().unwrap()[0]);
+        let b = xf.transform_rect_bbox(craft_geom::Rect::new(0.0, 0.0, f64::from(w), f64::from(h)));
+        // The rectangle and its stroke, over 50..91 by 49.75..80.75 pt, moved by `n` pt.
+        let x = 50.0 + n as f64;
+        assert!((b.x0 - x).abs() < 1.5 && (b.y0 - 49.75).abs() < 1.5 && (b.x1 - x - 41.0).abs() < 1.5, "{n}: {b:?}");
+    }
+}
+
+/// Object › Rasterize and Expand Appearance make the image the canvas draws: for an object with a
+/// Drop Shadow after the Transform effect that places its Rasterize image, the image they make of a
+/// group with that Drop Shadow around the object without it.
+#[test]
+fn an_object_with_a_shadow_around_its_placed_image_rasterizes_as_a_group_with_the_shadow() {
+    let raster = json!({"useDocumentResolution": false, "resolution": 72, "background": "white", "addAround": 2});
+    let shadow = json!({"x": 6, "y": 4, "blur": 0});
+    let made = |grouped: bool, command: &str, params: Value| {
+        let mut s = session();
+        let mut r = red_rectangle(&mut s);
+        s.execute("effect.apply", &json!({"effect": "rasterize", "params": raster, "ids": [r.0]})).unwrap();
+        s.execute("effect.apply", &json!({"effect": "distort.transform", "params": {"rotate": 30, "copies": 1}, "ids": [r.0]})).unwrap();
+        if grouped {
+            r = id(&s.execute("object.group", &json!({})).unwrap());
+        }
+        s.execute("effect.apply", &json!({"effect": "stylize.dropShadow", "params": shadow, "ids": [r.0]})).unwrap();
+        s.execute("select.set", &json!({"ids": [r.0]})).unwrap();
+        s.execute(command, &params).unwrap();
+        (*s.doc().unwrap().doc).clone()
+    };
+    let raster = |grouped: bool| {
+        let d = made(grouped, "object.rasterize", json!({"ppi": 72, "background": "transparent"}));
+        rasterized(&d, &d.layers[0].children().unwrap()[0])
+    };
+    let (listed, want) = (raster(false), raster(true));
+    assert_eq!((listed.0, listed.1, listed.2), (want.0, want.1, want.2));
+    assert!(listed.3 == want.3, "the same pixels");
+    // Expand Appearance makes one image of it, over the same area of the page. The image over 48..93
+    // by 47.75..82.75 pt and its turned copy do not reach (97, 84.5): the shadow, 6 pt right of them
+    // and 4 pt below, does.
+    let d = made(false, "effect.expandAppearance", json!({}));
+    let expanded = &d.layers[0].children().unwrap()[0];
+    let (w, h, xf, ..) = rasterized(&d, expanded);
+    let at = xf.inverse() * craft_geom::Point::new(97.0, 84.5);
+    assert!((0.0..f64::from(w)).contains(&at.x) && (0.0..f64::from(h)).contains(&at.y), "{at:?} in {w} by {h}");
+    let mut alpha = None;
+    expanded.walk(&mut |n| {
+        if let NodeKind::Image(im) = &n.kind {
+            alpha = Some(d.images[&im.key].rgba().unwrap().2[(at.y as usize * w as usize + at.x as usize) * 4 + 3]);
+        }
+    });
+    assert!(alpha.is_some_and(|a| a > 100), "the shadow: {alpha:?}");
+    let (b, area) =
+        (expanded.geometric_bounds().unwrap(), want.2.transform_rect_bbox(craft_geom::Rect::new(0.0, 0.0, f64::from(want.0), f64::from(want.1))));
+    let center = |r: craft_geom::Rect| (r.center().x, r.center().y);
+    assert!((center(b).0 - center(area).0).abs() < 7.0 && (center(b).1 - center(area).1).abs() < 7.0, "{b:?} {area:?}");
 }
 
 #[test]

@@ -251,6 +251,8 @@ pub(super) fn shown_here(app: &VectorcraftApp, key: &str) -> bool {
         // The macOS menu bar is the system's, and Alt (Option) does not reach it.
         "altSelectsMenuBar" => !cfg!(target_os = "macos"),
         "monitorProfileDisplay" | "lowLatencyDrawing" => !cfg!(target_arch = "wasm32"),
+        // On the web a document has no folder next to it.
+        "loadDocumentFonts" => !cfg!(target_arch = "wasm32"),
         // The web build reads no .zip archives.
         "pluginZipArchives" => !cfg!(target_arch = "wasm32"),
         // The web saves by downloading: it makes no automatic saves.

@@ -77,7 +77,7 @@ fn run(app: &mut VectorcraftApp, cmd: &str, params: Value) {
 
 /// The key a collection's last pick chose, if any: a click on a row or a tab, a click on the row or tab already
 /// selected, or Enter on one.
-fn picked<K, E>(events: Vec<CollectionEvent<K, E>>) -> Option<K> {
+pub(crate) fn picked<K, E>(events: Vec<CollectionEvent<K, E>>) -> Option<K> {
     events.into_iter().rev().find_map(|event| match event {
         CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } => keys.into_iter().last(),
         CollectionEvent::Picked { key, .. } | CollectionEvent::Activate(key) => Some(key),
