@@ -19702,11 +19702,17 @@ split as a single line is. A character cell runs from the font's OS/2
 bottom of its cells at the reference point. Text drawn in the opaque background mode, which a file is in until it
 sets the mode to transparent, gets one filled rectangle of the background color behind the character cells of each
 line, as far as its advances reach (NULs' included), placed before the type. An EMF that
-draws with EMF+ records is read from them. Hatched and pattern brushes fill with their average color. Records VectorCraft doesn't read are skipped with one warning.
+draws with EMF+ records is read from them. Hatched, pattern, texture and gradient brushes fill with a pattern named
+`Pattern 1`, `Pattern 2` and so on: its art is one image, the brush's tile, repeating from where the file starts it, and
+brushes with the same tile at the same size share a pattern. A tile of one color is a solid fill. One file makes at most
+1,000 patterns from at most 16,777,216 pixels of tiles; a brush past that, or whose tile is too small or too far away for
+a pattern, fills with its average color, with one warning. So does a shape that takes more than 250,000 tiles.
+Clip regions and clip paths combine in every mode the formats have. Records VectorCraft doesn't read are skipped with one warning.
 A file, or a metafile image inside it, cut short by one of the reader's limits adds one warning without a count.
 Each of these adds one warning, with a count: images and pattern brushes whose bitmap can't be read, which are left
-out; clips that can't be applied as the file sets them; and raster operations other than a plain copy, drawn as a
-plain copy or left out.
+out; clips that can't be applied as the file sets them; and raster operations that can't be played, such as the ones
+that invert what is below, drawn another way or left out.
+What the `clipboard.import…` commands load pastes with its pattern tiles moved along with the objects they fill.
 `clipboard.importEmf {dataBase64, center?}` loads an EMF or WMF picture into the clipboard for `edit.paste`; the app
 pastes `image/emf` from the system clipboard ahead of text and bitmaps when the platform's clipboard service offers it.
 On Windows the desktop app reads the enhanced metafile (`CF_ENHMETAFILE`) that CAD and office apps copy as vector art;

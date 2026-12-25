@@ -882,18 +882,8 @@ fn probing_operators_answer() {
 /// binary header has one, else its EPSI bitmap preview.
 #[test]
 fn metafile_and_epsi_previews_stand_in() {
-    let ps = super::tests::eps("0 0 10 10 rectfill frobnicate");
     // A placeable metafile of one red rectangle over its 1000-unit frame.
-    let wmf = wmf_rectangle();
-    let mut bytes = vec![0xC5, 0xD0, 0xD3, 0xC6];
-    let words = [30u32, ps.len() as u32, 30 + ps.len() as u32, wmf.len() as u32, 0, 0];
-    for w in words {
-        bytes.extend(w.to_le_bytes());
-    }
-    bytes.extend(0xFFFFu16.to_le_bytes());
-    bytes.extend(&ps);
-    bytes.extend(&wmf);
-    let r = import(&bytes).unwrap();
+    let r = import(&with_wmf(&wmf_rectangle(None))).unwrap();
     assert!(r.preview);
     assert_eq!(r.document.layers[0].extras().auto_layer_name, Some(1));
     assert!(r.warnings[0].contains("frobnicate") && r.warnings[0].contains("metafile"), "{:?}", r.warnings);
@@ -909,9 +899,45 @@ fn metafile_and_epsi_previews_stand_in() {
     assert_eq!([pixel(&r.document, 0, 0), pixel(&r.document, 3, 1)], [[0, 0, 0, 255], [255, 255, 255, 255]]);
 }
 
-/// A placeable Windows metafile (1000 units an inch) of a red rectangle from (100, 100) to
-/// (900, 900) on a frame of 1000 × 1000 units.
-fn wmf_rectangle() -> Vec<u8> {
+/// A hatch in a metafile preview is stretched over the bounding box with the shape it fills.
+#[test]
+fn a_hatched_metafile_preview_keeps_its_hatch_on_the_art() {
+    let r = import(&with_wmf(&wmf_rectangle(Some(4)))).unwrap();
+    assert!(r.preview);
+    let tiles: Vec<_> = all(&r.document)
+        .into_iter()
+        .filter_map(|n| match n.appearance.fill_paint() {
+            Paint::Pattern { xf, .. } => Some((bounds(&n), xf.as_coeffs())),
+            _ => None,
+        })
+        .collect();
+    let [(shape, tile)] = &tiles[..] else { panic!("one hatched shape: {tiles:?}") };
+    assert!(near(*shape, Rect::new(10.0, 10.0, 90.0, 90.0)), "{shape:?}");
+    // The picture's inch, 72 points, goes to the 100 points of the box.
+    let k = 100.0 / 72.0;
+    for (a, b) in tile.iter().zip([k, 0.0, 0.0, k, 0.0, 0.0]) {
+        assert!((a - b).abs() < 1e-3, "{tile:?}");
+    }
+}
+
+/// An EPS file whose PostScript can't be read, over a box of 100 × 100 points, with `wmf` as its
+/// preview.
+fn with_wmf(wmf: &[u8]) -> Vec<u8> {
+    let ps = super::tests::eps("0 0 10 10 rectfill frobnicate");
+    let mut bytes = vec![0xC5, 0xD0, 0xD3, 0xC6];
+    let words = [30u32, ps.len() as u32, 30 + ps.len() as u32, wmf.len() as u32, 0, 0];
+    for w in words {
+        bytes.extend(w.to_le_bytes());
+    }
+    bytes.extend(0xFFFFu16.to_le_bytes());
+    bytes.extend(&ps);
+    bytes.extend(wmf);
+    bytes
+}
+
+/// A placeable Windows metafile (1000 units an inch) of a rectangle from (100, 100) to (900, 900)
+/// on a frame of 1000 × 1000 units, solid red or with a red hatch.
+fn wmf_rectangle(hatch: Option<u16>) -> Vec<u8> {
     let mut v = vec![];
     let w16 = |v: &mut Vec<u8>, x: u16| v.extend(x.to_le_bytes());
     let w32 = |v: &mut Vec<u8>, x: u32| v.extend(x.to_le_bytes());
@@ -923,9 +949,10 @@ fn wmf_rectangle() -> Vec<u8> {
     let sum = v.chunks(2).fold(0u16, |a, c| a ^ u16::from_le_bytes([c[0], c[1]]));
     w16(&mut v, sum);
     let records: Vec<Vec<u16>> = vec![
-        vec![0x020B, 0, 0],               // SetWindowOrg
-        vec![0x020C, 1000, 1000],         // SetWindowExt
-        vec![0x02FC, 0, 0x00FF, 0, 0],    // CreateBrushIndirect: solid red
+        vec![0x020B, 0, 0],       // SetWindowOrg
+        vec![0x020C, 1000, 1000], // SetWindowExt
+        // CreateBrushIndirect: style, color and hatch.
+        vec![0x02FC, if hatch.is_some() { 2 } else { 0 }, 0x00FF, 0, hatch.unwrap_or(0)],
         vec![0x012D, 0],                  // SelectObject
         vec![0x041B, 900, 900, 100, 100], // Rectangle (bottom, right, top, left)
         vec![0x0000],                     // EOF

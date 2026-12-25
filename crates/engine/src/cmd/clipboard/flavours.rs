@@ -275,7 +275,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Load Metafile into Clipboard",
             [],
             None,
-            "{dataBase64 (EMF or WMF bytes), center?: [x, y]} replace the clipboard with the picture's objects (paths, clipping groups, images, point type; the images they use), centred on `center` (default: the first artboard) → {count, warnings}; records VectorCraft doesn't read are skipped with one warning; a picture cut short by a reader limit, images and pattern brushes that can't be read, clips that can't be applied and raster operations other than a plain copy each add a warning; then run edit.paste",
+            "{dataBase64 (EMF or WMF bytes), center?: [x, y]} replace the clipboard with the picture's objects (paths, clipping groups, images, point type; the images and patterns they use), centred on `center` (default: the first artboard) → {count, warnings}; records VectorCraft doesn't read are skipped with one warning; a picture cut short by a reader limit, images and pattern brushes that can't be read, clips that can't be applied and raster operations that can't be played each add a warning; then run edit.paste",
             has_doc,
             import_emf
         ),
@@ -524,8 +524,10 @@ impl Session {
     }
 
     /// Replace the clipboard with `clip`, centred on `p`'s `center` (default: the first
-    /// artboard's centre) → the number of objects.
+    /// artboard's centre) → the number of objects. Pattern tiles move with the objects, here and
+    /// when they are pasted.
     pub(super) fn load_clipboard(&mut self, mut clip: Clipboard, p: &Value) -> Result<usize> {
+        clip.foreign = true;
         let center = match point_param(p, "center") {
             Some(c) => c,
             None => self.doc()?.doc.artboards.first().map(|a| a.rect.center()).unwrap_or_default(),
@@ -533,7 +535,7 @@ impl Session {
         if let Some(b) = clip.bounds() {
             let xf = Affine::translate(center - b.center());
             for n in &mut clip.nodes {
-                n.transform(xf, false);
+                n.transform(xf, vectorcraft_doc::Scaling { patterns: true, ..Default::default() });
             }
         }
         let count = clip.nodes.len();

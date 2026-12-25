@@ -123,10 +123,11 @@ fn metafile_doc(wmf: &[u8], frame: Rect) -> Option<Document> {
     {
         std::sync::Arc::make_mut(layer).extras_mut().auto_layer_name = Some(1);
     }
+    let scaling = vectorcraft_doc::Scaling { strokes: true, patterns: true, ..Default::default() };
     for layer in &mut doc.layers {
         let layer = std::sync::Arc::make_mut(layer);
         for n in layer.children_mut().into_iter().flatten() {
-            std::sync::Arc::make_mut(n).transform(a, true);
+            std::sync::Arc::make_mut(n).transform(a, scaling);
         }
     }
     if let Some(board) = doc.artboards.first_mut() {

@@ -164,6 +164,9 @@ pub struct Clipboard {
     /// Formatting): its family is that of the document it is pasted into, not one of
     /// [`Self::composite_fonts`].
     pub unformatted: bool,
+    /// The objects were read from another app's data (`clipboard.importEmf` and the like): the
+    /// tiles of their patterns move with them when they are pasted.
+    pub foreign: bool,
     /// The units of the document the objects came from. The clipboard's SVG writes its size in
     /// them, as Save As SVG writes that document's.
     pub units: vectorcraft_doc::Unit,
@@ -635,6 +638,7 @@ impl Clipboard {
             source_profiles: self.source_profiles.clone(),
             colors_converted: self.colors_converted,
             unformatted: self.unformatted,
+            foreign: self.foreign,
             units: self.units,
             dont_fill_open_paths: self.dont_fill_open_paths,
             type_range: self.type_range.clone(),
