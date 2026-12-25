@@ -50,7 +50,7 @@ use vectorcraft_text::{FontDb, PositionedGlyph, TextLayout, css_style_name, spac
 pub(super) use copies::needs_inline_styles;
 
 use super::css::{Styles, XNode};
-use super::{DEFAULT_FONT_SIZE, PT_PER_IN, href, vector_effect};
+use super::{DEFAULT_FONT_SIZE, PT_PER_IN, budget, circles, depth, href, vector_effect};
 use crate::xml_escape;
 
 const SVG_NS: &str = "http://www.w3.org/2000/svg";
@@ -470,6 +470,8 @@ pub(super) struct TextSlots {
     inner: HashMap<String, Affine>,
     /// The glyph outlines of each text laid out so far, in text space, by index.
     outlines: RefCell<HashMap<usize, Rc<BezPath>>>,
+    /// Were elements that hold a text copied for the `<use>` elements that show them?
+    has_copies: bool,
 }
 
 impl TextSlots {
@@ -524,6 +526,36 @@ pub(super) fn prepare<'s>(
     xml: &roxmltree::Document,
     original_xml: Option<&roxmltree::Document>,
     dpi: f64,
+    warnings: &mut Vec<String>,
+) -> (Cow<'s, str>, TextSlots) {
+    let mut found = vec![];
+    let mut made = replaced(svg, xml, original_xml, dpi, true, &mut found);
+    // The copies can take an SVG past the limits on what usvg makes of it: it opens without them.
+    if made.1.has_copies && !is_within_limits(&made.0) {
+        found = vec![copies::LIMIT.to_string()];
+        made = replaced(svg, xml, original_xml, dpi, false, &mut found);
+    }
+    warnings.append(&mut found);
+    made
+}
+
+/// Is what usvg would make of `svg` within the limits the import refuses an SVG past?
+fn is_within_limits(svg: &str) -> bool {
+    let Ok(xml) = super::parse(svg) else { return false };
+    let Ok(spent) = budget::check(&xml, budget::Cost::limits(), usize::MAX) else { return false };
+    let Some(reuse) = circles::measure(&xml) else { return false };
+    let spent = spent.add(reuse.cost(spent.elements, circles::Usage::ONCE));
+    spent.conversions_within(vectorcraft_render::installed_memory()).is_ok() && depth::height(&xml, depth::MAX_ELEMENT_DEPTH).is_some()
+}
+
+/// [`prepare`], with copies of the elements that hold a text for the `<use>` elements that show them
+/// only when `copying`.
+fn replaced<'s>(
+    svg: &'s str,
+    xml: &roxmltree::Document,
+    original_xml: Option<&roxmltree::Document>,
+    dpi: f64,
+    copying: bool,
     warnings: &mut Vec<String>,
 ) -> (Cow<'s, str>, TextSlots) {
     let mut prefix = String::from("vectorcraft-text-");
@@ -584,7 +616,7 @@ pub(super) fn prepare<'s>(
         return (Cow::Borrowed(svg), slots);
     }
     clip_uses(svg, xml, style_xml, &cx, &slot_of, &mut slots, &mut inst, &mut edits, warnings);
-    copies::text_uses(svg, xml, style_xml, &cx, &slot_of, &mut slots, &mut inst, &mut edits, warnings);
+    copies::text_uses(svg, xml, style_xml, &cx, copying, &slot_of, &mut slots, &mut inst, &mut edits, warnings);
     (Cow::Owned(edited(svg, 0..svg.len(), edits)), slots)
 }
 

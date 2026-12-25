@@ -353,6 +353,13 @@ fn containers_with_entities_and_namespaces_open() {
     .unwrap();
     assert_eq!(path_fills(&d), [red(), red()]);
     assert_eq!(only_text(&d).plain_text(), "HI");
+    // A `<use>` an entity repeats passes on the same in each place, as it did.
+    let d = import(
+        r##"<!DOCTYPE svg [<!ENTITY u "<use href='#g'/>">]><svg xmlns="http://www.w3.org/2000/svg" width="400" height="300">
+        <defs><g id="g"><text y="50">HI</text></g></defs><g>&u;</g><g fill="#f00">&u;</g></svg>"##,
+    )
+    .unwrap();
+    assert_eq!(texts(&d)[0].first_style().fill, Paint::solid(vectorcraft_color::Color::BLACK));
     let d = open(
         r##"<defs><switch xmlns:o="urn:other"><g id="g"><p:note xmlns:p="urn:p"/><text y="50">HI</text><rect o:note="x" width="9" height="9"/></g></switch></defs>
         <use href="#g" font-size="40"/>"##,

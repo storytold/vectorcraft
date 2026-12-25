@@ -69,6 +69,29 @@ fn uses_of_a_text_on_a_path_read_the_path_once() {
     assert_eq!((texts, reads), (51, 1));
 }
 
+/// The copies of groups with a text, with the namespaces they declare, stay within their limit, and an
+/// SVG they would take past the limits on what usvg makes of it is written without them.
+#[test]
+fn copies_of_groups_with_text_stay_within_the_limits() {
+    let written = |body: &str| {
+        let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="400">{body}</svg>"#);
+        let xml = roxmltree::Document::parse(&svg).unwrap();
+        let mut warnings = vec![];
+        let (src, slots) = prepare(&svg, &xml, None, 96.0, &mut warnings);
+        (src.len() - svg.len(), slots.has_copies, warnings.iter().any(|w| w == copies::LIMIT))
+    };
+    let uses: String = (101..=140).map(|i| format!(r##"<use href="#g" font-size="{i}"/>"##)).collect();
+    let uri = "u".repeat(100_000);
+    let (added, copied, limited) = written(&format!(r##"<g xmlns:a="{uri}"><defs><g id="g"><text y="9">x</text></g></defs></g>{uses}"##));
+    assert!(added < 2 * (1 << 20) && copied && limited, "{added} {copied} {limited}");
+
+    // An icon of 401 elements, 1,000 times in a group shown once: some 800,000 elements, and 400,000 more in a copy.
+    let icon = format!(r#"<g id="i">{}</g>"#, "<path/>".repeat(400));
+    let icons = r##"<use href="#i"/>"##.repeat(1000);
+    let (_, copied, limited) = written(&format!(r##"<defs>{icon}<g id="g"><text y="9">x</text>{icons}</g></defs><use href="#g" font-size="20"/>"##));
+    assert_eq!((copied, limited), (false, true));
+}
+
 /// The languages of the runs [`prepare`] builds from `body`, text by text, and how many language
 /// tags it read.
 fn languages(body: &str) -> (Vec<Vec<Option<String>>>, u64) {

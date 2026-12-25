@@ -12,7 +12,7 @@
 
 use std::collections::HashSet;
 
-use super::super::budget::{is_part, link_target, svg_name};
+use super::super::budget::{is_part, link_target};
 use super::super::prepass::tag_name_end;
 use super::super::unused_symbols::{ELSEWHERE, holding};
 use super::super::variables::content;
@@ -25,6 +25,10 @@ const MAX_COPIED: usize = 1 << 20;
 /// Most elements read to find whether a text in what a `<use>` shows differs there, for all `<use>`
 /// elements together.
 const MAX_READ: usize = 1 << 20;
+
+/// The warning about the elements no copy is made of because of a limit.
+pub(super) const LIMIT: &str =
+    "too many or too large groups with text shown through <use> elements: the rest show their text without the properties the <use> passes on";
 
 /// Does `xml` have style sheets, and a `<use>` of an element that holds a text, which [`text_uses`]
 /// may copy? Not where an entity holds elements: it can repeat them, and each takes other styles.
@@ -55,6 +59,7 @@ pub(super) fn text_uses(
     xml: &roxmltree::Document,
     style_xml: &roxmltree::Document,
     cx: &Ctx,
+    copying: bool,
     slot_of: &HashMap<roxmltree::NodeId, usize>,
     slots: &mut TextSlots,
     inst: &mut Instances,
@@ -71,6 +76,7 @@ pub(super) fn text_uses(
         svg,
         style_xml,
         cx,
+        copying,
         has_sheets: has_sheets(xml),
         holders: holding(xml, &ids, |n| slot_of.contains_key(&n.id())),
         left_out: LeftOut::of(xml, &ids),
@@ -113,6 +119,24 @@ fn is_use(n: &XNode) -> bool {
         && n.tag_name().name() == "use"
         && n.tag_name().namespace() == Some(SVG_NS)
         && !n.ancestors().any(|a| a.is_element() && a.tag_name().name() == "clipPath")
+}
+
+/// The declarations of the namespaces element `n` has in scope and `root` lacks. `None` when a prefix
+/// means something else in `n`: declaring it could change what the element declaring it is.
+fn declarations(n: XNode, root: XNode) -> Option<String> {
+    let known: HashMap<_, _> = root.namespaces().map(|n| (n.name(), n.uri())).collect();
+    let mut out = String::new();
+    for namespace in n.namespaces() {
+        match known.get(&namespace.name()) {
+            Some(uri) if *uri == namespace.uri() => {}
+            Some(_) => return None,
+            None => {
+                let name = namespace.name().map_or_else(String::new, |name| format!(":{name}"));
+                let _ = write!(out, " xmlns{name}=\"{}\"", xml_escape(namespace.uri()));
+            }
+        }
+    }
+    Some(out)
 }
 
 /// Is the element `name` one that draws nothing where it stands?
@@ -179,6 +203,8 @@ struct Uses<'r, 'a, 'i, 'b, 'j> {
     style_xml: &'b roxmltree::Document<'j>,
     /// The styles of the document's elements where they stand.
     cx: &'r Ctx,
+    /// Are copies made at all?
+    copying: bool,
     /// Are there style sheets left, which may not match a copy as they match the element?
     has_sheets: bool,
     /// The elements that hold or show a text that has a slot.
@@ -213,6 +239,17 @@ impl<'a, 'i> Uses<'_, 'a, 'i, '_, '_> {
         let (style_u, style_t) = (*self.styled.get(&u.id())?, *self.styled.get(&target.id())?);
         let i = use_slot(cx, self.style_xml, self.slots, self.inst, shared, style_t, style_u, self.warnings);
         (i != shared).then_some(Shown::Text(i))
+    }
+
+    /// Can `<use>` `u` show its text otherwise in the styles `cx` than where it stands? For one that
+    /// shows a container, what it passes on tells: comparing copies would write one for each place.
+    fn differs(&mut self, cx: &Ctx, u: XNode<'a, 'i>) -> bool {
+        let Some(target) = link_target(u, &self.ids) else { return false };
+        if self.slot_of.contains_key(&target.id()) {
+            return self.shown(cx, u) != self.shown(self.cx, u);
+        }
+        self.holders.contains(&target.id())
+            && self.styled.get(&u.id()).is_some_and(|style_u| cx.environment(*style_u) != self.cx.environment(*style_u))
     }
 
     /// The group that takes the place of `<use>` `u`, written with namespace prefix `q`, with the
@@ -252,16 +289,17 @@ impl<'a, 'i> Uses<'_, 'a, 'i, '_, '_> {
 
     /// Add the warning that [`MAX_COPIED`] or [`MAX_READ`] is reached.
     fn warn_of_limit(&mut self) {
-        self.warn(
-            "too many or too large groups with text shown through <use> elements: the rest show their text without the properties the <use> passes on"
-                .into(),
-        );
+        self.warn(LIMIT.into());
     }
 
     /// The copy of element `c` that `<use>` `u` in the styles `cx` shows; `None` where the element
     /// itself serves, or usvg leaves the `<use>` out.
     fn copy(&mut self, cx: &Ctx, u: XNode<'a, 'i>, c: XNode<'a, 'i>) -> Option<usize> {
-        if !self.holders.contains(&c.id()) || self.left_out.has(u, c) {
+        if !self.copying || !self.holders.contains(&c.id()) || self.left_out.has(u, c) {
+            return None;
+        }
+        // An entity holds it: each place that repeats it would show the same copy.
+        if u.range().start < u.document().root_element().range().start {
             return None;
         }
         let style_u = *self.styled.get(&u.id())?;
@@ -330,9 +368,8 @@ impl<'a, 'i> Uses<'_, 'a, 'i, '_, '_> {
                 if link_target(n, &self.ids).is_some_and(|target| self.left_out.has(n, target)) {
                     Part::Nothing
                 } else {
-                    let shown = self.shown(cx, n);
-                    differs |= shown != self.shown(self.cx, n);
-                    Part::Use(shown)
+                    differs |= self.differs(cx, n);
+                    Part::Use(self.shown(cx, n))
                 }
             } else {
                 Part::Element
@@ -353,26 +390,16 @@ impl<'a, 'i> Uses<'_, 'a, 'i, '_, '_> {
             );
             return None;
         }
-        let copied = self.copied.saturating_add(range.len());
+        let around = c.parent_element()?;
+        let names: usize = around.namespaces().map(|n| n.name().map_or(0, str::len) + n.uri().len()).sum();
+        let copied = self.copied.saturating_add(range.len()).saturating_add(names);
         if copied > MAX_COPIED {
             self.warn_of_limit();
             return None;
         }
         self.copied = copied;
 
-        // The namespaces the copy may use that the end of the SVG lacks.
-        let mut declared = String::new();
-        for n in c.parent_element()?.namespaces() {
-            match root.namespaces().find(|r| r.name() == n.name()) {
-                Some(r) if r.uri() == n.uri() => {}
-                // A prefix with another meaning there could change that of the `<defs>` itself.
-                Some(_) => return None,
-                None => {
-                    let name = n.name().map_or_else(String::new, |name| format!(":{name}"));
-                    let _ = write!(declared, " xmlns{name}=\"{}\"", xml_escape(n.uri()));
-                }
-            }
-        }
+        let declared = declarations(around, root)?;
         let k = self.made;
         let id = self.copy_id(k);
         let mut edits = vec![];
@@ -391,6 +418,7 @@ impl<'a, 'i> Uses<'_, 'a, 'i, '_, '_> {
         }
         self.edits.push((at..at, format!("<{q}defs{declared}>{}</{q}defs>", edited(self.svg, range, edits))));
         self.made += 1;
+        self.slots.has_copies = true;
         Some(k)
     }
 
