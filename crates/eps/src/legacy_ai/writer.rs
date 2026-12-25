@@ -11,6 +11,7 @@ use super::{
 };
 use super::{CONIC, CONIC_WEDGES, DEEP_DISTORTED, DIAMOND, GRAPHS, HUE_STOPS, IMAGE_INK, PERCEPTUAL_STOPS, SPREAD, SPREAD_CAPPED, TYPE_STROKES};
 use crate::gradient_key::gradient_key;
+use crate::scene::PATTERN_TILES;
 
 #[cfg(test)]
 thread_local! {
@@ -609,7 +610,9 @@ impl<'a> Writer<'a> {
         }
     }
 
-    /// A fill as an object of its own: patterns as their tiles clipped to the path.
+    /// A fill as an object of its own: patterns as their tiles clipped to the path. One that isn't
+    /// found fills the path gray, and one that needs more tiles than a fill places fills it with one
+    /// paint of its art.
     fn fill_object(&mut self, path: &PathData, rule: FillRule, f: &FillLayer) {
         if direct_fill(&f.paint) {
             return self.path_object(path, rule, Some(f), None);
@@ -647,6 +650,14 @@ impl<'a> Writer<'a> {
         let area = path.to_bezpath().bounding_box();
         let slices = vectorcraft_effects::TileSlices::new(doc, def, *xf, Vec2::ZERO);
         let tiles = def.instances_in(*xf, area);
+        if tiles.is_empty() && def.exceeds_tile_limit(*xf, area) {
+            let (paint, overprint) = def.stand_in_paint(false).unwrap_or_else(|| (Paint::solid(Color::gray(0.5)), false));
+            if !paint.is_none() {
+                self.warn(PATTERN_TILES);
+                self.path_object(path, rule, Some(&FillLayer { paint, overprint: f.overprint || overprint, ..f.clone() }), None);
+            }
+            return;
+        }
         self.line("q");
         self.fill_rule(rule);
         let several = path.subpaths.len() > 1;

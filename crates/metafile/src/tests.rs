@@ -1339,6 +1339,36 @@ fn patterns_inside_pattern_tiles_share_one_tile_budget() {
     assert!(ops.len() < 300_000, "{} operations", ops.len());
 }
 
+/// A fill that needs more tiles than one fill places is written as the pattern's color, with the
+/// warning, and the pattern fill after it still gets its tiles.
+#[test]
+fn a_fill_of_too_many_tiles_is_written_as_one_color() {
+    let dense = shapes::rectangle(Rect::new(0.0, 0.0, 1000.0, 1000.0));
+    let small = Rect::new(1010.0, 0.0, 1020.0, 10.0);
+    let mut d = doc_with(
+        1100.0,
+        1100.0,
+        vec![path(dense.clone(), pattern("dots"), Paint::None, 0.0), path(shapes::rectangle(small), pattern("coarse"), Paint::None, 0.0)],
+    );
+    d.patterns.push(point_tiles("dots", path(shapes::rectangle(Rect::new(0.0, 0.0, 0.5, 0.5)), red(), Paint::None, 0.0)));
+    d.patterns.push(PatternDef::new("coarse", vec![Arc::new(path(shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), blue(), Paint::None, 0.0))]));
+    let run = |d: &Document| crate::scene::Scene::new(d, d.artboards[0].rect, true).run();
+    let (ops, warnings) = run(&d);
+    let filled = fills(&ops);
+    let whole: Vec<_> = filled.iter().filter(|(_, rgb)| *rgb == [255, 0, 0]).collect();
+    assert_eq!(whole.len(), 1, "the dense fill is one shape");
+    assert_eq!(kurbo::Shape::bounding_box(whole[0].0), kurbo::Shape::bounding_box(&dense.to_bezpath()));
+    assert!(filled.iter().any(|(_, rgb)| *rgb == [0, 0, 255]), "the later fill keeps its tiles");
+    assert!(warnings.iter().any(|w| w.contains("as one color")), "{warnings:?}");
+
+    // Tiles that paint nothing leave the shape blank.
+    d.patterns[0] = point_tiles("dots", path(shapes::rectangle(Rect::new(0.0, 0.0, 0.5, 0.5)), Paint::None, Paint::None, 0.0));
+    let (ops, warnings) = run(&d);
+    let filled = fills(&ops);
+    assert!(!filled.is_empty() && filled.iter().all(|(_, rgb)| *rgb == [0, 0, 255]), "only the later fill's tiles");
+    assert!(!warnings.iter().any(|w| w.contains("as one color")), "{warnings:?}");
+}
+
 /// A 24 pt tile clipped to itself, red on its left half and white on its right: the striped
 /// pattern of #3911.
 fn stripes(name: &str, extra: Option<Node>) -> PatternDef {
