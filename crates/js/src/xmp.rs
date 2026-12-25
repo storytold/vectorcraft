@@ -130,7 +130,7 @@ pub(crate) enum XmpError {
     BadName,
     /// Text with a character XML does not allow.
     BadText,
-    /// An unsupported packet language, or a selector by a qualifier other than `xml:lang`.
+    /// An unsupported packet language, or a path into a value whose parts are not reached.
     NotYet,
     /// Metadata that uses a namespace the realm has no prefix for, which deleting it leaves.
     NoPrefix,

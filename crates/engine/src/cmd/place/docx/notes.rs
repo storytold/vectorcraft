@@ -14,15 +14,15 @@
 //! The rest is VectorCraft's own. The footnotes, then the endnotes, go after the main text and its
 //! text boxes, in the order of the first references to them, each from a new paragraph and followed
 //! by the text boxes anchored in it. A note is placed once: another reference to it repeats its mark.
-//! Of two notes with one id, the first is read. A reference to no note, and one in a note, which
-//! §17.11 doesn't allow, is left out. The number formats and restarts of
+//! Of two notes with one id, the first is read. A reference to no note, and one in a note, a header
+//! or a footer, which §17.11 doesn't allow, is left out. The number formats and restarts of
 //! `w:footnotePr` and `w:endnotePr` are not read.
 
 use std::collections::HashMap;
 
 use vectorcraft_doc::text::NumberStyle;
 
-use super::{Archive, El, Reader, attr, font_name, local, parse, part, pictures, reason, relationship};
+use super::{Archive, El, Reader, Room, attr, local, pictures, reason, relationship};
 
 /// The names and the numbering of footnotes or endnotes.
 struct Kind {
@@ -55,27 +55,15 @@ pub(super) type Parts = [Option<Result<Part, String>>; KINDS.len()];
 /// The kinds of notes, in the order of [`KINDS`], that a text refers to ([`Reader::refers`]).
 pub(super) type Referred = [bool; KINDS.len()];
 
-/// The notes parts that the main part `main` refers to, of the kinds `referred`. Together with the main
-/// part they can unpack to `most` bytes.
-pub(super) fn read(zip: &Archive, main: &str, referred: Referred, most: usize, cmd: &str) -> Parts {
-    let mut left = most.saturating_sub(zip.size(main).unwrap_or_default());
+/// The notes parts that the main part `main` refers to, of the kinds `referred`, as far as they fit in
+/// `room`.
+pub(super) fn read(zip: &Archive, main: &str, referred: Referred, room: &mut Room, cmd: &str) -> Parts {
     let mut referred = referred.into_iter();
     KINDS.map(|kind| {
         referred.next().unwrap_or_default().then(|| {
             let folder = main.rfind('/').and_then(|i| main.get(..=i)).unwrap_or_default();
             let name = relationship(zip, main, kind.notes, cmd).map_err(reason)?.unwrap_or_else(|| format!("{folder}{}.xml", kind.notes));
-            // The name is kept as short as a font's.
-            let shown = font_name(&name);
-            let Some(size) = zip.size(&name) else { return Err(format!("its package has no `{shown}`")) };
-            if size > left {
-                return Err(format!("with the parts before it, `{shown}` unpacks to more than {} MB", most >> 20));
-            }
-            left -= size;
-            let xml = part(zip, &name, cmd).map_err(reason)?.unwrap_or_default();
-            let doc = parse(&xml, &name, cmd).map_err(reason)?;
-            if local(&doc) != Some(kind.notes) {
-                return Err(format!("`{shown}` doesn't hold {}", kind.notes));
-            }
+            let doc = room.read(zip, &name, &[kind.notes], kind.notes, cmd)?;
             Ok(Part { name, doc })
         })
     })
@@ -93,8 +81,8 @@ struct Note<'a> {
 /// The footnotes or the endnotes.
 #[derive(Default)]
 struct List<'a> {
-    /// The name of their part.
-    part: &'a str,
+    /// Their part. None: it isn't read.
+    part: Option<&'a Part>,
     /// Why the part can't be read.
     unread: Option<&'a str>,
     notes: HashMap<i64, Note<'a>>,
@@ -102,7 +90,7 @@ struct List<'a> {
     order: Vec<i64>,
     /// How many notes have an automatic mark.
     count: u32,
-    /// A reference to no note, or in a note, has been left out.
+    /// A reference to no note, or in a note, a header or a footer, has been left out.
     unfound: bool,
     /// A note with text or a picture has been placed.
     placed: bool,
@@ -115,6 +103,8 @@ pub(super) struct Notes<'a> {
     lists: [List<'a>; KINDS.len()],
     /// The note being read: the number of its kind in [`KINDS`], and its automatic mark.
     reading: Option<(usize, Option<String>)>,
+    /// The notes have been read: what is read now is a header or a footer.
+    pub(super) over: bool,
 }
 
 impl<'a> Notes<'a> {
@@ -123,7 +113,7 @@ impl<'a> Notes<'a> {
         for ((list, part), kind) in notes.lists.iter_mut().zip(parts).zip(&KINDS) {
             match part {
                 Some(Ok(part)) => {
-                    list.part = &part.name;
+                    list.part = Some(part);
                     for n in part.doc.elements().filter(|n| local(n) == Some(kind.note) && matches!(attr(n, "type"), None | Some("normal"))) {
                         if let Some(id) = id(n) {
                             list.notes.entry(id).or_insert(Note { text: n, referred: false, number: None });
@@ -147,7 +137,7 @@ impl<'a> Notes<'a> {
             return number.clone();
         }
         let (list, kind) = self.lists.iter_mut().zip(&KINDS).find(|(_, k)| k.reference == name)?;
-        let found = id(n).filter(|_| self.reading.is_none()).and_then(|id| list.notes.get_mut(&id).map(|note| (id, note)));
+        let found = id(n).filter(|_| self.reading.is_none() && !self.over).and_then(|id| list.notes.get_mut(&id).map(|note| (id, note)));
         let Some((id, note)) = found else {
             list.unfound = true;
             return None;
@@ -177,7 +167,9 @@ impl<'a> Notes<'a> {
             match list.unread {
                 Some(why) if list.unfound => warnings.push(format!("the Word document's {notes} were left out: {why}")),
                 None if list.unfound => {
-                    warnings.push(format!("references to {notes} that the Word document doesn't hold, or that are in a note, were left out"));
+                    warnings.push(format!(
+                        "references to {notes} that the Word document doesn't hold, or that are in a note, a header or a footer, were left out"
+                    ));
                 }
                 _ => {}
             }
@@ -196,18 +188,22 @@ impl<'a> Reader<'a> {
     /// deleted text or in a field's instructions, for example. The text is read for this in a reader of
     /// its own with these styles, which tell the hidden text, and with these fonts, so that it has no
     /// more runs of one formatting than the text placed. Pictures are read there only when they can
-    /// decide which form of a drawing is placed, and so which text boxes are.
-    pub(super) fn refers(&self, body: &'a El) -> Referred {
+    /// decide which form of a drawing is placed, and so which text boxes are, and when the document
+    /// shows no others (`alone`): with those of its theme or its picture bullets, the text placed can
+    /// come to a limit on pictures before this reading does. When they aren't read, a reference in a
+    /// form that a picture takes the place of counts too.
+    pub(super) fn refers(&self, body: &'a El, alone: bool) -> Referred {
         let held = KINDS.map(|kind| body.descendants().any(|n| local(n) == Some(kind.reference)));
         if held == Referred::default() {
             return held;
         }
+        let drawn = alone && pictures::decide_text_boxes(body);
         let mut text = Reader {
             theme: self.theme.clone(),
             fonts: self.fonts.clone(),
             font_numbers: self.font_numbers.clone(),
             styles: self.styles.clone(),
-            pictures: if pictures::decide_text_boxes(body) { self.pictures.unread() } else { pictures::Drawings::default() },
+            pictures: if drawn { self.pictures.unread(body) } else { pictures::Drawings::default() },
             default_run: self.default_run,
             default_style: self.default_style.clone(),
             default_char_style: self.default_char_style.clone(),
@@ -234,10 +230,9 @@ impl<'a> Reader<'a> {
             let Some(list) = self.notes.lists.get(kind) else { return };
             let notes: Vec<(&'a El, Option<String>)> =
                 list.order.iter().filter_map(|id| list.notes.get(id)).map(|note| (note.text, note.number.clone())).collect();
-            if notes.is_empty() {
-                continue;
-            }
-            self.pictures.enter(list.part, cmd);
+            // Only a part that is read has notes.
+            let Some(part) = list.part.filter(|_| !notes.is_empty()) else { continue };
+            self.pictures.enter(&part.name, &part.doc, cmd);
             let start = self.len;
             for (text, number) in notes {
                 if self.full {
@@ -260,7 +255,7 @@ impl<'a> Reader<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{MAX_BOXES, MAX_FILES, MAX_PARAGRAPHS, MAX_PART, MAX_RUNS, W, child, import, import_within};
+    use super::super::{MAX_BOXES, MAX_FILES, MAX_PARAGRAPHS, MAX_PART, MAX_RUNS, W, child, import, import_within, parse};
     use super::*;
     use crate::cmd::fileio::zip;
     use crate::tests_links::png;
@@ -334,7 +329,10 @@ mod tests {
         let [foot, end] = KINDS.map(|k| format!(r#"<w:{0} xmlns:w="{1}"><w:{2} w:id="1"><w:p/></w:{2}></w:{0}>"#, k.notes, W[0], k.note));
         let zip = zip::store(&[("word/document.xml", &main), ("word/footnotes.xml", &foot), ("word/endnotes.xml", &end)]).unwrap();
         let zip = Archive::open(&zip, MAX_FILES).unwrap();
-        let held = |most: usize| read(&zip, "word/document.xml", [true, true], most, "test").map(|part| part.unwrap().is_ok());
+        let held = |most: usize| {
+            let mut room = Room::after(&zip, "word/document.xml", most);
+            read(&zip, "word/document.xml", [true, true], &mut room, "test").map(|part| part.unwrap().is_ok())
+        };
         let all = main.len() + foot.len() + end.len();
         assert_eq!(held(MAX_PART), [true, true]);
         assert_eq!(held(all), [true, true]);
@@ -349,6 +347,11 @@ mod tests {
     fn references_in_text_that_is_not_read_do_not_open_a_notes_part() {
         let run = |props: &str| format!(r#"<w:r>{props}<w:footnoteReference w:id="1"/></w:r>"#);
         let table = |row: &str, cell: &str| format!("<w:tbl><w:tr>{row}<w:tc>{cell}<w:p>{}</w:p></w:tc></w:tr></w:tbl>", run(""));
+        // A reference in the second of two cells, which `next` can put in a row of its own.
+        let merged = |first: &str, next: &str, second: &str| {
+            let cell = |props: &str, runs: &str| format!("<w:tc><w:tcPr>{props}</w:tcPr><w:p>{runs}</w:p></w:tc>");
+            format!("<w:tbl><w:tr>{}{next}{}</w:tr></w:tbl>", cell(first, ""), cell(second, &run("")))
+        };
         let hidden = |vanish: &str| format!("<w:p>{}</w:p>", run(&format!("<w:rPr>{vanish}</w:rPr>")));
         let field = |kind: &str| format!(r#"<w:r><w:fldChar w:fldCharType="{kind}"/></w:r>"#);
         let boxed = |props: &str, p: &str| format!("<w:p><w:r>{props}<w:pict><w:txbxContent>{p}</w:txbxContent></w:pict></w:r></w:p>");
@@ -370,8 +373,9 @@ mod tests {
             let zip = Archive::open(&zip, MAX_FILES).unwrap();
             let doc = parse(&main, "word/document.xml", "test").unwrap();
             // The main part and one notes part fit.
-            let referred = reader.refers(child(&doc, "body").unwrap());
-            let [foot, end] = read(&zip, "word/document.xml", referred, main.len() + foot.len().max(end.len()), "test");
+            let mut room = Room::after(&zip, "word/document.xml", main.len() + foot.len().max(end.len()));
+            let referred = reader.refers(child(&doc, "body").unwrap(), true);
+            let [foot, end] = read(&zip, "word/document.xml", referred, &mut room, "test");
             assert_eq!(foot.is_some(), end.unwrap().is_err(), "{body}");
             foot.is_some()
         };
@@ -380,6 +384,8 @@ mod tests {
             format!("<w:p><w:moveFrom>{}</w:moveFrom></w:p>", run("")),
             table("<w:trPr><w:del/></w:trPr>", ""),
             table("", "<w:tcPr><w:cellDel/></w:tcPr>"),
+            merged(r#"<w:hMerge w:val="restart"/>"#, "", "<w:hMerge/>"),
+            merged(r#"<w:vMerge w:val="restart"/>"#, "</w:tr><w:tr>", "<w:vMerge/>"),
             hidden("<w:vanish/>"),
             hidden(r#"<w:vanish w:val="0"/><w:vanish/>"#),
             hidden(r#"<w:rStyle w:val="Hidden"/>"#),
@@ -396,6 +402,7 @@ mod tests {
             format!("<w:p>{}</w:p>", run("")),
             format!("<w:p><w:ins>{}</w:ins></w:p>", run("")),
             table("<w:trPr/>", "<w:tcPr/>"),
+            merged("", "", "<w:hMerge/>"),
             hidden(r#"<w:vanish w:val="0"/>"#),
             hidden(r#"<w:vanish/><w:vanish w:val="false"/>"#),
             hidden(r#"<w:rStyle w:val="Hidden"/><w:vanish w:val="0"/>"#),
@@ -415,7 +422,7 @@ mod tests {
             let reference = r#"<w:p><w:r><w:footnoteReference w:id="1"/></w:r></w:p>"#;
             let main =
                 format!(r#"<w:document xmlns:w="{}"><w:body><w:p><w:r><w:pict>{boxes}</w:pict></w:r></w:p>{reference}</w:body></w:document>"#, W[0]);
-            Reader::default().refers(child(&parse(&main, "part", "test").unwrap(), "body").unwrap())
+            Reader::default().refers(child(&parse(&main, "part", "test").unwrap(), "body").unwrap(), true)
         };
         assert_eq!(referred(1), [true, false]);
         assert_eq!(referred(MAX_BOXES + 1), [true, false]);
@@ -435,7 +442,7 @@ mod tests {
                 .repeat(MAX_RUNS / 2);
             let hidden = r#"<w:r><w:rPr><w:vanish/></w:rPr><w:footnoteReference w:id="1"/></w:r>"#;
             let main = format!(r#"<w:document xmlns:w="{}"><w:body><w:p>{pair}<w:r><w:t>b</w:t></w:r>{hidden}</w:p></w:body></w:document>"#, W[0]);
-            reader.refers(child(&parse(&main, "part", "test").unwrap(), "body").unwrap())
+            reader.refers(child(&parse(&main, "part", "test").unwrap(), "body").unwrap(), true)
         };
         assert_eq!(referred("Second"), [false, false]);
         assert_eq!(referred("Third"), [true, false], "the limit on runs");
@@ -452,8 +459,9 @@ mod tests {
             format!("<mc:AlternateContent><mc:Choice>{first}</mc:Choice><mc:Fallback>{second}</mc:Fallback></mc:AlternateContent>")
         };
         let image = png(4, 4, [9, 9, 9]);
-        // The references that count, and whether the text's pictures are read to tell.
-        let referred = |drawing: &str, image: &[u8]| {
+        // The references that count, and whether a picture can decide, in a document whose text shows the
+        // only pictures (`alone`) or not.
+        let referred_when = |alone: bool, drawing: &str, image: &[u8]| {
             let main = format!(
                 r#"<w:document xmlns:w="{}" xmlns:wp="{}" xmlns:a="{}" xmlns:pic="{}" xmlns:v="urn:schemas-microsoft-com:vml" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><w:body><w:p><w:r>{drawing}</w:r></w:p></w:body></w:document>"#,
                 W[0],
@@ -469,10 +477,16 @@ mod tests {
             let reader = Reader { pictures: drawings, ..Reader::default() };
             let doc = parse(&main, "word/document.xml", "test").unwrap();
             let body = child(&doc, "body").unwrap();
-            (reader.refers(body), pictures::decide_text_boxes(body))
+            (reader.refers(body, alone), pictures::decide_text_boxes(body))
         };
+        let referred = |drawing: &str, image: &[u8]| referred_when(true, drawing, image);
         assert_eq!(referred(&forms(picture, boxed), &image), ([false, false], true));
         assert_eq!(referred(&forms(picture, boxed), b"damaged"), ([true, false], true));
+        // The pictures of the theme or of picture bullets could keep that picture out.
+        assert_eq!(referred_when(false, &forms(picture, boxed), &image), ([true, false], true));
+        // A picture that fills a shape shows with the text boxes of the next form.
+        let filled = r#"<w:drawing><wp:inline><a:graphic><a:graphicData><a:sp><a:spPr><a:xfrm><a:ext cx="12700" cy="12700"/></a:xfrm><a:blipFill><a:blip r:embed="a"/></a:blipFill></a:spPr></a:sp></a:graphicData></a:graphic></wp:inline></w:drawing>"#;
+        assert_eq!(referred(&forms(filled, boxed), &image), ([true, false], false));
         let object = format!(r#"<w:object><v:shape><v:imagedata r:id="a"/></v:shape>{}</w:object>"#, forms(boxed, ""));
         assert_eq!(referred(&object, &image), ([false, false], true));
         assert_eq!(referred(&object, b"damaged"), ([true, false], true));

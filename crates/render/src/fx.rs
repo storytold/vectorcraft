@@ -77,13 +77,14 @@ pub use predicates::casts_alone;
 
 pub(crate) use bounds::{
     brushed_cull_bounds, cull_bounds, drawn_bounds, drawn_outline, drawn_outlines, effect_cull_bounds, measuring_left_out, painted_brush_width,
-    painted_cull_bounds, painted_reach, path_cull_bounds, plain_cull_bounds, rasterize_stage, three_d_art_bounds, with_own_raster_reach,
+    painted_cull_bounds, painted_reach, painted_reach_without, paints_in_without, path_cull_bounds, plain_cull_bounds, rasterize_stage,
+    three_d_art_bounds, with_own_raster_reach,
 };
 #[cfg(test)]
 pub(crate) use bounds::{effect_cull_bounds_with_budget, visual_bounds};
 #[cfg(test)]
 pub(crate) use entries::Drawn;
-pub(crate) use entries::{DocInputs, FxGeom, Inputs, Kept, Reads, ShadowEntry};
+pub(crate) use entries::{DocInputs, FxGeom, Inputs, Kept, PlacedImages, PlacedReach, Reads, ShadowEntry, StagePlaces};
 pub(crate) use pixels::{DrawWork, paint_names};
 pub(crate) use predicates::{has_fx, has_object_fx, has_own_effects, plain_in_outline, without_member_effects, without_own_effects};
 pub(crate) use raster::{
@@ -101,8 +102,10 @@ pub use raster::{
 };
 pub(crate) use renderer::outline_type_art;
 #[cfg(test)]
-pub(crate) use renderer::silhouettes;
+pub(crate) use renderer::{PLACED_MEASURES, PLACED_OUTLINES, shape_bounds_measures, silhouettes};
 pub(crate) use work::WorkAsked;
+#[cfg(test)]
+pub(crate) use {bounds::geometry_evaluations, renderer::FX_ARTS_MADE};
 
 #[cfg(test)]
 mod tests;

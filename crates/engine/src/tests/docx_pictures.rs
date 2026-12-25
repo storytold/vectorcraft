@@ -58,7 +58,7 @@ fn with_picture(body: &str) -> Vec<u8> {
 
 /// The `pic:pic` element of the relationship `id`, with `crop` in its fill and `turn` on its
 /// transform, `w` by `h` points.
-fn pic(id: &str, (w, h): (u32, u32), crop: &str, turn: &str) -> String {
+pub(super) fn pic(id: &str, (w, h): (u32, u32), crop: &str, turn: &str) -> String {
     let (cx, cy) = (w * 12_700, h * 12_700);
     format!(
         r#"<pic:pic><pic:blipFill><a:blip r:embed="{id}"/>{crop}<a:stretch/></pic:blipFill><pic:spPr><a:xfrm {turn}><a:ext cx="{cx}" cy="{cy}"/></a:xfrm></pic:spPr></pic:pic>"#
@@ -66,7 +66,7 @@ fn pic(id: &str, (w, h): (u32, u32), crop: &str, turn: &str) -> String {
 }
 
 /// `graphic` in a drawing `w` by `h` points: `wp:inline` or `wp:anchor`.
-fn frame(kind: &str, graphic: &str, (w, h): (u32, u32)) -> String {
+pub(super) fn frame(kind: &str, graphic: &str, (w, h): (u32, u32)) -> String {
     let (cx, cy) = (w * 12_700, h * 12_700);
     format!(
         r#"<w:drawing><wp:{kind}><wp:extent cx="{cx}" cy="{cy}"/><wp:docPr id="1" name="Drawing"/><a:graphic><a:graphicData>{graphic}</a:graphicData></a:graphic></wp:{kind}></w:drawing>"#
@@ -74,13 +74,13 @@ fn frame(kind: &str, graphic: &str, (w, h): (u32, u32)) -> String {
 }
 
 /// The DrawingML form `choice` and the VML form `fallback` of a drawing as alternate content.
-fn alternate(choice: &str, fallback: &str) -> String {
+pub(super) fn alternate(choice: &str, fallback: &str) -> String {
     format!(r#"<mc:AlternateContent><mc:Choice Requires="wps">{choice}</mc:Choice><mc:Fallback>{fallback}</mc:Fallback></mc:AlternateContent>"#)
 }
 
 /// A DrawingML group `size` points holding `inside`, whose shapes are placed in units `units`
 /// points wide and high in all, with `turn` on its transform.
-fn group(turn: &str, size: (u32, u32), units: (u32, u32), inside: &str) -> String {
+pub(super) fn group(turn: &str, size: (u32, u32), units: (u32, u32), inside: &str) -> String {
     let [cx, cy, across, down] = [size.0, size.1, units.0, units.1].map(|v| v * 12_700);
     format!(
         r#"<wpg:grpSp><wpg:grpSpPr><a:xfrm {turn}><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/><a:chOff x="0" y="0"/><a:chExt cx="{across}" cy="{down}"/></a:xfrm></wpg:grpSpPr>{inside}</wpg:grpSp>"#
@@ -1024,7 +1024,7 @@ fn gzip(bytes: &[u8]) -> Vec<u8> {
 }
 
 /// A metafile of `kind`: a rectangle, 60 by 40 points.
-fn metafile(kind: vectorcraft_metafile::Kind) -> Vec<u8> {
+pub(super) fn metafile(kind: vectorcraft_metafile::Kind) -> Vec<u8> {
     let mut s = session();
     s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 60, "height": 40})).unwrap();
     vectorcraft_metafile::export(&s.doc().unwrap().doc, Rect::new(0.0, 0.0, 60.0, 40.0), kind).unwrap().bytes

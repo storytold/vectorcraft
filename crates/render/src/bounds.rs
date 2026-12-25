@@ -323,20 +323,45 @@ pub(crate) fn retain_painted_results(doc: &Document, source: &Node, art: &mut No
 
 /// Bounds of what `n` draws with its own and its members' geometry effects applied and with the
 /// reach of its own and its members' raster effects, measured as [`Node::visual_bounds_with`]
-/// measures art without effects: what Object › Rasterize makes its image over.
+/// measures art without effects.
 pub fn drawn_bounds(doc: &Document, n: &Node) -> Option<Rect> {
     as_drawn(doc, n, drawn_bounds_with)
+}
+
+/// [`drawn_bounds`] of `n` without the template layers and the paths made into guides in it, which an
+/// export leaves out: what Object › Rasterize makes its image over. `None` when `n` draws nothing else.
+pub fn rasterize_bounds(doc: &Document, n: &Node) -> Option<Rect> {
+    as_drawn(doc, n, rasterize_bounds_with)
+}
+
+/// [`rasterize_bounds`] with symbol instances and placed files measured as [`drawn_bounds_with`]
+/// measures them.
+pub fn rasterize_bounds_with(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    with_placed_resources(symbols, n, |symbols| fx::painted_reach_without(symbols, n, crate::view_items::ViewItems::EXPORT))
+}
+
+/// Does art that [`rasterize_bounds`] of `n` measures lie in `area`? The gap between the members of a
+/// plain group or layer holds none; any other object fills its box.
+pub fn rasterizes_in(doc: &Document, n: &Node, area: Rect) -> bool {
+    as_drawn(doc, n, |symbols, n| {
+        with_placed_resources(symbols, n, |symbols| fx::paints_in_without(symbols, n, crate::view_items::ViewItems::EXPORT, area))
+    })
 }
 
 /// [`drawn_bounds`] with symbol instances measured by their art in `symbols` (made with
 /// [`Document::symbol_boxes`]). Art that shows placed files is measured with the resources of the
 /// files read, as the canvas draws it.
 pub fn drawn_bounds_with(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    with_placed_resources(symbols, n, |symbols| fx::painted_reach(symbols, n))
+}
+
+/// `measure` with `symbols`, or with the resources of the files read when `n` shows placed files.
+fn with_placed_resources<R>(symbols: &SymbolBoxes, n: &Node, measure: impl FnOnce(&SymbolBoxes) -> R) -> R {
     let _brushes = BrushOwners::name();
     // Asked first, as `symbols` keep the answer: without a file read, `n` is not walked.
     let placed = symbols.placed_resources().filter(|_| crate::placed_document::shows_placed_document(symbols, n));
     let placed = placed.as_deref().map(Document::symbol_boxes);
-    fx::painted_reach(placed.as_ref().unwrap_or(symbols), n)
+    measure(placed.as_ref().unwrap_or(symbols))
 }
 
 /// [`drawn_bounds_with`] without the reach of `n`'s own raster effects: what they run on.
@@ -354,7 +379,8 @@ pub fn rasterize_stage(doc: &Document, n: &Node) -> Option<(Node, Vec<craft_geom
 }
 
 /// The outline, with `n`'s geometry effects applied, that the canvas clips `n`'s Rasterize with
-/// Create Clipping Mask to. Object › Rasterize's clipping mask follows it.
+/// Create Clipping Mask to: after a Rasterize effect on white, the box of its image in each place it
+/// is drawn. Object › Rasterize's clipping mask follows it.
 pub fn drawn_outline(doc: &Document, n: &Node) -> Option<(BezPath, FillRule)> {
     as_drawn(doc, n, fx::drawn_outline)
 }
