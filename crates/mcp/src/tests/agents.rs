@@ -338,6 +338,30 @@ fn a_sign_in_the_window_does_not_answer_ends_in_time() {
     assert!(sent.contains(CHALLENGE_METHOD) && !sent.contains("engine.execute"), "{sent}");
 }
 
+// The app sends its answer to the sign-in without a pause and without an end: the cancel, or the end of
+// the time for the sign-in, stops the call between two parts of it.
+#[test]
+fn a_sign_in_answer_that_never_ends_stops_with_the_call() {
+    for canceled in [true, false] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut window = Window::new(listener.local_addr().unwrap().port(), TOKEN.into());
+        window.set_sign_in_timeout(if canceled { WAIT } else { Duration::from_millis(50) });
+        let (waiting, asked) = mpsc::channel();
+        let app = std::thread::spawn(move || {
+            let (mut out, _) = listener.accept().unwrap();
+            // Until the client closes the connection.
+            while out.write_all(b" ").is_ok() {
+                waiting.send(()).ok();
+            }
+        });
+        let token = if canceled { canceled_after(asked) } else { CancelToken::new() };
+        let e = cancel::scope(&token, None, || window.call("engine.execute", edit(1))).unwrap_err();
+        let why = if canceled { SIGN_IN_CANCELED } else { "did not answer in time" };
+        assert!(e.contains(why) && e.contains("nothing was sent"), "canceled {canceled}: {e}");
+        app.join().unwrap();
+    }
+}
+
 // A canceled step drops the connection of an atomic batch. The batch still signs in again to close
 // its undo group, so later edits don't join it, and a call canceled before it signs in opens nothing.
 #[test]
@@ -394,6 +418,73 @@ fn a_canceled_call_looks_for_the_window_only_to_close_an_undo_group() {
     // Sent, whether or not the reply comes before the call stops waiting for it.
     if let Err(e) = canceled_call(json!({"command": "edit.undoGroup.end", "params": {}})) {
         assert!(e.contains("the app may still finish"), "{e}");
+    }
+}
+
+// A cancel while plain `mcp` signs in to a window it has not used yet: the call says nothing was sent.
+#[test]
+fn a_call_canceled_while_it_first_signs_in_to_the_window_says_nothing_was_sent() {
+    let dir = TempFolder::new("agents-canceled-first-sign-in");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    publish(&dir, listener.local_addr().unwrap().port());
+    let mut b = live(&dir, |_| true, settings_headless, dir.file("Agents"));
+    let (waiting, asked) = mpsc::channel();
+    let app = std::thread::spawn(move || {
+        // The look whether anything listens there.
+        drop(listener.accept().unwrap());
+        leave_sign_in_unanswered(&listener, 0, &waiting)
+    });
+    let e = cancel::scope(&canceled_after(asked), None, || b.call("engine.execute", edit(1))).unwrap_err();
+    assert!(e.contains(SIGN_IN_CANCELED) && e.contains("nothing was sent"), "{e}");
+    let sent = app.join().unwrap();
+    assert!(sent.contains(CHALLENGE_METHOD) && !sent.contains("engine.execute"), "{sent}");
+}
+
+// The call that closes an undo group has longer to sign in, also to a window plain `mcp` has not used
+// yet; the calls before and after it don't.
+#[test]
+fn closing_an_undo_group_has_longer_to_sign_in_to_a_new_window() {
+    let dir = TempFolder::new("agents-group-new-window");
+    let mut cfg = LiveConfig::new(dir.to_path_buf(), settings_headless);
+    cfg.allowed = |_| true;
+    cfg.default_folder = Some(dir.file("Agents"));
+    cfg.sign_in_timeout = Duration::ZERO;
+    let mut b = LiveBackend::new(cfg);
+    for _ in 0..2 {
+        publish(&dir, fake_window(TOKEN).0);
+        let e = b.call("engine.execute", edit(1)).unwrap_err();
+        assert!(e.contains("did not answer in time") && e.contains("nothing was sent"), "{e}");
+        let closed = b.call("engine.execute", json!({"command": "edit.undoGroup.end", "params": {}}));
+        assert!(closed.as_ref().is_ok_and(|r| r["window"] == true), "{closed:?}");
+    }
+}
+
+// A tool that asks whether the window is open before its call stops when the window can't be reached,
+// rather than send the request it would make for a session without one.
+#[test]
+fn a_tool_stops_when_its_look_for_the_window_fails() {
+    for (tool, args) in [
+        ("invoke_menu", json!({"command": "select.all"})),
+        ("open_file", json!({"path": "drawing.svg"})),
+        ("save_file", json!({"path": "drawing.svg"})),
+        ("save_file", json!({})),
+    ] {
+        let dir = TempFolder::new("agents-lookup-fails");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        publish(&dir, listener.local_addr().unwrap().port());
+        let mut b = live(&dir, |_| true, settings_headless, dir.file("Agents"));
+        let app = std::thread::spawn(move || {
+            // The look whether anything listens there, then the sign-in, which fails. After it the app
+            // is gone, and a second look would find no window.
+            drop(listener.accept().unwrap());
+            let (sign_in, _) = listener.accept().unwrap();
+            drop(listener);
+            drop(sign_in);
+        });
+        let r = crate::tools::call_tool(&mut b, tool, &args);
+        app.join().unwrap();
+        let text = r.content[0]["text"].as_str().unwrap_or_default();
+        assert!(r.is_error && text.contains("couldn't reach") && text.contains("nothing was sent"), "{tool} {args}: {text}");
     }
 }
 

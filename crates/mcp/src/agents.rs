@@ -301,19 +301,24 @@ fn read_line(reader: &mut BufReader<TcpStream>, deadline: Instant) -> Result<Vec
             reader.get_ref().set_nonblocking(true).map_err(|e| e.to_string())?;
         }
         let room = (MAX_REPLY_BYTES + 1).saturating_sub(line.len() as u64);
-        // `read_until` keeps what it read before a timeout, so the line goes on where it stopped.
-        match reader.by_ref().take(room).read_until(b'\n', &mut line) {
+        // At most one read of the socket, so a line that comes in small parts can't outlast the
+        // deadline or a cancel.
+        match reader.fill_buf().and_then(|buffered| buffered.take(room).read_until(b'\n', &mut line)) {
             Ok(0) => return Err(NoAnswer::Lost("the window closed the connection".into())),
-            Ok(_) if line.ends_with(b"\n") => return Ok(line),
-            Ok(_) if line.len() as u64 > MAX_REPLY_BYTES => return Err(NoAnswer::Lost("the window's reply is too long".into())),
-            Ok(_) => return Err(NoAnswer::Lost("the window closed the connection".into())),
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                if cancel::is_cancelled() {
-                    return Err(NoAnswer::Canceled);
+            Ok(n) => {
+                reader.consume(n);
+                if line.ends_with(b"\n") {
+                    return Ok(line);
+                }
+                if line.len() as u64 > MAX_REPLY_BYTES {
+                    return Err(NoAnswer::Lost("the window's reply is too long".into()));
                 }
             }
-            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {}
             Err(e) => return Err(NoAnswer::Lost(e.to_string())),
+        }
+        if cancel::is_cancelled() {
+            return Err(NoAnswer::Canceled);
         }
     }
 }
@@ -396,6 +401,9 @@ pub struct LiveConfig {
     pub default_folder: Option<PathBuf>,
     /// Makes each new headless session.
     pub headless: HeadlessMaker,
+    /// How long signing in to a window may take, except for a call that closes an undo group
+    /// ([`CALL_TIMEOUT`]); tests replace it.
+    pub(crate) sign_in_timeout: Duration,
 }
 
 impl LiveConfig {
@@ -414,6 +422,7 @@ impl LiveConfig {
             allowed: allowed_now,
             default_folder: craft::control::agents::default_folder(APP_NAME),
             headless: Box::new(|roots| Headless::with_document().with_automation_roots(roots)),
+            sign_in_timeout: SIGN_IN_TIMEOUT,
         }
     }
 }
@@ -426,6 +435,8 @@ pub struct LiveBackend {
     config_dir: PathBuf,
     read_settings: fn(&Path) -> AgentSettings,
     default_folder: Option<PathBuf>,
+    /// Whether the call looking for the window closes an undo group, which has longer to sign in.
+    closing_group: Arc<AtomicBool>,
 }
 
 impl LiveBackend {
@@ -442,6 +453,7 @@ impl LiveBackend {
             allowed,
             default_folder,
             headless,
+            sign_in_timeout,
         } = cfg;
         // The router's own decision on the last lookup (it asks for consent, then makes the
         // headless session, under one lock), so the session's file access follows that decision.
@@ -456,9 +468,13 @@ impl LiveBackend {
             decided.store(consent.allowed && consent.settings.allow_agent_control, Ordering::SeqCst);
             consent
         };
-        let connect = |w: &shared::Window| -> Result<SharedWindow, String> {
+        let closing_group = Arc::new(AtomicBool::new(false));
+        let closing = Arc::clone(&closing_group);
+        let connect = move |w: &shared::Window| -> Result<SharedWindow, String> {
             let mut window = Window::new(w.port, w.token.clone());
-            window.connect()?;
+            window.sign_in_timeout = sign_in_timeout;
+            let timeout = if closing.load(Ordering::SeqCst) { CALL_TIMEOUT } else { sign_in_timeout };
+            window.sign_in(timeout).map_err(|e| format!("{e}; nothing was sent"))?;
             Ok(Arc::new(Mutex::new(window)))
         };
         let make_headless = move |wanted: &HeadlessFolders| -> Result<SharedHeadless, String> {
@@ -480,7 +496,7 @@ impl LiveBackend {
         shared_cfg.launch = launch;
         shared_cfg.launch_timeout = launch_timeout;
         shared_cfg.default_folder = default_folder.clone();
-        Self { live: shared::Live::new(shared_cfg), config_dir, read_settings, default_folder }
+        Self { live: shared::Live::new(shared_cfg), config_dir, read_settings, default_folder, closing_group }
     }
 
     /// The folders the open window lets agents use, read from the saved settings: the answer for a
@@ -498,7 +514,10 @@ impl Backend for LiveBackend {
             return Err(format!("the VectorCraft window: {SIGN_IN_CANCELED}; `{method}`: nothing was sent"));
         }
         // A window published since the last call is signed in to here.
-        match for_call(method, &params, || self.live.resolve())? {
+        self.closing_group.store(closes_undo_group(method, &params), Ordering::SeqCst);
+        let route = for_call(method, &params, || self.live.resolve());
+        self.closing_group.store(false, Ordering::SeqCst);
+        match route? {
             // The window answers with the folders it enforces, which are none when a saved folder
             // can't be used; a window without the method gets the saved settings.
             Route::Window(w) if method == FOLDERS_METHOD => match w.lock().unwrap_or_else(PoisonError::into_inner).call(method, params) {

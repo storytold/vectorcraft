@@ -62,7 +62,7 @@ pub struct Remote {
 }
 
 /// Where a sign-in on its own thread sends its result.
-type SigningIn = Receiver<Result<ControlClient, ConnectError>>;
+pub(crate) type SigningIn = Receiver<Result<ControlClient, ConnectError>>;
 
 /// Whether the call closes an undo group, as the last one of an atomic batch does. A canceled step
 /// drops the connection, and without this call the app would keep the group open: it signs in although
@@ -164,8 +164,11 @@ impl Remote {
         self.signing_in.get_mut().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Starts a sign-in on a thread of its own, which sends its result.
-    fn start_sign_in(&self) -> Result<SigningIn, String> {
+    /// Starts a sign-in on a thread of its own, which sends its result. A canceled call starts none.
+    pub(crate) fn start_sign_in(&self) -> Result<SigningIn, String> {
+        if cancel::is_cancelled() {
+            return Err(SIGN_IN_CANCELED.into());
+        }
         let (connect, sock, token) = (self.connect, self.sock, self.token.clone());
         let (done, signed_in) = mpsc::channel();
         std::thread::Builder::new()

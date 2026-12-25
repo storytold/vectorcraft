@@ -1797,6 +1797,9 @@ fn a_canceled_remote_call_reconnects_only_to_close_an_undo_group() {
     token.cancel();
     let error = cancel::scope(&token, None, || remote.call("engine.execute", json!({"command": "shape.rectangle"}))).unwrap_err();
     assert!(error.contains("canceled") && error.contains("nothing was sent"), "{error}");
+    // Nor in place of an earlier sign-in that failed while the call waited for it.
+    let started = cancel::scope(&token, None, || remote.start_sign_in());
+    assert_eq!(started.err().as_deref(), Some(crate::agents::SIGN_IN_CANCELED));
 
     let app = std::thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
