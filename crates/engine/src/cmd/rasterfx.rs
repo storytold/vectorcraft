@@ -898,6 +898,9 @@ pub(crate) fn split_at(n: &Node) -> usize {
     }
     let over = over_art(n);
     let at = match n.kind {
+        // Each copy of the object has the raster effects of its fills and strokes, and an image's
+        // fills and strokes paint a shape of their own on each.
+        NodeKind::Text(_) | NodeKind::Image(_) | NodeKind::SymbolInstance { .. } if effects::copies_carry_raster(n) => 0,
         // Each copy has its own fills and strokes: the shadows of one fall on the copies under it.
         NodeKind::Path { .. } | NodeKind::Compound { .. } if effects::has_transform_art(n) || effects::has_transform_copies(n) => {
             if items.iter().skip(over).any(has_fx) { 0 } else { items.len() }

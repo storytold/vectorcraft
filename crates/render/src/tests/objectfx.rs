@@ -1750,6 +1750,57 @@ fn each_copy_of_a_groups_or_layers_transform_effect_draws_its_own_shadow() {
     }
 }
 
+/// Each copy of the Transform effect of a group, an image or a symbol instance draws the drop shadow
+/// of the object's own fill, scaled with it. The group's red fill paints the square (10..30) with
+/// its green shadow 20 pt to its right, and its copy scaled 200 % and moved 60 pt down (0..40 across,
+/// 60..100 down) has its own 40 pt to its right. The image's fill, in the shape of its frame
+/// (20..50), has its shadow 10 pt to its right, and its copy scaled 50 % and moved 40 pt down
+/// (27.5..42.5 across) has its own 5 pt to its right. The instance's square (40..60) has its
+/// shadow 10 pt to its right, and its copy scaled 150 % and moved 30 pt down (35..65 across) has its
+/// own 15 pt to its right. The bounds reach as far as the shadows.
+#[test]
+fn each_copy_of_a_containers_or_placed_objects_transform_draws_its_fills_shadow() {
+    let shadow = |x: f64| fx("stylize.dropShadow", json!({"x": x, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"}));
+    let copies = |scale: f64, v: f64| fx("distort.transform", json!({"scaleH": scale, "scaleV": scale, "moveV": v, "copies": 1}));
+    let red = |effects: Vec<Effect>| {
+        let mut f = FillLayer::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+        f.effects = effects;
+        AppearanceItem::Fill(f)
+    };
+    let with_fill = |mut d: Document, fill: AppearanceItem| {
+        let l = Arc::make_mut(&mut d.layers[0]);
+        if let Some(n) = l.children_mut().and_then(|ch| ch.first_mut()) {
+            Arc::make_mut(n).appearance.items.push(fill);
+        }
+        d
+    };
+    let mut d = Document::new(100.0, 100.0);
+    let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)), Appearance::default());
+    let mut g = Node::group(NodeId(0), vec![Arc::new(square)]);
+    g.appearance.effects = vec![copies(200.0, 60.0)];
+    let group = with_fill(doc_with(d, g), red(vec![shadow(20.0)]));
+    let frame = fx("convertToShape.rectangle", json!({"relative": true, "extraW": 0, "extraH": 0}));
+    let image = with_fill(image_doc(vec![copies(50.0, 40.0)]), red(vec![frame, shadow(10.0)]));
+    let instance = with_fill(symbol_doc(vec![copies(150.0, 30.0)]), red(vec![shadow(10.0)]));
+    let green = [0, 255, 0, 255];
+    let white = [255, 255, 255, 255];
+    // The object's shadow, its copy's shadow, past the copy's shadow, and where the shadows end.
+    let cases = [
+        ("group", group, (45, 20), (70, 80), (85, 80), 80.0),
+        ("image", image, (55, 35), (45, 75), (50, 75), 60.0),
+        ("instance", instance, (65, 50), (77, 80), (85, 80), 80.0),
+    ];
+    for (what, d, original, copy, past, end) in cases {
+        let img = render(&d);
+        assert_eq!(img.pixel(original.0, original.1), green, "{what}: the object's shadow");
+        assert_eq!(img.pixel(copy.0, copy.1), green, "{what}: the copy's shadow");
+        assert_eq!(img.pixel(past.0, past.1), white, "{what}: past the copy's shadow");
+        let n = &d.layers[0].children().unwrap()[0];
+        let b = crate::brush_fx::cull_bounds(&d.symbol_boxes(), n).unwrap();
+        assert!(b.x1 >= end - 1e-9, "{what}: {b:?}");
+    }
+}
+
 /// A group's drop shadow is cast by all the brush art of its members: a line with a 5 pt stroke that
 /// a 3 pt round brush draws 15 pt wide (12.5..27.5 down) has a shadow as wide 40 pt below it.
 #[test]
@@ -1772,9 +1823,9 @@ fn a_groups_shadow_is_cast_by_the_whole_width_of_its_members_brush_art() {
 
 /// Each copy of the area that a compound shape or a Pathfinder effect makes draws the drop shadow
 /// listed before the Transform effect under itself: red squares 10..30 and 20..40 across intersect
-/// in 20..30, whose green shadow is 20 pt to its right, and the copy scaled 200 % and moved 60 pt
-/// down (15..35 across, 60..100 down) has its own 40 pt to its right. The bounds reach as far as the
-/// copy's shadow, and no further.
+/// in 20..30, whose green shadow is 20 pt to its right, and the copy scaled 200 % about the center
+/// of the intersection with its shadow and moved 60 pt down (5..25 across, 60..100 down) has its own
+/// 40 pt to its right. The bounds reach as far as the copy's shadow, and no further.
 #[test]
 fn each_copy_of_an_intersection_draws_its_own_shadow() {
     let shadow = fx("stylize.dropShadow", json!({"x": 20, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"}));
@@ -1806,22 +1857,25 @@ fn each_copy_of_an_intersection_draws_its_own_shadow() {
         assert_eq!(img.pixel(25, 20), [255, 0, 0, 255], "compound {compound}: the intersection");
         assert_eq!(img.pixel(15, 20), [255, 255, 255, 255], "compound {compound}: outside the intersection");
         assert_eq!(img.pixel(45, 20), [0, 255, 0, 255], "compound {compound}: its shadow");
-        assert_eq!(img.pixel(25, 80), [255, 0, 0, 255], "compound {compound}: the copy");
-        assert_eq!(img.pixel(65, 80), [0, 255, 0, 255], "compound {compound}: the copy's shadow, 40 pt to its right");
-        assert_eq!(img.pixel(85, 80), [255, 255, 255, 255], "compound {compound}: past the copy's shadow");
+        assert_eq!(img.pixel(15, 80), [255, 0, 0, 255], "compound {compound}: the copy");
+        assert_eq!(img.pixel(30, 80), [255, 255, 255, 255], "compound {compound}: between the copy and its shadow");
+        assert_eq!(img.pixel(55, 80), [0, 255, 0, 255], "compound {compound}: the copy's shadow, 40 pt to its right");
+        assert_eq!(img.pixel(75, 80), [255, 255, 255, 255], "compound {compound}: past the copy's shadow");
         let n = &d.layers[0].children().unwrap()[0];
         let b = crate::brush_fx::cull_bounds(&d.symbol_boxes(), n).unwrap();
-        assert!((b.x1 - 75.0).abs() < 0.1, "compound {compound}: {b:?}");
+        assert!((b.x1 - 65.0).abs() < 0.1, "compound {compound}: {b:?}");
         let b = crate::drawn_bounds(&d, n).unwrap();
-        assert!((74.9..80.0).contains(&b.x1), "compound {compound}: the shadow's reach is added once: {b:?}");
+        assert!((64.9..70.0).contains(&b.x1), "compound {compound}: the shadow's reach is added once: {b:?}");
     }
 }
 
 /// Each copy of a Shaper group's Transform effect draws the drop shadow listed before the effect
 /// under itself, and its original shapes draw nothing: two red faces side by side (10..30 together)
-/// have one green shadow 20 pt to their right, and their copy scaled 200 % and moved 60 pt down
-/// (0..40 across, 60..100 down) has its own 40 pt to its right. The bounds take in the lowest copy
-/// and leave out the original shape, 60..90 across, with the shadow and without it.
+/// have one green shadow 20 pt to their right, and their copy scaled 200 % about the center of the
+/// faces with their shadow and moved 60 pt down (-10..30 across, 60..100 down) has its own 40 pt to
+/// its right. Without the shadow, the copy is scaled about the center of the faces (0..40 across).
+/// The bounds take in the lowest copy and leave out the original shape, 60..90 across, with the
+/// shadow and without it.
 #[test]
 fn each_copy_of_a_shaper_group_draws_its_own_shadow() {
     let shadow = fx("stylize.dropShadow", json!({"x": 20, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"}));
@@ -1844,10 +1898,12 @@ fn each_copy_of_a_shaper_group_draws_its_own_shadow() {
         assert_eq!(img.pixel(45, 20), green, "shadowed {shadowed}: the faces' shadow");
         assert_eq!(img.pixel(75, 20), [255, 255, 255, 255], "shadowed {shadowed}: the original shape");
         assert_eq!(img.pixel(20, 80), [255, 0, 0, 255], "shadowed {shadowed}: the copy");
-        assert_eq!(img.pixel(70, 80), green, "shadowed {shadowed}: the copy's shadow, 40 pt to its right");
-        assert_eq!(img.pixel(85, 80), [255, 255, 255, 255], "shadowed {shadowed}: past the copy's shadow");
+        let right_end = if shadowed { green } else { [255, 0, 0, 255] };
+        assert_eq!(img.pixel(35, 80), right_end, "shadowed {shadowed}: the copy is scaled about the faces with their shadow");
+        assert_eq!(img.pixel(60, 80), green, "shadowed {shadowed}: the copy's shadow, 40 pt to its right");
+        assert_eq!(img.pixel(75, 80), [255, 255, 255, 255], "shadowed {shadowed}: past the copy's shadow");
         let n = &d.layers[0].children().unwrap()[0];
-        let right = if shadowed { 80.0 } else { 40.0 };
+        let right = if shadowed { 70.0 } else { 40.0 };
         for (what, b) in [
             ("on the canvas", crate::brush_fx::cull_bounds(&d.symbol_boxes(), n)),
             ("drawn", crate::drawn_bounds(&d, n)),

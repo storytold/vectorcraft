@@ -731,9 +731,10 @@ mod tests {
         for (at, value) in [(416, 2), (418, 4), (420, 2), (422, 4), (424, 14)] {
             pixar[at] = value;
         }
-        // One decoded before its size is known counts even when it is then left out.
-        for (name, file, spent) in [("psd", psd(1, &[]), 0), ("targa", targa, 0), ("pixar", pixar, 31)] {
-            assert!(header_layout(&file).is_none(), "{name}");
+        // One decoded before its size is known counts even when it is then left out. A Targa file has
+        // no signature, and is told by its header.
+        for (name, file, sides, spent) in [("psd", psd(1, &[]), None, 0), ("targa", targa, Some((4, 2)), 0), ("pixar", pixar, None, 31)] {
+            assert_eq!(header_layout(&file).map(|(_, w, h, _)| (w, h)), sides, "{name}");
             for (allowance, kept, left) in [(31, false, 31 - spent), (32, true, 0), (40, true, 8)] {
                 let mut builder = Builder::new(Document::new(100.0, 80.0));
                 builder.image_bytes = allowance;

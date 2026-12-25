@@ -784,6 +784,10 @@ fn a_page_fill_that_is_art_stays() {
         assert_eq!(names(&d), ["Page 1", "Shapes"], "{fill}");
         assert_eq!(path_count(&d), 3, "{fill}");
     }
+    // Stroked under a matrix that stretches: the fill, then the outline of its line.
+    let d = page_fill("q 1 g 0 G 2 w 2 0 0 1 0 0 cm 0 0 100 100 re B Q", "", true);
+    assert_eq!(names(&d), ["Page 1", "Shapes"]);
+    assert_eq!(path_count(&d), 4);
     // Painted over the layers.
     let d = page_fill("", page, true);
     assert_eq!(names(&d), ["Shapes", "Page 1"]);
