@@ -1131,8 +1131,7 @@ impl DocState {
     /// Scope rollback has already restored its own baseline before calling this.
     pub(crate) fn discard_interaction(&mut self) -> Option<Interaction> {
         let it = self.interaction.take()?;
-        // A failed batch can bring back an interaction that one of its steps kept.
-        it.kept_rollbacks.store(Interaction::NOT_KEPT, std::sync::atomic::Ordering::Relaxed);
+        it.note_not_kept();
         // Only a snapshot something holds a `Weak` to can be asked about. The record keeps a `Weak` too, so the
         // selection still moves back without a copy. Once the selection moves out, a `Weak` cannot tell whether
         // anything else still holds one, so only the most recent records are kept.

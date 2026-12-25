@@ -154,8 +154,14 @@ pub struct Interaction {
 pub(crate) type TextPlace = (NodeId, usize, usize);
 
 impl Interaction {
-    /// [`Interaction::kept_rollbacks`] of an interaction in progress or canceled.
+    /// [`Interaction::kept_rollbacks`] of an interaction in progress, canceled or dropped.
     pub(crate) const NOT_KEPT: u64 = u64::MAX;
+
+    /// Notes that the interaction, taken from its document, is not kept. A rollback can bring back one that a step it
+    /// takes back had kept.
+    pub(crate) fn note_not_kept(&self) {
+        self.kept_rollbacks.store(Self::NOT_KEPT, std::sync::atomic::Ordering::Relaxed);
+    }
 
     /// Whether the preview on show is of character settings for new type.
     pub(crate) fn previews_new_type(&self) -> bool {

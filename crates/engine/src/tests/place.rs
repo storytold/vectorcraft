@@ -605,6 +605,30 @@ fn a_file_read_for_a_parent_that_was_taken_back_is_not_placed() {
     }
 }
 
+/// A command that keeps the preview that made the group and then panics brings the preview back. When
+/// the next preview fails and the interaction ends with nothing to keep, the group is gone: a file
+/// read for it goes nowhere, even when a new group has its id.
+#[test]
+fn a_file_read_for_a_parent_whose_kept_preview_was_rolled_back_is_not_placed() {
+    let mut s = session();
+    s.begin_interaction("Group").unwrap();
+    let parent = s.preview("object.newGroup", &json!({})).unwrap()["id"].clone();
+    let read = read_for(&mut s, &parent);
+    let r = s.run_guarded("test.panic", |s| {
+        s.commit_interaction()?;
+        s.run_nested(|_| panic!("boom"))
+    });
+    assert!(matches!(r, Err(crate::EngineError::Internal { .. })), "the panic is returned as an internal error");
+    assert!(s.in_interaction(), "the preview is back");
+    assert!(s.preview("unknown.command", &json!({})).is_err(), "an unknown preview command returns an error");
+    s.commit_interaction().unwrap();
+    assert_eq!(s.execute("object.newGroup", &json!({})).unwrap()["id"], parent, "the next group takes the id");
+    let before = snapshot(&s);
+    let err = s.place_read(read).unwrap_err();
+    assert!(err.to_string().contains("the id may name another layer or group"), "{err}");
+    assert!(snapshot(&s) == before, "nothing placed, selected or journaled");
+}
+
 /// Every open document with its art, selection and undo steps, and the journal, tool and tool
 /// options: what a refused hand-off leaves as it was.
 type Snapshot = (Vec<(u64, Arc<vectorcraft_doc::Document>, Vec<NodeId>, usize)>, usize, &'static str, Value);
