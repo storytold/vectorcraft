@@ -23,12 +23,11 @@
 //! The style sheets' rules are matched against each element once, as usvg matches them against
 //! each copy. The tests usvg makes for each copy are counted in two parts. usvg tests every rule
 //! against every element: each rule and the tests of the element itself count toward
-//! [`MAX_RULE_TESTS`], and grow with the rules times the elements. usvg tests a selector against an
-//! element without keeping what it found, so a selector whose leftmost part matches nothing can
-//! test every set of ancestors in turn: each step to a parent or sibling, found or not, and the
-//! tests of the elements a selector steps to count toward [`MAX_SELECTOR_TESTS`]. An SVG past
-//! either limit is refused, and one whose elements times its rules are already past
-//! [`MAX_RULE_TESTS`] is refused without matching. A look at an attribute counts one test for every 16 attributes of the element it scans,
+//! [`MAX_RULE_TESTS`], and grow with the rules times the elements. A selector whose leftmost part
+//! matches nothing goes up all the ancestors of each element its last part matches: each step to a
+//! parent or sibling, found or not, and the tests of the elements a selector steps to count toward
+//! [`MAX_SELECTOR_TESTS`]. An SVG past either limit is refused, and one whose elements times its
+//! rules are already past [`MAX_RULE_TESTS`] is refused without matching. A look at an attribute counts one test for every 16 attributes of the element it scans,
 //! and one for every 16 bytes of the value it compares: the first of each where the element's
 //! tests count, the others toward [`MAX_SELECTOR_TESTS`]. Matching stops once the tests pass what
 //! is left of either limit.
@@ -40,8 +39,9 @@
 //! An SVG whose style sheets, or one `style` attribute, have more than [`MAX_STYLE_PARTS`] parts is
 //! refused before any of that: reading a style sheet keeps something for each part. So is one whose
 //! style sheets have more declarations than that, each counted for every selector of its rule: usvg
-//! gives each selector a copy of them. The bytes a rule's declarations copy are added up once, not for
-//! each element it matches.
+//! gives each selector a copy of them. The style sheets usvg makes keep that many rules and
+//! declarations together, each declaration counted the same way: an SVG with more is refused as well.
+//! The bytes a rule's declarations copy are added up once, not for each element it matches.
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -836,6 +836,37 @@ pub(super) fn check_parts(xml: &roxmltree::Document) -> Result<(), SvgError> {
     if has_too_many_parts(xml, MAX_STYLE_PARTS) { Err(SvgError::TooManyStyles(MAX_STYLE_PARTS)) } else { Ok(()) }
 }
 
+/// Refuses styles that `simplecss` cut short: `sheet` has more rules and declarations, each counted for
+/// every selector of its rule, than it keeps, and the rest of them are missing from it.
+pub(super) fn check_whole(sheet: &simplecss::StyleSheet) -> Result<(), SvgError> {
+    if sheet.truncated() { Err(SvgError::TooManyStyles(MAX_STYLE_PARTS)) } else { Ok(()) }
+}
+
+/// Would `simplecss` cut the style sheets of `xml` short read as the import's edits read them, all the
+/// texts of each `<style>` as one ([`prepass`](super::prepass))? False, without reading them, when none
+/// has a text that [`Measure`] doesn't read: it reads the first thing in each, when that is a text.
+fn is_joined_cut_short(xml: &roxmltree::Document) -> bool {
+    let styles: Vec<_> = xml.descendants().filter(|n| n.has_tag_name("style") && n.attribute("type").is_none_or(|t| t == "text/css")).collect();
+    if styles.iter().all(|n| n.children().filter(XNode::is_text).count() == usize::from(n.text().is_some())) {
+        return false;
+    }
+    let joined: Vec<String> = styles.iter().map(|n| n.children().filter(XNode::is_text).filter_map(|t| t.text()).collect()).collect();
+    let mut sheet = simplecss::StyleSheet::new();
+    for text in &joined {
+        sheet.parse_more(text);
+    }
+    sheet.truncated()
+}
+
+/// A rule whose declarations, each counted for every selector, are one fewer than [`MAX_STYLE_PARTS`],
+/// and with the rules of its selectors more than `simplecss` keeps.
+#[cfg(test)]
+pub(super) fn rule_cut_short() -> String {
+    let (selectors, declarations) = (2001, 1999);
+    assert_eq!(selectors * declarations, MAX_STYLE_PARTS - 1);
+    format!("{}{{{}}}", vec!["a"; selectors].join(","), "b:c;".repeat(declarations))
+}
+
 /// Do the style sheets of `xml` have more than `most` [`sheet_parts`] or [`sheet_copies`] in all, or one
 /// of its `style` attributes more than `most` [`attribute_parts`]? It counts and keeps nothing for what
 /// it counts, so that it can run before anything reads the styles. The parts of the XML comments in a
@@ -867,10 +898,14 @@ fn measure(xml: &roxmltree::Document, left: Cost, depth: usize) -> Result<Cost, 
 
 /// [`measure`], with the selector tests it made, as far as it got ([`check_spending`]).
 fn measure_spending(xml: &roxmltree::Document, left: Cost, depth: usize) -> (Result<Cost, Past>, Cost) {
-    if has_too_many_parts(xml, MAX_STYLE_PARTS) {
+    if has_too_many_parts(xml, MAX_STYLE_PARTS) || is_joined_cut_short(xml) {
         return (Err(Past::Parts), Cost::default());
     }
     let mut m = Measure::new(xml);
+    // Its rules count as well as its declarations, so a sheet within the limit above can be cut short.
+    if m.sheet.truncated() {
+        return (Err(Past::Parts), Cost::default());
+    }
     let result = walk(&mut m, xml, left, depth);
     let tests = m.cascade_tests.get().saturating_add(m.tests.steps.get());
     (result, Cost { tests, rule_tests: m.tests.rules.get(), ..Cost::default() })
@@ -1155,6 +1190,27 @@ mod tests {
         }
     }
 
+    /// Styles within the limit on declarations but with more rules and declarations than usvg's style
+    /// sheets keep are refused with the same error, in an SVG and in an SVG image it shows, whether usvg
+    /// or the import's edits would read them cut short.
+    #[test]
+    fn styles_that_would_be_cut_short_are_refused() {
+        let rule = rule_cut_short();
+        let sheet = svg(&format!("<style>{rule}</style><rect width='1' height='1'/>"));
+        assert!(!has_too_many_parts(&roxmltree::Document::parse(&sheet).unwrap(), MAX_STYLE_PARTS));
+        let image = svg(&format!(r#"<image href="data:image/svg+xml;base64,{}" width="10" height="10"/>"#, crate::base64_encode(sheet.as_bytes())));
+        // The edits read all the texts of the `<style>`, usvg one that comes first in it: for a group marked by
+        // export, and for an attribute selector with a custom property.
+        let mixes = crate::export::MIXES;
+        let marked = svg(&format!("<style>a{{b:c!important}}<!-- -->{rule}</style><g {mixes}='true'><rect width='1' height='1'/></g>"));
+        let selected = svg(&format!("<style>a[style]{{b:c}}<!-- -->{rule}</style><rect width='1' height='1' style='--c:red' fill='var(--c)'/>"));
+        let after_a_comment = svg(&format!("<style><!-- -->{rule}</style><rect width='1' height='1'/>"));
+        for text in [sheet, image, marked, selected, after_a_comment] {
+            let err = super::super::import(&text, &crate::ImportOptions::default(), MAX_NODES).err();
+            assert!(matches!(err, Some(SvgError::TooManyStyles(MAX_STYLE_PARTS))), "{err:?}");
+        }
+    }
+
     /// Declarations count for each selector of their rule, whether or not the import's own cascade reads
     /// them: a short list of selectors on a short block can come to more than usvg's style sheets may
     /// keep.
@@ -1307,20 +1363,31 @@ mod tests {
         svg(&format!("<style>{sheet}</style>{}<rect width='1' height='1'/>{}", "<g class='a'>".repeat(depth), "</g>".repeat(depth)))
     }
 
-    /// A selector whose leftmost part matches nothing makes usvg test every set of ancestors in
-    /// turn: the tests stop at the limit and the SVG is refused, before usvg or the cascade runs.
+    /// A selector of many parts whose leftmost matches nothing goes up the ancestors of each element
+    /// once, not once for every set of them its other parts match.
     #[test]
-    fn a_selector_that_never_matches_stops_at_the_test_limit() {
+    fn a_selector_that_never_matches_goes_up_the_ancestors_once() {
         let never = nested(60, &format!(".missing{} {{fill:red}}", " g".repeat(20)));
+        let xml = roxmltree::Document::parse(&never).unwrap();
+        measure(&xml, Cost::limits(), usize::MAX).unwrap_or_else(|p| panic!("{p:?}"));
+        // Three steps at most for each of the up to 60 ancestors of 60 groups.
+        let (_, steps) = USVG_TESTS.get();
+        assert!(steps <= 3 * 60 * 60, "{steps}");
+        assert!(super::super::import(&never, &crate::ImportOptions::default(), MAX_NODES).is_ok());
+    }
+
+    /// Many rules that each go up all the ancestors of deep elements pass the limit on steps: the
+    /// tests stop there and the SVG is refused, before usvg or the cascade runs.
+    #[test]
+    fn many_rules_on_deep_elements_stop_at_the_test_limit() {
+        // About 5,500 steps a rule.
+        let never = nested(60, &".missing g{fill:red}".repeat(12_000));
         let xml = roxmltree::Document::parse(&never).unwrap();
         assert_eq!(measure(&xml, Cost::limits(), usize::MAX).err(), Some(Past::Tests));
         let before = super::super::css::selector_tests();
         let err = super::super::import(&never, &crate::ImportOptions::default(), MAX_NODES).err();
         assert!(matches!(err, Some(SvgError::StylesTooComplex)), "{err:?}");
         assert_eq!(super::super::css::selector_tests(), before);
-        // The same selector without its leftmost part matches at once, and imports.
-        let matching = nested(60, &format!("g{} {{fill:red}}", " g".repeat(19)));
-        assert!(super::super::import(&matching, &crate::ImportOptions::default(), MAX_NODES).is_ok());
     }
 
     /// usvg tests the rules against each copy a `<use>` shows: the tests add up as the copies do,
