@@ -1572,7 +1572,7 @@ struct SubpathCtx<'a> {
 /// ([`points_across`]). Past them only the nearest point of each segment counts.
 const MOST_PIECES: usize = 1 << 14;
 
-/// [`MOST_PIECES`] for a line, which asks at many points along it.
+/// [`MOST_PIECES`] for a line between its ends, where it asks at many points. Each end is tested as a click.
 const MOST_PIECES_ALONG: usize = 1 << 18;
 
 /// The most pieces of one curve that one point looks at.
@@ -3495,7 +3495,7 @@ mod tests {
     }
 
     /// The wide arm of a hairpin paints almost 40 pt to its side, past the middle between the arms. Clicks
-    /// there hit though the narrow arm, about 5 pt wide on each side, is nearer. Past the wide arm's edge
+    /// there hit though the narrow arm, about 6 pt wide on each side, is nearer. Past the wide arm's edge
     /// they miss.
     #[test]
     fn clicks_hit_the_wide_arm_of_a_hairpin_beside_its_narrow_arm() {
