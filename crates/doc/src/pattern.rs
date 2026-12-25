@@ -188,6 +188,18 @@ pub fn tile_period(tt: TileType, w: f64, h: f64) -> (f64, f64) {
     }
 }
 
+/// The pixels a unit of pattern space has in the image the canvas draws a tiling of `period` as,
+/// where a unit is `s` pixels long on the canvas: a power of two, or less where the period would
+/// pass [`MAX_TILE_PX`].
+pub fn raster_scale(s: f64, period: (f64, f64)) -> f64 {
+    // A power of two that comes out a little larger from the transforms it is measured through is
+    // not rounded up to the next one.
+    let s = (s * (1.0 - 1e-6)).clamp(1e-3, 1e3);
+    let p2 = 2f64.powf(s.log2().ceil());
+    let cap = MAX_TILE_PX / period.0.max(period.1).max(1e-6);
+    p2.min(cap).max(1e-3)
+}
+
 /// Pattern Options → Overlap.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -297,12 +309,23 @@ impl PatternDef {
     pub fn period(&self) -> (f64, f64) {
         tile_period(self.tile_type, self.width(), self.height())
     }
-    /// How large the canvas draws the tiles at two pixels a point, as a share of their size there,
-    /// where a unit of pattern space is `scale` points long on the page: 1, or less where a period
-    /// would pass [`MAX_TILE_PX`].
+    /// The width and height, in whole pixels, of the image the canvas draws the tiling's period as at
+    /// `scale` pixels a unit ([`raster_scale`]).
+    pub fn raster_size(&self, scale: f64) -> (u16, u16) {
+        let (w, h) = self.period();
+        let along = |len: f64| (len * scale).ceil().clamp(1.0, 4096.0) as u16;
+        (along(w), along(h))
+    }
+    /// How large the canvas draws the tiles' image at two pixels a point ([`Self::raster_size`]), as
+    /// a share of the tiles' size there, where a unit of pattern space is `scale` points long on the
+    /// page: more than 1 where the scale or the image's size is rounded up, and less where a period
+    /// would pass [`MAX_TILE_PX`]. 1 for a `scale` of 0.
     pub fn drawn_share(&self, scale: f64) -> f64 {
         let (w, h) = self.period();
-        (MAX_TILE_PX / (PAGE_PX * scale * w.max(h))).min(1.0)
+        let px = PAGE_PX * scale;
+        let (cols, rows) = self.raster_size(raster_scale(px, (w, h)));
+        let share = (f64::from(cols) / w * (f64::from(rows) / h)).sqrt() / px;
+        if share.is_finite() && share > 0.0 { share } else { 1.0 }
     }
     /// The swatch bounds (Show Swatch Bounds): the period of the tiling from the tile's origin.
     pub fn swatch_bounds(&self) -> Rect {
@@ -5702,7 +5725,35 @@ mod tests {
         // A period of four columns.
         def.tile_type = TileType::BrickByColumn { offset: 0.25 };
         assert_eq!([0.5, 1.0].map(|scale| def.drawn_share(scale)), [1.0, 0.5]);
-        assert_eq!(def.drawn_share(0.0), 1.0);
+        assert_eq!([0.0, f64::INFINITY, f64::NAN].map(|scale| def.drawn_share(scale)), [1.0; 3]);
+    }
+
+    /// Three pixels a unit are drawn as four, up to the longest side, and a scale of a power of two
+    /// that comes out a little larger is not drawn twice as large.
+    #[test]
+    fn tiles_are_drawn_larger_where_their_scale_is_rounded_up() {
+        let mut def = PatternDef::new("tile", vec![]);
+        def.tile = Rect::new(0.0, 0.0, 200.0, 200.0);
+        for (scale, pixels) in [(1.5, 4.0), (3.0, 8.0), (4.5, 10.24), (2.0 * (1.0 + 1e-8), 4.0)] {
+            let drawn = PAGE_PX * scale * def.drawn_share(scale);
+            assert!((drawn - pixels).abs() < 1e-6, "{scale}: {drawn}, not {pixels}");
+        }
+        // A period of 80.5 by 80 pixels is drawn 81 by 80 pixels large.
+        def.tile = Rect::new(0.0, 0.0, 40.25, 40.0);
+        assert_eq!(def.raster_size(2.0), (81, 80));
+        assert!((def.drawn_share(1.0) - (81.0f64 / 80.5).sqrt()).abs() < 1e-9, "{}", def.drawn_share(1.0));
+    }
+
+    #[test]
+    fn raster_scale_is_power_of_two_and_capped() {
+        assert_eq!(raster_scale(1.0, (10.0, 10.0)), 1.0);
+        assert_eq!(raster_scale(1.5, (10.0, 10.0)), 2.0);
+        assert_eq!(raster_scale(3.0, (10.0, 10.0)), 4.0);
+        // Turning art by a degree a few times leaves its scale a rounding error above 2.
+        assert_eq!(raster_scale(2.0 + 4.0 * f64::EPSILON, (10.0, 10.0)), 2.0);
+        // A change within 2× keeps the raster.
+        assert_eq!(raster_scale(2.1, (10.0, 10.0)), raster_scale(3.9, (10.0, 10.0)));
+        assert!(raster_scale(64.0, (1000.0, 10.0)) * 1000.0 <= MAX_TILE_PX);
     }
 
     #[test]

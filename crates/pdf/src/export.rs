@@ -93,8 +93,8 @@ pub(crate) struct Exporter<'a> {
     /// distorted images are cut and strokes are outlined for their size under it.
     tile_placement: craft_geom::Affine,
     /// How many units of the page the cell of the tiling pattern being drawn shows each of its own
-    /// units as: the cell's stream starts without the transform the pattern is painted under. Less
-    /// where the canvas draws the pattern's tiles smaller
+    /// units as: the cell's stream starts without the transform the pattern is painted under. It
+    /// follows the size of the image the canvas draws the pattern's tiles as
     /// ([`vectorcraft_doc::PatternDef::drawn_share`]). 1 outside of patterns.
     cell_scale: f64,
     /// Brush definitions resolved as they are used.

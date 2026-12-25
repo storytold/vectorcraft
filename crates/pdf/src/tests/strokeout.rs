@@ -124,6 +124,40 @@ fn a_freeform_gradients_edge_is_sized_as_it_is_drawn() {
     }
 }
 
+/// The canvas rounds the scale it draws a pattern's tile at up to a power of two, so the edge of a
+/// freeform gradient in the tile has the colors of smaller cells than the gradient's size on the page
+/// asks for. The export has the canvas's colors.
+#[test]
+fn a_freeform_gradients_edge_in_a_tile_follows_the_scale_the_canvas_rounds_to() {
+    // The gradient's box is 40 units wide from x 8. At two pixels a point the canvas draws the tile at
+    // 4 pixels a unit, so the box is 64 cells wide, and the center of the first is halfway between the
+    // points. At the 3 pixels a unit the page asks for it would be 32 cells wide, the first centered on
+    // the red point.
+    let points = [(8.0, Color::rgb(0.0, 1.0, 0.0)), (8.625, Color::rgb(1.0, 0.0, 0.0))];
+    let mut g = GradientPaint::new(Gradient { kind: GradientKind::Freeform, ..Default::default() });
+    let points = points.map(|(x, c)| FreeformPoint::new(Point::new(x, 28.625), c));
+    g.freeform = Some(Freeform { points: points.to_vec(), ..Default::default() });
+    let mut st = StrokeLayer::new(Paint::Gradient(Box::new(g)), 8.0);
+    st.align = StrokeAlign::Outside;
+    let square = craft_geom::shapes::rectangle(Rect::new(12.0, 12.0, 44.0, 44.0));
+    let art = Node::path(NodeId(0), square, Appearance { items: vec![AppearanceItem::Stroke(st)], ..Default::default() });
+    let mut d = Document::new(100.0, 100.0);
+    let mut def = vectorcraft_doc::PatternDef::new("Tile", vec![std::sync::Arc::new(art)]);
+    def.tile = Rect::new(0.0, 0.0, 200.0, 200.0);
+    d.patterns.push(def);
+    let paint = Paint::Pattern { pattern: "Tile".into(), xf: craft_geom::Affine::scale(1.5) };
+    let page = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+    let mut n = Node::path(NodeId(0), page, Appearance::basic(paint, Paint::None, 0.0));
+    n.id = d.alloc_id();
+    let layer = d.default_layer().unwrap();
+    d.insert(Some(layer), 0, n).unwrap();
+    let back = import(&export(&d, &PdfOptions::default()).unwrap()).unwrap();
+    // In the stroke's outer band, past the box, two pixels a point.
+    let [want, got] = [&d, &back].map(|d| render_region(d, d.artboards[0].rect, 2.0).over_white(18, 86));
+    assert!(want[0] > 80 && want[1] > 80, "the canvas mixes both points there: {want:?}");
+    assert!((0..3).all(|i| got[i].abs_diff(want[i]) <= 24), "{got:?}, not {want:?}");
+}
+
 /// In a CMYK document the canvas draws a gradient of Lab points in larger cells, so its colors past
 /// the box come from farther in; an opacity mask's art keeps the smaller cells. The export has the
 /// canvas's colors for both.

@@ -204,8 +204,9 @@ pub(crate) struct Scene<'a> {
     /// Maps the space being drawn in into the document: the placements of the pattern tiles around
     /// the current object.
     placed: Affine,
-    /// The share of its size on the page at which the canvas draws the art of the pattern tiles
-    /// around the current object ([`vectorcraft_doc::PatternDef::drawn_share`]): 1 outside of tiles.
+    /// How large the canvas draws the image of the pattern tiles around the current object, as a
+    /// share of their size on the page ([`vectorcraft_doc::PatternDef::drawn_share`]): 1 outside of
+    /// tiles.
     drawn_share: f64,
     /// The format clips (EMF).
     clips: bool,

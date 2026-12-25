@@ -2037,6 +2037,35 @@ fn a_freeform_gradient_in_a_large_tile_has_the_edge_colors_of_the_canvas() {
     assert!(red.abs_diff(128) <= 24 && green.abs_diff(128) <= 24, "red {red}, green {green}");
 }
 
+/// The canvas rounds the scale it draws a tile at up to a power of two, so the edge of a freeform
+/// gradient in the tile has the colors of smaller cells than the gradient's size on the page asks
+/// for, and so has the image.
+#[test]
+fn a_freeform_gradient_in_a_tile_has_the_edge_colors_of_the_scale_the_canvas_rounds_to() {
+    use vectorcraft_color::{Freeform, FreeformPoint, GradientKind};
+    let mut g = GradientPaint::new(Gradient { kind: GradientKind::Freeform, ..Gradient::default() });
+    // The gradient's box is 40 units wide from x 8. The canvas draws the tile at 4 pixels a unit, so
+    // the box is 64 cells wide, and the center of the first is halfway between the points. At the 3
+    // pixels a unit the page asks for it would be 32 cells wide, the first centered on the red point.
+    let points = [(8.0, Color::rgb8(0, 255, 0)), (8.625, Color::rgb8(255, 0, 0))];
+    g.set_freeform(Freeform { points: points.map(|(x, c)| FreeformPoint::new(Point::new(x, 28.625), c)).to_vec(), ..Default::default() });
+    let mut art = path(shapes::rectangle(Rect::new(12.0, 12.0, 44.0, 44.0)), Paint::None, Paint::Gradient(Box::new(g)), 8.0);
+    art.appearance.stroke_mut().unwrap().align = vectorcraft_doc::StrokeAlign::Outside;
+    let mut def = PatternDef::new("rounded", vec![Arc::new(art)]);
+    def.tile = Rect::new(0.0, 0.0, 200.0, 200.0);
+    let paint = Paint::Pattern { pattern: "rounded".into(), xf: Affine::scale(1.5) };
+    let mut d = doc_with(100.0, 100.0, vec![path(shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), paint, Paint::None, 0.0)]);
+    d.patterns.push(def);
+    let ops = crate::scene::Scene::new(&d, d.artboards[0].rect, true).run().0;
+    let image = ops.iter().find_map(|o| if let crate::scene::Op::Image { image, xf, .. } = o { Some((image, xf)) } else { None });
+    let (image, xf) = image.expect("an image");
+    // In the stroke's outer band, past the box.
+    let at = xf.inverse() * Point::new(9.0, 43.0);
+    let at = (at.y as usize * image.width as usize + at.x as usize) * 4;
+    let [red, green] = [image.rgba[at], image.rgba[at + 1]];
+    assert!(red.abs_diff(128) <= 24 && green.abs_diff(128) <= 24, "red {red}, green {green}");
+}
+
 /// In a CMYK document the canvas draws a gradient of Lab points in larger cells, so its colors past
 /// the box come from farther in, and so do the image's. An RGB document keeps the smaller cells.
 #[test]

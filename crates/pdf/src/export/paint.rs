@@ -1128,9 +1128,8 @@ impl Exporter<'_> {
         // Points placed on each drawing mix the stops as they are, before they are separated.
         let field = freeform.then(|| {
             let mut points = g.freeform_on(b).into_owned();
-            // The canvas draws a pattern's tiles at their size on the page, whose units may be
-            // larger than a point, up to a longest side, and draws an opacity mask's art in screen
-            // colors.
+            // The canvas draws a pattern's tiles as an image sized from their size on the page, whose
+            // units may be larger than a point, and draws an opacity mask's art in screen colors.
             let scale = on_page.determinant().abs().sqrt() * self.cell_scale * self.page_unit;
             let cells = points.page_grid(b, scale, cmyk_doc && self.image_left_out.is_none());
             for p in &mut points.points {

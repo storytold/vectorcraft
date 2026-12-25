@@ -108,7 +108,9 @@ const MAX_CELLS: f64 = 256.0;
 /// (so zooming reuses grids), 8 to 256 cells along the longer side.
 pub fn grid_size(b: Rect, device: f64) -> (u16, u16) {
     let side = b.width().max(b.height());
-    let cells = 2f64.powf((device / CELL_PX).max(1.0).log2().ceil()).clamp(MIN_CELLS, MAX_CELLS);
+    // A power of two that comes out a little larger from the transforms `device` is measured through
+    // does not double the cells.
+    let cells = 2f64.powf((device / CELL_PX * (1.0 - 1e-6)).max(1.0).log2().ceil()).clamp(MIN_CELLS, MAX_CELLS);
     let along = |len: f64| (cells * len / side).ceil().clamp(2.0, MAX_CELLS) as u16;
     (along(b.width()), along(b.height()))
 }
@@ -656,6 +658,9 @@ mod tests {
         let [plain, large] = [1.0, 4.0].map(|scale| edge_cells(b, f.page_grid(b, scale, false)));
         assert!(b.contains_rect(large) && large.contains_rect(plain), "{plain:?} in {large:?}");
         assert!(large.x0 < plain.x0 && plain.x1 < large.x1, "{plain:?} in {large:?}");
+        // 64 points are 32 cells, also where the scale comes out a little above 1.
+        let b = Rect::new(0.0, 0.0, 64.0, 64.0);
+        assert_eq!([1.0, 1.0 + 1e-8, 1.01].map(|scale| f.page_grid(b, scale, false)), [(32, 32), (32, 32), (64, 64)]);
     }
 
     /// Lab points drawn in inks take a coarser grid, so their edge colors come from farther in:

@@ -494,8 +494,8 @@ pub(crate) struct Scene<'a> {
     /// numbers, outlines, and the images and steps of a gradient are as fine as their size on the
     /// page asks for.
     placed: Affine,
-    /// The share of its size on the page at which the canvas draws the art of the pattern tiles
-    /// being drawn ([`PatternDef::drawn_share`]): 1 outside of tiles.
+    /// How large the canvas draws the image of the pattern tiles being drawn, as a share of their
+    /// size on the page ([`PatternDef::drawn_share`]): 1 outside of tiles.
     drawn_share: f64,
     /// RGB and Lab colours are written as CMYK.
     cmyk: bool,
