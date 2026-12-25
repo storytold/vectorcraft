@@ -335,6 +335,38 @@ fn the_rasterize_effect_keeps_the_path_and_expands_to_the_image_object_rasterize
     }
 }
 
+/// Art a rounding error wider and taller than whole pixels gets no pixel more for it, in the image
+/// that the canvas draws, in the one Expand Appearance makes, in that of Object › Rasterize and in the
+/// size counted for it.
+#[test]
+fn every_image_of_the_rasterize_effect_leaves_out_a_rounding_error() {
+    for (past, size) in [(1e-8, (40, 30)), (0.01, (41, 31))] {
+        let art = || {
+            let mut s = session();
+            let r = id(&s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 40.0 + past, "height": 30.0 + past})).unwrap());
+            s.execute("paint.setStroke", &json!({"none": true, "ids": [r.0]})).unwrap();
+            (s, r)
+        };
+        let (mut s, r) = art();
+        let made = id(&s.execute("object.rasterize", &json!({"ids": [r.0], "ppi": 72})).unwrap());
+        let d = &s.doc().unwrap().doc;
+        let (w, h, ..) = rasterized(d, d.node(made).unwrap());
+        assert_eq!((w, h), size, "{past} past: Object › Rasterize");
+        let (mut s, r) = art();
+        let params = json!({"useDocumentResolution": false, "resolution": 72, "background": "white"});
+        s.execute("effect.apply", &json!({"effect": "rasterize", "params": params, "ids": [r.0]})).unwrap();
+        let d = s.doc().unwrap().doc.clone();
+        let n = d.node(r).unwrap();
+        assert_eq!(crate::cmd::rasterfx::raster_pixels(&d, n, false, true), u64::from(size.0 * size.1), "{past} past: the size counted");
+        let shown = vectorcraft_render::drawn_bounds(&d, n).unwrap();
+        assert!((shown.width() - f64::from(size.0)).abs() < 1e-6 && (shown.height() - f64::from(size.1)).abs() < 1e-6, "{past} past: {shown:?}");
+        s.execute("effect.expandAppearance", &json!({"ids": [r.0]})).unwrap();
+        let expanded = &s.doc().unwrap().doc;
+        let (w, h, ..) = rasterized(expanded, expanded.node(r).unwrap());
+        assert_eq!((w, h), size, "{past} past: Expand Appearance");
+    }
+}
+
 #[test]
 fn the_rasterize_effect_follows_edits_to_the_path() {
     let mut s = session();
@@ -586,6 +618,42 @@ fn a_long_list_of_placed_images_exports_one_image() {
         // The rectangle and its stroke, over 50..91 by 49.75..80.75 pt, moved by `n` pt.
         let x = 50.0 + n as f64;
         assert!((b.x0 - x).abs() < 1.5 && (b.y0 - 49.75).abs() < 1.5 && (b.x1 - x - 41.0).abs() < 1.5, "{n}: {b:?}");
+    }
+}
+
+/// A Rasterize effect after the Transform effect that places the image of an earlier one exports as
+/// the image Object › Rasterize makes of the object without it: at its own resolution, not at the
+/// finer one of the earlier effect. A Transform effect after it moves that image.
+#[test]
+fn a_rasterize_after_a_placed_image_exports_at_its_own_resolution() {
+    let raster = |ppi: u32| json!({"useDocumentResolution": false, "resolution": ppi, "background": "white"});
+    let object = |effects: &[(&str, Value)]| {
+        let mut s = session();
+        let r = red_rectangle(&mut s);
+        for (effect, params) in effects {
+            s.execute("effect.apply", &json!({"effect": effect, "params": params, "ids": [r.0]})).unwrap();
+        }
+        s
+    };
+    let placed = [("rasterize", raster(150)), ("distort.transform", json!({"rotate": 30}))];
+    let mut s = object(&placed);
+    s.execute("object.rasterize", &json!({"ppi": 36, "background": "white"})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    let (w, h, xf, png, _) = rasterized(d, &d.layers[0].children().unwrap()[0]);
+
+    for moved in [0.0, 20.0] {
+        let mut list = placed.to_vec();
+        list.push(("rasterize", raster(36)));
+        if moved > 0.0 {
+            list.push(("distort.transform", json!({"moveH": moved})));
+        }
+        let flat = crate::flatten_raster_effects(&object(&list).doc().unwrap().doc).unwrap();
+        let (w2, h2, xf2, png2, _) = rasterized(&flat, &flat.layers[0].children().unwrap()[0]);
+        assert_eq!((w2, h2), (w, h), "moved by {moved}");
+        assert!(png2 == png, "the same pixels, moved by {moved}");
+        let want = craft_geom::Affine::translate((moved, 0.0)) * xf;
+        let near = xf2.as_coeffs().iter().zip(want.as_coeffs()).all(|(a, b)| (a - b).abs() < 1e-6);
+        assert!(near, "{xf2:?} {want:?}");
     }
 }
 

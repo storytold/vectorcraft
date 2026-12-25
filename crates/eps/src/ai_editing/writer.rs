@@ -69,12 +69,12 @@ pub(super) use images::PAYLOAD;
 #[cfg(test)]
 pub(super) use images::{
     COLORIZED, COLORIZED_LINKS, COLORIZED_OVERPRINT, IMAGE_DATA, IMAGE_DATA_LIMIT, IMAGE_DEPTH, IMAGES, LAST_SAMPLES_ONLY, LINKS_EMBEDDED,
-    LINKS_EMBEDDED_14, SAMPLE_LIMITS, SAMPLE_READS, SAMPLES_KEPT, file_name_start,
+    LINKS_EMBEDDED_OLDER, SAMPLE_LIMITS, SAMPLE_READS, SAMPLES_KEPT, file_name_start,
 };
 #[cfg(test)]
 pub(super) use paints::{
     GRADIENT_COMPARISONS, GRADIENT_DITHER, GRADIENT_HUE, GRADIENT_PERCEPTUAL, GRADIENT_SHAPES, GRADIENTS, GRADIENTS_UNDONE, MAX_NAME,
-    SCANNED_DEFINITIONS, STOP_LINKS, SWATCH_PLACEMENT, free_gradient_name, written_name,
+    MAX_TILE_CHECKS, SCANNED_DEFINITIONS, STOP_LINKS, SWATCH_PLACEMENT, TILE_CHECK_LIMIT, free_gradient_name, written_name,
 };
 #[cfg(test)]
 pub(super) use styles::EARLIER_WARPS;
@@ -92,9 +92,9 @@ pub(super) use variables::{ACTIVE, BINDINGS, LIMITS, VALUES};
 /// [`vectorcraft_doc::MAX_DEPTH`].
 pub(super) const MAX_NEST: u32 = 8;
 
+pub(super) const TYPE: &str = "threaded type in opacity masks and type there with attributes the editing data doesn't hold, type in the opacity masks of symbols' art, type in pattern tiles, large-canvas symbols and art cut to a clipping object, mirrored type, area type and type on a path that is turned or unevenly scaled or whose frame or path has several parts, area type in an open frame, type on an open path whose ends meet, area type whose text wrap cannot be preserved from the saved objects, type of only white space, threads of type on a path, threads whose frames differ in orientation or hold a frame written as outlines, type of sizes past what the reader reads, stories past what the reader reads (1,048,576 bytes a story, 16,777,216 bytes in all, and the size of text document it reads), type painted with a pattern that can't be written as a pattern, type with inline graphics, ruby or gradient paint, and type with fills, strokes or effects of the object's own that is in perspective, a thread, a graph, an envelope, an opacity mask, a symbol or on a large canvas, or whose fills, strokes or effects an art style doesn't hold (gradients, patterns, brushes, dashes aligned to corners and Warps among them), or that has attributes the editing data leaves out (underlines and a painted type path among them), is written as its outlines in the editing data for other apps";
 pub(super) const PATTERNS: &str = "pattern fills in another pattern's tile or in a large canvas's symbol, pattern fills nested more than 8 deep, and pattern fills whose tiles aren't a grid or whose art reaches past the tile when one repeat of them is empty, holds more than 20,000 objects or nests too deep, are written as their tiles cut to the shape in the editing data for other apps";
 pub(super) const PATTERN_FOLDED: &str = "patterns whose tiles aren't a grid or whose art reaches past the tile are written as one repeat of their tiles, cut at its edge, in the editing data for other apps";
-pub(super) const TYPE: &str = "type in opacity masks, pattern tiles, large-canvas symbols and art cut to a clipping object, mirrored type, area type and type on a path that is turned or unevenly scaled or whose frame or path has several parts, area type in an open frame, type on an open path whose ends meet, area type whose text wrap cannot be preserved from the saved objects, type of only white space, threads of type on a path, threads whose frames differ in orientation or hold a frame written as outlines, type of sizes past what the reader reads, stories past what the reader reads (1,048,576 bytes a story, 16,777,216 bytes in all, and the size of text document it reads), type painted with a pattern that can't be written as a pattern, type with inline graphics, ruby or gradient paint, and type with fills, strokes or effects of the object's own that is in perspective, a thread, a graph, an envelope, a symbol or on a large canvas, or whose fills, strokes or effects an art style doesn't hold (gradients, patterns, brushes, dashes aligned to corners and Warps among them), or that has attributes the editing data leaves out (underlines and a painted type path among them), is written as its outlines in the editing data for other apps";
 pub(super) const PATTERN_TILES: &str = "pattern fills with more tiles than a fill places are written filled gray in the editing data for other apps";
 pub(super) const PATTERN_PLACEMENT: &str =
     "pattern fills and strokes whose placement cannot be read are written gray in the editing data for other apps";
@@ -200,6 +200,7 @@ struct Charges {
     copied_anchors: usize,
     kept_copied_anchors: usize,
     left_out: usize,
+    replaced: usize,
     left_out_anchors: usize,
     missing_anchors: usize,
     /// [`Writer::depth_refusals`].
@@ -208,6 +209,19 @@ struct Charges {
     /// definitions written.
     links: usize,
     kept_links: usize,
+    /// The same for the objects written with a brush on their stroke.
+    brushed: usize,
+    kept_brushed: usize,
+    /// The reader's work comparing the colors of brushed paths ([`brushes::Brushes::compared`]), and
+    /// that for the paths in the definitions written.
+    compared: usize,
+    kept_compared: usize,
+    /// The reader's checks left ([`Writer::checks_left`]), and those the definitions written took.
+    checks_left: usize,
+    kept_checks: usize,
+    /// The images written without their Warp for lack of a check, and those in the definitions written.
+    drawn_warps: usize,
+    kept_drawn_warps: usize,
     /// [`Writer::painted`], and the Repeaters written without their distortion with those of them in
     /// the definitions written.
     painted: usize,
@@ -236,8 +250,8 @@ pub(super) struct Writer<'a> {
     doc: &'a Document,
     /// The document → art space.
     to_art: Affine,
-    /// The data is version 14's ([`super::AiVersion::V14`]).
-    pub(super) v14: bool,
+    /// Which `.ai` files' form the data takes.
+    pub(super) version: super::AiVersion,
     cms: Arc<Cms>,
     /// Reduction applied to the document canvas; definitions keep their coordinate spaces.
     pub(super) mask_canvas_scale: f64,
@@ -318,9 +332,12 @@ pub(super) struct Writer<'a> {
     /// [`Self::max_copied_anchors`] alone.
     left_out: usize,
     left_out_anchors: usize,
-    /// How many times art was left out for [`Self::max_copied_anchors`], without the art of
-    /// definitions, live blends and live envelopes that something else is written in place of
-    /// ([`Self::replaced_since`]): the art missing from the copies written ([`Self::copy_whole`]).
+    /// How many of the times in [`Self::left_out`] were in definitions, live blends, live envelopes
+    /// or objects with their art style ([`styles::Styling::Cut`]) that something else is written in
+    /// place of ([`Self::replaced_since`]).
+    replaced: usize,
+    /// How many times art was left out for [`Self::max_copied_anchors`], without those that count in
+    /// [`Self::replaced`]: the art missing from the copies written ([`Self::copy_whole`]).
     missing_anchors: usize,
     /// How many times a symbol wasn't defined because [`MAX_NEST`] others were being defined, or
     /// because it fell short for that ([`Self::still_short`]).
@@ -332,6 +349,16 @@ pub(super) struct Writer<'a> {
     definition_symbol_nodes: u64,
     /// The objects in those definitions written with the graphic style they are linked to.
     definition_links: usize,
+    /// The objects in those definitions written with a brush on their stroke.
+    definition_brushed: usize,
+    /// The reader's work comparing the colors of the brushed paths in those definitions.
+    definition_compared: usize,
+    /// The reader's checks the art in those definitions takes ([`Self::checks_left`]).
+    definition_checks: usize,
+    /// How many images with a Warp were written as their drawn look with no check left
+    /// ([`Self::check_left`]), and how many of them are in those definitions.
+    drawn_warps: usize,
+    definition_drawn_warps: usize,
     /// The Repeaters in those definitions written without their distortion ([`Self::undistorted`]).
     definition_undistorted: usize,
     /// The mesh patches and piece stops of the gradients in those definitions
@@ -375,7 +402,8 @@ pub(super) struct Writer<'a> {
     /// art being written is in.
     hidden: u32,
     /// The `hidden` and `nest` values at which the objects of the opacity mask's art being written
-    /// are written: objects there may be written with their art styles.
+    /// are written: objects there may be written with their art styles, and type in it or in its
+    /// groups as type ([`Self::text`]).
     mask_level: Option<(u32, u32)>,
     /// The envelope contents currently being written ([`Self::envelope`]). Its level allows text
     /// objects to keep their type, and only the direct member can keep a text-variable binding.
@@ -432,6 +460,13 @@ pub(super) struct Writer<'a> {
     /// The document symbols are defined from: on a large canvas, the document at its own size
     /// (symbols' art is in its own space, which the canvas's scale doesn't change).
     pub(super) symbol_doc: &'a Document,
+    /// The art of a symbol of the document holds type ([`Self::define_mask_symbols`]).
+    typed_symbols: bool,
+    /// What the art of each symbol that is an inline graphic places ([`Self::define_placed_symbols`]).
+    inline_symbols: HashMap<&'a str, symbols::PlacedSymbols<'a>>,
+    /// What the document's brushes and placed documents draw, once worked out
+    /// ([`Self::resource_symbols`]).
+    resource_symbols: Option<Arc<symbols::ResourceSymbols<'a>>>,
     /// A symbol's art is being written ([`Self::define_symbol`]).
     in_symbol: bool,
     /// The document → the space an instance's `RTransformMatrix` takes its symbol's art to: art
@@ -611,7 +646,7 @@ impl<'a> Writer<'a> {
             template_settings: false,
             doc,
             to_art,
-            v14: false,
+            version: super::AiVersion::Current,
             mask_canvas_scale: 1.0,
             expanded_mask_art: false,
             pattern_mask_art: false,
@@ -666,6 +701,9 @@ impl<'a> Writer<'a> {
             symbol_nodes: 0,
             symbols_live: true,
             symbol_doc: doc,
+            typed_symbols: doc.symbols.iter().any(|s| holds_text(&s.art)),
+            inline_symbols: HashMap::new(),
+            resource_symbols: None,
             in_symbol: false,
             instance_space: to_art,
             symbol_defs: vec![],
@@ -725,10 +763,16 @@ impl<'a> Writer<'a> {
             short_patterns: HashMap::new(),
             left_out: 0,
             left_out_anchors: 0,
+            replaced: 0,
             missing_anchors: 0,
             depth_refusals: 0,
             definition_objects: 0,
             definition_links: 0,
+            definition_brushed: 0,
+            definition_compared: 0,
+            definition_checks: 0,
+            drawn_warps: 0,
+            definition_drawn_warps: 0,
             definition_undistorted: 0,
             definition_symbol_nodes: 0,
             definition_freeform_patches: 0,
@@ -784,6 +828,25 @@ impl<'a> Writer<'a> {
         true
     }
 
+    /// Group `n` of drawn art with its own fills and strokes as art among its members
+    /// ([`vectorcraft_effects::evaluate_container`]), as baking makes them for the document's own
+    /// groups: a step of a blend can have such paint when no key does. `None` for other objects and
+    /// art, and, with a warning, when the group and that paint do not fit within the object limit:
+    /// the group is then written without it. The objects count when they are written
+    /// ([`Self::take_objects`]).
+    fn drawn_group(&mut self, n: &Node) -> Option<Node> {
+        if self.drawn == 0 || !vectorcraft_effects::has_plain_group_paint(n) || !self.has_room(1) {
+            return None;
+        }
+        let paint = own_paint_objects(self.doc, n);
+        if !self.has_room(paint.saturating_add(1)) {
+            self.warn(OBJECT_LIMIT);
+            self.left_out += 1;
+            return None;
+        }
+        vectorcraft_effects::evaluate_container(Some(self.doc), n)
+    }
+
     /// Start a group with `op` (`u`, or `q` for a clipping group), counted as one object
     /// ([`Self::take_objects`]). False, writing nothing, when there is no room for it.
     fn open_group(&mut self, op: &str) -> bool {
@@ -820,11 +883,20 @@ impl<'a> Writer<'a> {
             copied_anchors: self.copied_anchors,
             kept_copied_anchors: self.definition_copied_anchors,
             left_out: self.left_out,
+            replaced: self.replaced,
             left_out_anchors: self.left_out_anchors,
             missing_anchors: self.missing_anchors,
             depth_refusals: self.depth_refusals,
             links: self.styles.links_written,
             kept_links: self.definition_links,
+            brushed: self.brush_set.live_written,
+            kept_brushed: self.definition_brushed,
+            compared: self.brush_set.compared(),
+            kept_compared: self.definition_compared,
+            checks_left: self.checks_left,
+            kept_checks: self.definition_checks,
+            drawn_warps: self.drawn_warps,
+            kept_drawn_warps: self.definition_drawn_warps,
             painted: self.painted,
             undistorted: self.undistorted,
             kept_undistorted: self.definition_undistorted,
@@ -841,6 +913,11 @@ impl<'a> Writer<'a> {
         self.left_out != c.left_out
     }
 
+    /// The same for art that nothing else is written in place of ([`Self::replaced`]).
+    fn art_left_out_since(&self, c: Charges) -> bool {
+        self.left_out - c.left_out != self.replaced - c.replaced
+    }
+
     /// A definition that started at `c` is written: what was charged since stays charged when the
     /// art that first used it is given back ([`Self::give_back`]).
     fn keep_since(&mut self, c: Charges) {
@@ -848,6 +925,10 @@ impl<'a> Writer<'a> {
         self.definition_symbol_nodes = c.kept_symbol_nodes + (self.symbol_nodes - c.symbol_nodes);
         self.definition_copied_anchors = c.kept_copied_anchors + (self.copied_anchors - c.copied_anchors);
         self.definition_links = c.kept_links + (self.styles.links_written - c.links);
+        self.definition_brushed = c.kept_brushed + (self.brush_set.live_written - c.brushed);
+        self.definition_compared = c.kept_compared + (self.brush_set.compared() - c.compared);
+        self.definition_checks = c.kept_checks + (c.checks_left - self.checks_left);
+        self.definition_drawn_warps = c.kept_drawn_warps + (self.drawn_warps - c.drawn_warps);
         self.definition_undistorted = c.kept_undistorted + (self.undistorted - c.undistorted);
         self.definition_freeform_patches = c.kept_freeform_patches + (c.freeform_patches - self.freeform_patches);
         self.definition_piece_stops = c.kept_piece_stops + (c.piece_stops - self.piece_stops);
@@ -857,17 +938,26 @@ impl<'a> Writer<'a> {
 
     /// Art written since `c` as `lines` is not used: the objects, symbol art and anchors of copies
     /// charged since, the mesh patches and piece stops its gradients used, the objects counted as
-    /// written with their graphic style, and the document's own meshes ([`Self::own_meshes`]) are given
-    /// back, except those of the definitions written since, and the images `lines` marks are emptied
-    /// (the others keep their indices) and no longer count in [`Self::payload_bytes`]. An image whose
-    /// whole copies are all among them is no longer written whole ([`Self::whole_images`]), nor one
-    /// whose previews are as a placed file ([`Self::placed_images`]). The warning of
-    /// [`Self::note_undistorted`] goes when no Repeater it is about is left.
+    /// written with their graphic style or a brush, the reader's work comparing the colors of brushed
+    /// paths ([`Self::compare_back`]) and its checks ([`Self::checks_left`]), and the document's own
+    /// meshes ([`Self::own_meshes`]) are given back, except those of the definitions written since,
+    /// and the images `lines` marks are emptied (the others keep their indices) and no longer count
+    /// in [`Self::payload_bytes`]. An image whose whole copies are all among them is no longer
+    /// written whole ([`Self::whole_images`]), nor one whose previews are as a placed file
+    /// ([`Self::placed_images`]). The warnings of [`Self::note_undistorted`] and
+    /// [`Self::check_left`] go when no Repeater or image they are about is left.
     fn give_back(&mut self, c: Charges, lines: &str) {
         self.objects = c.objects + (self.definition_objects - c.kept_objects);
         self.symbol_nodes = c.symbol_nodes + (self.definition_symbol_nodes - c.kept_symbol_nodes);
         self.copied_anchors = c.copied_anchors + (self.definition_copied_anchors - c.kept_copied_anchors);
         self.styles.links_written = c.links + (self.definition_links - c.kept_links);
+        self.brush_set.live_written = c.brushed + (self.definition_brushed - c.kept_brushed);
+        self.compare_back(c);
+        self.checks_left = c.checks_left - (self.definition_checks - c.kept_checks);
+        self.drawn_warps = c.drawn_warps + (self.definition_drawn_warps - c.kept_drawn_warps);
+        if self.drawn_warps == 0 {
+            self.warnings.retain(|w| w != styles::WARPED_IMAGES);
+        }
         self.undistorted = c.undistorted + (self.definition_undistorted - c.kept_undistorted);
         self.freeform_patches = c.freeform_patches - (self.definition_freeform_patches - c.kept_freeform_patches);
         self.piece_stops = c.piece_stops - (self.definition_piece_stops - c.kept_piece_stops);
@@ -916,6 +1006,25 @@ impl<'a> Writer<'a> {
         }
     }
 
+    /// Give back the reader's work comparing the colors of the brushed paths checked since `c`, except
+    /// those of the definitions written since.
+    fn compare_back(&mut self, c: Charges) {
+        self.brush_set.compare_back(c.compared + (self.definition_compared - c.kept_compared));
+    }
+
+    /// Take back the warnings after the first `before`, whose art is written again another way. Those
+    /// of [`Self::check_left`] and [`Self::note_undistorted`] stay while an image or a Repeater they
+    /// are about does, as one in a definition written since.
+    fn warnings_back(&mut self, before: usize) {
+        self.warnings.truncate(before);
+        if self.drawn_warps > 0 {
+            self.warn(styles::WARPED_IMAGES);
+        }
+        if self.undistorted > 0 {
+            self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
+        }
+    }
+
     /// Report a Repeater written without its distortion when some of its copies were written, after
     /// the first `painted` objects ([`Self::painted`]): past the object limit none of them are, or
     /// only the groups they are in. [`Self::give_back`] takes the report back together with the
@@ -940,9 +1049,9 @@ impl<'a> Writer<'a> {
         self.body.push('\n');
     }
 
-    /// The `0 Ae` line before a blend's parts, which version 14 data doesn't have.
+    /// The `0 Ae` line before a blend's parts, which an older version's data doesn't have.
     fn blend_state(&mut self) {
-        if !self.v14 {
+        if self.version.number().is_none() {
             self.line("0 Ae");
         }
     }
@@ -1182,6 +1291,8 @@ impl<'a> Writer<'a> {
         if n.is_ruler_guide() {
             return;
         }
+        let painted = self.drawn_group(n);
+        let n = painted.as_ref().unwrap_or(n);
         if self.in_symbol {
             self.wrote_fixed |= symbols::redrawn(n);
         }
@@ -1644,17 +1755,90 @@ impl<'a> Writer<'a> {
         art
     }
 
+    /// Writes the definitions of the symbols that `art`, a mask's or an object written with an art
+    /// style, asks for ([`symbols::asked_symbols`]), when it, a symbol or a brush has type. They outlive
+    /// a mask or an object that is left out, so they are written before the stories of its type, which
+    /// go with it ([`Self::mask`]).
+    fn define_mask_symbols(&mut self, art: &Node) {
+        if self.typed_symbols || holds_text(art) || self.resource_symbols().typed {
+            self.define_asked_symbols(art);
+        }
+    }
+
+    /// Writes the definitions of the symbols that `art`, a mask's or an envelope, asks for
+    /// ([`symbols::asked_symbols`]), before the marks of what may be left out. One that doesn't fit
+    /// leaves no art out yet: writing an instance of it counts it ([`Self::still_short`]).
+    fn define_asked_symbols(&mut self, art: &Node) {
+        // The art of a pattern's tile, and of a large canvas's layers, holds no live instances. A
+        // symbol's definition has written those of the symbols in its art already.
+        if self.in_symbol || !self.symbols_live || !self.defining.is_empty() {
+            return;
+        }
+        let charges = self.charges();
+        self.define_placed_symbols(art);
+        self.forget_left_out(charges);
+    }
+
+    /// Writes the definitions of every symbol that `art` places, those that its brushes, inline graphics
+    /// and placed documents place included, before art that may be left out around them.
+    fn define_placed_symbols(&mut self, art: &Node) {
+        let resources = self.resource_symbols();
+        let mut inline = std::mem::take(&mut self.inline_symbols);
+        let asked = symbols::asked_symbols(self.symbol_doc, art, &resources, &mut inline);
+        self.inline_symbols = inline;
+        for symbol in asked {
+            self.define_symbol(symbol);
+        }
+    }
+
+    /// What the document's brushes and placed documents draw, worked out once. Empty for a document
+    /// without symbols.
+    fn resource_symbols(&mut self) -> Arc<symbols::ResourceSymbols<'a>> {
+        if let Some(known) = &self.resource_symbols {
+            return known.clone();
+        }
+        let doc = self.symbol_doc;
+        let names: HashSet<&'a str> = doc.symbols.iter().map(|s| s.name.as_str()).collect();
+        let mut found = symbols::ResourceSymbols::default();
+        // A brush's art is looked through without its own strokes' brushes, which it isn't drawn with.
+        let no_brushes = symbols::ResourceSymbols { doc: Some(self.doc), names: names.clone(), ..Default::default() };
+        if !names.is_empty() {
+            let library = self.brushes.take().unwrap_or_else(|| vectorcraft_brush::library(self.doc));
+            let mut known = vectorcraft_brush::Known::new();
+            let mut drawn = |symbol: &str| names.get(symbol).copied().filter(|s| !vectorcraft_brush::draws_brushed(doc, (false, *s), &mut known));
+            for brush in &library {
+                let mut placed = symbols::PlacedSymbols::default();
+                for art in brush.art() {
+                    found.typed |= holds_text(art);
+                    let own = symbols::PlacedSymbols::of(art, &no_brushes);
+                    placed.asked.extend(own.asked.into_iter().filter_map(&mut drawn));
+                    placed.drawn.extend(own.drawn.into_iter().filter_map(&mut drawn));
+                }
+                if !placed.asked.is_empty() || !placed.drawn.is_empty() {
+                    found.brushes.entry(brush.name.clone()).or_insert(placed);
+                }
+            }
+            self.brushes = Some(library);
+        }
+        (found.doc, found.names) = (Some(self.doc), names);
+        self.resource_symbols.insert(Arc::new(found)).clone()
+    }
+
     /// An opacity mask, as an entry of its object's dictionary: `/Mask :`, `X=`, its art on `%_`
     /// lines (from the state a dictionary's art starts in: unlocked, shown, opaque), `X+`, `(Art) ,`,
     /// its options as the `/Bool` entries `Clipping`, `Inverted`, `Disabled` and `Linked`, and
     /// `; (AI9_Mask) ,`. The art is in document coordinates, as the object's is. False, writing
     /// nothing, when some of the art is left out for the object limit ([`Self::take_objects`]): a
-    /// mask without all its art would change what it shows.
+    /// mask without all its art would change what it shows. A pattern or symbol without room for its
+    /// definition, or an object cut with its art style ([`styles::Styling::Cut`]), leaves none out by
+    /// itself: it is written another way ([`Self::replaced_since`]).
     fn mask(&mut self, m: &OpacityMask) -> bool {
+        self.define_mask_symbols(&m.art);
         let outer = std::mem::take(&mut self.body);
         let (state, gs, clip) = (self.state, self.gs, self.clip.take());
         let shown_by = std::mem::take(&mut self.shown);
         let (charges, bound, assets) = (self.charges(), self.bound.len(), self.asset_order.len());
+        let (texts, typed) = (self.texts.written(), self.typed_definitions);
         (self.state, self.gs) = (Some((false, false)), Some(Xy::OPAQUE));
         // The canvas draws the art's root even when it is hidden, and the reader puts a hidden object
         // in a group that doesn't draw it, so a hidden root is written shown.
@@ -1699,11 +1883,12 @@ impl<'a> Writer<'a> {
         self.nest -= 1;
         let lines = std::mem::replace(&mut self.body, outer);
         self.shown = shown_by;
-        if self.left_out_since(charges) {
-            // The art isn't written, nor are the variable bindings of its objects.
+        if self.art_left_out_since(charges) {
+            // The art isn't written, nor are the variable bindings of its objects or its type's stories.
             self.give_back(charges, &lines);
             self.bound.truncate(bound);
             self.assets_back(assets);
+            self.texts_back(texts, typed);
             (self.state, self.gs, self.clip, self.block_end) = (state, gs, clip, usize::MAX);
             // Without its style ([`Self::with_applied_style`]) the group may fit as its members,
             // which take one object less than the group.
@@ -2360,11 +2545,12 @@ impl<'a> Writer<'a> {
     }
 
     /// Type `n`: a text object stub naming its story in the text document ([`texts`]) when the
-    /// text document can hold it, on the layers, in an envelope's contents or in a live blend's key
-    /// objects, outside opacity masks, pattern tiles, envelopes in symbols' art and art cut to a
-    /// clipping object; else its outlines ([`Self::outlined_text`]). A frame of threaded area type
-    /// names the story of its thread, which its first frame holds. In a drawn look, type is its
-    /// outlines: the type itself follows the look ([`Self::styled_object`]).
+    /// text document can hold it, on the layers, in the opacity masks of their objects, in an
+    /// envelope's contents or in a live blend's key objects, outside pattern tiles, envelopes and
+    /// opacity masks in symbols' art, opacity masks in envelopes' art and art cut to a clipping
+    /// object; else its outlines ([`Self::outlined_text`]). A frame of threaded area type names the
+    /// story of its thread, which its first frame holds. In a drawn look, type is its outlines: the
+    /// type itself follows the look ([`Self::styled_object`]).
     fn text(&mut self, n: &Node, xy: Xy) {
         let NodeKind::Text(t) = &n.kind else { return };
         if self.in_look {
@@ -2379,11 +2565,19 @@ impl<'a> Writer<'a> {
         // A symbol definition is read as self-contained, single-frame stories.
         let thread = if self.in_symbol { None } else { self.thread_of(n.id) };
         let contents = self.contents_level.filter(|contents| contents.level == (self.hidden, self.nest));
+        // The reader fills the type of the masks on the layers' objects, each text object a story of
+        // its own. It leaves out a symbol whose masks hold type, and compares an envelope with its
+        // drawn art before the type in the masks of its contents is made: with outlines there, the
+        // envelope is written as its art ([`Self::envelope`]).
+        let in_mask = self.mask_level.is_some_and(|(hidden, _)| hidden == self.hidden)
+            && !self.in_symbol
+            && self.defining.is_empty()
+            && self.contents_level.is_none();
         // Type that can't be a stub is written as its outlines, which count their own objects. The
         // reader doesn't open a symbol whose art holds an envelope of type: such type is written as
         // its outlines, which writes the envelope as its art.
         let blend_key = self.blend_level == Some((self.hidden, self.nest));
-        if (self.hidden > 0 && contents.is_none() && !blend_key)
+        if (self.hidden > 0 && contents.is_none() && !blend_key && !(in_mask && thread.is_none()))
             || self.clip.is_some()
             || (self.in_symbol && (!self.symbols_live || contents.is_some()))
             || (thread.is_none() && !(texts::holds(n, &unfitted, wrap_held) && self.texts.has_room(t)))
@@ -2434,8 +2628,12 @@ impl<'a> Writer<'a> {
             }
             held
         });
+        // Type whose attributes the text document can't all hold (a painted frame, say) would change
+        // what its mask shows.
         let placed = if !held {
             None
+        } else if in_mask {
+            self.texts.add_whole(t, self.canvas).map(|story| ((story, 0), false))
         } else if let Some(thread) = thread {
             // A thread is checked for what it loses, in every frame, when its story is written.
             let placed = self.texts.thread(doc, thread, n.id, self.canvas, &|id| !cut_to_clipping_object(doc, id), &self.wraps_held);
@@ -2462,7 +2660,7 @@ impl<'a> Writer<'a> {
         // The stub takes the transparency set before it, as a path does. Its isolation and knockout
         // are read only from a state block after it, as a group's are.
         self.set_object_xy(xy.object());
-        texts::stub(&mut self.body, story, frame, t, self.to_art, !self.v14);
+        texts::stub(&mut self.body, story, frame, t, self.to_art, self.version.holds(15));
         if xy.isolate || xy.knockout != Knockout::Neutral {
             self.state_block(xy);
         }
@@ -2764,6 +2962,14 @@ impl<'a> Writer<'a> {
     }
 }
 
+/// Is `art`, an object in it or one in its opacity masks type, or a placed document, whose art may hold
+/// type?
+fn holds_text(art: &Node) -> bool {
+    let mut found = false;
+    vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| found |= matches!(n.kind, NodeKind::Text(_) | NodeKind::PlacedDocument(_)));
+    found
+}
+
 /// `n`'s geometric bounds, when they are finite.
 fn finite_bounds(n: &Node) -> Option<craft_geom::Rect> {
     n.geometric_bounds().filter(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite()))
@@ -2826,6 +3032,22 @@ fn object_count(subpaths: usize) -> usize {
         1 => 1,
         n => n + 1,
     }
+}
+
+/// The objects that group `n`'s own fills and strokes
+/// ([`vectorcraft_effects::has_plain_group_paint`]) are written as, at least: for each that paints,
+/// the shapes of `n`'s members ([`object_count`]), in a group when there are several.
+fn own_paint_objects(doc: &Document, n: &Node) -> usize {
+    let shapes = vectorcraft_effects::member_shapes(Some(doc), n);
+    let count = |p: &PathData| object_count(p.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count());
+    let each = shapes.iter().map(|(p, _)| count(p)).fold(usize::from(shapes.len() > 1), usize::saturating_add);
+    n.appearance.items.iter().filter(|i| vectorcraft_effects::paints(i)).count().saturating_mul(each)
+}
+
+/// [`own_paint_objects`] of `n` and of the groups in it.
+fn paint_objects_in(doc: &Document, n: &Node) -> usize {
+    let own = if vectorcraft_effects::has_plain_group_paint(n) { own_paint_objects(doc, n) } else { 0 };
+    n.children().into_iter().flatten().map(|c| paint_objects_in(doc, c)).fold(own, usize::saturating_add)
 }
 
 /// The objects the reader counts for clipping path `subpaths` (those with points) painted with

@@ -499,11 +499,15 @@ impl Frame<'_> {
     /// The frame that sets `paint` of a fill or stroke composited with `blend`. Only pattern paints
     /// draw editor marks (those in their tiles, or the placeholder of a missing pattern).
     pub(crate) fn paint_frame(&self, paint: &Paint, blend: Blend) -> Cow<'_, Self> {
-        let follows_marks = self.blended_editor_marks.is_some() || self.neutral_editor_marks || self.editor_probe.is_some();
-        if blend == Blend::Normal || !follows_marks || !matches!(paint, Paint::Pattern { .. }) {
+        if blend == Blend::Normal || !self.follows_marks() || !matches!(paint, Paint::Pattern { .. }) {
             return Cow::Borrowed(self);
         }
         Cow::Owned(self.blended(blend))
+    }
+
+    /// Whether what this frame draws for editor marks depends on the blend modes around them.
+    pub(crate) fn follows_marks(&self) -> bool {
+        self.blended_editor_marks.is_some() || self.neutral_editor_marks || self.editor_probe.is_some()
     }
 
     /// Whether a fill or stroke of `paint` composited with `blend` is drawn as a group that can

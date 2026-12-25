@@ -1990,6 +1990,10 @@ fn expand_node_except(
     if let Some(mut m) = m {
         // Art made from type takes its emoji's pixels into the document.
         d.adopt_pixels(&mut m);
+        // Bent type that becomes one object repeats its group's id on the path in it.
+        if effects::settle_object_pieces(d, &mut m, super::flatten::in_clipping_path(d, at)) {
+            fresh_ids_listed(d, &mut m, &mut HashSet::new(), &mut [], skip);
+        }
         if let Some(slot) = d.node_mut(at) {
             *slot = m;
         }
@@ -2150,7 +2154,7 @@ fn expanded_node(
     if skip.keeps(&n) || !expandable(&n) {
         return None;
     }
-    let Some(parts) = raster.try_complete(|_| separate_expandable_parts(&n, skip)) else {
+    let Some(parts) = raster.try_complete(|_| separate_expandable_parts(d, &n, skip)) else {
         let clip = n.children().filter(|_| n.clips())?.first()?.id;
         skip.other.insert(clip);
         let result = expanded_node(d, n, brushes, skip, out, raster);
@@ -2260,11 +2264,12 @@ fn has_seeded_frame(n: &Node) -> bool {
 
 /// `n` with an object in it that expands differently from the rest made into parts that expand as
 /// ordinary artwork do: type whose frame expands becomes a group of the frame and the characters,
-/// and the clipping path of a clip group ([`expanded_clipping`]) its region and the art of what it
-/// paints. With the id of that clipping path.
-fn separate_expandable_parts(n: &Node, skip: &AppearanceSkip) -> Option<(Node, Option<NodeId>)> {
+/// unless a 3D effect draws it as one object ([`effects::separate_type_path`]), and the clipping
+/// path of a clip group ([`expanded_clipping`]) its region and the art of what it paints. With the
+/// id of that clipping path.
+fn separate_expandable_parts(d: &Document, n: &Node, skip: &AppearanceSkip) -> Option<(Node, Option<NodeId>)> {
     if n.type_path_shape().is_some_and(|frame| expandable(&frame)) {
-        return Some((n.separate_type_path()?, None));
+        return Some((effects::separate_type_path(d, n)?, None));
     }
     let clip = n.children()?.first()?.id;
     Some((expanded_clipping(n, skip)?, Some(clip)))
