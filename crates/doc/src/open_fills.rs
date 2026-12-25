@@ -581,6 +581,15 @@ impl Document {
         self.drawn_in(n, Within { piece: true, ..Within::default() })
     }
 
+    /// `art`, a symbol's art in this document, as instances draw it, before their overrides: the art
+    /// of the symbol in [`Self::with_open_fills_hidden`].
+    pub(crate) fn symbol_art_with_open_fills_hidden<'a>(&self, art: &'a Node) -> Cow<'a, Node> {
+        if self.open_fills_hidden {
+            return Cow::Borrowed(art);
+        }
+        self.drawn_in(art, Within { symbol: true, ..Within::default() })
+    }
+
     fn drawn_in<'a>(&self, n: &'a Node, at: Within) -> Cow<'a, Node> {
         if !self.open_fills_hidden && !self.setup.dont_fill_open_paths {
             return Cow::Borrowed(n);
