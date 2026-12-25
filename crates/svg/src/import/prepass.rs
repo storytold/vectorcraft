@@ -285,12 +285,7 @@ pub(super) fn prepass<'s>(
         found.mixing = mixing(svg, xml, &mut edits);
     }
     if foreign_attrs {
-        for e in elements().filter(|e| OBJECT_ELEMENTS.contains(&e.tag_name().name())) {
-            let kept = foreign(e, &mut found.warnings);
-            if !kept.is_empty() {
-                found.foreign.insert(edits.id(svg, e), kept);
-            }
-        }
+        found.foreign = foreign_attributes(svg, xml, &mut edits, &mut found.warnings);
     }
     if events {
         for e in elements().filter(|e| EVENT_ELEMENTS.contains(&e.tag_name().name())) {
@@ -358,6 +353,19 @@ pub(super) fn prepass<'s>(
         id_styles::preserve_matches(svg, xml, &mut edits, &mut found.warnings)?;
     }
     Ok((edits.apply(svg), found))
+}
+
+/// The attributes of the elements that become objects in other applications' namespaces, by the
+/// element's id ([`foreign`]).
+fn foreign_attributes(svg: &str, xml: &roxmltree::Document, edits: &mut Edits, warnings: &mut Vec<String>) -> HashMap<String, Vec<ForeignAttribute>> {
+    let mut found = HashMap::new();
+    for e in xml.descendants().filter(|e| e.is_element() && OBJECT_ELEMENTS.contains(&e.tag_name().name())) {
+        let kept = foreign(e, warnings);
+        if !kept.is_empty() {
+            found.insert(edits.id(svg, e), kept);
+        }
+    }
+    found
 }
 
 /// The ids of the `<use>` elements that show an image our export wrote once for several objects.
