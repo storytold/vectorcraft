@@ -616,7 +616,8 @@ fn a_prepared_print_composes_the_document_as_it_was() {
     // Past `maxPages` nothing is composed.
     let over = prepared(&mut s, json!({"maxPages": 5, "settings": {"copies": 2}})).unwrap();
     let ps = prepared(&mut s, json!({"format": "postscript"})).unwrap();
-    s.execute("document.close", &json!({"force": true})).unwrap();
+    s.execute("file.close", &json!({})).unwrap();
+    assert!(s.doc().is_err(), "the document is closed");
     let queued = queued.compose().unwrap();
     assert_eq!(vectorcraft_pdf::info(&queued.bytes.unwrap(), None).unwrap().pages.len(), 3);
     assert_eq!((&queued.reply["pages"], &queued.reply["copies"], &queued.reply["collate"]), (&json!(6), &json!(2), &json!(false)));

@@ -292,13 +292,15 @@ fn member<'a>(d: &'a Data, enumeration: &str, members: &[&str], what: &str) -> s
 }
 
 /// A `Compatibility` value as the `aiVersion` it is written with: the versions from 17 on are the
-/// file VectorCraft writes (`None`), and 14 is `.ai` version 14, which only `.ai` files have; the
-/// others are not available.
+/// file VectorCraft writes (`None`), and 14, 15 and 16 are those `.ai` versions, which only `.ai`
+/// files have; the others are not available.
 fn compatibility(class: &str, d: &Data) -> std::result::Result<Option<&'static str>, HostError> {
     let all = ENUMS.iter().find(|(n, _)| *n == "Compatibility").map_or(&[][..], |(_, m)| *m);
     match member(d, "Compatibility", all, &format!("{class}.compatibility"))? {
         "ILLUSTRATOR17" | "ILLUSTRATOR19" => Ok(None),
         "ILLUSTRATOR14" if class == "IllustratorSaveOptions" => Ok(Some("14")),
+        "ILLUSTRATOR15" if class == "IllustratorSaveOptions" => Ok(Some("15")),
+        "ILLUSTRATOR16" if class == "IllustratorSaveOptions" => Ok(Some("16")),
         _ => Err(not_available(class, "compatibility")),
     }
 }

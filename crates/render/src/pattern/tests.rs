@@ -1176,7 +1176,9 @@ fn a_tile_that_leaving_templates_out_does_not_change_serves_every_view() {
             cover = Node::new(NodeId(954), NodeKind::SymbolInstance { symbol: "Cover".into(), xf: Affine::IDENTITY });
             cover.extras_mut().repeater_color = Some(Box::new(pattern_paint("Checks")));
         }
-        d.patterns.push(PatternDef::new("Outer", vec![Arc::new(cover)]));
+        // (Without the document, an instance is measured as a square around the origin.)
+        let tile = Rect::new(0.0, 0.0, 20.0, 20.0);
+        d.patterns.push(PatternDef { tile, ..PatternDef::new("Outer", vec![Arc::new(cover)]) });
         let filled = d.layers[0].children().unwrap()[0].id;
         d.node_mut(filled).unwrap().appearance = Appearance::basic(pattern_paint("Outer"), Paint::None, 0.0).into();
         d
