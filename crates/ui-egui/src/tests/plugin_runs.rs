@@ -291,6 +291,32 @@ fn a_finished_filter_waits_until_the_press_is_released() {
     assert_eq!(st.history.undo.last().unwrap().label, format!("Test {id}"));
 }
 
+/// A press that its tool does not count as a gesture yet holds a finished filter back too: the Dimension
+/// tool's first point, and a Rotate press that has not dragged.
+#[test]
+fn a_finished_filter_waits_for_a_press_before_its_tool_is_busy() {
+    use vectorcraft_tools::PointerKind::{Down, Up};
+    let id = "test.ui.heavy.firstpress";
+    for tool in ["dimension", "rotate"] {
+        let mut app = app();
+        let jobs = hold_jobs(&mut app);
+        install(&mut app, id, 1, "{}");
+        let undo = app.session.doc().unwrap().history.undo.len();
+        app.run("plugin.dialog", json!({"id": id})).unwrap();
+        app.select_tool(tool);
+        point(&mut app, Down, 20.0);
+        assert!(app.session.pointer_held() && !app.session.tool_busy(), "{tool}: held before the tool is busy");
+        jobs.run_all();
+        plugin_runs::poll(&mut app);
+        assert_eq!(app.plugin_runs.running.len(), 1, "{tool}: it waits for the release: {}", app.ui.status);
+        assert_eq!(app.session.doc().unwrap().history.undo.len(), undo, "{tool}: nothing applied during the press");
+        point(&mut app, Up, 20.0);
+        plugin_runs::poll(&mut app);
+        assert!(app.plugin_runs.running.is_empty(), "{tool}");
+        assert_eq!(app.session.doc().unwrap().history.undo.len(), undo + 1, "{tool}: {}", app.ui.status);
+    }
+}
+
 /// A finished filter kept during a press ends at once when it is canceled or its document changes.
 #[test]
 fn a_filter_kept_during_a_press_ends_at_once_when_it_cannot_apply() {
@@ -1339,6 +1365,11 @@ fn on_the_web_an_install_check_that_ends_during_a_press_waits_for_the_release() 
         assert!(none_open(&app), "no dialog opens during the press");
         assert!(fake.worker(1).terminated.get(), "the failed check's worker ends");
     }
+    // The failed check's worker no longer counts: every other one can start.
+    for _ in 1..plugin_runs::MAX_WORKERS {
+        app.run("ui.installPlugin", json!({"dataBase64": vectorcraft_format::base64_encode(&good)})).unwrap();
+    }
+    assert_eq!(fake.started.borrow().len(), plugin_runs::MAX_WORKERS + 1);
     release(&mut app);
     plugin_runs::poll(&mut app);
     assert!(registry::get(id).is_some(), "{}", app.ui.status);

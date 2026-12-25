@@ -355,16 +355,17 @@ pub(crate) fn busy_tool(app: &VectorcraftApp) -> bool {
     app.session.tool_busy() && !app.session.tool_wants_text()
 }
 
-/// Whether an edit on the canvas is under way: an open interaction, or a tool that drags with the button down.
+/// Whether an edit on the canvas is under way: an open interaction, or a tool press with the button down.
 /// Background work that changes the document or activates another waits for its end, and so does the progress window,
 /// which would block the input that ends it.
 pub(crate) fn edit_in_progress(app: &VectorcraftApp) -> bool {
     app.session.in_interaction() || press_in_progress(app)
 }
 
-/// Whether a tool drags with the pointer button down, with or without an interaction open.
+/// Whether a tool has a press with the pointer button down, with or without an interaction open. Some tools hold a press
+/// before they are busy: the Dimension tool until its first point is picked, and the Rotate tool until its drag begins.
 pub(crate) fn press_in_progress(app: &VectorcraftApp) -> bool {
-    app.session.tool_busy() && app.session.pointer_held()
+    app.session.pointer_held()
 }
 
 /// The engine's key for the letter or digit key `key`, from its physical name (`KeyA`, `Digit5`).

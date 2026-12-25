@@ -260,8 +260,9 @@ pub struct PluginRuns {
 }
 
 impl PluginRuns {
+    /// How many workers run ([`MAX_WORKERS`]). The worker of a check whose failure waits to be reported has ended.
     fn in_workers(&self) -> usize {
-        self.checks.len() + self.running.iter().filter(|r| matches!(r.backend, Backend::Worker(..))).count()
+        self.checks.iter().filter(|c| c.failed.is_none()).count() + self.running.iter().filter(|r| matches!(r.backend, Backend::Worker(..))).count()
     }
 }
 
