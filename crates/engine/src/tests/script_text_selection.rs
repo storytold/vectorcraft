@@ -472,6 +472,26 @@ fn selecting_the_text_frame_as_an_object_ends_the_text_selection() {
     assert_eq!(out, [json!([1, true, 0])]);
 }
 
+/// Selecting an anchor point ends the text selection, also when the point is selected already and
+/// no command runs. Taking an unselected point off the selection keeps the text selected.
+#[test]
+fn selecting_a_selected_anchor_point_ends_the_text_selection() {
+    let (mut s, id) = doc_with("one two three");
+    let path = s.execute("shape.rectangle", &json!({"x": 10, "y": 80, "width": 100, "height": 40})).unwrap()["id"].clone();
+    for (anchor, value, texts) in [(0, "ANCHORPOINT", 0), (1, "ANCHORPOINT", 0), (1, "NOSELECTION", 1)] {
+        s.select_tool("selection", ViewInfo::default()).unwrap();
+        s.execute("select.anchorsMany", &json!({"items": [{"id": path, "anchors": [[0, anchor]]}], "mode": "set"})).unwrap();
+        let source = format!(
+            "{FRAME} var p = d.pathItems[0].pathPoints[0]; t.words[0].select(true);\
+             vc.log([p.selected == PathPointSelection.ANCHORPOINT, t.textSelection.length]);\
+             p.selected = PathPointSelection.{value}; vc.log(t.textSelection.length);"
+        );
+        assert_eq!(log(&mut s, &source), [json!([anchor == 0, 1]), json!(texts)], "{anchor} {value}");
+        let edited = if texts == 1 { json!(id.0) } else { Value::Null };
+        assert_eq!(s.tool_options()["editing"], edited, "{anchor} {value}");
+    }
+}
+
 /// The text the clipboard holds.
 fn on_clipboard(s: &Session) -> Option<String> {
     s.clipboard.text()

@@ -2541,7 +2541,7 @@ impl Session {
         raise_ids(self);
         self.follow_bookmarks();
         self.script_stop.clear();
-        self.reset_tool();
+        self.restart_tool();
         self.restore_user_text();
         cmd::compositefonts::sync(self);
     }
@@ -2586,7 +2586,7 @@ impl Session {
         let artboard_picks = self.active().filter(|_| !picks.is_empty()).map(|d| (d.uid, picks));
         // The text the person has selected, which the script reads and the tool gets back.
         let user_text = self.user_text();
-        self.reset_tool();
+        self.restart_tool();
         self.script_user_text = user_text.filter(|text| self.has_user_text(text));
         let open: Vec<u64> = self.docs.iter().map(|d| d.uid).collect();
         self.script_high_water.retain(|uid, _| open.contains(uid));
@@ -2976,7 +2976,7 @@ impl Session {
         raise_ids(self);
         self.follow_bookmarks();
         self.script_stop.clear();
-        self.reset_tool();
+        self.restart_tool();
         self.restore_user_text();
         cmd::compositefonts::sync(self);
         let message = failure_text(&report);
@@ -3097,7 +3097,7 @@ impl Session {
             self.journal.push((id, p));
         }
         self.script_stop.clear();
-        self.reset_tool();
+        self.restart_tool();
         cmd::compositefonts::sync(self);
         if std::mem::take(&mut self.overprint_after_run) {
             cmd::colormgmt::turn_on_overprint_preview(self);

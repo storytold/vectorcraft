@@ -6281,10 +6281,10 @@ through `$`:
   not all of the story, that frame is selected. When no text of the frame the person was editing is selected any more,
   the text's edit ends as it does when the person chooses another tool. New type that the script emptied is then
   removed in the run's undo step. The edit also ends when the person has chosen another tool
-  while the script ran, even if they chose the first one again, unless the script has selected text of that frame
-  itself or left an insertion point there with `app.cut()` or `app.paste()`. When the person goes from a type
-  tool with characters selected to the Eyedropper Tool, or the other way around, the edit goes on in the tool they
-  chose. A run that fails leaves the person's text selection as it was. In a document in the back, `selection` lists
+  or gone to another document or view while the script ran, even if they went back to the first one, unless the
+  script has selected text of that frame itself or left an insertion point there with `app.cut()` or `app.paste()`.
+  When the person goes from a type tool with characters selected to the Eyedropper Tool, or the other way around, the
+  edit goes on in the tool they chose. A run that fails leaves the person's text selection as it was. In a document in the back, `selection` lists
   objects until the script selects text there. Commands run with `vc.run` act on the selected objects.
 - `app.copy()`, `app.cut()` and `app.paste()` while text of the active document is selected, by the script or by the
   person (https://ai-scripting.docsforadobe.dev/jsobjref/Application/), follow Copy, Cut and Paste in the Type Tool.
