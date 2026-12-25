@@ -330,7 +330,7 @@ fn clear_paint_beside_glyphs(n: &mut Node) {
 
 /// Is `n` a live object that holds a compound shape, or a group or layer with a Pathfinder effect
 /// other than Trap, whose operation the region it clips to takes ([`operated_live_art`])? A placed
-/// document clips by its frame.
+/// document clips by its frame, so an operation in its art does not count.
 fn holds_operation(n: &Node) -> bool {
     fn holds(n: &Node) -> bool {
         n.children().is_some_and(|ch| ch.iter().any(|c| crate::group::cuts_members(c) || holds(c)))
@@ -341,17 +341,22 @@ fn holds_operation(n: &Node) -> bool {
 /// Live object `n`, a clipping path or part of one, as the group of the art it clips by when it
 /// [holds an operation](holds_operation), with the live objects in that art evaluated too and the
 /// effects of each on its group, but for its visible Pathfinder effects, which do nothing on a live
-/// object ([`vectorcraft_doc::Effect::goes_on_art`]). The operations and effects in it are left for
-/// [`clip_effects_applied`], which flattening reaches with the same art. All the objects made count
-/// against one [`vectorcraft_doc::live::MAX_GENERATED`]; a live object past it adds nothing. `None`
-/// for any other object.
+/// object ([`vectorcraft_doc::Effect::goes_on_art`]). A placed document in that art is the path of its
+/// frame, with its effects ([`Node::placed_frame`]). The operations and effects in the art are left
+/// for [`clip_effects_applied`], which flattening reaches with the same art. All the objects made
+/// count against one [`vectorcraft_doc::live::MAX_GENERATED`]; a live object past it adds nothing.
+/// `None` for any other object.
 fn operated_live_art(n: &Node) -> Option<Node> {
     use vectorcraft_doc::intertwine::MarkRaised;
     use vectorcraft_doc::live;
 
-    // `taken`: an operation around `n` takes what a clip group in it clips as shapes as well.
-    fn evaluated(n: &Node, taken: bool) -> Node {
-        // A placed document in the art of a live object clips by its art.
+    // What a nested clip group clips stays as it is: only an operation around that group takes it, as
+    // the art it draws.
+    fn evaluated(n: &Node) -> Node {
+        // A placed document clips by its frame, whatever its art.
+        if let Some(frame) = n.placed_frame() {
+            return frame;
+        }
         let mut art = if live::is_live(n) {
             let Some(mut art) = live::expanded_clip_group(n, crate::live::clip_region_hooks(None)) else {
                 return Node { visible: n.visible, ..Node::group(n.id, vec![]) };
@@ -364,18 +369,17 @@ fn operated_live_art(n: &Node) -> Option<Node> {
         } else {
             n.clone()
         };
-        let takes = crate::has_pathfinder(&art);
-        let _marks = takes.then(MarkRaised::enter);
-        let (taken, clips) = (taken || takes, art.clips());
+        let _marks = crate::has_pathfinder(&art).then(MarkRaised::enter);
+        let clips = art.clips();
         for (i, c) in art.children_mut().into_iter().flatten().enumerate() {
-            let adds = (clips && i == 0) || (c.visible && (taken || !clips));
+            let adds = if clips { i == 0 } else { c.visible };
             if adds && live::subtree_has_live(c) {
-                *c = std::sync::Arc::new(evaluated(c, taken));
+                *c = std::sync::Arc::new(evaluated(c));
             }
         }
         art
     }
-    holds_operation(n).then(|| live::with_generation_budget(live::MAX_GENERATED, || evaluated(n, false)))
+    holds_operation(n).then(|| live::with_generation_budget(live::MAX_GENERATED, || evaluated(n)))
 }
 
 /// Does `n`, a clipping path or part of one, or anything it clips by have a visible geometry effect

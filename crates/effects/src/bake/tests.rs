@@ -2151,6 +2151,101 @@ fn a_compound_shape_that_clips_subtracts_the_frames_of_placed_documents() {
     }
 }
 
+/// The area `clip` clips to.
+fn region_area(clip: &Node) -> f64 {
+    crate::clip_outline(clip).unwrap().0.area().abs()
+}
+
+/// A repeat that clips and holds a compound shape clips to the area that shape leaves and to the
+/// frame of the placed document beside it, whose Transform effect scales the frame once. A placed
+/// document that a clip group in the compound shape clips takes part as its art, as it does without
+/// the repeat.
+#[test]
+fn a_placed_document_beside_a_compound_shape_in_a_clipping_repeat_clips_by_its_frame() {
+    let rect = |id: u64, x: f64| Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, 90.0, 20.0)), Appearance::default_art());
+    let mut cut = rect(711, 45.0);
+    cut.extras_mut().shape_mode = vectorcraft_doc::ShapeMode::Subtract;
+    let mut shape = Node::group(NodeId(712), vec![Arc::new(rect(710, 0.0)), Arc::new(cut)]);
+    shape.extras_mut().compound_shape = true;
+    let mut placed = placed_with_small_art("clip-frame-beside-shape", 701, 200.0);
+    placed.appearance.effects.push(fx("distort.transform", json!({"scaleH": 50.0, "scaleV": 50.0})));
+    let repeated = |n: Node| {
+        let mut cell = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(n)], 0.0, 0.0);
+        if let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut cell.kind {
+            (*rows, *cols) = (1, 1);
+        }
+        Node::new(NodeId(713), NodeKind::Repeat(cell))
+    };
+    let got = region_area(&repeated(Node::group(NodeId(703), vec![Arc::new(shape), Arc::new(placed)])));
+    // 45 x 20 of the shape, and the 40 x 20 frame at half its size.
+    assert!((got - 1_100.0).abs() < 0.1, "{got}");
+    let mut clipping = Node::group(NodeId(714), vec![Arc::new(rect(715, 80.0)), Arc::new(placed_with_small_art("clip-frame-clipped", 716, 0.0))]);
+    clipping.set_clips(true);
+    clipping.extras_mut().shape_mode = vectorcraft_doc::ShapeMode::Subtract;
+    let mut shape = Node::group(NodeId(717), vec![Arc::new(rect(718, 0.0)), Arc::new(clipping)]);
+    shape.extras_mut().compound_shape = true;
+    // Without the 10 x 20 clipping path and the 10 x 5 art of the 40 x 20 document.
+    for (what, clip) in [("alone", shape.clone()), ("in a repeat", repeated(shape.clone()))] {
+        let got = region_area(&clip);
+        assert!((got - 1_550.0).abs() < 0.1, "{what}: {got}");
+    }
+    // An envelope that bends nothing far.
+    let envelope = NodeKind::Envelope {
+        content: vec![Arc::new(shape)],
+        kind: Box::new(vectorcraft_doc::live::EnvelopeKind::Warp {
+            style: "arc".into(),
+            bend: 1.0,
+            h: 0.0,
+            v: 0.0,
+            horizontal: true,
+            version: vectorcraft_doc::live::WARP_NET,
+        }),
+        frame: Box::new(craft_geom::Affine::IDENTITY),
+        options: Default::default(),
+        fidelity: 100.0,
+        editing: false,
+    };
+    let got = region_area(&Node::new(NodeId(719), envelope));
+    assert!((got - 1_550.0).abs() < 100.0, "in an envelope: {got}");
+}
+
+/// The area where an Intertwine raises a member is no shape of a compound shape that clips, also when
+/// the Intertwine holds a placed document: subtracted from a 90 x 20 pt rectangle, it leaves the 50 pt that
+/// its members do not cover. An envelope around the compound shape marks the raised copy as well.
+#[test]
+fn an_intertwine_with_a_placed_document_leaves_raised_areas_out_of_a_clipping_compound_shape() {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions, WARP_NET};
+    let rect = |id: u64, x0: f64, x1: f64| Node::path(NodeId(id), shapes::rectangle(Rect::new(x0, 0.0, x1, 20.0)), Appearance::default_art());
+    let region = |raised: bool| {
+        let mut square = rect(702, 60.0, 70.0);
+        if raised {
+            square.extras_mut().intertwine = Some(Box::new(shapes::rectangle(Rect::new(20.0, -10.0, 65.0, 30.0))));
+        }
+        let children = vec![Arc::new(square), Arc::new(placed_with_small_art("clip-frame-intertwine", 701, 50.0))];
+        let mut woven = Node::new(NodeId(706), NodeKind::Intertwine { children });
+        woven.extras_mut().shape_mode = vectorcraft_doc::ShapeMode::Subtract;
+        let mut region = Node::group(NodeId(703), vec![Arc::new(rect(700, 0.0, 90.0)), Arc::new(woven)]);
+        region.extras_mut().compound_shape = true;
+        region
+    };
+    for raised in [false, true] {
+        let got = region_area(&region(raised));
+        assert!((got - 1_000.0).abs() < 0.1, "raised {raised}: {got}");
+        let envelope = NodeKind::Envelope {
+            content: vec![Arc::new(region(raised))],
+            kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: WARP_NET }),
+            frame: Box::new(craft_geom::Affine::IDENTITY),
+            options: EnvelopeOptions::default(),
+            fidelity: 50.0,
+            editing: false,
+        };
+        let framed = Node::new(NodeId(707), envelope).with_placed_frames(None).unwrap();
+        let mut marked = 0;
+        framed.walk(&mut |n| marked += usize::from(n.extras().raised_copy));
+        assert_eq!(marked, usize::from(raised), "in an envelope");
+    }
+}
+
 /// Area type beside a placed document in a clipping envelope with an effect clips by its glyphs in an
 /// export, as on the canvas: the paint of its frame is not part of the region.
 #[test]

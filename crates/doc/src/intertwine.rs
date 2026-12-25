@@ -49,6 +49,14 @@ impl Drop for MarkRaised {
     }
 }
 
+/// Does something take the members of `n` as shapes: is it a compound shape, or a group or layer with
+/// a Pathfinder effect, shown or hidden? The effects of a clip group itself do not count.
+pub fn takes_shapes(n: &Node) -> bool {
+    n.is_compound_shape()
+        || (matches!(n.kind, NodeKind::Group { clip: false, .. } | NodeKind::Layer { .. })
+            && n.appearance.effects.iter().any(|e| e.id.starts_with("pathfinder.")))
+}
+
 /// `n` without the marked copies of raised members ([`crate::NodeExtras::raised_copy`]) at any depth.
 pub fn without_raised_copies(n: &Node) -> Cow<'_, Node> {
     fn holds(n: &Node) -> bool {

@@ -5906,6 +5906,39 @@ fn a_nested_operation_on_a_marked_copy_alone_takes_no_part() {
     }
 }
 
+/// So is one that holds an operation, in a group with a geometry effect: the group takes no part, although
+/// the operation in the copy has geometry. Without its mark, the shapes of the copy take part.
+#[test]
+fn an_operation_in_a_marked_copy_gives_a_group_with_an_effect_no_part() {
+    for (marked, want) in [(true, 100.0), (false, 0.0)] {
+        let nested = Node::group(NodeId(11), vec![sq(1, 20.0, Color::BLACK), sq(2, 40.0, Color::BLACK)]);
+        let nested = with_effect(nested, effect("pathfinder.intersect", serde_json::json!({})));
+        let mut copy = Node::new(NodeId(0), NodeKind::Group { children: vec![sq(4, 20.0, Color::BLACK), Arc::new(nested)], clip: true });
+        copy.extras_mut().raised_copy = marked;
+        let moved = effect("distort.transform", serde_json::json!({"moveH": 20}));
+        let group = with_effect(Node::group(NodeId(12), vec![Arc::new(copy)]), moved);
+        let (got, _) = combined(vec![sq(3, 0.0, Color::BLACK), Arc::new(group)], "pathfinder.intersect");
+        assert!((got - want).abs() < 0.01, "marked {marked}: {got}, not {want}");
+    }
+}
+
+/// A Pathfinder effect of a live object's own does nothing to its art in an operation around it, alone
+/// and beside a geometry effect: a blend of five 100 square pt squares takes part as all of them.
+#[test]
+fn a_live_objects_own_pathfinder_effect_leaves_its_art_whole_in_an_operation() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+    for moved in [false, true] {
+        let children = vec![sq(1, 0.0, Color::BLACK), sq(2, 40.0, Color::BLACK), sq(3, 80.0, Color::BLACK)];
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+        let mut blend = with_effect(Node::new(NodeId(5), NodeKind::Blend { children, spec }), effect("pathfinder.subtract", serde_json::json!({})));
+        if moved {
+            blend = with_effect(blend, effect("distort.transform", serde_json::json!({"moveH": 5})));
+        }
+        let (got, _) = combined(vec![sq(4, 200.0, Color::BLACK), Arc::new(blend)], "pathfinder.add");
+        assert!((got - 600.0).abs() < 0.1, "moved {moved}: {got}");
+    }
+}
+
 /// The geometry effects of a member's only fill reshape it before the operation, once: the result
 /// doesn't keep them.
 #[test]

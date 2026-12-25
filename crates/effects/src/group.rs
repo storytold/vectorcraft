@@ -155,9 +155,7 @@ pub fn has_pathfinder(n: &Node) -> bool {
 /// Is `n` a compound shape, or a group or layer with a Pathfinder effect, shown or hidden? The copies
 /// of raised members in it keep their marks ([`settle_raised_copies`]), also while the effect is hidden.
 pub fn holds_pathfinder(n: &Node) -> bool {
-    n.is_compound_shape()
-        || (matches!(n.kind, NodeKind::Group { clip: false, .. } | NodeKind::Layer { .. })
-            && n.appearance.effects.iter().any(|e| is_pathfinder(&e.id)))
+    vectorcraft_doc::intertwine::takes_shapes(n)
 }
 
 /// Does a Pathfinder operation replace the members of `n`: is it a compound shape, or a group or layer

@@ -107,7 +107,9 @@ pub struct Hooks<'a> {
     pub frame_placed: bool,
     /// The art being evaluated is what a clip group clips, in Expand of an envelope that supplies a
     /// clipping region: a placed document gives its painted art instead of its frame, and type keeps
-    /// its painted frame, also with [`Self::clipping`] set.
+    /// its painted frame, also with [`Self::clipping`] set. Where the clip group is in an object that
+    /// takes its members as shapes ([`crate::intertwine::MarkRaised`]), a placed document gives the
+    /// shapes of its art, and type its glyphs.
     #[doc(hidden)]
     pub clipped_art: bool,
     /// A visible live object inside the art that [`expand_deep_hooks`] evaluates, as the plain art
@@ -204,7 +206,8 @@ impl Hooks<'_> {
         match self.outline_at_depth {
             Some(o) => (o.outline)(n, o.level, o.clipping),
             None => {
-                let clip = self.outline_clip.filter(|_| self.clipping && !self.clipped_art && matches!(n.kind, NodeKind::Text(_)));
+                let region = self.clipping && (!self.clipped_art || crate::intertwine::MarkRaised::on());
+                let clip = self.outline_clip.filter(|_| region && matches!(n.kind, NodeKind::Text(_)));
                 clip.or(self.outline).and_then(|h| h(n))
             }
         }
@@ -460,7 +463,12 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
         }
         // Its art is plain, so it warps at this depth.
         NodeKind::PlacedDocument(_) => {
-            let hooks = if w.hooks.clipped_art { w.hooks.painted_art() } else { w.hooks };
+            let hooks = match w.hooks.clipped_art {
+                // The shapes of its art, whose strokes add none.
+                true if crate::intertwine::MarkRaised::on() => Hooks { clipped_art: false, ..w.hooks.with_clipping(|_| false) },
+                true => w.hooks.painted_art(),
+                false => w.hooks,
+            };
             return Warper { hooks, ..*w }.map_generated(&expanded_member(n, hooks), before);
         }
         _ => {}
@@ -540,7 +548,8 @@ fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
             for (index, c) in children.iter_mut().enumerate() {
                 let hidden =
                     w.hidden || (index >= geometry_children && (region_only || w.hooks.skips(c) || (w.hooks.reserve.is_some() && !c.visible)));
-                let hooks = w.hooks.members_of(n).member(index == 0 && clips);
+                let mut hooks = w.hooks.members_of(n).member(index == 0 && clips);
+                hooks.clipped_art |= clips && index > 0 && hooks.clipping && crate::intertwine::MarkRaised::on();
                 let mut mapped = map_node(c, &Warper { hidden, hooks, ..*w })?;
                 mapped.take_shape_mode(c);
                 *c = Arc::new(mapped);
@@ -1392,7 +1401,8 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
 /// without placed documents stays live. Past the limits of [`expanded_clip_group`] it is empty.
 pub(crate) fn expanded_with_placed_frames(n: &Node, text: Outliner, region_only: bool) -> Node {
     let _generating = Generating::enter();
-    let Some(mut art) = expanded_clip_group(n, Hooks { outline: text, clipping: true, ..Default::default() }) else {
+    let hooks = Hooks { outline: text, clipping: true, takes_shapes: Some(crate::intertwine::takes_shapes), ..Default::default() };
+    let Some(mut art) = expanded_clip_group(n, hooks) else {
         return Node::group(n.id, vec![]);
     };
     if let Some(framed) = art.placed_frames_pass(text, region_only) {
@@ -1402,10 +1412,7 @@ pub(crate) fn expanded_with_placed_frames(n: &Node, text: Outliner, region_only:
     // the members of a group or layer and leaves a live object as it is, so the group drops it.
     art.appearance.effects.extend(n.appearance.effects.iter().filter(|e| !e.id.starts_with("pathfinder.")).cloned());
     art.set_clipping_path(n.is_clipping_path());
-    let mode = n.extras().shape_mode;
-    if mode != Default::default() {
-        art.extras_mut().shape_mode = mode;
-    }
+    art.take_shape_mode(n);
     art
 }
 

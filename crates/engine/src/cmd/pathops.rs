@@ -629,9 +629,9 @@ fn clipped_pf_leaves(d: &Document, n: &Node, clip: Option<&Arc<Clip>>, precision
     if !*clips {
         return shape_members(n).try_for_each(|c| clipped_pf_leaves(d, c, clip, precision, out));
     }
-    let Some(first) = children.first() else { return Ok(()) };
+    let Some((first, clipped)) = children.split_first() else { return Ok(()) };
     let region = Arc::new(clip_region(first, clip.map(|c| &**c), precision)?);
-    shape_members(n).skip(1).try_for_each(|c| clipped_pf_leaves(d, c, Some(&region), precision, out))
+    clipped.iter().filter(|c| !c.extras().raised_copy).try_for_each(|c| clipped_pf_leaves(d, c, Some(&region), precision, out))
 }
 
 /// The region that clipping path `first` shows the members of its clip group through, inside
