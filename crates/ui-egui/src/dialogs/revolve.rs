@@ -596,8 +596,24 @@ fn lighting_rows(data: &Data, fields: &DialogFields, rows: &Rows, place: Place, 
         shaded(lighting_presets_row(effect)),
         shaded(light_editor(data, place, false)),
         shaded(place.lighting_row(rows.percent("ambient", tl!("Ambient Light"), (0.0, 200.0)))),
-        shaded(rows.flag("shadow", tl!("Shadows"))),
     ];
+    let environment = [
+        shaded(rows.choice(effect, "environment", tl!("Environment")).tooltip(tl!(
+            "The surroundings the surface reflects, scaled by Ambient Light. A rendered image shows Studio as even light without reflections."
+        ))),
+        shaded(place.lighting_row(rows.degrees("environmentRotation", tl!("Environment Rotation"), (-180.0, 180.0), 1))),
+        shaded(place.lighting_row(rows.percent("environmentIntensity", tl!("Environment Intensity"), (0.0, 200.0)))),
+    ];
+    if place == Place::Panel {
+        // A frame's rows have a label column of their own: in the page's, these long labels would put every label of the
+        // page above its slider at the width the panel opens at.
+        out.push(Param::framed(""));
+        out.extend(environment);
+        out.push(Param::section_end("environmentEnd"));
+    } else {
+        out.extend(environment);
+    }
+    out.push(shaded(rows.flag("shadow", tl!("Shadows"))));
     if fields.bool("shadow").unwrap_or(false) || fields.is_mixed("shadow") {
         out.push(shaded(rows.choice(effect, "shadowPosition", tl!("Position"))));
         out.push(shaded(place.lighting_row(rows.percent("shadowDistance", tl!("Distance from Object"), (0.0, 100.0)))));

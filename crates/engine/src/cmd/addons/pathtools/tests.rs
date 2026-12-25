@@ -1835,15 +1835,18 @@ fn the_corner_tool_clicks_drags_and_removes_in_one_step_each() {
     assert_eq!((steps(&s), drawn(&s, id, 0), drawn(&s, id, 3)), (n + 4, 40.0, 40.0));
 }
 
-/// With Corner Tool Uses Last Corner Radius on, a kept drag's radius is the tool's and is stored with
-/// its settings. With Real-Time Drawing off the edit runs only at the release: one refused then
-/// leaves the radius the tool had.
+/// With the Corner Tool's Use Last Corner Radius on, a kept drag's radius is the tool's and is stored
+/// with its settings, as the option is. With Real-Time Drawing off the edit runs only at the
+/// release: one refused then leaves the radius the tool had.
 #[test]
 fn a_corner_tool_drag_leaves_its_radius_only_when_the_edit_is_kept() {
     let mut s = session();
     let id = square(&mut s);
     let view = ViewInfo { smart_guides: false, ..ViewInfo::default() };
-    s.prefs.corner_tool_uses_last_radius = true;
+    // Set while another tool is active: the Corner Tool has it when it is chosen.
+    s.set_tool_option_cmd(&json!({"tool": "cornerTool", "key": "useLastRadius", "value": true})).unwrap();
+    assert_eq!(s.prefs.tool_settings["cornerTool"]["useLastRadius"], json!(true), "stored");
+    assert!(!s.corner_tool_uses_last_radius(), "another tool is active");
     s.prefs.real_time_drawing = false;
     s.select_tool("cornerTool", view).unwrap();
     let press = |s: &mut Session, k, x, y| s.pointer(&PointerEvent::new(k, x, y), view).unwrap();
@@ -1866,8 +1869,25 @@ fn a_corner_tool_drag_leaves_its_radius_only_when_the_edit_is_kept() {
     assert_eq!(s.prefs.tool_settings["cornerTool"]["radius"], json!(30.0));
 }
 
-/// With Corner Tool Uses Last Corner Radius on, a drag whose release was lost leaves its radius in
-/// the tool before the next press, whose click cuts with it as an undo step of its own. A radius set
+/// Use Last Corner Radius is on again at the next launch, with the tool's radius. Saved preferences
+/// that still hold `cornerToolUsesLastRadius`, which is no preference, load as if it were not there.
+#[test]
+fn the_corner_tools_last_radius_option_is_saved_with_its_other_options() {
+    let mut s = session();
+    s.set_tool_option_cmd(&json!({"tool": "cornerTool", "values": {"radius": 24, "useLastRadius": true}})).unwrap();
+    let mut saved = serde_json::to_value(&s.prefs).unwrap();
+    saved["cornerToolUsesLastRadius"] = json!(false);
+    let mut next = session();
+    assert_eq!(next.tool_options_of("cornerTool")["useLastRadius"], json!(false), "off by default");
+    next.apply_prefs(serde_json::from_value(saved).unwrap());
+    next.select_tool("cornerTool", ViewInfo::default()).unwrap();
+    assert!(next.corner_tool_uses_last_radius());
+    assert_eq!(next.tool_options_of("cornerTool")["radius"], json!(24.0));
+    assert!(next.execute("prefs.set", &json!({"key": "cornerToolUsesLastRadius", "value": true})).is_err());
+}
+
+/// With the Corner Tool's Use Last Corner Radius on, a drag whose release was lost leaves its radius
+/// in the tool before the next press, whose click cuts with it as an undo step of its own. A radius set
 /// in the tool since that drag stays.
 #[test]
 fn a_corner_tool_drag_whose_release_was_lost_leaves_its_radius() {
@@ -1876,7 +1896,7 @@ fn a_corner_tool_drag_whose_release_was_lost_leaves_its_radius() {
         let mut s = session();
         let id = square(&mut s);
         let view = ViewInfo { smart_guides: false, ..ViewInfo::default() };
-        s.prefs.corner_tool_uses_last_radius = true;
+        s.set_tool_option_cmd(&json!({"tool": "cornerTool", "key": "useLastRadius", "value": true})).unwrap();
         s.prefs.real_time_drawing = real_time;
         s.select_tool("cornerTool", view).unwrap();
         let n = steps(&s);
