@@ -8884,7 +8884,7 @@ fn legacy_type_used_as_a_mask_in_a_compound_path_keeps_its_paint() {
         (grouped(&format!("0 0 Xd\n{half}")), vec![0.5, 0.25]),
         (grouped(&format!("0 0.25 0 0 0 Xy\n{half}")), vec![0.5, 0.25]),
         (alone, vec![0.25]),
-        (format!("*u\nq\n{text}{half}Q\n0 0 Xd\n6 () XW\n0 1 0 0 0 Xy\n{rect}*U\n"), vec![0.5, 1.0]),
+        (format!("q\n{text}{half}Q\n0 0 Xd\n6 () XW\n0 1 0 0 0 Xy\n{rect}*U\n"), vec![0.5, 1.0]),
     ];
     for (inner, parts) in cases {
         let doc = legacy_read(&format!("q\n*u\n{inner}1 0 0 Xa\n{square}Q\n")).doc;
