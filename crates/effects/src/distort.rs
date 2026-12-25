@@ -369,8 +369,9 @@ pub(crate) fn reference(p: &Value) -> usize {
     num(p, "reference", 4.0).clamp(0.0, 8.0) as usize
 }
 
-/// The [`REFERENCE_MAP`] of params `p`, scaled so that its largest coefficient is 1: the point it
-/// gives does not depend on its scale. `None` when there is none, or it has no inverse: its
+/// The [`REFERENCE_MAP`] of params `p`, at its own scale: a raster effect whose distance does not
+/// scale adds to the bounds what it adds in the file. One with extreme coefficients is scaled so that
+/// the largest is 1, to have a finite inverse. `None` when there is none, or it has no inverse: its
 /// determinant is no more than the rounding of the two products it is the difference of. A turn after
 /// a long stretch has a small determinant too, but its products do not cancel.
 pub(crate) fn reference_map(p: &Value) -> Option<Affine> {
@@ -380,7 +381,9 @@ pub(crate) fn reference_map(p: &Value) -> Option<Affine> {
     let [a, b, c, d] = m.map(|v| v / largest);
     let map = Affine::new([a, b, c, d, 0.0, 0.0]);
     let invertible = map.determinant().abs() > ROUNDING * ((a * d).abs() + (b * c).abs());
-    (map.is_finite() && invertible && map.inverse().is_finite()).then_some(map)
+    let own = Affine::new([m[0], m[1], m[2], m[3], 0.0, 0.0]);
+    let sized = if (1e-100..1e100).contains(&largest) && own.inverse().is_finite() { own } else { map };
+    (map.is_finite() && invertible && map.inverse().is_finite()).then_some(sized)
 }
 
 /// Finds the reference point of effect `id` with merged params `p` when it is a Transform effect in
