@@ -1322,12 +1322,18 @@ struct ParentState {
     /// For a parent in the layer that shows the symbol being edited, that layer and the serial of
     /// the step that entered symbol editing: leaving it with no change takes the step back.
     editing: Option<(NodeId, Option<u64>)>,
+    /// For a parent made since symbol editing was entered, in any layer, how often leaving it had taken
+    /// the entering step back (`DocState::symbol_entries_taken_back`): an undo group's step can hold both.
+    entries: Option<u64>,
 }
 
 impl ParentState {
     fn new(st: &crate::DocState, parent: NodeId) -> Self {
         let layer = st.doc.symbol_edit.as_ref().map(|e| e.layer).filter(|l| st.doc.ancestry(parent).unwrap_or_default().contains(l));
+        let before = st.history.symbol_edit_return.before.as_ref();
+        let made_since = st.doc.symbol_edit.is_some() && before.is_none_or(|d| d.node(parent).is_none());
         Self {
+            entries: made_since.then_some(st.symbol_entries_taken_back),
             restores: [st.reverts, st.history_restores],
             preview: st.interaction.as_ref().filter(|it| it.doc.node(parent).is_none()).map(|it| (st.rollbacks, it.kept_rollbacks.clone())),
             editing: layer.map(|l| (l, st.history.symbol_edit_return.entry)),
@@ -1346,6 +1352,7 @@ impl ParentState {
                 *n == kept.unwrap_or(st.rollbacks)
             })
             && self.editing.is_none_or(|(layer, was)| shown == Some(layer) && (entry.is_none() || entry == was))
+            && self.entries.is_none_or(|n| n == st.symbol_entries_taken_back)
     }
 }
 
