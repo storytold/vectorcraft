@@ -1122,7 +1122,8 @@ DXF Options: Export As… with the DXF format (`file.exportAs {format: "dxf"}`, 
 `document.export` params: `dxfPreset` (`custom`, `cnc`), `version`, `unit` (a unit name such as `Millimeters`), `scale`,
 `scaleLineweights`, `colors` (`8`, `16`, `256`, `true`), `rasterFormat` (`png`, `jpeg`), `includeImages` (Include
 Placed Images), `preserve` (`appearance`, `editability`), `selectedOnly`, `alterPaths`, `outlineText`, `includeHatches`
-(Include Fill Hatches), `groupBlocks` (Always Export Group as Block Reference, which no preset sets), plus `path` and
+(Include Fill Hatches), `groupBlocks` (Always Export Group as Block Reference) and `binary` (Binary DXF), which no
+preset sets, plus `path` and
 the artboard choice. Setting `dxfPreset` to
 `cnc` sets the fields it sets (see `document.exportDxf`), and `dxfPreset` reads `custom` again once one of them is
 changed; setting it to `custom` puts back the defaults. `ui.dialog.confirm` checks them (a bad value, or
@@ -1130,7 +1131,7 @@ Export Selected Art Only with nothing selected, keeps the dialog open), remember
 writes the file (asking for a path when there is none). Export As → DWG, and `ui.dxfOptionsDialog` with
 `format: "dwg"`, open the same dialog as DWG Options: its `version` offers `2000` to `2018`, a version remembered from
 DXF Options that a DWG isn't written as starts on `2018`, and OK writes a `.dwg` file. DXF and DWG Options share the
-remembered options.
+remembered options, except `binary`: DWG Options leave it out and keep the choice made for DXF.
 
 DXF Import Options: opening a DXF drawing through the app (`app.open`, `file.open`, a drop) or placing one
 (`file.place` with a `.dxf` file and no `dxf` options, which answers `{"dialog": "dxfImport"}`) opens the `dxfImport`
