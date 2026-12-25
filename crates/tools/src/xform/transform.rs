@@ -2,7 +2,7 @@
 //!
 //! The reference point defaults to the centre of the selection. A click sets it (shown as a cyan
 //! target); a drag transforms about it with a live preview (Shift constrains to 45° / uniform, Alt
-//! at release makes a copy: Alt-drag). Alt-click (the release of a click made with Alt) sets the
+//! at release makes a copy: Alt-drag, [`ToolContext::drag_copies`]). Alt-click (the release of a click made with Alt) sets the
 //! point and opens the tool's dialog; double-click or Return opens the dialog too. A clicked or
 //! Alt-clicked point snaps to the nearest anchor or centre (Snap to Point / Smart Guides), else to a
 //! ruler guide or, with Smart Guides, a path (#12859), labelled while hovering, so transforms pivot
@@ -87,6 +87,8 @@ struct Drag {
     began: bool,
     /// Alt was down at the press: a click opens the dialog, a drag transforms a copy.
     alt: bool,
+    /// The last preview showed a copy ([`ToolContext::drag_copies`]).
+    copies: bool,
     bounds: Rect,
     axes: BoxAxes,
     /// The snapped pointer and Shift at the last drag event, to work out the transform again
@@ -571,6 +573,7 @@ impl Tool for TransformTool {
                     origin,
                     began: false,
                     alt: ev.mods.alt,
+                    copies: false,
                     bounds,
                     axes: BoxAxes::of(cx),
                     pointer: p,
@@ -620,6 +623,8 @@ impl Tool for TransformTool {
                     self.drag = Some(d);
                     return out;
                 }
+                let copy = cx.drag_copies(ev.mods.alt, d.copies);
+                d.copies = copy;
                 let moved = p - d.start;
                 let (p, guides, hit) = self.snap.as_ref().map_or((p, vec![], false), |s| s.snap_hit(cx, p));
                 self.hover = guides;
@@ -629,12 +634,12 @@ impl Tool for TransformTool {
                 // The levels do not pull such a pointer either, but their lines still show when the
                 // turn lies level. A backquote drag, which turns only pattern tiles, gets neither.
                 // With anchors selected, an Alt drag turns a copy of the whole objects.
-                let levels = if ev.mods.alt && d.axes.anchors { self.copy_level.as_ref() } else { self.level.as_ref() };
+                let levels = if copy && d.axes.anchors { self.copy_level.as_ref() } else { self.level.as_ref() };
                 let level = levels.filter(|_| !hit && !ev.backquote);
                 // Release can change which anchors turn or switch from pattern tiles to artwork.
                 let sample = levels.or(self.level.as_ref()).or(self.copy_level.as_ref()).and_then(|l| l.at(cx));
                 d.level_settings = sample.map(LevelTurn::settings);
-                let angle = d.axes.angle_for(ev.mods.alt, ev.backquote);
+                let angle = d.axes.angle_for(copy, ev.backquote);
                 let turn = sample.filter(|_| level.is_some());
                 let drag = SolveDrag { start: d.pick, p, moved, shift: ev.mods.shift, bounds: d.bounds, ticks, level: turn };
                 let (m, a, b) = self.solve(angle, d.origin, drag);
@@ -647,7 +652,7 @@ impl Tool for TransformTool {
                 self.guide = self.guide_end(angle, d.origin, drag, a);
                 self.measure = Some((p, self.label(a, b)));
                 self.readout = Some(self.readout_of(m, a, b, d.bounds));
-                out.push(preview(cx, self.kind, m, ev.mods.alt, ev.backquote));
+                out.push(preview(cx, self.kind, m, copy, ev.backquote));
                 out
             }
             PointerKind::Up => {
@@ -674,12 +679,13 @@ impl Tool for TransformTool {
                     // along the box or the page, and so which levels pull the turn. A backquote
                     // state that changed at the release changes whether the levels pull it, so the
                     // turn is worked out again.
+                    let copy = cx.drag_copies(ev.mods.alt, d.copies);
                     let level_changed = level.is_some() && !d.pulled && d.backquote != ev.backquote;
-                    let levels = if ev.mods.alt && d.axes.anchors { copy_level.as_ref() } else { level.as_ref() };
+                    let levels = if copy && d.axes.anchors { copy_level.as_ref() } else { level.as_ref() };
                     let level = levels.filter(|_| !d.pulled && !ev.backquote);
                     let m = if d.axes.anchors || level_changed {
                         self.solve(
-                            d.axes.angle_for(ev.mods.alt, ev.backquote),
+                            d.axes.angle_for(copy, ev.backquote),
                             d.origin,
                             SolveDrag {
                                 start: d.pick,
@@ -698,7 +704,7 @@ impl Tool for TransformTool {
                     // A drag draws a Reflect axis to its end, so it uses up an axis waiting for
                     // its second point.
                     self.drop_axis();
-                    vec![preview(cx, self.kind, m, ev.mods.alt, ev.backquote), Action::Commit]
+                    vec![preview(cx, self.kind, m, copy, ev.backquote), Action::Commit]
                 } else if d.revision != cx.revision {
                     // The document or the selection changed since the press, as for a drag: the
                     // release sets no reference point or Reflect axis.
@@ -1451,6 +1457,36 @@ mod tests {
             assert_eq!(up[1], Action::Commit);
             // The reference point is the one it was (the centre), not the press point.
             assert_eq!(t.reference_point(&cx), Some(Point::new(150.0, 150.0)), "{kind:?}");
+        }
+    }
+
+    /// Whether Alt let go before the mouse button keeps the copy follows
+    /// [`ToolContext::alt_drag_keeps_copy`], in the preview and at the release alike; the next drag
+    /// starts afresh.
+    #[test]
+    fn alt_let_go_first_keeps_the_copy_with_the_preference_on() {
+        let (d, id) = doc_with_rect();
+        let mut s = Selection::default();
+        s.add(id);
+        let p = paint();
+        let copies = |a: &[Action]| a.iter().find_map(|a| if let Action::Preview(_, v) = a { v["copy"].as_bool() } else { None });
+        for keeps in [false, true] {
+            let cx = ToolContext { alt_drag_keeps_copy: keeps, ..cx(&d, &s, &p) };
+            for kind in [TransformKind::Rotate, TransformKind::Reflect, TransformKind::Scale, TransformKind::Shear] {
+                let mut t = TransformTool::new(kind);
+                t.pointer(&cx, &ev(PointerKind::Down, 260.0, 150.0));
+                assert_eq!(copies(&t.pointer(&cx, &ev(PointerKind::Drag, 290.0, 170.0))), Some(false), "{kind:?}: no Alt yet");
+                assert_eq!(copies(&t.pointer(&cx, &ev(PointerKind::Drag, 300.0, 180.0).with_mods(alt()))), Some(true), "{kind:?}");
+                // Alt let go as the button comes up, then in another drag before that.
+                assert_eq!(copies(&t.pointer(&cx, &ev(PointerKind::Up, 300.0, 180.0))), Some(keeps), "{kind:?}: at the release");
+                t.pointer(&cx, &ev(PointerKind::Down, 260.0, 150.0).with_mods(alt()));
+                t.pointer(&cx, &ev(PointerKind::Drag, 300.0, 180.0).with_mods(alt()));
+                assert_eq!(copies(&t.pointer(&cx, &ev(PointerKind::Drag, 310.0, 180.0))), Some(keeps), "{kind:?}: during the drag");
+                assert_eq!(copies(&t.pointer(&cx, &ev(PointerKind::Up, 310.0, 180.0))), Some(keeps), "{kind:?}");
+                t.pointer(&cx, &ev(PointerKind::Down, 260.0, 150.0));
+                assert_eq!(copies(&t.pointer(&cx, &ev(PointerKind::Drag, 300.0, 180.0))), Some(false), "{kind:?}: the next drag");
+                assert_eq!(copies(&t.pointer(&cx, &ev(PointerKind::Up, 300.0, 180.0))), Some(false), "{kind:?}: the next drag");
+            }
         }
     }
 

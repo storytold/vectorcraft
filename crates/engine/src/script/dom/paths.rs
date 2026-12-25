@@ -1447,9 +1447,6 @@ fn path_stroke_color(h: &super::Host, a: &[Data]) -> Answer {
 /// linked to it at that tint already. A `SpotColor` without a `spot`, as a color linked to a global
 /// process swatch reads, throws: it does not name the swatch it was read from.
 fn set_spot_color(h: &super::Host, a: &[Data], fill: bool, spot: &Data, tint: f64) -> Answer {
-    if matches!(spot, Data::Undefined) {
-        return Err(HostError::Error("SpotColor.spot must be a Spot; a color read from a global process swatch cannot be assigned yet".into()));
-    }
     let (item, look) = this_look(h, a)?;
     let now = if fill { &look.fill } else { &look.stroke };
     let at_tint = |t: &f32| *t == colors::unit(tint, 100.0);
@@ -1461,9 +1458,26 @@ fn set_spot_color(h: &super::Host, a: &[Data], fill: bool, spot: &Data, tint: f6
     Ok(Data::Undefined)
 }
 
+/// Paints the fill (`fill`) or the stroke with the Gradient `gradient`, or with the default one when
+/// the color names none, unless the path draws it already.
+fn set_gradient_color(h: &super::Host, a: &[Data], fill: bool, gradient: &Data) -> Answer {
+    let (item, look) = this_look(h, a)?;
+    let now = if fill { &look.fill } else { &look.stroke };
+    let given = super::resources::assigned_gradient(h, gradient, item.doc)?;
+    if !super::gradients::draws(h, item.doc, given.as_deref(), now) {
+        let paint = given.map_or_else(super::gradients::default_paint, |name| json!({"swatch": name}));
+        edit_paint(h, item, if fill { "paint.setFill" } else { "paint.setStroke" }, paint)?;
+    }
+    Ok(Data::Undefined)
+}
+
+/// Paints the fill (`fill`) or the stroke with the color of argument 1.
 fn set_color(h: &super::Host, a: &[Data], fill: bool) -> Answer {
     if let Some((spot, tint)) = colors::spot_parts(arg(a, 1))? {
         return set_spot_color(h, a, fill, spot, tint);
+    }
+    if let Some(gradient) = colors::gradient_part(arg(a, 1)) {
+        return set_gradient_color(h, a, fill, gradient);
     }
     let color = colors::assigned(arg(a, 1), if fill { "fillColor" } else { "strokeColor" })?;
     let (item, look) = this_look(h, a)?;

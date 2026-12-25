@@ -58,6 +58,12 @@ pub fn raster_px_range(id: &str, key: &str) -> Option<std::ops::RangeInclusive<f
     documented_range(id, key, "px")
 }
 
+/// The range of parameter `key` of effect `id` when it is a difference between color levels
+/// (`{threshold: levels 0.1..100 (25; …), …}`); `None` for other parameters.
+pub fn level_range(id: &str, key: &str) -> Option<std::ops::RangeInclusive<f64>> {
+    documented_range(id, key, "levels")
+}
+
 /// The range of number parameter `key` of effect `id` when its parameter documentation gives one with no unit
 /// (`{amount: 1..100 (10; …), …}`); `None` otherwise.
 pub fn number_range(id: &str, key: &str) -> Option<std::ops::RangeInclusive<f64>> {
@@ -347,7 +353,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "distort.transform",
             "Transform…",
             DT,
-            "{scaleH: % (100), scaleV: % (100), moveH: pt (0; right = +), moveV: pt (0; down = +), rotate: deg (0; counter-clockwise; when the effect turns, reflects or scales the object unevenly, a gradient fitted to the object is fixed to its fit and turns with the object and with each copy), copies: 0..1000 (0; each copy transforms the last again and is painted below it, the object on top; a group's copies each hold all its members, and a group with a member that carries a geometry, Pathfinder or 3D effect copies each member in its place; placed gradients transform with the object and with each copy), reflectX: bool (false; flips left to right), reflectY: bool (false; flips top to bottom), reference: 0..8 (4; the point of the bounds' 9-point grid it scales, rotates and reflects about: 0 top left, 4 centre, 8 bottom right; the bounds take in what the visible raster effects listed before this effect in the same list paint past the art, such as a Drop Shadow, except Rasterize, SVG filters and Radial Blur; VectorCraft's own rule), random: bool (false; each scale goes a random share of the way from 100 % to its value, each move and the angle a random share of theirs, differently for each object and the same on every redraw), objects: bool (true; Transform Objects: off, the geometry stays where it is and makes no copies, and only the two options below apply, once; on, without copies, the raster effects listed before this effect (Rasterize and SVG filters excepted) transform with the art whatever strokes says, with random by the shares the object takes: their sizes scale by the mean scale, a Drop Shadow's offset turns, reflects and scales, a pixel filter's lightDirection or strokeDirection turns and reflects to the nearest choice (at a tie, the one clockwise of it; VectorCraft's own rule), and Color Halftone's channel angles turn and reflect with the art (0 to 360); so do the raster effects of the object's fills and strokes and, on a group, those of its members, of their fills and strokes and of their linked opacity masks' art, after their own Transform effects, including those that a member's own Transform effect with copies holds back), patterns: bool (false; Transform Patterns: pattern fills and strokes transform along; with copies the original keeps its pattern and copy k takes the transformation k times), strokes: bool (false; Scale Strokes & Effects: stroke weights and dashes, and the distances of the effects on the fills and strokes, scale by the mean scale √|scaleH·scaleV|, copy k by its k-th power; raster effects that transform with the art are not scaled again; on a fill or stroke, the effects listed after this effect in that fill's or stroke's own list keep their distances and apply to the transformed art, and with objects off so do the effects before it), _rasterEffects?: [effect, …] (stored when export, Expand Appearance or another command takes raster effects before this effect out of the list and keeps what they paint, not by effect.remove: those raster effects and the Transform effects between them, as effect.list gives them; the bounds take in what these paint in place of what the raster effects still listed paint)}",
+            "{scaleH: % (100), scaleV: % (100), moveH: pt (0; right = +), moveV: pt (0; down = +), rotate: deg (0; counter-clockwise; when the effect turns, reflects or scales the object unevenly, a gradient fitted to the object is fixed to its fit and turns with the object and with each copy), copies: 0..1000 (0; each copy transforms the last again and is painted below it, the object on top; a group's copies each hold all its members, and a group with a member that carries a geometry, Pathfinder or 3D effect copies each member in its place; placed gradients transform with the object and with each copy), reflectX: bool (false; flips left to right), reflectY: bool (false; flips top to bottom), reference: 0..8 (4; the point of the bounds' 9-point grid it scales, rotates and reflects about: 0 top left, 4 centre, 8 bottom right; the bounds take in what the visible raster effects listed before this effect in the same list paint past the art, such as a Drop Shadow, except Rasterize, SVG filters and Radial Blur; VectorCraft's own rule), random: bool (false; each scale goes a random share of the way from 100 % to its value, each move and the angle a random share of theirs, differently for each object and the same on every redraw), objects: bool (true; Transform Objects: off, the geometry stays where it is and makes no copies, and only the two options below apply, once; on, without copies, the raster effects listed before this effect (Rasterize and SVG filters excepted) transform with the art whatever strokes says, with random by the shares the object takes: their sizes scale by the mean scale, a Drop Shadow's offset turns, reflects and scales, a pixel filter's lightDirection or strokeDirection turns and reflects to the nearest choice (at a tie, the one clockwise of it; VectorCraft's own rule), Color Halftone's channel angles turn and reflect with the art (0 to 360), and the patterns of Angled Strokes, Crosshatch, Mezzotint, Halftone Pattern, Grain, Texturizer and De-Interlace turn and reflect with the art and are not stretched; so do the raster effects of the object's fills and strokes and, on a group, those of its members, of their fills and strokes and of their linked opacity masks' art, after their own Transform effects, including those that a member's own Transform effect with copies holds back), patterns: bool (false; Transform Patterns: pattern fills and strokes transform along; with copies the original keeps its pattern and copy k takes the transformation k times), strokes: bool (false; Scale Strokes & Effects: stroke weights and dashes, and the distances of the effects on the fills and strokes, scale by the mean scale √|scaleH·scaleV|, copy k by its k-th power; raster effects that transform with the art are not scaled again; on a fill or stroke, the effects listed after this effect in that fill's or stroke's own list keep their distances and apply to the transformed art, and with objects off so do the effects before it), moveMap?: [a, b, c, d], scaleSharesSwapped?: bool, referenceMap?: [a, b, c, d] (these three are what the placement of a placed document gave the effect: the map of a random or very long move, whether random takes the shares of the two scales swapped, and the turn or skew of the art, turned back by which the bounds hold the reference point; an edit that picks another reference drops referenceMap), _rasterEffects?: [effect, …] (stored when export, Expand Appearance or another command takes raster effects before this effect out of the list and keeps what they paint, not by effect.remove: those raster effects and the Transform effects between them, as effect.list gives them; the bounds take in what these paint in place of what the raster effects still listed paint)}",
             json!({"scaleH": 100.0, "scaleV": 100.0, "moveH": 0.0, "moveV": 0.0, "rotate": 0.0, "copies": 0, "reflectX": false, "reflectY": false, "reference": 4, "random": false, "objects": true, "patterns": false, "strokes": false}),
         ),
         g(
@@ -475,14 +481,14 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "artistic.paintDaubs",
             "Paint Daubs…",
             ARTISTIC,
-            "{brushSize: 1..50 (8; width of the dabs in document units), sharpness: 0..40 (7; sharpens the dabs' borders), brushType: \"simple\"|\"lightRough\"|\"darkRough\"|\"wideSharp\"|\"wideBlurry\"|\"sparkle\" (\"simple\"; light or dark bristle marks, wider dabs, or bright specks on light areas)} repaints the object in thick dabs in which lighter paint covers darker, keeping its coverage. Original visual approximation; chosen VectorCraft defaults.",
+            "{brushSize: pt 1..50 (8; width of the dabs), sharpness: 0..40 (7; sharpens the dabs' borders), brushType: \"simple\"|\"lightRough\"|\"darkRough\"|\"wideSharp\"|\"wideBlurry\"|\"sparkle\" (\"simple\"; light or dark bristle marks, wider dabs, or bright specks on light areas)} repaints the object in thick dabs in which lighter paint covers darker, keeping its coverage. Original visual approximation; chosen VectorCraft defaults.",
             json!({"brushSize": 8.0, "sharpness": 7.0, "brushType": "simple"}),
         ),
         r(
             "artistic.paletteKnife",
             "Palette Knife…",
             ARTISTIC,
-            "{strokeSize: 1..50 (25; width of the patches in document units), strokeDetail: 1..3 (3; whole numbers; less detail rounds the patches' outlines), softness: 0..10 (0; blurs the patches)} lays the object's colours on in broad flat patches, each of the commonest tone around it, and blends their hues, keeping its coverage. Original visual approximation; chosen VectorCraft defaults.",
+            "{strokeSize: pt 1..50 (25; width of the patches), strokeDetail: 1..3 (3; whole numbers; less detail rounds the patches' outlines), softness: 0..10 (0; blurs the patches)} lays the object's colours on in broad flat patches, each of the commonest tone around it, and blends their hues, keeping its coverage. Original visual approximation; chosen VectorCraft defaults.",
             json!({"strokeSize": 25.0, "strokeDetail": 3.0, "softness": 0.0}),
         ),
         r(
@@ -582,7 +588,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "brushStrokes.crosshatch",
             "Crosshatch…",
             BRUSH_STROKES,
-            "{strokeLength: pt 3..50 (9), sharpness: 0..20 (6), strength: 1..3 (1; passes of hatching, each stronger)} redraws the object in strokes along both diagonals at once: its detail turns into hatching, flat color stays flat and the object keeps its shape",
+            "{strokeLength: pt 3..50 (9), sharpness: 0..20 (6), strength: 1..3 (1; passes of hatching, each stronger), _textureBasis?: [a, b, c, d] (stored texture frame; four finite coefficients with a finite inverse)} redraws the object in strokes along both diagonals at once: its detail turns into hatching, flat color stays flat and the object keeps its shape. A later Transform effect carries both directions when it moves the art once",
             json!({"strokeLength": 9.0, "sharpness": 6.0, "strength": 1.0}),
         ),
         r(
@@ -624,21 +630,21 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "distort.diffuseGlow",
             "Diffuse Glow…",
             DISTORT,
-            "{graininess: 0..10 (6; white grain, thicker in the glow), glowAmount: 0..20 (10), clearAmount: 0..20 (15; the higher, the more of the image stays clear of glow)} renders the object as if seen through a soft diffusion filter: its highlights glow white under see-through white grain",
+            "{graininess: 0..10 (6; how much grain roughens the glow), glowAmount: 0..20 (10; the higher, the darker the areas that glow), clearAmount: 0..20 (15; the higher, the more of the image stays clear of glow)} renders the object as if seen through a soft diffusion filter: a wide glow turns its light areas white, and small dark details in them fade. The glow is as light as the object looks on white paper, so a shape fades at its outline; the object keeps its shape",
             json!({"graininess": 6.0, "glowAmount": 10.0, "clearAmount": 15.0}),
         ),
         r(
             "distort.glass",
             "Glass…",
             DISTORT,
-            "{distortion: 0..20 (5), smoothness: 1..15 (3), texture: \"blocks\"|\"canvas\"|\"frosted\"|\"tinyLens\"|\"loaded\" (\"frosted\"; \"loaded\" draws the image in textureImage and draws Frosted when there is none; the others are surfaces made in code), textureImage?: {path} | {name?, dataBase64} | string (Load Texture…: an image file that File › Place reads, within the renderer's pixel allowance, stored as its gray levels in a grayscale PNG in base64; a file sets texture to \"loaded\" unless texture is given, and the stored string, as effect.list gives it, is kept as it is), scaling: % 50..200 (100), invert: bool (false; turns the surface's heights over)} makes the object look as if seen through glass. A loaded texture lies one image pixel per point at 100 %, centered on the object's center and repeated; each pixel's luma is the surface's height, from 0 for black to 1 pt for white, and a transparent pixel counts as middle gray",
+            "{distortion: 0..20 (5; how far the glass shifts the colors, up to 3 pt a step), smoothness: 1..15 (3; larger bumps in Frosted, gentler slopes in the others), texture: \"blocks\"|\"canvas\"|\"frosted\"|\"tinyLens\"|\"loaded\" (\"frosted\"; \"loaded\" draws the image in textureImage and draws Frosted when there is none; the others are surfaces made in code), textureImage?: {path} | {name?, dataBase64} | string (Load Texture…: an image file that File › Place reads, within the renderer's pixel allowance, stored as its gray levels in a grayscale PNG in base64; a file sets texture to \"loaded\" unless texture is given, and the stored string, as effect.list gives it, is kept as it is), scaling: % 50..200 (100), invert: bool (false; turns the surface's heights over)} makes the object look as if seen through glass; the object keeps its shape. A loaded texture lies one image pixel per point at 100 %, centered on the object's center and repeated; each pixel's luma is the surface's height, from 0 for black to 1 pt for white, and a transparent pixel counts as middle gray",
             json!({"distortion": 5.0, "smoothness": 3.0, "texture": "frosted", "scaling": 100.0, "invert": false}),
         ),
         r(
             "distort.oceanRipple",
             "Ocean Ripple…",
             DISTORT,
-            "{rippleSize: 1..15 (9), rippleMagnitude: 0..20 (9)} adds randomly spaced ripples, as if the object were under water",
+            "{rippleSize: 1..15 (9; larger ripples that shift the colors farther), rippleMagnitude: 0..20 (9; how far)} adds randomly spaced ripples, as if the object were under water: patches of it show colors from farther inside. The object keeps its shape",
             json!({"rippleSize": 9.0, "rippleMagnitude": 9.0}),
         ),
         r(
@@ -702,7 +708,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "sketch.halftonePattern",
             "Halftone Pattern…",
             SKETCH,
-            "{size: 1..12 (1; the screen's dots, rings or lines lie 4 x size + 2 points apart), contrast: 0..50 (5; hardens the tones and the screen, 50 draws pure black and white), patternType: \"circle\"|\"dot\"|\"line\" (\"dot\"; rings round the object's center, dots in staggered rows, horizontal lines)} redraws the object in grays under a soft halftone screen, its darkest tone black and its lightest white, keeping its coverage. Original visual approximation from the public Sketch effects reference; chosen VectorCraft ranges and defaults.",
+            "{size: 1..12 (1; the screen's dots, rings or lines lie 4 x size + 2 points apart), contrast: 0..50 (5; hardens the tones and the screen, 50 draws pure black and white), patternType: \"circle\"|\"dot\"|\"line\" (\"dot\"; rings round the object's center, dots in staggered rows, horizontal lines), _textureBasis?: [a, b, c, d] (stored texture frame; four finite coefficients with a finite inverse)} redraws the object in grays under a soft halftone screen, its darkest tone black and its lightest white, keeping its coverage. A later Transform effect carries the screen when it moves the art once.Original visual approximation from the public Sketch effects reference; chosen VectorCraft ranges and defaults.",
             json!({"size": 1.0, "contrast": 5.0, "patternType": "dot"}),
         ),
         r(
@@ -758,7 +764,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "stylize.glowingEdges",
             "Glowing Edges…",
             STYLIZE,
-            "{edgeWidth: pt 1..14 (2), edgeBrightness: 0..20 (6), smoothness: pt 1..15 (5)} finds alpha-weighted Sobel edges and draws bright coloured outlines on black",
+            "{edgeWidth: pt 1..14 (2), edgeBrightness: 0..20 (6), smoothness: pt 1..15 (5; smaller details are left out)} draws a line where red, green or blue changes, in the channels that change and as bright as they change times half of edgeBrightness, on black. A shape's outline is an edge against the white beside it within the object's bounds; the bounds themselves are not one, so a picture has no line along its border. The object keeps its shape",
             json!({"edgeWidth": 2.0, "edgeBrightness": 6.0, "smoothness": 5.0}),
         ),
         r(
@@ -779,7 +785,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "pixelate.mezzotint",
             "Mezzotint…",
             PIXELATE,
-            "{type: \"fineDots\"|\"mediumDots\"|\"grainyDots\"|\"coarseDots\"|\"shortLines\"|\"mediumLines\"|\"longLines\"|\"shortStrokes\"|\"mediumStrokes\"|\"longStrokes\" (\"fineDots\")} turns each colour channel fully on or off against one random pattern of dots, lines or strokes: greys become black and white, colours fully saturated, and black and white areas get a scatter of the other",
+            "{type: \"fineDots\"|\"mediumDots\"|\"grainyDots\"|\"coarseDots\"|\"shortLines\"|\"mediumLines\"|\"longLines\"|\"shortStrokes\"|\"mediumStrokes\"|\"longStrokes\" (\"fineDots\"), _textureBasis?: [a, b, c, d] (stored texture frame; four finite coefficients with a finite inverse)} turns each colour channel fully on or off against one random pattern of dots, lines or strokes: greys become black and white, colours fully saturated, and black and white areas get a scatter of the other. A later Transform effect carries the pattern when it moves the art once",
             json!({"type": "fineDots"}),
         ),
         r(
@@ -800,7 +806,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "texture.grain",
             "Grain…",
             TEXTURE,
-            "{intensity: 0..100 (40), contrast: 0..100 (50; the image's contrast, 50 leaves it as it is), grainType: \"regular\"|\"soft\"|\"sprinkles\"|\"clumped\"|\"contrasty\"|\"enlarged\"|\"stippled\"|\"horizontal\"|\"vertical\"|\"speckle\" (\"regular\")} adds grain in 1 pt grains (2 pt Enlarged, clumps Clumped, streaks Horizontal and Vertical); Sprinkles and Stippled use the background colour, white",
+            "{intensity: 0..100 (40), contrast: 0..100 (50; the image's contrast, 50 leaves it as it is), grainType: \"regular\"|\"soft\"|\"sprinkles\"|\"clumped\"|\"contrasty\"|\"enlarged\"|\"stippled\"|\"horizontal\"|\"vertical\"|\"speckle\" (\"regular\"), _textureBasis?: [a, b, c, d] (stored texture frame; four finite coefficients with a finite inverse)} adds grain in 1 pt grains (2 pt Enlarged, clumps Clumped, streaks Horizontal and Vertical); Sprinkles and Stippled use the background colour, white. A later Transform effect carries the grain and its streaks when it moves the art once",
             json!({"intensity": 40.0, "contrast": 50.0, "grainType": "regular"}),
         ),
         r(
@@ -835,7 +841,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "video.deinterlace",
             "De-Interlace…",
             VIDEO,
-            "{eliminate: \"odd\"|\"even\" (\"odd\"; which field lines are taken out), create: \"duplication\"|\"interpolation\" (\"duplication\"; a line taken out becomes a copy of the line above, or the average of the lines above and below)} the field lines are the rows of the document's raster grid (Document Raster Effects Settings › Resolution), numbered from 1 at the top of the page",
+            "{eliminate: \"odd\"|\"even\" (\"odd\"; which field lines are taken out), create: \"duplication\"|\"interpolation\" (\"duplication\"; a line taken out becomes a copy of the line above, or the average of the lines above and below), _textureBasis?: [a, b, c, d] (stored texture frame; four finite coefficients with a finite inverse)} the field lines are the rows of the document's raster grid (Document Raster Effects Settings › Resolution), numbered from 1 at the top of the page. A later Transform effect that moves the art once turns the lines about the object's center; when they end up parallel to the rows or columns of the raster grid, they move to the nearest ones",
             json!({"eliminate": "odd", "create": "duplication"}),
         ),
         r(
