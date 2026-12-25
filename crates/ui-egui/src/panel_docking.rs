@@ -33,7 +33,7 @@ use craft::ui::patterns::dock::DockArea;
 use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::commands::CommandRef;
 use craft::ui::runtime::drag;
-use craft::ui::runtime::env::{Env, PaneEdge, RevealEdge, ShellCx};
+use craft::ui::runtime::env::{Env, PaneEdge, RevealEdge, ShellCx, with_values};
 use craft::ui::runtime::focus;
 use craft::ui::runtime::frame::{ChromeToggle, request_chrome_toggle};
 use craft::ui::runtime::windows::WindowHost;
@@ -677,13 +677,14 @@ fn shows_panels_alone(shell: &ShellCx) -> bool {
 /// Whether the shell hides the tool rail `panel` while it shows the panels alone. A docked rail shows while its window
 /// edge is revealed.
 fn hides_rail(layout: &Layout<String>, shell: &ShellCx, panel: &str) -> bool {
-    if !is_rail(panel) || !shows_panels_alone(shell) {
-        return false;
-    }
+    is_rail(panel) && shows_panels_alone(shell) && !revealed_edge(layout, shell, panel)
+}
+
+fn revealed_edge(layout: &Layout<String>, shell: &ShellCx, panel: &str) -> bool {
     match column_of(layout, panel).and_then(|(slot, _)| slot) {
-        Some((DockEdge::Start, _)) => !shell.edge_revealed(RevealEdge::Start),
-        Some((DockEdge::End, _)) => !shell.edge_revealed(RevealEdge::End),
-        _ => true,
+        Some((DockEdge::Start, _)) => shell.edge_revealed(RevealEdge::Start),
+        Some((DockEdge::End, _)) => shell.edge_revealed(RevealEdge::End),
+        _ => false,
     }
 }
 
@@ -2182,6 +2183,12 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&S
     // In full screen Shift+Tab shows the panels and no rail.
     let mut kept_panels = app.dock_rt.kept_panels.take();
     let home_hides = home_hides_floating_tools(app);
+    // A Shift+Tab edge reveal normally overrides HidePanels::Except for
+    // the entire dock. On an edge containing the disabled panel, list the
+    // revealed panels explicitly so the preference still applies.
+    let filtered_reveal = shell.filter(|shell| {
+        keeps_tools && !app.session.prefs.parametric_relations && revealed_edge(workspace.layout(), shell, crate::canvas::parametric::PANEL)
+    });
     let hide = if presenting {
         HidePanels::All
     } else if home_hides || !app.session.prefs.parametric_relations || shell.is_some_and(shows_panels_alone) {
@@ -2191,7 +2198,8 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&S
             .into_iter()
             // Filter this pass only. Preserve custom dock and floating positions on disk.
             .filter(|panel| !disabled_panel(app, panel))
-            .filter(|panel| !(home_hides && panel.as_str() == "tools") && (!keeps_tools || is_rail(panel)))
+            .filter(|panel| !(home_hides && panel.as_str() == "tools"))
+            .filter(|panel| !keeps_tools || is_rail(panel) || filtered_reveal.is_some_and(|shell| revealed_edge(layout, shell, panel)))
             .filter(|panel| !shell.is_some_and(|shell| hides_rail(layout, shell, panel)))
             .map(PanelKey::of)
             .collect();
@@ -2232,7 +2240,12 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&S
         if let Some(panel) = raise {
             area = area.raise(panel);
         }
-        if auto_collapse { area.auto_collapse().show(ui) } else { area.show(ui) }
+        let area = if auto_collapse { area.auto_collapse() } else { area };
+        if let Some(shell) = filtered_reveal {
+            with_values(ui, |values| shell.clone().with_panels_hidden(false).put(values), |ui| area.show(ui))
+        } else {
+            area.show(ui)
+        }
     };
     if let Some(at) = around {
         crate::application_frame::paint_around(app, ui, body, at);

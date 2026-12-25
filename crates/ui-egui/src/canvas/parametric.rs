@@ -56,7 +56,7 @@ pub(crate) struct SketchUi {
 
 struct Editor {
     picks: Vec<Pick>,
-    index: Option<usize>,
+    original: Option<(usize, model::Rule)>,
     kind: Kind,
     field: String,
     focus: bool,
@@ -76,15 +76,36 @@ enum Stage {
 }
 
 impl Editor {
+    fn index(&self) -> Option<usize> {
+        self.original.as_ref().map(|(index, _)| *index)
+    }
+
+    // An edit from another control or automation can leave the picks and
+    // index unchanged while replacing the expression or reference setting.
+    fn current(&self, app: &mut VectorcraftApp, sketch: Option<&Sketch>) -> bool {
+        let Some((index, original)) = &self.original else { return true };
+        if sketch.and_then(|s| s.rules.get(*index)) == Some(original) {
+            return true;
+        }
+        let message = tl!("This dimension changed. Reopen it to edit the latest value.");
+        app.sketch.error = message.to_string();
+        app.status(message);
+        false
+    }
+
     fn guide(&self, doc: &Document, sketch: &Sketch) -> Option<model::display::Guide> {
-        match self.index {
+        match self.index() {
             Some(i) => sketch.rules.get(i)?.guide(doc),
             None => model::display::guide(doc, self.kind, &self.picks),
         }
     }
 
     fn submit(&mut self, app: &mut VectorcraftApp, position: Option<craft_geom::Point>) -> bool {
-        let args = if let Some(index) = self.index {
+        let args = if let Some(index) = self.index() {
+            let live = app.session.active().and_then(|st| Sketch::load(&st.doc).ok());
+            if !self.current(app, live.as_ref()) {
+                return false;
+            }
             json!({"action":"update","index":index,"expression":self.field,"reference":self.reference})
         } else {
             json!({"action":"add","kind":self.kind,"picks":self.picks,"expression":self.field,
@@ -423,7 +444,8 @@ fn start(app: &mut VectorcraftApp, kind: Kind, mut picks: Vec<Pick>, index: Opti
         }
         app.sketch.error.clear();
         let stage = if index.is_some() { Stage::Panel } else { Stage::Preview };
-        app.sketch.editor = Some(Editor { picks, index, kind, field, focus: true, stage, typed: false, panel_opened: false, reference });
+        let original = index.zip(stored.map(|(_, rule)| rule.clone()));
+        app.sketch.editor = Some(Editor { picks, original, kind, field, focus: true, stage, typed: false, panel_opened: false, reference });
         if index.is_some() {
             reveal(app);
         }
@@ -729,7 +751,7 @@ fn draw_labels(app: &mut VectorcraftApp, ui: &Ui, space: &CanvasSpace, doc: &Doc
     let painter = ui.painter().with_clip_rect(space.view.rect);
     let text = measurements::INK;
     for (i, r) in sketch.rules.iter().enumerate() {
-        if app.sketch.editor.as_ref().is_some_and(|ed| ed.index == Some(i) && matches!(ed.stage, Stage::Inline(_))) {
+        if app.sketch.editor.as_ref().is_some_and(|ed| ed.index() == Some(i) && matches!(ed.stage, Stage::Inline(_))) {
             continue;
         }
         if !r.kind.dimension()
@@ -796,7 +818,7 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace, c
     {
         let painter = ui.painter().with_clip_rect(bounds);
         let actual = if ed.reference {
-            match ed.index.and_then(|i| sketch.rules.get(i)) {
+            match ed.index().and_then(|i| sketch.rules.get(i)) {
                 Some(rule) => rule.measure(&doc).ok(),
                 None => model::measure(&doc, ed.kind, &ed.picks).ok(),
             }
@@ -1395,6 +1417,43 @@ mod tests {
         frame(&mut app, &ctx, false, vec![]);
         assert_eq!(app.sketch.labels.len(), 1);
     }
+
+    #[test]
+    fn a_saved_dimension_changed_by_automation_cannot_be_overwritten_by_a_stale_editor() {
+        use crate::tests::panel_harness::Panel;
+        for (expression, reference, stage) in [("120", false, Stage::Inline(craft_geom::Point::new(60., 40.))), ("100", true, Stage::Panel)] {
+            let mut app = app();
+            let id = app.run("path.create", json!({"d":"M10 20 L110 20"})).unwrap()["id"].as_u64().unwrap();
+            let line = Pick::object(vectorcraft_doc::NodeId(id));
+            assert!(command(&mut app, json!({"action":"add","kind":Distance,"picks":[line],"expression":"100"})));
+            reset_document(&mut app);
+            start(&mut app, Distance, vec![line], Some(0));
+            let mut ed = app.sketch.editor.take().unwrap();
+            ed.stage = stage;
+            ed.field = "140".into();
+            app.run("parametric.edit", json!({"action":"update","index":0,"expression":expression,"reference":reference})).unwrap();
+            let before = app.run("parametric.inspect", json!({})).unwrap();
+            assert!(!ed.submit(&mut app, None));
+            assert!(!app.sketch.error.is_empty());
+            assert_eq!(app.run("parametric.inspect", json!({})).unwrap(), before);
+            let doc = &app.session.active().unwrap().doc;
+            assert!((model::measure(doc, Distance, &[line]).unwrap() - if reference { 100. } else { 120. }).abs() < 1e-6);
+
+            // Even without a submit, the next frame must dismiss the stale field.
+            app.sketch.error.clear();
+            app.sketch.editor = Some(ed);
+            if matches!(stage, Stage::Inline(_)) {
+                frame(&mut app, &crate::testing::ui_context(), false, vec![]);
+                assert!(app.sketch.editor.is_none() && !app.sketch.error.is_empty());
+            } else {
+                let mut panel = Panel::new(app, show_panel);
+                panel.room(vec2(320., 720.)).frame();
+                let app = panel.app();
+                assert!(app.sketch.editor.is_none() && !app.sketch.error.is_empty());
+            }
+        }
+    }
+
     #[test]
     fn converting_a_reversed_reference_keeps_the_original_signed_value() {
         let mut app = app();

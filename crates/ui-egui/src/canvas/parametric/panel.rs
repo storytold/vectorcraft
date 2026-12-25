@@ -69,9 +69,10 @@ fn remove(ui: &mut Ui, label: String) -> bool {
 pub(super) fn inline_dimension(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace, doc: &Document, sketch: &Sketch) {
     let Some(Stage::Inline(point)) = app.sketch.editor.as_ref().map(|e| e.stage) else { return };
     let Some(mut ed) = app.sketch.editor.take() else { return };
-    if ed.index.is_some_and(|i| sketch.rules.get(i).is_none_or(|r| r.picks != ed.picks || r.kind != ed.kind))
-        || model::measure(doc, ed.kind, &ed.picks).is_err()
-    {
+    if !ed.current(app, Some(sketch)) {
+        return;
+    }
+    if model::measure(doc, ed.kind, &ed.picks).is_err() {
         app.sketch.cancel();
         return;
     }
@@ -93,7 +94,7 @@ pub(super) fn inline_dimension(app: &mut VectorcraftApp, ui: &mut Ui, space: &Ca
         .show(ui.ctx(), |ui| {
             let out = TextField::new(tl!("Dimension value"), Bind::given(ed.field.clone()))
                 .id_salt("inline-dimension-value")
-                .edit_target((ed.kind.label(), ed.index, &ed.picks))
+                .edit_target((ed.kind.label(), ed.index(), &ed.picks))
                 .compact()
                 .width_chars(14)
                 .centred()
@@ -155,9 +156,7 @@ pub(super) fn inline_dimension(app: &mut VectorcraftApp, ui: &mut Ui, space: &Ca
 
 fn edit_dimension(app: &mut VectorcraftApp, ui: &mut Ui, doc: &Document, sketch: &Sketch) {
     let Some(mut ed) = app.sketch.editor.take() else { return };
-    if let Some(i) = ed.index
-        && sketch.rules.get(i).is_none_or(|r| r.picks != ed.picks || r.kind != ed.kind)
-    {
+    if !ed.current(app, Some(sketch)) {
         return;
     }
     heading(ui, tl!(ed.kind.title(doc, &ed.picks)));
@@ -196,7 +195,7 @@ fn edit_dimension(app: &mut VectorcraftApp, ui: &mut Ui, doc: &Document, sketch:
     Field::new(tl!("Value")).show(ui, |ui, _| {
         let out = TextField::new(tl!("Value"), Bind::given(ed.field.clone()))
             .id_salt("dimension-value")
-            .edit_target((ed.kind.label(), ed.index, &ed.picks))
+            .edit_target((ed.kind.label(), ed.index(), &ed.picks))
             .select_on_focus()
             .submits()
             .limit(256_usize)
@@ -225,7 +224,7 @@ fn edit_dimension(app: &mut VectorcraftApp, ui: &mut Ui, doc: &Document, sketch:
     }
     Row::new().wrap(true).show(ui, |ui, _| {
         save |= Button::new(tl!("Apply")).show(ui).clicked();
-        if ed.index.is_none() && Button::new(tl!("Place on canvas")).show(ui).clicked() {
+        if ed.original.is_none() && Button::new(tl!("Place on canvas")).show(ui).clicked() {
             ed.stage = Stage::Place;
         }
         cancel |= Button::new(tl!("Cancel")).show(ui).clicked();

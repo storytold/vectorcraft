@@ -409,7 +409,10 @@ fn item_rows() -> &'static ItemRows {
 /// Appearance, is on macOS alone.
 fn item_rows_on(target: Target) -> ItemRows {
     let mut rows = ItemRows::default();
-    for (name, items) in menus::menu_tree() {
+    // This cache survives preference changes. Keep a row for every optional
+    // rule here and let the window's catalogue decide which rows are visible.
+    let listed = menus::Listed { parametric_relations: true, ..Default::default() };
+    for (name, items) in menus::menu_tree_named(true, &listed) {
         rows.add(&items, &mut vec![name.to_string()], target.platforms());
     }
     rows

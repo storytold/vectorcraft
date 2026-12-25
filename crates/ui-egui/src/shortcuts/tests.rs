@@ -3115,3 +3115,37 @@ fn parametric_preference_releases_option_d_and_rebuilds_the_menus_in_place() {
     app.run("shortcuts.set", json!({"id":"paint.default", "shortcut":"Alt+D"})).unwrap();
     assert!(listed(&mut app, "paint.default").contains(&("paint.default".into(), json!("Alt+D"))));
 }
+
+#[test]
+fn parametric_choices_can_be_bound_and_run_only_when_enabled() {
+    let mut app = new_app();
+    let a = app.run("path.create", json!({"d":"M20 30 L120 30"})).unwrap()["id"].clone();
+    let b = app.run("path.create", json!({"d":"M20 60 L140 90"})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids":[a,b]})).unwrap();
+    let ctx = ready(&mut app);
+    focus_canvas(&mut app, &ctx);
+    let parallel = r#"sketch.choose {"kind":"parallel"}"#;
+    let distance = r#"sketch.choose {"kind":"distance"}"#;
+    for (pass, enabled) in [true, false, true].into_iter().enumerate() {
+        app.run("prefs.set", json!({"key":"parametricRelations","value":enabled})).unwrap();
+        key_frame(&mut app, &ctx, vec![]);
+        key_frame(&mut app, &ctx, vec![]);
+        let choices = listed(&mut app, "sketch.choose");
+        for key in [parallel, distance] {
+            assert_eq!(choices.iter().any(|(id, _)| id == key), enabled, "{key}");
+        }
+        if pass == 0 {
+            bind(&mut app, parallel, "Cmd+Alt+Shift+F9");
+            continue;
+        }
+        key_frame(&mut app, &ctx, tap(Key::F9, cmd() | Modifiers::ALT | Modifiers::SHIFT));
+        let data = app.run("parametric.inspect", json!({})).unwrap();
+        let rules = data["sketch"]["rules"].as_array().unwrap();
+        if enabled {
+            assert_eq!(rules.len(), 1);
+            assert_eq!(rules[0]["kind"], "parallel");
+        } else {
+            assert!(rules.is_empty());
+        }
+    }
+}

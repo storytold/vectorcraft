@@ -3423,3 +3423,19 @@ fn parametric_controls_follow_the_switch_even_with_an_open_panel() {
     h.frames(3);
     assert!(h.named("Auto Relations", Role::CheckBox).is_none());
 }
+
+#[test]
+fn parametric_disabled_stays_hidden_during_a_temporary_dock_reveal() {
+    for toggle in [ChromeToggle::Panels, ChromeToggle::PanelsKeepTools] {
+        let mut h = Harness::new();
+        let tools = matches!(toggle, ChromeToggle::PanelsKeepTools);
+        h.hide_panels(toggle);
+        let layout = h.layout();
+        request_chrome_toggle(&h.ctx, ViewportId::ROOT, ChromeToggle::Reveal(Some(RevealEdge::End)));
+        h.frames(3);
+        assert!(h.tab("Properties").is_some() && h.icon("swatches").is_some(), "the end dock is revealed");
+        assert_eq!(column_rect(&h.app, crate::toolbar::TOOLS).is_some(), tools);
+        assert!(h.icon("Parametric Relations").is_none(), "a reveal must respect the preference");
+        assert_eq!(h.layout(), layout, "filtering the reveal must preserve the saved dock");
+    }
+}
