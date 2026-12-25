@@ -28,7 +28,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "file.open",
         "Open…",
         "Cmd+O",
-        "{path?, params?} → with a path, document.open's result {index, title, format, warnings, …} (null when a dialog asks first or a library loads); `params` are the parameters of the importer plug-in that opens the file; without a path the picker takes one or more files, documents open in separate tabs in the order picked; other supported files keep their usual behavior (a file that can't be opened is reported and the others still open) | {pending: \"fileDialog\"} while the picker is open",
+        "{path?, params?} → with a path, document.open's result {index, title, format, warnings, …} (null when a dialog asks first or a library loads); when an open document was opened from or saved to this file, it comes to the front with its unsaved edits instead (`activated: true`; null while a dialog, a question or a drag holds the active document, and it comes to the front once that ends) and the file is not read again; a file Save does not write back to (a PNG or DXF, a .ai without its VectorCraft document) always opens as a new document; `params` are the parameters of the importer plug-in that opens the file; without a path the picker takes one or more files, documents open in separate tabs in the order picked; other supported files keep their usual behavior (a file that can't be opened is reported and the others still open) | {pending: \"fileDialog\"} while the picker is open",
     ),
     (
         "file.openWith",
@@ -2005,6 +2005,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "{set: index, action?: index, step?: index, included: bool, others?: bool} include or exclude the playback of every step in a set, every step in one action, or one step. With a step and others: true, leave that step unchanged and apply included to every other step in its action (Alt/Option-click). Invalid indexes change nothing. An exclusion that would give the set's action set file more than 8 MiB, counting the steps the recording in progress adds to the set, is an error and changes nothing; a change that leaves the file as large or makes it smaller is never refused → {set, action?, step?, included}",
     ),
     (
+        crate::panels::actions::STEP_DIALOGS,
+        "Toggle Action Step Dialogs",
+        "",
+        "{set: index, action?: index, step?: index, dialog: bool} turn on or off the dialog that playback shows, for every step of a set, every step of one action, or one step (0 is the top set, action or step). A step has a dialog when it applies an effect with settings, other than a 3D effect, SVG Filters or an effect with Load Texture…, or when its recorded params hold a switch, a number, a color, a listed choice or text to change; stops, View menu steps, recorded batches and params that only name objects or places have none. Only the steps that have a dialog change. With the dialog on, ui.action.play waits at the step and shows the dialog `actionStep` with the recorded values: OK runs the step with the values shown and plays on, Cancel ends the playback with the steps already played done, and the recorded step stays as it is. The dialogs are saved with the set. The dialog cells of the Actions panel's rows run this. An invalid index, a dialog that is not true or false, a step without a dialog, or an action or set with no step that has one is an error and changes nothing, and so is turning on dialogs that would give the set's action set file more than 8 MiB, counting the steps the recording in progress adds to the set → {set, action?, step?, dialog}",
+    ),
+    (
         crate::panels::actions::NEW_ACTION,
         "New Action",
         "",
@@ -2020,7 +2026,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         crate::panels::actions::PLAY_ACTION,
         "Play Action",
         "",
-        "{action: name, set?: name} play the Actions panel's action named action at the speed ui.action.playbackOptions sets; set names the set to look in (default: every set). Accelerated plays it as one undoable batch → what command.batch returns. Step by Step and Pause For play its first step now and the others one at a time, each its own undo step, until the last, ui.action.stop, or a step that comes due while a different document is active than after the step before → {results: [the first step's result], pending: the steps left}. An action with a stop, at any speed, plays up to the stop and waits until ui.action.continue or ui.action.stop; at Accelerated the steps between stops are one undoable batch each → {results, pending, atStop?: true when it already waits}. A name no action has, or one that more than one action in the sets looked in has, or an action played while another is still playing step by step or with pauses, is an error and nothing plays",
+        "{action: name, set?: name} play the Actions panel's action named action at the speed ui.action.playbackOptions sets; set names the set to look in (default: every set). Accelerated plays it as one undoable batch → what command.batch returns. Step by Step and Pause For play its first step now and the others one at a time, each its own undo step, until the last, ui.action.stop, or a step that comes due while a different document is active than after the step before → {results: [the first step's result], pending: the steps left}. An action with a stop, at any speed, plays up to the stop and waits until ui.action.continue or ui.action.stop; at Accelerated the steps between stops are one undoable batch each → {results, pending, atStop?: true when it already waits}. At any speed it also waits at a step whose dialog is on (ui.action.stepDialogs) and shows the dialog `actionStep` with the step's recorded values: OK runs the step with the values shown, as its own undo step, and plays on; a value the step refuses keeps the dialog open with the reason; Cancel or ui.action.stop ends the playback, and the steps already played stay → {results, pending, atDialog?: true when it already waits}. A name no action has, or one that more than one action in the sets looked in has, an action with an included step whose dialog is on while no window is open, or an action played while another is still playing step by step or with pauses, is an error and nothing plays",
     ),
     (
         crate::panels::actions::PLAY_AT,
@@ -2050,7 +2056,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         crate::panels::actions::STOP_RECORDING,
         "Stop Playing/Recording",
         "",
-        "{} end the Actions panel's recording and keep its steps, in the action ui.action.new or ui.action.record made for it, or the action ui.action.record named, at the place it named, as the panel's Stop Playing/Recording button does. It also ends an action playing step by step or with pauses, or one waiting at a stop, whose message box closes: the steps played stay and the rest do not run. Recorded steps still past 10,000 in the action, or past 8 MiB in its set's action set file, are left out, and the status bar names the limit. With nothing recording or playing it changes nothing → {stopped}",
+        "{} end the Actions panel's recording and keep its steps, in the action ui.action.new or ui.action.record made for it, or the action ui.action.record named, at the place it named, as the panel's Stop Playing/Recording button does. It also ends an action playing step by step or with pauses, or one waiting at a stop or a step's dialog, whose message box or dialog closes: the steps played stay and the rest do not run. Recorded steps still past 10,000 in the action, or past 8 MiB in its set's action set file, are left out, and the status bar names the limit. With nothing recording or playing it changes nothing → {stopped}",
     ),
     (
         crate::panels::actions::INSERT_STOP,
@@ -2080,7 +2086,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         crate::panels::actions::CONTINUE_PLAYBACK,
         "Continue Action",
         "",
-        "{} play on from the stop the Actions panel's playing action waits at, on the document active now, and close the stop's message box (dialog `actionStopMessage`): the next step runs at once, or at Accelerated the steps up to the next stop as one undo step. The panel's Play Current Selection runs this while an action waits. With no action waiting at a stop it is an error → {results, pending, atStop?}",
+        "{} play on from the stop the Actions panel's playing action waits at, on the document active now, and close the stop's message box (dialog `actionStopMessage`): the next step runs at once, or at Accelerated the steps up to the next stop as one undo step. The panel's Play Current Selection runs this while an action waits. With no action waiting at a stop it is an error, also while one waits at a step's dialog → {results, pending, atStop?, atDialog?}",
     ),
     (
         crate::panels::actions::DELETE_STEP,

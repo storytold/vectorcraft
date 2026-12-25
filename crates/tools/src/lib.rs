@@ -941,9 +941,13 @@ pub(crate) mod testutil {
             cancel_selection: None,
             zoom: 1.0,
             marquee_mode: MarqueeMode::Touching,
+            new_art_basic: true,
             isolation: None,
             paint: p,
             outline: false,
+            show_artboards: true,
+            show_transparency_grid: false,
+            mask_view: false,
             smart_guides: true,
             snap_size_reference: None,
             snap_to_slices: false,
@@ -1038,6 +1042,7 @@ pub(crate) mod testutil {
             precise_cursors: false,
             global_edit: &[],
             interaction_doc: None,
+            interaction_base: None,
         }
     }
 

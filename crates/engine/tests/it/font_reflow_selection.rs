@@ -1,5 +1,6 @@
 use serde_json::{Value, json};
 use vectorcraft_engine::Session;
+use vectorcraft_engine::cmd::documentfonts::{Search, apply, looked_in_current_folder};
 use vectorcraft_text::{FontDb, test_fonts::named_copy};
 
 fn text(session: &mut Session, id: u64) -> String {
@@ -122,6 +123,38 @@ fn refreshing_fonts_clears_a_range_that_moved_into_locked_text() {
 #[test]
 fn refreshing_fonts_clears_a_range_that_split_across_frames() {
     check_uneditable_range("Refresh Selection Split Sans", false);
+}
+
+#[test]
+fn applying_fonts_for_a_background_document_reports_reflow_of_the_active_selection() {
+    let family = "Beside Reflow Selection Sans";
+    let (mut session, [_, b, c], _) = missing_font_story(family);
+    let dir = vectorcraft_testkit::TempDir::new("beside-reflow");
+    std::fs::create_dir(dir.join("Fonts")).unwrap();
+    let font = named_copy(true, (family, "Regular", "Version 1.000", "BesideReflowSelectionSans-Regular")).unwrap();
+    std::fs::write(dir.join("Fonts").join("Beside.ttf"), font).unwrap();
+    let doc = session.doc().unwrap().doc.as_ref().clone();
+    let background = session.add_document(doc, Some(dir.join("doc.vectorcraft").to_string_lossy().into_owned()));
+    let st = &session.documents()[background];
+    let uid = st.uid;
+    let found = Search::of(st, None).unwrap().read();
+
+    assert!(session.set_active(0));
+    let active = session.doc().unwrap().uid;
+    let middle = text(&mut session, b);
+    let last = middle.split_whitespace().last().unwrap();
+    let end = middle.find(last).unwrap() + last.len();
+    session.execute("select.set", &json!({"ids": [b]})).unwrap();
+    session.select_tool("type", Default::default()).unwrap();
+    session.set_tool_option("textSelection", &json!({"editing": b, "anchor": 0, "caret": end}));
+
+    let result = apply(&mut session, uid, found).unwrap();
+    assert_eq!(result["warning"], "The selected characters moved to another frame when the fonts changed. Select them again.");
+    assert_eq!(session.doc().unwrap().uid, active);
+    assert!(session.tool_options()["editing"].is_null());
+    assert!(text(&mut session, c).contains(last));
+    assert!(looked_in_current_folder(&session.documents()[background]));
+    assert!(!looked_in_current_folder(session.doc().unwrap()));
 }
 
 #[test]
@@ -698,4 +731,25 @@ fn a_discarded_font_refresh_preserves_the_selected_story_range() {
     assert_eq!(options["caret"], at);
     assert_eq!(whole_story(&mut session, frames), story);
     assert_eq!(undo_steps(&session), undo, "refreshing fonts and discarding the preview adds no undo step");
+}
+
+#[test]
+fn a_failed_document_font_batch_restores_the_type_range() {
+    let family = "Beside Failed Range Sans";
+    let folder = vectorcraft_testkit::TempDir::new("beside-failed-range");
+    std::fs::create_dir(folder.join("Fonts")).unwrap();
+    let bytes = named_copy(true, (family, "Regular", "Version 1.000", "BesideFailedRangeSans-Regular")).unwrap();
+    std::fs::write(folder.join("Fonts/Range.ttf"), bytes).unwrap();
+    let (mut session, frames, story, _) = story_with_its_last_middle_word_selected(family, true);
+    session.doc_mut().unwrap().links_from = Some(folder.join("story.vectorcraft").to_string_lossy().into_owned());
+    let before = session.tool_options();
+    let failed = session
+        .execute("command.batch", &json!({"commands": [{"command": "text.useDocumentFonts"}, {"command": "select.set", "params": {"ids": "x"}}]}));
+    assert!(failed.unwrap_err().to_string().contains("`select.set`"));
+    assert!(FontDb::global().find_postscript("BesideFailedRangeSans-Regular").is_none());
+    assert_eq!(whole_story(&mut session, frames), story);
+    let after = session.tool_options();
+    for key in ["editing", "anchor", "caret"] {
+        assert_eq!(after[key], before[key], "{key}");
+    }
 }
