@@ -642,7 +642,9 @@ mod tests {
 
     /// A build of the letter A, `width` wide.
     fn proof(style: Style, width: f64) -> Build {
-        let letters = Letters::from([('A', (Rect::new(20., 0., width, 650.).to_path(0.1), 600))]);
+        let mut letters = Letters::from([('A', (Rect::new(20., 0., width, 650.).to_path(0.1), 600))]);
+        // The font names its style, which the store tells the faces of a family apart by.
+        Features { style, ..Default::default() }.apply(&mut letters).unwrap();
         Build::new(&letters, "Store Proof", "", style, None).unwrap()
     }
 
