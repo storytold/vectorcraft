@@ -241,6 +241,7 @@ pub(crate) fn sample_color_at(cx: &ToolContext, p: Point) -> Option<Color> {
 
 /// Opacity-mask luminance after compositing solid painted items and children. `None` means the
 /// bounded sampler could not establish coverage, so callers keep the conservative margin hit.
+/// Template layers in the mask's art count only while the view shows them, as on the canvas.
 pub(crate) fn sample_mask_value(cx: &ToolContext, mask: &vectorcraft_doc::OpacityMask, p: Point) -> Option<f32> {
     fn composite(s: &mut Sampler, levels: &mut [Option<Document>], n: &Node, p: Point) -> Option<(f32, f32)> {
         s.spend(1)?;
@@ -275,7 +276,8 @@ pub(crate) fn sample_mask_value(cx: &ToolContext, mask: &vectorcraft_doc::Opacit
                 if n.clips() {
                     return None;
                 }
-                for child in children {
+                let hide_templates = s.opts.hide_templates;
+                for child in children.iter().filter(|c| !c.hidden_by_view(hide_templates, false)) {
                     over(&mut out, composite(s, levels, child, p)?);
                 }
             }
