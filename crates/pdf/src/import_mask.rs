@@ -56,6 +56,33 @@ fn is_gray(c: &Color) -> bool {
     (0.005..=0.995).contains(&l)
 }
 
+/// Does a mask with the art `art` hide or show all of what it masks at each point, and lessen none of it?
+/// `false` also when that is not told here: only paths in opaque black and white, in groups and clips or
+/// not, are looked into.
+pub(crate) fn is_black_and_white(art: &Node) -> bool {
+    let plain = |i: &AppearanceItem| {
+        i.opacity() >= 0.999
+            && i.blend() == BlendMode::Normal
+            && match i.paint() {
+                Paint::None => true,
+                Paint::Solid { color, .. } => !is_gray(color),
+                _ => false,
+            }
+    };
+    let mut left = vec![art];
+    while let Some(n) = left.pop() {
+        if n.opacity < 0.999 || n.blend != BlendMode::Normal || n.extras().mask.is_some() || !n.appearance.items.iter().all(plain) {
+            return false;
+        }
+        match &n.kind {
+            NodeKind::Group { children, .. } => left.extend(children.iter().map(|c| &**c)),
+            NodeKind::Path { .. } => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// A path covering `page` with one fill and no stroke → the fill's paint and opacity.
 fn covering(n: &Node, page: Rect) -> Option<(&Paint, f32)> {
     let NodeKind::Path { path, .. } = &n.kind else { return None };

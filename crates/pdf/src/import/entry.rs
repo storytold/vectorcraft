@@ -64,6 +64,11 @@ pub(super) const GLYPHS_PARTED: &str =
 pub(super) const GROUP_TAKEN_APART: &str = "a see-through group that hides the art below it in a knockout group was taken apart: \
      its objects hide each other where they overlap";
 
+/// Warning: the limits of an import left no room for a copy of a soft mask on each of two objects that
+/// overlap.
+pub(super) const MASK_SHARED: &str = "the file draws too many objects through soft masks, or too long ones, to mask each one alone: \
+     some that overlap hide each other where they are see-through";
+
 /// [`MAX_OBJECTS`], lowered by tests that need an import past it.
 #[cfg(not(test))]
 pub(super) fn max_objects() -> usize {
