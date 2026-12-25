@@ -5,8 +5,9 @@
 
 use craft::behavior::IconId;
 use vectorcraft_engine::Prefs;
+pub(crate) use vectorcraft_engine::cmd::prefscmds::CONSTRUCTION_ANGLES as ANGLE_SETS;
 
-use super::{Node, Sep, Value, VectorcraftApp, c, heading, json};
+use super::{Node, Sep, Value, VectorcraftApp, c, cp, heading, json, sub};
 
 /// The command that turns Smart Guides on and off.
 pub(crate) const SMART_GUIDES: &str = "view.smartGuides";
@@ -16,6 +17,15 @@ pub(crate) const PREFERENCES: &str = "view.smartGuides.preferences";
 
 /// The label of [`PREFERENCES`].
 pub(crate) const PREFERENCES_LABEL: &str = "Smart Guides Preferences…";
+
+/// The command that turns Construction Guides on and off.
+pub(crate) const CONSTRUCTION: &str = "view.smartGuides.construction";
+
+/// The command that sets the angles the construction guides follow to one of [`ANGLE_SETS`].
+pub(crate) const ANGLES: &str = "view.smartGuides.constructionAngles";
+
+/// The label of the submenu of [`ANGLES`], under Construction Guides.
+pub(crate) const ANGLES_LABEL: &str = "Construction Guide Angles";
 
 /// Where the menus show an option.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,18 +73,45 @@ impl GuideOption {
         (self.on)(prefs)
     }
 
-    /// Why the option has no effect now, in English: it needs Smart Guides, and `guides` says they are off.
-    pub(crate) fn idle_reason(&self, guides: bool) -> Option<&'static str> {
-        (self.needs_guides && !guides).then_some(tl_later!("Has no effect while Smart Guides is off."))
-    }
-
-    /// The tooltip of its rows and its button, translated: what the preference does, as the Preferences window says it,
-    /// then [`Self::idle_reason`].
+    /// The tooltip of its rows and its button, translated ([`tip`]).
     pub(crate) fn tip(&self, guides: bool) -> String {
-        let what = crate::prefs_dialog::description(self.key).map(|sentence| tl!(sentence));
-        let lines: Vec<&str> = what.into_iter().chain(self.idle_reason(guides).map(|reason| tl!(reason))).collect();
-        lines.join("\n")
+        tip(self.id, self.key, guides)
     }
+}
+
+/// Why command `id` has no effect now, in English: it is a choice that needs Smart Guides, and `guides` says they are
+/// off.
+pub(crate) fn idle_reason(id: &str, guides: bool) -> Option<&'static str> {
+    let needs_guides = id == ANGLES || option(id).is_some_and(|option| option.needs_guides);
+    (needs_guides && !guides).then_some(tl_later!("Has no effect while Smart Guides is off."))
+}
+
+/// The tooltip of command `id`, which sets preference `key`, translated: what the preference does, as the Preferences
+/// window says it, then [`idle_reason`].
+fn tip(id: &str, key: &str, guides: bool) -> String {
+    let what = crate::prefs_dialog::description(key).map(|sentence| tl!(sentence));
+    let lines: Vec<&str> = what.into_iter().chain(idle_reason(id, guides).map(|reason| tl!(reason))).collect();
+    lines.join("\n")
+}
+
+/// The preference [`ANGLES`] sets.
+const ANGLES_KEY: &str = "constructionAngles";
+
+/// The tooltip of the Construction Guide Angles submenu's row in the Smart Guides menu, translated ([`tip`]). What the
+/// Preferences window says of the angles names Construction Guides, so a row dimmed while they are off is explained.
+pub(crate) fn angles_tip(guides: bool) -> String {
+    tip(ANGLES, ANGLES_KEY, guides)
+}
+
+/// Why the rows of [`ANGLES`] are dimmed, in English: Construction Guides is off.
+pub(super) fn off_reason(prefs: &Prefs, id: &str) -> Option<&'static str> {
+    (id == ANGLES && !prefs.construction_guides).then_some("turn on Construction Guides first")
+}
+
+/// The place in [`ANGLE_SETS`] of the set in use. A name that is none of them, as a hand-edited preferences file can
+/// hold, stands for the default, as it does for the guides ([`vectorcraft_tools::guides::construction_angles`]).
+pub(crate) fn angle_set(prefs: &Prefs) -> usize {
+    ANGLE_SETS.iter().position(|(set, _)| *set == prefs.construction_angles).unwrap_or(0)
 }
 
 /// An option of `group` that works with Smart Guides on or off.
@@ -108,7 +145,7 @@ pub(crate) static OPTIONS: [GuideOption; 16] = [
     }),
     // Snap to Grid's marks and Snap to Glyph follow Alignment Guides with Smart Guides off too.
     always("view.smartGuides.alignment", "alignmentGuides", "Alignment Guides", Group::Guides, |p| p.alignment_guides),
-    with_guides("view.smartGuides.construction", "constructionGuides", "Construction Guides", Group::Guides, |p| p.construction_guides),
+    with_guides(CONSTRUCTION, "constructionGuides", "Construction Guides", Group::Guides, |p| p.construction_guides),
     with_guides("view.smartGuides.spacing", "spacingGuides", "Spacing Guides", Group::Guides, |p| p.spacing_guides),
     with_guides("view.smartGuides.drawingSpacing", "drawingSpacingGuides", "Drawing Spacing Guides", Group::Guides, |p| p.drawing_spacing_guides),
     with_guides("view.smartGuides.distance", "distanceGuides", "Invoke Distance Guides", Group::Guides, |p| p.distance_guides),
@@ -147,12 +184,19 @@ pub(crate) fn icon(id: &str) -> Option<IconId> {
     crate::custom_toolbars::items::icon(id, crate::icons::ToolIcons::Current).map(IconId::new)
 }
 
-/// The rows of View › Smart Guides: the switch, the sections and the way to the Preferences page.
+/// The rows of View › Smart Guides: the switch, the sections, with the angles under Construction Guides, and the way to
+/// the Preferences page.
 pub(super) fn menu_items() -> Vec<Node> {
     let mut items = vec![c("Smart Guides", SMART_GUIDES)];
     for (group, title) in SECTIONS {
         items.push(heading(title));
-        items.extend(rows(group));
+        for (_, option) in of_group(group) {
+            items.push(c(option.label, option.id));
+            if option.id == CONSTRUCTION {
+                let sets = ANGLE_SETS.iter().map(|(set, label)| cp(label, ANGLES, json!({ "angles": set })));
+                items.push(sub(ANGLES_LABEL, sets.collect()));
+            }
+        }
     }
     items.extend([Sep, c(PREFERENCES_LABEL, PREFERENCES)]);
     items
@@ -170,6 +214,31 @@ pub(super) fn run(app: &mut VectorcraftApp, option: &GuideOption, params: &Value
     app.run("prefs.set", json!({"key": option.key, "value": on}))?;
     crate::prefs_dialog::snapshot(app);
     Ok(json!(on))
+}
+
+/// Sets the angles the construction guides follow to the set `angles` names, or with no parameters reads the set in use.
+/// Returns that set. Construction Guides itself stays as it is, and a refused call changes nothing.
+pub(super) fn run_angles(app: &mut VectorcraftApp, params: &Value) -> Result<Value, String> {
+    if !params.is_null() && params.as_object().is_none_or(|p| !p.is_empty()) {
+        let (set, _) = params
+            .as_object()
+            .filter(|p| p.len() == 1)
+            .and_then(|p| p.get("angles"))
+            .and_then(Value::as_str)
+            .and_then(|wanted| ANGLE_SETS.iter().find(|(set, _)| *set == wanted))
+            .ok_or_else(|| {
+                let sets: Vec<&str> = ANGLE_SETS.iter().map(|(set, _)| *set).collect();
+                format!("{ANGLES} takes only `angles`, one of {}", sets.join(", "))
+            })?;
+        app.run("prefs.set", json!({"key": ANGLES_KEY, "value": set}))?;
+        crate::prefs_dialog::snapshot(app);
+    }
+    Ok(json!({"angles": ANGLE_SETS[angle_set(&app.session.prefs)].0}))
+}
+
+/// Whether the row of [`ANGLES`] with `params` names the set in use.
+pub(super) fn is_angle_set(prefs: &Prefs, params: &Value) -> bool {
+    params.get("angles").and_then(Value::as_str) == Some(ANGLE_SETS[angle_set(prefs)].0)
 }
 
 /// Opens Preferences at Smart Guides.

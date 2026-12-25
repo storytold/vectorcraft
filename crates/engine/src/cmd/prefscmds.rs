@@ -130,6 +130,16 @@ pub const EAST_ASIAN_UNITS: &[(&str, &str)] = &{
     out
 };
 const LINE_STYLE: &[(&str, &str)] = &[("lines", "Lines"), ("dots", "Dots")];
+/// The sets of Smart Guides › Construction Guide Angles (`constructionAngles`), as (value, label). The first one is the
+/// default.
+pub const CONSTRUCTION_ANGLES: &[(&str, &str)] = &[
+    ("90° & 45° Angles", "90° & 45° Angles"),
+    ("30° Angles", "30° Angles"),
+    ("45° Angles", "45° Angles"),
+    ("60° Angles", "60° Angles"),
+    ("90° Angles", "90° Angles"),
+    ("90° & 45° & 30° Angles", "90° & 45° & 30° Angles"),
+];
 /// Performance › Graphics Processor (`gpuPreference`), read by the desktop app at startup. The
 /// values are WebGPU's power preferences plus `automatic`; 0.5.0's default, `powerSaving`, reads as
 /// `automatic` (#502).
@@ -377,20 +387,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("objectHighlighting", "Smart Guides", "Display Options", "Object Highlighting", bool),
     p!("transformToolsGuides", "Smart Guides", "Display Options", "Transform Tools", bool),
     p!("constructionGuides", "Smart Guides", "Display Options", "Construction Guides", bool),
-    p!(
-        "constructionAngles",
-        "Smart Guides",
-        "Display Options",
-        "Construction Guide Angles",
-        choice(&[
-            ("90° & 45° Angles", "90° & 45° Angles"),
-            ("30° Angles", "30° Angles"),
-            ("45° Angles", "45° Angles"),
-            ("60° Angles", "60° Angles"),
-            ("90° Angles", "90° Angles"),
-            ("90° & 45° & 30° Angles", "90° & 45° & 30° Angles"),
-        ])
-    ),
+    p!("constructionAngles", "Smart Guides", "Display Options", "Construction Guide Angles", choice(CONSTRUCTION_ANGLES)),
     p!("typePathAngleTicks", "Smart Guides", "Display Options", "Angle Ticks for Type on a Path", bool),
     p!("anchorPathLabels", "Smart Guides", "Display Options", "Anchor/Path Labels", bool),
     p!("measurementLabels", "Smart Guides", "Display Options", "Measurement Labels", bool),

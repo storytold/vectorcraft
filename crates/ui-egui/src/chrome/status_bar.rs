@@ -1352,6 +1352,39 @@ mod tests {
         assert_eq!(app.ui.engine_prefs["rotationAngleTicks"], json!(true), "the preferences to save hold the choice");
     }
 
+    /// Construction Guide Angles in the Smart Guides menu opens a submenu with the set in use checked, and a row of it sets
+    /// the preference. Its row is dimmed while Construction Guides is off.
+    #[test]
+    fn the_smart_guides_menu_sets_the_construction_guide_angles() {
+        use craft::behavior::Mixed;
+        let mut panel = settled_status_bar();
+        panel.room(egui::vec2(1600.0, 900.0));
+        {
+            let mut app = panel.app();
+            app.session.prefs.construction_guides = true;
+            app.session.prefs.construction_angles = "60° Angles".into();
+        }
+        panel.frame();
+        panel.frame();
+        panel.click("Smart Guides Options");
+        assert!(panel.menu_item_enabled("Construction Guide Angles"));
+        panel.click_menu_item("Construction Guide Angles");
+        panel.frame();
+        panel.frame();
+        assert_eq!(panel.toggled("60° Angles"), Some(Mixed::Same(true)));
+        assert_eq!(panel.toggled("90° & 45° Angles"), Some(Mixed::Same(false)), "the row is named in full, `&` included");
+        panel.click_role("90° & 45° Angles", Role::MENU_ITEM_CHECK_BOX);
+        assert_eq!(panel.app().session.prefs.construction_angles, "90° & 45° Angles");
+        assert_eq!(panel.app().ui.engine_prefs["constructionAngles"], json!("90° & 45° Angles"), "the preferences to save hold it");
+
+        panel.app().session.prefs.construction_guides = false;
+        panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+        panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+        panel.frame();
+        panel.click("Smart Guides Options");
+        assert!(!panel.menu_item_enabled("Construction Guide Angles"));
+    }
+
     /// Hide Snapping Controls in the Status Bar takes the three snapping buttons and the Smart Guides and Snapping menus
     /// out of the bar in the next frames and leaves the rest of the bar and the snapping itself as they were. Turned off, it brings
     /// them back. Hide Snap Options in the Properties Panel leaves the bar alone.

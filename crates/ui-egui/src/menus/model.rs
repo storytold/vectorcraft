@@ -192,7 +192,7 @@ fn rows_key(app: &VectorcraftApp, input: Option<u64>) -> u64 {
     crate::application_frame::menu_key(app).hash(&mut h);
     prefs.menu_toggle_checkmarks.hash(&mut h);
     // View › Smart Guides and View › Snapping: their checks, and the tooltip of a row that needs Smart Guides on.
-    (super::smart_guides::states(prefs), v.smart_guides).hash(&mut h);
+    (super::smart_guides::states(prefs), super::smart_guides::angle_set(prefs), v.smart_guides).hash(&mut h);
     (v.edges, v.templates, v.corner_widgets, v.shape_widgets, v.text_threads, v.hidden_chars, v.gradient_annotator).hash(&mut h);
     (v.live_paint_gaps, v.curvature_comb, v.artboards, v.rulers, v.video_rulers, v.bounding_box, v.guides, v.grid).hash(&mut h);
     (app.outline_view(), s.guides_locked(), s.slices_hidden()).hash(&mut h);
@@ -1318,7 +1318,7 @@ impl Build<'_> {
         }
         let mut tooltip = None;
         // A Smart Guides choice that has no effect while Smart Guides is off says so.
-        let idle = super::smart_guides::option(id).and_then(|option| option.idle_reason(self.app.ui.view.smart_guides));
+        let idle = super::smart_guides::idle_reason(id, self.app.ui.view.smart_guides);
         // Expand… dimmed for appearance attributes says so in its tooltip; `why` holds what its check found, kept from
         // the state above.
         let appearance_first = crate::dialogs::expand::appearance_first();

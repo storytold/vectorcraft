@@ -91,6 +91,7 @@ fn view_snapping_submenu_keeps_top_level_commands_and_shortcuts() {
         ("Snap Only to the Active Artboard", "view.snapActiveArtboardOnly"),
         ("Snap Only Inside the Isolated Group", "view.snapIsolatedGroupOnly"),
         ("Pixel Snapping Options…", "view.snapToPixel.options"),
+        ("Snap to Glyph Options…", "view.snapToGlyph.options"),
     ];
     let commands: Vec<_> = command_rows(items).into_iter().map(|(label, id, _)| (label, id)).collect();
     assert_eq!(commands, expected);
@@ -161,6 +162,50 @@ fn a_smart_guides_choice_flips_its_preference_alone() {
     assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
 }
 
+/// View › Smart Guides › Construction Guide Angles follows Construction Guides: it sets the angles that `prefs.get` and
+/// the Preferences window read, checks the set in use, and is dimmed with a reason while Construction Guides is off. With
+/// no parameters the command reads the set, and a refused call changes nothing.
+#[test]
+fn construction_guide_angles_sets_the_preference_and_checks_the_set_in_use() {
+    let command = super::smart_guides::ANGLES;
+    let view = menu_nodes("View");
+    let items = submenu_nodes(&view, "Smart Guides").expect("View › Smart Guides");
+    let guides = items.iter().position(|n| matches!(n, Node::Item(it) if it.command.id == "view.smartGuides.construction")).unwrap();
+    assert!(matches!(&items[guides + 1], Node::Submenu { .. }), "the angles are right under Construction Guides");
+    let angles = submenu_nodes(items, "Construction Guide Angles").expect("the angles submenu");
+    let rows = command_rows(angles);
+    assert!(rows.iter().all(|(_, id, _)| *id == command));
+
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({})).unwrap();
+    app.session.prefs.construction_guides = true;
+    let undo = app.session.active().unwrap().history.undo.len();
+    let shown = |app: &VectorcraftApp| -> Vec<String> {
+        rows.iter().filter(|(_, id, p)| checked(app, id, p) == Some(true)).map(|(label, ..)| label.to_string()).collect()
+    };
+    assert_eq!(shown(&app), ["90° & 45° Angles"], "the default");
+    assert_eq!(checked(&app, command, &json!({})), None, "no set named, nothing to check");
+
+    assert_eq!(app.run(command, json!({"angles": "30° Angles"})).unwrap(), json!({"angles": "30° Angles"}));
+    assert_eq!(app.run("prefs.get", json!({"key": "constructionAngles"})).unwrap(), json!("30° Angles"));
+    assert_eq!(app.ui.engine_prefs["constructionAngles"], json!("30° Angles"), "the preferences to save hold it");
+    assert_eq!(shown(&app), ["30° Angles"]);
+    for bad in
+        [json!({"angles": "35° Angles"}), json!({"angles": 30}), json!({"set": "90° Angles"}), json!({"angles": "90° Angles", "x": 1}), json!([])]
+    {
+        assert!(app.run(command, bad.clone()).is_err(), "{bad}");
+        assert_eq!(app.run(command, json!({})).unwrap(), json!({"angles": "30° Angles"}), "{bad} changes nothing");
+    }
+
+    let (_, id, params) = rows[0];
+    assert!(enabled(&app, id));
+    app.run("view.smartGuides.construction", json!({})).unwrap();
+    assert!(!app.session.prefs.construction_guides);
+    assert_eq!(super::state::shown_state(&app, id, params), Some((false, Some(false))), "dimmed, and the check stays readable");
+    assert_eq!(super::why_off(&app, id), Some(Some("turn on Construction Guides first".into())));
+    assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
+}
+
 /// While Smart Guides is off, a choice that needs them stays available and its row says why it has no effect; the other
 /// choices, and every choice while Smart Guides is on, say nothing.
 #[test]
@@ -180,6 +225,8 @@ fn a_choice_that_needs_smart_guides_says_so_while_they_are_off() {
     assert_eq!(row(false, ticks).as_deref(), Some("Has no effect while Smart Guides is off."));
     assert_eq!(row(true, ticks), None);
     assert_eq!(row(false, "view.smartGuides.measurementLabels"), None);
+    // Construction Guides is on by default, so the angles are available.
+    assert_eq!(row(false, super::smart_guides::ANGLES).as_deref(), Some("Has no effect while Smart Guides is off."));
 }
 
 #[test]

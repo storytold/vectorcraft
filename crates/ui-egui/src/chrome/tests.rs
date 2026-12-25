@@ -291,6 +291,14 @@ fn review_8687_status_snapping_uses_existing_commands_and_accessible_state() {
         assert_eq!(app.session.tool_id(), tool);
         assert_eq!(app.view().map(|v| (v.zoom, v.rotation)), camera);
     }
+    bar.settle().click("Snapping").settle();
+    bar.click(tl!("Snap to Glyph Options…")).settle();
+    let app = bar.app();
+    let glyph = app
+        .dialogs()
+        .expect("the native dialog host")
+        .with(|host| host.open_dialogs().into_iter().find(|dialog| dialog.key.as_deref() == Some(crate::dialogs::glyph_snap_options::KIND)));
+    assert_eq!(glyph.expect("the Snap to Glyph Options dialog").fields, Some(json!(app.session.prefs.glyph_snap)));
 }
 
 fn review_8687_menu_row(bar: &Shown, name: &str) -> Target {

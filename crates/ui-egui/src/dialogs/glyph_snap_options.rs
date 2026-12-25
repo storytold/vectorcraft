@@ -1,6 +1,7 @@
-//! Snap to Glyph Options (Preferences › Smart Guides › Snapping): which guides View › Snap to Glyph
-//! gives, the options the Character panel's Show Snap to Glyph Options block shows. OK runs
-//! `view.snapToGlyph.options` (the options live in the preferences); Cancel leaves them as they were.
+//! Snap to Glyph Options (View › Snapping, the Control and status bars' Snapping menu and Preferences ›
+//! Smart Guides › Snapping): which guides View › Snap to Glyph gives, the options the Character panel's
+//! Show Snap to Glyph Options block shows. OK runs `view.snapToGlyph.options` (the options live in the
+//! preferences); Cancel leaves them as they were.
 //!
 //! Fields: `baseline`, `xHeight`, `bounds`, `proximity`, `angular` and `anchors` (bool). While Snap
 //! to Glyph is off at open, the options stay editable and a note says they take effect once it is on.
@@ -14,6 +15,17 @@ use crate::VectorcraftApp;
 
 /// The dialog kind of Snap to Glyph Options.
 pub const KIND: &str = "glyphSnapOptions";
+
+/// Open the dialog with the current options.
+pub fn open(app: &mut VectorcraftApp) {
+    let opened = app.ui_ctx.clone().and_then(|ctx| {
+        let (dialog, ok) = dialog(app, &ctx);
+        host::open_held(app, dialog, ok)
+    });
+    if opened.is_none() {
+        app.status(tl!("No window to show the dialog in.").to_string());
+    }
+}
 
 /// The dialog with the current options, and what its OK runs.
 pub(crate) fn dialog(app: &VectorcraftApp, ctx: &egui::Context) -> (HostedParamDialog, host::HeldOk<ParamResult>) {

@@ -185,8 +185,9 @@ fn command_rows(ui: &mut Ui, rows: &[CommandRow]) -> Option<(&'static str, Value
     ran
 }
 
-/// The Control bar's Smart Guides and Snapping menus; every change uses its existing command, and Pixel
-/// Snapping Options… opens the dialog of `view.snapToPixel.options`.
+/// The Control bar's Smart Guides and Snapping menus; every change uses its existing command. Pixel Snapping
+/// Options… and Snap to Glyph Options… open the dialogs of `view.snapToPixel.options` and
+/// `view.snapToGlyph.options`.
 fn snapping_menus(app: &mut VectorcraftApp, ui: &mut Ui) {
     let checks = SnapChecks::of(app);
     for (menu, rank) in [(SnapMenu::SmartGuides, rank::SMART_GUIDES), (SnapMenu::Snapping, rank::SNAPPING)] {
@@ -234,6 +235,8 @@ impl SnapMenu {
 pub(super) struct SnapChecks {
     /// Whether each of [`smart_guides::OPTIONS`] is on.
     options: smart_guides::States,
+    /// The place in [`smart_guides::ANGLE_SETS`] of the construction guides' angles.
+    angle_set: usize,
     /// The current document has a marked size and the snap to it is on, so Clear Size Reference has something to turn
     /// off. A reset or an import of the preferences can turn the snap off and leave the mark.
     snaps_to_marked_size: bool,
@@ -265,6 +268,7 @@ impl SnapChecks {
         let (view, prefs) = (&app.ui.view, &app.session.prefs);
         SnapChecks {
             options: smart_guides::states(prefs),
+            angle_set: smart_guides::angle_set(prefs),
             snaps_to_marked_size: prefs.snap_to_size_reference && app.session.active().is_some_and(|st| st.has_size_reference()),
             smart_guides: view.smart_guides,
             snap_to_point: view.snap_to_point,
@@ -288,7 +292,8 @@ fn with_icon(item: MenuItem<'_>, icon: Option<IconId>) -> MenuItem<'_> {
     }
 }
 
-/// Shows the rows of the options of `group`, with their icons while `icons`; returns the command of the one that ran.
+/// Shows the rows of the options of `group`, with their icons while `icons`, and the angles under Construction Guides;
+/// returns the command and params of the one that ran.
 fn option_rows(group: Group, icons: bool, checks: &SnapChecks, ui: &mut Ui) -> Option<(&'static str, Value)> {
     let mut ran = None;
     for (i, option) in smart_guides::of_group(group) {
@@ -297,7 +302,28 @@ fn option_rows(group: Group, icons: bool, checks: &SnapChecks, ui: &mut Ui) -> O
         if with_icon(item, icon).show(ui).ran {
             ran = Some((option.id, json!({})));
         }
+        if option.id == smart_guides::CONSTRUCTION {
+            ran = angle_rows(checks.options[i], checks, ui).or(ran);
+        }
     }
+    ran
+}
+
+/// Shows the submenu of the angles the construction guides follow, the set in use checked. Its row is dimmed while
+/// Construction Guides (`construction`) is off. Returns the command and params of the set chosen.
+fn angle_rows(construction: bool, checks: &SnapChecks, ui: &mut Ui) -> Option<(&'static str, Value)> {
+    let label = tl!(smart_guides::ANGLES_LABEL);
+    let head = MenuItem::submenu(label).enabled(construction).tooltip(smart_guides::angles_tip(checks.smart_guides));
+    let head = with_icon(head, smart_guides::icon(smart_guides::ANGLES)).show(ui);
+    let mut ran = None;
+    Menu::show_submenu_for(ui, label, head, |ui, _| {
+        for (i, (set, name)) in smart_guides::ANGLE_SETS.iter().enumerate() {
+            // A single `&` in a row's label marks its letter key.
+            if MenuItem::new(tl!(name).replace('&', "&&")).check(i == checks.angle_set).show(ui).ran {
+                ran = Some((smart_guides::ANGLES, json!({ "angles": set })));
+            }
+        }
+    });
     ran
 }
 
@@ -338,6 +364,7 @@ fn snapping_menu_contents(checks: SnapChecks, ui: &mut Ui) -> Option<(&'static s
             toggle(tl!("Snap to Pixel"), "view.snapToPixel", checks.snap_to_pixel),
             toggle(tl!("Snap to Glyph"), "view.snapToGlyph", checks.snap_to_glyph),
             action(tl!("Pixel Snapping Options…"), "view.snapToPixel.options", true),
+            action(tl!("Snap to Glyph Options…"), "view.snapToGlyph.options", true),
         ],
         vec![
             preference(tl!("Snap Moved Objects by Nearest Point"), "snapMovedNearest", checks.snap_moved_nearest),

@@ -344,6 +344,11 @@ fn open_view_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
         crate::dialogs::pixel_snap_options::open(app);
         return true;
     }
+    // Snap to Glyph Options: a dialog with the current options.
+    if id == "view.snapToGlyph.options" && p.as_object().is_none_or(|o| o.is_empty()) {
+        crate::dialogs::glyph_snap_options::open(app);
+        return true;
+    }
     // Area Type Options and Type on a Path Options: dialogs with the selected type's current
     // values (the command's query), less those the dialog leaves alone. The open dialog's preview goes
     // first, so the values are the type's own; when the query fails, that dialog previews again.
@@ -457,6 +462,13 @@ fn open_view_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
     if id == super::snapping_presets::COMMAND && p.as_object().is_none_or(|o| o.is_empty()) {
         let preset = super::snapping_presets::current(&app.ui.view);
         let _ = app.run("ui.paramDialog", json!({"command": id, "label": "Snapping Preset", "params": {"preset": preset}}));
+        return true;
+    }
+    // Construction Guide Angles with no set, as the command palette and a toolbar button run it, asks for the set the
+    // same way.
+    if id == super::smart_guides::ANGLES && p.as_object().is_none_or(|o| o.is_empty()) {
+        let set = super::smart_guides::ANGLE_SETS[super::smart_guides::angle_set(&app.session.prefs)].0;
+        let _ = app.run("ui.paramDialog", json!({"command": id, "label": super::smart_guides::ANGLES_LABEL, "params": {"angles": set}}));
         return true;
     }
     false

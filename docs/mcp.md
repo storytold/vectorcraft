@@ -17351,6 +17351,8 @@ default view) and to the mouse; they change what the tools show, how far a targe
 lands on. In the desktop app, View › Smart Guides and View › Snapping have a command for the choices that are on or
 off, such as `view.smartGuides.rotationAngleTicks`, `view.smartGuides.objectHighlighting` and `view.allowSnapping`.
 Each one takes no parameters, flips its preference and returns the new state. None of them turns Smart Guides on.
+`view.smartGuides.constructionAngles {angles?}` sets `constructionAngles` to one of the sets listed below, or with `{}`
+reads the set in use, and returns `{angles}`; any other value or parameter is refused and changes nothing.
 `view.smartGuides.preferences` opens Preferences at Smart Guides. Use `prefs.set` to set a preference to a given value.
 
 - `allowSnapping` is on by default. Set it to `false` with `prefs.set` to suspend Smart Guides and snapping to
@@ -17519,8 +17521,8 @@ Each one takes no parameters, flips its preference and returns the new state. No
   inside one of those modes is. It takes `true` or `false`, also as the strings `"true"` and `"false"`; any other
   value is refused.
 
-The Snap to Glyph options (the desktop app's Character panel menu › Show Snap to Glyph Options; View › Snap to Glyph
-is the desktop app's): `view.snapToGlyph.options {baseline?, xHeight?, bounds?, proximity?, angular?, anchors?}` (or
+The Snap to Glyph options (in the desktop app, Character panel menu › Show Snap to Glyph Options, and View › Snapping
+and the Snapping menus › Snap to Glyph Options…; View › Snap to Glyph is the desktop app's): `view.snapToGlyph.options {baseline?, xHeight?, bounds?, proximity?, angular?, anchors?}` (or
 `prefs.get`/`prefs.set` with key `glyphSnap`, a partial object) reads and sets which guides Snap to Glyph gives, all on
 by default: the baseline and the x-height of a single line of type, the glyph bounds (each glyph's edges and corners, turning with rotated type), the
 proximity guides at both edges of each character's width, the angular guides (along a glyph's slanted strokes, and

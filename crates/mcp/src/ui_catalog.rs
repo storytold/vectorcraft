@@ -626,6 +626,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "{} toggle Smart Guides › Construction Guides (the constructionGuides preference); it has no effect while view.smartGuides is off → true when on",
     ),
     (
+        "view.smartGuides.constructionAngles",
+        "Construction Guide Angles",
+        "",
+        "{angles?: \"90° & 45° Angles\"|\"30° Angles\"|\"45° Angles\"|\"60° Angles\"|\"90° Angles\"|\"90° & 45° & 30° Angles\"} set the angles the construction guides follow (the constructionAngles preference); they have no effect while Construction Guides or view.smartGuides is off; omitted reads the set in use → {angles}",
+    ),
+    (
         "view.smartGuides.spacing",
         "Spacing Guides",
         "",

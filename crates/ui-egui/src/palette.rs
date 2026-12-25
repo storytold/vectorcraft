@@ -1332,7 +1332,7 @@ mod tests {
     fn a_pick_opens_the_dialog_its_menu_item_opens() {
         type Opened = fn(&VectorcraftApp) -> bool;
         let any: Opened = |app| app.any_dialog_open();
-        let expected: [(&str, Opened); 7] = [
+        let expected: [(&str, Opened); 8] = [
             ("object.path.cleanUp", any),
             ("object.mesh.create", any),
             ("type.smartPunctuation", |app| {
@@ -1345,6 +1345,10 @@ mod tests {
             ("view.snapToPixel.options", |app| {
                 app.dialogs()
                     .is_some_and(|d| d.with(|h| h.open_dialogs().iter().any(|d| d.key.as_deref() == Some(crate::dialogs::pixel_snap_options::KIND))))
+            }),
+            ("view.snapToGlyph.options", |app| {
+                app.dialogs()
+                    .is_some_and(|d| d.with(|h| h.open_dialogs().iter().any(|d| d.key.as_deref() == Some(crate::dialogs::glyph_snap_options::KIND))))
             }),
             // File › Cut… stands in for Export Cut File, which is no result: its OK asks where to save.
             ("ui.cutDialog", |app| {
@@ -1395,6 +1399,31 @@ mod tests {
         crate::tests::picks::answer_dialog(&mut app, dialog, &[("preset", json!("default"))], true);
         assert!(!app.any_dialog_open());
         assert_eq!(in_use(&mut app), "default");
+    }
+
+    /// A pick of Construction Guide Angles opens a dialog on the set in use, and OK applies the one chosen. While
+    /// Construction Guides is off the pick opens nothing and says why.
+    #[test]
+    fn a_pick_of_construction_guide_angles_asks_for_the_set() {
+        let command = menus::smart_guides::ANGLES;
+        let mut app = app_on(Session::new());
+        app.run(command, json!({"angles": "60° Angles"})).unwrap();
+
+        pick(&mut app, command);
+        close_dialogs(&mut app, true);
+        assert_eq!(app.session.prefs.construction_angles, "60° Angles", "OK with nothing changed keeps the set in use");
+
+        pick(&mut app, command);
+        let dialog = crate::tests::picks::open_dialogs(&app).pop().expect("the dialog").id;
+        crate::tests::picks::answer_dialog(&mut app, dialog, &[("angles", json!("90° & 45° & 30° Angles"))], true);
+        assert!(!app.any_dialog_open());
+        assert_eq!(app.session.prefs.construction_angles, "90° & 45° & 30° Angles");
+
+        app.session.prefs.construction_guides = false;
+        app.ui.status.clear();
+        pick(&mut app, command);
+        assert!(!app.any_dialog_open());
+        assert!(app.ui.status.contains("turn on Construction Guides first"), "{}", app.ui.status);
     }
 
     /// Every palette command whose menu bar items all give it the same params does what a click on

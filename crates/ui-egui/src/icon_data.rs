@@ -55,6 +55,7 @@ pub static ICONS: &[(&str, &[u8])] = &[
     ("dc-clear", include_bytes!("../../../assets/icons/dc-clear.svg")),
     ("dc-color-guide", include_bytes!("../../../assets/icons/dc-color-guide.svg")),
     ("dc-connector", include_bytes!("../../../assets/icons/dc-connector.svg")),
+    ("dc-construction-angles", include_bytes!("../../../assets/icons/dc-construction-angles.svg")),
     ("dc-construction-guides", include_bytes!("../../../assets/icons/dc-construction-guides.svg")),
     ("dc-contour", include_bytes!("../../../assets/icons/dc-contour.svg")),
     ("dc-corner-tool", include_bytes!("../../../assets/icons/dc-corner-tool.svg")),

@@ -4,6 +4,8 @@ The Control bar and the status bar have a **Smart Guides** menu beside Snapping,
 
 Each choice has a command that flips its preference, so it can take a keyboard shortcut or a place in a custom toolbar. Turning a choice on leaves Smart Guides as they are; a choice that has no effect while Smart Guides is off says so in its tooltip.
 
-View › Snapping and the Snapping menus have Allow Snapping, Snap Only to the Active Artboard and Snap Only Inside the Isolated Group. Alignment Guides and the Smart Guides switch are in the Smart Guides menus.
+Construction Guide Angles, under Construction Guides, is a submenu of the six sets of angles with a check on the one in use. It is dimmed while Construction Guides is off. The command `view.smartGuides.constructionAngles` sets the angles, and from the Command Palette or a toolbar button it asks for the set.
+
+View › Snapping and the Snapping menus have Allow Snapping, Snap Only to the Active Artboard and Snap Only Inside the Isolated Group. After Pixel Snapping Options… they have Snap to Glyph Options…, which opens the dialog that Preferences › Smart Guides also opens. Alignment Guides and the Smart Guides switch are in the Smart Guides menus.
 
 With the Rotate tool, the Control bar shows Angle Ticks and Level Guides buttons for Angle Ticks While Rotating and Level Guides While Rotating.

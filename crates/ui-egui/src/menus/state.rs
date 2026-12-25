@@ -72,6 +72,8 @@ pub fn checked(app: &VectorcraftApp, id: &str, p: &Value) -> Option<bool> {
             .is_some_and(|t| p.get("effect").and_then(Value::as_str) == Some(t.path_effect.id())),
         "view.smartGuides" => v.smart_guides,
         id if let Some(option) = super::smart_guides::option(id) => option.is_on(&app.session.prefs),
+        // With no set named, as on a toolbar button, the command asks for one and has no check.
+        super::smart_guides::ANGLES if p.get("angles").is_some() => super::smart_guides::is_angle_set(&app.session.prefs, p),
         "edit.autoSpellCheck" => v.auto_spell_check,
         "view.snapToGrid" => v.snap_to_grid,
         "view.snapToPoint" => v.snap_to_point,
@@ -419,7 +421,7 @@ pub(super) fn why_off_with_graph_selection(app: &VectorcraftApp, id: &str, graph
     if waits_for_ime(app, id) || hidden_by_home(app, id) {
         return Some(None);
     }
-    if let Some(why) = crate::application_frame::off_reason(app, id) {
+    if let Some(why) = crate::application_frame::off_reason(app, id).or_else(|| super::smart_guides::off_reason(&app.session.prefs, id)) {
         return Some(Some(why.to_string()));
     }
     // Select All, Copy, Cut and Paste act on a drawing tool's open value box while it has the keys, whatever is

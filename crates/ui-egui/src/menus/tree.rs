@@ -781,6 +781,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                         Sep,
                         sub("Presets", super::snapping_presets::menu_items()),
                         c("Pixel Snapping Options…", "view.snapToPixel.options"),
+                        c("Snap to Glyph Options…", "view.snapToGlyph.options"),
                     ]);
                     snapping
                 }),

@@ -520,6 +520,7 @@ fn run_ui_part4(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         }
         "view.smartGuides" => flag(&mut app.ui.view.smart_guides),
         super::smart_guides::PREFERENCES => super::smart_guides::open_preferences(app, p),
+        super::smart_guides::ANGLES => super::smart_guides::run_angles(app, p),
         id if let Some(option) = super::smart_guides::option(id) => super::smart_guides::run(app, option, p),
         "view.grid" => flag(&mut app.ui.view.grid),
         "view.snapToGrid" => flag(&mut app.ui.view.snap_to_grid),
