@@ -3891,14 +3891,15 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   and a CMYK PSD, PSB or TIFF image with transparency, are stored as RGB without a profile when they are read, their
   inks converted through the color settings and not through the profile the file embeds. An RGB PSD or
   PSB file is read without its profile. A JPEG 2000 or HEIC file is converted to sRGB through its own ICC profile when
-  it is read, and stored without a profile. A HEIC file whose ICC profile can't be read or is not of RGB colors is read
-  as sRGB. One without an ICC profile is converted when its `nclx` color description names the Display P3 primaries
-  with the sRGB curve, and its numbers are read as sRGB with any other description. A JPEG 2000 file whose ICC profile
+  it is read, and stored without a profile. A HEIC file whose ICC profile can't be read, is not of RGB
+  colors or can't convert its pixels is read as sRGB. One without an ICC profile is converted when its `nclx` color
+  description names the Display P3 primaries with the sRGB curve, and its numbers are read as sRGB with any other description. A JPEG 2000 file whose ICC profile
   can't be read or can't convert its pixels is refused with an error. In one without an ICC profile, RGB and gray
   numbers are read as sRGB, and inks are converted through the color settings. An AVIF file is converted to sRGB when it
   is read, through its RGB ICC profile or else its `nclx` color description, and stored without a profile.
-  A PQ or HLG AVIF file is converted through its color description, also when it has an ICC profile.
-  The policies leave all of these as they are. A bitmap `clipboard.importImage` loaded follows them for the document it
+  A PQ or HLG AVIF file is converted through its color description, also when it has an ICC profile, and clipped to
+  the SDR range. The policies leave all of these as they are, and also the images inside a vector file or a Word
+  document that is opened or placed. A bitmap `clipboard.importImage` loaded follows them for the document it
   is pasted into. A linked image
   keeps its file's pixels: `file.place` warns when a policy would change it, and `links.embed` applies the policy
   in force, also to the colors its color mask hides. The mask's `tolerance` stays, so a pixel that is near a hidden
