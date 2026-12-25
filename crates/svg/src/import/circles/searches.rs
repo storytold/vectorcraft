@@ -7,6 +7,11 @@
 //! copies `<use>`s show are gone through like any other element. It also reads the `filter` of the
 //! element each `feImage` shows, drawn or not.
 //!
+//! For each `<tref>` it goes through the SVG from its start to the element the `<tref>` names, and
+//! through all of that element for its text (`parser/svgtree/text.rs`). For each `<use>` it goes
+//! through all that the element shown holds, also what it makes nothing of, and reads the link of
+//! each `<use>` in it.
+//!
 //! A link names the last element with its id. In a copy a `<use>` shows, only the spans of a text keep
 //! their ids. A paint leads back to a pattern when it names the id of the pattern, also when another
 //! element with that id is the last one.
@@ -15,14 +20,17 @@ use std::collections::{HashMap, HashSet};
 
 use usvg::roxmltree;
 
-use super::{BREAKABLE, FILTER, Measure, PAINTS, Reader, SERVERS, Shows, XNode, circles, id_of, is_part, shown_id, spans, svg_name, urls};
+use super::values::long;
+use super::{
+    BREAKABLE, FILTER, Measure, PAINTS, Reader, SERVERS, Shows, XNode, circles, id_of, is_part, link_of, shown_id, spans, svg_name, tref_id, urls,
+};
 
 /// How many elements looked at in a search count as one element read: usvg only looks for one
 /// attribute of each.
 pub(super) const LOOKS: u64 = 16;
 
-/// How many bytes of a `filter` read count as one element read.
-const FILTER_BYTES: u64 = 32;
+/// How many bytes of a value read count as one element read.
+pub(super) const READ_BYTES: u64 = 32;
 
 /// What the searches in the elements `held` count as in elements read. The elements are looked at a
 /// fixed number of times each here.
@@ -58,16 +66,61 @@ pub(super) fn count<'a, 'i>(reader: &mut Reader<'a, 'i, '_>, held: &Held<'a, 'i>
         }
         all = all.saturating_add(looks);
     }
+    let mut bytes = 0u64;
+    let links = links_before(held);
+    for (at, (n, times)) in held.elements.iter().zip(&held.times).enumerate() {
+        let looks = match svg_name(*n) {
+            Some("tref") => text_looks(reader, *n),
+            // It stops at the link of one that leads back, before it goes through anything.
+            Some("use") if held.read.get(at) == Some(&As::Alone) => 0,
+            // What usvg makes of the element shown is counted as made.
+            Some("use") => reader.measure.target(*n).filter(|shown| shown != n && svg_name(*shown).is_some()).map_or(0, |shown| {
+                let (first, count) = (shown.id().get_usize(), shown.descendants().len());
+                // It reads the link of each `<use>` inside too, but not of the element itself.
+                let [before, after] = [first + 1, first + count].map(|at| links.get(at).copied().unwrap_or(0));
+                bytes = bytes.saturating_add(after.saturating_sub(before).saturating_mul(*times));
+                let made = held.to.get(at).and_then(|to| to.first()).and_then(|shown| held.sizes.get(*shown)).copied().unwrap_or(0);
+                (count as u64).saturating_sub(made)
+            }),
+            _ => 0,
+        };
+        all = all.saturating_add(looks.saturating_mul(*times));
+    }
     // usvg reads the whole `filter` of what each `feImage` shows, to see whether it names the filter
     // the `feImage` is in.
-    let mut bytes = 0u64;
     let images: Vec<_> = held.elements.iter().zip(&held.times).filter(|(n, _)| svg_name(**n) == Some("feImage")).collect();
     let filters = if images.is_empty() { vec![] } else { filter_bytes(reader, held) };
     for (image, times) in images {
         let shown = shown_id(*image).and_then(|id| held.ids.get(id)).and_then(|at| filters.get(*at));
         bytes = bytes.saturating_add(shown.copied().unwrap_or(0).saturating_mul(*times));
     }
-    (all / LOOKS).saturating_add(bytes / FILTER_BYTES)
+    (all / LOOKS).saturating_add(bytes / READ_BYTES)
+}
+
+/// The bytes of the long links of the `<use>`s before each node of the SVG, and before its end.
+fn links_before(held: &Held) -> Vec<u64> {
+    let Some(root) = held.elements.first() else { return vec![] };
+    let mut links = vec![0u64];
+    let mut sum = 0u64;
+    for n in root.document().descendants() {
+        if svg_name(n) == Some("use") {
+            sum = sum.saturating_add(link_of(n).map_or(0, long));
+        }
+        links.push(sum);
+    }
+    links
+}
+
+/// The nodes usvg goes through for `<tref>` `n`: those of the SVG up to the element it names, or all when
+/// it names none, and those in that element.
+fn text_looks(reader: &Reader, n: XNode) -> u64 {
+    let Some(id) = tref_id(n) else { return 0 };
+    let nodes = match reader.texts.get(id) {
+        // The nodes are numbered as they stand in the SVG.
+        Some(named) => named.id().get_usize() + 1 + named.descendants().len(),
+        None => n.document().root().descendants().len(),
+    };
+    nodes as u64
 }
 
 /// The bytes of the `filter` that each of the elements `held` may have as its own: with `inherit`, usvg
@@ -252,6 +305,8 @@ enum As {
 pub(super) struct Held<'a, 'i> {
     /// The root first, also those `<use>`s copy from where usvg reads nothing else.
     pub(super) elements: Vec<XNode<'a, 'i>>,
+    /// How usvg reads each.
+    read: Vec<As>,
     index: HashMap<(roxmltree::NodeId, As), usize>,
     /// The element a link to each id names: the last one usvg makes with it.
     ids: HashMap<&'a str, usize>,
@@ -260,9 +315,9 @@ pub(super) struct Held<'a, 'i> {
     /// Where in `patterns` those of an id are.
     patterns_at: HashMap<&'a str, usize>,
     /// The elements inside each, and what a `<use>` shows.
-    to: Vec<Vec<usize>>,
+    pub(super) to: Vec<Vec<usize>>,
     /// Each element before those it holds.
-    order: Vec<usize>,
+    pub(super) order: Vec<usize>,
     /// The elements usvg makes of each and all it holds.
     sizes: Vec<u64>,
     /// How many times usvg makes each.
@@ -353,7 +408,7 @@ impl<'a, 'i> Held<'a, 'i> {
                 patterns.get_mut(list).into_iter().for_each(|list: &mut Vec<usize>| list.push(at));
             }
         }
-        Held { elements, index, ids, patterns, patterns_at, to, order, sizes, times }
+        Held { elements, read, index, ids, patterns, patterns_at, to, order, sizes, times }
     }
 
     /// How many times usvg makes each element as one of those `inside`, or in one of them.

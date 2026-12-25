@@ -1,6 +1,7 @@
 use super::error::{EngineError, Result};
 use super::history::{History, HistoryEntry, Holds, TransformAgain};
 use super::interaction::{Interaction, LastTransform, UndoGroup};
+use super::swatch_state::SwatchEdit;
 use super::{Arc, Document, NodeId, NodeKind, Paint, Selection, Value, cmd, file_access};
 
 /// Rollback tracks edits separately from explicit choices, retaining their order and chosen root.
@@ -115,13 +116,19 @@ pub struct DocState {
     /// (`variable.highlight`). A name, so renaming a variable moves the highlight with it.
     pub variables_highlight: Option<String>,
     /// The character settings chosen with no type selected, which the Type tools give the type they
-    /// make next: the attributes that differ from `[Normal Character Style]`, in the form
-    /// `charStyle.new` takes (`text.newTypeStyle`). Kept while the document is open: not saved, not
-    /// undoable.
+    /// make next: the attributes that differed from what the Normal character and paragraph styles
+    /// give when they were chosen, in the form `charStyle.new` takes (`text.newTypeStyle`). Kept
+    /// while the document is open: not saved, not undoable.
     pub new_type_attrs: Arc<serde_json::Map<String, Value>>,
     /// The order of the Variables panel's list: the column it is sorted by, and whether it is
     /// reversed. Panel state: not saved, not undoable (`variable.sort`).
     pub variables_sort: cmd::VariableSort,
+    /// The names of the swatches selected in the Swatches panel, those of its selected color groups
+    /// included, which the UI keeps current before each command and script it runs: a script's
+    /// `swatches.getSelected()` reads them. Empty without a window, and in every document but the
+    /// active one. Renames and deletions made since are followed
+    /// ([`DocState::follow_swatch_edit`]). Panel state: not saved, not undoable.
+    pub selected_swatches: std::collections::BTreeSet<String>,
     /// Isolation mode container.
     pub isolation: Option<NodeId>,
     /// Edit-driven exits and explicit choices used to restore canceled isolation changes.
@@ -263,6 +270,9 @@ pub struct DocState {
     /// copy of its art nor a VectorCraft document, without linking its pages:
     /// opened again, it follows the PDF Text preference. Not saved.
     pub opened_from_pdf_content: bool,
+    /// The document opened as the embedded preview of an Affinity file whose native data couldn't be
+    /// read, which Place Object in Same Document refuses. Not saved.
+    pub preview_only: bool,
     /// Transform Again after a perspective move or scale (Perspective Selection tool): the
     /// `perspective.transform` params it repeats. `None` once an ordinary transform follows.
     pub last_perspective: Option<Value>,
@@ -696,6 +706,7 @@ impl DocState {
             variables_highlight: None,
             new_type_attrs: Default::default(),
             variables_sort: Default::default(),
+            selected_swatches: Default::default(),
             isolation: None,
             isolation_changes: Default::default(),
             global_edit: None,
@@ -744,6 +755,7 @@ impl DocState {
             links_from: None,
             opened_text_as: Default::default(),
             opened_from_pdf_content: false,
+            preview_only: false,
             last_perspective: None,
             opened_by: file_access::current(),
             by_script: None,
@@ -917,6 +929,11 @@ impl DocState {
     /// are not edits to save don't count, [`DocState::same_content`]).
     pub fn is_dirty(&self) -> bool {
         !self.same_content(&self.saved_doc)
+    }
+    /// Whether `doc`, the document now or the one a preview on show started from, has the content of
+    /// the saved one.
+    pub(crate) fn is_saved(&self, doc: &Arc<Document>) -> bool {
+        self.unsaved_changes.same(&self.saved_doc, doc)
     }
     /// Record the current document as saved.
     pub fn mark_saved(&mut self) {
@@ -1288,6 +1305,21 @@ impl DocState {
     pub(crate) fn drop_stale_variables_highlight(&mut self) {
         if self.variables_highlight.as_ref().is_some_and(|h| self.doc.variables.variable(h).is_none()) {
             self.variables_highlight = None;
+        }
+    }
+    /// [`DocState::selected_swatches`] after `edit`: a renamed swatch stays selected, and a removed
+    /// one is not selected again when Undo brings it back or another swatch takes its name.
+    pub(crate) fn follow_swatch_edit(&mut self, edit: &SwatchEdit) {
+        match edit {
+            SwatchEdit::Rename { from, to } => {
+                if self.selected_swatches.remove(from) {
+                    self.selected_swatches.insert(to.clone());
+                }
+            }
+            SwatchEdit::Presence { name, present: false, .. } => {
+                self.selected_swatches.remove(name);
+            }
+            SwatchEdit::Presence { .. } => {}
         }
     }
     /// Count the document as modified, as if never saved (a document restored by Data Recovery).

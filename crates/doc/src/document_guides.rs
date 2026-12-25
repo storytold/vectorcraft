@@ -340,15 +340,22 @@ impl Document {
             .chain(self.graph_designs.iter_mut().map(|g| &mut g.art))
             .chain(self.patterns.iter_mut().flat_map(|p| p.art.iter_mut()))
             .chain(self.pattern_edit.iter_mut().filter_map(|pe| pe.original.as_mut()).flat_map(|p| p.art.iter_mut()));
-        for root in others {
-            if root.is_ruler_guide() {
-                *root = Arc::new(Node::group(root.id, vec![]));
-                gone += 1;
-            } else if let Some(found) = guides_below(root, &Node::is_ruler_guide) {
-                gone += drop_guides_below(Arc::make_mut(root), found);
-            }
+        gone + others.map(Self::drop_ruler_guides).sum::<usize>()
+    }
+
+    /// Remove the ruler guides of `art`, the art of a symbol, a graph design or a pattern, which
+    /// holds none: those on its layers, in its objects and in its opacity-mask art. Art that is
+    /// itself a ruler guide becomes an empty group. Only the nodes holding one are copied. Returns
+    /// how many were removed.
+    pub fn drop_ruler_guides(art: &mut Arc<Node>) -> usize {
+        if art.is_ruler_guide() {
+            *art = Arc::new(Node::group(art.id, vec![]));
+            1
+        } else if let Some(found) = guides_below(art, &Node::is_ruler_guide) {
+            drop_guides_below(Arc::make_mut(art), found)
+        } else {
+            0
         }
-        gone
     }
 
     /// Make the saved ruler guides (read from a file: [`Document::guides_to_saved`]'s list) into
@@ -485,6 +492,15 @@ impl Document {
             ch.push(Arc::new(n));
         }
         id
+    }
+
+    /// The art on `layer`, the temporary layer of opacity-mask, symbol or pattern editing: its
+    /// objects without the ruler guides on it and on its sublayers. `None` when no layer has that
+    /// id. Only the sublayers that hold a guide are copied.
+    pub fn edit_layer_art(&self, layer: NodeId) -> Option<Vec<Arc<Node>>> {
+        let mut layer = self.node(layer).filter(|n| n.is_layer())?.clone();
+        layer.strip_ruler_guides();
+        layer.children().cloned()
     }
 
     /// Remove node `id`, the temporary layer of opacity-mask, symbol or pattern editing, keeping the

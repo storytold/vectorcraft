@@ -1,6 +1,7 @@
 //! Print to a PostScript file: the sheets a print job laid out ([`PrintPage`]), each drawn by the
 //! document walk the EPS writer uses, in one DSC-conforming file: a page per sheet with its paper
-//! size, the ink and halftone screen of a separation, the flatness, and film negatives.
+//! size, the ink and halftone screen of a separation or the inks the output device separates the
+//! page into, the flatness, and film negatives.
 
 use std::cell::RefCell;
 use std::fmt::Write;
@@ -9,7 +10,7 @@ use craft_geom::{Affine, Rect};
 use kurbo::{Shape, Vec2};
 use vectorcraft_doc::{Document, Node};
 
-use crate::scene::{Page, Scene};
+use crate::scene::{Page, Scene, colorant_name};
 use crate::{EpsOptions, EpsOutput, Level, comments, ps};
 
 pub(crate) mod fonts;
@@ -57,6 +58,81 @@ pub struct PrintJob {
     pub fonts: PrintFonts,
     /// How image data is sent.
     pub data: DataFormat,
+    /// The inks the output device separates each page into: the pages are composite, in CMYK and
+    /// spot inks, and each asks the device for these separations. Empty: the pages print as they
+    /// are.
+    pub device_inks: Vec<DeviceInk>,
+    /// With [`Self::device_inks`], separate CMYK images again as CMYK colors are without Preserve
+    /// CMYK Numbers, instead of keeping their ink amounts.
+    pub separate_cmyk_images: bool,
+}
+
+/// An ink of [`PrintJob::device_inks`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeviceInk {
+    /// "Cyan", "Magenta", "Yellow", "Black" or a spot swatch's name.
+    pub name: String,
+    pub spot: bool,
+    /// The device makes this ink's separation.
+    pub print: bool,
+    /// Its halftone screen ruling (lpi) and angle (degrees).
+    pub frequency: f64,
+    pub angle: f64,
+}
+
+impl DeviceInk {
+    /// The PostScript name of the ink's colorant in the pages of `doc`.
+    fn colorant(&self, doc: &Document) -> String {
+        if self.spot { format!("{} cvn", ps::string(&colorant_name(doc, &self.name, true))) } else { format!("/{}", self.name) }
+    }
+}
+
+/// A round halftone dot.
+const SPOT_FUNCTION: &str = "{dup mul exch dup mul add 1 exch sub}";
+/// The keys of a type 5 halftone dictionary that name no colorant's screen: a spot ink with one of
+/// these names is written under another ([`colorant_name`]).
+pub(crate) const HALFTONE_KEYS: [&str; 3] = ["Default", "HalftoneType", "HalftoneName"];
+
+/// The page device entries that ask the output device to separate a page of `doc` into `inks`
+/// (PostScript Language Reference, third edition, 6.2.5): a CMYK device with separations, the spot
+/// inks it also has, and the inks it makes plates of, in the order listed. All but `Separations`
+/// are LanguageLevel 3 entries, which a Level 2 device can lack. A device's usual policy is to
+/// ignore an entry it doesn't know (6.2.7).
+fn separation_request(doc: &Document, inks: &[DeviceInk]) -> String {
+    let names = |shown: &dyn Fn(&DeviceInk) -> bool| {
+        let names: Vec<String> = inks.iter().filter(|i| shown(i)).map(|i| i.colorant(doc)).collect();
+        // One name a line: a page can have many inks, and DSC lines are short.
+        names.join("\n")
+    };
+    format!(
+        "\n/Separations true /ProcessColorModel /DeviceCMYK\n/SeparationColorNames [{}]\n/SeparationOrder [{}]\n",
+        names(&|i| i.spot),
+        names(&|i| i.print)
+    )
+}
+
+/// A type 5 halftone dictionary with the screen of each of `inks` (PostScript Language Reference,
+/// third edition, 7.4.6); a colorant without one takes Black's. `negative` inverts the tones. The
+/// screens of spot inks and the default one need a transfer function of their own; a positive
+/// process ink keeps the device's.
+fn halftone(doc: &Document, inks: &[DeviceInk], negative: bool) -> String {
+    let screen = |i: &DeviceInk, spot: bool| {
+        let transfer = match (negative, spot) {
+            (true, _) => " /TransferFunction {1 exch sub}",
+            (false, true) => " /TransferFunction {}",
+            (false, false) => "",
+        };
+        format!("<< /HalftoneType 1 /Frequency {} /Angle {} /SpotFunction {SPOT_FUNCTION}{transfer} >>", ps::num(i.frequency), ps::num(i.angle))
+    };
+    let mut s = String::from("<< /HalftoneType 5\n");
+    for i in inks {
+        let _ = writeln!(s, "{} {}", i.colorant(doc), screen(i, i.spot));
+    }
+    if let Some(i) = inks.iter().find(|i| i.name == "Black").or(inks.first()) {
+        let _ = writeln!(s, "/Default {}", screen(i, true));
+    }
+    s.push_str(">> sethalftone\n");
+    s
 }
 
 /// How a PostScript file carries its image data.
@@ -137,7 +213,13 @@ fn sheet(p: &PrintPage, job: &PrintJob, fonts: Option<&RefCell<FontJob>>) -> Res
     }
     let opts = |region: Rect| EpsOptions { level: job.level, region, ..EpsOptions::default() };
     let art_opts = opts(r);
-    let art = Scene::new(p.doc, &art_opts).on_plate(p.ink.is_some()).on_composite(p.ink.is_none()).with_fonts(fonts).run();
+    // A plate has its separation already.
+    let inks = if p.ink.is_none() { job.device_inks.as_slice() } else { &[] };
+    let in_rip = !inks.is_empty();
+    // The output device makes the plates of a page it separates.
+    let composite = p.ink.is_none() && !in_rip;
+    let scene = Scene::new(p.doc, &art_opts).on_plate(p.ink.is_some()).on_composite(composite).in_rip(in_rip);
+    let art = scene.separating_cmyk_images(job.separate_cmyk_images).with_fonts(fonts).run();
     // The marks' area: the drawing space the page shows (within the tile).
     let paper = Rect::new(0.0, 0.0, w, h);
     let shown = if p.view.determinant().abs() > 1e-12 { p.view.inverse().transform_rect_bbox(paper) } else { paper };
@@ -146,7 +228,9 @@ fn sheet(p: &PrintPage, job: &PrintJob, fonts: Option<&RefCell<FontJob>>) -> Res
     // the copies show.
     let shown = moves.iter().map(|m| shown - *m).reduce(|a, b| a.union(b)).unwrap_or(shown);
     let marks_opts = opts(shown);
-    let marks = p.marks.map(|m| Scene::new(p.doc, &marks_opts).on_composite(p.ink.is_none()).with_fonts(fonts).run_node(m));
+    let marks = p.marks.map(|m| Scene::new(p.doc, &marks_opts).on_composite(composite).in_rip(in_rip).with_fonts(fonts).run_node(m));
+    // A canceled read of an image's plates leaves the art unfinished.
+    vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
     let mut page_fonts = String::new();
     if let Some(f) = fonts.filter(|f| f.borrow().mode != PrintFonts::Complete) {
         let used = used_glyphs(std::iter::once(&art).chain(marks.as_ref()));
@@ -160,16 +244,24 @@ fn sheet(p: &PrintPage, job: &PrintJob, fonts: Option<&RefCell<FontJob>>) -> Res
         let _ = writeln!(s, "%%PlateColor: {}", name.replace(['\r', '\n'], " "));
     }
     s.push_str("%%BeginPageSetup\n");
-    let _ = writeln!(s, "/setpagedevice where {{pop << /PageSize [{} {}] >> setpagedevice}} if", ps::num(w), ps::num(h));
+    let request = if in_rip { separation_request(p.doc, inks) } else { String::new() };
+    let _ = writeln!(s, "/setpagedevice where {{pop << /PageSize [{} {}]{request} >> setpagedevice}} if", ps::num(w), ps::num(h));
     s.push_str(&page_fonts);
     s.push_str("%%EndPageSetup\nVCdict begin\nq\n");
-    if p.negative {
+    if in_rip {
+        s.push_str(&halftone(p.doc, inks, p.negative));
+        if p.negative {
+            // The clear ink of paper, black on every plate once the tones are inverted.
+            let _ = writeln!(s, "{{1 exch sub}} settransfer [/Separation /All /DeviceCMYK {{dup dup dup}}] setcolorspace 0 setcolor");
+            let _ = writeln!(s, "0 0 {} {} rectfill", ps::num(w), ps::num(h));
+        }
+    } else if p.negative {
         // Ink becomes clear and paper black: the inverted transfer paints the paper's white black.
         let _ = writeln!(s, "{{1 exch sub}} settransfer 1 g 0 0 {} {} rectfill", ps::num(w), ps::num(h));
     }
     if let Some((_, lpi, angle)) = p.ink {
         // A round dot.
-        let _ = writeln!(s, "{} {} {{dup mul exch dup mul add 1 exch sub}} setscreen", ps::num(lpi), ps::num(angle));
+        let _ = writeln!(s, "{} {} {SPOT_FUNCTION} setscreen", ps::num(lpi), ps::num(angle));
     }
     if let Some(f) = job.flatness {
         let _ = writeln!(s, "{} setflat", ps::num(f));
@@ -290,6 +382,9 @@ fn print_inner(pages: &[PrintPage], order: &[usize], job: &PrintJob) -> Result<E
     }
     if job.data == DataFormat::Binary && has_image_arrays {
         setting_notes.push("Binary output sends Level 2 images placed more than once as ASCII85 text".into());
+    }
+    if job.level == Level::Two && job.device_inks.iter().any(|i| !i.print) {
+        setting_notes.push("a PostScript Level 2 output device might separate the inks set not to print too".into());
     }
     let mut binary = false;
     let drawn: Vec<Vec<u8>> = drawn

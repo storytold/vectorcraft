@@ -66,13 +66,14 @@ pub(super) fn rows_cols(p: &Value, cmd: &str, default: (u32, u32)) -> Result<(u3
 }
 
 pub(super) fn env_make_warp(s: &mut Session, p: &Value) -> Result<Value> {
-    let kind = warp_kind(p, "object.envelope.makeWithWarp", None)?;
+    const C: &str = "object.envelope.makeWithWarp";
+    let kind = warp_kind(p, C, None)?;
     let roots = roots_param(s, p)?;
     if roots.is_empty() {
         return Err(EngineError::Other("nothing selected".into()));
     }
     let defaults = envelope_defaults(s);
-    let id = s.edit("Make Envelope", |d, sel| wrap(d, sel, &roots, |id, content| envelope(id, content, kind, defaults)))?;
+    let id = s.edit("Make Envelope", |d, sel| wrap(d, sel, &roots, C, |id, content| envelope(id, content, kind, defaults)))?;
     Ok(json!({ "id": id.0 }))
 }
 
@@ -95,7 +96,7 @@ pub(super) fn env_make_mesh(s: &mut Session, p: &Value) -> Result<Value> {
     let src = live::envelope_content_bounds(&nodes).ok_or_else(|| bad(C, "selection has no bounds"))?;
     let kind = EnvelopeKind::Mesh { rows, cols, points: live::grid_points(src, rows, cols), handles: vec![] };
     let defaults = envelope_defaults(s);
-    let id = s.edit("Make Envelope", |d, sel| wrap(d, sel, &roots, |id, content| envelope(id, content, kind, defaults)))?;
+    let id = s.edit("Make Envelope", |d, sel| wrap(d, sel, &roots, C, |id, content| envelope(id, content, kind, defaults)))?;
     Ok(json!({ "id": id.0 }))
 }
 
@@ -122,7 +123,7 @@ pub(super) fn env_make_top(s: &mut Session, p: &Value) -> Result<Value> {
     let defaults = envelope_defaults(s);
     let id = s.edit("Make Envelope", |d, sel| {
         d.keep_template_sources(&roots, |d| {
-            let id = wrap(d, sel, &content, |id, content| envelope(id, content, EnvelopeKind::TopObject { path, corners: None }, defaults))?;
+            let id = wrap(d, sel, &content, C, |id, content| envelope(id, content, EnvelopeKind::TopObject { path, corners: None }, defaults))?;
             d.remove(top)?;
             Ok(id)
         })
@@ -249,10 +250,12 @@ fn envelope_shape(env: &Node, kind: &EnvelopeKind) -> Option<Node> {
 
 /// The art a live object `from` (an envelope or a Repeat) releases keeps `from`'s object effects,
 /// opacity, blend mode, isolation, knockout and opacity mask. Effects go on a group around the art
-/// with `from`'s id, which seeds random effects. Without effects, a single object without
+/// with `from`'s id, which seeds random effects. A visible Pathfinder effect, which does nothing on
+/// `from`, is left off, as it would combine the art in the group
+/// ([`Node::effects_as_group`]). Without effects to carry, a single object without
 /// transparency of its own takes the rest, else a new group around the art does.
 pub(in super::super) fn carry_look(d: &mut Document, from: &Node, mut nodes: Vec<Node>) -> Vec<Node> {
-    let effects = &from.appearance.effects;
+    let effects = from.effects_as_group();
     if effects.is_empty() && from.has_default_transparency() {
         return nodes;
     }
@@ -275,7 +278,7 @@ pub(in super::super) fn carry_look(d: &mut Document, from: &Node, mut nodes: Vec
     let mut g = Node::group(id, nodes.into_iter().map(Arc::new).collect());
     carry(&mut g);
     if !effects.is_empty() {
-        g.appearance.effects = effects.clone();
+        g.appearance.effects = effects;
     }
     vec![g]
 }
