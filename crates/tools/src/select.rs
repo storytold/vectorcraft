@@ -52,7 +52,7 @@ use vectorcraft_doc::hit::{
     selected_hidden_at,
 };
 use vectorcraft_doc::objects_on_path::is_objects_on_path;
-use vectorcraft_doc::{Node, NodeId, NodeKind, OrientedBox, Scaling};
+use vectorcraft_doc::{Node, NodeId, NodeKind, OrientedBox, Scaling, Selection};
 use vectorcraft_effects::preview::{Measure, bounds_in_with, bounds_of_with, oriented_bounds_with};
 
 use crate::bbox::{Handle, in_rotate_zone, move_delta, rotate_for_drag_ticked, scale_for_drag, slide_along};
@@ -269,9 +269,12 @@ pub struct SelectionTool {
     last_move: Option<Value>,
     /// How far the move's last preview carried the selection ([`Tool::readout`]).
     moved: Option<Vec2>,
+    /// The move's last preview showed a copy ([`ToolContext::drag_copies`]).
+    move_copies: bool,
     /// Pattern mode used for the most recent bounding-box preview.
     last_pattern_mode: PatternMode,
-    /// Whether Alt was held for the most recent rotation or shear preview.
+    /// Whether the most recent rotation preview showed a copy ([`ToolContext::drag_copies`]), or
+    /// Alt was held for the most recent shear preview.
     last_box_alt: bool,
     /// Pointer position used for the most recent bounding-box preview. For shear, this stays
     /// `None` until the pointer crosses the drag threshold, so small movements remain clicks.
@@ -422,6 +425,27 @@ impl MoveSnap {
         Self::gather(cx, Grip::Edge)
     }
 
+    /// [`Self::new`] for the slices `ids` dragged by the Slice Selection tool, which snap by the box
+    /// around their rectangles, an object slice's being its object's geometric bounds, where the
+    /// object is stored: `object.slice.move` moves it there. Neither those slices nor the objects of
+    /// the object slices among them are targets. The tool makes no copies, so none are gathered.
+    pub(crate) fn of_slices(cx: &ToolContext, ids: &[NodeId]) -> Self {
+        // What moves, for Spacing Guides. A user slice's id names no object.
+        let moving = Selection { objects: ids.to_vec(), ..Default::default() };
+        let cx = &ToolContext { selection: &moving, ..*cx };
+        let guides = cx.smart_guides && !cx.grid_overrides_snap_targets();
+        let objects: Vec<NodeId> = ids.iter().copied().filter(|id| cx.doc.slice(*id).is_none()).collect();
+        let art = bounds_of_with(cx.doc, &objects, Measure::default());
+        let bounds = ids.iter().filter_map(|id| Some(cx.doc.slice(*id)?.rect)).chain(art).reduce(|a, b| a.union(b));
+        Self {
+            edges: bounds.filter(|_| guides),
+            targets: guides.then(|| ShownTargets::new(Targets::for_move(cx, ids).with_slices(cx, ids))),
+            points: if cx.grid_overrides_snap_targets() { None } else { Targets::snap_to_point(cx, ids).map(ShownTargets::new) },
+            rulers: (guides && cx.snap_to_point).then(|| Targets::rulers(cx)),
+            ..Self::grid_only(bounds)
+        }
+    }
+
     fn gather(cx: &ToolContext, grip: Grip) -> Self {
         let guides = cx.smart_guides && !cx.grid_overrides_snap_targets();
         let lands = guides && ((grip == Grip::Point && cx.snap_moved_nearest) || moves_touch(cx));
@@ -431,9 +455,9 @@ impl MoveSnap {
         Self {
             bounds: selection_bounds(cx),
             edges: guides.then(|| bounds_of_with(&shown_selection(cx.doc, cx.selection), &cx.selection.objects, Measure::default())).flatten(),
-            targets: guides.then(|| ShownTargets::new(for_move(cx, &cx.selection.objects).with_slices(cx, None))),
+            targets: guides.then(|| ShownTargets::new(for_move(cx, &cx.selection.objects).with_slices(cx, &[]))),
             points: points(&cx.selection.objects),
-            copy_targets: guides.then(|| ShownTargets::new(for_move(cx, &[]).with_slices(cx, None))),
+            copy_targets: guides.then(|| ShownTargets::new(for_move(cx, &[]).with_slices(cx, &[]))),
             copy_points: points(&[]),
             rulers: (guides && cx.snap_to_point).then(|| Targets::rulers(cx)),
             grip,
@@ -916,9 +940,12 @@ type ScopedAnchorBoxes = (Option<NodeId>, std::sync::Arc<[(NodeId, Rect)]>);
 
 /// Whether each anchor checked so far has no art above it covering it, by its path and its
 /// position. The answers hold for one set of hit-test options and for the [`Measured`] they are kept
-/// in: one document state and the placed files read so far, whose art can cover an anchor.
+/// in: one document state and the placed files read so far, whose art can cover an anchor. Also for
+/// the images found not to decode so far, which cover none.
 struct AnchorCoverage {
     options: vectorcraft_doc::hit::HitOptions,
+    /// [`vectorcraft_doc::hit::image_decodes_revision`] before the first answer.
+    images: u64,
     uncovered: HashMap<(NodeId, u64, u64), bool>,
 }
 
@@ -928,7 +955,7 @@ impl AnchorCoverage {
     const KEPT: usize = 4 * ANCHOR_BUDGET;
 
     fn new(options: vectorcraft_doc::hit::HitOptions) -> Self {
-        Self { options, uncovered: HashMap::new() }
+        Self { options, images: vectorcraft_doc::hit::image_decodes_revision(), uncovered: HashMap::new() }
     }
 
     /// The kept answer for the anchor of `owner` at `at`, else `check`'s, which is then kept. Once
@@ -2202,7 +2229,7 @@ impl SelectionTool {
         let mut coverage = cx
             .preview_memo
             .and_then(|memo| PreviewMemo::current(&mut *memo.0.try_borrow_mut().ok()?, cx).anchor_coverage.take())
-            .filter(|kept| kept.options == cover)
+            .filter(|kept| kept.options == cover && kept.images == vectorcraft_doc::hit::image_decodes_revision())
             .unwrap_or_else(|| AnchorCoverage::new(cover));
         let mut found = None;
         for &(id, _) in nearby {
@@ -2546,7 +2573,8 @@ impl Tool for SelectionTool {
             (PointerKind::Drag, State::Rotating { center, start, .. }) => {
                 self.last_pattern_mode = PatternMode::of(ev);
                 self.last_box_pos = Some(p);
-                self.last_box_alt = m.alt;
+                let copy = cx.drag_copies(m.alt, self.last_box_alt);
+                self.last_box_alt = copy;
                 let suspended = self.cmd.suspends_snapping(m);
                 let ticks = if suspended { TickSnap::NONE } else { TickSnap::rotation(cx) };
                 // A backquote drag turns only pattern tiles, which have no anchors to level.
@@ -2555,11 +2583,11 @@ impl Tool for SelectionTool {
                 self.measure = cx.transform_tools_guides.then(|| (p, format!("{:.1}°", -deg)));
                 self.guides = rotation_ticks(cx, center, start, p);
                 self.guides.extend(level.map(|l| l.overlays(cx, center, deg)).unwrap_or_default());
-                let edges = self.rotation_edges.as_mut().filter(|_| !ev.backquote).and_then(|edges| edges.overlays(cx, a, m.alt));
+                let edges = self.rotation_edges.as_mut().filter(|_| !ev.backquote).and_then(|edges| edges.overlays(cx, a, copy));
                 self.guides.extend(edges.into_iter().flatten());
                 // Alt rotates a copy, which follows Draw Behind as an Alt-drag move's copy does.
-                let mut params = json!({ "matrix": matrix_json(a), "copy": m.alt });
-                if m.alt {
+                let mut params = json!({ "matrix": matrix_json(a), "copy": copy });
+                if copy {
                     params["drawBehind"] = json!(true);
                 }
                 self.last_pattern_mode.apply(&mut params);
@@ -2754,7 +2782,7 @@ impl Tool for SelectionTool {
             State::Shearing { handle, bx, .. } => return shear_cursor(handle, bx.angle - cx.view_angle()),
             // Alt-dragging leaves a copy behind; otherwise the filled arrow, hollow while the move
             // snaps to a point or a guide.
-            State::Moving { began: true, .. } if m.alt => return Cursor::SelectionCopy,
+            State::Moving { began: true, .. } if cx.drag_copies(m.alt, self.move_copies) => return Cursor::SelectionCopy,
             State::Moving { began: true, .. } => return if self.snapped { Cursor::ArrowHollow } else { Cursor::Arrow },
             State::Corner(_) => return Cursor::CornerRadius,
             State::Pie(_) | State::Sides(_) | State::BlendWidget(_) => return Cursor::ArrowHollow,
@@ -2949,7 +2977,11 @@ impl SelectionTool {
         }
         // Direct callers can release without a final drag. Shear uses the release position
         // and modifiers; the other box transforms retain their existing modifier replay.
-        let alt_changed = matches!(self.state, State::Rotating { .. } | State::Shearing { .. }) && ev.mods.alt != self.last_box_alt;
+        let alt_changed = match self.state {
+            State::Rotating { .. } => cx.drag_copies(ev.mods.alt, self.last_box_alt) != self.last_box_alt,
+            State::Shearing { .. } => ev.mods.alt != self.last_box_alt,
+            _ => false,
+        };
         let replay_pos = if matches!(self.state, State::Shearing { .. }) && self.last_box_pos != Some(ev.pos) {
             Some(ev.pos)
         } else if PatternMode::of(ev) != PatternMode::Preference || self.last_pattern_mode != PatternMode::Preference || alt_changed {
@@ -3462,6 +3494,7 @@ impl SelectionTool {
         exclude: Option<(NodeId, NodeId)>,
     ) -> Vec<Action> {
         let mut out = vec![];
+        let copy = cx.drag_copies(m.alt, began && self.move_copies);
         if !began {
             if p.distance(press) < Self::drag_threshold(cx) {
                 return out;
@@ -3482,23 +3515,24 @@ impl SelectionTool {
                 }
                 None => gather(cx),
             });
-            out.push(Action::Begin(if m.alt { "Copy".into() } else { "Move".into() }));
+            out.push(Action::Begin(if copy { "Copy".into() } else { "Move".into() }));
         }
+        self.move_copies = copy;
         let mut d = move_delta(start, p, m.shift, cx.constrain_angle);
         let unsnapped = d;
         // A Cmd/Ctrl pressed during the move suspends snapping until it is let go.
         if self.cmd.suspends_snapping(m) {
             self.guides.clear();
         } else if let Some(snap) = &mut self.moving {
-            (d, self.guides) = if m.shift { snap.snap_along(cx, hold, d, m.alt) } else { snap.snap(cx, hold, d, m.alt) };
+            (d, self.guides) = if m.shift { snap.snap_along(cx, hold, d, copy) } else { snap.snap(cx, hold, d, copy) };
         }
         // Shift has already constrained `d`: any change is a snap.
         self.snapped = (d - unsnapped).hypot() > 1e-9;
         self.state = State::Moving { start, press, hold, grip, began: true, deselect: None, key: None, exclude: None };
         self.measure = cx.measurement_labels.then(|| (p, cx.offset_label(d.x, d.y)));
-        let mut params = json!({ "matrix": matrix_json(Affine::translate(d)), "copy": m.alt });
+        let mut params = json!({ "matrix": matrix_json(Affine::translate(d)), "copy": copy });
         // An Alt-drag copy follows Draw Behind.
-        if m.alt {
+        if copy {
             params["drawBehind"] = json!(true);
         }
         pattern_mode.apply(&mut params);

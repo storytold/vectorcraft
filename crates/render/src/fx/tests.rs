@@ -42,6 +42,9 @@ fn reads_follow_progressive_placed_documents_in_content_and_art() {
     let brushed = Node::path(d.alloc_id(), shapes::line((0.0, 0.0).into(), (20.0, 20.0).into()), appearance);
     assert!(Reads::of(&brushed).placed_documents, "a brushed stroke reads progressive bitmap readiness");
     assert!(!Reads::of(&brushed).holds_placed_documents, "a brushed stroke does not hold placed document nodes");
+    let mut linked = brushed.clone();
+    linked.appearance.stroke_mut().unwrap().brush_placement = Some("placed".into());
+    assert!(Reads::of(&linked).holds_placed_documents, "the brush of a placed file reads plug-in revisions in its art");
 
     let image = Node::new(
         d.alloc_id(),
@@ -5448,6 +5451,27 @@ fn a_fractional_pan_filters_again_when_the_whole_object_fits_at_full_resolution(
     assert!(pixels == expected, "the full-resolution pixels match a fresh renderer's");
 }
 
+/// The largest pixel found for art over the budget counts the two pixels the raster takes in past
+/// each side of the art and the rounding of its origin.
+#[test]
+fn the_largest_effect_pixel_is_as_wide_as_the_rasters_with_its_padding() {
+    use super::pixels::PIXEL_CONTENT_BUDGET;
+    let square = Rect::new(10.9, 10.9, 100.9, 100.9);
+    let d = doc_with(square, Color::rgb(0.9, 0.4, 0.1), vec![("artistic.cutout", json!({}))]);
+    let budget = PIXEL_CONTENT_BUDGET.replace(5_000.0);
+    let mut r = Renderer::new();
+    let _ = r.render(&d, 110, 110, Affine::IDENTITY, &RenderOptions::default());
+    let largest = super::effect_pixel(square, 1.0);
+    PIXEL_CONTENT_BUDGET.set(budget);
+    let drawn = 1.0 / r.pixel_fx.values().next().unwrap().k;
+    assert!(drawn > 1.3, "the raster is over the budget: {drawn}");
+    assert!(largest >= drawn && largest < drawn + 0.01, "{largest} for pixels {drawn} pt wide");
+    // One that the padding alone takes past the widest raster.
+    let side = f64::from(crate::MAX_RASTER_SIDE);
+    assert!(super::effect_pixel(Rect::new(0.0, 0.0, side - 2.0, 1.0), 1.0) > 1.0);
+    assert_eq!(super::effect_pixel(Rect::new(0.0, 0.0, side - 5.0, 1.0), 1.0), 1.0);
+}
+
 /// Raw CMYK ink output filters whole-object rasters after fractional region pans even with image
 /// mips enabled and screen quality options, and matches a fresh renderer's ink amounts.
 #[test]
@@ -5656,9 +5680,8 @@ fn whole_pans_around(
     pans.into_iter().map(|(x, y)| r.render(d, w, h, view(x, y), opts).pixels).collect()
 }
 
-/// At 6400% the rasters of Torn Edges, Cutout, Glowing Edges and Radial Blur on a 200 × 150 pt
-/// rectangle hold the whole object at a lower resolution, filled flat or with stripes 0.25 pt
-/// wide. A pan by part of a device pixel draws the kept raster resampled at the pan's offset. Each
+/// At 6400% the rasters of Torn Edges, Cutout and Radial Blur on a 200 × 150 pt rectangle hold the
+/// whole object at a lower resolution, filled flat or with stripes 0.25 pt wide. A pan by part of a device pixel draws the kept raster resampled at the pan's offset. Each
 /// channel value lies within 4 of the range the frames of the whole-pixel pans around it show
 /// within one device pixel.
 #[test]
@@ -5670,12 +5693,7 @@ fn a_pan_by_part_of_a_pixel_draws_kept_rasters_of_detailed_and_thresholded_conte
     let stripes = PathData::new(
         (0..400).flat_map(|i| shapes::rectangle(Rect::new(100.0 + f64::from(i) * 0.5, 100.0, 100.25 + f64::from(i) * 0.5, 250.0)).subpaths).collect(),
     );
-    let effects = [
-        ("sketch.tornEdges", json!({})),
-        ("artistic.cutout", json!({})),
-        ("stylize.glowingEdges", json!({})),
-        ("blur.radial", json!({"amount": 1, "quality": "draft"})),
-    ];
+    let effects = [("sketch.tornEdges", json!({})), ("artistic.cutout", json!({})), ("blur.radial", json!({"amount": 1, "quality": "draft"}))];
     let mut outside = Vec::new();
     for (id, params) in effects {
         for striped in [false, true] {
@@ -7779,6 +7797,65 @@ fn photoshop_filters_on_content_larger_than_the_budget() {
     }
 }
 
+/// In a CMYK document, where each ink plane is drawn alone, Glowing Edges draws the line between
+/// two colors without black ink, on black.
+#[test]
+fn glowing_edges_show_their_lines_in_a_cmyk_document() {
+    let mut d = Document::new(100.0, 60.0);
+    d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    let halves = [(10.0, Color::cmyk(1.0, 0.0, 0.0, 0.0)), (50.0, Color::cmyk(0.0, 1.0, 0.0, 0.0))].map(|(x, color)| {
+        let half = shapes::rectangle(Rect::new(x, 10.0, x + 40.0, 50.0));
+        Node::path(d.alloc_id(), half, Appearance::basic(Paint::solid(color), Paint::None, 0.0))
+    });
+    let mut group = Node::group(d.alloc_id(), halves.map(Arc::new).to_vec());
+    group.appearance.effects.push(Effect { id: "stylize.glowingEdges".into(), params: json!({}), visible: true });
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, group).unwrap();
+    let img = Renderer::new().render(&d, 400, 240, Affine::scale(4.0), &RenderOptions::default());
+    let light = |x: u32| img.pixel(x, 120)[..3].iter().map(|v| u32::from(*v)).sum::<u32>();
+    assert!(light(201) > 3 * 150, "the line between the halves: {:?}", img.pixel(201, 120));
+    assert!(light(120) < 3 * 60 && light(280) < 3 * 60, "black beside it: {:?} {:?}", img.pixel(120, 120), img.pixel(280, 120));
+}
+
+/// Diffuse Glow leaves black ink alone in a CMYK document: it doesn't turn into other inks.
+#[test]
+fn diffuse_glow_keeps_black_ink_in_a_cmyk_document() {
+    let color = |glow: bool| {
+        let mut d = Document::new(100.0, 100.0);
+        d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+        let black = Appearance::basic(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), Paint::None, 0.0);
+        let mut n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0)), black);
+        if glow {
+            n.appearance.effects.push(Effect { id: "distort.diffuseGlow".into(), params: json!({"graininess": 0}), visible: true });
+        }
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, n).unwrap();
+        Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &RenderOptions::default()).pixel(50, 50)
+    };
+    assert_eq!(color(true), color(false));
+}
+
+/// The content drawn for the effects after it holds all that they take colors from.
+#[test]
+fn a_view_keeps_the_content_that_glass_after_it_shifts_in() {
+    let view = Rect::new(0.0, 0.0, 10.0, 10.0);
+    let fx = |id: &str, params: serde_json::Value| vectorcraft_effects::raster_effects(&[Effect { id: id.into(), params, visible: true }]);
+    let glass = fx("distort.glass", json!({"distortion": 20}));
+    let whole = view.inflate(1000.0, 1000.0);
+    let window = |fx: &[_], px: f64| super::raster::carried_window(view, whole, fx, 1.0, px);
+    assert_eq!(window(&glass, 0.0), view.inflate(60.0, 60.0));
+    let shadow = fx("stylize.dropShadow", json!({}));
+    let past = window(&shadow, 0.0).x1 - view.x1;
+    assert!(past > 0.0, "a shadow paints past the content");
+    let both = window(&[glass, shadow].concat(), 0.0);
+    assert_eq!(both, view.inflate(60.0 + past, 60.0 + past));
+    // Half of a 1 pt line and half of a 1 pt square, a pixel of a coarse raster more, and the
+    // coverage up to 2.5 pixels each way from there.
+    let edges = fx("stylize.glowingEdges", json!({"edgeWidth": 1, "smoothness": 1}));
+    let far = 4.0 + 7.5 * std::f64::consts::SQRT_2;
+    assert!((window(&edges, 3.0).x1 - view.x1 - far).abs() < 1e-9, "{:?}", window(&edges, 3.0));
+}
+
 /// Zoomed out to an eighth, Crosshatch's hatching reaches as many pixels as at full size, so a view
 /// of part of an object too large to draw whole is drawn from more of it than the strokes are long.
 /// The step in tone lies 6 pixels right of the last one in view.
@@ -7833,6 +7910,9 @@ fn a_raster_cropped_to_the_view_holds_the_pixels_its_effects_look_across() {
     let crosshatch = Effect { id: "brushStrokes.crosshatch".into(), params: json!({"strength": 3}), visible: true };
     let blur = Effect { id: "blur.gaussian".into(), params: json!({"radius": 1000}), visible: true };
     let after_blur = vec![blur, crosshatch.clone()];
+    let edges = Effect { id: "stylize.glowingEdges".into(), params: json!({"edgeWidth": 1, "smoothness": 1}), visible: true };
+    let glass = Effect { id: "distort.glass".into(), params: json!({}), visible: true };
+    let after_edges = [vec![edges; 6], vec![glass]].concat();
     let side = f64::from(crate::MAX_RASTER_SIDE);
     let (w, h) = (2000.0, 1000.0);
     for (name, effects, px, dragging, at_least) in [
@@ -7841,6 +7921,8 @@ fn a_raster_cropped_to_the_view_holds_the_pixels_its_effects_look_across() {
         ("a blur zoomed in", after_blur.clone(), 1.0 / 640.0, false, 65.0),
         ("ten in a drag", vec![crosshatch.clone(); 10], 8.0, true, 2.0),
         ("a blur in a drag", after_blur, 1.0 / 640.0, true, 65.0),
+        ("Glass after Glowing Edges", after_edges.clone(), 0.5, false, 1.0),
+        ("Glass after Glowing Edges in a drag", after_edges, 0.5, true, 1.0),
     ] {
         let chain = vectorcraft_effects::raster_effects(&effects);
         assert_eq!(chain.len(), effects.len(), "{name}");
@@ -7893,7 +7975,6 @@ fn the_window_before_an_effect_that_looks_at_the_whole_object_is_the_whole_conte
         "brushStrokes.sumiE",
         "blur.radial",
         "artistic.cutout",
-        "stylize.glowingEdges",
         "sketch.tornEdges",
         "sketch.halftonePattern",
         "sketch.reticulation",
@@ -7941,13 +8022,12 @@ fn dark_strokes_after_a_large_rasterize_image_takes_its_shares_from_the_whole_ob
     assert!(lum(part.pixel(5, 5)) < 30, "in a view of part of it: {:?}", part.pixel(5, 5));
 }
 
-/// Glowing Edges scales every edge by the strongest one in the object, so a zoomed-in frame draws
-/// a point's glow as the whole object draws it. The object is a white 4 × 80 pt bar beside
-/// stripes 0.5 pt wide and 1 pt apart, whose edges lie close together and glow strongest, on
-/// black. At 400 % the whole object fits the pixel budget; at 6400 % a 200 × 200 view shows only
-/// the bar's left edge, and the stripes lie beyond what the effect reads around the view. The pans
+/// Glowing Edges draws an edge as bright as the change across it, so a zoomed-in frame draws a
+/// point's glow as the whole object draws it. The object is a light gray 4 × 80 pt bar beside
+/// stripes 0.5 pt wide and 1 pt apart. At 400 % the whole object fits the pixel budget; at 6400 % a
+/// 200 × 200 view shows only the bar's right edge, and the stripes lie beyond the view. The pans
 /// move the view 10 and 20 pixels, the second within the margin a raster made again at the same
-/// zoom keeps, which reaches the stripes.
+/// zoom keeps.
 #[test]
 fn glowing_edges_zoomed_in_glow_as_bright_as_in_the_whole_object() {
     use craft_geom::{PathData, SubPath};
@@ -7957,15 +8037,15 @@ fn glowing_edges_zoomed_in_glow_as_bright_as_in_the_whole_object() {
     let mut subpaths = vec![rect(10.0, 10.0, 14.0, 90.0)];
     subpaths.extend((0..30).map(|i| rect(16.0 + f64::from(i), 10.0, 16.5 + f64::from(i), 90.0)));
     let mut d = Document::new(100.0, 100.0);
-    let mut ap = Appearance::basic(Paint::solid(Color::rgb(1.0, 1.0, 1.0)), Paint::None, 0.0);
+    let mut ap = Appearance::basic(Paint::solid(Color::rgb(0.8, 0.8, 0.8)), Paint::None, 0.0);
     ap.effects =
         vec![Effect { id: "stylize.glowingEdges".into(), params: json!({"edgeWidth": 1, "edgeBrightness": 6, "smoothness": 1}), visible: true }];
     let n = Node::path(d.alloc_id(), PathData::new(subpaths), ap);
     let l = d.layers[0].id;
     d.insert(Some(l), 0, n).unwrap();
     let opts = RenderOptions { background: Some([0, 0, 0, 255]), ..Default::default() };
-    // Just inside the bar's left edge.
-    let at = Point::new(10.125, 50.0);
+    // Just inside the bar's right edge.
+    let at = Point::new(13.875, 50.0);
     let glow = |img: &Rendered, view: Affine| {
         let p = view * at;
         img.pixel(p.x.floor() as u32, p.y.floor() as u32)[0]
@@ -7975,6 +8055,7 @@ fn glowing_edges_zoomed_in_glow_as_bright_as_in_the_whole_object() {
     let whole_img = whole.render(&d, 400, 400, whole_view, &opts);
     assert_eq!(whole.stats.view_sized, 0, "at 400 % the whole object is one raster");
     let whole = glow(&whole_img, whole_view);
+    assert!((100..200).contains(&whole), "the edge glows, short of full brightness: {whole}");
     let zoomed = |dx: f64| Affine::translate((100.0 - dx, 100.0)) * Affine::scale(64.0) * Affine::translate((-at.x, -at.y));
     let mut r = Renderer::new();
     let mut seen = vec![];

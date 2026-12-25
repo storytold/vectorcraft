@@ -20,6 +20,30 @@ pub const RASTERIZE: &str = "rasterize";
 /// The largest Gaussian Blur radius drawn, in points; a larger stored radius is drawn as this one.
 pub const GAUSSIAN_BLUR_MAX_RADIUS: f64 = 1000.0;
 
+/// The pixels effects run on, in document units (a point each by default).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PixelGrid {
+    /// The size of a pixel of the raster.
+    pub px: f64,
+    /// The height of a line of the document's raster grid ([`PixelSpace::line`]).
+    pub line: f64,
+}
+
+impl Default for PixelGrid {
+    fn default() -> Self {
+        Self { px: 1.0, line: 1.0 }
+    }
+}
+
+impl PixelGrid {
+    /// The largest pixels that what the effects `after` run on is drawn in: a Rasterize draws it in
+    /// its image's.
+    pub fn before(self, after: &[RasterFx]) -> Self {
+        let cells = after.iter().filter_map(|fx| if let RasterFx::Rasterize(r) = fx { Some(r.cell(self.line)) } else { None });
+        Self { px: cells.fold(self.px, f64::max), ..self }
+    }
+}
+
 /// A painted effect, in document units. `blur` is Illustrator's blur distance; the renderer uses
 /// a Gaussian with σ = blur / 2 (so the visible spread is about 1.5 × blur).
 #[derive(Clone, Debug, PartialEq)]
@@ -105,6 +129,12 @@ impl RasterFx {
             RasterFx::Pixel(p) => p.pixels_around(),
             _ => 0.0,
         }
+    }
+    /// [`Self::carries`] when the effect runs on `grid`: with the pixels it looks across, and one
+    /// more for the one that the art's edge covers in part.
+    pub fn carries_on(&self, bounds: Rect, grid: PixelGrid) -> f64 {
+        let pixels = self.pixels_around();
+        self.carries(bounds) + if pixels > 0.0 { (pixels + 1.0) * grid.px } else { 0.0 }
     }
     /// This effect with a Rasterize that takes the document's resolution at `ppi` ([`Rasterize::at_document_ppi`]).
     pub fn at_document_ppi(&self, ppi: f64) -> RasterFx {
@@ -615,6 +645,15 @@ pub fn without_geometry(effects: &[Effect], seed: u64) -> Vec<Effect> {
     followed(effects, Some(seed)).iter().filter(|e| !crate::is_geometry(&e.id)).cloned().collect()
 }
 
+/// [`without_geometry`] for the art of the object `seed` names, when it is no group or layer: without
+/// its visible Pathfinder effects either, which would combine the pieces of that art
+/// ([`Effect::goes_on_art`]).
+pub(crate) fn on_art(effects: &[Effect], seed: u64) -> Vec<Effect> {
+    let mut kept = without_geometry(effects, seed);
+    kept.retain(Effect::goes_on_art);
+    kept
+}
+
 /// Make the raster effects of `effects`, all listed before Transform effect `t` of the object `seed`
 /// names, follow `t` as [`followed`] makes them follow it, for art that applies its effects one at a
 /// time. `false` when `t` leaves them as they are.
@@ -655,7 +694,7 @@ pub(crate) fn follow_contents(effects: &mut [Effect], a: Affine, outer: Affine, 
     if a == Affine::IDENTITY || !effects.iter().any(|e| follows(&e.id) || has_stored(e)) {
         return false;
     }
-    let mut changed = follow_stored(effects, a, outer, seed);
+    let mut changed = follow_stored(effects, |list| follow_contents(list, a, outer, seed));
     // The linear part of the Transform effects after the effect at hand, as `followed` reads it;
     // `None` once one of them holds the effect back, which they then leave as it is.
     let mut after = Some(Affine::IDENTITY);
@@ -753,7 +792,7 @@ pub(crate) fn holds_back(e: &Effect) -> bool {
 /// art once (with Random on, the map of that object's shares), the identity when it is no Transform
 /// effect, is hidden or has Transform Objects off (the art stays where it is), and `None` when it
 /// makes copies, or when it has Random on and there is no `seed`.
-fn transform_step(e: &Effect, seed: Option<u64>) -> Option<Affine> {
+pub(crate) fn transform_step(e: &Effect, seed: Option<u64>) -> Option<Affine> {
     if e.id != "distort.transform" || !e.visible {
         return Some(Affine::IDENTITY);
     }
@@ -839,7 +878,8 @@ pub fn stage_maps(effects: &[Effect], at: &[usize], staged: &craft_geom::PathDat
     let mut maps = vec![Affine::IDENTITY];
     for &i in at {
         let e = effects.get(i)?;
-        let p = geometry_params(effects, e, None, seed);
+        let mut p = geometry_params(effects, e, None, seed);
+        crate::distort::pin_reference(&e.id, &mut p, seed, |back| cur.transformed(back).bounds());
         let (m, copies) = crate::distort::transform_map(b, &p, seed);
         if copies == 0 {
             maps.iter_mut().for_each(|x| *x = m * *x);
@@ -936,7 +976,7 @@ fn counted_before(before: &[Effect]) -> Option<Vec<Effect>> {
     }
     let counts = |e: &&Effect| e.visible && (follows(&e.id) || e.id == "distort.transform");
     let counted: Vec<Effect> = before.iter().filter(counts).map(without_stored).collect();
-    (room(&counted, None) != Rect::ZERO).then_some(counted)
+    (room(&counted, None, Affine::IDENTITY) != Rect::ZERO).then_some(counted)
 }
 
 /// How far the visible raster effects of `before`, the effects listed before a Transform effect in
@@ -946,11 +986,16 @@ fn counted_before(before: &[Effect]) -> Option<Vec<Effect>> {
 /// list, one with Random on by the shares of the object `seed` names; before one that makes copies,
 /// and before a random one without a `seed`, it counts at its own distances ([`followed`]). Only
 /// effects that [`follows`] accepts count, and Radial Blur does not: its reach depends on the size
-/// of the art.
-fn room(before: &[Effect], seed: Option<u64>) -> Rect {
+/// of the art. What they paint is then moved by `back` as a Transform effect after them would move
+/// it ([`follow_transform`]).
+fn room(before: &[Effect], seed: Option<u64>, back: Affine) -> Rect {
+    let mut before = followed(before, seed);
+    if back != Affine::IDENTITY {
+        before.to_mut().iter_mut().for_each(|e| follow_transform(e, back, Affine::IDENTITY));
+    }
     let (mut spread, mut around) = (0.0, Rect::ZERO);
     let mut paint = |o: Vec2, blur: f64| around = around.union((around + o).inflate(blur.max(0.0), blur.max(0.0)));
-    for fx in read_raster(&followed(before, seed)) {
+    for fx in read_raster(&before) {
         match fx {
             RasterFx::DropShadow { dx, dy, blur, opacity, .. } if opacity > 0.0 => paint(Vec2::new(dx, dy), blur),
             RasterFx::OuterGlow { blur, opacity, .. } if opacity > 0.0 => paint(Vec2::ZERO, blur),
@@ -965,9 +1010,9 @@ fn room(before: &[Effect], seed: Option<u64>) -> Rect {
 
 /// `b`, the bounds of the art a Transform effect with params `p` takes, with the [`room`] that the
 /// effects in its [`RASTER_BEFORE`] add on the object `seed` names: the box its reference point lies
-/// on.
-pub(crate) fn reference_box(b: Rect, p: &Value, seed: u64) -> Rect {
-    match p.get(RASTER_BEFORE).and_then(read_stored).map(|before| room(&before, Some(seed))) {
+/// on. For bounds of the art moved by `back`, the room is that of the effects moved by it too.
+pub(crate) fn reference_box(b: Rect, p: &Value, seed: u64, back: Affine) -> Rect {
+    match p.get(RASTER_BEFORE).and_then(read_stored).map(|before| room(&before, Some(seed), back)) {
         Some(r) => Rect::new(b.x0 + r.x0, b.y0 + r.y0, b.x1 + r.x1, b.y1 + r.y1),
         None => b,
     }
@@ -1066,16 +1111,16 @@ pub(crate) fn pin_list(effects: &mut [Effect]) {
     }
 }
 
-/// [`follow_contents`] for the raster effects stored on the Transform effects of `effects`
-/// ([`RASTER_BEFORE`]), those of the object `seed` names: each list follows as it would if it were
-/// still listed there.
-fn follow_stored(effects: &mut [Effect], a: Affine, outer: Affine, seed: u64) -> bool {
+/// `follow` ([`follow_contents`], [`crate::placed::follow_effects`]) for the raster effects stored
+/// on the Transform effects of `effects` ([`RASTER_BEFORE`]): each list follows as it would if it
+/// were still listed there. `follow` tells whether it changed the list it was given.
+pub(crate) fn follow_stored(effects: &mut [Effect], follow: impl Fn(&mut [Effect]) -> bool) -> bool {
     let mut changed = false;
     for at in 0..effects.len() {
         let Some(mut list) = effects.get(at).and_then(stored_before) else { continue };
         let stored = list.len();
         list.extend(effects.iter().skip(at).map(without_stored));
-        if follow_contents(&mut list, a, outer, seed)
+        if follow(&mut list)
             && let Some(e) = effects.get_mut(at)
         {
             list.truncate(stored);
@@ -1148,11 +1193,11 @@ impl Drop for LaterGroups {
 /// Make raster effect `e` follow `a`, the linear part of a Transform effect listed after it, as
 /// that effect transforms what `e` paints: its distances and raster sizes scale by `a`'s mean
 /// scale ([`crate::scale_effect`]), a Drop Shadow's offset turns, reflects and scales with `a`,
-/// and a pixel filter's light direction, stroke direction or screen angles turn and reflect with
-/// it ([`pixel::turned_directions`]; `later` is the map `e` still goes through when it is drawn,
+/// and a pixel filter's light direction, stroke direction, screen angles or pattern axes turn and
+/// reflect with it ([`pixel::turned_directions`]; `later` is the map `e` still goes through when it is drawn,
 /// before the Transform effects of the groups around it in [`LATER_GROUPS`]). Effects that
 /// [`follows`] leaves out stay as they are.
-fn follow_transform(e: &mut Effect, a: Affine, later: Affine) {
+pub(crate) fn follow_transform(e: &mut Effect, a: Affine, later: Affine) {
     if !follows(&e.id) {
         return;
     }

@@ -7,6 +7,8 @@ use vectorcraft_doc::{NodeKind, TextKind};
 
 use crate::*;
 
+pub(crate) mod doc_pictures;
+
 fn session() -> Session {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
@@ -216,6 +218,21 @@ fn rtf_places_as_area_type_with_its_character_and_paragraph_formatting() {
     assert_eq!((info["format"].as_str(), info["width"].as_f64()), (Some("rtf"), Some(468.0)));
     let q = s.execute("file.place.queue", &json!({"files": [file]})).unwrap();
     assert_eq!((q["count"].as_u64(), q["files"][0]["format"].as_str()), (Some(1), Some("rtf")));
+}
+
+/// The bytes of an RTF file's text read in the code page its font or the document names, when it is
+/// placed and when it is opened.
+#[test]
+fn rtf_text_reads_in_the_files_code_pages() {
+    let rtf = concat!(
+        r"{\rtf1\ansi\ansicpg932\deff0{\fonttbl{\f0\fcharset128 Mincho;}{\f1\fcharset0 Arial;}{\f2\fcharset204 Arial;}}",
+        r"\'93\'fa\'96\'7b {\f1 Caf\'e9} {\f2\'c8\'ec\'ff}\par}"
+    );
+    let mut s = session();
+    let r = s.execute("file.place", &json!({"name": "a.rtf", "dataBase64": vectorcraft_format::base64_encode(rtf.as_bytes())})).unwrap();
+    assert_eq!(placed(&s, &r).0, "日本 Café Имя");
+    open_text(&mut s, "a.rtf", rtf.as_bytes(), json!({})).unwrap();
+    assert_eq!(opened_text(&s).0, "日本 Café Имя");
 }
 
 #[test]
@@ -553,9 +570,8 @@ fn malformed_docx_fails_cleanly() {
     zip64[end + 10..end + 12].copy_from_slice(&0xFFFFu16.to_le_bytes());
     let e = place(&mut s, "a.docx", &zip64).unwrap_err();
     assert!(e.contains("uses ZIP64 records"), "{e}");
-    // One paragraph more than placed type takes: a paragraph is written when the next one starts, so 100,002
-    // paragraphs write 100,001.
-    let e = place(&mut s, "a.docx", &store(&[("word/document.xml", document(&"<w:p/>".repeat(100_002)).as_bytes())])).unwrap_err();
+    // One paragraph more than placed type takes.
+    let e = place(&mut s, "a.docx", &store(&[("word/document.xml", document(&"<w:p/>".repeat(100_001)).as_bytes())])).unwrap_err();
     assert!(e.contains("too much text or formatting"), "{e}");
     // Containers nested past the depth read are skipped, and a part nested deeper still is refused.
     let nested = |n: usize| {
@@ -1069,6 +1085,36 @@ fn docx_whose_numbering_part_cannot_be_read_places_without_its_lists() {
     });
 }
 
+/// A document whose relationships name parts that its package doesn't have is placed with a warning
+/// for each, and one without such parts or relationships is placed without warnings.
+#[test]
+fn docx_names_the_parts_its_package_does_not_have() {
+    let document = format!(r#"<w:document xmlns:w="{W_NS}"><w:body>{}</w:body></w:document>"#, list_para(1, 0, "", &word_run("kept")));
+    let place = |rels: &str| {
+        let rels = format!("<Relationships>{rels}</Relationships>");
+        let files = [("word/document.xml", document.as_str()), ("word/_rels/document.xml.rels", rels.as_str())];
+        let zip = cmd::fileio::zip::store(&files).unwrap();
+        let mut s = session();
+        let r = s.execute("file.place", &json!({"name": "a.docx", "dataBase64": vectorcraft_format::base64_encode(&zip)})).unwrap();
+        assert_eq!(placed(&s, &r).0, "kept");
+        r["warnings"].clone()
+    };
+    let rel = |kind: &str, target: &str| format!(r#"<Relationship Id="{kind}" Type="officeDocument/{kind}" Target="{target}"/>"#);
+    assert_eq!(place(""), json!([]));
+    let lists = |name: &str| format!("the Word document's list numbers, bullets and list indents were left out: its package has no `{name}`");
+    let all = [rel("theme", "theme/theme1.xml"), rel("numbering", "lists.xml"), rel("styles", "/word/styles.xml")].concat();
+    assert_eq!(
+        place(&all),
+        json!([
+            "the Word document's theme fonts were left out: its package has no `word/theme/theme1.xml`",
+            lists("word/lists.xml"),
+            "the Word document's styles were left out: its package has no `word/styles.xml`",
+        ])
+    );
+    // A long name is cut to 256 bytes.
+    assert_eq!(place(&rel("numbering", &"x".repeat(1000))), json!([lists(&format!("word/{}", "x".repeat(251)))]));
+}
+
 #[test]
 fn docx_paragraph_that_names_only_its_list_keeps_its_styles_level() {
     let two = [lvl(0, "decimal", "%1.", ""), lvl(1, "lowerLetter", "%2.", "")].concat();
@@ -1158,6 +1204,8 @@ struct Word97 {
     clx: Option<Vec<u8>>,
     /// Changes the character properties' bin table: its file positions, then its page numbers.
     chpx_bin: Option<fn(&mut Vec<u32>)>,
+    /// The `Data` stream, which holds the pictures; empty: there is none.
+    data: Vec<u8>,
 }
 
 /// One 512-byte property page of `runs` (file positions and properties), written to `wd`; its
@@ -1350,12 +1398,16 @@ impl Word97 {
         for (i, (fc, lcb)) in pairs.iter().enumerate() {
             put(154 + 8 * i, &[fc.to_le_bytes(), lcb.to_le_bytes()].concat());
         }
-        compound_file(&[("WordDocument", &wd), (if self.zero_table { "0Table" } else { "1Table" }, &table)])
+        let mut streams = vec![("WordDocument", wd.as_slice()), (if self.zero_table { "0Table" } else { "1Table" }, &table)];
+        if !self.data.is_empty() {
+            streams.push(("Data", &self.data));
+        }
+        compound_file(&streams)
     }
 }
 
 /// A compound file holding `streams`.
-fn compound_file(streams: &[(&str, &[u8])]) -> Vec<u8> {
+pub(crate) fn compound_file(streams: &[(&str, &[u8])]) -> Vec<u8> {
     let mut cf = cfb::CompoundFile::create(std::io::Cursor::new(Vec::new())).unwrap();
     for (name, bytes) in streams {
         std::io::Write::write_all(&mut cf.create_stream(name).unwrap(), bytes).unwrap();
@@ -1668,7 +1720,8 @@ fn doc_indents_set_later_hold_over_the_styles_physical_or_logical_ones() {
 fn doc_tables_breaks_and_other_stories_place_as_paragraphs_and_tabs_with_warnings() {
     let in_table = prls(&[(0x2416, &[1])]);
     // A line break; a table row of two cells; a page break inside a paragraph and a section break
-    // that ends one; a picture, a tab and a nonbreaking hyphen; right-to-left justified text.
+    // that ends one; a picture that names no picture data, a tab and a nonbreaking hyphen;
+    // right-to-left justified text.
     let text = "Line one\u{B}line two\ra\u{7}b\u{7}\u{7}x\u{C}y\rsec\u{C}next\rpic\u{1}ture\tend\u{1E}ok\rrtl\r";
     let doc = Word97 {
         pieces: vec![(text, true)],
@@ -1702,9 +1755,9 @@ fn doc_tables_breaks_and_other_stories_place_as_paragraphs_and_tabs_with_warning
     assert_eq!(
         r["warnings"],
         json!([
-            "the Word document's pictures and embedded objects were left out",
             "the Word document's tables were placed as paragraphs with their cells separated by tabs",
             "the Word document's footnotes and comments were left out",
+            "1 picture in the Word document was left out: missing from the document or damaged",
         ])
     );
 }
@@ -1768,10 +1821,10 @@ fn a_doc_text_box_ends_its_own_fields_and_table_cells_and_a_blank_one_places_not
     assert_eq!(
         r["warnings"],
         json!([
-            "the Word document's pictures and embedded objects were left out",
             "the Word document's fields without a result that could be read were left out",
             "the Word document's tables were placed as paragraphs with their cells separated by tabs",
             "the Word document's text boxes were placed after its text",
+            "1 picture in the Word document was left out: missing from the document or damaged",
         ])
     );
 }
@@ -1830,7 +1883,7 @@ fn a_doc_text_box_takes_its_first_anchor_and_none_from_a_damaged_list_of_anchors
     assert_eq!(place(&doc(vec![(1, 2), (3, 1)], vec![])), ("ab\nq".into(), json!([after, hidden])));
     // With a byte too many, the same list gives no anchors: both text boxes place, in the order they
     // are listed, and the shown anchor counts as a picture.
-    let pictures = "the Word document's pictures and embedded objects were left out";
+    let pictures = "the Word document's floating pictures and drawn shapes were left out";
     let unread = "the Word document's text boxes whose anchors can't be read were placed, hidden or deleted ones included";
     assert_eq!(place(&doc(vec![(1, 2), (3, 1)], vec![0])), ("ab\np\nq".into(), json!([pictures, after, unread])));
     // No list at all does the same.
@@ -2024,7 +2077,7 @@ fn a_doc_text_box_whose_anchor_cant_be_read_is_warned_about_before_the_notes() {
         boxes: vec![(0, 1), (1, 0)],
         ..Word97::default()
     };
-    let pictures = "the Word document's pictures and embedded objects were left out";
+    let pictures = "the Word document's floating pictures and drawn shapes were left out";
     let footnotes = "the Word document's footnotes were placed after its text, numbered from 1";
     let endnotes = "the Word document's endnotes were placed after its text, numbered from i";
     let warnings = json!([
