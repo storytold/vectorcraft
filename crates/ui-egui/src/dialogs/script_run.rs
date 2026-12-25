@@ -1063,7 +1063,8 @@ pub(crate) const PRINT_ENABLE_DELAY_SECS: f64 = 1.0;
 /// Opens the question before the jobs a script prepared for a printer are sent, once the run has
 /// ended, no question or popup is open and nothing is being typed: while a text field or text on the
 /// canvas has the keyboard it waits, and a later poll opens it. Text the tool edits as the run left
-/// it is not being typed. A script's palettes stay open beside the question.
+/// it is not being typed, except in a frame with input for it ([`canvas_input_waits`]). A script's
+/// palettes stay open beside the question.
 pub(crate) fn ask_print(app: &mut VectorcraftApp) {
     // Between two queued runs, the jobs the ended run prepared are asked about before the next starts.
     let between_runs = app.session.script_name().is_none();
@@ -1071,12 +1072,31 @@ pub(crate) fn ask_print(app: &mut VectorcraftApp) {
     if (app.session.script_running() && !between_runs) || !app.session.script_prints_waiting() || blocked {
         return;
     }
-    let on_canvas = app.session.tool_wants_text() && !app.session.script_left_text();
+    let on_canvas = app.session.tool_wants_text() && (!app.session.script_left_text() || app.ui_ctx.as_ref().is_some_and(canvas_input_waits));
     if on_canvas || app.ui_ctx.as_ref().is_some_and(egui::Context::text_edit_focused) {
         return;
     }
     let dialog = ScriptPrint::new(app.session.script_prints());
     with_host(app, |host, _| host.open(dialog));
+}
+
+/// Whether this frame has input that the text on the canvas takes, such as a key or a click. A poll
+/// runs before the frame draws the canvas, so that text does not have the input yet, and a question
+/// opened now would take it. The next frame polls again.
+fn canvas_input_waits(ctx: &egui::Context) -> bool {
+    use egui::Event;
+    let waits = ctx.input(|i| {
+        i.events.iter().any(|event| {
+            matches!(
+                event,
+                Event::Copy | Event::Cut | Event::Paste(_) | Event::Text(_) | Event::Key { .. } | Event::PointerButton { .. } | Event::Ime(_)
+            )
+        })
+    });
+    if waits {
+        ctx.request_repaint();
+    }
+    waits
 }
 
 /// One job as the print question lists it.
