@@ -23107,7 +23107,8 @@ pair as one glyph, and is drawn as it is when the font draws two. A mark is draw
 paragraph, and inside tate-chu-yoko or warichu. Off by default. It is saved with the paragraph
 (`kurikaeshi_moji_shori` in `para`) only when on, paragraph styles carry it (`kurikaeshi_moji_shori` in a paragraph
 style's attributes), and Reset Panel turns it off. A value that is not true, false or null is refused, `null` leaves the
-setting as it is, and a call that gives the value the paragraphs already have records no undo step. One undo step. `.ai` editing data does not hold it, and a
+setting as it is, and a call that gives the value the paragraphs already have records no undo step. One undo step. Legacy
+`.ai` type with the repeat character (`Tg`) on opens with it on. `.ai` editing data does not hold it, and a
 save reports a paragraph with it on as left out. The help page:
 https://helpx.adobe.com/illustrator/using/formatting-asian-characters.html
 
