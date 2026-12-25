@@ -468,6 +468,17 @@ impl Session {
             .collect()
     }
 
+    /// Whether a handler or a run may change the controls of the palette `id` before an event given
+    /// to it now runs: a run of its engine goes on, an event waits for a palette of its engine, or a
+    /// startup script waits to start, whose engine is not known yet.
+    pub fn script_palette_unsettled(&self, id: u64) -> bool {
+        let list = &self.script_palettes.list;
+        let Some(palette) = list.iter().find(|p| p.id == id) else { return false };
+        !self.script_queue.is_empty()
+            || self.running_engine().as_ref() == Some(&palette.engine)
+            || self.script_palettes.waiting.iter().any(|q| list.iter().any(|p| p.id == q.palette && p.engine == palette.engine))
+    }
+
     /// Whether [`Session::script_palette_start`] can start a waiting event's run now: an event
     /// waits, no run is going, and no undo group is open, which a run cannot start in, nor a drag
     /// in a document other than the active one. A drag in the active document is not counted,

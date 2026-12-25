@@ -415,6 +415,97 @@ fn focus_loss_commits_a_restored_text_while_another_change_of_the_field_waits() 
     assert_eq!(app.session.script_palette_events_waiting(), 0);
 }
 
+/// The click on Normalize waits and sets the field to another text. The person then takes the field
+/// back to the text it shows and leaves it, or clicks Go with the text still in it.
+#[test]
+fn a_text_typed_back_while_a_click_waits_is_the_one_a_later_click_reads() {
+    for leaves in [true, false] {
+        let mut app = app();
+        let id = shown(
+            &mut app,
+            "#targetengine drafts\nvar p = new Window('palette'); var t = p.add('edittext', undefined, 'a'); \
+             var n = p.add('button', undefined, 'Normalize'); n.onClick = function () { t.text = 'Bob'; }; \
+             var go = p.add('button', undefined, 'Go'); go.onClick = function () { vc.log('clicked ' + t.text); }; p.show();",
+        );
+        give(&app, id, UiEvent::Click(2));
+        follow(&mut app);
+        follow(&mut app);
+        assert_eq!(app.session.script_palette_events_waiting(), 1);
+        if leaves {
+            with_palette(&app, id, |w| w.commit_text(1, "a")).unwrap();
+        } else {
+            with_palette(&app, id, |w| w.type_text(1, "a")).unwrap();
+        }
+        give(&app, id, UiEvent::Click(3));
+        follow(&mut app);
+        assert_eq!(app.session.script_palette_events_waiting(), 3, "the text waits between the clicks");
+        for _ in 0..3 {
+            assert!(script_palettes::start_next(&mut app));
+            run_to_end(&mut app);
+        }
+        assert_eq!(app.session.script_report().unwrap()["log"], json!(["clicked a"]));
+    }
+}
+
+#[test]
+fn escape_in_a_palette_s_field_drops_the_typed_text_also_while_an_event_waits() {
+    for waits in [false, true] {
+        let mut app = app();
+        let id = shown(
+            &mut app,
+            "#targetengine drafts\nvar p = new Window('palette'); var t = p.add('edittext', undefined, 'a'); \
+             var go = p.add('button', undefined, 'Go'); go.onClick = function () { vc.log(t.text); }; p.show();",
+        );
+        if waits {
+            give(&app, id, UiEvent::Click(2));
+            follow(&mut app);
+        }
+        follow(&mut app);
+        let ctx = app.ui_ctx.clone().unwrap();
+        let paint = |app: &mut VectorcraftApp, events: Vec<egui::Event>| {
+            let raw = egui::RawInput { events, ..Default::default() };
+            crate::testing::part_frame(app, &ctx, raw, |app, ui| {
+                with_palette(app, id, |w| w.paint(ui));
+            });
+        };
+        let press =
+            |key| [true, false].map(|pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Default::default() });
+        paint(&mut app, Vec::new());
+        // Tab gives the edit field, the palette's first control, the keyboard focus.
+        paint(&mut app, press(egui::Key::Tab).to_vec());
+        paint(&mut app, Vec::new());
+        paint(&mut app, vec![egui::Event::Text("Ann".into())]);
+        let typed = |app: &VectorcraftApp| with_palette(app, id, |w| w.typed(1).map(str::to_string)).flatten();
+        assert_ne!(typed(&app), None, "the field keeps the typed text, with an event waiting: {waits}");
+        paint(&mut app, press(egui::Key::Escape).to_vec());
+        paint(&mut app, Vec::new());
+        assert_eq!(typed(&app), None, "Escape takes the typing back, with an event waiting: {waits}");
+        assert_eq!(with_palette(&app, id, |w| w.shown_text(1)).flatten().as_deref(), Some("a"));
+    }
+}
+
+/// Only a run of the palette's engine can set its field, so a text typed back during another run is
+/// no change.
+#[test]
+fn a_text_typed_back_during_a_run_is_given_only_when_the_run_has_the_palette_s_engine() {
+    for (engine, waiting) in [("#targetengine fields\n", 1), ("#targetengine others\n", 0), ("", 0)] {
+        let mut app = app();
+        let id = shown(
+            &mut app,
+            "#targetengine fields\nvar p = new Window('palette'); var t = p.add('edittext', undefined, 'old'); \
+             t.onChange = function () { vc.log(t.text); }; p.show();",
+        );
+        start(&mut app, &format!("{engine}while (true) {{}}"));
+        script_runs::poll(&mut app);
+        assert!(app.session.script_running());
+        follow(&mut app);
+        with_palette(&app, id, |w| w.commit_text(1, "old")).unwrap();
+        follow(&mut app);
+        assert_eq!(app.session.script_palette_events_waiting(), waiting, "a run with {engine:?}");
+        assert!(app.session.script_abandon());
+    }
+}
+
 #[test]
 fn a_text_typed_in_two_scopes_goes_to_the_script_in_what_both_allow() {
     use vectorcraft_engine::file_access::{AutomationRoots, confine, unconfined};

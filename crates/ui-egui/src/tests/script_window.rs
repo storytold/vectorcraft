@@ -658,6 +658,152 @@ fn a_refused_text_does_not_come_back_after_a_later_text_of_its_field() {
     assert_eq!(log(&app).as_array().unwrap().last(), Some(&json!([1, ["Bob"], "Bob"])));
 }
 
+/// The person empties the field and types the text it showed again, then clicks Add. The Slow handler
+/// and, when its click waits, Normalize's set the field to another text before that.
+#[test]
+fn a_text_typed_back_while_a_handler_runs_is_the_one_a_later_click_reads() {
+    let ann = || UiEvent::Change(1, UiValue::Text("Ann".into()));
+    for (before, shown) in [(Vec::new(), "a"), (vec![UiEvent::Click(3)], "a"), (vec![ann(), UiEvent::Click(3)], "Ann")] {
+        let mut app = app();
+        start(
+            &mut app,
+            &format!(
+                "var w = new Window('dialog'); var e = w.add('edittext', undefined, 'a'); var slow = w.add('button', undefined, 'Slow'); \
+                 var normalize = w.add('button', undefined, 'Normalize'); var add = w.add('button', undefined, 'Add'); var names = []; \
+                 slow.onClick = function () {{ {SLOW} e.text = 'Bob'; }}; normalize.onClick = function () {{ e.text = 'Bob'; }}; \
+                 add.onClick = function () {{ names.push(e.text); }}; var r = w.show(); vc.log([r, names]);"
+            ),
+        );
+        assert!(until_window(&mut app));
+        step(&mut app, Vec::new());
+        access_nodes(&mut app);
+        let nodes = access_nodes(&mut app);
+        let field = center(nodes.iter().map(|(_, n)| n).find(|n| n.role() == egui::accesskit::Role::TextInput), "edit field");
+        let add = center(nodes.iter().map(|(_, n)| n).find(|n| n.role() == egui::accesskit::Role::Button && n.label() == Some("Add")), "Add button");
+        let ids: Vec<u64> = app.session.script_window().unwrap().nodes.iter().map(|n| n.id).collect();
+        give(&mut app, json!({"event": "click", "control": "Slow"})).unwrap();
+        for e in &before {
+            with_window(&app, |d| d.take_events(vec![e.clone()])).unwrap();
+        }
+        click(&mut app, field);
+        step(&mut app, vec![egui::Event::Text("x".into())]);
+        assert_ne!(typed(&app, 1), None, "the field takes typing while the handler runs");
+        for _ in 0.."Annx".len() {
+            step(&mut app, vec![key(egui::Key::Backspace)]);
+        }
+        step(&mut app, vec![egui::Event::Text(shown.into())]);
+        assert_eq!(typed(&app, 1).as_deref(), Some(shown), "the field shows its text again");
+        click(&mut app, add);
+        let waiting = queued(&app);
+        let last = [Queued::Change(ids[1], UiValue::Text(shown.into()), None), Queued::Click(ids[4])];
+        assert_eq!(waiting[before.len()..], last, "the text waits before the click, after {before:?}");
+        for left in (0..waiting.len()).rev() {
+            assert!(until_window(&mut app));
+            pump(&mut app);
+            assert_eq!(queued(&app).len(), left);
+        }
+        assert!(until_window(&mut app));
+        give(&mut app, json!({"event": "close"})).unwrap();
+        run_to_end(&mut app);
+        assert_eq!(log(&app).as_array().unwrap().last(), Some(&json!([0, [shown]])), "Add reads the typed text after {before:?}");
+    }
+}
+
+/// Lock's handler left both fields disabled and Free's enabled them. The first field's handler sets the
+/// second one, whose text is typed back to the one it showed.
+#[test]
+fn a_refused_text_that_matches_its_field_follows_the_one_whose_handler_changes_the_field() {
+    let mut app = app();
+    start(
+        &mut app,
+        &format!(
+            "var w = new Window('dialog'); var a = w.add('edittext', undefined, 'a'); var b = w.add('edittext', undefined, 'b'); \
+             var lock = w.add('button', undefined, 'Lock'); var free = w.add('button', undefined, 'Free'); \
+             var add = w.add('button', undefined, 'Add'); var read = []; a.onChange = function () {{ b.text = 'x'; }}; \
+             lock.onClick = function () {{ {SLOW} a.enabled = b.enabled = false; }}; \
+             free.onClick = function () {{ a.enabled = b.enabled = true; }}; \
+             add.onClick = function () {{ read.push(a.text, b.text); }}; var r = w.show(); vc.log([r, read]);"
+        ),
+    );
+    assert!(until_window(&mut app));
+    give(&mut app, json!({"event": "click", "control": "Lock"})).unwrap();
+    type_text(&app, 1, "Ann");
+    type_text(&app, 2, "b");
+    with_window(&app, |d| {
+        d.take_events(vec![UiEvent::Click(4)]);
+        d.take_events(vec![UiEvent::Click(5)]);
+    })
+    .unwrap();
+    // The two refused texts, the click on Free, the two texts again, then the click on Add.
+    for left in [3, 2, 1, 2, 1, 0] {
+        assert!(until_window(&mut app));
+        pump(&mut app);
+        assert_eq!(queued(&app).len(), left);
+    }
+    assert!(until_window(&mut app));
+    give(&mut app, json!({"event": "close"})).unwrap();
+    run_to_end(&mut app);
+    assert_eq!(log(&app).as_array().unwrap().last(), Some(&json!([0, ["Ann", "b"]])));
+}
+
+#[test]
+fn escape_in_a_field_while_a_handler_runs_gives_the_typed_text_before_the_cancel() {
+    let mut app = app();
+    start(
+        &mut app,
+        &format!(
+            "var w = new Window('dialog'); var e = w.add('edittext', undefined, 'a'); var slow = w.add('button', undefined, 'Slow'); \
+             slow.onClick = function () {{ {SLOW} }}; w.show();"
+        ),
+    );
+    assert!(until_window(&mut app));
+    step(&mut app, Vec::new());
+    access_nodes(&mut app);
+    let nodes = access_nodes(&mut app);
+    let at = center(nodes.iter().map(|(_, n)| n).find(|n| n.role() == egui::accesskit::Role::TextInput), "edit field");
+    let field = app.session.script_window().unwrap().nodes[1].id;
+    give(&mut app, json!({"event": "click", "control": "Slow"})).unwrap();
+    click(&mut app, at);
+    step(&mut app, vec![egui::Event::Text("Ann".into())]);
+    let text = typed(&app, 1).expect("the field takes typing while the handler runs");
+    assert_ne!(text, "a");
+    step(&mut app, vec![key(egui::Key::Escape)]);
+    let waiting = vec![Queued::Change(field, UiValue::Text(text), None), Queued::Cancel];
+    assert_eq!(queued(&app), waiting, "the typed text, not the one from before the typing, then the cancel");
+    app.session.script_request_stop();
+    assert!(!until_window(&mut app));
+}
+
+/// Lock's handler left the field disabled, so its text goes to the script once Free's handler has
+/// enabled it, before the cancel. The field's handler then disables the cancel button.
+#[test]
+fn a_waiting_cancel_after_a_refused_text_closes_the_dialog_whose_cancel_button_the_text_disabled() {
+    let mut app = app();
+    start(
+        &mut app,
+        &format!(
+            "var w = new Window('dialog'); var e = w.add('edittext', undefined, 'a'); var lock = w.add('button', undefined, 'Lock'); \
+             var free = w.add('button', undefined, 'Free'); var c = w.add('button', undefined, 'Cancel'); w.cancelElement = c; \
+             lock.onClick = function () {{ {SLOW} e.enabled = false; }}; free.onClick = function () {{ e.enabled = true; }}; \
+             e.onChange = function () {{ c.enabled = false; }}; var r = w.show(); vc.log([r, e.text]);"
+        ),
+    );
+    assert!(until_window(&mut app));
+    give(&mut app, json!({"event": "click", "control": "Lock"})).unwrap();
+    type_text(&app, 1, "Ann");
+    with_window(&app, |d| d.take_events(vec![UiEvent::Click(3)])).unwrap();
+    script_window::cancel(&mut app).unwrap();
+    // The refused text, the click on Free, then the text again, which leaves the cancel waiting.
+    for left in [2, 1, 1] {
+        assert!(until_window(&mut app));
+        pump(&mut app);
+        assert_eq!(queued(&app).len(), left);
+    }
+    assert_eq!(queued(&app), [Queued::Cancel], "the cancel is not a click on the button the dialog had then");
+    run_to_end(&mut app);
+    assert_eq!(log(&app).as_array().unwrap().last(), Some(&json!([0, "Ann"])), "the close box closed the dialog");
+}
+
 #[test]
 fn repeated_cancels_while_a_handler_runs_wait_as_one_after_the_typed_text() {
     let mut app = app();

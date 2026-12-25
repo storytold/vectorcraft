@@ -6851,7 +6851,7 @@ dialog also has Stop, which ends the run as `script.stop` does and puts back eve
 from the script's own code: called inside a callback of a built-in function such as `Array.prototype.forEach`, a
 getter, a `toString` conversion or a file `$.evalFile` runs, it throws an `Error`. The code of an `#include` file
 is part of the script's own code, and its dialogs open as the script's do. So are the handlers and listeners of a
-ScriptUI window or control, unless one of those callbacks started them. Quitting while a dialog waits asks whether to stop the
+ScriptUI window or control, unless one of those callbacks or a palette's `update()` started them. Quitting while a dialog waits asks whether to stop the
 script, and Cancel shows the dialog again with the text typed so far. In the app, `ui.dialog.confirm` answers the
 open dialog (kind `scriptDialog`) with its `answer` field (`ok`, `yes`, `no`, `cancel` or `stop`), or with the
 default button's answer when `answer` is left out. A prompt's `value` longer than 16 KiB is an error, and the
@@ -7053,6 +7053,9 @@ returns. What the person does while a handler runs waits for the handler to retu
 values meanwhile. Clicks on the same button with no other event between them wait as one click, such changes of the
 same control wait as the last one, and Escape and the close box used again right after each other wait as one. A
 click that waits gives the script the text typed in the fields before it; a text typed after it stays in its field.
+A text typed while a handler runs or an event waits is given even when it is the text the field already shows, since a
+handler may change the field first. A palette's fields do the same while a run of its engine goes on or an event waits
+for a palette of that engine.
 When a handler before that click has disabled or hidden a field, or made it read-only, the field keeps the text typed
 in it, and the click's handler reads the value the field had before that typing. The next waiting click or close that
 finds the field taking text again gives the script the kept text first. A text the person gave the same field after

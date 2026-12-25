@@ -103,6 +103,8 @@ pub(crate) struct ScriptWindow {
     /// The events the person gave that the script has not had yet; the script takes one each time
     /// it waits.
     queue: VecDeque<Queued>,
+    /// The run took an event and has not waited at the dialog again yet.
+    handling: bool,
     /// The event `ui.dialog.set` set: `event`, `control` and `value`.
     event: Option<String>,
     control: Option<Value>,
@@ -125,6 +127,7 @@ impl ScriptWindow {
             drafts: BTreeMap::new(),
             refused: BTreeMap::new(),
             queue: VecDeque::new(),
+            handling: false,
             event: None,
             control: None,
             value: None,
@@ -187,6 +190,7 @@ impl ScriptWindow {
     fn sync(&mut self, waiting: Option<ScriptUiDialog>) {
         if let Some(w) = waiting {
             self.window = w;
+            self.handling = false;
             keep_fields(&self.window, &mut self.drafts);
             self.show_queued();
         }
@@ -197,7 +201,14 @@ impl ScriptWindow {
     fn given(&mut self, w: &ScriptUiDialog, event: &UiEvent) {
         self.window = w.clone();
         self.window.show_event(event);
+        self.handling = true;
         self.show_queued();
+    }
+
+    /// Whether a handler may still change a field before the script takes the text typed in it now:
+    /// one runs, or an event waits. The text a field shows may then not be the one the script has.
+    fn unsettled(&self) -> bool {
+        self.handling || !self.queue.is_empty()
     }
 
     /// Shows the values of the queued events in their controls.
@@ -212,8 +223,8 @@ impl ScriptWindow {
     /// Before a click or a close, gives the script the text typed in each edit field that has not
     /// left the field yet ([`commit_texts`]).
     pub(crate) fn commit_drafts(&mut self, w: &ScriptUiDialog, events: &mut Vec<UiEvent>) -> Result<(), String> {
-        let queued: Vec<u64> = self.queue.iter().filter_map(Queued::changes).collect();
-        commit_texts(w, &mut self.drafts, events, &queued)
+        let unsettled = self.unsettled();
+        commit_texts(w, &mut self.drafts, events, unsettled)
     }
 
     /// Takes out of `events` each text an edit field gave as it lost the focus that the script
@@ -222,12 +233,14 @@ impl ScriptWindow {
         keep_refused(&self.window, &mut self.drafts, events)
     }
 
-    /// The next queued event the dialog `w` can still take, with its control's index in `w` now.
-    /// An event whose control or list items a handler removed since it was given is dropped.
-    fn next_event(&mut self, w: &ScriptUiDialog) -> Option<UiEvent> {
+    /// The next queued event the dialog `w` can still take, with its control's index in `w` now, and
+    /// whether it is the dialog's cancel ([`Queued::Cancel`]). An event whose control or list items
+    /// a handler removed since it was given is dropped.
+    fn next_event(&mut self, w: &ScriptUiDialog) -> Option<(UiEvent, bool)> {
         while let Some(next) = self.queue.pop_front() {
+            let cancel = next == Queued::Cancel;
             if let Some(event) = resolved(w, next) {
-                return Some(event);
+                return Some((event, cancel));
             }
         }
         None
@@ -246,7 +259,9 @@ impl ScriptWindow {
         if matches!(events[0], UiEvent::Click(_) | UiEvent::Close) {
             let before = self.refused.clone();
             // A text that is still refused stays in its field, and the event goes on without it.
-            let _ = commit_texts(w, &mut self.refused, &mut events, &[]);
+            // The run waits at `w`, so a text its field has already is left out unless another
+            // text goes before it.
+            let _ = commit_texts(w, &mut self.refused, &mut events, false);
             self.drafts.retain(|id, text| self.refused.contains_key(id) || before.get(id) != Some(text));
         }
         events
@@ -299,10 +314,11 @@ pub(crate) fn keep_fields(w: &ScriptUiDialog, drafts: &mut BTreeMap<u64, String>
 /// not left the field yet (`drafts`), so the handler of a button that closes the dialog, or
 /// `onClose`, reads it. A disabled or hidden field keeps its text for later. Each text is checked
 /// as the script in `w` would check it first; when one is refused, every field keeps its text,
-/// `events` stays as it was and the error is returned. A draft of a field whose id is in `queued`,
-/// whose earlier change still waits to be delivered, is given even when it matches the field's
-/// text.
-pub(crate) fn commit_texts(w: &ScriptUiDialog, drafts: &mut BTreeMap<u64, String>, events: &mut Vec<UiEvent>, queued: &[u64]) -> Result<(), String> {
+/// `events` stays as it was and the error is returned. While a handler may still change a field
+/// before the script takes its text (`unsettled`, or another change goes before it), a text is given
+/// even when it matches the field's.
+pub(crate) fn commit_texts(w: &ScriptUiDialog, drafts: &mut BTreeMap<u64, String>, events: &mut Vec<UiEvent>, unsettled: bool) -> Result<(), String> {
+    let unsettled = unsettled || events.iter().any(|e| matches!(e, UiEvent::Change(..)));
     let mut given = Vec::new();
     let mut changes = Vec::new();
     for (i, n) in w.nodes.iter().enumerate() {
@@ -315,7 +331,7 @@ pub(crate) fn commit_texts(w: &ScriptUiDialog, drafts: &mut BTreeMap<u64, String
             continue;
         }
         if let Some(text) = drafts.get(&n.id) {
-            if *text != n.text || queued.contains(&n.id) {
+            if *text != n.text || unsettled || !changes.is_empty() {
                 changes.push(check_event(w, UiEvent::Change(i, UiValue::Text(text.clone())))?);
             }
             given.push(n.id);
@@ -412,6 +428,7 @@ impl StackDialog for ScriptWindow {
         let top = stack.is_top(self.id());
         let heading = heading(&self.window);
         let buttons = [FooterButton::new(tl!("Stop"), DialogRole::Other).stays_open(true)];
+        let unsettled = self.unsettled();
         let ScriptWindow { window, drafts, open, .. } = self;
         let (window, drafts) = (&*window, &*drafts);
         // The dialog opens with the focus on its default button, so Enter clicks it until the
@@ -421,7 +438,7 @@ impl StackDialog for ScriptWindow {
         let dialog = Dialog::new(heading).buttons(buttons).initial_focus(initial).opened(Bind::bound(open));
         // The body can run twice in a pass (measure, then paint), so it only reports what the
         // person did; the dialog applies the last run's report after the container.
-        let shown = dialog.show(ui, |ui, _| controls(ui, window, drafts, &[]));
+        let shown = dialog.show(ui, |ui, _| controls(ui, window, drafts, unsettled, true));
         let pass = shown.inner.unwrap_or_default();
         if pass.layer.is_some() {
             self.layer = pass.layer;
@@ -500,8 +517,9 @@ pub(crate) fn heading(w: &ScriptUiDialog) -> String {
 }
 
 /// Draws the visible controls of the ScriptUI window `w` at the places the engine laid them out,
-/// with the text typed in its edit fields (`drafts`).
-pub(crate) fn controls(ui: &mut Ui, w: &ScriptUiDialog, drafts: &BTreeMap<u64, String>, queued: &[u64]) -> Pass {
+/// with the text typed in its edit fields (`drafts`). `unsettled` is [`commit_texts`]'s, and
+/// `escape_cancels` is whether Escape cancels the window, as it does a dialog but not a palette.
+pub(crate) fn controls(ui: &mut Ui, w: &ScriptUiDialog, drafts: &BTreeMap<u64, String>, unsettled: bool, escape_cancels: bool) -> Pass {
     let (width, height) = w.size();
     let size = egui::vec2(width.max(1.0), height.max(1.0));
     let mut pass = Pass { layer: overlay::drawing_parent(ui.ctx()), ..Pass::default() };
@@ -524,7 +542,7 @@ pub(crate) fn controls(ui: &mut Ui, w: &ScriptUiDialog, drafts: &BTreeMap<u64, S
                     continue;
                 }
                 let parent = containers.get(n.parent).copied().flatten();
-                let place = Place { origin, enabled: n.enabled, default: w.default_element == Some(i), parent, queued_text: queued.contains(&n.id) };
+                let place = Place { origin, enabled: n.enabled, default: w.default_element == Some(i), parent, unsettled, escape_cancels };
                 let shown = control(ui, drafts, &place, (i, n, &prompt_of(w, i)));
                 if let Some(slot) = containers.get_mut(i) {
                     *slot = shown.container;
@@ -539,14 +557,16 @@ pub(crate) fn controls(ui: &mut Ui, w: &ScriptUiDialog, drafts: &BTreeMap<u64, S
     pass
 }
 
-/// Where a control is drawn: from `origin`, enabled or not, whether it is the default button, and
-/// the accessibility node of the group or panel that holds it.
+/// Where a control is drawn: from `origin`, enabled or not, whether it is the default button, the
+/// accessibility node of the group or panel that holds it, whether a handler may still change an
+/// edit field before the script takes its text, and whether Escape cancels the window.
 struct Place {
     origin: egui::Pos2,
     enabled: bool,
     default: bool,
     parent: Option<egui::Id>,
-    queued_text: bool,
+    unsettled: bool,
+    escape_cancels: bool,
 }
 
 /// What drawing a control gave: the event it gives, whether an edit field has the keyboard focus,
@@ -750,7 +770,7 @@ fn control(ui: &mut Ui, drafts: &BTreeMap<u64, String>, place: &Place, (i, n, pr
                 shown.event = Some(UiEvent::Click(i));
             }
         }
-        UiKind::EditText => shown = edit(ui, rect, drafts, enabled, place.queued_text, (i, n, prompt)),
+        UiKind::EditText => shown = edit(ui, rect, drafts, place, (i, n, prompt)),
         UiKind::DropDownList => {
             let entries: Vec<Entry<Option<usize>>> = n.items.iter().enumerate().map(|(k, item)| Entry::new(Some(k), item.clone())).collect();
             let out = Select::new(list_name(n, prompt), Bind::given(n.selection), &entries).id_salt(salt).enabled(enabled).show_at(ui, rect);
@@ -884,34 +904,43 @@ pub(crate) fn screen_reader_name(n: &UiNode, prompt: &str) -> String {
 pub(crate) const DRAFT_CHARS: usize = 2 * MAX_TEXT_BYTES;
 
 /// The change an edit field `n` at index `i` gives when its text `text` is committed: none for a
-/// read-only field, or for the field's own text unless a change of the field waits (`queued`).
-pub(crate) fn text_change(i: usize, n: &UiNode, text: String, queued: bool) -> Option<UiEvent> {
-    (!n.readonly && (text != n.text || queued)).then_some(UiEvent::Change(i, UiValue::Text(text)))
+/// read-only field, or for the field's own text unless a handler may still change the field first
+/// (`unsettled`).
+pub(crate) fn text_change(i: usize, n: &UiNode, text: String, unsettled: bool) -> Option<UiEvent> {
+    (!n.readonly && (text != n.text || unsettled)).then_some(UiEvent::Change(i, UiValue::Text(text)))
 }
 
 /// An edit field: its text is kept in the dialog while it is typed and given to the script when
 /// the field loses the focus, or at Enter in a one-line field.
-fn edit(ui: &mut Ui, rect: egui::Rect, drafts: &BTreeMap<u64, String>, enabled: bool, queued: bool, (i, n, prompt): (usize, &UiNode, &str)) -> Shown {
+fn edit(ui: &mut Ui, rect: egui::Rect, drafts: &BTreeMap<u64, String>, place: &Place, (i, n, prompt): (usize, &UiNode, &str)) -> Shown {
     let mut text = drafts.get(&n.id).cloned().unwrap_or_else(|| n.text.clone());
     let mut field = TextField::new(screen_reader_name(n, prompt), Bind::bound(&mut text))
         .limit(DRAFT_CHARS)
         .id_salt((KIND, n.id))
-        .enabled(enabled)
+        .enabled(place.enabled)
         .read_only(n.readonly);
     if n.multiline {
         field = field.lines(3);
     }
     let out = field.show_at(ui, rect);
     let focused = out.response.has_focus();
-    let queued = queued && (drafts.contains_key(&n.id) || out.events.value().is_some());
-    let mut draft = (out.events.value().is_some() || text != n.text || queued).then(|| Some(text.clone()));
+    // Escape puts the text from before the typing back in the field. In a dialog it is also the
+    // cancel, which gives the script the typed text, so that text stays the draft.
+    if out.escaped {
+        let draft = (!place.escape_cancels).then(|| (text != n.text).then_some(text));
+        return Shown { event: None, typing: focused, container: None, draft };
+    }
+    let unsettled = place.unsettled;
+    // Only a text the person typed counts, so a field that is merely left gives nothing.
+    let typed = unsettled && (drafts.contains_key(&n.id) || out.events.value().is_some());
+    let mut draft = (out.events.value().is_some() || text != n.text || typed).then(|| Some(text.clone()));
     // The focus is on the field's text part, so the text part's focus loss is the one that counts.
     let committed = out.submitted || out.events.committed().is_some() || out.text_lost_focus;
-    if committed && let Some(event) = text_change(i, n, text.clone(), queued) {
+    if committed && let Some(event) = text_change(i, n, text.clone(), typed) {
         return Shown { event: Some(event), typing: true, container: None, draft: Some(None) };
     }
     // A text the script refused stays in the field until the person changes it.
-    if !focused && text == n.text && !queued {
+    if !focused && text == n.text && !typed {
         draft = Some(None);
     }
     Shown { event: None, typing: focused || committed, container: None, draft }
@@ -1011,7 +1040,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp) {
     if with_window(app, |d| d.shown()) != Some(w.shown) || !is_top(app) {
         return;
     }
-    if let Some(event) = with_window(app, |d| d.next_event(&w)).flatten() {
+    if let Some((event, cancel)) = with_window(app, |d| d.next_event(&w)).flatten() {
         // A typed text the script refuses (an earlier handler disabled its field, say) goes back
         // in its field, so the person does not have to type it again.
         let typed = match &event {
@@ -1021,7 +1050,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp) {
         // The texts that go before a click or a close stay in their fields when it is refused.
         let (texts, events) = with_window(app, |d| ((d.refused.clone(), d.drafts.clone()), d.with_refused(&w, event))).unwrap_or_default();
         let checked = events.into_iter().map(|event| check_event(&w, event)).collect::<Result<Vec<_>, _>>();
-        match checked.and_then(|events| give(app, &w, events)) {
+        match checked.and_then(|events| give(app, &w, events, cancel)) {
             // The event lets the run go on, which the app idles for while it waits: the next frame
             // takes the run's next slice.
             Ok(()) => {
@@ -1059,11 +1088,17 @@ pub(crate) fn pump(app: &mut VectorcraftApp) {
 
 /// Gives the run the first of `events` in the dialog `w` it waits at. The others wait, before the
 /// events already queued, for the run's next waits. The text still typed in a field stays there.
-fn give(app: &mut VectorcraftApp, w: &ScriptUiDialog, events: Vec<UiEvent>) -> Result<(), String> {
+/// With `cancel`, the last event is the dialog's cancel: when texts go before it, it waits as
+/// [`Queued::Cancel`], so it clicks the cancel button of the dialog their handlers leave, or its
+/// close box.
+fn give(app: &mut VectorcraftApp, w: &ScriptUiDialog, events: Vec<UiEvent>, cancel: bool) -> Result<(), String> {
     let mut events = events.into_iter();
     let Some(first) = events.next() else { return Ok(()) };
     app.session.script_window_answer(first.clone())?;
-    let later: Vec<Queued> = events.filter_map(|e| queued(w, &e)).collect();
+    let mut later: Vec<Queued> = events.filter_map(|e| queued(w, &e)).collect();
+    if cancel && let Some(last) = later.last_mut() {
+        *last = Queued::Cancel;
+    }
     with_window(app, |d| {
         for q in later.into_iter().rev() {
             d.queue.push_front(q);
@@ -1075,8 +1110,14 @@ fn give(app: &mut VectorcraftApp, w: &ScriptUiDialog, events: Vec<UiEvent>) -> R
 
 /// [`give`] for events that start with the texts taken out of the dialog's fields: when the run
 /// does not take the first one, the fields get back `drafts`, the texts they had.
-fn give_or_keep(app: &mut VectorcraftApp, w: &ScriptUiDialog, events: Vec<UiEvent>, drafts: BTreeMap<u64, String>) -> Result<(), String> {
-    let given = give(app, w, events);
+fn give_or_keep(
+    app: &mut VectorcraftApp,
+    w: &ScriptUiDialog,
+    events: Vec<UiEvent>,
+    cancel: bool,
+    drafts: BTreeMap<u64, String>,
+) -> Result<(), String> {
+    let given = give(app, w, events, cancel);
     if given.is_err() {
         with_window(app, |d| d.drafts = drafts);
     }
@@ -1095,7 +1136,7 @@ pub(crate) fn confirm(app: &mut VectorcraftApp) -> Result<Value, String> {
         with_window(app, |d| d.commit_drafts(&w, &mut events)).unwrap_or(Ok(()))?;
     }
     if with_window(app, |d| d.queue.is_empty()).unwrap_or(true) {
-        give_or_keep(app, &w, events, drafts)?;
+        give_or_keep(app, &w, events, false, drafts)?;
     } else {
         // Events the script has not had yet come first, and these go after them.
         let later: Vec<Queued> = events.iter().filter_map(|e| queued(&w, e)).collect();
@@ -1121,17 +1162,7 @@ pub(crate) fn cancel(app: &mut VectorcraftApp) -> Result<(), String> {
     let mut events = vec![cancel_event(&w)];
     let drafts = with_window(app, |d| d.drafts.clone()).unwrap_or_default();
     with_window(app, |d| d.commit_drafts(&w, &mut events)).unwrap_or(Ok(()))?;
-    // A cancel after typed texts is a click on the cancel button of the dialog the run waits at
-    // when its turn comes, or its close box.
-    let deferred = events.len() > 1;
-    if deferred {
-        events.pop();
-    }
-    give_or_keep(app, &w, events, drafts)?;
-    if deferred {
-        with_window(app, |d| d.queue.push_back(Queued::Cancel));
-    }
-    Ok(())
+    give_or_keep(app, &w, events, true, drafts)
 }
 
 /// `ui.dialog.set`, `ui.dialog.confirm` and `ui.dialog.cancel` (`method`, with `params` naming the
