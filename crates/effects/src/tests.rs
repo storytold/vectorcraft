@@ -3166,6 +3166,34 @@ fn projecting_a_linked_mask_charges_its_repeat_copies_once() {
     assert!(mask.is_some_and(|m| !matches!(m.art.kind, NodeKind::Repeat(_))), "the mask's Repeat is expanded");
 }
 
+/// Print artwork draws a symbol instance left in it on the plane with its linked mask, and the effects of
+/// a gradient mesh run before the plane.
+#[test]
+fn projecting_print_artwork_takes_an_instances_mask_and_a_meshs_effects_along() {
+    use std::sync::Arc;
+
+    use vectorcraft_doc::NodeId;
+
+    let h = craft_geom::Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.005, 0.0, 1.0]]);
+    let mut dot = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::IDENTITY });
+    let shown = Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default());
+    dot.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(shown, true)));
+    let square = shapes::rectangle(Rect::new(40.0, 0.0, 60.0, 20.0));
+    let mesh = vectorcraft_doc::GradientMesh::for_path_with(&square, 1, 1, &|_| (vectorcraft_doc::color::Color::BLACK, 1.0)).unwrap();
+    let mut mesh = Node::new(NodeId(3), NodeKind::Mesh(mesh));
+    mesh.appearance.effects.push(crate::new_effect("distort.transform", &json!({"moveH": 50})).unwrap());
+    let mut art = Node::group(NodeId(4), vec![Arc::new(dot), Arc::new(mesh)]);
+    assert!(project_leaves_reserving(&mut art, &h, None, &|_| true));
+
+    let right = |n: &Node| n.geometric_bounds().unwrap().x1;
+    let [dot, mesh] = art.children().unwrap().as_slice() else { panic!("two objects") };
+    assert!(dot.projection().is_some());
+    let mask = right(&dot.extras().mask.as_ref().unwrap().art);
+    assert!((mask - 20.0 / 1.1).abs() < 0.05, "the mask: {mask}");
+    // The effect moves the right side to 110 first.
+    assert!((right(mesh) - 110.0 / 1.55).abs() < 0.05, "the mesh: {}", right(mesh));
+}
+
 /// A Repeat with an effect of its own in a linked mask is charged as one without, and generating
 /// it stops at the first refusal, as the mask's art itself and in a group in it.
 #[test]

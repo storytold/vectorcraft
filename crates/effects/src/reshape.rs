@@ -3039,19 +3039,27 @@ pub(crate) fn flat_art_drawn(doc: Option<&Document>, n: &Node) -> Option<Node> {
 /// stay fitted ([`FittedGradients`]). All of them share `nodes`, the objects that one evaluation may
 /// make ([`vectorcraft_doc::live::MAX_GENERATED`]) and the placement limit running here. Flat art that
 /// one of these has no room for is empty, and so is the flat art after it. Art left out so adds to the
-/// [`vectorcraft_doc::live::generation_refusals`], and fails an evaluation that requires whole effects
-/// ([`crate::try_whole_effects`]).
+/// [`vectorcraft_doc::live::generation_refusals`], and unless it is hidden it fails an evaluation that
+/// requires whole effects ([`crate::try_whole_effects`]).
 fn draw_flat_art(doc: Option<&Document>, n: &mut Node, nodes: &SymbolNodes) {
-    fn draw_members(doc: Option<&Document>, n: &mut Node, nodes: &SymbolNodes, fits: &mut bool) {
+    fn draw_members(doc: Option<&Document>, n: &mut Node, nodes: &SymbolNodes, shown: bool, fits: &mut bool) {
         for c in n.children_mut().into_iter().flatten() {
             let c = Arc::make_mut(c);
-            draw_members(doc, c, nodes, fits);
+            let shown = shown && c.visible;
+            draw_members(doc, c, nodes, shown, fits);
             if let Some(h) = c.extras_if_any().and_then(|e| e.flat_of.take()) {
                 *fits = *fits && draw_instance_on_plane(doc, c, *h, nodes);
                 if !*fits {
-                    *c = Node::group(c.id, vec![]);
+                    leave_out(c, shown);
                 }
             }
+        }
+    }
+    fn leave_out(n: &mut Node, shown: bool) {
+        *n = Node::group(n.id, vec![]);
+        if shown {
+            // An edit that keeps the art, such as Expand, fails instead of losing it.
+            crate::note_incomplete_effect();
         }
     }
     let mut any = false;
@@ -3060,17 +3068,15 @@ fn draw_flat_art(doc: Option<&Document>, n: &mut Node, nodes: &SymbolNodes) {
         let _fitted = FittedGradients::enter(true);
         vectorcraft_doc::live::with_generation_budget(vectorcraft_doc::live::MAX_GENERATED, || {
             let mut fits = true;
-            draw_members(doc, n, nodes, &mut fits);
+            draw_members(doc, n, nodes, true, &mut fits);
             if let Some(h) = n.extras_if_any().and_then(|e| e.flat_of.take()) {
                 fits = fits && draw_on_plane(doc, n, *h, nodes);
                 if !fits {
-                    *n = Node::group(n.id, vec![]);
+                    leave_out(n, true);
                 }
             }
             if !fits {
                 vectorcraft_doc::live::note_generation_refusal();
-                // An edit that keeps the art, such as Expand, fails instead of losing it.
-                crate::note_incomplete_effect();
             }
         });
     }
@@ -5325,7 +5331,8 @@ fn project_instances(n: &mut Node, h: &craft_geom::Homography, projected: &dyn F
 
 /// [`project_leaves`] for print artwork, whose live objects are evaluated first, as a projection reaches
 /// only the paths, images and meshes in groups and layers. The symbol instances left in what they make
-/// are drawn through `h` too. The images and gradient meshes beside them stay whole. The art that this
+/// are drawn through `h` too, with their linked masks. The images and gradient meshes beside them stay
+/// whole, but for the meshes whose own effects run before the projection. The art that this
 /// and evaluating and outlining linked masks make is charged to `reserve`, live art while it is
 /// generated. `false` once `reserve` refuses, and `art` is then incomplete.
 pub fn project_leaves_reserving(art: &mut Node, h: &craft_geom::Homography, doc: Option<&Document>, reserve: &dyn Fn(usize) -> bool) -> bool {
@@ -5337,7 +5344,7 @@ pub fn project_leaves_reserving(art: &mut Node, h: &craft_geom::Homography, doc:
     };
     let (mut holds_live, mut used) = (false, HashSet::new());
     art.walk(&mut |c| {
-        holds_live |= vectorcraft_doc::live::is_live(c) && !matches!(c.kind, NodeKind::Mesh(_));
+        holds_live |= vectorcraft_doc::live::is_live(c) && !projects_whole(c);
         used.insert(c.id);
     });
     if holds_live && charge(0) {
@@ -5351,22 +5358,36 @@ pub fn project_leaves_reserving(art: &mut Node, h: &craft_geom::Homography, doc:
     }
     let outlined = |m: &Node| if charge(0) { outlined_mask_art(doc, m, Some(&charge)) } else { m.clone() };
     linking_design_masks(art, Some(h), &outlined, |art| project_art(art, h, false, Some(&charge)));
-    project_instances(art, h, &|_| {});
+    let project_mask = |symbol: &mut Node| {
+        if let Some(m) = symbol.extras_if_any().and_then(|e| e.mask.as_mut()).filter(|m| m.linked && charge(0)) {
+            m.art = Arc::new(outlined(&m.art));
+            project_placed_mask(symbol, h, Some(&charge));
+        }
+    };
+    project_instances(art, h, &project_mask);
     !refused.get()
 }
 
-/// Move the images and gradient meshes in the groups and layers of `art`, which [`project_images`]
-/// reaches as they are, to `placed`. An empty group with one of the `free` ids, which nothing in the art
-/// has, takes the place of each.
+/// Does [`project_images`] draw `n` through a projection as it is: an image, or a gradient mesh without
+/// geometry or 3D effects of its own?
+fn projects_whole(n: &Node) -> bool {
+    match n.kind {
+        NodeKind::Image(_) => true,
+        NodeKind::Mesh(_) => geometry_effects(n).is_empty() && !crate::live::makes_solid(n),
+        _ => false,
+    }
+}
+
+/// Move the images and gradient meshes in the groups and layers of `art` that [`projects_whole`] to
+/// `placed`. An empty group with one of the `free` ids, which nothing in the art has, takes the place of
+/// each.
 fn set_placed_aside(art: &mut Node, free: &mut dyn Iterator<Item = NodeId>, placed: &mut HashMap<NodeId, Arc<Node>>) {
     for c in art.children_mut().into_iter().flatten() {
-        match c.kind {
-            NodeKind::Image(_) | NodeKind::Mesh(_) => {
-                let Some(id) = free.next() else { return };
-                placed.insert(id, std::mem::replace(c, Arc::new(Node::group(id, vec![]))));
-            }
-            NodeKind::Group { .. } | NodeKind::Layer { .. } => set_placed_aside(Arc::make_mut(c), free, placed),
-            _ => {}
+        if projects_whole(c) {
+            let Some(id) = free.next() else { return };
+            placed.insert(id, std::mem::replace(c, Arc::new(Node::group(id, vec![]))));
+        } else if matches!(c.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
+            set_placed_aside(Arc::make_mut(c), free, placed);
         }
     }
 }

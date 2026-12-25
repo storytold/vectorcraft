@@ -1453,13 +1453,15 @@ fn flat_art_left_out_for_its_copies_is_a_generation_refusal() {
 #[test]
 fn flat_art_left_out_of_a_solid_is_left_out_of_the_baked_art() {
     let d = document();
-    let extruded = |copies: u32| {
+    let extruded_with = |copies: u32, visible: bool| {
         let params = json!({"moveH": 1, "copies": copies});
         let mut n = Node::group(NodeId(50), vec![Arc::new(rect(31, 0.0, 0.0, 10.0, 10.0, 0.0))]);
         n = with(with(n, "distort.transform", params.clone()), "distort.transform", params);
         n.extras_mut().flat_of = Some(Box::new(craft_geom::Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.001, 0.0, 1.0]])));
+        n.visible = visible;
         with(Node::group(NodeId(49), vec![Arc::new(n)]), EXTRUDE, json!({}))
     };
+    let extruded = |copies| extruded_with(copies, true);
     let baked = |copies: u32| {
         let art = crate::bake::bake_appearance(Some(&d), &extruded(copies)).expect("art to bend instead of the group");
         let mut paths = 0;
@@ -1468,8 +1470,9 @@ fn flat_art_left_out_of_a_solid_is_left_out_of_the_baked_art() {
     };
     assert!(baked(3) > 0, "the solid of the copies");
     assert_eq!(baked(1000), 0, "nothing is left to make a solid of");
-    let whole = |copies: u32| crate::try_whole_effects(|| crate::bake::bake_appearance(Some(&d), &extruded(copies))).is_ok();
-    assert_eq!((whole(3), whole(1000)), (true, false), "an edit that expands the art fails instead of losing it");
+    let whole = |n: Node| crate::try_whole_effects(|| crate::bake::bake_appearance(Some(&d), &n)).is_ok();
+    assert_eq!((whole(extruded(3)), whole(extruded(1000))), (true, false), "an edit that expands the art fails instead of losing it");
+    assert!(whole(extruded_with(1000, false)), "hidden art draws nothing to lose");
 }
 
 /// Each piece of a gradient mesh builds a solid of its own: a patch whose color hardly changes gives a
