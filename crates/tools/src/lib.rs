@@ -1167,6 +1167,12 @@ mod cursor_tests {
             ("symbolScreener", Cursor::SymbolScreener),
             ("symbolStyler", Cursor::SymbolStyler),
             ("mesh", Cursor::MeshAdd),
+            ("lineSegment", Cursor::LineSegment),
+            ("arc", Cursor::Arc),
+            (three_point_arc::ID, Cursor::ThreePointArc),
+            ("spiral", Cursor::Spiral),
+            ("rectangularGrid", Cursor::RectangularGrid),
+            ("polarGrid", Cursor::PolarGrid),
         ] {
             assert_eq!(cursor_of(id), c, "{id}");
             assert_eq!(c.precise(), Cursor::Crosshair, "{id}");

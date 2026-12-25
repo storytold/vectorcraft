@@ -256,6 +256,18 @@ pub enum Cursor {
     /// The Smart Pen Tool (Smart Pen add-on) away from paths, where a click starts a new path (over
     /// a path or while drawing it shows the Pen's and Direct Selection's cursors).
     SmartPen,
+    /// The Line Segment tool: the crosshair with a slanted line.
+    LineSegment,
+    /// The Arc tool: the crosshair with a curve.
+    Arc,
+    /// The Three-Point Arc tool: the crosshair with a curve through three rings.
+    ThreePointArc,
+    /// The Spiral tool: the crosshair with a spiral.
+    Spiral,
+    /// The Rectangular Grid tool: the crosshair with a grid of nine squares.
+    RectangularGrid,
+    /// The Polar Grid tool: the crosshair with two rings and a cross.
+    PolarGrid,
 }
 
 impl Cursor {
@@ -298,7 +310,8 @@ impl Cursor {
 
     /// General › Use Precise Cursors: the drawing tools' pointers (the Pen's in every state, the
     /// Anchor Point and Curvature tools', the Eyedropper's, the Slice and Blend tools', the Objects
-    /// on Path tool's, the Live Paint tools') become a plain crosshair at the hotspot.
+    /// on Path tool's, the Live Paint tools', the line, arc, spiral and grid tools') become a plain
+    /// crosshair at the hotspot.
     pub fn precise(self) -> Self {
         match self {
             Cursor::Pen
@@ -361,7 +374,13 @@ impl Cursor {
             | Cursor::CornerTool
             | Cursor::SlideAnchor
             | Cursor::SharedEdge
-            | Cursor::SmartPen => Cursor::Crosshair,
+            | Cursor::SmartPen
+            | Cursor::LineSegment
+            | Cursor::Arc
+            | Cursor::ThreePointArc
+            | Cursor::Spiral
+            | Cursor::RectangularGrid
+            | Cursor::PolarGrid => Cursor::Crosshair,
             c => c,
         }
     }
