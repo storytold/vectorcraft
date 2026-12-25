@@ -11140,9 +11140,8 @@ fn a_freeform_gradient_in_a_symbols_art_is_placed_from_the_top_of_the_box() {
     }
     let read = |tags: &str| {
         let object = freeform_object("20 30 m\n60 30 L\n60 80 L\n20 80 L\n20 30 L", tags);
-        let symbol = format!("%AI14_BeginSymbol\n(Dot) 0 Ae\n{object}\n%AI10_EndSymbol\n");
-        let instance = "/SymbolInstance :\n(Dot) /SymbolRef ,\n[1 0 0 1 50 10] /Matrix ,\n;";
-        let art = native(&(freeform_style(&[]) + &symbol + &layer("Art", true, instance)));
+        let instance = "/SymbolInstance :\n(Dot) /SymbolRef ,\n1 0 0 -1 50 90 /RTransformMatrix\n;\n9 () XW\n";
+        let art = native(&(freeform_style(&[]) + &symbol_def("Dot", &object, 1) + &layer("Art", true, instance)));
         let (d, _) = crate::ai_alone(&private(&art)).unwrap();
         let mut read = vec![];
         paints(&d.symbols[0].art, &mut read);
