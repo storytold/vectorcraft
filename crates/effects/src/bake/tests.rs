@@ -3142,6 +3142,38 @@ fn baked_copies_of_a_repeat_have_their_own_ids_and_keep_their_random_effects() {
     assert_eq!(boxes(&written), kept);
 }
 
+/// The pieces that effects make of a repeated object are counted as they are made: past the allowance,
+/// the copies after that are not baked.
+#[test]
+fn the_pieces_of_a_repeated_object_are_counted_as_they_are_made() {
+    let copies = |n: u32| fx("distort.transform", json!({"moveH": 5, "copies": n}));
+    let square = |look| Node::path(NodeId(801), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), look);
+    let mut by_fill = square(Appearance::default_art());
+    by_fill.appearance.fill_mut().unwrap().effects.push(copies(20));
+    let mut by_object = square(Appearance::default_art());
+    by_object.appearance.effects.push(copies(20));
+    let mut unpainted = square(Appearance::default());
+    unpainted.appearance.effects.push(copies(20));
+    for (what, n) in [("a fill", by_fill), ("an object", by_object), ("an unpainted path", unpainted)] {
+        // The ids that the bake gives out tell how many pieces it made.
+        let made = |limit| {
+            let mut d = doc_with(grid(n.clone()));
+            d.fix_next_id();
+            let node = d.node(NodeId(800)).unwrap().clone();
+            let before = d.alloc_id().0;
+            let baked = with_repeater_allowance(limit, || bake_live_contents(&mut d, &node, Place::Outside));
+            (baked.map(|m| m.count_with_masks()), d.alloc_id().0 - before)
+        };
+        let (all, ids) = made(10_000);
+        let all = all.unwrap();
+        assert!(all > 9 * 20 && ids > 9 * 20, "{what}: {all} objects");
+        assert_eq!(made(all).0, Some(all), "{what}: all of them fit");
+        assert!(made(all - 1).0.is_none(), "{what}");
+        let (refused, ids) = made(60);
+        assert!(refused.is_none() && ids <= 100, "{what}: {ids} new ids for an allowance of 60");
+    }
+}
+
 /// A blend with a spot color in its keys stays live for separations unless all its paints use that one,
 /// whichever members pair. A distorted Repeater in it still becomes its copies: writers leave the
 /// distortion out of a live one.

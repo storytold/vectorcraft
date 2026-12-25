@@ -984,6 +984,34 @@ impl Drop for NoRepeaters {
     }
 }
 
+/// What `make` makes in place of `n`, with the objects it has more than `n` charged to the allowance of
+/// the live object being baked ([`charged_to_repeaters`]), as far as `make` didn't. `None` past it.
+fn counted(n: &Node, make: impl FnOnce() -> Option<Node>) -> Option<Node> {
+    if !vectorcraft_doc::live::fits_placement_work(0) {
+        return None;
+    }
+    let more = |made: &Option<Node>| made.as_ref().map_or(0, |m| m.count_with_masks().saturating_sub(n.count_with_masks()));
+    vectorcraft_doc::live::charging_unreserved(make, more).flatten()
+}
+
+/// The room for the pieces that [`bake_leaf`] makes of a path, which are charged to the allowance of the
+/// live object being baked before they are made. The members that the path has already are charged.
+struct PieceRoom(usize);
+
+impl PieceRoom {
+    fn of(n: &Node) -> Self {
+        Self(n.children().map_or(0, Vec::len))
+    }
+
+    /// Whether `path` fits, as an object of its own when it is a `piece`, with a member for each subpath.
+    fn takes(&mut self, path: &PathData, piece: bool) -> bool {
+        let made = usize::from(piece) + Some(path.subpaths.len()).filter(|n| *n > 1).unwrap_or(0);
+        let more = made.saturating_sub(self.0);
+        self.0 = self.0.saturating_sub(made);
+        vectorcraft_doc::live::reserve_placement_work(|| more)
+    }
+}
+
 /// `f` run for an object one level deeper ([`LEVEL`]) than the one being baked.
 fn one_deeper<T>(f: impl FnOnce() -> T) -> T {
     LEVEL.with(|c| c.set(c.get() + 1));
@@ -1214,6 +1242,10 @@ fn placed_symbol_art(d: &Document, n: &Node) -> Option<(Node, u64)> {
 /// dropped still counts against the budget for the instances after it. `place`: the place of `n`.
 fn bake_placed_symbol_art(d: &mut Document, n: &Node, place: Place) -> Option<Node> {
     let (mut m, most) = placed_symbol_art(d, n)?;
+    // The instance itself is counted.
+    if !vectorcraft_doc::live::reserve_placement_work(|| m.count_with_masks().saturating_sub(1)) {
+        return None;
+    }
     let spent = PLACED_NODES.with(|c| c.get());
     PLACED_NODES.with(|c| c.set(spent.saturating_add(most)));
     INSTANCE_DEPTH.with(|c| c.set(c.get() + 1));
@@ -1279,7 +1311,8 @@ fn baked_with_lobes(bake: impl FnOnce() -> Option<Node>) -> Option<Node> {
 }
 
 fn bake_node_inner(d: &mut Document, n: &Node) -> Option<Node> {
-    if baking_clipping_path() && matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+    // Past the allowance ([`charged_to_repeaters`]), the art is dropped, so the rest of it isn't made.
+    if (baking_clipping_path() && matches!(n.kind, NodeKind::SymbolInstance { .. })) || !vectorcraft_doc::live::fits_placement_work(0) {
         return None;
     }
     let out = bake_object(d, n);
@@ -1501,17 +1534,17 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
         return Some(baked);
     }
     // Crop marks: the object and its marks.
-    if let Some(m) = crop_marks_art(n) {
+    if let Some(m) = counted(n, || crop_marks_art(n)) {
         // The group of the two takes the place of the object.
         let _around = AtPlace::at(place.0);
         let _members = AtPlace::enter(&m);
         return Some(bake_pieces(d, m));
     }
     // Vector Halftone: the object as its dots.
-    if let Some(m) = crate::addons::halftone::halftone_art(d, n) {
+    if let Some(m) = counted(n, || crate::addons::halftone::halftone_art(d, n)) {
         return Some(bake_pieces(d, m));
     }
-    if let Some(m) = crate::revolve_art_drawn_in(Some(d), n).or_else(|| crate::solid_art_drawn_in(Some(d), n)) {
+    if let Some(m) = counted(n, || crate::revolve_art_drawn_in(Some(d), n).or_else(|| crate::solid_art_drawn_in(Some(d), n))) {
         return Some(bake_solids(d, n, m));
     }
     // Type, images, symbol instances and live objects: reshaped through their outlines, and so are
@@ -1521,7 +1554,7 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
     // ([`has_instance_row_raster`]). Type that Transform effects only move and copy stays type,
     // moved to each place.
     if needs_outline(n) && (has_geometry(&n.appearance.effects) || n.projection().is_some() || has_item_geometry(n) || has_instance_row_raster(n)) {
-        if let Some(m) = moved_type_group(n) {
+        if let Some(m) = counted(n, || moved_type_group(n)) {
             return Some(bake_pieces(d, m));
         }
         // A symbol instance's art as the canvas draws it: with its own appearance changes, stained
@@ -1559,9 +1592,9 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
         let _written = in_blend.then(Written::enter);
         let charged = !instance || (n.projection().is_none() && !has_item_geometry(n) && !has_instance_row_raster(n));
         let reshaped = if charged {
-            with_repeaters_charged(d, n, symbol.as_ref(), || reshape(Some(d), n, symbol.as_ref()))
+            with_repeaters_charged(d, n, symbol.as_ref(), || counted(n, || reshape(Some(d), n, symbol.as_ref())))
         } else {
-            Ok(reshape(Some(d), n, symbol.as_ref()))
+            Ok(counted(n, || reshape(Some(d), n, symbol.as_ref())))
         };
         let refused = reshaped.is_err();
         if refused && !instance {
@@ -1631,7 +1664,7 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
     // patterns: each copy an object of its own, so its gradient fits it rather than spanning
     // every copy and its strokes and patterns can differ from the others'.
     if crate::has_transform_art(n)
-        && let Some(m) = reshape(Some(d), n, None)
+        && let Some(m) = counted(n, || reshape(Some(d), n, None))
     {
         return Some(bake_pieces(d, m));
     }
@@ -1707,12 +1740,12 @@ fn evaluated_container(d: &Document, n: &Node) -> Result<Option<Node>, RepeaterR
     };
     let container = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
     if !container || !(has_pathfinder(n) || has_geometry(&n.appearance.effects)) {
-        return Ok(keeping_type().or_else(|| evaluate_container(Some(d), n)));
+        return Ok(counted(n, || keeping_type().or_else(|| evaluate_container(Some(d), n))));
     }
-    if let Some(art) = with_repeaters_charged(d, n, None, keeping_type)? {
+    if let Some(art) = with_repeaters_charged(d, n, None, || counted(n, keeping_type))? {
         return Ok(Some(art));
     }
-    with_repeaters_charged(d, n, None, || evaluate_container(Some(d), n))
+    with_repeaters_charged(d, n, None, || counted(n, || evaluate_container(Some(d), n)))
 }
 
 /// Group, layer or live object `n`, whose distorted Repeaters do not fit in what the export may
@@ -2332,9 +2365,16 @@ pub(crate) fn leaf_base(n: &Node) -> Option<(PathData, FillRule, GeomContext<'_>
 }
 
 fn bake_leaf(d: &mut Document, n: &Node) -> Option<Node> {
+    if !vectorcraft_doc::live::fits_placement_work(0) {
+        return None;
+    }
     let (base, object_fallback) = capture_baked_lobes(|| leaf_base(n));
     let (g, rule, ctx, mut m) = base?;
+    let mut room = PieceRoom::of(n);
     if !n.appearance.items.iter().any(|i| has_geometry(item_effects(i))) {
+        if !room.takes(&g, false) {
+            return None;
+        }
         m.kind = path_kind(d, g, rule);
         if object_fallback {
             m.extras_mut().baked_stroke_lobes = true;
@@ -2351,13 +2391,16 @@ fn bake_leaf(d: &mut Document, n: &Node) -> Option<Node> {
         .map(|(item, carried)| {
             let ((ig, mut it), item_fallback) = capture_baked_lobes(|| apply_item(item, carried, &g, &ctx));
             clear_item_effects(&mut it, ctx.seed);
+            if !room.takes(&ig, true) {
+                return None;
+            }
             let mut art = piece(d, n, ig, rule, it);
             if object_fallback || item_fallback {
                 art.extras_mut().baked_stroke_lobes = true;
             }
-            Arc::new(art)
+            Some(Arc::new(art))
         })
-        .collect();
+        .collect::<Option<Vec<_>>>()?;
     m.appearance.items.clear();
     m.kind = NodeKind::Group { children, clip: false };
     Some(m)
