@@ -10,8 +10,8 @@
 
 use std::sync::{Arc, Weak};
 
-use craft::behavior::press::MAX_CLICK_TIME;
-use craft::behavior::{IconId, PointerButton, PressPhase};
+use craft::behavior::press::{MAX_CLICK_TIME, PressStart};
+use craft::behavior::{IconId, PointerButton, PressCancel, PressPhase};
 use craft::ui::bars::BarEdge;
 use craft::ui::buttons::IconButton;
 use craft::ui::canvas::{CanvasSpace, ToolHost};
@@ -20,7 +20,7 @@ use craft::ui::contract::{Gap, Props as _, Show as _};
 use craft::ui::primitives::{IconSpec, cancel_press_of};
 use craft_geom::Point;
 use egui::Pos2;
-use vectorcraft_doc::{Document, NodeId, NodeKind};
+use vectorcraft_doc::{Document, NodeKind, Selection};
 use vectorcraft_engine::ViewInfo;
 use vectorcraft_tools::ToolKey;
 
@@ -50,10 +50,19 @@ const ACTIONS: [(&str, &str, &str); 10] = [
 pub struct TouchHold {
     /// What the touch that is down found, before the tool had its press. None when the tool got no press.
     landed: Option<Landed>,
-    /// The document (uid) and the screen point of a held touch whose press is being dropped.
-    held: Option<(u64, Pos2)>,
+    /// The document (uid) and the press of a held touch, from the pass that drops the press to the canvas's next one,
+    /// which reports its end.
+    held: Option<(u64, PressStart)>,
     /// The Context widget, while it is open.
     widget: Option<Widget>,
+}
+
+#[cfg(test)]
+impl TouchHold {
+    /// Whether a held touch waits for the end of its press.
+    pub(crate) fn waits(&self) -> bool {
+        self.held.is_some()
+    }
 }
 
 /// The tool and the undo history as a touch lands.
@@ -72,7 +81,7 @@ struct Widget {
     uid: u64,
     /// The document as it was: an edit may move the art from under the bar.
     doc: Weak<Document>,
-    objects: Vec<NodeId>,
+    selection: Selection,
     tool: &'static str,
 }
 
@@ -115,14 +124,17 @@ pub(crate) fn close(app: &mut VectorcraftApp) -> bool {
 
 /// Watches the canvas's own press for a touch held still. The hold takes the press from the tool, which drops it as it
 /// drops one a second finger cancels, so nothing is drawn or moved. Returns the point of the hold in the pass that
-/// ended the press. A press no tool took (a color pick), one the tool keeps ([`keeps_press`]), one under a dialog, and a
-/// finger or palm that only navigates because a pen has been seen are left alone.
+/// ended the press; a hold whose press ended out of sight (in Presentation Mode, or on another view's canvas) is
+/// dropped. A press no tool took (a color pick), one the tool keeps ([`keeps_press`]), one under a dialog, and a finger
+/// or palm that only navigates because a pen has been seen are left alone.
 pub(super) fn held(app: &mut VectorcraftApp, ui: &Ui, canvas: egui::Id, press: PressPhase) -> Option<Pos2> {
+    let held = app.canvas.touch_hold.held.take();
     let uid = app.session.active()?.uid;
     if !press.button_down() {
         app.canvas.touch_hold.landed = None;
-        let (of, at) = app.canvas.touch_hold.held.take()?;
-        return (of == uid && !app.any_dialog_open()).then_some(at);
+        let (of, held) = held?;
+        let ended = matches!(press, PressPhase::Cancel { start, reason: PressCancel::Host, .. } if start == held);
+        return (ended && of == uid && !app.any_dialog_open()).then_some(held.origin);
     }
     let (PressPhase::Held { start, pos, .. } | PressPhase::DragStart { start, pos, .. }) = press else { return None };
     let (touched, now) = ui.input(|i| (i.any_touches(), i.time));
@@ -142,7 +154,7 @@ pub(super) fn held(app: &mut VectorcraftApp, ui: &Ui, canvas: egui::Id, press: P
         ui.ctx().request_repaint_after_secs(left as f32);
         return None;
     }
-    app.canvas.touch_hold.held = Some((uid, start.origin));
+    app.canvas.touch_hold.held = Some((uid, start));
     cancel_press_of(ui.ctx(), canvas);
     ui.ctx().request_repaint();
     None
@@ -160,7 +172,7 @@ pub(super) fn open(app: &mut VectorcraftApp, ui: &Ui, space: &CanvasSpace, at: P
         && !app.session.tool_wants_text()
         && context_menu::select_at(app, p, space.view.zoom);
     if for_object && let Some(st) = app.session.active() {
-        app.canvas.touch_hold.widget = Some(Widget { at: p, uid: st.uid, doc: Arc::downgrade(&st.doc), objects: st.selection.objects.clone(), tool });
+        app.canvas.touch_hold.widget = Some(Widget { at: p, uid: st.uid, doc: Arc::downgrade(&st.doc), selection: st.selection.clone(), tool });
         ui.ctx().request_repaint();
         return None;
     }
@@ -175,7 +187,7 @@ pub(super) fn showing(app: &mut VectorcraftApp) -> bool {
             && app
                 .session
                 .active()
-                .is_some_and(|st| st.uid == w.uid && std::ptr::eq(w.doc.as_ptr(), Arc::as_ptr(&st.doc)) && st.selection.objects == w.objects)
+                .is_some_and(|st| st.uid == w.uid && std::ptr::eq(w.doc.as_ptr(), Arc::as_ptr(&st.doc)) && st.selection == w.selection)
     });
     if !fits {
         app.canvas.touch_hold.widget = None;

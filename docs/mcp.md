@@ -16573,10 +16573,12 @@ the dialog or after it closes.
 With the same setting on, holding a finger or a pen still on the canvas for 0.8 seconds opens the canvas context menu
 there. In the Touch workspace, holding an object selects it and opens the Context widget
 ([the help page](https://helpx.adobe.com/illustrator/using/illustrator-touch-workspace.html)): a floating bar with Cut,
-Copy, Paste, Duplicate, Bring to Front, Send to Back, Group, Ungroup, Lock, Delete and More Options, which opens the
-context menu. The tool drops the press, so a hold draws and moves nothing and adds no undo step. The actions in the
-bar, the length of the hold, and the context menu for the Artboard and Intertwine tools and while type is edited are
-VectorCraft's own rules. A tool at work keeps the press, and nothing opens: Twirl, Pucker and Bloat, the Zoom tool with
+Copy, Paste, Duplicate, Bring to Front, Send to Back, Group, Ungroup, Lock and Delete, and with More Options, which opens
+the context menu. The bar leaves out an action that does not fit the selection: one plain object shows neither Group
+(for several objects) nor Ungroup (for a group). A hold on a locked object, which can't be selected, opens the context
+menu, and so does a hold on a canvas too small for the bar. The tool drops the press, so a hold draws and moves nothing
+and adds no undo step. The actions in the bar, the length of the hold, and the context menu for the Artboard and
+Intertwine tools and while type is edited are VectorCraft's own rules. A tool at work keeps the press, and nothing opens: Twirl, Pucker and Bloat, the Zoom tool with
 Animated Zoom on, a tool that goes on from an earlier press, such as the Pen with a path it draws, and one whose press
 has already made an edit, such as Delete Anchor Point. Nothing opens for a finger once a pen has been seen, in
 Presentation Mode or under a dialog either.

@@ -241,6 +241,31 @@ fn a_hold_opens_nothing_in_presentation_mode_or_under_a_dialog() {
     });
 }
 
+/// Presentation Mode that begins between the pass that drops a held press and the one that reports its end drops the
+/// hold: nothing opens and nothing is selected after the mode ends.
+#[test]
+fn a_hold_interrupted_by_presentation_mode_opens_nothing_after_it() {
+    let (mut app, _) = app(TOUCH);
+    app.select_tool("selection");
+    on_canvas(&mut app, |rig| {
+        let at = screen(rig, ON);
+        land(rig, at);
+        rig.fx.advance(LONG);
+        for _ in 0..4 {
+            if !rig.app().canvas.touch_hold.waits() {
+                rig.fx.idle(1);
+            }
+        }
+        assert!(rig.app().canvas.touch_hold.waits(), "the hold has dropped the press");
+        rig.app().ui.screen_mode = 3;
+        rig.fx.idle(4);
+        lift(rig, at);
+        rig.app().ui.screen_mode = 0;
+        assert_eq!(opened(rig), (false, false));
+        assert_eq!(selected(rig), []);
+    });
+}
+
 /// Each button runs its command on the object and closes the widget, which offers only what fits the selection: Group
 /// and Ungroup are left out for one plain object, Group shows for several and Ungroup for a group.
 #[test]
@@ -285,10 +310,11 @@ fn the_widgets_buttons_run_their_commands() {
     });
 }
 
-/// More Options opens the canvas context menu; Escape, a press on the canvas, an edit and a change of tool close it.
+/// More Options opens the canvas context menu; Escape, a press on the canvas, an edit and a change of tool or selection,
+/// that of the object's anchors included, close it.
 #[test]
 fn the_widget_closes() {
-    let (mut app, _) = app(TOUCH);
+    let (mut app, id) = app(TOUCH);
     app.select_tool("selection");
     on_canvas(&mut app, |rig| {
         let open = |rig: &mut Rig| {
@@ -304,6 +330,12 @@ fn the_widget_closes() {
         open(rig);
         rig.app().run("object.move", json!({"dx": 2, "dy": 0})).unwrap();
         assert_eq!(opened(rig), (false, false), "the object moved");
+
+        open(rig);
+        rig.app().run("select.anchors", json!({"id": id.0, "anchors": [[0, 0]]})).unwrap();
+        assert_eq!(selected(rig), [id], "the same object");
+        assert_eq!(opened(rig), (false, false), "one of the object's anchors is selected");
+        rig.app().run("select.none", json!({})).unwrap();
 
         open(rig);
         rig.fx.key(Key::Escape, Modifiers::NONE);
