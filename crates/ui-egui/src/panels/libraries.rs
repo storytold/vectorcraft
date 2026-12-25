@@ -14,23 +14,26 @@
 //! The search field filters the items by name; items move into user-named groups, shown as
 //! sections after the ungrouped items that drag to reorder; and the panel menu exports the library
 //! to a `.vclibrary` file and imports one as a new library (#926).
+//!
+//! Shift-click and Ctrl/Cmd-click select items without using them, across the kinds and groups. An
+//! item's context menu copies or moves the selected items to another library (Copy To, Move To).
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use craft::behavior::{EditEvent, EditPolicy, IconId, keyed};
+use craft::behavior::{EditEvent, EditPolicy, IconId, Selection, SelectionChange, SelectionModel as _, keyed};
 use craft::host::PickRequest;
-use craft::keymap::CommandRef;
+use craft::keymap::{CommandRef, Mods};
 use craft::theme::variant::Tone;
 use craft::ui::choice::Segmented;
 use craft::ui::contract::{
-    ActivateOn, Bind, BodyCx, CollectionEvent, DropAt, DropKind, DropPlace, Entry, ListDrag, Props as _, ReorderRule, Scroll, SelectMode, Show as _,
-    ShowCollection as _, ShowContainer as _, Sizing, Trigger,
+    ActivateOn, Bind, BodyCx, CollectionEvent, DropAt, DropKind, DropPlace, Entry, LeadSource, ListDrag, Props as _, ReorderRule, Scroll, SelectMode,
+    Show as _, ShowCollection as _, ShowContainer as _, Sizing, SpaceAction, Trigger,
 };
 use craft::ui::display::{Divider, Shade, Text};
 use craft::ui::layout_components::{Row, Stack};
-use craft::ui::list::{List, ListRow, ThumbAspect, ThumbSize};
+use craft::ui::list::{List, ListRow, RowEvent, ThumbAspect, ThumbSize};
 use craft::ui::menu::{Menu, MenuItem, PanelRow};
 use craft::ui::notices::{Notice, NoticeAction, NoticeIcon, NoticeLayout};
 use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, Param, ParamDialog, ParamKind};
@@ -92,6 +95,9 @@ const ADDS: [(&str, &str); 10] = [
     ("Character Style", "charStyle"),
     ("Paragraph Style", "paraStyle"),
 ];
+
+/// An item of the library shown: its kind and its key (its name; a graphic's id).
+pub(crate) type ItemKey = (ItemKind, String);
 
 /// The current library: its id and a copy of it (the panel menu acts on it after reading).
 fn current(app: &VectorcraftApp) -> Option<(String, Library)> {
@@ -178,13 +184,148 @@ enum Act {
     RenameGroup(String),
     /// The Rename dialog for an item (its kind and key).
     RenameItem(ItemKind, String),
+    Pick(Pick),
 }
 
-/// What a drag in the panel holds for the library shown: one of its items, or something to add to it. A group's header
+/// A selection change one collection reported. Each collection selects among its own items; the
+/// panel's selection is the picks of all of them.
+struct Pick {
+    kind: ItemKind,
+    /// The items the collection shows.
+    keys: HashSet<String>,
+    change: SelectionChange<String>,
+    /// The picks in the other collections stay (a Shift or Ctrl/Cmd pick).
+    adds: bool,
+    /// A Shift pick: the anchor stays, for the next one to go on from.
+    extends: bool,
+}
+
+impl Pick {
+    /// Make the change to `selection`, the panel's.
+    fn apply(self, selection: &mut Selection<ItemKey>) {
+        let Pick { kind, keys, change, adds, extends } = self;
+        let mine = |(k, key): &ItemKey| *k == kind && keys.contains(key);
+        let mut here = within(selection, mine);
+        let anchor = here.anchor.clone().filter(|_| extends);
+        here.apply(change);
+        // `Set` makes its first key the anchor, which a range added to other picks need not start with.
+        if let Some(anchor) = anchor.filter(|anchor| here.items.contains(anchor)) {
+            here.anchor = Some(anchor);
+        }
+        if adds {
+            selection.items.retain(|item| !mine(item));
+        } else {
+            selection.items.clear();
+        }
+        let item = |key: String| (kind, key);
+        selection.items.extend(here.items.into_iter().map(item));
+        selection.lead = here.lead.map(item);
+        selection.anchor = here.anchor.map(item);
+    }
+}
+
+/// The keys down at the press of the click in progress when Shift or Ctrl/Cmd is one of them, kept
+/// in the section's memory until the pointer is up: such a click only picks, also when the key goes
+/// up before the button.
+#[derive(Clone, Debug, Default)]
+struct Picking(Option<Mods>);
+
+/// `events` as the press of their click decides them: a `picking` one uses no item, and another
+/// replaces the picks, whatever keys are down at its release. A pick from the keyboard goes by the
+/// keys `held`.
+fn as_pressed<E>(picking: Option<Mods>, held: Mods, events: Vec<CollectionEvent<String, E>>) -> Vec<CollectionEvent<String, E>> {
+    let as_pressed = |event| match event {
+        CollectionEvent::Activate(_) if picking.is_some() => None,
+        CollectionEvent::Selection { change, by: LeadSource::Keys, .. } => {
+            Some(CollectionEvent::Selection { change, by: LeadSource::Keys, mods: held })
+        }
+        CollectionEvent::Selection { change, by, .. } => Some(CollectionEvent::Selection { change, by, mods: picking.unwrap_or(Mods::NONE) }),
+        event => Some(event),
+    };
+    events.into_iter().filter_map(as_pressed).collect()
+}
+
+/// Whether a double click uses an item of `kind`: a graphic opens for editing, a text item is placed
+/// and a color theme is added to the swatches by one. Every other item is used by a click.
+fn used_by_double_click(kind: ItemKind) -> bool {
+    matches!(kind, ItemKind::Graphic | ItemKind::Text | ItemKind::ColorTheme)
+}
+
+/// `events` of the rows of `kind` (`keys`, in order) with a click on a row's picture as that click
+/// on the row: it picks and uses the item, or with Shift or Ctrl/Cmd at the press (`picking`) only
+/// picks it, beside or in place of the ones `picked`. The list's own pick, which goes by the keys
+/// at the release, is left out.
+fn on_rows(
+    picking: Option<Mods>,
+    mut events: Vec<CollectionEvent<String, RowEvent>>,
+    kind: ItemKind,
+    keys: &[&str],
+    picked: &Selection<String>,
+) -> Vec<CollectionEvent<String, RowEvent>> {
+    let on_picture = events.iter().find_map(|event| match event {
+        CollectionEvent::Item(key, RowEvent::ThumbClicked { clicks, .. }) => Some((key.clone(), *clicks)),
+        _ => None,
+    });
+    let Some((key, clicks)) = on_picture else { return events };
+    events.retain(|event| !matches!(event, CollectionEvent::Selection { .. } | CollectionEvent::Picked { .. }));
+    let change = match picking {
+        Some(mods) if mods.shift => {
+            // Without an anchor the list too starts a range at the lead.
+            let from = picked.anchor.as_deref().or(picked.lead.as_deref()).or(keys.first().copied()).unwrap_or(&key);
+            let mut keys = range(keys, from, &key);
+            if mods.cmd {
+                // The first key is the new anchor and the last one the lead.
+                let kept: Vec<String> = picked.items.iter().filter(|item| !keys.contains(item)).cloned().collect();
+                let at = keys.len().saturating_sub(1).min(1);
+                keys.splice(at..at, kept);
+            }
+            SelectionChange::Set(keys)
+        }
+        Some(_) => SelectionChange::Toggle(key.clone()),
+        None => SelectionChange::Set(vec![key.clone()]),
+    };
+    events.push(CollectionEvent::Selection { change, by: LeadSource::Pointer, mods: picking.unwrap_or(Mods::NONE) });
+    if picking.is_none() && (!used_by_double_click(kind) || clicks == 2) {
+        events.push(CollectionEvent::Activate(key));
+    }
+    events
+}
+
+/// The `keys` from `from` to `to`, both included, in that direction.
+fn range(keys: &[&str], from: &str, to: &str) -> Vec<String> {
+    let at = |key: &str| keys.iter().position(|k| *k == key);
+    let Some(end) = at(to) else { return vec![] };
+    let start = at(from).unwrap_or(end);
+    let between = keys.iter().take(start.max(end) + 1).skip(start.min(end)).map(|key| key.to_string());
+    if start <= end { between.collect() } else { between.rev().collect() }
+}
+
+/// The part of the panel's `selection` that `mine` holds, by key.
+fn within(selection: &Selection<ItemKey>, mine: impl Fn(&ItemKey) -> bool) -> Selection<String> {
+    let key = |item: &Option<ItemKey>| item.as_ref().filter(|item| mine(item)).map(|(_, key)| key.clone());
+    let items = selection.items.iter().filter(|item| mine(item)).map(|(_, key)| key.clone()).collect();
+    Selection::new(items, key(&selection.lead), key(&selection.anchor))
+}
+
+/// The params that name `items`: `kind` and `item` for one, else `items`.
+fn items_params(items: &[(ItemKind, &str)]) -> Value {
+    match items {
+        [(kind, item)] => json!({ "kind": kind_param(*kind), "item": item }),
+        _ => json!({ "items": item_list(items) }),
+    }
+}
+
+/// `items` as the `library.*` commands list them.
+fn item_list(items: &[(ItemKind, &str)]) -> Value {
+    items.iter().map(|(kind, item)| json!({ "kind": kind_param(*kind), "item": item })).collect()
+}
+
+/// What a drag in the panel holds for the library shown: its items, or something to add to it. A group's header
 /// moves the group within the panel's section stack.
 #[derive(Clone, Debug, PartialEq)]
 enum Grab {
-    Item(ItemKind, String),
+    /// Items of one kind in one group (or in none): the one grabbed, or the selected ones of its collection.
+    Items(ItemKind, Vec<String>),
     /// Art dragged off the canvas, or a swatch from elsewhere (a colour, also from another library,
     /// or a gradient or pattern swatch): added where it is dropped, with these `library.add` params.
     New(ItemKind, Value),
@@ -216,8 +357,11 @@ fn swatch_add(drag: &PanelDrag, library: &str) -> Option<(ItemKind, Value)> {
 
 /// Which group each grouped item of the library shown is in, owned so that the drop targets,
 /// which keep their test, can read it: what a drop into a group, or out of every group, does.
+#[derive(Clone)]
 struct Membership {
     library: String,
+    /// The selected items, in the order the panel shows them.
+    selected: Vec<ItemKey>,
     active_document: Option<(u64, u64)>,
     /// The type object a drag of it alone adds as text.
     text_object: Option<NodeId>,
@@ -234,19 +378,30 @@ impl Membership {
             index.entry(kind).or_default().insert(item.to_owned(), group);
         }
         let names = lib.groups.iter().map(|g| g.name.clone()).collect();
-        Membership { library: library.to_string(), active_document, text_object, index, names }
+        Membership { library: library.to_string(), selected: vec![], active_document, text_object, index, names }
     }
 
-    /// The item of this library that `drag` holds, or what it would add. `library.add` reads object IDs in the current document.
+    /// The items a drag of `item` moves, as its collection drags them: the selected ones of its kind
+    /// in its group when it is one of them, else that item.
+    fn dragged(&self, kind: ItemKind, item: &str) -> Grab {
+        if !self.selected.iter().any(|(k, key)| *k == kind && key == item) {
+            return Grab::Items(kind, vec![item.to_string()]);
+        }
+        let group = self.group_of(kind, item);
+        let with_it = self.selected.iter().filter(|(k, key)| *k == kind && self.group_of(kind, key) == group);
+        Grab::Items(kind, with_it.map(|(_, key)| key.clone()).collect())
+    }
+
+    /// The items of this library that `drag` holds, or what it would add. `library.add` reads object IDs in the current document.
     fn grabbed(&self, drag: &PanelDrag) -> Option<Grab> {
         if drag.stale_rows(self.active_document) {
             return None;
         }
         let library = &self.library;
         match drag {
-            PanelDrag::Paint { library: Some((l, item)), .. } if l == library => Some(Grab::Item(ItemKind::Color, item.clone())),
-            PanelDrag::LibraryGraphic { library: l, item } if l == library => Some(Grab::Item(ItemKind::Graphic, item.clone())),
-            PanelDrag::LibraryItem { library: l, kind, item } if l == library => Some(Grab::Item(*kind, item.clone())),
+            PanelDrag::Paint { library: Some((l, item)), .. } if l == library => Some(self.dragged(ItemKind::Color, item)),
+            PanelDrag::LibraryGraphic { library: l, item } if l == library => Some(self.dragged(ItemKind::Graphic, item)),
+            PanelDrag::LibraryItem { library: l, kind, item } if l == library => Some(self.dragged(*kind, item)),
             PanelDrag::Art { .. } => {
                 let (uid, reverts) = self.active_document?;
                 let art = drag.artwork_for(uid, reverts)?;
@@ -270,18 +425,38 @@ impl Membership {
         }
     }
 
-    /// What a drop of `drag` on group `group` (`None`: away from every group) runs: an item of
-    /// another group moves in, art or a swatch is added there. `None` when nothing would change,
+    /// Whether `items` of `kind`, which are all in one group or in none, are in `group`.
+    fn all_in(&self, kind: ItemKind, items: &[String], group: Option<usize>) -> bool {
+        items.first().is_none_or(|item| self.group_of(kind, item) == group)
+    }
+
+    /// `items` moved beside `at` (the side and the key there) in `group`.
+    fn moved(&self, items: &[(ItemKind, &str)], at: Option<(&'static str, &str)>, group: Option<usize>) -> Act {
+        let mut params = items_params(items);
+        if let Some((side, key)) = at {
+            params[side] = json!(key);
+        }
+        self.in_group(&mut params, group);
+        Act::Run("library.moveItem", params)
+    }
+
+    /// What a drop of `drag` on group `group` (`None`: away from every group) runs: items of
+    /// another group move in, art or a swatch is added there. `None` when nothing would change,
     /// as for an item dropped on its own group, so that the target does not take it.
     fn landing(&self, drag: &PanelDrag, group: Option<usize>) -> Option<Act> {
-        let (cmd, mut params) = match self.grabbed(drag)? {
-            Grab::Item(kind, item) if self.group_of(kind, &item) != group => ("library.moveItem", json!({ "kind": kind_param(kind), "item": item })),
-            Grab::New(_, add) => ("library.add", add),
-            Grab::Item(..) => return None,
-        };
-        self.in_group(&mut params, group);
-        Some(Act::Run(cmd, params))
+        match self.grabbed(drag)? {
+            Grab::Items(kind, items) => (!self.all_in(kind, &items, group)).then(|| self.moved(&of_kind(kind, &items), None, group)),
+            Grab::New(_, mut add) => {
+                self.in_group(&mut add, group);
+                Some(Act::Run("library.add", add))
+            }
+        }
     }
+}
+
+/// `items`, the keys of items of `kind`, with their kind.
+fn of_kind(kind: ItemKind, items: &[String]) -> Vec<(ItemKind, &str)> {
+    items.iter().map(|item| (kind, item.as_str())).collect()
 }
 
 /// An item as the panel shows it: its key and the name it shows, in the library's order.
@@ -384,6 +559,10 @@ struct View<'a> {
     list: bool,
     fill_active: bool,
     allows: Allows,
+    /// The selected items, all of them showing.
+    selection: Selection<ItemKey>,
+    /// The other libraries, as (id, name): where items can be copied or moved to.
+    others: Vec<(&'a str, &'a str)>,
 }
 
 /// What the document and its selection allow.
@@ -413,7 +592,58 @@ impl<'a> View<'a> {
             items.entry((group, kind)).or_default().push(Shown { kind, key, name, group });
         }
         let empty = lib.items().next().is_none() && lib.groups.is_empty();
-        View { library, lib, membership: Arc::new(membership), items, counts, query, searching, empty, list, fill_active, allows }
+        View {
+            library,
+            lib,
+            membership: Arc::new(membership),
+            items,
+            counts,
+            query,
+            searching,
+            empty,
+            list,
+            fill_active,
+            allows,
+            selection: Selection::default(),
+            others: vec![],
+        }
+    }
+
+    /// The view with `selection` selected, without the items that do not show: those the search
+    /// leaves out, those in a group in `closed` and those no longer in the library. An anchor that
+    /// shows stays without a selected item, for the next Shift-click to select from.
+    fn selecting(mut self, mut selection: Selection<ItemKey>, closed: &HashSet<(String, String)>) -> Self {
+        if selection.items.is_empty() && selection.anchor.is_none() {
+            return self;
+        }
+        let mut selected: HashSet<ItemKey> = std::mem::take(&mut selection.items).into_iter().collect();
+        let (lead, anchor) = (selection.lead.take(), selection.anchor.take());
+        for item in self.showing(closed) {
+            let item = (item.kind, item.key.to_string());
+            if lead.as_ref() == Some(&item) {
+                selection.lead = Some(item.clone());
+            }
+            if anchor.as_ref() == Some(&item) {
+                selection.anchor = Some(item.clone());
+            }
+            selection.items.extend(selected.take(&item));
+        }
+        Arc::make_mut(&mut self.membership).selected.clone_from(&selection.items);
+        self.selection = selection;
+        self
+    }
+
+    /// The items the panel shows, in its order: the ungrouped ones, then those of each open group.
+    fn showing(&self, closed: &HashSet<(String, String)>) -> impl Iterator<Item = &Shown<'a>> {
+        let open = move |name: &str| self.searching || !closed.contains(&(self.library.to_string(), name.to_string()));
+        let groups = self.lib.groups.iter().enumerate().filter(move |(_, g)| open(&g.name)).map(|(i, _)| Some(i));
+        std::iter::once(None).chain(groups).flat_map(move |group| KINDS.into_iter().filter_map(move |kind| self.items.get(&(group, kind))).flatten())
+    }
+
+    /// What the context menu of `item` acts on: the selected items when it is one of them, else that item.
+    fn acted_on(&self, item: &Shown<'a>) -> Vec<(ItemKind, &str)> {
+        let selected: Vec<(ItemKind, &str)> = self.selection.items.iter().map(|(kind, key)| (*kind, key.as_str())).collect();
+        if selected.contains(&(item.kind, item.key)) { selected } else { vec![(item.kind, item.key)] }
     }
 
     /// The list: the ungrouped items, then the groups as sections, scrolling under the header when
@@ -486,7 +716,7 @@ impl<'a> View<'a> {
     /// Whether the drag in progress holds an item of one of this library's groups.
     fn dragging_grouped(&self, ui: &Ui) -> bool {
         craft::ui::runtime::drag::active::<PanelDrag>(ui.ctx()).is_some_and(
-            |drag| matches!(self.membership.grabbed(&drag), Some(Grab::Item(kind, item)) if self.membership.group_of(kind, &item).is_some()),
+            |drag| matches!(self.membership.grabbed(&drag), Some(Grab::Items(kind, items)) if !self.membership.all_in(kind, &items, None)),
         )
     }
 
@@ -554,11 +784,19 @@ impl<'a> View<'a> {
     /// collection. → whether any item showed.
     fn kinds(&self, ui: &mut Ui, cx: &mut BodyCx<'_>, group: Option<usize>, acts: &RefCell<Vec<Act>>) -> bool {
         let mut any = false;
+        let pointer = craft::ui::runtime::pointer::frame(ui.ctx());
+        if let Some(mods) = pointer.press_mods {
+            cx.memory::<Picking>().0 = Some(mods).filter(|mods| mods.shift || mods.cmd);
+        }
         for kind in KINDS {
             let Some(shown) = self.items.get(&(group, kind)) else { continue };
             any = true;
             Text::new(heading(kind)).shade(Shade::Muted).show(ui);
             self.collection(ui, cx, kind, shown, group, acts);
+        }
+        // Not in the pass of the press or the release: the click's events can come a pass after them.
+        if pointer.press.is_none() && pointer.release.is_none() && pointer.buttons.is_empty() {
+            cx.memory::<Picking>().0 = None;
         }
         any
     }
@@ -572,26 +810,31 @@ impl<'a> View<'a> {
         let source = keyed(shown, |item: &Shown<'a>| item.key.to_string());
         let takes = DropKind::new::<PanelDrag>(
             DropPlace::Between,
-            move |drag: &PanelDrag, _: &DropAt<String>| matches!(self.membership.grabbed(drag), Some(Grab::Item(k, _) | Grab::New(k, _)) if k == kind),
+            move |drag: &PanelDrag, _: &DropAt<String>| matches!(self.membership.grabbed(drag), Some(Grab::Items(k, _) | Grab::New(k, _)) if k == kind),
         );
-        // A graphic opens for editing, a text item is placed and a color theme is added to the
-        // swatches by a double click; every other item is used by a click.
-        let activate =
-            if matches!(kind, ItemKind::Graphic | ItemKind::Text | ItemKind::ColorTheme) { ActivateOn::DoubleClick } else { ActivateOn::Click };
+        let activate = if used_by_double_click(kind) { ActivateOn::DoubleClick } else { ActivateOn::Click };
         let label = heading(kind);
         let salt = ("library-items", kind_param(kind), group);
         let name_at = |at: usize, key: &str| shown.get(at).map_or_else(|| key.to_string(), |item| item.name.to_string());
+        let selection = within(&self.selection, |(k, key)| *k == kind && self.membership.group_of(kind, key) == group);
+        let picked = selection.clone();
+        let picking = cx.memory::<Picking>().0;
+        let held = craft::ui::runtime::pointer::frame(ui.ctx()).mods;
         let opener = if self.list || matches!(kind, ItemKind::CharStyle | ItemKind::ParaStyle) {
             let out = List::<String>::new(label)
                 .id_salt(salt)
-                .select(SelectMode::None)
+                .select(SelectMode::Multi)
+                .select_all(false)
+                .selection(Bind::given(selection))
                 .natural_height(true)
                 .reorder(ReorderRule::new())
                 .activate(activate)
+                .space(SpaceAction::ActivateLead)
                 .drag_payload(self.payload(kind))
                 .takes_drop(takes)
                 .show_items(ui, &source, &mut |key, item| self.row(kind, key, &name_at(item.at, key)));
-            self.handle(cx, kind, &keys, group, out.events, acts);
+            let events = on_rows(picking, as_pressed(picking, held, out.events), kind, &keys, &picked);
+            self.handle(cx, kind, &keys, group, events, acts);
             out.response
         } else {
             let size = match kind {
@@ -601,28 +844,36 @@ impl<'a> View<'a> {
             };
             let out = TileGrid::<String>::new(label)
                 .id_salt(salt)
-                .select(SelectMode::None)
+                .select(SelectMode::Multi)
+                .select_all(false)
+                .selection(Bind::given(selection))
                 .natural_height(true)
                 .reorder(ReorderRule::new())
                 .activate(activate)
+                .space(SpaceAction::ActivateLead)
                 .caption(CaptionPlace::None)
                 .thumb_size(size)
                 .drag_payload(self.payload(kind))
                 .takes_drop(takes)
                 .show_items(ui, &source, &mut |key, item| self.tile(kind, key, &name_at(item.at, key)));
-            self.handle(cx, kind, &keys, group, out.response.events, acts);
+            self.handle(cx, kind, &keys, group, as_pressed(picking, held, out.response.events), acts);
             out.response.response
         };
         let target = cx.memory::<ItemMenu>().0.clone();
         if let Some(item) = target.filter(|(k, _)| *k == kind).and_then(|(_, key)| shown.iter().find(|item| item.key == key)) {
-            self.item_menu(ui, &opener, item, acts);
+            let items = self.acted_on(item);
+            if items.len() > 1 {
+                self.items_menu(ui, &opener, &items, acts);
+            } else {
+                self.item_menu(ui, &opener, item, acts);
+            }
         }
     }
 
-    /// What the collection of `kind` in `group` (showing `keys`, in order) reported: a move within
-    /// it, a drop from elsewhere, a click that uses an item, a double click that opens a graphic for
-    /// editing or adds a color theme to the swatches, and a request for an item's menu, which the menu
-    /// shown after the collection reads.
+    /// What the collection of `kind` in `group` (showing `keys`, in order) reported: a pick, a move
+    /// within it, a drop from elsewhere, a click that uses an item (a Shift or Ctrl/Cmd click only
+    /// picks it), a double click that opens a graphic for editing or adds a color theme to the
+    /// swatches, and a request for an item's menu, which the menu shown after the collection reads.
     fn handle<E>(
         &self,
         cx: &mut BodyCx<'_>,
@@ -634,9 +885,15 @@ impl<'a> View<'a> {
     ) {
         for event in events {
             let act = match event {
+                CollectionEvent::Selection { change, mods, .. } => {
+                    let adds = mods.shift || mods.cmd || matches!(change, SelectionChange::Toggle(_));
+                    let keys = keys.iter().map(|key| key.to_string()).collect();
+                    Some(Act::Pick(Pick { kind, keys, change, adds, extends: mods.shift }))
+                }
                 CollectionEvent::Reorder(EditEvent::Set { after, .. } | EditEvent::Commit { after, .. }) => {
-                    let rest: Vec<&str> = keys.iter().copied().filter(|key| *key != after.key).collect();
-                    Some(self.moved(kind, &after.key, beside(&rest, after.to), group))
+                    let moving: HashSet<&str> = after.keys.iter().map(String::as_str).collect();
+                    let rest: Vec<&str> = keys.iter().copied().filter(|key| !moving.contains(key)).collect();
+                    Some(self.membership.moved(&of_kind(kind, &after.keys), beside(&rest, after.to), group))
                 }
                 CollectionEvent::Dropped { at: DropAt::Gap { insert, .. }, payload, .. } => {
                     payload.get::<PanelDrag>().and_then(|drag| self.dropped(drag, kind, beside(keys, insert), group))
@@ -648,6 +905,11 @@ impl<'a> View<'a> {
                     cx.memory::<ItemMenu>().0 = Some((kind, request.key));
                     None
                 }
+                // A click that leaves the collection's selection as it was: the picks in the others go.
+                CollectionEvent::Picked { key, .. } => {
+                    let keys = keys.iter().map(|key| key.to_string()).collect();
+                    Some(Act::Pick(Pick { kind, keys, change: SelectionChange::Set(vec![key]), adds: false, extends: false }))
+                }
                 _ => None,
             };
             if let Some(act) = act {
@@ -656,22 +918,15 @@ impl<'a> View<'a> {
         }
     }
 
-    /// Item `item` of `kind` moved beside `at` (the side and the key there) in `group`.
-    fn moved(&self, kind: ItemKind, item: &str, at: Option<(&'static str, &str)>, group: Option<usize>) -> Act {
-        let mut params = json!({ "kind": kind_param(kind), "item": item });
-        if let Some((side, key)) = at {
-            params[side] = json!(key);
-        }
-        self.membership.in_group(&mut params, group);
-        Act::Run("library.moveItem", params)
-    }
-
-    /// What dropping `drag` beside `at` in the collection of `kind` in `group` runs: an item of
-    /// `kind` moves there, art or a swatch of that kind is added there. Nothing for an item dropped
+    /// What dropping `drag` beside `at` in the collection of `kind` in `group` runs: items of
+    /// `kind` move there, art or a swatch of that kind is added there. Nothing for an item dropped
     /// beside itself.
     fn dropped(&self, drag: &PanelDrag, kind: ItemKind, at: Option<(&'static str, &str)>, group: Option<usize>) -> Option<Act> {
         match self.membership.grabbed(drag)? {
-            Grab::Item(k, item) if k == kind => (at.is_none_or(|(_, key)| key != item)).then(|| self.moved(kind, &item, at, group)),
+            Grab::Items(k, items) if k == kind => {
+                let beside_itself = at.is_some_and(|(_, key)| items.iter().any(|item| item == key));
+                (!beside_itself).then(|| self.membership.moved(&of_kind(kind, &items), at, group))
+            }
             Grab::New(k, mut params) if k == kind => {
                 if let Some((side, key)) = at {
                     params[side] = json!(key);
@@ -785,11 +1040,58 @@ impl<'a> View<'a> {
         }
     }
 
-    /// The context menu of `item`, hanging from its collection: Edit and Place for a graphic; Place
+    /// Copy To and Move To in the context menu of `items`: a submenu each with the other libraries,
+    /// disabled without one. → what a picked library runs.
+    fn transfers(&self, ui: &mut Ui, items: &[(ItemKind, &str)]) -> Option<Act> {
+        let mut act = None;
+        for (label, command) in [(tl!("Copy To"), "library.copyItems"), (tl!("Move To"), "library.moveItems")] {
+            Menu::submenu_row_enabled(ui, label, !self.others.is_empty(), |ui, _| {
+                for (id, name) in &self.others {
+                    // Two libraries can have one name; an `&` would mark the row's letter.
+                    if MenuItem::new(name.replace('&', "&&")).id_salt(*id).show(ui).ran {
+                        act = Some(Act::Run(command, json!({ "items": item_list(items), "to": id })));
+                    }
+                }
+            });
+        }
+        act
+    }
+
+    /// The context menu of several selected `items`, hanging from the collection of the one under
+    /// the pointer: Copy To, Move To, Move to Group and Delete, for all of them.
+    fn items_menu(&self, ui: &mut Ui, opener: &Response, items: &[(ItemKind, &str)], acts: &RefCell<Vec<Act>>) {
+        let in_group = |group: Option<usize>| items.iter().all(|(kind, key)| self.membership.group_of(*kind, key) == group);
+        let shown = Menu::context(tl!("Selected items"), opener).show(ui, |ui, _| {
+            let mut act = self.transfers(ui, items);
+            Menu::submenu_row(ui, tl!("Move to Group"), |ui, _| {
+                let groups = self.lib.groups.iter().enumerate().map(|(i, g)| (Some(i), g.name.as_str()));
+                for (group, name) in std::iter::once((None, tl!("No Group"))).chain(groups) {
+                    let there = in_group(group);
+                    if MenuItem::new(name.replace('&', "&&")).id_salt(group).check(there).show(ui).ran && !there {
+                        act = Some(self.membership.moved(items, None, group));
+                    }
+                }
+                Divider::horizontal().show(ui);
+                if MenuItem::new(tl!("New Group…")).show(ui).ran {
+                    act = Some(Act::NewGroup(item_list(items)));
+                }
+            });
+            if MenuItem::new(tl!("Delete")).show(ui).ran {
+                act = Some(Act::Run("library.removeItem", items_params(items)));
+            }
+            act
+        });
+        if let Some(act) = shown.inner.flatten() {
+            acts.borrow_mut().push(act);
+        }
+    }
+
+    /// The context menu of `item` alone, hanging from its collection: Edit and Place for a graphic; Place
     /// Copy, Place Without Styles and Place Inline (while the Type tool edits type) for a text item; Apply
     /// Character Style (with type selected) and Add to Character Styles (the document's, not
-    /// applied) for a character style; Add to Swatches for a color theme; Move to Group (No Group,
-    /// the library's groups, New Group…); Rename… for every kind but a color; and Delete.
+    /// applied) for a character style; Add to Swatches for a color theme; Copy To and Move To; Move
+    /// to Group (No Group, the library's groups, New Group…); Rename… for every kind but a color;
+    /// and Delete.
     fn item_menu(&self, ui: &mut Ui, opener: &Response, item: &Shown<'_>, acts: &RefCell<Vec<Act>>) {
         let (kind, key) = (item.kind, item.key);
         let this = json!({ "kind": kind_param(kind), "item": key });
@@ -831,13 +1133,16 @@ impl<'a> View<'a> {
                 }
                 Divider::horizontal().show(ui);
             }
+            if let Some(transfer) = self.transfers(ui, &[(kind, key)]) {
+                act = Some(transfer);
+            }
             Menu::submenu_row(ui, tl!("Move to Group"), |ui, _| {
                 if MenuItem::new(tl!("No Group")).check(item.group.is_none()).show(ui).ran && item.group.is_some() {
-                    act = Some(self.moved(kind, key, None, None));
+                    act = Some(self.membership.moved(&[(kind, key)], None, None));
                 }
                 for (i, g) in self.lib.groups.iter().enumerate() {
-                    if MenuItem::new(g.name.clone()).check(item.group == Some(i)).show(ui).ran && item.group != Some(i) {
-                        act = Some(self.moved(kind, key, None, Some(i)));
+                    if MenuItem::new(g.name.replace('&', "&&")).check(item.group == Some(i)).show(ui).ran && item.group != Some(i) {
+                        act = Some(self.membership.moved(&[(kind, key)], None, Some(i)));
                     }
                 }
                 Divider::horizontal().show(ui);
@@ -927,12 +1232,17 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         let apply =
             has_doc && !lib.char_styles.is_empty() && vectorcraft_engine::cmd::textstyles::target_style_attrs(session, &json!({}), false).is_some();
         let allows = Allows { document: active_document, apply, inline, text_object };
-        let view = View::new(&lib_id, lib, &state.library_search, state.libraries_list_view, session.fill_active, allows);
+        let (picked_in, selection) = std::mem::take(&mut state.library_picks);
+        let selection = if picked_in == lib_id { selection } else { Selection::default() };
+        let mut view = View::new(&lib_id, lib, &state.library_search, state.libraries_list_view, session.fill_active, allows)
+            .selecting(selection, &state.library_groups_closed);
+        view.others = session.libraries.all().iter().filter(|(id, _)| *id != lib_id).map(|(id, l)| (id.as_str(), l.name.as_str())).collect();
         Panel::new(tl!("Libraries")).footer(|ui, _| footer(ui, has_doc, &acts)).show(ui, |ui, _| {
             let search = (!view.empty).then_some(&mut state.library_search);
             header(ui, &session.libraries, &lib_id, &mut state.libraries_list_view, search, &acts);
             view.show(ui, &mut state.library_groups_closed, &acts);
         });
+        state.library_picks = (lib_id.clone(), view.selection);
     }
     for act in acts.into_inner() {
         apply(app, &lib_id, act);
@@ -1033,11 +1343,30 @@ fn apply(app: &mut VectorcraftApp, library: &str, act: Act) {
                 // Placed at the centre of the view.
                 p["center"] = json!([v.center.x, v.center.y]);
             }
-            run_and_report(app, cmd, p);
+            match cmd {
+                "library.copyItems" => transfer(app, cmd, p, "Copied"),
+                "library.moveItems" => transfer(app, cmd, p, "Moved"),
+                _ => run_and_report(app, cmd, p),
+            }
         }
         Act::NewGroup(items) => ask_group_name(app, library, None, items),
         Act::RenameGroup(g) => ask_group_name(app, library, Some(&g), Value::Null),
         Act::RenameItem(kind, item) => ask_item_name(app, library, kind, &item),
+        Act::Pick(pick) => pick.apply(&mut app.ui.library_picks.1),
+    }
+}
+
+/// Run `cmd`, which copies or moves items to another library (`done` in words), saying in the
+/// status bar how many went to which library, or why none did.
+fn transfer(app: &mut VectorcraftApp, cmd: &str, p: Value, done: &str) {
+    match app.run(cmd, p) {
+        Ok(r) => {
+            let n = r["items"].as_array().map_or(0, Vec::len);
+            let to = r["to"].as_str().and_then(|id| app.session.libraries.get(id)).map(|l| l.name.clone()).unwrap_or_default();
+            let items = if n == 1 { "item" } else { "items" };
+            app.status(format!("{done} {n} {items} to {to}"));
+        }
+        Err(e) => app.status(e),
     }
 }
 

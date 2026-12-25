@@ -257,10 +257,21 @@ impl Ocgs {
         }
     }
 
-    fn layer_visible(&self, mut group: Option<usize>) -> bool {
+    /// Whether the layer of `group` and those it is nested in are all visible.
+    fn layer_visible(&self, group: Option<usize>) -> bool {
+        self.every_layer(group, |layer| layer.on)
+    }
+
+    /// Whether the layer of `group` and those it is nested in are all visible and all print.
+    fn layer_prints(&self, group: Option<usize>) -> bool {
+        self.every_layer(group, |layer| layer.on && layer.print)
+    }
+
+    /// Whether `is` holds for the layer of `group` and each layer it is nested in.
+    fn every_layer(&self, mut group: Option<usize>, is: impl Fn(&Ocg) -> bool) -> bool {
         for _ in 0..=MAX_NESTING {
             let Some(layer) = group.and_then(|index| self.list.get(index)) else { return true };
-            if !layer.on {
+            if !is(layer) {
                 return false;
             }
             group = layer.parent;
@@ -462,6 +473,8 @@ pub(crate) struct Scan<'p> {
     pub undrawn: HashSet<usize>,
     /// The groups of [`Self::tags`] on hidden layers, whether their art is drawn or not.
     pub hidden: HashSet<usize>,
+    /// The groups of [`Self::hidden`], and those on layers that don't print.
+    pub withheld: HashSet<usize>,
     /// Content was incomplete or a scan limit was reached. No document may be returned from
     /// this scan, since its routing no longer describes every object the interpreter draws.
     pub cut: bool,
@@ -1741,6 +1754,9 @@ impl<'p> Walker<'_, 'p> {
         // checked where art is drawn, so a tag that draws nothing does not block the reopen.
         let layer_on = self.ocgs.layer_visible(group);
         self.reopen_route(dict, id, Some(layer_on));
+        if !self.ocgs.layer_prints(group) {
+            self.out.withheld.extend(group);
+        }
         if !layer_on {
             self.out.hidden.extend(group);
             if !self.all_on {

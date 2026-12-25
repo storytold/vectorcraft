@@ -1,7 +1,7 @@
 use super::common::{
     PenRecord, SIZES, Sample, center_strokes, dist_to_polyline, fill_targets, has_fill, has_painted_ancestor_stroke, has_painted_stroke, ids_json,
-    path_mut, path_of, points_param, poly_bounds, pressure_disk, pressure_region, ranged, replace_cut_pieces, samples_param, sibling_with,
-    size_profile, target_paths, usize_opt,
+    keeps_pieces_in_one_path, path_mut, path_of, points_param, poly_bounds, pressure_disk, pressure_region, ranged, replace_cut_pieces,
+    samples_param, sibling_with, size_profile, target_paths, usize_opt,
 };
 use super::freehand::fit_freehand;
 use super::tip::{Variations, tip_variations};
@@ -419,9 +419,6 @@ pub(super) fn split(s: &mut Session, p: &Value) -> Result<Value> {
 
 // ---------- Knife / Eraser ----------
 
-/// Width of the slit the knife leaves between pieces.
-const KNIFE_GAP: f64 = 0.05;
-
 fn cut_fidelity(p: &Value, command: &str) -> Result<Option<f64>> {
     p.get("fidelity")
         .filter(|v| !v.is_null())
@@ -437,32 +434,262 @@ pub(super) fn knife(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "need at least two points"));
     }
     let st = s.doc()?;
-    let outline = |spine: &PathData| po::outline_stroke(spine, KNIFE_GAP, Cap::Butt, Join::Round, 4.0);
-    let sampled = outline(&PathData::single(SubPath::polyline(&pts, false)));
-    let fitted = fidelity
-        .and_then(|tol| fit_cut_spine(&pts, tol))
-        .map(|spine| outline(&spine))
-        .filter(|strip| strip.subpaths.len() == sampled.subpaths.len() && strip.anchor_count() < sampled.anchor_count());
+    let near = poly_bounds(&pts, 1.0);
+    let drag = PathData::single(SubPath::polyline(&pts, false));
+    let fitted = fidelity.and_then(|tol| fit_cut_spine(&pts, tol)).filter(|spine| spine.anchor_count() < drag.anchor_count());
     let mut plan: Vec<(NodeId, Vec<PathData>)> = vec![];
-    for (id, pd, rule) in fill_targets(st, poly_bounds(&pts, 1.0), false)? {
+    let mut failed = None;
+    for (id, pd, rule) in fill_targets(st, near, false)? {
         if !pd.is_closed() {
             continue;
         }
-        let pieces = |strip: &PathData| {
-            let strip = scoped_cutter(&st.doc, id, strip);
-            components(&po::boolean(&pd, rule, &strip, FillRule::NonZero, BoolOp::Difference))
-        };
-        let original = pieces(&sampled);
-        if original.len() >= 2 {
-            let fitted = fitted.as_ref().map(pieces).filter(|cut| {
-                cut.len() == original.len()
-                    && cut.iter().zip(&original).all(|(a, b)| a.subpaths.len() == b.subpaths.len())
-                    && cut.iter().map(PathData::anchor_count).sum::<usize>() < original.iter().map(PathData::anchor_count).sum::<usize>()
-            });
-            plan.push((id, fitted.unwrap_or(original)));
+        let cut = filled_areas(&pd, rule, keeps_pieces_in_one_path(&st.doc, id)).and_then(|areas| {
+            let along = |area: &PathData, line: &PathData| {
+                let pieces = pieces_along(area, line)?;
+                Ok(if pieces.len() < 2 || crosses_a_sibling_hole(&st.doc, id, area, line)? { None } else { Some(pieces) })
+            };
+            let Some(mut pieces) = knife_pieces(&areas, near, &drag, fitted.as_ref(), &along)? else { return Ok(None) };
+            if keeps_compound_fill(&st.doc, id, &pd, &pieces, &plan).is_err() {
+                run_as_wound(&mut pieces, &pd);
+                keeps_compound_fill(&st.doc, id, &pd, &pieces, &plan)?;
+            }
+            Ok(Some(pieces))
+        });
+        match cut {
+            Ok(Some(pieces)) => plan.push((id, pieces)),
+            Ok(None) => {}
+            Err(e) => failed = failed.or(Some(e)),
         }
     }
-    apply_plan(s, "Knife", plan)
+    // Art that cannot be cut does not keep the rest from being cut.
+    if let Some(e) = &failed
+        && plan.is_empty()
+    {
+        return Err(bad(C, format!("the cut cannot be made on this art: {e}")));
+    }
+    let mut out = apply_plan(s, "Knife", plan)?;
+    if let Some(e) = failed {
+        out["warning"] = json!(format!("Some art was left uncut: {e}"));
+    }
+    Ok(out)
+}
+
+/// The pieces a cut makes, None when it splits nothing off, or why it cannot be made.
+type CutPieces = std::result::Result<Option<Vec<PathData>>, String>;
+
+/// What `areas` ([`filled_areas`]) become when `drag` cuts them, or None when the drag splits nothing off. `near` is
+/// the box around the drag, and `fitted` a path with fewer anchors that is used where it makes the same pieces.
+/// `along` gives the pieces of an area cut along a path, or None where that path does not cut it.
+fn knife_pieces(
+    areas: &[PathData],
+    near: Rect,
+    drag: &PathData,
+    fitted: Option<&PathData>,
+    along: &dyn Fn(&PathData, &PathData) -> CutPieces,
+) -> CutPieces {
+    let mut out = vec![];
+    let mut cut = false;
+    for area in areas {
+        let pieces = if area.bounds().is_some_and(|b| b.overlaps(near)) { along(area, drag)? } else { None };
+        let Some(mut pieces) = pieces else {
+            out.push(area.clone());
+            continue;
+        };
+        cut = true;
+        let fit = fitted.and_then(|spine| along(area, spine).ok().flatten());
+        if let Some(fit) = fit.filter(|fit| contour_counts(fit) == contour_counts(&pieces) && anchor_total(fit) < anchor_total(&pieces)) {
+            pieces = fit;
+        }
+        out.append(&mut pieces);
+    }
+    Ok(cut.then_some(out))
+}
+
+/// Whether `line` splits a hole that other members of a compound path make in `area`, an area of its member `id`.
+/// The compound path's stroke would show the cut edge in the empty hole.
+fn crosses_a_sibling_hole(doc: &Document, id: NodeId, area: &PathData, line: &PathData) -> std::result::Result<bool, String> {
+    if !doc.parent_of(id).and_then(|p| doc.node(p)).is_some_and(|p| matches!(p.kind, NodeKind::Compound { .. })) {
+        return Ok(false);
+    }
+    let holes = scoped_cutter(doc, id, area)
+        .and_then(|painted| po::try_boolean(area, FillRule::NonZero, &painted, FillRule::NonZero, BoolOp::Difference, po::DEFAULT_PRECISION))
+        .map_err(|e| e.to_string())?;
+    for hole in components(&holes) {
+        if pieces_along(&hole, line)?.len() > 1 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The separate areas that `pd` fills, as outlines that do not cross themselves and run the way `pd` does. With
+/// `keep_apart`, areas that share an edge, as the pieces of an earlier cut in a clipping path do, stay separate.
+pub(in super::super) fn filled_areas(pd: &PathData, rule: FillRule, keep_apart: bool) -> std::result::Result<Vec<PathData>, String> {
+    let simple = |pd: &PathData| {
+        po::try_boolean(pd, rule, &PathData::default(), FillRule::NonZero, BoolOp::Difference, po::DEFAULT_PRECISION)
+            .map(|area| running_like(area, pd))
+            .map_err(|e| e.to_string())
+    };
+    let whole = simple(pd)?;
+    let nests = if keep_apart { nests(pd) } else { vec![] };
+    if nests.len() > 1
+        && let Ok(areas) = nests.iter().map(simple).collect::<std::result::Result<Vec<_>, _>>()
+    {
+        // Areas that overlap add up to more than the whole.
+        let total: f64 = areas.iter().map(|a| signed_area(a).abs()).sum();
+        if (total - signed_area(&whole).abs()).abs() <= 1e-4 * outline_length(&whole) {
+            // All of them run one way, which tells a hole from a piece with the same outline at the next cut.
+            return Ok(areas.into_iter().filter(|a| !a.is_empty()).map(|a| running_like(a, &whole)).collect());
+        }
+    }
+    Ok(components(&whole))
+}
+
+/// Makes each of `pieces`, cut from what `pd` fills, run the way `pd` goes around a point inside that piece. The
+/// contours of one path can run opposite ways, and under the non-zero rule a hole that another member of a compound
+/// path makes depends on that.
+fn run_as_wound(pieces: &mut [PathData], pd: &PathData) {
+    let contours = pd.subpaths.iter().map(|sp| PathData::single(sp.clone()));
+    let outlines: Vec<(BezPath, Option<Rect>)> = contours.map(|p| (p.to_bezpath(), p.bounds())).collect();
+    for piece in pieces {
+        let Some(p) = po::interior_point(piece) else { continue };
+        let around = outlines.iter().filter(|(_, bounds)| bounds.is_some_and(|b| b.contains(p)));
+        let winding: i32 = around.map(|(outline, _)| kurbo::Shape::winding(outline, p)).sum();
+        if winding.signum() * kurbo::Shape::winding(&piece.to_bezpath(), p).signum() < 0 {
+            piece.reverse();
+        }
+    }
+}
+
+/// An error when the compound path that `id` (geometry `pd`) is in would fill another area with `pieces` in its place.
+/// Under the non-zero rule that happens where contours of `pd` overlap, or run opposite ways in one piece, and another
+/// member covers that place: a piece goes around each point once, all one way. `plan` holds the members that the same
+/// drag cuts, with their pieces.
+fn keeps_compound_fill(
+    doc: &Document,
+    id: NodeId,
+    pd: &PathData,
+    pieces: &[PathData],
+    plan: &[(NodeId, Vec<PathData>)],
+) -> std::result::Result<(), String> {
+    let parent = doc.parent_of(id).and_then(|p| doc.node(p));
+    let Some(NodeKind::Compound { children, rule: FillRule::NonZero }) = parent.map(|p| &p.kind) else { return Ok(()) };
+    let mut others: Vec<SubPath> = vec![];
+    for child in children.iter().filter(|c| c.id != id) {
+        if let Some((_, cut)) = plan.iter().find(|(planned, _)| *planned == child.id) {
+            others.extend(cut.iter().flat_map(|p| p.subpaths.iter().cloned()));
+        } else if let Some(path) = child.path_data() {
+            others.extend(eraser_fill_operand(path.clone()).subpaths);
+        }
+    }
+    // Contours away from `pd` fill the same with either.
+    let Some(reach) = pd.bounds() else { return Ok(()) };
+    others.retain(|sp| PathData::single(sp.clone()).bounds().is_some_and(|b| b.overlaps(reach)));
+    let before = PathData::new(others.iter().chain(&pd.subpaths).cloned().collect());
+    let after = PathData::new(others.iter().chain(pieces.iter().flat_map(|p| &p.subpaths)).cloned().collect());
+    let changed =
+        po::try_boolean(&before, FillRule::NonZero, &after, FillRule::NonZero, BoolOp::Xor, po::DEFAULT_PRECISION).map_err(|e| e.to_string())?;
+    // Rounding leaves only slivers along the edges, each thinner than the precision.
+    if components(&changed).iter().any(|area| signed_area(area).abs() > po::DEFAULT_PRECISION * outline_length(area)) {
+        return Err("the cut would change what the compound path fills".into());
+    }
+    Ok(())
+}
+
+/// The contours of `pd` grouped into outer contours with the holes directly in them, for contours that do not cross.
+/// Unlike [`components`], contours may share edges.
+fn nests(pd: &PathData) -> Vec<PathData> {
+    let subs = &pd.subpaths;
+    if subs.len() < 2 {
+        return vec![pd.clone()];
+    }
+    let paths: Vec<PathData> = subs.iter().map(|sp| PathData::single(sp.clone())).collect();
+    let outlines: Vec<(BezPath, Option<Rect>)> = paths.iter().map(|p| (p.to_bezpath(), p.bounds())).collect();
+    // A piece cut out of the middle and the hole it leaves have the same outline. The hole runs the other way than the
+    // path and counts as a little larger, so the piece goes in the hole.
+    let whole = signed_area(pd);
+    let areas: Vec<f64> = subs.iter().map(|sp| sp.area()).map(|a| if a * whole < 0.0 { a.abs() * (1.0 + 1e-6) } else { a.abs() }).collect();
+    let mut order: Vec<usize> = (0..subs.len()).collect();
+    order.sort_by(|&a, &b| areas[b].total_cmp(&areas[a]));
+    let mut groups: std::collections::BTreeMap<usize, Vec<SubPath>> = std::collections::BTreeMap::new();
+    for (k, &i) in order.iter().enumerate() {
+        let inside = po::interior_point(&paths[i]);
+        let holds = |j: &usize| {
+            let (outline, bounds) = &outlines[*j];
+            inside.is_some_and(|p| bounds.is_some_and(|b| b.contains(p)) && fill_contains(outline, FillRule::NonZero, p))
+        };
+        // Only a larger contour can go around this one. The last of them is the closest.
+        let around: Vec<usize> = order[..k].iter().copied().filter(holds).collect();
+        let outer = around.last().copied().filter(|_| around.len() % 2 == 1).unwrap_or(i);
+        groups.entry(outer).or_default().push(subs[i].clone());
+    }
+    groups.into_values().map(PathData::new).collect()
+}
+
+/// The pieces of the filled area `whole` (simple outlines) once the open path `line` cuts it. Pieces next to each
+/// other share the cut edge. A stretch of `line` with the same piece on both sides leaves no edge. The pieces run the
+/// way `whole` does, so a hole that another member of a compound path makes in it stays a hole.
+fn pieces_along(whole: &PathData, line: &PathData) -> std::result::Result<Vec<PathData>, String> {
+    let shapes = [po::Shape::new(whole.clone(), FillRule::NonZero, 0), po::Shape::new(line.clone(), FillRule::NonZero, 1)];
+    let faces = po::try_pathfinder_with(po::PathfinderOp::Divide, &shapes, po::DEFAULT_PRECISION).map_err(|e| e.to_string())?;
+    let mut pieces = vec![];
+    for face in faces {
+        // The outline of such a piece runs along that stretch and back, through both its ends twice.
+        let piece = if face.path.subpaths.iter().any(meets_itself) {
+            po::try_normalize(&face.path, FillRule::NonZero).map_err(|e| e.to_string())?
+        } else {
+            face.path
+        };
+        if !piece.is_empty() {
+            pieces.push(running_like(piece, whole));
+        }
+    }
+    let total: f64 = pieces.iter().map(|p| signed_area(p).abs()).sum();
+    let edges: f64 = pieces.iter().map(outline_length).sum();
+    if (total - signed_area(whole).abs()).abs() > po::DEFAULT_PRECISION * edges {
+        return Err("the pieces do not add up to the whole shape".into());
+    }
+    Ok(pieces)
+}
+
+/// `path`, reversed when it runs the other way than `like`.
+pub(in super::super) fn running_like(mut path: PathData, like: &PathData) -> PathData {
+    if signed_area(&path) * signed_area(like) < 0.0 {
+        path.reverse();
+    }
+    path
+}
+
+/// Whether two anchors of `sp` lie on the same spot.
+fn meets_itself(sp: &SubPath) -> bool {
+    const TOUCHING: f64 = 1e-6;
+    // Sorted along a slanted axis, on which the points of a level or upright cut lie apart.
+    let along = |p: Point| p.x + 0.7312 * p.y;
+    let mut at: Vec<Point> = sp.anchors.iter().map(|a| a.p).collect();
+    at.sort_by(|a, b| along(*a).total_cmp(&along(*b)));
+    at.iter()
+        .enumerate()
+        .any(|(i, p)| at[i + 1..].iter().take_while(|q| along(**q) - along(*p) <= 2.0 * TOUCHING).any(|q| q.distance(*p) <= TOUCHING))
+}
+
+/// How many contours each of `pieces` has, sorted: the pieces of two cuts can come in a different order.
+fn contour_counts(pieces: &[PathData]) -> Vec<usize> {
+    let mut counts: Vec<usize> = pieces.iter().map(|pd| pd.subpaths.len()).collect();
+    counts.sort_unstable();
+    counts
+}
+
+fn anchor_total(pieces: &[PathData]) -> usize {
+    pieces.iter().map(PathData::anchor_count).sum()
+}
+
+fn outline_length(pd: &PathData) -> f64 {
+    kurbo::Shape::perimeter(&pd.to_bezpath(), 1e-3)
+}
+
+/// The areas of `pd`'s subpaths added up, those that run counterclockwise on screen counted as negative.
+fn signed_area(pd: &PathData) -> f64 {
+    pd.subpaths.iter().map(SubPath::area).sum()
 }
 
 pub(super) fn erase_region(s: &mut Session, p: &Value) -> Result<Value> {
@@ -673,9 +900,9 @@ fn erase_as_area(doc: &Document, id: NodeId, pd: &PathData, rule: FillRule) -> b
 }
 
 /// The pieces of target `id` (geometry `pd`, fill rule `rule`) outside the Eraser's `region`,
-/// or `None` when nothing is erased. An area target loses `region`'s area. If the target has a
-/// painted stroke, a piece stays open along the longest straight run of an implicit closing edge
-/// unless an explicit segment overlaps that edge by more than the chord tolerance.
+/// or `None` when nothing is erased. The target also stays whole when [`scoped_cutter`] fails.
+/// An area target loses `region`'s area. If the target has a painted stroke, a piece stays open
+/// along the longest straight run of an implicit closing edge unless an explicit segment overlaps that edge by more than the chord tolerance.
 /// Other targets are cut by `outline`.
 fn erase_target(
     doc: &Document,
@@ -688,7 +915,19 @@ fn erase_target(
     if !erase_as_area(doc, id, pd, rule) {
         return outline(pd);
     }
-    let region = &scoped_cutter(doc, id, region);
+    let region = &scoped_cutter(doc, id, region).ok()?;
+    // The pieces of an earlier Knife cut share an edge, and stay separate when they are in one path.
+    if pd.is_closed()
+        && keeps_pieces_in_one_path(doc, id)
+        && let Ok(areas) = filled_areas(pd, rule, true)
+        && areas.len() > 1
+    {
+        let erased: Vec<_> = areas.iter().map(|area| erase_filled_area(area, FillRule::NonZero, region, Vec::new)).collect();
+        return erased
+            .iter()
+            .any(Option::is_some)
+            .then(|| erased.into_iter().zip(areas).flat_map(|(left, area)| left.unwrap_or_else(|| vec![area])).collect());
+    }
     erase_filled_area(pd, rule, region, || if doc.node(id).is_some_and(has_painted_stroke) { closing_chords(pd) } else { vec![] })
 }
 
@@ -803,11 +1042,13 @@ fn open_along_chords(sp: &mut SubPath, chords: &[Line]) {
 
 /// A scoped compound member must only lose area that the whole compound paints. In particular,
 /// removing area inside an even-odd hole would otherwise turn that hole back into filled art.
-fn scoped_cutter(doc: &Document, id: NodeId, cutter: &PathData) -> PathData {
+/// An empty result means that the compound paints none of `cutter`. An error means that the
+/// intersection could not be computed.
+fn scoped_cutter(doc: &Document, id: NodeId, cutter: &PathData) -> std::result::Result<PathData, po::PathOpsError> {
     let parent = doc.parent_of(id).and_then(|p| doc.node(p));
-    let Some(NodeKind::Compound { children, rule }) = parent.map(|p| &p.kind) else { return cutter.clone() };
+    let Some(NodeKind::Compound { children, rule }) = parent.map(|p| &p.kind) else { return Ok(cutter.clone()) };
     let whole = PathData::new(children.iter().filter_map(|c| c.path_data()).flat_map(|p| eraser_fill_operand(p.clone()).subpaths).collect());
-    po::boolean(&whole, *rule, cutter, FillRule::NonZero, BoolOp::Intersect)
+    po::try_boolean(&whole, *rule, cutter, FillRule::NonZero, BoolOp::Intersect, po::DEFAULT_PRECISION)
 }
 
 /// Close only Eraser's temporary fill operand, preserving an open path's straight closing edge.

@@ -1978,7 +1978,7 @@ cannot be captured, the press acts at once.
 | `run_command` | `{command, params?}` | Runs any command. Use it for everything without a dedicated tool. |
 | `inspect_document` | `{depth?, childLimit?, ids?, kind?, limit?, offset?}` | Artboards (with `color`, `#rrggbb`, for one with a background color), layer tree (ids, kinds, bounds, paint), selection, history, tool. A type node's `fill`, `stroke` and `strokeWidth` are the paint its characters show (its first run's); fills and strokes of the type object itself come as `objectFill`, `objectStroke` and `objectStrokeWidth`. Paint comes as a label (`"#ff0000"`, `"None"`, `"G1 40% (#ff9999)"` for a swatch at a tint); `paint.proxies` gives it as an object. The `historyNames` and `redoNames` lists give each step's English name as History shows it, with the objects it acted on ("Move Rectangle", "Move 3 Objects") when the step names them. |
 | `inspect_ui` | `{}` | UI state. Remote mode only. |
-| `select_tool` | `{tool}` | `selection`, `directSelection`, `pen`, `rectangle`, `ellipse`, `polygon`, `star`, `lineSegment`, … |
+| `select_tool` | `{tool}` | `selection`, `directSelection`, `groupSelection`, `sharedPoints`, `pen`, `rectangle`, `ellipse`, `polygon`, `star`, `lineSegment`, … |
 | `pointer_gesture` | `{events:[{kind,x,y,mods?,backquote?,pressure?,tiltX?,tiltY?,rotation?,wheel?,holdMs?}], tool?, mods?, backquote?}` | `kind` is one of `down`, `drag`, `up`, `move`, `doubleclick`, `tripleclick` (`doubleclick` follows the second click's `up`, and `tripleclick` the third's). `backquote` is the held state for each event; the top-level value supplies its default, and a `backquote` that is not a boolean is an error. Events go through the same path as the mouse. Headless, a `move` replies after the tool's highlight under the pointer is ready, including the Shape Builder's and the Live Paint Bucket's regions of a large selection, which the desktop app finds off the UI thread and highlights after the reply. The release of a Shape Builder click or drag over such a selection replies once the merge is applied, headless and in the desktop app, which computes the merge off the UI thread. In the desktop app, a gesture sent before then is made after the merge, and its reply comes once it is made; a command that can edit, select, save or redraw the documents (a preference, the proof and separations views), sent before then, waits for the merge and runs after it. |
 | `pointer_gesture` | `{events:[{kind,x,y,mods?,backquote?,pressure?,tiltX?,tiltY?,rotation?,wheel?,holdMs?}], tool?, mods?, backquote?}` | `kind` is one of `down`, `drag`, `up`, `move`, `doubleclick`, `tripleclick` (`doubleclick` follows the second click's `up`, and `tripleclick` the third's). `backquote` is the held state for each event; the top-level value supplies its default. Events go through the same path as the mouse. Headless, a `move` replies after the tool's highlight under the pointer is ready, including the Shape Builder's and the Live Paint Bucket's regions of a large selection, which the desktop app finds off the UI thread and highlights after the reply. Remote, the events wait until the keys and other input sent before them (`press_key`, `type_text`) have reached the app, so a key pressed between two calls of one drag applies before the release. When that input is dropped because the document, a dialog or the focus changed first, the call fails and its events are not sent. The release of a Shape Builder click or drag over such a selection replies once the merge is applied, headless and in the desktop app, which computes the merge off the UI thread. In the desktop app, a gesture sent before then is made after the merge, and its reply comes once it is made; a command that can edit, select, save or redraw the documents (a preference, the proof and separations views), sent before then, waits for the merge and runs after it. |
 | `draw_path` | `{points \| d, closed?, fill?, stroke?, strokeWidth?, dash?, cap?, join?, opacity?, name?, effects?}` | `points` is `[[x,y],…]` or `[{x,y,in?,out?,smooth?},…]`. `d` is SVG path data. The options are below. |
@@ -8655,8 +8655,8 @@ measurements include selected anchors and any whole objects. They follow `usePre
 when the selection has no measurable bounds. `boundsApproximate` is true when the bounds reach the transformed geometry or preview effect work limit
 and use an estimate. `readout` is included when the tool has its own value to show:
 
-- `{kind: "drag", dx, dy, distance, angle}` while the Selection, Direct Selection or Group Selection tool moves the
-  selection, or the Gradient tool draws a gradient vector on the art.
+- `{kind: "drag", dx, dy, distance, angle}` while the Selection, Direct Selection, Group Selection or Shared Points
+  tool moves the selection, or the Gradient tool draws a gradient vector on the art.
 - `{kind: "scale", width, height}` during a Scale tool drag, in percent.
 - `{kind: "rotate", center, angle}` and `{kind: "reflect", center, angle}` during a Rotate or Reflect tool drag.
   `angle` is the angle turned, as `object.rotate` takes it, or the angle of the reflection axis, as `object.reflect`
@@ -12219,8 +12219,9 @@ art. `library.renameItem {library?, kind, item, name}` renames an item in place,
 (a graphic keeps its id); the name is trimmed and has 1 to 256 characters, another item of its kind with that name is
 an error, renaming an item to its own name writes nothing, and a rename is not a document undo step. Rename… in the
 panel's right-click menu runs it on every kind of item but a color. A right-click on a
-character style in the panel offers Apply Character Style (with type selected), Add to Character Styles, Move to Group,
-Rename… and Delete ([help page](https://helpx.adobe.com/illustrator/desktop/design-with-text/fonts-and-scripts/add-and-use-text-and-character-styles-in-libraries.html)).
+character style in the panel offers Apply Character Style (with type selected), Add to Character Styles, Copy To, Move
+To, Move to Group, Rename… and Delete ([help page](https://helpx.adobe.com/illustrator/desktop/design-with-text/fonts-and-scripts/add-and-use-text-and-character-styles-in-libraries.html)).
+On one of several selected items the menu has only Copy To, Move To, Move to Group and Delete, for all of them.
 
 Gradients and patterns are kinds of their own (the panel's + button lists Fill Gradient, Stroke Gradient, Fill Pattern
 and Stroke Pattern, and a gradient or pattern swatch dragged from the Swatches panel onto the list is added).
@@ -12320,6 +12321,37 @@ of its kind), just before or after that item in the order its kind is listed and
 group headers in the panel runs these. An item is in one group at most; `library.get` lists the groups as `groups:
 [{name, items: [{kind: "color"|"colorTheme"|"gradient"|"pattern"|"charStyle"|"paraStyle"|"text"|"graphic", item}]}]` (a graphic by its id), and each kind's
 items in the order the panel shows them.
+
+`library.copyItems {library?, items: [{kind, item}], to}` copies items to the library `to` (an id or a name), and
+`library.moveItems` with the same params moves them there: they leave the library they were in, and its groups. In `to`
+the added items follow its items of their kinds, in no group. An item `to` has already, of the same kind, name and
+contents, is not added again (`existing: true`) and keeps its place and group; the names of a color theme's colors are
+part of its contents. A name another item of its kind has there gets a number (`Blue 2`), and a graphic
+whose id is taken there gets another. When `to` has an item under such a numbered name with the same contents, that one
+is reused too (`existing: true`), unless another of `items` is that one: two of `items` never become one item. An item that `items` names twice, such as a
+graphic by its id and by its name, goes once. The file of `to` is written also when `to` has every item already.
+A library file and the symbolic links to it in the library folder are one library, under the name of the file, and
+`library.delete` deletes those links with it. Both
+commands return `{library, to, items: [{kind, item, name, existing}]}` with each item's key and name in `to`. An unknown item or library, and `to` being the library the items are in, are errors that
+change neither library; so is a library file that can't be written, except for a move as follows. When the file of the
+library the items leave can't be written and taking the new items out of `to` fails too, both libraries keep them. Where
+a folder refuses the replacement file, the library file is overwritten in place, and an overwrite that is cut short
+leaves that file damaged: the error names the copies of the new content and, unless the file was new or empty, of the
+file as it was, the session keeps the library as it was, and its next change writes the file whole again. A move whose
+first library's file is damaged this way leaves the items in both libraries. A library file that is written whole but
+whose folder can't be flushed counts as saved, except that a move doesn't take the items out of their library before the
+file of `to` is flushed: when its folder can't be, the error says that the items were not moved, the file they are in is
+not written and the new items are taken out of `to` again. If that fails too, both libraries keep them. In both cases
+that is what the session holds: `library.get` with `to` as `library` shows whether `to` kept the items there, and does
+not read its file, which the failed second save can leave damaged. The error then names the copies to restore the file
+from. Like the other library edits, they are not document undo steps. `library.removeItem` and `library.moveItem` take several items too, as `items: [{kind, item}]` in place of `kind`
+and `item`; with `before` or `after` those are of one kind and land next to each other in the order given. In the
+panel, Shift-click and Ctrl/Cmd-click select several items without using them, and a right-click on one of them offers
+Copy To and Move To (submenus of the other libraries), Move to Group and Delete for the whole selection; the first two
+are in the menu of a single item too
+([help page](https://helpx.adobe.com/illustrator/desktop/get-started/learn-the-basics/create-and-manage-creative-cloud-libraries.html)).
+Dragging a selected item in the panel moves the selected items of its list with it; dropped on the canvas, only the
+grabbed graphic or text item is placed.
 
 `library.export {library?, path?}` writes a library (its colours, color themes, gradients, patterns, styles, text items, graphics with their art
 and thumbnails, and its groups) as a `.vclibrary` file, the JSON the library folder keeps (without `path`: `{data}`, the file's text).
@@ -13005,6 +13037,13 @@ pasting inside that source. The last original shape of a Shaper Group that is th
 `shaper.releaseSource`; `object.transform` with `releaseOutside` then moves that shape, leaves it in the group and
 gives the reason in the reply's `warning`. A source has the name of one of the Repeater's areas, and positive width and height measured along the Repeater's own axes. A Repeater that keeps a source
 for any of its areas, or had none before the command, does not refuse it.
+Taking that source apart is refused in the same way when nothing left in its place is a source: `object.ungroup`,
+`addon.cleanup.deepUngroup`, `symbol.breakLink`, `symbol.delete` when it expands the instances,
+`addon.type.releasePath`, `livePaint.expand`, `imageTrace.expand`, `shaper.expand`, and the release commands of
+compound paths, clipping masks, compound shapes, repeats, envelopes, Live Paint, Image Trace, Intertwine and Shaper
+Groups. So are `addon.arrange.replace` and `symbol.replace` when what takes the source's place has another name.
+`addon.cleanup.check` and `addon.cleanup.fix` leave out a needless group, clip group or compound path that the Repeater
+places by name, unless what is left has that name. Deleting the source is allowed, and the Repeater then draws no copies.
 While a script or a plug-in that calls commands is running, `object.repeater.geometry.copy` from outside the run is
 refused, as the `clipboard.import*` commands are. When a `command.batch` fails, the copied geometry, the styles and
 the presets go back to what they were before the batch.
@@ -14310,6 +14349,20 @@ line between its anchors, on the same side and at the same length, and the point
 as the point moved by `dx`, `dy` does; a segment whose anchors coincide bends as it does without `perpendicular`.
 With `keepAngles: true` (default: the `reshapeKeepsHandleAngles` preference; `perpendicular` wins over it) both
 handles keep their directions and only change length, as that preference describes.
+`with: [{id, subpath?, segment, reversed?}]` bends other segments the same way in the same undo step, those with
+`reversed: true` at `1 - t`; a segment listed twice bends once. A `with` that is not an array of objects, or that names
+a path or segment that is not there or a path that is locked or hidden, is refused and nothing changes; `with: null` is
+the same as no `with`. A bend that would take a listed path past the canvas limit is refused too. `path.moveAnchors`
+takes `with: [{id, anchors: [[subpath, anchor], ...]}]`: anchors of other paths that move with the selection and are
+selected with it afterwards, in the same undo step; a move by 0, 0 selects nothing. It is refused in the same way. A path locked or hidden during a
+drag stays, and the drag goes on without it. `object.nudge` takes the same `with` while anchors or segments are
+direct-selected, and refuses it otherwise; a path in it that has a selected curved segment keeps its segments selected,
+and that segment bends, or moves when both its ends are listed. `path.insertAnchor` takes
+`with: [{id, subpath?, segment, reversed?}]`, segments that get an anchor at `t` too (at `1 - t` with `reversed: true`),
+each once, in the same undo step. With `selectAnchor: true`, or when the path `id` was not selected, the new anchors of
+the listed paths are direct-selected with its own. Otherwise every path keeps its own selection: a new anchor is selected
+only where the segment it splits was. `path.editSegment` deletes or
+straightens the segments its `with` lists too.
 `path.reshapeSegment` refuses a delta of 1e9 pt or longer ("invalid delta"), as `object.blend.spine.reshapeSegment`
 does. `path.convertAnchor` (its `x`, `y`) and `path.freehand` (each of its `points`) refuse a point whose x or y is
 1e9 pt or more in size ("x and y must be finite"). The canvas check after an edit measures a segment of a selected
@@ -14695,9 +14748,10 @@ preview, extend or redraw`, and the document does not change.
 A `pointer_gesture` with `mods: {cmd: true}` held at the press, with any tool but the selection tools (Command on
 macOS, Ctrl elsewhere), drags with the selection tool chosen last (`select_tool`), or Direct Selection with the Pen,
 Curvature and anchor tools until one is chosen; the release gives the tool back as it was, so the Pen goes on drawing
-the path it had begun while that stays selected. With Direct Selection or Group Selection, `mods.cmd` drags with the
-Selection tool (with Direct Selection and `mods.alt` held too, with Group Selection). With the Selection tool, it drags
-with Direct Selection or Group Selection, whichever was chosen last (Direct Selection until one is). That first press
+the path it had begun while that stays selected. With Direct Selection, Group Selection or Shared Points, `mods.cmd`
+drags with the Selection tool (with Direct Selection or Shared Points and `mods.alt` held too, with Group Selection).
+With the Selection tool, it drags with Direct Selection, Group Selection or Shared Points, whichever was chosen last
+(Direct Selection until one is). That first press
 arms Select Behind while `ctrlClickSelectsBehind` is on: until an event comes without `mods.cmd`, a press that lands on
 a selected object, or on an object inside one, with another object under the pointer, away from its anchors, direction
 handles, mesh points, blend spine and the bounding box's handles and rotate zones, stays with the Selection tool and
@@ -14717,12 +14771,33 @@ the restored selection.
 
 `tool.selectLastSelection` (Select Last Selection Tool, `{}`) chooses the selection tool chosen last, as Ctrl+` does on
 Windows and Linux ([the help page](https://helpx.adobe.com/illustrator/using/default-keyboard-shortcuts.html) lists the
-shortcut among those for selections). Only Selection, Direct Selection and Group Selection count: choosing Magic Wand,
-Lasso or any other tool leaves the remembered one as it was. Before any of the three is chosen it chooses the Selection
+shortcut among those for selections). Only Selection, Direct Selection, Group Selection and Shared Points count: choosing
+Magic Wand, Lasso or any other tool leaves the remembered one as it was. Before any of the four is chosen it chooses the Selection
 tool; with the remembered tool already active it keeps it, so running it again does not cycle. It returns `{tool}` and
 adds no undo step. On macOS it has no default shortcut, because the system uses Command+` to switch between an app's
 windows; Edit › Keyboard Shortcuts can assign one. The Selection tool as the first choice and the macOS default are
 VectorCraft's own rules. The headless backend and `vectorcraft-cli run` run it too.
+
+The Shared Points Tool (`sharedPoints`, VectorCraft's own, in the Direct Selection group) works as Direct Selection does
+and also picks what other shapes share. Its default shortcut is Shift+A, VectorCraft's own choice. A shortcut set that
+gives Shift+A to another command keeps it there, and the tool then has no shortcut unless the set gives it one.
+Choosing Keep Both in Keyboard Shortcuts leaves Shift+A with the tool too.
+A press on an anchor or a segment picks the anchors at the same place, or the segments with the same ends and handles, on other visible, unlocked paths too (in isolation mode, those in the isolated
+object), and a drag moves or bends them together in one undo step. Points count as shared within 0.002 pt, VectorCraft's
+own value. `mods.shift` at a click adds or removes the shared points together, and during a drag constrains it.
+A press on a point or an edge that a shape selected whole shares with one that isn't picks the point or the edge. A
+drag of the fill of a shape that isn't selected whole selects that shape and moves it alone; when it is selected whole,
+the drag moves the whole selection, the points picked on other shapes with the points that share their places included.
+The arrow keys also move the corners that a drag would take along, and with
+`doubleClickAddsAnchorPoints` on a double-click on a shared edge adds an anchor in every shape.
+`mods.alt` at a drag copies the selected shapes and leaves their neighbors where they are. A corner that touches the
+middle of another shape's edge has no point there to move with, and a drag of a direction handle moves that handle alone.
+A smooth point at the end of a bent curve turns its other handle as usual; a shape whose point there is a corner, or that
+shares only the next segment, does not follow that turn. Points picked at one place count as a single anchor for
+`showHandlesMultipleAnchors`. The drag runs `path.moveAnchors` or `path.reshapeSegment`, an arrow key `object.nudge` and
+the double-click `path.insertAnchor`, each with the other shapes' anchors or segments in `with`. `mods.shift` and
+`mods.alt` at a click straighten a shared curve in every shape, and `mods.cmd` and `mods.alt` delete a shared edge in every
+shape (`path.editSegment` with `with`).
 
 ```json
 {"name":"pointer_gesture","arguments":{"tool":"pen","events":[{"kind":"down","x":100,"y":300},{"kind":"up","x":100,"y":300},{"kind":"down","x":200,"y":300},{"kind":"drag","x":250,"y":300},{"kind":"up","x":250,"y":300}]}}
@@ -17351,7 +17426,7 @@ that holds the key keeps its value, and one without it opens with the setting of
 With Preferences › Devices › Enable Touch Gestures on, a two-finger tap on the canvas undoes and a three-finger tap
 redoes. In the Touch workspace a two-finger tap runs `tool.toggleTouchMode` (Switch Selection and Drawing Modes, `{}`,
 desktop app) instead and undoes nothing ([the help page](https://helpx.adobe.com/illustrator/desktop/get-started/learn-the-basics/touch-workspace-in-illustrator.html)).
-From the Selection, Direct Selection, Group Selection, Magic Wand, Lasso or Perspective Selection tool it chooses the
+From the Selection, Direct Selection, Group Selection, Shared Points, Magic Wand, Lasso or Perspective Selection tool it chooses the
 drawing tool chosen last in the window, or the Pencil tool when none has been chosen yet; from any other tool it
 chooses the Selection tool, and the tool left becomes the drawing tool unless it is the Hand, Rotate View, Zoom or Print
 Tiling tool. It returns `{tool}` and adds no undo step. When the tool cannot be chosen it returns the error, the tool

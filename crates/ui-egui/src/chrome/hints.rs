@@ -64,6 +64,18 @@ fn hint_for(tool: &str) -> Option<&'static [(&'static str, bool)]> {
             ("Shift+Click", true),
             (" to add", false),
         ],
+        vectorcraft_tools::shared::ID => &[
+            ("Click", true),
+            (" a point or edge to select it in every shape that shares it  |  ", false),
+            ("Drag", true),
+            (" to move or bend them together  |  ", false),
+            ("Shift+Click", true),
+            (" to add or remove  |  ", false),
+            ("Shift+Drag", true),
+            (" to constrain  |  ", false),
+            ("Alt+Drag", true),
+            (" to copy the shape alone", false),
+        ],
         vectorcraft_tools::select_by_path::ID => &[
             ("Drag", true),
             (" across objects to select  |  ", false),

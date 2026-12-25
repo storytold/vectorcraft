@@ -1928,7 +1928,8 @@ fn text_styles(what: &str, data: &str) -> Result<(), TestCaseError> {
 /// Libraries panel library file `data` imported, then each kind's first item used on the rich
 /// document, moved into its first group and next to its kind's last item, two color themes added
 /// to the swatches, a colour and the selection added into that group next to the first ones, the
-/// group moved and deleted and the library exported (#926).
+/// group moved and deleted, the library exported (#926), and all its items copied and moved to
+/// other libraries.
 fn libraries(what: &str, data: &str) -> Result<(), TestCaseError> {
     survive_library(what, "library.import", data, |s, r| {
         let lib = r["id"].clone();
@@ -1977,6 +1978,28 @@ fn libraries(what: &str, data: &str) -> Result<(), TestCaseError> {
             let _ = no_panic(s.execute("library.deleteGroup", &json!({"library": lib, "group": g["name"]})));
         }
         let _ = no_panic(s.execute("library.export", &json!({"library": lib})));
+        // Every item copied to another library, twice, then moved to a third one and deleted there.
+        let items = [
+            ("graphics", "graphic", "id"),
+            ("colors", "color", "name"),
+            ("colorThemes", "colorTheme", "name"),
+            ("gradients", "gradient", "name"),
+            ("patterns", "pattern", "name"),
+            ("charStyles", "charStyle", "name"),
+            ("paraStyles", "paraStyle", "name"),
+        ];
+        let items: Vec<Value> = items
+            .into_iter()
+            .flat_map(|(list, kind, key)| got[list].as_array().into_iter().flatten().map(move |v| json!({"kind": kind, "item": v[key]})))
+            .collect();
+        let mut made = [Value::Null, Value::Null];
+        for made in &mut made {
+            *made = s.execute("library.create", &json!({"name": "To"})).map(|r| r["id"].clone()).unwrap_or_default();
+        }
+        for (command, to) in [("library.copyItems", 0), ("library.copyItems", 0), ("library.moveItems", 1)] {
+            let _ = no_panic(s.execute(command, &json!({"library": lib, "items": items, "to": made[to]})));
+        }
+        let _ = no_panic(s.execute("library.removeItem", &json!({"library": made[1], "items": items})));
     })
 }
 

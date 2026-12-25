@@ -346,7 +346,7 @@ pub struct VectorcraftApp {
     /// The bindings the active shortcut set changes, as the key stage takes them: rebuilt from
     /// [`UiState::shortcut_sets`] when the set changes.
     pub(crate) shortcut_overrides: Arc<craft::keymap::Overrides>,
-    /// The set Keyboard Shortcuts last migrated its Zoom In primary for, so a repaint does not repeat it.
+    /// The set Keyboard Shortcuts last migrated to the newer defaults, so a repaint does not repeat it.
     pub(crate) shortcuts_pinned: Option<String>,
     /// Messages waiting for the dialog that shows them.
     pub(crate) told: dialogs::host::Told,

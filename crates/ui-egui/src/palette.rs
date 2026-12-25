@@ -1698,6 +1698,14 @@ mod tests {
         assert!(window.app.ui.command_uses.is_empty(), "a failed run is not counted");
     }
 
+    /// The Shared Points tool, hidden in the Direct Selection group, is found by its name and chosen.
+    #[test]
+    fn the_shared_points_tool_is_found_by_its_name() {
+        let mut window = Window::on(Session::new());
+        window.pick_typed("shared points", 0);
+        assert_eq!(window.app.session.tool_id(), "sharedPoints");
+    }
+
     /// A pick that opens a dialog is recorded in the recent picks when the dialog opens, so it
     /// stays there when the dialog is canceled.
     #[test]

@@ -3,6 +3,8 @@
 
 /// The Selection and Direct Selection arrows' fill, painted black or white under their outline.
 pub const DC_ARROW_FILL: &[u8] = include_bytes!("../../../assets/icons/dc-arrow-fill.svg");
+/// The fill of the arrow in `dc-shared-points`.
+pub const DC_SHARED_POINTS_FILL: &[u8] = include_bytes!("../../../assets/icons/dc-shared-points-fill.svg");
 
 /// VectorCraft's own `dc-*` icons, drawn with 1.5-unit strokes in a 24-unit view box.
 pub static ICONS: &[(&str, &[u8])] = &[
@@ -210,6 +212,7 @@ pub static ICONS: &[(&str, &[u8])] = &[
     ("dc-shape-builder-classic", include_bytes!("../../../assets/icons/dc-shape-builder-classic.svg")),
     ("dc-shaper", include_bytes!("../../../assets/icons/dc-shaper.svg")),
     ("dc-shared-edge", include_bytes!("../../../assets/icons/dc-shared-edge.svg")),
+    ("dc-shared-points", include_bytes!("../../../assets/icons/dc-shared-points.svg")),
     ("dc-shear", include_bytes!("../../../assets/icons/dc-shear.svg")),
     ("dc-slice", include_bytes!("../../../assets/icons/dc-slice.svg")),
     ("dc-slice-select", include_bytes!("../../../assets/icons/dc-slice-select.svg")),

@@ -2057,6 +2057,7 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert!(error.to_string().contains("The file was written to"), "{error}");
         assert!(!read_only_location(&error), "the file was already replaced: {error}");
+        assert!(put_in_place(&error) && !overwrite_cut_short(&error), "{error:?}");
         assert_eq!(std::fs::read(&path).unwrap(), b"new");
         assert!(leftovers(&directory, "doc.vectorcraft").is_empty());
         write_atomic(&path, b"retried").unwrap();
@@ -2316,7 +2317,7 @@ mod tests {
         REFUSE_FULL_SYNC.with(|c| c.set(false));
         PLAIN_FSYNC_FAILS.with(|c| c.set(None));
         let e = r.unwrap_err();
-        assert!(!overwrite_cut_short(&e), "{e:?}");
+        assert!(!overwrite_cut_short(&e) && !put_in_place(&e), "{e:?}");
         let message = e.to_string();
         let left = leftovers(&d, "doc.vectorcraft");
         let [tmp] = left.as_slice() else { panic!("one temporary file: {left:?}") };

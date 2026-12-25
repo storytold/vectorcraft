@@ -1599,27 +1599,22 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     let options = options();
     let sets = &mut app.ui.shortcut_sets;
     // A set selected here is used directly (`Profiles::active_overrides`), not through `use_active_set`: pin its
-    // Zoom In once when the set is shown or selected, and say when the set is too full to take the entry.
+    // newer defaults once when the set is shown or selected, and say when the set is too full to take an entry.
     let active = sets.active_name(&BUILTINS).to_string();
     if app.shortcuts_pinned.as_deref() != Some(active.as_str()) {
         let mut pinned = sets.active_overrides(&BUILTINS).clone();
-        match pin_zoom(&mut pinned, &snapshot()) {
-            stored::ZoomPin::Added => {
-                let live = pinned.clone();
-                match sets.store(pinned, &BUILTINS, CUSTOM) {
-                    // The picker loaded the unpinned set into the dialog's keymap: both it and the key stage take the
-                    // migrated bindings now, so OK cannot store the old ones back.
-                    Ok(_) => {
-                        keymap.set_overrides(live.clone());
-                        app.shortcut_overrides = Arc::new(live);
-                    }
-                    Err(e) => state.show_error(e.to_string()),
-                }
+        let (added, full) = pin_new_defaults(&mut pinned, &snapshot());
+        if added {
+            // The picker loaded the unpinned set into the dialog's keymap: both it and the key stage take the
+            // migrated bindings now, so OK cannot store the old ones back.
+            keymap.set_overrides(pinned.clone());
+            app.shortcut_overrides = Arc::new(pinned.clone());
+            if let Err(e) = sets.store(pinned, &BUILTINS, CUSTOM) {
+                state.show_error(e.to_string());
             }
-            stored::ZoomPin::Full => state.show_error(crate::i18n::msg(
-                "the shortcut set is full: Zoom In's Cmd+= could not be added, so it still shares Cmd+Shift+= with the saved command",
-            )),
-            stored::ZoomPin::Nothing => {}
+        }
+        if let Some(full) = full {
+            state.show_error(crate::i18n::msg(full));
         }
         app.shortcuts_pinned = Some(active);
     }
@@ -1647,6 +1642,13 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     });
     read_keyed_value_commands(keymap);
     let outcome = with_env(ui, |env| env.words = words, |ui| dialog(keymap, sets, hold, &options).show(ui, state)).outcome;
+    // Keep Both of a newer default is written into the set. A set chosen or imported in this pass is pinned in the next.
+    if matches!(outcome, Some(Outcome::Changed))
+        && app.shortcuts_pinned.as_deref() == Some(sets.active_name(&BUILTINS))
+        && let Some(kept) = keep_new_defaults(&app.shortcut_overrides, keymap.overrides(), &snapshot())
+    {
+        keymap.set_overrides(kept);
+    }
     // A shortcut taken away or a set chosen in this pass changes the table's rows in the next.
     if read_keyed_value_commands(keymap) {
         ui.ctx().request_repaint();
@@ -1827,8 +1829,9 @@ fn editing_keymap(app: &VectorcraftApp) -> Result<Keymap, String> {
 /// Saves `keymap`'s overrides to the set in use (an edit of a built-in set becomes a set of the
 /// user's, named after [`CUSTOM`]) and hands them to the key stage.
 fn keep(app: &mut VectorcraftApp, keymap: &Keymap) -> Result<(), String> {
-    app.ui.shortcut_sets.store(keymap.overrides().clone(), &BUILTINS, CUSTOM).map_err(|e| e.to_string())?;
-    app.shortcut_overrides = Arc::new(keymap.overrides().clone());
+    let edited = keep_new_defaults(&app.shortcut_overrides, keymap.overrides(), &snapshot()).unwrap_or_else(|| keymap.overrides().clone());
+    app.ui.shortcut_sets.store(edited.clone(), &BUILTINS, CUSTOM).map_err(|e| e.to_string())?;
+    app.shortcut_overrides = Arc::new(edited);
     Ok(())
 }
 
@@ -1844,27 +1847,52 @@ fn competes(command: &CommandRef, defs: &[CommandDef]) -> bool {
         || defs.iter().find(|d| d.command.key() == command.key()).is_some_and(|d| d.scope.is_app())
 }
 
-/// Pins Zoom In's primary shortcut in `overrides` with the app's command scopes ([`competes`]).
-fn pin_zoom(overrides: &mut Overrides, snapshot: &Snapshot) -> stored::ZoomPin {
+/// Pins Zoom In and the Shared Points tool in `overrides` where the set gives their newer default shortcut to another
+/// command, with the app's command scopes ([`competes`]). Returns whether it added an entry, and what to say when the
+/// set was too full for one.
+fn pin_new_defaults(overrides: &mut Overrides, snapshot: &Snapshot) -> (bool, Option<&'static str>) {
     let p = crate::keymap::platform();
     let defs = crate::keymap::catalog_defs(p, snapshot);
-    stored::pin_zoom_primary(overrides, p, &|key| CommandRef::parse_key(key).is_some_and(|command| competes(&command, &defs)))
+    let is_app = |key: &str| CommandRef::parse_key(key).is_some_and(|command| competes(&command, &defs));
+    let zoom = stored::pin_zoom_primary(overrides, p, &is_app);
+    let shared_points = stored::pin_shared_points(overrides, p, &is_app);
+    let full = if zoom == stored::DefaultPin::Full {
+        Some("the shortcut set is full: Zoom In's Cmd+= could not be added, so it still shares Cmd+Shift+= with the saved command")
+    } else if shared_points == stored::DefaultPin::Full {
+        Some(
+            "the shortcut set is full: the Shared Points tool could not be left without a shortcut, so it still shares Shift+A with the saved command",
+        )
+    } else {
+        None
+    };
+    (zoom == stored::DefaultPin::Added || shared_points == stored::DefaultPin::Added, full)
+}
+
+/// The set `edited` from `before`, with entries for the newer defaults it shares with another command (Keep Both), so
+/// [`pin_new_defaults`] does not take it for a set saved before those defaults. `None` when it needs none.
+fn keep_new_defaults(before: &Overrides, edited: &Overrides, snapshot: &Snapshot) -> Option<Overrides> {
+    let p = crate::keymap::platform();
+    let defs = crate::keymap::catalog_defs(p, snapshot);
+    let is_app = |key: &str| CommandRef::parse_key(key).is_some_and(|command| competes(&command, &defs));
+    let mut kept = edited.clone();
+    stored::keep_shared_defaults(before, &mut kept, p, &is_app).then_some(kept)
 }
 
 /// Hands the set in use to the key stage, each Effect menu item's shortcut under the command its
-/// item runs now. A set saved before Zoom In gained Cmd+Shift+= is migrated here, with the app's
-/// command scopes: this runs for the active set at startup and for each set selected later.
-pub(crate) fn use_active_set(app: &mut VectorcraftApp) -> stored::ZoomPin {
+/// item runs now. A set saved before Zoom In gained Cmd+Shift+= or the Shared Points tool had Shift+A is migrated
+/// here, with the app's command scopes: this runs for the active set at startup and for each set selected later.
+/// Returns what the status bar says when the set was too full to migrate.
+pub(crate) fn use_active_set(app: &mut VectorcraftApp) -> Option<&'static str> {
     let active = app.ui.shortcut_sets.active_overrides(&BUILTINS);
     let mut overrides = active.clone();
     drop_clicks(&mut overrides, crate::keymap::platform());
     let snapshot = snapshot();
-    let pin = pin_zoom(&mut overrides, &snapshot);
-    if pin == stored::ZoomPin::Full {
-        app.status("the shortcut set is full: Zoom In's Cmd+= could not be added, so it still shares Cmd+Shift+= with the saved command");
+    let (_, full) = pin_new_defaults(&mut overrides, &snapshot);
+    if let Some(full) = full {
+        app.status(full);
     }
     app.shortcut_overrides = Arc::new(crate::keymap::overrides_in_use(&overrides, &snapshot.effects));
-    pin
+    full
 }
 
 /// Whether the binding text `text` is on a mouse button.
@@ -2389,10 +2417,10 @@ fn import_set(app: &mut VectorcraftApp, v: &Value) -> Result<Value, String> {
     refuse_clicks(&text)?;
     let name = app.ui.shortcut_sets.import(&text, &BUILTINS).map_err(|e| e.to_string())?;
     clean_saved_sets(&mut app.ui.shortcut_sets);
-    let pin = use_active_set(app);
+    let full = use_active_set(app);
     let mut out = json!({"set": name, "overrides": app.shortcut_overrides.len()});
-    if pin == stored::ZoomPin::Full {
-        out["warning"] = json!("the shortcut set is full: Zoom In's Cmd+= could not be added, so it still shares Cmd+Shift+= with the saved command");
+    if let Some(full) = full {
+        out["warning"] = json!(full);
     }
     Ok(out)
 }
@@ -3347,6 +3375,80 @@ mod tests {
         assert_eq!(app.shortcut_overrides.get("view.zoomIn"), Some(&["Cmd+=".to_string()][..]));
         assert_eq!(app.shortcut_overrides.get("view.fitAll"), Some(&["Cmd+Shift+=".to_string()][..]));
         assert_eq!(app.shortcut_overrides.get("type.superscript").map(<[String]>::len), Some(0), "Superscript stays without a shortcut");
+    }
+
+    /// Keyboard Shortcuts and the exported lists show Shift+A as the Shared Points tool's own shortcut, and another
+    /// tool takes it only with `force`.
+    #[test]
+    fn the_shared_points_tool_has_shift_a() {
+        let (mut app, _ctx) = app();
+        let shared = row(&mut app, "tool:sharedPoints").unwrap();
+        assert_eq!((shared["shortcut"].clone(), shared["default"].as_str()), (json!(spelled("Shift+A")), Some("Shift+A")));
+        let name = shown_name(&entry("tool:sharedPoints").expect("the Shared Points tool"));
+        let tools = with_steady_plugins(|| export_sections(&keymap_with(Overrides::new()))).swap_remove(0);
+        let shown = parse_chord("Shift+A").unwrap().display(crate::keymap::platform());
+        assert!(tools.rows.iter().any(|r| r.name == name && r.shortcut == shown), "{:?}", tools.rows);
+        assert!(app.run("shortcuts.set", json!({"id": "tool:pen", "shortcut": "Shift+A"})).is_err());
+        let taken = app.run("shortcuts.set", json!({"id": "tool:pen", "shortcut": "Shift+A", "force": true})).unwrap();
+        assert_eq!(taken["removedFrom"], json!(["tool:sharedPoints"]));
+    }
+
+    /// A set saved before the Shared Points tool had Shift+A keeps the key where it gave it, when the set is used and
+    /// when Keyboard Shortcuts shows it, and the tool has no shortcut there. A key the set gives the tool stays.
+    #[test]
+    fn a_saved_set_keeps_its_shift_a_from_the_shared_points_tool() {
+        for (own, want) in [(None, Value::Null), (Some("Shift+9"), json!(spelled("Shift+9")))] {
+            let mut entries = json!({"tool:pen": "Shift+A"});
+            if let Some(own) = own {
+                entries["tool:sharedPoints"] = json!(own);
+            }
+            let (mut app, ctx) = app();
+            app.ui.shortcut_sets.save_as("Mine", overrides(entries), &BUILTINS).unwrap();
+            assert_eq!(use_active_set(&mut app), None);
+            assert_eq!(row(&mut app, "tool:pen").unwrap()["shortcut"], spelled("Shift+A"), "{own:?}");
+            assert_eq!(row(&mut app, "tool:sharedPoints").unwrap()["shortcut"], want, "{own:?}");
+            assert_eq!(app.run("shortcuts.conflicts", json!({})).unwrap(), json!([]), "{own:?}");
+            // The dialog starts from the keymap of the window's last frame.
+            crate::tests::synthetic::key_frame(&mut app, &ctx, vec![]);
+            open(&mut app);
+            dialog_pass(&mut app, &ctx);
+            let keymap = app.shortcuts_dialog.as_ref().and_then(|d| d.keymap.as_ref()).expect("the dialog's keymap");
+            assert_eq!(keymap.holder(&parse_chord("Shift+A").unwrap()), Some(command_of("tool:pen")), "{own:?}");
+            let saved = app.ui.shortcut_sets.active_overrides(&BUILTINS).get("tool:sharedPoints").map(<[String]>::to_vec);
+            assert_eq!(saved, Some(own.map(str::to_string).into_iter().collect()), "{own:?}: the dialog's set");
+        }
+    }
+
+    /// Keep Both in Keyboard Shortcuts leaves Shift+A with the Shared Points tool and the other command, and the saved
+    /// set still has both when it is used again, also after the tool is set to its default.
+    #[test]
+    fn keep_both_leaves_shift_a_with_the_shared_points_tool_too() {
+        let (mut app, ctx) = app();
+        open(&mut app);
+        dialog_pass(&mut app, &ctx);
+        let keep = options().with(|o| o.conflicts = craft::menu::shortcuts::ConflictMode::Keep);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let open = app.shortcuts_dialog.as_mut().unwrap();
+            let keymap = open.keymap.as_mut().unwrap();
+            for (field, value) in [("command", json!("view.grid")), ("pressed", json!("Shift+A")), ("assign", json!(true))] {
+                let dialog = dialog(keymap, &mut app.ui.shortcut_sets, &mut open.hold, &keep);
+                dialog.set_json_field(ui, &mut open.state, field, &value).unwrap();
+            }
+        });
+        out.textures_delta.clear();
+        dialog_pass(&mut app, &ctx);
+        let edited = app.shortcuts_dialog.take().and_then(|open| open.keymap).unwrap().overrides().clone();
+        app.ui.shortcut_sets.store(edited, &BUILTINS, CUSTOM).unwrap();
+        for reset in [false, true] {
+            if reset {
+                app.run("shortcuts.set", json!({"id": "tool:sharedPoints", "shortcut": null})).unwrap();
+            }
+            use_active_set(&mut app);
+            let bindings = editing_keymap(&app).unwrap();
+            for key in ["view.grid", "tool:sharedPoints"] {
+                assert!(bindings.bindings(&command_of(key)).contains(&Binding::parse("Shift+A").unwrap()), "{key} has Shift+A, reset: {reset}");
+            }
+        }
     }
 
     /// Cut, Copy and Paste take F2, F3 and F4 back, with their defaults, once the command that had

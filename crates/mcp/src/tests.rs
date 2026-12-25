@@ -1731,6 +1731,91 @@ fn remote_call_reports_nothing_sent_when_reconnect_is_refused() {
     drop(held);
 }
 
+/// The app takes the new connection and answers nothing (it is suspended): a canceled call stops
+/// waiting for the sign-in, and one that isn't canceled stops when its time is up. Its request is
+/// not sent, also when the app answers the sign-in later: the next call goes out on that connection,
+/// or on a new one when the app closes it instead.
+#[test]
+fn a_remote_call_stops_waiting_for_a_sign_in_the_app_does_not_answer() {
+    use vectorcraft_engine::cancel::{self, CancelToken};
+    for (canceled, app_closes) in [(true, false), (false, false), (true, true)] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (mut remote, old_connection) = signed_in(&listener);
+        drop(old_connection);
+        wait_until_unusable(&remote);
+        if !canceled {
+            remote.set_sign_in_timeout(std::time::Duration::ZERO);
+        }
+        let token = CancelToken::new();
+        let raise = token.clone();
+        let (returned, call_ended) = std::sync::mpsc::channel::<()>();
+        let app = std::thread::spawn(move || {
+            let accept = || {
+                let (stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(WAIT)).unwrap();
+                (BufReader::new(stream.try_clone().unwrap()), stream)
+            };
+            let (mut reader, mut stream) = accept();
+            reader.fill_buf().unwrap();
+            if canceled {
+                raise.cancel();
+            }
+            let ended = call_ended.recv_timeout(WAIT);
+            if app_closes {
+                drop((reader, stream));
+                (reader, stream) = accept();
+            }
+            accept_sign_in(&mut reader, &stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let request: Value = serde_json::from_str(&line).unwrap();
+            writeln!(&stream, "{}", json!({"id": request["id"], "ok": true, "result": 7})).unwrap();
+            (ended, request["method"].clone())
+        });
+        let call = json!({"command": "shape.rectangle", "params": {}});
+        let error = cancel::scope(&token, None, || remote.call("engine.execute", call)).unwrap_err();
+        returned.send(()).ok();
+        let why = if canceled { "canceled" } else { "did not answer the sign-in in time" };
+        let case = format!("canceled: {canceled}, the app closes: {app_closes}");
+        assert!(error.contains(why) && error.contains("nothing was sent"), "{case}: {error}");
+        remote.set_sign_in_timeout(WAIT);
+        let next = cancel::scope(&CancelToken::new(), None, || remote.call("document.inspect", json!({})));
+        assert_eq!(next, Ok(json!(7)), "{case}");
+        assert_eq!(app.join().unwrap(), (Ok(()), json!("document.inspect")), "{case}");
+    }
+}
+
+/// A canceled call opens no new connection, except the one that closes an atomic batch's undo group.
+#[test]
+fn a_canceled_remote_call_reconnects_only_to_close_an_undo_group() {
+    use vectorcraft_engine::cancel::{self, CancelToken};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let (mut remote, old_connection) = signed_in(&listener);
+    drop(old_connection);
+    wait_until_unusable(&remote);
+    let token = CancelToken::new();
+    token.cancel();
+    let error = cancel::scope(&token, None, || remote.call("engine.execute", json!({"command": "shape.rectangle"}))).unwrap_err();
+    assert!(error.contains("canceled") && error.contains("nothing was sent"), "{error}");
+    // Nor in place of an earlier sign-in that failed while the call waited for it.
+    let started = cancel::scope(&token, None, || remote.start_sign_in());
+    assert_eq!(started.err().as_deref(), Some(crate::agents::SIGN_IN_CANCELED));
+
+    let app = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(WAIT)).unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        accept_sign_in(&mut reader, &stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()["params"]["command"].clone()
+    });
+    // This one also has longer to sign in than other calls. Canceled, it doesn't wait for the reply.
+    remote.set_sign_in_timeout(std::time::Duration::ZERO);
+    let _ = cancel::scope(&token, None, || remote.call("engine.execute", json!({"command": "edit.undoGroup.end", "params": {}})));
+    assert_eq!(app.join().unwrap(), "edit.undoGroup.end");
+}
+
 #[test]
 fn headless_backend_methods() {
     let mut h = Headless::new();

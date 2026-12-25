@@ -695,7 +695,7 @@ impl Session {
 
     /// Record `key: value` in the running top-level command's journal entry (or its interaction's
     /// preview, or its step in a batch) unless its params give `key`. A null gives nothing, and
-    /// noted `defaultsOnly`, `editing`, and `commands` replace the params' own values.
+    /// noted `defaultsOnly`, `editing`, `commands` and `with` replace the params' own values.
     pub fn note_journal(&mut self, key: &str, value: Value) {
         if self.depth == self.note_depth {
             self.journal_note.insert(key.to_string(), value);
@@ -872,7 +872,8 @@ impl Session {
             // noted value is the one the command resolved. A noted `defaultsOnly` wins too: the
             // Live Paint Bucket kept the command to the defaults although the params gave `false`.
             // So do a noted `editing` (the text frame Select All selected) and `commands`
-            // (the steps a batch preview or shape trail ran, with their resolved params).
+            // (the steps a batch preview or shape trail ran, with their resolved params), and `with`
+            // (the paths a drag took along, without those locked or hidden during it).
             // A noted `keep` replaces the given one whole: a patch beneath a drag adds to it what
             // the drag changed.
             // An object noted for an object the params give (`effect.apply`'s `params`) is merged
@@ -890,7 +891,7 @@ impl Session {
                         }
                         continue;
                     }
-                    if (!v.is_null() && !matches!(k.as_str(), "defaultsOnly" | "editing" | "commands")) || !note.contains_key(k) {
+                    if (!v.is_null() && !matches!(k.as_str(), "defaultsOnly" | "editing" | "commands" | "with")) || !note.contains_key(k) {
                         note.insert(k.clone(), v.clone());
                     }
                 }

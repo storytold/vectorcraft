@@ -864,12 +864,21 @@ pub(in super::super) fn replace_with_pieces(d: &mut Document, cut: &mut Beside, 
     Ok(ids)
 }
 
+/// Whether object `id` is the clipping path of a clip group (its first child).
+fn clips_its_group(d: &Document, id: NodeId) -> bool {
+    d.position(id).is_some_and(|(parent, i, _)| i == 0 && parent.and_then(|p| d.node(p)).is_some_and(|p| p.clips()))
+}
+
+/// Whether [`replace_cut_pieces`] keeps the pieces of object `id` in one path.
+pub(in super::super) fn keeps_pieces_in_one_path(d: &Document, id: NodeId) -> bool {
+    clips_its_group(d, id) || is_blend_key(d, id)
+}
+
 /// [`replace_with_pieces`] for the tools that also cut a clip group's clipping path (its first
 /// child): the clipping path keeps the contours of every piece in its own slot, and an empty mask
 /// stays there too, so the clipped art never becomes the mask. Other targets become the pieces.
 pub(in super::super) fn replace_cut_pieces(d: &mut Document, cut: &mut Beside, id: NodeId, pieces: Vec<PathData>) -> Result<Vec<NodeId>> {
-    let clipping_path = d.position(id).is_some_and(|(parent, i, _)| i == 0 && parent.and_then(|p| d.node(p)).is_some_and(|p| p.clips()));
-    if !clipping_path {
+    if !clips_its_group(d, id) {
         return replace_with_pieces(d, cut, id, pieces);
     }
     set_geometry(d, id, PathData::new(pieces.into_iter().flat_map(|p| p.subpaths).collect()))?;

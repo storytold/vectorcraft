@@ -15,6 +15,21 @@ pub enum Cursor {
     ReshapeSegment,
     /// The Group Selection tool, and Direct Selection with Alt held: the white arrow with a plus.
     GroupSelection,
+    /// The Shared Points tool at rest: the white arrow with a point where two outlines meet.
+    SharedPoints,
+    /// The Shared Points tool over an anchor of a path that isn't selected: the white arrow with a
+    /// hollow square where two outlines meet.
+    SharedPointsAnchor,
+    /// The Shared Points tool over an anchor of a selected path: the white arrow with a filled
+    /// square where two outlines meet.
+    SharedPointsAnchorSelected,
+    /// The Shared Points tool over a segment a drag reshapes: the white arrow with one curve that
+    /// two outlines share.
+    SharedPointsSegment,
+    /// The Shared Points tool dragging a point or a segment: the black arrow with the shared point.
+    SharedPointsMove,
+    /// Alt-dragging a copy with the Shared Points tool: a double arrowhead with the shared point.
+    SharedPointsCopy,
     /// The Select by Path tool: a hollow arrow with a curved selection path.
     SelectByPath,
     /// Alt-dragging a copy with the Selection or Direct Selection tool: a double arrowhead.

@@ -259,6 +259,28 @@ impl OpenGroups {
     }
 }
 
+/// A clip group whose art is on layers that don't all show alike ([`Builder::note_mixed`]).
+pub(super) struct MixedClip {
+    /// The group each object in it was drawn in.
+    pub(super) drawn: Vec<Option<usize>>,
+    /// How many such clip groups are nested in it.
+    pub(super) depth: usize,
+}
+
+/// Where the art of a layer shows, the most first.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Shows {
+    /// On screen and in prints.
+    Printed,
+    /// On screen: the layer doesn't print.
+    OnScreen,
+    /// The layer is hidden.
+    Nowhere,
+}
+
+/// How many more ways to show than one there are ([`Shows`]).
+pub(super) const MORE_WAYS_TO_SHOW: usize = 2;
+
 /// A dissolving frame's `children`, each with the group it was drawn in (`groups`, else the
 /// `group` of [`Builder::shown_group`]).
 pub(super) fn grouped(
@@ -758,6 +780,9 @@ pub(super) struct Builder<'p> {
     /// The marked-content sequences open: the group each marks, and the innermost group marked
     /// at or around it (kept per level, so art drawn deep in sequences finds its group at once).
     pub(super) marked: Vec<(Option<usize>, Option<usize>)>,
+    /// The clip groups with art on layers that don't all show alike ([`Shows`]), until they reach the
+    /// page ([`Builder::split_mixed`]).
+    pub(super) mixed: HashMap<NodeId, MixedClip>,
     pub(super) nested: u32,
     /// The active resource scope for diagnostics while importing nested artwork.
     pub(super) image_scope: Option<ImageScope>,

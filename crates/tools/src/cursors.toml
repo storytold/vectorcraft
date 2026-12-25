@@ -88,6 +88,51 @@ hotspot = "The arrow's tip."
 look = "ArrowHollow with a plus badge."
 
 [[cursor]]
+id = "SharedPoints"
+group = "Selection"
+shown_when = [
+    "The Shared Points tool at rest: away from anchors and curved segments, and over handles and fills.",
+    "While a Shared Points drag of points or objects snaps to a point or a guide (the solid arrow turns hollow).",
+]
+hotspot = "The arrow's tip."
+look = "ArrowHollow with a badge of one point where the outlines of two shapes meet. The other SharedPoints cursors share the badge."
+
+[[cursor]]
+id = "SharedPointsAnchor"
+group = "Selection"
+shown_when = ["The Shared Points tool over an anchor of a path that isn't selected."]
+hotspot = "The arrow's tip."
+look = "SharedPoints with a hollow square for the point (an unselected anchor)."
+
+[[cursor]]
+id = "SharedPointsAnchorSelected"
+group = "Selection"
+shown_when = ["The Shared Points tool over an anchor of a selected path."]
+hotspot = "The arrow's tip."
+look = "SharedPoints with a filled square for the point (a selected anchor)."
+
+[[cursor]]
+id = "SharedPointsSegment"
+group = "Selection"
+shown_when = ["The Shared Points tool over a curved segment of a path that isn't selected as a whole, and while it bends one."]
+hotspot = "The arrow's tip."
+look = "ArrowHollow with a small curve between two anchor marks and a second outline along it (an edge two shapes share)."
+
+[[cursor]]
+id = "SharedPointsMove"
+group = "Selection"
+shown_when = ["Dragging anchors, a straight segment or an object with the Shared Points tool. A direction handle, which moves alone, shows Arrow."]
+hotspot = "The arrow's tip."
+look = "Arrow with the badge of SharedPoints."
+
+[[cursor]]
+id = "SharedPointsCopy"
+group = "Selection"
+shown_when = ["Alt-dragging a copy with the Shared Points tool."]
+hotspot = "The front arrowhead's tip."
+look = "SelectionCopy with the badge of SharedPoints."
+
+[[cursor]]
 id = "SelectByPath"
 group = "Selection"
 shown_when = [

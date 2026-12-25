@@ -50,6 +50,7 @@ pub mod select_by_path;
 pub mod settings;
 pub mod shape;
 pub mod shaperwidget;
+pub mod shared;
 pub mod sidewidget;
 pub mod slice;
 pub mod symbolism;
@@ -417,6 +418,17 @@ pub trait Tool: Send {
     fn dragged_meshes(&self) -> Vec<NodeId> {
         vec![]
     }
+    /// The paths whose anchors or segments the drag under way names by index though they aren't
+    /// selected, once it has begun. The session ends the drag when a command from outside the tool
+    /// numbers them anew.
+    fn dragged_paths(&self) -> Vec<NodeId> {
+        vec![]
+    }
+    /// The anchors of other paths that move with the direct-selected ones when an arrow key nudges
+    /// them, as the `with` of `object.nudge`.
+    fn nudged_along(&self, _cx: &ToolContext) -> Vec<Value> {
+        vec![]
+    }
     /// A press on the canvas did not reach the tool: it went to the view tools (held Space, the
     /// middle button), or with Cmd/Ctrl held to the selection tool the session lends. The Live Paint Bucket counts it among the clicks a triple-click compares.
     fn press_elsewhere(&mut self) {}
@@ -495,6 +507,7 @@ pub fn create(id: &str) -> Box<dyn Tool> {
         select_by_path::ID => Box::new(select_by_path::SelectByPathTool::default()),
         "directSelection" => Box::new(direct::DirectSelectionTool::new(false)),
         "groupSelection" => Box::new(direct::DirectSelectionTool::new(true)),
+        shared::ID => Box::new(direct::DirectSelectionTool::shared_points()),
         "pen" => Box::new(pen::PenTool::default()),
         "dimension" => Box::new(dimension::DimensionTool::default()),
         connector::ID => Box::new(connector::ConnectorTool::default()),

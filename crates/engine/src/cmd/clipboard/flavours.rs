@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use craft_geom::{Affine, Point, Rect};
 use serde_json::{Value, json};
+use vectorcraft_color::cms;
 use vectorcraft_doc::{
     Appearance, AppearanceItem, CanvasKind, Document, ImageBlob, ImageObject, LineCap, Node, NodeId, NodeKind, StrokeLayer, TextObject,
 };
@@ -269,6 +270,11 @@ const MAX_TEXT: usize = 1 << 20;
 /// data than this offers its SVG under its own type and its PNG, not as text.
 const COPY_TEXT_IMAGE_BYTES: usize = 1 << 20;
 
+/// Bytes of the images SVG markup `svg` embeds as base64.
+fn embedded_image_bytes(svg: &str) -> usize {
+    svg.split(";base64,").skip(1).map(|t| t.find('"').unwrap_or(t.len()) / 4 * 3).sum()
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(
@@ -429,7 +435,7 @@ impl Clipboard {
     /// when there are no objects or their visual bounds have no area.
     fn cropped(&self) -> Option<(Document, Rect, Vec<String>)> {
         let visual = self.bounds().filter(has_area)?;
-        let doc = self.to_document();
+        let doc = self.shown_document();
         // The visual bounds, with room for rounding.
         let whole = visual.inflate(0.01, 0.01);
         let (b, notes) = match fileio::svg_art_page_bounds(&doc, false).filter(has_area) {
@@ -440,19 +446,26 @@ impl Clipboard {
         Some((fileio::with_single_artboard(doc, b, "Clipboard"), b, notes))
     }
 
+    /// What `make` gives with the colors converted through the color spaces of the document the
+    /// objects came from.
+    fn in_source_spaces<T>(&self, make: impl FnOnce() -> T) -> T {
+        cms::with_active(self.source_settings.color_spaces(), make)
+    }
+
     /// A PNG of the objects at `scale` pixels per point → (bytes, width, height, the warnings
     /// [`fileio::encode_with_warnings`] gives); `None` when there are none.
     pub fn png(&self, scale: f64) -> Result<Option<Png>> {
         let Some((doc, b, mut notes)) = self.cropped() else { return Ok(None) };
-        let (png, w, h, warnings) = png_of(&doc, b, scale)?;
+        let (png, w, h, warnings) = self.in_source_spaces(|| png_of(&doc, b, scale))?;
         notes.extend(warnings);
         Ok(Some((png, w, h, notes)))
     }
 
-    /// A PNG of the objects over `b` at `scale` pixels per point, as [`Self::png`].
+    /// A PNG of the objects over `b` at `scale` pixels per point, as [`Self::png`], its colors
+    /// converted through the active color spaces.
     #[cfg(feature = "craft-objects")]
     pub(super) fn png_over(&self, b: Rect, scale: f64) -> Result<Png> {
-        png_of(&fileio::with_single_artboard(self.to_document(), b, "Clipboard"), b, scale)
+        png_of(&fileio::with_single_artboard(self.shown_document(), b, "Clipboard"), b, scale)
     }
 
     /// The PNG Copy offers, at [`png_scale`], with the encoder's warnings. Brush art and effects can
@@ -460,7 +473,7 @@ impl Clipboard {
     fn copy_png(&self) -> (Option<Vec<u8>>, Vec<String>) {
         let Some((doc, b, mut notes)) = self.cropped() else { return (None, vec![]) };
         let Some(scale) = png_scale(b) else { return (None, vec![TOO_LARGE_FOR_PNG.to_string()]) };
-        match png_of(&doc, b, scale) {
+        match self.in_source_spaces(|| png_of(&doc, b, scale)) {
             Ok((png, _, _, warnings)) => {
                 notes.extend(warnings);
                 (Some(png), notes)
@@ -482,7 +495,7 @@ impl Clipboard {
     /// `p` → (bytes, the notes); `None` when there are none.
     fn encoded(&self, format: &str, p: &Value) -> Result<Option<(Vec<u8>, Vec<String>)>> {
         let Some((doc, _, mut notes)) = self.cropped() else { return Ok(None) };
-        let (bytes, warnings) = fileio::encode_with_warnings(&doc, format, p)?;
+        let (bytes, warnings) = self.in_source_spaces(|| fileio::encode_with_warnings(&doc, format, p))?;
         notes.extend(warnings);
         Ok(Some((bytes, notes)))
     }
@@ -491,7 +504,7 @@ impl Clipboard {
     /// encoder's warnings; `None` when there are none.
     pub fn emf(&self) -> Result<Option<vectorcraft_metafile::Output>> {
         let Some((doc, _, mut warnings)) = self.cropped() else { return Ok(None) };
-        let made = fileio::encode_all(&doc, "emf", &json!({}))?;
+        let made = self.in_source_spaces(|| fileio::encode_all(&doc, "emf", &json!({})))?;
         warnings.extend(made.notes());
         let changes_look = made.metafile_changes_look;
         Ok(made.files.into_iter().next().map(|(_, bytes)| vectorcraft_metafile::Output { bytes, warnings, changes_look }))
@@ -566,14 +579,16 @@ impl Clipboard {
 
     /// One of [`Self::flavour_types`], made; without data when it can't be made (art too large to
     /// render, which the PNG's notes say). `svg` makes the SVG markup, which the SVG and, for art
-    /// other than type, the text are.
+    /// other than type, the text are. Markup with more than [`COPY_TEXT_IMAGE_BYTES`] of images makes
+    /// no text: [`Self::flavour_types`] counts the images the objects show, and the markup also holds
+    /// those of the effects drawn as pixels.
     pub fn flavour_data(&self, mime: &str, svg: impl FnOnce() -> Option<String>) -> MadeFlavour {
         let text = |text: Option<String>| MadeFlavour { data: text.map(String::into_bytes), ..MadeFlavour::default() };
         let split = |made: Option<(Vec<u8>, Vec<String>)>| {
             made.map_or_else(MadeFlavour::default, |(bytes, notes)| MadeFlavour { data: Some(bytes), notes, changes_look: false })
         };
         match mime {
-            TEXT => text(self.text().or_else(svg)),
+            TEXT => text(self.text().or_else(|| svg().filter(|s| embedded_image_bytes(s) <= COPY_TEXT_IMAGE_BYTES))),
             SVG => text(svg()),
             PDF => split(self.pdf().inspect_err(|e| log::warn!("clipboard PDF: {e}")).ok().flatten()),
             EMF => self.emf().inspect_err(|e| log::warn!("clipboard EMF: {e}")).ok().flatten().map_or_else(MadeFlavour::default, |emf| MadeFlavour {

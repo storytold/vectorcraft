@@ -915,7 +915,7 @@ pub(super) fn symbol_break_link(s: &mut Session, p: &Value) -> Result<Value> {
     let iso = s.doc()?.isolation;
     let out = s.edit("Break Link to Symbol", |d, sel| {
         let fresh = d.new_art.get();
-        let made = break_links(d, &ids, "symbol.breakLink")?;
+        let made = d.keep_template_sources(&ids, |d| break_links(d, &ids, "symbol.breakLink"))?;
         // Art that is hidden or locked, or in a hidden or locked group or layer, is left out of the
         // selection, as is art on a locked artboard unless the instance it replaces was new art.
         let locks = d.locked_artboards();
@@ -1072,16 +1072,26 @@ pub(super) fn symbol_delete(s: &mut Session, p: &Value) -> Result<Value> {
             });
             v
         };
-        for _ in 0..=MAX_DELETE_ROUNDS {
-            let inst = of_names(d);
-            if inst.is_empty() {
-                break;
+        let clear = |d: &mut Document| -> Result<()> {
+            for _ in 0..=MAX_DELETE_ROUNDS {
+                let inst = of_names(d);
+                if inst.is_empty() {
+                    break;
+                }
+                if expand {
+                    break_links(d, &inst, C)?;
+                } else {
+                    remove_each(d, &inst)?;
+                }
             }
-            if expand {
-                break_links(d, &inst, C)?;
-            } else {
-                remove_each(d, &inst)?;
-            }
+            Ok(())
+        };
+        // Expanding an instance may not take a Template Repeater's last source, and deleting it may.
+        if expand {
+            let all = of_names(d);
+            d.keep_template_sources(&all, clear)?;
+        } else {
+            clear(d)?;
         }
         if !of_names(d).is_empty() {
             return Err(EngineError::Other("the symbols are nested too deeply to expand their instances".into()));
@@ -1134,25 +1144,28 @@ pub(super) fn symbol_replace(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // Instances that already show the symbol leave the document as it is, and no undo step is added.
     crate::cmd::colorcmds::edit_if_changed(s, "Replace Symbol", |before, d| {
-        let new = natural_size(d, &name);
-        for id in &ids {
-            let (old, other) = match d.node(*id).map(|n| &n.kind) {
-                // An instance of a variant already shows its base symbol, with its own changes.
-                Some(NodeKind::SymbolInstance { symbol, .. }) if d.variant_base(symbol) == Some(name.as_str()) => continue,
-                Some(NodeKind::SymbolInstance { symbol, .. }) => (natural_size(d, symbol), *symbol != name),
-                _ => continue,
-            };
-            let Some(n) = d.node_mut(*id) else { continue };
-            if let NodeKind::SymbolInstance { symbol, xf } = &mut n.kind {
-                *symbol = name.clone();
-                *xf *= Affine::scale_non_uniform(new.0 / old.0, new.1 / old.1);
+        d.keep_template_sources(&ids, |d| -> Result<()> {
+            let new = natural_size(d, &name);
+            for id in &ids {
+                let (old, other) = match d.node(*id).map(|n| &n.kind) {
+                    // An instance of a variant already shows its base symbol, with its own changes.
+                    Some(NodeKind::SymbolInstance { symbol, .. }) if d.variant_base(symbol) == Some(name.as_str()) => continue,
+                    Some(NodeKind::SymbolInstance { symbol, .. }) => (natural_size(d, symbol), *symbol != name),
+                    _ => continue,
+                };
+                let Some(n) = d.node_mut(*id) else { continue };
+                if let NodeKind::SymbolInstance { symbol, xf } = &mut n.kind {
+                    *symbol = name.clone();
+                    *xf *= Affine::scale_non_uniform(new.0 / old.0, new.1 / old.1);
+                }
+                // An override's path names an object of the old symbol's art.
+                if other && !n.extras().symbol_overrides.is_empty() {
+                    n.extras_mut().symbol_overrides.clear();
+                }
             }
-            // An override's path names an object of the old symbol's art.
-            if other && !n.extras().symbol_overrides.is_empty() {
-                n.extras_mut().symbol_overrides.clear();
-            }
-        }
-        fit_overrides(d, &ids);
+            fit_overrides(d, &ids);
+            Ok(())
+        })?;
         Ok(((), ids.iter().any(|id| before.node(*id) != d.node(*id))))
     })?;
     Ok(json!({ "ids": ids_json(&ids) }))

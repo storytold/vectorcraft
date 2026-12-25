@@ -395,7 +395,7 @@ fn deep_ungroup(s: &mut Session, p: &Value) -> Result<Value> {
     if count == 0 {
         selected = s.doc()?.selection.objects.to_vec();
     } else {
-        selected = s.edit("Deep Ungroup", move |d, sel| {
+        selected = s.edit_keeping_template_sources("Deep Ungroup", &groups, move |d, sel| {
             d.insert_beside(items, true)?;
             // Members that are locked or hidden themselves keep that, and are not selected.
             let editable = d.editable();

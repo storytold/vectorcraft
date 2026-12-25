@@ -8,6 +8,7 @@
 //! `document.save` there puts the art back into the library. Items can be put in user-named groups,
 //! and a library can be exported to a `.vclibrary` file and imported from one (#926). Items and
 //! groups are kept in the order the Libraries panel shows them, which dragging them there changes.
+//! Items can be copied or moved to another library.
 //!
 //! A gradient is kept without the placement it had on its art, and fits each object it paints. A
 //! pattern is kept as a native document holding one swatch's worth of the pattern (its
@@ -32,6 +33,7 @@ use vectorcraft_color::swatch::{REGISTRATION, registration};
 use vectorcraft_color::{Color, GradientPaint, Paint, Swatch, SwatchGroup};
 use vectorcraft_doc::{Appearance, CanvasKind, ColorMode, Document, Node, NodeId, NodeKind, TextStyleDef};
 
+use super::fileio::{Left, WriteFailed};
 use super::textstyles::StyleAttrs;
 use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd, color_value, has_doc, ids_param, index_opt, ok, point_param, str_param};
 use crate::history::Holds;
@@ -47,6 +49,8 @@ const DEFAULT_NAME: &str = "My Library";
 const MAX_FILE: u64 = 512 << 20;
 /// Items of one kind a library may hold.
 const MAX_ITEMS: usize = 10_000;
+/// The kinds of item a library keeps, each a list of its own.
+const KINDS_OF_ITEM: usize = 8;
 /// Groups a library may hold.
 const MAX_GROUPS: usize = 1_000;
 /// Characters of a library, group or item name kept from a file.
@@ -218,6 +222,10 @@ pub struct LibraryPattern {
     pub thumbnail: String,
 }
 
+/// Why the folder of a library file that was written whole could not be flushed: a power cut can
+/// still bring back the file as it was. `None`: it was flushed, or there is no file.
+type Unflushed = Option<EngineError>;
+
 /// A character or paragraph style.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LibraryStyle {
@@ -342,6 +350,17 @@ impl Libraries {
         self.edited_in(st).is_some_and(|at| self.saved_at.get(at).is_none_or(|n| *n <= saves))
     }
 
+    /// Graphic `was` moved to `now`: a save of a document opened from it changes it there.
+    fn follow_graphic(&mut self, was: &GraphicRef, now: &GraphicRef) {
+        for link in self.edits.values_mut().flatten().filter(|at| *at == was) {
+            link.clone_from(now);
+        }
+        if let Some(saves) = self.saved_at.remove(was) {
+            let at = self.saved_at.entry(now.clone()).or_default();
+            *at = saves.max(*at);
+        }
+    }
+
     /// Library `key` by id, else by name (ignoring case).
     fn find(&self, key: &str) -> Option<String> {
         self.libs.iter().find(|(i, _)| i == key).or_else(|| self.libs.iter().find(|(_, l)| l.name.eq_ignore_ascii_case(key))).map(|(i, _)| i.clone())
@@ -368,16 +387,17 @@ impl Libraries {
         self.libs.push((id.clone(), lib));
         if let Err(e) = self.save(&id) {
             self.libs.retain(|(i, _)| i != &id);
-            return Err(e);
+            return Err(e.error);
         }
         self.changed();
         self.current = Some(id.clone());
         Ok(id)
     }
 
+    /// Whether a file or a link, also one that leads nowhere, has the name of library `id`.
     #[cfg(not(target_arch = "wasm32"))]
     fn file_exists(&self, id: &str) -> bool {
-        self.path(id).is_some_and(|p| std::path::Path::new(&p).exists())
+        self.path(id).is_some_and(|p| std::fs::symlink_metadata(p).is_ok())
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -392,32 +412,50 @@ impl Libraries {
 
     /// Write library `id` to its file. Without a folder nothing is written, but a library too large
     /// for a file ([`file_text`]) is an error too: it could not be exported. The folder is the app's
-    /// own and ids are safe file names: automation roots don't apply ([`crate::file_access`]). An
-    /// error means that no file holds the library as it is now.
-    fn save(&self, id: &str) -> Result<()> {
-        let Some(lib) = self.get(id) else { return Ok(()) };
+    /// own and ids are safe file names: automation roots don't apply ([`crate::file_access`]). A file
+    /// that is written whole is saved, also when flushing its folder fails afterwards: that error is
+    /// logged and comes back as [`Unflushed`].
+    fn save(&self, id: &str) -> std::result::Result<Unflushed, WriteFailed> {
+        let Some(lib) = self.get(id) else { return Ok(None) };
         let Some(path) = self.path(id) else {
-            return serde_json::to_writer(Room(max_file()), lib).map_err(|_| EngineError::Other(too_large()));
+            return match serde_json::to_writer(Room(max_file()), lib) {
+                Ok(()) => Ok(None),
+                Err(_) => Err(EngineError::Other(too_large()).into()),
+            };
         };
         let text = file_text(lib).map_err(EngineError::Other)?;
-        crate::file_access::unconfined(|| {
+        let written = crate::file_access::unconfined(|| {
             if let Some(dir) = self.dir.as_deref() {
                 super::fileio::create_dir(dir)?;
             }
-            super::fileio::write_placed_file(&path, text.as_bytes())
-        })
+            super::fileio::write_file_leaving(&path, text.as_bytes())
+        });
+        match written {
+            Ok(()) => Ok(None),
+            Err(e) if e.left == Left::Written => {
+                log::warn!("{}", e.error);
+                Ok(Some(e.error))
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Change library `id` with `f` and save it; when `f` fails, or the save does, the change is
     /// undone.
     fn change<T>(&mut self, id: &str, f: impl FnOnce(&mut Library) -> Result<T>) -> Result<T> {
+        self.change_noting(id, f).map(|(r, _)| r).map_err(|e| e.error)
+    }
+
+    /// [`Libraries::change`], with how the save went: [`Unflushed`], or what a failed one left of
+    /// the file.
+    fn change_noting<T>(&mut self, id: &str, f: impl FnOnce(&mut Library) -> Result<T>) -> std::result::Result<(T, Unflushed), WriteFailed> {
         let i = self.libs.iter().position(|(i, _)| i == id).ok_or_else(|| EngineError::Other(format!("no library `{id}`")))?;
         let before = self.libs.get(i).map(|(_, l)| l.clone()).unwrap_or_default();
         let r = match self.libs.get_mut(i) {
             Some((_, lib)) => f(lib),
-            None => return Err(EngineError::Other(format!("no library `{id}`"))),
+            None => return Err(EngineError::Other(format!("no library `{id}`")).into()),
         };
-        let r = r.and_then(|r| self.save(id).map(|()| r));
+        let r = r.map_err(WriteFailed::from).and_then(|r| self.save(id).map(|unflushed| (r, unflushed)));
         if let Err(e) = r {
             if let Some((_, lib)) = self.libs.get_mut(i) {
                 *lib = before;
@@ -428,8 +466,14 @@ impl Libraries {
         r
     }
 
+    /// Delete library `id` and its file, with the links to that file in the library folder: they
+    /// would bring the library back, or lead nowhere. The links go first: after an error the library is
+    /// still there, to be deleted again.
     fn delete(&mut self, id: &str) -> Result<()> {
         if let Some(path) = self.path(id) {
+            for link in links_to(&path) {
+                remove_file(&link)?;
+            }
             remove_file(&path)?;
         }
         self.libs.retain(|(i, _)| i != id);
@@ -476,6 +520,108 @@ impl Library {
         let found = self.items().find(|(k, key, _)| *k == kind && *key == item);
         let found = found.or_else(|| self.items().find(|(k, _, name)| *k == kind && kind == ItemKind::Graphic && *name == item));
         found.map(|(kind, key, _)| ItemRef { kind, item: key.to_string() })
+    }
+
+    /// The items `wanted` names, as [`Library::item_ref`] reads each, without repeats. One the
+    /// library lacks is an error of `cmd`.
+    fn item_refs(&self, wanted: &[(ItemKind, &str)], cmd: &str) -> Result<Vec<ItemRef>> {
+        let mut keys = HashSet::new();
+        let mut graphics: HashMap<&str, &str> = HashMap::new();
+        for (kind, key, name) in self.items() {
+            keys.insert((kind, key));
+            if kind == ItemKind::Graphic {
+                graphics.entry(name).or_insert(key);
+            }
+        }
+        let mut seen = HashSet::new();
+        let mut refs = vec![];
+        for &(kind, item) in wanted {
+            let key = match graphics.get(item) {
+                _ if keys.contains(&(kind, item)) => item,
+                Some(&id) if kind == ItemKind::Graphic => id,
+                _ => return Err(bad(cmd, format!("the library has no item `{item}`"))),
+            };
+            if seen.insert((kind, key)) {
+                refs.push(ItemRef { kind, item: key.to_string() });
+            }
+        }
+        Ok(refs)
+    }
+
+    /// Copies of the items `refs`, in the order the library lists them, as a library of their own
+    /// without a name or groups.
+    fn picked(&self, refs: &[ItemRef]) -> Library {
+        let refs: HashSet<(ItemKind, &str)> = refs.iter().map(|r| (r.kind, r.item.as_str())).collect();
+        let has = |kind: ItemKind, key: &str| refs.contains(&(kind, key));
+        // Every list by name: a kind left out would be lost in a move.
+        Library {
+            name: String::new(),
+            groups: vec![],
+            colors: self.colors.iter().filter(|c| has(ItemKind::Color, &c.name)).cloned().collect(),
+            color_themes: self.color_themes.iter().filter(|t| has(ItemKind::ColorTheme, &t.name)).cloned().collect(),
+            gradients: self.gradients.iter().filter(|g| has(ItemKind::Gradient, &g.name)).cloned().collect(),
+            patterns: self.patterns.iter().filter(|p| has(ItemKind::Pattern, &p.name)).cloned().collect(),
+            char_styles: self.char_styles.iter().filter(|t| has(ItemKind::CharStyle, &t.def.name)).cloned().collect(),
+            para_styles: self.para_styles.iter().filter(|t| has(ItemKind::ParaStyle, &t.def.name)).cloned().collect(),
+            texts: self.texts.iter().filter(|t| has(ItemKind::Text, &t.name)).cloned().collect(),
+            graphics: self.graphics.iter().filter(|g| has(ItemKind::Graphic, &g.id)).cloned().collect(),
+        }
+    }
+
+    /// Take the items `refs` out of the library and of its groups.
+    fn remove_items(&mut self, refs: &[ItemRef]) {
+        let refs: HashSet<(ItemKind, &str)> = refs.iter().map(|r| (r.kind, r.item.as_str())).collect();
+        let keep = |kind: ItemKind, key: &str| !refs.contains(&(kind, key));
+        self.colors.retain(|c| keep(ItemKind::Color, &c.name));
+        self.color_themes.retain(|t| keep(ItemKind::ColorTheme, &t.name));
+        self.gradients.retain(|g| keep(ItemKind::Gradient, &g.name));
+        self.patterns.retain(|p| keep(ItemKind::Pattern, &p.name));
+        self.char_styles.retain(|t| keep(ItemKind::CharStyle, &t.def.name));
+        self.para_styles.retain(|t| keep(ItemKind::ParaStyle, &t.def.name));
+        self.texts.retain(|t| keep(ItemKind::Text, &t.name));
+        self.graphics.retain(|g| keep(ItemKind::Graphic, &g.id));
+        for g in &mut self.groups {
+            g.items.retain(|r| keep(r.kind, &r.item));
+        }
+    }
+
+    /// Add the items of `from` after those of their kinds, ungrouped ([`merge`] says what a taken
+    /// name does) → each as the library keeps it, by kind in the order of [`Library::items`]. A
+    /// graphic keeps its id unless another has it. An error of `cmd` leaves some of them added.
+    fn receive(&mut self, from: Library, cmd: &str) -> Result<Vec<Received>> {
+        let mut got = vec![];
+        let mut note = |kind: ItemKind, merged: Vec<Merged>| {
+            got.extend(merged.into_iter().map(|m| Received { r: ItemRef { kind, item: m.name.clone() }, name: m.name, existing: m.existing }));
+        };
+        // A style's patterns are part of it: one that differs in them is not dropped.
+        let same_attrs = |a: &LibraryStyle, b: &LibraryStyle| a.def.attrs == b.def.attrs && a.def.char_attrs == b.def.char_attrs;
+        note(
+            ItemKind::Color,
+            merge(&mut self.colors, from.colors, |c| &mut c.name, |a, b| a.color == b.color && a.spot == b.spot && a.tint == b.tint, cmd)?,
+        );
+        // A theme's contents include the names of its colors: one that differs only in them is not dropped.
+        note(ItemKind::ColorTheme, merge(&mut self.color_themes, from.color_themes, |t| &mut t.name, |a, b| a.colors == b.colors, cmd)?);
+        note(ItemKind::Gradient, merge(&mut self.gradients, from.gradients, |g| &mut g.name, |a, b| a.gradient == b.gradient, cmd)?);
+        note(ItemKind::Pattern, merge(&mut self.patterns, from.patterns, |p| &mut p.name, |a, b| a.data == b.data && a.pattern == b.pattern, cmd)?);
+        let same = |a: &LibraryStyle, b: &LibraryStyle| same_attrs(a, b) && same_style_patterns(&a.def.attrs, &a.data, &b.data);
+        note(ItemKind::CharStyle, merge(&mut self.char_styles, from.char_styles, |t| &mut t.def.name, same, cmd)?);
+        let same = |a: &LibraryStyle, b: &LibraryStyle| same_attrs(a, b) && same_style_patterns(&a.def.char_attrs, &a.data, &b.data);
+        note(ItemKind::ParaStyle, merge(&mut self.para_styles, from.para_styles, |t| &mut t.def.name, same, cmd)?);
+        note(ItemKind::Text, merge(&mut self.texts, from.texts, |t| &mut t.name, |a, b| a.data == b.data, cmd)?);
+        let mut ids: HashSet<String> = self.graphics.iter().map(|g| g.id.clone()).collect();
+        let mut next = 1usize;
+        for m in merge(&mut self.graphics, from.graphics, |g| &mut g.name, |a, b| a.data == b.data, cmd)? {
+            let Some(g) = self.graphics.get_mut(m.at) else { continue };
+            if !m.existing {
+                while ids.contains(&g.id) {
+                    g.id = if next == 1 { "graphic".to_string() } else { format!("graphic-{next}") };
+                    next += 1;
+                }
+                ids.insert(g.id.clone());
+            }
+            got.push(Received { r: ItemRef { kind: ItemKind::Graphic, item: g.id.clone() }, name: m.name, existing: m.existing });
+        }
+        Ok(got)
     }
 
     /// Take `r` out of its group.
@@ -632,6 +778,80 @@ impl Library {
         }
         self.groups = groups;
     }
+}
+
+/// An item as the library it was copied or moved to keeps it.
+struct Received {
+    r: ItemRef,
+    name: String,
+    /// The library had it already.
+    existing: bool,
+}
+
+/// Where [`merge`] put an item, and its name there.
+struct Merged {
+    at: usize,
+    name: String,
+    /// The list had it already.
+    existing: bool,
+}
+
+/// Add `items`, whose names differ, to the end of `list`, whose items `name` names. One whose name
+/// is taken by an item `list` holds and it is the `same` as is that item, and is not added. One
+/// whose name another item has gets the first number (`Blue 2`) that neither list uses, or is the
+/// item `list` holds under a lower number when that one is the `same`. No two of `items` are one
+/// item of `list`: one with the name goes before one that needs a number. A list past
+/// [`MAX_ITEMS`] is an error of `cmd`.
+fn merge<T>(
+    list: &mut Vec<T>,
+    mut items: Vec<T>,
+    name: impl Fn(&mut T) -> &mut String,
+    same: impl Fn(&T, &T) -> bool,
+    cmd: &str,
+) -> Result<Vec<Merged>> {
+    let mut held: HashMap<String, usize> = list.iter_mut().enumerate().map(|(at, item)| (name(item).clone(), at)).collect();
+    let mut coming: HashSet<String> = HashSet::with_capacity(items.len());
+    // The places in `list` that are one of `items`: first those with its name.
+    let mut used: HashSet<usize> = HashSet::new();
+    for item in &mut items {
+        let own = name(item).clone();
+        if let Some(&at) = held.get(&own)
+            && list.get(at).is_some_and(|other| same(other, item))
+        {
+            used.insert(at);
+        }
+        coming.insert(own);
+    }
+    let mut merged = Vec::with_capacity(items.len());
+    for mut item in items {
+        let base = name(&mut item).clone();
+        let mut n = 1usize;
+        let (free, existing) = loop {
+            let candidate = nth_name(&base, n);
+            match held.get(&candidate) {
+                Some(&at) if (n == 1 || !used.contains(&at)) && list.get(at).is_some_and(|other| same(other, &item)) => break (candidate, Some(at)),
+                None if n == 1 || !coming.contains(&candidate) => break (candidate, None),
+                _ => n += 1,
+            }
+        };
+        let at = existing.unwrap_or(list.len());
+        used.insert(at);
+        if existing.is_none() {
+            if at >= MAX_ITEMS {
+                return Err(bad(cmd, format!("the library holds {MAX_ITEMS} items of this kind already")));
+            }
+            name(&mut item).clone_from(&free);
+            held.insert(free.clone(), at);
+            list.push(item);
+        }
+        merged.push(Merged { at, name: free, existing: existing.is_some() });
+    }
+    Ok(merged)
+}
+
+/// `base`, or from `n` 2 on `base` and that number, cut to fit [`MAX_NAME`] characters.
+fn nth_name(base: &str, n: usize) -> String {
+    if n < 2 { base.to_string() } else { with_suffix(base, &format!(" {n}")) }
 }
 
 /// Make `c` a library color: a spot ink's blank name none, and a tint in range for a spot color only.
@@ -792,20 +1012,46 @@ fn thumbnail_ok(b64: &str) -> bool {
     head.starts_with(b"\x89PNG\r\n\x1a\n") && head.get(12..16) == Some(b"IHDR".as_slice()) && side(16) && side(20)
 }
 
+/// The library files in folder `dir`. Of a file and the symbolic links to it only one is listed, the
+/// file itself when it is there: two libraries kept in one file would undo each other's changes.
 #[cfg(not(target_arch = "wasm32"))]
 fn library_paths(dir: &str) -> Vec<String> {
+    let mut v = library_entries(std::path::Path::new(dir));
+    let mut files = HashSet::new();
+    v.retain(|(_, path)| std::fs::canonicalize(path).map_or(true, |file| files.insert(file)));
+    v.into_iter().map(|(_, path)| path).collect()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn library_paths(_: &str) -> Vec<String> {
+    vec![]
+}
+
+/// The entries of folder `dir` with a library's extension, as (whether it is a symbolic link, path):
+/// the files, then the links, each in name order.
+#[cfg(not(target_arch = "wasm32"))]
+fn library_entries(dir: &std::path::Path) -> Vec<(bool, String)> {
     let Ok(rd) = std::fs::read_dir(dir) else { return vec![] };
-    let mut v: Vec<String> = rd
+    let mut v: Vec<(bool, String)> = rd
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.extension().is_some_and(|x| x.to_string_lossy().eq_ignore_ascii_case(LIBRARY_EXT)))
-        .map(|p| p.to_string_lossy().into_owned())
+        .map(|p| (p.is_symlink(), p.to_string_lossy().into_owned()))
         .collect();
     v.sort();
     v
 }
 
+/// The other symbolic links in the folder of library file `path` that lead to the file it leads to.
+#[cfg(not(target_arch = "wasm32"))]
+fn links_to(path: &str) -> Vec<String> {
+    let (Some(dir), Ok(file)) = (std::path::Path::new(path).parent(), std::fs::canonicalize(path)) else { return vec![] };
+    let mut v = library_entries(dir);
+    v.retain(|(link, other)| *link && other != path && std::fs::canonicalize(other).is_ok_and(|f| f == file));
+    v.into_iter().map(|(_, other)| other).collect()
+}
+
 #[cfg(target_arch = "wasm32")]
-fn library_paths(_: &str) -> Vec<String> {
+fn links_to(_: &str) -> Vec<String> {
     vec![]
 }
 
@@ -985,9 +1231,27 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Library Item",
             [],
             None,
-            "{library?, kind, item: name (graphic: id or name)} delete an item (out of its group too) → null",
+            "{library?, kind, item: name (graphic: id or name) | items: [{kind, item}] (in place of `kind` and `item`)} delete an item, or several (out of their groups too) → null",
             always,
             remove_item
+        ),
+        cmd!(
+            "library.copyItems",
+            "Copy Library Items",
+            [],
+            None,
+            "{library?: id or name (default: the current library), items: [{kind, item: name (graphic: id or name)}], to: id or name of another library} copy items to another library, after its items of their kinds and in none of its groups; the originals stay; an item `to` has already (same kind, name and contents) is not added again; a name another item of its kind has there gets a number (`Blue 2`), and an item `to` has under such a numbered name with the same contents is not added again either, unless another of `items` is that one; all are copied or, on an error, none; not undoable → {library, to: its id, items: [{kind, item: name in `to` (graphic: id), name, existing: bool}]}",
+            always,
+            copy_items
+        ),
+        cmd!(
+            "library.moveItems",
+            "Move Library Items",
+            [],
+            None,
+            "{library?: id or name (default: the current library), items: [{kind, item: name (graphic: id or name)}], to: id or name of another library} move items to another library: they are added there as library.copyItems adds them, then removed from the library they were in and from its groups; all are moved or, on an error, none (both libraries keep them when the file of the first is left damaged or the file of `to` can't be written again); not undoable → {library, to: its id, items: [{kind, item: name in `to` (graphic: id), name, existing: bool}]}",
+            always,
+            move_items
         ),
         cmd!(
             "library.renameItem",
@@ -1048,7 +1312,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Library Item to Group",
             [],
             None,
-            "{library?, kind, item: name (graphic: id or name), group?: name (null or none: out of its group), before?: item | after?: item (an item of the same kind, named as `item` is)} put an item in a group (out of the one it was in); with `before` or `after`, also move it just before or after that item in the order its kind is shown in, as dragging it in the Libraries panel does → {library, kind, item, group: name or null}",
+            "{library?, kind, item: name (graphic: id or name) | items: [{kind, item}] (in place of `kind` and `item`), group?: name (null or none: out of its group), before?: item | after?: item (an item of the same kind, named as `item` is)} put an item, or several in the order given, in a group (out of the one it was in); with `before` or `after`, also move it just before or after that item in the order its kind is shown in, as dragging it in the Libraries panel does (`items` are then of one kind) → {library, kind, item, group: name or null}; for `items` {library, items: [{kind, item}], group}",
             always,
             move_item
         ),
@@ -2073,27 +2337,81 @@ pub(crate) fn in_one_step<T>(s: &mut Session, f: impl FnOnce(&mut Session) -> Re
 
 fn remove_item(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "library.removeItem";
-    let (id, kind, item) = item_param(s, p, C)?;
-    let item = item.to_string();
+    let id = library_id(s, p, C)?;
+    let wanted = item_or_items(p, C)?;
     let removed = s.libraries.change(&id, |lib| {
-        let r = lib.item_ref(kind.item_kind(), &item).ok_or_else(|| bad(C, format!("the library has no item `{item}`")))?;
-        match kind {
-            Kind::Graphic => lib.graphics.retain(|g| g.id != r.item),
-            Kind::FillColor | Kind::StrokeColor => lib.colors.retain(|c| c.name != r.item),
-            Kind::ColorTheme => lib.color_themes.retain(|t| t.name != r.item),
-            Kind::FillGradient | Kind::StrokeGradient => lib.gradients.retain(|g| g.name != r.item),
-            Kind::FillPattern | Kind::StrokePattern => lib.patterns.retain(|x| x.name != r.item),
-            Kind::CharStyle => lib.char_styles.retain(|t| t.def.name != r.item),
-            Kind::ParaStyle => lib.para_styles.retain(|t| t.def.name != r.item),
-            Kind::Text => lib.texts.retain(|t| t.name != r.item),
-        }
-        lib.ungroup(&r);
-        Ok(r)
+        let refs = lib.item_refs(&wanted, C)?;
+        lib.remove_items(&refs);
+        Ok(refs)
     })?;
-    if removed.kind == ItemKind::Graphic {
-        end_edits(s, &id, Some(&removed.item));
+    for r in removed.iter().filter(|r| r.kind == ItemKind::Graphic) {
+        end_edits(s, &id, Some(&r.item));
     }
     ok()
+}
+
+fn copy_items(s: &mut Session, p: &Value) -> Result<Value> {
+    to_library(s, p, "library.copyItems", false)
+}
+
+fn move_items(s: &mut Session, p: &Value) -> Result<Value> {
+    to_library(s, p, "library.moveItems", true)
+}
+
+/// Copy the `items` of the library `p` names to its library `to`, and take them out of the first
+/// one when `leave`. All of them go, or on an error none do, except that `to` keeps them when the
+/// file they were in was left damaged or the file of `to` can't be written again.
+fn to_library(s: &mut Session, p: &Value, cmd: &str, leave: bool) -> Result<Value> {
+    let from = library_id(s, p, cmd)?;
+    let key = str_param(p, "to").ok_or_else(|| bad(cmd, "missing `to` (a library's id or name)"))?;
+    let to = s.libraries.find(key).ok_or_else(|| bad(cmd, format!("no library `{key}`")))?;
+    if to == from {
+        return Err(bad(cmd, "`to` is the library the items are in"));
+    }
+    let wanted = items_param(p, cmd)?;
+    if wanted.is_empty() {
+        return Err(bad(cmd, "missing `items`"));
+    }
+    let lib = s.libraries.get(&from).ok_or_else(|| bad(cmd, format!("no library `{from}`")))?;
+    let refs = lib.item_refs(&wanted, cmd)?;
+    let items = lib.picked(&refs);
+    let graphics: Vec<String> = items.graphics.iter().map(|g| g.id.clone()).collect();
+    // The file is written also when `to` has every item already: another program may have changed it.
+    let (got, unflushed) = s.libraries.change_noting(&to, |lib| lib.receive(items, cmd)).map_err(|e| e.error)?;
+    if leave {
+        let left = match unflushed {
+            // A power cut could still lose the items in `to`: they don't leave the other library.
+            Some(error) => Err(EngineError::Other(format!("the items were not moved: {error}")).into()),
+            None => s.libraries.change_noting(&from, |lib| {
+                lib.remove_items(&refs);
+                Ok(())
+            }),
+        };
+        if let Err(WriteFailed { left, error }) = left {
+            // The file they were in is damaged: the file of `to` is the one that holds them.
+            if left == Left::Damaged {
+                return Err(error);
+            }
+            // They stay where they were: what `to` got goes again. When that fails too, both keep them.
+            let added: Vec<ItemRef> = got.into_iter().filter(|x| !x.existing).map(|x| x.r).collect();
+            let taken_back = s.libraries.change_noting(&to, |lib| {
+                lib.remove_items(&added);
+                Ok(())
+            });
+            return Err(match taken_back {
+                // The second error names the copies of the file of `to`.
+                Err(WriteFailed { left: Left::Damaged, error: damage }) => EngineError::Other(format!("{error}; {damage}")),
+                _ => error,
+            });
+        }
+        // `got` has the graphics in the order they were picked.
+        for (graphic, now) in graphics.into_iter().zip(got.iter().filter(|x| x.r.kind == ItemKind::Graphic)) {
+            let was = GraphicRef { library: from.clone(), graphic };
+            s.libraries.follow_graphic(&was, &GraphicRef { library: to.clone(), graphic: now.r.item.clone() });
+        }
+    }
+    let items: Vec<Value> = got.iter().map(|x| json!({ "kind": x.r.kind, "item": x.r.item, "name": x.name, "existing": x.existing })).collect();
+    Ok(json!({ "library": from, "to": to, "items": items }))
 }
 
 fn rename_item(s: &mut Session, p: &Value) -> Result<Value> {
@@ -2420,34 +2738,46 @@ fn group_at(lib: &Library, name: &str, cmd: &str) -> Result<usize> {
     lib.group_position(name).ok_or_else(|| bad(cmd, format!("the library has no group `{name}`")))
 }
 
+/// `p`'s `items`, each a kind and an item (a graphic by id or name); none when `p` has no list.
+fn items_param<'a>(p: &'a Value, cmd: &str) -> Result<Vec<(ItemKind, &'a str)>> {
+    match p.get("items") {
+        None | Some(Value::Null) => Ok(vec![]),
+        // A list may hold every item of a library, of whichever kinds.
+        Some(Value::Array(items)) if items.len() <= KINDS_OF_ITEM * MAX_ITEMS => items
+            .iter()
+            .map(|v| Ok((Kind::of(v, cmd)?.item_kind(), str_param(v, "item").ok_or_else(|| bad(cmd, "each of `items` is {kind, item}"))?)))
+            .collect(),
+        Some(_) => Err(bad(cmd, "`items` is a list of {kind, item}")),
+    }
+}
+
+/// The items `p` names: its `items`, else the one its `kind` and `item` give.
+fn item_or_items<'a>(p: &'a Value, cmd: &str) -> Result<Vec<(ItemKind, &'a str)>> {
+    if p.get("items").is_none_or(Value::is_null) {
+        let kind = Kind::of(p, cmd)?.item_kind();
+        let item = str_param(p, "item").ok_or_else(|| bad(cmd, "missing `item`"))?;
+        return Ok(vec![(kind, item)]);
+    }
+    if ["kind", "item"].iter().any(|key| p.get(key).is_some_and(|value| !value.is_null())) {
+        return Err(bad(cmd, "give `kind` and `item`, or `items`, not both"));
+    }
+    let items = items_param(p, cmd)?;
+    if items.is_empty() { Err(bad(cmd, "`items` is empty")) } else { Ok(items) }
+}
+
 fn create_group(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "library.createGroup";
     let id = library_id(s, p, C)?;
     let base = name_param(p, "Group");
-    let wanted = match p.get("items") {
-        None | Some(Value::Null) => vec![],
-        Some(Value::Array(items)) if items.len() <= 4 * MAX_ITEMS => items
-            .iter()
-            .map(|v| Ok((Kind::of(v, C)?.item_kind(), str_param(v, "item").ok_or_else(|| bad(C, "each of `items` is {kind, item}"))?)))
-            .collect::<Result<Vec<_>>>()?,
-        Some(_) => return Err(bad(C, "`items` is a list of {kind, item}")),
-    };
+    let wanted = items_param(p, C)?;
     let name = s.libraries.change(&id, |lib| {
         if lib.groups.len() >= MAX_GROUPS {
             return Err(bad(C, format!("the library holds {MAX_GROUPS} groups already")));
         }
-        let refs = wanted
-            .iter()
-            .map(|&(kind, item)| lib.item_ref(kind, item).ok_or_else(|| bad(C, format!("the library has no item `{item}`"))))
-            .collect::<Result<Vec<_>>>()?;
+        let items = lib.item_refs(&wanted, C)?;
         let name = unique(&base, |n| lib.group_position(n).is_some());
-        let mut items = vec![];
-        let mut seen = HashSet::new();
-        for r in refs {
-            lib.ungroup(&r);
-            if seen.insert(r.clone()) {
-                items.push(r);
-            }
+        for r in &items {
+            lib.ungroup(r);
         }
         lib.groups.push(LibraryGroup { name: name.clone(), items });
         Ok(name)
@@ -2489,15 +2819,19 @@ fn delete_group(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn move_item(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "library.moveItem";
-    let (id, kind, item) = item_param(s, p, C)?;
+    let id = library_id(s, p, C)?;
+    let wanted = item_or_items(p, C)?;
     let place = Placement::of(p, C)?;
-    let (key, to) = s.libraries.change(&id, |lib| {
-        let r = lib.item_ref(kind.item_kind(), item).ok_or_else(|| bad(C, format!("the library has no item `{item}`")))?;
-        let key = r.item.clone();
-        let to = place.apply(lib, r, C)?;
-        Ok((key, to))
+    let (refs, to) = s.libraries.change(&id, |lib| {
+        let refs = lib.item_refs(&wanted, C)?;
+        let to = place.apply_all(lib, &refs, C)?;
+        Ok((refs, to))
     })?;
-    Ok(json!({ "library": id, "kind": str_param(p, "kind"), "item": key, "group": to }))
+    // One item answers as it was asked for, `items` with their list.
+    Ok(match (refs.as_slice(), str_param(p, "item")) {
+        ([r], Some(_)) => json!({ "library": id, "kind": str_param(p, "kind"), "item": r.item, "group": to }),
+        _ => json!({ "library": id, "items": refs, "group": to }),
+    })
 }
 
 /// Where `library.add` and `library.moveItem` put an item: its `group` (none: out of any), and
@@ -2528,6 +2862,24 @@ impl<'a> Placement<'a> {
             })
             .transpose()?;
         Ok(lib.put(r, at, next_to.as_ref()))
+    }
+
+    /// Put the items `refs` of `lib` where this says, in their order: `before` or `after` puts the
+    /// first there and each other after the one before it, so they are of one kind → their group.
+    fn apply_all(&self, lib: &mut Library, refs: &[ItemRef], cmd: &str) -> Result<Option<String>> {
+        let Some((first, rest)) = refs.split_first() else { return Ok(None) };
+        if self.next_to.is_some() && rest.iter().any(|r| r.kind != first.kind) {
+            return Err(bad(cmd, "`before` and `after` take items of one kind"));
+        }
+        let to = self.apply(lib, first.clone(), cmd)?;
+        let at = self.group.map(|g| group_at(lib, g, cmd)).transpose()?;
+        let mut last = first;
+        for r in rest {
+            let next_to = self.next_to.is_some().then(|| (last.clone(), true));
+            lib.put(r.clone(), at, next_to.as_ref());
+            last = r;
+        }
+        Ok(to)
     }
 }
 

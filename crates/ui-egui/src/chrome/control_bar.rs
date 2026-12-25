@@ -769,7 +769,7 @@ pub(crate) fn control_version(app: &VectorcraftApp, ctx: &egui::Context) -> Opti
     };
     let session = &app.session;
     let tool = session.tool_id();
-    if !matches!(tool, "selection" | "directSelection" | "circle" | "selectByPath")
+    if !matches!(tool, "selection" | "directSelection" | vectorcraft_tools::shared::ID | "circle" | "selectByPath")
         || session.tool_editing()
         || session.tool_waiting()
         || !app.placing.pending.is_empty()

@@ -660,6 +660,9 @@ pub struct UiState {
     /// The Libraries panel's groups that are closed, as (library id, group name).
     #[serde(skip)]
     pub library_groups_closed: HashSet<(String, String)>,
+    /// The library whose items are selected in the Libraries panel, and the selected ones. Not saved.
+    #[serde(skip)]
+    pub(crate) library_picks: (String, Selection<crate::panels::libraries::ItemKey>),
     /// The Libraries panel's search text.
     #[serde(skip)]
     pub library_search: String,
@@ -1829,6 +1832,7 @@ impl Default for UiState {
             library_selection: HashMap::new(),
             libraries_list_view: false,
             library_groups_closed: HashSet::new(),
+            library_picks: Default::default(),
             library_search: String::new(),
             color_settings_scroll: false,
             find_font_in: String::new(),

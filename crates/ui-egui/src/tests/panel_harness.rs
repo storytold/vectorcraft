@@ -462,6 +462,18 @@ impl Panel {
         self.after();
     }
 
+    /// Clicks at `pos` with the keys `pressed` held at the press and `released` at the release.
+    pub(crate) fn click_at_changing(&mut self, pos: Pos2, pressed: Modifiers, released: Modifiers) {
+        let button = |pressed, modifiers| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers };
+        self.fixture.hold(pressed);
+        self.frame_with(vec![Event::PointerMoved(pos)]);
+        self.frame_with(vec![button(true, pressed)]);
+        self.fixture.hold(released);
+        self.frame_with(vec![button(false, released)]);
+        self.fixture.hold(Modifiers::NONE);
+        self.after();
+    }
+
     /// Presses at `pos` in the next frame without a preceding hover frame and keeps the button down until [`Panel::release`].
     pub(crate) fn press_at_next_frame(&mut self, pos: Pos2) {
         self.frame_with(vec![

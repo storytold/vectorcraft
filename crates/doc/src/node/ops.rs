@@ -498,17 +498,17 @@ impl Node {
         match &self.kind {
             NodeKind::Text(t) if self.projection().is_none() => t.letters_past_bounds(),
             NodeKind::SymbolInstance { .. } => symbols.map_or(0.0, |s| s.instance_letters_past(self)),
-            NodeKind::Repeat(r) => {
-                let past: Vec<f64> = r.repeated().iter().map(|n| n.letters_past_bounds(symbols)).collect();
-                let most = past.iter().copied().fold(0.0, f64::max);
-                match symbols {
-                    Some(s) => r.reach_of_copies(s, &past),
-                    None if most > 0.0 && matches!(r.kind, crate::RepeatKind::Repeater(_)) => {
+            NodeKind::Repeat(r) => match symbols {
+                Some(s) => r.reach_of_copies(s, |n| n.letters_past_bounds(symbols)),
+                None => {
+                    let most = r.repeated().iter().map(|n| n.letters_past_bounds(None)).fold(0.0, f64::max);
+                    if most > 0.0 && matches!(r.kind, crate::RepeatKind::Repeater(_)) {
                         r.transforms(None).into_iter().map(|t| most * crate::image_quad::max_stretch(t)).fold(most, f64::max)
+                    } else {
+                        most
                     }
-                    None => most,
                 }
-            }
+            },
             _ => self.children().into_iter().flatten().map(|n| n.letters_past_bounds(symbols)).fold(0.0, f64::max),
         }
     }

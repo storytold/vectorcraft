@@ -362,3 +362,23 @@ fn a_repeater_counts_the_reach_of_its_scaled_character_strokes() {
         assert_eq!(placed_type_reach(&symbols, &instance, projected), 0.0);
     }
 }
+
+/// Type in the enlarged copies of a symbol instance reaches as many times as far as the 9-slice
+/// guides of the symbol stretch it there, which is more than the copies are enlarged.
+#[test]
+fn a_repeater_counts_the_reach_of_type_that_guides_stretch_in_its_copies() {
+    let mut d = Document::new(400.0, 400.0);
+    d.symbols.push(Symbol { dynamic: false, name: "Wedge".into(), art: wedge(Point::new(40.0, 100.0), true) });
+    let instance = Arc::new(Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "Wedge".into(), xf: Affine::IDENTITY }));
+    let mut spec = RepeatSpec::repeater(vec![instance], square());
+    let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+    (grid.clipped, grid.content) = (false, 300.0);
+    let repeat = Node::new(NodeId(6), NodeKind::Repeat(spec));
+    let plain = type_reach_within(&d.symbol_boxes(), &repeat);
+    d.set_symbol_nine_slice("Wedge", Some(Default::default()));
+    let symbols = d.symbol_boxes();
+    let stretch = symbols.placed_stretch("Wedge", Affine::scale(3.0));
+    assert!(plain > 0.0 && stretch > 3.5, "setup: {plain} {stretch}");
+    let guided = type_reach_within(&symbols, &repeat);
+    assert!((guided - plain * stretch / 3.0).abs() < 1e-6 * guided, "{guided} is {stretch} / 3 times {plain}");
+}

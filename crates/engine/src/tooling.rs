@@ -85,7 +85,7 @@ pub(crate) struct HoverKey {
     behind_armed: bool,
 }
 
-/// The handle a borrowed Direct Selection tool would take from the Pen at the last hover.
+/// The handle a borrowed Direct Selection or Shared Points tool would take from the Pen at the last hover.
 #[derive(Clone, Copy)]
 pub(crate) struct BorrowedHandleHover {
     key: HoverKey,
@@ -247,7 +247,7 @@ impl Session {
         matches!(self.tool_id(), "type" | "areaType" | "typeOnPath" | "verticalType" | "verticalAreaType" | "verticalTypeOnPath" | "eyedropper")
     }
 
-    /// The selection tool chosen last (Selection, Direct Selection or Group Selection), which
+    /// The selection tool chosen last (Selection, Direct Selection, Group Selection or Shared Points), which
     /// `tool.selectLastSelection` chooses: the Selection tool until one is chosen.
     pub fn last_selection_tool(&self) -> &'static str {
         self.last_selection_tool.unwrap_or("selection")
@@ -358,10 +358,10 @@ impl Session {
     }
 
     /// Does tool `id` pick gradient mesh points (its `meshPoints` option): the Mesh tool, Direct
-    /// Selection, the Lasso, the Polygonal Lasso and the Eyedropper? Group Selection, which
-    /// selects whole objects, does not.
+    /// Selection, Shared Points, the Lasso, the Polygonal Lasso and the Eyedropper? Group Selection,
+    /// which selects whole objects, does not.
     pub fn picks_mesh_points(id: &str) -> bool {
-        matches!(id, "mesh" | "directSelection" | "lasso" | "polygonalLasso" | "eyedropper")
+        matches!(id, "mesh" | "directSelection" | vectorcraft_tools::shared::ID | "lasso" | "polygonalLasso" | "eyedropper")
     }
 
     /// Deactivate the tool and apply the actions it returns. In a batch, a Cancel is left out: the
@@ -387,11 +387,11 @@ impl Session {
         Ok(())
     }
 
-    /// The selection tools other than Direct Selection pick whole objects: with one of them chosen,
+    /// The selection tools other than Direct Selection and Shared Points pick whole objects: with one of them chosen,
     /// an object selected in a symbol instance's art gives way to the instance. The revision
     /// changes with it, so panels that cache by revision show the instance.
     fn select_whole_instance(&mut self, id: &str) {
-        if id != "directSelection"
+        if !matches!(id, "directSelection" | vectorcraft_tools::shared::ID)
             && vectorcraft_tools::catalog::is_selection_tool(id)
             && let Some(st) = self.active_mut()
             && st.selection.symbol_part.take().is_some()
@@ -402,12 +402,12 @@ impl Session {
 
     /// The selection tool Cmd lends tool `id` for a drag: the one chosen last; until one is,
     /// Direct Selection to the tools that edit anchors (the Pen) and Selection to the others.
-    /// Cmd+Alt lends Group Selection while Direct Selection is active. Cmd still lends the last
+    /// Cmd+Alt lends Group Selection while Direct Selection or Shared Points is active. Cmd still lends the last
     /// selection tool from other tools (Alt on the lent Direct Selection gesture stays copy/subtract).
-    /// Cmd alone lends Direct Selection the Selection tool, whose bounding box transforms the
+    /// Cmd alone lends Direct Selection and Shared Points the Selection tool, whose bounding box transforms the
     /// object (#3901; <https://community.adobe.com/t5/illustrator-discussions/handles-disappar-on-shape-with-direct-selection-tool/m-p/14848662>).
     /// Group Selection lends the Selection tool. The Selection tool lends Group Selection with
-    /// Cmd+Alt, or the last-used Direct or Group Selection with Cmd alone.
+    /// Cmd+Alt, or the last-used Direct Selection, Group Selection or Shared Points with Cmd alone.
     /// Perspective Selection keeps Cmd+Alt drags to copy objects on their perspective plane.
     /// None for the view tools.
     fn lent_tool(&self, id: &str, mods: &Mods) -> Option<&'static str> {
@@ -415,7 +415,7 @@ impl Session {
         if matches!(id, "hand" | "zoom" | "rotateView") {
             return None;
         }
-        if id == "directSelection" && mods.cmd {
+        if matches!(id, "directSelection" | vectorcraft_tools::shared::ID) && mods.cmd {
             return Some(if mods.alt { "groupSelection" } else { "selection" });
         }
         if id == "groupSelection" && mods.cmd {
@@ -575,8 +575,16 @@ impl Session {
     /// direction handle to mirror the opposite handle.
     fn lent_tool_at(&mut self, p: Point, mods: &Mods, view: ViewInfo) -> Option<&'static str> {
         let id = self.lent_tool(self.tool.id(), mods)?;
-        let behind =
-            self.tool.id() == "selection" && !mods.alt && self.with_tool_cx(view, |_, cx| vectorcraft_tools::select::selects_behind_at(cx, p));
+        let behind = self.tool.id() == "selection"
+            && !mods.alt
+            && self.with_tool_cx(view, |_, cx| {
+                // The handles that Shared Points, once lent, shows on points it picked together keep the press.
+                if id == vectorcraft_tools::shared::ID {
+                    vectorcraft_tools::select::selects_behind_at(&vectorcraft_tools::shared::tool_context(cx), p)
+                } else {
+                    vectorcraft_tools::select::selects_behind_at(cx, p)
+                }
+            });
         let kept = !behind && self.with_tool_cx(view, |t, cx| t.keeps_cmd_press(cx, p, *mods));
         (!behind && !kept).then_some(id)
     }
@@ -1333,13 +1341,15 @@ impl Session {
             || !self.prefs.allow_snapping
             || !view.smart_guides
             || view.pixel_preview
-            || self.lent_tool_at(ev.pos, &ev.mods, view) != Some("directSelection")
         {
             return;
         }
-        let point = self.with_tool_cx(view, |_, cx| {
-            vectorcraft_tools::direct::DirectSelectionTool::new(false).hovered_handle(cx, ev.pos, Mods { cmd: false, ..ev.mods })
-        });
+        let lent = match self.lent_tool_at(ev.pos, &ev.mods, view) {
+            Some("directSelection") => vectorcraft_tools::direct::DirectSelectionTool::new(false),
+            Some(vectorcraft_tools::shared::ID) => vectorcraft_tools::direct::DirectSelectionTool::shared_points(),
+            _ => return,
+        };
+        let point = self.with_tool_cx(view, |_, cx| lent.hovered_handle(cx, ev.pos, Mods { cmd: false, ..ev.mods }));
         self.borrowed_handle_hover = point.map(|point| BorrowedHandleHover {
             key: self.hover_key(&ev.mods),
             view,
@@ -2333,6 +2343,12 @@ impl Session {
         (plain || self.tool_busy()) && self.plane_key(key).is_some() || self.with_tool_cx(view, |t, cx| t.claims_key_with(cx, key, mods))
     }
 
+    /// The anchors of other paths that an arrow key moves with the direct-selected ones, as the `with`
+    /// of `object.nudge` (see `Tool::nudged_along`).
+    pub fn tool_nudged_along(&mut self, view: ViewInfo) -> Vec<Value> {
+        self.with_tool_cx(view, |t, cx| t.nudged_along(cx))
+    }
+
     /// The current state of a toggle the active tool can change with `key`.
     pub fn tool_key_toggle_state(&mut self, key: ToolKey, view: ViewInfo) -> Option<bool> {
         self.with_tool_cx(view, |t, cx| t.key_toggle_state(cx, key))
@@ -2978,6 +2994,12 @@ impl Session {
         self.tool_drag.zip(self.open_interaction()).is_some_and(|(drag, open)| drag != open)
     }
 
+    /// Whether a command ended the interaction of the drag of the press under way, and none is open
+    /// now: the rest of the drag has nothing to preview in.
+    fn press_drag_ended(&self) -> bool {
+        self.press_drag.is_some() && self.tool_drag.is_some() && self.open_interaction().is_none()
+    }
+
     /// The [`crate::Interaction::id`] of the open interaction, also while a command from outside it runs.
     fn open_interaction(&self) -> Option<u64> {
         self.shown_or_held_interaction().map(|it| it.id)
@@ -3056,13 +3078,15 @@ impl Session {
     /// Whether `a` is not applied, because the open interaction is not the tool's own: a preview, a
     /// commit or a cancel of a gesture whose interaction has ended ([`Self::tool_drag_ended`]), an
     /// action of a drag the same gesture then starts over, or a cancel of a gesture that began no
-    /// interaction (a marquee). A commit or a cancel also ends the gesture's drag.
+    /// interaction (a marquee). A preview is not applied either when the drag's interaction has ended
+    /// and none is open ([`Self::press_drag_ended`]). A commit or a cancel also ends the gesture's drag.
     fn skips_for_ended_drag(&mut self, a: &Action) -> bool {
         let closes = matches!(a, Action::Commit | Action::CommitMeshClick { .. } | Action::Cancel);
         let ended = self.tool_drag_ended() || (self.ended_gesture && self.open_interaction().is_some());
         let skips = match a {
             Action::Begin(_) => self.ended_gesture && self.open_interaction().is_some(),
-            Action::Preview(..) | Action::Commit => ended,
+            Action::Preview(..) => ended || self.press_drag_ended(),
+            Action::Commit => ended,
             Action::CommitMeshClick { .. } => self.tool_drag.is_none() || self.tool_drag != self.open_interaction(),
             Action::Cancel => ended || (self.tool_drag.is_none() && self.open_interaction().is_some() && !self.interaction_joined_by_tool()),
             _ => false,

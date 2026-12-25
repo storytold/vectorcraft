@@ -281,7 +281,7 @@ fn release(s: &mut Session, _: &Value) -> Result<Value> {
     if shapes.is_empty() {
         return Err(bad("object.compoundShape.release", "select a compound shape"));
     }
-    let ids = s.edit("Release Compound Shape", |d, sel| {
+    let ids = s.edit_keeping_template_sources("Release Compound Shape", &shapes, |d, sel| {
         let (mut items, mut released) = (vec![], vec![]);
         for id in &shapes {
             let members = d.node(*id).and_then(Node::children).ok_or(EngineError::NoNode(*id))?;

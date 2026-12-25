@@ -4369,13 +4369,7 @@ mod tests {
     #[test]
     fn the_reach_of_an_instance_holds_letters_that_its_guides_stretch() {
         let mut d = Document::new(400.0, 400.0);
-        type_symbol(&mut d, 60.0);
-        // The frame fills the cell between the guides of the art, which is twice as wide and high.
-        let back = Arc::new(rect(&mut d, Rect::new(-100.0, -50.0, 300.0, 150.0), 0.0));
-        Arc::make_mut(&mut d.symbols[0].art).children_mut().unwrap().insert(0, back);
-        d.set_symbol_nine_slice("Type", Some(crate::SymbolNineSlice::default()));
-        let inner = instance(&mut d, "Type", Affine::IDENTITY);
-        symbol(&mut d, "Outer", vec![inner]);
+        guided_type_symbols(&mut d);
         for name in ["Type", "Outer"] {
             let n = instance(&mut d, name, Affine::scale(3.0));
             let letters = drawn_letters(&d, &n);
@@ -4383,6 +4377,71 @@ mod tests {
             let reach = n.reach_bounds_with(&d.symbol_boxes()).unwrap();
             assert!(holds(reach, letters), "{name}: {reach:?} holds {letters:?}");
         }
+    }
+
+    /// A symbol "Type" of [`type_symbol`] whose frame fills the cell between its 9-slice guides, half
+    /// as wide and high as its art, and a symbol "Outer" that shows it.
+    fn guided_type_symbols(d: &mut Document) {
+        type_symbol(d, 60.0);
+        let back = Arc::new(rect(d, Rect::new(-100.0, -50.0, 300.0, 150.0), 0.0));
+        Arc::make_mut(&mut d.symbols[0].art).children_mut().unwrap().insert(0, back);
+        d.set_symbol_nine_slice("Type", Some(crate::SymbolNineSlice::default()));
+        let inner = instance(d, "Type", Affine::IDENTITY);
+        symbol(d, "Outer", vec![inner]);
+    }
+
+    /// An unclipped Repeater that draws `source` in a cell of its own size at `content` percent.
+    fn enlarging_repeater(d: &mut Document, source: Node, content: f64) -> Node {
+        let boundary = rect(d, Rect::new(0.0, 0.0, 20.0, 20.0), 0.0);
+        let mut spec = crate::RepeatSpec::repeater(vec![Arc::new(source)], Arc::new(boundary));
+        let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        (grid.content, grid.clipped) = (content, false);
+        Node::new(d.alloc_id(), NodeKind::Repeat(spec))
+    }
+
+    /// The reach of an unclipped Repeater holds the letters of its enlarged copies where the guides of
+    /// their symbols stretch them more than the copies: those of an instance, of an instance in the
+    /// art of another symbol, and of a Repeater in a Repeater.
+    #[test]
+    fn the_reach_of_a_repeater_holds_letters_that_guides_stretch_in_its_copies() {
+        fn letters_of_copies(d: &Document, repeat: &Node) -> Vec<Rect> {
+            let NodeKind::Repeat(spec) = &repeat.kind else { panic!("a Repeat") };
+            let copies = spec.expand(Some(d));
+            let art = copies.iter().flat_map(|copy| copy.children().unwrap());
+            art.flat_map(|n| if matches!(n.kind, NodeKind::Repeat(_)) { letters_of_copies(d, n) } else { vec![drawn_letters(d, n)] }).collect()
+        }
+        let mut d = Document::new(400.0, 400.0);
+        guided_type_symbols(&mut d);
+        let source = instance(&mut d, "Type", Affine::IDENTITY);
+        let direct = enlarging_repeater(&mut d, source.clone(), 300.0);
+        let outer = instance(&mut d, "Outer", Affine::IDENTITY);
+        let in_symbol = enlarging_repeater(&mut d, outer, 300.0);
+        let inner = enlarging_repeater(&mut d, source, 150.0);
+        let nested = enlarging_repeater(&mut d, inner, 200.0);
+        for (repeat, what) in [(direct, "an instance"), (in_symbol, "in another symbol"), (nested, "in a nested Repeater")] {
+            let letters = letters_of_copies(&d, &repeat);
+            assert!(letters.iter().any(|l| l.height() > 4.5 * LETTERS.height()), "setup, {what}: more than 3 times as high: {letters:?}");
+            let reach = repeat.reach_bounds_with(&d.symbol_boxes()).unwrap();
+            assert!(letters.iter().all(|l| holds(reach, *l)), "{what}: {reach:?} holds {letters:?}");
+        }
+    }
+
+    /// The character strokes in an enlarged copy of an instance reach as far as those of an instance
+    /// that is as large, which its guides stretch more.
+    #[test]
+    fn the_character_strokes_of_a_repeaters_copies_reach_as_far_as_guides_stretch_them() {
+        let mut d = Document::new(400.0, 400.0);
+        guided_type_symbols(&mut d);
+        let art = Arc::make_mut(&mut d.symbols[0].art);
+        let NodeKind::Text(t) = &mut Arc::make_mut(&mut art.children_mut().unwrap()[1]).kind else { panic!("type") };
+        (t.runs[0].style.stroke, t.runs[0].style.stroke_width) = (Paint::solid(Color::BLACK), 10.0);
+        let source = instance(&mut d, "Type", Affine::IDENTITY);
+        let repeat = enlarging_repeater(&mut d, source.clone(), 300.0);
+        let large = instance(&mut d, "Type", Affine::scale(3.0));
+        let boxes = d.symbol_boxes();
+        let reach = |n: &Node| crate::live::max_char_reach(n, &boxes);
+        assert!(reach(&large) > 3.5 * reach(&source) && reach(&source) > 0.0, "setup: the guides stretch the strokes more than 3 times");
+        assert!((reach(&repeat) - reach(&large)).abs() < 1e-6, "{} {}", reach(&repeat), reach(&large));
     }
 
     /// A stroke that an override paints on the letters can take them out of the frame.
