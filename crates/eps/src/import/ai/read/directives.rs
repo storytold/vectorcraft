@@ -789,11 +789,12 @@ impl<'a> Reader<'a> {
         }
         let art = match (kids.len(), kids.pop()) {
             (1, Some(one)) => one,
-            (_, last) => Node::group(self.doc.alloc_id(), kids.into_iter().chain(last).map(Arc::new).collect()),
+            // An id of the art's own reader, as the ids of `head.parts` are.
+            (_, last) => Node::group(sub.doc.alloc_id(), kids.into_iter().chain(last).map(Arc::new).collect()),
         };
-        // The group a definition holds its art in, when it holds one object and isn't linked to a
-        // graphic style.
-        let linked = sub.style_links.iter().any(|(id, _)| *id == art.id);
+        // The group a definition holds its art in, when it holds one object, isn't linked to a
+        // graphic style and isn't a part that a dynamic symbol's instances may change.
+        let linked = sub.style_links.iter().any(|(id, _)| *id == art.id) || (dynamic && head.parts.iter().any(|(id, _)| *id == art.id));
         let art = match symbol_art_member(&art).filter(|_| !linked).cloned() {
             Some(m) => Arc::unwrap_or_clone(m),
             None => art,
@@ -803,6 +804,9 @@ impl<'a> Reader<'a> {
         self.reid_masks(&mut art, 0);
         self.remap_symbol_slots_and_styles(&read_art, &art, &mut sub);
         let named = self.unique_symbol_name(if name.is_empty() { "Symbol" } else { &name });
+        if !head.parts.is_empty() {
+            self.symbol_parts.insert(named.clone(), super::dynamic::part_paths(&read_art, head.parts));
+        }
         self.doc.symbols.push(Symbol { name: named.clone(), art: Arc::new(art), dynamic });
         if let Some(reg) = registration.and_then(symbol_registration) {
             self.doc.set_symbol_registration(&named, reg);

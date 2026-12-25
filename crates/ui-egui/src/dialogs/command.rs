@@ -854,7 +854,10 @@ fn row(command: &str, key: &str, value: &Value, setting: Setting) -> Option<Para
     let (_, label) = row_name(crate::i18n::current(), command, key);
     if let Some(options) = rasterize_color_models(command, key, setting.cmyk).or_else(|| choices(command, key)) {
         let options = options.iter().map(|(l, v)| ((*v).to_string(), Label::from(form::choice_label(l)))).collect();
-        return Some(Param::new(key, label, ParamKind::choice(options, value.as_str().map(str::to_string))));
+        let param = Param::new(key, label, ParamKind::choice(options, value.as_str().map(str::to_string)));
+        // Custom names the switches in use and is no preset to apply.
+        let presets = command == crate::menus::snapping_presets::COMMAND;
+        return Some(if presets { param.disabled_options([crate::menus::snapping_presets::CUSTOM.0]) } else { param });
     }
     if command == "text.areaOptions" && key == "flow" {
         let options =
@@ -1082,6 +1085,7 @@ fn choices(command: &str, key: &str) -> Option<form::Choices> {
         ("object.rasterize", "background") => Some(RASTERIZE_BACKGROUNDS),
         ("object.mesh.create", "appearance") => Some(MESH_APPEARANCES),
         ("object.repeat.options", "gridType") => Some(REPEAT_GRID_TYPES),
+        (crate::menus::snapping_presets::COMMAND, "preset") => Some(crate::menus::snapping_presets::CHOICES),
         _ => None,
     }
 }

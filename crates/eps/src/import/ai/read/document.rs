@@ -1262,6 +1262,9 @@ impl<'a> Reader<'a> {
         {
             n.extras_mut().symbol_overrides = list.into_iter().filter(|s| !s.is_empty()).collect();
         }
+        // Another app that changes an instance VectorCraft wrote may keep that entry as it was: its
+        // own changes go over those.
+        self.instance_changes(o);
         if let Some(kind) = o.nums(crate::ai_editing::OPAQUE_INK_KEY).first().copied().filter(|v| *v == 1.0 || *v == 2.0)
             && let Some(n) = self.last_object().filter(|n| matches!(n.kind, NodeKind::Image(_)) && n.extras().colorize.is_some())
         {
@@ -1814,6 +1817,19 @@ impl<'a> Reader<'a> {
         (styles, ids, (!notes.is_empty()).then(|| notes.join(" ")))
     }
 
+    /// An error that names everything in the data that isn't read, when there is any.
+    fn check_supported(&mut self) -> Result<(), String> {
+        if !self.unknown.is_empty() {
+            let ops: Vec<String> = self.unknown.iter().map(|o| format!("`{o}`")).collect();
+            self.unsupported.insert(format!("operators VectorCraft doesn't know ({})", ops.join(", ")));
+        }
+        if !self.unsupported.is_empty() {
+            let list: Vec<&str> = self.unsupported.iter().map(String::as_str).collect();
+            return Err(format!("it has {}, which VectorCraft doesn't read from it yet", join_and(&list)));
+        }
+        Ok(())
+    }
+
     pub(super) fn finish(mut self) -> Result<Structure, String> {
         if self.graph.is_some() {
             self.graph_plain();
@@ -1828,14 +1844,7 @@ impl<'a> Reader<'a> {
         if self.trace.take().is_some() {
             self.warn(super::trace::DRAWN);
         }
-        if !self.unknown.is_empty() {
-            let ops: Vec<String> = self.unknown.iter().map(|o| format!("`{o}`")).collect();
-            self.unsupported.insert(format!("operators VectorCraft doesn't know ({})", ops.join(", ")));
-        }
-        if !self.unsupported.is_empty() {
-            let list: Vec<&str> = self.unsupported.iter().map(String::as_str).collect();
-            return Err(format!("it has {}, which VectorCraft doesn't read from it yet", join_and(&list)));
-        }
+        self.check_supported()?;
         if self.doc.layers.is_empty() {
             return Err("it has no layers".into());
         }
@@ -2111,6 +2120,7 @@ impl<'a> Reader<'a> {
             bindings,
             bindings_skipped,
             mixed_inks: self.mixed_inks,
+            line_strokes: HashMap::new(),
             warnings,
         })
     }
