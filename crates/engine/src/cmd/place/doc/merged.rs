@@ -50,7 +50,7 @@
 use std::cmp::Reverse;
 use std::ops::Range;
 
-use super::{Char, Chars, Direct, MAX_PARAGRAPHS, Part, Reader, Run, boxes, bytes_at, each_prl, notes, run_at, u16_at, u32_at};
+use super::{Char, Chars, Direct, MAX_PARAGRAPHS, Part, Reader, Run, boxes, each_prl, notes, run_at, u16_at, u32_at};
 
 /// The most cells a row can have.
 const MAX_CELLS: usize = 63;
@@ -95,14 +95,18 @@ struct Row {
 
 impl Row {
     /// The definitions of a TDefTableOperand; None when it is damaged. A cell without a TC80 has the
-    /// default one.
+    /// default one, but an operand that ends in a cell's TC80 is damaged, and so is one whose edges go back.
     fn of(op: &[u8]) -> Option<Self> {
         let count = usize::from(*op.get(2)?);
         if count > MAX_CELLS {
             return None;
         }
         let edge = |i: usize| u16_at(op, 3 + 2 * i).map(|v| i32::from(v as i16));
-        let tcgrf = |i: usize| bytes_at(op, 3 + 2 * (count + 1) + TC80 * i, TC80).and_then(|tc| u16_at(tc, 0)).unwrap_or_default();
+        let tcs = op.get(3 + 2 * (count + 1)..)?;
+        if tcs.len() < TC80 * count && !tcs.len().is_multiple_of(TC80) {
+            return None;
+        }
+        let tcgrf = |i: usize| u16_at(tcs, TC80 * i).unwrap_or_default();
         let next = next_across((0..count).map(|i| tcgrf(i) & 3));
         let mut cells = Vec::with_capacity(count);
         for i in 0..count {
@@ -112,7 +116,12 @@ impl Row {
                 (merge, Some(next)) if merge == next => Merge::Next,
                 _ => Merge::First,
             };
-            cells.push(Cell { width: (edge(i + 1)? - edge(i)?).max(0), across, down: vertical((tcgrf >> 5) & 3) });
+            // A cell can have no width.
+            let width = edge(i + 1)? - edge(i)?;
+            if width < 0 {
+                return None;
+            }
+            cells.push(Cell { width, across, down: vertical((tcgrf >> 5) & 3) });
         }
         Some(Self { left: edge(0)?, cells })
     }
