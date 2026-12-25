@@ -308,17 +308,17 @@ fn read(bytes: &[u8]) -> Option<Val> {
 
 /// Most character styles read of a text document, and most styles a run's style is followed
 /// through to the ones they are based on.
-const MAX_SHEETS: usize = 4096;
+pub(crate) const MAX_SHEETS: usize = 4096;
 const MAX_SHEETS_BASED_ON: usize = 16;
-const MAX_STYLE_NAME_BYTES: usize = 256;
+pub(crate) const MAX_STYLE_NAME_BYTES: usize = 256;
 /// The catalog stores tabs as JSON objects, unlike the story's compact tab vectors.
 const MAX_PARA_STYLE_TABS: usize = 1 << 16;
-const NORMAL_CHAR_STYLE: &str = "[Normal Character Style]";
-const NORMAL_PARA_STYLE: &str = "[Normal Paragraph Style]";
+pub(crate) const NORMAL_CHAR_STYLE: &str = "[Normal Character Style]";
+pub(crate) const NORMAL_PARA_STYLE: &str = "[Normal Paragraph Style]";
 
 /// Most runs of manual kerning read of one story; the characters past them keep their style's
 /// kerning.
-const MAX_KERN_RUNS: usize = 1 << 16;
+pub(crate) const MAX_KERN_RUNS: usize = 1 << 16;
 
 /// Most frames read of one story, and most path segments of a frame.
 pub(crate) const MAX_FRAMES: usize = 4096;
@@ -627,14 +627,17 @@ fn mojikumi_sets(doc: &Val) -> Vec<Option<Mojikumi>> {
         "GyomatsuYakumonoHankaku" => Some(Mojikumi::GyomatsuYakumonoHankaku),
         "GyomatsuYakumonoZenkaku" => Some(Mojikumi::GyomatsuYakumonoZenkaku),
         "YakumonoZenkaku" => Some(Mojikumi::YakumonoZenkaku),
+        "GyomatsuYakumonoZenkakuOrHankaku" => Some(Mojikumi::GyomatsuYakumonoZenkakuOrHankaku),
+        "TsumeGumi" => Some(Mojikumi::TsumeGumi),
+        "BetaGumi" => Some(Mojikumi::BetaGumi),
         _ => None,
     })
 }
 
 /// Most tab stops read for one paragraph.
-const MAX_TABS: usize = 1024;
+pub(crate) const MAX_TABS: usize = 1024;
 /// Largest tab stop position read (in the text document's units), as `text.tabs.set` takes it.
-const MAX_TAB_POSITION: f64 = 100_000.0;
+pub(crate) const MAX_TAB_POSITION: f64 = 100_000.0;
 /// Most tab stops a story's paragraphs take in all: a paragraph style's stops are copied into
 /// every paragraph that has them. The paragraphs past it take the default stops, with a warning.
 const MAX_STORY_TABS: usize = 1 << 20;
@@ -702,7 +705,7 @@ struct Style {
     fill: Option<Color>,
     stroke: Option<Color>,
     /// The paint of the fill or the stroke in place of its colour: the one the art style named by
-    /// key 5 of its paint gives ([`Texts::with_paints`]), a pattern placed in the document or a
+    /// key 5 of its paint gives ([`Texts::with_paints`]), a pattern placed in art space or a
     /// colour linked to its swatch. `None` for any other paint, which keeps its colour.
     fill_paint: Option<Paint>,
     stroke_paint: Option<Paint>,
@@ -784,6 +787,18 @@ fn dictionary_language(code: f64) -> Option<&'static str> {
         58.0 => "ml",
         _ => return None,
     })
+}
+
+/// The number of dictionary language `tag` (a BCP 47 tag as [`dictionary_language`] gives it), the
+/// lowest where several numbers give one tag. `None` for a tag no number gives.
+pub(crate) fn dictionary_language_code(tag: &str) -> Option<u8> {
+    (0..=u8::MAX).find(|code| dictionary_language(f64::from(*code)) == Some(tag))
+}
+
+/// Share `share` of a justification option (1.0 is 100%) in percent, to four decimals, so the
+/// file's 1.2 is the default 120% exactly.
+pub(crate) fn justification_percent(share: f64) -> f64 {
+    (share * 1e6).round() / 1e4
 }
 
 /// The automatic kerning of a character style (its key 11).
@@ -951,7 +966,7 @@ impl Texts {
     }
 
     /// The text document with its characters painted by `paints`: the paints of the editing data's
-    /// art styles that are one paint, a pattern placed in the document or a colour linked to its
+    /// art styles that are one paint, a pattern placed in art space or a colour linked to its
     /// swatch, by the style's name. A run's fill or stroke (key 53 or 54) is a paint whose key 0
     /// is a colour (grey, RGB or CMYK) and whose key 5 names the art style that paints it. In
     /// users' files (used locally, never committed), such a style is one paint, always its fill's,
@@ -962,7 +977,8 @@ impl Texts {
     ///   the style, so the type keeps its ink only when it takes the style's paint;
     /// - a pattern, whose key 0 is black (`/0 0 /1 [ 1 0 ]`). Its matrix is in art space, as a
     ///   path's pattern fill has it: the files' own pages tile the type with the matrix a path's
-    ///   fill would get there.
+    ///   fill would get there. In a symbol's art, art space is the one the type's own place, the
+    ///   gradients and the images of the art are written in, y up about the symbol's own axes.
     pub(super) fn with_paints(self, paints: HashMap<String, Paint>) -> Texts {
         Texts { paints, ..self }
     }
@@ -978,9 +994,9 @@ impl Texts {
         self
     }
 
-    /// The named character sheets with core formatting and inherited values.
-    /// Other attributes remain on the effective runs.
-    pub(super) fn character_style_defs(&self, scale: f64, own_scales: &HashMap<String, f64>) -> Vec<TextStyleDef> {
+    /// The named character sheets with core formatting and inherited values, at the scales
+    /// [`Self::paragraph_style_defs`] takes. Other attributes remain on the effective runs.
+    pub(super) fn character_style_defs(&self, scale: f64, own_scales: &HashMap<String, f64>, unlinked: f64) -> Vec<TextStyleDef> {
         self.char_sheets
             .iter()
             .zip(&self.char_style_names)
@@ -988,8 +1004,9 @@ impl Texts {
                 let name = name.as_ref()?;
                 let c = char_style(
                     &self.character_style(Some(sheet), MAX_SHEETS_BASED_ON),
-                    scale * own_scales.get(name).copied().unwrap_or(1.0),
-                    Affine::IDENTITY,
+                    scale * style_scale(name, NORMAL_CHAR_STYLE, own_scales, unlinked),
+                    // A pattern places here when it does in a run: at the size of the page.
+                    Affine::scale(scale),
                 );
                 let values = serde_json::to_value(&c).ok()?;
                 let mut attrs = serde_json::Map::new();
@@ -1025,15 +1042,14 @@ impl Texts {
 
     /// The unique named paragraph styles, with inherited attributes flattened at the same scale
     /// used for the text's effective paragraph styles: `scale` (the document's art scale) times the
-    /// own scale `own_scales` gives the style's name ([`linked_own_scales`]), 1 for a name it
-    /// leaves out. A duplicate name is not safely applicable.
-    pub(super) fn paragraph_style_defs(&self, scale: f64, own_scales: &HashMap<String, f64>) -> Vec<TextStyleDef> {
+    /// style's own ([`style_scale`]). A duplicate name is not safely applicable.
+    pub(super) fn paragraph_style_defs(&self, scale: f64, own_scales: &HashMap<String, f64>, unlinked: f64) -> Vec<TextStyleDef> {
         self.para_sheets
             .iter()
             .zip(&self.para_style_names)
             .filter_map(|(sheet, name)| {
                 let name = name.as_ref()?;
-                let style = para_style(&self.para(Some(sheet)), scale * own_scales.get(name).copied().unwrap_or(1.0));
+                let style = para_style(&self.para(Some(sheet)), scale * style_scale(name, NORMAL_PARA_STYLE, own_scales, unlinked));
                 Some(TextStyleDef { name: name.clone(), attrs: style.style_attrs() })
             })
             .collect()
@@ -2395,10 +2411,11 @@ impl Story {
         // The text document measures in the art's units too: the document's scale carries its
         // sizes and spacings onto the page (a Large Canvas copy is written at 1:10; #2031).
         let scale = scale * art_scale(to_doc);
-        // Patterns stay where the document has them, wherever the type's text space is (`xf`'s
-        // determinant is 1, or -1 when it mirrors, so it can be inverted; a pattern that still doesn't map to finite
-        // numbers keeps its colour, see `char_style`).
-        let to_text = xf.inverse();
+        // Patterns, placed in art space, go where the type's own place goes, onto the document or
+        // into a symbol's space (`to_doc`), wherever the type's text space is (`xf`'s determinant is
+        // 1, or -1 when it mirrors, so it can be inverted; type whose pattern doesn't place there
+        // keeps its colour, see `char_style`).
+        let to_text = xf.inverse() * to_doc;
         let chars: Vec<char> = text.chars().collect();
         let mut runs = vec![];
         let mut kerns = Kerns::new(&self.kerns);
@@ -2677,14 +2694,12 @@ fn para_style(p: &Para, scale: f64) -> ParaStyle {
         style_name: p.style_name.clone(),
         justification: {
             let d = JustificationOptions::default();
-            // Rounded, so the file's 1.2 is the default 120% exactly.
-            let pct = |share: f64| (share * 1e6).round() / 1e4;
             let [word, letter, glyph] = p.spacing;
             let mut j = JustificationOptions {
-                word_spacing: word.map_or(d.word_spacing, |v| v.map(pct)),
-                letter_spacing: letter.map_or(d.letter_spacing, |v| v.map(pct)),
-                glyph_scaling: glyph.map_or(d.glyph_scaling, |v| v.map(pct)),
-                auto_leading: p.auto_leading.map_or(d.auto_leading, pct),
+                word_spacing: word.map_or(d.word_spacing, |v| v.map(justification_percent)),
+                letter_spacing: letter.map_or(d.letter_spacing, |v| v.map(justification_percent)),
+                glyph_scaling: glyph.map_or(d.glyph_scaling, |v| v.map(justification_percent)),
+                auto_leading: p.auto_leading.map_or(d.auto_leading, justification_percent),
                 ..d
             };
             // Out of range or out of order, as `text.setFormat` would refuse them.
@@ -2700,18 +2715,25 @@ fn para_style(p: &Para, scale: f64) -> ParaStyle {
     }
 }
 
+/// Does a pattern's tile place by `xf`: a transform of finite numbers that can be inverted? One whose
+/// determinant is past the range of numbers can't.
+pub(super) fn pattern_places(xf: &Affine) -> bool {
+    let det = xf.determinant();
+    det.is_finite() && det.abs() >= 1e-12 && xf.is_finite()
+}
+
 /// The character style of character attributes `s`: its font from the fonts the app has (the
 /// installed copy its font record names, [`DocFont::font`]), its lengths (size, leading, baseline
 /// shift, stroke width) scaled by `scale`, its patterns placed in the type's text space by
-/// `to_text` (the document → its text space), where they stay as the document has them, and its
-/// swatch colours linked to their swatches.
+/// `to_text` (art space → its text space), and its swatch colours linked to their swatches.
 fn char_style(s: &Style, scale: f64, to_text: Affine) -> CharStyle {
     let (family, style, version, postscript) =
         s.font.clone().unwrap_or_else(|| (CharStyle::default().font_family, "Regular".to_string(), None, None));
     // A fill or stroke that is on takes its style's paint in place of its colour.
     let paint = |color: Option<Color>, styled: &Option<Paint>| match (color, styled) {
-        // A pattern that can't be placed (the type's text space out of range) keeps the colour.
-        (Some(_), Some(Paint::Pattern { pattern, xf })) if (to_text * *xf).is_finite() => {
+        // A pattern that can't be placed (its matrix can't be inverted at the type's size on the
+        // page, or the type's text space is out of range) keeps the colour.
+        (Some(_), Some(Paint::Pattern { pattern, xf })) if pattern_places(&(to_text * *xf)) => {
             Paint::Pattern { pattern: pattern.clone(), xf: to_text * *xf }
         }
         (Some(_), Some(linked @ Paint::Solid { swatch: Some(_), .. })) => linked.clone(),
@@ -2720,7 +2742,7 @@ fn char_style(s: &Style, scale: f64, to_text: Affine) -> CharStyle {
     // Type without a stroke keeps the stroke's defaults, as its weight is 0.
     let (stroke_cap, stroke_join, stroke_miter_limit) =
         if s.stroke.is_some() { (s.stroke_cap, s.stroke_join, s.stroke_miter_limit) } else { (LineCap::Butt, LineJoin::Miter, 10.0) };
-    CharStyle {
+    let mut style = CharStyle {
         style_name: s.style_name.clone(),
         font_family: family,
         font_style: style,
@@ -2756,7 +2778,9 @@ fn char_style(s: &Style, scale: f64, to_text: Affine) -> CharStyle {
         aki_left: s.aki_left,
         aki_right: s.aki_right,
         ..CharStyle::default()
-    }
+    };
+    style.keep_stroke_in_range();
+    style
 }
 
 /// How many document points one unit of the art is: `to_doc`'s scale, which carries the art's
@@ -2784,12 +2808,21 @@ fn sheet_index(value: Option<&Val>, sheets: &[Val]) -> Option<usize> {
     (n >= 0.0 && n < sheets.len() as f64 && n.fract() == 0.0).then_some(n as usize)
 }
 
+/// The own scale the text style `name` is defined at: the one `own_scales` gives it
+/// ([`linked_own_scales`]), or else `unlinked`. Where `unlinked` isn't 1, type keeps the lengths of
+/// the data and is drawn larger by its matrix; the Normal style `normal` of the catalog `name` is in,
+/// which new type starts in, is at the document's size there whatever type is in it.
+fn style_scale(name: &str, normal: &str, own_scales: &HashMap<String, f64>, unlinked: f64) -> f64 {
+    let starts = unlinked != 1.0 && name == normal;
+    own_scales.get(name).copied().filter(|_| !starts).unwrap_or(unlinked)
+}
+
 /// The own scale ([`Story::own_scale`]) each named text style is flattened at, for the text
 /// objects the document keeps, each given with the own scale it was made at. A style whose linked
 /// type shares one scale is defined at that scale so its text matches it. Where the linked type has several scales, the one the
 /// most text objects have wins; a tie goes to the scale nearest 1. A style no text object links is
-/// left out (it is defined at scale 1).
-pub(super) fn linked_own_scales<'a>(objects: impl IntoIterator<Item = (f64, &'a TextObject)>, character: bool) -> HashMap<String, f64> {
+/// left out ([`style_scale`] says what it is defined at).
+pub(crate) fn linked_own_scales<'a>(objects: impl IntoIterator<Item = (f64, &'a TextObject)>, character: bool) -> HashMap<String, f64> {
     let same = |a: f64, b: f64| (a - b).abs() <= 1e-9 * a.max(b);
     let mut tally: HashMap<&'a str, Vec<(f64, usize)>> = HashMap::new();
     for (scale, t) in objects {
@@ -2825,6 +2858,19 @@ mod tests {
     fn normal_character_style_uses_the_scale_of_implicitly_linked_text() {
         let text = TextObject::point(Point::ZERO, "Body", CharStyle { size: 20.0, ..CharStyle::default() });
         assert_eq!(linked_own_scales([(2.0, &text)], true).get(NORMAL_CHAR_STYLE), Some(&2.0));
+    }
+
+    /// Where type keeps the lengths of the data, only the Normal style of a style's own catalog is at
+    /// the document's size whatever type is in it: a style that has the other catalog's Normal name is
+    /// at the scale of the type in it, as any other is.
+    #[test]
+    fn a_style_with_the_other_catalogs_normal_name_takes_its_types_scale() {
+        for (normal, other) in [(NORMAL_CHAR_STYLE, NORMAL_PARA_STYLE), (NORMAL_PARA_STYLE, NORMAL_CHAR_STYLE)] {
+            let linked = HashMap::from([(normal.to_string(), 1.0), (other.to_string(), 1.0)]);
+            assert_eq!(style_scale(normal, normal, &linked, 10.0), 10.0);
+            assert_eq!(style_scale(other, normal, &linked, 10.0), 1.0);
+            assert_eq!(style_scale(other, normal, &HashMap::new(), 10.0), 10.0);
+        }
     }
 
     /// The records of a text document's font list that name one font share the widths the file's
@@ -2991,7 +3037,8 @@ mod tests {
         let doc = read(
             b"/0 << /3 << /0 [ << /0 << /0 (YakumonoHankaku) >> >> << /0 << /0 (GyomatsuYakumonoHankaku) >> >> \
               << /0 << /0 (GyomatsuYakumonoZenkaku) >> >> << /0 << /0 (YakumonoZenkaku) >> >> \
-              << /0 << /0 (TsumeGumi) >> >> << /0 << >> >> ] >> >>",
+              << /0 << /0 (GyomatsuYakumonoZenkakuOrHankaku) >> >> << /0 << /0 (TsumeGumi) >> >> << /0 << /0 (BetaGumi) >> >> \
+              << /0 << /0 (Editorial) >> >> << /0 << >> >> ] >> >>",
         )
         .unwrap();
         assert_eq!(
@@ -3001,6 +3048,9 @@ mod tests {
                 Some(Mojikumi::GyomatsuYakumonoHankaku),
                 Some(Mojikumi::GyomatsuYakumonoZenkaku),
                 Some(Mojikumi::YakumonoZenkaku),
+                Some(Mojikumi::GyomatsuYakumonoZenkakuOrHankaku),
+                Some(Mojikumi::TsumeGumi),
+                Some(Mojikumi::BetaGumi),
                 None,
                 None
             ]
@@ -3215,7 +3265,7 @@ mod tests {
         assert_eq!(style(b"/5 << >> /6 0").style_name, None);
         assert_eq!(style(b"/5 << /2 19 >>").style_name, None);
 
-        let defs = texts.paragraph_style_defs(1.0, &HashMap::new());
+        let defs = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0);
         let heading = defs.iter().find(|def| def.name == "Heading").unwrap();
         assert_eq!(heading.attrs.get("left_indent"), Some(&serde_json::json!(8.0)));
         assert_eq!(heading.attrs.get("first_line_indent"), Some(&serde_json::json!(2.0)));
@@ -3225,7 +3275,7 @@ mod tests {
 
         let mut texts = texts;
         texts.bound_named_paragraph_tabs(1);
-        let names: Vec<_> = texts.paragraph_style_defs(1.0, &HashMap::new()).into_iter().map(|def| def.name).collect();
+        let names: Vec<_> = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0).into_iter().map(|def| def.name).collect();
         assert_eq!(names, [NORMAL_PARA_STYLE, "Heading"]);
         let parent = texts.para(Some(&read(b"/5 << >> /6 2").unwrap()));
         assert!(parent.style_name.is_none());
@@ -3584,7 +3634,7 @@ mod tests {
     }
 
     /// Texts whose characters may name the art style "Anon 1", which paints with "Dots" at (10, 20)
-    /// in the document, and "Solid", which isn't a pattern.
+    /// in art space, and "Solid", which isn't a pattern.
     fn patterned_texts() -> Texts {
         let patterns = HashMap::from([("Anon 1".to_string(), dots_at((10.0, 20.0))), ("Solid".to_string(), Paint::solid(Color::WHITE))]);
         Texts {
@@ -3607,7 +3657,7 @@ mod tests {
 
     /// Key 5 of a run's fill or stroke names the art style that paints it: one that paints with a
     /// pattern gives the run that pattern in place of the colour of key 0 (black), placed in the
-    /// type's text space where the document has it. A fill or stroke that is off stays off, and a
+    /// type's text space where art space has it. A fill or stroke that is off stays off, and a
     /// key 5 that isn't the name of such a style, or isn't a name at all, keeps the colour.
     #[test]
     fn a_run_painted_by_a_patterns_art_style_takes_the_pattern() {
@@ -3634,8 +3684,34 @@ mod tests {
         }
         // A text space the pattern can't be placed in keeps the colour.
         let run = read(format!("/6 << /53 {} >>", black("/5 (Anon 1)")).as_bytes()).unwrap();
-        for to_text in [Affine::new([1e308, 0.0, 0.0, 1e308, 0.0, 0.0]), Affine::new([f64::NAN, 0.0, 0.0, 1.0, 0.0, 0.0])] {
+        for to_text in [
+            Affine::new([1e308, 0.0, 0.0, 1e308, 0.0, 0.0]),
+            // The numbers are finite and the determinant isn't.
+            Affine::new([1e200, 0.0, 0.0, 1e200, 0.0, 0.0]),
+            Affine::new([f64::NAN, 0.0, 0.0, 1.0, 0.0, 0.0]),
+            Affine::new([5e-7, 0.0, 0.0, 5e-7, 0.0, 0.0]),
+        ] {
             assert_eq!(char_style(&texts.style(Some(&run)), 1.0, to_text).fill, black_paint.clone(), "{to_text:?}");
+        }
+    }
+
+    /// A named character style leaves out a fill that is a pattern, which it has no place for. Whether
+    /// the pattern places is told at the size of the page, as for a run: one too small for the art's
+    /// size is a pattern on a page ten times as large, and the color of the fill without it.
+    #[test]
+    fn a_named_styles_tiny_pattern_is_told_at_the_size_of_the_page() {
+        let tiny = Paint::Pattern { pattern: "Dots".into(), xf: Affine::scale(5e-7) };
+        let sheet = "/0 (Dotted) /6 << /1 8 /53 << /99 /CAITextPaint /0 << /0 0 /1 [ 1.0 0.0 ] >> /5 (Anon 1) >> >>";
+        let texts = Texts {
+            char_sheets: vec![read(sheet.as_bytes()).unwrap()],
+            char_style_names: vec![Some("Dotted".to_string())],
+            ..patterned_texts().with_paints(HashMap::from([("Anon 1".to_string(), tiny)]))
+        };
+        for (scale, has_fill) in [(1.0, true), (10.0, false)] {
+            let defs = texts.character_style_defs(scale, &HashMap::new(), 1.0);
+            assert_eq!(defs.len(), 1, "{scale}");
+            assert_eq!(defs[0].attrs.get("size").and_then(serde_json::Value::as_f64), Some(8.0 * scale), "{scale}");
+            assert_eq!(defs[0].attrs.contains_key("fill"), has_fill, "{scale}: {:?}", defs[0].attrs);
         }
     }
 
@@ -3658,16 +3734,23 @@ mod tests {
         assert_eq!(paints(&format!("/6 << /56 false /53 {} /54 {} >>", red("/5 (Anon 1)"), red("/5 (Anon 1)"))), (Paint::None, Paint::None));
     }
 
-    /// A run's pattern stays where the document has it whatever the type's own text space: turned
-    /// and moved point type, and area type, whose text space is the document's.
+    /// A run's pattern goes from art space where the type's own place goes, onto a document, one at
+    /// ten times the art's size and a symbol's space (whose art has its own axes), whatever the
+    /// type's own text space: turned and moved point type, and area type, whose text space is the
+    /// document's.
     #[test]
-    fn a_runs_pattern_stays_where_the_document_has_it() {
-        let to_doc = Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 100.0]);
-        for frame in [
+    fn a_runs_pattern_goes_where_the_types_place_goes() {
+        let frames = [
             FrameKind::Point([0.0, 1.0, -1.0, 0.0, 30.0, 40.0]),
             FrameKind::Point([2.0, 0.0, 0.0, 2.0, -7.0, 3.0]),
             FrameKind::Area(area_segments(), AreaFrame::default(), NO_MATRIX),
-        ] {
+        ];
+        let maps = [
+            Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 100.0]),
+            Affine::new([10.0, 0.0, 0.0, -10.0, 0.0, 1000.0]),
+            Affine::new([1.0, 0.0, 0.0, -1.0, 8141.5, 8241.5]),
+        ];
+        for (to_doc, frame) in maps.iter().flat_map(|m| frames.iter().map(move |f| (*m, f))) {
             let mut st = story("type", &[0.0], &Para::default());
             st.frames = vec![frame.clone()];
             st.runs[0].1.fill_paint = Some(dots_at((10.0, 20.0)));
@@ -3678,8 +3761,11 @@ mod tests {
             for (paint, at) in [(&t.runs[0].style.fill, Point::new(10.0, 20.0)), (&t.runs[0].style.stroke, Point::new(-3.0, 8.0))] {
                 let Paint::Pattern { pattern, xf } = paint else { panic!("{paint:?}") };
                 assert_eq!(pattern, "Dots");
-                let corner = t.xf * *xf * Point::ZERO;
-                assert!((corner - at).hypot() < 1e-9, "{frame:?}: {corner:?}");
+                // The tile's corner and a point on each of its axes, for its turn and scale too.
+                for tile in [Point::ZERO, Point::new(1.0, 0.0), Point::new(0.0, 1.0)] {
+                    let (got, want) = (t.xf * *xf * tile, to_doc * (at + tile.to_vec2()));
+                    assert!((got - want).hypot() < 1e-6, "{to_doc:?}, {frame:?}, {tile:?}: {got:?} for {want:?}");
+                }
             }
         }
     }

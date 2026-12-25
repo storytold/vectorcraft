@@ -193,6 +193,11 @@ pub trait PrintService {
     fn makes_copies(&self) -> bool {
         false
     }
+    /// Whether the service draws a job's pages in RGB, so a CMYK document is written in sRGB.
+    /// Without it, the document's own CMYK colors go to the print queue.
+    fn draws_in_srgb(&self) -> bool {
+        false
+    }
     /// Whether Setup… can open the system's printer settings.
     fn has_setup(&self) -> bool {
         false
@@ -229,7 +234,8 @@ pub enum PrinterLookup<T> {
 /// A paper size a printer's driver offers.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Paper {
-    /// The driver's keyword for it (`Letter`, `CR80`), or its form name on Windows (the number when unnamed).
+    /// The driver's keyword for it (`Letter`, `CR80`), or its name on Windows (with its size when another
+    /// size has the same name).
     pub key: String,
     /// What the driver calls it (`US Letter`); the keyword when it gives no name.
     pub label: String,
@@ -286,19 +292,23 @@ pub fn ppd_papers(ppd: &str) -> Vec<Paper> {
     papers
 }
 
-/// The paper sizes in tab-separated lines of number, name, width and height (hundredths of an inch), as Windows'
-/// printer settings list them (`PrinterSettings.PaperSizes`). The same limits as [`ppd_papers`] apply. A name
+/// A paper side of `um` micrometers in hundredths of an inch. The side is cut to tenths of a millimeter before it is
+/// rounded, as Windows' own printer settings give it: 104775 µm (4⅛ in) is 412, not 413.
+fn paper_hundredths(um: u32) -> u32 {
+    (um / 100 * 100).saturating_add(127) / 254
+}
+
+/// The paper sizes a Windows printer's driver lists (`craft::print::windows_paper_sizes`), in hundredths of an inch
+/// ([`paper_hundredths`]). The same limits as [`ppd_papers`] apply. A name
 /// listed again with another size stays in the list, keyed by its name and size, and every size of that name
 /// shows its size in inches after the name; one listed again with the same size is left out.
-pub fn windows_papers(out: &str) -> Vec<Paper> {
+pub fn windows_papers(sizes: &[craft::print::WindowsPaperSize]) -> Vec<Paper> {
     let mut papers: Vec<Paper> = Vec::new();
-    for line in out.lines() {
-        let fields: Vec<&str> = line.trim_end_matches('\r').split('\t').map(str::trim).collect();
-        let [key, label, w, h] = fields[..] else { continue };
-        let (Ok(w), Ok(h)) = (w.parse::<f64>(), h.parse::<f64>()) else { continue };
-        if !key.is_empty() {
-            let label = if label.is_empty() { key } else { label };
-            let (width, height) = (w * 0.72, h * 0.72);
+    for size in sizes {
+        let label = size.name.trim();
+        if !label.is_empty() {
+            let (w, h) = (paper_hundredths(size.width), paper_hundredths(size.height));
+            let (width, height) = (f64::from(w) * 0.72, f64::from(h) * 0.72);
             let key = format!("{label}\t{w}x{h}");
             push_paper(&mut papers, Paper { key, label: label.into(), width, height });
         }
@@ -551,21 +561,30 @@ pub fn checked_options(printer: &str, offered: &[PrinterOption], chosen: &serde_
 /// print; `None` otherwise.
 pub fn script_printers(app: &mut VectorcraftApp) -> Option<Printers> {
     let service = app.services.print.as_mut().filter(|s| s.scripts_may_print())?;
-    let (for_printer, spooler_copies) = (!service.turns_landscape(), service.makes_copies());
-    Some(Printers::new(service.printers().into_iter().map(|p| (p.name, p.default)), for_printer).with_spooler_copies(spooler_copies))
+    let (for_printer, spooler_copies, draws_in_srgb) = (!service.turns_landscape(), service.makes_copies(), service.draws_in_srgb());
+    let printers = Printers::new(service.printers().into_iter().map(|p| (p.name, p.default)), for_printer);
+    Some(printers.with_spooler_copies(spooler_copies).with_srgb_drawing(draws_in_srgb))
 }
 
 /// Runs the engine command `id`. A `script.run`, or a `script.startup.run` whose reason is not
 /// `launch`, started here lists the printers its first run may print to ([`script_printers`]), and
 /// only that run lists them; the runs `script.startup.run` queues list the same printers as they
 /// start ([`crate::script_runs::poll`]). The startup scripts run at launch list no printers, so the
-/// first window does not wait on the print service.
+/// first window does not wait on the print service. The first run started here also gets the
+/// workspaces it may change ([`crate::workspaces::for_script`]), at launch too.
 pub(crate) fn execute_listing_printers(app: &mut VectorcraftApp, id: &str, params: &Value) -> Result<Value, String> {
     let lists = id == "script.run" || (id == "script.startup.run" && params.get("reason").and_then(Value::as_str) != Some("launch"));
     let listed = if lists { script_printers(app) } else { None };
     app.session.script_printers = listed.clone();
+    if matches!(id, "script.run" | "script.startup.run") {
+        app.session.script_workspaces = Some(crate::workspaces::for_script(&app.ui));
+    }
     let r = app.session.execute(id, params).map_err(|e| e.to_string());
     app.session.script_printers = None;
+    app.session.script_workspaces = None;
+    // A run that went to its end here, not frame by frame, left its changes. Nothing else could
+    // change the workspaces meanwhile.
+    crate::workspaces::apply_script_changes(app);
     if id == "script.startup.run" && r.is_ok() {
         app.queued_script_printers = listed.filter(|_| app.session.script_running());
     }
@@ -773,7 +792,7 @@ pub(crate) fn run_with_preview(app: &mut VectorcraftApp, p: &Value, preview: Opt
         return Err("The print service cannot apply a paper keyword for this job.".into());
     }
     let mut q = json!({});
-    for k in ["preset", "settings", "format", "level", "dataFormat", "flattenerPreset", "maxPages"] {
+    for k in ["preset", "settings", "format", "level", "dataFormat", "flattenerPreset", "documentColors", "maxPages"] {
         // An explicit null `maxPages` goes on, so the engine rejects it instead of printing every page.
         if let Some(v) = p.get(k).filter(|v| !v.is_null() || k == "maxPages") {
             q[k] = v.clone();
@@ -830,6 +849,14 @@ pub(crate) fn run_with_preview(app: &mut VectorcraftApp, p: &Value, preview: Opt
     // A printer's own PDF interpreter gets every copy in the PDF: nothing else asks it for them.
     if !direct_pdf && app.services.print.as_ref().is_some_and(|s| s.makes_copies()) {
         q["spoolerCopies"] = json!(true);
+    }
+    // A printer that interprets the PDF itself gets the document's own ink numbers.
+    if q.get("documentColors").is_none() {
+        if direct_pdf {
+            q["documentColors"] = json!("device");
+        } else if app.services.print.as_ref().is_some_and(|s| s.draws_in_srgb()) {
+            q["documentColors"] = json!("srgb");
+        }
     }
     let mut v = match preview {
         Some(preview) => app.session.execute_print_preview(&q, preview),

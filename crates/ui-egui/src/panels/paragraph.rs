@@ -845,18 +845,27 @@ fn current_mojikumi_entry(app: &VectorcraftApp, custom: &[vectorcraft_doc::Mojik
     .flatten()
 }
 
+/// The Mojikumi Set menu's label of the document's own set `name`: the name, marked as custom when a
+/// built-in set's label reads the same in any case.
+fn custom_mojikumi_label(name: &str) -> String {
+    let same = |label: &str| label.to_lowercase() == name.to_lowercase();
+    if mojikumi_sets().iter().any(|set| same(set.0)) { crate::i18n::fmt(tl!("{name} (custom)"), &[("name", name)]) } else { name.to_owned() }
+}
+
 /// Japanese composition: how punctuation is spaced (JLREQ 3.1), with the East Asian options. Blank while the paragraphs' sets differ.
 fn mojikumi_row(app: &mut VectorcraftApp, ui: &mut Ui) {
     let builtin = mojikumi_sets();
     let custom = app.session.active().map(|st| st.doc.mojikumi_sets.clone()).unwrap_or_default();
     let mut entries: Vec<Entry<u32>> = builtin.iter().enumerate().map(|(i, set)| Entry::new(i as u32, set.0)).collect();
-    entries.extend(custom.iter().enumerate().map(|(i, set)| Entry::new((builtin.len() + i) as u32, set.name.clone())));
+    entries.extend(custom.iter().enumerate().map(|(i, set)| Entry::new((builtin.len() + i) as u32, custom_mojikumi_label(&set.name))));
     let current = current_mojikumi_entry(app, &custom).map(|i| i as u32);
     let Some(i) = pick_row(ui, tl!("Mojikumi Set"), "pa-mojikumi", &entries, current) else { return };
     if let Some((_, _, key)) = builtin.get(i as usize) {
         format(app, json!({"mojikumi": key}));
     } else if let Some(set) = (i as usize).checked_sub(builtin.len()).and_then(|i| custom.get(i)) {
-        format(app, json!({"mojikumi": set.name}));
+        // A built-in set's value chooses that set; in another case it chooses the document's own.
+        let name = if builtin.iter().any(|own| own.2 == set.name) { set.name.to_uppercase() } else { set.name.clone() };
+        format(app, json!({"mojikumi": name}));
     }
 }
 
@@ -1166,15 +1175,18 @@ fn set_kinsoku_type(app: &mut VectorcraftApp, key: &str) {
 }
 
 /// The Mojikumi Set menu's entries, translated: each one's label, its set and its `mojikumi` value
-/// for `text.setFormat`. The five predefined sets come first, then Line-end Punctuation Half Width,
+/// for `text.setFormat`. The eight predefined sets come first, then Line-end Punctuation Half Width,
 /// the set new type gets.
-fn mojikumi_sets() -> [(&'static str, Mojikumi, &'static str); 6] {
+fn mojikumi_sets() -> [(&'static str, Mojikumi, &'static str); 9] {
     [
         (tl!("None"), Mojikumi::None, "none"),
         (tl!("YakumonoHankaku"), Mojikumi::YakumonoHankaku, "yakumonoHankaku"),
         (tl!("GyomatsuYakumonoHankaku"), Mojikumi::GyomatsuYakumonoHankaku, "gyomatsuYakumonoHankaku"),
         (tl!("GyomatsuYakumonoZenkaku"), Mojikumi::GyomatsuYakumonoZenkaku, "gyomatsuYakumonoZenkaku"),
         (tl!("YakumonoZenkaku"), Mojikumi::YakumonoZenkaku, "yakumonoZenkaku"),
+        (tl!("GyomatsuYakumonoZenkakuOrHankaku"), Mojikumi::GyomatsuYakumonoZenkakuOrHankaku, "gyomatsuYakumonoZenkakuOrHankaku"),
+        (tl!("TsumeGumi"), Mojikumi::TsumeGumi, "tsumeGumi"),
+        (tl!("BetaGumi"), Mojikumi::BetaGumi, "betaGumi"),
         (tl!("Line-end Punctuation Half Width"), Mojikumi::LineEndHalf, "lineEndHalf"),
     ]
 }
