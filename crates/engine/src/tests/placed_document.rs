@@ -1142,6 +1142,35 @@ fn an_svg_is_placed_by_its_art_without_template_sublayers() {
     }
 }
 
+/// Batch centers a file it places in the open document by the bounds of its art, which leave out the
+/// template sublayers that an effect of a symbol or a group would read.
+#[test]
+fn a_batch_places_files_by_their_art_without_template_sublayers() {
+    for (kind, source) in [("symbol", dressed_symbol_source as fn(&str, &str, Sublayer)), ("group", dressed_group_source)] {
+        let [art, template, empty] = [Sublayer::Art, Sublayer::Template, Sublayer::EmptyTemplate].map(|sublayer| {
+            let dir = vectorcraft_testkit::TempDir::new("batch-template-bounds");
+            source(&dir.join("card.vectorcraft").to_string_lossy(), "distort.transform", sublayer);
+            let mut s = session();
+            let commands = json!([{"command": "object.unlockAll"}]);
+            let r = s.execute("action.batch", &json!({"folder": dir.to_string_lossy(), "placeInSameDocument": true, "commands": commands})).unwrap();
+            assert_eq!((&r["count"], &r["failed"]), (&json!(1), &json!(0)), "{r}");
+            let doc = &s.doc().unwrap().doc;
+            // Where the first path or symbol instance lands.
+            let mut at = None;
+            doc.node(NodeId(r["processed"][0]["placed"].as_u64().unwrap())).unwrap().walk(&mut |n| {
+                at = at.or(match &n.kind {
+                    NodeKind::Path { .. } => n.geometric_bounds().map(|b| b.origin()),
+                    NodeKind::SymbolInstance { xf, .. } => Some(xf.translation().to_point()),
+                    _ => None,
+                });
+            });
+            at.expect("the art")
+        });
+        assert_eq!(template, empty, "{kind}: a template sublayer is left out");
+        assert_ne!(art, empty, "{kind}: an ordinary sublayer counts");
+    }
+}
+
 #[test]
 fn a_placed_document_is_vectors_in_every_output() {
     let dir = Folder::new("placed-outputs");
@@ -1918,6 +1947,34 @@ fn with_link_a_pdf_page_places_linked() {
     assert_eq!(r["embedded"], json!([id.0]), "{r}");
     assert_eq!(s.doc().unwrap().doc.node(id).unwrap().kind_label(), "Clip Group");
     assert!(near(centre_colour(&s.doc().unwrap().doc), RED));
+}
+
+/// A Pathfinder effect on a placed document does nothing. Break Link and Expand leave it off the
+/// group of the art, which they make as they do without it, and keep a hidden one listed.
+#[test]
+fn an_editable_copy_leaves_out_the_placed_documents_pathfinder_effect() {
+    let dir = Folder::new("placed-pathfinder-effect");
+    let src = dir.file("src.vectorcraft");
+    source(&src, 100.0, 50.0, RED, 1);
+    let effect = |visible| vectorcraft_doc::Effect { id: "pathfinder.add".into(), params: json!({}), visible };
+    let copy = |command: &str, effects: Vec<vectorcraft_doc::Effect>| {
+        let mut s = session();
+        let id = place(&mut s, &src);
+        s.edit("test", |d, _| {
+            d.node_mut(id).unwrap().appearance.effects = effects;
+            Ok(())
+        })
+        .unwrap();
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute(command, &json!({})).unwrap();
+        s.doc().unwrap().doc.node(id).cloned().unwrap()
+    };
+    for command in ["links.embed", "object.expand"] {
+        let plain = copy(command, vec![]);
+        assert!(matches!(plain.kind, NodeKind::Group { .. }), "{command}");
+        assert!(copy(command, vec![effect(true)]) == plain, "{command}: the art it gives without the effect");
+    }
+    assert_eq!(copy("links.embed", vec![effect(true), effect(false)]).appearance.effects, [effect(false)]);
 }
 
 /// The colour at the centre of `r` in `doc`.
@@ -3937,6 +3994,63 @@ fn live_art_placed_by(src: &str, xf: craft_geom::Affine) -> Node {
     vectorcraft_render::effects::expand_live_deep(Some(&doc), &n)
 }
 
+/// The live art of a placed document cuts its symbols at their 9-slice guides in the file, then
+/// places what that gives: the corner square keeps its size in the file and takes the scale of the
+/// placement. An instance at its natural size scales as a whole, also where it stays an instance.
+#[test]
+fn live_art_of_a_placed_document_keeps_its_9_slice_guides() {
+    use craft_geom::Affine;
+
+    /// The boxes of the filled paths `n` draws, the art of its symbol instances included.
+    fn boxes(doc: &Document, n: &Node, out: &mut Vec<Rect>) {
+        match &n.kind {
+            NodeKind::SymbolInstance { .. } => boxes(doc, &vectorcraft_render::effects::outline_object(Some(doc), n).unwrap(), out),
+            NodeKind::Path { path, .. } if n.appearance.fill().is_some_and(|f| !matches!(f.paint, Paint::None)) => out.extend(path.bounds()),
+            _ => n.children().into_iter().flatten().for_each(|c| boxes(doc, c, out)),
+        }
+    }
+
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("placed-nine-slice");
+    let frame = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let (corner, center) = (Rect::new(0.0, 0.0, 10.0, 10.0), Rect::new(45.0, 45.0, 55.0, 55.0));
+    let resized = Affine::scale_non_uniform(2.0, 1.5);
+    // The guides are a quarter in from each edge: the 50 pt between them become 150 by 100 pt.
+    let sliced = [Rect::new(0.0, 0.0, 200.0, 150.0), corner, Rect::new(85.0, 65.0, 115.0, 85.0)];
+    let natural = [frame, corner, center];
+    for (kind, in_file, xf) in [("instance", sliced, resized), ("nested", sliced, resized), ("own stroke", natural, Affine::IDENTITY)] {
+        let mut d = Document::new(300.0, 200.0);
+        let squares = natural.map(|r| Arc::new(Node::path(d.alloc_id(), shapes::rectangle(r), look(RED))));
+        let art = Node::group(d.alloc_id(), squares.to_vec());
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Panel".into(), art: Arc::new(art) });
+        d.set_symbol_nine_slice("Panel", Some(Default::default()));
+        let mut art = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Panel".into(), xf });
+        if kind == "own stroke" {
+            art.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0).into();
+        }
+        let src = dir.file(&format!("{kind}.vectorcraft"));
+        write_with_effect(&src, d, art, if kind == "nested" { "symbol" } else { "path" });
+        for placement in [
+            Affine::IDENTITY,
+            Affine::new([0.0, 1.0, -1.0, 0.0, 200.0, 0.0]),
+            Affine::new([1.6, 0.0, 0.0, 1.6, 20.0, 10.0]),
+            Affine::scale_non_uniform(2.0, 1.0),
+        ] {
+            let mut s = session();
+            let id = place(&mut s, &src);
+            let doc = s.doc().unwrap().doc.with_placed_art();
+            let mut n = doc.node(id).unwrap().clone();
+            let NodeKind::PlacedDocument(p) = &mut n.kind else { panic!("a placed document") };
+            p.xf = placement;
+            let mut found = vec![];
+            boxes(&doc, &vectorcraft_render::effects::expand_live_deep(Some(&doc), &n), &mut found);
+            let want = in_file.map(|r| placement.transform_rect_bbox(r));
+            let same = |(a, b): (&Rect, &Rect)| [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().all(|gap| gap.abs() < 1e-6);
+            assert!(found.len() == want.len() && found.iter().zip(&want).all(same), "{kind}, {placement:?}: {found:?}, expected {want:?}");
+        }
+    }
+}
+
 /// A Transform effect that turns and stretches a placed document's art about its top left corner
 /// turns the other way in reflected art, stretches the other axis in art turned by 90 degrees, and
 /// keeps to the corner that was the top left one.
@@ -4610,6 +4724,289 @@ fn editable_copies_of_a_clipping_placed_document_clip_by_its_frame() {
             assert!(doc.node(clip).unwrap().clips() && !doc.node(shown).unwrap().clips(), "{command}, {how}");
         }
     }
+}
+
+/// A blend with four steps between a blue 40 by 20 pt placed document and a red one turned by 90°,
+/// each in a group of its own when `grouped`.
+fn blend_of_placed(s: &mut Session, dir: &Folder, grouped: bool) -> NodeId {
+    let keys = [("blue.vectorcraft", BLUE, 100.0, 0.0), ("red.vectorcraft", RED, 300.0, 90.0)].map(|(name, rgb, x, turn)| {
+        let src = dir.file(name);
+        source(&src, 40.0, 20.0, rgb, 0);
+        let r = s.execute("file.place", &json!({"path": src, "at": [x, 150]})).unwrap();
+        let id = NodeId(r["ids"][0].as_u64().unwrap());
+        s.edit("Turn", |d, _| {
+            let layer = d.layers[0].id;
+            let mut n = (*d.remove(id)?).clone();
+            n.transform(craft_geom::Affine::rotate_about(f64::to_radians(turn), craft_geom::Point::new(x, 150.0)), false);
+            if grouped {
+                n = Node::group(d.alloc_id(), vec![n.into()]);
+            }
+            Ok(d.insert(Some(layer), usize::MAX, n)?)
+        })
+        .unwrap()
+    });
+    let blend = s.execute("object.blend.make", &json!({"ids": keys.map(|k| k.0), "steps": 4})).unwrap();
+    NodeId(blend["id"].as_u64().unwrap())
+}
+
+/// Expand keeps the steps of a blend between placed documents where the canvas draws them: each is
+/// a turned copy of the art of the nearer key, not a shape between the two keys' paths, and has the
+/// full size of the placed document.
+#[test]
+fn expanding_a_blend_of_turned_placed_documents_keeps_its_steps() {
+    let dir = Folder::new("placed-expand-blend");
+    for grouped in [false, true] {
+        let mut s = session();
+        let blend = blend_of_placed(&mut s, &dir, grouped);
+        let drawn = vectorcraft_render::expand_live(s.doc().unwrap().doc.node(blend).unwrap());
+        assert_eq!(drawn.len(), 6, "grouped {grouped}");
+        s.select(|_, sel| sel.set([blend])).unwrap();
+        s.execute("object.expand", &json!({})).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        assert!(!doc.has_placed(), "grouped {grouped}");
+        let steps = doc.node(blend).unwrap().children().unwrap();
+        assert_eq!(steps.len(), drawn.len(), "grouped {grouped}");
+        let fills = |n: &Node| {
+            let mut fills = vec![];
+            n.walk(&mut |c| fills.extend(c.path_data().and(c.appearance.fill()).map(|f| f.paint.clone()).filter(|p| !p.is_none())));
+            fills
+        };
+        let (blue, red) = (fills(&steps[0]), fills(&steps[5]));
+        assert!(blue.len() == 1 && red.len() == 1 && blue != red, "{blue:?}, {red:?}");
+        for (i, (step, drawn)) in steps.iter().zip(&drawn).enumerate() {
+            let (a, b) = (step.geometric_bounds().unwrap(), drawn.geometric_bounds().unwrap());
+            assert!(
+                (a.origin() - b.origin()).hypot() < 0.01 && (a.size() - b.size()).to_vec2().hypot() < 0.01,
+                "step {i}, grouped {grouped}: {a:?}, {b:?}"
+            );
+            assert_eq!(&fills(step), if i < 3 { &blue } else { &red }, "step {i}, grouped {grouped}");
+        }
+        s.execute("edit.undo", &json!({})).unwrap();
+        let undone = s.doc().unwrap().doc.node(blend).unwrap();
+        assert!(matches!(undone.kind, NodeKind::Blend { .. }), "one undo restores the blend, grouped {grouped}");
+    }
+}
+
+/// The symbol instances in the art of blended placed documents stay instances, as those in other
+/// blends do. The instance in the art of a placed document outside the blend becomes its art.
+#[test]
+fn expanding_a_blend_of_placed_documents_keeps_its_symbol_instances() {
+    let dir = Folder::new("placed-expand-blend-symbols");
+    let src = dir.file("badge.vectorcraft");
+    star_source(&src, "star");
+    let mut s = session();
+    let [a, b, alone] = [100, 200, 300].map(|x| {
+        let r = s.execute("file.place", &json!({"path": src, "at": [x, 150]})).unwrap();
+        NodeId(r["ids"][0].as_u64().unwrap())
+    });
+    let r = s.execute("object.blend.make", &json!({"ids": [a.0, b.0], "steps": 1})).unwrap();
+    let blend = NodeId(r["id"].as_u64().unwrap());
+    s.select(|_, sel| sel.set([blend, alone])).unwrap();
+    s.execute("object.expand", &json!({})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert!(!doc.has_placed());
+    let instances = |id: NodeId| {
+        let mut n = 0;
+        doc.node(id).unwrap().walk(&mut |c| n += usize::from(matches!(c.kind, NodeKind::SymbolInstance { .. })));
+        n
+    };
+    assert_eq!((instances(blend), instances(alone)), (3, 0));
+    assert_eq!(doc.symbols.len(), 1, "every copy uses one symbol");
+}
+
+/// The steps of an expanded blend between placed documents of two sizes draw the strokes and pattern
+/// tiles in the art of the file's symbols as the canvas draws them in the blend.
+#[test]
+fn expanding_a_blend_of_placed_documents_places_the_art_of_its_symbols_in_each_step() {
+    let dir = Folder::new("placed-expand-blend-symbol-art");
+    let src = dir.file("symbols.vectorcraft");
+    let mut d = Document::new(200.0, 100.0);
+    let mut rect = |r: Rect, look: Appearance| Arc::new(Node::path(d.alloc_id(), shapes::rectangle(r), look));
+    let solid = |c: [u8; 3]| Paint::solid(Color::rgb8(c[0], c[1], c[2]));
+    // The stroke covers x 20 to 40 at the left side of the frame.
+    let frame = rect(Rect::new(30.0, 30.0, 100.0, 70.0), Appearance::basic(solid(BLUE), solid(RED), 20.0));
+    let tiles = Paint::Pattern { pattern: "Stripes".into(), xf: craft_geom::Affine::IDENTITY };
+    let tiled = rect(Rect::new(130.0, 20.0, 190.0, 80.0), Appearance::basic(tiles, Paint::None, 0.0));
+    let mut stripes = vectorcraft_doc::PatternDef::new("Stripes", vec![rect(Rect::new(0.0, 0.0, 20.0, 40.0), look(BLUE))]);
+    stripes.tile = Rect::new(0.0, 0.0, 40.0, 40.0);
+    d.patterns.push(stripes);
+    for (i, (name, art)) in [("Frame", frame), ("Tiled", tiled)].into_iter().enumerate() {
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: name.into(), art });
+        let shown = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: name.into(), xf: craft_geom::Affine::IDENTITY });
+        d.insert(Some(d.layers[0].id), i, shown).unwrap();
+    }
+    write(&src, &vectorcraft_format::save_file(&d));
+
+    let mut s = session();
+    let keys = [[50, 135, 60, 30], [240, 120, 120, 60]].map(|rect| {
+        let r = s.execute("file.place", &json!({"path": src, "rect": rect})).unwrap();
+        r["ids"][0].as_u64().unwrap()
+    });
+    let r = s.execute("object.blend.make", &json!({"ids": keys, "steps": 1})).unwrap();
+    let blend = NodeId(r["id"].as_u64().unwrap());
+    // How the canvas places the file in each step.
+    let mut placements = vec![];
+    for step in vectorcraft_render::expand_live(s.doc().unwrap().doc.node(blend).unwrap()) {
+        step.walk(&mut |n| {
+            if let NodeKind::PlacedDocument(p) = &n.kind {
+                placements.push(p.art_xf(Rect::new(0.0, 0.0, 200.0, 100.0)).unwrap());
+            }
+        });
+    }
+    let scales: Vec<f64> = placements.iter().map(|m| m.determinant().sqrt()).collect();
+    assert!(scales.len() == 3 && scales[0] < scales[1] && scales[1] < scales[2], "{scales:?}");
+    let before = picture(&s);
+    s.select(|_, sel| sel.set([blend])).unwrap();
+    s.execute("object.expand", &json!({})).unwrap();
+    let after = picture(&s);
+
+    let doc = &s.doc().unwrap().doc;
+    let steps = doc.node(blend).unwrap().children().unwrap();
+    assert_eq!(steps.len(), 3);
+    for (i, (step, m)) in steps.iter().zip(&placements).enumerate() {
+        let mut shown = vec![];
+        step.walk(&mut |n| {
+            if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+                shown.push((symbol.clone(), n.art_stroke_scale()));
+            }
+        });
+        assert_eq!(shown.len(), 2, "step {i}: {shown:?}");
+        assert_eq!(shown[0].0, "Frame", "step {i}");
+        assert!((shown[0].1 - scales[i]).abs() < 1e-9, "step {i}: {shown:?}, {scales:?}");
+        let tiled = doc.symbols.iter().find(|s| s.name == shown[1].0).unwrap();
+        let Paint::Pattern { xf, .. } = &tiled.art.appearance.fill().unwrap().paint else { panic!("step {i}: the tiles stay tiles") };
+        for (a, b) in xf.as_coeffs().into_iter().zip(m.as_coeffs()) {
+            assert!((a - b).abs() < 1e-9, "step {i}: {xf:?}, {m:?}");
+        }
+        // Inside the stroke, and inside the frame next to it.
+        for (x, want) in [(36.0, RED), (44.0, BLUE)] {
+            let at = *m * craft_geom::Point::new(x, 50.0);
+            for (what, picture) in [("the blend", &before), ("the steps", &after)] {
+                let color = picture_at(picture, at.x as usize, at.y as usize);
+                assert!(near(color, want), "step {i}, {what} at {at:?}: {color:?}");
+            }
+        }
+    }
+    let mut names: Vec<&str> = doc.symbols.iter().map(|s| s.name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["Frame", "Tiled", "Tiled 2", "Tiled 3"], "the steps share the frame");
+    let share = changed(&before, &after);
+    assert!(share < 0.005, "{share} of the picture changed");
+}
+
+/// The copies that Expand makes for the steps of a blend count against its limit together. The copy
+/// of a placed document outside a blend does not.
+#[test]
+fn expand_limits_the_copies_of_placed_documents_in_blends() {
+    use std::collections::HashSet;
+
+    use crate::cmd::{expand::expand_placed_under, expand_intertwines, place::document::Passes};
+    let dir = Folder::new("placed-expand-blend-limit");
+    let mut s = session();
+    let blend = blend_of_placed(&mut s, &dir, false);
+    let alone = place(&mut s, &dir.file("blue.vectorcraft"));
+    let doc = &s.doc().unwrap().doc;
+    // The objects that `id` holds once it is expanded, and what is left of `limit`.
+    let objects = |doc: &Document, limit: usize, id: NodeId| {
+        let (mut d, mut left) = (Document::clone(doc), limit);
+        expand_placed_under(&mut d, &[id], &mut left, &mut HashSet::new(), &mut Passes::default())
+            .map(|_| (d.node(id).unwrap().count_with_masks(), left))
+    };
+    let (one, left) = objects(doc, 7, alone).unwrap();
+    assert!(one > 1 && left == 7, "{one}, {left}");
+    let whole = 6 * one + 1;
+    let error = objects(doc, whole - 1, blend).unwrap_err().to_string();
+    assert!(error.contains("the blends would make too many objects"), "{error}");
+    assert_eq!(objects(doc, whole + 2, blend).unwrap(), (whole, 2), "the group and its keys and steps");
+
+    let mut masked = Document::clone(doc);
+    let keys: Vec<_> = masked.node(blend).unwrap().children().unwrap().iter().map(|n| n.id).collect();
+    for &key in &keys {
+        let bounds = masked.node(key).unwrap().geometric_bounds().unwrap();
+        let art = Node::path(masked.alloc_id(), shapes::rectangle(bounds), look([255; 3]));
+        masked.node_mut(key).unwrap().extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+    }
+    let (masked_whole, _) = objects(&masked, whole * 3, blend).unwrap();
+    assert!(masked_whole > whole, "the copies keep their masks");
+    assert_eq!(objects(&masked, masked_whole, blend).unwrap(), (masked_whole, 0));
+    assert!(objects(&masked, masked_whole - 1, blend).unwrap_err().to_string().contains("the blends would make too many objects"));
+
+    let mut intertwined = Document::clone(doc);
+    for key in keys {
+        let mut placed = intertwined.node(key).unwrap().clone();
+        placed.id = intertwined.alloc_id();
+        let area = shapes::rectangle(placed.geometric_bounds().unwrap());
+        let mut raised = Node::path(intertwined.alloc_id(), area.clone(), look(BLUE));
+        raised.extras_mut().intertwine = Some(Box::new(area));
+        *intertwined.node_mut(key).unwrap() = Node::new(key, NodeKind::Intertwine { children: vec![placed.into(), raised.into()] });
+    }
+    // Each of the six steps adds an Intertwine group, a path, and a raised copy with its two clip objects.
+    let intertwined_whole = whole + 6 * 5;
+    let group = intertwined.alloc_id();
+    intertwined.wrap(&[blend, alone], |children| Node::new(group, NodeKind::Intertwine { children })).unwrap();
+    for id in [blend, alone] {
+        intertwined.node_mut(id).unwrap().extras_mut().intertwine = Some(Box::new(shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0))));
+    }
+    let copies = |limit| {
+        let (mut d, mut left) = (Document::clone(&intertwined), limit);
+        let mut blends = HashSet::new();
+        expand_placed_under(&mut d, &[group], &mut left, &mut blends, &mut Passes::default())?;
+        expand_intertwines(&mut d, &[group], &blends, &mut left)?;
+        assert_eq!(d.node(blend).unwrap().count_with_masks(), intertwined_whole);
+        assert_eq!(d.node(group).unwrap().children().unwrap().len(), 4, "both raised members are copied");
+        Ok::<_, crate::EngineError>(left)
+    };
+    assert_eq!(copies(intertwined_whole * 2).unwrap(), 0, "both copies of the blend include the expanded inner groups");
+    assert!(copies(intertwined_whole * 2 - 1).unwrap_err().to_string().contains("the blends would make too many objects"));
+}
+
+/// The definitions for the symbols of a file count toward one limit for a blend that is selected and
+/// one in the art of a selected symbol instance, which Expand reaches later.
+#[test]
+fn expand_limits_the_symbol_definitions_of_all_its_copies_of_a_file() {
+    let dir = Folder::new("placed-expand-definition-limit");
+    let src = dir.file("tiles.vectorcraft");
+    let mut d = Document::new(40.0, 20.0);
+    let stripe = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 10.0)), look(BLUE));
+    let mut stripes = vectorcraft_doc::PatternDef::new("Stripes", vec![stripe.into()]);
+    stripes.tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+    d.patterns.push(stripes);
+    for (i, name) in ["A", "B", "C"].into_iter().enumerate() {
+        let tiles = Paint::Pattern { pattern: "Stripes".into(), xf: craft_geom::Affine::IDENTITY };
+        let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 20.0)), Appearance::basic(tiles, Paint::None, 0.0));
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: name.into(), art: art.into() });
+        let shown = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: name.into(), xf: craft_geom::Affine::IDENTITY });
+        d.insert(Some(d.layers[0].id), i, shown).unwrap();
+    }
+    write(&src, &vectorcraft_format::save_file(&d));
+
+    // Each blend shows the file at 802 places, which takes 2,406 definitions.
+    let mut s = session();
+    let [direct, inside] = [100, 300].map(|y| {
+        let keys = [100, 500].map(|x| s.execute("file.place", &json!({"path": src, "at": [x, y]})).unwrap()["ids"][0].as_u64().unwrap());
+        let blend = s.execute("object.blend.make", &json!({"ids": keys, "steps": 800})).unwrap();
+        NodeId(blend["id"].as_u64().unwrap())
+    });
+    let shown = s
+        .edit("Symbol", |d, _| {
+            let art = d.remove(inside)?;
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Blend".into(), art });
+            let shown = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Blend".into(), xf: craft_geom::Affine::IDENTITY });
+            Ok(d.insert(Some(d.layers[0].id), usize::MAX, shown)?)
+        })
+        .unwrap();
+    let options = json!({"fill": false, "stroke": false});
+    s.select(|_, sel| sel.set([direct, shown])).unwrap();
+    let error = s.execute("object.expand", &options).unwrap_err().to_string();
+    assert!(error.contains("a blend with fewer steps"), "{error}");
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!(doc.symbols.len(), 1);
+    assert!(matches!(doc.node(direct).unwrap().kind, NodeKind::Blend { .. }));
+    assert!(matches!(doc.node(shown).unwrap().kind, NodeKind::SymbolInstance { .. }));
+
+    s.select(|_, sel| sel.set([shown])).unwrap();
+    s.execute("object.expand", &options).unwrap();
+    assert_eq!(s.doc().unwrap().doc.symbols.len(), 1 + 3 * 802);
 }
 
 /// Expand Envelope keeps the region that an envelope of placed documents clips to: their bent

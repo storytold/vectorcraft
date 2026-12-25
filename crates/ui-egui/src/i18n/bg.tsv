@@ -540,7 +540,7 @@ font-technology	Variable	Променливи
 	Cmd	Cmd
 	CMYK	CMYK
 	CMYK Color	CMYK цвят
-	CMYK colours print with their own values; off, they go through the colour settings too.	CMYK цветовете се отпечатват със собствените си стойности; изключено, те минават и през цветовите настройки.
+	CMYK colors print with their own values; off, they go through the color settings too.	CMYK цветовете се отпечатват със собствените си стойности; изключено, те минават и през цветовите настройки.
 	Collapse Panels to Icons	Свиване на панелите до икони
 	Collapse to Icons	Свиване до икони
 	Collate	Колажиране
@@ -622,7 +622,7 @@ font-technology	Variable	Променливи
 	Compatible Gradient and Gradient Mesh Printing	Съвместим печат на градиент и градиентна мрежа
 	Complement	Допълващ
 	Complexity:	Сложност:
-	Composite colours are converted to it; separations separate with it when it is a CMYK profile.	Композитните цветове се конвертират в него; сепарациите се сепарират с него, когато е CMYK профил.
+	Composite colors are converted to it; separations separate with it when it is a CMYK profile.	Композитните цветове се конвертират в него; сепарациите се сепарират с него, когато е CMYK профил.
 	Compound Path	Съставен път
 	Compound Shape	Съставна фигура
 	Compress (RLE)	Компресиране (RLE)
@@ -1956,7 +1956,7 @@ font-technology	Variable	Променливи
 	Horizontal Plane	Хоризонтална равнина
 	Horizontal Scale %	Хоризонтален мащаб %
 	Horizontal:	Хоризонтално:
-	How colours outside the press's gamut are separated.	Как се разделят цветовете извън цветовия обхват на печатната машина.
+	How colors outside the press's gamut are separated.	Как се разделят цветовете извън цветовия обхват на печатната машина.
 	Hue	Оттенък
 	Hue/Saturation…	Оттенък/Наситеност…
 	Hyphenate	Пренасяне на думи
