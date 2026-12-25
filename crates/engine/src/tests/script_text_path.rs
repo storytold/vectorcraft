@@ -554,6 +554,10 @@ fn type_paths_aims_paint_commands_by_id() {
         params["ids"] = json!([id.0, point.0]);
         let e = s.execute(cmd, &params).unwrap_err().to_string();
         assert!(e.contains(&format!("object {} is not area type or type on a path", point.0)), "{cmd}: {e}");
+        params["ids"] = json!([id.0]);
+        params["target"] = json!("invalid");
+        let e = s.execute(cmd, &params).unwrap_err().to_string();
+        assert!(e.contains("`target` must be"), "{cmd}: {e}");
     }
     assert_eq!(type_of(&s, id), t);
 }

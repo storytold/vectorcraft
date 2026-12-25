@@ -36,8 +36,10 @@ pub(crate) fn names_type_paths(p: &Value) -> Result<bool> {
 }
 
 /// The type objects in `p`'s `ids` or `id`, each area type or type on a path outside perspective that
-/// can be edited: one that is hidden or locked, or on a locked artboard, is refused.
+/// can be edited: one that is hidden or locked, or on a locked artboard, is refused. `target` makes no
+/// difference to them, but a value it does not take is refused.
 pub(crate) fn named_targets(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
+    super::appearance::targets_contents(p)?;
     let mut ids = super::given_objects(s, p, TYPE_PATHS)?.filter(|ids| !ids.is_empty()).ok_or_else(|| super::bad(TYPE_PATHS, "needs ids or id"))?;
     let mut seen = std::collections::HashSet::new();
     ids.retain(|id| seen.insert(*id));

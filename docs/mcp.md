@@ -1945,7 +1945,7 @@ click does. It requires a type path selection and no `ids` or `id`; an invalid o
 they then paint the type paths of the named area type and type on a path instead of the characters, whatever is
 selected. Without `item`, `object.setOverprint` edits every row of the kind, and the others edit the topmost one. An
 id that has no type path is refused, and so is type that is hidden or locked, in a hidden or locked layer or group, or
-on a locked artboard.
+on a locked artboard. `target` makes no difference here, and a value other than `object` or `contents` is refused.
 In Outline view (`view.outline`), an area type frame or a type on a path's path draws as a black hairline whether or
 not it has paint of its own; type in perspective draws neither.
 The Gradient tool skips art regenerated from a graph design. Editable series paths can still show their gradients.
