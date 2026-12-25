@@ -16,10 +16,74 @@ use super::files::unread_warning;
 use super::presets::{FlattenerPreset, saved_preset};
 use super::report::{Targets, target_roots};
 use super::{
-    BTreeSet, Color, Deserialize, Document, EngineError, Node, NodeId, NodeKind, Paint, Rect, Result, Serialize, Session, Value, bad, effects, json,
-    str_param,
+    BTreeSet, Color, Deserialize, Document, EngineError, ImageBlob, Node, NodeId, NodeKind, Paint, Rect, Result, Serialize, Session, Value, bad,
+    effects, json, str_param,
 };
 use crate::cmd::switch_or;
+
+/// The images whose see-through pixels a file without transparency writes over white
+/// ([`FlattenOptions::over_white`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OverWhite {
+    /// The file leaves fully clear pixels out with a mask (PostScript Level 3), so only
+    /// partly transparent ones are written over white.
+    masks_clear: bool,
+    /// The keys of the images with pixels written over white.
+    keys: BTreeSet<String>,
+    /// Those of `keys` with grayscale or 1-bit pixels, which a solid colorize paint draws in its ink.
+    gray: BTreeSet<String>,
+    /// The keys of the images looked at.
+    checked: BTreeSet<String>,
+}
+
+impl OverWhite {
+    /// The images of `doc` for a file that masks fully clear pixels out when `masks_clear`. An
+    /// error when the operation is canceled.
+    pub(crate) fn of(doc: &Document, masks_clear: bool) -> Result<Self> {
+        let mut found = Self { masks_clear, ..Self::default() };
+        for (key, blob) in &doc.images {
+            vectorcraft_doc::cancel::check()?;
+            found.look_at(key, blob);
+        }
+        Ok(found)
+    }
+
+    /// Looks at the images of `doc` not looked at yet. Images don't change under their keys.
+    pub(super) fn extend(&mut self, doc: &Document) {
+        for (key, blob) in &doc.images {
+            if !self.checked.contains(key) {
+                self.look_at(key, blob);
+            }
+        }
+    }
+
+    fn look_at(&mut self, key: &str, blob: &ImageBlob) {
+        self.checked.insert(key.to_owned());
+        let whitened = if self.masks_clear { ImageBlob::has_partial_transparency } else { ImageBlob::has_transparency };
+        if blob.mime != "image/jpeg" && whitened(blob) {
+            self.keys.insert(key.to_owned());
+            if blob.gray_source().is_some() {
+                self.gray.insert(key.to_owned());
+            }
+        }
+    }
+
+    /// `n` shows one of these images, itself or inside. A grayscale image colorized with a solid
+    /// paint isn't counted: the file writes it in its ink.
+    fn drawn_by(&self, n: &Node) -> bool {
+        if self.keys.is_empty() || !n.visible {
+            return false;
+        }
+        let NodeKind::Image(im) = &n.kind else {
+            return n.children().is_some_and(|children| children.iter().any(|c| self.drawn_by(c)));
+        };
+        // A color mask that applies replaces the pixels.
+        let masked = Document::color_mask_of(n).filter(|m| m.made_for(im) && self.checked.contains(&m.key));
+        let shown = masked.map_or(&im.key, |m| &m.key);
+        let inked = self.gray.contains(shown) && matches!(n.extras().colorize.as_deref(), Some(Paint::Solid { .. }));
+        self.keys.contains(shown) && !inked
+    }
+}
 
 /// Object → Flatten Transparency settings: a preset's, adjusted by the command's params.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -51,6 +115,10 @@ pub struct FlattenOptions {
     /// amounts). `None` for ordinary flattening. Not a preset option.
     #[serde(skip)]
     pub no_transparency: Option<BTreeSet<String>>,
+    /// Flattening for a file whose images can't fade (EPS and PostScript): the see-through pixels that the file
+    /// writes over white count as transparency where other art is under them. Not a preset option.
+    #[serde(skip)]
+    pub over_white: Option<OverWhite>,
     /// The file writes a colorized image in its colorize paint (EPS), so a colorize paint by
     /// itself doesn't count as transparency. Not a preset option.
     #[serde(skip)]
@@ -123,6 +191,7 @@ impl FlattenOptions {
             preserve_alpha: false,
             preserve_overprints: true,
             no_transparency: None,
+            over_white: None,
             keeps_colorize: false,
             overprinting_colorize: HashMap::new(),
             converts_process: false,
@@ -300,8 +369,18 @@ impl FlattenOptions {
     }
 
     /// `n` shows an image whose see-through pixels count as transparency.
-    pub(super) fn draws_see_through_image(&self, n: &Node) -> bool {
-        self.no_transparency.as_ref().is_some_and(|keys| draws_image(n, keys))
+    pub(crate) fn draws_see_through_image(&self, n: &Node) -> bool {
+        self.no_transparency.as_ref().is_some_and(|keys| draws_image(n, keys)) || self.over_white.as_ref().is_some_and(|w| w.drawn_by(n))
+    }
+
+    /// Whether the file writes fully clear pixels white too ([`Self::over_white`]).
+    pub(super) fn whitens_clear_pixels(&self) -> bool {
+        self.over_white.as_ref().is_some_and(|w| !w.masks_clear)
+    }
+
+    /// The keys of the images whose see-through pixels count as transparency, when they do.
+    pub(super) fn see_through_keys(&self) -> Option<&BTreeSet<String>> {
+        self.no_transparency.as_ref().or_else(|| self.over_white.as_ref().map(|w| &w.keys))
     }
 
     /// Whether a group's image is opaque and shaped by a clipping path alone: in a file without
