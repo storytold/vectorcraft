@@ -182,20 +182,53 @@ pub(super) fn numbered_name(base: &str, number: usize) -> String {
     format!("{} {number}", numbered_stem(base))
 }
 
-/// What [`Names`] keeps of a shortened name.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) enum Shortened {
-    /// The hash of the name as it is after it was shortened.
-    Name(u64),
-    /// The hash of its [`numbered_stem`], which only a name with a number after it is compared with: a
-    /// name that is the stem itself wasn't shortened.
-    Stem(u64),
+/// What [`Names::paint`] puts after a part of a name that it shortened: with it the part has more than
+/// [`MAX_SWATCH_NAME`] bytes, which no part read as it is has.
+const CUT: &str = " cut";
+
+/// `part` of a name ([`Names::paint`]) as [`short_swatch_name`] left it, and whether that shortened it.
+fn cut_part(part: &str) -> (&str, bool) {
+    match part.strip_suffix(CUT) {
+        Some(short) if part.len() > MAX_SWATCH_NAME => (short, true),
+        _ => (part, false),
+    }
+}
+
+/// The part of the gradient or pattern name `name` ([`Names::paint`]) that is shown, the one before its
+/// first newline, and whether it was shortened.
+pub(super) fn paint_shown(name: &str) -> (&str, bool) {
+    cut_part(name.split_once('\n').map_or(name, |(shown, _)| shown))
+}
+
+/// Is the gradient or pattern name `name` ([`Names::paint`]) shown whole: does it have no newline, and
+/// wasn't it shortened?
+pub(super) fn paint_shown_whole(name: &str) -> bool {
+    !name.contains('\n') && !paint_shown(name).1
+}
+
+/// The gradient or pattern name `name` ([`Names::paint`]) as text, within [`MAX_SWATCH_NAME`] before
+/// its first newline and after it.
+pub(super) fn paint_text(name: &str) -> String {
+    match name.split_once('\n') {
+        Some((shown, apart)) => format!("{}\n{}", cut_part(shown).0, cut_part(apart).0),
+        None => cut_part(name).0.to_string(),
+    }
+}
+
+/// The names that [`Names`] shortened.
+#[derive(Debug, Default)]
+pub(super) struct Shortened {
+    /// The hashes of the color swatches' names and of the palette swatches' own, as they are after they
+    /// were shortened: at most one for each name of more than [`MAX_SWATCH_NAME`] in the data.
+    names: HashSet<u64>,
+    /// The shown part of a gradient's or pattern's name was shortened. Which names those got in the
+    /// document is known where they are given ([`super::paint::ShownNames::shortened`]).
+    paint: bool,
 }
 
 impl Shortened {
-    /// Both for the shortened name `short`.
-    fn both(short: &str) -> [Self; 2] {
-        [Self::Name(hash(short)), Self::Stem(hash(numbered_stem(short)))]
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty() && !self.paint
     }
 }
 
@@ -206,12 +239,12 @@ impl Shortened {
 #[derive(Debug, Default)]
 pub struct Names {
     pub encoding: NameEncoding,
-    noted: Vec<(String, bool)>,
+    /// The name as read, whether bytes were replaced, and whether it has shortening marks.
+    noted: Vec<(String, bool, bool)>,
     /// Hashes of the other names.
     more: HashSet<u64>,
-    /// The names that [`Self::swatch`] and [`Self::paint`] shortened: at most three hashes for each
-    /// name of more than [`MAX_SWATCH_NAME`] in the data.
-    shortened: HashSet<Shortened>,
+    /// The names that [`Self::swatch`] and [`Self::paint`] shortened.
+    shortened: Shortened,
     /// The document is CMYK (`%AI9_ColorModel: 2`): a named color defined in RGB takes the CMYK
     /// values the file gives beside its RGB ones.
     pub(super) cmyk: bool,
@@ -302,13 +335,15 @@ impl Names {
 
     fn short(&mut self, name: String) -> String {
         let Some(short) = short_swatch_name(&name) else { return name };
-        self.shortened.extend(Shortened::both(&short));
+        self.shortened.names.insert(hash(&short));
         short
     }
 
     /// [`Names::text`] for the name of a gradient or pattern: the part before its first newline, which
     /// is the name shown, shortened as [`Names::swatch`] does, and what follows it, which tells
-    /// objects of the same shown name apart, shortened the same way without a note.
+    /// objects of the same shown name apart, shortened the same way without a note. A shortened part
+    /// ends with [`CUT`], so no other name in the file reads as the same. [`paint_text`] gives the name
+    /// without it.
     pub(super) fn paint(&mut self, v: &V) -> Option<String> {
         match v {
             V::Str(s) => Some(self.paint_bytes(s)),
@@ -322,38 +357,42 @@ impl Names {
         let d = self.encoding.decode(bytes);
         let name = self.short_paint(d.text);
         if d.fallback {
-            self.note(&name, d.replaced);
+            let marked = name.splitn(2, '\n').any(|part| cut_part(part).1);
+            self.note_name(&name, d.replaced, marked);
         }
         name
     }
 
     fn short_paint(&mut self, name: String) -> String {
-        let Some((shown, apart)) = name.split_once('\n') else { return self.short(name) };
-        let (short, short_apart) = (short_swatch_name(shown), short_swatch_name(apart));
+        let part = |part: &str| short_swatch_name(part).map(|short| short + CUT);
+        let (shown, apart) = name.split_once('\n').map_or((name.as_str(), None), |(shown, apart)| (shown, Some(apart)));
+        let (short, short_apart) = (part(shown), apart.and_then(part));
+        self.shortened.paint |= short.is_some();
         if short.is_none() && short_apart.is_none() {
             return name;
         }
-        let whole = format!("{}\n{}", short.as_deref().unwrap_or(shown), short_apart.as_deref().unwrap_or(apart));
-        if let Some(short) = short {
-            // The name in use is the shown one, or the whole for a palette swatch's own name.
-            self.shortened.extend(Shortened::both(&short));
-            self.shortened.insert(Shortened::Name(hash(&whole)));
+        let shown = short.as_deref().unwrap_or(shown);
+        match short_apart.as_deref().or(apart) {
+            Some(apart) => format!("{shown}\n{apart}"),
+            None => shown.to_string(),
         }
-        whole
     }
 
     /// The names shortened so far, taken out until [`Self::keep_shortened`] puts them back.
-    pub(super) fn take_shortened(&mut self) -> HashSet<Shortened> {
+    pub(super) fn take_shortened(&mut self) -> Shortened {
         std::mem::take(&mut self.shortened)
     }
 
-    /// Put back `before` ([`Self::take_shortened`]) with those of the names shortened since then that
-    /// are in `used`: names read but then not used leave no note.
-    pub(super) fn keep_shortened<'a>(&mut self, before: HashSet<Shortened>, used: impl Iterator<Item = &'a str>) {
-        let since = std::mem::replace(&mut self.shortened, before);
-        if !since.is_empty() {
-            self.shortened.extend(used.filter(|n| since.contains(&Shortened::Name(hash(n)))).flat_map(Shortened::both));
-        }
+    /// Put back `before` ([`Self::take_shortened`]) with `kept`, those of the names shortened since then
+    /// that are in use: names read but then not used leave no note.
+    pub(super) fn keep_shortened<'a>(&mut self, before: Shortened, kept: impl Iterator<Item = &'a str>) {
+        self.shortened = before;
+        self.shortened.names.extend(kept.map(hash));
+    }
+
+    /// Note that a gradient or pattern in use has a shortened name.
+    pub(super) fn note_shortened_paint(&mut self) {
+        self.shortened.paint = true;
     }
 
     /// The first text value of `o`'s entry `key`, as a name.
@@ -381,11 +420,16 @@ impl Names {
     /// A note on `name`, which wasn't UTF-8 (`replaced`: parts of it weren't valid in the encoding
     /// either).
     pub(super) fn note(&mut self, name: &str, replaced: bool) {
-        if self.noted.iter().any(|(n, _)| n == name) {
+        self.note_name(name, replaced, false);
+    }
+
+    /// Record whether the name has shortening marks that should be removed in the note.
+    fn note_name(&mut self, name: &str, replaced: bool, marked: bool) {
+        if self.noted.iter().any(|(n, _, m)| n == name && *m == marked) {
             return;
         }
         if self.noted.len() < MAX_NAME_NOTES {
-            self.noted.push((name.to_string(), replaced));
+            self.noted.push((name.to_string(), replaced, marked));
         } else {
             self.count(hash(name));
         }
@@ -399,9 +443,10 @@ impl Names {
 
     /// Take the notes of `other`, a reader's for part of the same data.
     pub fn absorb(&mut self, other: Names) {
-        self.shortened.extend(other.shortened);
-        for (name, replaced) in other.noted {
-            self.note(&name, replaced);
+        self.shortened.names.extend(other.shortened.names);
+        self.shortened.paint |= other.shortened.paint;
+        for (name, replaced, marked) in other.noted {
+            self.note_name(&name, replaced, marked);
         }
         for h in other.more {
             self.count(h);
@@ -409,12 +454,12 @@ impl Names {
     }
 
     /// Take the notes of `other` on the names in `used` (names read but then not used, such as the
-    /// layers of data whose layers aren't used, left out). A used name numbered from a shortened one
-    /// ([`numbered_name`]) keeps the note on it.
+    /// layers of data whose layers aren't used, left out). Which gradients and patterns in use have
+    /// shortened names isn't known here ([`Self::note_shortened_paint`]).
     pub fn absorb_among(&mut self, other: Names, used: &[&str]) {
-        for (name, replaced) in other.noted {
+        for (name, replaced, marked) in other.noted {
             if used.contains(&name.as_str()) {
-                self.note(&name, replaced);
+                self.note_name(&name, replaced, marked);
             }
         }
         for n in used {
@@ -422,15 +467,8 @@ impl Names {
             if other.more.contains(&h) {
                 self.count(h);
             }
-            if other.shortened.contains(&Shortened::Name(h)) {
-                self.shortened.extend(Shortened::both(n));
-            } else if let Some((stem, number)) = n.rsplit_once(' ')
-                && number.parse::<usize>().is_ok()
-            {
-                let stem = Shortened::Stem(hash(stem));
-                if other.shortened.contains(&stem) {
-                    self.shortened.insert(stem);
-                }
+            if other.shortened.names.contains(&h) {
+                self.shortened.names.insert(h);
             }
         }
     }
@@ -441,7 +479,9 @@ impl Names {
         let mut out: Vec<String> = self
             .noted
             .iter()
-            .map(|(name, replaced)| {
+            .map(|(name, replaced, marked)| {
+                let text = marked.then(|| paint_text(name));
+                let name = text.as_deref().unwrap_or(name);
                 if *replaced {
                     format!(
                         "the name `{name}` isn't UTF-8, and parts of it aren't valid {label} either: open the file with another legacyNameEncoding"
@@ -701,8 +741,8 @@ mod tests {
     }
 
     /// A gradient's or pattern's name is shortened as a swatch name, the part before its newline and
-    /// what follows it each by itself. Only a shortened shown name leaves a note, also when just the
-    /// names in use keep theirs.
+    /// what follows it each by itself. Only a shortened shown name leaves a note, and one that isn't
+    /// known to be in use leaves none.
     #[test]
     fn long_gradient_and_pattern_names_are_shortened_around_their_newline() {
         let (longest, long) = ("x".repeat(MAX_SWATCH_NAME), "x".repeat(MAX_SWATCH_NAME + 1));
@@ -717,8 +757,10 @@ mod tests {
             (format!("{long}\n{long}"), format!("{short}\n{short}"), true),
         ] {
             let mut names = Names::default();
-            assert_eq!(names.paint_bytes(name.as_bytes()), want);
-            assert_eq!(names.paint(&V::Name(name.clone())).as_deref(), Some(want.as_str()));
+            let read = names.paint_bytes(name.as_bytes());
+            assert_eq!(paint_text(&read), want);
+            assert_eq!(paint_shown(&read), (want.split('\n').next().unwrap(), noted));
+            assert_eq!(names.paint(&V::Name(name.clone())).as_deref(), Some(read.as_str()));
             // Read again, it stays as it is, without a note.
             let mut again = Names::default();
             assert_eq!(again.paint_bytes(want.as_bytes()), want);
@@ -726,8 +768,32 @@ mod tests {
             let notes: Vec<&str> = noted.then_some(SWATCH_NAMES_SHORTENED).into_iter().collect();
             assert_eq!(names.notes(), notes);
             let mut kept = Names::default();
-            kept.absorb_among(names, &[want.split('\n').next().unwrap()]);
-            assert_eq!(kept.notes(), notes);
+            kept.absorb_among(names, &[paint_shown(&read).0]);
+            assert!(kept.notes().is_empty());
+        }
+    }
+
+    /// A gradient's or pattern's name that is the text another one is shortened to reads as a different
+    /// name, before the newline and after it, also where the cut falls inside a character.
+    #[test]
+    fn a_shortened_paint_name_is_no_other_name() {
+        // Names of 1 to 4 bytes a character, each a character past the limit.
+        for long in ["x", "é", "€", "🙂"].map(|c| c.repeat(MAX_SWATCH_NAME / c.len() + 1)) {
+            let short = short_swatch_name(&long).unwrap();
+            for (long, short) in
+                [(long.clone(), short.clone()), (format!("{long}\n1"), format!("{short}\n1")), (format!("Sky\n{long}"), format!("Sky\n{short}"))]
+            {
+                let mut names = Names::default();
+                let (cut, own) = (names.paint_bytes(long.as_bytes()), names.paint_bytes(short.as_bytes()));
+                assert_ne!(cut, own);
+                assert_eq!((own.as_str(), paint_text(&cut).as_str()), (short.as_str(), short.as_str()));
+                assert!(!paint_shown_whole(&cut));
+            }
+        }
+        // A name that ends as a shortened part does is still its own.
+        for name in ["Rough cut".to_string(), format!("{}{CUT}", "x".repeat(MAX_SWATCH_NAME - CUT.len()))] {
+            assert_eq!((paint_shown(&name), paint_text(&name)), ((name.as_str(), false), name.clone()));
+            assert!(paint_shown_whole(&name));
         }
     }
 
@@ -746,47 +812,6 @@ mod tests {
         }
     }
 
-    /// The note that names were shortened stays where the only name in use is numbered from a shortened
-    /// one, through each reader that takes the notes of another. A name of the same length without a
-    /// number, or with another start, leaves none.
-    #[test]
-    fn a_name_numbered_from_a_shortened_one_keeps_the_note() {
-        let long = "x".repeat(MAX_SWATCH_NAME + 1);
-        let short = short_swatch_name(&long).unwrap();
-        for (used, noted) in [
-            (numbered_name(&short, 2), true),
-            (numbered_name(&short, 12), true),
-            (format!("{}y", numbered_name(&short, 2)), false),
-            (numbered_name(&"y".repeat(MAX_SWATCH_NAME), 2), false),
-            // A name of its own that is what a number goes after.
-            (numbered_stem(&short).to_string(), false),
-        ] {
-            let notes: Vec<&str> = noted.then_some(SWATCH_NAMES_SHORTENED).into_iter().collect();
-            for name in [long.clone(), format!("{long}\n1")] {
-                let (mut read, mut part, mut whole) = (Names::default(), Names::default(), Names::default());
-                read.paint_bytes(name.as_bytes());
-                part.absorb_among(read, &[&used]);
-                assert_eq!(part.notes(), notes, "{used}");
-                whole.absorb_among(part, &[&used]);
-                assert_eq!(whole.notes(), notes, "{used}");
-            }
-        }
-        // A palette leaves none for a swatch whose own name is what a number goes after.
-        let mut names = Names::default();
-        let before = names.take_shortened();
-        names.swatch_bytes(long.as_bytes());
-        names.keep_shortened(before, [numbered_stem(&short)].into_iter());
-        assert!(names.notes().is_empty());
-        // It keeps it for the names of its swatches, which may take a number later.
-        let mut names = Names::default();
-        let before = names.take_shortened();
-        names.swatch_bytes(long.as_bytes());
-        names.keep_shortened(before, [short.as_str()].into_iter());
-        let mut kept = Names::default();
-        kept.absorb_among(names, &[&numbered_name(&short, 2)]);
-        assert_eq!(kept.notes(), [SWATCH_NAMES_SHORTENED]);
-    }
-
     /// The note on a long swatch name that isn't UTF-8 is on the shortened name, so it stays with the
     /// swatch when only the names in use keep theirs, one of the first names or a counted one.
     #[test]
@@ -797,9 +822,24 @@ mod tests {
         assert!(short.iter().all(|n| n.starts_with("éx") && n.len() == MAX_SWATCH_NAME));
         let mut kept = Names::default();
         kept.absorb_among(apart, &[&short[0], &short[MAX_NAME_NOTES]]);
-        assert_eq!(kept.noted, [(short[0].clone(), false)]);
+        assert_eq!(kept.noted, [(short[0].clone(), false, false)]);
         assert_eq!(kept.more, [hash(&short[MAX_NAME_NOTES])].into());
         assert_eq!(kept.notes().len(), 3, "the first name, the count and the shortening");
+    }
+
+    /// Encoding notes quote an ordinary name verbatim and omit the shortening mark from a paint name.
+    #[test]
+    fn encoding_notes_keep_an_ordinary_names_cut_suffix() {
+        let mut names = Names::default();
+        let long = [&b"\xe9"[..], &b"x".repeat(MAX_SWATCH_NAME)].concat();
+        let short = short_swatch_name(&names.quiet(&long)).unwrap();
+        let ordinary = format!("{short}{CUT}");
+        let bytes = [&b"\xe9"[..], &ordinary.as_bytes()[2..]].concat();
+        assert_eq!(names.bytes(&bytes), ordinary);
+        assert_eq!(names.paint_bytes(&long), ordinary);
+        let notes = names.notes();
+        assert!(notes[0].contains(&format!("`{ordinary}`")), "{notes:?}");
+        assert!(notes[1].contains(&format!("`{short}`")), "{notes:?}");
     }
 
     /// Bytes the encoding doesn't define come in as U+FFFD, and the note says so.

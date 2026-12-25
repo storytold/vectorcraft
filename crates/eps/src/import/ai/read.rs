@@ -785,7 +785,7 @@ fn scan_swatch_names(data: &[u8], encoding: NameEncoding, cmyk: Option<bool>) ->
             _ if skip.is_some() || palette_at.is_some() || section.is_some_and(|s| !s.3 && s.0 != "BeginSymbol") => continue,
             Tok::Str(s) | Tok::Hex(s) if std::mem::take(&mut head) => {
                 let text = decoder.paint_bytes(s);
-                if !text.contains('\n') {
+                if obj::paint_shown_whole(&text) {
                     names.reserve(&text);
                 }
             }
@@ -803,7 +803,7 @@ fn scan_swatch_names(data: &[u8], encoding: NameEncoding, cmyk: Option<bool>) ->
             colors.token(t.tok);
         }
     }
-    colors.gradients.iter().filter(|n| !n.contains('\n')).for_each(|n| names.reserve(n));
+    colors.gradients.iter().filter(|n| obj::paint_shown_whole(n)).for_each(|n| names.reserve(n));
     let palette = palette.map(|p| super::palette::palette(p, &mut decoder)).unwrap_or_default();
     if palette.is_empty() {
         for mode in [ColorMode::Rgb, ColorMode::Cmyk] {

@@ -19,7 +19,7 @@
 //!   last stops). Without `Xm`, a radial gradient's one `Bm` takes the unit circle onto it.
 //!
 //! - The name shown for a gradient's or a pattern's name in the file is the part before its first
-//!   newline (`\n`) ([`ShownNames`]).
+//!   newline (`\n`), shortened when it is too long ([`ShownNames`]).
 //!
 //! "AI7 spec": Adobe Illustrator File Format Specification, version 7.0 (1998), listed by PRONOM at
 //! https://www.nationalarchives.gov.uk/PRONOM/fmt/423; §3.5 documents the gradient operators and §4
@@ -32,7 +32,7 @@ use vectorcraft_color::gradient::{Gradient, GradientGeom, GradientKind, Gradient
 use vectorcraft_color::{Color, Paint};
 
 use super::lex::{Lexer, Tok};
-use super::obj::{NameEncoding, Names, V, numbered_name, numbered_stem};
+use super::obj::{NameEncoding, Names, V, numbered_name, numbered_stem, paint_shown, paint_shown_whole};
 
 /// Largest number of stops read in one gradient.
 pub(crate) const MAX_STOPS: usize = 256;
@@ -573,13 +573,19 @@ pub(super) enum Global {
 /// newline is shown as the part before it unless that name is reserved (a custom color's, or a
 /// gradient's or pattern's name without a newline) or an object defined earlier (of either kind)
 /// got it; then it is the first free "Sky 2", "Sky 3"… A name shown as nothing (`(\n3)`) is shown
-/// as "Gradient" or "Pattern", numbered the same way. A name without a newline is kept. An object
-/// defined again under the same name in the file keeps the name it got.
+/// as "Gradient" or "Pattern", numbered the same way. A name shortened when it was read
+/// ([`Names::paint`]) is numbered the same way too, so it takes no other object's name. Another name
+/// without a newline is kept. An object defined again under the same name in the file keeps the name
+/// it got.
 #[derive(Debug, Default)]
 pub(super) struct ShownNames {
     gradients: HashMap<String, String>,
     patterns: HashMap<String, String>,
     taken: HashSet<String>,
+    /// The names given for names that were shortened.
+    shortened: HashSet<String>,
+    /// The other names shown, each after its name in the file ([`Self::show`]).
+    others: Vec<(String, String)>,
     /// The number to try first for each shown name already taken, by the part of it before a number
     /// ([`numbered_stem`]).
     next: HashMap<String, usize>,
@@ -599,6 +605,33 @@ impl ShownNames {
         self.by_file(kind).get(name).map_or(name, String::as_str)
     }
 
+    /// Did a pattern the file defines get the name `shown`?
+    pub fn shows_pattern(&self, shown: &str) -> bool {
+        self.patterns.values().any(|s| s == shown)
+    }
+
+    /// Note that the document shows `name`, as [`Names::paint`] gives it, as `shown`, other than by
+    /// [`Self::define`].
+    pub fn show(&mut self, name: String, shown: String) {
+        if paint_shown(&name).1 {
+            self.shortened.insert(shown.clone());
+        }
+        self.others.push((name, shown));
+    }
+
+    /// The names, as [`Names::paint`] gives them, of what the document shows as another one that `used`
+    /// accepts: the notes made when they were read are on them.
+    pub fn read_as(&self, used: impl Fn(&str) -> bool) -> Vec<&str> {
+        let others = self.others.iter().map(|(name, shown)| (name, shown));
+        let shown = self.gradients.iter().chain(&self.patterns).chain(others);
+        shown.filter(|(name, shown)| name != shown && used(shown)).map(|(name, _)| name.as_str()).collect()
+    }
+
+    /// Is `shown` a name given for one that was shortened?
+    pub fn shortened(&self, shown: &str) -> bool {
+        self.shortened.contains(shown)
+    }
+
     /// Keep `name` from the objects defined after.
     pub fn reserve(&mut self, name: &str) {
         self.taken.insert(name.to_string());
@@ -609,28 +642,31 @@ impl ShownNames {
         if let Some(shown) = self.by_file(kind).get(name) {
             return shown.clone();
         }
-        let shown = match name.split_once('\n') {
-            None => name.to_string(),
-            Some((base, _)) => {
-                let base = match (base.is_empty(), kind) {
-                    (false, _) => base,
-                    (true, Global::Gradient) => "Gradient",
-                    (true, Global::Pattern) => "Pattern",
-                };
-                if self.taken.contains(base) {
-                    // The first free number from the one after the last number this base got. Of
-                    // the numbers `from..=tries`, at least one is free.
-                    let stem = numbered_stem(base);
-                    let from = self.next.get(stem).copied().unwrap_or(2);
-                    let tries = from.saturating_add(self.taken.len());
-                    let i = (from..tries).find(|i| !self.taken.contains(&numbered_name(base, *i))).unwrap_or(tries);
-                    self.next.insert(stem.to_string(), i.saturating_add(1));
-                    numbered_name(base, i)
-                } else {
-                    base.to_string()
-                }
+        let (base, shortened) = paint_shown(name);
+        let shown = if paint_shown_whole(name) {
+            name.to_string()
+        } else {
+            let base = match (base.is_empty(), kind) {
+                (false, _) => base,
+                (true, Global::Gradient) => "Gradient",
+                (true, Global::Pattern) => "Pattern",
+            };
+            if self.taken.contains(base) {
+                // The first free number from the one after the last number this base got. Of
+                // the numbers `from..=tries`, at least one is free.
+                let stem = numbered_stem(base);
+                let from = self.next.get(stem).copied().unwrap_or(2);
+                let tries = from.saturating_add(self.taken.len());
+                let i = (from..tries).find(|i| !self.taken.contains(&numbered_name(base, *i))).unwrap_or(tries);
+                self.next.insert(stem.to_string(), i.saturating_add(1));
+                numbered_name(base, i)
+            } else {
+                base.to_string()
             }
         };
+        if shortened {
+            self.shortened.insert(shown.clone());
+        }
         self.taken.insert(shown.clone());
         let by_file = match kind {
             Global::Gradient => &mut self.gradients,
@@ -995,6 +1031,33 @@ mod tests {
             assert_eq!(shown.define(Global::Gradient, &format!("{base}\n2")), format!("{start} {}", n + 2));
             assert_eq!(shown.next, HashMap::from([(start.clone(), n + 3)]));
         }
+    }
+
+    /// A shortened name is numbered when another object of the file has it, reserved or defined before,
+    /// and only the names given for shortened ones count as shortened.
+    #[test]
+    fn a_shortened_name_takes_no_other_objects_name() {
+        use super::super::obj::{MAX_SWATCH_NAME, short_swatch_name};
+        let long = "x".repeat(MAX_SWATCH_NAME + 1);
+        let short = short_swatch_name(&long).unwrap();
+        let numbered = |n: usize| format!("{} {n}", &short[..1003]);
+        let mut names = Names::default();
+        let mut read = |name: &str| names.paint_bytes(name.as_bytes());
+        let mut shown = ShownNames::default();
+        shown.reserve(&short);
+        assert_eq!(shown.define(Global::Gradient, &read(&long)), numbered(2));
+        assert_eq!(shown.define(Global::Gradient, &read(&short)), short);
+        assert_eq!(shown.define(Global::Gradient, &read(&format!("{long}\n1"))), numbered(3));
+        assert_eq!(shown.define(Global::Gradient, &read(&long)), numbered(2), "defined again");
+        assert_eq!(shown.get(Global::Gradient, &read(&long)), numbered(2));
+        assert_eq!(shown.get(Global::Gradient, &read(&short)), short);
+        for (name, shortened) in [(&short, false), (&numbered(2), true), (&numbered(3), true), (&numbered(4), false)] {
+            assert_eq!(shown.shortened(name), shortened, "{name}");
+        }
+        // Without another of its name, it keeps it.
+        let mut shown = ShownNames::default();
+        assert_eq!(shown.define(Global::Pattern, &read(&long)), short);
+        assert!(shown.shortened(&short));
     }
 
     #[test]
