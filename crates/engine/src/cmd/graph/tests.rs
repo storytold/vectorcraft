@@ -9209,7 +9209,9 @@ fn a_size_given_to_a_sheared_graphs_labels_stays_when_drawn_again() {
             if let NodeKind::Text(t) = &n.kind {
                 let st = t.effective_char_style(&t.first_style()).unwrap();
                 let shown = [st.size, st.leading.unwrap(), st.h_scale];
-                assert!(shown.iter().zip([14.0, 20.0, 80.0]).all(|(a, b)| (a - b).abs() < 1e-6), "{when}: a label shows {shown:?}");
+                for (a, b) in shown.iter().zip([14.0, 20.0, 80.0]) {
+                    assert!((a - b).abs() < 1e-6, "{when}: a label shows {shown:?}");
+                }
                 labels += 1;
             }
         });
@@ -9335,7 +9337,9 @@ fn a_sheared_graph_with_a_repeater_design_stays_in_place_when_drawn_again() {
     s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,5,4\nQ2,3,2"})).unwrap();
     let again = spec(&s, id).rect;
     let edges = |r: craft_geom::Rect| [r.x0, r.y0, r.x1, r.y1];
-    assert!(edges(drawn).iter().zip(edges(again)).all(|(a, b)| (a - b).abs() < 1e-6), "the plot {drawn:?} became {again:?}");
+    for (a, b) in edges(drawn).iter().zip(edges(again)) {
+        assert!((a - b).abs() < 1e-6, "the plot {drawn:?} became {again:?}");
+    }
 }
 
 /// A rotated graph stays rotated when Graph Data or Graph Type draws it again: its series' shapes keep their places and
