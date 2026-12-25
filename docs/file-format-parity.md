@@ -310,6 +310,18 @@ private editing data. VectorCraft:
   drawn look with a warning. A mesh of the document counts as one of the 4,000,000 objects the data holds. In each
   copy of it (in the art written for a symbol instance or a live object, or made by a Transform effect), each patch
   counts as one, as does each patch of the meshes that stand for a gradient along or across a stroke in distorted art.
+  The paths written as copies of the art of a symbol, a brush or a pattern hold up to 4,000,000 anchors in all, which
+  is 400 copies of a path of 10,000 anchors or 40 of one of 100,000. A byte of the text of type in a copy (one for an
+  English letter, three for most Japanese characters) counts as an anchor, and type written as its outlines counts by
+  their anchors. So does each byte past the first 64 of the name of a spot, global or gradient swatch or of a graphic
+  style on an object in a copy, of a linked image's path and folder, and of the symbol's name and the changes of a
+  symbol instance. Copies past that are left out with a warning. A copy of a symbol's art, for an instance or an inline
+  graphic, is left out whole, with any type and images in it, and so is type written as its outlines with its inline
+  graphics. The pieces of a brush and the tiles of a pattern are left out object by object. A symbol instance in a copy
+  whose name and changes don't fit is written as its art. The names of the objects and layers in copies hold up to
+  4,000,000 bytes in all: past that, the objects are written without their names, with a warning, and the layers are
+  named Layer. The document's own paths, type, names and opacity masks don't count toward these limits, nor do the
+  copies a Transform effect, a Repeater or a blend makes.
   A mesh in art cut to a clipping object that isn't a path is written whole, in a clipping group of the region it is cut
   to. The group leaves out the parts of the region whose boxes don't meet the mesh's box grown by its own width and
   height on every side, and parts with more than 1,000 anchors in all are cut to that grown box. A mesh with no part of
@@ -371,9 +383,9 @@ private editing data. VectorCraft:
   gradient mesh clipped to the shape or stroke outline it paints, at most 16 patches along each side, and a gradient
   along or across a stroke as pieces of the stroke filled with linear gradients and clipped to the stroke's outline,
   each with a warning. They are written as their average color on brushed strokes, on clipping paths with an opacity
-  mask, in pattern tiles, live envelopes and blends, and where the file's 4,000,000 objects leave no room for the whole mesh
-  or all the pieces; a freeform gradient also on a large canvas, in art cut to a clipping object, where it overprints, with a
-  see-through point in version 14 files, and past 262,144 mesh patches in the file; and a gradient along or across a
+  mask, in pattern tiles, live envelopes and blends, and where the file's 4,000,000 objects, or in a copy of art the
+  4,000,000 anchors of copies, leave no room for the whole mesh or all the pieces; a freeform gradient also on a large
+  canvas, in art cut to a clipping object, where it overprints, with a see-through point in version 14 files, and past 262,144 mesh patches in the file; and a gradient along or across a
   stroke of more than 4,096 pieces (256 in art cut to a clipping object) or whose pieces show more than 65,536 stops in all or, beside
   a bend, more than 256 in one piece, and past 1,048,576 such stops in the file. Where a
   stroke with a see-through gradient crosses itself, its pieces are drawn over each other, so the crossing is more opaque

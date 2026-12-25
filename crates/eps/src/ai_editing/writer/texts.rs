@@ -432,6 +432,27 @@ fn story_options(story: &mut V, block: bool, f: &mut dyn FnMut(&mut Entries, &[u
     }
 }
 
+/// Type `t` to ask [`holds`] about before Dynamic Text sets its sizes: `t` itself, or where its sizes,
+/// leading or baseline shifts may be past what the reader reads ([`within_reader`]), a copy with ones
+/// it reads. Dynamic Text changes no other value that [`holds`] looks at
+/// ([`vectorcraft_text::scaled`]), and changes the sizes of area type only with Shrink Text to Fit.
+pub(in crate::ai_editing) fn before_fitting(t: &TextObject) -> Cow<'_, TextObject> {
+    let scale = story_scale(t);
+    let fits = match &t.kind {
+        TextKind::Point => false,
+        TextKind::Area { .. } => t.area.fit.min_scale().is_some(),
+        TextKind::OnPath { .. } => true,
+    };
+    if !(t.dynamic_text && fits) || within_reader(t, scale) {
+        return Cow::Borrowed(t);
+    }
+    let mut t = t.clone();
+    for r in &mut t.runs {
+        (r.style.size, r.style.leading, r.style.baseline_shift) = (10.0 * scale, None, 0.0);
+    }
+    Cow::Owned(t)
+}
+
 /// Are the runs of `t` characters (no inline graphics, and none of the characters a story ends its
 /// paragraphs and lines with, `\r` and `\x03`) filled and stroked with solid colors, patterns or
 /// nothing?
@@ -1971,17 +1992,28 @@ impl TextDoc {
         self.frames.len() - 1
     }
 
-    /// Room for a story of type `t` named by `frames` text objects, within what the reader reads
-    /// of a story and of all the text objects' stories together: taken when there is.
+    /// Whether there is room for a story of type `t` named by one text object ([`Self::room`]), without
+    /// taking it.
+    pub(in crate::ai_editing) fn has_room(&self, t: &TextObject) -> bool {
+        self.bytes_with(t, 1).is_some()
+    }
+
+    /// Room for a story of type `t` named by `frames` text objects ([`Self::bytes_with`]): taken when
+    /// there is.
     fn room(&mut self, t: &TextObject, frames: usize) -> bool {
+        let total = self.bytes_with(t, frames);
+        self.text_bytes = total.unwrap_or(self.text_bytes);
+        total.is_some()
+    }
+
+    /// The bytes of the text objects' stories with one more of type `t` named by `frames` of them, when
+    /// the reader reads that much of a story and of all of them together.
+    fn bytes_with(&self, t: &TextObject, frames: usize) -> Option<usize> {
         // The story as written: `\x03` (one byte) for a forced line break, and its last `\r`.
         let len: usize = t.runs.iter().flat_map(|r| r.text.chars()).map(|c| if c == '\u{2028}' { 1 } else { c.len_utf8() }).sum::<usize>() + 1;
         let total = self.text_bytes.saturating_add(len.saturating_mul(frames));
         let fits = len <= crate::import::MAX_STORY && frames <= crate::import::MAX_FRAMES && total <= crate::import::MAX_TEXT;
-        if fits {
-            self.text_bytes = total;
-        }
-        fits
+        fits.then_some(total)
     }
 
     /// Type `t` as a story of one frame, `canvas` taking the document onto the canvas; its story
@@ -2159,6 +2191,11 @@ impl TextDoc {
             options_dropped: self.options_dropped,
             kept_tabs: self.kept_tabs,
         }
+    }
+
+    /// Whether a frame or a story has been added since `m`.
+    pub(in crate::ai_editing) fn added_since(&self, m: TextMark) -> bool {
+        (self.frames.len(), self.stories.len()) != (m.at.0, m.at.1)
     }
 
     /// Story `story`, the one added since `m`, keeps the attributes it can do without
@@ -2346,6 +2383,11 @@ fn clone_v(v: &V) -> V {
 /// of its frame's path.
 pub(in crate::ai_editing) fn stub_objects(t: &TextObject) -> usize {
     1 + shape(t).map_or(0, |p| p.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count())
+}
+
+/// The anchors of the path [`stub`] writes for `t`.
+pub(in crate::ai_editing) fn stub_anchors(t: &TextObject) -> usize {
+    shape(t).map_or(0, |p| super::copies::anchor_count(&p.subpaths))
 }
 
 /// The text object stub of story `story`, frame `frame`: `/AI11Text :`, `/FreeUndo`, `/FrameIndex`,

@@ -441,12 +441,14 @@ impl PatternDef {
         if !reserve(&count) {
             return None;
         }
-        let mut out = vec![];
-        for o in offsets {
-            let m = paint_xf * self.instance_xf(o);
-            out.extend(self.art.iter().map(|a| placed_copy(a, m, scaling)));
-        }
-        Some(out)
+        Some(offsets.into_iter().flat_map(|o| self.instance_at(paint_xf, o, scaling)).collect())
+    }
+
+    /// The instance of offset `o` (of [`Self::offsets_covering`]), as [`Self::instances_in_with`]
+    /// gives it, each object made when it is taken.
+    pub fn instance_at(&self, paint_xf: Affine, o: Vec2, scaling: impl Into<crate::node::Scaling>) -> impl Iterator<Item = Node> + '_ {
+        let (m, scaling) = (paint_xf * self.instance_xf(o), scaling.into());
+        self.art.iter().map(move |a| placed_copy(a, m, scaling))
     }
 }
 
