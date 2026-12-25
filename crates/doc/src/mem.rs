@@ -101,7 +101,9 @@ impl Document {
             vec_bytes(g) + g.iter().map(|g: &GraphicStyle| g.name.capacity() + appearance_heap_bytes(&g.appearance)).sum::<usize>()
         });
         n += shared(&self.materials, &newer.materials, |m| vec_bytes(m) + m.iter().map(crate::MaterialPreset::heap_bytes).sum::<usize>());
-        let styles = |s: &Vec<TextStyleDef>| vec_bytes(s) + s.iter().map(|s| s.name.capacity() + map_bytes(&s.attrs)).sum::<usize>();
+        let styles = |s: &Vec<TextStyleDef>| {
+            vec_bytes(s) + s.iter().map(|s| s.name.capacity() + map_bytes(&s.attrs) + map_bytes(&s.char_attrs)).sum::<usize>()
+        };
         n += shared(&self.char_styles, &newer.char_styles, styles);
         n += shared(&self.para_styles, &newer.para_styles, styles);
         n += shared(&self.composite_fonts, &newer.composite_fonts, |c| {

@@ -155,6 +155,30 @@ fn transform_again_repeats_a_move_of_a_turned_keys_anchors_on_the_canvas() {
     assert_at(&drawn(&s, bar), &with_moved(&at, &[1, 2], (0.0, 20.0)), "after a drag");
 }
 
+/// Under a turned Constrain Angle an arrow key, and Transform Again after it, move a turned key's
+/// anchors along the turned axes on the canvas and the ruler guides selected with them along the
+/// page's.
+#[test]
+fn a_nudge_of_a_turned_keys_anchors_keeps_guides_on_the_page_axes() {
+    let mut s = session();
+    let bar = quarter_turned_bar(&mut s);
+    for vertical in [true, false] {
+        s.execute("guide.add", &json!({"vertical": vertical, "pos": 50})).unwrap();
+    }
+    for (key, value) in [("keyboardIncrement", 5), ("constrainAngle", 90)] {
+        s.execute("prefs.set", &json!({"key": key, "value": value})).unwrap();
+    }
+    let at = drawn(&s, bar);
+    pick(&mut s, &[(bar, &[1, 2])]);
+    s.execute("guide.select", &json!({"indexes": [0, 1], "toggle": true})).unwrap();
+    for (cmd, p, by) in [("object.nudge", json!({"dx": 1, "dy": 0}), 5.0), ("object.transformAgain", json!({}), 10.0)] {
+        s.execute(cmd, &p).unwrap();
+        assert_at(&drawn(&s, bar), &with_moved(&at, &[1, 2], (0.0, -by)), cmd);
+        let guides: Vec<f64> = s.doc().unwrap().doc.ruler_guides().iter().map(|g| g.pos).collect();
+        assert_eq!(guides, [50.0 + by, 50.0], "{cmd}: the guides");
+    }
+}
+
 /// A repeat on a path that no blend turns leaves the move one on the canvas for a later repeat.
 #[test]
 fn transform_again_stays_on_the_canvas_after_a_repeat_on_a_plain_path() {

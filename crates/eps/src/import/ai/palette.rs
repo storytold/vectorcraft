@@ -85,6 +85,8 @@ impl Palette {
 /// `names`.
 pub(super) fn palette(data: &[u8], names: &mut Names) -> Palette {
     let mut lex = Lexer::new(data);
+    // Only the names of the swatches kept count as shortened.
+    let shortened = names.take_shortened();
     let mut out = Palette::default();
     let mut vals: Vec<V> = Vec::new();
     // The paint of the swatch being read, with the name it gets when `Pc` gives none.
@@ -158,8 +160,10 @@ pub(super) fn palette(data: &[u8], names: &mut Names) -> Palette {
             }
             "Pc" => {
                 // The name before `Pc`, or the one the paint gives; `[Registration]` and the other
-                // built-in swatches every document has are left out.
-                let name = last_text(&vals, names);
+                // built-in swatches every document has are left out. A color's name is shortened as the
+                // paints linked to it have it.
+                let color = matches!(&cell, Some(Entry { cell: Cell::Color { .. }, .. }));
+                let name = last_string(&vals).and_then(|v| if color { names.swatch(v) } else { names.text(v) });
                 if let Some(mut e) = cell.take()
                     && !name.as_ref().is_some_and(|n| n.starts_with('['))
                     && count < MAX_SWATCHES
@@ -181,6 +185,7 @@ pub(super) fn palette(data: &[u8], names: &mut Names) -> Palette {
         }
         vals.clear();
     }
+    names.keep_shortened(shortened, out.own_names());
     out
 }
 
@@ -195,7 +200,11 @@ fn first_text(vals: &[V], names: &mut Names) -> Option<String> {
 }
 
 fn last_text(vals: &[V], names: &mut Names) -> Option<String> {
-    vals.iter().rev().find(|v| matches!(v, V::Str(_))).and_then(|v| names.text(v))
+    last_string(vals).and_then(|v| names.text(v))
+}
+
+fn last_string(vals: &[V]) -> Option<&V> {
+    vals.iter().rev().find(|v| matches!(v, V::Str(_)))
 }
 
 #[cfg(test)]
@@ -208,6 +217,42 @@ mod tests {
 
     fn palette(data: &[u8]) -> Palette {
         super::palette(data, &mut Names::default())
+    }
+
+    /// A color swatch's long name is shortened as the spot color's own is, so that the two match.
+    #[test]
+    fn a_long_swatch_name_matches_its_color() {
+        use super::super::obj::{MAX_SWATCH_NAME, SWATCH_NAMES_SHORTENED, short_swatch_name};
+        let long = "x".repeat(MAX_SWATCH_NAME + 1);
+        let short = short_swatch_name(&long).unwrap();
+        let mut names = Names::default();
+        let p = super::palette(format!("0 0 Pb\n0 1 1 0 ({long}) 0 x\n({long})\nPc\n0 1 1 0 ({long}) 0 x\nPc\nPB\n").as_bytes(), &mut names);
+        let swatch = color(&short, Color::cmyk(0.0, 1.0, 1.0, 0.0), true, true);
+        assert_eq!(p.swatches, [swatch.clone(), swatch]);
+        assert_eq!(names.notes(), [SWATCH_NAMES_SHORTENED]);
+    }
+
+    /// The long names of swatches the palette leaves out give no note that names were shortened: the
+    /// built-in ones, those past the limit, and a paint's own when `Pc` names its swatch or none
+    /// follows it. A name shortened before the palette keeps its note.
+    #[test]
+    fn long_names_of_swatches_left_out_leave_no_note() {
+        use super::super::obj::{MAX_SWATCH_NAME, SWATCH_NAMES_SHORTENED};
+        let long = "x".repeat(MAX_SWATCH_NAME + 1);
+        let full = "0 0 0 1 k\nPc\n".repeat(MAX_SWATCHES);
+        for (body, kept) in [
+            (format!("0 0 0 1 k\n([{long})\nPc\n"), 0),
+            (format!("0 1 1 0 ({long}) 0 x\n(Red)\nPc\n"), 1),
+            (format!("0 1 1 0 ({long}) 0 x\n0 0 0 1 k\nPc\n"), 1),
+            (format!("{full}0 0 0 1 k\n({long})\nPc\n"), MAX_SWATCHES),
+        ] {
+            let mut names = Names::default();
+            let p = super::palette(format!("0 0 Pb\n{body}PB\n").as_bytes(), &mut names);
+            assert_eq!((p.swatches.len(), names.notes()), (kept, vec![]));
+            names.swatch_bytes(long.as_bytes());
+            super::palette(b"0 0 Pb\n0 0 0 1 k\n(Black)\nPc\nPB\n", &mut names);
+            assert_eq!(names.notes(), [SWATCH_NAMES_SHORTENED]);
+        }
     }
 
     /// Swatch, group and spot colour names that aren't UTF-8 are read in the encoding picked.

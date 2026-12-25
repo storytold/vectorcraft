@@ -36,6 +36,11 @@ pub mod addons;
 /// the ArtCraft Launcher's switch (desktop).
 #[cfg(not(target_arch = "wasm32"))]
 pub mod agents;
+/// Apple events from other programs, for the macOS app (AppleScript).
+#[cfg(not(target_arch = "wasm32"))]
+pub mod apple_events;
+pub mod application_frame;
+pub mod artcraft_account;
 pub mod autosave;
 pub mod background;
 mod brand;
@@ -149,7 +154,7 @@ mod caches;
 mod services;
 
 pub use app::MAX_RECENT_FONTS;
-pub use caches::{CacheKey, CanvasCache, LivePaintGapsCache, Perf, PlacedKey, PrintTilingCache, SliceCache};
+pub use caches::{CacheKey, CanvasCache, LivePaintGapsCache, Perf, PlacedKey, PrintTilingCache, SliceCache, SliceKey, SliceReach};
 pub use canvas::InvertTriangles;
 #[cfg(test)]
 pub(crate) use services::browsable_url;
@@ -255,6 +260,9 @@ pub struct VectorcraftApp {
     /// VectorCraft Title Bar on Every Desktop is off, so the dialog says so under System Title Bar.
     /// Set by the desktop app from the frame decision when it opens the window; `false` elsewhere.
     pub desktop_keeps_frame: bool,
+    /// macOS: Window › Application Frame, as far as the host has taken the main window's frame away
+    /// ([`Self::set_frame_phase`]).
+    pub(crate) frame: application_frame::FrameState,
     /// The graphics adapter the window renders with ("name (backend)"), as the host reports it:
     /// shown in Help › About and `ui.inspect` for GPU bug reports. `None` when unknown.
     pub graphics_adapter: Option<String>,
@@ -299,9 +307,14 @@ pub struct VectorcraftApp {
     pub retype_runs: retype_runs::RetypeRuns,
     /// The fonts next to documents being read off the UI thread ([`dialogs::missing_fonts`]).
     pub(crate) document_fonts: Vec<dialogs::missing_fonts::Reading>,
+    /// The Retype panel's scan mode on the canvas ([`panels::retype::scan`]).
+    pub(crate) retype_scan: panels::retype::scan::Scan,
     /// Language packs: the Preferences page's and the missing-pack bar's state ([`language_packs`]). The web has none.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) language_packs: language_packs::Runtime,
+    /// The ArtCraft account's page in Preferences ([`artcraft_account`]). The web has none.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) artcraft_account: artcraft_account::Runtime,
     /// The font list and the font download running ([`font_downloads`]). The web has none.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) font_downloads: font_downloads::Runtime,
@@ -432,15 +445,19 @@ pub struct VectorcraftApp {
     /// ArtCraft Launcher's switch may let agents in ([`Self::with_agents`]).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) agents: Option<Box<agents::Agents>>,
+    /// The Apple events other programs sent and those not answered yet ([`Self::with_apple_events`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) apple_events: apple_events::AppleEvents,
     /// The plug-in install the approval dialog asks about, kept out of the dialog's fields, which
     /// `ui.dialog.set` writes.
     pub(crate) pending_plugin_install: Option<dialogs::plugin::PendingInstall>,
     /// The file File › Open read that waits for the answer to its profile question
-    /// ([`dialogs::profile_mismatch`]), kept out of the dialog's fields.
-    pub(crate) pending_profile_open: Option<dialogs::profile_mismatch::PendingOpen>,
+    /// ([`dialogs::profile_mismatch`]), kept out of the dialog's fields. Boxed: it holds a whole
+    /// document, and this struct can lie on the stack.
+    pub(crate) pending_profile_open: Option<Box<dialogs::profile_mismatch::PendingOpen>>,
     /// Files File › Open read while another one's profile question was open, each asking its own
     /// question in turn.
-    pub(crate) queued_profile_opens: std::collections::VecDeque<dialogs::profile_mismatch::PendingOpen>,
+    pub(crate) queued_profile_opens: std::collections::VecDeque<Box<dialogs::profile_mismatch::PendingOpen>>,
     /// The pen end the canvas saw last and the tool its eraser end stands in for
     /// ([`stylus::sync_eraser_tool`]).
     pub(crate) pen_end: stylus::PenEnd,

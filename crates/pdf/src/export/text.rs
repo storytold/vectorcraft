@@ -4,7 +4,7 @@ use craft_geom::Point;
 
 use super::MAX_INLINE_DEPTH;
 use super::exporter::{GlyphLine, blend, in_range, norm, to_path, writable, xf};
-use super::images::embed;
+use super::images::{ImageKey, embed};
 use super::nodes::{PaintOverprint, opaque_paint};
 use super::{
     Affine, AppearanceItem, BezPath, BlendMode, Color, Cow, Embedding, Exporter, Fill, FillRule, Glyph, GlyphId, KrillaGlyph, LineCap, LineJoin,
@@ -58,7 +58,7 @@ impl Exporter<'_> {
         // PDF editor changes the text that shows (#9311).
         let fill_stroke = plain
             .as_ref()
-            .and_then(|_| fill_stroke_text(n, t, &layout))
+            .and_then(|_| fill_stroke_text(n, t, &layout, self.tile_placement))
             .filter(|_| layout.glyphs.iter().enumerate().all(|(gi, g)| self.writes_as_text(&layout, gi, g)));
         // Underline and strikethrough bars are painted with that style as paths: filled under the
         // text and stroked over it, so the stroke stays above every fill. So are the outlines of a
@@ -574,7 +574,7 @@ impl Exporter<'_> {
         if !writable(s, to_text, image.rect()) {
             return;
         }
-        let cache = format!("\u{0}glyph\u{0}{}", image.blob.content_key());
+        let cache = ImageKey::glyph(image.blob.content_key());
         let img = match self.images.get(&cache) {
             Some(img) => img.clone(),
             None => {
@@ -841,8 +841,8 @@ fn marker_chars(layout: &TextLayout, m: &ListMarker) -> Vec<Option<std::ops::Ran
 /// stroke keeps its width and shape as text. The width in text space is within the writer's
 /// coordinate limit, the stroke leaves no glyph's inner lobe out (Trim Inner Stroke Lobes), and
 /// the glyphs stay apart, stroke included ([`glyphs_overlap`]). → the fill, the stroke and its
-/// width in text space.
-fn fill_stroke_text<'n>(n: &'n Node, t: &TextObject, layout: &TextLayout) -> Option<(&'n FillLayer, &'n StrokeLayer, f64)> {
+/// width in text space. `placed` is the placement of the pattern tiles the type is in.
+fn fill_stroke_text<'n>(n: &'n Node, t: &TextObject, layout: &TextLayout, placed: Affine) -> Option<(&'n FillLayer, &'n StrokeLayer, f64)> {
     let [AppearanceItem::Fill(fl), AppearanceItem::Stroke(st)] = n.appearance.items.as_slice() else { return None };
     let solid = |p: &Paint| matches!(p, Paint::Solid { .. });
     let fill_ok = fl.visible && solid(&fl.paint) && fl.opacity >= 1.0 && fl.blend == BlendMode::Normal && fl.effects.is_empty() && !fl.overprint;
@@ -869,7 +869,7 @@ fn fill_stroke_text<'n>(n: &'n Node, t: &TextObject, layout: &TextLayout) -> Opt
     // With Trim Inner Stroke Lobes on, a stroke whose outline leaves out a glyph's inner lobe is
     // drawn as that trimmed outline, which text can't paint. Lobes are found on the page, where
     // the outline route strokes the type.
-    let untrimmed = || layout.glyphs.iter().all(|g| vectorcraft_effects::stroke::is_plain_along(&(t.xf * g.outline.clone()), st));
+    let untrimmed = || layout.glyphs.iter().all(|g| vectorcraft_effects::stroke::is_plain_along_placed(&(t.xf * g.outline.clone()), st, placed));
     (eligible && untrimmed() && !glyphs_overlap(layout, st, width)).then_some((fl, st, width))
 }
 

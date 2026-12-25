@@ -23,6 +23,7 @@ mod brush;
 mod envelope;
 mod frames;
 mod lex;
+mod masked_type;
 mod mesh;
 mod obj;
 mod paint;
@@ -35,10 +36,13 @@ use std::io::Read as _;
 use super::lex::find;
 use crate::ps;
 
+pub(crate) use blend::blend_lays_turned;
 #[cfg(any(test, feature = "work-count"))]
 pub use blend::blend_work;
 pub(crate) use blend::{DRAWN as BLEND_DRAWN, MAX_KEY_SLOTS, MAX_TYPED_BLENDS, TypedBlends, holds_type, texts_in, type_as_read, wrapped_around};
 pub(crate) use blend::{MAX_BLEND_OBJECTS, MAX_KEYS as MAX_BLEND_KEYS, PLUGIN as BLEND_PLUGIN, blend_reads};
+#[cfg(test)]
+pub(crate) use brush::PAINTED_VISITS;
 pub(crate) use brush::{
     BrushesRead, MANAGER_NAME as BRUSH_MANAGER, art_weight, brushes_kept, plugin_name as brush_plugin_name, read_brush_object,
     turn_over as turn_brush_art_over,
@@ -50,12 +54,13 @@ pub(crate) use envelope::TYPE_DRAWN as ENVELOPE_TYPE_DRAWN;
 pub(crate) use envelope::{GridPoint as EnvelopeGridPoint, PLUGIN as DEFORM_PLUGIN, outline as envelope_outline, upright as envelope_upright};
 pub(crate) use envelope::{MAX_ANY as ENVELOPE_MAX_ANY, MAX_SOLID as ENVELOPE_MAX_SOLID};
 pub(crate) use envelope::{MAX_CHECKED, MAX_DASH_CHECKS};
-pub(crate) use envelope::{TypedSettled, WARPED_TYPE_DRAWN, WarpedType};
+pub(crate) use envelope::{TypedSettled, WARPED_TYPE_DRAWN, WARPED_TYPE_KEPT, WarpedType};
 #[cfg(test)]
 pub(crate) use frames::TEXT_FRAME_SCANS;
 pub(crate) use frames::text_frames;
 pub(crate) use mesh::{MAX_SIDE as MAX_MESH_SIDE, mesh_reads};
 pub use obj::{NameEncoding, Names};
+pub(crate) use obj::{SWATCH_NAMES_SHORTENED, short_swatch_name};
 pub(crate) use paint::MAX_STOPS as MAX_GRADIENT_STOPS;
 #[cfg(test)]
 pub(crate) use read::objects_read;
@@ -77,11 +82,11 @@ pub(crate) use read::{INSTANCE_CHANGES_LEFT_OUT, TYPE_STYLE_UNREAD};
 #[cfg(test)]
 pub(crate) use style::ART_STYLE_PARSES;
 
-pub(crate) use read::{clip_by_type, is_look_slot};
+pub(crate) use read::{clip_by_type, is_look_slot, with_parts};
 pub(crate) use style::{MAX_LISTED, MAX_LISTED_NAME, pathfinder_command, warp_number};
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 /// Least editing data read, decompressed (bytes), whatever the machine: 512 MiB on 64-bit builds (a
 /// 30 MB poker box template with embedded rasters unpacks to 322 MiB), 256 MiB in a 32-bit address
