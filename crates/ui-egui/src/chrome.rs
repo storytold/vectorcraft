@@ -21,6 +21,7 @@ use crate::state::{ROTATE_VIEW_ANGLES, zoom_label};
 use crate::{VectorcraftApp, brand, menus};
 
 mod control_bar;
+mod document_bar;
 mod hints;
 mod status_bar;
 mod tabs;
@@ -29,6 +30,8 @@ pub use control_bar::{
     AnchorControls, CONTROL_BAR_EDGES, CONTROL_BAR_GROUPS, anchor_buttons, anchor_controls, control_bar, control_bar_placement, read_hidden_groups,
 };
 pub(crate) use control_bar::{control_bar_place, control_version, rank, set_control_bar_place};
+pub use document_bar::{DOCUMENT_BAR_SLOT, document_bar};
+pub(crate) use document_bar::{document_bar_version, document_bar_visible};
 #[cfg(test)]
 use hints::hint_segments;
 pub use hints::{HINT_SLOT, hint_bar, hint_strings};
@@ -39,7 +42,7 @@ use status_bar::{color_profile_name, date_time_label};
 pub(crate) use status_bar::{status_message, status_version};
 #[cfg(test)]
 use tabs::tab_title;
-pub(crate) use tabs::{TabClose, TabCommand, document_window_title, show_document, window_tab};
+pub(crate) use tabs::{TabClose, TabCommand, canvas_bars, document_window_title, show_document, window_tab};
 pub use tabs::{doc_tabs, isolation_bar, step_document};
 
 /// The application bar's height, in points (compact).
@@ -113,10 +116,11 @@ fn leading(ui: &mut Ui, app: &mut VectorcraftApp) {
     // The title bar's Home has no rule after it, as an options bar's `BarHome` does. It is a small control: its square
     // and glyph take the small sizes (`size.control.sm`, `size.icon.glyph_sm`).
     ToggleButton::new(tl!("Home"), Bind::bound(&mut home)).icon(IconSpec::svg(IconId::new("home"))).icon_only().size(ControlSize::Sm).show(ui);
-    // A second click returns to the active document; with no document open the Home screen stays.
+    // A second click returns to the active document, or to the desktop while the Application Frame is off; in a window
+    // with no document open the Home screen stays.
     if home && !before {
         app.run("app.home", json!({})).ok();
-    } else if !home && before && app.session.active().is_some() {
+    } else if !home && before && (app.session.active().is_some() || crate::application_frame::see_through(app)) {
         app.ui.home = None;
     }
     // With the macOS menu bar the menus are at the top of the screen instead. General › Alt Key Selects the Menu Bar

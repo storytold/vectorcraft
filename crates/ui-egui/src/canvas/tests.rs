@@ -7345,14 +7345,17 @@ fn pen(phase: egui::TouchPhase, pos: Pos2, force: f32) -> Vec<egui::Event> {
     }
 }
 
-/// An app with an 800 × 600 document whose host reads the pen itself (`Services::pen`), after its
-/// first frame, with the pointer in the window.
+/// An app with an 800 × 600 document whose host reads the pen itself, after its first frame, with the
+/// pointer in the window. The app (`Services::pen`) and the runtime's pointer feed, which pairs each
+/// reading with a move, share the pen as in the hosts, so its pressure reaches the tools.
 fn pen_app() -> (VectorcraftApp, craft::ui::runtime::pen::PenSource, egui::Context) {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     let stylus = craft::ui::runtime::pen::PenSource::default();
-    app.services.pen = Some(stylus.clone());
+    let spec = crate::stylus::share_pen(craft::ui::testing::install_spec(), &mut app.services, Some(stylus.clone()));
+    let ctx = egui::Context::default();
+    craft::ui::shell::embed::install(&ctx, spec, &crate::ui_fonts()).expect("the runtime installs");
+    crate::testing::install(&ctx);
     app.session.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
-    let ctx = crate::testing::ui_context();
     frame(&mut app, &ctx, vec![egui::Event::PointerMoved(Pos2::new(400.0, 300.0))]);
     (app, stylus, ctx)
 }
@@ -7443,6 +7446,31 @@ fn a_flip_during_a_press_waits_for_the_release() {
     assert_eq!(app.session.tool_id(), "eraser", "the frame after the release");
 }
 
+/// With Use Pressure Pen on, a pen that lands lightly and then presses harder without moving has Bloat work at the
+/// harder pressure while it is held.
+#[test]
+fn a_still_pen_pressed_harder_works_harder() {
+    let (mut app, stylus, ctx) = pen_app();
+    app.session.execute("shape.rectangle", &json!({"x": 300, "y": 200, "width": 100, "height": 100})).unwrap();
+    app.select_tool("bloat");
+    app.session.set_tool_option("usePressure", &json!(true));
+    let at = app.canvas_view().unwrap().to_screen(Point::new(400.0, 250.0));
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    stylus.set(tip(0.25));
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at), button(true)]);
+    stylus.set(tip(0.75));
+    // Half a second of the frames egui counts as a sixtieth of a second each.
+    for _ in 0..30 {
+        frame(&mut app, &ctx, vec![]);
+    }
+    frame(&mut app, &ctx, vec![button(false)]);
+    let (command, params) = app.session.journal.last().unwrap().clone();
+    assert_eq!(command, "object.liquify");
+    let pressures: Vec<f64> = params["points"].as_array().unwrap().iter().map(|p| p[2].as_f64().unwrap()).collect();
+    assert!(pressures.len() > 1, "the hold adds to the stroke: {pressures:?}");
+    assert!(pressures[1..].iter().all(|p| *p > pressures[0]), "at the harder pressure: {pressures:?}");
+}
+
 /// A selected Hand tracks its drag in the framework, outside the document tool's grab.
 #[test]
 fn turning_the_pen_during_a_hand_drag_waits_for_release() {
@@ -7513,15 +7541,7 @@ fn a_tablet_readers_eraser_end_selects_the_eraser_and_the_tip_brings_back_the_to
 /// full pressure than at 0.2.
 #[test]
 fn a_tablet_readers_pressure_sets_a_calligraphic_strokes_width() {
-    // The host shares the reader's source with the runtime's pointer feed, which pairs each reading with a move.
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    let stylus = craft::ui::runtime::pen::PenSource::default();
-    let spec = crate::stylus::share_pen(craft::ui::testing::install_spec(), &mut app.services, Some(stylus.clone()));
-    let ctx = egui::Context::default();
-    craft::ui::shell::embed::install(&ctx, spec, &crate::ui_fonts()).expect("the runtime installs");
-    crate::testing::install(&ctx);
-    app.session.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
-    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(Pos2::new(400.0, 300.0))]);
+    let (mut app, stylus, ctx) = pen_app();
     let feed = crate::stylus::pen_feed(stylus);
     let params = json!({"size": 10, "roundness": 100, "angle": 0, "variation": [0, 0, 8], "modes": ["fixed", "fixed", "pressure"]});
     let name = app.run("brush.new", json!({"type": "calligraphic", "name": "Pen", "params": params})).unwrap()["name"].clone();

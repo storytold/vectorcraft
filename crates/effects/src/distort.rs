@@ -1,9 +1,10 @@
 //! Distort & Transform effects.
 
-use craft_geom::kurbo::ParamCurveArclen;
-use craft_geom::{Affine, Anchor, ParamCurve, PathData, Point, Rect, SubPath, Vec2};
+use craft_geom::kurbo::ParamCurveDeriv;
+use craft_geom::{Affine, Anchor, CubicBez, ParamCurve, PathData, PathSeg, Point, Rect, SubPath, Vec2};
 use craft_pathops::addons::pathtools::insert_at;
 use serde_json::{Map, Value};
+use vectorcraft_doc::segment_length::{segment_length, segment_param, segment_point};
 use vectorcraft_doc::{Appearance, Effect};
 
 use crate::util::{
@@ -64,6 +65,18 @@ pub fn pucker_bloat(path: &PathData, b: Rect, amount: f64) -> PathData {
     res
 }
 
+/// `sp` with anchors added at `places` ([`insert_at`]). A subpath within a factor 1024 of the
+/// largest number is cut on a copy 1024 times smaller, as sums of its coordinates would pass it.
+fn cut_at(sp: &SubPath, places: &[(usize, f64)]) -> SubPath {
+    const ROOM: f64 = 1.0 / 1024.0;
+    let far = sp.anchors.iter().flat_map(|a| [a.p, a.h_in, a.h_out]).fold(0.0, |far: f64, q| far.max(q.x.abs()).max(q.y.abs()));
+    if far <= f64::MAX * ROOM || !far.is_finite() {
+        return insert_at(sp, places).0;
+    }
+    let scaled = |sp: &SubPath, scale: f64| SubPath::new(sp.anchors.iter().map(|a| a.transform(Affine::scale(scale))).collect(), sp.closed);
+    scaled(&insert_at(&scaled(sp, ROOM), places).0, 1.0 / ROOM)
+}
+
 /// Most points Roughen resamples one segment into.
 const MAX_ROUGHEN_POINTS: usize = 2000;
 
@@ -77,7 +90,8 @@ pub fn roughen(path: &PathData, b: Rect, p: &Value, max: usize) -> PathData {
     let detail = num(p, "detail", 10.0).clamp(0.0, 100.0);
     let spacing = if detail > 0.0 { 72.0 / detail } else { f64::INFINITY };
     // A segment of k points adds k - 1 anchors to the path.
-    let lens: Vec<f64> = path.subpaths.iter().flat_map(|sp| (0..sp.segment_count()).map(|i| sp.segment(i).arclen(0.1))).collect();
+    let lens: Vec<f64> =
+        path.subpaths.iter().flat_map(|sp| (0..sp.segment_count()).map(|i| segment_length(&PathSeg::Cubic(sp.segment(i)), 0.1))).collect();
     let spacing = fit_piece(&lens, spacing, MAX_ROUGHEN_POINTS, max.saturating_sub(path.anchor_count()));
     let mut lens = lens.iter();
     if amp == 0.0 {
@@ -90,13 +104,14 @@ pub fn roughen(path: &PathData, b: Rect, p: &Value, max: usize) -> PathData {
                 if k <= 1 {
                     continue;
                 }
-                let c = sp.segment(i);
-                let len = c.arclen(ROUGHEN_ARCLEN_ACCURACY);
-                if len > 1e-9 && len.is_finite() {
-                    places.extend((1..k).map(|j| (i, c.inv_arclen(len * j as f64 / k as f64, ROUGHEN_ARCLEN_ACCURACY))));
+                let c = PathSeg::Cubic(sp.segment(i));
+                let len = segment_length(&c, ROUGHEN_ARCLEN_ACCURACY);
+                if len > 1e-9 {
+                    // The share comes first: `len * j` can pass the largest number.
+                    places.extend((1..k).map(|j| (i, segment_param(&c, len, len * (j as f64 / k as f64), ROUGHEN_ARCLEN_ACCURACY))));
                 }
             }
-            subs.push(insert_at(sp, &places).0);
+            subs.push(cut_at(sp, &places));
         }
         return PathData::new(subs);
     }
@@ -106,10 +121,10 @@ pub fn roughen(path: &PathData, b: Rect, p: &Value, max: usize) -> PathData {
     for (si, sp) in path.subpaths.iter().enumerate() {
         let mut pts = vec![];
         for (i, &len) in (0..sp.segment_count()).zip(&mut lens) {
-            let c = sp.segment(i);
+            let c = PathSeg::Cubic(sp.segment(i));
             let k = pieces(len, spacing, MAX_ROUGHEN_POINTS);
             for j in 0..k {
-                pts.push(c.eval(j as f64 / k as f64));
+                pts.push(segment_point(&c, j as f64 / k as f64));
             }
         }
         if !sp.closed
@@ -185,10 +200,10 @@ pub(crate) const MAX_REACH: f64 = 1.0e9;
 /// a 2000-anchor path. Stacked Transform effects multiply their copies (three of 1000 copies make
 /// a thousand million of one square), so the limit is on the result, not on each effect's count.
 pub(crate) const MAX_COPY_ANCHORS: usize = 2_000_000;
-/// Most image and symbol instance nodes a Transform effect's copies make of an art, the originals
-/// included: 1000 copies of a 2000-image art. Stacked Transform effects multiply their copies
-/// (three of 1000 copies make a thousand million of one image), so the limit is on the result,
-/// not on each effect's count.
+/// Most nodes a Transform effect's copies of objects make of an art, the originals, the art of
+/// opacity masks and the groups that hold the copies included: about 1000 copies of 2000 images.
+/// Stacked Transform effects multiply their copies (three of 1000 copies make a thousand million of
+/// one image), so the limit is on the result, not on each effect's count.
 pub(crate) const MAX_COPY_OBJECTS: usize = 2_000_000;
 
 #[cfg(test)]
@@ -214,8 +229,16 @@ pub fn transform(path: &PathData, b: Rect, p: &Value, seed: u64) -> PathData {
     transform_within(path, b, p, seed, MAX_COPY_ANCHORS)
 }
 
+/// Remove the subpaths of `path` that have no anchors. They draw nothing, and a limit on anchors does
+/// not count them, so a Transform effect that makes copies leaves them out of the path and of each
+/// copy. Roughen and Tweak number the subpaths, so they give a copy the shape they give the original.
+pub(crate) fn drop_empty_subpaths(path: &mut PathData) {
+    path.subpaths.retain(|sp| !sp.anchors.is_empty());
+}
+
 /// [`transform`] whose copies make at most `max` anchors of the path, the original included, and
-/// stop once the placement limit refuses one ([`vectorcraft_doc::live::reserve_copy_work`]).
+/// stop once the placement limit refuses one ([`vectorcraft_doc::live::reserve_copy_work`]). With
+/// copies, the result has no subpath without anchors ([`drop_empty_subpaths`]).
 pub(crate) fn transform_within(path: &PathData, b: Rect, p: &Value, seed: u64, max: usize) -> PathData {
     let (m, copies) = transform_map(b, p, seed);
     if copies == 0 {
@@ -226,7 +249,8 @@ pub(crate) fn transform_within(path: &PathData, b: Rect, p: &Value, seed: u64, m
     let each = path.anchor_count();
     let mut anchors = each;
     let mut out = path.clone();
-    let mut cur = path.clone();
+    drop_empty_subpaths(&mut out);
+    let mut cur = out.clone();
     for _ in 0..copies {
         anchors = anchors.saturating_add(each);
         if anchors > max {
@@ -310,6 +334,55 @@ pub(crate) fn transform_affine(b: Rect, p: &Value, seed: u64) -> Affine {
         * Affine::translate(-o)
 }
 
+/// How much the visible Transform effects in a list can grow an object, each by its largest copy.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TransformGrowth {
+    /// How many times wider its strokes get: the mean scale with Scale Strokes & Effects on.
+    pub strokes: f64,
+    /// How many times longer its paths get in the direction that grows most.
+    pub paths: f64,
+    /// Whether its paths can change direction.
+    pub turned: bool,
+}
+
+/// The [`TransformGrowth`] of `effects`. `seed` is the object's for Random, or `None` when the effects
+/// apply to several objects, each with its own: any share of each value then counts. Neither number
+/// passes [`MAX_REACH`], and an effect shrinks what those before it grew in full.
+pub fn transform_growth(effects: &[vectorcraft_doc::Effect], seed: Option<u64>) -> TransformGrowth {
+    let transforms = effects.iter().filter(|e| e.visible && e.id == "distort.transform");
+    let grown = transforms.fold(TransformGrowth { strokes: 1.0, paths: 1.0, turned: false }, |acc, e| {
+        let p = crate::merged_params(&e.id, &e.params);
+        let options = TransformOptions::of(&p);
+        let (strokes, paths, turned) = if seed.is_none() && flag(&p, "random", false) {
+            let axis = |key: &str| (num(&p, key, 100.0).clamp(-MAX_SCALE, MAX_SCALE) / 100.0).abs().max(1.0);
+            let (h, v) = (axis("scaleH"), axis("scaleV"));
+            ((h * v).sqrt(), h.max(v), true)
+        } else {
+            let m = transform_affine(Rect::ZERO, &p, seed.unwrap_or_default());
+            let [a, b, c, d, _, _] = m.as_coeffs();
+            let turned = b.abs().max(c.abs()) > 1e-9 || (a.abs() - d.abs()).abs() > 1e-9;
+            // The largest stretch of any direction, which a turn leaves at 1 however often it repeats.
+            let (squares, det) = (a * a + b * b + c * c + d * d, m.determinant());
+            let paths = ((squares + (squares * squares - 4.0 * det * det).max(0.0).sqrt()) / 2.0).sqrt();
+            (det.abs().sqrt(), paths, turned)
+        };
+        // Each copy applies the map once more to the last, and the object stays. The copies stop before
+        // one grows more than `most` times.
+        let copies = if options.objects { num(&p, "copies", 0.0).clamp(0.0, 1000.0) as i32 } else { 0 };
+        let grown = |by: f64, most: f64| if copies > 0 { by.max(1.0).powi(copies).min(most) } else { by };
+        // With Transform Objects off, a map that flattens leaves the strokes as they are.
+        let scaled = options.strokes && (options.objects || strokes > 0.0);
+        // Finite, so that a scale of 0 after it gives 0.
+        let after = |before: f64, by: f64| (before * by).min(f64::MAX);
+        TransformGrowth {
+            strokes: after(acc.strokes, if scaled { grown(strokes, crate::reshape::MAX_STROKE_SCALE) } else { 1.0 }),
+            paths: after(acc.paths, if options.objects { grown(paths, MAX_REACH) } else { 1.0 }),
+            turned: acc.turned || (options.objects && turned),
+        }
+    });
+    TransformGrowth { strokes: grown.strokes.min(MAX_REACH), paths: grown.paths.min(MAX_REACH), ..grown }
+}
+
 /// The parameter of a Transform effect in placed art that holds the linear map `[a, b, c, d]` its
 /// move goes through once Random has taken its shares ([`crate::placed`]).
 pub(crate) const MOVE_MAP: &str = "moveMap";
@@ -355,11 +428,11 @@ pub(crate) fn reference(p: &Value) -> usize {
     num(p, "reference", 4.0).clamp(0.0, 8.0) as usize
 }
 
-/// The [`REFERENCE_MAP`] of params `p`, at its own scale: a raster effect whose distance does not
-/// scale adds to the bounds what it adds in the file. One with extreme coefficients is scaled so that
-/// the largest is 1, to have a finite inverse. `None` when there is none, or it has no inverse: its
-/// determinant is no more than the rounding of the two products it is the difference of. A turn after
-/// a long stretch has a small determinant too, but its products do not cancel.
+/// The [`REFERENCE_MAP`] of params `p`, at its own scale: a raster effect whose distance is at the
+/// end of its range adds to the bounds what it adds in the file. One with extreme coefficients is
+/// scaled so that the largest is 1, to have a finite inverse. `None` when there is none, or it has no
+/// inverse: its determinant is no more than the rounding of the two products it is the difference of.
+/// A turn after a long stretch has a small determinant too, but its products do not cancel.
 pub(crate) fn reference_map(p: &Value) -> Option<Affine> {
     const ROUNDING: f64 = 1.0e-12;
     let m: [f64; 4] = numbers(p.get(REFERENCE_MAP)?)?;
@@ -431,6 +504,44 @@ pub fn forget_reference_maps(look: &mut Appearance) {
 pub fn has_reference_maps(look: &Appearance) -> bool {
     let items = look.items.iter().flat_map(|i| i.effects());
     look.effects.iter().chain(items).any(|e| e.id == "distort.transform" && e.params.get(REFERENCE_MAP).is_some())
+}
+
+/// Whether the Transform effects of `a` and `b`, in order, have the same reference point with maps of
+/// a placement ([`REFERENCE_MAP`]) that place it alike on any art, or none.
+pub fn same_reference_maps(a: &Appearance, b: &Appearance) -> bool {
+    fn transforms(look: &Appearance) -> impl Iterator<Item = &Value> {
+        let items = look.items.iter().flat_map(|i| i.effects());
+        look.effects.iter().chain(items).filter(|e| e.id == "distort.transform").map(|e| &e.params)
+    }
+    // The bounds are taken along the axes that the map gives, so a stretch along these changes nothing,
+    // and neither does a flip of one that the point is in the middle of. Swapped axes give the same
+    // center, and the same corner when the point is as far along each as it was along the other.
+    let side = |at: usize| if at == 0 { -1.0 } else { 1.0 };
+    let alike = |u: Vec2, v: Vec2, middle: bool| u.cross(v).abs() <= 1e-9 * u.hypot() * v.hypot() && (middle || u.dot(v) > 0.0);
+    let same = |a: &Value, b: &Value| {
+        let at = reference(a);
+        if at != reference(b) {
+            return false;
+        }
+        let axes = |p| reference_map(p).map(|m| m.as_coeffs()).map(|[a, b, c, d, _, _]| (Vec2::new(a, b), Vec2::new(c, d)));
+        let (column, row) = (at % 3, at / 3);
+        let (x, y, x_middle, y_middle) = (side(column), side(row), column == 1, row == 1);
+        match (axes(a), axes(b)) {
+            (Some((ax, ay)), Some((bx, by))) => {
+                let swapped = x_middle == y_middle && alike(ax * x, by * y, x_middle) && alike(ay * y, bx * x, x_middle);
+                alike(ax, bx, x_middle) && alike(ay, by, y_middle) || swapped
+            }
+            (a, b) => a.is_none() && b.is_none(),
+        }
+    };
+    let (mut a, mut b) = (transforms(a), transforms(b));
+    loop {
+        match (a.next(), b.next()) {
+            (Some(a), Some(b)) if same(a, b) => {}
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
 }
 
 /// Gives the Transform effects of `look`, which an object takes in place of `was`, the maps that a
@@ -597,20 +708,38 @@ pub fn twist(path: &PathData, b: Rect, angle: f64, max: usize) -> PathData {
 
 const ZIGZAG_ARCLEN_ACCURACY: f64 = 1e-4;
 
-/// A Zig Zag ridge: where it sits, the path's unit direction there, and the length along the
-/// path to the ridges before and after it (zero at an open path's ends).
+/// Does `c` run straight from its start to its end: do its handles, if any, lie on the line between
+/// them, within what a file's rounding to two decimals leaves?
+fn is_straight(c: &CubicBez) -> bool {
+    let d = c.p3 - c.p0;
+    let len = d.hypot();
+    let off = 0.02 * len.min(1.0);
+    let on = |q: Point| {
+        let v = q - c.p0;
+        v.cross(d).abs() <= off * len && (-off * len..=(len + off) * len).contains(&v.dot(d))
+    };
+    len > 0.0 && on(c.p1) && on(c.p2)
+}
+
+/// A Zig Zag ridge: where it sits, the path's unit direction there, and how long its handles
+/// toward the ridges before and after it are (zero at an open path's ends).
 struct Ridge {
     p: Point,
     dir: Vec2,
-    gap_in: f64,
-    gap_out: f64,
+    h_in: f64,
+    h_out: f64,
 }
 
 /// Zig Zag: `ridges` extra points per segment, evenly spaced along its length and alternately
-/// displaced along the normal. Corner points join them with straight lines. Smooth points make a
-/// wave: every peak and valley is a smooth point whose handles run along the path, a third of the
-/// way to the next ridge, so each span between them follows a half cosine (an S through the path)
-/// whatever the size of the ridges (#2343). Where `ridges` would make more than `max` anchors,
+/// displaced along the normal. The ridge on a corner between straight segments stands square to the
+/// line between the points one step before and after it, so it leans toward the segment with the
+/// shorter steps. A curved segment counts with its direction at the corner instead, so the ridge on
+/// a smooth point stands square to the path, however uneven the curves beside it are. Corner points
+/// join the ridges with straight lines. Smooth points make a wave: every peak and valley is a smooth
+/// point whose handles run along the path, whatever the size of the ridges (#2343). On a straight
+/// segment they reach halfway to the next ridge; on a curve they are as long as those of the piece
+/// of it between the two ridges, and at least a sixth of the step, so ridges of no size leave a
+/// curve as it is except next to a short handle. Where `ridges` would make more than `max` anchors,
 /// each segment gets as many as fit (stacked Zig Zags multiply their points, #3578).
 pub fn zig_zag(path: &PathData, b: Rect, p: &Value, max: usize) -> PathData {
     let size = num(p, "size", 10.0).clamp(-1e4, 1e4);
@@ -625,21 +754,40 @@ pub fn zig_zag(path: &PathData, b: Rect, p: &Value, max: usize) -> PathData {
     let mut subs = vec![];
     for sp in &path.subpaths {
         let segs = sp.segment_count();
-        let gap = |i: usize| sp.segment(i).arclen(ZIGZAG_ARCLEN_ACCURACY) / (ridges + 1) as f64;
+        let length = |i: usize| segment_length(&PathSeg::Cubic(sp.segment(i)), ZIGZAG_ARCLEN_ACCURACY);
+        let gap = |i: usize| length(i) / (ridges + 1) as f64;
         let mut pts: Vec<Ridge> = vec![];
         let mut k = 0usize;
+        // The length of the next ridge's handle toward the one before it.
+        let mut h_in = 0.0;
         for i in 0..segs {
             let c = sp.segment(i);
             // Ridges are spaced by length, not by `t`: a line's retracted handles bunch `t` up
             // near the anchors, and so does any uneven curve.
-            let len = c.arclen(ZIGZAG_ARCLEN_ACCURACY);
+            let len = length(i);
             let step = len / (ridges + 1) as f64;
+            let line = is_straight(&c);
+            // The length of the handle at `t` of the piece of `c` that spans `dt` from there, either
+            // way. Next to a short or retracted handle of the curve it is a sixth of the step, so
+            // that ridge is round as well. Where the curve is so long that its derivative passes the
+            // largest number, it is a third of the step.
+            let handle = |t: f64, dt: f64| {
+                let along = c.deriv().eval(t).to_vec2().hypot() * dt / 3.0;
+                if line {
+                    step / 2.0
+                } else if along.is_finite() {
+                    along.max(step / 6.0)
+                } else {
+                    step / 3.0
+                }
+            };
+            let mut t = 0.0;
             for j in 0..=ridges {
-                let s = j as f64 / (ridges + 1) as f64;
-                let t = if j > 0 && len > 1e-9 { c.inv_arclen(s * len, ZIGZAG_ARCLEN_ACCURACY).clamp(0.0, 1.0) } else { s };
-                let mut gap_in = step;
+                let s = (j + 1) as f64 / (ridges + 1) as f64;
+                let next = if j < ridges && len > 1e-9 { segment_param(&PathSeg::Cubic(c), len, s * len, ZIGZAG_ARCLEN_ACCURACY).max(t) } else { s };
                 let nrm = if j == 0 {
-                    // Average the normals of the segments meeting at the anchor.
+                    // Average the normals of the segments meeting at the anchor, each weighted by
+                    // its step.
                     let prev = if i > 0 {
                         Some(i - 1)
                     } else if sp.closed {
@@ -647,12 +795,12 @@ pub fn zig_zag(path: &PathData, b: Rect, p: &Value, max: usize) -> PathData {
                     } else {
                         None
                     };
-                    gap_in = prev.map_or(0.0, gap);
                     let n1 = normal_at(&c, 0.0);
                     match prev {
                         Some(pi) => {
-                            let s = n1 + normal_at(&sp.segment(pi), 1.0);
-                            if s.hypot() > 1e-9 { s / s.hypot() } else { n1 }
+                            let before = gap(pi);
+                            let s = n1 * step + normal_at(&sp.segment(pi), 1.0) * before;
+                            if s.hypot() > 1e-9 * (step + before) { s / s.hypot() } else { n1 }
                         }
                         None => n1,
                     }
@@ -660,22 +808,29 @@ pub fn zig_zag(path: &PathData, b: Rect, p: &Value, max: usize) -> PathData {
                     normal_at(&c, t)
                 };
                 let sign = if k.is_multiple_of(2) { 1.0 } else { -1.0 };
-                pts.push(Ridge { p: c.eval(t) + nrm * (amp * sign), dir: Vec2::new(-nrm.y, nrm.x), gap_in, gap_out: step });
+                let h_out = handle(t, next - t);
+                let p = segment_point(&PathSeg::Cubic(c), t) + nrm * (amp * sign);
+                pts.push(Ridge { p, dir: Vec2::new(-nrm.y, nrm.x), h_in, h_out });
+                h_in = handle(next, next - t);
+                t = next;
                 k += 1;
             }
         }
-        if !sp.closed {
-            if segs > 0 {
-                let c = sp.segment(segs - 1);
-                let sign = if k.is_multiple_of(2) { 1.0 } else { -1.0 };
-                let nrm = normal_at(&c, 1.0);
-                pts.push(Ridge { p: c.p3 + nrm * (amp * sign), dir: Vec2::new(-nrm.y, nrm.x), gap_in: gap(segs - 1), gap_out: 0.0 });
-            } else {
-                pts.extend(sp.anchors.iter().map(|a| Ridge { p: a.p, dir: Vec2::ZERO, gap_in: 0.0, gap_out: 0.0 }));
+        if sp.closed {
+            // The last piece ends at the first ridge.
+            if let Some(first) = pts.first_mut() {
+                first.h_in = h_in;
             }
+        } else if segs > 0 {
+            let c = sp.segment(segs - 1);
+            let sign = if k.is_multiple_of(2) { 1.0 } else { -1.0 };
+            let nrm = normal_at(&c, 1.0);
+            pts.push(Ridge { p: c.p3 + nrm * (amp * sign), dir: Vec2::new(-nrm.y, nrm.x), h_in, h_out: 0.0 });
+        } else {
+            pts.extend(sp.anchors.iter().map(|a| Ridge { p: a.p, dir: Vec2::ZERO, h_in: 0.0, h_out: 0.0 }));
         }
         subs.push(if smooth {
-            let anchors = pts.iter().map(|r| Anchor::with_handles(r.p, r.p - r.dir * (r.gap_in / 3.0), r.p + r.dir * (r.gap_out / 3.0))).collect();
+            let anchors = pts.iter().map(|r| Anchor::with_handles(r.p, r.p - r.dir * r.h_in, r.p + r.dir * r.h_out)).collect();
             SubPath::new(anchors, sp.closed)
         } else {
             SubPath::polyline(&pts.iter().map(|r| r.p).collect::<Vec<_>>(), sp.closed)

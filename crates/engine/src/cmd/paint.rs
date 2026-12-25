@@ -73,7 +73,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Default Fill and Stroke",
             [],
             Some("D"),
-            "{ids?|id?, defaultsOnly?: bool} white fill and 1 pt black stroke for the selection and the defaults (in a document whose Default Graphic Style differs from the shipped one, as a New Document profile can redefine it: that style's fills, strokes and effects, without its opacity or a link to it); type characters get black fill and no stroke. With only type paths selected and no ids or id, the type paths instead get the default art appearance (white fill and 1 pt black stroke, or the redefined Default Graphic Style), and the characters keep their appearance. A Live Paint group's faces get no fill and its edges get a 0.5 pt black stroke, in place of their whole appearance and also when the Default Graphic Style is redefined, and with only Live Paint groups selected (or in ids) the defaults become no fill and a 0.5 pt black stroke (with New Art Has Basic Appearance off, new art then takes the selection's appearance, as after any command). On a path directly in a graph series, the graph also stores the paint, weight, opacity and blend mode of the topmost visible fill and stroke, and on a graph label the black fill and no stroke of its characters for every label of its kind, and on a graph's axis line, tick mark or radar ring its rows for every line of its kind (exceptions: docs/mcp.md). While the Live Paint Bucket or the Shape Builder is the active tool and no ids or id are given (saved steps count a null one as none), or `defaultsOnly: true` is given, only the defaults change",
+            "{ids?|id?, defaultsOnly?: bool} white fill and 1 pt black stroke for the selection and the defaults (in a document whose Default Graphic Style differs from the shipped one, as a New Document profile can redefine it: that style's fills, strokes and effects, without its opacity or a link to it); type characters get black fill and no stroke. With only type paths selected and no ids or id, the type paths instead get the default art appearance (white fill and 1 pt black stroke, or the redefined Default Graphic Style), and the characters keep their appearance. A Live Paint group's faces get no fill and its edges get a 0.5 pt black stroke, in place of their whole appearance and also when the Default Graphic Style is redefined, and with only Live Paint groups selected (or in ids) the defaults become no fill and a 0.5 pt black stroke (with New Art Has Basic Appearance off, new art then takes the selection's appearance, as after any command). On a path directly in a graph series, the graph also stores the paint, weight, opacity, blend mode and overprint of the topmost visible fill and stroke, and on a graph label the black fill and no stroke of its characters for every label of its kind, and on a graph's axis line, tick mark or radar ring its rows for every line of its kind (exceptions: docs/mcp.md). While the Live Paint Bucket or the Shape Builder is the active tool and no ids or id are given (saved steps count a null one as none), or `defaultsOnly: true` is given, only the defaults change",
             has_doc,
             default_paint
         ),
@@ -116,7 +116,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Transparency",
             ["Window", "Transparency"],
             None,
-            "{ids?|id?, opacity?: 0..100, blend?: name, isolate?, knockout?: \"on\"|\"off\"|\"neutral\"|bool (true = on, false = neutral), knockoutShape?: bool, item?: appearance item index|null, target?: \"object\"|\"contents\", aligned?: bool (index and item are rows of the stack of the first of ids, else of the first selected object's reference stack (see docs/mcp.md for compound members and Contents edits): each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md)} for `ids`, the selection, or the object whose opacity mask is being edited; opacity and blend go to the targeted fill/stroke item (omitted: the Appearance panel's active item, else the objects; when every target is a gradient mesh with points picked by the Mesh tool, Direct Selection or the Lasso, those points take the opacity themselves). Object flag edits with no opacity or blend do not require the reference object among the targets. An explicit aligned item index must exist in the reference stack, including a graph design's stack. With only type paths selected and no ids or id (saved steps replay null targets as omitted), an explicit or active item is required: only opacity and blend of that row are supported, matched by kind and rank in paint order from the first listed type path, skipping paths without that row; a missing first row, invalid blend names or non-string blends, requests with neither opacity nor blend (saved steps replay null opacity as omitted), object transparency, object-only keys and target contents are refused. With an object of a dynamic symbol instance selected by Direct Selection and no ids, id or item, opacity and blend change that object for this instance only (isolate, knockout, knockoutShape, aligned and target are refused). On a path directly in a graph series (for a fill or stroke item, a series group's id stands for those paths), the graph also stores the opacity and blend mode of the object and of the topmost visible fill and stroke, and on a series group without an item, the group's own opacity, blend mode, isolate, knockout and knockoutShape (exceptions: docs/mcp.md); on a graph label, or a graph's axis line, tick mark or radar ring (for a fill or stroke item, a graph's Axes group stands for the lines and labels directly in it, its Legend group for the labels; when their rows differ, `item` needs `aligned` and is a row of the backmost one), the graph stores that object's opacity and blend mode for every label or line of its kind, and with `item` its topmost visible fill and stroke rows too",
+            "{ids?|id?, opacity?: 0..100, blend?: name, isolate?, knockout?: \"on\"|\"off\"|\"neutral\"|bool (true = on, false = neutral), knockoutShape?: bool, item?: appearance item index|null, target?: \"object\"|\"contents\", aligned?: bool (index and item are rows of the stack of the first of ids, else of the first selected object's reference stack (see docs/mcp.md for compound members and Contents edits): each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md)} for `ids`, the selection, or the object whose opacity mask is being edited; opacity and blend go to the targeted fill/stroke item (omitted: the Appearance panel's active item, else the objects; when every target is a gradient mesh with points picked by the Mesh tool, Direct Selection or the Lasso, those points take the opacity themselves). With target contents, every value goes to the objects inside the groups, layers and blends (or inside the object whose mask is being edited), and the groups, layers and blends keep theirs; without ids or id, a targeted layer, or a layer whose mask is being edited, leaves its hidden and locked objects and those on locked artboards as they are. Object flag edits with no opacity or blend do not require the reference object among the targets. An explicit aligned item index must exist in the reference stack, including a graph design's stack. With only type paths selected and no ids or id (saved steps replay null targets as omitted), an explicit or active item is required: only opacity and blend of that row are supported, matched by kind and rank in paint order from the first listed type path, skipping paths without that row; a missing first row, invalid blend names or non-string blends, requests with neither opacity nor blend (saved steps replay null opacity as omitted), object transparency, object-only keys and target contents are refused. With an object of a dynamic symbol instance selected by Direct Selection and no ids, id or item, opacity and blend change that object for this instance only (isolate, knockout, knockoutShape, aligned and target are refused). On a path directly in a graph series (for a fill or stroke item, a series group's id stands for those paths), the graph also stores the opacity and blend mode of the object and of the topmost visible fill and stroke, and on a series group without an item, the group's own opacity, blend mode, isolate, knockout and knockoutShape (exceptions: docs/mcp.md); on a graph label, or a graph's axis line, tick mark or radar ring (for a fill or stroke item, a graph's Axes group stands for the lines and labels directly in it, its Legend group for the labels; when their rows differ, `item` needs `aligned` and is a row of the backmost one), the graph stores that object's opacity and blend mode for every label or line of its kind, and with `item` its topmost visible fill and stroke rows too",
             has_doc,
             transparency
         ),
@@ -1926,13 +1926,14 @@ impl DocState {
 }
 
 /// The instance whose object is selected with Direct Selection, and that object's path
-/// ([`super::brushsym::selected_part`]), when `p` names no `ids`, `id` or `item`: the paint commands
-/// then change that object. A bad `target` or `aligned` is refused as it is for any other selection.
+/// ([`super::brushsym::selected_paint_part`]), when `p` names no `ids`, `id` or `item`: the paint
+/// commands then change that object. A bad `target` or `aligned` is refused as it is for any other
+/// selection, and so is a nested symbol instance, which takes no fill or stroke here.
 fn selected_part_target(s: &Session, p: &Value, cmd: &str) -> Result<Option<(NodeId, Vec<u32>)>> {
     if names(p, "ids") || names(p, "id") || p.get("item").is_some() {
         return Ok(None);
     }
-    let part = super::brushsym::selected_part(s)?;
+    let part = super::brushsym::selected_paint_part(s)?;
     if part.is_some() {
         item_target(s, p, cmd)?;
     }
@@ -2739,20 +2740,26 @@ fn transparency(s: &mut Session, p: &Value) -> Result<Value> {
         return ok();
     }
     super::opacitymask::refuse_symbol_part_unnamed(s, p)?;
-    let ids = super::opacitymask::transparency_targets(s, p)?;
+    // While an opacity mask is edited the selection is its art, not the masked object.
+    let editing_mask = p.get("ids").is_none() && p.get("id").is_none() && s.doc()?.doc.mask_edit.is_some();
+    let mut ids = super::opacitymask::transparency_targets(s, p)?;
+    if super::appearance::targets_contents(p)? {
+        ids = transparency_contents(s, p, &ids, editing_mask)?;
+    }
     if ids.is_empty() {
         return Err(bad(C, "select objects or give ids"));
     }
     // The object-level opacity, blend mode, isolation and knockout of a graph design's art in a series are drawn again
     // from the design too.
     let ids = super::appearance::without_design_art(&s.doc()?.doc, ids, C)?;
-    // While an opacity mask is edited the selection is its art, so the Appearance panel's active
-    // item (a row of that art) doesn't stand for the masked object.
-    let editing_mask = p.get("ids").is_none() && p.get("id").is_none() && s.doc()?.doc.mask_edit.is_some();
+    // The Appearance panel's active item is a row of the mask's art while the mask is edited, so it
+    // doesn't stand for the masked object.
     let item = if editing_mask && p.get("item").is_none() { ItemTarget::Top } else { item_target(s, p, C)? };
     let mut q = p.as_object().cloned().unwrap_or_default();
-    q.remove("item");
-    q.remove("id");
+    // `object.setProps`, which takes the rest, has no rows: it refuses the keys that pick them.
+    for key in ["item", "target", "aligned", "id"] {
+        q.remove(key);
+    }
     q.insert("ids".into(), json!(ids.iter().map(|id| id.0).collect::<Vec<_>>()));
     if matches!(item, ItemTarget::Item { .. }) {
         q.retain(|key, value| !matches!(key.as_str(), "opacity" | "blend") || !value.is_null());
@@ -2767,10 +2774,7 @@ fn transparency(s: &mut Session, p: &Value) -> Result<Value> {
         q.remove("opacity");
         let opacity = f64::from(super::opacitymask::percent(o));
         let items: Vec<Value> = points.iter().map(|(id, v)| json!({"id": id.0, "points": v})).collect();
-        s.execute("object.mesh.setPointColor", &json!({"items": items, "opacity": opacity}))?;
-        if q.keys().all(|k| k == "ids") {
-            return ok();
-        }
+        return set_part_and_props(s, "object.mesh.setPointColor", &json!({"items": items, "opacity": opacity}), q);
     }
     let ItemTarget::Item { index, explicit, aligned, contents, .. } = item else {
         return s.execute("object.setProps", &Value::Object(q));
@@ -2827,12 +2831,83 @@ fn transparency(s: &mut Session, p: &Value) -> Result<Value> {
                 row[key] = v;
             }
         }
-        s.execute("appearance.setItem", &row)?;
+        return set_part_and_props(s, "appearance.setItem", &row, q);
     }
     if q.keys().all(|k| k == "ids") {
         return ok();
     }
     s.execute("object.setProps", &Value::Object(q))
+}
+
+/// The objects that take the object-level values of `transparency.set {target: "contents"}`: those inside
+/// the groups, layers and blends of `p`, or inside the `masked` object while its mask is edited. A masked
+/// layer gives its editable art, as a targeted layer does. An id of `named` that is not in the document is
+/// kept, so that `object.setProps` refuses it.
+fn transparency_contents(s: &Session, p: &Value, named: &[NodeId], masked: bool) -> Result<Vec<NodeId>> {
+    let d = &s.doc()?.doc;
+    let mut ids = if masked {
+        let named: Vec<u64> = named.iter().map(|id| id.0).collect();
+        super::appearance::appearance_targets(s, &json!({"ids": named, "target": "contents"}))?
+    } else {
+        super::appearance::appearance_targets(s, p)?
+    };
+    if masked && named.iter().any(|id| d.node(*id).is_some_and(Node::is_layer)) {
+        let editable = d.editable();
+        ids.retain(|id| editable(*id));
+    }
+    ids.extend(named.iter().copied().filter(|id| d.node(*id).is_none()));
+    Ok(ids)
+}
+
+/// `transparency.set`'s two edits as one undo step: `command` with `params` for the mesh points or
+/// the Appearance row, then `object.setProps` with `props` when they hold more than `ids`.
+fn set_part_and_props(s: &mut Session, command: &str, params: &Value, props: serde_json::Map<String, Value>) -> Result<Value> {
+    if props.keys().all(|k| k == "ids") {
+        s.execute(command, params)?;
+        return ok();
+    }
+    let props = Value::Object(props);
+    edits_as_one(s, |s| {
+        s.execute(command, params)?;
+        s.execute("object.setProps", &props)
+    })
+}
+
+/// Run `f`, the edits of one command, as one undo step, and take them all back when one is refused.
+/// Typing in progress ends first, as an undo step of its own, unless `f` is refused before its first
+/// edit or changes nothing. During an interaction, whose edits record no step, a refusal puts back
+/// the document and selection `f` started from, and the interaction's step names its objects as it
+/// did before `f`.
+fn edits_as_one(s: &mut Session, f: impl Fn(&mut Session) -> Result<Value>) -> Result<Value> {
+    if !s.previewing && super::typing_in_progress(s) {
+        let mut unchanged = false;
+        s.check_before_edit(|s| {
+            let reply = f(s)?;
+            unchanged = true;
+            Ok(reply)
+        })?;
+        if unchanged {
+            return ok();
+        }
+        super::settle_interaction(s)?;
+    }
+    let started = s.active().and_then(|st| st.interaction.as_ref().map(|it| (st.uid, st.doc.clone(), st.selection.clone(), it.suppress_subject)));
+    let Some((uid, doc, selection, suppress_subject)) = started else {
+        return super::library::in_one_step(s, f);
+    };
+    let r = f(s);
+    if r.is_err()
+        && let Some(st) = s.document_mut(uid)
+    {
+        st.doc = doc;
+        st.selection = selection;
+        if let Some(it) = &mut st.interaction {
+            it.suppress_subject = suppress_subject;
+        }
+        st.revision += 1;
+        super::globaledit::follow_history(st);
+    }
+    r
 }
 
 /// Returns an error if the explicit transparency item does not exist.

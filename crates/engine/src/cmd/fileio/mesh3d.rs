@@ -34,7 +34,7 @@ use craft_geom::{Affine, PathData, Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::color::freeform::spread_scale;
 use vectorcraft_doc::color::{Color, GradientKind, Paint};
-use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind};
+use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, cancel};
 use vectorcraft_render::effects::{MappedGraphic, MeshGraphics, MeshPaint, SolidMesh, SurfaceMap, SymbolArt, paths_reach};
 
 mod library_materials;
@@ -589,7 +589,8 @@ fn reaches(art: &Node, corners: &[Point], triangles: &[[u32; 3]], steps: &mut u6
 /// A symbol that Map Art maps onto the part ([`MeshGraphics::map`]) is drawn and counted as graphics
 /// are.
 /// The pictures read their symbols through `reads`, which every call of one export shares too
-/// ([`TextureReads`]).
+/// ([`TextureReads`]). A canceled export ([`cancel`]) stops with an error before the next part and
+/// never keeps the picture under way, which the renderer leaves half drawn.
 pub(crate) fn textures<'a>(
     doc: &'a Document,
     parts: &[SolidMesh],
@@ -601,6 +602,7 @@ pub(crate) fn textures<'a>(
     let mut drawn: Vec<Drawn> = vec![];
     let mut out = vec![];
     for part in parts {
+        cancel::check().map_err(|e| e.to_string())?;
         // A library surface shows its own maps in place of a picture.
         if part.surface.is_some() {
             if let Some(g) = part.graphics.as_ref().filter(|_| !budget.covered) {
@@ -667,6 +669,7 @@ pub(crate) fn textures<'a>(
                     if budget.draw(u64::from(w) * u64::from(h), graphics) {
                         let renderer = renderer.get_or_insert_with(vectorcraft_render::Renderer::new);
                         let (png, opacity) = picture(doc, renderer, (colors, paint, map_art), art, (frame, scale), (w, h))?;
+                        cancel::check().map_err(|e| e.to_string())?;
                         let bytes = png.len().saturating_add(opacity.as_ref().map_or(0, |o| o.len()));
                         if budget.keep(bytes, graphics) {
                             made = Some((png, opacity));
@@ -711,6 +714,9 @@ pub(crate) struct TextureBudget {
     pub plain: bool,
     /// Graphics went without a picture on a part with a library surface, which shows its own maps.
     pub covered: bool,
+    /// Art that Map Art maps onto an object was left out past its drawing limits
+    /// ([`vectorcraft_render::effects::three_d_meshes_to_export`]).
+    pub unmapped: bool,
     /// No gradient or pattern without graphics gets a picture.
     pub colors_only: bool,
 }
@@ -718,11 +724,11 @@ pub(crate) struct TextureBudget {
 impl TextureBudget {
     /// An export made by `make` with a budget of its own, and that budget as the export leaves it.
     /// The pictures of gradients and patterns never keep an export from being made: when it fails
-    /// after drawing some, it is made again with those solids in one color.
+    /// after drawing some, it is made again with those solids in one color, unless it was canceled.
     pub fn export<T, E>(mut make: impl FnMut(&mut Self) -> Result<T, E>) -> Result<(T, Self), E> {
         let mut budget = Self::default();
         let mut made = make(&mut budget);
-        if made.is_err() && budget.painted.0 > 0 {
+        if made.is_err() && budget.painted.0 > 0 && !cancel::is_cancelled() {
             budget = Self { colors_only: true, ..Self::default() };
             made = make(&mut budget);
         }

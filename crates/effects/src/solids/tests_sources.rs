@@ -1,7 +1,12 @@
 use craft_geom::{Affine, shapes};
 use serde_json::json;
 use vectorcraft_doc::color::{Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop};
-use vectorcraft_doc::{AppearanceItem, BlendSpacing, BlendSpec, Document, FillLayer, ImageObject, NodeId, StrokeGradientMode, StrokeLayer, Symbol};
+use vectorcraft_doc::live::{EnvelopeKind, GradientMesh};
+use vectorcraft_doc::repeater::BoundaryDistortion;
+use vectorcraft_doc::{
+    AppearanceItem, BlendSpacing, BlendSpec, Document, FillLayer, ImageObject, NodeId, RepeatKind, RepeatSpec, StrokeGradientMode, StrokeLayer,
+    Symbol,
+};
 
 use super::*;
 
@@ -440,6 +445,31 @@ fn a_symbol_instances_solid_is_its_symbols_art_where_the_instance_places_it() {
     assert!(solid_art_in(Some(&looped), &n).is_none());
 }
 
+/// The color a Repeater gave a symbol instance paints its solid, as it paints the flat art.
+#[test]
+fn a_symbol_instances_solid_keeps_the_color_a_repeater_gave_it() {
+    fn paints(n: &Node) -> Vec<Paint> {
+        let mut out = vec![];
+        n.walk(&mut |c| out.extend(c.appearance.fill().map(|f| f.paint.clone())));
+        out
+    }
+    let red = Paint::solid(Color::rgb(0.9, 0.1, 0.1));
+    let mut d = document();
+    d.symbols[0].art = Arc::new(rect(0, 0.0, 0.0, 100.0, 100.0, 0.0));
+    let plain = instance(30, "Box", Affine::IDENTITY);
+    let mut colored = plain.clone();
+    colored.extras_mut().repeater_color = Some(Box::new(red.clone()));
+    let mut art_in_red = rect(31, 0.0, 0.0, 100.0, 100.0, 0.0);
+    art_in_red.appearance.set_fill(red);
+    let same = Node::group(NodeId(30), vec![Arc::new(art_in_red)]);
+    for id in TYPES {
+        let drawn = |n: &Node| paints(&art(&d, &with(n.clone(), id, json!({})), id).unwrap());
+        assert!(!drawn(&colored).is_empty(), "{id}");
+        assert_eq!(drawn(&colored), drawn(&same), "{id}");
+        assert_ne!(drawn(&colored), drawn(&plain), "{id}");
+    }
+}
+
 /// A visible Pathfinder effect on an instance, before or after its 3D effect, leaves the instance's
 /// 3D art as it is without the Pathfinder effect: the art holds no Pathfinder effect that would
 /// combine its faces, the instance's other effects stay, and a rendered image is not refused for it.
@@ -493,6 +523,360 @@ fn a_blends_solid_is_built_from_its_keys_and_steps() {
     let spec = BlendSpec { spacing: BlendSpacing::Steps(1000), ..Default::default() };
     let n = with(Node::new(NodeId(20), NodeKind::Blend { children: keys, spec: Box::new(spec) }), ROTATE, front());
     assert!(validate_three_d_in(Some(&d), &n, ROTATE, &json!({})).is_err_and(|e| e.contains("at most 4096 objects")));
+}
+
+fn repeat(spec: RepeatSpec) -> Node {
+    Node::new(NodeId(20), NodeKind::Repeat(spec))
+}
+
+/// A gradient mesh of `rows` by `cols` patches of 10 pt a side with its top left corner at (100, 100),
+/// `red` giving the red of the point at an x coordinate.
+fn mesh(id: u64, rows: u32, cols: u32, red: impl Fn(f64) -> f32) -> Node {
+    let square = shapes::rectangle(Rect::new(100.0, 100.0, 100.0 + 10.0 * f64::from(cols), 100.0 + 10.0 * f64::from(rows)));
+    let mesh = GradientMesh::for_path_with(&square, rows, cols, &|p| (Color::rgb(red(p.x), 0.5, 0.5), 1.0)).unwrap();
+    assert_eq!((mesh.rows, mesh.cols), (rows, cols));
+    Node::new(NodeId(id), NodeKind::Mesh(mesh))
+}
+
+/// An Intertwine of two rectangles, the back one raised over the front one where they overlap.
+fn intertwine(id: u64) -> Node {
+    let mut back = rect(id + 1, 100.0, 100.0, 140.0, 130.0, 0.0);
+    back.extras_mut().intertwine = Some(Box::new(shapes::rectangle(Rect::new(120.0, 110.0, 140.0, 130.0))));
+    Node::new(NodeId(id), NodeKind::Intertwine { children: vec![Arc::new(back), Arc::new(rect(id + 2, 120.0, 110.0, 160.0, 140.0, 0.0))] })
+}
+
+/// A placed document that shows a rectangle.
+fn placed_document(id: u64) -> Node {
+    let placed = vectorcraft_doc::PlacedDocument {
+        link: vectorcraft_doc::LinkInfo::new("/art/solid-source.vectorcraft"),
+        key: "solid-source".into(),
+        bounding: false,
+        page_box: Default::default(),
+        width: 40.0,
+        height: 30.0,
+        xf: Affine::IDENTITY,
+        placement: Default::default(),
+    };
+    let file = (Document::new(0.0, 0.0), Node::group(NodeId(0), vec![Arc::new(rect(0, 0.0, 0.0, 40.0, 30.0, 0.0))]), Rect::new(0.0, 0.0, 40.0, 30.0));
+    vectorcraft_doc::placed_document::prime(&placed, Default::default(), file);
+    Node::new(NodeId(id), NodeKind::PlacedDocument(Box::new(placed)))
+}
+
+/// Grid, radial and mirror Repeats, a Repeater (plain, clipped to its boundary and distorted by an
+/// effect of its boundary) and an envelope, each showing a rectangle, a gradient mesh of two patches,
+/// one of them graded, and an Intertwine with a raised part.
+fn live_sources() -> Vec<(&'static str, Node)> {
+    let piece = || Arc::new(rect(21, 100.0, 100.0, 140.0, 130.0, 0.0));
+    let repeater = |clipped: bool, effects: Vec<Effect>| {
+        let mut spec = RepeatSpec::repeater(vec![piece()], Arc::new(rect(22, 100.0, 100.0, 250.0, 210.0, 0.0)));
+        let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        grid.clipped = clipped;
+        grid.distorted = !effects.is_empty();
+        grid.boundary_distortion = (!effects.is_empty()).then(|| Box::new(BoundaryDistortion { outline: None, effects }));
+        repeat(spec)
+    };
+    let turned = crate::new_effect("distort.transform", &json!({"rotate": 30})).unwrap();
+    let envelope = NodeKind::Envelope {
+        content: vec![piece()],
+        kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 50.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+        frame: Box::new(Affine::IDENTITY),
+        options: Default::default(),
+        fidelity: 50.0,
+        editing: false,
+    };
+    vec![
+        ("grid", repeat(RepeatSpec::grid(vec![piece()], 10.0, 10.0))),
+        ("radial", repeat(RepeatSpec::radial(vec![piece()], 5, None))),
+        ("mirror", repeat(RepeatSpec::mirror(vec![piece()], 90.0, 10.0))),
+        ("Repeater", repeater(false, vec![])),
+        ("clipped Repeater", repeater(true, vec![])),
+        ("distorted Repeater", repeater(false, vec![turned])),
+        ("envelope", Node::new(NodeId(20), envelope)),
+        ("gradient mesh", mesh(20, 1, 2, |x| if x < 105.0 { 0.5 + 1.5 / 255.0 } else { 0.5 })),
+        ("Intertwine", intertwine(20)),
+    ]
+}
+
+/// The boxes of the shapes `n` draws, in their order.
+fn faces(n: &Node) -> Vec<Rect> {
+    let mut out = vec![];
+    n.walk(&mut |c| {
+        let drawn = c.appearance.has_drawn_fill() || c.appearance.has_drawn_stroke();
+        if let NodeKind::Path { path, .. } = &c.kind
+            && drawn
+        {
+            out.extend(path.bounds());
+        }
+    });
+    out
+}
+
+/// Every 3D effect draws an envelope, a Repeat, a gradient mesh or an Intertwine as it draws the group
+/// Expand makes of it (a clipping group for a clipped Repeater), the faces and their order included,
+/// alone and in a group.
+#[test]
+fn a_live_objects_solid_is_that_of_the_group_expand_makes() {
+    let d = document();
+    for (what, live) in live_sources() {
+        let expanded = crate::expanded_live_group(Some(&d), &live);
+        assert!(matches!(expanded.kind, NodeKind::Group { .. }), "{what}: {:?}", expanded.kind);
+        assert_eq!(expanded.clips(), what == "clipped Repeater", "{what}");
+        let in_group = |n: &Node| Node::group(NodeId(90), vec![Arc::new(n.clone()), Arc::new(rect(91, 600.0, 600.0, 650.0, 650.0, 0.0))]);
+        for id in TYPES {
+            for (place, n, same) in [("alone", live.clone(), expanded.clone()), ("in a group", in_group(&live), in_group(&expanded))] {
+                let (n, same) = (with(n, id, json!({})), with(same, id, json!({})));
+                assert_eq!(validate_three_d_in(Some(&d), &n, id, &json!({})), Ok(()), "{id} on the {what} {place}");
+                let (a, b) = (faces(&art(&d, &n, id).unwrap()), faces(&art(&d, &same, id).unwrap()));
+                assert!(!a.is_empty(), "{id} on the {what} {place}");
+                assert_eq!(a.len(), b.len(), "{id} on the {what} {place}");
+                for (a, b) in a.into_iter().zip(b) {
+                    assert!(close(a, b, 0.01), "{id} on the {what} {place}: {a:?} {b:?}");
+                }
+                let (a, b) = (three_d_meshes_in(Some(&d), &n).unwrap(), three_d_meshes_in(Some(&d), &same).unwrap());
+                assert_eq!(a.len(), b.len(), "{id} on the {what} {place} exports");
+            }
+        }
+        // Without a 3D effect there is nothing to build.
+        assert!(solid_art_in(Some(&d), &live).is_none(), "{what}");
+        assert!(crate::revolve_art_in(Some(&d), &live).is_none(), "{what}");
+    }
+}
+
+/// A Repeat of more copies than a 3D effect takes is refused before any copy is made, and one whose
+/// copies hold more objects than the work limit before it goes past that limit. Both then draw as
+/// without the effect.
+#[test]
+fn a_repeat_past_the_limits_is_refused_before_its_copies_are_made() {
+    let d = document();
+    let grid = |source: Node, rows: u32, cols: u32| {
+        let mut spec = RepeatSpec::grid(vec![Arc::new(source)], 1.0, 1.0);
+        let RepeatKind::Grid { rows: r, cols: c, .. } = &mut spec.kind else { panic!("a grid") };
+        (*r, *c) = (rows, cols);
+        spec
+    };
+    let square = |id: u64| rect(id, 0.0, 0.0, 10.0, 10.0, 0.0);
+    let hidden = Node::group(
+        NodeId(30),
+        (0..300)
+            .map(|i| {
+                let mut c = square(31 + i);
+                c.visible = i == 0;
+                Arc::new(c)
+            })
+            .collect(),
+    );
+    let many = grid(square(21), 70, 70);
+    let full = grid(hidden, 25, 40);
+    assert_eq!(many.instances(Some(&d)), 4900);
+    assert_eq!(full.instances(Some(&d)), 1000);
+    for id in TYPES {
+        let n = with(repeat(many.clone()), id, json!({}));
+        let err = validate_three_d_in(Some(&d), &n, id, &json!({})).unwrap_err();
+        assert!(err.contains("takes at most 4096 objects"), "{id}: {err}");
+        let work = source::WORK.with(std::cell::Cell::get);
+        assert_eq!(work, 1, "{id}: only the Repeat itself is visited");
+        assert!(art(&d, &n, id).is_none(), "{id}");
+        // 1,000 copies of a group of 300 objects, all but one of them hidden.
+        let n = with(repeat(full.clone()), id, json!({}));
+        let err = validate_three_d_in(Some(&d), &n, id, &json!({})).unwrap_err();
+        assert!(err.contains("hold too many objects"), "{id}: {err}");
+        // Copies counted only once they are made end past the limit.
+        let work = source::WORK.with(std::cell::Cell::get);
+        assert!(work <= source::MAX_WORK, "{id}: {work}");
+        assert!(art(&d, &n, id).is_none(), "{id}");
+    }
+}
+
+/// Each piece of a gradient mesh builds a solid of its own: a patch whose color hardly changes gives a
+/// few pieces and a uniform one a single piece, all with the paint of the mesh there.
+#[test]
+fn a_gradient_meshs_solids_are_those_of_its_pieces() {
+    let d = document();
+    let n = with(mesh(20, 1, 2, |x| if x < 105.0 { 0.5 + 1.5 / 255.0 } else { 0.5 }), ROTATE, front());
+    let faces = faces(&solid_art_in(Some(&d), &n).unwrap());
+    let is = |b: Rect| faces.iter().filter(|f| close(**f, b, 0.1)).count();
+    for (x, y) in [(100.0, 100.0), (105.0, 100.0), (100.0, 105.0), (105.0, 105.0)] {
+        assert!(is(Rect::new(x, y, x + 5.0, y + 5.0)) > 0, "a quarter of the graded patch at ({x}, {y}): {faces:?}");
+    }
+    assert!(is(Rect::new(110.0, 100.0, 120.0, 110.0)) > 0, "the uniform patch: {faces:?}");
+}
+
+/// A gradient mesh of more pieces than a 3D effect takes is refused before any piece is made, whether
+/// its patches alone or only the pieces they are cut into pass the limit, and so is the group it
+/// expands into. The meshes of a group share the limit.
+#[test]
+fn a_gradient_mesh_past_the_limit_is_refused_before_its_pieces_are_made() {
+    let d = document();
+    let patches = mesh(20, 65, 64, |_| 0.5);
+    let pieces = mesh(20, 9, 9, |x| ((x - 100.0) / 90.0) as f32);
+    let half = |id: u64| Arc::new(mesh(id, 40, 60, |_| 0.5));
+    let shared = Node::group(NodeId(30), vec![half(31), half(32)]);
+    for id in TYPES {
+        for (what, n, most) in [("patches", &patches, 1), ("pieces", &pieces, 1), ("two meshes", &shared, 2 * 2400 + 5)] {
+            let n = with(n.clone(), id, json!({}));
+            let err = validate_three_d_in(Some(&d), &n, id, &json!({})).unwrap_err();
+            assert!(err.contains("takes at most 4096 objects"), "{id}, {what}: {err}");
+            let work = source::WORK.with(std::cell::Cell::get);
+            assert!(work <= most, "{id}, {what}: {work}");
+            assert!(art(&d, &n, id).is_none(), "{id}, {what}");
+        }
+        let expanded = with(crate::expanded_live_group(Some(&d), &pieces), id, json!({}));
+        let err = validate_three_d_in(Some(&d), &expanded, id, &json!({})).unwrap_err();
+        assert!(err.contains("takes at most 4096 objects"), "{id}: {err}");
+    }
+}
+
+/// An Intertwine whose members and raised copies hold more objects than the work limit is refused
+/// before any of them is copied.
+#[test]
+fn an_intertwine_past_the_work_limit_is_refused_before_its_members_are_copied() {
+    let d = document();
+    let mut member = Node::group(NodeId(21), (0..100).map(|i| Arc::new(rect(100 + i, 0.0, 0.0, 10.0, 10.0, 0.0))).collect());
+    member.extras_mut().intertwine_tiers = (0..2700).map(|_| shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0))).collect();
+    let n = with(Node::new(NodeId(20), NodeKind::Intertwine { children: vec![Arc::new(member)] }), EXTRUDE, json!({}));
+    let err = validate_three_d_in(Some(&d), &n, EXTRUDE, &json!({})).unwrap_err();
+    assert!(err.contains("hold too many objects"), "{err}");
+    let work = source::WORK.with(std::cell::Cell::get);
+    assert_eq!(work, 1, "only the Intertwine itself is visited");
+    assert!(solid_art_in(Some(&d), &n).is_none());
+}
+
+/// A placed document draws flat with a 3D effect: the refusal names it, alone, in a group and in an
+/// Intertwine.
+#[test]
+fn a_placed_document_is_refused_by_name() {
+    let d = document();
+    let group = Node::group(NodeId(40), vec![Arc::new(rect(41, 0.0, 0.0, 10.0, 10.0, 0.0)), Arc::new(placed_document(42))]);
+    let woven = Node::new(NodeId(40), NodeKind::Intertwine { children: vec![Arc::new(placed_document(42))] });
+    for id in TYPES {
+        for (n, message) in [
+            (placed_document(42), "a placed document: expand it first"),
+            (group.clone(), "release or expand its placed documents first"),
+            (woven.clone(), "release or expand its placed documents first"),
+        ] {
+            let n = with(n, id, json!({}));
+            let err = validate_three_d_in(Some(&d), &n, id, &json!({})).unwrap_err();
+            assert!(err.contains(message), "{id}: {err}");
+            assert!(art(&d, &n, id).is_none(), "{id}");
+        }
+    }
+}
+
+/// An envelope around a Repeat of more copies, a blend of more steps, or a gradient mesh of more
+/// patches, than a 3D effect takes is refused before any is made, however deep in the envelope it
+/// is. A hidden one doesn't count, nor do the copies of a hidden source.
+#[test]
+fn an_envelope_around_too_many_copies_is_refused_before_they_are_made() {
+    let d = document();
+    let grid = |id: u64, source: Node, rows: u32, cols: u32| {
+        let mut spec = RepeatSpec::grid(vec![Arc::new(source)], 1.0, 1.0);
+        let RepeatKind::Grid { rows: r, cols: c, .. } = &mut spec.kind else { panic!("a grid") };
+        (*r, *c) = (rows, cols);
+        Node::new(NodeId(id), NodeKind::Repeat(spec))
+    };
+    let envelope = |id: u64, content: Vec<Node>| {
+        let kind = NodeKind::Envelope {
+            content: content.into_iter().map(Arc::new).collect(),
+            kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 50.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+            frame: Box::new(Affine::IDENTITY),
+            options: Default::default(),
+            fidelity: 50.0,
+            editing: false,
+        };
+        Node::new(NodeId(id), kind)
+    };
+    let square = || rect(21, 0.0, 0.0, 10.0, 10.0, 0.0);
+    let many = || grid(22, square(), 70, 70);
+    let keys = (0..6).map(|i| Arc::new(rect(31 + i, 100.0 * i as f64, 0.0, 100.0 * i as f64 + 40.0, 40.0, 0.0))).collect();
+    let spec = BlendSpec { spacing: BlendSpacing::Steps(1000), ..Default::default() };
+    let steps = Node::new(NodeId(30), NodeKind::Blend { children: keys, spec: Box::new(spec) });
+    let cases = [
+        ("a Repeat", many()),
+        ("a Repeat in a group", Node::group(NodeId(23), vec![Arc::new(many())])),
+        ("a Repeat in an envelope", envelope(24, vec![many()])),
+        ("a Repeat in a Repeat", grid(25, grid(22, square(), 40, 40), 1, 3)),
+        ("a Repeat in an Intertwine", Node::new(NodeId(26), NodeKind::Intertwine { children: vec![Arc::new(many())] })),
+        ("a blend", steps),
+        ("a gradient mesh", mesh(27, 65, 64, |_| 0.5)),
+        ("a Repeat of a gradient mesh", grid(25, mesh(27, 40, 40, |_| 0.5), 1, 3)),
+    ];
+    for (what, content) in cases {
+        let n = with(envelope(20, vec![content]), EXTRUDE, json!({}));
+        let err = validate_three_d_in(Some(&d), &n, EXTRUDE, &json!({})).unwrap_err();
+        assert!(err.contains("takes at most 4096 objects"), "{what}: {err}");
+        assert_eq!(source::WORK.with(std::cell::Cell::get), 1, "{what}: only the envelope itself is visited");
+    }
+    let mut hidden = many();
+    hidden.visible = false;
+    let mut source = square();
+    source.visible = false;
+    for (what, content) in [("a hidden Repeat", hidden), ("a Repeat of a hidden object", grid(22, source, 70, 70))] {
+        let n = with(envelope(20, vec![square(), content]), EXTRUDE, json!({}));
+        assert_eq!(validate_three_d_in(Some(&d), &n, EXTRUDE, &json!({})), Ok(()), "{what}");
+    }
+}
+
+/// Counted before an envelope is evaluated, a Repeat's copies hold the steps of a blend in it that
+/// has a number of steps of its own. The steps of another blend depend on how a copy is turned and
+/// scaled, so only its keys count. A Repeater's copy counts once, and not at all when one of its
+/// sources is hidden. A gradient mesh counts its patches, an Intertwine its members and a Shaper
+/// group the shapes it draws.
+#[test]
+fn the_objects_counted_before_an_envelope_is_evaluated_are_the_fewest_it_leaves() {
+    let d = document();
+    let counted = |n: Node| source::fewest_objects(Some(&d), &[Arc::new(n)], 0, false).0;
+    let fewest = |spec: &RepeatSpec| counted(repeat(spec.clone()));
+    let smooth = || {
+        let mut n = blend(30, 3);
+        let NodeKind::Blend { spec, .. } = &mut n.kind else { panic!("a blend") };
+        spec.spacing = BlendSpacing::SmoothColor;
+        n
+    };
+    assert!(counted(smooth()) > 2, "steps of its own outside a Repeat");
+    assert_eq!(fewest(&RepeatSpec::radial(vec![Arc::new(smooth())], 8, None)), 8 * 2);
+    assert_eq!(fewest(&RepeatSpec::radial(vec![Arc::new(blend(30, 3))], 8, None)), 8 * 5);
+    let repeater = |sources: Vec<Node>| {
+        let boundary = Arc::new(rect(40, 0.0, 0.0, 900.0, 900.0, 0.0));
+        RepeatSpec::repeater(sources.into_iter().map(Arc::new).collect(), boundary)
+    };
+    // Two keys and three steps.
+    let grid = RepeatSpec::grid(vec![Arc::new(blend(30, 3))], 0.0, 0.0);
+    assert_eq!(fewest(&grid), 5 * grid.instances(Some(&d)));
+    let one = repeater(vec![blend(30, 3)]);
+    let copies = one.instances(Some(&d));
+    assert!(copies > 1, "{copies}");
+    assert_eq!(fewest(&one), copies);
+    let mut hidden = rect(35, 0.0, 0.0, 40.0, 40.0, 0.0);
+    hidden.visible = false;
+    assert_eq!(fewest(&repeater(vec![blend(30, 3), hidden])), 0);
+    // The original shapes of a Shaper group are not drawn.
+    let square = |id| rect(id, 0.0, 0.0, 40.0, 40.0, 0.0);
+    assert_eq!(counted(shaper_group(36, vec![square(37), square(38)], vec![square(39)])), 1);
+    assert_eq!(counted(mesh(50, 2, 3, |_| 0.5)), 6, "a piece for each patch");
+    assert_eq!(counted(intertwine(50)), 2, "the members, without the raised part");
+}
+
+/// The solids of a live object or a symbol instance that an envelope with Distort Appearance bends
+/// show through each other, whatever the Knockout Group of the object; those of a group keep the
+/// group's setting.
+#[test]
+fn baked_solids_of_live_objects_and_instances_never_knock_each_other_out() {
+    use vectorcraft_doc::Knockout;
+    let d = document();
+    let knocking = |n: &Node, id: &str| {
+        let mut n = with(n.clone(), id, json!({}));
+        n.knockout = Knockout::On;
+        crate::bake_appearance(Some(&d), &n).unwrap().knockout
+    };
+    let mut sources = live_sources();
+    sources.extend([("blend", blend(20, 3)), ("symbol instance", instance(30, "Box", Affine::IDENTITY))]);
+    let group = Node::group(NodeId(40), vec![Arc::new(rect(41, 0.0, 0.0, 50.0, 50.0, 0.0))]);
+    for id in TYPES {
+        for (what, n) in &sources {
+            assert_eq!(knocking(n, id), Knockout::Off, "{id} on the {what}");
+        }
+        assert_eq!(knocking(&group, id), Knockout::On, "{id} on a group");
+    }
 }
 
 #[test]
@@ -1034,6 +1418,46 @@ fn a_shaper_groups_original_shapes_take_no_part_in_a_three_d_effect() {
         let without = with(plain_group(90, shown().split_off(1)), id, json!({}));
         let count = |n: &Node| three_d_meshes_in(Some(&d), n).unwrap().len();
         assert!(count(&first) > count(&without), "{id}");
+    }
+}
+
+/// [`takes_three_d_art`] tells whether each effect draws solids or leaves the object flat.
+#[test]
+fn the_art_a_three_d_effect_takes_is_the_art_it_draws() {
+    let d = document();
+    let square = |id: u64| rect(id, 0.0, 0.0, 10.0, 10.0, 0.0);
+    let spaces = vectorcraft_doc::TextObject::point(craft_geom::Point::new(20.0, 60.0), "  ", Default::default());
+    let cases = [
+        ("a rectangle", square(2), true),
+        ("a gradient mesh", mesh(2, 2, 2, |_| 0.5), true),
+        ("an image", image(2), false),
+        ("type without outlines", Node::new(NodeId(2), NodeKind::Text(Box::new(spaces))), false),
+        ("a missing symbol", instance(2, "Gone", Affine::IDENTITY), false),
+        ("too many objects", plain_group(2, vec![square(3); MAX_MEMBERS]), false),
+    ];
+    for (what, member, takes) in cases {
+        let group = plain_group(90, vec![square(1), member]);
+        assert!(!takes_three_d_art(Some(&d), &group), "{what}, no 3D effect");
+        for id in TYPES {
+            let n = with(group.clone(), id, json!({}));
+            assert_eq!(takes_three_d_art(Some(&d), &n), takes, "{id}: {what}");
+            assert_eq!(art(&d, &n, id).is_some(), takes, "{id}: {what}, drawn");
+        }
+    }
+    // Rotate turns every fill, each counted; Revolve takes the top fill, beside a Rotate too.
+    let mut many = square(12);
+    many.appearance =
+        Appearance { items: vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK))); MAX_MEMBERS + 1], ..Default::default() }.into();
+    let rotated = with(clip_group(10, Rect::new(0.0, 0.0, 400.0, 400.0), many), ROTATE, front());
+    assert!(!takes_three_d_art(Some(&d), &rotated));
+    assert!(takes_three_d_art(Some(&d), &with(rotated.clone(), crate::REVOLVE, json!({}))));
+    // A Revolve on a fill of the clipping group draws nothing, with the Rotate or alone.
+    let few = clip_group(10, Rect::new(0.0, 0.0, 400.0, 400.0), square(12));
+    for mut n in [rotated, few] {
+        let effects = vec![crate::new_effect(crate::REVOLVE, &json!({})).unwrap()];
+        n.appearance.items.push(AppearanceItem::Fill(FillLayer { effects, ..FillLayer::new(Paint::solid(Color::BLACK)) }));
+        assert!(!takes_three_d_art(Some(&d), &n));
+        assert!(TYPES.iter().all(|id| art(&d, &n, id).is_none()));
     }
 }
 

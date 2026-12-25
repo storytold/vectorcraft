@@ -83,7 +83,9 @@ jobs:
       # `gate (<os>)` passes when the build and every test leg that ran passed; `lint (<os>)` is a
       # check of its own.
       test-shards: 5
-      shard-command: cargo xtask ci shard
+      # A shard of a pushed commit or the nightly run runs all of its tests and lists every failure
+      # (the profile in .config/nextest.toml); a pull request's shard stops at the first one.
+      shard-command: ${{ github.event_name != 'pull_request' && 'NEXTEST_PROFILE=all-failures ' || '' }}cargo xtask ci shard
       archive-command: cargo xtask ci archive
       add-swap: true
       shard-archives: true
