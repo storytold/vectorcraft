@@ -161,6 +161,9 @@ pub(crate) struct Exporter<'a> {
     /// The paper of the page being drawn, in its drawing space: the box of each layer's form
     /// covers it ([`crate::forms::layer_form`]).
     paper: Rect,
+    /// A box around the parts of the document that the copies on the page being drawn show
+    /// ([`writer::Sheet::shown`]). `None`: the page's whole area counts.
+    shown: Option<Rect>,
     /// The size in points of a unit of the page being drawn ([`writer::Sheet::unit`]).
     page_unit: f64,
     /// The height of the page being drawn, in its units.
