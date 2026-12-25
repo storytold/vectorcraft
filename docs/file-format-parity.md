@@ -471,7 +471,9 @@ private editing data. VectorCraft:
   style given to the value labels, the category labels or the legend, or to one of them, leaves the graph the character
   style its labels of that kind are drawn in, which new data is then drawn with. By VectorCraft's own rule such labels
   must be upright point type in one style with solid paint, told apart by their text and place, and all other type in the graph must
-  be one of its labels; otherwise the graph stays plain. A graph may set 4,096
+  be one of its labels; otherwise the graph stays plain. Where the type is in the separate text document, which is
+  read after the art, the design copies of a graph that its labels make plain still count towards the file's
+  1,000,000 objects. A graph may set 4,096
   customizations, VectorCraft's own limit; one with more comes in as plain art.
   Other graphs (pie graphs
   with percentages or pies on one center, graphs with a part moved, restacked, locked, given a paragraph style or painted
