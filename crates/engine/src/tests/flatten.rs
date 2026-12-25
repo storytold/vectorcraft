@@ -1495,7 +1495,8 @@ fn the_options_change_the_art_of_a_layer_that_paints_nothing() {
         let art = rect(&mut s, 20.0, 20.0, 60.0, 60.0, "#ff0000");
         if paints {
             run(&mut s, "paint.setFill", json!({"none": true, "ids": [art]}));
-            run(&mut s, "paint.setStroke", json!({"color": "#0000ff", "width": 8, "ids": [art]}));
+            run(&mut s, "paint.setStroke", json!({"color": "#0000ff", "ids": [art]}));
+            run(&mut s, "stroke.set", json!({"ids": [art], "weight": 8}));
         } else {
             s.edit("Hide the fill", |d, _| {
                 let fill = vectorcraft_doc::FillLayer {
@@ -1833,7 +1834,8 @@ fn a_clipping_layer_flattens_with_sublayers_that_flatten_whole() {
         let after = picture(&s);
         for (x, y) in [(25.0, 25.0), (50.0, 50.0), (70.0, 70.0), (100.0, 100.0), (135.0, 135.0), (170.0, 170.0)] {
             let (was, is) = (pixel(&before, Point::new(x, y)), pixel(&after, Point::new(x, y)));
-            assert!(was.iter().zip(is).all(|(a, b)| a.abs_diff(b) <= 2), "faded {faded}, at {x}, {y}: {was:?} became {is:?}");
+            let off = was.iter().zip(is).map(|(a, b)| a.abs_diff(b)).max();
+            assert!(off.is_some_and(|off| off <= 2), "faded {faded}, at {x}, {y}: {was:?} became {is:?}");
         }
     }
 }
