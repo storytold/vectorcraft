@@ -7,7 +7,8 @@ use std::sync::Arc;
 use craft_geom::{Affine, Point, Rect, Vec2};
 use vectorcraft_color::BlendMode;
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, ColorMode, Document, Knockout, MAX_INLINE_DEPTH, Node, NodeExtras, NodeId, NodeKind, StrokeLayer, SymbolBoxes,
+    Appearance, AppearanceItem, ColorMode, Document, Knockout, MAX_INLINE_DEPTH, Node, NodeExtras, NodeId, NodeKind, StrokeAlign, StrokeLayer,
+    SymbolBoxes,
 };
 
 use crate::placed_document::{LayerMode, enter_layer};
@@ -87,7 +88,7 @@ fn add_placed(symbols: &SymbolBoxes, n: &Node, files: &HashSet<String>, area: &m
 /// art also draws in the copies round it). Objects that an edit doesn't touch
 /// keep their identity, so this costs what changed, not the size of the document.
 pub fn changed(old: &Document, new: &Document) -> Changed {
-    changed_with(old, new, None, &crate::RenderOptions::default())
+    changed_with(old, new, None, &crate::RenderOptions::default(), 0.0)
 }
 
 impl crate::Renderer {
@@ -97,8 +98,16 @@ impl crate::Renderer {
     /// view hides, the instance a symbol is edited from) draw nothing. The view that drew `old`
     /// with this renderer and `opts` asks this. With Overprint Preview or Separations Preview the
     /// renderer draws copies of the objects (`proof::prepare`), so they are measured afresh and
-    /// nothing is held.
+    /// nothing is held. Strokes are measured at their own weight; [`Self::changed_at`] measures them
+    /// as a view draws them.
     pub fn changed(&mut self, old: &Document, new: &Document, opts: &crate::RenderOptions) -> Changed {
+        self.changed_at(old, new, opts, 0.0)
+    }
+
+    /// [`Self::changed`] in a view of `px` points per output pixel, which draws thin strokes wider
+    /// than their weight: the area takes in what their miters and caps paint there. Arrowheads are
+    /// drawn at the stroke's own weight in every view.
+    pub fn changed_at(&mut self, old: &Document, new: &Document, opts: &crate::RenderOptions, px: f64) -> Changed {
         // What is measured here is held to be drawn with `opts`.
         self.draft_three_d(opts.three_d_draft);
         // Trim View clips each draw when blending reaches the page and clips one composited
@@ -120,8 +129,12 @@ impl crate::Renderer {
             self.measuring = true;
             return Changed::Everything;
         }
-        let renderer = (!crate::proof::overprints(opts)).then_some(self);
-        changed_with(old, new, renderer, opts)
+        // Both versions have the same symbols and brushes.
+        self.measure_reaches_in(&[old, new]);
+        let renderer = (!crate::proof::overprints(opts)).then_some(&mut *self);
+        let changed = changed_with(old, new, renderer, opts, px);
+        self.measure_reaches_in(&[]);
+        changed
     }
 
     /// Let go of the art made to measure objects ([`crate::Renderer::changed`]) and held for this
@@ -144,11 +157,12 @@ impl crate::Renderer {
     }
 }
 
-fn changed_with(old: &Document, new: &Document, renderer: Option<&mut crate::Renderer>, opts: &crate::RenderOptions) -> Changed {
+fn changed_with(old: &Document, new: &Document, renderer: Option<&mut crate::Renderer>, opts: &crate::RenderOptions, px: f64) -> Changed {
     if new.pattern_edit.is_some() || !old.same_outside_layers(new) {
         return Changed::Everything;
     }
-    let mut diff = Diff { old: old.symbol_boxes(), new: new.symbol_boxes(), area: None, renderer, opts, sources: (None, None) };
+    let (reach, sources) = (SymbolReach::widened(Some(px)), (None, None));
+    let mut diff = Diff { old: old.symbol_boxes(), new: new.symbol_boxes(), area: None, renderer, opts, px, reach, sources };
     // Measured as the frames with `opts` draw ([`crate::Renderer::cross_placed`]).
     let _mode = LayerMode { options: opts.dim_templates && !opts.skip_templates, outline: opts.outline, images: new.setup.outline_images }.enter();
     diff.children(&old.layers, &new.layers);
@@ -370,23 +384,88 @@ impl crate::Renderer {
     }
 }
 
-/// How symbol art was measured: whether its strokes keep their stored widths, and its linear
-/// placements. None covers every placement.
-type MeasuredAs = (bool, Option<Vec<[u64; 4]>>);
+/// How symbol art was measured: whether its strokes keep their stored widths, whether its unpainted
+/// strokes count as painted, and its linear placements. None covers every placement.
+type MeasuredAs = (bool, bool, Option<Vec<[u64; 4]>>);
 
-/// Stroke reach at one zoom, with symbol results by name and by how the art was measured.
+/// Stroke reach at one zoom, or at any, with symbol results by name and by how the art was
+/// measured.
 #[derive(Default)]
-struct SymbolReach {
+pub(crate) struct SymbolReach {
     px: f64,
     brushes: vectorcraft_brush::BrushLookup,
     // The lookup keeps each brush alive for this measurement.
     by_brush: HashMap<usize, f64>,
-    by_name: HashMap<String, HashMap<MeasuredAs, f64>>,
+    /// The reach of symbol art, and whether it makes `outside` true.
+    by_name: HashMap<String, HashMap<MeasuredAs, (f64, bool)>>,
     nodes_left: usize,
     /// Leave out the strokes known not to be drawn wider at this zoom.
     widened_only: bool,
+    /// Count every stroke as one that some zoom draws wider, with the reach in output pixels
+    /// (`px` is 1).
+    any_zoom: bool,
+    /// Count strokes without a paint or a weight, and a default stroke on art that has none: a
+    /// symbol instance can paint them with its overrides.
+    unpainted: bool,
     /// The reach depends on brushes, inline graphics or 9-slice scaling of character strokes.
     outside: bool,
+    /// Symbol art nested in itself, or in too many inline graphics, was left out of the reach.
+    too_deep: bool,
+}
+
+impl SymbolReach {
+    /// For the strokes drawn wider at `px` points per output pixel, or for those that any zoom
+    /// draws wider when `px` is None.
+    pub(crate) fn widened(px: Option<f64>) -> Self {
+        Self { px: px.unwrap_or(1.0), nodes_left: SYMBOL_REACH_NODES, widened_only: true, any_zoom: px.is_none(), ..Default::default() }
+    }
+
+    /// Whether this measures what [`Self::widened`] of `px` does.
+    pub(crate) fn is_at(&self, px: Option<f64>) -> bool {
+        px.map_or(self.any_zoom, |px| !self.any_zoom && self.px.to_bits() == px.to_bits())
+    }
+
+    /// How far the strokes of `n` that are drawn wider at this zoom
+    /// ([`crate::renderer::min_display_width`]) can paint past its cull bounds, two output pixels
+    /// included. 0 when every stroke is known to be drawn at its own weight. A stroke that can be
+    /// drawn at another weight (in an object with effects, live art, an inline graphic, a type path
+    /// or a symbol instance that scales strokes, or with a brush) counts as drawn at half an output
+    /// pixel, whatever its own weight. An object whose reach cannot be measured counts for nothing.
+    /// When the node budget runs out, keep the reach measured so far. Also whether the reach depends
+    /// on the document's brushes, inline graphics or 9-slice scaling of character strokes, which can
+    /// change while `n` stays the same.
+    ///
+    /// At any zoom it is an upper bound in output pixels: overridden symbol art is measured with all
+    /// of its strokes painted, and art placed through 9-slice guides at the scales of all the cells.
+    pub(crate) fn past_bounds(&mut self, symbols: &SymbolBoxes, n: &Node) -> (f64, bool) {
+        fn past(n: &Node, symbols: &SymbolBoxes, known: &mut SymbolReach) -> f64 {
+            if let Some(children) = members(n) {
+                return children.iter().filter(|c| c.visible).map(|c| past(c, symbols, known)).fold(0.0, f64::max);
+            }
+            // Only the clipping path's own strokes paint past the region it clips the rest to.
+            if let Some(clip) = clipping_member(n) {
+                return past(clip, symbols, known);
+            }
+            let stored = known.any_zoom || keeps_stroke_widths(n, usize::MAX);
+            widened_reach(n, stored, symbols, None, known, 0).0
+        }
+        (self.nodes_left, self.unpainted, self.outside, self.too_deep) = (SYMBOL_REACH_NODES, false, false, false);
+        let reach = past(n, symbols, self);
+        (reach, self.outside)
+    }
+}
+
+/// The clipping path of a clip group or clipping layer that draws it and the members it clips each
+/// on their own: no effects of its own and no Pathfinder effect.
+fn clipping_member(n: &Node) -> Option<&Arc<Node>> {
+    match &n.kind {
+        NodeKind::Layer { children, clip: true, .. } | NodeKind::Group { children, clip: true }
+            if !crate::fx::has_object_fx(n) && !crate::effects::has_pathfinder(n) =>
+        {
+            children.first()
+        }
+        _ => None,
+    }
 }
 
 /// How many symbol art nodes one reach measurement can visit.
@@ -398,26 +477,64 @@ const MANY_PLACEMENTS: usize = 16;
 /// A finite reach too large to draw in drag layers.
 const UNMEASURED_REACH: f64 = f64::MAX / 4.0;
 
-/// How far the strokes of `n` that are drawn wider at `px` points per output pixel
-/// ([`crate::renderer::min_display_width`]) can paint past its cull bounds, two output pixels
-/// included. 0 when every stroke is known to be drawn at its own weight. A stroke that can be drawn
-/// at another weight (in an object with effects, live art, an inline graphic, a type path or a
-/// symbol instance that scales strokes, or with a brush) counts as drawn at half an output pixel,
-/// whatever its own weight. An object whose reach cannot be measured counts for nothing. When the
-/// node budget runs out, keep the reach measured so far. Also whether the reach depends on the
-/// document's brushes, inline graphics or 9-slice scaling of character strokes, which can change
-/// while `n` stays the same.
-pub(crate) fn widened_past_bounds(symbols: &SymbolBoxes, n: &Node, px: f64) -> (f64, bool) {
-    fn past(n: &Node, symbols: &SymbolBoxes, known: &mut SymbolReach) -> f64 {
-        if let Some(children) = members(n) {
-            return children.iter().filter(|c| c.visible).map(|c| past(c, symbols, known)).fold(0.0, f64::max);
-        }
-        let stored = keeps_stroke_widths(n, usize::MAX);
-        widened_reach(n, stored, symbols, None, known, 0).0
+/// The longest reach of a widened stroke, in output pixels: past every view, and short enough that
+/// a box grown by it stays finite in the view's pixels.
+const LONGEST_REACH: f64 = 1e9;
+
+/// The reach past an object's bounds, in output pixels, from which the box of its widened strokes
+/// is measured along the path ([`grown_by_widened`]). A shorter reach grows the bounds on every
+/// side: the few pixels cost less to draw than the path costs to measure.
+const LONG_REACH: f64 = 16.0;
+
+/// Whether `past` points past an object's bounds count as long at `px` points per output pixel
+/// ([`LONG_REACH`]).
+pub(crate) fn is_long_reach(past: f64, px: f64) -> bool {
+    past > LONG_REACH * px
+}
+
+/// `bounds`, the cull bounds of `n`, grown by `past`, how far its strokes drawn wider at `px` points
+/// per output pixel can paint past them. A long reach of a path or compound path is cut to the box
+/// of the miters and caps its strokes paint at the drawn width, so that a large miter limit alone
+/// does not grow the box. Other objects keep the whole reach ([`widened_box`]).
+pub(crate) fn grown_by_widened(n: &Node, bounds: Rect, past: f64, px: f64) -> Rect {
+    let grown = bounds.inflate(past, past);
+    if !is_long_reach(past, px) {
+        return grown;
     }
-    let mut known = SymbolReach { px, nodes_left: SYMBOL_REACH_NODES, widened_only: true, ..Default::default() };
-    let reach = past(n, symbols, &mut known);
-    (reach, known.outside)
+    widened_box(n, px).map_or(grown, |b| grown.intersect(bounds.union(b)))
+}
+
+/// The box that path or compound path `n` paints with its strokes at the width they are drawn at
+/// `px` points per output pixel, with one output pixel around it. None for other objects, and when
+/// effects or a brush draw the strokes.
+pub(crate) fn widened_box(n: &Node, px: f64) -> Option<Rect> {
+    let brushed = n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some()));
+    if brushed || !keeps_stroke_widths(n, usize::MAX) {
+        return None;
+    }
+    let (path, bounds) = (n.stroke_path()?, n.geometric_bounds()?);
+    // Every subpath is drawn by whether the path ends closed: if so, a stroke aligned to one side is
+    // drawn twice as wide and cut to that side, and if not, every subpath is stroked centered.
+    let closed = crate::effects::stroke::is_closed(&path);
+    let painted = n.appearance.stroked_bounds_by(bounds, |st| {
+        let width = crate::effects::stroke::aligned_width(st, closed).max(crate::renderer::min_display_width(st, px, Affine::IDENTITY));
+        let align = if closed && st.align == StrokeAlign::Inside { StrokeAlign::Inside } else { StrokeAlign::Center };
+        let drawn = StrokeLayer { width, align, ..st.clone() };
+        let along = drawn.bounds_on(&path, bounds);
+        // The curves of a stroke thinner than a pixel are drawn as lines ([`crate::stroke::outline`]),
+        // which can meet at a sharper corner than the curves do.
+        let lines = (width < px).then(|| crate::stroke::thin_line(&crate::effects::stroke::stroke_pieces(&path, st).line, st, width)).flatten();
+        lines.map_or(along, |lines| along.union(drawn.bounds_on(&lines, bounds)))
+    });
+    // A stroke that does not need the path's shape is measured at its own weight, up to half an
+    // output pixel less than it draws.
+    Some(painted.inflate(px, px))
+}
+
+/// [`SymbolReach::past_bounds`] of `n` alone at `px` points per output pixel.
+#[cfg(test)]
+pub(crate) fn widened_past_bounds(symbols: &SymbolBoxes, n: &Node, px: f64) -> (f64, bool) {
+    SymbolReach::widened(Some(px)).past_bounds(symbols, n)
 }
 
 /// Whether the strokes in `n` are drawn at their stored widths, or wider at a distant zoom: it
@@ -505,12 +622,21 @@ fn widened_reach(
                     of_object = of_object.max(path_reach(appearance, false, symbols.document(), known));
                 }
                 shown.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|art| (art.symbol.as_str(), t.xf, placements, None)));
+                let unpainted = known.unpainted;
                 for xf in placements {
                     let text_xf = *xf * t.xf;
                     let [a, b, c, d, ..] = text_xf.as_coeffs();
                     let scale = a.hypot(c).max(b.hypot(d));
-                    for run in t.runs.iter().filter(|r| r.style.has_stroke()) {
+                    for run in t.runs.iter().filter(|r| unpainted || r.style.has_stroke()) {
                         depends_on_placement = true;
+                        if known.any_zoom {
+                            // A stroke drawn wider at some zoom has a weight below the drawn width
+                            // there, and an outside stroke reaches twice its weight.
+                            let stroke = run.style.stroke_layer();
+                            let width = 2.0 * min_display_width(&stroke, px, text_xf) * scale;
+                            of_object = of_object.max(crop_reach(&stroke, width, px, 0.0));
+                            continue;
+                        }
                         known.outside |= known.widened_only && symbol_xfs.is_some();
                         let stroke = run.style.stroke_layer();
                         let min_width = min_display_width(&stroke, px, text_xf);
@@ -544,6 +670,9 @@ fn widened_reach(
             }
             _ => {}
         }
+        if known.widened_only {
+            of_object = of_object.min(LONGEST_REACH * px);
+        }
         if of_object >= UNMEASURED_REACH {
             return known.widened_only;
         }
@@ -565,8 +694,18 @@ fn widened_reach(
         let slice_at = |outer: &Affine| if known.widened_only && !inline { symbols.slice_map(name, *outer * placement) } else { None };
         // Art shown at one placement can be placed through its guides. At several, it is measured in
         // the cells of all of them.
-        let slice = if let [outer] = placements { slice_at(outer) } else { None };
+        // The reach at any zoom takes the scales of all the cells too, without placing the art.
+        let slice = if let [outer] = placements
+            && !known.any_zoom
+        {
+            slice_at(outer)
+        } else {
+            None
+        };
         let overridden = instance.filter(|m| !m.extras().symbol_overrides.is_empty() || m.extras().repeater_color.is_some());
+        // At any zoom, every stroke of overridden art counts as painted, without copying the art.
+        let unpainted = known.unpainted || known.any_zoom && overridden.is_some();
+        let overridden = overridden.filter(|_| !known.any_zoom);
         let scaled = instance.is_some_and(vectorcraft_doc::symbol_overrides::scales_art_strokes);
         // Overrides change paints, and the guides place art using the whole transform.
         let cacheable = overridden.is_none() && slice.is_none();
@@ -575,15 +714,16 @@ fn widened_reach(
         let placement_unknown = inline || !known.widened_only && symbols.document().symbol_nine_slice(name).is_some();
         // Art with unknown placement, instances that scale strokes, and art shown by an object
         // with effects or live art can be drawn with other stroke widths.
-        let stored = stored && known.widened_only && !placement_unknown && !scaled;
-        if let Some(r) = by_xf.and_then(|by_xf| by_xf.get(&(stored, None))) {
-            if *r >= UNMEASURED_REACH {
+        let stored = known.any_zoom || stored && known.widened_only && !placement_unknown && !scaled;
+        if let Some(&(r, outside)) = by_xf.and_then(|by_xf| by_xf.get(&(stored, unpainted, None))) {
+            known.outside |= outside;
+            if r >= UNMEASURED_REACH {
                 if known.widened_only {
                     continue;
                 }
                 return (UNMEASURED_REACH, false);
             }
-            reach = reach.max(*r);
+            reach = reach.max(r);
             continue;
         }
         let placed_by = |outer: &Affine| {
@@ -596,7 +736,7 @@ fn widened_reach(
                 xf.with_translation(Vec2::ZERO)
             }
         };
-        let xfs: Vec<Affine> = if placements.len() > 1 && symbols.document().symbol_nine_slice(name).is_some() {
+        let xfs: Vec<Affine> = if (placements.len() > 1 || known.any_zoom) && symbols.document().symbol_nine_slice(name).is_some() {
             placements.iter().flat_map(|outer| slice_at(outer).map_or_else(|| vec![placed_by(outer)], |map| map.cell_scales())).collect()
         } else {
             placements.iter().map(placed_by).collect()
@@ -605,18 +745,23 @@ fn widened_reach(
             let [a, b, c, d, ..] = xf.as_coeffs();
             [a, b, c, d].map(f64::to_bits)
         };
-        let key = (stored, Some(xfs.iter().map(linear).collect()));
-        let (of_symbol, depends) = if let Some(r) = by_xf.and_then(|by_xf| by_xf.get(&key)) {
-            (*r, true)
+        let key = (stored, unpainted, Some(xfs.iter().map(linear).collect()));
+        let (of_symbol, depends) = if let Some(&(r, outside)) = by_xf.and_then(|by_xf| by_xf.get(&key)) {
+            known.outside |= outside;
+            (r, true)
         } else {
             // Symbol depth checks follow instances. Bound recursion through inline graphics too.
             let depth = inline_depth + u32::from(inline);
             if known.nodes_left == 0 || depth > MAX_INLINE_DEPTH {
+                known.too_deep |= depth > MAX_INLINE_DEPTH;
                 if known.widened_only || symbols.symbol(name).is_none() {
                     continue;
                 }
                 return (UNMEASURED_REACH, true);
             }
+            let whole_budget = known.nodes_left == SYMBOL_REACH_NODES;
+            let outer_depth = std::mem::take(&mut known.too_deep);
+            let outer = (std::mem::replace(&mut known.unpainted, unpainted), std::mem::take(&mut known.outside));
             let (r, depends) = symbols
                 .measure_art(name, |art| {
                     let shown = if let Some(m) = overridden {
@@ -628,7 +773,7 @@ fn widened_reach(
                         None
                     };
                     let art = shown.as_ref().unwrap_or(art.as_ref());
-                    let stored = stored && keeps_stroke_widths(art, known.nodes_left);
+                    let stored = stored && (known.any_zoom || keeps_stroke_widths(art, known.nodes_left));
                     if let Some(map) = slice {
                         let mut left = known.nodes_left;
                         let mut needs_placement = false;
@@ -659,9 +804,19 @@ fn widened_reach(
                     }
                     widened_reach(art, stored, symbols, Some(&xfs), known, depth)
                 })
-                .unwrap_or_else(|| (if !known.widened_only && symbols.symbol(name).is_some() { UNMEASURED_REACH } else { 0.0 }, false));
-            if cacheable {
-                known.by_name.entry(name.to_owned()).or_default().insert(if depends { key } else { (stored, None) }, r);
+                .unwrap_or_else(|| {
+                    known.too_deep = true;
+                    (if !known.widened_only && symbols.symbol(name).is_some() { UNMEASURED_REACH } else { 0.0 }, false)
+                });
+            let outside = known.outside;
+            (known.unpainted, known.outside) = (outer.0, outer.1 || outside);
+            // Another object can have the whole budget, or show the art less deep in inline graphics:
+            // art that ran out of a budget partly spent before it, or that was too deep, is measured
+            // again there.
+            let complete = !known.widened_only || !known.too_deep && (known.nodes_left > 0 || whole_budget);
+            known.too_deep |= outer_depth;
+            if cacheable && complete {
+                known.by_name.entry(name.to_owned()).or_default().insert(if depends { key } else { (stored, unpainted, None) }, (r, outside));
             }
             (r, depends)
         };
@@ -709,12 +864,16 @@ fn path_reach(appearance: &Appearance, stored: bool, doc: &Document, known: &mut
 
     let mut reach: f64 = 0.0;
     let px = known.px;
+    // An override paints art without a stroke with a new one.
+    if known.unpainted && appearance.stroke().is_none() {
+        reach = hairline_reach(&StrokeLayer::new(vectorcraft_color::Paint::None, 1.0), px);
+    }
     for item in &appearance.items {
         let AppearanceItem::Stroke(st) = item else { continue };
-        if skips_stroke(st) {
+        if skips_stroke(st) && !(known.unpainted && st.visible) {
             continue;
         }
-        if stored && st.brush.is_none() && st.width >= min_display_width(st, px, Affine::IDENTITY) {
+        if !known.any_zoom && stored && st.brush.is_none() && st.width >= min_display_width(st, px, Affine::IDENTITY) {
             continue;
         }
         known.outside |= st.brush.is_some();
@@ -756,14 +915,17 @@ fn brush_reach(brush: &vectorcraft_brush::Brush, px: f64, widened_only: bool) ->
 
 /// [`changed`] in progress: the symbols' boxes of both versions, the area so far, the renderer
 /// that measures, if any (else each object is measured afresh), the options of the frames it
-/// measures for, and the hidden source image, in each version, of the Image Trace object whose
-/// members it compares.
+/// measures for, their points per output pixel (0 measures strokes at their own weight), the reach
+/// of widened strokes at that zoom (both versions have the same symbols and brushes), and the hidden
+/// source image, in each version, of the Image Trace object whose members it compares.
 struct Diff<'a, 'r> {
     old: SymbolBoxes<'a>,
     new: SymbolBoxes<'a>,
     area: Option<Rect>,
     renderer: Option<&'r mut crate::Renderer>,
     opts: &'r crate::RenderOptions,
+    px: f64,
+    reach: SymbolReach,
     sources: (Option<NodeId>, Option<NodeId>),
 }
 
@@ -823,7 +985,12 @@ impl Diff<'_, '_> {
             self.children(a, b);
             self.sources = outer;
         } else if let Some((area, moved, anchors)) = moved_anchors(old, new) {
-            if moved <= FEW_MOVED && anchors >= MANY_ANCHORS {
+            // `moved_anchors` leaves room for the strokes at their own weight.
+            let past = self.past(Side::Old, old);
+            let more = (past - old.appearance.outset()).max(0.0);
+            let area = area.map(|a| a.inflate(more, more));
+            // A long reach is cut to what the strokes paint, which takes the whole object.
+            if moved <= FEW_MOVED && anchors >= MANY_ANCHORS && !is_long_reach(past, self.px) {
                 self.add(area);
             } else {
                 // The object's box before and after holds every pixel that changed too, and so
@@ -848,27 +1015,65 @@ impl Diff<'_, '_> {
         source != Some(n.id) && crate::node_checks::left_out(self.opts, doc, n)
     }
 
-    /// The cull bounds of `n` of the `side` version, through the renderer when there is one;
-    /// `None` when it draws nothing ([`Self::unseen`]), as nothing is measured to draw it.
+    /// How far the strokes of `n` that the frames draw wider than their weight can paint past its
+    /// cull bounds. 0 in Outline view, which draws paths as thin lines.
+    fn past(&mut self, side: Side, n: &Node) -> f64 {
+        if self.px <= 0.0 || LayerMode::now().is_some_and(|m| m.outline) {
+            return 0.0;
+        }
+        let symbols = match side {
+            Side::Old => &self.old,
+            Side::New => &self.new,
+        };
+        (self.reach.past_bounds(symbols, n).0 - 2.0 * self.px).max(0.0)
+    }
+
+    /// The cull bounds of `n` of the `side` version, through the renderer when there is one, with
+    /// what its strokes drawn wider than their weight paint past them ([`Self::past`]); `None` when
+    /// it draws nothing ([`Self::unseen`]), as nothing is measured to draw it.
     fn bounds(&mut self, side: Side, n: &Arc<Node>) -> Option<Rect> {
         if self.unseen(side, n) {
             return None;
         }
         // A layer is measured in the mode its Layer Options draw it in.
         let _mode = enter_layer(n);
-        let Diff { old, new, renderer, .. } = self;
+        let Diff { old, new, renderer, px, .. } = self;
         let symbols = match side {
             Side::Old => old,
             Side::New => new,
         };
-        match renderer {
-            Some(r) => {
-                // Only a measurement ages the renderer's caches in `finish_measurement_only`.
-                r.measuring = true;
-                r.bounds_of(symbols, n)
-            }
-            None => crate::brush_fx::cull_bounds(symbols, n),
+        if let Some(r) = renderer {
+            // Only a measurement ages the renderer's caches in `finish_measurement_only`.
+            r.measuring = true;
+            let b = r.bounds_of(symbols, n)?;
+            return Some(if *px > 0.0 { r.with_widened_strokes(symbols, *px, n, b) } else { b });
         }
+        let b = crate::brush_fx::cull_bounds(symbols, n)?;
+        let past = self.past(side, n);
+        // As `Renderer::with_widened_strokes` measures it: a long reach of a group or layer is cut by
+        // measuring its members.
+        if is_long_reach(past, self.px) && members(n).is_some() {
+            return Some(self.widened_bounds(side, n).map_or(b, |w| b.union(w)));
+        }
+        Some(grown_by_widened(n, b, past, self.px))
+    }
+
+    /// The cull bounds of `n` of the `side` version, measured without the renderer, grown by what its
+    /// strokes drawn wider than their weight paint past them; those of a group or layer are its
+    /// members' ([`members`]), at every depth.
+    fn widened_bounds(&mut self, side: Side, n: &Node) -> Option<Rect> {
+        if let Some(children) = members(n) {
+            return children.iter().filter(|c| c.visible).fold(None, |all, c| {
+                let _mode = enter_layer(c);
+                craft_geom::union_opt(all, self.widened_bounds(side, c))
+            });
+        }
+        let symbols = match side {
+            Side::Old => &self.old,
+            Side::New => &self.new,
+        };
+        let b = crate::brush_fx::cull_bounds(symbols, n)?;
+        Some(grown_by_widened(n, b, self.past(side, n), self.px))
     }
 
     fn add_old(&mut self, n: Option<&Arc<Node>>) {
@@ -895,7 +1100,7 @@ enum Side {
 
 /// The members of a group or layer whose members draw each on their own: no clipping mask, no
 /// effects of its own and no Pathfinder effect.
-fn members(n: &Node) -> Option<&[Arc<Node>]> {
+pub(crate) fn members(n: &Node) -> Option<&[Arc<Node>]> {
     match &n.kind {
         NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false }
             if !crate::fx::has_object_fx(n) && !crate::effects::has_pathfinder(n) =>

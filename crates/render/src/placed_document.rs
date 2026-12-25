@@ -420,6 +420,11 @@ fn depth() -> usize {
     DEPTH.with(Cell::get)
 }
 
+/// Is this thread drawing inside a placed document?
+pub(crate) fn is_inside() -> bool {
+    depth() > 0
+}
+
 /// How a frame draws art ([`Renderer::layer_mode`]): whether Layer Options apply (on screen;
 /// exports and thumbnails ignore them), whether the art draws in Outline mode, and whether Show
 /// Images in Outline Mode is on for it ([`Renderer::shows_outline_images`]). Layers are measured

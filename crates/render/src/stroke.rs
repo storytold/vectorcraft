@@ -47,7 +47,7 @@ const THIN_SMOOTH: f64 = 0.8;
 /// stroke `st` narrower than four raster tolerances ([`outline`]). `None` for a stroke with a width
 /// profile or dashes, for a line with no curves, and when a curve can't be drawn as lines
 /// ([`lines`]).
-fn thin_line(line: &BezPath, st: &StrokeLayer, width: f64) -> Option<BezPath> {
+pub(crate) fn thin_line(line: &BezPath, st: &StrokeLayer, width: f64) -> Option<BezPath> {
     if st.profile.is_some() || st.dash.is_some() || !(width > 0.0 && width.is_finite()) {
         return None;
     }
