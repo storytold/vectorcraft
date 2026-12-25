@@ -78,6 +78,8 @@ use vectorcraft_plugins::picked::PickedFiles;
 mod context;
 mod mapped_art;
 pub use context::{CONTEXT_FUEL_PER_ITEM, MAX_CONTEXT_BYTES, MAX_CONTEXT_ITEMS};
+#[cfg(test)]
+pub(crate) use mapped_art::GEOMETRY_LIMIT;
 pub(crate) use mapped_art::MappedArt;
 
 /// What a plug-in error looks like to the user. A run the caller cancelled changed nothing.
@@ -1461,7 +1463,8 @@ fn run_plugin_command(s: &mut Session, id: &str, p: &Value) -> Result<Value> {
 /// as `effect.apply` would apply them: each new record a known effect (one of ours, or an installed
 /// live-effect plug-in) with parameters it takes, filled in to their defaults. A record the object
 /// already had stays as it was. An object takes one 3D effect (its fills' and strokes' own
-/// counted), which must fit it, and the `textureImage` of an effect with Load Texture (Glass,
+/// counted), which must fit it and, with those of the whole output, the limit on building them
+/// ([`MappedArt::within_geometry`]), and the `textureImage` of an effect with Load Texture (Glass,
 /// Texturizer, Rough Pastels) comes as the effect stores it, never as a file to read: a plug-in
 /// can't have the host read one.
 ///
@@ -1497,7 +1500,10 @@ pub(crate) fn admit_effects(cmd: &str, art: &MappedArt, doc: &Document, fx: &[Ef
             let named = mapped_art::names(&admitted.params);
             let reads = e.visible && !named.is_empty();
             let before = effects::graphics_work();
-            effects::validate_three_d_in(reads.then_some(doc), n, &e.id, &admitted.params).map_err(refuse)?;
+            // The solids are built from the shape after the geometry effects before this one.
+            let mut shape = n.clone();
+            shape.appearance.effects.clone_from(&out);
+            art.within_geometry(|| effects::validate_three_d_in(reads.then_some(doc), &shape, &e.id, &admitted.params)).map_err(refuse)?;
             art.charge(effects::graphics_work().saturating_sub(before)).map_err(refuse)?;
             if let Some(name) = art.missing(doc, &named) {
                 return Err(refuse(format!("no symbol named `{name}`")));

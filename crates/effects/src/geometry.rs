@@ -9,6 +9,7 @@ use std::sync::Arc;
 use craft_geom::Affine;
 use vectorcraft_doc::Document;
 use vectorcraft_plugins::effect::{Overlay, Paints};
+use vectorcraft_three_d::{spend_geometry_work, spend_overlap_work};
 
 /// Whether a visible effect uses the object's ID as its random seed: a Transform effect with Random
 /// on, or one whose stored effects hold such a Transform effect.
@@ -485,6 +486,66 @@ impl Steps {
     }
 }
 
+/// The steps of 3D geometry ([`spend_geometry_work`]) one anchor a geometry effect reads or makes
+/// counts as.
+const ANCHOR_WORK: usize = 16;
+
+/// The steps one run of a live-effect plug-in counts as, however much it does: a run has limits of
+/// its own.
+const PLUGIN_WORK: usize = 1_000_000;
+
+/// The steps geometry effect `id` counts as on `path` before it is applied: its anchors read, and a
+/// plug-in's run. Those that do more count it themselves as they are applied.
+fn effect_work(id: &str, path: &PathData) -> usize {
+    let run = if vectorcraft_plugins::effect::plugin_id(id).is_some() { PLUGIN_WORK } else { 0 };
+    path.anchor_count().saturating_mul(ANCHOR_WORK).saturating_add(run)
+}
+
+/// The steps of 3D geometry one anchor or dash counts as when a stroke is outlined or a path offset.
+const OUTLINE_WORK: usize = 64;
+
+/// The most dashes a stroke is outlined in: a pattern that makes more draws a solid line.
+const MAX_DASHES: f64 = 200_000.0;
+
+/// The most entries of a dash pattern that are followed along one path.
+const MAX_DASH_ENTRIES: usize = 20_000_000;
+
+/// Counts the steps of outlining `path` within `reach` of it in `dashes` dashes and gaps, before it
+/// is done: its anchors and dashes, and the pairs of its segments whose outlines may cross. `false`
+/// as [`spend_geometry_work`] gives it.
+pub(crate) fn spend_outline_work(path: &PathData, reach: f64, dashes: usize) -> bool {
+    let boxes: Vec<Rect> = vectorcraft_three_d::segment_boxes(path).into_iter().map(|b| b.inflate(reach, reach)).collect();
+    let pieces = 1 + dashes / boxes.len().max(1);
+    spend_geometry_work(path.anchor_count().saturating_add(dashes).saturating_mul(OUTLINE_WORK)) && spend_overlap_work(&boxes, pieces)
+}
+
+/// Counts the steps of outlining stroke `s` along `path` before it is done ([`spend_outline_work`]).
+/// Its dashes are measured along the control points, which are no shorter than the curves. Each
+/// subpath, and each corner where the dashes are aligned to corners, takes the whole pattern once more.
+/// A pattern without a length, or with more than [`MAX_DASHES`] dashes between the ends of the
+/// segments, draws a solid line and counts none.
+pub(crate) fn spend_stroke_work(path: &PathData, s: &StrokeLayer) -> bool {
+    let dashes = s.dash.as_ref().map_or(0, |d| {
+        let segments = path.subpaths.iter().flat_map(|sp| (0..sp.segment_count()).map(move |i| sp.segment(i)));
+        let (mut longest, mut shortest) = (0.0f64, 0.0f64);
+        for c in segments {
+            longest += c.p0.distance(c.p1) + c.p1.distance(c.p2) + c.p2.distance(c.p3);
+            shortest += c.p0.distance(c.p3);
+        }
+        let per_point = d.pattern.len() as f64 / d.pattern.iter().sum::<f64>();
+        if !(per_point > 0.0 && shortest * per_point <= MAX_DASHES) {
+            return 0;
+        }
+        // An odd pattern repeats with dashes and gaps swapped.
+        let entries = d.pattern.len().saturating_mul(1 + d.pattern.len() % 2);
+        let along = (longest * per_point).min(MAX_DASHES) as usize;
+        let runs = path.subpaths.len().saturating_add(if d.align_corners { path.anchor_count() } else { 0 });
+        along.saturating_add(runs.saturating_mul(entries)).min(MAX_DASH_ENTRIES)
+    });
+    // An inside or outside stroke is outlined at twice its width, and cut to its side.
+    spend_outline_work(path, s.width * s.profile_max().max(1.0), dashes)
+}
+
 /// Where [`chain`] gathers what live-effect plug-ins show, and keeps what the other effects make.
 pub(crate) type Showing<'a> = (&'a mut Vec<Arc<Overlay>>, &'a mut Steps);
 
@@ -527,7 +588,9 @@ pub(crate) fn chain(
             b = cur.bounds().unwrap_or(b);
         }
         first = false;
-        if cur.is_empty() {
+        // Within a limit on 3D geometry ([`vectorcraft_three_d::within_geometry_work`]), a 3D effect
+        // is not checked on a shape that takes more work than is left.
+        if cur.is_empty() || !spend_geometry_work(effect_work(&e.id, &cur)) {
             break;
         }
         let index = effects.iter().position(|x| std::ptr::eq(x, e));
@@ -555,6 +618,7 @@ pub(crate) fn chain(
             if let Some(c) = carry.as_deref_mut() {
                 c.push(Carry::of(&e.id, &p, b, cur.bounds(), next.bounds(), ctx.seed));
             }
+            spend_geometry_work(next.anchor_count().saturating_mul(ANCHOR_WORK));
             cur = next;
         } else if e.id == "distort.transform"
             && !crate::raster::holds_back(e)
@@ -805,7 +869,7 @@ fn apply_unchecked(id: &str, p: &Value, path: &PathData, b: Rect, ctx: &GeomCont
         "distort.zigZag" => distort::zig_zag(path, b, p, max),
         "path.offsetPath" => {
             let off = num(p, "offset", 10.0).clamp(-1e5, 1e5);
-            if off.abs() < 1e-9 {
+            if off.abs() < 1e-9 || !spend_outline_work(path, off.abs(), 0) {
                 return path.clone();
             }
             #[cfg(test)]
@@ -828,7 +892,7 @@ fn apply_unchecked(id: &str, p: &Value, path: &PathData, b: Rect, ctx: &GeomCont
                 Some(w) => std::borrow::Cow::Owned(StrokeLayer { width: w, ..base.clone() }),
                 None => std::borrow::Cow::Borrowed(base),
             };
-            if st.width.is_nan() || st.width <= 0.0 {
+            if st.width.is_nan() || st.width <= 0.0 || !spend_stroke_work(path, &st) {
                 return path.clone();
             }
             live_outline_region(path, ctx.rule, &st)

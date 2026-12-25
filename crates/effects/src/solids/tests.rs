@@ -3159,6 +3159,38 @@ fn classic_revolves_seams_are_round() {
     }
 }
 
+/// A stroke counts the steps of its outline before it is outlined: more where the outlines of its
+/// segments overlap, and more for each dash and for a pattern that starts again on every subpath.
+/// One that takes more than are left gives no area.
+#[test]
+fn a_stroke_counts_its_outline_before_it_is_built() {
+    // Forty lines, 10 pt apart.
+    let line = |i: i32| craft_geom::SubPath::polyline(&[Point::new(0.0, f64::from(i) * 10.0), Point::new(100.0, f64::from(i) * 10.0)], false);
+    let path = PathData::new((0..40).map(line).collect());
+    let stroke = |width: f64, pattern: Vec<f64>| {
+        let mut s = StrokeLayer::new(Paint::solid(RED), width);
+        s.dash = (!pattern.is_empty()).then(|| vectorcraft_doc::Dash { pattern, offset: 0.0, align_corners: false });
+        AppearanceItem::Stroke(s)
+    };
+    let steps = |item: &AppearanceItem| {
+        let before = vectorcraft_three_d::geometry_work();
+        let (area, _) = region(&path, FillRule::NonZero, item);
+        assert!(!area.is_empty());
+        vectorcraft_three_d::geometry_work() - before
+    };
+    let narrow = steps(&stroke(1.0, vec![]));
+    // The outlines of a stroke this wide all overlap: 40 × 39 / 2 pairs.
+    assert!(steps(&stroke(1_000.0, vec![])) >= narrow + 780 * 64, "{narrow}");
+    assert!(steps(&stroke(1.0, vec![2.0, 2.0])) > 10 * narrow, "{narrow}");
+    // Four million dashes are drawn as a solid line.
+    assert_eq!(steps(&stroke(1.0, vec![0.001, 0.001])), narrow);
+    let mut long = vec![0.0; 1_000];
+    long.extend([1e6, 1.0]);
+    assert!(steps(&stroke(1.0, long)) >= 40 * 1_000, "the pattern is followed on every subpath");
+    let (area, _) = vectorcraft_three_d::within_geometry_work(narrow - 1, || region(&path, FillRule::NonZero, &stroke(1.0, vec![])));
+    assert!(area.is_empty());
+}
+
 /// The isometric presets tilt by atan(1/√2) exactly, so each object axis draws at √(2/3) of its length in all
 /// four views, as a true isometric view draws it.
 #[test]

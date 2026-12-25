@@ -12,6 +12,7 @@ use super::{
 };
 use crate::mesh::MeshPart;
 use crate::shadow::Projection;
+use crate::work::{FACE, charge};
 
 /// Turns 3D points into document points and shades faces for one view.
 pub(super) struct Camera {
@@ -1150,6 +1151,10 @@ pub(crate) fn extrude_surface_faces(
         })
         .collect();
     fit(&mut pieces, steps.len().saturating_sub(1), MAX_FACES);
+    // The faces built next: one for each piece of each band, two where a band is split in triangles.
+    let cut = rings.iter().zip(&pieces).map(|(r, p)| if p.is_empty() { r.len() } else { p.iter().sum() }).fold(0usize, usize::saturating_add);
+    let around = cut.saturating_mul(bands).saturating_mul(if b.split_bands { 2 } else { 1 });
+    charge(around.saturating_add(caps).saturating_mul(FACE))?;
     // The outline at each step, through the profile's curves: exact where the step is not inset,
     // and within the sampling tolerance (which the inset rings themselves keep to) where it is.
     let sampled = (size / 2000.0).max(0.05);

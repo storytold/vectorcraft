@@ -4,6 +4,7 @@ use craft_geom::kurbo;
 use craft_geom::shapes::{self, KAPPA};
 use craft_geom::{Affine, Anchor, PathData, Point, Rect, SubPath, corners};
 use serde_json::{Value, json};
+use vectorcraft_three_d::spend_geometry_work;
 
 use crate::util::{catmull_rom, flag, noise, num, seed};
 
@@ -236,11 +237,13 @@ pub fn scribble(path: &PathData, b: Rect, p: &Value) -> PathData {
     let mut chains: Vec<Chain> = vec![];
     let mut xs: Vec<f64> = vec![];
     let mut row = 0u64;
+    let edges: usize = polys.iter().map(Vec::len).sum();
     // Rows are counted, not summed: adding a step that is below the spacing of the numbers at `y`
     // would never move it.
     while row <= 2001 {
         let y = y0 + step / 2.0 + row as f64 * step;
-        if y.partial_cmp(&y1) != Some(std::cmp::Ordering::Less) {
+        // Every edge is looked at on each row, and again for each chain a span may join below.
+        if y.partial_cmp(&y1) != Some(std::cmp::Ordering::Less) || !spend_geometry_work(edges) {
             break;
         }
         xs.clear();
@@ -267,8 +270,9 @@ pub fn scribble(path: &PathData, b: Rect, p: &Value) -> PathData {
             // The nearest chain of the previous row that this span can join without leaving
             // the shape.
             let prev = row.checked_sub(1);
+            spend_geometry_work(open);
             let pick = (0..open)
-                .filter(|&k| Some(chains[k].row) == prev && !crosses_outline(chains[k].end, start, &polys))
+                .filter(|&k| Some(chains[k].row) == prev && spend_geometry_work(edges) && !crosses_outline(chains[k].end, start, &polys))
                 .min_by(|&i, &j| (chains[i].end - start).hypot().total_cmp(&(chains[j].end - start).hypot()));
             match pick {
                 Some(k) => {
@@ -296,11 +300,11 @@ pub fn scribble(path: &PathData, b: Rect, p: &Value) -> PathData {
             }
         })
         .collect();
-    if lines.is_empty() {
-        return PathData::default();
-    }
     let mut center = PathData::new(lines);
     center.transform(to_local);
+    if center.subpaths.is_empty() || !crate::geometry::spend_outline_work(&center, width, 0) {
+        return PathData::default();
+    }
     let stroke = kurbo::Stroke::new(width).with_join(kurbo::Join::Round).with_caps(kurbo::Cap::Round);
     let outline = crate::stroke::expand(&center.to_bezpath(), &stroke, 0.05);
     // Replacement geometry inherits the object's fill rule, so remove overlapping windings.

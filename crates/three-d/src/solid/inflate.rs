@@ -7,6 +7,7 @@ use super::outline::{self, Along, Budget, CURVE_TOLERANCE, EdgeCurve};
 use super::rings::{MAX_SOLID_POINTS, Ring, Span, TOO_COMPLEX_SURFACE, curve_pieces, signed_area, solid_rings_traced};
 use super::{Facet, FillRule, Inflate, MAX_FACES, MAX_SOLID_FACES, ParamCurve, PathData, PlanarFace, Point, Rect, V3, Vec2, View};
 use crate::mesh::MeshPart;
+use crate::work::{FACE, PAIR, POINT, charge, spend_geometry_work};
 
 /// The slices the sides are cut into: more to follow a twist or taper.
 fn slices(o: &Inflate) -> usize {
@@ -346,7 +347,7 @@ fn inflated(p: Puff, bounds: Rect, o: Inflate, view: View, reach: f64, keep: Kee
                         }
                         let mut work = rim_work.get();
                         let found = edges.holding(a, b, 1e-9, &mut work);
-                        rim_work.set(work);
+                        spend_geometry_work(rim_work.replace(work).saturating_sub(work));
                         let (e, sa, sb) = found?;
                         let r = starts.partition_point(|s| *s <= e).checked_sub(1)?;
                         let span = traced.get(r)?.spans.get(e - starts.get(r)?)?.as_ref().copied()?;
@@ -400,6 +401,9 @@ fn inflated(p: Puff, bounds: Rect, o: Inflate, view: View, reach: f64, keep: Kee
             let corners = vec![Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)];
             return if filled_at(r.center()) { vec![corners] } else { vec![] };
         }
+        if !spend_geometry_work(rings.len()) {
+            return vec![];
+        }
         let pieces: Vec<Vec<Point>> = rings
             .iter()
             .zip(&ring_bounds)
@@ -420,11 +424,11 @@ fn inflated(p: Puff, bounds: Rect, o: Inflate, view: View, reach: f64, keep: Kee
         let near: usize =
             outline.iter().filter(|(b, _)| b.x0 <= r.x1 && r.x0 <= b.x1 && b.y0 <= r.y1 && r.y0 <= b.y1).map(|(_, sp)| sp.anchors.len()).sum();
         match material_left.get().checked_sub(near) {
-            Some(left) => {
+            Some(left) if spend_geometry_work(near.saturating_mul(PAIR)) => {
                 material_left.set(left);
                 material(&outline, r).unwrap_or(pieces)
             }
-            None => pieces,
+            _ => pieces,
         }
     };
     // How many times each cell is halved each way (0, 1 or 2), from how steeply it rises.
@@ -527,17 +531,24 @@ fn inflated(p: Puff, bounds: Rect, o: Inflate, view: View, reach: f64, keep: Kee
                     // the front or back: each triangle then carries where its corners lie in the
                     // art's plane.
                     let smoothed = height > 0.0 && smooth;
+                    // The faces of this cell, on the front and on a back that puffs too: fewer than
+                    // two triangles for each corner, or one face with a point for each.
+                    let corners = pieces.iter().map(Vec::len).fold(0usize, usize::saturating_add);
+                    let drawn = if smoothed || o.map_surface { corners.saturating_mul(2 * FACE) } else { corners.saturating_mul(POINT) + FACE };
+                    charge(drawn.saturating_mul(if o.both_sides && o.cap { 2 } else { 1 }))?;
                     let triangles = match (smoothed || o.map_surface).then(|| cell_triangles(&pieces)) {
                         // A cell graphics are mapped onto that the quick cut can't take (a hole
                         // inside it, or a ring of more corners) is cut with its holes, against one
                         // budget for the whole surface. Drawn whole instead, its piece would show
                         // no graphics.
                         Some(None) if o.map_surface => {
-                            if pieces.iter().map(Vec::len).fold(0usize, usize::saturating_add) > MAX_FLAT_CORNERS {
+                            if corners > MAX_FLAT_CORNERS {
                                 return Err(TOO_COMPLEX_SURFACE.into());
                             }
                             let budget = flat_budget();
+                            let before = flat_work;
                             let holed = crate::mesh::flat_triangles(&pieces, &mut flat_work, budget);
+                            charge(flat_work.saturating_sub(before))?;
                             if flat_work > budget {
                                 return Err(TOO_COMPLEX_SURFACE.into());
                             }
@@ -630,6 +641,7 @@ fn inflated(p: Puff, bounds: Rect, o: Inflate, view: View, reach: f64, keep: Kee
         }
     }
     if !o.both_sides && o.cap {
+        charge(points.saturating_mul(POINT).saturating_add(FACE))?;
         let back: Vec<Vec<V3>> = rings.iter().map(|r| r.iter().map(|p| camera.place(back_turn.apply(*p), -half)).collect()).collect();
         let (x, y, origin) = Placing::new(&camera, bounds.center(), back_turn, -half).frame();
         let plane = Attrs::Planar(PlaneUv { origin, x, y, area });
@@ -688,6 +700,10 @@ fn inflated(p: Puff, bounds: Rect, o: Inflate, view: View, reach: f64, keep: Kee
             .collect();
         let place = |k: usize| places.get(k).map(|p| p as &Place);
         let sides = |b: &mut Builder<'_>, pieces: &[Vec<usize>], budget: &mut Budget| -> Result<(), String> {
+            // One face for each piece of each slice, in two triangles where the slice turns.
+            let cut = rings.iter().zip(pieces).map(|(r, p)| if p.is_empty() { r.len() } else { p.iter().sum() });
+            let around = cut.fold(0usize, usize::saturating_add).saturating_mul(slices).saturating_mul(2);
+            charge(around.saturating_mul(FACE))?;
             for ((ring, traced), pieces) in rings.iter().zip(&traced).zip(pieces) {
                 let u = along_ring(ring);
                 for k in 0..slices {

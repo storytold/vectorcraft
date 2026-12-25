@@ -2180,6 +2180,83 @@ fn a_filters_3d_effects_map_a_limited_amount_of_symbol_art() {
     assert_eq!(node(&s, ids[1]).appearance.effects[0].params["graphics"][0]["symbol"], "Long");
 }
 
+/// Runs a new filter `name` on objects `ids` that gives each of them the effects `effects`.
+fn set_effects(s: &mut Session, name: &str, ids: &[NodeId], effects: &Value) -> Result<Value> {
+    let objects: Vec<Value> = ids.iter().map(|id| json!({"id": id.0, "effects": effects})).collect();
+    install_wat(s, &tpl::returning(&tpl::manifest(name, "filter", "{}"), &json!({"objects": objects}).to_string()));
+    s.execute("plugin.run", &json!({"id": name, "ids": ids.iter().map(|id| id.0).collect::<Vec<_>>()}))
+}
+
+/// The 3D effects one output adds build a limited amount of geometry together. An output that takes
+/// the limit exactly is applied, and one step more is refused with the document as it was: many
+/// small solids are refused where one larger solid alone is taken.
+#[test]
+fn a_filters_3d_effects_build_a_limited_amount_of_geometry() {
+    use crate::cmd::plugin::GEOMETRY_LIMIT;
+    use vectorcraft_render::effects;
+    let mut s = session();
+    let ids: Vec<NodeId> = (0..6).map(|i| rect(&mut s, 10.0 + 40.0 * f64::from(i), "#ff0000")).collect();
+    let extruded = json!([{"id": "threeD.extrude", "params": {"depth": 20}}]);
+    // The steps that checking the effect takes on each object.
+    let params = effects::new_effect("threeD.extrude", &json!({"depth": 20})).unwrap().params;
+    let before_steps = effects::geometry_work();
+    for id in &ids {
+        effects::validate_three_d_in(None, &node(&s, *id), "threeD.extrude", &params).unwrap();
+    }
+    let needed = effects::geometry_work() - before_steps;
+    assert!(needed > 6 * 32, "each solid has faces: {needed}");
+    let before = s.doc().unwrap().doc.clone();
+    GEOMETRY_LIMIT.set(needed - 1);
+    let undo = s.doc().unwrap().history.undo.len();
+    let e = set_effects(&mut s, "test.engine.solidspast", &ids, &extruded).unwrap_err().to_string();
+    assert!(e.contains("objects[5].effects") && e.contains(&format!("more than {} steps", needed - 1)), "{e}");
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    GEOMETRY_LIMIT.set(needed);
+    set_effects(&mut s, "test.engine.solidsat", &ids, &extruded).unwrap();
+    assert_eq!(ids.iter().filter(|id| node(&s, **id).appearance.effects.len() == 1).count(), ids.len());
+    run(&mut s, "edit.undo", json!({}));
+    // The solid is counted from the shape after the geometry effects the output puts before it.
+    let copied = json!([{"id": "distort.transform", "params": {"moveH": 15, "copies": 20}}, {"id": "threeD.extrude", "params": {"depth": 20}}]);
+    let e = set_effects(&mut s, "test.engine.solidscopied", &ids[..2], &copied).unwrap_err().to_string();
+    assert!(e.contains("objects[1].effects") && e.contains("steps to build together"), "{e}");
+    assert_eq!(s.doc().unwrap().doc, before);
+    // One effect has only the limits of one effect.
+    GEOMETRY_LIMIT.set(1);
+    let twisted = json!([{"id": "threeD.extrude", "params": {"depth": 20, "twist": 180}}]);
+    set_effects(&mut s, "test.engine.solidone", &ids[..1], &twisted).unwrap();
+    assert_eq!(node(&s, ids[0]).appearance.effects[0].params["twist"].as_f64(), Some(180.0));
+}
+
+/// The limit on the geometry of one output counts only the 3D effects the output adds: those the
+/// objects already had are not built again, and other effects build none.
+#[test]
+fn a_filters_geometry_limit_counts_only_the_3d_effects_it_adds() {
+    use crate::cmd::plugin::GEOMETRY_LIMIT;
+    let mut s = session();
+    let ids: Vec<NodeId> = (0..4).map(|i| rect(&mut s, 10.0 + 40.0 * f64::from(i), "#ff0000")).collect();
+    GEOMETRY_LIMIT.set(1);
+    let roughened = json!([{"id": "distort.roughen"}]);
+    set_effects(&mut s, "test.engine.roughall", &ids, &roughened).unwrap();
+    assert_eq!(ids.iter().filter(|id| node(&s, **id).appearance.effects[0].id == "distort.roughen").count(), ids.len());
+    run(&mut s, "edit.undo", json!({}));
+    // Two objects get a solid each, one output at a time.
+    let extruded = json!([{"id": "threeD.extrude", "params": {"depth": 20}}]);
+    set_effects(&mut s, "test.engine.firstsolid", &ids[..1], &extruded).unwrap();
+    set_effects(&mut s, "test.engine.secondsolid", &ids[1..2], &extruded).unwrap();
+    // With what those two have kept, a third object's is the first the output adds.
+    let kept = json!(node(&s, ids[0]).appearance.effects);
+    assert_eq!(kept, json!(node(&s, ids[1]).appearance.effects));
+    set_effects(&mut s, "test.engine.thirdsolid", &ids[..3], &kept).unwrap();
+    assert_eq!(node(&s, ids[2]).appearance.effects, node(&s, ids[0]).appearance.effects);
+    // Two objects without one add two.
+    let more = [rect(&mut s, 200.0, "#ff0000"), ids[3]];
+    let before = s.doc().unwrap().doc.clone();
+    let e = set_effects(&mut s, "test.engine.twomore", &more, &kept).unwrap_err().to_string();
+    assert!(e.contains("].effects") && e.contains("more than 1 steps"), "{e}");
+    assert_eq!(s.doc().unwrap().doc, before);
+}
+
 /// A filter keeps data with the document: it writes it with `documentData` in the same undo step as
 /// its objects (`null` removes it) and reads what it last wrote in `_context.documentData`, which
 /// no other filter is given. It is the document's foreign data, so the native file keeps it with

@@ -11,6 +11,7 @@ use std::sync::Arc;
 use craft_geom::{FillRule, PathData, Rect, SubPath};
 use craft_pathops as po;
 use vectorcraft_doc::{Appearance, AppearanceItem, BlendSpacing, Document, FillLayer, Node, NodeKind, RepeatKind};
+use vectorcraft_three_d::spend_face_work;
 
 use super::{MAX_MEMBERS, Scope, geometry, is_container, members, mesh_paint, profile, region, reshape_members, solid_paints};
 use crate::{GeomContext, is_geometry, is_pathfinder};
@@ -218,10 +219,11 @@ struct Shown {
 }
 
 impl Resolver<'_> {
-    /// Count `steps` more objects visited or made, or an error past [`MAX_WORK`].
+    /// Count `steps` more objects visited or made, or an error past [`MAX_WORK`] or when they do not
+    /// fit the steps left for all 3D geometry ([`spend_face_work`], an object counted as a face).
     fn spend(&mut self, steps: usize) -> Result<(), String> {
         self.work = self.work.saturating_add(steps);
-        if self.work > MAX_WORK {
+        if self.work > MAX_WORK || !spend_face_work(steps) {
             return Err(self.too_much_work());
         }
         Ok(())
@@ -333,6 +335,7 @@ impl Resolver<'_> {
                 // Evaluation reserves each object before it makes it, out of what the limit has left.
                 let mut left = MAX_WORK.saturating_sub(self.work);
                 let art = crate::live::expand_live_charged(self.doc, n, &mut left);
+                spend_face_work((MAX_WORK - left).saturating_sub(self.work));
                 self.work = MAX_WORK - left;
                 let art: Vec<Arc<Node>> = art.ok_or_else(|| self.too_much_work())?.into_iter().map(Arc::new).collect();
                 Ok(self.list(&art, depth + 1)?.0)

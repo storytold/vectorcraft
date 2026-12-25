@@ -3,6 +3,7 @@ use std::cell::Cell;
 use super::build::segment_distance;
 use super::rings::{MAX_PLANE_POINTS, TOO_COMPLEX_SURFACE, left, rings, signed_area};
 use super::{FillRule, PathData, Point, Rect, Vec2};
+use crate::work::{charge, spend_geometry_work};
 
 /// Most entries the edge index of one inflated shape holds: one for each bucket an edge's bounds
 /// cover (64 MiB).
@@ -74,6 +75,7 @@ impl Edges {
         if entries > MAX_EDGE_ENTRIES {
             return Err(TOO_COMPLEX_SURFACE.into());
         }
+        charge(entries)?;
         for (k, e) in edges.iter().enumerate() {
             let ((i0, i1), (j0, j1)) = spans(e);
             for j in j0..=j1 {
@@ -97,12 +99,24 @@ impl Edges {
     }
 
     /// Count `amount` more work; `false` once the budget is spent, when the work is not to be done.
+    /// Work that does not fit the steps left for all geometry ([`spend_geometry_work`]) spends it.
     pub(super) fn charge(&self, amount: usize) -> bool {
         if self.spent() {
             return false;
         }
-        self.work.set(self.work.get().saturating_add(amount));
+        let total = if spend_geometry_work(amount) { self.work.get().saturating_add(amount) } else { usize::MAX };
+        self.work.set(total);
         !self.spent()
+    }
+
+    /// Count one sweep of the solver over `nodes` nodes among the steps left for all geometry. It is
+    /// not counted against the index's own budget, but one that does not fit spends that too.
+    fn charge_sweep(&self, nodes: usize) -> bool {
+        let fits = spend_geometry_work(nodes);
+        if !fits {
+            self.work.set(usize::MAX);
+        }
+        fits
     }
 
     /// The edges filed in bucket (`i`, `j`), counted as work; none once the budget is spent.
@@ -357,6 +371,9 @@ impl Membrane {
         let mut phi = vec![0.0; nx * ny];
         let tolerance = 1e-9 * step * step * (nx * ny) as f64;
         for _ in 0..2000 {
+            if !edges.charge_sweep(nx * ny) {
+                break;
+            }
             let mut change: f64 = 0.0;
             for k in 0..nx * ny {
                 if !inside[k] {
