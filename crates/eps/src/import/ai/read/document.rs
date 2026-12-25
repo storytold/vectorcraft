@@ -1812,7 +1812,8 @@ impl<'a> Reader<'a> {
         (styles, ids, (!notes.is_empty()).then(|| notes.join(" ")))
     }
 
-    pub(super) fn finish(mut self) -> Result<Structure, String> {
+    /// End the objects that the file never closed. Each keeps its drawn art, with a note.
+    fn end_unclosed(&mut self) {
         if self.graph.is_some() {
             self.graph_plain();
             self.graph = None;
@@ -1826,6 +1827,10 @@ impl<'a> Reader<'a> {
         if self.trace.take().is_some() {
             self.warn(super::trace::DRAWN);
         }
+    }
+
+    pub(super) fn finish(mut self) -> Result<Structure, String> {
+        self.end_unclosed();
         if !self.unknown.is_empty() {
             let ops: Vec<String> = self.unknown.iter().map(|o| format!("`{o}`")).collect();
             self.unsupported.insert(format!("operators VectorCraft doesn't know ({})", ops.join(", ")));
