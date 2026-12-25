@@ -3258,9 +3258,9 @@ changed before the check ends (even when a later one restores it), when a comman
 preset or activates another drawing before then, when the document then has other content than at the press, or when the
 check fails. `ui.pdfSummary.save {path}` writes the same text for the open Save PDF dialog or PDF preset editor to `path`
 and returns `{path, bytes}`. It reuses the last finished check when the fields, document, saved PDF and flattener presets,
-loaded color profiles, available fonts and file access (automation read roots) have not changed since. It waits for a
+color settings, loaded color profiles, available fonts and file access (automation read roots) have not changed since. It waits for a
 matching check that is still running, and computes the settings and runs its own check if there is no match. It checks
-again when fonts or color profiles arrive during the check, up to four checks in all, and then fails. A check canceled
+again when fonts or color profiles arrive or the color settings change during the check, up to four checks in all, and then fails. A check canceled
 while it is writing pages, by this command, a changed option or a closed dialog, ends before the next one starts, so two
 checks never run at once. No such dialog open, a `path` that is missing, empty or not a string, a path outside the automation write roots and
 settings that `document.pdfSettings` refuses are errors that write nothing. The dialog stays open and the document does
@@ -11635,7 +11635,7 @@ model. Colors that no row holds, such as preserved White and Black, and excluded
 {"name":"run_command","arguments":{"command":"recolor.apply","params":{"map":{"#ff0000":"#ff0000","#0000ff":"#0000ff"},"globalAdjust":{"saturation":-40,"temperature":25}}}}
 ```
 
-`recolor.pickTheme {picks, colors?}` is the dialog's Color Theme Picker: it returns the color palette of the art picked
+`recolor.pickTheme {picks, colors?, hideTemplates?}` is the dialog's Color Theme Picker: it returns the color palette of the art picked
 as `colors` (keys, the most used first), `objects` (how many objects it read), and `clipWorkLimited` (whether
 clipping visibility checks left artwork out for lack of work budget), and changes nothing. Each pick is
 `{at: [x, y]}`, a click that reads the object a Selection tool click there takes with everything inside it, or
@@ -11652,7 +11652,11 @@ elements, including bounding-box rejection and filled geometry. Artwork whose vi
 that limit is left out; `clipWorkLimited` is true and the dialog reports that the theme is incomplete.
 The pixels read inside clip groups are tested against at most
 4,000,000 clipping-path elements in all; the picks of an image inside clip groups that would pass that are left out. Hidden or fully transparent objects and fill or stroke items are left out, and locked
-objects are read. As VectorCraft's own rule, each object read weighs the same, shared among its colors (an image's
+objects are read. Template layers are read unless `hideTemplates` is true (default false), which leaves them out, in
+pattern tiles, symbols and mask art too; the dialog passes true while View > Hide Template hides them. A template
+layer that is itself the whole art of a symbol or of an opacity mask is still read, as the canvas draws it. Measuring
+blends, envelopes and repeats without them makes at most 4,000,000 objects in all; past that, such an object is
+measured with them. As VectorCraft's own rule, each object read weighs the same, shared among its colors (an image's
 among its pixels; the vector art a symbol instance places counts as one object, and each image it places counts on
 its own), and similar colors merge (k-means in Lab) into at most `colors` (1 to 64, default 5), each shown by its
 most used color in its own model. Picks that touch no art return no colors. In the Recolor Artwork dialog the picks are the `themePicks` field: the rows that aren't
@@ -19612,10 +19616,10 @@ deep, and a document with more than 4 MiB of text (markers placed as text includ
 100,000 paragraphs or runs (those of its text boxes, notes, headers and footers and blank ones that are left out
 included) or 10,000 text boxes are refused, except that a document whose numbering part is too large, nested too deep or
 damaged is placed without its lists, with a warning, one whose notes, headers or footers can't be read is placed
-without them, and one whose font table can't be read has its symbols placed without it, as below. One whose settings
-part can't be read is placed too, with a warning when a section has a header or footer for even pages, which then have
-none of their own, and one when the document has a page background other than plain white, which its pages may show. A
-document that names a numbering,
+without them, and one whose font table can't be read has its symbols and list numbers placed without it, as below. One
+whose settings part can't be read is placed too, with a warning when a section has a header or footer for even pages,
+which then have none of their own, and one when the document has a page background other than plain white, which its
+pages may show. A document that names a numbering,
 styles or theme part its package doesn't have is placed without its lists, its styles or its theme's fonts, with a warning for
 each. List definitions past 16 MiB of them are ignored, and a marker is cut to 256 bytes. `file.place` answers
 `format: "docx"`.
@@ -19625,10 +19629,11 @@ names, without all caps and small caps. In Symbol, Wingdings, Wingdings 2, Wingd
 font table marks as a symbol font, the codes 0x20 to 0xFF place as U+F020 to U+F0FF. The type keeps that font and
 character when the font isn't installed or doesn't have the character (`text.missingFonts` lists fonts that aren't
 available). The number of a list paragraph whose line starts with a character at U+F000 to U+F0FF, or with any text in
-Symbol, Wingdings, Wingdings 2, Wingdings 3 or Webdings, is text. A symbol without a font, or whose code isn't one to
-four hexadecimal digits or is a control character or half of a surrogate pair, is left out, and `warnings` says so; it
-also says when a symbol that needs the font table was placed without it, because it can't be read. A symbol in alternate
-content (`mc:AlternateContent`) that is not in a text box there is not read. These rules are VectorCraft's own.
+one of those symbol fonts, is text unless the number is in the same font. A symbol without a font, or whose code isn't
+one to four hexadecimal digits or is a control character or half of a surrogate pair, is left out, and `warnings` says so;
+it also says when a symbol or the number of a list that needs the font table was placed without it, because it can't be
+read. A symbol in alternate content (`mc:AlternateContent`) that is not in a text box there is not read. These rules are
+VectorCraft's own.
 
 The text of a Word document's text boxes, those in groups and drawing canvases included, is placed after the main text
 with its formatting, in the order of their anchors: each text box starts a new paragraph, a text box inside another

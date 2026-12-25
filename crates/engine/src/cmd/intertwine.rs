@@ -28,7 +28,7 @@ use std::sync::Arc;
 use craft_geom::{FillRule, PathData, Point, SubPath};
 use craft_pathops as po;
 use serde_json::{Value, json};
-use vectorcraft_doc::intertwine::MarkRaised;
+use vectorcraft_doc::intertwine::{KeepRaised, MarkRaised};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 use vectorcraft_tools::intertwine::{
     Face, drawn_order, face_at, faces_in, faces_of, in_intertwine, is_intertwine, nonempty, painted_areas, refused_kind, refused_member,
@@ -495,11 +495,14 @@ pub(crate) fn settle_members(d: &mut Document, placed: &[(NodeId, Option<NodeId>
 /// ([`vectorcraft_doc::NodeExtras::raised_copy`]), and
 /// [`settle_raised_copies`](vectorcraft_render::effects::settle_raised_copies) leaves them marked. The
 /// operation then takes the same shapes from the art as it took from the live objects, and draws and
-/// measures the same art. `None` elsewhere, which keeps the marks asked for around this call.
-pub(super) fn marks_around(d: &Document, id: NodeId) -> Option<MarkRaised> {
+/// measures the same art. Elsewhere the marks asked for around this call stay asked for. In the art of
+/// a symbol, a pattern or an opacity mask that is being edited, the marks that the art already has stay
+/// too, as [`settle_moved_copies`] leaves them.
+pub(super) fn marks_around(d: &Document, id: NodeId) -> (Option<MarkRaised>, Option<KeepRaised>) {
     let around = d.ancestry(id).unwrap_or_default();
     let taken = around.iter().any(|a| *a != id && d.node(*a).is_some_and(vectorcraft_render::effects::holds_pathfinder));
-    taken.then(MarkRaised::enter)
+    let edited = super::shaper::editing_layer(d).is_some_and(|layer| around.contains(&layer));
+    (taken.then(MarkRaised::enter), edited.then(KeepRaised::enter))
 }
 
 /// Clear the marks of the copies of raised members that the edit from `before` to `doc` left outside
