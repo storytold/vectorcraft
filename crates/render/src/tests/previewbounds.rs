@@ -603,8 +603,15 @@ fn an_image_has_the_room_of_a_clipping_path_in_symbol_art() {
     n.extras_mut().symbol_overrides = vec![vectorcraft_doc::SymbolOverride { stroke: Some(Paint::None), ..Default::default() }];
     n.scale_art_strokes(2.0);
     let outer = with(group(&mut d, vec![n]), &[rasterize(true, false, 0.0)]);
-    let measured = assert_measured_as_painted(d, outer, 1e-6, "a shadow inside a stroke taken away");
-    assert!(near(measured, Rect::new(130.0, 130.0, 190.0, 190.0), 1e-6), "{measured:?}");
+    // The renderer only estimates the box of an instance that scales its strokes
+    // ([`vectorcraft_doc::SymbolBoxes::quick`]), so the image it paints has at least this room.
+    let expected = Rect::new(130.0, 130.0, 190.0, 190.0);
+    let drawn = crate::drawn_bounds(&d, &outer).unwrap();
+    let id = insert(&mut d, outer);
+    let measured = effects::preview::bounds_of(&d, &[id], true).unwrap();
+    assert!(near(measured, expected, 1e-6) && near(drawn, expected, 1e-6), "measured {measured:?}, drawn {drawn:?}");
+    let image = painted(&d).unwrap();
+    assert_eq!(image.union(measured), image, "the image holds the room measured for it");
     // Instances 13 deep, each symbol's art with a hidden member and each instance with an override,
     // count once each, so there are instances left for the last one, whose shadow reaches farthest.
     let mut d = doc();
