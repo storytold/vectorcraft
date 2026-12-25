@@ -36,6 +36,7 @@ use super::{CommandSpec, Result, Session, bad, cmd, has_doc};
 
 mod report;
 mod shadow_cache;
+mod sized;
 mod spots;
 use report::FlattenReport;
 use shadow_cache::ShadowCache;
@@ -969,13 +970,14 @@ fn splits_items(n: &Node) -> bool {
         && items.iter().filter(|i| effects::paints(i)).any(|i| !effects::raster_effects(i.effects()).is_empty())
 }
 
-/// Symbol instance `n` as a group of its symbol's art (placed, and tinted as the instance tints
-/// it) with the instance's appearance and transparency, which PDF export draws the same: the
-/// instance alone has no size to render its effects' image over. `None` for other objects.
-fn placed_symbol(d: &Document, n: &Node) -> Option<Node> {
+/// Symbol instance `n` as a group of its symbol's art (placed, through its 9-slice guides when it
+/// has them, clipped to their cells with `clips`, and tinted as the instance tints it) with the
+/// instance's appearance and transparency, which PDF export draws the same: the instance alone has
+/// no size to render its effects' image over. `None` for other objects.
+fn placed_symbol(d: &Document, n: &Node, clips: bool) -> Option<Node> {
     let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return None };
-    let mut art = vectorcraft_render::instance_art(&d.symbols.iter().find(|s| s.name == *symbol)?.art, n);
-    art.transform(*xf, false);
+    let art = vectorcraft_render::instance_art(&d.symbols.iter().find(|s| s.name == *symbol)?.art, n);
+    let art = if clips { d.place_symbol_art(symbol, &art, *xf) } else { d.place_symbol_art_unclipped(symbol, &art, *xf) }?;
     let mut g = n.clone();
     g.appearance.effects = vectorcraft_doc::symbol_overrides::art_effects(n);
     g.kind = NodeKind::Group { children: vec![Arc::new(art)], clip: false };
@@ -1200,7 +1202,7 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
         }
         return Some(m);
     }
-    if let Some(g) = placed_symbol(out, n) {
+    if let Some(g) = placed_symbol(out, n, report.clips) {
         return Some(walk(out, &g, report).unwrap_or(g));
     }
     let below = below_only(n);
@@ -1450,6 +1452,13 @@ pub(super) fn flatten_raster_effects_noting(doc: &Document) -> (Option<Document>
     (flat, RasterImageNotes { lost: report.lost, staged_images: report.staged_images })
 }
 
+/// [`flatten_raster_effects`] for a writer that can't clip art, such as WMF's.
+pub(super) fn flatten_raster_effects_unclipped(doc: &Document) -> Option<Document> {
+    let mut report = FlattenReport::new(Which::All, doc);
+    report.clips = false;
+    flatten(doc, &mut report)
+}
+
 pub(super) struct RasterImageNotes {
     pub lost: Vec<(NodeId, vectorcraft_render::DecodeFailures)>,
     pub staged_images: Vec<ImageBlob>,
@@ -1493,7 +1502,8 @@ fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
     }
     let scoped = vectorcraft_brush::with_placed_brushes(doc);
     let shown = symbol_roots_shown(&scoped);
-    let doc = &*shown;
+    let sized = sized::sized_symbols(&shown, report);
+    let doc = sized.as_ref().unwrap_or(&shown);
     // Rasterize images that Transform effects after them move, before those effects are baked.
     let pre = staged_document(doc, report);
     let doc = pre.as_ref().unwrap_or(doc);
@@ -1913,7 +1923,7 @@ mod tests {
         for id in ["pathfinder.add", "stylize.dropShadow"] {
             n.appearance.effects.push(Effect { id: id.into(), params: json!({}), visible: true });
         }
-        for group in [super::placed_symbol(&d, &n), crate::cmd::flatten::instance_group(&d, &n)] {
+        for group in [super::placed_symbol(&d, &n, true), crate::cmd::flatten::instance_group(&d, &n)] {
             let group = group.unwrap();
             assert!(matches!(group.kind, NodeKind::Group { .. }));
             assert_eq!(group.appearance.effects.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["stylize.dropShadow"]);

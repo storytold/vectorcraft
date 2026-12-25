@@ -11,8 +11,18 @@ use vectorcraft_render::DecodeFailures;
 
 use super::{ShadowCache, Which};
 
+/// The warning for [`FlattenReport::unsized_symbols`].
+const UNSIZED_SYMBOLS: &str =
+    "the document has too many different sizes of symbols with raster effects: some of the effects are scaled with their instances";
+
 pub(super) struct FlattenReport {
     pub which: Which,
+    /// Whether the writer clips art to the cells of 9-slice guides it crosses. One that can't places
+    /// it in the cell of its center.
+    pub clips: bool,
+    /// Whether images in the art of a symbol are made at the size of the symbol's art, for lack of
+    /// room for art at the size of every instance.
+    pub unsized_symbols: bool,
     pub png_compression: PngCompression,
     pub shadow_cache: Option<ShadowCache>,
     requested_ppi: f64,
@@ -94,6 +104,8 @@ impl FlattenReport {
     pub fn new(which: Which, doc: &Document) -> Self {
         Self {
             which,
+            clips: true,
+            unsized_symbols: false,
             png_compression: PngCompression::default(),
             shadow_cache: None,
             requested_ppi: super::effects_scale(doc) * 72.0,
@@ -199,6 +211,7 @@ impl FlattenReport {
                 lowest.push(reduction);
             }
         }
+        let unsized_symbols = self.unsized_symbols.then(|| UNSIZED_SYMBOLS.to_owned());
         lowest
             .into_iter()
             .map(|r| {
@@ -210,6 +223,7 @@ impl FlattenReport {
                 let (requested, achieved) = (self.requested_ppi, r.achieved_ppi);
                 format!("raster effects on object {object}: requested {requested:.1} ppi, achieved {achieved:.1} ppi due to the 64 million pixel cap")
             })
+            .chain(unsized_symbols)
             .collect()
     }
 }

@@ -541,7 +541,7 @@ fn svg_reports_preparation_fallback_when_only_raster_padding_reaches_the_artboar
         (700.0, "group", Some(false)),
         (128.0, "symbol", None),
         (700.0, "symbol", Some(false)),
-        (45.0, "enlarged symbol", Some(true)),
+        (27.0, "enlarged symbol", Some(true)),
         (240.0, "reduced symbol", None),
         (700.0, "mixed symbol", None),
     ] {

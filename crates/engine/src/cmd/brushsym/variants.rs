@@ -254,7 +254,7 @@ fn show_everywhere(d: &mut Document, names: &[(String, String)]) {
 /// designs, pattern tiles and the tiles that pattern editing's Cancel puts back, the art of the
 /// document's brushes and graphic styles, the symbols `also`, and the art of every symbol one of
 /// those places. A variant's base symbol counts with the variant.
-pub(super) fn placed_symbols(d: &Document, also: Vec<String>) -> BTreeSet<String> {
+pub(crate) fn placed_symbols(d: &Document, also: Vec<String>) -> BTreeSet<String> {
     let mut todo = also;
     let lib = brush::library(d);
     let patterns = d.patterns.iter().chain(d.pattern_edit.iter().filter_map(|pe| pe.original.as_ref()));

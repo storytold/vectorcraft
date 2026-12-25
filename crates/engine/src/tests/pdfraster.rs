@@ -304,6 +304,313 @@ fn symbol_art_whose_root_is_hidden_keeps_its_raster_effects() {
     }
 }
 
+/// An instance of `symbol` placed by `xf`.
+fn instance(d: &mut Document, symbol: &str, xf: Affine) -> Node {
+    Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf })
+}
+
+/// A 200 × 200 document with the symbol "Mark": a 20 × 20 square around the origin with `fx`.
+fn marked(fx: Effect) -> Document {
+    let mut d = Document::new(200.0, 200.0);
+    let art = rect(&mut d, Rect::new(-10.0, -10.0, 10.0, 10.0), Color::rgb(0.9, 0.2, 0.0));
+    d.symbols.push(Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(with(art, fx)) });
+    d
+}
+
+/// The offset and the blur of an effect in a symbol's art don't scale, turn or flip with an
+/// instance, as on the canvas (#14634). So it is in a symbol inside another one.
+#[test]
+fn effects_in_symbol_art_keep_their_size_in_scaled_instances() {
+    let at = Affine::translate((100.0, 100.0));
+    for (what, xf) in [
+        ("scaled", at * Affine::scale(5.0)),
+        ("stretched and turned", at * Affine::rotate(0.6) * Affine::scale_non_uniform(6.0, 3.0)),
+        ("reflected", at * Affine::scale_non_uniform(-5.0, 5.0)),
+        ("sheared", at * Affine::new([5.0, 0.0, 2.0, 5.0, 0.0, 0.0])),
+    ] {
+        for (effect, fx) in [("shadow", shadow()), ("blur", blur())] {
+            let mut d = marked(fx.clone());
+            let inst = instance(&mut d, "Mark", xf);
+            add(&mut d, inst);
+            assert_written(&format!("{what}, {effect}"), &d);
+
+            let mut d = marked(fx);
+            let half = instance(&mut d, "Mark", Affine::scale(0.5));
+            d.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(half) });
+            let inst = instance(&mut d, "Outer", xf * Affine::scale(2.0));
+            add(&mut d, inst);
+            assert_written(&format!("{what}, {effect}, nested"), &d);
+        }
+    }
+}
+
+/// The effect of an instance of a symbol with 9-slice guides goes around the art as the guides
+/// place it.
+#[test]
+fn an_effect_on_a_sliced_instance_follows_its_guides() {
+    let mut d = Document::new(200.0, 200.0);
+    // A square in each corner of a 100 × 100 box.
+    let corners = [(0.0, 0.0), (76.0, 0.0), (0.0, 76.0), (76.0, 76.0)].map(|(x, y)| Rect::new(x, y, x + 24.0, y + 24.0));
+    let squares = corners.map(|r| Arc::new(rect(&mut d, r, Color::rgb(0.9, 0.2, 0.0)))).to_vec();
+    let art = Node::group(d.alloc_id(), squares);
+    d.symbols.push(Symbol { dynamic: false, name: "Panel".into(), art: Arc::new(art) });
+    d.set_symbol_nine_slice("Panel", Some(vectorcraft_doc::SymbolNineSlice::default()));
+    let inst = instance(&mut d, "Panel", Affine::translate((20.0, 20.0)) * Affine::scale_non_uniform(1.6, 1.3));
+    add(&mut d, with(inst, shadow()));
+    assert_written("sliced", &d);
+}
+
+/// WMF can't clip: an image across the guides of a symbol is written once under the shadow of its
+/// instance, not once for each cell.
+#[test]
+fn wmf_writes_sliced_art_under_an_instances_shadow_once() {
+    // The records that draw pixels: META_STRETCHDIB, after a placeable header of 22 bytes and one
+    // of 18. Each starts with its size in 16-bit words.
+    fn pixels(wmf: &[u8]) -> usize {
+        let (mut at, mut found) = (40, 0);
+        while let Some(&[a, b, c, d, e, f]) = wmf.get(at..at + 6) {
+            found += usize::from([e, f] == [0x43, 0x0f]);
+            let words = u32::from_le_bytes([a, b, c, d]) as usize;
+            if words < 3 {
+                break;
+            }
+            at += words * 2;
+        }
+        found
+    }
+    let mut d = Document::new(200.0, 200.0);
+    let blob = ImageBlob::new("image/png", png(50, 50));
+    let key = blob.content_key();
+    d.images.insert(key.clone(), blob);
+    let picture = ImageObject { key, width: 50, height: 50, xf: Affine::scale(2.0), link: None, placement: Default::default(), pixels: None };
+    let picture = Node::new(d.alloc_id(), NodeKind::Image(Box::new(picture)));
+    let art = Node::group(d.alloc_id(), vec![Arc::new(picture)]);
+    d.symbols.push(Symbol { dynamic: false, name: "Panel".into(), art: Arc::new(art) });
+    d.set_symbol_nine_slice("Panel", Some(vectorcraft_doc::SymbolNineSlice::default()));
+    let inst = instance(&mut d, "Panel", Affine::translate((20.0, 20.0)) * Affine::scale(1.5));
+    add(&mut d, with(inst, shadow()));
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    *Arc::make_mut(&mut s.doc_mut().unwrap().doc) = d;
+    let out = s.execute("document.export", &json!({"format": "wmf"})).unwrap();
+    let wmf = vectorcraft_format::base64_decode(out["dataBase64"].as_str().unwrap()).unwrap();
+    assert_eq!(pixels(&wmf), 2, "the shadow and the picture");
+}
+
+/// A pattern stays in place on the page when art painted with it moves, so instances that paint the
+/// art with one, in another symbol or not, have images of their own.
+#[test]
+fn a_pattern_an_instance_paints_its_art_with_keeps_its_place() {
+    use vectorcraft_doc::{PatternDef, SymbolOverride};
+
+    for nested in [false, true] {
+        let mut d = marked(blur());
+        d.symbols[0].dynamic = true;
+        let stripes = [(0.0, [0.9, 0.2, 0.0]), (11.0, [0.0, 0.2, 0.9])]
+            .map(|(x, [r, g, b])| Arc::new(rect(&mut d, Rect::new(x, 0.0, x + 11.0, 22.0), Color::rgb(r, g, b))));
+        d.patterns.push(PatternDef::new("Stripes", stripes.to_vec()));
+        let painted = |d: &mut Document, xf: Affine| {
+            let mut n = instance(d, "Mark", xf);
+            let fill = Some(Paint::Pattern { pattern: "Stripes".into(), xf: Affine::IDENTITY });
+            n.extras_mut().symbol_overrides = vec![SymbolOverride { path: vec![], fill, ..Default::default() }];
+            n
+        };
+        if nested {
+            let inner = painted(&mut d, Affine::IDENTITY);
+            d.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(inner) });
+        }
+        for x in [47.0, 140.0] {
+            let xf = Affine::translate((x, 100.0)) * Affine::scale(3.0);
+            let n = if nested { instance(&mut d, "Outer", xf) } else { painted(&mut d, xf) };
+            add(&mut d, n);
+        }
+        assert_written(&format!("a pattern, nested {nested}"), &d);
+    }
+}
+
+/// A symbol with large art warns of no low resolution when its instances are small, on the page and in
+/// a symbol drawn at its own size: nothing draws an image of the large art.
+#[test]
+fn large_symbol_art_shown_small_warns_of_no_low_resolution() {
+    let mut d = Document::new(200.0, 200.0);
+    d.raster_effects_ppi = 300.0;
+    let art = rect(&mut d, Rect::new(0.0, 0.0, 10_000.0, 10_000.0), Color::rgb(0.9, 0.2, 0.0));
+    d.symbols.push(Symbol { dynamic: false, name: "Huge".into(), art: Arc::new(with(art, shadow())) });
+    let inst = instance(&mut d, "Huge", Affine::translate((80.0, 80.0)) * Affine::scale(0.01));
+    add(&mut d, inst);
+    let small = instance(&mut d, "Huge", Affine::scale(0.005));
+    d.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(small) });
+    let outer = instance(&mut d, "Outer", Affine::translate((10.0, 10.0)));
+    add(&mut d, outer);
+    // The Symbols panel's current symbol and a layer have the name too, and draw nothing of it.
+    d.unknown.insert("currentSymbol".into(), json!("Huge"));
+    Arc::make_mut(&mut d.layers[0]).name = Some("Huge".into());
+    let flat = crate::flatten_raster_effects(&d).unwrap();
+    assert!(flat.symbols.iter().all(|s| s.name != "Huge") && flat.symbols.len() == 3, "{} symbols", flat.symbols.len());
+    assert_written("a small instance of large art", &d);
+}
+
+/// A symbol whose instance is drawn at another size keeps its own art while anything else draws it:
+/// its name is looked for in every place that shows a symbol's art.
+#[test]
+fn a_symbol_drawn_in_another_place_keeps_its_own_art() {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind};
+    use vectorcraft_doc::{GraphDesign, GraphicStyle, InlineArt, OpacityMask, PatternDef, RepeatSpec, TextRun};
+
+    let graphic = || {
+        let params = json!({"graphics": [{"symbol": "Mark"}]});
+        Appearance { effects: vec![Effect { id: "threeD.extrude".into(), params, visible: true }], ..Default::default() }
+    };
+    let text = |d: &mut Document, change: &dyn Fn(&mut TextObject)| {
+        let mut t = TextObject::point(Point::new(20.0, 60.0), "Type", CharStyle::default());
+        change(&mut t);
+        let n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+        add(d, n);
+    };
+    let mark = |d: &mut Document| instance(d, "Mark", Affine::IDENTITY);
+    let square = |d: &mut Document| rect(d, Rect::new(10.0, 10.0, 40.0, 40.0), Color::BLACK);
+    type Place<'a> = (&'a str, &'a dyn Fn(&mut Document));
+    let places: [Place; 11] = [
+        ("an inline graphic", &|d| text(d, &|t| t.runs.push(TextRun::inline(InlineArt::new("Mark"), CharStyle::default())))),
+        ("a graphic on a type path", &|d| text(d, &|t| t.type_path_paint = Some(Box::new(graphic())))),
+        ("a graphic on a 3D object", &|d| {
+            let mut n = square(d);
+            n.appearance.effects = graphic().effects;
+            add(d, n);
+        }),
+        ("Map Art on a 3D object", &|d| {
+            let mut n = square(d);
+            let params = json!({"mapArt": [{"surface": 1, "symbol": "Mark"}]});
+            n.appearance.effects = vec![Effect { id: "threeD.classicExtrude".into(), params, visible: true }];
+            add(d, n);
+        }),
+        ("an opacity mask", &|d| {
+            let (n, art) = (square(d), mark(d));
+            add(d, n.with_mask(Some(Box::new(OpacityMask::new(art, true)))));
+        }),
+        ("a repeat", &|d| {
+            let art = mark(d);
+            let n = Node::new(d.alloc_id(), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(art)], 0.0, 0.0)));
+            add(d, n);
+        }),
+        ("a pattern", &|d| {
+            let art = mark(d);
+            d.patterns.push(PatternDef::new("Tile", vec![Arc::new(art)]));
+        }),
+        ("a brush", &|d| {
+            let art = mark(d);
+            let kind = BrushKind::Art(ArtBrush { art, ..Default::default() });
+            vectorcraft_brush::store(d, &[Brush { name: "Marks".into(), kind }]);
+        }),
+        ("a graph design", &|d| {
+            let art = mark(d);
+            d.graph_designs.push(GraphDesign { name: "Column".into(), art: Arc::new(art) });
+        }),
+        ("a graphic style", &|d| d.graphic_styles.push(GraphicStyle::new("Boxed", graphic()))),
+        ("another symbol", &|d| {
+            let art = mark(d);
+            d.symbols.push(Symbol { dynamic: false, name: "Holder".into(), art: Arc::new(art) });
+            let n = instance(d, "Holder", Affine::IDENTITY);
+            add(d, n);
+        }),
+    ];
+    let keeps = |place: &dyn Fn(&mut Document)| {
+        let mut d = marked(shadow());
+        let large = instance(&mut d, "Mark", Affine::translate((100.0, 100.0)) * Affine::scale(3.0));
+        add(&mut d, large);
+        place(&mut d);
+        crate::flatten_raster_effects(&d).unwrap().symbols.iter().any(|s| s.name == "Mark")
+    };
+    assert!(!keeps(&|_| ()), "the instance alone draws a copy at its size");
+    for (what, place) in places {
+        assert!(keeps(place), "{what}");
+    }
+}
+
+/// A variant, a symbol with a nested instance replaced for one instance, gets a copy at the instance's
+/// size too. The symbol it is made from and the one it replaces are not drawn then, and go, and stay
+/// when type shows the variant inline.
+#[test]
+fn a_scaled_variant_leaves_out_the_symbols_it_is_made_from() {
+    use vectorcraft_doc::{InlineArt, SymbolSwap, SymbolVariant, TextRun};
+
+    for inline in [false, true] {
+        let mut d = marked(shadow());
+        let square = rect(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0), Color::BLACK);
+        d.symbols.push(Symbol { dynamic: false, name: "Moon".into(), art: Arc::new(with(square, shadow())) });
+        for (card, nested) in [("Card", "Mark"), ("Card [0: Moon]", "Moon")] {
+            let nested = instance(&mut d, nested, Affine::IDENTITY);
+            let art = Node::group(d.alloc_id(), vec![Arc::new(nested)]);
+            d.symbols.push(Symbol { dynamic: true, name: card.into(), art: Arc::new(art) });
+        }
+        let swaps = vec![SymbolSwap { path: vec![0], symbol: "Moon".into(), scale: [1.0, 1.0] }];
+        d.set_symbol_variant("Card [0: Moon]", Some(&SymbolVariant { of: "Card".into(), swaps }));
+        let large = instance(&mut d, "Card [0: Moon]", Affine::translate((60.0, 60.0)) * Affine::scale(3.0));
+        add(&mut d, large);
+        if inline {
+            let mut t = TextObject::point(Point::new(20.0, 60.0), "Type", CharStyle::default());
+            t.runs.push(TextRun::inline(InlineArt::new("Card [0: Moon]"), CharStyle::default()));
+            let n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+            add(&mut d, n);
+        }
+        let flat = crate::flatten_raster_effects(&d).unwrap();
+        let kept = ["Card", "Mark", "Card [0: Moon]", "Moon"].map(|name| flat.symbols.iter().any(|s| s.name == name));
+        assert_eq!(kept, [inline; 4], "inline: {inline}");
+        assert!(flat.symbols.iter().any(|s| s.name == "Card [0: Moon] 2"), "inline: {inline}");
+    }
+}
+
+/// Type that shows a deleted symbol inline draws nothing for it: the art made for an instance of
+/// another symbol doesn't take that name.
+#[test]
+fn art_made_for_an_instance_takes_no_name_of_a_deleted_symbol() {
+    use vectorcraft_doc::{InlineArt, TextRun};
+
+    let mut d = marked(blur());
+    let style = CharStyle::default();
+    let mut t = TextObject::point(Point::new(20.0, 60.0), "Type", style.clone());
+    // The name that the first copy of "Mark" would get.
+    t.runs.push(TextRun::inline(InlineArt::new("Mark 2"), style));
+    let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    add(&mut d, text);
+    let inst = instance(&mut d, "Mark", Affine::translate((120.0, 120.0)) * Affine::scale(3.0));
+    add(&mut d, inst);
+    let flat = crate::flatten_raster_effects(&d).unwrap();
+    let names: Vec<&str> = flat.symbols.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names.len(), 1, "one copy, {names:?}");
+    assert_ne!(names, ["Mark 2"]);
+}
+
+/// Instances of one size share the image of their effect, wherever they are.
+#[test]
+fn instances_of_one_size_share_the_images_of_their_art() {
+    let images = |xfs: &[Affine]| {
+        let mut d = marked(shadow());
+        for &xf in xfs {
+            let inst = instance(&mut d, "Mark", xf);
+            add(&mut d, inst);
+        }
+        crate::flatten_raster_effects(&d).unwrap().images.len()
+    };
+    let at = |x: f64, scale: f64| Affine::translate((x, 100.0)) * Affine::scale(scale);
+    let one = images(&[at(40.0, 2.0)]);
+    assert_eq!(images(&[at(40.0, 2.0), at(90.5, 2.0), at(140.0, 2.0)]), one);
+    assert_eq!(images(&[at(40.0, 2.0), at(90.0, 3.0)]), one + 1);
+}
+
+/// Art that holds smaller instances of its own symbol ends.
+#[test]
+fn a_symbol_with_an_effect_that_holds_itself_exports() {
+    let mut d = marked(shadow());
+    let own = instance(&mut d, "Mark", Affine::scale(0.9));
+    let art = Node::group(d.alloc_id(), vec![d.symbols[0].art.clone(), Arc::new(own.clone()), Arc::new(own)]);
+    d.symbols[0].art = Arc::new(art);
+    let inst = instance(&mut d, "Mark", Affine::translate((100.0, 100.0)) * Affine::scale(3.0));
+    add(&mut d, inst);
+    let flat = crate::flatten_raster_effects(&d).unwrap();
+    assert!((2..5).contains(&flat.symbols.len()), "{} symbols", flat.symbols.len());
+}
+
 #[test]
 fn live_objects_and_single_fills_and_strokes_keep_their_raster_effects() {
     // A blend with a shadow.

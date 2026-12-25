@@ -4000,8 +4000,8 @@ fn symbol_nine_slice_guides_round_trip() {
 }
 
 /// Symbols panel › Select All Unused (#4918): a symbol counts as used when an instance in the art,
-/// a pattern tile, the art of a brush or a used symbol places it; one placed only inside an unused
-/// symbol is unused too. Delete Symbol with `names` deletes several in one undo step.
+/// a pattern tile, the art of a brush or a used symbol places it, or type shows it inline; one
+/// placed only inside an unused symbol is unused too. Delete Symbol with `names` deletes several in one undo step.
 #[test]
 fn symbol_unused_lists_the_symbols_nothing_places_and_delete_takes_several() {
     let mut s = session();
@@ -4025,6 +4025,11 @@ fn symbol_unused_lists_the_symbols_nothing_places_and_delete_takes_several() {
     s.execute("select.set", &json!({"ids": [nested.0]})).unwrap();
     let lonely = symbol(&mut s, "Lonely", None);
     s.execute("edit.clear", &json!({"ids": [lonely.0]})).unwrap();
+    // In type only, as an inline graphic.
+    let inline = symbol(&mut s, "Inline", Some(80.0));
+    s.execute("edit.clear", &json!({"ids": [inline.0]})).unwrap();
+    let text = s.execute("text.create", &json!({"x": 10, "y": 200, "text": "Type", "size": 20})).unwrap()["id"].clone();
+    s.execute("text.insertInline", &json!({"id": text, "at": 4, "symbol": "Inline"})).unwrap();
     // In a brush's art only.
     let in_brush = symbol(&mut s, "Brushed", Some(60.0));
     s.execute("brush.new", &json!({"type": "art", "name": "B", "ids": [in_brush.0]})).unwrap();
@@ -4044,11 +4049,11 @@ fn symbol_unused_lists_the_symbols_nothing_places_and_delete_takes_several() {
     let before = s.doc().unwrap().history.undo.len();
     s.execute("symbol.delete", &json!({"names": ["Placed", "Nested", "Lonely"]})).unwrap();
     let names = |s: &Session| s.doc().unwrap().doc.symbols.iter().map(|x| x.name.clone()).collect::<Vec<_>>();
-    assert_eq!(names(&s), ["Inner", "Outer", "Brushed"]);
+    assert_eq!(names(&s), ["Inner", "Outer", "Inline", "Brushed"]);
     assert_eq!(s.doc().unwrap().history.undo.len(), before + 1);
     assert!(unused(&mut s).is_empty());
     s.execute("edit.undo", &json!({})).unwrap();
-    assert_eq!(names(&s), ["Placed", "Inner", "Outer", "Nested", "Lonely", "Brushed"]);
+    assert_eq!(names(&s), ["Placed", "Inner", "Outer", "Nested", "Lonely", "Inline", "Brushed"]);
     // Deleting a symbol and the one placed inside it, in either order, expands every instance
     // while both definitions are still there: no instance is left without its symbol.
     for order in [["Inner", "Outer"], ["Outer", "Inner"]] {
@@ -4065,7 +4070,7 @@ fn symbol_unused_lists_the_symbols_nothing_places_and_delete_takes_several() {
     for bad in [json!({"names": []}), json!({"names": "Placed"}), json!({"names": [1]}), json!({"names": ["Placed", "Nope"]})] {
         assert!(s.execute("symbol.delete", &bad).is_err(), "{bad}");
     }
-    assert_eq!(names(&s).len(), 6);
+    assert_eq!(names(&s).len(), 7);
 }
 
 /// Symbols panel › Sort by Name: the document's symbols in name order, ignoring case, with names
