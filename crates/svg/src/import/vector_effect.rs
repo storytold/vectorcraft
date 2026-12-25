@@ -11,7 +11,8 @@ use craft_svg::tree::usvg::roxmltree;
 use vectorcraft_doc::TextObject;
 
 use super::css::{Styles, XNode};
-use super::{Edits, href};
+use super::prepass::Found;
+use super::{Edits, href, scan};
 
 /// The property value this module reads.
 pub(super) const NON_SCALING: &str = "non-scaling-stroke";
@@ -25,22 +26,44 @@ pub(super) fn is_non_scaling(css: &Styles, n: XNode) -> bool {
 }
 
 /// Record the ids of the shapes with a non-scaling stroke (made up for those without one) in
-/// `ids`, and warn about those shown where usvg drops ids: their strokes scale like others.
-pub(super) fn find(svg: &str, xml: &roxmltree::Document, css: &Styles, edits: &mut Edits, ids: &mut HashSet<String>, warnings: &mut Vec<String>) {
-    let reused: HashSet<&str> =
+/// `found`, and warn about those shown where usvg drops ids: their strokes scale like others.
+pub(super) fn find(svg: &str, xml: &roxmltree::Document, css: &Styles, edits: &mut Edits, found: &mut Found) {
+    let content = xml.root_element().range().start;
+    let links: HashSet<&str> =
         xml.descendants().filter(|n| n.tag_name().name() == "use").filter_map(href).filter_map(|h| h.trim().strip_prefix('#')).collect();
+    // Each id is looked up once, not again for each shape in its element.
+    let is_reused = |n: &XNode| {
+        n.attribute("id").is_some_and(|id| {
+            scan::count(id.len());
+            links.contains(id)
+        })
+    };
+    let reused: HashSet<roxmltree::NodeId> = xml.descendants().filter(is_reused).map(|n| n.id()).collect();
     for n in xml.descendants().filter(|n| n.is_element() && SHAPES.contains(&n.tag_name().name()) && is_non_scaling(css, *n)) {
         // usvg drops the ids of marker and `<use>` copies; a pattern's paint scales its art.
         let placed = n.ancestors().any(|a| matches!(a.tag_name().name(), "pattern" | "marker" | "symbol"));
-        if placed || n.ancestors().any(|a| a.attribute("id").is_some_and(|id| reused.contains(id))) {
+        if placed || n.ancestors().any(|a| reused.contains(&a.id())) {
             let label = n.attribute("id").map_or_else(|| format!("a {}", n.tag_name().name()), |id| format!("'{id}'"));
             let w = format!("non-scaling stroke on {label} in a pattern, marker or reused element: it scales with the transform there");
-            if !warnings.contains(&w) {
-                warnings.push(w);
+            if !found.warnings.contains(&w) {
+                found.warnings.push(w);
+            }
+            found.non_scaling_lost.insert(String::new());
+            if n.range().start >= content {
+                found.non_scaling_lost.insert(edits.id(svg, n));
+            } else if let Some(id) = n.attribute("id") {
+                found.non_scaling_lost.insert(id.to_string());
             }
         }
         if !placed {
-            ids.insert(edits.id(svg, n));
+            found.non_scaling.insert(edits.id(svg, n));
+        }
+    }
+    // A shape without an id in the usvg tree is then a copy, or in an entity, which the quotes of an id
+    // could end.
+    if !found.non_scaling_lost.is_empty() {
+        for n in xml.descendants().filter(|n| n.is_element() && n.range().start >= content && SHAPES.contains(&n.tag_name().name())) {
+            edits.id(svg, n);
         }
     }
 }
@@ -67,6 +90,23 @@ pub(super) fn unscale_text(t: &mut TextObject, screen: f64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The id of a group is looked up once, however many shapes with such a stroke are in it.
+    #[test]
+    fn a_group_id_is_looked_up_once_for_all_its_shapes() {
+        let id = "g".repeat(1000);
+        let shapes = format!("<path vector-effect='{NON_SCALING}' d='M0 0h1'/>").repeat(100);
+        let file =
+            |link: &str| format!("<svg xmlns='http://www.w3.org/2000/svg'><g id='{id}'>{shapes}</g><g id='other'/><use href='#{link}'/></svg>");
+        for (svg, warned) in [(file(&id), true), (file("other"), false)] {
+            let xml = roxmltree::Document::parse(&svg).unwrap();
+            let (mut edits, mut found) = (Edits::default(), Found::default());
+            let read = scan::bytes_read(|| find(&svg, &xml, &Styles::new(&xml), &mut edits, &mut found));
+            assert_eq!((found.non_scaling.len(), !found.warnings.is_empty()), (100, warned));
+            assert!(read >= id.len(), "the lookup of the id is counted: {read}");
+            assert!(read <= 2 * id.len(), "{read} bytes of ids read, for one of {}", id.len());
+        }
+    }
 
     #[test]
     fn conformal_transforms_keep_circles_round() {

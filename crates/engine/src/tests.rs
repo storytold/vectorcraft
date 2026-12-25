@@ -7,6 +7,7 @@ use vectorcraft_tools::{PointerEvent, PointerKind, ToolKey};
 mod actionset;
 pub(super) mod adjust;
 mod ai_open_path;
+mod ai_perspective;
 mod anchor_edit_work;
 mod appearance;
 mod areafit;
@@ -60,6 +61,17 @@ mod distort;
 mod docsetup;
 mod document_close;
 mod document_move;
+mod docx_backgrounds;
+mod docx_headers;
+mod docx_merged_cells;
+mod docx_notes;
+mod docx_picture_bullets;
+mod docx_picture_opacity;
+mod docx_pictures;
+mod docx_shape_fills;
+mod docx_shape_text;
+mod docx_symbols;
+mod docx_theme_fills;
 mod double_click_adds_anchor;
 mod drag_tool_switch;
 mod draw2;
@@ -84,6 +96,7 @@ mod fill_area;
 mod flatpresets;
 mod flatpreview;
 mod flatten;
+mod flatten_placed_type;
 mod focal;
 mod fontfiles;
 mod fontlist;
@@ -118,7 +131,10 @@ mod layerclip;
 mod layers;
 mod legacy_ai;
 mod library;
+mod library_notes;
 mod library_roots;
+mod library_text;
+mod library_type;
 mod link_paths;
 mod linked_stops;
 mod linkfiles;
@@ -144,6 +160,7 @@ mod objects_on_path;
 mod objexpand;
 mod offset_groups;
 mod opacitymask;
+mod open_path_fills;
 mod outlineobject;
 pub(super) mod outlinestroke;
 mod outside_align;
@@ -218,6 +235,7 @@ mod script_dollar;
 mod script_dom;
 mod script_dom_defaults;
 mod script_dom_images;
+mod script_dom_item_settings;
 mod script_dom_paths;
 mod script_dom_perspective;
 mod script_dom_prefs;
@@ -240,8 +258,10 @@ mod script_scriptui;
 mod script_styles;
 mod script_tags;
 mod script_text;
+mod script_text_lists;
 mod script_threads;
 mod script_variables;
+mod script_workspaces;
 mod script_xmp;
 mod scripts;
 mod segment_nudge;
@@ -290,6 +310,7 @@ mod transform_again_history;
 mod transformfx;
 mod transparencygrid;
 mod trap;
+mod trap_groups;
 mod turn_direction;
 mod turnedkeys;
 mod typearea;
@@ -301,6 +322,7 @@ mod typeundo;
 mod undo_during_drag;
 mod ungroup_keeps_clips;
 mod units;
+mod unused_items;
 mod variables;
 mod warp_images;
 mod webexport;
@@ -1303,6 +1325,62 @@ fn the_pointer_is_held_from_a_press_until_a_release_or_a_move() {
         held.push(s.pointer_held());
     }
     assert_eq!(held, [true, true, false, false, true, true, false]);
+}
+
+/// A tool holds a press from the moment the button goes down, before it is busy, until the release
+/// or a move. A tool chosen or started afresh during the press holds none, though the button is
+/// still down, and neither does one whose press the app ended.
+#[test]
+fn a_tool_holds_a_press_until_the_release_or_a_fresh_tool() {
+    let v = ViewInfo::default();
+    let press = |tool: &str| {
+        let mut s = session();
+        s.select_tool(tool, v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Down, 100.0, 100.0), v).unwrap();
+        assert!(!s.tool_busy() && s.tool_holds_press(), "{tool}: pressed before it is busy");
+        s
+    };
+    for tool in ["dimension", "rotate"] {
+        for kind in [PointerKind::Up, PointerKind::Move] {
+            let mut s = press(tool);
+            s.pointer(&PointerEvent::new(kind, 100.0, 100.0), v).unwrap();
+            assert!(!s.tool_holds_press(), "{tool}: {kind:?} ends it");
+        }
+        let mut s = press(tool);
+        s.select_tool("selection", v).unwrap();
+        assert!(s.pointer_held() && !s.tool_holds_press(), "{tool}: another tool took no press");
+        let mut s = press(tool);
+        s.reset_tool();
+        assert!(s.pointer_held() && !s.tool_holds_press(), "{tool}: started afresh");
+        let mut s = press(tool);
+        s.execute("file.new", &json!({})).unwrap();
+        assert!(s.pointer_held() && !s.tool_holds_press(), "{tool}: another document");
+        let mut s = press(tool);
+        s.forget_tool_press();
+        assert!(s.pointer_held() && !s.tool_holds_press(), "{tool}: the press ended where it landed");
+    }
+    // A Cmd press lends the Pen a selection tool; choosing the Pen again gives it back without the press.
+    let mut s = session();
+    s.select_tool("pen", v).unwrap();
+    let cmd = vectorcraft_tools::Mods { cmd: true, ..Default::default() };
+    s.pointer(&PointerEvent { mods: cmd, ..PointerEvent::new(PointerKind::Down, 100.0, 100.0) }, v).unwrap();
+    assert!(s.tool_holds_press(), "the lent tool holds the press");
+    s.select_tool("pen", v).unwrap();
+    assert!(s.pointer_held() && !s.tool_holds_press(), "the Pen took no press");
+    // The Dimension tool given back that way still waits for its second point, and took no press either.
+    let mut s = session();
+    s.select_tool("dimension", v).unwrap();
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, 100.0, 100.0), v).unwrap();
+    }
+    s.pointer(&PointerEvent { mods: cmd, ..PointerEvent::new(PointerKind::Down, 300.0, 100.0) }, v).unwrap();
+    assert!(s.tool_id() != "dimension" && s.tool_holds_press(), "the lent tool holds the press");
+    s.select_tool("dimension", v).unwrap();
+    assert!(s.pointer_held() && s.tool_busy(), "the first point still waits for the second");
+    assert!(!s.tool_holds_press(), "the Dimension tool took no press");
+    s.pointer(&PointerEvent::new(PointerKind::Up, 300.0, 100.0), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Down, 300.0, 100.0), v).unwrap();
+    assert!(s.tool_busy() && s.tool_holds_press(), "its next press is its own");
 }
 
 /// How many steps there are to undo and to redo, and whether the document has unsaved changes.
@@ -3525,6 +3603,7 @@ fn command_lookup_timing() {
     println!("select.none: {runs:.0?} ns a command, median {:.0}", median(runs.clone()));
 }
 
+// test-lint: allow no-assertion a robustness test: a command may refuse `{}`, but must not panic
 #[test]
 fn every_command_survives_empty_params() {
     // Robustness: no command may panic on {} (with and without a selection).

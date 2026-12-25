@@ -98,17 +98,17 @@ fn set_bounds_with_use_preview_bounds_keeps_the_strokes_in_the_symbol_at_their_w
             assert!(close(b, want), "strokes {strokes}, reference {reference}: {b:?}");
         }
     }
-    // A width of 2 pt, what the stroke adds, or less, with strokes that scale: the circle gets no
-    // width, and the visual box is the stroke's 2 pt. The instance does not turn over.
+    // A width of 2 pt, what the stroke adds, or less, with strokes that scale: the 8 pt circle gets the
+    // least width, 0.001 pt, and the visual box is the stroke's 2 pt around it. The instance does not turn over.
     for width in [2.0, 1.0, 0.0] {
         let (mut s, dot) = open(DOT);
         run(&mut s, "prefs.set", json!({"key": "usePreviewBounds", "value": true}));
         run(&mut s, "select.set", json!({"ids": [dot.0]}));
         run(&mut s, "object.setBounds", json!({"width": width, "strokes": true}));
         let NodeKind::SymbolInstance { xf, .. } = &s.doc().unwrap().doc.node(dot).unwrap().kind else { panic!("the instance") };
-        assert_eq!(xf.as_coeffs()[0], 0.0, "width {width}: {xf:?}");
+        assert!((xf.as_coeffs()[0] - 0.001 / 8.0).abs() < 1e-9, "width {width}: {xf:?}");
         let b = s.transform_bounds(&[dot]).unwrap();
-        assert!((b.width() - 2.0).abs() < 1e-9, "width {width}: {b:?}");
+        assert!((b.width() - 2.001).abs() < 1e-3, "width {width}: {b:?}");
     }
     // An instance with a 2 pt stroke of its own, which scales, around art with a 2 pt stroke, which
     // keeps its weight: doubled, the visual box is twice as wide and high.
@@ -562,6 +562,157 @@ fn a_library_graphic_of_an_instance_is_measured_by_its_art() {
     run(&mut s, "file.new", json!({"width": 300, "height": 300}));
     let placed = ids(&run(&mut s, "library.use", json!({"library": lib, "kind": "graphic", "item": item, "center": [150, 100]})));
     assert!(close(bounds(&s, &placed), Rect::new(130.0, 90.0, 170.0, 110.0)), "{:?}", bounds(&s, &placed));
+}
+
+/// Adds a symbol named `name` of one black rectangle for each of `rects`, hidden unless it says so,
+/// and an instance of it placed by `xf`.
+fn rects_instance(s: &mut Session, name: &str, rects: &[(Rect, bool)], xf: Affine) -> NodeId {
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let art = rects
+        .iter()
+        .map(|&(rect, visible)| {
+            let paint = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            let mut n = Node::path(d.alloc_id(), shapes::rectangle(rect), paint);
+            n.visible = visible;
+            Arc::new(n)
+        })
+        .collect();
+    let art = Arc::new(Node::group(d.alloc_id(), art));
+    d.symbols.push(Symbol { dynamic: false, name: name.into(), art });
+    let (layer, id) = (d.layers[0].id, d.alloc_id());
+    d.insert(Some(layer), 0, Node::new(id, NodeKind::SymbolInstance { symbol: name.into(), xf })).unwrap();
+    id
+}
+
+/// The size of a library graphic made of `ids`.
+fn graphic_size(s: &mut Session, ids: &[NodeId]) -> Result<(f64, f64)> {
+    let ids: Vec<u64> = ids.iter().map(|id| id.0).collect();
+    let library = s.execute("library.add", &json!({"kind": "graphic", "ids": ids}))?["library"].clone();
+    let got = run(s, "library.get", json!({"library": library}));
+    let g = got["graphics"].as_array().and_then(|g| g.last()).expect("the graphic");
+    Ok((g["width"].as_f64().unwrap(), g["height"].as_f64().unwrap()))
+}
+
+#[test]
+fn an_instance_of_hidden_art_does_not_count_in_a_library_graphic() {
+    let (mut s, far) = far_on_artboard_2();
+    let empty = rects_instance(&mut s, "Empty", &[(Rect::new(0.0, 0.0, 10.0, 10.0), false)], Affine::translate((300.0, 300.0)));
+    assert_eq!(graphic_size(&mut s, &[far, empty]).unwrap(), (40.0, 20.0));
+    let e = graphic_size(&mut s, &[empty]).unwrap_err().to_string();
+    assert!(e.contains("the selection draws nothing"), "{e}");
+}
+
+#[test]
+fn a_library_graphic_of_a_sliced_instance_is_as_wide_as_it_draws() {
+    let (mut s, _) = far_on_artboard_2();
+    // The guides lie 10 pt in from the sides of the whole art, so the square in the left column
+    // keeps its width while the instance is three times as wide.
+    let art = [(Rect::new(0.0, 0.0, 10.0, 10.0), true), (Rect::new(30.0, 0.0, 40.0, 10.0), false)];
+    let sliced = rects_instance(&mut s, "Sliced", &art, Affine::scale_non_uniform(3.0, 1.0));
+    let guides = Some(vectorcraft_doc::SymbolNineSlice::default());
+    Arc::make_mut(&mut s.doc_mut().unwrap().doc).set_symbol_nine_slice("Sliced", guides);
+    let (width, height) = graphic_size(&mut s, &[sliced]).unwrap();
+    assert!((width - 10.0).abs() < 1e-6 && (height - 10.0).abs() < 1e-6, "{width} x {height}");
+}
+
+/// The art of a template layer in a symbol does not count in a library graphic's size, in a nested
+/// symbol neither. The 9-slice guides still cut the box of the whole art.
+#[test]
+fn a_symbols_template_layer_does_not_count_in_a_library_graphic() {
+    let (mut s, _) = far_on_artboard_2();
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let square = |d: &mut Document, x: f64| {
+        let shape = shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0));
+        Arc::new(Node::path(d.alloc_id(), shape, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)))
+    };
+    let symbol = |d: &mut Document, name: &str, art: Vec<Arc<Node>>| {
+        let art = Arc::new(Node::group(d.alloc_id(), art));
+        d.symbols.push(Symbol { dynamic: false, name: name.into(), art });
+    };
+    let instance = |d: &mut Document, symbol: &str, xf: Affine| Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf });
+    let (near, far) = (square(d, 0.0), square(d, 30.0));
+    let mut template = Node::layer(d.alloc_id(), "Template", vectorcraft_doc::LayerColor::Preset(0));
+    if let NodeKind::Layer { template, children, .. } = &mut template.kind {
+        *template = true;
+        children.push(far);
+    }
+    let template = Arc::new(template);
+    for name in ["Traced", "Sliced"] {
+        symbol(d, name, vec![near.clone(), template.clone()]);
+    }
+    d.set_symbol_nine_slice("Sliced", Some(vectorcraft_doc::SymbolNineSlice::default()));
+    symbol(d, "Only", vec![template]);
+    let held = Arc::new(instance(d, "Traced", Affine::IDENTITY));
+    symbol(d, "Holder", vec![held]);
+    // The square lies in the left column of the guides, which keeps its width.
+    let shown = [("Traced", Affine::IDENTITY), ("Holder", Affine::IDENTITY), ("Sliced", Affine::scale_non_uniform(3.0, 1.0))];
+    let shown = shown.map(|(name, xf)| (name, instance(d, name, xf)));
+    let only = instance(d, "Only", Affine::IDENTITY);
+    let layer = d.layers[0].id;
+    for n in shown.iter().map(|(_, n)| n).chain([&only]) {
+        d.insert(Some(layer), 0, n.clone()).unwrap();
+    }
+    for (name, n) in shown {
+        let (width, height) = graphic_size(&mut s, &[n.id]).unwrap();
+        assert!((width - 10.0).abs() < 1e-6 && (height - 10.0).abs() < 1e-6, "{name}: {width} x {height}");
+    }
+    let e = graphic_size(&mut s, &[only.id]).unwrap_err().to_string();
+    assert!(e.contains("the selection draws nothing"), "{e}");
+}
+
+/// Paint that an instance's overrides take away does not count in a library graphic's size: not the
+/// clipping path of a clip group left without art to show, nor a stroke. The 9-slice guides still
+/// cut the box of the whole art, and an instance in another symbol's art is measured the same way.
+#[test]
+fn paint_an_instance_takes_away_does_not_count_in_a_library_graphic() {
+    let (mut s, _) = far_on_artboard_2();
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let rect = |d: &mut Document, x: f64, stroke: f64, visible: bool| {
+        let ink = |on: bool| if on { Paint::solid(Color::BLACK) } else { Paint::None };
+        let shape = shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0));
+        let mut n = Node::path(d.alloc_id(), shape, Appearance::basic(ink(true), ink(stroke > 0.0), stroke));
+        n.visible = visible;
+        Arc::new(n)
+    };
+    let symbol = |d: &mut Document, name: &str, art: Vec<Arc<Node>>| {
+        let art = Arc::new(Node::group(d.alloc_id(), art));
+        d.symbols.push(Symbol { dynamic: true, name: name.into(), art });
+    };
+    let clipped = vec![rect(d, 100.0, 0.0, true), rect(d, 100.0, 0.0, false)];
+    let clipped = Arc::new(Node::new(d.alloc_id(), NodeKind::Group { children: clipped, clip: true }));
+    let near = rect(d, 0.0, 0.0, true);
+    for name in ["Clipped", "Sliced"] {
+        symbol(d, name, vec![near.clone(), clipped.clone()]);
+    }
+    d.set_symbol_nine_slice("Sliced", Some(vectorcraft_doc::SymbolNineSlice::default()));
+    let stroked = rect(d, 0.0, 4.0, true);
+    symbol(d, "Stroked", vec![stroked]);
+    let instance = |d: &mut Document, symbol: &str, xf: Affine, own: Option<vectorcraft_doc::SymbolOverride>| {
+        let mut n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf });
+        n.extras_mut().symbol_overrides = own.into_iter().collect();
+        n
+    };
+    let no_fill = || vectorcraft_doc::SymbolOverride { path: vec![1, 0], fill: Some(Paint::None), ..Default::default() };
+    let no_stroke = vectorcraft_doc::SymbolOverride { path: vec![0], stroke: Some(Paint::None), ..Default::default() };
+    let held = instance(d, "Clipped", Affine::IDENTITY, Some(no_fill()));
+    symbol(d, "Holder", vec![Arc::new(held)]);
+    let wide = Affine::scale_non_uniform(2.0, 1.0);
+    let cases = [
+        ("the whole symbol", instance(d, "Clipped", Affine::IDENTITY, None), (110.0, 10.0)),
+        ("without the clipping path's fill", instance(d, "Clipped", Affine::IDENTITY, Some(no_fill())), (10.0, 10.0)),
+        ("in another symbol", instance(d, "Holder", Affine::IDENTITY, None), (10.0, 10.0)),
+        // The square lies in the left column of the guides, which keeps its width.
+        ("through 9-slice guides", instance(d, "Sliced", wide, Some(no_fill())), (10.0, 10.0)),
+        ("without the stroke", instance(d, "Stroked", Affine::IDENTITY, Some(no_stroke)), (10.0, 10.0)),
+    ];
+    let layer = d.layers[0].id;
+    for (_, n, _) in &cases {
+        d.insert(Some(layer), 0, n.clone()).unwrap();
+    }
+    for (what, n, (width, height)) in cases {
+        let (w, h) = graphic_size(&mut s, &[n.id]).unwrap();
+        assert!((w - width).abs() < 1e-6 && (h - height).abs() < 1e-6, "{what}: {w} x {h}");
+    }
 }
 
 #[test]

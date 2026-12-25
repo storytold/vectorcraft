@@ -235,6 +235,9 @@ fn commands_that_edit_or_write_type_wait_for_the_installed_fonts() {
         "text.documentFonts",
         "text.missingFonts",
         "text.useDocumentFonts",
+        "document.installFont",
+        "document.removeInstalledFont",
+        "type.retypeScan",
     ] {
         assert!(waits_for_fonts(id), "{id}");
     }

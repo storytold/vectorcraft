@@ -4,7 +4,8 @@
 //! - `file.recovery.save` writes a copy of every modified document changed since its last copy
 //!   (the app runs it every Preferences → File Handling → Data Recovery interval, in the
 //!   background like Background Save: [`jobs`] snapshots, [`RecoveryJob::write`] encodes and
-//!   stores, [`RecoveryJob::finish`] records the copy).
+//!   stores, [`RecoveryJob::finish`] records the copy). While a dialog's live preview is on show,
+//!   the copy holds the document without it, as a save does ([`DocState::confirmed_doc`]).
 //! - A copy is removed when its document is saved, reverted or closed ([`forget`]), so copies
 //!   left in the store after the app has quit are what a crash left behind:
 //!   `file.recovery.list` lists them, `file.recovery.restore` opens them as
@@ -1003,8 +1004,8 @@ fn keep_hold(s: &mut Session) -> Vec<u64> {
 /// The copies left in an area this session left whose documents were saved, reverted or closed
 /// since go.
 fn drop_left_done(s: &mut Session) {
-    let done: Vec<u64> =
-        s.recovery.left.keys().filter(|&&uid| !s.documents().iter().any(|d| d.uid == uid && d.is_dirty() && d.recovery.is_none())).copied().collect();
+    let waits = |uid: u64| s.documents().iter().any(|d| d.uid == uid && d.has_unsaved_work() && d.recovery.is_none());
+    let done: Vec<u64> = s.recovery.left.keys().copied().filter(|&uid| !waits(uid)).collect();
     for uid in done {
         drop_left(s, uid);
     }
@@ -1567,7 +1568,7 @@ impl RecoveryJob {
         let copy = RecoveryCopy { file: self.file.clone(), doc: snapshot };
         let area = self.file.split_once('/').map(|(a, _)| a);
         let current = s.recovery.own.as_ref().is_some_and(|o| o.store.location() == self.store.location() && Some(o.area.as_str()) == area);
-        match s.document_mut(self.uid).filter(|st| st.is_dirty()) {
+        match s.document_mut(self.uid).filter(|st| st.has_unsaved_work()) {
             Some(st) if current => {
                 st.recovery = Some(copy);
                 drop_left(s, self.uid);
@@ -1589,6 +1590,11 @@ impl RecoveryJob {
             _ => {
                 if current {
                     remove_copy(s, &self.file);
+                    // An earlier copy of the document under the same name went with it. The document
+                    // forgets it, so that Redo does not find its changes copied.
+                    if let Some(st) = s.document_mut(self.uid).filter(|st| st.recovery.as_ref().is_some_and(|c| c.file == self.file)) {
+                        st.recovery = None;
+                    }
                 } else if let Err(e) = remove_left_copy(self.store.as_ref(), &self.file) {
                     log::warn!("Could not clean up displaced recovery copy {}: {e}", self.file);
                 }
@@ -1603,16 +1609,29 @@ fn object_count(doc: &Document) -> usize {
     doc.layers.iter().map(|l| l.count()).sum()
 }
 
+/// Whether document `st`'s last recovery copy holds its confirmed content now
+/// ([`DocState::confirmed_doc`]).
+fn copy_is_current(st: &DocState) -> bool {
+    st.recovery.as_ref().is_some_and(|c| st.confirmed_same_content(&c.doc))
+}
+
+/// Whether a crash now would lose none of document `st`'s confirmed work: it has no unsaved
+/// changes, or its recovery copy holds them.
+pub fn nothing_to_lose(st: &DocState) -> bool {
+    !st.has_unsaved_work() || copy_is_current(st)
+}
+
 /// Why document `st` gets no recovery copy now, if it doesn't: unchanged since its last copy (or
-/// never changed), or complex while the preference turns Data Recovery off for those.
+/// never changed), or complex while the preference turns Data Recovery off for those. What only a
+/// dialog's live preview shows is not a change.
 pub fn skip_reason(s: &Session, st: &DocState) -> Option<&'static str> {
-    if !st.is_dirty() {
+    if !st.has_unsaved_work() {
         return Some("no unsaved changes");
     }
-    if st.recovery.as_ref().is_some_and(|c| st.same_content(&c.doc)) {
+    if copy_is_current(st) {
         return Some("unchanged since its last recovery copy");
     }
-    if s.prefs.recovery_off_for_complex && object_count(&st.doc) > COMPLEX_OBJECTS {
+    if s.prefs.recovery_off_for_complex && object_count(st.confirmed_doc()) > COMPLEX_OBJECTS {
         return Some(COMPLEX_SKIP);
     }
     None
@@ -1702,7 +1721,7 @@ fn jobs_skipping(
     let skipped: Vec<Value> = s
         .documents()
         .iter()
-        .filter(|st| st.is_dirty())
+        .filter(|st| st.has_unsaved_work())
         .filter_map(|st| skip(s, st).map(|why| json!({ "title": st.title(), "reason": why })))
         .collect();
     if s.documents().iter().all(|st| skip(s, st).is_some()) {
@@ -1889,7 +1908,7 @@ pub fn forget_all(s: &mut Session) {
 /// The copies of documents with no unsaved changes left (undone back to the saved state) go, and
 /// the copies left in an area this session left of documents closed since.
 pub fn forget_clean(s: &mut Session) {
-    let uids: Vec<u64> = s.documents().iter().filter(|d| !d.is_dirty() && d.recovery.is_some()).map(|d| d.uid).collect();
+    let uids: Vec<u64> = s.documents().iter().filter(|d| !d.has_unsaved_work() && d.recovery.is_some()).map(|d| d.uid).collect();
     for uid in uids {
         forget(s, uid);
     }
@@ -2379,7 +2398,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Save Recovery Data",
             [],
             None,
-            "{} write a recovery copy of every modified document changed since its last copy, in this app's own area of the store (the app does this every autosaveInterval minutes while autosaveRecovery is on; documents of more than 20000 objects are skipped while recoveryOffForComplex is on). Images are stored apart, each once while unchanged. A copy goes when its document is saved, reverted or closed → {saved: [{file, title, bytes, imageBytes (images written this time)}], skipped: [{title, reason}], location} (location: the recovery folder, or browser storage on the web; null under automation read roots when the folder is outside them)",
+            "{} write a recovery copy of every modified document changed since its last copy, in this app's own area of the store (the app does this every autosaveInterval minutes while autosaveRecovery is on; documents of more than 20000 objects are skipped while recoveryOffForComplex is on). An open dialog's live preview is neither copied nor counted as a change. Images are stored apart, each once while unchanged. A copy goes when its document is saved, reverted or closed → {saved: [{file, title, bytes, imageBytes (images written this time)}], skipped: [{title, reason}], location} (location: the recovery folder, or browser storage on the web; null under automation read roots when the folder is outside them)",
             has_store,
             save
         ),

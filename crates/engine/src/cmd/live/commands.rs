@@ -228,7 +228,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand",
             ["Object", "Envelope Distort"],
             None,
-            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} replace the selected envelopes by groups of their distorted content (type outlined), keeping name, effects, opacity, blend mode, isolation, knockout, opacity mask and object attributes; fails and changes nothing when Distort Appearance needs the outline of a stroke that is too complex to outline, or when a geometry effect the distorted content replaces can't be applied in full (too complex, or its plug-in fails, is missing or is turned off) → {ids, warning?: a stroke outline was too complex to trim}",
+            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} replace the selected envelopes by groups of their distorted content (type outlined, symbol instances as their art, except in a clipping path, whether the envelope is in it or holds it, where an instance adds nothing to the region and stays an undistorted instance; in a clipping path, the art of placed documents clipped to their distorted frames, by which the path keeps clipping), keeping name, effects, opacity, blend mode, isolation, knockout, opacity mask and object attributes; fails and changes nothing when Distort Appearance needs the outline of a stroke that is too complex to outline, or when a geometry effect the distorted content replaces can't be applied in full (too complex, or its plug-in fails, is missing or is turned off) → {ids, warning?: a stroke outline was too complex to trim}",
             has_envelope,
             env_expand
         ),
@@ -319,7 +319,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand Gradient Mesh",
             ["Object"],
             None,
-            "{} replace the selected meshes by groups of flat-colored pieces that keep the meshes' effects and other object attributes (perspective plane, text wrap). The selected meshes and their Global Edit peers share a limit of 4,000,000 generated objects and must keep the document within the limits for reopening it (4,194,304 objects and 33,554,432 anchor points, or 524,288 and 4,194,304 in the web build). Exceeding a limit or encountering a damaged mesh refuses the entire edit → {ids}",
+            "{} replace the selected meshes by groups of flat-colored pieces that keep the meshes' effects and other object attributes (perspective plane, text wrap). The pieces of an opaque mesh reach under their neighbors, unless the mesh or a group holding it wraps text or has a 3D effect that the mesh is not too large for (at most 4,096 pieces): then they meet without overlapping. The selected meshes and their Global Edit peers share a limit of 4,000,000 generated objects and must keep the document within the limits for reopening it (4,194,304 objects and 33,554,432 anchor points, or 524,288 and 4,194,304 in the web build). Exceeding a limit or encountering a damaged mesh refuses the entire edit → {ids}",
             has_mesh,
             mesh_expand
         ),

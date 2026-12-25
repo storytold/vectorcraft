@@ -26,7 +26,7 @@
 //! of type whose own warp doesn't come out as drawn opens as a mesh envelope on that grid where that
 //! does. An envelope whose parts don't read, or that doesn't come out as drawn, keeps its drawn art.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::PathData;
@@ -37,9 +37,11 @@ use vectorcraft_doc::live::{
     envelope_content_boxes_with, envelope_margin_lengths, envelope_stroke_margin,
 };
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, Document, Effect, ImageBlob, LayerColor, LineCap, Node, NodeId, NodeKind, PatternDef, StrokeLayer,
+    Appearance, AppearanceItem, Arrowhead, Document, Effect, ImageBlob, LayerColor, LineCap, Node, NodeId, NodeKind, PatternDef, StrokeAlign,
+    StrokeLayer,
 };
 
+use super::masked_type::{InMask, fits, objects_in_masks, replace_in_masks};
 use super::obj::Obj;
 use crate::import::native::compare::{MAX_DIFFERENCE, MAX_SOLID_DIFFERENCE, compare_scale, differ, differ_in_colour, differ_on_black};
 
@@ -52,6 +54,11 @@ pub(crate) const DRAWN: &str = "an envelope VectorCraft couldn't read as a live 
 pub(crate) const TYPE_DRAWN: &str = "type in an envelope comes in as the envelope's drawn art, not as editable type";
 /// The note for warped type that keeps its drawn art, before how many.
 pub(crate) const WARPED_TYPE_DRAWN: &str = "warped text objects that came in as drawn art, not as editable type";
+
+/// The note, before how many, for warped type whose saved look can't take its place: in an opacity mask
+/// where the look would nest past the depth limit, or as a clipping path whose look draws more than the
+/// letters or holds more than painted paths.
+pub(crate) const WARPED_TYPE_KEPT: &str = "warped text objects that stay type because the art saved with them can't take their place";
 
 /// The note for an envelope that keeps its drawn art: [`TYPE_DRAWN`] for an envelope of type
 /// (`typed`), else [`DRAWN`].
@@ -69,6 +76,122 @@ pub(crate) const MAX_PAGE_COMPARISONS: usize = 4 * MAX_CHECKED;
 /// one import draws to check against their drawn looks (apart from [`MAX_CHECKED`]); more keep
 /// their drawn looks.
 pub(crate) const MAX_DASH_CHECKS: usize = 256;
+/// The most objects with a Transform that makes copies that one reading of a file's editing data
+/// draws to check against their drawn looks (apart from [`MAX_CHECKED`] and [`MAX_DASH_CHECKS`]);
+/// more keep their drawn looks.
+pub(crate) const MAX_COPY_CHECKS: usize = 256;
+/// The most that those objects and their copies may hold in all, in anchors of the outlines they
+/// paint and of their arrowheads and entries of the dash patterns along them ([`painted_parts`]).
+/// An object that would pass it keeps its drawn look.
+pub(crate) const MAX_COPIED_PARTS: usize = 1_000_000;
+/// How many times the parts of a plain stroke one drawn through an outline of its own counts for
+/// ([`painted_parts`]).
+const OUTLINED_STROKE: usize = 16;
+
+/// What one reading of a file's editing data may still draw to check Transform's copies:
+/// [`MAX_COPY_CHECKS`] and [`MAX_COPIED_PARTS`] less what it has drawn. The default has nothing left.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CopyChecks {
+    objects: usize,
+    parts: usize,
+}
+
+impl CopyChecks {
+    /// All that one reading may draw.
+    pub(crate) const ALL: Self = Self { objects: MAX_COPY_CHECKS, parts: MAX_COPIED_PARTS };
+
+    /// Take what drawing `object` with `appearance` needs, its Transform's copies included. Returns
+    /// whether that was left; when it wasn't, nothing is taken.
+    pub(crate) fn take(&mut self, object: &Node, appearance: &Appearance) -> bool {
+        let Some(left) = self.after(object, appearance, |pattern| pattern) else { return false };
+        *self = left;
+        true
+    }
+
+    /// What is left once an import has drawn `object` as a file written from it holds it: with its
+    /// dash patterns as they are written ([`crate::ai_ops::dash_pattern`]). `None` when it doesn't fit.
+    pub(crate) fn after_written(self, object: &Node) -> Option<Self> {
+        self.after(object, &object.appearance, |pattern| crate::ai_ops::dash_pattern(pattern).unwrap_or(pattern))
+    }
+
+    /// What is left after drawing `object` with `appearance`, its dash patterns as `list` gives them.
+    /// With no object left, its parts aren't counted.
+    fn after(self, object: &Node, appearance: &Appearance, list: fn(&[f64]) -> &[f64]) -> Option<Self> {
+        let objects = self.objects.checked_sub(1)?;
+        let parts = painted_parts(object, appearance, list).saturating_mul(copies(appearance).saturating_add(1));
+        Some(Self { objects, parts: self.parts.checked_sub(parts)? })
+    }
+
+    /// `self` with `other` added.
+    pub(crate) fn plus(self, other: Self) -> Self {
+        Self { objects: self.objects.saturating_add(other.objects), parts: self.parts.saturating_add(other.parts) }
+    }
+
+    /// `self` with `other` taken off.
+    pub(crate) fn less(self, other: Self) -> Self {
+        Self { objects: self.objects.saturating_sub(other.objects), parts: self.parts.saturating_sub(other.parts) }
+    }
+}
+
+/// How many copies the visible Transform effects of `appearance` have, on the whole object; each
+/// effect copies what those before it made. One with Transform Objects off counts, though
+/// VectorCraft draws no copy for it: its drawn look may, so it isn't read without a check.
+pub(crate) fn copies(appearance: &Appearance) -> usize {
+    let transforms = appearance.effects.iter().filter(|e| e.visible && e.id == "distort.transform");
+    // A cast from a float past the range of `usize` gives its end.
+    let made = transforms.filter_map(|e| e.params["copies"].as_f64());
+    made.fold(1usize, |all, n| all.saturating_mul((n as usize).saturating_add(1))) - 1
+}
+
+/// What drawing path, compound path or group `n` once with `appearance` takes: the anchors of each
+/// outline that a fill or stroke paints, the entries of a stroke's dash pattern as often as it
+/// repeats along that outline, and the anchors of its arrowheads on every subpath. A stroke with a
+/// width profile or inside or outside the path counts [`OUTLINED_STROKE`] times, and one with a brush
+/// for more than any import draws: [`Shared`] has no brushes to compare it with. A compound path's
+/// subpaths are painted by its own appearance, and a group's members by theirs. Every object counts
+/// for at least 1. A dash pattern is counted as `list` gives it.
+fn painted_parts(n: &Node, appearance: &Appearance, list: fn(&[f64]) -> &[f64]) -> usize {
+    let parts = match &n.kind {
+        NodeKind::Path { path, .. } => appearance.items.iter().filter(|i| !i.paint().is_none()).fold(0usize, |all, i| {
+            let painted = match i {
+                AppearanceItem::Stroke(s) if s.brush.is_some() => usize::MAX,
+                AppearanceItem::Stroke(s) => {
+                    let dashes = s.dash.as_ref().filter(|d| d.is_dashed()).map_or(0, |d| dash_entries(path, list(&d.pattern), d.align_corners));
+                    let heads = [&s.start_arrow, &s.end_arrow].into_iter().flatten().fold(0usize, |all, head| match head {
+                        Arrowhead::Custom(head) => all.saturating_add(head.path.anchor_count()),
+                        _ => all,
+                    });
+                    let times = if s.profile.is_some() || s.align != StrokeAlign::Center { OUTLINED_STROKE } else { 1 };
+                    let line = path.anchor_count().saturating_add(dashes).saturating_mul(times);
+                    line.saturating_add(heads.saturating_mul(path.subpaths.len()))
+                }
+                AppearanceItem::Fill(_) => path.anchor_count(),
+            };
+            all.saturating_add(painted)
+        }),
+        NodeKind::Compound { children, .. } => children.iter().fold(0usize, |all, c| all.saturating_add(painted_parts(c, appearance, list))),
+        _ => n.children().into_iter().flatten().fold(0usize, |all, c| all.saturating_add(painted_parts(c, &c.appearance, list))),
+    };
+    parts.max(1)
+}
+
+/// The most entries of dash pattern `pattern` that lie along `path`, its length taken as that of
+/// its segments' control polygons, which is never shorter. The pattern starts over on every subpath,
+/// and with `aligned` (dashes aligned to corners) at every corner, where each run up to the next one
+/// holds it at least once: every segment is counted as such a run. An odd pattern repeats with its
+/// dashes and gaps swapped, so it counts twice over.
+fn dash_entries(path: &PathData, pattern: &[f64], aligned: bool) -> usize {
+    let polygon = |s: kurbo::PathSeg| {
+        let c = s.to_cubic();
+        c.p0.distance(c.p1) + c.p1.distance(c.p2) + c.p2.distance(c.p3)
+    };
+    let (segments, length) = path.to_bezpath().segments().fold((0usize, 0.0), |(n, all), s| (n + 1, all + polygon(s)));
+    let starts = if aligned { segments } else { path.subpaths.len() };
+    let times = 1 + pattern.len() % 2;
+    // A cast from a float past the range of `usize` gives its end.
+    let repeats = (length / (pattern.iter().sum::<f64>() * times as f64)).ceil() as usize;
+    repeats.saturating_add(starts).saturating_mul(pattern.len().saturating_mul(times))
+}
 
 #[cfg(test)]
 thread_local! {
@@ -661,39 +784,52 @@ const MIN_WIDTH_PIXELS: f64 = 2.0;
 
 /// The variable-width stroke of an object compared with its drawn look, or the stroke of type with
 /// dashes aligned to corners: the differences are weighed against the pixels where it shows, so the
-/// object's other paints, over it or under it, don't hide widths or dashes unlike the look's.
+/// object's other paints, over it or under it, don't hide widths or dashes unlike the look's. A group
+/// with drawn looks put back in it is weighed against those looks the same way
+/// (`read::member_looks`): then they are what `with` has and `without` doesn't paint, under the
+/// group's effects, and `least` is infinite.
 pub(super) struct WeighedStroke {
-    /// The object, shown, with its fills and strokes, this stroke without arrowheads and at half its
+    /// The object, shown, with its fills and strokes and only the effects of its own that reshape it,
+    /// so that the stroke is where they draw it, this stroke without arrowheads and at half its
     /// opacity, so that one too faint for its edges to be compared doesn't show.
-    with: Node,
-    /// The same without this stroke.
-    without: Node,
+    pub(super) with: Node,
+    /// The same with this stroke at no opacity.
+    pub(super) without: Node,
     /// The shortest length of the stroke that must show: its width where it is widest and, when its
     /// dashes are what is compared, its shortest dash and gap ([`shortest_dash`]).
-    least: f64,
+    pub(super) least: f64,
 }
 
 impl WeighedStroke {
-    /// Item `at` of `appearance`, a stroke, on `object` under the object effects `effects`, or
-    /// `None` when `least`, scaled as the Transforms of the stroke and of `appearance` scale it, would
-    /// not show even with nothing past the object in the comparison ([`Self::shows_at`]).
-    pub(super) fn new(object: &Node, appearance: &Appearance, at: usize, effects: Vec<Effect>, least: f64) -> Option<Self> {
+    /// Item `at` of `appearance`, a stroke, on `object`, or `None` when `least`, scaled as the
+    /// Transforms of the stroke and of `appearance` scale it, would not show even with nothing past
+    /// the object in the comparison ([`Self::shows_at`]).
+    pub(super) fn new(object: &Node, appearance: &Appearance, at: usize, least: f64) -> Option<Self> {
         let AppearanceItem::Stroke(stroke) = appearance.items.get(at)? else { return None };
         let least = least * strokes_scale(stroke.effects.iter().chain(&appearance.effects));
+        // Effects that reshape the object stay: one that makes it smaller leaves fewer pixels to weigh
+        // the differences against. A glow or shadow doesn't: its pixels aren't the stroke's. Without
+        // the raster effects, the Transform effects keep the reference points they have with them.
+        let mut pinned = object.clone();
+        pinned.appearance = appearance.clone().into();
+        vectorcraft_effects::pin_transforms(&mut pinned);
+        let effects: Vec<Effect> = pinned.appearance.effects.iter().filter(|e| vectorcraft_effects::is_geometry(&e.id)).cloned().collect();
         // Its arrowheads don't take its widths or dashes. At half its opacity, it shows only where
-        // the comparison also tells a pixel it half covers from one it leaves.
-        let painted = |shown: bool| {
+        // the comparison also tells a pixel it half covers from one it leaves. At none it is still
+        // there for an effect that outlines the object's stroke, which gives the other paints one
+        // shape with and without it.
+        let painted = |share: f32| {
             let mut appearance = Appearance { effects: effects.clone(), ..appearance.clone() };
             if let Some(AppearanceItem::Stroke(s)) = appearance.items.get_mut(at) {
-                (s.start_arrow, s.end_arrow, s.visible) = (None, None, shown);
-                s.opacity /= 2.0;
+                (s.start_arrow, s.end_arrow) = (None, None);
+                s.opacity *= share;
             }
             let mut node = object.clone();
             node.appearance = appearance.into();
             (node.visible, node.opacity, node.blend) = (true, 1.0, BlendMode::Normal);
             node
         };
-        let stroke = Self { with: painted(true), without: painted(false), least };
+        let stroke = Self { with: painted(0.5), without: painted(0.0), least };
         let scale = compare_scale(stroke.with.visual_bounds()?);
         stroke.shows_at(scale).then_some(stroke)
     }
@@ -737,8 +873,7 @@ fn dashed_stroke(text: &Node, appearance: &Appearance) -> Option<WeighedStroke> 
     });
     let (Some((at, s)), None) = (aligned.next(), aligned.next()) else { return None };
     let width = s.width * s.profile.as_ref().map_or(1.0, |p| p.widest());
-    let effects = appearance.effects.iter().filter(|e| vectorcraft_effects::is_geometry(&e.id)).cloned().collect();
-    WeighedStroke::new(text, appearance, at, effects, width.min(shortest_dash(s)))
+    WeighedStroke::new(text, appearance, at, width.min(shortest_dash(s)))
 }
 
 /// How much the Transforms among `effects`, in order, scale a stroke's width and dashes: the mean
@@ -909,7 +1044,7 @@ type Retyped = Vec<(NodeId, NodeId)>;
 
 /// The text objects read with a Warp or with dashes aligned to corners and the envelopes of type,
 /// and what the import has left of the budgets for checks ([`drawn_alike`]). Type is laid out after
-/// the layers are read, so these wait for that ([`Self::settle`], [`Self::settle_dashed`],
+/// the layers are read, so these wait for that ([`Self::settle_with`], [`Self::settle_dashed`],
 /// [`Self::settle_envelopes`]).
 #[derive(Debug, Default)]
 pub struct WarpedType {
@@ -1218,44 +1353,105 @@ impl WarpedType {
     }
 
     /// Replace each warped text object of `doc` that doesn't draw as its saved look (or that the
-    /// budget has no check left for) with that look: `made` gives the text object a slot became. A
-    /// frame in `threaded` stays type, since the frames of a thread share one story. A replaced
-    /// object's box goes back into the comparisons with the page (out of `restyled`), and only what
-    /// `doc` shows counts against the share of the budget of each page it is on. Returns how many
-    /// were replaced.
-    pub(crate) fn settle(
+    /// budget has no check left for) with that look: `made` gives the text object a slot became, and
+    /// the object that is all the slot became, that text object or a group of its painted frame and
+    /// it. The look draws the frame too, so it is compared with the group and takes the group's
+    /// place, except where the text object in the group has an opacity mask of its own, which doesn't
+    /// mask the frame: there the look takes the place of the text object alone. The file writes the
+    /// opacity mask of what the look replaces on that and not on the look, so the two are compared
+    /// without it, and a look without a mask, on it or in it, takes it with the place. A text object in
+    /// `threaded` stays type, since the frames of a thread share one story. A replaced object's box
+    /// goes back into the comparisons with the page (out of `restyled`), and only what `doc` shows
+    /// counts against the share of the budget of each page it is on. Text objects in the art of
+    /// opacity masks are settled the same way, in the order they were read among the others and within
+    /// the same budget: those in the masks of `doc`'s layers, and those in the masks of the art kept
+    /// `aside`, which can take its place in `doc` again (each with how deep it would be). There a look
+    /// that would nest past the depth limit, which would take the whole mask out, doesn't take the
+    /// type's place, and nowhere does a look take the place of type
+    /// that clips its group where it would clip elsewhere than the letters or lose paint there: one
+    /// that draws more than the letters, as the type's frame ([`draws_letters_alone`]), or one that is
+    /// or holds anything but painted paths and compound paths in plain groups, as an image
+    /// ([`clips_as_painted`]). Returns how many were replaced, and how many stay type for one of those
+    /// reasons.
+    pub(crate) fn settle_with(
         self,
         doc: &mut Document,
-        made: impl Fn(NodeId) -> Option<NodeId>,
+        aside: &mut [(usize, &mut Node)],
+        made: impl Fn(NodeId) -> Option<(NodeId, NodeId)>,
         threaded: &BTreeSet<NodeId>,
         restyled: &mut Vec<Rect>,
-    ) -> usize {
+    ) -> (usize, usize) {
         let Self { looks, mut checks, mut spent, pages, .. } = self;
         let mut shown_ids = BTreeSet::new();
         doc.layers.iter().for_each(|l| collect_shown(l, &mut shown_ids));
-        let mut replaced = 0;
-        for WarpedLook { slot, mut look, left_out } in looks {
-            let Some(id) = made(slot).filter(|id| !threaded.contains(id)) else { continue };
-            let Some(text) = doc.node(id).filter(|n| matches!(n.kind, NodeKind::Text(_)) && warps(&n.appearance)).cloned() else { continue };
+        let looks: Vec<([NodeId; 2], WarpedLook)> = looks
+            .into_iter()
+            .filter_map(|w| made(w.slot).filter(|(text, _)| !threaded.contains(text)).map(|(text, whole)| ([text, whole], w)))
+            .map(|([text, whole], w)| {
+                let own_mask = text != whole && doc.node(text).is_some_and(|n| n.extras().mask.is_some());
+                ([text, if own_mask { text } else { whole }], w)
+            })
+            .collect();
+        // What isn't among the layers' objects is in masks.
+        let on_layers = doc.index_paths(looks.iter().map(|([_, id], _)| *id));
+        let elsewhere: HashSet<NodeId> = looks.iter().map(|([_, id], _)| *id).filter(|id| !on_layers.contains_key(id)).collect();
+        let mut masked = if elsewhere.is_empty() { HashMap::new() } else { objects_in_masks(&doc.layers, aside, &elsewhere) };
+        let mut looks_in_masks = HashMap::new();
+        let (mut replaced, mut kept) = (0, 0);
+        for ([text, id], WarpedLook { mut look, left_out, .. }) in looks {
+            let in_mask = elsewhere.contains(&id);
+            let found = if in_mask {
+                masked.remove(&id)
+            } else {
+                let clips = matches!(doc.position(id), Some((Some(p), 0, _)) if doc.node(p).is_some_and(Node::clips));
+                doc.node(id).map(|n| InMask { node: n.clone(), shown: shown_ids.contains(&id), depth: 0, clips })
+            };
+            let Some(InMask { node: whole, shown: shows, depth, clips }) = found else { continue };
+            let Some(text) = text_in(&whole, text).filter(|n| warps(&n.appearance)) else { continue };
+            // The look would clip its group elsewhere than the letters do, or lose paint there.
+            let clips_apart = clips && !(draws_letters_alone(text) && clips_as_painted(&look, 0));
+            let name = text.name.clone();
+            let mut look_masked = false;
+            look.walk(&mut |n| look_masked |= n.extras().mask.is_some());
+            let mask = whole.extras().mask.clone().filter(|_| !look_masked);
             let mut alike = false;
             if checks > 0 {
                 checks -= 1;
                 let layer = doc.alloc_id();
                 let shared = Shared { patterns: &doc.patterns, images: &doc.images };
-                let (mut shown, mut plain) = (text.clone(), look.clone());
+                let (mut shown, mut plain) = (whole.clone(), look.clone());
+                // The mask would be on either, so what it covers is compared too.
+                if mask.is_some() {
+                    shown.extras_mut().mask = None;
+                }
                 (shown.visible, shown.opacity) = (true, 1.0);
                 (plain.visible, plain.opacity) = (true, 1.0);
-                let on: &[Rect] = if shown_ids.contains(&id) { &pages } else { &[] };
+                let on: &[Rect] = if shows { &pages } else { &[] };
                 alike = warped_alike(&shown, &plain, None, layer, &shared, on, &mut spent);
             }
             if alike {
                 continue;
             }
-            (look.id, look.name, look.visible, look.locked) = (id, text.name.clone(), text.visible, text.locked);
-            if let Some(wrap) = text.extras().wrap {
+            if mask.is_some() {
+                look.extras_mut().mask = mask;
+            }
+            if clips_apart || in_mask && !fits(&look, depth) {
+                kept += 1;
+                continue;
+            }
+            // As the clipping path of its group, the look paints its fills and strokes as the type did.
+            if clips {
+                fills_and_strokes_apart(&mut look, &mut || doc.alloc_id());
+                look.extras_mut().clip_pieces = true;
+            }
+            (look.id, look.name, look.visible, look.locked) = (id, name, whole.visible, whole.locked);
+            if let Some(wrap) = whole.extras().wrap {
                 look.extras_mut().wrap = Some(wrap);
             }
-            if let Some(n) = doc.node_mut(id) {
+            if in_mask {
+                looks_in_masks.insert(id, look);
+                replaced += 1;
+            } else if let Some(n) = doc.node_mut(id) {
                 *n = look;
                 replaced += 1;
                 if let Some(at) = left_out.and_then(|b| restyled.iter().position(|r| *r == b)) {
@@ -1263,12 +1459,25 @@ impl WarpedType {
                 }
             }
         }
-        replaced
+        replace_in_masks(&mut doc.layers, aside, looks_in_masks);
+        (replaced, kept)
     }
 }
 
 #[cfg(test)]
 impl WarpedType {
+    /// [`Self::settle_with`] with no art kept aside and each slot all one text object: how many were
+    /// replaced.
+    pub(crate) fn settle(
+        self,
+        doc: &mut Document,
+        made: impl Fn(NodeId) -> Option<NodeId>,
+        threaded: &BTreeSet<NodeId>,
+        restyled: &mut Vec<Rect>,
+    ) -> usize {
+        self.settle_with(doc, &mut [], |slot| made(slot).map(|id| (id, id)), threaded, restyled).0
+    }
+
     /// The text objects of `looks` (slot and saved look) with no check left.
     pub(crate) fn unchecked(looks: Vec<(NodeId, Node)>) -> Self {
         Self { looks: looks.into_iter().map(|(slot, look)| WarpedLook { slot, look, left_out: None }).collect(), ..Default::default() }
@@ -1303,6 +1512,88 @@ fn collect_shown(n: &Node, out: &mut BTreeSet<NodeId>) {
     if n.visible {
         out.insert(n.id);
         n.children().into_iter().flatten().for_each(|c| collect_shown(c, out));
+    }
+}
+
+/// The text object `id` in `n`, itself included.
+fn text_in(n: &Node, id: NodeId) -> Option<&Node> {
+    if n.id == id {
+        return Some(n).filter(|n| matches!(n.kind, NodeKind::Text(_)));
+    }
+    n.children().into_iter().flatten().find_map(|c| text_in(c, id))
+}
+
+/// Does the look of `text` draw the region that `text` clips to and nothing beside it? Not where the type
+/// has a painted frame, nor where a fill or a stroke has an effect of its own: type that clips doesn't
+/// clip by the shapes those effects draw ([`vectorcraft_effects::clip_region_path`]). Nor where a stroke is
+/// one that saved art can draw as filled shapes round the letters: with a brush, a width profile, an
+/// alignment to the inside or outside, or dashes aligned to corners. Of the object's own effects only
+/// those that change its geometry reshape that region; others, as Crop Marks, draw art beside it, and
+/// Outline Stroke and Scribble draw its strokes as shapes round the letters too.
+fn draws_letters_alone(text: &Node) -> bool {
+    let shaped = |i: &AppearanceItem| match i {
+        AppearanceItem::Stroke(s) => {
+            s.brush.is_some() || s.profile.is_some() || s.align != StrokeAlign::Center || s.dash.as_ref().is_some_and(|d| d.align_corners)
+        }
+        AppearanceItem::Fill(_) => false,
+    };
+    let reshapes = |e: &Effect| vectorcraft_effects::is_geometry(&e.id) && !matches!(e.id.as_str(), "path.outlineStroke" | "stylize.scribble");
+    text.type_path_shape().is_none()
+        && text.appearance.items.iter().filter(|i| i.visible()).all(|i| !shaped(i) && i.effects().iter().all(|e| !e.visible))
+        && text.appearance.effects.iter().filter(|e| e.visible).all(reshapes)
+}
+
+/// Puts the fills and the strokes of each path in the groups of `n` on paths of their own, as the pieces
+/// of a clipping path are ([`vectorcraft_doc::NodeExtras::clip_pieces`]), the ones painted first below.
+/// Fills and strokes that paint nothing go. `new_id` gives an added path its id.
+fn fills_and_strokes_apart(n: &mut Node, new_id: &mut dyn FnMut() -> NodeId) {
+    let NodeKind::Group { children, .. } = &mut n.kind else { return };
+    for mut c in std::mem::take(children) {
+        let piece = Arc::make_mut(&mut c);
+        if matches!(piece.kind, NodeKind::Group { .. }) {
+            fills_and_strokes_apart(piece, new_id);
+            children.push(c);
+            continue;
+        }
+        keep_items(piece, |i| i.visible() && !i.paint().is_none());
+        let lower = piece.appearance.items.first().is_some_and(AppearanceItem::is_fill);
+        let mut upper = piece.clone();
+        keep_items(piece, |i| i.is_fill() == lower);
+        keep_items(&mut upper, |i| i.is_fill() != lower);
+        children.push(c);
+        if !upper.appearance.items.is_empty() {
+            upper.id = new_id();
+            for path in upper.children_mut().into_iter().flatten() {
+                Arc::make_mut(path).id = new_id();
+            }
+            children.push(Arc::new(upper));
+        }
+    }
+}
+
+/// Removes the fills and strokes of `n` that aren't to `keep`.
+fn keep_items(n: &mut Node, keep: impl Fn(&AppearanceItem) -> bool) {
+    for i in (0..n.appearance.items.len()).rev() {
+        if !keep(&n.appearance.items[i]) {
+            n.appearance.remove_item(i);
+        }
+    }
+}
+
+/// Does `n`, as a clipping path, clip where it paints and still paint its fills and strokes
+/// ([`Node::clip_shapes`], [`Node::clip_paint`])? Each shown object in it has to be a path or a compound
+/// path that paints, in groups that don't clip and have no fill or stroke of their own. An image clips by
+/// its whole box, a path that paints nothing adds its shape, and an image, a mesh or a clipped group
+/// paints nothing as a clipping path.
+fn clips_as_painted(n: &Node, depth: usize) -> bool {
+    match &n.kind {
+        NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none()),
+        NodeKind::Group { children, clip: false } => {
+            depth <= vectorcraft_doc::MAX_DEPTH
+                && n.appearance.items.is_empty()
+                && children.iter().filter(|c| c.visible).all(|c| clips_as_painted(c, depth + 1))
+        }
+        _ => false,
     }
 }
 
@@ -1375,8 +1666,128 @@ pub(super) fn warped_alike(
     pages: &[Rect],
     spent: &mut Spent,
 ) -> bool {
+    alike_within(live, drawn, effects_reach(live, layer, shared), weighed, layer, shared, pages, spent)
+}
+
+/// All that `live` draws, effects included.
+fn effects_reach(live: &Node, layer: NodeId, shared: &Shared<'_>) -> Option<Rect> {
     let reach = vectorcraft_render::effect_bounds(&alone(live, layer, shared).symbol_boxes(), live);
-    alike_within(live, drawn, craft_geom::union_opt(live.visual_bounds(), reach), weighed, layer, shared, pages, spent)
+    craft_geom::union_opt(live.visual_bounds(), reach)
+}
+
+/// [`warped_alike`] for an object whose Transform makes `copies` copies, so that a copy that only
+/// one of `live` and `drawn` has is seen, however many there are and however small it is: the pixels
+/// that differ are at most half of one object's even share of the inked ones, of what the original
+/// inks and of what the last copy adds. Where the last copy adds nothing that shows (it is too small,
+/// or under the others), a look without it can't be told apart, so they don't draw alike. An object
+/// that paints nothing draws as a look that paints nothing.
+pub(super) fn copied_alike(live: &Node, drawn: &Node, copies: usize, weighed: Option<&WeighedStroke>, layer: NodeId, shared: &Shared<'_>) -> bool {
+    let original = without_transforms(live);
+    if !paints(&original, 0) && !paints(drawn, 0) {
+        return true;
+    }
+    if !warped_alike(live, drawn, weighed, layer, shared, &[], &mut Spent::default()) {
+        return false;
+    }
+    let Some(fewer) = with_one_copy_fewer(live) else { return false };
+    let Some(region) = compared_region(effects_reach(live, layer, shared), drawn) else { return false };
+    let [live, drawn, fewer, original] = [live, drawn, &fewer, &original].map(|n| alone(n, layer, shared));
+    let differing = |a: &Document, b: &Document| differing(a, b, region, compare_scale(region));
+    let (Some((any, _, inked)), Some((added, ..)), Some((_, _, first))) =
+        (differing(&live, &drawn), differing(&live, &fewer), differing(&original, &original))
+    else {
+        return false;
+    };
+    added > 0 && any.saturating_mul(2) <= first.min(added) && any.saturating_mul(2).saturating_mul(copies.saturating_add(1)) <= inked
+}
+
+/// Does the last copy that the Transform of `object`, an object of `doc`, makes show where an import
+/// compares the object with its drawn look ([`copied_alike`], which else keeps the look)? An object
+/// that paints nothing has no copy that must. It is drawn with its dash patterns as they are written,
+/// as the import draws it and as [`CopyChecks::after_written`] counts it, and what a hidden object
+/// holds shows as the import shows it ([`super::read::show_look_members`]).
+pub(crate) fn last_copy_shows(object: &Node, doc: &Document) -> bool {
+    let mut live = object.clone();
+    write_dashes(&mut live);
+    super::read::show_look_members(&mut live, &HashMap::new(), &std::collections::HashSet::new());
+    (live.visible, live.opacity, live.blend) = (true, 1.0, BlendMode::Normal);
+    if !paints(&without_transforms(&live), 0) {
+        return true;
+    }
+    let shared = Shared { patterns: &doc.patterns, images: &doc.images };
+    // No object has this id: it only holds the object on a layer.
+    let layer = NodeId(u64::MAX);
+    let Some(fewer) = with_one_copy_fewer(&live) else { return false };
+    let Some(region) = compared_region(effects_reach(&live, layer, &shared), &live) else { return false };
+    let [live, fewer] = [&live, &fewer].map(|n| alone(n, layer, &shared));
+    differing(&live, &fewer, region, compare_scale(region)).is_some_and(|(added, ..)| added > 0)
+}
+
+/// Give the strokes of `n`, and of everything in it, their dash patterns as they are written
+/// ([`crate::ai_ops::dash_pattern`]).
+fn write_dashes(n: &mut Node) {
+    let shorter = |i: &AppearanceItem| {
+        let AppearanceItem::Stroke(s) = i else { return None };
+        let list = &s.dash.as_ref()?.pattern;
+        crate::ai_ops::dash_pattern(list).filter(|short| short.len() < list.len()).map(<[f64]>::to_vec)
+    };
+    let lists: Vec<Option<Vec<f64>>> = n.appearance.items.iter().map(shorter).collect();
+    if lists.iter().any(Option::is_some) {
+        let mut appearance = (*n.appearance).clone();
+        for (item, list) in appearance.items.iter_mut().zip(lists) {
+            if let (AppearanceItem::Stroke(s), Some(list)) = (item, list)
+                && let Some(dash) = &mut s.dash
+            {
+                dash.pattern = list;
+            }
+        }
+        n.appearance = appearance.into();
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        write_dashes(Arc::make_mut(c));
+    }
+}
+
+/// Is `e` a visible Transform?
+fn transforms(e: &Effect) -> bool {
+    e.visible && e.id == "distort.transform"
+}
+
+/// `live` without the visible Transforms on the whole object.
+fn without_transforms(live: &Node) -> Node {
+    let mut original = live.clone();
+    original.appearance.effects.retain(|e| !transforms(e));
+    original
+}
+
+/// `live` without the last copy of its last visible Transform that makes any. `None` when none does.
+fn with_one_copy_fewer(live: &Node) -> Option<Node> {
+    let mut fewer = live.clone();
+    fewer.appearance.effects.iter_mut().rev().filter(|e| transforms(e)).find_map(|e| {
+        let n = e.params["copies"].as_f64().filter(|n| *n >= 1.0)? as u64;
+        // Without copies, a Transform moves the object itself.
+        e.visible = n > 1;
+        e.params["copies"] = (n - 1).into();
+        Some(())
+    })?;
+    Some(fewer)
+}
+
+/// Show every object in container `n`, at any depth.
+pub(super) fn show_members(n: &mut Node) {
+    for c in n.children_mut().into_iter().flatten() {
+        let c = Arc::make_mut(c);
+        c.visible = true;
+        show_members(c);
+    }
+}
+
+/// Where an object that draws within `reach` is compared with `drawn`: all that both draw. `None`
+/// when either draws nowhere or they reach too far.
+fn compared_region(reach: Option<Rect>, drawn: &Node) -> Option<Rect> {
+    let region = reach?.union(drawn.visual_bounds()?).inflate(2.0, 2.0);
+    let sized = region.is_finite() && region.width() > 0.0 && region.height() > 0.0;
+    (sized && region.width().max(region.height()) <= 1e6).then_some(region)
 }
 
 /// [`warped_alike`], with `live` measured as `reach`.
@@ -1397,11 +1808,7 @@ fn alike_within(
     if !paints(live, 0) && !paints(drawn, 0) {
         return true;
     }
-    let (Some(a), Some(b)) = (reach, drawn.visual_bounds()) else { return false };
-    let region = a.union(b).inflate(2.0, 2.0);
-    if !(region.is_finite() && region.width() > 0.0 && region.height() > 0.0) || region.width().max(region.height()) > 1e6 {
-        return false;
-    }
+    let Some(region) = compared_region(reach, drawn) else { return false };
     let scale = compare_scale(region);
     if weighed.is_some_and(|w| !w.shows_at(scale)) {
         return false;
@@ -1511,6 +1918,176 @@ mod tests {
         }
         n.appearance = appearance.into();
         n
+    }
+
+    /// A Transform's copies take one check and more parts for more copies, a stroke, finer dashes,
+    /// larger arrowheads or more members. An object that needs more than is left takes nothing.
+    #[test]
+    fn copies_take_what_they_paint_from_the_checks() {
+        let stroke = || StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+        let dashed = |entry: f64| {
+            let dash = vectorcraft_doc::Dash { pattern: vec![entry, entry], offset: 0.0, align_corners: false };
+            StrokeLayer { dash: Some(dash), ..stroke() }
+        };
+        let headed = |anchors: usize| {
+            let mut bp = BezPath::new();
+            bp.move_to((0.0, 0.0));
+            (1..anchors).for_each(|i| bp.line_to((4.0 * i as f64 / anchors as f64, (i % 2) as f64)));
+            let head = vectorcraft_doc::CustomArrowhead::new("Head".into(), PathData::from_bezpath(&bp));
+            StrokeLayer { end_arrow: Some(Arrowhead::Custom(Arc::new(head))), ..stroke() }
+        };
+        let copying = |copies: u64, stroke: Option<StrokeLayer>| {
+            let mut n = square_node(1, Some(1.0));
+            let mut appearance = (*n.appearance).clone();
+            appearance.items.extend(stroke.map(AppearanceItem::Stroke));
+            appearance.effects = vec![Effect { id: "distort.transform".into(), params: serde_json::json!({"copies": copies}), visible: true }];
+            n.appearance = appearance.into();
+            n
+        };
+        let parts = |n: &Node| {
+            let mut checks = CopyChecks::ALL;
+            assert!(checks.take(n, &n.appearance), "{n:?}");
+            assert_eq!(checks.objects, CopyChecks::ALL.objects - 1);
+            CopyChecks::ALL.parts - checks.parts
+        };
+        let one = parts(&copying(1, None));
+        assert!(one > 0);
+        assert!(parts(&copying(2, None)) > one);
+        let stroked = parts(&copying(1, Some(stroke())));
+        assert!(stroked > one);
+        assert!(parts(&copying(1, Some(StrokeLayer { align: StrokeAlign::Inside, ..stroke() }))) > stroked);
+        let coarse = parts(&copying(1, Some(dashed(4.0))));
+        assert!(coarse > stroked);
+        assert!(parts(&copying(1, Some(dashed(1.0)))) > coarse);
+        let small = parts(&copying(1, Some(headed(10))));
+        assert!(small > stroked);
+        assert!(parts(&copying(1, Some(headed(1000)))) > small);
+        // A group's members paint with their own appearances, under the group's effect.
+        let mut group = Node::group(NodeId(5), vec![Arc::new(square_node(2, Some(1.0))), Arc::new(square_node(3, Some(1.0)))]);
+        group.appearance = Appearance { effects: copying(1, None).appearance.effects.clone(), ..Appearance::default() }.into();
+        assert!(parts(&group) > one);
+        // A brushed stroke, which the comparison would draw without its brush, never fits.
+        let brushed = StrokeLayer { brush: Some("Brush".into()), ..stroke() };
+        for heavy in [copying(1000, Some(dashed(0.08))), copying(1000, Some(headed(4000))), copying(1, Some(brushed))] {
+            let mut checks = CopyChecks::ALL;
+            assert!(!checks.take(&heavy, &heavy.appearance));
+            assert_eq!(checks, CopyChecks::ALL);
+        }
+        let light = copying(1, None);
+        assert!(!CopyChecks::default().take(&light, &light.appearance));
+    }
+
+    /// Dashes aligned to corners fit their whole pattern at least once between two corners, however
+    /// long it is, so a long pattern on many short runs counts for as many entries as it draws.
+    #[test]
+    fn dashes_aligned_to_corners_count_every_run() {
+        let mut bp = BezPath::new();
+        bp.move_to((0.0, 0.0));
+        (1..900).for_each(|i| bp.line_to((i as f64, (i % 2) as f64)));
+        let path = PathData::from_bezpath(&bp);
+        let pattern = [10_000.0, 10_000.0];
+        assert!(dash_entries(&path, &pattern, true) >= 2 * 899);
+        assert!(dash_entries(&path, &pattern, false) < 2 * 899);
+        let mut n = square_node(1, None);
+        n.kind = NodeKind::Path { path, rule: Default::default(), live: None, clipping: false, guide: false };
+        let zigzag = |align_corners: bool| {
+            let dash = vectorcraft_doc::Dash { pattern: pattern.to_vec(), offset: 0.0, align_corners };
+            let stroke = StrokeLayer { dash: Some(dash), ..StrokeLayer::new(Paint::solid(Color::BLACK), 1.0) };
+            let effects = vec![Effect { id: "distort.transform".into(), params: serde_json::json!({"copies": 1000}), visible: true }];
+            Appearance { items: vec![AppearanceItem::Stroke(stroke)], effects, ..Appearance::default() }
+        };
+        for aligned in [false, true] {
+            let mut checks = CopyChecks::ALL;
+            assert_eq!(checks.take(&n, &zigzag(aligned)), !aligned, "aligned {aligned}");
+        }
+    }
+
+    /// An object to be written counts its dash list as the file holds it: a list that repeats a
+    /// shorter one as the shorter one. A file's own list counts as long as it is.
+    #[test]
+    fn a_written_dash_list_counts_as_it_is_written() {
+        let dashed = |entries: usize| {
+            let dash = vectorcraft_doc::Dash { pattern: vec![1.0; entries], offset: 0.0, align_corners: false };
+            let stroke = StrokeLayer { dash: Some(dash), ..StrokeLayer::new(Paint::solid(Color::BLACK), 1.0) };
+            let mut n = square_node(1, None);
+            let effects = vec![Effect { id: "distort.transform".into(), params: serde_json::json!({"copies": 1}), visible: true }];
+            n.appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke)], effects, ..Appearance::default() }.into();
+            n
+        };
+        let (short, long) = (dashed(2), dashed(60_000));
+        let mut read = CopyChecks::ALL;
+        assert!(read.take(&short, &short.appearance));
+        // Both are written as one entry, which draws as the short list does.
+        assert_eq!(CopyChecks::ALL.after_written(&short), CopyChecks::ALL.after_written(&long));
+        assert_eq!(CopyChecks::ALL.after_written(&short), Some(read));
+        let mut read = CopyChecks::ALL;
+        assert!(read.take(&long, &long.appearance));
+        assert!(CopyChecks::ALL.less(read).parts > 60_000);
+        // The object is drawn with the list that was counted, in a group too.
+        let mut group = Node::group(NodeId(5), vec![Arc::new(long.clone())]);
+        write_dashes(&mut group);
+        let member = &group.children().unwrap()[0];
+        let drawn = |n: &Node| n.appearance.stroke().unwrap().dash.as_ref().unwrap().pattern.clone();
+        assert_eq!(drawn(member), [1.0]);
+        let mut read = CopyChecks::ALL;
+        assert!(read.take(member, &member.appearance));
+        assert_eq!(CopyChecks::ALL.after_written(&long), Some(read));
+    }
+
+    /// The number of copies is read from a whole or a decimal number, as the effect draws it. A
+    /// hidden Transform has none; one with Transform Objects off keeps its number, so that it is
+    /// compared with its look. A second Transform copies the copies of the first.
+    #[test]
+    fn copies_are_those_of_the_visible_transform() {
+        let made = |params: serde_json::Value, visible: bool| {
+            copies(&Appearance { effects: vec![Effect { id: "distort.transform".into(), params, visible }], ..Appearance::default() })
+        };
+        assert_eq!(made(serde_json::json!({"copies": 2}), true), 2);
+        assert_eq!(made(serde_json::json!({"copies": 2.0}), true), 2);
+        assert_eq!(made(serde_json::json!({"copies": 2}), false), 0);
+        assert_eq!(made(serde_json::json!({"copies": 2, "objects": false}), true), 2);
+        assert_eq!(made(serde_json::json!({}), true), 0);
+        let twice = Effect { id: "distort.transform".into(), params: serde_json::json!({"copies": 2}), visible: true };
+        assert_eq!(copies(&Appearance { effects: vec![twice.clone(), twice], ..Appearance::default() }) + 1, 3 * 3);
+    }
+
+    /// Copies that shrink or lie almost over each other add little ink, and one of them that the look
+    /// doesn't draw still keeps the object from drawing as the look.
+    #[test]
+    fn a_faint_missing_copy_is_seen() {
+        let shared = Shared { patterns: &[], images: &BTreeMap::new() };
+        let with = |copies: u64, params: &serde_json::Value| {
+            let mut n = square_node(1, Some(1.0));
+            let mut params = params.clone();
+            params["copies"] = copies.into();
+            n.appearance.effects = vec![Effect { id: "distort.transform".into(), params, visible: true }];
+            n
+        };
+        let alike = |live: &Node, look: &Node, copies: usize| copied_alike(live, look, copies, None, NodeId(999), &shared);
+        for params in [serde_json::json!({"scaleH": 50.0, "scaleV": 50.0, "moveH": 50.0}), serde_json::json!({"moveH": 1.0})] {
+            let live = with(3, &params);
+            assert!(alike(&live, &live, 3), "{params}");
+            assert!(!alike(&live, &with(2, &params), 3), "{params}");
+        }
+        // A last copy too small to show can't be told from none, so no look draws alike.
+        let shrinking = serde_json::json!({"scaleH": 1.0, "scaleV": 1.0, "moveH": 50.0});
+        let live = with(3, &shrinking);
+        for look in [&live, &with(2, &shrinking)] {
+            assert!(!alike(&live, look, 3));
+        }
+        // So with one copy, which is told apart from the object alone: a larger one under it shows.
+        let tiny = with(1, &serde_json::json!({"scaleH": 0.01, "scaleV": 0.01, "moveH": 50.0}));
+        for look in [&tiny, &square_node(1, Some(1.0))] {
+            assert!(!alike(&tiny, look, 1));
+        }
+        let larger = with(1, &serde_json::json!({"scaleH": 150.0, "scaleV": 150.0}));
+        assert!(alike(&larger, &larger, 1));
+        assert!(!alike(&larger, &square_node(1, Some(1.0)), 1));
+        // Copies of what paints nothing paint nothing.
+        let mut unpainted = with(3, &serde_json::json!({"moveH": 50.0}));
+        unpainted.appearance.items.clear();
+        assert!(alike(&unpainted, &square_node(2, None), 3));
+        assert!(!alike(&unpainted, &square_node(2, Some(1.0)), 3));
     }
 
     /// Two objects with no paint draw alike; two that paint too faintly to ink a pixel (an alpha of
@@ -1733,6 +2310,31 @@ mod tests {
                 let text = type_node(1, CharStyle::default());
                 assert_eq!(dashed_stroke(&text, &appearance).is_some(), compared, "{on_stroke} {strokes}");
             }
+        }
+    }
+
+    /// A stroke with aligned dashes is weighed where the object draws it: a shadow 40 pt to the right
+    /// before a Transform to 50 % moves the reference point of the square (10..50) to (50, 30), and
+    /// it stays there without the shadow.
+    #[test]
+    fn dashes_are_weighed_about_the_reference_point_that_a_shadow_moves() {
+        let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+        let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 4.0);
+        stroke.dash = Some(aligned(vec![8.0, 6.0]));
+        let mut appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Appearance::default() };
+        appearance.effects = vec![
+            effect("stylize.dropShadow", serde_json::json!({"x": 40, "y": 0, "blur": 0})),
+            effect("distort.transform", serde_json::json!({"scaleH": 50, "scaleV": 50})),
+        ];
+        let weighed = dashed_stroke(&square_node(1, None), &appearance).unwrap();
+        for n in [&weighed.with, &weighed.without] {
+            assert_eq!(n.appearance.effects.len(), 1, "the Transform alone");
+            let path = n.path_data().unwrap();
+            let ctx = vectorcraft_effects::GeomContext::of(n);
+            let (made, _) = vectorcraft_effects::apply_geometry_carrying(&n.appearance.effects, path, path.bounds().unwrap(), &ctx);
+            let (at, want) = (made.bounds().unwrap(), Rect::new(30.0, 20.0, 50.0, 40.0));
+            let off = [at.x0 - want.x0, at.y0 - want.y0, at.x1 - want.x1, at.y1 - want.y1];
+            assert!(off.iter().all(|d| d.abs() < 1e-6), "{at:?}, not {want:?}");
         }
     }
 

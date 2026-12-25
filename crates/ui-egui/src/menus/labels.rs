@@ -308,9 +308,10 @@ pub(super) fn spelling_item_label(id: &str, p: &Value) -> Option<String> {
 }
 
 /// The shortcut a menu item shows: its command's (items without params), a panel's for the
-/// Window menu's `window.panel {panel}` items, an effect's for the Effect menu's items, or a filter
-/// plug-in's for Object › Plug-ins' `plugin.dialog {id}` items. Settings' first page shows
-/// Preferences' shortcut.
+/// Window menu's `window.panel {panel}` items, an effect's for the Effect menu's items, a filter
+/// plug-in's for Object › Plug-ins' `plugin.dialog {id}` items, or its own for an item whose params
+/// have a row in Keyboard Shortcuts ([`crate::shortcut_editor::has_item_row`]), as Type › Change
+/// Case's items have. Settings' first page shows Preferences' shortcut.
 pub fn item_shortcut(app: &VectorcraftApp, id: &str, p: &Value) -> Option<Chord> {
     item_shortcut_in(&command_shortcuts(app), id, p)
 }
@@ -329,9 +330,17 @@ pub(crate) fn item_shortcut_in(chord: &dyn Fn(&CommandRef) -> Option<Chord>, id:
         ("artboard.cut", _) => "edit.cut".to_string(),
         ("artboard.copy", _) => "edit.copy".to_string(),
         _ if p.is_null() => id.to_string(),
+        // An item whose params have a row of their own has that row's shortcut (#14628).
+        _ if crate::shortcut_editor::has_item_row(id, p) => return chord(&CommandRef::with_params(id, p.clone())),
         _ => return None,
     };
     chord(&crate::keymap::command_of(&key))
+}
+
+/// The shortcut the lists of menu items give the item that runs `id` with `p`: [`item_shortcut_in`], or the plain
+/// command's for an item whose params have no row of their own in Keyboard Shortcuts.
+pub(crate) fn listed_shortcut_in(chord: &dyn Fn(&CommandRef) -> Option<Chord>, id: &str, p: &Value) -> Option<Chord> {
+    item_shortcut_in(chord, id, p).or_else(|| if crate::shortcut_editor::has_item_row(id, p) { None } else { chord(&crate::keymap::command_of(id)) })
 }
 
 /// Labels only the canvas context menu ([`context_items`]) shows, so the catalog tests can insist
@@ -340,6 +349,7 @@ pub const CONTEXT_LABELS: &[&str] = &[
     "Ignore All",
     "Add to Dictionary",
     "No Suggestions",
+    "Add to Library",
     "Isolate Selected Group",
     "Isolate Selected Path",
     "Exit Isolation Mode",
