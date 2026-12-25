@@ -840,6 +840,61 @@ fn a_package_leaves_an_open_save_panel_alone() {
     assert!(!std::path::Path::new(&out).join("card Folder").exists());
 }
 
+/// While an export of the document is written, an open save panel refuses the package at once, before the SVG Source
+/// draft is applied: nothing is queued.
+#[test]
+fn an_open_save_panel_refuses_a_package_before_the_draft_is_applied() {
+    let dir = Folder::new("open-panel-queued");
+    let gate = Gate::default();
+    let (mut app, files) = saved_with_worker(&dir, &gate);
+    let picker = crate::tests::picks::scripted(&mut app);
+    let ctx = app.ui_ctx.clone().unwrap();
+    let svg = dir.path("first.svg");
+    app.run("path.create", json!({"d": "M10 10 L50 10"})).unwrap();
+    package_dialog(&mut app, &dir.path("out"));
+    app.run("file.saveAs", json!({})).unwrap();
+    crate::io::export(&mut app, Some("svg"), Some(svg.clone()), &json!({})).unwrap();
+    crate::panels::svg_source::stage_draft_for_test(&mut app, |source| source.replace("L50 10", "L70 10"));
+    let state = |app: &VectorcraftApp| app.session.active().map(|st| (st.uid, st.revision)).unwrap();
+    let asked = state(&app);
+    assert_eq!(reply(&mut app).unwrap_err(), crate::file_asks::busy());
+    assert_eq!(state(&app), asked, "the document is as it was");
+    assert!(app.ui.svg_source_editor.pending_for(asked.0), "the draft is not applied");
+    assert!(!app.background.queued_for(asked.0), "nothing is queued");
+    close_all(&app);
+    picker.cancel();
+    crate::tests::picks::poll(&mut app, &ctx);
+    gate.open();
+    background::wait_all(&mut app);
+    assert_eq!(written(&files), [svg], "only the export");
+}
+
+/// While a package waits for the document's save, a second one is refused before the SVG Source draft is applied. The
+/// first one is written.
+#[test]
+fn a_second_package_is_refused_before_the_draft_is_applied() {
+    let dir = Folder::new("second-draft");
+    let mut app = saved(&dir);
+    let out = dir.path("out");
+    let later = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(4_000_000_000);
+    std::fs::File::options().write(true).open(dir.path("card.vectorcraft")).unwrap().set_modified(later).unwrap();
+    app.run("path.create", json!({"d": "M10 10 L50 10"})).unwrap();
+    package_dialog(&mut app, &out);
+    app.saves.hold_answers = true;
+    assert!(press_ok(&mut app), "OK closes the dialog");
+    crate::panels::svg_source::stage_draft_for_test(&mut app, |source| source.replace("L50 10", "L70 10"));
+    let state = |app: &VectorcraftApp| app.session.active().map(|st| (st.uid, st.revision)).unwrap();
+    let asked = state(&app);
+    package_dialog(&mut app, &out);
+    assert_eq!(reply(&mut app).unwrap_err(), craft::dialogs::save::SAVE_IN_PROGRESS.english);
+    assert_eq!(state(&app), asked, "the document is as it was");
+    assert!(app.ui.svg_source_editor.pending_for(asked.0), "the draft is not applied");
+    close_all(&app);
+    crate::io::save::wait_for_checks(&mut app);
+    background::wait_all(&mut app);
+    assert!(std::path::Path::new(&out).join("card Folder/card.vectorcraft").is_file(), "{}", app.ui.status);
+}
+
 /// While the picked file is written from the queue, a Save a Copy panel that opens and is canceled does not end the
 /// save that the package follows.
 #[test]

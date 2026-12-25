@@ -590,13 +590,21 @@ fn terminate(app: &mut VectorcraftApp, uid: u64, r: Result<Value, String>) {
 pub(crate) fn follow(app: &mut VectorcraftApp, uid: u64, f: impl FnOnce(&mut VectorcraftApp, Result<Value, String>) + 'static) -> Result<(), String> {
     let (scope, automated) = (ScopeHandle::capture(), app.automation_asked());
     let after_reply = automated && !app.file_asks.automated() && app.dialog_work.after_reply();
-    if !flow_asks(app, uid) || app.saves.follows.contains_key(&uid) {
-        return Err(SAVE_IN_PROGRESS.english.into());
-    }
+    may_follow(app, uid)?;
     let f = Box::new(move |app: &mut VectorcraftApp, r| {
         app.after_reply(after_reply, |app| file_asks::as_answered(app, scope, automated && !after_reply, |app| f(app, r)));
     });
     app.saves.follows.insert(uid, Follow { then: f, queued: false });
+    Ok(())
+}
+
+/// The error [`follow`] gives when no save of document `uid` is under way or something follows it already, for a caller
+/// that changes the document before it follows the save.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn may_follow(app: &VectorcraftApp, uid: u64) -> Result<(), String> {
+    if !flow_asks(app, uid) || app.saves.follows.contains_key(&uid) {
+        return Err(SAVE_IN_PROGRESS.english.into());
+    }
     Ok(())
 }
 
@@ -623,6 +631,12 @@ pub(super) fn drop_follows(app: &mut VectorcraftApp) -> usize {
 /// The web's saves compare no file, so nothing follows one.
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn follow(_: &mut VectorcraftApp, _: u64, _: impl FnOnce(&mut VectorcraftApp, Result<Value, String>) + 'static) -> Result<(), String> {
+    Ok(())
+}
+
+/// The web's saves compare no file, so nothing follows one.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn may_follow(_: &VectorcraftApp, _: u64) -> Result<(), String> {
     Ok(())
 }
 
