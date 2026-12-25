@@ -88,6 +88,10 @@ pub(crate) struct Exporter<'a> {
     /// While the pieces of a mesh-warped image are written: the size its pixels are resampled for
     /// ([`Exporter::warp_image_size`]).
     warp_size: Option<images::SharedSize>,
+    /// The placement of the pattern tile (written as an instance or as the cell of a tiling pattern)
+    /// and of the linked file being written, which places the art in it: images are resampled,
+    /// distorted images are cut and strokes are outlined for their size under it.
+    tile_placement: craft_geom::Affine,
     /// Brush definitions resolved as they are used.
     brushes: vectorcraft_brush::BrushLookup,
     /// Separates brush colors after evaluating the stroke, outside opacity masks.
@@ -192,7 +196,7 @@ pub(crate) struct Exporter<'a> {
     /// Inline graphics being drawn inside inline graphics (text in a symbol shown inline in
     /// text…): deeper ones are left out.
     inline_depth: u32,
-    /// Tiling patterns being drawn inside tiling patterns ([`Self::tiling`]).
+    /// Pattern tiles being drawn inside pattern tiles ([`Self::tile_instances`]).
     pattern_depth: u32,
     /// Keys of the images left out because the writer couldn't decode them
     /// ([`leaving_out_undecodable`]).
