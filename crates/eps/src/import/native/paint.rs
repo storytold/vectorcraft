@@ -2,6 +2,7 @@
 //! is a text object's only where that can draw each of its letters as the page does.
 
 use super::{Affine, Arc, Node, NodeKind, PageLine, Point, Rect, ligature_letters, steps};
+use crate::import::graphics::STROKED_FILL;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use vectorcraft_doc::TextObject;
@@ -226,7 +227,9 @@ fn outline_letters(o: &[Arc<Node>], letters: &mut [Letter], spans: &[Range<usize
             spreads.extend(Spread::of(piece, t, letters, span.clone()));
         }
     }
-    for art in (0..o.len()).filter(|&i| !matches!(o[i].kind, NodeKind::Text(_))) {
+    // The fill of outlines whose stroke is the node after it is no stroke of its own.
+    let is_stroke = |n: &Node| !matches!(n.kind, NodeKind::Text(_)) && n.name.as_deref() != Some(STROKED_FILL);
+    for art in (0..o.len()).filter(|&i| is_stroke(&o[i])) {
         // The pieces before the art, the last first, and those after it.
         let before = spreads.partition_point(|s| s.piece < art);
         let mut taken: BTreeSet<Taken> = BTreeSet::new();

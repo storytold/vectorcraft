@@ -16,11 +16,12 @@
 //!
 //! Other lines stay objects of their own.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::shapes;
-use kurbo::{Affine, Join, Point, Rect, Shape, Stroke, StrokeOpts};
+use kurbo::{Affine, BezPath, Join, Point, Rect, Shape, Stroke, StrokeOpts};
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, CharStyle, FileFont, FileFonts, FillLayer, Justify, Knockout, LineJoin, Node, NodeId, NodeKind, StrokeLayer,
@@ -28,6 +29,7 @@ use vectorcraft_doc::{
 };
 use vectorcraft_text::{PositionedGlyph, TextLayout};
 
+use crate::import::OutlinedLines;
 use crate::import_text::{LineFacts, OutlineArea, median, outlines_glyph};
 
 /// Which page each imported object is on, and which are clipped to it.
@@ -47,22 +49,23 @@ impl PageArt {
 }
 
 /// Rebuild the type among `nodes` (and in their groups) from what its lines tell (`lines`), each
-/// page's apart: a layer holds the art of every page.
-pub(crate) fn rebuild(nodes: &mut Vec<Arc<Node>>, lines: &HashMap<NodeId, LineFacts>, pages: &PageArt) {
-    if !lines.is_empty() {
-        rebuild_in(nodes, lines, pages, false);
+/// page's apart: a layer holds the art of every page. `outlined`: the paths that are outlines of
+/// strokes.
+pub(crate) fn rebuild(nodes: &mut Vec<Arc<Node>>, lines: &HashMap<NodeId, LineFacts>, pages: &PageArt, outlined: &OutlinedLines) {
+    if !lines.is_empty() || !outlined.is_empty() {
+        rebuild_in(nodes, lines, pages, outlined, false);
     }
 }
 
 /// [`rebuild`] for nodes that knock each other out (`knockout`: they are in a knockout group) or
 /// not.
-fn rebuild_in(nodes: &mut Vec<Arc<Node>>, lines: &HashMap<NodeId, LineFacts>, pages: &PageArt, knockout: bool) {
+fn rebuild_in(nodes: &mut Vec<Arc<Node>>, lines: &HashMap<NodeId, LineFacts>, pages: &PageArt, outlined: &OutlinedLines, knockout: bool) {
     for n in nodes.iter_mut() {
         let inside = n.knockout.resolve(knockout);
         if n.children().is_some_and(|c| !c.is_empty())
             && let Some(children) = Arc::make_mut(n).children_mut()
         {
-            rebuild_in(children, lines, pages, inside);
+            rebuild_in(children, lines, pages, outlined, inside);
         }
     }
     let mut rest = std::mem::take(nodes).into_iter().peekable();
@@ -72,17 +75,26 @@ fn rebuild_in(nodes: &mut Vec<Arc<Node>>, lines: &HashMap<NodeId, LineFacts>, pa
         while let Some(n) = rest.next_if(|n| pages.page(n.id) == page) {
             art.push(n);
         }
-        rebuild_page(&mut art, lines, &pages.clips, knockout);
+        rebuild_page(&mut art, lines, &pages.clips, outlined, knockout);
         nodes.append(&mut art);
     }
 }
 
 /// [`rebuild_in`] for `nodes` of one page, their groups rebuilt.
-fn rebuild_page(nodes: &mut Vec<Arc<Node>>, lines: &HashMap<NodeId, LineFacts>, page_clips: &HashSet<NodeId>, knockout: bool) {
+fn rebuild_page(
+    nodes: &mut Vec<Arc<Node>>,
+    lines: &HashMap<NodeId, LineFacts>,
+    page_clips: &HashSet<NodeId>,
+    outlined: &OutlinedLines,
+    knockout: bool,
+) {
     // Near the page's edge type can lie within the page while its stroke or its next line reaches
     // past it, or each has a clip of its own: they are matched without their clips.
     let mut clips = PageClips::lift(nodes, page_clips);
-    join_strokes(nodes, lines, knockout, &mut clips);
+    join_strokes(nodes, lines, outlined, knockout, &mut clips);
+    // The lines that paint nothing were kept for the type to find. Without bounds they reach past
+    // no page, so none has a clip.
+    nodes.retain(|n| !outlined.contains_key(&n.id) || n.geometric_bounds().is_some());
     // In a knockout group the stroked type hides the fill below it, which a stroke of the same
     // object lets show through.
     if !knockout {
@@ -131,21 +143,37 @@ impl PageClips {
     }
 }
 
+/// The path the line `n` goes along and its stroke, when `n` is nothing else (no fill, mask or
+/// blending, fully opaque). Type has a stroke of one weight: a line drawn as its own outline
+/// (`outlined`) has the stroke of its mean weight.
+fn line_of<'a>(n: &Node, outlined: &'a OutlinedLines) -> Option<(Cow<'a, BezPath>, StrokeLayer)> {
+    let NodeKind::Path { path, clipping: false, guide: false, live: None, .. } = &n.kind else { return None };
+    if n.extras().mask.is_some() || n.opacity < 0.999 || n.blend != BlendMode::Normal {
+        return None;
+    }
+    match (outlined.get(&n.id), n.appearance.items.as_slice()) {
+        // The paint is where the outline is now: a page moved after it was read takes its
+        // gradients along. So is its overprint, which goes where the page's can't be read.
+        (Some((along, st)), [AppearanceItem::Fill(f)]) => {
+            Some((Cow::Borrowed(along), StrokeLayer { paint: f.paint.clone(), overprint: f.overprint, ..st.clone() }))
+        }
+        (None, [AppearanceItem::Stroke(st)]) => Some((Cow::Owned(path.to_bezpath()), st.clone())),
+        _ => None,
+    }
+}
+
 /// The stroke paths `nodes` draw when they are the outlines of the glyphs whose ink boxes are
-/// `ink` and areas `areas`, stroked one by one alike (no fill, mask or blending, fully opaque).
-fn outline_stroke(nodes: &[Arc<Node>], ink: &[Rect], areas: &[OutlineArea]) -> Option<AppearanceItem> {
-    let first = nodes.first()?;
-    let [stroke @ AppearanceItem::Stroke(_)] = first.appearance.items.as_slice() else { return None };
+/// `ink` and areas `areas`, stroked one by one alike ([`line_of`]).
+fn outline_stroke(nodes: &[Arc<Node>], ink: &[Rect], areas: &[OutlineArea], outlined: &OutlinedLines) -> Option<AppearanceItem> {
+    let (_, stroke) = line_of(nodes.first()?, outlined)?;
+    // An outline is filled with the paint as strokes draw it.
+    let drawn = |st: &StrokeLayer| StrokeLayer { paint: st.paint.stroke_as_fill(), ..st.clone() };
+    let first = drawn(&stroke);
     let on_glyph = |n: &Node, ink: Rect, area: &OutlineArea| {
-        let NodeKind::Path { path, clipping: false, guide: false, live: None, .. } = &n.kind else { return false };
-        n.appearance == first.appearance
-            && n.extras().mask.is_none()
-            && n.opacity >= 0.999
-            && n.blend == BlendMode::Normal
-            && outlines_glyph(&path.to_bezpath(), ink, area)
+        line_of(n, outlined).is_some_and(|(along, st)| drawn(&st) == first && outlines_glyph(&along, ink, area))
     };
     let one_each = nodes.len() == ink.len() && ink.len() == areas.len();
-    (one_each && nodes.iter().zip(ink.iter().zip(areas)).all(|(n, (ink, area))| on_glyph(n, *ink, area))).then(|| stroke.clone())
+    (one_each && nodes.iter().zip(ink.iter().zip(areas)).all(|(n, (ink, area))| on_glyph(n, *ink, area))).then_some(AppearanceItem::Stroke(stroke))
 }
 
 /// Each type object among `nodes` whose glyphs' outlines are stroked by the paths right after it
@@ -154,7 +182,7 @@ fn outline_stroke(nodes: &[Arc<Node>], ink: &[Rect], areas: &[OutlineArea]) -> O
 /// ([`with_own_fill`]). The paths stay where it can't, where the type is blended or masked, and in
 /// a `knockout` group where the type or the stroke is see-through. A path's clip to the page
 /// (`clips`) goes to the type.
-fn join_strokes(nodes: &mut Vec<Arc<Node>>, lines: &HashMap<NodeId, LineFacts>, knockout: bool, clips: &mut PageClips) {
+fn join_strokes(nodes: &mut Vec<Arc<Node>>, lines: &HashMap<NodeId, LineFacts>, outlined: &OutlinedLines, knockout: bool, clips: &mut PageClips) {
     let mut i = 0;
     while i < nodes.len() {
         let (ink, areas) = nodes
@@ -167,7 +195,8 @@ fn join_strokes(nodes: &mut Vec<Arc<Node>>, lines: &HashMap<NodeId, LineFacts>, 
         if k > 0 {
             let faded = nodes.get(i).is_some_and(|n| n.opacity < OPAQUE);
             let own = |n: &Arc<Node>| if faded { with_own_fill(n).map(Arc::new) } else { Some(n.clone()) };
-            let stroke_of = |paths: &[Arc<Node>]| outline_stroke(paths, ink, areas).filter(|s| !knockout || (!faded && s.opacity() >= OPAQUE));
+            let stroke_of =
+                |paths: &[Arc<Node>]| outline_stroke(paths, ink, areas, outlined).filter(|s| !knockout || (!faded && s.opacity() >= OPAQUE));
             if let Some(stroke) = nodes.get(i + 1..i + 1 + k).and_then(stroke_of) {
                 if let Some(mut t) = nodes.get(i).and_then(own) {
                     Arc::make_mut(&mut t).appearance.items.push(stroke);
