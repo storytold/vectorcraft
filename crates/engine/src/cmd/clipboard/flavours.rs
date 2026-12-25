@@ -745,7 +745,10 @@ impl std::fmt::Debug for ImportedImage {
 /// stores as PNG are decoded and encoded here, and Color Settings' policies apply through the color
 /// settings of the document in front ([`fileio::ImagePolicies`]).
 pub fn read_image(bytes: &[u8]) -> Result<ImageRead> {
-    let image = fileio::raster_image(bytes).map_err(|e| bad("clipboard.importImage", e.to_string()))?;
+    let image = fileio::raster_image(bytes).map_err(|e| match e {
+        EngineError::Cancelled => e,
+        e => bad("clipboard.importImage", e.to_string()),
+    })?;
     let policies = fileio::ImagePolicies::with(vectorcraft_color::cms::active());
     let (mut img, note) = policies.embedded(image.clone())?;
     img.blob = links::readable_and_kept(img.blob, links::kept_unread(bytes), false).map_err(|e| bad("clipboard.importImage", e.to_string()))?;
