@@ -2025,7 +2025,9 @@ fn xmp_open(host: &Host, a: &[Data]) -> Result<Data, HostError> {
     let number = |n: usize| Data::Number(n as f64);
     let (packet, offset, length, writeable, char_form) = if sidecar {
         let Some((text, form)) = sidecar_text(&bytes) else { return Ok(error(UNDECODABLE)) };
-        (Data::String(text), 0, bytes.len(), true, form)
+        // A sidecar without a packet wrapper has no mark that makes it read only.
+        let writeable = vectorcraft_js::find_xmp_packet(text.as_bytes()).is_none_or(|span| span.writeable);
+        (Data::String(text), 0, bytes.len(), writeable, form)
     } else {
         match vectorcraft_js::find_xmp_packet(&bytes) {
             Some(span) => match bytes.get(span.start..span.end).map(std::str::from_utf8) {
@@ -2065,7 +2067,8 @@ fn xmp_utf8_packet(text: &str) -> Result<Vec<u8>, &'static str> {
 /// fails and leaves the file as it is. Open objects of the file hold the new bytes.
 /// The writer omits a leading XML declaration.
 /// On Unix, the destination folder is flushed after writing. A folder flush failure returns an
-/// error after the written path is recorded and open readers receive the replacement packet.
+/// error after the written path is recorded and open readers receive the replacement packet. A
+/// folder that does not answer in time is not an error (`vectorcraft_format::sync_parent`).
 fn xmp_write(host: &Host, a: &[Data]) -> Result<Data, HostError> {
     let path = arg_text(a, 0);
     let packet = match xmp_utf8_packet(&arg_text(a, 1)) {

@@ -1473,7 +1473,7 @@ impl<'a> Scene<'a> {
     fn text(&mut self, n: &Node, t: &TextObject) {
         let outline = self.o.preserve == Preserve::Appearance || self.o.outline_text || matches!(t.kind, TextKind::OnPath { .. });
         if outline {
-            if let Some(o) = vectorcraft_effects::outline_text(n) {
+            if let Some(o) = vectorcraft_effects::outline_text_with_graphics(self.doc, n) {
                 self.node(&o, true);
             }
             return;
@@ -1681,7 +1681,7 @@ impl<'a> Scene<'a> {
         .map_err(|e| format!("an image could not be written: {e}"))?;
         // A CMYK image's pixels depend on the profile too, so its file is named after what is
         // written: drawings with different profiles in one folder don't replace each other's.
-        let name = if converted { vectorcraft_doc::links::hash_bytes(&bytes) } else { blob.content_key() };
+        let name = if converted { format!("cmyk-{}", vectorcraft_doc::links::hash_bytes(&bytes)) } else { blob.content_key() };
         Ok((DxfImage { name: format!("{name}.{}", self.o.raster.extension()), bytes }, size))
     }
 }

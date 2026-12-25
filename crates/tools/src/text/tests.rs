@@ -1606,6 +1606,109 @@ fn a_click_in_an_area_frame_below_its_text_edits_it() {
     assert_eq!(tool.editing, Some(id));
 }
 
+/// Laid-out area type "HHH" in a 200 × 100 frame at (100, 200), its first baseline on the frame's
+/// top edge and its letters above it → the type and the box of its letters in the document.
+fn letters_above_their_frame(style: CharStyle) -> (TextObject, Rect) {
+    let mut t = TextObject::point(Point::new(100.0, 200.0), "HHH", style);
+    t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 100.0)) };
+    t.area.first_baseline = vectorcraft_text::FirstBaseline::Fixed;
+    t.area.first_baseline_min = 0.0;
+    let (lay, ink) = vectorcraft_text::layout_and_ink(FontDb::global(), &t);
+    t.cached_bounds = Some(lay.bounds);
+    t.cached_baselines = lay.baselines();
+    t.cached_ink = Some((lay.bounds, ink));
+    let letters = t.xf.transform_rect_bbox(ink.unwrap());
+    (t, letters)
+}
+
+/// While area type or type on a path is edited, a Shift-click on the stroke of a letter outside its
+/// frame or laid-out line extends the selection, as one on the letter does, and does not start the
+/// edit again.
+#[test]
+fn a_shift_click_on_a_stroke_outside_the_type_extends_the_selection() {
+    let black = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+    let style = CharStyle { size: 40.0, stroke: black, stroke_width: 60.0, ..Default::default() };
+    let (area, _) = letters_above_their_frame(style);
+    let mut on_path = area.clone();
+    let line = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::ZERO, Point::new(200.0, 0.0)], false));
+    on_path.kind = TextKind::OnPath { path: line, start: 0.0, end: None };
+    for mut t in [area, on_path] {
+        let (lay, ink) = vectorcraft_text::layout_and_ink(FontDb::global(), &t);
+        t.cached_bounds = Some(lay.bounds);
+        t.cached_ink = Some((lay.bounds, ink));
+        let letters = t.xf.transform_rect_bbox(ink.unwrap());
+        let laid_out = t.xf.transform_rect_bbox(lay.bounds);
+        let mut d = Document::new(500.0, 500.0);
+        let id = d.alloc_id();
+        d.insert(Some(d.layers[0].id), 0, Node::new(id, NodeKind::Text(Box::new(t)))).unwrap();
+        let (sel, p) = (Selection::default(), paint());
+        let c = cx(&d, &sel, &p);
+        let mut tool = TypeTool::new("type");
+        click(&mut tool, &c, letters.x0 + 1.0, letters.center().y);
+        assert_eq!((tool.editing, tool.sel()), (Some(id), (0, 0)));
+
+        let on_stroke = letters.y0 - 25.0;
+        assert!(laid_out.y0 - on_stroke > c.tol(4.0), "setup: past the click tolerance of the line");
+        let mut shift = PointerEvent::new(PointerKind::Down, letters.x1 - 1.0, on_stroke);
+        shift.mods = SHIFT;
+        assert!(tool.pointer(&c, &shift).is_empty(), "the edit goes on");
+        assert_eq!((tool.editing, tool.sel()), (Some(id), (0, 3)));
+    }
+}
+
+/// A click on type that lies in front of the edited area type's letters outside their frame edits
+/// the type in front.
+#[test]
+fn type_in_front_of_letters_outside_the_frame_is_edited_by_a_click() {
+    let style = CharStyle { size: 40.0, ..Default::default() };
+    let (t, letters) = letters_above_their_frame(style);
+    let mut d = Document::new(500.0, 500.0);
+    let (back, front) = (d.alloc_id(), d.alloc_id());
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, Node::new(back, NodeKind::Text(Box::new(t)))).unwrap();
+    let small = TextObject::point(Point::new(letters.x1 - 15.0, letters.center().y + 3.0), "ab", CharStyle { size: 10.0, ..Default::default() });
+    d.insert(Some(layer), 1, Node::new(front, NodeKind::Text(Box::new(small)))).unwrap();
+    let (sel, p) = (Selection::default(), paint());
+    let c = cx(&d, &sel, &p);
+    let mut tool = TypeTool::new("type");
+    click(&mut tool, &c, letters.x0 + 1.0, letters.center().y);
+    assert_eq!(tool.editing, Some(back), "clear of the type in front");
+
+    click(&mut tool, &c, letters.x1 - 12.0, letters.center().y);
+    assert_eq!(tool.editing, Some(front));
+}
+
+/// Letters that stand out of area type's frame are clicked as those inside it: the selection tools
+/// pick the type there, the Type tool starts editing it, and while it is edited a click there moves
+/// the caret and a double-click selects the word. A click above the letters ends the editing.
+#[test]
+fn clicks_on_letters_outside_an_area_frame_reach_the_type() {
+    let (t, letters) = letters_above_their_frame(CharStyle { size: 40.0, ..Default::default() });
+    let mut d = Document::new(500.0, 500.0);
+    let id = d.alloc_id();
+    let (sel, p) = (Selection::default(), paint());
+    d.insert(Some(d.layers[0].id), 0, Node::new(id, NodeKind::Text(Box::new(t)))).unwrap();
+    let c = cx(&d, &sel, &p);
+    let y = letters.y0 + letters.height() * 0.25;
+    assert!(y + c.tol(4.0) < d.node(id).unwrap().geometric_bounds().unwrap().y0, "setup: the click is above the frame");
+
+    let hit = vectorcraft_doc::hit::hit_test(&d, Point::new(letters.center().x, y), c.selection_hit_options());
+    assert_eq!(hit.map(|h| h.leaf), Some(id), "selection tools");
+    let mut tool = TypeTool::new("type");
+    let acts = click(&mut tool, &c, letters.x0 + 1.0, y);
+    assert!(!creates(&acts), "{acts:?}");
+    assert_eq!((tool.editing, tool.sel()), (Some(id), (0, 0)), "the click starts editing at the first letter");
+
+    let acts = click(&mut tool, &c, letters.x1 - 1.0, y);
+    assert!(acts.is_empty(), "the edit goes on: {acts:?}");
+    assert_eq!((tool.editing, tool.sel()), (Some(id), (3, 3)), "after the last letter");
+    tool.pointer(&c, &PointerEvent::new(PointerKind::DoubleClick, letters.center().x, y));
+    assert_eq!(tool.sel(), (0, 3), "the word");
+
+    click(&mut tool, &c, letters.center().x, letters.y0 - 3.0 * c.tol(4.0));
+    assert_eq!(tool.editing, None, "above the letters");
+}
+
 /// While type is being edited, a click on blank canvas ends the editing and makes no new type;
 /// the Type tool stays, and the next click makes point type (#2871, #2854). The same holds when
 /// the editing began with a double-click from a selection tool.
@@ -1983,6 +2086,478 @@ fn text_mut(d: &mut Document, id: NodeId) -> &mut TextObject {
 }
 
 const OVERFLOWS: &str = "This text is far too long to fit in a frame of one hundred and twenty by forty points.";
+
+/// Where the in port and the out port of the first of [`area_frames`]' frames are.
+const IN_PORT: Point = Point::new(50.0, 50.0 + PORT_RISE_PX);
+const OUT_PORT: Point = Point::new(170.0, 90.0 - PORT_RISE_PX);
+/// A point of the empty canvas right of those frames.
+const EMPTY: Point = Point::new(300.0, 300.0);
+
+/// Is the pointer loaded with text over empty canvas?
+fn shows_loaded(tool: &TypeTool, c: &ToolContext) -> bool {
+    tool.cursor(c, EMPTY, Mods::default()) == Cursor::LoadedText
+}
+
+fn threads(params: Value) -> Vec<Action> {
+    vec![Action::Exec("text.thread.add".into(), params)]
+}
+
+/// With every Type tool, a click on either port of the type being edited keeps the typed text,
+/// ends the editing and loads the text; the next click on empty canvas, a click on a closed path
+/// or a drag threads it, before the frame from its in port, and starts no new type.
+#[test]
+fn a_click_on_a_port_ends_the_editing_and_loads_the_text() {
+    let (mut d, ids) = area_frames(&["Hi"]);
+    let id = ids[0];
+    let path = d.alloc_id();
+    let square = craft_geom::shapes::rectangle(Rect::new(300.0, 100.0, 400.0, 200.0));
+    d.insert(Some(d.layers[0].id), 0, Node::path(path, square, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let (mut sel, p) = (Selection::default(), paint());
+    sel.set([id]);
+    let c = cx(&d, &sel, &p);
+    for name in ["type", "verticalType", "areaType", "verticalAreaType", "typeOnPath", "verticalTypeOnPath"] {
+        for (port, before) in [(OUT_PORT, false), (IN_PORT, true)] {
+            let case = format!("{name}, in port {before}");
+            let thread = |mut params: Value| {
+                if before {
+                    params["before"] = json!(true);
+                }
+                threads(params)
+            };
+            let mut tool = TypeTool::new(name);
+            tool.start_editing(id, 0);
+            assert!(!tool.text_input(&c, "x").is_empty(), "{case}: typing");
+            assert_eq!(tool.pointer(&c, &PointerEvent::new(PointerKind::Down, port.x, port.y)), [Action::Commit], "{case}: the typing is kept");
+            assert!(tool.pointer(&c, &PointerEvent::new(PointerKind::Up, port.x, port.y)).is_empty(), "{case}");
+            assert_eq!(tool.editing, None, "{case}");
+            assert!(tool.busy() && !tool.wants_text() && !tool.edits_on_release(), "{case}");
+            assert!(shows_loaded(&tool, &c), "{case}");
+            assert_eq!(tool.cursor(&c, Point::new(350.0, 150.0), Mods::default()), Cursor::LoadedTextLink, "{case}: over the closed path");
+            assert_eq!(click(&mut tool, &c, EMPTY.x, EMPTY.y), thread(json!({"from": id.0, "at": [EMPTY.x, EMPTY.y]})), "{case}");
+            assert!(!tool.busy() && tool.editing.is_none() && !shows_loaded(&tool, &c), "{case}: the text is placed");
+
+            assert!(click(&mut tool, &c, port.x, port.y).is_empty(), "{case}: no edit to end");
+            assert_eq!(click(&mut tool, &c, 350.0, 150.0), thread(json!({"from": id.0, "to": path.0})), "{case}");
+
+            assert!(click(&mut tool, &c, port.x, port.y).is_empty(), "{case}");
+            tool.pointer(&c, &PointerEvent::new(PointerKind::Down, 200.0, 250.0));
+            tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, 260.0, 330.0));
+            assert!(tool.edits_on_release(), "{case}: the release threads the text");
+            assert!(tool.overlays(&c).contains(&Overlay::Marquee(Rect::new(200.0, 250.0, 260.0, 330.0))), "{case}: the new frame's outline");
+            assert_eq!(
+                tool.pointer(&c, &PointerEvent::new(PointerKind::Up, 260.0, 330.0)),
+                thread(json!({"from": id.0, "rect": [200.0, 250.0, 60.0, 80.0]})),
+                "{case}"
+            );
+        }
+    }
+}
+
+/// The ports of type on a path load its text with a Type tool too.
+#[test]
+fn a_click_on_the_out_port_of_type_on_a_path_loads_its_text() {
+    let (d, id) = crate::testutil::doc_with_path_type();
+    let (mut sel, p) = (Selection::default(), paint());
+    sel.set([id]);
+    let c = cx(&d, &sel, &p);
+    let port = port_centre(TypeTool::text(&c, id).unwrap(), Port::Out, 1.0).unwrap();
+    let mut tool = TypeTool::new("typeOnPath");
+    assert!(click(&mut tool, &c, port.x, port.y).is_empty());
+    assert!(shows_loaded(&tool, &c));
+    assert_eq!(click(&mut tool, &c, 30.0, 450.0), threads(json!({"from": id.0, "at": [30.0, 450.0]})));
+}
+
+/// Over a port of selected type the pointer is the arrow and no path is highlighted, as a press
+/// there loads the text; a drag that selects text keeps the I-beam over one.
+#[test]
+fn the_pointer_over_a_port_is_the_arrow() {
+    let (mut d, ids) = area_frames(&["Hi"]);
+    let path = d.alloc_id();
+    let square = craft_geom::shapes::rectangle(Rect::new(175.0, 60.0, 260.0, 120.0));
+    d.insert(Some(d.layers[0].id), 0, Node::path(path, square, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let (mut sel, p) = (Selection::default(), paint());
+    let mut tool = TypeTool::new("type");
+    // On the path's left side, within reach of the out port.
+    let beside = Point::new(175.0, OUT_PORT.y);
+    let none = cx(&d, &sel, &p);
+    assert_eq!(tool.hover_object(&none, beside, Mods::default()).map(|h| h.id), Some(path), "type that isn't selected has no ports");
+    assert_ne!(tool.cursor(&none, OUT_PORT, Mods::default()), Cursor::Arrow);
+    sel.set([ids[0]]);
+    let c = cx(&d, &sel, &p);
+    for port in [IN_PORT, OUT_PORT] {
+        assert_eq!(tool.cursor(&c, port, Mods::default()), Cursor::Arrow);
+    }
+    assert!(tool.hover_object(&c, beside, Mods::default()).is_none());
+    assert_eq!(tool.cursor(&c, Point::new(110.0, 70.0), Mods::default()), Cursor::Text, "inside the frame");
+    tool.pointer(&c, &PointerEvent::new(PointerKind::Down, 110.0, 70.0));
+    tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, OUT_PORT.x, OUT_PORT.y));
+    assert!(tool.selecting);
+    assert_eq!(tool.cursor(&c, OUT_PORT, Mods::default()), Cursor::Text);
+}
+
+/// Escape drops the loaded text and stays with the Type tool, and another tool drops it too.
+#[test]
+fn escape_or_another_tool_drops_the_text_a_type_tool_loaded() {
+    let (d, ids) = area_frames(&["Hi"]);
+    let (mut sel, p) = (Selection::default(), paint());
+    sel.set([ids[0]]);
+    let c = cx(&d, &sel, &p);
+    let mut tool = TypeTool::new("type");
+    click(&mut tool, &c, OUT_PORT.x, OUT_PORT.y);
+    assert!(tool.claims_key(&c, ToolKey::Escape));
+    assert!(tool.key(&c, ToolKey::Escape, Mods::default()).is_empty());
+    assert!(!tool.claims_key(&c, ToolKey::Escape));
+    assert!(!tool.busy() && !shows_loaded(&tool, &c));
+    assert!(creates(&click(&mut tool, &c, EMPTY.x, EMPTY.y)), "the next click is an ordinary one");
+    click(&mut tool, &c, OUT_PORT.x, OUT_PORT.y);
+    assert!(shows_loaded(&tool, &c));
+    tool.deactivate(&c);
+    assert!(!tool.busy() && !shows_loaded(&tool, &c));
+}
+
+/// A dropped press on a port loads no text and goes back to the edit it ended. A dropped press
+/// that places the text, or that puts it down on its port, leaves it loaded.
+#[test]
+fn a_dropped_press_on_a_port_goes_back_to_the_editing() {
+    let (d, ids) = area_frames(&["Some words"]);
+    let id = ids[0];
+    let (mut sel, p) = (Selection::default(), paint());
+    sel.set([id]);
+    let c = cx(&d, &sel, &p);
+    let mut tool = TypeTool::new("type");
+    tool.start_editing(id, 0);
+    (tool.anchor, tool.caret) = (1, 4);
+    tool.pointer(&c, &PointerEvent::new(PointerKind::Down, OUT_PORT.x, OUT_PORT.y));
+    assert_eq!(tool.editing, None);
+    assert!(tool.drop_press(&c).is_empty());
+    assert!(tool.pointer(&c, &PointerEvent::new(PointerKind::Up, OUT_PORT.x, OUT_PORT.y)).is_empty());
+    assert_eq!((tool.editing, tool.anchor, tool.caret), (Some(id), 1, 4));
+    assert!(!tool.busy() && !shows_loaded(&tool, &c));
+    click(&mut tool, &c, OUT_PORT.x, OUT_PORT.y);
+    for at in [EMPTY, OUT_PORT] {
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y));
+        assert!(tool.drop_press(&c).is_empty());
+        assert!(tool.pointer(&c, &PointerEvent::new(PointerKind::Up, at.x, at.y)).is_empty(), "the release threads nothing");
+        assert!(shows_loaded(&tool, &c) && !tool.edits_on_release(), "pressed at {at:?}");
+    }
+    assert_eq!(click(&mut tool, &c, EMPTY.x, EMPTY.y), threads(json!({"from": id.0, "at": [EMPTY.x, EMPTY.y]})));
+}
+
+/// A press dropped after Select All in threaded text leaves the whole story selected, whether it
+/// was on a port, in the edited frame's text or in another frame's.
+#[test]
+fn a_dropped_press_keeps_the_whole_story_selected() {
+    let (mut d, ids) = area_frames(&["First", "Second"]);
+    d.text_threads = vec![ids.clone()];
+    let (mut sel, p) = (Selection::default(), paint());
+    sel.set([ids[0]]);
+    let c = cx(&d, &sel, &p);
+    let mut tool = TypeTool::new("type");
+    tool.start_editing(ids[0], 0);
+    tool.set_option("selectAll", &json!({"story": ids.iter().map(|id| id.0).collect::<Vec<_>>()}));
+    let selected = tool.options();
+    assert!(tool.story_selected(&c));
+    for (at, editing) in [(OUT_PORT, None), (Point::new(100.0, 60.0), Some(ids[0])), (Point::new(100.0, 120.0), Some(ids[1]))] {
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y));
+        assert_eq!(tool.editing, editing, "pressed at {at:?}");
+        assert!(!tool.story_selected(&c), "pressed at {at:?}");
+        tool.drop_press(&c);
+        assert_eq!(tool.options(), selected, "pressed at {at:?}");
+        assert!(tool.story_selected(&c), "pressed at {at:?}");
+    }
+}
+
+const DOUBLE_CLICK: [PointerKind; 5] = [PointerKind::Down, PointerKind::Up, PointerKind::Down, PointerKind::Up, PointerKind::DoubleClick];
+
+/// A double-click on a port breaks the thread there, and does nothing on a side with no thread;
+/// it edits no text and leaves none loaded.
+#[test]
+fn a_double_click_on_a_port_with_a_type_tool_breaks_the_thread() {
+    let (mut d, ids) = area_frames(&["Hi", "", ""]);
+    let (mut sel, p) = (Selection::default(), paint());
+    sel.set([ids[0]]);
+    let double_click = |d: &Document, at: Point| {
+        let c = cx(d, &sel, &p);
+        let mut tool = TypeTool::new("type");
+        let out: Vec<Action> = DOUBLE_CLICK.into_iter().flat_map(|k| tool.pointer(&c, &PointerEvent::new(k, at.x, at.y))).collect();
+        assert!(!tool.busy() && tool.editing.is_none() && !shows_loaded(&tool, &c));
+        out
+    };
+    assert!(double_click(&d, IN_PORT).is_empty());
+    assert!(double_click(&d, OUT_PORT).is_empty());
+    d.text_threads = vec![vec![ids[1], ids[0], ids[2]]];
+    for (at, port) in [(IN_PORT, "in"), (OUT_PORT, "out")] {
+        assert_eq!(double_click(&d, at), [Action::Exec("text.thread.break".into(), json!({"id": ids[0].0, "port": port}))]);
+    }
+}
+
+/// The first click in the text of a frame selects it, so its ports come under the pointer: the
+/// double-click goes on to select the word there and the triple-click the paragraph.
+#[test]
+fn a_multiple_click_begun_in_the_text_selects_it_over_a_port() {
+    let (d, ids) = area_frames(&[OVERFLOWS]);
+    let id = ids[0];
+    let (mut sel, p) = (Selection::default(), paint());
+    let at = Point::new(OUT_PORT.x + 2.0, OUT_PORT.y);
+    let mut tool = TypeTool::new("type");
+    assert!(!click(&mut tool, &cx(&d, &sel, &p), at.x, at.y).is_empty());
+    assert_eq!(tool.editing, Some(id));
+    let word = edit::word_at(OVERFLOWS, tool.caret);
+    assert!(word.end > word.start);
+    sel.set([id]);
+    let c = cx(&d, &sel, &p);
+    assert!(port_at(&c, at).is_some(), "the frame's out port is there now");
+    click(&mut tool, &c, at.x, at.y);
+    assert!(tool.loaded.is_some(), "the second press is on the port");
+    tool.pointer(&c, &PointerEvent::new(PointerKind::DoubleClick, at.x, at.y));
+    assert_eq!((tool.editing, tool.sel()), (Some(id), (word.start, word.end)));
+    assert!(!tool.busy());
+    click(&mut tool, &c, at.x, at.y);
+    tool.pointer(&c, &PointerEvent::new(PointerKind::TripleClick, at.x, at.y));
+    assert_eq!((tool.editing, tool.sel()), (Some(id), (0, OVERFLOWS.len())));
+    assert!(!tool.busy());
+    // The third press a little off the port selects the paragraph too.
+    let off = Point::new(OUT_PORT.x + 2.0, OUT_PORT.y - 6.5);
+    let near = Point::new(at.x, OUT_PORT.y - 4.5);
+    let mut tool = TypeTool::new("type");
+    tool.start_editing(id, 0);
+    tool.clicks = (Some(near), 1);
+    click(&mut tool, &c, near.x, near.y);
+    tool.pointer(&c, &PointerEvent::new(PointerKind::DoubleClick, near.x, near.y));
+    assert!(port_at(&c, off).is_none());
+    click(&mut tool, &c, off.x, off.y);
+    assert_eq!(tool.sel(), (0, OVERFLOWS.len()));
+    // The clicks of a double-click can be a few pixels apart, the second alone on the port.
+    let mut tool = TypeTool::new("type");
+    tool.start_editing(id, 0);
+    click(&mut tool, &c, at.x, at.y - 5.75);
+    assert_eq!(tool.editing, Some(id));
+    click(&mut tool, &c, at.x, at.y);
+    assert!(tool.loaded.is_some());
+    tool.pointer(&c, &PointerEvent::new(PointerKind::DoubleClick, at.x, at.y));
+    assert_eq!((tool.editing, tool.sel()), (Some(id), (word.start, word.end)));
+}
+
+/// A press on a port that repeats a click in the text there selects text when it drags, and a
+/// double-click elsewhere leaves the text it loaded in the pointer.
+#[test]
+fn a_drag_from_a_port_after_a_click_in_the_text_there_selects() {
+    let (d, ids) = area_frames(&[OVERFLOWS]);
+    let id = ids[0];
+    let (mut sel, p) = (Selection::default(), paint());
+    sel.set([id]);
+    let c = cx(&d, &sel, &p);
+    let again = |drag: bool| {
+        let mut tool = TypeTool::new("type");
+        tool.start_editing(id, 0);
+        tool.clicks = (Some(OUT_PORT), 1);
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Down, OUT_PORT.x, OUT_PORT.y));
+        assert!(tool.loaded.is_some());
+        if drag {
+            tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, 55.0, 60.0));
+        }
+        let end = if drag { Point::new(55.0, 60.0) } else { OUT_PORT };
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Up, end.x, end.y));
+        tool
+    };
+    let dragged = again(true);
+    assert_eq!(dragged.editing, Some(id));
+    assert!(dragged.caret < dragged.anchor && !dragged.busy(), "{:?}", (dragged.anchor, dragged.caret));
+    let mut held = again(false);
+    assert!(held.pointer(&c, &PointerEvent::new(PointerKind::DoubleClick, EMPTY.x, EMPTY.y)).is_empty());
+    assert!(held.editing.is_none() && shows_loaded(&held, &c));
+}
+
+/// A character of one frame comes before the port of another selected frame that touches it, whether
+/// or not that text is being edited, and with Type Object Selection by Path Only on too.
+#[test]
+fn a_press_on_a_character_beside_the_port_of_another_frame_edits_the_text() {
+    let (mut d, ids) = area_frames(&["HHH", ""]);
+    text_mut(&mut d, ids[0]).runs = vec![TextRun::new("HHH", CharStyle { size: 30.0, ..Default::default() })];
+    // The second frame's in port is over the first frame's letters.
+    text_mut(&mut d, ids[1]).xf = craft_geom::Affine::translate((90.0, 50.0));
+    let (mut sel, p) = (Selection::default(), paint());
+    sel.set(ids.clone());
+    let mut c = cx(&d, &sel, &p);
+    let at = Point::new(90.0, 50.0 + PORT_RISE_PX);
+    assert_eq!(port_at(&c, at), Some((ids[1], Port::In)));
+    for (editing, type_path_only) in [(false, false), (false, true), (true, false), (true, true)] {
+        let case = format!("editing {editing}, by path only {type_path_only}");
+        c.type_path_only = type_path_only;
+        let mut tool = TypeTool::new("type");
+        if editing {
+            tool.start_editing(ids[0], 0);
+        }
+        click(&mut tool, &c, at.x, at.y);
+        assert_eq!(tool.editing, Some(ids[0]), "{case}");
+        assert!(tool.loaded.is_none() && tool.caret > 0, "{case}");
+    }
+}
+
+/// The port of an empty frame in front of another frame's letters takes the press there, as the
+/// letters behind the frame are not what a click edits.
+#[test]
+fn a_press_on_the_port_of_a_frame_in_front_of_other_type_loads_its_text() {
+    let (mut d, ids) = area_frames(&["", "HHH"]);
+    let front = text_mut(&mut d, ids[0]);
+    front.xf = craft_geom::Affine::translate((90.0, 50.0));
+    // Laid out, with no lines: the inside of the frame is blank.
+    front.cached_bounds = Some(Rect::ZERO);
+    let behind = text_mut(&mut d, ids[1]);
+    behind.xf = craft_geom::Affine::translate((50.0, 50.0));
+    behind.runs = vec![TextRun::new("HHH", CharStyle { size: 30.0, ..Default::default() })];
+    let (mut sel, p) = (Selection::default(), paint());
+    sel.set(ids.clone());
+    let mut c = cx(&d, &sel, &p);
+    // Inside the front frame, beside its left side.
+    let at = Point::new(93.0, 50.0 + PORT_RISE_PX);
+    assert_eq!(port_at(&c, at), Some((ids[0], Port::In)));
+    for type_path_only in [false, true] {
+        c.type_path_only = type_path_only;
+        let mut tool = TypeTool::new("type");
+        assert!(tool.on_character(&c, ids[1], at), "the letters behind reach there");
+        click(&mut tool, &c, at.x, at.y);
+        assert_eq!(tool.loaded.map(LoadedText::source), Some(ids[0]), "by path only {type_path_only}");
+        assert_eq!(tool.editing, None, "by path only {type_path_only}");
+    }
+}
+
+/// The out port of type on a closed path lies on the path below the first characters: a press on
+/// their side of the path edits the text, and one on the path or past it loads it. How far that side
+/// starts from the path is the same on screen for type scaled along or across the path.
+#[test]
+fn a_press_on_a_character_over_the_port_of_a_closed_path_edits_the_text() {
+    let (mut d, id) = crate::testutil::doc_with_path_type();
+    let corners = [Point::new(100.0, 300.0), Point::new(400.0, 300.0), Point::new(400.0, 600.0), Point::new(100.0, 600.0)];
+    let mut path = craft_geom::BezPath::new();
+    path.move_to(corners[0]);
+    for p in &corners[1..] {
+        path.line_to(*p);
+    }
+    path.close_path();
+    let (mut sel, p) = (Selection::default(), paint());
+    sel.set([id]);
+    let port = Point::new(100.0 + PORT_RISE_PX, 300.0);
+    for scale in [(1.0, 1.0), (1.0, 4.0), (4.0, 1.0)] {
+        let xf = craft_geom::Affine::scale_non_uniform(scale.0, scale.1);
+        let t = text_mut(&mut d, id);
+        t.xf = xf;
+        t.kind = TextKind::OnPath { path: craft_geom::PathData::from_bezpath(&(xf.inverse() * &path)), start: 0.0, end: None };
+        t.runs = vec![TextRun::new("HHH", CharStyle { size: 30.0, ..Default::default() })];
+        let c = cx(&d, &sel, &p);
+        for (dy, edits) in [(-4.0, true), (-1.0, false), (0.0, false), (3.0, false)] {
+            let case = format!("scaled {scale:?}, {dy} from the path");
+            let at = Point::new(port.x, port.y + dy);
+            assert!(port_at(&c, at).is_some(), "{case}: within the port's reach");
+            let mut tool = TypeTool::new("typeOnPath");
+            tool.start_editing(id, 3);
+            assert_eq!(tool.cursor(&c, at, Mods::default()) == Cursor::Arrow, !edits, "{case}");
+            click(&mut tool, &c, at.x, at.y);
+            assert_eq!((tool.editing.is_some(), tool.loaded.is_some()), (edits, !edits), "{case}");
+        }
+    }
+}
+
+/// The port of a sheared frame takes a press on a letter up to the same distance on screen from the
+/// frame's slanted side.
+#[test]
+fn a_port_of_a_sheared_frame_reaches_as_far_over_the_letters() {
+    let (mut d, ids) = area_frames(&["HHH"]);
+    let id = ids[0];
+    let t = text_mut(&mut d, id);
+    t.runs = vec![TextRun::new("HHH", CharStyle { size: 30.0, ..Default::default() })];
+    // The left side runs down and right at 45 degrees.
+    t.xf = craft_geom::Affine::new([1.0, 0.0, 1.0, 1.0, 50.0, 50.0]);
+    let port = port_centre(t, Port::In, 1.0).unwrap();
+    let (mut sel, p) = (Selection::default(), paint());
+    sel.set([id]);
+    let c = cx(&d, &sel, &p);
+    // 1.8 px to the right of the side is under 1.5 px from it, and 3 px is over.
+    for (dx, edits) in [(1.8, false), (3.0, true)] {
+        let at = Point::new(port.x + dx, port.y);
+        assert_eq!(port_at(&c, at), Some((id, Port::In)), "{dx}: within the port's reach");
+        let mut tool = TypeTool::new("type");
+        assert!(tool.on_character(&c, id, at), "{dx}: on the first letter");
+        click(&mut tool, &c, at.x, at.y);
+        assert_eq!((tool.editing.is_some(), tool.loaded.is_some()), (edits, !edits), "{dx}");
+    }
+}
+
+/// The characters beside a port come before it: a press on the first letter, inside the frame,
+/// puts the caret there and a drag from it selects text, with the I-beam shown. On the frame's
+/// side the port takes the press.
+#[test]
+fn a_press_on_a_character_beside_a_port_edits_the_text() {
+    let (mut d, ids) = area_frames(&["HHH", ""]);
+    let id = ids[0];
+    text_mut(&mut d, id).runs = vec![TextRun::new("HHH", CharStyle { size: 30.0, ..Default::default() })];
+    let (mut sel, p) = (Selection::default(), paint());
+    sel.set([id]);
+    let c = cx(&d, &sel, &p);
+    let letter = Point::new(IN_PORT.x + 4.0, IN_PORT.y);
+    assert!(port_at(&c, letter).is_some(), "within the port's reach");
+    for editing in [false, true] {
+        let mut tool = TypeTool::new("type");
+        if editing {
+            tool.start_editing(id, 2);
+        }
+        assert_eq!(tool.cursor(&c, letter, Mods::default()), Cursor::Text, "editing {editing}");
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Down, letter.x, letter.y));
+        assert_eq!((tool.editing, tool.caret), (Some(id), 0), "editing {editing}");
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, 165.0, letter.y));
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Up, 165.0, letter.y));
+        assert_eq!(tool.sel(), (0, 3), "editing {editing}");
+        assert!(!tool.busy());
+        assert_eq!(tool.cursor(&c, IN_PORT, Mods::default()), Cursor::Arrow, "editing {editing}");
+        click(&mut tool, &c, IN_PORT.x, IN_PORT.y);
+        assert!(tool.loaded.is_some() && tool.editing.is_none(), "editing {editing}");
+    }
+    // A double-click whose presses started no edit (the question about the type's fonts is open)
+    // breaks the thread on the port, not on the letter.
+    d.text_threads = vec![vec![ids[1], id]];
+    let c = cx(&d, &sel, &p);
+    for (at, actions) in [(letter, 0), (IN_PORT, 1)] {
+        let out = TypeTool::new("type").pointer(&c, &PointerEvent::new(PointerKind::DoubleClick, at.x, at.y));
+        assert_eq!(out.len(), actions, "at {at:?}");
+    }
+}
+
+/// With a frame inset, a press just inside the first letter's side is on the letter, though a point
+/// nearer the frame's side by the distance a port takes from the letters is not.
+#[test]
+fn a_press_just_inside_an_inset_character_beside_a_port_edits_the_text() {
+    let (mut d, ids) = area_frames(&["HHH"]);
+    let id = ids[0];
+    let t = text_mut(&mut d, id);
+    t.runs = vec![TextRun::new("HHH", CharStyle { size: 24.0, ..Default::default() })];
+    t.area.inset = 4.0;
+    let (mut sel, p) = (Selection::default(), paint());
+    sel.set([id]);
+    let c = cx(&d, &sel, &p);
+    let at = Point::new(IN_PORT.x + 5.0, IN_PORT.y);
+    assert_eq!(port_at(&c, at), Some((id, Port::In)), "within the port's reach");
+    let mut tool = TypeTool::new("type");
+    assert!(tool.on_character(&c, id, at));
+    click(&mut tool, &c, at.x, at.y);
+    assert_eq!((tool.editing, tool.caret, tool.loaded.is_some()), (Some(id), 0, false));
+}
+
+/// `editAtPress` makes the next press edit the type under it on a port too, that press alone.
+#[test]
+fn edit_at_press_puts_the_caret_on_a_port_once() {
+    let (d, ids) = area_frames(&["Hi"]);
+    let (mut sel, p) = (Selection::default(), paint());
+    sel.set([ids[0]]);
+    let c = cx(&d, &sel, &p);
+    let mut tool = TypeTool::new("type");
+    tool.set_option("editAtPress", &json!(true));
+    click(&mut tool, &c, OUT_PORT.x, OUT_PORT.y);
+    assert_eq!(tool.editing, Some(ids[0]));
+    assert!(!tool.busy());
+    click(&mut tool, &c, IN_PORT.x, IN_PORT.y);
+    assert_eq!(tool.editing, None);
+    assert!(shows_loaded(&tool, &c));
+}
 
 /// The Type tools draw the ports of several different selected frames, with and without one of
 /// them being edited, without laying any of them out again on the next frame, and draw the same

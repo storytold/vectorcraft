@@ -1091,6 +1091,32 @@ fn type_in_perspective_in_core_kinds_is_drawn_on_its_plane() {
     assert_bounds_near(back.nodes[0].geometric_bounds().unwrap(), want, 1e-6);
 }
 
+/// Written with the format's core kinds only, flat type holds the art of its inline graphics, except
+/// in a clipping path, where they are no part of the region.
+#[test]
+fn type_in_core_kinds_holds_its_inline_graphics() {
+    let (mut s, _, _) = in_perspective();
+    let text = NodeId(s.execute("text.create", &json!({"x": 40, "y": 100, "text": "HI", "size": 48})).unwrap()["id"].as_u64().unwrap());
+    let paths = |s: &crate::Session, clipping: bool| {
+        let clip = Clipboard::copy(s.doc().unwrap(), &[text], false);
+        let resources = Clipboard { nodes: vec![], ..clip.clone() };
+        let mut w = super::write::Writer::new(&resources, usize::MAX);
+        w.clipping = clipping;
+        let mut lost = vec![];
+        let node = w.node(&clip.nodes[0], false, super::write::Mode::Core, &mut lost).unwrap();
+        let mut payload = w.payload().unwrap();
+        payload.nodes = vec![node];
+        let bytes = bundle::encode(&payload, &Limits::DEFAULT).unwrap();
+        let (back, _) = from_objects(bundle::decode(&bytes, &Limits::DEFAULT).unwrap());
+        let mut paths = 0;
+        back.nodes[0].walk(&mut |c| paths += usize::from(matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })));
+        paths
+    };
+    let letters = paths(&s, false);
+    s.execute("text.insertInline", &json!({"id": text.0, "at": 2, "symbol": "Box"})).unwrap();
+    assert_eq!((paths(&s, false), paths(&s, true)), (letters + 1, letters));
+}
+
 /// `clip_path` clipping `art`, in a group `id`.
 fn clip_group(id: u64, clip_path: Node, art: Node) -> Node {
     let mut group = Node::group(NodeId(id), vec![Arc::new(clip_path), Arc::new(art)]);
@@ -1390,7 +1416,7 @@ fn a_cmyk_image_is_copied_in_the_colors_the_canvas_shows() {
             let got = copied(mode, embedded);
             assert!(near(got, want), "{mode:?}, embedded {embedded}: {got:?}, not {want:?}");
         }
-        let emf = |mode, embedded| copy(mode, embedded).emf().unwrap().expect("a metafile").0;
+        let emf = |mode, embedded| copy(mode, embedded).emf().unwrap().expect("a metafile").bytes;
         assert!(emf(ColorMode::Cmyk, true) == emf(ColorMode::Cmyk, false), "a CMYK document's own profile");
         assert!(emf(ColorMode::Rgb, true) != emf(ColorMode::Rgb, false), "the image's own profile");
     });
@@ -1411,7 +1437,7 @@ fn pictures_of_a_copy_keep_the_profile_it_was_copied_with() {
     let own = cms::for_document(Some(cms::SRGB), Some(cms::GENERIC_CMYK));
     let front = cms::for_document(Some(cms::SRGB), Some(cms::FOGRA51_CMYK));
     let made = |clip: &Clipboard, active: &Arc<cms::Cms>| {
-        cms::with_active(active.clone(), || (clip.png(1.0).unwrap().expect("a PNG").0, clip.emf().unwrap().expect("a metafile").0))
+        cms::with_active(active.clone(), || (clip.png(1.0).unwrap().expect("a PNG").0, clip.emf().unwrap().expect("a metafile").bytes))
     };
     let (png, emf) = made(&clip, &front);
     let at_home = made(&clip, &own);

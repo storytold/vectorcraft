@@ -40,7 +40,9 @@ const IMAGE_PARTLY: &str = "partly transparent image pixels are written over whi
 /// (`vectorcraft-engine`'s `rasterfx::undecoded_warning`).
 const UNDECODED: &str = "an image couldn't be decoded and is missing from the picture";
 const LARGE_IMAGE: &str = "an image that is too large for EPS was left out";
-const SPOT_GRADIENTS_RGB: &str = "gradients mixing a spot color with RGB or Lab colors are written without the spot ink";
+const SPOT_GRADIENTS_RGB: &str =
+    "gradients mixing a spot color with RGB or Lab colors are written without the spot ink along or across strokes and in composite print jobs";
+const SPOT_GRADIENTS_CMYK: &str = "RGB and Lab colors in gradients with a spot color are written in CMYK, so the spot ink keeps its plate";
 const SPOT_GRADIENTS_L2: &str =
     "gradients mixing a spot color with other inks are written in process colors at PostScript Level 2 (Level 3 keeps the spot inks)";
 const SPOT_GRADIENTS_SHARED: &str = "gradients whose spot inks can't share a DeviceN color space are written without the spot inks";
@@ -54,6 +56,8 @@ const SPREAD_CAPPED: &str =
 const CONIC_WEDGE_COUNT: usize = 360;
 /// The most colorants a DeviceN color space may have (PostScript's limit).
 const MAX_DEVICE_N: usize = 32;
+/// The warning for a missing pattern on a separation's plate, where gray is the plate's own ink.
+pub(crate) const MISSING_PATTERN_OFF_PLATE: &str = "fills and strokes with a missing pattern are left out of plates";
 const MISSING_PATTERN: &str = "missing patterns are written as mid-grey";
 const BRUSH_ART_LEFT_OUT: &str = "some brush stamp artwork was left out because it exceeded the symbol expansion limit";
 const TOO_LARGE: &str = "the artwork is too large for EPS: what follows 256 MB of PostScript was left out";
@@ -361,6 +365,10 @@ pub(crate) struct Scene<'a> {
     /// The gradient being painted overprints on a plate: where it is paper white it puts none of
     /// the plate's ink down, and the plate below it is left as it is ([`Self::inked_spans`]).
     keep_below: bool,
+    /// While a gradient along or across a stroke or a composite print job is written: a gradient
+    /// that mixes a spot ink with colors written in RGB is written in process colors, without the
+    /// ink ([`Self::ink_stops`]).
+    process_rgb_mixes: bool,
     /// Overprinting is on in the page's graphics state ([`Self::overprint_on`]).
     overprinting: bool,
     /// The print job's fonts: type in a solid fill is shown through them (`None`: drawn as
@@ -405,6 +413,7 @@ impl<'a> Scene<'a> {
             undistorted_groups: false,
             plate: false,
             keep_below: false,
+            process_rgb_mixes: false,
             overprinting: false,
             fonts: None,
             used: UsedGlyphs::new(),
@@ -423,6 +432,13 @@ impl<'a> Scene<'a> {
     /// none down is drawn as nothing on it.
     pub fn on_plate(mut self, plate: bool) -> Self {
         self.plate = plate;
+        self
+    }
+
+    /// This scene drawing a sheet of a composite print job when `composite` is true: a gradient that
+    /// mixes a spot ink with colors written in RGB is in process colors, as no plate is made of it.
+    pub fn on_composite(mut self, composite: bool) -> Self {
+        self.process_rgb_mixes = composite;
         self
     }
 
@@ -999,6 +1015,7 @@ impl<'a> Scene<'a> {
                         self.node(&inst, true);
                     }
                 }
+                None if self.plate => self.warn(MISSING_PATTERN_OFF_PLATE),
                 None => {
                     self.warn(MISSING_PATTERN);
                     self.set_ink(Ink::Process(Space::Gray, [0.5, 0.0, 0.0, 0.0]));
@@ -1103,9 +1120,12 @@ impl<'a> Scene<'a> {
                     self.line("q");
                     push_path(&mut self.body, &ws.clip);
                     self.body.push_str(clip_op(FillRule::NonZero));
+                    // The slices meet at colors that are no ink's.
+                    let outer = std::mem::replace(&mut self.process_rgb_mixes, true);
                     for (shape, paint) in &ws.slices {
                         self.fill(shape, FillRule::NonZero, paint, shape.bounding_box(), overprint);
                     }
+                    self.process_rgb_mixes = outer;
                     self.line("Q");
                 }
             }
@@ -1365,7 +1385,9 @@ impl<'a> Scene<'a> {
     /// stop is a tint of one spot ink or paper white, else (at Level 3) a DeviceN space of the
     /// process inks the stops use, in CMYK order, and the spot inks, in the order the stops name
     /// them. Paper white adds no ink, a gray stop is black ink, and a spot stop's process plates
-    /// print with its ink. An off-center midpoint is a stop
+    /// print with its ink. A stop whose color is otherwise written in RGB is separated into the
+    /// process inks, with a warning, except where such mixes are written in process colors
+    /// ([`Self::process_rgb_mixes`]). An off-center midpoint is a stop
     /// with the inks halfway between its two stops. Stop opacity is left out, so the stops that
     /// color a stretch ([`vectorcraft_color::Gradient::reached_stops`]) name the inks, a spot ink
     /// only above a tint of 0 or with process plates; the others are written with no ink. `None` for a gradient without a
@@ -1410,6 +1432,7 @@ impl<'a> Scene<'a> {
             Color::Lab { l, a, b } => l >= 100.0 && a == 0.0 && b == 0.0,
         };
         // Each stop's ink coverage: the four process inks, then one tint per spot ink.
+        let mut separated = false;
         let mut inks: Vec<Vec<f32>> = Vec::with_capacity(g.stops.len());
         for (s, &r) in g.stops.iter().zip(&reached) {
             let mut v = vec![0.0; 4 + names.len()];
@@ -1428,9 +1451,13 @@ impl<'a> Scene<'a> {
                 None => match self.process(&s.color) {
                     Ink::Process(Space::Cmyk, c) => v[..4].copy_from_slice(&c),
                     Ink::Process(Space::Gray, [lightness, ..]) => v[3] = unit(1.0 - lightness),
-                    _ => {
+                    _ if self.process_rgb_mixes => {
                         self.warn(SPOT_GRADIENTS_RGB);
                         return None;
+                    }
+                    _ => {
+                        separated = true;
+                        v[..4].copy_from_slice(&self.cms.to_cmyk(&s.color, self.cms.settings().intent).map(unit));
                     }
                 },
             }
@@ -1456,6 +1483,9 @@ impl<'a> Scene<'a> {
             };
             space
         };
+        if separated {
+            self.warn(SPOT_GRADIENTS_CMYK);
+        }
         let pick = |v: &[f32]| -> Vec<f32> { process.iter().map(|&i| v[i]).chain(v[4..].iter().copied()).collect() };
         let mut out = vec![];
         for (i, s) in g.stops.iter().enumerate() {
