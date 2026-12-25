@@ -1127,7 +1127,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 - `.ai` save: many constructs are written as drawn art or left out of the editing copy: live effects on objects other than qualifying paths, compound paths and groups; Pattern and Bristle brushes; styles with gradient or pattern fills; pie and scatter graphs; Repeat, 3D and other live objects; 9-slice guides; brushes and styles on a large canvas;
 
-- `.ai` and EPS open: some live constructs come in as their drawn look: Scatter, Pattern and Bristle brushes and several kinds of Art brush on paths; a path's own brush settings; dynamic symbol changes from other apps; and graph data in legacy files;
+- `.ai` and EPS open: some live constructs come in as their drawn look: Scatter, Pattern and Bristle brushes and several kinds of Art brush on paths; a path's own brush settings; and graph data in legacy files. Dynamic symbol changes from other apps other than solid paints, opacity and blend are left out with a note;
 
 - FreeHand import is partial: linked images, tile fills, arrowheads and brushes are left out, text on a path is laid out again from the start of its path, versions before 8 are refused, and files with text effects, version 8 files with text on a path, and version 8 and 9 files with a contour gradient fail;
 

@@ -1323,8 +1323,11 @@ impl<'a> Reader<'a> {
         self.add(node, hidden)
     }
 
+    /// Adds the note `w` once. There are at most 64 notes, and up to 128 with those that say writing
+    /// over the file loses something ([`crate::is_loss`]), so other notes don't crowd those out.
     pub(super) fn warn(&mut self, w: &str) {
-        if !self.warnings.iter().any(|x| x == w) && self.warnings.len() < 64 {
+        let most = if crate::is_loss(w) { 128 } else { 64 };
+        if self.warnings.len() < most && !self.warnings.iter().any(|x| x == w) {
             self.warnings.push(w.to_string());
         }
     }
