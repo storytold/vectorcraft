@@ -1003,8 +1003,10 @@ fn compound_shape_area_in(doc: Option<&Document>, n: &Node, hook: Option<Outline
         let before = all.len();
         leaves(doc, c, hook, nodes, &mut all);
         // A member that only gives paths without points takes no part ([`takes_part`]). A compound shape whose
-        // members leave no area has points, and takes part without area.
-        if all.iter().skip(before).all(|l| has_no_points(l) && !is_empty_operand(l)) && !has_visible_geometry(doc, c, hook, nodes, false) {
+        // members leave no area has points, and takes part without area. `leaves` has counted the member's
+        // symbol art in `nodes`: the count here only bounds the look at it.
+        let own = SymbolNodes::default();
+        if all.iter().skip(before).all(|l| has_no_points(l) && !is_empty_operand(l)) && !has_visible_geometry(doc, c, hook, &own, false) {
             all.truncate(before);
         } else {
             members.push((shape_op(c.extras().shape_mode), all.len() - before));
