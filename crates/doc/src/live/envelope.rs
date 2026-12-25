@@ -434,6 +434,10 @@ fn drawn_content_box(n: &Arc<Node>, to: Affine, blank_type_box: bool, symbols: &
 /// work for each such Repeat ([`SymbolBoxes::measured_apart`]). Past it the bounds are an estimate
 /// that holds the copies, except where an envelope in them draws symbol art past its surface.
 pub(crate) fn geometric_with_drawn_envelopes(n: &Node, symbols: &SymbolBoxes) -> Option<Rect> {
+    // These boxes measure every envelope so, and the copies of a Repeat as they are placed.
+    if symbols.measures_drawn_envelopes() {
+        return n.geometric(Some(symbols));
+    }
     let NodeKind::Repeat(r) = &n.kind else { return geometric_of_sources(n, symbols, false) };
     if symbols.measures_exact_geometry() || r.clips_copies() || !r.turns_nested_repeats(symbols) {
         return geometric_of_sources(n, symbols, false);
