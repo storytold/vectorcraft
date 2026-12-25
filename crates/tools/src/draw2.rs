@@ -98,7 +98,7 @@ pub fn pressure_size(size: f64, variation: f64, pressure: f64) -> f64 {
 
 /// The status message when a stroke that varies with pressure could not follow the pen because it
 /// read full pressure at every point, as with a mouse or a pen whose driver sends no pressure.
-pub const NO_PEN_PRESSURE: &str = "No pen pressure arrived, so the stroke did not follow the pen's pressure. On Windows, pen pressure needs Windows Ink turned on in the tablet settings";
+pub const NO_PEN_PRESSURE: &str = "No pen pressure arrived, so the stroke did not follow the pen's pressure. On Windows, install the tablet maker's driver, or turn on Windows Ink in the tablet settings";
 
 /// Show [`NO_PEN_PRESSURE`] when a released stroke that varies with pressure read full pressure at
 /// every point (`Some(false)`). Clear it when any point
@@ -653,6 +653,7 @@ mod tests {
         for degs in [[210.0, 270.0, 330.0], [180.0, 230.0, 340.0], [150.0, 270.0, 30.0], [100.0, 180.0, 280.0]] {
             let pts: Vec<(Point, bool)> = degs.iter().map(|&d| (on_circle(c, 100.0, d), false)).collect();
             let sp = curvature_spline(&pts, false);
+            assert_eq!(sp.segment_count(), 2, "{degs:?}");
             let e = off_circle(&sp, c, 100.0);
             assert!(e < 0.01, "{degs:?}: {:.3}% off the circle", e * 100.0);
         }
@@ -707,7 +708,9 @@ mod tests {
         // A U whose chords meet at about 45° still follows its circle.
         let c = pt(300.0, 300.0);
         let pts: Vec<(Point, bool)> = [225.0, 90.0, 315.0].iter().map(|&d| (on_circle(c, 100.0, d), false)).collect();
-        assert!(off_circle(&curvature_spline(&pts, false), c, 100.0) < 0.01);
+        let sp = curvature_spline(&pts, false);
+        assert_eq!(sp.segment_count(), 2);
+        assert!(off_circle(&sp, c, 100.0) < 0.01);
     }
 
     /// Two line segments `(a, b)` and `(c, d)` cross.

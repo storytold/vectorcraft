@@ -2,7 +2,9 @@
 //!
 //! Click adds a corner anchor; click-drag adds a smooth anchor with symmetric handles (Alt breaks
 //! them: the incoming handle stays where it was when Alt went down and only the outgoing one
-//! follows the pointer; Space held moves the anchor, handles and all); Shift constrains to 45°.
+//! follows the pointer; Cmd/Ctrl pressed during the drag keeps the incoming handle too, and only the
+//! length of the outgoing one follows the pointer, in line with it ([`PulledHandles`]); Space held
+//! moves the anchor, handles and all); Shift constrains to 45°.
 //! A press on the first anchor closes the path, the drag shaping the closing curve: the anchor's
 //! incoming handle mirrors the pointer (a click leaves it retracted and the anchor a corner, so the
 //! closing segment comes in straight). Its outgoing handle stays where it is on a corner, so the first segment keeps its
@@ -14,7 +16,7 @@
 //! Alt held over a handle end, an anchor or a segment of a selected path (the one being drawn too)
 //! works as the Anchor Point tool: dragging a handle moves it alone, clicking a smooth anchor makes
 //! it a corner, dragging an anchor pulls out new symmetric handles and dragging a segment reshapes
-//! it. Cmd held lends the selection tool used last for a drag (the engine's
+//! it. Cmd held at a press lends the selection tool used last for a drag (the engine's
 //! `Session::pointer`); the path being drawn goes on afterwards while it stays selected.
 //! Enter/Esc (or switching tools) ends the path. Clicking an end of an open path continues it
 //! (selecting it); while drawing, clicking an end of another open path joins the two into one
@@ -31,11 +33,14 @@
 //! where the next one would go.
 //! While a drag pulls a handle out, the Info panel shows it from the anchor to the handle's end.
 
+use std::collections::HashSet;
+
 use craft_geom::{Anchor, BezPath, Point, Vec2};
 use serde_json::json;
-use vectorcraft_doc::{AnchorRef, NodeId, NodeKind, Selection};
+use vectorcraft_doc::hit::{HitOptions, ancestor_clips_show_anchor, click_reaches, hit_test, hit_test_hiding_art, still_hides, walk_drawn};
+use vectorcraft_doc::{AnchorRef, Node, NodeId, NodeKind, Selection};
 
-use crate::direct::hit_handle_over;
+use crate::direct::{above, hit_handle_over, paint_order};
 use crate::draw2::{AnchorTool, editable_anchor_owners, shown_anchor_owners, shown_paths};
 use crate::drawn::on_canvas;
 use crate::guides::{DrawSnap, Leave};
@@ -58,8 +63,8 @@ pub struct PenTool {
     handle_hover: Option<crate::guides::HandleHover>,
     /// The modifiers at the last hover: with Alt a press may go to the Anchor Point tool.
     hover_mods: Mods,
-    /// The incoming handle of the anchor being dragged out, as last previewed.
-    in_h: Point,
+    /// The handles of the anchor being placed, as the drag shapes them.
+    pulled: PulledHandles,
     /// The first anchor, as it was when a press on it began closing the path, and its outgoing
     /// handle as the closing drag last left it: Alt pressed mid-drag keeps the handle there.
     first: Option<(Anchor, Point)>,
@@ -106,6 +111,61 @@ struct Place {
     moved: bool,
 }
 
+/// The handles of an anchor being placed, as the drag that pulls them out shapes them, for the Pen
+/// and the Smart Pen.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct PulledHandles {
+    /// The incoming handle, as last previewed.
+    pub(crate) incoming: Point,
+    /// While Cmd/Ctrl is held: whether the incoming handle was out when it went down, so that it
+    /// stays as it was.
+    keeps: Option<bool>,
+}
+
+impl PulledHandles {
+    /// The handles of an anchor just pressed at `at`: none yet.
+    pub(crate) fn at(at: Point) -> Self {
+        Self { incoming: at, keeps: None }
+    }
+
+    /// Move the handles with their anchor (Space held).
+    pub(crate) fn translate(&mut self, d: Vec2) {
+        self.incoming += d;
+    }
+
+    /// Cmd/Ctrl was let go: the next drag with it held keeps the incoming handle as it is then, also
+    /// when no drag came in between.
+    pub(crate) fn release_cmd(&mut self) {
+        self.keeps = None;
+    }
+
+    /// Shape the handles of the anchor at `anchor` with the pointer at `pos`, or at `turned` once
+    /// Shift has turned it to a 45° step → the outgoing handle.
+    ///
+    /// Without a modifier the two mirror each other. Alt keeps the incoming handle, and the outgoing
+    /// one follows the pointer. Cmd/Ctrl (without Alt) keeps the incoming handle as it was when the key
+    /// went down, and the outgoing one stays in line with it at the length the pointer gives along that
+    /// line, retracted while the pointer is on the incoming side. Shift has no effect on that length.
+    /// With no incoming handle out when the key went down, there is no line to keep: the two go on
+    /// mirroring each other until it is pressed again, also once Alt was held along with it.
+    pub(crate) fn drag(&mut self, anchor: Point, pos: Point, turned: Point, mods: Mods) -> Point {
+        if !mods.cmd {
+            self.release_cmd();
+        }
+        if mods.alt {
+            return turned;
+        }
+        let line = anchor - self.incoming;
+        let len = line.x.hypot(line.y);
+        if mods.cmd && *self.keeps.get_or_insert(len > 1e-9) {
+            let dir = line / len;
+            return anchor + dir * (pos - anchor).dot(dir).max(0.0);
+        }
+        self.incoming = anchor - (turned - anchor);
+        turned
+    }
+}
+
 /// The open path the pen is extending: the single selected open path, or the single open path of a
 /// single selected compound path.
 pub(crate) fn active_path(cx: &ToolContext) -> Option<(NodeId, usize, Point, Point, Point)> {
@@ -136,14 +196,14 @@ pub(crate) fn active_path(cx: &ToolContext) -> Option<(NodeId, usize, Point, Poi
 }
 
 /// Checks if an editable endpoint on path `id` lies within `tol` of point `p`, returning the endpoint info and distance.
-fn endpoint_on(cx: &ToolContext, id: NodeId, p: Point, tol: f64, except: Option<(NodeId, usize)>) -> Option<((NodeId, usize, bool), f64)> {
+fn endpoint_on(cx: &ToolContext, id: NodeId, p: Point, tol: f64) -> Option<((NodeId, usize, bool), f64)> {
     if !cx.doc.is_editable(id) || cx.doc.node(id).is_some_and(|n| matches!(&n.kind, NodeKind::Path { guide: true, .. })) {
         return None;
     }
     let pd = crate::drawn::path(cx.doc, id)?;
     let mut best: Option<((NodeId, usize, bool), f64)> = None;
     for (si, sp) in pd.subpaths.iter().enumerate() {
-        if Some((id, si)) == except || sp.closed || sp.anchors.is_empty() {
+        if sp.closed || sp.anchors.is_empty() {
             continue;
         }
         let first = sp.anchors.first().map(|a| a.p);
@@ -163,12 +223,16 @@ fn endpoint_on(cx: &ToolContext, id: NodeId, p: Point, tol: f64, except: Option<
 }
 
 /// An end of an open path (any editable path, including inside groups and compound paths, not `except`)
-/// under `p`, within `tol`: the path the Pen continues or joins to, and whether it's the path's first anchor.
+/// under `p`, within `tol`: the path the Pen continues or, with the subpath being drawn as `except`, joins to
+/// ([`end_to_join`]), and whether it's the path's first anchor.
 pub(crate) fn open_end_at(cx: &ToolContext, p: Point, tol: f64, except: Option<(NodeId, usize)>) -> Option<(NodeId, usize, bool)> {
+    if let Some(drawn) = except {
+        return end_to_join(cx, p, tol, drawn);
+    }
     let mut best: Option<((NodeId, usize, bool), f64)> = None;
     // 1. Shown paths (anchors visible because object, group, or compound path is selected).
     for id in shown_paths(cx) {
-        if let Some(cand) = endpoint_on(cx, id, p, tol, except)
+        if let Some(cand) = endpoint_on(cx, id, p, tol)
             && best.as_ref().is_none_or(|(_, d)| cand.1 < *d)
         {
             best = Some(cand);
@@ -178,17 +242,17 @@ pub(crate) fn open_end_at(cx: &ToolContext, p: Point, tol: f64, except: Option<(
         return best.map(|(res, _)| res);
     }
     // 2. Hit-tested object (clicked directly on an unselected path, group, or compound path).
-    if let Some(hit) = vectorcraft_doc::hit::hit_test(cx.doc, p, cx.hit_options()) {
+    if let Some(hit) = hit_test(cx.doc, p, cx.hit_options()) {
         let leaf = hit.leaf;
         if cx.doc.is_editable(leaf) {
-            if let Some(cand) = endpoint_on(cx, leaf, p, tol, except) {
+            if let Some(cand) = endpoint_on(cx, leaf, p, tol) {
                 return Some(cand.0);
             }
             if let Some(n) = cx.doc.node(leaf)
                 && let NodeKind::Compound { children, .. } = &n.kind
             {
                 for c in children {
-                    if let Some(cand) = endpoint_on(cx, c.id, p, tol, except)
+                    if let Some(cand) = endpoint_on(cx, c.id, p, tol)
                         && best.as_ref().is_none_or(|(_, d)| cand.1 < *d)
                     {
                         best = Some(cand);
@@ -198,6 +262,96 @@ pub(crate) fn open_end_at(cx: &ToolContext, p: Point, tol: f64, except: Option<(
         }
     }
     best.map(|(res, _)| res)
+}
+
+/// The end of an open path that the subpath `drawn` joins at `p`: the nearest within `tol` that a click
+/// there reaches and that nothing hides, whatever lies above its path. An end of a path that shows its
+/// anchors ([`shown_paths`]) needs neither, and one of another member of the compound path being drawn on
+/// needs no click on it. The clipping path of a group or layer is not joined. Where two are equally near,
+/// a shown path comes first, then the one drawn on top ([`paint_order`]).
+///
+/// An end is hidden where a clipping mask that holds its path cuts it off, or where art above the path
+/// covers it ([`hit_test_hiding_art`]), locked art included. Strokes do not cover: an end often lies on a
+/// line that crosses it. Nor does art with an opacity below 100%, a blend mode other than Normal or an
+/// opacity mask, which shows the end, except in a knockout group that holds the end too. A gradient with a
+/// stop or a point below 100% opacity never covers, nor does an image without pixels to show. A template
+/// layer covers while the view shows it, whatever its Preview. The path being drawn and its compound path do
+/// not count, nor does art outside the isolated object or the pattern being edited. Outline view hides nothing.
+fn end_to_join(cx: &ToolContext, p: Point, tol: f64, drawn: (NodeId, usize)) -> Option<(NodeId, usize, bool)> {
+    let scope = cx.isolation.or_else(|| cx.doc.pattern_edit.as_ref().map(|edit| edit.layer));
+    let open = |n: &Node| matches!(&n.kind, NodeKind::Path { path, guide: false, .. } if path.subpaths.iter().any(|sp| !sp.closed));
+    // Each end with its distance, where it is drawn and where a blend that moves its path stores it.
+    let mut ends = vec![];
+    walk_drawn(cx.doc, scope, open, |n, at_drawn, moved| {
+        for (si, sp) in at_drawn.path_data().into_iter().flat_map(|pd| pd.subpaths.iter().enumerate().rev()) {
+            if sp.closed || (n.id, si) == drawn {
+                continue;
+            }
+            for (anchor, first) in [(sp.anchors.first(), true), (sp.anchors.last(), false)] {
+                if let Some((at, d)) = anchor.map(|a| (a.p, p.distance(a.p))).filter(|(_, d)| *d <= tol) {
+                    ends.push((d, at, moved.inverse() * at, (n.id, si, first)));
+                }
+            }
+        }
+    });
+    // The usual hover, with no other end near, needs no hit test.
+    if ends.is_empty() {
+        return None;
+    }
+    let shown: HashSet<NodeId> = shown_paths(cx).into_iter().collect();
+    // Ends at one place in the paint order (of one path) keep the order of the walk, the last first.
+    // The tiers of an Intertwine group are stored with its members, so they are looked up where the end is.
+    // Distances are compared in steps of 1e-6, so rounding in a turned path's points decides nothing.
+    let mut ends: Vec<_> = ends
+        .into_iter()
+        .rev()
+        .map(|(d, at, stored, end)| ((d / 1e-6).round(), shown.contains(&end.0), paint_order(cx.doc, stored, end.0), at, stored, end))
+        .collect();
+    ends.sort_by(|(d, on, order, ..), (e, other_on, other, ..)| d.total_cmp(e).then_with(|| other_on.cmp(on)).then_with(|| other.cmp(order)));
+
+    let editable = cx.doc.editable();
+    let clipping = |id: NodeId| cx.doc.node(id).is_some_and(Node::is_clipping_path);
+    let compound = |id: NodeId| cx.doc.parent_of(id).filter(|up| matches!(cx.doc.node(*up).map(|n| &n.kind), Some(NodeKind::Compound { .. })));
+    let around = compound(drawn.0);
+    let holders = scope.and_then(|id| cx.doc.ancestry(id)).unwrap_or_default();
+    let passed = |id: NodeId| id == drawn.0 || Some(id) == around || !holders.contains(&id) && !crate::in_isolation(cx.doc, scope, id);
+    let opt = HitOptions { hide_templates: cx.hide_templates, ..cx.hit_options() };
+    // The art that covered the ends looked at so far, and the art on top at the last one, for the paths of
+    // its container. Ends this near each other mostly share their cover, so many of them take few hit tests.
+    let mut covers: Vec<NodeId> = vec![];
+    let mut top: Option<(Point, Option<NodeId>, Option<NodeId>)> = None;
+    let mut hidden = |id: NodeId, at: Point, stored: Point| {
+        if cx.outline {
+            return false;
+        }
+        if !ancestor_clips_show_anchor(cx.doc, id, at, opt)
+            || covers.iter().any(|c| above(cx, stored, *c, id) && still_hides(cx.doc, *c, id, at, opt))
+        {
+            return true;
+        }
+        let holder = cx.doc.parent_of(id);
+        let cover = match top {
+            Some((q, up, cover)) if q == at && up == holder => cover,
+            _ => hit_test_hiding_art(cx.doc, id, at, opt, &passed).map(|h| h.leaf),
+        };
+        top = Some((at, holder, cover));
+        let over = cover.filter(|cover| above(cx, stored, *cover, id));
+        covers.extend(over.filter(|cover| !covers.contains(cover)));
+        over.is_some()
+    };
+    let found = ends.into_iter().find(|&(.., at, stored, (id, ..))| {
+        let whole = compound(id);
+        // A join removes the path it takes, and a group without its clipping path would clip to other art.
+        let clips = id != drawn.0 && (clipping(id) || whole != around && whole.is_some_and(clipping));
+        if clips || !editable(id) {
+            return false;
+        }
+        if shown.contains(&id) {
+            return true;
+        }
+        !hidden(id, at, stored) && (whole.is_some() && whole == around || click_reaches(cx.doc, whole.unwrap_or(id), p, opt))
+    });
+    found.map(|(.., end)| end)
 }
 
 /// The last anchor of `id`'s subpath: (subpath, anchor).
@@ -302,6 +456,9 @@ impl Tool for PenTool {
     fn readout(&self, _cx: &ToolContext) -> Option<crate::Readout> {
         self.vector.filter(|_| self.dragged && (self.drag.is_some() || self.handle.is_some())).map(crate::Readout::drag)
     }
+    fn pointer_cmd_released(&mut self) {
+        self.pulled.release_cmd();
+    }
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         self.handle_hover = None;
         let tol = cx.tol(5.0).max(cx.point_tol());
@@ -390,7 +547,7 @@ impl Tool for PenTool {
                         return std::iter::once(Action::Exec("path.join".into(), params)).chain(reselect).collect();
                     }
                     self.drag = Some(Place { at: p, path: Some(id), subpath: Some(si), closing: false, moved: false });
-                    self.in_h = p;
+                    self.pulled = PulledHandles::at(p);
                     let params = on_canvas(cx, [id], json!({"id": id.0, "x": p.x, "y": p.y, "subpath": si}));
                     return vec![Action::Begin("Pen".into()), Action::Preview("path.appendAnchor".into(), params)];
                 }
@@ -430,6 +587,7 @@ impl Tool for PenTool {
                 (self.drawing, self.path, self.subpath) = (true, None, None);
                 self.before = Some(DrawingSelection::new(cx.doc, cx.selection.clone()));
                 self.drag = Some(Place { at: p, path: None, subpath: None, closing: false, moved: false });
+                self.pulled = PulledHandles::at(p);
                 vec![Action::Begin("Pen".into()), Action::Preview("path.create".into(), json!({"anchors": [{"x": p.x, "y": p.y}]}))]
             }
             PointerKind::Drag => {
@@ -460,7 +618,7 @@ impl Tool for PenTool {
                 if ev.mods.space {
                     let d = ev.pos - self.last;
                     a += d;
-                    self.in_h += d;
+                    self.pulled.translate(d);
                     if closing && let Some((anchor, out)) = &mut self.first {
                         anchor.translate(d);
                         *out += d;
@@ -473,24 +631,23 @@ impl Tool for PenTool {
                 if ev.mods.shift {
                     out_h = a + craft_geom::constrain_angle_from(ev.pos - a, 45.0, cx.constrain_angle);
                 }
-                // A closing drag shapes the first anchor's incoming handle, which mirrors the pointer.
-                self.vector = Some(if closing { a - out_h } else { out_h - a });
-                let alt = ev.mods.alt;
+                if closing && let Some(id) = path {
+                    // A closing drag shapes the first anchor's incoming handle, which mirrors the pointer.
+                    self.vector = Some(a - out_h);
+                    return vec![close_drag(cx, id, subpath, moved.then_some(a), a - (out_h - a), ev.mods.alt, self.first.as_mut())];
+                }
+                // Alt and Cmd/Ctrl pressed mid-drag keep the curve already shaped into the anchor. With
+                // Alt held from the start, the incoming handle stays retracted.
+                let out_h = self.pulled.drag(a, ev.pos, out_h, ev.mods);
+                let in_h = self.pulled.incoming;
+                self.vector = Some(out_h - a);
                 let Some(id) = path else {
                     // First anchor of a new path: re-issue create with handles.
-                    let in_h = a - (out_h - a);
                     return vec![Action::Preview(
                         "path.create".into(),
                         json!({"anchors": [{"x": a.x, "y": a.y, "out": [out_h.x, out_h.y], "in": [in_h.x, in_h.y]}]}),
                     )];
                 };
-                if closing {
-                    return vec![close_drag(cx, id, subpath, moved.then_some(a), a - (out_h - a), alt, self.first.as_mut())];
-                }
-                // Alt pressed mid-drag keeps the curve already shaped into the anchor: only the
-                // outgoing handle follows. Held from the start, the incoming handle stays retracted.
-                let in_h = if alt { self.in_h } else { a - (out_h - a) };
-                self.in_h = in_h;
                 let mut params = json!({"id": id.0, "x": a.x, "y": a.y, "in": [in_h.x, in_h.y], "out": [out_h.x, out_h.y]});
                 if let Some(si) = subpath {
                     params["subpath"] = json!(si);

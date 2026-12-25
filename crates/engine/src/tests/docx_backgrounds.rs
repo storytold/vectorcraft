@@ -55,10 +55,20 @@ fn a_plain_white_page_background_has_no_warning() {
         (r#"<w:background w:color="auto"/>"#.to_string(), false),
         (r#"<w:background w:color="ffffff" w:themeColor="accent5"/>"#.to_string(), false),
         (r#"<w:background w:themeColor="background1"/>"#.to_string(), false),
+        // The theme's white is grey when it is shaded.
+        (r#"<w:background w:themeColor="light1" w:themeShade="80"/>"#.to_string(), true),
+        (r#"<w:background w:themeColor="background1" w:themeShade="F2"/>"#.to_string(), true),
+        (r#"<w:background w:themeColor="light1" w:themeShade="FF"/>"#.to_string(), false),
+        (r#"<w:background w:color="FFFFFF" w:themeColor="light1" w:themeShade="80"/>"#.to_string(), false),
         (vml(r#"fillcolor="white [3212]""#, "<v:fill/>"), false),
         (vml(r##"fillcolor="#FFF""##, r#"<v:fill type="solid"/>"#), false),
         (vml(r#"fill="f""#, picture), false),
         (vml("", r#"<v:fill r:id="rId1" type="frame" on="f"/>"#), false),
+        // The fill's own `on` goes before that of the element.
+        (vml(r#"fill="f""#, r#"<v:fill r:id="rId1" type="frame" on="t"/>"#), true),
+        (vml(r#"filled="f""#, r#"<v:fill color="red" on="t"/>"#), true),
+        (vml(r#"fill="t""#, r#"<v:fill r:id="rId1" type="frame" on="f"/>"#), false),
+        (vml(r#"fill="f""#, r#"<v:fill color="white" on="t"/>"#), false),
     ];
     for (background, shows) in cases {
         let expected = if shows { vec![LEFT_OUT.to_string()] } else { vec![] };

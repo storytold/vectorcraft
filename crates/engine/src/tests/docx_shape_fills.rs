@@ -213,6 +213,20 @@ fn a_vml_shape_takes_whether_it_is_filled_from_its_type() {
     assert_eq!(placed(&filled), (format!("Text{ART}{ART}{ART}"), vec![]));
 }
 
+/// The `on` of a VML fill goes before what its shape and the shape's type say.
+#[test]
+fn a_vml_fill_says_itself_whether_it_is_on() {
+    let shape =
+        |attrs: &str, on: &str| vml(&format!(r#"style="width:30pt;height:15pt" {attrs}"#), &format!(r#"r:id="rId1" type="frame" on="{on}""#), "");
+    let unfilled = r#"<w:pict><v:shapetype id="open" filled="f"><v:path/></v:shapetype>"#;
+    for attrs in [r#"filled="f""#, r##"type="#open""##, r##"type="#_x0000_t75""##] {
+        let drawing = |on: &str| shape(attrs, on).replacen("<w:pict>", unfilled, 1);
+        assert_eq!(placed(&[drawing("t")]), (format!("Text{ART}"), vec![]), "{attrs}");
+        assert_eq!(placed(&[drawing("f")]), ("Text".to_string(), vec![]), "{attrs}");
+    }
+    assert_eq!(placed(&[shape(r#"filled="t""#, "f")]), ("Text".to_string(), vec![]));
+}
+
 /// A VML rectangle `width` by 15 points of the shape type `kind`, with a picture that fills it.
 fn of_type(kind: &str, width: u32) -> String {
     vml(&format!(r##"type="#{kind}" style="width:{width}pt;height:15pt""##), r#"r:id="rId1" type="frame""#, "")

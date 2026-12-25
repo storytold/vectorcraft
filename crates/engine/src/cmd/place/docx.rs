@@ -69,7 +69,7 @@ use std::collections::HashMap;
 
 use craft_xml::{Canonical, Doctype, El, Limits, Names, Options};
 use vectorcraft_doc::text::{INLINE_CHAR, Kashida, ListCounts, ParaList};
-use vectorcraft_doc::{CharPosition, CharStyle, InlineArt, Justify, ParaDirection, ParaStyle, ScriptMetrics, TabAlign, TabStop, TextRun};
+use vectorcraft_doc::{CharPosition, CharStyle, Justify, ParaDirection, ParaStyle, ScriptMetrics, TabAlign, TabStop, TextRun};
 
 use super::text::{self, Story};
 use super::{EngineError, Paint, Result, bad, fileio};
@@ -79,7 +79,7 @@ mod background;
 mod headers;
 mod lists;
 mod notes;
-mod pictures;
+pub(super) mod pictures;
 mod shape_text;
 
 /// Word documents as `file.place` reports them (not a format `document.open` reads).
@@ -167,14 +167,10 @@ fn import_within(bytes: &[u8], limits: pictures::Limits, cmd: &str) -> Result<(S
         return Err(bad(cmd, "not a Word document: its main part is not a WordprocessingML document"));
     }
     let folder = main.rfind('/').and_then(|i| main.get(..=i)).unwrap_or_default();
-    let drawings = pictures::Drawings::new(&zip, &main, limits, cmd)?;
-    let mut room = Room::after(&zip, &main, MAX_PART);
-    let notes = notes::read(&zip, &main, &doc, &mut room, cmd);
-    let headers = headers::read(&zip, (&main, &doc), &drawings, &mut room, cmd);
-    let background = background::warning(&zip, (&main, &doc), &mut room, cmd);
+    let (notes, headers);
     // The theme and the numbering part, whose drawings the reader refers to.
     let (mut theme_doc, mut numbering_doc) = (None, None);
-    let mut r = Reader { pictures: drawings, notes: notes::Notes::new(&notes), ..Reader::default() };
+    let mut r = Reader { pictures: pictures::Drawings::new(&zip, &main, limits, cmd)?, ..Reader::default() };
     // What is left out because the package lacks a part that a relationship names.
     let mut missing = vec![];
     let mut named = |kind: &str, default: &str, what: &str| -> Result<String> {
@@ -186,21 +182,22 @@ fn import_within(bytes: &[u8], limits: pictures::Limits, cmd: &str) -> Result<(S
         Ok(name)
     };
     let theme = named("theme", "theme/theme1.xml", "theme fonts")?;
+    let mut theme_drawings = None;
     if let Some(xml) = part(&zip, &theme, cmd)? {
         let doc = &*theme_doc.insert(parse(&xml, &theme, cmd)?);
         r.theme_fonts(doc);
-        r.pictures.theme(doc, &theme, &mut room, cmd);
+        theme_drawings = Some(doc);
     }
     // Read before the styles, which name its lists. A document whose numbering part can't be read
     // is placed without its lists.
     let lists = "list numbers, bullets and list indents";
     let numbering = named("numbering", "numbering.xml", lists)?;
-    let mut unread = None;
+    let (mut numbering_drawings, mut unread) = (None, None);
     match part(&zip, &numbering, cmd).and_then(|xml| xml.map(|xml| parse(&xml, &numbering, cmd)).transpose()) {
         Ok(Some(doc)) => {
             let doc = &*numbering_doc.insert(doc);
             r.numbering(doc);
-            r.pictures.bullets(doc, &numbering, &mut room, cmd);
+            numbering_drawings = Some(doc);
         }
         Ok(None) => {}
         Err(e) => unread = Some(format!("the Word document's {lists} were left out: {}", reason(e))),
@@ -210,7 +207,21 @@ fn import_within(bytes: &[u8], limits: pictures::Limits, cmd: &str) -> Result<(S
         r.styles(&parse(&xml, &styles, cmd)?);
     }
     let mut headers_placed = false;
-    if let Some(body) = child(&doc, "body") {
+    let body = child(&doc, "body");
+    let mut room = Room::after(&zip, &main, MAX_PART);
+    // The styles tell which references are in hidden text.
+    notes = notes::read(&zip, &main, body.map(|body| r.refers(body)).unwrap_or_default(), &mut room, cmd);
+    headers = headers::read(&zip, (&main, &doc), &r.pictures, &mut room, cmd);
+    let background = background::warning(&zip, (&main, &doc), &mut room, cmd);
+    // The pictures of the theme and the picture bullets take what the text leaves.
+    if let Some(doc) = theme_drawings {
+        r.pictures.theme(doc, &theme, &mut room, cmd);
+    }
+    if let Some(doc) = numbering_drawings {
+        r.pictures.bullets(doc, &numbering, &mut room, cmd);
+    }
+    if let Some(body) = body {
+        r.notes = notes::Notes::new(&notes);
         r.pictures.define(body);
         r.block(body, 0);
         r.text_boxes();
@@ -621,6 +632,7 @@ impl Para {
 }
 
 /// A style of the styles part.
+#[derive(Clone)]
 struct Style {
     based_on: Option<String>,
     run: RunProps,
@@ -648,7 +660,8 @@ struct Dropped {
     paras: usize,
     /// The runs of one character formatting.
     runs: usize,
-    /// The formatting of the last paragraph mark dropped with no text before it.
+    /// The formatting of the last paragraph mark dropped with no text before it. `runs` counts its
+    /// run, in which the next text can go on.
     mark: Option<Chars>,
 }
 
@@ -1228,12 +1241,14 @@ impl<'a> Reader<'a> {
             // Nothing of the story is kept.
             if from.pending.is_none() {
                 // No text is before the story, so no paragraph break is written again before the
-                // next text. The story's last paragraph and its break count here, and so does its
-                // first run, unless it goes on in the formatting of the mark before it.
-                self.dropped.runs += usize::from(self.spans.first().is_some_and(|(_, chars)| Some(*chars) != self.dropped.mark));
+                // next text. The story's last paragraph and its break count here, and so do its first
+                // run and the break's, unless the break goes on in the run before it.
+                let run = self.spans.last().map(|(_, chars)| *chars).or(self.dropped.mark);
+                self.dropped.runs += usize::from(!self.spans.is_empty());
                 if let Some((_, mark)) = last {
                     self.dropped.paras += 1;
                     self.dropped.len += 1;
+                    self.dropped.runs += usize::from(run != Some(mark));
                     self.dropped.mark = Some(mark);
                 }
             }
@@ -1327,6 +1342,11 @@ impl<'a> Reader<'a> {
         let runs = self.spans.len() + self.dropped.runs;
         match self.spans.last_mut() {
             Some((s, f)) if *f == chars && chars.picture.is_none() => s.push(c),
+            // It goes on in the run of the dropped break before it, which is counted in `spans` now.
+            None if self.dropped.mark == Some(chars) && runs <= MAX_RUNS => {
+                self.dropped.runs = self.dropped.runs.saturating_sub(1);
+                self.spans.push((c.to_string(), chars));
+            }
             _ if runs >= MAX_RUNS => self.full = true,
             _ => self.spans.push((c.to_string(), chars)),
         }
@@ -1438,11 +1458,7 @@ impl<'a> Reader<'a> {
             }
             let style = self.style(chars);
             if let Some(picture) = chars.picture {
-                // Its size and symbol are known when it is placed.
-                let art = InlineArt { baseline_shift: style.baseline_shift, ..InlineArt::new("") };
-                let plain = CharPosition::Normal;
-                let style = CharStyle { baseline_shift: 0.0, underline: false, strikethrough: false, small_caps: None, position: plain, ..style };
-                runs.push(TextRun::inline(art, style));
+                runs.push(super::pictures::run(style));
                 if chars.marker {
                     pictures.markers.insert(pictures.shown.len());
                 }
@@ -1590,7 +1606,7 @@ mod tests {
 
     /// The paragraph break before a blank text box is written again for the next one, so it is one
     /// run however many text boxes are blank. Each blank text box's paragraph and text still count,
-    /// and as much when no text is before them.
+    /// and as much when no text is before them. The run of the breaks is dropped with them then.
     #[test]
     fn blank_text_boxes_count_the_break_before_them_as_one_run() {
         let story =
@@ -1604,9 +1620,9 @@ mod tests {
             assert_eq!((r.len, r.spans.len(), r.full), (text.len(), text.len(), false));
             (r.dropped.len, r.dropped.paras, r.dropped.runs)
         };
-        for text in ["a", ""] {
-            assert_eq!(dropped(text, vec![&empty; 3]), (3, 3, 0), "{text:?}");
-            assert_eq!(dropped(text, vec![&empty, &blank]), (6, 2, 2), "{text:?}");
+        for (text, breaks) in [("a", 0), ("", 1)] {
+            assert_eq!(dropped(text, vec![&empty; 3]), (3, 3, breaks), "{text:?}");
+            assert_eq!(dropped(text, vec![&empty, &blank]), (6, 2, 2 + breaks), "{text:?}");
         }
         // Blank text boxes in the formatting of their marks are one run: the one the break written
         // again starts, or the first text box's.
@@ -1644,5 +1660,44 @@ mod tests {
         assert!(!boxes_place(half, Some(&text)));
         assert!(boxes_place(half, None));
         assert!(!boxes_place(half + 1, None));
+    }
+
+    /// Text after blank text that has the most runs goes on in the last of them where it has the
+    /// formatting of the break between them. In another formatting it is one run more, and so is a
+    /// break in a formatting of its own.
+    #[test]
+    fn text_goes_on_in_the_last_run_of_the_blank_text_before_it() {
+        let story = |inside: &str| parse(&format!(r#"<w:txbxContent xmlns:w="{}">{inside}</w:txbxContent>"#, W[0]), "box", "test").unwrap();
+        let (bold, mark) = ("<w:rPr><w:b/></w:rPr>", "<w:pPr><w:rPr><w:b/></w:rPr></w:pPr>");
+        let pair = format!("<w:r>{bold}<w:t>\u{A0}</w:t></w:r><w:r><w:t>\u{A0}</w:t></w:r>");
+        // As many runs as are placed, and one fewer: the last one is in regular type.
+        let most = pair.repeat(MAX_RUNS / 2);
+        let fewer = most.strip_prefix(&format!("<w:r>{bold}<w:t>\u{A0}</w:t></w:r>")).unwrap();
+        let text = |props: &str| story(&format!("<w:p><w:r>{props}<w:t>Box</w:t></w:r></w:p>"));
+        // The blank text is a text box's, or the main text's.
+        let place = |blank: &str, text: &El| {
+            let blank = story(&format!("<w:p>{blank}</w:p>"));
+            let results = [true, false].map(|boxed| {
+                let mut r = Reader::default();
+                if boxed {
+                    r.boxes.push(&blank);
+                } else {
+                    r.block(&blank, 0);
+                }
+                r.boxes.push(text);
+                r.text_boxes();
+                let runs = r.spans.len() + r.dropped.runs;
+                r.finish("test").is_ok().then_some(runs)
+            });
+            assert_eq!(results[0], results[1]);
+            results[0]
+        };
+        let (regular_box, bold_box) = (text(""), text(bold));
+        assert_eq!(place(&most, &regular_box), Some(MAX_RUNS));
+        assert_eq!(place(&most, &bold_box), None);
+        assert_eq!(place(fewer, &bold_box), Some(MAX_RUNS));
+        assert_eq!(place(&format!("{mark}{fewer}"), &bold_box), Some(MAX_RUNS));
+        assert_eq!(place(&format!("{mark}{fewer}"), &regular_box), None);
+        assert_eq!(place(&format!("{mark}{most}"), &bold_box), None);
     }
 }

@@ -965,6 +965,7 @@ mod tests {
     #[test]
     fn an_image_past_1_gb_and_2_to_the_28_pixels_opens_on_a_64_bit_desktop_build() {
         if !LARGE_IMAGES {
+            eprintln!("skipped: only a 64-bit build that isn't for the web reads images this large");
             return;
         }
         // 18919 × 18919 RGB pixels: 358 million pixels, 1.07 GB decoded (#4366).
