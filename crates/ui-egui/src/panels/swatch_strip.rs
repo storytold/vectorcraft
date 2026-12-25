@@ -2,7 +2,7 @@
 //! that wraps to the room the panel has. Docked along the bottom of the window (`window.panel.dock {panel:
 //! "swatchStrip", anchor: "canvas", placement: {"Edge": "Bottom"}}`, or a drop on the bottom edge) the chips run
 //! across in one line; in a dock column or a narrow floating window they wrap down the column, and scroll when they
-//! do not fit.
+//! do not fit. A dock column or floating window with no other panel in it narrows to one chip ([`least_size`]).
 //!
 //! A click on a chip, or Space or Enter on the focused chip, sets the fill (`paint.setFill`); a right-click, an
 //! Alt-click, Shift+F10 (or the Menu key off macOS) on the focused chip, or a screen reader's context menu action
@@ -13,12 +13,18 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::{Arc, Weak};
 
+use craft::behavior::{IconId, Proposal};
 use craft::theme::Srgba;
 use craft::ui::choice::Swatch;
 use craft::ui::contract::overlay::offer_context_menu;
 use craft::ui::contract::{Props as _, Scroll, Show as _, ShowContainer as _};
+use craft::ui::display::Icon;
+use craft::ui::layout::RowAlign;
 use craft::ui::layout_components::{Row, Stack};
-use egui::{Event, PointerButton, Rect, Ui};
+use craft::ui::primitives::IconSpec;
+use craft::ui::runtime::env::Env;
+use craft::ui::style::StyleCx;
+use egui::{Event, PointerButton, Rect, Ui, Vec2, vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::Document;
@@ -26,9 +32,20 @@ use vectorcraft_doc::Document;
 use super::color::indicator_color;
 use super::srgba;
 use crate::VectorcraftApp;
+use crate::panel_docking::PANEL_MIN_WIDTH;
 
 /// The panel's id, as `window.panel` takes it.
 pub const ID: &str = "swatchStrip";
+
+/// The panel's icon: in the icon column, and in its message while no document is open.
+pub const ICON: &str = "swatch-book";
+
+/// The least size of the panel's body: one chip with the panel's padding around it, and beside the chip the scroll bar.
+/// A chip is as high and wide as a control, which grows with the line height of the interface font.
+pub fn least_size(style: &StyleCx<'_>) -> Vec2 {
+    let chip = style.control().height + 2.0 * style.tokens.space.pad.regular;
+    vec2(chip + style.tokens.size.handle.sm, chip)
+}
 
 /// One chip: its name, the color it shows (`None`: the None chip) and the paint params a pick sends.
 struct Chip {
@@ -120,10 +137,32 @@ fn display(app: &VectorcraftApp) -> Option<Rc<StripDisplay>> {
     }))
 }
 
+/// What the strip shows while no document is open: the message, or the panel's icon where the panel is narrower than
+/// the other panels' minimum or too short for the message. The icon's name and tooltip say what the message says.
+fn no_document(ui: &mut Ui) {
+    let (title, body) = (tl!("No document"), tl!("Open a document to see its swatches."));
+    let room = ui.available_size();
+    let padding = 2.0 * Env::of(ui).tokens.tokens().space.pad.regular;
+    // Half a point of slack for a size rounded to whole pixels: a flyout is made as tall as the message measures.
+    let fits = room.x + padding + 0.5 >= PANEL_MIN_WIDTH && {
+        let message = Stack::new().id_salt("strip-message").measure_in(ui, Proposal::Width(room.x), |ui, _| {
+            super::empty_state(ui, ICON, title, body);
+        });
+        message.y <= room.y + 0.5
+    };
+    if fits {
+        super::empty_state(ui, ICON, title, body);
+    } else {
+        Row::new().fill_width().align(RowAlign::Center).show(ui, |ui, _| {
+            Icon::new(IconSpec::svg(IconId::new(ICON))).label(title).tooltip(body).show(ui);
+        });
+    }
+}
+
 /// The panel's body.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let Some(display) = display(app) else {
-        super::empty_state(ui, "swatch-book", tl!("No document"), tl!("Open a document to see its swatches."));
+        no_document(ui);
         return;
     };
     let StripDisplay { chips, keys } = display.as_ref();

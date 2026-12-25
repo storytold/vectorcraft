@@ -1,0 +1,210 @@
+//! The Swatch Strip docked or floating at its least width: one chip wide.
+
+use egui::accesskit::Role;
+
+use super::*;
+use crate::panels::swatch_strip::ID;
+
+/// The title of the strip, which names its tab and its body.
+const TITLE: &str = "Swatch Strip";
+
+/// The Swatch Strip in a column of its own beside the main column of the end dock, as wide as a new column.
+fn docked() -> Harness {
+    let mut h = Harness::new();
+    h.app.run("window.panel.dock", json!({"panel": ID, "anchor": "properties", "placement": {"Column": {"after": false}}})).unwrap();
+    h.frames(3);
+    h
+}
+
+/// Where the strip's column was last drawn.
+fn strip_column(h: &Harness) -> Rect {
+    column_rect(&h.app, ID).expect("the strip's column is drawn")
+}
+
+/// Drags the inner edge of the strip's column far past its least width.
+fn narrow(h: &mut Harness) {
+    let column = strip_column(h);
+    let edge = pos2(column.left() + 1.0, column.center().y);
+    h.drag(edge, edge + vec2(column.width(), 0.0));
+}
+
+/// The strip's least width under the theme of the last frame.
+fn least(h: &Harness) -> f32 {
+    h.app.dock_rt.specs.strip_least[0]
+}
+
+/// The nodes of `role` centered in `area` in the last frame, each with its label, from the top down.
+fn nodes_in(h: &Harness, role: Role, area: Rect) -> Vec<(String, Rect)> {
+    let rect = |b: egui::accesskit::Rect| Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32));
+    let mut found: Vec<_> = h
+        .nodes
+        .iter()
+        .filter(|(_, node)| node.role() == role)
+        .filter_map(|(_, node)| Some((node.label().unwrap_or_default().to_owned(), rect(node.bounds()?))))
+        .filter(|(_, at)| at.is_positive() && area.contains(at.center()))
+        .collect();
+    found.sort_by(|(_, a), (_, b)| a.top().total_cmp(&b.top()));
+    found
+}
+
+/// Asserts that the chips shown in `panel` start with None, and that each lies below the one before it, inside `panel`
+/// from side to side.
+fn assert_one_column(h: &Harness, panel: Rect) {
+    let shown = nodes_in(h, Role::ColorWell, panel);
+    assert_eq!(shown.first().map(|(name, _)| name.as_str()), Some("None"), "the None chip comes first");
+    let chips: Vec<Rect> = shown.into_iter().map(|(_, at)| at).collect();
+    assert!(chips.len() > 2, "the strip shows its chips: {chips:?}");
+    let first = chips[0];
+    assert!((first.width() - first.height()).abs() < 1.0, "the chip shows its whole width: {first:?}");
+    let (before, after) = (first.left() - panel.left(), panel.right() - first.right());
+    assert!(after >= before - 0.5, "the padding and the scroll bar have room beside the chip: {before} before it, {after} after it");
+    for pair in chips.windows(2) {
+        assert!(pair[1].top() >= pair[0].bottom(), "each chip lies below the one before it: {pair:?}");
+    }
+    for chip in chips {
+        assert!(chip.left() >= panel.left() && chip.right() <= panel.right(), "the chip {chip:?} is inside {panel:?}");
+    }
+}
+
+/// A column with nothing but the strip drags down to one chip wide, and the width comes back with the saved settings.
+#[test]
+fn a_column_of_the_strip_alone_drags_down_to_one_chip() {
+    let mut h = docked();
+    let before = strip_column(&h).width();
+    assert!(before >= PANEL_MIN_WIDTH, "a strip docked in a new column opens as wide as other panels: {before}");
+    narrow(&mut h);
+    let column = strip_column(&h);
+    assert!((column.width() - least(&h)).abs() < 1.0, "the column stops at one chip: {column:?}");
+    assert_one_column(&h, column);
+    let chip = nodes_in(&h, Role::ColorWell, column)[0].1;
+    assert!(column.width() < 3.0 * chip.width(), "there is no room for a second chip and padding: {column:?} around {chip:?}");
+
+    let saved = serde_json::to_vec(&h.app.ui).unwrap();
+    let loaded = UiState::read_preferences(&saved).expect("the settings load").ui;
+    let mut again = Harness::new();
+    again.set_layout(layout_of(&loaded).clone());
+    again.frames(3);
+    assert!((strip_column(&again).width() - column.width()).abs() < 1.0, "the saved width comes back: {:?}", strip_column(&again));
+}
+
+/// A strip that shares its column with another panel, in a group under it or as a tab beside it, keeps the other panel's
+/// minimum width.
+#[test]
+fn a_strip_beside_another_panel_keeps_the_wider_minimum() {
+    for place in ["below", "onto"] {
+        let mut h = docked();
+        h.app.run("window.panel.dock", json!({"panel": "info", place: ID})).unwrap();
+        h.frames(3);
+        narrow(&mut h);
+        let column = strip_column(&h);
+        assert!((column.width() - PANEL_MIN_WIDTH).abs() < 1.0, "Info docked {place} the strip keeps its own width: {column:?}");
+    }
+}
+
+/// A floating strip narrows to one chip as a docked one does.
+#[test]
+fn a_floating_strip_narrows_to_one_chip() {
+    let mut h = Harness::new();
+    h.app.run("window.panel.float", json!({"panel": ID, "x": 300, "y": 200, "width": 260, "height": 400})).unwrap();
+    h.frames(3);
+    let rect = float_rect(&h, ID);
+    let grip = pos2(rect.right() - 1.0, rect.center().y);
+    h.drag(grip, grip - vec2(rect.width(), 0.0));
+    let width = body_width(&h, TITLE);
+    assert!((width - least(&h)).abs() < 1.0, "the window stops at one chip: {width}");
+    let window = Rect::from_min_size(rect.min, vec2(width, rect.height()));
+    assert_one_column(&h, window);
+}
+
+/// A floating strip with another panel in its window keeps that panel's minimum width, also as the window's first panel.
+#[test]
+fn a_floating_strip_with_another_panel_keeps_the_wider_minimum() {
+    for (panel, title, minimum) in [("info", "Info", PANEL_MIN_WIDTH), ("appearance", "Appearance", APPEARANCE_MIN_WIDTH)] {
+        for place in ["below", "onto"] {
+            let mut h = Harness::new();
+            h.app.run("window.panel.float", json!({"panel": ID, "x": 300, "y": 200, "width": 400, "height": 400})).unwrap();
+            h.app.run("window.panel.float", json!({"panel": panel, place: ID})).unwrap();
+            h.frames(3);
+            let rect = float_rect(&h, ID);
+            let grip = pos2(rect.right() - 1.0, rect.center().y);
+            h.drag(grip, grip - vec2(rect.width(), 0.0));
+            let width = body_width(&h, title);
+            assert!((width - minimum).abs() < 1.0, "{title} {place} the strip stops at its own minimum: {width}");
+        }
+    }
+}
+
+/// At its least width the strip's group keeps its panel menu, which closes the panel, and a drag of its header moves the
+/// strip out of the dock.
+#[test]
+fn a_slim_strips_header_still_opens_its_menu_and_moves_it() {
+    let menu_button = |h: &Harness| {
+        let column = strip_column(h);
+        let menu =
+            nodes_in(h, Role::Button, column).into_iter().find(|(name, _)| name == "Panel Menu").expect("the slim header has its menu button").1;
+        assert!(column.contains_rect(menu), "the menu button {menu:?} is whole inside {column:?}");
+        menu
+    };
+    let mut h = docked();
+    narrow(&mut h);
+    let menu = menu_button(&h);
+    h.click(menu.center());
+    h.frames(3);
+    let close = h.named("Close", Role::MenuItem).expect("the panel menu has Close");
+    h.click(close.center());
+    h.frames(3);
+    assert!(h.layout().place(&ID.to_owned()).is_none(), "Close in the menu closes the strip");
+
+    let mut h = docked();
+    narrow(&mut h);
+    let (column, menu) = (strip_column(&h), menu_button(&h));
+    let header = pos2((column.left() + menu.left()) / 2.0, menu.center().y);
+    h.drag(header, h.canvas().center());
+    h.frames(3);
+    assert!(floating_window(&h.layout(), ID).is_some(), "a drag from the header takes the strip out of the dock");
+}
+
+/// A slim strip with more chips than it has room for scrolls with the wheel to its last one.
+#[test]
+fn a_slim_strip_scrolls_to_its_last_chip() {
+    let mut h = Harness::new();
+    for i in 0..80 {
+        h.app.run("swatch.new", json!({"name": format!("Tone {i}"), "color": format!("#{:02x}4080", 3 * i)})).unwrap();
+    }
+    h.app.run("window.panel.dock", json!({"panel": ID, "anchor": "properties", "placement": {"Column": {"after": false}}})).unwrap();
+    h.frames(3);
+    narrow(&mut h);
+    let column = strip_column(&h);
+    let in_view = |h: &Harness| nodes_in(h, Role::ColorWell, column).iter().any(|(name, chip)| name == "Tone 79" && column.contains_rect(*chip));
+    assert!(!in_view(&h), "the last chip starts below the column's end");
+    let wheel = Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(0.0, -600.0),
+        modifiers: Default::default(),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+    };
+    for _ in 0..12 {
+        h.frame(vec![Event::PointerMoved(column.center()), wheel.clone()]);
+    }
+    h.frames(10);
+    assert!(in_view(&h), "the wheel brings the last chip into view");
+}
+
+/// With no document open a slim strip shows an icon named as the message is; a column as wide as other panels shows the
+/// message itself.
+#[test]
+fn a_slim_strip_without_a_document_shows_an_icon_for_its_message() {
+    let mut h = docked();
+    h.app.session.execute("file.close", &json!({"index": 0})).unwrap();
+    h.app.sync_views();
+    h.frames(3);
+    assert!(h.app.session.active().is_none(), "no document is open");
+    let message = |h: &Harness| painted_text(h, |text| text.contains("see its swatches"));
+    assert!(message(&h).is_some(), "a wide strip shows the message");
+    narrow(&mut h);
+    let column = strip_column(&h);
+    assert!(message(&h).is_none(), "a slim strip has no room for the message");
+    let icon = h.named("No document", Role::Image).expect("the icon is named as the message is");
+    assert!(column.contains_rect(icon), "the icon {icon:?} is whole inside {column:?}");
+}

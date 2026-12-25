@@ -15,6 +15,7 @@ mod color_flyout;
 mod font_menu;
 mod layers_keys;
 mod layers_locate;
+mod slim_strip;
 mod stop_popover;
 mod tool_options;
 mod tool_rail;

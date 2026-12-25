@@ -445,7 +445,8 @@ Swatch Strip panel (`window.panel {panel: "swatchStrip"}`): a None chip, then th
 swatches outside any color group, then each group's; gradient and pattern swatches are left out), in a row of chips
 that wraps to the panel's room and scrolls when they do not fit. `window.panel.dock {panel: "swatchStrip", anchor:
 "canvas", placement: {"Edge": "Bottom"}}` docks it along the window's bottom edge, where the chips run across in one
-line. A click on a chip runs `paint.setFill {swatch}` (`{none: true}` for None) and a right-click, an Alt-click,
+line. Alone in a dock column or a floating window, the strip narrows to one chip.
+A click on a chip runs `paint.setFill {swatch}` (`{none: true}` for None) and a right-click, an Alt-click,
 Shift+F10 (or the Menu key off macOS) on the focused chip, or a screen reader's context menu action runs `paint.setStroke`, both
 with `focus: false`, so the active proxy stays as it was.
 
