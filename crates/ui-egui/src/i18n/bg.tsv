@@ -1716,6 +1716,8 @@ font-technology	Variable	Променливи
 @id	fontsPanel.display	За заглавия
 @id	fontPicker.scriptFilter	Писменост
 @id	fontPicker.classScript	Калиграфски
+@id	fontsBrowse.variable	Променлив
+@id	fontPicker.formatVariable	Променлив
 	Search fonts	Търсене на шрифтове
 	Search installed fonts	Търсене в инсталираните шрифтове
 	Selected text	Избран текст
