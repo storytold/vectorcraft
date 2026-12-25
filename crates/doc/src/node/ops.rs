@@ -979,7 +979,7 @@ impl Node {
         if let Some(generated) = &mut e.generated {
             generated.transform(a, sc);
         }
-        for b in [&mut e.slicing_box, &mut e.layout_box].into_iter().flatten() {
+        for b in [&mut e.slicing_box, &mut e.layout_box, &mut e.gradient_box].into_iter().flatten() {
             *b = a.transform_rect_bbox(*b);
         }
     }

@@ -462,6 +462,115 @@ fn a_freeform_gradients_points_spread_by_the_box_it_fits() {
     assert!(!red(colors[0].2) && !red(colors[1].2) && red(colors[2].2), "{colors:?}");
 }
 
+/// A freeform gradient with a red point at `red` and a blue point at `blue`, each with its spread.
+fn red_and_blue(red: (Point, f32), blue: (Point, f32)) -> Paint {
+    use vectorcraft_doc::color::{Freeform, FreeformPoint, Gradient, GradientPaint};
+    let point = |(at, spread): (Point, f32), color: Color| FreeformPoint { spread, ..FreeformPoint::new(at, color) };
+    let mut g = GradientPaint::new(Gradient { kind: GradientKind::Freeform, ..Gradient::default() });
+    let points = vec![point(red, Color::rgb(1.0, 0.0, 0.0)), point(blue, Color::rgb(0.0, 0.0, 1.0))];
+    g.set_freeform(Freeform { points, ..Freeform::default() });
+    Paint::Gradient(Box::new(g))
+}
+
+/// The meshes of `art` under Extrude & Bevel seen straight on.
+fn extruded(art: &Node) -> Vec<SolidMesh> {
+    let front = json!({"rotationX": 0.0, "rotationY": 0.0, "rotationZ": 0.0});
+    let mut solid = art.clone();
+    solid.appearance.effects.push(vectorcraft_render::effects::new_effect("threeD.extrude", &front).unwrap());
+    vectorcraft_render::effects::three_d_meshes(&solid).unwrap()
+}
+
+/// The picture of 256 pixels that the one solid of `art` ([`extruded`]) is exported with, and `art`
+/// as the canvas draws it without the effect, pixel for pixel under the picture.
+fn exported_and_drawn(art: &Node) -> (image::RgbaImage, vectorcraft_render::Rendered) {
+    let doc = Document::new(612.0, 792.0);
+    let parts = extruded(art);
+    assert_eq!(parts.len(), 1);
+    let frame = parts[0].paint.as_ref().unwrap_or_else(|| panic!("one color")).art_bounds().unwrap();
+    let mut budget = TextureBudget::default();
+    let made = textures(&doc, &parts, 256, &mut budget, &mut TextureReads::default()).unwrap();
+    let picture = image::load_from_memory(&made[0].as_ref().unwrap().png).unwrap().to_rgba8();
+    let (w, h) = picture.dimensions();
+    // One picture, drawn once.
+    assert_eq!((budget.pixels, budget.averaged), (u64::from(w) * u64::from(h), false));
+    let view = Affine::scale(256.0 / frame.width().max(frame.height())) * Affine::translate((-frame.x0, -frame.y0));
+    let size = |v: u32| u16::try_from(v).unwrap();
+    let drawn = vectorcraft_render::Renderer::new().render_node(&doc, &Arc::new(art.clone()), size(w), size(h), view).unwrap();
+    (picture, drawn)
+}
+
+/// How far apart two colors are on the channel that differs most.
+fn apart(a: [u8; 4], b: [u8; 4]) -> u8 {
+    a.iter().zip(b).map(|(a, b)| a.abs_diff(b)).max().unwrap()
+}
+
+/// A freeform gradient on a square that a clipping path cuts is exported as the canvas draws the cut
+/// square: its points spread by the size of the whole square. A solid color takes no picture.
+#[test]
+fn a_freeform_gradient_on_clipped_art_is_exported_as_the_canvas_draws_it() {
+    let cut = |fill: Paint| {
+        let square = |id: u64, side: f64| {
+            let area = Rect::new(100.0, 100.0, 100.0 + side, 100.0 + side);
+            Node::path(NodeId(id), craft_geom::shapes::rectangle(area), Appearance::default())
+        };
+        let mut clip = square(2, 50.0);
+        if let NodeKind::Path { clipping, .. } = &mut clip.kind {
+            *clipping = true;
+        }
+        let mut art = square(3, 100.0);
+        art.appearance = Appearance::basic(fill, Paint::None, 0.0).into();
+        Node::new(NodeId(1), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art)], clip: true })
+    };
+    // The red point's disc: 25 pt by the 100 pt square, and 12.5 pt by the 50 pt that the clip keeps.
+    let paint = red_and_blue((Point::new(115.0, 125.0), 0.5), (Point::new(145.0, 125.0), 0.04));
+    let (picture, drawn) = exported_and_drawn(&cut(paint));
+    assert_eq!(picture.dimensions(), (256, 256));
+    let at = |x: f64, y: f64| {
+        let (x, y) = (((x - 100.0) * 5.12) as u32, ((y - 100.0) * 5.12) as u32);
+        (picture.get_pixel(x, y).0, drawn.pixel(x, y))
+    };
+    for (what, x, y) in [("red point", 115.0, 125.0), ("in its disc", 134.0, 125.0), ("blue point", 145.0, 125.0), ("corner", 147.0, 147.0)] {
+        let (made, canvas) = at(x, y);
+        assert!(canvas[3] == 255 && apart(made, canvas) <= 8, "{what}: {made:?}, not {canvas:?}");
+    }
+    let [(red, _), (disc, _), (blue, _)] = [at(115.0, 125.0), at(134.0, 125.0), at(145.0, 125.0)];
+    assert!(red[0] > 200 && red[2] < 50 && disc[0] > 200 && disc[2] < 50 && blue[0] < 50 && blue[2] > 200, "{red:?} {disc:?} {blue:?}");
+    let mut budget = TextureBudget::default();
+    let solid = extruded(&cut(Paint::solid(Color::rgb(1.0, 0.0, 0.0))));
+    let made = textures(&Document::new(612.0, 792.0), &solid, 256, &mut budget, &mut TextureReads::default()).unwrap();
+    assert_eq!((made.len(), made.iter().flatten().count(), budget.pixels), (1, 0, 0));
+}
+
+/// A freeform gradient on type is exported as the canvas draws the type: by its layout for the fill
+/// of the object, and by the layout before the type is turned for the fill of its characters.
+#[test]
+fn a_freeform_gradient_on_type_is_exported_as_the_canvas_draws_it() {
+    let origin = Point::new(200.0, 200.0);
+    // On the crossbars of the first two letters: 20 pt and 84 pt along the line, 25 pt above it.
+    let paint = |xf: Affine| red_and_blue((xf * Point::new(20.0, -25.0), 0.8), (xf * Point::new(84.0, -25.0), 0.0));
+    let place = Affine::translate(origin.to_vec2());
+    let word = |fill: Paint| {
+        let style = vectorcraft_doc::CharStyle { size: 72.0, fill, ..Default::default() };
+        vectorcraft_doc::TextObject::point(origin, "HHH", style)
+    };
+    let mut object = Node::new(NodeId(1), NodeKind::Text(Box::new(word(Paint::None))));
+    object.appearance = Appearance::basic(paint(place), Paint::None, 0.0).into();
+    let mut turned = word(paint(Affine::IDENTITY));
+    turned.xf = place * Affine::rotate(std::f64::consts::FRAC_PI_4);
+    let characters = Node::new(NodeId(1), NodeKind::Text(Box::new(turned)));
+    for (what, art) in [("object", object), ("turned characters", characters)] {
+        let (picture, drawn) = exported_and_drawn(&art);
+        // The pixels that the type covers wholly.
+        let covered: Vec<([u8; 4], [u8; 4])> =
+            picture.enumerate_pixels().map(|(x, y, p)| (p.0, drawn.pixel(x, y))).filter(|(_, canvas)| canvas[3] == 255).collect();
+        assert!(covered.len() > 1000, "{what}: {}", covered.len());
+        let most = covered.iter().map(|(made, canvas)| apart(*made, *canvas)).max();
+        assert!(most.is_some_and(|most| most <= 16), "{what}: {most:?}");
+        let shows = |channel: usize| covered.iter().filter(|(made, _)| made[channel] > 200).count();
+        assert!(shows(0) > 100 && shows(2) > 0, "{what}: {} red, {} blue", shows(0), shows(2));
+    }
+}
+
 /// An export keeps the symbol readers of the last effects only, however many lists of graphics
 /// their parts carry, and a list read again keeps its reader.
 #[test]

@@ -965,7 +965,7 @@ fn surface_meshes(
         .into_iter()
         .map(|m| {
             let art = || vectorcraft_three_d::revolve_mesh_art(&m.mesh, b, options);
-            let paint = if shown { crate::MeshPaint::of(item, path.bounds(), shape.adrift, opacity * member, art) } else { None };
+            let paint = if shown { crate::MeshPaint::of(item, shape.gradient_box(), shape.adrift, opacity * member, art) } else { None };
             let averaged = shown && paint.is_none() && crate::solids::is_picture(item.paint());
             crate::SolidMesh { paint, averaged, material, surface: surface.clone(), projection, blend, ..m }
         })

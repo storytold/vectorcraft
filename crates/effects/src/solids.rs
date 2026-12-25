@@ -767,9 +767,10 @@ pub(crate) struct Profile {
     pub(crate) scopes: Vec<Scope>,
     /// The paints of `items` that the geometry effects moved where the outline does not tell.
     pub(crate) adrift: Adrift,
-    /// For type whose fills and strokes hold gradients, the box of its layout, which they fit, until
-    /// a geometry effect moves them.
-    pub(crate) layout: Option<Rect>,
+    /// The box its gradients fit where it is not the box of its outline, until a geometry effect
+    /// moves them: that of type ([`mesh_paint::type_box`]), and of the shape a clipping path cut the
+    /// outline from ([`vectorcraft_doc::NodeExtras::gradient_box`]).
+    pub(crate) fit: Option<Rect>,
     /// How many shapes the copies of its object make, itself included. They share the budget of
     /// geometry effects.
     pub(crate) share: usize,
@@ -778,7 +779,14 @@ pub(crate) struct Profile {
 impl Profile {
     /// The outline `path` of an object of its own, filled under `rule` and painted with `items`.
     pub(crate) fn new(path: PathData, rule: FillRule, items: Vec<AppearanceItem>) -> Self {
-        Self { path, rule, items, opacity: 1.0, scopes: vec![], adrift: Adrift::default(), layout: None, share: 1 }
+        Self { path, rule, items, opacity: 1.0, scopes: vec![], adrift: Adrift::default(), fit: None, share: 1 }
+    }
+
+    /// The box its gradients fit; `None` for an outline without bounds. It is the box of the outline
+    /// once an effect reshaped that: a gradient without a place then fits the new outline, and a
+    /// freeform one is [`carried::Adrift`].
+    pub(crate) fn gradient_box(&self) -> Option<Rect> {
+        self.fit.filter(|_| !self.adrift.freeform()).or_else(|| self.path.bounds())
     }
 }
 
@@ -3773,7 +3781,7 @@ fn meshes_for(
             // With Invisible Geometry a wall shows its mapped art alone, on no paint.
             let bare = maps.as_ref().is_some_and(|m| m.bare) && part.graphics.as_ref().is_some_and(|g| g.unrolled);
             let shown = surface.is_none() && !bare;
-            let paint = if shown { MeshPaint::of(item, shape.path.bounds(), shape.adrift, opacity, || art_of(&part.mesh, bounds)) } else { None };
+            let paint = if shown { MeshPaint::of(item, shape.gradient_box(), shape.adrift, opacity, || art_of(&part.mesh, bounds)) } else { None };
             let averaged = shown && paint.is_none() && is_picture(item.paint());
             // On an end the picture draws the paint itself, with the opacity of its own stops.
             if let Some(g) = part.graphics.as_mut().filter(|g| g.map.is_some() && !g.unrolled && paint.is_some()) {

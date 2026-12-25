@@ -515,12 +515,12 @@ impl Resolver<'_> {
                 self.count_apart(shapes.iter().filter(|s| s.share > 1).count())?;
                 let mut cut = vec![];
                 for mut s in shapes {
-                    if self.place
-                        && let Some(b) = s.path.bounds()
-                    {
+                    let fit = s.gradient_box().filter(|_| self.place);
+                    if let Some(b) = fit {
                         mesh_paint::before_cut(&mut s.items, b, s.adrift);
                     }
-                    if let Some(c) = self.clipped(&shape(n, s.path, s.rule, s.items), clip, depth + 1)? {
+                    let whole = mesh_paint::cut_from(shape(n, s.path, s.rule, s.items), fit);
+                    if let Some(c) = self.clipped(&whole, clip, depth + 1)? {
                         cut.push((s.scopes, c));
                     }
                 }
@@ -564,9 +564,8 @@ impl Resolver<'_> {
         };
         let mut pieces = vec![];
         for mut art in shapes {
-            if self.place
-                && let Some(b) = art.path.bounds()
-            {
+            let fit = art.gradient_box().filter(|_| self.place);
+            if let Some(b) = fit {
                 mesh_paint::before_cut(&mut art.items, b, art.adrift);
             }
             let Profile { path, rule, items, .. } = art;
@@ -582,7 +581,7 @@ impl Resolver<'_> {
                         };
                         if let Some(area) = area {
                             let painted = if self.every_fill { vec![item.clone()] } else { fills.clone() };
-                            pieces.push(Arc::new(shape(n, area, FillRule::NonZero, painted)));
+                            pieces.push(Arc::new(mesh_paint::cut_from(shape(n, area, FillRule::NonZero, painted), fit)));
                         }
                     }
                     AppearanceItem::Fill(_) => {}
@@ -592,7 +591,8 @@ impl Resolver<'_> {
                             let mut fill = FillLayer::new(s.paint.stroke_as_fill());
                             fill.opacity = s.opacity;
                             fill.blend = s.blend;
-                            pieces.push(Arc::new(shape(n, area, FillRule::NonZero, vec![AppearanceItem::Fill(fill)])));
+                            let piece = shape(n, area, FillRule::NonZero, vec![AppearanceItem::Fill(fill)]);
+                            pieces.push(Arc::new(mesh_paint::cut_from(piece, fit.map(|b| s.paint_bounds(b)))));
                         }
                     }
                 }

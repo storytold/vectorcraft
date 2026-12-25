@@ -21413,14 +21413,16 @@ effect, flat and unlit. Every face shows the point of the art it is made from: a
 with the twist and taper undone, a Revolve's surface the point of the profile that sweeps through it, and a Revolve's
 end cap the paint of its rim. Transparent stops and a pattern's gaps are clear in the texture. This placement is
 VectorCraft's own rule. A gradient fitted to type fits its layout, and art inside a clipping path keeps the part of the
-gradient that the clipping path shows. The effects before the 3D effect, of the object, its groups, and its fill or
+gradient that the clipping path shows. The points of a freeform gradient spread by the size of that layout, or of the
+whole art. The effects before the 3D effect, of the object, its groups, and its fill or
 stroke, move the paint as they move it on flat art: a gradient follows Transform, Free Distort and the Warp effects, and
 a pattern follows Transform with Transform Patterns on. Each copy of a Transform effect is then a solid of its own with
 its own place for the paint. One Transform makes at most 64 such solids. Past that, when the copies would have more
 faces than one object takes, before a 3D (Classic) effect, and on the fill or stroke that has the 3D effect, the copies
 are one solid, and a paint that would differ between them is one color. A contour gradient, a gradient along or across a
-stroke, a freeform gradient on type, on art inside a clipping path or on art that one of these effects moves, and the
-paint of a Revolve's or an Extrude & Bevel's side that shows graphics are exported in one color, the average of the
+stroke, a freeform gradient on art that one of these effects moves, on type or art inside a clipping path that
+any effect reshapes before the 3D effect, on type in perspective or on the characters of stretched or sheared type, and
+the paint of a Revolve's or an Extrude & Bevel's side that shows graphics are exported in one color, the average of the
 gradient's stops, or gray for a pattern, and `warnings` says so. A pattern that the document does not have is gray
 without a warning. A solid with a library surface has no texture of its
 gradient or pattern either: the surface's own base color replaces the paint, and a surface without one takes the paint's
