@@ -935,6 +935,54 @@ fn type_in_a_mask_on_a_plane_is_counted_before_it_is_outlined() {
     assert_eq!(drawn(&unlinked, 100), (true, 0, 3, true), "an unlinked mask");
 }
 
+/// A distorted Repeater in a linked opacity mask, also in a mask of that mask, is expanded on the plane
+/// without taking anything from what an export lets distorted Repeaters generate. With room for one
+/// Repeater, the one outside the mask fits.
+#[test]
+fn a_repeater_in_a_mask_on_a_plane_leaves_the_allowance_to_the_others() {
+    let repeater = |id: u64| {
+        let shape = |id: u64, side: f64| Arc::new(rect(id, 0.0, 0.0, side, side, 0.0));
+        let mut spec = RepeatSpec::repeater(vec![shape(id + 1, 10.0)], shape(id + 2, 100.0));
+        let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        grid.distorted = true;
+        let effects = vec![crate::new_effect("distort.transform", &json!({"moveH": 20})).unwrap()];
+        grid.boundary_distortion = Some(Box::new(BoundaryDistortion { outline: None, effects }));
+        Node { id: NodeId(id), ..repeat(spec) }
+    };
+    let masked = |id: u64, art: Node| {
+        let mut n = rect(id, 0.0, 0.0, 100.0, 100.0, 0.0);
+        n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+        n
+    };
+    // Whether the Repeaters fit in `room`, and what they take from it. No Repeater that fits stays live.
+    let drawn = |members: Vec<Node>, room: usize| {
+        let mut n = Node::group(NodeId(50), members.into_iter().map(Arc::new).collect());
+        n.extras_mut().flat_of = Some(Box::new(craft_geom::Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.001, 0.0, 1.0]])));
+        let group = Node::group(NodeId(49), vec![Arc::new(n)]);
+        let mut left = room;
+        let art = vectorcraft_doc::live::with_distorted_repeater_work(
+            &mut left,
+            |_| false,
+            false,
+            || crate::reshape::flat_art_drawn(None, &group).expect("flat art to draw"),
+        );
+        if let Some(art) = &art {
+            let mut live = false;
+            vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| live |= matches!(n.kind, NodeKind::Repeat(_)));
+            assert!(!live, "every Repeater is expanded: {art:?}");
+        }
+        (art.is_some(), room - left)
+    };
+    let room = vectorcraft_doc::live::MAX_GENERATED;
+    let (fits, alone) = drawn(vec![repeater(60)], room);
+    assert!(fits && alone > 0, "{fits} {alone}");
+    assert!(!drawn(vec![repeater(60)], alone - 1).0);
+    for (what, member) in [("a mask", masked(70, repeater(80))), ("a mask of a mask", masked(71, masked(70, repeater(80))))] {
+        assert_eq!(drawn(vec![member.clone()], room), (true, 0), "{what}");
+        assert_eq!(drawn(vec![member, repeater(60)], alone), (true, alone), "{what}, beside another Repeater");
+    }
+}
+
 /// The type that the geometry effects of an instance on a plane outline, and the type that an envelope,
 /// a Repeat, a blend or an Intertwine in its symbol outlines or copies, is counted before it is
 /// outlined: without room for it, it takes nothing from the limit. So is the type in the linked opacity

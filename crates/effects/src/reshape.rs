@@ -2988,7 +2988,7 @@ fn draw_on_plane(doc: Option<&Document>, n: &mut Node, h: craft_geom::Homography
         transform_items(n, doc);
         // As `project_leaves` projects it, with the type in each mask reserved as well.
         let room = |typed: usize| live::reserve_placement_work(|| typed);
-        let outlined = |m: &Node| if fits() { crate::group::as_painted(|| outlined_unreserved(doc, m, Some(&room))) } else { m.clone() };
+        let outlined = |m: &Node| if fits() { as_mask_art(|| outlined_unreserved(doc, m, Some(&room))) } else { m.clone() };
         linking_design_masks(n, Some(&h), &outlined, |art| project_art(art, &h, false, None));
         project_instances(n, &h, &|_| {});
         Some(n.count_with_masks())
@@ -5028,8 +5028,8 @@ fn project_art(art: &mut Node, h: &craft_geom::Homography, own: bool, reserve: O
 
 /// The art of the linked opacity masks of the images and gradient meshes under `art` (`art` itself,
 /// and in groups and layers, as [`project_images`] reaches them) projected through `h` as
-/// [`project_leaves`] projects art, the linked mask of that art's own root included, so that each mask stays on the
-/// object it masks. Unlinked masks stay where they are.
+/// [`project_leaves`] projects art, the linked mask of that art's own root included, so that each mask
+/// stays on the object it masks. Unlinked masks stay where they are.
 fn project_image_masks(art: &mut Node, h: &craft_geom::Homography, reserve: Option<ReserveArtwork<'_>>) {
     if reserve.is_some_and(|charge| !charge(0)) {
         return;
@@ -5056,16 +5056,21 @@ fn project_placed_mask(art: &mut Node, h: &craft_geom::Homography, reserve: Opti
 /// object with effects of its own ([`live_member_art`]) itself.
 /// With `reserve`, live art is charged while it is evaluated, also that of live objects with
 /// effects, and outlined type and what effects add when they are made.
-/// The mask is painted art, also that of an object in a clipping path. Distorted Repeaters in it take
-/// nothing from what an export lets them generate ([`vectorcraft_doc::live::RepeatersInMask`]).
 pub(crate) fn outlined_mask_art(doc: Option<&Document>, art: &Node, reserve: Option<ReserveArtwork<'_>>) -> Node {
-    let _mask = vectorcraft_doc::live::RepeatersInMask::enter();
-    crate::group::as_painted(|| outlined_painted_art(doc, art, reserve))
+    as_mask_art(|| outlined_painted_art(doc, art, reserve))
 }
 
-/// [`outlined_mask_art`] without `reserve`, for painted art. `room` is asked about the characters of the
-/// type in the art before it is outlined and before the live objects in it are evaluated
-/// ([`TypeCount`]), and the art stays as it is when it says no.
+/// Run `f`, which outlines and evaluates the art of an opacity mask. It is painted art, also that of an
+/// object in a clipping path. Distorted Repeaters in it take nothing from what an export lets them
+/// generate ([`vectorcraft_doc::live::RepeatersInMask`]).
+fn as_mask_art<T>(f: impl FnOnce() -> T) -> T {
+    let _mask = vectorcraft_doc::live::RepeatersInMask::enter();
+    crate::group::as_painted(f)
+}
+
+/// [`outlined_mask_art`] without `reserve`, called in [`as_mask_art`]. `room` is asked about the
+/// characters of the type in the art before it is outlined and before the live objects in it are
+/// evaluated ([`TypeCount`]), and the art stays as it is when it says no.
 fn outlined_unreserved(doc: Option<&Document>, art: &Node, room: Option<&dyn Fn(usize) -> bool>) -> Node {
     let typed = room.map_or_else(Typed::default, |_| TypeCount::new(doc, combines_instances(art), false).count(art));
     let fits = |typed: usize| room.is_none_or(|room| room(typed));

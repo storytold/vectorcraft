@@ -498,6 +498,7 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
             d = Warper { plane: None, member_mask_plane: w.plane, ..d };
         }
         let added = pieces.count_with_masks().saturating_sub(n.count_with_masks());
+        let _charging = RepeaterCharging::enter(n);
         return if Generating::charge_unplaced(added) { d.map_generated(&pieces, before) } else { None };
     }
     // An object is drawn on its plane first, so that its strokes, effects and pattern tiles bake, and
