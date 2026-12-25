@@ -1575,6 +1575,19 @@ impl GradientMesh {
         out
     }
 
+    /// [`Self::pieces`], or `None` when there are more than `most` of them, found out before a mesh of
+    /// more patches than that is cut at all and before pieces past `most` are kept.
+    pub fn pieces_within(&self, n: usize, most: usize) -> Option<Vec<MeshPiece>> {
+        // Each patch gives at least one piece.
+        if self.is_valid() && self.patches() > most {
+            return None;
+        }
+        let left = std::cell::Cell::new(most);
+        let reserve = |made: usize| left.get().checked_sub(made).inspect(|rest| left.set(*rest)).is_some();
+        let mut out = Vec::new();
+        self.try_piece_patches(n, &reserve, |pieces| out.extend(pieces)).then_some(out)
+    }
+
     /// Stream nonoverlapping pieces a patch at a time. Stop before tessellating the next patch
     /// if the caller cancels or cannot retain the current output.
     pub(super) fn try_piece_patches(&self, n: usize, reserve: &dyn Fn(usize) -> bool, mut emit: impl FnMut(Vec<MeshPiece>)) -> bool {

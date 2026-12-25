@@ -537,8 +537,9 @@ fn creating_outlines_of_a_clipping_repeat_checks_ruby_on_every_text() {
 }
 
 /// Create Outlines and Flatten Transparency leave a clipping repeat as it was when it makes more
-/// objects than live evaluation allows, since the region it clips to would miss some of them. A
-/// hidden one does not stop the flattening.
+/// objects than live evaluation allows, since the region it clips to would miss some of them. The
+/// Flattener Preview gives the error of Flatten Transparency. A hidden one does not stop the
+/// flattening or its preview.
 #[test]
 fn outlining_type_in_a_clipping_repeat_refuses_too_many_objects() {
     use vectorcraft_doc::live::with_generation_budget;
@@ -556,6 +557,7 @@ fn outlining_type_in_a_clipping_repeat_refuses_too_many_objects() {
     for (command, params, message) in [
         ("type.createOutlines", json!({}), "Create Outlines: the clipping path makes too many objects; text was left editable"),
         ("object.flattenTransparency", flatten.clone(), "Flatten Transparency: the blends, envelopes and repeats make too many objects"),
+        ("flattener.preview", flatten, "Flatten Transparency: the blends, envelopes and repeats make too many objects"),
     ] {
         let error = with_generation_budget(1, || s.execute(command, &params)).unwrap_err();
         assert_eq!(error.to_string(), message);
@@ -570,7 +572,9 @@ fn outlining_type_in_a_clipping_repeat_refuses_too_many_objects() {
         Ok(())
     })
     .unwrap();
-    with_generation_budget(1, || s.execute("object.flattenTransparency", &json!({"ids": [group], "textToOutlines": true}))).unwrap();
+    for command in ["flattener.preview", "object.flattenTransparency"] {
+        with_generation_budget(1, || s.execute(command, &json!({"ids": [group], "textToOutlines": true}))).unwrap();
+    }
     assert!(s.doc().unwrap().doc.node(text).is_some(), "the hidden repeat keeps its type");
 
     // A visible one that clips nothing that shows gives no error in the preview or the command.

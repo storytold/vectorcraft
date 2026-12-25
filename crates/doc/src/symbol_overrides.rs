@@ -89,16 +89,22 @@ impl SymbolOverride {
     }
 }
 
-/// Can Direct Selection select `n`, an object of a dynamic symbol's art, and change its fill and
-/// stroke for one instance? Paths, compound paths and type can; groups, images and every other
-/// object cannot.
+/// Can Direct Selection change the fill and stroke of `n`, an object of a dynamic symbol's art, for
+/// one instance? Paths, compound paths and type can; groups, images and every other object cannot.
 pub fn takes_part_paint(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_))
 }
 
+/// Can Direct Selection select `n`, an object of a dynamic symbol's art? Whatever takes paint for
+/// one instance ([`takes_part_paint`]) and a nested symbol instance, which Replace Symbol replaces
+/// for that instance ([`crate::SymbolVariant`]), can.
+pub fn selectable_part(n: &Node) -> bool {
+    takes_part_paint(n) || matches!(n.kind, NodeKind::SymbolInstance { .. })
+}
+
 /// An override's path read from a file: at most [`MAX_PATH_DEPTH`] indices, so a compressed file
 /// of one endless path stays small once read.
-fn short_path<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u32>, D::Error> {
+pub(crate) fn short_path<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u32>, D::Error> {
     struct Path;
     impl<'de> serde::de::Visitor<'de> for Path {
         type Value = Vec<u32>;
@@ -133,7 +139,7 @@ pub fn part<'a>(art: &'a Node, path: &[u32]) -> Option<&'a Node> {
 }
 
 /// [`part`], to change (the nodes on the way are copied when shared).
-fn part_mut<'a>(art: &'a mut Node, path: &[u32]) -> Option<&'a mut Node> {
+pub(crate) fn part_mut<'a>(art: &'a mut Node, path: &[u32]) -> Option<&'a mut Node> {
     let Some((&i, rest)) = path.split_first() else { return Some(art) };
     if !matches!(art.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
         return None;

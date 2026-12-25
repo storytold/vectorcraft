@@ -193,6 +193,69 @@ fn flattened_separations_warn_of_a_distorted_repeater_that_stays_live() {
     }
 }
 
+/// A group with a fill and a Transform effect loses the effect when the distorted Repeater in it does
+/// not fit in the allowance. Flattening and Print as Bitmap then draw the Repeater, so no writer
+/// finds it, and the reply still says once that the effect can be missing. A group without a fill
+/// keeps its effect.
+#[test]
+fn flattened_art_warns_of_a_group_effect_lost_around_a_distorted_repeater() {
+    use vectorcraft_render::effects::{GROUP_EFFECTS_LEFT_OUT, REPEATER_UNDISTORTED, with_repeater_allowance};
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100, "colorMode": "cmyk"})).unwrap();
+    let [boundary, art] =
+        [50, 10].map(|side| s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": side, "height": side})).unwrap()["id"].as_u64().unwrap());
+    s.execute("effect.apply", &json!({"ids": [boundary], "effect": "distort.transform", "params": {"moveH": 20}})).unwrap();
+    let made = s.execute("object.repeater.make", &json!({"ids": [boundary, art], "boundary": boundary, "distorted": true})).unwrap();
+    s.execute("select.set", &json!({"ids": [made["id"]]})).unwrap();
+    let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    let moved = vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveV": 5}), visible: true };
+    s.edit("Style Group", |d, _| {
+        let n = d.node_mut(group).unwrap();
+        n.opacity = 0.5;
+        n.appearance.effects.push(moved);
+        Ok(())
+    })
+    .unwrap();
+    let flattener = json!({"advanced": {"flattenerPreset": "low"}});
+    let mut wrong = vec![];
+    for filled in [false, true] {
+        if filled {
+            s.edit("Fill Group", |d, _| {
+                d.node_mut(group).unwrap().appearance.set_fill(Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0)));
+                Ok(())
+            })
+            .unwrap();
+        }
+        for (what, command, params) in [
+            ("EPS", "document.export", json!({"format": "eps"})),
+            ("PDF 1.3", "document.exportPdf", json!({"compatibility": "1.3", "preserveEditing": false})),
+            ("Print as Bitmap", "file.print", json!({"settings": {"advanced": {"printAsBitmap": true}}})),
+            ("a flattener preset in PDF", "file.print", json!({"format": "pdf", "settings": flattener})),
+            ("a flattener preset in PostScript", "file.print", json!({"format": "postscript", "settings": flattener})),
+            ("Flatten Transparency", "object.flattenTransparency", json!({"ids": [group.0]})),
+        ] {
+            let mut warned = || {
+                let out = s.execute(command, &params).unwrap();
+                if command == "object.flattenTransparency" {
+                    s.execute("edit.undo", &json!({})).unwrap();
+                }
+                let warnings = ["warnings", "warningDetails"].iter().filter_map(|key| out[*key].as_array()).flatten();
+                warnings.filter(|w| *w == GROUP_EFFECTS_LEFT_OUT || (filled && *w == REPEATER_UNDISTORTED)).count()
+            };
+            let got = (warned(), with_repeater_allowance(0, warned));
+            if got != (0, usize::from(filled)) {
+                wrong.push(format!("{what}, filled {filled}: {got:?}"));
+            }
+        }
+    }
+    // A native file keeps the group with its effect, although its PDF copy lacks it.
+    let native = with_repeater_allowance(0, || s.execute("document.export", &json!({"format": "vectorcraft"})).unwrap());
+    if native["warnings"].as_array().into_iter().flatten().any(|w| *w == GROUP_EFFECTS_LEFT_OUT) {
+        wrong.push(format!("a native file: {}", native["warnings"]));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 #[test]
 fn a_flattener_preset_flattens_an_opacity_mask_in_a_symbol_instance() {
     let mut s = Session::new();
@@ -611,6 +674,32 @@ fn simulated_character_outlines_interpolate_live_text_blends() {
     assert!(matches!(prepared.kind, NodeKind::Group { .. }), "the text blend should be evaluated before outlining");
     assert_eq!(prepared.knockout, Knockout::Off, "the evaluated steps follow the live knockout rule");
     assert_eq!(pixels(&doc, RenderOptions::default()), pixels(&expected, RenderOptions::default()));
+}
+
+/// The group of a type blend's steps leaves out the blend's visible Pathfinder effect, which does
+/// nothing on a blend, and keeps the hidden one.
+#[test]
+fn simulated_character_outlines_do_not_combine_a_blend_by_its_pathfinder_effect() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, Effect};
+
+    let effect = |id: &str, visible| Effect { id: id.into(), params: json!({}), visible };
+    let mut doc = Document::new(200.0, 100.0);
+    let keys = [20.0, 60.0]
+        .map(|x| {
+            let style = CharStyle { size: 48.0, overprint_fill: true, ..Default::default() };
+            let text = TextObject::point(Point::new(x, 65.0), "H", style);
+            Arc::new(Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text))))
+        })
+        .into();
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+    let mut blend = Node::new(doc.alloc_id(), NodeKind::Blend { children: keys, spec });
+    let hidden = effect("pathfinder.divide", false);
+    blend.appearance.effects = vec![effect("pathfinder.add", true), hidden.clone()];
+    insert(&mut doc, blend);
+    outline_simulated_characters("file.print", &mut doc, 100).unwrap();
+    let prepared = &doc.layers[0].children().unwrap()[0];
+    assert!(matches!(prepared.kind, NodeKind::Group { .. }), "the blend is evaluated");
+    assert_eq!(prepared.appearance.effects, [hidden]);
 }
 
 #[test]

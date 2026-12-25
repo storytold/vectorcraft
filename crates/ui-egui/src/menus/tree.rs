@@ -799,6 +799,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 sub("Workspace", crate::workspaces::menu_items(&listed.workspaces)),
                 Sep,
                 c("Control", "window.control"),
+                c("Document Bar", "window.documentBar"),
                 c("Help Bar", "window.helpBar"),
                 c("Contextual Task Bar", "window.taskBar"),
                 c("Quick Pen Toolbar", "window.quickPenToolbar"),
