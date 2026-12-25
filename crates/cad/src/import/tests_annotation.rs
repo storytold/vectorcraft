@@ -344,7 +344,7 @@ fn a_leader_without_an_arrowhead_keeps_its_whole_path() {
     let art = art(&r.document);
     let [curve] = &art[..] else { panic!("{} objects", art.len()) };
     let els = elements(curve);
-    assert!(els[1..].iter().all(|e| matches!(e, PathEl::CurveTo(..))), "a spline path: {els:?}");
+    assert!(els.len() > 1 && els[1..].iter().all(|e| matches!(e, PathEl::CurveTo(..))), "a spline path: {els:?}");
     let first = *els.first().unwrap();
     assert!(matches!(first, PathEl::MoveTo(p) if p.x.abs() < 1e-9), "{first:?}");
 
