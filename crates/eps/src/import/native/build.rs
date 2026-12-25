@@ -3875,6 +3875,40 @@ mod candidate_tests {
         }
     }
 
+    /// A look that takes the place of warped type takes the type's opacity mask with it, unless it has
+    /// a mask of its own.
+    #[test]
+    fn warped_type_replaced_by_its_look_keeps_its_opacity_mask() {
+        use vectorcraft_color::Color;
+        for own in [false, true] {
+            let mut doc = Document::new(100.0, 100.0);
+            let [on_type, on_look] = [30.0, 60.0].map(|side| {
+                let art = filled_rect(&mut doc, Rect::new(0.0, 0.0, side, side), Color::WHITE);
+                Box::new(vectorcraft_doc::OpacityMask::new(art, true))
+            });
+            let t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(50.0, 50.0), "TILT", Default::default());
+            let mut text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
+            let mut appearance = vectorcraft_doc::Appearance::default();
+            appearance.effects.push(vectorcraft_doc::Effect { id: "warp.arc".into(), params: serde_json::json!({"bend": 40.0}), visible: true });
+            text.appearance = appearance.into();
+            text.extras_mut().mask = Some(on_type);
+            let id = doc.insert(Some(doc.layers[0].id), 0, text).unwrap();
+            let mut look = filled_rect(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0), Color::BLACK);
+            if own {
+                look.extras_mut().mask = Some(on_look);
+            }
+            let warped = ai::WarpedType::unchecked(vec![(id, look)]);
+            let filled = std::collections::HashMap::from([(id, Filled { text: vec![id], objects: vec![id] })]);
+            let mut notes = vec![];
+            settle_warped_type(warped, &mut doc, &filled, &BTreeSet::new(), [&BTreeSet::new(); 2], &mut vec![], &mut notes).unwrap();
+            assert_eq!(notes, ["warped text objects that came in as drawn art, not as editable type: 1"]);
+            let [n] = doc.layers[0].children().unwrap().as_slice() else { panic!("one object") };
+            assert!(matches!(n.kind, NodeKind::Path { .. }), "{n:?}");
+            let side = n.extras().mask.as_ref().and_then(|m| m.art.geometric_bounds()).map(|b| b.width());
+            assert_eq!(side, Some(if own { 60.0 } else { 30.0 }));
+        }
+    }
+
     /// Area type that wrapped around an object taken out of the layers flows without it.
     #[test]
     fn wrap_shapes_go_with_their_wrap_object() {

@@ -11661,6 +11661,21 @@ fn warped_type_that_draws_as_its_look_stays_live_type() {
     assert!(!notes.iter().any(|w| w.starts_with(crate::import::ai::WARPED_TYPE_DRAWN)), "{notes:?}");
 }
 
+/// Warped type with an opacity mask, which the file writes on the type and not on its look, stays
+/// live type with its mask when it draws as the look without the mask.
+#[test]
+fn warped_type_with_an_opacity_mask_stays_live_type() {
+    let mask = "%_/ArtDictionary :\n%_/Mask :\n%_X=\n%_1 g\n%_20 20 m\n%_20 60 L\n%_40 60 L\n%_40 20 L\n%_f\n%_X+\n%_(Art) ,\n%_1 /Bool (Clipping) ,\n%_1 /Bool (Linked) ,\n%_; (AI9_Mask) ,\n%_;\n";
+    let art = warped_file(&warped_style(40.0, WarpOn::Object), "TILT\r", 1, &plain_warped_look());
+    assert_eq!(art.matches("\n1 (Warped) XW\n").count(), 1);
+    let art = art.replace("\n1 (Warped) XW\n", &format!("\n{mask}1 (Warped) XW\n"));
+    let (d, notes) = crate::ai_alone(&private(&art)).unwrap();
+    assert_eq!(warped_texts(&d), [("TILT".to_string(), true)], "{notes:?}");
+    let mut masked = 0;
+    d.walk(|n| masked += usize::from(matches!(n.kind, NodeKind::Text(_)) && n.extras().mask.is_some()));
+    assert_eq!(masked, 1, "{notes:?}");
+}
+
 /// What the live Arc at 40% draws of the type `TILT` that [`warped_file`] places, as look operators.
 fn plain_warped_look() -> String {
     let mut text = plain_tilt();

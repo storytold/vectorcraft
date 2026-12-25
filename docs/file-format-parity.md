@@ -315,8 +315,8 @@ private editing data. VectorCraft:
   clipping object, mirrored type, turned or unevenly scaled area type and type on a path, area type in an open frame,
   type on an open path whose ends meet, area type whose wrap cannot be reconstructed from plain saved paths, compound paths or groups, type of only white space, threads of
   type on a path, threads whose frames differ in orientation, type and stories past the sizes VectorCraft's reader reads, and
-  type with inline graphics, ruby or gradient paint or an opacity mask of its own, pattern-painted type in a
-  symbol's definition or an envelope's contents or with a pattern that isn't written as a pattern, type with fills, strokes or effects of its own that
+  type with inline graphics, ruby or gradient paint, pattern-painted type in a symbol's definition or an envelope's
+  contents or with a pattern that isn't written as a pattern, type with fills, strokes or effects of its own that
   is in perspective, a thread, a graph, an envelope, a symbol or on a large canvas or whose fills, strokes or effects an art style doesn't hold (gradients, patterns,
   brushes, dashes aligned to corners and Warps among them) or that has attributes the text document leaves out (underlines and a painted
   type path among them), other patterns, other clipping objects and other live

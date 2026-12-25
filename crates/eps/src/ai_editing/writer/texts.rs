@@ -272,7 +272,7 @@ pub(in crate::ai_editing) fn patterned(t: &TextObject) -> bool {
 }
 
 /// Can the text document hold type `t` of object `n` as it is: type it holds ([`holds_type`]) with
-/// no fills, strokes, effects or opacity mask of the object's own?
+/// no fills, strokes or effects of the object's own? Its opacity mask goes in its dictionary.
 pub(in crate::ai_editing) fn holds(n: &Node, t: &TextObject, wrap_held: bool) -> bool {
     plain(n) && holds_type(t, wrap_held)
 }
@@ -467,12 +467,10 @@ fn shape(t: &TextObject) -> Option<PathData> {
     }
 }
 
-/// Has text object `n` no fills, strokes or effects of its own that paint or show, and no opacity
-/// mask (the reader doesn't keep a text object's mask)?
+/// Has text object `n` no fills, strokes or effects of its own that paint or show?
 fn plain(n: &Node) -> bool {
     n.appearance.items.iter().all(|i| !i.visible() || (i.paint().is_none() && !i.effects().iter().any(|e| e.visible)))
         && !n.appearance.effects.iter().any(|e| e.visible)
-        && n.extras().mask.is_none()
 }
 
 /// The area type of `doc` whose wrap shapes the reader of the editing data works out again as they

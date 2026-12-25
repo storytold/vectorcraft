@@ -8,7 +8,7 @@
 //! limit ([`Parsed`]).
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
 use std::sync::Arc;
 
@@ -68,7 +68,7 @@ pub(in crate::ai_editing) type StyledMap = HashMap<NodeId, Arc<Node>>;
 /// each of its patterns' tile art, by pattern name, that may be written with an art style, as
 /// [`styled_objects`] finds them on the layers. A definition's own objects outside its masks' art
 /// are not among them, and definitions without such objects are left out.
-pub(in crate::ai_editing) fn styled_definitions(doc: &Document) -> (HashMap<String, StyledMap>, HashMap<String, StyledMap>) {
+pub(in crate::ai_editing) fn styled_definitions(doc: &Document) -> (BTreeMap<String, StyledMap>, BTreeMap<String, StyledMap>) {
     let symbols = doc.symbols.iter().map(|s| (s.name.clone(), styled_in(std::slice::from_ref(&s.art), false)));
     let patterns = doc.patterns.iter().map(|p| (p.name.clone(), styled_in(&p.art, false)));
     let kept = |(_, m): &(String, StyledMap)| !m.is_empty();
@@ -251,9 +251,8 @@ fn painted_type(n: &Node) -> bool {
 }
 
 /// Does the reader give type `n` an art style of its appearance without weighing it against the drawn
-/// look: without an opacity mask, a Warp, a brush on a stroke that paints, or dashes aligned to
-/// corners and path ends (such type may come in as its drawn look)? Not type in perspective: its text
-/// object is flat.
+/// look: without a Warp, a brush on a stroke that paints, or dashes aligned to corners and path ends
+/// (such type may come in as its drawn look)? Not type in perspective: its text object is flat.
 fn type_style_reads(n: &Node) -> bool {
     let ap = &n.appearance;
     let warp = |e: &Effect| e.id.starts_with("warp.");
@@ -261,10 +260,7 @@ fn type_style_reads(n: &Node) -> bool {
         AppearanceItem::Stroke(s) if !s.paint.is_none() => s.brush.is_none() && !s.dash.as_ref().is_some_and(|d| d.align_corners && d.is_dashed()),
         _ => true,
     };
-    n.extras().mask.is_none()
-        && n.projection().is_none()
-        && !ap.effects.iter().any(warp)
-        && ap.items.iter().all(|i| plain_line(i) && !i.effects().iter().any(warp))
+    n.projection().is_none() && !ap.effects.iter().any(warp) && ap.items.iter().all(|i| plain_line(i) && !i.effects().iter().any(warp))
 }
 
 /// Is `n` an image, embedded or linked, without an opacity mask whose appearance is one Warp, with

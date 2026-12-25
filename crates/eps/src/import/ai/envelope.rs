@@ -1230,7 +1230,9 @@ impl WarpedType {
     }
 
     /// Replace each warped text object of `doc` that doesn't draw as its saved look (or that the
-    /// budget has no check left for) with that look: `made` gives the text object a slot became. A
+    /// budget has no check left for) with that look: `made` gives the text object a slot became. The
+    /// file writes the type's opacity mask on the type and not on its look, so the two are compared
+    /// without it, and a look without a mask, on it or in it, takes it with the type's place. A
     /// frame in `threaded` stays type, since the frames of a thread share one story. A replaced
     /// object's box goes back into the comparisons with the page (out of `restyled`), and only what
     /// `doc` shows counts against the share of the budget of each page it is on. Returns how many
@@ -1249,12 +1251,18 @@ impl WarpedType {
         for WarpedLook { slot, mut look, left_out } in looks {
             let Some(id) = made(slot).filter(|id| !threaded.contains(id)) else { continue };
             let Some(text) = doc.node(id).filter(|n| matches!(n.kind, NodeKind::Text(_)) && warps(&n.appearance)).cloned() else { continue };
+            let mut look_masked = false;
+            look.walk(&mut |n| look_masked |= n.extras().mask.is_some());
+            let mask = text.extras().mask.clone().filter(|_| !look_masked);
             let mut alike = false;
             if checks > 0 {
                 checks -= 1;
                 let layer = doc.alloc_id();
                 let shared = Shared { patterns: &doc.patterns, images: &doc.images };
                 let (mut shown, mut plain) = (text.clone(), look.clone());
+                if mask.is_some() {
+                    shown.extras_mut().mask = None;
+                }
                 (shown.visible, shown.opacity) = (true, 1.0);
                 (plain.visible, plain.opacity) = (true, 1.0);
                 let on: &[Rect] = if shown_ids.contains(&id) { &pages } else { &[] };
@@ -1266,6 +1274,9 @@ impl WarpedType {
             (look.id, look.name, look.visible, look.locked) = (id, text.name.clone(), text.visible, text.locked);
             if let Some(wrap) = text.extras().wrap {
                 look.extras_mut().wrap = Some(wrap);
+            }
+            if mask.is_some() {
+                look.extras_mut().mask = mask;
             }
             if let Some(n) = doc.node_mut(id) {
                 *n = look;

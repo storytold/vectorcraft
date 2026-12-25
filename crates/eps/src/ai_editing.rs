@@ -214,7 +214,7 @@
 //! loss a warning: type the text document can't hold (in opacity masks, pattern tiles, symbols and
 //! art cut to a clipping object, mirrored, turned or unevenly scaled area type and type on a path, inline graphics, ruby,
 //! gradient paint, pattern paint in a symbol's definition or an envelope's contents or of a pattern that
-//! can't be written as a pattern, an opacity mask, an appearance of its own that no art style holds or
+//! can't be written as a pattern, an appearance of its own that no art style holds or
 //! that is on type in perspective, a thread, a graph, an envelope or a symbol or on a large canvas) as its outlines and its inline graphics'
 //! art, the character and paragraph attributes the text document doesn't hold, freeform gradients, gradients
 //! along or across a stroke and gradients without stops, with more than 256 stops or without extent
@@ -276,7 +276,7 @@
 //!   Art brushes are left out, their strokes written as the brush's art.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
 use std::sync::Arc;
 
@@ -475,16 +475,24 @@ fn export_held_inner(
     // a large canvas, whose scale the styles' strokes and effects would need; there only the styles
     // of type's paints are written: swatch links, which hold no lengths, and patterns, whose
     // matrices come from the document at the canvas's scale).
-    let styled = writer::styled_objects(doc);
-    let (symbol_styled, pattern_styled) = writer::styled_definitions(doc);
     let applied_groups = writer::applied_groups(doc);
+    let mut styled = writer::styled_objects(doc);
+    let (mut symbol_styled, mut pattern_styled) = writer::styled_definitions(doc);
+    let mask_images = if scale == 1.0 {
+        bake_styled_masks(doc, std::iter::once(&mut styled).chain(symbol_styled.values_mut()).chain(pattern_styled.values_mut()))
+    } else {
+        BTreeMap::new()
+    };
     let own_styles = doc.graphic_styles != Document::new(1.0, 1.0).graphic_styles;
     let links = writer::style_links(doc);
     // The blends baking leaves as they are, which may be written live.
     let unbaked_blends = writer::unbaked_blends(doc);
     let hidden_moved = moved_from_hidden(doc);
     // Live geometry effects as their result, as the PDF part draws them.
-    let baked = baked(doc);
+    let mut baked = baked(doc);
+    if !mask_images.is_empty() {
+        baked.get_or_insert_with(|| doc.clone()).images.extend(mask_images);
+    }
     let doc = baked.as_ref().unwrap_or(doc);
     let reduced = (scale != 1.0).then(|| {
         let mut d = doc.clone();
@@ -715,7 +723,7 @@ fn with_outer_template_sublayers(copy: &Document, doc: &Document) -> Option<Docu
 /// [`baked`], with what a layer's own fills, strokes and effects make of its template sublayers.
 fn baked_whole(doc: &Document) -> Option<Document> {
     let art = baked_art(doc);
-    baked_masks(art.as_ref().unwrap_or(doc)).or(art)
+    baked_masks(art.as_ref().unwrap_or(doc), true).or(art)
 }
 
 /// The template layers of an art tree before and after its baking, to put back into the tree baked
@@ -1159,22 +1167,23 @@ fn baked_art(doc: &Document) -> Option<Document> {
     Some(out)
 }
 
-/// `doc` with the art of the opacity masks in its layers', symbols' and patterns' art baked as
-/// [`baked_art`] bakes the layers. Each round bakes the art of the outermost masks whose art needs
-/// it, and the next round the masks inside that art, at most [`writer::MAX_NEST`] rounds (the
-/// writer leaves masks nested deeper out). Baked art keeps its id, by which the writer finds the
-/// art as it was before baking ([`writer::styled_objects`]). `None` when no mask's art needs baking.
-fn baked_masks(doc: &Document) -> Option<Document> {
+/// `doc` with the art of the opacity masks in its layers' art, and with `definitions` in its
+/// symbols' and patterns' art, baked as [`baked_art`] bakes the layers. Each round bakes the art of
+/// the outermost masks whose art needs it, and the next round the masks inside that art, at most
+/// [`writer::MAX_NEST`] rounds (the writer leaves masks nested deeper out). Baked art keeps its id,
+/// by which the writer finds the art as it was before baking ([`writer::styled_objects`]). `None`
+/// when no mask's art needs baking.
+fn baked_masks(doc: &Document, definitions: bool) -> Option<Document> {
     let mut out: Option<Document> = None;
     // The masks' art baked so far, by id: it isn't baked again.
     let mut done = HashSet::new();
     for _ in 0..writer::MAX_NEST {
         let d = out.as_ref().unwrap_or(doc);
-        let roots = || d.layers.iter().chain(d.symbols.iter().map(|s| &s.art)).chain(d.patterns.iter().flat_map(|p| p.art.iter()));
+        let defined = d.symbols.iter().map(|s| &s.art).chain(d.patterns.iter().flat_map(|p| p.art.iter()));
         let mut arts = vec![];
         // The masks' art in symbols and patterns is part of their definitions.
         let mut rooms = vec![];
-        for (i, n) in roots().enumerate() {
+        for (i, n) in d.layers.iter().chain(defined.filter(|_| definitions)).enumerate() {
             mask_arts(n, &done, &mut arts);
             rooms.resize(arts.len(), (i >= d.layers.len()).then_some(ANYWHERE));
         }
@@ -1197,12 +1206,12 @@ fn baked_masks(doc: &Document) -> Option<Document> {
                 *l = n;
             }
         }
-        for s in next.symbols.iter_mut() {
+        for s in next.symbols.iter_mut().filter(|_| definitions) {
             if let Some(n) = with_baked_masks(&s.art, &done, &mut baked) {
                 s.art = n;
             }
         }
-        for p in next.patterns.iter_mut() {
+        for p in next.patterns.iter_mut().filter(|_| definitions) {
             for a in p.art.iter_mut() {
                 if let Some(n) = with_baked_masks(a, &done, &mut baked) {
                     *a = n;
@@ -1213,6 +1222,98 @@ fn baked_masks(doc: &Document) -> Option<Document> {
         out = Some(next);
     }
     out
+}
+
+/// Bakes the art of the opacity masks of the objects in `styled` and of their members
+/// ([`baked_masks`]), which are otherwise as they are before baking: an object written with an art
+/// style, and each member of a group written so, has its mask where it was before the object's own
+/// effects, which can move a linked mask, and that mask draws its art's effects even when no art
+/// style holds them. Returns the images that color adjustments make for the masks and `doc` doesn't
+/// hold, by key: a group's Pathfinder effect removes its members' masks from the baked document,
+/// which then lacks their images.
+fn bake_styled_masks<'a>(doc: &Document, styled: impl Iterator<Item = &'a mut writer::StyledMap>) -> BTreeMap<String, vectorcraft_doc::ImageBlob> {
+    /// Adds to `out` the masks of `n` and of its members, each on an empty group in the place of
+    /// its object. `seen` holds the objects looked at, and `arts` the masks' art: a group's member
+    /// can be in `styled` itself too, and so can a mask's art.
+    fn own_masks(n: &Arc<Node>, seen: &mut HashSet<*const Node>, arts: &mut HashSet<*const Node>, out: &mut Vec<Arc<Node>>) {
+        if !seen.insert(Arc::as_ptr(n)) {
+            return;
+        }
+        if let Some(m) = n.extras().mask.as_ref()
+            && arts.insert(Arc::as_ptr(&m.art))
+        {
+            let mut g = Node::group(NodeId(0), vec![]);
+            g.extras_mut().mask = Some(m.clone());
+            out.push(Arc::new(g));
+        }
+        for c in n.children().into_iter().flatten() {
+            own_masks(c, seen, arts, out);
+        }
+    }
+    /// `n` with each mask's art, on `n` and on its members, replaced by the baked art that `baked`
+    /// has for it; `None` when nothing changes. `known` holds the answers so far.
+    fn with_art(n: &Arc<Node>, baked: &HashMap<*const Node, Arc<Node>>, known: &mut HashMap<*const Node, Option<Arc<Node>>>) -> Option<Arc<Node>> {
+        if let Some(new) = known.get(&Arc::as_ptr(n)) {
+            return new.clone();
+        }
+        let art = n.extras().mask.as_ref().and_then(|m| baked.get(&Arc::as_ptr(&m.art)).cloned());
+        let members = n.children().into_iter().flatten().map(|c| with_art(c, baked, known)).collect();
+        let new = with_parts(n, art, members);
+        known.insert(Arc::as_ptr(n), new.clone());
+        new
+    }
+    let mut objects: Vec<&mut Arc<Node>> = styled.flat_map(|m| m.values_mut()).collect();
+    // The order of the ids, as a map's own order changes from one save to the next. The sort is
+    // stable: objects with one id, in the art of several definitions, keep the order of `styled`.
+    objects.sort_by_key(|n| n.id.0);
+    let (mut seen, mut arts, mut held) = (HashSet::new(), HashSet::new(), vec![]);
+    for n in &objects {
+        own_masks(n, &mut seen, &mut arts, &mut held);
+    }
+    let nothing_done = HashSet::new();
+    held.retain(|g| {
+        let mut arts = vec![];
+        mask_arts(g, &nothing_done, &mut arts);
+        !arts.is_empty()
+    });
+    // The baked art by the art it takes the place of, which `doc` and `objects` keep meanwhile.
+    let (mut baked, mut images) = (HashMap::new(), BTreeMap::new());
+    // Baking tells masks' art apart by id, and the mask of an object in another's mask is in both:
+    // each round takes masks that share no art, one round for each level of nesting.
+    while !held.is_empty() {
+        let (mut round, mut later, mut taken) = (vec![], vec![], HashSet::new());
+        for g in held {
+            let mut ids = vec![];
+            if let Some(m) = g.extras().mask.as_ref() {
+                vectorcraft_doc::swatches::walk_with_masks(&m.art, &mut |n| ids.push(n.id));
+            }
+            if ids.iter().any(|id| taken.contains(id)) {
+                later.push(g);
+            } else {
+                taken.extend(ids);
+                round.push(g);
+            }
+        }
+        let mut copy = doc.clone();
+        copy.layers = round;
+        if let Some(new) = baked_masks(&copy, false) {
+            for (was, new) in copy.layers.iter().zip(&new.layers) {
+                if let (Some(was), Some(new)) = (was.extras().mask.as_ref(), new.extras().mask.as_ref()) {
+                    baked.insert(Arc::as_ptr(&was.art), new.art.clone());
+                }
+            }
+            images.extend(new.images.into_iter().filter(|(key, _)| !doc.images.contains_key(key)));
+        }
+        held = later;
+    }
+    let mut known = HashMap::new();
+    let new: Vec<_> = objects.iter().map(|n| with_art(n, &baked, &mut known)).collect();
+    for (n, new) in objects.into_iter().zip(new) {
+        if let Some(new) = new {
+            *n = new;
+        }
+    }
+    images
 }
 
 /// Does [`baked_masks`] bake the art of mask `m` in this round?
@@ -1242,10 +1343,16 @@ fn with_baked_masks(n: &Arc<Node>, done: &HashSet<vectorcraft_doc::NodeId>, bake
     let art =
         n.extras().mask.as_ref().and_then(|m| if bakes_mask_art(m, done) { baked.next().flatten() } else { with_baked_masks(&m.art, done, baked) });
     let members: Vec<Option<Arc<Node>>> = n.children().map(|c| c.iter().map(|c| with_baked_masks(c, done, baked)).collect()).unwrap_or_default();
+    with_parts(n, art, members)
+}
+
+/// `n` with `art` as its opacity mask's art and each of `members` in place of its member, those
+/// that are `None` left as they are; `None` when all are.
+fn with_parts(n: &Node, art: Option<Arc<Node>>, members: Vec<Option<Arc<Node>>>) -> Option<Arc<Node>> {
     if art.is_none() && members.iter().all(Option::is_none) {
         return None;
     }
-    let mut m = (**n).clone();
+    let mut m = n.clone();
     if let Some(a) = art
         && let Some(mask) = m.extras_if_any().and_then(|e| e.mask.as_mut())
     {
