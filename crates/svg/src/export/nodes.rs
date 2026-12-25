@@ -667,7 +667,8 @@ pub(super) const UNDECODED: &str = "an image couldn't be decoded and is missing 
 /// The least region of a mask or filter over art whose painted box can't be told.
 const BIG: Rect = Rect::new(-100_000.0, -100_000.0, 100_000.0, 100_000.0);
 
-/// How deep [`Writer::paint_reach`] looks into members and symbol art.
+/// How deep [`Writer::paint_reach`] looks into members and symbol art, and [`Writer::art_blends`] into
+/// symbols nested in one another.
 const MAX_REACH_DEPTH: u32 = 64;
 
 /// Attributes of every `<mask>`: user-space units, and luminance taken from the sRGB values (as the
@@ -1320,9 +1321,10 @@ impl Writer<'_> {
         if !shows_symbols(n) || !self.symbol_lookup.shown_art_blends(n) {
             return found;
         }
-        found.written = true;
+        // The overrides of an instance can take the symbol's blend modes away: the art as written says.
         let mut add = |inner: BlendsInside| {
             found.any |= inner.any;
+            found.written |= inner.written;
             found.knockout |= inner.knockout;
             found.masked |= inner.masked;
         };
@@ -1354,10 +1356,11 @@ impl Writer<'_> {
     }
 
     /// The blend modes in symbol art `art` that reach the art below an instance: those of a group that
-    /// holds it alone. Symbols nested deeper than the export writes them are not searched.
+    /// holds it alone. The search goes deeper than the export writes nested symbols, since the answer
+    /// for each is kept for the instances outside the others too.
     fn art_blends(&self, art: Arc<Node>) -> BlendsInside {
         let depth = self.blend_nest.get();
-        if depth > MAX_SYMBOL_NEST {
+        if depth >= MAX_REACH_DEPTH {
             return UNSEARCHED_BLENDS;
         }
         self.blend_nest.set(depth + 1);

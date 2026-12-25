@@ -1505,6 +1505,33 @@ fn an_instance_in_a_knockout_group_blends_with_the_art_below_the_group() {
     }
 }
 
+/// An instance that sets the Multiply art of its symbol to Normal needs no mask of its own under a magenta
+/// Multiply square in a knockout group, so the magenta still blends with the yellow below the group.
+#[test]
+fn an_instance_that_takes_its_symbols_blend_mode_away_lets_the_one_above_it_blend() {
+    let mut d = Document::new(20.0, 20.0);
+    let r = Rect::new(0.0, 0.0, 20.0, 20.0);
+    let (yellow, mut cyan) = (rect(&mut d, r, YELLOW), rect(&mut d, r, [0, 255, 255]));
+    let mut magenta = rect(&mut d, Rect::new(10.0, 10.0, 20.0, 20.0), [255, 0, 255]);
+    (cyan.blend, magenta.blend) = (BlendMode::Multiply, BlendMode::Multiply);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: "Badge".into(), art: cyan.into() });
+    let mut instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: craft_geom::Affine::IDENTITY });
+    let normal = vectorcraft_doc::symbol_overrides::SymbolOverride { blend: Some(BlendMode::Normal), ..Default::default() };
+    instance.extras_mut().symbol_overrides.push(normal);
+    let mut group = Node::group(d.alloc_id(), vec![instance.into(), magenta.into()]);
+    group.knockout = vectorcraft_doc::Knockout::On;
+    add(&mut d, yellow);
+    add(&mut d, group);
+    let (warnings, svg) = lost_blends(&d);
+    assert_eq!(warnings, Vec::<String>::new(), "{svg}");
+    for (what, image) in [("canvas", render_artboard(&d)), ("file", resvg_render(&svg, 20, 20))] {
+        for (at, want) in [(5, [0, 255, 255]), (15, [255, 0, 0])] {
+            let got = image.over_white(at, at);
+            assert!(within(got, want, 3), "{what} at {at}: {got:?}, want {want:?}\n{svg}");
+        }
+    }
+}
+
 /// SVG has no guides, so the blend mode of a guide in a group, or of its fill, isn't lost: in an
 /// object with an opacity mask, in a knockout group and in a clipped group that holds a masked one. A
 /// square in the guide's place loses its blend mode there.
