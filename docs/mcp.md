@@ -19612,10 +19612,10 @@ deep, and a document with more than 4 MiB of text (markers placed as text includ
 100,000 paragraphs or runs (those of its text boxes, notes, headers and footers and blank ones that are left out
 included) or 10,000 text boxes are refused, except that a document whose numbering part is too large, nested too deep or
 damaged is placed without its lists, with a warning, one whose notes, headers or footers can't be read is placed
-without them, and one whose font table can't be read has its symbols placed without it, as below. One whose settings
-part can't be read is placed too, with a warning when a section has a header or footer for even pages, which then have
-none of their own, and one when the document has a page background other than plain white, which its pages may show. A
-document that names a numbering,
+without them, and one whose font table can't be read has its symbols and list numbers placed without it, as below. One
+whose settings part can't be read is placed too, with a warning when a section has a header or footer for even pages,
+which then have none of their own, and one when the document has a page background other than plain white, which its
+pages may show. A document that names a numbering,
 styles or theme part its package doesn't have is placed without its lists, its styles or its theme's fonts, with a warning for
 each. List definitions past 16 MiB of them are ignored, and a marker is cut to 256 bytes. `file.place` answers
 `format: "docx"`.
@@ -19625,10 +19625,11 @@ names, without all caps and small caps. In Symbol, Wingdings, Wingdings 2, Wingd
 font table marks as a symbol font, the codes 0x20 to 0xFF place as U+F020 to U+F0FF. The type keeps that font and
 character when the font isn't installed or doesn't have the character (`text.missingFonts` lists fonts that aren't
 available). The number of a list paragraph whose line starts with a character at U+F000 to U+F0FF, or with any text in
-Symbol, Wingdings, Wingdings 2, Wingdings 3 or Webdings, is text. A symbol without a font, or whose code isn't one to
-four hexadecimal digits or is a control character or half of a surrogate pair, is left out, and `warnings` says so; it
-also says when a symbol that needs the font table was placed without it, because it can't be read. A symbol in alternate
-content (`mc:AlternateContent`) that is not in a text box there is not read. These rules are VectorCraft's own.
+one of those symbol fonts, is text unless the number is in the same font. A symbol without a font, or whose code isn't
+one to four hexadecimal digits or is a control character or half of a surrogate pair, is left out, and `warnings` says so;
+it also says when a symbol or the number of a list that needs the font table was placed without it, because it can't be
+read. A symbol in alternate content (`mc:AlternateContent`) that is not in a text box there is not read. These rules are
+VectorCraft's own.
 
 The text of a Word document's text boxes, those in groups and drawing canvases included, is placed after the main text
 with its formatting, in the order of their anchors: each text box starts a new paragraph, a text box inside another
