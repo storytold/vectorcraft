@@ -1,4 +1,4 @@
-use super::state::{GState, Space, process, tiling_hash};
+use super::state::{GState, Space, Table, process, tiling_hash};
 use super::{
     Affine, Arc, CURVES_CUT, Color, DictRef, FUNCTION_OPS, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, HashSet, Interp, Key,
     LIMIT, MAX_APART, MAX_FUNCTION_VISITS, MAX_HIVAL, MAX_INKS, MAX_STITCH_STOPS, NESTED_PATTERNS, Node, NodeId, NodeKind, Obj, Paint, PatternDef,
@@ -18,6 +18,9 @@ pub(crate) fn tilings_compared() -> u64 {
     TILINGS_COMPARED.get()
 }
 
+/// Most items read of a colour space's array: the family name and three operands.
+const SPACE_ITEMS: usize = 4;
+
 impl Interp<'_> {
     // ---------- colour ----------
 
@@ -26,14 +29,16 @@ impl Interp<'_> {
         if depth > 4 {
             return ps_err("limitcheck", "setcolorspace");
         }
+        let typecheck = || PsError::Ps("typecheck", "setcolorspace".into());
         let (family, items) = match o {
-            Obj::Name(n) | Obj::Exec(n) => (n.clone(), vec![]),
+            Obj::Name(_) | Obj::Exec(_) => (self.space_text(o)?.ok_or_else(typecheck)?, vec![]),
             Obj::Array { items, .. } => {
-                let v = items.to_vec();
-                let n = v.first().and_then(Obj::text).ok_or(PsError::Ps("typecheck", "setcolorspace".into()))?;
+                // Only the family and its operands are read, whatever the array's length.
+                let v = items.sub(0, items.len().min(SPACE_ITEMS)).ok_or_else(typecheck)?.to_vec();
+                let n = self.space_text(v.first().ok_or_else(typecheck)?)?.ok_or_else(typecheck)?;
                 (n, v)
             }
-            _ => return ps_err("typecheck", "setcolorspace"),
+            _ => return Err(typecheck()),
         };
         let arg = |i: usize| items.get(i).cloned().ok_or(PsError::Ps("rangecheck", "setcolorspace".into()));
         Ok(match &*family {
@@ -53,12 +58,21 @@ impl Interp<'_> {
                 _ => Space::Rgb,
             },
             "Separation" | "DeviceN" => {
-                let names: Vec<Rc<str>> = match arg(1)? {
-                    Obj::Array { items, .. } => items.borrow().iter().filter_map(Obj::text).collect(),
-                    o => o.text().into_iter().collect(),
+                let inks: Vec<Obj> = match arg(1)? {
+                    Obj::Array { items, .. } => {
+                        self.spend_bytes(items.len())?;
+                        let is_text = |o: &&Obj| matches!(o, Obj::Name(_) | Obj::Exec(_) | Obj::Str(_) | Obj::ExecStr(_));
+                        items.borrow().iter().filter(is_text).take(MAX_INKS + 1).cloned().collect()
+                    }
+                    o => vec![o],
                 };
-                if names.len() > MAX_INKS {
+                // Too many inks are refused before any of their names is read.
+                if inks.len() > MAX_INKS {
                     return ps_err("limitcheck", "DeviceN");
+                }
+                let mut names: Vec<Rc<str>> = Vec::with_capacity(inks.len());
+                for ink in &inks {
+                    names.extend(self.space_text(ink)?);
                 }
                 let alt = self.space_of(&arg(2)?, depth + 1)?;
                 Space::Inks { names, alt: Rc::new(alt), tint: arg(3)? }
@@ -68,9 +82,18 @@ impl Interp<'_> {
                 let hival =
                     arg(2)?.as_num().filter(|v| (0.0..=MAX_HIVAL as f64).contains(v)).ok_or(PsError::Ps("rangecheck", "Indexed".into()))? as usize;
                 let n = base.n();
-                let table: Vec<f64> = match arg(3)? {
-                    Obj::Str(s) => s.borrow().iter().map(|b| f64::from(*b) / 255.0).collect(),
+                // The table is made again each time the space is selected, and every graphics state
+                // kept with the space holds it: its work and its memory count.
+                let table = match arg(3)? {
+                    Obj::Str(s) => {
+                        self.spend_bytes(s.len())?;
+                        self.alloc(s.len())?;
+                        Table::Bytes(Rc::from(&*s.borrow()))
+                    }
                     p @ Obj::Array { .. } => {
+                        // An empty procedure runs no operation of its own.
+                        self.spend(hival as u64 + 1)?;
+                        self.alloc((hival + 1) * n * std::mem::size_of::<f64>())?;
                         let mut t = Vec::with_capacity((hival + 1) * n);
                         for i in 0..=hival {
                             self.push(Obj::Int(i as i64))?;
@@ -81,14 +104,29 @@ impl Interp<'_> {
                             }
                             t.extend(c);
                         }
-                        t
+                        Table::Nums(t.into())
                     }
                     _ => return ps_err("typecheck", "Indexed"),
                 };
-                Space::Indexed { base: Rc::new(base), table: Rc::new(table) }
+                Space::Indexed { base: Rc::new(base), table }
             }
             _ => return ps_err("undefined", &family),
         })
+    }
+
+    /// The text of `o`, a colour space's family or one of its inks. A long name is read whole and
+    /// a string's text is copied each time the space is selected, so both count first.
+    fn space_text(&mut self, o: &Obj) -> Res<Option<Rc<str>>> {
+        match o {
+            Obj::Name(n) | Obj::Exec(n) => self.spend_bytes(n.len())?,
+            Obj::Str(s) | Obj::ExecStr(s) => {
+                self.spend_bytes(s.len())?;
+                // The text is a copy of the string (a bigger one when bytes are replaced).
+                self.alloc(s.len().saturating_mul(3))?;
+            }
+            _ => {}
+        }
+        Ok(o.text())
     }
 
     pub(super) fn set_space(&mut self, o: Obj) -> Res {
@@ -145,8 +183,9 @@ impl Interp<'_> {
             Space::Indexed { base, table } => {
                 let n = base.n();
                 let i = comps.first().copied().unwrap_or(0.0).round().max(0.0) as usize;
-                let c = table.get(i * n..i * n + n).ok_or(PsError::Ps("rangecheck", "setcolor".into()))?.to_vec();
-                Paint::solid(process(base, &c).unwrap_or(Color::BLACK))
+                let c = table.color(i, n).ok_or(PsError::Ps("rangecheck", "setcolor".into()))?;
+                // The base may be inks (PLRM 3rd ed., §4.8.4), whose color comes from their tint transform.
+                self.paint_of(base, &c)?
             }
             Space::Pattern(_) => Paint::None,
             s => Paint::solid(process(s, comps).unwrap_or(Color::BLACK)),
@@ -277,6 +316,7 @@ impl Interp<'_> {
         let page = std::mem::replace(&mut self.out.page, Affine::IDENTITY);
         let frame = std::mem::replace(&mut self.out.frame, frame);
         let merge = self.out.merge.take();
+        let (last_clip, repeated) = (self.out.last_clip.take(), self.out.repeated.take());
         // The art isn't in the groups open around it.
         let groups = std::mem::take(&mut self.out.groups);
         let too_deep = std::mem::take(&mut self.out.too_deep);
@@ -286,6 +326,7 @@ impl Interp<'_> {
         let art = std::mem::replace(&mut self.out.drawn, drawn);
         (self.out.page, self.out.frame, self.out.merge) = (page, frame, merge);
         (self.out.groups, self.out.too_deep) = (groups, too_deep);
+        (self.out.last_clip, self.out.repeated) = (last_clip, repeated);
         (self.g, self.saved) = (g, saved);
         r?;
         let mut nodes = vectorcraft_doc::clipnest::nest(&mut self.out.doc, art);
@@ -334,13 +375,24 @@ impl Interp<'_> {
         ts.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
         let radial = kind == 3.0;
         let c = |i: usize| coords.get(i).copied().unwrap_or(0.0);
-        let (r0, r1) = (c(2).max(0.0), c(5).max(1e-6));
+        // The circles of a radial shading (`[x0 y0 r0 x1 y1 r1]`); an axial one is `[x0 y0 x1 y1]`,
+        // of which only the start `c0` is read here.
+        let (r0, r1) = (c(2).max(0.0), c(5).max(0.0));
+        let (c0, c1) = (Point::new(c(0), c(1)), Point::new(c(3), c(4)));
+        // Circles on a narrow cone whose tip the shading paints: a linear gradient along it.
+        let extend = |i: usize| matches!(get("Extend").as_ref().and_then(Obj::items).and_then(|e| e.get(i)), Some(Obj::Bool(true)));
+        let cone = if radial { GradientGeom::along_cone((c0, r0), (c1, r1), [extend(0), extend(1)]) } else { None };
+        let radial = radial && cone.is_none();
+        let decreasing = radial && r0 > r1;
+        let (inner_c, inner_r, outer_c, outer_r) = if decreasing { (c1, r1, c0, r0) } else { (c0, r0, c1, r1) };
+        let outer_r_safe = outer_r.max(1e-6);
         let mut stops = Vec::with_capacity(ts.len());
         let stop = |paint: Paint, offset: f64| match paint {
             Paint::Solid { color, swatch, tint } => GradientStop { swatch, tint, ..GradientStop::new(offset as f32, color) },
             _ => GradientStop::new(offset as f32, Color::BLACK),
         };
-        let offset_of = |t: f64| if radial { (r0 + (r1 - r0) * t) / r1 } else { t };
+        // Relative to the outer radius: an inner radius shifts the stops outwards.
+        let offset_of = |t: f64| if radial { (r0 + (r1 - r0) * t) / outer_r_safe } else { t };
         // The tint transform of two inks or more need not be linear, so their colour can curve
         // where the function is straight. (One ink's colour is a tint of it, which is straight.)
         let curves = sampled_at_bends && matches!(&space, Space::Inks { names, .. } if names.len() > 1);
@@ -387,15 +439,26 @@ impl Interp<'_> {
             stops.extend(before);
             stops.push(after);
         }
+        // A decreasing shading (`r0 > r1`) has its end at the inner circle: its stops, the pairs at
+        // hard color changes included, are turned around to run outwards.
+        if decreasing {
+            stops.reverse();
+        }
         let (gk, geom) = if radial {
-            let centre = Point::new(c(3), c(4));
-            let mut geom = GradientGeom { start: centre, end: centre + Vec2::new(r1, 0.0), aspect: 1.0, focal: None };
-            geom.set_focal(Some(Point::new(c(0), c(1))));
+            // The outer circle is the extent. When the inner circle is off its center, the focal
+            // point is the apex of the cone the circles lie on (where the radius reaches 0), so
+            // the level circle at `inner_r / outer_r` lands on the inner circle.
+            let apex = if outer_r - inner_r > 1e-6 { inner_c + (inner_c - outer_c) * (inner_r / (outer_r - inner_r)) } else { inner_c };
+            let mut geom = GradientGeom { start: outer_c, end: outer_c + Vec2::new(outer_r_safe, 0.0), aspect: 1.0, focal: None };
+            geom.set_focal(Some(apex));
             geom.transform(m, GradientKind::Radial);
             (GradientKind::Radial, geom)
+        } else if let Some(mut geom) = cone {
+            geom.transform(m, GradientKind::Linear);
+            (GradientKind::Linear, geom)
         } else {
             // Its lines of one color are square to its axis in its own space, not after an uneven scale.
-            let mut geom = GradientGeom { start: Point::new(c(0), c(1)), end: Point::new(c(2), c(3)), aspect: 1.0, focal: None };
+            let mut geom = GradientGeom { start: c0, end: Point::new(c(2), c(3)), aspect: 1.0, focal: None };
             geom.transform(m, GradientKind::Linear);
             (GradientKind::Linear, geom)
         };
@@ -523,8 +586,8 @@ const MAX_RING: usize = 1024;
 /// document by `m`, paints, as a convex polygon; `None` when it paints all of it. Without
 /// `Extend` an axial shading paints only between the lines through its ends across its axis, and
 /// a radial one only over its circles (PLRM 3rd ed. §4.9.3, shading types 2 and 3: `Extend`
-/// defaults to `[false false]`). A radial shading extended at one end only, or starting from a
-/// circle with a radius, is not bounded here (it paints all of `area`).
+/// defaults to `[false false]`). A radial shading extended at one end only, or between two circles
+/// that both have a radius, is not bounded here (it paints all of `area`).
 pub(super) fn shading_extent(sh: &DictRef, m: Affine, area: Rect) -> Option<Vec<Point>> {
     let d = sh.borrow();
     let nums = |k: &str| -> Vec<f64> {
@@ -560,19 +623,26 @@ pub(super) fn shading_extent(sh: &DictRef, m: Affine, area: Rect) -> Option<Vec<
                 poly = clip_half(&poly, |p| (p1 - p).dot(axis));
             }
         }
-        Some(3.0) if !e0 && !e1 && at(2) <= 0.0 && at(5) > 0.0 => {
-            // The circles from a point to a circle cover the hull of that point and circle.
-            let (p0, c1, r1) = (Point::new(at(0), at(1)), Point::new(at(3), at(4)), at(5));
+        Some(3.0) if !e0 && !e1 && ((at(2) <= 0.0 && at(5) > 0.0) || (at(5) <= 0.0 && at(2) > 0.0)) => {
+            // The circles between a point and a circle cover the hull of that point and circle,
+            // whether the shading grows from the point (`r0 <= 0 < r1`) or shrinks into it
+            // (`r0 > 0 >= r1`).
+            let (pt, outer_c, outer_r) = if at(2) > at(5) {
+                (Point::new(at(3), at(4)), Point::new(at(0), at(1)), at(2))
+            } else {
+                (Point::new(at(0), at(1)), Point::new(at(3), at(4)), at(5))
+            };
             // Enough sides that each lies within `RING_TOLERANCE` of the circle in the document
             // (the radius scaled by the most `m` stretches any direction), from 64 to `MAX_RING`.
             let [a, b, c, d, ..] = m.as_coeffs();
             let (sum, det) = (a * a + b * b + c * c + d * d, a * d - b * c);
             let stretch = ((sum + (sum * sum - 4.0 * det * det).max(0.0).sqrt()) / 2.0).sqrt();
-            let r = r1 * stretch;
+            let r = outer_r * stretch;
             let sides = (std::f64::consts::PI / (1.0 - RING_TOLERANCE / r).clamp(-1.0, 1.0).acos()).ceil();
             let sides = if sides.is_finite() { (sides as usize).clamp(64, MAX_RING) } else { MAX_RING };
-            let ring: Vec<Point> = (0..sides).map(|i| c1 + Vec2::from_angle(i as f64 * std::f64::consts::TAU / sides as f64) * r1).collect();
-            for edge in hull(&[ring, vec![p0]].concat()).windows(2) {
+            let ring: Vec<Point> =
+                (0..sides).map(|i| outer_c + Vec2::from_angle(i as f64 * std::f64::consts::TAU / sides as f64) * outer_r).collect();
+            for edge in hull(&[ring, vec![pt]].concat()).windows(2) {
                 if let [a, b] = edge {
                     let (a, b) = (*a, *b);
                     poly = clip_half(&poly, |p| (b - a).cross(p - a));

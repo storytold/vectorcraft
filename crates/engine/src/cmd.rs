@@ -90,7 +90,7 @@ mod path;
 pub use path::can_join_selection;
 pub(crate) use path::forget_lost_points;
 pub(crate) mod pathops;
-mod patterncmds;
+pub(crate) mod patterncmds;
 pub mod patternlib;
 pub mod pdfcmds;
 pub mod perspgrid;
@@ -142,6 +142,7 @@ pub mod toast;
 pub(crate) mod typecmd;
 mod typemenu;
 pub(crate) mod typepath;
+mod unused;
 mod variablecmds;
 pub(crate) use variablecmds::csv_escape;
 pub(crate) mod views;
@@ -476,6 +477,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(stylelib::specs());
         v.extend(symbollib::specs());
         v.extend(brushlib::specs());
+        v.extend(unused::specs());
         v.extend(library::specs());
         v.extend(expand::specs());
         v.extend(attributes::specs());
@@ -1054,7 +1056,7 @@ pub use docmenu::guide_indexes;
 pub(crate) use edit::{Unrecorded, artboard_tool_picks, has_remaining_clip_art, outermost, put_unrecorded, settle_interaction, typing_in_progress};
 /// The Layers panel refuses the drops `layer.move` refuses: into a locked layer or group.
 pub use layer::{can_toggle_layer_clip, locked_within};
-pub(crate) use object::{bounds_rewrite, can_resize_repeater_extent, repeater_extent_option, transform_with_snap_warning};
+pub(crate) use object::{add_flat_warning, bounds_rewrite, can_resize_repeater_extent, repeater_extent_option, transform_with_snap_warning};
 pub(crate) use object::{keep_aligned_in, refresh_pixel_aligned, refresh_positional_masks};
 #[cfg(test)]
 pub(crate) use object::{lengths_measured, transform_character_tiles};

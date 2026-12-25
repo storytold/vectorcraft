@@ -827,6 +827,7 @@ fn a_numbered_paragraph_starts_at_a_given_number_or_restarts() {
     let written: Vec<String> = text(&s).plain_text().split('\n').map(|p| p.split('\t').next().unwrap_or("").to_string()).collect();
     assert_eq!(written, shown);
     assert_eq!(starts(&s), [None; 6]);
+    assert_eq!(text(&s).paragraph_styles().len(), 6);
     assert!(text(&s).paragraph_styles().iter().all(|p| p.list.is_none()));
 }
 
@@ -1215,6 +1216,7 @@ fn convert_to_text_of_markers_aligned_right_keeps_the_text_in_place() {
         s.execute("text.convertListToText", &json!({"ids": [left, right]})).unwrap();
         assert_eq!((plain(&s, left), plain(&s, right)), (converted.clone(), converted), "{list}: the marker, then a tab");
         let after = text_glyphs(&s, right);
+        assert_eq!(text_before.len(), 51, "{list}: the letters and digits of Item 1 to Item 10");
         assert!(text_before.iter().all(|g| after.contains(g)), "{list}: the text stays where it was");
         assert_eq!(drawn_glyphs(&s, right), drawn_left, "{list}: the markers start where a list aligned left draws them");
         assert_eq!(drawn_glyphs(&s, left), drawn_left, "{list}: aligned left, every glyph stays");
@@ -1856,10 +1858,12 @@ fn kana_style_and_roman_italics_are_character_features() {
     s.execute("text.setRangeStyle", &json!({"id": id, "featureChanges": ["-hkna", "-ital"]})).unwrap();
     let text = |s: &Session| runs(s).into_iter().map(|(t, _)| t).collect::<String>();
     assert_eq!(text(&s), "かなAB");
+    assert_eq!(runs(&s).len(), 1, "{:?}", runs(&s));
     assert!(runs(&s).iter().all(|(_, f)| f.is_empty()), "{:?}", runs(&s));
     s.execute("charStyle.new", &json!({"name": "Kana", "attrs": {"features": ["hkna", "ital"]}})).unwrap();
     s.execute("charStyle.apply", &json!({"name": "Kana", "id": id})).unwrap();
     assert_eq!(text(&s), "かなAB");
+    assert_eq!(runs(&s).len(), 1, "{:?}", runs(&s));
     assert!(runs(&s).iter().all(|(_, f)| *f == ["hkna", "ital"]), "{:?}", runs(&s));
     let e = s.execute("charStyle.new", &json!({"name": "Bad", "attrs": {"features": ["ital=2"]}})).unwrap_err().to_string();
     assert!(e.contains("unknown OpenType feature `ital=2`"), "{e}");
