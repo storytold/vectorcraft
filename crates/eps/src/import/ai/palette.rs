@@ -49,11 +49,9 @@ pub(super) enum Cell {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Entry {
     pub name: String,
-    /// The name is the one of its gradient or pattern: the swatch takes the name that got in the
-    /// document.
+    /// The swatch inherits the display name of its gradient or pattern.
     pub from_paint: bool,
-    /// The swatch's own name as [`Names::paint`] gives it, when that isn't `name`: the notes made when
-    /// it was read are on it.
+    /// The internal key of a shortened explicit label, used to keep its name notes.
     pub read_as: Option<String>,
     pub cell: Cell,
 }
@@ -68,6 +66,24 @@ impl Entry {
     /// named by it.
     fn of_paint(cell: fn(String) -> Cell, name: String) -> Self {
         Self { name: paint_text(&name), from_paint: true, read_as: None, cell: cell(name) }
+    }
+
+    /// Apply the explicit label, if any, and report whether the resulting name was shortened.
+    fn label(&mut self, label: Option<String>, shortened: bool) -> bool {
+        match (label, &self.cell) {
+            (Some(label), Cell::Color { .. }) => {
+                self.name = label;
+                shortened
+            }
+            (Some(label), Cell::Gradient(paint) | Cell::Pattern(paint)) if label != *paint => {
+                (self.name, self.from_paint) = (paint_text(&label), false);
+                self.read_as = (self.name != label).then_some(label);
+                self.read_as.is_some()
+            }
+            (None, Cell::Color { .. }) => shortened,
+            // Shortening the paint's own name is tracked at its definition or page fallback.
+            _ => false,
+        }
     }
 }
 
@@ -192,21 +208,9 @@ pub(super) fn palette(data: &[u8], names: &mut Names) -> Palette {
                     && !name.as_ref().is_some_and(|n| n.starts_with('['))
                     && count < MAX_SWATCHES
                 {
-                    let short = match (name, &e.cell) {
-                        (Some(name), Cell::Color { .. }) => {
-                            e.name = name;
-                            !names.take_shortened().is_empty()
-                        }
-                        (Some(name), Cell::Gradient(paint) | Cell::Pattern(paint)) if name != *paint => {
-                            (e.name, e.from_paint) = (paint_text(&name), false);
-                            e.read_as = (e.name != name).then_some(name);
-                            e.read_as.is_some()
-                        }
-                        // A shortened name of a gradient or pattern is noted where that is defined.
-                        _ => color && cell_short,
-                    };
-                    if short {
-                        kept_short.push(e.name.clone());
+                    let shortened = if name.is_some() { !names.take_shortened().is_empty() } else { cell_short };
+                    if e.label(name, shortened) {
+                        kept_short.push(e.read_as.as_ref().unwrap_or(&e.name).clone());
                     }
                     count += 1;
                     match out.groups.last_mut() {

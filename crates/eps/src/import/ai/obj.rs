@@ -182,8 +182,9 @@ pub(super) fn numbered_name(base: &str, number: usize) -> String {
     format!("{} {number}", numbered_stem(base))
 }
 
-/// What [`Names::paint`] puts after a part of a name that it shortened: with it the part has more than
-/// [`MAX_SWATCH_NAME`] bytes, which no part read as it is has.
+/// Internal suffix on a shortened part of a paint name. Even after rounding down to a
+/// UTF-8 boundary, the suffix puts the part over [`MAX_SWATCH_NAME`], distinguishing it
+/// from an unshortened part.
 const CUT: &str = " cut";
 
 /// `part` of a name ([`Names::paint`]) as [`short_swatch_name`] left it, and whether that shortened it.
@@ -200,8 +201,7 @@ pub(super) fn paint_shown(name: &str) -> (&str, bool) {
     cut_part(name.split_once('\n').map_or(name, |(shown, _)| shown))
 }
 
-/// Is the gradient or pattern name `name` ([`Names::paint`]) shown whole: does it have no newline, and
-/// wasn't it shortened?
+/// Whether the file name can be used as-is as the gradient or pattern's display name.
 pub(super) fn paint_shown_whole(name: &str) -> bool {
     !name.contains('\n') && !paint_shown(name).1
 }
@@ -383,8 +383,7 @@ impl Names {
         std::mem::take(&mut self.shortened)
     }
 
-    /// Put back `before` ([`Self::take_shortened`]) with `kept`, those of the names shortened since then
-    /// that are in use: names read but then not used leave no note.
+    /// Restore the previous shortening notes and add the names retained by the palette.
     pub(super) fn keep_shortened<'a>(&mut self, before: Shortened, kept: impl Iterator<Item = &'a str>) {
         self.shortened = before;
         self.shortened.names.extend(kept.map(hash));

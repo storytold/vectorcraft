@@ -1154,8 +1154,8 @@ fn a_long_pattern_name_is_shortened_up_to_its_newline() {
     assert_eq!(fills, [second, short]);
 }
 
-/// Long gradient and pattern names are shortened in graphic styles and in type too: the styles find
-/// their gradient and pattern, and each text object holds the short name.
+/// Graphic styles find their gradients and patterns by the file name. Version 7 type keeps the
+/// numbered pattern link when another definition already has the shortened name.
 #[test]
 fn long_names_of_gradients_and_patterns_stay_linked_in_styles_and_type() {
     let (gradient, pattern) = ("g".repeat(1025), "p".repeat(1025));
@@ -1171,7 +1171,7 @@ fn long_names_of_gradients_and_patterns_stay_linked_in_styles_and_type() {
 
     // Type in the older form, painted with a pattern in the version 7 form.
     let text = |s: &str| format!("0 To\n1 0 0 1 10 50 0 Tp\nTP\n0 Tr\n{painted}/_Helvetica 12 Tf\n({s}) Tx\nTO\n");
-    let setup = format!("%%BeginSetup\n{}%%EndSetup", pattern7(&pattern, "(0 g) @ _ &\n"));
+    let setup = format!("%%BeginSetup\n{}{}%%EndSetup", pattern7(&pattern, "(0 g) @ _ &\n"), pattern7(&short, "(1 g) @ _ &\n"));
     let source = type_stream7(&["One", "Two", "Three"].map(text).concat()).replace("%%BeginSetup\n%%EndSetup", &setup);
     let doc = read(source.as_bytes()).unwrap().doc;
     assert!(doc.pattern(&short).is_some());
@@ -1184,7 +1184,9 @@ fn long_names_of_gradients_and_patterns_stay_linked_in_styles_and_type() {
             p => panic!("{p:?}"),
         })
         .collect();
-    assert_eq!(names, [short.as_str(); 3]);
+    let numbered = obj::numbered_name(&short, 2);
+    assert!(doc.pattern(&numbered).is_some());
+    assert_eq!(names, [numbered.as_str(); 3]);
 }
 
 /// The art of symbols and brushes read without the layers holds the short name of its gradient, and
@@ -1239,10 +1241,13 @@ fn a_shortened_name_replaces_no_other_gradient_or_pattern() {
     let tiled = |name: &str| format!("({name}) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n{}f\n", rect_path(10.0, 20.0, 70.0, 80.0));
     let long_defs = gradient(&long("g"), 1) + &dots(&long("p"), 9);
     let short_defs = gradient(&short("g"), 0) + &dots(&short("p"), 8);
-    let paths = [shaded(&long("g")), shaded(&short("g")), tiled(&long("p")), tiled(&short("p"))].concat();
+    let stroked = tiled(&long("p")).replace("] p\n", "] P\n").replace("f\n", "S\n");
+    let paths = [shaded(&long("g")), shaded(&short("g")), tiled(&long("p")), tiled(&short("p")), stroked].concat();
     for defs in [format!("{long_defs}{short_defs}"), format!("{short_defs}{long_defs}")] {
         let doc = read_ok(&format!("{defs}{}", layer(&paths))).doc;
-        let fills: Vec<_> = art(&doc).iter().map(|n| fill(n)).collect();
+        let art = art(&doc);
+        assert_eq!(art.len(), 5);
+        let fills: Vec<_> = art[..4].iter().map(|n| fill(n)).collect();
         let [Paint::Gradient(g1), Paint::Gradient(g2), Paint::Pattern { pattern: p1, .. }, Paint::Pattern { pattern: p2, .. }] = fills.as_slice()
         else {
             panic!("{fills:?}")
@@ -1251,6 +1256,7 @@ fn a_shortened_name_replaces_no_other_gradient_or_pattern() {
         assert_eq!((g2.swatch.as_ref(), g2.gradient.kind), (Some(&short("g")), GradientKind::Linear));
         assert_eq!((p1, p2), (&numbered("p"), &short("p")));
         assert_eq!((doc.pattern(p1).unwrap().tile.width(), doc.pattern(p2).unwrap().tile.width()), (9.0, 8.0));
+        assert!(matches!(art[4].appearance.stroke_paint(), Paint::Pattern { pattern, .. } if pattern == *p1));
     }
 }
 
@@ -1274,8 +1280,7 @@ fn a_long_gradient_name_in_a_librarys_art_keeps_its_encoding_note() {
     }
 }
 
-/// A symbol with the name an unused gradient is shown as leaves none of the notes on the gradient's
-/// name.
+/// Naming a symbol after an unused gradient's display name does not keep the gradient's name notes.
 #[test]
 fn a_symbol_named_like_an_unused_gradient_leaves_no_name_note() {
     let long = "g".repeat(1025);
@@ -1291,27 +1296,48 @@ fn a_symbol_named_like_an_unused_gradient_leaves_no_name_note() {
     }
 }
 
-/// A palette read without the layers finds a pattern of the drawn page under the shortened name of one
-/// the editing data doesn't define, unless another pattern of the data has that name.
+/// The palette resolves shortened references to page patterns for both top-level and grouped
+/// swatches, unless an editing-data pattern already uses that name.
 #[test]
 fn a_long_pattern_name_only_the_page_defines_finds_its_pattern() {
     let long = "p".repeat(1025);
     let short = short_swatch_name(&long).unwrap();
-    let page = read_ok(&format!("{}{}", DOTS.replace("(Dots)", &format!("({short})")), layer(""))).doc.patterns.clone();
-    let own = format!("({short})\n");
     let dots = DOTS.replace("(Dots)", &format!("({short})"));
-    // The swatch is named by its pattern, or by the text its name is shortened to.
-    for (defs, label, found) in [("", "", true), ("", own.as_str(), true), (dots.as_str(), "", false)] {
-        let palette =
-            format!("%AI5_BeginPalette\n0 0 Pb\n({long}) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n{label}Pc\n0 g\n(Ink)\nPc\nPB\n%AI5_EndPalette\n");
+    let page = read_ok(&format!("{dots}{}", layer(""))).doc.patterns.clone();
+    let tile = format!("({long}) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n");
+    for (defs, found) in [("", true), (dots.as_str(), false)] {
+        let palette = format!("%AI5_BeginPalette\n0 0 Pb\n{tile}Pc\n0 g\n(Ink)\nPc\n0 (Tiles) 1 Pg\n{tile}(Sample)\nPc\nPB\n%AI5_EndPalette\n");
         let mut names = obj::Names::default();
         let data = stream(&format!("{defs}{palette}"));
         let read = super::palette(data.as_bytes(), &page, ColorMode::Rgb, &mut names).expect("the palette");
         let swatches: Vec<&str> = read.swatches.iter().map(|s| s.name.as_str()).collect();
         let want = if found { vec!["[None]", short.as_str(), "Ink"] } else { vec!["[None]", "Ink"] };
         assert_eq!(swatches, want);
+        let [group] = read.groups.as_slice() else { panic!("expected one color group") };
+        assert_eq!(group.name, "Tiles");
+        if found {
+            let [swatch] = group.swatches.as_slice() else { panic!("expected one grouped swatch") };
+            assert_eq!(swatch.name, "Sample");
+            assert!(matches!(&swatch.paint, Paint::Pattern { pattern, .. } if pattern == &short));
+        } else {
+            assert!(group.swatches.is_empty());
+        }
         assert_eq!(names.notes().iter().any(|n| n == SWATCH_NAMES_SHORTENED), found);
     }
+}
+
+/// A palette read without the layers keeps both notes on a gradient's name for the swatch it names.
+#[test]
+fn a_palette_swatch_keeps_the_notes_on_its_inherited_gradient_name() {
+    let long = format!("\\351{}", "g".repeat(1024));
+    let short = short_swatch_name(&format!("é{}", "g".repeat(1024))).unwrap();
+    let gradient = GRADIENT_G.replace("(G)", &format!("({long})"));
+    let palette = format!("%AI5_BeginPalette\n0 0 Pb\nBb\n2 ({long}) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB\nPc\nPB\n%AI5_EndPalette\n");
+    let mut names = obj::Names::default();
+    let read = super::palette(stream(&format!("{gradient}{palette}")).as_bytes(), &[], ColorMode::Rgb, &mut names).expect("the palette");
+    assert_eq!(read.swatches[1].name, short);
+    let notes = names.notes();
+    assert!(matches!(&notes[..], [encoding, shortening] if encoding.contains(&short) && shortening == SWATCH_NAMES_SHORTENED), "{notes:?}");
 }
 
 /// A palette read without the layers keeps the encoding note on the long name of its pattern's swatch.
@@ -1323,6 +1349,22 @@ fn a_long_swatch_name_of_a_pattern_keeps_its_encoding_note() {
     super::palette(stream(&format!("{DOTS}{palette}")).as_bytes(), &[], ColorMode::Rgb, &mut names).expect("the palette");
     let notes = names.notes();
     assert!(matches!(&notes[..], [encoding, short] if encoding.contains("isn't UTF-8") && short == SWATCH_NAMES_SHORTENED), "{notes:?}");
+}
+
+/// A discarded grouped swatch does not pass its shortening note on to a retained swatch with
+/// the same display name.
+#[test]
+fn a_missing_pattern_does_not_pass_its_swatches_name_note_to_a_color() {
+    let long = "p".repeat(1025);
+    let short = short_swatch_name(&long).unwrap();
+    let palette = format!(
+        "%AI5_BeginPalette\n0 0 Pb\n0 g\n({short})\nPc\n0 (Tiles) 1 Pg\n(Missing) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n({long})\nPc\nPB\n%AI5_EndPalette\n"
+    );
+    let mut names = obj::Names::default();
+    let read = super::palette(stream(&palette).as_bytes(), &[], ColorMode::Rgb, &mut names).expect("the color swatch survives");
+    assert_eq!(read.swatches[1].name, short);
+    assert!(read.groups[0].swatches.is_empty());
+    assert!(names.notes().is_empty());
 }
 
 /// A palette swatch keeps its own name where that is the text its pattern's longer name is shortened to.
@@ -2288,6 +2330,20 @@ fn recovered_pattern_review_reports_every_unavailable_style() {
             assert!(warning.contains(detail), "{warning}");
         }
     }
+}
+
+/// The warning on a style whose tile isn't read names the tile by its shortened name, without the
+/// reader's own mark.
+#[test]
+fn missing_style_tile_uses_the_display_name_in_its_warning() {
+    let long = "p".repeat(1025);
+    let short = short_swatch_name(&long).unwrap();
+    let style = tiled_style(&long, "0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0]");
+    let data = stream(&format!("{style}%AI9_BeginArtStyleList\n(Tiled)\n%AI9_EndArtStyleList\n"));
+    let result = graphic_styles(data.as_bytes(), false, &[], ColorMode::Rgb, None, true, &mut Names::default());
+    assert!(result.styles.is_empty());
+    let warning = result.warning.unwrap();
+    assert!(warning.contains(&format!("Tile `{short}` could not be restored.")), "{warning}");
 }
 
 #[test]

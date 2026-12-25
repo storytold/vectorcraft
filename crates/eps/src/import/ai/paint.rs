@@ -584,7 +584,7 @@ pub(super) struct ShownNames {
     taken: HashSet<String>,
     /// The names given for names that were shortened.
     shortened: HashSet<String>,
-    /// The other names shown, each after its name in the file ([`Self::show`]).
+    /// Shortened references resolved to patterns from the page, by file and display name.
     others: Vec<(String, String)>,
     /// The number to try first for each shown name already taken, by the part of it before a number
     /// ([`numbered_stem`]).
@@ -605,13 +605,12 @@ impl ShownNames {
         self.by_file(kind).get(name).map_or(name, String::as_str)
     }
 
-    /// Did a pattern the file defines get the name `shown`?
-    pub fn shows_pattern(&self, shown: &str) -> bool {
-        self.patterns.values().any(|s| s == shown)
+    /// The document names assigned to patterns defined in the file.
+    pub fn pattern_names(&self) -> impl Iterator<Item = &str> {
+        self.patterns.values().map(String::as_str)
     }
 
-    /// Note that the document shows `name`, as [`Names::paint`] gives it, as `shown`, other than by
-    /// [`Self::define`].
+    /// Record a pattern reference resolved to `shown` in the page's patterns.
     pub fn show(&mut self, name: String, shown: String) {
         if paint_shown(&name).1 {
             self.shortened.insert(shown.clone());
@@ -619,8 +618,8 @@ impl ShownNames {
         self.others.push((name, shown));
     }
 
-    /// The names, as [`Names::paint`] gives them, of what the document shows as another one that `used`
-    /// accepts: the notes made when they were read are on them.
+    /// Return the original keys for accepted display names that differ from their keys.
+    /// Encoding notes are recorded under the original keys.
     pub fn read_as(&self, used: impl Fn(&str) -> bool) -> Vec<&str> {
         let others = self.others.iter().map(|(name, shown)| (name, shown));
         let shown = self.gradients.iter().chain(&self.patterns).chain(others);
