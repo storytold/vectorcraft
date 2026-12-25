@@ -68,7 +68,10 @@ impl Builder<'_> {
         // The page's corner is no place in the art of a tile.
         let corner = self.corner.take();
         let cut_around = std::mem::replace(&mut self.cut_at, usize::MAX);
+        // A blend in the tile is not inside the blend of a shape filled with it.
+        let blends = self.blends;
         let items = self.one(art, [1.0, 0.0, 0.0, 0.0, -1.0, 0.0]);
+        self.blends = blends;
         self.mask_only = mask_only;
         self.corner = corner;
         let levels = self.deepest - base;
@@ -114,6 +117,8 @@ fn placement(rec: &TileRec, tile: &Tile, matrix: Matrix) -> Option<[f64; 6]> {
 fn items_box(items: &[Item]) -> Option<Rect> {
     let boxes = items.iter().filter_map(|item| match item {
         Item::Group(kids) => items_box(kids),
+        // The steps lie between the two objects.
+        Item::Blend { ends, .. } => items_box(&ends[..]),
         Item::Path(path) | Item::Compound(path) | Item::ClipGroup { clip: path, .. } => outline_bounds(&path.subpaths, Affine::IDENTITY),
         Item::Text(text) => text_box(text),
         Item::Image(Image { origin, right, down, .. }) => corners([right[0], down[0], origin[0], right[1], down[1], origin[1]], 1.0, 1.0),
@@ -139,6 +144,7 @@ fn corners(m: Matrix, width: f64, height: f64) -> Option<Rect> {
 fn has_text(items: &[Item]) -> bool {
     items.iter().any(|item| match item {
         Item::Group(kids) | Item::ClipGroup { children: kids, .. } => has_text(kids),
+        Item::Blend { ends, .. } => has_text(&ends[..]),
         Item::Text(_) => true,
         Item::Path(_) | Item::Compound(_) | Item::Image(_) => false,
     })
@@ -400,6 +406,33 @@ mod tests {
             assert!(filled(&mut builder, rec(8), false).is_some());
         }
         assert_eq!(builder.geometry, 0, "two rectangles of four sides");
+    }
+
+    #[test]
+    fn a_blend_in_a_tile_does_not_take_the_steps_from_a_blend_of_shapes_filled_with_it() {
+        let blend = |list| Rec::Blend { lists: [list, 0, 0], steps: Some(3) };
+        let file = tile_file(vec![
+            // 13 is a tile whose art is blend 12, between the black square and square 10.
+            rect(3, [50.0, 40.0, 54.0, 44.0]),
+            Rec::List { ids: vec![5, 10] },
+            blend(11),
+            group(17),
+            Rec::Fill(FillRec::Tile(rec(13))),
+            Rec::Pairs { parent: 0, pairs: vec![(2, 14)] },
+            rect(15, [0.0, 0.0, 9.0, 9.0]),
+            Rec::List { ids: vec![12] },
+            Rec::List { ids: vec![16, 16] },
+            blend(18),
+        ]);
+        let mut builder = Builder::new(&file, &Limits::default());
+        for turn in ["built", "kept"] {
+            let shown = builder.one(19, FLIP).expect("within the budgets");
+            let [Item::Blend { ends, steps: 3 }] = shown.as_slice() else { panic!("{turn}: {shown:?}") };
+            let Item::Path(end) = &ends[0] else { panic!("{turn}: {ends:?}") };
+            let Fill::Tile { tile, .. } = &end.fill else { panic!("{turn}: {:?}", end.fill) };
+            assert_eq!(tile.bounds, [30.0, -44.0, 54.0, -40.0], "{turn}: the box goes around both squares");
+        }
+        assert!(builder.notes.is_empty(), "{:?}", builder.notes);
     }
 
     #[test]

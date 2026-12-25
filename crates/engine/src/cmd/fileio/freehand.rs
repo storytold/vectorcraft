@@ -9,8 +9,10 @@ use kurbo::{Affine, BezPath, Point, Rect, Vec2};
 use vectorcraft_color::{Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::appearance::{Appearance, AppearanceItem, Dash, FillLayer, StrokeLayer};
 use vectorcraft_doc::geom::{FillRule, PathData, shapes};
+use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+use vectorcraft_doc::pattern::MAX_TILE_DEPTH;
 use vectorcraft_doc::text::{CharStyle, TextKind, TextObject, TextRun};
-use vectorcraft_doc::{Artboard, Document, ImageObject, LayerColor, Node, NodeKind, PatternDef};
+use vectorcraft_doc::{Artboard, Document, ImageObject, Knockout, LayerColor, MAX_DEPTH, Node, NodeKind, PatternDef};
 use vectorcraft_freehand::{self as fh, Fill, Item, Path as FhPath, Rgba, Stroke};
 
 use super::load::{err, header_layout, is_raster_image, raster_image_shared};
@@ -136,6 +138,13 @@ impl Builder {
             let empty = self.layer_node("Layer 1", Vec::new(), true, false);
             self.doc.layers.push(empty);
         }
+        let mut deep = unblend_deep(&mut self.doc.layers, 1);
+        for pattern in &mut self.doc.patterns {
+            deep |= unblend_deep(&mut pattern.art, 1);
+        }
+        if deep {
+            self.warn("blends nested too deep were drawn without their steps");
+        }
     }
 
     fn layer_node(&mut self, name: &str, children: Vec<Arc<Node>>, visible: bool, locked: bool) -> Arc<Node> {
@@ -167,6 +176,15 @@ impl Builder {
                     return Some(self.path_node(clip, false, true));
                 }
                 Some(Arc::new(Node::new(self.doc.alloc_id(), NodeKind::Group { children: nodes, clip: true })))
+            }
+            Item::Blend { ends, steps } => {
+                // The reader blends only paths and groups of paths, and each of those makes a node.
+                let children = ends.iter().filter_map(|end| self.item(end)).collect();
+                let spec = BlendSpec { spacing: BlendSpacing::Steps(*steps), ..BlendSpec::default() };
+                let mut blend = Node::new(self.doc.alloc_id(), NodeKind::Blend { children, spec: Box::new(spec) });
+                // As in a new blend, translucent steps do not show through each other.
+                blend.knockout = Knockout::On;
+                Some(Arc::new(blend))
             }
             Item::Compound(path) => Some(self.compound(path)),
             Item::Path(path) => Some(self.path_node(path, false, true)),
@@ -338,8 +356,8 @@ impl Builder {
         let art: Vec<_> = tile.items.iter().filter_map(|item| self.item(item)).collect();
         let levels = self.pattern_levels + 1;
         self.pattern_levels = around.max(levels);
-        if levels > vectorcraft_render::MAX_TILE_DEPTH {
-            self.warn("tile fills nested more than 3 deep show the innermost ones in gray");
+        if levels > MAX_TILE_DEPTH {
+            self.warn("tile fills nested more than 4 deep show the innermost ones in one color");
         }
         let name = if art.iter().all(|n| draws_nothing(n)) {
             self.warn("a tile fill whose art could not be read was left unfilled");
@@ -393,6 +411,37 @@ impl Builder {
     }
 }
 
+/// Put the objects of a blend in `nodes` (each `depth` deep) in its place when they reach past
+/// [`MAX_DEPTH`]. That gives them back the level the blend takes, so that the depth limit
+/// ([`Document::limit_depth`]) merges no more than it would without the blend. Returns whether
+/// there was such a blend.
+fn unblend_deep(nodes: &mut Vec<Arc<Node>>, depth: usize) -> bool {
+    let mut found = false;
+    let mut kept = Vec::with_capacity(nodes.len());
+    for mut n in std::mem::take(nodes) {
+        if let NodeKind::Blend { children, .. } = &n.kind
+            && depth + levels(&n) > MAX_DEPTH + 1
+        {
+            kept.extend(children.iter().cloned());
+            found = true;
+            continue;
+        }
+        if n.children().is_some()
+            && let Some(children) = Arc::make_mut(&mut n).children_mut()
+        {
+            found |= unblend_deep(children, depth + 1);
+        }
+        kept.push(n);
+    }
+    *nodes = kept;
+    found
+}
+
+/// How many levels of objects `n` has: 1 without objects in it.
+fn levels(n: &Node) -> usize {
+    1 + n.children().into_iter().flatten().map(|n| levels(n)).max().unwrap_or(0)
+}
+
 /// How far inside the coordinate limit a placed picture has to end, in points. Dividing by the pixel
 /// size rounds the matrix, which moves an edge by less than this.
 const EDGE_ROUNDING: f64 = 1e-6;
@@ -404,11 +453,11 @@ fn in_drawing_area(place: Affine) -> bool {
     corners.iter().all(|p| p.x.abs() <= limit && p.y.abs() <= limit)
 }
 
-/// Whether `n` is a path without paint, or a group with nothing to draw in it.
+/// Whether `n` is a path without paint, or a group or blend with nothing to draw in it.
 fn draws_nothing(n: &Node) -> bool {
     match &n.kind {
         NodeKind::Path { .. } | NodeKind::Compound { .. } => n.appearance.items.is_empty(),
-        NodeKind::Group { children, .. } => children.iter().all(|n| draws_nothing(n)),
+        NodeKind::Group { children, .. } | NodeKind::Blend { children, .. } => children.iter().all(|n| draws_nothing(n)),
         _ => false,
     }
 }
@@ -674,13 +723,83 @@ mod tests {
     fn tiles_nested_deeper_than_they_are_drawn_give_a_warning() {
         let red = Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
         let nested = |levels: u32| (0..levels).fold(Item::Path(square(red)), |art, _| Item::Path(tiled(vec![art])));
-        let limit = vectorcraft_render::MAX_TILE_DEPTH;
+        let limit = MAX_TILE_DEPTH;
         for (levels, warnings) in [(limit, 0), (limit + 1, 1)] {
             let mut builder = Builder::new(Document::new(100.0, 80.0));
             assert!(builder.item(&nested(levels)).is_some());
             assert_eq!(builder.warnings.len(), warnings, "{levels}: {:?}", builder.warnings);
             assert_eq!(builder.doc.patterns.len(), levels as usize, "{levels}");
         }
+    }
+
+    #[test]
+    fn a_blend_too_deep_to_keep_leaves_its_objects_in_its_place() {
+        let red = Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+        let square = || square(red);
+        /// How many blends and how many painted compound paths `n` holds.
+        fn held(n: &Node) -> [usize; 2] {
+            let own = [matches!(n.kind, NodeKind::Blend { .. }), matches!(n.kind, NodeKind::Compound { .. }) && !draws_nothing(n)];
+            n.children().into_iter().flatten().map(|n| held(n)).fold(own.map(usize::from), |a, b| [a[0] + b[0], a[1] + b[1]])
+        }
+        // Under `above` groups, a blend of two compound paths that are in `inside` groups each. With
+        // the layer, the blend, the compound paths and the paths in them, that makes four levels more
+        // than there are groups.
+        let open = |above: usize, inside: usize| {
+            let grouped = |item: Item, times: usize| (0..times).fold(item, |item, _| Item::Group(vec![item]));
+            let end = || {
+                let mut path = square();
+                path.subpaths.extend(square().subpaths);
+                grouped(Item::Compound(path), inside)
+            };
+            let items = vec![grouped(Item::Blend { ends: Box::new([end(), end()]), steps: 3 }, above)];
+            let layer = fh::Layer { name: "art".into(), visible: true, locked: false, items };
+            let mut builder = Builder::new(Document::new(100.0, 80.0));
+            builder.document(&fh::Document { pages: vec![], layers: vec![layer], warnings: vec![] });
+            let warned = builder.warnings.iter().any(|w| w == "blends nested too deep were drawn without their steps");
+            let merged = builder.doc.limit_depth();
+            (held(&builder.doc.layers[0]), warned, merged)
+        };
+        for inside in [0, 1, 2] {
+            let fits = MAX_DEPTH - 4 - inside;
+            assert_eq!(open(fits, inside), ([1, 2], false, false), "{inside}");
+            // One level more has room for the compound paths, but not for the blend around them.
+            assert_eq!(open(fits + 1, inside), ([0, 2], true, false), "{inside}");
+        }
+    }
+
+    #[test]
+    fn a_blend_too_deep_in_a_tile_leaves_its_objects_in_its_place() {
+        let red = Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+        fn blends(n: &Node) -> usize {
+            usize::from(matches!(n.kind, NodeKind::Blend { .. })) + n.children().into_iter().flatten().map(|n| blends(n)).sum::<usize>()
+        }
+        // The tile holds `above` groups in each other, then the blend, then its two paths.
+        for (above, kept) in [(MAX_DEPTH - 2, 1), (MAX_DEPTH - 1, 0)] {
+            let blend = Item::Blend { ends: Box::new([Item::Path(square(red)), Item::Path(square(red))]), steps: 3 };
+            let art = (0..above).fold(blend, |item, _| Item::Group(vec![item]));
+            let layer = fh::Layer { name: "art".into(), visible: true, locked: false, items: vec![Item::Path(tiled(vec![art]))] };
+            let mut builder = Builder::new(Document::new(100.0, 80.0));
+            builder.document(&fh::Document { pages: vec![], layers: vec![layer], warnings: vec![] });
+            let [pattern] = builder.doc.patterns.as_slice() else { panic!("{:?}", builder.doc.patterns) };
+            assert_eq!(pattern.art.iter().map(|n| blends(n)).sum::<usize>(), kept, "{above}");
+            let warned = builder.warnings.iter().any(|w| w == "blends nested too deep were drawn without their steps");
+            assert_eq!(warned, kept == 0, "{above}");
+        }
+    }
+
+    #[test]
+    fn an_unpainted_blend_beside_a_lost_image_leaves_the_shapes_fill() {
+        let red = Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+        let filled = |fill: Fill| {
+            let end = || Item::Path(FhPath { fill: fill.clone(), ..square(red) });
+            let blend = Item::Blend { ends: Box::new([end(), end()]), steps: 2 };
+            Item::ClipGroup { clip: square(red), children: vec![Item::Image(placed(b"not an image file")), blend] }
+        };
+        let mut builder = Builder::new(Document::new(100.0, 80.0));
+        let node = builder.item(&filled(Fill::None)).unwrap();
+        assert!(matches!(node.kind, NodeKind::Path { .. }), "{:?}", node.kind);
+        let node = builder.item(&filled(Fill::Solid(red))).unwrap();
+        assert!(matches!(node.kind, NodeKind::Group { clip: true, .. }), "{:?}", node.kind);
     }
 
     #[test]

@@ -252,6 +252,27 @@ fn a_turned_tile_fill_repeats_along_its_turned_sides_with_a_warning() {
     }
 }
 
+#[test]
+fn a_blend_opens_live_with_its_steps_between_its_objects() {
+    use vectorcraft_doc::NodeKind;
+
+    let (doc, warnings) = freehand::import(&vectorcraft_freehand::synth::blend_of_groups(9)).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let layer = doc.layers[0].children().unwrap();
+    let [blend, triangle] = layer.as_slice() else { panic!("{layer:?}") };
+    assert!(matches!(triangle.kind, NodeKind::Path { .. }), "{:?}", triangle.kind);
+    let NodeKind::Blend { children, spec } = &blend.kind else { panic!("{:?}", blend.kind) };
+    assert_eq!(blend.knockout, vectorcraft_doc::Knockout::On, "translucent steps do not show through each other");
+    let boxes: Vec<_> = vectorcraft_doc::live::blend_expand(children, spec).iter().map(|n| n.geometric_bounds().unwrap()).collect();
+    let [first, .., last] = boxes.as_slice() else { panic!("{boxes:?}") };
+    assert_eq!(boxes.len(), 5, "two groups and three steps");
+    assert!(last.x0 > first.x1, "the groups stand apart: {boxes:?}");
+    for (i, found) in boxes.iter().enumerate() {
+        let wanted = *first + (last.origin() - first.origin()) * (i as f64 / 4.0);
+        assert!((found.origin() - wanted.origin()).hypot() < 1e-6 && (found.size() - wanted.size()).to_vec2().hypot() < 1e-6, "step {i}: {found:?}");
+    }
+}
+
 fn walk(n: &vectorcraft_doc::Node, f: &mut impl FnMut(&vectorcraft_doc::Node)) {
     f(n);
     if let Some(kids) = n.children() {

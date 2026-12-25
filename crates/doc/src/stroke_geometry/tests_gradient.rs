@@ -279,6 +279,29 @@ fn a_flat_bevels_gradient_keeps_a_length() {
     }
 }
 
+/// The slices of a stroke drawn ten times its size reach a tenth as far past its edges, so as far
+/// as others on the page, and keep the gradient on the path.
+#[test]
+fn the_slices_of_an_enlarged_stroke_reach_as_far_as_others_on_the_page() {
+    let line = poly(&[(0.0, 0.0), (100.0, 0.0)], false);
+    let st = stroke(2.0, StrokeGradientMode::Along);
+    let outline = line_outline(&line, &st, 2.0, 0.01);
+    let placed = kurbo::Affine::scale(10.0);
+    let written = written_slices_placed(&line, FillRule::NonZero, &st, std::slice::from_ref(&outline), placed).unwrap();
+    let clip = written.clip.bounding_box();
+    assert!((clip.x1 - 100.0).abs() < 1e-6 && (clip.y1 - 1.0).abs() < 1e-6, "{clip:?}");
+    assert!(!written.slices.is_empty());
+    for (shape, paint) in &written.slices {
+        let edge = shape.bounding_box().y1;
+        assert!(edge > 1.0 && edge < 1.2, "{edge}");
+        let Paint::Gradient(g) = paint else { panic!("a gradient") };
+        let geom = g.geom.unwrap();
+        for p in [geom.start, geom.end] {
+            assert!((-2.0..=102.0).contains(&p.x) && p.y.abs() < 1e-6, "{p:?}");
+        }
+    }
+}
+
 /// On a stroke so wide that the slices' margin is little beside it, the slices of a round join reach
 /// its arc all the way round, on a gentle turn too.
 #[test]

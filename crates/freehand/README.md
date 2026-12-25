@@ -21,6 +21,7 @@ per inch, with every transform composed. It does not write FreeHand files.
 | Tile fills (`TileFill`) | pattern fills, with a pattern swatch for each tile. The tile is the box of the art's outlines without the width of its strokes. Its lower left corner goes to the origin, then the fill's scale, turn, offset and transform apply. Where the art leaves the tile empty, the shape is clear |
 | Text blocks (`TextColumn`, `TextInPath`) | text, best effort: string, font name, size, box, orientation, scale and colour |
 | Text on a path (`TFOnPath`), in versions 9 to 11 | type on a path, from the start of the path its property `0x13D1` names, with the same text attributes. The path is taken through the text's own transform |
+| Blends of two objects (`NewBlend`) or two groups (`MultiBlend`) with 1 to 1000 evenly spaced steps | live blends with that number of steps. The file does not store the art of the steps. VectorCraft draws them by its own rules, so a step can differ from the one FreeHand draws. As in a new VectorCraft blend, translucent steps do not show through each other |
 | Symbol instances | the symbol's artwork, with the instance matrix |
 | Placed images whose file is stored in the drawing (`ImageImport`) | embedded images, with their size, scale, rotation, skew and reflection. The picture keeps its own colors: a color given to a black-and-white or gray image is left off, with a warning. A photo's orientation tag does not turn it in its box, which is VectorCraft's own rule |
 
@@ -38,7 +39,7 @@ they are damaged or in a format VectorCraft does not read. A shape filled with s
 its own fill. Placed Flash movies (`SwfImport`) are left out. A tile fill is left unfilled, with a
 warning, when its art is missing, draws nothing or has no size, when its scale is not above 0, when
 it is inside its own art, or when the drawing already has 10,000 patterns. Tile fills nested more
-than 3 deep show the innermost ones in gray, with a warning. A tile that is turned, or that fills a
+than 4 deep show the innermost ones in one color, with a warning. A tile that is turned, or that fills a
 shape with a transform of its own, opens with a warning (see Provenance). So does one with text in
 it, whose size comes from the text's frame. Pattern
 fills and pattern strokes become their solid colour. Procedure (custom) paints and PostScript
@@ -47,8 +48,12 @@ invert). Conic gradients become linear. Contour gradients become radial. Tapered
 without a stop list become linear. A content fill (the `contents` paint, a drawing used as a
 fill) becomes a clip group: the shape clips that drawing, and a stroke on the shape is kept.
 When the referenced art is missing or empty, the shape stays and one warning is recorded. A
-zero id is no paint. Blends, those of groups (`MultiBlend`) included, open as the objects they
-blend. The steps in between are not stored, and are left out with a warning.
+zero id is no paint. A blend opens as the objects it blends, without its steps and with a warning,
+when it has more than two objects, when its objects are not made of the same paths, compound paths
+and groups in the same order, when a compound path has more subpaths in one object than in the
+other, when an object holds text, an image or a blend, when its first or last step is not spaced
+like the others, when it has more than 1000 steps, when it is nested deeper than a VectorCraft
+document allows, or when its steps are past the safety limit.
 Arrowheads are left off: `ArrowPath` has a known size and is a closed cubic, and the description
 does not say how that art is placed, scaled or rotated onto the stroke. Brushes, envelopes,
 perspective, extrusion, shadows, glows and other filters are not applied. Guides are not drawn.
@@ -165,6 +170,12 @@ checked by inspecting existing files locally. All fixtures checked into this rep
   choice. In the version 8 to 11 drawings no shown object with a tile fill had a transform of its
   own or was in a transformed group. This reader applies the transforms of the groups to the tile and
   leaves out the shape's own.
+* **Steps of blends.** The reference does not describe the bytes after the lists. In all 71 of
+  those blends they start with a number, four zero bytes, and two percentages in 16.16 fixed point.
+  The percentages are where the first and the last of that many evenly spaced steps sit. That
+  holds for each of the six numbers in the files: 1, 6, 13, 18, 20 and 25. The number is used only
+  when the percentages agree with it. Every blend that was checked has evenly spaced steps between
+  two paths, or between two groups with the same number of paths.
 
 ## Validation
 
@@ -209,7 +220,11 @@ skips. Each inherited or nested style visit spends one unit, and attribute lists
 their length before traversal. Local text frames, font properties and graphic style pairs
 are decoded once per source record. Each instance keeps its transform and overrides.
 A compound path's children spend the same object budget and the same geometry budget
-as any other path, before their points are allocated. Layer names, gradient stops and dash arrays share an additional attribute byte budget of 256 MiB. The text budget covers expanded text,
+as any other path, before their points are allocated. The blends of one
+drawing may make 100_000 steps in all. Their art has an allowance as large as the segment limit.
+Each step counts its objects, the subpaths, segments, gradient stops and dash lengths of the two
+objects it goes between, and the work of giving two paths the same number of segments and of
+choosing where two closed ones start. Layer names, gradient stops and dash arrays share an additional attribute byte budget of 256 MiB. The text budget covers expanded text,
 run metadata and storage needed to resolve UTF-16 offsets. A spent budget keeps the runs
 already read. The files of placed images share 256 MiB when they are joined from their pieces, or the
 size of all the pieces stored in the drawing when that is larger. A
