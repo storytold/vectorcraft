@@ -32,6 +32,9 @@ pub(crate) enum Owner {
     /// The active document when asked, made active before the continuation runs. Closing or
     /// reverting it retires the request.
     Document,
+    /// As [`Owner::Document`] while the file dialog is open, for a file whose bytes were made before it opened:
+    /// what a replace question allows after that goes on whatever is open.
+    MadeFile,
     /// Acts on no document (an app preference, a library, a shortcut set): it goes on whatever is open.
     Free,
 }
@@ -225,7 +228,7 @@ fn start(
     let Some(host) = app.ui_ctx.as_ref().and_then(Host::try_of_ctx) else { return Value::Null };
     let ticket = ask(host.files());
     let doc = match owner {
-        Owner::Document => app.session.active().map(|d| (d.uid, d.reverts)),
+        Owner::Document | Owner::MadeFile => app.session.active().map(|d| (d.uid, d.reverts)),
         Owner::Free => None,
     };
     let (scope, automated) = (ScopeHandle::capture(), app.automation_asked());
@@ -343,6 +346,16 @@ fn retired(app: &VectorcraftApp, uid: u64, reverts: u64) -> Option<&'static str>
         None => Some(CLOSED),
         Some(d) if d.reverts != reverts => Some(REVERTED),
         Some(_) => None,
+    }
+}
+
+/// Makes drawing `uid` active again for a request made at its revert count `reverts`. The error says in English
+/// why the drawing can no longer receive the answer ([`retired`]).
+pub(crate) fn return_to(app: &mut VectorcraftApp, (uid, reverts): (u64, u64)) -> Result<(), &'static str> {
+    match retired(app, uid, reverts) {
+        Some(why) => Err(why),
+        None if on_document(app, uid, Some(reverts)) => Ok(()),
+        None => Err(CLOSED),
     }
 }
 
