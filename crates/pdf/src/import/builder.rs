@@ -637,6 +637,29 @@ impl<'p> Builder<'p> {
             || children_overprint(children)
     }
 
+    /// The object `only` of a group with the opacity, blend mode and mask of the group. In an isolated
+    /// group its fill or stroke blends, inside an object that isolates it ([`isolates_inside`]).
+    fn folded(&mut self, only: &Node, opacity: f32, blend: BlendMode, mask: Option<OpacityMask>, isolate: bool) -> Node {
+        let mut only = only.clone();
+        if isolate {
+            let inside = std::mem::replace(&mut only.blend, BlendMode::Normal);
+            for item in only.appearance.items.iter_mut().filter(|_| inside != BlendMode::Normal) {
+                match item {
+                    AppearanceItem::Fill(f) => f.blend = inside,
+                    AppearanceItem::Stroke(st) => st.blend = inside,
+                }
+            }
+            only.isolate = true;
+        }
+        only.opacity *= opacity;
+        if blend != BlendMode::Normal {
+            only.blend = blend;
+        }
+        let Some(m) = mask else { return only };
+        let m = self.fresh_mask(m);
+        fold_stop_opacity(&only, &m).unwrap_or_else(|| only.with_mask(Some(Box::new(m))))
+    }
+
     pub(super) fn pop_frame(&mut self) {
         if self.stack.len() <= 1 {
             return;
@@ -753,28 +776,8 @@ impl<'p> Builder<'p> {
                 {
                     // A single object in a group: fold opacity, blend and mask into the object. In a
                     // knockout group that goes for a blended gradient or mesh in a clip group or a group
-                    // of patches too: left in this group, it does not blend with the art below. In an
-                    // isolated group the object's fill or stroke blends, inside an object that isolates it.
-                    let mut only = (**only).clone();
-                    if isolate {
-                        let inside = std::mem::replace(&mut only.blend, BlendMode::Normal);
-                        for item in only.appearance.items.iter_mut().filter(|_| inside != BlendMode::Normal) {
-                            match item {
-                                AppearanceItem::Fill(f) => f.blend = inside,
-                                AppearanceItem::Stroke(st) => st.blend = inside,
-                            }
-                        }
-                        only.isolate = true;
-                    }
-                    only.opacity *= opacity;
-                    if blend != BlendMode::Normal {
-                        only.blend = blend;
-                    }
-                    if let Some(m) = mask {
-                        let m = self.fresh_mask(m);
-                        only = fold_stop_opacity(&only, &m).unwrap_or_else(|| only.with_mask(Some(Box::new(m))));
-                    }
-                    Some(only)
+                    // of patches too: left in this group, it does not blend with the art below.
+                    Some(self.folded(only, opacity, blend, mask, isolate))
                 } else if merges && let [only] = children.as_slice() {
                     let mut only = (**only).clone();
                     only.opacity *= opacity;
