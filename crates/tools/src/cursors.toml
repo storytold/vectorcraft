@@ -28,6 +28,7 @@ shown_when = [
     "The Selection tool over empty canvas or over an unselected object (no Alt).",
     "Dragging with the Selection tool (a move), with Direct Selection (an anchor, a segment or a handle), or with a shape tool (from the selection's centre point).",
     "Any tool with no cursor of its own (Touch Type, Rotate View).",
+    "A Type tool over the in port or the out port of selected area type or type on a path (a click loads its text), away from a character there that a click edits instead.",
     "The resting state of Reshape (away from a path), Free Transform, Puppet Warp and Crop Image (nothing selected or outside the box), the Perspective Grid (locked or away from handles) and Perspective Selection.",
 ]
 hotspot = "The arrow's tip."
@@ -191,7 +192,7 @@ look = "Arrow with a type badge (a letter T)."
 id = "LoadedText"
 group = "Selection"
 shown_when = [
-    "The Selection tool after a click on the out port or the in port of selected area type or type on a path, threaded, overflowing or not: the pointer carries that text until a click threads it into a closed path, area type or type on a path, a click on empty canvas makes a new frame of the same kind and shape there, or a drag draws the new frame; from the in port the frame placed comes before the clicked one. Escape or another tool drops it.",
+    "The Selection tool or a Type tool after a click on the out port or the in port of selected area type or type on a path, threaded, overflowing or not: the pointer carries that text until a click threads it into a closed path, area type or type on a path, a click on empty canvas makes a new frame of the same kind and shape there, or a drag draws the new frame; from the in port the frame placed comes before the clicked one. Escape or another tool drops it.",
 ]
 hotspot = "Where the new frame's top-left corner goes (the click), or the path clicked."
 look = "A small block of text lines: the overflow text the pointer carries."
@@ -200,7 +201,7 @@ look = "A small block of text lines: the overflow text the pointer carries."
 id = "LoadedTextLink"
 group = "Selection"
 shown_when = [
-    "The Selection tool loaded with text from a port, over a closed path, area type or type on a path that a click threads the text into: not the frame the text came from, not a frame already in a thread and not a path inside a compound path. Over empty canvas or other art the pointer stays the loaded text, and a click there makes a new frame.",
+    "The Selection tool or a Type tool loaded with text from a port, over a closed path, area type or type on a path that a click threads the text into: not the frame the text came from, not a frame already in a thread and not a path inside a compound path. Over empty canvas or other art the pointer stays the loaded text, and a click there makes a new frame.",
 ]
 hotspot = "The point of the object's path the click threads the text into."
 look = "The loaded text's block of lines with two linked chain rings below right."
@@ -311,7 +312,7 @@ look = "The Pen nib with a curve badge."
 id = "Text"
 group = "Type"
 shown_when = [
-    "Every horizontal type tool: Type, Area Type and Type on a Path, away from a path a click would set type in or along (TypeArea, TypeOnPath).",
+    "Every horizontal type tool: Type, Area Type and Type on a Path, away from a path a click would set type in or along (TypeArea, TypeOnPath) and from the ports of selected type (Arrow), except over a character there that a click edits.",
 ]
 hotspot = "The I-beam's centre."
 look = "An I-beam with a short crossbar marking the baseline."
@@ -319,7 +320,7 @@ look = "An I-beam with a short crossbar marking the baseline."
 [[cursor]]
 id = "TypeVertical"
 group = "Type"
-shown_when = ["The vertical type tools: Vertical Type, Vertical Area Type and Vertical Type on a Path, away from a path a click would set type in or along (TypeAreaVertical, TypeOnPathVertical)."]
+shown_when = ["The vertical type tools: Vertical Type, Vertical Area Type and Vertical Type on a Path, away from a path a click would set type in or along (TypeAreaVertical, TypeOnPathVertical) and from the ports of selected type (Arrow), except over a character there that a click edits."]
 hotspot = "The I-beam's centre."
 look = "The Text I-beam turned a quarter turn."
 
