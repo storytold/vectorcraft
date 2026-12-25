@@ -94,6 +94,8 @@ pub(super) fn palette(data: &[u8], names: &mut Names) -> Palette {
     let shortened = names.take_shortened();
     let mut out = Palette::default();
     let mut vals: Vec<V> = Vec::new();
+    // The array brackets among them.
+    let mut marks: Vec<Mark> = Vec::new();
     // The paint of the swatch being read, with the name it gets when `Pc` gives none.
     let mut cell: Option<Entry> = None;
     // How many swatches have been read.
@@ -131,11 +133,22 @@ pub(super) fn palette(data: &[u8], names: &mut Names) -> Palette {
                 continue;
             }
             Tok::Word(w) => std::str::from_utf8(w).unwrap_or("?"),
-            _ => continue,
+            // A name or image data, which no paint has.
+            _ => {
+                mark(&mut marks, "", &vals);
+                continue;
+            }
         };
         match w {
-            // Array brackets: their numbers are a pattern's matrix, the last six of its operands.
-            "[" | "]" => continue,
+            // Array brackets: a pattern's matrix is between them.
+            "[" => {
+                mark(&mut marks, "[", &vals);
+                continue;
+            }
+            "]" => {
+                mark(&mut marks, "]", &vals);
+                continue;
+            }
             "Bb" => {
                 in_gradient = true;
                 cell = None;
@@ -147,7 +160,7 @@ pub(super) fn palette(data: &[u8], names: &mut Names) -> Palette {
             }
             "BB" => in_gradient = false,
             "p" => {
-                let matrix = pattern_matrix(&vals);
+                let matrix = pattern_matrix(&vals, &marks);
                 cell = first_string(&vals).and_then(|v| names.paint(v)).map(|name| Entry { cell: Cell::Pattern(name.clone(), matrix), name });
             }
             "Xs" | "Xz" | "XS" | "XZ" => cell = None,
@@ -192,6 +205,7 @@ pub(super) fn palette(data: &[u8], names: &mut Names) -> Palette {
             _ => cell = None,
         }
         vals.clear();
+        marks.clear();
     }
     names.keep_shortened(shortened, out.own_names());
     out
@@ -203,12 +217,28 @@ fn push(vals: &mut Vec<V>, v: V) {
     }
 }
 
-/// The matrix of `(name) px py sx sy angle rf r k ka [a b c d tx ty] p` (AI7 spec, §5.4.1): the six
-/// numbers after the nine that follow the name. The identity when there are not six, or one isn't
-/// finite.
-fn pattern_matrix(vals: &[V]) -> Affine {
-    let n: Vec<f64> = vals.iter().skip_while(|v| !matches!(v, V::Str(_))).filter_map(V::num).collect();
-    n.get(9..).and_then(paint::affine).unwrap_or(Affine::IDENTITY)
+/// A bracket among the values between two operators (`[`, `]`, or `""` for something that is neither a
+/// bracket nor a value), and how many values are before it.
+type Mark = (&'static str, usize);
+
+/// Note bracket `what` after `vals`. A pattern's matrix has two, so those after the third are not
+/// kept.
+fn mark(marks: &mut Vec<Mark>, what: &'static str, vals: &[V]) {
+    if marks.len() < 3 {
+        marks.push((what, vals.len()));
+    }
+}
+
+/// The matrix of `(name) px py sx sy angle rf r k ka [a b c d tx ty] p` (AI7 spec, §5.4.1), whose
+/// brackets are `marks`: the six numbers between them. The identity when the operands are any others,
+/// or a number isn't finite.
+fn pattern_matrix(vals: &[V], marks: &[Mark]) -> Affine {
+    let [V::Str(_), numbers @ ..] = vals else { return Affine::IDENTITY };
+    if marks != [("[", 10), ("]", 16)] || vals.len() != 16 {
+        return Affine::IDENTITY;
+    }
+    let n: Option<Vec<f64>> = numbers.iter().map(V::num).collect();
+    n.as_deref().and_then(|n| n.get(9..)).and_then(paint::affine).unwrap_or(Affine::IDENTITY)
 }
 
 fn first_string(vals: &[V]) -> Option<&V> {
@@ -325,8 +355,8 @@ mod tests {
         );
     }
 
-    /// A pattern's matrix is the six numbers after its other nine operands; with fewer, with more or
-    /// with none, it is the identity.
+    /// A pattern's matrix is the six numbers in brackets after its other nine operands; with fewer,
+    /// with more or with none, it is the identity.
     #[test]
     fn a_patterns_matrix_is_read_whole_or_not_at_all() {
         let matrices: Vec<Cell> = palette(
@@ -340,6 +370,25 @@ mod tests {
         let read = Cell::Pattern("Dots".into(), Affine::new([2.0, 0.0, 0.0, -3.0, 4.0, 5.5]));
         let none = Cell::Pattern("Dots".into(), Affine::IDENTITY);
         assert_eq!(matrices, [read, none.clone(), none.clone(), none.clone(), none]);
+    }
+
+    /// Operands that only hold six numbers after nine once their brackets, strings and names are
+    /// passed over have no matrix: it is the identity.
+    #[test]
+    fn a_patterns_matrix_is_read_between_its_brackets_only() {
+        for operands in [
+            "(Dots) 0 0 1 1 0 0 0 0 [2 0 0 3 4 5 6]",
+            "(Dots) 0 0 1 1 0 0 0 0 0 2 [0 0 3 4 5]",
+            "(Dots) 0 0 1 1 0 0 0 0 0 [2 0 (x) 0 3 4 5]",
+            "(Dots) 0 0 1 1 (x) 0 0 0 0 0 [2 0 0 3 4 5]",
+            "(Dots) 0 0 1 1 0 0 0 0 0 [2 0 /x 0 3 4 5]",
+            "(Dots) 0 0 1 1 0 0 0 0 0 [2 0 0] [3 4 5]",
+            "(Dots) 0 0 1 1 0 0 0 0 0 [2 0 0 3 4 5",
+            "(Dots) 0 0 1 1 0 0 0 0 0 2 0 0 3 4 5",
+        ] {
+            let cells: Vec<Cell> = palette(format!("0 0 Pb\n{operands} p\n(A)\nPc\nPB\n").as_bytes()).swatches.into_iter().map(|e| e.cell).collect();
+            assert_eq!(cells, [Cell::Pattern("Dots".into(), Affine::IDENTITY)], "{operands}");
+        }
     }
 
     #[test]
