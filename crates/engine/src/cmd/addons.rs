@@ -29,6 +29,7 @@ pub(crate) use image::{
 };
 pub use packaging::{FoldAngles, fold_source, print_hidden, selection_fold_angles, selection_fold_lines};
 pub(crate) use packaging::{role_swatch_edited, role_swatches_merged, stored_role_swatches};
+pub(in crate::cmd) use pathtools::sparse_profile;
 
 use super::CommandSpec;
 

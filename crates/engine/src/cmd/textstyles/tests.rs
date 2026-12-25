@@ -1,5 +1,7 @@
 use super::*;
 
+mod paragraph_characters;
+
 #[test]
 fn a_style_can_replace_or_clear_the_fonts_optional_selectors() {
     let before = CharStyle {
@@ -971,7 +973,7 @@ fn new_styles_trim_their_names_as_a_rename_does() {
     }
     // A style whose name has spaces around it, as a saved file can hold, is copied under the
     // trimmed name, numbered past the copies there are.
-    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).char_styles.push(TextStyleDef { name: " Old ".into(), attrs: Map::new() });
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).char_styles.push(TextStyleDef::new(" Old ", Map::new()));
     s.execute("charStyle.new", &json!({"name": "Old copy"})).unwrap();
     assert_eq!(s.execute("charStyle.duplicate", &json!({"name": " Old "})).unwrap()["name"], "Old copy 2");
 }
@@ -1076,9 +1078,7 @@ fn styles_file(char: &[(&str, Value)], para: &[(&str, Value)]) -> String {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
     let mut d = (*s.doc().unwrap().doc).clone();
-    let defs = |v: &[(&str, Value)]| {
-        v.iter().map(|(n, a)| TextStyleDef { name: n.to_string(), attrs: a.as_object().cloned().unwrap_or_default() }).collect::<Vec<_>>()
-    };
+    let defs = |v: &[(&str, Value)]| v.iter().map(|(n, a)| TextStyleDef::new(*n, a.as_object().cloned().unwrap_or_default())).collect::<Vec<_>>();
     d.char_styles = defs(char).into();
     d.para_styles = defs(para).into();
     vectorcraft_format::base64_encode(&vectorcraft_format::save(&d, false))
@@ -1416,7 +1416,7 @@ fn a_style_in_a_loop_is_not_matched_to_a_style_that_paints_with_another_pattern(
     let square = s.execute("shape.rectangle", &json!({"x": 200, "y": 200, "width": 30, "height": 30})).unwrap()["id"].clone();
     s.execute("object.pattern.make", &json!({"name": "Dots", "edit": false, "ids": [square]})).unwrap();
     let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
-    doc.char_styles.push(TextStyleDef { name: "Accent".into(), attrs: painted });
+    doc.char_styles.push(TextStyleDef::new("Accent", painted));
     let load = json!({"dataBase64": data, "name": "Other.vectorcraft"});
     let r = s.execute("charStyle.load", &load).unwrap();
     assert_eq!(r["added"], json!(["Accent 2"]), "{r}");
@@ -1433,7 +1433,7 @@ fn a_style_in_a_loop_is_not_matched_to_a_style_that_paints_with_another_pattern(
     let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
     let at = doc.char_styles.iter().position(|c| c.name == "Accent 2").unwrap();
     doc.char_styles[at].name = "Accent 3".into();
-    let copy = TextStyleDef { name: "Accent 2".into(), attrs: doc.char_styles[at].attrs.clone() };
+    let copy = TextStyleDef::new("Accent 2", doc.char_styles[at].attrs.clone());
     doc.char_styles.insert(at, copy);
     let tile = doc.patterns.iter_mut().find(|p| p.name == "Dots 2").unwrap();
     let NodeKind::Text(text) = &mut std::sync::Arc::make_mut(&mut tile.art[0]).kind else { panic!("pattern art should be type") };
@@ -2012,10 +2012,13 @@ fn char_style_start_only_capture_affinity_controls() {
 #[test]
 fn para_style_range_capture_samples_start_paragraph() {
     for redefine in [false, true] {
-        for (start, end, justify) in [(0, 7, "Left"), (4, 7, "Right"), (4, 0, "Right")] {
+        // 5 to 0: the caret is after the "T", whose size it takes.
+        for (start, end, justify, size) in [(0, 7, "Left", 10.0), (4, 7, "Right", 24.0), (4, 0, "Right", 24.0), (5, 0, "Right", 24.0)] {
             let (mut s, id) = session_with_text("One\nTwo");
             s.execute("text.setStyle", &json!({"id": id, "justify": "left"})).unwrap();
             s.execute("text.setStyle", &json!({"id": id, "start": 4, "end": 7, "justify": "right"})).unwrap();
+            s.execute("text.setRangeStyle", &json!({"id": id, "start": 0, "end": 4, "size": 10.0})).unwrap();
+            s.execute("text.setRangeStyle", &json!({"id": id, "start": 4, "end": 7, "size": 24.0})).unwrap();
             if redefine {
                 s.execute("paraStyle.new", &json!({"name": "Captured", "attrs": {"justify": "Center"}})).unwrap();
             }
@@ -2027,6 +2030,7 @@ fn para_style_range_capture_samples_start_paragraph() {
             let st = s.doc().unwrap();
             let def = st.doc.para_styles.iter().find(|d| d.name == "Captured").unwrap();
             assert_eq!(def.attrs["justify"], json!(justify), "paragraph capture still samples start, not the end or a normalized range");
+            assert_eq!(def.char_attrs["size"], json!(size), "{start} to {end}: the characters are those at start too");
             assert_eq!(st.doc.node(NodeId(id)), before.node(NodeId(id)));
             assert_eq!(st.selection, selection);
             assert_eq!(st.history.undo.len(), undo + 1);

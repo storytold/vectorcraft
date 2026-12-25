@@ -146,7 +146,9 @@
 //!   instance with isolation, knockout or knockout shape of its own is written as its art). A
 //!   dynamic symbol's art dictionary also holds `VectorCraftDynamicSymbol` (`/Int`, 1), and the
 //!   dictionary of an instance with changes of its own (`symbol_overrides`) holds
-//!   `VectorCraftSymbolOverrides`, a `/String` of the changes as hex-coded JSON: the format's own
+//!   `VectorCraftSymbolOverrides`, a `/String` of the changes as hex-coded JSON; the symbol an
+//!   instance with nested symbols of its own draws holds `VectorCraftSymbolVariant`, a `/String` of
+//!   its base symbol and the replacements as hex-coded JSON: the format's own
 //!   entries, as other apps' editing data is not documented, read back by this reader and left out by
 //!   others. The
 //!   definitions are at most the reader's 4,096. In a symbol's art, an instance's matrix and
@@ -305,7 +307,7 @@ use crate::ps;
 
 mod writer;
 mod zstd;
-pub(crate) use writer::{DYNAMIC_KEY, OPAQUE_INK_KEY, OVERRIDES_KEY, PATTERN_SPACE_KEY, hex_decode};
+pub(crate) use writer::{DYNAMIC_KEY, OPAQUE_INK_KEY, OVERRIDES_KEY, PATTERN_SPACE_KEY, VARIANT_KEY, hex_decode};
 
 use writer::Writer;
 
