@@ -1506,11 +1506,13 @@ impl Ctx {
     }
 
     /// Whether element `n` itself says that runs of spaces are kept: its `white-space`, else its
-    /// `xml:space` (SVG 2 §11.10.3).
+    /// `xml:space` (SVG 2 §11.10.3). `None` means that it inherits.
     fn keeps_spaces(&self, n: XNode) -> Option<bool> {
         match self.css.own(n, "white-space").map(|v| v.to_ascii_lowercase()).as_deref() {
             Some("pre" | "pre-wrap" | "break-spaces") => Some(true),
-            Some("normal" | "nowrap" | "pre-line") => Some(false),
+            Some("normal" | "nowrap" | "pre-line" | "initial") => Some(false),
+            // The parent's setting, also where this element has an `xml:space`.
+            Some("inherit" | "unset") => None,
             _ => n.attribute((roxmltree::NS_XML_URI, "space")).map(|v| v == "preserve"),
         }
     }

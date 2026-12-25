@@ -1627,9 +1627,14 @@ fn css_white_space_decides_which_spaces_are_kept() {
         "<text y=\"70\" xml:space=\"preserve\" style=\"white-space:normal\">  d  e  </text>",
         "<g xml:space=\"preserve\"><text y=\"90\">  f  g</text></g>",
         "<text y=\"110\" style=\"--spaces:pre;white-space:var(--spaces)\">  h  i</text>",
+        "<g style=\"white-space:pre\"><text y=\"130\" style=\"white-space:initial\">j  k</text></g>",
+        "<text y=\"150\" style=\"white-space:pre\">l  m<tspan style=\"white-space:initial\">n  o</tspan></text>",
+        "<text y=\"170\">p<tspan xml:space=\"preserve\" style=\"white-space:inherit\">q  r</tspan></text>",
+        "<text y=\"190\">s<tspan xml:space=\"preserve\" style=\"white-space:unset\">t  u</tspan></text>",
+        "<text y=\"210\">v<tspan xml:space=\"preserve\" style=\"white-space:var(--none)\">w  x</tspan></text>",
     ));
     let found: Vec<String> = texts(&d).iter().map(|t| t.plain_text()).collect();
-    assert_eq!(found, ["Coef    Est  SE ", "    return 1", "  a  b  c", "d e", "  f  g", "  h  i"]);
+    assert_eq!(found, ["Coef    Est  SE ", "    return 1", "  a  b  c", "d e", "  f  g", "  h  i", "j k", "l  mn o", "pq r", "st u", "vw x"]);
 }
 
 #[test]
