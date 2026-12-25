@@ -19369,13 +19369,24 @@ out. A package with more than 10,000 files, an XML part that unpacks to more tha
 deep, and a document with more than 4 MiB of text (markers placed as text included; those a list draws are not text),
 100,000 paragraphs or runs (those of its text boxes, notes, headers and footers and blank ones that are left out
 included) or 10,000 text boxes are refused, except that a document whose numbering part is too large, nested too deep or
-damaged is placed without its lists, with a warning, and one whose notes, headers or footers can't be read is placed
-without them, as below. One whose settings part can't be read is placed too, with a warning when a section has a header
-or footer for even pages, which then have none of their own, and one when the document has a page background other than
-plain white, which its pages may show. A document that names a numbering,
+damaged is placed without its lists, with a warning, one whose notes, headers or footers can't be read is placed
+without them, and one whose font table can't be read has its symbols placed without it, as below. One whose settings
+part can't be read is placed too, with a warning when a section has a header or footer for even pages, which then have
+none of their own, and one when the document has a page background other than plain white, which its pages may show. A
+document that names a numbering,
 styles or theme part its package doesn't have is placed without its lists, its styles or its theme's fonts, with a warning for
 each. List definitions past 16 MiB of them are ignored, and a marker is cut to 256 bytes. `file.place` answers
 `format: "docx"`.
+
+A symbol character of a Word document (`w:sym`), the mark of a note included, places as its character in the font it
+names, without all caps and small caps. In Symbol, Wingdings, Wingdings 2, Wingdings 3, Webdings and any font the file's
+font table marks as a symbol font, the codes 0x20 to 0xFF place as U+F020 to U+F0FF. The type keeps that font and
+character when the font isn't installed or doesn't have the character (`text.missingFonts` lists fonts that aren't
+available). The number of a list paragraph whose line starts with a character at U+F000 to U+F0FF, or with any text in
+Symbol, Wingdings, Wingdings 2, Wingdings 3 or Webdings, is text. A symbol without a font, or whose code isn't one to
+four hexadecimal digits or is a control character or half of a surrogate pair, is left out, and `warnings` says so; it
+also says when a symbol that needs the font table was placed without it, because it can't be read. A symbol in alternate
+content (`mc:AlternateContent`) that is not in a text box there is not read. These rules are VectorCraft's own.
 
 The text of a Word document's text boxes, those in groups and drawing canvases included, is placed after the main text
 with its formatting, in the order of their anchors: each text box starts a new paragraph, a text box inside another
@@ -19403,8 +19414,7 @@ The footnotes, then the endnotes, of a Word document are placed after its text a
 the order in which the text refers to them. Each note starts a new paragraph, and the text of the text boxes anchored in
 it comes right after it. The automatic marks are text, at the reference and in the note: 1, 2, 3 for footnotes and i, ii,
 iii for endnotes, counted through the document. A reference with a custom mark (`w:customMarkFollows`) keeps that mark
-and is not counted; a mark that is a symbol character (`w:sym`) is left out, as such characters are everywhere in the
-document. The place of the notes is VectorCraft's own rule, and so is that the number formats and restarts the
+and is not counted. The place of the notes is VectorCraft's own rule, and so is that the number formats and restarts the
 document sets for its notes are not read. A note is placed once, and another reference to it repeats its number. A note
 that is only referred to in hidden or deleted text or in a field's instructions is left out and not counted. `warnings`
 says that notes were placed after the text. It also says when a reference to a note the document doesn't hold, or one in
@@ -19414,8 +19424,9 @@ unpacked, in that order, each notes part with its relationships: a notes part th
 it leave is left out. With a main text's part of 4 MiB and notes parts of 7 MiB each, the footnotes are placed and the
 endnotes are left out. A notes part that the text doesn't refer to, or that is itself left out for its size, takes none
 of the 16 MiB. References in hidden or deleted text, in a field's instructions and in a cell merged into another don't
-count here; one in content that the file holds for programs that can't show a picture (`mc:AlternateContent`) does, even
-when the picture is placed.
+count here, nor does one in a form of a drawing (`mc:AlternateContent`) that isn't placed because an earlier form is. In a
+document with picture bullets, or whose theme has pictures, one in a form that a picture in an earlier form takes the
+place of does count.
 
 The headers and footers of a Word document come after its notes with their formatting, each from a new paragraph and each
 one once, not once for each page: for each section its headers and then its footers, those of the first page, of odd
