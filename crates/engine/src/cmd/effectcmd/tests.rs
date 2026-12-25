@@ -15,6 +15,20 @@ fn node(s: &Session, id: NodeId) -> vectorcraft_doc::Node {
     s.doc().unwrap().doc.node(id).cloned().unwrap()
 }
 
+/// Give symbol instance `id` a linked opacity mask that hides nothing: its art is another instance of
+/// the symbol, off the artboard, and it does not clip. With that art in its mask, the instance keeps its
+/// own effects live in the art of the group around it.
+pub(crate) fn mask_with_an_instance(s: &mut Session, id: NodeId) {
+    s.edit("Mask the instance", |d, _| {
+        let NodeKind::SymbolInstance { symbol, .. } = &d.node(id).unwrap().kind else { panic!("a symbol instance") };
+        let kind = NodeKind::SymbolInstance { symbol: symbol.clone(), xf: craft_geom::Affine::translate((-5000.0, 0.0)) };
+        let art = vectorcraft_doc::Node::new(d.alloc_id(), kind);
+        d.node_mut(id).unwrap().extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, false)));
+        Ok(())
+    })
+    .unwrap();
+}
+
 /// A path whose stroke names a brush the document lacks, so Expand Appearance outlines it, and is
 /// too complex to outline.
 pub(crate) fn path_with_a_missing_brush() -> (Session, NodeId) {
@@ -1489,16 +1503,17 @@ fn the_images_of_spot_inks_count_toward_the_raster_budget() {
 }
 
 /// A group whose Transform effect's copies each carry the drop shadow listed before it, with a
-/// symbol instance whose random Transform effect takes its seed from the instance's id, stays as it
-/// is when the raster budget has no image left for a copy's shadow, with none left or with one for
-/// the first copy's: the copies keep the ids their random moves are drawn with, the group draws as
-/// before, and the document holds no image the first copy's expansion made, nor the budget its
-/// charge.
+/// symbol instance whose random Transform effect takes its seed from the instance's id and stays live
+/// for its mask, stays as it is when the raster budget has no image left for a copy's shadow, with none
+/// left or with one for the first copy's: the copies keep the ids their random moves are drawn with, the
+/// group draws as before, and the document holds no image the first copy's expansion made, nor the
+/// budget its charge.
 #[test]
 fn copies_the_raster_budget_leaves_keep_their_random_moves() {
     let (mut s, id) = session_with_rect();
     s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
     let id = NodeId(s.execute("symbol.new", &json!({"name": "Box"})).unwrap()["id"].as_u64().unwrap());
+    mask_with_an_instance(&mut s, id);
     let random = json!({"moveH": 40, "moveV": 40, "random": true});
     s.execute("effect.apply", &json!({"ids": [id.0], "effect": "distort.transform", "params": random})).unwrap();
     s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
@@ -1528,17 +1543,18 @@ fn copies_the_raster_budget_leaves_keep_their_random_moves() {
 }
 
 /// A group whose Transform effect copies its symbol instance, which has a drop shadow and a random
-/// Transform effect that takes its seed from the instance's id: each copy's instance has that id.
-/// When the raster budget has no image left for a copy's shadow, with none left or with one for the
-/// first copy's, the group stays as it is: the copies keep the ids their random moves are drawn
-/// with, the group draws as before, and the document holds no image the first copy's expansion
-/// made, nor the budget its charge. With the whole budget, the group expands and each object gets
-/// an id of its own.
+/// Transform effect that takes its seed from the instance's id and stays live for the instance's mask:
+/// each copy's instance has that id. When the raster budget has no image left for a copy's shadow, with
+/// none left or with one for the first copy's, the group stays as it is: the copies keep the ids their
+/// random moves are drawn with, the group draws as before, and the document holds no image the first
+/// copy's expansion made, nor the budget its charge. With the whole budget, the group expands and each
+/// object gets an id of its own.
 #[test]
 fn a_member_the_raster_budget_leaves_keeps_its_random_move() {
     let (mut s, id) = session_with_rect();
     s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
     let id = NodeId(s.execute("symbol.new", &json!({"name": "Box"})).unwrap()["id"].as_u64().unwrap());
+    mask_with_an_instance(&mut s, id);
     let shadow = json!({"x": 10, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"});
     s.execute("effect.apply", &json!({"ids": [id.0], "effect": "stylize.dropShadow", "params": shadow})).unwrap();
     let random = json!({"moveH": 40, "moveV": 40, "random": true});
