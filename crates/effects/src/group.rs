@@ -34,10 +34,13 @@ use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node, NodeId
 use crate::reshape::SymbolNodes;
 
 mod three_d;
-pub use three_d::{drawing_three_d_members, evaluate_container_unprojected, measuring_three_d_members};
+pub use three_d::{
+    drawing_three_d_members, evaluate_container_unprojected, has_paths_only_effects_around, keeps_members_three_d, measuring_three_d_members,
+    reshapes_three_d_members,
+};
 pub(crate) use three_d::{
-    drawn_mask_follows, draws_as_member, first_member, has_paths_only_effects_around, keeping_three_d_members, limiting_dropped_work,
-    mask_shows_faces, measured_bounds, measuring_beside_members, reshapes_three_d_members, stays, take_measured_art, with_three_d_members_drawn,
+    drawn_mask_follows, draws_as_member, ends_paths_only, first_member, keeping_three_d_members, limiting_dropped_work, mask_shows_faces,
+    measured_bounds, measuring_beside_members, stays, take_measured_art, taken_from_around, with_three_d_members_drawn,
 };
 
 /// Effect ids of the Pathfinder submenu with their operation, in Illustrator's menu order.
@@ -242,19 +245,23 @@ fn leaves_inside(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, no
         }
         let first = out.len();
         in_symbol_of(n, || leaves(doc, &art, hook, nodes, out));
-        // Visible geometry that a Pathfinder or geometry effect removes still takes part.
+        // Is `art` the pieces that the live-effect plug-in of a path or compound shape paints? A compound
+        // shape past the budget is still one, with its members.
+        let one_path = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) || n.is_compound_shape();
+        let pieces = one_path && matches!(art.kind, NodeKind::Group { .. }) && !art.is_compound_shape();
+        // Visible geometry that a Pathfinder or geometry effect removes still takes part, also when a
+        // plug-in returns no pieces for it.
         let drawn = out.get(first..).unwrap_or_default();
         if !nodes.spent()
             && drawn.iter().all(has_no_points)
-            && ((!drawn.is_empty() && has_visible_geometry(doc, n, hook, nodes, false)) || holds_operation(doc, n, hook, nodes))
+            && (((pieces || !drawn.is_empty()) && has_visible_geometry(doc, n, hook, nodes, false)) || holds_operation(doc, n, hook, nodes))
         {
             out.truncate(first);
             out.push(empty_operand(n));
         }
         // Every path of a live object's, type's or symbol instance's art, and every piece of a path
-        // whose live-effect plug-in paints its pieces, is drawn inside the object's opacity and
-        // blend mode.
-        let pieces = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && matches!(art.kind, NodeKind::Group { .. });
+        // or compound shape whose live-effect plug-in paints its pieces, is drawn inside the object's
+        // opacity and blend mode.
         if crate::needs_outline(n) || pieces || is_instance_art {
             for l in out.iter_mut().skip(first) {
                 within(l, n);
@@ -276,8 +283,10 @@ fn leaves_inside(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, no
                 within(l, n);
             }
         }
-        // A compound shape takes part as its area, styled like it.
+        // A compound shape takes part as its area, styled like it, or as a shape without area when its
+        // own Pathfinder effects leave nothing of it.
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => match compound_shape_art_in(doc, n, hook, nodes) {
+            Some(art) if art.path_data().is_some_and(|path| !path.is_empty() && effects_leave_nothing(n, path)) => out.push(empty_operand(n)),
             Some(art) => out.push(art),
             None => {
                 let region = |m: &Node| region_art(hook, m);
@@ -287,9 +296,20 @@ fn leaves_inside(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, no
                     let hook = hook.is_some().then_some(&region as OutlineHook);
                     in_region(true, || leaves(doc, framed.as_ref().unwrap_or(c), hook, nodes, out));
                 }
+                let first = out.len();
                 // The original shapes of a Shaper group are not drawn, so they take no part.
                 for c in children.iter().skip(usize::from(n.clips() || n.extras().shaper.is_some())) {
                     leaves(doc, c, hook, nodes, out);
+                }
+                // The art of a path or compound shape in a group with an effect, which its own effects
+                // left no path in. An instance's art has the marks of the objects in it. In type's art it
+                // stays one of the type's shapes.
+                if out.len() == first && n.extras().drawn_object && !n.extras().drawn_instance && !nodes.spent() {
+                    let mut emptied = empty_operand(n);
+                    if let Some(source) = n.extras().shape_source {
+                        emptied.extras_mut().shape_source = Some(source);
+                    }
+                    out.push(emptied);
                 }
             }
         },
@@ -765,9 +785,10 @@ pub(crate) fn transparency_onto_members(n: &mut Node) {
 /// Pathfinder effects ([`vectorcraft_doc::symbol_overrides::art_effects`]). The groups inside it pass
 /// their opacity and blend mode to the objects they hold. `None` when `n` is none of these, for images,
 /// for symbol instances without geometry effects, and for one without art from `hook`. A
-/// live-effect plug-in that paints its pieces makes a path, and each path of a group's or symbol's
-/// art, a group of its pieces, whose swatches and patterns must be in `doc` (without one, pieces
-/// that name one are refused and the path stays as it is).
+/// live-effect plug-in that paints its pieces makes a path, a compound shape's area (from the shape's
+/// own effect list, without a visible Pathfinder effect there other than Trap), and each path of a
+/// group's or symbol's art, a group of its pieces, whose swatches and patterns must be in `doc`
+/// (without one, pieces that name one are refused and the path stays as it is).
 pub fn shape_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>) -> Option<Node> {
     let _operand = OperandArt::enter();
     shape_art_in(doc, n, hook, &SymbolNodes::default())
@@ -812,8 +833,22 @@ fn reshaped_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nod
         }
         NodeKind::Group { .. } | NodeKind::Layer { .. } if !fx.is_empty() => {
             let (placed, nested) = (PlacedTotal::placed(), crate::bake::nested_counts());
-            if let Some(area) = compound_shape_art_in(doc, n, hook, nodes) {
-                return Some(reshaped(&area, n, doc));
+            if let Some(mut area) = compound_shape_art_in(doc, n, hook, nodes) {
+                // An empty area adds nothing, whatever a plug-in makes of an empty path.
+                if let Some(path) = area.path_data_mut()
+                    && (path.is_empty() || effects_leave_nothing(n, path))
+                {
+                    *path = PathData::default();
+                    return Some(area);
+                }
+                // With a plug-in in its own list that paints its pieces, as a path takes part (above). One
+                // that only its fills or strokes have stays on them.
+                let painted = gives_pieces(n).then(|| own_effects_of_area(n)).and_then(|effects| {
+                    let mut path = area.clone();
+                    path.appearance = Appearance { effects, ..(*area.appearance).clone() }.into();
+                    crate::reshape::reshape(doc, &path, None)
+                });
+                return Some(painted.unwrap_or_else(|| reshaped(&area, n, doc)));
             }
             // The members are drawn again, so what a refused area made of them does not count.
             PlacedTotal::restore(placed);
@@ -959,6 +994,27 @@ pub fn compound_shape_area(doc: Option<&Document>, n: &Node, hook: Option<Outlin
 
 /// [`compound_shape_area`], with the symbol art given so far counted in `nodes`.
 fn compound_shape_area_in(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes) -> Option<PathData> {
+    combined_members(doc, n, hook, nodes, false).map(|(area, _)| area)
+}
+
+/// [`compound_shape_area`] with the art [`member_art`] gives, for a caller with a limit on its work: its
+/// members take at most `room` objects of symbol art, and a symbol of more is not placed. With the area,
+/// how many objects of symbol art and shapes were made for it. `None` also when the members can't be
+/// combined.
+pub(crate) fn compound_shape_area_within(doc: Option<&Document>, n: &Node, room: usize) -> Option<(PathData, usize)> {
+    let nodes = SymbolNodes::default();
+    nodes.restart_with(room as u64);
+    let before = nodes.left();
+    // Charging a count past the room marks it spent, which refuses the whole area.
+    let fits = |count: u64| count <= nodes.left() || nodes.charge_count(count);
+    let (area, shapes) = combined_members(doc, n, Some(&|m: &Node| member_art_within(doc, m, Some(&fits))), &nodes, true)?;
+    let placed = usize::try_from(before.saturating_sub(nodes.left())).unwrap_or(usize::MAX);
+    Some((area, placed.saturating_add(shapes)))
+}
+
+/// The area of [`compound_shape_area_in`] and how many shapes its members gave. Members that the path
+/// operations refuse to combine leave an empty area, and give `None` when `strict`.
+fn combined_members(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes, strict: bool) -> Option<(PathData, usize)> {
     if !n.is_compound_shape() {
         return None;
     }
@@ -979,11 +1035,11 @@ fn compound_shape_area_in(doc: Option<&Document>, n: &Node, hook: Option<Outline
         return None;
     }
     if all.is_empty() {
-        return Some(PathData::default());
+        return Some((PathData::default(), 0));
     }
     let parts: Vec<(PathData, FillRule)> = all.iter().map(|l| geometry(l).unwrap_or_default()).collect();
     let refs: Vec<(&PathData, FillRule)> = parts.iter().map(|(p, r)| (p, *r)).collect();
-    Some(po::boolean_n(&refs, |inside| {
+    let covers = |inside: &[usize]| {
         let (mut start, mut area) = (0, false);
         for (k, (op, count)) in members.iter().enumerate() {
             // `inside` is ascending: the first leaf at or after `start` tells whether one of this member's is in it.
@@ -992,7 +1048,14 @@ fn compound_shape_area_in(doc: Option<&Document>, n: &Node, hook: Option<Outline
             area = if k == 0 { here } else { op.apply(area, here) };
         }
         area
-    }))
+    };
+    let area = po::boolean_n(&refs, covers);
+    // An empty area is that of members leaving none, or of members refused.
+    if strict && area.is_empty() && po::try_boolean_n(&refs, covers).is_err() {
+        charges.take_back();
+        return None;
+    }
+    Some((area, all.len()))
 }
 
 /// Compound shape `n` as one path of its area ([`compound_shape_area`]) with its appearance,
@@ -1038,44 +1101,91 @@ impl Drop for OperandArt {
     }
 }
 
+/// The effects in compound shape `n`'s own list for the path of its area to take part with, each at
+/// its place in the list, by which a deferred live-effect plug-in is listed. The Pathfinder effects
+/// are hidden: the area takes part as one path, which they do not divide or combine.
+fn own_effects_of_area(n: &Node) -> Vec<vectorcraft_doc::Effect> {
+    let mut effects = n.appearance.effects.clone();
+    for e in effects.iter_mut().filter(|e| is_pathfinder(&e.id)) {
+        e.visible = false;
+    }
+    effects
+}
+
+/// Does compound shape `n` take part as the pieces that a live-effect plug-in in its own effect list
+/// paints ([`crate::reshape::paints_pieces`])? Not with a visible Pathfinder effect other than Trap in
+/// that list: the plug-in then only reshapes the path of its area.
+fn gives_pieces(n: &Node) -> bool {
+    let effects = &n.appearance.effects;
+    crate::reshape::paints_pieces(effects) && !effects.iter().any(|e| e.visible && op_of(&e.id).is_some())
+}
+
+/// Do the visible Pathfinder effects in compound shape `n`'s own list leave nothing of its area
+/// `path`, as Crop does, and Divide with Remove Unpainted Artwork when the shape has no fill? The
+/// compound shape then draws nothing and takes part without an area. The area takes part whole when
+/// they leave any of it or it is past their budget.
+fn effects_leave_nothing(n: &Node, path: &PathData) -> bool {
+    if !n.appearance.effects.iter().any(|e| e.visible && op_of(&e.id).is_some()) {
+        return false;
+    }
+    let mut shape = n.clone();
+    shape.kind = NodeKind::Group { children: vec![Arc::new(Node::path(n.id, path.clone(), Appearance::default()))], clip: false };
+    let left = crate::geometry::trial_effects(|| pathfinder_children(None, &shape, None)).0;
+    left.is_some_and(|left| left.is_empty())
+}
+
 /// While the art of an operand is made ([`OperandArt`]): compound shape `n` as one path of its area,
 /// reshaped by its own geometry effects, with its fills and strokes, its opacity mask and its other
 /// attributes, for the effects around it to reshape. [`evaluate_container`] gives the area without
 /// paint and a path for each fill and stroke instead, and each of them would be a shape of its own in
 /// the operation. A live-effect plug-in in its own effect list that paints its pieces gives a group of
-/// them ([`crate::reshape::own_effects_art`]); one on a fill or stroke stays on it. An empty area gives
-/// a group without objects, which the effects around it leave empty. Past the budget
-/// ([`compound_shape_area`]), its members take part as those of a group do, without the fills and
-/// strokes of the compound shape. `None` for a compound shape with a visible Pathfinder effect of its
-/// own other than Trap, which can make several shapes of the area.
+/// them ([`gives_pieces`], [`crate::reshape::own_effects_art`]); one on a fill or stroke stays on it.
+/// Its own Pathfinder effects do nothing to that path ([`own_effects_of_area`]), as they do not where
+/// the compound shape is a member of the operation itself. An empty area, and one that those effects
+/// leave nothing of ([`effects_leave_nothing`]), gives a group without objects, which the effects
+/// around it leave empty. When the compound shape has such an effect or a geometry effect of its own
+/// and a member with visible geometry, that group has the mark of an object's art
+/// ([`vectorcraft_doc::NodeExtras::drawn_object`]), and [`leaves`] gives a shape without area for it.
+/// Past the budget ([`compound_shape_area`]), its members take part as those of a group do, without the
+/// fills and strokes of the compound shape.
 fn compound_shape_operand(doc: Option<&Document>, n: &Node) -> Option<Node> {
-    let operates = n.appearance.effects.iter().any(|e| e.visible && op_of(&e.id).is_some());
-    if !OPERAND_ART.get() || !n.is_compound_shape() || operates {
+    if !OPERAND_ART.get() || !n.is_compound_shape() {
         return None;
     }
-    let hook = |c: &Node| crate::outline_object(doc, c);
+    let effects = own_effects_of_area(n);
+    let hook = |c: &Node| member_art(doc, c);
+    let (placed, nested) = (PlacedTotal::placed(), crate::bake::nested_counts());
     let area = compound_shape_area(doc, n, Some(&hook));
     let mut m = n.clone();
     m.extras_mut().compound_shape = false;
-    m.appearance.effects.retain(|e| !is_pathfinder(&e.id));
+    m.appearance.effects = effects;
     // Neither a path nor the members alone have contents between the fills and strokes.
     m.appearance.contents_index = None;
     let Some(path) = area else {
         crate::note_incomplete_effect();
+        // The members are drawn again, so what the refused area made of them does not count.
+        PlacedTotal::restore(placed);
+        crate::bake::restore_nested(nested);
         m.appearance.items.clear();
         return Some(evaluate_container(doc, &m).unwrap_or_else(|| {
             members_as_drawn(doc, &mut m);
             m
         }));
     };
-    if path.is_empty() {
-        return Some(Node::group(n.id, vec![]));
+    if path.is_empty() || effects_leave_nothing(n, &path) {
+        let mut emptied = Node::group(n.id, vec![]);
+        // As where the compound shape is a member itself, one with an empty area and no effect to
+        // leave it so is not marked.
+        let by_effect = !path.is_empty()
+            || !crate::reshape::geometry_effects(n).is_empty() && has_visible_geometry(doc, n, Some(&hook), &SymbolNodes::default(), false);
+        emptied.extras_mut().drawn_object = by_effect;
+        return Some(emptied);
     }
     m.kind = NodeKind::Path { path, rule: FillRule::NonZero, live: None, clipping: false, guide: false };
     if crate::reshape::geometry_effects(&m).is_empty() {
         return Some(m);
     }
-    if crate::reshape::paints_pieces(&m.appearance.effects) {
+    if gives_pieces(n) {
         return crate::reshape::own_effects_art(doc, &m);
     }
     Some(reshaped(&m, &m, doc))
@@ -1723,10 +1833,16 @@ pub fn paint_groups(doc: Option<&Document>, art: &mut Node) -> bool {
 /// [`crate::outline_object`] for a member of a compound shape or a Pathfinder operation. `None` for a
 /// symbol instance while an export bakes a clipping path, whose region instances add nothing to.
 fn member_art(doc: Option<&Document>, n: &Node) -> Option<Node> {
+    member_art_within(doc, n, None)
+}
+
+/// [`member_art`], with `None` for an instance whose art `fits` turns down before it is placed
+/// ([`crate::live::outline_object_within`]).
+fn member_art_within(doc: Option<&Document>, n: &Node, fits: Option<&dyn Fn(u64) -> bool>) -> Option<Node> {
     if matches!(n.kind, NodeKind::SymbolInstance { .. }) && crate::bake::baking_clipping_path() {
         return None;
     }
-    crate::outline_object(doc, n)
+    crate::live::outline_object_within(doc, n, fits)
 }
 
 /// The regions a group's or layer's own fills and strokes paint, in document space, each with its

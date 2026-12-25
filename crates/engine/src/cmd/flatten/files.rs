@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use vectorcraft_doc::placed_document::MAX_DEPTH;
 use vectorcraft_doc::symbol_overrides::dynamic_art;
 
-use super::analysis::{fully_transparent, instance_group_as_drawn};
+use super::analysis::{fully_transparent, instance_group_as_drawn, shows_faces};
 use super::apply::{EFFECT_INCOMPLETE, stroked};
 use super::options::FlattenOptions;
 use super::{Document, EngineError, Node, NodeId, NodeKind, PlacedDocument, Result, effects};
@@ -283,7 +283,7 @@ impl Files {
         vectorcraft_doc::cancel::check()?;
         if o.whole_effects
             && let Some(inst) = d.node(id).filter(|n| expands_as_drawn(n))
-            && effects::noting_incomplete_effects(|| instance_group_as_drawn(d, inst)).1
+            && effects::noting_incomplete_effects(|| instance_group_as_drawn(d, inst, shows_faces(d, inst))).1
         {
             if d.is_visible(id) && !fully_transparent(d, id) {
                 return Err(EngineError::Other(EFFECT_INCOMPLETE.into()));
