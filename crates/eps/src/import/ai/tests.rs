@@ -3908,7 +3908,119 @@ fn ai_variable_library_bad_sibling() {
     assert_eq!(vars.active_dataset.as_deref(), Some("ds_two"));
 }
 
-/// A graph variable comes in, but its values aren't read: each is left out with a note.
+/// The value of `v_graph` in the sample library's second data set whose element there holds
+/// `children`, and the notes; the data set's other values come in whatever that element is.
+fn read_graph_value(children: &[String]) -> (Option<vectorcraft_doc::DataValue>, Vec<String>) {
+    use vectorcraft_testkit::ai::{sample_variable_sets, xml_element};
+    let (vars, notes) = read_library(&sample_variable_sets("none", &[xml_element("v_graph", &[], children)]));
+    let mut values = vars.datasets[1].values.clone();
+    let graph = values.remove("v_graph");
+    assert_eq!(values.into_keys().collect::<Vec<_>>(), ["v_file", "v_text", "v_visible"]);
+    assert_eq!(vars.datasets.len(), 3);
+    (graph, notes)
+}
+
+/// A graph's value is the CSV of its `data` element: the series names after the corner cell, and the
+/// category and numbers of each row, with white space round a number left out and a blank for a cell
+/// that is empty or isn't a finite number. Names can have prefixes, and the element white space round
+/// its parts. A `data` element without rows and series is no value.
+#[test]
+fn ai_variable_library_graph_values() {
+    use vectorcraft_doc::DataValue;
+    use vectorcraft_testkit::ai::{XmlValue, graph_data, xml_element, xml_text};
+    let csv = |s: &str| Some(DataValue::Graph(s.into()));
+    let space = || xml_text(XmlValue::Unicode("\n  "));
+    let table = graph_data(&["", "Sales", "Costs, all"], &[&["North", "1", " 2.5 "], &["South", "", "inf"]]);
+    let want = csv(",Sales,\"Costs, all\"\nNorth,1,2.5\nSouth,,\n");
+    assert_eq!(read_graph_value(std::slice::from_ref(&table)), (want.clone(), vec![]));
+    let prefixed = table.replace("(row) /String (xmlnode-nodename)", "(g:row) /String (xmlnode-nodename)");
+    assert_ne!(prefixed, table);
+    assert_eq!(read_graph_value(&[space(), prefixed, space()]), (want, vec![]));
+    // Without series names, and without categories.
+    assert_eq!(read_graph_value(&[graph_data(&[], &[&["", "1", "2"], &["", "3", "4"]])]), (csv(",,\n1,2\n3,4\n"), vec![]));
+    assert_eq!(read_graph_value(&[graph_data(&["", "Sales"], &[])]), (csv(",Sales\n"), vec![]));
+    // A blank name marked as text is a category; a number marked as text is a blank.
+    let value = |attributes: &[(&str, &str)], t: &str| {
+        let text = if t.is_empty() { vec![] } else { vec![xml_text(XmlValue::Unicode(t))] };
+        xml_element("value", attributes, &text)
+    };
+    let row = xml_element("row", &[], &[value(&[("key", "name"), ("type", "string")], ""), value(&[("type", "string")], "7"), value(&[], "8")]);
+    let marked = xml_element("data", &[], &[xml_element("values", &[], &[row])]);
+    assert_eq!(read_graph_value(&[marked]), (csv(",,\n\"\",,8\n"), vec![]));
+    // Rows without a name and a number, and blank series names at the end, aren't kept.
+    let blanks = graph_data(&["", "Sales", ""], &[&["North", "1"], &["", "", ""], &["South", "2"]]);
+    assert_eq!(read_graph_value(&[blanks]), (csv(",Sales\nNorth,1\nSouth,2\n"), vec![]));
+    // Elements other than the ones a graph value has, and a second row of series names, are passed over.
+    let part = |name: &str, children: &[String]| xml_element(name, &[], children);
+    let names = |name: &str| part("propertyRow", &[value(&[], ""), value(&[], name)]);
+    let other = || part("other", &[value(&[], "9")]);
+    let rows = part("values", &[other(), part("row", &[other(), value(&[("key", "name")], "North"), value(&[], "1")])]);
+    let data = part("data", &[other(), names("Sales"), names("Costs"), rows]);
+    assert_eq!(read_graph_value(&[data]), (csv(",Sales\nNorth,1\n"), vec![]));
+    for none in [vec![], vec![space()], vec![graph_data(&[], &[])], vec![graph_data(&["", ""], &[&["", ""]])]] {
+        assert_eq!(read_graph_value(&none), (None, vec![]));
+    }
+}
+
+/// A graph value in another form, or with more rows, series or text than a graph value holds, is left
+/// out and counted, and the other values are read.
+#[test]
+fn ai_variable_library_graph_values_in_another_form_are_left_out() {
+    use vectorcraft_testkit::ai::{XmlValue, graph_data, xml_element, xml_text};
+    let table = || graph_data(&["", "Sales"], &[&["North", "1"]]);
+    let row = |cells: &[String]| xml_element("data", &[], &[xml_element("values", &[], &[xml_element("row", &[], cells)])]);
+    let wide: &[&str] = &["1"; 258];
+    let cell: &[&str] = &["", "1"];
+    let long = "x".repeat(262_145);
+    let cases = [
+        ("two data elements", vec![table(), table()]),
+        ("text beside it", vec![xml_text(XmlValue::Unicode("a,b")), xml_element("rows", &[], &[])]),
+        ("another element", vec![xml_element("p", &[], &[])]),
+        ("an element in a cell", vec![row(&[xml_element("value", &[], &[xml_element("p", &[], &[])])])]),
+        ("a cell of another type", vec![row(&[xml_element("value", &[], &[xml_text(XmlValue::Bool(true))])])]),
+        ("257 series", vec![graph_data(&[], &[wide])]),
+        ("10,001 rows", vec![graph_data(&[], &vec![cell; 10_001])]),
+        ("a long name", vec![graph_data(&[], &[&[long.as_str(), "1"]])]),
+        // Numbers of five characters whose digits are longer than a value in all.
+        ("long numbers", vec![graph_data(&[], &vec![["", "1e308"].as_slice(); 900])]),
+    ];
+    for (what, children) in cases {
+        assert_eq!(read_graph_value(&children), (None, vec![partly_read(1)]), "{what}");
+    }
+    // As many series and rows as a graph holds: a category `1` and 256 numbers, and 10,000 numbers.
+    let series = format!("{}\n\"1\"{}\n", ",".repeat(256), ",1".repeat(256));
+    let categories = format!(",\n{}", "1\n".repeat(10_000));
+    for (rows, csv) in [(vec![&wide[..257]], series), (vec![cell; 10_000], categories)] {
+        assert_eq!(read_graph_value(&[graph_data(&[], &rows)]), (Some(vectorcraft_doc::DataValue::Graph(csv)), vec![]));
+    }
+}
+
+/// Graph values have a byte cap of their own: the one past it is left out and counted, and every data
+/// set and text value comes in.
+#[test]
+fn ai_variable_library_graph_values_take_no_room_from_the_others() {
+    use vectorcraft_testkit::ai::{XmlValue, graph_data, xml_element, xml_text};
+    let declare = |name: &str, kind: &str| xml_element("variable", &[("varName", name), ("trait", kind)], &[]);
+    // With `,`, a line end, `,1` and a line end, 262,144 bytes: 32 of them are 8,388,608.
+    let long = "x".repeat(262_139);
+    let chart = xml_element("Chart", &[], &[graph_data(&[], &[&[long.as_str(), "1"]])]);
+    let sets: Vec<String> = (0..33)
+        .map(|i| {
+            let name = format!("Row {i}");
+            let text = xml_element("Name", &[], &[xml_element("p", &[], &[xml_text(XmlValue::Unicode(&name))])]);
+            xml_element("v:sampleDataSet", &[("dataSetName", &name)], &[chart.clone(), text])
+        })
+        .collect();
+    let variables = xml_element("variables", &[], &[declare("Name", "textcontent"), declare("Chart", "graphdata")]);
+    let set = xml_element("variableSet", &[], &[variables, xml_element("v:sampleDataSets", &[], &sets)]);
+    let (vars, notes) = read_library(&xml_element("variableSets", &[], &[set]));
+    assert_eq!(notes, [partly_read(1)]);
+    assert_eq!(vars.datasets.len(), 33);
+    let with = |name: &str| vars.datasets.iter().filter(|d| d.values.contains_key(name)).count();
+    assert_eq!((with("Name"), with("Chart")), (33, 32));
+}
+
+/// A graph variable comes in, and a value of it that is text is left out with a note.
 #[test]
 fn ai_variable_library_graph_partial() {
     use vectorcraft_doc::VariableKind;
@@ -20221,6 +20333,26 @@ fn variable_and_data_set_names_are_read_in_the_encoding_picked() {
     assert_eq!(vars.datasets.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["그라"], "{:?}", s.warnings);
     assert_eq!(vars.dataset("그라").and_then(|d| d.values.get("빨강")), Some(&vectorcraft_doc::DataValue::Text("그라 빨강".into())));
     assert_eq!(name_notes(&s).len(), 2, "{:?}", s.warnings);
+}
+
+/// The series and category names of a graph value are read in the encoding picked, without a note,
+/// a name written across two strings that end inside a character included.
+#[test]
+fn graph_labels_in_a_data_set_are_read_in_the_encoding_picked() {
+    use vectorcraft_testkit::ai::{graph_data, variable_library_data, xml_element};
+    let split_gra = "\\261)\n%_(\\327\\266\\363";
+    let declared = xml_element("variable", &[("varName", "Chart"), ("trait", "graphdata")], &[]);
+    let chart = xml_element("Chart", &[], &[graph_data(&["", "QSERQ"], &[&["QCATQ", "1"]])]);
+    let row = xml_element("v:sampleDataSet", &[("dataSetName", "Row 1")], &[chart]);
+    let set = xml_element("variableSet", &[], &[xml_element("variables", &[], &[declared]), xml_element("v:sampleDataSets", &[], &[row])]);
+    let library = variable_library_data(&xml_element("variableSets", &[], &[set])).replace("QSERQ", KO_RED).replace("QCATQ", split_gra);
+    let body = format!("{library}{}", layer(&format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0))));
+    for (encoding, csv) in [("windows-949", ",빨강\n그라,1\n"), ("windows-1252", ",»¡°\u{ad}\n±×¶ó,1\n")] {
+        let s = read_names(&body, encoding);
+        let value = s.doc.variables.dataset("Row 1").and_then(|d| d.values.get("Chart"));
+        assert_eq!(value, Some(&vectorcraft_doc::DataValue::Graph(csv.into())), "{encoding}: {:?}", s.warnings);
+        assert!(name_notes(&s).is_empty(), "{encoding}: {:?}", s.warnings);
+    }
 }
 
 /// A binding names its variable by the name read in the encoding picked.
