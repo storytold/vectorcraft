@@ -215,8 +215,8 @@ private editing data. VectorCraft:
   [Pathfinder effect](https://helpx.adobe.com/illustrator/desktop/manage-objects/reshape-transform-objects/combine-objects-using-pathfinder-effects.html)
   other than Trap that has the default Pathfinder Options, Soft Mix with its Mixing Rate; a group whose Pathfinder effect has
   other options is written with the operation applied, and so is one whose Divide or Outline has a shown member with a
-  stroke and no fill, whose Trim, Merge or Crop has a shown member with a stroke, or where one of these five follows an
-  Outline. Groups keep them when their members are paths, compound paths or such groups, without effects of their own; when the
+  stroke and no fill, or where one of these two follows an Outline.
+  Groups keep them when their members are paths, compound paths or such groups, without effects of their own; when the
   group's effects change its members' outlines, a member's strokes are plain lines, and its fills are not pattern
   fills written as tiles or gradients that fit their object. The look holds the object's vector art, without the shadow, glow or feather.
   This holds for objects on the layers and in opacity masks' art, the masks' art in a symbol's art and in a pattern's tile
@@ -270,7 +270,18 @@ private editing data. VectorCraft:
   effects or a group's own fills and strokes, blends in opacity masks, pattern tiles, symbols and art cut to a
   clipping object or nested eight levels deep in art written in place of other objects (symbol instances, live
   objects, brushed strokes), blends whose art would pass the most objects VectorCraft's reader reads, and every blend
-  on a large canvas. Gradient meshes are written as meshes: each mesh point's place, color, opacity and handles, patch by
+  on a large canvas. Objects on Path groups are written live, with their path, their objects in order along it, Pivot
+  and Rotate. A group with a Space value or a start of its own, with a sheared object, with a reflected object and a
+  Pivot other than the center, with an object without a size or scaled to almost none, with a blend, envelope,
+  gradient mesh or other live object than a graph, symbol instance or live shape as an object, with type that has an
+  art style, a guide of several parts, an Image Trace, Shaper or compound shape group or an object or symbol whose strokes, patterns, effects or
+  type are written as other art, or of whose image only a part is, as an object, whose path isn't written as one path
+  (several parts, an opacity mask, several fills or strokes, a stroke a plain line can't draw, geometry effects),
+  written with an art style, inside an object with geometry or Pathfinder effects or a group's own fills and strokes,
+  in an opacity mask, pattern tile, symbol, live object, graph or art cut to a clipping object that isn't a path, or
+  past 1,000 groups, 9,999 objects in a group or 100,000 paths and objects in all is written as a plain group with a
+  warning.
+  Gradient meshes are written as meshes: each mesh point's place, color, opacity and handles, patch by
   patch; a reflected mesh is written with its columns in reverse order, and opens with each row's points in reverse
   order. Mesh points are written without their links to swatches, and a point in a Lab color in RGB, as a Lab fill is.
   Where the colors between the points of a mesh with a Lab point would then show more than three 8-bit steps off, the
