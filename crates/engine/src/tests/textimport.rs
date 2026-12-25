@@ -218,6 +218,21 @@ fn rtf_places_as_area_type_with_its_character_and_paragraph_formatting() {
     assert_eq!((q["count"].as_u64(), q["files"][0]["format"].as_str()), (Some(1), Some("rtf")));
 }
 
+/// The bytes of an RTF file's text read in the code page its font or the document names, when it is
+/// placed and when it is opened.
+#[test]
+fn rtf_text_reads_in_the_files_code_pages() {
+    let rtf = concat!(
+        r"{\rtf1\ansi\ansicpg932\deff0{\fonttbl{\f0\fcharset128 Mincho;}{\f1\fcharset0 Arial;}{\f2\fcharset204 Arial;}}",
+        r"\'93\'fa\'96\'7b {\f1 Caf\'e9} {\f2\'c8\'ec\'ff}\par}"
+    );
+    let mut s = session();
+    let r = s.execute("file.place", &json!({"name": "a.rtf", "dataBase64": vectorcraft_format::base64_encode(rtf.as_bytes())})).unwrap();
+    assert_eq!(placed(&s, &r).0, "日本 Café Имя");
+    open_text(&mut s, "a.rtf", rtf.as_bytes(), json!({})).unwrap();
+    assert_eq!(opened_text(&s).0, "日本 Café Имя");
+}
+
 #[test]
 fn rtf_notes_place_and_open_after_the_text_with_a_warning_for_ones_left_out() {
     let rtf = br"{\rtf1 Text\chftn{\footnote\ftnalt\chftn  end}\chftn{\footnote\chftn  foot}{\v{\footnote hidden}}.\par}";
