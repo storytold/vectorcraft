@@ -354,6 +354,52 @@ fn not_rules_test_only_the_indexed_candidates() {
     });
 }
 
+/// The block that the selectors of a rule share is read once, however many of them match an element and
+/// however many elements they match, and each match still counts all its bytes.
+#[test]
+fn a_block_is_read_once_for_all_its_selectors() {
+    const DECLARATIONS: u64 = 30;
+    let read = |selectors: u64, elements: u64| {
+        let list: Vec<String> = (0..selectors).map(|i| format!("rect:not(.c{i})")).collect();
+        // `p10:v;` and so on: 4 bytes of name and value each.
+        let block: String = (10..10 + DECLARATIONS).map(|i| format!("p{i}:v;")).collect();
+        let rects = "<rect/>".repeat(elements as usize);
+        let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg"><style>{}{{{block}}}</style>{rects}</svg>"#, list.join(","));
+        let doc = roxmltree::Document::parse(&svg).unwrap();
+        let before = declarations_read();
+        let st = Styles::new(&doc);
+        for n in doc.descendants().filter(|n| n.has_tag_name("rect")) {
+            assert_eq!(st.matched_bytes(n, 16, &mut 0, u64::MAX), Some(selectors * DECLARATIONS * (16 + 4)));
+        }
+        let measured = declarations_read() - before;
+        let rect = doc.descendants().find(|n| n.has_tag_name("rect")).unwrap();
+        let before = declarations_read();
+        let set = st.set_by_not_rules(rect);
+        assert_eq!(set.len() as u64, DECLARATIONS, "each property once");
+        assert_eq!(set.first(), Some(&("p10".to_string(), "v".to_string())));
+        (measured, declarations_read() - before)
+    };
+    assert_eq!(read(20, 20), (DECLARATIONS, DECLARATIONS));
+    assert_eq!(read(40, 40), (DECLARATIONS, DECLARATIONS));
+}
+
+/// Rules that set the same properties in blocks of their own give each property once, in the order the
+/// first of them sets it, with the value of the last.
+#[test]
+fn not_rules_with_blocks_of_their_own_give_each_property_once() {
+    with_doc(
+        r#"<svg xmlns="http://www.w3.org/2000/svg"><style>
+            rect:not(.a), rect:not(.b) { fill: red; stroke: red }
+            rect:not(.c) { stroke: blue; opacity: 1 }
+            </style><rect id="r"/></svg>"#,
+        |doc, st| {
+            let set = st.set_by_not_rules(by_id(doc, "r"));
+            let set: Vec<(&str, &str)> = set.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            assert_eq!(set, [("fill", "red"), ("stroke", "blue"), ("opacity", "1")]);
+        },
+    );
+}
+
 #[test]
 fn decl_comments_are_stripped() {
     let d = |k: &str, v: &str| (k.to_string(), v.to_string(), false);
