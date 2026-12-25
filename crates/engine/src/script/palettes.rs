@@ -13,6 +13,9 @@
 //! a run of the palette's engine takes the events that wait for that engine's palettes and runs their
 //! handlers in that run instead ([`Palettes::take_for`]).
 //!
+//! In the app, a handler in a run of its own may open a dialog, and its run waits until the person
+//! answers; the events given meanwhile wait here. A handler that `update()` runs cannot wait.
+//!
 //! A palette closes when its script calls `close()` or the person closes it, unless `onClose`
 //! returns `false`; when its engine is dropped or ends with an internal error; and with the session.
 //! Hiding or closing a palette drops the events that wait for it. An error in a handler ends that
@@ -465,6 +468,17 @@ impl Session {
             .collect()
     }
 
+    /// Whether a handler or a run may change the controls of the palette `id` before an event given
+    /// to it now runs: a run of its engine goes on, an event waits for a palette of its engine, or a
+    /// startup script waits to start, whose engine is not known yet.
+    pub fn script_palette_unsettled(&self, id: u64) -> bool {
+        let list = &self.script_palettes.list;
+        let Some(palette) = list.iter().find(|p| p.id == id) else { return false };
+        !self.script_queue.is_empty()
+            || self.running_engine().as_ref() == Some(&palette.engine)
+            || self.script_palettes.waiting.iter().any(|q| list.iter().any(|p| p.id == q.palette && p.engine == palette.engine))
+    }
+
     /// Whether [`Session::script_palette_start`] can start a waiting event's run now: an event
     /// waits, no run is going, and no undo group is open, which a run cannot start in, nor a drag
     /// in a document other than the active one. A drag in the active document is not counted,
@@ -531,9 +545,19 @@ impl Session {
         };
         // The run takes the scope of the request that gave the event, within the scope in force now.
         let scope = queued.scope.clone().within_current();
+        // The palette shows the event's value while its handler waits; the run gives the palette's
+        // controls again at `update()` and as it ends.
+        if let Some(p) = self.script_palettes.find(palette.id, &palette.engine) {
+            p.dialog.show_event(&queued.event);
+        }
         self.script_palettes.starting = Some(queued);
         let r = scope.run(|| self.script_start(request));
         self.script_palettes.starting = None;
+        if r.is_err()
+            && let Some(p) = self.script_palettes.find(palette.id, &palette.engine)
+        {
+            p.dialog = palette.dialog;
+        }
         Some(r)
     }
 
