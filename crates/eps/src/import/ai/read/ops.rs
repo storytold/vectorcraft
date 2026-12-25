@@ -3,8 +3,7 @@ use super::document::slot_of;
 use super::legacy_object::{LEGACY_TEXT, is_legacy_text, last_kept, legacy_data_end};
 use super::member_looks::{MemberLooks, Moves, PutBack};
 use super::types::{
-    BLENDS, FLIP, Frame, GRAPH_UNENDED, IGNORED, Kind, MAX_DEPTH, MAX_NODES, MAX_TAG_TEXT, MAX_TAGS, ObjectState, Place, SetFor, TypeLeftPlain,
-    URL_TAG, line_width,
+    BLENDS, FLIP, Frame, GRAPH_UNENDED, IGNORED, Kind, MAX_DEPTH, MAX_NODES, MAX_TAG_TEXT, MAX_TAGS, ObjectState, Place, SetFor, URL_TAG, line_width,
 };
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BlendMode, CustomArrowhead, Dash, FillLayer, FillRule, Global, Gradient, GradientDef, HashMap, HashSet,
@@ -908,7 +907,7 @@ impl<'a> Reader<'a> {
             self.layer_state = None;
         }
         // The type that a text object's look draws is the object's own, whatever comes of its style.
-        let mut type_copies = 0;
+        let (mut type_copies, mut drawn_type) = (0, None);
         if after
             && let Some(f) = self.frames.last_mut()
             && let [.., look, object] = f.children.as_mut_slice()
@@ -916,10 +915,16 @@ impl<'a> Reader<'a> {
             && !super::is_look_slot(object.name.as_deref())
             && self.hidden_ids.contains(&object.id)
             && self.hidden_ids.contains(&look.id) == hidden
-            && matches!(look.kind, NodeKind::Group { clip: false, .. })
+            && matches!(look.kind, NodeKind::Group { clip: false, .. } | NodeKind::Image(_))
         {
             type_copies = strip_look_type(look);
+            // `1 () XW` says that the object has a look, which may draw its type as paths or as an image.
+            let has_look = code == 1.0 && !self.text_looks.contains_key(&look.id) && draws(look, &HashSet::new());
+            drawn_type = (type_copies > 0 || has_look).then_some(object.id);
         }
+        // That look draws the frame too, where it shows ([`Reader::text_frame`]): the frame is painted
+        // only where the style takes the look's place.
+        let drawn_frame = drawn_type.and_then(|id| self.painted_frames.remove(&id).map(|frame| (id, frame)));
         if code != 1.0 || style.is_empty() || !after {
             return;
         }
@@ -1067,6 +1072,7 @@ impl<'a> Reader<'a> {
         };
         if let Some(appearance) = appearance {
             paints.take_art(read);
+            self.painted_frames.extend(drawn_frame);
             let Some(object) = f.children.pop() else { return };
             // The look goes, and the blends in it that wait for their type with it.
             drop_waiting_blends_in_last(&mut f.children, &mut self.typed_blends, &mut self.blend_art);
@@ -1136,6 +1142,8 @@ impl<'a> Reader<'a> {
             // A text object stays the type it is: over what else its look draws, or in place of a
             // look that was only its type. Its transparency is written on its look.
             let empty = look.children().is_some_and(|c| c.is_empty());
+            // As above, for a look with no type.
+            self.painted_frames.remove(&object.id);
             show_look_members(look, &self.own_states, &self.joined_hidden);
             // The copies of the type its look drew went. One copy beside other art is the
             // characters themselves, under the style's drawing that stays; more copies, or a look
@@ -1155,7 +1163,7 @@ impl<'a> Reader<'a> {
                     Some(left) => self.type_beside = left,
                     None => beside = vec![],
                 }
-                self.type_left_plain.push(TypeLeftPlain { slot: object.id, beside });
+                self.type_left_plain.insert(object.id, beside);
             }
             // As many wait as there are checks left, those that later take none among them.
             let dashed = dashed.filter(|_| self.dashed_type.len() < self.dash_checks);

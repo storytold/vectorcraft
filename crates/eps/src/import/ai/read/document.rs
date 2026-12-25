@@ -4,7 +4,7 @@ use super::containers::drop_commented_copies;
 use super::legacy_object::{LEGACY_TEXT, is_legacy_text, name_legacy_slots};
 use super::masks::copy_weight;
 use super::ops::appearance_from_art_style;
-use super::types::{FLIP, Kind, MAX_DEPTH, STYLES_UNREAD};
+use super::types::{FLIP, Kind, MAX_DEPTH, STYLES_UNREAD, TypeLeftPlain};
 use super::{
     Affine, Arc, Artboard, CANVAS_CENTRE, ColorMode, Document, Global, HashMap, Node, NodeId, NodeKind, Obj, OpacityMask, Paint, Point, Reader, Rect,
     Structure, Swatch, Tok, Unit, V, obj,
@@ -1328,7 +1328,7 @@ impl<'a> Reader<'a> {
                 {
                     Arc::make_mut(&mut value.art).extras_mut().compact_unlinked_mask = true;
                 }
-                self.count_linked_frames(|| copy_weight(&value.art, 1))?;
+                self.count_linked_frames(|| copy_weight(&value.art, 1, &|_| 0))?;
                 // An image's alpha channel is its opacity mask already: that mask's art takes this one,
                 // so both cover the image.
                 let alpha_masked = self.last_object().map(|n| n.id).is_some_and(|id| self.alpha_masked.contains(&id));
@@ -2138,7 +2138,7 @@ impl<'a> Reader<'a> {
             template_layers_flagged: self.template_layers_flagged,
             xml_ids: self.xml_ids,
             text_looks: self.text_looks.into_iter().map(|(group, slot)| (slot, group)).collect(),
-            type_left_plain: self.type_left_plain,
+            type_left_plain: self.type_left_plain.into_iter().map(|(slot, beside)| TypeLeftPlain { slot, beside }).collect(),
             bindings,
             bindings_skipped,
             mixed_inks: self.mixed_inks,

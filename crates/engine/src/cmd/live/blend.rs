@@ -3,7 +3,9 @@ use std::collections::BTreeSet;
 use craft_geom::SubPath;
 use vectorcraft_doc::handles::{handle_factor, scale_handles, scaled_by};
 use vectorcraft_doc::live::{BlendPairMatches, BlendSpineMode};
+use vectorcraft_render::effects::{settle_object_pieces, take_group_effects};
 
+use super::super::flatten::in_clipping_path;
 use super::common::{
     DEFAULT_DISTANCE, DEFAULT_STEPS, ease_param, fix_ids, ids_json, is_blend, orientation_param, percent_param, roots_param, selected_of,
     spacing_param, starts_param, wrap,
@@ -163,19 +165,19 @@ pub(super) fn blend_release(s: &mut Session, _: &Value) -> Result<Value> {
             keys.extend(children.iter().map(|c| c.id));
             nodes.extend(children.iter().map(|c| (**c).clone()));
             // What the blend itself carries stays on a group around what it gave back, but for the
-            // visible Pathfinder effects, which would combine the keys (`Node::effects_as_group`).
-            let effects = n.effects_as_group();
+            // visible Pathfinder effects, which would combine the keys. They stay where a 3D effect
+            // builds faces from the keys (`take_group_effects`).
             if n.name.is_some()
                 || n.opacity < 1.0
                 || n.blend != vectorcraft_color::BlendMode::Normal
                 || n.isolate
                 || n.extras().mask.is_some()
                 || !n.appearance.items.is_empty()
-                || !effects.is_empty()
+                || !n.effects_as_group().is_empty()
             {
                 let mut g = n.clone();
-                g.appearance.effects = effects;
                 g.kind = NodeKind::Group { children: nodes.into_iter().map(Arc::new).collect(), clip: false };
+                take_group_effects(d, &mut g, &n, || in_clipping_path(d, *b));
                 groups.push(g.id);
                 nodes = vec![g];
             }
@@ -810,20 +812,24 @@ pub(super) fn blend_expand(s: &mut Session, _: &Value) -> Result<Value> {
 /// Replace blend `id` by a group of its keys and steps in place, keeping everything about the
 /// blend itself: id, name, visibility, lock, transparency (knockout and isolation included),
 /// opacity mask and appearance, without the visible Pathfinder effects, which would combine its
-/// steps ([`Node::effects_as_group`]).
+/// steps, unless its 3D effect builds faces from them ([`settle_object_pieces`]).
 fn expand_blend(d: &mut Document, id: NodeId) -> Result<()> {
-    let Some(n) = d.node(id).filter(|n| is_blend(n)).cloned() else { return Ok(()) };
+    let Some(n) = d.node(id).filter(|n| is_blend(n)) else { return Ok(()) };
     let mut g = blend_group(n);
     fix_ids(d, &mut g);
+    settle_object_pieces(d, &mut g, in_clipping_path(d, id));
     *d.node_mut(id).ok_or(EngineError::NoNode(id))? = g;
     Ok(())
 }
 
-fn blend_group(mut n: Node) -> Node {
-    let children = vectorcraft_render::expand_live(&n).into_iter().map(Arc::new).collect();
-    n.appearance.effects = n.effects_as_group();
-    n.kind = NodeKind::Group { children, clip: false };
-    n
+/// Blend `n` as a group of its keys and steps with its effects, for the caller to settle
+/// ([`Node::take_effects_as_group`]).
+fn blend_group(n: &Node) -> Node {
+    let children = vectorcraft_render::expand_live(n).into_iter().map(Arc::new).collect();
+    let mut g = n.clone();
+    g.kind = NodeKind::Group { children, clip: false };
+    g.take_effects_as_group(n);
+    g
 }
 
 /// Object › Expand's error when the art of the blends would be more than [`live::MAX_GENERATED`] objects.
@@ -831,7 +837,8 @@ pub(crate) const TOO_MANY_BLEND_OBJECTS: &str = "Expand: the blends would make t
 
 /// Object › Expand evaluates each outer blend first, then the blends in the art it makes.
 /// Only the outer blends that `pick` holds for are expanded, and their ids, which their groups keep, are returned.
-/// All of them share the generation budget `left`, which the objects they make are taken from.
+/// All of them share the generation budget `left`, which the objects they make are taken from. Building the solids
+/// of their 3D effects, to settle their groups ([`settle_object_pieces`]), takes nothing from it.
 pub(crate) fn expand_blends(d: &mut Document, roots: &[NodeId], left: &mut usize, pick: impl Fn(&Node) -> bool) -> Result<Vec<NodeId>> {
     fn blend_roots(n: &Node, out: &mut Vec<NodeId>) {
         if is_blend(n) {
@@ -853,6 +860,7 @@ pub(crate) fn expand_blends(d: &mut Document, roots: &[NodeId], left: &mut usize
             let mut n = d.node(id).ok_or(EngineError::NoNode(id))?.clone();
             expand_blend_tree(&mut n, left)?;
             fix_ids(d, &mut n);
+            settle_object_pieces(d, &mut n, in_clipping_path(d, id));
             *d.node_mut(id).ok_or(EngineError::NoNode(id))? = n;
         }
         Ok(blends)
@@ -861,7 +869,7 @@ pub(crate) fn expand_blends(d: &mut Document, roots: &[NodeId], left: &mut usize
 
 fn expand_blend_tree(n: &mut Node, left: &mut usize) -> Result<()> {
     if is_blend(n) {
-        *n = blend_group(n.clone());
+        *n = blend_group(n);
         let made = n.count_with_masks();
         if !live::charge_generated(made) {
             return Err(EngineError::Other(TOO_MANY_BLEND_OBJECTS.into()));
