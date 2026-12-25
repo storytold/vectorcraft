@@ -622,7 +622,10 @@ pub(super) fn symbol_place(s: &mut Session, p: &Value) -> Result<Value> {
     let at = Point::new(number_or(p, "x", centre.x, "symbol.place")?, number_or(p, "y", centre.y, "symbol.place")?);
     let size = natural_size(d, &name);
     let reg = d.symbol_registration(&name);
-    let spot = Placement::of(s)?;
+    let spot = match crate::cmd::create::art_parent(s, p, "symbol.place")? {
+        Some(parent) => Placement { parent: Some(parent), behind: false, anchor: None },
+        None => Placement::of(s)?,
+    };
     let id = s.edit("Place Symbol Instance", |d, sel| {
         let id = d.alloc_id();
         spot.insert(d, Node::new(id, NodeKind::SymbolInstance { symbol: name.clone(), xf: place_xf(at, size, reg) }))?;
@@ -808,7 +811,8 @@ pub(crate) fn expand_drawn_instance(d: &mut Document, id: NodeId, left: &mut u64
     if !expands_as_drawn(&inst) {
         return expand_in_place(d, id).map(Some);
     }
-    let Some(art) = crate::cmd::flatten::instance_group_as_drawn(d, &inst) else { return Ok(Some(false)) };
+    let faces = crate::cmd::flatten::shows_faces(d, &inst);
+    let Some(art) = crate::cmd::flatten::instance_group_as_drawn(d, &inst, faces) else { return Ok(Some(false)) };
     let Some(rest) = left.checked_sub((art.count_with_masks() as u64).saturating_sub(bound)) else { return Ok(None) };
     *left = rest;
     let art = Node { id, visible: inst.visible, locked: inst.locked, ..d.reid(&art) };

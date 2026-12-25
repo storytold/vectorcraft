@@ -173,7 +173,6 @@ impl Session {
             plugin_dir: None,
             plugin_loads: Default::default(),
             plugin_loads_in_background: false,
-            packs_seen: 0,
             scripts_dir: None,
             startup_scripts_dir: None,
             script_listing_clock: Default::default(),
@@ -220,6 +219,7 @@ impl Session {
             place_queue_roots: None,
             place_queue_loads: 0,
             image_hand_off: None,
+            art_hand_off: None,
             embed_hand_off: None,
             trace_hand_off: None,
             centerline_hand_off: None,
@@ -278,6 +278,8 @@ impl Session {
             keyboard_text: false,
             toasts: Default::default(),
             script_key: None,
+            script_user_text: None,
+            script_text_left: None,
             script_engines: crate::script::EnginesKey::new(),
             script_stop: vectorcraft_js::Interrupt::new(),
             script_report: None,
@@ -382,6 +384,7 @@ impl Session {
         if self.active.is_none() {
             return;
         }
+        self.leave_user_text();
         self.restart_tool();
         let inside = self.draw_inside.take().filter(|_| self.draw_mode == crate::DrawMode::Inside);
         if self.draw_mode == crate::DrawMode::Inside {
@@ -408,7 +411,7 @@ impl Session {
     }
 
     /// Finish the tool's pending work in the current document and give it fresh state.
-    fn restart_tool(&mut self) {
+    pub(crate) fn restart_tool(&mut self) {
         if self.active.is_none() {
             return;
         }
@@ -442,6 +445,7 @@ impl Session {
     /// does, while the current document stays the same (a switch to another view of it). Draw
     /// Inside keeps drawing into the same object.
     pub fn reset_tool(&mut self) {
+        self.leave_user_text();
         self.restart_tool();
     }
 
@@ -606,11 +610,12 @@ impl Session {
     }
 
     /// Lays out again the type of each open document, and of the clipboard, measured before the
-    /// fonts last changed (Refresh Font List, in this session or another of the process) → whether
-    /// some of it still waits, so the app looks again. As [`Session::poll_language_packs`], it is a
-    /// change that is not an edit: no undo step, and a saved document stays saved. Only what measuring
-    /// changes is replaced, and live Repeater backdrops that may draw text are sampled again.
-    /// Only threads with a frame that changed flow again and only area type on a layer that
+    /// fonts or the Language packs last changed (Refresh Font List, or a pack installed or removed,
+    /// in this session or another of the process) → whether some of it still waits, so the app looks
+    /// again. It is a change that is not an edit: no undo step, and a saved document stays saved.
+    /// Only what measuring changes is replaced, and live Repeater backdrops that may draw text are
+    /// sampled again. Only threads with a frame that changed flow again, and after a change of the
+    /// packs those with type in a language that hyphenates with one; only area type on a layer that
     /// changed takes new wrap shapes, as after an edit. A document with an interaction open (a
     /// drag, a dialog's preview, typing) waits until it ends, and every document waits while a
     /// command, a script, a plug-in call or a tool's gesture is under way. A state that comes back
@@ -1024,9 +1029,23 @@ fn sets_in_any(t: &TextObject, names: &HashSet<String>) -> bool {
     !names.is_empty() && t.runs.iter().any(|r| names.contains(&r.style.font_family.to_lowercase()))
 }
 
-/// Measure the type of `st`'s document in the fonts now ([`Session::poll_fonts`]) → whether it
-/// changed. Only the type whose measuring differs is replaced, with the nodes on the way to it;
-/// when none differs, the document is left as it is, marked measured.
+/// The threads of `doc` that may break between their frames elsewhere since the Language packs
+/// changed, as a frame of each: those with type in a language that reads a pack's patterns, when
+/// `doc` was measured before that change. A word that moves to another frame can leave every frame
+/// measuring as before.
+fn threads_pack_changes_reach(doc: &Document) -> Vec<NodeId> {
+    if doc.type_measured.get() >= cmd::fonts::packs_generation() {
+        return vec![];
+    }
+    let reads_a_pack = |t: &TextObject| t.runs.iter().any(|r| vectorcraft_text::hyphen::language_reads_pack_patterns(r.style.language.as_deref()));
+    let frame = |thread: &Vec<NodeId>| thread.iter().copied().find(|id| cmd::threads::text_of(doc, *id).is_some_and(reads_a_pack));
+    doc.text_threads.iter().filter_map(frame).collect()
+}
+
+/// Measure the type of `st`'s document in the fonts and with the Language packs now
+/// ([`Session::poll_fonts`]) → whether it changed. Only the type whose measuring differs is
+/// replaced, with the nodes on the way to it; when none differs and no thread flows again, the
+/// document is left as it is, marked measured.
 fn measure_document(st: &mut DocState, now: u64) -> bool {
     // Outside a command, or for a document in the back, the limit set is not this document's.
     let _limit = vectorcraft_doc::canvas::CoordLimit::set(st.doc.coord_limit());
@@ -1048,7 +1067,8 @@ fn measure_document(st: &mut DocState, now: u64) -> bool {
     // The canvas redraws type in the fonts now either way: a face may draw differently in the
     // same measurements.
     st.revision += 1;
-    let changed = !(trees.is_empty() && original.is_empty());
+    let flowing = threads_pack_changes_reach(&st.doc);
+    let changed = !(trees.is_empty() && original.is_empty() && flowing.is_empty());
     let before = st.doc.clone();
     st.change_unsaved(|doc| {
         if !changed {
@@ -1074,6 +1094,10 @@ fn measure_document(st: &mut DocState, now: u64) -> bool {
         // flow again, and the symbol or opacity mask being edited takes what its editing layer
         // has now.
         cmd::textwrap::refresh(&before, d);
+        // A thread flows again when a frame of it is another node than in `before`.
+        for id in flowing {
+            let _ = d.node_mut(id);
+        }
         if !d.text_threads.is_empty() {
             cmd::fileio::reflow_threads_keeping_file_fonts(&before, d);
         }

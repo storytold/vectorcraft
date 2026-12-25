@@ -330,6 +330,13 @@ fn a_library_patterns_type_is_laid_out_when_its_swatch_is_added() {
     assert_eq!(doc(&s).patterns, added);
 }
 
+/// The active document saved to a file and loaded into `s` as a graphic style library → the
+/// library's id. Its pattern tiles can hold type, which a `.vcstyles` library refuses.
+fn own_style_library(s: &mut Session) -> Value {
+    let data = vectorcraft_format::base64_encode(&vectorcraft_format::save_file(doc(s)));
+    run(s, "graphicStyle.loadLibrary", json!({"dataBase64": data, "name": "kit.vectorcraft"}))["library"].clone()
+}
+
 #[test]
 fn a_library_graphic_styles_pattern_has_its_type_laid_out() {
     let mut s = session();
@@ -341,8 +348,7 @@ fn a_library_graphic_styles_pattern_has_its_type_laid_out() {
     let id = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 40, "height": 40}))["id"].clone();
     run(&mut s, "paint.setFill", json!({"swatch": "Letters"}));
     run(&mut s, "graphicStyle.new", json!({"name": "Lettered", "id": id}));
-    let data = run(&mut s, "graphicStyle.saveLibrary", json!({"names": ["Lettered"]}))["data"].clone();
-    let lib = run(&mut s, "graphicStyle.loadLibrary", json!({"data": data, "name": "kit.vcstyles"}))["library"].clone();
+    let lib = own_style_library(&mut s);
 
     run(&mut s, "file.new", json!({"width": 200, "height": 200}));
     run(&mut s, "graphicStyle.addFromLibrary", json!({"library": lib, "name": "Lettered"}));
@@ -385,8 +391,7 @@ fn a_library_graphic_styles_pattern_shows_the_documents_symbol_inline() {
     let id = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 40, "height": 40}))["id"].clone();
     run(&mut s, "paint.setFill", json!({"swatch": "Letters"}));
     run(&mut s, "graphicStyle.new", json!({"name": "Lettered", "id": id}));
-    let data = run(&mut s, "graphicStyle.saveLibrary", json!({"names": ["Lettered"]}))["data"].clone();
-    let lib = run(&mut s, "graphicStyle.loadLibrary", json!({"data": data, "name": "kit.vcstyles"}))["library"].clone();
+    let lib = own_style_library(&mut s);
 
     run(&mut s, "file.new", json!({"width": 200, "height": 200}));
     with_bar(&mut s);

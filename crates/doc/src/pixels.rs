@@ -66,6 +66,9 @@ pub struct NotCmyk;
 /// Raw samples with the embedded ICC and decoded pixel model.
 pub type ProfiledSamples<T> = (T, Option<Vec<u8>>, ProfileKind);
 
+/// One raw straight RGBA sample, with the embedded ICC profile and the decoded pixel model.
+pub type ProfiledSample = ([u8; 4], Option<Arc<Vec<u8>>>, ProfileKind);
+
 /// Straight RGBA mesh samples in 0 to 1, the embedded ICC profile, and the decoded pixel model.
 pub type ProfiledGrid = (Vec<([f32; 3], f32)>, Option<Vec<u8>>, vectorcraft_color::cms::ProfileKind);
 
@@ -549,6 +552,12 @@ impl ImageBlob {
     /// height) pixels, which the decoded pixels may not match (a linked image showing its preview).
     pub fn sample_object(&self, x: f64, y: f64, object: (u32, u32), size: u32) -> Option<[u8; 4]> {
         sample_object_pixels(&*self.decoded(false)?, x, y, object, size)
+    }
+
+    /// [`Self::sample_object`], with the embedded ICC profile and the pixel model from the same decode.
+    pub fn sample_object_with_profile(&self, x: f64, y: f64, object: (u32, u32), size: u32) -> Option<ProfiledSample> {
+        let (img, profile, model) = self.decoded_with_profile(false)?;
+        Some((sample_object_pixels(&img, x, y, object, size)?, profile, model))
     }
 
     /// Samples like [`Self::sample_object`], converting gray or RGB pixels to sRGB from their

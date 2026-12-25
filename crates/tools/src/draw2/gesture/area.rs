@@ -87,6 +87,9 @@ const REACHES: usize = 24;
 /// How many points the outline of a tip at the end of a part has. A side of a part's outline between
 /// two neighboring ones, at most a tenth of the tip's radius long, is checked at its middle.
 const TIP_POINTS: usize = 64;
+/// The least radius a tip that varies along the drag is outlined at when it does not change along a
+/// segment. An outline is fitted to within 0.01 pt whatever its size, over 1% of a 1 pt tip's radius.
+const OUTLINED_RADIUS: f64 = 4.0;
 
 /// What the outline depends on besides the drag's points: a change starts it again.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -812,9 +815,11 @@ impl AreaPreview {
             }
             if outline.is_empty() {
                 // Its one segment is outlined where its tip is round and taken back to the grid's
-                // space.
+                // space, a small tip's enlarged about the segment's start ([`OUTLINED_RADIUS`]).
                 let (round, a, b, radius) = self.whole(p.from);
-                area = round.inverse() * swept(&[a, b], radius);
+                let up = (OUTLINED_RADIUS / radius).max(1.0);
+                let enlarged = swept(&[Point::ZERO, ((b - a) * up).to_point()], radius * up);
+                area = round.inverse() * Affine::translate(a.to_vec2()) * Affine::scale(1.0 / up) * enlarged;
                 outline = segments(&area, 0);
             }
             (area, outline)

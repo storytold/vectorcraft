@@ -425,8 +425,8 @@ fn write_with(doc: &Document, o: LegacyAiOptions) -> LegacyAiOutput {
 /// don't print, its type as its glyphs' outlines where the writer writes them (all type with
 /// [`LegacyAiOptions::outline_text`], else the type text strings can't hold) and left out where it
 /// writes text objects, its
-/// hidden objects shown when `o` writes them visible, and its gradient fills and strokes painted
-/// in their first stop's color.
+/// hidden objects shown when `o` writes them visible, its see-through objects, fills and strokes in
+/// full, and its gradient fills and strokes painted in their first stop's color.
 fn as_printed(doc: &Document, o: &LegacyAiOptions) -> Document {
     // A run's glyphs, laid out, with its ruby's and its underline and strikethrough bars, as one
     // path with the run's fill (the renderer draws no type), over its colour bitmap glyphs as
@@ -486,10 +486,23 @@ fn as_printed(doc: &Document, o: &LegacyAiOptions) -> Document {
             if o.hidden == HiddenObjects::Visible && !matches!(n.kind, NodeKind::Layer { .. }) {
                 n.visible = true;
             }
+            // The writer warns about an opacity and paints what isn't clear in full.
+            let solid = |opacity: &mut f32| {
+                if *opacity > 0.0 {
+                    *opacity = 1.0;
+                }
+            };
+            solid(&mut n.opacity);
             for item in &mut n.appearance.items {
                 let paint = match item {
-                    AppearanceItem::Fill(f) => &mut f.paint,
-                    AppearanceItem::Stroke(s) => &mut s.paint,
+                    AppearanceItem::Fill(f) => {
+                        solid(&mut f.opacity);
+                        &mut f.paint
+                    }
+                    AppearanceItem::Stroke(s) => {
+                        solid(&mut s.opacity);
+                        &mut s.paint
+                    }
                 };
                 // Conic gradients are written as wedges, which print.
                 if let Paint::Gradient(g) = paint
@@ -3883,7 +3896,153 @@ fn graphs_are_written_with_their_records_and_open_live() {
         assert_eq!(graphs.len(), 1, "{what}: {:?}", read.warnings);
         assert!(sample::same(&written[0].0, &graphs[0].0), "{what}: {:#?}\n{:#?}", written[0].0, graphs[0].0);
         assert_eq!(graphs[0].1, written[0].1, "{what}: the members and their series");
+        assert_eq!(sample::designs(&read.document), sample::designs(&doc), "{what}: the graph designs");
+        assert_eq!(read.document.patterns.len(), 0, "{what}: a design is no pattern");
     }
+}
+
+/// A design two graphs use is defined once in the setup, before the art, and a design no graph uses
+/// isn't written. The definition names the design, gives its frame with y up, and holds each object as
+/// its colors and its path.
+#[test]
+fn a_graph_design_is_defined_once_in_the_setup() {
+    use crate::ai_graph::sample;
+    let (_, mut doc) = sample::kept().into_iter().find(|(what, _)| *what == "vertically scaled columns").unwrap();
+    let again = Node::clone(&children(&doc.layers[0])[0]);
+    let again = doc.reid(&again);
+    let l = doc.layers[0].id;
+    doc.insert(Some(l), 0, again).unwrap();
+    doc.graph_designs.push(vectorcraft_doc::GraphDesign { name: "Unused".into(), art: doc.graph_designs[0].art.clone() });
+    let out = write(&doc);
+    assert!(!out.warnings.iter().any(|w| w == GRAPHS), "{:?}", out.warnings);
+    let text = String::from_utf8(out.bytes.clone()).unwrap();
+    assert_eq!(text.matches("%AI3_BeginPattern: ").count(), 1, "{text}");
+    let (setup, art) = text.split_once("%%EndSetup").unwrap();
+    assert_eq!(art.matches(" 6 17 0 GD\n").count(), 4, "two series of two graphs");
+    let definition = setup.split_once("%AI3_BeginPattern: ").unwrap().1;
+    // The design's frame is 40 50 60 80, y down: 20 × 30 pt.
+    let tile: Vec<f64> = definition
+        .lines()
+        .nth(1)
+        .and_then(|l| l.strip_suffix(" ["))
+        .map(|l| l.split(' ').rev().take(4).map(|v| v.parse().unwrap()).collect())
+        .unwrap();
+    assert_eq!((tile[1] - tile[3], tile[0] - tile[2]), (20.0, 30.0), "{definition}");
+    assert_eq!((definition.matches(" @\n").count(), definition.matches(" &\n").count()), (4, 4), "{definition}");
+    let read = crate::import(&out.bytes).unwrap();
+    assert_eq!(sample::graphs(&read.document).len(), 2, "{:?}", read.warnings);
+    assert_eq!(sample::designs(&read.document), sample::designs(&doc)[..1]);
+    // The writer counts a copy's objects as the reader does, so both have one limit.
+    let written = |doc: &Document| crate::ai_graph::Designs::new(doc).art(&doc.graph_designs[0].name).map(|art| art.objects());
+    assert_eq!(written(&doc), Some(read.document.graph_designs[0].art.count()));
+    // A group of paths as the frame: they come back beside the rest, with a rectangle as their frame.
+    let mut part = |r: Rect| Arc::new(Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(r), Appearance::basic(red(), Paint::None, 0.0)));
+    let (left, right, tail) = (part(Rect::new(0.0, 0.0, 5.0, 20.0)), part(Rect::new(5.0, 0.0, 10.0, 20.0)), part(Rect::new(4.0, 20.0, 6.0, 24.0)));
+    let frame = Arc::new(Node::group(doc.alloc_id(), vec![left, right]));
+    let art = Node::group(doc.alloc_id(), vec![frame, tail]);
+    doc.graph_designs[0].art = Arc::new(art);
+    let read = crate::import(&write(&doc).bytes).unwrap();
+    let kept = &read.document.graph_designs[0].art;
+    assert_eq!((written(&doc), kept.count()), (Some(5), 5));
+    assert_eq!(vectorcraft_doc::GraphDesign::frame(kept).map(|r| (r.width(), r.height())), Some((10.0, 20.0)));
+}
+
+/// A series color that only copies of a design would cover isn't in the records: the save says so, and
+/// the graph is still written live.
+#[test]
+fn a_series_paint_under_a_design_is_left_out_with_a_warning() {
+    use crate::ai_graph::sample;
+    let (_, mut doc) = sample::kept().into_iter().find(|(what, _)| *what == "vertically scaled columns").unwrap();
+    assert_eq!(write(&doc).warnings.iter().filter(|w| *w == SERIES_PAINT).count(), 0);
+    let graph = Arc::make_mut(&mut Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap()[0]);
+    graph.extras_mut().graph.as_mut().unwrap().series_paints = vec![vectorcraft_doc::SeriesPaint { fill: Some(red()), ..Default::default() }];
+    let out = write(&doc);
+    assert_eq!(out.warnings.iter().filter(|w| *w == SERIES_PAINT).count(), 1, "{:?}", out.warnings);
+    assert_eq!(sample::graphs(&crate::import(&out.bytes).unwrap().document).len(), 1);
+}
+
+/// The reader reads 4,096 pattern definitions: a graph whose design would be one more is written as its
+/// art, with the warning.
+#[test]
+fn a_graph_design_past_the_readers_pattern_count_is_written_as_art() {
+    let (_, doc) = crate::ai_graph::sample::kept().into_iter().find(|(what, _)| *what == "vertically scaled columns").unwrap();
+    for (defined, live) in [(crate::import::MAX_PATTERNS - 1, true), (crate::import::MAX_PATTERNS, false)] {
+        let mut w = Writer::new(&doc, Affine::FLIP_Y, &LegacyAiOptions::default());
+        w.design_definitions = (0..defined).map(|i| (format!("Design {i}"), String::new())).collect();
+        assert!(w.layer(&doc.layers[0]), "{defined}");
+        assert_eq!((w.body.contains("%_Gs"), !w.warnings.iter().any(|w| w == GRAPHS)), (live, live), "{defined}: {:?}", w.warnings);
+        assert_eq!(w.design_definitions.len(), crate::import::MAX_PATTERNS, "{defined}");
+    }
+}
+
+/// The format has no opacity: painted axis lines in a see-through group read back solid, so the graph keeps
+/// its records, with the warning about transparency.
+#[test]
+fn a_graph_with_painted_axis_lines_in_a_see_through_group_opens_live() {
+    use crate::ai_graph::sample;
+    let doc = sample::faded_axes();
+    let out = write(&doc);
+    assert!(out.warnings.iter().any(|w| w == TRANSPARENCY), "{:?}", out.warnings);
+    assert!(!out.warnings.iter().any(|w| w == GRAPHS), "{:?}", out.warnings);
+    let graphs = sample::graphs(&crate::import(&out.bytes).unwrap().document);
+    assert_eq!(graphs.len(), 1);
+    assert!(sample::same(&sample::graphs(&doc)[0].0, &graphs[0].0));
+}
+
+/// The reader counts a graph design's definition towards the objects it reads. With room for all of them
+/// the graph is written with its records; with one fewer it is written as all of its art, with the
+/// warning and without the definition.
+#[test]
+fn a_graph_design_past_the_readers_object_limit_is_written_as_art() {
+    let (_, doc) = crate::ai_graph::sample::kept().into_iter().find(|(what, _)| *what == "vertically scaled columns").unwrap();
+    let o = LegacyAiOptions::default();
+    let all = export_legacy_ai(&doc, &o).unwrap();
+    let read = crate::import::objects_read(&all.bytes).unwrap();
+    for (max, live) in [(read, true), (read - 1, false)] {
+        let out = export_within(&doc, &o, max).unwrap();
+        let text = String::from_utf8_lossy(&out.bytes).into_owned();
+        assert_eq!(!out.warnings.iter().any(|w| w == GRAPHS), live, "{max}: {:?}", out.warnings);
+        assert_eq!((text.contains("%_Gs"), text.contains("%AI3_BeginPattern")), (live, live), "{max}");
+        assert!(crate::import::objects_read(&out.bytes).unwrap() <= max, "{max}");
+        let opened = crate::import(&out.bytes).unwrap();
+        assert_eq!(crate::ai_graph::sample::graphs(&opened.document).len(), usize::from(live), "{max}");
+        let paths = |d: &Document| {
+            let mut count = 0;
+            d.walk(|n| count += usize::from(matches!(n.kind, NodeKind::Path { .. })));
+            count
+        };
+        assert_eq!(paths(&opened.document), paths(&doc), "{max}: the graph's art is kept");
+    }
+}
+
+/// The empty stroke of a series whose copies of its marker design no line joins is not left out: the file
+/// opens with it.
+#[test]
+fn an_empty_line_between_marker_designs_is_kept() {
+    use crate::ai_graph::sample;
+    let (_, mut doc) = sample::kept().into_iter().find(|(what, _)| *what == "markers").unwrap();
+    let graph = Arc::make_mut(&mut Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap()[0]);
+    for series in graph.children_mut().unwrap().iter_mut().filter(|c| c.extras().series_index.is_some()) {
+        Arc::make_mut(series).children_mut().unwrap().retain(|c| matches!(c.kind, NodeKind::Group { .. }));
+    }
+    // East has values next to one another, and West has none.
+    let written = vec![vectorcraft_doc::SeriesPaint { stroke: Some(Paint::None), ..Default::default() }, Default::default()];
+    if let Some(spec) = graph.extras_mut().graph.as_mut() {
+        spec.connect_points = true;
+        spec.series_paints = written.clone();
+    }
+    let out = write(&doc);
+    assert!(!out.warnings.iter().any(|w| w == SERIES_PAINT || w == GRAPHS), "{:?}", out.warnings);
+    let read = sample::graphs(&crate::import(&out.bytes).unwrap().document);
+    assert_eq!(read[0].0.series_paints, written);
+}
+
+/// A graph written as its art, because a string of its design's definition would be too long, takes none
+/// of the copies a file's graphs may draw: a graph after it is still written live.
+#[test]
+fn a_graph_written_as_its_art_takes_no_copies() {
+    let out = write(&crate::ai_graph::sample::refused_before_a_kept_graph());
+    assert_eq!(String::from_utf8_lossy(&out.bytes).matches("%_Gs").count(), 1, "{:?}", out.warnings);
 }
 
 /// A graph inside a group is written with its records too, and opens on its own group.
@@ -4126,9 +4285,17 @@ fn review6_baked_frame_preserves_lock() {
 #[test]
 fn a_pattern_of_too_many_tiles_is_written_as_one_color() {
     let tiled = Paint::Pattern { pattern: "Dots".into(), xf: Affine::scale(1e-3) };
-    for (fill, stroke) in [(tiled.clone(), Paint::None), (Paint::None, tiled)] {
+    // The brush isn't in the document, so its stroke is a plain red line.
+    let cases = [(tiled.clone(), Paint::None, None), (Paint::None, tiled.clone(), None), (tiled, Paint::None, Some("Missing"))];
+    for (fill, stroke, brush) in cases {
         let mut doc = Document::new(200.0, 100.0);
-        let dot = shape(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), red(), Paint::None);
+        let (inside, line) = if brush.is_some() { (Paint::None, red()) } else { (red(), Paint::None) };
+        let mut dot = shape(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), inside, line);
+        dot.appearance.items.iter_mut().for_each(|i| {
+            if let vectorcraft_doc::AppearanceItem::Stroke(s) = i {
+                s.brush = brush.map(Into::into);
+            }
+        });
         doc.patterns.push(vectorcraft_doc::PatternDef::new("Dots", vec![Arc::new(dot)]));
         let n = shape(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), fill, stroke);
         doc.insert(doc.default_layer(), 0, n).unwrap();

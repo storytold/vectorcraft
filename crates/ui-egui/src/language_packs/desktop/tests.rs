@@ -232,7 +232,8 @@ fn the_page_installs_and_removes_a_pack_on_the_persons_click() {
     crate::prefs_dialog::open(&mut a, Some("language packs"));
     let tree = settled(&mut a);
     assert!(has(&tree, "Konkani (कोंकणी)"), "the pack is listed by name: {:?}", labels(&tree));
-    assert!(has(&tree, "Spelling and hyphenation"), "with what it provides");
+    let row = labels(&tree).into_iter().find(|l| l.contains("· MIT")).expect("the pack's details");
+    assert!(row.contains("Spelling") && !row.contains("yphenation"), "Konkani type doesn't read the pack's hyphenation patterns: {row}");
     assert!(has(&tree, "Downloading is off"), "and says downloading is off");
     let install = spot(&tree, "Install").expect("an Install button");
     click(&mut a, install);
@@ -311,6 +312,24 @@ fn immediate_pack_errors_reach_the_status_bar() {
     assert!(a.ui.status.contains("Couldn't remove") && a.ui.status.contains(remove_error), "{}", a.ui.status);
 }
 
+/// The warning that the selected characters must be selected again stays in the status bar beside the message
+/// about the pack, whether the command's reply has it or the window showed it before the install was announced.
+#[test]
+fn a_packs_message_keeps_the_warning_to_select_again() {
+    let mut a = app();
+    let both = |a: &VectorcraftApp| a.ui.status.contains("is installed") && a.ui.status.contains("Select them again.");
+    announce_end(&mut a, "kok", None, Some(FONT_REFLOW_SELECTION_WARNING));
+    assert!(both(&a), "from the reply: {}", a.ui.status);
+    a.status(FONT_REFLOW_SELECTION_WARNING);
+    announce_end(&mut a, "kok", None, None);
+    assert!(both(&a), "shown before: {}", a.ui.status);
+    announce_end(&mut a, "sv", None, None);
+    assert!(both(&a) && a.ui.status.contains("Swedish"), "a second install ended: {}", a.ui.status);
+    a.status("Saved");
+    announce_end(&mut a, "kok", None, None);
+    assert!(a.ui.status.ends_with("is installed."), "no warning: {}", a.ui.status);
+}
+
 #[test]
 fn a_deferred_install_schedules_its_completion_frame() {
     if !crate::testing::in_own_process("language_packs::desktop::tests::a_deferred_install_schedules_its_completion_frame") {
@@ -362,13 +381,46 @@ fn the_bar_gets_the_pack_for_the_documents_language() {
     let mut a = app();
     konkani_document(&mut a);
     let tree = settled(&mut a);
-    assert!(has(&tree, "Konkani spelling and hyphenation need a Language pack."), "{:?}", labels(&tree));
+    assert!(has(&tree, "Konkani spelling needs a Language pack."), "{:?}", labels(&tree));
     let get = spot(&tree, "Get Language Pack").expect("the bar's button");
     click(&mut a, get);
     let tree = settled(&mut a);
     assert!(fake.downloads(), "the person's click turned downloading on");
     assert_eq!(installed(), ["kok"], "the list came, then the pack");
-    assert!(!has(&tree, "need a Language pack"), "the bar is gone once the language spells: {:?}", labels(&tree));
+    assert!(!has(&tree, "needs a Language pack"), "the bar is gone once the language spells: {:?}", labels(&tree));
+}
+
+/// The bar names hyphenation only where the engine says that it needs the pack too. Which languages those are depends
+/// on the patterns in the build, so the test sets the engine's answer.
+#[test]
+fn the_bar_names_hyphenation_only_where_it_needs_the_pack() {
+    if !crate::testing::in_own_process("language_packs::desktop::tests::the_bar_names_hyphenation_only_where_it_needs_the_pack") {
+        return;
+    }
+    let _none = NoBackend;
+    let _fake = Fake::new("bar-words", true);
+    let mut a = app();
+    konkani_document(&mut a);
+    let tree = settled(&mut a);
+    assert!(has(&tree, "spelling needs a Language pack."), "{:?}", labels(&tree));
+    assert!(!has(&tree, "yphenation need"), "{:?}", labels(&tree));
+    let (_, _, offers) = a.language_packs.missing.as_mut().expect("what the bar offers");
+    offers[0].hyphenation = true;
+    let tree = frame(&mut a, vec![]);
+    assert!(has(&tree, "spelling and hyphenation need a Language pack."), "{:?}", labels(&tree));
+}
+
+/// The list says a pack hyphenates only when it has patterns and its language reads them.
+#[test]
+fn a_pack_row_names_hyphenation_only_where_type_gets_it() {
+    let pack = |locale: &str, hyphenation| Pack { locale: locale.into(), hyphenation, ..konkani() };
+    for locale in ["de", "sv", "tr"] {
+        assert_eq!(provides(&pack(locale, true)), "Spelling and hyphenation", "{locale}");
+        assert_eq!(provides(&pack(locale, false)), "Spelling", "{locale}");
+    }
+    for locale in ["hi", "nl"] {
+        assert_eq!(provides(&pack(locale, true)), "Spelling", "{locale}");
+    }
 }
 
 #[test]
@@ -384,9 +436,9 @@ fn closing_the_bar_hides_it_for_that_document() {
     assert!(spot_starting(&tree, "Install (").is_some(), "the bar offers the pack with its size: {:?}", labels(&tree));
     let close = ["Dismiss", "Close"].iter().find_map(|l| spot(&tree, l)).unwrap_or_else(|| panic!("the bar's close button: {:?}", labels(&tree)));
     click(&mut a, close);
-    assert!(!has(&settled(&mut a), "need a Language pack"), "closed for this document");
+    assert!(!has(&settled(&mut a), "needs a Language pack"), "closed for this document");
     konkani_document(&mut a);
-    assert!(has(&settled(&mut a), "need a Language pack"), "another document in the language offers it again");
+    assert!(has(&settled(&mut a), "needs a Language pack"), "another document in the language offers it again");
     assert!(installed().is_empty(), "nothing installed without a click");
 }
 

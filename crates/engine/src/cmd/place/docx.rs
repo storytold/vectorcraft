@@ -49,10 +49,11 @@
 //!   boxes, and their automatic marks are text, at the reference and in the note.
 //! - Headers and footers ([`headers`]): the text of each one that a section's pages show is placed
 //!   once, after the notes, and a page number in it is the result its field holds.
+//! - Symbol characters (`w:sym`, [`symbols`]): each one is its character in the font it names.
 //!
 //! Hidden text (`w:vanish`), deleted text, table rows and cells, and field instructions, with the
 //! pictures and text boxes anchored in them and the notes referred to only in them, hidden shapes,
-//! the shapes themselves, charts, objects without a preview picture, symbol characters (`w:sym`),
+//! the shapes themselves, charts, objects without a preview picture, symbols that can't be read,
 //! comments and their references are left out, and so are headers and footers that no page shows and
 //! the page background ([`background`]), with a warning. A package with more than [`MAX_FILES`]
 //! files, an XML part that unpacks to more than [`MAX_PART`] bytes or nests elements more than
@@ -87,6 +88,7 @@ mod merged;
 mod notes;
 pub(super) mod pictures;
 mod shape_text;
+mod symbols;
 
 /// Word documents as `file.place` reports them (not a format `document.open` reads).
 pub(super) const FORMAT: fileio::Format = fileio::Format {
@@ -194,6 +196,7 @@ fn import_within(bytes: &[u8], limits: pictures::Limits, cmd: &str) -> Result<(S
         r.theme_fonts(doc);
         theme_drawings = Some(doc);
     }
+    r.symbols = symbols::Symbols::new(&zip, &main, cmd);
     // Read before the styles, which name its lists. A document whose numbering part can't be read
     // is placed without its lists.
     let lists = "list numbers, bullets and list indents";
@@ -215,8 +218,10 @@ fn import_within(bytes: &[u8], limits: pictures::Limits, cmd: &str) -> Result<(S
     let mut headers_placed = false;
     let body = child(&doc, "body");
     let mut room = Room::after(&zip, &main, MAX_PART);
-    // The styles tell which references are in hidden text.
-    notes = notes::read(&zip, &main, body.map(|body| r.refers(body)).unwrap_or_default(), &mut room, cmd);
+    // The styles tell which references are in hidden text. The text's pictures, which can tell which
+    // text boxes are placed, share their limits with those of the theme and the picture bullets.
+    let alone = !theme_drawings.into_iter().chain(numbering_drawings).any(pictures::shown_in_other_parts);
+    notes = notes::read(&zip, &main, body.map(|body| r.refers(body, alone)).unwrap_or_default(), &mut room, cmd);
     headers = headers::read(&zip, (&main, &doc), &r.pictures, &mut room, cmd);
     let background = background::warning(&zip, (&main, &doc), &mut room, cmd);
     // The pictures of the theme and the picture bullets take what the text leaves.
@@ -239,7 +244,7 @@ fn import_within(bytes: &[u8], limits: pictures::Limits, cmd: &str) -> Result<(S
     let boxes = r.boxes_placed.then(|| "the Word document's text boxes were placed after its text".to_string());
     let after = r.notes.warnings().into_iter().chain(headers.warnings(headers_placed));
     let changed = r.lists.warnings().into_iter().chain(boxes).chain(after).chain(r.pictures.warnings());
-    let warnings = missing.into_iter().chain(unread).chain(changed).chain(background).collect();
+    let warnings = missing.into_iter().chain(unread).chain(changed).chain(r.symbols.warnings()).chain(background).collect();
     Ok((r.finish(cmd)?, warnings))
 }
 
@@ -681,6 +686,7 @@ struct Reader<'a> {
     lists: lists::Lists,
     pictures: pictures::Drawings<'a>,
     notes: notes::Notes<'a>,
+    symbols: symbols::Symbols<'a>,
     default_run: RunProps,
     default_para: ParaProps,
     /// The default paragraph style's id.
@@ -944,7 +950,7 @@ impl<'a> Reader<'a> {
                 let joined = self.joined.take();
                 if joined.is_some() {
                     self.flush();
-                    self.marker(true);
+                    self.marker(None);
                 }
                 self.tables -= 1;
                 let end = self.pending.take().or(joined);
@@ -1031,7 +1037,7 @@ impl<'a> Reader<'a> {
         // paragraph mark joins the paragraph to the next.
         if !mark.hidden {
             self.flush();
-            self.marker(true);
+            self.marker(None);
             self.pending = Some((self.para, mark));
         } else {
             self.joined = Some((self.para, mark));
@@ -1043,17 +1049,36 @@ impl<'a> Reader<'a> {
         !self.cell_tab && self.spans.last().is_some_and(|(s, _)| !s.ends_with('\n'))
     }
 
+    /// The first character of the line being written and its font's number; None before its text.
+    fn line_start(&self) -> Option<(char, Option<usize>)> {
+        let mut start = None;
+        for (s, chars) in self.spans.iter().rev() {
+            let line = s.rsplit('\n').next().unwrap_or_default();
+            start = line.chars().next().map(|c| (c, chars.font)).or(start);
+            if line.len() < s.len() {
+                break;
+            }
+        }
+        start
+    }
+
+    /// Is font number `font` a symbol font that lists know?
+    fn symbol_font(&self, font: usize) -> bool {
+        self.fonts.get(font).is_some_and(|f| lists::symbol_font(f).is_some())
+    }
+
     /// Places the marker of the paragraph being read, if it is in a list and its marker isn't
-    /// placed yet, before its first character (`empty`: at the end of a paragraph without text). A
-    /// marker that would be text in the middle of a line, after a hidden paragraph mark, is left out.
-    fn marker(&mut self, empty: bool) {
+    /// placed yet, before its first character, which `first` gives with its font's number (None: at
+    /// the end of a paragraph without text). A marker that would be text in the middle of a line, after
+    /// a hidden paragraph mark, is left out.
+    fn marker(&mut self, first: Option<(char, Option<usize>)>) {
         let Some((num, level)) = self.numbered.take() else { return };
         let Some(mut m) = self.lists.marker(num, level, self.mark.font, &self.fonts) else { return };
         let in_table = self.tables > 0;
         self.marked = true;
         let mut picture = None;
         if let Some((bullet, characters)) = m.picture {
-            if self.in_line() || (empty && !in_table) {
+            if self.in_line() || (first.is_none() && !in_table) {
                 // The marker isn't placed, and no list draws one like it.
                 m.list = None;
             } else {
@@ -1080,9 +1105,15 @@ impl<'a> Reader<'a> {
         // A paragraph with a marker is left to right unless it says otherwise, whatever script its
         // text starts in, so that its marker is on that side.
         let direction = self.para.rtl.or(Some(false));
-        if !in_table && m.list.is_some() {
+        // A list draws its number in the font of the line's first character, which is in the paragraph
+        // before after a hidden paragraph mark. A symbol font has other characters in place of digits
+        // and letters, so the number is text, unless it is in that font anyway.
+        let own = m.run.font.or(self.mark.font);
+        let mut symbol = || self.line_start().or(first).is_some_and(|(c, font)| !self.same_font(font, own) && self.in_symbol_font(c, font));
+        let list = m.list.filter(|l| !in_table && (l.number.is_none() || !symbol()));
+        if list.is_some() {
             self.para.rtl = direction;
-            self.para.list = m.list;
+            self.para.list = list;
             self.para.right_marker = m.right;
             return;
         }
@@ -1094,7 +1125,7 @@ impl<'a> Reader<'a> {
             return;
         }
         if !in_table {
-            if empty {
+            if first.is_none() {
                 return;
             }
             self.para.rtl = direction;
@@ -1113,8 +1144,7 @@ impl<'a> Reader<'a> {
         }
         let mut chars = self.mark;
         if m.not_in_mark_font {
-            let symbol = |i: &usize| self.fonts.get(*i).is_some_and(|f| lists::symbol_font(f).is_some());
-            chars.font = self.base.font.filter(|i| !symbol(i));
+            chars.font = self.base.font.filter(|&f| !self.symbol_font(f));
         }
         chars.apply(&m.run, false);
         // The marker isn't underlined or hidden like the paragraph's mark.
@@ -1123,7 +1153,7 @@ impl<'a> Reader<'a> {
             self.push('\t', chars);
         }
         let suffix = match m.suffix {
-            _ if empty => "",
+            _ if first.is_none() => "",
             "\t" if spaced => " ",
             s => s,
         };
@@ -1181,6 +1211,7 @@ impl<'a> Reader<'a> {
                 Some("tab" | "ptab") => self.put('\t', chars),
                 Some("noBreakHyphen") => self.put('\u{2011}', chars),
                 Some("softHyphen") => self.put('\u{AD}', chars),
+                Some("sym") => self.symbol(c, chars),
                 Some("br") if matches!(attr(c, "type"), None | Some("textWrapping")) => self.line_break(chars),
                 Some("cr") => self.line_break(chars),
                 Some("fldChar") => self.field_character(c),
@@ -1367,7 +1398,7 @@ impl<'a> Reader<'a> {
             return;
         }
         self.flush();
-        self.marker(false);
+        self.marker(Some((c, chars.font)));
         if std::mem::take(&mut self.cell_tab) {
             self.push('\t', Chars { picture: None, ..chars });
         }

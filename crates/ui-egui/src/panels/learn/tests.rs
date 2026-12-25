@@ -538,6 +538,15 @@ fn learn_tab_skill_and_back_move_the_view() {
     assert!(shown(&app), "learn.back shows the panel");
 }
 
+/// In a panel too narrow for both tabs, the More tabs menu lists the Skills tab by name and opens it.
+#[test]
+fn the_more_tabs_menu_opens_the_skills_tab() {
+    let mut panel = crate::tests::panel_harness::Panel::new(app(), show);
+    assert_eq!(panel.app().ui.learn.tab, Tab::ForYou);
+    panel.pick_hidden_tab("Skills");
+    assert_eq!(panel.app().ui.learn.tab, Tab::Skills);
+}
+
 /// `learn.tab` and `learn.skill` reject a missing, mistyped or unknown value and change nothing.
 #[test]
 fn learn_tab_and_learn_skill_reject_a_missing_or_unknown_value() {

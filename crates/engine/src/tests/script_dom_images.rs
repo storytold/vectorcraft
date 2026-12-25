@@ -431,7 +431,7 @@ fn create_from_file_refuses_a_container_that_takes_no_groups() {
     let (doc, steps) = (s.active().unwrap().doc.clone(), undo_steps(&s));
     for (collection, message) in [
         ("d.layers[0].groupItems", "the layer or group is hidden or locked"),
-        ("d.layers[1].groupItems[0].groupItems", "a Live Paint group, which takes paths only"),
+        ("d.layers[1].groupItems[0].groupItems", "a Live Paint group, which takes paths with Live Paint › Merge"),
     ] {
         let out = log(
             &mut s,
@@ -1510,6 +1510,111 @@ fn a_placed_items_file_binds_the_exact_id_of_the_image_placed() {
     let imgs = images(&s);
     assert_eq!(imgs.len(), 1, "{imgs:?}");
     assert_eq!(imgs[0].0, NodeId(big));
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// The `placedItems` and `rasterItems` of a layer and of a group list the images directly in them.
+/// An item from their `placedItems.add()` goes on top of their contents when it gets its `file`,
+/// and the current layer stays the same.
+#[test]
+fn a_layers_and_a_groups_placed_and_raster_items_are_the_images_directly_in_them() {
+    let base = folder("scoped-lists");
+    let (a, b) = (base.join("main/a.png"), base.join("main/b.png"));
+    std::fs::write(&a, gray_png(4, 4)).unwrap();
+    std::fs::write(&b, gray_png(6, 6)).unwrap();
+    let mut s = session();
+    let out = log(
+        &mut s,
+        &base,
+        &format!(
+            "var d = app.activeDocument, L = d.layers[0], g = L.groupItems.add(); L.pathItems.rectangle(100, 10, 20, 20);\
+             var top = d.layers.add(); top.name = 'Top';\
+             var p = L.placedItems.add(); vc.log(L.placedItems.length); p.file = new File('{}'); p.name = 'a';\
+             var q = g.placedItems.add(); q.file = new File('{}');\
+             vc.log([L.placedItems.length, g.placedItems.length, top.placedItems.length, d.placedItems.length]);\
+             vc.log([L.pageItems[0] === p, g.pageItems[0] === q, p.parent.typename, q.parent.typename, d.activeLayer.name]);\
+             var P = L.placedItems; vc.log([P.typename, P.parent.typename, g.placedItems.parent.typename]);\
+             vc.log([P[0] === p, P[1] === undefined, P.index(0) === p, P.getByName('a') === p, P['a'] === p, 'b' in P]);\
+             q.embed(); vc.log([g.placedItems.length, g.rasterItems.length, L.rasterItems.length, d.rasterItems.length]);\
+             vc.log([g.rasterItems.typename, g.rasterItems[0].typename, g.rasterItems.parent.typename]);\
+             P.removeAll(); vc.log([L.placedItems.length, g.rasterItems.length, L.pageItems.length]);\
+             g.rasterItems.removeAll(); vc.log([d.rasterItems.length, g.pageItems.length, L.pageItems.length]);",
+            js_path(&a),
+            js_path(&b)
+        ),
+    );
+    assert_eq!(out[..2], [json!(0), json!([1, 1, 0, 2])]);
+    assert_eq!(out[2], json!([true, true, "Layer", "GroupItem", "Top"]));
+    assert_eq!(out[3], json!(["PlacedItems", "Layer", "GroupItem"]));
+    assert_eq!(out[4], json!([true, true, true, true, true, false]));
+    assert_eq!(out[5..7], [json!([0, 1, 0, 1]), json!(["RasterItems", "RasterItem", "GroupItem"])]);
+    // The layer keeps the rectangle and the group, and the group stays when it is empty.
+    assert_eq!(out[7..], [json!([0, 1, 2]), json!([0, 0, 2])]);
+    assert!(images(&s).is_empty());
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// A PSD file with a clipping path, placed through a layer's and a group's `placedItems.add()`,
+/// goes in as its whole clip group: the path still clips the image, and nothing is left elsewhere.
+#[test]
+fn a_clipped_file_placed_in_a_layer_or_group_keeps_its_clipping_path() {
+    let base = folder("scoped-clipped");
+    let psd = base.join("main/cut.psd");
+    std::fs::write(&psd, crate::cmd::fileio::tests_psdread::clipped_psd()).unwrap();
+    let mut s = session();
+    let out = log(
+        &mut s,
+        &base,
+        &format!(
+            "var d = app.activeDocument, f = new File('{}'), L = d.layers[0], g = L.groupItems.add(), top = d.layers.add();\
+             var p = g.placedItems.add(); p.file = f; var q = L.placedItems.add(); q.file = f;\
+             vc.log([p.parent === g.pageItems[0], p.parent.clipped, p.parent.pageItems.length]);\
+             vc.log([q.parent === L.pageItems[0], q.parent.clipped, q.parent.pageItems.length]);\
+             vc.log([g.pageItems.length, L.pageItems.length, top.pageItems.length, d.placedItems.length]);",
+            js_path(&psd)
+        ),
+    );
+    assert_eq!(out, [json!([true, true, 2]), json!([true, true, 2]), json!([1, 2, 0, 2])]);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// An item from a layer's `placedItems.add()` places nothing while the layer is locked or hidden
+/// or once it is deleted, nor for a file that is no image; it can take its file once the layer is
+/// shown and unlocked.
+#[test]
+fn a_layers_placed_item_is_placed_only_while_the_layer_takes_art() {
+    let base = folder("scoped-refused");
+    let (png, notes) = (base.join("main/a.png"), base.join("main/notes.txt"));
+    std::fs::write(&png, gray_png(4, 4)).unwrap();
+    std::fs::write(&notes, "hello").unwrap();
+    let mut s = session();
+    let out = log(
+        &mut s,
+        &base,
+        &format!(
+            "var d = app.activeDocument, f = new File('{}'), first = d.layers[0], l = d.layers.add(), m = [];\
+             d.activeLayer = first; first.name = 'First'; var p = l.placedItems.add(), q = l.placedItems.add();\
+             l.locked = true; try {{ p.file = f; }} catch (e) {{ m.push(e.message); }}\
+             try {{ l.placedItems.add(); }} catch (e) {{ m.push(e.message); }}\
+             l.locked = false; l.visible = false; try {{ p.file = f; }} catch (e) {{ m.push(e.message); }}\
+             l.visible = true; vc.log(m); vc.log(d.placedItems.length); m = '';\
+             try {{ p.file = new File('{}'); }} catch (e) {{ m = e.message; }} vc.log([m !== '', d.pageItems.length, d.activeLayer.name]);\
+             p.file = f; vc.log([l.placedItems.length, first.placedItems.length, d.activeLayer.name]);\
+             l.remove(); m = ''; try {{ q.file = f; }} catch (e) {{ m = e.message; }} vc.log(m); vc.log(d.placedItems.length);\
+             var g = first.groupItems.add(), t = g.placedItems.add(); g.name = 'Image Trace';\
+             try {{ t.file = f; }} catch (e) {{ m = e.message; }} \
+             vc.log([m.indexOf('Only Image Trace can make a tracing') >= 0, g.typename, g.pageItems.length]);",
+            js_path(&png),
+            js_path(&notes)
+        ),
+    );
+    let says = "the layer or group is hidden or locked";
+    assert_eq!(out[..2], [json!([says, says, says]), json!(0)]);
+    assert_eq!(out[2..4], [json!([true, 0, "First"]), json!([1, 0, "First"])]);
+    assert_eq!(out[4..6], [json!("Stale page item"), json!(0)]);
+    // An image first in a group named as a tracing would make the group one.
+    assert_eq!(out[6..], [json!([true, "GroupItem", 0])]);
+    assert!(images(&s).is_empty());
     let _ = std::fs::remove_dir_all(base);
 }
 

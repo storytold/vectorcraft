@@ -20,6 +20,7 @@
 mod blues;
 pub mod generic;
 pub mod icc;
+mod ink_table;
 pub mod installed;
 pub mod lab;
 pub mod measured;
@@ -34,6 +35,8 @@ use sha2::{Digest, Sha256};
 
 pub use generic::GenericCmyk;
 pub use icc::IccProfile;
+pub(crate) use ink_table::{display_inks, inks};
+pub use ink_table::{with_ink_table, without_ink_table};
 pub use lab::{Lab, delta_e76, delta_e2000};
 pub use no_black::NoBlackTable;
 

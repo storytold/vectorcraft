@@ -226,11 +226,11 @@ pub(super) fn read(zip: &Archive, (main, doc): (&str, &El), drawings: &Drawings,
     out
 }
 
-/// Does the header or footer `doc` have text or a picture?
+/// Does the header or footer `doc` have text, a symbol character or a picture?
 fn holds_something(doc: &El) -> bool {
     doc.descendants().any(|n| match local(n) {
         Some("t") => !n.text().trim().is_empty(),
-        Some("drawing" | "pict" | "object") => true,
+        Some("sym" | "drawing" | "pict" | "object") => true,
         _ => false,
     })
 }

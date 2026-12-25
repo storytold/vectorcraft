@@ -10,14 +10,17 @@
 //!
 //! Each run hyphenates in its own language ([`vectorcraft_doc::CharStyle::language`]). English
 //! uses the rules above; eleven Indian languages and French, Spanish, Dutch, Danish and Finnish use
-//! bundled hyph-utf8 patterns; German, Polish, Portuguese, Italian, Bulgarian, Turkish and Russian
-//! use craft-proof's patterns and rules (German, Polish, Portuguese and Italian only in builds that
-//! embed their patterns). Other languages only break at user exceptions. Breaks in every language
-//! but English preserve Unicode grapheme boundaries.
+//! bundled hyph-utf8 patterns. Any other language uses the break points of its installed Language
+//! pack. Without them, German, Polish, Portuguese, Italian, Bulgarian, Turkish and Russian use
+//! craft-proof's patterns and rules (German, Polish, Portuguese and Italian only in builds that
+//! embed their patterns), and the rest only break at user exceptions. Breaks in every language but
+//! English preserve Unicode grapheme boundaries.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
+use craft_proof::ProofLang;
 use vectorcraft_doc::HyphenationOptions;
 
 mod bundled;
@@ -28,26 +31,36 @@ mod proof;
 pub(crate) enum Language {
     None,
     English,
+    /// One of [`indic::TAGS`].
     Indic(u8),
     /// One of [`bundled::TAGS`].
     Bundled(u8),
-    /// One of [`proof::TAGS`].
-    Proof(u8),
+    /// Any other language ([`proof`]).
+    Proof(ProofLang),
 }
 
 impl Language {
-    /// Select rules by the primary BCP 47 subtag; absent tags retain the English default.
+    /// Select rules by the language tag, with `-` or `_` between its subtags; absent tags retain
+    /// the English default. A region or script in the tag selects the Language pack, not the
+    /// bundled rules.
     pub(crate) fn from_tag(tag: Option<&str>) -> Self {
-        let primary = tag.unwrap_or("en").split('-').next().unwrap_or_default();
+        let tag = tag.unwrap_or("en");
+        let primary = tag.split(['-', '_']).next().unwrap_or_default();
         let index = |tags: &[&str]| tags.iter().position(|t| primary.eq_ignore_ascii_case(t)).and_then(|i| u8::try_from(i).ok());
         if primary.eq_ignore_ascii_case("en") {
-            Self::English
-        } else if let Some(i) = index(&indic::TAGS) {
-            Self::Indic(i)
-        } else if let Some(i) = index(&bundled::TAGS) {
-            Self::Bundled(i)
-        } else {
-            index(&proof::TAGS).map_or(Self::None, Self::Proof)
+            return Self::English;
+        }
+        if let Some(i) = index(&indic::TAGS) {
+            return Self::Indic(i);
+        }
+        if let Some(i) = index(&bundled::TAGS) {
+            return Self::Bundled(i);
+        }
+        match ProofLang::from_tag(Some(tag)) {
+            // A tag that is no language, and an empty one, which craft-proof reads as English.
+            ProofLang::Other => Self::None,
+            lang if lang.is_english() => Self::None,
+            lang => Self::Proof(proof::regional(lang, tag)),
         }
     }
 }
@@ -118,15 +131,26 @@ pub fn set_hyphenation_exceptions(source: &str) {
     #[cfg(any(test, feature = "test-fonts"))]
     let _change = crate::test_fonts::font_change();
     *store() = list;
-    EXCEPTIONS_SET.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    CHANGES.fetch_add(1, Ordering::Relaxed);
 }
 
-/// How many times [`set_hyphenation_exceptions`] has run.
-static EXCEPTIONS_SET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Runs `change`, which makes craft-proof read other Language packs, and has type laid out again
+/// with their break points: [`crate::layout_inputs`] changes. With the `test-fonts` feature, the
+/// change waits while another thread holds `test_fonts::steady_fonts`.
+pub fn change_language_packs(change: impl FnOnce()) {
+    #[cfg(any(test, feature = "test-fonts"))]
+    let _change = crate::test_fonts::font_change();
+    change();
+    CHANGES.fetch_add(1, Ordering::Relaxed);
+}
 
-/// A number that changes whenever [`set_hyphenation_exceptions`] runs.
-pub(crate) fn exceptions_generation() -> u64 {
-    EXCEPTIONS_SET.load(std::sync::atomic::Ordering::Relaxed)
+/// How many times [`set_hyphenation_exceptions`] and [`change_language_packs`] have run.
+static CHANGES: AtomicU64 = AtomicU64::new(0);
+
+/// A number that changes whenever the hyphenation exceptions are set
+/// ([`set_hyphenation_exceptions`]) or the Language packs change ([`change_language_packs`]).
+pub(crate) fn generation() -> u64 {
+    CHANGES.load(Ordering::Relaxed)
 }
 
 /// The last string passed to [`set_hyphenation_exceptions`] (empty when none).
@@ -214,19 +238,32 @@ fn onset_pair(a: char, b: char) -> bool {
     )
 }
 
+/// Whether text in `language` (as in [`language_has_patterns`]) breaks at the hyphenation patterns
+/// of an installed Language pack. In a language where this is false (English, those with patterns
+/// bundled here, and the others broken between aksharas), a pack adds no break points.
+pub fn language_reads_pack_patterns(language: Option<&str>) -> bool {
+    matches!(Language::from_tag(language), Language::Proof(lang) if proof::reads_pack_patterns(lang))
+}
+
+/// Whether the Language pack for `language` is known to have hyphenation patterns before the pack
+/// index says so: German, Polish, Portuguese and Italian.
+pub fn language_pack_has_patterns(language: Option<&str>) -> bool {
+    matches!(Language::from_tag(language), Language::Proof(lang) if proof::is_pattern_language(lang))
+}
+
 /// Whether text in `language` (a [`vectorcraft_doc::CharStyle::language`]: a BCP 47 tag, `None` for
-/// the default, English: USA) has break points of its own.
+/// the default, English: USA) has break points without a Language pack.
 pub fn language_has_patterns(language: Option<&str>) -> bool {
     match Language::from_tag(language) {
         Language::None => false,
-        Language::Proof(index) => proof::available(usize::from(index)),
+        Language::Proof(lang) => proof::available(lang),
         Language::English | Language::Indic(_) | Language::Bundled(_) => true,
     }
 }
 
-/// Language-specific break points as character indices. Points and exceptions in a language with
-/// patterns or rules of its own are filtered to whole graphemes; the paragraph's length options
-/// count Unicode characters.
+/// Language-specific break points as character indices. In every language but English, points and
+/// exceptions are filtered to whole graphemes; the paragraph's length options count Unicode
+/// characters.
 pub fn hyphen_points_for_language(word: &str, opts: &HyphenationOptions, language: Option<&str>) -> Vec<usize> {
     points_for(word, opts, Language::from_tag(language))
 }
@@ -330,7 +367,7 @@ fn language_points(word: &str, opts: &HyphenationOptions, language: Language) ->
     let own = match language {
         Language::Indic(index) => Some(indic::points(word, usize::from(index))),
         Language::Bundled(index) => Some(bundled::points(word, usize::from(index))),
-        Language::Proof(index) => Some(proof::points(word, usize::from(index))),
+        Language::Proof(lang) => Some(proof::points(word, lang)),
         Language::None | Language::English => None,
     };
     if let Some(mut points) = own {
@@ -725,6 +762,50 @@ mod tests {
         with_exceptions("किकिकिकि", || {
             assert!(hyphen_points_for_language("किकिकिकि", &opts, Some("hi")).is_empty());
         });
+    }
+
+    /// Every language takes break points from an installed pack's patterns but English, the
+    /// languages with patterns bundled here and the others that break between aksharas. Before the
+    /// index is read, only four languages' packs are known to have patterns.
+    #[test]
+    fn a_language_without_bundled_patterns_or_akshara_rules_reads_a_packs_patterns() {
+        for tag in ["de", "de-CH", "PL-pl", "pt", "pt-PT", "pt_BR", "it"] {
+            assert!(language_reads_pack_patterns(Some(tag)), "{tag}");
+            assert!(language_pack_has_patterns(Some(tag)), "{tag}");
+        }
+        for tag in ["bg", "tr-TR", "ru", "sv", "ca-ES", "sr-Latn", "uk", "ar", "ks", "sa-Latn"] {
+            assert!(language_reads_pack_patterns(Some(tag)), "{tag}");
+            assert!(!language_pack_has_patterns(Some(tag)), "{tag}");
+        }
+        for tag in [None, Some("en-US"), Some("en_GB"), Some("hi"), Some("bn-IN"), Some("x-none"), Some("")] {
+            assert!(!language_reads_pack_patterns(tag), "{tag:?}");
+            assert!(!language_pack_has_patterns(tag), "{tag:?}");
+        }
+        // The languages broken between aksharas when written in Devanagari.
+        for tag in ["sa", "ne", "kok", "mai", "bho", "ks-Deva"] {
+            assert!(!language_reads_pack_patterns(Some(tag)), "{tag}");
+            assert!(!language_pack_has_patterns(Some(tag)), "{tag}");
+        }
+        for tag in bundled::TAGS {
+            assert!(!language_reads_pack_patterns(Some(tag)), "{tag}");
+        }
+    }
+
+    /// A tag's subtags may be separated by `_` too.
+    #[test]
+    fn a_tag_with_underscores_selects_its_language() {
+        assert_eq!(hyphen_points_for_language("kardeş", &open(), Some("tr_TR")), vec![3]);
+        assert_eq!(hyphen_points_for_language("किकिकिकि", &open(), Some("hi_IN")), vec![2, 4, 6]);
+        assert_eq!(hyphen_points_for_language("typography", &HyphenationOptions::default(), Some("en_US")), vec![4, 7]);
+    }
+
+    /// A word in capitals stays whole with an apostrophe in it, as it does without one.
+    #[test]
+    fn capitals_with_an_apostrophe_stay_whole() {
+        for word in ["ANKARA'DAN", "ANKARA’DAN"] {
+            assert!(hyphen_points_for_language(word, &open(), Some("tr")).is_empty(), "{word}");
+        }
+        assert_eq!(hyphen_points_for_language("Ankara’dan", &open(), Some("tr")), vec![2, 4]);
     }
 
     /// Sanskrit stays selectable but has no automatic rules until allowlisted patterns exist.

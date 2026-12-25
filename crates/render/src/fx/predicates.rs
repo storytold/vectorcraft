@@ -93,11 +93,12 @@ pub(crate) fn plain_in_outline(n: &Node) -> Option<Node> {
 /// ([`without_own_effects`]). A template layer keeps them. An object that draws in Preview by its
 /// evaluated art, a live object, one with object effects or one with a Pathfinder effect, is left as
 /// it is: evaluating it can bake the effects of its members into the paths it draws, whatever the
-/// layers in it are set to.
+/// layers in it are set to. A group or layer whose own effects only paint around its members
+/// ([`paints_around_members`]) draws those as they are.
 pub(super) fn as_layers_draw(n: &Node) -> std::borrow::Cow<'_, Node> {
     fn plain(n: &Node, mode: crate::placed_document::LayerMode) -> Option<Node> {
         let mode = mode.inside(n).unwrap_or(mode);
-        if !mode.outline && (vectorcraft_doc::live::is_live(n) || has_object_fx(n) || effects::has_pathfinder(n)) {
+        if !mode.outline && !paints_around_members(n) && (vectorcraft_doc::live::is_live(n) || has_object_fx(n) || effects::has_pathfinder(n)) {
             return None;
         }
         let own = if mode.outline { without_own_effects(n) } else { None };
@@ -115,6 +116,19 @@ pub(super) fn as_layers_draw(n: &Node) -> std::borrow::Cow<'_, Node> {
     }
     let drawn = crate::placed_document::LayerMode::now().and_then(|mode| plain(n, mode));
     drawn.map_or(std::borrow::Cow::Borrowed(n), std::borrow::Cow::Owned)
+}
+
+/// Is `n` a group or layer that draws its members as they are, with no effects of its own but raster
+/// effects painted around them, such as a drop shadow? One with a fill or stroke that paints, or with
+/// a geometry, Pathfinder or 3D effect, draws the art that [`effects::evaluate_container`] makes of
+/// its members.
+fn paints_around_members(n: &Node) -> bool {
+    is_container(n)
+        && !n.is_compound_shape()
+        && !effects::has_pathfinder(n)
+        && !effects::has_geometry(&n.appearance.effects)
+        && !has_non_container_art_fx(n)
+        && !n.appearance.items.iter().any(effects::paints)
 }
 
 /// Does this node need the effects path (a path or compound path with visible effects)?
@@ -177,7 +191,11 @@ fn object_fx(n: &Node, containers: bool) -> bool {
 /// Marks, Vector Halftone or copies paint its own, and not when one of those fills and strokes with
 /// raster effects paints through art made from `n` rather than on its path.
 pub fn casts_alone(n: &Node, rows: usize) -> bool {
-    if effects::has_crop_marks(n) || effects::addons::halftone::has_halftone(n) || effects::copies_carry_raster(n) {
+    if effects::has_crop_marks(n)
+        || effects::addons::halftone::has_halftone(n)
+        || effects::copies_carry_raster(n)
+        || effects::solids_may_carry_raster(n)
+    {
         return false;
     }
     let on_path = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && !has_object_fx(n);
@@ -225,9 +243,13 @@ pub(super) fn reads_outside(n: &Node) -> bool {
 }
 
 /// The [`Content::bounds`] of `n`, drawn through its art, under a Rasterize effect: its
-/// [`drawn_bounds`] and the brush art of the objects in it.
+/// [`drawn_bounds`] and the brush art of the objects in it. The image is as large as this box, so
+/// symbol instances are measured as they place their art ([`SymbolBoxes::unmeasured`]). The boxes a
+/// frame culls with ([`SymbolBoxes::quick`]) only estimate a scaled or turned instance, with room for
+/// the miter limit around the strokes in its art.
 pub(super) fn rasterize_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
-    craft_geom::union_opt(drawn_bounds(symbols, n), brush_art_bounds_before_raster(symbols, n))
+    let drawn = drawn_bounds(&symbols.unmeasured(), n);
+    craft_geom::union_opt(drawn, brush_art_bounds_before_raster(symbols, n))
 }
 
 /// `f` with the content moved by (`dx`, `dy`) document units (a shadow's offset), as an exact

@@ -460,7 +460,8 @@ fn a_picture_file_shows_no_fill_and_keeps_its_size() {
 }
 
 /// Object › Rasterize makes its image over what is drawn: a shadow 60 pt below the fill of an open path
-/// makes it taller only while the fill is drawn.
+/// makes it taller only while the fill is drawn. The image has the same room on every side, as far as
+/// the shadow reaches below: 60 pt above and below the 50 pt tall path.
 #[test]
 fn a_rasterized_open_path_has_no_room_for_the_shadow_of_its_undrawn_fill() {
     let height = |on: bool| {
@@ -484,7 +485,7 @@ fn a_rasterized_open_path_has_no_room_for_the_shadow_of_its_undrawn_fill() {
         let [height] = found[..] else { panic!("{} images", found.len()) };
         height
     };
-    assert_eq!((height(true), height(false)), (50, 110));
+    assert_eq!((height(true), height(false)), (50, 60 + 50 + 60));
 }
 
 /// A path in a transparent group stays in a PDF version that flattens transparency.

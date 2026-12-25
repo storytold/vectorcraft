@@ -1630,19 +1630,45 @@ fn unimplemented_tracing_members_are_not_reported() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// `text.createInPath` with `parent` refuses the path below an image in an ordinary group named as a
+/// tracing one: without the path the image would be first, which makes the group a tracing.
 #[test]
-fn new_group_at_the_bottom_of_a_tracing_is_refused() {
-    let base = folder("new-group-bottom");
+fn type_made_from_the_path_below_an_image_leaves_a_group_named_as_a_tracing() {
+    let base = folder("type-from-trace-name");
+    let (mut s, _) = session(&base, false);
+    log(
+        &mut s,
+        &base,
+        "var d = app.activeDocument, r = d.rasterItems[0]; d.selection = [d.pathItems.rectangle(10, 10, 20, 20)];\
+         vc.run('object.group'); var g = d.pageItems[0]; g.name = 'Image Trace'; r.move(g, ElementPlacement.PLACEATBEGINNING);",
+    );
+    let g = top(&s)[0];
+    let before = s.active().unwrap().doc.clone();
+    let path = before.children(Some(g)).unwrap()[0].id;
+    let layer = before.layers[0].id;
+    let params = json!({"path": path.0, "mode": "area", "text": "a", "parent": layer.0});
+    let e = s.execute("text.createInPath", &params).unwrap_err().to_string();
+    assert!(e.contains("Only Image Trace can make a tracing"), "{e}");
+    assert_eq!(s.active().unwrap().doc, before);
+    assert!(traces(&s).is_empty());
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// A tracing draws its contents from its source image, so `object.newGroup` puts no group in it, at
+/// the bottom, above the image or on top.
+#[test]
+fn new_group_in_a_tracing_is_refused() {
+    let base = folder("new-group-tracing");
     let (mut s, id) = session(&base, false);
     let tid = NodeId(s.execute("imageTrace.make", &json!({"id": id.0})).unwrap()["id"].as_u64().unwrap());
-    let steps = undo_steps(&s);
-    let e = s.execute("object.newGroup", &json!({"parent": tid.0, "index": 0})).unwrap_err().to_string();
-    assert!(e.contains("source image"), "{e}");
-    assert_eq!(traces(&s), [tid]);
-    assert_eq!(undo_steps(&s), steps);
-    let g = NodeId(s.execute("object.newGroup", &json!({"parent": tid.0, "index": 1})).unwrap()["id"].as_u64().unwrap());
-    assert_eq!(traces(&s), [tid]);
-    assert_eq!(s.active().unwrap().doc.children(Some(tid)).unwrap()[1].id, g);
+    let (steps, before) = (undo_steps(&s), s.active().unwrap().doc.clone());
+    for p in [json!({"parent": tid.0, "index": 0}), json!({"parent": tid.0, "index": 1}), json!({"parent": tid.0})] {
+        let e = s.execute("object.newGroup", &p).unwrap_err().to_string();
+        assert!(e.contains("is an Image Trace object"), "{p}: {e}");
+        assert_eq!(traces(&s), [tid], "{p}");
+        assert_eq!(s.active().unwrap().doc, before, "{p}");
+        assert_eq!(undo_steps(&s), steps, "{p}");
+    }
     let _ = std::fs::remove_dir_all(base);
 }
 
