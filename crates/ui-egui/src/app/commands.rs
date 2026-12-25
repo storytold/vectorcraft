@@ -14,6 +14,16 @@ fn completed_pathfinder_operation<'a>(id: &'a str, params: &'a Value) -> Option<
     }
 }
 
+/// Whether the completed command `id` is a paste, or a batch that kept its steps and has a paste among them.
+fn pastes(id: &str, params: &Value) -> bool {
+    let paste = |id: &str| id.starts_with("edit.paste");
+    if id == "command.batch" {
+        params["discard"] != true && params["commands"].as_array().into_iter().flatten().filter_map(|step| step["command"].as_str()).any(paste)
+    } else {
+        paste(id)
+    }
+}
+
 /// The warnings and notes of the reply `v` that the status bar shows. `cut.export`
 /// lists its encoding's warnings, which a cut file written once the replace question is answered reports here, and Use
 /// Profile Defaults lists the color profiles and fonts of the profile's file that can't be used. Engine open,
@@ -723,7 +733,7 @@ impl VectorcraftApp {
                         self.ui.view.pixel_preview = true;
                     }
                 }
-                self.clear_command_status(id);
+                self.clear_command_status(id, &params);
                 self.note_applied_font(id, &params, v);
                 if id == "text.replaceFont" {
                     self.update_replace_font_status(&params, v);
@@ -801,10 +811,11 @@ impl VectorcraftApp {
 
     /// Choosing or stepping to a data set clears the status bar before the reply's `warning` appears if no object is
     /// bound to a variable the data set has a value for. A successful Use Profile Defaults run clears the previous
-    /// run's warning or error if the status bar still shows it, and a paste the message of an earlier paste's warnings.
-    fn clear_command_status(&mut self, id: &str) {
+    /// run's warning or error if the status bar still shows it, and a paste, also one in a batch, the message of an
+    /// earlier paste's warnings.
+    fn clear_command_status(&mut self, id: &str, params: &Value) {
         match id {
-            _ if id.starts_with("edit.paste") => {
+            _ if pastes(id, params) => {
                 let left = self.ui.paste_warning.take();
                 io::clear_notes_left(self, left);
             }

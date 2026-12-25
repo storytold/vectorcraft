@@ -19304,7 +19304,8 @@ tab-separated rows with the same number of cells, become a group `Table` of poin
 (default: the first artboard); then any `edit.paste*` command pastes it. What reading an SVG, PDF, EPS, metafile or CAD
 drawing left out or changed is listed in the import's `warnings` and again in those of each `edit.paste*` that pastes it,
 which the desktop app shows in the status bar (the first of several and how many there are, with all of them in the
-message's hover). In the desktop app it stays what Paste takes
+message's hover; a batch that also asks to select characters again after the fonts changed shows them all with that
+request). A later paste without warnings, also in a batch, clears that message. In the desktop app it stays what Paste takes
 until something is copied, in VectorCraft or in another app; on Windows and Linux a copy in another app is noticed when
 it changes the clipboard's text or, with no text on it, which files were copied or else the first format Paste reads,
 and an import made while another app keeps the clipboard from being read counts what the next Paste finds there as

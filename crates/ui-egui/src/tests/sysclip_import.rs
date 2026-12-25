@@ -500,16 +500,17 @@ fn a_picture_that_does_not_arrive_in_time_is_not_a_new_copy() {
 
 /// The status bar shows what reading an SVG another app copied left out, once the paste is done:
 /// one note as it is, and the first of several with their count and all of them in the hover, from a
-/// batch too. The next paste without notes clears the message.
+/// batch too. The next paste without notes, also one in a batch, clears the message, and leaves a
+/// message shown since. A batch that discards its paste clears nothing.
 #[test]
 fn pasting_another_apps_svg_shows_what_reading_it_left_out() {
     let (mut app, board) = app();
-    let svg = SQUARE.replace("#00ff00", "lab(50% 40 60)");
-    copy_elsewhere(&board, vec![(SVG, svg.clone().into_bytes())]);
+    let lab = SQUARE.replace("#00ff00", "lab(50% 40 60)");
+    copy_elsewhere(&board, vec![(SVG, lab.clone().into_bytes())]);
     assert_eq!(paste(&mut app), ["path"]);
     assert!(app.ui.status.starts_with("colors") && app.ui.status.contains("lab(50% 40 60)"), "{}", app.ui.status);
 
-    let svg = svg.replace("<rect", r#"<rect style="stroke:var(--no)""#);
+    let svg = lab.replace("<rect", r#"<rect style="stroke:var(--no)""#);
     copy_elsewhere(&board, vec![(SVG, svg.into_bytes())]);
     assert_eq!(paste(&mut app), ["path"]);
     let (status, notes) = app.ui.status_notes.clone().expect("the notes are kept");
@@ -520,11 +521,29 @@ fn pasting_another_apps_svg_shows_what_reading_it_left_out() {
     }
 
     app.status("");
-    run(&mut app, "command.batch", json!({"commands": [{"command": "edit.pasteInPlace", "params": {}}]}));
+    let batch = json!({"commands": [{"command": "edit.pasteInPlace", "params": {}}]});
+    run(&mut app, "command.batch", batch.clone());
     assert_eq!(app.ui.status, status);
     import_square(&mut app);
     run(&mut app, "edit.pasteInPlace", json!({}));
     assert_eq!(app.ui.status, "");
+
+    let mut discarded = batch.clone();
+    discarded["discard"] = json!(true);
+    for (newer, left) in [(None, ""), (Some("Another message"), "Another message")] {
+        run(&mut app, "clipboard.importSvg", json!({"svg": lab}));
+        run(&mut app, "edit.pasteInPlace", json!({}));
+        let warning = app.ui.status.clone();
+        assert!(warning.contains("lab(50% 40 60)"), "{warning}");
+        import_square(&mut app);
+        run(&mut app, "command.batch", discarded.clone());
+        assert_eq!(app.ui.status, warning, "a discarded paste leaves the message");
+        if let Some(message) = newer {
+            app.status(message);
+        }
+        run(&mut app, "command.batch", batch.clone());
+        assert_eq!(app.ui.status, left);
+    }
 }
 
 /// `edit.paste` while type is edited takes the import's text, nothing from imported art, and a
