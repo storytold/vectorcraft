@@ -112,6 +112,8 @@ const TRANSPARENCY_CHANGE_LEFT_OUT: &str = "type whose transparency changes insi
 const KERNING_RANGE: (f64, f64) = (-1000.0, 10_000.0);
 /// The soft hyphen a discretionary hyphen (`T+`, `T-`) is read as.
 const SOFT_HYPHEN: char = '\u{ad}';
+/// The characters that `T-` makes a soft hyphen.
+const PRINTED_HYPHENS: [char; 2] = ['-', '\u{2010}'];
 
 /// A text path (`Tp` … `TP`).
 #[derive(Debug, Default)]
@@ -199,6 +201,9 @@ pub(super) struct LegacyText {
     painted: bool,
     /// Others after them have another opacity, blending mode or knockout shape.
     transparency_changes: bool,
+    /// `painted` and `transparency_changes` as they were before the last character, where that is a printed
+    /// hyphen: a `T-` after it makes it a soft hyphen, which doesn't show ([`Reader::discretionary_hyphen`]).
+    before_hyphen: (bool, bool),
     /// The state when it began (lock, visibility), with the transparency at its first painted
     /// characters ([`Self::take_transparency`]), and whether it began on a `%_` line.
     gs: GState,
@@ -1478,10 +1483,12 @@ impl Reader<'_> {
             && t.pending_break.is_none()
             && let Some(last) = t.runs.last_mut()
             && last.inline.is_none()
-            && last.text.ends_with(['-', '\u{2010}'])
+            && last.text.ends_with(PRINTED_HYPHENS)
         {
             last.text.pop();
             last.text.push(SOFT_HYPHEN);
+            // The character no longer shows, so the type doesn't take its transparency.
+            (t.painted, t.transparency_changes) = t.before_hyphen;
             return;
         }
         self.add_chars(false, SOFT_HYPHEN.to_string());
@@ -1531,7 +1538,14 @@ impl Reader<'_> {
             2 | 6 => (true, true),
             _ => (false, false),
         };
-        t.take_transparency(gs, (fill || stroke) && decoded.chars().any(shows));
+        let painted = |text: &str| (fill || stroke) && text.chars().any(shows);
+        if let Some(before) = decoded.strip_suffix(PRINTED_HYPHENS) {
+            if !before.is_empty() {
+                t.take_transparency(gs, painted(before));
+            }
+            t.before_hyphen = (t.painted, t.transparency_changes);
+        }
+        t.take_transparency(gs, painted(&decoded));
         // A pattern that isn't read leaves its fill or stroke black: the state still has the paint
         // set before it. A gray black (`0 g`) is black ink alone in a CMYK file; which model the
         // file has isn't settled until its end.

@@ -347,6 +347,8 @@ pub(super) struct AddedParts {
     pub(super) set: bool,
     /// Is the container's opacity mask kept for them ([`Reader::parts_take_mask`])?
     pub(super) masked: bool,
+    /// Did a lone one without a mask take the container's opacity mask itself? Another one for the container is then its too.
+    pub(super) took_mask: bool,
 }
 
 #[derive(Debug)]

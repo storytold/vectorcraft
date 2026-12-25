@@ -9765,6 +9765,8 @@ fn the_transparency_after_a_compound_path_replaces_that_of_type_painted_as_its_p
         (format!("{half}{text}{bar}"), "0 0 Xd\n6 () XW\n".to_owned(), [1.0, 0.5, 0.5], 1.0),
         (format!("{half}{text}{bar}"), format!("{quarter}0 0 Xd\n6 () XW\n"), [0.25, 1.0, 1.0], 1.0),
         (format!("{half}{text}{bar}"), format!("{quarter}0 0 Xd\n7 () XW\n"), [1.0, 0.5, 0.5], 0.25),
+        // Of two in a row the first is the compound path's own.
+        (format!("{half}{text}{bar}"), format!("{quarter}{half}0 0 Xd\n7 () XW\n"), [0.25, 1.0, 1.0], 0.5),
         (format!("{quarter}{text}{half}{bar}"), format!("{half}0 0 Xd\n6 () XW\n"), [0.5, 0.25, 1.0], 1.0),
         // A compound path around it: its own is over what the inner one has.
         (format!("*u\n{half}{text}{bar}*U\n{half}6 () XW\n"), format!("{quarter}0 0 Xd\n6 () XW\n"), [0.25, 0.5, 1.0], 1.0),
@@ -10156,6 +10158,14 @@ fn legacy_type_whose_transparency_changes_takes_that_of_its_first_painted_charac
         (format!("{half}(A) Tx\n0 0.5 0 0 1 Xy\n(B) Tx\n"), 0.5, vec![LEFT_OUT]),
         (format!("{full}3 Tr\n(A) Tx\n{half}(B) Tx\n"), 0.5, vec![]),
         (format!("{full}T+\n{half}(A) Tx\n"), 0.5, vec![]),
+        // A hyphen that `T-` makes a discretionary one, before the characters that show, after them and with some.
+        (format!("{full}(-) Tx\nT-\n{half}(A) Tx\n"), 0.5, vec![]),
+        (format!("{half}(A) Tx\n{full}(-) Tx\nT-\n{half}(B) Tx\n"), 0.5, vec![]),
+        (format!("{half}(A-) Tx\nT-\n{half}(B) Tx\n"), 0.5, vec![]),
+        (format!("{half}(A) Tx\n{full}(B-) Tx\nT-\n"), 0.5, vec![LEFT_OUT]),
+        (format!("{half}(-) Tx\nT-\n"), 0.5, vec![]),
+        // One that stays printed counts.
+        (format!("{half}(-) Tx\n{full}(A) Tx\n"), 0.5, vec![LEFT_OUT]),
     ] {
         let text = format!("0 To\n1 0 0 1 10 50 0 Tp\nTP\n0 Tr\n/_Helvetica 12 Tf\n{body}TO\n");
         let r = legacy_read(&text);
