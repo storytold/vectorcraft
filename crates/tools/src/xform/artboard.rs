@@ -50,8 +50,8 @@ use crate::{Action, Cursor, Mods, Overlay, PixelOp, PointerEvent, PointerKind, T
 #[derive(Clone, Copy, Debug)]
 enum Drag {
     /// `rect` is the artboard as it was when the drag started: during the drag the document
-    /// already shows the preview, so it can't be read back from there. `copy`: Alt was held at the
-    /// last drag event (the step under way is a duplicate).
+    /// already shows the preview, so it can't be read back from there. `copy`: the last drag
+    /// event showed a copy ([`ToolContext::drag_copies`]; the step under way is a duplicate).
     Move {
         index: usize,
         /// Several artboards move together (the selected ones, `index` among them).
@@ -264,10 +264,11 @@ impl ArtboardTool {
                     }
                 }
             }
-            ShownTargets::new(Targets::for_artboard(cx.doc, index, &art).styled(cx).with_whole_slices(cx))
+            ShownTargets::new(Targets::for_artboard(cx.snap_art(), index, &art).styled(cx).with_whole_slices(cx))
         });
         // Nothing to skip: no artboard has this index. A copy leaves the slices' clip box as it is.
-        self.copy_targets = cx.smart_guides.then(|| ShownTargets::new(Targets::for_artboard(cx.doc, usize::MAX, &[]).styled(cx).with_all_slices(cx)));
+        self.copy_targets =
+            cx.smart_guides.then(|| ShownTargets::new(Targets::for_artboard(cx.snap_art(), usize::MAX, &[]).styled(cx).with_all_slices(cx)));
     }
 
     /// Snap a dragged handle: to whole pixels (Snap to Pixel's While Scaling option), the grid, or
@@ -672,31 +673,32 @@ impl Tool for ArtboardTool {
                 }
                 vec![]
             }
-            (PointerKind::Drag, Some(Drag::Move { index, many, start, rect, began, copy })) => {
+            (PointerKind::Drag, Some(Drag::Move { index, many, start, rect, began, copy: copied })) => {
                 let mut out = vec![];
-                let label = |copy: bool| if copy { "Duplicate Artboard" } else { "Move Artboard" };
+                let copy = cx.drag_copies(m.alt, copied);
+                let label = if copy { "Duplicate Artboard" } else { "Move Artboard" };
                 let moving = self.movable(cx, index, many);
                 if !began {
                     // A locked artboard doesn't move, and nor is it copied by an Alt-drag.
                     if p.distance(start) < cx.tol(3.0) || moving.is_empty() {
                         return out;
                     }
-                    out.push(Action::Begin(label(m.alt).into()));
+                    out.push(Action::Begin(label.into()));
                     self.begin_snapping(cx, index, &moving, self.move_art, true);
-                } else if m.alt != copy {
+                } else if copy != copied {
                     // Alt pressed or released mid-drag: start over as a copy or a move.
                     out.push(Action::Cancel);
-                    out.push(Action::Begin(label(m.alt).into()));
+                    out.push(Action::Begin(label.into()));
                 }
-                self.drag = Some(Drag::Move { index, many, start, rect, began: true, copy: m.alt });
+                self.drag = Some(Drag::Move { index, many, start, rect, began: true, copy });
                 // Shift held once the drag is under way keeps the move (or copy) to the level,
                 // upright or 45° line, as a Selection tool move does (#8580); a Shift-press draws
                 // or selects instead.
                 let d = move_delta(start, p, m.shift, cx.constrain_angle);
-                let d = if m.shift { self.snap_move_along(cx, rect, d, m.alt) } else { self.snap_move(cx, rect, d, m.alt) };
+                let d = if m.shift { self.snap_move_along(cx, rect, d, copy) } else { self.snap_move(cx, rect, d, copy) };
                 self.preview = Some(rect + d);
-                let mut v = json!({ "index": index, "dx": d.x, "dy": d.y, "moveArt": self.move_art, "copy": m.alt });
-                if !m.alt
+                let mut v = json!({ "index": index, "dx": d.x, "dy": d.y, "moveArt": self.move_art, "copy": copy });
+                if !copy
                     && self.move_art
                     && let Some(id) = self.matched_art
                 {
