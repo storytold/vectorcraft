@@ -83,9 +83,9 @@ impl Properties {
             let Some(n) = n.and_then(|n| child(n, name)) else { return Self::default() };
             let value = |name: &str| child(n, name).and_then(|c| attr(c, "val")).map(str::trim);
             // A custom format is in a compatibility block, before the one for programs without it.
-            let mut styles = n.descendants().filter(|c| local(c) == Some("numFmt") && attr(c, "val").is_some()).map(style);
+            let fallback = || n.descendants().find(|c| c.name == "mc:Fallback").and_then(|c| formats(c).find_map(style));
             Self {
-                format: styles.next().map(|first| Given { style: first.or_else(|| styles.flatten().next()), replaced: first.is_none() }),
+                format: formats(n).next().map(style).map(|own| Given { style: own.or_else(fallback), replaced: own.is_none() }),
                 start: value("numStart").and_then(|v| v.parse().ok()),
                 restart: match value("numRestart") {
                     Some("continuous") => Some(Restart::Never),
@@ -101,6 +101,79 @@ impl Properties {
     fn or(self, document: Self) -> Self {
         Self { format: self.format.or(document.format), start: self.start.or(document.start), restart: self.restart.or(document.restart) }
     }
+}
+
+/// The number formats (ST_NumberFormat, §17.18.59, and `custom`), in the order of
+/// <https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.wordprocessing.numberformatvalues>.
+const FORMATS: [&str; 63] = [
+    "decimal",
+    "upperRoman",
+    "lowerRoman",
+    "upperLetter",
+    "lowerLetter",
+    "ordinal",
+    "cardinalText",
+    "ordinalText",
+    "hex",
+    "chicago",
+    "ideographDigital",
+    "japaneseCounting",
+    "aiueo",
+    "iroha",
+    "decimalFullWidth",
+    "decimalHalfWidth",
+    "japaneseLegal",
+    "japaneseDigitalTenThousand",
+    "decimalEnclosedCircle",
+    "decimalFullWidth2",
+    "aiueoFullWidth",
+    "irohaFullWidth",
+    "decimalZero",
+    "bullet",
+    "ganada",
+    "chosung",
+    "decimalEnclosedFullstop",
+    "decimalEnclosedParen",
+    "decimalEnclosedCircleChinese",
+    "ideographEnclosedCircle",
+    "ideographTraditional",
+    "ideographZodiac",
+    "ideographZodiacTraditional",
+    "taiwaneseCounting",
+    "ideographLegalTraditional",
+    "taiwaneseCountingThousand",
+    "taiwaneseDigital",
+    "chineseCounting",
+    "chineseLegalSimplified",
+    "chineseCountingThousand",
+    "koreanDigital",
+    "koreanCounting",
+    "koreanLegal",
+    "koreanDigital2",
+    "vietnameseCounting",
+    "russianLower",
+    "russianUpper",
+    "none",
+    "numberInDash",
+    "hebrew1",
+    "hebrew2",
+    "arabicAlpha",
+    "arabicAbjad",
+    "hindiVowels",
+    "hindiConsonants",
+    "hindiNumbers",
+    "hindiCounting",
+    "thaiLetters",
+    "thaiNumbers",
+    "thaiCounting",
+    "bahtText",
+    "dollarText",
+    "custom",
+];
+
+/// The `w:numFmt` elements in `n` whose format is one of [`FORMATS`].
+fn formats(n: &El) -> impl Iterator<Item = &El> {
+    n.descendants().filter(|c| local(c) == Some("numFmt") && attr(c, "val").is_some_and(|v| FORMATS.contains(&v)))
 }
 
 /// The style that writes the format of the `w:numFmt` element `n`; None for one VectorCraft doesn't

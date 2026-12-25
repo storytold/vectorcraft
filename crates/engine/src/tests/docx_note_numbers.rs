@@ -102,6 +102,11 @@ fn notes_have_the_number_format_of_the_document() {
             let expected = (text(default), vec![moved(notes, default[0]), replaced.clone()]);
             assert_eq!(place(&format!(r#"<w:numFmt w:val="{format}"/>"#)), expected, "{kind} {format}");
         }
+        // The format in its place is that of the fallback, not that of another choice.
+        let choice = r#"</mc:Choice><mc:Choice Requires="w15"><w:numFmt w:val="upperRoman"/></mc:Choice>"#;
+        let two = four.replace("upperLetter", "lowerLetter").replace("</mc:Choice>", choice);
+        let warning = format!("the Word document's {notes} in a number format VectorCraft doesn't have were numbered a, b, c");
+        assert_eq!(place(&two), (text(["d", "e"]), vec![moved(notes, "d"), warning]), "{kind} with two choices");
     }
 }
 
@@ -261,6 +266,17 @@ fn values_that_are_not_listed_count_as_left_out() {
         assert_eq!(first(&footnotes("", start, "sometimes")), expected("C"), "{start}");
     }
     assert_eq!(first(&numbered("footnote", "<w:numFmt/><w:numStart/>")), expected("C"));
+    for format in ["x", "", "UpperRoman"] {
+        assert_eq!(first(&numbered("footnote", &format!(r#"<w:numFmt w:val="{format}"/>"#))), expected("C"), "{format}");
+    }
+    // A listed format VectorCraft doesn't have takes the place of the document's.
+    let (text, mut warnings) = expected("3");
+    warnings.push("the Word document's footnotes in a number format VectorCraft doesn't have were numbered 1, 2, 3".to_string());
+    for format in ["hex", "thaiCounting"] {
+        assert_eq!(first(&footnotes(format, "", "")), (text.clone(), warnings.clone()), "{format}");
+    }
+    let body = paragraph(&refers("One", 1));
+    assert_eq!(placed(&body, &footnotes("x", "3", "")), expected("3"), "the document's own format");
 }
 
 /// One settings part gives the notes their numbers and even pages their header, which comes after the
