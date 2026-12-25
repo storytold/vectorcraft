@@ -19714,6 +19714,13 @@ the font table names with `\cpg` or `\fcharset`, or else in the document's (`\an
 no `\cpg` that is read, text in a symbol font (`\fcharset2`) is read as Windows-1252, in a Mac font (`\fcharset77`) as
 Mac Roman, in a Vietnamese font (`\fcharset163`) in 1258 and in a PC or OEM font (`\fcharset254`, `\fcharset255`) in
 437.
+The number or bullet of a paragraph in a list places as a Word document's does (below). It comes from the
+file's list tables (`\ls`), else from the paragraph's `\pn`, counted on from the number in `\pntext`, else from the text in
+`\listtext` or `\pntext`, which places whole, without its hidden characters and line-end codes, and with the tab after it
+going to a hanging paragraph's left indent; `warnings` names what was changed in list markers and says when list
+definitions past 16 MiB of them were not read. The lists of the text, of the footnotes and of the endnotes count apart.
+The list tables are not used in headers and footers, so a marker there comes from the paragraph's `\pn`, `\listtext` or
+`\pntext`. A file whose list markers take more than 4 MB is refused.
 The footnotes and then the endnotes follow the text, each from a new paragraph. A note's automatic number is
 placed as text only where the file marks it (`\chftn`): at the reference, in the note, or in both places. The numbers
 are 1, 2, 3 for footnotes and i, ii, iii for endnotes, counted through the document; a note without an automatic number
@@ -19782,8 +19789,8 @@ whose settings part can't be read is placed too, with a warning when a section h
 which then have none of their own, and one when the document has a page background other than plain white, which its
 pages may show. A document that names a numbering,
 styles or theme part its package doesn't have is placed without its lists, its styles or its theme's fonts, with a warning for
-each. List definitions past 16 MiB of them are ignored, and a marker is cut to 256 bytes. `file.place` answers
-`format: "docx"`.
+each. List definitions past 16 MiB of them are ignored, with a warning, and a marker is cut to 256 bytes. `file.place`
+answers `format: "docx"`.
 
 A symbol character of a Word document (`w:sym`), the mark of a note included, places as its character in the font it
 names, without all caps and small caps. In Symbol, Wingdings, Wingdings 2, Wingdings 3, Webdings and any font the file's
