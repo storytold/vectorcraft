@@ -3818,6 +3818,12 @@ fn the_question_about_an_image_file_is_about_its_image() {
     let own_press = cms::working().cmyk_icc_bytes().unwrap();
     let mut gray = Vec::new();
     image::GrayImage::from_pixel(4, 4, image::Luma([90])).write_with_encoder(image::codecs::png::PngEncoder::new(&mut gray)).unwrap();
+    // A 2 × 2 Targa file of image type `kind`: 3 black-and-white, 2 true-color.
+    let targa = |kind: u8, pixels: &[u8]| {
+        let mut file = vec![0, 0, kind, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 2, 0, pixels.len() as u8 * 2, 0];
+        file.extend_from_slice(pixels);
+        file
+    };
     // Inks with an alpha channel are read into RGB.
     let data = [0u8, 255, 0, 0, 128].repeat(16);
     let see_through = Image { width: 4, height: 4, data: &data, photometric: Photometric::Separated, samples: 5, bits: 8, alpha: true };
@@ -3837,6 +3843,8 @@ fn the_question_about_an_image_file_is_about_its_image() {
         ("damaged.png", green_png(&[7; 200]), Some((missing, Rgb, None, "assignWorking"))),
         ("damaged.tif", green_tiff(&[7; 200]), Some((missing, Rgb, None, "assignWorking"))),
         ("gray.png", gray, None),
+        ("gray.tga", targa(3, &[90; 4]), None),
+        ("rgb.tga", targa(2, &[90; 12]), Some((missing, Rgb, None, "assignWorking"))),
         ("press.tif", magenta_cmyk_tiff(Some(&press)), Some((mismatch, Cmyk, name_of(&press), "discard"))),
         ("own.tif", magenta_cmyk_tiff(Some(&own_press)), None),
         ("plain.tif", magenta_cmyk_tiff(None), Some((missing, Cmyk, None, "leave"))),

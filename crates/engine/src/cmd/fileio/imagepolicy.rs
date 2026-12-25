@@ -29,7 +29,7 @@ use vectorcraft_doc::cmyk::{jpeg_with_icc, jpeg_without_icc, tiff_is_rgb, untagg
 use vectorcraft_doc::{ColorMode, Document, ImageBlob, Node, NodeKind};
 
 use super::load::{CLIP_KEYWORD, MAX_PNG_CLIP, MAX_RASTER_ALLOC, RasterImage, as_png, image_clip, png_with_clip, stored};
-use super::{pcraftread, psdread};
+use super::{pcraftread, psdread, pxrread, tgaread};
 use crate::cancel;
 use crate::cmd::Result;
 use crate::cmd::colormgmt::{CMYK_BPC_WARNING, ProfileChoice, ProfileQuestion};
@@ -99,6 +99,9 @@ impl ImageProfile {
             "heif" | "avif" | "jpeg2000" | "jxl" => false,
             "psd" | "psb" => psdread::untagged_rgb(file),
             "pcraft" => pcraftread::untagged_rgb(file),
+            // Grays that are read as RGB.
+            "pxr" => !pxrread::is_gray(file),
+            "tga" => !tgaread::is_gray(file),
             "tiff" => tiff_is_rgb(file),
             _ => true,
         };
