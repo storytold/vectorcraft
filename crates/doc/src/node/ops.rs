@@ -203,6 +203,12 @@ impl Node {
         matches!(self.kind, NodeKind::Layer { template: true, .. })
     }
 
+    /// Does this object leave no paint of its own on the page: hidden, a template layer, or at 0%
+    /// opacity? It can still give a clipping path, a contour or a knockout its shape.
+    pub fn draws_nothing(&self) -> bool {
+        !self.visible || self.is_template() || self.opacity <= 0.0
+    }
+
     /// Whether a view that hides template layers (`templates`) or guides (`guides`) leaves this
     /// object out: a template layer while templates are hidden, or a path made into a guide while
     /// guides are hidden. The canvas draws ruler guides apart from the art.
@@ -354,6 +360,28 @@ pub(crate) fn presized_bezpath<'a>(paths: impl Iterator<Item = &'a PathData> + C
 }
 
 impl Node {
+    /// How far the letters of the area type and type on a path in this object, at any depth, can
+    /// stand from their frames and paths ([`crate::TextObject::letters_past_bounds`]), stretched as
+    /// the cells of the Repeaters in it place them. Type in perspective is left out, as
+    /// [`Self::reach_bounds`] measures it by its frame or path.
+    pub(crate) fn letters_past_bounds(&self, symbols: Option<&SymbolBoxes>) -> f64 {
+        match &self.kind {
+            NodeKind::Text(t) if self.projection().is_none() => t.letters_past_bounds(),
+            NodeKind::Repeat(r) => {
+                let past: Vec<f64> = r.repeated().iter().map(|n| n.letters_past_bounds(symbols)).collect();
+                let most = past.iter().copied().fold(0.0, f64::max);
+                match symbols {
+                    Some(s) => r.reach_of_copies(s, &past),
+                    None if most > 0.0 && matches!(r.kind, crate::RepeatKind::Repeater(_)) => {
+                        r.transforms(None).into_iter().map(|t| most * crate::image_quad::max_stretch(t)).fold(most, f64::max)
+                    }
+                    None => most,
+                }
+            }
+            _ => self.children().into_iter().flatten().map(|n| n.letters_past_bounds(symbols)).fold(0.0, f64::max),
+        }
+    }
+
     /// A quick box round everything the object can paint, for culling clicks: paths and compound
     /// paths grow their geometric bounds by the farthest their strokes can reach from any path
     /// ([`Appearance::outset`]) instead of measuring along their shape. A clip group's or a
@@ -364,7 +392,9 @@ impl Node {
     /// own strokes. Symbol instances are measured as in [`Node::visual_bounds`], taking in the
     /// shapes their art paints with the geometry effects of their own fill or stroke
     /// ([`crate::hit::set_image_paint`]). A blend's box takes in where its spine can put its keys
-    /// and steps.
+    /// and steps. The box of area type or type on a path takes in the letters that stand out of the
+    /// frame or away from the path ([`crate::TextObject::letters_box`]), and so do those of a blend
+    /// and a Repeat of such type.
     pub fn reach_bounds(&self) -> Option<Rect> {
         self.reach(None)
     }
@@ -405,7 +435,16 @@ impl Node {
             NodeKind::Image(_) => self.with_own_paint(self.geometric(symbols), symbols),
             // Keys and steps placed on a spine, turned to it with Align to Path, can reach past the
             // keys and the spine.
-            NodeKind::Blend { children, spec } => craft_geom::union_opt(self.visual(symbols), crate::blend::rail_reach(children, spec, symbols)),
+            NodeKind::Blend { children, spec } => {
+                let o = self.letters_past_bounds(symbols);
+                craft_geom::union_opt(self.visual(symbols), crate::blend::rail_reach(children, spec, symbols)).map(|b| b.inflate(o, o))
+            }
+            // The copies are measured by the frames and paths of the type in them. A Repeater can
+            // scale its copies, their letters with them.
+            NodeKind::Repeat(_) => {
+                let o = self.letters_past_bounds(symbols);
+                self.visual(symbols).map(|b| b.inflate(o, o))
+            }
             // The live geometry effects of a clipping path can move or grow the region it clips to
             // past its plain shape ([`crate::hit::set_clip_region`]).
             NodeKind::Layer { children, clip: true, .. } | NodeKind::Group { children, clip: true } => {
@@ -436,6 +475,12 @@ impl Node {
                 };
                 let o = self.appearance.outset();
                 self.with_own_paint(craft_geom::union_opt(self.visual(symbols), self.projected(Some(placed)).map(|b| b.inflate(o, o))), symbols)
+            }
+            // The letters can stand out of area type's frame or away from the path of type on a
+            // path. Type in perspective is measured by its projected frame or path alone.
+            NodeKind::Text(t) if self.projection().is_none() => {
+                let o = self.appearance.outset().max(t.char_paint_reach());
+                craft_geom::union_opt(self.visual(symbols), t.letters_box().map(|b| t.xf.transform_rect_bbox(b).inflate(o, o)))
             }
             _ => self.visual(symbols),
         }
@@ -724,7 +769,7 @@ impl Node {
             }
             NodeKind::Blend { children, spec } => {
                 let b = children.iter().fold(None, |acc, c| craft_geom::union_opt(acc, c.visual(symbols)));
-                let mut o = crate::live::max_outset(children, symbols);
+                let mut o = crate::live::max_outset_turned(children, symbols, spec.turns_steps());
                 // A key that is a single point takes the strokes of the object it pairs with, so the
                 // steps next to it, and those placed on the spine, draw those strokes past it.
                 let b = children.windows(2).fold(b, |acc, w| match w {
@@ -737,12 +782,12 @@ impl Node {
                 craft_geom::union_opt(b, spec.spine.as_ref().and_then(|s| s.bounds()).map(|r| r.inflate(o, o)))
             }
             NodeKind::Envelope { content, .. } => {
-                let o = crate::live::max_outset(content, symbols);
+                let o = crate::live::max_outset_enveloped(content, symbols);
                 self.geometric(symbols).map(|b| b.inflate(o, o))
             }
             NodeKind::Repeat(r) if symbols.is_some_and(SymbolBoxes::measures_exact_geometry) => r.bounds_in_frame(symbols?, Affine::IDENTITY, true),
             NodeKind::Repeat(r) => {
-                let o = crate::live::max_outset(r.repeated(), symbols);
+                let o = crate::live::max_outset_turned(r.repeated(), symbols, r.turns_copies());
                 self.geometric(symbols).map(|b| b.inflate(o, o))
             }
             NodeKind::Path { .. } | NodeKind::Compound { .. } => self.stroked_by(&self.appearance, symbols),
@@ -778,7 +823,8 @@ impl Node {
                 // keep their length instead of scaling with the type.
                 let path_outset = if self.extras().perspective.is_none() { t.type_path_outset() } else { 0.0 };
                 let char_outset = if self.projection().is_some() { t.outlined_char_paint_outset() } else { t.char_fill_paint_outset() };
-                let object_outset = self.appearance.outset().max(path_outset).max(char_outset);
+                let inline_outset = symbols.map_or(0.0, |s| s.inline_outset(t));
+                let object_outset = self.appearance.outset().max(path_outset).max(char_outset).max(inline_outset);
                 let chars = self.char_stroke_outsets();
                 self.geometric(symbols).map(|b| b.inflate(object_outset.max(chars.x), object_outset.max(chars.y)))
             }
@@ -818,7 +864,9 @@ impl Node {
     /// a repeat.
     fn transform_extras(&mut self, a: Affine, sc: &Scaling) {
         let Some(e) = self.extras_if_any() else { return };
-        if let Some(graph) = &mut e.graph {
+        if let Some(graph) = &mut e.graph
+            && !sc.keep_box_angle
+        {
             graph.angle = crate::orient::transformed_angle(graph.angle, a);
         }
         if let Some(dimension) = &mut e.dimension {
@@ -886,11 +934,11 @@ impl Node {
         }
     }
 
-    /// Scale this node's own strokes and effects by `k`, the mean scale of `a`, when `sc` scales strokes.
+    /// Scale this node's own strokes and effects under `a` as `sc` says ([`Scaling::stroke_factor`]).
     /// A Grid Repeater that resizes only its boundary keeps the size of its copies, and its own
     /// strokes and effects keep theirs, as an area type frame's do when only the frame resizes.
-    fn scale_strokes_and_effects(&mut self, a: Affine, k: Option<f64>, sc: &Scaling) {
-        let Some(k) = k.filter(|_| sc.strokes) else { return };
+    fn scale_strokes_and_effects(&mut self, a: Affine, sc: &Scaling) {
+        let Some(k) = sc.stroke_factor(a) else { return };
         if sc.repeater_extent && matches!(&self.kind, NodeKind::Repeat(spec) if spec.resizes_boundary_alone(a)) {
             return;
         }
@@ -918,7 +966,7 @@ impl Node {
         // A distorted image's placement nearest its corners, before they are transformed (`None`
         // within when its stored corners are refused, and `None` for anything else).
         let image_before = self.extras().image_quad.is_some().then(|| crate::image_quad::nearest_affine(self));
-        if !self.is_layer() {
+        if !self.is_layer() && !sc.keep_box_angle {
             self.bbox_angle = crate::orient::transformed_angle(self.bbox_angle, a);
         }
         // Type and symbols in perspective keep looking the same, moved by `a`.
@@ -928,7 +976,7 @@ impl Node {
             self.pin_gradients();
         }
         let k = Scaling::factor(a);
-        self.scale_strokes_and_effects(a, k, sc);
+        self.scale_strokes_and_effects(a, sc);
         // Only through `DerefMut` when there is something to change: the appearance is shared
         // copy-on-write (`Shared`), and a move must not copy what it leaves as it is.
         if self.appearance.drawing_gradients().next().is_some() {
@@ -1541,7 +1589,6 @@ impl crate::TextObject {
         if self.type_path_paint.is_none() {
             return;
         }
-        let k = Scaling::factor(a);
         // The frame's bounds are measured only when a gradient is pinned to them.
         let pin = !keeps_gradient_fit(a)
             && !(sc.keep_fit_when_flat && flattens(a))
@@ -1551,9 +1598,7 @@ impl crate::TextObject {
         if let Some(b) = frame {
             ap.pin_gradients(b);
         }
-        if let Some(k) = k
-            && sc.strokes
-        {
+        if let Some(k) = sc.stroke_factor(a) {
             ap.scale_strokes(k);
             if let Some(f) = sc.effects {
                 ap.scale_effects(k, f);

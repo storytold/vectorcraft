@@ -224,6 +224,8 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: BodyKi
         later.push((win, rect, ui.layer_id()));
         return;
     }
+    #[cfg(test)]
+    app.caught.fail("drops", win);
     let view = match kind {
         BodyKind::Live => app.canvas_view(),
         BodyKind::Pane => pane_view(app, win, rect),

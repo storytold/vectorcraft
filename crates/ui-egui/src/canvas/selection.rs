@@ -217,26 +217,26 @@ fn registration_shapes(center: egui::Pos2, arm: f32, color: Color32) -> [Shape; 
     [vec2(arm, 0.0), vec2(0.0, arm)].map(|arm| Shape::line_segment([center - arm, center + arm], stroke))
 }
 
-/// The small registration marks in Outline view also show when selection edges are hidden. Keep the
-/// document positions between frames, separately for Preview and Outline, as the other document memos do.
-pub(super) fn show_outline_registrations(app: &VectorcraftApp, ui: &egui::Ui, space: &CanvasSpace) {
-    let Some(st) = app.session.active() else { return };
+/// The small registration marks of window `win`'s document in Outline view also show when selection edges are hidden.
+/// Keep the document positions between frames, separately for Preview and Outline, as the other document memos do.
+pub(super) fn show_outline_registrations(app: &VectorcraftApp, ui: &egui::Ui, space: &CanvasSpace, win: Win) {
+    let (Some(st), Some(shown)) = (app.session.documents().get(win.0), crate::doc_windows::view(app, win)) else { return };
     if st.doc.symbols.is_empty()
-        || super::revolve_editing(app)
+        || (super::shows_current(app, win) && super::revolve_editing(app))
         || st.isolation.is_some()
         || st.doc.pattern_edit.is_some()
         || st.doc.symbol_edit.is_some()
         || st.doc.mask_edit.is_some()
         || app.ui.screen_mode == 3
         || app.ui.view.trim_view
-        || hidden(app)
+        || hidden(app, st)
     {
         return;
     }
     thread_local! {
         static MARKS: std::cell::RefCell<[Memo<Document, Vec<OutlineRegistration>>; 2]> = Default::default();
     }
-    let outline = app.outline_view();
+    let outline = shown.outline;
     let marks = MARKS.with(|memo| memo.borrow_mut()[usize::from(outline)].get(&st.doc, st.revision, || outline_registrations(&st.doc, outline)));
     let painter = ui.painter().with_clip_rect(space.view.rect);
     let near = space.view.rect.expand(3.0);
@@ -250,9 +250,10 @@ pub(super) fn show_outline_registrations(app: &VectorcraftApp, ui: &egui::Ui, sp
     }
 }
 
-/// The mark rules do not apply: Halftone Preview selects its dots, whose marks would hide the art.
-fn hidden(app: &VectorcraftApp) -> bool {
-    crate::dialogs::halftone::previewing(app)
+/// The mark rules do not apply to document `st`: it is the current one, and Halftone Preview selects its dots, whose
+/// marks would hide the art.
+fn hidden(app: &VectorcraftApp, st: &DocState) -> bool {
+    app.session.active().is_some_and(|current| current.uid == st.uid) && crate::dialogs::halftone::previewing(app)
 }
 
 /// Whether the selection has too many points to outline and cross in `app`'s view: its bounds stand for it.
@@ -285,7 +286,7 @@ fn group(out: &mut Vec<Outlined>, color: Color32) -> &mut Outlined {
 /// bounds when it has too many points). Nothing during Halftone Preview.
 pub(super) fn outlines(app: &VectorcraftApp, st: &DocState) -> Vec<Outlined> {
     let mut out: Vec<Outlined> = vec![];
-    if hidden(app) {
+    if hidden(app, st) {
         return out;
     }
     let (sel, symbols, hides) = (&st.selection, st.doc.symbol_boxes(), ViewHides::of(app));
@@ -395,7 +396,7 @@ pub(super) fn anchors(app: &VectorcraftApp, st: &DocState, tool: &str, tool_poin
     // `outlines` strokes each selected path once; the anchors layer adds no line of its own over it, only the selected
     // segment's.
     out.options.thickness = Some(0.0);
-    if hidden(app) || too_many_to_mark(app, st) || (curvature && tool_points) {
+    if hidden(app, st) || too_many_to_mark(app, st) || (curvature && tool_points) {
         return out;
     }
     let (sel, hides) = (&st.selection, ViewHides::of(app));
@@ -722,7 +723,7 @@ fn hover_object_at(app: &mut VectorcraftApp, at: Point, mods: Mods, view: ViewIn
 /// The dots of the selection: point type's origin, the centre of each object that shows it, and the key anchor.
 pub(super) fn dots(app: &VectorcraftApp, st: &DocState) -> Dots {
     let mut out = Dots { grow: grow(&app.session.prefs), ..Dots::default() };
-    if hidden(app) || too_big(app, st) {
+    if hidden(app, st) || too_big(app, st) {
         return out;
     }
     let symbols = st.doc.symbol_boxes();
@@ -1481,31 +1482,31 @@ fn tool_draws_points(app: &mut VectorcraftApp) -> bool {
     app.session.overlays(view).iter().any(|o| matches!(o, vectorcraft_tools::Overlay::CurvePoint { .. }))
 }
 
-/// Shows the selection's marks in the canvas body, in the order the old canvas drew them: the hover outline, the
-/// outlines, the anchors, then the dots. They show only with the edges on and outside a Revolve edit. A `Pane` body is
-/// display-only, so it shows no hover.
-pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace, _win: Win, kind: BodyKind) {
-    if !app.ui.view.edges || super::revolve_editing(app) {
+/// Shows the marks of the selection in window `win`'s document in the canvas body, in the order the old canvas drew
+/// them: the hover outline, the outlines, the anchors, then the dots. They show only with the edges on, and not on the
+/// document of a Revolve edit. A `Pane` body is display-only, so it shows no hover.
+pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace, win: Win, kind: BodyKind) {
+    let current = super::shows_current(app, win);
+    if !app.ui.view.edges || (current && super::revolve_editing(app)) {
         return;
     }
     let rect = space.view.rect;
     // Measured once per revision and kept; `outlines` reads it.
-    app.selection_bounds();
-    let tool_points = tool_draws_points(app);
-    let still = {
+    app.selection_bounds_of(win.0);
+    let tool_points = current && tool_draws_points(app);
+    // While Cmd is held, the marks of the selection tool a press borrows.
+    let tool = super::shown_tool(app, ui.ctx());
+    let hovered = if kind == BodyKind::Live {
+        // The pointer hovers in the live view alone, so only that view's moves hold the hover back.
         let wait = super::cursor::hover_wait(&mut app.canvas.view_moved, ViewKey::of(&space.view), craft::ui::runtime::frame::clock(ui.ctx()));
         if let Some(secs) = wait {
             ui.ctx().request_repaint_after_secs(secs as f32);
         }
-        wait.is_none()
+        app.hover_doc.and_then(|at| hover_target(app, tool, at, super::held_mods(ui.ctx()), space.view.zoom, wait.is_none()))
+    } else {
+        None
     };
-    // While Cmd is held, the marks of the selection tool a press borrows.
-    let tool = super::shown_tool(app, ui.ctx());
-    let hovered = match (kind, app.hover_doc) {
-        (BodyKind::Pane, _) | (_, None) => None,
-        (_, Some(at)) => hover_target(app, tool, at, super::held_mods(ui.ctx()), space.view.zoom, still),
-    };
-    let Some(st) = app.session.active() else { return };
+    let Some(st) = app.session.documents().get(win.0) else { return };
     if let Some((h, arrow)) = hovered {
         HoverOutline::new("Object highlight", Some(HoverShape::Path(h.path))).color(DataColor::new(h.color)).show_at(ui, rect);
         if let Some(arrow) = arrow {
@@ -1657,7 +1658,7 @@ fn marks_key(app: &VectorcraftApp, st: &DocState, tool: &str, tool_points: bool)
 fn view_key(app: &VectorcraftApp, st: &DocState, tool: &str, tool_points: bool) -> u64 {
     let mut h = DefaultHasher::new();
     let hides = ViewHides::of(app);
-    (st.uid, hides.templates, hides.guides, hidden(app), tool, tool_points).hash(&mut h);
+    (st.uid, hides.templates, hides.guides, hidden(app, st), tool, tool_points).hash(&mut h);
     let prefs = &app.session.prefs;
     (prefs.anchor_size, prefs.show_handles_multiple_anchors, prefs.handle_style.as_str()).hash(&mut h);
     h.finish()

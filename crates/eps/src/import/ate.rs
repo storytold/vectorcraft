@@ -318,7 +318,7 @@ const NORMAL_PARA_STYLE: &str = "[Normal Paragraph Style]";
 
 /// Most runs of manual kerning read of one story; the characters past them keep their style's
 /// kerning.
-const MAX_KERN_RUNS: usize = 1 << 16;
+pub(crate) const MAX_KERN_RUNS: usize = 1 << 16;
 
 /// Most frames read of one story, and most path segments of a frame.
 pub(crate) const MAX_FRAMES: usize = 4096;
@@ -632,9 +632,9 @@ fn mojikumi_sets(doc: &Val) -> Vec<Option<Mojikumi>> {
 }
 
 /// Most tab stops read for one paragraph.
-const MAX_TABS: usize = 1024;
+pub(crate) const MAX_TABS: usize = 1024;
 /// Largest tab stop position read (in the text document's units), as `text.tabs.set` takes it.
-const MAX_TAB_POSITION: f64 = 100_000.0;
+pub(crate) const MAX_TAB_POSITION: f64 = 100_000.0;
 /// Most tab stops a story's paragraphs take in all: a paragraph style's stops are copied into
 /// every paragraph that has them. The paragraphs past it take the default stops, with a warning.
 const MAX_STORY_TABS: usize = 1 << 20;
@@ -784,6 +784,18 @@ fn dictionary_language(code: f64) -> Option<&'static str> {
         58.0 => "ml",
         _ => return None,
     })
+}
+
+/// The number of dictionary language `tag` (a BCP 47 tag as [`dictionary_language`] gives it), the
+/// lowest where several numbers give one tag. `None` for a tag no number gives.
+pub(crate) fn dictionary_language_code(tag: &str) -> Option<u8> {
+    (0..=u8::MAX).find(|code| dictionary_language(f64::from(*code)) == Some(tag))
+}
+
+/// Share `share` of a justification option (1.0 is 100%) in percent, to four decimals, so the
+/// file's 1.2 is the default 120% exactly.
+pub(crate) fn justification_percent(share: f64) -> f64 {
+    (share * 1e6).round() / 1e4
 }
 
 /// The automatic kerning of a character style (its key 11).
@@ -2492,11 +2504,12 @@ impl Story {
 
     /// Area type of one frame that the file lays more lines out in than fit here: in the fallback
     /// font, or a last line whose descent the file lets pass the frame's bottom. The frame is made
-    /// taller from its bottom (`vectorcraft_text::fit_source_lines`) so the file's lines show.
-    /// Whether it was.
+    /// taller from its bottom (`vectorcraft_text::fit_lines`) so the file's lines show: by their
+    /// deepest descent, or, when that isn't enough (each line a little taller here, as in a paragraph
+    /// of CJK type in a fallback font, #2769), by the least that lays them out. Whether it was.
     pub(super) fn fit_last_lines(&self, t: &mut TextObject) -> bool {
         matches!(self.frames.as_slice(), [FrameKind::Area(..)])
-            && vectorcraft_text::fit_source_lines(vectorcraft_text::FontDb::global(), t, self.lines.len())
+            && vectorcraft_text::fit_lines(vectorcraft_text::FontDb::global(), t, self.lines.len())
     }
 
     /// Were tab stops past [`MAX_STORY_TABS`] left out of its paragraphs (so far: making its text
@@ -2676,14 +2689,12 @@ fn para_style(p: &Para, scale: f64) -> ParaStyle {
         style_name: p.style_name.clone(),
         justification: {
             let d = JustificationOptions::default();
-            // Rounded, so the file's 1.2 is the default 120% exactly.
-            let pct = |share: f64| (share * 1e6).round() / 1e4;
             let [word, letter, glyph] = p.spacing;
             let mut j = JustificationOptions {
-                word_spacing: word.map_or(d.word_spacing, |v| v.map(pct)),
-                letter_spacing: letter.map_or(d.letter_spacing, |v| v.map(pct)),
-                glyph_scaling: glyph.map_or(d.glyph_scaling, |v| v.map(pct)),
-                auto_leading: p.auto_leading.map_or(d.auto_leading, pct),
+                word_spacing: word.map_or(d.word_spacing, |v| v.map(justification_percent)),
+                letter_spacing: letter.map_or(d.letter_spacing, |v| v.map(justification_percent)),
+                glyph_scaling: glyph.map_or(d.glyph_scaling, |v| v.map(justification_percent)),
+                auto_leading: p.auto_leading.map_or(d.auto_leading, justification_percent),
                 ..d
             };
             // Out of range or out of order, as `text.setFormat` would refuse them.
@@ -5175,6 +5186,53 @@ mod tests {
         let mut t = area(third.baseline - 20.0 + third.descent / 2.0);
         s.frames.push(FrameKind::Area(vec![], AreaFrame::default(), NO_MATRIX));
         assert!(!s.fit_last_lines(&mut t));
+    }
+
+    /// #2769: the file sets three lines in a frame that is more than a descent too short for them
+    /// here (each line a little taller, as CJK type in a fallback font is): the frame grows from its
+    /// bottom until they all show, and no further.
+    #[test]
+    fn a_frame_more_than_a_descent_too_short_for_the_file_s_lines_is_made_taller() {
+        let text = "one\rtwo\rthree\r";
+        let db = vectorcraft_text::FontDb::global();
+        let area = |height: f64| {
+            let mut t = TextObject::point(Point::ZERO, "one\ntwo\nthree", CharStyle { size: 13.0, ..CharStyle::default() });
+            t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(10.0, 20.0, 210.0, 20.0 + height)) };
+            t
+        };
+        let height = |t: &TextObject| if let TextKind::Area { frame } = &t.kind { frame.bounds().map(|b| (b.y0, b.height())) } else { None };
+        let lines = |t: &TextObject| vectorcraft_text::layout(db, t).lines.len();
+        let one_frame = |ys: &[f64]| {
+            let mut s = story(text, ys, &Para::default());
+            s.frames = vec![FrameKind::Area(vec![], AreaFrame::default(), NO_MATRIX)];
+            s
+        };
+        let s = one_frame(&[0.0, 15.6, 31.2]);
+        // The least frame height (to a quarter point) that holds all three lines here, and the
+        // third line's descent: the frame is short by more than that.
+        let full = (1..400).map(|i| i as f64 * 0.25).find(|h| lines(&area(*h)) == 3).unwrap();
+        let descent = vectorcraft_text::layout(db, &area(400.0)).lines[2].descent;
+        let short = full - descent - 1.0;
+        let mut t = area(short);
+        assert_eq!(lines(&t), 2, "the last line is cut off");
+        assert!(s.fit_last_lines(&mut t));
+        let (y0, h) = height(&t).unwrap();
+        assert_eq!(lines(&t), 3, "every line shows");
+        assert!(y0 == 20.0 && h > full - 0.25 && h < full + 0.5, "taller from its bottom, by what the last line needs: {h} (fits at {full})");
+        // A frame the file lays out only two lines in keeps its third line overset, as the file has it.
+        let mut t = area(short);
+        assert!(!one_frame(&[0.0, 15.6]).fit_last_lines(&mut t));
+        assert_eq!(t.kind, area(short).kind);
+        // A frame that holds every line stays as it is.
+        let mut t = area(full + 5.0);
+        assert!(!s.fit_last_lines(&mut t));
+        assert_eq!(t.kind, area(full + 5.0).kind);
+        // So does the first frame of a story threaded through two: its lines are both frames'.
+        let mut threaded = one_frame(&[0.0, 15.6, 31.2]);
+        threaded.frames.push(FrameKind::Area(vec![], AreaFrame::default(), NO_MATRIX));
+        let mut t = area(short);
+        assert!(!threaded.fit_last_lines(&mut t));
+        assert_eq!(t.kind, area(short).kind);
     }
 
     #[test]
