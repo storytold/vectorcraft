@@ -172,9 +172,13 @@
 //! - `cache-key`: two tests of a file that put a placed file in the process's cache under one key
 //!   ([`cache_key`]).
 //! - `unlisted-param`: a parameter given to a command whose params text does not list it, which not
-//!   every command refuses ([`command_params`]).
+//!   every command refuses ([`command_params`]). `cargo xtask command-params` reports each hit of the
+//!   workspace, and the parameters that the code of a command reads and its text does not list
+//!   ([`command_reads`]).
 //! - `session-fonts`: a test about composite fonts that lays out type of two sessions without
 //!   lending the fonts of each document ([`session_fonts`]).
+//! - `bare-refusal`: a loop over commands that checks the refusal of a bad parameter without the
+//!   parameters that the commands need ([`bare_refusal`]).
 //! - `set-compare`: an `assert_eq!` of a list collected into a set with another set the test builds,
 //!   which passes when an item is there twice ([`set_compare`]).
 //! - `silent-font-skip`: a test that returns when a font is missing without printing or asserting
@@ -200,8 +204,12 @@
 //!   a texture ([`dropped_frame`]).
 //! - `held-wait`: a test waits for all of the background work while its own gate still holds a part of
 //!   it ([`held_wait`]).
+//! - `unheld-answer`: a test turns `hold_answers` off and then asserts that the comparison of a save is
+//!   still pending ([`unheld_answer`]).
 //! - `written-id`: an object looked up by an id the test wrote out, in a document that can give the id
 //!   to another object ([`written_id`]).
+//! - `last-by-name`: the last control of a name in an accessibility tree, which lists the controls in no
+//!   order ([`last_by_name`]).
 //! - `empty-maximum`: an upper bound on the maximum of a collection that can be empty, which the start
 //!   value of the maximum passes ([`empty_maximum`]).
 //! - `fill-presence`: a check that some path of a list is filled, whatever its shape
@@ -211,6 +219,16 @@
 //! - `unpainted-stroke`: an edit of the stroke of an object that has no stroke ([`unpainted_stroke`]).
 //! - `unpainted-bounds`: a list of the bounds of every path in some art, with the paths that draw
 //!   nothing ([`unpainted_bounds`]).
+//! - `thread-limit`: a test lowers a limit of its own thread, or reads a counter of it, around a call
+//!   that does its work on another thread ([`thread_limit`]).
+//! - `private-guides`: a test of a tool that checks the guides its snapping keeps, and not what the tool
+//!   draws ([`private_guides`]).
+//!
+//! Two rules read code that ships, for work that grows with the square of what a file holds:
+//! - `name-scan-in-loop`: a loop that searches a list by name and adds to the same list
+//!   ([`name_scan`]).
+//! - `paired-search`: a loop that searches the rest of a text twice on each pass and uses the nearer
+//!   result ([`paired_search`]).
 //!
 //! Test code is a test file (`tests.rs`, `tests_*.rs`, `*_tests.rs`, a file in a `tests` or
 //! `benches` folder, `crates/testkit`), an item under `#[cfg(test)]` or `#[cfg(all(test, …))]`,
@@ -239,10 +257,13 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+mod bare_refusal;
 mod cache_key;
 mod clock_step;
 mod color_presence;
 mod command_params;
+pub mod command_reads;
+mod command_specs;
 mod deep_stack;
 mod default_brush;
 mod default_swatch;
@@ -259,14 +280,19 @@ mod font_scan;
 mod font_skip;
 mod font_version;
 mod held_wait;
+mod last_by_name;
 mod link_time;
+mod loops;
 mod memo;
 mod message_borrow;
+mod name_scan;
 mod name_scopes;
 mod os_paths;
+mod paired_search;
 mod panel_dialog;
 mod parallel;
 mod path_word;
+mod private_guides;
 mod reach;
 mod render_origin;
 mod section_name;
@@ -275,8 +301,10 @@ mod set_compare;
 mod shared_process;
 mod shared_state;
 mod tag_count;
+mod thread_limit;
 mod timed_gate;
 mod unbounded_wait;
+mod unheld_answer;
 mod unpainted_bounds;
 mod unpainted_stroke;
 mod value_skip;
@@ -367,6 +395,7 @@ pub enum Rule {
     CacheKey,
     UnlistedParam,
     SessionFonts,
+    BareRefusal,
     SetCompare,
     SilentFontSkip,
     DialogBeforePanel,
@@ -380,16 +409,22 @@ pub enum Rule {
     MessageBorrow,
     DroppedFrame,
     HeldWait,
+    UnheldAnswer,
     WrittenId,
+    LastByName,
     EmptyMaximum,
     FillPresence,
     ColorPresence,
     UnpaintedStroke,
     UnpaintedBounds,
+    ThreadLimit,
+    PrivateGuides,
+    NameScanInLoop,
+    PairedSearch,
 }
 
 impl Rule {
-    pub const ALL: [Rule; 58] = [
+    pub const ALL: [Rule; 65] = [
         Rule::AllUnguarded,
         Rule::OnlyWeak,
         Rule::SelfCompare,
@@ -429,6 +464,7 @@ impl Rule {
         Rule::CacheKey,
         Rule::UnlistedParam,
         Rule::SessionFonts,
+        Rule::BareRefusal,
         Rule::SetCompare,
         Rule::SilentFontSkip,
         Rule::DialogBeforePanel,
@@ -442,12 +478,18 @@ impl Rule {
         Rule::MessageBorrow,
         Rule::DroppedFrame,
         Rule::HeldWait,
+        Rule::UnheldAnswer,
         Rule::WrittenId,
+        Rule::LastByName,
         Rule::EmptyMaximum,
         Rule::FillPresence,
         Rule::ColorPresence,
         Rule::UnpaintedStroke,
         Rule::UnpaintedBounds,
+        Rule::ThreadLimit,
+        Rule::PrivateGuides,
+        Rule::NameScanInLoop,
+        Rule::PairedSearch,
     ];
 
     pub fn id(self) -> &'static str {
@@ -491,6 +533,7 @@ impl Rule {
             Rule::CacheKey => "cache-key",
             Rule::UnlistedParam => "unlisted-param",
             Rule::SessionFonts => "session-fonts",
+            Rule::BareRefusal => "bare-refusal",
             Rule::SetCompare => "set-compare",
             Rule::SilentFontSkip => "silent-font-skip",
             Rule::DialogBeforePanel => "dialog-before-panel",
@@ -504,12 +547,18 @@ impl Rule {
             Rule::MessageBorrow => "message-borrow",
             Rule::DroppedFrame => "dropped-frame",
             Rule::HeldWait => "held-wait",
+            Rule::UnheldAnswer => "unheld-answer",
             Rule::WrittenId => "written-id",
+            Rule::LastByName => "last-by-name",
             Rule::EmptyMaximum => "empty-maximum",
             Rule::FillPresence => "fill-presence",
             Rule::ColorPresence => "color-presence",
             Rule::UnpaintedStroke => "unpainted-stroke",
             Rule::UnpaintedBounds => "unpainted-bounds",
+            Rule::ThreadLimit => "thread-limit",
+            Rule::PrivateGuides => "private-guides",
+            Rule::NameScanInLoop => "name-scan-in-loop",
+            Rule::PairedSearch => "paired-search",
         }
     }
 
@@ -594,6 +643,9 @@ impl Rule {
             Rule::SessionFonts => {
                 "hold `FontDb::global().lend_document_composite_fonts(&doc.composite_fonts)` while the type of a document is laid out: the font database keeps those of the session before"
             }
+            Rule::BareRefusal => {
+                "clone the parameters of the row and change only the one that has to be refused, or assert that the error names it: a missing parameter is refused too"
+            }
             Rule::SetCompare => "compare a sorted `Vec` on each side, or assert the length of the list too",
             Rule::SilentFontSkip => {
                 "use a bundled font and require it, or print `SKIPPED: …` before the return, after an assertion that `CRAFT_FONTS_REQUIRED` is not 1 when craft-fonts supplies the font"
@@ -625,8 +677,14 @@ impl Rule {
             Rule::HeldWait => {
                 "let the held work go on first, or wait only for the work that is not held (`font_downloads.join_list()`): the test's thread waits for a thread that waits for the test"
             }
+            Rule::UnheldAnswer => {
+                "set `hold_answers = true` before the save or the pick that starts the comparison, and take the answer with `wait_for_checks` after the assertion: the thread can answer first"
+            }
             Rule::WrittenId => {
                 "give the object an id other than 1, and call `d.fix_next_id()` after the last `insert`, or `d.raise_next_id(10_000)` on the new document, so that no other object gets its id"
+            }
+            Rule::LastByName => {
+                "look for the control among the nodes inside its dialog, or keep the controls of the name in a local and assert that `found.len()` is 1: the tree lists its nodes in the order of a hash map"
             }
             Rule::EmptyMaximum => {
                 "also assert the number of entries, or that there are some: the maximum of an empty collection is the start value of the `fold`"
@@ -642,6 +700,18 @@ impl Rule {
             }
             Rule::UnpaintedBounds => {
                 "take only the paths that draw, or assert that each path draws: `n.appearance.has_drawn_fill() || n.appearance.has_drawn_stroke()`; for the members of a compound path, look at the compound"
+            }
+            Rule::ThreadLimit => {
+                "call the function that does the work on the thread that asks, such as `crate::import::read` instead of `import_with_report`; or set the limit, or set and read the counter, inside the closure that the other thread runs"
+            }
+            Rule::PrivateGuides => {
+                "compare the labels and the lines that `overlays(&cx)` returns; it can take the place of `snap.guides()`, or stand next to it"
+            }
+            Rule::NameScanInLoop => {
+                "keep the names in a `HashSet` next to the list, or their places in a `HashMap`, filled before the loop: a file with many names makes the loop take the square of their number. If the list stays short, say what limits it in an allow comment"
+            }
+            Rule::PairedSearch => {
+                "search once for whichever comes first, with `rest.find(['{', ';'])` or a helper like `find_any` in crates/svg/src/import/scan.rs: a text that holds one of them many times makes each pass read all of the rest for the other"
             }
         }
     }
@@ -695,8 +765,8 @@ impl Hit {
 
 /// What the rules need beyond the file: asserting helper names by crate, the variables CI sets, the
 /// `cfg` predicates each file's module inherits from the `mod` declarations above it, by module the
-/// titles of the collapsible sections with whether each starts open, and the parameters each command
-/// lists.
+/// titles of the collapsible sections with whether each starts open, the parameters each command
+/// lists, and by crate the limits of a thread with the functions that work on another one.
 #[derive(Default)]
 pub struct Ctx {
     pub helpers: HashMap<String, HashSet<String>>,
@@ -704,6 +774,7 @@ pub struct Ctx {
     pub module_cfgs: HashMap<String, Vec<String>>,
     pub sections: HashMap<String, HashMap<String, Option<bool>>>,
     pub params: HashMap<String, BTreeSet<String>>,
+    pub threads: thread_limit::Threads,
 }
 
 /// Whether a parent file's changed lines touch a `mod` declaration or `cfg` attribute that `gates`
@@ -728,6 +799,41 @@ fn route_gate_changed(
     gate_changed(gates, changed)
         || base_gates.is_some_and(|g| g.sources.iter().any(|(parent, _)| changed.contains_key(parent)))
         || base_overrides.get(path).is_some_and(|routes| routes.iter().any(|(parent, _)| changed.contains_key(parent)))
+}
+
+/// The slow loops among `hits`, which no changed line of the file touches, that the lint did not
+/// report at the base: only test builds had the loop, in a module file or in an inline module, or an
+/// allow comment left it out. The file at `base` is read under `base_ctx`. A loop is known by the line
+/// of its hit, which the diff follows to the base, so a module that gets another name keeps its loops,
+/// and an equal loop elsewhere in the file does not stand in for one.
+fn newly_slow(root: &Path, base: &str, path: &str, hits: &[Hit], base_ctx: &Ctx) -> Result<Vec<Hit>, String> {
+    let slow = |h: &Hit| matches!(h.rule, Rule::NameScanInLoop | Rule::PairedSearch);
+    if !hits.iter().any(slow) {
+        return Ok(vec![]);
+    }
+    // With the blank lines at its start, which the lines of the diff count.
+    let Some(base_src) = read_git_blob_verbatim(root, base, path, MAX_FILE) else { return Ok(vec![]) };
+    let known: HashSet<(Rule, usize)> = lint_file(path, &base_src, base_ctx).iter().filter(|h| slow(h)).map(|h| (h.rule, h.line)).collect();
+    let diff = line_diff(root, base, &format!(":(literal){path}"))?;
+    let is_known = |h: &Hit| base_line(&diff, h.line).is_some_and(|line| known.contains(&(h.rule, line)));
+    Ok(hits.iter().filter(|h| slow(h) && !is_known(h)).cloned().collect())
+}
+
+/// The line of the old side that `line` of the new side is in `diff`, the [`line_diff`] of one file,
+/// or `None` for a line that the change adds.
+fn base_line(diff: &str, line: usize) -> Option<usize> {
+    let mut old = line;
+    for hunk in diff.lines().filter_map(|l| l.strip_prefix("@@ ")) {
+        let ((old_start, old_count), (start, count)) = (hunk_side(hunk, '-')?, hunk_range(hunk)?);
+        // The first line after the hunk: a side without lines names the line before it.
+        let (old_next, next) = (old_start + old_count.max(1), start + count.max(1));
+        if line >= next {
+            old = old_next + (line - next);
+        } else {
+            return (count == 0 || line < start).then_some(old);
+        }
+    }
+    Some(old)
 }
 
 /// A source file read from the work tree, or `None` when it is missing or larger than [`MAX_FILE`].
@@ -759,7 +865,8 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         let overrides = with_root_routes(path_overrides(sources.iter().map(|(p, s)| (p.as_str(), s.as_str()))), &files);
         let module_cfgs = module_cfgs(&files, &read_work, &overrides);
         let params = command_params::listed(&sources);
-        let ctx = Ctx { helpers: asserting_helpers(&sources), ci_env, module_cfgs, sections: section_name::titles(&sources), params };
+        let (sections, threads) = (section_name::titles(&sources), thread_limit::threads(&sources));
+        let ctx = Ctx { helpers: asserting_helpers(&sources), ci_env, module_cfgs, sections, params, threads };
         let hits: Vec<Hit> = parallel::map(&sources, |(p, s)| lint_file(p, s, &ctx)).into_iter().flatten().collect();
         print!("{}", report(&hits, sources.len()));
         return Ok(());
@@ -796,9 +903,10 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     }
     let beside = read_all(root, &helper_files)?;
     // A test of any crate can run a command, so the commands are read wherever the change is.
-    let commands: Vec<String> = files.iter().filter(|p| command_params::declares(p)).cloned().collect();
+    let commands: Vec<String> = files.iter().filter(|p| command_specs::declares(p)).cloned().collect();
     let params = command_params::listed(&read_all(root, &commands)?);
-    let ctx = Ctx { helpers: asserting_helpers(&beside), ci_env, module_cfgs, sections: section_name::titles(&beside), params };
+    let (sections, threads) = (section_name::titles(&beside), thread_limit::threads(&beside));
+    let ctx = Ctx { helpers: asserting_helpers(&beside), ci_env, module_cfgs, sections, params, threads };
     // The gates the parent declarations gave at the base: a parent edit counts against a child's
     // test when it becomes newly off or moves from report-only to failing.
     let base_gates = module_gates(&gated, &read_base, &base_overrides);
@@ -825,10 +933,11 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     let hits = parallel::map(&sources, |(path, src)| lint_file(path, src, &ctx));
     for ((path, src), hits) in sources.into_iter().zip(hits) {
         let parent_changed = route_changed(&path);
+        let lines = changed.get(&path).and_then(Option::as_ref);
+        let untouched: Vec<Hit> = hits.iter().filter(|h| !touches(h, lines)).cloned().collect();
+        let slow = newly_slow(root, &base, &path, &untouched, &base_ctx)?;
         for hit in hits {
-            if touches(&hit, changed.get(&path).and_then(Option::as_ref))
-                || (hit.rule == Rule::NeverRun && parent_changed && newly_off(&path, &src, &hit))
-            {
+            if touches(&hit, lines) || (hit.rule == Rule::NeverRun && parent_changed && newly_off(&path, &src, &hit)) || slow.contains(&hit) {
                 counted.push(hit);
             } else {
                 older += 1;
@@ -837,7 +946,9 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     }
     for path in below.iter().filter(|p| route_changed(p)) {
         let Some(src) = read_work(path) else { continue };
-        counted.extend(lint_file(path, &src, &ctx).into_iter().filter(|h| h.rule == Rule::NeverRun && newly_off(path, &src, h)));
+        let hits = lint_file(path, &src, &ctx);
+        counted.extend(hits.iter().filter(|h| h.rule == Rule::NeverRun && newly_off(path, &src, h)).cloned());
+        counted.extend(newly_slow(root, &base, path, &hits, &base_ctx)?);
     }
     finish(&counted, older, present.len(), &base)
 }
@@ -1218,11 +1329,10 @@ fn resolve_base(root: &Path, explicit: Option<String>) -> Result<String, String>
     Err("test-lint: no upstream/main or origin/main to compare with; pass --base <rev> or set TEST_LINT_BASE".into())
 }
 
-/// The changed files since `base` with their changed lines (new numbering); `None` for a file that
-/// is new or untracked. A pure deletion marks the lines before and after it, or line 1 at the top
-/// of the file.
-fn changed_lines(root: &Path, base: &str) -> Result<BTreeMap<String, Option<BTreeSet<usize>>>, String> {
-    let diff = git(
+/// The patch from `base` to the work tree of the files that `files`, a Git pathspec, names, without
+/// lines around the changed ones.
+fn line_diff(root: &Path, base: &str, files: &str) -> Result<String, String> {
+    git(
         root,
         &[
             "-c",
@@ -1241,9 +1351,16 @@ fn changed_lines(root: &Path, base: &str) -> Result<BTreeMap<String, Option<BTre
             "--dst-prefix=b/",
             base,
             "--",
-            "*.rs",
+            files,
         ],
-    )?;
+    )
+}
+
+/// The changed files since `base` with their changed lines (new numbering); `None` for a file that
+/// is new or untracked. A pure deletion marks the lines before and after it, or line 1 at the top
+/// of the file.
+fn changed_lines(root: &Path, base: &str) -> Result<BTreeMap<String, Option<BTreeSet<usize>>>, String> {
+    let diff = line_diff(root, base, "*.rs")?;
     // A base line inside a literal or a test can affect a finding even when it looks inert.
     // A file that cannot be read counts as all such lines.
     let test_lines: RefCell<HashMap<String, Option<BTreeSet<usize>>>> = RefCell::default();
@@ -1360,8 +1477,7 @@ fn parse_diff_in(
 
 /// The first old line of a hunk header's `-a,b +c,d @@`.
 fn hunk_old_start(hunk: &str) -> Option<usize> {
-    let old = hunk.split_whitespace().find(|w| w.starts_with('-'))?.trim_start_matches('-');
-    old.split(',').next()?.parse().ok()
+    hunk_side(hunk, '-').map(|(start, _)| start)
 }
 
 /// Base lines where deleting a blank line or comment can change a test finding.
@@ -1437,10 +1553,16 @@ fn patch_path(label: &str) -> Option<String> {
 /// `(start, count)` of the new side of a hunk header's `-a,b +c,d @@`. A pure deletion has count 0
 /// and sits between lines c and c + 1; c = 0 places it before line 1.
 fn hunk_range(hunk: &str) -> Option<(usize, usize)> {
-    let new = hunk.split_whitespace().find(|w| w.starts_with('+'))?.trim_start_matches('+');
-    match new.split_once(',') {
+    hunk_side(hunk, '+')
+}
+
+/// `(start, count)` of the side of a hunk header that `sign` marks: `-` for the old one, `+` for the
+/// new one.
+fn hunk_side(hunk: &str, sign: char) -> Option<(usize, usize)> {
+    let side = hunk.split_whitespace().find_map(|w| w.strip_prefix(sign))?;
+    match side.split_once(',') {
         Some((s, c)) => Some((s.parse().ok()?, c.parse().ok()?)),
-        None => Some((new.parse().ok()?, 1)),
+        None => Some((side.parse().ok()?, 1)),
     }
 }
 
@@ -3012,6 +3134,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(cache_key::hits(&file));
     hits.extend(command_params::hits(&file, &ctx.params));
     hits.extend(session_fonts::hits(&file));
+    hits.extend(bare_refusal::hits(&file));
     hits.extend(set_compare::hits(&file));
     hits.extend(font_skip::hits(&file));
     hits.extend(panel_dialog::hits(&file));
@@ -3025,12 +3148,18 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(message_borrow::hits(&file));
     hits.extend(dropped_frame::hits(&file));
     hits.extend(held_wait::hits(&file));
+    hits.extend(unheld_answer::hits(&file));
     hits.extend(written_id::hits(&file));
+    hits.extend(last_by_name::hits(&file));
     hits.extend(empty_maximum::hits(&file));
     hits.extend(fill_presence::hits(&file));
     hits.extend(color_presence::hits(&file));
     hits.extend(unpainted_stroke::hits(&file));
     hits.extend(unpainted_bounds::hits(&file));
+    hits.extend(thread_limit::hits(&file, &ctx.threads));
+    hits.extend(private_guides::hits(&file));
+    hits.extend(name_scan::hits(&file, inherited_cfgs));
+    hits.extend(paired_search::hits(&file, inherited_cfgs));
     let allows = allows(src, &file.m);
     hits.retain(|h| {
         let first = if h.rule == Rule::AllUnguarded { h.line } else { h.first };
@@ -3266,14 +3395,21 @@ fn let_pattern_end(body: &[u8], mut end: usize) -> usize {
 /// Whether the `let` pattern in `body[start..end]` binds `name`: not in its type annotation
 /// (`let cb: body = …`) or as a field label (`let Row { near: _ } = …`).
 fn pattern_binds(body: &[u8], name: &[u8], start: usize, end: usize) -> bool {
+    !pattern_places(body, name, start, end).is_empty()
+}
+
+/// Where the `let` pattern in `body[start..end]` binds `name`, as [`pattern_binds`] tells it.
+fn pattern_places(body: &[u8], name: &[u8], start: usize, end: usize) -> Vec<usize> {
     let annotation = annotation_start(body, start, end);
-    words(body, name, start, annotation).into_iter().any(|at| {
+    let mut places = words(body, name, start, annotation);
+    places.retain(|&at| {
         let after = skip_ws(body, at + name.len());
         let label = after != annotation && body.get(after) == Some(&b':') && body.get(after + 1) != Some(&b':');
         // A path segment (`let model::near = …`) names a constant or unit struct.
         let path = body[..at].trim_ascii_end().ends_with(b"::") || body[after..].starts_with(b"::");
         !label && !path
-    })
+    });
+    places
 }
 
 /// The offset of a `let` pattern's type annotation in `body[start..end]`: its `:` outside the
@@ -12784,7 +12920,7 @@ fn in_opposite_if_branch(b: &[u8], from: usize, at: usize, to: usize, may_repeat
             return false;
         }
         let other = skip_ws(b, next + 4);
-        block_arm_end(b, other).is_some_and(|end| other <= to && to < end) && !(may_repeat && in_shared_loop(b, from, kw, to))
+        block_like_close(b, other).is_some_and(|close| other <= to && to <= close) && !(may_repeat && in_shared_loop(b, from, kw, to))
     })
 }
 
@@ -20583,6 +20719,18 @@ mod tests {
     }
 
     #[test]
+    fn a_line_is_followed_to_the_base_through_the_hunks_before_it() {
+        // Two lines added after line 3, line 10 replaced, two lines deleted from line 20 on.
+        let diff = "--- a/a.rs\n+++ b/a.rs\n@@ -3,0 +4,2 @@ fn f() {\n+a\n+b\n@@ -10 +12 @@\n-c\n+d\n@@ -20,2 +21,0 @@\n-e\n-f\n";
+        let lines = [(3, Some(3)), (4, None), (5, None), (6, Some(4)), (11, Some(9)), (12, None), (13, Some(11)), (21, Some(19)), (22, Some(22))];
+        for (line, base) in lines {
+            assert_eq!(base_line(diff, line), base, "line {line}");
+        }
+        assert_eq!(base_line("@@ -1,2 +0,0 @@\n-a\n-b\n", 1), Some(3), "the first lines are deleted");
+        assert_eq!(base_line("", 7), Some(7), "a file without a change");
+    }
+
+    #[test]
     fn deleting_the_first_attribute_changes_the_remaining_test() {
         let path = "crates/x/src/tests.rs";
         for (prefix, anchor) in [("", 0), ("fn before() {}\n", 1)] {
@@ -21549,6 +21697,72 @@ mod tests {
         let gates = module_gates(&["crates/x/src/platform/child.rs".to_owned()], &read, &Overrides::new());
         assert!(gate_changed(gates.get("crates/x/src/platform/child.rs"), &lib(&[3])), "a line inside the inline module's predicate");
         assert!(!gate_changed(gates.get("crates/x/src/platform/child.rs"), &lib(&[8])), "a declaration outside the inline module");
+    }
+
+    #[test]
+    fn a_slow_loop_counts_when_its_module_stops_being_test_code() {
+        let child = "crates/x/src/child.rs";
+        let src = "fn read(mut s: &str) {\n    while s.find('a') < s.find('b') {\n        s = &s[1..];\n    }\n}\n";
+        let cfgs = |lib: &str| {
+            let read = |p: &str| (p == "crates/x/src/lib.rs").then(|| lib.to_owned());
+            module_cfgs(&[child.to_owned()], &read, &Overrides::new())
+        };
+        let hits = lint_file(child, src, &Ctx { module_cfgs: cfgs("mod child;\n"), ..ctx() });
+        assert_eq!(hits.iter().map(|h| h.rule).collect::<Vec<_>>(), [Rule::PairedSearch]);
+        let repo = TempRepo::new("slow-loop");
+        std::fs::create_dir_all(repo.join("crates/x/src")).unwrap();
+        git(&repo, &["init", "--quiet"]).unwrap();
+        let counted = |src: &str, lib: &str, base: Option<&str>| {
+            // The file has another name at the base when it is new.
+            let before = repo.join(if base.is_some() { child } else { "crates/x/src/other.rs" });
+            let _ = std::fs::remove_file(repo.join(child));
+            std::fs::write(before, base.unwrap_or_default()).unwrap();
+            git(&repo, &["add", "-A"]).unwrap();
+            let tree = git(&repo, &["write-tree"]).unwrap();
+            std::fs::write(repo.join(child), src).unwrap();
+            let hits = lint_file(child, src, &Ctx { module_cfgs: cfgs("mod child;\n"), ..ctx() });
+            let slow = newly_slow(&repo, &tree, child, &hits, &Ctx { module_cfgs: cfgs(lib), ..ctx() }).unwrap();
+            slow.iter().map(|h| h.line).collect::<Vec<_>>()
+        };
+        for (lib, base, lines, case) in [
+            ("#[cfg(test)]\nmod child;\n", Some(src), vec![2], "test code at the base"),
+            ("mod child;\n", Some(src), vec![], "it shipped at the base"),
+            ("#[cfg(unix)]\nmod child;\n", Some(src), vec![], "it shipped on some systems at the base"),
+            ("mod child;\n", None, vec![], "a new file, whose own lines count"),
+        ] {
+            assert_eq!(counted(src, lib, base), lines, "{case}");
+        }
+        // Blank lines at the start of the file count in both sources.
+        let blank = format!("\n\n{src}");
+        assert_eq!(counted(&format!("{blank}fn next() {{}}\n"), "mod child;\n", Some(&blank)), Vec::<usize>::new());
+        // An inline module of the file, which has the lines of the loop at the base too.
+        let inline = |attr: &str| format!("{attr}mod old {{\n{src}}}\n");
+        for (attr, lines) in [("#[cfg(test)]\n", vec![3]), ("#[cfg(all(test, unix))]\n", vec![3]), ("#[cfg(unix)]\n", vec![]), ("\n", vec![])] {
+            assert_eq!(counted(&inline(""), "mod child;\n", Some(&inline(attr))), lines, "{attr}");
+        }
+        // The same loop also ships in another module at the base, and only the one in `old` is new.
+        let twice = |attr: &str| format!("{}mod new {{\n{src}}}\n", inline(attr));
+        assert_eq!(counted(&twice(""), "mod child;\n", Some(&twice("#[cfg(test)]\n"))), [3]);
+        // The change also takes the loop that shipped away, which has the same line.
+        let gone = |attr: &str, end: &str| format!("{}{}", inline(attr), src.replace("s.find('b') {", end));
+        assert_eq!(counted(&gone("", "9 {"), "mod child;\n", Some(&gone("#[cfg(test)]\n", "s.find('b') {"))), [3]);
+        // A module with another name has the loop it had.
+        let renamed = inline("").replace("mod old", "mod new");
+        assert_eq!(counted(&renamed, "mod child;\n", Some(&inline(""))), Vec::<usize>::new());
+        // So does one that takes the name of a module that the change removes.
+        assert_eq!(counted(&renamed, "mod child;\n", Some(&format!("{}mod new {{}}\n", inline("")))), Vec::<usize>::new());
+        assert_eq!(counted(&renamed, "mod child;\n", Some(&format!("mod new {{}}\n{}", inline("")))), Vec::<usize>::new());
+        // The module that shipped the loop goes, and the one that only test builds had ships it under
+        // another name. In the other order, the test code goes and the loop that shipped stays.
+        let module = |attr: &str, name: &str, before: &str| format!("{attr}mod {name} {{\n{before}{src}}}\n");
+        let (tested, note) = ("#[cfg(test)]\n", "fn note() {}\n");
+        let promoted = module("", "a", "") + &module(tested, "t", note);
+        assert_eq!(counted(&module("", "u", note), "mod child;\n", Some(&promoted)), [4]);
+        let kept = module("", "a", note) + &module(tested, "t", "");
+        assert_eq!(counted(&module("", "u", note), "mod child;\n", Some(&kept)), Vec::<usize>::new());
+        let allowed = src.replace("    while", "    // test-lint: allow paired-search a line has at most 80 characters\n    while");
+        assert_ne!(src, allowed);
+        assert_eq!(counted(src, "mod child;\n", Some(&allowed)), [2], "the change takes the allow comment away");
     }
 
     #[test]

@@ -392,13 +392,17 @@ pub(crate) fn targets(components: &str) -> Result<std::collections::BTreeSet<cha
     Ok(rules(components)?.into_iter().filter_map(|(target, _)| glyph_character(target)).collect())
 }
 
-/// The `mapped` characters that component recipes can build from the `drawn` ones, and those.
+/// The `mapped` characters that component recipes can build from the `drawn` ones, and those. A drawing on the artboard
+/// of a recipe's own glyph does not take the place of its parts.
 pub(crate) fn built(
     components: &str,
     mapped: &[(char, usize)],
     mut drawn: std::collections::BTreeSet<char>,
 ) -> Result<std::collections::BTreeSet<char>, String> {
     let recipes = rules(components)?;
+    for ch in recipes.iter().filter_map(|&(target, _)| glyph_character(target)) {
+        drawn.remove(&ch);
+    }
     // A font with deeper recipes is refused.
     for _ in 0..8 {
         let before = drawn.len();

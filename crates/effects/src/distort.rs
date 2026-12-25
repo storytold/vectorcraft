@@ -4,6 +4,8 @@ use craft_geom::kurbo::ParamCurveDeriv;
 use craft_geom::{Affine, Anchor, CubicBez, ParamCurve, PathData, PathSeg, Point, Rect, SubPath, Vec2};
 use craft_pathops::addons::pathtools::insert_at;
 use serde_json::{Map, Value};
+use vectorcraft_doc::random_transform::share;
+pub(crate) use vectorcraft_doc::random_transform::{MAX_MOVE, MAX_SCALE, SCALE_SHARES_SWAPPED};
 use vectorcraft_doc::segment_length::{segment_length, segment_param, segment_point};
 use vectorcraft_doc::{Appearance, Effect};
 
@@ -191,9 +193,6 @@ pub(crate) fn transform_offsets(ps: &[Value], path: &PathData) -> Option<Vec<Vec
     Some(offsets)
 }
 
-/// Largest scale (%) and move (pt) the Transform effect takes.
-pub(crate) const MAX_SCALE: f64 = 100_000.0;
-pub(crate) const MAX_MOVE: f64 = 1.0e7;
 /// The Transform effect's copies stop before one reaches further than this (pt) from the origin.
 pub(crate) const MAX_REACH: f64 = 1.0e9;
 /// Most anchors a Transform effect's copies make of a path, the original included: 1000 copies of
@@ -316,7 +315,7 @@ pub(crate) fn transform_map(b: Rect, p: &Value, seed: u64) -> (Affine, usize) {
 pub(crate) fn transform_affine(b: Rect, p: &Value, seed: u64) -> Affine {
     let random = flag(p, "random", false);
     // The share (0..1) of value `k` applied.
-    let share = |k: u64| if random { (noise(seed, k, 0, 0) + 1.0) / 2.0 } else { 1.0 };
+    let share = |k: u64| if random { share(seed, k) } else { 1.0 };
     let scale = |key: &str, k: u64| 1.0 + (num(p, key, 100.0).clamp(-MAX_SCALE, MAX_SCALE) / 100.0 - 1.0) * share(k);
     let reflect = |key: &str| if flag(p, key, false) { -1.0 } else { 1.0 };
     let on_box = || craft_geom::reference_point(crate::raster::reference_box(b, p, seed, Affine::IDENTITY), reference(p));
@@ -386,9 +385,6 @@ pub fn transform_growth(effects: &[vectorcraft_doc::Effect], seed: Option<u64>) 
 /// The parameter of a Transform effect in placed art that holds the linear map `[a, b, c, d]` its
 /// move goes through once Random has taken its shares ([`crate::placed`]).
 pub(crate) const MOVE_MAP: &str = "moveMap";
-/// The parameter of a Transform effect in placed art whose horizontal and vertical scales have
-/// changed places: with Random on, their shares do too.
-pub(crate) const SCALE_SHARES_SWAPPED: &str = "scaleSharesSwapped";
 
 /// The move of the Transform effect with params `p`, within the largest it takes, before its
 /// [`MOVE_MAP`].

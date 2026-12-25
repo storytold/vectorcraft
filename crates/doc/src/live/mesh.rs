@@ -7,7 +7,10 @@ use super::{
     lerp_color, one,
 };
 
+mod extent;
 mod slide;
+
+pub(super) use extent::surface_extent;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MeshPoint {
@@ -2096,9 +2099,9 @@ fn catmull(p0: Vec2, p1: Vec2, p2: Vec2, p3: Vec2, t: f64) -> Vec2 {
     0.5 * (2.0 * p1 + (p2 - p0) * t + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2 + (3.0 * p1 - p0 - 3.0 * p2 + p3) * t3)
 }
 
-/// Point map from the unit square onto a point grid (tensor-product Catmull-Rom; linear
-/// extrapolation at the borders so an undistorted grid is the identity, also past the square).
-pub(super) fn grid_eval(rows: usize, cols: usize, pts: &[Point], u: f64, v: f64) -> Point {
+/// The 4×4 points, row by row, that patch (`ri`, `ci`) of the smooth surface through a point grid
+/// is made from: its corners and the points round them, past the borders by linear extrapolation.
+fn grid_neighbors(rows: usize, cols: usize, pts: &[Point], ri: i64, ci: i64) -> [[Vec2; 4]; 4] {
     let at = |r: i64, c: i64| -> Vec2 {
         let rr = r.clamp(0, rows as i64);
         let cc = c.clamp(0, cols as i64);
@@ -2117,16 +2120,27 @@ pub(super) fn grid_eval(rows: usize, cols: usize, pts: &[Point], u: f64, v: f64)
         }
         p
     };
+    std::array::from_fn(|k| std::array::from_fn(|j| at(ri - 1 + k as i64, ci - 1 + j as i64)))
+}
+
+/// Point map from the unit square onto a point grid (tensor-product Catmull-Rom; linear
+/// extrapolation at the borders so an undistorted grid is the identity, also past the square).
+pub(super) fn grid_eval(rows: usize, cols: usize, pts: &[Point], u: f64, v: f64) -> Point {
     // Past the grid's edges the outer patches go on (art can reach past the content's box).
     let (su, sv) = (u * cols as f64, v * rows as f64);
     let (ci, ri) = ((su.floor() as i64).clamp(0, cols as i64 - 1), (sv.floor() as i64).clamp(0, rows as i64 - 1));
     let (fu, fv) = (su - ci as f64, sv - ri as f64);
-    let mut rowsv = [Vec2::ZERO; 4];
-    for (k, rv) in rowsv.iter_mut().enumerate() {
-        let r = ri - 1 + k as i64;
-        *rv = catmull(at(r, ci - 1), at(r, ci), at(r, ci + 1), at(r, ci + 2), fu);
-    }
-    catmull(rowsv[0], rowsv[1], rowsv[2], rowsv[3], fv).to_point()
+    let [a, b, c, d] = grid_neighbors(rows, cols, pts, ri, ci).map(|[a, b, c, d]| catmull(a, b, c, d, fu));
+    catmull(a, b, c, d, fv).to_point()
+}
+
+/// The Bézier net a warp of `kind` draws with over content bounds `src`: `None` for a mesh, a top
+/// object, and a warp that draws with [`warp_point`].
+fn warp_net(kind: &EnvelopeKind, src: Rect) -> Option<WarpNet> {
+    let EnvelopeKind::Warp { style, bend, h, v, horizontal, version } = kind else { return None };
+    let share = |x: &f64| x.clamp(-100.0, 100.0) / 100.0;
+    let style = WarpStyle::from_id(style).unwrap_or(WarpStyle::Arc);
+    uses_net(*version).then(|| WarpNet::new(style, share(bend), share(h), share(v), src.width(), src.height(), !*horizontal))
 }
 
 /// The surface (u, v ∈ [0,1]) an envelope of `kind` maps content onto, for content whose bounds in
@@ -2135,12 +2149,11 @@ pub(super) fn grid_eval(rows: usize, cols: usize, pts: &[Point], u: f64, v: f64)
 pub(super) fn surface_of<'a>(kind: &'a EnvelopeKind, src: Rect, frame: Affine) -> Box<dyn Fn(f64, f64) -> Point + 'a> {
     let flat = move |u: f64, v: f64| frame * Point::new(src.x0 + u * src.width(), src.y0 + v * src.height());
     match kind {
-        EnvelopeKind::Warp { style, bend, h: dh, v: dv, horizontal, version } => {
+        EnvelopeKind::Warp { style, bend, h: dh, v: dv, horizontal, .. } => {
             let st = WarpStyle::from_id(style).unwrap_or(WarpStyle::Arc);
             let b = bend.clamp(-100.0, 100.0) / 100.0;
             let (dh, dv) = (dh.clamp(-100.0, 100.0) / 100.0, dv.clamp(-100.0, 100.0) / 100.0);
-            if uses_net(*version) {
-                let net = WarpNet::new(st, b, dh, dv, src.width(), src.height(), !*horizontal);
+            if let Some(net) = warp_net(kind, src) {
                 // Content with no width or no height takes the middle of the patch along that side.
                 let (flat_u, flat_v) = (src.width() <= 0.0, src.height() <= 0.0);
                 return Box::new(move |u: f64, v: f64| {

@@ -241,6 +241,7 @@ pub(crate) fn sample_color_at(cx: &ToolContext, p: Point) -> Option<Color> {
 
 /// Opacity-mask luminance after compositing solid painted items and children. `None` means the
 /// bounded sampler could not establish coverage, so callers keep the conservative margin hit.
+/// Template layers in the mask's art count only while the view shows them, as on the canvas.
 pub(crate) fn sample_mask_value(cx: &ToolContext, mask: &vectorcraft_doc::OpacityMask, p: Point) -> Option<f32> {
     fn composite(s: &mut Sampler, levels: &mut [Option<Document>], n: &Node, p: Point) -> Option<(f32, f32)> {
         s.spend(1)?;
@@ -275,7 +276,8 @@ pub(crate) fn sample_mask_value(cx: &ToolContext, mask: &vectorcraft_doc::Opacit
                 if n.clips() {
                     return None;
                 }
-                for child in children {
+                let hide_templates = s.opts.hide_templates;
+                for child in children.iter().filter(|c| !c.hidden_by_view(hide_templates, false)) {
                     over(&mut out, composite(s, levels, child, p)?);
                 }
             }
@@ -1314,6 +1316,12 @@ impl Tool for EyedropperTool {
     }
     fn replace_text_reselection(&mut self, before: Option<DrawingSelection>) -> Option<DrawingSelection> {
         self.text_selection.replace_text_reselection(before)
+    }
+    fn edits_new_type(&self) -> bool {
+        self.text_selection.edits_new_type()
+    }
+    fn set_new_type(&mut self, new_type: bool) {
+        self.text_selection.set_new_type(new_type);
     }
 
     /// Accept a stop target, or the selection or the mesh points picked, transferred from the
@@ -4556,7 +4564,7 @@ mod tests {
         ] {
             let mut gradient = Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.0, a), GradientStop::new(1.0, b)]);
             gradient.stops[0].midpoint = 0.25;
-            let stops = cms::with_active(Arc::new(inks.clone()), || gradient.expanded_stops());
+            let stops = cms::with_active(Arc::new(inks.clone()), || gradient.with_black_midpoints().as_ref().unwrap_or(&gradient).expanded_stops());
             let mut g = GradientPaint::new(gradient);
             g.geom = Some(GradientGeom { start: Point::ZERO, end: Point::new(100.0, 0.0), aspect: 1.0, focal: None });
             let paint = Paint::Gradient(Box::new(g));

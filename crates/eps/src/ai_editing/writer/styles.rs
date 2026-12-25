@@ -37,7 +37,7 @@ pub(in crate::ai_editing) const PANEL_STYLES: &str = "graphic styles with gradie
 pub(in crate::ai_editing) const PANEL_EMPTY: &str =
     "a Graphic Styles panel with no style written opens from the editing data with a new document's styles";
 pub(in crate::ai_editing) const WARPED_IMAGES: &str = "images with a Warp after the first 256 envelopes, images with a Warp, paths with a Warp or an effect on a fill or stroke and objects of type with a Warp are written as their drawn look, without their Warp, in the editing data for other apps";
-pub(in crate::ai_editing) const WARPED_PATHS: &str = "paths and compound paths with a Warp on the object, or a Warp or another geometry effect on a fill or stroke, are written as their drawn look, without these effects, in the editing data for other apps when a Warp is one an earlier version of VectorCraft made, when one of these effects moves a gradient, when a fill or stroke has Roughen, Tweak, a Transform with copies or Random, a Free Distort whose corners don't make a parallelogram, a Scribble whose seed isn't 0, a Convert to Shape ellipse sized from the object, an Outline Stroke with a width of its own, an effect of a plug-in or add-on or an effect that isn't a geometry effect, when they have patterns, a gradient on a stroke or more than one, a gradient that repeats, reflects, is a freeform or contour gradient or has no stops or more than 256, brushes, arrowheads, dashes aligned to corners, or shadows, glows, feathers, blurs or Distort & Transform effects on the object, when they define a knockout shape or are clipping paths, when they are in a graph, blend, envelope, repeat, intertwine object or compound shape, in the art of a symbol or pattern, in an opacity mask of a symbol's art or a pattern's tile that is written as a copy of its art, in art cut to a clipping object that isn't a path, or in a group or layer whose own fills, strokes or effects change its objects, when they have more than 32 Warps on the object and effects on their fills and strokes in all or draw unlike their drawn look, and past the first 256 envelopes, images with a Warp, paths with a Warp or an effect on a fill or stroke and objects of type with a Warp or 1,024 comparisons with artboards";
+pub(in crate::ai_editing) const WARPED_PATHS: &str = "paths and compound paths with a Warp on the object, or a Warp or another geometry effect on a fill or stroke, are written as their drawn look, without these effects, in the editing data for other apps when a Warp is one an earlier version of VectorCraft made, when one of these effects moves a gradient, when a fill or stroke has Roughen, Tweak, a Transform with copies or Random, a Free Distort whose corners don't make a parallelogram, a Scribble whose seed isn't 0, a Convert to Shape ellipse sized from the object, an Outline Stroke with a width of its own, an effect of a plug-in or add-on or an effect that isn't a geometry effect, when they have patterns, a gradient on a stroke or more than one, a gradient that repeats, reflects, is a freeform or contour gradient or has no stops or more than 256, brushes, arrowheads, dashes aligned to corners, or shadows, glows, feathers, blurs or Distort & Transform effects on the object, when they define a knockout shape or are clipping paths, when they are in a graph, blend, envelope, repeat, intertwine object or compound shape, in the art of a symbol or pattern, in an opacity mask of a symbol's art or a pattern's tile that is written as a copy of its art, in art cut to a clipping object that isn't a path, or in a group or layer whose own fills, strokes or effects change its objects, when they have more than 32 Warps on the object and effects on their fills and strokes in all or draw unlike their drawn look, and past the first 256 envelopes, images with a Warp, paths with a Warp or an effect on a fill or stroke and objects of type with a Warp or 2,048 comparisons with artboards";
 pub(in crate::ai_editing) const STYLE_LINKS: &str = "links to graphic styles are left out of the editing data for other apps on type written as its outlines, images, symbol instances, knockout shapes and other objects that aren't written with their graphic style";
 
 /// Where a symbol's art is written ([`Writer::live_envelopes`]).
@@ -1835,10 +1835,10 @@ impl Writer<'_> {
     }
 
     /// Add to `out` the objects in `n`, art of the layers, whose paths are written without an art style
-    /// ([`Self::with_style`]): those of a graph written as a graph and those in art cut to a clipping
-    /// object that isn't a path. `within`: `n` is in such art. A path that baking made a group keeps its
-    /// id. Art of opacity masks is not looked at.
-    fn drawn_without_style(&self, n: &Node, within: bool, out: &mut HashSet<NodeId>) {
+    /// ([`Self::with_style`]): those of a graph sure to be written as a graph ([`Self::sure_graph`]) and
+    /// those in art cut to a clipping object that isn't a path. `within`: `n` is in such art. A path that
+    /// baking made a group keeps its id. Art of opacity masks is not looked at.
+    fn drawn_without_style(&mut self, n: &Node, within: bool, out: &mut HashSet<NodeId>) {
         if within {
             out.insert(n.id);
         }
@@ -1848,7 +1848,7 @@ impl Writer<'_> {
             }
             _ => false,
         };
-        let within = within || cut || (n.extras().graph.is_some() && self.graph_records(n).is_some());
+        let within = within || cut || (n.extras().graph.is_some() && self.sure_graph(n));
         n.children().into_iter().flatten().for_each(|c| self.drawn_without_style(c, within, out));
     }
 
@@ -1886,12 +1886,6 @@ impl Writer<'_> {
                 }
             });
         }
-        // The art of a pattern written as its tiles or as one period of its tiling is copied without
-        // art styles, its opacity masks' too.
-        let kept =
-            self.pattern_styled.iter().filter(|(name, objects)| !objects.is_empty() && matches!(self.tile_form(name), Some((TileForm::Tile, _))));
-        let defined = self.symbol_styled.iter().filter(|(name, _)| !unshown.contains(name.as_str()));
-        let definitions = defined.chain(kept).flat_map(|(_, objects)| objects.values());
         // A path whose gradient an effect moves is written as its drawn look and takes no check.
         let paths = |n: &&Arc<Node>| {
             compared_path(n)
@@ -1912,6 +1906,12 @@ impl Writer<'_> {
                 });
             });
         }
+        // The art of a pattern written as its tiles or as one period of its tiling is copied without
+        // art styles, its opacity masks' too.
+        let kept =
+            self.pattern_styled.iter().filter(|(name, objects)| !objects.is_empty() && matches!(self.tile_form(name), Some((TileForm::Tile, _))));
+        let defined = self.symbol_styled.iter().filter(|(name, _)| !unshown.contains(name.as_str()));
+        let definitions = defined.chain(kept).flat_map(|(_, objects)| objects.values());
         let no_page = Some(Rect::new(f64::INFINITY, f64::INFINITY, f64::INFINITY, f64::INFINITY));
         let place = |n: &Arc<Node>| if n.visible && outside.contains(&n.id) { reach(n) } else { no_page };
         let mut warped: Vec<Option<Rect>> = self.styled.values().filter(|n| !drawn_alone.contains(&n.id)).filter(paths).map(place).collect();
