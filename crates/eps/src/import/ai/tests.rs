@@ -9904,6 +9904,29 @@ fn an_envelope_takes_a_style_of_effects_live_or_as_its_drawn_art() {
     }
 }
 
+/// The drawn art kept for a live envelope is one path here, not a group: it takes the effects of a
+/// style without fills and strokes and keeps its own fill.
+#[test]
+fn the_drawn_path_of_a_live_envelope_keeps_its_fill_under_a_style_of_effects() {
+    let drawn = envelope_content();
+    let own = envelope_of(&straight_mesh(1, 1, (120.0, 60.0)), ENVELOPE_KEYS, &drawn, 2, &drawn);
+    // The envelope's contents are the first group of this art, its drawn art the last.
+    let group = format!("\nu\n{drawn}U\n");
+    let at = own.rfind(&group).unwrap();
+    let own = format!("{}\n{drawn}{}", &own[..at], &own[at + group.len()..]);
+    let hidden: String = own.lines().map(|l| if l.starts_with("%_") { format!("{l}\n") } else { format!("%_{l}\n") }).collect();
+    let styled = format!("0 Ae\nu\n{drawn}U\n{hidden}1 (Shadow) XW\n");
+    let r = read_ok(&(styles_and_list(&[shadow_style("Shadow")], &["Shadow"]) + &layer(&styled)));
+    let a = art(&r.doc);
+    let [envelope] = a.as_slice() else { panic!("{a:#?}") };
+    assert!(matches!(envelope.kind, NodeKind::Envelope { .. }), "{envelope:#?}");
+    let [(id, path)] = r.envelopes_drawn.as_slice() else { panic!("{:#?}", r.envelopes_drawn) };
+    assert_eq!(*id, envelope.id);
+    assert!(matches!(path.kind, NodeKind::Path { .. }), "{path:#?}");
+    assert_eq!(fill(path).color(), Some(Color::rgb(1.0, 0.0, 0.0)));
+    assert_eq!(path.appearance.effects.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["stylize.dropShadow"]);
+}
+
 /// The drawn art kept for a live envelope is linked to the graphic style the envelope is linked to: it
 /// may take the envelope's place again.
 #[test]
