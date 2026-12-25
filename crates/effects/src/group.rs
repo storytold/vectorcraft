@@ -286,9 +286,20 @@ fn leaves_inside(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, no
                     let hook = hook.is_some().then_some(&region as OutlineHook);
                     in_region(true, || leaves(doc, framed.as_ref().unwrap_or(c), hook, nodes, out));
                 }
+                let first = out.len();
                 // The original shapes of a Shaper group are not drawn, so they take no part.
                 for c in children.iter().skip(usize::from(n.clips() || n.extras().shaper.is_some())) {
                     leaves(doc, c, hook, nodes, out);
+                }
+                // The art of a path or compound shape in a group with an effect, which its own effects
+                // left no path in. An instance's art has the marks of the objects in it. In type's art it
+                // stays one of the type's shapes.
+                if out.len() == first && n.extras().drawn_object && !n.extras().drawn_instance && !nodes.spent() {
+                    let mut emptied = empty_operand(n);
+                    if let Some(source) = n.extras().shape_source {
+                        emptied.extras_mut().shape_source = Some(source);
+                    }
+                    out.push(emptied);
                 }
             }
         },
@@ -825,13 +836,7 @@ fn reshaped_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nod
                 let painted = gives_pieces(n).then(|| own_effects_of_area(n)).and_then(|effects| {
                     let mut path = area.clone();
                     path.appearance = Appearance { effects, ..(*area.appearance).clone() }.into();
-                    if doc.is_some() {
-                        return crate::reshape::reshape(doc, &path, None);
-                    }
-                    // Without a document, pieces that name a swatch are refused, which `reshaped` does
-                    // not count as an incomplete effect.
-                    let (made, incomplete) = crate::geometry::trial_effects(|| crate::reshape::reshape(None, &path, None));
-                    made.filter(|_| !incomplete)
+                    crate::reshape::reshape(doc, &path, None)
                 });
                 return Some(painted.unwrap_or_else(|| reshaped(&area, n, doc)));
             }
@@ -1100,8 +1105,11 @@ fn effects_leave_nothing(n: &Node, path: &PathData) -> bool {
 /// Its own Pathfinder effects do nothing to that path ([`own_effects_of_area`]), as they do not where
 /// the compound shape is a member of the operation itself. An empty area, and one that those effects
 /// leave nothing of ([`effects_leave_nothing`]), gives a group without objects, which the effects
-/// around it leave empty. Past the budget ([`compound_shape_area`]), its members take part as those of
-/// a group do, without the fills and strokes of the compound shape.
+/// around it leave empty. When the compound shape has such an effect or a geometry effect of its own
+/// and a member with visible geometry, that group has the mark of an object's art
+/// ([`vectorcraft_doc::NodeExtras::drawn_object`]), and [`leaves`] gives a shape without area for it.
+/// Past the budget ([`compound_shape_area`]), its members take part as those of a group do, without the
+/// fills and strokes of the compound shape.
 fn compound_shape_operand(doc: Option<&Document>, n: &Node) -> Option<Node> {
     if !OPERAND_ART.get() || !n.is_compound_shape() {
         return None;
@@ -1127,7 +1135,13 @@ fn compound_shape_operand(doc: Option<&Document>, n: &Node) -> Option<Node> {
         }));
     };
     if path.is_empty() || effects_leave_nothing(n, &path) {
-        return Some(Node::group(n.id, vec![]));
+        let mut emptied = Node::group(n.id, vec![]);
+        // As where the compound shape is a member itself, one with an empty area and no effect to
+        // leave it so is not marked.
+        let by_effect = !path.is_empty()
+            || !crate::reshape::geometry_effects(n).is_empty() && has_visible_geometry(doc, n, Some(&hook), &SymbolNodes::default(), false);
+        emptied.extras_mut().drawn_object = by_effect;
+        return Some(emptied);
     }
     m.kind = NodeKind::Path { path, rule: FillRule::NonZero, live: None, clipping: false, guide: false };
     if crate::reshape::geometry_effects(&m).is_empty() {

@@ -5680,7 +5680,7 @@ impl Step<'_> {
                 let room = max.minus(used.minus(before));
                 if let Some(made) = paint_leaf(leaf, plugin, params, bounds, room, self.doc, at) {
                     *used = used.minus(before).plus(made);
-                } else if self.strict {
+                } else if self.strict && !(self.doc.is_none() && leaf_pieces_need_document(leaf, plugin, params, bounds, at)) {
                     kept = true;
                 }
             });
@@ -6925,6 +6925,22 @@ fn paint_leaf(
     Some(made)
 }
 
+/// Do the pieces that live-effect plug-in `plugin` returns for `leaf`, from the run [`paint_leaf`] makes
+/// of these inputs, name a swatch or pattern, so that it refuses them without a document? The leaf then
+/// stays as it is for the evaluation that has one, which is no incomplete effect, as in
+/// [`crate::apply_geometry`].
+fn leaf_pieces_need_document(
+    leaf: &Node,
+    plugin: &str,
+    params: &serde_json::Value,
+    bounds: Rect,
+    at: Option<vectorcraft_plugins::deferred::Stage>,
+) -> bool {
+    let Some((path, rule)) = leaf_geometry(leaf) else { return false };
+    let paints = vectorcraft_plugins::effect::Paints { appearance: Some(&leaf.appearance), item: None, at };
+    vectorcraft_plugins::effect::needs_document(plugin, params, &path, bounds, rule, paints)
+}
+
 /// Gives `one`, the object a painted piece becomes, the piece's `look`: its opacity times the
 /// object's, its blending mode, and its effects after the object's own. The visible geometry effects
 /// among them, and only those, reshape the piece at once ([`reshape_leaves_checked`], with `doc`), so they run
@@ -7305,7 +7321,10 @@ fn transform_item_leaf(leaf: &mut Node, max: Budget, used: &mut Budget, doc: Opt
             let (group, made) = if let Some(built) = painted.and_then(build) {
                 built
             } else {
-                crate::note_incomplete_effect();
+                // Pieces refused only for want of a document are left to the evaluation that has one.
+                if doc.is_some() || !vectorcraft_plugins::effect::needs_document(plugin, &params, &g, tb, rule, paints) {
+                    crate::note_incomplete_effect();
+                }
                 if !charged && !vectorcraft_doc::live::reserve_placement_work(|| compound_members(&g)) {
                     *used = used_before;
                     return;
@@ -7468,7 +7487,9 @@ fn transform_piece(
                 let before = if painted { counted } else { geometry };
                 let room = max.minus(used.minus(before));
                 let Some(made) = piece_stage(leaf, &e, &at, (&appearance, 0), room) else {
-                    crate::note_incomplete_effect();
+                    if !stage_needs_document(leaf, &e, &at, (&appearance, 0)) {
+                        crate::note_incomplete_effect();
+                    }
                     return None;
                 };
                 *used = used.minus(before).plus(made);
@@ -7598,7 +7619,7 @@ fn transform_piece(
                             Some((sub, cost, paints))
                         }
                         _ => {
-                            incomplete |= takes;
+                            incomplete |= takes && !effect(item).is_some_and(|e| stage_needs_document(leaf, &e, &at, (&appearance, k)));
                             None
                         }
                     };
@@ -7728,6 +7749,19 @@ impl PieceStage<'_> {
         crate::distort::pin_reference(&e.id, &mut e.params, self.seed, |_| self.turned.iter().find(|(m, _)| *m == map).map(|(_, b)| *b));
         Cow::Owned(e)
     }
+}
+
+/// Is `e`, the effect of stage `at` that [`piece_stage`] did not apply to `leaf`, a live-effect plug-in
+/// that paints pieces which name a swatch or pattern, in an evaluation without a document? The fill or
+/// stroke then stays as it is for the evaluation that has one, which is no incomplete effect.
+fn stage_needs_document(leaf: &Node, e: &Effect, at: &PieceStage, (appearance, index): (&Appearance, usize)) -> bool {
+    if at.doc.is_some() {
+        return false;
+    }
+    let e = &*at.pinned(e);
+    let (Some(plugin), Some((path, rule))) = (painted_plugin(e), leaf_geometry(leaf)) else { return false };
+    let paints = vectorcraft_plugins::effect::Paints { appearance: Some(appearance), item: Some(index), at: Some(at.stage) };
+    vectorcraft_plugins::effect::needs_document(plugin, &merged_params(&e.id, &e.params), &path, at.bounds, rule, paints)
 }
 
 /// Each map that a placement gave the Transform effects at index `j` of the fills and strokes in `p`

@@ -282,7 +282,8 @@ fn a_compound_shape_with_a_pathfinder_effect_of_its_own_is_one_path_under_the_ef
 /// Crop leaves nothing of the area of a compound shape, and so does Divide with Remove Unpainted Artwork
 /// of one without a fill. The shape then draws nothing: it gives Add neither its area nor its paint and
 /// Subtract takes nothing away with it, as a member of the operation itself and in a group with an
-/// effect, also with an Offset Path of its own. Intersect with it as a member itself leaves nothing.
+/// effect, also with an Offset Path of its own. Intersect with it leaves nothing in both places, and so
+/// does Crop to a group that has it in front, with an effect and without one.
 #[test]
 fn a_compound_shape_its_own_pathfinder_effect_leaves_nothing_of_takes_part_without_an_area() {
     let offset = visible("path.offsetPath", json!({"offset": 1}));
@@ -303,13 +304,20 @@ fn a_compound_shape_its_own_pathfinder_effect_leaves_nothing_of_takes_part_witho
             for op in ["pathfinder.add", "pathfinder.subtract"] {
                 assert_eq!(made(n, op), [(Some(Color::BLACK), 1.0, [0.0, 0.0, 20.0, 20.0])], "{op}, {own:?}, {later:?}, {what}");
             }
+            assert_eq!(made(n, "pathfinder.intersect").len(), 0, "{own:?}, {later:?}, {what}");
         }
-        assert_eq!(made(&shape, "pathfinder.intersect").len(), 0, "{own:?}, {later:?}");
+        let behind = Node::group(NodeId(9), vec![square.clone().into(), shape.clone().into()]);
+        let moved = grouped(vec![square.clone(), shape], visible("distort.transform", json!({"moveH": 5})));
+        for (what, n) in [("a group", &behind), ("a group with an effect", &moved)] {
+            assert_eq!(made(n, "pathfinder.crop").len(), 0, "{own:?}, {later:?}, Crop to {what}");
+        }
     }
 }
 
 /// A compound shape whose members leave no area adds nothing to a Pathfinder operation, whatever its
-/// own effects make of an empty path: the pieces of a painting plug-in or a rectangle.
+/// own effects make of an empty path: the pieces of a painting plug-in or a rectangle. Intersect with
+/// one that has such an effect leaves nothing, and with one that has none it leaves the other square,
+/// as a member itself and in a group with an effect.
 #[test]
 fn a_compound_shape_without_an_area_adds_nothing_with_effects_of_its_own() {
     let id = "test.effects.compoundempty";
@@ -322,13 +330,23 @@ fn a_compound_shape_without_an_area_adds_nothing_with_effects_of_its_own() {
         let made = crate::pathfinder_children(None, &grouped(vec![shape], visible("pathfinder.add", json!({}))), None).unwrap();
         assert_eq!(made.len(), 0, "{own:?}");
     }
+    for (own, left) in [(None, 1), (Some(two_squares(id)), 0), (Some(visible("convertToShape.rectangle", json!({}))), 0)] {
+        let mut shape = empty.clone();
+        shape.appearance.effects.extend(own.clone());
+        let group = grouped(vec![shape.clone()], visible("distort.transform", json!({"moveH": 5})));
+        for (what, n) in [("a member itself", shape), ("in a group", group)] {
+            let square = Node::path(NodeId(5), square_at(0.0), green());
+            let made = crate::pathfinder_children(None, &grouped(vec![square, n], visible("pathfinder.intersect", json!({}))), None).unwrap();
+            assert_eq!(made.len(), left, "{own:?}, {what}");
+        }
+    }
     vectorcraft_plugins::registry::remove(id);
 }
 
 /// A path or compound shape whose painting plug-in returns no pieces is still a member of the compound
 /// shape around it, without an area: Intersect with it leaves nothing, and Subtract takes nothing. So
-/// it is in a group and in a symbol, without effects of their own. In front in a group it does not give
-/// Add its paint. Intersect with it leaves nothing, and so does Subtract from it.
+/// it is in a group and in a symbol, without an effect of their own and with one. In front in a group it
+/// does not give Add its paint. Intersect with it leaves nothing, and so does Subtract from it.
 #[test]
 fn a_painted_effect_without_pieces_keeps_its_place_in_a_compound_shape() {
     let id = "test.effects.compoundnopieces";
@@ -341,18 +359,26 @@ fn a_painted_effect_without_pieces_keeps_its_place_in_a_compound_shape() {
             n.extras_mut().shape_mode = mode;
             let outer = compound_shape_of(5, vec![Node::path(NodeId(4), square_at(0.0), Appearance::default()), n.clone()]);
             assert_eq!(crate::compound_shape_area(None, &outer, None).unwrap().is_empty(), empty, "{what}, {mode:?}");
-            let mut group = Node::group(NodeId(6), vec![n.clone().into()]);
-            group.extras_mut().shape_mode = mode;
-            let outer = compound_shape_of(5, vec![Node::path(NodeId(4), square_at(0.0), Appearance::default()), group]);
-            assert_eq!(crate::compound_shape_area(None, &outer, None).unwrap().is_empty(), empty, "{what} in a group, {mode:?}");
+            let moved = visible("distort.transform", json!({"moveH": 5}));
+            for own in [None, Some(moved.clone())] {
+                let mut group = Node::group(NodeId(6), vec![n.clone().into()]);
+                group.extras_mut().shape_mode = mode;
+                group.appearance.effects.extend(own.clone());
+                let outer = compound_shape_of(5, vec![Node::path(NodeId(4), square_at(0.0), Appearance::default()), group]);
+                assert_eq!(crate::compound_shape_area(None, &outer, None).unwrap().is_empty(), empty, "{what} in a group, {own:?}, {mode:?}");
+            }
             let mut doc = vectorcraft_doc::Document::new(100.0, 100.0);
             let art = Node::group(NodeId(3), vec![n.clone().into()]);
             doc.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: "shape".into(), art: art.into() });
             let hook = |c: &Node| crate::outline_object(Some(&doc), c);
-            let mut instance = Node::new(NodeId(7), NodeKind::SymbolInstance { symbol: "shape".into(), xf: craft_geom::Affine::IDENTITY });
-            instance.extras_mut().shape_mode = mode;
-            let outer = compound_shape_of(5, vec![Node::path(NodeId(4), square_at(0.0), Appearance::default()), instance]);
-            assert_eq!(crate::compound_shape_area(Some(&doc), &outer, Some(&hook)).unwrap().is_empty(), empty, "{what} in a symbol, {mode:?}");
+            for own in [None, Some(moved)] {
+                let mut instance = Node::new(NodeId(7), NodeKind::SymbolInstance { symbol: "shape".into(), xf: craft_geom::Affine::IDENTITY });
+                instance.extras_mut().shape_mode = mode;
+                instance.appearance.effects.extend(own.clone());
+                let outer = compound_shape_of(5, vec![Node::path(NodeId(4), square_at(0.0), Appearance::default()), instance]);
+                let area = crate::compound_shape_area(Some(&doc), &outer, Some(&hook)).unwrap();
+                assert_eq!(area.is_empty(), empty, "{what} in a symbol, {own:?}, {mode:?}");
+            }
         }
         let black = Node::path(NodeId(4), square_at(0.0), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
         let made = |members: Vec<Node>, op: &str| {
@@ -368,7 +394,8 @@ fn a_painted_effect_without_pieces_keeps_its_place_in_a_compound_shape() {
 }
 
 /// Without a document, a compound shape whose painting plug-in names a swatch takes part as its area,
-/// left to the evaluation that has one, and one whose plug-in fails is an incomplete effect.
+/// left to the evaluation that has one, and one whose plug-in fails is an incomplete effect. So it is
+/// as a member itself and in a group with an effect.
 #[test]
 fn a_compound_shapes_painted_effect_without_a_document_is_incomplete_only_when_it_fails() {
     let id = "test.effects.compoundnodoc";
@@ -378,11 +405,58 @@ fn a_compound_shapes_painted_effect_without_a_document_is_incomplete_only_when_i
         install_painting(id, &output);
         let mut shape = compound_shape_of(2, vec![Node::path(NodeId(1), square_at(0.0), Appearance::default())]);
         shape.appearance.effects.push(visible(&format!("plugin.{id}"), json!({})));
-        let got = crate::try_whole_effects(|| looks(&crate::member_leaves(None, &shape, None)));
-        let area = vec![(Some(Color::rgb(0.0, 1.0, 0.0)), 1.0, [0.0, 0.0, 20.0, 20.0])];
-        assert_eq!(got, if whole { Ok(area) } else { Err(crate::IncompleteEffect) }, "{output}");
+        let group = grouped(vec![shape.clone()], visible("distort.transform", json!({"moveH": 5})));
+        for (what, n, dx) in [("a member itself", &shape, 0.0), ("in a group", &group, 5.0)] {
+            let got = crate::try_whole_effects(|| looks(&crate::member_leaves(None, n, None)));
+            let area = vec![(Some(Color::rgb(0.0, 1.0, 0.0)), 1.0, [dx, 0.0, dx + 20.0, 20.0])];
+            assert_eq!(got, if whole { Ok(area) } else { Err(crate::IncompleteEffect) }, "{output}, {what}");
+        }
     }
     vectorcraft_plugins::registry::remove(id);
+}
+
+/// Without a document, a painting plug-in on a fill that names a swatch is left to the evaluation that
+/// has one, and one that fails is an incomplete effect: as the fill's only effect, after another one,
+/// and on each of the two fills of a piece that the one before it returned.
+#[test]
+fn a_fills_painted_effect_without_a_document_is_incomplete_only_when_it_fails() {
+    let (id, before) = ("test.effects.fillnodoc", "test.effects.fillnodoc.before");
+    let mut named = serde_json::to_value(Paint::solid(Color::BLACK)).unwrap();
+    named["swatch"] = json!("Ink");
+    let fill = |r: f32| serde_json::to_value(Paint::solid(Color::rgb(r, 0.0, 0.0))).unwrap();
+    for (output, whole) in [(json!({"objects": [{"path": square_at(30.0), "fills": [named]}]}), true), (json!({"objects": "none"}), false)] {
+        install_painting(id, &output);
+        for fills in [vec![], vec![fill(1.0)], vec![fill(1.0), fill(0.5)]] {
+            let mut n = Node::path(NodeId(2), square_at(0.0), green());
+            let row = n.appearance.items.iter().position(|i| i.is_fill()).unwrap();
+            if !fills.is_empty() {
+                install_painting(before, &json!({"objects": [{"path": square_at(0.0), "fills": fills}]}));
+                n.appearance.items[row].effects_mut().push(visible(&format!("plugin.{before}"), json!({})));
+            }
+            n.appearance.items[row].effects_mut().push(visible(&format!("plugin.{id}"), json!({})));
+            let drawn = crate::try_whole_effects(|| reshape(None, &n, None).is_some());
+            assert_eq!(drawn, if whole { Ok(true) } else { Err(crate::IncompleteEffect) }, "{output}, {} fills before", fills.len());
+        }
+    }
+    vectorcraft_plugins::registry::remove(id);
+    vectorcraft_plugins::registry::remove(before);
+}
+
+/// In the art of a type object, the art that the effects of an inline graphic left nothing of stays one
+/// of the type's shapes, so Crop to the type crops to its other shapes.
+#[test]
+fn an_emptied_shape_in_front_in_the_art_of_type_leaves_crop_the_other_shapes() {
+    let source = vectorcraft_doc::ShapeSource { object: Some(7), stroke: false };
+    let mut letter = Node::path(NodeId(3), square_at(10.0), green());
+    letter.extras_mut().shape_source = Some(source);
+    let mut emptied = Node::group(NodeId(4), vec![]);
+    emptied.extras_mut().drawn_object = true;
+    emptied.extras_mut().shape_source = Some(source);
+    let square = Node::path(NodeId(1), square_at(0.0), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    let art = Node::group(NodeId(2), vec![letter.into(), emptied.into()]);
+    let made = crate::pathfinder_children(None, &grouped(vec![square, art], visible("pathfinder.crop", json!({}))), None).unwrap();
+    let widths: Vec<f64> = made.iter().map(|n| n.geometric_bounds().unwrap().width().round()).collect();
+    assert_eq!(widths, [10.0]);
 }
 
 /// A painting plug-in of a compound shape whose result is refused while a document is drawn is listed
