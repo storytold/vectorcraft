@@ -83,9 +83,10 @@ impl Story {
         }
     }
 
-    /// Adds the rows of a table in a cell.
-    fn nested(&mut self, rows: &[Row]) {
-        let depth: (u16, &[u8]) = (0x6649, &[2, 0, 0, 0]);
+    /// Adds the rows of a table in a cell, `depth` deep in tables.
+    fn nested(&mut self, depth: u32, rows: &[Row]) {
+        let depth = depth.to_le_bytes();
+        let depth: (u16, &[u8]) = (0x6649, &depth);
         for row in rows {
             for cell in &row.cells {
                 self.paragraph(cell, '\r', prls(&[(0x2416, &[1]), depth, (0x244B, &[1])]));
@@ -237,7 +238,7 @@ fn a_row_of_more_cells_than_a_table_can_have_merges_none() {
 fn a_table_in_a_cell_has_merged_cells_of_its_own() {
     let story = |inner: u16, outer: u16| {
         let mut story = Story::default();
-        story.nested(&[row(&[(DOWN, "a"), (0, "b")]), row(&[(inner, "x"), (0, "c")])]);
+        story.nested(2, &[row(&[(DOWN, "a"), (0, "b")]), row(&[(inner, "x"), (0, "c")])]);
         story.rows(&[row(&[(DOWN, "d")]), row(&[(outer, "y")])]);
         story.document()
     };
@@ -248,12 +249,45 @@ fn a_table_in_a_cell_has_merged_cells_of_its_own() {
     let covered = |outer: u16| {
         let mut story = Story::default();
         story.rows(&[row(&[(DOWN, "a"), (0, "b")])]);
-        story.nested(&[row(&[(0, "x"), (0, "y")])]);
+        story.nested(2, &[row(&[(0, "x"), (0, "y")])]);
         story.rows(&[row(&[(outer, "z"), (0, "c")])]);
         story.document()
     };
     assert_document(&covered(BELOW), "a\tb\n\tc");
     assert_document(&covered(0), "a\tb\nx\ty\nz\tc");
+}
+
+/// The rows of a table 64 deep have merged cells, and those of a deeper one keep all their text.
+#[test]
+fn tables_nested_too_deep_merge_no_cells() {
+    for (depth, text) in [(64, "a\tb\n\tc\nd"), (65, "a\tb\nx\tc\nd")] {
+        let mut story = Story::default();
+        story.nested(depth, &[row(&[(DOWN, "a"), (0, "b")]), row(&[(BELOW, "x"), (0, "c")])]);
+        story.rows(&[row(&[(0, "d")])]);
+        assert_document(&story.document(), text);
+    }
+}
+
+/// A paragraph that doesn't say it is in a table ends none when a cell of its row has ended before it.
+#[test]
+fn a_table_does_not_end_in_a_row() {
+    let mut story = Story::default();
+    story.rows(&[row(&[(0, "a"), (DOWN, "b")])]);
+    story.paragraph("c", '\u{7}', prls(&[(0x2416, &[1])]));
+    story.paragraph("x", '\r', vec![]);
+    story.rows(&[Row { cells: vec!["y".into()], ..row(&[(0, ""), (BELOW, "")]) }]);
+    assert_document(&story.document(), "a\tb\nc\t");
+}
+
+/// The mark of a covered cell adds no tab when it is hidden, as that of another cell.
+#[test]
+fn a_hidden_mark_of_a_covered_cell_adds_no_tab() {
+    for (below, text) in [(BELOW, "a\tb\nc\nAfter"), (0, "a\tb\nxc\nAfter")] {
+        let mut doc = document(&[row(&[(DOWN, "a"), (0, "b")]), row(&[(below, "x"), (0, "c")])]);
+        let mark = doc.papx[3].0;
+        doc.chpx = vec![(mark, mark + 1, prls(&[(0x083C, &[1])]))];
+        assert_eq!(place(&mut session(), &doc).0.plain_text(), text);
+    }
 }
 
 /// A field that ends in a covered cell ends there: the text after it is placed. The mark of the set's

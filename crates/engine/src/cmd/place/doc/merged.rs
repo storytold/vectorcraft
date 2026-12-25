@@ -18,6 +18,8 @@
 //!   cells above and below it are next to each other.
 //! - The cells of a row merge only when it has as many of them as definitions. A definition whose
 //!   operand is damaged, or that names a cell the row doesn't have, is not read.
+//! - `sprmTDxaLeft` is not read: a row without `sprmTDefTable` starts at 0, so its cells can have other
+//!   edges than the ones above, and keep their text.
 //! - The definitions that `sprmPTableProps` or `sprmPHugePapx` puts in the `Data` stream are not read.
 //!   §2.4.3 has `sprmTDefTable` stand beside `sprmPTableProps` for the applications that don't read it.
 //!   Neither are those in a piece's properties, which hold for its text and paragraphs (§2.4.6.1,
@@ -491,5 +493,44 @@ impl Reader<'_> {
             self.cells.marked = after;
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::Sheet;
+    use super::*;
+
+    /// Where the covered cells start and end in the text of `before` paragraphs, which share the
+    /// properties `shared`, and a table of one column and two rows whose cells are merged.
+    fn covered(before: usize, shared: &[u8]) -> Vec<(usize, usize)> {
+        // sprmPFInTable, sprmPFTtp, sprmTInsert and sprmTVertMerge.
+        let row = |flag: u8| [0x16, 0x24, 1, 0x17, 0x24, 1, 0x21, 0x76, 0, 1, 0xE8, 0x03, 0x2B, 0xD6, 2, 0, flag];
+        let (first, second) = (row(3), row(1));
+        let text: Vec<Char> = std::iter::repeat_n('\r', before).chain(['\u{7}'; 4]).zip(0..).map(|(c, fc)| (c, fc, 1, 0)).collect();
+        let run = |start: usize, end: usize, grpprl| Run { start: start as u32, end: end as u32, istd: 0, grpprl };
+        let papx = [run(0, before, shared), run(before + 1, before + 2, &first), run(before + 3, before + 4, &second)];
+        let sheet = Sheet::default();
+        let mut reader = Reader::new(&sheet, &[], &[]);
+        reader.find_covered_cells(&text, 0..text.len(), &[], &papx, |ch| matches!(ch.0, '\r' | '\u{7}'));
+        reader.cells.covered.iter().map(|cell| (cell.text.start, cell.text.end)).collect()
+    }
+
+    #[test]
+    fn no_cells_are_covered_after_the_most_bytes_of_properties() {
+        // A sprmTDefTable without cells that fills 64 KB.
+        let mut shared = vec![0u8; 1 << 16];
+        shared[..4].copy_from_slice(&[0x08, 0xD6, 0xFD, 0xFF]);
+        let most = MAX_READ / shared.len();
+        assert_eq!(covered(most - 1, &shared), [(most + 1, most + 2)]);
+        assert!(covered(most, &shared).is_empty());
+    }
+
+    #[test]
+    fn no_more_marks_are_read_than_a_document_can_have_paragraphs() {
+        // The table has four marks.
+        let most = MAX_PARAGRAPHS - 4;
+        assert_eq!(covered(most, &[]), [(most + 2, most + 3)]);
+        assert!(covered(most + 1, &[]).is_empty());
     }
 }
