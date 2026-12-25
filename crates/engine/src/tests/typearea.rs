@@ -890,3 +890,46 @@ fn letters_at_the_edge_of_a_symbols_art_are_picked() {
         assert!(drag(gap).is_empty(), "{what}: a drag between the stems");
     }
 }
+
+/// In an enlarged copy of a symbol instance in an unclipped Repeater, the 9-slice guides stretch the
+/// type between them more than the copy. A click near the top of a letter's stem there picks the
+/// Repeater, and one between the stems picks nothing.
+#[test]
+fn letters_that_guides_stretch_in_a_repeaters_copy_are_picked() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, RepeatKind, RepeatSpec, Symbol};
+    let mut s = session();
+    let at = json!({"x": 0, "y": 0, "size": 200, "area": {"width": 900, "height": 200}, "text": "HHHH"});
+    let id = id_of(&s.execute("text.create", &at).unwrap());
+    s.execute("text.areaOptions", &json!({"ids": [id.0], "firstBaseline": "fixed", "firstBaselineMin": 0})).unwrap();
+    let mut t = text(&s, id);
+    t.xf = Affine::IDENTITY;
+    let (area, letter) = (frame(&s, id), glyph_box(&t, 3));
+
+    let mut d = Document::new(1200.0, 1200.0);
+    let path = |d: &mut Document, r: Rect| Arc::new(Node::path(d.alloc_id(), craft_geom::shapes::rectangle(r), Appearance::default()));
+    // The frame fills the cell between the guides of the art, which is twice as wide and high.
+    let back = path(&mut d, area.inflate(area.width() / 2.0, area.height() / 2.0));
+    let type_ = Arc::new(Node::new(d.alloc_id(), NodeKind::Text(Box::new(t))));
+    let art = Arc::new(Node::group(d.alloc_id(), vec![back, type_]));
+    d.symbols.push(Symbol { dynamic: false, name: "Type".into(), art });
+    d.set_symbol_nine_slice("Type", Some(Default::default()));
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Type".into(), xf: Affine::IDENTITY });
+    let boundary = path(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0));
+    let mut spec = RepeatSpec::repeater(vec![Arc::new(instance)], boundary);
+    let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+    (grid.clipped, grid.content) = (false, 300.0);
+
+    let copies = spec.expand(Some(&d));
+    assert_eq!(copies.len(), 1, "setup: one copy");
+    let NodeKind::SymbolInstance { xf, .. } = &copies[0].children().unwrap()[0].kind else { panic!("an instance") };
+    let cell = d.symbol_boxes().slice_map("Type", *xf).unwrap().cell_at(area.center());
+    let [_, _, _, high, ..] = cell.as_coeffs();
+    assert!(high > 4.5, "setup: the cell between the guides is stretched more than 3 times: {high}");
+    let (stem, gap) = (cell * Point::new(letter.x0 + 8.0, letter.y0 + 20.0), cell * Point::new(letter.center().x, letter.y0 + 20.0));
+
+    let id = d.alloc_id();
+    d.insert(Some(d.layers[0].id), 0, Node::new(id, NodeKind::Repeat(spec))).unwrap();
+    assert_eq!(picked(&d, stem), Some(id), "in a stem");
+    assert_eq!(picked(&d, gap), None, "between the stems");
+}

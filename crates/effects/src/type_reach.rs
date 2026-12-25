@@ -187,8 +187,9 @@ fn reach_in_perspective(symbols: &SymbolBoxes, n: &Node, reach: f64) -> f64 {
 /// ([`vectorcraft_doc::RepeatSpec::reach_of_copies`]). A Repeater counts the full reach of character
 /// paint because its copies scale the strokes while its visual bounds keep the source margin.
 /// Copies, spine-aligned steps and instances that don't keep the axes can turn it, which takes the
-/// corners of its box up to √2 as far. The copies are laid out but not made. Every member of a clip
-/// group counts, as Outline view draws them past the clip.
+/// corners of its box up to √2 as far. The copies are laid out but not made, except those that show
+/// how far 9-slice guides stretch the source of a Repeater. Every member of a clip group counts, as
+/// Outline view draws them past the clip.
 pub fn placed_type_reach(symbols: &SymbolBoxes, n: &Node, projected: ProjectedBounds) -> f64 {
     placed_type_reach_inner(symbols, n, Counting { projected, paint: false, clips: false, bent: false })
 }
@@ -271,8 +272,7 @@ fn placed_type_reach_inner(symbols: &SymbolBoxes, n: &Node, counting: Counting) 
         }
         NodeKind::Repeat(r) => {
             let counting = Counting { paint: count_paint || matches!(&r.kind, RepeatKind::Repeater(_)), ..counting };
-            let reach: Vec<f64> = r.repeated().iter().map(|c| placed_type_reach_inner(symbols, c, counting)).collect();
-            r.reach_of_copies(symbols, &reach) * std::f64::consts::SQRT_2
+            r.reach_of_copies(symbols, |c| placed_type_reach_inner(symbols, c, counting)) * std::f64::consts::SQRT_2
         }
         NodeKind::Blend { children, spec } => {
             let reach = members(children).max(blend_type_reach(n, clips));
