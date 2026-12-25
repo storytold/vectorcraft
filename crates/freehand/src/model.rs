@@ -1807,8 +1807,10 @@ fn step_size(a: &[Item], b: &[Item]) -> Option<usize> {
 
 /// [`step_size`] of two paths: the segments, subpaths, gradient stops and dash lengths of both,
 /// and the work of giving each pair of subpaths the same number of segments. For each segment that
-/// is added, the segments of the shorter subpath are looked at. A thousand of those looks count as
-/// one segment. An open subpath runs there and back to blend with a closed one, so it counts twice.
+/// is added, the segments of the shorter subpath are looked at. When one of the two is closed, the
+/// blend also tries up to 512 starts, and a 64th of the longer subpath's segments more, and looks at
+/// all of its segments for each. A thousand of those looks count as one segment. An open subpath runs
+/// there and back to blend with a closed one, so it counts twice.
 fn path_step_size(a: &Path, b: &Path) -> usize {
     let art = |path: &Path| {
         let stops = match &path.fill {
@@ -1820,8 +1822,11 @@ fn path_step_size(a: &Path, b: &Path) -> usize {
     };
     let looks = a.subpaths.iter().zip(&b.subpaths).map(|(a, b)| {
         let segments = |sub: &Subpath| sub.cubics.len().saturating_mul(if !sub.closed && a.closed != b.closed { 2 } else { 1 });
+        let closed = a.closed || b.closed;
         let (a, b) = (segments(a), segments(b));
-        a.min(b).saturating_mul(a.abs_diff(b))
+        let longer = a.max(b);
+        let starts = if closed { longer.min(512).saturating_add(longer / 64) } else { 0 };
+        a.min(b).saturating_mul(a.abs_diff(b)).saturating_add(starts.saturating_mul(longer))
     });
     let looks = looks.fold(0, usize::saturating_add);
     art(a).saturating_add(art(b)).saturating_add(looks / 1000)
@@ -2109,7 +2114,7 @@ mod tests {
         let black = Rgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };
         let plain = Path { subpaths: vec![line(1)], even_odd: false, fill: Fill::None, stroke: None };
         let long = |n| Item::Path(Path { subpaths: vec![line(n)], ..plain.clone() });
-        let closed = Item::Path(Path { subpaths: vec![Subpath { closed: true, ..line(1000) }], ..plain.clone() });
+        let closed = |n| Item::Path(Path { subpaths: vec![Subpath { closed: true, ..line(n) }], ..plain.clone() });
         let compound = |lens: [usize; 2]| Item::Compound(Path { subpaths: lens.map(line).to_vec(), ..plain.clone() });
         let stops = vec![Stop { offset: 0.0, color: black }; 40];
         let shaded = Path { fill: Fill::Radial { cx: 0.5, cy: 0.5, stops }, ..plain.clone() };
@@ -2121,7 +2126,11 @@ mod tests {
             ("dashed", Item::Path(dashed), long(1), 25),
             // 2000 segments are added to the shorter path of 1000.
             ("unequal", long(1000), long(3000), 1 + 1001 + 3001 + 2000),
-            ("open and closed", long(1000), closed, 1 + 1001 + 1001 + 1000),
+            // 527 starts of 1000 segments, then 558 starts of 3000 beside the 2000 segments added.
+            ("closed", closed(1000), closed(1000), 1 + 1001 + 1001 + 527),
+            ("closed and unequal", closed(1000), closed(3000), 1 + 1001 + 3001 + 2000 + 1674),
+            // There and back, the open path has 2000 segments, so 1000 are added and 543 starts tried.
+            ("open and closed", long(1000), closed(1000), 1 + 1001 + 1001 + 1000 + 1086),
             ("crossed", compound([1000, 3000]), compound([3000, 1000]), 1 + 4002 + 4002 + 4000),
         ] {
             assert_eq!(step_size(&[a], &[b]), Some(size), "{case}");
