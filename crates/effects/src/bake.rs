@@ -1852,7 +1852,8 @@ fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline: Option<OutlineS
         pieces.push(match (&it, outline) {
             (AppearanceItem::Stroke(st), Some(outline)) if st.brush.is_none() => {
                 let Some(outline) = outline(&ig, rule, st)? else {
-                    if !geometric && n.appearance.items.len() == 1 {
+                    // A compound path becomes one path, so that its contours are not baked on their own.
+                    if !geometric && n.appearance.items.len() == 1 && matches!(n.kind, NodeKind::Path { .. }) {
                         return Ok(None);
                     }
                     pieces.push(piece(ig, rule, it));

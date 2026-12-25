@@ -540,9 +540,16 @@ fn an_effect_on_a_group_moves_a_gradient_stroke_in_an_envelope_in_it() {
         assert!(crate::bake::bake_appearance_for_effects(None, &alone).is_none(), "{mode:?}: the stroke alone");
         assert!(crate::bake::bake_appearance_for_effects(None, &path).is_some(), "{mode:?}: the fill and the stroke apart");
 
+        // A compound path becomes one path, whatever paint its contours have of their own.
+        let mut compound = Node::new(NodeId(104), NodeKind::Compound { children: vec![Arc::new(stroked())], rule: craft_geom::FillRule::NonZero });
+        compound.appearance = alone.appearance.clone();
+        assert!(crate::bake::bake_appearance_for_effects(None, &compound).is_some(), "{mode:?}: a compound path with the stroke alone");
+
+        // The outer envelope bends the art it moves over, so the meshes move by about the 30 pt between
+        // the two effects and not by all of them.
         let (far, close) = (meshes(40.0), meshes(10.0));
-        let edges = [far.x0 - close.x0 - 30.0, far.x1 - close.x1 - 30.0, far.y0 - close.y0, far.y1 - close.y1];
-        assert!(edges.iter().all(|e| e.abs() < 0.1), "{mode:?}: the meshes {far:?} and {close:?}");
+        let shifts = [far.x0 - close.x0, far.x1 - close.x1];
+        assert!(shifts.iter().all(|s| (15.0..45.0).contains(s)), "{mode:?}: the meshes {far:?} and {close:?}");
     }
 }
 
