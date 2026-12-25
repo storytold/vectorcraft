@@ -536,6 +536,17 @@ fn actual_text_vertical_column_keeps_replacement_once() {
     let report = import_with_report(&custom_pdf(content, font, "", &extra), &ImportOptions::default()).unwrap();
     let columns: Vec<_> = texts(&report).iter().map(|text| (text.plain_text(), text.vertical)).collect();
     assert_eq!(columns, [("one ".to_string(), true), ("two".to_string(), true)]);
+    // A see-through stroke over an opaque fill is the column's own, at its opacity.
+    let content = "/G gs 1 0 0 rg 0 0 1 RG 2 Tr /Span << /ActualText (AB) >> BDC <00010002> Tj EMC";
+    let bytes = custom_pdf(content, font, "/ExtGState << /G << /ca 1 /CA 0.5 >> >>", &extra);
+    let mut columns = vec![];
+    import_with_report(&bytes, &ImportOptions::default()).unwrap().document.walk(|n| {
+        if let NodeKind::Text(text) = &n.kind {
+            let strokes: Vec<f32> = n.appearance.items.iter().map(|item| item.opacity()).collect();
+            columns.push((text.plain_text(), text.vertical, n.opacity, text.first_style().has_stroke(), strokes));
+        }
+    });
+    assert_eq!(columns, [("AB".to_string(), true, 1.0, false, vec![128.0 / 255.0])]);
     // Columns as long, of the same letters, are spaced alike: the space the first one ends with,
     // which no glyph draws, takes none of its length.
     let content = "/Span << /ActualText (AB AB) >> BDC <00010002> Tj 100 0 Td <00010002> Tj EMC";

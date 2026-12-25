@@ -102,6 +102,9 @@ pub(crate) struct TypeStroke {
     /// The file's pen is a circle in the document: the matrix its line width is under (the CTM,
     /// without the text matrix) neither shears it nor stretches it one way.
     pub round_pen: bool,
+    /// The opacity of a stroke over a glyph of an ActualText span, where it isn't the fill's
+    /// ([`TextLine::split_strokes`]).
+    pub opacity: Option<f32>,
 }
 
 /// What a run of type is drawn with: its font (cache key, family and style), size, horizontal
@@ -231,6 +234,7 @@ impl<'a> TextContent<'a> {
 }
 
 /// A line of type being gathered: runs of glyphs on one baseline.
+#[derive(Clone)]
 pub(crate) struct TextLine {
     /// The first glyph's placement.
     at: Placement,
@@ -352,6 +356,11 @@ struct Filled {
     start: usize,
     len: usize,
     actual: Option<bool>,
+}
+
+/// Whether a fill and a stroke at opacities `a` and `b` are drawn at one opacity.
+pub(crate) fn same_opacity(a: f32, b: f32) -> bool {
+    (a - b).abs() < 0.001
 }
 
 /// Whether a stroke over glyph `text` drawn at `at` in `font` at `opacity` may be drawn over a
@@ -946,9 +955,48 @@ impl TextLine {
     /// a part of the replacement belongs to it; suppressed glyphs have no text to restyle. The stroke
     /// goes over the next glyph of the span filled in `font` at `at`, not stroked yet
     /// ([`stroke_filled_at`](Self::stroke_filled_at)).
-    pub fn stroke_actual(&mut self, font: u128, at: Placement, stroke: TypeStroke, overprint: bool) -> bool {
-        let Some(index) = self.next_filled(0, font, at, 1.0, "", true) else { return false };
-        self.stroke_filled_at(index, stroke, overprint)
+    pub fn stroke_actual(&mut self, font: u128, at: Placement, opacity: f32, stroke: TypeStroke, overprint: bool) -> bool {
+        let Some(index) = self.next_filled(0, font, at, opacity, "", true) else { return false };
+        self.stroke_filled_at(index, opacity, stroke, overprint)
+    }
+
+    /// The most lines [`split_strokes`](Self::split_strokes) makes of one, for bounded work on
+    /// hostile input: each is laid out on its own.
+    const MAX_SPLIT_STROKES: usize = 8;
+
+    /// Take the strokes that have an opacity of their own ([`TypeStroke::opacity`]) off the line: a
+    /// line for each such opacity, at that opacity, with the same text in the same places, its
+    /// characters stroked where the stroke goes over them and without paint elsewhere.
+    /// [`crate::import_lines`] makes one object of the line and the one over it where that looks the
+    /// same. Strokes of further opacities than [`MAX_SPLIT_STROKES`](Self::MAX_SPLIT_STROKES) stay
+    /// on the line, at its opacity.
+    pub fn split_strokes(&mut self) -> Vec<Self> {
+        self.flush_stroke();
+        let own = |look: &Look| look.stroke.as_ref().and_then(|stroke| stroke.opacity);
+        let mut found: Vec<f32> = vec![];
+        for opacity in self.runs.iter().filter(|(.., text)| !text.is_empty()).filter_map(|(look, ..)| own(look)) {
+            if found.len() < Self::MAX_SPLIT_STROKES && !found.contains(&opacity) {
+                found.push(opacity);
+            }
+        }
+        let strokes = found.iter().map(|opacity| {
+            let mut line = self.clone();
+            line.opacity = *opacity;
+            for (look, ..) in &mut line.runs {
+                (look.fill, look.overprint_fill) = (None, false);
+                if own(look) != Some(*opacity) {
+                    (look.stroke, look.overprint_stroke) = (None, false);
+                }
+            }
+            line
+        });
+        let strokes = strokes.collect();
+        for (look, ..) in &mut self.runs {
+            if own(look).is_some_and(|opacity| found.contains(&opacity)) {
+                (look.stroke, look.overprint_stroke) = (None, false);
+            }
+        }
+        strokes
     }
 
     /// Has the baseline turned (more than about 3° from the first glyph to the last)?
@@ -1009,15 +1057,16 @@ impl TextLine {
             // Nor does a translucent stroke join the glyph just filled.
             return opaque && self.stroke_last(font, at, text, stroke, overprint);
         };
-        self.stroke_filled_at(index, stroke, overprint)
+        self.stroke_filled_at(index, opacity, stroke, overprint)
     }
 
-    /// A stroke over the glyph filled at `index` in [`filled`](Self::filled), not stroked yet
-    /// ([`next_filled`](Self::next_filled), [`last_filled`](Self::last_filled)): that glyph is
-    /// stroked as [`stroke_filled`](Self::stroke_filled) strokes the glyph it finds, and no later
-    /// stroke goes over the glyphs filled before it. `false`: there is no such glyph.
-    /// A glyph of an ActualText span restyles its replacement's run at once, if it holds it.
-    pub fn stroke_filled_at(&mut self, index: usize, stroke: TypeStroke, overprint: bool) -> bool {
+    /// A stroke at `opacity` over the glyph filled at `index` in [`filled`](Self::filled), not
+    /// stroked yet ([`next_filled`](Self::next_filled), [`last_filled`](Self::last_filled)): that
+    /// glyph is stroked as [`stroke_filled`](Self::stroke_filled) strokes the glyph it finds, and no
+    /// later stroke goes over the glyphs filled before it. `false`: there is no such glyph.
+    /// A glyph of an ActualText span restyles its replacement's run at once, if it holds it, and
+    /// the stroke keeps an opacity that isn't the line's.
+    pub fn stroke_filled_at(&mut self, index: usize, opacity: f32, stroke: TypeStroke, overprint: bool) -> bool {
         if index < self.stroked || index >= self.filled.len() {
             return false;
         }
@@ -1025,8 +1074,9 @@ impl TextLine {
             && let Some(owner) = g.actual
         {
             self.flush_stroke();
+            let own = (!same_opacity(opacity, self.opacity)).then_some(opacity);
             if let Some((look, ..)) = self.runs.get_mut(g.run).filter(|_| owner) {
-                (look.stroke, look.overprint_stroke) = (Some(stroke), overprint);
+                (look.stroke, look.overprint_stroke) = (Some(TypeStroke { opacity: own, ..stroke }), overprint);
             }
             self.stroked = index.saturating_add(1);
             return true;
@@ -1075,8 +1125,9 @@ impl TextLine {
     /// in the same font, with the same placement and text. With `actual`, a stroke over a glyph
     /// of an ActualText span instead: a glyph of the span filled in the same font at the same
     /// origin, at any opacity ([`stroke_actual`](Self::stroke_actual)): the span's replacement
-    /// text goes with the glyph filled first, so a translucent stroke kept apart from its fill
-    /// would be type with no text, and come in as nothing.
+    /// text goes with the glyph filled first, so a stroke kept apart from its fill here would be
+    /// type with no text. A stroke at another opacity than the line comes off it, with the text,
+    /// as the line is finished ([`split_strokes`](Self::split_strokes)).
     pub fn fills_at(&self, index: usize, font: u128, at: Placement, opacity: f32, text: &str, actual: bool) -> bool {
         index >= self.stroked && self.filled.get(index).is_some_and(|g| self.fills(g, font, at, opacity, text, actual))
     }

@@ -6,7 +6,7 @@
 use super::actual_text_parts::{Mark, Start, divide};
 use super::builder::glyph_run;
 use super::state::{Builder, HeldStroke};
-use super::{Affine, HashSet, Look, Paint, Placement, StrokeProps, TextLine, Upright};
+use super::{Affine, HashMap, HashSet, Look, Paint, Placement, StrokeProps, TextLine, Upright};
 use crate::import_text::TextContent;
 use std::ops::Range;
 use std::sync::Arc;
@@ -40,6 +40,9 @@ pub(super) struct ActualText {
     waiting_bytes: usize,
     /// The part of [`Self::replacement`] (a byte range) the next glyph placed takes.
     pending: Option<Range<usize>>,
+    /// The part each filled glyph took, by where it is drawn ([`SpanGlyph::place`]), until it is
+    /// stroked: a stroke that can't go on the line of its fill is type of its own with that part.
+    unstroked: HashMap<(u128, u64, u64), Range<usize>>,
     /// The part placed last, in characters of the replacement.
     part: Range<usize>,
     /// The byte offset just past the last non-whitespace character of the parts placed so far, or
@@ -247,6 +250,11 @@ impl SpanGlyph {
         self.look.fill.is_none() && self.look.stroke.is_some()
     }
 
+    /// Where it is drawn: its font and its exact origin, which a stroke over it has too.
+    fn place(&self) -> (u128, u64, u64) {
+        (self.font, self.at.origin.x.to_bits(), self.at.origin.y.to_bits())
+    }
+
     /// It stands for whitespace.
     fn space(&self) -> bool {
         !self.own.is_empty() && self.own.trim().is_empty()
@@ -433,7 +441,7 @@ impl Builder<'_> {
         // Whether a glyph showed something yet, and the look of the last blank one before that.
         let (mut shown, mut lead): (bool, Option<&Look>) = (false, None);
         for g in waiting {
-            let place = (g.font, g.at.origin.x.to_bits(), g.at.origin.y.to_bits());
+            let place = g.place();
             if g.strokes() && filled.contains(&place) {
                 starts.push(None);
                 continue;
@@ -482,10 +490,12 @@ impl Builder<'_> {
         self.flush_type3();
         if let (Some(stroke), Some(line)) = (&g.look.stroke, &mut self.text)
             && g.strokes()
-            && line.stroke_actual(g.font, g.at, stroke.clone(), g.look.overprint_stroke)
+            && line.stroke_actual(g.font, g.at, g.opacity, stroke.clone(), g.look.overprint_stroke)
         {
+            self.actual.unstroked.remove(&g.place());
             return;
         }
+        self.take_filled_part(g);
         self.push_span_glyph(g, spaces, Self::flush_text);
         if let Some(line) = &mut self.text {
             line.has_type3 = true;
@@ -517,9 +527,11 @@ impl Builder<'_> {
                 first: (0, 0),
             };
             if self.hold_stroke(h) {
+                self.actual.unstroked.remove(&g.place());
                 return;
             }
         }
+        self.take_filled_part(g);
         self.settle_strokes();
         self.glyphs.close();
         // Stroked type of its own ends the stroke pass of the glyphs filled before it.
@@ -530,11 +542,23 @@ impl Builder<'_> {
         self.keep_span_outline(g, outline);
     }
 
+    /// Glyph `g`, when it strokes one filled before it whose line is finished (the blend mode or the
+    /// soft mask changed, or other art was drawn between them), takes the part of the replacement
+    /// that one took: it is type of its own, which would have no text without it.
+    fn take_filled_part(&mut self, g: &SpanGlyph) {
+        if g.strokes() && self.actual.pending.is_none() {
+            self.actual.pending = self.actual.unstroked.remove(&g.place());
+        }
+    }
+
     /// Add glyph `g` to the open line with the part of the replacement that is pending, or start
     /// another line with it after `finish` ends the open one. The glyph draws `spaces`
     /// ([`SpanGlyph::spaces`]).
     fn push_span_glyph(&mut self, g: &SpanGlyph, spaces: Option<usize>, finish: impl FnOnce(&mut Self)) {
         let part = self.actual.pending.take();
+        if let Some(part) = part.clone().filter(|_| g.look.fill.is_some()) {
+            self.actual.unstroked.entry(g.place()).or_insert(part);
+        }
         let text = part.clone().and_then(|part| self.actual.replacement.get(part)).unwrap_or_default().to_string();
         let content = match &part {
             Some(part) if part.start == 0 => TextContent::Actual(&text),

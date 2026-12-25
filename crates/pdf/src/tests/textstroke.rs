@@ -2,7 +2,7 @@
 //! dash array, and the alignment of the object's own strokes.
 
 use craft_geom::Point;
-use vectorcraft_color::{Color, Paint};
+use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{AppearanceItem, CharStyle, Dash, Document, LineCap, LineJoin, Node, NodeKind, StrokeAlign, StrokeLayer, TextObject};
 
 use crate::*;
@@ -594,6 +594,107 @@ fn narrow_translucent_type_filled_and_stroked_is_not_doubled() {
         let bytes = pdf(&[PdfPage { resources: resources.into(), ..PdfPage::new(300.0, 200.0, content.as_str()) }], None);
         assert_eq!(type_looks(&import(&bytes).unwrap()), want, "{content}");
     }
+}
+
+/// A page drawing `content` in Helvetica (fill cream, stroke black, 3 points wide) with the graphics
+/// states `states`, imported.
+fn with_states(states: &str, content: &str) -> Document {
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+    let resources = format!("/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> /ExtGState << {states} >>");
+    let content = format!("0 0 0 RG 1 1 0.8 rg 3 w {content}");
+    import(&pdf(&[PdfPage { resources, ..PdfPage::new(300.0, 200.0, content.as_str()) }], None)).unwrap()
+}
+
+/// The stroke of type in a span with replacement text (`ActualText`) keeps its own opacity, as that
+/// of any other type does: `ca` is of the fill and `CA` of the stroke (ISO 32000-1, 11.6.4.4). The
+/// type is one object with an opacity for each, whether one operator or two draw them, and at one
+/// opacity for both it is one object at that opacity.
+#[test]
+fn the_stroke_of_an_actual_text_span_keeps_its_own_opacity() {
+    const HALF: f32 = 128.0 / 255.0;
+    let again = "0 Tr (AB) Tj 1 Tr 1 0 0 1 20 80 Tm (AB) Tj";
+    for (text, show) in [("AB", "2 Tr (AB) Tj"), ("one", "2 Tr (AB) Tj"), ("AB", "2 Tr (A) Tj (B) Tj"), ("AB", again)] {
+        let look = |opacity, characters, own| (text.to_string(), opacity, characters, own);
+        for (state, want) in [
+            ("/ca 0.5 /CA 1", own_paint(text, HALF, 1.0)),
+            ("/ca 0.5 /CA 0.25", own_paint(text, HALF, 64.0 / 255.0)),
+            ("/ca 1 /CA 0.5", look(1.0, (true, false), vec![("stroke", HALF)])),
+            ("/ca 0.5 /CA 0.5", look(HALF, (true, true), vec![])),
+            ("/ca 1 /CA 1", look(1.0, (true, true), vec![])),
+        ] {
+            let content = format!("/G gs BT /F1 48 Tf 1 0 0 1 20 80 Tm /Span << /ActualText ({text}) >> BDC {show} EMC 0 Tr ET");
+            let d = with_states(&format!("/G << {state} >>"), &content);
+            assert_eq!(type_looks(&d), [want], "{state}: {content}");
+            assert_eq!(d.layers[0].children().unwrap().len(), 1, "{state}: {content}");
+        }
+    }
+    // Each line that the kerning of the operator starts is an object with both.
+    let content = "/G gs BT 2 Tr /F1 48 Tf 20 80 Td /Span << /ActualText (ABCD) >> BDC [(AB) -3500 (CD)] TJ EMC 0 Tr ET";
+    let want = [own_paint("AB", HALF, 1.0), own_paint("CD", HALF, 1.0)];
+    assert_eq!(type_looks(&with_states("/G << /ca 0.5 /CA 1 >>", content)), want, "{content}");
+}
+
+/// A see-through stroke over one of two spans on a line stays an object of its own over the filled
+/// line: it has the text of the line, with paint only where the file strokes it.
+#[test]
+fn a_see_through_stroke_over_part_of_a_line_of_spans_is_an_object_of_its_own() {
+    let span = |c: &str| format!("/Span << /ActualText ({c}) >> BDC ({c}) Tj EMC");
+    let content = format!("/G gs BT /F1 48 Tf 20 80 Td 0 Tr {} 2 Tr {} 0 Tr ET", span("A"), span("B"));
+    let mut types = vec![];
+    with_states("/G << /ca 1 /CA 0.5 >>", &content).walk(|n| {
+        if let NodeKind::Text(t) = &n.kind {
+            let runs: Vec<(String, bool, bool)> =
+                t.runs.iter().map(|r| (r.text.clone(), !r.style.fill.is_none(), !r.style.stroke.is_none())).collect();
+            // Runs drawn alike count as one.
+            let mut looks: Vec<(String, bool, bool)> = vec![];
+            for (text, fill, stroke) in runs {
+                match looks.last_mut() {
+                    Some(last) if (last.1, last.2) == (fill, stroke) => last.0.push_str(&text),
+                    _ => looks.push((text, fill, stroke)),
+                }
+            }
+            types.push((n.opacity, looks));
+        }
+    });
+    let run = |text: &str, fill, stroke| (text.to_string(), fill, stroke);
+    let want = [(1.0, vec![run("AB", true, false)]), (128.0 / 255.0, vec![run("A", false, false), run("B", false, true)])];
+    assert_eq!(types, want, "{content}");
+}
+
+/// A stroke over the glyphs of its span that comes after a change of blend mode, or after other art,
+/// is type of its own with the replacement text, not left out for having no text.
+#[test]
+fn a_stroke_apart_from_the_fill_of_its_actual_text_span_is_type_of_its_own() {
+    let text = "/F1 48 Tf 1 0 0 1 20 80 Tm (AB) Tj";
+    for (between, blend) in [("/M gs", BlendMode::Multiply), ("100 20 m 150 20 l S", BlendMode::Normal)] {
+        let content = format!("/Span << /ActualText (one) >> BDC BT 0 Tr {text} ET {between} BT 1 Tr {text} 0 Tr ET EMC");
+        let mut types = vec![];
+        with_states("/M << /BM /Multiply >>", &content).walk(|n| {
+            if let NodeKind::Text(t) = &n.kind {
+                let st = t.first_style();
+                types.push((t.plain_text(), n.blend, !st.fill.is_none(), st.has_stroke()));
+            }
+        });
+        let want = [("one".to_string(), BlendMode::Normal, true, false), ("one".to_string(), blend, false, true)];
+        assert_eq!(types, want, "{content}");
+    }
+}
+
+/// The strokes of the spans on a line come off it in at most eight opacities, each an object laid out
+/// on its own. Those of further opacities stay on the characters of the filled line.
+#[test]
+fn the_strokes_of_one_line_come_off_it_in_a_bounded_number_of_opacities() {
+    let states: String = (1..=10).map(|i| format!("/G{i} << /CA 0.{i:02} >> ")).collect();
+    let spans: String = (1..=10).map(|i| format!("/G{i} gs /Span << /ActualText (A) >> BDC (A) Tj EMC ")).collect();
+    let content = format!("BT 2 Tr /F1 20 Tf 20 80 Td {spans} 0 Tr ET");
+    let mut stroked = vec![];
+    with_states(&states, &content).walk(|n| {
+        if let NodeKind::Text(t) = &n.kind {
+            assert_eq!(t.plain_text(), "A".repeat(10));
+            stroked.push(t.runs.iter().filter(|r| r.style.has_stroke()).map(|r| r.text.len()).sum::<usize>());
+        }
+    });
+    assert_eq!(stroked, [2, 1, 1, 1, 1, 1, 1, 1, 1], "{content}");
 }
 
 /// Type `text` at `x`, a line of its own in 40 points, drawn in `style` at `opacity`, with the ink
