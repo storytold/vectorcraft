@@ -214,6 +214,10 @@ impl ClipboardBackend for Fake {
         }
         self.find(mimes).is_some()
     }
+
+    fn formats(&mut self) -> Vec<String> {
+        self.board().flavours.iter().map(|f| f.mime.to_string()).collect()
+    }
 }
 
 /// A fake clipboard and the board the test looks at it through. A test that builds its own app
@@ -651,12 +655,13 @@ fn a_copy_leaves_out_its_own_formats_over_the_clipboards_limit_and_writes_the_re
     let mut limits = ClipboardLimits::DEFAULT;
     limits.app_bytes = 64;
     let mut cb = Clipboard::new(MemoryClipboard::default()).limits(limits);
-    let (parts, _) = crate::sysclip::rendered(crate::sysclip::copy_parts(&clip, true, false, false, &Arc::default()));
+    let notes = Arc::default();
+    let (parts, _) = crate::sysclip::rendered(crate::sysclip::copy_parts(&clip, true, false, false, &notes), &notes);
     assert_eq!(cb.copy(ClipCopy::new(parts)), Ok(Written::Written));
     let held: Vec<_> = [PRIVATE, OBJECTS, SVG, PNG, TEXT].into_iter().filter(|mime| cb.has(&[mime])).collect();
     assert_eq!(held, [SVG, PNG, TEXT]);
 
-    let (parts, _) = crate::sysclip::rendered(vec![CopyPart::later(SVG, || None)]);
+    let (parts, _) = crate::sysclip::rendered(vec![CopyPart::later(SVG, || None)], &notes);
     assert_eq!(cb.copy(ClipCopy::new(parts)), Err(ClipboardError::NoFormat));
     assert!(cb.has(&[SVG, PNG, TEXT]), "the clipboard keeps the earlier copy");
 }
@@ -852,7 +857,7 @@ fn copy_writes_a_metafile_where_the_system_clipboard_carries_one() {
     copy_rect(&mut app);
     drop(hold);
     background::wait_all(&mut app);
-    assert_eq!(written(&board), [PRIVATE, OBJECTS, SVG, PNG, EMF, TEXT]);
+    assert_eq!(written(&board), [PRIVATE, OBJECTS, SVG, EMF, PNG, TEXT]);
     let emf = board.lock().unwrap().flavours.iter().find(|f| f.mime == EMF).map(|f| f.data.clone()).expect("an EMF");
     copy_elsewhere(&board, vec![(EMF, emf)]);
     run(&mut app, "edit.paste", json!({}));
@@ -866,6 +871,63 @@ fn copy_writes_a_metafile_where_the_system_clipboard_carries_one() {
         });
     }
     assert!(paths > 0 && images == 0, "the rectangle as paths, not a picture: {paths} paths, {images} images");
+}
+
+/// The metafile stays between the PDF and the PNG when On Copy: PDF is on, and comes first of the
+/// formats other apps read when both preferences are off, for Copy and for Cut.
+#[test]
+fn the_metafile_comes_before_the_picture_with_any_clipboard_preferences() {
+    let (mut app, board) = app();
+    app.session.clipboard_metafile = true;
+    run(&mut app, "prefs.set", json!({"key": "copyAsPdf", "value": true}));
+    copy_rect(&mut app);
+    background::wait_all(&mut app);
+    assert_eq!(written(&board), [PRIVATE, OBJECTS, SVG, PDF, EMF, PNG, TEXT]);
+    run(&mut app, "prefs.set", json!({"key": "copyAsPdf", "value": false}));
+    run(&mut app, "prefs.set", json!({"key": "copyAsSvg", "value": false}));
+    run(&mut app, "edit.cut", json!({}));
+    background::wait_all(&mut app);
+    assert_eq!(written(&board), [PRIVATE, OBJECTS, EMF, PNG]);
+}
+
+/// The metafile of art it can't show as it looks (50% opacity, a blending mode, an opacity mask)
+/// goes after the PNG, for Copy and for Cut, made on the worker or at once, and
+/// `clipboard.flavours` lists the same order, the text last. Type keeps the metafile first: its note
+/// is about editing.
+#[test]
+fn a_metafile_that_changes_the_look_comes_after_the_picture() {
+    let picture_first = [PRIVATE, OBJECTS, SVG, PNG, EMF, TEXT];
+    let metafile_first = [PRIVATE, OBJECTS, SVG, EMF, PNG, TEXT];
+    let square = |app: &mut VectorcraftApp, x: i32| {
+        let id = run(app, "shape.rectangle", json!({"x": x, "y": 10, "width": 40, "height": 20}))["id"].clone();
+        run(app, "paint.setFill", json!({"color": "#ff0000"}));
+        id
+    };
+    for worker in [false, true] {
+        let (mut app, board) = if worker { app_with_worker() } else { app() };
+        app.session.clipboard_metafile = true;
+        let words = run(&mut app, "text.create", json!({"x": 20, "y": 200, "text": "Words"}))["id"].clone();
+        let (faint, blended) = (square(&mut app, 10), square(&mut app, 60));
+        let (art, mask) = (square(&mut app, 110), square(&mut app, 120));
+        run(&mut app, "transparency.set", json!({"ids": [faint], "opacity": 50}));
+        run(&mut app, "transparency.set", json!({"ids": [blended], "blend": "multiply"}));
+        let masked = run(&mut app, "transparency.makeOpacityMask", json!({"ids": [art, mask]}))["id"].clone();
+        for (what, id, order) in [
+            ("50% opacity", faint, picture_first),
+            ("a blending mode", blended, picture_first),
+            ("an opacity mask", masked, picture_first),
+            ("type", words, metafile_first),
+        ] {
+            run(&mut app, "select.set", json!({"ids": [id]}));
+            for command in ["edit.copy", "edit.cut"] {
+                run(&mut app, command, json!({}));
+                background::wait_all(&mut app);
+                assert_eq!(written(&board), order, "worker {worker}: {command} of {what}");
+                let listed: Vec<_> = order.into_iter().filter(|m| ![PRIVATE, OBJECTS].contains(m)).collect();
+                assert_eq!(run(&mut app, "clipboard.flavours", json!({}))["flavours"], json!(listed), "worker {worker}: {command} of {what}");
+            }
+        }
+    }
 }
 
 /// A PNG whose header reads but whose pixel data is cut short, which the renderer can't decode.

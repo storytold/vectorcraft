@@ -648,16 +648,20 @@ impl Plugin {
     pub fn limits(&self) -> &Limits {
         &self.limits
     }
-    /// Does a run take `bytes` of input and parameters together? One past half its memory (less
-    /// for a JavaScript plug-in, whose heap holds the input as text) ends with
-    /// [`SELECTION_TOO_LARGE`] before the plug-in runs.
-    pub fn takes(&self, bytes: usize) -> bool {
+    /// The most bytes of input and parameters together that a run takes: half its memory, less for a
+    /// JavaScript plug-in, whose heap holds the input as text.
+    pub fn max_input_bytes(&self) -> usize {
         let max = self.limits.max_memory_bytes;
-        let js = match &self.code {
-            Code::Js(_) => crate::js::takes(bytes, max),
-            Code::Wasm { .. } => true,
-        };
-        bytes <= i32::MAX as usize && bytes <= max / 2 && js
+        let half = (max / 2).min(i32::MAX as usize);
+        match &self.code {
+            Code::Js(_) => half.min(crate::js::max_input_bytes(max)),
+            Code::Wasm { .. } => half,
+        }
+    }
+    /// Does a run take `bytes` of input and parameters together? One past
+    /// [`Self::max_input_bytes`] ends with [`SELECTION_TOO_LARGE`] before the plug-in runs.
+    pub fn takes(&self, bytes: usize) -> bool {
+        bytes <= self.max_input_bytes()
     }
     /// Its limits with the Large instruction budget: at least [`LARGE_FUEL`] instructions besides
     /// those for each byte of input, and every other limit, the time budget included, as it is. A

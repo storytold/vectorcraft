@@ -400,6 +400,21 @@ fn an_svg_file_too_deep_in_one_place_shows_its_links_in_another() {
     assert_eq!(Path::new(&im.link.as_ref().unwrap().path), dir.join("img").join("photo.png"));
 }
 
+/// The import replaces each text before usvg reads the file, so an id the spans of a text repeat
+/// goes back to the element before it: masks chained past the depth cap are found there too.
+#[test]
+fn ids_repeated_in_a_text_hide_no_deep_masks() {
+    let most = vectorcraft_svg::MAX_ELEMENT_DEPTH;
+    let file = |n: usize| {
+        let masks: String = (0..n).map(|i| format!("<mask id='m{i}' mask='url(#m{})'/>", i + 1)).collect();
+        let spans: String = (0..n).map(|i| format!("<tspan id='m{i}'>a</tspan>")).collect();
+        svg(&format!("{masks}<rect width='9' height='9' mask='url(#m0)'/><text>{spans}</text>"))
+    };
+    assert!(import_with_report(&file(3)).is_ok());
+    let result = import_with_report(&file(most));
+    assert!(matches!(result, Err(SvgError::TooDeep(cap)) if cap == most), "{:?}", result.err());
+}
+
 const SVG_NS: &str = r#"xmlns="http://www.w3.org/2000/svg""#;
 
 /// An image showing `svg`, from a base64 data URL of type `mime` (none when empty).
@@ -648,6 +663,37 @@ fn undisplayed_objects_import_hidden() {
     assert!(matches!(top[3].kind, NodeKind::Image(_)));
     assert_eq!(top[2].name.as_deref(), Some("p"), "named after its id");
     assert!(top[0].name.is_none() && top[1].name.is_none(), "made-up ids aren't names");
+}
+
+/// An open path that export marked as unpainted opens as a path with no fill and no stroke. The other
+/// paths that paint nothing (frames, guides, the path that text runs along) are left out, and so is a
+/// path of an SVG image that has the id of a marked one.
+#[test]
+fn marked_unpainted_paths_import_as_paths() {
+    let inner = r#"<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'><path id='bent' d='M0 0H9V9' fill='none'/><rect id='dot' width='9' height='9'/></svg>"#;
+    let inner = inner.replace('<', "%3C").replace('>', "%3E");
+    let body = format!(
+        r##"<path id="bent" d="M20 20L80 20L80 70" data-vc-unpainted="true" fill="none"/>
+        <polyline points="5,5 15,5 15,15" data-vc-unpainted="true" fill="none"/>
+        <line id="line" x1="1" y1="2" x2="30" y2="2" data-vc-unpainted="true" fill="none"/>
+        <path id="frame" d="M0 0H24V24H0" fill="none"/><path id="hidden" d="M0 0H9V9" visibility="hidden"/>
+        <path id="along" d="M0 90H150" fill="none"/><text font-size="12"><textPath href="#along">Text</textPath></text>
+        <image width="9" height="9" href="data:image/svg+xml,{inner}"/>"##
+    );
+    let (d, w) = import_with_report(&svg(&body)).unwrap();
+    assert!(w.is_empty(), "{w:?}");
+    let unpainted: Vec<&Node> = art(&d).into_iter().filter(|n| n.path_data().is_some() && n.appearance.items.is_empty()).collect();
+    let names: Vec<Option<&str>> = unpainted.iter().map(|n| n.name.as_deref()).collect();
+    assert_eq!(names, [Some("bent"), None, Some("line")], "a made-up id is no name");
+    let points = |n: &Node| {
+        let [sp] = &n.path_data().unwrap().subpaths[..] else { panic!("{n:?}") };
+        assert!(!sp.closed);
+        sp.anchors.iter().map(|a| (a.p.x, a.p.y)).collect::<Vec<_>>()
+    };
+    assert_eq!(points(unpainted[0]), [(20.0, 20.0), (80.0, 20.0), (80.0, 70.0)]);
+    assert_eq!(points(unpainted[1]), [(5.0, 5.0), (15.0, 5.0), (15.0, 15.0)]);
+    assert_eq!(points(unpainted[2]), [(1.0, 2.0), (30.0, 2.0)]);
+    assert!(art(&d).iter().any(|n| n.name.as_deref() == Some("dot")), "the image's own art is there");
 }
 
 #[test]
