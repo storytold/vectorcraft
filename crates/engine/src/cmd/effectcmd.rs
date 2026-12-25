@@ -2309,7 +2309,7 @@ fn expand_crop_marks(
 
 /// Does the canvas draw solids for `n`, from the 3D effects it has? The shaded faces are tried first,
 /// since the image that Render Settings › Rendered draws in their place takes longer to make.
-fn draws_solids(d: &Document, n: &Node) -> bool {
+pub(super) fn draws_solids(d: &Document, n: &Node) -> bool {
     (effects::has_revolve(n) && (effects::revolve_art_in(Some(d), n).is_some() || effects::revolve_art_drawn_in(Some(d), n).is_some()))
         || (effects::has_solid(n) && (effects::solid_art_in(Some(d), n).is_some() || effects::solid_art_drawn_in(Some(d), n).is_some()))
 }

@@ -3671,11 +3671,13 @@ fn a_writer_finds_distorted_repeaters_only_in_the_art_it_draws() {
     for (name, art) in [("Tiled", tiled.clone()), ("Plain", square())] {
         d.symbols.push(vectorcraft_doc::Symbol { name: name.into(), dynamic: true, art: Arc::new(art) });
     }
-    // At 0% opacity, also as a blend's key, whose steps can show it.
+    // At 0% opacity, also as a blend's key, which the steps can show when there is another key.
     let clear = || vec![Arc::new(Node { opacity: 0.0, ..Node::group(NodeId(890), vec![Arc::new(distorted_repeater(900))]) })];
     let grid = NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(clear(), 0.0, 0.0));
-    let blend = NodeKind::Blend { children: clear(), spec: Default::default() };
-    for (what, kind, left_out) in [("a Grid Repeat", grid, false), ("a blend", blend, true)] {
+    let lone = NodeKind::Blend { children: clear(), spec: Default::default() };
+    let keys = clear().into_iter().chain([Arc::new(square())]).collect();
+    let blend = NodeKind::Blend { children: keys, spec: Default::default() };
+    for (what, kind, left_out) in [("a Grid Repeat", grid, false), ("a blend with one key", lone, false), ("a blend", blend, true)] {
         let n = Node::new(NodeId(800), kind);
         assert!(holds_distorted_repeater(&d, &n, shown), "at 0% opacity in {what}");
         let opaque = WrittenArt { clear: false, ..shown };
