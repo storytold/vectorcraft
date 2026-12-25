@@ -166,6 +166,10 @@ pub struct Prefs {
     /// Artboard Options › Convert to Artboards Offset, in points: how far outside an object's bounds
     /// Convert to Artboards puts each edge of its artboard; negative, how far inside.
     pub convert_to_artboards_offset: f64,
+    /// Artboards Panel Click Selects the Artboard Tool: a plain click on an unlocked artboard's row in the
+    /// Artboards panel also chooses the Artboard tool. Off (the default), the click makes the artboard active and
+    /// keeps the tool in use.
+    pub artboards_panel_selects_tool: bool,
     /// Use the application checkerboard colors and size for a visible transparency grid.
     pub transparency_grid_override: bool,
     pub transparency_grid_size: GridSize,
@@ -1037,6 +1041,7 @@ impl Default for Prefs {
             fade_region_outside_artboard: true,
             artboard_update_while_dragging: true,
             convert_to_artboards_offset: 0.0,
+            artboards_panel_selects_tool: false,
             transparency_grid_override: false,
             transparency_grid_size: GridSize::default(),
             transparency_grid_color1: GRID_COLOR_PRESETS[0].1[0].to_hex(),

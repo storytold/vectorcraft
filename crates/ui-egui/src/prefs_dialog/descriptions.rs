@@ -179,6 +179,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "convertToArtboardsOffset",
         "How far Convert to Artboards moves each edge of a new artboard out from the object's bounds; a negative value moves it in.",
     ),
+    (
+        "artboardsPanelSelectsTool",
+        "Clicking an unlocked artboard's row in the Artboards panel also chooses the Artboard tool; off, the click only makes the artboard active.",
+    ),
     // Type
     (
         "typeSizeIncrement",

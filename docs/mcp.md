@@ -16124,6 +16124,14 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   hidden art, and art that is also on a locked artboard, with the artboard too, and `artboard.setProps {scaleArt: true}`
   scales it too; off (the default) it stays where it is. `artboard.duplicate`, `artboard.copy` and `artboard.cut` copy or
   cut locked and hidden art only with it on. A `lockedAndHidden` param on any of these commands takes its place.
+- `artboardsPanelSelectsTool` (General › Artboards › Artboards Panel Click Selects the Artboard Tool, off by default,
+  VectorCraft's own setting): on, a plain click on an unlocked artboard's row in the Artboards panel makes that artboard
+  active and chooses the Artboard tool on it. Off, the click makes the artboard active and keeps the tool in use. A
+  plain click on a locked artboard's row, a click on a row's lock or options icon, a right-click, a drag of a row (each
+  without Shift or Cmd/Ctrl), the arrow keys and a screen reader's click keep the tool either way. A Shift-click that
+  selects several artboards and a Cmd/Ctrl-click choose the Artboard tool whether it is on or off, on a locked
+  artboard's row too. They choose it when the button goes down, so a drag of a row that starts with one of them chooses
+  it too.
 - `penRubberBand`, `curvatureRubberBand` (on by default): off, the Pen and Curvature tools draw no preview segment to
   the pointer. With either off, the Pen, the Smart Pen (`penRubberBand`) and the Curvature tool (`curvatureRubberBand`)
   still show the D / Angle / dX / dY readout at the pointer while `measurementLabels` is on.
