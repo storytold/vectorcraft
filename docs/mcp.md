@@ -6013,9 +6013,11 @@ through `$`:
   `remove()`, and the character and paragraph attributes themselves. `contents` takes a string, or a number as
   `String(number)` writes it. Setting `length` to a whole number from 0 to the units left in the frame moves the range's
   end and leaves the text as it is. The `characters`, `words` and `paragraphs` collections
-  (https://ai-scripting.docsforadobe.dev/jsobjref/Words/) have `length`, `parent`, `[i]`,
+  (https://ai-scripting.docsforadobe.dev/jsobjref/Words/) have `length`, `parent`, `[i]`, `index(key)`,
   `add(contents, relativeObject?, insertionLocation?)` and `addBefore(contents)`, which insert the text and give its
-  range, as one `text.editRange`. Character attributes are `size` (0.1 to 1296 pt), `leading` (0.1 to
+  range, as one `text.editRange`, and `removeAll()`; the lists paragraph below
+  describes `index` and `removeAll`, and `lines`, `insertionPoints` and `textRanges`. Character attributes are
+  `size` (0.1 to 1296 pt), `leading` (0.1 to
   5000 pt), `autoLeading`, `tracking` (-1000 to 10000), `baselineShift` (-1296 to 1296 pt), `horizontalScale` and
   `verticalScale` (1 to 10000 percent), `rotation` (-360 to 360 degrees), `underline`, `strikeThrough`, `textFont`,
   `fillColor` and `strokeColor` (color objects, as a path takes them; a `NoColor` takes the paint away) and
@@ -6041,7 +6043,8 @@ through `$`:
   it, a range made before throws `Stale text range`, and so does its `typename`; a change that was reversed before
   that read leaves the text as the range knew it, and the range keeps working. After `file.revert`, a range made
   before throws `Stale text range` even when the file read back holds the same text. These objects keep a record of the
-  frame's last 100,000 edits, and a range made before an edit that is no longer in that record throws
+  frame's last 100,000 edits, or fewer when the `words.removeAll()` calls among them deleted more than 100,000 words
+  in all, and a range made before an edit that is no longer in that record throws
   `Stale text range` too. A character attribute
   read on characters that differ gives the first one's value, and set on an empty range it changes nothing. Setting
   `autoLeading` to false gives each character with auto leading the leading it is set with at that moment, from its
@@ -6057,7 +6060,7 @@ through `$`:
   `addBefore` before its first; with one, a text range or the text frame of the same frame, `PLACEBEFORE` and
   `PLACEATBEGINNING` insert at its start and `PLACEAFTER`, `PLACEATEND` or no location at its end. An added word is
   kept apart from the characters next to it by a space, and an added paragraph by a paragraph break; adding an empty
-  string runs no command. Members the help pages list that are not here, such as `TextFrame.lines`,
+  string runs no command. Members the help pages list that are not here, such as
   `TextFrame.textPath` and `TextRange.changeCaseTo`, throw an error that says they are not available yet, and `start`,
   `end`, `characterOffset` and `orientation` cannot be set yet.
 - `Document.characterStyles` and `Document.paragraphStyles`
@@ -6077,11 +6080,14 @@ through `$`:
   VectorCraft's own rules: a document's list starts with `[Normal Character Style]` or `[Normal Paragraph Style]`,
   followed by the panel's order. A name is trimmed and must then have 1 to 256 characters and no control characters.
   An attribute a style does not set reads `undefined`, and setting one changes text in the style where it had the
-  style's old value. `applyTo` takes a text range, a text frame or its characters, words or paragraphs, in the
-  style's document; a character style on an empty range inside text changes nothing, on empty text it styles the
-  text typed or set later, and a paragraph style styles every paragraph the text touches. `clearingOverrides` left
-  out is false. `applyTo` on a frame that is hidden or locked, in a hidden or locked layer or group, or on a locked
-  artboard throws `Cannot edit` with nothing changed. A range lists each style once, in the order
+  style's old value. `applyTo` takes a text range, a text frame or its characters, words, paragraphs, lines or text
+  ranges, in the style's document; a character style on an empty range inside text changes nothing, on empty text it
+  styles the text typed or set later, and a paragraph style styles every paragraph the text touches. `lines` take the
+  style whole, whatever part of them the range touches. A character style leaves out the break that ends the last
+  line, which `removeAll` can delete: in `one two` and `six` on two lines, `f.words[1].lines` styles `one two` without
+  the break, and its `removeAll()` leaves `six`. `clearingOverrides` left out is false. `applyTo` on a
+  frame that is hidden or locked, in a hidden or locked layer or group, or on a locked artboard throws `Cannot edit`
+  with nothing changed. A range lists each style once, in the order
   its text first uses it, the Normal style standing for text in no other style, and its lists cannot add or remove
   styles. The Normal styles cannot be renamed or removed. A style object keeps naming its style after a rename made
   through `name`; after the style is removed, renamed another way or its document closed or reverted, it throws
@@ -6098,7 +6104,7 @@ through `$`:
   after `baseFrame`, or before it when `postFix` is false, with `text.thread.add`; `startTValue` and `endTValue` are
   not available yet. `Document.stories` lists the stories with `length`, `[i]` and `index(key)`. A `Story` has
   `parent` (its document), `length`, `textFrames` (an array of its frames in thread order), `textRange`, `characters`,
-  `words` and `paragraphs`; `lines`, `insertionPoints`, `textRanges` and `textSelection` are not available yet.
+  `words`, `paragraphs`, `lines`, `insertionPoints` and `textRanges`; `textSelection` is not available yet.
   VectorCraft's own rules: point type, a frame of another document, the frame itself, a frame inside a story, a link
   that would make a loop and a story with a hidden or locked frame are refused with nothing changed, and assigning the
   link that is already there, or `null` where there is none, runs no command. `postFix` is true when it is left out,
@@ -6110,11 +6116,49 @@ through `$`:
   deleted. The text of a story of one frame is that frame's text, with its ranges. The text of a longer story is its
   frames' text in thread order, counted in UTF-16 units: its `textRange` reads and writes across the frames, and
   writing it edits the frames from the last one it reaches back to the first, inside the run's one undo step, and the
-  story then flows through its frames again. Such a range has `contents`, `start`, `end`, `characterOffset`,
-  `length`, `parent` and `story` (its story), `characters`, `words`, `paragraphs`, `getParagraphLength()` and
-  `remove()`; its character and paragraph attributes and the other members are not available yet. It keeps its place
+  story then flows through its frames again; when one of the frames whose text the edit replaces is hidden or locked,
+  in a hidden or locked layer or group, or on a locked artboard, it throws `Cannot edit` with nothing changed. The
+  story flows through its other frames even when they are hidden or locked, as after typing. Such a range has `contents`,
+  `start`, `end`, `characterOffset`, `length`, `parent` and `story` (its story), `characters`, `words`, `paragraphs`,
+  `lines`, `insertionPoints`, `textRanges`, `getParagraphLength()` and `remove()`; its character and paragraph
+  attributes and the other members are not available yet. `add` and `addBefore` on its `characters`, `words` and
+  `paragraphs` insert text as on a frame's; `relativeObject` is then a text range of the story, or a frame of it or
+  text of that frame. Text added where one frame's text ends and the next one's starts goes into the first of the two,
+  or into the second after a paragraph break, and takes the character attributes of the character before it. When
+  the break ends the story's text and its frame is hidden or locked, text goes into the empty frame that follows if
+  the frame with the break has no room for it, and otherwise throws `Cannot edit`. An edit of a
+  longer story's text makes the ranges read from its frames themselves stale. A range of the story keeps its place
   through edits made through the story's ranges and throws `Stale text range` after any other change to the story's
   text and after `file.revert`.
+- A `TextFrame`, a `TextRange` and a `Story` list their `lines`, `insertionPoints` and `textRanges`
+  (https://ai-scripting.docsforadobe.dev/jsobjref/Lines/,
+  https://ai-scripting.docsforadobe.dev/jsobjref/InsertionPoints/,
+  https://ai-scripting.docsforadobe.dev/jsobjref/TextRanges/) with `length`, `parent`, `[i]` and `index(key)`;
+  `lines` and `textRanges` have `removeAll()`. An item of `lines` or `textRanges` is a `TextRange`, and an item of
+  `insertionPoints` is an `InsertionPoint` (https://ai-scripting.docsforadobe.dev/jsobjref/InsertionPoint/) with
+  `parent`, `story`, `characters`, `words`, `lines`, `paragraphs` and `textRanges`; `characters.add(contents)` on it
+  inserts text there.
+  VectorCraft's own rules: `lines` are the whole lines a range touches as the text is laid out at that moment, a
+  story's from its first frame to its last. Text that does not fit its frame is in no line. A line keeps the spaces at
+  its end and leaves out the paragraph break or forced line break that ends it; the parts of a line on two sides of an
+  object the text wraps around are two lines, and type on a path is one line. The empty line after a break at the end
+  of the text belongs only to an empty range there. `insertionPoints` has one point before each character of the range
+  and one after the last. An insertion point stays after text inserted at it; its lists are those of an empty range
+  there, and its `parent` is the text range of its whole frame or story. `textRanges` has one range for each
+  character. The items of these lists have no names: `index` with a number gives that item, and with a number past the
+  end or a string it throws `Not found`. `removeAll()` on `characters`, `paragraphs`, `lines` or `textRanges` deletes
+  the text from the start of the first item to the end of the last one inside the run's one undo step, with any text
+  between two lines of a story that does not fit its frame; for `lines`, the break after the last line goes too when
+  the first one follows a break or starts the text. `removeAll()` on `words` deletes the words alone, also inside
+  the run's one undo step: the spaces, tabs, forced line breaks and paragraph breaks between them stay, with their own
+  character and paragraph attributes, and `one two` keeps one space. A range of a deleted word is then empty where
+  the word was, and ranges of the white space still hold it. Ruby goes with the words it is over, and stays when some
+  of them stay. Each frame that holds some of the words is edited with one `text.editRange`, and when one of them is
+  hidden or locked, in a hidden or locked layer or group, or on a locked artboard, the call throws `Cannot edit` with
+  nothing changed. A run lays a frame out again for `lines` only after the frame, the
+  fonts or the hyphenation exceptions changed, or when the lines it keeps would hold more than 64 MB, which gives
+  up all but those of the text read last, whatever their size; it lays a threaded frame out once for its own lines and
+  once for its story's. Each byte laid out counts as 64 bytes of the data the run passes.
 - A `Document` also has `variables`, `dataSets`, `activeDataset`, `variablesLocked`, `importVariables(file)` and
   `exportVariables(file)` (https://ai-scripting.docsforadobe.dev/jsobjref/Document/). `variables`
   (https://ai-scripting.docsforadobe.dev/jsobjref/Variables/) and `dataSets`

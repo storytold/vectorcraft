@@ -243,6 +243,7 @@ mod script_scriptui;
 mod script_styles;
 mod script_tags;
 mod script_text;
+mod script_text_lists;
 mod script_threads;
 mod script_variables;
 mod script_workspaces;

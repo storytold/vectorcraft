@@ -507,9 +507,9 @@ const INSIDE: &[(&str, &str)] = &[
         "TextFrame.prototype.",
         "anchor anchor= antialias antialias= characters columnCount columnCount= columnGutter columnGutter= constructor \
          contents contents= convertAreaObjectToPointObject convertPointObjectToAreaObject createOutline endTValue endTValue= \
-         insertionPoints insertionPoints= kind lines lines= matrix matrix= nextFrame nextFrame= opticalAlignment \
+         insertionPoints kind lines matrix matrix= nextFrame nextFrame= opticalAlignment \
          opticalAlignment= orientation orientation= paragraphs previousFrame previousFrame= rowCount rowCount= rowGutter \
-         rowGutter= startTValue startTValue= story textPath textPath= textRange textRanges textRanges= textSelection \
+         rowGutter= startTValue startTValue= story textPath textPath= textRange textRanges textSelection \
          textSelection= words",
     ),
     ("TextRange.", "prototype"),
@@ -520,20 +520,29 @@ const INSIDE: &[(&str, &str)] = &[
          duplicate duplicate= end end= fillColor fillColor= firstLineIndent firstLineIndent= getLocalCharOverridesJSON \
          getLocalCharOverridesJSON= \
          getLocalParaOverridesJSON getLocalParaOverridesJSON= getParagraphLength getTextRunLength horizontalScale \
-         horizontalScale= insertionPoints insertionPoints= justification justification= kerning kerning= leading leading= \
-         leftIndent leftIndent= length length= lines lines= move move= paragraphAttributes paragraphStyles \
+         horizontalScale= insertionPoints justification justification= kerning kerning= leading leading= \
+         leftIndent leftIndent= length length= lines move move= paragraphAttributes paragraphStyles \
          paragraphs parent remove rightIndent rightIndent= rotation rotation= select select= size size= spaceAfter spaceAfter= \
          spaceBefore spaceBefore= start start= story strikeThrough strikeThrough= strokeColor strokeColor= \
          strokeWeight strokeWeight= textFont textFont= textRanges \
-         textRanges= textSelection textSelection= tracking tracking= typename underline underline= verticalScale \
+         textSelection textSelection= tracking tracking= typename underline underline= verticalScale \
          verticalScale= words",
     ),
     ("Characters.", "prototype"),
-    ("Characters.prototype.", "add addBefore constructor length parent typename"),
+    ("Characters.prototype.", "add addBefore constructor index length parent removeAll typename"),
     ("Words.", "prototype"),
-    ("Words.prototype.", "add addBefore constructor length parent typename"),
+    ("Words.prototype.", "add addBefore constructor index length parent removeAll typename"),
     ("Paragraphs.", "prototype"),
-    ("Paragraphs.prototype.", "add addBefore constructor length parent typename"),
+    ("Paragraphs.prototype.", "add addBefore constructor index length parent removeAll typename"),
+    ("", "InsertionPoint InsertionPoints Lines TextRanges"),
+    ("Lines.", "prototype"),
+    ("Lines.prototype.", "constructor index length parent removeAll typename"),
+    ("InsertionPoints.", "prototype"),
+    ("InsertionPoints.prototype.", "constructor index length parent typename"),
+    ("InsertionPoint.", "prototype"),
+    ("InsertionPoint.prototype.", "characters constructor lines paragraphs parent story textRanges typename words"),
+    ("TextRanges.", "prototype"),
+    ("TextRanges.prototype.", "constructor index length parent removeAll typename"),
     ("CharacterAttributes.", "prototype"),
     (
         "CharacterAttributes.prototype.",
@@ -584,8 +593,8 @@ const INSIDE: &[(&str, &str)] = &[
     ("Story.", "prototype"),
     (
         "Story.prototype.",
-        "characters constructor insertionPoints insertionPoints= length lines lines= paragraphs parent textFrames textRange \
-         textRanges textRanges= textSelection textSelection= typename words",
+        "characters constructor insertionPoints length lines paragraphs parent textFrames textRange \
+         textRanges textSelection textSelection= typename words",
     ),
     ("StoryRange.", "prototype"),
     (
@@ -594,18 +603,27 @@ const INSIDE: &[(&str, &str)] = &[
          characterAttributes= characterOffset characterOffset= characterStyles characterStyles= characters constructor \
          contents contents= deSelect deSelect= duplicate duplicate= end end= fillColor fillColor= getLocalCharOverridesJSON \
          getLocalCharOverridesJSON= getLocalParaOverridesJSON getLocalParaOverridesJSON= getParagraphLength getTextRunLength \
-         getTextRunLength= horizontalScale horizontalScale= insertionPoints insertionPoints= kerning kerning= leading leading= \
-         length length= lines lines= move move= paragraphAttributes paragraphAttributes= paragraphStyles paragraphStyles= \
+         getTextRunLength= horizontalScale horizontalScale= insertionPoints kerning kerning= leading leading= \
+         length length= lines move move= paragraphAttributes paragraphAttributes= paragraphStyles paragraphStyles= \
          paragraphs parent remove rotation rotation= select select= size size= start start= story strikeThrough \
-         strikeThrough= strokeColor strokeColor= strokeWeight strokeWeight= textFont textFont= textRanges textRanges= textSelection textSelection= tracking tracking= typename \
+         strikeThrough= strokeColor strokeColor= strokeWeight strokeWeight= textFont textFont= textRanges textSelection textSelection= tracking tracking= typename \
          underline underline= verticalScale verticalScale= words",
     ),
     ("StoryCharacters.", "prototype"),
-    ("StoryCharacters.prototype.", "constructor length parent typename"),
+    ("StoryCharacters.prototype.", "add addBefore constructor index length parent removeAll typename"),
     ("StoryWords.", "prototype"),
-    ("StoryWords.prototype.", "constructor length parent typename"),
+    ("StoryWords.prototype.", "add addBefore constructor index length parent removeAll typename"),
     ("StoryParagraphs.", "prototype"),
-    ("StoryParagraphs.prototype.", "constructor length parent typename"),
+    ("StoryParagraphs.prototype.", "add addBefore constructor index length parent removeAll typename"),
+    ("", "StoryInsertionPoint StoryInsertionPoints StoryLines StoryTextRanges"),
+    ("StoryLines.", "prototype"),
+    ("StoryLines.prototype.", "constructor index length parent removeAll typename"),
+    ("StoryInsertionPoints.", "prototype"),
+    ("StoryInsertionPoints.prototype.", "constructor index length parent typename"),
+    ("StoryInsertionPoint.", "prototype"),
+    ("StoryInsertionPoint.prototype.", "characters constructor lines paragraphs parent story textRanges typename words"),
+    ("StoryTextRanges.", "prototype"),
+    ("StoryTextRanges.prototype.", "constructor index length parent removeAll typename"),
     // Variables and data sets. `importVariables` reads the library file it is given. `PageItem`'s
     // `visibilityVariable` is in its row above.
     ("", "Dataset Datasets Variable VariableKind Variables"),
