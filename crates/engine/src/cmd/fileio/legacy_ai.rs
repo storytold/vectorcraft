@@ -360,8 +360,12 @@ fn transparent(d: &Document, id: NodeId) -> bool {
 /// where it is, clipped to where it changes that; one that changes nothing is left out. Each is
 /// rendered from `d` as it was, so images over one another flatten as they look.
 fn flatten_images(d: &mut Document, images: &[(usize, NodeId)]) -> Result<()> {
+    let mut nodes = 0usize;
+    d.walk(|_| nodes = nodes.saturating_add(1));
+    check_flatten_work(images.len(), nodes)?;
     let src = d.clone();
     for &(at, id) in images {
+        crate::cancel::check()?;
         let Some((parent, idx, _)) = d.position(id) else { continue };
         let flat = flattened(&src, at, id)?;
         d.remove(id)?;
@@ -376,6 +380,25 @@ fn flatten_images(d: &mut Document, images: &[(usize, NodeId)]) -> Result<()> {
             group.name = src.node(id).and_then(|n| n.name.clone());
             d.insert(parent, idx, group)?;
         }
+    }
+    Ok(())
+}
+
+/// The most work flattening images may take in all: each image draws the art up to it twice, so
+/// the work is the images times the objects (a thousand images in a hundred thousand objects are
+/// within it).
+const MAX_FLATTEN_WORK: usize = 1 << 28;
+
+/// An error when flattening `images` images in a document of `nodes` objects is more than
+/// [`MAX_FLATTEN_WORK`]: a pattern fill can expand to thousands of images over a long document.
+fn check_flatten_work(images: usize, nodes: usize) -> Result<()> {
+    if images.saturating_mul(nodes) > MAX_FLATTEN_WORK {
+        return Err(bad(
+            "document.export",
+            format!(
+                "{images} see-through images in {nodes} objects are too many to flatten for a legacy .ai file: save as another format or flatten the transparency first"
+            ),
+        ));
     }
     Ok(())
 }
@@ -561,5 +584,18 @@ fn simplify_closed(pts: &[(f64, f64)], tol: f64) -> Vec<(f64, f64)> {
 fn note(warnings: &mut Vec<String>, w: &str) {
     if !warnings.iter().any(|x| x == w) {
         warnings.push(w.to_string());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flattening_many_images_in_a_long_document_is_refused_by_count() {
+        assert!(check_flatten_work(1_000, 100_000).is_ok(), "a thousand images in a hundred thousand objects");
+        assert!(check_flatten_work(0, usize::MAX).is_ok());
+        assert!(check_flatten_work(50_000, 100_000).is_err());
+        assert!(check_flatten_work(usize::MAX, usize::MAX).is_err(), "no overflow");
     }
 }

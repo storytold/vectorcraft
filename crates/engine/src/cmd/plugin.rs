@@ -677,7 +677,9 @@ impl FilterRun {
         let build = |now: &Document, objects: Vec<objects::OutObject>| -> Result<(Document, Vec<NodeId>)> {
             let mut d = now.clone();
             let before = (!may_write).then(|| d.layers.clone());
-            let ids = objects::apply_output(&mut d, &inputs, objects, parent, &admit_effects).map_err(err)?;
+            let textures = TextureBudget::new();
+            let admit = |fx: &[Effect], n: &Node| admit_effects_with("plugin.run", fx, n, &textures);
+            let ids = objects::apply_output(&mut d, &inputs, objects, parent, &admit).map_err(err)?;
             if before.is_some_and(|b| b != d.layers) {
                 return Err(not_granted(&m.name, Permission::DocWrite));
             }
@@ -777,7 +779,7 @@ pub fn keep_unapplied_typing(s: &mut Session) -> Result<bool> {
 
 /// `plugin.run`: runs filter `id` on `ids` (else the selected paths and compound paths) with its
 /// parameters and `_context` (what it keeps with the document included), and applies its output as
-/// one undo step ([`objects::apply_output`]; effect records as [`admit_effects`] admits them), with
+/// one undo step ([`objects::apply_output`]; effect records as [`admit_effects_with`] admits them), with
 /// what it keeps with the document from now on: the output handed in for this very run when there
 /// is one ([`FilterRun::hand_in`]), else the plug-in's, run now. → `{plugin, ids, notice?,
 /// pluginName?}`: what it made or changed, which is then selected, and the output's `notice` once it
@@ -1453,6 +1455,32 @@ fn run_plugin_command(s: &mut Session, id: &str, p: &Value) -> Result<Value> {
     r.finish(s, &output).map_err(failed)
 }
 
+/// The most characters of `textureImage` a plug-in's output may hold in all. Each texture is decoded
+/// when its effect is admitted, and one output holds as many effects as it has objects, so this
+/// bounds the decoding that admission does after the plug-in's own run ended. A texture is a small
+/// image: one a megabyte of text is already a large one.
+pub(crate) const MAX_TEXTURE_CHARS: usize = 128 << 20;
+
+/// What is left of [`MAX_TEXTURE_CHARS`] for the effects of one plug-in output ([`admit_effects_with`]).
+pub(crate) struct TextureBudget(std::cell::Cell<usize>);
+
+impl TextureBudget {
+    pub(crate) fn new() -> Self {
+        Self(std::cell::Cell::new(MAX_TEXTURE_CHARS))
+    }
+
+    /// Take `chars` from the budget; false (and none taken) when they are more than is left.
+    fn take(&self, chars: usize) -> bool {
+        match self.0.get().checked_sub(chars) {
+            Some(left) => {
+                self.0.set(left);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
 /// Admits the effect records a filter returned for object `n` (written, its effects still its own)
 /// as `effect.apply` would apply them: each new record a known effect (one of ours, or an installed
 /// live-effect plug-in) with parameters it takes, filled in to their defaults. A record the object
@@ -1460,13 +1488,11 @@ fn run_plugin_command(s: &mut Session, id: &str, p: &Value) -> Result<Value> {
 /// counted), which must fit it, and the `textureImage` of an effect with Load Texture (Glass,
 /// Texturizer, Rough Pastels) comes as the effect stores it, never as a file to read: a plug-in
 /// can't have the host read one.
-fn admit_effects(fx: &[Effect], n: &Node) -> std::result::Result<Vec<Effect>, String> {
-    admit_effects_for("plugin.run", fx, n)
-}
-
-/// [`admit_effects`] for command `cmd`, which bad parameters name: `plugin.run`, or `document.open`
-/// for the objects an importer plug-in returns.
-pub(crate) fn admit_effects_for(cmd: &str, fx: &[Effect], n: &Node) -> std::result::Result<Vec<Effect>, String> {
+///
+/// For command `cmd`, which bad parameters name: `plugin.run`, or `document.open` for the objects an
+/// importer plug-in returns. The textures it decodes come from `budget`, which an output's every
+/// object shares.
+pub(crate) fn admit_effects_with(cmd: &str, fx: &[Effect], n: &Node, budget: &TextureBudget) -> std::result::Result<Vec<Effect>, String> {
     use vectorcraft_render::effects;
     let mut out = Vec::with_capacity(fx.len());
     for (j, e) in fx.iter().enumerate() {
@@ -1484,9 +1510,15 @@ pub(crate) fn admit_effects_for(cmd: &str, fx: &[Effect], n: &Node) -> std::resu
         }
         if super::effectcmd::texture_load_effect(&e.id)
             && let Some(t) = params.get(effects::pixel::TEXTURE_IMAGE)
-            && t.as_str().is_none_or(|t| effects::pixel::texture(t).is_none())
         {
-            return Err(refuse("`textureImage` must be a texture as effect.list gives it".into()));
+            let text = t.as_str().ok_or_else(|| refuse("`textureImage` must be a texture as effect.list gives it".into()))?;
+            if !budget.take(text.len()) {
+                return Err(refuse(format!("the textures of the output are more than {} MiB of text", MAX_TEXTURE_CHARS >> 20)));
+            }
+            crate::cancel::check().map_err(|e| e.to_string())?;
+            if effects::pixel::texture(text).is_none() {
+                return Err(refuse("`textureImage` must be a texture as effect.list gives it".into()));
+            }
         }
         let mut admitted = effects::new_effect(&e.id, &params).ok_or_else(|| refuse("no such effect".into()))?;
         if effects::is_three_d(&e.id) {
@@ -3275,4 +3307,28 @@ pub fn specs() -> Vec<CommandSpec> {
             set_enabled
         ),
     ]
+}
+
+#[cfg(test)]
+mod texture_budget_tests {
+    use super::*;
+
+    #[test]
+    fn an_output_takes_textures_up_to_its_budget_in_all() {
+        let budget = TextureBudget::new();
+        assert!(budget.take(MAX_TEXTURE_CHARS - 10));
+        assert!(!budget.take(11), "more than is left is refused and nothing is taken");
+        assert!(budget.take(10));
+        assert!(!budget.take(1));
+        assert!(!TextureBudget::new().take(usize::MAX), "no overflow");
+    }
+
+    #[test]
+    fn admission_refuses_the_texture_that_overruns_the_budget_without_decoding_it() {
+        let n = Node::group(vectorcraft_doc::NodeId(1), vec![]);
+        let texture = |t: &str| Effect { id: "texture.texturizer".into(), params: json!({"textureImage": t}), visible: true };
+        let used = TextureBudget(std::cell::Cell::new(4));
+        let e = admit_effects_with("plugin.run", &[texture("AAAAAAAA")], &n, &used).unwrap_err();
+        assert!(e.contains("textures of the output"), "{e}");
+    }
 }

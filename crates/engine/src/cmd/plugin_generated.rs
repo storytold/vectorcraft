@@ -122,7 +122,8 @@ fn draw(d: &mut Document, gid: NodeId, out: Vec<OutObject>, settings: &Generated
     if let Some(ch) = d.node_mut(gid).and_then(Node::children_mut) {
         ch.clear();
     }
-    let admit = |fx: &[vectorcraft_doc::Effect], n: &Node| super::plugin::admit_effects_for(GENERATE, fx, n);
+    let textures = super::plugin::TextureBudget::new();
+    let admit = |fx: &[vectorcraft_doc::Effect], n: &Node| super::plugin::admit_effects_with(GENERATE, fx, n, &textures);
     let ids = objects::apply_output(d, &[], out, Some(gid), &admit).map_err(err)?;
     let g = d.node_mut(gid).ok_or(EngineError::NoNode(gid))?;
     if let Some(ch) = g.children_mut() {
