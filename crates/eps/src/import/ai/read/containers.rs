@@ -239,72 +239,17 @@ impl<'a> Reader<'a> {
                 look
             }
             Kind::Compound => {
-                // A compound path draws paths alone: type that doesn't clip with them goes beside them, with its paint.
-                let hidden = opened_hidden || hidden;
-                let (mut under, mut over) = (vec![], vec![]);
-                let clips_as_type = type_shape.is_some();
-                if clips_as_type {
-                    under = self.nested_type_paint(&kids)?;
-                } else if !self.type_paints.is_empty() || kids.iter().any(|k| members_drawn(k).0 > 0) {
-                    let mut paths = Vec::with_capacity(kids.len());
-                    for k in kids {
-                        let mut paint = self.nested_type_paint(std::slice::from_ref(&k))?;
-                        let to = if paths.is_empty() { &mut under } else { &mut over };
-                        to.append(&mut paint);
-                        take_type(vec![k], &mut paths, &mut under, &mut over);
-                    }
-                    kids = paths;
-                }
-                let has_type = !under.is_empty() || !over.is_empty();
                 let made;
-                (made, painted) = self.made_compound(kids, &clips, &gs, type_shape, hidden)?;
-                if hidden {
-                    self.hidden_ids.extend(made.iter().chain(&painted).map(|n| n.id));
-                }
-                match made {
-                    Some(n) if has_type && clips_as_type => {
-                        // Under what the other parts paint.
-                        self.type_paints.entry(n.id).or_default().under.splice(0..0, under);
-                        n
+                (made, painted) = self.compound_beside_type(kids, &clips, &gs, type_shape, opened_hidden || hidden)?;
+                let Some(n) = made else {
+                    if gs.hidden || !self.shown() {
+                        self.hidden_unread.extend(unread);
+                    } else {
+                        self.unsupported.extend(unread);
                     }
-                    // The type is art that the paths clip, in the file's order with their fill.
-                    Some(mut n) if has_type && clipping && !self.right_in_definition() => {
-                        if painted.is_none() && !under.is_empty() {
-                            painted = self.fill_apart(&mut n)?;
-                        }
-                        under.extend(painted.take());
-                        under.append(&mut over);
-                        self.type_paints.insert(n.id, TypePaint { under, before: Some(transparency_of(&n)), ..TypePaint::default() });
-                        n
-                    }
-                    made if has_type => {
-                        let mut members: Vec<Node> = under.into_iter().chain(painted.take()).chain(made).chain(over).collect();
-                        let mut group = self.new_node(NodeKind::Group { children: vec![], clip: false }, &gs);
-                        // Transparency that they all have is the group's: what is written after the compound path replaces it.
-                        if members.windows(2).all(|w| transparency_of(&w[0]) == transparency_of(&w[1])) {
-                            for (i, m) in members.iter_mut().enumerate() {
-                                if i == 0 {
-                                    take_transparency(&mut group, transparency_of(m));
-                                }
-                                (m.opacity, m.blend, m.isolate, m.knockout_shape) = (1.0, BlendMode::Normal, false, false);
-                            }
-                        }
-                        if let Some(children) = group.children_mut() {
-                            children.extend(members.into_iter().map(Arc::new));
-                        }
-                        self.compound_groups.insert(group.id);
-                        group
-                    }
-                    Some(n) => n,
-                    None => {
-                        if gs.hidden || !self.shown() {
-                            self.hidden_unread.extend(unread);
-                        } else {
-                            self.unsupported.extend(unread);
-                        }
-                        return Ok(());
-                    }
-                }
+                    return Ok(());
+                };
+                n
             }
             // A group with a clipping path (`q` … `Q`, or a `W` path in a group) is a clipping group.
             _ => {
@@ -437,6 +382,74 @@ impl<'a> Reader<'a> {
             clips.retain(|&i| !kids.get(i).is_some_and(is_type));
         }
         shape
+    }
+
+    /// [`Self::made_compound`] of `kids` with the type among them. A compound path draws paths alone: type that doesn't clip
+    /// with them goes beside them, with its paint.
+    fn compound_beside_type(
+        &mut self,
+        mut kids: Vec<Node>,
+        clips: &[usize],
+        gs: &GState,
+        shape: Option<TypeShape>,
+        hidden: bool,
+    ) -> Result<(Option<Node>, Option<Node>), String> {
+        let (mut under, mut over) = (vec![], vec![]);
+        let clips_as_type = shape.is_some();
+        if clips_as_type {
+            under = self.nested_type_paint(&kids)?;
+        } else if !self.type_paints.is_empty() || kids.iter().any(|k| members_drawn(k).0 > 0) {
+            let mut paths = Vec::with_capacity(kids.len());
+            for k in kids {
+                let mut paint = self.nested_type_paint(std::slice::from_ref(&k))?;
+                let to = if paths.is_empty() { &mut under } else { &mut over };
+                to.append(&mut paint);
+                take_type(vec![k], &mut paths, &mut under, &mut over);
+            }
+            kids = paths;
+        }
+        let has_type = !under.is_empty() || !over.is_empty();
+        let (made, mut painted) = self.made_compound(kids, clips, gs, shape, hidden)?;
+        if hidden {
+            self.hidden_ids.extend(made.iter().chain(&painted).map(|n| n.id));
+        }
+        let node = match made {
+            Some(n) if has_type && clips_as_type => {
+                // Under what the other parts paint.
+                self.type_paints.entry(n.id).or_default().under.splice(0..0, under);
+                Some(n)
+            }
+            // The type is art that the paths clip, in the file's order with their fill.
+            Some(mut n) if has_type && !clips.is_empty() && !self.right_in_definition() => {
+                if painted.is_none() && !under.is_empty() {
+                    painted = self.fill_apart(&mut n)?;
+                }
+                under.extend(painted.take());
+                under.append(&mut over);
+                self.type_paints.insert(n.id, TypePaint { under, before: Some(transparency_of(&n)), ..TypePaint::default() });
+                Some(n)
+            }
+            made if has_type => {
+                let mut members: Vec<Node> = under.into_iter().chain(painted.take()).chain(made).chain(over).collect();
+                let mut group = self.new_node(NodeKind::Group { children: vec![], clip: false }, gs);
+                // Transparency that they all have is the group's: what is written after the compound path replaces it.
+                if members.windows(2).all(|w| transparency_of(&w[0]) == transparency_of(&w[1])) {
+                    for (i, m) in members.iter_mut().enumerate() {
+                        if i == 0 {
+                            take_transparency(&mut group, transparency_of(m));
+                        }
+                        (m.opacity, m.blend, m.isolate, m.knockout_shape) = (1.0, BlendMode::Normal, false, false);
+                    }
+                }
+                if let Some(children) = group.children_mut() {
+                    children.extend(members.into_iter().map(Arc::new));
+                }
+                self.compound_groups.insert(group.id);
+                Some(group)
+            }
+            made => made,
+        };
+        Ok((node, painted))
     }
 
     /// [`Self::type_compound`] of `kids` where type and paths clip as one in the form `shape`, else [`Self::end_compound`].
