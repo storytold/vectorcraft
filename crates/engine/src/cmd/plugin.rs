@@ -80,6 +80,7 @@ mod mapped_art;
 pub use context::{CONTEXT_FUEL_PER_ITEM, MAX_CONTEXT_BYTES, MAX_CONTEXT_ITEMS};
 #[cfg(test)]
 pub(crate) use mapped_art::GeometryLimit;
+use mapped_art::GivenSymbols;
 pub(crate) use mapped_art::MappedArt;
 
 /// What a plug-in error looks like to the user. A run the caller cancelled changed nothing.
@@ -242,6 +243,9 @@ pub struct FilterRun {
     params: Vec<u8>,
     /// The objects the plug-in is given, and the container new objects go in.
     inputs: Vec<NodeId>,
+    /// The symbols that the 3D effects of those objects name as the plug-in is given them: a command
+    /// it calls may rename one before its output is applied.
+    given_symbols: GivenSymbols,
     /// Objects whose editability depends on retaining newly drawn art on locked artboards.
     locked_new_art: Vec<NodeId>,
     /// The type, images and symbol instances among them (a filter that asks for them): its output
@@ -479,12 +483,14 @@ impl FilterRun {
             crate::PluginBudget::Large => plugin.large_limits(),
         };
         limits.fuel_base = limits.fuel_base.saturating_sub(charged);
+        let given_symbols = GivenSymbols::of(&st.doc, inputs.iter().filter_map(|id| st.doc.node(*id)));
         Ok(FilterRun {
             plugin,
             command,
             input,
             params,
             inputs,
+            given_symbols,
             locked_new_art,
             read_only,
             parent,
@@ -678,10 +684,11 @@ impl FilterRun {
         }
         let data = out.document_data;
         // The output applied to `now`, with the checks that refuse it.
-        let build = |now: &Document, objects: Vec<objects::OutObject>| -> Result<(Document, Vec<NodeId>)> {
+        let build = |now: &Document, mut objects: Vec<objects::OutObject>| -> Result<(Document, Vec<NodeId>)> {
+            self.given_symbols.follow_renames(now, &mut objects);
             let mut d = now.clone();
             let before = (!may_write).then(|| d.layers.clone());
-            let art = MappedArt::from_art(inputs.iter().filter_map(|id| now.node(*id)));
+            let art = self.given_symbols.mapped_art(now, inputs.iter().filter_map(|id| now.node(*id)));
             let admit = |d: &Document, fx: &[Effect], n: &Node| admit_effects("plugin.run", &art, d, fx, n);
             let ids = objects::apply_output(&mut d, &inputs, objects, parent, &admit).map_err(err)?;
             if before.is_some_and(|b| b != d.layers) {
