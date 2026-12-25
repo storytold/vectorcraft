@@ -37,8 +37,9 @@ use super::super::{
     Answer, Described, Doc, Host, Item, Link, NOT_FOUND, arg, boolean, class, current, doc_of, doc_ref, edit_item, find_doc, float, function, get,
     handle_of, id_of, id_parts, in_compound, item_of, item_ref, method, named, num, property, returns, text, typed, whole, with_doc,
 };
+use super::edits::one_step;
 use super::{
-    ATTRS, Index, Log, PARTS, Part, STALE_RANGE, frame_ids, from_script, lists, range_ref, read_only, refuse_protected, text_of, this_frame,
+    ATTRS, How, Index, Log, PARTS, Part, STALE_RANGE, frame_ids, from_script, lists, range_ref, read_only, refuse_protected, text_of, this_frame,
     to_script, touched, usize_of, whole_span, words,
 };
 use crate::cmd::threads::story_of;
@@ -280,14 +281,25 @@ fn story_paragraphs(h: &Host, a: &[Data]) -> Answer {
 
 // ---- the text of a story of two or more frames ----
 
+/// Each of `frames`, in thread order, with the bytes of the story's text it holds.
+pub(super) fn spans_of(st: &DocState, frames: &[NodeId]) -> Vec<(NodeId, usize, usize)> {
+    let mut at = 0;
+    let span = |f: &NodeId| {
+        let n: usize = text_of(st, *f).map_or(0, |t| t.runs.iter().map(|r| r.text.len()).sum());
+        at += n;
+        (*f, at - n, at)
+    };
+    frames.iter().map(span).collect()
+}
+
 /// The frames of the story and the text of each, in thread order.
-fn story_text(st: &DocState, frames: &[NodeId]) -> String {
+pub(super) fn story_text(st: &DocState, frames: &[NodeId]) -> String {
     frames.iter().filter_map(|f| text_of(st, *f)).flat_map(|t| t.runs.iter().map(|r| r.text.as_str())).collect()
 }
 
 /// The story's index and its generation now, read again when its document changed. The stories
 /// read from the frames of one story share one index of its text while the document is unchanged.
-fn observe(h: &Host, st: &DocState, anchor: NodeId) -> std::result::Result<(Rc<Index>, u64), HostError> {
+pub(super) fn observe(h: &Host, st: &DocState, anchor: NodeId) -> std::result::Result<(Rc<Index>, u64), HostError> {
     if text_of(st, anchor).is_none() {
         return Err(HostError::Error(STALE_STORY.into()));
     }
@@ -392,26 +404,7 @@ pub(super) fn resolve(h: &Host, r: StorySpan) -> std::result::Result<(Rc<Index>,
         let (mut s, mut e) = (r.start, r.end);
         let from = l.edits.partition_point(|x| x.stamp <= r.stamp);
         for x in l.edits.range(from..) {
-            if let Some(gaps) = &x.gaps {
-                (s, e) = (gaps.moved(s), gaps.moved(e));
-                continue;
-            }
-            let moved = |v: usize| v - x.removed + x.inserted;
-            s = if s <= x.at {
-                s
-            } else if s >= x.at + x.removed {
-                moved(s)
-            } else {
-                x.at
-            };
-            // An end inside the removed text goes to the end of the new text.
-            e = if e < x.at || (e == x.at && x.removed > 0) {
-                e
-            } else if e >= x.at + x.removed {
-                moved(e)
-            } else {
-                x.at + x.inserted
-            };
+            (s, e) = x.carry(s, e);
         }
         let e = e.min(index.len());
         Ok((index, s.min(e), e, stamp))
@@ -419,9 +412,9 @@ pub(super) fn resolve(h: &Host, r: StorySpan) -> std::result::Result<(Rc<Index>,
 }
 
 /// Records an edit the model made to the story: `removed` units at `at` replaced by `inserted`,
-/// which with `gaps` is what stays of them. When the text is not what that edit gives, every earlier
-/// range goes stale. The ranges of the same story read from its other frames record the edit too,
-/// when they knew the text before it.
+/// which with [`How::Cut`] is what stays of them. When the text is not what that edit gives, every
+/// earlier range goes stale. The ranges of the same story read from its other frames record the edit
+/// too, when they knew the text before it.
 pub(super) fn record(
     h: &Host,
     story: Item,
@@ -429,7 +422,7 @@ pub(super) fn record(
     at: usize,
     removed: usize,
     inserted: &str,
-    gaps: Option<&Rc<words::Gaps>>,
+    how: How<'_>,
 ) -> std::result::Result<(), HostError> {
     with_doc(h, story.doc, |_, st| {
         if text_of(st, story.id).is_none() {
@@ -461,7 +454,7 @@ pub(super) fn record(
             }
             found |= own;
             if expected && current {
-                l.push(at, removed, inserted, gaps.cloned());
+                l.push(at, removed, inserted, how);
             } else {
                 l.stamp += 1;
                 l.floor = l.stamp;
@@ -481,16 +474,7 @@ pub(super) fn frame_spans(h: &Host, story: Item) -> std::result::Result<Vec<(Nod
         if text_of(st, story.id).is_none() {
             return Err(HostError::Error(STALE_STORY.into()));
         }
-        let mut at = 0;
-        let spans = charged_frames(h, st, story.id)?
-            .into_iter()
-            .map(|f| {
-                let n: usize = text_of(st, f).map_or(0, |t| t.runs.iter().map(|r| r.text.len()).sum());
-                at += n;
-                (f, at - n, at)
-            })
-            .collect();
-        Ok(spans)
+        Ok(spans_of(st, &charged_frames(h, st, story.id)?))
     })
 }
 
@@ -524,9 +508,19 @@ fn has_room(h: &Host, doc: Doc, [id, next]: [NodeId; 2], insert: &str, style: &C
 /// and the first is protected and has no room for the text, so that the text does not flow back into
 /// a protected frame. Throws `Cannot edit`, with nothing changed, when a frame that holds some of the
 /// text is protected as for an edit of its own text.
-fn replace(h: &Host, story: Item, a: usize, mut b: usize, insert: &str) -> std::result::Result<(), HostError> {
+pub(super) fn replace(h: &Host, story: Item, a: usize, b: usize, insert: &str) -> std::result::Result<(), HostError> {
+    replace_in(h, story, a, b, insert, false)
+}
+
+/// Takes bytes `a..b` out of the story's text, as [`replace`] does, after the caller checked the
+/// frames that held them: a frame they flowed into since may be protected.
+pub(super) fn take_out(h: &Host, story: Item, a: usize, b: usize) -> std::result::Result<(), HostError> {
+    replace_in(h, story, a, b, "", true)
+}
+
+/// [`replace`], with no check of the frames when they are `checked`.
+fn replace_in(h: &Host, story: Item, a: usize, mut b: usize, insert: &str, mut checked: bool) -> std::result::Result<(), HostError> {
     let protected = |id: NodeId| refuse_protected(h, Item { doc: story.doc, id }, "TextFrame").is_err();
-    let mut checked = false;
     loop {
         let spans = frame_spans(h, story)?;
         // The style of the character before new text that goes into the frame after it.
@@ -585,8 +579,8 @@ fn write_contents(h: &Host, r: StorySpan, value: &Data) -> Answer {
         return Ok(Data::Undefined);
     }
     let (s, e) = (index.text[..a].encode_utf16().count(), index.text[..b].encode_utf16().count());
-    replace(h, r.story, a, b, &insert)?;
-    record(h, r.story, &index, s, e - s, &insert, None)?;
+    one_step(h, r.story, |h| replace(h, r.story, a, b, &insert))?;
+    record(h, r.story, &index, s, e - s, &insert, How::Replaced)?;
     Ok(Data::Undefined)
 }
 
@@ -766,7 +760,7 @@ fn part_add(h: &Host, a: &[Data], before: bool) -> Answer {
         let (lead, trail) = super::kept_apart(part, &index.text, b, &contents);
         let insert = format!("{lead}{contents}{trail}");
         replace(h, r.story, b, b, &insert)?;
-        record(h, r.story, &index, at, 0, &insert, None)?;
+        record(h, r.story, &index, at, 0, &insert, How::Replaced)?;
         start += lead.encode_utf16().count();
     }
     let (_, stamp) = with_doc(h, r.story.doc, |_, st| observe(h, st, r.story.id))?;
@@ -942,6 +936,7 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
         ("getParagraphLength", method(l, span_paragraph_length), returns("number", &[])),
         ("remove", method(l, span_remove), returns("undefined", &[])),
     ]);
+    range.extend(super::edits::members(l));
     range.extend(lists::span_members(l));
     range.extend(
         [
@@ -951,11 +946,8 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
             "characterStyles",
             "paragraphStyles",
             "textSelection",
-            "changeCaseTo",
             "select",
             "deSelect",
-            "duplicate",
-            "move",
             "getTextRunLength",
             "getLocalCharOverridesJSON",
             "getLocalParaOverridesJSON",
