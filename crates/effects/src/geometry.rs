@@ -791,7 +791,12 @@ fn apply_unchecked(id: &str, p: &Value, path: &PathData, b: Rect, ctx: &GeomCont
             }
             #[cfg(test)]
             OFFSET_SUBPATHS.with(|n| n.set(n.get() + path.subpaths.len()));
-            craft_pathops::offset_path(path, off, join(p, "joins"), num(p, "miterLimit", 4.0).clamp(1.0, 500.0))
+            match crate::offset_filled(path, ctx.rule, off, join(p, "joins"), num(p, "miterLimit", 4.0).clamp(1.0, 500.0)) {
+                Ok(offset) => offset,
+                Err(craft_pathops::PathOpsError::NonFinite) => PathData::default(),
+                // A path too complex to offset stays as it is (#4145).
+                Err(_) => path.clone(),
+            }
         }
         // Outline Object returns the geometry unchanged. Type reaches every geometry effect as its
         // glyph outlines (`reshape::reshape`), so type that carries it is drawn as those outlines.

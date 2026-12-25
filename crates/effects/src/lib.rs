@@ -47,6 +47,7 @@ mod lighting;
 mod lighting_presets;
 mod live;
 mod marks;
+mod offset;
 pub mod pixel;
 mod placed;
 mod placement;
@@ -100,6 +101,7 @@ pub use live::{
     text_outliner,
 };
 pub use marks::{CROP_MARKS, crop_marks_art, has_crop_marks};
+pub use offset::offset_filled;
 pub use params::{blend_mode_id, parse_blend_mode, takes_blend_mode};
 pub use pixel::{PIXEL_EFFECTS, PixelFx, PixelSpace};
 pub use placed::{draw_mask_art, effect_reach, place_from_file};
