@@ -2181,8 +2181,8 @@ fn zigzag_keeps_the_normals_and_handles_of_a_short_line_far_out() {
         let anchors = &out.subpaths[0].anchors;
         let ys: Vec<f64> = anchors.iter().map(|q| q.p.y).collect();
         assert!(matches!(ys[..], [y0, y1, y2] if y0 == 0.0 && close(y1, 50.0, 1e-3) && y2 == 100.0), "{x:e}: {ys:?}");
-        // A third of the 50 pt to the next ridge.
-        assert!(close(anchors[1].h_out.y - ys[1], 50.0 / 3.0, 1e-3), "{x:e}: {:?}", anchors[1]);
+        // Half of the 50 pt to the next ridge, as on any straight segment.
+        assert!(close(anchors[1].h_out.y - ys[1], 25.0, 1e-3), "{x:e}: {:?}", anchors[1]);
     }
 }
 

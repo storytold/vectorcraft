@@ -7,7 +7,7 @@ use super::ops::{Dictionaries, show_members};
 use super::raster::{end_hex, push_hex};
 use super::types::{
     FLIP, GState, Kind, MAX_DEPTH, MAX_LISTED, MAX_NODES, MAX_NOTE, MAX_PATTERNS, MAX_PLACED_FOLDER, MAX_STACK, MAX_SUBREADERS, MAX_SYMBOLS,
-    PatternHead, Place, Raster, SKIPPED, SymbolHead, TypeLeftPlain, VERSIONED_UNENDED,
+    PatternHead, Place, Raster, SKIPPED, SymbolHead, VERSIONED_UNENDED,
 };
 use super::{Affine, Arc, BrushArtColors, FillRule, Global, Lexer, Node, NodeKind, PatternDef, Reader, Rect, Tok, V, marker, obj, paint};
 use vectorcraft_doc::{NodeId, Symbol, SymbolRegistration, cancel};
@@ -371,7 +371,7 @@ impl<'a> Reader<'a> {
             [Some(r), Some(g), Some(b)] if !cmyk => vectorcraft_color::Color::rgb(*r, *g, *b),
             _ => return,
         };
-        let name = self.names.bytes(&name);
+        let name = self.names.swatch_bytes(&name);
         if !name.trim().is_empty() && !self.custom_colors.iter().any(|n| n.name == name) {
             // A gradient or pattern defined after it does not take its swatch's name.
             self.global_names.reserve(&name);
@@ -766,6 +766,8 @@ impl<'a> Reader<'a> {
             }
             return;
         }
+        // A dictionary between two objects is the first one's, not the symbol's.
+        let variant = head.variant.filter(|_| kids.len() == 1);
         let art = match (kids.len(), kids.pop()) {
             (1, Some(one)) => one,
             // An id of the art's own reader, as the ids of `head.parts` are.
@@ -790,6 +792,7 @@ impl<'a> Reader<'a> {
         if let Some(reg) = registration.and_then(symbol_registration) {
             self.doc.set_symbol_registration(&named, reg);
         }
+        self.symbol_variants.extend(variant.map(|v| (named.clone(), v)));
         self.symbol_names.entry(name).or_insert(named);
         for (key, blob) in sub.doc.images {
             self.doc.images.entry(key).or_insert(blob);
@@ -844,9 +847,11 @@ impl<'a> Reader<'a> {
         let mut ids = HashMap::new();
         pair_ids(read_art, art, &mut ids, 0);
         // Type that isn't in the art any more doesn't come in, nor does a slot beside it that isn't.
-        self.type_left_plain.extend(sub.type_left_plain.drain(..).filter_map(|t| {
-            Some(TypeLeftPlain { slot: *ids.get(&t.slot)?, beside: t.beside.iter().filter_map(|id| ids.get(id).copied()).collect() })
-        }));
+        self.type_left_plain.extend(
+            sub.type_left_plain
+                .drain()
+                .filter_map(|(slot, beside)| Some((*ids.get(&slot)?, beside.iter().filter_map(|id| ids.get(id).copied()).collect()))),
+        );
         self.slot_names.extend(sub.slot_names.drain().filter_map(|(id, name)| Some((*ids.get(&id)?, name))));
         self.slot_frames.extend(sub.slot_frames.drain().filter_map(|(id, path)| Some((*ids.get(&id)?, path))));
         self.symbol_frames.extend(sub.symbol_frames.drain().filter_map(|(id, text)| Some((*ids.get(&id)?, text))));
@@ -1043,10 +1048,11 @@ impl<'a> Reader<'a> {
 
     /// Lend `sub`, a reader of a definition, what this import may still spend on laying out blends,
     /// checking envelopes, aligned dashes, the colors of drawn looks and groups with drawn looks put
-    /// back in them, listing the type beside type that lost its look, and keeping placed PDFs in
-    /// symbols
+    /// back in them, listing the type beside type that lost its look, keeping placed PDFs in
+    /// symbols, cutting type into horizontal blocks and the styles of its runs
     /// ([`Reader::take_back_budgets`] takes back what is left).
     fn lend_budgets(&mut self, sub: &mut Reader<'_>) {
+        sub.type_state.totals = self.type_state.totals;
         sub.type_beside = self.type_beside;
         sub.blend_budget = self.blend_budget;
         sub.envelope_checks = self.envelope_checks;
@@ -1059,6 +1065,7 @@ impl<'a> Reader<'a> {
 
     /// Take back from `sub` what [`Self::lend_budgets`] lent it, less what it spent.
     fn take_back_budgets(&mut self, sub: &mut Reader<'_>) {
+        self.type_state.totals = sub.type_state.totals;
         self.type_beside = sub.type_beside;
         self.blend_budget = sub.blend_budget;
         self.envelope_checks = sub.envelope_checks;
@@ -1303,7 +1310,7 @@ fn holds_look_slot(n: &Node, depth: usize) -> bool {
 
 /// Whether the opacity mask of `n` or of an object in it holds a text object's slot: the import
 /// fills the slots of a symbol's art, not of its masks.
-fn masks_with_text_slot(n: &Node, depth: usize) -> bool {
+pub(super) fn masks_with_text_slot(n: &Node, depth: usize) -> bool {
     if depth > MAX_DEPTH {
         return true;
     }
@@ -1313,7 +1320,7 @@ fn masks_with_text_slot(n: &Node, depth: usize) -> bool {
 
 /// Each id of `old` and its descendants → the id of the object in its place in `new`, a copy of
 /// `old` with new ids ([`vectorcraft_doc::Document::reid`]).
-fn pair_ids(old: &Node, new: &Node, ids: &mut HashMap<NodeId, NodeId>, depth: usize) {
+pub(super) fn pair_ids(old: &Node, new: &Node, ids: &mut HashMap<NodeId, NodeId>, depth: usize) {
     ids.insert(old.id, new.id);
     if depth > MAX_DEPTH {
         return;

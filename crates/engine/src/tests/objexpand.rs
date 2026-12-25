@@ -1591,6 +1591,93 @@ fn a_freeform_gradient_expands_to_a_mesh_shaped_like_the_object() {
     assert!(mean_diff(&before, &after) < 2.5, "{}", mean_diff(&before, &after));
 }
 
+/// The tiles of an overprinting pattern fill overprint in a group that is not isolated, since an
+/// isolated group knocks out. Tiles with art that blends, and those of another fill, stay as they are
+/// in an isolated group.
+#[test]
+fn the_tiles_of_an_overprinting_pattern_fill_overprint() {
+    for (overprint, blends) in [(true, false), (true, true), (false, false)] {
+        let marked = overprint && !blends;
+        let mut s = session();
+        let id = pattern_rect(&mut s, Rect::new(25.0, 25.0, 85.0, 65.0), false);
+        run(&mut s, "attributes.set", json!({"ids": [id.0], "overprintFill": overprint}));
+        if blends {
+            let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            let dots = d.patterns.iter_mut().find(|p| p.name == "Dots").unwrap();
+            std::sync::Arc::make_mut(&mut dots.art[0]).blend = BlendMode::Multiply;
+        }
+        run(&mut s, "object.expand", json!({"stroke": false}));
+        let g = selected(&s);
+        let (clip, tiles) = clip_parts(&g);
+        let painted: Vec<bool> = tiles.iter().filter_map(|t| t.appearance.fill()).map(|f| f.overprint).collect();
+        assert!(!painted.is_empty() && painted.iter().all(|o| *o == marked), "overprint {overprint}, blends {blends}: {painted:?}");
+        assert!(clip.appearance.items.is_empty(), "the clipping path paints nothing");
+        assert_eq!(g.isolate, !marked, "overprint {overprint}, blends {blends}");
+    }
+}
+
+/// A pattern fill overprints as one: the colors of its tiles don't mix with each other in the
+/// expanded art, in every tile alike. The tile is 20 points wide and high.
+#[test]
+fn the_colors_of_overprinting_tiles_do_not_mix() {
+    let cyan = [1.0, 0.0, 0.0, 0.0];
+    let yellow = [0.0, 0.0, 1.0, 0.0];
+    let blue = [1.0, 0.5, 0.0, 0.0];
+    let apart = vec![
+        (Rect::new(2.0, 2.0, 12.0, 12.0), cyan, true),
+        // Yellow over cyan would print green; a blue with all of the cyan in it looks the same.
+        (Rect::new(4.0, 4.0, 6.0, 6.0), yellow, false),
+        (Rect::new(8.0, 4.0, 10.0, 6.0), blue, true),
+        (Rect::new(14.0, 14.0, 18.0, 18.0), yellow, true),
+    ];
+    // The cyan of a tile lies over the yellow of the next one.
+    let across = vec![(Rect::new(0.0, 2.0, 8.0, 8.0), yellow, false), (Rect::new(10.0, 2.0, 28.0, 8.0), cyan, false)];
+    let one_color = vec![(Rect::new(10.0, 2.0, 28.0, 8.0), cyan, true)];
+    for art in [apart, across, one_color] {
+        let mut s = session();
+        let id = pattern_rect(&mut s, Rect::new(25.0, 25.0, 85.0, 65.0), false);
+        run(&mut s, "attributes.set", json!({"ids": [id.0], "overprintFill": true}));
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let dots = d.patterns.iter_mut().find(|p| p.name == "Dots").unwrap();
+        let origin = dots.tile.origin().to_vec2();
+        let path = |(r, [c, m, y, k], _): &(Rect, [f32; 4], bool)| {
+            let look = vectorcraft_doc::Appearance::basic(Paint::solid(Color::cmyk(*c, *m, *y, *k)), Paint::None, 0.0);
+            std::sync::Arc::new(Node::path(NodeId(0), craft_geom::shapes::rectangle(*r + origin), look))
+        };
+        dots.art = art.iter().map(path).collect();
+        run(&mut s, "object.expand", json!({"stroke": false}));
+        let g = selected(&s);
+        let (_, tiles) = clip_parts(&g);
+        assert!(tiles.len() > art.len() && tiles.len() % art.len() == 0, "several whole tiles: {}", tiles.len());
+        let expected: Vec<bool> = art.iter().map(|a| a.2).collect();
+        for tile in tiles.chunks(art.len()) {
+            let overprints: Vec<bool> = tile.iter().map(|t| t.appearance.fill().unwrap().overprint).collect();
+            assert_eq!(overprints, expected);
+        }
+    }
+}
+
+/// What the art of a symbol in a tile blends with is not known, so its tiles stay isolated.
+#[test]
+fn overprinting_tiles_with_a_symbol_stay_isolated() {
+    let mut s = session();
+    let id = pattern_rect(&mut s, Rect::new(25.0, 25.0, 85.0, 65.0), false);
+    run(&mut s, "attributes.set", json!({"ids": [id.0], "overprintFill": true}));
+    let mark = run(&mut s, "shape.rectangle", json!({"x": 100, "y": 100, "width": 6, "height": 6}))["id"].as_u64().unwrap();
+    run(&mut s, "transparency.set", json!({"ids": [mark], "blend": "multiply"}));
+    run(&mut s, "symbol.new", json!({"ids": [mark], "name": "Mark"}));
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    assert!(d.symbols.iter().any(|s| s.name == "Mark"), "the symbol was made");
+    let instance = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Default::default() });
+    d.patterns.iter_mut().find(|p| p.name == "Dots").unwrap().art = vec![std::sync::Arc::new(instance)];
+    run(&mut s, "select.set", json!({"ids": [id.0]}));
+    run(&mut s, "object.expand", json!({"object": false, "stroke": false}));
+    let g = selected(&s);
+    let (_, tiles) = clip_parts(&g);
+    assert!(!tiles.is_empty() && tiles.iter().all(|t| matches!(t.kind, NodeKind::SymbolInstance { .. })), "the tiles hold the symbol");
+    assert!(g.isolate);
+}
+
 #[test]
 fn a_pattern_fill_becomes_its_tiles_clipped_by_the_object() {
     let mut s = session();

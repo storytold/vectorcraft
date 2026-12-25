@@ -932,7 +932,7 @@
 	Built-in presets don't change: New… starts an editable copy.	ຄ່າຕັ້ງໄວ້ທີ່ຕິດມາກັບລະບົບບໍ່ສາມາດປ່ຽນແປງໄດ້: ສ້າງໃໝ່… ຈະເລີ່ມສຳເນົາທີ່ທ່ານສາມາດແກ້ໄຂໄດ້.
 	Butt Cap	ປາຍຕັດຮາບ
 	Byte Order:	ລຳດັບໄບຕ໌:
-	CMYK colours print with their own values; off, they go through the colour settings too.	ສີ CMYK ຈະພິມດ້ວຍຄ່າຂອງມັນເອງ; ຫາກປິດ, ສີຈະຜ່ານການຕັ້ງຄ່າສີເຊັ່ນກັນ.
+	CMYK colors print with their own values; off, they go through the color settings too.	ສີ CMYK ຈະພິມດ້ວຍຄ່າຂອງມັນເອງ; ຫາກປິດ, ສີຈະຜ່ານການຕັ້ງຄ່າສີເຊັ່ນກັນ.
 	Can't print these settings: see the Summary	ບໍ່ສາມາດພິມດ້ວຍການຕັ້ງຄ່ານີ້: ກະລຸນາເບິ່ງບົດສະຫຼຸບ
 	Cancel	ຍົກເລີກ
 	Cancel Key Object	ຍົກເລີກວັດຖຸຫຼັກ
@@ -1076,7 +1076,7 @@
 	Compatible Gradient and Gradient Mesh Printing	ການພິມໄລ່ລະດັບສີ ແລະ ຕາໜ່າງໄລ່ລະດັບສີທີ່ເຂົ້າກັນໄດ້
 	Complement	ສີກົງກັນຂ້າມ
 	Complexity:	ຄວາມຊັບຊ້ອນ:
-	Composite colours are converted to it; separations separate with it when it is a CMYK profile.	ສີປະສົມຈະຖືກແປງໄປເປັນໂປຣໄຟລ໌ນີ້; ສ່ວນການແຍກສີຈະແຍກດ້ວຍໂປຣໄຟລ໌ນີ້ເມື່ອເປັນໂປຣໄຟລ໌ CMYK.
+	Composite colors are converted to it; separations separate with it when it is a CMYK profile.	ສີປະສົມຈະຖືກແປງໄປເປັນໂປຣໄຟລ໌ນີ້; ສ່ວນການແຍກສີຈະແຍກດ້ວຍໂປຣໄຟລ໌ນີ້ເມື່ອເປັນໂປຣໄຟລ໌ CMYK.
 	Compress (RLE)	ບີບອັດ (RLE)
 	Compress text and line art	ບີບອັດຂໍ້ຄວາມ ແລະ ຮູບລາຍເສັ້ນ
 	Compression:	ການບີບອັດ:
@@ -1446,6 +1446,176 @@
 	Font Preview Size	ຂະໜາດສະແດງຕົວຢ່າງຟອນຕ໌
 	Font:	ຟອນຕ໌:
 	Fonts	ຟອນຕ໌
+# Fonts panel (draft translations; native review welcome).
+	Apply {style}	ນຳໃຊ້ {style}
+	Available to all apps	ໃຊ້ໄດ້ໃນທຸກແອັບ
+	Cancel the download	ຍົກເລີກການດາວໂຫຼດ
+	Cancel the download of {style}	ຍົກເລີກການດາວໂຫຼດ {style}
+	Couldn't save where this family should be available: {error}	ບໍ່ສາມາດບັນທຶກບ່ອນທີ່ໃຫ້ໃຊ້ຕະກູນຟອນນີ້ໄດ້: {error}
+	Left in your system's fonts folder because the copies changed: {files}	ປະໄວ້ໃນໂຟນເດີຟອນຂອງລະບົບ ເພາະໄຟລ໌ສຳເນົາມີການປ່ຽນແປງ: {files}
+	Couldn't copy to your system's fonts folder: {error}	ບໍ່ສາມາດສຳເນົາໄປໂຟນເດີຟອນຂອງລະບົບໄດ້: {error}
+	Not copied to your system's fonts folder: {file} is in the way	ບໍ່ໄດ້ສຳເນົາໄປໂຟນເດີຟອນຂອງລະບົບ: ມີໄຟລ໌ຊື່ {file} ຢູ່ແລ້ວ
+	Not copied to your system's fonts folder: {file} already has the font name {name}	ບໍ່ໄດ້ສຳເນົາໄປໂຟນເດີຟອນຂອງລະບົບ: {file} ໃຊ້ຊື່ຟອນ {name} ຢູ່ແລ້ວ
+	Couldn't download	ບໍ່ສາມາດດາວໂຫຼດໄດ້
+	Couldn't install	ບໍ່ສາມາດຕິດຕັ້ງໄດ້
+	Couldn't remove	ບໍ່ສາມາດລຶບອອກໄດ້
+	Couldn't update system fonts	ບໍ່ສາມາດອັບເດດຟອນຂອງລະບົບໄດ້
+	Designed by {designer}	ອອກແບບໂດຍ {designer}
+	Downloading	ກຳລັງດາວໂຫຼດ
+	Install All	ຕິດຕັ້ງທັງໝົດ
+	Install for All Apps	ຕິດຕັ້ງສຳລັບທຸກແອັບ
+	More Install All options	ຕົວເລືອກເພີ່ມເຕີມຂອງ “ຕິດຕັ້ງທັງໝົດ”
+	Install for Craft Apps Only	ຕິດຕັ້ງສຳລັບແອັບ Craft ເທົ່ານັ້ນ
+	Install {style}	ຕິດຕັ້ງ {style}
+	Installed on this system	ຕິດຕັ້ງຢູ່ໃນລະບົບນີ້ແລ້ວ
+	Installing	ກຳລັງຕິດຕັ້ງ
+	Keep in Craft apps only	ເກັບໄວ້ໃນແອັບ Craft ເທົ່ານັ້ນ
+	Kept in Craft apps only	ມີຢູ່ໃນແອັບ Craft ເທົ່ານັ້ນ
+	Languages · {n}	ພາສາ · {n}
+	{list} and {n} more	{list} ແລະ ອີກ {n} ລາຍການ
+	License	ໃບອະນຸຍາດ
+	License text	ເນື້ອໃນໃບອະນຸຍາດ
+	Loading…	ກຳລັງໂຫຼດ…
+	Make available to all apps	ເຮັດໃຫ້ໃຊ້ໄດ້ໃນທຸກແອັບ
+	No styles	ບໍ່ມີຮູບແບບ
+	Not curated	ຍັງບໍ່ໄດ້ຮັບການກວດທານ
+	This family comes from a source you added ({url}). Craft doesn't review its fonts or their licenses.	ຕະກູນຟອນນີ້ມາຈາກແຫຼ່ງທີ່ທ່ານເພີ່ມ ({url}). Craft ບໍ່ໄດ້ກວດທານຟອນ ຫຼື ໃບອະນຸຍາດຂອງແຫຼ່ງນີ້.
+	Select a font to see its styles.	ເລືອກຟອນເພື່ອເບິ່ງຮູບແບບຂອງມັນ.
+	Notice	ຂໍ້ຄວາມແຈ້ງທາງກົດໝາຍ
+	Only in Craft apps: {reason}	ໃຊ້ໄດ້ໃນແອັບ Craft ເທົ່ານັ້ນ: {reason}
+	Preview downloads this font ({size}) for this session without installing it.	ການສະແດງຕົວຢ່າງຈະດາວໂຫຼດຟອນນີ້ ({size}) ສຳລັບເຊສຊັນນີ້ໂດຍບໍ່ຕິດຕັ້ງ.
+	{what} {percent}	{what} {percent}
+	{what}…	{what}…
+	Remove All	ລຶບອອກທັງໝົດ
+	Remove {style}	ລຶບ {style} ອອກ
+	Removing	ກຳລັງລຶບອອກ
+	Retry	ລອງໃໝ່
+	Show License Text	ສະແດງເນື້ອໃນໃບອະນຸຍາດ
+	Show Notice	ສະແດງຂໍ້ຄວາມແຈ້ງທາງກົດໝາຍ
+@plural	{n} style|{n} styles	{n} ຮູບແບບ
+	{styles}, {size}	{styles}, {size}
+@plural	{n} style installed|{n} styles installed	ຕິດຕັ້ງແລ້ວ {n} ຮູບແບບ
+	Some styles haven't been copied to your system's fonts folder yet	ບາງຮູບແບບຍັງບໍ່ທັນຖືກສຳເນົາໄປໂຟນເດີຟອນຂອງລະບົບ
+	System fonts are removed with your system's own font tools.	ຟອນຂອງລະບົບຕ້ອງລຶບອອກດ້ວຍເຄື່ອງມືຟອນຂອງລະບົບເອງ.
+	Remove it with your system's font tools	ລຶບອອກດ້ວຍເຄື່ອງມືຟອນຂອງລະບົບ
+	Updating system fonts	ກຳລັງອັບເດດຟອນຂອງລະບົບ
+	Upstream: {url}	ໂຄງການຕົ້ນທາງ: {url}
+	Couldn't remove copies from your system's fonts folder: {error}	ບໍ່ສາມາດລຶບໄຟລ໌ສຳເນົາອອກຈາກໂຟນເດີຟອນຂອງລະບົບໄດ້: {error}
+	Preview of {family} unavailable	ບໍ່ສາມາດສະແດງຕົວຢ່າງຂອງ {family} ໄດ້
+	Unavailable	ບໍ່ພ້ອມໃຊ້ງານ
+	Add a source	ເພີ່ມແຫຼ່ງ
+	A source you add isn't reviewed: add only indexes you trust. Every font is still checked against its index before it is used.	ແຫຼ່ງທີ່ທ່ານເພີ່ມບໍ່ໄດ້ຮັບການກວດທານ: ເພີ່ມສະເພາະດັດຊະນີທີ່ທ່ານເຊື່ອຖືເທົ່ານັ້ນ. ທຸກຟອນຍັງຈະຖືກກວດສອບທຽບກັບດັດຊະນີຂອງມັນກ່ອນນຳໃຊ້.
+	Added. It downloads once downloads are allowed.	ເພີ່ມແລ້ວ. ແຫຼ່ງນີ້ຈະຖືກດາວໂຫຼດເມື່ອອະນຸຍາດການດາວໂຫຼດ.
+	Allow downloads to update	ອະນຸຍາດການດາວໂຫຼດເພື່ອອັບເດດ
+	Changed since added	ມີການປ່ຽນແປງຫຼັງຈາກເພີ່ມ
+	The index at this address isn't the one first downloaded from it. Check the source before installing from it.	ດັດຊະນີຢູ່ທີ່ຢູ່ນີ້ບໍ່ແມ່ນອັນທີ່ດາວໂຫຼດມາຄັ້ງທຳອິດ. ກະລຸນາກວດສອບແຫຼ່ງນີ້ກ່ອນຕິດຕັ້ງຈາກມັນ.
+	The source couldn't be added: {error}	ບໍ່ສາມາດເພີ່ມແຫຼ່ງໄດ້: {error}
+	The source couldn't be removed: {error}	ບໍ່ສາມາດລຶບແຫຼ່ງອອກໄດ້: {error}
+	Downloading the sources…	ກຳລັງດາວໂຫຼດແຫຼ່ງ…
+@plural	{n} family|{n} families	{n} ຕະກູນຟອນ
+	Index address	ທີ່ຢູ່ດັດຊະນີ
+	Font list from {date}	ລາຍການຟອນວັນທີ {date}
+	Remove {source}	ລຶບ {source} ອອກ
+	Font sources	ແຫຼ່ງຟອນ
+	Update sources	ອັບເດດແຫຼ່ງ
+	All categories	ທຸກໝວດໝູ່
+	All sources	ທຸກແຫຼ່ງ
+	Allow Downloads	ອະນຸຍາດການດາວໂຫຼດ
+	Allow font downloads	ອະນຸຍາດໃຫ້ດາວໂຫຼດຟອນ
+	Alphabet	ຊຸດຕົວອັກສອນ
+	Answer the question about downloads first.	ກະລຸນາຕອບຄຳຖາມກ່ຽວກັບການດາວໂຫຼດກ່ອນ.
+	Any language	ທຸກພາສາ
+	Any script	ທຸກລະບົບຕົວຂຽນ
+	Apply {family}	ນຳໃຊ້ {family}
+	Cancel the download of {family}	ຍົກເລີກການດາວໂຫຼດ {family}
+	Families	ຕະກູນຟອນ
+	Clear Filters	ລຶບລ້າງຕົວກັ່ນຕອງ
+	Clear Search	ລຶບລ້າງການຄົ້ນຫາ
+	Keep fonts in Craft apps only	ເກັບຟອນໄວ້ໃນແອັບ Craft ເທົ່ານັ້ນ
+	Off: Install also copies fonts to your system's fonts folder, for all apps. Fonts already installed keep their own setting.	ເມື່ອປິດ: ການຕິດຕັ້ງຈະສຳເນົາຟອນໄປໂຟນເດີຟອນຂອງລະບົບນຳ ເພື່ອໃຫ້ທຸກແອັບໃຊ້ໄດ້. ຟອນທີ່ຕິດຕັ້ງແລ້ວຈະຮັກສາການຕັ້ງຄ່າຂອງມັນເອງ.
+	From each font's source, only when you install or preview a font.	ຈາກແຫຼ່ງຂອງແຕ່ລະຟອນ, ສະເພາະເມື່ອທ່ານຕິດຕັ້ງ ຫຼື ສະແດງຕົວຢ່າງຟອນເທົ່ານັ້ນ.
+	Downloads are off	ການດາວໂຫຼດປິດຢູ່
+	Fonts that aren't installed show a sample once you preview them. Nothing is downloaded until you allow it.	ຟອນທີ່ຍັງບໍ່ໄດ້ຕິດຕັ້ງຈະສະແດງຕົວຢ່າງເມື່ອທ່ານເປີດເບິ່ງຕົວຢ່າງ. ຈະບໍ່ມີຫຍັງຖືກດາວໂຫຼດຈົນກວ່າທ່ານຈະອະນຸຍາດ.
+	{what}: {error}	{what}: {error}
+	Filters are narrowing the list. Clear them to search every font.	ຕົວກັ່ນຕອງກຳລັງຈຳກັດລາຍການ. ລຶບລ້າງຕົວກັ່ນຕອງເພື່ອຄົ້ນຫາທຸກຟອນ.
+@plural	Filters: {n} on|Filters: {n} on	ຕົວກັ່ນຕອງ: ເປີດຢູ່ {n} ອັນ
+	Hide installed fonts	ເຊື່ອງຟອນທີ່ຕິດຕັ້ງແລ້ວ
+	The font indexes can't be read: {error}	ບໍ່ສາມາດອ່ານດັດຊະນີຟອນໄດ້: {error}
+	Install {family}	ຕິດຕັ້ງ {family}
+	Fonts you install from Browse go here, for every Craft app.	ຟອນທີ່ທ່ານຕິດຕັ້ງຈາກ “Browse” ຈະຢູ່ບ່ອນນີ້ ແລະ ໃຊ້ໄດ້ໃນທຸກແອັບ Craft.
+	Installed from {source}	ຕິດຕັ້ງຈາກ {source} ແລ້ວ
+	The {source} family of this name is installed. Install offers to replace it.	ຕະກູນຟອນຊື່ດຽວກັນນີ້ຈາກ {source} ຖືກຕິດຕັ້ງຢູ່ແລ້ວ. ເມື່ອກົດຕິດຕັ້ງ ແອັບຈະຖາມວ່າຈະປ່ຽນແທນຫຼືບໍ່.
+	Every Craft app uses the fonts in the font store. System fonts are added and removed with your system's own font tools.	ທຸກແອັບ Craft ໃຊ້ຟອນໃນຄັງຟອນ. ຟອນຂອງລະບົບຕ້ອງເພີ່ມ ແລະ ລຶບອອກດ້ວຍເຄື່ອງມືຟອນຂອງລະບົບເອງ.
+	Nothing is installed until you allow downloads.	ຈະບໍ່ມີຫຍັງຖືກຕິດຕັ້ງຈົນກວ່າທ່ານຈະອະນຸຍາດການດາວໂຫຼດ.
+	Can't open the font list	ບໍ່ສາມາດເປີດລາຍການຟອນໄດ້
+	The list on this computer is damaged. Your installed fonts still work.	ລາຍການໃນຄອມພິວເຕີນີ້ເສຍຫາຍ. ຟອນທີ່ທ່ານຕິດຕັ້ງແລ້ວຍັງໃຊ້ໄດ້ຢູ່.
+	A newer font list couldn't be used in full, so the list in use stays.	ບໍ່ສາມາດໃຊ້ລາຍການຟອນທີ່ໃໝ່ກວ່າໄດ້ຄົບຖ້ວນ, ສະນັ້ນຈຶ່ງໃຊ້ລາຍການປັດຈຸບັນຕໍ່ໄປ.
+	A newer font list needs an app update.	ຕ້ອງອັບເດດແອັບກ່ອນ ຈຶ່ງຈະໃຊ້ລາຍການຟອນທີ່ໃໝ່ກວ່າໄດ້.
+	A newer font list failed its check, so it wasn't used.	ລາຍການຟອນທີ່ໃໝ່ກວ່າບໍ່ຜ່ານການກວດສອບ, ສະນັ້ນຈຶ່ງບໍ່ໄດ້ນຳໃຊ້.
+	The font list offered is older than the one in use, so it wasn't used.	ລາຍການຟອນທີ່ໄດ້ຮັບເກົ່າກວ່າລາຍການທີ່ໃຊ້ຢູ່, ສະນັ້ນຈຶ່ງບໍ່ໄດ້ນຳໃຊ້.
+	Couldn't check for a newer font list. Showing the built-in list.	ບໍ່ສາມາດກວດຫາລາຍການຟອນທີ່ໃໝ່ກວ່າໄດ້. ກຳລັງສະແດງລາຍການທີ່ມາພ້ອມກັບແອັບ.
+	Couldn't check for a newer font list. Showing the list from {date}.	ບໍ່ສາມາດກວດຫາລາຍການຟອນທີ່ໃໝ່ກວ່າໄດ້. ກຳລັງສະແດງລາຍການວັນທີ {date}.
+	Loading fonts…	ກຳລັງໂຫຼດຟອນ…
+	Looking for installed fonts…	ກຳລັງຊອກຫາຟອນທີ່ຕິດຕັ້ງແລ້ວ…
+	More options for {family}	ຕົວເລືອກເພີ່ມເຕີມສຳລັບ {family}
+	{shown} of {total} families	{shown} ຈາກທັງໝົດ {total} ຕະກູນຟອນ
+	No installed fonts match	ບໍ່ມີຟອນທີ່ຕິດຕັ້ງແລ້ວທີ່ກົງກັນ
+	No fonts match	ບໍ່ມີຟອນທີ່ກົງກັນ
+	No fonts match “{text}”	ບໍ່ມີຟອນທີ່ກົງກັບ “{text}”
+	This family comes from a source you added. Craft doesn't review it.	ຕະກູນຟອນນີ້ມາຈາກແຫຼ່ງທີ່ທ່ານເພີ່ມ. Craft ບໍ່ໄດ້ກວດທານມັນ.
+	You're offline	ທ່ານກຳລັງອອບລາຍ
+	Samples load when you reconnect.	ຕົວຢ່າງຈະໂຫຼດເມື່ອທ່ານເຊື່ອມຕໍ່ອີກຄັ້ງ.
+	Font previews are unavailable	ບໍ່ສາມາດສະແດງຕົວຢ່າງຟອນໄດ້
+	Can't reach the preview server {server}: {error}. Check the address in Settings → Advanced.	ບໍ່ສາມາດເຊື່ອມຕໍ່ກັບເຊີບເວີຕົວຢ່າງ {server} ໄດ້: {error}. ກະລຸນາກວດສອບທີ່ຢູ່ໃນ ການຕັ້ງຄ່າ → ຂັ້ນສູງ.
+	{what} {percent} %	{what} {percent}%
+	{what}, {percent}% of {size}	{what}, {percent}% ຂອງ {size}
+	Remove…	ລຶບອອກ…
+	Try {family} again	ລອງ {family} ອີກຄັ້ງ
+	Same name installed	ມີຟອນຊື່ດຽວກັນຕິດຕັ້ງຢູ່ແລ້ວ
+	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	ຟອນທີ່ຕິດຕັ້ງຢູ່ນອກຄັງຟອນໃຊ້ຊື່ນີ້ຢູ່ແລ້ວ. ລຶບຟອນນັ້ນອອກດ້ວຍເຄື່ອງມືຟອນຂອງລະບົບ ເພື່ອຕິດຕັ້ງຟອນນີ້.
+	Sample Text	ຂໍ້ຄວາມຕົວຢ່າງ
+@id	fontsBrowse.script	ລະບົບຕົວຂຽນ
+	Search fonts	ຄົ້ນຫາຟອນ
+	Search installed fonts	ຄົ້ນຫາຟອນທີ່ຕິດຕັ້ງແລ້ວ
+	Selected text	ຂໍ້ຄວາມທີ່ເລືອກ
+	Sentence	ປະໂຫຍກ
+	Show Details	ສະແດງລາຍລະອຽດ
+	Show Installed	ສະແດງຟອນທີ່ຕິດຕັ້ງແລ້ວ
+	{source}: {error}	{source}: {error}
+@plural	{n} font source couldn't be loaded|{n} font sources couldn't be loaded	ບໍ່ສາມາດໂຫຼດແຫຼ່ງຟອນ {n} ແຫຼ່ງໄດ້
+	Try Again	ລອງໃໝ່
+	Try another name.	ລອງໃຊ້ຊື່ອື່ນ.
+	Your text	ຂໍ້ຄວາມຂອງທ່ານ
+	{family} is {size} from {source}. Your answer applies to every ArtCraft app.	{family} ({size}) ຈະຖືກດາວໂຫຼດຈາກ {source}. ຄຳຕອບຂອງທ່ານມີຜົນກັບທຸກແອັບ ArtCraft.
+	{family} is {size} from {host}, the server of {source}, a source you added. Your answer applies to every ArtCraft app.	{family} ({size}) ຈະຖືກດາວໂຫຼດຈາກ {host} ເຊິ່ງເປັນເຊີບເວີຂອງ {source}, ແຫຼ່ງທີ່ທ່ານເພີ່ມ. ຄຳຕອບຂອງທ່ານມີຜົນກັບທຸກແອັບ ArtCraft.
+	Allow font downloads?	ອະນຸຍາດໃຫ້ດາວໂຫຼດຟອນບໍ?
+	Downloads stay allowed until you turn them off.	ການດາວໂຫຼດຈະໄດ້ຮັບອະນຸຍາດຕໍ່ໄປຈົນກວ່າທ່ານຈະປິດມັນ.
+	Craft Font Manager downloads {family} ({size}) from {source}, and checks every file before using it.	Craft Font Manager ຈະດາວໂຫຼດ {family} ({size}) ຈາກ {source} ແລະ ກວດສອບທຸກໄຟລ໌ກ່ອນນຳໃຊ້.
+	Craft Font Manager downloads {family} ({size}) from {host}, the server of {source}, a source you added, and checks every file before using it.	Craft Font Manager ຈະດາວໂຫຼດ {family} ({size}) ຈາກ {host} ເຊິ່ງເປັນເຊີບເວີຂອງ {source}, ແຫຼ່ງທີ່ທ່ານເພີ່ມ, ແລະ ກວດສອບທຸກໄຟລ໌ກ່ອນນຳໃຊ້.
+	Download from {source}?	ດາວໂຫຼດຈາກ {source} ບໍ?
+	The Craft apps only setting couldn't be applied: {error}	ບໍ່ສາມາດນຳໃຊ້ການຕັ້ງຄ່າ “ແອັບ Craft ເທົ່ານັ້ນ” ໄດ້: {error}
+	Download canceled.	ຍົກເລີກການດາວໂຫຼດແລ້ວ.
+	{family} is installed.	ຕິດຕັ້ງ {family} ແລ້ວ.
+	Font store	ຄັງຟອນ
+	Handwriting	ລາຍມືຂຽນ
+	Monospace	ຄວາມກວ້າງຄົງທີ່
+	There are no font files to remove.	ບໍ່ມີໄຟລ໌ຟອນໃຫ້ລຶບອອກ.
+	Not Now	ບໍ່ແມ່ນຕອນນີ້
+	Only you can make this change, with your own click or key press. An automation client can't.	ມີແຕ່ທ່ານເທົ່ານັ້ນທີ່ສາມາດປ່ຽນແປງສິ່ງນີ້ໄດ້ ດ້ວຍການຄລິກ ຫຼື ກົດປຸ່ມດ້ວຍຕົນເອງ. ໂປຣແກຣມອັດຕະໂນມັດບໍ່ສາມາດເຮັດໄດ້.
+	{family} couldn't be removed: {error}	ບໍ່ສາມາດລຶບ {family} ອອກໄດ້: {error}
+	Craft apps stop using this font. Documents that use it show another font in its place.	ແອັບ Craft ຈະຢຸດໃຊ້ຟອນນີ້. ເອກະສານທີ່ໃຊ້ຟອນນີ້ຈະສະແດງດ້ວຍຟອນອື່ນແທນ.
+	Remove {family}?	ລຶບ {family} ອອກບໍ?
+	{family} is already installed from {installed}. Replace it with the {source} version?	{family} ຖືກຕິດຕັ້ງຈາກ {installed} ຢູ່ແລ້ວ. ປ່ຽນແທນດ້ວຍເວີຊັນຂອງ {source} ບໍ?
+	Replace {family}?	ປ່ຽນແທນ {family} ບໍ?
+	{family} from {installed} is being installed. When that is done, you can replace it with the {source} version.	ກຳລັງຕິດຕັ້ງ {family} ຈາກ {installed}. ເມື່ອສຳເລັດແລ້ວ ທ່ານສາມາດປ່ຽນແທນດ້ວຍເວີຊັນຂອງ {source} ໄດ້.
+	A font from {installed} is being removed. Try again when that finishes.	ກຳລັງລຶບຟອນຈາກ {installed} ອອກ. ກະລຸນາລອງໃໝ່ເມື່ອສຳເລັດແລ້ວ.
+	A font installed outside the font store already has the name of {family} or of one of its styles, and the font store can't replace it. To install the {source} version, first remove that font with your system's font tools.	ຟອນທີ່ຕິດຕັ້ງຢູ່ນອກຄັງຟອນໃຊ້ຊື່ຂອງ {family} ຫຼື ຊື່ຂອງຮູບແບບໃດໜຶ່ງຂອງມັນຢູ່ແລ້ວ ແລະ ຄັງຟອນບໍ່ສາມາດປ່ຽນແທນຟອນນັ້ນໄດ້. ເພື່ອຕິດຕັ້ງເວີຊັນຂອງ {source}, ກະລຸນາລຶບຟອນນັ້ນອອກດ້ວຍເຄື່ອງມືຟອນຂອງລະບົບກ່ອນ.
+	{family} can't be installed	ບໍ່ສາມາດຕິດຕັ້ງ {family} ໄດ້
+	Sans serif	ແຊນເຊຣິຟ
+	Serif	ເຊຣິຟ
+	The download setting couldn't be saved: {error}	ບໍ່ສາມາດບັນທຶກການຕັ້ງຄ່າການດາວໂຫຼດໄດ້: {error}
+	The fonts for {families} couldn't be updated in your system's fonts folder. Open a family to see why.	ບໍ່ສາມາດອັບເດດຟອນຂອງ {families} ໃນໂຟນເດີຟອນຂອງລະບົບໄດ້. ເປີດຕະກູນຟອນເພື່ອເບິ່ງສາເຫດ.
+	Your system's fonts folder couldn't be updated: {error}	ບໍ່ສາມາດອັບເດດໂຟນເດີຟອນຂອງລະບົບໄດ້: {error}
 	Fonts in Document	ຟອນຕ໌ໃນເອກະສານ
 	Fonts in Document: {count}	ຟອນຕ໌ໃນເອກະສານ: {count}
 	Fonts whose licence doesn't allow embedding are not copied.	ຟອນຕ໌ທີ່ໃບອະນຸຍາດບໍ່ອະນຸຍາດໃຫ້ຝັງຈະບໍ່ຖືກສຳເນົາ.
@@ -1543,7 +1713,7 @@
 	Horizontal Plane	ລະນາບແນວນອນ
 	Horizontal Scale %	ອັດຕາສ່ວນລວງນອນ %
 	Horizontal:	ລວງນອນ:
-	How colours outside the press's gamut are separated.	ວິທີແຍກສີທີ່ຢູ່ນອກຂອບເຂດສີຂອງເຄື່ອງພິມ.
+	How colors outside the press's gamut are separated.	ວິທີແຍກສີທີ່ຢູ່ນອກຂອບເຂດສີຂອງເຄື່ອງພິມ.
 	Hue	ໂທນສີ (Hue)
 	Hyphenate	ໃສ່ຂີດຕໍ່
 	Hyphenation	ການໃສ່ຂີດຕໍ່
