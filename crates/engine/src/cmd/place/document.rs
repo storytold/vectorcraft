@@ -482,8 +482,11 @@ fn read_source(
     // Drawing it needn't read it again.
     vectorcraft_doc::cancel::check()?;
     vectorcraft_doc::placed_document::prime(&shown, blob.bytes.clone(), (doc, art, a.frame));
+    // A file with a placed file read without a preview isn't remembered either: the warning would
+    // come back with every later read, when there is memory again.
+    let lacks_preview = warnings.iter().any(|w| says_no_preview(w));
     let s = Source { blob, key, page_box, frame: a.frame, warnings, color_mode, editing_data };
-    if !confined && !lacks_inks {
+    if !confined && !lacks_preview {
         let mut m = lock_memo();
         vectorcraft_doc::cancel::check()?;
         if m.len() >= MEMO_SIZE {
@@ -497,6 +500,12 @@ fn read_source(
 /// The warning for a placed file read without making a preview of it ([`read_source`]). The document
 /// may hold one from an earlier read, which it keeps ([`store`]).
 pub(crate) const NO_PREVIEW_INKS: &str = "no preview of the placed file was made: there isn't enough memory for the inks of a CMYK image in it";
+
+/// Whether `warning` is [`NO_PREVIEW_INKS`], of the file read itself or, after its file's name, of a
+/// file placed in it.
+pub(crate) fn says_no_preview(warning: &str) -> bool {
+    warning.strip_suffix(NO_PREVIEW_INKS).is_some_and(|name| name.is_empty() || name.ends_with(": "))
+}
 
 /// The most files remembered.
 const MEMO_SIZE: usize = 32;

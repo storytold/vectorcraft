@@ -3053,8 +3053,8 @@ pub struct Resolved {
     pub modified: Vec<Value>,
     /// Modified files read again (Update Links: Automatically).
     pub updated: Vec<Value>,
-    /// What to warn of in the files read: placed documents without a saved preview
-    /// ([`no_preview_note`]).
+    /// What to warn of in the files read: placed documents, and files placed in them, no preview
+    /// was made of ([`no_preview_notes`]).
     pub warnings: Vec<String>,
 }
 
@@ -3064,10 +3064,13 @@ impl Resolved {
         json!({ "missingLinks": self.missing, "modifiedLinks": self.modified, "updatedLinks": self.updated })
     }
 
-    /// Add `note` to [`Self::warnings`], once however many artboards or pages of its file are shown.
-    fn warn(&mut self, note: Option<String>) {
-        if let Some(note) = note.filter(|note| !self.warnings.contains(note)) {
-            self.warnings.push(note);
+    /// Add `notes` to [`Self::warnings`], each once however many artboards or pages of its file are
+    /// shown.
+    fn warn(&mut self, notes: Vec<String>) {
+        for note in notes {
+            if !self.warnings.contains(&note) {
+                self.warnings.push(note);
+            }
         }
     }
 }
@@ -3153,11 +3156,11 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
                 let force = unread.then_some(Preserve::Bounds);
                 let read = read_for(&mut f, &g, "document.open", &mut image_reads).and_then(Read::with_plate_names);
                 match read.and_then(|read| {
-                    let note = no_preview_note(&read);
-                    install_read(d, &g.ids, read, force, Some(&g)).map(|()| note)
+                    let notes = no_preview_notes(&read);
+                    install_read(d, &g.ids, read, force, Some(&g)).map(|()| notes)
                 }) {
-                    Ok(note) => {
-                        out.warn(note);
+                    Ok(notes) => {
+                        out.warn(notes);
                         if !unread {
                             out.updated.extend(row);
                         }
@@ -3171,9 +3174,9 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
                 let read = if stale(d, &g) { Some(read_for(&mut f, &g, "document.open", &mut image_reads)) } else { None };
                 match read {
                     Some(Ok(read)) => {
-                        let note = no_preview_note(&read);
+                        let notes = no_preview_notes(&read);
                         match install_read(d, &g.ids, read, Some(Preserve::Bounds), Some(&g)) {
-                            Ok(()) => out.warn(note),
+                            Ok(()) => out.warn(notes),
                             Err(_) => out.missing.extend(row),
                         }
                     }
@@ -3634,27 +3637,32 @@ fn named_note(link: &LinkInfo, note: &str) -> String {
     format!("{name}: {note}")
 }
 
-/// The note of a placed document read without making a preview of it, for want of memory
-/// ([`super::place::document::NO_PREVIEW_INKS`]).
-fn no_preview_note(read: &Read) -> Option<String> {
-    let Read::Document(link, src) = read else { return None };
-    let note = super::place::document::NO_PREVIEW_INKS;
-    src.warnings.iter().any(|w| w == note).then(|| named_note(link, note))
+/// The notes of a placed document, and of the files placed in it, read without making a preview of
+/// them, for want of memory ([`super::place::document::NO_PREVIEW_INKS`]), each after its file's
+/// name.
+fn no_preview_notes(read: &Read) -> Vec<String> {
+    let Read::Document(link, src) = read else { return vec![] };
+    let own = super::place::document::NO_PREVIEW_INKS;
+    // The note of a file placed in the document has that file's name already.
+    let named = |w: &String| if w == own { named_note(link, own) } else { w.clone() };
+    src.warnings.iter().filter(|w| super::place::document::says_no_preview(w)).map(named).collect()
 }
 
 /// The notes of the images in `reads` that leave part of their file out ([`RasterImage::note`], a
 /// `.pcraft` document read as its reduced preview) and of the placed documents no preview was
-/// made of ([`no_preview_note`]), each after its file's name, once per file.
+/// made of, those placed in them included ([`no_preview_notes`]), each after its file's name, once
+/// per file.
 fn file_notes<'a>(reads: impl Iterator<Item = &'a Read>) -> Vec<String> {
     let mut out: Vec<String> = vec![];
     for read in reads {
-        let note = match read {
-            Read::Image((link, img)) => img.note.as_ref().map(|note| named_note(link, note)),
-            Read::Document(..) => no_preview_note(read),
+        let notes: Vec<String> = match read {
+            Read::Image((link, img)) => img.note.iter().map(|note| named_note(link, note)).collect(),
+            Read::Document(..) => no_preview_notes(read),
         };
-        let Some(note) = note else { continue };
-        if !out.contains(&note) {
-            out.push(note);
+        for note in notes {
+            if !out.contains(&note) {
+                out.push(note);
+            }
         }
     }
     out

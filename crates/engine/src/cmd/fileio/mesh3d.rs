@@ -670,7 +670,10 @@ pub(crate) fn textures<'a>(
                 if graphics || paint.is_some() {
                     if budget.draw(u64::from(w) * u64::from(h), graphics) {
                         let renderer = renderer.get_or_insert_with(vectorcraft_render::Renderer::new);
-                        let (png, opacity) = picture(doc, renderer, (colors, paint, map_art), art, (frame, scale), (w, h))?;
+                        let failed = vectorcraft_render::decode_failures();
+                        let drawing = picture(doc, renderer, (colors, paint, map_art), art, (frame, scale), (w, h));
+                        budget.without_inks |= drawing.is_err() && vectorcraft_render::DecodeFailures::since(failed).no_memory_for_inks();
+                        let (png, opacity) = drawing?;
                         cancel::check().map_err(|e| e.to_string())?;
                         let bytes = png.len().saturating_add(opacity.as_ref().map_or(0, |o| o.len()));
                         if budget.keep(bytes, graphics) {
@@ -724,16 +727,21 @@ pub(crate) struct TextureBudget {
     pub unmapped: bool,
     /// No gradient or pattern without graphics gets a picture.
     pub colors_only: bool,
+    /// A picture was refused for want of memory for the inks of a CMYK image in it, which stops the
+    /// export ([`TextureBudget::export`]).
+    pub without_inks: bool,
 }
 
 impl TextureBudget {
     /// An export made by `make` with a budget of its own, and that budget as the export leaves it.
-    /// The pictures of gradients and patterns never keep an export from being made: when it fails
-    /// after drawing some, it is made again with those solids in one color, unless it was canceled.
+    /// The limits on the pictures of gradients and patterns never keep an export from being made:
+    /// when it fails after drawing some, it is made again with those solids in one color, unless it
+    /// was canceled or there wasn't the memory for the inks of a CMYK image
+    /// ([`TextureBudget::without_inks`]), which one color would leave out.
     pub fn export<T, E>(mut make: impl FnMut(&mut Self) -> Result<T, E>) -> Result<(T, Self), E> {
         let mut budget = Self::default();
         let mut made = make(&mut budget);
-        if made.is_err() && budget.painted.0 > 0 && !cancel::is_cancelled() {
+        if made.is_err() && budget.painted.0 > 0 && !budget.without_inks && !cancel::is_cancelled() {
             budget = Self { colors_only: true, ..Self::default() };
             made = make(&mut budget);
         }
