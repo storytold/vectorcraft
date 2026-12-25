@@ -3900,7 +3900,8 @@ mod candidate_tests {
             let warped = ai::WarpedType::unchecked(vec![(id, look)]);
             let filled = std::collections::HashMap::from([(id, Filled { text: vec![id], objects: vec![id] })]);
             let mut notes = vec![];
-            settle_warped_type(warped, &mut doc, &filled, &BTreeSet::new(), [&BTreeSet::new(); 2], &mut vec![], &mut notes).unwrap();
+            let filled = (&filled, &std::collections::HashMap::new());
+            settle_warped_type(warped, &mut doc, filled, &BTreeSet::new(), [&BTreeSet::new(); 2], &mut vec![], &mut notes).unwrap();
             assert_eq!(notes, ["warped text objects that came in as drawn art, not as editable type: 1"]);
             let [n] = doc.layers[0].children().unwrap().as_slice() else { panic!("one object") };
             assert!(matches!(n.kind, NodeKind::Path { .. }), "{n:?}");

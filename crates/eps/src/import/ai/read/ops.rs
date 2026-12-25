@@ -1816,7 +1816,7 @@ fn put_back_alike(
     hidden: bool,
     layer: NodeId,
 ) -> bool {
-    let shared =crate::import::ai::envelope::Shared { patterns: &[], images: &Default::default() };
+    let shared = crate::import::ai::envelope::Shared { patterns: &[], images: &Default::default() };
     let mut spent = crate::import::ai::envelope::Spent::default();
     let weighed = put_back.weighed(appearance, !look.visible);
     let mut group = put_back.group.clone();
