@@ -74,11 +74,12 @@ pub mod overprint;
 pub mod pattern;
 pub mod perspective;
 mod pixels;
-pub use pixels::{DarknessAndAlpha, GraySource, ImageObjectSample, MAX_RASTER_ALLOC, PixelPick, bilevel_coverage, header_size};
+pub use pixels::{DarknessAndAlpha, GraySource, ImageObjectSample, MAX_RASTER_ALLOC, NotCmyk, PixelPick, bilevel_coverage, header_size};
 pub mod placed_document;
 pub mod plugin_data;
 pub mod ppi;
 pub mod profiles;
+mod pucker_bloat;
 pub mod puppet;
 pub mod range;
 pub mod rastersettings;
@@ -131,8 +132,8 @@ pub use depth::{MAX_DEPTH, MAX_SYMBOL_NODES};
 pub use document::owns_members_appearance;
 pub use graph::{
     ColumnDesign, ColumnType, DEFAULT_FILLED_LINE_WIDTH, FILLED_LINE_OUTLINE_WIDTH, Fractions, GraphDesign, GraphKind, GraphSpec, LabelRows,
-    LabelStyles, MAX_FILLED_LINE_WIDTH, MAX_GRAPH_CATEGORIES, MAX_GRAPH_SERIES, MIN_FILLED_LINE_WIDTH, PiePosition, PieSort, SeriesPaint, TickLength,
-    ValueAxisSide,
+    LabelStyles, MAX_FILLED_LINE_WIDTH, MAX_GRAPH_CATEGORIES, MAX_GRAPH_SERIES, MIN_FILLED_LINE_WIDTH, PiePosition, PieSort, SeriesPaint,
+    SeriesStrokeStyle, TickLength, ValueAxisSide,
 };
 pub use hit::{Hit, HitKind};
 pub use links::{LinkInfo, PlacementOptions};

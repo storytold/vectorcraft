@@ -349,6 +349,107 @@ fn each_copys_shadow_on_a_group_expands_as_the_canvas_draws_it() {
     }
 }
 
+/// Expand Appearance of a compound shape, and of a group with a Pathfinder effect, keeps the shadow
+/// that each copy of its Transform effect carries: red squares 20..40 and 30..50 across intersect in
+/// 30..40, and the copy scaled 200 % and moved 80 pt down (25..45 across, 90..130 down) has its own
+/// shadow 40 pt to its right. No effects are left, and each object has an id of its own.
+#[test]
+fn each_copys_shadow_on_an_intersection_expands_as_the_canvas_draws_it() {
+    for compound in [false, true] {
+        let mut s = session();
+        let mut ids = vec![];
+        for x in [20, 30] {
+            ids.push(run(&mut s, "shape.rectangle", json!({"x": x, "y": 20, "width": 20, "height": 20}))["id"].as_u64().unwrap());
+            run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+            run(&mut s, "paint.setStroke", json!({"none": true}));
+        }
+        run(&mut s, "select.set", json!({"ids": ids}));
+        if compound {
+            run(&mut s, "object.compoundShape.make", json!({"mode": "intersect"}));
+        } else {
+            run(&mut s, "object.group", json!({}));
+            run(&mut s, "effect.apply", json!({"effect": "pathfinder.intersect"}));
+        }
+        let shadow = json!({"x": 20, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"});
+        run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "params": shadow, "item": null}));
+        let copies = json!({"scaleH": 200, "scaleV": 200, "moveV": 80, "copies": 1});
+        run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": copies, "item": null}));
+        let before = render(&s);
+        assert_eq!(before.pixel(35, 110), [255, 0, 0, 255], "compound {compound}: the copy");
+        assert_eq!(before.pixel(75, 110), [0, 255, 0, 255], "compound {compound}: the copy's shadow");
+        run(&mut s, "effect.expandAppearance", json!({}));
+        let diff = differing(&before, &render(&s), 64);
+        assert_eq!(diff, 0, "compound {compound}: {diff} pixels differ");
+        let (mut seen, mut count, mut effects) = (std::collections::HashSet::new(), 0, 0);
+        for l in &s.doc().unwrap().doc.layers {
+            l.walk(&mut |n| {
+                seen.insert(n.id);
+                count += 1;
+                effects += n.appearance.effects.len();
+            });
+        }
+        assert_eq!(seen.len(), count, "compound {compound}: each object has an id of its own");
+        assert_eq!(effects, 0, "compound {compound}: no effects are left");
+    }
+}
+
+/// Expand Appearance and Flatten Transparency of a Shaper group keep the shadow that each copy of
+/// its Transform effect carries. The scribble leaves the face 0..50 across, 50..150 down, of two
+/// squares; its shadow is 60 pt to its right, and the copy scaled 40 % and moved 120 pt right
+/// (135..155 across, 80..120 down) has its own shadow 24 pt to its right. The result is no Shaper
+/// group and holds none of the original shapes, and each object has an id of its own.
+#[test]
+fn each_copys_shadow_on_a_shaper_group_expands_as_the_canvas_draws_it() {
+    for command in ["effect.expandAppearance", "object.flattenTransparency"] {
+        let mut s = session();
+        let originals = [0, 50].map(|x| {
+            let id = run(&mut s, "shape.rectangle", json!({"x": x, "y": 50, "width": 100, "height": 100}))["id"].as_u64().unwrap();
+            run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+            run(&mut s, "paint.setStroke", json!({"none": true}));
+            NodeId(id)
+        });
+        run(&mut s, "select.set", json!({"ids": originals.map(|id| id.0)}));
+        let scribble = json!({"points": [[65, 70], [85, 90], [65, 110], [85, 130]]});
+        let g = run(&mut s, "shaper.scribble", scribble)["id"].as_u64().unwrap();
+        assert!(node(&s, NodeId(g)).extras().shaper.is_some());
+        let shadow = json!({"x": 60, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"});
+        run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "params": shadow, "ids": [g], "item": null}));
+        let copies = json!({"scaleH": 40, "scaleV": 40, "moveH": 120, "copies": 1});
+        run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": copies, "ids": [g], "item": null}));
+        run(&mut s, "select.set", json!({"ids": [g]}));
+        let (red, green, white) = ([255, 0, 0, 255], [0, 255, 0, 255], [255, 255, 255, 255]);
+        // The face, its shadow, an original shape beside the copy, the copy and its shadow.
+        let want = [(25, red), (85, green), (125, white), (145, red), (170, green)];
+        let before = render(&s);
+        for (x, color) in want {
+            assert_eq!(before.pixel(x, 100), color, "{command}, before, at {x}");
+        }
+        run(&mut s, command, json!({"ids": [g]}));
+        let after = render(&s);
+        for (x, color) in want {
+            let got = after.pixel(x, 100);
+            for (a, b) in got.iter().zip(color) {
+                assert!(a.abs_diff(b) < 32, "{command}, after, at {x}: {got:?}");
+            }
+        }
+        let doc = &s.doc().unwrap().doc;
+        let (mut seen, mut count, mut shapers, mut effects) = (std::collections::HashSet::new(), 0, 0, 0);
+        for l in &doc.layers {
+            l.walk(&mut |n| {
+                seen.insert(n.id);
+                count += 1;
+                shapers += usize::from(n.extras().shaper.is_some());
+                effects += n.appearance.effects.len();
+            });
+        }
+        assert_eq!(seen.len(), count, "{command}: each object has an id of its own");
+        assert_eq!((shapers, effects), (0, 0), "{command}: no Shaper group and no effects are left");
+        for id in originals {
+            assert!(doc.node(id).is_none(), "{command}: an original shape is left");
+        }
+    }
+}
+
 /// A member's random Transform effect takes its seed from the member's id, and the canvas draws
 /// every copy of the group with that id: Expand Appearance of a group with a stroke of its own, a
 /// shadow and a copying Transform effect gives each copy's symbol instance the same random move, so
@@ -474,6 +575,41 @@ fn a_groups_effects_after_its_members_own_expand_as_the_canvas_draws_them() {
     run(&mut s, "object.group", json!({}));
     run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": {"scaleH": 50, "scaleV": 50}}));
     let before = render(&s);
+    run(&mut s, "effect.expandAppearance", json!({}));
+    let after = render(&s);
+    let diff = differing(&before, &after, 64);
+    assert_eq!(diff, 0, "{diff} pixels differ");
+    let doc = &s.doc().unwrap().doc;
+    let w = doc.node(doc.layers[0].id).and_then(|l| l.geometric_bounds()).unwrap().width();
+    assert!((w - 60.0).abs() < 1e-6, "{w}");
+}
+
+/// A group's Transform effect runs after the own Offset Path of a member with a linked opacity mask
+/// in Expand Appearance as on the canvas. The mask covers part of the member, so the expanded art
+/// has to keep it.
+#[test]
+fn a_groups_effects_after_its_masked_members_own_expand_as_the_canvas_draws_them() {
+    let draw = |masked: bool| {
+        let mut s = session();
+        let square = run(&mut s, "shape.rectangle", json!({"x": 50, "y": 50, "width": 100, "height": 100}))["id"].as_u64().unwrap();
+        run(&mut s, "paint.setFill", json!({"color": "#000000"}));
+        run(&mut s, "paint.setStroke", json!({"none": true}));
+        run(&mut s, "effect.apply", json!({"effect": "path.offsetPath", "params": {"offset": 10}}));
+        if masked {
+            let mask = run(&mut s, "shape.rectangle", json!({"x": 60, "y": 60, "width": 60, "height": 60}))["id"].as_u64().unwrap();
+            run(&mut s, "paint.setFill", json!({"color": "#ffffff"}));
+            run(&mut s, "paint.setStroke", json!({"none": true}));
+            run(&mut s, "transparency.makeOpacityMask", json!({"ids": [square, mask]}));
+            assert!(node(&s, NodeId(square)).extras().mask.as_ref().is_some_and(|m| m.linked));
+        }
+        run(&mut s, "select.set", json!({"ids": [square]}));
+        run(&mut s, "object.group", json!({}));
+        run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": {"scaleH": 50, "scaleV": 50}}));
+        s
+    };
+    let mut s = draw(true);
+    let before = render(&s);
+    assert_ne!(differing(&before, &render(&draw(false)), 64), 0, "the mask hides part of the square");
     run(&mut s, "effect.expandAppearance", json!({}));
     let after = render(&s);
     let diff = differing(&before, &after, 64);

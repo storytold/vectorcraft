@@ -209,6 +209,47 @@ fn a_gradient_takes_the_average_of_its_stops() {
     assert!(close(mesh_color(&pattern, 0.5), [0.5, 0.5, 0.5, 0.5]));
 }
 
+#[test]
+fn every_3d_effect_lays_a_gradient_or_pattern_over_the_art() {
+    let stops = vec![GradientStop::new(0.0, Color::rgb(1.0, 0.0, 0.0)), GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0))];
+    let gradient = |kind| Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(kind, stops.clone()))));
+    let pattern = Paint::Pattern { pattern: "x".into(), xf: craft_geom::Affine::IDENTITY };
+    let meshes = |id: &str, fill: Paint, stroke: Paint| {
+        let mut n = square_node(1, 100.0);
+        n.appearance = Appearance::basic(fill, stroke, 4.0).into();
+        n.opacity = 0.5;
+        n.appearance.effects.push(fx(id, json!({})));
+        three_d_meshes(&n).unwrap_or_else(|e| panic!("{id}: {e}"))
+    };
+    for id in SOLIDS.into_iter().chain([crate::REVOLVE]) {
+        let made = meshes(id, gradient(GradientKind::Linear), Paint::None);
+        assert_eq!(made.len(), 1, "{id}");
+        let paint = made[0].paint.as_ref().unwrap_or_else(|| panic!("{id}: no paint"));
+        // The gradient is placed on the square, though the solid is turned.
+        let Paint::Gradient(g) = &paint.paint else { panic!("{id}: {:?}", paint.paint) };
+        let mut placed = GradientPaint::new(g.gradient.clone());
+        placed.pin(Rect::new(100.0, 100.0, 200.0, 200.0));
+        assert_eq!(g.geom, placed.geom, "{id}");
+        assert_eq!(paint.fit, Some(Rect::new(100.0, 100.0, 200.0, 200.0)), "{id}");
+        assert_eq!((paint.opacity, paint.object, paint.art.len()), (1.0, 0.5, made[0].mesh.positions.len()), "{id}");
+        // Every corner shows a point of the square, up to its edge.
+        let b = paint.art_bounds().unwrap();
+        assert!(b.x0 > 99.99 && b.y0 > 99.99 && b.x1 < 200.01 && b.y1 < 200.01, "{id}: {b:?}");
+        assert_eq!(meshes(id, pattern.clone(), Paint::None)[0].paint.as_ref().map(|p| &p.paint), Some(&pattern), "{id}");
+        // A solid color and a gradient along the outline keep the one color.
+        for one in [Paint::solid(RED), gradient(GradientKind::Contour)] {
+            assert!(meshes(id, one, Paint::None)[0].paint.is_none(), "{id}");
+        }
+    }
+    // A stroke's gradient is placed on the bounds its outline is drawn in.
+    let made = meshes(EXTRUDE, Paint::None, gradient(GradientKind::Linear));
+    let Some(Paint::Gradient(g)) = made[0].paint.as_ref().map(|p| &p.paint) else { panic!("no gradient") };
+    let mut placed = GradientPaint::new(g.gradient.clone());
+    placed.pin(Rect::new(98.0, 98.0, 202.0, 202.0));
+    assert_eq!(g.geom, placed.geom);
+    assert_eq!(made[0].paint.as_ref().and_then(|p| p.fit), Some(Rect::new(98.0, 98.0, 202.0, 202.0)));
+}
+
 /// The meshes of Extrude & Bevel or Inflate `fx` on `shapes`, each built apart from the facets that
 /// decide which solids are drawn ([`built_solids`], then [`vectorcraft_three_d::extrude_mesh`] or
 /// [`vectorcraft_three_d::inflate_meshes`]), for comparing with [`meshes_for`].
