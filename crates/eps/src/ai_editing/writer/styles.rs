@@ -1284,10 +1284,10 @@ impl Writer<'_> {
     /// the style [`Self::plan_thread`] found for it, its text object naming its own frame of the
     /// thread's one story. Room for its drawn look's group and its text object is kept before the
     /// thread's story is written, so the frame the story is written for always names it; without
-    /// room, for the tiles of its patterns either, the frame is left out and defines no pattern, and
-    /// the thread is looked at for the next one. False when the
-    /// frame has no style: its thread is written as its outlines, or the frame has nothing to draw
-    /// but its characters and [`Self::text`] writes it.
+    /// room, the frame is left out and defines no pattern, and the thread is looked at for the next
+    /// one. False when the frame has no style: its thread is written as its outlines, or this frame
+    /// alone is when only the tiles of its patterns have no room, or it has nothing to draw but its
+    /// characters and [`Self::text`] writes it.
     fn styled_frame(&mut self, n: &Node, orig: &Node, t: &TextObject, thread: &[NodeId]) -> bool {
         let own = 1 + texts::stub_objects(t);
         if !self.take_objects(own) {
@@ -1322,9 +1322,8 @@ impl Writer<'_> {
                 let Some(name) = made else {
                     // The tiles fitted when the thread was planned: the objects written since took
                     // their room.
-                    self.warn(super::OBJECT_LIMIT);
-                    self.left_out += 1;
-                    return true;
+                    self.warn(super::TYPE);
+                    return false;
                 };
                 name
             }
