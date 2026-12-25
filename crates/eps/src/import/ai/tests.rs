@@ -11978,7 +11978,8 @@ fn assert_two_blue_squares(doc: &Document, what: &str) {
 }
 
 /// A group's own fill paints its members' outlines, so the group keeps its drawn look when a member
-/// has no outline to paint (a symbol instance), isn't read, or came in as its own drawn look.
+/// has no outline to paint (a symbol instance), isn't read, or came in as its own drawn look, and when
+/// its own opacity mask isn't read whole.
 #[test]
 fn a_group_with_its_own_fill_keeps_its_look_over_a_member_without_its_own_outline() {
     let square = |x: f64| format!("{RED}{}f\n", rect_path(x, 0.0, x + 10.0, 10.0));
@@ -12004,6 +12005,17 @@ fn a_group_with_its_own_fill_keeps_its_look_over_a_member_without_its_own_outlin
         "/ForeignObject :\n1 /Version ,\n1 0 0 1 0 0  /RTransform ,\n0 10  /Origin ,\n20 0 30 10  /Bounds ,\n/Data ,\n{};\n",
         ascii85_comment_lines(&pdf)
     );
+    // `U` leaves the state of the group's last member, here a hidden one.
+    let ends_hidden = || group(format!("{}1 Xw\n{}", square(20.0), square(40.0)));
+    // An opacity mask of the group itself, whose art is a square and `art`.
+    let mask = |disabled: u8, art: &str| {
+        format!(
+            "/ArtDictionary :\n/Mask :\n1 /Bool (Linked) ,\n{disabled} /Bool (Disabled) ,\nX=\n{}{art}X+\n (Art) ,\n; (AI9_Mask) ,\n;\n",
+            square(0.0)
+        )
+    };
+    // An image with samples that nothing ends.
+    let open_image = "%AI5_File:\n%AI5_BeginRaster\n[ 1 0 0 1 2 2 ] 0 0 1 1 1 1 8 3 0 0 0 0 XI\n%FF0000\n";
     // The file's data stays in comment lines, which start with one `%`.
     let hide =
         |own: &str| own.lines().map(|l| if l.starts_with('%') && own == placed { format!("{l}\n") } else { hidden_once(l) }).collect::<String>();
@@ -12026,6 +12038,14 @@ fn a_group_with_its_own_fill_keeps_its_look_over_a_member_without_its_own_outlin
         ("such a blend by itself", blend, false),
         ("a placed PDF by itself", placed.clone(), false),
         ("another plug-in's group", group(format!("u\n{}U\n(Adobe Planar Group) 1 0 0 XP\n", square(20.0))), false),
+        ("such a group by itself", group(square(20.0)) + "(Adobe Planar Group) 1 0 0 XP\n", false),
+        ("a group whose own opacity mask has no art", ends_hidden() + "/ArtDictionary :\n/Mask :\n1 /Bool (Linked) ,\n; (AI9_Mask) ,\n;\n", false),
+        ("one whose mask has an instance that isn't read", ends_hidden() + &mask(0, &instance("Absent", at)), false),
+        ("one whose mask has an image that isn't read", ends_hidden() + &mask(0, &image), false),
+        ("one whose mask has an image that nothing ends", ends_hidden() + &mask(0, open_image), false),
+        ("one whose mask is disabled", group(square(20.0)) + &mask(1, &instance("Absent", at)), true),
+        ("one whose mask has an object that kept its drawn look", group(square(20.0)) + &mask(0, &styled), true),
+        ("one whose mask has a hidden group with such an image", group(square(20.0)) + &mask(0, &format!("1 Xw\nu\n0 Xw\n{image}U\n0 Xw\n")), true),
         ("type with no story", group("/AI11Text :\n0 /FreeUndo ,\n;\n".into()), false),
         ("a group that type clips", format!("q\n{}{}Q\n", square(0.0), slot_object(4)), false),
     ] {
@@ -12033,8 +12053,10 @@ fn a_group_with_its_own_fill_keeps_its_look_over_a_member_without_its_own_outlin
         let styles = format!("%AI9_BeginArtStyles\n{}%AI9_EndArtStyles\n", fill_style("Blue", "0 0 0 0 0 0 1 Xa\n"));
         let r = read_ok(&(symbols(&symbol("Dot", &dot(), 5)) + &styles + &layer(&format!("0 Ae\nu\n{look}U\n{own}1 (Blue) XW\n"))));
         assert_eq!(r.warnings.iter().any(|w| w.contains("drawn look")), !live, "{what}: {:?}", r.warnings);
+        // The group's own mask is written on the group alone: whichever of the two stays has it.
+        let a = art(&r.doc);
+        assert_eq!(a.first().is_some_and(|n| n.extras().mask.is_some()), what.starts_with("one whose mask"), "{what}: {a:#?}");
         if live {
-            let a = art(&r.doc);
             assert_eq!(a.len(), 1, "{what}: {a:#?}");
             assert_eq!(a[0].children().map(|c| c.len()), Some(2), "{what}: {a:#?}");
             assert_eq!(fill(&a[0]).color(), Some(Color::rgb(0.0, 0.0, 1.0)), "{what}");
@@ -12042,13 +12064,16 @@ fn a_group_with_its_own_fill_keeps_its_look_over_a_member_without_its_own_outlin
             assert_two_blue_squares(&r.doc, what);
         }
     }
-    // What isn't read in the look alone doesn't matter: the group itself is whole.
-    let own = on_hidden_lines(&group(square(20.0)));
-    let styles = format!("%AI9_BeginArtStyles\n{}%AI9_EndArtStyles\n", fill_style("Blue", "0 0 0 0 0 0 1 Xa\n"));
-    let r = read_ok(&(styles + &layer(&format!("0 Ae\nu\n{look}{image}U\n%_0 Ae\n{own}1 (Blue) XW\n"))));
-    let a = art(&r.doc);
-    assert_eq!(a.len(), 1, "{a:#?}");
-    assert_eq!(fill(&a[0]).color(), Some(Color::rgb(0.0, 0.0, 1.0)), "{a:#?}");
+    // What isn't read in the look alone doesn't matter, an image that nothing ends included: the
+    // group itself is whole.
+    for left_out in [image.as_str(), open_image] {
+        let own = on_hidden_lines(&group(square(20.0)));
+        let styles = format!("%AI9_BeginArtStyles\n{}%AI9_EndArtStyles\n", fill_style("Blue", "0 0 0 0 0 0 1 Xa\n"));
+        let r = read_ok(&(styles + &layer(&format!("0 Ae\nu\n{look}{left_out}U\n%_0 Ae\n{own}1 (Blue) XW\n"))));
+        let a = art(&r.doc);
+        assert_eq!(a.len(), 1, "{a:#?}");
+        assert_eq!(fill(&a[0]).color(), Some(Color::rgb(0.0, 0.0, 1.0)), "{a:#?}");
+    }
 }
 
 /// Over a live blend, a live envelope or an object with an opacity mask, a group takes its own fill
@@ -12137,6 +12162,11 @@ fn a_group_with_its_own_fill_ignores_what_is_not_read_where_nothing_shows() {
     let text = format!("/ArtLegacyText :\nX=\n0 Xw\n{}{instance}X+\n /AI11TextFrameGroup ,\n;\n", square(40.0));
     let dictionary = |art: &str| format!("/Unknown :\n{art};\n");
     let type_frame = format!("/AI11Text :\n{pattern}0 /FreeUndo ,\n0 /FrameIndex ,\n4 /StoryIndex ,\n;\n");
+    let no_image = "%AI5_File:\n%AI5_BeginRaster\n%AI5_EndRaster\n";
+    // An image that is read, the same without its end, and what that end is of.
+    let whole_image = raster7("", "[ 1 0 0 1 2 2 ]", (1, 1), "XI", "%FF0000\n");
+    let open_image = whole_image.strip_suffix("%AI5_EndRaster\n").unwrap();
+    let second_image = whole_image.strip_prefix("%AI5_File:\n%AI5_BeginRaster\n").unwrap();
     for (what, member, live) in [
         ("a hidden instance", square(20.0) + &hidden(&instance), true),
         ("a hidden image", square(20.0) + &hidden(&image), true),
@@ -12152,6 +12182,14 @@ fn a_group_with_its_own_fill_ignores_what_is_not_read_where_nothing_shows() {
         ("a pattern in a disabled mask", square(20.0) + &mask(1, &pattern), true),
         ("an operator in a disabled mask", square(20.0) + &mask(1, unknown), true),
         ("an operator in a hidden object's mask", square(20.0) + &hidden(&(square(40.0) + &mask(0, unknown))), true),
+        ("a hidden raster object without an image", square(20.0) + &hidden(no_image), true),
+        ("a raster object without an image", square(20.0) + no_image, false),
+        ("an image whose samples nothing ends", square(20.0) + open_image, false),
+        ("such an image that is hidden", square(20.0) + &hidden(open_image), true),
+        ("such an image in a disabled mask", square(20.0) + &mask(1, open_image), true),
+        // The second image is read and hidden, so only the first can keep the look.
+        ("one that another raster object follows", square(20.0) + open_image + &hidden(&whole_image), false),
+        ("one that another image in its raster object follows", square(20.0) + open_image + &hidden(second_image), false),
         ("a clipped image", clipped(&image), false),
         ("an image in the enabled mask of a clipped object", clipped(&mask(0, &image)), false),
         // `U` leaves the state of the group's last member, here a hidden one.
@@ -12181,27 +12219,52 @@ fn a_group_with_its_own_fill_ignores_what_is_not_read_where_nothing_shows() {
     }
 }
 
+/// An art style named `name` of `top_first` rows: a blue fill ("fill"), a green 2 pt stroke
+/// ("stroke"), the contents ("contents", hidden under any other name).
+fn group_paint_style(name: &str, top_first: &[&str]) -> String {
+    let part = |p: &&str| match *p {
+        "fill" => "/BasicFilter :\n(Fill Style Filter) 0 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n\
+                   /FillStyle : 0 O\n0 0 0 0 0 0 1 Xa\n0 1 Xd\n/Def ;\n (FillStyle) ,\n; /Dict ;\n /Part ,\n"
+            .to_string(),
+        "stroke" => "/BasicFilter :\n(Stroke Style Filter) 0 0 /Filter ,\n1 /Visible ,\n2 /FillOrStroke ,\n/Dictionary : /NotRecorded ,\n\
+                     /StrokeStyle : 0 R\n1 0 1 0 0 1 0 XA\n0 J 0 j 2 w 10 M []0 d\n0 XR\n1 0 Xd\n/Def ;\n (StrokeStyle) ,\n; /Dict ;\n /Part ,\n"
+            .to_string(),
+        row => format!("/BasicFilter :\n(Conduit Filter) 0 0 /Filter ,\n{} /Visible ,\n;\n /Part ,\n", u8::from(row == "contents")),
+    };
+    format!(
+        "/KnownStyle :\n({name}) /Name ,\n/ActiveStyle :\n/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n\
+         /CompoundFilter :\n(Stack Style Filter) 0 0 /Filter ,\n1 /Visible ,\n{};\n /Part ,\n;\n",
+        top_first.iter().map(part).collect::<String>()
+    )
+}
+
+/// The drawn art that can take a live envelope's place in a group again is compared with the opacity
+/// that the file gives the envelope after its `XP`: the group's own fill, under the envelope, comes in.
+#[test]
+fn a_group_with_its_own_fill_under_a_live_envelope_of_half_opacity_comes_in_with_it() {
+    // GUARDS: the drawn art was compared opaque, so the group kept its drawn look.
+    let square = |x: f64| format!("{RED}{}f\n", rect_path(x, 0.0, x + 10.0, 10.0));
+    let envelope = envelope_of(&straight_mesh(1, 1, (120.0, 60.0)), ENVELOPE_KEYS, &envelope_content(), 2, &envelope_content());
+    let own = hidden_once(&format!("0 Ae\nu\n{}{envelope}0 0.5 0 0 0 Xy\n0 0 Xd\n6 () XW\n0 1 0 0 0 Xy\n{}U\n", square(0.0), square(20.0)));
+    let boxes = rect_path(0.0, 0.0, 10.0, 10.0) + "f\n" + &rect_path(40.0, 20.0, 160.0, 80.0) + "f\n" + &rect_path(20.0, 0.0, 30.0, 10.0) + "f\n";
+    let members = format!("{}0 0.5 0 0 0 Xy\n{}0 1 0 0 0 Xy\n{}", square(0.0), envelope_content(), square(20.0));
+    let styles = format!("%AI9_BeginArtStyles\n{}%AI9_EndArtStyles\n", group_paint_style("Under", &["contents", "fill"]));
+    let r = read_ok(&(styles + &layer(&format!("0 Ae\nu\n0 0 0 0 0 0 1 Xa\n{boxes}{members}U\n{own}1 (Under) XW\n"))));
+    assert!(!r.warnings.iter().any(|w| w.contains("drawn look")), "{:?}", r.warnings);
+    let a = art(&r.doc);
+    assert_eq!(a.len(), 1, "{a:#?}");
+    assert_eq!((fill(&a[0]).color(), a[0].appearance.contents_index), (Some(Color::rgb(0.0, 0.0, 1.0)), Some(1)));
+    let [_, envelope, _] = a[0].children().unwrap().as_slice() else { panic!("{a:#?}") };
+    assert!(matches!(envelope.kind, NodeKind::Envelope { .. }) && envelope.opacity == 0.5, "{envelope:#?}");
+    let [(id, drawn)] = r.envelopes_drawn.as_slice() else { panic!("{:#?}", r.envelopes_drawn) };
+    assert_eq!((*id, drawn.opacity), (envelope.id, 0.5), "{drawn:#?}");
+}
+
 /// A group's own stroke, and its own fill and stroke, come in live too, above or below the members
 /// as the style's contents row lists them.
 #[test]
 fn a_group_with_its_own_stroke_or_fill_and_stroke_comes_in_with_them_where_the_style_lists_them() {
-    // A group style of `top_first` rows: a blue fill, a green 2 pt stroke, the contents.
-    fn style(name: &str, top_first: &[&str]) -> String {
-        let part = |p: &&str| match *p {
-            "fill" => "/BasicFilter :\n(Fill Style Filter) 0 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n\
-                       /FillStyle : 0 O\n0 0 0 0 0 0 1 Xa\n0 1 Xd\n/Def ;\n (FillStyle) ,\n; /Dict ;\n /Part ,\n"
-                .to_string(),
-            "stroke" => "/BasicFilter :\n(Stroke Style Filter) 0 0 /Filter ,\n1 /Visible ,\n2 /FillOrStroke ,\n/Dictionary : /NotRecorded ,\n\
-                         /StrokeStyle : 0 R\n1 0 1 0 0 1 0 XA\n0 J 0 j 2 w 10 M []0 d\n0 XR\n1 0 Xd\n/Def ;\n (StrokeStyle) ,\n; /Dict ;\n /Part ,\n"
-                .to_string(),
-            row => format!("/BasicFilter :\n(Conduit Filter) 0 0 /Filter ,\n{} /Visible ,\n;\n /Part ,\n", u8::from(row == "contents")),
-        };
-        format!(
-            "/KnownStyle :\n({name}) /Name ,\n/ActiveStyle :\n/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n\
-             /CompoundFilter :\n(Stack Style Filter) 0 0 /Filter ,\n1 /Visible ,\n{};\n /Part ,\n;\n",
-            top_first.iter().map(part).collect::<String>()
-        )
-    }
+    let style = group_paint_style;
     let hidden = |x: f64| rect_path(x, 0.0, x + 10.0, 10.0).replace('\n', "\n%_");
     let look = format!("0 0 0 0 0 0 1 Xa\n{}f\n{}f\n", rect_path(0.0, 0.0, 10.0, 10.0), rect_path(20.0, 0.0, 30.0, 10.0));
     let group = |style: &str| format!("0 Ae\nu\n{look}U\n%_0 Ae\n%_u\n%_{RED}%_{}f\n%_{}f\n%_U\n1 ({style}) XW\n", hidden(0.0), hidden(20.0));

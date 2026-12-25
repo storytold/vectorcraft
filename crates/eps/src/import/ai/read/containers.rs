@@ -45,6 +45,10 @@ impl<'a> Reader<'a> {
                 (self.member_looks.left, self.member_looks.paint_left) = (0, 0);
             }
         }
+        // An image that nothing ended is in the art before this, not in it.
+        if !matches!(kind, Kind::Obj(_)) {
+            self.count_open_image();
+        }
         let base = if matches!(kind, Kind::Obj(_)) { self.stack.len() } else { self.frames.last().map_or(0, |f| f.base) };
         self.frames.push(Frame {
             kind,
@@ -66,6 +70,7 @@ impl<'a> Reader<'a> {
             compound_members: false,
             unread: Vec::new(),
             skipped: self.skipped,
+            left_out: self.left_out,
             state: None,
         });
         self.after_object = false;
@@ -149,6 +154,7 @@ impl<'a> Reader<'a> {
             compound_members,
             unread,
             skipped,
+            left_out,
             pending_unread_fill,
             pending_unread_stroke,
             ..
@@ -253,7 +259,7 @@ impl<'a> Reader<'a> {
         if compound_members {
             self.compound_groups.insert(node.id);
         }
-        self.note_partly_read(&node, skipped, type_clip);
+        self.note_partly_read(&node, (skipped, left_out), type_clip);
         if !unread.is_empty() {
             if !node.visible || !self.shown() {
                 self.hidden_unread.extend(unread);
@@ -282,19 +288,37 @@ impl<'a> Reader<'a> {
         self.skipped += usize::from(visible || self.in_compound());
     }
 
-    /// Note the group `node` that ends in [`Self::partly_read`] when it is one: [`Self::skipped`] was
-    /// `skipped` when it opened, and the type `type_clip` clips it once its slot is filled
-    /// ([`Self::type_clips`]). What is in a hidden group doesn't count for the groups around it.
-    fn note_partly_read(&mut self, node: &Node, skipped: usize, type_clip: Option<NodeId>) {
+    /// Count an object as [`Self::left_out`], if it is `visible` or in a compound path as in
+    /// [`Self::skip_if`].
+    pub(super) fn leave_out_if(&mut self, visible: bool) {
+        self.left_out += usize::from(visible || self.in_compound());
+    }
+
+    /// Count the embedded image that nothing ended, if there is one, as [`Self::skipped`] and
+    /// [`Self::left_out`], once and unless it is hidden. Called where a group or a mask's art opens or
+    /// ends, or another image follows, so that it counts in the art it is in.
+    pub(super) fn count_open_image(&mut self) {
+        let Some(open) = self.raster.as_mut().filter(|r| r.unread() && !r.counted) else { return };
+        open.counted = true;
+        let counts = usize::from(!open.hidden);
+        self.skipped += counts;
+        self.left_out += counts;
+    }
+
+    /// Note the group `node` that ends in [`Self::partly_read`] when it is one: [`Self::skipped`] and
+    /// [`Self::left_out`] were `counts` when it opened, and the type `type_clip` clips it once its slot
+    /// is filled ([`Self::type_clips`]). What is in a hidden group doesn't count for the groups around it.
+    fn note_partly_read(&mut self, node: &Node, counts: (usize, usize), type_clip: Option<NodeId>) {
         if let Some(slot) = type_clip {
             self.type_clips.insert(node.id, slot);
         }
+        self.count_open_image();
         // A placed file that nothing ended in the group is noted only later, and is in it too.
-        if self.skipped > skipped || self.place.is_some() || type_clip.is_some() {
+        if self.skipped > counts.0 || self.place.is_some() || type_clip.is_some() {
             self.partly_read.insert(node.id);
         }
         if !node.visible && !self.in_compound() {
-            self.skipped = skipped;
+            (self.skipped, self.left_out) = counts;
         }
     }
 
@@ -1151,6 +1175,9 @@ impl<'a> Reader<'a> {
         self.mesh_ended = f.mesh_ended;
         // The last group that ended is the block's own.
         self.group_ended = false;
+        self.count_open_image();
+        let partly_read = self.left_out > f.left_out || !f.unread.is_empty() || self.place.is_some();
+        self.left_out = f.left_out;
         let Some(Frame { kind: Kind::Obj(o), .. }) = self.frames.last_mut() else {
             return Err("mask art ends outside a mask dictionary".into());
         };
@@ -1158,6 +1185,7 @@ impl<'a> Reader<'a> {
             return Err("a mask has more than one art block".into());
         }
         o.unread = f.unread;
+        o.partly_read = partly_read;
         // It counts for the groups around the mask's object once the mask is known to be enabled.
         o.skipped = self.skipped - f.skipped;
         self.skipped = f.skipped;
@@ -1195,6 +1223,7 @@ impl<'a> Reader<'a> {
             legacy_clip,
             mesh_ended,
             skipped,
+            left_out,
             state,
             ..
         } = f;
@@ -1293,6 +1322,7 @@ impl<'a> Reader<'a> {
                 // Linked type used as a mask is one object, which what is written after the dictionary is for.
                 let (children, clips) = self.group_linked_type(children, &clips, self.nesting());
                 self.legacy_text(children, clips)?;
+                self.count_open_image();
                 if self.skipped > skipped
                     && let Some(id) = self.last_object().map(|n| n.id)
                 {
@@ -1317,7 +1347,7 @@ impl<'a> Reader<'a> {
         }
         // The art in a hidden object's dictionary has a state of its own, and is hidden with the object.
         if of_an_object && self.gs.hidden && !self.in_compound() {
-            self.skipped = skipped;
+            (self.skipped, self.left_out) = (skipped, left_out);
         }
         Ok(())
     }

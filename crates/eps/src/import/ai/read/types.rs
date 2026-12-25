@@ -290,6 +290,8 @@ pub(super) struct Frame {
     pub(super) unread: Vec<String>,
     /// [`Reader::skipped`] when it opened.
     pub(super) skipped: usize,
+    /// [`Reader::left_out`] when it opened.
+    pub(super) left_out: usize,
     /// A dictionary in the art: the transparency (`Xy`) its art set last, which stays after it.
     pub(super) state: Option<ObjectState>,
 }
@@ -564,6 +566,18 @@ pub(super) struct Raster {
     pub(super) max: usize,
     /// A digit waiting for its pair.
     pub(super) half: Option<u8>,
+    /// Its image doesn't show (`1 Xw`, outside a compound path).
+    pub(super) hidden: bool,
+    /// Its image has counted as one that isn't read ([`Reader::count_open_image`]).
+    pub(super) counted: bool,
+}
+
+impl Raster {
+    /// No image was read from the raster object so far: it has none, or `%AI5_EndRaster` has yet to
+    /// end the samples of the one it has.
+    pub(super) fn unread(&self) -> bool {
+        self.operands.is_some() || !self.header_read
+    }
 }
 
 /// A placed file's operands, from `` ` `` and its preview, until `~`.

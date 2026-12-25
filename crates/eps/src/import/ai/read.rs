@@ -937,10 +937,15 @@ struct Reader<'a> {
     /// path clips does: it is missing where it shows. [`Frame::unread`] has only what isn't read, by
     /// the object on the layer that holds it, for the page's art to take that object's place.
     skipped: usize,
+    /// How many of those, so far, are left out of the art and in no [`Frame::unread`]: images, a
+    /// placed PDF's art, type with no story, and an opacity mask that isn't read whole. A mask with
+    /// one of them in its art isn't read whole.
+    left_out: usize,
     /// The groups (compound paths, clipping groups and text that was never updated too) with
     /// something [`Self::skipped`] in them, at any depth, and those that are such a thing
-    /// themselves (a placed PDF's art, the drawn art of a blend or an envelope) or that type will
-    /// clip ([`Self::type_clips`]). A group's own fills and strokes paint its members' outlines, so
+    /// themselves (a placed PDF's art, the drawn art of a blend or an envelope, another plug-in's
+    /// group), that have an opacity mask that is on and isn't read whole, or that type will clip
+    /// ([`Self::type_clips`]). A group's own fills and strokes paint its members' outlines, so
     /// one of these keeps its drawn look when its style has any ([`Self::style_marker`]).
     partly_read: HashSet<NodeId>,
     /// Straight `(N) *` guide paths painted directly on a layer, by id: their two points in art
@@ -1318,6 +1323,7 @@ impl<'a> Reader<'a> {
             clip_fills: HashSet::new(),
             looks: HashSet::new(),
             skipped: 0,
+            left_out: 0,
             partly_read: HashSet::new(),
             ruler_guides: HashMap::new(),
             compound_groups: HashSet::new(),

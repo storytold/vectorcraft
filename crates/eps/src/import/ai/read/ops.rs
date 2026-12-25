@@ -1,5 +1,5 @@
 use super::containers::{close, drop_waiting_blends_in_last};
-use super::document::slot_of;
+use super::document::{drawn_as, slot_of};
 use super::legacy_object::{LEGACY_TEXT, is_legacy_text, last_kept, legacy_data_end};
 use super::member_looks::{MemberLooks, Moves, PutBack};
 use super::types::{
@@ -506,10 +506,16 @@ impl<'a> Reader<'a> {
             // An image whose samples follow in comment lines (read at `%AI5_EndRaster`).
             "XI" if self.raster.is_some() => {
                 let max = self.sample_bytes(&vals);
+                // This image takes the place of one whose samples nothing ended.
+                if self.raster.as_ref().is_some_and(|r| r.operands.is_some()) {
+                    self.images_incomplete = true;
+                    self.count_open_image();
+                }
+                let hidden = self.gs.hidden && !self.in_compound();
                 if let Some(r) = self.raster.as_mut() {
-                    self.images_incomplete |= r.operands.is_some();
                     r.operands = Some(vals);
                     r.max = max;
+                    (r.hidden, r.counted) = (hidden, false);
                 }
             }
             // A linked image (§8.2, §8.3): `(path) modified XG` names the file of the `XF` image after
@@ -540,7 +546,8 @@ impl<'a> Reader<'a> {
         // The drawn art just ended (`U`, or its `9 () XW` after that): what follows is its.
         let drawn = self.frames.last().and_then(|f| f.children.get(last_kept(&f.children, &self.legacy_left_out)?));
         let shows = drawn.is_none_or(|n| n.visible);
-        let ended = drawn.is_some_and(|n| look_ended == Some(n.id));
+        let id = drawn.map(|n| n.id);
+        let ended = id.is_some() && look_ended == id;
         if name == crate::import::ai::envelope::PLUGIN {
             self.end_envelope();
         } else {
@@ -550,6 +557,9 @@ impl<'a> Reader<'a> {
                 self.end_trace();
             } else if name == super::perspective::PLUGIN {
                 self.end_perspective_group();
+            } else {
+                // Nor can the group's own style paint it.
+                self.partly_read.extend(id.filter(|_| ended));
             }
         }
         if ended {
@@ -1216,6 +1226,11 @@ impl<'a> Reader<'a> {
             }
             return;
         }
+        // A group's own opacity mask can be written on the group and on nothing in its look, which then
+        // takes it.
+        if matches!(object.kind, NodeKind::Group { .. }) && object.extras().mask.is_some() && !masked(look, 0) {
+            look.extras_mut().mask = object.extras_mut().mask.take();
+        }
         show_look_members(look, &self.own_states, &self.joined_hidden);
         let name = super::trace::look_name(&object, &mut self.trace_name).or(look.name.take());
         stand_for(look, &object);
@@ -1225,6 +1240,11 @@ impl<'a> Reader<'a> {
             self.drawn_looks += 1;
         }
     }
+}
+
+/// Does `n` or anything in it have an opacity mask? Deeper than [`MAX_DEPTH`] counts as yes.
+fn masked(n: &Node, depth: usize) -> bool {
+    depth > MAX_DEPTH || n.extras().mask.is_some() || n.children().into_iter().flatten().any(|c| masked(c, depth + 1))
 }
 
 /// Does `n` or anything shown in it (to [`MAX_DEPTH`]) paint? Any object other than a path, a
@@ -1913,16 +1933,14 @@ fn comparable_with(group: &Node, look: &Node, hidden: bool, hidden_ids: &HashSet
 }
 
 /// Put the drawn art `drawn` lists for the live envelopes in `n` in their places, as the import does
-/// when the envelopes don't draw as the page ([`super::Structure::envelopes_drawn`]). Whether `n` has
-/// one.
+/// when the envelopes don't draw as the page ([`super::Structure::envelopes_drawn`]), with the
+/// envelopes' own properties. Whether `n` has one.
 fn draw_envelopes(n: &mut Node, drawn: &[(NodeId, Node)]) -> bool {
     let mut any = false;
     for c in n.children_mut().into_iter().flatten() {
         if matches!(c.kind, NodeKind::Envelope { .. }) {
             if let Some((_, art)) = drawn.iter().rev().find(|(id, _)| *id == c.id) {
-                let mut art = art.clone();
-                art.visible = c.visible;
-                *c = Arc::new(art);
+                *c = Arc::new(drawn_as(c, art));
                 any = true;
             }
         } else if c.children().is_some() {

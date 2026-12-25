@@ -412,6 +412,8 @@ pub(super) struct Obj {
     pub unread: Vec<String>,
     /// How much that art has that the reader counts as skipped, for the groups around the mask's object.
     pub skipped: usize,
+    /// Whether that art lacks something the file has in it.
+    pub partly_read: bool,
 }
 
 impl Obj {

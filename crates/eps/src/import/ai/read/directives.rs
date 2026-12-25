@@ -208,13 +208,17 @@ impl<'a> Reader<'a> {
         if line.starts_with("AI5_BeginRaster") {
             // An `XG` outside a raster object names no image in it.
             self.image_link = None;
-            self.images_incomplete |= self.raster.is_some();
-            self.raster = Some(Raster::default());
+            self.count_open_image();
+            let next = Raster { hidden: self.gs.hidden && !self.in_compound(), ..Raster::default() };
+            self.images_incomplete |= self.raster.replace(next).is_some();
         } else if line.starts_with("AI5_EndRaster") {
             // A file `XG` named in this raster object is no later one's.
             self.image_link = None;
+            if self.raster.as_ref().is_some_and(|r| r.operands.is_none() && !r.header_read) {
+                self.images_incomplete = true;
+                self.count_open_image();
+            }
             let raster = self.raster.take();
-            self.images_incomplete |= raster.as_ref().is_some_and(|r| r.operands.is_none() && !r.header_read);
             if let Some(Raster { operands: Some(vals), mut samples, half, max, space, ink, .. }) = raster {
                 end_hex(&mut samples, half, max);
                 // The image's color space (`XN`) and ink (`XC`) stay for `image_from` to read.

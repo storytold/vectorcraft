@@ -253,6 +253,7 @@ impl<'a> Reader<'a> {
         }
         if story.is_none() && !look {
             self.skip();
+            self.leave_out_if(!self.gs.hidden);
         }
         let gs = self.gs.clone();
         let mut n = self.new_node(NodeKind::Group { children: vec![], clip: false }, &gs);
@@ -313,7 +314,10 @@ impl<'a> Reader<'a> {
     /// patterns and swatches), or is more than [`SymbolPdfs`] has room for.
     pub(super) fn foreign_art(&mut self, o: &Obj) -> Result<(), String> {
         self.skip();
-        let Some(text) = self.foreign_data.take() else { return Ok(()) };
+        let Some(text) = self.foreign_data.take() else {
+            self.leave_out_if(!self.gs.hidden);
+            return Ok(());
+        };
         let in_symbol = self.symbol.is_some();
         // A symbol left out already doesn't need the PDF.
         if self.symbol.as_ref().is_some_and(|head| head.left_out) {
@@ -446,6 +450,7 @@ impl<'a> Reader<'a> {
     /// when the page's art can take its place ([`Self::keep_pattern`]).
     fn foreign_left_out(&mut self, warning: &str) {
         self.foreign_incomplete = true;
+        self.leave_out_if(!self.gs.hidden);
         if self.symbol.is_some() {
             self.left_out_of_symbol();
         } else {
@@ -773,11 +778,16 @@ impl<'a> Reader<'a> {
     /// The samples after `XI`, its operands on the stack; `hidden` when they are on `%_` lines.
     pub(super) fn image(&mut self, data: &[u8], hidden: bool) -> Result<(), String> {
         let vals = self.operands();
-        // Operands that came before an `XI` on their own line.
-        let vals = match self.raster.as_mut().and_then(|r| r.operands.take()) {
-            Some(before) if !vals.iter().any(|v| matches!(v, V::Arr(_))) => before,
-            _ => vals,
-        };
+        // Operands that came before an `XI` on their own line are this image's, unless it has its own:
+        // then they are those of an image before it, whose samples nothing ended, which isn't read.
+        if vals.iter().any(|v| matches!(v, V::Arr(_))) && self.raster.as_ref().is_some_and(|r| r.operands.is_some()) {
+            self.images_incomplete = true;
+            self.count_open_image();
+            if let Some(r) = self.raster.as_mut() {
+                r.operands = None;
+            }
+        }
+        let vals = self.raster.as_mut().and_then(|r| r.operands.take()).unwrap_or(vals);
         self.image_hidden = hidden;
         let read = self.image_from(vals, data, false);
         self.image_hidden = false;
@@ -1201,6 +1211,7 @@ impl<'a> Reader<'a> {
     fn image_left_out(&mut self, warning: &str) {
         self.images_incomplete = true;
         self.skip();
+        self.leave_out_if(!self.gs.hidden);
         if self.symbol.is_some() {
             self.left_out_of_symbol();
         } else {

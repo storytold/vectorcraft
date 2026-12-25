@@ -36,8 +36,13 @@ fn take_envelope_properties(drawn: &mut [(NodeId, Node)], doc: &Document) {
     let places = doc.index_paths(drawn.iter().map(|(id, _)| *id));
     for (id, art) in drawn {
         let Some(envelope) = places.get(id).and_then(|at| doc.node_at(at)) else { continue };
-        *art = Node { id: art.id, kind: art.kind.clone(), ..envelope.clone() };
+        *art = drawn_as(envelope, art);
     }
+}
+
+/// The drawn art `art` of `envelope` with the envelope's own properties, to take its place.
+pub(super) fn drawn_as(envelope: &Node, art: &Node) -> Node {
+    Node { id: art.id, kind: art.kind.clone(), ..envelope.clone() }
 }
 
 /// `base`, or the first of "base 2", "base 3"… not in `taken`, as [`Document::free_swatch_name`]
@@ -1319,11 +1324,13 @@ impl<'a> Reader<'a> {
             let state_shows = !self.gs.hidden;
             let owner_shows = self.last_object().map_or(state_shows, |n| n.visible) || self.in_compound();
             let skipped = self.skipped;
+            let mut partly_read = false;
             if enabled && self.legacy_mask_left_out() {
                 // It had no object to go to, and what it doesn't read matters to none.
             } else if let Some(art) = &mask.art {
                 if enabled {
                     self.skipped += mask.skipped;
+                    partly_read = mask.partly_read;
                 }
                 let on = |key: &str| mask.nums(key).first().copied() == Some(1.0);
                 let mut value =
@@ -1368,9 +1375,19 @@ impl<'a> Reader<'a> {
             } else if enabled {
                 self.skip_if(owner_shows);
                 self.unreadable("opacity masks without readable art", false);
+                partly_read = true;
             }
             if !owner_shows {
                 self.skipped = skipped;
+            }
+            // The mask is read after its object ended, hidden or not: a group with it keeps its drawn
+            // look when its style has fills or strokes ([`Reader::partly_read`]). Another mask with the
+            // object in its art isn't read whole either.
+            if partly_read {
+                self.leave_out_if(owner_shows);
+                if let Some(id) = self.last_object().map(|n| n.id) {
+                    self.partly_read.insert(id);
+                }
             }
         }
         // Text wrap: area type below the object in its layer flows around it.
