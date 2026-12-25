@@ -294,7 +294,8 @@ impl TypeTotals {
     }
 }
 
-/// `paint` as a color with no swatch: a gradient is the color of its first stop, and a pattern black.
+/// `paint` as a color with no swatch: a gradient is the color of its first stop, and a pattern a gray
+/// black, which is black ink alone in a CMYK file, as one that isn't read is.
 fn plain_paint(paint: &Paint) -> Paint {
     let color = match paint {
         Paint::None => return Paint::None,
@@ -302,7 +303,7 @@ fn plain_paint(paint: &Paint) -> Paint {
         Paint::Gradient(g) => g.gradient.stops.first().map(|s| s.color),
         Paint::Pattern { .. } => None,
     };
-    Paint::solid(color.unwrap_or(Color::BLACK))
+    Paint::solid(color.unwrap_or(Color::gray(1.0)))
 }
 
 /// The [`style_bytes`] that [`mark_kumi`] adds to `runs` for `blocks`, and those it removes: each cut
@@ -1908,7 +1909,7 @@ mod tests {
         let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
         assert_eq!(plain_paint(&gradient), Paint::solid(Color::gray(0.5)));
         let pattern = Paint::Pattern { pattern: "Dots".into(), xf: Affine::IDENTITY };
-        assert_eq!(plain_paint(&pattern), Paint::solid(Color::BLACK));
+        assert_eq!(plain_paint(&pattern), Paint::solid(Color::gray(1.0)));
         assert_eq!(plain_paint(&Paint::None), Paint::None);
     }
 

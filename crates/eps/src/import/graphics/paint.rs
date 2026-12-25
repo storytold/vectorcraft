@@ -83,6 +83,8 @@ impl Interp<'_> {
                     // As the editing data's swatches are named, which take the place of the page's.
                     match short_swatch_name(&name) {
                         Some(short) => {
+                            // Made again each time the space is selected, and kept with it.
+                            self.alloc(short.len())?;
                             names.push(short.into());
                             self.out.warn(SWATCH_NAMES_SHORTENED);
                         }
