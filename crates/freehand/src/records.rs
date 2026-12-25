@@ -3,6 +3,7 @@
 //! stops.
 
 use crate::Error;
+use crate::arrow::ArrowRec;
 use crate::container::Limits;
 use crate::cursor::{Cur, Piece, mul_size};
 use crate::mac;
@@ -82,7 +83,8 @@ pub(crate) struct StrokeRec {
     pub color: u32,
     pub dashes: u32,
     pub width: f64,
-    pub arrows: bool,
+    /// The arrowhead art at the path's first point and at its last. 0 is none.
+    pub arrows: [u32; 2],
     /// A pattern stroke, drawn as this solid colour.
     pub patterned: bool,
     /// A PostScript stroke, drawn as this solid colour.
@@ -174,6 +176,7 @@ pub(crate) enum Rec {
     Xform(Matrix),
     Fill(FillRec),
     Stroke(StrokeRec),
+    Arrow(ArrowRec),
     Dashes(Vec<f64>),
     Color(ColorRec),
     Stops(Vec<(u32, f64)>),
@@ -185,8 +188,10 @@ pub(crate) enum Rec {
         class: u32,
         matrix: Matrix,
     },
+    /// `steps` is how many steps lie evenly between the objects, or `None` when that is not known.
     Blend {
         lists: [u32; 3],
+        steps: Option<u32>,
     },
     Text(TextRec),
     Story {
@@ -229,12 +234,15 @@ struct Ctx<'a, 'b> {
     version: u16,
     limits: &'a Limits,
     nodes: usize,
+    /// Nodes of arrowhead art, which do not count in `nodes`: past the limit the art is skipped, and the
+    /// drawing still opens.
+    arrow_nodes: usize,
     items: usize,
 }
 
 pub(crate) fn parse(c: &mut Cur<'_>, types: &[std::rc::Rc<str>], version: u16, limits: &Limits) -> Result<Vec<Rec>, Error> {
     c.set_max_id(types.len());
-    let mut ctx = Ctx { c, version, limits, nodes: 0, items: 0 };
+    let mut ctx = Ctx { c, version, limits, nodes: 0, arrow_nodes: 0, items: 0 };
     let mut recs = Vec::new();
     recs.try_reserve(types.len()).map_err(|_| Error::new("the FreeHand file claims more records than can be read"))?;
     for name in types {
@@ -285,8 +293,8 @@ fn read_one(x: &mut Ctx<'_, '_>, name: &str) -> Result<Rec, Error> {
         "RadialFillX" => radial_x(x, 0, GradNote::None),
         "NewRadialFill" => radial_x(x, 23, GradNote::None),
         "RadialFill" => radial(x),
-        "NewContourFill" => contour(x, x.version == 11),
-        "ContourFill" => contour(x, false),
+        "ContourFill" if x.version == 10 => contour(x, 2),
+        "NewContourFill" if x.version == 11 => contour(x, 14),
         "MultiColorList" => stops(x),
         "LensFill" => lens(x),
         "PatternFill" => {
@@ -397,13 +405,10 @@ fn read_one(x: &mut Ctx<'_, '_>, name: &str) -> Result<Rec, Error> {
             let color = x.c.id()?;
             let _ = x.c.id()?;
             let width = x.c.fixed()?;
-            Ok(Rec::Stroke(StrokeRec { color, dashes: 0, width, arrows: false, patterned: false, postscript: true }))
+            Ok(Rec::Stroke(StrokeRec { color, dashes: 0, width, arrows: [0, 0], patterned: false, postscript: true }))
         }
         "LineTable" => line_table(x),
-        // A separate block of glyph placement metadata for path text. FreeHand 9 and MX files
-        // store 46 bytes, and FreeHand 10 is read with the same size. No version 8 or 10 file with
-        // one was checked, and version 8 is refused.
-        "PathTextLineInfo" if x.version >= 9 => skip_rec(x, 46),
+        "PathTextLineInfo" => path_text_line_info(x),
         "AGDSelection" => agd_selection(x),
         "Extrusion" => extrusion(x),
         "PathText" => path_text(x),
@@ -415,7 +420,6 @@ fn read_one(x: &mut Ctx<'_, '_>, name: &str) -> Result<Rec, Error> {
 /// stands for something a person can find in the drawing.
 fn unknown_record(name: &str) -> Result<Rec, Error> {
     match name {
-        "PathTextLineInfo" => Err("the FreeHand file has text on a path, which cannot be read from this FreeHand version".into()),
         "TextEffs" => Err("the FreeHand file has text effects, which cannot be read".into()),
         "ContourFill" | "NewContourFill" => Err("the FreeHand file has a contour gradient, which cannot be read from this FreeHand version".into()),
         _ => Err(crate::unknown_size()),
@@ -560,15 +564,18 @@ fn prop_list(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
     Ok(Rec::Pairs { parent: 0, pairs })
 }
 
+/// The attributes of an object or a style, headed like [`prop_list`] in every version.
 fn elem_props(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
-    if x.version >= 9 {
-        x.c.skip(2)?;
-    }
+    let capacity = x.c.u16()?;
     let count = x.c.u16()?;
     x.c.skip(2)?;
     let parent = x.c.id()?;
     let _name = x.c.id()?;
     let pairs = read_pairs(x, count)?;
+    if x.version <= 8 {
+        let extra = u32::from(capacity.saturating_sub(count));
+        x.c.skip(mul_size(extra, 4, x.limits.max_decompressed)?)?;
+    }
     Ok(Rec::Pairs { parent, pairs })
 }
 
@@ -701,22 +708,14 @@ fn block(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
         let _ = x.c.id()?;
         let _ = x.c.id()?;
         ids.get(5).copied().unwrap_or(0)
-    } else if x.version == 8 {
-        let mut ids = [0u32; 12];
-        for slot in &mut ids {
-            *slot = x.c.id()?;
-        }
-        x.c.skip(14)?;
-        ids.get(5).copied().unwrap_or(0)
     } else {
+        // Two fixed-point numbers and two 32-bit numbers follow the ids, so none of them is read
+        // as an id.
         let mut ids = [0u32; 11];
         for slot in &mut ids {
             *slot = x.c.id()?;
         }
-        x.c.skip(10)?;
-        for _ in 0..3 {
-            let _ = x.c.id()?;
-        }
+        x.c.skip(16)?;
         ids.get(5).copied().unwrap_or(0)
     };
     Ok(Rec::Block { layers })
@@ -764,6 +763,11 @@ fn read_nodes(x: &mut Ctx<'_, '_>, count: u32) -> Result<Vec<Node3>, Error> {
         return Err("the FreeHand file claims more path nodes than can be read".into());
     }
     x.nodes += n;
+    node_list(x, n)
+}
+
+/// `n` path nodes. The caller has checked them against a limit.
+fn node_list(x: &mut Ctx<'_, '_>, n: usize) -> Result<Vec<Node3>, Error> {
     let mut nodes = Vec::new();
     nodes.try_reserve(n).map_err(|_| Error::new("the FreeHand file claims more path nodes than can be read"))?;
     for _ in 0..n {
@@ -856,25 +860,31 @@ fn polygon(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
 }
 
 fn arrow_path(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
-    let count = if x.version > 8 {
-        x.c.skip(20)?;
-        let count = x.c.u16()?;
-        if x.version > 3 {
-            x.c.skip(4)?;
-        }
+    let capacity = x.c.u16()?;
+    let _style = x.c.id()?;
+    let _parent = x.c.id()?;
+    if x.version > 3 {
         x.c.skip(4)?;
-        count
+    }
+    x.c.skip(10)?;
+    let count = x.c.u16()?;
+    let _miter = x.c.fixed()?;
+    let kind = x.c.u16()?;
+    x.c.skip(2)?;
+    // Version 8 stores the unused room as well, so the capacity sizes the record there.
+    let live = if x.version <= 8 { count.min(capacity) } else { count };
+    let spent = x.arrow_nodes.saturating_add(usize::from(live));
+    let nodes = if spent > x.limits.max_nodes {
+        x.c.skip(mul_size(u32::from(live), 27, x.limits.max_decompressed)?)?;
+        None
     } else {
-        let count = x.c.u16()?;
-        x.c.skip(20)?;
-        if x.version > 3 {
-            x.c.skip(4)?;
-        }
-        x.c.skip(4)?;
-        count
+        x.arrow_nodes = spent;
+        Some(node_list(x, usize::from(live))?)
     };
-    x.c.skip(mul_size(u32::from(count), 27, x.limits.max_decompressed)?)?;
-    Ok(Rec::None)
+    if x.version <= 8 {
+        x.c.skip(mul_size(u32::from(capacity - live), 27, x.limits.max_decompressed)?)?;
+    }
+    Ok(Rec::Arrow(ArrowRec { nodes, kind }))
 }
 
 fn bag(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
@@ -887,20 +897,15 @@ fn bag(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
 fn basic_line(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
     let color = x.c.id()?;
     let dashes = x.c.id()?;
-    let a0 = x.c.id()?;
-    let a1 = x.c.id()?;
+    let arrows = [x.c.id()?, x.c.id()?];
     let _miter = x.c.fixed()?;
     let width = x.c.fixed()?;
     x.c.skip(4)?;
-    Ok(Rec::Stroke(StrokeRec { color, dashes, width, arrows: a0 != 0 || a1 != 0, patterned: false, postscript: false }))
+    Ok(Rec::Stroke(StrokeRec { color, dashes, width, arrows, patterned: false, postscript: false }))
 }
 
 fn line_pat(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
     let count = x.c.u16()?;
-    if x.version <= 8 && count == 0 {
-        x.c.skip(26)?;
-        return Ok(Rec::Dashes(Vec::new()));
-    }
     x.c.skip(8)?;
     let n = usize::from(count);
     take_items(x, n, "dash pattern")?;
@@ -918,7 +923,7 @@ fn pattern_line(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
     let _miter = x.c.fixed()?;
     let width = x.c.fixed()?;
     x.c.skip(4)?;
-    Ok(Rec::Stroke(StrokeRec { color, dashes: 0, width, arrows: false, patterned: true, postscript: false }))
+    Ok(Rec::Stroke(StrokeRec { color, dashes: 0, width, arrows: [0, 0], patterned: true, postscript: false }))
 }
 
 fn linear(x: &mut Ctx<'_, '_>, tail16: bool, note: GradNote) -> Result<Rec, Error> {
@@ -978,23 +983,15 @@ fn radial(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
     Ok(Rec::Fill(FillRec::Radial { c1, c2, cx, cy, stops: 0, note: GradNote::None }))
 }
 
-fn contour(x: &mut Ctx<'_, '_>, mx_layout: bool) -> Result<Rec, Error> {
-    if x.version < 10 {
-        return unknown_record("NewContourFill");
-    }
+/// A contour gradient: two colors, the center, four words and the stop list, then `tail` bytes.
+fn contour(x: &mut Ctx<'_, '_>, tail: usize) -> Result<Rec, Error> {
     let c1 = x.c.id()?;
     let c2 = x.c.id()?;
     let cx = x.c.fixed()?;
     let cy = x.c.fixed()?;
     x.c.skip(8)?;
-    if !mx_layout {
-        x.c.skip(2)?;
-    }
     let stops = x.c.id()?;
-    x.c.skip(2)?;
-    let _ = x.c.fixed()?;
-    let _ = x.c.fixed()?;
-    x.c.skip(4)?;
+    x.c.skip(tail)?;
     Ok(Rec::Fill(FillRec::Radial { c1, c2, cx, cy, stops, note: GradNote::Contour }))
 }
 
@@ -1078,23 +1075,16 @@ fn rgb3(c: &mut Cur<'_>) -> Result<(f64, f64, f64), Error> {
     Ok((channel(c)?, channel(c)?, channel(c)?))
 }
 
-fn color6_tail(version: u16, variant: u16) -> usize {
-    let base: usize = match variant {
-        4 => 16,
-        7 => 28,
-        9 => 36,
-        _ => 12,
-    };
-    if version < 10 { base.saturating_sub(2) } else { base }
-}
-
+/// Four bytes follow the RGB values, then an id from version 10 on, then the ink amounts.
 fn color6(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
-    let variant = x.c.u16()?;
+    let inks = x.c.u16()?;
     let _name = x.c.id()?;
     let rgb = rgb3(x.c)?;
     x.c.skip(4)?;
-    let _other = x.c.id()?;
-    x.c.skip(color6_tail(x.version, variant))?;
+    if x.version >= 10 {
+        let _other = x.c.id()?;
+    }
+    x.c.skip(mul_size(u32::from(inks), 4, x.limits.max_decompressed)?)?;
     Ok(Rec::Color(ColorRec::Rgb(rgb.0, rgb.1, rgb.2)))
 }
 
@@ -1107,13 +1097,17 @@ fn spot6(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
     Ok(Rec::Color(ColorRec::Rgb(rgb.0, rgb.1, rgb.2)))
 }
 
+/// The base color comes two bytes later from version 10. The tint amount follows it: 100 percent is
+/// `0xFFFF`, which starts a four-byte id when it is read as one.
 fn tint6(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
-    x.c.skip(2)?;
+    let inks = x.c.u16()?;
     let _name = x.c.id()?;
     let rgb = rgb3(x.c)?;
-    x.c.skip(6)?;
+    x.c.skip(if x.version >= 10 { 6 } else { 4 })?;
     let _base = x.c.id()?;
-    x.c.skip(if x.version >= 10 { 20 } else { 18 })?;
+    let _tint = x.c.u16()?;
+    x.c.skip(2)?;
+    x.c.skip(mul_size(u32::from(inks), 4, x.limits.max_decompressed)?)?;
     Ok(Rec::Color(ColorRec::Rgb(rgb.0, rgb.1, rgb.2)))
 }
 
@@ -1193,7 +1187,7 @@ fn tstring(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
 }
 
 fn paragraph(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
-    x.c.skip(2)?;
+    let capacity = x.c.u16()?;
     let count = x.c.u16()?;
     x.c.skip(2)?;
     let _style = x.c.id()?;
@@ -1207,6 +1201,10 @@ fn paragraph(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
         let style = x.c.id()?;
         x.c.skip(20)?;
         runs.push((start, style));
+    }
+    if x.version <= 8 {
+        let extra = u32::from(capacity.saturating_sub(count));
+        x.c.skip(mul_size(extra, 24, x.limits.max_decompressed)?)?;
     }
     Ok(Rec::Paragraph(ParaRec { block, runs }))
 }
@@ -1315,10 +1313,23 @@ fn blend_lists(x: &mut Ctx<'_, '_>) -> Result<[u32; 3], Error> {
     Ok([x.c.id()?, x.c.id()?, x.c.id()?])
 }
 
+/// The 26 bytes both blend records have after their lists: the number of steps, then where the
+/// first and the last step sit between the two objects, in percent. `None` when the steps are not
+/// spaced evenly from one object to the other, or their number is not one a live blend takes.
+fn blend_steps(x: &mut Ctx<'_, '_>) -> Result<Option<u32>, Error> {
+    let steps = x.c.u32()?;
+    x.c.skip(4)?;
+    let (first, last) = (x.c.fixed()?, x.c.fixed()?);
+    x.c.skip(10)?;
+    let gap = 100.0 / (f64::from(steps) + 1.0);
+    // FreeHand stores the percentages a few 65536ths off.
+    let even = (first - gap).abs() < 0.01 && (last - (100.0 - gap)).abs() < 0.01;
+    Ok((even && (1..=1000).contains(&steps)).then_some(steps))
+}
+
 fn new_blend(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
     let lists = blend_lists(x)?;
-    x.c.skip(26)?;
-    Ok(Rec::Blend { lists })
+    Ok(Rec::Blend { lists, steps: blend_steps(x)? })
 }
 
 fn tab_table(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
@@ -1392,10 +1403,14 @@ fn fw_glow(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
 }
 
 fn mdict(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
-    x.c.skip(2)?;
+    let capacity = x.c.u16()?;
     let count = x.c.u16()?;
     x.c.skip(2)?;
     let _pairs = read_pairs(x, count)?;
+    if x.version <= 8 {
+        let extra = u32::from(capacity.saturating_sub(count));
+        x.c.skip(mul_size(extra, 4, x.limits.max_decompressed)?)?;
+    }
     Ok(Rec::None)
 }
 
@@ -1431,14 +1446,15 @@ fn master_matrix(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
     Ok(Rec::None)
 }
 
-/// A blend of groups: a [`new_blend`] record with a six-byte entry for each path in its last two
-/// lists.
+/// A blend of groups: a [`new_blend`] record, then six bytes and a six-byte entry for each path in
+/// its last two lists.
 fn multi_blend(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
     let count = u32::from(x.c.u16()?);
     let lists = blend_lists(x)?;
-    let tail = mul_size(count, 6, x.limits.max_decompressed)?.saturating_add(32);
+    let steps = blend_steps(x)?;
+    let tail = mul_size(count, 6, x.limits.max_decompressed)?.saturating_add(6);
     x.c.skip(tail)?;
-    Ok(Rec::Blend { lists })
+    Ok(Rec::Blend { lists, steps })
 }
 
 fn blend_object(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
@@ -1459,15 +1475,31 @@ fn connector(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
 }
 
 fn line_table(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
-    let a = x.c.u16()?;
-    let b = x.c.u16()?;
-    let count = if x.version >= 10 { b } else { a };
+    let capacity = x.c.u16()?;
+    let lines = x.c.u16()?;
+    let count = match x.version {
+        10.. => lines,
+        9 => capacity,
+        _ => lines.min(capacity),
+    };
     let n = usize::from(count);
     take_items(x, n, "line table")?;
     for _ in 0..n {
         x.c.skip(48)?;
         let _ = x.c.id()?;
     }
+    if x.version <= 8 {
+        // An unused row can hold old bytes, so its last two are not read as an id.
+        x.c.skip(mul_size(u32::from(capacity - count), 50, x.limits.max_decompressed)?)?;
+    }
+    Ok(Rec::None)
+}
+
+/// A cache of the last layout of text on a path: a row count, two numbers, and rows of four
+/// numbers. None of them is needed to lay the text out again.
+fn path_text_line_info(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
+    let rows = u32::from(x.c.u16()?);
+    x.c.skip(mul_size(rows, 8, x.limits.max_decompressed)?.saturating_add(4))?;
     Ok(Rec::None)
 }
 
@@ -1509,7 +1541,7 @@ mod tests {
             let mut bytes = vec![0; size];
             bytes[stop_at..stop_at + 2].copy_from_slice(&1u16.to_be_bytes());
             let mut cursor = Cur::new(&bytes);
-            let mut ctx = Ctx { c: &mut cursor, version: 11, limits: &Limits::default(), nodes: 0, items: 0 };
+            let mut ctx = Ctx { c: &mut cursor, version: 11, limits: &Limits::default(), nodes: 0, arrow_nodes: 0, items: 0 };
             let record = read_one(&mut ctx, name).expect("MX gradient");
             let stops = match record {
                 Rec::Fill(FillRec::Radial { stops, .. } | FillRec::Linear { stops, .. }) => stops,
@@ -1521,19 +1553,157 @@ mod tests {
     }
 
     #[test]
-    fn a_tint_with_an_extended_color_id_leaves_the_next_record_aligned() {
-        for (version, tail) in [(8, 18), (9, 18), (10, 20), (11, 20)] {
-            for base in [&[0, 5][..], &[0xff, 0xff, 0xf0, 0x00]] {
-                let mut bytes = vec![0; 16];
-                bytes.extend_from_slice(base);
-                bytes.extend(std::iter::repeat_n(0, tail));
+    fn a_contour_gradient_leaves_the_next_record_aligned() {
+        for (name, version, tail) in [("ContourFill", 10, 2), ("NewContourFill", 11, 14)] {
+            for (first, c1) in [(&[0, 5][..], 5), (&[0xff, 0xff, 0xf0, 0x00], 0x1_0F00)] {
+                let mut bytes = first.to_vec();
+                bytes.extend_from_slice(&[0, 6]);
+                bytes.extend_from_slice(&[0, 0, 0x40, 0, 0, 0, 0xc0, 0]);
+                bytes.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 0]);
+                bytes.extend_from_slice(&[0, 9]);
+                bytes.extend(std::iter::repeat_n(0x5a, tail));
                 bytes.extend_from_slice(&[0, 0, 0, 7]);
                 let mut cursor = Cur::new(&bytes);
-                let mut ctx = Ctx { c: &mut cursor, version, limits: &Limits::default(), nodes: 0, items: 0 };
-                assert!(matches!(read_one(&mut ctx, "TintColor6"), Ok(Rec::Color(ColorRec::Rgb(0.0, 0.0, 0.0)))), "v{version}");
-                assert!(matches!(read_one(&mut ctx, "AttributeHolder"), Ok(Rec::Holder { parent: 0, value: 7 })), "v{version} {base:?}");
+                let mut ctx = Ctx { c: &mut cursor, version, limits: &Limits::default(), nodes: 0, arrow_nodes: 0, items: 0 };
+                match read_one(&mut ctx, name) {
+                    Ok(Rec::Fill(FillRec::Radial { c1: a, c2: 6, cx, cy, stops: 9, note: GradNote::Contour })) => {
+                        assert_eq!((a, cx, cy), (c1, 0.25, 0.75), "{name} {first:?}");
+                    }
+                    other => panic!("{name} {first:?}: {other:?}"),
+                }
+                assert!(matches!(read_one(&mut ctx, "AttributeHolder"), Ok(Rec::Holder { parent: 0, value: 7 })), "{name} {first:?}");
+                assert_eq!(cursor.remaining(), 0, "{name} {first:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_full_tint_leaves_the_next_record_aligned_in_every_version() {
+        for version in 8..=11u8 {
+            for base in [5, 0x1_0F00] {
+                let tint = crate::synth::tint6_at([0xFFFF, 0, 0], base, version);
+                let ids = if base == 5 { 0 } else { 2 };
+                assert_eq!(tint.len(), if version >= 10 { 38 } else { 36 } + ids, "v{version} {base}");
+                let read = read_then_holder("TintColor6", tint, version.into());
+                assert!(matches!(read, Rec::Color(ColorRec::Rgb(1.0, 0.0, 0.0))), "v{version} {base}: {read:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_tint_is_as_long_as_its_ink_amounts() {
+        for version in 8..=11u8 {
+            // The synthetic tint has four ink amounts, 16 bytes at its end.
+            let mut tint = crate::synth::tint6_at([0, 0xFFFF, 0], 5, version);
+            tint[1] = 2;
+            tint.truncate(tint.len() - 8);
+            let read = read_then_holder("TintColor6", tint, version.into());
+            assert!(matches!(read, Rec::Color(ColorRec::Rgb(0.0, 1.0, 0.0))), "v{version}: {read:?}");
+        }
+    }
+
+    #[test]
+    fn a_color_with_more_ink_amounts_than_the_file_is_refused() {
+        for name in ["Color6", "TintColor6"] {
+            let mut bytes = vec![0xFF, 0xFF];
+            bytes.extend([0; 64]);
+            let mut cursor = Cur::new(&bytes);
+            let mut ctx = Ctx { c: &mut cursor, version: 8, limits: &Limits::default(), nodes: 0, arrow_nodes: 0, items: 0 };
+            let error = read_one(&mut ctx, name).unwrap_err().to_string();
+            assert_eq!(error, "the FreeHand file is cut off in a record", "{name}");
+        }
+    }
+
+    /// From version 9, `Paragraph` and `MDict` store only the rows they use.
+    #[test]
+    fn room_for_more_rows_adds_no_bytes_from_version_9() {
+        for version in 9..=11 {
+            let mut para = vec![0, 3, 0, 1, 0, 0, 0, 3, 0, 4, 0, 0, 0, 9];
+            para.extend([0; 20]);
+            let Rec::Paragraph(read) = read_then_holder("Paragraph", para, version) else { panic!("v{version}") };
+            assert_eq!((read.block, read.runs), (4, vec![(0, 9)]), "v{version}");
+            read_then_holder("MDict", vec![0, 3, 0, 1, 0, 0, 0, 5, 0, 6], version);
+        }
+    }
+
+    #[test]
+    fn a_process_color_is_as_long_as_its_ink_amounts() {
+        for (version, head) in [(8, 14), (9, 14), (10, 16), (11, 16)] {
+            for inks in [0, 3, 5, 7] {
+                let mut bytes = vec![0, inks, 0, 0, 0xFF, 0xFF];
+                bytes.resize(head, 0);
+                // The first two bytes start a four-byte id when they are read as one.
+                bytes.extend(std::iter::repeat_n(0xFF, 4 * usize::from(inks)));
+                let read = read_then_holder("Color6", bytes, version);
+                assert!(matches!(read, Rec::Color(ColorRec::Rgb(1.0, 0.0, 0.0))), "v{version} {inks} inks: {read:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_dash_pattern_with_no_dashes_leaves_the_next_record_aligned() {
+        for version in 8..=11 {
+            for dashes in [&[][..], &[8.0, 4.0]] {
+                let mut bytes = vec![0, dashes.len() as u8];
+                bytes.extend([0x5A; 8]);
+                for dash in dashes {
+                    bytes.extend(((dash * 65536.0) as i32).to_be_bytes());
+                }
+                let Rec::Dashes(read) = read_then_holder("LinePat", bytes, version) else { panic!("v{version} {dashes:?}") };
+                assert_eq!(read, dashes, "v{version}");
+            }
+        }
+    }
+
+    /// Rows a version 8 record has room for and does not use are stored too, and can hold old bytes.
+    /// Each row here is `0xFF`, so a reader that takes one for a used row reads long ids.
+    #[test]
+    fn unused_rows_in_version_8_leave_the_next_record_aligned() {
+        for unused in [0, 1, 3] {
+            let rows = |head: &[u8], used: &[u8], size: usize| {
+                let mut bytes = vec![0, 1 + unused, 0, 1];
+                bytes.extend_from_slice(head);
+                bytes.extend_from_slice(used);
+                bytes.extend(std::iter::repeat_n(0xFF, size * usize::from(unused)));
+                bytes
+            };
+            let mut run = vec![0, 0, 0, 9];
+            run.extend([0; 20]);
+            let Rec::Paragraph(para) = read_then_holder("Paragraph", rows(&[0, 0, 0, 3, 0, 4], &run, 24), 8) else { panic!("{unused}") };
+            assert_eq!((para.block, para.runs), (4, vec![(0, 9)]), "{unused} unused");
+            read_then_holder("MDict", rows(&[0, 0], &[0, 5, 0, 6], 4), 8);
+            read_then_holder("LineTable", rows(&[], &[0; 50], 50), 8);
+        }
+    }
+
+    #[test]
+    fn a_version_8_record_with_more_unused_rows_than_the_file_is_refused() {
+        for name in ["Paragraph", "MDict", "LineTable"] {
+            let mut bytes = vec![0xFF, 0xFF, 0, 1];
+            bytes.extend([0; 64]);
+            let mut cursor = Cur::new(&bytes);
+            let mut ctx = Ctx { c: &mut cursor, version: 8, limits: &Limits::default(), nodes: 0, arrow_nodes: 0, items: 0 };
+            let error = read_one(&mut ctx, name).unwrap_err().to_string();
+            assert_eq!(error, "the FreeHand file is cut off in a record", "{name}");
+        }
+    }
+
+    #[test]
+    fn a_version_8_block_ends_with_numbers_that_are_not_ids() {
+        let mut bytes: Vec<u8> = (1..=11u16).flat_map(u16::to_be_bytes).collect();
+        bytes.extend([0xFF; 16]);
+        assert!(matches!(read_then_holder("Block", bytes, 8), Rec::Block { layers: 6 }));
+    }
+
+    /// Reads `bytes` as one record, then checks that the record stored after it is read whole.
+    fn read_then_holder(name: &str, mut bytes: Vec<u8>, version: u16) -> Rec {
+        bytes.extend_from_slice(&[0, 0, 0, 7]);
+        let mut cursor = Cur::new(&bytes);
+        let mut ctx = Ctx { c: &mut cursor, version, limits: &Limits::default(), nodes: 0, arrow_nodes: 0, items: 0 };
+        let read = read_one(&mut ctx, name).unwrap_or_else(|e| panic!("{name} v{version}: {e}"));
+        assert!(matches!(read_one(&mut ctx, "AttributeHolder"), Ok(Rec::Holder { parent: 0, value: 7 })), "after {name} v{version}");
+        assert_eq!(cursor.remaining(), 0, "after {name} v{version}");
+        read
     }
 
     #[test]
@@ -1543,36 +1713,96 @@ mod tests {
         bytes.extend_from_slice(&[0xff, 0xff, 0xf0, 0x00]);
         bytes.extend_from_slice(&[0, 0, 0, 7]);
         let mut cursor = Cur::new(&bytes);
-        let mut ctx = Ctx { c: &mut cursor, version: 11, limits: &Limits::default(), nodes: 0, items: 0 };
+        let mut ctx = Ctx { c: &mut cursor, version: 11, limits: &Limits::default(), nodes: 0, arrow_nodes: 0, items: 0 };
         assert!(matches!(custom(&mut ctx), Ok(Rec::Fill(FillRec::Custom { color: 0x1_0F00, width: None }))));
         assert!(matches!(read_one(&mut ctx, "AttributeHolder"), Ok(Rec::Holder { parent: 0, value: 7 })));
     }
 
     #[test]
-    fn a_blend_of_groups_with_extended_ids_leaves_the_next_record_aligned() {
-        for (parent, lists) in [(5, [6, 7, 8]), (0x1_0F00, [0x1_0F01, 7, 0x1_0F02])] {
-            for paths in [0, 1, 102] {
-                let mut bytes = crate::synth::multi_blend(parent, lists, paths);
-                bytes.extend_from_slice(&[0, 0, 0, 7]);
-                let mut cursor = Cur::new(&bytes);
-                let mut ctx = Ctx { c: &mut cursor, version: 9, limits: &Limits::default(), nodes: 0, items: 0 };
-                let Ok(Rec::Blend { lists: read }) = read_one(&mut ctx, "MultiBlend") else { panic!("{parent} {paths}") };
-                assert_eq!(read, lists, "{parent} {paths}");
-                assert!(matches!(read_one(&mut ctx, "AttributeHolder"), Ok(Rec::Holder { parent: 0, value: 7 })), "{parent} {paths}");
+    fn an_attribute_list_leaves_the_next_record_aligned_in_every_version() {
+        // Two pairs in a list with room for two, two in a list with room for three, and none.
+        let full = [0, 2, 0, 2, 0, 2, 0, 5, 0, 6, 0, 1, 0, 7, 0, 2, 0, 9];
+        let spare = [0, 3, 0, 2, 0, 3, 0, 5, 0, 6, 0, 1, 0, 7, 0, 2, 0, 9];
+        let empty = [0, 0, 0, 0, 0, 0, 0, 5, 0, 6];
+        let two = [(1, 7), (2, 9)];
+        for name in ["ElemPropLst", "StylePropLst"] {
+            for version in 8..=11 {
+                for (record, unused, expected) in [(&full[..], 0, &two[..]), (&spare[..], 4, &two[..]), (&empty[..], 0, &[][..])] {
+                    let mut bytes = record.to_vec();
+                    if version == 8 {
+                        // Not zero, so a reader that takes it for a record is caught.
+                        bytes.extend(std::iter::repeat_n(0x5A, unused));
+                    }
+                    bytes.extend_from_slice(&[0, 0, 0, 7]);
+                    let mut cursor = Cur::new(&bytes);
+                    let mut ctx = Ctx { c: &mut cursor, version, limits: &Limits::default(), nodes: 0, arrow_nodes: 0, items: 0 };
+                    let Ok(Rec::Pairs { parent: 5, pairs }) = read_one(&mut ctx, name) else { panic!("{name} v{version} {record:?}") };
+                    assert_eq!(pairs, expected, "{name} v{version}");
+                    assert!(matches!(read_one(&mut ctx, "AttributeHolder"), Ok(Rec::Holder { parent: 0, value: 7 })), "{name} v{version} {record:?}");
+                }
             }
         }
     }
 
     #[test]
-    fn path_text_line_info_leaves_the_next_record_readable() {
-        for version in 9..=11 {
-            let mut bytes = vec![0; 46];
-            bytes.extend_from_slice(&[0, 0, 0, 7]);
-            let mut cursor = Cur::new(&bytes);
-            let mut ctx = Ctx { c: &mut cursor, version, limits: &Limits::default(), nodes: 0, items: 0 };
-            assert!(matches!(read_one(&mut ctx, "PathTextLineInfo"), Ok(Rec::None)), "v{version}");
-            assert!(matches!(read_one(&mut ctx, "AttributeHolder"), Ok(Rec::Holder { parent: 0, value: 7 })), "v{version}");
+    fn a_version_8_attribute_list_with_more_room_than_the_file_is_refused() {
+        let mut cursor = Cur::new(&[0xff, 0xff, 0, 1, 0xff, 0xff, 0, 5, 0, 6, 0, 1, 0, 7]);
+        let mut ctx = Ctx { c: &mut cursor, version: 8, limits: &Limits::default(), nodes: 0, arrow_nodes: 0, items: 0 };
+        let error = read_one(&mut ctx, "ElemPropLst").unwrap_err().to_string();
+        assert_eq!(error, "the FreeHand file is cut off in a record");
+    }
+
+    #[test]
+    fn a_blend_with_extended_ids_leaves_the_next_record_aligned() {
+        for (parent, lists) in [(5, [6, 7, 8]), (0x1_0F00, [0x1_0F01, 7, 0x1_0F02])] {
+            for paths in [None, Some(0), Some(1), Some(102)] {
+                let name = if paths.is_some() { "MultiBlend" } else { "NewBlend" };
+                let mut bytes = crate::synth::blend(parent, lists, paths, (3, [25.0, 75.0]));
+                bytes.extend_from_slice(&[0, 0, 0, 7]);
+                let mut cursor = Cur::new(&bytes);
+                let mut ctx = Ctx { c: &mut cursor, version: 9, limits: &Limits::default(), nodes: 0, arrow_nodes: 0, items: 0 };
+                let Ok(Rec::Blend { lists: read, steps }) = read_one(&mut ctx, name) else { panic!("{parent} {paths:?}") };
+                assert_eq!((read, steps), (lists, Some(3)), "{parent} {paths:?}");
+                assert!(matches!(read_one(&mut ctx, "AttributeHolder"), Ok(Rec::Holder { parent: 0, value: 7 })), "{parent} {paths:?}");
+            }
         }
+    }
+
+    #[test]
+    fn a_blend_has_a_step_count_only_when_its_steps_are_evenly_spaced() {
+        for (steps, range, expected) in [
+            // The percentages of 13 steps as FreeHand writes them, a little more than a fourteenth.
+            (13, [f64::from(0x0007_2495) / 65536.0, f64::from(0x005C_DB6B) / 65536.0], Some(13)),
+            (1, [50.0, 50.0], Some(1)),
+            (1000, [100.0 / 1001.0, 100_000.0 / 1001.0], Some(1000)),
+            // The range starts late, ends early, or belongs to another number of steps.
+            (3, [40.0, 75.0], None),
+            (3, [25.0, 60.0], None),
+            (4, [25.0, 75.0], None),
+            // More steps than a live blend takes, or none.
+            (1001, [100.0 / 1002.0, 100_100.0 / 1002.0], None),
+            (0, [100.0, 0.0], None),
+            (u32::MAX, [0.0, 100.0], None),
+        ] {
+            let bytes = crate::synth::blend(5, [6, 7, 8], None, (steps, range));
+            let mut cursor = Cur::new(&bytes);
+            let mut ctx = Ctx { c: &mut cursor, version: 9, limits: &Limits::default(), nodes: 0, arrow_nodes: 0, items: 0 };
+            let Ok(Rec::Blend { steps: read, .. }) = read_one(&mut ctx, "NewBlend") else { panic!("{steps} {range:?}") };
+            assert_eq!(read, expected, "{steps} {range:?}");
+        }
+    }
+
+    #[test]
+    fn path_text_line_info_leaves_the_next_record_readable() {
+        for version in 8..=11 {
+            for rows in [0, 2, 5] {
+                assert!(matches!(read_then_holder("PathTextLineInfo", crate::synth::path_text_line_info(rows), version), Rec::None));
+            }
+        }
+        let mut cursor = Cur::new(&[0xFF, 0xFF, 0, 2, 0, 5, 0, 0]);
+        let mut ctx = Ctx { c: &mut cursor, version: 8, limits: &Limits::default(), nodes: 0, arrow_nodes: 0, items: 0 };
+        let error = read_one(&mut ctx, "PathTextLineInfo").unwrap_err().to_string();
+        assert_eq!(error, "the FreeHand file is cut off in a record", "more rows than the file");
     }
 
     #[test]
@@ -1585,7 +1815,7 @@ mod tests {
             bytes.extend_from_slice(&[0; 5]);
             bytes.extend_from_slice(&[0, 0, 0, 7]);
             let mut cursor = Cur::new(&bytes);
-            let mut ctx = Ctx { c: &mut cursor, version: 10, limits: &Limits::default(), nodes: 0, items: 0 };
+            let mut ctx = Ctx { c: &mut cursor, version: 10, limits: &Limits::default(), nodes: 0, arrow_nodes: 0, items: 0 };
             assert!(matches!(read_one(&mut ctx, "Block"), Ok(Rec::Block { layers: 6 })), "{first:?}");
             assert!(matches!(read_one(&mut ctx, "AttributeHolder"), Ok(Rec::Holder { parent: 0, value: 7 })), "{first:?}");
         }
@@ -1594,15 +1824,16 @@ mod tests {
     #[test]
     fn a_record_of_unknown_size_names_its_content() {
         for (name, version, content) in [
-            ("PathTextLineInfo", 8, "text on a path"),
             ("TextEffs", 11, "text effects"),
             ("ContourFill", 9, "a contour gradient"),
+            ("ContourFill", 11, "a contour gradient"),
             ("NewContourFill", 9, "a contour gradient"),
+            ("NewContourFill", 10, "a contour gradient"),
             ("Other", 11, "a record whose size is not known"),
         ] {
             let bytes = [0; 128];
             let mut cursor = Cur::new(&bytes);
-            let mut ctx = Ctx { c: &mut cursor, version, limits: &Limits::default(), nodes: 0, items: 0 };
+            let mut ctx = Ctx { c: &mut cursor, version, limits: &Limits::default(), nodes: 0, arrow_nodes: 0, items: 0 };
             let error = read_one(&mut ctx, name).unwrap_err().to_string();
             assert!(error.starts_with(&format!("the FreeHand file has {content}")), "{name}: {error}");
         }
@@ -1614,7 +1845,7 @@ mod tests {
             let mut bytes = vec![0, blocks, 0, 0, 0, 8];
             bytes.extend([7; 12]);
             let mut cursor = Cur::new(&bytes);
-            let mut ctx = Ctx { c: &mut cursor, version: 8, limits: &Limits::default(), nodes: 0, items: 0 };
+            let mut ctx = Ctx { c: &mut cursor, version: 8, limits: &Limits::default(), nodes: 0, arrow_nodes: 0, items: 0 };
             match read_one(&mut ctx, "Data") {
                 Ok(Rec::Data(piece)) => assert!(blocks >= 2 && piece.bytes() == [7; 8], "{blocks} blocks"),
                 Ok(other) => panic!("{blocks} blocks: {other:?}"),
@@ -1640,7 +1871,7 @@ mod tests {
         for max_string in [2, 8] {
             let limits = Limits { max_string, ..Limits::default() };
             let mut cursor = Cur::new(&bytes);
-            let mut ctx = Ctx { c: &mut cursor, version: 11, limits: &limits, nodes: 0, items: 0 };
+            let mut ctx = Ctx { c: &mut cursor, version: 11, limits: &limits, nodes: 0, arrow_nodes: 0, items: 0 };
             if max_string < 8 {
                 assert!(text_blok(&mut ctx).is_err());
             } else {

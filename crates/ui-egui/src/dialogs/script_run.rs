@@ -352,6 +352,8 @@ impl StackDialog for ScriptNotice {
         Some(fields)
     }
 
+    super::batch::sets_all_or_none!(value, answer);
+
     fn set_json_field(&mut self, _: &egui::Context, field: &str, value: Value) -> Result<(), String> {
         match field {
             "value" if self.kind == "prompt" => {
@@ -499,6 +501,8 @@ impl StackDialog for ScriptFiles {
         }))
     }
 
+    super::batch::sets_all_or_none!(answer);
+
     fn set_json_field(&mut self, _: &egui::Context, field: &str, value: Value) -> Result<(), String> {
         if field != "answer" {
             return Err(FieldRefusal::Unknown.message(field));
@@ -559,16 +563,13 @@ pub(crate) fn can_ask(app: &VectorcraftApp) -> bool {
 }
 
 /// Opens `dialog` over the script's ScriptUI dialog when that is the top dialog, so the ScriptUI
-/// dialog keeps its queued events and typed text under it; otherwise over nothing.
-fn open_over_window<D: StackDialog>(app: &VectorcraftApp, dialog: D) {
+/// dialog keeps its queued events and typed text under it; otherwise over nothing. → its id, or
+/// `None` without a window.
+pub(crate) fn open_over_window<D: StackDialog>(app: &VectorcraftApp, dialog: D) -> Option<DialogId> {
     with_host(app, |host, _| match host.get::<ScriptWindow>().map(StackDialog::id).filter(|id| host.stack().is_top(*id)) {
-        Some(parent) => {
-            host.open_child(dialog, parent);
-        }
-        None => {
-            host.open(dialog);
-        }
-    });
+        Some(parent) => host.open_child(dialog, parent),
+        None => host.open(dialog),
+    })
 }
 
 /// Closes the open `D` the run no longer waits at, and drops its result: only answers the person
@@ -1062,21 +1063,55 @@ pub(crate) const PRINT_ENABLE_DELAY_SECS: f64 = 1.0;
 
 /// Opens the question before the jobs a script prepared for a printer are sent, once the run has
 /// ended, no question or popup is open and nothing is being typed: while a text field or text on the
-/// canvas has the keyboard it waits, and a later poll opens it. A script's palettes stay open beside
-/// the question.
+/// canvas has the keyboard it waits, and a later poll opens it, or [`ask_print_over_text`]. A script's
+/// palettes stay open beside the question.
 pub(crate) fn ask_print(app: &mut VectorcraftApp) {
+    // A hidden window draws no pass, and its canvas takes no keys.
+    let hidden = app.ui_ctx.as_ref().is_some_and(|ctx| app.viewport_hidden(ctx));
+    if !app.session.tool_wants_text() || (hidden && app.session.script_left_text()) {
+        open_print_question(app);
+    }
+}
+
+/// [`ask_print`] while the tool edits text as the run left it, which is not being typed. The app calls
+/// this at the end of a pass: the text has taken the pass's keys and clicks by then, in a floating
+/// document window too, and text they changed is being typed. After a pass with keys or clicks the next
+/// one asks, so that a popup a click opened blocks the question. While a pointer button is held none asks.
+pub(crate) fn ask_print_over_text(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    use egui::Event;
+    if !app.session.tool_wants_text() || !app.session.script_left_text() || !app.session.script_prints_waiting() {
+        return;
+    }
+    let used = |e: &Event| {
+        matches!(e, Event::Copy | Event::Cut | Event::Paste(_) | Event::Text(_) | Event::Key { .. } | Event::PointerButton { .. } | Event::Ime(_))
+    };
+    if ctx.input(|i| i.events.iter().any(used)) {
+        ctx.request_repaint();
+        return;
+    }
+    // A press goes on until its button is released, so that the click ends where it began. The release
+    // is a click that the next pass comes after.
+    if ctx.input(|i| i.pointer.any_down()) {
+        return;
+    }
+    open_print_question(app);
+}
+
+fn open_print_question(app: &mut VectorcraftApp) {
     // Between two queued runs, the jobs the ended run prepared are asked about before the next starts.
     let between_runs = app.session.script_name().is_none();
     let blocked = app.asking_dialog_open() || with_host(app, |host, _| other_than_palettes(host)).unwrap_or(false);
     if (app.session.script_running() && !between_runs) || !app.session.script_prints_waiting() || blocked {
         return;
     }
-    let typing = app.ui_ctx.as_ref().is_some_and(egui::Context::text_edit_focused) || app.session.tool_wants_text();
-    if typing {
+    if app.ui_ctx.as_ref().is_some_and(egui::Context::text_edit_focused) {
         return;
     }
     let dialog = ScriptPrint::new(app.session.script_prints());
-    with_host(app, |host, _| host.open(dialog));
+    with_host(app, |host, ctx| {
+        host.open(dialog);
+        ctx.request_repaint();
+    });
 }
 
 /// One job as the print question lists it.
@@ -1173,6 +1208,8 @@ impl StackDialog for ScriptPrint {
         Some(json!({ "jobs": jobs, "answer": self.answer }))
     }
 
+    super::batch::sets_all_or_none!(answer);
+
     fn set_json_field(&mut self, _: &egui::Context, field: &str, value: Value) -> Result<(), String> {
         if field != "answer" {
             return Err(FieldRefusal::Unknown.message(field));
@@ -1220,11 +1257,11 @@ mod tests {
     use vectorcraft_engine::script::DialogKind;
     use vectorcraft_engine::script::dom::preferences::WARNING_OFF_QUESTION;
 
-    #[test]
-    fn automation_answers_yes_by_the_confirm_origin_not_its_text() {
-        let d = ScriptDialog {
+    /// A script's confirm that asks `message`.
+    fn confirm(message: &str) -> ScriptDialog {
+        ScriptDialog {
             kind: DialogKind::Confirm,
-            message: WARNING_OFF_QUESTION.into(),
+            message: message.into(),
             title: None,
             error_icon: false,
             no_as_default: true,
@@ -1233,7 +1270,31 @@ mod tests {
             cmyk_document: false,
             profiles: (None, None),
             picker_document: None,
-        };
+        }
+    }
+
+    /// A refused batch leaves each of the script dialogs without an answer.
+    #[test]
+    fn a_refused_batch_leaves_no_answer() {
+        let batch = |answer: &str| [("answer", json!(answer)), ("noSuchField", json!(1))];
+        let mut notice = ScriptNotice::new(&confirm("Continue?"), false);
+        crate::dialogs::batch::refused(&mut notice, &batch("yes"));
+        assert_eq!(notice.answer, None);
+
+        let picker =
+            ScriptPicker { kind: PickerKind::Open, prompt: String::new(), multiple: false, start: None, filters: Vec::new(), can_always: false };
+        let mut files = ScriptFiles::new(picker);
+        crate::dialogs::batch::refused(&mut files, &batch("deny"));
+        assert_eq!(files.answer, None);
+
+        let mut print = ScriptPrint::new(&[]);
+        crate::dialogs::batch::refused(&mut print, &batch("cancel"));
+        assert_eq!(print.answer, None);
+    }
+
+    #[test]
+    fn automation_answers_yes_by_the_confirm_origin_not_its_text() {
+        let d = confirm(WARNING_OFF_QUESTION);
         let ctx = egui::Context::default();
         // A script's own confirm with the same text takes Yes.
         let mut script = ScriptNotice::new(&d, false);

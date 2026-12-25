@@ -349,6 +349,7 @@ pub const CONTEXT_LABELS: &[&str] = &[
     "Ignore All",
     "Add to Dictionary",
     "No Suggestions",
+    "Add to Library",
     "Isolate Selected Group",
     "Isolate Selected Path",
     "Exit Isolation Mode",

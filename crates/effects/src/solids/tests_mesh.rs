@@ -51,7 +51,7 @@ fn the_meshes_of_one_object_share_one_triangle_budget() {
     assert!(keep_mesh(&mut out, &mut total, meshes[1].clone(), first).is_err());
     assert_eq!(out.len(), 1);
     // Building past the budget stops with an error instead of holding every mesh.
-    let shapes = [Profile { path: profile(&n).unwrap().0, rule: FillRule::NonZero, items: solid_paints(&n), opacity: 1.0, scopes: vec![] }];
+    let shapes = [Profile::new(profile(&n).unwrap().0, FillRule::NonZero, solid_paints(&n))];
     let Some(effect) = n.appearance.effects.first() else { panic!("no effect") };
     let mut total = 0;
     assert!(meshes_for(None, effect, &shapes, &mut total, MAX_MESH_TRIANGLES, false).is_ok());
@@ -65,12 +65,31 @@ fn the_solids_after_a_mesh_past_the_budget_are_not_built() {
     let mut n = square_node(1, 100.0);
     n.appearance.effects.push(fx(EXTRUDE, json!({})));
     let first = three_d_meshes(&n).unwrap()[0].mesh.triangles.len();
-    let shapes = [Profile { path: profile(&n).unwrap().0, rule: FillRule::NonZero, items: solid_paints(&n), opacity: 1.0, scopes: vec![] }];
+    let shapes = [Profile::new(profile(&n).unwrap().0, FillRule::NonZero, solid_paints(&n))];
     let Some(effect) = n.appearance.effects.first() else { panic!("no effect") };
     let mut total = MAX_MESH_TRIANGLES - first + 1;
     SOLIDS_BUILT.with(|b| b.set(0));
     assert!(meshes_for(None, effect, &shapes, &mut total, MAX_MESH_TRIANGLES, false).is_err_and(|e| e.contains("too complex")));
     assert_eq!(SOLIDS_BUILT.with(std::cell::Cell::get), 1, "the stroke's solid is never built");
+}
+
+/// A canceled export builds no more solids; drawing does not look at the cancel.
+#[test]
+fn a_canceled_export_builds_no_more_solids() {
+    let mut n = square_node(1, 100.0);
+    n.appearance.effects.push(fx(EXTRUDE, json!({})));
+    let shapes = [Profile::new(profile(&n).unwrap().0, FillRule::NonZero, solid_paints(&n))];
+    let Some(effect) = n.appearance.effects.first() else { panic!("no effect") };
+    let token = cancel::CancelToken::new();
+    token.cancel();
+    cancel::scope(&token, None, || {
+        SOLIDS_BUILT.with(|b| b.set(0));
+        assert_eq!(three_d_meshes_of_in(None, [&n]).unwrap_err(), "cancelled");
+        assert_eq!(SOLIDS_BUILT.with(std::cell::Cell::get), 0, "not one solid of a new object");
+        assert_eq!(meshes_for(None, effect, &shapes, &mut 0, MAX_MESH_TRIANGLES, false).unwrap_err(), "cancelled");
+        assert_eq!(SOLIDS_BUILT.with(std::cell::Cell::get), 1, "the stroke's solid is never built");
+        assert_eq!(meshes_for(None, effect, &shapes, &mut 0, MAX_MESH_TRIANGLES, true).unwrap().len(), 2);
+    });
 }
 
 #[test]
@@ -321,10 +340,7 @@ fn star_node(id: u64, x: f64) -> Node {
 
 /// The shapes `meshes_for` builds from: one node's, or each of several.
 fn shapes_of(nodes: &[&Node]) -> Vec<Profile> {
-    nodes
-        .iter()
-        .map(|n| Profile { path: profile(n).unwrap().0, rule: FillRule::NonZero, items: solid_paints(n), opacity: 1.0, scopes: vec![] })
-        .collect()
+    nodes.iter().map(|n| Profile::new(profile(n).unwrap().0, FillRule::NonZero, solid_paints(n))).collect()
 }
 
 /// Building each Extrude & Bevel and Inflate solid once exports the same meshes, to the bit, as

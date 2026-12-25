@@ -17,8 +17,10 @@
 ## Current workspace requirements (2026-12-22)
 
 The workspace manifest specifies Rust 1.100 and edition 2024.
-[`rust-toolchain.toml`](../rust-toolchain.toml) selects Rust 1.101.0
-with rustfmt, Clippy and the WebAssembly target.
+[`rust-toolchain.toml`](../rust-toolchain.toml) selects the stable
+channel with rustfmt, Clippy and the WebAssembly target. rustup does not update an
+installed stable by itself: run `rustup update stable` after a Rust release, so that
+your build and lints match the CI gate, which installs the newest stable in each run.
 [`Cargo.toml`](../Cargo.toml) declares egui and eframe 0.37 and the
 shared library and UI dependency revisions. The committed
 [`Cargo.lock`](../Cargo.lock) records the resolved dependency set.
@@ -231,11 +233,11 @@ CRAFT_FONTS_DIR="$PWD/../craft-fonts" cargo xtask ci   # also runs the Japanese-
   language's at once and the others the first time text needs them.
 - Document tab titles: desktop builds also embed the Noto Sans Condensed SemiBold row of the
   checkout's opt-in `fonts/latin-manifest.txt` (`Embed::tab_face` in `crates/text/build.rs`).
-  By default, standard-size document tab titles use this face, scaled to the x-height of the
+  By default, document tab titles use this face, scaled to the x-height of the
   semibold face. The document font list omits the condensed face. Without `CRAFT_FONTS_DIR`, on the web, or
   with a checkout that lacks the row (a build warning), these titles use the semibold face.
   Preferences › User Interface › Document Tabs › Regular-Width Tab Titles (`regularWidthTabTitles`, off by default)
-  draws standard-size tab titles in the semibold face instead. Builds without the condensed face hide the row.
+  draws document tab titles in the semibold face instead. Builds without the condensed face hide the row.
   `prefs.set` still stores the value without changing tab titles.
 - Tests that need Japanese or Georgian glyphs skip with a message when built without craft-fonts. The FreeBSD
   CI job and every release job (`release.yml`) check craft-fonts out at a pinned commit; release
@@ -537,6 +539,10 @@ Most commands refuse a parameter that their params text does not list. The comma
 
 The rule reads the text the way the engine does, and the keys written in the `json!` of an `execute` or a `preview` that has to succeed: one followed by `unwrap()`, `expect(…)`, `?` or an `unwrap_or_else` that panics. When a function gives the error to its caller, with a `?`, with a `return` or as its value, also from a branch of an `if` or a `match`, the rule follows the calls to the one in the test. It follows an id and parameters through a function or a closure of the file, such as `run(&mut s, "paint.setStroke", json!({…}))`. It does not report a call that the test expects to be refused, a `replay`, a key that another command of the same function takes, parameters held in a local, or a command whose text leaves its keys open. It reads one file at a time: it reports a key in a function that gives the error to its caller with a `?` and that only other files call, even when a test there expects the refusal. Functions that call each other count as called by other files when nothing else in the file calls them. To give such a key on purpose, write `// test-lint: allow unlisted-param <reason>` on the line above it.
 
+`cargo xtask command-params`, a step of `cargo xtask ci`, checks the whole workspace, because an edit of a params text can break a test that the change does not touch. It fails on each hit of `unlisted-param`, and on each parameter that the code of a command reads and its text does not list. `Session::execute` refuses such a parameter, or for a command in `UNCHECKED` the text hides it. Only the `{…}` at the start of the text, and one that follows it after `or` or `|`, lists parameters: a key that the prose after it describes is refused too. The step reads a text with the engine's own code (`crates/engine/src/cmd/params/text.rs`).
+
+The step follows the second parameter of the function or closure that runs a command, `p`, into the engine's functions that take it as `p` or `&p`, and reports `p.get("key")`, `p.contains_key("key")` and `p["key"]`, also with the key in a constant or given to a function (`bool_or(p, "key", false)`). It does not report a read that a command which lists the key reaches too, or that other code can reach: a function that the engine also calls with a value of its own, or that it passes as a value. It does not follow a method (`self.apply(p)`), and it leaves out a read that code leaves to saved steps (`if s.replaying() { … }`, or after `if !s.replaying() { return … }`), because saved steps can hold keys that `execute` refuses.
+
 ### Waits and memory bounds
 
 The lint also fails on a hit of these three rules:
@@ -550,6 +556,28 @@ The lint also fails on a hit of these three rules:
 A test can hold a part of the background work with a gate, such as `let gate = store.gated();` for the next font download. If it then waits for all of that work with `app.font_downloads.join()` before `gate.go_on()`, its thread waits for a thread that waits for the test. The test hangs, or goes on when a time limit in the gate runs out. When the held work starts in one of several frames, that happens only on some runs. The lint also fails on a hit of `held-wait`, which reports such a wait. Let the held work go on first, or wait only for the part that is not held: `app.font_downloads.join_list()` waits for the font list and not for a download.
 
 The rule knows the gates listed in `GATES` of `xtask/src/test_lint/held_wait.rs`, each with the call that waits for its work: `gated()` with `join()`, `HeldLoad::new` with `finish_plugin_loads()`, `Gate::close` with `wait_link_scan()` and `shut_gate()` with `settle()`. Add a new gate there. It does not report a wait in a function that the test calls, a wait in a closure, a wait after the test passes the gate or a clone of it to other code, or a wait after the block that has the gate. It cannot tell when the held work starts, or which session does it: move a wait that comes before the held work above the `let`, and write `// test-lint: allow held-wait <reason>` above a wait of another session.
+
+### Comparisons that a test does not hold
+
+A save in place compares the document's file on a thread. In a UI test, `app.saves.hold_answers = true` keeps the thread's answer to the next save or pick until the test calls `wait_for_checks`. With `app.saves.hold_answers = false`, the thread can answer before the test reads `io::save::checking(&app, uid)`, so a test that asserts that the comparison is still pending fails on some runs. The lint also fails on a hit of `unheld-answer`, which reports such an assertion. Set `hold_answers = true` before each save or pick whose comparison has to stay pending, and call `wait_for_checks` after the assertion.
+
+The rule reads the block that turns `hold_answers` off, up to the next assignment of it or the next `wait_for_checks` or `wait_for_answers`, and only the reads that come after another call there. It does not report a read that has to be false, as in `assert!(!pending)`, a test that never sets `hold_answers`, or a block that sets it to another value earlier. When the comparison cannot answer early for another reason, write `// test-lint: allow unheld-answer <reason>` on the line above the read.
+
+### Refusals in a loop over commands
+
+A test can run several commands from a list, each with parameters that work, and check in the same loop that all of them refuse a bad value. `assert!(s.execute(cmd, &json!({"patterns": "no"})).is_err())` does not check that when one of the commands also needs a `width`: the command is refused because the width is missing, and the check passes even when the command ignores `patterns`. The lint also fails on a hit of `bare-refusal`, which reports a refusal whose `json!` has a parameter that no row of the list has and lacks one that a row has. Clone the parameters of the row and change only the one that has to be refused:
+
+```rust
+let mut bad = p.clone();
+bad["patterns"] = json!("no");
+assert!(s.execute(cmd, &bad).is_err(), "{cmd}");
+```
+
+The rule reads lists written in the test whose rows give the command's id and its parameters, and refusals that the test or a function of the file checks only with `assert!(….is_err())`. It does not report a test that reads the error with `unwrap_err()`, a call that also takes the parameters of the row, a function that adds the bad parameter to others or changes the parameters it gets before it runs the command, or a `json!` that has only parameters of the rows, which can be there to check a missing one. When every command of the list works without parameters, write `// test-lint: allow bare-refusal <reason>` on the line above the refusal.
+
+### Controls a test finds by name
+
+egui keeps the nodes of an accessibility tree in a hash map and lists them in the order of the map. When a dialog and the panel under it both have a control named `Continue`, `nodes.iter().rfind(|(_, n)| n.label() == Some("Continue"))` finds either of them, and not always the one drawn last. The lint also fails on a hit of `last-by-name`, which reports a `rfind`, `rposition`, `last()`, `next_back()`, `pop()`, or a `rev()` before a `find`, that takes a control by its label from the nodes, from a local with a list of them, or from a function of the file that lists them. Look for the control among the nodes inside the dialog, or keep the controls of the name in a local and assert that there is one: `assert_eq!(found.len(), 1)`. The rule does not report a pick by place or size, such as a `max_by`, a list that the test or the function sorts, a function that goes from one control to its `children()`, or a `find` from the front. Write `// test-lint: allow last-by-name <reason>` on the line above the call when it does not matter which control the test takes.
 
 ### Values, messages and frames a test loses
 
@@ -589,6 +617,16 @@ The rule does not report an object that has no fill either, because a symbol ins
 
 The rule does not report a closure that reads the appearance, the id or the name of the object, that reads a field of the path or passes the object or its path to a function, that takes other objects than paths too, that takes only clipping paths, that has a `match`, an `else`, a `return` or a `!`, or that only counts paths. When a path without paint is the point of the test, write `// test-lint: allow unpainted-bounds <reason>` above the `walk`.
 
+### Limits and counters of one thread
+
+A `thread_local!` value such as `TEST_MAX_OBJECTS` holds only on the thread of the test. `import_with_report` reads the file inside `with_deep_stack`, on another thread, where the limit still has its usual value and a counter of the test stays 0. The lint also fails on a hit of `thread-limit`, which reports a call between the line that sets such a value and the line that restores it, or between two reads of a counter, when the call goes to another thread: `with_deep_stack`, the `with_stack` of `crates/testkit`, a function of the crate that calls `with_deep_stack` or only returns what such a function returns, or a helper of the test's file that calls one of these. The body of a closure or a nested function counts where it runs. Call the function that does the same work on the thread that asks, such as `crate::import::read`. A limit can also be set inside the closure that the other thread runs, and a counter can be set to 0 and read inside it, with the closure returning the count.
+
+The rule reads the values that a `thread_local!` in test code declares. The line that restores one sets it to the value from before, to `None`, or to a constant that its declaration names (`Cell::new(MAX_OBJECTS)`); any other constant is a limit of the test, and so is a value worked out from the one before (`N.get() - 1`). A `use` that names the function of a call decides which function it is. The rule does not report a function in another folder of the crate than the value, such as a call of `src/import` with a counter of `src/export`, or a function that calls `with_deep_stack` in a loop and does a part of the work on the thread that asks. It does not follow the helpers of other test files, methods, a value that a guard object sets, or a thread that the code under test starts with `std::thread`. When the thread of the call does not matter to the test, write `// test-lint: allow thread-limit <reason>` above the call.
+
+### Guides a tool draws
+
+`tool.snap.guides()` is what the snapping of a tool keeps, and `tool.overlays(&cx)` is what the canvas shows, which can leave a guide out or move it. The lint also fails on a hit of `private-guides`, which reports a test that reads `….snap.guides()`, itself or through a test function of the file, and calls `overlays` neither itself nor through one; a nested function or a closure that nothing uses does not count, and neither does a function of the same name in another module. Compare the labels, the lines and their places in what `overlays(&cx)` returns. The rule does not report the tests of the snapping itself, where no tool holds the `snap`. When the list is the point of the test, write `// test-lint: allow private-guides <reason>` above the call that the lint names.
+
 ### Objects a test looks up by id
 
 A new document counts ids from 2, and `Document::insert` does not raise the count to the id of the object it takes. `bake_document` and `bake` give the art they make the next ids, so `out.node(NodeId(900))` can be a piece of another object once there is enough art. The lint also fails on a hit of `written-id`, which reports two lookups:
@@ -609,6 +647,15 @@ A new document has the default swatches of `base_swatches` in `crates/color/src/
 `vectorcraft_brush::defaults()[0]` is "3 pt. Round" until someone adds a brush in front of it. The test then runs on a brush of another type, and `if let BrushKind::Calligraphic(c) = &mut lib[0].kind` skips its edit without a message. The lint also fails on a hit of `default-brush`, which reports a test that takes a brush by its position (`[0]`, `first()`, `last()`, `remove(0)`, `iter().next()`) from `defaults()` or from the `library(&d)` of a new document. It also reports an `if let` without an `else` on the `kind` of such an entry of any document's library. Look the brush up by its name, `vectorcraft_brush::find(&d, "3 pt. Round").unwrap()`, or by its kind.
 
 The rule does not report an assertion about the name of the entry, a list that the test has changed, or an entry that it has replaced. Apart from such an `if let`, it also leaves out the library of a document that it cannot follow to `Document::new` or in which the test has stored brushes. To exempt a line, write `// test-lint: allow default-brush <reason>` on it or on the line above.
+
+### Searches repeated in a loop
+
+Two rules read the code that ships instead of the tests. They report loops whose time grows with the square of what a file holds: a file with twice as many names or characters takes four times as long to open.
+
+- `name-scan-in-loop` reports a loop that searches a list by `name`, `key` or `family` and adds to the same list, such as `if !sheet.rows.iter().any(|r| r.name == name) { sheet.rows.push(…) }`. Keep the names in a `HashSet`, or their places in a `HashMap`, and fill it before the loop. The rule does not report a list whose length the loop compares with a constant (`kept.len() >= SavedView::MAX`), a loop over an array or a constant, or a loop that ends when it has added an entry.
+- `paired-search` reports a loop that cuts a text from its start and searches the rest of it twice on each pass, with `find`, `position` or `split_once`, when it compares the two results. In a text with many `;` and a `{` only at its end, `s.find('{')` reads the whole rest for each `;`. Search once for whichever comes first (`s.find(['{', ';'])`, or `find_any` in `crates/svg/src/import/scan.rs`). A second search that goes only up to the first result (`s[..open].find(';')`) is not reported, but it does not help such a text: `s.find('{')` still reads the whole rest on each pass. The rule does not report a text that each pass gets anew, such as a line of `text.lines()`.
+
+Neither rule reads code that only test builds have, and neither follows a search into a function that the loop calls. When something keeps the list or the text short, write `// test-lint: allow <rule> <reason>` with the limit on the line above the search.
 
 ## Tests
 
@@ -666,6 +713,10 @@ in the code:
 | `v.last().unwrap()`, `v.pop().unwrap()` | `if let Some(l) = v.last_mut()`, `let Some((last, rest)) = v.split_last() else { … }` |
 | `panic!`, `unreachable!()` in a match arm | return an error (`EngineError::Other`, `bad(C, "…")`) or a sensible default |
 | `todo!`, `unimplemented!` | don't merge unfinished paths; return an error that says what isn't supported |
+| `while x < end { x += step }` on floats (`while_float`, a nursery lint) | count the passes first and loop over the count, or `#[allow(clippy::while_float, reason = "…")]` on the loop with what limits its passes |
+| `std::env::args()` (`disallowed-methods` in `clippy.toml`) | `std::env::args_os()`: `args` panics on an argument that is not Unicode |
+
+The last two also apply to tests and examples.
 
 `clippy.toml` allows `unwrap`, `expect` and `panic` inside `#[test]` and `#[cfg(test)]` code.
 Integration tests (`tests/it/main.rs` and the test files that are binaries of their own), examples

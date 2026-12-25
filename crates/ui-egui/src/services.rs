@@ -169,6 +169,10 @@ pub struct Services {
     /// processor, recent commands and frame times, and the hang reports of this session and the
     /// one before). Without it the command copies the version only ([`crate::troubleshooting`]).
     pub troubleshooting: Option<Box<dyn Fn() -> String>>,
+    /// Preferences › ArtCraft Account: the account service, where the sign-in is kept, and what opens the approval page
+    /// (desktop). Without it the window has no such page.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub artcraft: Option<crate::artcraft_account::ArtCraftHost>,
 }
 
 /// The density of a display as far as the host has read it ([`Services::screen_ppi`]).

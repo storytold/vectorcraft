@@ -2,11 +2,16 @@ use super::plain::{char_range_to_bytes, surrounding_byte_ranges};
 use super::ports::{ported, ports, ports_shown};
 use super::{
     Action, BezPath, Cursor, DrawingSelection, HoverTarget, LoadedText, Mode, Mods, NodeId, Overlay, Point, PointerEvent, PointerKind, Preedit,
-    Range, Rect, Shape, SurroundingUnit, TextKind, TextRun, Tool, ToolContext, ToolKey, TypeFragment, TypeTool, Value, double_click_port, edit, json,
+    Range, Rect, Shape, SurroundingUnit, TextKind, TextRun, Tool, ToolContext, ToolKey, TypeFragment, TypeStyles, TypeTool, Value, double_click_port,
+    edit, json,
 };
 
-/// The `copy` option's copied type: a list of text runs, or a [`TypeFragment`].
+/// The `copy` option's copied type: a list of text runs, or a [`TypeFragment`], with
+/// `clipboard: true` beside its keys when `text.paste` is to paste it ([`TypeTool::from_clipboard`]).
 fn copy_option(v: &Value) -> Option<TypeFragment> {
+    if v.get("clipboard").is_some_and(|c| !c.is_boolean()) {
+        return None;
+    }
     if v.is_array() {
         let runs: Vec<TextRun> = serde_json::from_value(v.clone()).ok()?;
         return Some(TypeFragment { runs, ..Default::default() });
@@ -214,12 +219,16 @@ impl Tool for TypeTool {
             && let Some(t) = self.current(cx)
         {
             let (start, end) = self.sel();
-            let own = edit::insertion_style(&t.runs, start, end);
+            // The look that plain text typed here takes; `replace` keeps a fragment's look as it is.
+            let own = edit::typed_style(&t, start, end, || TypeStyles::of(cx.doc));
             let style = edit::with_insert_font(own, family, style);
             return self.replace(cx, "", Some(TypeFragment { runs: vec![TextRun::new(s, style)], ..Default::default() }));
         }
         // Pasting what we copied keeps its formatting (unless pasted text is kept plain).
         if !committing && !s.is_empty() && s == self.clipboard.text() && !cx.paste_plain_text {
+            if self.from_clipboard {
+                return self.paste_with_resources(cx);
+            }
             let copied = self.copied_type(cx);
             return self.replace(cx, "", Some(copied));
         }
@@ -477,15 +486,10 @@ impl Tool for TypeTool {
     fn after_command(&mut self, cx: &ToolContext) -> Vec<Action> {
         self.after_typed_list(cx);
         self.after_outside_command(cx);
-        let Some(id) = self.editing else { return vec![] };
-        let mut cur = Some(id).filter(|i| cx.doc.node(*i).is_some());
-        while let Some(c) = cur {
-            if cx.selection.contains(c) {
-                return vec![];
-            }
-            cur = cx.doc.parent_of(c);
+        match self.editing {
+            Some(id) if !Self::is_selected(cx, id) => self.finish(cx),
+            _ => vec![],
         }
-        self.finish(cx)
     }
     /// After `text.create` / `text.createInPath` the engine selects the new object; edit it. After
     /// `edit.undo` / `edit.redo` the caret goes to where the step changed the edited text. After
@@ -499,6 +503,12 @@ impl Tool for TypeTool {
             self.after_relayout(cx, true);
         } else if what == "text.relayoutAfterCommand" {
             self.after_relayout(cx, false);
+        } else if what == super::PASTE {
+            self.pasted(cx);
+        } else if what == super::PASTE_STARTS {
+            self.paste_starts(cx);
+        } else if what == super::PASTE_FOLLOWED {
+            self.paste_followed(cx);
         } else if what.starts_with("batch.") {
             self.batch_notice(what);
         } else if what == "text.editNew"
@@ -545,6 +555,12 @@ impl Tool for TypeTool {
     fn replace_text_reselection(&mut self, before: Option<DrawingSelection>) -> Option<DrawingSelection> {
         std::mem::replace(&mut self.before_new, before)
     }
+    fn edits_new_type(&self) -> bool {
+        self.fresh.is_some() && self.fresh == self.editing
+    }
+    fn set_new_type(&mut self, new_type: bool) {
+        self.fresh = self.editing.filter(|_| new_type);
+    }
     /// `select {start, end}` / `selectAll` / `copy` (with `runs` of the selection) /
     /// `commitTyping` (the caller commits the engine interaction) / `missingFontEdit {token, ok}`
     /// (the answer to the question about type in missing fonts; never a saved setting).
@@ -570,10 +586,14 @@ impl Tool for TypeTool {
                     v.get("caret").or_else(|| v.get("end")).and_then(Value::as_u64),
                 ) && let (Ok(a), Ok(b)) = (usize::try_from(a), usize::try_from(b))
                 {
-                    if self.editing != Some(NodeId(id)) {
+                    // Other characters of the same type object: it stays the type the tool made.
+                    let same = self.editing == Some(NodeId(id));
+                    if !same {
                         self.before_new = None;
                     }
+                    let new_type = same && self.edits_new_type();
                     self.start_editing(NodeId(id), b);
+                    self.set_new_type(new_type);
                     self.anchor = a;
                     // The frames of a threaded story whose whole text Select All selected.
                     let story: Vec<NodeId> =
@@ -635,6 +655,8 @@ impl Tool for TypeTool {
             "copy" => {
                 if let Some(copied) = copy_option(v) {
                     self.clipboard = copied;
+                    self.from_clipboard = v.get("clipboard") == Some(&Value::Bool(true));
+                    self.pasting = None;
                 }
             }
             "stopEditing" => {
@@ -670,7 +692,7 @@ impl Tool for TypeTool {
             "textSelection" => "{editing, anchor, caret} with whole numbers",
             "select" => "{start, end} with whole numbers",
             "missingFontEdit" => "{token, ok} with a whole number and true or false",
-            _ => "a list of text runs, or {runs, paras, ruby}",
+            _ => "a list of text runs, or {runs, paras, ruby, clipboard?} with `clipboard` true or false",
         };
         if ok { Ok(()) } else { Err(format!("`{key}` must be {shape}")) }
     }

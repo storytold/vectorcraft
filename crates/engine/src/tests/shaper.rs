@@ -92,6 +92,49 @@ fn shaper_merges_with_origin_color_keeps_live_originals_and_undoes_once() {
     }
 }
 
+/// The row that holds a Shaper Group's original shapes stays in the group: a row drag and Collect in New Layer
+/// refuse it, and the Layers panel does not offer it. A copy of it can go elsewhere, and so can a shape in it.
+#[test]
+fn a_shaper_groups_sources_group_stays_in_the_group() {
+    let mut s = session();
+    for x in [0.0, 50.0] {
+        rectangle(&mut s, x, "#ff0000");
+    }
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    let g = scribble(&mut s, &[[25.0, 20.0], [75.0, 20.0]]);
+    let held = node(&s, g).children().unwrap()[0].clone();
+    let first = held.children().unwrap()[0].id;
+    let before = s.doc().unwrap().doc.clone();
+    assert!(s.execute("layer.collectInNew", &json!({"ids": [held.id.0]})).is_err());
+    assert!(s.execute("layer.move", &json!({"ids": [held.id.0], "target": layer.0})).is_err());
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert!(!crate::cmd::can_collect_in_new(s.doc().unwrap(), &[held.id]));
+    assert!(crate::cmd::can_collect_in_new(s.doc().unwrap(), &[first]));
+    s.execute("layer.move", &json!({"ids": [held.id.0], "target": layer.0, "copy": true})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.parent_of(held.id), Some(g));
+}
+
+/// Collect in New Layer refuses a Shaper Group's last visible original shape while a hidden one stays, as the group
+/// can't be drawn from hidden shapes. The Layers panel does not offer it there, and does for the hidden shape.
+#[test]
+fn collect_in_new_layer_is_not_offered_for_the_last_visible_original_shape() {
+    let mut s = session();
+    for x in [0.0, 50.0] {
+        rectangle(&mut s, x, "#ff0000");
+    }
+    let g = scribble(&mut s, &[[25.0, 20.0], [75.0, 20.0]]);
+    let shapes: Vec<NodeId> = node(&s, g).children().unwrap()[0].children().unwrap().iter().map(|c| c.id).collect();
+    let [hidden, shown] = shapes[..] else { panic!("two original shapes") };
+    s.execute("layer.setProps", &json!({"ids": [hidden.0], "visible": false})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    assert!(!crate::cmd::can_collect_in_new(s.doc().unwrap(), &[shown]));
+    assert!(s.execute("layer.collectInNew", &json!({"ids": [shown.0]})).is_err());
+    assert_eq!(s.doc().unwrap().doc, before);
+
+    assert!(crate::cmd::can_collect_in_new(s.doc().unwrap(), &[hidden]));
+    s.execute("layer.collectInNew", &json!({"ids": [hidden.0]})).unwrap();
+}
+
 #[test]
 fn shaper_interior_punch_removes_the_whole_visible_front_face() {
     let mut s = session();

@@ -685,24 +685,140 @@ fn a_swatch_that_is_no_name_is_refused_with_an_opacity() {
     assert_eq!(*s.doc().unwrap().doc, *doc);
 }
 
+/// A session with a selected rectangle whose fill row is active, or with `mesh` a selected gradient
+/// mesh with its middle point picked: what the opacity of `transparency.set` goes to.
+fn row_or_mesh_point(mesh: bool) -> (Session, NodeId) {
+    let mut s = session();
+    let id = rect(&mut s, 10.0);
+    select(&mut s, &[id]);
+    if mesh {
+        s.execute("object.mesh.create", &json!({"rows": 2, "cols": 2})).unwrap();
+        let NodeKind::Mesh(g) = &node(&s, id).kind else { panic!("mesh") };
+        let q = g.points[4].p;
+        let view = ViewInfo::default();
+        s.select_tool("mesh", view).unwrap();
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            s.pointer(&PointerEvent::new(kind, q.x, q.y), view).unwrap();
+        }
+    } else {
+        s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+    }
+    (s, id)
+}
+
+/// The opacity `transparency.set` gave the fill row or the picked mesh point of [`row_or_mesh_point`].
+fn part_opacity(s: &Session, id: NodeId) -> f32 {
+    match &node(s, id).kind {
+        NodeKind::Mesh(g) => g.points[4].opacity,
+        _ => fill_opacity(s, id),
+    }
+}
+
+/// `transparency.set` with an opacity for a row or a mesh point and a value for the object is one
+/// undo step and one journal entry. One Undo takes both back and one Redo brings both again, with
+/// the same selection.
+#[test]
+fn transparency_of_a_part_and_its_object_is_one_undo_step() {
+    for (mesh, label) in [(false, "Appearance"), (true, "Mesh Point Color")] {
+        let (mut s, id) = row_or_mesh_point(mesh);
+        let state = |s: &Session| (s.doc().unwrap().doc.clone(), s.doc().unwrap().selection.clone());
+        let before = state(&s);
+        let mut labels = undo_labels(&s);
+        let journal = s.journal.len();
+        s.execute("transparency.set", &json!({"opacity": 50, "isolate": true, "knockout": "on"})).unwrap();
+        assert_eq!((part_opacity(&s, id), node(&s, id).isolate), (0.5, true), "{label}");
+        labels.push(label.to_string());
+        assert_eq!(undo_labels(&s), labels, "one step, named after its first change");
+        let entries = s.journal.since(journal).to_vec();
+        assert_eq!(entries.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["transparency.set"], "{label}");
+        let after = state(&s);
+
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(state(&s) == before, "{label}: one Undo takes both changes back");
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert!(state(&s) == after, "{label}: one Redo brings both back");
+        assert_eq!(undo_labels(&s), labels, "{label}");
+
+        // The journal entry plays back to the same document, again as one step.
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.replay(&entries[0].0, &entries[0].1).unwrap();
+        assert!(state(&s) == after, "{label}: the saved step gives the same document");
+        assert_eq!(undo_labels(&s), labels, "{label}");
+    }
+}
+
+/// A part of the command that changes nothing adds no undo step: no step when both values are
+/// already there, and one when only the object or only the row or mesh point changes.
+#[test]
+fn transparency_of_a_part_and_its_object_records_only_what_changes() {
+    for (mesh, label) in [(false, "Appearance"), (true, "Mesh Point Color")] {
+        let (mut s, id) = row_or_mesh_point(mesh);
+        s.execute("transparency.set", &json!({"opacity": 50, "isolate": true})).unwrap();
+        let mut labels = undo_labels(&s);
+        let doc = s.doc().unwrap().doc.clone();
+        s.execute("transparency.set", &json!({"opacity": 50, "isolate": true})).unwrap();
+        assert_eq!(undo_labels(&s), labels, "{label}: nothing changed");
+        assert!(s.doc().unwrap().doc == doc, "{label}");
+        s.execute("transparency.set", &json!({"opacity": 50, "isolate": false})).unwrap();
+        labels.push("Object Properties".into());
+        assert_eq!(undo_labels(&s), labels, "{label}: only the object changed");
+        s.execute("transparency.set", &json!({"opacity": 25, "isolate": false})).unwrap();
+        labels.push(label.to_string());
+        assert_eq!(undo_labels(&s), labels, "only the {label} changed");
+        assert_eq!((part_opacity(&s, id), node(&s, id).isolate), (0.25, false), "{label}");
+    }
+}
+
+/// In an undo group the command joins the group's step, and one Undo takes the whole group back.
+#[test]
+fn transparency_of_a_part_and_its_object_joins_an_open_undo_group() {
+    let (mut s, id) = row_or_mesh_point(false);
+    let steps = undo_labels(&s).len();
+    let before = s.doc().unwrap().doc.clone();
+    s.execute("edit.undoGroup.begin", &json!({"label": "Style"})).unwrap();
+    s.execute("object.setProps", &json!({"ids": [id.0], "name": "A"})).unwrap();
+    s.execute("transparency.set", &json!({"opacity": 50, "isolate": true})).unwrap();
+    s.execute("edit.undoGroup.end", &json!({})).unwrap();
+    assert_eq!((fill_opacity(&s, id), node(&s, id).isolate), (0.5, true));
+    let labels = undo_labels(&s);
+    assert_eq!((labels.len(), labels.last().map(String::as_str)), (steps + 1, Some("Style")));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.doc().unwrap().doc == before);
+}
+
+/// Typing in progress stays an undo step of its own before the command's: one Undo takes back the
+/// row and the object and leaves the typed text. A command that changes nothing lets the typing go on.
+#[test]
+fn transparency_of_a_part_and_its_object_leaves_the_typing_its_own_step() {
+    let mut s = session();
+    let type_object = text(&mut s);
+    let id = rect(&mut s, 10.0);
+    let view = ViewInfo::default();
+    s.select_tool("type", view).unwrap();
+    let b = s.doc().unwrap().doc.bounds_of(&[type_object], false).unwrap();
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, b.x1 - 1.0, b.center().y), view).unwrap();
+    }
+    s.tool_text("!", view).unwrap();
+    assert!(s.typing_in_progress());
+    let mut labels = undo_labels(&s);
+    s.execute("transparency.set", &json!({"ids": [id.0], "item": 0, "opacity": 100, "isolate": false})).unwrap();
+    assert!(s.typing_in_progress(), "nothing changed");
+    assert_eq!(undo_labels(&s), labels);
+    s.execute("transparency.set", &json!({"ids": [id.0], "item": 0, "opacity": 50, "isolate": true})).unwrap();
+    assert!(!s.typing_in_progress());
+    labels.extend(["Typing".to_string(), "Appearance".to_string()]);
+    assert_eq!(undo_labels(&s), labels);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!((fill_opacity(&s, id), node(&s, id).isolate), (1.0, false));
+    let NodeKind::Text(t) = &node(&s, type_object).kind else { panic!("type") };
+    assert!(t.plain_text().contains('!'), "the typed text stays");
+}
+
 #[test]
 fn transparency_rejects_bad_object_properties_before_rows_or_mesh_points_change() {
     for mesh in [false, true] {
-        let mut s = session();
-        let id = rect(&mut s, 10.0);
-        select(&mut s, &[id]);
-        if mesh {
-            s.execute("object.mesh.create", &json!({"rows": 2, "cols": 2})).unwrap();
-            let NodeKind::Mesh(g) = &node(&s, id).kind else { panic!("mesh") };
-            let q = g.points[4].p;
-            let view = ViewInfo::default();
-            s.select_tool("mesh", view).unwrap();
-            for kind in [PointerKind::Down, PointerKind::Up] {
-                s.pointer(&PointerEvent::new(kind, q.x, q.y), view).unwrap();
-            }
-        } else {
-            s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
-        }
+        let (mut s, id) = row_or_mesh_point(mesh);
         for params in
             [json!({"opacity": 50, "isolate": null}), json!({"opacity": 50, "knockoutShape": null}), json!({"opacity": 50, "knockout": "invalid"})]
         {
