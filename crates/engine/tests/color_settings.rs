@@ -1640,6 +1640,48 @@ fn a_profile_answer_waits_for_the_question_it_answers() {
     assert_eq!((doc_profiles(&opened.doc().unwrap().doc).0, fill_of(&opened, blue)), (None, blue0));
 }
 
+/// Another profile loaded under the working space's name changes the question too, though it reads
+/// the same: the answer is refused until the file asks again, and then converts to the new profile.
+#[test]
+fn a_profile_answer_waits_when_the_working_profile_is_replaced_under_its_name() {
+    const NAME: &str = "Swap RGB";
+    let _g = restored_settings();
+    let ProfileFiles { tagged, blue, .. } = &profile_files("profile-swapped");
+    let dir = fresh_dir("swapped-working-rgb");
+    let _reset = ColorSettingsReset { profile: Some(NAME), paths: vec![] };
+    let mut s = session();
+    let load = |s: &mut Session, builtin: &str| {
+        let path = dir.join("working.icc");
+        std::fs::write(&path, icc_profile_named(builtin, NAME).unwrap()).unwrap();
+        assert_eq!(exec(s, "color.loadProfile", json!({"path": path}))["name"], NAME);
+    };
+    let bytes = std::fs::read(tagged).unwrap();
+    let name = tagged.to_str().unwrap();
+    let read = || vectorcraft_engine::cmd::fileio::read_for_open_asking(name, &bytes, Some(name.into()), &json!({}), false, false, true).unwrap();
+    let converted = |mut file: vectorcraft_engine::cmd::fileio::ReadFile| {
+        file.answer(ProfileChoice::Convert).unwrap();
+        let mut opened = session();
+        vectorcraft_engine::cmd::fileio::open_read(&mut opened, file).unwrap();
+        fill_of(&opened, *blue)
+    };
+    load(&mut s, cms::DISPLAY_P3);
+    exec(&mut s, "edit.colorSettings", json!({"rgb": NAME, "askMismatchOpen": true}));
+    let in_p3 = converted(read());
+    let mut waiting = read();
+    let asked = waiting.question().unwrap();
+    assert_eq!(asked.working, NAME);
+    load(&mut s, cms::DISPLAY_P3);
+    assert!(!waiting.question_changed(), "the same file again");
+    load(&mut s, cms::PROPHOTO_RGB);
+    assert_eq!(waiting.question().unwrap(), asked, "it reads the same");
+    assert!(waiting.question_changed());
+    let err = waiting.answer(ProfileChoice::Convert).unwrap_err().to_string();
+    assert!(err.contains("the profile question changed since it was asked"), "{err}");
+    assert_eq!(waiting.ask().unwrap(), asked);
+    assert!(!waiting.question_changed(), "asked again");
+    assert_ne!(converted(waiting), in_p3, "converted to the new profile");
+}
+
 /// Swatch conflicts are checked against the colors as the paste brings them: a global swatch whose
 /// name and color match the destination's conflicts once the paste converts it, and pasting back
 /// into its own document with conversion compares its swatches too.
