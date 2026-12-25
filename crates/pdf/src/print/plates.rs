@@ -3279,6 +3279,47 @@ mod mask_tests {
         assert!(cropped.over_white(12, 22)[0] < 64 && cropped.over_white(12, 62)[0] > 192, "only the first repeat fits the shared budget");
     }
 
+    /// Baked art of a placed file that does not fit in the generation budget gives way to the art of the
+    /// file: what else is in the file is still written, and the export says that the Repeater is not
+    /// distorted.
+    #[test]
+    fn placed_art_too_large_when_baked_is_written_as_the_file_has_it() {
+        use craft_geom::{Affine, Rect, shapes};
+        use vectorcraft_doc::repeater::BoundaryDistortion;
+        use vectorcraft_doc::{Appearance, Effect, RepeatKind, RepeatSpec};
+        use vectorcraft_effects::REPEATER_UNDISTORTED;
+        use vectorcraft_testkit::raster::render_artboard;
+        let mut linked = Document::new(100.0, 100.0);
+        let frame = linked.artboards[0].rect;
+        let mut square =
+            |rect| Arc::new(Node::path(linked.alloc_id(), shapes::rectangle(rect), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)));
+        let mut spec = RepeatSpec::repeater(vec![square(Rect::new(0.0, 0.0, 5.0, 5.0))], square(Rect::new(0.0, 0.0, 50.0, 50.0)));
+        let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        grid.distorted = true;
+        let effects = vec![Effect { id: "distort.transform".into(), params: serde_json::json!({ "moveH": 5 }), visible: true }];
+        grid.boundary_distortion = Some(Box::new(BoundaryDistortion { outline: None, effects }));
+        let plain = square(Rect::new(70.0, 70.0, 90.0, 90.0));
+        let repeater = Arc::new(Node::new(linked.alloc_id(), NodeKind::Repeat(spec)));
+        let group = Node::group(linked.alloc_id(), vec![repeater, plain]);
+        let room = group.count() + 1;
+        let mut host = Document::new(100.0, 100.0);
+        let art = place_brush_file(&mut host, "baked-too-large", Affine::IDENTITY, (linked, group, frame));
+        host.insert(host.default_layer(), 0, art).unwrap();
+
+        let draw = || {
+            let report = crate::export_with_report(&host, &Default::default()).unwrap();
+            let pixels = render_artboard(&crate::import(&report.bytes).unwrap());
+            let warned = [REPEATER_UNDISTORTED, "placed artwork exceeded the live expansion limit"].map(|w| report.warnings.iter().any(|x| x == w));
+            (pixels.over_white(80, 80)[0] < 64, warned)
+        };
+        assert_eq!(draw(), (true, [false; 2]), "the baked art fits");
+        // There is room for the placed document and the art as the file has it.
+        let limited = crate::export::GENERATION_LIMIT.replace(room);
+        let short = draw();
+        crate::export::GENERATION_LIMIT.set(limited);
+        assert_eq!(short, (true, [true; 2]), "the other art of the file is written");
+    }
+
     #[test]
     fn translated_placed_scatter_masks_match_preview_and_export() {
         assert_placed_scatter_mask(false);

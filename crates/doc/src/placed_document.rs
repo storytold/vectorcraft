@@ -195,13 +195,23 @@ impl PlacedDocument {
     /// Mounted art rebased to the file's frame in f64, its placement transform and source origin.
     /// Writers keep local stroke widths and can use the origin to preserve coordinate-based seeds.
     pub fn mounted_art(&self, doc: &Document) -> Option<(Node, Affine, craft_geom::Vec2)> {
+        self.mounted(doc, Document::placed_file_art)
+    }
+
+    /// [`Self::mounted_art`] as the file has it, without what [`Document::bake_placed_art`] made of it.
+    pub fn mounted_source_art(&self, doc: &Document) -> Option<(Node, Affine, craft_geom::Vec2)> {
+        self.mounted(doc, Document::placed_source_art)
+    }
+
+    /// [`Self::mounted_art`] of the art that `art` gives for the key.
+    fn mounted(&self, doc: &Document, art: impl FnOnce(&Document, &str) -> Option<Node>) -> Option<(Node, Affine, craft_geom::Vec2)> {
         let read = doc.mounted_placement(self)?;
         let transform = self.frame_scale(read.frame)?;
         let origin = read.frame.origin().to_vec2();
         if !origin.is_finite() {
             return None;
         }
-        let mut art = doc.placed_file_art(&self.key)?;
+        let mut art = art(doc, &self.key)?;
         if origin != craft_geom::Vec2::ZERO {
             rebase_mounted_art(&mut art, origin);
         }
@@ -1926,10 +1936,14 @@ impl Document {
     /// The art of the file mounted under `key` in the file's coordinates, its resources named as this
     /// document has them: what [`Self::bake_placed_art`] set, else the art of the file.
     pub fn placed_file_art(&self, key: &str) -> Option<Node> {
+        // Baked art is kept only for a file that is mounted.
+        self.baked_placed_art(key).map(|art| (**art).clone()).or_else(|| self.placed_source_art(key))
+    }
+
+    /// [`Self::placed_file_art`] as the file has it, without what [`Self::bake_placed_art`] set.
+    pub fn placed_source_art(&self, key: &str) -> Option<Node> {
         let (read, scoped_brushes) = self.placed_reads.get(key)?;
-        let read = read.as_ref()?;
-        let named = || named_art(read, key, scoped_brushes || names_brush_owners());
-        Some(self.baked_placed_art(key).map_or_else(named, |art| (**art).clone()))
+        Some(named_art(read.as_ref()?, key, scoped_brushes || names_brush_owners()))
     }
 
     /// What [`Self::bake_placed_art`] set for the file mounted under `key`. `None` where brushed strokes
@@ -2725,6 +2739,7 @@ mod tests {
         assert_eq!(d.placed_file_art(key), Some(art(20.0)));
         assert_eq!(shown(&d), Rect::new(10.0, 20.0, 50.0, 40.0));
         assert_eq!(p.mounted_art(&d).unwrap().0, art(20.0));
+        assert_eq!(p.mounted_source_art(&d).unwrap().0, art(10.0));
         assert_eq!(*d.mounted_placement(&p).unwrap().art, art(10.0), "the read stays");
 
         // Where strokes are to name their files, the art of the file is shown.

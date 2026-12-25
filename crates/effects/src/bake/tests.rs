@@ -1650,7 +1650,7 @@ fn placing_symbols_keeps_the_instances_stain() {
 }
 
 /// Every layer written, as DXF writes them (template layers are never written).
-const ALL: WrittenLayers = WrittenLayers { hidden: true, non_printing: true, hidden_objects: false };
+const ALL: WrittenLayers = WrittenLayers { hidden: true, non_printing: true, hidden_objects: false, no_masks: true };
 
 fn is_instance(d: &Document, id: u64) -> bool {
     d.node(NodeId(id)).is_some_and(|n| matches!(n.kind, NodeKind::SymbolInstance { .. }))
@@ -2816,6 +2816,72 @@ fn placed_documents_that_do_not_draw_take_the_allowance_last() {
             let own = matches!(out.node(NodeId(900)).unwrap().kind, NodeKind::Repeat(_));
             assert_eq!((own, found(&out, &n)), live, "in a mask: {in_mask}, room for {room}");
         }
+        if in_mask {
+            // Writers that leave masks out take the Repeater of the document first.
+            let no_masks = Some((true, u64::MAX, WrittenLayers { no_masks: true, ..WrittenLayers::default() }));
+            for (what, out) in [
+                ("without symbols", with_repeater_allowance(cost, || bake_document_without_masks(&d))),
+                ("placing symbols", with_repeater_allowance(cost, || bake(&d, no_masks))),
+            ] {
+                let out = out.unwrap();
+                let own = matches!(out.node(NodeId(900)).unwrap().kind, NodeKind::Repeat(_));
+                assert_eq!((own, found(&out, &n)), (false, true), "{what}");
+            }
+        }
+    }
+}
+
+/// A placed document in the art of a symbol draws as the instances show it: one that every instance
+/// gives 0% opacity takes the allowance last, and the hidden root of the art is shown.
+#[test]
+fn placed_documents_in_symbols_take_the_allowance_as_their_instances_show_them() {
+    let alone = doc_with(distorted_repeater(900));
+    let cost = repeater_cost(&alone, &distorted_repeater(900));
+    // The opacity that each instance gives the placed document, and whether that takes the allowance first.
+    for (opacities, first) in [(&[None][..], true), (&[Some(0.0)][..], false), (&[Some(0.0), None][..], true)] {
+        let mut d = alone.clone();
+        let placed = placed_repeater(&mut d, "repeater-allowance-symbol", 701, Affine::IDENTITY);
+        let mut art = Node::group(NodeId(700), vec![Arc::new(placed)]);
+        art.visible = false;
+        add_symbol(&mut d, "S", art);
+        let layer = d.layers[0].id;
+        for (id, opacity) in (910..).zip(opacities) {
+            let mut n = instance(id, "S", Affine::IDENTITY);
+            if opacity.is_some() {
+                let faded = symbol_overrides::SymbolOverride { path: vec![0], opacity: *opacity, ..Default::default() };
+                n.extras_mut().symbol_overrides = vec![faded];
+            }
+            d.insert(Some(layer), 0, n).unwrap();
+        }
+        let out = with_repeater_allowance(cost, || bake(&d, None)).unwrap();
+        assert_eq!(matches!(out.node(NodeId(900)).unwrap().kind, NodeKind::Repeat(_)), first, "{opacities:?}");
+    }
+}
+
+/// A placed document among the sources of a Template Repeater takes the allowance last when no area of
+/// the template draws it, and is baked when enough is left, so that no writer finds its Repeater.
+#[test]
+fn placed_documents_that_a_template_repeater_leaves_out_take_the_allowance_last() {
+    let alone = doc_with(distorted_repeater(900));
+    let cost = repeater_cost(&alone, &distorted_repeater(900));
+    for (name, drawn) in [("Tile", true), ("Other", false)] {
+        let mut d = alone.clone();
+        let mut placed = placed_repeater(&mut d, "repeater-allowance-template", 701, Affine::IDENTITY);
+        placed.name = Some(name.into());
+        let boundary = Node::path(NodeId(702), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
+        let mut spec = vectorcraft_doc::RepeatSpec::repeater(vec![Arc::new(placed)], Arc::new(boundary));
+        let vectorcraft_doc::RepeatKind::Repeater(cells) = &mut spec.kind else { panic!("a Repeater") };
+        cells.geometry = vectorcraft_doc::repeater::RepeaterGeometry::Template;
+        let area = vectorcraft_doc::repeater_template::TemplateArea { name: "Tile".into(), bounds: Rect::new(0.0, 0.0, 10.0, 10.0) };
+        cells.template = vectorcraft_doc::repeater_template::RepeaterTemplate::new(vec![area]).map(Box::new);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, Node::new(NodeId(703), NodeKind::Repeat(spec))).unwrap();
+        let out = with_repeater_allowance(cost, || bake(&d, None)).unwrap();
+        assert_eq!(matches!(out.node(NodeId(900)).unwrap().kind, NodeKind::Repeat(_)), drawn, "{name}");
+        // The file that is drawn was baked, and the Repeater of the other one is not drawn.
+        assert!(!found(&out, out.node(NodeId(703)).unwrap()), "{name}");
+        let out = with_repeater_allowance(100 * cost, || bake(&d, None)).unwrap();
+        assert!(!found(&out, out.node(NodeId(703)).unwrap()), "{name}, with room for all");
     }
 }
 
@@ -2886,7 +2952,7 @@ fn placed_art_left_out_for_its_size_gives_the_allowance_back_once() {
         d.insert(Some(layer), 0, n).unwrap();
     }
     let mut d = d.with_placed_art().into_owned();
-    let mut files = PlacedFiles::of(&d);
+    let mut files = PlacedFiles::of(&d, true);
     files.too_many = 1;
     let (mut drawn, before) = (std::mem::take(&mut files.drawn), left());
     let second = drawn.split_off(1);

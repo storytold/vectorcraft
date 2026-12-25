@@ -966,7 +966,7 @@ fn export_baking_each_region(doc: &Document, region: Rect, kind: Kind) -> Result
     if ![r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite()) || r.width() <= 0.0 || r.height() <= 0.0 {
         return Err("the export region is empty".into());
     }
-    let layers = vectorcraft_effects::WrittenLayers { hidden: false, non_printing: true, hidden_objects: false };
+    let layers = vectorcraft_effects::WrittenLayers { hidden: false, non_printing: true, hidden_objects: false, no_masks: true };
     let baked = vectorcraft_effects::bake_document_placing_symbols(doc, kind == Kind::Emf, layers);
     let doc = baked.as_ref().unwrap_or(doc);
     let (ops, mut warnings) = crate::scene::Scene::new(doc, r, kind == Kind::Emf).run();
@@ -1358,7 +1358,7 @@ fn zig_zag_boards(boards: usize, paths: usize) -> (Document, Vec<Rect>) {
 #[test]
 fn export_regions_writes_what_each_region_writes_alone() {
     let (d, mut regions) = zig_zag_boards(3, 2);
-    let layers = vectorcraft_effects::WrittenLayers { hidden: false, non_printing: true, hidden_objects: false };
+    let layers = vectorcraft_effects::WrittenLayers { hidden: false, non_printing: true, hidden_objects: false, no_masks: true };
     assert!(vectorcraft_effects::bake_document_placing_symbols(&d, true, layers).is_some(), "the document has live effects to apply");
     for _ in 0..2 {
         for kind in [Kind::Emf, Kind::Wmf] {

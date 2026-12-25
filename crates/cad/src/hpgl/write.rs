@@ -241,7 +241,7 @@ pub fn export_regions(doc: &Document, opts: &HpglOptions, regions: &[Rect]) -> R
         d
     });
     let doc = shown.as_ref().unwrap_or(doc);
-    let baked = vectorcraft_effects::bake_document(doc);
+    let baked = vectorcraft_effects::bake_document_without_masks(doc);
     let doc = baked.as_ref().unwrap_or(doc);
     // Each plot's lines in plotter units, with the points a move doesn't change dropped, and its
     // warnings.

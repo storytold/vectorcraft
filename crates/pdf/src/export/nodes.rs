@@ -1040,19 +1040,31 @@ impl Exporter<'_> {
             && n.children().into_iter().flatten().all(|c| !c.visible || self.draws_over(c, in_brush))
     }
 
-    /// Write mounted art at its local scale, rebased before converting geometry to f32.
+    /// Write mounted art at its local scale, rebased before converting geometry to f32. Baked art that
+    /// does not fit in what is left of the budget gives way to the art of the file, whose Repeaters
+    /// are then live.
     #[inline(never)]
     fn mounted_document(&mut self, s: &mut Surface, p: &vectorcraft_doc::PlacedDocument, page: Rect) {
         let Some(read) = self.doc.mounted_placement(p) else { return };
         vectorcraft_doc::live::with_generation_budget(generation_limit(), || {
-            use vectorcraft_doc::live::charge_generated;
-            let shown = self.doc.baked_placed_art(&p.key).unwrap_or(&read.art);
-            if !charge_generated(1) || !charge_generated(shown.count()) {
+            use vectorcraft_doc::live::{charge_generated, generation_left};
+            const EXCEEDED: &str = "placed artwork exceeded the live expansion limit";
+            let made = self.doc.baked_placed_art(&p.key);
+            // Together with the placed document itself. A refused charge leaves nothing for the other art.
+            let baked = made.filter(|art| generation_left().is_none_or(|left| art.count() < left));
+            if made.is_some() && baked.is_none() {
+                // The art of the file has none of the effects that baking applied, so a knockout mask of it
+                // may not match what it masks.
                 self.mask_art_left_out |= self.in_knockout_mask;
-                self.warn("placed artwork exceeded the live expansion limit");
+                self.warn(EXCEEDED);
+            }
+            if !charge_generated(1) || !charge_generated(baked.unwrap_or(&read.art).count()) {
+                self.mask_art_left_out |= self.in_knockout_mask;
+                self.warn(EXCEEDED);
                 return;
             }
-            if let Some((art, transform, origin)) = p.mounted_art(self.doc)
+            let mounted = if baked.is_some() { p.mounted_art(self.doc) } else { p.mounted_source_art(self.doc) };
+            if let Some((art, transform, origin)) = mounted
                 && writable(s, Affine::IDENTITY, p.bounds())
                 && in_range(&transform.as_coeffs())
                 && transform.determinant().abs() > 0.0
