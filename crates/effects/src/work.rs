@@ -68,6 +68,10 @@ impl EffectWork {
             NodeKind::Text(t) => vec![PathData::from_bezpath(&glyph_outlines(t).1).transformed(t.xf)],
             NodeKind::Image(_) => n.image_frame().map(|frame| PathData::from_bezpath(&frame)).into_iter().collect(),
             NodeKind::Blend { .. } | NodeKind::Repeat(_) if !whole => self.repeated(n)?,
+            // Without Distort Appearance, the effects of what is bent work on its bent outlines.
+            NodeKind::Envelope { content, options, .. } if !whole && !options.distort_appearance && content.iter().any(|c| reshapes(c)) => {
+                self.all(&expand_live_for_drawing(None, n), false)?
+            }
             NodeKind::Blend { .. } | NodeKind::Repeat(_) | NodeKind::Envelope { .. } if whole => {
                 let within = || n.children().into_iter().flatten();
                 // The effects of what is bent or repeated come first; a blend's steps have the keys'.
@@ -262,6 +266,31 @@ mod tests {
         let source = vec![Arc::new(square(2, vec![copies(3)]))];
         let repeat = Node::new(NodeId(6), NodeKind::Repeat(vectorcraft_doc::RepeatSpec { kind, source }));
         costs("a mirrored square", &repeat, 2 * (4 + 16), 2 * (4 + 16));
+    }
+
+    /// The effects of what an envelope bends work on its bent outline, or with Distort Appearance on
+    /// the outline before it is bent.
+    #[test]
+    fn effects_in_an_envelope_count_the_outline_they_work_on() {
+        use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+        let envelope = |distort_appearance: bool| {
+            let kind = EnvelopeKind::Warp { style: "arc".into(), bend: 50.0, h: 0.0, v: 0.0, horizontal: true, version: crate::WARP_NET };
+            let kind = NodeKind::Envelope {
+                content: vec![Arc::new(square(2, vec![copies(3)]))],
+                kind: Box::new(kind),
+                fidelity: 50.0,
+                editing: false,
+                options: EnvelopeOptions { distort_appearance, ..Default::default() },
+                frame: Box::new(craft_geom::Affine::IDENTITY),
+            };
+            Node::new(NodeId(1), kind)
+        };
+        let cost = |n: &Node| EffectWork::new(1_000_000, 1_000_000).work_out(n).map(EffectWork::anchors);
+        let bent = envelope(false);
+        let outline: usize = expand_live_for_drawing(None, &bent).iter().map(|n| art_cost(n).anchors).sum();
+        assert!(outline > 4, "{outline}");
+        assert_eq!(cost(&bent), Some(outline + 4 * outline), "the bent outline, then four times as many");
+        assert_eq!(cost(&envelope(true)), Some(4 + 16), "the square, then four of it");
     }
 
     /// Art without a geometry effect that shows costs nothing, however little is left.

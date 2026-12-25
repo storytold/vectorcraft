@@ -2523,6 +2523,35 @@ mod tests {
         assert_eq!(spent.compared, MAX_PAGE_COMPARISONS);
     }
 
+    /// What a Transform's copies make is taken from what is left for effects each time an object is
+    /// drawn to compare its copies, on opening and on saving, and with an anchor less left than that
+    /// they aren't compared.
+    #[test]
+    fn copies_compared_take_from_the_budget() {
+        let shared = Shared { patterns: &[], images: &BTreeMap::new(), brushes: &[] };
+        let mut live = square_node(1, Some(1.0));
+        let params = serde_json::json!({"scaleH": 50.0, "scaleV": 50.0, "moveH": 50.0, "copies": 3});
+        live.appearance.effects = vec![Effect { id: "distort.transform".into(), params, visible: true }];
+        // The square's 4 anchors and four times as many, or three times with a copy fewer.
+        let (all, fewer) = (4 + 16, 4 + 12);
+        let opened = |anchors: usize| {
+            let mut spent = Spent::with_work(EffectWork::new(anchors, 1_000_000));
+            let alike = copied_alike(&live, &live, 3, None, NodeId(999), &shared, &mut spent);
+            (alike, spent.work.anchors())
+        };
+        // Drawn twice beside itself, once beside the object with a copy fewer, and alone without copies.
+        assert_eq!(opened(5 * all + fewer), (true, 0));
+        assert!(!opened(5 * all + fewer - 1).0);
+        let doc = Document::new(200.0, 100.0);
+        let saved = |anchors: usize| {
+            let mut work = EffectWork::new(anchors, 1_000_000);
+            let shows = last_copy_shows(&live, &doc, &mut work);
+            (shows, work.anchors())
+        };
+        assert_eq!(saved(all + fewer), (true, 0));
+        assert!(!saved(all + fewer - 1).0);
+    }
+
     /// The effects in the tiles that the objects compared paint with are taken from what is left for
     /// effects, those in the tiles of a tile's own patterns too, each pattern once for each object.
     #[test]

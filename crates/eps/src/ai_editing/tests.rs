@@ -20827,6 +20827,42 @@ fn objects_with_copies_past_the_readers_checks_are_written_without_their_link() 
     }
 }
 
+/// Objects whose Transform makes copies take what the effect makes from one budget, on saving and on
+/// opening: with just enough for three all stay live, and with an anchor less the last is its drawn
+/// look, with the warning about links left out from the save.
+#[test]
+fn objects_with_copies_share_one_budget_for_their_effects() {
+    use crate::import::{OPEN_WORK_LIMIT, SAVE_WORK_LIMIT};
+    use vectorcraft_effects::EffectWork;
+    let doc = repeated_squares(3);
+    let limit = |anchors: usize| EffectWork::new(anchors, 1_000_000);
+    let save = |anchors: usize| {
+        let before = SAVE_WORK_LIMIT.replace(limit(anchors));
+        let (p, warnings) = private_data(&doc, &opts()).unwrap();
+        SAVE_WORK_LIMIT.set(before);
+        (p.data, warnings.iter().any(|w| w == writer::STYLE_LINKS))
+    };
+    let live = |data: &[u8], anchors: usize| {
+        let before = OPEN_WORK_LIMIT.replace(limit(anchors));
+        let (back, _) = crate::ai_alone(data).unwrap();
+        OPEN_WORK_LIMIT.set(before);
+        back.layers[0].children().unwrap().iter().map(|n| n.appearance.effects.len()).collect::<Vec<usize>>()
+    };
+    // A square with two copies makes three times its 4 anchors, and one with a copy fewer twice.
+    let (all, fewer) = (4 + 12, 4 + 8);
+
+    // The save draws each with its copies and with a copy fewer.
+    let (data, warned) = save(3 * (all + fewer));
+    assert!(!warned);
+    let (short, warned) = save(3 * (all + fewer) - 1);
+    assert!(warned);
+    assert_eq!(live(&short, 1_000_000), [1, 1, 0]);
+
+    // Opening draws each with its copies three times and with a copy fewer once.
+    assert_eq!(live(&data, 3 * (3 * all + fewer)), [1, 1, 1]);
+    assert_eq!(live(&data, 3 * (3 * all + fewer) - 1), [1, 1, 0]);
+}
+
 /// An object whose last copy lies under the rest of it opens as its drawn look, so it is written as
 /// that look, with the warning about links left out, and takes none of the reader's checks.
 #[test]
