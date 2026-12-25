@@ -1737,6 +1737,9 @@ pub(crate) struct Specs {
     strip_least: [f32; 2],
     /// The widest minimum of the panels that share the Swatch Strip's floating window, 0 where there are none.
     strip_beside: f32,
+    /// The panels of the Swatch Strip's group, the strip included, while its column is collapsed to icons: their flyout
+    /// may have kept the width of a slim strip.
+    strip_flyout: Vec<String>,
     /// Each panel that does not float now and has a [`remembered_float_rect`]: its id and the `[width, height]` it
     /// floats at when undocked. During a drag, each panel with a usable saved rect: the dock caps the size of a drop to
     /// its area.
@@ -1775,6 +1778,9 @@ impl Specs {
         let strip = crate::panels::swatch_strip::ID;
         let strip_beside = floating_window(layout, strip)
             .map_or(0.0, |window| window.panels().filter(|panel| *panel != strip).fold(0.0, |widest: f32, panel| widest.max(least_width(panel))));
+        let strip_id = strip.to_owned();
+        let strip_group = layout.place(&strip_id).filter(|_| layout.opens_in_flyout(&strip_id)).and_then(|place| layout.group(&place));
+        let strip_flyout = strip_group.map(|group| group.panels.clone()).unwrap_or_default();
         Specs {
             lang: crate::i18n::current().code(),
             toolbars: app.ui.custom_toolbars.iter().map(|bar| (bar.id, bar.name.clone())).collect(),
@@ -1783,6 +1789,7 @@ impl Specs {
             color_growth: 0.0,
             strip_least: [0.0; 2],
             strip_beside,
+            strip_flyout,
             float_sizes,
         }
     }
@@ -1841,6 +1848,8 @@ impl PanelSpecs<String> for Specs {
         // The Fonts panel pads its own parts and draws its rules to the group's edges.
         let spec = if panel == crate::panels::FONTS_ID { spec.body_pad(Pad::None) } else { spec };
         let spec = if panel == "color" { spec.flyout_growth(self.color_growth) } else { spec };
+        // A flyout holds the shown panel's minimum width only when that panel asks for a flyout width.
+        let spec = if self.strip_flyout.contains(panel) { spec.flyout_width(width) } else { spec };
         let spec = match self.float_sizes.iter().find(|(floated, _)| floated == panel) {
             Some((_, [width, height])) => spec.float_size(egui::vec2(*width, *height)),
             None => spec,

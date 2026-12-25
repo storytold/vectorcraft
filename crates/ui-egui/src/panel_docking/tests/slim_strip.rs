@@ -134,6 +134,31 @@ fn a_floating_strip_with_another_panel_keeps_the_wider_minimum() {
     }
 }
 
+/// The flyout the strip shares with Info in a column of icons opens at the minimum width of the panel it shows, also when
+/// its saved width is less.
+#[test]
+fn a_flyout_shared_with_the_strip_opens_at_the_shown_panels_minimum() {
+    for (front, title) in [(ID, TITLE), ("info", "Info")] {
+        let mut h = Harness::new();
+        let mut layout = h.layout();
+        for panel in [ID, "info"] {
+            let _ = layout.apply(Action::close(panel.into()));
+        }
+        let minimum = if front == ID { least(&h) } else { PANEL_MIN_WIDTH };
+        let columns = end_dock_mut(&mut layout).expect("the end dock");
+        let column = columns.iter_mut().find(|column| column.iconic).expect("the icon column");
+        let mut group = Group::new(vec![ID.to_owned(), "info".to_owned()], usize::from(front != ID));
+        group.flyout_width = Some(1.0);
+        column.groups.push(group);
+        h.set_layout(layout);
+        h.frames(3);
+        h.app.ui.open_panel = Some(front.to_owned());
+        h.frames(8);
+        let width = body_width(&h, title);
+        assert!((width - minimum).abs() < 2.0, "the flyout showing {title} opens {minimum} wide: {width}");
+    }
+}
+
 /// Gives all the room of the split above the strip to what lies above it. True once that split is found.
 fn give_room_to_the_canvas(node: &mut Node<String>) -> bool {
     match node {
