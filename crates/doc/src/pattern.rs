@@ -2771,7 +2771,19 @@ impl RepeatSpec {
         self.template_sources(&count).is_some_and(|sources| sources.interrupted || sources.tiles.iter().any(|tile| positive(tile.bounds)))
     }
 
+    /// Whether this is a Template Repeater that could place one of `nodes` as a source, measured as
+    /// [`Self::has_template_source`] measures its own. False when the measurement is interrupted.
+    pub fn could_place(&self, nodes: &[Arc<Node>], symbols: &SymbolBoxes<'_>) -> bool {
+        let count = NestedCount::new(None).with_template_symbols(Some(symbols));
+        self.template_sources_in(nodes, &count).is_some_and(|sources| !sources.interrupted && sources.tiles.iter().any(|tile| positive(tile.bounds)))
+    }
+
     fn template_sources(&self, count: &NestedCount) -> Option<TemplateSources<'_>> {
+        self.template_sources_in(self.repeated(), count)
+    }
+
+    /// `nodes` as the sources of this Template Repeater.
+    fn template_sources_in(&self, nodes: &[Arc<Node>], count: &NestedCount) -> Option<TemplateSources<'_>> {
         let RepeatKind::Repeater(grid) = &self.kind else { return None };
         if grid.geometry != RepeaterGeometry::Template {
             return None;
@@ -2782,8 +2794,7 @@ impl RepeatSpec {
         };
         let names: HashSet<_> = template.areas().iter().map(|area| area.name.as_str()).collect();
         let interrupted = Cell::new(false);
-        let tiles = self
-            .repeated()
+        let tiles = nodes
             .iter()
             .map(|node| {
                 let name = count.template_name(node).and_then(|name| names.get(name).copied()).unwrap_or_default();

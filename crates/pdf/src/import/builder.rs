@@ -1379,6 +1379,7 @@ impl<'p> Builder<'p> {
                 return true;
             }
             if let NodeKind::Path { path, .. } = &n.kind
+                && n.visible
                 && covers.len() < 64
                 && n.appearance.fill().is_some_and(|f| f.visible)
                 && hides_all_below(n)
@@ -3271,16 +3272,18 @@ fn holds_blend(n: &Arc<Node>) -> bool {
 
 /// The art `art` of a knockout group with the plain neutral groups in it as elements: one whose objects
 /// all have the same opacity, no blend mode and no mask takes the opacity, and the objects of any other
-/// one take its place.
+/// one take its place, hidden when it is.
 fn open_neutral_groups(art: Vec<Arc<Node>>) -> Vec<Arc<Node>> {
     let mut out = Vec::with_capacity(art.len());
     for mut n in art {
+        let visible = n.visible;
         if n.passes_knockout_through()
             && let Some(children) = Arc::make_mut(&mut n).children_mut()
         {
             let mut inner = open_neutral_groups(std::mem::take(children));
             let opacity = inner.first().map_or(1.0, |c| c.opacity);
             if !inner.iter().all(|c| c.opacity == opacity && c.blend == BlendMode::Normal && c.extras().mask.is_none()) {
+                hide_unless(visible, &mut inner);
                 out.extend(inner);
                 continue;
             }
@@ -3815,6 +3818,33 @@ mod tests {
         });
     }
 
+    /// The objects of a hidden neutral group, such as the glyphs of a Type 3 font on a hidden layer,
+    /// stay hidden when they take its place in a knockout group: right in it, and in a hidden group in
+    /// a visible one.
+    #[test]
+    fn the_objects_of_a_hidden_neutral_group_stay_hidden_in_a_knockout_group() {
+        with_builder(9, usize::MAX, |b| {
+            let art = [0.5, 0.25].map(|opacity| {
+                let mut n = b.outline_node(glyph(0, true, false)).unwrap();
+                n.opacity = opacity;
+                Arc::new(n)
+            });
+            let mut glyphs = Node::group(b.id(), art.to_vec());
+            glyphs.visible = false;
+            let glyphs = Arc::new(glyphs);
+            let round = Arc::new(Node::group(b.id(), vec![glyphs.clone()]));
+            for hidden in [glyphs, round] {
+                let mut beside = b.outline_node(glyph(1, true, false)).unwrap();
+                beside.opacity = 1.0;
+                let mut g = Node::group(b.id(), vec![hidden, Arc::new(beside)]);
+                (g.knockout, g.opacity) = (Knockout::On, 0.5);
+                let elements = b.knockout_elements(vec![Arc::new(g)], 0);
+                let shown: Vec<_> = elements.iter().map(|n| (n.opacity, n.visible)).collect();
+                assert_eq!(shown, [(0.25, false), (0.125, false), (0.5, true)]);
+            }
+        });
+    }
+
     /// Hidden art in a clip group doesn't keep the opacity its visible art shares from the group, and
     /// visible art of another opacity does, without room for a clip group for each opacity. With room,
     /// each opacity has a clip group, and the hidden art stays hidden.
@@ -4287,6 +4317,31 @@ mod tests {
             assert_eq!(shows(1000, objects, 7), (true, 7), "one object, and none of the second");
         }
         assert_eq!(shows(1000, 2, 8), (false, 8));
+    }
+
+    /// A hidden opaque rectangle hides nothing under a see-through object of its group, and a visible one
+    /// does.
+    #[test]
+    fn a_hidden_object_does_not_cover_the_art_below_its_group() {
+        with_builder(100, usize::MAX, |b| {
+            for visible in [true, false] {
+                let mut path = |r: Rect, opacity: f32, visible: bool| {
+                    let mut n = Node::path(b.id(), PathData::from_bezpath(&r.to_path(0.1)), Appearance::default());
+                    n.appearance.items.push(AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0)))));
+                    (n.opacity, n.visible) = (opacity, visible);
+                    Arc::new(n)
+                };
+                let art = vec![path(Rect::new(0.0, 0.0, 100.0, 100.0), 1.0, visible), path(Rect::new(10.0, 10.0, 20.0, 20.0), 0.5, true)];
+                let group = Node::group(b.id(), art);
+                let everywhere = Rect::new(-500.0, -500.0, 500.0, 500.0);
+                // Art below the see-through square alone.
+                let mut below = Painted::default();
+                below.add(Rect::new(12.0, 12.0, 18.0, 18.0));
+                let mut corners = MAX_COVER_CORNERS;
+                // An opaque object hides the art below it by itself.
+                assert_eq!(b.shows_below(&group, everywhere, &below, &mut corners), !visible, "visible: {visible}");
+            }
+        });
     }
 
     /// The open frames looked through for the art below the groups of an import are limited: past the

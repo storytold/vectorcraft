@@ -202,7 +202,7 @@ fn write_checked_in(
                 Ok(File::from(rustix::fs::openat(&dir, ".", OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())?))
             })
         });
-        flushed.map_err(|error| io::Error::new(error.kind(), WrittenError { path: now(&name), error }))
+        flushed.map(drop).map_err(|error| io::Error::new(error.kind(), WrittenError { path: now(&name), error }))
     };
     let open_target = |write: bool| -> io::Result<File> {
         // Opened without `O_CREAT`: a missing target, one removed meanwhile included, is created
@@ -827,6 +827,26 @@ fn sync_written_parent(path: &Path) -> io::Result<()> {
 /// Where the system starts no thread for the flush, this waits for as long as the flush takes.
 #[cfg(unix)]
 pub fn sync_parent(path: &Path) -> io::Result<()> {
+    flush_parent(path).map(drop)
+}
+
+/// This function flushes the directory of the file at `path`, or of the file a symbolic link there
+/// names, as [`sync_parent`] does. It returns `true` when that directory is known to be flushed and
+/// `false` when it has not answered in time.
+#[cfg(unix)]
+pub fn parent_flushed(path: &Path) -> io::Result<bool> {
+    flush_parent(&resolve_link(path)?)
+}
+
+/// Writes flush no directory here, so there is none to wait for.
+#[cfg(not(unix))]
+pub fn parent_flushed(_: &Path) -> io::Result<bool> {
+    Ok(true)
+}
+
+/// [`sync_parent`]: `true` when the directory is known to be flushed.
+#[cfg(unix)]
+fn flush_parent(path: &Path) -> io::Result<bool> {
     #[cfg(test)]
     if DIRECTORY_SYNC_FAILS.with(std::cell::Cell::get) {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "directory flush failed"));

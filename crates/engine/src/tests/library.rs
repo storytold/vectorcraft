@@ -2954,6 +2954,73 @@ fn a_move_or_copy_keeps_the_items_in_a_file_however_a_save_fails() {
     }
 }
 
+/// Another program can make one library's file a link to another's after both were read. Neither
+/// command writes then: each library would write over the other's items.
+#[cfg(unix)]
+#[test]
+fn items_do_not_go_to_a_library_that_shares_the_file() {
+    let dir = vectorcraft_testkit::TempDir::new("library-one-file");
+    let mut s = session();
+    s.libraries.set_dir(Some(dir.to_string_lossy().to_string()));
+    let from = import(&mut s, "From", json!({"charStyles": styles(&[("A", 1.0), ("B", 2.0)])}));
+    let to = import(&mut s, "To", json!({"charStyles": styles(&[("C", 3.0)])}));
+    let file = |id: &str| dir.join(format!("{id}.vclibrary"));
+    std::fs::remove_file(file(&to)).unwrap();
+    std::os::unix::fs::symlink(file(&from), file(&to)).unwrap();
+    let before = std::fs::read(file(&from)).unwrap();
+    let item = |name: &str| json!([{"kind": "charStyle", "item": name}]);
+    for (from, name, to) in [(&from, "A", &to), (&to, "C", &from)] {
+        for command in ["library.copyItems", "library.moveItems"] {
+            let e = s.execute(command, &json!({"library": from, "items": item(name), "to": to})).unwrap_err().to_string();
+            assert!(e.contains("is kept in the same file"), "{command} {from}: {e}");
+        }
+    }
+    assert_eq!(names_in(&mut s, &from, "charStyles"), ["A", "B"]);
+    assert_eq!(names_in(&mut s, &to, "charStyles"), ["C"]);
+    assert_eq!(std::fs::read(file(&from)).unwrap(), before);
+    // A link to a file of its own is another library.
+    let own = vectorcraft_testkit::TempDir::new("library-own-file");
+    std::fs::remove_file(file(&to)).unwrap();
+    std::os::unix::fs::symlink(own.join("Shared.vclibrary"), file(&to)).unwrap();
+    std::fs::write(own.join("Shared.vclibrary"), &before).unwrap();
+    run(&mut s, "library.moveItems", json!({"library": from, "items": item("A"), "to": to}));
+    assert_eq!(names_in(&mut s, &to, "charStyles"), ["C", "A"]);
+}
+
+/// A folder that does not answer in time is not known to be flushed: a move leaves the items where
+/// they are, and a copy, which takes nothing away, is made.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_move_waits_for_a_folder_known_to_be_flushed() {
+    use crate::cmd::fileio::FOLDERS_SILENT;
+    for (command, silent, from_has, to_has) in [
+        ("library.moveItems", true, vec!["A", "B"], vec!["C"]),
+        ("library.moveItems", false, vec!["B"], vec!["C", "A"]),
+        ("library.copyItems", true, vec!["A", "B"], vec!["C", "A"]),
+    ] {
+        let case = format!("{command}, silent: {silent}");
+        let dir = vectorcraft_testkit::TempDir::new("library-folder-silent");
+        let folder = dir.to_string_lossy().to_string();
+        let mut s = session();
+        s.libraries.set_dir(Some(folder.clone()));
+        let from = import(&mut s, "From", json!({"charStyles": styles(&[("A", 1.0), ("B", 2.0)])}));
+        let to = import(&mut s, "To", json!({"charStyles": styles(&[("C", 3.0)])}));
+        FOLDERS_SILENT.set(silent);
+        let r = s.execute(command, &json!({"library": from, "items": [{"kind": "charStyle", "item": "A"}], "to": to}));
+        FOLDERS_SILENT.set(false);
+        if let Err(e) = &r {
+            assert!(e.to_string().contains("the items were not moved"), "{case}: {e}");
+        }
+        assert_eq!(r.is_err(), silent && command == "library.moveItems", "{case}: {r:?}");
+        let mut t = session();
+        t.libraries.set_dir(Some(folder));
+        for s in [&mut s, &mut t] {
+            assert_eq!(names_in(s, &from, "charStyles"), from_has, "{case}");
+            assert_eq!(names_in(s, &to, "charStyles"), to_has, "{case}");
+        }
+    }
+}
+
 /// A new library whose file was written, though its folder could not be flushed, is made.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]

@@ -12465,16 +12465,16 @@ is reused too (`existing: true`), unless another of `items` is that one: two of 
 graphic by its id and by its name, goes once. The file of `to` is written also when `to` has every item already.
 A library file and the symbolic links to it in the library folder are one library, under the name of the file, and
 `library.delete` deletes those links with it. Both
-commands return `{library, to, items: [{kind, item, name, existing}]}` with each item's key and name in `to`. An unknown item or library, and `to` being the library the items are in, are errors that
-change neither library; so is a library file that can't be written, except for a move as follows. When the file of the
+commands return `{library, to, items: [{kind, item, name, existing}]}` with each item's key and name in `to`. An unknown item or library, `to` being the library the items are in, and `to` being a library whose file has become a link
+to the same file since the folder was read are errors that change neither library; so is a library file that can't be written, except for a move as follows. When the file of the
 library the items leave can't be written and taking the new items out of `to` fails too, both libraries keep them. Where
 a folder refuses the replacement file, the library file is overwritten in place, and an overwrite that is cut short
 leaves that file damaged: the error names the copies of the new content and, unless the file was new or empty, of the
 file as it was, the session keeps the library as it was, and its next change writes the file whole again. A move whose
 first library's file is damaged this way leaves the items in both libraries. A library file that is written whole but
 whose folder can't be flushed counts as saved, except that a move doesn't take the items out of their library before the
-file of `to` is flushed: when its folder can't be, the error says that the items were not moved, the file they are in is
-not written and the new items are taken out of `to` again. If that fails too, both libraries keep them. In both cases
+file of `to` is known to be flushed: when its folder can't be or does not answer within two seconds, the error says that
+the items were not moved, the file they are in is not written and the new items are taken out of `to` again. If that fails too, both libraries keep them. In both cases
 that is what the session holds: `library.get` with `to` as `library` shows whether `to` kept the items there, and does
 not read its file, which the failed second save can leave damaged. The error then names the copies to restore the file
 from. Like the other library edits, they are not document undo steps. `library.removeItem` and `library.moveItem` take several items too, as `items: [{kind, item}]` in place of `kind`
@@ -14936,8 +14936,9 @@ and also picks what other shapes share. Its default shortcut is Shift+A, VectorC
 gives Shift+A to another command keeps it there, and the tool then has no shortcut unless the set gives it one.
 Choosing Keep Both in Keyboard Shortcuts leaves Shift+A with the tool too.
 A press on an anchor or a segment picks the anchors at the same place, or the segments with the same ends and handles, on other visible, unlocked paths too (in isolation mode, those in the isolated
-object), and a drag moves or bends them together in one undo step. Points count as shared within 0.002 pt, VectorCraft's
-own value. `mods.shift` at a click adds or removes the shared points together, and during a drag constrains it.
+object), and a drag moves or bends them together in one undo step. Guides, connector lines, the source shapes of a repeat
+and the content of an envelope that is not being edited do not take part. Points count as shared within 0.002 pt,
+VectorCraft's own value. A shared edge that is straight in one of the shapes moves instead of bending. `mods.shift` at a click adds or removes the shared points together, and during a drag constrains it.
 A press on a point or an edge that a shape selected whole shares with one that isn't picks the point or the edge. A
 drag of the fill of a shape that isn't selected whole selects that shape and moves it alone; when it is selected whole,
 the drag moves the whole selection, the points picked on other shapes with the points that share their places included.

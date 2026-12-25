@@ -202,13 +202,13 @@ pub use access::{
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests_readonly;
-#[cfg(all(test, not(target_arch = "wasm32")))]
-pub(crate) use access::WRITES_LEAVE;
 #[cfg(any(unix, windows))]
 pub(crate) use access::naming_refused;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use access::{FOLDERS_SILENT, WRITES_LEAVE};
 pub(crate) use access::{
-    Left, WriteFailed, absolute_path, create_dir, document_path, file_created, file_stamp, hash_file, naming_in_error, read_document_file, read_file,
-    read_file_head, shown_link, shown_path, write_file, write_file_leaving, write_new_file,
+    Left, WriteFailed, absolute_path, create_dir, document_path, file_created, file_stamp, folder_flushed, hash_file, naming_in_error,
+    read_document_file, read_file, read_file_head, shown_link, shown_path, write_file, write_file_leaving, write_new_file,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use access::{Placed, copy_new, file_metadata, hash_file_from_metadata, hash_read_allowed};

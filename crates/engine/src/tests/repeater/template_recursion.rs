@@ -452,6 +452,33 @@ fn a_group_that_a_template_places_is_not_a_needless_group() {
     assert!(!spec(&s, outer).expand(Some(doc)).is_empty());
 }
 
+/// What unwrapping leaves is measured along the Repeater's own axes, as its layout measures it: a
+/// level line has no height to place along level axes, and it has one along turned axes.
+#[test]
+fn a_needless_group_is_told_by_the_repeaters_own_axes() {
+    for (angle, to, needless) in [(0.0, (210.0, 0.0), false), (45.0, (210.0, 0.0), true), (0.0, (210.0, 10.0), true)] {
+        let mut s = session();
+        let art = rect(&mut s, 200.0, 0.0, 10.0, 10.0);
+        name(&mut s, art, "Tile");
+        let group = id_of(&s.execute("object.group", &json!({"ids": [art.0]})).unwrap());
+        name(&mut s, group, "Tile");
+        let outer = tile_repeater(&mut s, &[group]);
+        s.edit("Turn the Repeater round a line", |doc, _| {
+            let NodeKind::Path { path, .. } = &mut doc.node_mut(art).unwrap().kind else { panic!("a path") };
+            *path = craft_geom::shapes::line(Point::new(200.0, 0.0), to.into());
+            let NodeKind::Repeat(spec) = &mut doc.node_mut(outer).unwrap().kind else { panic!("a Repeater") };
+            let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+            grid.angle = angle;
+            Ok(())
+        })
+        .unwrap();
+        select(&mut s, &[group]);
+        let fixed = s.execute("addon.cleanup.fix", &json!({"kinds": ["needlessGroups"], "scope": "selection"})).unwrap();
+        assert_eq!(fixed["total"], u64::from(needless), "a line to {to:?} at {angle} degrees");
+        assert_eq!(s.doc().unwrap().doc.parent_of(art), Some(if needless { outer } else { group }));
+    }
+}
+
 #[test]
 fn cleanup_deletes_a_templates_only_source_after_an_ungroup_beside_it() {
     let mut s = session();

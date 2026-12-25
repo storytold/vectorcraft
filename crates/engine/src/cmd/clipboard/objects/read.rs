@@ -12,7 +12,9 @@ use craft_objects::{Decoded, Payload, Report};
 use vectorcraft_color::cms::{self, Cms, IccProfile, ProfileKind};
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint, Swatch};
 use vectorcraft_doc::appearance::{ArrowAlign, Arrowhead, Dash, FillLayer, LineCap, LineJoin, StrokeAlign, StrokeLayer};
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, ImageBlob, ImageObject, Knockout, LinkInfo, Node, NodeId, NodeKind, TextObject};
+use vectorcraft_doc::{
+    Appearance, AppearanceItem, ColorProfiles, Document, ImageBlob, ImageObject, Knockout, LinkInfo, Node, NodeId, NodeKind, TextObject,
+};
 
 use super::super::Clipboard;
 use super::text;
@@ -78,7 +80,16 @@ pub(super) fn read(decoded: Decoded, destination: &Cms) -> (Clipboard, Report) {
     Clipboard::measure_read(&mut r.doc, fonts);
     let mut clip = Clipboard::from_document(&r.doc);
     clip.source_artboard = r.payload.page.map(|size| Rect::from_origin_size(Point::ZERO, size));
-    clip.source_profiles = Some([destination.settings().rgb.clone(), destination.settings().cmyk.clone()]);
+    let [rgb, cmyk] = [destination.settings().rgb.clone(), destination.settings().cmyk.clone()];
+    // The colors were converted into the destination's spaces, so the SVG, PNG and PDF made of the
+    // clipboard show them through those spaces too.
+    let working = cms::working_settings();
+    let own = |name: &str, working: &str| (cms::canonical_name(name) != cms::canonical_name(working)).then(|| name.to_string());
+    let settings = &mut clip.source_settings;
+    settings.color_profiles = ColorProfiles { rgb: own(&rgb, &working.rgb), cmyk: own(&cmyk, &working.cmyk) };
+    let owners = crate::cmd::colormgmt::carried_owners([settings.color_profiles.rgb.as_deref(), settings.color_profiles.cmyk.as_deref()]);
+    settings.profile_owners.extend(owners);
+    clip.source_profiles = Some([rgb, cmyk]);
     (clip, r.report)
 }
 

@@ -2100,7 +2100,8 @@ impl DirectSelectionTool {
     /// The cursor for the path part a press at `p` takes, in the press's order: an anchor (its
     /// square filled when its path is selected), then a curved segment a drag reshapes (a path's
     /// not selected whole, or a selected blend's spine's). Handles, mesh and spine points, frame
-    /// edges, ruler guides, straight segments and fills keep the plain cursor.
+    /// edges, ruler guides, straight segments, a shared edge that is straight in another shape and
+    /// fills keep the plain cursor.
     fn part_under(&self, cx: &ToolContext, p: Point, m: Mods) -> Option<Cursor> {
         let tol = cx.pick_tol();
         if self.takes_point(cx, p) {
@@ -2124,8 +2125,13 @@ impl DirectSelectionTool {
         let whole = in_selection(cx, h.leaf) && cx.selection.partial(h.leaf).is_none();
         let curve =
             Some(&h).filter(|h| matches!(h.kind, HitKind::Stroke | HitKind::Outline)).and_then(|h| segment_at(cx, h.leaf, p)).filter(|s| s.curved)?;
+        // On a straight edge of another shape, the two move instead of bending.
+        let with = self.segments_with(cx, h.leaf, (curve.si, curve.seg));
+        if with.iter().any(|s| s.straight) {
+            return None;
+        }
         // A press on an edge a shape selected whole shares picks the edge, as on one not selected.
-        (!whole || shared::parts_segment(cx, &self.segments_with(cx, h.leaf, (curve.si, curve.seg)))).then_some(Cursor::ReshapeSegment)
+        (!whole || shared::parts_segment(cx, &with)).then_some(Cursor::ReshapeSegment)
     }
 }
 

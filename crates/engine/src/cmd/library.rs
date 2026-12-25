@@ -479,6 +479,19 @@ impl Libraries {
         }
     }
 
+    /// An error unless the folder of the file of library `id`, which was just saved, is known to be
+    /// flushed. [`Libraries::save`] doesn't wait for a folder that is slow to answer.
+    fn flushed(&self, id: &str) -> Result<()> {
+        self.path(id).map_or(Ok(()), |path| super::fileio::folder_flushed(&path))
+    }
+
+    /// Whether libraries `a` and `b` are kept in one file, which one of them leads to by a link. Links
+    /// are followed when a folder is read ([`library_paths`]); another program can change them later.
+    fn share_a_file(&self, a: &str, b: &str) -> bool {
+        let file = |id: &str| std::fs::canonicalize(self.path(id)?).ok();
+        file(a).is_some_and(|a| file(b) == Some(a))
+    }
+
     /// Change library `id` with `f` and save it; when `f` fails, or the save does, the change is
     /// undone.
     fn change<T>(&mut self, id: &str, f: impl FnOnce(&mut Library) -> Result<T>) -> Result<T> {
@@ -1309,7 +1322,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Copy Library Items",
             [],
             None,
-            "{library?: id or name (default: the current library), items: [{kind, item: name (graphic: id or name)}], to: id or name of another library} copy items to another library, after its items of their kinds and in none of its groups; the originals stay; an item `to` has already (same kind, name and contents) is not added again; a name another item of its kind has there gets a number (`Blue 2`), and an item `to` has under such a numbered name with the same contents is not added again either, unless another of `items` is that one; all are copied or, on an error, none; not undoable → {library, to: its id, items: [{kind, item: name in `to` (graphic: id), name, existing: bool}]}",
+            "{library?: id or name (default: the current library), items: [{kind, item: name (graphic: id or name)}], to: id or name of another library (one kept in the same file is an error)} copy items to another library, after its items of their kinds and in none of its groups; the originals stay; an item `to` has already (same kind, name and contents) is not added again; a name another item of its kind has there gets a number (`Blue 2`), and an item `to` has under such a numbered name with the same contents is not added again either, unless another of `items` is that one; all are copied or, on an error, none; not undoable → {library, to: its id, items: [{kind, item: name in `to` (graphic: id), name, existing: bool}]}",
             always,
             copy_items
         ),
@@ -1318,7 +1331,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Library Items",
             [],
             None,
-            "{library?: id or name (default: the current library), items: [{kind, item: name (graphic: id or name)}], to: id or name of another library} move items to another library: they are added there as library.copyItems adds them, then removed from the library they were in and from its groups; all are moved or, on an error, none (both libraries keep them when the file of the first is left damaged or the file of `to` can't be written again); not undoable → {library, to: its id, items: [{kind, item: name in `to` (graphic: id), name, existing: bool}]}",
+            "{library?: id or name (default: the current library), items: [{kind, item: name (graphic: id or name)}], to: id or name of another library (one kept in the same file is an error)} move items to another library: they are added there as library.copyItems adds them, then, once its file is known to be flushed, removed from the library they were in and from its groups; a document open to edit one of them keeps saving to it; all are moved or, on an error, none (both libraries keep them when the file of the first is left damaged or the file of `to` can't be written again); not undoable → {library, to: its id, items: [{kind, item: name in `to` (graphic: id), name, existing: bool}]}",
             always,
             move_items
         ),
@@ -2490,6 +2503,10 @@ fn to_library(s: &mut Session, p: &Value, cmd: &str, leave: bool) -> Result<Valu
     if to == from {
         return Err(bad(cmd, "`to` is the library the items are in"));
     }
+    // Each would write its own items over the other's.
+    if s.libraries.share_a_file(&from, &to) {
+        return Err(bad(cmd, "`to` is kept in the same file as the library the items are in"));
+    }
     let wanted = items_param(p, cmd)?;
     if wanted.is_empty() {
         return Err(bad(cmd, "missing `items`"));
@@ -2501,10 +2518,11 @@ fn to_library(s: &mut Session, p: &Value, cmd: &str, leave: bool) -> Result<Valu
     // The file is written also when `to` has every item already: another program may have changed it.
     let (got, unflushed) = s.libraries.change_noting(&to, |lib| lib.receive(items, cmd)).map_err(|e| e.error)?;
     if leave {
-        let left = match unflushed {
+        let flushed = unflushed.map_or_else(|| s.libraries.flushed(&to), Err);
+        let left = match flushed {
             // A power cut could still lose the items in `to`: they don't leave the other library.
-            Some(error) => Err(EngineError::Other(format!("the items were not moved: {error}")).into()),
-            None => s.libraries.change_noting(&from, |lib| {
+            Err(error) => Err(EngineError::Other(format!("the items were not moved: {error}")).into()),
+            Ok(()) => s.libraries.change_noting(&from, |lib| {
                 lib.remove_items(&refs);
                 Ok(())
             }),

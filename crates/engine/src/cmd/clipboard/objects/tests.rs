@@ -849,6 +849,31 @@ fn mixed_clipboard_profiles_convert_each_paint_to_the_destination() {
     assert_eq!(super::from_objects_in(decoded, &destination).0.nodes, clip.nodes);
 }
 
+/// The SVG made of a copy that was read for a document with a profile of its own shows the colors
+/// through that profile, which they were converted into.
+#[test]
+fn the_svg_of_a_copy_read_for_a_document_shows_its_colors_through_the_documents_profile() {
+    use vectorcraft_color::cms;
+
+    let mut payload = fixtures::minimal();
+    let CoKind::Path(path) = &mut payload.nodes[0].kind else { panic!("fixture must have a path") };
+    let colour = Colour { space: ColourSpace::Cmyk, components: vec![0.9, 0.2, 0.1, 0.1], profile: None, spot: None };
+    path.fills = vec![CoPaint::Solid(Solid { colour, opacity: 1.0, swatch: None, tint: None })];
+    let bytes = bundle::encode(&payload, &Limits::DEFAULT).unwrap();
+
+    let destination = cms::for_document(None, Some(cms::FOGRA51_CMYK));
+    let (clip, _) = Clipboard::from_copy_in(super::super::OBJECTS, &bytes, &destination).unwrap();
+    let Paint::Solid { color, .. } = clip.nodes[0].appearance.items[0].paint() else { panic!("expected a solid fill") };
+    let shown = cms::with_active(destination, || color.to_hex());
+    assert_ne!(shown, cms::with_active(cms::working(), || color.to_hex()), "the profiles show the color differently");
+    let svg = clip.svg().unwrap();
+    assert!(svg.contains(&shown), "{shown}: {svg}");
+
+    // The profiles that are the working ones are not a document's own.
+    let (clip, _) = Clipboard::from_copy_in(super::super::OBJECTS, &bytes, &cms::working()).unwrap();
+    assert_eq!(clip.source_settings.color_profiles, vectorcraft_doc::ColorProfiles::default());
+}
+
 /// Versions up to 0.27 put Display P3 on the clipboard by its ID alone, and packed it into a file
 /// of another ID. This version sends the file along.
 #[test]

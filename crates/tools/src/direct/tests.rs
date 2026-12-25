@@ -119,6 +119,29 @@ fn the_shared_points_pointers_follow_what_is_under_them() {
     assert_eq!(t.cursor(&c, to, alt), Cursor::SharedPointsCopy);
 }
 
+/// Over an edge with a tiny handle that lies on another shape's straight edge, the Shared Points tool
+/// shows its plain pointer, as a drag there moves the two. Where both have the handle, a drag bends
+/// them, and the pointer says so.
+#[test]
+fn a_shared_edge_that_is_straight_in_one_shape_does_not_offer_to_bend() {
+    let on_edge = Point::new(200.0, 150.0);
+    for (bent, want) in [([true, false], Cursor::SharedPoints), ([false, true], Cursor::SharedPoints), ([true, true], Cursor::SharedPointsSegment)] {
+        let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+        let l = d.layers[0].id;
+        for (i, bent) in bent.into_iter().enumerate() {
+            let id = d.alloc_id();
+            let mut sp = craft_geom::SubPath::polyline(&[Point::new(200.0, 100.0), Point::new(200.0, 200.0)], false);
+            if bent {
+                sp.anchors[1].h_in = Point::new(200.0, 199.999);
+            }
+            d.insert(Some(l), i, Node::path(id, PathData::single(sp), vectorcraft_doc::Appearance::default_art())).unwrap();
+        }
+        let (none, p) = (Selection::default(), paint());
+        let c = cx(&d, &none, &p);
+        assert_eq!(DirectSelectionTool::shared_points().cursor(&c, on_edge, Mods::default()), want, "bent: {bent:?}");
+    }
+}
+
 /// #414: a ruler guide is picked over the art, but an anchor on it is picked first.
 #[test]
 fn direct_and_group_selection_pick_ruler_guides() {
