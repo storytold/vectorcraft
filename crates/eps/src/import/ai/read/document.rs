@@ -1823,6 +1823,19 @@ impl<'a> Reader<'a> {
         (styles, ids, (!notes.is_empty()).then(|| notes.join(" ")))
     }
 
+    /// An error that names everything in the data that isn't read, when there is any.
+    fn check_supported(&mut self) -> Result<(), String> {
+        if !self.unknown.is_empty() {
+            let ops: Vec<String> = self.unknown.iter().map(|o| format!("`{o}`")).collect();
+            self.unsupported.insert(format!("operators VectorCraft doesn't know ({})", ops.join(", ")));
+        }
+        if !self.unsupported.is_empty() {
+            let list: Vec<&str> = self.unsupported.iter().map(String::as_str).collect();
+            return Err(format!("it has {}, which VectorCraft doesn't read from it yet", join_and(&list)));
+        }
+        Ok(())
+    }
+
     pub(super) fn finish(mut self) -> Result<Structure, String> {
         if self.graph.is_some() {
             self.graph_plain();
@@ -1837,14 +1850,7 @@ impl<'a> Reader<'a> {
         if self.trace.take().is_some() {
             self.warn(super::trace::DRAWN);
         }
-        if !self.unknown.is_empty() {
-            let ops: Vec<String> = self.unknown.iter().map(|o| format!("`{o}`")).collect();
-            self.unsupported.insert(format!("operators VectorCraft doesn't know ({})", ops.join(", ")));
-        }
-        if !self.unsupported.is_empty() {
-            let list: Vec<&str> = self.unsupported.iter().map(String::as_str).collect();
-            return Err(format!("it has {}, which VectorCraft doesn't read from it yet", join_and(&list)));
-        }
+        self.check_supported()?;
         if self.doc.layers.is_empty() {
             return Err("it has no layers".into());
         }
