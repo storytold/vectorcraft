@@ -1931,6 +1931,13 @@ fn libraries(what: &str, data: &str) -> Result<(), TestCaseError> {
         ] {
             if let Some(item) = got[list].get(0) {
                 let _ = no_panic(s.execute("library.use", &json!({"library": lib, "kind": kind, "item": item[key]})));
+                // Opened for editing, changed and saved back into the library, then closed.
+                if kind == "graphic" && no_panic(s.execute("library.editGraphic", &json!({"library": lib, "item": item[key]}))).is_ok() {
+                    let _ = no_panic(s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 5, "height": 5})));
+                    let _ = no_panic(s.execute("document.save", &json!({})));
+                    let closed = no_panic(s.execute("file.close", &json!({})));
+                    assert!(closed.is_ok(), "the graphic's document closes: {closed:?}");
+                }
                 let to = json!({"library": lib, "kind": kind, "item": item[key], "group": got["groups"][0]["name"]});
                 let _ = no_panic(s.execute("library.moveItem", &to));
                 // Next to the last item of its kind, whatever group that is in.
@@ -8385,6 +8392,7 @@ const SCRIPT_PIECES: &[&str] = &[
     "#target acme",
     "//@include 'a.jsxinc'",
     "#includepath 'x;..'",
+    "#engine '$lib'",
     "#pragma",
     "app",
     "activeDocument",
@@ -9098,6 +9106,11 @@ deep_files! {
     // PDF: clips inside clips (saved states never restored); arrays in arrays as an operand and as
     // an object; dictionaries in dictionaries as a resource and inline; marked content never ended.
     pdf_clips_in_clips: "clips.pdf", deep_pdf(&format!("{} 0 0 5 5 re f", "q 0 0 50 50 re W n ".repeat(20_000)), "<< >>");
+    pdf_clips_in_clips_of_a_knockout_group: "knockout.pdf", {
+        let clips = "-20 0 m 120 0 l 50 140 l h W n ".repeat(20_000);
+        let form = "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /K true >>";
+        handmade_pdf_with("/X0 Do", "<< /XObject << /X0 5 0 R >> >>", "[0 0 100 100]", &[packed(form, &format!("0 0 100 100 re f {clips} 40 40 5 5 re f"))])
+    };
     pdf_arrays_in_an_operand: "arrays.pdf", deep_pdf(&format!("BT {}{} TJ ET 0 0 5 5 re f", "[".repeat(100_000), "]".repeat(100_000)), "<< >>");
     pdf_arrays_in_an_object: "boxes.pdf", handmade_pdf("0 0 5 5 re f", "<< >>", &format!("{}0 0 100 100{}", "[".repeat(100_000), "]".repeat(100_000)));
     pdf_dictionaries_in_resources: "dicts.pdf", deep_pdf("0 0 5 5 re f", &format!("{}{}", "<< /A ".repeat(50_000), ">> ".repeat(50_000)));

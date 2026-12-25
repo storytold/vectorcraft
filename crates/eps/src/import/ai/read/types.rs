@@ -503,6 +503,8 @@ pub(super) struct SymbolHead {
     /// Its 9-slice guides are on: their grid, when the dictionary has a whole one.
     pub(super) guides: Option<Option<crate::symbol_guides::Grid>>,
     pub(super) dynamic: bool,
+    /// The base symbol and the replacements that make it a variant, by their names in the file.
+    pub(super) variant: Option<vectorcraft_doc::SymbolVariant>,
     /// The objects of its art that have an id for the instances' changes, with that id
     /// ([`super::dynamic`]).
     pub(super) parts: Vec<(NodeId, String)>,

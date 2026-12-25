@@ -1211,7 +1211,8 @@ fn long_values_and_searches_for_text_are_refused_past_the_limits_only() {
     let refused = |body: &str| import_with(&svg(body), &ImportOptions::default()).unwrap_err();
     let filled = |bytes: usize, shapes: usize| {
         let shapes = r#"<rect width="60" height="60"/>"#.repeat(shapes);
-        format!(r#"<g fill="{:<bytes$}">{shapes}</g>"#, "red")
+        // Padded with spaces: `format!` takes no width over 65,535.
+        format!(r#"<g fill="red{}">{shapes}</g>"#, " ".repeat(bytes - 3))
     };
     // 1 MiB counts as 32,768 elements read.
     let err = refused(&filled(1 << 20, 50_000_000 / 32_768 + 1));
