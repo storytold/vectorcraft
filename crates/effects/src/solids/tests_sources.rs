@@ -752,7 +752,8 @@ fn an_envelope_around_too_many_copies_is_refused_before_they_are_made() {
 /// Counted before an envelope is evaluated, a Repeat's copies hold the steps of a blend in it that
 /// has a number of steps of its own. The steps of another blend depend on how a copy is turned and
 /// scaled, so only its keys count. A Repeater's copy counts once, and not at all when one of its
-/// sources is hidden.
+/// sources is hidden. A gradient mesh counts its patches, an Intertwine its members and a Shaper
+/// group the shapes it draws.
 #[test]
 fn the_objects_counted_before_an_envelope_is_evaluated_are_the_fewest_it_leaves() {
     let d = document();
@@ -781,6 +782,10 @@ fn the_objects_counted_before_an_envelope_is_evaluated_are_the_fewest_it_leaves(
     let mut hidden = rect(35, 0.0, 0.0, 40.0, 40.0, 0.0);
     hidden.visible = false;
     assert_eq!(fewest(&repeater(vec![blend(30, 3), hidden])), 0);
+    assert_eq!(counted(mesh(50, 2, 3, |_| 0.5)), 6, "a piece for each patch");
+    assert_eq!(counted(intertwine(50)), 2, "the members, without the raised part");
+    let square = |id: u64| rect(id, 0.0, 0.0, 10.0, 10.0, 0.0);
+    assert_eq!(counted(shaper_group(50, vec![square(51), square(52), square(53)], vec![square(54), square(55)])), 2, "the shapes drawn");
 }
 
 /// The solids of a live object or a symbol instance that an envelope with Distort Appearance bends
