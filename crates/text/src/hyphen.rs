@@ -549,7 +549,8 @@ mod tests {
             }
         }
         // A letter the language does not use, and in Greek a letter with a breathing, keep the word whole.
-        for (tag, word) in [("et", "arvutiq"), ("lt", "vaikasx"), ("sk", "počítačq"), ("sl", "knjižnicać"), ("el", "ἄνθρωπος"), ("uk", "словникы")] {
+        for (tag, word) in [("et", "arvutiq"), ("lt", "vaikasx"), ("sk", "počítačq"), ("sl", "knjižnicać"), ("el", "ἄνθρωπος"), ("uk", "словникы")]
+        {
             assert!(hyphen_points_for_language(word, &open(), Some(tag)).is_empty(), "{tag}: {word}");
         }
         // Capitals, which Greek writes without accents, stay whole; one capital keeps the points.

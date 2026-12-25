@@ -220,17 +220,15 @@ impl Tool for TypeTool {
             let style = edit::with_insert_font(own, family, style);
             return self.replace(cx, "", Some(TypeFragment { runs: vec![TextRun::new(s, style)], ..Default::default() }));
         }
-        // Pasting what we copied keeps its formatting (unless pasted text is kept plain).
-        if !committing && !s.is_empty() && s == self.clipboard.text() && !cx.paste_plain_text {
+        // Pasting what we copied keeps its formatting (unless pasted text is kept plain). The same
+        // text typed on the keyboard is no paste.
+        if !committing && !cx.typed_from_keyboard && !s.is_empty() && s == self.clipboard.text() && !cx.paste_plain_text {
             let copied = self.copied_type(cx);
             return self.replace(cx, "", Some(copied));
         }
-        // A letter that makes the closing quote before it an apostrophe takes its place with it.
-        if let Some(quote) = self.apostrophe_before(cx, &s) {
-            (self.anchor, self.caret) = (quote, self.sel().1);
-            return self.replace(cx, &format!("’{s}"), None);
-        }
-        let mut out = self.replace(cx, &s, None);
+        // A letter may make the closing quote before it an apostrophe.
+        let quote = self.apostrophe_before(cx, &s);
+        let mut out = self.replace_after(cx, quote, &s, None);
         if list_space {
             out.extend(self.start_typed_list(cx));
         }

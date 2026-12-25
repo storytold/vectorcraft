@@ -337,6 +337,79 @@ fn an_apostrophe_between_letters_is_set_as_one_in_every_document_language() {
     assert_eq!(text(&s, id).runs.len(), 3);
     s.execute("type.smartPunctuation", &json!({"scope": "document"})).unwrap();
     assert_eq!(text(&s, id).plain_text(), "‹d’or›");
+    // Next to a ligature character that Smart Punctuation makes in the same pass.
+    let id = NodeId(s.execute("text.create", &json!({"x": 10, "y": 90, "text": "d'fil", "font": "Source Sans 3"})).unwrap()["id"].as_u64().unwrap());
+    s.execute("type.smartPunctuation", &json!({"scope": "document", "fiLigatures": true})).unwrap();
+    assert_eq!(text(&s, id).plain_text(), "d’\u{fb01}l");
+}
+
+/// In a language whose closing single quote also closes double quotes, a typed quote stays one when
+/// a letter follows it, and Smart Punctuation sets an apostrophe.
+#[test]
+fn a_typed_quote_that_also_closes_double_quotes_stays_a_quote() {
+    for language in ["Bulgarian", "Lithuanian"] {
+        let mut s = session();
+        s.execute("document.setup", &json!({"language": language})).unwrap();
+        let typed = type_at(&mut s, 50.0, 50.0, &["a", "'", "b"]);
+        assert_eq!(text(&s, typed).plain_text(), "a“b", "typed in {language}");
+        let id = create_text(&mut s, "a'b");
+        s.execute("type.smartPunctuation", &json!({"scope": "document"})).unwrap();
+        assert_eq!(text(&s, id).plain_text(), "a’b", "converted in {language}");
+    }
+}
+
+/// A letter typed after a closing quote makes it an apostrophe also when the tool holds copied type
+/// of that letter: only a paste takes the copied formatting.
+#[test]
+fn a_typed_letter_that_was_copied_is_no_paste() {
+    let mut s = session();
+    s.execute("document.setup", &json!({"language": "French"})).unwrap();
+    let v = ViewInfo::default();
+    let id = create_text(&mut s, "l›");
+    let mut copied = text(&s, id).runs[0].clone();
+    copied.text = "e".into();
+    copied.style.size = 60.0;
+    s.select_tool("type", v).unwrap();
+    s.set_tool_option("textSelection", &json!({"id": id.0, "start": "l›".len(), "end": "l›".len()}));
+    s.set_tool_option("copy", &json!([copied]));
+    s.tool_typed_text("e", v).unwrap();
+    s.keep_typing().unwrap();
+    let typed = text(&s, id);
+    assert_eq!(typed.plain_text(), "l’e");
+    assert_eq!(typed.runs.len(), 1, "the typed letter takes the look at the caret");
+    // The same text pasted keeps its formatting.
+    s.tool_text("e", v).unwrap();
+    s.keep_typing().unwrap();
+    let pasted = text(&s, id);
+    assert_eq!(pasted.plain_text(), "l’ee");
+    assert_eq!(pasted.runs.last().unwrap().style.size, 60.0);
+}
+
+/// Ruby that ends with a closing quote stays on it when a letter typed after it makes the quote an
+/// apostrophe, whatever the quote's length in bytes, and one undo step takes the typing back.
+#[test]
+fn ruby_before_a_typed_letter_does_not_grow_when_the_quote_becomes_an_apostrophe() {
+    // `›` has as many bytes as `’`; `»` has fewer.
+    for (language, quoted) in [("French", "l›"), ("Romanian", "l»")] {
+        let mut s = session();
+        s.execute("document.setup", &json!({"language": language})).unwrap();
+        // The letter goes in at the caret, or over a selected character.
+        for (after, over) in [("", 0), ("x", 1)] {
+            let id = create_text(&mut s, &format!("{quoted}{after}z"));
+            s.execute("type.ruby", &json!({"ids": [id.0], "text": "r", "start": 0, "end": quoted.len()})).unwrap();
+            let before = text(&s, id);
+            let v = ViewInfo::default();
+            s.select_tool("type", v).unwrap();
+            s.set_tool_option("textSelection", &json!({"id": id.0, "start": quoted.len(), "end": quoted.len() + over}));
+            s.tool_typed_text("e", v).unwrap();
+            s.keep_typing().unwrap();
+            let typed = text(&s, id);
+            assert_eq!(typed.plain_text(), "l’ez", "{language}, {over} selected");
+            assert_eq!(typed.ruby.iter().map(|r| (r.start, r.end)).collect::<Vec<_>>(), [(0, "l’".len())], "{language}, {over} selected");
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(text(&s, id), before, "{language}, {over} selected");
+        }
+    }
 }
 
 #[test]

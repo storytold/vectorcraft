@@ -23074,9 +23074,12 @@ the same paragraph, as Shift+Enter does; `char: "paragraphReturn"` inserts a lin
 - `fiLigatures` (default `false`): ff, fi and ffi become the ligature characters U+FB00, U+FB01 and U+FB03.
 - `flLigatures` (default `false`): ff, fl and ffl become U+FB00, U+FB02 and U+FB04. The longest match is taken first.
 - `quotes` (default `true`): straight quotes become the Document Setup quotes. A `'` between two
-  letters is an apostrophe and becomes `’`; one after the last letter of a word becomes the closing single quote. With
+  Latin, Greek, Cyrillic or Armenian letters, ligature characters included, is an apostrophe and becomes `’`; one after
+  the last letter of a word, or between letters of other scripts (`東'京`), becomes the closing single quote. With
   straight single quotes picked in Document Setup it stays `'`. Quotes typed with Use Typographer's Quotes on follow
-  the same rule: the closing quote becomes `’` when a letter is typed after it.
+  the same rule: the closing quote becomes `’` when such a letter is typed after it. Where the closing single quote also
+  closes double quotes, as in Bulgarian and Lithuanian, the typed one stays a quote: typing `a'b` gives `a“b`, and Smart
+  Punctuation makes `a'b` into `a’b`.
 - `spaces` (default `false`): two or more spaces after a period become one.
 - `dashes` (default `true`): `--` becomes an en dash and `---` an em dash.
 - `ellipsis` (default `true`): `...` becomes an ellipsis.

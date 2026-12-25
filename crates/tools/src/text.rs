@@ -633,6 +633,13 @@ impl TypeTool {
     /// Replace the selection with `insert` (or with the copied type `styled`) inside the typing
     /// session.
     fn replace(&mut self, cx: &ToolContext, insert: &str, styled: Option<TypeFragment>) -> Vec<Action> {
+        self.replace_after(cx, None, insert, styled)
+    }
+
+    /// [`Self::replace`], where the quote from byte `quote` to the selection
+    /// ([`Self::apostrophe_before`]) first becomes `’`. That is an edit of its own, so ruby that
+    /// ends with the quote does not grow over the inserted text.
+    fn replace_after(&mut self, cx: &ToolContext, quote: Option<usize>, insert: &str, styled: Option<TypeFragment>) -> Vec<Action> {
         let Some(id) = self.editing else { return vec![] };
         let pending = cx.deferred_text_preview.then(|| self.current(cx)).flatten();
         let Some(t) = pending.as_ref().or_else(|| Self::text(cx, id)) else {
@@ -653,12 +660,18 @@ impl TypeTool {
         let fresh = self.typing.is_none();
         let mut ty = self.typing.take().unwrap_or_else(|| Typing::new(t, others));
         let len = edit::runs_len(&ty.cur);
-        let (a, b) = (self.caret.min(self.anchor).min(len), self.caret.max(self.anchor).min(len));
-        ty.touch(a, b, len);
+        let (mut a, mut b) = (self.caret.min(self.anchor).min(len), self.caret.max(self.anchor).min(len));
+        ty.touch(quote.map_or(a, |q| q.min(a)), b, len);
         // The document may still hold the text from before a deferred preview.
         let mut after = t.clone();
         ty.apply_to(&mut after);
         let unedited = (fresh && ty.clear.is_empty()).then(|| after.clone());
+        let styles = TypeStyles::of(cx.doc);
+        if let Some(quote) = quote {
+            let selected = b - a;
+            a = edit::replace_plain(&mut after, quote, a, "’", &styles);
+            b = a + selected;
+        }
         let around = edit::ParagraphEdit::of(&after, a, b);
         let plain = styled.as_ref().is_none_or(|f| f.runs.is_empty());
         let caret = match styled {
@@ -672,7 +685,6 @@ impl TypeTool {
             }
             None => edit::replace_text(&mut after, a, b, insert, None),
         };
-        let styles = TypeStyles::of(cx.doc);
         around.follow(&mut after, caret, plain, &styles);
         self.caret = caret;
         self.anchor = caret;

@@ -158,10 +158,10 @@ impl Quotes {
     }
 
     /// `text` with straight quotes (`"` and `'`) replaced by these quotes: opening or closing by
-    /// context. A `'` between two letters is an apostrophe, `’`; one after the last letter of a word
-    /// is a closing single quote. `before` is the two characters before `text`, the nearer one last,
-    /// and is updated to its last two, so text can be converted in pieces; `next` is the character
-    /// after `text`.
+    /// context. A `'` between two Latin, Greek, Cyrillic or Armenian letters is an apostrophe, `’`;
+    /// one after the last letter of a word is a closing single quote. `before` is the two characters
+    /// before `text`, the nearer one last, and is updated to its last two, so text can be converted
+    /// in pieces; `next` is the character after `text`.
     pub fn apply(&self, text: &str, before: &mut [Option<char>; 2], next: Option<char>) -> String {
         let mut out = String::with_capacity(text.len());
         let mut quote_opened = None;
@@ -184,11 +184,26 @@ impl Quotes {
     }
 
     /// Is a `'` between `prev` and `next` an apostrophe: between two letters, whose accents may be
-    /// characters of their own? The letters are Latin, Greek, Cyrillic or Armenian ones: Japanese and
-    /// other scripts go on right after a closing quote. Single quotes that are one and the same
-    /// character (`'…'`) keep it.
+    /// characters of their own? The letters are Latin, Greek, Cyrillic or Armenian ones, ligature
+    /// characters (`ﬁ`) included: Japanese and other scripts go on right after a closing quote.
+    /// Single quotes that are one and the same character (`'…'`) keep it.
     fn is_apostrophe(&self, prev: Option<char>, next: Option<char>) -> bool {
-        let letter = |c: char| c.is_alphabetic() && matches!(c, ..'\u{590}' | '\u{1e00}'..='\u{1fff}');
+        // Besides the first blocks and Latin Extended Additional with Greek Extended: Latin
+        // Extended-C, Cyrillic Extended-B, Latin Extended-D and -E, and the Latin and Armenian
+        // ligatures.
+        let letter = |c: char| {
+            c.is_alphabetic()
+                && matches!(
+                    c,
+                    ..'\u{590}'
+                        | '\u{1e00}'..='\u{1fff}'
+                        | '\u{2c60}'..='\u{2c7f}'
+                        | '\u{a640}'..='\u{a69f}'
+                        | '\u{a720}'..='\u{a7ff}'
+                        | '\u{ab30}'..='\u{ab6f}'
+                        | '\u{fb00}'..='\u{fb17}'
+                )
+        };
         self.single[0] != self.single[1] && prev.is_some_and(|c| letter(c) || matches!(c, '\u{300}'..='\u{36f}')) && next.is_some_and(letter)
     }
 
@@ -585,6 +600,9 @@ mod tests {
             ("English: USA", "it's 'x'", "it’s ‘x’"),
             // Japanese sets no space after a closing quote.
             ("Japanese", "\"'東京'と言った\"", "「『東京』と言った」"),
+            // Ligature characters are letters, on either side.
+            ("French", "d'\u{fb01}l", "d’\u{fb01}l"),
+            ("French", "o\u{fb00}'a", "o\u{fb00}’a"),
         ] {
             assert_eq!(quoted(language_quotes(name).unwrap(), text), expected, "{name}: {text}");
         }
