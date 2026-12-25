@@ -22,6 +22,12 @@
 //!   ends at a paragraph that is less deep, and a nested one also with the cell it is in.
 //! - A nested row can end in the text, outside of that group. The definitions in the text may be its own
 //!   then, so they don't count for the row around it.
+//! - When definitions come again in the text of a row, other than its first ones, and a cell or a row of a
+//!   nested table ends next, whose they are isn't known. The nested row merges cells only by definitions in
+//!   its group, and the row around it only by ones that come after its last nested cell.
+//! - A nested cell whose paragraph has no `\itap` is one of a table that is two deep. When a row that is
+//!   deeper ends with too few cells after it, the cell can be one of that row, and the next row that is two
+//!   deep merges none.
 //! - A row must have as many cells as definitions, and one that hasn't merges no cells.
 //! - A row that the file doesn't end merges no cells. Neither do the cells of a row past [`MAX_CELLS`] and
 //!   of tables nested deeper than [`MAX_NESTED`]: their text is placed.
@@ -57,7 +63,7 @@ enum Merge {
 }
 
 /// A cell's definition.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Cell {
     /// Its right edge, in twips.
     right: i32,
@@ -67,6 +73,9 @@ struct Cell {
 
 /// The left and right edges of a cell or a set of cells.
 type Edges = (i32, i32);
+
+/// The definitions of a table's rows: [`Table::cells`], [`Table::defined`] and [`Table::left`].
+type Definitions = (Vec<Cell>, usize, i32);
 
 /// The table being read at one depth.
 #[derive(Default)]
@@ -81,6 +90,14 @@ pub(super) struct Table {
     cell: Cell,
     /// The left edge of its rows (`\trleft`).
     left: i32,
+    /// The row's definitions before a `\trowd` that came again in it, until the next cell or row ends.
+    before: Option<Definitions>,
+    /// The row has had definitions that can be those of a row nested in it.
+    unclear: bool,
+    /// A cell without `\itap` has ended since the last row of a nested table.
+    loose: bool,
+    /// Some of the row's cells can be those of a row nested in it.
+    unsure: bool,
     /// The first and the last of [`Scan::texts`] in each cell of the row that has ended.
     ended: Vec<(usize, usize)>,
     /// The first of them in the cell being read.
@@ -113,9 +130,29 @@ impl Scan {
         self.tables.get_mut(depth.checked_sub(1)?)
     }
 
+    /// A cell or a row of the table at `depth` ends. Definitions that came again in the text before it are
+    /// those of the outermost row, unless the cell or row is nested: then they can be those of either.
+    fn settle_definitions(&mut self, depth: usize) {
+        let Some(outer) = self.tables.first_mut() else { return };
+        let Some((cells, defined, left)) = outer.before.take().filter(|_| depth > 1) else { return };
+        outer.unclear |= (&cells, defined, left) != (&outer.cells, outer.defined, outer.left);
+        if outer.unclear {
+            outer.cells.clear();
+            outer.defined = 0;
+        }
+        // The nested row doesn't have the definitions of the one before it when these can be its own.
+        if let Some(table) = self.table(depth)
+            && !table.begun
+        {
+            table.cells.clear();
+            table.defined = 0;
+        }
+    }
+
     /// A cell of the table at `depth` ends.
     fn end_cell(&mut self, depth: usize) {
         self.tables.truncate(depth);
+        self.settle_definitions(depth);
         let end = self.texts.len();
         if let Some(table) = self.table(depth) {
             let start = std::mem::replace(&mut table.start, end + 1);
@@ -131,9 +168,16 @@ impl Scan {
     /// A row of the table at `depth` ends.
     fn end_row(&mut self, depth: usize) {
         self.tables.truncate(depth);
+        self.settle_definitions(depth);
+        if depth > 1 {
+            let whole = self.tables.get(depth - 1).is_some_and(|table| table.count > 0 && table.count == table.defined);
+            if let Some(table) = self.tables.get_mut(1) {
+                table.unsure |= std::mem::take(&mut table.loose) && depth > 2 && !whole;
+            }
+        }
         let next = self.texts.len() + 1;
         let covered = self.table(depth).map(|table| {
-            (table.start, table.begun) = (next, false);
+            (table.start, table.begun, table.unclear) = (next, false, false);
             table.merge()
         });
         for ((start, end), text) in covered.unwrap_or_default() {
@@ -159,12 +203,13 @@ impl Table {
     /// Ends the row: the covered ones of its cells, and what the last text of each is.
     fn merge(&mut self) -> Vec<((usize, usize), Text)> {
         let (ended, count) = (std::mem::take(&mut self.ended), std::mem::take(&mut self.count));
+        let unsure = std::mem::take(&mut self.unsure);
         let mut covered = vec![];
         if ended.is_empty() {
             return covered;
         }
         // With another number of cells than of definitions, which one each cell has isn't known.
-        if count != self.defined {
+        if unsure || count != self.defined {
             self.sets.clear();
             return covered;
         }
@@ -311,7 +356,10 @@ impl Reader {
         let v = n.unwrap_or(0);
         match w {
             "trowd" => {
-                table.cells.clear();
+                let cells = std::mem::take(&mut table.cells);
+                if in_text && table.begun && table.before.is_none() && (table.defined > 0 || table.unclear) {
+                    table.before = Some((cells, table.defined, table.left));
+                }
                 (table.begun, table.defined, table.cell, table.left) = (true, 0, Cell::default(), 0);
             }
             "trleft" => table.left = v,
@@ -340,7 +388,8 @@ impl Reader {
         let hidden = self.left_out();
         let depth = if nested { self.table_depth().max(2) } else { 1 };
         // A nested cell without `\itap` can be one of a row at any depth.
-        let tab_depth = if nested && self.table_depth() < 2 { usize::MAX } else { depth };
+        let loose = nested && self.table_depth() < 2;
+        let tab_depth = if loose { usize::MAX } else { depth };
         match self.cells.text() {
             Text::Placed => {
                 self.flow.hidden_end = hidden.then_some(depth);
@@ -386,7 +435,12 @@ impl Reader {
         // The text after a hidden mark can go on in the formatting of the text before it.
         self.flow.covered_end = self.covered().then_some((para, Chars { hidden: false, ..chars }));
         match &mut self.cells.scan {
-            Some(scan) => scan.end_cell(depth),
+            Some(scan) => {
+                scan.end_cell(depth);
+                if loose && let Some(table) = scan.tables.get_mut(1) {
+                    table.loose = true;
+                }
+            }
             None => self.cells.ended += 1,
         }
     }
@@ -624,6 +678,55 @@ mod tests {
         // A paragraph that doesn't say that it is in the nested table.
         let table = nested(2, &[(A, 100), (ACROSS, 200), ("", 300)], &["a", r"x\par\pard\intbl y", "b"]);
         assert_eq!(text(&(table + r"\pard after")), "a\tb\nafter");
+    }
+
+    #[test]
+    fn definitions_that_can_be_those_of_a_nested_row_hide_no_text() {
+        let (merged, plain) = ([(A, 50), (ACROSS, 90)], [("", 50), ("", 90)]);
+        // The row's definitions are in the text before its cells, and in its group in `own`.
+        let inner = |before: &str, own: &str| {
+            let cells = r"\pard\intbl\itap2 y\nestcell z\nestcell";
+            format!(r"{before}{cells}{{\*\nesttableprops{own}\nestrow}}")
+        };
+        // The row around the nested one merges cells when its definitions come again after it.
+        let covering = defs(&[(A, 100), (ACROSS, 200)]);
+        let covered = [covering.as_str(), r"\pard\intbl a\cell ", &inner(&defs(&plain), &defs(&plain)), r"\pard\intbl x\cell"].concat();
+        assert_eq!(text(&format!(r"{covered}\row\pard b")), "a\ty\tz\nx\nb");
+        assert_eq!(text(&format!(r"{covered}{covering}\row\pard b")), "a\nb");
+        // The merged cells of the nested row cover none of the row around it.
+        let around = |inner: &str| defs(&[("", 100), ("", 200)]) + inner + r"\pard\intbl b\cell c\cell\row ";
+        assert_eq!(text(&around(&inner(&defs(&merged), &defs(&merged)))), "y\nb\tc");
+        assert_eq!(text(&around(&inner(&defs(&merged), ""))), "y\tz\nb\tc", "definitions only in the text");
+        // The row doesn't have the definitions of the nested row before it either.
+        let two = nested(2, &merged, &["p", "q"]) + &inner(&defs(&plain), "");
+        assert_eq!(text(&around(&two)), "p\ny\tz\nb\tc");
+        // Definitions between the nested cells and the end of their row.
+        let after = r"\pard\intbl\itap2 y\nestcell z\nestcell".to_string() + &defs(&merged) + r"{\*\nesttableprops\nestrow}";
+        assert_eq!(text(&around(&after)), "y\tz\nb\tc");
+        // Two nested rows with the same definitions, and the ones of a row that was given up.
+        let twice = inner(&defs(&merged), "").repeat(2);
+        assert_eq!(text(&around(&twice)), "y\tz\ny\tz\nb\tc");
+        let given_up = covering.clone() + r"\pard and\par " + &around(&nested(2, &[("", 90)], &["z"]));
+        assert_eq!(text(&given_up), "and\nz\nb\tc");
+        // A nested row that ends in the text, with its definitions on both sides of its cells, after a row.
+        let both = format!(r"\pard\intbl\itap2{0} y\nestcell z\nestcell{0}\nestrow\pard\intbl d\cell e\cell\row ", defs(&merged));
+        assert_eq!(text(&(row(&[("", 100), ("", 200)], &["a", "b"]) + &both)), "a\tb\ny\tz\nd\te");
+        // A `\trowd` without definitions before the row's own.
+        let empty = [r"\trowd", &covering, &nested(2, &[("", 90)], &["z"]), r"\pard\intbl b\cell c\cell\row\pard d"].concat();
+        assert_eq!(text(&empty), "z\nb\nd");
+    }
+
+    #[test]
+    fn cells_that_can_be_those_of_a_deeper_row_are_kept() {
+        // The first three cells are those of the deeper row, and only the first one says how deep it is.
+        let deep = r"\pard\intbl\itap3 p\nestcell\pard\intbl x\nestcell\pard\intbl q\nestcell\pard\intbl\itap3";
+        let deep = deep.to_string() + r"{\*\nesttableprops\trowd\cellx30\cellx60\cellx90\nestrow}";
+        let table = deep + &nested(2, &[(A, 100), (ACROSS, 200), ("", 300)], &["r"]);
+        assert_eq!(text(&(table + r"\pard after")), "p\tx\tq\nr\nafter");
+        // A deeper row that has all of its cells takes none of those before it.
+        let held = r"\pard\intbl a\nestcell".to_string() + &nested(3, &[("", 50), ("", 90)], &["p", "q"]);
+        let table = held + r"\pard\intbl x\nestcell{\*\nesttableprops\trowd\clmgf\cellx100\clmrg\cellx200\nestrow}";
+        assert_eq!(text(&(table + r"\pard after")), "a\nafter");
     }
 
     #[test]
