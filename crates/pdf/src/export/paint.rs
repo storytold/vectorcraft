@@ -416,7 +416,24 @@ impl Exporter<'_> {
     /// document's colour spaces, so the file carries press values.
     fn col(&mut self, c: &Color) -> krilla::color::Color {
         let c = self.page_color(c);
-        color(&c)
+        color(&self.gray_ink(c))
+    }
+
+    /// Are grays written as black ink: is the art drawn in a file whose CMYK colors are DeviceCMYK
+    /// ([`ColorOut::device_cmyk`](crate::output::ColorOut::device_cmyk))? A RIP can convert the
+    /// profile that would tag them to four inks. Opacity mask art keeps its grays, which mask by
+    /// their brightness on screen.
+    fn grays_are_ink(&self) -> bool {
+        self.out.device_cmyk() && self.image_left_out.is_none()
+    }
+
+    /// `c`, as [`Self::page_color`] gives it, or its black ink when it is a gray that is written so
+    /// ([`Self::grays_are_ink`]).
+    pub(super) fn gray_ink(&self, c: Color) -> Color {
+        match c {
+            Color::Gray { k } if self.grays_are_ink() => Color::cmyk(0.0, 0.0, 0.0, k),
+            c => c,
+        }
     }
 
     /// Color `c` as [`Self::col`] writes it, before it becomes the PDF writer's color.

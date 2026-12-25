@@ -382,6 +382,7 @@ impl Writer {
         let bytes = if lab { crate::lab_spot::lab_alternates(bytes, &self.lab_spots, self.mixes_in_cmyk)? } else { bytes };
         let bytes =
             if self.rgb_spots.is_empty() { bytes } else { crate::rgb_spot::rgb_alternates(bytes, &self.rgb_spots, self.out.tagged, self.version)? };
+        let bytes = if self.out.device_cmyk() { crate::gray_images::untagged(bytes, self.version)? } else { bytes };
         let (bytes, settings) = self.out.write_catalog(bytes, display_doc_title)?;
         self.warnings.extend(self.rgb_in_cmyk.warning());
         Ok((crate::pdfx::finish(bytes, self.out.standard, self.pdf13)?, self.warnings, settings))
@@ -478,10 +479,10 @@ fn cmyk_group(dict: &mut [u8], spaces: &[(String, String)]) {
     dict.copy_from_slice(new.as_bytes());
 }
 
-/// Object numbers of the groups luminosity soft masks draw, and of the forms and patterns that only
-/// they draw, at any depth. The writer writes identical forms once: one that a page or an alpha
+/// Object numbers of the groups luminosity soft masks draw, and of the forms, images and patterns that
+/// only they draw, at any depth. The writer writes identical forms once: one that a page or an alpha
 /// mask draws too is left out.
-fn mask_groups(pdf: &[u8]) -> HashSet<u32> {
+pub(crate) fn mask_groups(pdf: &[u8]) -> HashSet<u32> {
     let masks = luminosity_mask_groups(pdf);
     let draws = if masks.is_empty() { HashMap::new() } else { drawn_objects(pdf) };
     let reached = |mut next: Vec<u32>| {
