@@ -123,6 +123,8 @@ impl Session {
             hover_lent: None,
             borrowed_handle_hover: None,
             last_view: ViewInfo::default(),
+            press_shown: None,
+            shown_picks: None,
             preview_memo: Default::default(),
             depth: 0,
             suppress_step_subject: false,
