@@ -7023,8 +7023,9 @@ values meanwhile. Clicks on the same button with no other event between them wai
 same control wait as the last one, and Escape and the close box used again right after each other wait as one. A
 click that waits gives the script the text typed in the fields before it; a text typed after it stays in its field.
 When a handler before that click has disabled or hidden a field, or made it read-only, the field keeps the text typed
-in it and the click's handler reads the field's earlier text. The next waiting click or close that finds the field
-taking text again gives the script the kept text first. A waiting click on a button that a handler has disabled or
+in it, and the click's handler reads the value the field had before that typing. The next waiting click or close that
+finds the field taking text again gives the script the kept text first. A text the person gave the same field after
+that click takes the kept text's place once its turn comes. A waiting click on a button that a handler has disabled or
 hidden since is dropped, with the error in the status bar, and each kept text stays in its field.
 Enter outside a field clicks the default button, also with the keyboard focus on a slider or another control that
 Enter does not click. Escape clicks the cancel button, or closes the dialog when it has none. Quitting while it waits, or while one of its handlers runs,
@@ -7069,9 +7070,9 @@ the same controls, handlers and limits:
   and when the session ends. The palette shows its controls as `show()`, `add()`, each event's handlers and each
   run of its engine leave them, also a run that `script.stop` ended. A run that a limit ended can leave it showing
   them as they were, and so can a stopped run whose getters on the controls throw or take more than 5,000,000
-  instructions (VectorCraft's own limit); the report does not name that error. Those getters may read files after the
-  stop but write none, and make no folder: `Folder.temp` and `Folder.userData` are `null` in them when the folder has
-  not been made yet.
+  instructions (VectorCraft's own limit); the report does not name that error. After a run that failed or was stopped,
+  those getters may read files but write none, and make no folder: `Folder.temp` and `Folder.userData` are `null` in
+  them when the folder has not been made yet.
   `update()` on the palette, or on a group or panel in it, first runs the handlers of the clicks, changes and
   closes that wait for the palettes of the run's engine, oldest first, so a Cancel button's `onClick` can stop
   a loop that calls `update()` (https://extendscript.docsforadobe.dev/user-interface-tools/window-object/).
@@ -7286,9 +7287,10 @@ VectorCraft writes files by these rules of its own:
   Always Allow This Script keeps the grant in `Script Grants.json` next to the settings for that script file with
   that text with the files it includes, by its SHA-256, so a changed or moved script, or a changed included file,
   asks again. It is offered only for a script run from a file. The grant also keeps the SHA-256 of each source the
-  run evaluated up to its end (a file `$.evalFile` ran, a string given to `eval` or `Function`, at most 256). A later
+  run evaluated up to its end (a file `$.evalFile` ran, a string given to `eval` or `Function`, at most 256), without
+  what a palette's getters evaluate after a stop. A later
   run loses the grant before it evaluates a source the grant does not list, and from the start when its
-  `#targetengine` engine holds code the grant does not list, such as another script's. A file opened under a
+  `#targetengine` engine holds code the grant does not list, such as another script's or a getter's after a stop. A file opened under a
   grant the run loses gives `Script file access denied` when it is read or `seek` is called after that. A kept grant stays on the
   real path that was allowed: when that path now leads elsewhere, through a link put in its place or in a folder
   above it, the grant is not used.

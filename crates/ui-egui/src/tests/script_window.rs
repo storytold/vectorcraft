@@ -623,6 +623,41 @@ fn texts_refused_before_a_waiting_click_that_is_refused_too_stay_in_their_fields
     assert_eq!(log(&app).as_array().unwrap().last(), Some(&json!([0, 0, "Ann", "Bob"])));
 }
 
+/// The script refuses the first text of the disabled field, the click on Free enables the field, and
+/// the script takes the second text. A click then does not give the first text again.
+#[test]
+fn a_refused_text_does_not_come_back_after_a_later_text_of_its_field() {
+    let mut app = app();
+    start(
+        &mut app,
+        &format!(
+            "var w = new Window('dialog'); var e = w.add('edittext', undefined, 'a'); var lock = w.add('button', undefined, 'Lock'); \
+             var free = w.add('button', undefined, 'Free'); w.add('button', undefined, 'OK'); var names = []; \
+             e.onChange = function () {{ names.push(e.text); }}; lock.onClick = function () {{ {SLOW} e.enabled = false; }}; \
+             free.onClick = function () {{ e.enabled = true; }}; var r = w.show(); vc.log([r, names, e.text]);"
+        ),
+    );
+    assert!(until_window(&mut app));
+    give(&mut app, json!({"event": "click", "control": "Lock"})).unwrap();
+    with_window(&app, |d| {
+        d.take_events(vec![UiEvent::Change(1, UiValue::Text("Ann".into()))]);
+        d.take_events(vec![UiEvent::Click(3)]);
+        d.take_events(vec![UiEvent::Change(1, UiValue::Text("Bob".into()))]);
+    })
+    .unwrap();
+    // The refused text, the click on Free, then the later text.
+    for left in [2, 1, 0] {
+        assert!(until_window(&mut app));
+        pump(&mut app);
+        assert_eq!(queued(&app).len(), left);
+        assert_eq!(typed(&app, 1), None, "the refused text does not go back in the field");
+    }
+    assert!(until_window(&mut app));
+    give(&mut app, json!({"event": "click", "control": "OK"})).unwrap();
+    run_to_end(&mut app);
+    assert_eq!(log(&app).as_array().unwrap().last(), Some(&json!([1, ["Bob"], "Bob"])));
+}
+
 #[test]
 fn repeated_cancels_while_a_handler_runs_wait_as_one_after_the_typed_text() {
     let mut app = app();

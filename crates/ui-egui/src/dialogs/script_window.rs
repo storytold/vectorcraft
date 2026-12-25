@@ -1033,9 +1033,12 @@ pub(crate) fn pump(app: &mut VectorcraftApp) {
                 with_window(app, |d| {
                     (d.refused, d.drafts) = texts;
                     if let Some((id, text)) = typed {
-                        // A text typed in the field since stays.
+                        // A text typed in the field since stays, and one that already left the field
+                        // waits as a later change, which takes this one's place.
                         d.refused.insert(id, text.clone());
-                        d.drafts.entry(id).or_insert(text);
+                        if !d.queue.iter().any(|q| q.changes() == Some(id)) {
+                            d.drafts.entry(id).or_insert(text);
+                        }
                     }
                 });
                 app.status(e);

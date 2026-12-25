@@ -1254,6 +1254,14 @@ impl Host {
         failed
     }
 
+    /// Ends the file writes of a run that failed or was stopped: the files it left open are written,
+    /// and the getters read to show its palettes write none ([`files::Disk::end_all_writes`]). The
+    /// run fails already, so a file it could not write is left out of `written`.
+    fn end_files(&self) {
+        let _ = self.flush_files();
+        self.disk.borrow_mut().end_all_writes();
+    }
+
     fn over(&self, limit: &str) -> HostError {
         HostError::Abort(limit.to_string())
     }
@@ -2926,12 +2934,13 @@ impl Session {
         job.host.disk.borrow_mut().picker = None;
         let fuel_left = job.realm.fuel_left();
         let (e, file) = located(&job.host, &job.realm, e);
-        // The run fails already; a file it could not write is left out of `written`.
-        let _ = job.host.flush_files();
-        job.host.disk.borrow_mut().end_all_writes();
+        job.host.end_files();
         let internal = e.kind == RunErrorKind::Internal || !self.show_palettes_left(&mut job, &e.kind);
-        // The palettes' getters may have evaluated more code.
-        job.host.disk.borrow_mut().record_code();
+        // The palettes' getters may have evaluated more code, which the grants kept with Always take
+        // after an error, and not after a stop.
+        if e.kind != RunErrorKind::Limit(LimitKind::Interrupted) {
+            job.host.disk.borrow_mut().record_code();
+        }
         let mut report = failure_report(&job.name, &e, file.as_deref(), &job.host, fuel_left, job.realm.limits().fuel.saturating_sub(fuel_left));
         close_run(self, &job.host, &mut report, ending(&e.kind));
         self.end_job(job, internal);
@@ -2950,7 +2959,7 @@ impl Session {
     /// Shows the palettes of the engine of a run that ended with an error of `kind` outside a slice,
     /// or was stopped, as the script left them. The script's getters that this reads may take
     /// [`ENDED_REFRESH_FUEL`]; past it, or when one throws, the palettes not read yet stay as they
-    /// were. The caller has ended the run's file writes ([`files::Disk::end_all_writes`]). → false when
+    /// were. The caller has ended the run's file writes ([`Host::end_files`]). → false when
     /// the refresh panicked.
     fn show_palettes_left(&mut self, job: &mut Job, kind: &RunErrorKind) -> bool {
         if job.engine.is_none() || job.palettes_shown || *kind == RunErrorKind::Internal {
@@ -3396,15 +3405,16 @@ fn run_slice(s: &mut Session, job: &mut Job) -> std::result::Result<std::result:
             }),
             // A failed run keeps its globals, so its palettes show what it left too; a refresh
             // that fails as well (the fuel is spent) leaves them as they were, and the run's
-            // error keeps its place.
-            Err(e) if named && e.kind != RunErrorKind::Internal => {
+            // error keeps its place. The getters it reads write no file. A stop would end the refresh
+            // too, so [`Session::script_failed`] does it then.
+            Err(e) if named && !matches!(e.kind, RunErrorKind::Internal | RunErrorKind::Limit(LimitKind::Interrupted)) => {
+                host.end_files();
                 realm.refresh_script_ui_after_error();
                 Err(e)
             }
             r => r,
         }
     });
-    // A stop ends the refresh too, which [`Session::script_failed`] then does.
     job.palettes_shown = match &r {
         Ok(Ok(Progress::Paused)) => false,
         Ok(Err(e)) => e.kind != RunErrorKind::Limit(LimitKind::Interrupted),

@@ -1274,28 +1274,9 @@ fn a_getter_that_does_not_return_ends_soon_after_a_stop() {
     assert!((1.0..5_000_000.0).contains(&spins), "the getter went around {spins} times");
 }
 
-/// The getters a stop reads write to no file: not to one the handler left open, and not to the
-/// document's own file, which would keep the art the stop takes back. They may still read that file.
-#[test]
-fn a_getter_read_after_a_stop_changes_no_file() {
-    let mut s = one_doc();
-    let dir = vectorcraft_testkit::TempDir::new("script-palette-stop");
-    let (saved, notes) = (dir.join("saved.vectorcraft"), dir.join("notes.txt"));
-    s.execute("document.save", &json!({"path": saved.to_string_lossy()})).unwrap();
-    let before = std::fs::read(&saved).unwrap();
-    let id = asking(
-        &mut s,
-        &format!(
-            "var f = File.saveDialog('Notes'); f.open('w'); f.write('kept'); {RECTANGLE} \
-             Object.defineProperty(b, 'text', {{get: function () {{ if (!asked) return 'Go'; \
-             var did = [f.write(' more'), f.close(), f.open('w')]; \
-             try {{ vc.run('document.save', {{}}); did.push('saved'); }} catch (e) {{ did.push('refused'); }} \
-             try {{ vc.run('document.open', {{path: {:?}}}); did.push('read'); }} catch (e) {{ did.push(e.message); }} return did.join(' '); }}}}); \
-             asked = true; confirm('Go?');",
-            saved.to_string_lossy()
-        ),
-    );
-    run_in_app(&mut s, "#targetengine asks\nvar asked = false;");
+/// Clicks control 1 of the palette `id`, whose handler opens a file dialog, and gives the dialog
+/// `answer`.
+fn click_and_pick(s: &mut Session, id: u64, answer: PickAnswer) {
     assert_eq!(s.script_palette_event(id, UiEvent::Click(1)), Ok(Waiting::Added));
     assert!(s.script_palette_start().expect("the click starts its run").is_ok());
     for _ in 0..10_000 {
@@ -1304,14 +1285,84 @@ fn a_getter_read_after_a_stop_changes_no_file() {
         }
         assert!(s.script_pump().is_none(), "the handler waits at its file dialog");
     }
-    assert!(s.script_pick(PickAnswer::Allow { paths: vec![notes.to_string_lossy().into_owned()], always: false }));
-    assert!(pump(&mut s).is_none(), "the confirm waits");
-    assert!(s.script_request_stop());
-    assert!(pump(&mut s).expect("the run ended").is_err());
-    assert_eq!(s.script_report().unwrap()["kind"], "stopped");
-    assert_eq!(s.script_palettes()[0].dialog.nodes[1].text, "false true false refused read", "the getter ran");
-    assert_eq!(std::fs::read_to_string(&notes).unwrap(), "kept");
-    assert!(std::fs::read(&saved).unwrap() == before, "the document's file has the art from before the run");
+    assert!(s.script_pick(answer));
+}
+
+/// How a handler ends without returning, by its report's `kind`: a stop while its question waits, or
+/// an error it throws.
+const CUT_SHORT: [(&str, &str); 2] = [("stopped", "confirm('Go?');"), ("thrown", "throw new Error('no');")];
+
+/// Pumps the run to the end that `kind` names ([`CUT_SHORT`]).
+fn cut_short(s: &mut Session, kind: &str) {
+    if kind == "stopped" {
+        assert!(pump(s).is_none(), "the confirm waits");
+        assert!(s.script_request_stop());
+    }
+    assert!(pump(s).expect("the run ended").is_err());
+    assert_eq!(s.script_report().unwrap()["kind"], kind);
+}
+
+/// The getters read after a stop or an error write to no file: not to one the handler left open, and
+/// not to the document's own file, which would keep the art the end of the run takes back. They may
+/// still read that file.
+#[test]
+fn a_getter_read_after_a_stop_or_an_error_changes_no_file() {
+    for (kind, end) in CUT_SHORT {
+        let mut s = one_doc();
+        let dir = vectorcraft_testkit::TempDir::new("script-palette-stop");
+        let (saved, notes) = (dir.join("saved.vectorcraft"), dir.join("notes.txt"));
+        s.execute("document.save", &json!({"path": saved.to_string_lossy()})).unwrap();
+        let before = std::fs::read(&saved).unwrap();
+        let id = asking(
+            &mut s,
+            &format!(
+                "var f = File.saveDialog('Notes'); f.open('w'); f.write('kept'); {RECTANGLE} \
+                 Object.defineProperty(b, 'text', {{get: function () {{ if (!asked) return 'Go'; \
+                 var did = [f.write(' more'), f.close(), f.open('w')]; \
+                 try {{ vc.run('document.save', {{}}); did.push('saved'); }} catch (e) {{ did.push('refused'); }} \
+                 try {{ vc.run('document.open', {{path: {:?}}}); did.push('read'); }} catch (e) {{ did.push(e.message); }} return did.join(' '); }}}}); \
+                 asked = true; {end}",
+                saved.to_string_lossy()
+            ),
+        );
+        run_in_app(&mut s, "#targetengine asks\nvar asked = false;");
+        click_and_pick(&mut s, id, PickAnswer::Allow { paths: vec![notes.to_string_lossy().into_owned()], always: false });
+        cut_short(&mut s, kind);
+        assert_eq!(s.script_palettes()[0].dialog.nodes[1].text, "false true false refused read", "{kind}: the getter ran");
+        assert_eq!(std::fs::read_to_string(&notes).unwrap(), "kept", "{kind}");
+        assert!(std::fs::read(&saved).unwrap() == before, "{kind}: the document's file has the art from before the run");
+    }
+}
+
+/// A grant kept with Always lists the code its run evaluated: the code of the getters read after an
+/// error too, and not the code of those read after a stop.
+#[test]
+fn a_kept_grant_leaves_out_code_a_getter_evaluates_after_a_stop() {
+    for ((kind, end), sources) in CUT_SHORT.into_iter().zip([1, 2]) {
+        let dir = vectorcraft_testkit::TempDir::new("script-palette-grant");
+        let base = crate::cmd::findfiles::plain(std::fs::canonicalize(&dir).unwrap());
+        let (main, notes) = (base.join("main.jsx"), base.join("notes.txt"));
+        std::fs::write(
+            &main,
+            format!(
+                "#targetengine grants\nvar asked = false; var p = new Window('palette'); var b = p.add('button', undefined, 'Go'); \
+                 Object.defineProperty(b, 'text', {{get: function () {{ return asked ? eval('\"late\"') : 'Go'; }}}}); \
+                 b.onClick = function () {{ File.saveDialog('Notes'); eval('1 + 1'); asked = true; {end} }}; p.show();"
+            ),
+        )
+        .unwrap();
+        let mut s = Session::new();
+        s.attach_script_data(base.join("settings/Script Data"));
+        s.script_frames = true;
+        assert_eq!(s.execute("script.run", &json!({"path": main.to_string_lossy()})).unwrap()["running"], true);
+        pump(&mut s).expect("the run ended").unwrap();
+        let id = only_palette(&s);
+        click_and_pick(&mut s, id, PickAnswer::Allow { paths: vec![notes.to_string_lossy().into_owned()], always: true });
+        cut_short(&mut s, kind);
+        assert_eq!(s.script_palettes()[0].dialog.nodes[1].text, "late", "{kind}: the getter ran");
+        let grants = s.execute("script.grants", &json!({})).unwrap();
+        assert_eq!(grants["grants"][0]["code"].as_array().map(Vec::len), Some(sources), "{kind}: {grants}");
+    }
 }
 
 /// A getter that a stop reads gets the script's data folder to read when an earlier run made it, and
