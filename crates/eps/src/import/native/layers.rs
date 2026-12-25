@@ -91,7 +91,7 @@ fn has_dimmed_non_printing(nodes: &[Arc<Node>]) -> bool {
 #[inline(never)]
 fn on_one_layer(ps: &[u8], visible: &Imported, page: Page, trust: bool, names: ai::NameEncoding) -> Option<Box<Imported>> {
     let program = one_layer(ps)?;
-    let read = build(&program, Some(&visible.document), page, false, trust, 1.0, names).ok()?;
+    let read = build(&program, Some(visible), page, false, trust, 1.0, names).ok()?;
     let (document, warnings) = generated_page_layer(read);
     Some(Box::new(with_page_notes(document, warnings, visible)))
 }
@@ -99,7 +99,8 @@ fn on_one_layer(ps: &[u8], visible: &Imported, page: Page, trust: bool, names: a
 /// The document of `structure`, the editing copy `data` read, compared with its page `visible`
 /// ([`build_from`]), with the notes of both.
 #[inline(never)]
-fn from_layers(structure: Box<ai::Structure>, data: &[u8], visible: &Imported, page: Page, trust: bool) -> Result<Box<Imported>, String> {
+fn from_layers(mut structure: Box<ai::Structure>, data: &[u8], visible: &Imported, page: Page, trust: bool) -> Result<Box<Imported>, String> {
+    structure.line_strokes = visible.line_strokes.clone();
     let (document, warnings) = build_from(structure, data, Some(&visible.document), page, false, trust, 1.0)?;
     Ok(Box::new(with_page_notes(document, warnings, visible)))
 }
@@ -161,7 +162,7 @@ fn with_page_notes(document: Document, mut warnings: Vec<String>, visible: &Impo
             warnings.push(w.clone());
         }
     }
-    Imported { document, warnings, preview: false }
+    Imported { document, warnings, preview: false, line_strokes: HashMap::new() }
 }
 
 /// The layers in `nodes` with only their sublayers in them: names, order and options without the art.
@@ -639,6 +640,16 @@ struct PdfTrim {
 }
 
 impl AiLayers {
+    /// Only distinct unfiltered streams can justify growing past the ordinary limit.
+    pub fn read_data(opened: &vectorcraft_pdf::Opened) -> Option<Result<Vec<u8>, String>> {
+        opened.read_illustrator_data(|private| ai::decode_private_from(private, opened.illustrator_data_has_distinct_raw_streams()))
+    }
+
+    /// Borrow the editing copy already read when trying the layers alone.
+    pub fn data(&self) -> &Result<Vec<u8>, String> {
+        &self.data
+    }
+
     /// The editing copy `private` (as [`layered_ai`] takes it), decoded.
     pub fn decode(private: &[u8]) -> Self {
         Self::decoded(ai::decode_private(private))
@@ -699,7 +710,7 @@ impl AiLayers {
 /// other (`private`), decoded as it is read: the streams aren't joined first, so they are under the
 /// limits of the decoded data alone.
 pub fn decode_ai_private(private: impl std::io::Read) -> Result<Vec<u8>, String> {
-    ai::decode_private_from(private)
+    ai::decode_private_from(private, false)
 }
 
 /// The id of the artboard of `doc` that the editing copy `private` (as [`layered_ai`] takes it)
@@ -770,12 +781,12 @@ fn add_notes(warnings: &mut Vec<String>, notes: Vec<String>) {
 /// editing data `data` in place of the default ones, as [`build`] gives a document read from the
 /// layers, the patterns of the editing data their art paints with (named apart from the first
 /// `have` patterns of `doc`, those of the page or PDF part, as [`use_palette`] names them, which
-/// may have added some of them already), and the note for the brushes left out added to
-/// `warnings`. Left as it is when the editing data has no brushes. `names` reads the brushes' names
+/// may have added some of them already), and the notes on the brushes left out and their settings
+/// added to `warnings`. Left as it is when the editing data has no brushes. `names` reads the brushes' names
 /// and keeps the notes on them.
 fn use_brushes(data: &[u8], doc: &mut Document, have: usize, warnings: &mut Vec<String>, names: &mut ai::Names) {
     let page = doc.patterns.get(..have).unwrap_or(&doc.patterns);
-    let Some(ai::Brushes { brushes, patterns, images, note }) = ai::brushes(data, page, names) else { return };
+    let Some(ai::Brushes { brushes, patterns, images, notes }) = ai::brushes(data, page, names) else { return };
     for (key, blob) in images {
         doc.images.entry(key).or_insert(blob);
     }
@@ -787,7 +798,11 @@ fn use_brushes(data: &[u8], doc: &mut Document, have: usize, warnings: &mut Vec<
         doc.patterns.push(p);
     }
     vectorcraft_brush::store(doc, &brushes);
-    warnings.extend(note.filter(|n| !warnings.contains(n)));
+    for note in notes {
+        if !warnings.contains(&note) {
+            warnings.push(note);
+        }
+    }
 }
 
 /// The visible page that supplies placement and scale for the editing data's library artwork.
@@ -831,6 +846,7 @@ fn use_styles(
         for style in &mut styles {
             if let Some(k) = scale {
                 super::build::scale_style(style, k);
+                style.appearance.keep_strokes_in_range();
             }
             if let Some(transform) = transform.filter(|&xf| xf != Affine::IDENTITY) {
                 super::build::transform_style_patterns(style, transform);
@@ -1146,7 +1162,7 @@ pub(in super::super) fn program_alone(ps: &[u8], illustrator: bool, ai_file: boo
         let program = illustrator.then(|| one_layer(ps)).flatten()?;
         build(&program, None, page, false, false, 1.0, names).map(generated_page_layer)
     };
-    Some(read.map(|(document, warnings)| Box::new(Imported { document, warnings, preview: false })))
+    Some(read.map(|(document, warnings)| Box::new(Imported { document, warnings, preview: false, line_strokes: HashMap::new() })))
 }
 
 /// Mark only the outer layer inserted by `one_layer`, leaving authored children alone.

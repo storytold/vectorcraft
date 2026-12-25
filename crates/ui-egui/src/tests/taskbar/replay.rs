@@ -200,6 +200,35 @@ fn every_value_the_bar_shows_brings_its_members_back() {
     }
 }
 
+/// The Free Transform tool's mode and Constrain and the Dimension tool's kind, changed elsewhere, change what the bar
+/// draws.
+#[test]
+fn a_tools_options_bring_its_members_back() {
+    let cases = [
+        ("freeTransform", "constrain", json!(false), json!(true)),
+        ("freeTransform", "mode", json!("free"), json!("distort")),
+        ("dimension", "mode", json!("linear"), json!("radial")),
+    ];
+    for (tool, key, before, after) in cases {
+        let (_, mut app) = selections().swap_remove(1);
+        app.run("tool.select", json!({ "tool": tool })).unwrap();
+        app.run("tool.setOption", json!({ "key": key, "value": before })).unwrap();
+        on_canvas(&mut app, |rig| {
+            rig.settle();
+            let old = drawn(rig);
+            rig.app().run("tool.setOption", json!({ "key": key, "value": after })).unwrap();
+            // A button's on state fades in on the clock, for longer than `settle` runs. The second settle draws the end of
+            // the fade, so that the frame compared below replays it.
+            rig.settle();
+            rig.fx.advance(1.0);
+            rig.settle();
+            let new = drawn(rig);
+            assert_ne!((&old.texts, &old.shapes), (&new.texts, &new.shapes), "{tool} {key}: the bar draws the change");
+            assert_eq!(new, drawn_afresh(rig), "{tool} {key}: the bar draws what it draws with its members run");
+        });
+    }
+}
+
 /// A paint whose chip is turned off in Bar Actions runs no member when it changes.
 #[test]
 fn a_paint_without_its_chip_replays_the_members() {

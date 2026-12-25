@@ -61,7 +61,7 @@ use std::collections::HashMap;
 
 use craft_xml::{Canonical, Doctype, El, Limits, Names, Options};
 use vectorcraft_doc::text::{INLINE_CHAR, Kashida, ListCounts, ParaList};
-use vectorcraft_doc::{CharPosition, CharStyle, InlineArt, Justify, ParaDirection, ParaStyle, ScriptMetrics, TabAlign, TabStop, TextRun};
+use vectorcraft_doc::{CharPosition, CharStyle, Justify, ParaDirection, ParaStyle, ScriptMetrics, TabAlign, TabStop, TextRun};
 
 use super::text::{self, Story};
 use super::{EngineError, Paint, Result, bad, fileio};
@@ -69,7 +69,7 @@ use crate::cmd::fileio::zip::{self, Archive, ReadError};
 
 mod lists;
 mod notes;
-mod pictures;
+pub(super) mod pictures;
 
 /// Word documents as `file.place` reports them (not a format `document.open` reads).
 pub(super) const FORMAT: fileio::Format = fileio::Format {
@@ -518,7 +518,8 @@ struct Dropped {
     paras: usize,
     /// The runs of one character formatting.
     runs: usize,
-    /// The formatting of the last paragraph mark dropped with no text before it.
+    /// The formatting of the last paragraph mark dropped with no text before it. `runs` counts its
+    /// run, in which the next text can go on.
     mark: Option<Chars>,
 }
 
@@ -1080,12 +1081,14 @@ impl<'a> Reader<'a> {
             // Nothing of the story is kept.
             if from.pending.is_none() {
                 // No text is before the story, so no paragraph break is written again before the
-                // next text. The story's last paragraph and its break count here, and so does its
-                // first run, unless it goes on in the formatting of the mark before it.
-                self.dropped.runs += usize::from(self.spans.first().is_some_and(|(_, chars)| Some(*chars) != self.dropped.mark));
+                // next text. The story's last paragraph and its break count here, and so do its first
+                // run and the break's, unless the break goes on in the run before it.
+                let run = self.spans.last().map(|(_, chars)| *chars).or(self.dropped.mark);
+                self.dropped.runs += usize::from(!self.spans.is_empty());
                 if let Some((_, mark)) = last {
                     self.dropped.paras += 1;
                     self.dropped.len += 1;
+                    self.dropped.runs += usize::from(run != Some(mark));
                     self.dropped.mark = Some(mark);
                 }
             }
@@ -1179,6 +1182,11 @@ impl<'a> Reader<'a> {
         let runs = self.spans.len() + self.dropped.runs;
         match self.spans.last_mut() {
             Some((s, f)) if *f == chars && chars.picture.is_none() => s.push(c),
+            // It goes on in the run of the dropped break before it, which is counted in `spans` now.
+            None if self.dropped.mark == Some(chars) && runs <= MAX_RUNS => {
+                self.dropped.runs = self.dropped.runs.saturating_sub(1);
+                self.spans.push((c.to_string(), chars));
+            }
             _ if runs >= MAX_RUNS => self.full = true,
             _ => self.spans.push((c.to_string(), chars)),
         }
@@ -1290,11 +1298,7 @@ impl<'a> Reader<'a> {
             }
             let style = self.style(chars);
             if let Some(picture) = chars.picture {
-                // Its size and symbol are known when it is placed.
-                let art = InlineArt { baseline_shift: style.baseline_shift, ..InlineArt::new("") };
-                let plain = CharPosition::Normal;
-                let style = CharStyle { baseline_shift: 0.0, underline: false, strikethrough: false, small_caps: None, position: plain, ..style };
-                runs.push(TextRun::inline(art, style));
+                runs.push(super::pictures::run(style));
                 pictures.shown.push(picture);
                 continue;
             }
@@ -1439,7 +1443,7 @@ mod tests {
 
     /// The paragraph break before a blank text box is written again for the next one, so it is one
     /// run however many text boxes are blank. Each blank text box's paragraph and text still count,
-    /// and as much when no text is before them.
+    /// and as much when no text is before them. The run of the breaks is dropped with them then.
     #[test]
     fn blank_text_boxes_count_the_break_before_them_as_one_run() {
         let story =
@@ -1453,9 +1457,9 @@ mod tests {
             assert_eq!((r.len, r.spans.len(), r.full), (text.len(), text.len(), false));
             (r.dropped.len, r.dropped.paras, r.dropped.runs)
         };
-        for text in ["a", ""] {
-            assert_eq!(dropped(text, vec![&empty; 3]), (3, 3, 0), "{text:?}");
-            assert_eq!(dropped(text, vec![&empty, &blank]), (6, 2, 2), "{text:?}");
+        for (text, breaks) in [("a", 0), ("", 1)] {
+            assert_eq!(dropped(text, vec![&empty; 3]), (3, 3, breaks), "{text:?}");
+            assert_eq!(dropped(text, vec![&empty, &blank]), (6, 2, 2 + breaks), "{text:?}");
         }
         // Blank text boxes in the formatting of their marks are one run: the one the break written
         // again starts, or the first text box's.
@@ -1493,5 +1497,44 @@ mod tests {
         assert!(!boxes_place(half, Some(&text)));
         assert!(boxes_place(half, None));
         assert!(!boxes_place(half + 1, None));
+    }
+
+    /// Text after blank text that has the most runs goes on in the last of them where it has the
+    /// formatting of the break between them. In another formatting it is one run more, and so is a
+    /// break in a formatting of its own.
+    #[test]
+    fn text_goes_on_in_the_last_run_of_the_blank_text_before_it() {
+        let story = |inside: &str| parse(&format!(r#"<w:txbxContent xmlns:w="{}">{inside}</w:txbxContent>"#, W[0]), "box", "test").unwrap();
+        let (bold, mark) = ("<w:rPr><w:b/></w:rPr>", "<w:pPr><w:rPr><w:b/></w:rPr></w:pPr>");
+        let pair = format!("<w:r>{bold}<w:t>\u{A0}</w:t></w:r><w:r><w:t>\u{A0}</w:t></w:r>");
+        // As many runs as are placed, and one fewer: the last one is in regular type.
+        let most = pair.repeat(MAX_RUNS / 2);
+        let fewer = most.strip_prefix(&format!("<w:r>{bold}<w:t>\u{A0}</w:t></w:r>")).unwrap();
+        let text = |props: &str| story(&format!("<w:p><w:r>{props}<w:t>Box</w:t></w:r></w:p>"));
+        // The blank text is a text box's, or the main text's.
+        let place = |blank: &str, text: &El| {
+            let blank = story(&format!("<w:p>{blank}</w:p>"));
+            let results = [true, false].map(|boxed| {
+                let mut r = Reader::default();
+                if boxed {
+                    r.boxes.push(&blank);
+                } else {
+                    r.block(&blank, 0);
+                }
+                r.boxes.push(text);
+                r.text_boxes();
+                let runs = r.spans.len() + r.dropped.runs;
+                r.finish("test").is_ok().then_some(runs)
+            });
+            assert_eq!(results[0], results[1]);
+            results[0]
+        };
+        let (regular_box, bold_box) = (text(""), text(bold));
+        assert_eq!(place(&most, &regular_box), Some(MAX_RUNS));
+        assert_eq!(place(&most, &bold_box), None);
+        assert_eq!(place(fewer, &bold_box), Some(MAX_RUNS));
+        assert_eq!(place(&format!("{mark}{fewer}"), &bold_box), Some(MAX_RUNS));
+        assert_eq!(place(&format!("{mark}{fewer}"), &regular_box), None);
+        assert_eq!(place(&format!("{mark}{most}"), &bold_box), None);
     }
 }

@@ -58,8 +58,13 @@ pub fn attach_color_settings(session: &mut vectorcraft_engine::Session) {
 }
 
 /// Install the plug-ins Install Plug-in kept in the `Plug-ins` folder (#2541), and keep the ones
-/// installed from now on there. The key of the grants kept there is in the system's key store.
+/// installed from now on there. The key of the grants kept there is in the system's key store. A
+/// file in the settings folder is never given to a plug-in, whether or not `VECTORCRAFT_NO_PREFS`
+/// is set.
 pub fn attach_plugin_store(session: &mut vectorcraft_engine::Session) {
+    if let Some(dir) = prefs_dir() {
+        session.keep_from_plugins(dir);
+    }
     if let Some(dir) = store_dir("Plug-ins") {
         vectorcraft_engine::store::grant_keys::use_os_grant_keys();
         session.attach_plugin_store(dir);
@@ -145,6 +150,12 @@ pub fn attach_bevels(session: &mut vectorcraft_engine::Session) {
     if let Some(path) = store_dir(vectorcraft_engine::cmd::bevels::FILE_NAME) {
         session.attach_bevels_file(path.to_string_lossy().to_string());
     }
+}
+
+/// Have Create Font and `document.installFont` install fonts into the font store the Craft apps share. The store opens
+/// on first use.
+pub fn attach_own_fonts(session: &mut vectorcraft_engine::Session) {
+    session.own_fonts = Some(std::sync::Arc::new(vectorcraft_engine::font_install::OwnFonts::shared()));
 }
 
 #[cfg(test)]
