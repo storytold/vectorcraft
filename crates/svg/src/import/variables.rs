@@ -585,7 +585,7 @@ impl<'a, 'i> Walk<'a, 'i> {
                 // usvg doesn't read `initial`, and gives an inherited property its initial value then.
                 "initial" if unset != "inherit" => unset.to_string(),
                 // Text import takes one for the inherited size and weight.
-                "initial" if name == "font-size" => "medium".into(),
+                "initial" if name == "font-size" => css::initial_font_size(),
                 "initial" if name.starts_with("font-") && name != "font-family" => "normal".into(),
                 "inherit" => "inherit".into(),
                 _ if font.is_some() => {
@@ -662,7 +662,9 @@ impl<'a, 'i> Walk<'a, 'i> {
             let wins = |d: &String| parse_decls(d).iter().all(|(name, value, _)| declared.get(name).is_none_or(|v| v == value));
             let kept = split_decls(&kept).into_iter().filter(|d| !d.trim().is_empty()).flat_map(longhands);
             // One usvg can't read whole goes last, where it would win over those that override it.
-            let kept = kept.filter(|d| is_whole(d) || wins(d));
+            // An overridden `inherit` is left out: usvg gives it the importance of the value above.
+            let inherits = |d: &String| parse_decls(d).iter().any(|(_, value, _)| value == "inherit");
+            let kept = kept.filter(|d| is_whole(d) && !inherits(d) || wins(d));
             let (whole, partly): (Vec<String>, Vec<String>) = kept.chain(style).partition(|d| is_whole(d));
             edits.set(svg, n, "style", &crate::xml_escape(&[whole, partly].concat().join(";")));
         }

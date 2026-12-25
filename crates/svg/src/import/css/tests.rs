@@ -301,6 +301,27 @@ fn the_font_shorthand_sets_its_longhands() {
     assert!(get("font").is_empty(), "the shorthand itself is not kept");
 }
 
+/// A keyword that every property takes sets each longhand of `font`; one inside another value doesn't.
+#[test]
+fn a_keyword_for_the_font_shorthand_sets_its_longhands() {
+    for keyword in ["inherit", "unset", "revert", " Inherit "] {
+        let set = font_longhands(keyword);
+        assert_eq!(set.iter().map(|(k, _)| *k).collect::<Vec<_>>(), FONT, "{keyword}");
+        assert!(set.iter().all(|(_, v)| v == "inherit"), "{keyword}: {set:?}");
+    }
+    let set = font_longhands("INITIAL");
+    assert_eq!(set.iter().map(|(k, _)| *k).collect::<Vec<_>>(), FONT);
+    for (k, v) in &set {
+        let value = match *k {
+            "font-size" => "12px",
+            "font-family" => "inherit",
+            _ => "normal",
+        };
+        assert_eq!(v, value, "{k}");
+    }
+    assert!(font_longhands("inherit 12px").is_empty() && font_longhands("revert-layer").is_empty());
+}
+
 #[test]
 fn unsupported_selectors_are_dropped() {
     for s in ["a + b", "a ~ b", "a:hover", "svg|text", "> a", "a >", "", "a:not(b c)", "a:not(.x", "a:not(b > c)", "a:not(:hover)"] {

@@ -14,7 +14,7 @@ use std::rc::Rc;
 use craft_svg::tree::usvg::roxmltree;
 
 use super::scan::find_any;
-use super::{text, variables};
+use super::{DEFAULT_FONT_SIZE, text, variables};
 
 pub(super) type XNode<'a, 'i> = roxmltree::Node<'a, 'i>;
 
@@ -93,10 +93,28 @@ const FONT: [&str; 8] =
 /// private use character.
 pub(super) const UNSPLIT_FONT: char = '\u{F8FF}';
 
+/// The initial `font-size` as a length: usvg takes `medium` for the size of the element around.
+pub(super) fn initial_font_size() -> String {
+    format!("{DEFAULT_FONT_SIZE}px")
+}
+
 /// The longhands of a `font` shorthand: those it leaves out back to their initial values, among them
-/// the settings it can't give (<https://www.w3.org/TR/css-fonts-4/#font-prop>). None when it doesn't
-/// parse (it is then ignored, as in CSS).
+/// the settings it can't give (<https://www.w3.org/TR/css-fonts-4/#font-prop>). A keyword that every
+/// property takes sets each of them (<https://www.w3.org/TR/css-cascade-4/#defaulting-keywords>), with
+/// `initial` the family to the one inherited, as its initial value depends on the viewer. None when it
+/// doesn't parse (it is then ignored, as in CSS), and for `revert-layer`, which in a `style` attribute
+/// brings back what the style sheets set.
 pub(super) fn font_longhands(v: &str) -> Vec<(&'static str, String)> {
+    let keyword = v.trim().to_ascii_lowercase();
+    if matches!(keyword.as_str(), "initial" | "inherit" | "unset" | "revert") {
+        let value = |k: &str| match k {
+            _ if keyword != "initial" => "inherit".to_string(),
+            "font-family" => "inherit".to_string(),
+            "font-size" => initial_font_size(),
+            _ => "normal".to_string(),
+        };
+        return FONT.map(|k| (k, value(k))).to_vec();
+    }
     let Ok(f) = svgtypes::FontShorthand::from_str(v) else { return Vec::new() };
     let or = |o: Option<&str>| o.unwrap_or("normal").to_string();
     vec![
