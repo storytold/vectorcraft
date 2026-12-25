@@ -27,7 +27,8 @@ pub(super) struct StoryReads<'a> {
     pub(super) notes: TypeNotes,
 }
 
-/// What [`make_slots`] changed or left out of the type it made, added up over every call for a file.
+/// What [`make_slots`] and [`blank_frame`] changed or left out of the type they made, added up over
+/// every call for a file.
 #[derive(Default)]
 pub(super) struct TypeNotes {
     /// How many text objects got a taller frame for their first line, and for their last lines.
@@ -39,6 +40,14 @@ pub(super) struct TypeNotes {
 }
 
 impl TypeNotes {
+    /// Counts the paragraph settings left out of `story`, which a text object has just been made from
+    /// (making it can leave out more tab stops, see [`Story::tabs_left_out`]).
+    fn left_out_of(&mut self, story: &Story) {
+        self.tabs_left_out |= story.tabs_left_out();
+        self.kinsoku_left_out |= story.kinsoku_sets_left_out();
+        self.mojikumi_left_out |= story.mojikumi_sets_left_out();
+    }
+
     /// Adds the notes to `warn`, each once for the file, with the whole count.
     pub(super) fn add_to(&self, warn: &mut Vec<String>) {
         if self.taller > 0 {
@@ -242,9 +251,7 @@ pub(super) fn make_slots(
                 NodeKind::Text(text) => bind_fonts(text),
                 _ => false,
             };
-            notes.tabs_left_out |= story.tabs_left_out();
-            notes.kinsoku_left_out |= story.kinsoku_sets_left_out();
-            notes.mojikumi_left_out |= story.mojikumi_sets_left_out();
+            notes.left_out_of(story);
             let (mut node, region) = placed(info, story, node, t, to_doc);
             if let NodeKind::Text(text) = &mut node.kind {
                 notes.taller += usize::from(story.fit_first_line(text));
@@ -260,9 +267,11 @@ pub(super) fn make_slots(
 
 /// The empty text object a slot of a blank story in an area frame or on a path comes in as, placed
 /// as [`make_slots`] places made type: its frame or path, the object's own where it has one
-/// ([`Story::blank_frame_node`]). `None` for any other slot.
-pub(super) fn blank_frame(info: &SlotInfo, story: &Story, template: (f64, f64), to_doc: Affine) -> Option<Made> {
+/// ([`Story::blank_frame_node`]). `None` for any other slot. The settings left out of its paragraphs
+/// are added to `notes`, as made type's are.
+pub(super) fn blank_frame(info: &SlotInfo, story: &Story, template: (f64, f64), to_doc: Affine, notes: &mut TypeNotes) -> Option<Made> {
     let node = story.blank_frame_node(NodeId(0), info.frame, template, to_doc)?;
+    notes.left_out_of(story);
     let (node, region) = placed(info, story, node, template, to_doc);
     Some((Box::new(node), region))
 }

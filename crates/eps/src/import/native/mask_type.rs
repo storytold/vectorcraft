@@ -49,7 +49,7 @@ impl MaskPlaces<'_> {
         let mut content = Vec::with_capacity(infos.len());
         for ((info, story), made) in infos.iter().zip(&stories).zip(made) {
             let story = story.as_deref();
-            let blank = || blank_frame(info, story.filter(|s| s.is_blank())?, self.template?, self.to_doc);
+            let blank = || blank_frame(info, story.filter(|s| s.is_blank())?, self.template?, self.to_doc, &mut read.notes);
             content.push(match made.or_else(blank) {
                 Some((node, region)) => Content::Made(node, region, true),
                 None => {

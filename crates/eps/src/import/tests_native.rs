@@ -7812,6 +7812,56 @@ fn blank_stories_without_a_page() {
     assert!(!notes.iter().any(|w| w.contains("left out")), "{notes:?}");
 }
 
+/// The paragraph settings left out of area type are noted once for the file, whether its text object
+/// is on a layer, in an opacity mask or in a symbol (however many instances it has), and whether it is
+/// a blank frame or has characters. Blank point type is left out whole, with no note on its settings.
+#[test]
+fn a_blank_frame_names_the_paragraph_settings_left_out_wherever_it_is() {
+    use crate::import::ate::{KINSOKU_SETS_LEFT_OUT, MAX_TABS, MOJIKUMI_SETS_LEFT_OUT, TABS_LEFT_OUT};
+    // One tab stop more than a paragraph is read with.
+    let stops: String = (0..=MAX_TABS).map(|i| format!("<< /0 {i} >> ")).collect();
+    let tabs = format!("/30 << /0 [ {stops}] >>");
+    // The file's first Kinsoku and Mojikumi sets are its own.
+    let settings = [
+        (String::new(), vec![]),
+        (tabs.clone(), vec![TABS_LEFT_OUT]),
+        ("/27 0".to_string(), vec![KINSOKU_SETS_LEFT_OUT]),
+        ("/28 0".to_string(), vec![MOJIKUMI_SETS_LEFT_OUT]),
+        (format!("/27 0 /28 0 {tabs}"), vec![TABS_LEFT_OUT, KINSOKU_SETS_LEFT_OUT, MOJIKUMI_SETS_LEFT_OUT]),
+    ];
+    let area = area_frame(10.0, 50.0, 90.0, 90.0);
+    let point = point_frame(30.0, 30.0);
+    let instance = "/SymbolInstance :\n(S0) /SymbolRef ,\n1 0 0 -1 20 50 /RTransformMatrix\n;\n9 () XW\n";
+    let own_sets = "/0 << /3 << /0 [ << /0 << /0 (House) >> >> ] >> /4 << /0 [ << /0 << /0 (House) >> >> ] >> ";
+    for (setting, noted) in &settings {
+        for (frame, text, kept) in [(&area, "\\r", 1), (&area, "Type\\r", 1), (&point, "\\r", 0)] {
+            let doc = document_of(std::slice::from_ref(frame), &[story(text, &[0], &format!("/0 0 {setting}"), "/1 6.0")]);
+            let doc = doc.replacen("/0 << ", own_sets, 1);
+            assert_eq!(doc.matches("(House)").count(), 2);
+            // How many text objects are on the layer and in masks, and how many symbols hold one.
+            for (on_layer, in_masks, in_symbols, instances) in [(1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 0, 1, 2), (1, 2, 2, 2)] {
+                let what = format!("{noted:?}, {text:?}: {on_layer} on the layer, {in_masks} masks, {in_symbols} symbols, {instances} instances");
+                let object = text_object(0);
+                let defs: String = (0..in_symbols).map(|i| symbol_def(&format!("S{i}"), &object, 5)).collect();
+                let body = [square(10, 10) + "\n", masked_by(&object).repeat(in_masks), instance.repeat(instances), object.repeat(on_layer)].concat();
+                let layers = format!("%AI5_Begin_NonPrinting\n{defs}%AI5_End_NonPrinting--\n{}", layer("Art", true, &body));
+                let (d, notes) = crate::ai_alone(&private(&native_with_text(&layers, &doc))).unwrap();
+
+                let mut made_in_symbols = vec![];
+                d.symbols.iter().for_each(|s| symbol_texts(&s.art, &mut made_in_symbols));
+                let mut made_on_layer = vec![];
+                symbol_texts(&d.layers[0], &mut made_on_layer);
+                let made = (made_on_layer.len(), mask_texts(&d).len(), made_in_symbols.len());
+                assert_eq!(made, (on_layer * kept, in_masks * kept, in_symbols * kept), "{what}: {notes:?}");
+                let left_out: Vec<&str> =
+                    notes.iter().map(String::as_str).filter(|n| [TABS_LEFT_OUT, KINSOKU_SETS_LEFT_OUT, MOJIKUMI_SETS_LEFT_OUT].contains(n)).collect();
+                let want: &[&str] = if kept == 0 { &[] } else { noted };
+                assert_eq!(left_out, want, "{what}");
+            }
+        }
+    }
+}
+
 /// The page's spare type goes to a shown text object the text document can't make, not to a blank
 /// story beside it, whichever the page paints first: the blank area story comes in as its empty
 /// frame. A blank slot takes the page's type only where every other shown text object is made.

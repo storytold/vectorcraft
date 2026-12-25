@@ -2382,6 +2382,8 @@ fn settle_blank_stories(
 ) {
     // The stories whose first frame came in as an empty frame: their later frames stay with it.
     let mut kept = BTreeSet::new();
+    // Which blank stories stay is known only here, after the notes on the made type are added.
+    let mut left_out = TypeNotes::default();
     for ((story, info), c) in stories.iter().zip(infos).zip(content.iter_mut()) {
         let Some(story) = story.as_ref().filter(|s| s.is_blank() && info.look.is_none()) else { continue };
         let unfilled = match c {
@@ -2394,22 +2396,13 @@ fn settle_blank_stories(
                 *c = Content::Merged;
             }
         } else if (unfilled || matches!(c, Content::Merged))
-            && let Some((node, region)) = template.and_then(|t| super::plan::blank_frame(info, story, t, to_doc))
+            && let Some((node, region)) = template.and_then(|t| super::plan::blank_frame(info, story, t, to_doc, &mut left_out))
         {
             *c = Content::Made(node, region.filter(|_| info.shown), true);
             kept.extend(info.story);
-            // Its paragraphs' settings are read as made type's are, with the same notes.
-            for (left_out, note) in [
-                (story.tabs_left_out(), crate::import::ate::TABS_LEFT_OUT),
-                (story.kinsoku_sets_left_out(), crate::import::ate::KINSOKU_SETS_LEFT_OUT),
-                (story.mojikumi_sets_left_out(), crate::import::ate::MOJIKUMI_SETS_LEFT_OUT),
-            ] {
-                if left_out && !notes.iter().any(|n| n == note) {
-                    notes.push(note.into());
-                }
-            }
         }
     }
+    left_out.add_to(notes);
     for (info, c) in infos.iter().zip(content.iter_mut()) {
         if let Content::Made(_, _, seen) = c
             && info.frame > 0
