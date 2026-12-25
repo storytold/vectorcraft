@@ -688,9 +688,9 @@ fn evaluate_clip_members(art: &mut Node, hooks: vectorcraft_doc::live::Hooks) {
 
 /// The topmost visible path or compound path in `art` that paints, with its painting fills and strokes
 /// alone, their gradients where it has them, and the opacity and blend mode of the groups around it
-/// added to its own. Type counts as its outlines, a live object as the art `hooks` evaluate it to, and a
-/// compound shape as the path of its area with its own fills and strokes. `None` when nothing paints or
-/// no more art may be made.
+/// added to its own. Type counts as its outlines, which are as transparent as the type, a live object as
+/// the art `hooks` evaluate it to, and a compound shape as the path of its area with its own fills and
+/// strokes. `None` when nothing paints or no more art may be made.
 fn topmost_paint(art: &Node, hooks: vectorcraft_doc::live::Hooks) -> Option<Node> {
     use vectorcraft_doc::live;
 
@@ -714,7 +714,7 @@ fn topmost_paint(art: &Node, hooks: vectorcraft_doc::live::Hooks) -> Option<Node
             }
             return Some(top);
         }
-        NodeKind::Text(_) => return topmost_paint(&crate::outline_text(art)?, hooks),
+        NodeKind::Text(_) => topmost_paint(&crate::outline_text(art)?, hooks)?,
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => children.iter().rev().find_map(|c| topmost_paint(c, hooks))?,
         NodeKind::PlacedDocument(_) => return None,
         _ if live::is_live(art) => return topmost_paint(&clip_group_art(art, hooks)?, hooks),

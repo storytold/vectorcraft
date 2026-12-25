@@ -4363,6 +4363,26 @@ fn the_shape_of_a_live_clipping_path_has_the_paint_of_its_topmost_object() {
     }
 }
 
+/// The shape of a repeat of type that clips has the opacity and blend mode of the type, and the opacity
+/// of a repeat around it.
+#[test]
+fn the_shape_of_clipping_type_in_a_repeat_is_as_transparent_as_the_type() {
+    use vectorcraft_text::test_fonts::{HEIGHT_FAMILY, height_font};
+    vectorcraft_text::FontDb::global().add_font(height_font(true).unwrap());
+    let style = CharStyle { font_family: HEIGHT_FAMILY.into(), size: 60.0, fill: Paint::solid(Color::BLACK), ..Default::default() };
+    let text = TextObject::point(Point::new(120.0, 180.0), "II", style);
+    let mut text = Node::new(NodeId(31), NodeKind::Text(Box::new(text)));
+    (text.opacity, text.blend) = (0.5, BlendMode::Multiply);
+    let repeat = one_cell(text);
+    let around = Node { opacity: 0.5, ..one_cell(repeat.clone()) };
+    for (what, clip, opacity) in [("repeat", repeat, 0.5), ("repeat in a repeat", around, 0.25)] {
+        let leaves = member_leaves(None, &clip_group_of(with_effect(clip, offset_10())), None);
+        let [shape, _] = &leaves[..] else { panic!("{what}: two shapes, not {}", leaves.len()) };
+        assert!((shape.opacity - opacity).abs() < 1e-6, "{what}: {}, not {opacity}", shape.opacity);
+        assert_eq!(shape.blend, BlendMode::Multiply, "{what}");
+    }
+}
+
 /// The strokes in a live clipping path change nothing in the outline that Outline Stroke makes of its
 /// region, as on the canvas. A shadow before a Transform effect moves the point it scales about as it
 /// does there, and Scale Strokes & Effects scales the 20 pt stroke of the shape.
