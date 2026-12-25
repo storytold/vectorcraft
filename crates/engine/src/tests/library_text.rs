@@ -718,6 +718,25 @@ fn an_edited_text_item_holds_one_text() {
     assert_eq!((obj(&s, new).plain_text().as_str(), s.doc().unwrap().doc.node(new).unwrap().opacity), ("Deal today", 1.0));
 }
 
+/// Save says that the item does not keep a note, or the perspective plane of its object.
+#[test]
+fn an_edited_text_item_names_the_perspective_and_attributes_it_does_not_keep() {
+    let warning = json!(["the text item does not keep the perspective and attributes, such as a URL or note, of its object, groups and layers"]);
+    let (mut s, _) = sale();
+    let id = opened(&mut s, "Sale now");
+    run(&mut s, "attributes.set", json!({"ids": [id.0], "note": "Ask first"}));
+    assert_eq!(run(&mut s, "document.save", json!({}))["warnings"], warning, "a note");
+
+    let (mut s, _) = sale();
+    let id = opened(&mut s, "Sale now");
+    s.edit("Attach", |d, _| {
+        d.node_mut(id).unwrap().extras_mut().perspective = Some(Box::new(vectorcraft_doc::PerspectiveAttachment::new("left", 0.0)));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(run(&mut s, "document.save", json!({}))["warnings"], warning, "a perspective plane");
+}
+
 /// Text threaded through several frames while it is edited is saved whole, in the first frame's shape.
 #[test]
 fn an_edited_text_item_saves_all_its_frames() {

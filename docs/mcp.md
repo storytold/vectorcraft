@@ -12146,8 +12146,8 @@ puts the text back with its character and paragraph attributes and styles; the i
 its thumbnail is drawn again (→ `{library, kind: "text", item, name, warnings}`). A document without unsaved changes
 writes nothing. The document has to hold one text: one type object, or the frames of one threaded text. Guides, empty type
 objects, groups and layers around it are left out; any other object, and a text without characters, is an error that leaves
-the item as it was. `warnings` says when effects, transparency, fills or strokes of the object, its groups or its layers, or
-variables and data sets, are not kept, and when hidden or non-printing text shows and prints as a text item. After a rename in the library, Save writes the item under its new name. When another
+the item as it was. `warnings` says when effects, transparency, fills, strokes, perspective or attributes (a URL, note, image map
+or SVG events) of the object, its groups or its layers, or variables and data sets, are not kept, and when hidden or non-printing text shows and prints as a text item. After a rename in the library, Save writes the item under its new name. When another
 program changed or deleted the item in the library's file, Save is an error: the library shows what the file has, and the
 document stays open with its changes as one that was never saved. When the file can't be written, Save is an error too, the
 library keeps what it had, and the document can be saved to it again. A library whose file was deleted is written again. Deleting the item or its library in VectorCraft makes the

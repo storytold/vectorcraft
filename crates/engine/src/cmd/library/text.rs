@@ -37,6 +37,12 @@ fn has_look(n: &Node) -> bool {
     type_path || transparency || !look.items.is_empty() || !look.effects.is_empty()
 }
 
+/// Whether `n` is on a perspective plane or has attributes of its own (a URL, a note, an image map,
+/// SVG events), which a text item does not keep.
+fn has_attributes(n: &Node) -> bool {
+    n.extras().perspective.is_some() || n.extras().attrs.is_some()
+}
+
 /// The type `library.add` adds, and whether it leaves a look of its object behind ([`has_look`]):
 /// the characters the Type tool has selected, as point type, or the type object `ids` or the
 /// selection names (the one being edited at a caret, or with all its characters selected). Several
@@ -158,6 +164,7 @@ pub(super) fn edited_text(doc: &Document, name: String, warnings: &mut Vec<Strin
     // The text's own look and that of the groups and layers it is in.
     let around: Vec<&Node> = frames.iter().filter_map(|id| doc.ancestry(*id)).flatten().filter_map(|id| doc.node(id)).collect();
     let look = around.iter().any(|n| has_look(n));
+    let attributes = around.iter().any(|n| has_attributes(n));
     let shown = |n: &Node| n.visible && !matches!(n.kind, NodeKind::Layer { template: true, .. } | NodeKind::Layer { printable: false, .. });
     let hidden = !around.iter().all(|n| shown(n));
     let head = frames.first().copied().unwrap_or(first);
@@ -165,6 +172,9 @@ pub(super) fn edited_text(doc: &Document, name: String, warnings: &mut Vec<Strin
     let t = t.ok_or_else(|| bad(cmd, "the text item has no characters: type some before saving it"))?;
     if look {
         warnings.push("the text item does not keep the effects, transparency, fills and strokes of its object, groups and layers".into());
+    }
+    if attributes {
+        warnings.push("the text item does not keep the perspective and attributes, such as a URL or note, of its object, groups and layers".into());
     }
     if hidden {
         warnings.push("the text, which is hidden or does not print in the document, shows and prints as a text item".into());
