@@ -18475,10 +18475,13 @@ of its art, as one clipped group. A PDF, `.ai` or `.ait` page read from `path` (
 art's bounds); with `link: false` it is placed as one clipped group. An EPS file, a PostScript file or a PostScript `.ai` read from `path` is a placed document
 too, showing the art `link: false` places (clipped to its bounding box, or its art's bounds with `crop: "bounding"`);
 with `link: false` or from `dataBase64` it is one group. A top-level layer of the file with an opacity, blend mode,
-knockout setting, fill, stroke, effect or opacity mask of its own becomes a group with it; other layers give their
-objects. On a clipped artboard, a layer with a fill, stroke or effect of its own comes in with its art beside the
-artboard too, since that art can change what the look draws. With `crop: "bounding"` only the objects that lie on the
-artboard come in, and a layer's own effect measures those. `links.embed` and Object › Expand warn when the copy nests
+isolation, knockout, knockout shape, fill, stroke, effect or opacity mask of its own becomes an unlocked group with it.
+A top-level clipping layer that is placed becomes an unlocked clip group, which keeps any of these that the layer has.
+Other top-level layers give their objects. Hidden and template top-level layers are left out. On a clipped artboard, a
+layer with a fill, stroke or effect of its own comes in with its art beside the artboard too, since that art can
+change what the look draws. With `crop: "bounding"` only the objects that lie on the artboard come in from a layer that
+does not clip, and the layer's own effect measures those. With either, a clipping layer whose bounds reach the artboard
+comes in whole, with its objects beside the artboard. `links.embed` and Object › Expand warn when the copy nests
 too deep and is merged. The art's bounds of a placed file hold its type by its layout box. For a file placed at them with
 `crop: "bounding"`, they leave out what the own fills, strokes and effects of a layer that does not clip add: the canvas
 draws a linked file only inside that box, and output draws what lies past it too. An SVG, DXF, DWG or HP-GL file is not
