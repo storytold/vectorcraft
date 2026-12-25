@@ -1496,7 +1496,7 @@ impl<'a> Scene<'a> {
     /// ([`vectorcraft_text::FontDb::font_heights_resolved`]).
     fn text(&mut self, n: &Node, t: &TextObject) {
         if self.outlines_type(t) {
-            if let Some(o) = vectorcraft_effects::outline_text(n) {
+            if let Some(o) = vectorcraft_effects::outline_text_with_graphics(self.doc, n) {
                 self.node(&o, true);
             }
             return;

@@ -1694,6 +1694,25 @@ fn type_is_text_or_outlines() {
     }
 }
 
+/// Type written as outlines has the art of its inline graphics.
+#[test]
+fn outlined_type_has_its_inline_graphics() {
+    let hatches = |graphic: bool| {
+        let mut d = doc_with(|d| {
+            let style = CharStyle { size: 20.0, fill: Paint::solid(Color::BLACK), ..CharStyle::default() };
+            let mut t = TextObject::point(Point::new(10.0, 50.0), "Plan", style.clone());
+            if graphic {
+                t.runs.push(vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new("mark"), style));
+            }
+            vec![Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)))]
+        });
+        let art = path(&mut d, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "mark".into(), art: Arc::new(art) });
+        kinds(&export(&d, &opts(&d)).unwrap()).iter().filter(|k| *k == "HATCH").count()
+    };
+    assert_eq!(hatches(true), hatches(false) + 1);
+}
+
 /// A list paragraph's bullet is a TEXT entity of its own where it is drawn, and the paragraph's
 /// text starts after it, at the left indent.
 #[test]
@@ -1974,10 +1993,11 @@ fn crop_keeps_area_type_whose_glyphs_hang_past_its_frame_onto_the_region() {
 }
 
 /// Area type right of the region with an inline graphic wider than the region: where a left indent
-/// sets only the graphic on the region, nothing is written, since the drawing leaves it out, also
-/// with characters on both sides of the region. Characters on the region are written.
+/// sets only the graphic on the region, no text entity is written, since text entities leave it out,
+/// also with characters on both sides of the region. Characters on the region are written, and
+/// outlined type is, as it has the graphic's art.
 #[test]
-fn crop_leaves_out_type_whose_inline_graphic_alone_reaches_the_region() {
+fn crop_leaves_out_text_entities_whose_inline_graphic_alone_reaches_the_region() {
     use vectorcraft_doc::{InlineArt, TextRun};
     let mut d = text_doc("Plan A", 20.0);
     let art = path(&mut d, shapes::rectangle(Rect::new(0.0, 0.0, 260.0, 20.0)), Paint::solid(Color::BLACK), Paint::None, 0.0);
@@ -2006,7 +2026,7 @@ fn crop_leaves_out_type_whose_inline_graphic_alone_reaches_the_region() {
             if let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) {
                 t.cached_bounds = cached;
             }
-            for preserve in [Preserve::Editability, Preserve::Appearance] {
+            for (preserve, written) in [(Preserve::Editability, written), (Preserve::Appearance, true)] {
                 let out = export(&d, &DxfOptions { preserve, crop: true, ..opts(&d) }).unwrap();
                 assert_eq!(!entities(&out).is_empty(), written, "{preserve:?}, from {start}, {cached:?}");
             }
