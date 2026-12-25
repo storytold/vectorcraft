@@ -525,7 +525,7 @@ impl Resolver<'_> {
                 let mut shapes = members_apart(n, self.label, self.room)?;
                 carried::reshape(&n.appearance.effects, &mut shapes, &GeomContext::of(n), self.room);
                 // Copies cut as shapes of their own count beside the objects counted already.
-                self.count_apart(shapes.iter().filter(|s| s.share > 1).count())?;
+                self.count_apart(shapes.iter().filter(|s| s.is_copy).count())?;
                 let mut cut = vec![];
                 for mut s in shapes {
                     let fit = s.gradient_box().filter(|_| self.place);

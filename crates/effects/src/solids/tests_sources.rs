@@ -409,6 +409,33 @@ fn overlapping_copies_past_the_face_limit_stay_one_solid() {
     assert_eq!(made.iter().filter(|m| m.paint.is_some()).count(), 6);
 }
 
+/// The copies of a Transform effect inside a clipping path count beside the shape they copy, which
+/// counts once: they are shapes of their own up to the most objects an effect takes, and one outline
+/// past it. The Transform is on the object, on its group and on both.
+#[test]
+fn copies_in_a_clipping_path_count_beside_the_shape_they_copy() {
+    let copied = |n: Node, way: &str| with(n, "distort.transform", json!({way: 150.0, "copies": 1}));
+    let grouped = |n: Node| plain_group(20, vec![n]);
+    let square = || filled_square(red_to_blue());
+    let cases = [
+        ("object", copied(square(), "moveH"), 2),
+        ("group", copied(grouped(square()), "moveH"), 2),
+        ("both", copied(grouped(copied(square(), "moveH")), "moveV"), 4),
+    ];
+    // Without a fill or stroke it leaves no piece, and counts as an object.
+    let mut unpainted = square();
+    unpainted.appearance = Appearance::default().into();
+    for (what, art, shapes) in cases {
+        for (others, want) in [(MAX_MEMBERS - shapes, shapes), (MAX_MEMBERS - shapes + 1, 1)] {
+            let mut art = vec![art.clone()];
+            art.resize(others + 1, unpainted.clone());
+            let n = clip_group(10, Rect::new(0.0, 0.0, 400.0, 400.0), plain_group(90, art));
+            let resolved = resolve_for(None, &n, "", None).unwrap();
+            assert_eq!(members(&resolved, "").unwrap().len(), want, "{what} with {others} others");
+        }
+    }
+}
+
 /// A gradient fill under another fill splits the copies only for Rotate, which draws every fill:
 /// the solids of the other effects take the top one, a solid color here.
 #[test]

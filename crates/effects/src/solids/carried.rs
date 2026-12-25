@@ -396,6 +396,7 @@ fn copies_apart(shapes: &[Profile], step: Move, room: Room) -> Option<Vec<Profil
                 return None;
             }
             copy.share = s.share.saturating_mul(times);
+            copy.is_copy |= k > 0;
             layer.push(copy);
         }
         layers.push(layer);

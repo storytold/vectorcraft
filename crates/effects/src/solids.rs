@@ -775,12 +775,14 @@ pub(crate) struct Profile {
     /// How many shapes the copies of its object make, itself included. They share the budget of
     /// geometry effects.
     pub(crate) share: usize,
+    /// Did a Transform effect make it beside the shape of its object?
+    pub(crate) is_copy: bool,
 }
 
 impl Profile {
     /// The outline `path` of an object of its own, filled under `rule` and painted with `items`.
     pub(crate) fn new(path: PathData, rule: FillRule, items: Vec<AppearanceItem>) -> Self {
-        Self { path, rule, items, opacity: 1.0, scopes: vec![], adrift: Adrift::default(), fit: None, share: 1 }
+        Self { path, rule, items, opacity: 1.0, scopes: vec![], adrift: Adrift::default(), fit: None, share: 1, is_copy: false }
     }
 
     /// The box its gradients fit; `None` for an outline without bounds. It is the box of the outline
