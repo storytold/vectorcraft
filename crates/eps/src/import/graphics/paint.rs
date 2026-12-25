@@ -1,9 +1,11 @@
+use super::super::ai::{SWATCH_NAMES_SHORTENED, short_swatch_name};
 use super::state::{GState, Space, Table, Tiling, Warned, process, tiling_hash};
 use super::{
     Affine, Arc, CURVES_CUT, Color, DictRef, FUNCTION_OPS, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, HashSet, Interp, Key,
     LIMIT, MAX_APART, MAX_FUNCTION_VISITS, MAX_HIVAL, MAX_INKS, MAX_STITCH_STOPS, NESTED_PATTERNS, Node, NodeId, NodeKind, Obj, Paint, PatternDef,
     Point, PsError, REGISTRATION, Rc, Rect, Res, SHADING_SAMPLES, Shared, UNKNOWN_FUNCTIONS, UNKNOWN_SHADINGS, Vec2, clamp_between, ps_err,
 };
+use vectorcraft_doc::stroke_geometry::stretched::shown_scale;
 
 /// Most placements a pattern is drawn for so that its images have hard pixels where they are coarse.
 /// Set at yet another size, it keeps the swatch drawn nearest that size: a cell with many images set
@@ -77,7 +79,17 @@ impl Interp<'_> {
                 }
                 let mut names: Vec<Rc<str>> = Vec::with_capacity(inks.len());
                 for ink in &inks {
-                    names.extend(self.space_text(ink)?);
+                    let Some(name) = self.space_text(ink)? else { continue };
+                    // As the editing data's swatches are named, which take the place of the page's.
+                    match short_swatch_name(&name) {
+                        Some(short) => {
+                            // Made again each time the space is selected, and kept with it.
+                            self.alloc(short.len())?;
+                            names.push(short.into());
+                            self.out.warn(SWATCH_NAMES_SHORTENED);
+                        }
+                        None => names.push(name),
+                    }
                 }
                 let alt = self.space_of(&arg(2)?, depth + 1)?;
                 Space::Inks { names, alt: Rc::new(alt), tint: arg(3)? }
@@ -283,8 +295,11 @@ impl Interp<'_> {
         let proc = get("PaintProc").ok_or(PsError::Ps("undefined", "PaintProc".into()))?;
         let key = proc.items().cloned().ok_or(PsError::Ps("typecheck", "PaintProc".into()))?;
         let hash = tiling_hash(&key, tile, under.as_ref());
+        let enlarged = self.out.enlarged;
+        let shown = shown_scale(enlarged, m);
         // Images in the cell are measured as this use of the pattern draws them. When no swatch of
-        // the pattern has the same ones drawn with hard pixels, it gets another swatch.
+        // the pattern has the same ones drawn with hard pixels, or its lines drawn for this size, it
+        // gets another swatch.
         let around = self.out.cell;
         let cell = around * m;
         // Another swatch of the pattern, the one drawn nearest this size, how many placements the
@@ -303,19 +318,20 @@ impl Interp<'_> {
                 if other.is_none() || apart < nearest {
                     (other, nearest) = (Some(*t), apart);
                 }
-                t.same_pixels(cell)
+                t.size.is_none_or(|s| s == shown) && t.same_pixels(cell)
             })
         });
         let deepest = self.out.apart >= MAX_APART;
-        let keep = |t: &Tiling| (t.name.clone(), t.images.clone(), t.cost);
+        let keep = |t: &Tiling| (t.name.clone(), t.images.clone(), t.size, t.cost);
         // Nested too deep to draw another, listed for as many placements as it can be, or too
         // costly to draw again, the pattern keeps that swatch.
         let costly = |t: &&Tiling| self.out.half_drawn() || !self.affords(t.cost);
         let made = made.or(other.filter(|t| deepest || listed >= MAX_PLACEMENTS || costly(t))).map(keep);
         let other = other.map(keep);
         self.spend(measured)?;
-        if let Some((name, images, _)) = made {
+        if let Some((name, images, size, _)) = made {
             self.out.images.add(&images, m);
+            self.out.sized |= size.is_some();
             return Ok(Paint::Pattern { pattern: name, xf });
         }
         if deepest {
@@ -333,6 +349,8 @@ impl Interp<'_> {
         let (depth, before) = (self.depth, self.used());
         let peak_around = std::mem::replace(&mut self.peak, before.0);
         let paint = under.clone();
+        self.out.enlarged = shown;
+        let sized_around = std::mem::take(&mut self.out.sized);
         self.out.cell = cell;
         let images_around = std::mem::take(&mut self.out.images);
         let warned_around = self.out.swap_warnings(Warned::default());
@@ -353,6 +371,9 @@ impl Interp<'_> {
             it.push(Obj::Dict(d.clone()))?;
             it.call(proc)
         });
+        self.out.enlarged = enlarged;
+        let size = self.out.sized.then_some(shown);
+        self.out.sized |= sized_around;
         (self.sparing, self.kept_saves) = (sparing, kept_saves);
         self.out.cell = around;
         let images = std::mem::replace(&mut self.out.images, images_around);
@@ -360,7 +381,7 @@ impl Interp<'_> {
         // Drawing the cell takes the most memory it had at one time, not only what it still has.
         let drawn = (self.peak.saturating_sub(before.0), self.used().1.saturating_sub(before.1));
         self.peak = self.peak.max(peak_around);
-        if let Some((name, first, cost)) = other {
+        if let Some((name, first, first_size, cost)) = other {
             // A `PaintProc` that draws once only (it reads a file that is at or near its end now,
             // say), reaches a limit or ends the page leaves the pattern the swatch it has. So does
             // one that would leave the file less than half of the art it may draw.
@@ -384,8 +405,10 @@ impl Interp<'_> {
                 self.undo_saves(saves);
                 self.out.take_back(mark, &warned);
                 self.out.images.add(&first, m);
+                self.out.sized |= first_size.is_some();
                 // The next use at this size finds the swatch without drawing the cell.
-                let kept = Tiling { proc: key, tile, under, cell, images: first, cost, name: name.clone() };
+                let size = first_size.map(|_| shown);
+                let kept = Tiling { proc: key, tile, under, cell, images: first, size, cost, name: name.clone() };
                 self.out.list_tiling(hash, kept);
                 return Ok(Paint::Pattern { pattern: name, xf });
             }
@@ -408,7 +431,7 @@ impl Interp<'_> {
         self.out.add_pattern(def, mark, &warned);
         // A cell with a NaN corner equals no cell, so the lookup above could never find it.
         if !tile.is_nan() {
-            let made = Tiling { proc: key, tile, under, cell, images, cost: drawn, name: name.clone() };
+            let made = Tiling { proc: key, tile, under, cell, images, size, cost: drawn, name: name.clone() };
             self.out.list_tiling(hash, made);
         }
         Ok(Paint::Pattern { pattern: name, xf })

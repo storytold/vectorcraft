@@ -87,11 +87,6 @@ pub struct Prefs {
     /// with no named brush, draws a dot at the click with the current stroke. Off (the default),
     /// the click draws nothing.
     pub paintbrush_click_draws_dot: bool,
-    /// General › Corner Tool Uses Last Corner Radius: on, a corner radius or kind set in a
-    /// panel, the Control bar, the Contextual Task Bar or the Corners pop-up while the Corner Tool
-    /// is active, and the radius a drag with the tool leaves, are what its next click cuts with.
-    /// Off (the default), the tool keeps its own radius and kind.
-    pub corner_tool_uses_last_radius: bool,
     /// General › Repeat › Open Repeat Options After Making a Repeat (off by default).
     /// Radial, Grid and Mirror open Repeat Options after making a repeat. Cancel can undo
     /// a standalone make only while it is still the document's last edit.
@@ -166,6 +161,10 @@ pub struct Prefs {
     /// Artboard Options › Convert to Artboards Offset, in points: how far outside an object's bounds
     /// Convert to Artboards puts each edge of its artboard; negative, how far inside.
     pub convert_to_artboards_offset: f64,
+    /// Artboards Panel Click Selects the Artboard Tool: a plain click on an unlocked artboard's row in the
+    /// Artboards panel also chooses the Artboard tool. Off (the default), the click makes the artboard active and
+    /// keeps the tool in use.
+    pub artboards_panel_selects_tool: bool,
     /// Use the application checkerboard colors and size for a visible transparency grid.
     pub transparency_grid_override: bool,
     pub transparency_grid_size: GridSize,
@@ -287,6 +286,12 @@ pub struct Prefs {
     pub ctrl_click_selects_behind: bool,
     pub keep_drawing_tool_during_selection_hold: bool,
     pub zoom_to_selection: bool,
+    /// Selection & Anchor Display › Arrow Keys Nudge Artwork After a Click in the Layers Panel (VectorCraft's own, off
+    /// by default): a click on a row of the Layers panel leaves the arrow keys with the canvas, where they nudge the
+    /// selected art. Off, they move the highlight through the rows. A click there that selects art leaves them with the
+    /// canvas either way, and a click after it on the square or circle of a row with no art to select leaves them there
+    /// unless Tab gave them to the rows in between.
+    pub arrow_keys_nudge_after_layers_click: bool,
     pub move_locked_with_artboard: bool,
     /// Selection & Anchor Display › Keep Handle Angles When Reshaping Segments: the default of the
     /// `keepAngles` param of `path.reshapeSegment` and `object.blend.spine.reshapeSegment` (a curved
@@ -379,7 +384,8 @@ pub struct Prefs {
     // Smart Guides
     /// Allow View snapping during tool gestures without changing individual modes.
     pub allow_snapping: bool,
-    /// Snap selection resizes to a size marked in the current document.
+    /// Snap selection resizes to a size marked in the current document. `select.markSizeReference` turns it on, and
+    /// `select.clearSizeReference` turns it off when no open document has a marked size left.
     pub snap_to_size_reference: bool,
     /// With Smart Guides on, snap to the edges and centers of the shown user slices.
     pub snap_to_slices: bool,
@@ -395,7 +401,10 @@ pub struct Prefs {
     pub type_path_angle_ticks: bool,
     pub anchor_path_labels: bool,
     pub measurement_labels: bool,
+    /// Kept for saved preferences and `prefs.set`; nothing reads it. Shift and Alt over a curve always show its normals
+    /// with the Measure & Inspect tool.
     pub measure_curve_normals: bool,
+    /// Measure & Inspect Tool Options › Curve Normal Divisions: the equal steps of a segment that Shift shows normals at.
     pub measure_curve_normal_divisions: u32,
     pub spacing_guides: bool,
     pub drawing_spacing_guides: bool,
@@ -461,7 +470,8 @@ pub struct Prefs {
     /// User Interface › Color Scheme: "modern" (with the accent above) or "classic" (neutral
     /// greys and a blue accent, the default).
     pub ui_color_scheme: String,
-    /// User Interface › Contrast: standard or high contrast for interface chrome.
+    /// User Interface › Contrast: "standard" (the default) or "high" contrast for interface chrome, or "system" for the
+    /// contrast the system's settings ask for.
     pub ui_contrast: String,
     pub canvas_color: String,
     /// User Interface > Show Artboard Shadows: draw the shadow around each artboard in normal Preview.
@@ -496,7 +506,7 @@ pub struct Prefs {
     pub tool_icon_size: String,
     pub open_documents_as_tabs: bool,
     pub large_tabs: bool,
-    /// User Interface › Document Tabs › Regular-Width Tab Titles. Off by default. This changes standard-size tab titles
+    /// User Interface › Document Tabs › Regular-Width Tab Titles. Off by default. This changes document tab titles
     /// to the semibold label face on builds that embed the condensed tab-title face.
     pub regular_width_tab_titles: bool,
     /// Use fixed labels with checkmarks for menu rows that toggle a state.
@@ -558,9 +568,10 @@ pub struct Prefs {
     /// file's name and the Preset list of the format rows. Off by default; off, the dialog shows
     /// only its standard controls.
     pub export_for_screens_extended: bool,
-    /// File Handling › Export Selection: one asset per object; an object inside another selected
-    /// object is part of that object's asset. The default for `multiple` when File › Export
-    /// Selection is invoked without that parameter. Off by default.
+    /// File › Export Selection… makes one asset per object; an object inside another selected
+    /// object is part of that object's asset. The default for `multiple` when `file.exportSelection`
+    /// is run without that parameter. It has no row in the Preferences window: File › Export
+    /// Selection as Multiple Assets… makes one asset per object whatever it says. Off by default.
     #[serde(deserialize_with = "saved_true")]
     pub export_selection_per_object: bool,
     pub autosave_recovery: bool,
@@ -1006,7 +1017,6 @@ impl Default for Prefs {
             ease_arc_ends: false,
             keep_ellipse_anchors_live: false,
             paintbrush_click_draws_dot: false,
-            corner_tool_uses_last_radius: false,
             repeat_options_on_make: false,
             repeater_last_settings: false,
             repeat_preview_radial_mirror: false,
@@ -1032,6 +1042,7 @@ impl Default for Prefs {
             fade_region_outside_artboard: true,
             artboard_update_while_dragging: true,
             convert_to_artboards_offset: 0.0,
+            artboards_panel_selects_tool: false,
             transparency_grid_override: false,
             transparency_grid_size: GridSize::default(),
             transparency_grid_color1: GRID_COLOR_PRESETS[0].1[0].to_hex(),
@@ -1075,6 +1086,7 @@ impl Default for Prefs {
             ctrl_click_selects_behind: true,
             keep_drawing_tool_during_selection_hold: false,
             zoom_to_selection: true,
+            arrow_keys_nudge_after_layers_click: false,
             move_locked_with_artboard: false,
             reshape_keeps_handle_angles: false,
             cmd_drag_scales_handles: false,
@@ -1135,7 +1147,7 @@ impl Default for Prefs {
             anchor_path_labels: true,
             measurement_labels: true,
             measure_curve_normals: false,
-            measure_curve_normal_divisions: 20,
+            measure_curve_normal_divisions: vectorcraft_tools::addons::measure_inspect::DIVISIONS,
             spacing_guides: true,
             drawing_spacing_guides: false,
             distance_guides: true,

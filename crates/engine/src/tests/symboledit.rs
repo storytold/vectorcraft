@@ -544,6 +544,130 @@ fn leaving_right_after_a_batch_that_edited_and_entered_keeps_its_edits() {
     assert!(close(bounds(&s, second), Rect::new(260.0, 180.0, 340.0, 220.0)), "{:?}", bounds(&s, second));
 }
 
+/// While a symbol is edited, `symbol.place` with `parent`, and a script's `symbolItems.add()` on
+/// another layer, put an instance of that symbol on the layer they name, and the symbol's art and
+/// the editing layer stay as they were.
+#[test]
+fn an_instance_goes_on_a_named_layer_while_its_symbol_is_edited() {
+    let (mut s, first, _) = two_instances();
+    let home = s.doc().unwrap().doc.layer_containing(first).unwrap();
+    run(&mut s, "layer.setProps", json!({"id": home.0, "name": "Home"}));
+    run(&mut s, "symbol.edit", json!({"id": first.0}));
+    let (symbols, art) = (format!("{:?}", s.doc().unwrap().doc.symbols), layer_art(&s));
+    let e = s.execute("symbol.place", &json!({"name": "Box"})).unwrap_err().to_string();
+    assert!(e.contains("can't hold an instance of itself"), "{e}");
+    let placed = id(&run(&mut s, "symbol.place", json!({"name": "Box", "parent": home.0})));
+    assert_eq!(s.doc().unwrap().doc.parent_of(placed), Some(home));
+    let script = "var d = app.activeDocument, L = d.layers.getByName('Home'), n = L.symbolItems.length, i = L.symbolItems.add(d.symbols[0]);\
+                  vc.log([L.symbolItems.length - n, L.pageItems[0] === i]);";
+    let out = run(&mut s, "script.run", json!({"source": script, "name": "t.js"}));
+    assert_eq!(out["log"], json!([[1, true]]));
+    // `layer_art` reads the editing layer, so the symbol is still being edited.
+    assert_eq!((format!("{:?}", s.doc().unwrap().doc.symbols), layer_art(&s)), (symbols, art));
+}
+
+/// While a symbol is edited, a shape command with `parent` puts its path on top of the layer it
+/// names, and the symbol's art and the editing layer stay as they were.
+#[test]
+fn a_shape_goes_on_a_named_layer_while_a_symbol_is_edited() {
+    let (mut s, first, _) = two_instances();
+    let home = s.doc().unwrap().doc.layer_containing(first).unwrap();
+    run(&mut s, "symbol.edit", json!({"id": first.0}));
+    let (symbols, art) = (format!("{:?}", s.doc().unwrap().doc.symbols), layer_art(&s));
+    let isolation = s.doc().unwrap().isolation;
+    for (cmd, params) in [
+        ("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20, "parent": home.0})),
+        ("shape.ellipse", json!({"x": 10, "y": 10, "width": 20, "height": 20, "parent": home.0})),
+        ("shape.polygon", json!({"cx": 30, "cy": 30, "radius": 10, "parent": home.0})),
+        ("shape.star", json!({"cx": 30, "cy": 30, "radius1": 10, "parent": home.0})),
+        ("path.create", json!({"d": "M0 0 L9 0 L9 9 Z", "parent": home.0})),
+    ] {
+        let steps = s.doc().unwrap().history.undo.len();
+        let made = id(&run(&mut s, cmd, params));
+        let st = s.doc().unwrap();
+        assert_eq!(st.doc.node(home).unwrap().children().unwrap().last().map(|n| n.id), Some(made), "{cmd}");
+        assert_eq!(st.history.undo.len(), steps + 1, "{cmd}");
+        assert_eq!(st.isolation, isolation, "{cmd}");
+        assert_eq!((format!("{:?}", st.doc.symbols), layer_art(&s)), (symbols.clone(), art.clone()), "{cmd}");
+    }
+}
+
+/// While a symbol is edited, the paths and the type a script makes in another layer, or in a group
+/// there, are made in it, and the symbol's art stays as it was. The editing layer is locked, so art
+/// made on it first would be refused.
+#[test]
+fn a_script_makes_art_in_another_container_while_the_editing_layer_is_locked() {
+    let (mut s, first, _) = two_instances();
+    let home = s.doc().unwrap().doc.layer_containing(first).unwrap();
+    run(&mut s, "layer.setProps", json!({"id": home.0, "name": "Home"}));
+    let group = id(&run(&mut s, "object.newGroup", json!({"parent": home.0})));
+    run(&mut s, "object.setProps", json!({"ids": [group.0], "name": "G"}));
+    run(&mut s, "symbol.edit", json!({"id": first.0}));
+    let layer = s.doc().unwrap().doc.symbol_edit.as_ref().unwrap().layer;
+    run(&mut s, "layer.setProps", json!({"id": layer.0, "locked": true}));
+    let (symbols, art) = (format!("{:?}", s.doc().unwrap().doc.symbols), layer_art(&s));
+    let steps = s.doc().unwrap().history.undo.len();
+    let script = "var d = app.activeDocument, L = d.layers.getByName('Home'), G = d.groupItems.getByName('G'), out = [];\
+                  function made(c, o) { out.push(c.pageItems[0] === o); return o; }\
+                  var cs = [L, G];\
+                  for (var i = 0; i < cs.length; i++) { var c = cs[i];\
+                  made(c, c.pathItems.add()); made(c, c.pathItems.rectangle(90, 10, 20, 20));\
+                  made(c, c.pathItems.roundedRectangle(90, 10, 20, 20, 5, 5)); made(c, c.pathItems.ellipse(90, 10, 20, 20));\
+                  made(c, c.pathItems.polygon(30, 30, 10, 6)); made(c, c.pathItems.star(30, 30, 10, 5, 5));\
+                  made(c, c.textFrames.areaText(c.pathItems.rectangle(200, 10, 80, 60)));\
+                  made(c, c.textFrames.pathText(c.pathItems.rectangle(200, 100, 80, 60))); }\
+                  vc.log(out.length); vc.log(out.join()); vc.log([G.pathItems.length, G.textFrames.length]);";
+    let out = run(&mut s, "script.run", json!({"source": script, "name": "t.js"}));
+    assert_eq!(out["log"], json!([16, vec!["true"; 16].join(","), [6, 2]]));
+    // `layer_art` reads the editing layer, so the symbol is still being edited.
+    let st = s.doc().unwrap();
+    assert_eq!((format!("{:?}", st.doc.symbols), layer_art(&s)), (symbols, art));
+    assert_eq!(st.history.undo.len(), steps + 1);
+}
+
+/// While a symbol made from a compound path, a compound shape or a clip group is edited, the paths a
+/// script makes in that object go into it, and the object stays the symbol's art instead of being
+/// put in a group. A second, locked artboard is in the document, so the group is one the script
+/// takes past `parent`.
+#[test]
+fn a_symbol_keeps_the_object_it_is_made_of_when_a_script_adds_paths_to_it() {
+    fn kind(n: &Node) -> &'static str {
+        match &n.kind {
+            NodeKind::Compound { .. } => "object.compoundPath.make",
+            NodeKind::Group { clip: true, .. } => "object.clippingMask.make",
+            NodeKind::Group { .. } if n.is_compound_shape() => "object.compoundShape.make",
+            _ => "other",
+        }
+    }
+    for make in ["object.compoundPath.make", "object.compoundShape.make", "object.clippingMask.make"] {
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 400, "height": 300}));
+        run(&mut s, "artboard.new", json!({"x": 1000, "y": 0, "width": 400, "height": 300}));
+        run(&mut s, "artboard.setProps", json!({"index": 1, "locked": true}));
+        let a = id(&run(&mut s, "shape.rectangle", json!({"x": 100, "y": 50, "width": 80, "height": 40})));
+        let b = id(&run(&mut s, "shape.rectangle", json!({"x": 110, "y": 60, "width": 20, "height": 10})));
+        run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+        run(&mut s, make, json!({}));
+        let made = s.doc().unwrap().doc.parent_of(a).unwrap();
+        let instance = id(&run(&mut s, "symbol.new", json!({"name": "Box", "ids": [made.0]})));
+        run(&mut s, "symbol.edit", json!({"id": instance.0}));
+        let on_layer = layer_art(&s);
+        assert_eq!(on_layer.len(), 1, "{make}");
+        let art = |s: &Session| s.doc().unwrap().doc.symbols.iter().find(|x| x.name == "Box").unwrap().art.clone();
+        assert_eq!((kind(&art(&s)), art(&s).children().unwrap().len()), (make, 2));
+        let steps = s.doc().unwrap().history.undo.len();
+        let script = "var o = app.activeDocument.activeLayer.pageItems[0], c = o.pathItems, n = c.length, b = o.geometricBounds;\
+                      c.rectangle(b[1], b[0], 10, 10); c.ellipse(b[1], b[0], 10, 10, true); c.add(); vc.log(c.length - n);";
+        let out = run(&mut s, "script.run", json!({"source": script, "name": "t.js"}));
+        assert_eq!(out["log"], json!([3]), "{make}");
+        assert_eq!((kind(&art(&s)), art(&s).children().unwrap().len()), (make, 5));
+        assert_eq!(layer_art(&s), on_layer, "{make}");
+        let st = s.doc().unwrap();
+        assert!(!st.doc.symbol_edit.as_ref().unwrap().group, "{make}");
+        assert_eq!(st.history.undo.len(), steps + 1, "{make}");
+    }
+}
+
 #[test]
 fn redefining_the_symbol_being_edited_leaves_symbol_editing_mode_in_the_same_step() {
     let (mut s, first, second) = two_instances();
@@ -810,6 +934,102 @@ fn editing_a_dynamic_symbol_keeps_the_instances_changes_to_the_objects_still_the
     run(&mut s, "symbol.exitEditing", json!({}));
     assert_eq!(changes(&s), vec![(vec![0], "#ff0000".to_string())]);
     assert!(s.doc().unwrap().doc.node(inst).is_some_and(|n| matches!(n.kind, NodeKind::SymbolInstance { .. })));
+}
+
+/// The stored art of the symbol "Box".
+fn box_art(s: &Session) -> std::sync::Arc<Node> {
+    s.doc().unwrap().doc.symbols.iter().find(|x| x.name == "Box").expect("the symbol").art.clone()
+}
+
+/// Puts the edited symbol's one object on a new sublayer of the editing layer → (the object, the
+/// sublayer).
+fn art_on_a_sublayer(s: &mut Session) -> (NodeId, NodeId) {
+    let layer = s.doc().unwrap().doc.symbol_edit.as_ref().expect("editing a symbol").layer;
+    let art = layer_art(s)[0];
+    let sub = id(&run(s, "layer.newSublayer", json!({"parent": layer.0})));
+    s.edit("Move to Sublayer", |d, _| {
+        let object = d.remove(art)?;
+        d.insert(Some(sub), usize::MAX, (*object).clone())?;
+        Ok(())
+    })
+    .unwrap();
+    (art, sub)
+}
+
+fn holds_a_ruler_guide(n: &Node) -> bool {
+    let mut found = false;
+    n.walk(&mut |c| found |= c.is_ruler_guide());
+    found
+}
+
+/// A ruler guide on a sublayer of the editing layer is not the symbol's art, as one directly on the
+/// layer is not: adding it is no edit of the symbol, the symbol never holds it, and it stays in the
+/// document once when the mode ends and when the symbol is edited again.
+#[test]
+fn a_ruler_guide_on_a_sublayer_of_the_editing_layer_is_not_the_symbols_art() {
+    let (mut s, first, _) = two_instances();
+    run(&mut s, "symbol.edit", json!({"id": first.0}));
+    let (art, sub) = art_on_a_sublayer(&mut s);
+    let stored = box_art(&s);
+    run(&mut s, "guide.add", json!({"vertical": true, "pos": 120, "layer": sub.0}));
+    assert!(std::sync::Arc::ptr_eq(&stored, &box_art(&s)), "adding a guide leaves the symbol's art alone");
+
+    run(&mut s, "select.set", json!({"ids": [art.0]}));
+    run(&mut s, "object.move", json!({"dx": 10, "dy": 0}));
+    let moved = box_art(&s);
+    assert!(!std::sync::Arc::ptr_eq(&stored, &moved), "the move is an edit of the symbol");
+    assert!(!holds_a_ruler_guide(&moved), "the symbol's art is stored without the guide");
+    let guides = |s: &Session| s.doc().unwrap().doc.ruler_guides();
+    assert_eq!(guides(&s).iter().map(|g| g.layer).collect::<Vec<_>>(), [Some(sub)], "the guide stays on the sublayer");
+
+    run(&mut s, "symbol.exitEditing", json!({}));
+    assert_eq!(guides(&s).len(), 1, "the guide stays in the document");
+    run(&mut s, "symbol.edit", json!({"id": first.0}));
+    assert_eq!(guides(&s).len(), 1, "editing the symbol again brings no second guide");
+    // Now the symbol has the sublayer from the start.
+    let sub = layer_art(&s)[0];
+    run(&mut s, "guide.add", json!({"vertical": false, "pos": 60, "layer": sub.0}));
+    assert!(!s.doc().unwrap().doc.symbol_edit.as_ref().unwrap().changed, "a guide on that sublayer is no edit of the symbol");
+}
+
+/// Leaving without an edit of the symbol's art keeps a ruler guide added to a sublayer of the
+/// editing layer in the undo group that entered the mode.
+#[test]
+fn leaving_after_a_group_that_entered_and_added_a_guide_keeps_the_guide() {
+    let (mut s, first, _) = two_instances();
+    run(&mut s, "symbol.edit", json!({"id": first.0}));
+    art_on_a_sublayer(&mut s);
+    run(&mut s, "symbol.exitEditing", json!({}));
+
+    run(&mut s, "edit.undoGroup.begin", json!({}));
+    run(&mut s, "symbol.edit", json!({"id": first.0}));
+    let sub = layer_art(&s)[0];
+    run(&mut s, "guide.add", json!({"vertical": true, "pos": 120, "layer": sub.0}));
+    run(&mut s, "edit.undoGroup.end", json!({}));
+    run(&mut s, "symbol.exitEditing", json!({}));
+    let st = s.doc().unwrap();
+    assert!(st.doc.symbol_edit.is_none());
+    assert_eq!(st.doc.ruler_guides().iter().map(|g| g.pos).collect::<Vec<_>>(), [120.0], "the guide stays in the document");
+}
+
+/// The editing layer of a pixel-aligned symbol takes the snapped art back and keeps the ruler
+/// guides on its sublayers.
+#[test]
+fn snapped_symbol_art_keeps_the_ruler_guides_on_the_sublayers_shown() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 400, "height": 300}));
+    run(&mut s, "shape.rectangle", json!({"x": 100, "y": 50, "width": 80, "height": 40}));
+    run(&mut s, "paint.setStroke", json!({"none": true}));
+    let instance = id(&run(&mut s, "symbol.new", json!({"name": "Box", "alignToPixelGrid": true})));
+    run(&mut s, "symbol.edit", json!({"id": instance.0}));
+    let (art, sub) = art_on_a_sublayer(&mut s);
+    run(&mut s, "guide.add", json!({"vertical": true, "pos": 120, "layer": sub.0}));
+    run(&mut s, "select.set", json!({"ids": [art.0]}));
+    run(&mut s, "object.move", json!({"dx": 3.4, "dy": 0}));
+    let at = bounds(&s, art);
+    assert!(close(at, Rect::new(103.0, 50.0, 183.0, 90.0)), "the layer shows the snapped art: {at:?}");
+    assert_eq!(s.doc().unwrap().doc.ruler_guides().iter().map(|g| g.layer).collect::<Vec<_>>(), [Some(sub)], "the guide stays on the sublayer");
+    assert!(!holds_a_ruler_guide(&box_art(&s)), "the symbol's art is stored without the guide");
 }
 
 /// An instance of the edited dynamic symbol inside another symbol's art keeps its appearance

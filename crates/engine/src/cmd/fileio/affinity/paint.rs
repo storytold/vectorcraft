@@ -318,7 +318,7 @@ impl Builder {
         }
         if px.iter().all(|p| p[4] == 255) {
             let inks = px.iter().flat_map(|p| [p[0], p[1], p[2], p[3]]).collect();
-            if let Some(blob) = vectorcraft_doc::cmyk::Inks::new(width, height, inks).and_then(|i| vectorcraft_doc::ImageBlob::cmyk_tiff(&i)) {
+            if let Some(blob) = vectorcraft_doc::cmyk::Inks::new(width, height, inks).and_then(|i| i.into_cmyk_tiff(None, None)) {
                 return Some(Arc::unwrap_or_clone(blob.bytes));
             }
         }

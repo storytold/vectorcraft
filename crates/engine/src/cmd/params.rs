@@ -360,9 +360,26 @@ fn nearest<'a>(key: &str, keys: &[&'a str]) -> Option<&'a str> {
     (near.0 <= most).then_some(near.1)
 }
 
-/// `params` has only keys the description `doc` of command `id` names, or the parameter error
-/// naming the first one it doesn't, with the nearest accepted key or the accepted ones.
+/// `params` of command `id` are an object or null (none given), or the parameter error naming the
+/// kind of value they are: every key looked up in another value would read as left out, and the
+/// command would run with its defaults. The error leaves the value's content out, which can hold a
+/// path that the control channel hides from its client.
+pub fn check_object(id: &str, params: &Value) -> Result<()> {
+    let got = match params {
+        Value::Null | Value::Object(_) => return Ok(()),
+        Value::Array(_) => "an array",
+        Value::String(_) => "a string",
+        Value::Number(_) => "a number",
+        Value::Bool(_) => "true or false",
+    };
+    Err(bad(id, format!("the params must be an object, not {got}")))
+}
+
+/// `params` are an object or null ([`check_object`]) and have only keys the description `doc` of
+/// command `id` names, or the parameter error naming the first one it doesn't, with the nearest
+/// accepted key or the accepted ones.
 pub fn check_keys(id: &str, doc: &'static str, params: &Value) -> Result<()> {
+    check_object(id, params)?;
     let Value::Object(given) = params else { return Ok(()) };
     if given.is_empty() {
         return Ok(());
@@ -853,7 +870,6 @@ pub const UNCHECKED: &[&str] = &[
     "object.rasterize",
     "object.repeat.options",
     "object.setOverprint",
-    "object.setProps",
     "object.slice.divide",
     "object.slice.options",
     "object.transformAgain",
@@ -892,7 +908,6 @@ pub const UNCHECKED: &[&str] = &[
     "transparency.disableOpacityMask",
     "transparency.enableOpacityMask",
     "transparency.linkOpacityMask",
-    "transparency.set",
     "transparency.setOpacityMask",
     "transparency.unlinkOpacityMask",
     "type.pathOptions",
@@ -1160,19 +1175,21 @@ fn check_export_options(id: &str, params: &Value) -> Result<()> {
     check_option_keys(id, "", given, &keys, why_not, &trees)
 }
 
-/// [`check_keys`], [`check_exclusive_keys`] and [`check_member_keys`] for an engine command, the steps of a `command.batch` or an
+/// [`check_object`], [`check_keys`], [`check_exclusive_keys`] and [`check_member_keys`] for an engine command, the steps of a `command.batch` or an
 /// `action.batch` included, [`check_effect_params`] for the effect `effect.apply` adds and
 /// [`check_export_options`] for an export. A command the engine doesn't have passes: running it reports that.
+/// A batch step with a plug-in command's id gets [`check_object`] even so: an earlier step may install its plug-in.
 pub fn check_params(id: &str, params: &Value) -> Result<()> {
     check_params_in(id, params, false)
 }
 
 /// Check each step of a top-level batch and each basic shape in a bounded drawing trail.
 fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
-    let Some(spec) = find_command(id) else { return Ok(()) };
-    if id == "addon.document.floodFillArtboards" && !params.is_null() && !params.is_object() {
-        return Err(bad(id, "params must be an object or null"));
-    }
+    let Some(spec) = find_command(id) else {
+        return if in_batch && super::plugin::is_command_id(id) { check_object(&shown_key(id), params) } else { Ok(()) };
+    };
+    // Before the checks below read a key, and for the commands in [`UNCHECKED`] too.
+    check_object(id, params)?;
     if let ("effect.apply" | "appearance.addEffect", Some(effect), Some(given)) =
         (id, super::effectcmd::requested_effect(params), params.get("params"))
     {
@@ -1181,9 +1198,6 @@ fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
     check_export_options(id, params)?;
     // Ungroup's switch is checked before `ids` selects anything and before a batch's first step.
     if id == "object.ungroup" {
-        if !matches!(params, Value::Null | Value::Object(_)) {
-            return Err(bad(id, "params must be an object"));
-        }
         super::switch_or(params, "includeClipGroups", false, id)?;
     }
     // Expand as Wireframes's switch is checked before a batch's first step.
