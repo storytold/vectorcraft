@@ -366,9 +366,13 @@ fn art_size(n: &Node, depth: usize) -> Option<(usize, usize)> {
 
 /// Does the reader find that `orig`, a [`shaped_image`] with style text `text`, draws as its drawn
 /// look, `n` as baking left it, in the data of `doc` ([`crate::import::image_draws_as`])? `parsed`
-/// holds the texts already parsed. A comparison that finds it doesn't takes one of `checks_left`.
+/// holds the texts already parsed. A comparison that finds it doesn't takes one of `checks_left`; one
+/// whose blur draws in another order ([`crate::import::blurs_follow`]) isn't compared.
 fn draws_as_look(doc: &Document, n: &Node, orig: &Node, text: &str, parsed: &mut Parsed, checks_left: &mut usize) -> bool {
     let read = parsed.get(text).and_then(|st| crate::import::read_parsed_style(st, None));
+    if read.as_ref().is_some_and(|read| !crate::import::blurs_follow(orig, &read.appearance)) {
+        return false;
+    }
     let alike = read.is_some_and(|read| crate::import::image_draws_as(orig, &read.appearance, n, &doc.patterns, &doc.images));
     if !alike {
         *checks_left = checks_left.saturating_sub(1);

@@ -17357,9 +17357,10 @@ fn read_back_live(what: &str, doc: &Document) -> Document {
 }
 
 /// An image, embedded or linked, keeps its Transforms, one or several, with copies too, alone and
-/// with shadows, glows, feathers and blurs, and a Warp with those, in their order, with its name,
-/// opacity, place, pixels and link. It is one object that draws as before, and with Transforms its
-/// pixels are in the data once for each image they draw and once for the image itself.
+/// with shadows, glows, feathers and blurs, a blur before a Transform that scales evenly too, and a
+/// Warp with those, in their order, with its name, opacity, place, pixels and link. It is one object
+/// that draws as before, and with Transforms its pixels are in the data once for each image they
+/// draw and once for the image itself.
 #[test]
 fn images_keep_their_transforms_and_the_effects_beside_them() {
     use serde_json::json;
@@ -17369,6 +17370,8 @@ fn images_keep_their_transforms_and_the_effects_beside_them() {
     let copied = || fx("distort.transform", json!({"moveH": 25.0, "copies": 2, "scaleH": 80.0}));
     let feather = || fx("stylize.feather", json!({"radius": 3.5}));
     let blur = || fx("blur.gaussian", json!({"radius": 2.5}));
+    let halved = || fx("distort.transform", json!({"moveH": 30.0, "rotate": 30.0, "scaleH": 50.0, "scaleV": 50.0, "reflectY": true}));
+    let stepped = || fx("distort.transform", json!({"moveH": 25.0, "copies": 2, "scaleH": 80.0, "scaleV": 80.0}));
     let arc = || fx("warp.arc", json!({"bend": 40.0}));
     let hidden = vectorcraft_doc::Effect { visible: false, ..mirrored() };
     // The images that Transforms draw; none for the pieces of a Warp, which aren't counted.
@@ -17381,6 +17384,10 @@ fn images_keep_their_transforms_and_the_effects_beside_them() {
         (vec![drop_shadow(), copied()], Some(3)),
         (vec![copied(), feather(), drop_shadow()], Some(3)),
         (vec![moved(), blur()], Some(1)),
+        (vec![blur(), halved()], Some(1)),
+        (vec![blur(), stepped()], Some(3)),
+        (vec![feather(), blur(), halved(), stepped()], Some(3)),
+        (vec![blur(), stepped(), blur(), halved()], Some(3)),
         (vec![arc(), drop_shadow()], None),
         (vec![feather(), arc()], None),
         (vec![arc(), blur()], None),
@@ -17398,6 +17405,41 @@ fn images_keep_their_transforms_and_the_effects_beside_them() {
                 assert_eq!(written, drawn + 1, "{what}");
             }
         }
+    }
+}
+
+/// A Gaussian Blur before what VectorCraft draws before it, or in a way the file doesn't, isn't
+/// written on an image, and the save warns: before a Transform that scales more one way than the
+/// other, that makes copies of an image with a linked opacity mask or that scales the blur past the
+/// largest radius drawn, a Warp and a Feather.
+#[test]
+fn a_blur_drawn_in_another_order_than_the_files_is_left_out_with_the_warning() {
+    use serde_json::json;
+    let blur = |radius: f64| fx("blur.gaussian", json!({"radius": radius}));
+    let copied = || fx("distort.transform", json!({"moveH": 20.0, "copies": 1}));
+    let cases = [
+        ("scaled one way", vec![blur(2.5), fx("distort.transform", json!({"scaleH": 50.0}))], false),
+        ("copied under a mask", vec![blur(2.5), copied()], true),
+        ("scaled past the largest radius", vec![blur(600.0), fx("distort.transform", json!({"scaleH": 200.0, "scaleV": 200.0}))], false),
+        ("before a warp", vec![blur(2.5), fx("warp.arc", json!({"bend": 40.0}))], false),
+        ("before a feather", vec![blur(2.5), fx("stylize.feather", json!({"radius": 3.5}))], false),
+    ];
+    for (what, effects, masked) in cases {
+        let doc = photo_doc(|d| {
+            let mut n = warped_photo(d, effects);
+            if masked {
+                let white = square(d, Rect::new(20.0, 10.0, 100.0, 90.0), Color::WHITE);
+                n.extras_mut().mask = Some(Box::new(OpacityMask::new(white, false)));
+            }
+            n
+        });
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(out.warnings.iter().any(|w| w == writer::EFFECTS), "{what}: {:?}", out.warnings);
+        assert!(!shown(&out.program).contains("1 (Anon"), "{what}");
+        let back = read_back(&doc);
+        let found = images_under(&back.layers[0]);
+        assert!(!found.is_empty(), "{what}: {:#?}", lines(&back));
+        assert_eq!(found.iter().filter(|n| !n.appearance.effects.is_empty()).count(), 0, "{what}");
     }
 }
 
@@ -17517,33 +17559,83 @@ fn an_image_with_a_transform_keeps_its_color_its_style_and_its_variable() {
 }
 
 /// An image whose style moves it another way than its drawn look, or draws fewer or more copies of
-/// it, keeps that look, both of its images in it.
+/// it, keeps that look, both of its images in it, with a Gaussian Blur before the Transform too.
 #[test]
 fn an_image_whose_transform_draws_otherwise_than_its_look_keeps_its_look() {
-    let doc = photo_doc(|d| warped_photo(d, vec![fx("distort.transform", serde_json::json!({"moveH": 40.0, "copies": 1}))]));
-    let program = export_ai_editing(&doc, &opts()).unwrap().program;
-    for (from, to) in [
-        ("40 /Real (moveH_Pts)", "10 /Real (moveH_Pts)"),
-        ("1 /Int (numCopies)", "0 /Int (numCopies)"),
-        ("1 /Int (numCopies)", "2 /Int (numCopies)"),
-        ("1 /Int (numCopies)", "1000 /Int (numCopies)"),
-    ] {
-        let at = program.windows(from.len()).position(|w| w == from.as_bytes()).expect("the Transform's setting");
-        let mut other = program.clone();
-        other.splice(at..at + from.len(), to.bytes());
-        let (back, _) = crate::ai_alone(&other).unwrap();
-        let [look] = back.layers[0].children().unwrap().as_slice() else { panic!("{to}: {:#?}", lines(&back)) };
-        assert!(matches!(look.kind, NodeKind::Group { .. }), "{to}: {:?}", look.kind);
-        assert!(look.appearance.effects.is_empty(), "{to}: {:?}", look.appearance);
-        assert_eq!(images_under(look).len(), 2, "{to}");
+    let twice = || fx("distort.transform", serde_json::json!({"moveH": 40.0, "copies": 1}));
+    for effects in [vec![twice()], vec![fx("blur.gaussian", serde_json::json!({"radius": 2.5})), twice()]] {
+        let blurred = effects.len() > 1;
+        let doc = photo_doc(|d| warped_photo(d, effects));
+        let program = export_ai_editing(&doc, &opts()).unwrap().program;
+        for (from, to) in [
+            ("40 /Real (moveH_Pts)", "10 /Real (moveH_Pts)"),
+            ("1 /Int (numCopies)", "0 /Int (numCopies)"),
+            ("1 /Int (numCopies)", "2 /Int (numCopies)"),
+            ("1 /Int (numCopies)", "1000 /Int (numCopies)"),
+        ] {
+            let at = program.windows(from.len()).position(|w| w == from.as_bytes()).expect("the Transform's setting");
+            let mut other = program.clone();
+            other.splice(at..at + from.len(), to.bytes());
+            let (back, _) = crate::ai_alone(&other).unwrap();
+            let [look] = back.layers[0].children().unwrap().as_slice() else { panic!("{blurred} {to}: {:#?}", lines(&back)) };
+            assert!(matches!(look.kind, NodeKind::Group { .. }), "{blurred} {to}: {:?}", look.kind);
+            assert!(look.appearance.effects.is_empty(), "{blurred} {to}: {:?}", look.appearance);
+            assert_eq!(images_under(look).len(), 2, "{blurred} {to}");
+        }
+        let (back, _) = crate::ai_alone(&program).unwrap();
+        let n = &back.layers[0].children().unwrap()[0];
+        assert!(matches!(n.kind, NodeKind::Image(_)), "{blurred}: {:?}", n.kind);
+        assert_eq!(n.appearance.effects.len(), 1 + usize::from(blurred), "{blurred}");
     }
-    let (back, _) = crate::ai_alone(&program).unwrap();
-    assert!(matches!(back.layers[0].children().unwrap()[0].kind, NodeKind::Image(_)));
+}
+
+/// An image opens as its drawn look where the file's Gaussian Blur before a Transform isn't one
+/// VectorCraft draws in that order: with the opacity mask of an image with copies linked in the file,
+/// or the blur made so large there that the Transform scales it past the largest radius drawn. A blur
+/// scaled to just that radius is kept, at a raster effects resolution that rounds it in the file.
+#[test]
+fn a_file_with_a_blur_drawn_in_another_order_opens_as_its_look() {
+    use serde_json::json;
+    let scaled = || fx("distort.transform", json!({"scaleH": 200.0, "scaleV": 200.0}));
+    let unlinked = photo_doc(|d| {
+        let effects = vec![fx("blur.gaussian", json!({"radius": 2.5})), fx("distort.transform", json!({"moveH": 20.0, "copies": 1}))];
+        let mut n = warped_photo(d, effects);
+        let white = square(d, Rect::new(20.0, 10.0, 100.0, 90.0), Color::WHITE);
+        let mut mask = OpacityMask::new(white, false);
+        mask.linked = false;
+        n.extras_mut().mask = Some(Box::new(mask));
+        n
+    });
+    let small = photo_doc(|d| warped_photo(d, vec![fx("blur.gaussian", json!({"radius": 100.0})), scaled()]));
+    for (what, doc, from, to) in
+        [("a linked mask", unlinked, "0 /Bool (Linked)", "1 /Bool (Linked)"), ("a larger blur", small, "\n50 /Real (blur)", "\n400 /Real (blur)")]
+    {
+        let written = export_ai_editing(&doc, &opts()).unwrap().program;
+        let mut other = written.clone();
+        let places: Vec<usize> = (0..written.len()).filter(|&at| written[at..].starts_with(from.as_bytes())).collect();
+        assert!(!places.is_empty(), "{what}: {}", shown(&written));
+        for at in places.into_iter().rev() {
+            other.splice(at..at + from.len(), to.bytes());
+        }
+        for (file, live) in [(written, 1), (other, 0)] {
+            let (back, _) = crate::ai_alone(&file).unwrap();
+            let found = images_under(&back.layers[0]);
+            assert!(!found.is_empty(), "{what}: {:#?}", lines(&back));
+            assert_eq!(found.iter().filter(|n| n.appearance.effects.len() == 2).count(), live, "{what}: {:#?}", lines(&back));
+            assert_eq!(found.iter().filter(|n| !n.appearance.effects.is_empty()).count(), live, "{what}: {:#?}", lines(&back));
+        }
+    }
+    let mut largest = photo_doc(|d| warped_photo(d, vec![fx("blur.gaussian", json!({"radius": 500.0})), scaled()]));
+    largest.raster_effects_ppi = 300.0;
+    let out = export_ai_editing(&largest, &opts()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::EFFECTS), "{:?}", out.warnings);
+    assert!(shown(&out.program).contains("1 (Anon 1) XW"));
 }
 
 /// Transforms and Warps that the data has no form for on an image are applied to the art written: a
-/// random Transform, a Warp with a Transform, either after a Gaussian Blur, and a Warp with a shadow
-/// under an opacity mask. So is a Transform in a symbol, and one in a graph, which stays a graph.
+/// random Transform, a Warp with a Transform, a Gaussian Blur before a Warp or before a Transform
+/// that scales more one way than the other, and a Warp with a shadow under an opacity mask. So is a
+/// Transform in a symbol, and one in a graph, which stays a graph.
 #[test]
 fn other_transformed_images_are_written_as_their_drawn_art() {
     use serde_json::json;
@@ -17553,7 +17645,7 @@ fn other_transformed_images_are_written_as_their_drawn_art() {
     let cases = [
         ("random", vec![fx("distort.transform", json!({"moveH": 20.0, "random": true}))]),
         ("a warp with a transform", vec![arc(), moved()]),
-        ("a blur before a transform", vec![blur(), moved()]),
+        ("a blur before a transform that scales one way", vec![blur(), fx("distort.transform", json!({"scaleV": 50.0}))]),
         ("a blur before a warp", vec![blur(), arc()]),
     ];
     let mut docs: Vec<(&str, Document)> = cases.into_iter().map(|(what, effects)| (what, photo_doc(|d| warped_photo(d, effects)))).collect();
@@ -17695,7 +17787,8 @@ fn a_transformed_image_at_the_object_limit_is_written_moved() {
 }
 
 /// Images with Transforms take the reader's checks as envelopes and images with a Warp do: past them,
-/// an image is written as its drawn look, with a warning, and the one before it opens live.
+/// an image is written as its drawn look, with a warning, and the one before it opens live. An image
+/// whose blur the Transform scales past the largest radius takes none.
 #[test]
 fn transformed_images_past_the_readers_checks_are_written_as_their_drawn_look() {
     use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
@@ -17707,15 +17800,20 @@ fn transformed_images_past_the_readers_checks_are_written_as_their_drawn_look() 
         let envelope = envelope_node(&mut doc, kind, 50.0, false, EnvelopeOptions::NEW);
         put(&mut doc, envelope);
     }
-    for _ in 0..2 {
-        let photo = warped_photo(&mut doc, vec![fx("distort.transform", serde_json::json!({"moveH": 20.0}))]);
+    let too_large = vec![
+        fx("blur.gaussian", serde_json::json!({"radius": 600.0})),
+        fx("distort.transform", serde_json::json!({"scaleH": 200.0, "scaleV": 200.0})),
+    ];
+    let moved = || vec![fx("distort.transform", serde_json::json!({"moveH": 20.0}))];
+    for effects in [too_large, moved(), moved()] {
+        let photo = warped_photo(&mut doc, effects);
         put(&mut doc, photo);
     }
     let (p, warnings) = private_data(&doc, &opts()).unwrap();
     assert!(warnings.iter().any(|w| w == writer::WARPED_IMAGES), "{warnings:?}");
     let (back, notes) = crate::ai_alone(&p.data).unwrap();
     let art = back.layers[0].children().unwrap();
-    assert_eq!(art.len(), limit + 1, "{notes:?}");
+    assert_eq!(art.len(), limit + 2, "{notes:?}");
     let live = art.iter().filter(|n| matches!(n.kind, NodeKind::Image(_)) && n.appearance.effects.len() == 1).count();
     assert_eq!(live, 1, "{notes:?}");
     assert!(!notes.iter().any(|n| n.contains("drawn look") || n == crate::import::ENVELOPE_DRAWN), "{notes:?}");

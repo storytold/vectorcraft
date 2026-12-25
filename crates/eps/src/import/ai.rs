@@ -57,7 +57,7 @@ pub(crate) use envelope::{TypedSettled, WARPED_TYPE_DRAWN, WarpedType};
 #[cfg(test)]
 pub(crate) use frames::TEXT_FRAME_SCANS;
 pub(crate) use frames::text_frames;
-pub(crate) use image_look::image_draws_as;
+pub(crate) use image_look::{blurs_follow, image_draws_as};
 pub(crate) use mesh::{MAX_SIDE as MAX_MESH_SIDE, mesh_reads};
 pub use obj::{NameEncoding, Names};
 pub(crate) use obj::{SWATCH_NAMES_SHORTENED, short_swatch_name};

@@ -1020,8 +1020,9 @@ impl<'a> Reader<'a> {
         // An image with a Warp or Transforms is the object only where it draws with them as its
         // drawn look, and while the import has a check left for it; otherwise its drawn look stays.
         // Neither side of the comparison has the image's opacity mask or its shadows, glows,
-        // feathers and blurs, which the look doesn't hold. Transforms don't move an opacity mask,
-        // so an image whose own alpha channel became one keeps its look with them. A stroke with
+        // feathers and blurs, which the look doesn't hold; `image_look`'s `blurs_follow` tells
+        // whether a blur before a Transform draws in the file's order. Transforms don't move an
+        // opacity mask, so an image whose own alpha channel became one keeps its look with them. A stroke with
         // dashes aligned to corners and path ends, whose fitting is VectorCraft's own, is compared
         // with its drawn look too, within checks of its own
         // ([`crate::import::ai::MAX_DASH_CHECKS`]) and without weighing the page: the envelopes'
@@ -1038,7 +1039,9 @@ impl<'a> Reader<'a> {
             }
             Some(ap) if matches!(object.kind, NodeKind::Image(_)) && ap.effects.iter().any(reshapes_image) => {
                 let moved = ap.effects.iter().any(|e| e.id == "distort.transform");
-                let whole = !(moved && self.alpha_masked.contains(&object.id)) && crate::import::ai::image_look::copies_fit(&ap, look);
+                let whole = !(moved && self.alpha_masked.contains(&object.id))
+                    && crate::import::ai::image_look::copies_fit(&ap, look)
+                    && crate::import::ai::image_look::blurs_follow(object, &ap);
                 let alike = whole && self.envelope_checks > 0 && {
                     self.envelope_checks -= 1;
                     let bare = crate::import::ai::image_look::without_raster_effects(object, &ap);
@@ -3134,8 +3137,10 @@ mod tests {
     }
 
     /// An image takes a style of one or several Transforms, with copies and with a Feather too, and
-    /// one of a Warp with a Feather, and keeps their order. With an opacity mask it takes the
-    /// Transforms and not the Warp. A path takes none of these but one Transform without copies.
+    /// one of a Warp with a Feather, and keeps their order. It takes a Gaussian Blur before
+    /// Transforms that scale evenly, and not before others, a Warp or a Feather. With an opacity mask
+    /// it takes the Transforms and not the Warp. A path takes none of these but one Transform without
+    /// copies.
     #[test]
     fn an_image_takes_transforms_and_effects_beside_them() {
         let warp = ("Adobe Deform", "1 /Int (DeformStyle) ,\n0.4 /Real (DeformValue) ,\n"); // brand-ok: the filter's name in the files
@@ -3164,7 +3169,20 @@ mod tests {
         masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(Node::group(NodeId(7), vec![]), true)));
         let (t, w, f) = ("distort.transform", "warp.arc", "stylize.feather");
         type Filters<'a> = &'a [(&'a str, &'a str)];
-        let cases: [(Filters, &[&str], bool, bool); 7] = [
+        let blur = ("Adobe PSL Gaussian Blur", "3 /Real (blur) ,\n"); // brand-ok: the filter's name in the files
+        let scaled =
+            |v: &str| format!("0.5 /Real (scaleH_Factor) ,\n{v} /Real (scaleV_Factor) ,\n0 /Bool (scaleLines) ,\n0 /Bool (transformPatterns) ,\n");
+        let (halved, mirrored, narrowed) = (scaled("0.5"), scaled("-0.5"), scaled("0.75"));
+        let still = format!("{narrowed}0 /Bool (transformObjects) ,\n");
+        let [halved, mirrored, narrowed, still] = [&halved, &mirrored, &narrowed, &still].map(|keys| ("Adobe Transform", keys.as_str()));
+        let b = "blur.gaussian";
+        let cases: [(Filters, &[&str], bool, bool); 13] = [
+            (&[blur, moved], &[b, t], true, false),
+            (&[blur, copied], &[b, t], true, false),
+            (&[blur, halved, moved], &[b, t, t], true, false),
+            (&[feather, blur, mirrored], &[f, b, t], true, false),
+            (&[blur, still], &[b, t], true, false),
+            (&[narrowed, blur], &[t, b], true, false),
             (&[moved], &[t], true, true),
             (&[copied], &[t], true, false),
             (&[moved, copied], &[t, t], true, false),
@@ -3180,6 +3198,14 @@ mod tests {
             assert_eq!(ap.effects.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ids);
             assert_eq!(styled(&masked, &look, &st, &paints).is_some(), with_mask, "{effects:?} on a masked image");
             assert_eq!(styled(&square(3, Paint::None), &look, &st, &paints).is_some(), on_a_path, "{effects:?} on a path");
+        }
+        // A blur before what VectorCraft draws before it: a Transform that scales more one way than
+        // the other, a Warp and a Feather.
+        let others: [Filters; 5] = [&[blur, narrowed], &[blur, moved, narrowed], &[blur, warp], &[blur, moved, feather], &[blur, feather]];
+        for effects in others {
+            let st = effects_style(effects, "0 0");
+            assert_eq!((st.effects.len(), st.plain, st.image_shape), (effects.len(), true, false), "{effects:?}");
+            assert!(styled(&image, &look, &st, &paints).is_none(), "{effects:?}");
         }
     }
 
