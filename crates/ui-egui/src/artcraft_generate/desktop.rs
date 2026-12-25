@@ -1000,7 +1000,7 @@ fn tell_done(app: &mut VectorcraftApp, ctx: &Context, before: &JobState, job: &J
 
 /// Says `text` in the status bar when the person sees neither the panel nor the account page.
 fn tell_when_hidden(app: &mut VectorcraftApp, ctx: &Context, text: String) {
-    if crate::panel_docking::visible(app, ID) || crate::prefs_dialog::is_open(app) {
+    if crate::panel_docking::visible(app, ID) || crate::prefs_dialog::page(app) == Some(artcraft_account::PAGE) {
         return;
     }
     announce(ctx, text.clone(), Politeness::Polite);

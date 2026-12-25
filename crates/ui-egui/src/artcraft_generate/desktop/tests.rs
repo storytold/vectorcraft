@@ -743,6 +743,8 @@ fn a_closed_panel_tells_of_a_picture_that_needs_the_person() {
     let ctx = rig.app.ui_ctx.clone().unwrap();
     rig.app.run("window.panel.close", json!({"panel": ID})).unwrap();
     rig.settle();
+    // Only the account page of Preferences shows the pictures.
+    crate::prefs_dialog::open(&mut rig.app, Some("General"));
     let making = rig.app.artcraft_generate.open.as_ref().unwrap().list.jobs[0].clone();
     for (state, says) in [(JobState::Finished { why: Some(SaveProblem::Disk) }, "is not saved"), (JobState::Unsure, "did not answer")] {
         let mut job = making.clone();

@@ -517,8 +517,8 @@ pub(crate) fn viewport(app: &VectorcraftApp) -> Option<egui::ViewportId> {
     app.prefs.as_ref().and_then(|w| w.viewport)
 }
 
-/// The English name of the category the window shows.
-#[cfg(test)]
+/// The English name of the category the window shows. `None` while it is closed.
+#[cfg(any(test, not(target_arch = "wasm32")))]
 pub(crate) fn page(app: &VectorcraftApp) -> Option<&str> {
     app.prefs.as_ref().map(|w| w.state.selected.as_str())
 }
