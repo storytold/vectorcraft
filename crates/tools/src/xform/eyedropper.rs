@@ -1317,6 +1317,12 @@ impl Tool for EyedropperTool {
     fn replace_text_reselection(&mut self, before: Option<DrawingSelection>) -> Option<DrawingSelection> {
         self.text_selection.replace_text_reselection(before)
     }
+    fn edits_new_type(&self) -> bool {
+        self.text_selection.edits_new_type()
+    }
+    fn set_new_type(&mut self, new_type: bool) {
+        self.text_selection.set_new_type(new_type);
+    }
 
     /// Accept a stop target, or the selection or the mesh points picked, transferred from the
     /// Type tool or a tool that picks mesh points.
@@ -4558,7 +4564,7 @@ mod tests {
         ] {
             let mut gradient = Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.0, a), GradientStop::new(1.0, b)]);
             gradient.stops[0].midpoint = 0.25;
-            let stops = cms::with_active(Arc::new(inks.clone()), || gradient.expanded_stops());
+            let stops = cms::with_active(Arc::new(inks.clone()), || gradient.with_black_midpoints().as_ref().unwrap_or(&gradient).expanded_stops());
             let mut g = GradientPaint::new(gradient);
             g.geom = Some(GradientGeom { start: Point::ZERO, end: Point::new(100.0, 0.0), aspect: 1.0, focal: None });
             let paint = Paint::Gradient(Box::new(g));

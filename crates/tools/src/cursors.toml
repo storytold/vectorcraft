@@ -293,8 +293,8 @@ shown_when = [
     "The Anchor Point tool, except over a segment (ReshapeSegment shows there).",
     "The Pen with Alt held, over an anchor or a handle end of a selected path.",
 ]
-hotspot = "The anchor mark at the caret's apex."
-look = "A caret (an upside-down V) with a small anchor square at its apex."
+hotspot = "The glyph's tip: the top edge of the anchor square."
+look = "A caret (an upside-down V) with a small hollow anchor square at its apex."
 
 [[cursor]]
 id = "Curvature"

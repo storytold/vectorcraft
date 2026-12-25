@@ -12865,29 +12865,59 @@ fn a_group_that_only_moves_keeps_its_members_stroke_live() {
     assert_eq!(d.layers[0].children().unwrap()[0].appearance.effects.len(), 1, "{notes:?}");
 }
 
+/// A hidden group whose Transform makes a copy, with all its members hidden, comes in with the effect
+/// over a member's drawn look where its own look holds the group and the copy in groups written as
+/// shown, whatever the look has on `%_` lines beside them. A look without the copy stays.
+#[test]
+fn a_hidden_group_with_a_copy_opens_live_over_the_look_of_a_stroked_member() {
+    // GUARDS: the shown groups in the look kept their members hidden, so the look drew nothing.
+    let keys =
+        "0.5 /Real (scaleH_Factor) ,\n0.5 /Real (scaleV_Factor) ,\n1 /Int (numCopies) ,\n1 /Bool (scaleLines) ,\n0 /Bool (transformPatterns) ,\n";
+    let outline = tapered_outline();
+    let part = |path: &kurbo::BezPath| {
+        let art = drawn_as_operators(path).replace("0 1 1 0 1 0 0 Xa", "0 0 0 1 0 0 0 Xa");
+        format!("0 Xw\nu\n1 Xw\n{art}U\n1 Xw\n")
+    };
+    let (copy, original) = (part(&about_center(&outline, &outline, 0.5, 0.0)), part(&outline));
+    let both = copy + &original;
+    let beside: String = format!("0 Xw\n{}1 Xw\n", drawn_as_operators(&outline)).lines().map(|l| format!("%_{l}\n")).collect();
+    for (look, live) in [(both.clone() + &beside, true), (both, true), (original, false)] {
+        let group = bent_group(&kurbo::BezPath::new()).replacen("U\n9 () XW\n", &format!("{look}U\n9 () XW\n"), 1);
+        let file = native(&(tapered_and_bent_styles("Adobe Transform", keys) + &layer("Art", true, &format!("1 Xw\n{group}0 Xw\n"))));
+        let (d, notes) = crate::ai_alone(&private(&file)).unwrap();
+        let [group] = d.layers[0].children().unwrap().as_slice() else { panic!("{:#?}", d.layers) };
+        assert_eq!((group.appearance.effects.len(), group.visible), (usize::from(live), false), "{notes:?} {group:#?}");
+    }
+}
+
 /// Under a Transform that makes copies, a stroke with one centered width array is checked against
 /// the look as without it: it takes one of the same checks, and widths unlike the look's keep the
-/// look, however wide the other stroke of the path and its copy is.
+/// look, however much the fill of the path and its copy paints.
 #[test]
 fn centered_widths_of_a_path_with_copies_are_checked_against_its_look() {
     // GUARDS: compared as copies alone, the widths took none of the strokes' checks.
     let chain = "(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n";
     let transform = "/BasicFilter :\n(Adobe Transform) 1 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n\
          10 /Real (moveH_Pts) ,\n1 /Int (numCopies) ,\n0 /Bool (scaleLines) ,\n0 /Bool (transformPatterns) ,\n; /Dict ;\n /Part ,\n";
-    let style = tapered_style(3.0, &TAPER, Some(40.0)).replace(chain, &format!("{chain}{transform}"));
-    let drawn = |stroke: &vectorcraft_doc::StrokeLayer, x: f64| {
-        let outline = vectorcraft_effects::stroke::line_outline(&aligned_dash_path(), stroke, stroke.width, 0.01);
-        drawn_as_operators(&(kurbo::Affine::translate((x, 0.0)) * outline))
-    };
-    for (look, live) in [(TAPER, 1), ([(0.0, 0.2), (1.0, 1.0)], 0)] {
+    // A red fill under the stroke. A style of several strokes isn't read with a Transform.
+    let conduit = "/BasicFilter :\n(Conduit Filter)";
+    let fill = "/BasicFilter :\n(Fill Style Filter) 0 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n\
+         /FillStyle : 0 O\n0 1 1 0 1 0 0 Xa\n0 1 Xd\n/Def ;\n (FillStyle) ,\n; /Dict ;\n /Part ,\n";
+    let style = tapered_style(2.0, &TAPER, None).replace(chain, &format!("{chain}{transform}")).replace(conduit, &format!("{fill}{conduit}"));
+    let moved = |path: kurbo::BezPath, x: f64| drawn_as_operators(&(kurbo::Affine::translate((x, 0.0)) * path));
+    for (widths, live) in [(TAPER, 1), ([(0.0, 0.2), (1.0, 1.0)], 0)] {
+        let stroke = vectorcraft_effects::stroke::line_outline(&aligned_dash_path(), &tapered_stroke(2.0, &widths), 2.0, 0.01);
         // The copy, under the path.
         let look: String = [10.0, 0.0]
-            .map(|x| drawn(&tapered_stroke(40.0, &[]), x) + &drawn(&tapered_stroke(3.0, &look), x).replace("0 1 1 0 1 0 0 Xa", "0 0 0 1 0 0 0 Xa"))
+            .map(|x| {
+                let stroke = moved(stroke.clone(), x).replace("0 1 1 0 1 0 0 Xa", "0 0 0 1 0 0 0 Xa");
+                format!("{}f\n{stroke}", moved(aligned_dash_path(), x))
+            })
             .concat();
         crate::import::ai::DASH_CHECKS_MADE.set(0);
         let file = native(&(style.clone() + &layer("Art", true, &tapered_object(&look))));
         let (d, notes) = crate::ai_alone(&private(&file)).unwrap();
-        assert_eq!((tapered_paths(&d).len(), crate::import::ai::DASH_CHECKS_MADE.get()), (live, 1), "{notes:?}");
+        assert_eq!((tapered_paths(&d).len(), crate::import::ai::DASH_CHECKS_MADE.get()), (live, 1), "{widths:?}: {notes:?}");
     }
 }
 
@@ -13034,6 +13064,160 @@ fn type_with_dashes_aligned_to_corners_shares_the_checks_of_paths() {
         let opened = [(true, vec![aligned_dashes().unwrap()])];
         assert_eq!(&all[paths..], if live { opened.as_slice() } else { kept.as_slice() }, "{notes:?}");
         assert_eq!(crate::import::ai::DASH_CHECKS_MADE.get(), limit as u64);
+    }
+}
+
+/// A text object of story `story` under [`aligned_dash_style`] with the look `drawing`, half opaque when
+/// `faded`, as mask art has it: with an opacity mask of the art `mask` where that isn't empty.
+fn dashed_in_mask(story: u32, drawing: &str, faded: bool, mask: &str) -> String {
+    let state = if faded { "0 0.5 0 0 0 Xy\n0 0 Xd\n6 () XW\n" } else { "9 () XW\n" };
+    let mask = match mask {
+        "" => String::new(),
+        art => format!("/ArtDictionary :\n/Mask :\nX=\n{art}X+\n(Art) ,\n1 /Bool (Clipping) ,\n; (AI9_Mask) ,\n;\n"),
+    };
+    format!("u\n{drawing}\nU\n{state}{}{mask}1 (Dashed) XW\n", text_object(story))
+}
+
+/// The art of each opacity mask in the document of a file with two stories `TILT` and a layer of `art`,
+/// and how many strokes with aligned dashes its import checked against their looks.
+fn dashed_masks(art: &str) -> (Vec<Arc<Node>>, u64) {
+    let doc = unsplit_text_document(&[("TILT\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0); 2]);
+    let file = native_with_text(&(aligned_dash_style() + &layer("Art", true, art)), &doc);
+    crate::import::ai::DASH_CHECKS_MADE.set(0);
+    let (d, _) = crate::ai_alone(&private(&file)).unwrap();
+    let mut masks = vec![];
+    for l in &d.layers {
+        vectorcraft_doc::swatches::walk_with_masks(l, &mut |n| masks.extend(n.extras().mask.as_deref().map(|m| m.art.clone())));
+    }
+    (masks, crate::import::ai::DASH_CHECKS_MADE.get())
+}
+
+/// What [`aligned_dash_style`] draws round the type `TILT`, and a look with the same dashes that aren't
+/// fitted, each with whether the type opens live.
+fn dashed_mask_looks() -> [(String, bool); 2] {
+    let unfitted = aligned_dashes().map(|d| vectorcraft_doc::Dash { align_corners: false, ..d });
+    [(dashed_type_look(2.0, aligned_dashes()), true), (dashed_type_look(2.0, unfitted), false)]
+}
+
+/// Checks that mask art `mask` is the type with its style live, the opacity `opacity` and no look, or
+/// (`live` false) the plain type over its look.
+fn assert_dashed_mask(mask: &Node, live: bool, opacity: f32) {
+    if !live {
+        assert_eq!(dashes_of_type(mask), [(false, vec![]), (true, vec![])], "{mask:#?}");
+        return;
+    }
+    assert!(matches!(mask.kind, NodeKind::Text(_)), "{mask:#?}");
+    assert_eq!(mask.opacity, opacity);
+    let alone = Node::group(mask.id, vec![Arc::new(mask.clone())]);
+    assert_eq!(dashes_of_type(&alone), [(true, vec![aligned_dashes().unwrap()])]);
+}
+
+/// Type with dashes aligned to corners in the opacity mask of an object or a group opens with its style
+/// live, as the mask's art itself, where it draws as its look, and stays plain over the look where it
+/// doesn't. A half opaque look gives the type its opacity.
+#[test]
+fn type_with_aligned_dashes_in_an_opacity_mask_is_compared_with_its_look() {
+    for (drawing, live) in dashed_mask_looks() {
+        for (faded, opacity) in [(false, 1.0), (true, 0.5)] {
+            let object = masked_by(&dashed_in_mask(0, &drawing, faded, ""));
+            let group = object.replacen(&square(20, 20), &format!("u\n{}\nU", square(20, 20)), 1);
+            for art in [object, group] {
+                let (masks, checks) = dashed_masks(&art);
+                let [mask] = masks.as_slice() else { panic!("{masks:#?}") };
+                assert_dashed_mask(mask, live, opacity);
+                assert_eq!(checks, 1, "{live} {faded}");
+            }
+        }
+    }
+}
+
+/// Type in a mask whose opaque look ends with a state block of its own opens live as the mask's art, with
+/// the knockout that block gives: the one in force where it has no transparency (`Xy`), or the one set.
+#[test]
+fn type_with_aligned_dashes_in_an_opacity_mask_keeps_its_knockout() {
+    use vectorcraft_doc::Knockout;
+    for (state, knockout) in [("0 0 Xd\n6 () XW\n", Knockout::Off), ("0 1 0 1 0 Xy\n0 0 Xd\n6 () XW\n", Knockout::On)] {
+        for (drawing, live) in dashed_mask_looks() {
+            let art = dashed_in_mask(0, &drawing, false, "").replacen("9 () XW\n", state, 1);
+            assert!(art.contains(state), "{art}");
+            let (masks, checks) = dashed_masks(&masked_by(&art));
+            let [mask] = masks.as_slice() else { panic!("{masks:#?}") };
+            assert_dashed_mask(mask, live, 1.0);
+            let text = if live { &**mask } else { &*mask.children().unwrap()[1] };
+            assert_eq!((text.knockout, text.locked), (knockout, false), "{state} {live}");
+            assert_eq!(checks, 1, "{state} {live}");
+        }
+    }
+}
+
+/// Locked type in a mask opens live and locked as the mask's art, and stays locked over a look that it
+/// doesn't draw as. So does type with a half opaque look.
+#[test]
+fn locked_type_with_aligned_dashes_in_an_opacity_mask_stays_locked() {
+    for (faded, opacity) in [(false, 1.0), (true, 0.5)] {
+        let locked = |drawing: &str| format!("1 A\n{}0 A\n", dashed_in_mask(0, drawing, faded, ""));
+        for (drawing, live) in dashed_mask_looks() {
+            let (masks, checks) = dashed_masks(&masked_by(&locked(&drawing)));
+            let [mask] = masks.as_slice() else { panic!("{masks:#?}") };
+            assert_dashed_mask(mask, live, opacity);
+            // Half opaque, the group of the look and the type has the lock.
+            let holder = if live || faded { &**mask } else { &*mask.children().unwrap()[1] };
+            assert!(holder.locked, "{live} {faded}: {mask:#?}");
+            assert_eq!(checks, 1, "{live} {faded}");
+        }
+    }
+}
+
+/// Hidden type in a mask opens live and hidden, in the group that keeps it from being drawn.
+#[test]
+fn hidden_type_with_aligned_dashes_in_an_opacity_mask_stays_hidden() {
+    let hidden = format!("1 Xw\n{}0 Xw\n", dashed_in_mask(0, &dashed_type_look(2.0, aligned_dashes()), false, ""));
+    let (masks, checks) = dashed_masks(&masked_by(&hidden));
+    let [mask] = masks.as_slice() else { panic!("{masks:#?}") };
+    assert_eq!(dashes_of_type(mask), [(true, vec![aligned_dashes().unwrap()])]);
+    assert!(mask.visible && !mask.children().unwrap()[0].visible, "{mask:#?}");
+    assert_eq!(checks, 1);
+}
+
+/// Type with aligned dashes in the mask of such type in a mask is compared too, and the outer type keeps
+/// its mask.
+#[test]
+fn type_with_aligned_dashes_in_a_mask_of_masked_type_is_compared_with_its_look() {
+    let looks = dashed_mask_looks();
+    for (outer, outer_live) in &looks {
+        for (inner, inner_live) in &looks {
+            let (masks, checks) = dashed_masks(&masked_by(&dashed_in_mask(0, outer, false, &dashed_in_mask(1, inner, false, ""))));
+            let [outside, inside] = masks.as_slice() else { panic!("{masks:#?}") };
+            assert_dashed_mask(outside, *outer_live, 1.0);
+            assert_dashed_mask(inside, *inner_live, 1.0);
+            assert_eq!(checks, 2, "{outer_live} {inner_live}");
+        }
+    }
+}
+
+/// The fills of a compound clipping path whose subpaths paint differently are a compound path of their
+/// own, with a copy of a subpath's mask. The copy has the looks and the styles of its type with aligned
+/// dashes: both masks come in alike, each with a check of its own, and their objects have ids of their own.
+#[test]
+fn type_with_aligned_dashes_in_a_copied_opacity_mask_is_compared_with_its_look() {
+    let (a, b) = ("20 20 m\n20 60 L\n60 60 L\n60 20 L\n", "25 25 m\n25 55 L\n70 55 L\n70 25 L\n");
+    let (red, blue) = ("0 1 1 0 1 0 0 Xa\n", "1 1 0 0 0 0 1 Xa\n");
+    for (drawing, live) in dashed_mask_looks() {
+        for (faded, opacity) in [(false, 1.0), (true, 0.5)] {
+            let masked = masked_by(&dashed_in_mask(0, &drawing, faded, ""));
+            let mask = masked.strip_prefix(&format!("{}\n", square(20, 20))).unwrap();
+            let (masks, checks) = dashed_masks(&format!("0 Ae\nq\n*u\n{red}{a}h\nW\nf\n{mask}{blue}{b}h\nW\nf\n*U\n{red}{a}f\nQ\n"));
+            let [one, other] = masks.as_slice() else { panic!("{masks:#?}") };
+            assert_dashed_mask(one, live, opacity);
+            assert_dashed_mask(other, live, opacity);
+            assert_eq!(checks, 2, "{live} {faded}");
+            let mut ids = vec![];
+            masks.iter().for_each(|m| vectorcraft_doc::swatches::walk_with_masks(m, &mut |n| ids.push(n.id)));
+            let count = ids.len();
+            ids.sort_unstable();
+            ids.dedup();
+            assert_eq!(ids.len(), count, "{masks:#?}");
+        }
     }
 }
 

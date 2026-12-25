@@ -134,9 +134,9 @@ impl Functions {
     }
 }
 
-/// The names in the parameter list `m[from..to]`.
-fn params(m: &[u8], (from, to): Span) -> Vec<String> {
-    // The comma of a type (`HashMap<K, V>`) splits no parameter: its `<` is still open.
+/// The parameters of the list `m[from..to]`, each with its type. The comma of a type
+/// (`HashMap<K, V>`) splits no parameter: its `<` is still open.
+pub(super) fn param_spans(m: &[u8], (from, to): Span) -> Vec<Span> {
     let mut parts: Vec<Span> = vec![];
     for (a, b) in split_args(m, from, to) {
         match parts.last_mut().filter(|(start, end)| angle_depth(&m[*start..*end]) > 0) {
@@ -144,7 +144,12 @@ fn params(m: &[u8], (from, to): Span) -> Vec<String> {
             None => parts.push((a, b)),
         }
     }
-    let names = parts.into_iter().map(|(a, b)| {
+    parts
+}
+
+/// The names in the parameter list `m[from..to]`.
+fn params(m: &[u8], list: Span) -> Vec<String> {
+    let names = param_spans(m, list).into_iter().map(|(a, b)| {
         let pattern = m[a..b].split(|&c| c == b':').next().unwrap_or_default().trim_ascii();
         pattern.strip_prefix(b"mut ").unwrap_or(pattern)
     });
