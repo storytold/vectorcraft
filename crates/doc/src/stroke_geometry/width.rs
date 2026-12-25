@@ -13,8 +13,8 @@ use std::f64::consts::PI;
 use std::ops::Range;
 
 use crate::{LineCap, LineJoin, StepClusters, StrokeLayer, WidthProfile};
-use craft_pathops::fit_cubics_through;
-use kurbo::{BezPath, Line, ParamCurve, ParamCurveNearest, PathEl, PathSeg, Point, Rect, Vec2};
+use craft_pathops::{fit_cubics, fit_cubics_through};
+use kurbo::{BezPath, CubicBez, Line, ParamCurve, ParamCurveNearest, PathEl, PathSeg, Point, Rect, Vec2};
 
 use super::expand::corners_of;
 use super::{OUTLINE_TOL, kink, segments, subpaths, tangent, unit};
@@ -1127,8 +1127,13 @@ impl<'a> Ctx<'a> {
             (side(b), side(a))
         };
         let (mut l, mut r) = (Side::new(n), Side::new(n));
-        // Only a butt cap makes the side end at a corner; square and round caps stay tangent to it.
-        let end_sharp = matches!(self.cap, LineCap::Butt);
+        // A butt cap makes the side end at a corner, and so does a round cap where the side has no
+        // width: it is a point there. Square caps and other round caps stay tangent to the side.
+        let end_sharp = |w: f64| match self.cap {
+            LineCap::Butt => true,
+            LineCap::Round => w <= 0.0,
+            LineCap::Square => false,
+        };
         for (i, &p) in pts.iter().enumerate() {
             let ((wl_b, wr_b), (wl_a, wr_a)) = width_at(i, distances[i]);
             l.start(p);
@@ -1137,8 +1142,8 @@ impl<'a> Ctx<'a> {
             if !closed && (i == 0 || i == n - 1) {
                 let nm = left(dirs[i].1);
                 let (wl, wr) = if i == 0 { (wl_a, wr_a) } else { (wl_b, wr_b) };
-                lpts.push((p + nm * wl, end_sharp));
-                rpts.push((p - nm * wr, end_sharp));
+                lpts.push((p + nm * wl, end_sharp(wl)));
+                rpts.push((p - nm * wr, end_sharp(wr)));
                 continue;
             }
             let ip = if i == 0 { seg_count - 1 } else { i - 1 };
@@ -1531,8 +1536,10 @@ fn smooth_run(out: &mut BezPath, run: &[Point], cyclic: bool, tol: f64) {
             let (m0, m1) = (tans[i] * (h / 3.0), tans[j] * (h / 3.0));
             if m0.hypot() <= 1e-12 || m1.hypot() <= 1e-12 {
                 out.line_to(run[j]);
-            } else {
-                out.curve_to(run[i] + m0, run[j] - m1, run[j]);
+                continue;
+            }
+            for c in keep_near(vec![CubicBez::new(run[i], run[i] + m0, run[j] - m1, run[j])], &[run[i], run[j]], tol) {
+                out.curve_to(c.p1, c.p2, c.p3);
             }
         }
         return;
@@ -1561,7 +1568,7 @@ fn smooth_run(out: &mut BezPath, run: &[Point], cyclic: bool, tol: f64) {
     // follows that curve between them rather than the chords through them, and the outline is as
     // close to the ideal offset as a plain stroke's flattened edge is. A tighter fit added many
     // cubics along a strong width wave without a visible gain.
-    let cubics = fit_cubics_through(&pts, t0, t1, tol);
+    let cubics = keep_near(fit_cubics_through(&pts, t0, t1, tol), &pts, tol);
     if cubics.is_empty() {
         out.line_to(run[n - 1]);
         return;
@@ -1569,6 +1576,55 @@ fn smooth_run(out: &mut BezPath, run: &[Point], cyclic: bool, tol: f64) {
     for c in cubics {
         out.curve_to(c.p1, c.p2, c.p3);
     }
+}
+
+/// `cubics`, fitted one after another through `pts`, with those that swing out between the points
+/// fitted again within `tol` of the lines between them. The first fit is measured at the points
+/// alone, and where a straight side, with few points, meets the dense points of a round cap or join,
+/// a curve can go far from the side between them.
+fn keep_near(cubics: Vec<CubicBez>, pts: &[Point], tol: f64) -> Vec<CubicBez> {
+    let mut out = Vec::with_capacity(cubics.len());
+    let mut start = 0;
+    for c in &cubics {
+        let Some(end) = (start + 1..pts.len()).find(|&i| pts[i] == c.p3) else { return cubics };
+        if swings_out(c, pts, start..end, tol) {
+            let (t0, t1) = (unit(c.p1 - c.p0), unit(c.p3 - c.p2));
+            out.extend(fit_cubics(&pts[start..=end], t0, t1, tol));
+        } else {
+            out.push(*c);
+        }
+        start = end;
+    }
+    out
+}
+
+/// Whether `c`, fitted through the points at both ends of the lines `lines` of `pts`, leaves those lines
+/// by more than the outline does. The outline is within a few `tol` of them, by the flattening and by
+/// the profile's samples ([`profile_marks`]). It is farther where the number of samples has reached its
+/// limit, as on a stroke magnified a lot: about as far as an arc that turns as the lines do.
+fn swings_out(c: &CubicBez, pts: &[Point], lines: Range<usize>, tol: f64) -> bool {
+    const SAMPLES: usize = 16;
+    let line = |i: usize| pts[i + 1] - pts[i];
+    let reach = |i: usize| {
+        if i == 0 || i + 2 >= pts.len() {
+            return 4.0 * tol;
+        }
+        let (before, along, after) = (line(i - 1), line(i), line(i + 1));
+        // An arc has points evenly along it, unlike a straight side beside a cap.
+        let even = before.hypot().min(after.hypot()) * 4.0 >= along.hypot();
+        let turn = |a: Vec2, b: Vec2| a.cross(b).atan2(a.dot(b)).abs();
+        // An arc that turns by `t` along a chord is an eighth of `t` times the chord from it.
+        let arc = if even { along.hypot() * turn(before, along).min(turn(along, after)) / 4.0 } else { 0.0 };
+        arc.max(4.0 * tol)
+    };
+    // The samples go along the lines, so the line a sample is near is at or soon after the last one.
+    let mut at = lines.start;
+    (1..SAMPLES).map(|k| c.eval(k as f64 / SAMPLES as f64)).any(|p| {
+        let near = |i: &usize| Line::new(pts[*i], pts[*i + 1]).nearest(p, 1e-9).distance_sq <= reach(*i).powi(2);
+        let found = (at..lines.end).chain(lines.start..at).find(near);
+        at = found.unwrap_or(at);
+        found.is_none()
+    })
 }
 
 /// Are the run's points within the flattening tolerance of its chord?
@@ -1786,6 +1842,67 @@ mod tests {
         let want = 1000.0 + std::f64::consts::PI * 25.0;
         assert!((round - want).abs() / want < 0.01, "{round} vs {want}");
         assert!((area(&width_outline(&line(), 10.0, &p, &capped(LineCap::Square), 0.01)) - 1100.0).abs() < 1e-6);
+    }
+
+    /// How far `outline` gets from `path`.
+    fn reach(outline: &BezPath, path: &BezPath) -> f64 {
+        let near = |p: Point| path.segments().map(|s| s.nearest(p, 1e-9).distance_sq).fold(f64::MAX, f64::min).sqrt();
+        assert!(outline.segments().count() > 2, "{outline:?}");
+        outline.segments().flat_map(|s| (0..=20).map(move |k| s.eval(f64::from(k) / 20.0))).map(near).fold(0.0, f64::max)
+    }
+
+    #[test]
+    fn a_round_cap_on_a_tapered_end_adds_no_more_than_the_width_there() {
+        for id in ["taperEnd", "taperStart", "lens", "teardrop"] {
+            let points = WidthProfile::preset(id).unwrap().points;
+            for width in [0.5, 1.0, 10.0] {
+                let p = WidthProfile { points: points.clone() };
+                let outline = |cap| width_outline(&line(), width, &p, &capped(cap), 0.01);
+                let (butt, round) = (outline(LineCap::Butt), outline(LineCap::Round));
+                assert!(reach(&round, &line()) <= width / 2.0 + 0.05, "{id} {width}: {}", reach(&round, &line()));
+                // Only the end with a width gets a half circle. Each side can be a few tolerances off.
+                let half_circles = if id.starts_with("taper") { PI * width * width / 8.0 } else { 0.0 };
+                assert!((area(&round) - area(&butt) - half_circles).abs() < 4.0, "{id} {width}: {} {}", area(&round), area(&butt));
+            }
+        }
+        // Narrow at the end, but not a point.
+        let p = WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 0.02, 0.02)] };
+        let round = width_outline(&line(), 1.0, &p, &capped(LineCap::Round), 0.01);
+        assert!(reach(&round, &line()) <= 0.55, "{}", reach(&round, &line()));
+    }
+
+    /// A two-point profile is a straight taper, whichever cap the side starts at and whatever is at its
+    /// other end: a point, or a corner.
+    #[test]
+    fn a_tapered_side_is_straight_with_every_cap() {
+        let bent = BezPath::from_svg("M0 0L100 0L100 100").unwrap();
+        for (path, length) in [(line(), 100.0), (bent, 200.0)] {
+            for cap in [LineCap::Butt, LineCap::Round, LineCap::Square] {
+                let st = StrokeLayer { join: LineJoin::Round, ..capped(cap) };
+                let outline = width_outline(&path, 14.0, &WidthProfile::taper_end(), &st, 0.01);
+                for x in [10.0, 30.0, 50.0, 70.0, 85.0] {
+                    let half = 7.0 * (1.0 - x / length);
+                    for side in [-1.0, 1.0] {
+                        // The inner side of a corner ends at its miter point, a little off the taper.
+                        let painted = |away: f64| outline.winding(Point::new(x, side * (half + away))) != 0;
+                        assert!(painted(-0.2) && !painted(0.2), "{length} {cap:?} at {x}, side {side}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_round_join_on_a_tapered_stroke_does_not_swell() {
+        let path = BezPath::from_svg("M20 30L50 80L80 30").unwrap();
+        for id in ["taperEnd", "lens", "wave"] {
+            let p = WidthProfile { points: WidthProfile::preset(id).unwrap().points };
+            for cap in [LineCap::Butt, LineCap::Round] {
+                let st = StrokeLayer { join: LineJoin::Round, ..capped(cap) };
+                let reach = reach(&width_outline(&path, 1.0, &p, &st, 0.01), &path);
+                assert!(reach <= 0.55, "{id} {cap:?}: {reach}");
+            }
+        }
     }
 
     /// The lens eases up to full width and back down (a smooth bump covering seven twelfths of the
