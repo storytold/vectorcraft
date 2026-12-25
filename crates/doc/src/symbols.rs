@@ -10,7 +10,7 @@ use craft_geom::{Affine, Point, Rect};
 
 use crate::image_quad::max_stretch;
 use crate::pattern::{MIN_GRID_PITCH, MaskScope};
-use crate::symbol_nine_slice::{draws_symbol_art, transformed};
+use crate::symbol_nine_slice::{MAX_SLICE_DEPTH, draws_symbol_art_with, plain_paint, transformed};
 use crate::{AppearanceItem, Document, MAX_SYMBOL_NODES, NineSliceMap, Node, NodeKind, RepeatKind, SYMBOL_HALF, SYMBOL_SIZES, Symbol};
 
 /// The box a symbol instance is measured by when its symbol's art has no box
@@ -146,6 +146,57 @@ struct WholeReach {
     typed: crate::symbol_overrides::TypeReach,
 }
 
+/// The objects of symbol art that count in its box, by how 9-slice guides place them
+/// ([`SymbolBoxes::sliced_art`]), measured in symbol space.
+#[derive(Debug, Default)]
+struct SlicedArt {
+    /// The box of the objects that the guides cut, or clip to their cells.
+    cut: Option<Rect>,
+    /// The objects that the guides can place in one piece, by the cell of their center.
+    pieces: Vec<SlicedPiece>,
+    /// The members of each clipping path that clips by their overlap and holds some of `pieces`.
+    overlaps: Vec<Vec<SlicedArt>>,
+}
+
+impl SlicedArt {
+    /// The box of the placed objects, where `sides` places a box that the guides cut and `piece` an
+    /// object of [`Self::pieces`]. `None` when there are none.
+    fn placed(&self, sides: &dyn Fn(Rect) -> Rect, piece: &dyn Fn(&SlicedPiece) -> Rect) -> Option<Rect> {
+        let pieces = self.pieces.iter().fold(self.cut.map(sides), |b, p| craft_geom::union_opt(b, Some(piece(p))));
+        self.overlaps.iter().fold(pieces, |b, members| {
+            // What every member covers. Nothing shows when one of them covers nothing.
+            let placed: Option<Vec<Rect>> = members.iter().map(|m| m.placed(sides, piece)).collect();
+            let shared = placed.and_then(|boxes| boxes.into_iter().reduce(|a, b| a.intersect(b)));
+            craft_geom::union_opt(b, shared)
+        })
+    }
+}
+
+/// An object of symbol art that 9-slice guides place in one piece.
+#[derive(Debug)]
+struct SlicedPiece {
+    /// Whether it stays in one piece when it crosses a guide too: it draws symbol art. The guides cut
+    /// any other object there, and place one that rebuilds when scaled in one piece inside a cell.
+    whole: bool,
+    /// The box that picks the cell it is placed by ([`SymbolBoxes::slicing_box`]).
+    slicing: Rect,
+    /// The quick box of `art`.
+    drawn: Rect,
+    /// The object without its hidden members.
+    art: Node,
+}
+
+/// What an instance changes in its symbol's art that decides how 9-slice guides place it: the paints
+/// it overrides, and whether it draws every visible paint in one color
+/// ([`crate::node::NodeExtras::repeater_color`]).
+type SlicedPaints = (crate::symbol_overrides::PaintKey, bool);
+
+/// The [`SlicedPaints`] of instance `inst`.
+fn sliced_paints(inst: &Node) -> SlicedPaints {
+    let extras = inst.extras();
+    (crate::symbol_overrides::paint_key(&extras.symbol_overrides), extras.repeater_color.is_some())
+}
+
 /// The art boxes of a document's symbols, which [`Node::geometric_bounds_with`],
 /// [`Node::visual_bounds_with`] and [`Node::reach_bounds_with`] measure symbol instances by. Each
 /// symbol's art is measured the first time an instance of it is measured; make a new one after the
@@ -197,9 +248,14 @@ pub struct SymbolBoxes<'a> {
     empty_clips: RefCell<HashMap<String, HashMap<Vec<u32>, bool>>>,
     /// The paint reaches [`Self::whole_art_reach`] has measured, by symbol name.
     whole_reaches: RefCell<HashMap<String, WholeReach>>,
-    /// What [`Self::places_pieces_whole`] has found in symbol art, by symbol name and whether the
-    /// hidden members counted.
-    whole_pieces: RefCell<HashMap<(String, bool), bool>>,
+    /// What [`Self::sliced_art`] has found in symbol art, by symbol name and the paints that the
+    /// instances change.
+    sliced_arts: RefCell<HashMap<(String, SlicedPaints), Arc<SlicedArt>>>,
+    /// The boxes [`Self::placed_in_cells`] has measured, by the placement and the paints that the
+    /// instances change.
+    sliced_instances: RefCell<HashMap<(Placing, SlicedPaints), Rect>>,
+    /// Whether the tiles [`Self::tile_draws_symbols`] has searched draw symbol art, by pattern name.
+    symbol_tiles: RefCell<HashMap<String, bool>>,
     /// The boxes [`Self::place_shown`] has measured, by the placement and what the paint overrides
     /// of the instances change.
     shown_placements: RefCell<HashMap<(PlacementMeasure, crate::symbol_overrides::PaintKey), Rect>>,
@@ -435,7 +491,9 @@ impl Document {
             shown_groups: RefCell::default(),
             empty_clips: RefCell::default(),
             whole_reaches: RefCell::default(),
-            whole_pieces: RefCell::default(),
+            sliced_arts: RefCell::default(),
+            sliced_instances: RefCell::default(),
+            symbol_tiles: RefCell::default(),
             shown_placements: RefCell::default(),
             reaches: RefCell::default(),
             holders: Cell::new(0),
@@ -2011,58 +2069,189 @@ impl<'a> SymbolBoxes<'a> {
 
     /// The corners (top left, top right, bottom right, bottom left) of the box that the art of
     /// instance `inst` of the symbol named `name` fills, placed by `xf`: its art box
-    /// ([`Self::instance_art_box`]), or [`SYMBOL_SQUARE`] when it has none. Art with 9-slice guides
-    /// that is smaller than its frame is measured as the guides place it ([`Self::placed_art_box`]),
-    /// along the axes of the instance. Quick boxes, and boxes past the work limit, take the art box's
-    /// corners placed by the guides ([`NineSliceMap::map_point`]), and with art that the guides can
-    /// place in one piece ([`Self::places_pieces_whole`]) also the box placed by every cell
-    /// ([`NineSliceMap::placement_bounds`]).
+    /// ([`Self::instance_art_box`]), or [`SYMBOL_SQUARE`] when it has none. For a symbol with 9-slice
+    /// guides it is the box the guides place the art in ([`Self::placed_in_cells`]), along the axes of
+    /// the instance.
     pub(crate) fn placed_corners(&self, inst: &Node, name: &str, xf: Affine) -> [Point; 4] {
         let corners = |r: Rect| [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)].map(Point::from);
-        let art = self.instance_art_box(inst, name).unwrap_or(SYMBOL_SQUARE);
-        let hides = self.art(name).is_some_and(|art| art.geometric != art.frame);
-        let Some(map) = hides.then(|| self.slice_map(name, xf)).flatten() else {
-            return corners(art).map(|p| xf * p);
+        let art = self.instance_art_box(inst, name);
+        let Some((art, map)) = art.and_then(|art| Some((art, self.slice_map(name, xf)?))) else {
+            return corners(art.unwrap_or(SYMBOL_SQUARE)).map(|p| xf * p);
         };
         let axes = map.axes();
-        if !self.quick.get()
-            && let Some(placed) = self.measure_placement(name, xf, axes.inverse(), false)
-            && !self.geometric_work_limit_hit()
-        {
-            let shown = self.shown_by_paint(inst, name, xf, axes.inverse(), false);
-            return corners(shown.map_or(placed, |shown| placed.union(shown))).map(|p| axes * p);
-        }
-        // Without the instance's rotation, shear and reflection, the cells place boxes as boxes.
-        let cells = map.along_axes();
-        let mut placed = Rect::from_points(cells.map_point(Point::new(art.x0, art.y0)), cells.map_point(Point::new(art.x1, art.y1)));
-        if self.places_pieces_whole(inst, name) {
-            placed = placed.union(cells.placement_bounds(art));
-        }
-        corners(placed).map(|p| axes * p)
+        corners(self.placed_in_cells(inst, name, xf, art, &map.along_axes())).map(|p| axes * p)
     }
 
-    /// Whether the art that instance `inst` of the symbol named `name` shows can draw symbol art
-    /// ([`draws_symbol_art`]): the symbol's 9-slice guides then place such an object that crosses a
-    /// guide in one piece, by the cell of its center, and it can draw outside the art's corners. The
-    /// hidden members of the art count only when the instance's overrides show groups
-    /// ([`Self::shown_art`]), and a pattern that overrides a paint always counts. Each symbol's art is
-    /// searched once without its hidden members and once with them.
-    fn places_pieces_whole(&self, inst: &Node, name: &str) -> bool {
-        let patterned = |p: &Option<vectorcraft_color::Paint>| matches!(p, Some(vectorcraft_color::Paint::Pattern { .. }));
-        if inst.extras().symbol_overrides.iter().any(|o| patterned(&o.fill) || patterned(&o.stroke)) {
-            return true;
+    /// The box of the art of instance `inst` of the symbol named `name`, placed by `xf`, as the cells
+    /// `cells` of the symbol's 9-slice guides place it, where `cells` places boxes as boxes
+    /// ([`NineSliceMap::along_axes`]). `art` is the art's own box. The guides move the sides of the
+    /// objects they cut ([`NineSliceMap::map_point`]). An object that they place in one piece is
+    /// placed by the cell of its center, so it can draw outside the corners of the art. Such objects
+    /// are measured as placed, once for the instances that differ only in where they are and in paint
+    /// that leaves the box alone. Quick boxes, and boxes past the work limit, place the boxes the
+    /// objects have in the art. When the work runs out before the paints of the instance are looked
+    /// at, the box holds the art however those paints make the guides place it.
+    fn placed_in_cells(&self, inst: &Node, name: &str, xf: Affine, art: Rect, cells: &NineSliceMap) -> Rect {
+        use vectorcraft_color::Paint;
+        let sides = |r: Rect| Rect::from_points(cells.map_point(Point::new(r.x0, r.y0)), cells.map_point(Point::new(r.x1, r.y1)));
+        let quick = |piece: &SlicedPiece| {
+            if piece.whole { cells.cell_at(piece.slicing.center()).transform_rect_bbox(piece.drawn) } else { sides(piece.drawn) }
+        };
+        let Some(parts) = self.sliced_art(name, Some(inst)) else {
+            let extras = inst.extras();
+            let overrides = extras.symbol_overrides.iter().flat_map(|o| [&o.fill, &o.stroke]).flatten();
+            // These paints keep an object whole when it draws symbol art, by a brush for one.
+            let mut paints = overrides.chain(extras.repeater_color.as_deref());
+            let whole = paints.any(|p| !matches!(p, Paint::None | Paint::Solid { .. })) || self.shown_art(inst, name).is_some();
+            let placed = if whole { sides(art).union(cells.placement_bounds(art)) } else { sides(art) };
+            let parts = self.sliced_art(name, None).and_then(|parts| parts.placed(&sides, &quick));
+            return parts.map_or(placed, |parts| placed.union(parts));
+        };
+        if parts.pieces.is_empty() && parts.overlaps.is_empty() {
+            return sides(art);
         }
-        self.note(Reads::Symbols);
-        let key = (name.to_string(), self.shown_art(inst, name).is_some());
-        if let Some(&whole) = self.whole_pieces.borrow().get(&key) {
-            return whole;
+        let place = |piece: &dyn Fn(&SlicedPiece) -> Rect| parts.placed(&sides, piece).unwrap_or_else(|| sides(art));
+        if self.quick.get() {
+            return place(&quick);
         }
-        let whole = self.symbol_art(name).is_some_and(|art| {
-            let art = if key.1 { Arc::clone(art) } else { self.drawn_art(name, art) };
-            draws_symbol_art(&art, self.doc)
+        self.note(Reads::SharedWork);
+        let [a, b, c, d, ..] = xf.as_coeffs();
+        let key = ((name.to_string(), [a, b, c, d].map(f64::to_bits)), sliced_paints(inst));
+        if let Some(placed) = self.sliced_instances.borrow().get(&key) {
+            return *placed;
+        }
+        let placed = place(&|piece| {
+            if !piece.whole && cells.cells_reached(piece.slicing).len() > 1 {
+                return sides(piece.drawn);
+            }
+            let measured = self
+                .charge_group(&piece.art)
+                .and_then(|()| transformed(&piece.art, cells.cell_at(piece.slicing.center())).geometric(Some(self)))
+                .filter(|_| !self.geometric_work_limit_hit());
+            measured.unwrap_or_else(|| quick(piece))
         });
-        self.whole_pieces.borrow_mut().insert(key, whole);
-        whole
+        if !self.geometric_work_limit_hit() && self.sliced_instances.borrow().len() < MAX_MEASURED_PLACEMENTS {
+            self.sliced_instances.borrow_mut().insert(key, placed);
+        }
+        placed
+    }
+
+    /// The objects in the art of the symbol named `name` by how 9-slice guides place them, with the
+    /// paints that instance `inst` changes. Searched once for each symbol and [`SlicedPaints`]. The
+    /// art with changed paints is charged to the measuring work, and `None` when that runs out.
+    fn sliced_art(&self, name: &str, inst: Option<&Node>) -> Option<Arc<SlicedArt>> {
+        let paints = inst.map(sliced_paints).unwrap_or_default();
+        let repainted = inst.filter(|_| paints != SlicedPaints::default());
+        self.note(if repainted.is_some() { Reads::SharedWork } else { Reads::Symbols });
+        let key = (name.to_string(), paints);
+        if let Some(parts) = self.sliced_arts.borrow().get(&key) {
+            return Some(Arc::clone(parts));
+        }
+        let art = self.symbol_art(name)?;
+        if repainted.is_some() {
+            self.charge_group(art)?;
+        }
+        // Open paths can draw without their fills, so a fill that is held back keeps no path whole.
+        let mut art = self.doc.symbol_art_with_open_fills_hidden(art);
+        if let Some(inst) = repainted {
+            repaint(art.to_mut(), inst);
+        }
+        let mut parts = SlicedArt::default();
+        self.in_art(|| self.sort_sliced(&art, false, 0, &mut parts));
+        let parts = Arc::new(parts);
+        self.sliced_arts.borrow_mut().insert(key, Arc::clone(&parts));
+        Some(parts)
+    }
+
+    /// Add `n`, an object of symbol art at nesting depth `depth`, to `parts`, following
+    /// [`NineSliceMap::place_with`]: the members of groups, layers and compound paths one by one.
+    /// Hidden members are left out, and so are clip groups without art to show unless a group they are
+    /// in, as `painted` says, paints along its members. Of a clip group only the objects that shape
+    /// its clip region count.
+    fn sort_sliced(&self, n: &Node, painted: bool, depth: u32, parts: &mut SlicedArt) {
+        match &n.kind {
+            NodeKind::Group { .. } | NodeKind::Layer { .. } if depth < MAX_SLICE_DEPTH && n.clips() => {
+                let Some(mut clip) = n.children().and_then(|c| c.first()) else { return };
+                while clip.clips()
+                    && let Some(nested) = clip.children().and_then(|c| c.first())
+                {
+                    clip = nested;
+                }
+                let sort = |clip: &Arc<Node>, parts: &mut SlicedArt| {
+                    let sources = clip.clip_sources().unwrap_or_else(|| if clip.has_clip_shapes() { vec![clip] } else { vec![] });
+                    sources.into_iter().for_each(|c| self.sort_sliced_object(c, true, depth + 1, parts));
+                };
+                if !clip.clips_by_overlap() {
+                    return sort(clip, parts);
+                }
+                let members = clip.children().into_iter().flatten().filter(|c| c.visible).map(|c| {
+                    let mut member = SlicedArt::default();
+                    sort(c, &mut member);
+                    member
+                });
+                let members: Vec<SlicedArt> = members.collect();
+                if members.iter().all(|m| m.pieces.is_empty()) {
+                    parts.cut = craft_geom::union_opt(parts.cut, n.geometric(Some(self)));
+                } else {
+                    parts.overlaps.push(members);
+                }
+            }
+            NodeKind::Group { .. } | NodeKind::Layer { .. } if depth < MAX_SLICE_DEPTH => {
+                let painted = painted || n.appearance.paints_members();
+                for c in n.drawn_children().filter(|c| painted || !c.is_clip_without_art()) {
+                    self.sort_sliced(c, painted, depth + 1, parts);
+                }
+            }
+            NodeKind::Compound { children, .. } if depth < MAX_SLICE_DEPTH && plain_paint(n) => {
+                children.iter().for_each(|c| self.sort_sliced(c, painted, depth + 1, parts));
+            }
+            _ => self.sort_sliced_object(n, painted, depth, parts),
+        }
+    }
+
+    /// Add `n` to `parts` as one object ([`Self::sort_sliced`]).
+    fn sort_sliced_object(&self, n: &Node, painted: bool, depth: u32, parts: &mut SlicedArt) {
+        let whole = self.stays_whole(n, depth);
+        let shown = without_hidden_members(n, painted);
+        let shown = shown.as_ref().unwrap_or(n);
+        let Some(drawn) = shown.geometric(Some(self)) else { return };
+        // The hidden members of a live object count in the box that picks its cell.
+        let slicing = if whole || self.rebuilds_when_scaled(n) { self.slicing_box(n) } else { None };
+        match slicing {
+            Some(slicing) => parts.pieces.push(SlicedPiece { whole, slicing, drawn, art: shown.clone() }),
+            None => parts.cut = craft_geom::union_opt(parts.cut, Some(drawn)),
+        }
+    }
+
+    /// Whether 9-slice guides place `n`, an object of symbol art at nesting depth `depth`, in one
+    /// piece: it draws symbol art ([`draws_symbol_art_with`]) and is not a path that they cut.
+    fn stays_whole(&self, n: &Node, depth: u32) -> bool {
+        let cut = depth < MAX_SLICE_DEPTH && matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && plain_paint(n);
+        !cut && draws_symbol_art_with(n, |pattern, _| self.tile_draws_symbols(pattern))
+    }
+
+    /// Whether the tile of the document's pattern `name` draws symbol art. Each tile is searched once.
+    fn tile_draws_symbols(&self, name: &str) -> bool {
+        if let Some(&draws) = self.symbol_tiles.borrow().get(name) {
+            return draws;
+        }
+        let mut draws = false;
+        let mut seen = HashSet::from([name.to_string()]);
+        let mut tiles = vec![name.to_string()];
+        while !draws && let Some(tile) = tiles.pop() {
+            draws = self.doc.pattern(&tile).is_some_and(|def| {
+                def.art.iter().any(|n| {
+                    draws_symbol_art_with(&self.doc.piece_with_open_fills_hidden(n), |nested, _| {
+                        if seen.insert(nested.to_string()) {
+                            tiles.push(nested.to_string());
+                        }
+                        false
+                    })
+                })
+            });
+        }
+        self.symbol_tiles.borrow_mut().insert(name.to_string(), draws);
+        draws
     }
 
     /// The art `art` of the symbol named `name` as instances draw it, without its hidden members
@@ -2303,6 +2492,14 @@ fn unclipped_reach(n: &Node, symbols: &SymbolBoxes) -> Option<(Option<Rect>, f64
         // Character strokes scale with the art, and its visual box holds them.
         NodeKind::Text(t) => Some((n.visual(Some(symbols)), own + t.type_path_outset())),
         _ => Some((n.geometric(Some(symbols)), own)),
+    }
+}
+
+/// Change the paints of `art`, the art of a symbol, as its instance `inst` does ([`SlicedPaints`]).
+fn repaint(art: &mut Node, inst: &Node) {
+    crate::symbol_overrides::apply(art, &inst.extras().symbol_overrides);
+    if let Some(color) = inst.extras().repeater_color.as_deref() {
+        crate::pattern::color_repeat_copy(art, color);
     }
 }
 
@@ -5166,8 +5363,203 @@ mod tests {
         // The middle cell places a path painted with a pattern of symbol art from x -15 to 85.
         let pattern = Paint::Pattern { pattern: "Symbols".into(), xf: Affine::IDENTITY };
         n.extras_mut().symbol_overrides = vec![crate::SymbolOverride { path: vec![0], fill: Some(pattern), ..Default::default() }];
-        let got = estimate(&n);
+        let unknown = estimate(&n);
+        assert!(near(unknown, Rect::new(5.0, 0.0, 85.0, 10.0)), "a pattern the document lacks draws no symbol art: {unknown:?}");
+        let stamp = instance(&mut d, "Tile", Affine::IDENTITY);
+        d.patterns.push(crate::PatternDef::new("Symbols", vec![Arc::new(stamp)]));
+        let [a, _, c, _] = n.drawn_corners(&d.symbol_boxes().quick()).unwrap();
+        let got = Rect::from_points(a, c);
         assert!(got.x0 <= -15.0 + 1e-6 && got.x1 >= 85.0 - 1e-6, "{got:?}");
+    }
+
+    /// The box of the corners of `n` in each kind of box: measured, exact, quick and past the work
+    /// limit.
+    fn corner_boxes(d: &Document, n: &Node) -> [Rect; 4] {
+        let limited = d.symbol_boxes();
+        limited.geometric_work.set(Some(0));
+        [d.symbol_boxes(), d.symbol_boxes().with_exact_geometry(), d.symbol_boxes().quick(), limited].map(|boxes| {
+            let [a, _, c, _] = n.drawn_corners(&boxes).unwrap();
+            Rect::from_points(a, c)
+        })
+    }
+
+    #[test]
+    fn a_pattern_override_moves_the_corners_only_when_its_tile_draws_symbol_art() {
+        let mut d = Document::new(400.0, 200.0);
+        let tile = rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), 0.0);
+        symbol(&mut d, "Tile", vec![tile.clone()]);
+        let stamp = instance(&mut d, "Tile", Affine::IDENTITY);
+        d.patterns.push(crate::PatternDef::new("Paths", vec![Arc::new(tile)]));
+        d.patterns.push(crate::PatternDef::new("Symbols", vec![Arc::new(stamp)]));
+        // The stroke does not count in the corners.
+        let shown = rect(&mut d, Rect::new(5.0, 0.0, 25.0, 10.0), 4.0);
+        let frame = hidden(rect(&mut d, Rect::new(0.0, 0.0, 40.0, 10.0), 0.0));
+        let mut patterned = shown.clone();
+        patterned.appearance.set_fill(Paint::Pattern { pattern: "Symbols".into(), xf: Affine::IDENTITY });
+        symbol(&mut d, "Plain", vec![shown, frame.clone()]);
+        symbol(&mut d, "Patterned", vec![patterned, frame]);
+        let pattern = |name: &str| Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY };
+        // The guides lie at x 10 and 30, and the 20 pt between them grow to 100. A path cut or
+        // clipped at them is drawn from x 5 to 85, and one placed whole by the middle cell from -15.
+        let (cut, whole) = (Rect::new(5.0, 0.0, 85.0, 10.0), Rect::new(-15.0, 0.0, 85.0, 10.0));
+        let cases = [
+            ("Plain", None, cut),
+            ("Plain", Some(pattern("Paths")), cut),
+            ("Plain", Some(pattern("Symbols")), whole),
+            ("Patterned", None, whole),
+            ("Patterned", Some(pattern("Paths")), cut),
+            ("Patterned", Some(Paint::solid(Color::BLACK)), cut),
+        ];
+        for (name, fill, drawn) in cases {
+            d.set_symbol_nine_slice(name, Some(crate::SymbolNineSlice::default()));
+            let mut n = instance(&mut d, name, Affine::scale_non_uniform(3.0, 1.0));
+            n.extras_mut().symbol_overrides = vec![crate::SymbolOverride { path: vec![0], fill: fill.clone(), ..Default::default() }];
+            let [measured, exact, quick, limited] = corner_boxes(&d, &n);
+            for got in [measured, exact, quick] {
+                assert!(near(got, drawn), "{name} with {fill:?}: {got:?}, not {drawn:?}");
+            }
+            // Past the work limit the overridden art is not searched, and the box holds it.
+            assert!(near(limited.union(drawn), limited), "{name} with {fill:?}: {limited:?} holds {drawn:?}");
+            if name == "Plain" && fill.is_none() {
+                assert!(near(limited, drawn), "{name} with {fill:?}, past the limit: {limited:?}");
+            }
+        }
+        // A generated Repeater color replaces the pattern, so the guides cut the path.
+        let mut n = instance(&mut d, "Patterned", Affine::scale_non_uniform(3.0, 1.0));
+        n.extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::BLACK)));
+        let [measured, _, quick, _] = corner_boxes(&d, &n);
+        assert!(near(measured, cut) && near(quick, cut), "one color: {measured:?}, quick {quick:?}");
+        // With Don't Fill Open Paths on, an open path does not draw the pattern.
+        let line = craft_geom::SubPath::polyline(&[Point::new(5.0, 0.0), Point::new(25.0, 0.0), Point::new(25.0, 10.0)], false);
+        let open =
+            Node::path(d.alloc_id(), craft_geom::PathData::single(line), Appearance::basic(pattern("Symbols"), Paint::solid(Color::BLACK), 1.0));
+        let frame = hidden(rect(&mut d, Rect::new(0.0, 0.0, 40.0, 10.0), 0.0));
+        symbol(&mut d, "Open", vec![open, frame]);
+        d.set_symbol_nine_slice("Open", Some(crate::SymbolNineSlice::default()));
+        let n = instance(&mut d, "Open", Affine::scale_non_uniform(3.0, 1.0));
+        for (withheld, drawn) in [(false, whole), (true, cut)] {
+            d.setup.dont_fill_open_paths = withheld;
+            for got in corner_boxes(&d, &n) {
+                assert!(near(got, drawn), "fill held back {withheld}: {got:?}, not {drawn:?}");
+            }
+        }
+    }
+
+    /// The instance in the clipping path adds nothing to the clip region, and an override that takes
+    /// the paint of the only object away leaves the corners where the art has them.
+    #[test]
+    fn the_corners_of_sliced_art_count_what_shapes_its_clip_groups() {
+        let mut d = Document::new(400.0, 200.0);
+        let tile = rect(&mut d, Rect::new(0.0, 0.0, 30.0, 10.0), 0.0);
+        symbol(&mut d, "Tile", vec![tile]);
+        let frame = hidden(rect(&mut d, Rect::new(0.0, 0.0, 40.0, 10.0), 0.0));
+        let mask = rect(&mut d, Rect::new(5.0, 0.0, 25.0, 10.0), 0.0);
+        let stamp = instance(&mut d, "Tile", Affine::IDENTITY);
+        let content = instance(&mut d, "Tile", Affine::translate((4.0, 0.0)));
+        let masks = Node::group(d.alloc_id(), vec![Arc::new(mask.clone()), Arc::new(stamp)]);
+        let clip = |d: &mut Document, children: Vec<Node>| {
+            Node::new(d.alloc_id(), NodeKind::Group { children: children.into_iter().map(Arc::new).collect(), clip: true })
+        };
+        let clipped = clip(&mut d, vec![masks, content]);
+        let painted = clip(&mut d, vec![mask]);
+        symbol(&mut d, "Clipped", vec![clipped, frame.clone()]);
+        symbol(&mut d, "Painted", vec![painted, frame]);
+        for name in ["Clipped", "Painted"] {
+            d.set_symbol_nine_slice(name, Some(crate::SymbolNineSlice::default()));
+            let mut n = instance(&mut d, name, Affine::scale_non_uniform(3.0, 1.0));
+            if name == "Painted" {
+                n.extras_mut().symbol_overrides = vec![crate::SymbolOverride { path: vec![0, 0], fill: Some(Paint::None), ..Default::default() }];
+            }
+            for got in corner_boxes(&d, &n) {
+                assert!(near(got, Rect::new(5.0, 0.0, 85.0, 10.0)), "{name}: {got:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_mask_that_clips_by_overlap_ends_where_its_placed_members_overlap() {
+        let mut d = Document::new(400.0, 200.0);
+        let tile = rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), 0.0);
+        symbol(&mut d, "Tile", vec![tile.clone()]);
+        let stamp = instance(&mut d, "Tile", Affine::IDENTITY);
+        d.patterns.push(crate::PatternDef::new("Symbols", vec![Arc::new(stamp)]));
+        let wide = rect(&mut d, Rect::new(0.0, 0.0, 40.0, 10.0), 0.0);
+        let mut patterned = rect(&mut d, Rect::new(5.0, 0.0, 25.0, 10.0), 0.0);
+        patterned.appearance.set_fill(Paint::Pattern { pattern: "Symbols".into(), xf: Affine::IDENTITY });
+        let frame = hidden(wide.clone());
+        let mut mask = Node::group(d.alloc_id(), vec![Arc::new(wide.clone()), Arc::new(patterned)]);
+        mask.extras_mut().clip_intersect = true;
+        let clipped = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(mask), Arc::new(wide)], clip: true });
+        symbol(&mut d, "Masked", vec![clipped, frame]);
+        d.set_symbol_nine_slice("Masked", Some(crate::SymbolNineSlice::default()));
+        // The wide path is cut from x 0 to 120, and the patterned one is placed from -15 to 85.
+        let n = instance(&mut d, "Masked", Affine::scale_non_uniform(3.0, 1.0));
+        for got in corner_boxes(&d, &n) {
+            assert!(near(got, Rect::new(0.0, 0.0, 85.0, 10.0)), "{got:?}");
+        }
+    }
+
+    #[test]
+    fn an_instance_the_guides_scale_is_measured_through_its_own_guides() {
+        // "Inner" keeps its right cell, 10 pt wide, at its size, and draws only in its left cell.
+        let mut d = Document::new(400.0, 200.0);
+        let art = vec![rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), 0.0), hidden(rect(&mut d, Rect::new(0.0, 0.0, 40.0, 10.0), 0.0))];
+        symbol(&mut d, "Inner", art);
+        d.set_symbol_nine_slice("Inner", Some(crate::SymbolNineSlice::default()));
+        let inner = instance(&mut d, "Inner", Affine::IDENTITY);
+        symbol(&mut d, "Outer", vec![inner]);
+        d.set_symbol_nine_slice("Outer", Some(crate::SymbolNineSlice::default()));
+        // The middle cell of "Outer" places the 40 pt wide "Inner" 5 times as wide from x -40, and the
+        // left cell of "Inner" keeps its 10 pt there.
+        let n = instance(&mut d, "Outer", Affine::scale_non_uniform(3.0, 1.0));
+        let [measured, exact, ..] = corner_boxes(&d, &n);
+        let drawn = Rect::new(-40.0, 0.0, -30.0, 10.0);
+        assert!(near(measured, drawn) && near(exact, drawn), "{measured:?}, exact {exact:?}");
+    }
+
+    #[test]
+    fn a_hidden_instance_in_an_intertwine_still_makes_the_guides_place_it_whole() {
+        let mut d = Document::new(400.0, 200.0);
+        let tile = rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), 0.0);
+        symbol(&mut d, "Tile", vec![tile]);
+        let shown = rect(&mut d, Rect::new(5.0, 0.0, 25.0, 10.0), 0.0);
+        let unseen = hidden(instance(&mut d, "Tile", Affine::translate((8.0, 0.0))));
+        let intertwine = Node::new(d.alloc_id(), NodeKind::Intertwine { children: vec![Arc::new(shown), Arc::new(unseen)] });
+        let frame = hidden(rect(&mut d, Rect::new(0.0, 0.0, 40.0, 10.0), 0.0));
+        symbol(&mut d, "Sliced", vec![intertwine, frame]);
+        d.set_symbol_nine_slice("Sliced", Some(crate::SymbolNineSlice::default()));
+        let n = instance(&mut d, "Sliced", Affine::scale_non_uniform(3.0, 1.0));
+        // The middle cell places the whole intertwine, so its path is drawn from x -15 to 85.
+        for got in corner_boxes(&d, &n) {
+            assert!(near(got, Rect::new(-15.0, 0.0, 85.0, 10.0)), "{got:?}");
+        }
+    }
+
+    #[test]
+    fn the_corners_of_sliced_art_without_hidden_objects_lie_where_the_guides_place_it() {
+        let mut d = Document::new(400.0, 200.0);
+        let tile = rect(&mut d, Rect::new(5.0, 0.0, 25.0, 10.0), 0.0);
+        symbol(&mut d, "Tile", vec![tile]);
+        let bar = rect(&mut d, Rect::new(0.0, 0.0, 40.0, 10.0), 0.0);
+        let stamp = instance(&mut d, "Tile", Affine::IDENTITY);
+        symbol(&mut d, "Bar", vec![bar.clone()]);
+        symbol(&mut d, "Stamped", vec![bar, stamp]);
+        let quarter = crate::SymbolNineSlice::default();
+        // Both guides lie past the right edge, so the art is in the left cell and keeps its size.
+        let past = crate::SymbolNineSlice::new(1.25, 0.25, -0.5, 0.25).unwrap();
+        let cases = [
+            ("Bar", quarter, Rect::new(0.0, 0.0, 120.0, 10.0)),
+            ("Bar", past, Rect::new(0.0, 0.0, 40.0, 10.0)),
+            // The middle cell places the instance from x -15 to 85, past the left edge of the bar.
+            ("Stamped", quarter, Rect::new(-15.0, 0.0, 120.0, 10.0)),
+        ];
+        for (name, guides, drawn) in cases {
+            d.set_symbol_nine_slice(name, Some(guides));
+            let n = instance(&mut d, name, Affine::scale_non_uniform(3.0, 1.0));
+            for got in corner_boxes(&d, &n) {
+                assert!(near(got, drawn), "{name} with {guides:?}: {got:?}, not {drawn:?}");
+            }
+        }
     }
 
     #[test]

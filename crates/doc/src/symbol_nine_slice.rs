@@ -199,7 +199,7 @@ const SCALE_EPS: f64 = 1e-9;
 
 /// How deep [`NineSliceMap::place`] follows groups and opacity masks. Art deeper than this is
 /// placed as one piece ([`NineSliceMap::place`] says how).
-const MAX_SLICE_DEPTH: u32 = 64;
+pub(crate) const MAX_SLICE_DEPTH: u32 = 64;
 
 /// One axis of a 9-slice map: the three cells between the cuts and where each one goes.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -808,7 +808,7 @@ fn finite(b: Rect) -> bool {
 }
 
 /// Whether `n`'s own fills and strokes are solid or empty (no gradient or pattern).
-fn plain_paint(n: &Node) -> bool {
+pub(crate) fn plain_paint(n: &Node) -> bool {
     n.appearance.items.iter().all(|i| matches!(i.paint(), Paint::None | Paint::Solid { .. }))
 }
 
@@ -820,6 +820,19 @@ fn plain_paint(n: &Node) -> bool {
 /// pattern's tile is looked at once, without recursion.
 pub(crate) fn draws_symbol_art(n: &Node, doc: &Document) -> bool {
     let mut seen = std::collections::HashSet::new();
+    draws_symbol_art_with(n, |pattern, stack| {
+        if seen.insert(pattern)
+            && let Some(def) = doc.pattern(pattern)
+        {
+            stack.extend(def.art.iter().map(|a| &**a));
+        }
+        false
+    })
+}
+
+/// [`draws_symbol_art`], with `tile` run for each pattern an object is painted with. It returns
+/// whether the pattern's tile draws symbol art, or adds objects still to look at to the list.
+pub(crate) fn draws_symbol_art_with<'a>(n: &'a Node, mut tile: impl FnMut(&'a str, &mut Vec<&'a Node>) -> bool) -> bool {
     let mut stack = vec![n];
     while let Some(n) = stack.pop() {
         let draws = match &n.kind {
@@ -838,10 +851,9 @@ pub(crate) fn draws_symbol_art(n: &Node, doc: &Document) -> bool {
         let items = n.appearance.items.iter().filter(|i| i.visible()).map(|i| i.paint());
         for p in items.chain(runs.iter().flat_map(|r| [&r.style.fill, &r.style.stroke])) {
             if let Paint::Pattern { pattern, .. } = p
-                && seen.insert(pattern.as_str())
-                && let Some(def) = doc.pattern(pattern)
+                && tile(pattern, &mut stack)
             {
-                stack.extend(def.art.iter().map(|a| &**a));
+                return true;
             }
         }
         stack.extend(n.children().into_iter().flatten().map(|c| &**c));
