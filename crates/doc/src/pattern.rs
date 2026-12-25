@@ -424,22 +424,37 @@ impl PatternDef {
     /// [`Self::instances_in`], each instance placed with `scaling` (what scales with `paint_xf`
     /// besides geometry).
     pub fn instances_in_with(&self, paint_xf: Affine, region: Rect, scaling: impl Into<crate::node::Scaling>) -> Vec<Node> {
-        self.place_tiles(paint_xf, region, scaling.into(), false).unwrap_or_default()
+        self.place_tiles(paint_xf, region, scaling.into(), |_| true).unwrap_or_default()
     }
 
     /// Place tiles for an envelope, reserving their artwork before cloning them in a bounded expansion.
+    /// `None` when the expansion refuses them, and when [`Self::offsets_covering`] places nothing
+    /// because the region takes too many tiles, so the caller keeps the pattern fill.
     pub fn instances_in_for_warp(&self, paint_xf: Affine, region: Rect) -> Option<Vec<Node>> {
-        self.place_tiles(paint_xf, region, false.into(), true)
+        self.place_tiles(paint_xf, region, false.into(), |count| crate::live::reserve_placement_work(count))
     }
 
-    fn place_tiles(&self, paint_xf: Affine, region: Rect, scaling: crate::node::Scaling, bounded: bool) -> Option<Vec<Node>> {
-        let offsets = self.offsets_covering(paint_xf.inverse().transform_rect_bbox(region));
-        if bounded
-            && !crate::live::reserve_placement_work(|| {
-                let tile_size = self.art.iter().map(|a| a.count_with_masks()).fold(0usize, usize::saturating_add);
-                offsets.len().saturating_mul(tile_size)
-            })
-        {
+    /// [`Self::instances_in_for_warp`] with `reserve` charged for the tiles' objects before any of
+    /// them is cloned; `None` also when it refuses.
+    pub fn instances_in_for_warp_reserving(&self, paint_xf: Affine, region: Rect, reserve: impl FnOnce(usize) -> bool) -> Option<Vec<Node>> {
+        self.place_tiles(paint_xf, region, false.into(), |count| reserve(count()))
+    }
+
+    fn place_tiles(
+        &self,
+        paint_xf: Affine,
+        region: Rect,
+        scaling: crate::node::Scaling,
+        reserve: impl FnOnce(&dyn Fn() -> usize) -> bool,
+    ) -> Option<Vec<Node>> {
+        let region = paint_xf.inverse().transform_rect_bbox(region);
+        self.covering_ranges(region)?;
+        let offsets = self.offsets_covering(region);
+        let count = || {
+            let tile_size = self.art.iter().map(|a| a.count_with_masks()).fold(0usize, usize::saturating_add);
+            offsets.len().saturating_mul(tile_size)
+        };
+        if !reserve(&count) {
             return None;
         }
         let mut out = vec![];
@@ -5216,6 +5231,20 @@ mod tests {
         // 53 x 4,716 = 249,948 positions; one row more is 53 x 4,717 = 250,001.
         assert_eq!(count(Rect::new(0.0, 0.0, 470.0, 47_100.0)), Some(249_948));
         assert!(def.offsets_covering(Rect::new(0.0, 0.0, 470.0, 47_110.0)).is_empty());
+    }
+
+    /// An envelope gets no tiles, instead of an empty list of them, for a region past the position
+    /// cap, so it keeps the pattern fill there.
+    #[test]
+    fn tiles_past_the_position_cap_leave_the_pattern_fill_to_the_envelope() {
+        let def = PatternDef::new("p", vec![sq(0.0, 0.0, 10.0)]);
+        let past = Rect::new(0.0, 0.0, 470.0, 47_110.0);
+        assert!(def.instances_in_for_warp(Affine::IDENTITY, past).is_none());
+        assert!(def.instances_in_for_warp_reserving(Affine::IDENTITY, past, |_| true).is_none());
+        let near = Rect::new(1.0, 1.0, 9.0, 9.0);
+        assert_eq!(def.instances_in_for_warp(Affine::IDENTITY, near).map(|tiles| tiles.len()), Some(1));
+        assert_eq!(def.instances_in_for_warp_reserving(Affine::IDENTITY, near, |_| true).map(|tiles| tiles.len()), Some(1));
+        assert!(def.instances_in(Affine::IDENTITY, past).is_empty());
     }
 
     /// A region far too large to count for either box gives none, though the two boxes' counts

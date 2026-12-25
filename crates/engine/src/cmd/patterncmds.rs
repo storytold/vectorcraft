@@ -320,9 +320,9 @@ struct OverlapOptions {
 /// Pattern `name` with `art`, `tile` and `options`, for callers that keep their own copy of the
 /// patterns (`document.patch`): a new one with its swatch, the tile the art's bounds unless given;
 /// an existing one with what's given replaced, its other options kept. A tile given is the
-/// caller's, so Size Tile to Art turns off; without one, a tile sized to the art refits. `sized`: the
-/// document whose symbols give the inline graphics in `art` their sizes, when not `d`
-/// ([`super::inline::symbols_sized`]).
+/// caller's, so Size Tile to Art turns off; without one, a tile sized to the art refits. The ruler
+/// guides in `art` are left out. `sized`: the document whose symbols give the inline graphics in
+/// `art` their sizes, when not `d` ([`super::inline::symbols_sized`]).
 pub(crate) fn set_pattern(
     d: &mut Document,
     name: &str,
@@ -337,9 +337,12 @@ pub(crate) fn set_pattern(
     if [options.h_spacing, options.v_spacing].into_iter().flatten().any(|v| !v.is_finite()) {
         return Err("spacings must be finite".into());
     }
-    let mut art: Option<Vec<Arc<Node>>> = art.map(|art| art.iter().map(|n| Arc::new(d.reid(n))).collect());
-    // Art from a client holds type without its layout, which the tile's size below needs.
-    art.iter_mut().flatten().for_each(|n| super::typecmd::refresh_bounds_in(sized.unwrap_or(d), n));
+    let mut art: Option<Vec<Arc<Node>>> = art.map(|art| art.iter().filter(|n| !n.is_ruler_guide()).map(|n| Arc::new(d.reid(n))).collect());
+    for n in art.iter_mut().flatten() {
+        Document::drop_ruler_guides(n);
+        // Art from a client holds type without its layout, which the tile's size below needs.
+        super::typecmd::refresh_bounds_in(sized.unwrap_or(d), n);
+    }
     let set = |def: &mut PatternDef| {
         def.tile_type = options.tile_type.unwrap_or(def.tile_type);
         if let Some(overlap) = &options.overlap {
