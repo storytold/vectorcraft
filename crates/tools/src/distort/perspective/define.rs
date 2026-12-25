@@ -43,6 +43,26 @@ pub fn is_builtin(name: &str) -> bool {
     BUILTINS.iter().any(|b| b.0.eq_ignore_ascii_case(name.trim()))
 }
 
+/// The characters of `name` in lowercase, with the final sigma ς read as σ.
+fn folded_chars(name: &str) -> impl Iterator<Item = char> {
+    name.chars().flat_map(char::to_lowercase).map(|c| if c == 'ς' { 'σ' } else { c })
+}
+
+/// The preset name `name` for a comparison in any case: equal for names that differ only in the case
+/// of their letters, non-ASCII letters included.
+pub fn folded_name(name: &str) -> String {
+    folded_chars(name).collect()
+}
+
+/// The place in `names` of the preset name `name`: the first that is exactly it, else the first that
+/// is it in any case.
+pub fn place_of_name<'a>(names: impl Iterator<Item = &'a str> + Clone, name: &str) -> Option<usize> {
+    names.clone().position(|n| n == name).or_else(|| {
+        let folded = folded_name(name);
+        names.clone().position(|n| folded_chars(n).eq(folded.chars()))
+    })
+}
+
 /// The first artboard of `doc` (a Letter page without one).
 pub fn first_artboard(doc: &Document) -> Rect {
     doc.artboards.first().map_or(LETTER, |a| a.rect)

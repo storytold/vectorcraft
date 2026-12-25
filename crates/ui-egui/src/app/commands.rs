@@ -572,6 +572,7 @@ impl VectorcraftApp {
         if !self.addon_dialogs.using_opening_artboard {
             io::remember_active_artboard(self);
         }
+        panels::swatches::remember_selection(self);
         let artboards = self.artboard_tool_state();
         if let Some(r) = menus::run_ui_command(self, id, &params) {
             self.ui.recording_base = None;

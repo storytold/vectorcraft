@@ -1511,6 +1511,35 @@ impl<'a> Reader<'a> {
         for s in &mut self.doc.symbols {
             rename_uses(Arc::make_mut(&mut s.art), &names, 0);
         }
+        self.keep_variants(&names);
+    }
+
+    /// Make the symbols the file marks as variants of another ones, when their base symbol was read as a
+    /// dynamic symbol and the variant's art draws each new symbol where its replacement puts it in the
+    /// base symbol's art ([`vectorcraft_doc::Document::variant_holds`]). Any other stays an ordinary symbol.
+    /// `names` gives the document's name of each symbol of the file.
+    fn keep_variants(&mut self, names: &HashMap<String, String>) {
+        let shows = |art: &Node, path: &[u32], name: &str| {
+            let nested = vectorcraft_doc::symbol_overrides::part(art, path).map(|n| &n.kind);
+            matches!(nested, Some(NodeKind::SymbolInstance { symbol, .. }) if symbol == name)
+        };
+        for (named, mut v) in std::mem::take(&mut self.symbol_variants) {
+            let Some(of) = names.get(&v.of) else { continue };
+            v.of.clone_from(of);
+            let Some(own) = self.doc.symbols.iter().find(|s| s.name == named).map(|s| &s.art) else { continue };
+            let drawn = !v.swaps.is_empty()
+                && v.swaps.iter_mut().all(|swap| {
+                    let Some(symbol) = names.get(&swap.symbol) else { return false };
+                    swap.symbol.clone_from(symbol);
+                    shows(own, &swap.path, symbol)
+                })
+                && self.doc.variant_holds(own, &v);
+            if drawn {
+                self.doc.set_symbol_variant(&named, Some(&v));
+            }
+        }
+        // A symbol made a variant after one that has it as a replacement can end that one's link.
+        self.doc.drop_broken_variants();
     }
 
     /// Drop the object just read when it is an envelope's own: a group on `%_` lines, before the

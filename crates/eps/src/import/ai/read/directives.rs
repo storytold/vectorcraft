@@ -371,7 +371,7 @@ impl<'a> Reader<'a> {
             [Some(r), Some(g), Some(b)] if !cmyk => vectorcraft_color::Color::rgb(*r, *g, *b),
             _ => return,
         };
-        let name = self.names.bytes(&name);
+        let name = self.names.swatch_bytes(&name);
         if !name.trim().is_empty() && !self.custom_colors.iter().any(|n| n.name == name) {
             // A gradient or pattern defined after it does not take its swatch's name.
             self.global_names.reserve(&name);
@@ -766,6 +766,8 @@ impl<'a> Reader<'a> {
             }
             return;
         }
+        // A dictionary between two objects is the first one's, not the symbol's.
+        let variant = head.variant.filter(|_| kids.len() == 1);
         let art = match (kids.len(), kids.pop()) {
             (1, Some(one)) => one,
             // An id of the art's own reader, as the ids of `head.parts` are.
@@ -790,6 +792,7 @@ impl<'a> Reader<'a> {
         if let Some(reg) = registration.and_then(symbol_registration) {
             self.doc.set_symbol_registration(&named, reg);
         }
+        self.symbol_variants.extend(variant.map(|v| (named.clone(), v)));
         self.symbol_names.entry(name).or_insert(named);
         for (key, blob) in sub.doc.images {
             self.doc.images.entry(key).or_insert(blob);
@@ -1045,10 +1048,11 @@ impl<'a> Reader<'a> {
 
     /// Lend `sub`, a reader of a definition, what this import may still spend on laying out blends,
     /// checking envelopes, aligned dashes, the colors of drawn looks and groups with drawn looks put
-    /// back in them, listing the type beside type that lost its look, and keeping placed PDFs in
-    /// symbols
+    /// back in them, listing the type beside type that lost its look, keeping placed PDFs in
+    /// symbols, cutting type into horizontal blocks and the styles of its runs
     /// ([`Reader::take_back_budgets`] takes back what is left).
     fn lend_budgets(&mut self, sub: &mut Reader<'_>) {
+        sub.type_state.totals = self.type_state.totals;
         sub.type_beside = self.type_beside;
         sub.blend_budget = self.blend_budget;
         sub.envelope_checks = self.envelope_checks;
@@ -1061,6 +1065,7 @@ impl<'a> Reader<'a> {
 
     /// Take back from `sub` what [`Self::lend_budgets`] lent it, less what it spent.
     fn take_back_budgets(&mut self, sub: &mut Reader<'_>) {
+        self.type_state.totals = sub.type_state.totals;
         self.type_beside = sub.type_beside;
         self.blend_budget = sub.blend_budget;
         self.envelope_checks = sub.envelope_checks;

@@ -138,6 +138,32 @@ fn a_message_told_while_a_palette_is_open_opens_beside_it() {
     assert!(is_open::<PaletteWindow>(&app), "the palette stays open");
 }
 
+/// An export that ends while a palette shows asks about replacing files in the next frame, and a close that waits for
+/// that export stays put off until the answer.
+#[test]
+fn a_waiting_close_follows_the_replace_question_asked_beside_a_palette() {
+    use crate::background::{Kind, Waits, queue};
+    use crate::dialogs::confirm::{ask_replace_files, open_replace_files};
+    let mut app = app();
+    shown(&mut app, TOOLS);
+    let uid = app.session.active().unwrap().uid;
+    let file = "/docs/Box.usda".to_string();
+    let export = move |app: &mut VectorcraftApp| {
+        ask_replace_files(app, uid, std::slice::from_ref(&file), &[], "edit.undo", json!({}));
+        Ok(json!({}))
+    };
+    queue(&mut app, Waits::All, Kind::Export, "Exporting docs".into(), export).unwrap();
+    assert_eq!(app.run("file.close", json!({})).unwrap(), json!({"pending": "saving"}));
+    let ctx = app.ui_ctx.clone().unwrap();
+    let frames = |app: &mut VectorcraftApp| (0..2).for_each(|_| drop(crate::testing::app_frame(app, &ctx, egui::RawInput::default())));
+    frames(&mut app);
+    assert!(is_open::<PaletteWindow>(&app) && open_replace_files(&app).is_some(), "the question opens beside the palette");
+    assert_eq!(app.session.documents().len(), 1, "the document stays until the question is answered");
+    super::picks::answer_replace(&mut app, false);
+    frames(&mut app);
+    assert!(app.session.documents().is_empty(), "{}", app.ui.status);
+}
+
 #[test]
 fn a_palette_shown_before_a_modal_dialog_does_not_open_above_it() {
     let mut app = app();
