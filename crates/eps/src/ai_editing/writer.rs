@@ -200,6 +200,7 @@ struct Charges {
     copied_anchors: usize,
     kept_copied_anchors: usize,
     left_out: usize,
+    replaced: usize,
     left_out_anchors: usize,
     missing_anchors: usize,
     /// [`Writer::depth_refusals`].
@@ -208,6 +209,19 @@ struct Charges {
     /// definitions written.
     links: usize,
     kept_links: usize,
+    /// The same for the objects written with a brush on their stroke.
+    brushed: usize,
+    kept_brushed: usize,
+    /// The reader's work comparing the colors of brushed paths ([`brushes::Brushes::compared`]), and
+    /// that for the paths in the definitions written.
+    compared: usize,
+    kept_compared: usize,
+    /// The reader's checks left ([`Writer::checks_left`]), and those the definitions written took.
+    checks_left: usize,
+    kept_checks: usize,
+    /// The images written without their Warp for lack of a check, and those in the definitions written.
+    drawn_warps: usize,
+    kept_drawn_warps: usize,
     /// [`Writer::painted`], and the Repeaters written without their distortion with those of them in
     /// the definitions written.
     painted: usize,
@@ -318,9 +332,12 @@ pub(super) struct Writer<'a> {
     /// [`Self::max_copied_anchors`] alone.
     left_out: usize,
     left_out_anchors: usize,
-    /// How many times art was left out for [`Self::max_copied_anchors`], without the art of
-    /// definitions, live blends and live envelopes that something else is written in place of
-    /// ([`Self::replaced_since`]): the art missing from the copies written ([`Self::copy_whole`]).
+    /// How many of the times in [`Self::left_out`] were in definitions, live blends, live envelopes
+    /// or objects with their art style ([`styles::Styling::Cut`]) that something else is written in
+    /// place of ([`Self::replaced_since`]).
+    replaced: usize,
+    /// How many times art was left out for [`Self::max_copied_anchors`], without those that count in
+    /// [`Self::replaced`]: the art missing from the copies written ([`Self::copy_whole`]).
     missing_anchors: usize,
     /// How many times a symbol wasn't defined because [`MAX_NEST`] others were being defined, or
     /// because it fell short for that ([`Self::still_short`]).
@@ -332,6 +349,16 @@ pub(super) struct Writer<'a> {
     definition_symbol_nodes: u64,
     /// The objects in those definitions written with the graphic style they are linked to.
     definition_links: usize,
+    /// The objects in those definitions written with a brush on their stroke.
+    definition_brushed: usize,
+    /// The reader's work comparing the colors of the brushed paths in those definitions.
+    definition_compared: usize,
+    /// The reader's checks the art in those definitions takes ([`Self::checks_left`]).
+    definition_checks: usize,
+    /// How many images with a Warp were written as their drawn look with no check left
+    /// ([`Self::check_left`]), and how many of them are in those definitions.
+    drawn_warps: usize,
+    definition_drawn_warps: usize,
     /// The Repeaters in those definitions written without their distortion ([`Self::undistorted`]).
     definition_undistorted: usize,
     /// The mesh patches and piece stops of the gradients in those definitions
@@ -736,10 +763,16 @@ impl<'a> Writer<'a> {
             short_patterns: HashMap::new(),
             left_out: 0,
             left_out_anchors: 0,
+            replaced: 0,
             missing_anchors: 0,
             depth_refusals: 0,
             definition_objects: 0,
             definition_links: 0,
+            definition_brushed: 0,
+            definition_compared: 0,
+            definition_checks: 0,
+            drawn_warps: 0,
+            definition_drawn_warps: 0,
             definition_undistorted: 0,
             definition_symbol_nodes: 0,
             definition_freeform_patches: 0,
@@ -850,11 +883,20 @@ impl<'a> Writer<'a> {
             copied_anchors: self.copied_anchors,
             kept_copied_anchors: self.definition_copied_anchors,
             left_out: self.left_out,
+            replaced: self.replaced,
             left_out_anchors: self.left_out_anchors,
             missing_anchors: self.missing_anchors,
             depth_refusals: self.depth_refusals,
             links: self.styles.links_written,
             kept_links: self.definition_links,
+            brushed: self.brush_set.live_written,
+            kept_brushed: self.definition_brushed,
+            compared: self.brush_set.compared(),
+            kept_compared: self.definition_compared,
+            checks_left: self.checks_left,
+            kept_checks: self.definition_checks,
+            drawn_warps: self.drawn_warps,
+            kept_drawn_warps: self.definition_drawn_warps,
             painted: self.painted,
             undistorted: self.undistorted,
             kept_undistorted: self.definition_undistorted,
@@ -871,6 +913,11 @@ impl<'a> Writer<'a> {
         self.left_out != c.left_out
     }
 
+    /// The same for art that nothing else is written in place of ([`Self::replaced`]).
+    fn art_left_out_since(&self, c: Charges) -> bool {
+        self.left_out - c.left_out != self.replaced - c.replaced
+    }
+
     /// A definition that started at `c` is written: what was charged since stays charged when the
     /// art that first used it is given back ([`Self::give_back`]).
     fn keep_since(&mut self, c: Charges) {
@@ -878,6 +925,10 @@ impl<'a> Writer<'a> {
         self.definition_symbol_nodes = c.kept_symbol_nodes + (self.symbol_nodes - c.symbol_nodes);
         self.definition_copied_anchors = c.kept_copied_anchors + (self.copied_anchors - c.copied_anchors);
         self.definition_links = c.kept_links + (self.styles.links_written - c.links);
+        self.definition_brushed = c.kept_brushed + (self.brush_set.live_written - c.brushed);
+        self.definition_compared = c.kept_compared + (self.brush_set.compared() - c.compared);
+        self.definition_checks = c.kept_checks + (c.checks_left - self.checks_left);
+        self.definition_drawn_warps = c.kept_drawn_warps + (self.drawn_warps - c.drawn_warps);
         self.definition_undistorted = c.kept_undistorted + (self.undistorted - c.undistorted);
         self.definition_freeform_patches = c.kept_freeform_patches + (c.freeform_patches - self.freeform_patches);
         self.definition_piece_stops = c.kept_piece_stops + (c.piece_stops - self.piece_stops);
@@ -887,17 +938,26 @@ impl<'a> Writer<'a> {
 
     /// Art written since `c` as `lines` is not used: the objects, symbol art and anchors of copies
     /// charged since, the mesh patches and piece stops its gradients used, the objects counted as
-    /// written with their graphic style, and the document's own meshes ([`Self::own_meshes`]) are given
-    /// back, except those of the definitions written since, and the images `lines` marks are emptied
-    /// (the others keep their indices) and no longer count in [`Self::payload_bytes`]. An image whose
-    /// whole copies are all among them is no longer written whole ([`Self::whole_images`]), nor one
-    /// whose previews are as a placed file ([`Self::placed_images`]). The warning of
-    /// [`Self::note_undistorted`] goes when no Repeater it is about is left.
+    /// written with their graphic style or a brush, the reader's work comparing the colors of brushed
+    /// paths ([`Self::compare_back`]) and its checks ([`Self::checks_left`]), and the document's own
+    /// meshes ([`Self::own_meshes`]) are given back, except those of the definitions written since,
+    /// and the images `lines` marks are emptied (the others keep their indices) and no longer count
+    /// in [`Self::payload_bytes`]. An image whose whole copies are all among them is no longer
+    /// written whole ([`Self::whole_images`]), nor one whose previews are as a placed file
+    /// ([`Self::placed_images`]). The warnings of [`Self::note_undistorted`] and
+    /// [`Self::check_left`] go when no Repeater or image they are about is left.
     fn give_back(&mut self, c: Charges, lines: &str) {
         self.objects = c.objects + (self.definition_objects - c.kept_objects);
         self.symbol_nodes = c.symbol_nodes + (self.definition_symbol_nodes - c.kept_symbol_nodes);
         self.copied_anchors = c.copied_anchors + (self.definition_copied_anchors - c.kept_copied_anchors);
         self.styles.links_written = c.links + (self.definition_links - c.kept_links);
+        self.brush_set.live_written = c.brushed + (self.definition_brushed - c.kept_brushed);
+        self.compare_back(c);
+        self.checks_left = c.checks_left - (self.definition_checks - c.kept_checks);
+        self.drawn_warps = c.drawn_warps + (self.definition_drawn_warps - c.kept_drawn_warps);
+        if self.drawn_warps == 0 {
+            self.warnings.retain(|w| w != styles::WARPED_IMAGES);
+        }
         self.undistorted = c.undistorted + (self.definition_undistorted - c.kept_undistorted);
         self.freeform_patches = c.freeform_patches - (self.definition_freeform_patches - c.kept_freeform_patches);
         self.piece_stops = c.piece_stops - (self.definition_piece_stops - c.kept_piece_stops);
@@ -943,6 +1003,25 @@ impl<'a> Writer<'a> {
     fn warn(&mut self, w: &str) {
         if !self.warnings.iter().any(|x| x == w) {
             self.warnings.push(w.to_string());
+        }
+    }
+
+    /// Give back the reader's work comparing the colors of the brushed paths checked since `c`, except
+    /// those of the definitions written since.
+    fn compare_back(&mut self, c: Charges) {
+        self.brush_set.compare_back(c.compared + (self.definition_compared - c.kept_compared));
+    }
+
+    /// Take back the warnings after the first `before`, whose art is written again another way. Those
+    /// of [`Self::check_left`] and [`Self::note_undistorted`] stay while an image or a Repeater they
+    /// are about does, as one in a definition written since.
+    fn warnings_back(&mut self, before: usize) {
+        self.warnings.truncate(before);
+        if self.drawn_warps > 0 {
+            self.warn(styles::WARPED_IMAGES);
+        }
+        if self.undistorted > 0 {
+            self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
         }
     }
 
@@ -1676,9 +1755,10 @@ impl<'a> Writer<'a> {
         art
     }
 
-    /// Writes the definitions of the symbols that mask art `art` asks for ([`symbols::asked_symbols`]),
-    /// when it, a symbol or a brush has type. They outlive a mask that is left out, so they are written
-    /// before its type's stories, which go with it ([`Self::mask`]).
+    /// Writes the definitions of the symbols that `art`, a mask's or an object written with an art
+    /// style, asks for ([`symbols::asked_symbols`]), when it, a symbol or a brush has type. They outlive
+    /// a mask or an object that is left out, so they are written before the stories of its type, which
+    /// go with it ([`Self::mask`]).
     fn define_mask_symbols(&mut self, art: &Node) {
         if self.typed_symbols || holds_text(art) || self.resource_symbols().typed {
             self.define_asked_symbols(art);
@@ -1749,7 +1829,9 @@ impl<'a> Writer<'a> {
     /// its options as the `/Bool` entries `Clipping`, `Inverted`, `Disabled` and `Linked`, and
     /// `; (AI9_Mask) ,`. The art is in document coordinates, as the object's is. False, writing
     /// nothing, when some of the art is left out for the object limit ([`Self::take_objects`]): a
-    /// mask without all its art would change what it shows.
+    /// mask without all its art would change what it shows. A pattern or symbol without room for its
+    /// definition, or an object cut with its art style ([`styles::Styling::Cut`]), leaves none out by
+    /// itself: it is written another way ([`Self::replaced_since`]).
     fn mask(&mut self, m: &OpacityMask) -> bool {
         self.define_mask_symbols(&m.art);
         let outer = std::mem::take(&mut self.body);
@@ -1801,7 +1883,7 @@ impl<'a> Writer<'a> {
         self.nest -= 1;
         let lines = std::mem::replace(&mut self.body, outer);
         self.shown = shown_by;
-        if self.left_out_since(charges) {
+        if self.art_left_out_since(charges) {
             // The art isn't written, nor are the variable bindings of its objects or its type's stories.
             self.give_back(charges, &lines);
             self.bound.truncate(bound);
