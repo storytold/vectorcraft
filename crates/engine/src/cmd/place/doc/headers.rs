@@ -48,22 +48,21 @@ pub(super) struct Headers {
     pub(super) anchors: Vec<(u32, Option<usize>)>,
     /// The document holds headers or footers with text that no section uses.
     pub(super) unused: bool,
-    /// The characters (UTF-16 code units) of the header document that are not in the text, which
-    /// count toward [`text::MAX_TEXT`] all the same.
-    pub(super) left_out: usize,
 }
 
 /// Adds the text of each header and footer the sections use to `text`, once: section after section,
 /// each one where its own text is stored. The WordDocument stream is `wd`, and the tables are in the
 /// stream `table`; the sections' properties are taken from `prl_left`. None, and `text` as it was,
 /// when the headers and footers are damaged or the document has more than [`MAX_SECTIONS`] sections.
-/// The characters of `text` and the header document together may be [`text::MAX_TEXT`].
+/// The characters of the header document, also of headers and footers that are not placed, are added
+/// to `stored`, which may be [`text::MAX_TEXT`].
 pub(super) fn append(
     text: &mut Vec<Char>,
     (wd, table): (&[u8], &[u8]),
     pieces: &[Piece],
     fib: &Fib,
     prl_left: &mut usize,
+    stored: &mut usize,
     cmd: &str,
 ) -> Result<Option<Headers>> {
     let [footnotes, len, ..] = fib.stories;
@@ -84,14 +83,14 @@ pub(super) fn append(
     }
     let start = fib.ccp_text.checked_add(footnotes).filter(|s| s.checked_add(len).is_some_and(|e| pieces.last().is_some_and(|p| p.end >= e)));
     let Some(start) = start else { return Ok(None) };
-    let used: usize = text.iter().map(|c| c.0.len_utf16()).sum();
-    if used.saturating_add(end as usize) > text::MAX_TEXT {
+    *stored = stored.saturating_add(end as usize);
+    if *stored > text::MAX_TEXT {
         return Err(too_long(cmd));
     }
     let Ok(chars) = main_text(wd, &clipped(pieces, &(start..start + end)), end, cmd) else { return Ok(None) };
     let Some(stories) = stories(&chars, &cps) else { return Ok(None) };
 
-    let mut out = Headers { left_out: end as usize, ..Headers::default() };
+    let mut out = Headers::default();
     // The stories placed: where each starts in the header document and in the text, and its length.
     let mut placed: Vec<(usize, usize, usize)> = vec![];
     let shown = shown(&stories, &title_pages, facing);
@@ -102,7 +101,6 @@ pub(super) fn append(
             if shown.get(i) == Some(&true) {
                 placed.push((stories.get(i).map_or(0, |s| s.0), text.len(), story.len()));
                 out.starts.push(text.len());
-                out.left_out -= story.iter().map(|c| c.0.len_utf16()).sum::<usize>();
                 text.extend_from_slice(story);
             } else {
                 out.unused |= story.iter().any(|c| !c.0.is_whitespace());
