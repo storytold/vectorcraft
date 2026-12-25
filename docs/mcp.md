@@ -9236,11 +9236,17 @@ already walks Image Trace. Short agent entry points:
   Export end the file name of a step with `format` in that `format`, in lower case and without a leading dot, when it
   is one of the format's extensions (`.svg` and `SVG` give `.svg`, `.JPEG` gives `.jpeg`), and otherwise in the
   format's first extension (`png8` gives `.png`, `template` gives `.vctemplate`). A step without `format` keeps the
-  source file's extension (`.vectorcraft` over data sets). Override Export gives a `document.exportForScreens` or
-  `assets.export` step the `folder` `destinationFolder/<stem>`, in place of the step's own folder or an export
+  source file's extension (`.vectorcraft` over data sets). With a `destinationFolder`, Override Export gives a
+  `document.exportForScreens`, `assets.export` or `assets.export3D` step the `folder` `destinationFolder/<stem>`, in
+  place of the step's own folder or an export
   preset's: one folder for each source file, named after the file without its extension, or for each data set,
   named as its files are (`datasetFileNaming`). Both names drop trailing periods and spaces (`a..svg` gives `a`). The export names
-  the files in it as it does outside Batch. When two source files have the same name without the extension
+  the files in it as it does outside Batch. All such steps of one source file or data set share the folder, and a later
+  step replaces a file of the same name that an earlier one wrote there; the `-2`, `-3`… of repeated exports are only
+  for exports to a `path`. Without a `destinationFolder` nothing is redirected. A step that names a folder,
+  itself or through its export preset, keeps it, and each source file or data set replaces the files of the same name
+  from the one before there. A step without a folder writes no files: its entry in the `results` of that source file or
+  data set holds them as `dataBase64`. When two source files have the same name without the extension
   (`a.svg` and `sub/a.svg`, `a.svg` and `a.ai`, or `a.svg` and `a..svg`), the folder destination and the overrides
   add `-2`, `-3`… to the name for each later file (compared without case), as for data sets. They also add it when a
   later file's folder or file would have the name of a file or folder an earlier one wrote: with the folder
@@ -15436,7 +15442,7 @@ file and makes it the document's own first. When `destinationFolder` is set and 
 Save As step into it, that step makes each data set's file the document's own, and `saveAndClose` saves each data
 set to its own file. The result carries `warning` when every data set saves over the same file:
 with `saveAndClose` without such a step, or with a Save, Save a Copy, Save as Template or export step (PDF, EPS, DXF, Save for Web,
-Save for Office Documents and the font, font feature, font collection and specimen exports included) that writes a file and that the batch does not point into `destinationFolder`. The dialog shows the same
+Save for Office Documents and the asset, 3D asset, font, font feature, font collection and specimen exports included) that writes a file and that the batch does not point into `destinationFolder`. The dialog shows the same
 warning. For a Data Sets source,
 `datasetFileNaming?: fileNumber | fileDataSetName | dataSetName` chooses File + Number (`source001`),
 File + Data Set Name (`source_Alpha`), or Data Set Name (`Alpha`). An omitted parameter keeps File + Data Set Name
@@ -15453,7 +15459,7 @@ URL and an Image Map shape. A visible object of that kind anywhere in the docume
 for an export with `useArtboards: false`. It also counts when Batch estimates names up front for a document with data
 sets, or for an export after any step other than `document.save`, `file.saveAs`, `document.export`,
 `document.exportSelection`, `document.exportFont`, `document.exportFontFeatures`, `document.exportFontCollection`,
-`document.exportFontSpecimen`, `document.exportForScreens` and `assets.export`, even when that step changes no art (`select.all`, `document.exportPdf`). An export that writes
+`document.exportFontSpecimen`, `document.exportForScreens`, `assets.export` and `assets.export3D`, even when that step changes no art (`select.all`, `document.exportPdf`). An export that writes
 one file compares only that file's name, so after an export that
 wrote only artboard files it can take the unnumbered name. It also skips the names of files that any other step wrote
 directly in the destination folder earlier in the batch, at a path of its own, such as a `document.exportPdf` or
