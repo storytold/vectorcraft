@@ -7,6 +7,7 @@ use super::{
     Affine, Appearance, AppearanceItem, Arc, Color, FillLayer, ImageObject, Node, NodeId, NodeKind, Paint, PathData, Point, Rect, SubPath, Vec2,
 };
 use crate::pattern::MaskScope;
+use vectorcraft_color::BlendMode;
 
 /// Optional hook that converts nodes the pure evaluation can't map (text) to outlines.
 pub type Outliner<'a> = Option<&'a dyn Fn(&Node) -> Option<Node>>;
@@ -94,6 +95,10 @@ pub struct Hooks<'a> {
     /// Mark the groups that hold the copies of distorted Repeaters
     /// ([`crate::NodeExtras::repeater_copies`]).
     pub mark_repeater_copies: bool,
+    /// Distort Pattern Fills: mark the clip groups that hold the tiles of a pattern fill outside
+    /// opacity masks ([`crate::NodeExtras::pattern_tiles`]). A group has no overprint of its own,
+    /// so that of an overprinting fill darkens what is under it ([`crate::overprint::darken_overprints`]).
+    pub mark_pattern_tiles: bool,
     /// For [`expand_deep_hooks`] and [`expand_deep_mounted_hooks`]: whether the members of the group
     /// around the object knock each other out. Each live object then becomes one element of the group
     /// around it, as the canvas draws it: a blend object's group knocks out where its steps do, and
@@ -163,7 +168,7 @@ impl Hooks<'_> {
 
     /// The hooks for the art of a linked opacity mask, which is painted art also in a clipping path.
     fn mask_art(self) -> Self {
-        self.child().painted_art()
+        Self { mark_pattern_tiles: false, ..self.child().painted_art() }
     }
 
     /// The hooks for painted art, in a clipping path too: those that [`Self::painted_hooks`] keeps.
@@ -423,7 +428,7 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
     let before = PlacementBudget::left();
     if w.options.patterns()
         && let Some(d) = &deeper
-        && let Some(o) = w.hooks.pattern.and_then(|p| pattern_art(n, p))
+        && let Some(o) = w.hooks.pattern.and_then(|p| pattern_art(n, p, w.hooks.mark_pattern_tiles))
     {
         let inner = Warper { options: EnvelopeOptions { distort_pattern_fills: false, ..d.options }, ..*d };
         return inner.map_generated(&o, before);
@@ -710,11 +715,12 @@ fn grown_triangle(t: [Point; 3], g: f64) -> Vec<Point> {
 }
 
 /// Distort Pattern Fills: path or compound path `n` with each visible pattern fill turned into the
-/// tiles it paints in a clip group shaped like `n` (with the fill's opacity and blend mode), its
+/// tiles it paints in a clip group shaped like `n` (with the fill's opacity, blend mode and effects), its
 /// other fills and strokes on copies of it, in paint order, under `n`'s transparency and the effects
 /// of `n` that go on its art ([`crate::Effect::goes_on_art`]). `None` without a pattern fill whose
-/// definition `pattern` finds.
-fn pattern_art(n: &Node, tiles: PatternTiles) -> Option<Node> {
+/// definition `tiles` finds. `mark` marks the clip groups ([`crate::NodeExtras::pattern_tiles`]),
+/// those of an outlined text stroke as such too.
+fn pattern_art(n: &Node, tiles: PatternTiles, mark: bool) -> Option<Node> {
     let (path, rule, _) = crate::blend::node_path(n)?;
     let pattern_fill = |i: &AppearanceItem| matches!(i, AppearanceItem::Fill(f) if f.visible && matches!(f.paint, Paint::Pattern { .. }));
     if !n.appearance.items.iter().any(pattern_fill) {
@@ -774,6 +780,15 @@ fn pattern_art(n: &Node, tiles: PatternTiles) -> Option<Node> {
         let mut g = Node::new(n.id, NodeKind::Group { children, clip: true });
         g.opacity = opacity;
         g.blend = blend;
+        g.appearance.effects = i.effects().to_vec();
+        if mark {
+            if blend == BlendMode::Normal && matches!(i, AppearanceItem::Fill(f) if f.overprint) {
+                g.blend = BlendMode::Darken;
+            }
+            let mut e = g.extras_mut();
+            e.pattern_tiles = true;
+            e.outlined_text_stroke = n.extras().outlined_text_stroke;
+        }
         pieces.push(Arc::new(g));
     }
     if !rest.is_empty() {
@@ -2128,6 +2143,72 @@ mod tests {
                 assert_eq!(ids, [boundary, own].concat(), "{name}, clipping: {clipping}, clipped art: {clipped_art}");
             }
         }
+    }
+
+    #[test]
+    fn pattern_tiles_keep_the_fills_effects_and_are_marked_when_asked() {
+        let square = |id, fill| {
+            let look = Appearance::basic(fill, Paint::None, 0.0);
+            Node::path(NodeId(id), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look)
+        };
+        let tiles = |_: &str, _: Affine, _: Rect| Some(vec![square(1, Paint::solid(Color::BLACK))]);
+        for (mark, stroke) in [(false, false), (true, false), (true, true)] {
+            let mut n = square(2, crate::pattern::pattern_paint("Tiles"));
+            n.extras_mut().outlined_text_stroke = stroke;
+            let shadow = crate::Effect { id: "stylize.dropShadow".into(), params: serde_json::json!({}), visible: true };
+            n.appearance.fill_mut().unwrap().effects.push(shadow.clone());
+            let blend = |blend, overprint, mark| {
+                let mut n = n.clone();
+                let fill = n.appearance.fill_mut().unwrap();
+                (fill.blend, fill.overprint) = (blend, overprint);
+                pattern_art(&n, &tiles, mark).unwrap().children().unwrap()[0].blend
+            };
+            assert_eq!(blend(BlendMode::Normal, true, mark), if mark { BlendMode::Darken } else { BlendMode::Normal });
+            assert_eq!(blend(BlendMode::Normal, false, mark), BlendMode::Normal);
+            assert_eq!(blend(BlendMode::Screen, true, mark), BlendMode::Screen);
+            let art = pattern_art(&n, &tiles, mark).unwrap();
+            let group = &art.children().unwrap()[0];
+            assert!(group.clips() && group.children().unwrap().len() == 2, "the shape and its tile: {group:?}");
+            assert_eq!(group.appearance.effects, [shadow], "the fill's shadow falls from its tiles together");
+            assert_eq!((group.extras().pattern_tiles, group.extras().outlined_text_stroke), (mark, stroke));
+        }
+    }
+
+    #[test]
+    fn bent_opacity_mask_pattern_tiles_keep_normal_blend() {
+        let square = |id, fill| {
+            Node::path(NodeId(id), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(fill, Paint::None, 0.0))
+        };
+        let tile = square(1, Paint::solid(Color::WHITE));
+        let tiles = |_: &str, _: Affine, _: Rect| Some(vec![tile.clone()]);
+        let mut mask = square(2, crate::pattern::pattern_paint("Tiles"));
+        mask.appearance.fill_mut().unwrap().overprint = true;
+        let content = square(3, Paint::solid(Color::BLACK)).with_mask(Some(Box::new(crate::OpacityMask::new(mask, true))));
+        let envelope = Node::new(
+            NodeId(4),
+            NodeKind::Envelope {
+                content: vec![Arc::new(content)],
+                kind: Box::new(crate::EnvelopeKind::Warp {
+                    style: "arc".into(),
+                    bend: 35.0,
+                    h: 0.0,
+                    v: 0.0,
+                    horizontal: true,
+                    version: crate::live::WARP_NET,
+                }),
+                fidelity: 100.0,
+                options: EnvelopeOptions { distort_pattern_fills: true, ..EnvelopeOptions::NEW },
+                frame: Box::new(Affine::IDENTITY),
+                editing: false,
+            },
+        );
+        let art = expand_live_hooks(&envelope, Hooks { pattern: Some(&tiles), mark_pattern_tiles: true, ..Default::default() });
+        let mask = &art[0].extras().mask.as_ref().unwrap().art;
+        let group = &mask.children().unwrap()[0];
+        assert!(group.clips());
+        assert_eq!(group.blend, BlendMode::Normal);
+        assert!(!group.extras().pattern_tiles);
+        assert_ne!(group.children().unwrap()[1].kind, tile.kind, "the mask's tile bends with the art");
     }
 
     #[test]

@@ -271,7 +271,8 @@ private editing data. VectorCraft:
   with effects, an appearance or an opacity mask of their own, of objects other than type, paths, compound paths and
   groups, of type that is threaded, is Dynamic Text, is scaled by two factors, has text wrap options, is in a Lab color,
   is painted with a pattern, has attributes the editing copy leaves out, or has a step that can't be written as type (as
-  area type blended with a path does, whose steps are stretched), of area type in a document whose objects have text
+  type blended with a filled or stroked path does, whose steps have the path's fill or stroke over their characters, and
+  area type blended with any path, whose steps are stretched), of area type in a document whose objects have text
   wrap options, blends of type with text wrap options, or in a group with them, in a document with area type, blends of
   type past 256 or past 1,000 text objects in their key objects, blends of type in a graph, blends of clipping groups whose clipping object is
   hidden or isn't a path or compound path, of more than 62 key
@@ -631,6 +632,7 @@ Stop opacity on translated artboards remains outside this regression coverage.
 ## PDF editable imports
 
 - [x] Explicit `/ActualText` replaces covered glyph text once, including empty strings and nested spans (outer owner wins), while later glyphs retain pen geometry. A replacement over several lines or styles is divided over them by VectorCraft's own rule: each takes the characters its glyphs draw, else a share of the whole words, or of whole characters over lines with fewer words than lines (`crates/pdf/src/import/actual_text_parts.rs`). Glyphs inside a span whose ActualText is empty add no text but still draw: they come in as outlines in their fill and stroke (#6971, `empty_actual_text_keeps_the_glyphs_art`). Synthetic regressions in `crates/pdf/src/tests/actual_text.rs`; no added fonts/assets. UTF-16BE, BOM UTF-8 and PDFDocEncoding reuse the reader's text-string decoder.
+- [x] Type kept as outlines follows text knockout: overlapping see-through, blended or masked glyphs of one line, their fills and strokes included, do not composite with each other (one path when drawn alike, else a knockout group), unless the file sets `/TK false`; opened as outlines, those of one text object do not either (`crates/pdf/src/tests/reshaped.rs`).
 - [x] Authored ordering is protected per stretch; ordinary stretches still reconstruct visual-order text. Outlines mode is unchanged.
 - [ ] General mixed-direction paragraph layout. A replacement goes only to the glyphs before the first other art drawn between them, or before a clip that starts or ends there, a transparency group, or a change of blend mode or soft mask. It is divided over at most 16,384 glyphs, fewer when they keep more than 8 MiB of text, font names and paints. Tags deeper than 128 and replacements over 64 KiB encoded (at most 192 KiB decoded) fall back to glyph mappings with a warning; an outer accepted owner survives deeper tags.
 
