@@ -369,6 +369,12 @@ impl NineSliceMap {
         self.outer
     }
 
+    /// This map in the axes of the instance ([`Self::axes`]), without its rotation, shear, reflection
+    /// and position.
+    pub(crate) fn along_axes(&self) -> Self {
+        Self { outer: Affine::IDENTITY, ..*self }
+    }
+
     /// The affine map of the cell in column `i` and row `j`, from the art at its natural size to
     /// document space.
     fn cell_local(&self, i: usize, j: usize) -> Affine {
@@ -812,7 +818,7 @@ fn plain_paint(n: &Node) -> bool {
 /// brushed stroke (whose brush art may hold instances), or is painted with a pattern of `doc`
 /// whose tile draws symbol art (by a visible fill or stroke, or by its characters). Each
 /// pattern's tile is looked at once, without recursion.
-fn draws_symbol_art(n: &Node, doc: &Document) -> bool {
+pub(crate) fn draws_symbol_art(n: &Node, doc: &Document) -> bool {
     let mut seen = std::collections::HashSet::new();
     let mut stack = vec![n];
     while let Some(n) = stack.pop() {
