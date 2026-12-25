@@ -81,6 +81,10 @@ pub struct Output {
     pub bytes: Vec<u8>,
     /// What was approximated or left out.
     pub warnings: Vec<String>,
+    /// Whether one of `warnings` is about a difference from the art that can be seen: transparency
+    /// written opaque or a blending mode left out, but not type written as outlines. The stroke
+    /// outline warning does not count, since pictures in every format draw those strokes the same.
+    pub changes_look: bool,
 }
 
 /// Write the visible art of `doc` over `region` (document space: its top-left corner is the
@@ -124,7 +128,7 @@ pub fn export_regions(doc: &Document, regions: &[Rect], kind: Kind) -> Result<Ve
         |doc| {
             // The scene writes layers that do not print and leaves hidden layers and objects out.
             let layers = vectorcraft_effects::WrittenLayers { hidden: false, non_printing: true, hidden_objects: false };
-            vectorcraft_effects::bake_document_placing_symbols(doc, kind == Kind::Emf, layers)
+            vectorcraft_effects::bake_document_placing_symbols(&vectorcraft_brush::with_placed_brushes(doc), kind == Kind::Emf, layers)
         },
         write_region,
     )
@@ -162,7 +166,8 @@ fn export_regions_with(
 fn write_region(doc: &Document, region: Rect, kind: Kind) -> Result<Output, String> {
     let (ops, mut warnings) = scene_for(doc, region, kind).run();
     let bytes = encode::write(ops, region, kind, doc.info_title(), &mut warnings)?;
-    Ok(Output { bytes, warnings })
+    let changes_look = warnings.iter().any(|w| !scene::keeps_look(w));
+    Ok(Output { bytes, warnings, changes_look })
 }
 
 /// The scene of `doc` over `region` as the writer of `kind` takes it.
@@ -232,7 +237,7 @@ fn painted_layers_inner(doc: &Document, region: Rect) -> Result<PaintedLayers, S
     check_regions(&[region])?;
     let layers = vectorcraft_effects::WrittenLayers { hidden: false, non_printing: true, hidden_objects: false };
     let drawn = doc.with_open_fills_hidden();
-    let baked = vectorcraft_effects::bake_document_placing_symbols(&drawn, false, layers);
+    let baked = vectorcraft_effects::bake_document_placing_symbols(&vectorcraft_brush::with_placed_brushes(&drawn), false, layers);
     let doc = baked.as_ref().unwrap_or(&drawn);
     let (by_layer, mut warnings) = scene::Scene::new(doc, region.abs(), false).run_by_layer();
     let mut out = PaintedLayers::default();
@@ -258,9 +263,9 @@ fn painted_layers_inner(doc: &Document, region: Rect) -> Result<PaintedLayers, S
         }
         out.layers.push((layer.name.clone().unwrap_or_default(), painted));
     }
-    // The images are left out, so how a distorted one would have been written does not apply. An
-    // image that can't be decoded keeps its warning: it is missing either way.
-    warnings.retain(|w| w != scene::DISTORTED_IMAGES_NOTE);
+    // The images are left out, so how a distorted or colored one would have been written does not
+    // apply. An image that can't be decoded keeps its warning: it is missing either way.
+    warnings.retain(|w| !scene::IMAGE_NOTES.contains(&w.as_str()));
     out.warnings = warnings;
     out.swatches = doc.swatches_iter().cloned().collect();
     Ok(out)
@@ -278,9 +283,25 @@ pub struct Imported {
 /// Read an EMF or WMF file (with or without a placeable header) into a document whose one
 /// artboard is the picture's frame.
 pub fn import(bytes: &[u8]) -> Result<Imported, String> {
+    let mut i = import_to_scale(bytes)?;
+    keep_strokes_in_range(&mut i.document);
+    Ok(i)
+}
+
+/// [`import`] for a caller that scales the art: the weights and dashes of its strokes are the
+/// picture's, also past the ranges a document takes. The caller keeps them in range once the art
+/// is scaled ([`vectorcraft_doc::Node::keep_strokes_in_range`]).
+pub fn import_to_scale(bytes: &[u8]) -> Result<Imported, String> {
     let mut i = import::import(bytes)?;
     i.document.limit_depth_noting(&mut i.warnings);
     Ok(i)
+}
+
+/// Keep the strokes of a picture read into `doc` within the ranges a document takes.
+fn keep_strokes_in_range(doc: &mut Document) {
+    for layer in &mut doc.layers {
+        std::sync::Arc::make_mut(layer).keep_strokes_in_range();
+    }
 }
 
 /// A QuickDraw picture read into a document.
@@ -302,6 +323,7 @@ pub fn is_pict(bytes: &[u8]) -> bool {
 pub fn import_pict(bytes: &[u8]) -> Result<Picture, String> {
     let mut p = import::import_pict(bytes)?;
     p.document.limit_depth_noting(&mut p.warnings);
+    keep_strokes_in_range(&mut p.document);
     Ok(p)
 }
 
@@ -315,6 +337,7 @@ pub fn is_cgm(bytes: &[u8]) -> bool {
 pub fn import_cgm(bytes: &[u8]) -> Result<Picture, String> {
     let mut p = import::import_cgm(bytes)?;
     p.document.limit_depth_noting(&mut p.warnings);
+    keep_strokes_in_range(&mut p.document);
     Ok(p)
 }
 

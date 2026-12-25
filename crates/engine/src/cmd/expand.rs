@@ -27,6 +27,7 @@ use super::edit::selected_roots;
 use super::effectcmd::{
     EFFECT_INCOMPLETE, EFFECTS_LEFT, PATTERN_NESTING_LIMIT, PATTERNS_LEFT, RASTER_EFFECTS_LEFT, STROKE_TOO_COMPLEX, STROKES_LEFT,
 };
+use super::intertwine::Arrivals;
 use super::menucmds::{run_raw, squash};
 use super::object::as_clipping_path;
 use super::pathops::{
@@ -55,7 +56,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand…",
             ["Object"],
             None,
-            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry), object?: true (symbol instances without effects (their fills' and strokes' included) and not in perspective → their art, as Break Link to Symbol places it (the instances that art holds stay instances), type → outlines (its own fills and strokes on paths of its whole outline, which Fill and Stroke expand; Expand fails and changes nothing if a perspective type object's geometry effects are too complex to apply in full or their plug-in fails, is missing or is turned off, or if the art of an inline graphic they reshape can't be made in full), live shapes → paths, effects baked, blends → groups of their steps, including blends inside generated steps (too many generated objects fail the entire Expand), repeats → groups of their instances, Intertwine groups → groups of their objects and of the parts drawn over the others (clip groups), gradient meshes → groups of flat-colored pieces in their place (as object.mesh.expand), envelopes → their distorted content, placed documents → editable copies of their art, as placing the file without link gives, its symbols, patterns, swatches and images joining the document. With Object on and Stroke off, Expand fails if a stroke too complex to outline or a geometry effect that can't be applied in full stops Expand Appearance and no other step changes the art. Expand fails and changes nothing if an envelope's content has a geometry effect that can't be applied in full), fill?: true (gradient fills → `gradient` art, pattern fills → their tiles in a clip group shaped like the object. A pattern fill stays a pattern fill when placing its tiles needs the outline of a stroke that is too complex to outline. A path whose geometry effects can't be applied in full keeps its gradient and pattern fills, with a warning, or an error when nothing else changes), stroke?: true (strokes → filled outlines, the stroked paths that baking effects leaves included; with Stroke on, Expand fails and changes nothing if a path's stroke is too complex to outline or a geometry effect on a path with strokes can't be applied in full), gradient?: \"objects\" (default: `steps` solid strips, concentric ellipses for radial gradients, wedges around the center for conic ones, nested squares for diamond ones) | \"mesh\" (a gradient mesh); both in a clip group shaped like the object (freeform gradients always become a mesh shaped like it), steps?: 1..1000 (255; a gradient that repeats or reflects gets the same whole number of them in each run, at least one, so a run starts on an object's edge; one that needs more than 256 runs across the box stays a gradient)} one undo step; a dimension whose art an option changes becomes a plain group of its art, except one selected with art it measures, directly or in groups without fills, strokes or effects of their own: its lines and label stay as they are, and if the new art no longer fits its link it stays where it was, no longer linked → {ids, linkedSampledSymbols?, warning? (a stroke outline was too complex to trim, from Expand Appearance, fills left because a geometry effect could not be applied in full, or sampled symbol copies stayed linked)}",
+            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry), object?: true (symbol instances without effects (their fills' and strokes' included) and not in perspective → their art, as Break Link to Symbol places it (the instances that art holds stay instances, and so does an instance that is a clipping path or in one, where it adds nothing to the region: one in an envelope there stays undistorted, and a repeat's copies with sampled colors stay linked), type → outlines (its own fills and strokes on paths of its whole outline, which Fill and Stroke expand; Expand fails and changes nothing if a perspective type object's geometry effects are too complex to apply in full or their plug-in fails, is missing or is turned off, or if the art of an inline graphic they reshape can't be made in full), live shapes → paths, effects baked, blends → groups of their steps, including blends inside generated steps (too many generated objects fail the entire Expand), repeats → groups of their instances, Intertwine groups → groups of their objects and of the parts drawn over the others (clip groups), gradient meshes → groups of flat-colored pieces in their place (as object.mesh.expand), envelopes → their distorted content, placed documents → editable copies of their art, as placing the file without link gives, its symbols, patterns, swatches and images joining the document (in a clipping path, clipped to their frames, by which the path keeps clipping). Expand fails and changes nothing if that, or the tiles of a pattern fill, puts an object that object.intertwine.make refuses in an Intertwine group that stays one (the repeats and Intertwine groups in the art of placed documents and symbol instances become plain groups first). With Object on and Stroke off, Expand fails if a stroke too complex to outline or a geometry effect that can't be applied in full stops Expand Appearance and no other step changes the art. Expand fails and changes nothing if an envelope's content has a geometry effect that can't be applied in full), fill?: true (gradient fills → `gradient` art, pattern fills → their tiles in a clip group shaped like the object. A pattern fill stays a pattern fill when placing its tiles needs the outline of a stroke that is too complex to outline. A path whose geometry effects can't be applied in full keeps its gradient and pattern fills, with a warning, or an error when nothing else changes), stroke?: true (strokes → filled outlines, the stroked paths that baking effects leaves included; with Stroke on, Expand fails and changes nothing if a path's stroke is too complex to outline or a geometry effect on a path with strokes can't be applied in full), gradient?: \"objects\" (default: `steps` solid strips, concentric ellipses for radial gradients, wedges around the center for conic ones, nested squares for diamond ones) | \"mesh\" (a gradient mesh); both in a clip group shaped like the object (freeform gradients always become a mesh shaped like it), steps?: 1..1000 (255; a gradient that repeats or reflects gets the same whole number of them in each run, at least one, so a run starts on an object's edge; one that needs more than 256 runs across the box stays a gradient)} one undo step; a dimension whose art an option changes becomes a plain group of its art, except one selected with art it measures, directly or in groups without fills, strokes or effects of their own: its lines and label stay as they are, and if the new art no longer fits its link it stays where it was, no longer linked → {ids, linkedSampledSymbols?, warning? (a stroke outline was too complex to trim, from Expand Appearance, fills left because a geometry effect could not be applied in full, or sampled symbol copies stayed linked)}",
             has_selection,
             expand
         ),
@@ -449,6 +450,9 @@ fn expand_steps(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let kept: Vec<NodeId> = lifted.iter().map(super::dimension::Lifted::id).collect();
     let mut e = Expandable::of(&s.doc()?.doc, &selected_roots(s)?);
+    // Placed documents, symbol instances and pattern fills bring art in. What an Intertwine group
+    // already holds and can't take is left alone.
+    let refused_before = super::intertwine::refused_under(&before, &roots);
     let mut ended = vec![];
     end_dimension_links(s, &mut ended)?;
     let rev0 = s.doc()?.revision;
@@ -481,6 +485,8 @@ fn expand_steps(s: &mut Session, p: &Value) -> Result<Value> {
             e = Expandable::of(&s.doc()?.doc, &selected_roots(s)?);
         }
     }
+    // Before the steps below copy what the groups hold, copies whose ids are new too.
+    let mut arrivals = vec![Arrivals::placed(&s.doc()?.doc, &selected_roots(s)?, &refused_before)];
     // Intertwine groups before what they hold: their objects, and the copies of the parts drawn
     // over the others, expand below.
     if object && e.intertwines {
@@ -495,6 +501,7 @@ fn expand_steps(s: &mut Session, p: &Value) -> Result<Value> {
     // Repeats too: their instances are copies of art that expands below.
     let mut linked = if object && e.repeats {
         let roots = selected_roots(s)?;
+        arrivals.push(Arrivals::instances_in_repeats(&s.doc()?.doc, &roots));
         s.edit_with_placed_backdrops("Expand", |d, _, placed| super::patterncmds::expand_repeats(d, &roots, placed))?
     } else {
         Vec::new()
@@ -505,6 +512,8 @@ fn expand_steps(s: &mut Session, p: &Value) -> Result<Value> {
     if object && e.effects {
         // Outline projected type with its own geometry effects before unchecked appearance baking.
         super::typecmd::outline_plane_effects(s)?;
+        // The step makes art of the instances with effects, or in perspective, that are left.
+        arrivals.push(Arrivals::instances(&s.doc()?.doc, &selected_roots(s)?));
         appearance = AppearanceExpansion::run(s, &mut linked)?;
         // What is left to expand is in the baked art: Expand Appearance leaves strokes strokes
         // (#3089), a group's own as stroked paths among its members, which Stroke outlines below.
@@ -570,6 +579,7 @@ fn expand_steps(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(e);
     }
     let mut fills_left = false;
+    let mut brought = BTreeSet::new();
     if fill {
         let doc = &s.doc()?.doc;
         let mut contour = false;
@@ -582,7 +592,9 @@ fn expand_steps(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(C, "Contour gradients cannot be expanded to vector objects or gradient meshes. Use Rasterize to bake their appearance."));
         }
         let _ = expand_gradient_fills(s, to, &mut fills_left);
+        let held = super::intertwine::refused_under(&s.doc()?.doc, &selected_roots(s)?);
         let _ = expand_pattern_fills(s, &mut fills_left);
+        brought.extend(super::intertwine::refused_since(&s.doc()?.doc, &selected_roots(s)?, &held));
     }
     if s.doc()?.revision == rev0 {
         return Err(appearance.no_change_error(fills_left));
@@ -610,6 +622,11 @@ fn expand_steps(s: &mut Session, p: &Value) -> Result<Value> {
     if expanded_meshes {
         super::live::check_mesh_document_budget(&s.doc()?.doc)?;
     }
+    // Checked last: the Repeats and Intertwine groups in the art of placed documents and instances are
+    // plain groups by now, and a graph that a raster effect made an image of is a graph no more.
+    let d = &s.doc()?.doc;
+    brought.extend(arrivals.iter().flat_map(|a| a.still_refused(d)));
+    super::intertwine::check_refused_under(&s.doc()?.doc, &selected_roots(s)?, &refused_before, &brought, C)?;
     squash(s, from, "Expand");
     let state = s.doc()?;
     let mut reply = json!({ "ids": state.selection.objects.iter().map(|i| i.0).collect::<Vec<_>>() });
@@ -1160,7 +1177,7 @@ fn fresh_ids(d: &mut Document, n: &mut Node) {
     n.remap_blend_child_ids(|n| {
         for c in n.children_mut().into_iter().flatten() {
             let c = Arc::make_mut(c);
-            c.id = d.alloc_id();
+            d.set_fresh_id(c);
             fresh_ids(d, c);
         }
     });
@@ -1280,7 +1297,11 @@ fn transparent_image(d: &Document, n: &Node, keys: &BTreeSet<String>, colorize: 
     let on = on || blended(n);
     match &n.kind {
         NodeKind::Image(im) => {
-            on || keys.contains(&im.key) || keys.contains(&d.shown_image(n, im).key) || (n.extras().colorize.is_some() && colorize(d, n))
+            let shown = d.shown_image(n, im);
+            let colorized = n.extras().colorize.is_some() && d.image_blob(&shown).is_none_or(vectorcraft_doc::ImageBlob::takes_colorize);
+            let counted = n.extras().colorize.is_some() && colorize(d, n);
+            // A colorized image that `colorize` leaves out is written in its color.
+            on || counted || (!colorized && (keys.contains(&im.key) || keys.contains(&shown.key)))
         }
         NodeKind::Path { .. } | NodeKind::Compound { .. } => {
             (n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none()) && (on || n.shows_transparency_with(&|c| colorize(d, c))))

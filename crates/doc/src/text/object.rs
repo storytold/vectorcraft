@@ -484,6 +484,47 @@ impl TextObject {
         let (bounds, ink) = self.cached_ink?;
         (self.cached_bounds == Some(bounds)).then_some(ink)
     }
+    /// The box in text space of the letters of area type or type on a path, which can stand out of
+    /// the frame or away from the path that [`Self::bounds`] measures: their ink ([`Self::ink`]),
+    /// or the laid-out lines ([`Self::cached_bounds`]) when the ink was not measured with them.
+    /// `None` for point type, whose bounds hold its letters, for type not laid out yet, and when
+    /// nothing draws.
+    pub fn letters_box(&self) -> Option<Rect> {
+        if matches!(self.kind, TextKind::Point) {
+            return None;
+        }
+        self.ink().unwrap_or(self.cached_bounds).filter(|b| b.width() > 0.0 || b.height() > 0.0)
+    }
+    /// How far, in document space, the letters of area type or type on a path can stand from the
+    /// box of the frame or path ([`Self::letters_box`], [`Self::bounds`]), in any direction, with all
+    /// that their strokes and fills can paint ([`Self::char_paint_reach`]). 0 when they stay in it.
+    pub fn letters_past_bounds(&self) -> f64 {
+        let (Some(letters), Some(b)) = (self.letters_box(), self.bounds()) else { return 0.0 };
+        let o = self.char_paint_reach();
+        let l = self.xf.transform_rect_bbox(letters).inflate(o, o);
+        Vec2::new((b.x0 - l.x0).max(l.x1 - b.x1).max(0.0), (b.y0 - l.y0).max(l.y1 - b.y1).max(0.0)).hypot()
+    }
+    /// Can letters of area type paint outside its frame ([`Self::letters_box`], with
+    /// [`Self::char_paint_reach_local`])? Taken to be so in a frame that is not an upright rectangle in
+    /// text space, whose edges the letters can cross inside its box, and for type on a path with
+    /// letters, which stand beside the path. `false` for point type. Unlike
+    /// [`Self::letters_past_bounds`], the answer is the same however the type is turned.
+    pub(crate) fn letters_leave_frame(&self) -> bool {
+        use craft_geom::Shape;
+        let Some(letters) = self.letters_box() else { return false };
+        match &self.kind {
+            TextKind::Point => false,
+            TextKind::OnPath { .. } => true,
+            TextKind::Area { frame } => {
+                let o = self.char_paint_reach_local();
+                frame.bounds().is_none_or(|b| {
+                    // A rectangle is as large as its box.
+                    let upright = frame.subpaths.len() == 1 && (frame.to_bezpath().area().abs() - b.area()).abs() <= b.area() * 1e-6;
+                    !upright || b.union(letters.inflate(o, o)) != b
+                })
+            }
+        }
+    }
     /// Does it hold text that draws, as far as its ink was measured ([`Self::ink`])? Not empty type,
     /// type of blanks alone, or type none of whose lines fit its frame.
     fn draws_characters(&self) -> bool {
@@ -499,10 +540,26 @@ impl TextObject {
             .map(|r| r.style.stroke_weight_outset() * k + self.transformed_outset(r.style.stroke.contour_outset()))
             .fold(0.0, f64::max)
     }
+    /// How far the characters' strokes paint past their glyphs in text space.
+    pub fn char_stroke_outset_local(&self) -> f64 {
+        self.runs.iter().map(|r| r.style.stroke_outset()).fold(0.0, f64::max)
+    }
+    /// How far the characters' strokes ([`Self::char_stroke_outset_local`]) and outward contour fills
+    /// paint past their glyphs in text space.
+    pub(crate) fn char_paint_outset_local(&self) -> f64 {
+        self.char_stroke_outset_local().max(self.char_fill_outset())
+    }
+    /// How much farther than their outsets ([`crate::CharStyle::stroke_outset`]) the characters'
+    /// strokes can paint, in text space: their miter spikes and the corners of square caps
+    /// ([`StrokeLayer::reach`]). 0 without a stroke.
+    pub(crate) fn char_stroke_spike_local(&self) -> f64 {
+        let strokes = self.runs.iter().map(|r| &r.style).filter(|s| s.has_stroke());
+        strokes.map(|s| s.stroke_layer().reach() - s.stroke_outset()).fold(0.0, f64::max)
+    }
     /// The horizontal and vertical visual margins of the character strokes. The transform maps
     /// a circular outset in text space to an ellipse, whose extrema follow its two rows.
     pub fn char_stroke_outsets(&self) -> Vec2 {
-        let margin = self.runs.iter().map(|r| r.style.stroke_outset()).fold(0.0, f64::max);
+        let margin = self.char_stroke_outset_local();
         let [a, b, c, d, ..] = self.xf.as_coeffs();
         Vec2::new(a.hypot(c) * margin, b.hypot(d) * margin)
     }
@@ -812,6 +869,23 @@ impl crate::Node {
             }
         });
     }
+
+    /// Keeps the strokes [`Self::transform`] scales in this object and all it holds (opacity-mask
+    /// art included) within the ranges a document takes
+    /// ([`crate::Appearance::keep_strokes_in_range`]): the objects' own and those of type paths. An
+    /// importer calls it after it scales the art. A character's stroke is at the size of its type,
+    /// whose transform scales it. It recurses through the art, as [`Self::keep_values_in_range`]
+    /// does.
+    pub fn keep_strokes_in_range(&mut self) {
+        crate::placed_document::each_mut(self, &mut |n| {
+            n.appearance.keep_strokes_in_range();
+            if let crate::NodeKind::Text(t) = &mut n.kind
+                && let Some(paint) = t.type_path_paint.as_deref_mut()
+            {
+                paint.keep_strokes_in_range();
+            }
+        });
+    }
 }
 
 impl crate::Document {
@@ -836,7 +910,8 @@ impl crate::Document {
     }
 
     /// The character dimensions, indents, paragraph spacing and tab stops of the character and
-    /// paragraph styles, kept as [`TextObject::keep_type_values_in_range`] keeps the type's.
+    /// paragraph styles, kept as [`TextObject::keep_type_values_in_range`] keeps the type's, and a
+    /// null miter limit of a character style as the number type reads it as.
     fn keep_style_dimensions_in_range(&mut self) {
         // Styles store the attributes they set by their serialized names (a number, or null for
         // Auto leading); a number is rewritten only when it changes.
@@ -874,6 +949,12 @@ impl crate::Document {
                     // Within the range's u8 bounds after the clamp, so the cast keeps the value.
                     *old = (v as u8).into();
                 }
+            }
+            // JSON holds an infinite miter limit as null, which type reads as the largest one.
+            if let Some(limit) = def.attrs.get_mut("stroke_miter_limit")
+                && limit.is_null()
+            {
+                *limit = (*super::CHAR_MITER_LIMIT.end()).into();
             }
             let kept = [
                 ("warichuGap", Some(st.warichu_gap)),

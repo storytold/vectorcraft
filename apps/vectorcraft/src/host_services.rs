@@ -656,7 +656,7 @@ fn marking_dialogs(beacon: &'static Beacon, showing: Activity) -> ShowHook {
 /// Starts the host's tablet reader for `window`: the pen source it writes the pen's pressure and end
 /// into. XInput2 under X11 and XWayland, the compositor's tablet v2 protocol on native Wayland
 /// with a pen attached ([`crate::tablet::wayland_reader_wanted`]), AppKit's events on macOS, the
-/// pen's pointer messages on Windows; other windows read the pen from touch events only (`None`).
+/// pen's pointer messages on Windows (and the driver's Wintab interface, [`super::windows_tablet`]); other windows read the pen from touch events only (`None`).
 /// For a native Wayland window it also returns the reader, which the host starts once the runtime
 /// is installed ([`WaylandPenStart::start`]).
 pub(crate) fn start_pen(window: &Parent) -> (Option<PenSource>, Option<WaylandPenStart>) {
@@ -920,6 +920,8 @@ pub(crate) fn services(window: Parent) -> Services {
         clipboard: Some(Box::new(vectorcraft_ui_egui::hang_beacon::Marked(clipboard::system_clipboard(window)))),
         #[cfg(windows)]
         clipboard_read_later: Some(Box::new(clipboard::prepare_paste)),
+        #[cfg(windows)]
+        clipboard_check: Some(Box::new(clipboard::check_clipboard)),
         #[cfg(target_os = "macos")]
         clipboard_changes: Some(Box::new(clipboard::change_count)),
         // Linux checks whether Paste has something to take on a background thread: an X11 clipboard
@@ -955,10 +957,13 @@ pub(crate) fn services(window: Parent) -> Services {
         open_in_application: Some(Box::new(open_in_application)),
         // File → Print: the system's printers and print queue.
         print: Some(Box::new(print)),
-        // The tablet driver's Wintab context, which reads an airbrush pen's finger wheel, opens
-        // only while the active tool uses the wheel.
+        // The tablet driver's Wintab contexts, which read an airbrush pen's finger wheel beside
+        // Windows Ink and a whole pen without it, open only while the active tool uses them.
         #[cfg(all(windows, not(target_vendor = "win7")))]
-        stylus_wheel: Some(Box::new(super::windows_wintab::set_wheel_used)),
+        pen_use: Some(Box::new(|used| {
+            super::windows_wintab::set_wheel_used(used.wheel);
+            super::windows_tablet::set_used(used.pen);
+        })),
         ..Default::default()
     }
 }
