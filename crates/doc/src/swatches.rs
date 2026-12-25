@@ -238,24 +238,27 @@ impl Document {
     /// tiles and graphic styles (fills, strokes and text runs), and the colour of every
     /// gradient-mesh point as a solid paint. A graph's default black legend fill is left out.
     pub fn visit_paints(&self, f: &mut dyn FnMut(&Paint)) {
-        let mut tree = |n: &Node| {
-            walk_with_masks(n, &mut |m| {
-                node_paints(m).chain(override_paints(m)).for_each(&mut *f);
-                let default_legend = default_legend_fill(m);
-                graph_paints(m).enumerate().filter(|(i, _)| Some(*i) != default_legend).for_each(|(_, p)| f(p));
-                if let NodeKind::Mesh(mesh) = &m.kind {
-                    mesh.points.iter().for_each(|p| f(&p.paint()));
-                }
-            })
-        };
         self.layers
             .iter()
             .chain(self.symbols.iter().map(|s| &s.art))
             .chain(self.graph_designs.iter().map(|g| &g.art))
             .chain(self.patterns.iter().flat_map(|p| &p.art))
-            .for_each(|n| tree(n));
+            .for_each(|n| visit_node_paints(n, f));
         self.graphic_styles.iter().flat_map(|gs| &gs.appearance.items).for_each(|it| f(item_paint(it)));
     }
+}
+
+/// [`Document::visit_paints`] for art a document keeps outside its trees, such as the art of a
+/// brush: every paint of `n` and its subtree (opacity masks included).
+pub fn visit_node_paints(n: &Node, f: &mut dyn FnMut(&Paint)) {
+    walk_with_masks(n, &mut |m| {
+        node_paints(m).chain(override_paints(m)).for_each(&mut *f);
+        let default_legend = default_legend_fill(m);
+        graph_paints(m).enumerate().filter(|(i, _)| Some(*i) != default_legend).for_each(|(_, p)| f(p));
+        if let NodeKind::Mesh(mesh) = &m.kind {
+            mesh.points.iter().for_each(|p| f(&p.paint()));
+        }
+    });
 }
 
 /// The default name of a solid swatch: its values in its own colour model ("C=10 M=20 Y=30 K=0",
