@@ -409,7 +409,28 @@ impl WidthProfile {
     /// Pre-index all step clusters (`<= 1e-9` consecutive knot spacing) once in `O(N)` so repeated
     /// lookups over dense profiles run in `O(log C)` without rescanning clusters.
     pub fn step_clusters(&self) -> StepClusters {
-        let pts = &self.points;
+        Self::clusters_of(&self.points)
+    }
+    /// The (left, right) factors just before and just after `u` as the stroke's outline of an open path
+    /// draws them: the limits of the step [`Self::step_clusters`] has at `u`, or the width there. Only the
+    /// points around `u` are read.
+    pub fn drawn_around(&self, u: f64) -> ((f64, f64), (f64, f64)) {
+        let p = &self.points;
+        let mut from = p.partition_point(|q| q.0 < u).saturating_sub(1);
+        while from > 0 && (p[from].0 - p[from - 1].0).abs() <= 1e-9 {
+            from -= 1;
+        }
+        let mut to = p.partition_point(|q| q.0 < u);
+        while to < p.len() && (to == 0 || p[to].0 <= u + 1e-12 || (p[to].0 - p[to - 1].0).abs() <= 1e-9) {
+            to += 1;
+        }
+        Self::clusters_of(&p[from..to]).at(u).unwrap_or_else(|| {
+            let v = self.at(u);
+            (v, v)
+        })
+    }
+    /// [`Self::step_clusters`] of the points `pts`.
+    fn clusters_of(pts: &[(f64, f64, f64)]) -> StepClusters {
         let mut clusters = Vec::new();
         let mut i = 0;
         while i < pts.len() {
@@ -1245,6 +1266,15 @@ mod tests {
         assert_eq!(separate.step_clusters().at(0.125), Some(((1.0, 1.0), (0.5, 0.5))));
         assert_eq!(separate.step_clusters().at(0.125 + 5e-10), Some(((0.5, 0.5), (0.0, 0.0))));
         assert_eq!(separate.step_clusters().at(0.125 + 2e-10), None);
+
+        // Reading only the points around a position gives the same limits as all the clusters.
+        for profile in [&interior_start, &interior_end, &straddle, &triple, &separate, &WidthProfile { points: vec![] }] {
+            let clusters = profile.step_clusters();
+            for u in profile.points.iter().map(|q| q.0).chain([0.0, 0.125 + 2e-10, 0.25, 0.5, 1.0]) {
+                let width = profile.at(u);
+                assert_eq!(profile.drawn_around(u), clusters.at(u).unwrap_or((width, width)), "{:?} at {u}", profile.points);
+            }
+        }
 
         // shifted_by rotates a closed profile into path coordinates with matched 0/1 knots and seam_limits at `start`.
         let shifted = WidthProfile::taper_start().shifted_by(0.25);
