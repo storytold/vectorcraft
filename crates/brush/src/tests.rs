@@ -3664,6 +3664,25 @@ fn materialized_brush_stamp_keeps_symbols_beyond_structural_depth() {
     assert!(art.visible && art.path_data().is_some());
 }
 
+/// The group that replaces a symbol instance in a brush stamp takes its effects without its
+/// Pathfinder effect, which does nothing on an instance.
+#[test]
+fn materialized_brush_symbols_leave_out_an_instances_pathfinder_effect() {
+    let mut doc = Document::new(20.0, 20.0);
+    doc.setup.discard_white_overprint = true;
+    let symbols = std::collections::BTreeMap::from([("S".to_string(), Arc::new(rect_art(10.0, 4.0)))]);
+    let plate = vectorcraft_doc::BrushPlate::with_source_symbols(|_| {}, Some(vectorcraft_doc::overprint::DiscardWhite::of(&doc)), symbols);
+    let mut stamp = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY });
+    for id in ["pathfinder.add", "stylize.dropShadow"] {
+        stamp.appearance.effects.push(vectorcraft_doc::Effect { id: id.into(), params: json!({}), visible: true });
+    }
+    let mut used = 0;
+    let mut budget = BrushSymbolBudget::new(&mut used, vectorcraft_doc::MAX_SYMBOL_NODES);
+    materialize_brush_symbols(&mut stamp, &doc, &plate, &mut budget, 0);
+    assert!(matches!(stamp.kind, NodeKind::Group { .. }));
+    assert_eq!(stamp.appearance.effects.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["stylize.dropShadow"]);
+}
+
 /// A symbol instance at the root of an opacity mask is filtered like one among the children: when
 /// its symbol draws a brushed stroke the mask goes (it would run the brush again from inside the
 /// mask, without end), and a mask whose root symbol is plain stays.
@@ -4540,4 +4559,113 @@ fn art_and_pattern_brushes_use_explicit_profile_sides() {
         st.set_width_profile(None);
         assert_eq!(bounds(&stroke_pieces(&doc, &brush, &bp, &st)), legacy);
     }
+}
+
+/// `st` with the width points `points`, which its brush follows.
+fn following(mut st: StrokeLayer, points: &[(f64, f64, f64)]) -> StrokeLayer {
+    st.set_width_profile(Some(vectorcraft_doc::WidthProfile { points: points.to_vec() }));
+    st
+}
+
+/// The width points scale each side of the nib the brush draws, so a point at the stroke's own
+/// weight leaves the brush's size there.
+#[test]
+fn a_calligraphic_stroke_follows_its_width_points_from_the_brush_size() {
+    let doc = Document::new(100.0, 100.0);
+    let (brush, bp) = (calli(0.0, 100.0, 10.0), line(0.0, 0.0, 100.0, 0.0));
+    let plain = bounds(&stroke_pieces(&doc, &brush, &bp, &stroke(1.0)));
+    let mut st = following(stroke(1.0), &[(0.0, 1.5, 0.5), (1.0, 1.5, 0.5)]);
+    let sides = bounds(&stroke_pieces(&doc, &brush, &bp, &st));
+    assert!(near(sides.y0, 1.5 * plain.y0, 0.05) && near(sides.y1, 0.5 * plain.y1, 0.05), "{sides:?} from {plain:?}");
+    st.brush_uses_width_profile = false;
+    assert_eq!(bounds(&stroke_pieces(&doc, &brush, &bp, &st)), plain, "a profile the stroke does not follow");
+
+    let bulge = stroke_pieces(&doc, &brush, &bp, &following(stroke(1.0), &[(0.0, 1.0, 1.0), (0.5, 3.0, 3.0), (1.0, 1.0, 1.0)]));
+    let (end, middle) = (half_width(&bulge, -5.0, 0.0), half_width(&bulge, 49.5, 50.5));
+    assert!(near(end, 5.0, 0.1), "the end keeps the brush's size: {end}");
+    assert!(near(middle, 15.0, 0.1), "the middle is three times as wide: {middle}");
+}
+
+/// A flat nib keeps its thick and thin directions under a width profile.
+#[test]
+fn a_width_profile_keeps_the_nibs_angle_and_roundness() {
+    let doc = Document::new(100.0, 100.0);
+    // Along the nib and across it, the nib at 45° counter-clockwise.
+    for bp in [line(0.0, 60.0, 60.0, 0.0), line(0.0, 0.0, 60.0, 60.0)] {
+        let doubled = bounds(&stroke_pieces(&doc, &calli(45.0, 20.0, 10.0), &bp, &following(stroke(1.0), &[(0.0, 2.0, 2.0), (1.0, 2.0, 2.0)])));
+        let larger = bounds(&stroke_pieces(&doc, &calli(45.0, 20.0, 20.0), &bp, &stroke(1.0)));
+        assert!([doubled.x0 - larger.x0, doubled.y0 - larger.y0, doubled.x1 - larger.x1, doubled.y1 - larger.y1].iter().all(|d| d.abs() < 1e-6));
+    }
+}
+
+/// Under a width profile the pen still turns and flattens the nib, and no longer sizes it.
+#[test]
+fn a_width_profile_replaces_the_pens_size_only() {
+    let doc = Document::new(1.0, 1.0);
+    let bp = line(0.0, 0.0, 100.0, 0.0);
+    let even = |st: StrokeLayer| following(st, &[(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)]);
+    let light_to_heavy = pressed(vec![(0.0, 0.0), (1.0, 1.0)]);
+    let sized = stroke_pieces(&doc, &pressure_calli(10.0, 4.0), &bp, &even(light_to_heavy.clone()));
+    for x in [1.0, 99.0] {
+        let half = half_width(&sized, x - 0.5, x + 0.5);
+        assert!(near(half, 5.0, 0.1), "the brush's size at {x}: {half}");
+    }
+    let flattened = Calligraphic {
+        roundness: 50.0,
+        size: 10.0,
+        variation: [0.0, 40.0, 0.0],
+        modes: Some([Variation::Fixed, Variation::Pressure, Variation::Fixed]),
+        ..Default::default()
+    };
+    let flattened = Brush { name: "f".into(), kind: BrushKind::Calligraphic(flattened) };
+    let out = stroke_pieces(&doc, &flattened, &bp, &even(light_to_heavy));
+    let (light, heavy) = (half_width(&out, 0.5, 1.5), half_width(&out, 98.5, 99.5));
+    assert!(near(light, 0.5, 0.1) && near(heavy, 4.5, 0.1), "the roundness follows the pressure: {light}, {heavy}");
+}
+
+/// A size drawn at random for the stroke stays when the stroke starts to follow its width points.
+#[test]
+fn a_width_profile_keeps_the_strokes_random_size() {
+    let c = Calligraphic {
+        size: 20.0,
+        variation: [0.0, 0.0, 15.0],
+        modes: Some([Variation::Fixed, Variation::Fixed, Variation::Random]),
+        ..Default::default()
+    };
+    let brush = Brush { name: "r".into(), kind: BrushKind::Calligraphic(c) };
+    let (doc, bp) = (Document::new(1.0, 1.0), line(0.0, 0.0, 100.0, 0.0));
+    let plain = bounds(&stroke_pieces(&doc, &brush, &bp, &stroke(1.0)));
+    assert!((plain.height() - 20.0).abs() > 0.1, "the stroke drew a size of its own: {plain:?}");
+    let even = bounds(&stroke_pieces(&doc, &brush, &bp, &following(stroke(1.0), &[(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)])));
+    assert!(near(even.height(), plain.height(), 1e-6), "{even:?}, not {plain:?}");
+}
+
+/// Two width points at one place step the nib's size there, and on a closed path the profile runs
+/// from where it starts on the path.
+#[test]
+fn a_calligraphic_stroke_draws_profile_steps_and_a_moved_start() {
+    let doc = Document::new(100.0, 100.0);
+    let brush = calli(0.0, 100.0, 10.0);
+    let step = following(stroke(1.0), &[(0.0, 1.0, 1.0), (0.503, 1.0, 1.0), (0.503, 3.0, 3.0), (1.0, 3.0, 3.0)]);
+    let out = stroke_pieces(&doc, &brush, &line(0.0, 0.0, 100.0, 0.0), &step);
+    // Between the even samples the outline changes at the step itself.
+    let (before, after) = (half_width(&out, 50.26, 50.299), half_width(&out, 50.301, 50.34));
+    assert!(near(before, 5.0, 0.1) && near(after, 15.0, 0.1), "{before} then {after}");
+
+    let (r, c) = (50.0, Point::new(50.0, 50.0));
+    let ring = shapes::ellipse(Rect::new(0.0, 0.0, 2.0 * r, 2.0 * r)).to_bezpath();
+    let mut st = following(stroke(1.0), &[(0.0, 1.0, 1.0), (0.25, 3.0, 3.0), (0.5, 1.0, 1.0), (1.0, 1.0, 1.0)]);
+    st.profile_start = 0.5;
+    let mut pts = vec![];
+    for n in &stroke_pieces(&doc, &brush, &ring, &st) {
+        all_points(n, &mut pts);
+    }
+    let ends: Vec<Point> = ring.elements().iter().filter_map(|el| if let kurbo::PathEl::CurveTo(_, _, p) = el { Some(*p) } else { None }).collect();
+    let [quarter, _, three_quarters, _] = ends[..] else { panic!("four quarter arcs: {ends:?}") };
+    let reach = |at: Point| {
+        let along = (at - c).normalize();
+        pts.iter().filter(|p| (**p - c).normalize().dot(along) > 0.9999).map(|p| p.distance(c) - r).fold(0.0, f64::max)
+    };
+    let (narrow, wide) = (reach(quarter), reach(three_quarters));
+    assert!(near(narrow, 5.0, 0.2) && near(wide, 15.0, 0.2), "the widest point is a quarter past the profile's start: {narrow}, {wide}");
 }

@@ -302,7 +302,7 @@ fn character(app: &VectorcraftApp, ctx: &Context) -> impl PartialEq + Send + Syn
         (ui.character_hide_options, ui.character_font_height, ui.snap_to_glyph_options, ui.view.snap_to_glyph),
         (prefs.show_east_asian_options, prefs.show_indic_options, prefs.glyph_snap, app.session.east_asian_type_unit()),
         crate::font_menu::picker_settings(app),
-        (ui.font_filters.clone(), crate::font_menu::recently_added_recheck(app)),
+        (ui.font_filters.clone(), crate::font_menu::recently_added_recheck(app), Arc::clone(app.font_library.current())),
         // With no type selected the panel shows the settings chosen for new type, which are no part of the document.
         (text_context(app, ctx), app.session.active().map(|st| st.new_type_attrs.clone())),
     )

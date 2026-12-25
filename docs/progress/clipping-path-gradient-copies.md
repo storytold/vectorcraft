@@ -1,0 +1,1 @@
+Exports draw the copies that a Transform effect makes of a compound clipping path as the canvas does: each copy fits a gradient fill or stroke to itself, and overlapping copies of a partly transparent fill or stroke both paint.
