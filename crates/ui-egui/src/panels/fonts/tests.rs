@@ -402,6 +402,33 @@ fn with_no_type_selected_apply_sets_the_font_of_the_next_type() {
     assert!(!app.ui.status.starts_with("New type starts in"), "{}", app.ui.status);
 }
 
+/// The panel's texts come from the app's catalogs.
+#[test]
+fn the_panel_is_drawn_in_the_interface_language() {
+    let folder = Folder::new("fonts-panel-language");
+    let mut app = VectorcraftApp::new(Session::new(), Services::default());
+    app.run("file.new", json!({})).unwrap();
+    app.run("window.panel", json!({"panel": FONTS_ID})).unwrap();
+    open_over(&mut app, store(&folder));
+    let shown = floated(app, FONTS_ID, "de", Place::Floating(PANEL_MIN_WIDTH), &["Sample Text"]);
+    assert!(!shown.rects("Sample Text").is_empty(), "the button's German name");
+    assert!(shown.nodes.iter().all(|(name, _)| name != "Sample Text"), "{:?}", shown.nodes);
+}
+
+/// "Script" is a writing system in the panel's filter and a class of cursive fonts in the font pickers, so the filter's
+/// translation is not shown for the class.
+#[test]
+fn the_script_filter_and_the_script_class_are_translated_apart() {
+    use craft::font_manager::{FontsBrowseWords, picker::FontPickerWords};
+    use craft::i18n::{WordSet as _, Words};
+    let words = Words::from_i18n(crate::i18n::shared(), crate::i18n::tests::lang("de"));
+    let filter = FontsBrowseWords::word("fontsBrowse.script").expect("the panel's filter");
+    let class = FontPickerWords::word("fontPicker.classScript").expect("the pickers' class");
+    assert_eq!(filter.english, class.english);
+    assert_ne!(words.get(filter), filter.english, "the filter has a German name");
+    assert_ne!(words.get(filter), words.get(class));
+}
+
 #[test]
 fn the_panel_fits_a_narrow_and_a_wide_dock() {
     let names = ["Search", "Filters", "Sample Text"];

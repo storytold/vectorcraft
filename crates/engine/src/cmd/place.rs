@@ -57,7 +57,6 @@ pub(super) mod text;
 pub(crate) use doc::PRLS_READ;
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use craft_geom::{Affine, Homography, Point, Rect, shapes};
@@ -885,8 +884,8 @@ pub fn pdf_preview_document(name: &str, bytes: &[u8], path: Option<&str>, page: 
     })
 }
 
-/// The bounds of what `nodes` draw, as an export measures art
-/// ([`vectorcraft_render::encode::drawn_bounds`]): hidden objects, guides and template layers
+/// The bounds of what `nodes` draw, with type measured by its layout box
+/// ([`vectorcraft_render::encode::drawn_layout_bounds`]): hidden objects, guides and template layers
 /// left out, symbol instances measured by their art in `symbols`, the boxes of a document without
 /// template sublayers ([`Document::without_template_sublayers`]).
 pub(crate) fn shown_bounds(symbols: &SymbolBoxes, nodes: &[Node]) -> Option<Rect> {
@@ -898,7 +897,7 @@ fn exported_bounds(symbols: &SymbolBoxes, n: Arc<Node>) -> Option<Rect> {
     let mut drawn = [n];
     Document::empty_template_sublayers(&mut drawn);
     let [n] = drawn;
-    vectorcraft_render::encode::drawn_bounds(symbols, &n)
+    vectorcraft_render::encode::drawn_layout_bounds(symbols, &n)
 }
 
 /// The placeable art of `layers` that lies on `board`: each object whose drawn bounds
@@ -1446,24 +1445,7 @@ fn layers_with_policies(
     nodes: &mut [Node],
     before: &mut Option<BeforePolicies>,
 ) -> Result<Vec<String>> {
-    let (mut made, mut notes) = (BTreeMap::new(), vec![]);
-    for n in nodes.iter() {
-        let mut images = vec![];
-        vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
-            if let NodeKind::Image(im) = &n.kind {
-                images.push(im);
-            }
-        });
-        for im in images {
-            let Some(blob) = src.images.get(&im.key).filter(|_| !made.contains_key(&im.key)) else { continue };
-            let ppi = fileio::ppi::resolution(&blob.bytes);
-            let layer = RasterImage { key: im.key.clone(), blob: blob.clone(), width: im.width, height: im.height, ppi, clip: None, note: None };
-            let (img, note) = policies.embedded(layer)?;
-            notes.extend(note.filter(|note| !notes.contains(note)));
-            made.insert(im.key.clone(), img);
-        }
-    }
-    made.retain(|key, img| *key != img.key);
+    let (made, notes) = policies.images_of(&*nodes, &src.images)?;
     if made.is_empty() {
         return Ok(notes);
     }

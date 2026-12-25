@@ -1283,6 +1283,7 @@ fn expand_live_with_transparent_image_patterns(
         }
         made.set(made.get() + size);
         g.id = *id;
+        vectorcraft_render::effects::settle_object_pieces(d, &mut g, super::flatten::in_clipping_path(d, *id));
         fresh_ids(d, &mut g);
         *d.node_mut(*id).ok_or(EngineError::NoNode(*id))? = g;
         count += 1;
