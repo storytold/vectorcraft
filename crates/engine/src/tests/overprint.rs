@@ -577,6 +577,7 @@ fn separations_preview_separates_3d_art_in_brush_art() {
         ("the art", Colorization::None),
         ("an instance", Colorization::None),
         ("an instance", Colorization::Tints),
+        ("a half stained instance", Colorization::Tints),
         ("an inline graphic", Colorization::Tints),
     ] {
         let mut d = spot_page();
@@ -585,7 +586,7 @@ fn separations_preview_separates_3d_art_in_brush_art() {
             block
         } else {
             d.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: "Block".into(), art: Arc::new(block) });
-            let kind = if what == "an instance" {
+            let kind = if what.ends_with("instance") {
                 NodeKind::SymbolInstance { symbol: "Block".into(), xf: Affine::IDENTITY }
             } else {
                 let style = CharStyle { size: 30.0, ..Default::default() };
@@ -593,7 +594,12 @@ fn separations_preview_separates_3d_art_in_brush_art() {
                 t.runs = vec![TextRun::inline(InlineArt::new("Block"), style)];
                 NodeKind::Text(Box::new(t))
             };
-            Node::new(d.alloc_id(), kind)
+            let mut n = Node::new(d.alloc_id(), kind);
+            if what.starts_with("a half stained") {
+                n.appearance = Appearance::basic(spot("Blue Ink"), Paint::None, 0.0).into();
+                n.appearance.fill_mut().unwrap().opacity = 0.5;
+            }
+            n
         };
         // An unpainted square gives the brush art its size.
         let size = square(&mut d, Paint::None, None);
@@ -614,7 +620,7 @@ fn separations_preview_keeps_the_ink_below_an_overprint_beside_a_3d_fill() {
     let mut d = spot_page();
     let magenta = || Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0));
     let mut n = square(&mut d, magenta(), None);
-    n.appearance = Appearance::basic(magenta(), magenta(), 20.0);
+    n.appearance = Appearance::basic(magenta(), magenta(), 20.0).into();
     n.appearance.fill_mut().unwrap().effects.push(Effect { id: "threeD.rotate".into(), params: json!({}), visible: true });
     n.appearance.stroke_mut().unwrap().overprint = true;
     n.opacity = 0.5;
@@ -635,7 +641,7 @@ fn separations_preview_keeps_the_ink_below_an_overprint_beside_a_3d_fill() {
 fn separations_preview_separates_the_paint_beside_a_clipping_paths_3d_fill() {
     let mut d = spot_page();
     let mut clip = square(&mut d, spot("Red Ink"), None);
-    clip.appearance = Appearance::basic(spot("Red Ink"), spot("Red Ink"), 6.0);
+    clip.appearance = Appearance::basic(spot("Red Ink"), spot("Red Ink"), 6.0).into();
     clip.appearance.fill_mut().unwrap().effects.push(Effect { id: "threeD.extrude".into(), params: json!({}), visible: true });
     let member = square(&mut d, Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)), None);
     let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member)], clip: true });
@@ -644,4 +650,28 @@ fn separations_preview_separates_the_paint_beside_a_clipping_paths_3d_fill() {
     let at = 50 * 100 + 30;
     assert_eq!((plate(&d, "Red Ink")[at], plate(&d, "Black")[at]), (0, 255), "the stroke is full Red Ink");
     assert!(plate(&d, "Blue Ink").iter().all(|v| *v == 255), "the unused ink is blank");
+}
+
+/// The frame of area type that clips a group shows full ink on its plate when its fill has a 3D
+/// effect, as the same frame does as a path.
+#[test]
+fn separations_preview_separates_the_3d_frame_of_clipping_type_once() {
+    use vectorcraft_doc::{CharStyle, TextKind, TextObject};
+
+    let magenta = Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0));
+    let mut d = spot_page();
+    let mut frame = square(&mut d, magenta, None);
+    frame.appearance.fill_mut().unwrap().effects.push(Effect { id: "threeD.rotate".into(), params: json!({}), visible: true });
+    let NodeKind::Path { path, .. } = &frame.kind else { panic!("square makes a path") };
+    let mut t = TextObject::point(craft_geom::Point::new(30.0, 65.0), "", CharStyle::default());
+    t.kind = TextKind::Area { frame: path.clone() };
+    t.type_path_paint = Some(Box::new(Appearance::clone(&frame.appearance)));
+    let clip = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip)], clip: true });
+    let as_path = plate(&page_with(d.clone(), frame), "Magenta");
+    let as_type = plate(&page_with(d, group), "Magenta");
+    // At the center of the frame.
+    let at = 50 * 100 + 45;
+    assert!(as_path[at] < 200, "the frame is drawn: {}", as_path[at]);
+    assert_eq!(as_type[at], as_path[at]);
 }

@@ -1159,15 +1159,22 @@ impl Renderer {
             }
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
                 let (mut background, mut fill, mut stroke) = children.first().map(|clip| self.clip_paint_of(clip)).unwrap_or_default();
-                // The parts of a clipping path in its own colors: those without a 3D effect of
-                // their own separate here.
-                if let Some(clip) = children.first()
-                    && self.separates_art(f, clip, true)
-                {
-                    for part in [&mut background, &mut fill, &mut stroke].into_iter().flatten() {
-                        if let Some(made) = self.separated_arts(f, f.doc, std::slice::from_ref(part), true).0.pop() {
-                            *part = made;
+                if let Some(clip) = children.first() {
+                    if self.separates_art(f, clip, true) {
+                        // The parts of a clipping path in its own colors: those without a 3D
+                        // effect of their own separate here.
+                        for part in [&mut background, &mut fill, &mut stroke].into_iter().flatten() {
+                            if let Some(made) = self.separated_arts(f, f.doc, std::slice::from_ref(part), true).0.pop() {
+                                *part = made;
+                            }
                         }
+                    } else if let Some(part) = &mut background
+                        && self.separates_art(f, part, true)
+                        && let Some(source) = f.unseparated_node(clip.id).and_then(|source| source.clip_paint().background)
+                    {
+                        // A type path with a 3D effect that type clips with: its art separates once
+                        // it is made, so it is made in the type path's own colors.
+                        *part = Arc::new(source);
                     }
                 }
                 let mut shared = self.shared_masks_of(ctx, f, [&background, &fill, &stroke].into_iter().flatten());
@@ -1305,10 +1312,12 @@ impl Renderer {
     }
 
     /// Whether `n` is a symbol instance in brush art in its stroke's color ([`Self::stroke_colored`])
-    /// that draws its symbol's art in the document's colors: it has no fill, which would stain that
-    /// art with the stroke's color.
+    /// that draws its symbol's art in the document's colors, or partly in them: it has no opaque
+    /// fill, which would stain that art with the stroke's color alone.
     fn leaves_stroke_color(&self, n: &Node) -> bool {
-        self.stroke_colored && matches!(n.kind, NodeKind::SymbolInstance { .. }) && vectorcraft_doc::symbol_overrides::stain(n).is_none()
+        self.stroke_colored
+            && matches!(n.kind, NodeKind::SymbolInstance { .. })
+            && vectorcraft_doc::symbol_overrides::stain(n).is_none_or(|(_, amount)| amount < 1.0)
     }
 
     /// Whether frame `f` of Separations Preview draws 3D art of the symbol named `symbol` that the

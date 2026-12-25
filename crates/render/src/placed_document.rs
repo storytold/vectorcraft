@@ -1080,7 +1080,10 @@ impl Renderer {
         let _inside = Inside::enter();
         // Its art follows this document's Show Images in Outline Mode, not the file's.
         let host = self.host_outline_images.replace(self.shows_outline_images(f));
+        // The stroke of brush art that shows the file does not color its art.
+        let stroke_colored = std::mem::take(&mut self.stroke_colored);
         self.draw_arc(ctx, &inner, art);
+        self.stroke_colored = stroke_colored;
         self.host_outline_images = host;
     }
 

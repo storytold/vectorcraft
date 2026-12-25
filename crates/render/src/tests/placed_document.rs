@@ -478,6 +478,37 @@ fn separations_preview_uses_the_placed_documents_separated_art() {
     assert!(r < 100 && g < 100 && b < 100, "the art marks the Black plate: {r}, {g}, {b}");
 }
 
+/// Separations Preview separates the 3D art of a placed document that the art of a colorized brush
+/// shows.
+#[test]
+fn separations_preview_separates_the_3d_art_of_a_placed_document_in_brush_art() {
+    use vectorcraft_brush::{Brush, BrushKind, Colorization, Scatter};
+
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_loader(gated_blue_page);
+    let key = "separations-brush-extrude";
+    let mut d = Document::new(100.0, 100.0);
+    let paint = Paint::solid(Color::cmyk(0.0, 0.9, 0.8, 0.0));
+    d.swatches.push(vectorcraft_color::Swatch { name: "Red Ink".into(), paint, global: true, spot: true });
+    d.images.insert(key.into(), ImageBlob::new("application/json", b"extrude-low separations brush".to_vec()));
+    let art = placed_node(d.alloc_id().0, key, 40.0, 20.0, Affine::translate((-20.0, -10.0)));
+    let kind = BrushKind::Scatter(Scatter { art, colorization: Colorization::Tints, ..Default::default() });
+    vectorcraft_brush::store(&mut d, &[Brush { name: "Cards".into(), kind }]);
+    let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    appearance.stroke_mut().unwrap().brush = Some("Cards".into());
+    let n = Node::path(d.alloc_id(), shapes::line((20.0, 50.0).into(), (80.0, 50.0).into()), appearance);
+    d.insert(Some(d.layers[0].id), 0, n).unwrap();
+    let inked = |plates: &[&str]| {
+        let separations = Some(plates.iter().map(|p| p.to_string()).collect());
+        let proof = proof::ProofSetup { separations, ..Default::default() };
+        let opts = RenderOptions { background: Some([255; 4]), proof: Some(proof), progressive_placed: false, ..Default::default() };
+        let img = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts);
+        (0..100 * 100).filter(|i| img.pixel(i % 100, i / 100)[0] < 250).count()
+    };
+    assert!(inked(&["Cyan", "Magenta"]) > 100, "the file's art is drawn");
+    assert_eq!(inked(&["Red Ink"]), 0, "the unused ink is blank");
+}
+
 /// Two vector placements of one document filter its effect at their own device pixel phases.
 #[test]
 fn placed_vector_art_filters_kept_rasters_at_each_placements_pixel_phase() {

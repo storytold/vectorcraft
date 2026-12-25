@@ -292,9 +292,9 @@ pub struct Renderer {
     made_again: bool,
     /// Whether brush art in its stroke's color is being drawn ([`Self::draw_brush`]). Separations
     /// Preview has separated that color, so the art's 3D effects are not separated again
-    /// ([`Self::separates_art`]). The art of a symbol that the brush art shows keeps the document's
-    /// colors, unless the instance's fill stains it ([`Self::leaves_stroke_color`]), so this is off
-    /// while it is drawn.
+    /// ([`Self::separates_art`]). The art of a symbol or a placed file that the brush art shows
+    /// keeps its own colors, unless the instance's opaque fill stains it
+    /// ([`Self::leaves_stroke_color`]), so this is off while it is drawn.
     stroke_colored: bool,
     /// The node `draw_shape_fx` may cache the live-effect geometry of (the one `draw_arc` is drawing).
     /// In Outline view its path comes from `geom` too ([`Self::outline_path`]), and
