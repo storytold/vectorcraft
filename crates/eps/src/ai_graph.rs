@@ -16,13 +16,14 @@ use std::fmt::Write;
 
 use craft_geom::{Affine, Rect};
 use kurbo::{PathSeg, Point};
-use vectorcraft_color::{BlendMode, Paint};
+use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, DEFAULT_FILLED_LINE_WIDTH, FILLED_LINE_OUTLINE_WIDTH, GraphKind, GraphSpec, LabelStyles, MAX_GRAPH_CATEGORIES,
-    MAX_GRAPH_SERIES, MIN_FILLED_LINE_WIDTH, Node, NodeId, NodeKind, PiePosition, PieSort, SeriesStrokeStyle, TickLength, ValueAxisSide,
+    Appearance, AppearanceItem, ColorMode, DEFAULT_FILLED_LINE_WIDTH, FILLED_LINE_OUTLINE_WIDTH, GraphKind, GraphSpec, LabelStyles,
+    MAX_GRAPH_CATEGORIES, MAX_GRAPH_SERIES, MIN_FILLED_LINE_WIDTH, Node, NodeId, NodeKind, PiePosition, PieSort, SeriesPaint, SeriesStrokeStyle,
+    TickLength, ValueAxisSide,
 };
 
-use crate::ai_ops::plain_stroke;
+use crate::ai_ops::{in_mode, plain_stroke};
 use crate::ps;
 
 /// Most cells of a graph's table, its label row and column included.
@@ -48,6 +49,9 @@ const CELLS_PER_RECORD: usize = 15;
 
 /// Widest `lineShapeWidth` the records give, in points (appendix A, `Gy`).
 const MAX_LINE_WIDTH: f64 = 100.0;
+
+/// The most a rich black shows of a display channel, uncalibrated ([`outlines_band`]).
+const RICH_BLACK: f32 = 0.05;
 
 /// A graph's records: what goes before its group (`%_Gs` to `%_GC`), and the `Go` line that follows
 /// each series' group, by the group's id. `%_GS` follows the group.
@@ -391,9 +395,25 @@ pub(crate) fn band_outline(stroke: Option<&Line>) -> bool {
     stroke.is_some_and(|(paint, width, _)| outlines_band(paint, *width))
 }
 
-/// Whether `paint` at weight `width` is the outline of a band ([`band_outline`]).
+/// Whether `paint` at weight `width` is the outline of a band ([`band_outline`]): black, or a rich
+/// black (all four inks, showing at most [`RICH_BLACK`] of a channel), the CMYK equivalent of black
+/// that the editing data of a CMYK document holds ([`crate::ai_ops::in_mode`]).
 fn outlines_band(paint: &Paint, width: f64) -> bool {
-    width == FILLED_LINE_OUTLINE_WIDTH && paint.color().is_some_and(|c| c.to_rgb_uncalibrated() == [0.0; 3])
+    let black = |c: &Color| {
+        let shown = c.to_rgb_uncalibrated();
+        let rich = matches!(c, Color::Cmyk { c, m, y, .. } if c.min(*m).min(*y) > 0.0);
+        shown == [0.0; 3] || (rich && shown.iter().all(|v| *v <= RICH_BLACK))
+    };
+    width == FILLED_LINE_OUTLINE_WIDTH && paint.color().is_some_and(|c| black(&c))
+}
+
+/// Whether the reader tells the bands of graph `g` from its series' strokes where their colors are
+/// written for a CMYK document ([`in_mode`]): without filled lines there are none; with them, the
+/// black outline is still one of a band ([`band_outline`]), and no series' stroke is one.
+pub(crate) fn bands_kept_in_cmyk(g: &GraphSpec) -> bool {
+    let band = |c: Color, width: f64| outlines_band(&Paint::solid(in_mode(c, ColorMode::Cmyk)), width);
+    let series = |p: &SeriesPaint| p.stroke.as_ref().and_then(Paint::color).zip(p.stroke_width).is_some_and(|(c, w)| band(c, w));
+    g.kind != GraphKind::Line || !g.filled_lines || (band(Color::BLACK, FILLED_LINE_OUTLINE_WIDTH) && !g.series_paints.iter().any(series))
 }
 
 /// Whether `stroke` has dashes. The graph draws a band's outline ([`band_outline`]) without them.

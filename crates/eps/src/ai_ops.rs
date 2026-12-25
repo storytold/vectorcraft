@@ -5,7 +5,7 @@
 
 use craft_geom::{Affine, Anchor, AnchorKind, PathData, Point, Shape, SubPath};
 use vectorcraft_color::{Color, Gradient};
-use vectorcraft_doc::{LAYER_COLORS, LayerColor, LineCap, LineJoin, StrokeLayer};
+use vectorcraft_doc::{ColorMode, LAYER_COLORS, LayerColor, LineCap, LineJoin, StrokeLayer};
 
 use crate::ps;
 
@@ -119,6 +119,22 @@ pub(crate) fn rgb_values(color: Color) -> [f32; 3] {
         Color::Rgb { r, g, b } => [r, g, b].map(unit),
         c => vectorcraft_color::cms::active().srgb_to_rgb(c.to_rgb()).map(unit),
     }
+}
+
+/// `color` in the color model of a document in color mode `mode`, as the editing data writes a color
+/// that names no swatch: in a CMYK document an RGB or Lab color is its CMYK equivalent through the
+/// color settings, as a reader reads it back (an RGB color's from its values as written, a Lab
+/// color's from its Lab values). Gray and CMYK colors, and every color of an RGB document, are
+/// unchanged.
+pub(crate) fn in_mode(color: Color, mode: ColorMode) -> Color {
+    let source = match color {
+        Color::Rgb { .. } if mode == ColorMode::Cmyk => as_written(color),
+        Color::Lab { .. } if mode == ColorMode::Cmyk => color,
+        c => return c,
+    };
+    let cms = vectorcraft_color::cms::active();
+    let [c, m, y, k] = cms.to_cmyk(&source, cms.settings().intent).map(|v| ps::written(f64::from(unit(v))) as f32);
+    Color::cmyk(c, m, y, k)
 }
 
 /// The average color of a gradient's stops: the average of their display RGB, as an RGB color in

@@ -26,9 +26,9 @@ use kurbo::{ParamCurveArclen, PathSeg};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::text::MAX_AKI;
 use vectorcraft_doc::{
-    AreaOptions, Burasagari, CharPosition, CharStyle, DocSetup, Document, FirstBaseline, HyphenationOptions, JustificationOptions, Justify, Kinsoku,
-    KinsokuShoriType, LineCap, LineJoin, Mojikumi, Node, NodeId, NodeKind, ParaDirection, ParaStyle, PathAlign, PathEffect, ScriptMetrics, TabAlign,
-    TabStop, TextKind, TextObject, TextRun, VerticalAlign,
+    AreaOptions, Burasagari, CharPosition, CharStyle, ColorMode, DocSetup, Document, FirstBaseline, HyphenationOptions, JustificationOptions,
+    Justify, Kinsoku, KinsokuShoriType, LineCap, LineJoin, Mojikumi, Node, NodeId, NodeKind, ParaDirection, ParaStyle, PathAlign, PathEffect,
+    ScriptMetrics, TabAlign, TabStop, TextKind, TextObject, TextRun, VerticalAlign,
 };
 
 use crate::{ai_ops, ps};
@@ -1410,6 +1410,9 @@ pub(in crate::ai_editing) struct TextDoc {
     /// paint, the color with its swatch or the pattern, which key 5 of a run's paint names), `None`
     /// for a color whose link the editing data can't hold ([`super::Writer::link_type_paints`]).
     links: HashMap<LinkKey, Option<String>>,
+    /// The document's color mode, whose color model type's colors are written in
+    /// ([`ai_ops::in_mode`]).
+    color_mode: ColorMode,
     /// The Superscript, Subscript and Small Caps proportions the text settings hold (keys 3 to 7),
     /// which type is read back at.
     scripts: Scripts,
@@ -1442,9 +1445,9 @@ impl Default for Scripts {
 }
 
 impl TextDoc {
-    /// The text document of a document whose Document Setup is `setup`, on a canvas of its own size.
-    pub(in crate::ai_editing) fn for_setup(setup: &DocSetup) -> Self {
-        TextDoc { scripts: Scripts::of(setup), canvas_scale: 1.0, ..TextDoc::default() }
+    /// The text document of `doc`, on a canvas of its own size.
+    pub(in crate::ai_editing) fn for_document(doc: &Document) -> Self {
+        TextDoc { color_mode: doc.color_mode, scripts: Scripts::of(&doc.setup), canvas_scale: 1.0, ..TextDoc::default() }
     }
 
     /// Write type in the paragraph styles of `doc`, on a canvas where a point is `canvas_scale`
@@ -1636,10 +1639,10 @@ impl TextDoc {
         // A color linked to a swatch and a pattern name the art style that holds them, the fill's
         // for a stroke too (the reader's `Texts::with_paints`).
         if let Some(c) = &fill {
-            d.push((53, paint(c, self.link(&st.fill))));
+            d.push((53, paint(&ai_ops::in_mode(*c, self.color_mode), self.link(&st.fill))));
         }
         if let Some(c) = &stroke {
-            d.push((54, paint(c, self.link(&st.stroke))));
+            d.push((54, paint(&ai_ops::in_mode(*c, self.color_mode), self.link(&st.stroke))));
         }
         d.extend([(56, V::Bool(fill.is_some())), (57, V::Bool(stroke.is_some()))]);
         if stroke.is_some() {

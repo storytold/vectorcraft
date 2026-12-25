@@ -14261,6 +14261,106 @@ fn every_effect_setting_written_on_an_object_is_read_back() {
     assert!(matches!(&spot.appearance.fill().unwrap().paint, Paint::Solid { swatch: Some(s), .. } if s == "Ink"), "{spot:?}");
 }
 
+/// In a CMYK document the RGB color of a shadow or glow, and the RGB and Lab colors of fills,
+/// strokes, gradient stops, meshes and type, are written as their CMYK equivalents (#14607), and the
+/// effects stay live. In an RGB document they are written in RGB.
+#[test]
+fn a_cmyk_documents_rgb_colors_and_effect_colors_are_written_in_cmyk() {
+    use serde_json::json;
+    use vectorcraft_doc::{ColorMode, TextObject};
+
+    let (slate, moss) = (Color::rgb(0.2, 0.25, 0.33), Color::lab(45.0, -25.0, 15.0));
+    let mut doc = Document::new(400.0, 100.0);
+    let effects = [
+        fx("stylize.dropShadow", json!({"color": "#334155"})),
+        fx("stylize.innerGlow", json!({"color": "#ffffbe"})),
+        fx("stylize.outerGlow", json!({"color": "#4080ff"})),
+        // Its color is the default one.
+        fx("stylize.dropShadow", json!({})),
+    ];
+    for (i, effect) in effects.iter().enumerate() {
+        let x = 10.0 + 40.0 * i as f64;
+        let n = styled_rect(&mut doc, &format!("Styled {i}"), Rect::new(x, 10.0, x + 30.0, 40.0), solid(GOLD), solid(BRAND), vec![effect.clone()]);
+        put(&mut doc, n);
+    }
+    let n = styled_rect(&mut doc, "Plain", Rect::new(10.0, 50.0, 40.0, 80.0), solid(slate), solid(moss), vec![drop_shadow()]);
+    put(&mut doc, n);
+    let paint = gradient_paint(ramp(GradientKind::Linear, &[(0.0, slate, 1.0, 0.5), (1.0, moss, 1.0, 0.5)]), None, None);
+    let n = painted(&mut doc, shapes::rectangle(Rect::new(50.0, 50.0, 80.0, 80.0)), vec![AppearanceItem::Fill(FillLayer::new(paint))]);
+    put(&mut doc, n);
+    let n = mesh_node(&mut doc, grid_mesh(Rect::new(90.0, 50.0, 120.0, 80.0), 1, 1, |_, _| slate));
+    put(&mut doc, n);
+    let n = text_node(&mut doc, TextObject::point(craft_geom::Point::new(130.0, 70.0), "Type", style(14.0, slate)));
+    put(&mut doc, n);
+
+    let rgb = program(&doc);
+    assert!(rgb.contains(" Xa\n") && rgb.contains(" XA\n") && rgb.contains("/DeviceRGB /CS X#"), "{rgb}");
+    doc.color_mode = ColorMode::Cmyk;
+    let cmyk = program(&doc);
+    assert!(!cmyk.contains(" Xa\n") && !cmyk.contains(" XA\n") && !cmyk.contains("/DeviceRGB /CS X#"), "{cmyk}");
+
+    let back = read_back(&doc);
+    let art = back.layers[0].children().unwrap();
+    assert_eq!(art.len(), 8);
+    let is_cmyk = |c: Color, what: &str| assert!(matches!(c, Color::Cmyk { .. }), "{what}: {c:?}");
+    for (n, effect) in art.iter().zip(&effects) {
+        let [read] = &n.appearance.effects[..] else { panic!("one live effect: {n:?}") };
+        assert_eq!(read.id, effect.id);
+        is_cmyk(vectorcraft_effects::color_param(&read.params, Color::WHITE), &effect.id);
+    }
+    assert_eq!(art[4].appearance.effects.len(), 1, "{:?}", art[4]);
+    for paint in art[4].appearance.items.iter().map(AppearanceItem::paint) {
+        is_cmyk(paint.color().unwrap(), "a fill or stroke");
+    }
+    let Paint::Gradient(g) = art[5].appearance.fill_paint() else { panic!("{:?}", art[5]) };
+    assert_eq!(g.gradient.stops.len(), 2);
+    g.gradient.stops.iter().for_each(|s| is_cmyk(s.color, "a stop"));
+    mesh_of(&art[6]).points.iter().for_each(|p| is_cmyk(p.color, "a mesh point"));
+    let NodeKind::Text(t) = &art[7].kind else { panic!("{:?}", art[7]) };
+    assert!(!t.runs.is_empty());
+    t.runs.iter().for_each(|r| is_cmyk(r.style.fill.color().unwrap(), "type"));
+}
+
+/// Live art of RGB colors in a CMYK document stays live where its written CMYK colors draw it as it
+/// is (#14607): a blend between close colors, a graph with filled lines, whose bands have a black
+/// outline, and a mesh of close colors. A blend and a mesh from red to blue mix to other colors in
+/// CMYK, so they are written as they are drawn, with the warnings.
+#[test]
+fn a_cmyk_documents_live_art_of_rgb_colors_stays_live_where_it_draws_the_same() {
+    use crate::ai_graph::sample;
+    use vectorcraft_doc::{ColorMode, GraphKind};
+
+    let (red, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+    let (slate, near) = (Color::rgb(0.2, 0.25, 0.33), Color::rgb(0.21, 0.26, 0.34));
+    for (from, to, live) in [(slate, near, true), (red, blue, false)] {
+        let mut doc = Document::new(400.0, 400.0);
+        let keys = vec![key_square(&mut doc, 20.0, 20.0, 20.0, from), key_square(&mut doc, 120.0, 20.0, 20.0, to)];
+        let blend = blend_of(&mut doc, keys, BlendSpec { spacing: BlendSpacing::Steps(3), ..BlendSpec::default() });
+        put(&mut doc, blend);
+        let mesh = grid_mesh(Rect::new(20.0, 50.0, 120.0, 150.0), 1, 1, |_, c| if c == 0 { from } else { to });
+        let mesh = mesh_node(&mut doc, mesh);
+        put(&mut doc, mesh);
+        for (mode, live) in [(ColorMode::Rgb, true), (ColorMode::Cmyk, live)] {
+            doc.color_mode = mode;
+            let out = export_ai_editing(&doc, &opts()).unwrap();
+            let warned = |text: &str| out.warnings.iter().any(|w| w == text);
+            let back = read_back(&doc);
+            assert_eq!((!warned(writer::BLENDS), blends_in(&back).len() == 1), (live, live), "blend from {from:?} in {mode:?}: {:?}", out.warnings);
+            assert_eq!((!warned(writer::MESHES), holds_a_mesh(&back)), (live, live), "mesh from {from:?} in {mode:?}: {:?}", out.warnings);
+        }
+    }
+
+    let mut spec = sample::spec(GraphKind::Line);
+    spec.filled_lines = true;
+    let mut doc = sample::document(spec);
+    doc.color_mode = ColorMode::Cmyk;
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::GRAPHS), "{:?}", out.warnings);
+    let graphs = sample::graphs(&read_back(&doc));
+    assert_eq!(graphs.len(), 1);
+    assert!(sample::same(&sample::graphs(&doc)[0].0, &graphs[0].0));
+}
+
 /// A drawn look's strokes warn only where its art style leaves them out: a path with a drop shadow and
 /// a stroke with a width profile is written with a style that holds the profile, and doesn't warn;
 /// a group with a drop shadow whose member has a stroke inside the path still warns.
