@@ -1936,11 +1936,12 @@ fn rectangle_tool() -> (VectorcraftApp, egui::Context, craft::behavior::CanvasVi
     (app, ctx, xf)
 }
 
-/// The bounds of the paths in the active document.
+/// The bounds of the paths in the active document. Each of them has to have a fill or a stroke that draws.
 fn drawn_paths(app: &VectorcraftApp) -> Vec<Rect> {
     let mut found = vec![];
     app.session.active().unwrap().doc.walk(|n| {
         if n.path_data().is_some() {
+            assert!(n.appearance.has_drawn_fill() || n.appearance.has_drawn_stroke(), "a path draws nothing: {:?}", n.geometric_bounds());
             found.extend(n.geometric_bounds());
         }
     });

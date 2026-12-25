@@ -1415,7 +1415,12 @@ fn placing_a_symbol_that_holds_itself_stops() {
     );
     let out = bake_document_placing_symbols(&d, true, ALL).unwrap();
     let mut lefts = vec![];
-    out.node(NodeId(900)).unwrap().walk(&mut |n| lefts.extend(n.path_data().and_then(|p| p.bounds()).map(|b| b.x0)));
+    out.node(NodeId(900)).unwrap().walk(&mut |n| {
+        if let Some(b) = n.path_data().and_then(|p| p.bounds()) {
+            assert!(n.appearance.has_drawn_fill() || n.appearance.has_drawn_stroke(), "every placed square draws: {b:?}");
+            lefts.push(b.x0);
+        }
+    });
     assert!(lefts.len() > 1 && lefts.iter().all(|x| (x - 110.0).abs() < 1e-6), "{lefts:?}");
     let mut depth = 0;
     let mut n = out.node(NodeId(900)).unwrap();
