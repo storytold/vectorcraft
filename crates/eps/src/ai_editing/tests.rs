@@ -25103,7 +25103,9 @@ fn framed_type(on_path: bool, by: (f64, f64), c: Color) -> vectorcraft_doc::Text
 
 /// Pairs of keys with type: point type of another size, place and color; the same point type at
 /// twice the scale; area type and type on a path moved; indented area type, both at twice the scale;
-/// point type and a square; and type in a group beside a square.
+/// point type and a square without paint; and type in a group beside a square. The steps between type and
+/// a square with a fill have that fill over their characters, which the text document can't hold
+/// ([`a_blend_of_type_written_as_its_steps_leaves_no_story_of_its_keys`]).
 fn type_key_pairs(doc: &mut Document) -> Vec<(&'static str, Vec<Arc<Node>>)> {
     let (red, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
     let point = |x: f64, y: f64, size: f64, c: Color| vectorcraft_doc::TextObject::point(craft_geom::Point::new(x, y), "Word", style(size, c));
@@ -25121,13 +25123,15 @@ fn type_key_pairs(doc: &mut Document) -> Vec<(&'static str, Vec<Arc<Node>>)> {
         type_key(doc, t)
     });
     let scaled = scaled.to_vec();
+    let square = shapes::rectangle(Rect::new(200.0, 100.0, 220.0, 120.0));
+    let unpainted = Arc::new(Node::path(doc.alloc_id(), square, Appearance::basic(Paint::None, Paint::None, 0.0)));
     vec![
         ("point type", vec![type_key(doc, point(20.0, 60.0, 24.0, red)), type_key(doc, point(200.0, 120.0, 36.0, blue))]),
         ("scaled point type", vec![type_key(doc, point(20.0, 60.0, 12.0, red)), type_key(doc, larger)]),
         ("area type", vec![type_key(doc, framed_type(false, (0.0, 0.0), red)), type_key(doc, framed_type(false, (160.0, 80.0), blue))]),
         ("scaled area type", scaled),
         ("type on a path", vec![type_key(doc, framed_type(true, (0.0, 0.0), red)), type_key(doc, framed_type(true, (160.0, 80.0), blue))]),
-        ("point type and a square", vec![type_key(doc, point(20.0, 60.0, 24.0, red)), key_square(doc, 200.0, 100.0, 20.0, blue)]),
+        ("point type and an unpainted square", vec![type_key(doc, point(20.0, 60.0, 24.0, red)), unpainted]),
         ("groups with type", groups),
     ]
 }
@@ -25176,23 +25180,32 @@ fn blends_of_type_are_read_back_live() {
 }
 
 /// A blend whose key or step can't be type in the editing data is written as its steps and leaves
-/// no story behind: area type blended to a square, whose steps are the area type stretched, which
-/// the text document can't hold.
+/// no story behind: point type and area type blended to a blue square. A fill blended with no fill is
+/// kept at every step, so the step nearer the type has the square's fill over its characters, and
+/// the text document holds no type with a fill of its own.
 #[test]
 fn a_blend_of_type_written_as_its_steps_leaves_no_story_of_its_keys() {
-    let mut doc = Document::new(400.0, 200.0);
-    let layer = doc.layers[0].id;
     let (red, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
-    let keys = vec![type_key(&mut doc, framed_type(false, (0.0, 0.0), red)), key_square(&mut doc, 200.0, 100.0, 20.0, blue)];
-    let blend = blend_of(&mut doc, keys, BlendSpec { spacing: BlendSpacing::Steps(3), ..BlendSpec::default() });
-    doc.insert(Some(layer), usize::MAX, blend).unwrap();
-    let out = export_ai_editing(&doc, &opts()).unwrap();
-    assert!(out.warnings.iter().any(|w| w == writer::BLENDS), "{:?}", out.warnings);
-    let text = program(&doc);
-    assert!(!text.contains("ShapeBlendPathType"), "{text}");
-    // The first step alone is type as the text document holds it: one story, the first.
-    let stories: Vec<&str> = text.lines().filter(|l| l.ends_with("/StoryIndex ,")).collect();
-    assert_eq!(stories, ["0 /StoryIndex ,"], "{text}");
+    let point = vectorcraft_doc::TextObject::point(craft_geom::Point::new(20.0, 60.0), "Word", style(24.0, red));
+    for (what, key) in [("point type", point), ("area type", framed_type(false, (0.0, 0.0), red))] {
+        let mut doc = Document::new(400.0, 200.0);
+        let layer = doc.layers[0].id;
+        let keys = vec![type_key(&mut doc, key), key_square(&mut doc, 200.0, 100.0, 20.0, blue)];
+        let blend = blend_of(&mut doc, keys, BlendSpec { spacing: BlendSpacing::Steps(3), ..BlendSpec::default() });
+        let NodeKind::Blend { children, spec } = &blend.kind else { panic!("{what}: a blend") };
+        let laid = vectorcraft_doc::blend::blend_expand(children, spec);
+        let typed: Vec<Option<Paint>> =
+            laid.iter().filter(|n| matches!(n.kind, NodeKind::Text(_))).map(|n| n.appearance.fill().map(|f| f.paint.clone())).collect();
+        assert_eq!(typed, [None, Some(solid(blue))], "{what}: the fills of the key and of the step nearer it");
+        doc.insert(Some(layer), usize::MAX, blend).unwrap();
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(out.warnings.iter().any(|w| w == writer::BLENDS), "{what}: {:?}", out.warnings);
+        let text = program(&doc);
+        assert!(!text.contains("ShapeBlendPathType"), "{what}: {text}");
+        // The key alone is type as the text document holds it: one story, the first.
+        let stories: Vec<&str> = text.lines().filter(|l| l.ends_with("/StoryIndex ,")).collect();
+        assert_eq!(stories, ["0 /StoryIndex ,"], "{what}: {text}");
+    }
 }
 
 /// A blend of type in a graph written with its records is written as its steps, with the warning: the
