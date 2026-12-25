@@ -1588,6 +1588,12 @@ impl AppearanceSkip {
         self.other.contains(id) || self.sampled.contains(id)
     }
 
+    /// Does `n` stay as it is? A sampled symbol does while it is an instance: the art that a group's
+    /// effects make of it has its id, and expands.
+    fn keeps(&self, n: &Node) -> bool {
+        self.other.contains(&n.id) || matches!(n.kind, NodeKind::SymbolInstance { .. }) && self.sampled.contains(&n.id)
+    }
+
     fn copied(&mut self, old: NodeId, new: NodeId) {
         if self.sampled.contains(&old) {
             self.sampled.insert(new);
@@ -2129,10 +2135,10 @@ fn expanded_node(
         skip.clip_reservations.insert(id, (images, pixels));
         return result;
     }
-    if skip.contains(&id) && skip.clip_trial {
+    if skip.keeps(&n) && skip.clip_trial {
         skip.clip_trial_remaining.insert(id, (raster.images, raster.pixels));
     }
-    if skip.contains(&id) || !expandable(&n) {
+    if skip.keeps(&n) || !expandable(&n) {
         return None;
     }
     let Some(parts) = raster.try_complete(|_| separate_expandable_parts(&n, skip)) else {
