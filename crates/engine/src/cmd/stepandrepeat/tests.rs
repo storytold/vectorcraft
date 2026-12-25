@@ -2808,6 +2808,47 @@ fn cut_bridges_skip_pattern_tiles_that_round_to_zero_opacity() {
     }
 }
 
+/// A pattern nested too deep for its tiles draws one color of its art, or nothing where its art
+/// paints nothing (as a clear stroke that names a brush the document lacks), where SVG export writes
+/// the color's opacity as 0, and where no transform undoes its placement.
+#[test]
+fn cut_bridges_skip_an_unpainted_pattern_nested_too_deep() {
+    use vectorcraft_color::{GradientKind, GradientPaint, GradientStop};
+
+    let lower = Paint::solid(Color::gray(0.6));
+    let fill = |paint: Paint| vec![AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(paint))];
+    let black = fill(Paint::solid(Color::BLACK));
+    let clear = [0.0, 1.0].map(|offset| GradientStop { opacity: 0.0, ..GradientStop::new(offset, Color::BLACK) });
+    let clear = Paint::Gradient(Box::new(GradientPaint::new(vectorcraft_color::Gradient::new(GradientKind::Linear, clear.to_vec()))));
+    let mut unbrushed = vectorcraft_doc::StrokeLayer::new(clear, 1.0);
+    unbrushed.brush = Some("Missing".into());
+    for (deepest, opacity, first) in [
+        (fill(Paint::None), 1.0, Affine::IDENTITY),
+        (vec![AppearanceItem::Stroke(unbrushed)], 1.0, Affine::IDENTITY),
+        (black.clone(), 0.0004, Affine::IDENTITY),
+        (black, 1.0, Affine::scale(0.0)),
+    ] {
+        let (mut s, cut) = setup();
+        let cut = NodeId(cut);
+        s.edit("Fill with five patterns inside one another", |doc, _| {
+            let pattern = |level: u32, xf: Affine| Paint::Pattern { pattern: level.to_string(), xf };
+            for level in 1..=5 {
+                let mut tile = doc.node(cut).unwrap().clone();
+                tile.appearance.items = if level < 5 { fill(pattern(level + 1, Affine::IDENTITY)) } else { deepest.clone() };
+                tile.opacity = if level < 5 { 1.0 } else { opacity };
+                let tile = doc.reid(&tile);
+                doc.patterns.push(vectorcraft_doc::PatternDef::new(&level.to_string(), vec![Arc::new(tile)]));
+            }
+            doc.node_mut(cut).unwrap().appearance.items = [fill(lower.clone()), fill(pattern(1, first))].concat();
+            Ok(())
+        })
+        .unwrap();
+        s.execute(CMD, &json!({"bridges": {"count": 4, "width": 2.25}})).unwrap();
+        let taken = s.doc().unwrap().doc.node(cut).unwrap().appearance.stroke_paint();
+        assert_eq!(taken, lower, "{deepest:?} at {opacity}, placed by {first:?}");
+    }
+}
+
 #[test]
 fn cut_bridges_skip_pattern_tiles_with_strokes_that_round_to_zero_width() {
     use std::sync::Arc;

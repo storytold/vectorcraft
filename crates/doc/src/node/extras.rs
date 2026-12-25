@@ -195,7 +195,8 @@ pub struct NodeExtras {
     /// others there. Item `k` is the area of tier `k + 2`; [`NodeExtras::intertwine`] is tier 1
     /// (see [`crate::intertwine`]).
     pub intertwine_tiers: Vec<PathData>,
-    /// Live Paint group: its Gap Options (Object › Live Paint › Gap Options; `None`: the defaults).
+    /// Live Paint group: its Gap Options (Object › Live Paint › Gap Options), which mark it as one under
+    /// any name. `None`: the defaults, on a group known by its name.
     pub live_paint_gaps: Option<Box<crate::live_paint::GapOptions>>,
     /// Object › Objects on Path: the group's path and the objects attached to it (see
     /// [`crate::objects_on_path`]).

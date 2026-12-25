@@ -72,6 +72,7 @@ pub(super) fn set_props(s: &mut Session, p: &Value) -> Result<Value> {
         for id in &ids {
             let n = d.node_mut(*id).ok_or(EngineError::NoNode(*id))?;
             if let Some(v) = str_param(p, "name") {
+                crate::cmd::buildcmds::keep_live_paint(n);
                 n.name = if v.is_empty() { None } else { Some(v.to_string()) };
             }
             if let Some(v) = p.get("visible").and_then(Value::as_bool) {
