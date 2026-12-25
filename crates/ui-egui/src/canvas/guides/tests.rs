@@ -111,3 +111,17 @@ fn pixel_grid_shows_in_pixel_preview_from_600_percent() {
     app.session.execute("prefs.set", &json!({"key": "showPixelGrid", "value": false})).unwrap();
     assert!(pixel_grid(&app, None).is_none(), "the preference is off");
 }
+
+/// Canvas guides stop at the drawing area boundary instead of extending infinitely.
+#[test]
+fn canvas_guides_use_drawing_area_span() {
+    let mut app = app();
+    app.session.execute("guide.add", &json!({"vertical": true, "pos": 100})).unwrap();
+    app.session.execute("guide.add", &json!({"vertical": false, "pos": 50})).unwrap();
+    let da = app.session.active().unwrap().doc.drawing_area();
+    let (guides, _, _) = shown_of(&app).unwrap();
+    let v = guides.iter().find(|g| g.along == Axis::Y).unwrap();
+    let h = guides.iter().find(|g| g.along == Axis::X).unwrap();
+    assert_eq!(v.span, Some((da.y0, da.y1)));
+    assert_eq!(h.span, Some((da.x0, da.x1)));
+}

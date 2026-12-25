@@ -146,7 +146,8 @@ impl super::Document {
         let src = self.artboards.get(i)?.rect;
         let r = src + side.offset(src);
         let limit = self.coord_limit();
-        let in_canvas = [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite() && v.abs() <= limit);
+        let in_canvas = [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite() && v.abs() <= limit)
+            && (!self.artboard_fits_drawing_area(src) || self.artboard_fits_drawing_area(r));
         let clear = self.artboards.iter().all(|a| !(r.x0 < a.rect.x1 && a.rect.x0 < r.x1 && r.y0 < a.rect.y1 && a.rect.y0 < r.y1));
         (in_canvas && clear).then_some(r)
     }

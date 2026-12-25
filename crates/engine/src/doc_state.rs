@@ -68,6 +68,12 @@ impl WindowView {
         (min / self.zoom_baseline, max / self.zoom_baseline)
     }
 
+    /// Allowed displayed zoom ratios accounting for whether the document is in Large Canvas mode.
+    pub fn zoom_range_for(&self, large: bool) -> (f64, f64) {
+        let (min, max) = self.canvas.zoom_range_for(large);
+        (min / self.zoom_baseline, max / self.zoom_baseline)
+    }
+
     /// The part of the document the canvas shows: the box around its four corners, which a
     /// rotated view turns.
     pub fn visible(&self) -> craft_geom::Rect {
@@ -678,6 +684,7 @@ impl DocState {
     }
 
     pub fn new(mut doc: Document, path: Option<String>) -> Self {
+        doc.ensure_canvas_center();
         let active_layer = doc.default_layer();
         // Saved view state lives here while the document is open (saves write it back).
         let view = doc.last_view.take();

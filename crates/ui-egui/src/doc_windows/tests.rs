@@ -1714,7 +1714,9 @@ fn a_tab_transfer_whose_target_is_no_longer_current_drops_nothing_in_a_floating_
 /// pixel per point, as the canvas runs a queued one ([`crate::canvas::show_document`]).
 fn run_view(app: &mut VectorcraftApp, win: Win, command: craft::ui::canvas::ViewCommands) {
     app.before_view_command(win, command);
-    let scheme = crate::app::view::zoom_scheme(app.print_ppi_of(Some(win)), 1.0, app.canvas_of(Some(win)));
+    let canvas = app.canvas_of(Some(win));
+    let is_large = !canvas.is_infinite() && app.session.documents().get(win.0).is_some_and(|d| d.doc.is_large_canvas());
+    let scheme = crate::app::view::zoom_scheme(app.print_ppi_of(Some(win)), 1.0, canvas, is_large);
     let target = crate::canvas::view_target(app, win, &scheme);
     let scaling = app.ui_scaling();
     let Some(v) = view_mut(app, win) else { return };

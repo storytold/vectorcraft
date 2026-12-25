@@ -16,11 +16,12 @@ use crate::i18n::LangExt as _;
 pub(crate) fn zoom_view(app: &mut VectorcraftApp, up: bool, ease: bool) -> Result<Value, String> {
     let print = app.print_ppi();
     let canvas = app.canvas_of(None);
+    let large = !canvas.is_infinite() && app.session.active().is_some_and(|d| d.doc.is_large_canvas());
     let focus = if app.session.prefs.zoom_to_selection { app.selection_box().map(|b| b.center()) } else { None };
     let before = app.view().copied();
     let result = match app.view_mut() {
         Some(v) => {
-            v.zoom = next_zoom(v.zoom, up, print, canvas);
+            v.zoom = next_zoom(v.zoom, up, print, canvas, large);
             v.fit_zoom = None;
             if let Some(c) = focus {
                 v.center = c;
@@ -539,6 +540,8 @@ fn run_ui_part5(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         "view.zoomIn" | "view.zoomOut" => zoom_view(app, id == "view.zoomIn", false),
         "view.setZoom" => {
             let print = app.print_ppi();
+            let canvas = app.canvas_of(None);
+            let large = !canvas.is_infinite() && app.session.active().is_some_and(|d| d.doc.is_large_canvas());
             let (zoom, center) = match opt_number(p, "zoom").and_then(|z| Ok((z, opt_point(p, "center")?))) {
                 Ok(given) => given,
                 Err(e) => return Some(Err(e)),
@@ -547,10 +550,9 @@ fn run_ui_part5(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
                 return Some(Err("`zoom` must be a percentage above 0".into()));
             }
             let z = crate::state::zoom_from_display_percent(zoom.unwrap_or(100.0), print);
-            let canvas = app.canvas_of(None);
             match app.view_mut() {
                 Some(v) => {
-                    v.zoom = canvas.clamp_zoom(z);
+                    v.zoom = canvas.clamp_zoom_for(z, large);
                     // A percentage, not a fit: the first reading of the display keeps it.
                     v.fit_zoom = None;
                     v.fitted = true;

@@ -17,6 +17,9 @@ pub const MAX_COORD_INFINITE: f64 = 1.0e9;
 /// The zoom range of a standard canvas, as factors: 3.13% to 64,000%.
 pub const ZOOM_STANDARD: (f64, f64) = (0.0313, 640.0);
 
+/// The zoom range of a Large Canvas standard document, as factors: 0.313% to 64,000%.
+pub const ZOOM_LARGE: (f64, f64) = (0.00313, 640.0);
+
 /// The zoom range of an infinite canvas, as factors: 0.0001% (a view about 2,000 px wide then
 /// shows the whole canvas) to 10,000,000% (neighboring coordinates at the edge of the canvas are
 /// then about 0.012 px apart on screen).
@@ -122,9 +125,25 @@ impl CanvasKind {
         }
     }
 
+    /// The smallest and the largest zoom, as factors, accounting for Large Canvas mode on a
+    /// standard canvas. An infinite canvas always uses [`ZOOM_INFINITE`].
+    pub fn zoom_range_for(self, large: bool) -> (f64, f64) {
+        match self {
+            Self::Standard if large => ZOOM_LARGE,
+            Self::Standard => ZOOM_STANDARD,
+            Self::Infinite => ZOOM_INFINITE,
+        }
+    }
+
     /// `zoom` within [`Self::zoom_range`]; a zoom that is not a number becomes 1.
     pub fn clamp_zoom(self, zoom: f64) -> f64 {
         let (lo, hi) = self.zoom_range();
+        if zoom.is_finite() { zoom.clamp(lo, hi) } else { 1.0 }
+    }
+
+    /// `zoom` within [`Self::zoom_range_for`]; a zoom that is not a number becomes 1.
+    pub fn clamp_zoom_for(self, zoom: f64, large: bool) -> f64 {
+        let (lo, hi) = self.zoom_range_for(large);
         if zoom.is_finite() { zoom.clamp(lo, hi) } else { 1.0 }
     }
 }

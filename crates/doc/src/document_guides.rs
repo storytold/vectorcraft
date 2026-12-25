@@ -47,6 +47,49 @@ impl Document {
         self.layers.iter().fold(None, |acc, l| craft_geom::union_opt(acc, l.visual_bounds_with(&symbols)))
     }
 
+    /// Visual bounds of all art on the canvas (excluding objects that fall completely off the drawing area),
+    /// with symbol instances measured by their art. Objects that intersect the drawing area are included in full
+    /// (not clipped to the drawing area boundary) so Fit All shows the entire object.
+    pub fn on_canvas_art_bounds(&self) -> Option<Rect> {
+        if self.canvas.is_infinite() {
+            return self.art_bounds();
+        }
+        let symbols = self.symbol_boxes();
+        let da = self.drawing_area();
+        fn collect(n: &Node, s: &SymbolBoxes, da: Rect, acc: &mut Option<Rect>) {
+            if n.clips() {
+                if let Some(b) = n.visual_bounds_with(s)
+                    && b.x1 >= da.x0
+                    && b.x0 <= da.x1
+                    && b.y1 >= da.y0
+                    && b.y0 <= da.y1
+                {
+                    *acc = craft_geom::union_opt(*acc, Some(b));
+                }
+                return;
+            }
+            if let Some(ch) = n.children() {
+                for c in ch {
+                    if c.is_layer() {
+                        collect(c, s, da, acc);
+                    } else if let Some(b) = c.visual_bounds_with(s)
+                        && b.x1 >= da.x0
+                        && b.x0 <= da.x1
+                        && b.y1 >= da.y0
+                        && b.y0 <= da.y1
+                    {
+                        *acc = craft_geom::union_opt(*acc, Some(b));
+                    }
+                }
+            }
+        }
+        let mut acc = None;
+        for l in &self.layers {
+            collect(l, &symbols, da, &mut acc);
+        }
+        acc
+    }
+
     /// Artboard index containing point `p` (topmost = last), its edges included
     /// ([`Document::artboard_holding`]).
     pub fn artboard_at(&self, p: Point) -> Option<usize> {
@@ -535,17 +578,34 @@ impl Document {
         Some(g.within(r).unwrap_or((f64::INFINITY, f64::NEG_INFINITY)))
     }
 
+    /// The effective span of ruler guide `g` along its line ([`Guide::along`]): across its artboard
+    /// for an artboard guide, or for a canvas guide the projection of the document's
+    /// [`Self::drawing_area`] corners along the guide. Returns `None` for a canvas guide on an
+    /// infinite canvas.
+    pub fn guide_effective_span(&self, g: &Guide) -> Option<(f64, f64)> {
+        if let Some(span) = self.guide_span(g) {
+            return Some(span);
+        }
+        if self.canvas.is_infinite() {
+            return None;
+        }
+        let r = self.drawing_area();
+        let ts = [Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x0, r.y1), Point::new(r.x1, r.y1)].map(|p| g.along(p));
+        Some((ts.into_iter().fold(f64::INFINITY, f64::min), ts.into_iter().fold(f64::NEG_INFINITY, f64::max)))
+    }
+
     /// The line ruler guide `g` stands for as a path: across its artboard for an artboard guide,
-    /// and across the bounds of all the artboards for a canvas guide (as far along its line as the
-    /// corners of those bounds reach). None when there is no artboard to measure a canvas guide by,
-    /// and for an angled artboard guide that misses its artboard.
+    /// across the document's [`Self::drawing_area`] for a canvas guide on a standard or large
+    /// canvas, and across the bounds of all the artboards on an infinite canvas. None when there
+    /// is no finite span (e.g. an angled artboard guide that misses its artboard, or a canvas
+    /// guide on an infinite canvas with no artboards).
     pub fn guide_line(&self, g: &Guide) -> Option<(Point, Point)> {
         let artboards = || self.artboards.iter().map(|a| a.rect).reduce(|a, b| a.union(b));
         let across = |r: Rect| {
             let ts = [Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x0, r.y1), Point::new(r.x1, r.y1)].map(|p| g.along(p));
             (ts.into_iter().fold(f64::INFINITY, f64::min), ts.into_iter().fold(f64::NEG_INFINITY, f64::max))
         };
-        let (a, b) = self.guide_span(g).or_else(|| artboards().map(across)).filter(|(a, b)| a.is_finite() && b.is_finite())?;
+        let (a, b) = self.guide_effective_span(g).or_else(|| artboards().map(across)).filter(|(a, b)| a.is_finite() && b.is_finite())?;
         Some((g.point_at(a), g.point_at(b)))
     }
 
@@ -665,10 +725,115 @@ impl Document {
         out
     }
 
+    /// Does this document qualify as a "Large Canvas" document:
+    /// - Not an infinite canvas, AND
+    /// - Explicitly marked as [`Self::large_canvas`] (e.g. from an import, user selection, or a
+    ///   document whose initial artboards union exceeded [`crate::DRAWING_AREA_SIDE`]), OR
+    /// - Any artboard is larger than 16,383 pt ([`crate::DRAWING_AREA_SIDE`]).
+    pub fn is_large_canvas(&self) -> bool {
+        !self.canvas.is_infinite()
+            && (self.large_canvas
+                || self.artboards.iter().any(|a| a.rect.width() > crate::DRAWING_AREA_SIDE || a.rect.height() > crate::DRAWING_AREA_SIDE))
+    }
+
+    /// The document's drawing area (canvas boundary): a 16,383 pt square (or 163,830 pt in
+    /// Large Canvas mode), centered on [`Self::canvas_center`] (or the artboards' center / origin).
+    /// On an infinite canvas, returns the full infinite coordinate square `[-MAX_COORD_INFINITE, MAX_COORD_INFINITE]`.
+    pub fn drawing_area(&self) -> Rect {
+        if self.canvas.is_infinite() {
+            let lim = crate::canvas::MAX_COORD_INFINITE;
+            return Rect::new(-lim, -lim, lim, lim);
+        }
+        let half = if self.is_large_canvas() { crate::LARGE_CANVAS_HALF } else { crate::DRAWING_AREA_HALF };
+        let center = self.canvas_center.unwrap_or_else(|| self.artboards_center());
+        Rect::new(center.x - half, center.y - half, center.x + half, center.y + half)
+    }
+
+    /// Does bounding box `r` fall completely off the document's drawing area?
+    /// Always `false` on an infinite canvas.
+    pub fn falls_off_drawing_area(&self, r: Rect) -> bool {
+        if self.canvas.is_infinite() {
+            return false;
+        }
+        let da = self.drawing_area();
+        r.x1 < da.x0 || r.x0 > da.x1 || r.y1 < da.y0 || r.y0 > da.y1
+    }
+
+    /// Fast check for whether node `n` falls completely off rectangle `da` (typically
+    /// [`Document::drawing_area`]). For paths, avoids measuring Bezier segments whenever any
+    /// anchor lies inside `da` or the control-point hull (grown by stroke outset) lies wholly
+    /// outside `da`.
+    pub fn node_falls_off_rect(n: &Node, da: Rect, symbols: Option<&SymbolBoxes>) -> bool {
+        let rect_off = |r: Rect| r.x1 < da.x0 || r.x0 > da.x1 || r.y1 < da.y0 || r.y0 > da.y1;
+        if let NodeKind::Path { path, .. } = &n.kind {
+            let mut any_anchor = false;
+            for sp in &path.subpaths {
+                for a in &sp.anchors {
+                    any_anchor = true;
+                    if a.p.x >= da.x0 && a.p.x <= da.x1 && a.p.y >= da.y0 && a.p.y <= da.y1 {
+                        return false;
+                    }
+                }
+            }
+            if !any_anchor {
+                return false;
+            }
+            if let Some(cb) = path.control_bounds() {
+                let o = n.appearance.outset();
+                if o.is_finite() && rect_off(cb.inflate(o, o)) {
+                    return true;
+                }
+            }
+        }
+        let b = match symbols {
+            Some(s) => n.visual_bounds_with(s),
+            None => n.visual_bounds(),
+        };
+        b.is_some_and(rect_off)
+    }
+
+    /// Does the artboard rectangle `r` fit entirely within the document's drawing area?
+    /// Always `true` on an infinite canvas.
+    pub fn artboard_fits_drawing_area(&self, r: Rect) -> bool {
+        if self.canvas.is_infinite() {
+            return true;
+        }
+        let da = self.drawing_area();
+        r.width() <= da.width() + 1e-4
+            && r.height() <= da.height() + 1e-4
+            && r.x0 >= da.x0 - 1e-4
+            && r.x1 <= da.x1 + 1e-4
+            && r.y0 >= da.y0 - 1e-4
+            && r.y1 <= da.y1 + 1e-4
+    }
+
+    /// The bounding box of ruler guide `g`:
+    /// - For an artboard guide, its span across that artboard.
+    /// - For a canvas guide, its span across the document's [`Document::drawing_area`] (or
+    ///   across the artboards on an infinite canvas).
+    pub fn guide_bounds(&self, g: &Guide) -> Rect {
+        if let Some((a, b)) = self.guide_line(g) {
+            return Rect::from_points(a, b);
+        }
+        let da = self.drawing_area();
+        if g.vertical { Rect::new(g.pos, da.y0, g.pos, da.y1) } else { Rect::new(da.x0, g.pos, da.x1, g.pos) }
+    }
+
+    /// The length of ruler guide `g`:
+    /// - For an artboard guide, the length of its segment across that artboard.
+    /// - For a canvas guide, its length across the document's [`Document::drawing_area`].
+    pub fn guide_length(&self, g: &Guide) -> f64 {
+        if let Some((a, b)) = self.guide_line(g) {
+            return a.distance(b);
+        }
+        let b = self.guide_bounds(g);
+        if g.vertical { b.height() } else { b.width() }
+    }
+
     /// Does ruler guide `g` run past `p` (up to `tol` beyond its ends)?
     pub fn guide_passes(&self, g: &Guide, p: Point, tol: f64) -> bool {
         let along = g.along(p);
-        self.guide_span(g).is_none_or(|(a, b)| along >= a - tol && along <= b + tol)
+        self.guide_effective_span(g).is_none_or(|(a, b)| along >= a - tol && along <= b + tol)
     }
 
     /// Keep the ruler guides `keep` accepts, deleting the others; `sel` forgets the deleted ones

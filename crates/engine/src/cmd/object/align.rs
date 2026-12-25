@@ -283,6 +283,7 @@ fn apply_moves(s: &mut Session, label: &str, p: &Value, ids: &[NodeId], moves: &
     let holders: std::collections::HashSet<NodeId> = moved.iter().map(|id| placed_by(d, *id)).collect();
     holding(s, holders, |s| {
         s.edit_with_mesh_transforms(label, |d, _, record| {
+            let on_area_before = super::on_drawing_area(d, &moved);
             // This includes a selected key object, whose position is already fixed.
             for &id in ids {
                 record(id, Affine::IDENTITY, sc);
@@ -304,6 +305,7 @@ fn apply_moves(s: &mut Session, label: &str, p: &Value, ids: &[NodeId], moves: &
                 }
                 super::pixelgrid::keep_compound_aligned_drawn(d, *id, sc, m);
             }
+            super::ensure_stayed_on_drawing_area(d, &on_area_before)?;
             for &(i, pos) in &guides {
                 d.edit_ruler_guide(i, |g| g.pos = pos);
             }

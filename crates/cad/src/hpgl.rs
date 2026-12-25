@@ -317,6 +317,7 @@ fn build(mut plot: Plot, keep: Keep, cap: bool) -> Imported {
         *c = nodes.into_iter().take(kept).map(Arc::new).collect();
     }
     doc.layers = vec![Arc::new(layer)];
+    doc.recenter_canvas();
     Imported { document: doc, warnings: plot.warnings, missing_xrefs: vec![], read_xrefs: vec![] }
 }
 
