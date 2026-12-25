@@ -1210,14 +1210,19 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
-    /// Give `n` and its descendants ids of this document, and unlink their swatches.
+    /// Give `n` and its descendants ids of this document, and unlink their swatches other than the
+    /// spot inks of placed PDFs.
     pub(super) fn reid(&mut self, n: &mut Node) {
         n.id = self.doc.alloc_id();
+        let parts = self.placed_parts.as_ref();
         for p in vectorcraft_doc::swatches::node_paints_mut(n) {
             if let Paint::Gradient(g) = p {
                 g.swatch = None;
             }
             p.map_links(&mut |_, link, _| {
+                if link.as_ref().is_some_and(|l| parts.is_some_and(|parts| parts.has_link(l))) {
+                    return false;
+                }
                 *link = None;
                 true
             });

@@ -176,6 +176,7 @@ mod member_looks;
 mod on_path;
 mod ops;
 mod perspective;
+mod placed_pdf;
 mod raster;
 mod trace;
 mod types;
@@ -314,9 +315,10 @@ pub struct Structure {
     pub bindings_skipped: usize,
     /// The art read loses or may lose inks that its colors mix: a gradient mesh that mixes a spot
     /// ink with another ink (its points have plain colors), non-native art whose PDF import notes
-    /// mixed inks ([`vectorcraft_pdf::is_inks_note`]) or whose gradients mix a spot ink with another
-    /// ink (their stops are unlinked), or a placed file that shows only its preview, which may lack
-    /// mixed inks. Only the notes of the file's own page report them.
+    /// mixed inks ([`vectorcraft_pdf::is_inks_note`]) or that has gradients mixing a spot ink with
+    /// another ink and a spot ink that isn't kept (their stops may be unlinked), or a placed file that
+    /// shows only its preview, which may lack mixed inks. Only the notes of the file's own page
+    /// report them.
     pub mixed_inks: bool,
     /// The strokes of the outlines of lines on the file's page (`graphics::Out::line_strokes`): none
     /// until the importer sets them.
@@ -876,6 +878,9 @@ struct Reader<'a> {
     member_looks: member_looks::MemberLooks,
     /// What the placed PDFs in symbols may still take in this read.
     symbol_pdfs: art::SymbolPdfs,
+    /// The patterns and spot inks of the placed PDFs read. `None` for a reader that doesn't keep
+    /// them: the art paints with neither.
+    placed_parts: Option<placed_pdf::PlacedParts>,
     /// Whether this reader reads only what comes before the first layer (swatches, brushes, styles,
     /// symbols) for a file whose layers another reader reads: it makes no more checks once it
     /// reaches the layers, so it spends none of theirs.
@@ -1283,6 +1288,7 @@ impl<'a> Reader<'a> {
             look_comparisons: super::brush::MAX_LOOK_COMPARISONS,
             member_looks: member_looks::MemberLooks::new(member_looks::MAX_WORK),
             symbol_pdfs: art::SymbolPdfs::default(),
+            placed_parts: Some(placed_pdf::PlacedParts::default()),
             defs_only: false,
             warped_type: Vec::new(),
             dashed_type: Vec::new(),

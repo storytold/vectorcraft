@@ -1,0 +1,411 @@
+//! The patterns and spot inks that the art of placed PDFs (`/ForeignObject`) paints with.
+//!
+//! The PDF importer names them within one PDF, so they are kept here apart from the file's own, for
+//! all the readers of one import. A pattern gets a name no other pattern or swatch of the file has,
+//! and the same tile from several PDFs is kept once. A spot ink is linked by a name of its own until
+//! the file's colors are known ([`super::Reader::finish`]), which decide the swatch it gets.
+
+use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hasher};
+
+use vectorcraft_color::Color;
+use vectorcraft_color::recolor::ColorKey;
+use vectorcraft_doc::swatches::{map_node_paints, visit_node_paints, walk_with_masks};
+
+use super::types::MAX_PATTERNS;
+use super::{Arc, Document, Global, Node, NodeId, NodeKind, Paint, PatternDef, ShownNames, Swatch};
+
+/// The name of a placed PDF's pattern, numbered when the file has it. The page's own patterns are
+/// `Pattern 1`, `Pattern 2` and so on.
+const PATTERN_NAME: &str = "Placed Pattern";
+
+/// Most spot inks kept in one import. The colors of the others are read unlinked.
+const MAX_INKS: usize = 1024;
+
+/// A spot ink of a placed PDF.
+#[derive(Clone, Debug)]
+pub(super) struct PlacedInk {
+    /// What the art read links to until the ink has a swatch.
+    pub(super) link: String,
+    /// The ink's name in the PDF.
+    pub(super) name: String,
+    /// Its color at 100 %.
+    pub(super) color: Color,
+}
+
+impl PlacedInk {
+    /// Its swatch, named `name`.
+    pub(super) fn swatch(&self, name: String) -> Swatch {
+        Swatch { name, paint: Paint::solid(self.color), global: true, spot: true }
+    }
+
+    /// Is `color` this ink's color, but for rounding?
+    pub(super) fn is(&self, color: &Color) -> bool {
+        ColorKey::of(color).near(&ColorKey::of(&self.color))
+    }
+}
+
+/// The patterns and spot inks kept from the placed PDFs of one import.
+#[derive(Debug, Default)]
+pub(super) struct PlacedParts {
+    /// The patterns, each after those its tile paints with. Their objects have no ids yet.
+    patterns: Vec<PatternDef>,
+    /// The places in `patterns` of the patterns with one [`tile_hash`].
+    by_hash: HashMap<u64, Vec<usize>>,
+    /// The names of `patterns`.
+    names: HashSet<String>,
+    inks: Vec<PlacedInk>,
+    /// The links of `inks`.
+    links: HashSet<String>,
+    /// The links of the inks that separated images have plates for, by the images' keys.
+    image_links: HashMap<String, Vec<String>>,
+}
+
+/// How one placed PDF's art takes the patterns and inks kept: the names they have here by those in
+/// the PDF, and the patterns it adds ([`PlacedParts::keep`]).
+#[derive(Debug, Default)]
+pub(super) struct Brought {
+    patterns: HashMap<String, String>,
+    links: HashMap<String, String>,
+    added: Vec<(u64, PatternDef)>,
+    /// Every spot ink of the PDF is kept.
+    pub(super) all_inks: bool,
+    /// A pattern of the PDF isn't kept: the import has [`MAX_PATTERNS`].
+    pub(super) patterns_left_out: bool,
+}
+
+impl Brought {
+    /// The objects of the patterns the PDF adds.
+    pub(super) fn objects(&self) -> usize {
+        self.added.iter().flat_map(|(_, p)| &p.art).fold(0, |sum, n| sum.saturating_add(n.count_with_masks()))
+    }
+
+    /// `n`, an object of the PDF, and what it holds painting with the patterns and inks as they are
+    /// named here. A pattern left out paints nothing, and the other colors keep their values, unlinked.
+    pub(super) fn rename(&self, n: &mut Node) {
+        map_node_paints(n, &mut |paint| {
+            if let Paint::Pattern { pattern, xf } = paint {
+                return match self.patterns.get(pattern) {
+                    Some(name) => Some(Paint::Pattern { pattern: name.clone(), xf: *xf }),
+                    None => self.patterns_left_out.then_some(Paint::None),
+                };
+            }
+            let mut paint = paint.clone();
+            let mut changed = false;
+            if let Paint::Gradient(g) = &mut paint {
+                changed = g.swatch.take().is_some();
+            }
+            changed |= paint.map_links(&mut |_, link, _| {
+                let Some(read) = link.take() else { return false };
+                *link = self.links.get(&read).cloned();
+                true
+            });
+            changed.then_some(paint)
+        });
+    }
+}
+
+impl PlacedParts {
+    pub(super) fn is_empty(&self) -> bool {
+        self.patterns.is_empty() && self.inks.is_empty()
+    }
+
+    /// Is `name` one of the patterns kept?
+    pub(super) fn has_pattern(&self, name: &str) -> bool {
+        self.names.contains(name)
+    }
+
+    /// Does `link` name an ink kept?
+    pub(super) fn has_link(&self, link: &str) -> bool {
+        self.links.contains(link)
+    }
+
+    /// The patterns and spot inks of `pdf`, the document a placed PDF was read as. A pattern with the
+    /// tile and art of one kept takes its name, and the others get names of `names`, up to
+    /// [`MAX_PATTERNS`] in one import.
+    pub(super) fn read(&mut self, pdf: &Document, names: &mut ShownNames) -> Brought {
+        let mut brought = Brought { all_inks: true, ..Brought::default() };
+        for swatch in pdf.swatches.iter().filter(|s| s.spot) {
+            let Paint::Solid { color, .. } = &swatch.paint else { continue };
+            let link = format!("{}\n{}", swatch.name, ColorKey::of(color));
+            if !self.links.contains(&link) {
+                if self.inks.len() >= MAX_INKS {
+                    brought.all_inks = false;
+                    continue;
+                }
+                self.links.insert(link.clone());
+                self.inks.push(PlacedInk { link: link.clone(), name: swatch.name.clone(), color: *color });
+            }
+            brought.links.insert(swatch.name.clone(), link);
+        }
+        if !brought.links.is_empty() {
+            for (key, image) in &pdf.images {
+                let links: Vec<String> = image.spot_plates().iter().filter_map(|(name, _)| brought.links.get(name).cloned()).collect();
+                if !links.is_empty() {
+                    self.image_links.insert(key.clone(), links);
+                }
+            }
+        }
+        // The importer puts the patterns a tile paints with before it.
+        for read in &pdf.patterns {
+            let mut def = read.clone();
+            for n in &mut def.art {
+                let n = Arc::make_mut(n);
+                each_object(n, &mut |n| n.id = NodeId(0));
+                n.keep_strokes_in_range();
+                brought.rename(n);
+            }
+            let hash = tile_hash(&def);
+            let kept = self.by_hash.get(&hash).into_iter().flatten().filter_map(|i| self.patterns.get(*i));
+            let added = brought.added.iter().filter(|(h, _)| *h == hash).map(|(_, p)| p);
+            let known = kept.chain(added).find(|p| p.tile == def.tile && p.art == def.art).map(|p| p.name.clone());
+            let name = match known {
+                Some(name) => name,
+                None => {
+                    let place = self.patterns.len() + brought.added.len();
+                    if place >= MAX_PATTERNS {
+                        brought.patterns_left_out = true;
+                        continue;
+                    }
+                    // Defined as a name that patterns of the file don't have.
+                    let name = names.define(Global::Pattern, &format!("{PATTERN_NAME}\n\0{place}"));
+                    def.name.clone_from(&name);
+                    brought.added.push((hash, def));
+                    name
+                }
+            };
+            brought.patterns.insert(read.name.clone(), name);
+        }
+        brought
+    }
+
+    /// Keep the patterns that `brought` adds.
+    pub(super) fn keep(&mut self, brought: Brought) {
+        for (hash, def) in brought.added {
+            self.by_hash.entry(hash).or_default().push(self.patterns.len());
+            self.names.insert(def.name.clone());
+            self.patterns.push(def);
+        }
+    }
+
+    /// The patterns kept that `used` or the tile of another of them paints with, taken out, with ids
+    /// of `doc` for their objects. `used` takes what their tiles paint with.
+    pub(super) fn take_patterns(&mut self, used: &mut PaintsUsed, doc: &mut Document) -> Vec<PatternDef> {
+        let mut patterns = vec![];
+        for mut def in std::mem::take(&mut self.patterns).into_iter().rev() {
+            if !used.patterns.contains(&def.name) {
+                continue;
+            }
+            for n in &mut def.art {
+                used.art(n);
+                each_object(Arc::make_mut(n), &mut |n| n.id = doc.alloc_id());
+            }
+            patterns.push(def);
+        }
+        patterns.reverse();
+        patterns
+    }
+
+    /// The inks kept that `used` paints with or has separated images of, in the order they were read.
+    pub(super) fn inks_in(&self, used: &PaintsUsed) -> Vec<&PlacedInk> {
+        let plates: HashSet<&String> = used.images.iter().filter_map(|key| self.image_links.get(key)).flatten().collect();
+        self.inks.iter().filter(|ink| used.links.contains(&ink.link) || plates.contains(&ink.link)).collect()
+    }
+}
+
+/// The names of the patterns and swatches that some art paints with, and the keys of its images.
+#[derive(Debug, Default)]
+pub(super) struct PaintsUsed {
+    patterns: HashSet<String>,
+    links: HashSet<String>,
+    images: HashSet<String>,
+}
+
+impl PaintsUsed {
+    pub(super) fn paint(&mut self, paint: &Paint) {
+        match paint {
+            Paint::Pattern { pattern, .. } => {
+                self.patterns.insert(pattern.clone());
+            }
+            Paint::Solid { swatch, .. } => self.links.extend(swatch.clone()),
+            Paint::Gradient(g) => self.links.extend(g.gradient.stops.iter().filter_map(|s| s.swatch.clone())),
+            Paint::None => {}
+        }
+    }
+
+    /// An image of the art, by its key.
+    pub(super) fn image(&mut self, key: &str) {
+        self.images.insert(key.to_string());
+    }
+
+    /// The paints and images of `n` and what it holds.
+    pub(super) fn art(&mut self, n: &Node) {
+        visit_node_paints(n, &mut |paint| self.paint(paint));
+        walk_with_masks(n, &mut |n| {
+            if let NodeKind::Image(image) = &n.kind {
+                self.image(&image.key);
+            }
+        });
+    }
+}
+
+/// A hash of the tile and the art of `def`, whose name isn't part of it. Patterns with one hash can
+/// still differ.
+fn tile_hash(def: &PatternDef) -> u64 {
+    struct Feed(DefaultHasher);
+    impl std::io::Write for Feed {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            Hasher::write(&mut self.0, bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut feed = Feed(DefaultHasher::new());
+    // Art that can't be written hashes as the part before it.
+    let _ = serde_json::to_writer(&mut feed, &(def.tile, &def.art));
+    feed.0.finish()
+}
+
+/// Calls `f` on `n`, the art of its opacity mask and its children, and on theirs.
+fn each_object(n: &mut Node, f: &mut dyn FnMut(&mut Node)) {
+    f(n);
+    if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
+        each_object(Arc::make_mut(&mut mask.art), f);
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        each_object(Arc::make_mut(c), f);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use craft_geom::PathData;
+    use kurbo::{Affine, Rect};
+    use vectorcraft_doc::Appearance;
+
+    use super::*;
+
+    /// A path filled with `fill`.
+    fn filled(id: u64, fill: Paint) -> Node {
+        Node::path(NodeId(id), PathData::default(), Appearance::basic(fill, Paint::None, 1.0))
+    }
+
+    /// A pattern named `name` with one object, filled with `fill`, in a tile of `side`.
+    fn pattern(name: &str, side: f64, fill: Paint) -> PatternDef {
+        let mut def = PatternDef::new(name, vec![Arc::new(filled(7, fill))]);
+        def.tile = Rect::new(0.0, 0.0, side, side);
+        def
+    }
+
+    fn paint_of(name: &str) -> Paint {
+        Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY }
+    }
+
+    fn pdf(patterns: Vec<PatternDef>) -> Document {
+        let mut doc = Document::new(10.0, 10.0);
+        doc.patterns = patterns;
+        doc
+    }
+
+    /// The patterns that `n` paints with once it is taken from the PDF of `brought`.
+    fn renamed(brought: &Brought, name: &str) -> HashSet<String> {
+        let mut n = filled(1, paint_of(name));
+        brought.rename(&mut n);
+        let mut used = PaintsUsed::default();
+        used.art(&n);
+        used.patterns
+    }
+
+    /// The same tile is kept once, by its size and art and not by its name, and a tile that paints
+    /// with another keeps painting with it under its new name.
+    #[test]
+    fn a_tile_is_kept_once_under_a_name_of_its_own() {
+        let (mut parts, mut names) = (PlacedParts::default(), ShownNames::default());
+        let red = || Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+        let first = parts.read(&pdf(vec![pattern("Pattern 1", 2.0, red()), pattern("Pattern 2", 4.0, paint_of("Pattern 1"))]), &mut names);
+        assert_eq!(first.objects(), 2);
+        assert_eq!(renamed(&first, "Pattern 1"), HashSet::from(["Placed Pattern".to_string()]));
+        assert_eq!(renamed(&first, "Pattern 2"), HashSet::from(["Placed Pattern 2".to_string()]));
+        parts.keep(first);
+
+        let again = vec![pattern("Pattern 1", 3.0, red()), pattern("Pattern 2", 2.0, red()), pattern("Pattern 3", 4.0, paint_of("Pattern 2"))];
+        let second = parts.read(&pdf(again), &mut names);
+        assert_eq!(second.objects(), 1, "only the tile of another size is new");
+        assert_eq!(renamed(&second, "Pattern 1"), HashSet::from(["Placed Pattern 3".to_string()]));
+        assert_eq!(renamed(&second, "Pattern 2"), HashSet::from(["Placed Pattern".to_string()]));
+        assert_eq!(renamed(&second, "Pattern 3"), HashSet::from(["Placed Pattern 2".to_string()]));
+        parts.keep(second);
+
+        // Those the art paints with come out, with those in their tiles before them.
+        let mut used = PaintsUsed::default();
+        used.paint(&paint_of("Placed Pattern 2"));
+        let taken = parts.take_patterns(&mut used, &mut Document::new(10.0, 10.0));
+        assert_eq!(taken.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Placed Pattern", "Placed Pattern 2"]);
+        let mut inner = PaintsUsed::default();
+        taken.iter().skip(1).flat_map(|p| &p.art).for_each(|n| inner.art(n));
+        assert_eq!(inner.patterns, HashSet::from(["Placed Pattern".to_string()]));
+        let ids: HashSet<u64> = taken.iter().flat_map(|p| &p.art).map(|n| n.id.0).collect();
+        assert_eq!((ids.len(), ids.contains(&0)), (2, false), "the objects have ids of the document");
+    }
+
+    /// A pattern past the most of an import is left out, and what it paints is unpainted. The ones
+    /// kept before it still serve the PDFs that have them, that one included.
+    #[test]
+    fn patterns_past_the_most_are_left_out() {
+        let gray = |i: usize| Paint::solid(Color::gray(i as f32 / MAX_PATTERNS as f32));
+        let (mut parts, mut names) = (PlacedParts::default(), ShownNames::default());
+        let most: Vec<PatternDef> = (0..MAX_PATTERNS).map(|i| pattern(&format!("Pattern {i}"), 1.0 + i as f64, gray(i))).collect();
+        let brought = parts.read(&pdf(most), &mut names);
+        assert!(!brought.patterns_left_out);
+        parts.keep(brought);
+        assert_eq!(parts.patterns.len(), MAX_PATTERNS);
+        let more = parts.read(&pdf(vec![pattern("Other", 0.5, gray(0)), pattern("Known", 1.0, gray(0))]), &mut names);
+        assert!(more.patterns_left_out, "one more");
+        assert_eq!((more.objects(), renamed(&more, "Other").len(), renamed(&more, "Known").len()), (0, 0, 1));
+        let known = parts.read(&pdf(vec![pattern("Known", 1.0, gray(0))]), &mut names);
+        assert!(!known.patterns_left_out, "a tile kept before");
+        assert_eq!((known.objects(), renamed(&known, "Known").len()), (0, 1));
+        assert_eq!(parts.patterns.len(), MAX_PATTERNS);
+    }
+
+    /// Spot inks past the most are read unlinked, those of the same name and color as one kept stay
+    /// linked, and an ink of that name in another color is another ink.
+    #[test]
+    fn spot_inks_past_the_most_are_unlinked() {
+        let inks = |inks: &[(String, Color)]| {
+            let mut doc = Document::new(10.0, 10.0);
+            doc.swatches.clear();
+            for (name, color) in inks {
+                doc.swatches.push(Swatch { name: name.clone(), paint: Paint::solid(*color), global: true, spot: true });
+            }
+            doc
+        };
+        let link = |brought: &Brought, name: &str| {
+            let mut n = filled(1, Paint::Solid { color: Color::BLACK, swatch: Some(name.into()), tint: 1.0 });
+            brought.rename(&mut n);
+            let mut used = PaintsUsed::default();
+            used.art(&n);
+            used.links.into_iter().next()
+        };
+        let (cyan, magenta) = (Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::cmyk(0.0, 1.0, 0.0, 0.0));
+        let (mut parts, mut names) = (PlacedParts::default(), ShownNames::default());
+        let most: Vec<_> = (0..MAX_INKS - 1).map(|i| (format!("Ink {i}"), cyan)).collect();
+        let brought = parts.read(&inks(&most), &mut names);
+        assert!(brought.all_inks);
+        let own = link(&brought, "Ink 0");
+        assert!(own.is_some());
+
+        let other = parts.read(&inks(&[("Ink 0".into(), magenta)]), &mut names);
+        let another = link(&other, "Ink 0");
+        assert!(another.is_some() && another != own, "{another:?} is not {own:?}");
+        assert_eq!(parts.inks.len(), MAX_INKS);
+
+        let past = parts.read(&inks(&[("Ink 0".into(), cyan), ("Late".into(), cyan)]), &mut names);
+        assert!(!past.all_inks);
+        assert_eq!((link(&past, "Ink 0"), link(&past, "Late")), (own, None));
+        assert_eq!(parts.inks.len(), MAX_INKS);
+    }
+}

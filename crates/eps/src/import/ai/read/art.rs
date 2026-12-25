@@ -2,9 +2,10 @@ use super::super::frames::object_frame;
 use super::containers::close;
 use super::document::TEXT_SLOT;
 use super::legacy_object::LEGACY_TEXT;
+use super::placed_pdf::Brought;
 use super::raster::{self, Limits, Shape};
 use super::types::{
-    EPS_MIME, FLIP, Frame, GState, IMAGE_TOO_LARGE, Kind, LARGE_IMAGES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, MAX_NODES, MAX_PIXELS,
+    EPS_MIME, FLIP, Frame, GState, IMAGE_TOO_LARGE, Kind, LARGE_IMAGES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, MAX_NODES, MAX_PATTERNS, MAX_PIXELS,
     MAX_PLACED_ELSEWHERE, MAX_POINTS, MAX_SIDE, NON_NATIVE_ART, NON_NATIVE_ART_UNREAD, PLACED_CROP, PLACED_PAGE, Place, PlacedEps, PlacedPage,
     PlacedTail,
 };
@@ -16,7 +17,7 @@ use vectorcraft_doc::links::{hash_bytes, missing_placeholder};
 use vectorcraft_doc::overprint::is_white;
 use vectorcraft_doc::placed_document::key_for;
 use vectorcraft_doc::swatches::walk_with_masks;
-use vectorcraft_doc::{PlacedDocument, cancel};
+use vectorcraft_doc::{PlacedDocument, Scaling, cancel};
 use vectorcraft_pdf::is_postscript;
 
 /// The most objects that the placed PDFs in symbols make in one read of the editing data: fewer than
@@ -75,20 +76,17 @@ impl SymbolPdfs {
         left.is_some()
     }
 
-    /// Takes what the art of `pdf`, read from a placed PDF, has past the least that [`Self::start`]
-    /// took for it. Returns whether a symbol can keep the art: it holds no type, no pattern and no
-    /// spot ink, and there was room for it. Art that isn't kept is taken off what is left too, as
-    /// reading it took as long, and art there was no room for leaves none.
+    /// Takes what the art of `pdf`, read from a placed PDF, and the tiles of its patterns have past
+    /// the least that [`Self::start`] took for it. Returns whether a symbol can keep the art: it
+    /// holds no type, and there was room for it. Art that isn't kept is taken off what is left too,
+    /// as reading it took as long, and art there was no room for leaves none.
     pub(super) fn takes(&mut self, pdf: &Document) -> bool {
-        let (mut objects, mut plain) = (0usize, !pdf.swatches.iter().any(|s| s.spot) && !gradients_mix_inks(pdf));
-        for n in pdf.layers.iter().filter_map(|l| l.children()).flatten() {
+        let (mut objects, mut typed) = (0usize, false);
+        let tiles = pdf.patterns.iter().flat_map(|p| &p.art);
+        for n in pdf.layers.iter().filter_map(|l| l.children()).flatten().chain(tiles) {
             walk_with_masks(n, &mut |n| {
                 objects += 1;
-                plain &= !matches!(n.kind, NodeKind::Text(_))
-                    && !n.appearance.items.iter().any(|it| {
-                        let (AppearanceItem::Fill(FillLayer { paint, .. }) | AppearanceItem::Stroke(StrokeLayer { paint, .. })) = it;
-                        matches!(paint, Paint::Pattern { .. })
-                    });
+                typed |= matches!(n.kind, NodeKind::Text(_));
             });
         }
         let new = pdf.images.iter().filter(|(key, _)| self.images.insert((*key).clone()));
@@ -99,7 +97,7 @@ impl SymbolPdfs {
             return false;
         };
         (self.objects, self.bytes) = (objects, bytes);
-        plain
+        !typed
     }
 }
 
@@ -294,14 +292,14 @@ impl<'a> Reader<'a> {
     /// `/Bounds` the art's box in a space measured from `/Origin` with y down, and `/RTransform`
     /// maps that space onto the art (both read off files: the box lands on the clipping paths
     /// around it). The PDF importer reads the PDF, and its art is fitted to the box, as one
-    /// group. Without data, or with a PDF that can't be read or that takes the objects read past
-    /// [`MAX_NODES`], nothing is drawn.
+    /// group, with the patterns and spot inks it paints with ([`super::placed_pdf`]). Without data,
+    /// or with a PDF that can't be read or that takes the objects read past [`MAX_NODES`], nothing is
+    /// drawn. What a pattern past [`MAX_PATTERNS`] paints isn't drawn either.
     ///
     /// In a symbol's art `/RTransform` is taken as an image's matrix is ([`Self::image_space`]).
     /// The symbol is left out when its PDF can't be read whole or placed, has more than one page,
     /// draws nothing or past its page, holds type (the import matches the page's type with a
-    /// symbol's text slots only), a pattern or a spot ink (the document doesn't get the PDF's
-    /// patterns and swatches), or is more than [`SymbolPdfs`] has room for.
+    /// symbol's text slots only), or is more than [`SymbolPdfs`] has room for.
     pub(super) fn foreign_art(&mut self, o: &Obj) -> Result<(), String> {
         let Some(text) = self.foreign_data.take() else { return Ok(()) };
         let in_symbol = self.symbol.is_some();
@@ -390,9 +388,21 @@ impl<'a> Reader<'a> {
             self.left_out_of_symbol();
             return Ok(());
         }
-        // Its objects count toward the objects read, the group they come in as when it is added. Art
-        // that there is no room for is left out, and the rest of the file still reads.
-        let nodes = art.iter().fold(self.nodes, |sum, n| sum.saturating_add(n.count_with_masks()));
+        let brought = match self.placed_parts.as_mut() {
+            Some(parts) => parts.read(&read.document, &mut self.global_names),
+            None => Brought::default(),
+        };
+        if brought.patterns_left_out {
+            // On a layer the rest of the art is drawn, and what the patterns left out paint is not.
+            self.foreign_left_out(&format!("patterns in placed PDFs are left out (the placed PDFs have more than {MAX_PATTERNS})"));
+            if in_symbol {
+                return Ok(());
+            }
+        }
+        // Its objects count toward the objects read, those in the tiles of its patterns included, and
+        // the group they come in as when it is added. Art that there is no room for is left out, and
+        // the rest of the file still reads.
+        let nodes = art.iter().fold(self.nodes.saturating_add(brought.objects()), |sum, n| sum.saturating_add(n.count_with_masks()));
         if nodes >= MAX_NODES {
             self.foreign_left_out(&format!("{NON_NATIVE_ART_UNREAD} (the file has more than {MAX_NODES} objects with it)"));
             return Ok(());
@@ -407,12 +417,16 @@ impl<'a> Reader<'a> {
             * Affine::translate((bounds.x0, bounds.y1))
             * Affine::scale_non_uniform(bounds.width() / bbox.width(), -bounds.height() / bbox.height())
             * Affine::translate((-bbox.x0, -bbox.y0));
-        self.mixed_inks |= read.warnings.iter().any(|w| vectorcraft_pdf::is_inks_note(w)) || gradients_mix_inks(&read.document);
+        self.mixed_inks |=
+            read.warnings.iter().any(|w| vectorcraft_pdf::is_inks_note(w)) || (!brought.all_inks && gradients_mix_inks(&read.document));
         for n in &mut art {
-            n.transform(fit, true);
+            brought.rename(n);
+            n.transform(fit, Scaling { strokes: true, patterns: true, ..Scaling::default() });
             n.keep_strokes_in_range();
-            // The PDF's swatches stay with it: its colours keep their values, unlinked.
             self.reid(n);
+        }
+        if let Some(parts) = self.placed_parts.as_mut() {
+            parts.keep(brought);
         }
         for (key, blob) in read.document.images {
             self.doc.images.entry(key).or_insert(blob);
@@ -1822,6 +1836,36 @@ mod tests {
             assert_eq!(pdfs.takes(&pdf(objects)), kept, "{objects}");
             assert!(!pdfs.start(), "{objects}");
         }
+    }
+
+    /// The objects in the tiles of a placed PDF's patterns count as the art's do, and a symbol keeps
+    /// art with patterns and spot inks, but not type in a tile.
+    #[test]
+    fn a_placed_pdf_counts_the_objects_of_its_patterns() {
+        let path = || Arc::new(Node::path(NodeId(101), PathData::default(), Appearance::basic(Paint::None, Paint::None, 1.0)));
+        let pdf = |tile: Vec<Arc<Node>>| {
+            let mut layer = Node::layer(NodeId(100), "Art", vectorcraft_doc::LayerColor::Preset(0));
+            *layer.children_mut().unwrap() = vec![path()];
+            let mut doc = Document::new(10.0, 10.0);
+            doc.layers.clear();
+            doc.layers.push(Arc::new(layer));
+            doc.patterns = vec![vectorcraft_doc::PatternDef::new("Pattern 1", tile)];
+            doc.swatches.push(Swatch { name: "Harbor".into(), paint: Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)), global: true, spot: true });
+            doc
+        };
+        for (tile, kept) in [(MIN_SYMBOL_PDF_OBJECTS - 1, true), (MIN_SYMBOL_PDF_OBJECTS, false)] {
+            let mut pdfs = SymbolPdfs { objects: MIN_SYMBOL_PDF_OBJECTS, ..SymbolPdfs::default() };
+            assert!(pdfs.start(), "{tile}");
+            assert_eq!(pdfs.takes(&pdf(vec![path(); tile])), kept, "{tile}");
+        }
+        let mut pdfs = SymbolPdfs { objects: 3 * MIN_SYMBOL_PDF_OBJECTS, ..SymbolPdfs::default() };
+        assert!(pdfs.start());
+        pdfs.takes(&pdf(vec![path(); MIN_SYMBOL_PDF_OBJECTS + 4]));
+        assert_eq!(pdfs.objects, 2 * MIN_SYMBOL_PDF_OBJECTS - 5, "the path and the tile's, past the least");
+        let text = Node::new(NodeId(102), NodeKind::Text(Box::new(vectorcraft_doc::TextObject::point(Point::ZERO, "Hi", Default::default()))));
+        let mut pdfs = SymbolPdfs::default();
+        assert!(pdfs.start());
+        assert!(!pdfs.takes(&pdf(vec![Arc::new(text)])), "type in a tile");
     }
 
     /// Check results keep their warnings and failures, respect depth, and expire with the outer check.

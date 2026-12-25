@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use kurbo::{Affine, Point, Rect};
 use vectorcraft_color::gradient::GradientKind;
-use vectorcraft_color::{BlendMode, Color, Paint};
+use vectorcraft_color::{BlendMode, Color, Paint, Swatch};
 use vectorcraft_doc::live::WARP_NET;
 use vectorcraft_doc::{AppearanceItem, ColorMode, Document, Guide, Knockout, LayerColor, LineCap, LineJoin, Node, NodeKind, Unit};
 use vectorcraft_testkit::raster::{diff, render_artboard};
@@ -9719,35 +9719,54 @@ fn non_native_arts_strokes_are_kept_in_range() {
     }
 }
 
-/// Art that loses or may lose mixed inks is noted: a placed PDF imported with a note on them or
-/// holding a gradient that mixes a spot ink with another ink, a gradient mesh that mixes a spot
-/// ink with another ink, in a layer, a pattern, a symbol or the art of a brush that is kept, and a
-/// placed file that shows only its preview.
-#[test]
-fn art_that_loses_its_mixed_inks_is_noted() {
+/// A PDF with one page of 10 points holding `content`, its `resources` with `SPACE` as the space of
+/// the two inks `inks`, the first drawn as cyan and the second as magenta.
+fn two_ink_pdf(inks: &str, resources: &str, content: &str) -> Vec<u8> {
     use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
 
-    let foreign_pdf = |inks: &str, resources: &str, content: &str| {
-        let space = format!("[/DeviceN [{inks}] /DeviceCMYK {} 0 R]", first_extra(1));
-        let page = PdfPage { resources: resources.replace("SPACE", &space), ..PdfPage::new(10.0, 10.0, content) };
-        let function = "<< /FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1 0 1] /Length 7 >>\nstream\n{ 0 0 }\nendstream";
-        pdf_with(&[page], &[function], None)
-    };
+    let space = format!("[/DeviceN [{inks}] /DeviceCMYK {} 0 R]", first_extra(1));
+    let page = PdfPage { resources: resources.replace("SPACE", &space), ..PdfPage::new(10.0, 10.0, content) };
+    let function = "<< /FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1 0 1] /Length 7 >>\nstream\n{ 0 0 }\nendstream";
+    pdf_with(&[page], &[function], None)
+}
+
+/// A placed PDF's gradient that mixes a spot ink with another ink keeps both, so nothing is noted:
+/// its stops are linked to the spot swatches the document gets, and a process ink stays in the
+/// stops' plates.
+#[test]
+fn a_placed_pdfs_gradient_keeps_the_inks_it_mixes() {
+    for (inks, from, to, spots, plated) in
+        [("/Harbor /Berry", "1 0", "0 1", ["Harbor", "Berry"], false), ("/Cyan /Harbor", "0.3 0.5", "0.3 1", ["Harbor", "Harbor"], true)]
+    {
+        let ramp = format!("<< /FunctionType 2 /Domain [0 1] /C0 [{from}] /C1 [{to}] /N 1 >>");
+        let shading = format!("/Shading << /Sh0 << /ShadingType 2 /ColorSpace SPACE /Coords [1 0 5 0] /Function {ramp} /Extend [true true] >> >>");
+        let r = read_ok(&layer(&placed_pdf(&two_ink_pdf(inks, &shading, "q 1 2 4 6 re W n /Sh0 sh Q"), 0.0, 0.0)));
+        assert!(!r.mixed_inks && r.warnings.is_empty(), "{inks}: {:?}", r.warnings);
+        let mut ends = vec![];
+        r.doc.visit_paints(&mut |paint| {
+            if let Paint::Gradient(g) = paint {
+                ends.extend([g.gradient.stops.first(), g.gradient.stops.last()].into_iter().flatten().cloned());
+            }
+        });
+        let links: Vec<_> = ends.iter().filter_map(|s| s.swatch.as_deref()).collect();
+        assert_eq!(links, spots, "{inks}: {ends:?}");
+        assert_eq!(ends.iter().filter(|s| s.plates.is_some()).count(), if plated { 2 } else { 0 }, "{inks}: {ends:?}");
+        for name in spots {
+            assert!(r.doc.swatch(name).is_some_and(|s| s.spot), "{inks}: {name}");
+        }
+    }
+}
+
+/// Art that loses or may lose mixed inks is noted: a placed PDF imported with a note on them, a
+/// gradient mesh that mixes a spot ink with another ink, in a layer, a pattern, a symbol or the art
+/// of a brush that is kept, and a placed file that shows only its preview.
+#[test]
+fn art_that_loses_its_mixed_inks_is_noted() {
     let foreign = |pdf: &[u8]| {
         let data = ascii85_comment_lines(pdf);
         layer(&format!("/ForeignObject :\n1 /Version ,\n1 0 0 1 0 0  /RTransform ,\n10 20  /Origin ,\n1 2 5 8  /Bounds ,\n/Data ,\n{data};\n"))
     };
-    let solid = |tints: &str| foreign(&foreign_pdf("/Harbor /Berry", "/ColorSpace << /CS0 SPACE >>", &format!("/CS0 cs {tints} scn 1 2 4 6 re f")));
-    // A gradient the PDF import keeps both inks of, without a note: its stops link to them until
-    // the art is placed.
-    let gradient = |inks: &str, from: &str, to: &str| {
-        let ramp = format!("<< /FunctionType 2 /Domain [0 1] /C0 [{from}] /C1 [{to}] /N 1 >>");
-        let shading = format!("/Shading << /Sh0 << /ShadingType 2 /ColorSpace SPACE /Coords [1 0 5 0] /Function {ramp} /Extend [true true] >> >>");
-        let pdf = foreign_pdf(inks, &shading, "q 1 2 4 6 re W n /Sh0 sh Q");
-        let r = vectorcraft_pdf::import_with_report(&pdf, &vectorcraft_pdf::ImportOptions::default()).unwrap();
-        assert!(!r.warnings.iter().any(|w| vectorcraft_pdf::is_inks_note(w)), "{inks} {from} to {to}: {:?}", r.warnings);
-        foreign(&pdf)
-    };
+    let solid = |tints: &str| foreign(&two_ink_pdf("/Harbor /Berry", "/ColorSpace << /CS0 SPACE >>", &format!("/CS0 cs {tints} scn 1 2 4 6 re f")));
     let mesh = |other: &str| {
         let corners: String =
             [(0, 0), (0, 40), (40, 40), (40, 0)].iter().map(|(x, y)| format!("%_[{other} 0.5 1 {x} {y} {x} {y} 1 {x} {y} 1] /N X#\n")).collect();
@@ -9762,8 +9781,6 @@ fn art_that_loses_its_mixed_inks_is_noted() {
     };
     for (what, body, other) in [
         ("a placed PDF", solid("0.5 1"), solid("0 1")),
-        ("a placed PDF's gradient between inks", gradient("/Harbor /Berry", "1 0", "0 1"), gradient("/Harbor /Berry", "0 0", "0 1")),
-        ("a placed PDF's gradient over a plate", gradient("/Cyan /Harbor", "0.3 0.5", "0.3 1"), gradient("/Cyan /Harbor", "0 0.5", "0 1")),
         ("a mesh", layer(&mesh("0.5")), layer(&mesh("0"))),
         ("a pattern's mesh", pattern(&mesh("0.5")), pattern(&mesh("0"))),
         ("a symbol's mesh", symbol(&mesh("0.5")), symbol(&mesh("0"))),
@@ -9936,11 +9953,10 @@ fn a_symbol_whose_placed_pdf_strokes_past_its_page_isnt_kept() {
 }
 
 /// A symbol with a placed PDF that isn't read whole isn't kept, and its instance has the box of the
-/// rest of its art: a PDF with type, whose place in the instances the page's type isn't matched with;
-/// one with a pattern, also one seen through an image mask, or a spot ink, which the document doesn't
-/// have; one with an image that isn't read; one with a second page, even an empty one; one with art
-/// past its page, whose box isn't known; one that draws nothing; and any PDF without the template box
-/// that gives the canvas's place.
+/// rest of its art: a PDF with type, also in the tile of a pattern, whose place in the instances the
+/// page's type isn't matched with; one with an image that isn't read; one with a second page, even an
+/// empty one; one with art past its page, whose box isn't known; one that draws nothing; and any PDF
+/// without the template box that gives the canvas's place.
 #[test]
 fn a_symbol_whose_placed_pdf_isnt_read_whole_isnt_kept() {
     use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf, pdf_with};
@@ -9949,22 +9965,9 @@ fn a_symbol_whose_placed_pdf_isnt_read_whole_isnt_kept() {
     let page = |resources: &str, content: &str| PdfPage { resources: resources.into(), ..PdfPage::new(10.0, 10.0, content) };
     let font = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
     let typed = pdf(&[page(font, &format!("{square} BT /F1 3 Tf 1 3 Td (Hi) Tj ET"))], None);
-    let tile = "0 0 1 rg 0 0 1 1 re f";
-    let tile = format!(
-        "<< /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 2 2] /XStep 2 /YStep 2 /Resources << >> /Length {} >>\nstream\n{tile}\nendstream",
-        tile.len()
-    );
+    let tile = tiling_pattern(1, font, "BT /F1 2 Tf 0 0 Td (H) Tj ET");
     let tiled = page(&format!("/Pattern << /P0 {} 0 R >>", first_extra(1)), "/Pattern cs /P0 scn 1 2 4 6 re f");
     let tiled = pdf_with(&[tiled], &[&tile], None);
-    // The pattern seen through an image mask that paints its left half.
-    let stencil = "<< /Type /XObject /Subtype /Image /Width 8 /Height 1 /ImageMask true /BitsPerComponent 1 /Filter /ASCIIHexDecode /Length 3 >>\nstream\n0F>\nendstream";
-    let g = first_extra(1);
-    let resources = format!("/Pattern << /P0 {g} 0 R >> /XObject << /Im0 {} 0 R >>", g + 1);
-    let masked = page(&resources, "/Pattern cs /P0 scn q 4 0 0 6 1 2 cm /Im0 Do Q");
-    let masked = pdf_with(&[masked], &[&tile, stencil], None);
-    let tint = "<< /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 1 0 0] /N 1 >>";
-    let ink = format!("/ColorSpace << /CS0 [/Separation /Harbor /DeviceCMYK {tint}] >>");
-    let spot = pdf(&[page(&ink, "/CS0 cs 1 scn 1 2 4 6 re f")], None);
     // An image of more pixels than an import reads.
     let huge = "<< /Type /XObject /Subtype /Image /Width 1000000 /Height 1000000 /BitsPerComponent 8 /ColorSpace /DeviceGray /Length 1 >>\nstream\n0\nendstream";
     let unread = page(&format!("/XObject << /Im0 {} 0 R >>", first_extra(1)), &format!("{square} q 4 0 0 6 1 2 cm /Im0 Do Q"));
@@ -9973,25 +9976,18 @@ fn a_symbol_whose_placed_pdf_isnt_read_whole_isnt_kept() {
     let report = |pdf: &[u8]| vectorcraft_pdf::import_with_report(pdf, &vectorcraft_pdf::ImportOptions::default()).unwrap();
     assert!(report(&unread).warnings.iter().any(|w| w == "an image could not be decoded and was skipped"));
     let imported = |pdf: &[u8]| report(pdf).document;
-    assert!(imported(&spot).swatches.iter().any(|s| s.spot));
     let mut texts = 0;
     imported(&typed).walk(|n| texts += usize::from(matches!(n.kind, NodeKind::Text(_))));
-    let tiles = [&tiled, &masked].map(|pdf| {
-        let mut tiles = 0;
-        imported(pdf).walk(|n| {
-            let pattern = |it: &AppearanceItem| matches!(it, AppearanceItem::Fill(f) if matches!(f.paint, Paint::Pattern { .. }));
-            tiles += usize::from(n.appearance.items.iter().any(pattern));
-        });
-        tiles
-    });
-    assert_eq!((texts, tiles), (1, [1, 1]));
+    let mut tile_texts = 0;
+    for n in imported(&tiled).patterns.iter().flat_map(|p| &p.art) {
+        n.walk(&mut |n| tile_texts += usize::from(matches!(n.kind, NodeKind::Text(_))));
+    }
+    assert_eq!((texts, tile_texts), (1, 1));
 
     let template = "%AI3_TemplateBox: 100.5 50.5 100.5 50.5\n";
     for (what, pdf, head) in [
         ("type", &typed, template),
-        ("a pattern", &tiled, template),
-        ("a pattern through an image mask", &masked, template),
-        ("a spot ink", &spot, template),
+        ("type in a pattern's tile", &tiled, template),
         ("an image that isn't read", &unread, template),
         ("a second page", &pdf(&[page("", square), page("", "")], None), template),
         ("art past the page", &tiny_pdf(10.0, "1 0 0 rg 1 2 14 6 re f"), template),
@@ -10006,6 +10002,287 @@ fn a_symbol_whose_placed_pdf_isnt_read_whole_isnt_kept() {
         let (id, _) = &r.unread[0];
         assert_eq!(r.doc.node(*id).and_then(|n| n.geometric_bounds()), Some(Rect::new(18.0, 48.0, 22.0, 52.0)), "{what}");
     }
+}
+
+/// A PDF's tiling pattern with tiles of 2 points that draw `content` with `resources`: in colors of
+/// its own (`paint_type` 1) or in the color it is painted with (2).
+pub(crate) fn tiling_pattern(paint_type: u8, resources: &str, content: &str) -> String {
+    format!(
+        "<< /PatternType 1 /PaintType {paint_type} /TilingType 1 /BBox [0 0 2 2] /XStep 2 /YStep 2 /Resources << {resources} >> /Length {} >>\nstream\n{content}\nendstream",
+        content.len()
+    )
+}
+
+/// A tile with a blue, a red and a green square of 1 point, and a clear one: no turn or mirror of it
+/// draws the same.
+const THREE_SQUARES: &str = "0 0 1 rg 0 0 1 1 re f 1 0 0 rg 1 0 1 1 re f 0 1 0 rg 0 1 1 1 re f";
+
+/// The resources of a page or tile that paints with the spot ink Harbor as `/CS0`, whose color is
+/// the CMYK `color`.
+pub(crate) fn harbor(color: &str) -> String {
+    let tint = format!("<< /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [{color}] /N 1 >>");
+    format!("/ColorSpace << /CS0 [/Separation /Harbor /DeviceCMYK {tint}] >>")
+}
+
+/// A PDF with one page of 10 points holding `content`, with the patterns `patterns` as `/P0`, `/P1`…
+/// and the resources `resources`.
+pub(crate) fn patterned_pdf(patterns: &[&str], resources: &str, content: &str) -> Vec<u8> {
+    use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
+
+    let names: String = (0..patterns.len()).map(|i| format!("/P{i} {} 0 R ", first_extra(1) + i)).collect();
+    let page = PdfPage { resources: format!("/Pattern << {names}>> {resources}"), ..PdfPage::new(10.0, 10.0, content) };
+    pdf_with(&[page], patterns, None)
+}
+
+/// The colors at the middle of the 24 squares of 1 point in the box from (1, 2) to (5, 8) of a page,
+/// which `place` takes to where `doc` shows it.
+fn placed_squares(doc: &Document, place: Affine) -> Vec<[u8; 3]> {
+    let image = vectorcraft_testkit::raster::render_region(doc, Rect::new(0.0, 0.0, 200.0, 100.0), 8.0);
+    let at = |x: u32, y: u32| {
+        let p = place * Point::new(f64::from(x) + 0.5, f64::from(y) + 0.5);
+        image.over_white((p.x * 8.0) as u32, (p.y * 8.0) as u32)
+    };
+    (2..8).flat_map(|y| (1..5).map(move |x| (x, y))).map(|(x, y)| at(x, y)).collect()
+}
+
+/// Asserts that `doc` shows the box of [`placed_squares`] at `place` in the colors `want`.
+fn assert_placed_squares(doc: &Document, place: Affine, want: &[[u8; 3]], what: &str) {
+    let got = placed_squares(doc, place);
+    assert_eq!(got.len(), want.len(), "{what}");
+    for (i, (got, want)) in got.iter().zip(want).enumerate() {
+        let off = got.iter().zip(want).map(|(a, b)| a.abs_diff(*b)).max();
+        assert!(off.is_some_and(|off| off <= 8), "{what}: square {i} is {got:?}, not {want:?}");
+    }
+}
+
+/// The template box that puts art space's origin at canvas (8091, 8242), before `symbol` as the
+/// file's only symbol, `Placed`, and a layer holding `shown`.
+fn with_placed_symbol(art: &str, shown: &str) -> String {
+    format!("%AI3_TemplateBox: 100.5 50.5 100.5 50.5\n{}{}", symbols(&symbol("Placed", art, 5)), layer(shown))
+}
+
+/// The patterns that the paints of `n` and what it holds name, in order.
+fn patterns_painted(n: &Node) -> Vec<String> {
+    let mut names = vec![];
+    vectorcraft_doc::swatches::visit_node_paints(n, &mut |paint| {
+        if let Paint::Pattern { pattern, .. } = paint {
+            names.push(pattern.clone());
+        }
+    });
+    names
+}
+
+/// The names of the spot swatches of `doc`.
+fn spot_names(doc: &Document) -> Vec<&str> {
+    doc.swatches_iter().filter(|s| s.spot).map(|s| s.name.as_str()).collect()
+}
+
+/// A placed PDF painted with a pattern or a spot ink shows as the PDF opened alone does, on a layer
+/// and in a symbol, also placed larger, turned and mirrored: a pattern in its own colors, one in two
+/// colors it is painted with, one whose tile paints with another, one that strokes, one seen through
+/// an image mask, one with a spot ink in its tile, and a spot ink alone. The document has each
+/// different tile once, with a swatch, and the ink's spot swatch, and the art names only those.
+#[test]
+fn a_placed_pdf_keeps_its_patterns_and_spot_inks() {
+    use vectorcraft_testkit::pdf::first_extra;
+
+    let fill = "/Pattern cs /P0 scn 1 2 4 6 re f";
+    let own = tiling_pattern(1, "", THREE_SQUARES);
+    let stencil = tiling_pattern(2, "", "0 0 1 1 re f");
+    let two_colors = "/CP cs 0 0 1 /P0 scn 1 2 4 3 re f 1 0 0 /P0 scn 1 5 4 3 re f";
+    let second = format!("/Pattern << /P1 {} 0 R >>", first_extra(1) + 1);
+    let nested = tiling_pattern(1, &second, "/Pattern cs /P1 scn 0 0 1 2 re f 1 0 1 rg 1 0 1 1 re f");
+    // An image mask that paints its left half.
+    let mask = "<< /Type /XObject /Subtype /Image /Width 8 /Height 1 /ImageMask true /BitsPerComponent 1 /Filter /ASCIIHexDecode /Length 3 >>\nstream\n0F>\nendstream";
+    let image = format!("/XObject << /Im0 {} 0 R >>", first_extra(1) + 1);
+    let ink = harbor("0 1 0 0");
+    let inked = tiling_pattern(1, &ink, "/CS0 cs 1 scn 0 0 1 1 re f 0 0 1 rg 1 0 1 1 re f");
+    let turned = |art: String| art.replacen("1 0 0 -1 ", "0 1 1 0 ", 1);
+    for (what, pdf, patterns, inks) in [
+        ("a pattern", patterned_pdf(&[&own], "", fill), 1, 0),
+        ("a pattern in two colors", patterned_pdf(&[&stencil], "/ColorSpace << /CP [/Pattern /DeviceRGB] >>", two_colors), 2, 0),
+        ("a pattern in a pattern", patterned_pdf(&[&nested, &own], "", fill), 2, 0),
+        ("a pattern that strokes", patterned_pdf(&[&own], "", "/Pattern cs /P0 scn /Pattern CS /P0 SCN 2 w 1 2 4 6 re B"), 1, 0),
+        ("a pattern through an image mask", patterned_pdf(&[&own, mask], &image, "/Pattern cs /P0 scn q 4 0 0 6 1 2 cm /Im0 Do Q"), 1, 0),
+        ("a pattern with a spot ink", patterned_pdf(&[&inked], "", fill), 1, 1),
+        ("a spot ink", patterned_pdf(&[], &ink, "/CS0 cs 1 scn 1 2 4 6 re f"), 0, 1),
+    ] {
+        let alone = vectorcraft_pdf::import_with_report(&pdf, &vectorcraft_pdf::ImportOptions::default()).unwrap().document;
+        let want = placed_squares(&alone, Affine::IDENTITY);
+        assert!(want.iter().any(|c| *c != [255; 3]), "{what}: the PDF alone draws something");
+        let in_symbol = |art: String, larger: bool| {
+            let m = if larger { [2.0, 0.0, 0.0, -2.0, 100.0, 50.0] } else { [1.0, 0.0, 0.0, -1.0, 20.0, 50.0] };
+            with_placed_symbol(&art, &instance("Placed", m))
+        };
+        let symbol_art = || placed_pdf(&pdf, -8104.0, 8257.0);
+        for (at, body, place) in [
+            ("on a layer", layer(&placed_pdf(&pdf, 100.0, 50.0)), Affine::translate((110.0, 60.0))),
+            (
+                "twice as large",
+                layer(&placed_pdf(&pdf, 80.0, 60.0).replacen("1 0 0 -1 ", "2 0 0 -2 ", 1)),
+                Affine::new([2.0, 0.0, 0.0, 2.0, 100.0, 60.0]),
+            ),
+            ("turned", layer(&turned(placed_pdf(&pdf, 0.0, 0.0))), Affine::new([0.0, -1.0, 1.0, 0.0, 10.0, 90.0])),
+            ("mirrored", layer(&placed_pdf(&pdf, 100.0, 20.0).replacen("1 0 0 -1 ", "1 0 0 1 ", 1)), Affine::new([1.0, 0.0, 0.0, -1.0, 110.0, 70.0])),
+            ("in a symbol", in_symbol(symbol_art(), false), Affine::translate((17.0, 45.0))),
+            ("in a symbol twice as large", in_symbol(symbol_art(), true), Affine::new([2.0, 0.0, 0.0, 2.0, 94.0, 40.0])),
+            ("turned in a symbol", in_symbol(turned(placed_pdf(&pdf, -8106.0, 8229.0)), false), Affine::new([0.0, -1.0, 1.0, 0.0, 15.0, 53.0])),
+        ] {
+            let what = format!("{what} {at}");
+            let r = read_ok(&body);
+            assert!(r.unread.is_empty(), "{what}: {:?} {:?}", r.unread, r.warnings);
+            assert_placed_squares(&r.doc, place, &want, &what);
+            let (mut painted, mut linked) = (vec![], vec![]);
+            r.doc.visit_paints(&mut |paint| match paint {
+                Paint::Pattern { pattern, .. } => painted.push(pattern.clone()),
+                Paint::Solid { swatch: Some(link), .. } => linked.push(link.clone()),
+                _ => {}
+            });
+            assert_eq!(r.doc.patterns.len(), patterns, "{what}");
+            assert_eq!(painted.is_empty(), patterns == 0, "{what}");
+            for name in &painted {
+                assert!(r.doc.pattern(name).is_some(), "{what}: {name}");
+            }
+            for p in &r.doc.patterns {
+                let paints = |s: &&Swatch| matches!(&s.paint, Paint::Pattern { pattern, .. } if *pattern == p.name);
+                assert_eq!(r.doc.swatches_iter().filter(paints).count(), 1, "{what}: {}", p.name);
+            }
+            assert_eq!(spot_names(&r.doc), vec!["Harbor"; inks], "{what}");
+            linked.dedup();
+            assert_eq!(linked, vec!["Harbor"; inks], "{what}");
+        }
+    }
+}
+
+/// Placed PDFs with the same tile, on layers and in a symbol, paint with one pattern, and one with
+/// another tile of the same name in its PDF with a second. Neither takes the name of a pattern the
+/// file defines.
+#[test]
+fn placed_pdfs_with_the_same_tile_share_a_pattern() {
+    let pdf = |tile: &str| patterned_pdf(&[&tiling_pattern(1, "", tile)], "", "/Pattern cs /P0 scn 1 2 4 6 re f");
+    let (three, one) = (pdf(THREE_SQUARES), pdf("0 0 1 rg 0 0 1 1 re f"));
+    let shown = placed_pdf(&three, 0.0, 50.0) + &placed_pdf(&one, 50.0, 50.0) + &placed_pdf(&three, 100.0, 50.0);
+    let body = with_placed_symbol(&placed_pdf(&three, -8104.0, 8257.0), &shown);
+    let own = "%AI3_BeginPattern: (Placed Pattern)\n(Placed Pattern) 0 0 40 40\n%_0 A\n%_0 0 m\n%_40 0 L\n%_40 40 L\n%_0 40 L\n%_n\n\
+               %_0 .5 1 0 k\n%_10 10 m\n%_30 10 L\n%_30 30 L\n%_10 30 L\n%_f\nE\n%AI3_EndPattern\n";
+    for (own, names) in [("", &["Placed Pattern", "Placed Pattern 2"][..]), (own, &["Placed Pattern", "Placed Pattern 2", "Placed Pattern 3"][..])] {
+        let r = read_ok(&format!("{own}{body}"));
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        let have: Vec<&str> = r.doc.patterns.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(have, names);
+        let [.., first, second] = names else { panic!("two names") };
+        assert_eq!(patterns_painted(&r.doc.layers[0]), [*first, *second, *first]);
+        assert_eq!(patterns_painted(&r.doc.symbols[0].art), [*first]);
+    }
+}
+
+/// The spot ink of a placed PDF takes the document's spot swatch of its name and color, keeping its
+/// tint, and an ink of that name in another color a numbered swatch, whether the first of the name
+/// is the file's own color or another placed PDF's.
+#[test]
+fn a_placed_pdfs_spot_ink_takes_the_swatch_of_its_color() {
+    let square = |color: &str, tint: &str| patterned_pdf(&[], &harbor(color), &format!("/CS0 cs {tint} scn 1 2 4 6 re f"));
+    let shown = placed_pdf(&square("0 1 0 0", "1"), 0.0, 50.0)
+        + &placed_pdf(&square("1 0 0 0", "1"), 50.0, 50.0)
+        + &placed_pdf(&square("0 1 0 0", "0.5"), 100.0, 50.0);
+    for (header, magenta, cyan) in [("", "Harbor", "Harbor 2"), ("%%CMYKCustomColor: 1 0 0 0 (Harbor)\n", "Harbor 2", "Harbor")] {
+        let r = read(stream_with_header(header, &layer(&shown)).as_bytes()).unwrap();
+        assert_eq!(spot_names(&r.doc), ["Harbor", "Harbor 2"], "{header}");
+        let mut links = vec![];
+        vectorcraft_doc::swatches::visit_node_paints(&r.doc.layers[0], &mut |paint| {
+            if let Paint::Solid { swatch: Some(link), tint, .. } = paint {
+                links.push((link.clone(), (tint * 100.0).round() as i32));
+            }
+        });
+        assert_eq!(links, [(magenta.to_string(), 100), (cyan.to_string(), 100), (magenta.to_string(), 50)], "{header}");
+        for (name, want) in [(magenta, Color::cmyk(0.0, 1.0, 0.0, 0.0)), (cyan, Color::cmyk(1.0, 0.0, 0.0, 0.0))] {
+            let have = r.doc.swatch(name).map(|s| s.paint.clone());
+            assert!(matches!(have, Some(Paint::Solid { color, .. }) if vectorcraft_color::recolor::same_color(color, want)), "{header}: {have:?}");
+        }
+    }
+}
+
+/// A placed PDF whose spot ink only a separated image has a plate for brings the ink's swatch.
+#[test]
+fn a_placed_pdfs_separated_image_brings_the_swatch_of_its_ink() {
+    use vectorcraft_testkit::pdf::first_extra;
+
+    // The first component is black, and the second the ink: magenta and yellow.
+    let space = format!("[/DeviceN [/Black /Harbor] /DeviceCMYK {} 0 R]", first_extra(1) + 1);
+    let code = "{ dup 3 -1 roll 0 4 1 roll }";
+    let tint = format!("<< /FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1 0 1] /Length {} >>\nstream\n{code}\nendstream", code.len());
+    let image =
+        format!("<< /Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace {space} /BitsPerComponent 8 /Length 4 >>\nstream\nAzzA\nendstream");
+    let resources = format!("/XObject << /Im0 {} 0 R >>", first_extra(1));
+    let pdf = patterned_pdf(&[&image, &tint], &resources, "q 4 0 0 6 1 2 cm /Im0 Do Q");
+    let r = read(stream(&layer(&placed_pdf(&pdf, 0.0, 50.0))).as_bytes()).unwrap();
+    assert_eq!(r.doc.images.values().filter(|image| image.is_separated()).count(), 1, "{:?}", r.warnings);
+    assert_eq!(spot_names(&r.doc), ["Harbor"]);
+}
+
+/// The objects in the tiles of a placed PDF's patterns count toward the objects an import reads,
+/// once for a tile that several placed PDFs have.
+#[test]
+fn the_tiles_of_placed_pdfs_count_toward_the_objects_read() {
+    let tiled = |tile: &str| placed_pdf(&patterned_pdf(&[&tiling_pattern(1, "", tile)], "", "/Pattern cs /P0 scn 1 2 4 6 re f"), 0.0, 50.0);
+    let plain = placed_pdf(&tiny_pdf(10.0, "1 0 0 rg 1 2 4 6 re f"), 0.0, 50.0);
+    let count = |art: &str| objects_read(stream(&layer(art)).as_bytes()).unwrap();
+    let (one, two) = (tiled("0 0 1 rg 0 0 1 1 re f"), tiled("0 0 1 rg 0 0 1 1 re f 1 0 0 rg 1 0 1 1 re f"));
+    let (none, fewer, more) = (count(&plain), count(&one), count(&two));
+    assert!(fewer > none, "the tile's objects");
+    assert_eq!(more, fewer + 1, "another object in the tile");
+    let (plain_twice, tiled_twice) = (count(&plain.repeat(2)), count(&two.repeat(2)));
+    assert_eq!(tiled_twice - more, plain_twice - none, "the same tile again");
+}
+
+/// A `.ai` saved from a document with a placed PDF's pattern and spot ink, on a layer and in a
+/// symbol, opens again with both, in the same colors.
+#[test]
+fn a_placed_pdfs_patterns_and_spot_inks_save_and_open_again() {
+    let tile = tiling_pattern(1, "", THREE_SQUARES);
+    let pdf = patterned_pdf(&[&tile], &harbor("0 1 0 0"), "/Pattern cs /P0 scn 1 2 4 3 re f /CS0 cs 1 scn 1 5 4 3 re f");
+    let in_symbol = with_placed_symbol(&placed_pdf(&pdf, -8104.0, 8257.0), &instance("Placed", [1.0, 0.0, 0.0, -1.0, 20.0, 50.0]));
+    let opts = crate::ai_editing::AiEditingOptions { title: "Placed".into(), created: Some(0), ..Default::default() };
+    for (what, body, place) in [
+        ("on a layer", layer(&placed_pdf(&pdf, 100.0, 50.0)), Affine::translate((110.0, 60.0))),
+        ("in a symbol", in_symbol, Affine::translate((17.0, 45.0))),
+    ] {
+        let doc = read_ok(&body).doc;
+        let want = placed_squares(&doc, place);
+        let kinds: std::collections::HashSet<_> = want.iter().collect();
+        assert!(kinds.len() > 3, "{what}: the squares and the ink draw: {want:?}");
+        let (private, notes) = crate::ai_editing::private_data(&doc, &opts).unwrap();
+        let back = crate::ai_alone(&private.data).unwrap().0;
+        assert_placed_squares(&back, place, &want, what);
+        assert_eq!(back.symbols.len(), doc.symbols.len(), "{what}: {notes:?}");
+        assert!(back.pattern("Placed Pattern").is_some(), "{what}: {notes:?}");
+        assert_eq!(spot_names(&back), ["Harbor"], "{what}: {notes:?}");
+    }
+}
+
+/// The symbols read for a file that opens from its page come with the patterns and spot inks of the
+/// placed PDFs in them, the patterns under names the page's patterns don't have.
+#[test]
+fn symbols_read_beside_a_page_bring_their_placed_pdfs_patterns_and_inks() {
+    let tile = tiling_pattern(1, "", THREE_SQUARES);
+    let pdf = patterned_pdf(&[&tile], &harbor("0 1 0 0"), "/Pattern cs /P0 scn 1 2 4 3 re f /CS0 cs 1 scn 1 5 4 3 re f");
+    let data = stream(&with_placed_symbol(&placed_pdf(&pdf, -8104.0, 8257.0), ""));
+    let mut page = Document::new(100.0, 100.0);
+    page.patterns.push(vectorcraft_doc::PatternDef::new("Placed Pattern", vec![]));
+    let read = super::symbols(data.as_bytes(), &page, &mut Names::default()).expect("the symbol");
+    assert_eq!(read.symbols.len(), 1);
+    let names: Vec<&str> = read.patterns.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, ["Placed Pattern 2"]);
+    assert_eq!(patterns_painted(&read.symbols[0].0.art), names);
+    let inks: Vec<&str> = read.swatches.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(inks, ["Harbor"]);
+    let mut links = vec![];
+    vectorcraft_doc::swatches::visit_node_paints(&read.symbols[0].0.art, &mut |paint| {
+        if let Paint::Solid { swatch: Some(link), .. } = paint {
+            links.push(link.clone());
+        }
+    });
+    assert_eq!(links, inks);
 }
 
 #[test]
