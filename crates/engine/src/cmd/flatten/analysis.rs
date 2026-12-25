@@ -558,7 +558,10 @@ impl Scratch {
                 let mut left = sc.symbol_nodes_left;
                 let masks_fit = sc.draw_mask_art(&mut art, &mut left, false, output, &|art| {
                     place(art);
-                    art.appearance.effects.extend(placed.effects_as_group());
+                    // A distorted Repeater's boundary effects run before its own effects.
+                    let first = std::mem::take(&mut art.appearance.effects);
+                    art.take_effects_as_group(placed);
+                    art.appearance.effects.splice(0..0, first);
                 });
                 sc.symbol_nodes_left = left;
                 if !masks_fit {
@@ -1012,7 +1015,7 @@ impl Scratch {
         }
         let mut failed_bakes = None;
         let made = match &n.kind {
-            NodeKind::Text(_) if self.clipping => outlined_clipping_text(n),
+            NodeKind::Text(_) if self.clipping => outlined_clipping_text(&self.doc, n),
             NodeKind::Text(_) => self.outlined_type(n),
             NodeKind::SymbolInstance { symbol, .. } => self.instance_art(n, symbol, output),
             NodeKind::PlacedDocument(p) => self.placed_art(n, p, output),
@@ -1029,10 +1032,10 @@ impl Scratch {
                 // A distorted Repeater expands to the group carrying its boundary's effects, which
                 // run before the Repeater's own.
                 let distortion = expanded.appearance.effects.clone();
-                let mut carried = carry(n, expanded);
+                let mut carried = carry(&self.doc, n, expanded, self.clipping);
                 if !distortion.is_empty() {
-                    let own = std::mem::replace(&mut carried.appearance.effects, distortion);
-                    carried.appearance.effects.extend(own);
+                    carried.appearance.effects = distortion;
+                    effects::take_live_effects(&self.doc, &mut carried, n, self.clipping || n.is_clipping_path());
                 }
                 Some(carried)
             }
@@ -1216,7 +1219,7 @@ impl Scratch {
             })),
             ..n.clone()
         };
-        let mut g = carry(n, vectorcraft_doc::live::expanded_group(&copy, None));
+        let mut g = carry(&self.doc, n, vectorcraft_doc::live::expanded_group(&copy, None), false);
         g.children().filter(|c| !c.is_empty())?;
         // Own paint follows the placement's frame, not the bounds of its source artwork.
         // Prepare it in the parent's resources before borrowing the placed file's brushes.
@@ -1476,7 +1479,7 @@ pub(super) fn shows_transparent_tiles(d: &Document, n: &Node, o: &FlattenOptions
 pub(crate) fn instance_group(d: &Document, n: &Node) -> Option<Node> {
     let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
     let art = d.symbols.iter().find(|s| &s.name == symbol).map(|s| vectorcraft_render::instance_art(&s.art, n));
-    art.and_then(|a| effects::outline_art(Some(d), n, Some(&a))).map(|g| carry(n, g))
+    art.and_then(|a| effects::outline_art(Some(d), n, Some(&a))).map(|g| carry(d, n, g, false))
 }
 
 /// [`instance_group`], except that an instance on a perspective plane gives the art drawn for it
@@ -1501,9 +1504,9 @@ fn drawn_in_perspective(d: &Document, n: &Node, symbol_art: Option<&Node>) -> Op
 }
 
 /// Type as outlines painted like it ([`effects::outline_text`]), keeping its transparency. Its
-/// inline graphics are left out: they add nothing to a region to clip by.
-pub(crate) fn outlined_text(n: &Node) -> Option<Node> {
-    effects::outline_text(n).map(|g| Node { knockout: Knockout::Off, ..carry(n, g) })
+/// inline graphics are left out: they add nothing to a region to clip by. `clipping`: [`carry`].
+pub(crate) fn outlined_text(doc: &Document, n: &Node, clipping: bool) -> Option<Node> {
+    effects::outline_text(n).map(|g| Node { knockout: Knockout::Off, ..carry(doc, n, g, clipping) })
 }
 
 /// Whether `n` is type with inline graphics.
@@ -1516,7 +1519,7 @@ pub(super) fn holds_graphics(n: &Node) -> bool {
 /// graphics are instances of the symbols of `doc` instead ([`outlined_text_with_instances`]).
 pub(crate) fn outlined_text_with_graphics(doc: &Document, n: &Node) -> Option<Node> {
     match effects::outline_text_with_complete_graphics(doc, n) {
-        Some(g) => Some(Node { knockout: Knockout::Off, ..carry(n, g) }),
+        Some(g) => Some(Node { knockout: Knockout::Off, ..carry(doc, n, g, false) }),
         None => outlined_text_with_instances(doc, n),
     }
 }
@@ -1524,7 +1527,7 @@ pub(crate) fn outlined_text_with_graphics(doc: &Document, n: &Node) -> Option<No
 /// [`outlined_text`] with the type's inline graphics as instances of the symbols of `doc`
 /// ([`effects::outline_text_with_instances`]).
 fn outlined_text_with_instances(doc: &Document, n: &Node) -> Option<Node> {
-    effects::outline_text_with_instances(doc, n).map(|g| Node { knockout: Knockout::Off, ..carry(n, g) })
+    effects::outline_text_with_instances(doc, n).map(|g| Node { knockout: Knockout::Off, ..carry(doc, n, g, false) })
 }
 
 /// [`outlined_text_with_graphics`], except that type on a perspective plane becomes the art drawn
@@ -1539,8 +1542,8 @@ pub(crate) fn outlined_text_as_drawn(doc: &Document, n: &Node) -> Option<Node> {
 /// Type `n` in a clipping path as a path of the region the canvas clips by
 /// ([`effects::clip_outline`]): its letters, without what else the type paints. Type that gives no
 /// region gives its outlines, which then hold nothing to clip by.
-pub(super) fn outlined_clipping_text(n: &Node) -> Option<Node> {
-    let Some(mut region) = effects::clip_region_path(n) else { return outlined_text(n) };
+pub(super) fn outlined_clipping_text(doc: &Document, n: &Node) -> Option<Node> {
+    let Some(mut region) = effects::clip_region_path(n) else { return outlined_text(doc, n, true) };
     region.set_clipping_path(n.is_clipping_path());
     Some(region)
 }
@@ -1804,7 +1807,7 @@ fn outline_text_as(d: &mut Document, id: NodeId, clips: Clips, live: Option<(Nod
     let region = !matches!(clips, Clips::Nothing);
     let (outlines, from) = match live {
         Some(live) => live,
-        None if region => (outlined_clipping_text(&text)?, text),
+        None if region => (outlined_clipping_text(d, &text)?, text),
         None => (outlined_text_as_drawn(d, &text)?, text),
     };
     let mut outlines = Node { visible: from.visible, locked: from.locked, ..d.reid(&outlines) };
@@ -1945,6 +1948,7 @@ fn separate_in_place(
     keep_sublayers(&mut separated);
     let mut out = OutlinedInPlace { id: text.id, painted: vec![], moved: None };
     outline_parts(d, &mut separated, text, outline, finish, &mut out);
+    effects::settle_object_pieces(d, &mut separated, in_clipping_path(d, holder));
     *d.node_mut(holder)? = separated;
     Some(out)
 }
@@ -2085,8 +2089,9 @@ pub(crate) fn in_clipping_path(d: &Document, id: NodeId) -> bool {
 
 /// `to` (art made from `from`, which is no group or layer) with `from`'s name, transparency, opacity
 /// mask and effects, without the visible Pathfinder effects, which do nothing on `from` and would
-/// combine its art ([`Node::effects_as_group`], [`vectorcraft_doc::symbol_overrides::drop_instance_pathfinder`]).
-pub(crate) fn carry(from: &Node, mut to: Node) -> Node {
+/// combine its art, unless its 3D effect builds faces for them ([`effects::take_group_effects`]).
+/// `clipping` tells whether `from`, an object for `doc`, is in a clipping path there.
+pub(crate) fn carry(doc: &Document, from: &Node, mut to: Node, clipping: bool) -> Node {
     to.set_clipping_path(from.is_clipping_path());
     to.name = from.name.clone();
     to.opacity = from.opacity;
@@ -2094,8 +2099,7 @@ pub(crate) fn carry(from: &Node, mut to: Node) -> Node {
     to.isolate = from.isolate;
     to.knockout_shape = from.knockout_shape;
     to.extras_mut().mask = from.extras().mask.clone();
-    to.appearance.effects = from.effects_as_group();
-    vectorcraft_doc::symbol_overrides::drop_instance_pathfinder(from, &mut to.appearance.effects);
+    effects::take_group_effects(doc, &mut to, from, || clipping || from.is_clipping_path());
     to
 }
 

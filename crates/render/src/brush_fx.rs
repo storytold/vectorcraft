@@ -375,19 +375,15 @@ thread_local! {
 }
 
 /// What `measure` returns when [`pad`] is [`edge_pad`], so that what it sizes gets no room for points
-/// that brush art may not draw. [`SymbolBoxes`] keep what they measure, so `measure` needs its own,
-/// or ones that are not culled by later ([`sizing`]).
+/// that brush art may not draw. [`SymbolBoxes`] keep the reaches measured so apart from those culling
+/// uses ([`leaves_points_out`]).
 pub(crate) fn without_points<T>(measure: impl FnOnce() -> T) -> T {
     leaving_out(&POINTS_LEFT_OUT, true, measure)
 }
 
-/// `measure` of `n` [`without_points`], with symbol boxes of its own when `n` holds a brushed stroke.
-pub(crate) fn sizing<T>(symbols: &SymbolBoxes, n: &Node, measure: impl FnOnce(&SymbolBoxes) -> T) -> T {
-    if POINTS_LEFT_OUT.get() || !holds_brushed(symbols, n) {
-        return measure(symbols);
-    }
-    let own = symbols.unmeasured();
-    without_points(|| measure(&own))
+/// Is [`without_points`] measuring?
+pub(crate) fn leaves_points_out() -> bool {
+    POINTS_LEFT_OUT.get()
 }
 
 /// What `measure` returns when [`pad`], [`art_bounds`] and the art bounds of paths

@@ -25,8 +25,8 @@ pub fn painted_bounds_with(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
 }
 
 /// The bounds an image or a picture of all that `n` paints is sized by: [`painted_bounds`], or for art
-/// with brushed strokes its [`output_bounds`], which hold the brush art drawn and leave no room for the
-/// points it can run to at corners. `n` itself counts as visible.
+/// with brushed strokes its [`effect_bounds`] and the brush art drawn, without the room for the points
+/// it can run to at corners. `n` itself counts as visible.
 pub fn painted_extent(doc: &Document, n: &Node) -> Option<Rect> {
     as_drawn(doc, n, painted_extent_with)
 }
@@ -36,12 +36,11 @@ pub fn painted_extent_with(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     if !brush_fx::holds_brushed(symbols, n) {
         return painted_bounds_with(symbols, n);
     }
-    if n.visible {
-        return output_bounds(symbols, n);
+    let mut shown = std::borrow::Cow::Borrowed(n);
+    if !n.visible {
+        shown.to_mut().visible = true;
     }
-    let mut shown = n.clone();
-    shown.visible = true;
-    output_bounds(symbols, &shown)
+    brush_fx::without_points(|| craft_geom::union_opt(effect_bounds(symbols, &shown), fx::brush_art_bounds(symbols, &shown)))
 }
 
 /// [`painted_bounds`] of `n` without the room it leaves for brush art past the brushed strokes of
@@ -55,7 +54,29 @@ pub fn painted_extent_with(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
 /// conservative viewport bounds after the shared output placement limit.
 pub fn effect_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     let _brushes = BrushOwners::name();
-    brush_fx::sizing(symbols, n, |symbols| effect_bounds_with(symbols, n, None, None))
+    brush_fx::without_points(|| effect_bounds_with(symbols, n, None, None))
+}
+
+/// [`effect_bounds`] of `n` for an export's crop: type in it, in the symbols and live objects it
+/// shows too, is measured by the outlines of its letters and their strokes. [`effect_bounds`] keeps
+/// the layout box of type with room for the longest miters its strokes can have. `None` when `n`
+/// draws only blank type.
+pub fn export_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    brush_fx::without_points(|| letters_bounds(symbols, n))
+}
+
+fn letters_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    if !fx::export_measures_letters(symbols, n) {
+        return effect_bounds(symbols, n);
+    }
+    match &n.kind {
+        NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false }
+            if !fx::has_object_fx(n) && !crate::effects::has_pathfinder(n) && n.extras().shaper.is_none() =>
+        {
+            children.iter().fold(None, |acc, c| craft_geom::union_opt(acc, letters_bounds(symbols, c)))
+        }
+        _ => fx::export_cull_bounds(symbols, n),
+    }
 }
 
 /// [`effect_bounds`] of `n` without any brush art, in live objects, symbol art, placed documents and
@@ -67,12 +88,12 @@ pub fn effect_bounds_without_brush_art(symbols: &SymbolBoxes, n: &Node) -> Optio
     brush_fx::without_brush_art(|| effect_bounds(&symbols, n))
 }
 
-/// [`effect_bounds`] of `n` grown to the brush art its brushed strokes draw, and to that of the
+/// [`export_bounds`] of `n` grown to the brush art its brushed strokes draw, and to that of the
 /// objects, symbol instances and placed documents in it: what an export crops to so that it holds
 /// all of `n`.
 pub fn output_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     let _brushes = BrushOwners::name();
-    brush_fx::sizing(symbols, n, |symbols| craft_geom::union_opt(effect_bounds(symbols, n), fx::brush_art_bounds(symbols, n)))
+    brush_fx::without_points(|| craft_geom::union_opt(export_bounds(symbols, n), fx::brush_art_bounds(symbols, n)))
 }
 
 impl crate::Renderer {
@@ -135,7 +156,7 @@ pub(crate) fn effect_bounds_with(
                     None => return fx::plain_cull_bounds(symbols, n),
                 },
             };
-            clipping_result_bounds_with(symbols, n, &items, |c| {
+            clipping_result_bounds_with(symbols, n, &items, fx::plain_cull_bounds(symbols, n), |c| {
                 let painted = painted_result_held(symbols.document(), c, renderer.as_deref_mut());
                 effect_bounds_with(symbols, &painted, Some(&painted), renderer.as_deref_mut())
             })
@@ -159,16 +180,16 @@ pub(crate) fn effect_bounds_with(
     }
 }
 
-/// Bounds of the region a clipping layer shows and the art its Pathfinder result draws past it.
+/// Bounds of `shown`, the region a clipping layer shows, and the art its Pathfinder result draws past it.
 /// Kept members use `member_bounds`, which omits blank result descendants. Geometry that
 /// clips or supplies container paint or a Rasterize image remains intact.
 pub(crate) fn clipping_result_bounds_with(
     symbols: &SymbolBoxes,
     n: &Node,
     items: &[Arc<Node>],
+    shown: Option<Rect>,
     mut member_bounds: impl FnMut(&Arc<Node>) -> Option<Rect>,
 ) -> Option<Rect> {
-    let shown = fx::plain_cull_bounds(symbols, n);
     let retained: std::collections::HashSet<*const Node> = n.children().into_iter().flatten().map(Arc::as_ptr).collect();
     container_result_pieces(n, items).filter(|c| result_piece_paints(c)).fold(shown, |acc, c| {
         let bounds = if retained.contains(&Arc::as_ptr(c)) {
@@ -402,7 +423,7 @@ fn with_placed_resources<R>(symbols: &SymbolBoxes, n: &Node, measure: impl FnOnc
     // Asked first, as `symbols` keep the answer: without a file read, `n` is not walked.
     let placed = symbols.placed_resources().filter(|_| crate::placed_document::shows_placed_document(symbols, n));
     let placed = placed.as_deref().map(Document::symbol_boxes);
-    brush_fx::sizing(placed.as_ref().unwrap_or(symbols), n, measure)
+    brush_fx::without_points(|| measure(placed.as_ref().unwrap_or(symbols)))
 }
 
 /// [`drawn_bounds_with`] without the reach of `n`'s own raster effects: what they run on.
