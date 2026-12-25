@@ -162,31 +162,43 @@ fn probe_bounds(path: &BezPath) -> Rect {
 }
 
 /// Hit a filled outline along `probe`, whether the segment starts inside or reaches its boundary.
-fn segment_meets_outline(path: &BezPath, probe: Line) -> bool {
+pub(crate) fn segment_meets_outline(path: &BezPath, probe: Line) -> bool {
     fill_contains(path, FillRule::NonZero, probe.p0)
         || path.segments().any(|seg| !seg.intersect_line(probe).is_empty())
         || stroke_contains(path, 0.0, PROBE_TOL, probe.p0)
         || stroke_contains(path, 0.0, PROBE_TOL, probe.p1)
 }
 
-/// [`segment_meets_outline`] for the part of `outline` that an aligned stroke paints: `side` is the
-/// whole path, its fill rule and whether the stroke paints inside it. `None` for a stroke that paints
-/// on both sides.
-pub(crate) fn segment_meets_outline_on_side(outline: &BezPath, probe: Line, side: Option<(&BezPath, FillRule, bool)>) -> bool {
-    let Some((path, rule, inside)) = side else { return segment_meets_outline(outline, probe) };
-    // The fill closes each open subpath with a line that is not one of the path's segments.
+/// The edges of the fill of `path`: its segments, and the line that closes the fill of each open
+/// subpath, which is not one of them.
+pub(crate) fn fill_edges(path: &BezPath) -> impl Iterator<Item = PathSeg> {
     let els = path.elements();
-    let closing = subpaths(path).into_iter().filter(|(_, closed)| !closed).filter_map(|(r, _)| {
+    let closing = subpaths(path).into_iter().filter(|(_, closed)| !closed).filter_map(move |(r, _)| {
         let (start, end) = (els[r.start].end_point()?, els[r.end - 1].end_point()?);
         Some(PathSeg::Line(Line::new(end, start)))
     });
+    path.segments().chain(closing)
+}
+
+/// The parts of `probe` that are inside (`inside`) or outside the fill of `path` with `rule`, in order.
+pub(crate) fn probe_on_side(probe: Line, path: &BezPath, rule: FillRule, inside: bool) -> Vec<Line> {
+    #[cfg(test)]
+    PROBE_SPLITS.with(|splits| splits.set(splits.get() + 1));
     // Between these cuts the probe stays on one side of the path.
     let mut cuts = vec![0.0, 1.0];
-    cuts.extend(path.segments().chain(closing).flat_map(|seg| seg.intersect_line(probe)).map(|hit| hit.line_t.clamp(0.0, 1.0)));
+    cuts.extend(fill_edges(path).flat_map(|seg| seg.intersect_line(probe)).map(|hit| hit.line_t.clamp(0.0, 1.0)));
     cuts.sort_unstable_by(f64::total_cmp);
-    cuts.windows(2)
-        .filter(|t| t[1] > t[0])
-        .any(|t| fill_contains(path, rule, probe.eval(0.5 * (t[0] + t[1]))) == inside && segment_meets_outline(outline, probe.subsegment(t[0]..t[1])))
+    let mut spans: Vec<(f64, f64)> = Vec::new();
+    for t in cuts.windows(2).filter(|t| t[1] > t[0]) {
+        if fill_contains(path, rule, probe.eval(0.5 * (t[0] + t[1]))) != inside {
+            continue;
+        }
+        match spans.last_mut() {
+            Some(last) if last.1 == t[0] => last.1 = t[1],
+            _ => spans.push((t[0], t[1])),
+        }
+    }
+    spans.into_iter().map(|(t0, t1)| probe.subsegment(t0..t1)).filter(|span| span.p0 != span.p1).collect()
 }
 
 /// The outlines and input key for a stroke probed on this thread.
@@ -234,6 +246,10 @@ thread_local! {
     /// The number of misses in this thread's hit outline memo.
     #[cfg(test)]
     pub(super) static HIT_OUTLINE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+
+    /// How many probes [`probe_on_side`] split on this thread.
+    #[cfg(test)]
+    pub(crate) static PROBE_SPLITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The boundary of the area `outline` fills with the non-zero rule, without the edges that cancel
