@@ -1100,9 +1100,9 @@ impl<'a> Reader<'a> {
             });
             // A look at 0% opacity shows nothing that could draw apart from the page.
             let shows = !hidden && look.visible && look.opacity > 0.0;
-            let left_out = look.visual_bounds().filter(|_| shows && object.visible);
+            let left_out = crate::import::ai::envelope::shown_bounds(&look, None).filter(|_| shows && object.visible);
             if let Some(b) = left_out {
-                self.restyled.push(b);
+                self.restyled.push((object.id, b));
             }
             note_instance(&mut self.restyled_instances, &object, shows);
             // Warped type is checked against its look once it is laid out. The look stands in for

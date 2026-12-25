@@ -38,7 +38,7 @@ use vectorcraft_doc::live::{
 };
 use vectorcraft_doc::{
     Appearance, AppearanceItem, Arrowhead, Document, Effect, ImageBlob, LayerColor, LineCap, Node, NodeId, NodeKind, PatternDef, StrokeAlign,
-    StrokeLayer,
+    StrokeLayer, SymbolBoxes,
 };
 
 use super::masked_type::{InMask, fits, objects_in_masks, replace_in_masks};
@@ -1289,7 +1289,7 @@ impl WarpedType {
             let group = grouped.get(&one.slot).copied().filter(|g| doc.parent_of(id) == Some(*g));
             let Ok(look) = doc.remove(one.look) else { continue };
             if look.opacity > 0.0 && shown.contains(&one.look) && shown.contains(&id) {
-                restyled.extend(look.visual_bounds().and_then(|b| clipped_box(doc, id, b)));
+                restyled.extend(shown_bounds(&look, None).and_then(|b| ClipBoxes::new(doc).cut(&doc.index_path(id)?, b)));
             }
             let Some(text) = doc.node_mut(id) else { continue };
             text.appearance = one.styled.appearance.clone();
@@ -1507,6 +1507,24 @@ fn put_type(n: &mut Node, texts: &HashMap<NodeId, Node>) {
     }
 }
 
+/// The visual box of what `n` draws when it shows, symbol instances measured by their art in `symbols`
+/// ([`Node::visual_bounds_with`]): the hidden members of groups, at any depth, add nothing to it. One at
+/// 0% opacity does only where a group round it has a fill or stroke that draws, which is drawn along it.
+pub(crate) fn shown_bounds(n: &Node, symbols: Option<&SymbolBoxes>) -> Option<Rect> {
+    fn within(n: &Node, symbols: Option<&SymbolBoxes>, painted: bool) -> Option<Rect> {
+        if let NodeKind::Group { clip: false, .. } = n.kind {
+            let painted = painted || n.appearance.has_drawn_fill() || n.appearance.has_drawn_stroke();
+            let shown = n.editing_children().iter().filter(|c| c.visible && (painted || c.opacity > 0.0));
+            return n.visual_of_measured_members(shown.map(|c| (c.as_ref(), within(c, symbols, painted))), symbols);
+        }
+        match symbols {
+            Some(symbols) => n.visual_bounds_with(symbols),
+            None => n.visual_bounds(),
+        }
+    }
+    within(n, symbols, false)
+}
+
 /// Add to `out` the ids of `n` and what is in it, unless hidden.
 fn collect_shown(n: &Node, out: &mut BTreeSet<NodeId>) {
     if n.visible {
@@ -1609,16 +1627,67 @@ fn replaceable(doc: &Document, id: NodeId) -> bool {
     })
 }
 
-/// What the boxes of the clipping paths round object `id` of `doc` leave of `bounds`, or `None` when
-/// they leave nothing.
-fn clipped_box(doc: &Document, id: NodeId, bounds: Rect) -> Option<Rect> {
-    let (mut inner, mut left) = (id, bounds);
-    while let Some((Some(outer), at, _)) = doc.position(inner) {
-        let clip = doc.node(outer).filter(|n| at > 0 && n.clips()).and_then(|n| n.children()?.first()?.geometric_bounds());
-        left = clip.map_or(left, |c| left.intersect(c));
-        inner = outer;
+/// Cuts the boxes of a document's objects to the clipping objects round them, measuring each once.
+pub(crate) struct ClipBoxes<'a> {
+    doc: &'a Document,
+    /// The boxes measured, by the clipping object.
+    clips: HashMap<*const Node, Option<Rect>>,
+}
+
+impl<'a> ClipBoxes<'a> {
+    pub(crate) fn new(doc: &'a Document) -> Self {
+        Self { doc, clips: HashMap::new() }
     }
-    (left.area() > 0.0).then_some(left)
+
+    /// What the clipping objects round the object at `path` ([`Document::index_path`]) leave of
+    /// `bounds`: `None` when they leave nothing, or when a layer or group round it is hidden or at 0%
+    /// opacity. One whose
+    /// shape its box may not hold leaves all of it: one with live effects, type on a path, whose box is
+    /// the path's, point type that isn't laid out, whose box is a guess, and anything but paths,
+    /// compound paths, other type and groups of these.
+    pub(crate) fn cut(&mut self, path: &[usize], bounds: Rect) -> Option<Rect> {
+        fn plain(n: &Node) -> bool {
+            let measured = match &n.kind {
+                NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Group { .. } => true,
+                NodeKind::Text(t) => match t.kind {
+                    vectorcraft_doc::TextKind::Point => t.cached_bounds.is_some(),
+                    vectorcraft_doc::TextKind::OnPath { .. } => false,
+                    _ => true,
+                },
+                _ => false,
+            };
+            measured
+                && !n.appearance.effects.iter().chain(n.appearance.items.iter().flat_map(AppearanceItem::effects)).any(|e| e.visible)
+                && n.children().is_none_or(|c| c.iter().all(|c| plain(c)))
+        }
+        let (mut members, mut left) = (self.doc.layers.as_slice(), bounds);
+        for step in path.windows(2) {
+            let &[outer, at] = step else { return None };
+            let outer = members.get(outer).filter(|n| n.visible && n.opacity > 0.0)?;
+            members = outer.children()?;
+            let Some(clip) = members.first().filter(|_| at > 0 && outer.clips()) else { continue };
+            let measured = self.clips.entry(Arc::as_ptr(clip)).or_insert_with(|| clip.clip_box(None).filter(|_| plain(clip)));
+            if let Some(clip) = *measured {
+                left = left.intersect(clip);
+                if left.area() <= 0.0 {
+                    return None;
+                }
+            }
+        }
+        Some(left)
+    }
+}
+
+/// `looks`, the boxes of drawn looks by the ids of the objects of `doc` that took their places, cut to
+/// what shows of them ([`ClipBoxes::cut`]). One of an object that isn't on the layers stays as it is.
+pub(super) fn clipped_looks(doc: &Document, looks: &[(NodeId, Rect)]) -> HashMap<NodeId, Rect> {
+    if looks.is_empty() {
+        return HashMap::new();
+    }
+    let paths = doc.index_paths(looks.iter().map(|(id, _)| *id));
+    let mut clips = ClipBoxes::new(doc);
+    let shown = |(id, b): &(NodeId, Rect)| Some((*id, paths.get(id).map_or(Some(*b), |p| clips.cut(p, *b))?));
+    looks.iter().filter_map(shown).collect()
 }
 
 /// Put text object `id` of `doc`, all that `group` holds, in the group's place with the group's
@@ -2212,6 +2281,32 @@ mod tests {
             let kept: Vec<(NodeId, usize)> = doc.layers[0].children().unwrap().iter().map(|n| (n.id, 0)).collect();
             assert_eq!(settled(&mut doc, &mut warped, threaded), (0, kept, 0), "{checks} {threaded} {opacity}");
             assert_eq!(warped.dash_checks, left, "{checks} {threaded} {opacity}");
+        }
+    }
+
+    /// Type in a layer or a group at 0% opacity takes the place of its look, whose box isn't left out of
+    /// the comparisons with the page: neither shows.
+    #[test]
+    fn a_look_in_a_container_at_no_opacity_leaves_no_box_out() {
+        // GUARDS: a difference of other art in the box went unseen.
+        for in_group in [false, true] {
+            let (mut doc, mut warped) = dashed_type(false, true, Some(aligned(vec![6.0, 4.0])));
+            let layer = doc.layers[0].id;
+            let text = doc.layers[0].children().unwrap()[1].id;
+            let mut round = layer;
+            if in_group {
+                let members = doc.layers[0].children().unwrap().clone();
+                for n in &members {
+                    doc.remove(n.id).unwrap();
+                }
+                let group = Node::group(doc.alloc_id(), members);
+                round = group.id;
+                doc.insert(Some(layer), 0, group).unwrap();
+            }
+            doc.node_mut(round).unwrap().opacity = 0.0;
+            let mut restyled = vec![];
+            let live = warped.settle_dashed(&mut doc, |_| Some(text), &HashMap::new(), &BTreeSet::new(), &mut restyled).live;
+            assert_eq!((live, restyled), (vec![text], vec![]), "{in_group}");
         }
     }
 

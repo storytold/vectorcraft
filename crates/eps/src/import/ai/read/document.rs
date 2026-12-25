@@ -2223,6 +2223,10 @@ impl<'a> Reader<'a> {
         let mut envelopes_drawn = self.envelopes_drawn;
         take_envelope_properties(&mut envelopes_drawn, &doc);
         name_legacy_slots(&mut self.xml_ids, &self.legacy_slot_ids);
+        let looks = super::super::envelope::clipped_looks(&doc, &self.restyled);
+        for look in &mut self.warped_type {
+            look.left_out = look.left_out.and_then(|_| looks.get(&look.slot).copied());
+        }
         Ok(Structure {
             doc,
             to_doc,
@@ -2235,7 +2239,7 @@ impl<'a> Reader<'a> {
             slot_names: self.slot_names,
             slot_frames: self.slot_frames,
             type_clips: self.type_clips.clone(),
-            restyled: self.restyled,
+            restyled: self.restyled.iter().filter_map(|(id, _)| looks.get(id).copied()).collect(),
             restyled_instances: self.restyled_instances,
             placeholders: self.placeholders,
             placed_elsewhere: self.placed_elsewhere,
