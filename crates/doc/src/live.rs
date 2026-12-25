@@ -45,7 +45,7 @@ pub use crate::blend::{
 
 mod blend_spec;
 mod envelope;
-pub(crate) use envelope::{envelope_bounds_with, envelope_content_geometry, envelope_drawn_bounds};
+pub(crate) use envelope::{envelope_bounds_with, envelope_content_geometry, envelope_drawn_bounds, geometric_with_drawn_envelopes};
 mod expand;
 mod mesh;
 mod outline;

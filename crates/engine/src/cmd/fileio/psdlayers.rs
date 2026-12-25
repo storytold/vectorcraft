@@ -97,12 +97,15 @@
 //! canvases the merges make and the copies of the CMYK profile the images kept as inks carry must fit
 //! [`TOTAL_DECODED`] times that. A merge being tried may take that much
 //! past what was read before it. What the merges that aren't made, or that a hidden layer would
-//! need, decoded and made is counted apart, against the same limit. The copies of the RGB profile
+//! need, decoded and made is counted apart, against the same limit. So is what is read before
+//! anything is drawn, to find the layers and groups that draw nothing; once that takes more, the
+//! rest are taken to draw, with a warning. The copies of the RGB profile
 //! the images carry are counted apart too: together they take at most the memory allowed for one
 //! image, and the images past that are converted to sRGB instead.
 
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use craft_geom::{Affine, FillRule, PathData};
@@ -111,6 +114,8 @@ use serde_json::{Value, json};
 use vectorcraft_color::blend::{blend_rgb, composite};
 use vectorcraft_color::cms::{IccProfile, Intent, Lab, lab::lab_to_srgb};
 use vectorcraft_color::{BlendMode, Color, Paint as Fill};
+use vectorcraft_doc::cancel;
+use vectorcraft_doc::cmyk::zeroed;
 use vectorcraft_doc::source_icc::{Scratch, rgba_in_srgb};
 use vectorcraft_doc::{Appearance, Document, ImageObject, LAYER_COLORS, LayerColor, Node, NodeKind, OpacityMask};
 
@@ -129,11 +134,15 @@ pub(super) const MAX_DEPTH: usize = 64;
 /// The pixels all layers and masks decode to, merges' second readings included, and the canvases
 /// the merges make may take this many times the memory allowed for one image.
 const TOTAL_DECODED: u64 = 8;
+/// What part of the memory allowed for one image the bits kept in [`Builder::shown`] may take: one
+/// in this many.
+const KEPT_SHOWN: u64 = 8;
 /// Most channels one layer has (colors, transparency and masks), as many as a document may.
 const MAX_CHANNELS: usize = 56;
 /// The fewest bytes a layer record takes.
 const MIN_RECORD: usize = 34;
 const DAMAGED: &str = "the PSD file's layer records are damaged";
+const OVER_ALLOWANCE: &str = "the PSD file's layers take more memory to read than allowed";
 /// Fixed room the TIFF writer's `estimated_size` reserves beside samples, tag payloads and strip
 /// tables for an uncompressed image.
 const TIFF_HEADROOM: u64 = 1 << 20;
@@ -162,6 +171,14 @@ thread_local! {
     pub(super) static WALKS: Cell<(usize, usize)> = const { Cell::new((0, usize::MAX)) };
     /// The layer transparency planes imports on this thread have decoded for a layer's own pixels.
     pub(super) static ALPHA_DECODES: Cell<usize> = const { Cell::new(0) };
+    /// The layer transparency planes imports on this thread have decoded before anything is drawn,
+    /// to find which pixels show ([`Builder::shown`]).
+    pub(super) static LOOK_DECODES: Cell<usize> = const { Cell::new(0) };
+    /// The masks imports on this thread have read before anything is drawn, to find whether they
+    /// hide all of their layer or group ([`Builder::masked_out`]).
+    pub(super) static LOOK_MASKS: Cell<usize> = const { Cell::new(0) };
+    /// The most bytes a test lets [`Builder::look`] count, when that is less than its allowance.
+    pub(super) static LOOK_ALLOWANCE: Cell<u64> = const { Cell::new(u64::MAX) };
 }
 
 /// Decode the transparency plane `data` of a layer of `rows` rows of `row` bytes.
@@ -324,6 +341,115 @@ fn overlap((a, a_outside): ([i64; 4], u8), (b, b_outside): ([i64; 4], u8)) -> [i
         b
     } else {
         [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
+    }
+}
+
+/// The place that places `a` and `b` have in common, each left, top, right and bottom; one of no
+/// area when there is none.
+fn common(a: [i64; 4], b: [i64; 4]) -> [i64; 4] {
+    let (left, top) = (a[0].max(b[0]), a[1].max(b[1]));
+    [left, top, a[2].min(b[2]).max(left), a[3].min(b[3]).max(top)]
+}
+
+/// The pixels of a layer that aren't fully transparent, or those of a mask that aren't 0.
+pub(super) struct Shown {
+    /// The smallest place around them: left, top, right, bottom. One of no area when there are none.
+    place: [i64; 4],
+    /// Which pixels of `place` they are: a bit for each, by rows of [`Self::columns`] bytes, the
+    /// leftmost pixel in the lowest bit. `None` when they are all of `place`.
+    bits: Option<Vec<u8>>,
+}
+
+impl Shown {
+    /// Every pixel of `place`.
+    pub(super) fn solid(place: [i64; 4]) -> Self {
+        Self { place, bits: None }
+    }
+
+    /// The pixels of `place` that `shows` gives for their column and row in it. An error when there
+    /// isn't enough memory for their bits.
+    pub(super) fn read([left, top, right, bottom]: [i64; 4], shows: impl Fn(usize, usize) -> bool) -> Result<Self, String> {
+        let (w, rows) = ((right - left).max(0) as usize, (bottom - top).max(0) as usize);
+        let (mut x0, mut y0, mut x1, mut y1, mut count) = (w, rows, 0, 0, 0u64);
+        for y in 0..rows {
+            for x in (0..w).filter(|&x| shows(x, y)) {
+                (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x + 1), y + 1);
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return Ok(Self::solid([left, top, left, top]));
+        }
+        let place = [left + x0 as i64, top + y0 as i64, left + x1 as i64, top + y1 as i64];
+        if count == pixels(place) {
+            return Ok(Self::solid(place));
+        }
+        let columns = Self::columns(place);
+        let row = (columns.end - columns.start) as usize;
+        let mut bits = zeroed::<u8>(row * (y1 - y0)).map_err(|e| e.to_string())?;
+        for (y, line) in (y0..y1).zip(bits.chunks_exact_mut(row)) {
+            for x in (x0..x1).filter(|&x| shows(x, y)) {
+                let x = left + x as i64;
+                if let Some(eight) = line.get_mut((x.div_euclid(8) - columns.start) as usize) {
+                    *eight |= 1 << x.rem_euclid(8);
+                }
+            }
+        }
+        Ok(Self { place, bits: Some(bits) })
+    }
+
+    /// Are there none?
+    fn is_empty(&self) -> bool {
+        pixels(self.place) == 0
+    }
+
+    /// The bytes their bits take.
+    fn bytes(&self) -> u64 {
+        self.bits.as_ref().map_or(0, |bits| bits.len() as u64)
+    }
+
+    /// The canvas columns `place` reaches, eight pixels to one, counted from the canvas's left edge.
+    /// Every place shares them, so the bits of two line up.
+    fn columns([left, _, right, _]: [i64; 4]) -> Range<i64> {
+        left.div_euclid(8)..(right + 7).div_euclid(8)
+    }
+
+    /// The bits of the eight pixels of column `column` in canvas row `y`, a row of `place`.
+    fn eight(&self, column: i64, y: i64) -> u8 {
+        let [left, top, right, _] = self.place;
+        let columns = Self::columns(self.place);
+        if !columns.contains(&column) {
+            return 0;
+        }
+        match &self.bits {
+            Some(bits) => bits.get(((y - top) * (columns.end - columns.start) + column - columns.start) as usize).copied().unwrap_or(0),
+            None => {
+                let edge = |x: i64| 1u16 << (x - column * 8).clamp(0, 8);
+                (edge(right) - edge(left)) as u8
+            }
+        }
+    }
+
+    /// The bytes [`Self::meets`] compares at most.
+    fn compared(&self, other: &Self) -> u64 {
+        if self.bits.is_none() && other.bits.is_none() {
+            return 0;
+        }
+        let place = common(self.place, other.place);
+        let columns = Self::columns(place);
+        columns.end.abs_diff(columns.start).saturating_mul(place[3].abs_diff(place[1]))
+    }
+
+    /// Do the two have a pixel of the canvas in common?
+    pub(super) fn meets(&self, other: &Self) -> bool {
+        let place = common(self.place, other.place);
+        if pixels(place) == 0 {
+            return false;
+        }
+        if self.bits.is_none() && other.bits.is_none() {
+            return true;
+        }
+        (place[1]..place[3]).any(|y| Self::columns(place).any(|column| self.eight(column, y) & other.eight(column, y) != 0))
     }
 }
 
@@ -1425,6 +1551,13 @@ struct Builder<'a, F> {
     clear: Vec<Cell<Option<bool>>>,
     /// Whether each record's layer mask hides all of it, once [`Self::masked_out`] has read it.
     masked_out: Vec<Cell<Option<bool>>>,
+    /// The pixels of each layer that aren't fully transparent, once [`Self::shown`] has read them.
+    shown: Vec<OnceCell<Rc<Shown>>>,
+    /// Bytes of the bits in [`Self::shown`], at most one in [`KEPT_SHOWN`] of the memory allowed for
+    /// one image.
+    kept_shown: Cell<u64>,
+    /// Bytes [`Self::look`] counted so far: `u64::MAX` once its allowance is used up.
+    looked: Cell<u64>,
 }
 
 impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
@@ -1439,12 +1572,14 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
 
     /// Count `bytes` of decoded pixels, or of a canvas a merge makes, against the whole import's
     /// allowance, [`TOTAL_DECODED`] times the memory allowed for one image. While a merge is tried
-    /// (see [`Self::try_from_here`]), only what it spent counts against the allowance.
+    /// (see [`Self::try_from_here`]), only what it spent counts against the allowance. An error once
+    /// the import is canceled, too.
     fn spend(&self, bytes: u64) -> Result<(), String> {
+        cancel::check().map_err(|e| e.to_string())?;
         let total = self.spent.get().saturating_add(bytes);
         self.spent.set(total);
         if total.saturating_sub(self.trial.get()) > self.max_alloc.saturating_mul(TOTAL_DECODED) {
-            return Err("the PSD file's layers take more memory to read than allowed".into());
+            return Err(OVER_ALLOWANCE.into());
         }
         Ok(())
     }
@@ -1471,7 +1606,7 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
         let total = self.wasted.get().saturating_add(since);
         self.wasted.set(total);
         if total > self.max_alloc.saturating_mul(TOTAL_DECODED) {
-            return Err("the PSD file's layers take more memory to read than allowed".into());
+            return Err(OVER_ALLOWANCE.into());
         }
         Ok(())
     }
@@ -1619,7 +1754,8 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
     /// is opaque everywhere, at the file's depth, or a solid color fill drawn over the canvas in a
     /// CMYK color, at 8 bits. [`Inks::Rgb`] for any other layer, and for one of more than
     /// [`vectorcraft_doc::cmyk::MAX_CMYK_PIXELS`] pixels or that needs more than the memory allowed:
-    /// [`Self::image_with`] reads those as RGBA.
+    /// [`Self::image_with`] reads those as RGBA. An error once the import is canceled, before
+    /// anything is decoded.
     fn inks(&self, i: usize) -> Result<Inks, String> {
         use craft_image_codecs::{ChannelLayout, Image, SampleType};
         let rec = self.record(i)?;
@@ -1627,6 +1763,7 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
         if h.mode != Mode::Cmyk || !matches!(h.depth, 8 | 16) {
             return Ok(Inks::Rgb(None, false));
         }
+        cancel::check().map_err(|e| e.to_string())?;
         let too_many = |w: usize, rows: usize| w as u64 * rows as u64 > vectorcraft_doc::cmyk::MAX_CMYK_PIXELS;
         // The inks with their copy of the profile, the TIFF made from them with another, and the
         // tag writer's temporary copy, held together.
@@ -1774,6 +1911,12 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
     /// the copies of what is below the pass-through groups being merged? `true` when it has none, and
     /// when the layer mask's size is damaged (reading it says so).
     fn mask_fits(&self, i: usize, live: u64) -> Result<bool, String> {
+        Ok(self.mask_bytes(i)?.is_none_or(|bytes| bytes.saturating_add(live) <= self.room()))
+    }
+
+    /// The bytes reading record `i`'s layer mask and vector mask, those switched on, with
+    /// [`Self::mask`] takes; `None` when the layer mask's size is damaged.
+    fn mask_bytes(&self, i: usize) -> Result<Option<u64>, String> {
         let rec = self.record(i)?;
         let (user, vector) = rec.masks(true);
         let mut bytes = 0u64;
@@ -1781,7 +1924,7 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
             let (w, rows) = m.bounds.size();
             let max_side = if self.h.psb { 300_000 } else { 30_000 };
             if w > max_side || rows > max_side {
-                return Ok(true);
+                return Ok(None);
             }
             bytes = (row_bytes(w, self.h.depth) as u64 + w as u64).saturating_mul(rows as u64);
         }
@@ -1792,39 +1935,24 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
                 bytes = bytes.saturating_add(pixels(overlap((m.bounds.edges(), m.outside()), (region, v.beyond()))));
             }
         }
-        Ok(bytes.saturating_add(live) <= self.room())
+        Ok(Some(bytes))
     }
 
     /// Does record `i` store pixels that are all fully transparent, so that it paints nothing?
     /// Its transparency is read once. `false` when it stores none, or has no transparency, or its
-    /// transparency can't be read within the memory allowed or is damaged (drawing it says so); one
-    /// that didn't fit the memory allowed is read again the next time.
+    /// transparency can't be read within the memory allowed or is damaged (drawing it says so), or
+    /// [`Self::look`]'s allowance is used up; one that didn't fit the memory allowed is read again
+    /// the next time.
     fn clear(&self, i: usize) -> Result<bool, String> {
         if let Some(clear) = self.clear.get(i).and_then(Cell::get) {
             return Ok(clear);
         }
         let rec = self.record(i)?;
-        let (w, rows) = rec.bounds.size();
-        let max_side = if self.h.psb { 300_000 } else { 30_000 };
-        let alpha = rec.channels.iter().find(|(c, _)| *c == -1).map(|(_, data)| data);
-        let clear = match alpha {
-            Some(data) if !rec.draws_nothing() && !rec.color_over_canvas() && w <= max_side && rows <= max_side => {
-                let (depth, row) = (self.h.depth, row_bytes(w, self.h.depth));
-                let bytes = (row as u64).saturating_mul(rows as u64);
-                if bytes > self.room() {
-                    return Ok(false);
-                }
-                // Not counted against the import's allowance: the transparency is read again, and
-                // counted, where the layer is drawn.
-                match layer_channel(data, rows, row, self.h.psb, depth) {
-                    Ok(plane) => {
-                        (0..rows).all(|y| plane.get(y * row..(y + 1) * row).is_some_and(|r| (0..w).all(|x| byte(sample(r, x, depth, false)) == 0)))
-                    }
-                    Err(e) if no_memory(&e) => return Ok(false),
-                    Err(_) => false,
-                }
-            }
-            _ => false,
+        let clear = if rec.draws_nothing() || rec.color_over_canvas() {
+            false
+        } else {
+            let Some(shown) = self.shown(i, 0)? else { return Ok(false) };
+            shown.is_empty()
         };
         if let Some(c) = self.clear.get(i) {
             c.set(Some(clear));
@@ -1834,13 +1962,13 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
 
     /// Does record `i` have a layer mask, switched on, that hides all of it? The mask is 0 over every
     /// pixel that isn't fully transparent of the layers whose stored pixels show where it draws: a
-    /// layer's own, and a group's those of its layers, in the groups inside it too (every pixel of a
-    /// layer whose transparency can't be read). For an adjustment layer, a layer that stores no
+    /// layer's own, and a group's those of its visible layers, in the groups inside it too (every
+    /// pixel of a layer whose transparency can't be read). For an adjustment layer, a layer that stores no
     /// pixels and a group with one of those in it, which can change pixels anywhere below them, it
     /// is 0 everywhere, the value outside it included. The mask is read once. `false` when it has
-    /// none, or it can't be read within the memory allowed or is damaged (drawing it says so); a
-    /// `false` that a read skipped for lack of memory decided is worked out again the next time.
-    /// `group` says the record opens a group.
+    /// none, or it can't be read within the memory allowed or is damaged (drawing it says so), or
+    /// [`Self::look`]'s allowance is used up; a `false` that a read skipped for lack of memory
+    /// decided is worked out again the next time. `group` says the record opens a group.
     fn masked_out(&self, i: usize, group: bool) -> Result<bool, String> {
         if let Some(out) = self.masked_out.get(i).and_then(Cell::get) {
             return Ok(out);
@@ -1863,25 +1991,47 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
         let outside = user.map_or(255, |(m, _)| m.outside()).min(vector.map_or(255, VectorMask::beyond));
         // Whether a read skipped for lack of memory decided it.
         let mut squeezed = false;
+        // Held while the mask is read. One whose size is damaged takes nothing: reading it fails at
+        // once.
+        let bytes = self.mask_bytes(i)?.unwrap_or(0);
         let out = if (layers.is_none() && outside != 0) || !self.has_mask(Some(i))? {
             false
-        } else if !self.mask_fits(i, 0)? {
+        } else if bytes > self.room() {
             squeezed = true;
             false
+        } else if !self.look(0)? {
+            false
         } else {
-            // Not counted against the import's allowance: the mask is read again, and counted, where
-            // the layer is drawn or its opacity mask is made.
+            // Counted by `look` alone: the mask is read again, and counted against the import's
+            // allowance, where the layer is drawn or its opacity mask is made.
+            #[cfg(test)]
+            LOOK_MASKS.set(LOOK_MASKS.get() + 1);
             let spent = self.spent.get();
             let read = self.mask(i);
-            self.spent.set(spent);
+            let fits = self.look(self.spent.replace(spent).saturating_sub(spent))?;
+            let read = read.and_then(|mask| {
+                let Some(mask) = mask else { return Ok(None) };
+                let place = placed(&mask);
+                let shown = Shown::read(place, |x, y| mask.2.get_pixel(x as u32, y as u32).0[0] != 0)?;
+                Ok(Some((shown, place, mask.3)))
+            });
             match read {
+                _ if !fits => false,
                 // 0 everywhere hides all of anything.
-                Ok(Some((_, _, m, 0))) if m.pixels().all(|p| p.0[0] == 0) => true,
-                Ok(Some(mask)) => match &layers {
+                Ok(Some((mask, _, 0))) if mask.is_empty() => true,
+                Ok(Some((mask, place, outside))) => match &layers {
                     Some(layers) => {
                         let mut hides = true;
                         for &l in layers {
-                            if !self.hides(i, l, &mask, &mut squeezed)? {
+                            // Every pixel counts when its transparency can't be read beside the mask.
+                            let layer = match self.shown(l, bytes)? {
+                                Some(layer) => layer,
+                                None => {
+                                    squeezed = true;
+                                    Rc::new(Shown::solid(self.record(l)?.bounds.edges()))
+                                }
+                            };
+                            if !self.hides(&mask, place, outside, &layer)? {
                                 hides = false;
                                 break;
                             }
@@ -1891,8 +2041,9 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
                     None => false,
                 },
                 Ok(None) => false,
-                Err(_) => {
-                    squeezed = true;
+                // One that is damaged is as damaged the next time.
+                Err(e) => {
+                    squeezed = no_memory(&e) || e == OVER_ALLOWANCE;
                     false
                 }
             }
@@ -1905,14 +2056,24 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
         Ok(out)
     }
 
-    /// Push onto `out` the layers in `items` (in the groups inside them too) that store pixels.
-    /// `false` when one of them can change or draw pixels where it stores none: an adjustment layer,
-    /// or a fill that stores no pixels.
+    /// Push onto `out` the layers in `items` (in the groups inside them too) that store pixels,
+    /// without the hidden ones and the ones clipped to those, which never draw. `false` when one of
+    /// the others can change or draw pixels where it stores none: an adjustment layer, or a fill that
+    /// stores no pixels.
     fn painters(&self, items: &[Item], out: &mut Vec<usize>) -> Result<bool, String> {
+        // Whether the layer the next clipped ones clip to is hidden.
+        let mut base_hidden = false;
         for item in items {
+            let (Item::Layer(i) | Item::Group(i, _)) = item;
+            let r = self.record(*i)?;
+            if !r.clipped {
+                base_hidden = r.hidden;
+            }
+            if r.hidden || (r.clipped && base_hidden) {
+                continue;
+            }
             match item {
                 Item::Layer(l) => {
-                    let r = self.record(*l)?;
                     if r.covers_without_drawing() || r.color_over_canvas() || matches!(r.content, Content::Adjustment(_)) {
                         return Ok(false);
                     }
@@ -1930,59 +2091,86 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
         Ok(true)
     }
 
-    /// Does `mask`, record `i`'s layer mask read with [`Self::mask`], hide every pixel of layer `l`
-    /// that isn't fully transparent? Every pixel counts when `l`'s transparency can't be read beside
-    /// the mask; `squeezed` is set when that is for lack of memory.
-    fn hides(&self, i: usize, l: usize, mask: &Gray, squeezed: &mut bool) -> Result<bool, String> {
-        let (left, top, m, outside) = mask;
-        let (left, top, outside) = (*left, *top, *outside);
-        let (right, bottom) = (left + i64::from(m.width()), top + i64::from(m.height()));
-        let rec = self.record(l)?;
-        let b = rec.bounds;
-        let (bl, bt, br, bb) = (i64::from(b.left), i64::from(b.top), i64::from(b.right), i64::from(b.bottom));
-        let max_side = if self.h.psb { 300_000 } else { 30_000 };
-        let (w, rows) = b.size();
-        // The sides are checked first: the row's size could overflow otherwise.
-        let fits = w <= max_side && rows <= max_side;
-        let row = if fits { row_bytes(w, self.h.depth) } else { 0 };
-        // Its transparency, when it stores one that can be read beside the mask. Not counted against
-        // the import's allowance: it is read again, and counted, where the layer is drawn.
-        let alpha = match rec.channels.iter().find(|(c, _)| *c == -1) {
-            Some((_, data)) if fits && !rec.draws_nothing() && !rec.color_over_canvas() => {
-                if self.mask_fits(i, (row as u64).saturating_mul(rows as u64))? {
-                    let plane = layer_channel(data, rows, row, self.h.psb, self.h.depth);
-                    *squeezed |= plane.as_ref().is_err_and(|e| no_memory(e));
-                    plane.ok()
-                } else {
-                    *squeezed = true;
-                    None
-                }
-            }
-            _ => None,
-        };
-        let within = left <= bl && top <= bt && br <= right && bb <= bottom;
-        if outside != 0 && !within && alpha.is_none() {
+    /// Does a layer mask hide every pixel of `layer`, which holds a layer's pixels that aren't fully
+    /// transparent? The mask's pixels lie in `place`, `mask` holds those that aren't 0, and `outside`
+    /// is its value elsewhere. `false` when [`Self::look`]'s allowance is used up.
+    fn hides(&self, mask: &Shown, place: [i64; 4], outside: u8, layer: &Shown) -> Result<bool, String> {
+        if layer.is_empty() {
+            return Ok(true);
+        }
+        // Each side of the layer's place has a pixel at it that shows: one past the mask's pixels
+        // takes the value outside them.
+        if outside != 0 && common(layer.place, place) != layer.place {
             return Ok(false);
         }
-        // Its pixels the mask's value outside it can show, or only those under the mask.
-        let (x0, y0, x1, y1) = if outside != 0 { (bl, bt, br, bb) } else { (bl.max(left), bt.max(top), br.min(right), bb.min(bottom)) };
-        for y in y0..y1 {
-            let line = match &alpha {
-                Some(plane) => match plane.get((y - bt) as usize * row..((y - bt) as usize + 1) * row) {
-                    Some(r) => Some(r),
-                    None => return Ok(false),
-                },
-                None => None,
-            };
-            for x in x0..x1 {
-                let under = (left..right).contains(&x) && (top..bottom).contains(&y);
-                let v = if under { m.get_pixel((x - left) as u32, (y - top) as u32).0[0] } else { outside };
-                if v != 0 && line.is_none_or(|r| byte(sample(r, (x - bl) as usize, self.h.depth, false)) != 0) {
-                    return Ok(false);
+        Ok(self.look(mask.compared(layer))? && !mask.meets(layer))
+    }
+
+    /// The pixels of layer `l` that aren't fully transparent: every pixel when it stores no
+    /// transparency, or one that is damaged. `None` when reading its transparency beside `beside`
+    /// bytes of masks needs more memory than allowed, or [`Self::look`]'s allowance is used up. Its
+    /// transparency is read once while [`Self::kept_shown`] has room for the answer.
+    fn shown(&self, l: usize, beside: u64) -> Result<Option<Rc<Shown>>, String> {
+        let kept = self.shown.get(l);
+        if let Some(shown) = kept.and_then(OnceCell::get) {
+            return Ok(Some(Rc::clone(shown)));
+        }
+        let rec = self.record(l)?;
+        let place = rec.bounds.edges();
+        let (w, rows) = rec.bounds.size();
+        let max_side = if self.h.psb { 300_000 } else { 30_000 };
+        let shown = match rec.channel(-1) {
+            // The sides are checked first: the row's size could overflow otherwise.
+            Some(data) if !rec.draws_nothing() && !rec.color_over_canvas() && w <= max_side && rows <= max_side => {
+                let (depth, row) = (self.h.depth, row_bytes(w, self.h.depth));
+                let bytes = (row as u64).saturating_mul(rows as u64);
+                // Counted by `look` alone: the transparency is read again, and counted against the
+                // import's allowance, where the layer is drawn.
+                // The bits made from it ([`Shown::columns`]) are held beside it.
+                let bits = (w as u64 / 8 + 2).saturating_mul(rows as u64);
+                if bytes.saturating_add(bits).saturating_add(beside) > self.room() || !self.look(bytes)? {
+                    return Ok(None);
+                }
+                #[cfg(test)]
+                LOOK_DECODES.set(LOOK_DECODES.get() + 1);
+                let read = layer_channel(data, rows, row, self.h.psb, depth).and_then(|plane| {
+                    if depth == 8 {
+                        return Shown::read(place, |x, y| plane.get(y * row + x).is_none_or(|&v| v != 0));
+                    }
+                    Shown::read(place, |x, y| plane.get(y * row..(y + 1) * row).is_none_or(|r| byte(sample(r, x, depth, false)) != 0))
+                });
+                match read {
+                    Ok(shown) => shown,
+                    Err(e) if no_memory(&e) => return Ok(None),
+                    Err(_) => Shown::solid(place),
                 }
             }
+            _ => Shown::solid(place),
+        };
+        let shown = Rc::new(shown);
+        let total = self.kept_shown.get().saturating_add(shown.bytes());
+        if let Some(kept) = kept
+            && total <= self.max_alloc / KEPT_SHOWN
+            && kept.set(Rc::clone(&shown)).is_ok()
+        {
+            self.kept_shown.set(total);
         }
-        Ok(true)
+        Ok(Some(shown))
+    }
+
+    /// Count `bytes` read to answer what [`Self::clear`] and [`Self::masked_out`] ask, before
+    /// anything is drawn, against an allowance of their own for the whole import, as large as the
+    /// one for the layers. `false` when it is used up, and from then on: what they ask is then
+    /// answered with `false`, which has the layers drawn.
+    fn look(&self, bytes: u64) -> Result<bool, String> {
+        cancel::check().map_err(|e| e.to_string())?;
+        let total = self.looked.get().saturating_add(bytes);
+        let allowance = self.max_alloc.saturating_mul(TOTAL_DECODED);
+        #[cfg(test)]
+        let allowance = allowance.min(LOOK_ALLOWANCE.get());
+        let fits = total <= allowance;
+        self.looked.set(if fits { total } else { u64::MAX });
+        Ok(fits)
     }
 
     /// Multiply `c`'s transparency by record `i`'s layer mask.
@@ -3854,10 +4042,14 @@ pub(super) fn import_comp(
         adjusting: None,
         clear: vec![Cell::new(None); records.len()],
         masked_out: vec![Cell::new(None); records.len()],
+        shown: vec![OnceCell::new(); records.len()],
+        kept_shown: Cell::new(0),
+        looked: Cell::new(0),
     };
     let layers = b.list(&items, Level::Top)?;
     // A drawing for a knockout or a clip leaves hidden layers out; those that came in anyway aren't.
     b.notes.hidden = b.skipped.iter().zip(&b.kept).filter(|&(s, k)| *s && !*k).count();
+    let unchecked = b.looked.get() == u64::MAX;
     let Builder { mut doc, notes, .. } = b;
     if !layers.is_empty() {
         doc.layers = layers;
@@ -3867,6 +4059,9 @@ pub(super) fn import_comp(
     let mut warnings = notes.warnings();
     note(&mut warnings, unread_settings, COMP_SETTINGS_UNREAD);
     note(&mut warnings, placed_layer_comps, PLACED_LAYER_COMPS);
+    if unchecked {
+        warnings.push(UNCHECKED_WARNING.into());
+    }
     doc.limit_depth_noting(&mut warnings);
     Ok(Some((doc, warnings)))
 }
@@ -3876,6 +4071,10 @@ const COMP_SETTINGS_UNREAD: (&str, &str) = (
     "1 layer's settings for the layer comp can't be read: it came in as the file stores it",
     "{n} layers' settings for the layer comp can't be read: they came in as the file stores them",
 );
+
+/// The warning for layers and groups taken to draw because [`Builder::look`]'s allowance was used up.
+pub(super) const UNCHECKED_WARNING: &str =
+    "checking which layers draw nothing needs more memory than allowed: adjustment layers and knockouts may not be applied where they should be";
 
 const PLACED_LAYER_COMPS: (&str, &str) = (
     "1 placed layer shows its stored pixels, not the layer comp the comp picks for it",

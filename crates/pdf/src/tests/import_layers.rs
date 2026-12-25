@@ -814,6 +814,20 @@ fn a_page_fill_that_is_art_stays() {
     let d = page_fill("", page, true);
     assert_eq!(names(&d), ["Shapes", "Page 1"]);
     assert_eq!(path_count(&d), 3);
+    // With a blend mode, in an isolated group.
+    let (objs, catalog, ids) = groups(1, "");
+    let form = stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 200 100] /Group << /S /Transparency /I true >> /Resources << /ExtGState << /Mul << /BM /Multiply >> >> >>",
+        &format!("/Mul gs {page}"),
+    );
+    let file = PdfPage {
+        resources: format!("/Properties << /MC0 {} 0 R >> /XObject << /X {} 0 R >>", ids[0], first_extra(1) + 2),
+        entries: "/PieceInfo << /Illustrator << /Private << /AIPrivateData1 7 /NumBlock 1 >> >> >>".into(),
+        ..PdfPage::new(200.0, 100.0, "/X Do /OC /MC0 BDC 1 0 0 rg 120 20 60 60 re f EMC")
+    };
+    let d = import(&pdf_with_catalog(&[file], &[&objs[0], &objs[1], &form], &catalog, None)).unwrap();
+    assert_eq!(names(&d), ["Page 1", "Shapes"]);
+    assert_eq!(path_count(&d), 2);
 }
 
 /// A page drawing a red, a blue and a green square in groups `defs` (as `/MC0`–`/MC2`), the

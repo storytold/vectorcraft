@@ -30,7 +30,7 @@ fn settled(app: &mut VectorcraftApp, view: &CanvasView, ids: &[NodeId]) -> Vec<A
     (0..100)
         .find_map(|_| {
             marks_of(app, view);
-            let (inputs, before) = (app.canvas.hidden_chars.inputs.clone(), kept_hidden(app, ids));
+            let (inputs, before) = (app.canvas.hidden_chars.inputs, kept_hidden(app, ids));
             marks_of(app, view);
             let after = kept_hidden(app, ids);
             (app.canvas.hidden_chars.inputs == inputs && before.iter().zip(&after).all(|(a, b)| Arc::ptr_eq(a, b))).then_some(after)
@@ -52,7 +52,7 @@ fn hidden_characters_lay_out_only_type_that_changed() {
             let ids = [text(&mut app, 20, 40, "a b\nc d"), text(&mut app, 20, 160, "e f")];
             app.ui.view.hidden_chars = true;
             let before = settled(&mut app, &view(), &ids);
-            let inputs = app.canvas.hidden_chars.inputs.clone();
+            let inputs = app.canvas.hidden_chars.inputs;
             app.session.execute("text.setText", &json!({"id": ids[1].0, "text": "e f g"})).unwrap();
             marks_of(&mut app, &view());
             let edited = app.canvas.hidden_chars.inputs == inputs;
@@ -65,9 +65,35 @@ fn hidden_characters_lay_out_only_type_that_changed() {
     assert!(Arc::ptr_eq(&before[0], &after[0]), "the object not edited is not laid out again");
     assert!(!Arc::ptr_eq(&before[1], &after[1]), "the edited object is");
     assert!(zoom.iter().zip(&after).all(|(a, b)| Arc::ptr_eq(a, b)), "a zoom lays out no type");
-    app.canvas.hidden_chars.inputs = (u64::MAX, String::new());
+    app.canvas.hidden_chars.inputs ^= 1;
     marks_of(&mut app, &view());
     assert!(kept_hidden(&app, &ids).iter().zip(&after).all(|(a, b)| !Arc::ptr_eq(a, b)), "other fonts lay all type out again");
+}
+
+/// A change of the Language packs lays the hidden characters of every type object out again. Other
+/// tests change the fonts and the hyphenation exceptions, which do the same, so the change is tried
+/// again until both stay the same around it.
+#[test]
+fn hidden_characters_are_laid_out_again_when_the_language_packs_change() {
+    use vectorcraft_text::{FontDb, hyphen::change_language_packs, hyphenation_exceptions, layout_inputs};
+    let others = || (FontDb::global().generation(), hyphenation_exceptions());
+    let mut app = app();
+    let ids = [text(&mut app, 20, 40, "a b"), text(&mut app, 20, 160, "e f")];
+    app.ui.view.hidden_chars = true;
+    let (before, after) = (0..100)
+        .find_map(|_| {
+            let was = others();
+            let before = settled(&mut app, &view(), &ids);
+            let settled_now = app.canvas.hidden_chars.inputs == layout_inputs();
+            change_language_packs(|| ());
+            marks_of(&mut app, &view());
+            let after = kept_hidden(&app, &ids);
+            (settled_now && others() == was).then_some((before, after))
+        })
+        .expect("the fonts settle");
+    for (i, (before, after)) in before.iter().zip(&after).enumerate() {
+        assert!(!Arc::ptr_eq(before, after), "object {i} is laid out again");
+    }
 }
 
 /// Type partly or wholly in a turned view is placed; type wholly outside it is neither placed nor kept.
@@ -207,7 +233,7 @@ fn windows_of_one_document_keep_the_marks_of_the_type_each_shows() {
             (&memos.hidden_chars, &memos.spelling)
         };
         let laid = hidden.marks.iter().map(|(id, (_, marks))| (*id, marks.clone(), spelling.lines[id].1.clone())).collect();
-        (laid, (hidden.inputs.clone(), spelling.inputs.clone()))
+        (laid, (hidden.inputs, spelling.inputs.clone()))
     };
     let pass = |app: &mut VectorcraftApp| {
         for (win, view) in &shown {

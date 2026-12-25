@@ -1397,6 +1397,29 @@ fn images_of_art_with_many_anchors_are_placed_as_often_as_asked() {
     assert!(crate::try_whole_effects(|| crate::stage_maps(&nested, &[3], &geometry, 1)).is_ok());
 }
 
+/// In art that a placement turned, a Transform effect after many places of an image keeps the
+/// reference point it has in the file: a corner of the box of all the places, not of the box around
+/// the turned ones.
+#[test]
+fn a_reference_point_stays_for_the_many_places_of_a_turned_image() {
+    let side = (0..3000).map(|i| Point::new(10.0, 10.0 + 20.0 * f64::from(i) / 2999.0));
+    let corners = [Point::new(30.0, 30.0), Point::new(30.0, 10.0)];
+    let turn = Affine::rotate(0.5);
+    let staged = PathData::single(SubPath::polyline(&side.chain(corners).collect::<Vec<_>>(), true)).transformed(turn);
+    let geometry = |fx: &[Effect]| apply_geometry_carrying(fx, &staged, staged.bounds().unwrap(), &GeomContext::default());
+    let [a, b, c, d, ..] = turn.as_coeffs();
+    let map = [a, b, c, d];
+    let copies = transform(json!({"moveH": 1, "copies": 1000, "moveMap": map}));
+    let grow = transform(json!({"scaleH": 200, "scaleV": 200, "reference": 0, "referenceMap": map}));
+    assert!(staged.anchor_count() * 1001 > crate::distort::MAX_COPY_ANCHORS);
+
+    let maps = crate::stage_maps(&[fx(crate::RASTERIZE, json!({})), copies, grow], &[1, 2], &geometry, 1).unwrap();
+    assert_eq!(maps.len(), 1001);
+    let corner = (turn * Point::new(10.0, 10.0)).to_vec2();
+    let grown = Affine::translate(corner) * Affine::scale(2.0) * Affine::translate(-corner);
+    assert!(same_map(maps[1000], grown), "{:?}, expected {grown:?}", maps[1000]);
+}
+
 /// Art too complex to resolve into one area for all its places is covered by its subpaths in each
 /// place, all one way round, and a subpath that is too complex on its own by its box. So is art whose
 /// area can't be verified. Nothing that is painted is left out.
@@ -3751,6 +3774,36 @@ fn each_copy_of_type_an_image_or_a_symbol_instance_carries_its_fills_shadow() {
                 let drawn = drawn.unwrap_or_else(|| panic!("{kind} {params}: {how}"));
                 assert_row_shadows(&drawn, &want, &blurs, &format!("{kind} {params}: {how}"));
             }
+        }
+    }
+}
+
+/// The copies of an object's solids carry its shadow when a Transform effect listed after both the 3D
+/// effect and the shadow makes them, and the object's effects tell what its built solids do.
+#[test]
+fn an_objects_effects_tell_whether_its_copied_solids_carry_its_shadow() {
+    let solid = || fx("threeD.extrude", json!({"depth": 10, "rotationX": 0, "rotationY": 0, "rotationZ": 0}));
+    let cast = || shadow(10.0, 0.0, 0.0);
+    let copied = || transform(json!({"moveH": 50, "copies": 1}));
+    let moved = transform(json!({"moveH": 50}));
+    let image = fx("rasterize", json!({}));
+    for (what, effects, carries) in [
+        ("the shadow after the solid", vec![solid(), cast(), copied()], true),
+        ("the shadow before the solid", vec![cast(), solid(), copied()], true),
+        ("the shadow after the copies", vec![solid(), copied(), cast()], false),
+        ("the solid after the copies", vec![cast(), copied(), solid()], false),
+        ("no copies", vec![solid(), cast(), moved], false),
+        ("an image before the copies", vec![solid(), cast(), image, copied()], false),
+        ("no solid", vec![cast(), copied()], false),
+    ] {
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0));
+        let path = Node::path(NodeId(7), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let group = Node::group(NodeId(8), vec![Arc::new(path.clone())]);
+        for (kind, mut n) in [("a path", path), ("a group", group)] {
+            n.appearance.effects = effects.clone();
+            assert_eq!(crate::solids_may_carry_raster(&n), carries, "{kind}, {what}");
+            let built = crate::solid_art(&n).is_some_and(|art| crate::finish_solids(None, art).1.is_some());
+            assert_eq!(built, carries, "{kind}, {what}: the built solids");
         }
     }
 }
