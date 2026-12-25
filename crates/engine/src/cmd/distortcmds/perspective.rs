@@ -171,6 +171,20 @@ fn bounds_of(d: &Document, id: NodeId) -> Result<Rect> {
     d.node(id).ok_or(EngineError::NoNode(id))?.geometric_bounds().ok_or_else(|| EngineError::Other("the object has no geometry".into()))
 }
 
+/// The ends of the line or arc `id` that `command` drew: its first two anchors, which a drag puts on
+/// the press and the pointer whichever way it goes. `None` for the other shapes, and for a line or
+/// an arc with both ends on one point, as near as [`PerspectiveGrid::attach_ends_homography`] tells.
+fn drawn_ends(d: &Document, id: NodeId, command: &str) -> Option<[Point; 2]> {
+    if !matches!(command, "shape.line" | "shape.arc") {
+        return None;
+    }
+    let NodeKind::Path { path, .. } = &d.node(id)?.kind else { return None };
+    match path.subpaths.first()?.anchors.as_slice() {
+        [a, b, ..] if a.p.distance(b.p) > 2e-6 => Some([a.p, b.p]),
+        _ => None,
+    }
+}
+
 fn object_beyond_horizon() -> EngineError {
     EngineError::Other("the object is beyond the plane's horizon".into())
 }
@@ -745,6 +759,16 @@ fn draw_on_plane(s: &mut Session, req: DrawRequest) -> Result<Value> {
         s.note_journal("params", noted);
     }
     let id = r.get("id").and_then(Value::as_u64).map(NodeId).ok_or_else(|| EngineError::Other(format!("{command} didn't create an object")))?;
+    // A line or an arc keeps its two ends, which need not be the top-left and bottom-right corners
+    // of its box, as a drag up or to the left shows.
+    let map = match (map, drawn_ends(&s.doc()?.doc, id, &command)) {
+        (None, Some(ends)) => {
+            // The turn of the axes an arc was drawn along (Constrain Angle); a line has none.
+            let rotation = params.get("rotation").and_then(Value::as_f64).unwrap_or(0.0);
+            Some(g.attach_ends_homography(plane, ends, rotation, snap).ok_or_else(object_beyond_horizon)?)
+        }
+        (map, _) => map,
+    };
     // A shape drawn with `select: false` is not in the selection the edit checks, so the edit
     // checks its projected geometry itself.
     let unselected = !s.doc()?.selection.objects.contains(&id);

@@ -549,6 +549,39 @@ impl PerspectiveGrid {
         h.checked_then_after(&Homography::from_affine(m))
     }
 
+    /// The map that puts a flat line or arc running from the page point `p` to `q` onto `plane`
+    /// with both ends kept where they are, whichever way it runs; with `snap`, each end within a
+    /// quarter cell of a gridline moves onto it. The art was drawn along the page's axes turned by
+    /// `rotation` (degrees, clockwise on the page), and is scaled along the plane's axes turned by
+    /// as much the same way, as [`Self::attach_homography`] scales a box with these two corners.
+    /// A run level or upright along its axes lies along the plane's: `p` stays, and the other end
+    /// is as far along that axis as `q`. `None` when `p` and `q` are the same point (within a
+    /// millionth of a point), or an end is beyond the plane's horizon.
+    pub fn attach_ends_homography(&self, plane: Plane, [p, q]: [Point; 2], rotation: f64, snap: bool) -> Option<Homography> {
+        let h = self.homography(plane)?;
+        let hi = h.inverse()?;
+        let snapped = |q: Point| if snap { self.snap_plane(q) } else { q };
+        let a = snapped(hi.apply(p)?);
+        let c = snapped(hi.apply(q)?);
+        // On a plane whose axes turn the other way than the page's, the same turn is backward.
+        let on_plane = if h.det() < 0.0 { -rotation } else { rotation };
+        let upright = craft_geom::rotate_deg(-rotation);
+        let run = upright * (q - p).to_point();
+        let to = craft_geom::rotate_deg(-on_plane) * (c - a).to_point();
+        let (sx, sy) = match (run.x.abs() > 1e-6, run.y.abs() > 1e-6) {
+            (true, true) => (to.x / run.x, to.y / run.y),
+            (true, false) => (to.x / run.x, to.x / run.x),
+            (false, true) => (to.y / run.y, to.y / run.y),
+            (false, false) => return None,
+        };
+        let m = Affine::translate(a.to_vec2())
+            * craft_geom::rotate_deg(on_plane)
+            * Affine::scale_non_uniform(sx, sy)
+            * upright
+            * Affine::translate(-p.to_vec2());
+        h.checked_then_after(&Homography::from_affine(m))
+    }
+
     /// The map that puts existing flat art with bounds `b` onto `plane` keeping its proportions
     /// (Attach to Active Plane): `b`'s top-left corner stays where it is, and the art lies along the
     /// plane's axes with one scale for both, each axis turned so that right and down on the page
@@ -1113,6 +1146,35 @@ mod tests {
         let vp = Point::new(g.vp_right, g.horizon);
         assert!((tr - Point::new(b.x0, b.y0)).cross(vp - Point::new(b.x0, b.y0)).abs() < 1e-6);
         assert!(tr.y != b.y0);
+    }
+
+    /// The map for a line or an arc keeps both ends of a slanted run on a wall whose axis runs left
+    /// and on one whose axis runs right, and turns the axes it was drawn along as far from the
+    /// plane's horizontal, the same way as seen on the page.
+    #[test]
+    fn attach_ends_homography_keeps_both_ends_and_turns_the_axes_alike() {
+        let g = grid(2);
+        for (pl, p) in [(Plane::Left, Point::new(300.0, 420.0)), (Plane::Right, Point::new(500.0, 420.0))] {
+            for rotation in [0.0_f64, 1.0, -30.0] {
+                let q = p + Vec2::new(40.0, -40.0);
+                let h = g.attach_ends_homography(pl, [p, q], rotation, false).unwrap();
+                let (hp, hq) = (h.apply(p).unwrap(), h.apply(q).unwrap());
+                assert!((hp - p).hypot() < 1e-6 && (hq - q).hypot() < 1e-6, "{pl:?} {rotation}: {hp:?} {hq:?}");
+                // A point along the turned horizontal the art was drawn along.
+                let (sin, cos) = rotation.to_radians().sin_cos();
+                let along = h.apply(p + Vec2::new(cos, sin) * 10.0).unwrap();
+                let flat = |z: Point| g.to_plane(pl, z).unwrap();
+                let d = flat(along) - flat(p);
+                assert!((d.y.abs().atan2(d.x.abs()).to_degrees() - rotation.abs()).abs() < 1e-6, "{pl:?} {rotation}: {d:?}");
+                if rotation != 0.0 {
+                    let level = g.to_page(pl, flat(p) + Vec2::new(d.x, 0.0)).unwrap();
+                    assert!((level - p).cross(along - p) * rotation > 0.0, "{pl:?} {rotation}: turned the other way");
+                }
+            }
+        }
+        let p = Point::new(300.0, 420.0);
+        assert!(g.attach_ends_homography(Plane::Left, [p, p], 0.0, false).is_none(), "one point has no direction");
+        assert!(g.attach_ends_homography(Plane::Ground, [p, Point::new(300.0, 100.0)], 0.0, false).is_none(), "beyond the horizon");
     }
 
     #[test]

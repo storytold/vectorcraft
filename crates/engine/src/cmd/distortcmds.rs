@@ -167,7 +167,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Draw in Perspective",
             [],
             None,
-            "{command: shape.* id, params, plane?, snap?: bool (default: Snap to Grid), at?: [x, y] (a point of the plane the shape lies on, as the tool gives it)} run a shape command and attach the result to the plane (snapping its corners to gridlines within a quarter cell)",
+            "{command: shape.* id, params, plane?, snap?: bool (default: Snap to Grid), at?: [x, y] (a point of the plane the shape lies on, as the tool gives it)} run a shape command and attach the result to the plane, keeping the top-left and bottom-right corners of its box in place, or the two ends of a shape.line or shape.arc (snapping them to gridlines within a quarter cell); a line that is level or upright on the page keeps its first end and lies along the plane's axis",
             has_doc,
             persp_draw
         ),
