@@ -1379,7 +1379,6 @@ fn piece(d: &mut Document, n: &Node, path: PathData, rule: FillRule, item: Appea
 /// its effects, and `n` without those effects, its gradients moved along with them.
 pub(crate) fn leaf_base(n: &Node) -> Option<(PathData, FillRule, GeomContext<'_>, Node)> {
     let (base, rule) = geometry(n)?;
-    let rule = crate::offset::applied_rule(&n.appearance, rule);
     let ctx = GeomContext::of(n);
     let mut m = n.clone();
     let (g, carry) = apply(&n.appearance.effects, &base, &ctx);

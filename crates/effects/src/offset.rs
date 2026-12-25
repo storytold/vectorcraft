@@ -2,7 +2,7 @@
 
 use craft_geom::{FillRule, PathData, SubPath};
 use craft_pathops::{DEFAULT_PRECISION, Join, PathOpsError, try_area, try_normalize, try_offset_path};
-use vectorcraft_doc::{Appearance, AppearanceItem, Effect, StrokeAlign};
+use vectorcraft_doc::Effect;
 
 /// [`try_offset_path`] of the area that `rule` fills on the page. That function fills the closed
 /// subpaths by the non-zero rule and insets from every one of their edges. Where that isn't what
@@ -32,9 +32,7 @@ pub(crate) fn fill_outline(path: &PathData, rule: FillRule, inset: bool) -> Opti
     }
     let same_area = rule == FillRule::NonZero || {
         let filled = try_area(&closed, rule).ok()?;
-        // At most the area of the smallest hole that path operations keep, however large the path is.
-        let rounding = (1e-9 * filled).min(DEFAULT_PRECISION * DEFAULT_PRECISION);
-        (try_area(&closed, FillRule::NonZero).ok()? - filled).abs() <= rounding
+        (try_area(&closed, FillRule::NonZero).ok()? - filled).abs() <= rounding(filled)
     };
     if same_area && !inset {
         return None;
@@ -58,25 +56,44 @@ pub(crate) fn fill_outline(path: &PathData, rule: FillRule, inset: bool) -> Opti
     Some(outline)
 }
 
-/// `path`, filled by `rule`, and the rule to use for it once a Transform effect copies it and an
-/// Offset Path comes later. Copies that overlap cover one area together, and would leave holes there by
-/// the even-odd rule, so the path becomes one that the non-zero rule fills alike.
-pub(crate) fn area_to_copy(path: PathData, rule: FillRule) -> (PathData, FillRule) {
-    (fill_outline(&path, rule, false).unwrap_or(path), FillRule::NonZero)
+/// Is an Offset Path effect in `later`, the effects after one in its list?
+pub(crate) fn offsets<'a>(later: impl IntoIterator<Item = &'a Effect>) -> bool {
+    later.into_iter().any(|e| e.visible && e.id == "path.offsetPath")
 }
 
-/// The rule that Offset Path fills the path of an object by once a Transform effect of the object made
-/// copies in it: [`area_to_copy`]'s, when `effects` make any.
-pub(crate) fn rule_after(effects: &[Effect], rule: FillRule) -> FillRule {
-    if rule == FillRule::EvenOdd && crate::geometry_makes_copies(effects) { FillRule::NonZero } else { rule }
+/// `path`, filled by `rule`, as a Transform effect copies it when an Offset Path comes later: the outline
+/// of what it fills, which [`united`] can put together with its copies.
+pub(crate) fn to_copy(path: PathData, rule: FillRule) -> PathData {
+    fill_outline(&path, rule, false).unwrap_or(path)
 }
 
-/// The fill rule for the path of an object with appearance `a` and its geometry effects applied. It
-/// becomes [`rule_after`] when that changes nothing in how the path paints: strokes along its center
-/// don't look at the rule.
-pub(crate) fn applied_rule(a: &Appearance, rule: FillRule) -> FillRule {
-    let centered = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.align == StrokeAlign::Center);
-    if a.items.iter().filter(|i| crate::paints(i)).all(centered) { rule_after(&a.effects, rule) } else { rule }
+/// `copies`, which a Transform effect made of a path from [`to_copy`] filled by `rule`, for an Offset
+/// Path that comes later. Copies that overlap cover one area together, and Offset Path offsets that
+/// area: by the even-odd rule they would cut holes in one another, so they become the outline of all of
+/// them.
+pub(crate) fn united(copies: PathData, rule: FillRule) -> PathData {
+    if rule == FillRule::NonZero { copies } else { covered(&copies).unwrap_or(copies) }
+}
+
+/// The outline of what the closed subpaths of `path` cover together, with its open subpaths, when the
+/// even-odd rule leaves holes in it. `None` when it doesn't, or when it can't be told.
+fn covered(path: &PathData) -> Option<PathData> {
+    let (closed, open): (Vec<SubPath>, Vec<SubPath>) = path.subpaths.iter().cloned().partition(|sp| sp.closed || ends_meet(sp));
+    let closed = PathData::new(closed);
+    let area = try_area(&closed, FillRule::NonZero).ok()?;
+    if area - try_area(&closed, FillRule::EvenOdd).ok()? <= rounding(area) {
+        return None;
+    }
+    let mut outline = try_normalize(&closed, FillRule::NonZero).ok()?;
+    outline.subpaths.extend(closed.subpaths.into_iter().filter(has_no_area));
+    outline.subpaths.extend(open);
+    Some(outline)
+}
+
+/// The most that two measurements of an area of `filled` may differ by: at most the area of the smallest
+/// hole that path operations keep, however large the path is.
+fn rounding(filled: f64) -> f64 {
+    (1e-9 * filled).min(DEFAULT_PRECISION * DEFAULT_PRECISION)
 }
 
 /// Whether [`try_normalize`] leaves out the closed subpath `sp` because it is a line or too thin.

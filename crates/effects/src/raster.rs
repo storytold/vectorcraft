@@ -1110,11 +1110,13 @@ thread_local! {
     /// the members are evaluated: the members' light and stroke directions are rounded for them as
     /// well ([`follow_transform`]).
     static LATER_GROUPS: std::cell::Cell<Affine> = const { std::cell::Cell::new(Affine::IDENTITY) };
+    /// Whether those groups, layers and live objects have an Offset Path effect ([`LaterGroups::offsets`]).
+    static LATER_OFFSET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The Transform effects of a group, layer or live object whose members are being evaluated before
 /// its own effects are applied to them, added to [`LATER_GROUPS`] until it is dropped.
-pub(crate) struct LaterGroups(Affine);
+pub(crate) struct LaterGroups(Affine, bool);
 
 impl LaterGroups {
     /// Add the Transform effects of `owner`, such an object ([`contents_step`]), to those the
@@ -1125,23 +1127,30 @@ impl LaterGroups {
 
     /// [`Self::enter`] for `effects`, applied to the art of the object `seed` names.
     pub(crate) fn enter_effects(effects: &[Effect], seed: u64) -> Self {
-        let was = LATER_GROUPS.with(|l| l.get());
+        let was = LaterGroups(LATER_GROUPS.with(|l| l.get()), LATER_OFFSET.with(|l| l.get()));
+        LATER_OFFSET.with(|l| l.set(was.1 || crate::offset::offsets(effects)));
         if let Some(step) = contents_step(effects, seed) {
-            LATER_GROUPS.with(|l| l.set(was * step));
+            LATER_GROUPS.with(|l| l.set(was.0 * step));
         }
-        LaterGroups(was)
+        was
     }
 
     /// [`Self::enter_effects`] for `fx`, visible effects picked from that object's list, in order.
     pub(crate) fn enter_listed(fx: &[&Effect], seed: u64) -> Self {
-        let transforms: Vec<Effect> = fx.iter().copied().filter(|e| e.id == "distort.transform").cloned().collect();
-        Self::enter_effects(&transforms, seed)
+        let listed: Vec<Effect> = fx.iter().copied().filter(|e| matches!(e.id.as_str(), "distort.transform" | "path.offsetPath")).cloned().collect();
+        Self::enter_effects(&listed, seed)
+    }
+
+    /// Whether an Offset Path of one of those objects still offsets the members being evaluated.
+    pub(crate) fn offsets() -> bool {
+        LATER_OFFSET.with(|l| l.get())
     }
 }
 
 impl Drop for LaterGroups {
     fn drop(&mut self) {
         LATER_GROUPS.with(|l| l.set(self.0));
+        LATER_OFFSET.with(|l| l.set(self.1));
     }
 }
 

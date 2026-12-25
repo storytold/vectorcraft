@@ -294,6 +294,19 @@ fn a_clip_group_with_a_fill_or_stroke_of_its_own_clips_as_the_canvas_does() {
             assert_eq!(live, exported, "{what} with {item:?}: the canvas clips by the outline the export writes");
         }
     }
+    // The middle of the ring, which its copy 60 pt to the right doesn't reach, stays outside the clip,
+    // also when the ring has a stroke.
+    let mut painted = ring(vec![], vec![copies()]);
+    painted.appearance.items.push(items[1].clone());
+    for clip in [&clips[2].1, &painted] {
+        let mut d = Document::new(400.0, 400.0);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, clip_group(1, clip.clone())).unwrap();
+        for (what, (outline, rule)) in [("canvas", clip_outline(clip).unwrap()), ("export", clip_outline(&baked_clip(&d)).unwrap())] {
+            let inside = |x: f64| craft_geom::hit::fill_contains(&outline, rule, craft_geom::Point::new(x, 100.0));
+            assert_eq!([60.0, 100.0, 160.0, 200.0].map(inside), [true, false, false, true], "{what}");
+        }
+    }
     let b = bounds(&clips[0].1);
     assert!((b.x0 - 50.0).abs() < 1e-6 && (b.x1 - 210.0).abs() < 1e-6, "the clip covers both copies: {b:?}");
 }

@@ -3619,7 +3619,7 @@ pub(crate) fn reshape_leaves_as(art: &mut Node, mut drawn: Node, fx: &[&Effect],
         let effect = owner.iter().position(|x| std::ptr::eq(x, *e));
         let e = effect.and_then(|i| applied.get(i)).unwrap_or(e);
         let params = crate::raster::geometry_params(&applied, e, None, art.id.0);
-        let offset_later = offsets(fx.get(i + 1..));
+        let offset_later = offset_later(fx, i);
         let step = Step {
             e,
             params: &params,
@@ -4125,7 +4125,7 @@ fn reshape_linked_leaves(
         // Its index when it is a Transform effect that moves the art once.
         let moving = index.filter(|_| e.id == "distort.transform" && !crate::raster::holds_back(e));
         let strict = complete.is_some();
-        let offset_later = offsets(fx.get(i + 1..));
+        let offset_later = offset_later(fx, i);
         let step = Step { e, params: &params, bounds, seed, effect, apart, rows, doc, wholes: &wholes, held, strict, offset_later };
         // Art with linked masks keeps its shape under an effect that a mask in it could not take
         // as the art it masks did, so no mask is left apart from its art.
@@ -4242,9 +4242,9 @@ struct Step<'a> {
     offset_later: bool,
 }
 
-/// Is there an Offset Path in `later`, the effects after one?
-fn offsets(later: Option<&[&Effect]>) -> bool {
-    later.unwrap_or_default().iter().any(|e| e.id == "path.offsetPath")
+/// Does an Offset Path come after effect `i` of `fx`, in the list or on a group around it?
+fn offset_later(fx: &[&Effect], i: usize) -> bool {
+    crate::raster::LaterGroups::offsets() || crate::offset::offsets(fx.iter().skip(i + 1).copied())
 }
 
 /// What [`Step::run`] did to a piece of art.
@@ -4501,11 +4501,8 @@ impl Step<'_> {
                     return;
                 }
             }
-            let (path, rule) = if self.offset_later && transform.is_some_and(|(_, copies, ..)| copies > 0) {
-                crate::offset::area_to_copy(path, rule)
-            } else {
-                (path, rule)
-            };
+            let copied = self.offset_later && transform.is_some_and(|(_, copies, ..)| copies > 0);
+            let path = if copied { crate::offset::to_copy(path, rule) } else { path };
             let stage = self.effect.map(|effect| vectorcraft_plugins::deferred::Stage { object: seed, effect, item: None });
             let ctx = GeomContext { seed, stage, ..GeomContext::of(leaf) };
             let Some(out) = charging_members(|| apply_one(&e.id, params, &path, bounds, &ctx, room, self.strict)) else {
@@ -4520,6 +4517,7 @@ impl Step<'_> {
             {
                 short |= out.anchor_count() < path.anchor_count().saturating_mul(copies.saturating_add(1));
             }
+            let out = if copied { crate::offset::united(out, rule) } else { out };
             *used = used.minus(before).plus(Budget::of(&out));
             if follows && !boxes {
                 // A gradient fitted to the path fits the path's own bounds.
@@ -6093,14 +6091,24 @@ fn piece_stage(leaf: &mut Node, e: &Effect, at: &PieceStage, (appearance, index)
         AppearanceItem::Stroke(s) => Some(s),
         AppearanceItem::Fill(_) => None,
     };
-    // This runs one effect of the list, after the Transform effects before it made their copies.
-    let rule = if e.id == "path.offsetPath" { crate::offset::rule_after(item.effects().get(..at.j).unwrap_or_default(), rule) } else { rule };
-    let ctx =
-        GeomContext { stroke, rule, seed: at.seed, appearance: Some(appearance), item: Some(index), doc: at.doc, stage: Some(at.stage), ran: None };
+    let copied = crate::offset::offsets(item.effects().get(at.j + 1..).unwrap_or_default()) && crate::geometry_makes_copies(std::slice::from_ref(e));
+    let path = if copied { crate::offset::to_copy(path, rule) } else { path };
+    let ctx = GeomContext {
+        stroke,
+        rule,
+        seed: at.seed,
+        appearance: Some(appearance),
+        item: Some(index),
+        doc: at.doc,
+        stage: Some(at.stage),
+        clipping: false,
+        ran: None,
+    };
     let mut carry = crate::Carry::default();
     let out = charging_members(|| {
         Some(crate::geometry::apply_geometry_carrying_within(std::slice::from_ref(e), &path, at.bounds, &ctx, room, Some(&mut carry)))
     })?;
+    let out = if copied { crate::offset::united(out, rule) } else { out };
     let made = Budget::of(&out);
     // The fill's or stroke's gradient follows the effect as the object's does.
     if carry.moves(&leaf.appearance) {

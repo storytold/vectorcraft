@@ -1,9 +1,13 @@
 //! Offset Path follows the area a path fills on the page.
 
+use std::sync::Arc;
+
 use craft_geom::{FillRule, PathData};
 use craft_pathops::Join;
 use kurbo::{BezPath, Point, Shape};
 use serde_json::json;
+use vectorcraft_color::{Color, Paint};
+use vectorcraft_doc::{Appearance, Effect, Node, NodeId, NodeKind};
 
 use super::{close, fx};
 use crate::{GeomContext, apply_geometry_with, offset_filled};
@@ -105,37 +109,50 @@ fn a_path_whose_outline_is_too_complex_to_offset_is_offset_as_it_is() {
     assert_eq!(offset_filled(&star, FillRule::EvenOdd, 3.0, Join::Miter, 4.0), Ok(offset(&star).unwrap()));
 }
 
+/// `d` filled by the even-odd rule, with a stroke of its own alone.
+fn stroked(d: &str) -> Node {
+    let mut n = Node::path(NodeId(2), path(d), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0));
+    let NodeKind::Path { rule, .. } = &mut n.kind else { panic!("a path") };
+    *rule = FillRule::EvenOdd;
+    n
+}
+
+/// Copies that a Transform effect makes before Offset Path are offset as one area, whichever of the
+/// object, its stroke and its group the two effects are on, and a hole they don't cover stays.
 #[test]
 fn overlapping_transform_copies_are_offset_together() {
-    use std::sync::Arc;
-    use vectorcraft_color::{Color, Paint};
-    use vectorcraft_doc::{Appearance, Node, NodeId, NodeKind};
-
-    let effects = [fx("distort.transform", json!({"moveH": 10, "copies": 1})), fx("path.offsetPath", json!({"offset": 2}))];
-    let square = path("M0 0h20v20h-20z");
-    let ctx = GeomContext { rule: FillRule::EvenOdd, ..GeomContext::default() };
-    let own = apply_geometry_with(&effects, &square, square.bounds().unwrap(), &ctx);
-    // The effects of a group around it.
-    let mut leaf = Node::path(NodeId(2), square.clone(), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0));
-    let NodeKind::Path { rule, .. } = &mut leaf.kind else { panic!("a path") };
-    *rule = FillRule::EvenOdd;
-    let mut group = Node::group(NodeId(1), vec![Arc::new(leaf)]);
-    crate::reshape::reshape_leaves_within(&mut group, &effects.each_ref(), crate::geometry::Budget::EFFECTS, None);
-    let (grouped, _) = crate::reshape::leaf_geometry(&group.children().unwrap()[0]).unwrap();
-    // Copies of the object, and Offset Path on its stroke.
-    let mut object = Node::path(NodeId(3), PathData::default(), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0));
-    object.appearance.effects.push(effects[0].clone());
-    object.appearance.items[1].effects_mut().push(effects[1].clone());
-    let ctx_of = GeomContext { rule: FillRule::EvenOdd, ..GeomContext::of(&object) };
-    let copied = apply_geometry_with(&object.appearance.effects, &square, square.bounds().unwrap(), &ctx_of);
-    let stroke = &object.appearance.items[1];
-    let on_stroke = apply_geometry_with(stroke.effects(), &copied, copied.bounds().unwrap(), &ctx_of.item(stroke));
-    for (what, out) in [("own effects", own), ("effects of its group", grouped), ("an effect of its stroke", on_stroke)] {
-        assert!(out.subpaths.len() == 1 && close(out.subpaths[0].area().abs(), 34.0 * 24.0, 0.1), "{what}: {out:?}");
+    let offset = fx("path.offsetPath", json!({"offset": 2}));
+    let art = |d: &str, copy: Effect, where_: &str| {
+        let mut n = stroked(d);
+        let mut group = Node::group(NodeId(1), vec![]);
+        match where_ {
+            "the object" => n.appearance.effects = vec![copy, offset.clone()],
+            "the object and its stroke" => {
+                n.appearance.effects = vec![copy];
+                n.appearance.items[1].effects_mut().push(offset.clone());
+            }
+            "its stroke" => *n.appearance.items[1].effects_mut() = vec![copy, offset.clone()],
+            "the object and its group" => {
+                n.appearance.effects = vec![copy];
+                group.appearance.effects = vec![offset.clone()];
+            }
+            _ => group.appearance.effects = vec![copy, offset.clone()],
+        }
+        *group.children_mut().unwrap() = vec![Arc::new(n)];
+        let art = crate::bake_art(&mut vectorcraft_doc::Document::new(400.0, 400.0), &group).unwrap();
+        let mut out = PathData::default();
+        art.walk(&mut |c| {
+            if let NodeKind::Path { path, .. } = &c.kind {
+                out.subpaths.extend(path.subpaths.iter().cloned());
+            }
+        });
+        out
+    };
+    for where_ in ["the object", "the object and its stroke", "its stroke", "the object and its group", "its group"] {
+        let copy = |by: f64| fx("distort.transform", json!({"moveH": by, "copies": 1}));
+        let out = art("M0 0h20v20h-20z", copy(10.0), where_);
+        assert!(out.subpaths.len() == 1 && close(out.subpaths[0].area().abs(), 34.0 * 24.0, 0.1), "{where_}: {out:?}");
+        let out = art(NESTED, copy(200.0), where_).to_bezpath();
+        assert_eq!([50.0, 250.0].map(|x| out.winding(Point::new(x, 50.0))), [0, 0], "{where_}: the hole and its copy stay");
     }
-    // Copies of a hole that don't overlap keep it.
-    let nested = path(NESTED);
-    let apart = [fx("distort.transform", json!({"moveH": 200, "copies": 1})), fx("path.offsetPath", json!({"offset": 2}))];
-    let out = apply_geometry_with(&apart, &nested, nested.bounds().unwrap(), &ctx).to_bezpath();
-    assert_eq!([50.0, 250.0].map(|x| out.winding(Point::new(x, 50.0))), [0, 0]);
 }
