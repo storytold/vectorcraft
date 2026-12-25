@@ -2120,7 +2120,7 @@ fn the_instances_in_a_groups_live_members_with_effects_share_one_total() {
         let feathered = with_effect(group(), effect("stylize.feather", serde_json::json!({"radius": 5})));
         let copied = with_effect(feathered, effect("distort.transform", serde_json::json!({"moveH": 300, "copies": 1})));
         let t = crate::reshape::copied_container_raster_at(&copied).expect("the copies carry the feather");
-        copied_container_source(Some(&doc), &copied, t).2
+        copied_container_source(Some(&doc), &copied, t, paints).2
     };
     let repeat = || crate::reshape(Some(&doc), &with_effect(one_cell(group()), scaled(50.0)), None).unwrap();
     let cases: [(&str, &dyn Fn() -> Node); 3] = [("scaled group", &scaled_group), ("copied group", &copied_group), ("repeat", &repeat)];

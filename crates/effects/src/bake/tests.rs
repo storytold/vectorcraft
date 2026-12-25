@@ -1876,6 +1876,40 @@ fn the_instances_in_the_live_members_of_a_group_that_keeps_its_type_share_one_to
     assert_eq!(left(made.max(nodes) + nodes - 1), (1, 1), "room for one");
 }
 
+/// The art of an instance in the Repeat of a group whose type is outlined counts once toward an
+/// export's limit on nested symbol art, as it does in the group without the type: the group is
+/// evaluated a second time after no type in it could stay type.
+#[test]
+fn nested_symbol_art_beside_type_that_is_outlined_counts_once() {
+    let mut d = Document::new(400.0, 400.0);
+    let square = Node::path(NodeId(803), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    add_symbol(&mut d, "Inner", Node::group(NodeId(804), vec![Arc::new(square.clone())]));
+    let mut grid = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(offset_instance(802, "Inner"))], 0.0, 0.0);
+    if let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut grid.kind {
+        (*rows, *cols) = (1, 1);
+    }
+    let mut repeat = Node::new(NodeId(951), NodeKind::Repeat(grid));
+    repeat.appearance.effects.push(fx("distort.transform", json!({"scaleH": 50, "scaleV": 50})));
+    let mut counted = |beside: Node| {
+        // A group with an effect of its own outlines the type in it.
+        let mut inner = Node::group(NodeId(952), vec![Arc::new(beside)]);
+        inner.appearance.effects.push(fx("path.offsetPath", json!({"offset": 1.0})));
+        let mut group = Node::group(NodeId(950), vec![Arc::new(inner), Arc::new(repeat.clone())]);
+        group.appearance.effects.push(fx("distort.transform", json!({"moveH": 200})));
+        let (out, counted) = counting_nested(|| {
+            INSTANCE_DEPTH.set(1);
+            let out = bake_node(&mut d, &group);
+            INSTANCE_DEPTH.set(0);
+            out
+        });
+        assert!(out.is_some(), "the group is baked");
+        counted
+    };
+    let once = counted(square);
+    assert!(once.0 > 0 && once.1 == 0, "{once:?}");
+    assert_eq!(counted(type_node(60)), once);
+}
+
 /// An instance baked inside another instance's art counts the art it bakes to, the copies its
 /// symbol's effects make included: art that fits exactly takes the last of the budget, and art
 /// whose symbol fits but whose baked art does not leaves the instance as it is and still counts.

@@ -1469,11 +1469,14 @@ fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
     let later = crate::raster::LaterGroups::enter(n);
     // What the live members draw and the other members share one total of placed art.
     let total = crate::group::PlacedTotal::enter();
+    let before = nested_counts();
     let mut m = crate::reshape::evaluated(Some(d), n);
     crate::group::drop_shaper_sources(&mut m);
     let mut kept = false;
     keep(d, &mut m, &moves, false, &mut kept);
     if !kept {
+        // [`evaluate_container`] draws the instances in the live objects of `n` again.
+        restore_nested(before);
         return None;
     }
     // The members' own effects run first, as on the canvas.

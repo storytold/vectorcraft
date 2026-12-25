@@ -4747,7 +4747,7 @@ struct Step<'a> {
     wholes: &'a HashMap<NodeId, bool>,
     held: bool,
     strict: bool,
-    room: Cell<usize>,
+    room: Cell<isize>,
 }
 
 /// What [`Step::run`] did to a piece of art.
@@ -5074,7 +5074,7 @@ impl Step<'_> {
             // them, and they leave less room to the objects copied after it.
             if objects {
                 let grown = compound_members(&out).saturating_add(1).saturating_sub(leaf.count());
-                self.room.set(self.room.get().saturating_sub(grown));
+                self.room.set(self.room.get() - room_for(grown));
             }
             set_geometry(leaf, out, rule);
         });
@@ -5622,7 +5622,7 @@ fn transform_leaf(
     m: Affine,
     copies: usize,
     options: crate::distort::TransformOptions,
-    (budget, room): (Budget, &Cell<usize>),
+    (budget, room): (Budget, &Cell<isize>),
     follows: bool,
     kept: Kept,
 ) -> (Budget, bool) {
@@ -5810,7 +5810,7 @@ fn without_empty_subpaths(n: &mut Node) -> usize {
 /// art that has bounds fail an evaluation that requires whole effects ([`crate::try_whole_effects`]).
 /// A Shaper group's original shapes are not copied, and its art is no Shaper group
 /// ([`crate::group::drop_shaper_sources`]). Returns what the art costs after.
-fn copy_art(art: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc::Scaling, budget: Budget, room: &Cell<usize>) -> Budget {
+fn copy_art(art: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc::Scaling, budget: Budget, room: &Cell<isize>) -> Budget {
     copy_art_counting(art, m, copies, scaling, budget, (room, 0))
 }
 
@@ -5822,7 +5822,7 @@ fn copy_art_counting(
     copies: usize,
     scaling: vectorcraft_doc::Scaling,
     budget: Budget,
-    (room, around): (&Cell<usize>, usize),
+    (room, around): (&Cell<isize>, usize),
 ) -> Budget {
     crate::group::drop_shaper_sources(art);
     let Some(mut members) = art.children().cloned() else { return art_cost(art) };
@@ -5839,7 +5839,7 @@ fn copy_art_counting(
         return made;
     }
     // The group around the original is a node more.
-    room.set(room.get().saturating_add(freed).saturating_sub(1));
+    room.set(room.get() + room_for(freed) - 1);
     let mut drawn = original.clone();
     without_guides(&mut drawn);
     let made_nodes = drawn.count_with_masks();
@@ -5851,7 +5851,7 @@ fn copy_art_counting(
         if scaling.strokes && vectorcraft_doc::Scaling::factor(xf).is_some_and(|k| !(k.is_finite() && k <= MAX_STROKE_SCALE)) {
             break;
         }
-        if one > room.get() || !vectorcraft_doc::live::reserve_placement_work(|| made_nodes) {
+        if room_for(one) > room.get() || !vectorcraft_doc::live::reserve_placement_work(|| made_nodes) {
             break;
         }
         #[cfg(test)]
@@ -5864,7 +5864,7 @@ fn copy_art_counting(
         }
         placements.push(Arc::new(copy));
         made = made.plus(cost);
-        room.set(room.get() - one);
+        room.set(room.get() - room_for(one));
     }
     if placements.len() < copies && drawn.geometric_bounds().is_some() {
         crate::note_incomplete_effect();
@@ -5892,12 +5892,12 @@ fn copy_object(
     copies: usize,
     scaling: vectorcraft_doc::Scaling,
     budget: Budget,
-    room: &Cell<usize>,
+    room: &Cell<isize>,
 ) -> (Budget, usize) {
     let mut drawn = object.clone();
     let freed = without_empty_subpaths(&mut drawn);
     // A copy, and the group that holds the copies.
-    if drawn.count_with_masks() >= room.get().saturating_add(freed) {
+    if room_for(drawn.count_with_masks()) >= room.get() + room_for(freed) {
         crate::note_incomplete_effect();
         return (copy_cost(object), 0);
     }
@@ -5921,9 +5921,15 @@ fn copy_object(
 }
 
 /// How many nodes a Transform effect's copies can add to `art`, the art of opacity masks counted,
-/// before it holds [`crate::distort::MAX_COPY_OBJECTS`].
-fn copy_room(art: &Node) -> Cell<usize> {
-    Cell::new(crate::distort::MAX_COPY_OBJECTS.saturating_sub(art.count_with_masks()))
+/// before it holds [`crate::distort::MAX_COPY_OBJECTS`]. Below 0 for art that holds more already, so the
+/// nodes that a copied object leaves out make room for copies only past that many.
+fn copy_room(art: &Node) -> Cell<isize> {
+    Cell::new(room_for(crate::distort::MAX_COPY_OBJECTS) - room_for(art.count_with_masks()))
+}
+
+/// The room that `nodes` nodes take in [`copy_room`].
+fn room_for(nodes: usize) -> isize {
+    isize::try_from(nodes).unwrap_or(isize::MAX)
 }
 
 /// Replace `leaf` (a path or compound path with geometry `path`) by a group of it and `copies`
@@ -5946,7 +5952,7 @@ fn copy_leaf(
     m: Affine,
     copies: usize,
     scaling: vectorcraft_doc::Scaling,
-    (budget, room): (Budget, &Cell<usize>),
+    (budget, room): (Budget, &Cell<isize>),
     kept: Kept,
 ) -> Budget {
     let mut made = Budget::of(path);
@@ -5958,7 +5964,7 @@ fn copy_leaf(
     // compound path, or members that are not paths.
     let limited = one > drawn.count() || one > shape.anchor_count().saturating_add(1);
     // The first copy comes with the group that holds the copies.
-    if limited && one >= room.get().saturating_add(freed) {
+    if limited && room_for(one) >= room.get() + room_for(freed) {
         if !path.is_empty() {
             crate::note_incomplete_effect();
         }
@@ -5968,7 +5974,7 @@ fn copy_leaf(
         crate::note_incomplete_effect();
         return made;
     }
-    room.set(room.get().saturating_add(freed).saturating_sub(1));
+    room.set(room.get() + room_for(freed) - 1);
     made = made.plus(effects_cost(&drawn, &shape));
     let mut placements: Vec<Arc<Node>> = vec![Arc::new(drawn.clone())];
     let mut xf = Affine::IDENTITY;
@@ -5977,7 +5983,7 @@ fn copy_leaf(
         if scaling.strokes && vectorcraft_doc::Scaling::factor(xf).is_some_and(|k| !(k.is_finite() && k <= MAX_STROKE_SCALE)) {
             break;
         }
-        if limited && one > room.get() || !vectorcraft_doc::live::reserve_placement_work(|| one) {
+        if limited && room_for(one) > room.get() || !vectorcraft_doc::live::reserve_placement_work(|| one) {
             break;
         }
         // A copy scaled up is drawn with more lines.
@@ -5996,7 +6002,7 @@ fn copy_leaf(
         }
         placements.push(Arc::new(copy));
         made = made.plus(cost);
-        room.set(room.get().saturating_sub(one));
+        room.set(room.get() - room_for(one));
     }
     if placements.len() <= copies && !path.is_empty() {
         crate::note_incomplete_effect();
@@ -7318,7 +7324,7 @@ pub(crate) fn box_map(from: Rect, to: Rect) -> craft_geom::Affine {
 /// as a path does. The art of each one's linked opacity mask takes the map with `scaling`, as a
 /// path's mask does. The images in an object copied whole ([`is_whole_object`]) take nothing with
 /// copies: [`copy_object`] mapped them. The copies keep to `room` ([`copy_room`]).
-fn transform_placed(n: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc::Scaling, room: &Cell<usize>) {
+fn transform_placed(n: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc::Scaling, room: &Cell<isize>) {
     copy_placed(n, m, copies, scaling, room);
 }
 
@@ -7327,7 +7333,7 @@ fn transform_placed(n: &mut Node, m: Affine, copies: usize, scaling: vectorcraft
 /// this one copies the lot again, so copies stop where the result would pass `max` (#2042).
 #[cfg(test)]
 pub(crate) fn transform_placed_within(n: &mut Node, m: Affine, copies: usize, max: usize) {
-    let room = Cell::new(max.saturating_sub(n.count_with_masks()));
+    let room = Cell::new(room_for(max) - room_for(n.count_with_masks()));
     transform_placed(n, m, copies, vectorcraft_doc::Scaling::default(), &room);
 }
 
@@ -7633,7 +7639,7 @@ fn is_placed(n: &Node) -> bool {
 /// path, the copies stop before one reaches past [`crate::distort::within_reach`], and the art of
 /// the masks of the object and its copies is without the subpaths that have no anchors
 /// ([`without_empty_subpaths`]). An object that `room` holds no copy of stays as it is.
-fn copy_placed(n: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc::Scaling, room: &Cell<usize>) {
+fn copy_placed(n: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc::Scaling, room: &Cell<isize>) {
     let Some(children) = n.children_mut() else { return };
     for c in children.iter_mut().filter(|c| copies == 0 || !is_whole_object(c)) {
         if !is_placed(c) {
@@ -7644,7 +7650,7 @@ fn copy_placed(n: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc:
         let freed = if copies > 0 { without_empty_subpaths(&mut src) } else { 0 };
         let one = src.count_with_masks();
         // The first copy comes with the group that holds the copies.
-        if copies > 0 && one >= room.get().saturating_add(freed) {
+        if copies > 0 && room_for(one) >= room.get() + room_for(freed) {
             continue;
         }
         if !vectorcraft_doc::live::reserve_placement_work(|| one.saturating_add(usize::from(copies > 0))) {
@@ -7687,8 +7693,8 @@ fn copy_placed(n: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc:
         // in the art (as the runs an outlined text gets).
         let mut placements: Vec<Arc<Node>> = vec![Arc::new(src.clone())];
         let mut xf = Affine::IDENTITY;
-        room.set(room.get().saturating_add(freed).saturating_sub(1));
-        for _ in 0..copies.min(room.get() / one.max(1)) {
+        room.set(room.get() + room_for(freed) - 1);
+        for _ in 0..copies.min(usize::try_from(room.get()).unwrap_or(0) / one.max(1)) {
             if !vectorcraft_doc::live::reserve_placement_work(|| one) {
                 break;
             }
@@ -7701,7 +7707,7 @@ fn copy_placed(n: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc:
             }
             placements.push(Arc::new(copy));
         }
-        room.set(room.get() - (placements.len() - 1) * one);
+        room.set(room.get() - room_for((placements.len() - 1) * one));
         // The object stays on top of its copies, as a path does.
         placements.reverse();
         let mut g = Node::group(src.id, placements);
@@ -8087,7 +8093,7 @@ mod review11_marks {
             let mut art = Node::group(NodeId(10), objects.into_iter().map(Arc::new).collect());
             let mut counts = vec![];
             for _ in 0..effects {
-                let (bounds, room) = (Rect::new(0.0, 0.0, 10.0, 10.0), Cell::new(max - art.count_with_masks()));
+                let (bounds, room) = (Rect::new(0.0, 0.0, 10.0, 10.0), Cell::new(room_for(max) - room_for(art.count_with_masks())));
                 let (e, params, wholes, effect, no) = (&e, &params, &wholes, None, false);
                 let step = Step { e, params, bounds, seed: 10, effect, apart: no, rows: no, doc, wholes, held: no, strict: no, room };
                 step.run(&mut art, Budget::EFFECTS, &mut Budget { anchors: 0, lines: 0 }, false, None, false, 0);
@@ -8244,12 +8250,25 @@ mod review11_marks {
             let (mut art, room) = (drawn.clone(), Cell::new(nodes));
             let (_, count) = copy_object(&mut art, Affine::translate((1.0, 0.0)), 3, vectorcraft_doc::Scaling::default(), Budget::EFFECTS, &room);
             assert_eq!((count, placed_count(&art)), (kept, kept + 1), "room for {nodes}");
-            assert_eq!(nodes - room.get(), art.count_with_masks() - 3, "what the copies take of room for {nodes}");
+            assert_eq!(nodes - room.get(), room_for(art.count_with_masks()) - 3, "what the copies take of room for {nodes}");
         }
     }
 
+    /// The room for copies says by how many nodes art passes the limit already.
+    #[test]
+    fn the_room_for_copies_keeps_what_art_holds_past_the_limit() {
+        let max = crate::distort::MAX_COPY_OBJECTS;
+        let empty = Arc::new(Node::group(NodeId(3), vec![]));
+        let part = Arc::new(Node::group(NodeId(2), vec![empty; max / 1000 - 1]));
+        // The group and 1,000 parts of 2,000 nodes.
+        let art = Node::group(NodeId(1), vec![part; 1000]);
+        assert_eq!(art.count_with_masks(), max + 1);
+        assert_eq!(copy_room(&art).get(), -1);
+    }
+
     /// The members without a subpath that the original leaves out as its copies do give their room to
-    /// the copies, for an image, an object that is copied whole and a path.
+    /// the copies, for an image, an object that is copied whole and a path. In art that is past the limit
+    /// they make up for that first.
     #[test]
     fn members_without_a_subpath_give_their_room_to_the_copies() {
         // 32 nodes, of which 2 are left.
@@ -8269,7 +8288,8 @@ mod review11_marks {
         let (m, scaling) = (Affine::translate((1.0, 0.0)), vectorcraft_doc::Scaling::default());
 
         // A group of the image: 34 nodes, and 35 with 10 copies of 3 nodes.
-        for (max, kept) in [(35, 10), (34, 9)] {
+        // Art past the limit has room for copies only once enough members are left out.
+        for (max, kept) in [(35, 10), (34, 9), (11, 2), (8, 1)] {
             let mut art = Node::group(NodeId(40), vec![Arc::new(masked(image.clone()))]);
             transform_placed_within(&mut art, m, 10, max);
             assert_eq!((placed_count(&art), art.count_with_masks()), (kept + 1, 35 - 3 * (10 - kept)), "an image within {max} nodes");
