@@ -662,9 +662,9 @@ fn a_stale_range_and_its_collections_have_no_typename() {
 #[test]
 fn members_not_built_yet_throw_after_the_stale_check() {
     let (mut s, id) = doc_with("abc");
-    let e = failure(&mut s, "app.activeDocument.textFrames[0].textSelection;");
-    assert!(e.contains("TextFrame.textSelection is not available yet"), "{e}");
-    let e = failure(&mut s, "var t = app.activeDocument.textFrames[0]; t.remove(); t.textSelection;");
+    let e = failure(&mut s, "app.activeDocument.textFrames[0].textPath;");
+    assert!(e.contains("TextFrame.textPath is not available yet"), "{e}");
+    let e = failure(&mut s, "var t = app.activeDocument.textFrames[0]; t.remove(); t.textPath;");
     assert!(e.contains("Stale page item"), "{e}");
     let e = failure(&mut s, "app.activeDocument.textFrames[0].textRange.kerning;");
     assert!(e.contains("TextRange.kerning is not available yet"), "{e}");
@@ -815,6 +815,13 @@ fn move_puts_the_text_at_the_relative_object_in_one_step() {
     let e = failure(&mut s, "var w = app.activeDocument.textFrames[0].textRange.words[1]; w.move(w.characters[0]);");
     assert!(e.contains("cannot move into its own text"), "{e}");
     assert_eq!((plain(&s, id), undo_steps(&s)), ("one two three".to_string(), before));
+    // A move that leaves the text reading the same is a step too.
+    let out = log(
+        &mut s,
+        "var t = app.activeDocument.textFrames[0]; t.contents = 'aa'; t.textRange.characters[0].move(t); vc.log(t.contents);\
+         app.undo(); vc.log(t.contents); app.undo(); vc.log(t.contents);",
+    );
+    assert_eq!(out, [json!("aa"), json!("aa"), json!("one two three")]);
 }
 
 /// Text put next to a range does not join it, so one relative object serves several moves.
@@ -829,6 +836,20 @@ fn text_put_next_to_a_range_does_not_join_it() {
     );
     assert_eq!(out, [json!(["a\r", 4]), json!(["a\r", 4])]);
     assert_eq!(plain(&s, id), "c\nb\na\na\n");
+}
+
+/// Text put inside a range joins it, also when it is a copy of the range itself, and the copy's
+/// range holds the copy only.
+#[test]
+fn a_range_duplicated_inside_itself_takes_the_copy_in() {
+    let (mut s, id) = doc_with("abc d");
+    let out = log(
+        &mut s,
+        "var t = app.activeDocument.textFrames[0], w = t.textRange.words[0], d = t.textRange.words[1];\
+         var c = w.duplicate(w.characters[0]); vc.log([c.contents, c.start, w.contents, w.start, d.contents, d.start]);",
+    );
+    assert_eq!(out, [json!(["abc", 1, "aabcbc", 0, "d", 7])]);
+    assert_eq!(plain(&s, id), "aabcbc d");
 }
 
 /// The paragraph after the one a move takes away keeps its own attributes.

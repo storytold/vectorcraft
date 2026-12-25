@@ -1546,7 +1546,8 @@ fn check_failed_history_first_batch(family: &str, locked: bool) {
     if locked {
         assert_eq!(options["editing"], Value::Null);
         assert!(s.doc().unwrap().selection.is_empty());
-        assert_eq!(s.poll_fonts_with_warning().1, Some("The selected characters moved to another frame when the fonts changed. Select them again."));
+        let warning = "The selected characters moved to another frame when the type was laid out again. Select them again.";
+        assert_eq!(s.poll_fonts_with_warning().1, Some(warning));
     } else {
         assert_eq!(options["editing"], json!(c), "the original selected word moved into the last frame");
         let start = options["start"].as_u64().unwrap() as usize;

@@ -3258,9 +3258,9 @@ changed before the check ends (even when a later one restores it), when a comman
 preset or activates another drawing before then, when the document then has other content than at the press, or when the
 check fails. `ui.pdfSummary.save {path}` writes the same text for the open Save PDF dialog or PDF preset editor to `path`
 and returns `{path, bytes}`. It reuses the last finished check when the fields, document, saved PDF and flattener presets,
-loaded color profiles, available fonts and file access (automation read roots) have not changed since. It waits for a
+color settings, loaded color profiles, available fonts and file access (automation read roots) have not changed since. It waits for a
 matching check that is still running, and computes the settings and runs its own check if there is no match. It checks
-again when fonts or color profiles arrive during the check, up to four checks in all, and then fails. A check canceled
+again when fonts or color profiles arrive or the color settings change during the check, up to four checks in all, and then fails. A check canceled
 while it is writing pages, by this command, a changed option or a closed dialog, ends before the next one starts, so two
 checks never run at once. No such dialog open, a `path` that is missing, empty or not a string, a path outside the automation write roots and
 settings that `document.pdfSettings` refuses are errors that write nothing. The dialog stays open and the document does
@@ -4712,7 +4712,7 @@ and `radial` in `shape.polarGrid` (the four grid counts must also be whole numbe
 `` `rows` must be a whole number of at least 0, not 2.5 ``); `size` and the `width`, `height` and `fitMinPercent` of `area` in `text.create`;
 `size` and `fitMinPercent` in `text.createInPath`; `start`, `end`, `size`, `tracking`,
 `baselineShift`, `hScale`, `vScale`, `rotation` and `strokeWidth` in `text.setRangeStyle`; `strokeWidth` in `text.setStyle`; `start` and `end` in
-`text.editRange` and `text.getRange`; `at` in `text.startList`; `start`, `hScale`, `vScale` and `rotation` in `text.touchType`; `start` in
+`text.editRange`, `text.paste` and `text.getRange`; `at` in `text.startList`; `start`, `hScale`, `vScale` and `rotation` in `text.touchType`; `start` in
 `text.glyphAlternates` and `text.setGlyphAlternate`; `by`, `start` and
 `end` in `type.step`; `by` in `type.size.increase` and `type.size.decrease`; `size` in `type.ruby`; `width`, `height`
 and `fitMinPercent` in `text.areaOptions`; `x` and `y` in `symbol.place`; `radius`, `density` and `scale` in
@@ -4758,10 +4758,10 @@ that is not a string, and `text.createInPath` a `mode` or `text` that is not a s
 they were, also when the call gives another param it could apply. An explicit null is refused; omit the key to keep its default.
 
 A byte offset must be a whole number of at least 0. `at` in `text.startList`, and `start` and `end` in
-`text.editRange`, `text.getRange` and `text.setRangeStyle`, `start` in `text.touchType`, `text.glyphAlternates` and
+`text.editRange`, `text.paste`, `text.getRange` and `text.setRangeStyle`, `start` in `text.touchType`, `text.glyphAlternates` and
 `text.setGlyphAlternate`, and `start` and `end` in `type.step` and `addon.type.textTweaker` given an `id`,
 refuse a negative or fractional number with
-`` `at` must be a whole number ``, naming the key, and change nothing. `2.0` is read as `2`, and a null as the key left out.
+`` `at` must be a whole number ``, naming the key, and change nothing. `2.0` is read as `2`. A null is refused too: leave the key out for its default.
 `start` and `end` in `type.changeCase` must fall between characters: an offset inside a character is refused with
 `` `start` and `end` must not fall inside a character ``, and the text and the undo history stay as they were.
 Ruby stays over the same characters when the new case takes more or fewer bytes.
@@ -5410,7 +5410,8 @@ through `$`:
   documents follow from the one active most recently to the one active longest ago, and a change a script
   makes to a document in the back does not move it in the list; page items are listed with the objects inside groups and compound paths after their group and without layers and ruler guides (the layers
   paragraph below gives the order of a layer's, a group's and a compound path's lists). A document's
-  `selection`, and `app.selection` while a document is open, is an empty list when nothing is selected. Script coordinates
+  `selection`, and `app.selection` while a document is open, is an empty list when nothing is selected, and a text
+  range while text is selected. Script coordinates
   are points with Y up from the bottom-left corner of the first artboard, or, with
   `CoordinateSystem.ARTBOARDCOORDINATESYSTEM`, Y down from the top-left corner of the active artboard. `typename`
   is `TextFrame` for type, and `BlendItem`, `EnvelopeItem`, `RepeatItem`, `PlacedDocumentItem` and `IntertwineItem`
@@ -5450,7 +5451,7 @@ through `$`:
   the page's axes, so a rotated object then reads back the size that was set. `index` and `getByName` throw
   `Not found`; and
   `app.activeDocument` with no document open throws `No active document`. `Document.selection` takes one page item,
-  a list of at most 10,000, `null` or `[]`. Any other value, `undefined` included (such as an index past the end
+  a list of at most 10,000, `null`, `[]`, or a text range of the document, which is selected as its `select()` does. Any other value, `undefined` included (such as an index past the end
   of `pageItems`), throws a `TypeError`, and an object that cannot be selected throws `Cannot select`, each with
   nothing changed. While View › Guides › Lock Guides is on, a path made into a guide cannot be selected this way or
   with `selected`. Assigning a page item's `selected` leaves the direct-selected anchors and segments of the other
@@ -5756,7 +5757,7 @@ through `$`:
 - `app.copy()`, `app.cut()` and `app.paste()` (https://ai-scripting.docsforadobe.dev/jsobjref/Application/) run
   `edit.copy`, `edit.cut` and `edit.paste` on the active document inside the run's transaction. With nothing selected
   `copy` and `cut` do nothing, and with the clipboard empty `paste` does nothing; `paste` with no document open throws
-  `No active document`. VectorCraft's own rules: `paste` takes what VectorCraft's clipboard holds (a Copy or Cut in
+  `No active document`. While text of the active document is selected, the three act on that text ("Selected text" below). VectorCraft's own rules: `paste` takes what VectorCraft's clipboard holds (a Copy or Cut in
   VectorCraft, or what the last Paste took from another app), not art another app copied since. A run that finishes
   after a Copy or Cut (these functions, or `edit.copy`, `edit.cut`, `artboard.copy` or `artboard.cut` through
   `vc.run`, also inside `command.batch` or an action), with the clipboard still holding what the Copy or Cut put
@@ -6062,8 +6063,9 @@ through `$`:
   printer it throws `There is no default printer`. `print` composes the job as a print-ready PDF when it is called
   and sends nothing while the run goes on. When the run ends and its changes are kept, the app asks before it sends
   the jobs (dialog kind `scriptPrint`, listing each job's document, printer and pages). The dialog does not open
-  while a text field or text being typed on the canvas has the keyboard; it opens once neither does. The jobs are
-  sent only after the person at the keyboard clicks its Print button, or presses Space once Tab has moved the focus to
+  while a text field or text being typed on the canvas has the keyboard; it opens once neither does. Text the run left
+  in edit in the current tool does not hold it back until the person types, presses a key, copies or clicks there. The
+  jobs are sent only after the person at the keyboard clicks its Print button, or presses Space once Tab has moved the focus to
   it: the button takes no click for the first second after the dialog appears (VectorCraft's own value), and Enter
   does not print. `ui.dialog.set` refuses `answer: "print"`, `ui.dialog.confirm` is refused unless `answer` is
   `"cancel"`, and a Print that synthetic input gives is refused and the dialog opens again. Cancel, Escape,
@@ -6457,7 +6459,7 @@ through `$`:
   belongs only to an empty range there. A range keeps its place while the script edits the frame
   through these objects: an edit before it moves it, an edit over one of its ends takes that end to the edge of the
   edit's new text, so a range the edit covers holds the new text, and an insertion at one of its ends joins it, except text
-  that `duplicate` or `move` puts there. When a
+  that `duplicate`, `move` or `app.paste` puts there. When a
   member finds the frame's text different from the text these objects last saw, because `vc.run` or an undo changed
   it, a range made before throws `Stale text range`, and so does its `typename`; a change that was reversed before
   that read leaves the text as the range knew it, and the range keeps working. After `file.revert`, a range made
@@ -6483,10 +6485,13 @@ through `$`:
   around them decide the capitals of title and sentence case, and a range it leaves as it is makes no undo step.
   `duplicate` and `move` put the range's text, with its character and paragraph attributes and its ruby, before or after
   a text range or a text frame of the same document, the locations meaning what they mean for `add`, with no space or
-  paragraph break added. `duplicate` without a relative object puts the copy directly after the range. Both return the
+  paragraph break added. Ruby goes with the text only when the range holds all the characters it is over; the text of a
+  range that holds some of them is put there without it. `duplicate` without a relative object puts the copy directly
+  after the range. Both return the
   range of the text in its new place, which is a range of the frame's story when the text flows out of the frame it was
   put into. The range that is duplicated keeps its text, and the range that is moved is empty afterward, where its text
-  was, unless it is moved to its own start or end; a range that starts or ends at the place, such as the relative object, does not take in the text put there. The
+  was, unless it is moved to its own start or end; a range that starts or ends at the place, such as the relative object, does not take in the text put there. A
+  range the place is inside takes it in, so a range duplicated to a place inside itself then holds the copy too. The
   paragraph after the place, and the one after the text a move takes away, keep their own attributes. Text put into a
   paragraph that has text takes that paragraph's attributes: a centered word put before a left-aligned paragraph becomes
   left-aligned text of it. Text put into an empty paragraph, such as an empty text frame, keeps its own. Of text with paragraph breaks, only the first and last paragraphs join the text around the place in this
@@ -6494,10 +6499,81 @@ through `$`:
   makes text flow into or out of a threaded frame, the ranges made of that frame before throw `Stale text range`.
   Moving a range to its own start or end leaves the range and its text as they are, and moving it to a place inside
   itself throws. Such a move, a copy or move of an empty range and a case change that changes no character add no step
-  for `app.undo()`, which then takes back the edit before them. Every other call is one step, and one that throws
-  changes nothing. Members the help pages list that are not here, such as
-  `TextFrame.textPath` and `TextRange.select`, throw an error that says they are not available yet, and `start`,
+  for `app.undo()`, which then takes back the edit before them. Every other call is one step, also when the text
+  then reads the same, as when the first character of `aa` moves to the end, and one that throws changes nothing. Members
+  the help pages list that are not here, such as `TextFrame.textPath` and `TextRange.kerning`, throw an error that says
+  they are not available yet, and `start`,
   `end`, `characterOffset` and `orientation` cannot be set yet.
+- Selected text: `TextRange.select(addToDocument?)` selects the range's text and `TextRange.deSelect()` takes the
+  range out of the selected text (https://ai-scripting.docsforadobe.dev/jsobjref/TextRange/). `textSelection` of a
+  `TextRange`, a `TextFrame` (https://ai-scripting.docsforadobe.dev/jsobjref/TextFrameItem/) and a `Story`
+  (https://ai-scripting.docsforadobe.dev/jsobjref/Story/) is an array of the selected text ranges in it.
+  While text is selected, its document's `selection`, and `app.selection` when that document is active, is the
+  `TextRange` and not a list (https://ai-scripting.docsforadobe.dev/jsobjref/Document/).
+  VectorCraft's own rules: a run has at most one text range selected, in one text frame or over the whole text of a
+  threaded story; a range over part of the text of several frames throws. So `textSelection` holds one range or none.
+  `select()` makes the range's text frame the only selected object, a frame that cannot be selected, such as a hidden
+  or locked one, throws `Cannot select`, and an empty range is an insertion point. `select(true)` joins the range to
+  the selected text when the two overlap or touch and throws when they do not; when no characters are selected in the
+  document it selects the range and keeps the other selected objects, the text frame of an insertion point included.
+  `addToDocument` is false when it is left out or `undefined`, and any other value that is not true or false throws a
+  `TypeError`. `deSelect()` of characters in the middle of the selected text throws, and `deSelect()` of all of them
+  leaves the text frame selected as an object. `deSelect()` of a range that an insertion point is in, or at an end of,
+  does the same, and a range with no selected characters and no insertion point changes nothing. A call that
+  throws leaves the selected text as it was. The selected text keeps its place through the script's edits as a text
+  range does, and no text is selected any more once its range is stale, its characters come to be in several frames
+  without being the whole text of the story, a command, on its own or as a step of `command.batch` or
+  `action.batch`, selects or deselects objects of the document, or `app.selectTool` chooses a tool that cannot hold
+  selected text. A command for selecting objects, such as `select.set`, `layer.target` or `edit.findNext`, does so
+  also when it selects the text frame that is selected already; a command that edits the text frame, given by `ids` or
+  not, keeps the text selected.
+  When a change moves text that was selected through its story, such as a word of `story.words`, into another text
+  frame, that frame is selected in place of the one that selecting the text selected, and other selected objects stay
+  selected. The steps of one `command.batch` or `action.batch` act on the objects that were selected before the text
+  moved. When the
+  frame cannot be selected, neither the text nor the frame it was in is selected any more, also when the frame it was
+  in was selected as an object before the text. The current layer and the default fill and stroke stay as they are.
+  Selecting text changes no document and adds no undo step. When the run
+  ends without an error and the document with the selected text is the active one, the text is selected in the current
+  tool, or in the tool `app.selectTool` chose, when that is a type tool or the Eyedropper Tool, and otherwise in the
+  Type Tool. A run that fails does not leave the text the script selected selected.
+  A run starts with the text the person has selected in the active document with a type tool, or that the Eyedropper Tool
+  holds for one: `selection` is that text range, or the insertion point when no characters are selected, and typing in
+  progress is applied to the document first, as its own undo step. New point type that is still empty is removed before
+  the script starts, as when its edit ends. The text counts toward the data a run can pass. When the script does
+  not select other text or end the selection, and chooses no tool, the same tool has the text selected after the run, with
+  the caret at the same end. After Select All in a threaded story, the frame with the caret is the selected object until
+  the run ends, also when the script adds text to the story. When the selected text is then in another frame alone and is
+  not all of the story, that frame is selected. When no text of the frame the person was editing is selected any more,
+  the text's edit ends as it does when the person chooses another tool. New type that the script emptied is then
+  removed in the run's undo step. The edit also ends when the person has chosen another tool
+  or gone to another document or view while the script ran, even if they went back to the first one, unless the
+  script has selected text of that frame itself or left an insertion point there with `app.cut()` or `app.paste()`.
+  When the person goes from a type tool with characters selected to the Eyedropper Tool, or the other way around, the
+  edit goes on in the tool they chose. A run that fails leaves the person's text selection as it was, unless the
+  person ended the edit while the script ran, with another tool, document or view. In a document in the back, `selection` lists
+  objects until the script selects text there. Commands run with `vc.run` act on the selected objects.
+- `app.copy()`, `app.cut()` and `app.paste()` while text of the active document is selected, by the script or by the
+  person (https://ai-scripting.docsforadobe.dev/jsobjref/Application/), follow Copy, Cut and Paste in the Type Tool.
+  VectorCraft's own rules: `copy` takes the selected characters with their character and paragraph attributes. `cut`
+  also takes them out of the text and leaves an insertion point there. At an insertion point both do nothing and the
+  clipboard keeps what it holds. `paste` puts the clipboard's text in place of the selected characters, or at the
+  insertion point, and leaves an insertion point after it. Characters keep the attributes they were copied with, unless
+  the `pasteTextFormatting` preference is `plain`. Their paragraphs keep their own attributes too, but a first or last
+  pasted paragraph that joins text already there takes that paragraph's attributes: a centered word pasted into a
+  left-aligned paragraph becomes left-aligned. Ruby is copied only with all the characters it is over.
+  With `plain`, and for the text of type copied as objects, the pasted
+  text takes the attributes of the text it is put into and has no inline graphics, and nothing is pasted when no text is
+  left. Characters from another document that keep their attributes bring the symbols, patterns, swatches, text styles
+  and composite fonts they use, as in the Type Tool (Copying type). A text range that starts or ends at the insertion
+  point does not take the pasted text in. An insertion point that would be in a text frame that cannot be selected is at the start
+  or the end of the text of the frame that was edited, and the next `paste` goes there. The current layer
+  and the default fill and stroke stay as they are when the insertion point comes to be in another text frame. The
+  clipboard holds what was copied
+  last, objects or characters, and `paste` of other art, artboards or ruler guides runs `edit.paste`, which
+  ends the text selection. `cut` and `paste` over a whole story throw `Cannot edit TextFrame` and change nothing when
+  one of the text frames that hold its text is hidden, locked or on a locked artboard. Copied and
+  pasted text counts toward the limit on data a run may pass before it is copied.
 - `Document.characterStyles` and `Document.paragraphStyles`
   (https://ai-scripting.docsforadobe.dev/jsobjref/CharacterStyles/,
   https://ai-scripting.docsforadobe.dev/jsobjref/ParagraphStyles/) list the document's styles with `length`, `[i]`,
@@ -6552,7 +6628,7 @@ through `$`:
   after `baseFrame`, or before it when `postFix` is false, with `text.thread.add`.
   `Document.stories` lists the stories with `length`, `[i]` and `index(key)`. A `Story` has
   `parent` (its document), `length`, `textFrames` (an array of its frames in thread order), `textRange`, `characters`,
-  `words`, `paragraphs`, `lines`, `insertionPoints` and `textRanges`; `textSelection` is not available yet.
+  `words`, `paragraphs`, `lines`, `insertionPoints`, `textRanges` and `textSelection`.
   VectorCraft's own rules: point type, a frame of another document, the frame itself, a frame inside a story, a link
   that would make a loop and a story with a hidden or locked frame are refused with nothing changed, and assigning the
   link that is already there, or `null` where there is none, runs no command. `postFix` is true when it is left out,
@@ -6569,8 +6645,9 @@ through `$`:
   in a hidden or locked layer or group, or on a locked artboard, it throws `Cannot edit` with nothing changed. The
   story flows through its other frames even when they are hidden or locked, as after typing. Such a range has `contents`,
   `start`, `end`, `characterOffset`, `length`, `parent` and `story` (its story), `characters`, `words`, `paragraphs`,
-  `lines`, `insertionPoints`, `textRanges`, `getParagraphLength()`, `remove()`, `changeCaseTo`, `duplicate` and `move`;
-  its character and paragraph attributes and the other members are not available yet. `changeCaseTo` and `move` throw
+  `lines`, `insertionPoints`, `textRanges`, `getParagraphLength()`, `select(addToDocument?)`, `deSelect()`,
+  `textSelection`, `remove()`, `changeCaseTo`, `duplicate` and `move`; its character and paragraph attributes and the
+  other members are not available yet. `changeCaseTo` and `move` throw
   `Cannot edit` in the same way when a frame that holds some of the range's text is hidden or locked, and `duplicate`
   and `move` when the frame that takes the text is: the one with the character before the place, the next one with text
   when a paragraph break ends that frame there, or the first frame at the start of the story. When the break ends the
@@ -6581,7 +6658,8 @@ through `$`:
   or into the second after a paragraph break, and takes the character attributes of the character before it. When
   the break ends the story's text and its frame is hidden or locked, text goes into the empty frame that follows if
   that frame can be edited (it is not hidden or locked, in a hidden or locked layer or group, or on a locked artboard)
-  and the frame with the break has no room for the text, and otherwise throws `Cannot edit`. An edit of a
+  and the frame with the break has no room for the text, and otherwise throws `Cannot edit`; `duplicate` and `move` put
+  text there in the same way. An edit of a
   longer story's text makes the ranges read from its frames themselves stale. A range of the story keeps its place
   through edits made through the story's ranges and throws `Stale text range` after any other change to the story's
   text and after `file.revert`.
@@ -6599,7 +6677,7 @@ through `$`:
   object the text wraps around are two lines, and type on a path is one line. The empty line after a break at the end
   of the text belongs only to an empty range there. `insertionPoints` has one point before each character of the range
   and one after the last. An insertion point stays after text inserted at it, except text that
-  `duplicate` or `move` puts there, which goes after it; its lists are those of an empty range
+  `duplicate`, `move` or `app.paste` puts there, which goes after it; its lists are those of an empty range
   there, and its `parent` is the text range of its whole frame or story. `textRanges` has one range for each
   character. The items of these lists have no names: `index` with a number gives that item, and with a number past the
   end or a string it throws `Not found`. `removeAll()` on `characters`, `paragraphs`, `lines` or `textRanges` deletes
@@ -6611,8 +6689,8 @@ through `$`:
   the word was, and ranges of the white space still hold it. Ruby goes with the words it is over, and stays when some
   of them stay. Each frame that holds some of the words is edited with one `text.editRange`, and when one of them is
   hidden or locked, in a hidden or locked layer or group, or on a locked artboard, the call throws `Cannot edit` with
-  nothing changed. A run lays a frame out again for `lines` only after the frame, the
-  fonts or the hyphenation exceptions changed, or when the lines it keeps would hold more than 64 MB, which gives
+  nothing changed. A run lays a frame out again for `lines` only after the frame, the fonts, the hyphenation
+  exceptions or the Language packs changed, or when the lines it keeps would hold more than 64 MB, which gives
   up all but those of the text read last, whatever their size; it lays a threaded frame out once for its own lines and
   once for its story's. Each byte laid out counts as 64 bytes of the data the run passes.
 - A `Document` also has `variables`, `dataSets`, `activeDataset`, `variablesLocked`, `importVariables(file)` and
@@ -8461,11 +8539,11 @@ the shape of an earlier merge, also after an original shape has moved.
 When a Shaper Group's own Transform effect makes copies, each copy holds the faces and strokes the group draws and
 carries the raster effects listed before that effect, such as Drop Shadow. A group with a fill or stroke of its own and a
 geometry effect listed after the copies keeps one set of raster effects around all of them instead. So does a group with
-a visible Rasterize or SVG filter also listed before that Transform effect, and one with a linked opacity mask,
+a visible Rasterize effect also listed before that Transform effect, and one with a linked opacity mask,
 Crop Marks, Vector Halftone, a live-effect plug-in that paints, a perspective, or a painted fill or stroke with
 geometry effects of its own. The copies of the solids that a 3D effect of the group or of any other object draws carry
-those raster effects too, and each shadow is drawn once. On any object with a 3D effect, a visible Rasterize, SVG
-filter or color adjustment also listed before that Transform effect, a linked opacity mask, or a live-effect plug-in
+those raster effects too, and each shadow is drawn once. On any object with a 3D effect, a visible Rasterize
+or color adjustment also listed before that Transform effect, a linked opacity mask, or a live-effect plug-in
 that paints listed after the 3D effect keeps one set of raster effects around all the copies of the solids instead. The
 group's
 Pathfinder effects combine those faces and strokes and leave the original shapes out. `effect.expandAppearance` on a
@@ -9515,7 +9593,7 @@ already walks Image Trace. Short agent entry points:
   for its hidden fills and hidden strokes without a brush. Hidden brushed strokes are removed, and so are rows
   without a paint and strokes without a width. When the hidden paths leave room for fewer copies in the effects
   budget, the command is refused: delete the hidden rows first. Copies carry no raster effect when
-  none is visible before the Transform effect or on a painted row, when a visible Rasterize or SVG filter is listed before it, or on a
+  none is visible before the Transform effect or on a painted row, when a visible Rasterize effect is listed before it, or on a
   shape with a linked opacity mask, a 3D effect, Crop Marks, Vector Halftone, a live-effect plug-in that paints, a
   perspective, or a painted row with geometry effects of its own. The brush art then goes
   around all of such copies at once, and the shape stays editable. When Transform Patterns or Scale Strokes & Effects
@@ -11663,7 +11741,7 @@ model. Colors that no row holds, such as preserved White and Black, and excluded
 {"name":"run_command","arguments":{"command":"recolor.apply","params":{"map":{"#ff0000":"#ff0000","#0000ff":"#0000ff"},"globalAdjust":{"saturation":-40,"temperature":25}}}}
 ```
 
-`recolor.pickTheme {picks, colors?}` is the dialog's Color Theme Picker: it returns the color palette of the art picked
+`recolor.pickTheme {picks, colors?, hideTemplates?}` is the dialog's Color Theme Picker: it returns the color palette of the art picked
 as `colors` (keys, the most used first), `objects` (how many objects it read), and `clipWorkLimited` (whether
 clipping visibility checks left artwork out for lack of work budget), and changes nothing. Each pick is
 `{at: [x, y]}`, a click that reads the object a Selection tool click there takes with everything inside it, or
@@ -11680,7 +11758,11 @@ elements, including bounding-box rejection and filled geometry. Artwork whose vi
 that limit is left out; `clipWorkLimited` is true and the dialog reports that the theme is incomplete.
 The pixels read inside clip groups are tested against at most
 4,000,000 clipping-path elements in all; the picks of an image inside clip groups that would pass that are left out. Hidden or fully transparent objects and fill or stroke items are left out, and locked
-objects are read. As VectorCraft's own rule, each object read weighs the same, shared among its colors (an image's
+objects are read. Template layers are read unless `hideTemplates` is true (default false), which leaves them out, in
+pattern tiles, symbols and mask art too; the dialog passes true while View > Hide Template hides them. A template
+layer that is itself the whole art of a symbol or of an opacity mask is still read, as the canvas draws it. Measuring
+blends, envelopes and repeats without them makes at most 4,000,000 objects in all; past that, such an object is
+measured with them. As VectorCraft's own rule, each object read weighs the same, shared among its colors (an image's
 among its pixels; the vector art a symbol instance places counts as one object, and each image it places counts on
 its own), and similar colors merge (k-means in Lab) into at most `colors` (1 to 64, default 5), each shown by its
 most used color in its own model. Picks that touch no art return no colors. In the Recolor Artwork dialog the picks are the `themePicks` field: the rows that aren't
@@ -14218,7 +14300,25 @@ filters but draws another definition keeps its own filter under a free name (`So
 it was copied from, it takes the document's filter. The free name is one that no filter of the document and no effect in
 its art, brushes or graphic styles uses; when no such name keeps the filter within 64 KB, the paste is refused. Opened from such an effect, Apply SVG Filter shows the
 name above the list, not selectable. `effect.apply {effect: "svg.filter", params: {xml}}` takes a filter
-directly and names it by its `id`; an `xml` that isn't one such filter is an error. `ui.svgFilterDialog {}` opens Apply
+directly and names it by its `id`; an `xml` that isn't one such filter is an error. A filter listed before the object's
+or group's own Transform effect with copies is drawn on each copy, its user space moved, turned, reflected and scaled
+with the copy; one listed after it is drawn once around all the copies. A copy's filter `scale` stops at 0.001 and
+1000, so a filter with `scale` 600 on a 200% copy runs at 1000. One filter runs around all the copies instead when the
+object has a linked opacity mask, a 3D effect on a fill or stroke or listed after the Transform effect, Crop Marks,
+Vector Halftone, or a painted fill or stroke with
+geometry effects of its own; when a path, group or layer has a live-effect plug-in that paints; when an effect that copies
+do not carry, such as a color adjustment, is also listed before the Transform effect; on a Shaper Group with a
+painted fill or stroke of its own and a geometry effect listed after the copies; and on any object other than a path,
+compound path, compound shape, type, image, symbol instance, group or layer, such as a blend. The copies of the solids
+that an object's 3D effect listed before the Transform effect draws carry the filter too. The copies of type and of
+a symbol instance in perspective are made flat, each with its own filter, and then projected. When each copy places the
+image that a Rasterize effect made, as the description of Effect › Rasterize below says, the image includes a filter
+listed before Rasterize. The object's or group's own Transform effect without copies leaves the
+`scale`, `origin` and `axes` of a filter among its own effects as they are, on the object and on its copies. The
+`origin` of a filter on a path's fill or stroke moves with the path when that Transform effect has Transform Objects on
+and Scale Strokes & Effects or Transform Patterns on, and Scale Strokes & Effects scales its `scale`. The Transform
+effect of a group or layer that holds a path does the same, without copies, to the path's own filter and to the filter
+of each copy of the path. `ui.svgFilterDialog {}` opens Apply
 SVG Filter (New, Edit, Delete, Import…), and from the Appearance panel it edits which filter an applied effect runs;
 `ui.importSvgFilter {}` picks an SVG file and imports its filters.
 
@@ -18580,7 +18680,8 @@ name for a placed composite font"; or an error for an invalid definition as stor
 "`<name>` can't name a composite font", "a composite font keeps at most 64 character sets" or a part's size out of range.
 Placement does not trim composite font or character set names as `type.compositeFonts.set` does.
 
-`file.place.info` describes a file without placing it and `image.info` reports a placed image's link, colour mode and
+`file.place.info` describes a file without placing it, read with the `text`, `dxf`, `importer` and `params` that
+`file.place` takes, and `image.info` reports a placed image's link, colour mode and
 effective ppi. `file.place.queue` loads the place cursor (the `place` tool) with several files: headless, drive it
 with `pointer_gesture` (a click places at 100% with the top-left corner there, except an HP-GL plot is centered
 where its queued box would be, with pages left out from the first that would pass the canvas edge and a warning;
@@ -19302,7 +19403,8 @@ they move the image that Rasterize makes of the art before them. When they make 
 copy carries the image, copies of copies included, for up to 1,001 places in all with the original. Past that, or
 where the object is drawn through other art (for example, with a 3D effect or Vector Halftone), Rasterize makes one
 image of the moved art and all its copies. The same holds where an earlier Transform makes copies that carry the
-raster effects listed before it (for example, Drop Shadow, Transform with copies, Rasterize, Transform), for type and
+raster effects listed before it (for example, Drop Shadow or an SVG filter, Transform with copies, Rasterize,
+Transform), for type and
 images in perspective, and for type whose frame has effects, a brush, transparency, more than one fill or stroke, or
 a hidden one. The Transform effects turn and scale type about the box of its letters and its painted frame, without
 its inline graphics.
@@ -19639,10 +19741,10 @@ deep, and a document with more than 4 MiB of text (markers placed as text includ
 100,000 paragraphs or runs (those of its text boxes, notes, headers and footers and blank ones that are left out
 included) or 10,000 text boxes are refused, except that a document whose numbering part is too large, nested too deep or
 damaged is placed without its lists, with a warning, one whose notes, headers or footers can't be read is placed
-without them, and one whose font table can't be read has its symbols placed without it, as below. One whose settings
-part can't be read is placed too, with a warning when a section has a header or footer for even pages, which then have
-none of their own, and one when the document has a page background other than plain white, which its pages may show. A
-document that names a numbering,
+without them, and one whose font table can't be read has its symbols and list numbers placed without it, as below. One
+whose settings part can't be read is placed too, with a warning when a section has a header or footer for even pages,
+which then have none of their own, and one when the document has a page background other than plain white, which its
+pages may show. A document that names a numbering,
 styles or theme part its package doesn't have is placed without its lists, its styles or its theme's fonts, with a warning for
 each. List definitions past 16 MiB of them are ignored, and a marker is cut to 256 bytes. `file.place` answers
 `format: "docx"`.
@@ -19652,10 +19754,11 @@ names, without all caps and small caps. In Symbol, Wingdings, Wingdings 2, Wingd
 font table marks as a symbol font, the codes 0x20 to 0xFF place as U+F020 to U+F0FF. The type keeps that font and
 character when the font isn't installed or doesn't have the character (`text.missingFonts` lists fonts that aren't
 available). The number of a list paragraph whose line starts with a character at U+F000 to U+F0FF, or with any text in
-Symbol, Wingdings, Wingdings 2, Wingdings 3 or Webdings, is text. A symbol without a font, or whose code isn't one to
-four hexadecimal digits or is a control character or half of a surrogate pair, is left out, and `warnings` says so; it
-also says when a symbol that needs the font table was placed without it, because it can't be read. A symbol in alternate
-content (`mc:AlternateContent`) that is not in a text box there is not read. These rules are VectorCraft's own.
+one of those symbol fonts, is text unless the number is in the same font. A symbol without a font, or whose code isn't
+one to four hexadecimal digits or is a control character or half of a surrogate pair, is left out, and `warnings` says so;
+it also says when a symbol or the number of a list that needs the font table was placed without it, because it can't be
+read. A symbol in alternate content (`mc:AlternateContent`) that is not in a text box there is not read. These rules are
+VectorCraft's own.
 
 The text of a Word document's text boxes, those in groups and drawing canvases included, is placed after the main text
 with its formatting, in the order of their anchors: each text box starts a new paragraph, a text box inside another
@@ -19897,8 +20000,8 @@ tab-separated rows with the same number of cells, become a group `Table` of poin
 (default: the first artboard); then any `edit.paste*` command pastes it. What reading an SVG, PDF, EPS, metafile or CAD
 drawing left out or changed is listed in the import's `warnings` and again in those of each `edit.paste*` that pastes it,
 which the desktop app shows in the status bar (the first of several and how many there are, with all of them in the
-message's hover; a batch that also asks to select characters again after the fonts changed shows them all with that
-request). A later paste without warnings, also in a batch, clears that message. In the desktop app it stays what Paste takes
+message's hover; a batch that also asks to select characters again after the type was laid out again shows them all
+with that request). A later paste without warnings, also in a batch, clears that message. In the desktop app it stays what Paste takes
 until something is copied, in VectorCraft or in another app; on Windows and Linux a copy in another app is noticed when
 it changes the clipboard's text or, with no text on it, which files were copied or else the first format Paste reads,
 and an import made while another app keeps the clipboard from being read counts what the next Paste finds there as
@@ -20023,7 +20126,7 @@ without its formatting, taking the style at the caret.
 
 ## DXF export
 
-`document.exportDxf` (also `document.export` / `export` with format `dxf`) writes a CAD drawing, ASCII DXF R12 to 2018
+`document.exportDxf` (also `document.export` / `export` with format `dxf`) writes a CAD drawing, ASCII or binary DXF R12 to 2018
 (`version`: `R12`, `R13`, `R14`, `2000`, `2004`, `2007`, `2010`, `2013`, `2018`; default `2018`). Each layer becomes a
 DXF layer (hidden layers switched off, locked ones locked, non-printing ones not plotted; template layers left out),
 straight paths become polylines (an open path of one straight segment becomes a line, except for a stroke weight
@@ -20053,7 +20156,10 @@ it could not fill a trimmed outline, it reports the fallback separately.
 `false`, and `dxfPreset` does not set it) writes each group as a block definition holding its contents, placed by one
 INSERT on its layer at the origin, unscaled; a group inside it becomes a block placed inside that block, and a group
 that writes nothing writes no block. Block names come from the group names (`Group` for an unnamed one), made unique
-with `_2`, `_3`…. `selectedOnly` writes only the
+with `_2`, `_3`…. `binary: true` (Binary DXF; default `false`, and `dxfPreset` does not set it) writes the same drawing
+as a [binary DXF](http://images.autodesk.com/adsk/files/autocad_2012_pdf_dxf-reference_enu.pdf) of the chosen version,
+with the values of the ASCII file. It is refused when a curve written as a spline has more than 10,920 segments, whose
+counts don't fit in the format's 16 bits. A DWG export doesn't use `binary` and notes that in `warnings`. `selectedOnly` writes only the
 selected objects in their layers (every export takes it), and `useArtboards: true` writes one drawing per chosen
 artboard holding the art over it. `dxfPreset: "cnc"` (CNC / CAM; default `"custom"`) sets the options for cutting
 software that the call does not give: version `2000` (the oldest version that has both lightweight polylines and lineweights), `unit:
@@ -21685,7 +21791,7 @@ would find nothing to collect: a layer with nothing in it but ruler guides and e
 
 `assets.export {assets?, folder?, zip?}` writes each asset's art alone, cropped to it and named after it, in every
 format row of the document's export settings, the ones Export for Screens remembers (`document.exportSettings`); any
-`formats`, `preset`, `settings`, `prefix` or `subfolders` given win for that export. `assets.settings.set` changes
+`formats`, `preset`, `settings`, `prefix`, `subfolders` or `folders` given win for that export. `assets.settings.set` changes
 those shared settings (not an undo step); its `subfolders: true` sets Export for Screens' Folders to a folder per row,
 and `subfolders: false` sets a folder per row (without `exportPreset`, also a folder per format or item) back to All
 in One Folder. Its `openLocation: true|false`
@@ -22640,7 +22746,28 @@ following paragraph with the destination's attributes. Reflow of threaded text c
 keeping each base together across frame boundaries. Converting a frame recovers only text beyond its rendered boundary;
 ruby spanning that cut is omitted from recovered overflow. Extracted visible art keeps readings over its visible base
 characters. On the canvas, Paste makes point type. Paste Without Formatting, and a
-paste after something else was copied, take the surrounding text's formatting.
+paste after something else was copied, take the surrounding text's formatting. On the web, the app can't tell which app
+copied the text of a paste: text equal to the characters copied last in VectorCraft pastes with their formatting and
+resources, also when another app has copied it since.
+
+Characters copied from another document and pasted into type bring what they use: the symbols of their inline
+graphics, patterns, global and spot swatches, gradient swatches, character and paragraph styles, composite fonts and
+Kinsoku sets. They come in by the rules of `edit.paste`: one of the same name that differs comes in renamed, and the
+text is linked to the new name, while a global or spot color whose name the document gives another color takes the
+document's color. Colors from another profile follow the policies in Color Settings. The app does not ask about either.
+The style of a paragraph that joins the paragraph it is pasted into is not used and does not come in. The text and its
+resources are one undo step, which typing does not join. A paste that leaves the text as it was and brings nothing in
+makes no undo step, so Undo then takes back the edit before it. In threaded text, the Type tool goes on after the
+pasted text in the frame that text ends in, and Undo puts it back where the paste was made. Pasted into the document they were
+copied from, characters bring only what that document has lost since. Paste Without Formatting brings nothing.
+
+The Type tool and a script's `app.paste()` run `text.paste {id, start?, end?, clear?, swatchConflict?, profileMismatch?}` →
+`{id, caret, added, merged, renamed, warnings, profileMismatch?}` for this. It puts the characters copied last in place
+of bytes `start` (default 0) to `end` (default the end of the text) of the text of `id`, so without both it replaces
+the whole text, with `clear` as in `text.editRange`, and `swatchConflict` and
+`profileMismatch` as in `edit.paste`. In threaded text, a pasted paragraph also joins the paragraph's part in the frame
+before or after `id`, unless `clear` takes that text out. A recorded step pastes the characters copied last when it
+plays. It is an error when the clipboard holds no characters copied from type.
 
 `text.editRange` takes the same: `paras`, one saved paragraph style object for each paragraph the new text is in, and
 `ruby`, the object's whole ruby after the edit. Without them, the paragraphs and ruby of the object follow the edit.
@@ -23375,10 +23502,11 @@ Languages other than English are spell-checked from **Language packs**: one per 
 Hunspell dictionary, hyphenation patterns and licence texts, published by storytold/craft-i18n (release
 `language-packs-2`, whose `index.json` VectorCraft pins by its sha256). They are installed into the font store folder
 the Craft apps share, so a pack installed in another Craft app is used here too. A language's dictionary is looked up
-in an installed pack, then in the system's Hunspell dictionaries. German, Polish, Portuguese and Italian text also
-hyphenates from its installed pack. French, Spanish, Dutch, Danish, Finnish and the eleven Indian languages with
-bundled patterns hyphenate without a pack and do not read a pack's patterns. The desktop app and `vectorcraft-cli`
-read the installed packs; the web app has none, and no `proof.*` commands.
+in an installed pack, then in the system's Hunspell dictionaries. Text also hyphenates from its language's installed
+pack, except in English, in French, Spanish, Dutch, Danish, Finnish and the eleven Indian languages with bundled
+patterns, which hyphenate without a pack and do not read a pack's patterns, and in the six languages listed under
+`proof.installPack`. The desktop app and `vectorcraft-cli` read the installed packs; the web app has none, and no
+`proof.*` commands.
 
 - `proof.packs {refresh?}` lists the packs of the index fetched last (`packs`, each with `locale`, `name`, `size` in
   bytes, `licence`, `class`, `spelling`, `hyphenation` and `installed`), the packs in use (`installed`), the installs
@@ -23387,13 +23515,28 @@ read the installed packs; the web app has none, and no `proof.*` commands.
   used instead of the pinned one (`indexOverride`, from `CRAFT_LANGUAGE_PACK_INDEX`) and whether there is a store to
   install into (`available`), and the languages of the front document's visible, unlocked type that have no
   dictionary (`missing`: each `lang` with the `locale` of the pack that has one, `null` before the index is first
-  fetched, and `hyphenation`, `true` when the language has no break points without the pack and gets them from it; a
-  language the fetched index has no dictionary for is left out). `refresh: true` fetches the index again.
+  fetched, and `hyphenation`, `true` when the language has no break points without the pack and gets them from it,
+  which before the index is first fetched is known only for German, Italian, Polish and Portuguese; a language the
+  fetched index has no dictionary for is left out). `refresh: true` fetches the index again.
 - `proof.installPack {locale}` downloads a pack, checks its sha256 and installs it (fetching the index first when it
   doesn't list the locale). Every open document is laid out and checked again with it: spelling uses its dictionary,
-  and German, Italian, Polish and Portuguese type hyphenates with its patterns, if it has any. In other languages it
-  adds no break points. `locale` is the pack's tag, like `nl` or `pt-br` (`pt_BR` reads as `pt-br`).
-- `proof.removePack {locale}` removes an installed pack, not while it installs.
+  and type in its language hyphenates with its patterns, if it has any, within the paragraph's hyphenation settings.
+  A word with a letter that the patterns don't have stays whole, except in Bulgarian, Turkish and Russian, where
+  VectorCraft's own rules break it, as they break every word while no pack with patterns is installed. English,
+  French, Spanish, Dutch, Danish, Finnish, Hindi, Marathi, Gujarati, Bengali, Punjabi, Tamil, Telugu, Kannada,
+  Malayalam, Odia and Assamese keep the break points VectorCraft has for them, with or without a pack. A pack adds
+  no break points in Sanskrit, Nepali, Konkani, Maithili, Bhojpuri and Kashmiri, written in Devanagari. `locale` is
+  the pack's tag, like `nl` or `pt-br` (`pt_BR` reads as `pt-br`). Type tagged with a region reads that region's pack
+  first (`de-AT` reads `de-at`), then the one for the language. Text in linked frames flows between them again, and the
+  Type tool's caret or selected characters are followed into the frame they moved to. When the characters cannot be
+  selected there, because they are split between two frames or moved into a locked or hidden one, nothing stays selected.
+  An install that ends before the command returns (`{installed: true}`) first keeps typing in progress as its own undo
+  step, and its reply has a `warning` when the selection was lost. An install in the background (`{started: true}`)
+  replies before the documents are laid out, so its reply never has the `warning`; it lays out a document once typing in
+  it has ended, and the app shows the warning in its status bar.
+- `proof.removePack {locale}` removes an installed pack, not while it installs. Typing in progress is kept as its own
+  undo step first. Every open document is laid out and checked again without the pack, and the reply has a `warning`
+  when the selection was lost, as above.
 
 Installs and index fetches need downloading on. Only the person using a Craft app turns it on, with their own click
 (in VectorCraft: Install, Refresh List or Get Language Pack in Edit › Preferences › Language Packs, or in the bar over
@@ -28854,16 +28997,16 @@ records the value used, and a replay of that entry scales corners the same way w
 
 | Command | Parameters (default) | Does |
 |---|---|---|
-| `addon.arrange.grid` | `layout`: `grid`, `row`, `column` (`grid`); `columns`: 1…10000 (⌈√count⌉, never more than the count); `gapX` pt (10), `gapY` pt (`gapX`), each −1000000…1000000; `centerOnArtboard` (false) | Lays the objects out in their stacking order from the back, left to right and top to bottom. Each cell is as wide as the widest object in its column and as tall as the tallest in its row, and each object is centred in its cell. The grid starts at the selection's top-left, or is centred on the artboard under the selection's centre (the first artboard when none is there). → `{count}` |
-| `addon.arrange.offset` | `direction`: `row` (left to right), `column` (top to bottom) (`row`); `gap` pt, −1000000…1000000 (10; negative overlaps the objects); `order`: `stacking` (stacking order from the back), `position` (by left edge in a row, by top edge in a column; equal edges keep their stacking order) (`stacking`); `reverse` (false) | Chains the objects one after another in that order: the first stays where it is, and each later one moves only along the direction so that its left (top) edge is `gap` past the right (bottom) edge of the one before it; its place across the direction stays. An object aligned to the pixel grid snaps to it after it moves, so the gap before it can differ from `gap`, and the next one starts from where it snapped. An Objects on Path group is measured with its members put back on the path after it moves. Measured by visual bounds, a clipping group by its mask. Needs two objects or more. → `{count}` |
-| `addon.arrange.swap` | `size` (false); `scaleStrokes` (the Scale Strokes & Effects preference); `corners` (the Scale Corners preference) | Swaps the bounds centres of exactly two selected objects (off otherwise); with `size`, each also takes the other's width and height. |
-| `addon.arrange.replace` | `fit`: `keep`, `bounds` (the replaced object's width and height), `proportional` (fits inside them) (`keep`); `scaleStrokes`; `corners` (the Scale Corners preference); `keep` (false) | Puts a copy of the topmost selected object centred on each of the other selected objects, in that object's place in the stacking order; the replaced objects are deleted unless `keep` (the copy then goes right above each). Needs two objects or more; the copies are selected. → `{ids}` |
-| `addon.arrange.size` | `width`, `height` pt, 0.001…1000000 (at least one); `proportional` (false: a side not given stays; true: it follows the given one in proportion); `reference` 0…8 (4, the centre); `scaleStrokes`; `corners` (the Scale Corners preference) | Gives every selected object that width and height, keeping its reference point in place (the 9-point grid row by row from the top-left). |
+| `addon.arrange.grid` | `layout`: `grid`, `row`, `column` (`grid`); `columns`: 1…10000 (⌈√count⌉, never more than the count); `gapX` pt (10), `gapY` pt (`gapX`), each −1000000…1000000; `centerOnArtboard` (false); `patterns` (the Transform Pattern Tiles preference) | Lays the objects out in their stacking order from the back, left to right and top to bottom. Each cell is as wide as the widest object in its column and as tall as the tallest in its row, and each object is centred in its cell. The grid starts at the selection's top-left, or is centred on the artboard under the selection's centre (the first artboard when none is there). → `{count}` |
+| `addon.arrange.offset` | `direction`: `row` (left to right), `column` (top to bottom) (`row`); `gap` pt, −1000000…1000000 (10; negative overlaps the objects); `order`: `stacking` (stacking order from the back), `position` (by left edge in a row, by top edge in a column; equal edges keep their stacking order) (`stacking`); `reverse` (false); `patterns` (the Transform Pattern Tiles preference) | Chains the objects one after another in that order: the first stays where it is, and each later one moves only along the direction so that its left (top) edge is `gap` past the right (bottom) edge of the one before it; its place across the direction stays. An object aligned to the pixel grid snaps to it after it moves, so the gap before it can differ from `gap`, and the next one starts from where it snapped. An Objects on Path group is measured with its members put back on the path after it moves. Measured by visual bounds, a clipping group by its mask. Needs two objects or more. → `{count}` |
+| `addon.arrange.swap` | `size` (false); `scaleStrokes` (the Scale Strokes & Effects preference); `corners` (the Scale Corners preference); `patterns` (the Transform Pattern Tiles preference) | Swaps the bounds centres of exactly two selected objects (off otherwise); with `size`, each also takes the other's width and height. |
+| `addon.arrange.replace` | `fit`: `keep`, `bounds` (the replaced object's width and height), `proportional` (fits inside them) (`keep`); `scaleStrokes`; `corners` (the Scale Corners preference); `patterns` (the Transform Pattern Tiles preference); `keep` (false) | Puts a copy of the topmost selected object centred on each of the other selected objects, in that object's place in the stacking order; the replaced objects are deleted unless `keep` (the copy then goes right above each). Needs two objects or more; the copies are selected. → `{ids}` |
+| `addon.arrange.size` | `width`, `height` pt, 0.001…1000000 (at least one); `proportional` (false: a side not given stays; true: it follows the given one in proportion); `reference` 0…8 (4, the centre); `scaleStrokes`; `corners` (the Scale Corners preference); `patterns` (the Transform Pattern Tiles preference) | Gives every selected object that width and height, keeping its reference point in place (the 9-point grid row by row from the top-left). |
 | `addon.arrange.match` | `source`: `key` (the key object, `select.key`), `top` (the frontmost selected object), `bottom` (the backmost) (the key object when the selection has one, else `top`); `size`: `none`, `width` (the height follows in proportion), `height` (the width follows in proportion), `both` (`none`); `rotate` (false); `stacking` (false); `reference` 0…8 (4, the center); `scaleStrokes`; `corners` (the Scale Corners preference); `patterns` (the Transform Pattern Tiles preference); at least one of `size`, `rotate` and `stacking` | Makes the other selected objects (at most 20000) match the source, which stays as it is. `size` gives each one the source's width, height or both, measured in each object's own bounding-box frame after it is turned, with no smallest scale; the side that follows in proportion follows the object's box before the match. Art that is aligned to the pixel grid is measured before it snaps. `rotate` turns each one to the source's bounding-box angle; both keep each object's reference point in place. `stacking` puts the others directly above the source, in its layer or group, in the order they had. `source: "key"` without a key object, a `size` that takes a width or a height the source or a target does not have, a `size` that a stroke or an effect that does not scale keeps a target from reaching, and a `stacking` match that would move a clipping path, are refused. When the others are already directly above the source, a `stacking` match leaves their places as they are; otherwise it is also refused when the source's layer or group or a target's own layer or group is locked, when it would take a target out of the blend input it is in (a blend's input objects and the art inside each one stay in that input; to restack the blend itself, select the whole blend), when it would put a target where the Layers panel does not allow it (among a blend's inputs, for example), or when it would move art into, out of or within a Live Paint group. A turned object with a live effect that moves it keeps its measured reference point in place. With Use Preview Bounds, for an object the match turns that carries a visible geometry or 3D effect or a live compound shape on itself or on art inside it, or a visible geometry or 3D effect in the art of a symbol it places, the match is refused when pixel snapping would move that object's reference point or change a dimension it was asked to match. The same refusal applies, with or without Use Preview Bounds, to a turned object that is pixel-aligned or holds pixel-aligned art or an instance of a pixel-aligned symbol. To match places, use `object.align {to: "key"}`. → `{source, count}` |
 | `addon.arrange.groupOverlapping` | none | Groups the selected objects (at most 20000) wherever their visual bounds overlap or touch, chains included: when A overlaps B and B overlaps C, all three go in one group. Only objects in the same layer or group are grouped together; objects that overlap nothing stay as they are. Each new group goes where its frontmost member was in the stacking order, and the groups and the objects left alone stay selected; with nothing overlapping it makes no step. Needs two objects or more. → `{groups: [id…], grouped}` (how many objects went into groups) |
 | `addon.arrange.groupRows` | `direction`: `row` (vertical extents), `column` (horizontal extents) (`row` when omitted; `null` is invalid). Parameters must be an object. | Groups the selected objects (at most 20000) into one group for each row (column): an object joins a row when its visual bounds overlap the row's extent from top to bottom (left to right). Measurement includes strokes and vector effects, measures a clipping group by its mask, and excludes raster effects such as shadows, glows, and blurs. Extents that only touch stay apart, and an object that overlaps two rows joins them into one. Only objects in the same layer or group and on the same artboard (the one holding the object's center, else the one it overlaps most) share a row. Objects outside all artboards, locked or hidden objects, clipping masks, layers, and sublayers stay in place. Every grouping candidate must have a parent that is a layer or group. The command rejects selections containing editable live blend keys, direct children of Shaper groups, live compound shapes, Objects on Path groups, or Live Paint groups, and any descendants of live graphs. Complete live groups and graphs can be grouped with other artwork. An object alone in its row stays as it is. Each new group goes where its frontmost member was in the stacking order, and the groups (top to bottom, or left to right) and the objects left alone stay selected; with no row of two objects or more it makes no step. Needs two objects or more. → `{groups: [id…], grouped}` (how many objects went into groups) |
 | `addon.arrange.randomizeOpacity` | `min`, `max` % 0…100 (30, 100; `min` not more than `max`); `seed` whole number (0); `ids` (the selection) | Gives each selected object its own opacity (the object opacity the Transparency panel sets), picked at random and evenly from `min` to `max`; the same seed, objects and range give the same opacities. Groups take one opacity of their own; the objects inside keep theirs. A run that changes no opacity, such as `min` and `max` both at the opacity every object has, records no undo step. → `{count}` |
-| `addon.arrange.sort` | `by`, `apply`: `width`, `height`, `area` (width × height), `x` (left edge), `y` (top edge), `opacity` (%), `stacking` (stacking order from the back) (`area`, `stacking`); `order`: `ascending` (small to large), `descending` (large to small), `random` (`ascending`); `distribute` (false); `seed` whole number (0, for `random`); `scaleStrokes`; `corners` (the Scale Corners preference); `ids` (the selection) | Sorts the selected objects (at most 20000) by `by` and gives them the values of `apply` in that order: the first gets the smallest value. Without `distribute` the objects trade the values they have; with it the values step evenly from the smallest to the largest. A width, height or area changes about each object's centre (an area in proportion), a place moves the top-left corner. Stacking order always trades places, and only among objects in the same layer or group. Needs two objects or more. → `{count}` |
+| `addon.arrange.sort` | `by`, `apply`: `width`, `height`, `area` (width × height), `x` (left edge), `y` (top edge), `opacity` (%), `stacking` (stacking order from the back) (`area`, `stacking`); `order`: `ascending` (small to large), `descending` (large to small), `random` (`ascending`); `distribute` (false); `seed` whole number (0, for `random`); `scaleStrokes`; `corners` (the Scale Corners preference); `patterns` (the Transform Pattern Tiles preference); `ids` (the selection) | Sorts the selected objects (at most 20000) by `by` and gives them the values of `apply` in that order: the first gets the smallest value. Without `distribute` the objects trade the values they have; with it the values step evenly from the smallest to the largest. A width, height or area changes about each object's centre (an area in proportion), a place moves the top-left corner. Stacking order always trades places, and only among objects in the same layer or group. Needs two objects or more. → `{count}` |
 | `addon.arrange.artboardGuides` | `offset` pt −1000000…1000000 (0: on the artboard's edges; more than 0 outside them, less than 0 inside); `artboards` [index…] (0-based; the active artboard); `artboard` index (the active artboard, which the app passes; the view's when left out, and the journal then records it for a replay); `all` (false; true: every artboard; not with `artboards`) | Adds a rectangular guide path around each of those artboards, `offset` from its edges, on the topmost top-level layer named Artboard Guides (made above the other layers when there is none; it keeps its lock and visibility). It acts on artboards, not on the selection. The guides have the current paint, which `view.guides.release` gives back with the path. A guide anywhere in that layer with the same rectangle is not added again, and a run that adds none makes no step. An inset that leaves an artboard no width or no height, and a guide edge past the document's coordinate limit (4,000,000 pt from the origin on a standard canvas, 1,000,000,000 pt on an infinite canvas), are errors. Off without artboards. → `{ids, layer, skipped}` |
 | `addon.arrange.markBounds` | `style`: `corners`, `rectangle` (`corners`); `bounds`: `geometric` (strokes not counted), `visual` (strokes, brush art and effects as drawn) (`geometric`); `length` pt 0.001…1000000 (10, for `corners`); `weight` pt 0.01…1000 (1); `color` (`#ff0000`; an RGB color takes the document's color mode) | Draws marks on the bounds of each selected object (at most 20000), not around the whole selection: a group named Corner Marks of four L-shaped marks, one on each corner with its two legs running inward along the edges (each leg at most half the side it runs along), or a rectangle named Bounds. The marks have no fill and the stroke given, and go directly above their object, or above the outermost clip group, clipping sublayer or live object (a blend, compound path, compound shape, Shaper group, Objects on Path group, Live Paint group, dimension, graph, flare, envelope, mesh, repeat, intertwine, Image Trace group, generated art group, graph series, graph design copy or clipping pieces group) that holds it, so a blend key or compound shape operand gets its marks outside the live object. In isolation mode, an object whose marks would go outside the isolated art is an error that makes no step. Selected parts of compound paths, envelopes, meshes, repeats, Shaper groups and blends with a stored spine or Align to Path, and hidden Image Trace sources, are measured as the outermost such live object, with one set of marks per object. Other blend keys and compound shape operands keep their own bounds. A clip group is measured by its clipping path and other groups by their members together. Guides and objects without bounds, such as empty groups, get no marks, and with `corners` neither does an object whose sides are too short for any leg; a selection with nothing to mark is an error that makes no step. The marks are selected. → `{ids, count}` |
 
