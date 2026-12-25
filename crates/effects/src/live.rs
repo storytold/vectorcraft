@@ -226,6 +226,13 @@ pub fn expand_live_deep_mounted(doc: &Document, n: &Node, origin: Vec2) -> Node 
     with_hooks(Some(doc), origin, |h| live::expand_deep_mounted_hooks(n, h))
 }
 
+/// [`expand_live_deep_mounted`] for blend object `n` whose steps knock each other out: its group
+/// has [`vectorcraft_doc::Knockout::On`] where that shows, and each live object in the steps is one
+/// element ([`Hooks::in_knockout`]).
+pub fn expand_knockout_blend_mounted(doc: &Document, n: &Node, origin: Vec2) -> Node {
+    with_hooks(Some(doc), origin, |h| live::expand_deep_mounted_hooks(n, Hooks { in_knockout: Some(true), ..h }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

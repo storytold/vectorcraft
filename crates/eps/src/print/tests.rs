@@ -538,6 +538,33 @@ fn separations_screens_flatness_negatives_and_tiles() {
     assert!(print(&[PrintPage { size: (f64::NAN, 1.0), ..page(&d, None) }], &[0], &job).is_err());
 }
 
+/// A composite job of an RGB document shows both ends of a gradient from a spot ink defined in RGB
+/// to an RGB color as RGB colors, with a warning. One from the ink to a CMYK color keeps the ink.
+/// The gradient is in the art, then in the page's marks.
+#[test]
+fn composite_jobs_show_the_rgb_colors_of_spot_gradients() {
+    let orange = Color::rgb(1.0, 0.5, 0.0);
+    let (rgb, cmyk) = (Color::rgb(0.2, 0.7, 0.4), Color::cmyk(0.6, 0.0, 0.0, 0.0));
+    for (other, keeps, in_marks) in [(rgb, false, false), (cmyk, true, false), (rgb, false, true), (cmyk, true, true)] {
+        let mut d = Document::new(200.0, 100.0);
+        d.swatches.push(Swatch { name: "Job Ink".into(), paint: Paint::solid(orange), global: true, spot: true });
+        let ink = GradientStop { swatch: Some("Job Ink".into()), ..GradientStop::new(0.0, orange) };
+        let g = Gradient::new(GradientKind::Linear, vec![ink, GradientStop::new(1.0, other)]);
+        let look = Appearance::basic(Paint::Gradient(Box::new(GradientPaint::new(g))), Paint::None, 0.0);
+        let n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 120.0, 60.0)), look);
+        if !in_marks {
+            d.insert(Some(d.layers[0].id), 0, n.clone()).unwrap();
+        }
+        let out = print(&[page(&d, in_marks.then_some(&n))], &[0], &PrintJob { level: Level::Three, ..PrintJob::default() }).unwrap();
+        let ps = text(&out);
+        let what = format!("{other:?}, in the marks: {in_marks}: {:?}\n{ps}", out.warnings);
+        assert_eq!(ps.contains("/DeviceN [/Cyan (Job Ink) cvn ]"), keeps, "{what}");
+        assert_eq!(ps.contains("/ColorSpace /DeviceRGB") && ps.contains("/C0 [1 0.5 0] /C1 [0.2 0.7 0.4]"), !keeps, "{what}");
+        assert_eq!(out.warnings.iter().any(|w| w.contains("without the spot ink") && w.contains("composite print jobs")), !keeps, "{what}");
+        assert!(!out.warnings.iter().any(|w| w.contains("written in CMYK")), "{what}");
+    }
+}
+
 /// A 200 × 100 pt CMYK document with spot swatch `Ink` (100% K): a rectangle over the whole page
 /// painted `under`, when there is one, then `art`.
 fn over(under: Option<Paint>, art: &[Node]) -> Document {

@@ -1264,6 +1264,38 @@ fn exporting_a_path_with_a_transform_gives_each_copy_its_own_gradient() {
     assert_eq!(gradient_pieces(d.node(NodeId(50)).unwrap()), vec![10.0; 3]);
 }
 
+/// Each copy of a compound clipping path fits its gradient by itself, and the export holds the
+/// path's name, SVG id and text wrap options once.
+#[test]
+fn exporting_a_compound_clipping_path_gives_each_copy_its_own_gradient_and_keeps_one_identity() {
+    let copies = gradient_copies(50);
+    let square = Node::path(NodeId(51), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+    let mut clip = Node::new(NodeId(50), NodeKind::Compound { children: vec![Arc::new(square)], rule: FillRule::NonZero });
+    clip.appearance = copies.appearance.clone();
+    *clip.appearance.stroke_mut().unwrap() = StrokeLayer::new(Paint::solid(Color::BLACK), 2.0);
+    clip.name = Some("Frame".into());
+    clip.edit_attrs(|a| a.svg_id = Some("frame".into()));
+    clip.extras_mut().wrap = Some(Default::default());
+    let art = Node::path(NodeId(52), shapes::rectangle(Rect::new(0.0, 0.0, 90.0, 10.0)), Appearance::default());
+    let d = doc_with(Node::new(NodeId(60), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art)], clip: true }));
+
+    let baked = bake_document(&d).unwrap();
+    let outer = baked.node(NodeId(60)).unwrap();
+    let [inner, stroke] = outer.children().unwrap().as_slice() else { panic!("a clip group under the strokes: {outer:?}") };
+    let [region, fill, _] = inner.children().unwrap().as_slice() else { panic!("the region, the fills and the art: {inner:?}") };
+    assert_eq!(gradient_pieces(fill), vec![10.0; 3]);
+    let across = |n: &Node| n.geometric_bounds().map(|b| (b.x0, b.x1));
+    assert_eq!(across(stroke), Some((0.0, 70.0)), "the strokes paint every copy");
+    assert_eq!(across(region), Some((0.0, 70.0)), "the region holds every copy");
+    let (mut names, mut ids, mut wraps) = (vec![], vec![], 0);
+    outer.walk(&mut |n| {
+        names.extend(n.name.clone());
+        ids.extend(n.extras().attrs.as_ref().and_then(|a| a.svg_id.clone()));
+        wraps += usize::from(n.extras().wrap.is_some());
+    });
+    assert_eq!((names, ids, wraps), (vec!["Frame".to_string()], vec!["frame".to_string()], 1));
+}
+
 /// A 10 × 10 square at (10, 40), with id `id`, that a Transform effect moves 100 pt right.
 fn moved_square(id: u64) -> Node {
     let mut n = Node::path(NodeId(id), shapes::rectangle(Rect::new(10.0, 40.0, 20.0, 50.0)), Appearance::default_art());
@@ -1765,7 +1797,8 @@ fn instances_drawn_inside_the_art_of_others_count_toward_the_exports_limit() {
 
 /// An instance inside the art of another whose art either limit refuses before it is made takes nothing
 /// from the other limit: one the group's total has no room for leaves the export's count as it was, and
-/// one the export has no room for leaves the group's total to the next instance.
+/// one the export has no room for leaves the group's total to the next instance. One whose mask is not
+/// drawn, with no more members to visit, leaves both as they were.
 #[test]
 fn an_instance_that_one_limit_refuses_takes_nothing_from_the_other() {
     let mut d = Document::new(400.0, 400.0);
@@ -1776,21 +1809,32 @@ fn an_instance_that_one_limit_refuses_takes_nothing_from_the_other() {
     let made = crate::reshape::own_effects_art(Some(&d), &inner).unwrap().count_with_masks() as u64;
     let room = made.max(nodes);
     assert!(2 * nodes > room, "{nodes} and {made} objects: not enough room for two");
-    // Is `inner` drawn as a member, inside the art of another symbol, with `spent` nested objects counted?
-    let drawn = |spent: u64| {
+    // Is `n` drawn as a member, inside the art of another symbol, with `spent` nested objects counted?
+    let drawn_member = |n: &Node, spent: u64| {
         NESTED_NODES.set(spent);
         NESTED_DROPPED.set(0);
         let counting = COUNTING.replace(true);
-        let mut group = Node::group(NodeId(950), vec![Arc::new(inner.clone())]);
+        let mut group = Node::group(NodeId(950), vec![Arc::new(n.clone())]);
         crate::group::in_symbols(&["Outer".to_string()], || crate::group::members_as_drawn(Some(&d), &mut group));
         COUNTING.set(counting);
         (baked(find(&group, 802)), NESTED_NODES.replace(0))
     };
+    let drawn = |spent: u64| drawn_member(&inner, spent);
     assert_eq!(crate::group::with_placed_room(nodes - 1, || drawn(5)), (false, 5), "no room in the group");
     let max = crate::SYMBOL_ART_MAX_NODES;
     let (refused, next) = crate::group::with_placed_room(room, || (drawn(max), drawn(0)));
     assert_eq!(refused, (false, max), "no room in the export");
     assert!(next.0 && next.1 >= nodes, "the next instance has its room: {next:?}");
+    let mut shade = Node::path(NodeId(805), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    shade.appearance.effects.push(fx("path.offsetPath", json!({"offset": 1.0})));
+    let mut masked = inner.clone();
+    masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask { linked: true, ..vectorcraft_doc::OpacityMask::new(shade, true) }));
+    let (refused, next) = crate::group::with_placed_room(room, || {
+        // The one visit left is for the instance itself.
+        (crate::group::with_members_left(1, || drawn_member(&masked, 5)), drawn(0))
+    });
+    assert_eq!(refused, (false, 5), "the mask has no visits left");
+    assert!(next.0 && next.1 >= nodes, "the next instance has its room after it: {next:?}");
 }
 
 /// The instances in the repeats with effects of a group that keeps its type share one total: with room
@@ -1830,6 +1874,40 @@ fn the_instances_in_the_live_members_of_a_group_that_keeps_its_type_share_one_to
     };
     assert_eq!(left(crate::SYMBOL_ART_MAX_NODES), (1, 0), "room for both");
     assert_eq!(left(made.max(nodes) + nodes - 1), (1, 1), "room for one");
+}
+
+/// The art of an instance in the Repeat of a group whose type is outlined counts once toward an
+/// export's limit on nested symbol art, as it does in the group without the type: the group is
+/// evaluated a second time after no type in it could stay type.
+#[test]
+fn nested_symbol_art_beside_type_that_is_outlined_counts_once() {
+    let mut d = Document::new(400.0, 400.0);
+    let square = Node::path(NodeId(803), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    add_symbol(&mut d, "Inner", Node::group(NodeId(804), vec![Arc::new(square.clone())]));
+    let mut grid = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(offset_instance(802, "Inner"))], 0.0, 0.0);
+    if let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut grid.kind {
+        (*rows, *cols) = (1, 1);
+    }
+    let mut repeat = Node::new(NodeId(951), NodeKind::Repeat(grid));
+    repeat.appearance.effects.push(fx("distort.transform", json!({"scaleH": 50, "scaleV": 50})));
+    let mut counted = |beside: Node| {
+        // A group with an effect of its own outlines the type in it.
+        let mut inner = Node::group(NodeId(952), vec![Arc::new(beside)]);
+        inner.appearance.effects.push(fx("path.offsetPath", json!({"offset": 1.0})));
+        let mut group = Node::group(NodeId(950), vec![Arc::new(inner), Arc::new(repeat.clone())]);
+        group.appearance.effects.push(fx("distort.transform", json!({"moveH": 200})));
+        let (out, counted) = counting_nested(|| {
+            INSTANCE_DEPTH.set(1);
+            let out = bake_node(&mut d, &group);
+            INSTANCE_DEPTH.set(0);
+            out
+        });
+        assert!(out.is_some(), "the group is baked");
+        counted
+    };
+    let once = counted(square);
+    assert!(once.0 > 0 && once.1 == 0, "{once:?}");
+    assert_eq!(counted(type_node(60)), once);
 }
 
 /// An instance baked inside another instance's art counts the art it bakes to, the copies its
@@ -2405,6 +2483,38 @@ fn fresh_ids_renumber_only_listed_mask_art() {
     assert_ne!(instance_id, NodeId(9040), "the repeated sampled symbol in a mask gets a new ID");
     assert!(renamed.contains(&(NodeId(9040), instance_id)), "{renamed:?}");
     assert!(!renamed.iter().any(|(old, _)| *old == NodeId(9020)), "{renamed:?}");
+}
+
+/// Each new ID that the pieces of drawn objects in mask art get is reported: those of a path's art, of a
+/// symbol instance's art, and of a path's art in the mask of an object in either.
+#[test]
+fn fresh_ids_report_the_new_ids_of_drawn_pieces_in_masks() {
+    let mut d = Document::new(100.0, 100.0);
+    d.raise_next_id(10_000);
+    let square = |id| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::default_art());
+    let drawn = |id, pieces: Vec<Node>, instance| {
+        let mut art = Node::group(NodeId(id), pieces.into_iter().map(Arc::new).collect());
+        (art.extras_mut().drawn_object, art.extras_mut().drawn_instance) = (true, instance);
+        art
+    };
+    // The piece of a path's art has the ID of its object.
+    let path = |id| drawn(id, vec![square(id)], false);
+    let of_instance = drawn(9040, vec![square(9041), masked_square(9042, path(9043), false)], true);
+    let mask = Node::group(NodeId(9020), vec![Arc::new(path(9030)), Arc::new(masked_square(9035, path(9036), false)), Arc::new(of_instance)]);
+    let mut n = masked_square(9010, mask, false);
+    let ids = |n: &Node| {
+        let mut ids = vec![];
+        vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| ids.push(c.id));
+        ids
+    };
+    let before = ids(&n);
+    let mut renamed = vec![];
+    fresh_ids_with(&mut d, &mut n, &mut HashSet::new(), None, &mut |old, new| renamed.push((old, new)));
+    let mut changed: Vec<_> = before.into_iter().zip(ids(&n)).filter(|(old, new)| old != new).collect();
+    changed.sort();
+    renamed.sort();
+    assert_eq!(changed.iter().map(|(old, _)| old.0).collect::<Vec<_>>(), [9030, 9036, 9041, 9042, 9043]);
+    assert_eq!(renamed, changed, "each new ID is reported once");
 }
 
 /// An effect copy keeps the geometry exclusion of separated paint inside a plain group under the holder.
