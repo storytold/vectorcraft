@@ -268,6 +268,13 @@ pub(super) struct Writer<'a> {
     /// How many times art was left out for [`Self::max_objects`], or a copy of an image for the
     /// limit on image data ([`Self::image_data_fits`]).
     left_out: usize,
+    /// Images may keep their shadows, glows, feathers and blurs in an art style, which holds their
+    /// pixels twice ([`Self::check_left`]).
+    pub(super) image_effects: bool,
+    /// An image was written so.
+    image_effects_written: bool,
+    /// An image was left out for the limit on image data.
+    image_left_out: bool,
     /// The objects of the pattern and symbol definitions written so far, which stay written when
     /// the art that first used them is not ([`Self::give_back`]).
     definition_objects: usize,
@@ -624,7 +631,7 @@ impl<'a> Writer<'a> {
             symbol_styled: BTreeMap::new(),
             pattern_styled: BTreeMap::new(),
             applied_groups: HashSet::new(),
-            styles: styles::Styles::default(),
+            styles: styles::Styles::new(doc),
             in_look: false,
             drawn: 0,
             wrap_moved: false,
@@ -647,6 +654,9 @@ impl<'a> Writer<'a> {
             undistorted: 0,
             undistorted_groups: false,
             left_out: 0,
+            image_effects: true,
+            image_effects_written: false,
+            image_left_out: false,
             definition_objects: 0,
             definition_links: 0,
             definition_undistorted: 0,
@@ -748,6 +758,13 @@ impl<'a> Writer<'a> {
             kept_piece_stops: self.definition_piece_stops,
             meshes: self.mesh_order.len(),
         }
+    }
+
+    /// Whether data that holds an image with effects twice left an image out for the limit on image
+    /// data, or went past it with the first copies of other images: without those effects the limit
+    /// may have room for every image.
+    pub(super) fn image_effects_cut(&self) -> bool {
+        self.image_effects_written && (self.image_left_out || self.payload_bytes > images::max_image_data())
     }
 
     /// Whether art was left out for [`Self::max_objects`] since `c`.
@@ -1269,13 +1286,14 @@ impl<'a> Writer<'a> {
 
     /// The records of graph `n` ([`crate::ai_graph::records`]) when it is written as a graph: on the
     /// layers, outside art cut to a clipping object, symbols' art, live objects' art and another
-    /// graph, and without an art style anywhere in it but on type and on objects whose style only
-    /// holds their fills and strokes ([`styles::only_stacked`]): both are written without one there
+    /// graph, and without an art style anywhere in it but on type, on objects whose style only
+    /// holds their fills and strokes ([`styles::only_stacked`]) and on images with shadows, glows,
+    /// feathers and blurs ([`styles::raster_effects_image`]): these are written without one there
     /// ([`Self::with_style`]). `None` when it is written as its art.
     fn graph_records(&self, n: &Node) -> Option<crate::ai_graph::Records> {
         fn has_style(n: &Node, styled: &HashMap<NodeId, Arc<Node>>) -> bool {
-            styled.get(&n.id).is_some_and(|orig| !matches!(orig.kind, NodeKind::Text(_)) && !styles::only_stacked(orig))
-                || n.children().is_some_and(|c| c.iter().any(|c| has_style(c, styled)))
+            let plain = |orig: &Node| matches!(orig.kind, NodeKind::Text(_)) || styles::only_stacked(orig) || styles::raster_effects_image(orig);
+            styled.get(&n.id).is_some_and(|orig| !plain(orig)) || n.children().is_some_and(|c| c.iter().any(|c| has_style(c, styled)))
         }
         let placed = self.hidden == 0 && self.nest == 0 && self.drawn == 0 && self.clip.is_none() && !self.in_symbol && !self.in_graph;
         if !placed || has_style(n, &self.styled) {

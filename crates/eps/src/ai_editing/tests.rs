@@ -16740,6 +16740,415 @@ fn other_warped_images_are_written_as_their_drawn_art() {
     }
 }
 
+/// How often the samples of an image are in the program written from `doc`, on `%_` lines too.
+fn sample_copies(doc: &Document) -> usize {
+    program_shown(doc).matches("%%BeginData: ").count()
+}
+
+/// An image, embedded or linked, keeps its shadows, glows, feathers and blurs, one or several in
+/// their order, with its name, opacity, place, pixels and link. It is one object, without the effect
+/// drawn beside it, and its pixels are in the data twice however many effects it has: in its drawn
+/// look and as itself.
+#[test]
+fn images_keep_their_shadows_glows_feathers_and_blurs() {
+    use serde_json::json;
+    type Make = fn(&mut Document, Vec<vectorcraft_doc::Effect>) -> Node;
+    let shadow = || fx("stylize.dropShadow", json!({"x": 3.0, "y": -2.0, "blur": 4.5, "opacity": 60.0, "mode": "overlay", "color": "#203040"}));
+    let feather = || fx("stylize.feather", json!({"radius": 3.5}));
+    let hidden = vectorcraft_doc::Effect { visible: false, ..shadow() };
+    let cases = [
+        vec![shadow()],
+        vec![fx("stylize.dropShadow", json!({"shade": "darkness", "darkness": 62.5, "x": 1.0, "y": 2.0, "blur": 3.0}))],
+        vec![fx("stylize.innerGlow", json!({"source": "edge", "blur": 2.5, "opacity": 40.0, "mode": "screen", "color": "#102030"}))],
+        vec![fx("stylize.outerGlow", json!({"blur": 7.5, "opacity": 30.0, "mode": "normal", "color": "#a0b0c0"}))],
+        vec![feather()],
+        vec![fx("blur.gaussian", json!({"radius": 2.5}))],
+        vec![feather(), shadow()],
+        vec![shadow(), feather()],
+        vec![hidden, feather()],
+    ];
+    let makes: [(&str, Make); 2] = [("embedded", warped_photo), ("linked", linked_warped_photo)];
+    for (what, make) in makes {
+        for effects in &cases {
+            let ids: Vec<&str> = effects.iter().map(|e| e.id.as_str()).collect();
+            let doc = photo_doc(|d| make(d, effects.clone()));
+            let out = export_ai_editing(&doc, &opts()).unwrap();
+            assert!(out.warnings.is_empty(), "{what} {ids:?}: {:?}", out.warnings);
+            let p = shown(&out.program);
+            assert_eq!(p.matches("1 (Anon 1) XW").count(), 1, "{what} {ids:?}: {p}");
+            let (samples, files) = if what == "linked" { (0, 2) } else { (2, 0) };
+            assert_eq!((sample_copies(&doc), p.matches("%AI5_BeginPlace\n").count()), (samples, files), "{what} {ids:?}: {p}");
+            let back = read_back(&doc);
+            let [n] = back.layers[0].children().unwrap().as_slice() else { panic!("{what} {ids:?}: {:#?}", lines(&back)) };
+            let wanted = Appearance { effects: effects.clone(), ..Appearance::default() };
+            assert!(writer::same_appearance(&n.appearance, &wanted), "{what} {ids:?}: {:?}", n.appearance);
+            same_lines(&images_of(&back), &images_of(&doc));
+        }
+    }
+}
+
+/// An image with a shadow keeps its blending mode and its opacity mask, in a clipping group too, and
+/// so does one in an opacity mask's art.
+#[test]
+fn an_image_with_a_shadow_keeps_its_mask_and_its_clipping_group() {
+    let mask = |d: &mut Document| {
+        let white = square(d, Rect::new(20.0, 10.0, 60.0, 90.0), Color::WHITE);
+        Some(Box::new(OpacityMask::new(white, false)))
+    };
+    let masked = photo_doc(|d| {
+        let mut n = warped_photo(d, vec![drop_shadow()]);
+        n.blend = BlendMode::Multiply;
+        n.extras_mut().mask = mask(d);
+        n
+    });
+    let clipped = photo_doc(|d| {
+        let clip = clipping(d, shapes::rectangle(Rect::new(30.0, 20.0, 70.0, 60.0)));
+        let mut n = warped_photo(d, vec![drop_shadow()]);
+        n.extras_mut().mask = mask(d);
+        group(d, vec![clip, n], true)
+    });
+    for (what, doc) in [("masked", masked), ("clipped", clipped)] {
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == writer::EFFECTS), "{what}: {:?}", out.warnings);
+        let back = read_back(&doc);
+        let found = images_under(&back.layers[0]);
+        let [n] = found.as_slice() else { panic!("{what}: {:#?}", lines(&back)) };
+        assert!(writer::same_appearance(&n.appearance, &Appearance { effects: vec![drop_shadow()], ..Appearance::default() }), "{what}: {n:?}");
+        assert!(n.extras().mask.is_some(), "{what}: the opacity mask is lost");
+        let want = if what == "masked" { BlendMode::Multiply } else { BlendMode::Normal };
+        assert_eq!((n.blend, n.opacity), (want, 0.5), "{what}");
+        same_lines(&images_of(&back), &images_of(&doc));
+    }
+    // In an opacity mask's art, a linked image is embedded, as linked images there are.
+    let in_mask = photo_doc(|d| {
+        let art = linked_warped_photo(d, vec![drop_shadow()]);
+        let mut n = square(d, Rect::new(20.0, 10.0, 100.0, 90.0), Color::BLACK);
+        n.extras_mut().mask = Some(Box::new(OpacityMask::new(art, false)));
+        n
+    });
+    let warnings = export_ai_editing(&in_mask, &opts()).unwrap().warnings;
+    assert!(!warnings.iter().any(|w| w == writer::EFFECTS), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w == writer::LINKS_EMBEDDED), "{warnings:?}");
+    let back = read_back(&in_mask);
+    let mask = back.layers[0].children().unwrap()[0].extras().mask.as_ref().expect("the opacity mask");
+    let found = images_under(&mask.art);
+    assert_eq!(found.len(), 1, "{:?}", mask.art);
+    assert_eq!(found[0].appearance.effects.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["stylize.dropShadow"]);
+}
+
+/// A colorized image keeps its color with its shadow, and an image in a CMYK document its shadow's
+/// CMYK color.
+#[test]
+fn colorized_images_and_cmyk_shadows_come_back() {
+    let red = solid(Color::rgb(1.0, 0.0, 0.0));
+    let colorized = photo_doc(|d| {
+        let mut n = colorized_image(d, &lines_pixels(), 10, red, true);
+        n.appearance.effects = vec![drop_shadow()];
+        n
+    });
+    let out = export_ai_editing(&colorized, &opts()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::EFFECTS), "{:?}", out.warnings);
+    let back = read_back(&colorized);
+    let n = &back.layers[0].children().unwrap()[0];
+    assert!(matches!(n.kind, NodeKind::Image(_)) && n.appearance.effects.len() == 1, "{n:?}");
+    let Some(Paint::Solid { color, .. }) = n.extras().colorize.as_deref() else { panic!("{:?}", n.extras().colorize) };
+    assert_eq!((color.to_rgba8(1.0), n.extras().colorize_overprint), (Color::rgb(1.0, 0.0, 0.0).to_rgba8(1.0), true));
+
+    let shadow = fx("stylize.dropShadow", serde_json::json!({"color": serde_json::to_value(GOLD).unwrap()}));
+    let mut cmyk = photo_doc(|d| warped_photo(d, vec![shadow.clone()]));
+    cmyk.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    let back = read_back(&cmyk);
+    let n = &back.layers[0].children().unwrap()[0];
+    let [read] = n.appearance.effects.as_slice() else { panic!("{:?}", n.appearance) };
+    assert!(writer::same_appearance(&n.appearance, &Appearance { effects: vec![shadow], ..Appearance::default() }), "{read:?}");
+    assert!(matches!(vectorcraft_effects::color_param(&read.params, Color::BLACK), Color::Cmyk { .. }), "{read:?}");
+}
+
+/// An image linked to a graphic style with a shadow keeps its link, and a linked image with one
+/// stays bound to its image variable.
+#[test]
+fn an_image_with_a_shadow_keeps_its_graphic_style_and_its_variable() {
+    let doc = photo_doc(|d| {
+        let ap = Appearance { effects: vec![drop_shadow()], ..Appearance::default() };
+        let mut g = vectorcraft_doc::GraphicStyle::new("Lifted", ap.clone());
+        g.id = 9;
+        d.graphic_styles.push(g);
+        let mut n = warped_photo(d, ap.effects);
+        n.opacity = 1.0;
+        n.extras_mut().graphic_style = Some(9);
+        n
+    });
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::STYLE_LINKS || w == writer::EFFECTS), "{:?}", out.warnings);
+    let back = read_back(&doc);
+    let n = &back.layers[0].children().unwrap()[0];
+    assert_eq!(n.extras().graphic_style.and_then(|id| back.graphic_style_by_id(id)).map(|g| g.name.as_str()), Some("Lifted"));
+    assert_eq!(n.appearance.effects.len(), 1, "{n:?}");
+
+    let mut doc = variables_doc();
+    let picture = doc.variables.objects_of("picture")[0];
+    doc.node_mut(picture).unwrap().appearance.effects = vec![drop_shadow()];
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::BINDINGS || w == writer::EFFECTS), "{:?}", out.warnings);
+    let back = read_back(&doc);
+    assert_eq!(bound_objects(&back), bound_objects(&doc));
+    assert_eq!(back.node(back.variables.objects_of("picture")[0]).unwrap().appearance.effects.len(), 1);
+}
+
+/// An image with an effect that no style of the data holds, or a blur with a shadow, is written
+/// once, with no art style, and its effects are left out with a warning. So are the effects of an
+/// image in a symbol. One with a Warp and a shadow has no art style either.
+#[test]
+fn image_effects_that_no_style_holds_are_left_out_with_a_warning() {
+    let blur = |linear: bool| fx("blur.gaussian", serde_json::json!({"radius": 2.0, "linear": linear}));
+    let cases = [
+        ("a blur in linear light", vec![blur(true)]),
+        ("another effect", vec![fx("artistic.coloredPencil", serde_json::json!({}))]),
+        ("another effect with a shadow", vec![drop_shadow(), fx("artistic.coloredPencil", serde_json::json!({}))]),
+        ("a blur with a shadow", vec![blur(false), drop_shadow()]),
+    ];
+    for (what, effects) in cases {
+        let doc = photo_doc(|d| warped_photo(d, effects));
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(out.warnings.iter().any(|w| w == writer::EFFECTS), "{what}: {:?}", out.warnings);
+        assert!(!shown(&out.program).contains("1 (Anon"), "{what}");
+        assert_eq!(sample_copies(&doc), 1, "{what}");
+        let back = read_back(&doc);
+        let [n] = back.layers[0].children().unwrap().as_slice() else { panic!("{what}: {:#?}", lines(&back)) };
+        assert!(matches!(n.kind, NodeKind::Image(_)) && n.appearance.effects.is_empty(), "{what}: {n:?}");
+    }
+    let bent = photo_doc(|d| warped_photo(d, vec![fx("warp.arc", serde_json::json!({"bend": 40.0})), drop_shadow()]));
+    assert!(!program_shown(&bent).contains("1 (Anon"));
+    let mut placed = Document::new(200.0, 100.0);
+    let art = warped_photo(&mut placed, vec![drop_shadow()]);
+    placed.symbols.push(Symbol { name: "Card".into(), art: Arc::new(art), dynamic: false });
+    let n = instance(&mut placed, "Card", Affine::IDENTITY);
+    put(&mut placed, n);
+    let out = export_ai_editing(&placed, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::EFFECTS), "{:?}", out.warnings);
+    assert!(!shown(&out.program).contains("1 (Anon"));
+}
+
+/// An image with a shadow whose pixels don't fit twice within the limit on image data is written
+/// once, without its shadow and with the warning for it, and is not left out.
+#[test]
+fn a_shadowed_image_with_room_for_only_one_copy_loses_its_shadow() {
+    let copy = SPECKLED_WHOLE - 2;
+    // The images before the shadowed one, each with one copy of its own.
+    for before in [0, 1] {
+        let mut doc = Document::new(200.0, 200.0);
+        for _ in 0..before {
+            let plain = speckled_photo(&mut doc);
+            put(&mut doc, plain);
+        }
+        let mut n = speckled_photo(&mut doc);
+        n.appearance.effects = vec![drop_shadow()];
+        put(&mut doc, n);
+        let exact = (before + 2) * copy;
+        for (limit, fits) in [(exact, true), (exact - 1, false)] {
+            let was = writer::IMAGE_DATA_LIMIT.with(|l| l.replace(limit));
+            let (out, copies, back) = (export_ai_editing(&doc, &opts()), sample_copies(&doc), read_back(&doc));
+            writer::IMAGE_DATA_LIMIT.with(|l| l.set(was));
+            let warnings = out.unwrap().warnings;
+            assert_eq!(warnings.iter().any(|w| w == writer::EFFECTS), !fits, "{before} {limit}: {warnings:?}");
+            assert!(!warnings.iter().any(|w| w == writer::IMAGE_DATA), "{before} {limit}: {warnings:?}");
+            assert_eq!(copies, before + if fits { 2 } else { 1 }, "{before} {limit}");
+            let art = back.layers[0].children().unwrap();
+            assert_eq!(art.len(), before + 1, "{before} {limit}: {:#?}", lines(&back));
+            let last = art.last().unwrap();
+            assert!(matches!(last.kind, NodeKind::Image(_)), "{before} {limit}: {last:?}");
+            assert_eq!(last.appearance.effects.len(), usize::from(fits), "{before} {limit}");
+        }
+    }
+}
+
+/// A copy of an image with a shadow and an opacity mask holding another image is written once with its
+/// mask, without its shadow, when the limit on image data has no room for its two copies and the
+/// mask's image.
+#[test]
+fn a_shadowed_image_leaves_room_for_the_image_in_its_mask() {
+    let mut doc = photo_doc(speckled_photo);
+    let mut n = speckled_photo(&mut doc);
+    n.appearance.effects = vec![drop_shadow()];
+    let art = image_node(&mut doc, ImageBlob::png(seeded_png(3, (64, 64))), (64, 64), Affine::new([2.0, 0.0, 0.0, 2.0, 20.0, 10.0]), None);
+    n.extras_mut().mask = Some(Box::new(OpacityMask::new(art, false)));
+    put(&mut doc, n);
+    let was = writer::IMAGE_DATA_LIMIT.with(|l| l.replace(4 * (SPECKLED_WHOLE - 2) - 1));
+    let (out, back) = (export_ai_editing(&doc, &opts()), read_back(&doc));
+    writer::IMAGE_DATA_LIMIT.with(|l| l.set(was));
+    let warnings = out.unwrap().warnings;
+    assert!(warnings.iter().any(|w| w == writer::EFFECTS), "{warnings:?}");
+    assert!(!warnings.iter().any(|w| w == writer::IMAGE_DATA), "{warnings:?}");
+    let [_, n] = back.layers[0].children().unwrap().as_slice() else { panic!("{:#?}", lines(&back)) };
+    assert!(matches!(n.kind, NodeKind::Image(_)) && n.appearance.effects.is_empty(), "{n:?}");
+    assert_eq!(n.extras().mask.as_ref().map(|m| images_under(&m.art).len()), Some(1), "{n:?}");
+}
+
+/// A shadowed image whose second copy would leave no room for an image above it, another copy of it
+/// or a different image, is written without its shadow, and the image above it isn't left out.
+#[test]
+fn a_shadowed_image_leaves_room_for_the_images_above_it() {
+    let copy = SPECKLED_WHOLE - 2;
+    for other in [false, true] {
+        let mut doc = photo_doc(|d| {
+            let mut n = speckled_photo(d);
+            n.appearance.effects = vec![drop_shadow()];
+            n
+        });
+        let plain = if other {
+            let blob = ImageBlob::png(seeded_png(3, (64, 64)));
+            image_node(&mut doc, blob, (64, 64), Affine::translate((20.0, 10.0)), None)
+        } else {
+            speckled_photo(&mut doc)
+        };
+        put(&mut doc, plain);
+        for (limit, fits) in [(3 * copy, true), (3 * copy - 1, false)] {
+            let was = writer::IMAGE_DATA_LIMIT.with(|l| l.replace(limit));
+            let (out, back) = (export_ai_editing(&doc, &opts()), read_back(&doc));
+            writer::IMAGE_DATA_LIMIT.with(|l| l.set(was));
+            let warnings = out.unwrap().warnings;
+            assert_eq!(warnings.iter().any(|w| w == writer::EFFECTS), !fits, "{other} {limit}: {warnings:?}");
+            assert!(!warnings.iter().any(|w| w == writer::IMAGE_DATA), "{other} {limit}: {warnings:?}");
+            let [below, above] = back.layers[0].children().unwrap().as_slice() else { panic!("{other} {limit}: {:#?}", lines(&back)) };
+            assert_eq!((below.appearance.effects.len(), above.appearance.effects.len()), (usize::from(fits), 0), "{other} {limit}");
+            assert!(matches!((&below.kind, &above.kind), (NodeKind::Image(_), NodeKind::Image(_))), "{other} {limit}");
+        }
+    }
+}
+
+/// An image with a shadow is written once, without its shadow, when the object limit has no room for
+/// its drawn look's group, the image in it and the image itself.
+#[test]
+fn a_shadowed_image_at_the_object_limit_loses_its_shadow() {
+    let mut doc = Document::new(200.0, 100.0);
+    let room = crate::import::objects_read(&export_ai_editing(&doc, &opts()).unwrap().program).unwrap();
+    let n = warped_photo(&mut doc, vec![drop_shadow()]);
+    put(&mut doc, n);
+    for (more, styled) in [(1, false), (2, false), (3, true)] {
+        let out = export_within(&doc, &opts(), room + more).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT), "{more}: {:?}", out.warnings);
+        assert_eq!(out.warnings.iter().any(|w| w == writer::EFFECTS), !styled, "{more}: {:?}", out.warnings);
+        let p = shown(&out.program);
+        assert_eq!((p.contains("1 (Anon 1) XW"), p.matches("%%BeginData: ").count()), (styled, if styled { 2 } else { 1 }), "{more}: {p}");
+    }
+}
+
+/// An image whose alpha channel opens as an opacity mask, which would hide the shadow around the
+/// image, is written without its shadow and with the warning: a gray image with clear pixels
+/// colorized with a spot ink, or with levels of gray in a CMYK process color. An RGB image with clear
+/// pixels keeps its shadow.
+#[test]
+fn an_image_whose_clear_pixels_open_as_a_mask_loses_its_shadow() {
+    let ink = Color::cmyk(1.0, 0.8, 0.0, 0.3);
+    let pixels = [(0, 255), (128, 255), (255, 128)];
+    for paint in [linked("Navy", ink, 1.0), solid(Color::cmyk(0.0, 1.0, 1.0, 0.0))] {
+        let doc = photo_doc(|d| {
+            d.swatches.push(Swatch { name: "Navy".into(), paint: solid(ink), global: true, spot: true });
+            let mut n = colorized_image(d, &pixels, 3, paint.clone(), false);
+            n.appearance.effects = vec![drop_shadow()];
+            n
+        });
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(out.warnings.iter().any(|w| w == writer::EFFECTS), "{paint:?}: {:?}", out.warnings);
+        assert!(!shown(&out.program).contains("1 (Anon"), "{paint:?}");
+    }
+    let clear = photo_doc(|d| {
+        let px = image::RgbaImage::from_fn(4, 4, |x, y| image::Rgba([(x * 60) as u8, (y * 60) as u8, 200, if x == 0 { 0 } else { 255 }]));
+        let mut n = image_node(d, ImageBlob::png(png_of(px.into())), (4, 4), Affine::scale(10.0), None);
+        n.appearance.effects = vec![drop_shadow()];
+        n
+    });
+    let back = read_back(&clear);
+    let n = &back.layers[0].children().unwrap()[0];
+    assert_eq!((n.appearance.effects.len(), n.extras().mask.is_some()), (1, false), "{n:?}");
+}
+
+/// A Gaussian Blur keeps its radius whatever the document's raster effects resolution, on an image,
+/// on type and in the Graphic Styles panel: the data has it in pixels at that resolution.
+#[test]
+fn a_blur_keeps_its_radius_at_another_raster_effects_resolution() {
+    let blur = || Appearance { effects: vec![fx("blur.gaussian", serde_json::json!({"radius": 10.0}))], ..Appearance::default() };
+    for ppi in [36.0, 300.0, 72.5] {
+        let mut doc = photo_doc(|d| warped_photo(d, blur().effects));
+        doc.raster_effects_ppi = ppi;
+        let mut g = vectorcraft_doc::GraphicStyle::new("Soft", blur());
+        g.id = 9;
+        doc.graphic_styles.push(g);
+        let mut t = label(&mut doc, 20.0, 80.0, "Soft");
+        t.appearance.effects = blur().effects;
+        put(&mut doc, t);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == writer::EFFECTS || w == writer::PANEL_STYLES), "{ppi}: {:?}", out.warnings);
+        let back = read_back(&doc);
+        let [photo, text] = back.layers[0].children().unwrap().as_slice() else { panic!("{ppi}: {:#?}", lines(&back)) };
+        let style = back.graphic_styles.iter().find(|g| g.name == "Soft").expect("the graphic style");
+        for (what, ap) in [("image", &*photo.appearance), ("type", &*text.appearance), ("style", &style.appearance)] {
+            let [read] = ap.effects.as_slice() else { panic!("{ppi} {what}: {ap:?}") };
+            assert_eq!(read.id, "blur.gaussian", "{ppi} {what}");
+            let radius = read.params["radius"].as_f64().unwrap();
+            assert!((radius - 10.0).abs() < 6e-3, "{ppi} {what}: {radius}");
+        }
+    }
+}
+
+/// An image with a shadow whose pixels can't be read is its gray outline, with the warnings for its
+/// pixels and for its shadow, and no art style.
+#[test]
+fn an_unreadable_image_with_a_shadow_is_its_outline() {
+    let doc = photo_doc(|d| {
+        let mut n = image_node(d, ImageBlob::png(b"not a png".to_vec()), (8, 8), Affine::new([10.0, 0.0, 0.0, 10.0, 20.0, 10.0]), None);
+        n.appearance.effects = vec![drop_shadow()];
+        n
+    });
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    for warning in [writer::IMAGES, writer::EFFECTS] {
+        assert!(out.warnings.iter().any(|w| w == warning), "{warning}: {:?}", out.warnings);
+    }
+    assert!(!shown(&out.program).contains("1 (Anon"));
+    let back = read_back(&doc);
+    let [n] = back.layers[0].children().unwrap().as_slice() else { panic!("{:#?}", lines(&back)) };
+    assert!(matches!(n.kind, NodeKind::Path { .. }), "{n:?}");
+}
+
+/// An image whose style has a setting that is missing, of another kind or out of range keeps its
+/// drawn look, the image without the effect.
+#[test]
+fn an_image_with_a_damaged_effect_setting_keeps_its_drawn_look() {
+    let doc = photo_doc(|d| warped_photo(d, vec![fx("stylize.feather", serde_json::json!({"radius": 7.5}))]));
+    let program = export_ai_editing(&doc, &opts()).unwrap().program;
+    let from = b"7.5 /Real (Radius)".as_slice();
+    let places: Vec<usize> = program.windows(from.len()).enumerate().filter(|(_, w)| *w == from).map(|(i, _)| i).collect();
+    let [at] = places.as_slice() else { panic!("the feather's radius: {places:?}") };
+    for to in ["7.5 /Real (Unknown)", "7.5 /Bool (Radius)", "-7.5 /Real (Radius)", "7500 /Real (Radius)"] {
+        let mut other = program.clone();
+        other.splice(*at..at + from.len(), to.bytes());
+        let (back, _) = crate::ai_alone(&other).unwrap();
+        let [look] = back.layers[0].children().unwrap().as_slice() else { panic!("{to}: {:#?}", lines(&back)) };
+        assert!(look.appearance.effects.is_empty(), "{to}: {look:?}");
+        let found = images_under(look);
+        assert_eq!(found.len(), 1, "{to}: {look:?}");
+        assert!(found[0].appearance.effects.is_empty(), "{to}: {look:?}");
+    }
+    let (back, _) = crate::ai_alone(&program).unwrap();
+    assert_eq!(back.layers[0].children().unwrap()[0].appearance.effects.len(), 1);
+}
+
+/// A graph with an image that has a shadow in it is still written as a graph, the image without its
+/// shadow and with the warning for it.
+#[test]
+fn a_graph_with_a_shadowed_image_stays_a_graph() {
+    use crate::ai_graph::sample;
+    let mut doc = sample::document(sample::spec(vectorcraft_doc::GraphKind::Column));
+    let mut n = image_node(&mut doc, ImageBlob::png(rgb_png()), (3, 2), Affine::new([5.0, 0.0, 0.0, 5.0, 150.0, 200.0]), None);
+    n.appearance.effects = vec![drop_shadow()];
+    let axes = doc.layers[0].children().unwrap()[0].children().unwrap()[0].id;
+    doc.insert(Some(axes), usize::MAX, n).unwrap();
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::GRAPHS), "{:?}", out.warnings);
+    assert!(out.warnings.iter().any(|w| w == writer::EFFECTS), "{:?}", out.warnings);
+    assert!(!shown(&out.program).contains("1 (Anon"));
+}
+
 /// Every kind of appearance a style isn't written for is written as its drawn look, with a warning.
 #[test]
 fn appearances_written_as_their_drawn_look() {
@@ -20234,6 +20643,32 @@ fn a_warped_image_written_as_its_outline_takes_no_check() {
     let a = back.layers[0].children().unwrap();
     let warped = a.iter().filter(|n| matches!(n.kind, NodeKind::Image(_)) && n.appearance.effects.iter().any(|e| e.id == "warp.arc")).count();
     assert_eq!(warped, 1, "{notes:?}");
+}
+
+/// An image with a shadow, which the reader doesn't check, leaves its check to the objects after it.
+#[test]
+fn a_shadowed_image_takes_no_check() {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    let limit = crate::import::ENVELOPE_CHECKS;
+    let mut doc = Document::new(200.0, 100.0);
+    for _ in 0..limit - 1 {
+        let points = [(30.0, 10.0), (170.0, 0.0), (30.0, 90.0), (170.0, 90.0)].map(kurbo::Point::from).to_vec();
+        let kind = EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] };
+        let envelope = envelope_node(&mut doc, kind, 50.0, false, EnvelopeOptions::NEW);
+        put(&mut doc, envelope);
+    }
+    for effect in [drop_shadow(), drop_shadow(), fx("warp.arc", serde_json::json!({"bend": 40.0}))] {
+        let photo = warped_photo(&mut doc, vec![effect]);
+        put(&mut doc, photo);
+    }
+    let (p, warnings) = private_data(&doc, &opts()).unwrap();
+    assert!(!warnings.iter().any(|w| w == writer::WARPED_IMAGES || w == writer::EFFECTS), "{warnings:?}");
+    let (back, notes) = crate::ai_alone(&p.data).unwrap();
+    let kept = |id: &str| {
+        let art = back.layers[0].children().unwrap();
+        art.iter().filter(|n| matches!(n.kind, NodeKind::Image(_)) && n.appearance.effects.iter().any(|e| e.id == id)).count()
+    };
+    assert_eq!((kept("stylize.dropShadow"), kept("warp.arc")), (2, 1), "{notes:?}");
 }
 
 /// Past the reader's checks, an image with a Warp whose pixels can't be read is still written as its

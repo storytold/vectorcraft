@@ -52,7 +52,8 @@ pub(in crate::ai_editing) fn style_links(doc: &Document) -> usize {
 /// style ([`Writer::styled_object`]), by id (a mask's art root shown, as [`Writer::mask`] writes
 /// it): paths and compound paths with points and groups, with live effects, linked to a graphic
 /// style or (paths and compound paths) with a paint stack ([`paint_stack`]) or a brush on a stroke, images with one Warp
-/// ([`warped_image`]), and type with fills, strokes or live effects of its own or linked to a graphic
+/// ([`warped_image`]) or with shadows, glows, feathers and blurs alone ([`raster_effects_image`]),
+/// and type with fills, strokes or live effects of its own or linked to a graphic
 /// style ([`Writer::with_style`] tells which of it is), without Opacity & Mask Define
 /// Knockout Shape (the reader takes an object's transparency
 /// from its look, which doesn't carry it). A group's members are paths, compound paths or such
@@ -234,7 +235,7 @@ fn candidate(n: &Node, wrapping: bool) -> bool {
         NodeKind::Path { path, guide: false, clipping: false, .. } => has_points(path),
         NodeKind::Compound { .. } => has_points(&compound_path(n)),
         NodeKind::Group { children, clip: false } => !n.is_compound_shape() && children.iter().all(|c| plain_member(c)),
-        NodeKind::Image(_) => warped_image(n),
+        NodeKind::Image(_) => warped_image(n) || raster_effects_image(n),
         NodeKind::Text(_) => true,
         _ => false,
     }
@@ -270,6 +271,23 @@ fn warped_image(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Image(_))
         && n.extras().mask.is_none()
         && matches!(n.appearance.effects.as_slice(), [e] if e.id.starts_with("warp."))
+        && n.appearance.items.iter().all(|i| i.paint().is_none() && i.effects().is_empty())
+}
+
+/// Is `n` an image, embedded or linked, with or without an opacity mask, whose appearance is Drop
+/// Shadow, Inner Glow, Outer Glow, Feather and Gaussian Blur effects alone, one or several, with no
+/// fills or strokes that paint and no effects on them? They leave the image's pixels and place as
+/// they are, so the reader takes such a style without weighing it against the drawn look
+/// ([`crate::import::read_parsed_style`]'s `simple`). Not a distorted image or one in perspective,
+/// which isn't written as one image.
+pub(super) fn raster_effects_image(n: &Node) -> bool {
+    let raster =
+        |e: &Effect| matches!(e.id.as_str(), "stylize.dropShadow" | "stylize.innerGlow" | "stylize.outerGlow" | "stylize.feather" | "blur.gaussian");
+    matches!(n.kind, NodeKind::Image(_))
+        && !n.is_distorted_image()
+        && n.projection().is_none()
+        && !n.appearance.effects.is_empty()
+        && n.appearance.effects.iter().all(raster)
         && n.appearance.items.iter().all(|i| i.paint().is_none() && i.effects().is_empty())
 }
 
@@ -382,6 +400,9 @@ pub(super) struct Parsed {
     bytes: usize,
     /// The last text checked that `kept` doesn't hold, with its parse.
     last: Option<(String, Option<crate::import::ParsedStyle>)>,
+    /// The raster effects resolution the data gives, which the reader takes a Gaussian Blur's
+    /// radius from.
+    ppi: f64,
 }
 
 #[cfg(test)]
@@ -406,7 +427,7 @@ impl Parsed {
             return self.kept.get(text).and_then(Option::as_ref);
         }
         if reparse || self.last.as_ref().is_none_or(|(last, _)| last != text) {
-            let parsed = crate::import::parse_art_style(known_style("x", text).as_bytes(), "x");
+            let parsed = crate::import::parse_art_style(known_style("x", text).as_bytes(), "x", self.ppi);
             if !reparse && self.kept.len() < MAX_PARSED && self.bytes.saturating_add(text.len()) <= MAX_PARSED_BYTES {
                 self.bytes += text.len();
                 return self.kept.entry(text.to_owned()).or_insert(parsed).as_ref();
@@ -418,6 +439,12 @@ impl Parsed {
 }
 
 impl Styles {
+    /// No styles yet, for the data of `doc`, which gives its raster effects resolution in whole
+    /// pixels an inch.
+    pub(super) fn new(doc: &Document) -> Self {
+        Self { parsed: Parsed { ppi: doc.raster_ppi().round(), ..Parsed::default() }, ..Self::default() }
+    }
+
     /// The name of an object style of `text`: a style with the same text already written, else a
     /// new one named `Anon` and a number no other style has.
     fn object_style(&mut self, text: String) -> String {
@@ -797,7 +824,12 @@ impl Writer<'_> {
         let id = e.id.as_str();
         let name = if id.starts_with("stylize.") {
             self.stylize_entries(id, &p, &mut d)?
-        } else if id.starts_with("warp.") || id.starts_with("distort.") || id.starts_with("blur.") {
+        } else if id == "blur.gaussian" {
+            // The blur's standard deviation (half the radius) in pixels at the raster effects
+            // resolution the data gives.
+            d.real("blur", num(&p, "radius")? / 2.0 * self.styles.parsed.ppi / 72.0);
+            "Adobe PSL Gaussian Blur" // brand-ok: the filter's name in the files
+        } else if id.starts_with("warp.") || id.starts_with("distort.") {
             Self::distort_entries(id, &p, &mut d)?
         } else {
             Self::path_entries(id, &p, &mut d)?
@@ -924,8 +956,8 @@ impl Writer<'_> {
         })
     }
 
-    /// A Warp, Distort & Transform or Gaussian Blur effect's entries ([`Self::effect_filter`]) and
-    /// its filter's name.
+    /// A Warp or Distort & Transform effect's entries ([`Self::effect_filter`]) and its filter's
+    /// name.
     fn distort_entries(id: &str, p: &Value, d: &mut Entries) -> Option<&'static str> {
         Some(match id {
             id if id.starts_with("warp.") => {
@@ -993,12 +1025,6 @@ impl Writer<'_> {
                 d.real("ridges", num(p, "ridges")?);
                 d.real("roundness", if word(p, "points").as_deref() == Some("smooth") { 1.0 } else { 0.0 });
                 "Adobe Zigzag" // brand-ok: the filter's name in the files
-            }
-            "blur.gaussian" => {
-                // The blur's standard deviation (half the radius) in pixels at the raster effects
-                // resolution, 72 to the inch in a file that doesn't give one, as this one doesn't.
-                d.real("blur", num(p, "radius")? / 2.0);
-                "Adobe PSL Gaussian Blur" // brand-ok: the filter's name in the files
             }
             _ => return None,
         })
@@ -1090,7 +1116,7 @@ impl Writer<'_> {
         let brushed = brushed(orig);
         let styled = !orig.appearance.effects.is_empty() || brushed || paint_stack(orig) || painted_type(orig);
         // Type takes any style the reader reads ([`object_reads`]).
-        let held = matches!(orig.kind, NodeKind::Text(_)) || own_style_holds(&orig.appearance) || warped_image(orig);
+        let held = matches!(orig.kind, NodeKind::Text(_)) || own_style_holds(&orig.appearance) || warped_image(orig) || raster_effects_image(orig);
         if !styled || !held {
             return None;
         }
@@ -1218,8 +1244,17 @@ impl Writer<'_> {
     /// with a Warp takes one of them, as an envelope does ([`Self::envelope`]); with none left, or
     /// with a Warp that would read back with another map ([`warp_map_changes`]), it is written as its
     /// drawn look, with a warning. One whose pixels can't be read takes none: it is written as its
-    /// gray outline ([`Self::image`]).
+    /// gray outline ([`Self::image`]). An image with other effects ([`raster_effects_image`]) takes
+    /// none either, and is written once, without its effects, when the data has no room for it twice,
+    /// in the group of its drawn look and as itself ([`Self::image_takes_style`]), or for all the
+    /// document's images with such effects written twice ([`Self::image_effects`]).
     pub(super) fn check_left(&mut self, orig: &Node) -> bool {
+        if let NodeKind::Image(im) = &orig.kind
+            && raster_effects_image(orig)
+        {
+            let shown = self.doc.shown_image(orig, im);
+            return self.image_effects && self.has_room(3) && self.image_takes_style(orig, &shown);
+        }
         let map_changes = orig.appearance.effects.iter().any(warp_map_changes);
         if !warped_image(orig) || (self.checks_left > 0 && !map_changes) {
             return true;
@@ -1319,7 +1354,9 @@ impl Writer<'_> {
     /// image written before is checked against the limit on image data after writing: without room
     /// for the objects or for all the image's pixels, nothing is written (false), and the object
     /// counts neither as written with its graphic style nor as written with a brush on its stroke.
-    /// An image written as an image takes one of the reader's checks ([`Self::check_left`]).
+    /// An image with a Warp written as an image takes one of the reader's checks
+    /// ([`Self::check_left`]). A linked image without one is itself bound to its image variables, as a
+    /// placed file ([`Self::image`]).
     fn styled_object(&mut self, n: &Node, orig: &Node, name: &str, typed: Option<&StyledType>) -> bool {
         let own = match &orig.kind {
             NodeKind::Path { path, .. } => super::object_count(path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count()),
@@ -1327,17 +1364,18 @@ impl Writer<'_> {
             NodeKind::Group { .. } | NodeKind::Image(_) => 1,
             _ => typed.map_or(0, |typed| texts::stub_objects(&typed.text)),
         };
-        let copied = if let NodeKind::Image(im) = &orig.kind {
+        let (copied, linked_file) = if let NodeKind::Image(im) = &orig.kind {
             let im = self.doc.shown_image(orig, im);
-            let placed = im.link.is_some() && !self.v14 && self.hidden == 0 && !self.in_symbol;
-            self.image_written(self.doc.image_blob(&im).map(|b| &b.bytes), placed)
+            let placed = self.image_placed(&im);
+            (self.image_written(self.doc.image_blob(&im).map(|b| &b.bytes), placed), placed && raster_effects_image(orig))
         } else {
-            false
+            (false, false)
         };
         let charges = self.charges();
         if !self.take_objects(1 + own) {
             return false;
         }
+        self.image_effects_written |= raster_effects_image(orig);
         let start = self.body.len();
         let (state, gs, block_start, block_end) = (self.state, self.gs, self.block_start, self.block_end);
         let (checks, bound_before, assets) = (self.checks_left, self.bound.len(), self.asset_order.len());
@@ -1350,7 +1388,7 @@ impl Writer<'_> {
         let windowed = if copied { self.windowed.take() } else { None };
         let live_brushes = self.brush_set.live_written;
         // Type's dictionary finds its own variables, text variables among them ([`Self::bound_type`]).
-        let lent = typed.is_none().then(|| self.bound_variables(n, false, false, false));
+        let lent = typed.is_none().then(|| self.bound_variables(n, linked_file, false, false));
         let linked = orig
             .extras()
             .graphic_style
@@ -1406,10 +1444,10 @@ impl Writer<'_> {
         match &orig.kind {
             NodeKind::Path { path, rule, .. } => self.styled_outline(orig, path, *rule, fit, xy),
             NodeKind::Compound { rule, .. } => self.styled_outline(orig, &compound_path(orig), *rule, fit, xy),
-            // The reader checks the object only when it is an image, not its gray outline.
+            // The reader checks the object only when it is an image with a Warp, not its gray outline.
             NodeKind::Image(im) => {
                 let was = std::mem::replace(&mut self.styled_copy, on_layers);
-                if self.image(orig, &self.doc.shown_image(orig, im), xy) {
+                if self.image(orig, &self.doc.shown_image(orig, im), xy) && warped_image(orig) {
                     self.checks_left = self.checks_left.saturating_sub(1);
                 }
                 self.styled_copy = was;
@@ -1460,6 +1498,7 @@ impl Writer<'_> {
             self.blend_role = blend_role.flatten();
             self.left_out = charges.left_out + 1;
             self.warn(super::images::IMAGE_DATA);
+            self.image_left_out = true;
             return false;
         }
         true
@@ -1583,7 +1622,7 @@ fn filled_even_odd(n: &Node) -> bool {
 /// Can appearance `ap` be written as a style of an object's own: fills and strokes that paint without
 /// effects of their own, and no Warp, Distort & Transform or Blur effect? Those
 /// are written only in the Graphic Styles panel's styles, apart from a Warp on an image
-/// ([`warped_image`]).
+/// ([`warped_image`]) and a Gaussian Blur on one ([`raster_effects_image`]).
 fn own_style_holds(ap: &Appearance) -> bool {
     let panel_only = |e: &Effect| ["warp.", "distort.", "blur."].iter().any(|p| e.id.starts_with(p));
     ap.items.iter().filter(|i| !i.paint().is_none()).all(|i| i.effects().is_empty()) && !ap.effects.iter().any(panel_only)
@@ -1624,8 +1663,9 @@ fn may_lose_strokes(n: &Node) -> bool {
 /// Does the reader read object `n` written with style text `text` as it is: a path or compound
 /// path with a style it reads on any object or a paint stack ([`paint_stack`]), or a group with no fills or
 /// strokes of its own, with effects that move the outline only where the reader reads them
-/// ([`crate::import::parsed_moves_with`]), or an image ([`warped_image`]) with a style of one Warp?
-/// The reader takes such an image's Warp where it draws as its drawn look. A path or compound path
+/// ([`crate::import::parsed_moves_with`]), or an image with a style of one Warp ([`warped_image`]) or
+/// of shadows, glows, feathers and blurs ([`raster_effects_image`]) it reads on any object?
+/// The reader takes an image's Warp where it draws as its drawn look. A path or compound path
 /// keeps its own fill rule, which the reader takes from the object and not from the style. A group
 /// gives its Pathfinder effects no strokes that an app may leave out when it draws them again
 /// ([`may_lose_strokes`]): Divide and Outline can leave out the pieces of art with no fill, as the
@@ -1644,7 +1684,8 @@ fn object_reads(n: &Node, text: &str, parsed: &mut Parsed) -> bool {
     }
     let group = matches!(n.kind, NodeKind::Group { .. });
     let image = matches!(n.kind, NodeKind::Image(_));
-    if (image && !(read.image_warp && warped_image(n)))
+    let image_reads = read.image_warp && warped_image(n) || read.simple && raster_effects_image(n);
+    if (image && !image_reads)
         || (!image && !(read.simple || read.stacked && paint_stack(n)))
         || (group && !read.appearance.items.is_empty())
         || (!group && read.pathfinder)
@@ -1844,7 +1885,7 @@ mod tests {
 
     /// `text` parsed on its own, as the reader parses it.
     fn fresh(text: &str) -> String {
-        format!("{:?}", crate::import::parse_art_style(known_style("x", text).as_bytes(), "x"))
+        format!("{:?}", crate::import::parse_art_style(known_style("x", text).as_bytes(), "x", 72.0))
     }
 
     /// A save that checks more distinct style texts than [`Parsed`] keeps, stroke styles and texts

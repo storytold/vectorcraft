@@ -403,6 +403,31 @@ impl Writer<'_> {
         doc.image_blob(im).and_then(|b| self.samples(b)).is_some()
     }
 
+    /// Whether linked image `im` is written as a placed file where the art is now, outside a styled
+    /// object's copy ([`Self::image`]).
+    pub(super) fn image_placed(&self, im: &ImageObject) -> bool {
+        im.link.is_some() && !self.v14 && self.hidden == 0 && !self.in_symbol
+    }
+
+    /// Whether image `im` of node `n` can be written with an art style whose drawn look is the image
+    /// too ([`Self::styled_object`]): its pixels can be read, and two copies of them, as
+    /// [`Self::image`] writes them, stay within the limit on image data. Not an image whose alpha
+    /// channel opens as an opacity mask, as that of CMYK pixels and of an ink's tints does: the mask
+    /// would hide the effects around the image.
+    pub(super) fn image_takes_style(&mut self, n: &Node, im: &ImageObject) -> bool {
+        let doc = self.doc;
+        let Some(blob) = doc.image_blob(im) else { return false };
+        let Some(read) = self.samples(blob) else { return false };
+        let placed = self.image_placed(im);
+        let written = self.colorized(n, blob, &read, placed).unwrap_or(read);
+        let samples = &written.0;
+        if !placed && samples.alpha.is_some() && (samples.kind == 4 || matches!(samples.form, Form::Ink(_))) {
+            return false;
+        }
+        let bytes = if placed { preview_bytes(samples) } else { samples.raster_bytes(samples.width, samples.height) };
+        self.payload_bytes.saturating_add(bytes.saturating_mul(2)) <= max_image_data()
+    }
+
     /// Image object `im` of node `n`, of transparency `xy`: embedded, a raster ([`Self::raster`]); linked, a
     /// placed file with a preview ([`Self::placed_file`]), except in version 14 data, in a part of the
     /// data written on `%_` lines (other than a styled object's copy on the layers,
@@ -758,6 +783,7 @@ impl Writer<'_> {
         }
         self.warn(IMAGE_DATA);
         self.left_out += 1;
+        self.image_left_out = true;
         false
     }
 

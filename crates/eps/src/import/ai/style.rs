@@ -524,7 +524,7 @@ fn closes(data: &[u8]) -> bool {
 
 #[cfg(test)]
 thread_local! {
-    /// How many times [`art_styles`] has parsed a section on this thread.
+    /// How many times [`art_styles_at`] has parsed a section on this thread.
     pub(crate) static ART_STYLE_PARSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -539,11 +539,17 @@ fn blur_radius_per_unit(ppi: f64) -> f64 {
     2.0 * 72.0 / ppi
 }
 
-/// [`art_styles_in`], names read in the default encoding and [`DEFAULT_PPI`] the resolution.
+/// [`art_styles_at`] with [`DEFAULT_PPI`] the resolution.
+#[cfg(test)]
 pub(super) fn art_styles(data: &[u8]) -> HashMap<String, ArtStyle> {
+    art_styles_at(data, DEFAULT_PPI)
+}
+
+/// [`art_styles_in`], names read in the default encoding.
+pub(super) fn art_styles_at(data: &[u8], ppi: f64) -> HashMap<String, ArtStyle> {
     #[cfg(test)]
     ART_STYLE_PARSES.set(ART_STYLE_PARSES.get() + 1);
-    art_styles_in(data, &mut Names::default(), DEFAULT_PPI)
+    art_styles_in(data, &mut Names::default(), ppi)
 }
 
 /// The styles of the section `data` (between its markers), by name: the names of the styles and of

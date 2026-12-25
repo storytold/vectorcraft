@@ -161,6 +161,9 @@
 //!   mask, then `1 (style) XW`. So is a path or compound path without either that has several fills
 //!   or strokes, or a fill or stroke with an opacity or a blending mode of its own (in its filter's
 //!   blend filter), when their paint is solid colors and at most one gradient fill, which is shown.
+//!   So is an image whose appearance is one Warp, its bent pieces as the drawn look, or Drop Shadow,
+//!   Inner Glow, Outer Glow, Feather and Gaussian Blur effects alone, the image without them as the
+//!   drawn look; the image itself follows with its pixels, or as a placed file with its link.
 //!   Type on the layers with fills, strokes or live effects of its own, or linked to a graphic
 //!   style, is written the same way: its outlines as the drawn look, then its text object on `%_`
 //!   lines. The styles are written in a non-printing block after the symbols
@@ -456,7 +459,7 @@ fn export_held(
 ) -> Result<AiEditingOutput, String> {
     use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
-    let (out, fallback) = with_lobe_fallback(|| export_held_inner(source, o, max_objects, keep_wraps, eps_page));
+    let (out, fallback) = with_lobe_fallback(|| export_held_inner(source, o, max_objects, (keep_wraps, true), eps_page));
     let mut out = out?;
     if fallback {
         out.warnings.push(STROKE_OUTLINE_LOBES.into());
@@ -464,12 +467,14 @@ fn export_held(
     Ok(out)
 }
 
-/// Bake and write the editing data, retrying with type outlined if needed.
+/// Bake and write the editing data, retrying with type outlined if needed, and without the shadows,
+/// glows, feathers and blurs of images (`image_effects`) where an image was left out for the limit on
+/// image data ([`Writer::image_effects_cut`]).
 fn export_held_inner(
     source: &Document,
     o: &AiEditingOptions,
     max_objects: usize,
-    keep_wraps: bool,
+    (keep_wraps, image_effects): (bool, bool),
     eps_page: Option<Rect>,
 ) -> Result<AiEditingOutput, String> {
     let drawn = source.with_open_fills_hidden();
@@ -557,6 +562,7 @@ fn export_held_inner(
         w.warnings.push(writer::PARAGRAPH_STYLES.to_string());
     }
     w.max_objects = max_objects;
+    w.image_effects = image_effects;
     w.reserve_swatch_gradients();
     if scale == 1.0 {
         w.applied_groups = applied_groups;
@@ -583,8 +589,11 @@ fn export_held_inner(
         w.layer(layer);
     }
     w.mask_canvas_scale = 1.0;
+    if w.image_effects_cut() {
+        return export_held_inner(source, o, max_objects, (keep_wraps, false), eps_page);
+    }
     if w.wrapped_type_cut() {
-        return export_held_inner(source, o, max_objects, false, eps_page);
+        return export_held_inner(source, o, max_objects, (false, image_effects), eps_page);
     }
     // The symbols no instance uses too; their art adds definitions.
     w.symbols();
@@ -593,6 +602,9 @@ fn export_held_inner(
     // The palette first: its gradient and pattern swatches add definitions.
     let mut palette = String::new();
     w.palette(&mut palette);
+    if w.image_effects_cut() {
+        return export_held_inner(source, o, max_objects, (keep_wraps, false), eps_page);
+    }
     // Once every definition is written: their opacity masks' art keeps links too.
     if scale == 1.0 {
         w.lost_links(links);
