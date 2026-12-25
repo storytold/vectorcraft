@@ -39,6 +39,8 @@ use crate::ps;
 pub use blend::blend_work;
 pub(crate) use blend::{DRAWN as BLEND_DRAWN, MAX_KEY_SLOTS, MAX_TYPED_BLENDS, TypedBlends, holds_type, texts_in, type_as_read, wrapped_around};
 pub(crate) use blend::{MAX_BLEND_OBJECTS, MAX_KEYS as MAX_BLEND_KEYS, PLUGIN as BLEND_PLUGIN, blend_reads};
+#[cfg(test)]
+pub(crate) use brush::PAINTED_VISITS;
 pub(crate) use brush::{
     BrushesRead, MANAGER_NAME as BRUSH_MANAGER, art_weight, brushes_kept, plugin_name as brush_plugin_name, read_brush_object,
     turn_over as turn_brush_art_over,
@@ -57,7 +59,6 @@ pub(crate) use frames::text_frames;
 pub(crate) use mesh::{MAX_SIDE as MAX_MESH_SIDE, mesh_reads};
 pub use obj::{NameEncoding, Names};
 pub(crate) use paint::MAX_STOPS as MAX_GRADIENT_STOPS;
-pub(crate) use read::TYPE_STYLE_UNREAD;
 #[cfg(test)]
 pub(crate) use read::objects_read;
 #[cfg(test)]
@@ -74,6 +75,7 @@ pub use read::{
     BindingRef, Brushes, GraphicStyles, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, PaletteSwatches, PlacedEps, PlacedPage, STYLES_UNREAD, Structure,
     Symbols, TypeLeftPlain, active_artboard, artboards, bindings_note, brushes, graphic_styles, palette, read_beside, read_in, symbols, variables,
 };
+pub(crate) use read::{INSTANCE_CHANGES_LEFT_OUT, TYPE_STYLE_UNREAD};
 #[cfg(test)]
 pub(crate) use style::ART_STYLE_PARSES;
 
@@ -81,7 +83,7 @@ pub(crate) use read::{clip_by_type, is_look_slot};
 pub(crate) use style::{MAX_LISTED, MAX_LISTED_NAME, MAX_PATH_WARPS, path_row_takes, pathfinder_command, warp_number};
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 /// Least editing data read, decompressed (bytes), whatever the machine: 512 MiB on 64-bit builds (a
 /// 30 MB poker box template with embedded rasters unpacks to 322 MiB), 256 MiB in a 32-bit address
