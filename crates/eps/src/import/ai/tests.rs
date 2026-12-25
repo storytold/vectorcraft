@@ -19427,6 +19427,26 @@ fn variable_and_data_set_names_are_read_in_the_encoding_picked() {
     assert_eq!(name_notes(&s).len(), 2, "{:?}", s.warnings);
 }
 
+/// The series and category names of a graph value are read in the encoding picked, without a note,
+/// a name written across two strings that end inside a character included.
+#[test]
+fn graph_labels_in_a_data_set_are_read_in_the_encoding_picked() {
+    use vectorcraft_testkit::ai::{graph_data, variable_library_data, xml_element};
+    let split_gra = "\\261)\n%_(\\327\\266\\363";
+    let declared = xml_element("variable", &[("varName", "Chart"), ("trait", "graphdata")], &[]);
+    let chart = xml_element("Chart", &[], &[graph_data(&["", "QSERQ"], &[&["QCATQ", "1"]])]);
+    let row = xml_element("v:sampleDataSet", &[("dataSetName", "Row 1")], &[chart]);
+    let set = xml_element("variableSet", &[], &[xml_element("variables", &[], &[declared]), xml_element("v:sampleDataSets", &[], &[row])]);
+    let library = variable_library_data(&xml_element("variableSets", &[], &[set])).replace("QSERQ", KO_RED).replace("QCATQ", split_gra);
+    let body = format!("{library}{}", layer(&format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0))));
+    for (encoding, csv) in [("windows-949", ",빨강\n그라,1\n"), ("windows-1252", ",»¡°\u{ad}\n±×¶ó,1\n")] {
+        let s = read_names(&body, encoding);
+        let value = s.doc.variables.dataset("Row 1").and_then(|d| d.values.get("Chart"));
+        assert_eq!(value, Some(&vectorcraft_doc::DataValue::Graph(csv.into())), "{encoding}: {:?}", s.warnings);
+        assert!(name_notes(&s).is_empty(), "{encoding}: {:?}", s.warnings);
+    }
+}
+
 /// A binding names its variable by the name read in the encoding picked.
 #[test]
 fn a_bound_variables_name_is_read_in_the_encoding_picked() {
