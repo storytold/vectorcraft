@@ -1108,6 +1108,9 @@ impl Session {
     }
 }
 
+/// The id of the tool a press began with, and the options it had then.
+type PressOptions = (String, Map<String, Value>);
+
 /// The preferences before commands that may be taken back, with what the session notes about
 /// changes of them. [`SavedPrefs::restore`] puts them back.
 pub(crate) struct SavedPrefs {
@@ -1116,7 +1119,7 @@ pub(crate) struct SavedPrefs {
     /// ([`Session::unstored_tool_options`]): commands that choose another tool or document store them.
     tool_options: Vec<(&'static str, Map<String, Value>)>,
     /// The options a dropped press puts back, and whether it stores them ([`Session::drop_tool_press`]).
-    press_options: (Option<(String, Map<String, Value>)>, bool),
+    press_options: (Option<PressOptions>, bool),
     /// The resets a frontend had not taken yet ([`Session::take_prefs_resets`]).
     resets: Vec<Option<&'static str>>,
     /// The deletions a frontend had not taken yet ([`Session::take_deleted_export_presets`]).
