@@ -620,11 +620,19 @@ impl Styles {
                 best.insert(name.to_string(), (key, value.to_string()));
             }
         };
-        let mut order = 0;
+        // The selectors of a rule share one block, which counts with the most specific of those that match.
+        let mut blocks: Vec<(&Decls, (u32, u32, u32))> = vec![];
         for r in self.index.candidates(n).into_iter().filter_map(|i| self.rules.get(i)).filter(|r| r.selector.matches(n)) {
-            for (k, v, imp) in r.decls.iter() {
+            match blocks.last_mut() {
+                Some((block, specificity)) if Rc::ptr_eq(block, &r.decls) => *specificity = r.selector.specificity.max(*specificity),
+                _ => blocks.push((&r.decls, r.selector.specificity)),
+            }
+        }
+        let mut order = 0;
+        for (block, specificity) in blocks {
+            for (k, v, imp) in counted(block.iter()) {
                 order += 1;
-                put(k, v, (*imp, false, r.selector.specificity, order));
+                put(k, v, (*imp, false, specificity, order));
             }
         }
         if let Some(st) = style(n) {

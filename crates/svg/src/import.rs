@@ -201,8 +201,8 @@ fn convolve_matrices_ok(xml: &roxmltree::Document) -> Result<(), SvgError> {
 }
 
 /// The SVG filters of SVG text `svg` ([`vectorcraft_effects::svg_filter::filters_of`]), read with
-/// the limits on depth and entities that [`import`] reads documents with: up to `room`, leaving
-/// out the names `taken` says.
+/// the limits on depth, entities, elements and styles that [`import`] reads documents with: up to
+/// `room`, leaving out the names `taken` says.
 pub(crate) fn svg_filters(svg: &str, room: usize, taken: impl Fn(&str) -> bool) -> Result<(Vec<(String, String)>, usize), SvgError> {
     let mut texts = Texts::default();
     let Source { svg, xml, .. } = Source::read(svg, &mut texts)?;

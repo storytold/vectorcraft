@@ -642,23 +642,60 @@ enum Past {
     Parts,
 }
 
-/// Most parts ([`sheet_parts`]) the style sheets of an SVG may have in all, most `;`s a `style`
-/// attribute may have, and most declarations the style sheets may have, each counted for every selector
-/// of its rule: VectorCraft's own limit. An SVG image is counted alone: what is kept for the styles of
-/// one goes before the next is read.
-const MAX_STYLE_PARTS: usize = 4_000_000;
+/// Most parts ([`sheet_parts`]) the style sheets of an SVG may have in all, most parts
+/// ([`attribute_parts`]) a `style` attribute may have, and most declarations the style sheets may have,
+/// each counted for every selector of its rule: VectorCraft's own limit. An SVG image is counted alone:
+/// what is kept for the styles of one goes before the next is read.
+pub(super) const MAX_STYLE_PARTS: usize = 4_000_000;
 
 /// The parts of style sheet `css`: a bound on the rules, selectors, pieces of a selector and
-/// declarations that reading it can keep, from the characters that start or end one. A run of white
-/// space counts as one: it parts the elements a selector names.
+/// declarations that reading it can keep, from the characters that start or end one, those in strings and
+/// comments too. A run of white space counts as one: it parts the elements a selector names.
 fn sheet_parts(css: &str) -> usize {
     let mut after_space = false;
     let starts = |c: &char| {
         let space = c.is_whitespace();
         let first = !std::mem::replace(&mut after_space, space);
-        if space { first } else { matches!(*c, ':' | ';' | ',' | '{' | '.' | '#' | '[' | '>' | '+' | '~') }
+        if space { first } else { matches!(*c, ':' | ';' | ',' | '{' | '}' | '.' | '#' | '[' | '>' | '+' | '~') }
     };
     css.chars().filter(starts).count()
+}
+
+/// The parts of a `style` attribute: what its `;`s and braces end, empty parts included, and what follows
+/// the last of them. Those in a string, a comment or a function end none. The cascade, the search for
+/// colors and `simplecss` find the end of some of these in different places (a string with a line break or
+/// a `\`, a function in a function): from one of those on, every `;` and brace counts.
+fn attribute_parts(style: &str) -> usize {
+    const ENDS: [char; 3] = [';', '{', '}'];
+    // Do all find the end of a function that holds `inside` at the first `)`? It is one string, or has none.
+    let plain = |inside: &str| {
+        let text = inside.trim();
+        let string = ['"', '\''].iter().find_map(|q| text.strip_prefix(*q)?.strip_suffix(*q).filter(|s| !s.contains([*q, '\n'])));
+        !inside.contains(['(', '\\', '{', '}']) && (string.is_some() || !inside.contains(['"', '\'']) && !inside.contains("/*"))
+    };
+    let mut count = 0usize;
+    let (mut rest, mut last) = (style, style);
+    while let Some((opener, after)) =
+        rest.find([';', '{', '}', '"', '\'', '(', '/', '\\']).and_then(|at| Some((rest.get(at..=at)?, rest.get(at + 1..)?)))
+    {
+        let past = match opener {
+            ";" | "{" | "}" => {
+                count += 1;
+                last = after;
+                Some(after)
+            }
+            "(" => after.split_once(')').filter(|(inside, _)| plain(inside)).map(|(_, after)| after),
+            "/" => match after.strip_prefix('*') {
+                Some(comment) => comment.split_once("*/").map(|(_, after)| after),
+                None => Some(after),
+            },
+            "\\" => None,
+            quote => after.split_once(quote).filter(|(string, _)| !string.contains(['\\', '\n'])).map(|(_, after)| after),
+        };
+        let Some(past) = past else { return count + after.matches(ENDS).count() + 1 };
+        rest = past;
+    }
+    count + usize::from(!last.trim().is_empty())
 }
 
 /// A brace that usvg's style sheets may read as part of a string, a comment or a function.
@@ -794,10 +831,15 @@ fn sheet_copies(css: &str) -> usize {
     }
 }
 
+/// Refuses `xml` when its styles have more than [`MAX_STYLE_PARTS`] parts, as [`check`] does first.
+pub(super) fn check_parts(xml: &roxmltree::Document) -> Result<(), SvgError> {
+    if has_too_many_parts(xml, MAX_STYLE_PARTS) { Err(SvgError::TooManyStyles(MAX_STYLE_PARTS)) } else { Ok(()) }
+}
+
 /// Do the style sheets of `xml` have more than `most` [`sheet_parts`] or [`sheet_copies`] in all, or one
-/// of its `style` attributes more than `most` `;`s? It counts characters and keeps nothing for them, so
-/// that it can run before anything reads the styles. The parts of the XML comments in a `<style>` count
-/// too: the colors are looked for in them ([`colors`](super::colors)).
+/// of its `style` attributes more than `most` [`attribute_parts`]? It counts and keeps nothing for what
+/// it counts, so that it can run before anything reads the styles. The parts of the XML comments in a
+/// `<style>` count too: the colors are looked for in them ([`colors`](super::colors)).
 fn has_too_many_parts(xml: &roxmltree::Document, most: usize) -> bool {
     let (mut parts, mut copies) = (0usize, 0usize);
     xml.descendants().filter(XNode::is_element).any(|n| {
@@ -810,7 +852,7 @@ fn has_too_many_parts(xml: &roxmltree::Document, most: usize) -> bool {
             let of_all = second.map_or(0, |second| sheet_copies(&[first, second].into_iter().chain(texts).collect::<String>()));
             copies = copies.saturating_add(sheet_copies(first).max(of_all));
         }
-        let past = |style: &str| style.len() > most && style.bytes().filter(|b| *b == b';').count() > most;
+        let past = |style: &str| style.len() > most && attribute_parts(style) > most;
         parts.max(copies) > most || n.attributes().any(|a| a.name() == "style" && past(a.value()))
     })
 }
@@ -1055,21 +1097,46 @@ mod tests {
         assert_eq!(cost(&first).0, 1 + 3 + 1 + 1 + 2 + 4);
     }
 
-    /// The parts of all style sheets count together, those in XML comments too, and the `;`s of each
-    /// `style` attribute alone.
+    /// The parts of all style sheets count together, those in XML comments too, and the declarations of
+    /// each `style` attribute alone, whether or not a `;` ends the last. A `;` in a value ends none.
     #[test]
     fn style_parts_count_up_to_the_limit() {
-        assert_eq!(sheet_parts("a,b{fill:red;stroke:blue}"), 5);
-        assert_eq!(sheet_parts("a b.c#d[e]  >\n f+g~h{}"), 10);
+        assert_eq!(sheet_parts("a,b{fill:red;stroke:blue}"), 6);
+        assert_eq!(sheet_parts("a b.c#d[e]  >\n f+g~h{}"), 11);
         let fits = |body: &str, most: usize| {
             let text = svg(body);
             !has_too_many_parts(&roxmltree::Document::parse(&text).unwrap(), most)
         };
         let sheets = "<style>a{b:c}</style><style>d{e:f}<!--g{h:i}--></style>";
-        assert!(fits(sheets, 6) && !fits(sheets, 5));
-        let attributes = "<rect style='a:b;c:d;'/><rect style='e:f;g:h;i:j'/>";
-        assert!(fits(attributes, 2) && !fits(attributes, 1));
-        // 14 parts, and 1 + 4 × 4 copies in what the import's edits read as one sheet.
+        assert!(fits(sheets, 9) && !fits(sheets, 8));
+        for (attributes, parts) in [
+            ("<rect style='a:b;c:d; '/><rect style='e:f;g:h'/>", 2),
+            ("<rect style='a:b;c:d;'/><rect style='e:f;g:h;i:j'/>", 3),
+            ("<rect style='a:b;;;c:d;'/>", 4),
+            (r#"<rect style='font-family:"a;b;c;d";fill:url(e;f;g)/*;;;*/'/>"#, 2),
+        ] {
+            assert!(fits(attributes, parts) && !fits(attributes, parts - 1), "{attributes}");
+        }
+        // Where one reader of a `style` finds an end and another doesn't, all count.
+        for (style, parts) in [
+            ("", 0),
+            ("a:b{c:d}", 2),
+            ("{{{{", 4),
+            ("a:'b;c'/d;e:f", 2),
+            ("a:url(\"b;c'd\");e:url( 'f;g' )", 2),
+            ("a:'\n;;;;", 5),
+            ("a:b(();c:d;e:f", 3),
+            ("a:b(');c:d;e:f", 3),
+            ("a:url('b;)c');d:e", 3),
+            ("a:'b\\';c:d;'", 3),
+            ("a:b\\';c:d;e:f", 3),
+            ("a:b(/*);c:d;e:f", 3),
+            ("a:/*;b", 2),
+        ] {
+            assert_eq!(attribute_parts(style), parts, "{style}");
+            assert!(css::parse_decls(style).len().max(simplecss::DeclarationTokenizer::from(style).count()) <= parts, "{style}");
+        }
+        // 16 parts, and 1 + 4 × 4 copies in what the import's edits read as one sheet.
         let split = "<style>a{b:c}<!-- -->d,e,f,g{h:i;h:i;h:i;h:i}</style>";
         assert!(fits(split, 17) && !fits(split, 16));
     }
