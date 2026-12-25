@@ -2334,10 +2334,11 @@ fn type_unpainted(d: &Document, id: NodeId) -> bool {
 
 /// Whether the clipping paths around type `n` of `d` hide all it paints ([`OutlineOutput::misses`]). In a
 /// group or layer with a fill or stroke of its own it counts as shown: a stroke there can reach into
-/// the clip from the shapes of the type.
+/// the clip from the shapes of the type. The type is measured only when a group or layer around it clips.
 fn clipped_away(d: &Document, n: &Node) -> bool {
-    let paints = |id: &NodeId| *id != n.id && d.node(*id).is_some_and(|n| n.appearance.paints_members());
-    !d.ancestry(n.id).unwrap_or_default().iter().any(paints) && OutlineOutput::new(None::<&[Rect]>, d, n.id).misses(d, n)
+    let ancestry = d.ancestry(n.id).unwrap_or_default();
+    let around = || ancestry.iter().filter(|id| **id != n.id).filter_map(|id| d.node(*id));
+    around().any(Node::clips) && !around().any(|a| a.appearance.paints_members()) && OutlineOutput::new(None::<&[Rect]>, d, n.id).misses(d, n)
 }
 
 /// Whether object `id` of `d`, or a group or layer around it, is at 0% opacity and removes no art below
