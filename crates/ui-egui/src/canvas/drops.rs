@@ -624,8 +624,7 @@ fn selected_mesh_drop(app: &VectorcraftApp, p: Point, zoom: f64) -> Option<(Node
     if !st.selection.contains(leaf) || !st.doc.editable()(leaf) {
         return None;
     }
-    let Some(vectorcraft_doc::NodeKind::Mesh(m)) = st.doc.node(leaf).map(|n| &n.kind) else { return None };
-    Some((leaf, vectorcraft_tools::meshedit::color_points(m, p, tol)?))
+    Some((leaf, vectorcraft_tools::meshedit::color_points(&st.doc, leaf, p, tol)?))
 }
 
 #[cfg(test)]

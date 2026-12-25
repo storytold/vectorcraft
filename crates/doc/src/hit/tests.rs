@@ -1109,7 +1109,7 @@ fn live_objects_are_hit_where_their_own_effect_draws_them() {
         let id = live.id;
         d.insert(Some(l), 0, live).unwrap();
         let (drawn, own) = (Point::new(125.0, 25.0), Point::new(25.0, 25.0));
-        let at = |d: &Document, p, opt| hit_test(d, p, opt).and_then(|h| h.top_object(None));
+        let at = |d: &Document, p, opt| hit_test(d, p, opt).map(|h| h.top_object(None));
         // Across the top edge of the art, drawn and at its own place.
         let (drawn_edge, own_edge) = (Rect::new(120.0, -5.0, 130.0, 5.0), Rect::new(20.0, -5.0, 30.0, 5.0));
         let opt = HitOptions::default();

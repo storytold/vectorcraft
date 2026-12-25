@@ -55,7 +55,8 @@ fn mesh_top(cx: &ToolContext, p: Point) -> Option<(NodeId, NodeId)> {
 }
 
 /// Do effects of its own draw mesh or envelope `id` at `p`, off its grid? A click there has no place on
-/// the grid for a line, so the Mesh tool selects the object, which shows the grid.
+/// the grid for a line, so the Mesh tool selects the object (with Shift, adds it to the selection),
+/// which shows the grid.
 fn drawn_off_grid(cx: &ToolContext, id: NodeId, p: Point) -> bool {
     cx.doc.node(id).is_some_and(may_have_grid) && hits_without_own_effects(cx.doc, id, p, cx.hit_options()) == Some(false)
 }
@@ -525,8 +526,11 @@ impl Tool for MeshTool {
                 self.edit.unfocus();
                 let Some((top, leaf)) = mesh_top(cx, p) else { return vec![] };
                 if drawn_off_grid(cx, leaf, p) {
-                    let shown = cx.selection.contains(leaf);
-                    return if shown { vec![] } else { vec![Action::Exec("select.set".into(), json!({"ids": [leaf.0]}))] };
+                    if cx.selection.contains(leaf) {
+                        return vec![];
+                    }
+                    let select = if ev.mods.shift { "select.add" } else { "select.set" };
+                    return vec![Action::Exec(select.into(), json!({"ids": [leaf.0]}))];
                 }
                 // A click that hits an edge from just outside adds the lines at the edge.
                 let tol = cx.hit_options().tol;

@@ -193,9 +193,13 @@ pub fn part_points(m: &GradientMesh, p: Point, point_tol: f64, line_tol: f64) ->
     Some(vec![m.idx(r, c), m.idx(r, c + 1), m.idx(r + 1, c), m.idx(r + 1, c + 1)])
 }
 
-/// The points of gradient mesh `m` that a color dropped at `p`, or an Eyedropper click there,
-/// recolors: the point within `point_tol`, else the four points around the patch under `p`.
-pub fn color_points(m: &GradientMesh, p: Point, point_tol: f64) -> Option<Vec<usize>> {
+/// The points of gradient mesh `id` of `doc` that a color dropped at `p`, or an Eyedropper click
+/// there, recolors: the point within `point_tol`, else the four points around the patch under `p`. A
+/// mesh that a blend moves as its key is taken where the blend draws it ([`drawn_transform`]). `None`
+/// for objects other than gradient meshes.
+pub fn color_points(doc: &Document, id: NodeId, p: Point, point_tol: f64) -> Option<Vec<usize>> {
+    let NodeKind::Mesh(m) = &doc.node(id)?.kind else { return None };
+    let p = drawn_transform(doc, id).inverse() * p;
     if let Some(i) = m.point_near(p, point_tol) {
         return Some(vec![i]);
     }
@@ -1230,6 +1234,18 @@ mod tests {
             let selects = vec![Action::Exec("select.set".into(), json!({"ids": [id.0]}))];
             assert_eq!(crate::create("mesh").pointer(&cx(&d, &none, &p), &drawn), selects, "{kind}: where it is drawn");
             assert!(crate::create("mesh").pointer(&cx(&d, &s, &p), &drawn).is_empty(), "{kind}: selected, where it is drawn");
+            // With Shift the click keeps what is selected and adds it.
+            let other = d.alloc_id();
+            let (layer, square) = (d.layers[0].id, craft_geom::shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)));
+            d.insert(Some(layer), 0, Node::path(other, square, vectorcraft_doc::Appearance::default_art())).unwrap();
+            let mut beside = Selection::default();
+            beside.set([other]);
+            let adds = vec![Action::Exec("select.add".into(), json!({"ids": [id.0]}))];
+            assert_eq!(
+                crate::create("mesh").pointer(&cx(&d, &beside, &p), &shift(PointerKind::Down, 325.0, 125.0)),
+                adds,
+                "{kind}: Shift-click where it is drawn"
+            );
             // On a layer whose Preview is off the canvas draws no effects, and no fill takes the press.
             let mut outlined = d.clone();
             let layer = outlined.layers[0].id;

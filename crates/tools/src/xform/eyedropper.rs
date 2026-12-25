@@ -1173,8 +1173,7 @@ fn selected_mesh_points(cx: &ToolContext, p: Point) -> Option<(NodeId, Vec<usize
     if !cx.selection.contains(leaf) || !cx.doc.editable()(leaf) {
         return None;
     }
-    let Some(NodeKind::Mesh(m)) = cx.doc.node(leaf).map(|n| &n.kind) else { return None };
-    Some((leaf, crate::meshedit::color_points(m, p, tol)?))
+    Some((leaf, crate::meshedit::color_points(cx.doc, leaf, p, tol)?))
 }
 
 impl Tool for EyedropperTool {
@@ -4266,6 +4265,27 @@ mod tests {
         let mut s = Selection::default();
         s.set([id]);
         let a = EyedropperTool::default().pointer(&cx(&d, &s, &p), &PointerEvent::new(PointerKind::Down, 125.0, 125.0));
+        assert!(
+            matches!(&a[..], [Action::Exec(cmd, v)] if cmd == "object.mesh.setPointColor" && v["id"] == json!(id.0) && v["points"] == json!([0, 1, 3, 4])),
+            "{a:?}"
+        );
+    }
+
+    /// A selected mesh that is the key of a blend, which draws it a quarter turn from where it is
+    /// stored, takes the fill color at the patch drawn under the click.
+    #[test]
+    fn a_click_on_a_turned_blend_key_recolors_the_patch_drawn_there() {
+        use vectorcraft_doc::{Document, GradientMesh};
+        let mut d = Document::new(500.0, 500.0);
+        let id = d.alloc_id();
+        let mesh = GradientMesh::from_surface(2, 2, &|u, v| Point::new(40.0 + 120.0 * u, 60.0 + 80.0 * v), &|_, _| Color::WHITE);
+        // The middle of the first patch, drawn at (120, 70), where the second patch is stored.
+        let at = add_turned_blend_key(&mut d, Node::new(id, NodeKind::Mesh(mesh))) * Point::new(70.0, 80.0);
+        let mut p = paint();
+        p.fill = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+        let mut s = Selection::default();
+        s.set([id]);
+        let a = EyedropperTool::default().pointer(&cx(&d, &s, &p), &PointerEvent::new(PointerKind::Down, at.x, at.y));
         assert!(
             matches!(&a[..], [Action::Exec(cmd, v)] if cmd == "object.mesh.setPointColor" && v["id"] == json!(id.0) && v["points"] == json!([0, 1, 3, 4])),
             "{a:?}"
