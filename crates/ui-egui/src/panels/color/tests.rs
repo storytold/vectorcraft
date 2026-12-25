@@ -1173,7 +1173,8 @@ fn a_shift_click_on_the_spectrum_picks_the_mode_after_the_shown_one() {
         assert_eq!(shown_mode(&panel.app()), Some(next));
         assert_eq!(panel.app().ui.color_panel.mode, next);
     }
-    assert_eq!((crate::panels::current_paints(&panel.app()), undo_len(&panel.app())), (paints, undo), "and edits nothing");
+    let app = panel.app();
+    assert_eq!((crate::panels::current_paints(&app), undo_len(&app)), (paints, undo), "and edits nothing");
 }
 
 /// The picked mode lasts while the selection stays, also when what is selected is selected again, and ends once a

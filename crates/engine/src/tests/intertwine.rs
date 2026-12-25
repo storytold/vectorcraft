@@ -4,6 +4,7 @@
 //! and in the SVG and PDF output.
 
 use serde_json::{Value, json};
+use vectorcraft_doc::{Appearance, Node};
 use vectorcraft_render::Rendered;
 
 use super::previewbounds::{steady_live_inputs, with_steady_reads};
@@ -421,6 +422,268 @@ fn the_arranged_areas_move_with_the_group() {
     s.execute("object.move", &json!({"dx": 0, "dy": 10})).unwrap();
     let r = render(&s);
     assert!(red(&r, 50, 40) && blue(&r, 50, 80));
+}
+
+/// An Intertwine group of a red rectangle, (10, 10) to (40, 30), and a blue one, (25, 15) to
+/// (60, 40), with the red one raised over the blue one where they overlap; `more` is a further
+/// member.
+fn woven(more: Option<Node>) -> Node {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_doc::color::{Color, Paint};
+
+    let rect = |id, r: Rect, color| Node::path(NodeId(id), shapes::rectangle(r), Appearance::basic(Paint::solid(color), Paint::None, 0.0));
+    let mut back = rect(101, Rect::new(10.0, 10.0, 40.0, 30.0), Color::rgb(1.0, 0.0, 0.0));
+    back.extras_mut().intertwine = Some(Box::new(shapes::rectangle(Rect::new(25.0, 15.0, 40.0, 30.0))));
+    let front = rect(102, Rect::new(25.0, 15.0, 60.0, 40.0), Color::rgb(0.0, 0.0, 1.0));
+    let children = [back, front].into_iter().chain(more).map(Arc::new).collect();
+    Node::new(NodeId(100), NodeKind::Intertwine { children })
+}
+
+/// `n` with the effects `list`.
+fn with_effects(mut n: Node, list: &[(&str, Value)]) -> Node {
+    n.appearance.effects.extend(list.iter().map(|(id, params)| vectorcraft_render::effects::new_effect(id, params).unwrap()));
+    n
+}
+
+/// A 100 pt document of `n` alone, with `art` as its symbol "Woven", as the canvas draws it.
+fn drawn_alone(n: Node, art: &Node) -> Rendered {
+    let mut d = Document::new(100.0, 100.0);
+    d.raise_next_id(1000);
+    d.symbols.push(vectorcraft_doc::Symbol { name: "Woven".into(), art: Arc::new(art.clone()), dynamic: false });
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, n).unwrap();
+    vectorcraft_render::Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &Default::default())
+}
+
+/// The largest difference between two drawings in one channel of one pixel.
+fn apart(a: &Rendered, b: &Rendered) -> u8 {
+    assert_eq!(a.pixels.len(), b.pixels.len());
+    a.pixels.iter().zip(&b.pixels).map(|(a, b)| a.abs_diff(*b)).max().unwrap()
+}
+
+/// The canvas draws an Intertwine group with effects of its own as it draws the plain group of its
+/// art with the same effects, raised part included: geometry effects, a raster effect, and a
+/// geometry effect before a 3D effect that builds a solid and before one that a missing image in
+/// the group keeps from building.
+#[test]
+fn the_canvas_draws_the_groups_own_effects_as_on_its_expanded_art() {
+    let down = || ("distort.transform", json!({"moveV": 40}));
+    let image = vectorcraft_doc::ImageObject {
+        key: "missing".into(),
+        width: 10,
+        height: 10,
+        xf: Affine::IDENTITY,
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let image = || Node::new(NodeId(103), NodeKind::Image(Box::new(image.clone())));
+    let extrude = || ("threeD.extrude", json!({}));
+    let cases = [
+        ("Transform", woven(None), vec![down()]),
+        ("Transform with a copy", woven(None), vec![("distort.transform", json!({"moveV": 40, "copies": 1}))]),
+        ("Roughen", woven(None), vec![("distort.roughen", json!({"size": 6, "relative": false}))]),
+        ("Offset Path", woven(None), vec![("path.offsetPath", json!({"offset": 5}))]),
+        ("Drop Shadow", woven(None), vec![("stylize.dropShadow", json!({"x": 8, "y": 8, "blur": 0}))]),
+        ("Transform, then a solid", woven(None), vec![down(), extrude()]),
+        ("Transform, then no solid", woven(Some(image())), vec![down(), extrude()]),
+    ];
+    for (what, plain, effects) in cases {
+        let expanded = vectorcraft_render::effects::expanded_live_group(None, &plain);
+        assert!(matches!(expanded.kind, NodeKind::Group { .. }), "{what}");
+        let live = drawn_alone(with_effects(plain.clone(), &effects), &plain);
+        let group = drawn_alone(with_effects(expanded, &effects), &plain);
+        let rest = effects.get(1..).unwrap_or_default();
+        assert!(apart(&live, &drawn_alone(with_effects(plain.clone(), rest), &plain)) > 100, "{what} shows");
+        assert!(apart(&live, &group) <= 1, "{what}: {} from the expanded group", apart(&live, &group));
+        if matches!(what, "Transform" | "Transform, then no solid") {
+            assert!(red(&live, 30, 60) && blue(&live, 50, 75), "{what} moves the woven art");
+            assert_eq!(live.pixel(30, 20)[3], 0, "{what} leaves nothing at its own place");
+        }
+    }
+}
+
+/// Inside a group, a repeat, a blend, a symbol and an envelope, an Intertwine group's own Transform
+/// moves its art once, 40 pt down, as it moves the plain group of that art.
+#[test]
+fn a_container_draws_the_groups_own_effect_once() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, EnvelopeKind, RepeatKind, RepeatSpec};
+
+    type Case<'a> = (&'a str, &'a dyn Fn(&Node) -> NodeKind);
+
+    let down = [("distort.transform", json!({"moveV": 40}))];
+    let live = with_effects(woven(None), &down);
+    let plain = with_effects(vectorcraft_render::effects::expanded_live_group(None, &woven(None)), &down);
+    let grid = |n: &Node| {
+        let mut spec = RepeatSpec::grid(vec![Arc::new(n.clone())], 0.0, 0.0);
+        let RepeatKind::Grid { rows, cols, .. } = &mut spec.kind else { panic!("a grid") };
+        (*rows, *cols) = (1, 1);
+        NodeKind::Repeat(spec)
+    };
+    let blend = |n: &Node| {
+        // Far away, so that the step and this end are outside the drawing.
+        let dot = Node::path(NodeId(110), craft_geom::shapes::rectangle(craft_geom::Rect::new(900.0, 0.0, 905.0, 5.0)), Appearance::default_art());
+        NodeKind::Blend {
+            children: vec![Arc::new(n.clone()), Arc::new(dot)],
+            spec: Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() }),
+        }
+    };
+    let envelope = |n: &Node| NodeKind::Envelope {
+        content: vec![Arc::new(n.clone())],
+        kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+        frame: Box::new(Affine::IDENTITY),
+        options: Default::default(),
+        fidelity: 50.0,
+        editing: false,
+    };
+    let cases: [Case; 4] = [
+        ("group", &|n| NodeKind::Group { children: vec![Arc::new(n.clone())], clip: false }),
+        ("repeat", &grid),
+        ("blend", &blend),
+        ("symbol", &|_| NodeKind::SymbolInstance { symbol: "Woven".into(), xf: Affine::IDENTITY }),
+    ];
+    // The container's own Transform moves the art 30 pt to the right on top of that.
+    let right = [("distort.transform", json!({"moveH": 30}))];
+    for (what, kind) in cases {
+        let of = |n: &Node, own: &[(&str, Value)]| drawn_alone(with_effects(Node::new(NodeId(200), kind(n)), own), n);
+        let (a, moved) = (of(&live, &[]), of(&live, &right));
+        let off = (apart(&a, &of(&plain, &[])), apart(&moved, &of(&plain, &right)));
+        assert!(off.0 <= 1 && off.1 <= 1, "in a {what}: {off:?} from the expanded group");
+        assert!(red(&a, 30, 60) && blue(&a, 50, 75), "in a {what}, the art is 40 pt lower");
+        assert_eq!(a.pixel(12, 12)[3], 0, "in a {what}, nothing stays at its own place");
+        assert!(red(&moved, 60, 60) && blue(&moved, 80, 75), "in a {what} that moves its art too");
+    }
+    // An envelope bends the art out of the places checked above.
+    let bent = |n: &Node, own: &[(&str, Value)]| drawn_alone(with_effects(Node::new(NodeId(200), envelope(n)), own), n);
+    let unmoved = woven(None);
+    for own in [&right[..0], &right[..]] {
+        let art = bent(&live, own);
+        let off = apart(&art, &bent(&plain, own));
+        assert!(off <= 1, "in an envelope with {} effects: {off} from the expanded group", own.len());
+        assert!(apart(&art, &bent(&unmoved, own)) > 100, "in an envelope with {} effects, the group's effect draws", own.len());
+    }
+}
+
+/// A click and the preview bounds follow the art that the group's own effect moves, the raised part
+/// included, and Outline mode keeps the objects' own places.
+#[test]
+fn a_click_and_the_preview_bounds_follow_the_groups_own_effect() {
+    let mut s = session();
+    let (g, a, b) = intertwined(&mut s);
+    arrange(&mut s, json!({"at": [50, 30]}));
+    select(&mut s, &[g]);
+    s.execute("effect.apply", &json!({"effect": "distort.transform", "item": null, "params": {"moveV": 20}})).unwrap();
+    let r = render(&s);
+    assert!(red(&r, 50, 50) && blue(&r, 50, 90), "the woven rings are 20 pt lower");
+    assert_eq!(hit(&s, 50.0, 50.0), Some(a), "A is on top in the raised part");
+    assert_eq!(hit(&s, 50.0, 90.0), Some(b), "B is on top elsewhere");
+    assert_eq!(hit(&s, 35.0, 25.0), None, "where A is without the effect");
+    let doc = &s.doc().unwrap().doc;
+    let outline = vectorcraft_doc::hit::HitOptions { outline: true, ..Default::default() };
+    let at = |y| vectorcraft_doc::hit::hit_test(doc, craft_geom::Point::new(35.0, y), outline).map(|h| h.leaf);
+    assert_eq!((at(25.0), at(95.0)), (Some(a), None), "Outline mode");
+    let node = doc.node(g).unwrap();
+    let symbols = doc.symbol_boxes();
+    let (own, drawn) = (node.visual_bounds().unwrap(), vectorcraft_render::effects::preview::visual_bounds(&symbols, node).unwrap());
+    assert!((drawn.y0 - own.y0 - 20.0).abs() < 0.01 && (drawn.y1 - own.y1 - 20.0).abs() < 0.01, "{own:?} {drawn:?}");
+}
+
+/// A Transform turns the group around the middle of the box that holds its art and the shadow listed
+/// before the Transform, here (50, 60), and a click takes the object on top in the turned art.
+#[test]
+fn a_click_follows_a_turn_around_the_art_and_its_shadow() {
+    let mut s = session();
+    let (g, a, b) = intertwined(&mut s);
+    arrange(&mut s, json!({"at": [50, 30]}));
+    for (effect, params) in [("stylize.dropShadow", json!({"x": 0, "y": 20, "blur": 0})), ("distort.transform", json!({"rotate": 180}))] {
+        select(&mut s, &[g]);
+        s.execute("effect.apply", &json!({"effect": effect, "item": null, "params": params})).unwrap();
+    }
+    let r = render(&s);
+    assert!(red(&r, 50, 90) && blue(&r, 50, 50), "the rings are turned around y 60");
+    assert_eq!(hit(&s, 50.0, 90.0), Some(a), "A is on top in the raised part");
+    assert_eq!(hit(&s, 50.0, 50.0), Some(b), "B is on top elsewhere");
+}
+
+/// Use Preview Bounds measures the shadows of an Intertwine group that its own Transform moves where
+/// they are drawn, as on the plain group of its art: a Drop Shadow of the group and one of an object
+/// in it. With a 3D effect, the shadow of the group falls from the box it is measured by without one.
+#[test]
+fn the_preview_bounds_hold_the_shadows_of_the_moved_art() {
+    use craft_geom::{Rect, Vec2};
+
+    let measured = |n: Node| {
+        let mut d = Document::new(100.0, 100.0);
+        d.raise_next_id(1000);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, n).unwrap();
+        vectorcraft_render::effects::preview::bounds_of(&d, &[NodeId(100)], true).unwrap()
+    };
+    let near = |a: Rect, b: Rect| [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().map(|d| d.abs()).fold(0.0, f64::max) < 0.01;
+    let down = || ("distort.transform", json!({"moveV": 40}));
+    let shadow = |x: i32, y: i32| ("stylize.dropShadow", json!({"x": x, "y": y, "blur": 0}));
+    let mut shaded = woven(None);
+    let front = Arc::make_mut(&mut shaded.children_mut().unwrap()[1]);
+    *front = with_effects(front.clone(), &[shadow(8, 30)]);
+    // The art is drawn from (10, 50) to (60, 80).
+    let cases = [
+        ("the group's shadow", woven(None), vec![down(), shadow(8, 8)], Rect::new(10.0, 50.0, 68.0, 88.0)),
+        ("an object's shadow", shaded, vec![down()], Rect::new(10.0, 50.0, 68.0, 110.0)),
+    ];
+    for (what, plain, effects, want) in cases {
+        let expanded = vectorcraft_render::effects::expanded_live_group(None, &plain);
+        let (live, group) = (measured(with_effects(plain, &effects)), measured(with_effects(expanded, &effects)));
+        assert!(near(live, want), "{what}: {live:?}, not {want:?}");
+        assert!(near(live, group), "{what}: {live:?}, and {group:?} for the expanded group");
+    }
+    let solid = with_effects(woven(None), &[down(), ("threeD.extrude", json!({}))]);
+    let flat = measured(solid.clone());
+    let (live, want) = (measured(with_effects(solid, &[shadow(8, 8)])), flat.union(flat + Vec2::new(8.0, 8.0)));
+    assert!(near(live, want), "a 3D effect: {live:?}, not {want:?}");
+}
+
+/// With a raster effect on the group and a geometry effect on one of its objects, a click still
+/// takes the object that is on top where it is made.
+#[test]
+fn a_click_keeps_the_woven_order_under_effects_of_the_group_and_a_member() {
+    let mut s = session();
+    let (g, a, b) = intertwined(&mut s);
+    arrange(&mut s, json!({"at": [50, 30]}));
+    for (id, effect, params) in [(g, "stylize.dropShadow", json!({"x": 0, "y": 0})), (a, "distort.transform", json!({"moveV": 1}))] {
+        select(&mut s, &[id]);
+        s.execute("effect.apply", &json!({"effect": effect, "item": null, "params": params})).unwrap();
+    }
+    let r = render(&s);
+    assert!(red(&r, 50, 30) && blue(&r, 50, 70));
+    assert_eq!((hit(&s, 50.0, 30.0), hit(&s, 50.0, 70.0)), (Some(a), Some(b)));
+}
+
+/// Object › Expand with an effect of the group's own leaves the drawing as it was, in one undo
+/// step that brings back the live group with its effect.
+#[test]
+fn expand_keeps_the_drawing_of_the_groups_own_effect() {
+    for effect in [("distort.transform", json!({"moveV": 20})), ("distort.roughen", json!({"size": 4, "relative": false}))] {
+        let mut s = session();
+        let (g, ..) = intertwined(&mut s);
+        arrange(&mut s, json!({"at": [50, 30]}));
+        select(&mut s, &[g]);
+        let plain = render(&s);
+        s.execute("effect.apply", &json!({"effect": effect.0, "item": null, "params": effect.1})).unwrap();
+        let before = render(&s);
+        assert!(apart(&plain, &before) > 100, "{} draws", effect.0);
+        let (layers, undo) = (s.doc().unwrap().doc.layers.clone(), s.doc().unwrap().history.undo.len());
+        s.execute("object.expand", &json!({"fill": false, "stroke": false})).unwrap();
+        let after = render(&s);
+        assert!(apart(&before, &after) <= 1, "{}: {}", effect.0, apart(&before, &after));
+        let mut live = 0;
+        s.doc().unwrap().doc.node(g).unwrap().walk(&mut |n| {
+            live += usize::from(matches!(n.kind, NodeKind::Intertwine { .. }) || !n.appearance.effects.is_empty());
+        });
+        assert_eq!(live, 0, "{}: nothing live is left", effect.0);
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "one undo step");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(s.doc().unwrap().doc.layers == layers, "{}: Undo brings back the live group", effect.0);
+    }
 }
 
 #[test]
@@ -1081,6 +1344,67 @@ fn layer_move_keeps_a_lone_members_group_with_its_own_opacity() {
     s.execute("edit.undo", &json!({})).unwrap();
     assert!(matches!(s.doc().unwrap().doc.node(g).unwrap().kind, NodeKind::Intertwine { .. }));
     assert_eq!(kids(&s, g), [a, b]);
+}
+
+/// A member path that `text.createInPath` turns into type in a layer leaves its Intertwine group, and
+/// the group left with one member is taken apart, as when the path is moved out.
+#[test]
+fn type_made_in_a_layer_from_a_member_path_cleans_up_membership() {
+    let mut s = session();
+    let (g, a, b) = intertwined(&mut s);
+    arrange(&mut s, json!({"at": [50, 30]}));
+    let layer = parent(&s, g).unwrap();
+    let params = json!({"path": b.0, "mode": "onPath", "text": "a", "parent": layer.0});
+    let made = id_of(&s.execute("text.createInPath", &params).unwrap());
+    assert!(s.doc().unwrap().doc.node(g).is_none());
+    assert_eq!(kids(&s, layer), [a, made]);
+    assert!(!has_areas(&s, a));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(kids(&s, g), [a, b]);
+}
+
+/// A file's art goes into an Intertwine group only when the group takes what it holds, placed in a
+/// member's group or, with `replace`, in a member's place.
+#[test]
+fn a_placed_file_that_holds_a_repeat_is_refused_in_an_intertwine_group() {
+    let dir = Folder::new("intertwine-repeat");
+    // One file holds a rectangle, the other a Repeat of one.
+    let mut o = session();
+    let tile = id_of(&o.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 5, "height": 5})).unwrap());
+    let (plain, repeat) = (dir.file("plain.vectorcraft"), dir.file("repeat.vectorcraft"));
+    write(&plain, &vectorcraft_format::save_file(&o.doc().unwrap().doc));
+    o.execute("object.repeat.grid", &json!({"ids": [tile.0], "rows": 2, "cols": 2})).unwrap();
+    write(&repeat, &vectorcraft_format::save_file(&o.doc().unwrap().doc));
+
+    let mut s = session();
+    let (a, b) = rings(&mut s);
+    let p = id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 5, "height": 5})).unwrap());
+    select(&mut s, &[p]);
+    let pg = id_of(&s.execute("object.group", &json!({})).unwrap());
+    select(&mut s, &[a, b, pg]);
+    let g = id_of(&s.execute("object.intertwine.make", &json!({})).unwrap());
+    let refused = |s: &mut Session, command: &str, params: Value| {
+        let (before, undo) = (s.doc().unwrap().doc.clone(), undo_len(s));
+        let err = s.execute(command, &params).unwrap_err();
+        assert!(err.to_string().contains("a Repeat can't be intertwined"), "{command} {params}: {err}");
+        assert!(s.doc().unwrap().doc == before, "{command} {params}: the document is as it was");
+        assert_eq!(undo_len(s), undo, "{command} {params}: no undo step");
+    };
+    refused(&mut s, "file.place", json!({"path": repeat, "link": false, "parent": pg.0}));
+    select(&mut s, &[b]);
+    refused(&mut s, "file.place", json!({"path": repeat, "link": false, "replace": true}));
+
+    // A linked document is one object, and the group takes it. It takes a copy of the plain file too.
+    let place = |s: &mut Session, params: Value| NodeId(s.execute("file.place", &params).unwrap()["ids"][0].as_u64().unwrap());
+    let linked = place(&mut s, json!({"path": repeat, "parent": pg.0}));
+    let copy = place(&mut s, json!({"path": plain, "link": false, "parent": pg.0}));
+    assert_eq!(kids(&s, pg), [p, linked, copy]);
+    select(&mut s, &[b]);
+    let new = place(&mut s, json!({"path": plain, "link": false, "replace": true}));
+    assert_eq!(kids(&s, g), [a, new, pg]);
+    // Outside the group, the Repeat goes in too.
+    let layer = parent(&s, g).unwrap();
+    place(&mut s, json!({"path": repeat, "link": false, "parent": layer.0}));
 }
 
 #[test]

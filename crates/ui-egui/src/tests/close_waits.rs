@@ -351,7 +351,9 @@ fn the_quit_prompt_names_the_font_once_the_file_is_written() {
     assert!(matches!(app.close_decision(), CloseDecision::Hold));
     app.now_override = Some(2.0 * export_progress::DELAY);
     frame(&mut app);
-    assert!(prompt_message(&app).contains("a.vectorcraft"), "{}", prompt_message(&app));
+    // The document has its new file's name once the file is written.
+    let title = app.session.active().unwrap().title();
+    assert!(prompt_message(&app).contains(&title), "{title:?} in {}", prompt_message(&app));
     gate.open();
     background::wait_until(&mut app, |_| false);
     frame(&mut app);
