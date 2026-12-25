@@ -17,7 +17,7 @@
 ## Current workspace requirements (2026-12-22)
 
 The workspace manifest specifies Rust 1.100 and edition 2024.
-[`rust-toolchain.toml`](../rust-toolchain.toml) selects Rust 1.100.0
+[`rust-toolchain.toml`](../rust-toolchain.toml) selects Rust 1.101.0
 with rustfmt, Clippy and the WebAssembly target.
 [`Cargo.toml`](../Cargo.toml) declares egui and eframe 0.37 and the
 shared library and UI dependency revisions. The committed
@@ -527,7 +527,7 @@ The rule does not report a test that expects a count of the tag to equal another
 
 Most commands refuse a parameter that their params text does not list. The commands in `UNCHECKED` of `crates/engine/src/cmd/params.rs`, and the ones whose text refers to one of those with a `…` entry, skip that check: they ignore a key that their code does not read, and can still read or refuse one that the text leaves out, as `swatch.edit` refuses `swatch` beside `paint`. `s.execute("paint.setStroke", &json!({"color": "#000000", "width": 6})).unwrap()` keeps the stroke's weight, so a test that needs a wide stroke runs with a 1 pt one. The lint also fails on a hit of `unlisted-param`, which reports each such key. Use the command that takes the parameter (`stroke.set` with `weight`) or the name the text gives it (`blend`, not `blendMode`). When the command reads the parameter, add it to the params object at the start of the text.
 
-The rule reads the text the way the engine does, and the keys written in the `json!` of an `execute` or a `preview` that has to succeed: one followed by `unwrap()`, `expect(…)`, `?` or an `unwrap_or_else` that panics. When a function gives the error to its caller, the rule follows the calls to the one in the test. It follows an id and parameters through a function or a closure of the file, such as `run(&mut s, "paint.setStroke", json!({…}))`. It does not report a call that the test expects to be refused, a `replay`, a key that another command of the same function takes, parameters held in a local, or a command whose text leaves its keys open. It reads one file at a time: it reports a key in a function that gives the error to its caller with a `?` and that only other files call, even when a test there expects the refusal. To give such a key on purpose, write `// test-lint: allow unlisted-param <reason>` on the line above it.
+The rule reads the text the way the engine does, and the keys written in the `json!` of an `execute` or a `preview` that has to succeed: one followed by `unwrap()`, `expect(…)`, `?` or an `unwrap_or_else` that panics. When a function gives the error to its caller, with a `?`, with a `return` or as its value, also from a branch of an `if` or a `match`, the rule follows the calls to the one in the test. It follows an id and parameters through a function or a closure of the file, such as `run(&mut s, "paint.setStroke", json!({…}))`. It does not report a call that the test expects to be refused, a `replay`, a key that another command of the same function takes, parameters held in a local, or a command whose text leaves its keys open. It reads one file at a time: it reports a key in a function that gives the error to its caller with a `?` and that only other files call, even when a test there expects the refusal. Functions that call each other count as called by other files when nothing else in the file calls them. To give such a key on purpose, write `// test-lint: allow unlisted-param <reason>` on the line above it.
 
 ### Waits and memory bounds
 
@@ -550,6 +550,30 @@ The lint also fails on a hit of these three rules:
 - `dropped-parse`: a test collects parsed values with `filter_map(|t| t.parse().ok())` or `flat_map(|t| t.parse())`. A value that the code wrote wrong, such as `12pt`, is then not in the list, and the assertions about the rest pass. Leave out what is no value by what it is, then `unwrap` each parse: `d.split(' ').filter(|t| !t.is_empty()).map(|t| t.parse::<f64>().unwrap())`. The rule also reads `from_str`, `from_str_radix`, a `.parse().ok()?` inside the closure, and a function or closure of the file that is passed by name. It does not report `find_map`, or a parse with a value to use instead (`.ok().unwrap_or(0)`).
 - `message-borrow`: the message of an `assert_eq!` or `assert_ne!` borrows or locks a value that a compared operand still holds, as in `assert_eq!(lefts(&panel.app()), [10.0], "{}", panel.app().ui.status)`. When the values differ, the test panics with `RefCell already mutably borrowed` instead of its message, and with a `Mutex` it hangs. Bind the compared value to a local first, or let a helper take the panel and borrow the app itself. `assert!` drops the values of its condition before it writes the message, so it is not reported.
 - `dropped-frame`: `let _ = ctx.run_ui(…)` or `drop(ctx.run_ui(…))` throws away the output of an egui frame. egui panics when it drops texture changes that nobody applied, so the test fails as soon as the frame draws a new letter or image. End the call with `.textures_delta.clear()` or `.drop_without_applying_deltas()`.
+
+### Maximums of an empty list
+
+`points.iter().map(off).fold(0.0, f64::max)` is 0.0 when there are no points, so `assert!(worst < 0.5)` passes when the code under test gives none. The lint also fails on a hit of `empty-maximum`, which reports an `assert!` that puts a number above such a maximum when the start value of the `fold` is already below that number. Assert the entries as well: `assert_eq!(points.len(), 8)` where the number is known, or `assert!(!points.is_empty())`.
+
+The rule follows the maximum through a local and through a function or a closure of the file. It does not report a collection whose entries the test writes out, such as an array or a range. It does not report a test that shows entries either: one where another assertion reads the collection or what it comes from, or that takes an entry with `points[0]` or `points.first().unwrap()`. A second upper bound, an `.all(…)`, `!points.iter().any(…)` and `worst.is_finite()` do not count, because they pass without entries. An assertion inside a function that the test calls is not checked. When the test may have no entries, write `// test-lint: allow empty-maximum <reason>` above the assertion.
+
+### Checks that some path is filled
+
+`assert!(paths(&art).iter().any(|(_, fill, _)| *fill))` passes when the code under test fills the box around the shape, or another path of the page. The lint also fails on a hit of `fill-presence`, which reports an `assert!` of an `.any(…)` that looks only at the fill of each entry: the `fill` or `filled` of a tuple, or whether `x.appearance` has a fill. Check the shape of the filled path as well: compare its bounds or its edges with the expected ones, or check that its fill covers a point inside the shape and leaves out a point outside it.
+
+The rule does not report a list that a `filter`, `skip` or `take` narrows, or a test that also asserts that no entry of another list is filled. It does not report a test that uses the list for more than its length or a second such check, for example one that loops over it, reads `paths[0]` or passes it to a function. An assertion inside a function that the test calls is not checked. When any filled path is enough, write `// test-lint: allow fill-presence <reason>` above the assertion.
+
+### Checks that a picture has a color
+
+`assert!(img.pixels().any(|p| p.0 == [255, 0, 0, 255]))` passes when the code under test draws the red in the wrong place. The lint also fails on a hit of `color-presence`, which reports an `assert!` of an `.any(…)` over every pixel of a picture, when the closure compares the whole pixel with a color or limits two or more of its red, green and blue. Look at the pixels where the color belongs instead: `assert_eq!(img.get_pixel(20, 30).0, [255, 0, 0, 255])`.
+
+The rule does not report a check for any ink (`p[3] > 0`, `*p != Color32::WHITE`, or an upper limit on each channel) or for one channel, a check of a cropped picture, or a test that also asserts that no pixel of another picture has the color, as before and after a command. It does not report a test that uses the picture for anything else, for example one that reads a pixel or the size of it, compares it with another picture or passes it to a function, or a check of the paints in a list of paths or swatches. An assertion inside a function that the test calls is not checked. When the place is not known, as with random grain, write `// test-lint: allow color-presence <reason>` above the assertion.
+
+### Edits of a stroke that is not there
+
+`Appearance::basic(fill, stroke, width)` puts the fill in `items[0]` and the stroke in `items[1]`, also when the stroke is `Paint::None`. An effect on that `items[1]` draws nothing, so a test that means a second fill checks nothing. The lint also fails on a hit of `unpainted-stroke`, which reports `n.appearance.items[1].effects_mut()` and `edit(&mut n.appearance.items[1])` when the rule can follow `n` to an `Appearance::basic` with a fill and with `Paint::None` for the stroke. Edit the entry that has the paint, or give the object a stroke.
+
+The rule does not report an object that has no fill either, because a symbol instance has its effects on such a row. It does not report a test that sets the stroke, replaces the entries or passes `&mut n` on, an `edit` of the same file that names a paint, assigns the entry or passes it on, or an `edit` of another file whose name says that it paints, such as `with_stroke`. When the missing stroke is the point of the test, write `// test-lint: allow unpainted-stroke <reason>` above the edit.
 
 ### Objects a test looks up by id
 

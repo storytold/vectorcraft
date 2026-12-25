@@ -90,6 +90,33 @@ fn empty_and_one_character_type() {
     assert_eq!(again, 0, "{svg}");
 }
 
+/// An empty paragraph set right to left draws nothing: the type before it stays live text.
+#[test]
+fn an_empty_right_to_left_paragraph_leaves_the_type_live() {
+    let mut t = point("Hello\n");
+    let rtl = vectorcraft_doc::ParaStyle { direction: Some(vectorcraft_doc::ParaDirection::RightToLeft), ..t.para.clone() };
+    t.set_paragraph_styles(vec![t.para.clone(), rtl]);
+    let lay = vectorcraft_text::layout(FontDb::global(), &t);
+    assert!(lay.lines.last().is_some_and(|line| line.rtl), "the empty line runs right to left");
+    let (svg, _) = export_layouts_again(vec![t]);
+    assert!(svg.contains(">Hello</tspan>"), "{svg}");
+}
+
+/// Right-to-left type on a path too short for its first character shows nothing: the export does
+/// not write the characters as live text, which a reader could show.
+#[test]
+fn right_to_left_type_that_does_not_fit_its_path_is_not_live() {
+    let mut t = on_path("שלום", style());
+    let mut short = BezPath::new();
+    short.move_to((20.0, 100.0));
+    short.line_to((20.5, 100.0));
+    t.kind = TextKind::OnPath { path: PathData::from_bezpath(&short), start: 0.0, end: None };
+    let lay = vectorcraft_text::layout(FontDb::global(), &t);
+    assert!(lay.overflow && lay.glyphs.is_empty() && lay.lines.iter().any(|line| line.rtl), "no character fits the path");
+    let (svg, _) = export_layouts_again(vec![t]);
+    assert!(!svg.contains("<text"), "{svg}");
+}
+
 #[test]
 fn japanese_type_with_mojikumi_is_laid_out_again() {
     for text in ["「かな」、漢字とLatin。", "雅", "、"] {

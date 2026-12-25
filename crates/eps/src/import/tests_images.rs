@@ -77,6 +77,16 @@ fn separate_sources_keep_their_planes() {
     assert_eq!(pixels(&r, 3, 2), [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [16, 64, 112, 255], [32, 80, 128, 255], [48, 96, 144, 255]]);
 }
 
+/// An image of indexes into a table of ink tints takes the colors of the tint transform.
+#[test]
+fn an_indexed_image_over_inks_goes_through_the_tint_transform() {
+    let r = read(
+        "[/Indexed [/DeviceN [/One /Two] /DeviceRGB { 0 }] 1 <ff0000ff>] setcolorspace 30 20 scale \
+         << /ImageType 1 /Width 2 /Height 1 /BitsPerComponent 8 /Decode [0 255] /ImageMatrix [2 0 0 -1 0 1] /DataSource <0001> >> image",
+    );
+    assert_eq!(pixels(&r, 2, 1), [[255, 0, 0, 255], [0, 255, 0, 255]]);
+}
+
 /// A program run from a file (`filter cvx exec`, as Ghostscript's `eps2write` runs each page's
 /// content) reads data through `currentfile` from that file, right after the operator that reads
 /// it (PLRM 3rd ed., `currentfile`, <https://www.adobe.com/jp/print/postscript/pdfs/PLRM.pdf>): an image's
@@ -789,6 +799,207 @@ fn the_mask_data_of_an_image_left_out_is_skipped() {
         let o = super::tests::objects(&r.document);
         assert_eq!(o.len(), 1, "{program}: {:?}", r.warnings);
         assert_eq!(super::tests::fill(&o[0]), Some(&vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb(0.0, 0.0, 1.0))), "{program}");
+    }
+}
+
+/// An ImageType 3 of `w` × `h` RGB pixels with `bpc`-bit samples, its mask of the same size
+/// interleaved with them as `InterleaveType` `interleave` says, read from `source`.
+fn interleaved(interleave: u8, size: (u32, u32), bpc: u8, source: &str) -> String {
+    interleaved_with(interleave, (size, bpc), (size, bpc), source)
+}
+
+/// [`interleaved`], with the size and the bit depth of the image and of the mask each its own.
+fn interleaved_with(interleave: u8, image: ((u32, u32), u8), mask: ((u32, u32), u8), source: &str) -> String {
+    let of = |((w, h), bpc): ((u32, u32), u8)| format!("/ImageType 1 /Width {w} /Height {h} /BitsPerComponent {bpc} /ImageMatrix [{w} 0 0 {h} 0 0]");
+    format!(
+        "/DeviceRGB setcolorspace << /ImageType 3 /InterleaveType {interleave} \
+         /DataDict << {} /Decode [0 1 0 1 0 1] /DataSource {source} >> /MaskDict << {} /Decode [0 1] >> >> image",
+        of(image),
+        of(mask)
+    )
+}
+
+/// The one object of `r` is the blue square the program paints when it goes on after an image.
+fn assert_blue_square_alone(r: &crate::Imported, what: &str) {
+    let o = super::tests::objects(&r.document);
+    assert_eq!(o.len(), 1, "{what}: {:?}", r.warnings);
+    let blue = vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb(0.0, 0.0, 1.0));
+    assert_eq!(super::tests::fill(&o[0]), Some(&blue), "{what}");
+}
+
+/// An image whose mask is interleaved with it, by sample (`InterleaveType` 1) or by row (2), and
+/// whose samples and the mask's are more than the reader holds together is refused before its
+/// data is read and split: left out with its data skipped, so that the art after it is read. The
+/// read stops with the limit when the samples alone are more and it is within the pixel cap.
+#[test]
+fn interleaved_data_too_large_to_hold_is_refused_before_it_is_split() {
+    use crate::import::data::{last_split, with_data_limit};
+    const LIMIT: usize = 1 << 20;
+    last_split();
+    let (large, small) = ((10000, 10000), (64, 64));
+    for (what, limit, image) in [
+        // Over the pixel cap: 37.5 MB of 1-bit samples and 12.5 MB of mask. The reader holds
+        // less than the samples, then the samples but not the mask besides them.
+        ("by sample, samples too large", LIMIT, interleaved(1, large, 1, "currentfile /ASCIIHexDecode filter")),
+        ("by row, samples too large", LIMIT, interleaved(2, large, 1, "currentfile /ASCIIHexDecode filter")),
+        ("by sample, too large with the mask", 40_000_000, interleaved(1, large, 1, "currentfile /ASCIIHexDecode filter")),
+        ("by row, too large with the mask", 40_000_000, interleaved(2, large, 1, "currentfile /ASCIIHexDecode filter")),
+        // Within the pixel cap: 960 KiB of 8-bit samples and 320 KiB of mask.
+        ("by sample, small, too large with the mask", LIMIT, interleaved(1, (640, 512), 8, "currentfile /ASCIIHexDecode filter")),
+        ("by row, small, too large with the mask", LIMIT, interleaved(2, (640, 512), 8, "currentfile /ASCIIHexDecode filter")),
+        // The mask alone is over the pixel cap.
+        ("by row, mask too large", LIMIT, interleaved_with(2, (small, 1), (large, 1), "currentfile /ASCIIHexDecode filter")),
+    ] {
+        let program = format!("{image}\n0a1b 2c3d 4e5f>\n0 0 1 setrgbcolor 10 10 80 80 rectfill");
+        let r = with_data_limit(limit, || read(&program));
+        assert_eq!(last_split(), None, "{what}: no samples are made for an image left out");
+        assert!(r.warnings.iter().any(|w| w.contains("too large to read")), "{what}: {:?}", r.warnings);
+        assert_blue_square_alone(&r, what);
+    }
+    for interleave in [1, 2] {
+        // Within the cap: 3 MiB of 8-bit samples and 1 MiB of mask.
+        let stops = eps(&interleaved(interleave, (1024, 1024), 8, "(x)"));
+        let e = with_data_limit(LIMIT, || import(&stops)).unwrap_err();
+        assert_eq!(last_split(), None, "InterleaveType {interleave}: no samples are made for an image refused");
+        assert!(e.contains("too large"), "InterleaveType {interleave}: {e}");
+    }
+    // A bit depth no image has is an error the program can catch, whatever size it would give.
+    let square = (1024, 1024);
+    for (what, image) in [
+        ("by sample, wrong bit depth", interleaved(1, square, 32, "(x)")),
+        ("by row, wrong bit depth", interleaved(2, square, 32, "(x)")),
+        ("by row, wrong bit depth of the mask", interleaved_with(2, (square, 1), (square, 32), "(x)")),
+    ] {
+        let caught = format!("{{ {image} }} stopped pop 0 0 1 setrgbcolor 10 10 80 80 rectfill");
+        let r = with_data_limit(LIMIT, || read(&caught));
+        assert_eq!(last_split(), None, "{what}: no samples are made");
+        assert_blue_square_alone(&r, what);
+    }
+}
+
+/// The buffer for interleaved data stops counting against the memory budget when reading the data
+/// fails with an error the program catches: eight images of 256 MiB of data each, whose procedure
+/// stops, leave the 1 GiB budget as it was, and the art after them is read.
+#[test]
+fn interleaved_data_that_fails_to_read_stops_counting() {
+    for interleave in [1, 2] {
+        let image = interleaved(interleave, (8192, 8192), 8, "{ stop }");
+        let r = read(&format!("8 {{ {{ {image} }} stopped pop }} repeat 0 0 1 setrgbcolor 10 10 80 80 rectfill"));
+        assert_blue_square_alone(&r, &format!("InterleaveType {interleave}"));
+    }
+}
+
+/// What a data procedure gives before it stops the read is charged to the operation budget: twenty
+/// images whose procedure gives 3 of their 4 MiB and then stops run out of a budget of 100,000
+/// operations (and 64 for each byte of the program), which their few operators alone don't use up.
+#[test]
+fn interleaved_data_that_fails_to_read_in_a_loop_runs_out_of_the_budget() {
+    for interleave in [1, 2] {
+        let image = interleaved(interleave, (1024, 1024), 8, "{ k 48 lt { /k k 1 add def s } { stop } ifelse }");
+        let body = format!("/s 65535 string def 20 {{ /k 0 def {{ {image} }} stopped pop }} repeat");
+        super::interp::with_ops_limit(100_000, || super::tests::runs_out_of_budget(&body));
+    }
+}
+
+/// What the data procedure of an image left out does is the program's, as when the image is read:
+/// an error or `stop` in it is caught by the `stopped` around the image, and its `quit` ends the
+/// program, as does one that calls itself without end. One that reads more than the reader holds
+/// only ends the skipping.
+#[test]
+fn a_data_procedure_that_stops_or_quits_while_an_image_is_left_out_does_so_for_the_program() {
+    const LIMIT: usize = 1 << 20;
+    let large = (10000, 10000);
+    let images = |source: &str| {
+        [
+            ("by sample", interleaved(1, large, 8, source)),
+            ("by row", interleaved(2, large, 8, source)),
+            (
+                "the mask's own source",
+                format!(
+                    "/DeviceRGB setcolorspace << /ImageType 3 /InterleaveType 3 /DataDict << /ImageType 1 /Width 10000 /Height 10000 \
+                     /BitsPerComponent 8 /Decode [0 1 0 1 0 1] /ImageMatrix [1 0 0 1 0 0] /DataSource (x) >> \
+                     /MaskDict << /ImageType 1 /Width 10 /Height 10 /BitsPerComponent 1 /Decode [0 1] /ImageMatrix [1 0 0 1 0 0] \
+                     /DataSource {source} >> >> image"
+                ),
+            ),
+            ("no mask", format!("10000 10000 8 [1 0 0 1 0 0] {source} false 3 colorimage")),
+        ]
+    };
+    for source in ["{ stop }", "{ 1 0 idiv }"] {
+        for (what, image) in images(source) {
+            let r = read(&format!("{{ {image} }} stopped {{ 0 0 1 setrgbcolor 10 10 80 80 rectfill }} if"));
+            assert!(r.warnings.iter().any(|w| w.contains("too large to read")), "{what}, {source}: {:?}", r.warnings);
+            assert_blue_square_alone(&r, &format!("{what}, {source}"));
+        }
+    }
+    for (what, image) in images("{ quit }") {
+        let r = read(&format!("0 0 1 setrgbcolor 10 10 80 80 rectfill {image} 1 0 0 setrgbcolor 0 0 5 5 rectfill"));
+        assert_blue_square_alone(&r, &format!("{what}, quit"));
+    }
+    for (what, image) in images("{ p }") {
+        let r = read(&format!("/p {{ p }} def 0 0 1 setrgbcolor 10 10 80 80 rectfill {image} 1 0 0 setrgbcolor 0 0 5 5 rectfill"));
+        assert!(r.warnings.iter().any(|w| w.contains("procedures nest too deeply")), "{what}, endless calls: {:?}", r.warnings);
+        assert_blue_square_alone(&r, &format!("{what}, endless calls"));
+    }
+    // The file the procedure reads decodes to twice what the reader holds.
+    let packed = crate::ps::ascii85(&crate::ps::deflate(&vec![0u8; 2 * LIMIT]));
+    for (what, image) in images("{ F 4096 string readstring pop }") {
+        let program =
+            format!("/F currentfile /ASCII85Decode filter /FlateDecode filter def {image}\n{packed}\n0 0 1 setrgbcolor 10 10 80 80 rectfill");
+        let r = crate::import::data::with_data_limit(LIMIT, || read(&program));
+        assert!(r.warnings.iter().any(|w| w.contains("too large to read")), "{what}, too much data: {:?}", r.warnings);
+        assert_blue_square_alone(&r, &format!("{what}, too much data"));
+    }
+}
+
+/// The data procedures of an image left out, one for each component, are called in turn, as when
+/// the image is read: here each stops the program when it is called out of its turn.
+#[test]
+fn the_data_procedures_of_an_image_left_out_are_called_in_turn() {
+    let turn = |i: u32| format!("{{ k {i} ne {{ stop }} if /k k 1 add 3 mod def s }}");
+    let program = format!(
+        "/k 0 def /s 65535 string def {{ 10000 10000 1 [1 0 0 1 0 0] {} {} {} true 3 colorimage }} stopped not \
+         {{ 0 0 1 setrgbcolor 10 10 80 80 rectfill }} if",
+        turn(0),
+        turn(1),
+        turn(2)
+    );
+    let r = crate::import::data::with_data_limit(1 << 20, || read(&program));
+    assert!(r.warnings.iter().any(|w| w.contains("too large to read")), "{:?}", r.warnings);
+    assert_blue_square_alone(&r, "in turn");
+}
+
+/// An image left out with a file and data procedures as its sources has the file's data skipped
+/// before a procedure is called, as the image decodes the file first: a procedure that stops
+/// leaves the program past that data. The data decompresses to twice what the reader holds.
+#[test]
+fn the_file_of_an_image_left_out_is_skipped_before_its_procedures_are_called() {
+    const LIMIT: usize = 1 << 20;
+    let mut file = b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 100 100\n%%EndComments\n\
+        /source currentfile /FlateDecode filter def \
+        { 10000 10000 8 [1 0 0 1 0 0] source { stop } { stop } true 3 colorimage } stopped\n"
+        .to_vec();
+    file.extend(crate::ps::deflate(&vec![0u8; 2 * LIMIT]));
+    file.extend(b"\n{ 0 0 1 setrgbcolor 10 10 80 80 rectfill } if\nshowpage\n%%EOF\n");
+    let r = crate::import::data::with_data_limit(LIMIT, || import(&file)).unwrap();
+    assert!(r.warnings.iter().any(|w| w.contains("too large to read")), "{:?}", r.warnings);
+    assert_blue_square_alone(&r, "a file and procedures");
+}
+
+/// The samples made from interleaved data count against the memory budget besides the data they
+/// are split from, while both are held.
+#[test]
+fn samples_split_from_interleaved_data_count_against_the_memory_budget() {
+    // 256 × 256 pixels of three 8-bit samples and a mask's.
+    const SAMPLES: usize = 256 * 256 * 4;
+    for interleave in [1, 2] {
+        let r = read(&interleaved(interleave, (256, 256), 8, "(x)"));
+        let (held, counted) = crate::import::data::last_split().expect("interleaved data is split");
+        assert_eq!(held, SAMPLES, "InterleaveType {interleave}");
+        assert!((2 * SAMPLES..3 * SAMPLES).contains(&counted), "InterleaveType {interleave}: {counted} bytes counted");
+        // Every sample is an `x` (120), the mask's too, which paints below one half.
+        assert!(r.warnings.is_empty(), "InterleaveType {interleave}: {:?}", r.warnings);
+        assert_eq!(pixel(&r.document, 255, 255), [120, 120, 120, 255], "InterleaveType {interleave}");
     }
 }
 

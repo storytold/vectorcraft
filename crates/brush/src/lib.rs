@@ -59,8 +59,10 @@ pub enum BrushKind {
 }
 
 impl BrushKind {
+    /// Can a stroke with this brush take its size from its width points
+    /// (`StrokeLayer::brush_uses_width_profile`)?
     pub fn takes_width_profile(&self) -> bool {
-        matches!(self, Self::Art(_) | Self::Pattern(_))
+        matches!(self, Self::Art(_) | Self::Pattern(_) | Self::Calligraphic(_))
     }
 
     pub fn label(&self) -> &'static str {
@@ -1188,7 +1190,7 @@ impl BrushLookup {
 pub fn mounted_brush(doc: &Document, key: &str, name: &str) -> Option<Brush> {
     let source = doc.placed_brush_owner(key)?;
     let prepared = doc.mounted_brush_art(key, name);
-    let mut brush = stored_brush(source, prepared.map_or(name, |(original, _)| original))?;
+    let mut brush = as_drawn(source, stored_brush(source, prepared.map_or(name, |(original, _)| original))?);
     if let Some((_, art)) = prepared {
         replace_brush_art(&mut brush, art);
     } else {
@@ -1283,10 +1285,24 @@ fn stored_brush(doc: &Document, name: &str) -> Option<Brush> {
 }
 
 fn stored_library(doc: &Document) -> Vec<Brush> {
-    match doc.unknown.get(DOC_KEY) {
+    let library = match doc.unknown.get(DOC_KEY) {
         Some(v) => parse_library(v),
         None => defaults().to_vec(),
+    };
+    library.into_iter().map(|brush| as_drawn(doc, brush)).collect()
+}
+
+/// `brush` of `doc`'s library as it is drawn: in a document that draws its open paths without their
+/// fills ([`Document::hides_open_fills`]), so does the brush's art.
+fn as_drawn(doc: &Document, mut brush: Brush) -> Brush {
+    if doc.hides_open_fills() {
+        for art in brush.art_mut() {
+            if let std::borrow::Cow::Owned(drawn) = doc.piece_with_open_fills_hidden(art) {
+                *art = drawn;
+            }
+        }
     }
+    brush
 }
 
 /// Parse a stored library value (malformed entries are skipped, values kept within their
@@ -1978,15 +1994,7 @@ pub fn reach(n: &Node) -> f64 {
     if !items().any(paints) {
         return 0.0;
     }
-    let w = items()
-        .filter_map(|i| {
-            if let AppearanceItem::Stroke(s) = i {
-                Some(s.width * if s.brush_uses_width_profile { s.profile_max().max(1.0) } else { 1.0 })
-            } else {
-                None
-            }
-        })
-        .fold(1.0, f64::max);
+    let w = items().filter_map(|i| if let AppearanceItem::Stroke(s) = i { Some(s.brush_weight()) } else { None }).fold(1.0, f64::max);
     16.0 * w + 8.0
 }
 
