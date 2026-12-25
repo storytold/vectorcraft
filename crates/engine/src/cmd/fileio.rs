@@ -48,6 +48,7 @@ pub fn freehand_input_limit() -> usize {
 pub(crate) mod imagemap;
 mod imagepolicy;
 pub use imagepolicy::ImagePolicies;
+pub(crate) use imagepolicy::rgb_icc;
 pub(crate) mod importer;
 pub mod jxlread;
 mod legacy_ai;
@@ -332,7 +333,7 @@ mod tests_psd;
 #[cfg(test)]
 mod tests_psdlayers;
 #[cfg(test)]
-mod tests_psdread;
+pub(crate) mod tests_psdread;
 #[cfg(test)]
 mod tests_psdslices;
 

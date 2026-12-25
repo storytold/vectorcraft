@@ -1596,6 +1596,49 @@ pub fn has_container_appearance(n: &Node) -> bool {
     is_container(n) && (has_own_paint(n) || n.appearance.effects.iter().any(|e| e.visible && !is_pathfinder(&e.id)))
 }
 
+/// Does `n`, a group, have fills or strokes of its own that paint ([`paints`]), and no geometry or
+/// Pathfinder effects, which change the art they paint?
+pub fn has_plain_group_paint(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Group { .. }) && has_own_paint(n) && !crate::has_geometry(&n.appearance.effects) && !has_pathfinder(n)
+}
+
+/// `art`, a live object expanded for a writer, with the fills and strokes that the groups in it have
+/// of their own ([`has_plain_group_paint`]) as art among their members ([`evaluate_container`]). A
+/// step of a blend can have such paint when none of the blend's keys does, so baking the document
+/// first ([`crate::bake_document`]) leaves none in the keys and does not reach the steps'.
+///
+/// Before the art is made, each fill and stroke of a group is charged the most objects it can make
+/// ([`vectorcraft_doc::live::charge_generated`]): one for each shape it paints, and their group when
+/// there are several. `false` when that is refused: such a group keeps its paint as it is.
+pub fn paint_groups(doc: Option<&Document>, art: &mut Node) -> bool {
+    fn holds(n: &Node) -> bool {
+        has_plain_group_paint(n) || n.children().is_some_and(|c| c.iter().any(|c| holds(c)))
+    }
+    /// The most shapes of `n` that [`member_shapes`] gives: a clip group is one, its region.
+    fn most_shapes(n: &Node) -> usize {
+        match &n.kind {
+            NodeKind::Group { children, clip: false } => children.iter().map(|c| most_shapes(c)).sum(),
+            _ => 1,
+        }
+    }
+    let mut painted = true;
+    if has_plain_group_paint(art) {
+        let rows = art.appearance.items.iter().filter(|i| paints(i)).count();
+        let shapes = most_shapes(art);
+        if vectorcraft_doc::live::charge_generated(rows.saturating_mul(shapes + usize::from(shapes > 1))) {
+            if let Some(evaluated) = evaluate_container(doc, art) {
+                *art = evaluated;
+            }
+        } else {
+            painted = false;
+        }
+    }
+    for c in art.children_mut().into_iter().flatten().filter(|c| holds(c)) {
+        painted &= paint_groups(doc, Arc::make_mut(c));
+    }
+    painted
+}
+
 /// [`crate::outline_object`] for a member of a compound shape or a Pathfinder operation. `None` for a
 /// symbol instance while an export bakes a clipping path, whose region instances add nothing to.
 fn member_art(doc: Option<&Document>, n: &Node) -> Option<Node> {
@@ -2139,11 +2182,14 @@ fn faces_bounds(source: &Node, piece: &Node) -> Option<Rect> {
 /// `n` left out of it ([`crate::Carry::hide_skipped`]).
 fn copied_container(doc: Option<&Document>, n: &Node, t: usize, keep: fn(&AppearanceItem) -> bool) -> (Node, crate::Carry) {
     let (mut m, guides, source) = copied_container_source(doc, n, t, keep);
+    // An Outline Stroke effect after the Transform effect is not among the effects of the source.
+    let outlined = crate::reshape::OutlinedMembers::enter(&n.appearance.effects);
     let (mut piece, mut left) = evaluate_container_carrying(doc, &source, keep).unwrap_or_else(|| {
         let mut p = source.clone();
         p.appearance.effects = crate::raster::without_geometry(&p.appearance.effects, n.id.0);
         (p, crate::Carry::default())
     });
+    drop(outlined);
     piece.appearance.effects.retain(|e| !is_pathfinder(&e.id));
     // The piece is one copy: the transparency, opacity mask and guides stay on the art.
     piece.name = None;
@@ -2459,15 +2505,19 @@ pub(crate) fn in_symbol_of<T>(n: &Node, f: impl FnOnce() -> T) -> T {
     }
 }
 
-/// [`members_as_drawn`] of `art`, the art that symbol instance `n` places, before the effects of
-/// `n`'s active fill and stroke are added to it ([`crate::reshape::add_instance_row_effects`]). When
+/// [`members_as_drawn`] of `art`, the art that symbol instance `n` places, its Intertwine groups
+/// then being plain groups ([`crate::reshape::group_intertwines`]), before the effects of `n`'s
+/// active fill and stroke are added to it ([`crate::reshape::add_instance_row_effects`]). When
 /// those of its fill give the fills of images a shape to paint, an image with a fill that has none of
 /// its own stays as it is: its drawn art would leave that fill out. The same goes for strokes.
 pub(crate) fn instance_members_as_drawn(doc: Option<&Document>, n: &Node, art: &mut Node) {
     let (made, outer) = DrawnPlaced::state();
     let (fills, strokes) = crate::reshape::instance_shapes_images(n);
     DRAWN_PLACED.set((made, (outer.0 || fills, outer.1 || strokes)));
-    in_symbol_of(n, || members_as_drawn(doc, art));
+    in_symbol_of(n, || {
+        crate::reshape::group_intertwines(doc, art);
+        members_as_drawn(doc, art);
+    });
     DRAWN_PLACED.set((DrawnPlaced::state().0, outer));
 }
 

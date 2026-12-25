@@ -248,6 +248,11 @@ pub(crate) struct Studio {
     /// Which new message below the settings still has to scroll into view.
     #[serde(skip)]
     show_message: Option<Message>,
+    /// Whether the status of the installed font scrolls into view once more when the preview is drawn, which adds the line
+    /// with the mapped characters above it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[serde(skip)]
+    status_moves: bool,
     #[serde(skip)]
     spacing: Option<Vec<vectorcraft_engine::font_export::SpacingGlyph>>,
     #[serde(skip)]
@@ -795,6 +800,10 @@ impl Studio {
 
     /// Drops everything made from the settings before the user changed them.
     fn settings_changed(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.status_moves = false;
+        }
         self.suggestion = None;
         self.drop_preview();
         self.error.clear();
@@ -2465,6 +2474,10 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     let mut measured_rect = fit_rect;
     dialog.show(ui, |ui, _| {
         let body_width = ui.max_rect().width();
+        // The tabs and the open settings can take less than the contents need for their wide layout.
+        if fit_rect.is_none() {
+            ui.set_min_width(window::OPENING.min(ui.available_width()));
+        }
         let scroll = ui.push_id(uid, |ui| contents.show(ui)).inner;
         if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
             let scrollbar = if scroll.content.y > scroll.inner.height() { ui.spacing().scroll.allocated_width() } else { 0. };
@@ -4614,7 +4627,9 @@ mod tests {
         assert_eq!(panel.app().session.active().unwrap().doc.artboards[0].name, "U+0041");
         assert!(panel.shows("Family and characters"));
 
+        // The section opens and the dialog grows, which moves its controls, before the next click.
         open_section(&mut panel, "Import font outlines");
+        settle_preview(&mut panel);
         panel.type_into("Characters to import", "A");
         panel.click("Choose TTF, OTF, WOFF, WOFF2, TTC, or OTC");
         assert!(panel.app().session.close_document(0));

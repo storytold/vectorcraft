@@ -42,6 +42,10 @@ const EXPORTS: [&str; 11] = ["ttf", "otf", "woff", "woff2", "svg", "ufoz", "png"
 /// The width of the contents under which the preview is lower and the install status takes a line above the buttons.
 pub(super) const NARROW: f32 = 480.;
 
+/// The width of the contents when the window opens, or the room the app's window has for them: more than [`NARROW`], also
+/// beside a scroll bar.
+pub(super) const OPENING: f32 = NARROW + 20.;
+
 /// The lines the sample field grows to before it scrolls.
 const SAMPLE_LINES: usize = 3;
 
@@ -888,11 +892,22 @@ impl Contents<'_> {
 
     /// The part below the settings: what the last action did, the status of the installed font, and the buttons that
     /// export and install the font, with the other actions in a menu. Where the footer scrolls with the other parts
-    /// (`scrolls`), a new status that the user asked for or has to act on scrolls into view.
+    /// (`scrolls`), a new status that the user asked for or has to act on scrolls into view, and stays in it when the line
+    /// with the mapped characters returns above it with the preview.
     fn footer(&mut self, ui: &mut egui::Ui, scrolls: bool) {
         // The web build has no font store.
         #[cfg(not(target_arch = "wasm32"))]
         let new_status = painted(ui) && scrolls && self.s.show_message.take_if(|message| *message == Message::Installed).is_some();
+        #[cfg(not(target_arch = "wasm32"))]
+        let moved_status = {
+            let drawn = self.manual_preview || self.s.live.settled;
+            if new_status {
+                self.s.status_moves = !drawn;
+            } else if !scrolls || self.s.show_message.is_some() {
+                self.s.status_moves = false;
+            }
+            drawn && painted(ui) && std::mem::take(&mut self.s.status_moves)
+        };
         self.messages(ui, scrolls);
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(shown) = self.install.clone() {
@@ -907,7 +922,7 @@ impl Contents<'_> {
                     self.buttons(ui, Some(&shown));
                 });
             }
-            if new_status {
+            if new_status || moved_status {
                 self.scroll_to_message(ui, status);
             }
             return;
