@@ -691,7 +691,7 @@ impl<'a> Drawings<'a> {
                 found => return found,
             }
         }
-        Some(Err(left_out.unwrap_or(LeftOut::Unreadable)))
+        unless_cropped(shown, left_out.unwrap_or(LeftOut::Unreadable))
     }
 
     /// The picture that `shown` makes of the image `blip`, or why it is left out.
@@ -699,7 +699,7 @@ impl<'a> Drawings<'a> {
         let shown = shown.map(|picture| Picture { opacity: blip.opacity, ..picture });
         match blip.embed {
             Some(id) => self.shown(id, shown),
-            None => linked(shown),
+            None => unless_cropped(shown, LeftOut::Linked),
         }
     }
 
@@ -707,7 +707,7 @@ impl<'a> Drawings<'a> {
     /// read, or why it is left out: what [`Self::blip`] gives, without going through the images that no
     /// shape can have for each shape again.
     fn theme_picture(&mut self, fill: &mut ThemeFill, shown: Shown) -> Option<std::result::Result<usize, LeftOut>> {
-        let Some(first) = fill.blips.first() else { return Some(Err(LeftOut::Unreadable)) };
+        let Some(first) = fill.blips.first() else { return unless_cropped(shown, LeftOut::Unreadable) };
         let picture = match shown {
             Ok(picture) if self.count < self.limits.pictures => picture,
             // None of the images is placed, and the first one tells why.
@@ -753,8 +753,8 @@ impl<'a> Drawings<'a> {
     fn vml_image(&mut self, data: &El, shown: Shown) -> Option<std::result::Result<usize, LeftOut>> {
         match data.attr("r:id").filter(|id| !id.is_empty()) {
             Some(id) => self.shown(id, shown),
-            None if data.attr("r:href").or_else(|| data.attr("src")).is_some() => linked(shown),
-            None => Some(Err(LeftOut::Unreadable)),
+            None if data.attr("r:href").or_else(|| data.attr("src")).is_some() => unless_cropped(shown, LeftOut::Linked),
+            None => unless_cropped(shown, LeftOut::Unreadable),
         }
     }
 
@@ -1098,7 +1098,8 @@ fn usable(&(w, h): &(f64, f64)) -> bool {
 }
 
 /// The crop of a picture, as the fractions of its image cut from the left, top, right and bottom.
-/// None: all of it is cropped away.
+/// None: it is cropped away, which is a crop that leaves less than a thousandth of the image's width
+/// or height.
 fn kept_crop(crop: [f64; 4]) -> Option<[f64; 4]> {
     // Of a crop past ten times the picture's size, that much is kept.
     let crop = crop.map(|v| v.clamp(-10.0, 1.0));
@@ -1115,13 +1116,13 @@ fn fitted(picture: Picture) -> Option<Picture> {
     Some(Picture { crop: kept_crop(picture.crop)?, size, ..picture })
 }
 
-/// Why the picture `shown` that is linked to a file outside the package is left out. None: all of it
-/// is cropped away.
-fn linked(shown: Shown) -> Option<std::result::Result<usize, LeftOut>> {
+/// The picture `shown` that has no image to place, which is left out because of `why`. None: it is
+/// cropped away ([`kept_crop`]).
+fn unless_cropped(shown: Shown, why: LeftOut) -> Option<std::result::Result<usize, LeftOut>> {
     if let Ok(picture) = shown {
         kept_crop(picture.crop)?;
     }
-    Some(Err(LeftOut::Linked))
+    Some(Err(why))
 }
 
 /// The space of the sides of a DrawingML shape in `space` with the transform `xfrm`, and its size.

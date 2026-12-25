@@ -66,7 +66,8 @@
 //!   none).
 //! * `<mask>` imports as a luminance opacity mask; a mask we exported keeps its options and art
 //!   (its `data-vectorcraft-mask="noclip invert"` lists the options that differ from clipping and
-//!   not inverted). Nested clip paths (`<clipPath clip-path>`) are clip groups in clip groups.
+//!   not inverted). A mask's filter that only makes its art white (how cairo writes a group's opacity)
+//!   becomes white art. Nested clip paths (`<clipPath clip-path>`) are clip groups in clip groups.
 //! * Filters that are a Gaussian blur, a drop shadow (`feDropShadow` or the usual chains of offset,
 //!   blur, flood or colour matrix, composite and merge), a glow or a feather (as we export them)
 //!   become those live effects; other filters are ignored (reported as warnings).
@@ -75,7 +76,7 @@
 //! * `<symbol>` with `<use>` becomes a symbol and its instances. A `<use>` that shows the symbol
 //!   differently (inherited paint, a viewport that cuts it) or that the canvas would paint
 //!   differently (see the export's symbol rules) becomes plain art, as do `<use>`s of other
-//!   elements.
+//!   elements. Symbols nothing uses are left out (those with art are reported in a warning).
 //! * A `<g id>` layer (top-level, or inside one) that isn't displayed (`display: none`) comes back
 //!   as a hidden layer; other undisplayed objects as hidden objects, unless a `<use>` refers to
 //!   them.
@@ -83,6 +84,8 @@
 //!   running once along the vector.
 //! * `<image>` files are read through [`ImportOptions`]: rasters stay linked, SVG files (and SVG
 //!   `data:` URLs) become art (without their text), missing ones a placeholder keeping the link.
+//! * `<foreignObject>` content (HTML) is left out, with a warning when a browser would show it and
+//!   the file has no other art for it.
 //! * Text lines after the first start at the first line's x; absolute positions inside type on a
 //!   path are ignored; vertical text sets every glyph sideways.
 //! * A `<text>` in a `<clipPath>`, or a `<use>` there that shows one, clips by its glyph outlines.
@@ -135,7 +138,8 @@ pub enum Styling {
     /// `style="&st1;"`, each distinct declaration block an XML entity declared in the DOCTYPE.
     #[serde(rename = "entities")]
     StyleEntities,
-    /// `class="cls-1"` with a `<style>` element in `<defs>`.
+    /// `class="cls-1"` with a `<style>` element in `<defs>`. The fill, stroke, opacity and
+    /// `display` are written as attributes too, for readers that skip `<style>`.
     #[serde(rename = "css")]
     InternalCss,
 }
@@ -252,9 +256,19 @@ pub enum Profile {
     /// or `<symbol>`s and no embedded fonts. Raster effects and opacity masks are left out,
     /// knockout groups written as plain groups, symbol instances as their own art and strokes
     /// aligned outside clipped by the area outside the shape. Clip paths, patterns and type on a
-    /// path are written as in SVG 1.1.
+    /// path, which SVG Tiny 1.2 does not define, are written as in SVG 1.1 with a warning each.
     #[serde(rename = "tiny12", alias = "tiny1.2")]
     Tiny12,
+}
+
+/// Tells whether a font's whole file may go into the SVG ([`ExportOptions::may_embed_whole`]).
+#[derive(Clone, Copy, Debug)]
+pub struct WholeFontCheck(pub fn(&vectorcraft_text::FontFace) -> bool);
+
+impl PartialEq for WholeFontCheck {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::fn_addr_eq(self.0, other.0)
+    }
 }
 
 /// SVG export options (SVG Options). Deserializes from camelCase JSON with every field optional;
@@ -327,6 +341,10 @@ pub struct ExportOptions {
     /// carries is written as outlines, with a warning, unless the font is embedded here with every
     /// glyph the type uses.
     pub embed_fonts: bool,
+    /// Whether a font [`Self::embed_fonts`] can only embed whole may be: one it refuses is left out
+    /// with a warning. `None` embeds them all. Callers set it, so it is not deserialized.
+    #[serde(skip)]
+    pub may_embed_whole: Option<WholeFontCheck>,
     /// Include Variable Data: write the document's text variables, its data sets and the object
     /// each text variable is bound to as a `variableSets` element, in the layout Load Variable
     /// Library reads. Opening the SVG reads them back.
@@ -354,6 +372,7 @@ impl Default for ExportOptions {
             encoding: Encoding::Utf8,
             profile: Profile::Svg11,
             embed_fonts: false,
+            may_embed_whole: None,
             variable_data: false,
         }
     }

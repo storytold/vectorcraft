@@ -291,6 +291,7 @@ fn indic_digits_map_to_their_scripts_block() {
         (Digits::Malayalam, 0xD66),
     ] {
         let block: String = (zero..zero + 10).map(|u| char::from_u32(u).unwrap()).collect();
+        // test-lint: allow all-unguarded block holds the 10 characters from zero on
         assert!(block.chars().all(char::is_numeric), "{d:?}: {block}");
         for s in ["0123456789", "٠١٢٣٤٥٦٧٨٩", "۰۱۲۳۴۵۶۷۸۹"] {
             assert_eq!(map(d, s), block, "{d:?}");
@@ -1286,16 +1287,26 @@ fn fragment_scaling_keeps_character_paints_and_strokes_as_drawn() {
         }
     }
 
-    // Copying scaled type preserves the distinct endpoints of a short gradient.
-    for x in [1000.0, 500000.0] {
+    // Copying scaled type preserves the length of a short gradient, however far from the origin.
+    for (x, length) in [(1000.0, 2e-7), (500000.0, 2e-7), (500000.0, 1.1e-9)] {
+        let (from, to) = (Point::new(x, 0.0), Point::new(x + length, 0.0));
         let mut short = gradient(GradientKind::Linear);
-        short.geom = Some(GradientGeom { start: Point::new(x, 0.0), end: Point::new(x + 2e-7, 0.0), aspect: 1.0, focal: None });
+        short.geom = Some(GradientGeom { start: from, end: to, aspect: 1.0, focal: None });
+        let mut short_points = gradient(GradientKind::Freeform);
+        // The third point is far from the two that are close together.
+        let ends = [(from, Color::BLACK), (to, Color::WHITE), (Point::new(x + 1.0, 4.0), Color::BLACK)];
+        short_points.freeform = Some(Freeform { points: ends.map(|(at, color)| FreeformPoint::new(at, color)).to_vec(), ..Default::default() });
+        let [short, short_points] = [short, short_points].map(|g| Paint::Gradient(Box::new(g)));
         let mut t = TextObject::point(Point::ZERO, "", CharStyle::default());
         t.xf = Affine::scale(2.0);
-        let shown = t.fragment_to_document(TypeFragment { runs: vec![run(&Paint::Gradient(Box::new(short)), &pattern)], ..Default::default() });
-        let Paint::Gradient(g) = &shown.runs[0].style.fill else { panic!("expected a gradient") };
-        let geom = g.geom.as_ref().unwrap();
-        assert_ne!(geom.start, geom.end, "at {x}");
+        let shown = t.fragment_to_document(TypeFragment { runs: vec![run(&short, &short_points)], ..Default::default() });
+        let style = &shown.runs[0].style;
+        let (Paint::Gradient(linear), Paint::Gradient(freeform)) = (&style.fill, &style.stroke) else { panic!("expected gradients") };
+        let (geom, points) = (linear.geom.as_ref().unwrap(), &freeform.freeform.as_ref().unwrap().points);
+        // The coordinates near 1,000,000 are about 1.2e-10 apart.
+        for (what, drawn) in [("linear", geom.start.distance(geom.end)), ("freeform", points[0].at.distance(points[1].at))] {
+            assert!((drawn - 2.0 * from.distance(to)).abs() < 5e-10, "{what} gradient {length} long at {x} is drawn {drawn} long");
+        }
     }
 
     // Pasted back into the type it was copied from, the type has equal attributes: values that have
@@ -1415,6 +1426,21 @@ fn fragment_append_ignores_invalid_ruby_ranges() {
     first.append(next);
     assert_eq!(first.text(), "漢字");
     assert_eq!(first.ruby, [first_reading, RubySpan { start: "漢".len(), end: "漢字".len(), ..next_reading }]);
+}
+
+/// A shear keeps the lengths of character strokes exactly, so type with and without one shows the
+/// same weight.
+#[test]
+fn a_shear_does_not_scale_character_strokes() {
+    let mut t = TextObject::point(Point::ZERO, "a", CharStyle::default());
+    for degrees in 0..=60 {
+        t.xf = Affine::new([1.0, 0.0, f64::from(degrees).to_radians().tan(), 1.0, 0.0, 0.0]);
+        assert_eq!(t.stroke_scale(), Some(1.0), "{degrees} degrees");
+    }
+    t.xf = Affine::scale_non_uniform(3.0, 1.0);
+    assert_eq!(t.stroke_scale(), Some(3f64.sqrt()));
+    t.xf = Affine::scale(0.0);
+    assert_eq!(t.stroke_scale(), None);
 }
 
 /// Nested lists scale their effective indent and keep identity and same-object conversions.
@@ -1824,6 +1850,32 @@ fn baking_text_scale_leaves_gradients_fitted_on_type_that_draws_nothing() {
             assert_eq!((now.fill == style.fill, now.stroke == style.stroke), (stays, stays), "{text:?} in {bounds:?}, {stroke:?} stroke");
         }
     }
+}
+
+/// The letters' distance from the frame of area type counts the sides they stand out of, where the
+/// document places them, and is 0 for letters inside it, type not laid out and point type.
+#[test]
+fn letters_past_bounds_measures_the_sides_they_stand_out_of() {
+    let mut t = TextObject::point(Point::ZERO, "Type", CharStyle::default());
+    t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 60.0)) };
+    assert_eq!(t.letters_past_bounds(), 0.0, "not laid out");
+    let mut past = |ink: Rect, xf: Affine| {
+        (t.cached_bounds, t.cached_ink, t.xf) = (Some(ink), Some((ink, Some(ink))), xf);
+        t.letters_past_bounds()
+    };
+    assert_eq!(past(Rect::new(10.0, 10.0, 90.0, 50.0), Affine::IDENTITY), 0.0, "inside");
+    assert_eq!(past(Rect::new(10.0, -8.0, 90.0, 50.0), Affine::IDENTITY), 8.0, "above");
+    assert_eq!(past(Rect::new(10.0, 10.0, 103.0, 64.0), Affine::translate((5.0, 5.0)) * Affine::scale(2.0)), 10.0, "past a corner, scaled");
+    t.kind = TextKind::Point;
+    assert_eq!(t.letters_past_bounds(), 0.0, "point type");
+
+    // A 10 pt mitered stroke with the miter limit 10 can paint 50 pt past letters 10 pt inside the frame.
+    t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 60.0)) };
+    let ink = Rect::new(10.0, 10.0, 90.0, 50.0);
+    (t.cached_bounds, t.cached_ink, t.xf) = (Some(ink), Some((ink, Some(ink))), Affine::IDENTITY);
+    let style = &mut t.runs[0].style;
+    (style.stroke, style.stroke_width, style.stroke_miter_limit) = (Paint::solid(Color::BLACK), 10.0, 10.0);
+    assert!((t.letters_past_bounds() - 40.0 * std::f64::consts::SQRT_2).abs() < 1e-9, "the miter spikes of the strokes");
 }
 
 /// Type that is joined to other type keeps its fitted gradients fitted.

@@ -175,6 +175,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "artboardUpdateWhileDragging",
         "With Fade Region Outside Artboard on, the area outside the artboards stays dark while you drag with the Artboard tool.",
     ),
+    (
+        "convertToArtboardsOffset",
+        "How far Convert to Artboards moves each edge of a new artboard out from the object's bounds; a negative value moves it in.",
+    ),
     // Type
     (
         "typeSizeIncrement",
@@ -238,6 +242,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ("typedLists", "Typing a list marker such as 1. or * and then a space at the start of a paragraph makes the paragraph a list."),
     ("fontsFolder", "Fonts in this folder show in the font menus and can be used without being installed."),
     (
+        "loadDocumentFonts",
+        "A document that opens without some of its fonts uses the matching ones in the Fonts folder next to it while it is open; nothing is copied or installed.",
+    ),
+    (
         "overrideCharColor",
         "Applying a graphic style to type removes the characters' own fill or stroke where the style has one, so the style's paint shows.",
     ),
@@ -280,6 +288,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     (
         "reshapeKeepsHandleAngles",
         "When you drag a curved segment, both of its handles keep their directions and only change length; a handle pushed through its anchor makes that anchor a corner. Shift-drag overrides this and bends perpendicular to the chord, which can change both handle directions.",
+    ),
+    (
+        "cmdDragScalesHandles",
+        "With the Direct Selection tool, a Cmd/Ctrl-drag of a direction handle lengthens or shortens both handles of its anchor by the same percentage and keeps their directions. When off, it mirrors the opposite handle at the same length.",
     ),
     ("anchorSize", "The size of anchor points and direction handle ends on the canvas; larger anchors can also be picked from farther away."),
     ("handleStyle", "Draws the ends of direction handles as solid dots, hollow dots or larger solid dots."),
@@ -412,6 +424,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "How near on screen the pointer or a dragged point must come to art for Smart Guides to snap to it; the distance is the same at every zoom.",
     ),
     ("snapTangent", "Snaps the end of a line segment, or a circle drawn from its center, so that it touches a nearby curve."),
+    (
+        "snapMovedTangent",
+        "With Smart Guides and Snap to Tangent on, dragged art lands where its outline is tangent to a nearby path, or to two paths at once, unless its bounds line up sooner.",
+    ),
     ("snapPerpendicular", "Snaps the end of a line segment so that it meets a nearby straight segment at a right angle."),
     (
         "snapActiveArtboardOnly",
@@ -660,7 +676,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     (
         "blackOutput",
-        "Output All Blacks as Rich Black draws pure CMYK black as RGB black in RGB and grayscale raster exports and Print as Bitmap; it does not change vector exports, CMYK JPEG, TIFF and PSD, or other printing.",
+        "Output All Blacks as Rich Black draws pure CMYK black as RGB black in RGB and grayscale raster exports, Print as Bitmap, and the art (not images or art printed as pixels) of CMYK documents that a Windows printer driver prints in sRGB without a printer profile; it does not change vector exports, CMYK JPEG, TIFF and PSD, or other printing.",
     ),
     // Devices
     (

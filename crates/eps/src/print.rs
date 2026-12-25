@@ -137,7 +137,7 @@ fn sheet(p: &PrintPage, job: &PrintJob, fonts: Option<&RefCell<FontJob>>) -> Res
     }
     let opts = |region: Rect| EpsOptions { level: job.level, region, ..EpsOptions::default() };
     let art_opts = opts(r);
-    let art = Scene::new(p.doc, &art_opts).on_plate(p.ink.is_some()).with_fonts(fonts).run();
+    let art = Scene::new(p.doc, &art_opts).on_plate(p.ink.is_some()).on_composite(p.ink.is_none()).with_fonts(fonts).run();
     // The marks' area: the drawing space the page shows (within the tile).
     let paper = Rect::new(0.0, 0.0, w, h);
     let shown = if p.view.determinant().abs() > 1e-12 { p.view.inverse().transform_rect_bbox(paper) } else { paper };
@@ -146,7 +146,7 @@ fn sheet(p: &PrintPage, job: &PrintJob, fonts: Option<&RefCell<FontJob>>) -> Res
     // the copies show.
     let shown = moves.iter().map(|m| shown - *m).reduce(|a, b| a.union(b)).unwrap_or(shown);
     let marks_opts = opts(shown);
-    let marks = p.marks.map(|m| Scene::new(p.doc, &marks_opts).with_fonts(fonts).run_node(m));
+    let marks = p.marks.map(|m| Scene::new(p.doc, &marks_opts).on_composite(p.ink.is_none()).with_fonts(fonts).run_node(m));
     let mut page_fonts = String::new();
     if let Some(f) = fonts.filter(|f| f.borrow().mode != PrintFonts::Complete) {
         let used = used_glyphs(std::iter::once(&art).chain(marks.as_ref()));

@@ -4,7 +4,7 @@ use vectorcraft_doc::cancel;
 use vectorcraft_text::with_deep_stack;
 
 use super::cid::drawn_paths;
-use super::state::Builder;
+use super::state::{Builder, touches};
 use super::{
     Affine, Arc, Artboard, AtomicBool, BlendMode, ColorMode, Colors, Context, CropTo, Document, FillRule, HashMap, HashSet, ImportOptions,
     ImportReport, InterpreterCache, InterpreterSettings, InterpreterWarning, LayerColor, MAX_NESTING, Mutex, Node, NodeKind, Ocgs, Ordering, Paint,
@@ -46,6 +46,10 @@ const MAX_OBJECTS: usize = vectorcraft_doc::node::MAX_READ_NODES / 2;
 
 /// Warning: the import reached [`MAX_OBJECTS`].
 pub(super) const TOO_MANY_OBJECTS: &str = "the file draws more objects than can be imported: the rest were left out";
+
+/// Warning: [`MAX_OBJECTS`] left no room for the clip group of a clip larger than the artboard.
+pub(super) const CLIPS_LEFT_OUT: &str =
+    "the file draws more objects than can be imported: art cut by a clipping path larger than its artboard opened unclipped";
 
 /// [`MAX_OBJECTS`], lowered by tests that need an import past it.
 #[cfg(not(test))]
@@ -224,6 +228,11 @@ fn group_layer(
     Some(l)
 }
 
+/// How far round the artboard of a `.ai` page its art is drawn, in points: farther than an
+/// artboard's own art reaches, and less than the ±32767 box a form with no extent of its own has,
+/// so that box covers the whole view and clips nothing.
+pub(super) const AI_VIEW: f64 = 16_384.0;
+
 /// The note on a file carrying an editor's private data (#472): its PDF part, the one read, holds
 /// only the art on its artboards (art on the pasteboard is in the private data alone).
 pub const OFF_ARTBOARD_NOTE: &str =
@@ -231,6 +240,9 @@ pub const OFF_ARTBOARD_NOTE: &str =
 
 /// Warning: art reaching past the page box was clipped to it.
 pub const PAST_PAGE_NOTE: &str = "art reaching past the page was clipped to it, as PDF viewers show it";
+
+/// How far past its page box, in points, a page's art may reach and still import unclipped.
+pub const PAGE_EDGE_TOLERANCE: f64 = 0.01;
 
 /// Warning: glyphs were kept as outlines rather than read as type.
 pub const OUTLINED_TEXT_NOTE: &str = "text was converted to outlines";
@@ -467,6 +479,8 @@ fn read_opened(
     // round every artboard, so no page's bleed reaches into the next artboard.
     let [_, _, bleed_left, bleed_right] = doc.setup.bleed;
     let spacing = opts.artboard_gap + bleed_left + bleed_right;
+    b.shared_pages = picked.len() > 1;
+    b.fits_art = opts.crop == CropTo::Bounding;
     for (i, &number) in picked.iter().enumerate() {
         report_page_start(i, picked.len())?;
         let Some(page) = pages.get(number) else { continue };
@@ -480,9 +494,13 @@ fn read_opened(
             let into_trim = Affine::new([unit, 0.0, 0.0, -unit, -trim.x0 * unit, trim.y1 * unit]);
             first_trim_transform = xf * into_trim.inverse();
         }
-        b.page = ab;
+        // A PDF-compatible `.ai` (the editor's private data next to the PDF art).
+        let ai = crate::pages::has_private_data(page);
+        let shown = xf.transform_rect_bbox(crate::pages::page_box(page, CropTo::Crop));
+        let view = b.place_page(ab, shown, ai.then(|| crate::pages::boxes(page, xf)));
         // The first id of this page's art.
         let first_id = b.next;
+        b.pages.starts.push(vectorcraft_doc::NodeId(first_id));
         #[cfg(any(test, feature = "read-count"))]
         crate::import_scan::FORM_CONTENT_WALKED.set(0);
         let scan = scan_page(page, &mut ocgs, all_on, &mut b.fonts, pdf.decode_limits().max_decoded_stream());
@@ -493,7 +511,10 @@ fn read_opened(
         // page keeps them only when it uses such an ink and the interpreter draws as many paths
         // there as the walk counts.
         let tied = scan.inks.iter().any(|n| b.colors.tied(n));
-        if !(tied && drawn_paths(page, Context::new(xf, ab, &cache, pdf.xref(), settings.clone())) == Some(scan.paints.len())) {
+        let placed = ai && !scan.shadings.is_empty();
+        let counted = (tied || placed) && drawn_paths(page, Context::new(xf, view, &cache, pdf.xref(), settings.clone())) == Some(scan.paints.len());
+        scan.shadings_placed = counted;
+        if !(tied && counted) {
             scan.inks.clear();
         }
         if route {
@@ -502,7 +523,7 @@ fn read_opened(
             merge_order(&mut order, &mut known, &marked);
         }
         scan.bind_type3_image_glyphs(pdf.xref(), &cache, &settings);
-        let mut ctx = Context::new(xf, ab, &cache, pdf.xref(), settings.clone());
+        let mut ctx = Context::new(xf, view, &cache, pdf.xref(), settings.clone());
         b.begin_page(scan);
         let drawn = craft::pdf::interpret_page(page, &mut ctx, &mut b);
         // The page's shadings take their evaluations while it is drawn: they count even when the
@@ -514,8 +535,6 @@ fn read_opened(
             return page_read_result(Err(crate::import_scan::incomplete_content()));
         }
         let mut parts = b.end_page();
-        // A PDF-compatible `.ai` (the editor's private data next to the PDF art).
-        let ai = crate::pages::has_private_data(page);
         if ai {
             drop_page_fill(&mut parts, xf.transform_rect_bbox(crate::pages::page_box(page, CropTo::Crop)));
             b.warn(OFF_ARTBOARD_NOTE);
@@ -525,7 +544,7 @@ fn read_opened(
         // draws it shifted by its own artboard spacing), so keep it only where it belongs.
         if picked.len() > 1 {
             for (_, art) in &mut parts {
-                art.retain(|n| n.visual_bounds().is_none_or(|r| r.x0 <= ab.x1 && r.x1 >= ab.x0 && r.y0 <= ab.y1 && r.y1 >= ab.y0));
+                art.retain(|n| n.visual_bounds().is_none_or(|r| touches(r, ab)));
             }
             parts.retain(|(_, art)| !art.is_empty());
         }
@@ -537,8 +556,7 @@ fn read_opened(
         // The crop box is what viewers show, whichever box the artboard takes. Not in a
         // PDF-compatible `.ai`: its PDF part stands in for the editable document, whose art
         // crossing the artboard edge isn't clipped, so it opens whole (#646).
-        let shown = xf.transform_rect_bbox(crate::pages::page_box(page, CropTo::Crop));
-        let page_box = shown.inflate(0.01, 0.01);
+        let page_box = shown.inflate(PAGE_EDGE_TOLERANCE, PAGE_EDGE_TOLERANCE);
         if !ai && clip_past_page(&mut parts, &mut b, shown, page_box) {
             b.warn(PAST_PAGE_NOTE);
         }
@@ -558,7 +576,7 @@ fn read_opened(
         art_boxes |= crate::pages::states_art(page);
         let mut right = ab.x1;
         if opts.crop == CropTo::Bounding
-            && let Some(art) = vectorcraft_doc::live::nodes_bounds(&children)
+            && let Some(art) = shown_bounds(&children)
         {
             right = right.max(art.x1);
             if ai && pages.len() == 1 {
@@ -633,7 +651,7 @@ fn read_opened(
         };
         if let Some(art) = layer.children_mut() {
             keep_file_fonts(art, &b.lines, &kept, &b.images);
-            crate::import_lines::rebuild(art, &b.lines);
+            crate::import_lines::rebuild(art, &b.lines, &b.pages);
         }
         doc.layers.push(Arc::new(layer));
     }
@@ -720,6 +738,17 @@ fn drop_page_fill(parts: &mut Vec<(Option<usize>, Vec<Arc<Node>>)>, page: Rect) 
             parts.remove(0);
         }
     }
+}
+
+/// Union of the geometric bounds of `nodes`, without the clip groups in them whose clip has no area,
+/// which show none of their art.
+fn shown_bounds(nodes: &[Arc<Node>]) -> Option<Rect> {
+    let bounds = nodes.iter().filter_map(|n| match &n.kind {
+        NodeKind::Group { children, clip: false } => shown_bounds(children),
+        NodeKind::Group { clip: true, .. } => n.geometric_bounds().filter(|b| b.area() > 0.0),
+        _ => n.geometric_bounds(),
+    });
+    bounds.reduce(|a, b| a.union(b))
 }
 
 /// Is this art text and nothing else (in groups and clips), with some text?
@@ -848,6 +877,7 @@ fn clip_past_page(parts: &mut [(Option<usize>, Vec<Arc<Node>>)], b: &mut Builder
             if n.visual_bounds().is_some_and(|r| !contains(page_box, r)) {
                 let clip = Arc::new(b.clip_node(&shown.to_path(0.1), FillRule::NonZero));
                 *n = Arc::new(Node::new(b.id(), NodeKind::Group { children: vec![clip, n.clone()], clip: true }));
+                b.pages.clips.insert(n.id);
                 clipped = true;
             }
         }
