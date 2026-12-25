@@ -2,13 +2,14 @@ use super::actual_text::ActualGlyph;
 use super::cid::{CidText, FontInfo, comparable, font_chars, identify_glyph, matching_face, replacement, unify_radical};
 use super::entry::{
     AI_VIEW, CLIPS_LEFT_OUT, CONFLICTING_GLYPHS_NOTE, MAX_NESTED, OVERPRINT_UNREAD, OVERPRINT_ZERO_MODE, PATTERN_REUSE, RESHAPED_TEXT_NOTE,
-    TEXT_OUTLINES, TOO_MANY_OBJECTS, UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE, UNSORTED, max_objects,
+    TEXT_LINE_OUTLINES, TEXT_OUTLINES, TOO_MANY_OBJECTS, UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE, UNSORTED, max_objects,
 };
 use super::reshaped;
 use super::state::{
-    Builder, Frame, FrameKind, GlyphRun, HeldStroke, Saved, bounds, gray_png, grouped, mean_scale, opacity_in_range, paints, round3, same_stroke,
-    stroke_layer, touches, type_stroke,
+    Builder, Frame, FrameKind, GlyphRun, HeldStroke, PatternReading, Saved, bounds, gray_png, grouped, mean_scale, opacity_in_range, paints, round3,
+    same_stroke, stroke_layer, touches, type_stroke,
 };
+use super::stretched::same_ctm;
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, BfString, BlendMode, CacheKey, Color, Colors, Families, FillLayer, FillRule, FunctionBudget,
     FunctionPaint, HashMap, HashSet, ImageBlob, ImageObject, Knockout, Look, MaskSpec, MaskType, Native, Node, NodeId, NodeKind, OpacityMask, Paint,
@@ -19,6 +20,7 @@ use super::{
 use crate::import_fonts::program_facts;
 use crate::import_text::{in_reading_order, outlines_glyph};
 use crate::import_transfer::{TRANSFER_NOTE, Transfer, blends};
+use vectorcraft_doc::stroke_geometry::stretched::{LINE_OUTLINE, shown_scale};
 use vectorcraft_text::FileFontInfo;
 
 /// The most lines of type kept for a text-showing operator's stroke pass ([`Builder::park_text`]):
@@ -137,6 +139,11 @@ impl<'p> Builder<'p> {
             last_fill: None,
             lines: HashMap::new(),
             pages: Default::default(),
+            line_outlines: true,
+            outlined: 0,
+            enlarged: 1.0,
+            sized: false,
+            outlined_lines: HashMap::new(),
         }
     }
 
@@ -586,7 +593,8 @@ impl<'p> Builder<'p> {
         // their stroke, so they stay together.
         let of_type = |n: &Arc<Node>| {
             let items = &n.appearance.items;
-            matches!(n.kind, NodeKind::Text(_)) || (!items.is_empty() && items.iter().all(|i| matches!(i, AppearanceItem::Stroke(_))))
+            let stroked = !items.is_empty() && items.iter().all(|i| matches!(i, AppearanceItem::Stroke(_)));
+            matches!(n.kind, NodeKind::Text(_)) || stroked || self.outlined_lines.contains_key(&n.id)
         };
         let joins = |a: usize, b: usize| groups.get(a) == groups.get(b) && [a, b].iter().all(|i| children.get(*i).is_some_and(of_type));
         for i in 1..cut.len() {
@@ -611,7 +619,7 @@ impl<'p> Builder<'p> {
                 // Another artboard's art ([`Self::shared_pages`]): in the clip group it would stay.
                 // A group the file draws stays whole.
                 run.retain(|n| self.reach(n).is_none_or(|b| touches(b, self.page)));
-                if run.is_empty() {
+                if self.only_unpainted_lines(&run) {
                     continue;
                 }
             }
@@ -671,22 +679,20 @@ impl<'p> Builder<'p> {
         if run.path.elements().is_empty() {
             return;
         }
-        let mut ap = Appearance::default();
-        match &run.stroke {
+        let mut n = match &run.stroke {
             None => {
                 let mut f = FillLayer::new(run.paint);
                 (f.opacity, f.overprint) = (run.opacity, run.overprint);
-                ap.items.push(AppearanceItem::Fill(f));
+                let ap = Appearance { items: vec![AppearanceItem::Fill(f)], ..Default::default() };
+                Node::path(self.id(), PathData::from_bezpath(&run.path), ap)
             }
             Some(p) => {
-                let mut st = stroke_layer(run.paint, run.opacity, p, run.scale, self.strokes_in_range);
-                st.overprint = run.overprint;
-                ap.items.push(AppearanceItem::Stroke(st));
+                let Some(n) = self.line_node(&run.path, run.ctm, p, (run.paint, run.opacity, run.overprint)) else { return };
+                n
             }
-        }
-        let id = self.id();
-        let mut n = Node::path(id, PathData::from_bezpath(&run.path), ap);
-        n.name = Some(TEXT_OUTLINES.into());
+        };
+        let of_line = n.name.as_deref() == Some(LINE_OUTLINE);
+        n.name = Some(if of_line { TEXT_LINE_OUTLINES } else { TEXT_OUTLINES }.into());
         self.push_node(n);
     }
 
@@ -1070,7 +1076,7 @@ impl<'p> Builder<'p> {
                         && r.opacity == g.opacity
                         && r.overprint == g.overprint
                         && same_stroke(r.stroke.as_ref(), g.stroke.as_ref())
-                        && (r.scale - g.scale).abs() < 1e-9
+                        && same_ctm(r.ctm, g.ctm, g.stroke.is_some())
                 });
             match &mut self.glyphs {
                 Some(r) if same => r.path.extend(g.path.iter()),
@@ -1116,10 +1122,15 @@ impl<'p> Builder<'p> {
         if !outlines_glyph(&bp, *ink, area) {
             return false;
         }
-        let mut st = stroke_layer(p, opacity, props, mean_scale(transform), self.strokes_in_range);
         // Every painted path takes its turn in the scan's overprint list, a held one too.
-        st.overprint = self.path_overprint();
-        let n = Node::path(self.id(), PathData::from_bezpath(&bp), Appearance { items: vec![AppearanceItem::Stroke(st)], ..Default::default() });
+        let overprint = self.path_overprint();
+        // Its line may paint nothing (a gap of its dashes), but the type is stroked all the same.
+        let n = self.line_node(&bp, transform, props, (p.clone(), opacity, overprint)).unwrap_or_else(|| {
+            let mean = mean_scale(transform);
+            let mut st = stroke_layer(p, opacity, props, (mean, mean), self.strokes_in_range);
+            st.overprint = overprint;
+            self.unpainted_line(bp, st)
+        });
         if let Some(line) = &mut self.text {
             line.held.push(n);
         }
@@ -1201,13 +1212,21 @@ impl<'p> Builder<'p> {
     /// What soft mask `m` does (read once per mask and placement).
     pub(super) fn soft_mask(&mut self, m: &SoftMask<'_>) -> Arc<MaskSpec> {
         let key = m.cache_key();
-        if let Some(s) = self.masks.get(&key) {
+        if let Some((s, size)) = self.masks.get(&key)
+            && size.is_none_or(|size| size == self.enlarged)
+        {
+            self.sized |= size.is_some();
             return s.clone();
         }
         let page = self.page;
+        let mut sized_around = false;
         let saved = std::mem::replace(&mut self.white_images, m.mask_type() == MaskType::Alpha);
         let scope = (m.mask_type() == MaskType::Luminosity).then(|| crate::import_scan::ImageScope::Mask(m.id()));
-        let art = self.nested(page, BlendMode::Normal, scope, |b| m.interpret(b));
+        let art = self.nested(page, BlendMode::Normal, scope, |b| {
+            // The lines drawn before the mask, finished by now, are none of its art.
+            sized_around = std::mem::take(&mut b.sized);
+            m.interpret(b);
+        });
         self.white_images = saved;
         let mut transfer = None;
         let spec = match art {
@@ -1244,7 +1263,9 @@ impl<'p> Builder<'p> {
             Some(t) => self.transferred(t, spec),
             None => spec,
         });
-        self.masks.insert(key, spec.clone());
+        let size = self.sized.then_some(self.enlarged);
+        self.sized |= sized_around;
+        self.masks.insert(key, (spec.clone(), size));
         spec
     }
 
@@ -1317,39 +1338,49 @@ impl<'p> Builder<'p> {
         let key = (t.cache_key(), stroke);
         let tile = Rect::from_origin_size(t.bbox.origin(), (t.x_step.abs().max(1e-3) as f64, t.y_step.abs().max(1e-3) as f64));
         let xf = t.matrix * Affine::translate(tile.origin().to_vec2());
+        let enlarged = self.enlarged;
+        let shown = shown_scale(enlarged, t.matrix);
         // An uncoloured pattern draws in the current colour: read it again unless it always
-        // drew the same.
-        if let Some((n, seen)) = self.pattern_keys.get(&key)
-            && *n >= PATTERN_REUSE
-            && let [(_, name)] = seen.as_slice()
+        // drew the same at this size.
+        let mut seen = self.pattern_keys.get(&key).into_iter().flatten().filter(|r| r.fits(shown));
+        if let (Some(made), None) = (seen.next(), seen.next())
+            && made.times >= PATTERN_REUSE
         {
-            return Some(Paint::Pattern { pattern: name.clone(), xf });
+            self.sized |= made.size.is_some();
+            return Some(Paint::Pattern { pattern: made.name.clone(), xf });
         }
         // A swatch is shared with uses outside an alpha mask, and pattern paints keep their
         // colours there: its images are read as they are.
         let white = std::mem::take(&mut self.white_images);
+        let mut sized_around = false;
         let scope = crate::import_scan::ImageScope::Pattern(t.cache_key());
         let seen = std::mem::replace(&mut self.seen, t.bbox);
         let art = self.nested(Rect::ZERO, BlendMode::Normal, Some(scope), |b| {
+            // What was drawn before the pattern is finished by now, for its own size.
+            b.enlarged = shown;
+            sized_around = std::mem::take(&mut b.sized);
             // A cell whose content can't be decoded is empty.
             let _ = t.interpret(b, Affine::IDENTITY, stroke);
         });
         self.seen = seen;
         self.white_images = white;
+        self.enlarged = enlarged;
+        let size = self.sized.then_some(shown);
+        self.sized |= sized_around;
         let art = art?;
         let sig = paints(&art);
-        let entry = self.pattern_keys.entry(key).or_default();
-        entry.0 += 1;
-        let name = match entry.1.iter().find(|(s, _)| *s == sig) {
-            Some((_, name)) => name.clone(),
+        let readings = self.pattern_keys.entry(key).or_default();
+        let name = match readings.iter_mut().find(|r| r.paints == sig && r.fits(shown)) {
+            Some(made) => {
+                made.times = made.times.saturating_add(1);
+                made.name.clone()
+            }
             None => {
                 let name = self.colors.take_pattern_name(self.patterns.len() + 1);
                 let mut def = PatternDef::new(&name, art);
                 def.tile = tile;
                 self.patterns.push(def);
-                if let Some(e) = self.pattern_keys.get_mut(&key) {
-                    e.1.push((sig, name.clone()));
-                }
+                readings.push(PatternReading { paints: sig, name: name.clone(), size, times: 1 });
                 name
             }
         };
@@ -1716,18 +1747,18 @@ impl<'p> Builder<'p> {
     }
 
     /// Glyph `o` of the open line of type, placed by `m` and drawn with `drawn` (its paint, and its
-    /// stroke when it is stroked), as the outline it is kept as if the line is
-    /// ([`Self::end_text`]). Nothing for a glyph that shows nothing.
+    /// stroke, drawn under the matrix `ctm`, when it is stroked), as the outline it is kept as if
+    /// the line is ([`Self::end_text`]). Nothing for a glyph that shows nothing.
     pub(super) fn keep_glyph(
         &mut self,
         o: &craft::pdf::interpret::font::OutlineGlyph,
         m: Affine,
         drawn: Option<(Paint, Option<StrokeProps>)>,
         opacity: f32,
-        scale: f64,
+        ctm: Affine,
         overprint: bool,
     ) {
-        if let Some(g) = glyph_run(o, m, drawn, opacity, scale, overprint) {
+        if let Some(g) = glyph_run(o, m, drawn, opacity, ctm, overprint) {
             self.text_glyphs.push(g);
         }
     }
@@ -1870,7 +1901,6 @@ impl<'p> Builder<'p> {
         if self.text_as != TextAs::Text || self.nested > 0 || self.actual.textless() {
             return false;
         }
-        let scale = mean_scale(ctm);
         let authored = self.actual.active();
         let key = o.font_cache_key();
         let glyph = o.glyph_id().to_u32();
@@ -1981,7 +2011,7 @@ impl<'p> Builder<'p> {
         };
         if authored {
             let stroke = drawn.and_then(|(_, stroke)| stroke);
-            self.actual_glyph(o, m, at, look, opacity, ActualGlyph { own: text, stroke, scale, overprint, upright });
+            self.actual_glyph(o, m, at, look, opacity, ActualGlyph { own: text, stroke, ctm, overprint, upright });
             return true;
         }
         let advance = width.map_or(at.size * 0.5, |w| w as f64 / 1000.0 * at.size * at.h_scale / 100.0);
@@ -2012,7 +2042,7 @@ impl<'p> Builder<'p> {
         if let Some(s) = &look.stroke
             && stroking
         {
-            let glyph = glyph_run(o, m, drawn.clone(), opacity, scale, overprint);
+            let glyph = glyph_run(o, m, drawn.clone(), opacity, ctm, overprint);
             let h = HeldStroke { font: key, at, opacity, text: text.clone(), stroke: s.clone(), overprint, glyph, actual: false, first: (0, 0) };
             if self.hold_stroke(h) {
                 return true;
@@ -2026,7 +2056,7 @@ impl<'p> Builder<'p> {
         {
             // Kept as outlines like the glyphs filled only (below), upright ones too: a vertical
             // line with a glyph its kept font can't hold comes in as all its outlines.
-            self.keep_glyph(o, m, drawn, opacity, scale, overprint);
+            self.keep_glyph(o, m, drawn, opacity, ctm, overprint);
             return true;
         }
         // Stroked type of its own ends the stroke pass of the glyphs filled before it.
@@ -2061,7 +2091,7 @@ impl<'p> Builder<'p> {
         // Its ink: a stroke the file draws as outlines of the glyphs is told by it.
         let mut ink = outline;
         let painted = drawn.is_some();
-        self.keep_glyph(o, m, drawn, opacity, scale, overprint);
+        self.keep_glyph(o, m, drawn, opacity, ctm, overprint);
         if let Some(line) = &mut self.text
             && !ink.elements().is_empty()
         {
@@ -2112,7 +2142,7 @@ pub(super) fn glyph_run(
     m: Affine,
     drawn: Option<(Paint, Option<StrokeProps>)>,
     opacity: f32,
-    scale: f64,
+    ctm: Affine,
     overprint: bool,
 ) -> Option<GlyphRun> {
     let (paint, stroke) = drawn?;
@@ -2121,7 +2151,7 @@ pub(super) fn glyph_run(
         return None;
     }
     path.apply_affine(m);
-    Some(GlyphRun { path, paint, opacity, stroke, scale, overprint })
+    Some(GlyphRun { path, paint, opacity, stroke, ctm, overprint })
 }
 
 /// The characters of one glyph in the order they are drawn: a PDF names a ligature's characters

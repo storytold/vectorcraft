@@ -794,10 +794,12 @@ impl Writer<'_> {
         // The tile's effects are its own, not those of a drawn look that first uses it, and it isn't a
         // copy, whatever copy of art first uses it. One period that repeats the art holds copies of it.
         let used_in = (std::mem::take(&mut self.in_look), std::mem::replace(&mut self.copied, u32::from(repeated.is_some())));
+        let rebound = self.on_path.rebound;
         for a in folded.as_ref().unwrap_or(&def.art) {
             self.node(a);
         }
         (self.in_look, self.copied) = used_in;
+        self.on_path.rebound = rebound;
         self.hidden -= 1;
         self.nest -= 1;
         let art;

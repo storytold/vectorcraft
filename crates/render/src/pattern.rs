@@ -570,7 +570,16 @@ fn rasterize_as<T>(
     });
     let repeats = r.band_pixels.repeated_draws(&band_pixels);
     let pixels = finish(r, &mut ctx);
+    // Nothing ends the frames of a tile.
+    r.brushes.sweep(r.stamp);
     (pixels, r.image_left_out.take().unwrap_or(false) || images_left_out() > pattern_images_left_out, band_pixels, repeats)
+}
+
+/// Draws a tile without art in `r`, for tests of what the renderer keeps between tiles.
+#[cfg(test)]
+pub(crate) fn draw_blank_tile(r: &mut Renderer, doc: &Document) {
+    let at = (Rect::new(0.0, 0.0, 8.0, 8.0), (8, 8), true);
+    rasterize_as(r, doc, &PatternDef::new("Blank", Vec::new()), at, TileDraw::default(), (false, false, false, false), |_, _| ());
 }
 
 /// The most pattern tiles drawn one inside another. A pattern inside that many tiles paints a gray

@@ -586,7 +586,7 @@ fn rebuilt(d: &mut Document, lines: Vec<(Node, crate::import_text::LineFacts)>, 
     let mut g = Node::new(d.alloc_id(), NodeKind::Group { children, clip: false });
     group(&mut g);
     let mut nodes = vec![std::sync::Arc::new(g)];
-    crate::import_lines::rebuild(&mut nodes, &facts, &Default::default());
+    crate::import_lines::rebuild(&mut nodes, &facts, &Default::default(), &Default::default());
     nodes[0].children().unwrap().to_vec()
 }
 
