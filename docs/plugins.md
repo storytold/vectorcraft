@@ -1779,7 +1779,7 @@ For an **object filter**, the output is the new state of the input objects:
   calls), or generated art that maps a symbol is drawn again (the symbol may be renamed since); the new document an importer makes has none. A name in the
   output means the document's symbol of that name once the filter's calls have run. When it has none because a call
   renamed the symbol, the name the filter was given stands for the renamed symbol, unless a call also redefined the
-  symbol's art: the output then has to give the new name. Checking the
+  symbol's art: the output then has to give the new name. A symbol that a call deleted may still be named. Checking the
   symbol art that the visible 3D effects of one output map may take as much work as cutting 64,000,000 points at the
   objects' faces, reading or outlining an anchor of the art counting as 16. Building the solids and surfaces of the 3D
   effects one output adds may take 1,000,000,000 steps together: a face counts as 32, a point of an outline as 8, and an

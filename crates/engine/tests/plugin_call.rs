@@ -268,6 +268,88 @@ fn a_symbol_that_only_a_call_mapped_may_not_be_named_once_deleted() {
     run(&mut s, "plugin.remove", json!({"id": "test.call.deletes"}));
 }
 
+/// Two objects, each with a 3D effect that maps a symbol of its own (`Mark`, then `Star`), and a
+/// selected object to redefine a symbol with → their ids.
+fn two_mapped_solids(s: &mut Session) -> (u64, u64, u64) {
+    let mut solids = [0; 2];
+    for (i, (name, x)) in [("Mark", 200), ("Star", 220)].into_iter().enumerate() {
+        let art = run(s, "shape.rectangle", json!({"x": x, "y": 10, "width": 10, "height": 10}));
+        run(s, "threeD.addGraphic", json!({"name": name, "ids": [art["id"]]}));
+        let solid = run(s, "shape.rectangle", json!({"x": x + 50, "y": 10, "width": 50, "height": 50}));
+        let params = json!({"depth": 10, "graphics": [{"symbol": name}]});
+        run(s, "effect.apply", json!({"ids": [solid["id"]], "effect": "threeD.extrude", "item": null, "params": params}));
+        solids[i] = solid["id"].as_u64().unwrap();
+    }
+    let art = run(s, "shape.rectangle", json!({"x": 10, "y": 100, "width": 20, "height": 20}))["id"].as_u64().unwrap();
+    run(s, "select.set", json!({"ids": [art]}));
+    (solids[0], solids[1], art)
+}
+
+/// Runs a filter on `ids` that makes `calls` and then maps symbol `name` onto the first of `ids`.
+/// The calls are made without the filter first and undone: it drops their results.
+fn run_mapping(s: &mut Session, calls: &[(&str, Value)], ids: &[u64], name: &str) -> Result<Value, String> {
+    let before = s.doc().unwrap().doc.clone();
+    for (cmd, args) in calls {
+        run(s, cmd, args.clone());
+    }
+    for _ in calls {
+        run(s, "edit.undo", json!({}));
+    }
+    assert_eq!(s.doc().unwrap().doc, before);
+    let effect = json!({"id": "threeD.extrude", "params": {"depth": 20, "graphics": [{"symbol": name}]}});
+    let mut objects = vec![json!({"id": ids[0], "effects": [effect]})];
+    objects.extend(ids[1..].iter().map(|id| json!({"id": id})));
+    let allowlist = json!(calls.iter().map(|(cmd, _)| cmd).collect::<std::collections::BTreeSet<_>>()).to_string();
+    let args: Vec<String> = calls.iter().map(|(_, args)| args.to_string()).collect();
+    let calls: Vec<(&str, &str)> = calls.iter().zip(&args).map(|((cmd, _), args)| (*cmd, args.as_str())).collect();
+    install_calls_returning(s, "test.call.maps", &allowlist, &calls, &json!({"objects": objects}).to_string());
+    let r = s.execute("plugin.run", &json!({"id": "test.call.maps", "ids": ids})).map_err(|e| e.to_string());
+    run(s, "plugin.remove", json!({"id": "test.call.maps"}));
+    r
+}
+
+/// A symbol that the calls renamed and redefined may not be named by the name the filter was given,
+/// also when a call took the effect that mapped it off the object.
+#[test]
+fn a_redefined_symbol_may_not_be_named_as_before_when_no_object_maps_it() {
+    let mut s = document();
+    let (solid, _, art) = two_mapped_solids(&mut s);
+    let before = s.doc().unwrap().doc.clone();
+    let calls = [
+        ("symbol.options", json!({"name": "Mark", "newName": "Logo"})),
+        ("symbol.update", json!({"name": "Logo", "ids": [art]})),
+        ("effect.remove", json!({"ids": [solid], "index": 0, "item": null})),
+    ];
+    let e = run_mapping(&mut s, &calls, &[solid], "Mark").unwrap_err();
+    assert!(e.contains("objects[0].effects") && e.contains("no symbol named `Mark`"), "{e}");
+    assert_eq!(s.doc().unwrap().doc, before);
+    run_mapping(&mut s, &calls, &[solid], "Logo").unwrap();
+    let effects = &s.doc().unwrap().doc.node(vectorcraft_doc::NodeId(solid)).unwrap().appearance.effects;
+    assert_eq!(effects[0].params["graphics"][0]["symbol"], json!("Logo"));
+}
+
+/// A symbol that a call deleted may still be named, also when the calls renamed and redefined the
+/// symbol of another object the filter was given.
+#[test]
+fn a_deleted_symbol_may_be_named_beside_one_that_was_redefined() {
+    let mut s = document();
+    let (marked, starred, art) = two_mapped_solids(&mut s);
+    let before = s.doc().unwrap().doc.clone();
+    let calls = [
+        ("symbol.delete", json!({"names": ["Mark"]})),
+        ("symbol.options", json!({"name": "Star", "newName": "Logo"})),
+        ("symbol.update", json!({"name": "Logo", "ids": [art]})),
+    ];
+    let e = run_mapping(&mut s, &calls, &[starred, marked], "Star").unwrap_err();
+    assert!(e.contains("objects[0].effects") && e.contains("no symbol named `Star`"), "{e}");
+    assert_eq!(s.doc().unwrap().doc, before);
+    run_mapping(&mut s, &calls, &[marked, starred], "Mark").unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!(doc.symbols.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(), ["Logo"], "the calls ran");
+    let effects = &doc.node(vectorcraft_doc::NodeId(marked)).unwrap().appearance.effects;
+    assert_eq!(effects[0].params["graphics"][0]["symbol"], json!("Mark"));
+}
+
 /// Arguments that carry a file or folder key at any depth, such as an effect's
 /// `textureImage.path`, are refused before the command runs, so no file is read; arguments nested
 /// without one run.
