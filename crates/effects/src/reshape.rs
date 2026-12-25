@@ -1951,6 +1951,71 @@ impl Drop for InlineFrame {
     }
 }
 
+thread_local! {
+    /// How many [`ShapeSources`] are held, and how many objects have been numbered while one was.
+    static SHAPE_SOURCES: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
+}
+
+/// While held, the shapes that evaluating art on this thread makes are marked with the type object, or
+/// the path without a fill, that they outline and with whether they draw only strokes
+/// ([`vectorcraft_doc::NodeExtras::shape_source`]).
+pub(crate) struct ShapeSources;
+
+impl ShapeSources {
+    pub(crate) fn mark() -> Self {
+        let (held, objects) = SHAPE_SOURCES.get();
+        SHAPE_SOURCES.set((held.saturating_add(1), objects));
+        Self
+    }
+
+    fn held() -> bool {
+        SHAPE_SOURCES.get().0 > 0
+    }
+
+    /// The number of the next object, or `None` when shapes are not marked.
+    pub(crate) fn next_object() -> Option<u32> {
+        let (held, objects) = SHAPE_SOURCES.get();
+        if held == 0 {
+            return None;
+        }
+        SHAPE_SOURCES.set((held, objects.wrapping_add(1)));
+        Some(objects)
+    }
+}
+
+impl Drop for ShapeSources {
+    fn drop(&mut self) {
+        let (held, objects) = SHAPE_SOURCES.get();
+        SHAPE_SOURCES.set((held.saturating_sub(1), objects));
+    }
+}
+
+/// Mark `art` and all its members as made from the object numbered `object` when it is given, and with
+/// `stroke` as drawing only strokes. Shapes already marked as strokes stay marked so.
+pub(crate) fn mark_source(art: &mut Node, object: Option<u32>, stroke: bool) {
+    let had = art.extras().shape_source;
+    let stroke = stroke || had.is_some_and(|s| s.stroke);
+    let object = object.or(had.and_then(|s| s.object));
+    art.extras_mut().shape_source = Some(vectorcraft_doc::ShapeSource { object, stroke });
+    for c in art.children_mut().into_iter().flatten() {
+        mark_source(Arc::make_mut(c), object, stroke);
+    }
+}
+
+/// While a [`ShapeSources`] is held, mark `art` as made from what `from` is marked with, and with
+/// `stroke` as drawing only strokes.
+pub(crate) fn keep_source(art: &mut Node, from: Option<&Node>, stroke: bool) {
+    let had = from.and_then(|n| n.extras().shape_source);
+    if ShapeSources::held() && (stroke || had.is_some()) {
+        mark_source(art, had.and_then(|s| s.object), stroke || had.is_some_and(|s| s.stroke));
+    }
+}
+
+/// Does a fill in `items` paint?
+pub(crate) fn paints_a_fill(items: &[AppearanceItem]) -> bool {
+    items.iter().any(|i| i.is_fill() && crate::paints(i))
+}
+
 /// Outline type with its painted frame and give each inline graphic to `place_inline`,
 /// with the text renderer's placement. Share the symbol lookup and inline bounds across placements.
 /// Reserve generated artwork before retaining it. Stop on a reservation or placement error.
@@ -1970,7 +2035,8 @@ pub fn outline_text_with_inlines<E>(
 /// their symbols are looked up in `symbols`. `drawn` adds what type draws beside its glyph outlines
 /// and does not clip by, its painted frame and the art of its colour glyphs. `print` (or a
 /// [`MarkedStrokes`] held) marks the character strokes that became filled paths
-/// ([`vectorcraft_doc::NodeExtras::outlined_text_stroke`]).
+/// ([`vectorcraft_doc::NodeExtras::outlined_text_stroke`]). While a [`ShapeSources`] is held,
+/// every piece is marked with its type object.
 fn outline_text_art<E>(
     symbols: Option<&SymbolBoxes>,
     n: &Node,
@@ -1987,6 +2053,7 @@ fn outline_text_art<E>(
     let (runs, all) = collect_glyph_outlines(t, db, &layout, &reserve)?;
     let bounds = layout.bounds;
     let mut colours = if drawn { outline_colour_glyphs(&layout, t.xf, &reserve)? } else { Default::default() };
+    let object = ShapeSources::next_object();
     let path = |bp: &kurbo::BezPath| PathData::from_bezpath(bp).transformed(t.xf);
     let mut children: Vec<Arc<Node>> = vec![];
     for (i, (bp, run)) in runs.iter().zip(&t.runs).enumerate() {
@@ -2012,6 +2079,7 @@ fn outline_text_art<E>(
         // A stroke outlined for a nonuniform placement is now a filled path, but it still
         // receives the effects of the original stroke row.
         if let Some(stroke) = &mut stroke {
+            keep_source(stroke, None, true);
             if print || marks_strokes() {
                 stroke.extras_mut().outlined_text_stroke = true;
             }
@@ -2026,7 +2094,9 @@ fn outline_text_art<E>(
     let glyphs = |items: &[AppearanceItem]| {
         let mut ap = Appearance { items: items.to_vec(), ..Default::default() };
         ap.pin_gradients(t.xf.transform_rect_bbox(bounds));
-        Arc::new(Node::path(n.id, path(&all), ap))
+        let mut piece = Node::path(n.id, path(&all), ap);
+        keep_source(&mut piece, None, !paints_a_fill(items));
+        Arc::new(piece)
     };
     if !all.elements().is_empty() && !below.is_empty() {
         reserve(1)?;
@@ -2054,7 +2124,14 @@ fn outline_text_art<E>(
             if let Some(doc) = doc {
                 rows.apply_to_art(doc, &mut frame);
             }
+            let stroke = !paints_a_fill(&frame.appearance.items);
+            keep_source(&mut frame, None, stroke);
             children.insert(0, Arc::new(frame));
+        }
+    }
+    if let Some(object) = object {
+        for c in &mut children {
+            mark_source(Arc::make_mut(c), Some(object), false);
         }
     }
     let mut g = Node::group(n.id, children);
@@ -3970,10 +4047,11 @@ pub(crate) fn reshape_leaves_as(art: &mut Node, mut drawn: Node, fx: &[&Effect],
     // `owner` with the Transform effects left out so far hidden ([`reshape_linked_leaves`]).
     let mut applied = Cow::Borrowed(owner);
     for (i, e) in fx.iter().enumerate() {
-        let Some(bounds) = WarpedImages::new().bounds(&drawn).or_else(|| WarpedImages::new().bounds(art)) else { break };
+        let measure = |n: &Node| WarpedImages::new().bounds(n);
+        let Some((measured, bounds)) = measure(&drawn).map(|b| (&drawn, b)).or_else(|| Some((&*art, measure(art)?))) else { break };
         let effect = owner.iter().position(|x| std::ptr::eq(x, *e));
         let e = effect.and_then(|i| applied.get(i)).unwrap_or(e);
-        let params = crate::raster::geometry_params(&applied, e, None, art.id.0);
+        let params = params_on(&applied, e, measured, art.id.0, measure);
         let step = Step { e, params: &params, bounds, seed: art.id.0, effect, apart: false, rows: false, doc, wholes: &wholes, held: false, strict };
         let ran = step.run(art, max, &mut used, copy_whole, None, false, 0);
         if !ran.complete() && strict {
@@ -5943,8 +6021,10 @@ fn transform_item_leaf(leaf: &mut Node, max: Budget, used: &mut Budget, doc: Opt
     let bounds = path.bounds().unwrap_or_default();
     // A path of the leaf's geometry painted by `items` alone, without the leaf's transparency and
     // object effects (the group keeps them).
+    let filled = paints_a_fill(&original.appearance.items);
     let piece = |items: Vec<AppearanceItem>| {
         let mut p = original.clone();
+        keep_source(&mut p, None, filled && !paints_a_fill(&items));
         p.appearance.items = items;
         p.appearance.effects.clear();
         p.appearance.contents_index = None;
