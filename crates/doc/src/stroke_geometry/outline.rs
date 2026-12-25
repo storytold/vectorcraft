@@ -12,6 +12,7 @@ use std::cell::{OnceCell, RefCell};
 
 use crate::image_quad::max_stretch;
 use crate::{Dash, LineCap, LineJoin, StrokeAlign, StrokeLayer, WidthProfile};
+use craft_geom::bez::subpaths;
 use craft_geom::hit::{fill_contains, stroke_contains};
 use craft_geom::{FillRule, PathData, Point, SubPath};
 use craft_pathops::{BoolOp, DEFAULT_PRECISION, PathOpsError, stroke_region, try_boolean, try_unite_all};
@@ -161,11 +162,31 @@ fn probe_bounds(path: &BezPath) -> Rect {
 }
 
 /// Hit a filled outline along `probe`, whether the segment starts inside or reaches its boundary.
-pub(crate) fn segment_meets_outline(path: &BezPath, probe: Line) -> bool {
+fn segment_meets_outline(path: &BezPath, probe: Line) -> bool {
     fill_contains(path, FillRule::NonZero, probe.p0)
         || path.segments().any(|seg| !seg.intersect_line(probe).is_empty())
         || stroke_contains(path, 0.0, PROBE_TOL, probe.p0)
         || stroke_contains(path, 0.0, PROBE_TOL, probe.p1)
+}
+
+/// [`segment_meets_outline`] for the part of `outline` that an aligned stroke paints: `side` is the
+/// whole path, its fill rule and whether the stroke paints inside it. `None` for a stroke that paints
+/// on both sides.
+pub(crate) fn segment_meets_outline_on_side(outline: &BezPath, probe: Line, side: Option<(&BezPath, FillRule, bool)>) -> bool {
+    let Some((path, rule, inside)) = side else { return segment_meets_outline(outline, probe) };
+    // The fill closes each open subpath with a line that is not one of the path's segments.
+    let els = path.elements();
+    let closing = subpaths(path).into_iter().filter(|(_, closed)| !closed).filter_map(|(r, _)| {
+        let (start, end) = (els[r.start].end_point()?, els[r.end - 1].end_point()?);
+        Some(PathSeg::Line(Line::new(end, start)))
+    });
+    // Between these cuts the probe stays on one side of the path.
+    let mut cuts = vec![0.0, 1.0];
+    cuts.extend(path.segments().chain(closing).flat_map(|seg| seg.intersect_line(probe)).map(|hit| hit.line_t.clamp(0.0, 1.0)));
+    cuts.sort_unstable_by(f64::total_cmp);
+    cuts.windows(2)
+        .filter(|t| t[1] > t[0])
+        .any(|t| fill_contains(path, rule, probe.eval(0.5 * (t[0] + t[1]))) == inside && segment_meets_outline(outline, probe.subsegment(t[0]..t[1])))
 }
 
 /// The outlines and input key for a stroke probed on this thread.
