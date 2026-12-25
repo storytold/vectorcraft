@@ -179,10 +179,9 @@ fn drawn_ends(d: &Document, id: NodeId, command: &str) -> Option<[Point; 2]> {
         return None;
     }
     let NodeKind::Path { path, .. } = &d.node(id)?.kind else { return None };
-    match path.subpaths.first()?.anchors.as_slice() {
-        [a, b, ..] if a.p.distance(b.p) > 2e-6 => Some([a.p, b.p]),
-        _ => None,
-    }
+    let anchors = &path.subpaths.first()?.anchors;
+    let (a, b) = (anchors.first()?.p, anchors.get(1)?.p);
+    (a.distance(b) > 2e-6).then_some([a, b])
 }
 
 fn object_beyond_horizon() -> EngineError {
