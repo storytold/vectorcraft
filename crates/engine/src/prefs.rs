@@ -509,7 +509,7 @@ pub struct Prefs {
     /// User Interface › Document Tabs › Compact Tabs. Off by default. Makes standard-size document tabs and panel tabs
     /// shorter to save vertical space; Large Tabs keep their height.
     pub compact_tabs: bool,
-    /// User Interface › Document Tabs › Regular-Width Tab Titles. Off by default. This changes standard-size tab titles
+    /// User Interface › Document Tabs › Regular-Width Tab Titles. Off by default. This changes document tab titles
     /// to the semibold label face on builds that embed the condensed tab-title face.
     pub regular_width_tab_titles: bool,
     /// Use fixed labels with checkmarks for menu rows that toggle a state.

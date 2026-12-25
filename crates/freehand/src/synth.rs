@@ -99,19 +99,23 @@ fn elem(pairs: &[(u32, u32)]) -> Vec<u8> {
     elem_at(pairs, 9)
 }
 
+/// An attribute list with room for one pair more than it holds. Only version 8 stores the empty
+/// room.
 fn elem_at(pairs: &[(u32, u32)], version: u8) -> Vec<u8> {
     let mut w = Buf(Vec::new());
-    // Version 8 has no leading skip. The first u16 is the pair count.
-    if version >= 9 {
-        w.u16(0);
-    }
-    w.u16(u16::try_from(pairs.len()).unwrap_or(0));
-    w.u16(0);
+    let count = u16::try_from(pairs.len()).unwrap_or(0);
+    let room = count.saturating_add(1);
+    w.u16(room);
+    w.u16(count);
+    w.u16(room);
     w.id(0);
     w.id(0);
     for (name, value) in pairs {
         w.id(*name);
         w.id(*value);
+    }
+    if version <= 8 {
+        w.zeros(4);
     }
     w.0
 }
@@ -1008,9 +1012,9 @@ fn tint6_at([r, g, b]: [u16; 3], base: u32, version: u8) -> Vec<u8> {
     w.0
 }
 
-/// A blend of two groups, with a triangle on top of it. As in a FreeHand file, the record names
-/// the two groups, then the paths of the first group and those of the second, and has an entry
-/// for each of those paths. The triangle and the layer are stored after the blend.
+/// A blend of two groups with three steps, and a triangle on top of it. As in a FreeHand file, the
+/// record names the two groups, then the paths of the first group and those of the second, and has
+/// an entry for each of those paths. The triangle and the layer are stored after the blend.
 pub fn blend_of_groups(version: u8) -> Vec<u8> {
     let version = version.clamp(8, 11);
     let mut records: Vec<(String, Vec<u8>)> = Vec::new();
@@ -1027,7 +1031,7 @@ pub fn blend_of_groups(version: u8) -> Vec<u8> {
         paths.push(push(&mut records, "List", list(&copies)));
     }
     let objects = push(&mut records, "MList", list(&groups));
-    let blend = push(&mut records, "MultiBlend", multi_blend(1, [objects, paths[0], paths[1]], 4));
+    let blend = push(&mut records, "MultiBlend", blend(1, [objects, paths[0], paths[1]], Some(4), (3, [25.0, 75.0])));
     let triangle = push(&mut records, "Path", path(0, 1, &[[0.0, 0.0], [30.0, 0.0], [15.0, 40.0]]));
     let layer_list = push(&mut records, "MList", list(&[blend, triangle]));
     let layer = push(&mut records, "Layer", layer(layer_list, 2));
@@ -1039,17 +1043,30 @@ pub fn blend_of_groups(version: u8) -> Vec<u8> {
     pack_at(&records, block_id, props, version)
 }
 
-pub(crate) fn multi_blend(parent: u32, lists: [u32; 3], paths: u16) -> Vec<u8> {
+/// A `MultiBlend` record with an entry for each of `paths`, or a `NewBlend` record without them.
+/// It has `steps` steps, the first and the last at the percentages in `range`.
+pub(crate) fn blend(parent: u32, lists: [u32; 3], paths: Option<u16>, (steps, range): (u32, [f64; 2])) -> Vec<u8> {
     let mut w = Buf(Vec::new());
-    w.u16(paths);
+    if let Some(paths) = paths {
+        w.u16(paths);
+    }
     w.id(0);
     w.id(parent);
     w.zeros(8);
     for id in lists {
         w.id(id);
     }
-    // No byte is zero, so a reader that takes a different size misreads the next record.
-    w.0.extend(std::iter::repeat_n(0x5A, 32 + 6 * usize::from(paths)));
+    w.u32(steps);
+    // No filler byte is zero, so a reader that takes a different size misreads the next record.
+    let filler = |n| std::iter::repeat_n(0x5A, n);
+    w.0.extend(filler(4));
+    for percent in range {
+        w.fixed(percent);
+    }
+    w.0.extend(filler(10));
+    if let Some(paths) = paths {
+        w.0.extend(filler(6 + 6 * usize::from(paths)));
+    }
     w.0
 }
 

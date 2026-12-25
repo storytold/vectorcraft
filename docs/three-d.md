@@ -4,7 +4,7 @@ The other three 3D types of **Effect › 3D and Materials** next to [Revolve](re
 live effect: the source path stays editable, the effect draws shaded vector faces, and SVG/PDF export, native
 saves and **Object › Expand Appearance** use the same evaluator.
 
-Select a path, compound path, type, clipping group, blend, envelope, repeat, symbol instance, or a group or layer of them, then choose
+Select a path, compound path, type, clipping group, blend, envelope, repeat, gradient mesh, Intertwine, symbol instance, or a group or layer of them, then choose
 **Effect › 3D and Materials › Extrude & Bevel…**, **Inflate…** or
 **Rotate…**. The options dialog opens beside the artboard with tabs:
 
@@ -78,8 +78,8 @@ pages describe it.
   off, no light casts a shadow. Low takes one sample a pixel, Medium 2 × 2 and High 3 × 3 (VectorCraft's own
   values), at the effect's `resolution` or, without one, at Document Raster Effects Settings › Resolution. While a
   3D and Materials panel control is dragged and its preview differs from the document the drag began from, the canvas
-  draws the Rendered 3D effects of that document at Low quality (one sample a pixel and draft shadow maps). A pattern nested too deeply to draw again during the
-  drag, with no Low-quality tile kept, shows its tile kept at the effect's own quality when one is kept. A placed
+  draws the Rendered 3D effects of that document at Low quality (one sample a pixel and draft shadow maps). A pattern
+  nested more than four deep shows one color instead of its tiles, so no 3D effect in it is drawn. A placed
   file kept only as its saved preview that cannot be read, or that is nested too deeply to draw, shows that preview,
   which keeps the 3D at the quality it was saved with. Before the
   value changes, and after it returns to its starting value, the canvas draws each effect's own quality. From the frame after the drag ends, by release, Escape or the control
@@ -416,15 +416,15 @@ them all. The members stay editable: moving or editing one reshapes the solids. 
   when a solid is transparent.
 - When every solid is opaque, all members' faces are drawn in one back-to-front order; otherwise each solid is drawn
   on its own, the backmost member's first.
-- Hidden members and guides are left out. A group holding a gradient mesh, a placed document or an
-  Intertwine is refused with a message saying what to release or expand; so is one with more than 4,096 shapes.
+- Hidden members and guides are left out. A group holding a placed document is refused with a message saying to
+  release or expand it. A group with more than 4,096 shapes, counting the pieces of its gradient meshes, is refused too.
 
 <a id="clipping-groups-blends-and-symbol-instances"></a>
 
-## Clipping groups, blends, envelopes, repeats and symbol instances
+## Clipping groups, live objects and symbol instances
 
 Every 3D effect (Extrude & Bevel, Extrude & Bevel (Classic), Inflate, Rotate, Rotate (Classic), Revolve and Revolve (Classic)) also applies to a clipping
-group, a blend, an envelope, a repeat or a symbol instance, alone or inside a group or layer. The help page says that effects apply to
+group, a blend, an envelope, a repeat, a gradient mesh, an Intertwine or a symbol instance, alone or inside a group or layer. The help page says that effects apply to
 objects, groups or layers ([Apply and modify effects](https://helpx.adobe.com/illustrator/desktop/special-effects-styles/apply-filter-effects/apply-and-modify-effects.html)),
 that a clipping mask hides everything outside its shape ([Clipping masks](https://helpx.adobe.com/illustrator/using/clipping-masks.html)),
 and that a blend is treated as one object ([Blending objects](https://helpx.adobe.com/illustrator/using/blending-objects.html)).
@@ -436,6 +436,15 @@ solids are ([Groups](#groups)), turned about one shared axis.
   draws no solid. A clipping group inside another keeps what both clips show. A clip that shows none of the art
   leaves nothing to build, and the effect is refused.
 - A blend builds from its key objects and its steps, each in its own paint, in their order.
+- An Intertwine builds from its members and from the parts of members raised over others, each cut to its raised area.
+  Expanding it leaves the effect on a group of that art, which draws the same solids.
+- A gradient mesh builds one solid from each flat-colored piece that expanding it makes: each patch is cut into 8 by 8
+  quads, joined where the color hardly changes. Expanding a mesh that has a 3D effect, or is in a group with one, makes
+  pieces that meet without overlapping, so the group draws the same solids. A mesh of more than 4,096 pieces
+  is refused, and so is the group it expands into. When the effect does not take the mesh or the group it is in, such as
+  a group that passes that limit with its other objects or holds a shape with too many points for a solid, the drawing
+  stays flat, and the expanded pieces reach under their neighbors, as those of a mesh without a 3D effect do. These are
+  VectorCraft's own rules.
 - An envelope builds from its bent art, and a repeat (grid, radial, mirror or Repeater) from its copies, cut to the
   boundary of a clipped Repeater. Expanding either leaves the effect on a group of that art, a clipping group for a
   clipped Repeater, which draws the same solid. Releasing either leaves the effect on a group of the source art, so the solid is that of the source.
@@ -444,9 +453,10 @@ solids are ([Groups](#groups)), turned about one shared axis.
   nested more than 64 levels deep is refused.
 - Inside a 3D group, the geometry effects of a clipping group, a live object or a symbol instance reshape the art it shows,
   as a group's do. Inside a clipping group, a group's geometry effects reshape its members before the clip cuts them.
-- Art whose symbol instances, blends, envelopes, repeats and clipping groups take more than 262,144 objects to go through (counting
+- Art whose symbol instances, live objects and clipping groups take more than 262,144 objects to go through (counting
   hidden objects, and a symbol's art once for each instance that shows it) is refused.
-- The objects stay live: editing the clipping path, the blend's keys or the symbol reshapes the solid.
+- The objects stay live: editing the clipping path, the blend's keys, the mesh's points or the symbol reshapes the solid.
+- A placed document is refused, alone or in a group: expand it first with Object › Expand.
 - An image is refused, alone or in a group: trace it first with Object › Image Trace › Make. The help page routes
   images to 3D through Image Trace ([Create 3D vector artwork](https://helpx.adobe.com/illustrator/desktop/special-effects-styles/create-3d-graphics/create-3d-vector-artwork.html)).
   A hidden image in a group is left out like any hidden member. An image in a clipping group is left out when its
@@ -805,6 +815,13 @@ front and back.
   added the same way. The thumbnails and Add as Single Graphic show without a selected 3D object too.
 - Clicking a thumbnail maps that graphic onto the front of the 3D effect of each selected object
   (`threeD.mapGraphic`), in one undo step. A graphic larger than the object starts scaled down to fit inside it.
+- **Delete Graphic**, below the thumbnails and in a thumbnail's context menu, deletes the graphic's symbol from the
+  document (`symbol.delete`) after a question, in one undo step. The public page lists one control that adds and
+  deletes graphics. A click selects the graphic the button deletes, and maps it when a 3D object is selected; a right
+  click or an arrow key selects it without mapping it. The Delete key in the thumbnails does the same as the button.
+  When the symbol has instances on the artboard, the question offers to expand or delete them. An object the graphic
+  is mapped onto keeps its entry in the list below, no longer drawn, until **Remove Graphic** takes it off, and Undo
+  brings the graphic back.
 - Below the thumbnails the tab lists the graphics mapped onto the first selected object. The selected one shows
   its Face (Front, Back or Side, on Inflate Front or Back for its puffed front or back; Plane and Revolve show no
   Face, as a plane has only a front and Revolve's graphics go on its side), X and Y (the offset of its center from
@@ -900,7 +917,9 @@ These rules are VectorCraft's own:
   and Inflate drop the graphics on Extrude & Bevel's side; on Revolve the front's graphics go on its side, and on
   Inflate the front's and back's go on the puffed faces.
 - `effect.apply` and `effect.setParams` refuse a graphic that names a symbol the document does not have, unless
-  the effect already holds a graphic of that symbol. A graphic whose symbol is deleted is no longer drawn. Renaming a symbol renames it in the graphics that use it, a type path's included,
+  the effect already holds a graphic of that symbol. A graphic whose symbol is deleted is no longer drawn, and
+  `threeD.addGraphic` without a name does not give new art the deleted name while something in the document still
+  names it. Renaming a symbol renames it in the graphics that use it, a type path's included,
   in the layers, in the art of symbols, patterns, graph designs, brushes and opacity masks, and in graphic
   styles, and Select All Unused in the Symbols panel counts a symbol a graphic uses as used, a graphic in a graphic style included.
 
@@ -1012,9 +1031,10 @@ out, perspective). No Adobe software, assets, presets or bevel shapes were used.
   drawn in pieces about as long as a wall slice is wide (fewer near the limit of 32,768 facets). The piece drawn
   on top can still lie a few points behind another nearby piece.
 - Extrude & Bevel and Rotate retain planar shading. Colored Inflate uses smooth vector lighting; white-light Inflate keeps its original polygon shading; bounded cell triangulation leaves a cell flat when it contains a complete hole or an unusually complex/degenerate contour. Its geometric silhouette is still a polygon approximation.
-- Paths, compound paths, type, clipping groups, blends, envelopes, repeats, symbol instances and groups or layers of them (see
-  [Groups](#groups) and [Clipping groups, blends, envelopes, repeats and symbol instances](#clipping-groups-blends-and-symbol-instances));
-  images have to be traced first, and other live objects expanded. Revolve on a group sweeps its members about one
+- Paths, compound paths, type, clipping groups, blends, envelopes, repeats, gradient meshes, Intertwine groups, symbol
+  instances and groups or layers of them (see
+  [Groups](#groups) and [Clipping groups, live objects and symbol instances](#clipping-groups-blends-and-symbol-instances));
+  images have to be traced first, and placed documents expanded. Revolve on a group sweeps its members about one
   axis ([revolve.md](revolve.md)). One 3D effect per object.
 - Curves are followed within 1/2000 of the shape's size (at least 0.05 pt), so a small curve takes a few points
   and a large one up to 32. Extrude & Bevel and Inflate take up to 65,536 outline points and 163,840 faces for each

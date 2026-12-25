@@ -5456,8 +5456,8 @@ fn the_control_bar_s_closed_width_profile_paints_the_selected_profile() {
 
 /// User Interface › Regular-Width Tab Titles: with a condensed tab-title face in the interface fonts, the document tabs
 /// are narrower with the preference off (the default) than on, and turning it off again narrows them back. Large Tabs
-/// keep their widths either way. Without the condensed face, the preference has no visible effect.
-/// Source Sans 3 Semibold stands in for the condensed face.
+/// follow the preference too and are as wide as standard-size ones. Without the condensed face, the preference has no
+/// visible effect. Source Sans 3 Semibold stands in for the condensed face.
 #[test]
 fn regular_width_tab_titles_widens_the_document_tabs() {
     use craft::ui::fonts::{EmbeddedFace, Family, I18nScripts, SEMIBOLD, UiFonts};
@@ -5502,7 +5502,8 @@ fn regular_width_tab_titles_widens_the_document_tabs() {
     let large_regular = widths(&mut bar, "regularWidthTabTitles", true);
     assert_eq!(large.len(), 2, "both large tabs are shown: {large:?}");
     for at in 0..2 {
-        assert!((large[at] - large_regular[at]).abs() < 0.01, "large tab {at} keeps its width: {large:?} vs {large_regular:?}");
+        assert!((large[at] - condensed[at]).abs() < 0.01, "large tab {at} is as wide as a standard-size one: {large:?} vs {condensed:?}");
+        assert!((large_regular[at] - regular[at]).abs() < 0.01, "large tab {at} widens as a standard-size one: {large_regular:?} vs {regular:?}");
     }
 
     fonts(&[]).install(bar.fixture.ctx());
