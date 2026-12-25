@@ -13629,13 +13629,16 @@ With `keepAngles: true` (default: the `reshapeKeepsHandleAngles` preference; `pe
 handles keep their directions and only change length, as that preference describes.
 `with: [{id, subpath?, segment, reversed?}]` bends other segments the same way in the same undo step, those with
 `reversed: true` at `1 - t`; a segment listed twice bends once. A `with` that is not an array of objects, or that names
-a path or segment that is not there or a path that is locked or hidden, is refused and nothing changes. `path.moveAnchors`
+a path or segment that is not there or a path that is locked or hidden, is refused and nothing changes; `with: null` is
+the same as no `with`. A bend that would take a listed path past the canvas limit is refused too. `path.moveAnchors`
 takes `with: [{id, anchors: [[subpath, anchor], ...]}]`: anchors of other paths that move with the selection and are
-selected with it afterwards, in the same undo step. It is refused in the same way. A path locked or hidden during a
+selected with it afterwards, in the same undo step; a move by 0, 0 selects nothing. It is refused in the same way. A path locked or hidden during a
 drag stays, and the drag goes on without it. `object.nudge` takes the same `with` while anchors or segments are
 direct-selected, and refuses it otherwise; a path in it that has a selected curved segment keeps its segments selected,
-and that segment bends, or moves when both its ends are listed. `path.insertAnchor` takes `with: [{id, subpath?, segment, reversed?}]`, segments that get an anchor at `t` too
-(at `1 - t` with `reversed: true`), each once, in the same undo step; their new anchors are selected when its own is.
+and that segment bends, or moves when both its ends are listed. `path.insertAnchor` takes
+`with: [{id, subpath?, segment, reversed?}]`, segments that get an anchor at `t` too (at `1 - t` with `reversed: true`),
+each once, in the same undo step; their new anchors are selected when its own is. `path.editSegment` deletes or
+straightens the segments its `with` lists too.
 `path.reshapeSegment` refuses a delta of 1e9 pt or longer ("invalid delta"), as `object.blend.spine.reshapeSegment`
 does. `path.convertAnchor` (its `x`, `y`) and `path.freehand` (each of its `points`) refuse a point whose x or y is
 1e9 pt or more in size ("x and y must be finite"). The canvas check after an edit measures a segment of a selected

@@ -482,6 +482,11 @@ pub(super) fn reshape_segment(s: &mut Session, p: &Value) -> Result<Value> {
                     Ok(())
                 })?;
             }
+            // The check after an edit measures the selected paths; those `with` lists need not be selected.
+            let edited: Vec<NodeId> = bends.iter().map(|b| b.0).collect();
+            if edited.len() > 1 && !crate::sanity::objects_in_range(d, &edited) {
+                return Err(bad(C, "result would exceed the canvas (coordinates out of range)"));
+            }
             Ok(())
         })
     };

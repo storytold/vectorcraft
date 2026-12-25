@@ -565,6 +565,23 @@ fn curved_edge(s: &mut Session) -> [NodeId; 2] {
     [left, right]
 }
 
+/// A bend that takes a listed path past the canvas limit is refused, and nothing changes.
+#[test]
+fn a_bend_of_a_listed_path_past_the_canvas_is_refused() {
+    let mut s = session();
+    let near_zero = shape(&mut s, json!([{"x": 100, "y": 100}, {"x": 200, "y": 100}, {"x": 200, "y": 200}]));
+    let edge = 3_999_999;
+    let far = shape(&mut s, json!([{"x": 100, "y": edge}, {"x": 200, "y": edge}, {"x": 150, "y": edge - 100}]));
+    run(&mut s, "select.none", json!({}));
+    let before = document(&s);
+    let error = s
+        .execute("path.reshapeSegment", &json!({"id": near_zero, "segment": 0, "dx": 0, "dy": 20, "with": [{"id": far, "segment": 0}]}))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("exceed the canvas"), "{error}");
+    assert_eq!(document(&s), before);
+}
+
 /// A double-click on a shared edge.
 fn double_click(s: &mut Session, at: (f64, f64)) {
     click(s, at, Mods::default());
