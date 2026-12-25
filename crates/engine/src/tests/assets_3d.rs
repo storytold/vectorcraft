@@ -5,6 +5,7 @@
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 
+use crate::cmd::fileio::TextureBudget;
 use crate::*;
 
 fn session() -> Session {
@@ -453,14 +454,18 @@ fn a_texture_takes_the_opacity_of_the_fill_and_of_the_object_as_the_canvas_draws
     let (on, around) = (pixel(&out[1].1, 64, 64), pixel(&out[1].1, 2, 2));
     assert!(on[0] > 200 && on[2] < 50 && half(on[3]), "{on:?}");
     assert!(around[2] > 200 && around[0] < 50 && half(around[3]), "{around:?}");
-    // A gradient whose stops are clear: the face is clear, and the graphic keeps its opacity.
+    // A gradient whose stops are clear: the face is clear, and the graphic keeps its opacity. The
+    // gradient's picture of the sides comes first, then the front's and the back's.
     let (mut s, asset) = mapped("usda");
     let id = s.active().unwrap().doc.asset(asset).unwrap().nodes[0];
     run(&mut s, "select.set", json!({"ids": [id.0]}));
     let clear = json!({"stops": [{"offset": 0, "color": "#0000ff", "opacity": 0}, {"offset": 1, "color": "#0000ff", "opacity": 0}]});
     run(&mut s, "paint.setFill", json!({"gradient": clear}));
     let out = files(&run(&mut s, "assets.export3D", json!({"textureSize": 128})));
-    let (on, around) = (pixel(&out[1].1, 64, 64), pixel(&out[1].1, 2, 2));
+    let names = ["Box.usda", "Box-texture-1.png", "Box-texture-2.png", "Box-texture-3.png"];
+    assert_eq!(out.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), names);
+    assert_eq!(pixel(&out[1].1, 64, 64)[3], 0, "the sides");
+    let (on, around) = (pixel(&out[2].1, 64, 64), pixel(&out[2].1, 2, 2));
     assert!(is_red(on), "{on:?}");
     assert_eq!(around[3], 0, "{around:?}");
 }
@@ -491,13 +496,212 @@ fn texture_pixels_are_counted_across_one_export() {
     let d = &s.doc().unwrap().doc;
     let node = d.node(d.asset(asset).unwrap().nodes[0]).unwrap();
     let parts = vectorcraft_render::effects::three_d_meshes_in(Some(d), node).unwrap();
-    let mut pixels = 0;
+    let mut budget = TextureBudget::default();
     let reads = &mut crate::cmd::fileio::TextureReads::default();
-    let made = crate::cmd::fileio::textures(d, &parts, 128, &mut pixels, reads).unwrap();
-    assert_eq!((made.iter().flatten().count(), pixels), (2, 2 * 128 * 128));
-    let mut pixels = crate::cmd::fileio::MAX_TEXTURE_PIXELS - 128 * 128;
-    let e = crate::cmd::fileio::textures(d, &parts, 128, &mut pixels, reads).unwrap_err();
-    assert!(e.contains("textureSize"), "{e}");
+    let made = crate::cmd::fileio::textures(d, &parts, 128, &mut budget, reads).unwrap();
+    let bytes: usize = made.iter().flatten().map(|t| t.png.len() + t.opacity.as_ref().map_or(0, |o| o.len())).sum();
+    assert_eq!((made.iter().flatten().count(), budget.pixels, budget.bytes), (2, 2 * 128 * 128, bytes));
+    // Past the pixels, and past the bytes of the encoded pictures, the export is refused.
+    let pixels = TextureBudget { pixels: crate::cmd::fileio::MAX_TEXTURE_PIXELS - 128 * 128, ..Default::default() };
+    let bytes = TextureBudget { bytes: (128 << 20) - 1, ..Default::default() };
+    for mut budget in [pixels, bytes] {
+        let e = crate::cmd::fileio::textures(d, &parts, 128, &mut budget, reads).unwrap_err();
+        assert!(e.contains("textureSize"), "{e}");
+    }
+}
+
+/// Fill the object of 3D asset `asset` with the gradient `params` describes, and return its id.
+fn fill_with_gradient(s: &mut Session, asset: u64, params: Value) -> u64 {
+    let id = s.doc().unwrap().doc.asset(asset).unwrap().nodes[0].0;
+    run(s, "select.set", json!({"ids": [id]}));
+    run(s, "paint.setFill", json!({"gradient": params}));
+    id
+}
+
+/// Red at the left to blue at the right.
+fn red_to_blue() -> Value {
+    json!({"kind": "linear", "stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]})
+}
+
+/// The 100 × 100 square of [`mapped`] without its graphics.
+fn painted(format: &str) -> (Session, u64) {
+    let (mut s, asset) = mapped(format);
+    let id = s.doc().unwrap().doc.asset(asset).unwrap().nodes[0].0;
+    run(&mut s, "select.set", json!({"ids": [id]}));
+    run(&mut s, "effect.setParams", json!({"index": 0, "params": {"graphics": []}}));
+    (s, asset)
+}
+
+#[test]
+fn a_gradient_is_exported_as_a_picture_of_the_art_in_every_format() {
+    for (format, names) in [
+        ("usda", vec!["Box.usda", "Box-texture-1.png"]),
+        ("usdz", vec!["Box.usdz"]),
+        ("gltf", vec!["Box.gltf"]),
+        ("obj", vec!["Box.obj", "Box.mtl", "Box-texture-1.png"]),
+    ] {
+        let (mut s, asset) = painted(format);
+        fill_with_gradient(&mut s, asset, red_to_blue());
+        let out = files(&run(&mut s, "assets.export3D", json!({"textureSize": 128})));
+        assert_eq!(out.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), names, "{format}");
+        let text = |k: usize| String::from_utf8_lossy(&out[k].1).into_owned();
+        match format {
+            "usda" => {
+                let picture = &out[1].1;
+                assert_eq!(image::load_from_memory(picture).unwrap().to_rgba8().dimensions(), (128, 128));
+                assert!(is_red(pixel(picture, 2, 64)) && is_blue(pixel(picture, 125, 64)), "{:?}", pixel(picture, 2, 64));
+                assert_eq!((text(0).matches("def Mesh").count(), text(0).matches("UsdUVTexture").count()), (1, 1));
+            }
+            "usdz" => assert!(text(0).contains("UsdUVTexture") && out[0].1.windows(4).any(|w| w == b"\x89PNG")),
+            "gltf" => {
+                let g: Value = serde_json::from_slice(&out[0].1).unwrap();
+                assert_eq!(g["images"].as_array().map(Vec::len), Some(1));
+                assert!(g["materials"][0]["alphaMode"].is_null() && !g["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"].is_null());
+            }
+            _ => {
+                assert!(text(1).contains("map_Kd -clamp on Box-texture-1.png"));
+                let vt: Vec<f64> = text(0)
+                    .lines()
+                    .filter_map(|l| l.strip_prefix("vt "))
+                    .flat_map(|l| l.split(' ').map(|v| v.parse().unwrap()).collect::<Vec<f64>>())
+                    .collect();
+                assert!(!vt.is_empty());
+                for v in &vt {
+                    assert!((-1e-9..=1.0 + 1e-9).contains(v), "{v}");
+                }
+                // The solid reaches both ends of the gradient.
+                assert!(vt.iter().any(|v| *v < 1e-6) && vt.iter().any(|v| *v > 1.0 - 1e-6));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_revolved_gradient_runs_along_its_profile() {
+    let (mut s, asset) = revolved("usda", json!({}), 0.0);
+    let vertical = json!({"kind": "linear", "angle": 90, "stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]});
+    let id = fill_with_gradient(&mut s, asset, vertical);
+    run(&mut s, "effect.setParams", json!({"index": 0, "params": {"graphics": []}}));
+    let node = s.doc().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().clone();
+    let parts = vectorcraft_render::effects::three_d_meshes(&node).unwrap();
+    assert_eq!(parts.len(), 1);
+    // The picture covers the profile from its top to its bottom.
+    let art = parts[0].paint.as_ref().unwrap().art_bounds().unwrap();
+    assert!((art.height() - 100.0).abs() < 1e-6, "{art:?}");
+    let out = files(&run(&mut s, "assets.export3D", json!({"textureSize": 128})));
+    let picture = &out[1].1;
+    let (w, h) = image::load_from_memory(picture).unwrap().to_rgba8().dimensions();
+    let ends = [pixel(picture, w / 2, 1), pixel(picture, w / 2, h - 2)];
+    assert!(is_red(ends[0]) && is_blue(ends[1]) || is_blue(ends[0]) && is_red(ends[1]), "{ends:?}");
+}
+
+#[test]
+fn a_patterns_gaps_are_clear_in_the_picture_of_every_format() {
+    for format in ["usda", "gltf", "obj"] {
+        let (mut s, asset) = painted(format);
+        let id = s.doc().unwrap().doc.asset(asset).unwrap().nodes[0];
+        s.edit("Pattern", |d, _| {
+            // Tiles 40 pt wide, red in their left half.
+            let bar = vectorcraft_doc::Node::path(
+                d.alloc_id(),
+                craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 20.0, 40.0)),
+                vectorcraft_doc::Appearance::basic(Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0),
+            );
+            d.patterns.push(vectorcraft_doc::PatternDef {
+                tile: craft_geom::Rect::new(0.0, 0.0, 40.0, 40.0),
+                ..vectorcraft_doc::PatternDef::new("Bars", vec![std::sync::Arc::new(bar)])
+            });
+            d.node_mut(id).unwrap().appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Bars"));
+            Ok(())
+        })
+        .unwrap();
+        let out = files(&run(&mut s, "assets.export3D", json!({"textureSize": 128})));
+        let text = |k: usize| String::from_utf8_lossy(&out[k].1).into_owned();
+        // 110 pt lies between two bars and 130 pt on one.
+        let (gap, bar) = (12, 38);
+        match format {
+            "usda" => {
+                assert!(text(0).contains("float inputs:opacity.connect") && text(0).contains("float outputs:a"));
+                assert_eq!(pixel(&out[1].1, gap, 64)[3], 0);
+                assert!(is_red(pixel(&out[1].1, bar, 64)), "{:?}", pixel(&out[1].1, bar, 64));
+            }
+            "gltf" => {
+                let g: Value = serde_json::from_slice(&out[0].1).unwrap();
+                assert_eq!(g["materials"][0]["alphaMode"], "BLEND");
+            }
+            _ => {
+                assert_eq!(out[3].0, "Box-texture-1-opacity.png");
+                let gray = image::load_from_memory(&out[3].1).unwrap().to_luma8();
+                assert_eq!((gray.get_pixel(gap, 64).0[0], gray.get_pixel(bar, 64).0[0]), (0, 255));
+            }
+        }
+        // With the pattern gone from the document the solid is one gray material.
+        s.edit("No pattern", |d, _| {
+            d.patterns.clear();
+            Ok(())
+        })
+        .unwrap();
+        let out = files(&run(&mut s, "assets.export3D", json!({"textureSize": 128})));
+        assert!(out.iter().all(|(n, _)| !n.ends_with(".png")), "{format}");
+        assert!(!String::from_utf8_lossy(&out[0].1).contains("data:image/png"), "{format}");
+    }
+}
+
+#[test]
+fn graphics_are_drawn_over_the_gradient_of_their_face() {
+    let (mut s, asset) = mapped("usda");
+    let green_to_blue = json!({"kind": "linear", "stops": [{"offset": 0, "color": "#00ff00"}, {"offset": 1, "color": "#0000ff"}]});
+    fill_with_gradient(&mut s, asset, green_to_blue);
+    let out = files(&run(&mut s, "assets.export3D", json!({"textureSize": 128})));
+    // The sides, then the front and the back with their graphics.
+    assert_eq!(out.iter().filter(|(n, _)| n.ends_with(".png")).count(), 3);
+    let d = &s.doc().unwrap().doc;
+    let parts = vectorcraft_render::effects::three_d_meshes_in(Some(d), d.node(d.asset(asset).unwrap().nodes[0]).unwrap()).unwrap();
+    let front = parts.iter().position(|p| p.graphics.as_ref().is_some_and(|g| g.face == vectorcraft_render::effects::PlanarFace::Front)).unwrap();
+    let mut budget = TextureBudget::default();
+    let made = crate::cmd::fileio::textures(d, &parts, 128, &mut budget, &mut crate::cmd::fileio::TextureReads::default()).unwrap();
+    let picture = &made[front].as_ref().unwrap().png;
+    let (left, middle, right) = (pixel(picture, 2, 64), pixel(picture, 64, 64), pixel(picture, 125, 64));
+    assert!(left[1] > 200 && left[2] < 50 && is_red(middle) && is_blue(right), "{left:?} {middle:?} {right:?}");
+}
+
+#[test]
+fn a_gradients_picture_past_the_limits_leaves_its_one_color() {
+    let (mut s, asset) = painted("gltf");
+    fill_with_gradient(&mut s, asset, red_to_blue());
+    let d = &s.doc().unwrap().doc;
+    let parts = vectorcraft_render::effects::three_d_meshes_in(Some(d), d.node(d.asset(asset).unwrap().nodes[0]).unwrap()).unwrap();
+    let make = |budget: &mut TextureBudget| {
+        let made = crate::cmd::fileio::textures(d, &parts, 128, budget, &mut crate::cmd::fileio::TextureReads::default()).unwrap();
+        made.iter().flatten().count()
+    };
+    let mut budget = TextureBudget::default();
+    assert_eq!((make(&mut budget), budget.plain, budget.pixels), (1, false, 128 * 128));
+    assert!(budget.bytes > 0 && budget.painted == (budget.pixels, budget.bytes));
+    // Each limit in turn: every picture's pixels and bytes, and the half gradients may take of each.
+    let max = crate::cmd::fileio::MAX_TEXTURE_PIXELS;
+    for (pixels, bytes, painted) in [(max, 0, (0, 0)), (0, 128 << 20, (0, 0)), (0, 0, (max / 2, 0)), (0, 0, (0, 64 << 20))] {
+        let mut budget = TextureBudget { pixels, bytes, painted, ..Default::default() };
+        assert_eq!((make(&mut budget), budget.plain, budget.bytes), (0, true, bytes), "{pixels} {bytes} {painted:?}");
+    }
+    // An export that fails after the gradient's picture is made again in one color; one that fails
+    // without such a picture is not made again.
+    let mut runs = 0;
+    let (made, again) = TextureBudget::export(|budget| {
+        runs += 1;
+        match make(budget) {
+            0 => Ok(runs),
+            _ => Err("no room for the graphics"),
+        }
+    })
+    .unwrap();
+    assert_eq!((made, again.plain, again.pixels), (2, true, 0));
+    let mut tries = 0;
+    let refused = TextureBudget::export(|_| {
+        tries += 1;
+        Err::<(), _>("no solid")
+    });
+    assert_eq!((refused.err(), tries), (Some("no solid"), 1));
 }
 
 #[test]
