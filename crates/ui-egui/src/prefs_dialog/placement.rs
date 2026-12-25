@@ -322,7 +322,6 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "backgroundExport",
                     "exportAsRasterOptions",
                     "exportForScreensExtended",
-                    "exportSelectionPerObject",
                     "useCompression",
                     "hostSaveInPlace",
                     "saveToFileAutomatically",

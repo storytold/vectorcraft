@@ -558,9 +558,10 @@ pub struct Prefs {
     /// file's name and the Preset list of the format rows. Off by default; off, the dialog shows
     /// only its standard controls.
     pub export_for_screens_extended: bool,
-    /// File Handling › Export Selection: one asset per object; an object inside another selected
-    /// object is part of that object's asset. The default for `multiple` when File › Export
-    /// Selection is invoked without that parameter. Off by default.
+    /// File › Export Selection… makes one asset per object; an object inside another selected
+    /// object is part of that object's asset. The default for `multiple` when `file.exportSelection`
+    /// is run without that parameter. It has no row in the Preferences window: File › Export
+    /// Selection as Multiple Assets… makes one asset per object whatever it says. Off by default.
     #[serde(deserialize_with = "saved_true")]
     pub export_selection_per_object: bool,
     pub autosave_recovery: bool,

@@ -15491,7 +15491,7 @@ commands are listed this way:
 - the UI commands `ui.recolorDialog` (Edit › Edit Colors › Recolor Artwork…), `ui.flattenerPresetsDialog`,
   `ui.printPresetsDialog`, `ui.pdfPresetsDialog`, `ui.tracingPresetsDialog`, `ui.perspectivePresetsDialog`, `ui.svgFilterDialog`,
   `ui.saveSwatchLibrary`, `ui.saveBrushLibrary`, `ui.saveGraphicStyleLibrary` and `ui.saveSymbolLibrary`, under Ui;
-  `file.exportAs` and `file.exportSelection`, under File; `links.editOriginal`, under Links; `type.applyBullets` and
+  `file.exportAs`, `file.exportSelection` and `file.exportSelectionMultiple`, under File; `links.editOriginal`, under Links; `type.applyBullets` and
   `type.applyNumbers`, under Type; and `window.toolbar.new`, `window.toolbarColumns`, `window.toolsBesideCanvas`,
   `window.workspace.new`, `window.arrange.floatInWindow` and `window.arrange.consolidateAllWindows`, under Window.
 
@@ -20471,7 +20471,7 @@ nothing, and keeps the dialog open; `ui.dialogReset` does the same.
 ## Asset Export
 
 Assets are pieces of art collected for export on their own (Window › Asset Export, Object › Collect for Export, the
-Layers panel ≡ menu and row menu, File › Export Selection…).
+Layers panel ≡ menu and row menu, File › Export Selection… and Export Selection as Multiple Assets…).
 `assets.add {ids?, multiple?}` collects the selected objects (or `ids`): one asset per object, or with
 `multiple: false` one asset of them all, named after the object or `Asset 1`, `Asset 2`…; a layer id collects the art
 under it (sublayers included). An object inside another collected object is part of that object's asset and gets none

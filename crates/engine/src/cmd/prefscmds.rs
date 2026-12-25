@@ -549,7 +549,14 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("backgroundExport", "File Handling", "", "Enable Background Export", bool),
     p!("exportAsRasterOptions", "File Handling", "", "Show Raster Options in Export As", bool),
     p!("exportForScreensExtended", "File Handling", "", "Export for Screens: Show Extended Options", bool),
-    p!("exportSelectionPerObject", "File Handling", "", "Export Selection: One Asset Per Object", bool),
+    p!(
+        at "File › Export Selection as Multiple Assets…",
+        "exportSelectionPerObject",
+        "File Handling",
+        "",
+        "Export Selection: One Asset Per Object",
+        bool
+    ),
     p!("autosaveRecovery", "File Handling", "Data Recovery", "Automatically Save Recovery Data", bool),
     p!("autosaveInterval", "File Handling", "Data Recovery", "Save Every", int(1, 60)),
     p!("recoveryFolder", "File Handling", "Data Recovery", "Recovery Folder", text),

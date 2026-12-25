@@ -2702,6 +2702,8 @@ mod tests {
         assert_eq!(first("ea"), "file.exportAs", "the initials of Export As…");
         assert_eq!(first("save"), "file.save");
         assert!(within("export", "file.exportAs", 3));
+        assert_eq!(first("export selection as multiple assets"), "file.exportSelectionMultiple");
+        assert!(place("multiple assets", "file.exportSelectionMultiple").is_some());
         assert_eq!(first("rect"), "tool:rectangle");
         let (tool, effect) = (place("rect", "tool:rectangle"), place("rect", "effect:convertToShape.rectangle"));
         assert!(effect.is_some() && tool < effect, "{tool:?} {effect:?}");
