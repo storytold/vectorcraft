@@ -172,7 +172,9 @@
 //! - `cache-key`: two tests of a file that put a placed file in the process's cache under one key
 //!   ([`cache_key`]).
 //! - `unlisted-param`: a parameter given to a command whose params text does not list it, which not
-//!   every command refuses ([`command_params`]).
+//!   every command refuses ([`command_params`]). `cargo xtask command-params` reports each hit of the
+//!   workspace, and the parameters that the code of a command reads and its text does not list
+//!   ([`command_reads`]).
 //! - `session-fonts`: a test about composite fonts that lays out type of two sessions without
 //!   lending the fonts of each document ([`session_fonts`]).
 //! - `set-compare`: an `assert_eq!` of a list collected into a set with another set the test builds,
@@ -243,6 +245,8 @@ mod cache_key;
 mod clock_step;
 mod color_presence;
 mod command_params;
+pub mod command_reads;
+mod command_specs;
 mod deep_stack;
 mod default_brush;
 mod default_swatch;
@@ -796,7 +800,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     }
     let beside = read_all(root, &helper_files)?;
     // A test of any crate can run a command, so the commands are read wherever the change is.
-    let commands: Vec<String> = files.iter().filter(|p| command_params::declares(p)).cloned().collect();
+    let commands: Vec<String> = files.iter().filter(|p| command_specs::declares(p)).cloned().collect();
     let params = command_params::listed(&read_all(root, &commands)?);
     let ctx = Ctx { helpers: asserting_helpers(&beside), ci_env, module_cfgs, sections: section_name::titles(&beside), params };
     // The gates the parent declarations gave at the base: a parent edit counts against a child's

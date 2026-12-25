@@ -266,6 +266,8 @@ impl StackDialog for GraphTypeDialog {
         Some(Value::Object(self.values.0.clone()))
     }
 
+    super::batch::sets_all_or_none!(values);
+
     /// Sets a field as its control does: a value the control can't show is refused, and so is a
     /// field whose control is dimmed or hidden.
     fn set_json_field(&mut self, _: &Context, field: &str, value: Value) -> Result<(), String> {
@@ -1134,6 +1136,17 @@ mod tests {
 
     fn steps(app: &VectorcraftApp) -> usize {
         app.session.active().unwrap().history.undo.len()
+    }
+
+    /// A refused batch puts back Column Width, which takes input for a column graph only.
+    #[test]
+    fn a_refused_batch_keeps_the_options_of_another_graph_type() {
+        let mut app = app_with_graph("column");
+        open(&mut app).unwrap();
+        let before = with(&app, |d| d.json_fields());
+        let batch = [("columnWidth", json!(50.0)), ("type", json!("line")), ("noSuchField", json!(1))];
+        crate::dialogs::batch::refused_in::<GraphTypeDialog>(&app, &batch);
+        assert_eq!(with(&app, |d| d.json_fields()), before);
     }
 
     /// The dialog edits a draft until OK. Escape from a field or popup must not leave its last

@@ -8,7 +8,7 @@ use crate::export::KnockoutMark;
 use std::collections::hash_map::Entry;
 
 mod id_styles;
-pub(super) use id_styles::{MAX_STYLES, root_geometry_style};
+pub(super) use id_styles::{MAX_STYLES, root_style};
 
 /// What usvg would lose, found in the XML before it runs ([`prepass`]).
 #[derive(Default)]
