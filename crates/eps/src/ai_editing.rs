@@ -248,8 +248,8 @@
 //! type, live objects, instances written as their art, shapes with rounded live corners or strokes
 //! written as outlines or brush art,
 //! instances that scale their symbol more than 100 times, instances that stretch symbols painted with
-//! freeform gradients or turn them by other than quarter turns, instances on the layers of a large canvas
-//! and instances of
+//! freeform gradients or turn them by other than quarter turns, instances on the layers of a large canvas,
+//! instances in copies of art without room for their changes or their symbol's name and instances of
 //! symbols past 4,096 as their art (symbol art past [`vectorcraft_doc::MAX_SYMBOL_NODES`] objects
 //! in all left out), instances of symbols the document doesn't have as empty groups, symbols' 9-slice
 //! guides, export types left out, gradient meshes the reader wouldn't read back as
@@ -266,7 +266,10 @@
 //! graphic styles on objects not written with them, brushes the reader wouldn't read back, and every
 //! art style and brush on a large canvas, are left out; art past
 //! [`crate::import::MAX_EDITING_OBJECTS`] objects in all (the most the reader reads), counted as the
-//! reader counts them, is left out.
+//! reader counts them, is left out, and so are copies of the art of symbols, brushes and patterns
+//! (written for an instance, a brushed stroke or a fill that isn't written live) past 4,000,000
+//! anchors and bytes of text in all, and the names of the objects in those copies past 4,000,000
+//! bytes in all.
 //!
 //! The data streams hold the program compressed with Zstandard after `%AI24_ZStandard_Data`, with
 //! the version numbers of the newest files users sent ([`private_data`]). An image written
@@ -504,6 +507,8 @@ fn export_held_inner(
     let hidden_moved = moved_from_hidden(doc);
     // The meshes the document holds, before baking copies them.
     let own_meshes = writer::own_meshes(doc);
+    // The symbol instances, before baking makes art of those with live effects.
+    let instances = writer::instance_ids(doc);
     // Live geometry effects as their result, as the PDF part draws them.
     let mut baked = baked(doc);
     if !mask_images.is_empty() {
@@ -551,6 +556,7 @@ fn export_held_inner(
     w.hidden_moved = hidden_moved;
     w.marked = writer::marked_objects(source, doc);
     w.own_meshes = own_meshes;
+    w.instances = instances;
     w.symbol_doc = symbol_doc;
     w.texts.set_para_styles(doc, scale);
     if w.texts.loses_para_styles() {
