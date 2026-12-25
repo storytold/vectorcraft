@@ -10549,6 +10549,24 @@ a hard shadow as a path and turns a blurred one into an image. Extrude & Bevel (
 {"name":"run_command","arguments":{"command":"effect.setParams","params":{"index":0,"item":null,"params":{"shadow":true,"shadowPosition":"below","shadowDistance":10,"shadowBounds":150}}}}
 ```
 
+## 3D environment
+
+Revolve, Extrude & Bevel, Inflate and Rotate take `environment` (`"studio"`, the default, `"studioSoft"`,
+`"studioContrast"`, `"overcast"`, `"sunset"`, `"warehouse"` or `"night"`), `environmentRotation` (degrees, -180..180,
+default 0; about the page's vertical axis, counterclockwise seen from above) and `environmentIntensity` (0..200%, default
+100), set with `effect.apply` or `effect.setParams` in one undo step. They set the surroundings the surface reflects while
+`shade` is on, scaled by `ambient`: at `ambient` 0 nothing is reflected. A material with a low `roughness` or a high `metallic`
+shows the most. With the three defaults only a material other than the default reflects the studio in the shaded faces;
+any other setting is reflected by every material while `ambient` and `environmentIntensity` are both above 0. A `"rendered"` image draws `studio` as even ambient light without
+reflections and reflects the other environments. Wireframe draws the same edges
+in every environment, `effect.lightingPreset` leaves it unchanged, and Export 3D Object does not write it. An unknown
+name, a value out of range or of another type, and any of the three on the Classic effects are refused before the document
+changes. The names, ranges and defaults are VectorCraft's own. See [three-d.md](three-d.md#environment).
+
+```json
+{"name":"run_command","arguments":{"command":"effect.setParams","params":{"index":0,"item":null,"params":{"environment":"sunset","environmentRotation":45,"material":{"roughness":0.2,"metallic":1}}}}}
+```
+
 ## 3D render mode
 
 Revolve, Extrude & Bevel, Inflate and Rotate take `render`, an object whose `mode` is `"shaded"` (the default),
@@ -10625,7 +10643,7 @@ panel makes no document edit. The command is unavailable during Presentation Mod
 Revolve, Extrude & Bevel, Inflate and Rotate take `material`, an object with `roughness` (0..1, default 1) and
 `metallic` (0..1, default 0), the Roughness and Metallic of **Window › 3D and Materials** › Materials › Properties,
 set with `effect.apply` or `effect.setParams` in one undo step. A key left out takes its default. The default
-material draws the surface as it was drawn before materials existed; in shaded rendering (`shade` true, not
+material in the default [environment](#3d-environment) draws the surface as it was drawn before materials existed; in shaded rendering (`shade` true, not
 Wireframe) any other material shades it with glTF 2.0's metallic-roughness BRDF and screens the reflected light
 over each face. Export 3D Object writes the two values as glTF's `roughnessFactor` and `metallicFactor` and USD's
 `inputs:roughness`, and writes USD's `inputs:metallic` only when Metallic is not 0 (USD reads a missing value as 0). For
