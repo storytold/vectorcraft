@@ -78,10 +78,10 @@ pub(super) use paints::{
 };
 #[cfg(test)]
 pub(super) use styles::EARLIER_WARPS;
-pub(super) use symbols::redrawn;
 pub(crate) use symbols::{DYNAMIC_KEY, OVERRIDES_KEY, PATTERN_SPACE_KEY, VARIANT_KEY, hex_decode};
 #[cfg(test)]
 pub(super) use symbols::{MISSING_SYMBOL, OVERRIDE_SERIALIZATIONS, SYMBOL_ART, SYMBOL_CHANGES, SYMBOL_COUNT, SYMBOL_GUIDES};
+pub(super) use symbols::{outlined_stroke, redrawn};
 #[cfg(test)]
 pub(super) use texts::{FONT_RESOLVES, MAX_DOC_TABS, RESOLVE_EACH_RUN, TYPE_ATTRIBUTES};
 #[cfg(test)]

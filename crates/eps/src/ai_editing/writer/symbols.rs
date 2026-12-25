@@ -17,7 +17,7 @@ use crate::import::MAX_SYMBOLS;
 use crate::{ps, symbol_guides};
 
 pub(in crate::ai_editing) const SYMBOL_ART: &str = "symbol instances with a fill, appearance changes, isolation, knockout or knockout shape of their own, instances of symbols with pattern paint, instances in pattern tiles or in art cut to a clipping object, instances scaled almost flat, instances that turn, mirror or scale symbols whose 9-slice guides are left out, that have such guides and freeform gradients, or that hold type, live objects, instances written as their art, shapes with rounded live corners or strokes written as outlines or brush art, instances that scale their symbol or the part between its 9-slice guides more than 100 times, instances that stretch symbols painted with freeform gradients or turn them by other than quarter turns, instances on the layers of a large canvas, instances in copies of art without room for their changes or their symbol's name, and instances of symbols past 4,096 are written as their art in the editing data for other apps";
-pub(in crate::ai_editing) const SYMBOL_GUIDES: &str = "the 9-slice guides of symbols whose art has no width, no height, brushed strokes or live effects that change its shape are left out of the editing data for other apps";
+pub(in crate::ai_editing) const SYMBOL_GUIDES: &str = "the 9-slice guides of symbols whose art has no width, no height, brushed strokes, strokes written as outlines that change its size or live effects that change its shape are left out of the editing data for other apps";
 pub(in crate::ai_editing) const SYMBOL_CHANGES: &str =
     "the changes of dynamic symbol instances are kept in dictionary entries of their own, which other apps leave out";
 pub(crate) const DYNAMIC_KEY: &str = "VectorCraftDynamicSymbol";
@@ -127,6 +127,20 @@ fn outlines_a_stroke(n: &Node, version: AiVersion) -> bool {
         }
         !crate::ai_ops::plain_stroke(s) || (outlined && matches!(&s.paint, Paint::Gradient(g) if super::paints::writable_gradient(&g.gradient)))
     })
+}
+
+/// Whether `n` has a shown stroke whose shape is written as filled paths
+/// ([`crate::symbol_guides::OutlinedStroke`]): one that [`outlines_a_stroke`] tells of, or one with a
+/// gradient along or across it, which is written as pieces of it.
+pub(in crate::ai_editing) fn outlined_stroke(n: &Node, version: AiVersion) -> Option<symbol_guides::OutlinedStroke> {
+    let items = super::visible_items(n);
+    let along = items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.path_gradient().is_some()));
+    if !along && !outlines_a_stroke(n, version) {
+        return None;
+    }
+    // A fill is written on the object's own path.
+    let filled = items.iter().any(|i| matches!(i, AppearanceItem::Fill(_)));
+    Some(if filled { symbol_guides::OutlinedStroke::WithFill } else { symbol_guides::OutlinedStroke::Alone })
 }
 
 /// Does child `i` of a clipping group of `count` children, the first one `first`, have another place

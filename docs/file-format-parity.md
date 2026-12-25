@@ -208,8 +208,8 @@ private editing data. VectorCraft:
   coordinate convention in its own dictionary entry, while unmarked foreign symbol patterns keep the reader's
   conservative fallback. Tile fallback transforms stroke outlines with the full pattern affine, including
   strokes in opacity masks. Symbols past 4,096 are written only as their
-  instances' art, and the 9-slice guides of symbols whose art has no width, no height, brushed strokes or live
-  effects that change its shape are left out, each with a warning. A dynamic symbol instance whose only changes of its own are its parts' changes is not written as its
+  instances' art, and the 9-slice guides of symbols whose art has no width, no height, brushed strokes, strokes
+  written as outlines that change its size or live effects that change its shape are left out, each with a warning. A dynamic symbol instance whose only changes of its own are its parts' changes is not written as its
   art when it otherwise qualifies: it stays a live instance. The symbol's dynamic type and the instance's changes
   are written in VectorCraft's own entries, which VectorCraft reads back and other apps leave out; writing the
   changes gives a warning, and writing the dynamic type alone does not. The changes name the symbol's parts by

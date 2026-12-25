@@ -12,11 +12,11 @@
 //! ([`SymbolNineSlice`]).
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{Affine, Rect};
-use vectorcraft_doc::{Document, MAX_GUIDE_FRACTION, Node, Symbol, SymbolBoxes, SymbolExportType, SymbolNineSlice, SymbolRegistration};
+use vectorcraft_doc::{Document, MAX_GUIDE_FRACTION, Node, NodeKind, Symbol, SymbolBoxes, SymbolExportType, SymbolNineSlice, SymbolRegistration};
 
 pub(crate) const EXPORT_TYPE_KEY: &str = "AI13PatternExportType";
 /// [`EXPORT_TYPE_KEY`]'s number for a Graphic symbol.
@@ -86,6 +86,19 @@ fn same(a: Rect, b: Rect) -> bool {
     [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().all(|d| d.abs() < 1e-6)
 }
 
+/// An object with a stroke whose shape the file holds as filled paths, which are then part of the box
+/// its art has when it is read back.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OutlinedStroke {
+    /// The object's own path is written too, with its fill.
+    WithFill,
+    /// The outline takes the place of the object's own path.
+    Alone,
+}
+
+/// The [`OutlinedStroke`] of an object as the file holds it.
+pub(crate) type Outlined<'f> = &'f dyn Fn(&Node) -> Option<OutlinedStroke>;
+
 /// What the symbols of a document are measured with, which measures the art of each one once.
 struct Measure<'a> {
     doc: &'a Document,
@@ -110,22 +123,70 @@ impl<'a> Measure<'a> {
         let usable = |r: &Rect| r.is_finite() && r.width() > 1e-9 && r.height() > 1e-9;
         (!brushed && usable(&shape) && usable(&drawn)).then_some((shape, drawn))
     }
+
+    /// The symbols whose art can have another box once `outlined` strokes are read back as filled
+    /// paths, by name, those that place such a symbol at the edge of their box included.
+    fn resized(&self, outlined: Outlined) -> HashSet<&'a str> {
+        let mut order: Vec<_> = self.doc.symbols.iter().map(|s| (self.boxes.depth(&s.name).unwrap_or(usize::MAX), s)).collect();
+        order.sort_by_key(|(depth, _)| *depth);
+        let mut resized = HashSet::new();
+        for (_, s) in order {
+            let Some(shape) = self.boxes.art_bounds(&s.name) else { continue };
+            let shape = definition_xf(self.doc, &s.name).transform_rect_bbox(shape);
+            if self.resizes(&definition_art(self.doc, s), shape, &resized, outlined) {
+                resized.insert(s.name.as_str());
+            }
+        }
+        resized
+    }
+
+    /// Can the `outlined` strokes in `n`, or the instances in it of symbols in `resized`, change the
+    /// box `shape` of the art that `n` is in?
+    fn resizes(&self, n: &Node, shape: Rect, resized: &HashSet<&'a str>, outlined: Outlined) -> bool {
+        let changed = match &n.kind {
+            NodeKind::SymbolInstance { symbol, .. } if resized.contains(symbol.as_str()) => Some(OutlinedStroke::Alone),
+            _ => outlined(n),
+        };
+        // An outline inside the box leaves it as it is. Without the object's own path, the box can also
+        // lose an edge that this path lies on.
+        let margin = match changed {
+            Some(OutlinedStroke::WithFill) => -1e-6,
+            _ => 1e-6,
+        };
+        let inside = |b: Rect| b.x0 >= shape.x0 + margin && b.y0 >= shape.y0 + margin && b.x1 <= shape.x1 - margin && b.y1 <= shape.y1 - margin;
+        if changed.is_some() && n.visual_bounds_with(&self.boxes).is_some_and(|b| !inside(b)) {
+            return true;
+        }
+        // The members of a compound path have no paint of their own, and clipped art is measured by its
+        // clipping path.
+        let members = match &n.kind {
+            NodeKind::Compound { .. } => 0,
+            _ if n.clips() => 1,
+            _ => usize::MAX,
+        };
+        n.children().into_iter().flatten().take(members).any(|c| self.resizes(c, shape, resized, outlined))
+    }
 }
 
 /// The 9-slice guides of each symbol of a document that has them, by symbol name: as [`GRID_KEY`]
 /// holds them, or, when it can't, whether the canvas cuts scaled instances by them.
 pub(crate) type Grids = HashMap<String, Result<Grid, bool>>;
 
-/// The [`Grids`] of `doc`, with `cuts` the boxes cut before live effects were applied.
-pub(crate) fn grids(doc: &Document, cuts: &Cuts) -> Grids {
+/// The [`Grids`] of `doc`, with `cuts` the boxes cut before live effects were applied. A symbol whose
+/// box the `outlined` strokes change has none: its guides would be read as other fractions of it.
+pub(crate) fn grids(doc: &Document, cuts: &Cuts, outlined: Outlined) -> Grids {
+    let sliced: Vec<_> = doc.symbols.iter().filter_map(|s| Some((s, doc.symbol_nine_slice(&s.name)?))).collect();
+    if sliced.is_empty() {
+        return Grids::new();
+    }
     let measure = Measure::new(doc);
-    let sliced = doc.symbols.iter().filter_map(|s| Some((s, doc.symbol_nine_slice(&s.name)?)));
+    let resized = measure.resized(outlined);
     let held = |(s, guides): (&Symbol, SymbolNineSlice)| {
         let scaled = definition_xf(doc, &s.name) * Affine::scale(2.0);
-        let grid = grid_of(s, guides, cuts, &measure).ok_or_else(|| measure.boxes.slice_map(&s.name, scaled).is_some());
-        (s.name.clone(), grid)
+        let grid = if resized.contains(s.name.as_str()) { None } else { grid_of(s, guides, cuts, &measure) };
+        (s.name.clone(), grid.ok_or_else(|| measure.boxes.slice_map(&s.name, scaled).is_some()))
     };
-    sliced.map(held).collect()
+    sliced.into_iter().map(held).collect()
 }
 
 /// `guides` of `symbol` as [`GRID_KEY`] holds them. `None` when the box of its art isn't the one
@@ -202,7 +263,7 @@ mod tests {
     use super::*;
     use craft_geom::shapes;
     use vectorcraft_color::{Color, Paint};
-    use vectorcraft_doc::{Appearance, NodeKind};
+    use vectorcraft_doc::Appearance;
 
     /// A symbol `S` that is a `shape` rectangle with a centered stroke `stroke` points wide.
     fn with_symbol(shape: Rect, stroke: f64) -> Document {
@@ -222,7 +283,7 @@ mod tests {
     /// The grid of the guides `[left, top, right, bottom]` of the symbol of `doc`.
     fn grid(mut doc: Document, [left, top, right, bottom]: [f64; 4]) -> Option<Grid> {
         doc.set_symbol_nine_slice("S", SymbolNineSlice::new(left, top, right, bottom));
-        grids(&doc, &cuts(&doc))["S"].ok()
+        grids(&doc, &cuts(&doc), &|_| None)["S"].ok()
     }
 
     /// The grid is measured from the lower-left corner of the art's box, so the guides of a 40 × 20
@@ -279,7 +340,7 @@ mod tests {
         doc.symbols.push(Symbol { dynamic: false, name: "S".into(), art: Arc::new(outer) });
         let mut guided = doc.clone();
         guided.set_symbol_nine_slice("Inner", Some(SymbolNineSlice::default()));
-        let inner = grids(&guided, &cuts(&guided))["Inner"].ok();
+        let inner = grids(&guided, &cuts(&guided), &|_| None)["Inner"].ok();
         let outer = grid(guided, [0.25; 4]);
         assert_eq!(outer, Some([104.0, 304.0, 300.0, 100.0]));
         assert_eq!(settle(&mut doc, &[("Inner".into(), inner), ("S".into(), outer)]), None);

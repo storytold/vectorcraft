@@ -602,7 +602,7 @@ fn export_held_inner(
     w.instances = instances;
     w.take_baked_copies(copies);
     w.symbol_doc = symbol_doc;
-    w.symbol_grids = crate::symbol_guides::grids(symbol_doc, &symbol_cuts);
+    w.symbol_grids = crate::symbol_guides::grids(symbol_doc, &symbol_cuts, &|n| writer::outlined_stroke(n, o.version));
     w.texts.set_para_styles(doc, scale);
     if w.texts.loses_para_styles() {
         w.warnings.push(writer::PARAGRAPH_STYLES.to_string());
