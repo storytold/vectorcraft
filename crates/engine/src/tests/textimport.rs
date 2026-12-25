@@ -925,6 +925,18 @@ fn docx_hidden_and_deleted_paragraph_marks_and_line_ends_in_the_xml_keep_lists_i
     assert_eq!(t.plain_text(), "1.\tx\n2.\tx\n3.\tx\n4.\tx");
 }
 
+/// A list goes on in the document's text boxes, whose text comes after its own.
+#[test]
+fn docx_lists_go_on_in_text_boxes() {
+    let boxed = |text: &str| format!("<w:r><w:pict><w:txbxContent>{}</w:txbxContent></w:pict></w:r>", list_para(1, 0, "", &word_run(text)));
+    let first = [word_run("one"), boxed("three"), boxed("four")].concat();
+    let body = [list_para(1, 0, "", &first), list_para(1, 0, "", &word_run("two"))].concat();
+    let (t, _) = placed_lists(&body, "", &list_definition(1, &lvl(0, "decimal", "%1.", "")));
+    assert_eq!(t.plain_text(), "one\ntwo\nthree\nfour");
+    let markers: Vec<_> = list_markers(&t).into_iter().flatten().collect();
+    assert_eq!(markers, ["1.", "2.", "3.", "4."]);
+}
+
 #[test]
 fn docx_deleted_table_rows_and_cells_are_left_out_and_not_counted() {
     let numbered = format!("<w:tc>{}</w:tc>", list_para(1, 0, "", ""));
