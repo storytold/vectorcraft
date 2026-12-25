@@ -419,6 +419,71 @@ fn locked_and_hidden_frames_refuse_a_change() {
     }
 }
 
+/// The commands refuse the type path of a frame that is locked, hidden, in a locked layer or on a
+/// locked artboard, as the script members do.
+#[test]
+fn commands_refuse_the_type_path_of_type_that_cannot_be_edited() {
+    let mut s = new_doc();
+    let id = area_type(&mut s);
+    s.execute("paint.setStroke", &json!({"ids": [id.0], "typePaths": true, "color": "#ff0000"})).unwrap();
+    let layer = s.active().unwrap().doc.layers[0].id;
+    let corners = [[0, 0], [90, 0], [90, 90], [0, 90]].map(|[x, y]| json!({"x": x, "y": y}));
+    let edits = [
+        ("path.setAnchors", json!({"id": id.0, "subpaths": [{"anchors": corners, "closed": true}]})),
+        ("paint.setFill", json!({"ids": [id.0], "typePaths": true, "color": "#00ff00"})),
+        ("paint.setStroke", json!({"id": id.0, "typePaths": true, "color": "#00ff00"})),
+        ("stroke.set", json!({"ids": [id.0], "typePaths": true, "weight": 5})),
+        ("object.setOverprint", json!({"ids": [id.0], "typePaths": true, "stroke": true})),
+    ];
+    let refuse = |s: &mut Session, state: &str| {
+        let (steps, doc) = (undo_steps(s), s.active().unwrap().doc.clone());
+        for (cmd, params) in &edits {
+            let e = s.execute(cmd, params).map(|r| panic!("{state}, {cmd} ran: {r}")).unwrap_err().to_string();
+            assert!(e.contains(&format!("object {} is hidden or locked, or on a locked artboard", id.0)), "{state}, {cmd}: {e}");
+        }
+        assert_eq!(undo_steps(s), steps, "{state}");
+        assert_eq!(s.active().unwrap().doc, doc, "{state}");
+    };
+    change(&mut s, id, |n| n.locked = true);
+    refuse(&mut s, "locked");
+    change(&mut s, id, |n| (n.locked, n.visible) = (false, false));
+    refuse(&mut s, "hidden");
+    change(&mut s, id, |n| n.visible = true);
+    change(&mut s, layer, |n| n.locked = true);
+    refuse(&mut s, "in a locked layer");
+    change(&mut s, layer, |n| n.locked = false);
+    s.execute("artboard.setProps", &json!({"index": 0, "locked": true})).unwrap();
+    refuse(&mut s, "on a locked artboard");
+    s.execute("artboard.setProps", &json!({"index": 0, "locked": false})).unwrap();
+    for (cmd, params) in &edits {
+        let steps = undo_steps(&s);
+        s.execute(cmd, params).unwrap();
+        assert_eq!(undo_steps(&s), steps + 1, "{cmd}");
+    }
+}
+
+/// The coordinate limit applies to the path on the page: the points of a frame scaled down to a
+/// thousandth lie 5,000,000 pt out in the type's own space.
+#[test]
+fn set_anchors_limits_a_scaled_frame_on_the_page() {
+    let mut s = new_doc();
+    let id = area_type(&mut s);
+    change(&mut s, id, |n| {
+        if let NodeKind::Text(t) = &mut n.kind {
+            t.xf = craft_geom::Affine::scale(0.001);
+        }
+    });
+    let square = |x: f64| {
+        let corners = [(x, 0.0), (x + 10.0, 0.0), (x + 10.0, 10.0), (x, 10.0)].map(|(x, y)| json!({"x": x, "y": y}));
+        json!({"id": id.0, "subpaths": [{"anchors": corners, "closed": true}]})
+    };
+    s.execute("path.setAnchors", &square(5000.0)).unwrap();
+    boxed(&s, id, Rect::new(5000.0, 0.0, 5010.0, 10.0));
+    let e = s.execute("path.setAnchors", &square(5e6)).unwrap_err().to_string();
+    assert!(e.contains("would reach past the canvas"), "{e}");
+    boxed(&s, id, Rect::new(5000.0, 0.0, 5010.0, 10.0));
+}
+
 #[test]
 fn members_without_a_model_say_so() {
     let mut s = new_doc();
@@ -932,6 +997,10 @@ fn type_paths_aims_paint_commands_by_id() {
         params["ids"] = json!([id.0, point.0]);
         let e = s.execute(cmd, &params).unwrap_err().to_string();
         assert!(e.contains(&format!("object {} is not area type or type on a path", point.0)), "{cmd}: {e}");
+        params["ids"] = json!([id.0]);
+        params["target"] = json!("invalid");
+        let e = s.execute(cmd, &params).unwrap_err().to_string();
+        assert!(e.contains("`target` must be"), "{cmd}: {e}");
     }
     assert_eq!(type_of(&s, id), t);
 }

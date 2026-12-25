@@ -90,7 +90,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Anchors",
             [],
             None,
-            "{id, subpaths: [{anchors: [{x,y,in?,out?,smooth?: bool (left out: smooth when both handles are pulled out and in line)}], closed}]} replace a path's geometry; selected anchors, segments and the key anchor the new geometry does not have leave the selection, and the path is deselected when none of its selected anchors is left or it has no points; new geometry whose bounds reach past the document's coordinate limit (4000000 points from the origin on either axis, 1000000000 on an infinite canvas) is an error; with Global Edit on, the change is passed on from what is still selected after that. On area type or type on a path outside perspective it replaces the type path, in document coordinates: at least one subpath and at least two anchors in each, else an error; the type flows again, a new height along the frame's own axes turns Auto Size off, and the geometry it has already records no undo step",
+            "{id, subpaths: [{anchors: [{x,y,in?,out?,smooth?: bool (left out: smooth when both handles are pulled out and in line)}], closed}]} replace a path's geometry; selected anchors, segments and the key anchor the new geometry does not have leave the selection, and the path is deselected when none of its selected anchors is left or it has no points; new geometry whose bounds reach past the document's coordinate limit (4000000 points from the origin on either axis, 1000000000 on an infinite canvas) is an error; with Global Edit on, the change is passed on from what is still selected after that. On area type or type on a path outside perspective it replaces the type path, in document coordinates: at least one subpath and at least two anchors in each, else an error; type that is hidden or locked, or on a locked artboard, is an error; the type flows again, a new height along the frame's own axes turns Auto Size off, and the geometry it has already records no undo step",
             has_doc,
             set_anchors
         ),
@@ -1299,7 +1299,7 @@ fn same_outline(a: &PathData, b: &PathData) -> bool {
 
 /// `path.setAnchors` on type: replaces the type path of area type or type on a path outside
 /// perspective with `data`, in document space, and lays the type out again. The outline the type has
-/// already records no undo step.
+/// already records no undo step. Type that is hidden or locked, or on a locked artboard, is refused.
 fn set_type_anchors(s: &mut Session, id: NodeId, data: &PathData) -> Result<Value> {
     const C: &str = "path.setAnchors";
     let refused = |why: &str| bad(C, format!("the type path of object {id} {why}"));
@@ -1308,6 +1308,9 @@ fn set_type_anchors(s: &mut Session, id: NodeId, data: &PathData) -> Result<Valu
     let node = d.node(id).ok_or(EngineError::NoNode(id))?;
     if !super::select::has_selectable_type_path(node) {
         return Err(bad(C, format!("object {id} is not a path, area type or type on a path outside perspective")));
+    }
+    if !d.is_editable(id) {
+        return Err(bad(C, format!("object {} is hidden or locked, or on a locked artboard", id.0)));
     }
     let NodeKind::Text(t) = &node.kind else { return Err(EngineError::NoNode(id)) };
     if t.type_path_outline().is_some_and(|now| same_outline(&now, data)) {

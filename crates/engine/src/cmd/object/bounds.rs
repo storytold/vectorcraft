@@ -945,7 +945,7 @@ fn finite_bounds_transform(xf: Affine) -> Result<Affine> {
 }
 
 /// The area text that a direct transform can reshape.
-fn area_text(node: &vectorcraft_doc::Node) -> Option<&vectorcraft_doc::TextObject> {
+pub(super) fn area_text(node: &vectorcraft_doc::Node) -> Option<&vectorcraft_doc::TextObject> {
     if node.extras().perspective.is_some() {
         return None;
     }

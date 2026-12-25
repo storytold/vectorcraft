@@ -1157,6 +1157,7 @@ impl TextLine {
             t.kind = TextKind::OnPath { path: craft_geom::PathData::from_bezpath(path), start: 0.0, end: None };
             t.xf = Affine::IDENTITY;
         }
+        place_paints(&mut t);
         // The spaces read from gaps or drawn between glyphs keep their own place only in a line
         // left in the file's order (not along a path).
         let total: usize = t.runs.iter().map(|r| r.text.len()).sum();
@@ -1181,6 +1182,18 @@ impl TextLine {
             facts.as_drawn = Some(Box::new(s));
         }
         Some((t, self.opacity, facts))
+    }
+}
+
+/// Gives the characters of `t`, painted as on the page, the same paint in the type's own space,
+/// where the gradients and patterns of characters are placed.
+fn place_paints(t: &mut TextObject) {
+    let to_type = t.xf.inverse();
+    if t.xf == Affine::IDENTITY || !to_type.is_finite() {
+        return;
+    }
+    for run in &mut t.runs {
+        run.style.transform_placed_paints(to_type);
     }
 }
 

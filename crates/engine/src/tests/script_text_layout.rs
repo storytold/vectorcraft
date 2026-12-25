@@ -221,11 +221,15 @@ fn t_values_place_the_ends_of_type_on_an_open_path_by_its_segments() {
     ] {
         refused(&mut s, &format!("{FRAME} {source}"), part);
     }
-    // Type that starts before the path reads 0, and setting 0 brings it to the path's start.
-    s.execute("type.pathOptions", &json!({"ids": [id.0], "start": -0.25})).unwrap();
-    assert_eq!(numbers(&mut s, &both), [0.0, 2.0]);
-    one_step(&mut s, &format!("{FRAME} t.startTValue = 0;"));
-    assert_eq!(places(&s, id), (0.0, None));
+    // Type that starts before the path reads 0, and setting 0 brings it to the path's start, from
+    // less than a rounding before it too.
+    for before in [-0.25, -1e-10] {
+        s.execute("type.pathOptions", &json!({"ids": [id.0], "start": before})).unwrap();
+        assert_eq!(places(&s, id).0, before);
+        assert_eq!(numbers(&mut s, &both), [0.0, 2.0]);
+        one_step(&mut s, &format!("{FRAME} t.startTValue = 0;"));
+        assert_eq!(places(&s, id), (0.0, None));
+    }
 }
 
 /// A curve's T value is its own parameter, which is not the share of its length.
@@ -276,6 +280,110 @@ fn t_values_go_round_a_closed_path() {
     assert_eq!(places(&s, id), (1.0, None));
     assert_eq!(numbers(&mut s, &both), [0.0, 4.0]);
     no_step(&mut s, &format!("{FRAME} t.startTValue = 0; t.startTValue = 4;"));
+}
+
+/// Places in a segment that is far shorter than the path are told apart, at the start and at the end
+/// of an open path.
+#[test]
+fn t_values_in_a_very_short_segment_of_a_long_path_are_kept() {
+    let mut s = new_doc();
+    let long = json!({"anchors": [{"x": 0, "y": 0}, {"x": 0.001, "y": 0}, {"x": 1_000_000, "y": 0}, {"x": 1_000_000, "y": 0.001}], "closed": false});
+    let id = on_path(&mut s, &long);
+    let both = format!("{FRAME} vc.log([t.startTValue, t.endTValue]);");
+    one_step(&mut s, &format!("{FRAME} t.startTValue = 0.5;"));
+    let read = numbers(&mut s, &both);
+    assert!(near(read[0], 0.5) && near(read[1], 3.0), "{read:?}");
+    no_step(&mut s, &format!("{FRAME} t.startTValue = 0.5; t.startTValue = t.startTValue;"));
+    one_step(&mut s, &format!("{FRAME} t.startTValue = 0.25;"));
+    one_step(&mut s, &format!("{FRAME} t.endTValue = 2.5;"));
+    let read = numbers(&mut s, &both);
+    assert!(near(read[0], 0.25) && near(read[1], 2.5), "{read:?}");
+    one_step(&mut s, &format!("{FRAME} t.startTValue = 1;"));
+    assert_eq!(numbers(&mut s, &both)[0], 1.0);
+    one_step(&mut s, &format!("{FRAME} t.endTValue = 3;"));
+    assert_eq!(places(&s, id).1, None);
+}
+
+/// So are the places next to a closed path's start, which is its end too.
+#[test]
+fn t_values_next_to_the_start_of_a_closed_path_are_kept() {
+    let mut s = new_doc();
+    // The first and the last of the four sides are 0.001 pt long.
+    let long = json!({"anchors": [{"x": 0, "y": 0}, {"x": 0, "y": 0.001}, {"x": 400_000, "y": 0.001}, {"x": 0.001, "y": 0}], "closed": true});
+    on_path(&mut s, &long);
+    for (t, other) in [(0.5, 3.5), (3.5, 0.5)] {
+        one_step(&mut s, &format!("{FRAME} t.startTValue = {t}; t.endTValue = {other};"));
+        let read = numbers(&mut s, &format!("{FRAME} vc.log([t.startTValue, t.endTValue]);"));
+        assert!((read[0] - t).abs() < 1e-3 && (read[1] - other).abs() < 1e-3, "{read:?}");
+    }
+    one_step(&mut s, &format!("{FRAME} t.startTValue = 4;"));
+    assert_eq!(numbers(&mut s, &format!("{FRAME} vc.log([t.startTValue]);")), [0.0]);
+    no_step(&mut s, &format!("{FRAME} t.startTValue = 0;"));
+}
+
+/// Type on a closed path whose end is just past its start goes all the way round, so its end reads
+/// as its start does, which at the path's start is the number of segments.
+#[test]
+fn an_end_just_past_the_start_of_a_closed_path_is_a_full_turn() {
+    let mut s = new_doc();
+    let id = path_type(&mut s, true);
+    let both = format!("{FRAME} vc.log([t.startTValue, t.endTValue]);");
+    for (start, end, want) in [
+        (json!(5e-10), json!(null), [0.0, 4.0]),
+        (json!(0), json!(5e-10), [0.0, 4.0]),
+        (json!(0.5), json!(5e-10), [2.0, 4.0]),
+        (json!(0.5), json!(0.5 + 5e-10), [2.0, 2.0]),
+        (json!(1.0 - 1e-12), json!(null), [0.0, 4.0]),
+    ] {
+        s.execute("type.pathOptions", &json!({"ids": [id.0], "start": start, "end": end})).unwrap();
+        let read = numbers(&mut s, &both);
+        assert!((read[0] - want[0]).abs() < 0.01 && (read[1] - want[1]).abs() < 0.01, "{start} {end}: {read:?}");
+    }
+    // Both places are in the first side, which is 0.001 of about 800,000 pt.
+    let long = json!({"anchors": [{"x": 0, "y": 0}, {"x": 0, "y": 0.001}, {"x": 400_000, "y": 0.001}, {"x": 0.001, "y": 0}], "closed": true});
+    let mut s = new_doc();
+    let id = on_path(&mut s, &long);
+    one_step(&mut s, &format!("{FRAME} t.startTValue = 0.25; t.endTValue = 0.75;"));
+    let (start, end) = places(&s, id);
+    assert_eq!(end, Some(start));
+    let read = numbers(&mut s, &both);
+    assert!((read[0] - 0.25).abs() < 1e-3 && read[1] == read[0], "{read:?}");
+    // A long last side rounds more than the short first one: the start is still at the path's start.
+    let id = on_path(&mut s, &json!({"anchors": [{"x": 0, "y": 0}, {"x": 0, "y": 0.001}, {"x": 400_000, "y": 0}], "closed": true}));
+    s.execute("type.pathOptions", &json!({"ids": [id.0], "start": 1.0 - 1e-12, "end": null})).unwrap();
+    assert_eq!(numbers(&mut s, &both)[0], 0.0);
+    no_step(&mut s, &format!("{FRAME} t.startTValue = 0; t.startTValue = 3;"));
+}
+
+/// A path whose last anchor is at its first ends in a side with no length. A place a rounding before
+/// the end of the path is the end of the path there too: the start of a closed path, and the number
+/// of segments for an end.
+#[test]
+fn a_place_just_before_a_last_side_with_no_length_is_the_paths_end() {
+    let anchors = json!([{"x": 0, "y": 0}, {"x": 0, "y": 0.001}, {"x": 400_000, "y": 0}, {"x": 0, "y": 0}]);
+    let both = format!("{FRAME} vc.log([t.startTValue, t.endTValue]);");
+    let mut s = new_doc();
+    let id = on_path(&mut s, &json!({"anchors": anchors, "closed": true}));
+    s.execute("type.pathOptions", &json!({"ids": [id.0], "start": 1.0 - 1e-12, "end": null})).unwrap();
+    assert_eq!(numbers(&mut s, &both), [0.0, 4.0]);
+    no_step(&mut s, &format!("{FRAME} t.startTValue = 0; t.startTValue = 3; t.startTValue = 4;"));
+    s.execute("type.pathOptions", &json!({"ids": [id.0], "start": 0.5, "end": 1.0 - 1e-12})).unwrap();
+    assert_eq!(numbers(&mut s, &both)[1], 4.0);
+
+    // The same points on an open path, with a repeated last anchor for the side with no length.
+    let mut s = new_doc();
+    let open = json!([{"x": 0, "y": 0}, {"x": 0, "y": 0.001}, {"x": 400_000, "y": 0}, {"x": 400_000, "y": 0}]);
+    let id = on_path(&mut s, &json!({"anchors": open, "closed": false}));
+    s.execute("type.pathOptions", &json!({"ids": [id.0], "start": 0, "end": 1.0 - 1e-12})).unwrap();
+    assert_eq!(numbers(&mut s, &both), [0.0, 3.0]);
+}
+
+/// Every place on a closed path with no length is its start.
+#[test]
+fn t_values_on_a_closed_path_with_no_length_are_its_start() {
+    let mut s = new_doc();
+    on_path(&mut s, &json!({"anchors": [{"x": 50, "y": 50}, {"x": 50, "y": 50}], "closed": true}));
+    no_step(&mut s, &format!("{FRAME} t.startTValue = t.endTValue; t.startTValue = 0;"));
 }
 
 /// The end a script gives type on a closed path stays when the start moves, in either order.
