@@ -4,7 +4,7 @@ use super::prepass::{Label, UNCLIPPED, link};
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BlendMode, Color, Dash, FillLayer, FillRule, Gradient, GradientGeom, GradientKind, GradientPaint,
     GradientStop, ImageBlob, ImageObject, Importer, LineCap, LineJoin, Node, NodeId, NodeKind, Paint, PathData, PatternDef, Point, Rect, Reuse,
-    StrokeLayer, Vec2, fnv1a, fx, shapes, text, vector_effect,
+    StrokeLayer, Vec2, fnv1a, fx, shapes, text, uneven_stroke, vector_effect,
 };
 use crate::SvgError;
 use craft_svg::tree::usvg;
@@ -309,6 +309,7 @@ impl Importer {
         // so the real import charges each object once and retains its original finding order.
         self.doc = doc;
         self.warnings.truncate(warnings);
+        self.uneven = uneven_stroke::Uneven::default();
         self.converted_nodes = converted_nodes;
         self.patterns.clear();
         self.symbols.clear();
@@ -392,7 +393,20 @@ impl Importer {
             xf *= aff(s.transform());
             inner = s;
         }
+        let kept = self.uneven.kept();
+        let n = self.instance_of(&sym, g, inner, ts, xf);
+        if n.is_none() {
+            self.uneven.forget_after(kept);
+        }
+        n
+    }
+
+    /// [`Self::instance`] of the symbol `sym` for the `<use>` group `g`, mapped by `ts`: `inner` holds
+    /// the symbol's art, placed by `xf`.
+    fn instance_of(&mut self, sym: &str, g: &usvg::Group, inner: &usvg::Group, ts: Affine, xf: Affine) -> Option<Node> {
+        let outer = self.uneven.enter_symbol(xf);
         let mut kids = self.shared_children(inner, Affine::IDENTITY);
+        self.uneven.leave(outer);
         let art = match kids.len() {
             0 => return None,
             1 => Arc::unwrap_or_clone(kids.pop()?),
@@ -400,11 +414,11 @@ impl Importer {
         };
         // usvg clips a `<use>` of a symbol to its viewport: that only counts when it cuts the art.
         let whole = self.clip(g).is_none_or(|cp| uncut(cp, ts, &art, xf, &|p, m| self.clip_text(p, m)));
-        let name = match self.symbols.get(&sym) {
+        let name = match self.symbols.get(sym) {
             Some(made) if whole && made.art == without_ids(&art) && made.reuse.allows(xf) => made.name.clone(),
             Some(_) => return None,
             None => {
-                let base = self.name_of(&sym).to_string();
+                let base = self.name_of(sym).to_string();
                 let names = &self.symbol_names;
                 let name = unique_name(&base, &mut self.symbol_suffixes, |n| names.contains_key(n));
                 let doc = &self.doc;
@@ -413,7 +427,7 @@ impl Importer {
                 self.symbol_names.insert(name.clone(), self.doc.symbols.len());
                 let made = SymbolMade { name: name.clone(), art: without_ids(&art), reuse };
                 self.doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: name.clone(), art: Arc::new(art) });
-                self.symbols.insert(sym, made);
+                self.symbols.insert(sym.to_string(), made);
                 if !whole || !reuse.allows(xf) {
                     return None;
                 }
@@ -453,6 +467,7 @@ impl Importer {
         // A text split into several objects becomes a group of them, named after the element.
         let whole = rest.is_empty();
         let mut skewed = false;
+        let mut off = 0.0f64;
         let mut nodes = Vec::with_capacity(rest.len() + 1);
         for (mut obj, servers) in std::iter::once((obj, servers)).chain(rest) {
             // The scale the type draws at becomes its size (last, below): text space grows by `grow`.
@@ -479,6 +494,9 @@ impl Importer {
                     sl.paint = slot_paint(self, k, ts);
                 }
                 let mut ap = Appearance { items: vec![AppearanceItem::Stroke(sl)], ..Default::default() };
+                if !non_scaling && let Some(st) = ap.stroke() {
+                    off = off.max(uneven_stroke::off_by(obj.xf, st.width, 0.0));
+                }
                 ap.scale_strokes(if non_scaling { self.screen } else { obj.xf.determinant().abs().sqrt() });
                 ap.set_contents_at(1);
                 ap
@@ -490,6 +508,7 @@ impl Importer {
             }
             nodes.push(Arc::new(n));
         }
+        self.note_uneven(off, &name);
         if skewed {
             let label = if name.is_empty() || made_up(&name) { "a text".to_string() } else { format!("text '{name}'") };
             self.warn(format!("non-scaling stroke on {label} approximated: the text is stretched or skewed"));
@@ -924,11 +943,14 @@ impl Importer {
         let r = pt.rect();
         let xf = m * aff(pt.transform()) * Affine::translate((r.x() as f64, r.y() as f64));
         let key = Arc::as_ptr(pt) as usize;
+        self.uneven.place_pattern(key, xf);
         if let Some(name) = self.patterns.get(&key) {
             return Paint::Pattern { pattern: name.clone(), xf };
         }
         let tile = Rect::new(0.0, 0.0, r.width() as f64, r.height() as f64);
+        let outer = self.uneven.enter_pattern(key);
         let content = self.shared_children(pt.root(), aff(pt.root().transform()));
+        self.uneven.leave(outer);
         if content.is_empty() {
             return Paint::None;
         }
@@ -949,6 +971,13 @@ impl Importer {
         Paint::Pattern { pattern: name, xf }
     }
 
+    /// Keep a stroke that its mean width puts `off` from where SVG draws it ([`uneven_stroke`]), of the
+    /// object with element id `id`.
+    fn note_uneven(&mut self, off: f64, id: &str) {
+        let name = Some(id).filter(|id| !id.is_empty() && !made_up(id)).map(|id| self.name_of(id).to_string());
+        self.uneven.note(off, name);
+    }
+
     /// The fill and stroke of `p` mapped by `m`.
     fn appearance(&mut self, p: &usvg::Path, m: Affine) -> (Appearance, FillRule) {
         let mut fill = None;
@@ -964,7 +993,17 @@ impl Importer {
         if let Some(s) = p.stroke() {
             // A non-scaling stroke is as wide on screen whatever `m` does: the path takes `m`, so a
             // stroke of that width in the document is exact.
-            let scale = if self.non_scaling.contains(p.id()) { self.screen } else { m.determinant().abs().sqrt() };
+            let scale = if self.non_scaling.contains(p.id()) {
+                self.screen
+            } else {
+                // One that asked not to scale has a warning of its own ([`vector_effect::find`]). Rounding
+                // alone makes no scale uneven.
+                if !self.non_scaling_lost.contains(p.id()) && uneven_stroke::off_by(m, 2.0, 0.0) > 1e-6 * uneven_stroke::mean(m) {
+                    let dash = if s.dasharray().is_some() { uneven_stroke::longest_dash(s, &bezpath(p.data(), Affine::IDENTITY), m) } else { 0.0 };
+                    self.note_uneven(uneven_stroke::off_by(m, s.width().get().into(), dash), p.id());
+                }
+                m.determinant().abs().sqrt()
+            };
             let paint = self.paint(s.paint(), m);
             let mut sl = StrokeLayer::new(paint, s.width().get() as f64 * scale);
             sl.opacity = s.opacity().get();
@@ -996,7 +1035,9 @@ impl Importer {
     }
 
     fn path(&mut self, p: &usvg::Path, acc: Affine) -> Option<Node> {
-        if !p.is_visible() {
+        // usvg calls a path without fill and stroke invisible. Files use such paths as frames and guides,
+        // so only the ones our export marked are objects.
+        if !p.is_visible() && !(p.fill().is_none() && p.stroke().is_none() && self.unpainted.contains(p.id())) {
             return None;
         }
         let ellipse = if self.ellipses.contains(p.id()) { drawn_ellipse(p.data()) } else { None };
@@ -1109,10 +1150,12 @@ impl Importer {
             std::mem::take(&mut self.uses),
             std::mem::take(&mut self.labels),
             std::mem::take(&mut self.non_scaling),
+            std::mem::take(&mut self.non_scaling_lost),
             std::mem::take(&mut self.data),
             std::mem::take(&mut self.events),
             std::mem::take(&mut self.foreign),
             std::mem::take(&mut self.ellipses),
+            std::mem::take(&mut self.unpainted),
             std::mem::take(&mut self.mixing),
             std::mem::take(&mut self.clip_paths),
             std::mem::take(&mut self.filter_sources),
@@ -1125,10 +1168,12 @@ impl Importer {
             self.uses,
             self.labels,
             self.non_scaling,
+            self.non_scaling_lost,
             self.data,
             self.events,
             self.foreign,
             self.ellipses,
+            self.unpainted,
             self.mixing,
             self.clip_paths,
             self.filter_sources,
@@ -1168,6 +1213,8 @@ mod tests {
             files: Files::default(),
             image_keys: HashMap::new(),
             non_scaling: HashSet::new(),
+            non_scaling_lost: HashSet::new(),
+            uneven: super::uneven_stroke::Uneven::default(),
             data: HashMap::new(),
             events: HashMap::new(),
             foreign: HashMap::new(),
@@ -1178,6 +1225,7 @@ mod tests {
             ellipses: HashSet::new(),
             mixing: HashSet::new(),
             clip_paths: HashSet::new(),
+            unpainted: HashSet::new(),
             blending: HashMap::new(),
             screen: 1.0,
             converted_nodes: 0,

@@ -318,7 +318,7 @@ pub(crate) const NORMAL_PARA_STYLE: &str = "[Normal Paragraph Style]";
 
 /// Most runs of manual kerning read of one story; the characters past them keep their style's
 /// kerning.
-const MAX_KERN_RUNS: usize = 1 << 16;
+pub(crate) const MAX_KERN_RUNS: usize = 1 << 16;
 
 /// Most frames read of one story, and most path segments of a frame.
 pub(crate) const MAX_FRAMES: usize = 4096;
@@ -632,9 +632,9 @@ fn mojikumi_sets(doc: &Val) -> Vec<Option<Mojikumi>> {
 }
 
 /// Most tab stops read for one paragraph.
-const MAX_TABS: usize = 1024;
+pub(crate) const MAX_TABS: usize = 1024;
 /// Largest tab stop position read (in the text document's units), as `text.tabs.set` takes it.
-const MAX_TAB_POSITION: f64 = 100_000.0;
+pub(crate) const MAX_TAB_POSITION: f64 = 100_000.0;
 /// Most tab stops a story's paragraphs take in all: a paragraph style's stops are copied into
 /// every paragraph that has them. The paragraphs past it take the default stops, with a warning.
 const MAX_STORY_TABS: usize = 1 << 20;
@@ -784,6 +784,18 @@ fn dictionary_language(code: f64) -> Option<&'static str> {
         58.0 => "ml",
         _ => return None,
     })
+}
+
+/// The number of dictionary language `tag` (a BCP 47 tag as [`dictionary_language`] gives it), the
+/// lowest where several numbers give one tag. `None` for a tag no number gives.
+pub(crate) fn dictionary_language_code(tag: &str) -> Option<u8> {
+    (0..=u8::MAX).find(|code| dictionary_language(f64::from(*code)) == Some(tag))
+}
+
+/// Share `share` of a justification option (1.0 is 100%) in percent, to four decimals, so the
+/// file's 1.2 is the default 120% exactly.
+pub(crate) fn justification_percent(share: f64) -> f64 {
+    (share * 1e6).round() / 1e4
 }
 
 /// The automatic kerning of a character style (its key 11).
@@ -2697,14 +2709,12 @@ fn para_style(p: &Para, scale: f64) -> ParaStyle {
         style_name: p.style_name.clone(),
         justification: {
             let d = JustificationOptions::default();
-            // Rounded, so the file's 1.2 is the default 120% exactly.
-            let pct = |share: f64| (share * 1e6).round() / 1e4;
             let [word, letter, glyph] = p.spacing;
             let mut j = JustificationOptions {
-                word_spacing: word.map_or(d.word_spacing, |v| v.map(pct)),
-                letter_spacing: letter.map_or(d.letter_spacing, |v| v.map(pct)),
-                glyph_scaling: glyph.map_or(d.glyph_scaling, |v| v.map(pct)),
-                auto_leading: p.auto_leading.map_or(d.auto_leading, pct),
+                word_spacing: word.map_or(d.word_spacing, |v| v.map(justification_percent)),
+                letter_spacing: letter.map_or(d.letter_spacing, |v| v.map(justification_percent)),
+                glyph_scaling: glyph.map_or(d.glyph_scaling, |v| v.map(justification_percent)),
+                auto_leading: p.auto_leading.map_or(d.auto_leading, justification_percent),
                 ..d
             };
             // Out of range or out of order, as `text.setFormat` would refuse them.

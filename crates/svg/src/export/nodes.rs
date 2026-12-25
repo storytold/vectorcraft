@@ -535,6 +535,17 @@ pub(crate) const MASK_FLAGS: &str = "data-vectorcraft-mask";
 pub(crate) const MIXES: &str = "data-vc-blend-through";
 const MIXES_ATTR: &str = " data-vc-blend-through=\"true\"";
 
+/// Attribute of an exported open path that Don't Fill Open Paths leaves unpainted
+/// ([`keeps_outline`](vectorcraft_doc::Appearance::keeps_outline)). Import opens it as that path; it
+/// leaves out the other paths that paint nothing.
+pub(crate) const UNPAINTED: &str = "data-vc-unpainted";
+const UNPAINTED_ATTR: &str = " data-vc-unpainted=\"true\"";
+
+/// The [`UNPAINTED`] attribute of the element of `n`. `empty`: the element has no fill and no stroke.
+fn unpainted_mark(n: &Node, empty: bool) -> &'static str {
+    if empty && n.appearance.keeps_outline() { UNPAINTED_ATTR } else { "" }
+}
+
 /// The [`MIXES`] attribute of the filter groups around fill or stroke `item`: the canvas blends it with
 /// the art below the object.
 fn item_mixes(item: &AppearanceItem) -> &'static str {
@@ -796,7 +807,8 @@ impl Writer<'_> {
             let mut p = self.simple_shape_props(&items, fills, rule, bounds);
             p.extend(css::transparency(n));
             let a = self.attrs(&p);
-            self.line(&format!("<{tag}{id}{geom}{a}/>"));
+            let mark = unpainted_mark(n, items.is_empty());
+            self.line(&format!("<{tag}{id}{geom}{mark}{a}/>"));
             return;
         }
         let a = self.attrs(&css::transparency(n));
@@ -982,7 +994,7 @@ impl Writer<'_> {
     /// `props` and the `side` attribute) of its slices, clipped to its outlines.
     fn sliced(&mut self, ws: &stroke::WrittenSlices, props: &Props, side: &str) {
         self.warn("gradients along or across strokes are written as slices of linear gradients");
-        let cid = self.fresh_id("clip-path");
+        let cid = self.clip_path_id();
         let clip = self.path_d(&PathData::from_bezpath(&ws.clip), self.xf);
         self.def(1, &format!("<clipPath id=\"{cid}\">"));
         self.def(2, &format!("<path d=\"{clip}\"/>"));
@@ -1323,9 +1335,8 @@ impl Writer<'_> {
         };
         let items = n.appearance.items.iter().map(|i| reach(i.effects())).fold(0.0, f64::max);
         let brush = if vectorcraft_brush::has_brush(n) {
-            let w =
-                n.appearance.items.iter().filter_map(|i| if let AppearanceItem::Stroke(s) = i { Some(s.width) } else { None }).fold(1.0, f64::max);
-            16.0 * w + 8.0
+            let weights = n.appearance.items.iter().filter_map(|i| if let AppearanceItem::Stroke(s) = i { Some(s.brush_weight()) } else { None });
+            16.0 * weights.fold(1.0, f64::max) + 8.0
         } else {
             0.0
         };
@@ -1892,7 +1903,7 @@ impl Writer<'_> {
             }
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
                 let Some((clip, rest)) = children.split_first() else { return };
-                let cid = self.fresh_id("clip-path");
+                let cid = self.clip_path_id();
                 self.def(1, &format!("<clipPath id=\"{cid}\">"));
                 // The region every output clips to; with nothing to clip by, an empty clip path
                 // hides the clipped art.

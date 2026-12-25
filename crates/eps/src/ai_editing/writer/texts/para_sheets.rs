@@ -2,7 +2,7 @@
 //! [`Sheets`] whose attributes are in key 5 and whose base is in key 6, as a paragraph run's are.
 
 use serde_json::{Map, Value, json};
-use vectorcraft_doc::{Kinsoku, ParaStyle, TextStyleDef};
+use vectorcraft_doc::{Kinsoku, ParaStyle, TabStop, TextStyleDef};
 
 use super::sheets::{Attributes, Sheets, copy, overlaid};
 use super::{MAX_LENGTH, TextDoc, V, dict, held_para};
@@ -30,14 +30,14 @@ impl ParaSheets {
         let mut normals = defs.iter().filter(|d| d.name == NORMAL_PARA_STYLE);
         let at = scale(NORMAL_PARA_STYLE);
         let (normal, _, held) = normals.next().map_or((ParaStyle::default(), Map::new(), true), |d| defined(&ParaStyle::default(), &d.attrs, at));
-        let whole = attributes(&normal, at);
+        let whole = attributes(&normal, &[], at);
         // Left-to-right is the key left out.
         let own = whole.iter().filter(|(k, v)| *k != RIGHT_TO_LEFT || matches!(v, V::Int(1))).map(copy).collect();
         let mut sheets = Sheets::normal(NORMAL_PARA_STYLE, own, whole, !held || normals.next().is_some());
         sheets.add(defs.iter().filter(|d| d.name != NORMAL_PARA_STYLE), |d| {
             let at = scale(&d.name);
             let (style, set, held) = defined(&normal, &d.attrs, at);
-            (attributes(&style, at).into_iter().filter(|(k, _)| sets(&set, *k)).collect(), held)
+            (attributes(&style, &[], at).into_iter().filter(|(k, _)| sets(&set, *k)).collect(), held)
         });
         Self(sheets)
     }
@@ -45,17 +45,18 @@ impl ParaSheets {
     /// Whether the document has paragraph styles of its own: a named one, or a Normal that isn't
     /// the app's.
     pub(super) fn any(&self) -> bool {
-        self.0.any() || !attributes(&ParaStyle::default(), 1.0).iter().all(|(k, v)| self.0.gives(0, *k, v))
+        self.0.any() || !attributes(&ParaStyle::default(), &[], 1.0).iter().all(|(k, v)| self.0.gives(0, *k, v))
     }
 
     /// The sheet a paragraph styled `p` names and the attributes its run keeps at `scale`: those
     /// that differ from its style's, or all of them for a paragraph in no style that is written.
     /// Type scaled by its matrix has the scale put into its lengths, so its paragraphs keep the
     /// lengths their style sets as their own, and the style stays at the size it is defined at.
-    pub(super) fn run(&self, p: &ParaStyle, scale: f64) -> (V, usize) {
+    /// `tabs`: its tab stops ([`super::held_tabs`]).
+    pub(super) fn run(&self, p: &ParaStyle, tabs: &[TabStop], scale: f64) -> (V, usize) {
         let place = self.0.place(p.style_name.as_deref());
         let at = place.unwrap_or(0);
-        let mut own = attributes(p, scale);
+        let mut own = attributes(p, tabs, scale);
         own.retain(|(k, v)| (place.is_none() && *k != RIGHT_TO_LEFT) || !self.0.gives(at, *k, v));
         (dict(own), at)
     }
@@ -66,10 +67,10 @@ impl ParaSheets {
     }
 }
 
-/// Every paragraph attribute of `p` at `scale` as the text document holds it, its direction too when
-/// it is left-to-right (which the reader takes from any value but 1).
-fn attributes(p: &ParaStyle, scale: f64) -> Attributes {
-    let V::Dict(mut d) = TextDoc::para_features(p, scale) else { return vec![] };
+/// Every paragraph attribute of `p`, with the tab stops `tabs`, at `scale` as the text document holds
+/// it, its direction too when it is left-to-right (which the reader takes from any value but 1).
+fn attributes(p: &ParaStyle, tabs: &[TabStop], scale: f64) -> Attributes {
+    let V::Dict(mut d) = TextDoc::para_features(p, tabs, scale) else { return vec![] };
     if !d.iter().any(|(k, _)| *k == RIGHT_TO_LEFT) {
         d.push((RIGHT_TO_LEFT, V::Int(0)));
     }

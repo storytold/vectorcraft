@@ -959,7 +959,7 @@ fn fit_to_artwork_bounds_leaves_template_sublayers_out_of_a_layers_appearance() 
 #[test]
 fn a_legacy_page_of_the_arts_bounds_holds_the_template_sublayers_it_draws() {
     let doc = dressed_layer("distort.transform", Sublayer::Template).0;
-    let page = super::encode::art_page("document.export", &doc, &json!({"useArtboards": false}), |_| false).unwrap().unwrap().0;
+    let page = super::encode::art_page("document.export", &doc, &json!({"useArtboards": false}), false, |_| false).unwrap().unwrap().0;
     let held = vectorcraft_render::encode::art_bounds_as_held(&doc).unwrap();
     assert_eq!(page.artboards[0].rect, held);
     assert_ne!(held, vectorcraft_render::encode::art_bounds(&doc).unwrap(), "the effect reads the template");
