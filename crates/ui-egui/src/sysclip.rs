@@ -161,6 +161,35 @@ fn hash_of(data: &[u8]) -> u64 {
     h.finish()
 }
 
+/// Where `text` first stands in `data`.
+fn find(data: &[u8], text: &[u8]) -> Option<usize> {
+    data.windows(text.len()).position(|w| w == text)
+}
+
+/// The length of the PostScript string `text` starts with, `(…)` or `<…>`, and whether it ends in
+/// `text`: one that doesn't takes all of it.
+fn string_len(text: &[u8]) -> Option<(usize, bool)> {
+    match text {
+        [b'(', ..] => {
+            let (mut depth, mut escaped) = (0_usize, false);
+            for (i, b) in text.iter().enumerate() {
+                match b {
+                    _ if escaped => escaped = false,
+                    b'\\' => escaped = true,
+                    b'(' => depth += 1,
+                    b')' if depth == 1 => return Some((i + 1, true)),
+                    b')' => depth -= 1,
+                    _ => {}
+                }
+            }
+            Some((text.len(), false))
+        }
+        // `<<` starts a dictionary.
+        [b'<', next, ..] if *next != b'<' => Some(text.iter().position(|b| *b == b'>').map_or((text.len(), false), |end| (end + 1, true))),
+        _ => None,
+    }
+}
+
 /// The first format a paste passed over, kept to tell whether the formats read after it belong to
 /// the same copy: they do when the clipboard still holds this one afterwards. The change counter
 /// can't tell, as not every platform has one and an app that supplies a format when it is asked for
@@ -176,28 +205,33 @@ impl PassedOver {
     }
 
     /// [`hash_of`], without what may differ in PostScript data that an app makes anew for each read,
-    /// with another date and file name: the lines that hold them ([`Self::VARYING_COMMENTS`],
-    /// [`Self::VARYING_DATES`]), XMP packets and the binary EPS header (the lengths of its parts).
+    /// with another date and file name: the comments that hold them ([`Self::VARYING_COMMENTS`]), the
+    /// values of the document information ([`Self::without_info`]) and XMP packets. Of a file with a
+    /// binary header, that is its program and its previews, where the header says they are: the header
+    /// itself changes with their lengths. One that points outside the file counts as it is, with all
+    /// that follows it as the program.
     fn hash_of(mime: &str, data: &[u8]) -> u64 {
         use std::hash::{Hash, Hasher};
         if ![EPS, AICB].contains(&mime) {
             return hash_of(data);
         }
-        fn find(data: &[u8], text: &[u8]) -> Option<usize> {
-            data.windows(text.len()).position(|w| w == text)
-        }
-        let varies = |line: &[u8]| {
-            Self::VARYING_COMMENTS.iter().any(|comment| line.starts_with(comment))
-                || Self::VARYING_DATES.iter().any(|date| find(line, date).is_some())
-        };
-        let mut rest = if data.starts_with(&[0xC5, 0xD0, 0xD3, 0xC6]) { data.get(30..).unwrap_or_default() } else { data };
+        let varies = |line: &[u8]| Self::VARYING_COMMENTS.iter().any(|comment| line.starts_with(comment));
         let mut h = std::collections::hash_map::DefaultHasher::new();
+        let mut rest = if let Some((program, tiff)) = vectorcraft_eps::sections(data) {
+            (tiff, vectorcraft_eps::metafile_preview(data)).hash(&mut h);
+            program
+        } else {
+            let (header, after) = data.split_at(vectorcraft_eps::DOS_HEADER.min(data.len()));
+            header.hash(&mut h);
+            after
+        };
         loop {
             // Up to the next whole packet, or all of it.
             let (before, packet) = rest.split_at(find(rest, b"<?xpacket begin").unwrap_or(rest.len()));
             let end = find(packet, b"<?xpacket end");
             let program = if end.is_some() { before } else { rest };
-            program.split(|b| matches!(b, b'\r' | b'\n')).filter(|line| !varies(line)).for_each(|line| line.hash(&mut h));
+            let lines = program.split(|b| matches!(b, b'\r' | b'\n')).filter(|line| !varies(line));
+            lines.for_each(|line| Self::without_info(line).hash(&mut h));
             match end {
                 Some(end) => rest = packet.split_at(end).1,
                 None => return h.finish(),
@@ -206,7 +240,37 @@ impl PassedOver {
     }
 
     const VARYING_COMMENTS: [&[u8]; 5] = [b"%%CreationDate", b"%%Title", b"%%For", b"%%Invocation", b"%%+"];
-    const VARYING_DATES: [&[u8]; 2] = [b"/CreationDate", b"/ModDate"];
+    /// The document information that varies, as `[ /Title (…) /CreationDate (…) /DOCINFO pdfmark` sets it.
+    const VARYING_INFO: [&[u8]; 3] = [b"/CreationDate", b"/ModDate", b"/Title"];
+
+    /// `line` without the string after each name of [`Self::VARYING_INFO`]. One that an operator
+    /// follows, as in `/Title (…) def`, is a value of the program and stays, and so does a name inside
+    /// a string and the rest of the line.
+    fn without_info(line: &[u8]) -> Cow<'_, [u8]> {
+        if !Self::VARYING_INFO.iter().any(|name| find(line, name).is_some()) {
+            return Cow::Borrowed(line);
+        }
+        let mut kept = Vec::with_capacity(line.len());
+        let mut rest = line;
+        while !rest.is_empty() {
+            let name = Self::VARYING_INFO.iter().find(|name| rest.starts_with(name)).map(|name| name.len());
+            // `<<` is taken whole: its second `<` starts no string.
+            let other = || string_len(rest).map_or_else(|| if rest.starts_with(b"<<") { 2 } else { 1 }, |(len, _)| len);
+            let (one, next) = rest.split_at(name.unwrap_or_else(other));
+            kept.extend_from_slice(one);
+            rest = next;
+            if name.is_some() {
+                let value = rest.trim_ascii_start();
+                if let Some((len, true)) = string_len(value) {
+                    let after = value.split_at(len).1;
+                    if !after.trim_ascii_start().first().is_some_and(u8::is_ascii_alphabetic) {
+                        rest = after;
+                    }
+                }
+            }
+        }
+        Cow::Owned(kept)
+    }
 
     /// [`ClipboardReadError::OfferChanged`] unless `read`, asked for the format again, gives what it
     /// gave before.
@@ -2251,14 +2315,52 @@ mod deferred_tests {
             let eps = |data: &str| Flavor::new(EPS, data.as_bytes().to_vec());
             assert_eq!(PassedOver::new(&eps(one)).check(|_| Ok(Some(eps(other)))), changed, "{other}");
         }
-        let binary = |date: &str, x: u32| {
-            let program = eps(date, x).into_bytes();
-            let length = u32::try_from(program.len()).unwrap().to_le_bytes();
-            Flavor::new(EPS, [&[0xC5, 0xD0, 0xD3, 0xC6, 30, 0, 0, 0][..], &length, &[0; 18], &program].concat())
+        // Of the document information only the values vary: text that holds its names is art.
+        for (one, other, same) in [
+            ("[ /Title (a \\) b) /ModDate(D:1) /DOCINFO pdfmark", "[ /Title (c (d)) /ModDate <443A32> /DOCINFO pdfmark", true),
+            ("<</Title (a) /CreationDate (1)>> pop", "<</Title (b) /CreationDate (2)>> pop", true),
+            ("<< /Title (a) >> 1", "<< /Title (b) >> 2", false),
+            ("/Title (a) def", "/Title (b) def", false),
+            ("[ /ModDate (Monday) /Pages 1", "[ /ModDate (Tuesday) /Pages 2", false),
+            ("(old /CreationDate) show", "(new /CreationDate) show", false),
+            ("(a /ModDate (b) c) show", "(a /ModDate (d) c) show", false),
+            ("/ModDate 1 def", "/ModDate 2 def", false),
+            ("/ModDate (1", "/ModDate (2", false),
+        ] {
+            let eps = |data: &str| Flavor::new(EPS, data.as_bytes().to_vec());
+            let expected = if same { Ok(()) } else { changed.clone() };
+            assert_eq!(PassedOver::new(&eps(one)).check(|_| Ok(Some(eps(other)))), expected, "{other}");
+        }
+        // A binary header with a program and a TIFF preview at the places it gives, each an offset and a length.
+        let headed = |[program, tiff]: [[usize; 2]; 2], body: &[u8]| {
+            let mut data = vec![0xC5, 0xD0, 0xD3, 0xC6];
+            for place in [program, [0, 0], tiff].concat() {
+                data.extend(u32::try_from(place).unwrap().to_le_bytes());
+            }
+            data.extend([0xFF, 0xFF]);
+            data.extend(body);
+            Flavor::new(EPS, data)
         };
-        let passed = PassedOver::new(&binary("Monday", 1));
-        assert_eq!(passed.check(|_| Ok(Some(binary("Wednesday", 1)))), Ok(()), "another length in the header");
-        assert_eq!(passed.check(|_| Ok(Some(binary("Monday", 2)))), changed);
+        let binary = |date: &str, x: u32, preview: &[u8]| {
+            let program = eps(date, x).into_bytes();
+            headed([[30, program.len()], [30 + program.len(), preview.len()]], &[&program, preview].concat())
+        };
+        let passed = PassedOver::new(&binary("Monday", 1, b"II*"));
+        assert_eq!(passed.check(|_| Ok(Some(binary("Wednesday", 1, b"II*")))), Ok(()), "other places in the header");
+        assert_eq!(passed.check(|_| Ok(Some(binary("Monday", 2, b"II*")))), changed);
+        assert_eq!(passed.check(|_| Ok(Some(binary("Monday", 1, b"MM*")))), changed, "another preview");
+        // The same bytes after the header, which names another program or preview among them.
+        let places = |program: usize, tiff: usize| headed([[program, 5], [tiff, 3]], b"%!PS1%!PS2II*MM*");
+        let passed = PassedOver::new(&places(30, 40));
+        assert_eq!(passed.check(|_| Ok(Some(places(30, 40)))), Ok(()));
+        assert_eq!(passed.check(|_| Ok(Some(places(35, 40)))), changed, "another program");
+        assert_eq!(passed.check(|_| Ok(Some(places(30, 43)))), changed, "another preview place");
+        assert_eq!(passed.check(|_| Ok(Some(places(30, 60)))), changed, "a preview outside the file");
+        // In a file cut short, whose preview ends past its end, the dates still don't count.
+        let cut = |date: &str, x: u32| headed([[30, 20], [9000, 9]], eps(date, x).as_bytes());
+        let passed = PassedOver::new(&cut("Monday", 1));
+        assert_eq!(passed.check(|_| Ok(Some(cut("Tuesday", 1)))), Ok(()));
+        assert_eq!(passed.check(|_| Ok(Some(cut("Monday", 2)))), changed);
         let passed = PassedOver::new(&Flavor::new(FREEHAND_9, eps("Monday", 1).into_bytes()));
         assert_eq!(passed.check(|_| Ok(Some(Flavor::new(FREEHAND_9, eps("Tuesday", 1).into_bytes())))), changed, "every byte of other formats");
         let busy = ClipboardReadError::Read(ClipboardError::Busy);
