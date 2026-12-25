@@ -55,6 +55,9 @@ impl Document {
     /// document has no swatch for is left out.
     pub fn swatches_named(&self, names: &BTreeSet<String>) -> HashMap<&str, &Swatch> {
         let mut found: HashMap<&str, &Swatch> = HashMap::new();
+        if names.is_empty() {
+            return found;
+        }
         for w in self.swatches_iter().filter(|w| names.contains(&w.name)) {
             found.entry(w.name.as_str()).or_insert(w);
         }

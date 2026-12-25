@@ -16,7 +16,7 @@
 //! Pasting back into the document the objects came from uses its resources as they are now.
 
 use std::cell::{Cell, OnceCell};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Bound;
 use std::sync::Arc;
 
@@ -1427,29 +1427,29 @@ impl<'c> Def<'c> {
     }
 
     /// Is it the definition `d`, whose names are `held`, has under `name` after relinking and
-    /// redrawing its graphs?
+    /// redrawing its graphs? Of several with that name it is the first, which the objects that use
+    /// the name get.
     fn same_in(&self, d: &Document, held: &mut HeldNames, name: &str, clipboard: &Clipboard, out: &Imported) -> bool {
         let r = &out.relink;
-        let at = held.list(d, self.key().0).all(name).to_vec();
+        let Some(at) = held.list(d, self.key().0).first(name) else { return false };
         match self {
             Def::Style(res, s) => {
                 let theirs = if *res == Res::CharStyle { &d.char_styles } else { &d.para_styles };
                 let mut s = (*s).clone();
                 r.style(&mut s);
-                at.iter().filter_map(|&i| theirs.get(i)).any(|x| same_def(*res == Res::ParaStyle, x, &s))
+                theirs.get(at).is_some_and(|x| same_def(*res == Res::ParaStyle, x, &s))
             }
-            Def::Symbol(s, options) => at.iter().filter_map(|&i| d.symbols.get(i)).any(|x| {
+            Def::Symbol(s, options) => d.symbols.get(at).is_some_and(|x| {
                 options.is_none_or(|o| SymbolOptions::of(d, name) == *o)
                     && same_symbol_art(r, &as_copied(d, &x.art), &s.art, clipboard.redrawn_art(d, &s.art, false, out).as_ref())
             }),
             Def::Pattern(p) => {
                 let bare = |p: &PatternDef| PatternDef { name: String::new(), art: vec![], ..p.clone() };
-                let ours = at.first().and_then(|&i| d.patterns.get(i));
-                ours.is_some_and(|x| bare(x) == bare(p) && same_art(r, &all_as_copied(d, &x.art), &p.art))
+                d.patterns.get(at).is_some_and(|x| bare(x) == bare(p) && same_art(r, &all_as_copied(d, &x.art), &p.art))
             }
             Def::Brush(b) => {
                 let (library, _) = held.brush_library(d);
-                at.iter().filter_map(|&i| library.get(i)).any(|x| same_brush(r, &brush_as_copied(d, x), b))
+                library.get(at).is_some_and(|x| same_brush(r, &brush_as_copied(d, x), b))
             }
         }
     }
@@ -1643,6 +1643,9 @@ pub(crate) struct Imported {
     /// `{kind, from, to}` for every resource the pasted objects now know under another name: added
     /// renamed, or a copy added renamed by an earlier paste.
     pub renamed: Vec<Value>,
+    /// The names in the document of the definitions that repeat the name of an earlier one, by that
+    /// name, in their order.
+    repeated: BTreeMap<(Res, String), VecDeque<String>>,
     /// File-font resources refused while binding pasted type.
     pub warnings: Vec<String>,
     /// The graph designs the pasted graphs draw with that the document has under the same name
@@ -1942,12 +1945,16 @@ impl Clipboard {
         defs.extend(self.symbols.iter().filter(|s| used.has(Res::Symbol, &s.name)).map(|s| Def::Symbol(s, self.symbol_options.get(&s.name))));
         defs.extend(self.patterns.iter().filter(|p| used.has(Res::Pattern, &p.name)).map(Def::Pattern));
         defs.extend(self.brushes.iter().filter(|b| used.has(Res::Brush, &b.name)).map(Def::Brush));
+        // Objects use the first of several definitions with one name. The others come in after all of
+        // those, without taking the name from it.
+        let mut named = BTreeSet::new();
+        let (defs, repeats): (Vec<Def<'_>>, Vec<Def<'_>>) = defs.into_iter().partition(|def| named.insert(def.key()));
         // Groups to place in order; true for a loop of definitions that use each other.
         let resources = self.defs(&self.graph_designs);
         let (order, rest) = use_order(defs, &resources);
         let loops =
             loop_groups(&rest, &resources).into_iter().map(|(at, looped)| (at.into_iter().filter_map(|i| rest.get(i).copied()).collect(), looped));
-        let groups: Vec<(Vec<Def<'_>>, bool)> = std::iter::once((order, false)).chain(loops).collect();
+        let groups: Vec<(Vec<Def<'_>>, bool)> = std::iter::once((order, false)).chain(loops).chain([(repeats, false)]).collect();
         // Styles (their colors relinked first), symbols, patterns and brushes (compared once
         // relinked, symbols with their options too). The styles, symbols, patterns and brushes
         // added are relinked at the end, when every new name and graphic style id is known: a loop
@@ -1967,6 +1974,8 @@ impl Clipboard {
         // loop adds to them.
         let mut names_held = HeldNames::default();
         let mut swatch_names: Option<HashSet<String>> = None;
+        // The names placed so far.
+        let mut placed = BTreeSet::new();
         for (def, looped, starts) in steps {
             fresh &= looped;
             if !looped {
@@ -1993,12 +2002,13 @@ impl Clipboard {
             }
             // A definition of such a loop is the document's under the name found for it.
             let (res, own) = def.key();
+            let first = placed.insert((res, own));
             if let Some(name) = matched.get(&(res, own.to_string())) {
                 let p = if name == own { Placed::Existing } else { Placed::Reused(name.clone()) };
                 out.placed(res, own, &p);
                 continue;
             }
-            match def {
+            let p = match def {
                 Def::Style(r, def) => {
                     let mut s = def.clone();
                     out.relink.style(&mut s);
@@ -2008,7 +2018,7 @@ impl Clipboard {
                     if let Some(name) = p.new_name(&def.name) {
                         added_styles.push((r, name, def));
                     }
-                    out.placed(r, &def.name, &p);
+                    p
                 }
                 Def::Symbol(def, options) => {
                     let names = names_held.list(d, Res::Symbol);
@@ -2046,7 +2056,7 @@ impl Clipboard {
                         }
                         added_symbols.insert(name);
                     }
-                    out.placed(Res::Symbol, &def.name, &p);
+                    p
                 }
                 Def::Pattern(def) => {
                     // Tile options alike, and the art once relinked.
@@ -2082,7 +2092,8 @@ impl Clipboard {
                         // A pattern that comes in under another name than the one reserved for its
                         // swatch, because a pattern has that name, keeps that name for its swatch
                         // when no swatch or color group uses it.
-                        let own = name != def.name
+                        let own = first
+                            && name != def.name
                             && !swatch_names.contains(&def.name)
                             && choices.reserved.get(&def.name).is_some_and(|w| w.paint == pattern_paint(&def.name));
                         if own && d.swatches.last().is_some_and(|w| w.name == name) {
@@ -2096,7 +2107,7 @@ impl Clipboard {
                         Placed::added(&def.name, name)
                     });
                     added_patterns.extend(p.new_name(&def.name));
-                    out.placed(Res::Pattern, &def.name, &p);
+                    p
                 }
                 Def::Brush(b) => {
                     let (lib, names) = names_held.brush_library(d);
@@ -2107,8 +2118,18 @@ impl Clipboard {
                         vectorcraft_brush::append(d, lib.last().map_or(&[], std::slice::from_ref));
                         added_brushes.insert(name);
                     }
-                    out.placed(Res::Brush, &b.name, &p);
+                    p
                 }
+            };
+            if first {
+                out.placed(res, own, &p);
+            } else {
+                out.added += usize::from(p.new_name(own).is_some());
+                let name = match p {
+                    Placed::Existing | Placed::Added => own.to_string(),
+                    Placed::Reused(name) | Placed::Renamed(name) => name,
+                };
+                out.repeated.entry((res, own.to_string())).or_default().push_back(name);
             }
         }
         // A source that draws a variant the document has linked to its symbol stays unnamed, so that
@@ -2707,14 +2728,17 @@ pub(crate) fn import_text_styles(src: &Document, d: &mut Document, chars: bool, 
     let used = Used::of_text_styles(&Defs::of(src, &library), chars, paras);
     let clip = Clipboard::with_used(src, &used, &library, vec![]);
     let before = [&d.char_styles, &d.para_styles].map(|l| l.iter().map(|s| s.name.clone()).collect::<BTreeSet<_>>());
-    let out = clip.import_used(d, &used, &SwatchChoices::default(), false)?;
+    let mut out = clip.import_used(d, &used, &SwatchChoices::default(), false)?;
     // Graphs in the symbols added draw with the designs `d` kept, as pasted ones do.
     crate::cmd::graph::redraw_symbols_with_designs(d, &out.added_symbols, &out.kept_designs);
     let mut placed: Vec<LoadedStyle> = vec![];
     let mut seen: HashSet<(bool, String)> = HashSet::new();
+    let mut loaded: HashSet<(bool, &str)> = HashSet::new();
     for (para, r, list) in [(false, Res::CharStyle, &clip.char_styles), (true, Res::ParaStyle, &clip.para_styles)] {
         for s in list {
-            let name = out.relink.renamed(r, &s.name);
+            let first = loaded.insert((para, s.name.as_str()));
+            let repeat = if first { None } else { out.repeated.get_mut(&(r, s.name.clone())).and_then(VecDeque::pop_front) };
+            let name = repeat.unwrap_or_else(|| out.relink.renamed(r, &s.name));
             let again = !seen.insert((para, name.clone()));
             let added = !again && !before[usize::from(para)].contains(&name);
             placed.push(LoadedStyle { para, name, added });
@@ -3232,6 +3256,56 @@ mod tests {
         // Pasted again, each is the one the first paste added.
         let again = clip.import_used(&mut d, &used, &SwatchChoices::default(), false).unwrap();
         assert_eq!((again.added, d.patterns.len()), (0, N + 1));
+    }
+
+    /// Of two symbols with one name an instance draws the first, so a pasted symbol is that one only
+    /// when it has the first one's art, and one with the second one's art comes in under another name.
+    #[test]
+    fn a_pasted_symbol_is_compared_with_the_first_of_two_with_its_name() {
+        use vectorcraft_doc::NodeId;
+
+        let glow = |width: f64| {
+            let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, width, 10.0));
+            Symbol { dynamic: false, name: "Glow".into(), art: Arc::new(Node::path(NodeId(1), path, Appearance::default_art())) }
+        };
+        let mut d = Document::new(100.0, 100.0);
+        d.symbols = vec![glow(10.0), glow(20.0)];
+        let mut used = Used::default();
+        used.names.entry(Res::Symbol).or_default().insert("Glow".to_string());
+        for (width, name) in [(10.0, "Glow"), (20.0, "Glow 2")] {
+            let clip = Clipboard { symbols: vec![glow(width)], ..Clipboard::default() };
+            // As one of a loop of definitions that use each other.
+            let same = Def::Symbol(&clip.symbols[0], None).same_in(&d, &mut HeldNames::default(), "Glow", &clip, &Imported::default());
+            assert_eq!(same, name == "Glow", "{width}");
+            let out = clip.import_used(&mut d, &used, &SwatchChoices::default(), false).unwrap();
+            assert_eq!(out.relink.renamed(Res::Symbol, "Glow"), name, "{width}");
+            let art = d.symbol(name).map(|s| comparable_art(&s.art));
+            assert_eq!(art, Some(comparable_art(&clip.symbols[0].art)), "{width}");
+        }
+        assert_eq!(d.symbols.len(), 3);
+
+        // Copied from a document with two of one name, the instances keep drawing the first.
+        for (widths, added, name) in [([10.0, 30.0], 1, "Glow"), ([40.0, 50.0], 2, "Glow 4")] {
+            let clip = Clipboard { symbols: widths.map(glow).to_vec(), ..Clipboard::default() };
+            let out = clip.import_used(&mut d, &used, &SwatchChoices::default(), false).unwrap();
+            assert_eq!((out.added, out.relink.renamed(Res::Symbol, "Glow").as_str()), (added, name), "{widths:?}");
+            let art = d.symbol(name).map(|s| comparable_art(&s.art));
+            assert_eq!(art, Some(comparable_art(&clip.symbols[0].art)), "{widths:?}");
+        }
+    }
+
+    /// Each of two loaded styles with one name is listed under the name it has in the document.
+    #[test]
+    fn loaded_styles_with_one_name_are_each_listed() {
+        let body = |size: usize| TextStyleDef::new("Body", Map::from_iter([("size".to_string(), json!(size))]));
+        let mut src = Document::new(100.0, 100.0);
+        src.char_styles = vec![body(10), body(20)].into();
+        let mut d = Document::new(100.0, 100.0);
+        for added in [true, false] {
+            let loaded = import_text_styles(&src, &mut d, true, false).unwrap();
+            let loaded: Vec<(&str, bool)> = loaded.iter().map(|s| (s.name.as_str(), s.added)).collect();
+            assert_eq!(loaded, [("Body", added), ("Body 2", added)]);
+        }
     }
 
     /// Image keys near `key` are the key and those numbered after it, whatever sorts between them.
