@@ -26,7 +26,7 @@ use crate::cmd::switch_or;
 /// ([`FlattenOptions::over_white`]).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct OverWhite {
-    /// The file leaves fully clear pixels out with a mask (EPS at PostScript Level 3), so only
+    /// The file leaves fully clear pixels out with a mask (PostScript Level 3), so only
     /// partly transparent ones are written over white.
     masks_clear: bool,
     /// The keys of the images with pixels written over white.
@@ -116,7 +116,7 @@ pub struct FlattenOptions {
     /// amounts). `None` for ordinary flattening. Not a preset option.
     #[serde(skip)]
     pub no_transparency: Option<BTreeSet<String>>,
-    /// Flattening for a file whose images can't fade (EPS): the see-through pixels that the file
+    /// Flattening for a file whose images can't fade (EPS and PostScript): the see-through pixels that the file
     /// writes over white count as transparency where other art is under them. Not a preset option.
     #[serde(skip)]
     pub over_white: Option<OverWhite>,

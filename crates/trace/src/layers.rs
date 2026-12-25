@@ -350,7 +350,8 @@ impl Layers<'_> {
         let (thin, lines) = if params.strokes {
             // The ink the lines are read against: the layer's colour; Black and White's own black.
             let ink = if params.mode == Mode::BlackAndWhite { [self.bw_tones[usize::from(ci == 1)]; 3] } else { color.map(f64::from) };
-            centerline::lines(self.traced, u16::try_from(ci).unwrap_or(TRANSPARENT), self.w, self.h, params.stroke_width, self.img, ink, &self.style)
+            let label = u16::try_from(ci).unwrap_or(TRANSPARENT);
+            centerline::lines(self.traced, label, self.w, self.h, (params.stroke_width, params.variable_width), self.img, ink, &self.style)
         } else {
             (vec![], vec![])
         };
@@ -600,14 +601,16 @@ impl Layers<'_> {
         let area_stroke = (params.strokes && !params.fills).then_some(1.0);
         let min_hole = params.noise.max(1) as i64;
         let mut paths = vec![];
-        let mut add = |path: PathData, pixels: usize, stroke: Option<f64>, shape: Option<TracedShape>, square_caps: bool| {
+        // (`stroke`: its width and how that changes along the path.)
+        let mut add = |path: PathData, pixels: usize, stroke: Option<(f64, Vec<(f64, f64)>)>, shape: Option<TracedShape>, square_caps: bool| {
             let n = path.anchor_count();
             if self.anchors.fetch_add(n, Ordering::Relaxed).saturating_add(n) > self.max_anchors {
                 return false;
             }
             // (A gradient fills; a stroked line of it is its middle colour.)
             let gradient = self.gradients.get(ci).cloned().flatten().filter(|_| stroke.is_none());
-            paths.push(TracedPath { path, color, pixels, stroke, shape, gradient, square_caps });
+            let (stroke, widths) = stroke.unzip();
+            paths.push(TracedPath { path, color, pixels, stroke, widths: widths.unwrap_or_default(), shape, gradient, square_caps });
             true
         };
         // One component's paths: a pure function of its loops and the shared read-only state, so components are fitted in
@@ -686,13 +689,13 @@ impl Layers<'_> {
         // the rest of one chunk, not after every component is fitted.
         let accepted = fit_in_chunks(comps, FIT_CHUNK, fit_comp, |comp, fitted| {
             let Some((path, shape)) = fitted else { return true };
-            add(path, comp.pixels, area_stroke, shape, false)
+            add(path, comp.pixels, area_stroke.map(|width| (width, vec![])), shape, false)
         });
         if !accepted {
             return None;
         }
         for line in lines {
-            if !add(line.path, line.pixels, Some(line.width), None, line.square) {
+            if !add(line.path, line.pixels, Some((line.width, line.widths)), None, line.square) {
                 return None;
             }
         }
