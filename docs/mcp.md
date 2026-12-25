@@ -12318,7 +12318,9 @@ program changed, renamed or deleted the item in the library's file, Save is an e
 document stays open with its changes as one that was never saved. As for a graphic, another program's change to only the item's
 group, place or thumbnail, or to another item, is overwritten, and a library file that is there but can't be read is an error that leaves the
 file, the library and the document as they are. When the file can't be written, Save is an error too, the
-library keeps what it had, and the document can be saved to it again. A library whose file was deleted is written again. Deleting the item or its library in VectorCraft makes the
+library keeps what it had, and the document can be saved to it again. When the write fails after it began to
+overwrite the library's file, the error names the copies that are kept: put the file back from the one of the file as
+it was before saving to the library again, or save the document to a file of its own. A library whose file was deleted is written again. Deleting the item or its library in VectorCraft makes the
 document one that was never saved, as for a graphic. Copies placed before stay as they are. A double click on a text item in the panel,
 or Edit in its context menu, runs the command. Scripts and plug-ins can't run it. A version of
 VectorCraft without text items shows a library's other items, and the file loses the text items when that version saves it.
