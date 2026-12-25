@@ -16972,7 +16972,8 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   session, in any open document. When those settings have the Template geometry and the call gives no `geometry` or
   `templateId`, the make falls back to Grid with the other settings if no shape with positive width and height has a
   name that matches a template area. The width and height are measured along the Repeater's own axes, at the call's
-  `angle` when it gives one. The settings are those Copy Repeater Geometry copies. A Repeater counts as
+  `angle` when it gives one. The settings are those Copy Repeater Geometry copies, except `resizeChangesCount`, which
+  starts as `repeaterResizeChangesCount` says. A Repeater counts as
   made or changed when `object.repeater.make`, `object.repeater.options`, `object.repeater.geometry.paste` or
   `object.repeater.geometry.apply` makes or changes it, and as released when `object.repeat.release` takes it apart.
   A command that runs as a preview, or inside a preview or drag that is open, counts once the preview or drag is

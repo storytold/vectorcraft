@@ -65,6 +65,28 @@ fn a_new_repeater_keeps_the_preference_it_was_made_with() {
     }
 }
 
+/// Start New Repeaters From the Last Settings takes the spacing of the last Repeater, not its resize option.
+#[test]
+fn a_repeater_from_the_last_settings_takes_the_preference() {
+    for on in [false, true] {
+        let mut s = session();
+        s.execute("prefs.set", &json!({"key": "repeaterLastSettings", "value": true})).unwrap();
+        shapes(&mut s);
+        s.execute("object.repeater.make", &json!({"spaceX": 7, "resizeChangesCount": !on})).unwrap();
+        prefer(&mut s, on);
+        shapes(&mut s);
+        let id = id_of(&s.execute("object.repeater.make", &json!({})).unwrap());
+        assert_eq!(info(&mut s)["spaceX"], json!(7.0));
+        assert_eq!(own(&s, id), Some(on));
+
+        let params = last_params(&s);
+        s.execute("edit.undo", &json!({})).unwrap();
+        prefer(&mut s, !on);
+        let id = id_of(&s.replay("object.repeater.make", &params).unwrap());
+        assert_eq!(own(&s, id), Some(on), "the replay");
+    }
+}
+
 #[test]
 fn makes_own_option_wins_over_the_preference() {
     for on in [false, true] {

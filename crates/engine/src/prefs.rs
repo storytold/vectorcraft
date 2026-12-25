@@ -103,11 +103,11 @@ pub struct Prefs {
     /// Resize Repeater Grids by Changing the Copy Count (off by default): what new Repeaters start with as their own
     /// Resize Changes Copy Count option in the Repeater panel
     /// ([`vectorcraft_doc::repeater::RepeaterGrid::resize_changes_count`]). The panel sets it while no Repeater is
-    /// selected. A Repeater saved before that option existed
-    /// follows it until its first change. On, stretching a Repeater with Grid geometry and no template (with its
-    /// bounding box, turned or not, the Scale tool or the Transform panel's W and H) resizes only its boundary: the
-    /// cells keep their size and spacing, so more or fewer copies fit, and Fixed Tile Count fits the steps to the new
-    /// boundary ([`vectorcraft_doc::Scaling::repeater_extent`]). Off, the whole Repeater scales, copies included.
+    /// selected. A Repeater saved before that option existed follows it until its first change. On, stretching a
+    /// Repeater with Grid geometry and no template (with its bounding box, turned or not, the Scale tool or the
+    /// Transform panel's W and H) resizes only its boundary: the cells keep their size and spacing, so more or fewer
+    /// copies fit, and Fixed Tile Count fits the steps to the new boundary
+    /// ([`vectorcraft_doc::Scaling::repeater_extent`]). Off, the whole Repeater scales, copies included.
     pub repeater_resize_changes_count: bool,
     pub use_precise_cursors: bool,
     pub show_tool_tips: bool,

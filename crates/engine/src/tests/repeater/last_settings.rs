@@ -919,7 +919,7 @@ fn a_make_called_by_a_plugin_leaves_the_resize_option_unset_live_and_on_replay()
     install_make_repeater_then_remove(&mut s, id, &json!({"ids": [boundary.0, square.0]}));
     let options = |s: &Session| {
         let mut found = vec![];
-        s.doc().unwrap().doc.walk(&mut |node| {
+        s.doc().unwrap().doc.walk(|node| {
             if let NodeKind::Repeat(spec) = &node.kind
                 && let RepeatKind::Repeater(grid) = &spec.kind
             {

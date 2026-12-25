@@ -150,9 +150,9 @@ pub(super) fn scaling_options(s: &Session, p: &Value) -> Scaling {
 /// Which Repeaters a stretch resizes by changing their copy count ([`Scaling::repeater_extent`]): all or none as
 /// the `repeaterExtent` param says, else each as its own Resize Changes Copy Count option says. A Repeater without
 /// that option follows the `repeaterExtentDefault` param, else the `repeaterResizeChangesCount` preference for
-/// commands that can note it ([`Session::notes_preferences`]). In others it scales whole. None when the command leaves the objects where they are
-/// ([`transforms_objects`]), which resizes no boundary. The object transform commands and Transform Each read it;
-/// the artboard and arrange commands that scale art scale Repeaters whole.
+/// commands that can note it ([`Session::notes_preferences`]). In others it scales whole. None when the command
+/// leaves the objects where they are ([`transforms_objects`]), which resizes no boundary. The object transform
+/// commands and Transform Each read it; the artboard and arrange commands that scale art scale Repeaters whole.
 pub(crate) fn repeater_extent(s: &Session, p: &Value) -> RepeaterExtent {
     if !transforms_objects(p) {
         return RepeaterExtent::Whole;
