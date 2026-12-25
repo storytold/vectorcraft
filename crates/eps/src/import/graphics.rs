@@ -16,6 +16,7 @@ pub(super) use vectorcraft_doc::stroke_geometry::stretched::{HAIRLINE, LINE_OUTL
 use vectorcraft_doc::stroke_geometry::stretched::{MAX_OUTLINED, MEAN_WEIGHTS};
 use vectorcraft_doc::{Appearance, AppearanceItem, Dash, Document, FillLayer, LineCap, LineJoin, Node, NodeId, NodeKind, OpacityMask, StrokeLayer};
 
+use super::data::coarse;
 use super::interp::{Interp, MAX_GSAVE, Spare, matrix_obj};
 use super::obj::{DictRef, Key, Live, Obj, Op, PsError, Res, Shared, clamp_between, ps_err};
 

@@ -229,27 +229,72 @@ fn imported_stroked_type_keeps_the_files_dash_pattern() {
 }
 
 /// A path's dashes and phase are kept within the range a character's stroke takes, as those of
-/// type are; a phase too large to read as a finite number strokes it solid.
+/// type are, unless the caller keeps them in range itself; a phase too large to read as a finite
+/// number strokes it solid for both.
 #[test]
 fn imported_paths_keep_dashes_and_phase_in_range() {
     use vectorcraft_testkit::pdf::{PdfPage, pdf};
+    let short = Some((vec![4.0, 2.0], 1.0));
     let cases = [
-        ("[4 2] 1 d", Some((vec![4.0, 2.0], 1.0))),
+        ("[4 2] 1 d", short.clone(), short),
         // 1000000 from the end of the dash, which is 3000000 into the cut one.
-        ("[6000000 2] 5000000 d", Some((vec![4_000_000.0, 2.0], -1_000_002.0))),
-        ("[4 2] 10000000000000000000000000000000000000000 d", None),
+        ("[6000000 2] 5000000 d", Some((vec![4_000_000.0, 2.0], -1_000_002.0)), Some((vec![6_000_000.0, 2.0], 5_000_000.0))),
+        ("[4 2] 10000000000000000000000000000000000000000 d", None, None),
     ];
-    for (settings, want) in cases {
+    for (settings, kept, raw) in cases {
         let content = format!("0 0 0 RG 2 w {settings} 20 100 m 280 100 l S");
         let bytes = pdf(&[PdfPage::new(300.0, 200.0, content.as_str())], None);
-        let mut dashes = vec![];
-        import(&bytes).unwrap().walk(|n| {
-            dashes.extend(n.appearance.items.iter().filter_map(|i| {
-                let AppearanceItem::Stroke(s) = i else { return None };
-                Some(s.dash.as_ref().map(|d| (d.pattern.clone(), d.offset)))
-            }));
-        });
-        assert_eq!(dashes, [want], "{content}");
+        for (strokes_in_range, want) in [(true, kept), (false, raw)] {
+            let opts = ImportOptions { strokes_in_range, ..Default::default() };
+            let mut dashes = vec![];
+            import_with_report(&bytes, &opts).unwrap().document.walk(|n| {
+                dashes.extend(n.appearance.items.iter().filter_map(|i| {
+                    let AppearanceItem::Stroke(s) = i else { return None };
+                    Some(s.dash.as_ref().map(|d| (d.pattern.clone(), d.offset)))
+                }));
+            });
+            assert_eq!(dashes, [want], "{content}, strokes_in_range: {strokes_in_range}");
+        }
+    }
+}
+
+/// A stroke weight a graphics state's `LW` sets comes in within the range a document takes. The
+/// reader takes one too large for a finite number as 0, which comes in as a hairline.
+#[test]
+fn imported_stroke_weights_are_kept_in_range() {
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+    let huge = format!("1{}", "0".repeat(40));
+    for (weight, want) in [("3", 3.0), ("90000000", vectorcraft_doc::MAX_COORD), (huge.as_str(), 0.25)] {
+        let resources = format!("/ExtGState << /G << /LW {weight} >> >>");
+        let bytes = pdf(&[PdfPage { resources, ..PdfPage::new(300.0, 200.0, "0 0 0 RG /G gs 20 100 m 280 100 l S") }], None);
+        let mut widths = vec![];
+        import(&bytes).unwrap().walk(|n| widths.extend(n.appearance.stroke().map(|s| s.width)));
+        assert_eq!(widths, [want], "{weight}");
+    }
+}
+
+/// The miter limit of a path and of type comes in within the range the Stroke panel takes, 1 to
+/// 500, whether `M` or a graphics state's `ML` sets it: one too large to read as a finite number
+/// is 500.
+#[test]
+fn imported_miter_limits_are_kept_in_range() {
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+    let huge = format!("1{}", "0".repeat(40));
+    for (limit, want) in [("7", 7.0), ("500", 500.0), ("900", 500.0), (huge.as_str(), 500.0), ("0.5", 1.0)] {
+        for set in [format!("{limit} M"), "/G gs".to_string()] {
+            let resources = format!("/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> /ExtGState << /G << /ML {limit} >> >>");
+            let content = format!("0 0 0 RG 2 w {set} 20 100 m 280 100 l S BT 1 Tr /F1 40 Tf 20 20 Td (WA) Tj ET");
+            let bytes = pdf(&[PdfPage { resources, ..PdfPage::new(300.0, 200.0, content.as_str()) }], None);
+            let (mut paths, mut type_limits) = (vec![], vec![]);
+            import(&bytes).unwrap().walk(|n| {
+                if let NodeKind::Text(t) = &n.kind {
+                    type_limits.extend(t.runs.iter().map(|r| r.style.stroke_miter_limit));
+                }
+                paths.extend(n.appearance.items.iter().filter_map(|i| if let AppearanceItem::Stroke(s) = i { Some(s.miter_limit) } else { None }));
+            });
+            assert_eq!(paths, [want], "{limit}, {set}");
+            assert_eq!(type_limits, [want], "{limit}, {set}");
+        }
     }
 }
 
@@ -748,9 +793,8 @@ fn glyphs_filled_and_stroked_one_by_one_stay_one_run() {
 /// reader fills every glyph of the operator before it strokes them, and each part comes in as
 /// type filled and stroked, in the order drawn, not as each part filled and then each part
 /// stroked over it (#8543). So too a `TJ` that jumps back to start a line before it and one whose
-/// kerning starts two new lines. In a span with replacement text (`ActualText`) it stays one type
-/// object, on the first glyph's line and in its style, filled and stroked; small kerning keeps
-/// one line as before.
+/// kerning starts two new lines. In a span with replacement text (`ActualText`) each part takes its
+/// share of the text, filled and stroked; small kerning keeps one line as before.
 #[test]
 fn a_tj_whose_kerning_starts_a_new_line_is_filled_and_stroked() {
     // Each type object as its text, and whether all of it is filled and all of it stroked.
@@ -767,8 +811,11 @@ fn a_tj_whose_kerning_starts_a_new_line_is_filled_and_stroked() {
             ("/F1 24 Tf 20 80 Td [(AB) -3500 (CD) -3500 (EF)] TJ", vec![both("AB"), both("CD"), both("EF")]),
             ("/F1 24 Tf 200 80 Td [(AB) 6000 (CD)] TJ", vec![both("AB"), both("CD")]),
             ("/F1 48 Tf 20 80 Td [(AB) -100 (CD)] TJ", vec![both("ABCD")]),
-            // In a span with replacement text, which places all of its text with the first glyph.
-            ("/F1 48 Tf 20 80 Td /Span << /ActualText (ABCD) >> BDC [(AB) -3500 (CD)] TJ EMC", vec![both("ABCD")]),
+            // In a span with replacement text, which each part takes its characters or words of.
+            ("/F1 48 Tf 20 80 Td /Span << /ActualText (ABCD) >> BDC [(AB) -3500 (CD)] TJ EMC", vec![both("AB"), both("CD")]),
+            ("/F1 24 Tf 20 160 Td /Span << /ActualText (one two) >> BDC (AB) Tj 0 -100 Td (CD) Tj EMC", vec![both("one "), both("two")]),
+            // A line that starts with a space.
+            ("/F1 24 Tf 20 160 Td /Span << /ActualText (AB CD) >> BDC (AB) Tj 0 -100 Td ( CD) Tj EMC", vec![both("AB "), both("CD")]),
         ];
         for (show, want) in cases {
             let content = format!("BT {mode} Tr {show} 0 Tr ET");
@@ -866,8 +913,8 @@ fn a_stroke_in_an_actual_text_span_does_not_take_an_earlier_spans_glyph() {
 
 /// Fill and stroke rendering of a `TJ` that draws a glyph again where it drew one, in an
 /// ActualText span: the strokes go over the glyphs in the order filled, so the replacement text,
-/// on the first glyph's line and in its style, is filled and stroked, not left to the copy drawn
-/// last, which shows no text (#8543).
+/// whole on the first glyph's line as the span goes back along its baseline, is filled and stroked,
+/// not left to the copy drawn last, which shows no text (#8543).
 #[test]
 fn a_tj_that_draws_a_glyph_again_in_an_actual_text_span_strokes_the_replacement() {
     for mode in ["2", "6"] {

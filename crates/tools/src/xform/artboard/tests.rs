@@ -1179,6 +1179,30 @@ fn alt_drag_moves_a_copy_of_the_artboard() {
     assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, 170.0, 100.0).with_mods(alt)), vec![Action::Commit]);
 }
 
+/// With [`ToolContext::alt_drag_keeps_copy`] on, an artboard's drag that has shown a copy goes on
+/// copying once Alt is let go, in the same undo step; the next drag without Alt moves it.
+#[test]
+fn an_artboard_keeps_its_copy_with_the_preference_on() {
+    let (d, _) = doc_with_rect();
+    let s = Selection::default();
+    let p = paint();
+    let cx = ToolContext { alt_drag_keeps_copy: true, ..cx(&d, &s, &p) };
+    let alt = Mods { alt: true, ..Mods::default() };
+    let moved =
+        |dx: f64, copy: bool| Action::Preview("artboard.move".into(), json!({"index": 0, "dx": dx, "dy": 0.0, "moveArt": true, "copy": copy}));
+    let mut t = ArtboardTool::default();
+    t.pointer(&cx, &ev(PointerKind::Down, 100.0, 100.0));
+    let a = t.pointer(&cx, &ev(PointerKind::Drag, 150.0, 100.0));
+    assert_eq!(a, vec![Action::Begin("Move Artboard".into()), moved(50.0, false)]);
+    let a = t.pointer(&cx, &ev(PointerKind::Drag, 160.0, 100.0).with_mods(alt));
+    assert_eq!(a, vec![Action::Cancel, Action::Begin("Duplicate Artboard".into()), moved(60.0, true)]);
+    assert_eq!(t.pointer(&cx, &ev(PointerKind::Drag, 170.0, 100.0)), vec![moved(70.0, true)]);
+    assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, 170.0, 100.0)), vec![Action::Commit]);
+    t.pointer(&cx, &ev(PointerKind::Down, 100.0, 100.0));
+    let a = t.pointer(&cx, &ev(PointerKind::Drag, 150.0, 100.0));
+    assert_eq!(a, vec![Action::Begin("Move Artboard".into()), moved(50.0, false)]);
+}
+
 /// The sides of the active artboard that show an add button.
 fn button_sides(t: &ArtboardTool, c: &ToolContext) -> Vec<ArtboardSide> {
     t.edge_buttons(c).into_iter().map(|(side, _)| side).collect()

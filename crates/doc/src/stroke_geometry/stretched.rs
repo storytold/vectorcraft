@@ -5,7 +5,7 @@
 
 use kurbo::{Affine, BezPath, PathEl, PathSeg, Point, Shape, Vec2};
 
-use super::{OUTLINE_TOL, dash, line_outline_untrimmed};
+use super::{MAX_IMPORT_OUTLINE_WIDTH, OUTLINE_TOL, dash, line_outline_untrimmed};
 use crate::image_quad::max_stretch;
 use crate::{LineCap, StrokeLayer};
 
@@ -233,7 +233,7 @@ impl FileLine {
             st.dash = None;
         }
         // The file's own stroke geometry: Trim Inner Stroke Lobes on Tight Curves does not apply.
-        let mut outline = line_outline_untrimmed(&line, &st, st.width, OUTLINE_TOL);
+        let mut outline = line_outline_untrimmed(&line, &st, st.width.min(MAX_IMPORT_OUTLINE_WIDTH), OUTLINE_TOL);
         // Each subpath starts the pattern again, however short it is.
         let subpaths = line.elements().iter().filter(|el| matches!(el, PathEl::MoveTo(_))).count();
         let dashes = st.dash.as_ref().map_or(0, |d| dashes.saturating_add(subpaths.saturating_mul(d.pattern.len())));

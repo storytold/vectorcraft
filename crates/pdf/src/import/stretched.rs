@@ -60,7 +60,7 @@ impl Builder<'_> {
             let k = line.outline_scale();
             if self.outlined < MAX_OUTLINED
                 && line.width.is_finite()
-                && let Some((outline, work)) = line.outline(bp, stroke_layer(Paint::None, 1.0, p, (k, k)), true)
+                && let Some((outline, work)) = line.outline(bp, stroke_layer(Paint::None, 1.0, p, (k, k), false), true)
             {
                 let points = outline.elements().len();
                 // All that was done for it counts, so lines that paint nothing reach the limit too.
@@ -85,7 +85,7 @@ impl Builder<'_> {
         let (paint, opacity, overprint) = look;
         let mean = mean_scale(ctm);
         let scales = if let DrawnLine::Stroke(scales) = &drawn { *scales } else { (mean, mean) };
-        let mut st = stroke_layer(paint, opacity, p, scales);
+        let mut st = stroke_layer(paint, opacity, p, scales, self.strokes_in_range);
         st.overprint = overprint;
         match drawn {
             DrawnLine::Stroke(_) => {

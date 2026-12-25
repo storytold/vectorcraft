@@ -239,7 +239,8 @@ impl<'a> Reader<'a> {
         }
         let target = self.space().transform_rect_bbox(art_box);
         // The box the art is fitted by is that of its paths, which outlines of its strokes reach past.
-        let opts = vectorcraft_pdf::ImportOptions { layers: false, line_outlines: false, ..Default::default() };
+        // The strokes are kept in range below, at the size the art is drawn at.
+        let opts = vectorcraft_pdf::ImportOptions { layers: false, line_outlines: false, strokes_in_range: false, ..Default::default() };
         let read = match cancel::quiet(|| vectorcraft_pdf::import_with_report(&pdf, &opts)) {
             Ok(r) => r,
             Err(e @ vectorcraft_pdf::PdfError::Cancelled) => return Err(e.to_string()),
@@ -265,6 +266,7 @@ impl<'a> Reader<'a> {
         self.mixed_inks |= read.warnings.iter().any(|w| vectorcraft_pdf::is_inks_note(w)) || gradients_mix_inks(&read.document);
         for n in &mut art {
             n.transform(fit, true);
+            n.keep_strokes_in_range();
             // The PDF's swatches stay with it: its colours keep their values, unlinked.
             self.reid(n);
         }
@@ -437,7 +439,7 @@ impl<'a> Reader<'a> {
             match unread_bounds {
                 Some(b) if sane(b) && b.area() > 0.0 => {
                     if !self.mark_unread("pattern fills".into()) {
-                        self.unread.push((unread_id, vec!["pattern fills".into()]));
+                        self.unread.push(unread_id, vec!["pattern fills".into()]);
                     }
                 }
                 _ => {
@@ -558,6 +560,7 @@ impl<'a> Reader<'a> {
             d
         });
         st.overprint = gs.overprint_stroke;
+        st.keep_in_range();
         st
     }
 
@@ -918,6 +921,7 @@ impl<'a> Reader<'a> {
         // A 1-bit image mask (ImageMask 1) keeps the color that colorizes it once its file is relinked.
         let image_mask = bits == 1.0 && n.get(7) == Some(&1.0) && n.get(11) == Some(&1.0);
         let colorize = image_mask.then(|| self.mask_paint());
+        self.placeholder_images.push(NodeId(self.doc.peek_next_id()));
         self.add_image_colorized(im, None, colorize, hidden)?;
         self.mask_tail = image_mask;
         Ok(())

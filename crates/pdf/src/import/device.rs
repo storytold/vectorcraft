@@ -4,8 +4,8 @@ use vectorcraft_doc::stroke_geometry::stretched::STROKED_FILL;
 
 use super::entry::{INTENT_KEY, INVISIBLE_TEXT_NOTE, MAX_NESTED, OUTLINED_TEXT_NOTE, UNSORTED, WHITE_KEY};
 use super::state::{
-    Builder, Decoded, Frame, FrameKind, GlyphRun, blend, fill_rule, gray_png, line_width, mean_scale, resize_alpha, rgba_png, same_outline,
-    same_stroke, samples_png, stroke_layer, stroke_outline,
+    Builder, Decoded, Frame, FrameKind, GlyphRun, blend, fill_rule, gray_png, line_width, mean_scale, opacity_in_range, resize_alpha, rgba_png,
+    same_outline, same_stroke, samples_png, stroke_layer, stroke_outline,
 };
 use super::stretched::{DrawnLine, same_ctm};
 use super::{
@@ -221,10 +221,10 @@ impl<'a> Device<'a> for Builder<'_> {
             };
             if let Some(meshes) = mesh_shading(sp, &mut self.colors, walked.and_then(|w| self.scan.ink(w, stroke.is_some(), true))) {
                 match stroke {
-                    None => return self.draw_meshes(meshes, &bp, sp.opacity, false),
+                    None => return self.draw_meshes(meshes, &bp, opacity_in_range(sp.opacity), false),
                     Some(p) => {
                         if let Some(outline) = stroke_outline(path, transform, p, true) {
-                            return self.draw_meshes(meshes, &outline, sp.opacity, true);
+                            return self.draw_meshes(meshes, &outline, opacity_in_range(sp.opacity), true);
                         }
                     }
                 }
@@ -242,7 +242,7 @@ impl<'a> Device<'a> for Builder<'_> {
                 DrawnLine::Nothing => {
                     self.last_fill = None;
                     if self.follows_glyph(&bp) {
-                        let mut st = stroke_layer(paint, opacity, p, (mean, mean));
+                        let mut st = stroke_layer(paint, opacity, p, (mean, mean), self.strokes_in_range);
                         st.overprint = overprint;
                         let n = self.unpainted_line(bp, st);
                         self.push_node(n);
@@ -288,7 +288,7 @@ impl<'a> Device<'a> for Builder<'_> {
                 self.push_node(n);
             }
             PathDrawMode::Stroke(props) => {
-                let mut st = stroke_layer(paint, opacity, props, scales);
+                let mut st = stroke_layer(paint, opacity, props, scales, self.strokes_in_range);
                 st.overprint = overprint;
                 // The fill just drawn that this strokes the outline of.
                 let filled = self.take_filled(&bp).filter(|_| band.is_none());
@@ -361,6 +361,7 @@ impl<'a> Device<'a> for Builder<'_> {
     fn push_transparency_group(&mut self, opacity: f32, mask: Option<SoftMask<'a>>, blend_mode: craft::pdf::interpret::BlendMode) {
         self.flush();
         let mask = mask.map(|m| self.soft_mask(&m));
+        let opacity = opacity_in_range(opacity);
         self.stack.push(Frame::new(FrameKind::Group { opacity, blend: blend(blend_mode), mask, isolate: false, knockout: false }));
         // Blend mode applies to the group as a whole, not to its children.
         self.blend = BlendMode::Normal;
@@ -739,6 +740,10 @@ impl<'a> Device<'a> for Builder<'_> {
     fn end_marked_content(&mut self) {
         if self.nested > 0 {
             return;
+        }
+        // The span's glyphs are all known: its replacement goes to the lines and styles they cover.
+        if self.actual.ending() {
+            self.place_span();
         }
         // A span whose replacement names characters its glyphs in a kept font didn't draw: the
         // kept font would draw them, so the line comes in as outlines (#13142).

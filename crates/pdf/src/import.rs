@@ -30,6 +30,7 @@ use crate::import_text::{Families, LineFacts, Look, Placement, TextLine, TypeStr
 use crate::{CropTo, ImportOptions, ImportReport, PdfError, TextAs};
 
 mod actual_text;
+mod actual_text_parts;
 mod builder;
 mod cid;
 mod device;
