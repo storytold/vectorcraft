@@ -3389,7 +3389,7 @@ fn as_art_carrying(
     if carry.skipped() {
         let mut ran = n.appearance.effects.clone();
         carry.hide_skipped(&mut ran);
-        art.appearance.effects = crate::raster::without_geometry(&ran, n.id.0);
+        art.appearance.effects = crate::raster::on_art(&ran, n.id.0);
     }
     Some((with_attributes(art, n), carry))
 }
@@ -3592,7 +3592,9 @@ pub fn drawn_outer_effects<'a>(n: &'a Node, art: &Node) -> Cow<'a, [Effect]> {
     if !own.iter().any(moves) || crate::has_revolve(n) || crate::has_solid(n) || art.appearance.effects.iter().any(|e| is_geometry(&e.id)) {
         return Cow::Borrowed(own);
     }
-    let followed = crate::raster::without_geometry(own, n.id.0);
+    // The art of one object carries none of its visible Pathfinder effects.
+    let container = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
+    let followed = if container { crate::raster::without_geometry(own, n.id.0) } else { crate::raster::on_art(own, n.id.0) };
     let carried = &art.appearance.effects;
     let same = |(a, b): (&Effect, &Effect)| a.id == b.id && a.visible == b.visible;
     if followed.len() != carried.len() || followed == *carried || !followed.iter().zip(carried).all(same) {

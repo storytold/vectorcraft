@@ -2604,6 +2604,20 @@ fn a_skipped_transform_leaves_the_next_ones_reference_point_in_every_pass() {
     }
 }
 
+/// The art of a symbol instance whose Transform effect is left out past the budget carries no
+/// visible Pathfinder effect of the instance either, and the shadow is drawn at its own offset.
+#[test]
+fn a_skipped_transform_leaves_the_pathfinder_effect_off_an_instances_art() {
+    let mut n = Node::new(NodeId(48), NodeKind::SymbolInstance { symbol: "Wavy".into(), xf: Affine::IDENTITY });
+    n.appearance.effects = vec![shadow(10.0, 5.0, 4.0), thousandfold(), fx("pathfinder.add", json!({}))];
+    let art = crate::reshape(None, &n, Some(&path_node(45, wavy(30_000), vec![]))).unwrap();
+    let ids: Vec<&str> = art.appearance.effects.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(ids, ["stylize.dropShadow"]);
+    assert!(close(drawn_shadow(&art.appearance.effects), (10.0, 5.0, 4.0)), "on the art {:?}", drawn_shadow(&art.appearance.effects));
+    let drawn = crate::drawn_outer_effects(&n, &art);
+    assert!(close(drawn_shadow(&drawn), (10.0, 5.0, 4.0)), "drawn {:?}", drawn_shadow(&drawn));
+}
+
 /// A fill's own Transform effect left out past the budget, after a Transform effect of that fill
 /// that makes it a piece of its own (Transform Patterns), leaves the piece and the shadow before it
 /// as they were. One within the budget scales both.
