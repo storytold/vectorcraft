@@ -2567,7 +2567,8 @@ mod tests {
                 }
             }
         }
-        // A flattened page opens no group for overprinting, so it mixes with what is below it.
+        // A flattened page that keeps overprinting as a setting of the paint opens no group for it, so it
+        // mixes with what is below it.
         let mut exporter = Exporter::new(&d, &settings);
         (exporter.overprint, exporter.flattened) = (true, true);
         let ungrouped = !exporter.groups_overprints();

@@ -88,7 +88,8 @@ impl Exporter<'_> {
     }
 
     /// Whether paint that overprints in an object that isolates blending opens an isolated group for
-    /// the object. PDF 1.3 has no groups, and a flattened page that overprints opens none for it.
+    /// the object. PDF 1.3 has no groups, and a flattened page that keeps overprinting as a setting of
+    /// the paint opens none for it. Paint that overprints with Darken blends, so it opens one there too.
     pub(super) fn groups_overprints(&self) -> bool {
         !self.pdf13 && (self.darken_overprints || (self.overprint && !self.flattened))
     }
