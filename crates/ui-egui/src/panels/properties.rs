@@ -67,18 +67,23 @@ struct SelectionFocus {
 
 impl SelectionFocus {
     fn ready(&mut self, ui: &Ui, in_flyout: bool) -> bool {
-        if ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx()) {
-            return false;
-        }
-        // A newly opened flyout gives one of its group controls focus after drawing the panel.
-        // Move focus to Rotate on the next frame, after that request has been handled.
-        let frame = ui.ctx().cumulative_frame_nr();
-        if in_flyout && *self.flyout_frame.get_or_insert(frame) == frame {
-            ui.ctx().request_repaint();
-            return false;
-        }
-        true
+        field_ready(ui, in_flyout, &mut self.flyout_frame)
     }
+}
+
+/// Whether a field drawn in this run of its panel can take a focus that a command asked for: not in a run that only
+/// measures. A newly opened flyout gives one of its group's controls the focus after it draws the panel, so a field
+/// `in_flyout` waits for the frame after the first one, which `flyout_frame` keeps.
+pub(crate) fn field_ready(ui: &Ui, in_flyout: bool, flyout_frame: &mut Option<u64>) -> bool {
+    if ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx()) {
+        return false;
+    }
+    let frame = ui.ctx().cumulative_frame_nr();
+    if in_flyout && *flyout_frame.get_or_insert(frame) == frame {
+        ui.ctx().request_repaint();
+        return false;
+    }
+    true
 }
 
 /// Reveal Properties and focus the Rotate field of the selected artwork once it is drawn.

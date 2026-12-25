@@ -195,6 +195,52 @@ fn uses_the_symbol_cant_stand_for_stay_art() {
     assert_similar(&render_artboard(&d), &resvg_render(&svg(body), 200, 120), 24.0, 0.003);
 }
 
+/// #14053: symbols no `<use>` shows are counted in a warning, in a file with nothing else (an icon
+/// sprite) and in one that also draws.
+#[test]
+fn unused_symbols_are_reported() {
+    let sprite = r#"<symbol id="a" viewBox="0 0 20 20"><circle cx="10" cy="10" r="8"/></symbol><symbol id="b"><g><path d="M2 2H9V9Z"/></g></symbol>"#;
+    let one = format!(r##"<use href="#a"/>{sprite}"##);
+    // Only `c` shows `b`, and nothing shows `c`.
+    let nested = format!(r##"<defs>{sprite}<symbol id="c"><use href="#b"/></symbol></defs><use xlink:href="#a"/>"##);
+    // A sprite put in a page is often not displayed.
+    let hidden = format!(r#"<g display="none">{sprite}</g>"#);
+    // The second symbol of an id can't be used.
+    let twice = format!(r##"<use href="#a"/><symbol id="a"><rect width="5" height="5"/></symbol>{}"##, sprite.replace("\"b\"", "\"a\""));
+    // usvg doesn't read the wrapper, so nothing in it uses `a`.
+    let wrapped = format!(r##"<x:wrapper xmlns:x="urn:x"><use href="#a"/></x:wrapper>{sprite}"##);
+    // A symbol whose art is what its `<use>` shows, and one that also uses itself.
+    let shown = r##"<defs><g id="g"><rect width="5" height="5"/></g></defs><symbol id="s"><use href="#g"/></symbol>"##;
+    let looped = r##"<symbol id="a"><use href="#a"/><rect width="5" height="5"/></symbol>"##;
+    for (body, left_out) in [(sprite, 2), (one.as_str(), 1), (&nested, 2), (&hidden, 2), (&twice, 2), (&wrapped, 2), (shown, 1), (looped, 1)] {
+        let (_, w) = open(body);
+        assert!(matches!(w.as_slice(), [w] if w.contains("unused symbol") && w.starts_with(&left_out.to_string())), "{body}: {w:?}");
+    }
+}
+
+#[test]
+fn used_and_empty_symbols_are_not_reported() {
+    let dot = r#"<symbol id="dot"><circle cx="5" cy="5" r="4"/></symbol>"#;
+    for body in [
+        format!(r##"{dot}<symbol id="pair"><use href="#dot"/><use href="#dot" x="20"/></symbol><use href="#pair"/>"##),
+        format!(r##"{dot}<g display="none"><use href="#dot"/></g>"##),
+        format!(r##"{dot}<defs><g id="g"><use href="#dot"/></g></defs><use href="#g"/>"##),
+        format!(
+            r##"{dot}<pattern id="p" width="10" height="10" patternUnits="userSpaceOnUse"><use href="#dot"/></pattern><rect width="50" height="50" fill="url(#p)"/>"##
+        ),
+        // The link without a prefix wins, wherever it stands.
+        format!(r##"{dot}<use xlink:href="#missing" href="#dot"/>"##),
+        r##"<symbol id="missing"><use href="#gone"/></symbol><symbol id="empty"><use href="#none"/></symbol><g id="none"/>"##.into(),
+        r##"<symbol id="a"><use href="#a"/></symbol>"##.into(),
+        r#"<symbol id="s"><x:wrapper xmlns:x="urn:x"><rect width="5" height="5"/></x:wrapper></symbol>"#.into(),
+        r#"<symbol id="none"/><symbol id="defs"><title>Colors</title><defs><clipPath id="c"><rect width="5" height="5"/></clipPath></defs></symbol>"#
+            .into(),
+    ] {
+        let (_, w) = open(&body);
+        assert!(w.is_empty(), "{body}: {w:?}");
+    }
+}
+
 #[test]
 fn symbols_round_trip_through_export() {
     let (d, _) = open(&format!(r##"{SYMBOL}<use href="#Star" x="20" y="30"/><use href="#Star" x="120" y="60"/>"##));
@@ -338,6 +384,7 @@ fn an_exported_blur_in_a_stretched_user_space_opens_as_the_same_effect() {
     assert_eq!(fx.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["svg.filter"], "{out}");
     let num = |v: &serde_json::Value| v.as_f64().unwrap();
     let axes: Vec<f64> = fx[0].params["axes"].as_array().unwrap().iter().map(num).collect();
+    assert_eq!(axes.len(), 4, "{axes:?}");
     assert!(axes.iter().zip([0.5, 0.0, 0.0, 2.0]).all(|(a, b)| (a - b).abs() < 1e-6), "{axes:?}");
     assert_similar(&render_artboard(&d), &render_artboard(&back), 40.0, 0.02);
 }
@@ -991,6 +1038,7 @@ fn an_exported_turned_filter_opens_as_the_same_effect() {
             Some(got) => {
                 let got: Vec<f64> = got.as_array().unwrap().iter().map(num).collect();
                 let want: Vec<f64> = axes.as_array().unwrap().iter().map(num).collect();
+                assert_eq!((got.len(), want.len()), (4, 4), "{got:?}");
                 assert!(got.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-6), "{got:?}");
             }
             None => assert!(axes.is_null(), "{:?}", fx[0].params),

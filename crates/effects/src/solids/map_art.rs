@@ -403,6 +403,109 @@ impl<'a> MapArt<'a> {
     }
 }
 
+/// The map on one numbered surface of a 3D (Classic) object's mesh ([`super::MeshGraphics::map`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MeshMap {
+    /// The maps of the whole effect whose symbols read. Every surface of one effect carries the same
+    /// list, so an export reads that effect's symbols with one reader, within one work limit.
+    pub maps: Arc<Vec<SurfaceMap>>,
+    /// The number of the surface, from 1.
+    pub surface: usize,
+}
+
+impl MeshMap {
+    /// The map of the surface.
+    pub fn placed(&self) -> Option<&SurfaceMap> {
+        self.maps.iter().find(|m| m.surface == self.surface)
+    }
+}
+
+/// The maps of one 3D effect as its meshes carry them.
+pub(crate) struct MeshMaps {
+    maps: Arc<Vec<SurfaceMap>>,
+    /// The art of the symbol of each of `maps`, with its bounds.
+    art: Vec<(Arc<Vec<super::Piece>>, Rect)>,
+    /// Invisible Geometry: only the surfaces with a map are meshes, without their own paint.
+    pub(crate) bare: bool,
+}
+
+impl MeshMaps {
+    /// The maps of 3D effect `id` with parameters `p` whose symbols, in `doc`, read within the work
+    /// limit they share. `None` where the canvas draws the faces alone: without a document, for an
+    /// effect without maps, on the Wireframe surface, and, without Invisible Geometry, when no
+    /// symbol reads. A symbol without fills or strokes maps nothing.
+    pub(crate) fn of(doc: Option<&Document>, id: &str, p: &Value) -> Option<Self> {
+        let art = MapArt::of(doc, id, p)?;
+        if crate::solids::classic_shading(p).surface == vectorcraft_three_d::ClassicSurface::Wireframe {
+            return None;
+        }
+        let (mut symbols, mut maps, mut drawn) = (art.symbols.into_inner(), vec![], vec![]);
+        for m in art.maps {
+            let Some(Ok(pieces)) = symbols.pieces(&m.symbol) else { continue };
+            let Some(bounds) = pieces.iter().filter_map(|p| p.path.bounds()).reduce(|a, b| a.union(b)) else { continue };
+            maps.push(m);
+            drawn.push((pieces, bounds));
+        }
+        (art.invisible || !maps.is_empty()).then(|| Self { maps: Arc::new(maps), art: drawn, bare: art.invisible })
+    }
+
+    /// Does the mapped art fit the limits it is drawn within on the canvas? The art on the caps draws
+    /// at most [`MAX_ELEMENTS`] path elements together. That on the walls, the bevels or Revolve's
+    /// side takes at most as many points together, cut into straight pieces and within reach. The art
+    /// of each map is also at most as many path elements, the most one picture draws.
+    /// `surface` gives, by its number, the kind of a surface and its center laid out flat
+    /// ([`flat_center`]), and `None` past the object's surfaces, where a map draws nothing. Every
+    /// mapped surface counts, whichever way it faces, since the mesh holds them all.
+    pub(crate) fn fits(&self, surface: impl Fn(usize) -> Option<(SurfaceKind, Point)>) -> bool {
+        let (mut elements, mut points) = (0usize, 0usize);
+        self.maps.iter().zip(&self.art).all(|(m, (pieces, bounds))| {
+            let Some((kind, center)) = surface(m.surface) else { return true };
+            let drawn: usize = pieces.iter().map(|p| super::drawn_elements(&p.path, 1)).sum();
+            if matches!(kind, SurfaceKind::End(_)) {
+                elements = elements.saturating_add(drawn);
+                return elements <= MAX_ELEMENTS;
+            }
+            // The picture of the surface draws the art's paths whole ([`super::mesh_graphics_art`]).
+            if drawn > MAX_ELEMENTS {
+                return false;
+            }
+            let place = m.placement(*bounds, center, false);
+            pieces.iter().all(|piece| straight_pieces(&(place * piece.path.to_bezpath()), &mut points).is_some()) && points <= MAX_ELEMENTS
+        })
+    }
+
+    /// The map on the surface at `index`, counted from 0 through the object's surfaces.
+    pub(crate) fn on(&self, index: usize) -> Option<MeshMap> {
+        let map = MeshMap { maps: self.maps.clone(), surface: index + 1 };
+        map.placed().is_some().then_some(map)
+    }
+
+    /// The mesh of the surface that carries `map`, painted `color`. As on the canvas, the opacity of
+    /// the fill or stroke applies to the face and its mapped art together, so it is the object's
+    /// ([`super::MeshGraphics::object`]), with that of a gradient averaged into `color`. With
+    /// Invisible Geometry the face itself has no opacity, and a surface that the art's filled area does
+    /// not overlap (it lies past the surface or in a hole of it, or draws nothing) gives `None`.
+    pub(crate) fn mesh(
+        &self,
+        (mesh, art): (vectorcraft_three_d::Mesh, Vec<Point>),
+        map: MeshMap,
+        (face, center, unrolled): (PlanarFace, Point, bool),
+        color: [f32; 4],
+    ) -> Option<crate::SolidMesh> {
+        if self.bare {
+            let (m, (pieces, bounds)) = self.maps.iter().zip(&self.art).find(|(m, _)| m.surface == map.surface)?;
+            let place = m.placement(*bounds, center, face == PlanarFace::Back);
+            let placed = pieces.iter().filter(|piece| piece.draws).map(|piece| (piece.path.transformed(place), piece.rule));
+            if !crate::solids::reach::paths_reach(placed, &art, &mesh.triangles, &mut 0) {
+                return None;
+            }
+        }
+        let [r, g, b, alpha] = color;
+        let graphics = super::MeshGraphics { face, graphics: vec![], map: Some(map), center, unrolled, art, opacity: 1.0, object: alpha };
+        Some(crate::SolidMesh { graphics: Some(graphics), ..crate::SolidMesh::plain(mesh, [r, g, b, if self.bare { 0.0 } else { alpha }]) })
+    }
+}
+
 /// The center of `surface` laid out flat, which a map's offset is measured from: the middle of a
 /// wall or a bevel, whose flat coordinates start at its corner, and the origin of Revolve's side,
 /// whose flat coordinates start at its middle.

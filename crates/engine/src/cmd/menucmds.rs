@@ -16,9 +16,10 @@ use vectorcraft_render::AntiAlias;
 use vectorcraft_render::encode::{RasterExportOptions, RasterFormat};
 
 use super::edit::{duplicate_in, selected_roots, selected_roots_to_transform};
+use super::newdoc::{side_error, side_in_range};
 use super::{
-    CommandSpec, EngineError, Result, Session, bad, check_numbers, check_switches, cmd, f64_or, f64_req, fileio, find_command, has_doc,
-    has_selected_member, has_selection, switch_or,
+    CommandSpec, EngineError, MaskPixels, Result, Session, bad, check_numbers, check_switches, cmd, f64_or, f64_req, fileio, find_command, has_doc,
+    has_selected_member, has_selection, number_or, switch_or,
 };
 
 /// Session-level (not saved) state owned by the menu commands.
@@ -144,7 +145,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Crop Image",
             ["Object"],
             None,
-            "{rect?: [x, y, width, height] | trim?: true (to the pixels that aren't fully transparent, pixel for pixel; an image with none to cut is left as it is, trimmed: false), ppi?: number (without trim: the cropped image's resolution in pixels per inch, resampled from the cut pixels; 1 to 2400, at most the image's own, or 300 for a linked image; default the image's own; a rect over the whole image with a new ppi only resamples it)} crop the selected image (default: to the artboard it sits on); a linked image that shows its preview is an error: embed or relink it first → {id, width, height, trimmed? (with trim), warning? (without trim: the image couldn't be decoded, or a Rasterize image was made at the resolution of the drawing around it, as object.rasterize says), warningDetails?: the same warnings as separate strings}",
+            "{rect?: [x, y, width, height] | trim?: true (to the pixels that aren't fully transparent, pixel for pixel; an image with none to cut is left as it is, trimmed: false), ppi?: number (without trim: the cropped image's resolution in pixels per inch, resampled from the cut pixels; 1 to 2400, at most the image's own, or 300 for a linked image; default the image's own; a rect over the whole image with a new ppi only resamples it)} crop the selected image (default: to the artboard it sits on); what its Color Mask hides stays hidden; a linked image that shows its preview is an error: embed or relink it first → {id, width, height, trimmed? (with trim), warning? (without trim: the image couldn't be decoded, or a Rasterize image was made at the resolution of the drawing around it, as object.rasterize says), warningDetails?: the same warnings as separate strings}",
             has_image,
             crop_image
         ),
@@ -180,7 +181,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Convert to Artboards",
             ["Object", "Artboards"],
             None,
-            "{} turn each selected object's bounds into a new artboard (the objects are removed) → {artboards}",
+            "{offset?: pt (default: prefs convertToArtboardsOffset, 0; grows each artboard by that much on every side, a negative one shrinks it)} turn each selected object's bounds into a new artboard (the objects are removed; one with no area, or that a negative offset leaves no width or height, makes no artboard and stays) → {artboards: how many were made, warning? (objects too small for the negative offset were kept, and stay selected)}",
             has_selection,
             convert_to_artboards
         ),
@@ -189,7 +190,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Rearrange All Artboards…",
             ["Object", "Artboards"],
             None,
-            "{layout?: gridByRow|gridByColumn|row|column (gridByRow; byColumn?: true is gridByColumn), order?: leftToRight|rightToLeft (leftToRight: right-to-left mirrors the order along the rows), columns?: n (2; the rows for gridByColumn; row and column ignore it), spacing?: pt (20), moveArtwork?: true (each object of a layer or sublayer moves with the artboard its center is on, else the one it overlaps most, else the one whose bleed holds it, as artboard.move takes art; locked and hidden art, and art on a locked artboard, only with lockedAndHidden), patterns?: bool (Transform Patterns: pattern fills and strokes transform with the art; default: prefs transformPatternTiles), lockedAndHidden?: bool (default: prefs moveLockedWithArtboard), byColumn?: bool (an older way to ask for layout gridByColumn), indices?: [n] (lay out only these artboards, in document order; the others and their art and guides stay where they are), at?: [x, y] (the grid's top-left)} lay the artboards out in their order, the grid's top-left at `at`, else at the first artboard's laid out; a locked artboard stays where it is and keeps its place in the grid → {artboards, rows, columns; with indices also indices and moved, the count of artboards that moved}",
+            "{layout?: gridByRow|gridByColumn|row|column (gridByRow; byColumn?: true is gridByColumn), order?: leftToRight|rightToLeft|topToBottom|bottomToTop (leftToRight; right-to-left mirrors the order along the rows; topToBottom and bottomToTop only with layout column: bottomToTop puts the first artboard at the bottom, and every other order puts it at the top), columns?: n (2; the rows for gridByColumn; row and column ignore it), spacing?: pt (20; below minus a grid row's height, the step past that row goes up instead of down, and below minus a grid column's width, the step past that column goes left instead of right; `at` is still the top-left of the cell in the grid's first row and column), moveArtwork?: true (each object of a layer or sublayer moves with the artboard its center is on, else the one it overlaps most, else the one whose bleed holds it, as artboard.move takes art; locked and hidden art, and art on a locked artboard, only with lockedAndHidden), patterns?: bool (Transform Patterns: pattern fills and strokes transform with the art; default: prefs transformPatternTiles), lockedAndHidden?: bool (default: prefs moveLockedWithArtboard), byColumn?: bool (an older way to ask for layout gridByColumn), indices?: [n] (lay out only these artboards, in document order; the others and their art and guides stay where they are), at?: [x, y] (the grid's top-left)} lay the artboards out in their order, the grid's top-left at `at`, else at the first artboard's laid out (with bottomToTop and no `at`, the column goes up from the first artboard, which stays where it is); a locked artboard stays where it is and keeps its place in the grid → {artboards, rows, columns; with indices also indices and moved, the count of artboards that moved}",
             has_doc,
             rearrange_artboards
         ),
@@ -948,7 +949,15 @@ impl Rasterized {
 /// ([`vectorcraft_render::drawn_bounds`]) and the room around them, in whole pixels. With `inks`,
 /// a CMYK document's colour model makes a CMYK image ([`cmyk_raster`]); otherwise images are PNGs,
 /// greyscale for the Grayscale and Bitmap colour models (an opaque Bitmap image is a 1-bit TIFF).
-pub(crate) fn rasterize_art(doc: &vectorcraft_doc::Document, nodes: Vec<Node>, p: &Value, cmd: &str, inks: bool) -> Result<Rasterized> {
+/// `fine_images` draws it as finely as its images need ([`RenderOptions::fine_images`]).
+pub(crate) fn rasterize_art(
+    doc: &vectorcraft_doc::Document,
+    nodes: Vec<Node>,
+    p: &Value,
+    cmd: &str,
+    inks: bool,
+    fine_images: bool,
+) -> Result<Rasterized> {
     check_numbers(p, &["ppi"], cmd)?;
     let ppi = f64_or(p, "ppi", doc.raster_effects_ppi);
     if !(1.0..=2400.0).contains(&ppi) {
@@ -990,7 +999,8 @@ pub(crate) fn rasterize_art(doc: &vectorcraft_doc::Document, nodes: Vec<Node>, p
         .collect();
     // What the art draws, its geometry effects applied.
     let each: Vec<Rect> = vectorcraft_render::effects::stroke::without_lobe_fallback(|| {
-        nodes.iter().filter_map(|n| vectorcraft_render::drawn_bounds(doc, n)).collect()
+        let symbols = doc.symbol_boxes();
+        nodes.iter().filter_map(|n| vectorcraft_render::drawn_bounds_with(&symbols, n)).collect()
     });
     let b = each.iter().fold(None, |acc, r| craft_geom::union_opt(acc, Some(*r)));
     let drawn = b.ok_or_else(|| bad(cmd, "selection has no bounds"))?;
@@ -1050,7 +1060,7 @@ pub(crate) fn rasterize_art(doc: &vectorcraft_doc::Document, nodes: Vec<Node>, p
             children.push(Arc::new(art));
         }
     }
-    let opts = raster.render_options(RasterFormat::Png);
+    let opts = vectorcraft_render::RenderOptions { fine_images, ..raster.render_options(RasterFormat::Png) };
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
     let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
@@ -1161,7 +1171,7 @@ fn rasterize_selection(s: &mut Session, p: &Value) -> Result<Value> {
     let roots = if given { rasterize_sources(s, p, C)? } else { selected_roots(s)? };
     let st = s.doc()?;
     let nodes: Vec<Node> = roots.iter().filter_map(|id| st.doc.node(*id).cloned()).collect();
-    let mut image = rasterize_art(&st.doc, nodes, p, C, true)?;
+    let mut image = rasterize_art(&st.doc, nodes, p, C, true, false)?;
     let (w, h, warnings) = (image.width, image.height, std::mem::take(&mut image.warnings));
     if roots.is_empty() {
         return Err(bad(C, "nothing selected"));
@@ -1424,11 +1434,63 @@ struct Cut {
     xf: Affine,
 }
 
-/// The part of an image under `r` (in document space) copied out of its pixels, with its placement. `None` when
-/// the image can't be cut that way (turned or skewed, CMYK, pixels that can't be read, or `r` not on the pixel
-/// grid), so the caller draws it instead.
-fn crop_pixels(doc: &vectorcraft_doc::Document, im: &ImageObject, r: Rect) -> Option<Cut> {
-    let blob = doc.images.get(&im.key)?;
+impl Cut {
+    /// The pixels from (`x0`, `y0`) to (`x1`, `y1`) of `blob`, decoded as `px` with ICC profile `icc`: the pixels of
+    /// `im`, or its masked ones.
+    fn of(
+        blob: &vectorcraft_doc::ImageBlob,
+        (px, icc): vectorcraft_doc::decode::DecodedImage,
+        im: &ImageObject,
+        (x0, y0, x1, y1): (u32, u32, u32, u32),
+    ) -> Self {
+        Self {
+            px: px.crop_imm(x0, y0, x1 - x0, y1 - y0),
+            icc,
+            ppi: fileio::ppi::resolution(&blob.bytes),
+            xf: im.xf * Affine::translate((f64::from(x0), f64::from(y0))),
+        }
+    }
+
+    /// The cut resampled to `w` × `h` pixels at 8 bits a sample, gray when it was gray.
+    fn resampled(self, w: u32, h: u32) -> Result<Self> {
+        let (cw, ch, color) = (self.px.width(), self.px.height(), self.px.color());
+        let resized = resize_premultiplied(&self.px.into_rgba8(), w, h)?;
+        let xf = self.xf * Affine::scale_non_uniform(f64::from(cw) / f64::from(w), f64::from(ch) / f64::from(h));
+        Ok(Self { px: as_gray_if(resized, color), icc: self.icc, ppi: None, xf })
+    }
+}
+
+/// Whether `shown`, a cut of an image's masked pixels, hides any pixel of `own`, the same cut of the image's own
+/// pixels, wholly or in part.
+fn hides_any(own: &image::DynamicImage, shown: &image::DynamicImage) -> bool {
+    alphas(own).zip(alphas(shown)).any(|(own, shown)| shown < own)
+}
+
+/// The alpha of each pixel of `img` in 16 bits, as exact as its samples.
+fn alphas(img: &image::DynamicImage) -> Box<dyn Iterator<Item = u16> + '_> {
+    use image::GenericImageView as _;
+    match img {
+        image::DynamicImage::ImageLumaA16(img) => Box::new(img.pixels().map(|p| p.0[1])),
+        image::DynamicImage::ImageRgba16(img) => Box::new(img.pixels().map(|p| p.0[3])),
+        img => Box::new(img.pixels().map(|(.., p)| u16::from(p.0[3]) * 257)),
+    }
+}
+
+/// The masked pixels `mask` of an image cut by `cut` as `own` was from the image's own pixels. `None` when there are
+/// none, or they can't be cut that way: the color mask is then made again for the cut pixels after the edit.
+fn cut_mask(mask: Option<MaskPixels>, own: &Cut, cut: impl FnOnce(&vectorcraft_doc::ImageBlob) -> Result<Option<Cut>>) -> Result<Option<MaskPixels>> {
+    let Some(MaskPixels::Masked(blob)) = mask else { return Ok(mask) };
+    let Some(shown) = cut(&blob)? else { return Ok(None) };
+    if !hides_any(&own.px, &shown.px) {
+        return Ok(Some(MaskPixels::Own));
+    }
+    Ok(Some(MaskPixels::Masked(fileio::samples_png(shown.px, shown.icc, shown.ppi)?.blob)))
+}
+
+/// The part of image `im` under `r` (in document space) copied out of `blob`, its pixels or its masked ones, with its
+/// placement. `None` when the image can't be cut that way (turned or skewed, CMYK, pixels that can't be read, or `r`
+/// not on the pixel grid), so the caller draws it instead.
+fn crop_pixels(blob: &vectorcraft_doc::ImageBlob, im: &ImageObject, r: Rect) -> Option<Cut> {
     let [a, b, c, d, _, _] = im.xf.as_coeffs();
     if blob.is_cmyk() || b.abs() > 1e-9 || c.abs() > 1e-9 || a.abs() < 1e-9 || d.abs() < 1e-9 {
         return None;
@@ -1441,8 +1503,8 @@ fn crop_pixels(doc: &vectorcraft_doc::Document, im: &ImageObject, r: Rect) -> Op
     if ![p0.x, p0.y, p1.x, p1.y].into_iter().all(on_grid) {
         return None;
     }
-    let (px, icc) = decode_stored("object.cropImage", blob).ok()?;
-    let (w, h) = (px.width(), px.height());
+    let decoded = decode_stored("object.cropImage", blob).ok()?;
+    let (w, h) = (decoded.0.width(), decoded.0.height());
     if w == 0 || h == 0 || (w, h) != (im.width, im.height) {
         return None;
     }
@@ -1452,12 +1514,7 @@ fn crop_pixels(doc: &vectorcraft_doc::Document, im: &ImageObject, r: Rect) -> Op
     if x1 <= x0 || y1 <= y0 {
         return None;
     }
-    Some(Cut {
-        px: px.crop_imm(x0, y0, x1 - x0, y1 - y0),
-        icc,
-        ppi: fileio::ppi::resolution(&blob.bytes),
-        xf: im.xf * Affine::translate((f64::from(x0), f64::from(y0))),
-    })
+    Some(Cut::of(blob, decoded, im, (x0, y0, x1, y1)))
 }
 
 /// `img`, resampled from pixels of color type `color`, as 8-bit gray when those were gray, with
@@ -1582,7 +1639,7 @@ fn crop_image(s: &mut Session, p: &Value) -> Result<Value> {
         if p.get("ppi").is_some_and(|v| !v.is_null()) {
             return Err(bad(C, "trim keeps the image's pixels as they are: leave out ppi"));
         }
-        return trim_image(s, id, (**im).clone());
+        return trim_image(s, &node, im);
     }
     let ib = node.geometric_bounds().ok_or_else(|| bad(C, "image has no bounds"))?;
     let asked = crop_resolution(p, im)?;
@@ -1621,16 +1678,17 @@ fn crop_image(s: &mut Session, p: &Value) -> Result<Value> {
         check_crop_size((r.width() * t).round().max(1.0), (r.height() * t).round().max(1.0))?;
     }
     // A plain, axis-aligned raster is cut straight from its pixels, so nothing is resampled unless a
-    // resolution is asked for.
-    if let Some(mut cut) = crop_pixels(&st.doc, im, r) {
-        if let Some(t) = target {
-            let (cw, ch, color) = (cut.px.width(), cut.px.height(), cut.px.color());
-            let (w, h) = ((r.width() * t).round().max(1.0) as u32, (r.height() * t).round().max(1.0) as u32);
-            let resized = resize_premultiplied(&cut.px.into_rgba8(), w, h)?;
-            let xf = cut.xf * Affine::scale_non_uniform(f64::from(cw) / f64::from(w), f64::from(ch) / f64::from(h));
-            cut = Cut { px: as_gray_if(resized, color), icc: cut.icc, ppi: None, xf };
-        }
-        let (cw, ch) = put_pixels(s, id, cut)?;
+    // resolution is asked for. What its color mask shows is cut in the same way.
+    let straight = |blob: &vectorcraft_doc::ImageBlob| -> Result<Option<Cut>> {
+        let Some(cut) = crop_pixels(blob, im, r) else { return Ok(None) };
+        Ok(Some(match target {
+            Some(t) => cut.resampled((r.width() * t).round().max(1.0) as u32, (r.height() * t).round().max(1.0) as u32)?,
+            None => cut,
+        }))
+    };
+    if let Some(cut) = st.doc.images.get(&im.key).map(straight).transpose()?.flatten() {
+        let shown = cut_mask(MaskPixels::of(&st.doc, &node), &cut, straight)?;
+        let (cw, ch) = put_pixels(s, id, cut, shown)?;
         return Ok(json!({ "id": id.0, "width": cw, "height": ch }));
     }
     // A drawn crop is made at a resolution asked for even when it is the image's own: the box of a
@@ -1655,8 +1713,8 @@ fn crop_image(s: &mut Session, p: &Value) -> Result<Value> {
     bare.appearance = Appearance::default().into();
     bare.visible = true;
     // The image's own pixels are cut, not the masked or colorized ones it shows: the object keeps
-    // its opacity mask and its colorize paint, and a color mask is made again for the cut pixels
-    // after the edit.
+    // its opacity mask, its colorize paint and its color mask, whose masked pixels are drawn on
+    // their own below.
     if let Some(e) = bare.extras_if_any() {
         e.mask = None;
         e.colorize = None;
@@ -1675,31 +1733,47 @@ fn crop_image(s: &mut Session, p: &Value) -> Result<Value> {
             * Affine::translate(-o)
             * bi.xf;
     }
-    let tmp = isolated_doc(&st.doc, vec![bare]);
-    let (png, w, h, warnings) =
-        render_png(&tmp, region, scale, &RasterExportOptions::default().render_options(RasterFormat::Png), RasterColorModel::Document)?;
-    // At a resolution asked for, the drawing is resampled to the box's size at that resolution and
-    // fitted to the box, so the image keeps its size.
-    let (png, w, h, xf) = match target {
-        Some(t) => {
-            let drawn = image::load_from_memory(&png).map_err(|e| bad(C, e.to_string()))?.into_rgba8();
-            // Only the decoded pixels are held while they are resampled.
-            drop(png);
-            let (tw, th) = ((r.width() * t).round().max(1.0) as u32, (r.height() * t).round().max(1.0) as u32);
-            let resized = resize_premultiplied(&drawn, tw, th)?;
-            let xf = Affine::translate(r.origin().to_vec2()) * Affine::scale_non_uniform(r.width() / f64::from(tw), r.height() / f64::from(th));
-            (encode_png(&resized)?, tw, th, xf)
-        }
-        None => (png, w, h, Affine::translate(region.origin().to_vec2()) * Affine::scale(1.0 / scale)),
+    // The image drawn as a PNG, with its size and drawing warnings.
+    let draw = |tmp: vectorcraft_doc::Document| -> Result<(Vec<u8>, u32, u32, Vec<&'static str>)> {
+        let (png, w, h, warnings) =
+            render_png(&tmp, region, scale, &RasterExportOptions::default().render_options(RasterFormat::Png), RasterColorModel::Document)?;
+        // At a resolution asked for, the drawing is resampled to the box's size at that resolution.
+        let Some(t) = target else { return Ok((png, w, h, warnings)) };
+        let drawn = image::load_from_memory(&png).map_err(|e| bad(C, e.to_string()))?.into_rgba8();
+        // Only the decoded pixels are held while they are resampled.
+        drop(png);
+        let (tw, th) = ((r.width() * t).round().max(1.0) as u32, (r.height() * t).round().max(1.0) as u32);
+        Ok((encode_png(&resize_premultiplied(&drawn, tw, th)?)?, tw, th, warnings))
     };
-    s.edit("Crop Image", |d, _| {
-        let key = unique_key(d, "crop");
-        d.images.insert(key.clone(), vectorcraft_doc::ImageBlob::new("image/png", png));
-        if let Some(n) = d.node_mut(id) {
-            n.kind = NodeKind::Image(Box::new(ImageObject { key, width: w, height: h, xf, link: None, placement: Default::default(), pixels: None }));
+    let (png, w, h, warnings) = draw(isolated_doc(&st.doc, vec![bare.clone()]))?;
+    // Fitted to the box at a resolution asked for, so the image keeps its size.
+    let xf = match target {
+        Some(_) => Affine::translate(r.origin().to_vec2()) * Affine::scale_non_uniform(r.width() / f64::from(w), r.height() / f64::from(h)),
+        None => Affine::translate(region.origin().to_vec2()) * Affine::scale(1.0 / scale),
+    };
+    // What its color mask shows is drawn in the same way.
+    let shown = match MaskPixels::of(&st.doc, &node) {
+        Some(MaskPixels::Masked(blob)) => {
+            let key = blob.content_key();
+            if let NodeKind::Image(im) = &mut bare.kind {
+                im.key = key.clone();
+            }
+            let mut tmp = isolated_doc(&st.doc, vec![bare]);
+            tmp.images.insert(key, blob);
+            let (masked, _, _, masked_warnings) = draw(tmp)?;
+            let read = |png: &[u8]| image::load_from_memory(png).map_err(|e| bad(C, e.to_string()));
+            // Masked pixels that can't be decoded draw nothing: the mask is made again after the edit.
+            if masked_warnings != warnings {
+                None
+            } else if hides_any(&read(&png)?, &read(&masked)?) {
+                Some(MaskPixels::Masked(vectorcraft_doc::ImageBlob::new("image/png", masked)))
+            } else {
+                Some(MaskPixels::Own)
+            }
         }
-        Ok(())
-    })?;
+        other => other,
+    };
+    put_cropped(s, id, vectorcraft_doc::ImageBlob::new("image/png", png), shown, (w, h), xf)?;
     let mut out = json!({ "id": id.0, "width": w, "height": h });
     if !warnings.is_empty() {
         out["warning"] = json!(warnings.join("; "));
@@ -1741,19 +1815,21 @@ fn opaque_box<P: image::Pixel>(img: &image::ImageBuffer<P, Vec<P::Subpixel>>) ->
     found
 }
 
-/// Crop Image's trim: the image cut to the box of its pixels that aren't fully transparent, the
-/// pixels copied as they are (no resampling) and placed where they were.
-fn trim_image(s: &mut Session, id: NodeId, im: ImageObject) -> Result<Value> {
+/// Crop Image's trim: image `im` of `node` cut to the box of its pixels that aren't fully
+/// transparent, the pixels copied as they are (no resampling) and placed where they were. The pixels
+/// a color mask hides count as the image's own; what the mask shows is cut to the same box.
+fn trim_image(s: &mut Session, node: &Node, im: &ImageObject) -> Result<Value> {
     const C: &str = "object.cropImage";
+    let id = node.id;
     let st = s.doc()?;
     let blob = st.doc.images.get(&im.key).ok_or_else(|| bad(C, "the image's pixels are missing"))?;
     // A CMYK image (kept as its ink amounts) has no alpha: nothing to cut.
     if blob.is_cmyk() {
         return Ok(json!({ "id": id.0, "width": im.width, "height": im.height, "trimmed": false }));
     }
-    let (px, icc) = decode_stored(C, blob)?;
-    let (w, h) = (px.width(), px.height());
-    let opaque = match &px {
+    let decoded = decode_stored(C, blob)?;
+    let (w, h) = (decoded.0.width(), decoded.0.height());
+    let opaque = match &decoded.0 {
         image::DynamicImage::ImageLumaA8(img) => opaque_box(img),
         image::DynamicImage::ImageLumaA16(img) => opaque_box(img),
         image::DynamicImage::ImageRgba8(img) => opaque_box(img),
@@ -1761,36 +1837,64 @@ fn trim_image(s: &mut Session, id: NodeId, im: ImageObject) -> Result<Value> {
         // The other layouts have no alpha.
         _ => Some((0, 0, w, h)),
     };
-    let (x0, y0, x1, y1) = opaque.ok_or_else(|| bad(C, "the image is fully transparent"))?;
-    if (x0, y0, x1, y1) == (0, 0, w, h) {
+    let opaque = opaque.ok_or_else(|| bad(C, "the image is fully transparent"))?;
+    if opaque == (0, 0, w, h) {
         // Already trimmed: not an error, so a script can trim every image it opens.
         return Ok(json!({ "id": id.0, "width": w, "height": h, "trimmed": false }));
     }
-    let cut = Cut {
-        px: px.crop_imm(x0, y0, x1 - x0, y1 - y0),
-        icc,
-        ppi: fileio::ppi::resolution(&blob.bytes),
-        xf: im.xf * Affine::translate((f64::from(x0), f64::from(y0))),
-    };
-    let (cw, ch) = put_pixels(s, id, cut)?;
+    let cut = Cut::of(blob, decoded, im, opaque);
+    let shown = cut_mask(MaskPixels::of(&st.doc, node), &cut, |blob| {
+        let decoded = decode_stored(C, blob).ok().filter(|(px, _)| (px.width(), px.height()) == (w, h));
+        Ok(decoded.map(|decoded| Cut::of(blob, decoded, im, opaque)))
+    })?;
+    let (cw, ch) = put_pixels(s, id, cut, shown)?;
     Ok(json!({ "id": id.0, "width": cw, "height": ch, "trimmed": true }))
 }
 
 /// Crop Image's edit for a cut made from the image's own pixels: the cut takes the image's place,
-/// as a PNG of its samples with a compatible ICC profile. Returns its size in pixels.
-fn put_pixels(s: &mut Session, id: NodeId, cut: Cut) -> Result<(u32, u32)> {
+/// as a PNG of its samples with a compatible ICC profile, and its color mask shows `shown` of it
+/// ([`put_cropped`]). Returns its size in pixels.
+fn put_pixels(s: &mut Session, id: NodeId, cut: Cut, shown: Option<MaskPixels>) -> Result<(u32, u32)> {
     let Cut { px, icc, ppi, xf } = cut;
     let png = fileio::samples_png(px, icc, ppi)?;
-    let (width, height) = (png.width, png.height);
+    let size = (png.width, png.height);
+    put_cropped(s, id, png.blob, shown, size, xf)?;
+    Ok(size)
+}
+
+/// Crop Image's edit: an image of the pixels `own`, `width` × `height` and placed by `xf`, takes the
+/// place of image `id`. `shown` is what the image's color mask shows of it: the mask keeps its
+/// settings and hides those pixels. With `None`, an image that has a color mask takes one made
+/// again for the new pixels ([`super::refresh_color_masks`]).
+fn put_cropped(
+    s: &mut Session,
+    id: NodeId,
+    own: vectorcraft_doc::ImageBlob,
+    shown: Option<MaskPixels>,
+    (width, height): (u32, u32),
+    xf: Affine,
+) -> Result<()> {
     s.edit("Crop Image", |d, _| {
         let key = unique_key(d, "crop");
-        d.images.insert(key.clone(), png.blob);
+        d.images.insert(key.clone(), own);
+        let masked = shown.map(|shown| match shown {
+            MaskPixels::Own => key.clone(),
+            MaskPixels::Masked(blob) => {
+                let masked = blob.content_key();
+                d.images.entry(masked.clone()).or_insert(blob);
+                masked
+            }
+        });
         if let Some(n) = d.node_mut(id) {
+            if let Some(masked) = masked
+                && let Some(m) = n.extras_mut().color_mask.as_deref_mut()
+            {
+                (m.key, m.from) = (masked, key.clone());
+            }
             n.kind = NodeKind::Image(Box::new(ImageObject { key, width, height, xf, link: None, placement: Default::default(), pixels: None }));
         }
         Ok(())
-    })?;
-    Ok((width, height))
+    })
 }
 
 /// The Control bar's Mask for an image: a clip group of the image and a clipping path on its
@@ -1983,19 +2087,51 @@ fn convert_to_shape(s: &mut Session, _: &Value) -> Result<Value> {
 
 // ---------- Artboards ----------
 
-fn convert_to_artboards(s: &mut Session, _: &Value) -> Result<Value> {
+/// Turns each selected object that has an area into an artboard of its bounds, each side moved out by
+/// `offset` points (in when it is negative; default: prefs convertToArtboardsOffset). An object that a
+/// negative offset leaves no width or height stays in the document, selected, and the reply's `warning` counts them.
+fn convert_to_artboards(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "artboard.convertToArtboards";
+    // Steps saved before the offset existed name none: they play back at the objects' bounds.
+    let default = if s.replaying() { 0.0 } else { s.prefs.convert_to_artboards_offset };
+    let offset = number_or(p, "offset", default, CMD)?;
     let roots = selected_roots(s)?;
-    let n = s.edit("Convert to Artboards", |d, sel| {
+    s.note_journal("offset", json!(offset));
+    let (n, kept) = s.edit("Convert to Artboards", |d, sel| {
         // Measure each object's geometric bounds first, with symbol instances measured by their art.
+        let has_area = |r: &Rect| r.width() > 0.0 && r.height() > 0.0;
         let symbols = d.symbol_boxes();
-        let boxes: Vec<(NodeId, Rect)> = roots.iter().filter_map(|id| Some((*id, d.node(*id)?.geometric_bounds_with(&symbols)?))).collect();
+        let mut boxes: Vec<(NodeId, Rect)> =
+            roots.iter().filter_map(|id| Some((*id, d.node(*id)?.geometric_bounds_with(&symbols)?))).filter(|(_, b)| has_area(b)).collect();
+        if boxes.is_empty() {
+            return Err(EngineError::Other("Convert to Artboards: selection has no area".into()));
+        }
+        let mut kept = vec![];
+        if offset != 0.0 {
+            for (_, b) in &mut boxes {
+                *b = b.inflate(offset, offset);
+            }
+            if offset < 0.0 {
+                // A side the offset takes up whole can come out a rounding error wide.
+                boxes.retain(|(id, b)| {
+                    let left = b.width() > 1e-6 && b.height() > 1e-6;
+                    if !left {
+                        kept.push(*id);
+                    }
+                    left
+                });
+            }
+            if boxes.is_empty() {
+                return Err(EngineError::Other("Convert to Artboards: the negative offset is too large for the selected objects".into()));
+            }
+            if offset > 0.0 && boxes.iter().any(|(_, b)| !side_in_range(b.width()) || !side_in_range(b.height())) {
+                return Err(side_error(CMD, d.units));
+            }
+        }
         let mut converted = vec![];
         // The highest artboard id the document has, kept up to date as artboards are added.
         let mut top = d.artboards.iter().map(|a| a.id).max();
         for (id, b) in boxes {
-            if b.width() <= 0.0 || b.height() <= 0.0 {
-                continue;
-            }
             // Named one past the highest artboard id the document has, whatever id it is given.
             let number = top.map_or(1, |m| m.saturating_add(1));
             let aid = d.next_artboard_id_above(top);
@@ -2014,19 +2150,20 @@ fn convert_to_artboards(s: &mut Session, _: &Value) -> Result<Value> {
             });
             converted.push(id);
         }
-        if converted.is_empty() {
-            return Err(EngineError::Other("Convert to Artboards: selection has no area".into()));
-        }
         d.remove_many(&converted)?;
-        sel.clear();
-        Ok(converted.len())
+        sel.set(kept.iter().copied());
+        Ok((converted.len(), kept.len()))
     })?;
-    Ok(json!({ "artboards": n }))
+    let mut reply = json!({ "artboards": n });
+    if kept > 0 {
+        reply["warning"] = json!(format!("Convert to Artboards: {kept} selected object(s) too small for the negative offset were kept"));
+    }
+    Ok(reply)
 }
 
 fn rearrange_artboards(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "artboard.rearrange";
-    use super::newdoc::ArtboardLayout as L;
+    use super::newdoc::{ArtboardLayout as L, ArtboardOrder as Order};
     // A value given (not null) must be one of the names.
     let named = |key: &str| p.get(key).filter(|v| !v.is_null()).map(|v| v.as_str().unwrap_or_default());
     let by_column = switch_or(p, "byColumn", false, CMD)?;
@@ -2035,11 +2172,12 @@ fn rearrange_artboards(s: &mut Session, p: &Value) -> Result<Value> {
         None if by_column => L::GridByColumn,
         None => L::GridByRow,
     };
-    let rtl = match named("order") {
-        None => false,
-        Some(o) if o.eq_ignore_ascii_case("leftToRight") => false,
-        Some(o) if o.eq_ignore_ascii_case("rightToLeft") => true,
-        Some(_) => return Err(bad(CMD, "order must be leftToRight or rightToLeft")),
+    let order = match named("order") {
+        None => Order::default(),
+        // Only one column has a top and a bottom to start at.
+        Some(o) => Order::parse(o)
+            .filter(|o| !o.is_vertical() || layout == L::Column)
+            .ok_or_else(|| bad(CMD, "order must be leftToRight or rightToLeft, or with layout column also topToBottom or bottomToTop"))?,
     };
     let count = s.doc()?.doc.artboards.len();
     // `indices` lays out only those artboards, in document order; left out, every artboard.
@@ -2063,8 +2201,17 @@ fn rearrange_artboards(s: &mut Session, p: &Value) -> Result<Value> {
     let rects: Vec<Rect> = laid.iter().filter_map(|i| d.artboards.get(*i)).map(|a| a.rect).collect();
     let sizes: Vec<(f64, f64)> = rects.iter().map(|r| (r.width(), r.height())).collect();
     // The grid's top-left: `at`, else the first artboard laid out's.
-    let origin = at.unwrap_or_else(|| rects.first().map_or(Point::ZERO, |r| r.origin()));
-    let (origins, rows, cols) = super::newdoc::rearrange_grid(&sizes, origin, layout, lines, spacing, rtl);
+    let start = rects.first().map_or(Point::ZERO, |r| r.origin());
+    let (mut origins, rows, cols) = super::newdoc::rearrange_grid(&sizes, at.unwrap_or(start), layout, lines, spacing, order);
+    // Without `at`, a column from bottom to top goes up from the first artboard, which stays where it is.
+    if at.is_none()
+        && order == Order::BottomToTop
+        && let Some(&first) = origins.first()
+    {
+        for o in &mut origins {
+            *o = start + (*o - first);
+        }
+    }
     // A locked artboard stays where it is, and keeps its place in the grid; an artboard not laid
     // out stays where it is.
     let mut deltas = vec![Vec2::ZERO; count];

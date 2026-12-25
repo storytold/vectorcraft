@@ -71,10 +71,10 @@ fn run_frame(
 
 /// A test fails when the app catches a panic in its background work, so it does not pass over it.
 #[test]
-#[should_panic(expected = "the app caught a panic: the pen wheel service failed")]
+#[should_panic(expected = "the app caught a panic: the pen use service failed")]
 fn a_test_frame_fails_on_a_panic_the_app_caught() {
     let mut app = app();
-    app.services.stylus_wheel = Some(Box::new(|_| panic!("the pen wheel service failed")));
+    app.services.pen_use = Some(Box::new(|_| panic!("the pen use service failed")));
     crate::testing::app_frame(&mut app, &crate::testing::ui_context(), egui::RawInput { screen_rect: Some(screen()), ..Default::default() });
 }
 
@@ -187,6 +187,27 @@ fn home_takes_down_a_live_composition() {
     assert!(app.ime_marked.is_none(), "Home takes the marked text down");
     assert!(!app.session.tool_composing(), "no stale composition survives Home");
     assert!(plain(&app, id).contains('が'), "the marked text stays as typed");
+}
+
+/// The window losing the focus ends a composition: the marked text stays as typed, and text typed later follows it.
+#[test]
+fn leaving_the_window_keeps_the_composed_text() {
+    let (mut app, id) = app_with_text("Same");
+    let ctx = crate::testing::ui_context();
+    ime_frame(&mut app, &ctx, vec![], |_| {});
+    ime_frame(&mut app, &ctx, vec![], |_| {});
+    begin_typing(&mut app, &ctx, id);
+    app.session.set_tool_option("select", &json!({"start": 4, "end": 4}));
+    ime_frame(&mut app, &ctx, vec![], |_| {});
+    ime_frame(&mut app, &ctx, vec![preedit("が", 1)], |_| {});
+    assert!(app.session.tool_composing());
+    ime_frame(&mut app, &ctx, vec![Event::WindowFocused(false)], |_| {});
+    assert!(!app.session.tool_composing(), "the composition ended with the focus");
+    assert!(app.ime_marked.is_none(), "nothing is marked");
+    assert_eq!(plain(&app, id), "Sameが");
+    ime_frame(&mut app, &ctx, vec![Event::WindowFocused(true)], |_| {});
+    ime_frame(&mut app, &ctx, vec![Event::Text("x".into())], |_| {});
+    assert_eq!(plain(&app, id), "Sameがx", "the next text does not replace it");
 }
 
 /// Closing the active document leaves no marked text for the next document and no composition.

@@ -14,7 +14,7 @@ use super::tests_composite::{FONT, glyph, sfnts};
 
 /// A program defining Type 42 font `/Plain42` whose `Encoding` gives codes 1 to `names.len()`
 /// glyph names `/g1`, `/g2`… mapped through `CharStrings` to the glyph of each of `glyphs`.
-fn font(glyphs: &[u32]) -> String {
+pub(super) fn font(glyphs: &[u32]) -> String {
     let mut enc = String::new();
     let mut strings = String::new();
     for (i, g) in glyphs.iter().enumerate() {
@@ -127,6 +127,28 @@ fn type_in_a_carried_type42_font_draws_with_the_files_glyphs() {
     assert!((o[1] - o[0] - 50.0 * wh).abs() < 0.05, "{o:?}");
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_document_folder_family_does_not_discard_type42_glyphs() {
+    use vectorcraft_text::{FileFontInfo, FileGlyph, FontDb, build_file_font};
+
+    let family = "Type42FolderFixture";
+    let dir = vectorcraft_testkit::temp_dir("type42-folder-family");
+    let path = dir.join("Folder.ttf");
+    let info = FileFontInfo { family: family.into(), style: "Regular".into(), postscript: family.into(), ..Default::default() };
+    let outline = kurbo::Shape::to_path(&kurbo::Rect::new(50.0, 0.0, 450.0, 700.0), 0.1);
+    std::fs::write(&path, build_file_font(&info, &[FileGlyph { ch: 'x', outline, advance: 500.0 }]).unwrap()).unwrap();
+    let db = FontDb::global();
+    let owner = u64::MAX;
+    assert!(db.use_document_fonts(owner, db.read_unloaded_file(&path, u64::MAX).faces));
+    std::fs::remove_file(path).unwrap();
+    let source = font(&[glyph('H').0]).replace("Plain42", family);
+    let r = read(&format!("{source} /{family} findfont 50 scalefont setfont 10 20 moveto (\\001) show"));
+    db.release_document_fonts(owner);
+    let t = &texts(&r)[0];
+    assert!(!t.file_fonts_in_use().is_empty(), "{:?}", r.warnings);
+}
+
 /// `xshow` and `ashow` put each character where they say: the type's tracking makes up the
 /// difference from its font's advances.
 #[test]
@@ -225,6 +247,43 @@ fn hand_spaced_letters_take_the_kerning_they_follow() {
     let o = origins(&t[0]);
     assert_eq!(o.len(), widths.len());
     assert!(o.windows(2).zip(&widths).all(|(o, w)| (o[1] - o[0] - w - 6.0).abs() < 0.05), "{o:?} {widths:?}");
+}
+
+/// A character farther from the one before it than tracking reaches (ten ems on, one em back) is
+/// type of its own where the file puts it; what `kshow`'s procedure draws is over both.
+#[test]
+fn moves_past_the_range_of_tracking_start_type_of_their_own() {
+    let gap = |show: &str| {
+        let r = read(&format!("/Helvetica findfont 2 scalefont setfont 50 20 moveto {show}"));
+        let t = texts(&r);
+        assert_eq!(t.iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["A", "B"], "{show}");
+        assert!(t.iter().all(|t| t.runs.iter().all(|r| r.style.tracking == 0.0)), "{show}: {t:?}");
+        let at = |t: &TextObject| (t.xf * craft_geom::Point::ZERO).x;
+        at(&t[1]) - at(&t[0])
+    };
+    let advance = gap("(A) show (B) show");
+    for (show, want) in [
+        ("30 0 (AB) ashow", advance + 30.0),
+        ("30 0 65 (AB) widthshow", advance + 30.0),
+        ("(AB) [30 30] xshow", 30.0),
+        ("(AB) [-20 -20] xshow", -20.0),
+        ("{ pop pop 30 0 rmoveto } (AB) kshow", advance + 30.0),
+    ] {
+        let far = gap(show);
+        assert!((far - want).abs() < 0.05, "{show}: {far} {want}");
+    }
+    let r = read("/Helvetica findfont 2 scalefont setfont 50 20 moveto { pop pop 30 0 rmoveto currentpoint 2 2 rectfill } (AB) kshow");
+    let kinds: Vec<bool> = all(&r.document)
+        .iter()
+        .filter(|n| matches!(n.kind, NodeKind::Text(_) | NodeKind::Path { .. }))
+        .map(|n| matches!(n.kind, NodeKind::Text(_)))
+        .collect();
+    assert_eq!(kinds, [true, true, false]);
+    // The type keeps the color it was shown in, whatever the procedure sets.
+    let set = "/Helvetica findfont 2 scalefont setfont 0 0 1 setrgbcolor 50 20 moveto";
+    let fills = |show: &str| -> Vec<_> { texts(&read(&format!("{set} {show}"))).iter().map(|t| t.runs[0].style.fill.clone()).collect() };
+    let shown = fills("(A) show");
+    assert_eq!(fills("{ pop pop 30 0 rmoveto 1 0 0 setrgbcolor } (AB) kshow"), [shown.clone(), shown].concat());
 }
 
 /// `kshow` runs its procedure between each two characters with their codes (PLRM 3rd ed.,

@@ -42,11 +42,13 @@ pub(crate) struct HeldTool {
 /// a hold. A hold started while another key is held goes on top of it: letting go of the later key
 /// returns to the earlier key's tool, and letting go of the earlier key then returns to the tool before
 /// both. With the preference on, a key's repeats choose nothing: a key held down chooses its tool once.
-/// With it off, each repeat chooses the tool again.
+/// With it off, each repeat chooses the tool again. A key's Hold shortcut starts no hold: it chooses its
+/// tool for good.
 pub(super) fn choose(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &Fired) {
     let Some(tool) = fired.command.id.strip_prefix("tool:") else { return };
     // Only a key is held: a click on a Tools button, a menu row or the palette chooses the tool and no more.
-    let hold = app.session.prefs.hold_tool_keys && fired.source == FireSource::Key;
+    // A key's Hold shortcut takes priority over this preference and chooses its tool for good.
+    let hold = app.session.prefs.hold_tool_keys && fired.source == FireSource::Key && !fired.from_hold;
     if fired.phase == FirePhase::Repeat && hold {
         return;
     }
@@ -57,6 +59,10 @@ pub(super) fn choose(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &Fire
     app.held_tool = holds;
     let chosen = app.session.tool_id();
     if chosen == previous {
+        // A held key's tool, chosen again for good, outlasts the key.
+        if !hold && chosen == tool {
+            app.held_tool.clear();
+        }
         return;
     }
     if hold && chosen == tool {
@@ -132,9 +138,12 @@ pub(super) fn release(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &Fir
         app.held_tool.clear();
         return;
     }
-    let viewport = ctx.viewport_id();
-    for held in app.held_tool.iter_mut().filter(|h| h.viewport == viewport && h.released.is_none() && h.command == fired.command.id) {
-        held.released = Some(fired.time);
+    // The release of a key whose Hold shortcut ran ends no hold: another key can hold the same tool.
+    if !fired.from_hold {
+        let viewport = ctx.viewport_id();
+        for held in app.held_tool.iter_mut().filter(|h| h.viewport == viewport && h.released.is_none() && h.command == fired.command.id) {
+            held.released = Some(fired.time);
+        }
     }
     follow(app, ctx);
 }

@@ -234,6 +234,7 @@ fn lock_and_hide_all_artwork_above_take_what_overlaps_a_selected_object_below_in
         sel(&mut s, &[a, c, m, i]);
         let steps = undo_len(&s);
         assert_eq!(s.execute(cmd, &json!({})).unwrap(), json!({"count": 6}), "{cmd}");
+        // test-lint: allow all-unguarded `taken` is an array of six ids
         assert!(taken.iter().all(|id| done(&s, *id)), "{cmd}");
         assert!(!kept.iter().any(|id| done(&s, *id)), "{cmd}");
         assert_eq!((undo_len(&s), selected(&s)), (steps + 1, vec![a, c, m, i]), "{cmd}");
@@ -262,6 +263,8 @@ fn tiles_under_squares() -> (Session, Vec<NodeId>, Vec<NodeId>) {
 #[test]
 fn lock_and_hide_all_artwork_above_1000_tiles_under_50000_objects_take_few_tree_walks() {
     let (mut s, tiles, squares) = tiles_under_squares();
+    assert_eq!(tiles.len(), 1000);
+    assert_eq!(squares.len(), 50_000);
     sel(&mut s, &tiles);
     let before = s.doc().unwrap().doc.clone();
     let (mut s, r) = run_soon(s, "object.lock.above", json!({}));
@@ -1682,6 +1685,7 @@ fn crop_image_resamples_the_cut_to_the_resolution_asked_for() {
     // Resampled in 16 bits a channel: within a level of the 8-bit resampling.
     let want = image::imageops::resize(&cut, 15, 10, image::imageops::FilterType::Lanczos3);
     assert_eq!(out.dimensions(), want.dimensions());
+    // test-lint: allow all-unguarded the dimensions asserted above give 15 by 10 pixels
     assert!(out.as_raw().iter().zip(want.as_raw()).all(|(a, b)| a.abs_diff(*b) <= 1));
 }
 
@@ -2216,6 +2220,90 @@ fn convert_to_artboards_gives_each_object_the_next_id_and_name() {
     let got = convert(&mut s);
     let top = format!("Artboard {}", u32::MAX);
     assert_eq!(got, named(&[(u32::MAX, "Artboard 1"), (1, &top), (2, &top), (3, &top)]));
+}
+
+/// The rectangles of the artboards after the first.
+fn added_boards(s: &Session) -> Vec<Rect> {
+    s.doc().unwrap().doc.artboards.iter().skip(1).map(|a| a.rect).collect()
+}
+
+/// Convert to Artboards moves every edge of each artboard out by the Convert to Artboards Offset, in when it is
+/// negative, for several objects in one undo step; `offset` wins over the preference.
+#[test]
+fn convert_to_artboards_grows_or_shrinks_by_the_offset() {
+    for (pref, params, by) in
+        [(0.0, json!({}), 0.0), (9.0, json!({}), 9.0), (-9.0, json!({}), -9.0), (9.0, json!({"offset": 4.5}), 4.5), (9.0, json!({"offset": 0}), 0.0)]
+    {
+        let mut s = session();
+        s.execute("prefs.set", &json!({"key": "convertToArtboardsOffset", "value": pref})).unwrap();
+        let ids = [rect(&mut s, 900.0, 0.0, 200.0, 100.0), rect(&mut s, 1200.0, 50.0, 40.0, 60.0)];
+        sel(&mut s, &ids);
+        let (before, undo) = (s.doc().unwrap().doc.clone(), undo_len(&s));
+        assert_eq!(s.execute("artboard.convertToArtboards", &params).unwrap()["artboards"], 2);
+        let want = [Rect::new(900.0, 0.0, 1100.0, 100.0), Rect::new(1200.0, 50.0, 1240.0, 110.0)].map(|r| r.inflate(by, by));
+        assert_eq!(added_boards(&s), want, "preference {pref}, {params}");
+        assert!(ids.iter().all(|id| s.doc().unwrap().doc.node(*id).is_none()), "the objects are removed");
+        assert_eq!(undo_len(&s), undo + 1);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(*s.doc().unwrap().doc, *before, "one undo step");
+    }
+}
+
+/// An object that a negative offset leaves no width or height stays and makes no artboard. When that is every object, the
+/// command fails and changes nothing, with another message than for objects that have no area.
+#[test]
+fn convert_to_artboards_keeps_the_objects_a_negative_offset_would_empty() {
+    let mut s = session();
+    let (large, small) = (rect(&mut s, 900.0, 0.0, 200.0, 100.0), rect(&mut s, 1200.0, 0.0, 200.0, 20.0));
+    sel(&mut s, &[large, small]);
+    // Exactly half the small object's height leaves it no height.
+    let reply = s.execute("artboard.convertToArtboards", &json!({"offset": -10})).unwrap();
+    assert_eq!(reply["artboards"], 1);
+    assert!(reply["warning"].as_str().is_some_and(|warning| warning.contains("1 selected object(s)")), "{reply}");
+    assert_eq!(selected(&s), [small], "the object kept stays selected");
+    assert_eq!(added_boards(&s), [Rect::new(910.0, 10.0, 1090.0, 90.0)]);
+    let d = &s.doc().unwrap().doc;
+    assert!(d.node(large).is_none() && d.node(small).is_some());
+
+    let line = id_of(&s.execute("shape.line", &json!({"x1": 0, "y1": 0, "x2": 50, "y2": 0})).unwrap());
+    // 30 mm high and 15 mm down: an offset of -15 mm leaves a height of 1.4e-14 pt.
+    let mm = 72.0 / 25.4;
+    let metric = rect(&mut s, 1500.0, 15.0 * mm, 200.0, 30.0 * mm);
+    for (id, params, reason) in [
+        (metric, json!({"offset": -15.0 * mm}), "offset is too large"),
+        (small, json!({"offset": -10}), "offset is too large"),
+        (small, json!({"offset": -1000}), "offset is too large"),
+        (line, json!({"offset": -10}), "selection has no area"),
+        (line, json!({"offset": 10}), "selection has no area"),
+    ] {
+        sel(&mut s, &[id]);
+        let (before, undo) = (s.doc().unwrap().doc.clone(), undo_len(&s));
+        let error = s.execute("artboard.convertToArtboards", &params).unwrap_err().to_string();
+        assert!(error.contains(reason), "{params}: {error}");
+        assert_eq!(*s.doc().unwrap().doc, *before, "{params}");
+        assert_eq!((undo_len(&s), selected(&s)), (undo, vec![id]), "{params}");
+    }
+}
+
+/// An `offset` that is not a number, and one that makes an artboard larger than `artboard.new` takes, are refused and
+/// change nothing.
+#[test]
+fn convert_to_artboards_refuses_a_bad_offset() {
+    let mut s = session();
+    let ids = [rect(&mut s, 900.0, 0.0, 200.0, 100.0), rect(&mut s, 1200.0, 0.0, 200.0, 100.0)];
+    sel(&mut s, &ids);
+    let (before, undo) = (s.doc().unwrap().doc.clone(), undo_len(&s));
+    for (offset, reason) in [
+        (json!("9"), "`offset` must be a number"),
+        (json!(null), "`offset` must be a number"),
+        (json!(true), "`offset` must be a number"),
+        (json!(1e300), "width and height must be more than 0 and at most"),
+    ] {
+        let error = s.execute("artboard.convertToArtboards", &json!({"offset": offset})).unwrap_err().to_string();
+        assert!(error.contains(reason), "{offset}: {error}");
+        assert_eq!(*s.doc().unwrap().doc, *before, "{offset}");
+        assert_eq!(undo_len(&s), undo, "{offset}");
+    }
 }
 
 /// Rearrange All Artboards refuses `columns` that are not a whole number (a fraction, a negative number or a string),
@@ -6402,6 +6490,29 @@ fn selection_tool_drags_a_ruler_guide() {
     s.execute("view.guides.lock", &json!({"locked": true})).unwrap();
     drag(&mut s, v, (170.0, 120.0), (180.0, 120.0));
     assert_eq!((guides(&s), bounds(&s, a).x0), (vec![(true, 170.0)], 120.0));
+}
+
+/// A guide drag ends where the button is released, as a copy when Alt is down then, in one undo step
+/// named for the copy or the move it made.
+#[test]
+fn a_ruler_guide_goes_where_it_is_released_with_the_alt_of_the_release() {
+    use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
+    let v = ViewInfo { smart_guides: false, ..Default::default() };
+    for (held, released, after, label) in
+        [(false, true, vec![(true, 150.0), (true, 180.0)], "Copy Guide"), (true, false, vec![(true, 180.0)], "Move Guide")]
+    {
+        let mut s = session();
+        s.execute("guide.add", &json!({"vertical": true, "pos": 150})).unwrap();
+        s.select_tool("selection", v).unwrap();
+        let n = undo_len(&s);
+        for (kind, x, alt) in [(PointerKind::Down, 150.0, held), (PointerKind::Drag, 170.0, held), (PointerKind::Up, 180.0, released)] {
+            s.pointer(&PointerEvent::new(kind, x, 120.0).with_mods(Mods { alt, ..Default::default() }), v).unwrap();
+        }
+        assert_eq!(guides(&s), after);
+        assert_eq!((undo_len(&s), s.doc().unwrap().history.undo.last().unwrap().label.as_str()), (n + 1, label));
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(guides(&s), [(true, 150.0)]);
+    }
 }
 
 // ---------- File ----------

@@ -141,21 +141,27 @@ fn corner_radius(app: &mut VectorcraftApp, ui: &mut Ui) {
     let label = tl!("Corner Radius:");
     let lengths = crate::canvas::general_lengths(app);
     let target = crate::panels::corner_target(app, &picked.corners);
-    let mut edit = None;
+    let (mut edit, mut draft) = (None, None);
     group(ui, rank::GROUP, |ui| {
         crate::panels::corners_link(app, ui);
         let number = NumberField::length(label, Bind::given(picked.radius), lengths).edit_target(target).show(ui);
+        draft = Some((number.edit.response.id, number.invalid));
         keep_events(&mut edit, number.edit);
     });
     if let Some(edit) = edit {
         crate::panels::apply_picked_radius(app, &picked, &edit);
     }
+    if let Some((field, unreadable)) = draft {
+        crate::panels::note_radius_draft(app, field, unreadable);
+    }
 }
 
-/// One row of a menu that runs a command: its label, its check (`None`: no mark), the command and its params.
+/// One row of a menu that runs a command: its label, its check (`None`: no mark), whether it takes a click, the
+/// command and its params.
 struct CommandRow {
     label: &'static str,
     check: Option<bool>,
+    enabled: bool,
     id: &'static str,
     params: Value,
 }
@@ -164,7 +170,7 @@ struct CommandRow {
 fn command_rows(ui: &mut Ui, rows: &[CommandRow]) -> Option<(&'static str, Value)> {
     let mut ran = None;
     for row in rows {
-        let item = MenuItem::new(row.label);
+        let item = MenuItem::new(row.label).enabled(row.enabled);
         let item = match row.check {
             Some(on) => item.check(on),
             None => item,
@@ -193,11 +199,14 @@ fn snapping_menu(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
 }
 
-/// The checks of the snapping menu's rows: the View menu's snapping toggles and the snapping preferences.
+/// What the snapping menu's rows show: the View menu's snapping toggles, the snapping preferences and whether resizes
+/// snap to a marked size.
 #[derive(Clone, Copy, PartialEq, MemoProps)]
 pub(super) struct SnapChecks {
     allow_snapping: bool,
-    snap_to_size_reference: bool,
+    /// The current document has a marked size and the snap to it is on, so Clear Size Reference has something to turn
+    /// off. A reset or an import of the preferences can turn the snap off and leave the mark.
+    snaps_to_marked_size: bool,
     /// View › Smart Guides.
     pub(super) smart_guides: bool,
     /// View › Snap to Point.
@@ -214,6 +223,8 @@ pub(super) struct SnapChecks {
     snap_moved_nearest: bool,
     /// The Snap to Tangent preference.
     snap_tangent: bool,
+    /// The Snap Moved Objects Tangent to Paths preference.
+    snap_moved_tangent: bool,
     /// The Snap to Perpendicular preference.
     snap_perpendicular: bool,
     /// The Snap to Slices preference.
@@ -226,7 +237,7 @@ impl SnapChecks {
         let (view, prefs) = (&app.ui.view, &app.session.prefs);
         SnapChecks {
             allow_snapping: prefs.allow_snapping,
-            snap_to_size_reference: prefs.snap_to_size_reference,
+            snaps_to_marked_size: prefs.snap_to_size_reference && app.session.active().is_some_and(|st| st.has_size_reference()),
             smart_guides: view.smart_guides,
             snap_to_point: view.snap_to_point,
             snap_to_grid: view.snap_to_grid,
@@ -235,6 +246,7 @@ impl SnapChecks {
             alignment_guides: prefs.alignment_guides,
             snap_moved_nearest: prefs.snap_moved_nearest,
             snap_tangent: prefs.snap_tangent,
+            snap_moved_tangent: prefs.snap_moved_tangent,
             snap_perpendicular: prefs.snap_perpendicular,
             snap_to_slices: prefs.snap_to_slices,
         }
@@ -243,9 +255,15 @@ impl SnapChecks {
 
 /// The same live command menu in the Control and Status bars, with the rows checked as `checks` has them.
 pub(super) fn snapping_menu_contents(checks: SnapChecks, ui: &mut Ui) -> Option<(&'static str, Value)> {
-    let toggle = |label, id, on| CommandRow { label, check: Some(on), id, params: json!({}) };
-    let preference =
-        |label, key: &'static str, on: bool| CommandRow { label, check: Some(on), id: "prefs.set", params: json!({"key": key, "value": !on}) };
+    let toggle = |label, id, on| CommandRow { label, check: Some(on), enabled: true, id, params: json!({}) };
+    let preference = |label, key: &'static str, on: bool| CommandRow {
+        label,
+        check: Some(on),
+        enabled: true,
+        id: "prefs.set",
+        params: json!({"key": key, "value": !on}),
+    };
+    let action = |label, id, enabled| CommandRow { label, check: None, enabled, id, params: json!({}) };
     let sections = [
         vec![preference(tl!("Allow Snapping"), "allowSnapping", checks.allow_snapping)],
         vec![
@@ -254,19 +272,19 @@ pub(super) fn snapping_menu_contents(checks: SnapChecks, ui: &mut Ui) -> Option<
             toggle(tl!("Snap to Grid"), "view.snapToGrid", checks.snap_to_grid),
             toggle(tl!("Snap to Pixel"), "view.snapToPixel", checks.snap_to_pixel),
             toggle(tl!("Snap to Glyph"), "view.snapToGlyph", checks.snap_to_glyph),
-            CommandRow { label: tl!("Pixel Snapping Options…"), check: None, id: "view.snapToPixel.options", params: json!({}) },
+            action(tl!("Pixel Snapping Options…"), "view.snapToPixel.options", true),
         ],
         vec![
             preference(tl!("Alignment Guides"), "alignmentGuides", checks.alignment_guides),
             preference(tl!("Snap Moved Objects by Nearest Point"), "snapMovedNearest", checks.snap_moved_nearest),
             preference(tl!("Snap to Tangent"), "snapTangent", checks.snap_tangent),
+            preference(tl!("Snap Moved Objects Tangent to Paths"), "snapMovedTangent", checks.snap_moved_tangent),
             preference(tl!("Snap to Perpendicular"), "snapPerpendicular", checks.snap_perpendicular),
             preference(tl!("Snap to Slices"), "snapToSlices", checks.snap_to_slices),
         ],
         vec![
-            preference(tl!("Snap to Size Reference"), "snapToSizeReference", checks.snap_to_size_reference),
-            CommandRow { label: tl!("Mark Size Reference"), check: None, id: "select.markSizeReference", params: json!({}) },
-            CommandRow { label: tl!("Clear Size Reference"), check: None, id: "select.clearSizeReference", params: json!({}) },
+            action(tl!("Mark Size Reference"), "select.markSizeReference", true),
+            action(tl!("Clear Size Reference"), "select.clearSizeReference", checks.snaps_to_marked_size),
         ],
     ];
     let mut ran = None;
@@ -542,6 +560,7 @@ fn panel_menu_rows(app: &VectorcraftApp) -> [Vec<CommandRow>; 2] {
         .map(|&group| CommandRow {
             label: group_label(group),
             check: Some(group_on(app, group)),
+            enabled: true,
             id: "window.control.options",
             params: json!({ "group": group }),
         })
@@ -550,7 +569,13 @@ fn panel_menu_rows(app: &VectorcraftApp) -> [Vec<CommandRow>; 2] {
     let docks = [tl!("Dock to Top"), tl!("Dock to Bottom")]
         .into_iter()
         .zip(CONTROL_BAR_EDGES)
-        .map(|(label, edge)| CommandRow { label, check: Some(placed == edge), id: "window.control.dock", params: json!({ "edge": edge }) })
+        .map(|(label, edge)| CommandRow {
+            label,
+            check: Some(placed == edge),
+            enabled: true,
+            id: "window.control.dock",
+            params: json!({ "edge": edge }),
+        })
         .collect();
     [groups, docks]
 }
@@ -661,7 +686,10 @@ fn members(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     let (character, paragraph) = (group_on(app, "character"), group_on(app, "paragraph"));
     let typed = (character || paragraph) && crate::panels::character::text_style(app).is_some();
-    if typed && character {
+    // With a Type tool and no type selected, the Character group shows the settings new type gets.
+    let type_tool = crate::canvas::task_bar::TYPE_TOOLS.contains(&app.session.tool_id());
+    let new_type = character && !typed && type_tool && crate::panels::character::sets_new_type(app);
+    if (typed && character) || new_type {
         ranked(ui, rank::TYPE, |ui| {
             crate::panels::character::control_bar(app, ui);
         });
@@ -682,9 +710,10 @@ fn members(app: &mut VectorcraftApp, ui: &mut Ui) {
         }
         return;
     }
+    let type_groups = typed || new_type || vertical;
     if group_on(app, "alignDistribute") {
         // After the type groups, the Align buttons take their rank and, coming last, leave first.
-        let rank = if typed || vertical { rank::TYPE } else { rank::GROUP };
+        let rank = if type_groups { rank::TYPE } else { rank::GROUP };
         group(ui, rank, |ui| crate::panels::align::control_bar_strip(app, ui));
     }
     if transform {
@@ -697,8 +726,7 @@ fn members(app: &mut VectorcraftApp, ui: &mut Ui) {
             position.position = true;
             size.size = true;
             // While the Character, Paragraph or vertical alignment controls show, the fields leave before them.
-            let [reference_rank, position_rank, size_rank] =
-                if typed || vertical { rank::TYPE_FIELDS } else { [rank::FIELDS, rank::GROUP, rank::SIZE] };
+            let [reference_rank, position_rank, size_rank] = if type_groups { rank::TYPE_FIELDS } else { [rank::FIELDS, rank::GROUP, rank::SIZE] };
             let groups = [
                 ("transform-reference", reference_rank, reference),
                 ("transform-position", position_rank, position),

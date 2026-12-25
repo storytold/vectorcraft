@@ -603,6 +603,9 @@ fn a_file_ready_during_a_preview_waits_for_it_to_end() {
     };
     for case in ["slider", "slider between clicks", "line"] {
         let mut app = VectorcraftApp::new(Session::new(), Services::default());
+        app.now_override = Some(0.0);
+        let ctx = crate::testing::ui_context();
+        app.adopt_context(&ctx);
         app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
         if case != "slider" {
             app.select_tool("dimension");
@@ -618,6 +621,10 @@ fn a_file_ready_during_a_preview_waits_for_it_to_end() {
         start(&mut app, "/art/Second.vectorcraft", vectorcraft_format::save(&vectorcraft_doc::Document::new(120.0, 80.0), false));
         open_ready(&mut app);
         assert!(app.session.documents().len() == 1 && app.session.in_interaction(), "the file waits for the preview: {case}");
+        age(&mut app);
+        progress(&mut app, &ctx); // The first pass measures a new window.
+        assert_eq!(progress(&mut app, &ctx), "", "the opening window would block the preview: {case}");
+        assert!(!app.any_dialog_open(), "the preview must still receive input: {case}");
         if case == "line" {
             click(&mut app, 50.0);
         } else {
@@ -953,6 +960,46 @@ fn a_file_that_takes_a_while_to_open_shows_a_progress_window() {
     assert!(long_operation_busy(&app), "the status bar still shows them");
     open_ready(&mut app);
     assert_eq!(app.session.documents().len(), before + 2);
+}
+
+/// The window of a file being opened draws its title, step, page count and queue in the interface
+/// language, with the file's name as it is.
+#[test]
+fn the_opening_window_is_drawn_in_the_interface_language() {
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+    for code in ["zh-hans", "zh-hant"] {
+        let mut app = VectorcraftApp::new(Session::new(), Services::default());
+        app.now_override = Some(0.0);
+        let ctx = crate::testing::ui_context();
+        app.adopt_context(&ctx);
+        let pages: Vec<PdfPage> = (0..2).map(|_| PdfPage::new(100.0, 80.0, "0 0 1 rg 10 10 20 20 re f")).collect();
+        start(&mut app, "/art/Pages.pdf", pdf(&pages, None));
+        wait_read(&mut app);
+        start(&mut app, "/art/Next.vectorcraft", bytes("Next"));
+        age(&mut app);
+        let texts = crate::i18n::in_language(crate::i18n::tests::lang(code), || {
+            progress(&mut app, &ctx); // a new window measures itself unseen first
+            progress(&mut app, &ctx)
+        });
+        assert!(texts.contains("Pages.pdf"), "{code}: {texts}");
+        for english in ["Opening", "Reading", "Page 2", "waiting"] {
+            assert!(!texts.contains(english), "{code}: {english} in {texts}");
+        }
+        open_ready(&mut app);
+    }
+}
+
+/// The titles of a file being opened and a drawing being converted keep the file's name, also one
+/// that reads like a message with a translation of its own.
+#[test]
+fn opening_and_converting_titles_keep_the_file_name() {
+    let zh = crate::i18n::tests::lang("zh-hans");
+    let name = "not found";
+    assert_ne!(crate::i18n::message(zh, name), name, "the name reads like a translated message");
+    for title in [format!("Opening {name}"), format!("Converting {name}")] {
+        let shown = crate::i18n::message(zh, &title);
+        assert!(shown != title && shown.contains(name), "{shown}");
+    }
 }
 
 /// A PDF of several pages counts its pages in the progress window as the thread reads them; a

@@ -154,7 +154,7 @@ use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_color::cms::Model;
 use vectorcraft_color::harmony::{self, Harmony, move_on_wheel};
-use vectorcraft_color::recolor::{ColorKey, GlobalAdjust, Method};
+use vectorcraft_color::recolor::{ColorKey, GlobalAdjust, Method, unrounded};
 use vectorcraft_color::{Color, hsb_to_rgb, keep_model};
 use vectorcraft_doc::Selection as ArtworkSelection;
 use vectorcraft_engine::cmd::color_value;
@@ -2939,7 +2939,8 @@ fn link_rewritten(app: &VectorcraftApp, links: &RowLinks, w: &vectorcraft_color:
 /// The names of the color group's global swatches that OK's rewrite (`groupColors` of
 /// [`apply_params`]) gives a color other than their own, as `recolor.apply` reads it: each color
 /// takes the Global Adjust and, with Limit to Library, the library's nearest color (`palette`);
-/// `"keep"` and a removed color give none. Art whose row picked such a swatch links nothing.
+/// `"keep"`, the key of the swatch's own color and a removed color give none. Art whose row picked
+/// such a swatch links nothing.
 fn rewritten_to_another(app: &VectorcraftApp, d: &Fields, palette: Option<&vectorcraft_color::recolor::Palette>) -> Vec<String> {
     let p = apply_params(d);
     let (Some(group), Some(colors)) = (p["group"].as_str(), p["groupColors"].as_array()) else { return Vec::new() };
@@ -2952,7 +2953,7 @@ fn rewritten_to_another(app: &VectorcraftApp, d: &Fields, palette: Option<&vecto
         .zip(colors)
         .filter(|((w, own), v)| {
             let new = color_value(v).filter(|_| v.as_str() != Some("keep")).map(|c| adjust.apply(c));
-            let new = new.map(|c| palette.map_or(c, |pl| pl.nearest(c)));
+            let new = new.map(|c| unrounded(palette.map_or(c, |pl| pl.nearest(c)), *own));
             w.global && !w.is_reserved() && new.is_some_and(|c| doc.linked_color(c, w.spot) != doc.linked_color(*own, w.spot))
         })
         .map(|((w, _), _)| w.name.clone())
@@ -4617,6 +4618,7 @@ mod tests {
         assert_eq!((t[0][TIE].clone(), t[2][FOLLOWS].clone()), (json!(1), json!(1)), "its follower follows the row merged into: {t:?}");
         let before = r.clone();
         let mut shuffled: Vec<Value> = r.iter().map(without_marks).collect();
+        assert_eq!(shuffled.len(), 4);
         assert!(shuffled.iter().all(|x| x.get(BASE).is_none()));
         keep_marks(&before, &mut shuffled);
         assert_eq!(shuffled, before);
@@ -4626,7 +4628,10 @@ mod tests {
         let mut d = Fields::new(json!({}));
         d.fields.insert("rows".into(), json!(before));
         d.fields.insert("__art".into(), json!(true));
-        assert!(apply_params(&d)["map"].as_array().unwrap().iter().all(|x| x.get(BASE).is_none()));
+        let applied = apply_params(&d);
+        let map = applied["map"].as_array().unwrap();
+        assert_eq!(map.len(), 4);
+        assert!(map.iter().all(|x| x.get(BASE).is_none()));
     }
 
     /// A color added on a marker's line moves with that marker when the colors are unlinked; it
