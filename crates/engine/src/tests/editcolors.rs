@@ -1024,6 +1024,41 @@ fn convert_to_cmy_reports_an_image_it_can_not_store_as_cmyk() {
     assert!(r["warning"].as_str().is_some_and(|w| w.starts_with("1 image that can't be stored as CMYK")), "{r}");
 }
 
+/// Recoloring a CMYK image without the memory for its inks is an error that leaves the document as
+/// it is; with the memory, its inks are recolored.
+#[test]
+fn recoloring_a_cmyk_image_without_the_memory_for_its_inks_is_an_error() {
+    for cmd in ["edit.colors.invert", "edit.colors.toCMY"] {
+        let mut s = session();
+        cmyk_image_of(&mut s, CMYK_PX);
+        let before = s.doc().unwrap().doc.clone();
+        let undo = s.doc().unwrap().history.undo.len();
+        let mut run = |room| vectorcraft_doc::cmyk::with_image_room(room, || s.execute(cmd, &json!({})));
+        // Four pixels of four inks.
+        let e = run(15).unwrap_err();
+        assert_eq!(e.to_string(), "the image is too large to read", "{cmd}");
+        assert_eq!(run(16).unwrap()["changed"], 1, "{cmd}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "{cmd}: one step, for the pass that ran");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().doc, before, "{cmd}");
+    }
+}
+
+/// Convert to CMYK, which leaves the inks of a CMYK image alone, is an error too when there isn't
+/// enough memory to read them, and isn't counted as an image that can't be stored as CMYK.
+#[test]
+fn converting_a_cmyk_image_to_cmyk_without_the_memory_for_its_inks_is_an_error() {
+    let mut s = session();
+    cmyk_image_of(&mut s, CMYK_PX);
+    let undo = s.doc().unwrap().history.undo.len();
+    let mut run = |room| vectorcraft_doc::cmyk::with_image_room(room, || s.execute("edit.colors.toCMYK", &json!({})));
+    assert_eq!(run(15).unwrap_err().to_string(), "the image is too large to read");
+    let r = run(16).unwrap();
+    assert_eq!(r["changed"], 0, "{r}");
+    assert!(r.get("warning").is_none(), "{r}");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo, "neither run is an undo step");
+}
+
 /// The reply lists the warning about objects left out and the one about images on their own as well
 /// as joined.
 #[test]

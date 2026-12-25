@@ -487,14 +487,22 @@ fn the_files_own_title_is_kept_by_saves_and_written_by_exports() {
     assert_eq!(crate::cmd::fileio::default_name(&s.doc().unwrap().doc, "pdf"), "box.pdf");
 }
 
+/// The XMP packet of the raster file `file`: a PSD's image resource 1060.
+fn xmp(file: &[u8]) -> Option<String> {
+    if file.starts_with(b"8BPS") {
+        let psd = craft_psd::PsdFile::from_bytes(file).unwrap();
+        return psd.resource(1060).map(|r| String::from_utf8(r.data.clone()).unwrap());
+    }
+    craft_image_codecs::decode(file).unwrap().meta.xmp
+}
+
 /// The File Info in the XMP packet of the raster file `file`.
 fn packet(file: &[u8]) -> Option<vectorcraft_pdf::FileInfo> {
-    let xmp = craft_image_codecs::decode(file).unwrap().meta.xmp?;
-    Some(vectorcraft_pdf::read_template(xmp.as_bytes()).unwrap())
+    Some(vectorcraft_pdf::read_template(xmp(file)?.as_bytes()).unwrap())
 }
 
 #[test]
-fn jpeg_tiff_and_webp_exports_carry_file_info_as_xmp() {
+fn jpeg_tiff_webp_and_psd_exports_carry_file_info_as_xmp() {
     let mut s = session();
     s.execute("file.info", &info()).unwrap();
     let written = vectorcraft_pdf::FileInfo {
@@ -515,6 +523,8 @@ fn jpeg_tiff_and_webp_exports_carry_file_info_as_xmp() {
         json!({"format": "tiff"}),
         json!({"format": "tiff", "colorModel": "cmyk"}),
         json!({"format": "webp"}),
+        json!({"format": "psd"}),
+        json!({"format": "psd", "layers": false, "colorModel": "cmyk"}),
     ] {
         let r = s.execute("document.export", &p).unwrap();
         assert_eq!(packet(&b64(&r)), Some(written.clone()), "{p}");
@@ -526,9 +536,9 @@ fn jpeg_tiff_and_webp_exports_carry_file_info_as_xmp() {
 fn an_export_without_file_info_has_no_xmp_packet() {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 100, "height": 80})).unwrap();
-    for format in ["jpg", "tiff", "webp"] {
+    for format in ["jpg", "tiff", "webp", "psd"] {
         let r = s.execute("document.export", &json!({"format": format})).unwrap();
-        assert_eq!(craft_image_codecs::decode(&b64(&r)).unwrap().meta.xmp, None, "{format}");
+        assert_eq!(xmp(&b64(&r)), None, "{format}");
     }
 }
 
@@ -544,7 +554,7 @@ fn a_saved_untitled_documents_xmp_packet_is_titled_after_its_file() {
         s.execute("document.save", &json!({"path": dir.join(file).to_str().unwrap()})).unwrap();
         for title in ["Untitled-1", "Untitled-7"] {
             s.execute("file.info", &json!({"title": title})).unwrap();
-            for format in ["jpg", "tiff", "webp"] {
+            for format in ["jpg", "tiff", "webp", "psd"] {
                 let r = s.execute("document.export", &json!({"format": format})).unwrap();
                 assert_eq!(packet(&b64(&r)), written, "{file}, {title}: {format}");
             }
@@ -552,7 +562,8 @@ fn a_saved_untitled_documents_xmp_packet_is_titled_after_its_file() {
     }
 }
 
-/// File Info too long for a JPEG's packet leaves it out with a warning; a TIFF and a WebP hold it.
+/// File Info too long for a JPEG's packet leaves it out with a warning; a TIFF, a WebP and a PSD
+/// hold it.
 #[test]
 fn file_info_too_long_for_a_jpeg_is_left_out_with_a_warning() {
     let mut s = session();
@@ -562,7 +573,7 @@ fn file_info_too_long_for_a_jpeg_is_left_out_with_a_warning() {
     let r = s.execute("document.export", &json!({"format": "jpg"})).unwrap();
     assert!(warned(&r), "{}", r["warnings"]);
     assert_eq!(packet(&b64(&r)), None);
-    for format in ["tiff", "webp"] {
+    for format in ["tiff", "webp", "psd"] {
         let r = s.execute("document.export", &json!({"format": format})).unwrap();
         assert!(!warned(&r), "{format}: {}", r["warnings"]);
         assert_eq!(packet(&b64(&r)).and_then(|f| f.description), Some(description.clone()), "{format}");

@@ -916,7 +916,6 @@ impl Session {
             alignment_guides: self.prefs.alignment_guides,
             anchor_path_labels: self.prefs.anchor_path_labels,
             measurement_labels: self.prefs.measurement_labels,
-            measure_curve_normals: self.prefs.measure_curve_normals,
             measure_curve_normal_divisions: self.prefs.measure_curve_normal_divisions,
             transform_tools_guides: self.prefs.transform_tools_guides,
             spacing_guides: self.prefs.spacing_guides,
@@ -1656,6 +1655,12 @@ impl Session {
     /// ([`vectorcraft_tools::Tool::reads_wheel`])? False with no document open.
     pub fn tool_reads_wheel(&mut self, view: ViewInfo) -> bool {
         self.with_tool_cx(view, |t, cx| t.reads_wheel(cx))
+    }
+
+    /// Does a stroke the active tool draws now take a pen's pressure, tilt, bearing, rotation or
+    /// finger wheel ([`vectorcraft_tools::Tool::reads_pen`])? False with no document open.
+    pub fn tool_reads_pen(&self) -> bool {
+        self.active.is_some() && self.tool.reads_pen()
     }
 
     /// Is the active tool waiting for work it runs on another thread ([`Tool::waiting`]), is input
