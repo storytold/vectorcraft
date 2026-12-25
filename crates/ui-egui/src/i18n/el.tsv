@@ -1425,6 +1425,186 @@ font-technology	Variable	Μεταβλητές
 	Variable Font	Μεταβλητή γραμματοσειρά
 	Font:	Γραμματοσειρά:
 	Fonts	Γραμματοσειρές
+# Fonts panel (draft translations; native review welcome).
+	Apply {style}	Εφαρμογή του στυλ {style}
+	Available to all apps	Διαθέσιμη σε όλες τις εφαρμογές
+	Cancel the download	Ακύρωση της λήψης
+	Cancel the download of {style}	Ακύρωση της λήψης του στυλ {style}
+	Couldn't save where this family should be available: {error}	Δεν ήταν δυνατή η αποθήκευση του πού θα είναι διαθέσιμη αυτή η οικογένεια: {error}
+	Left in your system's fonts folder because the copies changed: {files}	Παρέμειναν στον φάκελο γραμματοσειρών του συστήματος, επειδή τα αντίγραφα άλλαξαν: {files}
+	Couldn't copy to your system's fonts folder: {error}	Δεν ήταν δυνατή η αντιγραφή στον φάκελο γραμματοσειρών του συστήματος: {error}
+	Not copied to your system's fonts folder: {file} is in the way	Δεν αντιγράφηκε στον φάκελο γραμματοσειρών του συστήματος, επειδή υπάρχει ήδη εκεί αρχείο με το ίδιο όνομα: {file}
+	Not copied to your system's fonts folder: {file} already has the font name {name}	Δεν αντιγράφηκε στον φάκελο γραμματοσειρών του συστήματος: το αρχείο {file} έχει ήδη το όνομα γραμματοσειράς {name}
+	Couldn't download	Δεν ήταν δυνατή η λήψη
+	Couldn't install	Δεν ήταν δυνατή η εγκατάσταση
+	Couldn't remove	Δεν ήταν δυνατή η αφαίρεση
+	Couldn't update system fonts	Δεν ήταν δυνατή η ενημέρωση των γραμματοσειρών συστήματος
+	Designed by {designer}	Σχεδίαση: {designer}
+	Downloading	Λήψη
+	Install All	Εγκατάσταση όλων
+	Install for All Apps	Εγκατάσταση για όλες τις εφαρμογές
+	More Install All options	Εγκατάσταση όλων: περισσότερες επιλογές
+	Install for Craft Apps Only	Εγκατάσταση μόνο για εφαρμογές Craft
+	Install {style}	Εγκατάσταση του στυλ {style}
+	Installed on this system	Εγκατεστημένη σε αυτό το σύστημα
+	Installing	Εγκατάσταση
+	Keep in Craft apps only	Διατήρηση μόνο στις εφαρμογές Craft
+	Kept in Craft apps only	Διατηρείται μόνο στις εφαρμογές Craft
+	Languages · {n}	Γλώσσες · {n}
+	{list} and {n} more	{list} και {n} ακόμη
+	License	Άδεια χρήσης
+	License text	Κείμενο άδειας χρήσης
+	Loading…	Φόρτωση…
+	Make available to all apps	Διάθεση σε όλες τις εφαρμογές
+	No styles	Δεν υπάρχουν στυλ
+	Not curated	Δεν έχει αξιολογηθεί
+	This family comes from a source you added ({url}). Craft doesn't review its fonts or their licenses.	Αυτή η οικογένεια προέρχεται από μια πηγή που προσθέσατε ({url}). Το Craft δεν αξιολογεί τις γραμματοσειρές της ούτε τις άδειες χρήσης τους.
+	Select a font to see its styles.	Επιλέξτε μια γραμματοσειρά για να δείτε τα στυλ της.
+	Notice	Νομική σημείωση
+	Only in Craft apps: {reason}	Μόνο στις εφαρμογές Craft: {reason}
+	Preview downloads this font ({size}) for this session without installing it.	Η Προεπισκόπηση κατεβάζει αυτή τη γραμματοσειρά ({size}) για αυτή την περίοδο λειτουργίας, χωρίς να την εγκαθιστά.
+	{what} {percent}	{what} {percent}
+	{what}…	{what}…
+	Remove All	Αφαίρεση όλων
+	Remove {style}	Αφαίρεση του στυλ {style}
+	Removing	Αφαίρεση
+	Retry	Επανάληψη
+	Show License Text	Εμφάνιση κειμένου άδειας χρήσης
+	Show Notice	Εμφάνιση νομικής σημείωσης
+@plural	{n} style|{n} styles	{n} στυλ|{n} στυλ
+	{styles}, {size}	{styles}, {size}
+@plural	{n} style installed|{n} styles installed	{n} στυλ εγκατεστημένο|{n} στυλ εγκατεστημένα
+	Some styles haven't been copied to your system's fonts folder yet	Ορισμένα στυλ δεν έχουν αντιγραφεί ακόμη στον φάκελο γραμματοσειρών του συστήματος
+	System fonts are removed with your system's own font tools.	Οι γραμματοσειρές συστήματος αφαιρούνται με τα εργαλεία γραμματοσειρών του ίδιου του συστήματος.
+	Remove it with your system's font tools	Αφαιρέστε την με τα εργαλεία γραμματοσειρών του συστήματος
+	Updating system fonts	Ενημέρωση γραμματοσειρών συστήματος
+	Upstream: {url}	Αρχικό έργο: {url}
+	Couldn't remove copies from your system's fonts folder: {error}	Δεν ήταν δυνατή η αφαίρεση των αντιγράφων από τον φάκελο γραμματοσειρών του συστήματος: {error}
+	Preview of {family} unavailable	Η προεπισκόπηση της {family} δεν είναι διαθέσιμη
+	Unavailable	Μη διαθέσιμη
+	Add a source	Προσθήκη πηγής
+	A source you add isn't reviewed: add only indexes you trust. Every font is still checked against its index before it is used.	Οι πηγές που προσθέτετε δεν αξιολογούνται: προσθέστε μόνο ευρετήρια που εμπιστεύεστε. Κάθε γραμματοσειρά εξακολουθεί να ελέγχεται με βάση το ευρετήριό της πριν χρησιμοποιηθεί.
+	Added. It downloads once downloads are allowed.	Προστέθηκε. Η λήψη της θα γίνει μόλις επιτραπούν οι λήψεις.
+	Allow downloads to update	Επιτρέψτε τις λήψεις για ενημέρωση
+	Changed since added	Άλλαξε μετά την προσθήκη
+	The index at this address isn't the one first downloaded from it. Check the source before installing from it.	Το ευρετήριο σε αυτή τη διεύθυνση δεν είναι εκείνο που λήφθηκε αρχικά από αυτήν. Ελέγξτε την πηγή πριν κάνετε εγκατάσταση από αυτήν.
+	The source couldn't be added: {error}	Δεν ήταν δυνατή η προσθήκη της πηγής: {error}
+	The source couldn't be removed: {error}	Δεν ήταν δυνατή η αφαίρεση της πηγής: {error}
+	Downloading the sources…	Λήψη των πηγών…
+@plural	{n} family|{n} families	{n} οικογένεια|{n} οικογένειες
+	Index address	Διεύθυνση ευρετηρίου
+	Font list from {date}	Λίστα γραμματοσειρών με ημερομηνία {date}
+	Remove {source}	Αφαίρεση της πηγής {source}
+	Font sources	Πηγές γραμματοσειρών
+	Update sources	Ενημέρωση πηγών
+	All categories	Όλες οι κατηγορίες
+	All sources	Όλες οι πηγές
+	Allow Downloads	Να επιτρέπονται οι λήψεις
+	Allow font downloads	Να επιτρέπονται οι λήψεις γραμματοσειρών
+	Alphabet	Αλφάβητο
+	Answer the question about downloads first.	Απαντήστε πρώτα στην ερώτηση για τις λήψεις.
+	Any language	Οποιαδήποτε γλώσσα
+	Any script	Οποιοδήποτε σύστημα γραφής
+	Apply {family}	Εφαρμογή της {family}
+	Cancel the download of {family}	Ακύρωση της λήψης της {family}
+	Families	Οικογένειες γραμματοσειρών
+	Clear Filters	Εκκαθάριση φίλτρων
+	Clear Search	Εκκαθάριση αναζήτησης
+	Keep fonts in Craft apps only	Διατήρηση γραμματοσειρών μόνο στις εφαρμογές Craft
+	Off: Install also copies fonts to your system's fonts folder, for all apps. Fonts already installed keep their own setting.	Όταν είναι ανενεργό, η Εγκατάσταση αντιγράφει τις γραμματοσειρές και στον φάκελο γραμματοσειρών του συστήματος, για όλες τις εφαρμογές. Οι ήδη εγκατεστημένες γραμματοσειρές διατηρούν τη δική τους ρύθμιση.
+	From each font's source, only when you install or preview a font.	Από την πηγή κάθε γραμματοσειράς, και μόνο όταν εγκαθιστάτε μια γραμματοσειρά ή βλέπετε την προεπισκόπησή της.
+	Downloads are off	Οι λήψεις είναι ανενεργές
+	Fonts that aren't installed show a sample once you preview them. Nothing is downloaded until you allow it.	Οι γραμματοσειρές που δεν είναι εγκατεστημένες εμφανίζουν δείγμα αφού δείτε την προεπισκόπησή τους. Δεν γίνεται καμία λήψη μέχρι να την επιτρέψετε.
+	{what}: {error}	{what}: {error}
+	Filters are narrowing the list. Clear them to search every font.	Τα φίλτρα περιορίζουν τη λίστα. Καταργήστε τα για αναζήτηση σε όλες τις γραμματοσειρές.
+@plural	Filters: {n} on|Filters: {n} on	Φίλτρα: {n} ενεργό|Φίλτρα: {n} ενεργά
+	Hide installed fonts	Απόκρυψη εγκατεστημένων γραμματοσειρών
+	The font indexes can't be read: {error}	Δεν είναι δυνατή η ανάγνωση των ευρετηρίων γραμματοσειρών: {error}
+	Install {family}	Εγκατάσταση της {family}
+	Fonts you install from Browse go here, for every Craft app.	Οι γραμματοσειρές που εγκαθιστάτε από την Περιήγηση εμφανίζονται εδώ, για όλες τις εφαρμογές Craft.
+	Installed from {source}	Εγκατεστημένη από {source}
+	The {source} family of this name is installed. Install offers to replace it.	Η οικογένεια με αυτό το όνομα είναι εγκατεστημένη από την πηγή {source}. Η Εγκατάσταση προτείνει την αντικατάστασή της.
+	Every Craft app uses the fonts in the font store. System fonts are added and removed with your system's own font tools.	Όλες οι εφαρμογές Craft χρησιμοποιούν τις γραμματοσειρές της αποθήκης γραμματοσειρών. Οι γραμματοσειρές συστήματος προστίθενται και αφαιρούνται με τα εργαλεία γραμματοσειρών του ίδιου του συστήματος.
+	Nothing is installed until you allow downloads.	Δεν γίνεται καμία εγκατάσταση μέχρι να επιτρέψετε τις λήψεις.
+	Can't open the font list	Δεν είναι δυνατό το άνοιγμα της λίστας γραμματοσειρών
+	The list on this computer is damaged. Your installed fonts still work.	Η λίστα σε αυτόν τον υπολογιστή έχει υποστεί φθορά. Οι εγκατεστημένες γραμματοσειρές σας εξακολουθούν να λειτουργούν.
+	A newer font list couldn't be used in full, so the list in use stays.	Δεν ήταν δυνατή η πλήρης χρήση μιας νεότερης λίστας γραμματοσειρών, οπότε παραμένει η τρέχουσα λίστα.
+	A newer font list needs an app update.	Μια νεότερη λίστα γραμματοσειρών απαιτεί ενημέρωση της εφαρμογής.
+	A newer font list failed its check, so it wasn't used.	Μια νεότερη λίστα γραμματοσειρών δεν πέρασε τον έλεγχο, οπότε δεν χρησιμοποιήθηκε.
+	The font list offered is older than the one in use, so it wasn't used.	Η λίστα γραμματοσειρών που προσφέρθηκε είναι παλαιότερη από την τρέχουσα, οπότε δεν χρησιμοποιήθηκε.
+	Couldn't check for a newer font list. Showing the built-in list.	Δεν ήταν δυνατός ο έλεγχος για νεότερη λίστα γραμματοσειρών. Εμφανίζεται η ενσωματωμένη λίστα.
+	Couldn't check for a newer font list. Showing the list from {date}.	Δεν ήταν δυνατός ο έλεγχος για νεότερη λίστα γραμματοσειρών. Εμφανίζεται η λίστα με ημερομηνία {date}.
+	Loading fonts…	Φόρτωση γραμματοσειρών…
+	Looking for installed fonts…	Αναζήτηση εγκατεστημένων γραμματοσειρών…
+	More options for {family}	Περισσότερες επιλογές για {family}
+	{shown} of {total} families	Οικογένειες: {shown} από {total}
+	No installed fonts match	Δεν βρέθηκαν εγκατεστημένες γραμματοσειρές που να ταιριάζουν
+	No fonts match	Δεν βρέθηκαν γραμματοσειρές που να ταιριάζουν
+	No fonts match “{text}”	Δεν βρέθηκαν γραμματοσειρές που να ταιριάζουν με «{text}»
+	This family comes from a source you added. Craft doesn't review it.	Αυτή η οικογένεια προέρχεται από μια πηγή που προσθέσατε. Το Craft δεν την αξιολογεί.
+	You're offline	Είστε εκτός σύνδεσης
+	Samples load when you reconnect.	Τα δείγματα θα φορτωθούν όταν συνδεθείτε ξανά.
+	Font previews are unavailable	Οι προεπισκοπήσεις γραμματοσειρών δεν είναι διαθέσιμες
+	Can't reach the preview server {server}: {error}. Check the address in Settings → Advanced.	Δεν είναι δυνατή η σύνδεση με τον διακομιστή προεπισκόπησης {server}: {error}. Ελέγξτε τη διεύθυνση στις Ρυθμίσεις → Για προχωρημένους.
+	{what} {percent} %	{what} {percent}%
+	{what}, {percent}% of {size}	{what}, {percent}% από {size}
+	Remove…	Αφαίρεση…
+	Try {family} again	Επανάληψη για {family}
+	Same name installed	Εγκατεστημένη με το ίδιο όνομα
+	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	Μια γραμματοσειρά εγκατεστημένη εκτός της αποθήκης γραμματοσειρών έχει αυτό το όνομα. Για να εγκαταστήσετε αυτήν εδώ, αφαιρέστε εκείνη με τα εργαλεία γραμματοσειρών του συστήματος.
+	Sample Text	Δείγμα κειμένου
+@id	fontsBrowse.script	Σύστημα γραφής
+	Browse	Περιήγηση
+	Category	Κατηγορία
+	Install	Εγκατάσταση
+	Installed	Εγκατεστημένη
+@id	fontsBrowse.tabInstalled	Εγκατεστημένες
+	Sample	Δείγμα
+@id	fontsPanel.display	Για τίτλους
+@id	fontPicker.scriptFilter	Σύστημα γραφής
+@id	fontPicker.classScript	Καλλιγραφικές
+	Source	Πηγή
+	Search fonts	Αναζήτηση γραμματοσειρών
+	Search installed fonts	Αναζήτηση εγκατεστημένων γραμματοσειρών
+	Selected text	Επιλεγμένο κείμενο
+	Sentence	Πρόταση
+	Show Details	Εμφάνιση λεπτομερειών
+	Show Installed	Εμφάνιση εγκατεστημένων
+	{source}: {error}	{source}: {error}
+@plural	{n} font source couldn't be loaded|{n} font sources couldn't be loaded	Δεν ήταν δυνατή η φόρτωση {n} πηγής γραμματοσειρών|Δεν ήταν δυνατή η φόρτωση {n} πηγών γραμματοσειρών
+	Try Again	Επανάληψη
+	Try another name.	Δοκιμάστε άλλο όνομα.
+	Your text	Το κείμενό σας
+	{family} is {size} from {source}. Your answer applies to every ArtCraft app.	Η {family} έχει μέγεθος {size} και προέρχεται από την πηγή {source}. Η απάντησή σας ισχύει για όλες τις εφαρμογές ArtCraft.
+	{family} is {size} from {host}, the server of {source}, a source you added. Your answer applies to every ArtCraft app.	Η {family} έχει μέγεθος {size} και προέρχεται από τον διακομιστή {host} της πηγής {source}, την οποία προσθέσατε εσείς. Η απάντησή σας ισχύει για όλες τις εφαρμογές ArtCraft.
+	Allow font downloads?	Να επιτρέπονται οι λήψεις γραμματοσειρών;
+	Downloads stay allowed until you turn them off.	Οι λήψεις επιτρέπονται μέχρι να τις απενεργοποιήσετε.
+	Craft Font Manager downloads {family} ({size}) from {source}, and checks every file before using it.	Το Craft Font Manager κατεβάζει την {family} ({size}) από την πηγή {source} και ελέγχει κάθε αρχείο πριν το χρησιμοποιήσει.
+	Craft Font Manager downloads {family} ({size}) from {host}, the server of {source}, a source you added, and checks every file before using it.	Το Craft Font Manager κατεβάζει την {family} ({size}) από τον διακομιστή {host} της πηγής {source}, την οποία προσθέσατε εσείς, και ελέγχει κάθε αρχείο πριν το χρησιμοποιήσει.
+	Download from {source}?	Λήψη από {source};
+	The Craft apps only setting couldn't be applied: {error}	Δεν ήταν δυνατή η εφαρμογή της ρύθμισης «μόνο στις εφαρμογές Craft»: {error}
+	Download canceled.	Η λήψη ακυρώθηκε.
+	{family} is installed.	Η {family} εγκαταστάθηκε.
+	Font store	Αποθήκη γραμματοσειρών
+	Handwriting	Χειρόγραφες
+	Monospace	Σταθερού πλάτους
+	There are no font files to remove.	Δεν υπάρχουν αρχεία γραμματοσειρών για αφαίρεση.
+	Not Now	Όχι τώρα
+	Only you can make this change, with your own click or key press. An automation client can't.	Μόνο εσείς μπορείτε να κάνετε αυτή την αλλαγή, με δικό σας κλικ ή πάτημα πλήκτρου. Ένα πρόγραμμα αυτοματισμού δεν μπορεί.
+	{family} couldn't be removed: {error}	Δεν ήταν δυνατή η αφαίρεση της {family}: {error}
+	Craft apps stop using this font. Documents that use it show another font in its place.	Οι εφαρμογές Craft θα σταματήσουν να χρησιμοποιούν αυτή τη γραμματοσειρά. Τα έγγραφα που τη χρησιμοποιούν θα εμφανίζουν άλλη γραμματοσειρά στη θέση της.
+	Remove {family}?	Αφαίρεση της {family};
+	{family} is already installed from {installed}. Replace it with the {source} version?	Η {family} είναι ήδη εγκατεστημένη από την πηγή {installed}. Αντικατάσταση με την έκδοση της πηγής {source};
+	Replace {family}?	Αντικατάσταση της {family};
+	{family} from {installed} is being installed. When that is done, you can replace it with the {source} version.	Γίνεται εγκατάσταση της {family} από την πηγή {installed}. Όταν ολοκληρωθεί, μπορείτε να την αντικαταστήσετε με την έκδοση της πηγής {source}.
+	A font from {installed} is being removed. Try again when that finishes.	Αφαιρείται μια γραμματοσειρά που είχε εγκατασταθεί από την πηγή {installed}. Δοκιμάστε ξανά όταν ολοκληρωθεί.
+	A font installed outside the font store already has the name of {family} or of one of its styles, and the font store can't replace it. To install the {source} version, first remove that font with your system's font tools.	Μια γραμματοσειρά εγκατεστημένη εκτός της αποθήκης γραμματοσειρών έχει ήδη το όνομα της {family} ή ενός από τα στυλ της, και η αποθήκη γραμματοσειρών δεν μπορεί να την αντικαταστήσει. Για να εγκαταστήσετε την έκδοση της πηγής {source}, αφαιρέστε πρώτα εκείνη τη γραμματοσειρά με τα εργαλεία γραμματοσειρών του συστήματος.
+	{family} can't be installed	Δεν είναι δυνατή η εγκατάσταση της {family}
+	Sans serif	Χωρίς πατούρες
+	Serif	Με πατούρες
+	The download setting couldn't be saved: {error}	Δεν ήταν δυνατή η αποθήκευση της ρύθμισης λήψεων: {error}
+	The fonts for {families} couldn't be updated in your system's fonts folder. Open a family to see why.	Δεν ήταν δυνατή η ενημέρωση των γραμματοσειρών για {families} στον φάκελο γραμματοσειρών του συστήματος. Ανοίξτε μια οικογένεια για να δείτε τον λόγο.
+	Your system's fonts folder couldn't be updated: {error}	Δεν ήταν δυνατή η ενημέρωση του φακέλου γραμματοσειρών του συστήματος: {error}
 	Fonts in Document	Γραμματοσειρές στο έγγραφο
 	Fonts in Document: {count}	Γραμματοσειρές στο έγγραφο: {count}
 	Fonts whose licence doesn't allow embedding are not copied.	Δεν αντιγράφονται γραμματοσειρές των οποίων η άδεια δεν επιτρέπει ενσωμάτωση.
@@ -3286,8 +3466,8 @@ theme	Appearance	Εμφάνιση
 	Click to edit the mask; Alt-click to view only the mask; Shift-click to disable or enable it	Κλικ για επεξεργασία μάσκας, Alt-κλικ για προβολή μόνο της μάσκας, Shift-κλικ για απενεργοποίηση ή ενεργοποίηση
 	Click to place each file at 100%, or drag to size it; arrow keys switch files, Esc skips one.	Κάντε κλικ για τοποθέτηση κάθε αρχείου στο 100% ή σύρετε για αλλαγή μεγέθους· τα βέλη αλλάζουν αρχείο, το Esc παραλείπει ένα.
 	Click to zoom in, Alt-click to zoom out, drag to pan, double-click to fit	Κλικ για μεγέθυνση, Alt-κλικ για σμίκρυνση, σύρσιμο για μετατόπιση και διπλό κλικ για προσαρμογή
-	CMYK colours print with their own values; off, they go through the colour settings too.	Τα χρώματα CMYK εκτυπώνονται με τις τιμές τους· όταν απενεργοποιηθεί, περνούν και αυτά από τις ρυθμίσεις χρώματος.
-	Composite colours are converted to it; separations separate with it when it is a CMYK profile.	Τα σύνθετα χρώματα μετατρέπονται σε αυτό· οι διαχωρισμοί χρωμάτων το χρησιμοποιούν όταν πρόκειται για προφίλ CMYK.
+	CMYK colors print with their own values; off, they go through the color settings too.	Τα χρώματα CMYK εκτυπώνονται με τις τιμές τους· όταν απενεργοποιηθεί, περνούν και αυτά από τις ρυθμίσεις χρώματος.
+	Composite colors are converted to it; separations separate with it when it is a CMYK profile.	Τα σύνθετα χρώματα μετατρέπονται σε αυτό· οι διαχωρισμοί χρωμάτων το χρησιμοποιούν όταν πρόκειται για προφίλ CMYK.
 	Display Bitmaps as Anti-aliased Images in Pixel Preview	Εμφάνιση bitmap με εξομαλυμένες ακμές στην προεπισκόπηση εικονοστοιχείων
 	Drag art here, or select it and click +. Hold Alt for one asset of several objects.	Σύρετε ένα σχέδιο εδώ ή επιλέξτε το και πατήστε +. Κρατήστε το Alt για ένα στοιχείο από πολλά αντικείμενα.
 	Dutch	Ολλανδικά
@@ -3297,7 +3477,7 @@ theme	Appearance	Εμφάνιση
 	French	Γαλλικά
 	Generate CSS: the whole document's CSS while nothing is selected	Δημιουργία CSS: το CSS ολόκληρου του εγγράφου όταν δεν υπάρχει επιλογή
 	German	Γερμανικά
-	How colours outside the press's gamut are separated.	Πώς διαχωρίζονται τα χρώματα εκτός της χρωματικής γκάμας του τυπογραφικού πιεστηρίου.
+	How colors outside the press's gamut are separated.	Πώς διαχωρίζονται τα χρώματα εκτός της χρωματικής γκάμας του τυπογραφικού πιεστηρίου.
 	Italian	Ιταλικά
 	Japanese	Ιαπωνικά
 	Join the ArtCraft community on Discord (discord.gg/artcraft)	Γίνετε μέλος της κοινότητας ArtCraft στο Discord (discord.gg/artcraft)

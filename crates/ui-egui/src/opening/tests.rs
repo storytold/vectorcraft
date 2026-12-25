@@ -815,6 +815,142 @@ fn a_file_asked_for_again_while_it_is_read_opens_once() {
     assert_eq!(app.session.documents().len(), 1);
 }
 
+/// The steps the open documents have to undo.
+fn undo_steps(app: &VectorcraftApp) -> Vec<usize> {
+    app.session.documents().iter().map(|d| d.history.undo.len()).collect()
+}
+
+/// The file picked for File › New from Template… is read off the UI thread, with the progress window,
+/// and then opens untitled, off the recent files and with nothing to undo. Until then, and when Cancel
+/// drops it, the open documents stay as they were. File › Open of the same file opens it meanwhile as
+/// a document of its own. A path that a caller gives opens before the reply.
+#[test]
+fn a_picked_template_is_read_off_the_ui_thread_and_opens_untitled() {
+    const PATH: &str = "/art/Card.vectorcraft";
+    with_threads(|| {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+        app.now_override = Some(0.0);
+        let card = bytes("Card");
+        app.services.read = Some(Box::new(move |_: &str| Ok(card.clone())));
+        app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
+        let (uid, before) = (app.session.doc().unwrap().uid, undo_steps(&app));
+        let picker = crate::tests::picks::scripted(&mut app);
+        let ctx = app.ui_ctx.clone().unwrap();
+        let pick = |app: &mut VectorcraftApp| {
+            crate::tests::picks::asks(app, "file.newFromTemplate");
+            picker.answer(&[PATH]);
+            crate::tests::picks::poll(app, &ctx);
+        };
+
+        pick(&mut app);
+        assert_eq!(app.opening.pending.len(), 1, "the template is read on a job");
+        assert_eq!(app.ui.status, "Opening Card.vectorcraft…");
+        assert_eq!(shown(&mut app).unwrap().title, "Opening Card.vectorcraft…");
+        assert_eq!(undo_steps(&app), before, "nothing opens until it is read");
+        wait_read(&mut app);
+        assert_eq!(app.run("file.cancelOpen", json!({})).unwrap()["cancelled"], 1);
+        poll(&mut app);
+        assert_eq!((app.session.doc().unwrap().uid, undo_steps(&app)), (uid, before.clone()), "Cancel opens nothing");
+
+        pick(&mut app);
+        open_ready(&mut app);
+        let made = app.session.doc().unwrap();
+        assert!(made.path.is_none() && made.title().starts_with("Untitled-"), "{}", made.title());
+        assert_eq!(made.doc.artboards[0].rect.width(), 120.0);
+        assert_eq!(undo_steps(&app), [before[0], 0]);
+        assert!(app.ui.recent_files.is_empty(), "{:?}", app.ui.recent_files);
+
+        pick(&mut app);
+        crate::io::open_file(&mut app, PATH, true).unwrap();
+        assert_eq!(app.opening.pending.len(), 2, "the file opens as itself too");
+        open_ready(&mut app);
+        let paths: Vec<Option<&str>> = app.session.documents().iter().map(|d| d.path.as_deref()).collect();
+        assert_eq!(paths, [None, None, None, Some(PATH)]);
+        assert_eq!(app.ui.recent_files, [PATH]);
+
+        app.run("file.newFromTemplate", json!({"path": PATH})).unwrap();
+        assert!(app.opening.pending.is_empty(), "a given path does not wait");
+        assert_eq!(app.session.documents().len(), 5);
+    });
+}
+
+/// An image file read before Color Settings change, opened or made a new document from, is taken in
+/// again off the UI thread, once for each change made meanwhile, and then opens as at once with the
+/// settings in force. Cancel meanwhile opens nothing and leaves the open document as it was.
+#[test]
+fn an_image_read_before_color_settings_change_is_converted_again_off_the_ui_thread() {
+    if !crate::testing::in_own_process("opening::tests::an_image_read_before_color_settings_change_is_converted_again_off_the_ui_thread") {
+        return;
+    }
+    const PATH: &str = "/art/Wide.png";
+    let png = crate::placing::tests::wide_gamut_png();
+    let images = |app: &VectorcraftApp| -> Vec<Vec<u8>> { app.session.doc().unwrap().doc.images.values().map(|i| i.bytes.to_vec()).collect() };
+    with_threads(|| {
+        for template in [false, true] {
+            let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+            app.run("edit.colorSettings", json!({"rgb": vectorcraft_color::cms::SRGB, "rgbPolicy": "convert"})).unwrap();
+            app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+            app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
+            let (uid, before) = (app.session.doc().unwrap().uid, undo_steps(&app));
+            let read = |app: &mut VectorcraftApp| if template { start_template(app, PATH, png.clone()) } else { start(app, PATH, png.clone()) };
+
+            read(&mut app);
+            for policy in ["off", "convert", "preserveEmbedded"] {
+                wait_read(&mut app);
+                app.run("edit.colorSettings", json!({"rgbPolicy": policy})).unwrap();
+                poll(&mut app);
+                assert_eq!(app.opening.pending.len(), 1, "{policy}, template: {template}: read again on a job");
+                assert_eq!(app.ui.status, "Opening Wide.png…");
+                assert_eq!((app.session.doc().unwrap().uid, undo_steps(&app)), (uid, before.clone()), "{policy}: nothing opens yet");
+            }
+            assert_eq!(app.run("file.cancelOpen", json!({})).unwrap()["cancelled"], 1);
+            poll(&mut app);
+            assert!(app.opening.pending.is_empty());
+            assert_eq!((app.session.doc().unwrap().uid, undo_steps(&app)), (uid, before.clone()), "Cancel opens nothing");
+
+            // Read as the file has it, then converted: its bytes tell which settings it opened with.
+            read(&mut app);
+            wait_read(&mut app);
+            app.run("edit.colorSettings", json!({"rgbPolicy": "convert"})).unwrap();
+            open_ready(&mut app);
+            assert_eq!(app.opening.pending.len(), 1);
+            open_ready(&mut app);
+            assert!(app.opening.pending.is_empty(), "settings that stay leave nothing to do again");
+            let mut at_once = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+            at_once.run("edit.colorSettings", json!({"rgbPolicy": "convert"})).unwrap();
+            crate::io::open_document(&mut at_once, "Wide.png", &png, None, &Value::Null).unwrap();
+            assert!(images(&app) == images(&at_once), "template: {template}: converted as at once");
+            assert!(images(&app)[0] != png, "converted");
+            assert_eq!(undo_steps(&app), [before[0], 0]);
+            assert_eq!(app.session.doc().unwrap().title().starts_with("Untitled-"), template);
+            assert_eq!(app.ui.recent_files.is_empty(), template, "a template stays off the recent files");
+        }
+    });
+}
+
+/// A file sent back to a job opens in the frame after, also when the job ends before the frame that
+/// sent it does, as each job here does.
+#[test]
+fn a_read_sent_back_to_a_job_waits_for_the_next_frame() {
+    if !crate::testing::in_own_process("opening::tests::a_read_sent_back_to_a_job_waits_for_the_next_frame") {
+        return;
+    }
+    with_threads(|| {
+        let mut app = VectorcraftApp::new(Session::new(), Services::default());
+        crate::tests::background::with_jobs(&mut app, Arc::new(craft::host::InlineJobs));
+        app.run("edit.colorSettings", json!({"rgb": vectorcraft_color::cms::SRGB, "rgbPolicy": "convert"})).unwrap();
+        start(&mut app, "/art/Wide.png", crate::placing::tests::wide_gamut_png());
+        app.run("edit.colorSettings", json!({"rgbPolicy": "off"})).unwrap();
+        poll(&mut app);
+        assert_eq!(app.opening.pending.len(), 1, "converted again, and listed until the next frame");
+        assert!(app.session.documents().is_empty());
+        poll(&mut app);
+        assert!(app.opening.pending.is_empty());
+        assert_eq!(app.session.documents().len(), 1);
+    });
+}
+
 /// A PDF read off the UI thread takes the Import PDF Text As preference: with Outlines its text opens as
 /// outlines, with Editable as type.
 #[test]

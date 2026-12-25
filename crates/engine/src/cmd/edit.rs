@@ -2066,7 +2066,11 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
     let placements: Vec<Affine> = match (mode, boards) {
         (_, Some((_, dv))) => vec![Affine::translate(dv)],
         (PasteMode::Offset | PasteMode::Library | PasteMode::Drag, None) => vec![match point_param(p, "center") {
-            Some(c) => clip.bounds().map_or(Affine::IDENTITY, |b| Affine::translate(c - b.center())),
+            Some(c) => {
+                // A graphic is centered by the art that shows, which its size and thumbnail measure.
+                let shown = if mode == PasteMode::Library { clip.shown_bounds() } else { None };
+                shown.or_else(|| clip.bounds()).map_or(Affine::IDENTITY, |b| Affine::translate(c - b.center()))
+            }
             None => Affine::translate((number_or(p, "dx", off, mode.label())?, number_or(p, "dy", off, mode.label())?)),
         }],
         (PasteMode::AllArtboards, None) => {
@@ -2126,10 +2130,11 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
                 d.carry_set_densities(n, &c, &clip.set_densities);
                 imported.apply(&mut c, d);
                 let marks = board_ids.iter().any(|(from, to)| super::addons::retag_screen_marks(&mut c, *from, *to));
-                let sc = vectorcraft_doc::Scaling { patterns: mode == PasteMode::Drag, ..Default::default() };
+                let sc = vectorcraft_doc::Scaling { patterns: mode == PasteMode::Drag || clip.foreign, ..Default::default() };
                 if xf != Affine::IDENTITY {
                     // A cross-document drag carries the graphic's appearance with it,
                     // including the pattern phase, independently of transform-tool settings.
+                    // So does art read from another app's data.
                     c.transform(xf, sc);
                 }
                 let layer = match remembered.get(k) {
@@ -2207,6 +2212,7 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
             d.text_threads
                 .extend(clip.text_threads.iter().filter_map(|thread| thread.iter().map(|id| frames.get(id).copied()).collect::<Option<Vec<_>>>()));
         }
+        super::intertwine::check_placed(d, &new_ids, mode.label())?;
         for id in &new_ids {
             super::object::keep_compound_aligned(d, *id, vectorcraft_doc::Scaling::default());
         }
@@ -2260,7 +2266,7 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
 }
 
 /// Pair source and pasted area text frames before placement changes their parent.
-fn pasted_frame_ids(source: &Node, pasted: &Node, frames: &mut HashMap<NodeId, NodeId>) {
+pub(super) fn pasted_frame_ids(source: &Node, pasted: &Node, frames: &mut HashMap<NodeId, NodeId>) {
     if matches!(source.kind, NodeKind::Text(_)) && matches!(pasted.kind, NodeKind::Text(_)) {
         frames.insert(source.id, pasted.id);
     }

@@ -12,14 +12,15 @@ use crate::stroke::without_lobe_fallback;
 /// How deep symbols and pattern tiles are followed into one another, as deep as exporters write them.
 const MAX_NEST: u32 = 8;
 /// The objects that [`art_draws`] and [`crate::raster_effects_draw`] may look at in one export, with
-/// the objects and anchors of the brush pieces made for them and of the art those are made of. Art
-/// past them counts as drawing.
+/// the objects, anchors and bytes of type of the brush pieces made for them, and the objects and
+/// anchors of the art those are made of. Art past them counts as drawing.
 pub const MAX_LOOKED_AT: usize = 100_000;
 
 /// The art of a stroke's brush: the pieces it draws along a path, or without a path the art they are
 /// made of. `None` for a stroke that draws with its own paint: one without a brush, with a brush
-/// that has no art of its own, or with one that the document lacks. The objects and anchors of the
-/// pieces come off the count given with the stroke, and no more pieces are made once it is 0.
+/// that has no art of its own, or with one that the document lacks. The objects, anchors and bytes of
+/// type of the pieces come off the count given with the stroke, and no more pieces are made once it
+/// is 0.
 pub type BrushArt<'a> = &'a mut dyn FnMut(Option<&BezPath>, &StrokeLayer, &mut usize) -> Option<Vec<Node>>;
 
 /// Does `n` draw anything in `doc`? Hidden art, guides, fills and strokes without a paint, gradients
@@ -56,6 +57,8 @@ struct Drawn<'a> {
     brush_art: BrushArt<'a>,
     /// Symbols and pattern tiles being looked at inside one another.
     nest: u32,
+    /// Pattern tiles being looked at inside one another.
+    pattern_depth: u32,
     /// Objects left to look at.
     left: &'a mut usize,
     /// Inside a pattern's tile or a live object, which draws its art in other places and sizes (a
@@ -68,7 +71,7 @@ struct Drawn<'a> {
 
 impl<'a> Drawn<'a> {
     fn new(doc: &'a Document, clear_counts: bool, left: &'a mut usize, brush_art: BrushArt<'a>) -> Self {
-        Self { doc, clear_counts, brush_art, nest: 0, left, in_copies: false, in_brush: false }
+        Self { doc, clear_counts, brush_art, nest: 0, pattern_depth: 0, left, in_copies: false, in_brush: false }
     }
 
     /// Take `count` objects off those left to look at; `false` when there are fewer.
@@ -242,11 +245,21 @@ impl<'a> Drawn<'a> {
         }
         match item.paint() {
             Paint::Gradient(g) => g.gradient.stops.is_empty() || gradient_has_positive_opacity(g),
-            Paint::Pattern { pattern, .. } => {
+            Paint::Pattern { pattern, xf } => {
                 let doc = self.doc;
                 doc.pattern(pattern).is_none_or(|def| {
+                    if !xf.inverse().is_finite() {
+                        return false;
+                    }
+                    if def.nests_too_deep(*xf, self.pattern_depth) {
+                        // A brush without art of its own can't be told from one the document lacks:
+                        // both count as brushes, whose strokes draw.
+                        return !self.take(def.stand_in_work()) || def.stand_in_draws(&|st| st.brush.is_some());
+                    }
                     let outer = std::mem::replace(&mut self.in_copies, true);
+                    self.pattern_depth += 1;
                     let draws = self.nested(|d| def.art.iter().any(|a| d.node(a, true)));
+                    self.pattern_depth -= 1;
                     self.in_copies = outer;
                     draws
                 })

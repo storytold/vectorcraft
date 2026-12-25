@@ -18,7 +18,7 @@ use vectorcraft_color::css;
 use vectorcraft_color::harmony::{self, Guide, GuideOptions, Harmony};
 use vectorcraft_color::wcag::{self, Category};
 use vectorcraft_color::{BlendMode, Color, Paint, hsb_to_rgb, keep_model, swatch};
-use vectorcraft_doc::cmyk::{extra_samples_tiff_inks, tiff_icc_profile};
+use vectorcraft_doc::cmyk::{TooLarge, extra_samples_tiff_inks, tiff_icc_profile};
 use vectorcraft_doc::color_mask::ColorMask;
 use vectorcraft_doc::live::lerp_color;
 use vectorcraft_doc::pattern::PatternDef;
@@ -61,7 +61,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Convert to CMYK",
             ["Edit", "Edit Colors"],
             None,
-            "{fill?, stroke?, includeImages?, includePatterns?, ids?} (as edit.colors.invert; an RGB image with transparent pixels, or with pixels a Color Mask hides, can't be stored as CMYK, stays as it is and is counted in the warning) → {changed, notChanged, warning?: set when notChanged counts any object or an image stayed as it is, warningDetails? (with images that stayed: the same warnings as separate strings)}",
+            "{fill?, stroke?, includeImages?, includePatterns?, ids?} (as edit.colors.invert) store each color as a CMYK color: an RGB color takes the inks file.documentColorMode gives it, through the document's CMYK profile, or the working CMYK space, with the rendering intent of the color settings, so an RGB black takes the inks of that space; a CMYK color keeps its inks, a Lab color is separated the same way and a gray becomes black ink alone (file.documentColorMode leaves Lab and gray colors as they are); pixels are read from a table of the same separations, so theirs can differ slightly (an RGB image with transparent pixels, or with pixels a Color Mask hides, can't be stored as CMYK, stays as it is and is counted in the warning) → {changed, notChanged, warning?: set when notChanged counts any object or an image stayed as it is, warningDetails? (with images that stayed: the same warnings as separate strings)}",
             has_selection,
             |s, p| recolor_to_cmyk(s, p, "edit.colors.toCMYK", "Convert to CMYK", &to_cmyk)
         ),
@@ -106,7 +106,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Adjust Color Balance…",
             ["Edit", "Edit Colors"],
             None,
-            "{mode?: \"rgb\"|\"cmyk\"|\"gray\"|\"global\" (default: from the channels given), r?, g?, b? | c?, m?, y?, k? | gray? | tint?: -100..100 (% added per channel, default 0; `tint` is global mode: it shifts the tints of colours and gradient stops linked to global and spot swatches, which stay linked, and leaves other colours and images alone), convert?: false (true: the results stay in the adjusted model; false: each colour keeps its own), fill?, stroke?, includeImages?, includePatterns?, ids?} reaching what edit.colors.invert does → {changed, notChanged, warning?} (as edit.colors.invert; with mode \"cmyk\", convert true and no ink moved, images are converted and the reply is as for edit.colors.toCMYK)",
+            "{mode?: \"rgb\"|\"cmyk\"|\"gray\"|\"global\" (default: from the channels given), r?, g?, b? | c?, m?, y?, k? | gray? | tint?: -100..100 (% added per channel, default 0; `tint` is global mode: it shifts the tints of colours and gradient stops linked to global and spot swatches, which stay linked, and leaves other colours and images alone), convert?: false (true: the results stay in the adjusted model; false: each colour keeps its own), fill?, stroke?, includeImages?, includePatterns?, ids?} reaching what edit.colors.invert does; with mode \"cmyk\" the inks a color starts from are those edit.colors.toCMYK gives it, and without convert a color of another model goes the same share of the way to black or white as those inks' look, so it stays as it is when none of them move → {changed, notChanged, warning?} (as edit.colors.invert; with mode \"cmyk\", convert true and no ink moved, images are converted and the reply is as for edit.colors.toCMYK)",
             has_selection,
             adjust_balance
         ),
@@ -221,8 +221,9 @@ pub(crate) fn invert(c: Color) -> Color {
     c.invert_keep_model()
 }
 
+/// Edit › Edit Colors › Convert to CMYK: each color separated through the active color settings.
 pub(crate) fn to_cmyk(c: Color) -> Color {
-    c.in_model(Model::Cmyk)
+    c.separated()
 }
 
 /// Edit › Edit Colors › Convert to CMY: [`recolor`] into CMYK colors with no black
@@ -290,18 +291,25 @@ struct InkImages<'a> {
 
 impl InkImages<'_> {
     /// The CMYK copy of `blob`, `Ok(None)` when it prints no black already and [`NotCmyk`] when it
-    /// stays as it is because it can't be stored without black.
-    fn convert(self, blob: &ImageBlob, use_embedded_profile: bool) -> std::result::Result<Option<ImageBlob>, NotCmyk> {
+    /// stays as it is because it can't be stored without black. [`TooLarge`] when there isn't enough
+    /// memory for its inks.
+    fn convert(self, blob: &ImageBlob, use_embedded_profile: bool) -> std::result::Result<std::result::Result<Option<ImageBlob>, NotCmyk>, TooLarge> {
         // A CMYK file whose inks can't be read is taken by the colors it shows, to drop its black.
-        let new =
-            if blob.is_cmyk() { blob.map_colors(use_embedded_profile, self.pixel) } else { blob.convert_to_cmyk(use_embedded_profile, self.pixel)? };
-        match new {
+        let new = if blob.is_cmyk() {
+            blob.try_map_colors(use_embedded_profile, self.pixel)?
+        } else {
+            match blob.try_convert_to_cmyk(use_embedded_profile, self.pixel)? {
+                Ok(new) => new,
+                Err(e) => return Ok(Err(e)),
+            }
+        };
+        Ok(match new {
             Some(new) if new.is_cmyk() => Ok(Some(new)),
             // The transparent pixels of a CMYK image made it an RGB copy.
             Some(_) => Err(NotCmyk),
             None if blob.has_black() == Some(false) => Ok(None),
             None => Self::without_faint_black(blob).map(Some).ok_or(NotCmyk),
-        }
+        })
     }
 
     /// The copy of an opaque CMYK image whose black is too faint for 8-bit inks, which have none of
@@ -392,6 +400,8 @@ pub(crate) struct Recolor<'a> {
     /// Objects inside the recolored ones that keep their colors, with everything inside them.
     skip: HashSet<NodeId>,
     changed: usize,
+    /// There wasn't enough memory for the inks of one of the images: [`Self::run`] refuses.
+    too_large: Option<TooLarge>,
 }
 
 impl<'a> Recolor<'a> {
@@ -412,6 +422,7 @@ impl<'a> Recolor<'a> {
             new_patterns: vec![],
             skip: HashSet::new(),
             changed: 0,
+            too_large: None,
         }
     }
 
@@ -479,10 +490,14 @@ impl<'a> Recolor<'a> {
     }
 
     /// Recolour the objects `ids` and everything inside them (each once), add the new images and
-    /// pattern swatches, and return the number of paints, meshes and images changed.
-    pub(crate) fn run(mut self, d: &mut Document, ids: &[NodeId]) -> usize {
+    /// pattern swatches, and return the number of paints, meshes and images changed. An error, the
+    /// document left as it is, when there isn't enough memory for the inks of one of the images.
+    pub(crate) fn run(mut self, d: &mut Document, ids: &[NodeId]) -> Result<usize> {
         let targets: HashSet<NodeId> = ids.iter().copied().collect();
         let layers: Vec<(usize, Node)> = d.layers.iter().enumerate().filter_map(|(i, l)| Some((i, self.find(d, l, &targets)?))).collect();
+        if let Some(e) = self.too_large {
+            return Err(EngineError::Other(e.to_string()));
+        }
         for (i, l) in layers {
             d.layers[i] = Arc::new(l);
         }
@@ -493,7 +508,7 @@ impl<'a> Recolor<'a> {
             def.art = def.art.iter().map(|n| Arc::new(d.reid(n))).collect();
             super::patterncmds::add_pattern(d, def);
         }
-        self.changed
+        Ok(self.changed)
     }
 
     /// `n` with the targets inside it recoloured, or `None` when nothing changed.
@@ -551,14 +566,18 @@ impl<'a> Recolor<'a> {
         } else {
             let blob = d.images.get(key)?;
             let new = if masked && (self.ink_images.is_some() || self.to_cmyk.is_some()) {
-                Err(NotCmyk)
+                Ok(Err(NotCmyk))
             } else if let Some(images) = self.ink_images {
                 images.convert(blob, use_embedded_profile)
             } else if self.to_cmyk.is_some() {
-                blob.convert_to_cmyk(use_embedded_profile, self.f)
+                cms::with_ink_table(|| blob.try_convert_to_cmyk(use_embedded_profile, self.f))
             } else {
-                Ok(self.recoloured(blob, use_embedded_profile, masked))
+                self.recoloured(blob, use_embedded_profile, masked).map(Ok)
             };
+            let new = new.unwrap_or_else(|e| {
+                self.too_large = Some(e);
+                Ok(None)
+            });
             let new = new.map(|copy| {
                 copy.map(|blob| {
                     let k = blob.content_key();
@@ -581,18 +600,20 @@ impl<'a> Recolor<'a> {
     /// Image `blob` recoloured, `None` when no pixel changes (`masked`: see [`Self::image`]). An
     /// image that isn't stored as CMYK shows its new inks in RGB. A pass with `ink_images` converts
     /// whole images there ([`InkImages::convert`]), and only the key colors of color masks here.
-    fn recoloured(&self, blob: &ImageBlob, use_embedded_profile: bool, masked: bool) -> Option<ImageBlob> {
+    /// [`TooLarge`] when there isn't enough memory for the inks of a CMYK image.
+    fn recoloured(&self, blob: &ImageBlob, use_embedded_profile: bool, masked: bool) -> std::result::Result<Option<ImageBlob>, TooLarge> {
         let f = self.ink_images.map_or(self.f, |images| images.pixel);
         if let Some(remake) = self.remake {
-            remake(blob)
+            Ok(remake(blob))
         } else if self.gray_images {
             // The pass makes grays, so it takes each pixel as the gray of the display color it is.
-            blob.map_gray(|rgb| f(Color::from_display_rgb_in(rgb.map(|v| f32::from(v) / 255.0), Model::Gray)).to_rgba8(1.0)[0])
+            Ok(blob.map_gray(|rgb| f(Color::from_display_rgb_in(rgb.map(|v| f32::from(v) / 255.0), Model::Gray)).to_rgba8(1.0)[0]))
         } else {
-            blob.map_colors(use_embedded_profile, |c| match f(c) {
+            let f = |c| match f(c) {
                 ink @ Color::Cmyk { .. } if masked => ink.in_model(Model::Rgb),
                 new => new,
-            })
+            };
+            cms::with_ink_table(|| blob.try_map_colors(use_embedded_profile, f))
         }
     }
 
@@ -613,6 +634,10 @@ impl<'a> Recolor<'a> {
             return;
         }
         let Some(source) = d.images.get(own) else { return };
+        // The pass reads the colors as numbers of the image's own pixels.
+        if let Some(colors) = super::mask_colors_in_numbers_of(d, source, mask) {
+            mask.colors = colors;
+        }
         let recolor = |colors: &[[u8; 3]], icc: Option<&[u8]>, gray: bool| self.mask_colors(colors, icc, gray);
         let made = if mask.key == own {
             None
@@ -631,8 +656,10 @@ impl<'a> Recolor<'a> {
                 mask.colors = self.mask_colors(&mask.colors, icc.as_deref(), gray);
             }
             if mask.key == own && !source.is_cmyk() {
-                (mask.key, mask.from) = (new.to_owned(), new.to_owned());
+                mask.from = new.to_owned();
             }
+            // The colors are numbers of the new image already: the mask made for it takes them as they are.
+            mask.key = new.to_owned();
         }
         self.masks.insert(at, mask.clone());
     }
@@ -640,8 +667,9 @@ impl<'a> Recolor<'a> {
     /// Key colors `colors` of a color mask, recoloured as pixels in those colors are of an image
     /// with ICC profile `icc`, `gray` or not.
     fn mask_colors(&self, colors: &[[u8; 3]], icc: Option<&[u8]>, gray: bool) -> Vec<[u8; 3]> {
-        // Only the color map reads the image's pixels through its profile ([`ImageBlob::map_colors`]).
-        let profile = if self.remake.is_some() || self.gray_images { None } else { source_icc::source_profile(icc, !gray) };
+        // Every pass reads the image's pixels through its profile ([`ImageBlob::map_colors`],
+        // [`ImageBlob::map_gray`], [`ImageBlob::rgba`]).
+        let profile = source_icc::source_profile(icc, !gray);
         let mut colors = colors.to_vec();
         for c in &mut colors {
             if let Some(p) = &profile {
@@ -655,7 +683,8 @@ impl<'a> Recolor<'a> {
                     *c = [r, g, b];
                 }
             }
-            let new = one_pixel(*c).and_then(|px| self.recoloured(&px, false, true)).and_then(|new| new.rgba());
+            // One pixel is an RGB image, which no recoloring refuses for want of memory.
+            let new = one_pixel(*c).and_then(|px| self.recoloured(&px, false, true).ok().flatten()).and_then(|new| new.rgba());
             if let Some([r, g, b, ..]) = new.as_ref().map(|(_, _, px)| px.as_slice()) {
                 *c = [*r, *g, *b];
             }
@@ -813,7 +842,7 @@ fn run_pass(s: &mut Session, p: &Value, cmd: &str, label: &str, pass: Recolor) -
     let (n, not_changed) = edit_if_changed(s, label, |_, d| {
         let not_changed = NotChanged::of(pass.again().would_change(d, &left).into_iter().map(|(_, hidden)| hidden));
         let n = keeping_series_paint(d, &ids, |d| {
-            let n = pass.run(d, &ids);
+            let n = pass.run(d, &ids)?;
             super::paint::check_colorized_kept(colorized_ok, d).map_err(|e| bad(cmd, e))?;
             Ok(n)
         })?;
@@ -984,7 +1013,7 @@ fn to_indexed(s: &mut Session, p: &Value) -> Result<Value> {
         let not_changed = NotChanged::of(
             Recolor { remake: Some(&would), ..Recolor::new(images, &same) }.would_change(now, &left).into_iter().map(|(_, hidden)| hidden),
         );
-        let n = pass.run(doc, &ids);
+        let n = pass.run(doc, &ids)?;
         if let Some((w, h)) = indexing.too_large.get() {
             return Err(bad(C, format!("an image of {w} × {h} pixels is too large to convert (at most {} pixels)", Indexing::MAX_PIXELS)));
         }
@@ -1173,8 +1202,24 @@ fn adjust_balance(s: &mut Session, p: &Value) -> Result<Value> {
         "cmyk" => {
             let (dc, dm, dy, dk) = (g("c"), g("m"), g("y"), g("k"));
             Box::new(move |c| {
-                let [cc, m, y, k] = c.to_cmyk();
-                Color::cmyk(cl(cc + dc), cl(m + dm), cl(y + dy), cl(k + dk))
+                let [cc, m, y, k] = c.inks().map(cl);
+                let to = Color::cmyk(cl(cc + dc), cl(m + dm), cl(y + dy), cl(k + dk));
+                if convert || c.model() == Model::Cmyk {
+                    return to;
+                }
+                // A gray is black ink, which moves by the amount asked for.
+                if let (Color::Gray { k }, true) = (c, [dc, dm, dy] == [0.0; 3]) {
+                    return Color::gray(cl(k + dk));
+                }
+                // A color that keeps another model goes the same share of the way to black or white as
+                // the look of its inks, which may not print the color itself.
+                let (was, now, shown) = (Color::cmyk(cc, m, y, k).to_rgb(), to.to_rgb(), c.to_rgb());
+                let toward = |i: usize| match (was[i], now[i], shown[i]) {
+                    (was, now, shown) if now < was => shown * now / was,
+                    (was, now, shown) if now > was => shown + (1.0 - shown) * (now - was) / (1.0 - was),
+                    (.., shown) => shown,
+                };
+                if was == now { c } else { c.showing([0, 1, 2].map(|i| cl(toward(i)))) }
             })
         }
         "gray" => {
@@ -1307,7 +1352,7 @@ fn blend(s: &mut Session, order: BlendOrder) -> Result<Value> {
                 }
                 _ => Box::new(move |_| c),
             };
-            changed += Recolor::new(fills, &*f).run(d, &[*id]);
+            changed += Recolor::new(fills, &*f).run(d, &[*id])?;
         }
         super::paint::check_colorized_kept(colorized_ok, d).map_err(|e| bad(label, e))?;
         Ok(changed)

@@ -8,7 +8,8 @@ use craft::theme::variant::Tone;
 use craft::ui::buttons::{Button, ButtonOutput};
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{
-    Bind, ColumnSpec, Entry, Politeness, Props as _, Scroll, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing, announce,
+    Bind, ColumnSpec, Entry, Politeness, Props as _, Scroll, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing, WrapWidth,
+    announce,
 };
 use craft::ui::dialog::Dialog;
 use craft::ui::display::Text;
@@ -247,6 +248,11 @@ pub(crate) struct Studio {
     /// Which new message below the settings still has to scroll into view.
     #[serde(skip)]
     show_message: Option<Message>,
+    /// Whether the status of the installed font scrolls into view once more when the preview is drawn, which adds the line
+    /// with the mapped characters above it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[serde(skip)]
+    status_moves: bool,
     #[serde(skip)]
     spacing: Option<Vec<vectorcraft_engine::font_export::SpacingGlyph>>,
     #[serde(skip)]
@@ -525,7 +531,7 @@ fn edit_palettes(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::
                     }
                 }
                 for (key, original) in colors {
-                    ui.horizontal_wrapped(|ui| {
+                    list_row(ui, key, |ui| {
                         Text::new(format!("#{key}")).show(ui);
                         let mut color = replacements.get(key).copied().unwrap_or(*original);
                         let mut updated = false;
@@ -794,6 +800,10 @@ impl Studio {
 
     /// Drops everything made from the settings before the user changed them.
     fn settings_changed(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.status_moves = false;
+        }
         self.suggestion = None;
         self.drop_preview();
         self.error.clear();
@@ -1700,6 +1710,15 @@ fn control_list(ui: &mut egui::Ui, salt: &str, height: f32, rows: impl FnOnce(&m
     });
 }
 
+/// A row of a [`control_list`] whose controls continue on a new line. Each line is as high as its own tallest control, in
+/// the pass that measures the section around the list and in the pass that paints it, so the section shows the last line
+/// whole. In a line of `ui.horizontal_wrapped`, a control shorter than the line above takes its own height while it is
+/// measured and the height of the line above once it is painted. The ids of the controls belong to `key`, so a focused one
+/// keeps the focus when the rows above it change.
+fn list_row(ui: &mut egui::Ui, key: impl egui::AsIdSalt, mut controls: impl FnMut(&mut egui::Ui)) {
+    Row::new().wrap(true).wrap_width(WrapWidth::Room).id_salt(key).show(ui, |ui, _| controls(ui));
+}
+
 /// Scrolls the [`control_list`] around `control`, which shows its rows in `view`, when the control takes the focus outside of `view`.
 /// The dialog's body scrolls by itself to a control that the list shows ([`reveal_focused`]).
 fn reveal_in_list(control: &egui::Response, view: egui::Rect) {
@@ -2457,6 +2476,10 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     let mut measured_rect = fit_rect;
     dialog.show(ui, |ui, _| {
         let body_width = ui.max_rect().width();
+        // The tabs and the open settings can take less than the contents need for their wide layout.
+        if fit_rect.is_none() {
+            ui.set_min_width(window::OPENING.min(ui.available_width()));
+        }
         let scroll = ui.push_id(uid, |ui| contents.show(ui)).inner;
         if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
             let scrollbar = if scroll.content.y > scroll.inner.height() { ui.spacing().scroll.allocated_width() } else { 0. };
@@ -4606,7 +4629,9 @@ mod tests {
         assert_eq!(panel.app().session.active().unwrap().doc.artboards[0].name, "U+0041");
         assert!(panel.shows("Family and characters"));
 
+        // The section opens and the dialog grows, which moves its controls, before the next click.
         open_section(&mut panel, "Import font outlines");
+        settle_preview(&mut panel);
         panel.type_into("Characters to import", "A");
         panel.click("Choose TTF, OTF, WOFF, WOFF2, TTC, or OTC");
         assert!(panel.app().session.close_document(0));
@@ -5860,7 +5885,8 @@ mod tests {
         assert!(name.width() > family.width() * 0.75, "Style name is {} wide beside a {} wide Family", name.width(), family.width());
     }
 
-    /// The layer order and replacement color rows of Color palettes wrap in a narrow dialog.
+    /// The layer order and replacement color rows of Color palettes wrap in a narrow dialog, and the section shows their
+    /// last line whole.
     #[test]
     fn color_palette_rows_wrap_in_a_narrow_dialog() {
         use crate::tests::panel_harness::Panel;
@@ -5887,6 +5913,20 @@ mod tests {
             let top = |text: &str| panel.painted(text).first().unwrap_or_else(|| panic!("{text} is painted")).top();
             assert!(top(last) > top(first), "{last} wraps below {first}");
         }
+
+        // The last field is in the last line. The section around the list has no scroll that could show the rest of it.
+        let blue = "Blue #FF0000";
+        panel.focus(blue);
+        panel.frame();
+        assert!(panel.focused(blue), "{blue} receives focus");
+        assert!(focused_shows_whole(&panel), "the section shows the whole {blue} field in the last line of its row");
+
+        // A new color's row goes above the focused field's row.
+        panel.app().ui.font_studio.as_mut().unwrap().features.layers = "A=B#FF0000+B#0066FF".into();
+        panel.frame();
+        let top = |text: &str| panel.painted(text).first().unwrap_or_else(|| panic!("{text} is painted")).top();
+        assert!(top("Red #0066FF") < top("Red #FF0000"), "the new color's row is above");
+        assert!(panel.focused(blue), "{blue} keeps the focus when a row is added above its row");
     }
 
     /// The body stops scrolling to a focused control that a clip keeps cutting off, at the side or at the bottom.
