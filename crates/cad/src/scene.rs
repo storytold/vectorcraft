@@ -713,7 +713,7 @@ impl<'a> Scene<'a> {
         }
         if self.o.crop && !layer {
             match n.visual_bounds_with(&self.symbols) {
-                Some(b) if !overlaps(b, self.o.region) => {
+                Some(b) if !overlaps(b, self.o.region) && !self.type_reaches_region(n, b) => {
                     if self.raster && !self.warned(RASTER_FX) && !self.left_out(n.opacity) {
                         // Art at 0% opacity counts in the versions that write it.
                         let (doc, clear_counts, mut left) = (self.doc, self.o.version.true_color(), self.look_left);
@@ -837,6 +837,34 @@ impl<'a> Scene<'a> {
         if !left_out {
             self.note_losses(n, self.points > points, self.cropped > cropped);
         }
+    }
+
+    /// Can the type in `n`, whose visual box `b` is off the region, paint past that box onto the
+    /// region ([`vectorcraft_effects::type_reach_within`])? The pieces of outlined type are tested
+    /// again one by one. Type written as text entities counts its glyphs alone: a text entity has no
+    /// stroke, and the ruby and the inline graphics in the type are not written.
+    fn type_reaches_region(&self, n: &Node, b: Rect) -> bool {
+        if let NodeKind::Text(t) = &n.kind
+            && !self.outlines_type(t)
+        {
+            let on_region = |glyphs: Rect| overlaps(t.xf.transform_rect_bbox(glyphs), self.o.region);
+            // The layout's box holds the glyphs, so type whose known box is off the region is not
+            // laid out.
+            if t.cached_bounds.is_some_and(|b| !on_region(b)) {
+                return false;
+            }
+            let db = vectorcraft_text::FontDb::global();
+            // One by one: the region can lie between two glyphs.
+            return vectorcraft_text::layout(db, &db.font_heights_resolved(t)).glyph_inks().any(on_region);
+        }
+        let reach = vectorcraft_effects::type_reach_within(&self.symbols, n);
+        reach > 0.0 && overlaps(b.inflate(reach, reach), self.o.region)
+    }
+
+    /// Is type `t` written as glyph outlines (Preserve Appearance, Outline Text, type on a path)
+    /// rather than text entities?
+    fn outlines_type(&self, t: &TextObject) -> bool {
+        self.o.preserve == Preserve::Appearance || self.o.outline_text || matches!(t.kind, TextKind::OnPath { .. })
     }
 
     /// A container's children; a clipping container's first child is its clipping path, which
@@ -1463,12 +1491,11 @@ impl<'a> Scene<'a> {
         }
     }
 
-    /// Type: glyph outlines (Preserve Appearance, Outline Text, type on a path), else one text
-    /// entity per run of each line, whose height (group 40) is [`CAP_HEIGHT`] times the em size its
-    /// run is drawn at ([`vectorcraft_text::FontDb::font_heights_resolved`]).
+    /// Type: glyph outlines ([`Self::outlines_type`]), else one text entity per run of each line,
+    /// whose height (group 40) is [`CAP_HEIGHT`] times the em size its run is drawn at
+    /// ([`vectorcraft_text::FontDb::font_heights_resolved`]).
     fn text(&mut self, n: &Node, t: &TextObject) {
-        let outline = self.o.preserve == Preserve::Appearance || self.o.outline_text || matches!(t.kind, TextKind::OnPath { .. });
-        if outline {
+        if self.outlines_type(t) {
             if let Some(o) = vectorcraft_effects::outline_text_with_graphics(self.doc, n) {
                 self.node(&o, true);
             }

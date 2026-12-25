@@ -581,6 +581,11 @@ impl TextLayout {
         self.for_each_ink(|_, ink| bounds = Some(bounds.map_or(ink, |bounds| bounds.union(ink))));
         bounds
     }
+    /// The ink of each of the lines' own glyphs in text space, without ruby and inline graphics: what
+    /// a format that writes type as text draws of it. [`Self::ink_bounds`] is one box round it all.
+    pub fn glyph_inks(&self) -> impl Iterator<Item = Rect> {
+        self.glyphs.iter().flat_map(glyph_ink)
+    }
     /// The ink that [`Self::ink_bounds`] measures as smaller boxes in text space, between which the
     /// canvas is blank: one for the glyphs of each line, or on a path one for each two glyphs that
     /// follow each other (for a lone glyph, its own), and one for each ruby glyph and inline

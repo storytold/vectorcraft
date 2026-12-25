@@ -1,0 +1,1 @@
+A DXF or DWG drawing of one artboard keeps type whose character strokes reach the artboard only with a miter spike, or whose glyphs hang past an area frame onto it, in groups and symbols too; it was left out. Type written as text entities counts its glyphs alone, not its ruby or inline graphics, which are not written. Tests: `crates/cad/src/tests.rs`. Headline numbers unchanged.
