@@ -213,6 +213,9 @@ pub(super) struct Builder<'a> {
     pub(super) lost: bool,
     /// The cells the facets of the next band carry ([`Builder::curved_band`]).
     pub(super) cells: Option<BandCells>,
+    /// With `Some`, each face of `mesh` that a band with a [`SideBand`] adds is listed here with
+    /// where its corners lie on the side unrolled ([`Builder::curved_band`]).
+    pub(super) surface: Option<crate::SurfaceQuads>,
 }
 
 /// The cells of one band's facets: for each edge of the ring, its numbered surface and where the
@@ -252,6 +255,7 @@ impl<'a> Builder<'a> {
             draw: keep != Keep::Faces,
             lost: false,
             cells: None,
+            surface: None,
         }
     }
 
@@ -439,7 +443,8 @@ impl<'a> Builder<'a> {
     /// `curves`, the pieces of curve the rings' edges follow and the outlines at `a` and `b`, each
     /// quad keeps its edges along the profile curved. An edge cut into pieces is cut at points of
     /// its curve, each piece taking an equal share of the edge's piece of curve. With `side`, each
-    /// quad carries where its corners lie on the side unrolled flat ([`Facet::surface`]). Smoothed
+    /// quad carries where its corners lie on the side unrolled flat ([`Facet::surface`], and for a
+    /// mesh [`Builder::surface`]). Smoothed
     /// bands shaded with a non-default material draw as two triangles when doubling every band
     /// face fits within the solid's face limit; otherwise each band keeps one facet. Each triangle
     /// has its own corner lighting and side coordinates. The mesh keeps the quad and its corner normals.
@@ -488,7 +493,19 @@ impl<'a> Builder<'a> {
                     // Each piece of a cut edge takes the normals smoothed for that piece.
                     Attrs::Corners(vec![vec![([ua, va], na), ([ub, va], na), ([ub, vb], nb), ([ua, vb], nb)]])
                 };
+                // Where the quad's corners lie on the side unrolled.
+                let on_side = side.as_ref().and_then(|s| {
+                    let ([x0, x1], [y0, y1]) = (s.x.get(i).copied()?, s.y);
+                    let (u0, u1) = (x0 + (x1 - x0) * s0, x0 + (x1 - x0) * s1);
+                    Some([Point::new(u0, y0), Point::new(u1, y0), Point::new(u1, y1), Point::new(u0, y1)])
+                });
+                let index = self.mesh.as_ref().map_or(0, Vec::len);
                 self.face(vec![quad], normal, order, mesh.part, attrs)?;
+                if let (Some(surface), Some(uv)) = (self.surface.as_mut(), on_side)
+                    && self.mesh.as_ref().is_some_and(|m| m.len() > index)
+                {
+                    surface.push((index, uv));
+                }
                 if self.facets.len() > before
                     && let Some(f) = self.facets.last_mut()
                 {
@@ -499,20 +516,12 @@ impl<'a> Builder<'a> {
                         let uv = vec![Point::new(u0, v0), Point::new(u1, v0), Point::new(u1, v1), Point::new(u0, v1)];
                         f.cell = Some(Box::new(MapCell { surface, page: page.clone(), uv }));
                     }
-                    if let Some(s) = side.as_ref()
-                        && let (Some([x0, x1]), Some(page)) = (s.x.get(i).copied(), f.contours.first())
-                    {
-                        let (u0, u1) = (x0 + (x1 - x0) * s0, x0 + (x1 - x0) * s1);
-                        let [y0, y1] = s.y;
+                    if let (Some(uv), Some(page)) = (on_side, f.contours.first()) {
                         // The face shows the side's outside when it was neither turned around to
                         // show its inside (on a hollow solid) nor kept turned away.
                         let n = normal.unit();
                         let outward = !f.away && f.normal[0] * n.0 + f.normal[1] * n.1 + f.normal[2] * n.2 > 0.0;
-                        f.surface = Some(crate::SurfaceCell {
-                            page: page.clone(),
-                            uv: vec![Point::new(u0, y0), Point::new(u1, y0), Point::new(u1, y1), Point::new(u0, y1)],
-                            outward,
-                        });
+                        f.surface = Some(crate::SurfaceCell { page: page.clone(), uv: uv.to_vec(), outward });
                     }
                 }
                 // A band is split only when it is one facet with four corners on the page and on its surfaces.
@@ -1079,6 +1088,21 @@ pub fn extrude(path: &PathData, rule: FillRule, bounds: Rect, options: Extrude, 
 
 /// [`extrude`], keeping the solid's facets, its faces before projection, or both, as `keep` asks.
 pub(crate) fn extrude_faces(path: &PathData, rule: FillRule, bounds: Rect, options: Extrude, view: View, keep: Keep) -> Result<Built, String> {
+    extrude_surface_faces(path, rule, bounds, options, view, keep, None)
+}
+
+/// [`extrude_faces`], and with `surface` where the corners of each face of the side it keeps before
+/// projection lie on the side unrolled ([`crate::SurfaceCell`]), as the facets place them. Only a
+/// solid with a depth and [`Extrude::map_surface`] lays out its side, along its longest contour.
+pub(crate) fn extrude_surface_faces(
+    path: &PathData,
+    rule: FillRule,
+    bounds: Rect,
+    options: Extrude,
+    view: View,
+    keep: Keep,
+    surface: Option<&mut crate::SurfaceQuads>,
+) -> Result<Built, String> {
     #[cfg(test)]
     EXTRUDED.with(|n| n.set(n.get() + 1));
     check_bounds(bounds)?;
@@ -1098,6 +1122,7 @@ pub(crate) fn extrude_faces(path: &PathData, rule: FillRule, bounds: Rect, optio
     let camera = Camera::new(view, bounds, o.depth);
     let mut b = Builder::new(&camera, o.cap, o.hidden, keep);
     b.split_bands = edges.saturating_mul(bands).saturating_mul(2).saturating_add(caps) <= MAX_SOLID_FACES;
+    b.surface = surface.is_some().then(Vec::new);
     let z = |t: f64| o.depth / 2.0 - o.depth * t;
     let ring_at =
         |ring: &[Point], s: &Step| -> Vec<V3> { section(&inset(ring, s.inset), bounds, &o, s.t).iter().map(|p| camera.place(*p, z(s.t))).collect() };
@@ -1227,6 +1252,9 @@ pub(crate) fn extrude_faces(path: &PathData, rule: FillRule, bounds: Rect, optio
                 b.outline(before, |c| outline::face(&traced, c, along, &mut budget));
             }
         }
+    }
+    if let Some(surface) = surface {
+        *surface = b.surface.take().unwrap_or_default();
     }
     Ok(b.finish())
 }
