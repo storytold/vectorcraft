@@ -1,7 +1,5 @@
 use std::collections::HashSet;
 
-use vectorcraft_doc::swatches::walk_with_masks;
-
 use super::axis::LABEL_SIZE;
 use super::columns::{Allowance, ColumnArt};
 use super::markers::fit_design;
@@ -101,44 +99,19 @@ pub(crate) fn each_kept_paint(g: &mut GraphSpec, visit: &mut dyn FnMut(&mut Pain
     }
 }
 
-/// Give the default colors that graph `g` keeps in RGB, as files saved before the defaults followed the color mode have
-/// them, in the black ink that a CMYK document draws them in. An RGB document (`mode`) keeps them as they are.
+/// Give the default colors that graph `g` keeps for either color mode those of `mode`, the mode of the document that is
+/// about to draw `g` again. Every way a graph with the other mode's defaults comes to be in a document goes through here:
+/// a paste, a placed file or a library, also in the art of a symbol, pattern, brush or graph design; Document Color Mode
+/// without a conversion; and a file saved before the defaults followed the color mode.
 pub(super) fn defaults_in_mode(g: &mut GraphSpec, mode: ColorMode) {
-    if mode == ColorMode::Cmyk {
-        spell_defaults(g, |d| d.cmyk);
-    }
-}
-
-/// Give the default colors that the graphs in `n` (opacity-mask art included) keep in black ink in RGB, when `n` goes
-/// from a CMYK document into an RGB one, as that document draws them.
-pub(crate) fn kept_defaults_in_rgb(n: &mut Node) {
-    fn visit(n: &mut Node) {
-        if let Some(e) = n.extras_if_any() {
-            if let Some(g) = e.graph.as_deref_mut() {
-                spell_defaults(g, |d| d.rgb);
-            }
-            if let Some(m) = &mut e.mask {
-                visit(Arc::make_mut(&mut m.art));
-            }
-        }
-        for c in n.children_mut().into_iter().flatten() {
-            visit(Arc::make_mut(c));
-        }
-    }
-    let mut graphs = false;
-    walk_with_masks(n, &mut |m| graphs |= m.extras().graph.is_some());
-    if graphs {
-        visit(n);
-    }
-}
-
-/// Write each default color that graph `g` keeps as `spelled` gives it.
-fn spell_defaults(g: &mut GraphSpec, spelled: impl Fn(Defaults) -> Color) {
     each_kept_paint(g, &mut |paint, defaults| {
         if let Some(d) = defaults
             && d.shown(paint).is_some()
         {
-            *paint = Paint::solid(spelled(d));
+            *paint = Paint::solid(match mode {
+                ColorMode::Rgb => d.rgb,
+                ColorMode::Cmyk => d.cmyk,
+            });
         }
     });
 }
@@ -236,10 +209,10 @@ impl Line {
         vectorcraft_doc::LabelRows { paint, ..Default::default() }
     }
 
-    /// Are `rows` how a graph in a document of color mode `mode` draws lines of this kind with no kept rows? In a CMYK
-    /// document the RGB default is one too, which files saved before the defaults followed the color mode have.
-    pub(super) fn shows_default(self, rows: &vectorcraft_doc::LabelRows, mode: ColorMode) -> bool {
-        *rows == self.default_rows(mode) || *rows == self.default_rows(ColorMode::Rgb)
+    /// Are `rows` how a graph draws lines of this kind with no kept rows, in a document of either color mode? The lines
+    /// keep the other mode's default until the graph is drawn again ([`defaults_in_mode`]).
+    pub(super) fn shows_default(self, rows: &vectorcraft_doc::LabelRows) -> bool {
+        [ColorMode::Rgb, ColorMode::Cmyk].into_iter().any(|mode| *rows == self.default_rows(mode))
     }
 }
 

@@ -1668,7 +1668,7 @@ fn line_rows_after(
     if keep != Keep::Object {
         drop_unpainted_overprint(&mut rows.paint);
     }
-    (!line.shows_default(&rows, mode)).then_some(rows)
+    (!line.shows_default(&rows)).then_some(rows)
 }
 
 /// Keep the object rows ([`label_rows`]) of the graph lines among `ids` for every line of their kind (axis lines and tick
@@ -1724,7 +1724,7 @@ pub(crate) fn capture_line_changes(before: &Document, doc: &mut Document, ids: &
         if old.paint.stroke != new.paint.stroke {
             keep_painted_stroke_weight(&mut rows, was_unpainted, &new.paint);
         }
-        let kept = (!line.shows_default(&rows, mode)).then_some(rows);
+        let kept = (!line.shows_default(&rows)).then_some(rows);
         changed |= *slot != kept;
         *slot = kept;
     }
@@ -1820,7 +1820,7 @@ pub(crate) fn capture_line_row_writes(doc: &mut Document, written: &[(NodeId, us
         if on_stroke.paint {
             keep_painted_stroke_weight(&mut rows, was_unpainted, &shown);
         }
-        let kept = (!line.shows_default(&rows, mode)).then_some(rows);
+        let kept = (!line.shows_default(&rows)).then_some(rows);
         changed |= *slot != kept;
         *slot = kept;
     }
@@ -1976,13 +1976,25 @@ pub(crate) fn capture_label_overprint(doc: &mut Document, edited: &[(NodeId, boo
 /// placement, which follows the art's box. Document Color Mode and Convert to Grayscale convert the default black and grays
 /// that the art shows like any color, and those a graph keeps in black ink not at all or to the other color mode's: the
 /// RGB default converted ([`is_converted`]) counts as the same paint as the default in either mode ([`rgb_default`]).
-fn is_kept_paint(kept: &Paint, shown: &Paint) -> bool {
+/// Beside a kept solid black ink, another black counts only when it is what the color settings of `doc` make of RGB black.
+fn is_kept_paint(doc: &Document, kept: &Paint, shown: &Paint) -> bool {
+    if crate::cmd::gradient::unplaced(kept) == crate::cmd::gradient::unplaced(shown) {
+        return true;
+    }
     let default = match kept {
-        Paint::Solid { color, swatch: None, .. } => rgb_default(color).map(Paint::solid),
+        Paint::Solid { color, swatch: None, .. } => rgb_default(color),
         _ => None,
     };
-    let kept_rgb = default.as_ref().unwrap_or(kept);
-    crate::cmd::gradient::unplaced(kept) == crate::cmd::gradient::unplaced(shown) || kept_rgb == shown || is_converted(kept_rgb, shown)
+    let Some(default) = default else { return is_converted(kept, shown) };
+    if let Paint::Solid { color: ink @ Color::Cmyk { .. }, swatch: None, .. } = shown
+        && default == Color::BLACK
+    {
+        use vectorcraft_color::cms::{Intent, Model};
+        let cms = crate::cmd::colormgmt::doc_cms(doc);
+        return Intent::ALL.into_iter().any(|intent| near_cmyk(&cms.convert(&default, Model::Cmyk, intent), ink));
+    }
+    let default = Paint::solid(default);
+    default == *shown || is_converted(&default, shown)
 }
 
 /// The RGB black or gray that a graph draws by default in place of `ink`, one of its default black inks.
@@ -1990,6 +2002,16 @@ fn rgb_default(ink: &Color) -> Option<Color> {
     let ring = [ColorMode::Cmyk, ColorMode::Rgb].map(|mode| Line::Ring.default_color(mode));
     let series = (0..SERIES_GRAYS.len()).map(|i| [ColorMode::Cmyk, ColorMode::Rgb].map(|mode| default_series_color(i, mode)));
     series.chain([ring]).find(|[cmyk, _]| cmyk == ink).map(|[_, rgb]| rgb)
+}
+
+/// Are `a` and `b` CMYK colors whose inks differ by less than 2% each?
+fn near_cmyk(a: &Color, b: &Color) -> bool {
+    match (a, b) {
+        (Color::Cmyk { c, m, y, k }, Color::Cmyk { c: c2, m: m2, y: y2, k: k2 }) => {
+            [(c, c2), (m, m2), (y, y2), (k, k2)].into_iter().all(|(a, b)| (a - b).abs() < 0.02)
+        }
+        _ => false,
+    }
 }
 
 /// Is `shown` the RGB color `kept` converted to CMYK, through the CMYK profile or on the black plate only, or to grayscale?
@@ -2006,12 +2028,7 @@ fn is_converted(kept: &Paint, shown: &Paint) -> bool {
     if *kept == Color::BLACK && vectorcraft_doc::overprint::is_black_ink(shown, MIN_K, true) {
         return true;
     }
-    let near = |a: &Color| match (a, shown) {
-        (Color::Cmyk { c, m, y, k }, Color::Cmyk { c: c2, m: m2, y: y2, k: k2 }) => {
-            [(c, c2), (m, m2), (y, y2), (k, k2)].into_iter().all(|(a, b)| (a - b).abs() < 0.02)
-        }
-        _ => false,
-    };
+    let near = |a: &Color| near_cmyk(a, shown);
     let profiles = cms::active();
     let intent = profiles.settings().intent;
     near(&profiles.convert(kept, Model::Cmyk, intent)) || near(&profiles.convert(&profiles.convert(kept, Model::Gray, intent), Model::Cmyk, intent))
@@ -2039,7 +2056,7 @@ pub(crate) fn rows_showing_series_paint(doc: &Document, mut rows: Vec<(NodeId, b
             return true;
         }
         let kept = if banded { kept.or_else(|| Some(default_series_paint(r.index, doc.color_mode))) } else { kept };
-        kept.is_none_or(|kept| is_kept_paint(&kept, &shown_paint(n, *fill).0))
+        kept.is_none_or(|kept| is_kept_paint(doc, &kept, &shown_paint(n, *fill).0))
     });
     rows
 }
@@ -2063,7 +2080,7 @@ fn stale_paints(doc: &Document, id: NodeId, own: &mut HashMap<NodeId, HashMap<No
     let stale_rows = |kept: vectorcraft_doc::LabelRows| {
         let shown = label_rows(n).unwrap_or_default().paint;
         [(kept.paint.fill, shown.fill), (kept.paint.stroke, shown.stroke)]
-            .map(|(kept, shown)| !is_kept_paint(kept.as_ref().unwrap_or(&Paint::None), shown.as_ref().unwrap_or(&Paint::None)))
+            .map(|(kept, shown)| !is_kept_paint(doc, kept.as_ref().unwrap_or(&Paint::None), shown.as_ref().unwrap_or(&Paint::None)))
     };
     if let Some((graph, line)) = graph_line(doc, id) {
         let kept = kept_line_rows(&spec(graph)?.label_styles, line).cloned().unwrap_or_else(|| line.default_rows(doc.color_mode));
@@ -2083,7 +2100,7 @@ fn stale_paints(doc: &Document, id: NodeId, own: &mut HashMap<NodeId, HashMap<No
     let white = |fill: &Paint| vectorcraft_doc::overprint::is_paper_white(fill, &std::collections::BTreeSet::new());
     let whitens = role == Role::Legend && picks_legend_fill(g);
     let stale_run =
-        |st: &CharStyle| [!is_kept_paint(&style.fill, &st.fill) || (whitens && white(&st.fill)), !is_kept_paint(&style.stroke, &st.stroke)];
+        |st: &CharStyle| [!is_kept_paint(doc, &style.fill, &st.fill) || (whitens && white(&st.fill)), !is_kept_paint(doc, &style.stroke, &st.stroke)];
     let runs = t.runs.iter().map(|r| stale_run(&r.style)).collect();
     Some(StalePaints { rows: stale_rows(rows.clone().unwrap_or_default()), runs })
 }

@@ -49,7 +49,7 @@ pub(crate) use edit::{edit_graph_art, graphs_holding, keep_placed};
 pub use generate::calculated_axes;
 #[cfg(test)]
 use generate::generate;
-pub(crate) use labels::{each_kept_paint, kept_defaults_in_rgb};
+pub(crate) use labels::each_kept_paint;
 pub(crate) use series::{
     LabelTextChange, RowWrites, capture_label_anti_alias, capture_label_changes, capture_label_kind_rows, capture_label_object_opacity,
     capture_label_overprint, capture_label_overprint_changes, capture_label_paragraphs, capture_label_rows, capture_label_styles,

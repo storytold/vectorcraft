@@ -27,7 +27,7 @@ use vectorcraft_render::proof;
 #[cfg(not(target_arch = "wasm32"))]
 use super::EngineError;
 use super::dimension::cmyk_ink;
-use super::graph::{each_kept_paint, kept_defaults_in_rgb};
+use super::graph::each_kept_paint;
 use super::{CommandSpec, Result, Session, always, bad, cmd, color_value, has_doc, switch_or, targets, text_param};
 
 pub mod proof_file;
@@ -1104,15 +1104,9 @@ pub(crate) fn convert_art_and_style_colors(d: &mut vectorcraft_doc::Document, co
 /// swatches, symbols, patterns and brushes placement brings along, `place::adopt`), with their
 /// RGB colors in CMYK when `d`, the document they go into, is in CMYK mode, as a paste brings them
 /// ([`paste_profiles`]). A tint of a global swatch is the converted swatch's color at its tint.
-/// In an RGB `d` only the default colors that graphs from a CMYK `src` keep change, to RGB. The
-/// layers of `src` are left as they are.
+/// Nothing changes in an RGB `d`. The layers of `src` are left as they are.
 pub(crate) fn place_colors(d: &vectorcraft_doc::Document, src: &mut vectorcraft_doc::Document, nodes: &mut [vectorcraft_doc::Node]) {
-    let Some(store) = super::paint::StoreIn::document(d) else {
-        if src.color_mode == ColorMode::Cmyk {
-            nodes.iter_mut().for_each(kept_defaults_in_rgb);
-        }
-        return;
-    };
+    let Some(store) = super::paint::StoreIn::document(d) else { return };
     let conv = |c: &Color| super::paint::stored_color(Some(&store), *c);
     let original_brushes = vectorcraft_brush::library(src);
     let layers = std::mem::take(&mut src.layers);

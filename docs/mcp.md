@@ -4611,9 +4611,12 @@ What a graph draws in its default colors (series, axis lines, tick marks, rings,
 bands, drop shadows and the white lines and labels of pies and stacked series) follows the document's color mode when
 the graph is drawn: RGB black, grays and white in an RGB document, and black ink alone, with no cyan, magenta or yellow,
 in a CMYK one. The grays are VectorCraft's own. `file.documentColorMode` converts a graph's colors like other art, and
-the graph takes the defaults of the new mode when it is next drawn again. So do labels that keep a size and lines and
-series that keep a weight, where the color they start with counts as the default also when it was set. Other colors the
-graph keeps are converted and stay.
+with `convert: false` it leaves them as they are. Either way the graph takes the defaults of the new mode when it is next
+drawn again, for example by `graph.setData`. A graph from a document of the other mode does the same after a paste or a
+placement, also inside a symbol. Labels that keep a size and lines and series that keep a weight keep a color with it. A
+kept color equal to the default that its part has in either mode counts as that default, whether it came with the graph
+or a command set it, and becomes the default of the document's mode. The exception is a fill set on legend labels, which
+stays the labels' own also when it is black. Other colors the graph keeps stay, converted unless `convert` is false.
 
 The transform, Align, Object Properties and Live Shape Properties commands refuse a string, a number or another value
 that is not true or false with `` `strokes` must be true or false ``, naming the key, and leave the document and its

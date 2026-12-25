@@ -1477,8 +1477,6 @@ pub(crate) struct Imported {
     relinks: bool,
     /// [`Clipboard::unformatted`]: the objects' own type keeps the default family.
     unformatted: bool,
-    /// The objects were copied from a document that was in CMYK ([`Clipboard::source_mode`]).
-    from_cmyk: bool,
     /// Resources added to the document (renamed ones included).
     pub added: usize,
     /// Swatch conflicts resolved by merging.
@@ -1544,8 +1542,7 @@ impl Imported {
     }
     /// Point a pasted copy at the document's resources. A pie's legend labels in wedges that now show a color of the
     /// other darkness take the contrast a redraw sets there. Graph labels pasted without formatting take the default black
-    /// or white of `d`'s color mode. The default colors that a graph from a CMYK document keeps are RGB in an RGB `d`, for
-    /// its next redraw. Fonts the copy carries are bound to the faces `d` holds.
+    /// or white of `d`'s color mode. Fonts the copy carries are bound to the faces `d` holds.
     pub(crate) fn apply(&mut self, n: &mut Node, d: &Document) {
         if self.relinks {
             if self.unformatted {
@@ -1558,9 +1555,6 @@ impl Imported {
         }
         if self.unformatted {
             crate::cmd::graph::plain_label_colors(n, d.color_mode);
-        }
-        if self.from_cmyk && d.color_mode == ColorMode::Rgb {
-            crate::cmd::graph::kept_defaults_in_rgb(n);
         }
         for note in vectorcraft_text::FontDb::global().bind_node_file_fonts(n, &|key| d.images.get(key)) {
             if !self.warnings.contains(&note) {
@@ -1759,8 +1753,7 @@ impl Clipboard {
         same_doc: bool,
         same_doc_images: bool,
     ) -> Result<Imported> {
-        let from_cmyk = self.source_mode == Some(ColorMode::Cmyk);
-        let mut out = Imported { unformatted: self.unformatted, from_cmyk, ..Imported::default() };
+        let mut out = Imported { unformatted: self.unformatted, ..Imported::default() };
         out.relink.color_mode = d.color_mode;
         out.relink.filters = self.filter_links(d, same_doc)?;
         out.relink.template_names = self.symbol_variants.iter().map(|(name, v)| (name.clone(), v.of.clone())).collect();
