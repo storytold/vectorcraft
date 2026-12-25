@@ -8433,9 +8433,13 @@ the shape of an earlier merge, also after an original shape has moved.
 When a Shaper Group's own Transform effect makes copies, each copy holds the faces and strokes the group draws and
 carries the raster effects listed before that effect, such as Drop Shadow. A group with a fill or stroke of its own and a
 geometry effect listed after the copies keeps one set of raster effects around all of them instead. So does a group with
-a visible Rasterize effect also listed before that Transform effect, and one with a linked opacity mask, a 3D
-effect, Crop Marks, Vector Halftone, a live-effect plug-in that paints, a perspective, or a painted fill or stroke with
-geometry effects of its own. The group's
+a visible Rasterize effect also listed before that Transform effect, and one with a linked opacity mask,
+Crop Marks, Vector Halftone, a live-effect plug-in that paints, a perspective, or a painted fill or stroke with
+geometry effects of its own. The copies of the solids that a 3D effect of the group or of any other object draws carry
+those raster effects too, and each shadow is drawn once. On any object with a 3D effect, a visible Rasterize
+or color adjustment also listed before that Transform effect, a linked opacity mask, or a live-effect plug-in
+that paints listed after the 3D effect keeps one set of raster effects around all the copies of the solids instead. The
+group's
 Pathfinder effects combine those faces and strokes and leave the original shapes out. `effect.expandAppearance` on a
 group with a geometry or Pathfinder effect, or with a painted fill or stroke of its own, turns it into an ordinary group
 without its original shapes.
@@ -14190,17 +14194,16 @@ directly and names it by its `id`; an `xml` that isn't one such filter is an err
 or group's own Transform effect with copies is drawn on each copy, its user space moved, turned, reflected and scaled
 with the copy; one listed after it is drawn once around all the copies. A copy's filter `scale` stops at 0.001 and
 1000, so a filter with `scale` 600 on a 200% copy runs at 1000. One filter runs around all the copies instead when the
-object has a linked opacity mask, a 3D effect, Crop Marks, Vector Halftone, or a painted fill or stroke with
+object has a linked opacity mask, a 3D effect on a fill or stroke or listed after the Transform effect, Crop Marks,
+Vector Halftone, or a painted fill or stroke with
 geometry effects of its own; when a path, group or layer has a live-effect plug-in that paints; when an effect that copies
 do not carry, such as a color adjustment, is also listed before the Transform effect; on a Shaper Group with a
 painted fill or stroke of its own and a geometry effect listed after the copies; and on any object other than a path,
-compound path, compound shape, type, image, symbol instance, group or layer, such as a blend. The copies of type and of
-a symbol instance in perspective are made flat, each with its own filter, and then projected. On a path or
-compound path with its own Rasterize effect, each copy places the image Rasterize made, which includes a filter listed
-before Rasterize, when every visible effect from
-the first visible Transform effect after Rasterize on is a Transform effect, with Random on or off. With another
-visible effect there, such as a Drop Shadow, Rasterize makes one image of all the copies; the description of Effect ›
-Rasterize below gives the other limits. A Transform effect without copies leaves the
+compound path, compound shape, type, image, symbol instance, group or layer, such as a blend. The copies of the solids
+that an object's 3D effect listed before the Transform effect draws carry the filter too. The copies of type and of
+a symbol instance in perspective are made flat, each with its own filter, and then projected. When each copy places the
+image that a Rasterize effect made, as the description of Effect › Rasterize below says, the image includes a filter
+listed before Rasterize. A Transform effect without copies leaves the
 `scale`, `origin` and `axes` of a filter as they are, on the object and on its copies. `ui.svgFilterDialog {}` opens Apply
 SVG Filter (New, Edit, Delete, Import…), and from the Appearance panel it edits which filter an applied effect runs;
 `ui.importSvgFilter {}` picks an SVG file and imports its filters.
@@ -19285,7 +19288,8 @@ they move the image that Rasterize makes of the art before them. When they make 
 copy carries the image, copies of copies included, for up to 1,001 places in all with the original. Past that, or
 where the object is drawn through other art (for example, with a 3D effect or Vector Halftone), Rasterize makes one
 image of the moved art and all its copies. The same holds where an earlier Transform makes copies that carry the
-raster effects listed before it (for example, Drop Shadow, Transform with copies, Rasterize, Transform), for type and
+raster effects listed before it (for example, Drop Shadow or an SVG filter, Transform with copies, Rasterize,
+Transform), for type and
 images in perspective, and for type whose frame has effects, a brush, transparency, more than one fill or stroke, or
 a hidden one. The Transform effects turn and scale type about the box of its letters and its painted frame, without
 its inline graphics.
@@ -21723,11 +21727,20 @@ effect, flat and unlit. Every face shows the point of the art it is made from: a
 with the twist and taper undone, a Revolve's surface the point of the profile that sweeps through it, and a Revolve's
 end cap the paint of its rim. Transparent stops and a pattern's gaps are clear in the texture. This placement is
 VectorCraft's own rule. A gradient fitted to type fits its layout, and art inside a clipping path keeps the part of the
-gradient that the clipping path shows. A contour gradient, a gradient along or across a stroke, a freeform gradient on
-type or on art inside a clipping path, a gradient on art that a Transform, Free Distort or Warp effect changes before the
-3D effect, a pattern on art that a Transform effect with Transform Patterns changes before it, and the paint of a Revolve's or
-an Extrude & Bevel's side that shows graphics are exported in one color, the average of the gradient's stops, or gray
-for a pattern. So is a pattern that the document does not have. A solid with a library surface has no texture of its
+gradient that the clipping path shows. The effects before the 3D effect, of the object, its groups, and its fill or
+stroke, move the paint as they move it on flat art: a gradient follows Transform, Free Distort and the Warp effects, and
+a pattern follows Transform with Transform Patterns on. When that gives a paint that the 3D effect draws a different
+place on each copy of a Transform effect, each copy is a solid of its own; otherwise, as for a pattern with Transform
+Patterns off, the copies are one solid. One Transform makes at most 64 such solids. Past that, when the copies of an
+Extrude & Bevel or Inflate would have more faces than one object takes, when the group would pass the 4,096 shapes that
+an effect takes, and before a 3D (Classic) effect, the copies are one solid. They are one solid too, however
+many there are, when the 3D effect is on a fill or stroke, with the Transform on the object or on that fill or stroke. A
+paint that would differ between copies that are one solid is one color: a gradient, and a pattern with Transform Patterns on. A contour gradient, a gradient along or across a
+stroke, a freeform gradient on type, on art inside a clipping path or on art that one of these effects moves, and the
+paint of a Revolve's or an Extrude & Bevel's side that shows graphics are exported in one color, the average of the
+gradient's stops, or gray for a pattern, and `warnings` says so. A pattern that the document does not have is gray
+without a warning, except where copies that are one solid would each have it in a different place: `warnings` then
+reports it as a paint in one color. A solid with a library surface has no texture of its
 gradient or pattern either: the surface's own base color replaces the paint, and a surface without one takes the paint's
 one color.
 Graphics mapped onto a plane or onto Extrude & Bevel's front or back cap (`threeD.mapGraphic`) are exported as a PNG
@@ -21801,8 +21814,8 @@ picture, and leaves them out. Graphics mapped onto an object with a library surf
 shows its own maps. The reply's `warnings` names certain changes and omissions, such as maps scaled down to
 4096 pixels along a side, and is not a full list. No warning is added for maps left out because they have no effect on
 the surface, for a factor drawn into a picture (a color in OBJ, or a normal map's strength in OBJ, USDA and USDZ),
-for a mirror image that OBJ draws beside a picture, or for a gradient or pattern exported in one color because of its
-kind or its place, such as a contour gradient. The pictures of one
+for a mirror image that OBJ draws beside a picture, or for a gradient or pattern exported in one color under a library
+surface. The pictures of one
 asset with a library surface take at most 128 MiB, and so does a whole `.gltf` file, which holds them as base64. In OBJ,
 USDA and USDZ, where a picture that several materials share counts once, they also hold at most 536,870,912 pixels, the
 PNG maps prepared for them take at most 128 MiB, and drawing them takes at most 2,147,483,648 pixels, equal pictures
