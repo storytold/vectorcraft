@@ -2317,7 +2317,7 @@ fn drawn_mask(doc: Option<&Document>, art: &Node) -> Option<Node> {
     shown.visible = true;
     let outlined = crate::reshape::outlined_mask_art(doc, &shown, None);
     let mut holder = Node::group(outlined.id, vec![Arc::new(outlined)]);
-    in_region(false, || crate::bake::with_clipping_path(false, || members_as_drawn(doc, &mut holder)));
+    as_painted(|| members_as_drawn(doc, &mut holder));
     if DrawnFrame::spent() && holds_undrawn(&holder) {
         return None;
     }
@@ -2394,6 +2394,12 @@ pub(crate) fn in_region<T>(region: bool, f: impl FnOnce() -> T) -> T {
     let out = f();
     IN_REGION.set(around);
     out
+}
+
+/// Run `f` for painted art, such as that of an opacity mask, also inside a clipping path that an export
+/// bakes ([`crate::bake::with_clipping_path`]) or that other art is made for ([`in_region`]).
+pub(crate) fn as_painted<T>(f: impl FnOnce() -> T) -> T {
+    in_region(false, || crate::bake::with_clipping_path(false, f))
 }
 
 /// Is the art being made part of a clipping path, here ([`in_region`]) or in an export

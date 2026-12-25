@@ -695,8 +695,8 @@ fn masks_as_art(
         let available = nodes.left();
         let refusals = vectorcraft_doc::live::generation_refusals();
         let mut art = Node::group(NodeId(0), vec![mask.drawn_art()]);
-        // The mask is painted art, also that of an object in a clipping path an export bakes.
-        crate::bake::with_clipping_path(false, || {
+        // The mask is painted art, also that of an object in a clipping path.
+        crate::group::as_painted(|| {
             if members_as_drawn(doc, &mut art, nodes, IN_MASK) {
                 members_as_art(doc, &mut art, outline, nodes, &[], (0, IN_MASK));
                 masks_as_art(doc, &mut art, outline, nodes, &mut MaskOwner::any(), (depth + 1, IN_MASK));
