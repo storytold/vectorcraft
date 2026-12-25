@@ -1255,8 +1255,10 @@ fn three_d_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Option<Rect>> {
     if !effects::has_revolve(n) && !effects::has_solid(n) {
         return None;
     }
-    let doc = Some(symbols.document());
-    let art = effects::three_d_bounds_art_in(doc, n)?;
+    let placed = crate::placed_document::shown_resources(symbols, n);
+    let placed_symbols = placed.as_deref().map(|d| d.symbol_boxes().quick());
+    let symbols = placed_symbols.as_ref().unwrap_or(symbols);
+    let art = effects::three_d_bounds_art_in(Some(symbols.document()), n)?;
     Some(three_d_art_bounds(symbols, &art))
 }
 

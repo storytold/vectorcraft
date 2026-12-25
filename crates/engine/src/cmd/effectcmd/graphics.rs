@@ -115,6 +115,7 @@ fn map_graphic(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "select an object with a 3D effect"));
     }
     let mut edits = Vec::with_capacity(targets.len());
+    let within = effects::three_d_document(d, targets.iter().filter_map(|(id, ..)| d.node(*id)));
     for &(id, item, index) in &targets {
         let n = d.node(id).ok_or(EngineError::NoNode(id))?;
         let Some(effect) = n.appearance.effects_at(item).and_then(|fx| fx.get(index)).filter(|e| effects::is_three_d(&e.id)) else {
@@ -149,16 +150,16 @@ fn map_graphic(s: &mut Session, p: &Value) -> Result<Value> {
             // A graphic on the side starts fitting inside the side unrolled about x = 0, short of
             // its cut; one on a cap inside the object's bounds.
             let fit = if side {
-                effects::graphic_side_size(Some(d), n, item, index).map(|(w, h)| effects::graphic_fitting_scale(w, h, art))
+                effects::graphic_side_size(Some(&within), n, item, index).map(|(w, h)| effects::graphic_fitting_scale(w, h, art))
             } else {
-                effects::graphic_frame_at(Some(d), n, item, index).map(|frame| frame.fitting_scale(art))
+                effects::graphic_frame_at(Some(&within), n, item, index).map(|frame| frame.fitting_scale(art))
             };
             if let Some(fit) = fit {
                 graphic.scale = fit;
             }
         }
         let params = effects::with_graphic(&effects::merged_params(&effect.id, &effect.params), &graphic);
-        effects::validate_three_d_at_in(Some(d), n, &effect.id, &params, (item, index)).map_err(|e| bad(C, e))?;
+        effects::validate_three_d_at_in(Some(&within), n, &effect.id, &params, (item, index)).map_err(|e| bad(C, e))?;
         edits.push((id, item, index, graphic));
     }
     let first = edits.first().map(|(.., g)| g.to_value());
@@ -246,6 +247,7 @@ fn map_art(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "select an object with a 3D effect"));
     }
     let mut edits = Vec::with_capacity(targets.len());
+    let within = effects::three_d_document(d, targets.iter().filter_map(|(id, ..)| d.node(*id)));
     for &(id, item, index) in &targets {
         let n = d.node(id).ok_or(EngineError::NoNode(id))?;
         let Some(effect) = n.appearance.effects_at(item).and_then(|fx| fx.get(index)).filter(|e| effects::is_three_d(&e.id)) else {
@@ -261,10 +263,10 @@ fn map_art(s: &mut Session, p: &Value) -> Result<Value> {
         }
         if let Some(surface) = surface {
             // Art that can't be built has no surfaces: the effect's own check says why.
-            let surfaces = match effects::map_surfaces_at(Some(d), n, item, index) {
+            let surfaces = match effects::map_surfaces_at(Some(&within), n, item, index) {
                 Some(surfaces) => surfaces,
                 None => {
-                    effects::validate_three_d_at_in(Some(d), n, &effect.id, &merged, (item, index)).map_err(|e| bad(C, e))?;
+                    effects::validate_three_d_at_in(Some(&within), n, &effect.id, &merged, (item, index)).map_err(|e| bad(C, e))?;
                     vec![]
                 }
             };
@@ -310,7 +312,7 @@ fn map_art(s: &mut Session, p: &Value) -> Result<Value> {
                 params[key] = json!(on);
             }
         }
-        effects::validate_three_d_at_in(Some(d), n, &effect.id, &params, (item, index)).map_err(|e| bad(C, e))?;
+        effects::validate_three_d_at_in(Some(&within), n, &effect.id, &params, (item, index)).map_err(|e| bad(C, e))?;
         let state = |p: &Value| {
             let on = |key: &str| p.get(key).and_then(Value::as_bool).unwrap_or(false);
             (effects::surface_maps(p), on(effects::MAP_SHADE), on(effects::MAP_INVISIBLE))

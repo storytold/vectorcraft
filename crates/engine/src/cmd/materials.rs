@@ -451,6 +451,7 @@ fn apply_surface(s: &mut Session, p: &Value, surface: Option<SurfaceMaterial>) -
     let rendered = surface.as_ref().is_some_and(|s| s.base_color.is_some() || !s.maps.is_empty() || s.unlit || s.emissive != [0.0; 3]);
     let value = surface.as_ref().map_or_else(|| json!({"roughness": 1.0, "metallic": 0.0}), |s| json!(s));
     let mut changes = Vec::new();
+    let within = effects::three_d_document(doc, ids.iter().filter_map(|id| doc.node(*id)));
     for id in ids {
         let node = doc.node(id).ok_or(EngineError::NoNode(id))?;
         let found = effect_at(node);
@@ -473,7 +474,7 @@ fn apply_surface(s: &mut Session, p: &Value, surface: Option<SurfaceMaterial>) -
             effect.params[effects::RENDER]["mode"] = json!("rendered");
         }
         if effect.visible {
-            effects::validate_three_d_at_in(Some(doc), node, &effect.id, &effect.params, (item, index)).map_err(|e| bad(C, e))?;
+            effects::validate_three_d_at_in(Some(&within), node, &effect.id, &effect.params, (item, index)).map_err(|e| bad(C, e))?;
         } else {
             effects::validate_three_d_params(&effect.id, &effect.params).map_err(|e| bad(C, e))?;
         }
@@ -484,7 +485,7 @@ fn apply_surface(s: &mut Session, p: &Value, surface: Option<SurfaceMaterial>) -
         } else {
             stack.push(effect.clone());
         }
-        if rendered && let Some(warning) = effects::rendered_warning(doc, &candidate) {
+        if rendered && let Some(warning) = effects::rendered_warning(&within, &candidate) {
             return Err(bad(C, warning));
         }
         if found.is_some_and(|(_, _, old)| old == &effect) {

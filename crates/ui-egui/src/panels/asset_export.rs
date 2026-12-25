@@ -272,8 +272,9 @@ pub(crate) fn collect_and_show(app: &mut VectorcraftApp, p: &Value) -> Result<Va
 /// graphics mapped onto its faces or its library material's maps
 /// ([`vectorcraft_engine::cmd::fileio::draws_textures`])? The object is built to find out.
 fn writes_textures(doc: &vectorcraft_doc::Document, asset: &ExportAsset) -> bool {
-    let nodes = asset.nodes.iter().filter_map(|id| doc.node(*id));
-    vectorcraft_render::effects::three_d_meshes_of_in(Some(doc), nodes)
+    let nodes = || asset.nodes.iter().filter_map(|id| doc.node(*id));
+    let doc = &*vectorcraft_render::effects::three_d_document(doc, nodes());
+    vectorcraft_render::effects::three_d_meshes_of_in(Some(doc), nodes())
         .is_ok_and(|parts| vectorcraft_engine::cmd::fileio::draws_textures(doc, &parts))
 }
 

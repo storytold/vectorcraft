@@ -2,16 +2,20 @@
 //! it does not hold as paths: a symbol instance its symbol's art placed by the instance, a blend its
 //! key objects and steps, an envelope its bent art, a repeat its copies, a gradient mesh the
 //! flat-colored pieces Expand cuts it into, an Intertwine its members with the parts raised over
-//! others, a clipping group (or a layer with a clipping mask) its art inside the clipping path. Each
-//! becomes a plain group of that art, keeping its transparency, so the solids build from what the
-//! object shows. Images build no solid: they are traced first.
+//! others, a placed document the art of its file inside its crop, a clipping group (or a layer with a
+//! clipping mask) its art inside the clipping path. Each becomes a plain group of that art, keeping
+//! its transparency, so the solids build from what the object shows. Images build no solid: they are
+//! traced first.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData, Rect, SubPath};
 use craft_pathops as po;
-use vectorcraft_doc::{Appearance, AppearanceItem, BlendSpacing, Document, FillLayer, Node, NodeKind, RepeatKind};
+use vectorcraft_doc::color::Paint;
+use vectorcraft_doc::swatches::{node_paints, override_paints};
+use vectorcraft_doc::{Appearance, AppearanceItem, BlendSpacing, Document, FillLayer, Node, NodeKind, RepeatKind, SymbolBoxes};
 
 use super::{MAX_MEMBERS, Scope, geometry, is_container, members, mesh_paint, profile, region, reshape_members, solid_paints};
 use crate::{GeomContext, is_geometry, is_pathfinder};
@@ -22,9 +26,9 @@ const MAX_DEPTH: usize = 64;
 /// The most objects resolving one 3D effect's art may visit or make: every object listed (hidden
 /// ones and guides included), every object resolved ([`resolves`]), every blend step, bent object of
 /// an envelope, copy of a repeat, piece of a gradient mesh and member of an Intertwine made (with the
-/// copies of members it raises), and every object cut to a clipping path. A symbol that
-/// holds instances of another repeats that symbol's art at every level, so art with few visible
-/// objects can still take this many steps.
+/// copies of members it raises), every object of a placed document's art, in the files placed in it
+/// too, and every object cut to a clipping path. A symbol that holds instances of another repeats
+/// that symbol's art at every level, so art with few visible objects can still take this many steps.
 pub(super) const MAX_WORK: usize = 1 << 18;
 
 /// The most times resolving one 3D effect's art may cut an image's frame to a clipping path to
@@ -49,9 +53,90 @@ pub(crate) fn image_refusal(label: &str) -> String {
 const MESH_SUBDIVISION: usize = 8;
 
 /// Is `n` a live object whose evaluated art a 3D effect builds solids from: a blend, an envelope, a
-/// repeat, a gradient mesh or an Intertwine? A placed document draws flat with one.
+/// repeat, a gradient mesh, an Intertwine or a placed document? Not a placed document that Outline
+/// mode shows as its box crossed from corner to corner ([`vectorcraft_doc::placed_document::Crossed`]):
+/// that box is no art of its file.
 pub(crate) fn resolves_live(n: &Node) -> bool {
-    matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Mesh(_) | NodeKind::Intertwine { .. })
+    match n.kind {
+        NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Mesh(_) | NodeKind::Intertwine { .. } => true,
+        NodeKind::PlacedDocument(_) => !vectorcraft_doc::placed_document::crossed(),
+        _ => false,
+    }
+}
+
+/// Does `n` hold a placed document, in it, in the opacity masks of the objects in it, or in the art
+/// of the symbols they show? In an envelope whose Distort Pattern Fills makes tiles part of its art,
+/// the art of the patterns that objects paint with counts too. Patterns that the tiles paint with
+/// stay fills, so their art does not, unless another such envelope around that one makes their tiles
+/// part of its art. No placed document of a document without images has a file, so none counts there.
+pub fn shows_placed_document(symbols: &SymbolBoxes, n: &Node) -> bool {
+    /// Whether `around` is the first or the largest number given for `name`.
+    fn rises<'a>(most: &mut HashMap<&'a str, usize>, name: &'a str, around: usize) -> bool {
+        let rises = most.get(name).is_none_or(|m| *m < around);
+        if rises {
+            most.insert(name, around);
+        }
+        rises
+    }
+    if symbols.document().images.is_empty() {
+        return false;
+    }
+    // The symbols and the patterns walked, with the most such envelopes around them so far: fewer
+    // make no more tiles part of the art.
+    let (mut seen, mut patterns) = (HashMap::new(), HashMap::new());
+    // The objects left, each with how many envelopes around it have still to make tiles of its fills.
+    let mut left = vec![(n, 0usize)];
+    while let Some((n, around)) = left.pop() {
+        let mut inside = around;
+        let mut symbol = |name: &str| {
+            if let Some(s) = symbols.symbol(name)
+                && rises(&mut seen, &s.name, around)
+            {
+                left.push((&s.art, around));
+            }
+        };
+        match &n.kind {
+            NodeKind::PlacedDocument(_) => return true,
+            NodeKind::SymbolInstance { symbol: name, .. } => symbol(name),
+            NodeKind::Text(t) => t.runs.iter().filter_map(|r| r.inline.as_ref()).for_each(|i| symbol(&i.symbol)),
+            // A symbol whose art holds an instance of itself in an envelope would count without end.
+            // Envelopes in symbols nest past the depth of one symbol's art, up to the drawn depth.
+            NodeKind::Envelope { options, .. } if options.patterns() => inside = (around + 1).min(vectorcraft_doc::depth::MAX_DRAWN_DEPTH),
+            _ => {}
+        }
+        if inside > 0 {
+            for paint in node_paints(n).chain(override_paints(n)) {
+                if let Paint::Pattern { pattern, .. } = paint
+                    && rises(&mut patterns, pattern, inside)
+                    && let Some(def) = symbols.document().pattern(pattern)
+                {
+                    left.extend(def.art.iter().map(|a| (&**a, inside - 1)));
+                }
+            }
+        }
+        if let Some(m) = &n.extras().mask {
+            // An envelope bends a linked mask with the object and leaves an unlinked one as it is.
+            left.push((&m.art, if m.linked { around } else { 0 }));
+        }
+        left.extend(n.children().into_iter().flatten().map(|c| (&**c, inside)));
+    }
+    false
+}
+
+/// `doc` as commands give it to the 3D effects of `nodes`: with the files of its placed documents
+/// read and their resources added ([`Document::with_placed_art`]) when one of `nodes` shows a
+/// placed document, so that the solids build from its art and their faces find its patterns. The
+/// colors of that art link to the swatches of its file
+/// ([`Document::separate_placed_swatches`]), not to different ones of `doc` with the same names.
+/// Drawing uses the files read already ([`Document::with_read_resources`]) and does not call this.
+pub fn three_d_document<'d, 'n>(doc: &'d Document, nodes: impl IntoIterator<Item = &'n Node>) -> Cow<'d, Document> {
+    let symbols = doc.symbol_boxes();
+    if !nodes.into_iter().any(|n| shows_placed_document(&symbols, n)) {
+        return Cow::Borrowed(doc);
+    }
+    let mut own = doc.clone();
+    own.separate_placed_swatches();
+    Cow::Owned(own.with_placed_art().into_owned())
 }
 
 /// Is `n` a symbol instance, a live object [`resolves_live`] takes or a clipping group or layer?
@@ -127,9 +212,10 @@ fn fewest_of(doc: Option<&Document>, n: &Node, depth: usize, placed: bool) -> us
 /// is one [`resolves`] takes, otherwise a group with `n`'s id, appearance and transparency holding
 /// that art (a symbol instance's symbol art from `doc`). A Shaper group becomes a plain group
 /// without its original shapes, which are not drawn, so the first piece of the art made from it is
-/// not taken for them. An error names what can't be resolved: an image, a missing symbol, art nested
-/// or numbering past the limits, or a clipping path too complex to cut the art with. `label` is the
-/// effect's name. The art is cut for the solid effect `n` carries ([`resolve_for`]).
+/// not taken for them. An error names what can't be resolved: an image, a missing symbol, a placed
+/// document whose file isn't read, art nested or numbering past the limits, or a clipping path too
+/// complex to cut the art with. `label` is the effect's name. The art is cut for the solid effect `n`
+/// carries ([`resolve_for`]).
 pub(crate) fn resolve<'a>(doc: Option<&Document>, n: &'a Node, label: &str) -> Result<Cow<'a, Node>, String> {
     let every_fill = super::solid(&n.appearance.effects).is_some_and(|(_, fx)| super::is_plane(&fx.id));
     resolve_for(doc, n, label, every_fill)
@@ -156,7 +242,8 @@ fn resolve_with<'a>(doc: Option<&Document>, n: &'a Node, label: &str, every_fill
     if !needs(n) {
         return Ok(without_originals(n));
     }
-    let mut r = Resolver { doc, label, every_fill, place, leaves: 0, work: 0, cuts: 0, shown: None };
+    let unmounted = doc.is_some_and(|d| shows_placed_document(&d.symbol_boxes(), n));
+    let mut r = Resolver { host: doc, unmounted, mounted: None, label, every_fill, place, leaves: 0, work: 0, cuts: 0, shown: None };
     let children = r.content(n, 0);
     #[cfg(test)]
     WORK.with(|w| w.set(r.work));
@@ -200,7 +287,13 @@ thread_local! {
 }
 
 struct Resolver<'a> {
-    doc: Option<&'a Document>,
+    /// The document the art is in.
+    host: Option<&'a Document>,
+    /// Does the art show a placed document whose resources [`Self::mount`] has still to look for?
+    unmounted: bool,
+    /// `host` with the resources of its placed files that it lacks, once [`Self::mount`] has added
+    /// them.
+    mounted: Option<Document>,
     label: &'a str,
     /// Does each fill a clipping path cuts become a piece of its own ([`resolve_for`])?
     every_fill: bool,
@@ -225,6 +318,22 @@ struct Shown {
 }
 
 impl Resolver<'_> {
+    /// The document that the symbols of the art are looked up in. The art of a placed document names
+    /// the resources of its file under names of their own, so they are never taken for those of the
+    /// host, nor those of the host for the file's, whichever art is being resolved.
+    fn doc(&self) -> Option<&Document> {
+        self.mounted.as_ref().or(self.host)
+    }
+
+    /// Before a live object that can hold a placed document is evaluated: add the resources of the
+    /// placed files read already to [`Self::doc`] when the art shows one, once for all the art. No
+    /// file is read for it.
+    fn mount(&mut self) {
+        if std::mem::take(&mut self.unmounted) {
+            self.mounted = self.host.and_then(Document::with_read_resources);
+        }
+    }
+
     /// Count `steps` more objects visited or made, or an error past [`MAX_WORK`].
     fn spend(&mut self, steps: usize) -> Result<(), String> {
         self.work = self.work.saturating_add(steps);
@@ -297,7 +406,7 @@ impl Resolver<'_> {
         match &n.kind {
             NodeKind::SymbolInstance { symbol, xf } => {
                 let missing = || format!("{label} can't build a solid from the instance of symbol \"{symbol}\": the symbol's art isn't available");
-                let doc = self.doc.ok_or_else(missing)?;
+                let doc = self.doc().ok_or_else(missing)?;
                 let sym = doc.symbols.iter().find(|s| s.name == *symbol).ok_or_else(missing)?;
                 // Counted before the art is placed, so a symbol past the limit is never copied:
                 // first its own objects, which the instance's overrides keep, then the most
@@ -320,7 +429,8 @@ impl Resolver<'_> {
                     return Err(self.too_many());
                 }
                 self.spend(made)?;
-                let steps: Vec<Arc<Node>> = crate::expand_live(self.doc, n).into_iter().map(Arc::new).collect();
+                self.mount();
+                let steps: Vec<Arc<Node>> = crate::expand_live(self.doc(), n).into_iter().map(Arc::new).collect();
                 Ok(self.list(&steps, depth + 1)?.0)
             }
             NodeKind::Mesh(m) => {
@@ -336,19 +446,28 @@ impl Resolver<'_> {
                 // Counted before the copies are made, as a blend's steps are. An envelope makes those
                 // of the repeats and blends in it as it bends them.
                 let made = match &n.kind {
-                    NodeKind::Repeat(r) => r.instances(self.doc),
-                    NodeKind::Envelope { content, .. } => fewest_objects(self.doc, content, 0, false).0,
+                    NodeKind::Repeat(r) => r.instances(self.doc()),
+                    NodeKind::Envelope { content, .. } => fewest_objects(self.doc(), content, 0, false).0,
                     _ => 0,
                 };
                 if self.leaves.saturating_add(made) > MAX_MEMBERS {
                     return Err(self.too_many());
                 }
-                // Evaluation reserves each object before it makes it, out of what the limit has left.
-                let mut left = MAX_WORK.saturating_sub(self.work);
-                let art = crate::live::expand_live_charged(self.doc, n, &mut left);
-                self.work = MAX_WORK - left;
-                let art: Vec<Arc<Node>> = art.ok_or_else(|| self.too_much_work())?.into_iter().map(Arc::new).collect();
-                Ok(self.list(&art, depth + 1)?.0)
+                self.evaluated(n, depth)
+            }
+            NodeKind::PlacedDocument(p) => {
+                let Some(read) = p.art_read(self.doc()).0.filter(|read| !read.is_preview()) else {
+                    return Err(format!(
+                        "{label} can't build a solid from the placed document \"{}\": its file isn't read. Relink or update it in the Links panel, or place fewer files inside one another.",
+                        p.link.name()
+                    ));
+                };
+                // Counted before the art or the resources of the file are copied. The files placed
+                // in it are placed documents in that art, counted in turn.
+                if self.work.saturating_add(read.art.count_with_masks()) > MAX_WORK {
+                    return Err(self.too_much_work());
+                }
+                self.evaluated(n, depth)
             }
             _ if n.clips() => {
                 let Some((first, rest)) = kids(n).split_first() else { return Ok(vec![]) };
@@ -378,6 +497,17 @@ impl Resolver<'_> {
             }
             _ => Ok(self.list(n.editing_children(), depth + 1)?.0),
         }
+    }
+
+    /// The art that live object `n` evaluates to, listed. Evaluation takes no more objects than
+    /// [`MAX_WORK`] has left, and reserves them before it makes them where it can.
+    fn evaluated(&mut self, n: &Node, depth: usize) -> Result<Vec<Arc<Node>>, String> {
+        self.mount();
+        let mut left = MAX_WORK.saturating_sub(self.work);
+        let art = crate::live::expand_live_charged(self.doc(), n, &mut left);
+        self.work = MAX_WORK - left;
+        let art: Vec<Arc<Node>> = art.ok_or_else(|| self.too_much_work())?.into_iter().map(Arc::new).collect();
+        Ok(self.list(&art, depth + 1)?.0)
     }
 
     /// The visible members of `children` as plain art: images refused, guides and the original

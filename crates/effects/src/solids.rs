@@ -24,6 +24,7 @@ pub use classic::{CLASSIC_EXTRUDE, CLASSIC_ROTATE, ROTATE_SURFACES, SHADING_COLO
 
 mod source;
 pub(crate) use source::{resolve, resolve_for, resolves_live, without_instance_pathfinder};
+pub use source::{shows_placed_document, three_d_document};
 
 pub(crate) mod graphics;
 pub use graphics::map_art::{
@@ -456,8 +457,8 @@ pub fn validate_solid(n: &Node, id: &str, p: &Value) -> Result<(), String> {
     validate_solid_in(None, n, id, p)
 }
 
-/// [`validate_solid`] with the symbols of `doc`: a symbol instance, a live object other than a placed
-/// document and a clipping group build from the art they show ([`resolve`]).
+/// [`validate_solid`] with the symbols of `doc`: a symbol instance, a live object and a clipping
+/// group build from the art they show ([`resolve`]).
 pub fn validate_solid_in(doc: Option<&Document>, n: &Node, id: &str, p: &Value) -> Result<(), String> {
     validate_solid_for(doc, n, id, p, (None, None))
 }
@@ -643,9 +644,8 @@ pub(crate) fn object_profile(n: &Node, label: &str) -> Result<(PathData, FillRul
     profile(n).ok_or_else(|| match n.kind {
         NodeKind::Text(_) => format!("{label} requires a shape with at least two anchors"),
         NodeKind::Image(_) => source::image_refusal(label),
-        NodeKind::PlacedDocument(_) => format!("{label} can't build a solid from a placed document: expand it first with Object › Expand."),
         _ => format!(
-            "{label} currently requires a path, compound path, type, group, blend, envelope, repeat, gradient mesh, Intertwine or symbol instance. Expand other objects first."
+            "{label} currently requires a path, compound path, type, group, blend, envelope, repeat, gradient mesh, Intertwine, placed document or symbol instance. Expand other objects first."
         ),
     })
 }
@@ -802,11 +802,10 @@ pub(crate) fn members(n: &Node, label: &str) -> Result<Vec<Profile>, String> {
                 let what = match &c.kind {
                     NodeKind::Image(_) => return Err(source::image_refusal(label)),
                     NodeKind::Path { clipping: true, .. } => "clipping paths",
-                    NodeKind::PlacedDocument(_) => "placed documents",
                     _ => "other objects",
                 };
                 return Err(format!(
-                    "{label} on a group needs paths, compound paths, type, groups, clipping groups, blends, envelopes, repeats, gradient meshes, Intertwine groups and symbol instances: release or expand its {what} first."
+                    "{label} on a group needs paths, compound paths, type, groups, clipping groups, blends, envelopes, repeats, gradient meshes, Intertwine groups, placed documents and symbol instances: release or expand its {what} first."
                 ));
             };
             if w.out.len() >= MAX_MEMBERS {
@@ -2943,8 +2942,8 @@ pub fn solid_art(n: &Node) -> Option<Node> {
     solid_art_in(None, n)
 }
 
-/// [`solid_art`] with the symbols of `doc`: a symbol instance, a live object other than a placed
-/// document and a clipping group, alone or in a group, build from the art they show ([`resolve`]).
+/// [`solid_art`] with the symbols of `doc`: a symbol instance, a live object and a clipping group,
+/// alone or in a group, build from the art they show ([`resolve`]).
 /// `None` too when that art can't be resolved.
 pub fn solid_art_in(doc: Option<&Document>, n: &Node) -> Option<Node> {
     solid_art_reporting(doc, n, Build::Vector, &mut None)
@@ -3829,9 +3828,9 @@ pub fn three_d_meshes(n: &Node) -> Result<Vec<SolidMesh>, String> {
     three_d_meshes_in(None, n)
 }
 
-/// [`three_d_meshes`] with the symbols of `doc`: a symbol instance, a live object other than a placed
-/// document and a clipping group build from the art they show ([`resolve`]), and each surface that
-/// Map Art maps a symbol onto is a mesh of its own ([`MeshGraphics::map`]).
+/// [`three_d_meshes`] with the symbols of `doc`: a symbol instance, a live object and a clipping
+/// group build from the art they show ([`resolve`]), and each surface that Map Art maps a symbol onto
+/// is a mesh of its own ([`MeshGraphics::map`]).
 pub fn three_d_meshes_in(doc: Option<&Document>, n: &Node) -> Result<Vec<SolidMesh>, String> {
     meshes_within(doc, n, &mut 0, MAX_MESH_TRIANGLES)
 }

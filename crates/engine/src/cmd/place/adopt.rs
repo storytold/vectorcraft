@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use vectorcraft_brush::{Brush, BrushKind};
 use vectorcraft_color::{Paint, Swatch};
+use vectorcraft_doc::placed_document::RESOURCE_PREFIX;
 use vectorcraft_doc::{AppearanceItem, CompositeFont, Document, ImageBlob, Node, NodeKind, PatternDef, Symbol};
 use vectorcraft_tools::distort::perspective::{attachment, release};
 
@@ -1340,6 +1341,126 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
     }
     leave_planes(nodes);
     Ok(images.iter().filter_map(|(old, (new, _))| new.as_ref().filter(|new| *new != old).map(|new| (old.clone(), new.clone()))).collect())
+}
+
+/// `nodes`, and the resources they use, use symbols, patterns, images and swatches that `src`, a copy
+/// of `dst`, has from its placed files under names of their own ([`RESOURCE_PREFIX`]). Point them at
+/// copies in `src` that have the names they have in their files, for [`adopt`] to bring in as
+/// Object › Expand does. Where `nodes` also use another resource of that name, a copy takes a free
+/// variant, and a color keeps its look without the link to its swatch. A copy replaces a definition
+/// of `src` that `nodes` do not use, so `src` serves only to adopt `nodes` from then on.
+pub(crate) fn take_file_names(dst: &Document, src: &mut Document, nodes: &mut [Node]) {
+    let used = collect_resources(src, nodes, false).0;
+    let of_file = |name: &str, held: bool| if held { None } else { name_in_file(name).map(str::to_owned) };
+    let images = file_names(&used.images, |k| of_file(k, dst.images.contains_key(k)), |a, b| src.images.get(a) == src.images.get(b));
+    let symbol = |name: &str| src.symbols.iter().find(|s| s.name == name);
+    let symbols = file_names(
+        &used.symbols,
+        |k| of_file(k, dst.symbols.iter().any(|s| s.name == k)),
+        |a, b| {
+            symbol(a).zip(symbol(b)).is_some_and(|(x, y)| {
+                let named = Symbol { name: y.name.clone(), ..x.clone() };
+                same_symbol(dst, &named, y) && SymbolOptions::of(src, a) == SymbolOptions::of(src, b)
+            })
+        },
+    );
+    let patterns = file_names(
+        &used.patterns,
+        |k| of_file(k, dst.pattern(k).is_some()),
+        |a, b| src.pattern(a).zip(src.pattern(b)).is_some_and(|(x, y)| same_pattern(dst, &PatternDef { name: y.name.clone(), ..x.clone() }, y)),
+    );
+    let private = src.private_placed_swatches();
+    let mut swatches = file_names(
+        &used.swatches,
+        |k| private.get(k).map(|w| w.name.clone()),
+        |a, b| src.swatch(a).zip(src.swatch(b)).is_some_and(|(x, y)| Swatch { name: y.name.clone(), ..x.clone() } == *y),
+    );
+    for (mounted, name) in &mut swatches {
+        if name.0.as_deref() != private.get(mounted).map(|w| w.name.as_str()) {
+            *name = (None, false);
+        }
+    }
+
+    let none = Renames::new();
+    let mut rename = |r: Ref| rename_ref(r, [&images, &symbols, &patterns, &none, &swatches, &none]);
+    for n in nodes {
+        refs(n, &mut rename);
+    }
+    let mut new_symbols = vec![];
+    for (old, new) in copies(&symbols) {
+        let Some(mut def) = symbol(old).cloned() else { continue };
+        def.name = new.to_owned();
+        refs(Arc::make_mut(&mut def.art), &mut rename);
+        new_symbols.push((def, SymbolOptions::of(src, old)));
+    }
+    let mut new_patterns = vec![];
+    for (old, new) in copies(&patterns) {
+        let Some(mut def) = src.pattern(old).cloned() else { continue };
+        def.name = new.to_owned();
+        for art in &mut def.art {
+            refs(Arc::make_mut(art), &mut rename);
+        }
+        new_patterns.push(def);
+    }
+    let mut new_swatches = vec![];
+    for (old, new) in copies(&swatches) {
+        let Some(mut def) = src.swatch(old).cloned() else { continue };
+        def.name = new.to_owned();
+        paint_refs(&mut def.paint, &mut rename);
+        new_swatches.push(def);
+    }
+    let new_images: Vec<_> = copies(&images).into_iter().filter_map(|(old, new)| Some((new.to_owned(), src.images.get(old)?.clone()))).collect();
+
+    src.images.extend(new_images);
+    for (def, options) in new_symbols {
+        let name = def.name.clone();
+        match src.symbols.iter_mut().find(|s| s.name == name) {
+            Some(held) => *held = def,
+            None => src.symbols.push(def),
+        }
+        options.give(src, &name);
+    }
+    for def in new_patterns {
+        match src.pattern_mut(&def.name) {
+            Some(held) => *held = def,
+            None => src.patterns.push(def),
+        }
+    }
+    for def in new_swatches {
+        match src.swatch_mut(&def.name) {
+            Some(held) => *held = def,
+            None => src.swatches.push(def),
+        }
+    }
+}
+
+/// What each of the `used` resources from a placed file is called once it has the name it has in its
+/// file (`in_file`; `None` for the document's own): that name, or a free variant where another used
+/// resource that is not the `same` has it. Each is copied under its new name.
+fn file_names(used: &[String], in_file: impl Fn(&str) -> Option<String>, same: impl Fn(&str, &str) -> bool) -> Renames {
+    let mut out = Renames::new();
+    // The names in use, each with the resource that has it.
+    let mut taken: BTreeMap<String, &str> = used.iter().filter(|name| in_file(name).is_none()).map(|name| (name.clone(), name.as_str())).collect();
+    for name in used {
+        let Some(base) = in_file(name) else { continue };
+        let new = unique_name(&base, |c| taken.get(c).is_some_and(|held| !same(held, name)));
+        taken.entry(new.clone()).or_insert(name);
+        out.insert(name.clone(), (Some(new), true));
+    }
+    out
+}
+
+/// The name in its file of the resource `mounted` of a placed document ([`RESOURCE_PREFIX`]), the
+/// file placed in others as well.
+fn name_in_file(mounted: &str) -> Option<&str> {
+    let (mut rest, mut files) = (mounted, 0);
+    while let Some(inner) = rest.strip_prefix(RESOURCE_PREFIX) {
+        (rest, files) = (inner, files + 1);
+    }
+    for _ in 0..files {
+        rest = rest.split_once('/')?.1;
+    }
+    (files > 0 && !rest.is_empty()).then_some(rest)
 }
 
 /// Take `nodes`, and all they hold, off the perspective planes of the document they come from, as

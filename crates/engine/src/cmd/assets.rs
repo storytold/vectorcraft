@@ -258,9 +258,10 @@ fn add_3d(s: &mut Session, p: &Value) -> Result<Value> {
     let mut ids = d.paint_order(ids);
     ids.dedup();
     let mut textured = HashSet::new();
+    let within = vectorcraft_render::effects::three_d_document(d, ids.iter().filter_map(|id| d.node(*id)));
     for id in &ids {
         let n = d.node(*id).ok_or_else(|| bad(C, format!("no such object {0}", id.0)))?;
-        let parts = vectorcraft_render::effects::three_d_meshes_in(Some(d), n).map_err(|e| {
+        let parts = vectorcraft_render::effects::three_d_meshes_in(Some(&within), n).map_err(|e| {
             let what = n.name.clone().unwrap_or_else(|| format!("#{}", id.0));
             bad(C, format!("{what} can't be exported in 3D: {e}"))
         })?;
@@ -409,6 +410,8 @@ type NamedFiles = Vec<(String, Vec<u8>)>;
 /// `size` pixels counted in `budget`, and the warnings of their library materials.
 fn meshes_3d(d: &vectorcraft_doc::Document, ids: &[u64], size: u32, budget: &mut TextureBudget) -> Result<(NamedFiles, Vec<String>)> {
     const C: &str = "assets.export3D";
+    let shown = ids.iter().filter_map(|id| d.asset(*id)).flat_map(|a| &a.nodes).filter_map(|node| d.node(*node));
+    let d = &*vectorcraft_render::effects::three_d_document(d, shown);
     let mut reads = TextureReads::default();
     // Every file's name, compared without case: a later file that would take one gets -2, -3…
     let mut taken: HashSet<String> = HashSet::new();

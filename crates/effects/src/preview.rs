@@ -1609,12 +1609,16 @@ impl<'s, 'd> Drawn<'s, 'd> {
         if counted {
             self.charge_instance()?;
         }
-        if self.three_d
-            && let Some(art) = revolve_art_in(doc, n).or_else(|| solid_art_in(doc, n))
-        {
-            // The builders retain later geometry on the projected group. Measure it after that
-            // geometry too; item-level effects are handled by the ordinary member traversal.
-            return Some((self.own_art(&art).map_or(art, |(art, _)| art), false));
+        if self.projects(n) {
+            // The resources of placed files are added once for all the objects measured.
+            let shown = crate::shows_placed_document(self.symbols, n);
+            let placed = shown.then(|| self.symbols.placed_resources()).flatten();
+            let doc = placed.as_deref().or(doc);
+            if let Some(art) = revolve_art_in(doc, n).or_else(|| solid_art_in(doc, n)) {
+                // The builders retain later geometry on the projected group. Measure it after that
+                // geometry too; item-level effects are handled by the ordinary member traversal.
+                return Some((self.own_art(&art).map_or(art, |(art, _)| art), false));
+            }
         }
         let inner = |trim| n.children().is_some_and(|ch| ch.iter().any(|c| self.needs_drawn_art(c, false, trim)));
         let required = |art: Option<Node>| art.map(|art| (art, false));

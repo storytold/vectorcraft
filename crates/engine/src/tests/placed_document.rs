@@ -8710,6 +8710,110 @@ fn flattening_regression_eligible_placed_gradients_stay_vector() {
     }
 }
 
+/// Every 3D effect applies to a placed document in one undo step and draws the solids of its file's
+/// art, and Expand Appearance keeps those solids: their faces use the pattern of the file, which joins
+/// the document beside its own pattern of the same name.
+#[test]
+fn three_d_effects_build_the_solids_of_a_placed_document() {
+    use vectorcraft_doc::PatternDef;
+    use vectorcraft_render::effects;
+
+    let dir = Folder::new("placed-3d-solids");
+    let src = dir.file("card.vectorcraft");
+    let tile = |side: f64, c: [u8; 3]| {
+        let art = Node::path(NodeId(900), shapes::rectangle(Rect::new(0.0, 0.0, side, side)), look(c));
+        PatternDef::new("Tile", vec![std::sync::Arc::new(art)])
+    };
+    let swatch = |name: &str, c: [u8; 3]| vectorcraft_color::Swatch {
+        name: name.into(),
+        paint: Paint::solid(Color::rgb8(c[0], c[1], c[2])),
+        global: true,
+        spot: false,
+    };
+    // The tile of the file also shows its symbol and two of its swatches.
+    let mut file = Document::new(100.0, 50.0);
+    let mut own = tile(10.0, BLUE);
+    for (i, name) in ["Ink", "Own"].into_iter().enumerate() {
+        file.swatches.push(swatch(name, BLUE));
+        let linked = Paint::Solid { color: Color::rgb8(BLUE[0], BLUE[1], BLUE[2]), swatch: Some(name.into()), tint: 1.0 };
+        let square = shapes::rectangle(Rect::new(2.0, 2.0, 4.0, 4.0));
+        own.art.push(std::sync::Arc::new(Node::path(NodeId(901 + i as u64), square, Appearance::basic(linked, Paint::None, 0.0))));
+    }
+    let star = |c: [u8; 3]| vectorcraft_doc::Symbol {
+        dynamic: false,
+        name: "Star".into(),
+        art: std::sync::Arc::new(Node::path(NodeId(905), shapes::rectangle(Rect::new(0.0, 0.0, 2.0, 2.0)), look(c))),
+    };
+    file.symbols.push(star(BLUE));
+    let instance = NodeKind::SymbolInstance { symbol: "Star".into(), xf: craft_geom::Affine::IDENTITY };
+    own.art.push(std::sync::Arc::new(Node::new(NodeId(906), instance)));
+    file.patterns.push(own);
+    let id = file.alloc_id();
+    let tiled = Appearance::basic(vectorcraft_doc::pattern::pattern_paint("Tile"), Paint::None, 0.0);
+    let layer = file.layers[0].id;
+    file.insert(Some(layer), 0, Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), tiled)).unwrap();
+    write(&src, &vectorcraft_format::save_file(&file));
+
+    for effect in ["threeD.extrude", "threeD.classicExtrude", "threeD.inflate", "threeD.rotate", "threeD.classicRotate", "threeD.revolve"] {
+        let mut s = session();
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        d.patterns.push(tile(20.0, RED));
+        d.swatches.push(swatch("Ink", RED));
+        d.symbols.push(star(RED));
+        let id = place(&mut s, &src);
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        let undo = s.doc().unwrap().history.undo.len();
+        s.execute("effect.apply", &json!({"effect": effect, "item": null})).unwrap_or_else(|e| panic!("{effect}: {e}"));
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "{effect}");
+        let solid = {
+            let d = &s.doc().unwrap().doc;
+            let n = d.node(id).unwrap();
+            effects::revolve_art_in(Some(d), n).or_else(|| effects::solid_art_in(Some(d), n)).unwrap_or_else(|| panic!("{effect} draws a solid"))
+        };
+        s.execute("effect.expandAppearance", &json!({})).unwrap_or_else(|e| panic!("{effect}: {e}"));
+        let d = &s.doc().unwrap().doc;
+        let n = d.node(id).unwrap();
+        assert!(matches!(n.kind, NodeKind::Group { .. }), "{effect}: {:?}", n.kind);
+        let (a, b) = (n.geometric_bounds().unwrap(), solid.geometric_bounds().unwrap());
+        for off in [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1] {
+            assert!(off.abs() < 1.0, "{effect}: {a:?}, drawn {b:?}");
+        }
+        let mut tiles = std::collections::BTreeSet::new();
+        n.walk(&mut |c| {
+            tiles.extend(c.appearance.items.iter().filter_map(|item| match item.paint() {
+                Paint::Pattern { pattern, .. } => Some(pattern.clone()),
+                _ => None,
+            }));
+        });
+        assert_eq!(tiles.iter().map(String::as_str).collect::<Vec<_>>(), ["Tile 2"], "{effect}");
+        let named: Vec<&str> = d.patterns.iter().map(|p| p.name.as_str()).filter(|name| name.contains("Tile")).collect();
+        assert_eq!(named, ["Tile", "Tile 2"], "{effect}");
+        let used = d.pattern("Tile 2").unwrap();
+        assert_eq!(used.tile.width(), 10.0, "{effect}: the pattern of the file");
+        // The tile's symbol and swatches join the document too. The document defines Ink differently,
+        // so the color of the file keeps its look without that link.
+        let paints: Vec<Paint> = used.art.iter().filter_map(|n| n.appearance.items.first()).map(|item| item.paint().clone()).collect();
+        let blue = Color::rgb8(BLUE[0], BLUE[1], BLUE[2]);
+        let own = Paint::Solid { color: blue, swatch: Some("Own".into()), tint: 1.0 };
+        for paint in [&Paint::solid(blue), &own] {
+            assert!(paints.contains(paint), "{effect}: {paint:?} in {paints:?}");
+        }
+        assert!(!paints.iter().any(|p| matches!(p, Paint::Solid { swatch: Some(name), .. } if name != "Own")), "{effect}: {paints:?}");
+        let shown: Vec<&str> = used
+            .art
+            .iter()
+            .filter_map(|n| if let NodeKind::SymbolInstance { symbol, .. } = &n.kind { Some(symbol.as_str()) } else { None })
+            .collect();
+        assert_eq!(shown, ["Star 2"], "{effect}");
+        let star = &d.symbols.iter().find(|s| s.name == "Star 2").unwrap().art;
+        assert_eq!(star.appearance.items[0].paint(), &Paint::solid(blue), "{effect}: the symbol of the file");
+        assert_eq!(d.swatch("Own").unwrap().paint, Paint::solid(blue), "{effect}");
+        let names = d.patterns.iter().map(|p| &p.name).chain(d.symbols.iter().map(|s| &s.name)).chain(d.swatches_iter().map(|w| &w.name));
+        let mounted: Vec<_> = names.filter(|name| name.starts_with("placed:")).collect();
+        assert!(mounted.is_empty(), "{effect}: {mounted:?}");
+    }
+}
+
 #[test]
 fn print_preflight_leaves_saved_placed_preview_resolution_unchecked() {
     let dir = Folder::new("print-preflight-placed-preview-resolution");

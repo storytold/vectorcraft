@@ -754,6 +754,11 @@ impl ReadDocument {
         if key == self.key { self.named.0.get_or_init(make).clone() } else { make() }
     }
 
+    /// Whether this is the saved preview, one image, and not the file.
+    pub fn is_preview(&self) -> bool {
+        self.preview
+    }
+
     /// The art to put in the document that shows the file, in place of the placed document.
     fn expanded_art(&self) -> &Node {
         self.linked.as_ref().unwrap_or(&self.art)
@@ -1409,7 +1414,7 @@ impl Document {
     /// or nothing without one, as in [`Self::with_placed_art`]. `None` when no resources are
     /// missing. A document whose placed files are mounted for output ([`Self::with_placed_art`])
     /// holds their resources.
-    pub(crate) fn with_read_resources(&self) -> Option<Document> {
+    pub fn with_read_resources(&self) -> Option<Document> {
         if self.images.is_empty() || self.placed_reads.brush_dependencies.is_some() {
             return None;
         }

@@ -1259,12 +1259,11 @@ fn the_light_in_a_distorted_repeater_is_rounded_once() {
     assert!(lights.iter().all(|light| light == "topLeft"), "{lights:?}");
 }
 
-/// A placed document draws flat with a 3D effect, so its art in a group is without the effect.
-#[test]
-fn a_3d_effect_on_a_live_member_that_draws_flat_is_left_out() {
+/// A placed document 300 pt wide whose file, read already, shows the 100 pt square.
+fn placed_square(key: &str) -> NodeKind {
     let placed = vectorcraft_doc::PlacedDocument {
-        link: vectorcraft_doc::LinkInfo::new("/art/flat-member.vectorcraft"),
-        key: "flat-member".into(),
+        link: vectorcraft_doc::LinkInfo::new(format!("/art/{key}.vectorcraft")),
+        key: key.into(),
         bounding: false,
         page_box: Default::default(),
         width: 300.0,
@@ -1274,18 +1273,25 @@ fn a_3d_effect_on_a_live_member_that_draws_flat_is_left_out() {
     };
     let file = (Document::new(0.0, 0.0), Node::group(NodeId(0), vec![Arc::new(square_at_100())]), Rect::new(0.0, 0.0, 300.0, 300.0));
     vectorcraft_doc::placed_document::prime(&placed, Default::default(), file);
-    let member =
-        with_effect(Node::new(NodeId(20), NodeKind::PlacedDocument(Box::new(placed))), effect(crate::solids::EXTRUDE, serde_json::json!({})));
+    NodeKind::PlacedDocument(Box::new(placed))
+}
+
+/// Outline mode shows a placed document as its crossed box, which draws flat with a 3D effect, so
+/// that box in a group is without the effect.
+#[test]
+fn a_3d_effect_on_a_live_member_that_draws_flat_is_left_out() {
+    let member = with_effect(Node::new(NodeId(20), placed_square("flat-member")), effect(crate::solids::EXTRUDE, serde_json::json!({})));
     let g = with_effect(Node::group(NodeId(10), vec![Arc::new(member)]), effect("distort.transform", serde_json::json!({"moveH": 50})));
+    let _crossed = vectorcraft_doc::placed_document::Crossed::set(true);
     let art = evaluate_container(None, &g).unwrap();
     let member = &art.children().unwrap()[0];
     assert!(member.appearance.effects.is_empty(), "{:?}", member.appearance.effects);
     let w = member.geometric_bounds().unwrap().width();
-    assert!((w - 100.0).abs() < 0.1, "{w}");
+    assert!((w - 300.0).abs() < 0.1, "{w}");
 }
 
-/// An envelope, a repeat, a gradient mesh or an Intertwine in a group keeps its 3D effect, with its
-/// other effects in their order, on the group of its art, as a blend does.
+/// An envelope, a repeat, a gradient mesh, an Intertwine or a placed document in a group keeps its 3D
+/// effect, with its other effects in their order, on the group of its art, as a blend does.
 #[test]
 fn live_objects_in_a_group_keep_their_3d_effects() {
     let solid = || effect(crate::solids::EXTRUDE, serde_json::json!({}));
@@ -1305,7 +1311,13 @@ fn live_objects_in_a_group_keep_their_3d_effects() {
     let square = shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0));
     let mesh = vectorcraft_doc::live::GradientMesh::for_path(&square, 1, 1, Color::BLACK, vectorcraft_doc::live::MeshAppearance::Flat, 0.0).unwrap();
     let woven = NodeKind::Intertwine { children: vec![Arc::new(square_at_100())] };
-    let kinds = [("repeat", NodeKind::Repeat(grid)), ("envelope", envelope), ("gradient mesh", NodeKind::Mesh(mesh)), ("Intertwine", woven)];
+    let kinds = [
+        ("repeat", NodeKind::Repeat(grid)),
+        ("envelope", envelope),
+        ("gradient mesh", NodeKind::Mesh(mesh)),
+        ("Intertwine", woven),
+        ("placed document", placed_square("solid-member-of-a-group")),
+    ];
     for (what, kind) in kinds {
         for own in [vec![solid()], vec![solid(), scaled(50.0)], vec![scaled(50.0), solid()]] {
             let expected: Vec<String> = own.iter().map(|e| e.id.clone()).collect();

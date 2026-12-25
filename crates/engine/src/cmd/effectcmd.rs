@@ -5,6 +5,7 @@
 //! own stacks, groups and layers included (layers through `ids`), or with `target: "contents"`
 //! the objects inside them (see `appearance`).
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -294,7 +295,9 @@ fn refresh_deferred(s: &mut Session, p: &Value) -> Result<Value> {
 /// Report the first rendered 3D effect that keeps its shaded faces after an edit.
 fn with_render_warning(s: &Session, ids: &[NodeId], mut out: Value) -> Result<Value> {
     let d = &s.doc()?.doc;
-    if let Some(message) = ids.iter().filter_map(|id| d.node(*id)).find_map(|n| effects::rendered_warning(d, n)) {
+    let nodes = || ids.iter().filter_map(|id| d.node(*id));
+    let within = effects::three_d_document(d, nodes().filter(|n| effects::exports_three_d(n)));
+    if let Some(message) = nodes().find_map(|n| effects::rendered_warning(&within, n)) {
         out["warning"] = json!(message);
     }
     Ok(out)
@@ -647,15 +650,16 @@ pub(crate) fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     let of = aligned_effect_reference(s, p, &targets, item, C)?;
     let per: Vec<(NodeId, Option<ItemTarget>)> = targets.iter().copied().zip(item.per_target_of(s, of, &targets)).collect();
     if effects::is_three_d(id) {
+        let d = &s.doc()?.doc;
+        let within = effects::three_d_document(d, per.iter().filter(|(_, at)| at.is_some()).filter_map(|(target, _)| d.node(*target)));
         for &(target, at) in &per {
             let Some(at) = at else { continue };
-            let d = &s.doc()?.doc;
             let n = d.node(target).ok_or(EngineError::NoNode(target))?;
             // A new effect goes after the item's (or the object's) others.
             let on = at.effects_item(&n.appearance, C).ok().flatten();
             let on = on.and_then(|i| Some((Some(i), n.appearance.items.get(i)?.effects().len())));
             let on = on.unwrap_or((None, n.appearance.effects.len()));
-            effects::validate_three_d_at_in(Some(d), n, id, &effect.params, on).map_err(|e| bad(C, e))?;
+            effects::validate_three_d_at_in(Some(&within), n, id, &effect.params, on).map_err(|e| bad(C, e))?;
             if let Some(name) = effects::missing_symbol(d, &effect.params, None) {
                 return Err(bad(C, format!("no symbol named `{name}`")));
             }
@@ -1045,8 +1049,13 @@ fn set_params_on(s: &mut Session, p: &Value, index: usize, targets: &[EffectTarg
     {
         params["name"] = json!(svg_filter_name(s, xml, C)?);
     }
+    let d = &s.doc()?.doc;
+    let solids = targets.iter().filter(|_| visible != Some(false)).filter_map(|&(id, at, index)| {
+        let n = d.node(id)?;
+        effects::is_three_d(&n.appearance.effects_at(at)?.get(index)?.id).then_some(n)
+    });
+    let within = effects::three_d_document(d, solids);
     for &(id, target, index) in targets {
-        let d = &s.doc()?.doc;
         let n = d.node(id).ok_or(EngineError::NoNode(id))?;
         let effect = n.appearance.effects_at(target).and_then(|fx| fx.get(index));
         if warp_id.is_some() && effect.is_some_and(|e| e.id.strip_prefix("warp.").and_then(effects::WarpStyle::from_id).is_none()) {
@@ -1089,7 +1098,7 @@ fn set_params_on(s: &mut Session, p: &Value, index: usize, targets: &[EffectTarg
                 return Err(bad(C, format!("no symbol named `{name}`")));
             }
             if visible != Some(false) {
-                effects::validate_three_d_at_in(Some(d), n, to, &prospective, (target, index)).map_err(|e| bad(C, e))?;
+                effects::validate_three_d_at_in(Some(&within), n, to, &prospective, (target, index)).map_err(|e| bad(C, e))?;
             } else {
                 // Hidden, the effect draws nothing, so its object need not fit. The values given are
                 // checked, and after a change of 3D type so is every value it keeps.
@@ -2420,13 +2429,20 @@ fn expanded_art(
         // keeps it as its only member).
         Some((image, false)) => Some(rasterfx::replace_with_image(v, image)),
         image => {
+            // The solids of an object that shows a placed document are built in a copy of `d` that
+            // has the resources of its file.
+            let in_3d = !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && (effects::has_solid(&v) || effects::has_revolve(&v));
+            let mut within = in_3d.then(|| effects::three_d_document(d, [&v])).and_then(|within| match within {
+                Cow::Owned(within) => Some(within),
+                Cow::Borrowed(_) => None,
+            });
             // Found outside `try_complete`, so that art which draws no solids counts no failure.
-            let solids = !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && draws_solids(d, &v);
+            let solids = in_3d && draws_solids(within.as_ref().unwrap_or(d), &v);
             let m = raster.try_complete(|raster| {
                 if solids {
                     // A 3D effect on a group or layer, type, a symbol instance or a live object: the
                     // shaded faces of its solids.
-                    Ok::<_, OverBudget>(effects::expand_leaf(d, &v, &mut stroke_art))
+                    Ok::<_, OverBudget>(effects::expand_leaf(within.as_mut().unwrap_or(d), &v, &mut stroke_art))
                 } else if (container || matches!(n.kind, NodeKind::Text(_))) && (effects::has_solid(&v) || effects::has_revolve(&v)) {
                     // One that draws no solids leaves a group's members to expand on their own.
                     Ok(None)
@@ -2469,10 +2485,21 @@ fn expanded_art(
                 }
             });
             raster.strokes_left += usize::from(outline_failed);
-            let Some(m) = m.and_then(std::result::Result::ok).filter(|_| !outline_failed) else {
+            let Some(mut m) = m.and_then(std::result::Result::ok).filter(|_| !outline_failed) else {
                 leave(d, out, raster);
                 return None;
             };
+            // The images, patterns, symbols and swatches that the faces use join `d`.
+            if let (true, Some(within), Some(faces)) = (solids, &mut within, m.as_mut().and_then(|art| art.children_mut())) {
+                d.raise_next_id(within.peek_next_id());
+                let mut art: Vec<Node> = faces.drain(..).map(Arc::unwrap_or_clone).collect();
+                super::place::adopt::take_file_names(d, within, &mut art);
+                if super::place::adopt::adopt(d, within, &mut art, "Expand Appearance").is_err() {
+                    leave(d, out, raster);
+                    return None;
+                }
+                faces.extend(art.into_iter().map(Arc::new));
+            }
             // A 3D effect's shadow blurred by the light's Softness keeps its blur in the art: it
             // expands in turn, to an image.
             let m = if effects::has_solid(&v) || effects::has_revolve(&v) { m.map(|m| expand_raster_pieces(d, m, brushes, skip, raster)) } else { m };

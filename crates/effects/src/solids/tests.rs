@@ -2424,8 +2424,7 @@ fn a_3d_effect_on_a_group_turns_every_member_about_one_shared_axis() {
         children.push(Arc::new(Node::new(NodeId(5), NodeKind::PlacedDocument(Box::new(placed)))));
     }
     let err = validate_solid(&g, EXTRUDE, &json!({})).unwrap_err();
-    assert!(err.contains("release or expand its placed documents"), "{err}");
-    assert!(err.contains("blends, envelopes, repeats, gradient meshes, Intertwine groups and symbol instances"), "{err}");
+    assert!(err.contains("the placed document \"solid-member.vectorcraft\": its file isn't read"), "{err}");
     assert!(solid_art(&g).is_none(), "drawn as the group it is");
 }
 

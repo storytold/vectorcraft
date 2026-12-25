@@ -415,15 +415,15 @@ them all. The members stay editable: moving or editing one reshapes the solids. 
   when a solid is transparent.
 - When every solid is opaque, all members' faces are drawn in one back-to-front order; otherwise each solid is drawn
   on its own, the backmost member's first.
-- Hidden members and guides are left out. A group holding a placed document is refused with a message saying to
-  release or expand it. A group with more than 4,096 shapes, counting the pieces of its gradient meshes, is refused too.
+- Hidden members and guides are left out. A group with more than 4,096 shapes, counting the pieces of its gradient
+  meshes and the art of its placed documents, is refused.
 
 <a id="clipping-groups-blends-and-symbol-instances"></a>
 
 ## Clipping groups, live objects and symbol instances
 
 Every 3D effect (Extrude & Bevel, Extrude & Bevel (Classic), Inflate, Rotate, Rotate (Classic), Revolve and Revolve (Classic)) also applies to a clipping
-group, a blend, an envelope, a repeat, a gradient mesh, an Intertwine or a symbol instance, alone or inside a group or layer. The help page says that effects apply to
+group, a blend, an envelope, a repeat, a gradient mesh, an Intertwine, a placed document or a symbol instance, alone or inside a group or layer. The help page says that effects apply to
 objects, groups or layers ([Apply and modify effects](https://helpx.adobe.com/illustrator/desktop/special-effects-styles/apply-filter-effects/apply-and-modify-effects.html)),
 that a clipping mask hides everything outside its shape ([Clipping masks](https://helpx.adobe.com/illustrator/using/clipping-masks.html)),
 and that a blend is treated as one object ([Blending objects](https://helpx.adobe.com/illustrator/using/blending-objects.html)).
@@ -450,11 +450,18 @@ solids are ([Groups](#groups)), turned about one shared axis.
   nested more than 64 levels deep is refused.
 - Inside a 3D group, the geometry effects of a clipping group, a live object or a symbol instance reshape the art it shows,
   as a group's do. Inside a clipping group, a group's geometry effects reshape its members before the clip cuts them.
+- A placed document builds from the art of its file inside its crop, with the symbols and patterns of that file, also
+  where the document has others of the same names, and with the art of the files placed in that file. Expanding it
+  leaves the effect on a group of that art, which draws the same solids. A placed document whose file is missing, or
+  one nested in more files than drawing reads, is refused by name: relink or update it in the Links panel. Without a
+  solid it draws as it does with no 3D effect. So does a linked file that the canvas has not read yet, as after
+  opening a document that stores only its preview: the solid shows once the file is read, which a zoom past the
+  preview's resolution or an export does. In Outline mode it shows its crossed box.
 - Art whose symbol instances, live objects and clipping groups take more than 262,144 objects to go through (counting
-  hidden objects, and a symbol's art once for each instance that shows it) is refused.
+  hidden objects, and a symbol's art once for each instance that shows it) is refused. The art of a placed document
+  counts before it is copied.
 - The objects stay live: editing the clipping path, the blend's keys, the mesh's points or the symbol reshapes the solid.
-- A placed document is refused, alone or in a group: expand it first with Object › Expand.
-- An image is refused, alone or in a group: trace it first with Object › Image Trace › Make. The help page routes
+- An image is refused, alone, in a group or in the art of a placed document: trace it first with Object › Image Trace › Make. The help page routes
   images to 3D through Image Trace ([Create 3D vector artwork](https://helpx.adobe.com/illustrator/desktop/special-effects-styles/create-3d-graphics/create-3d-vector-artwork.html)).
   A hidden image in a group is left out like any hidden member. An image in a clipping group is left out when its
   frame, as its transform places it, lies wholly outside the area that every clipping path around it fills together
@@ -982,10 +989,10 @@ out, perspective). No Adobe software, assets, presets or bevel shapes were used.
   drawn in pieces about as long as a wall slice is wide (fewer near the limit of 32,768 facets). The piece drawn
   on top can still lie a few points behind another nearby piece.
 - Extrude & Bevel and Rotate retain planar shading. Colored Inflate uses smooth vector lighting; white-light Inflate keeps its original polygon shading; bounded cell triangulation leaves a cell flat when it contains a complete hole or an unusually complex/degenerate contour. Its geometric silhouette is still a polygon approximation.
-- Paths, compound paths, type, clipping groups, blends, envelopes, repeats, gradient meshes, Intertwine groups, symbol
-  instances and groups or layers of them (see
+- Paths, compound paths, type, clipping groups, blends, envelopes, repeats, gradient meshes, Intertwine groups, placed
+  documents, symbol instances and groups or layers of them (see
   [Groups](#groups) and [Clipping groups, live objects and symbol instances](#clipping-groups-blends-and-symbol-instances));
-  images have to be traced first, and placed documents expanded. Revolve on a group sweeps its members about one
+  images have to be traced first. Revolve on a group sweeps its members about one
   axis ([revolve.md](revolve.md)). One 3D effect per object.
 - Curves are followed within 1/2000 of the shape's size (at least 0.05 pt), so a small curve takes a few points
   and a large one up to 32. Extrude & Bevel and Inflate take up to 65,536 outline points and 163,840 faces for each
