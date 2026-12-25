@@ -27,7 +27,7 @@ pub fn glyphs_box(symbols: &SymbolBoxes, t: &TextObject, outset: f64) -> Option<
 
 /// How far `outer` reaches past `inner` on its farthest side: 0 when either has no box, and for
 /// differences that only rounding makes.
-fn past_box(outer: Option<Rect>, inner: Option<Rect>) -> f64 {
+pub fn past_box(outer: Option<Rect>, inner: Option<Rect>) -> f64 {
     let (Some(o), Some(i)) = (outer, inner) else { return 0.0 };
     let past = [i.x0 - o.x0, i.y0 - o.y0, o.x1 - i.x1, o.y1 - i.y1].into_iter().fold(0.0, f64::max);
     if past > 1e-6 { past } else { 0.0 }

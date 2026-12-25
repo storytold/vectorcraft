@@ -393,6 +393,7 @@ fn a_selected_ellipse_shows_its_pie_widgets() {
     app.select_tool("selection");
     let pies = marks(&mut app);
     assert_eq!(count(&pies, Form::Disc, pie::RADIUS_PX), 2);
+    // test-lint: allow all-unguarded the count above finds two marks of this radius
     assert!(pies.iter().filter(|m| m.radius == pie::RADIUS_PX).all(|m| m.join.is_some()), "each joined to its outline point");
     app.select_tool("directSelection");
     assert_eq!(count(&marks(&mut app), Form::Disc, pie::RADIUS_PX), 0);
