@@ -1,8 +1,8 @@
-use super::filters::{Filter, Predictor, Stream, decode, decode_into, encoded_len, fax_settings, io};
+use super::filters::{Cost, Filter, Predictor, Stream, decode, decode_into, encoded_len, fax_settings, io};
 use super::pixels::{Pixels, Spec, by_rows, by_samples, masked, source};
 use super::{
     Affine, Color, DictRef, HashMap, ImageBlob, ImageObject, Inks, Interp, Key, Lexer, Node, NodeId, NodeKind, Obj, Op, OpacityMask, Paint, PsError,
-    Rc, RefCell, Res, Shared, Space, find, matrix_of, process, ps_err,
+    Rc, RefCell, Res, Shared, Space, find, matrix_of, paint_bytes, process, ps_err,
 };
 use kurbo::Shape;
 
@@ -75,6 +75,9 @@ pub(crate) fn last_split() -> Option<(usize, usize)> {
 const MAX_SOURCES: usize = 32;
 /// The longest chain of filters over one pending file (real programs stack two or three).
 const MAX_FILTER_CHAIN: usize = 64;
+/// Operations one run of a filter counts as, whatever it reads: a decoder sets up its tables and
+/// its buffers before the first byte.
+const RUN_OPS: usize = 256;
 
 /// Most pixels an image may have.
 const MAX_PIXELS: usize = 1 << 26;
@@ -103,13 +106,15 @@ impl Interp<'_> {
         use Op::*;
         match op {
             CurrentFile => {
-                let stream = self.running.last().cloned().unwrap_or_else(|| Rc::new(RefCell::new(Stream::Current)));
+                let stream = self.running.last().unwrap_or(&self.program_file).clone();
                 self.push(Obj::File { stream, exec: false })?;
             }
             Filter => self.filter()?,
             ReadHexString | ReadString => {
                 let s = self.pop_str()?;
                 let Obj::File { stream: f, .. } = self.pop()? else { return ps_err("typecheck", "") };
+                // Before the file is read, so an error leaves its data where it was.
+                self.check_writable(&s)?;
                 let n = s.len();
                 let got = if op == ReadString { self.read(&f, n)? } else { self.read_hex(&f, n)? };
                 self.fill(s, &got)?;
@@ -118,6 +123,7 @@ impl Interp<'_> {
             ReadLine => {
                 let s = self.pop_str()?;
                 let Obj::File { stream: f, .. } = self.pop()? else { return ps_err("typecheck", "") };
+                self.check_writable(&s)?;
                 let (line, ended) = self.read_line(&f, s.len())?;
                 self.fill(s, &line)?;
                 self.push(Obj::Bool(ended))?;
@@ -134,12 +140,13 @@ impl Interp<'_> {
             }
             File => {
                 self.pop()?;
-                let name = self.pop()?.text().unwrap_or_else(|| Rc::from(""));
+                let name = self.pop()?;
                 // The standard files take what programs print (and give nothing); there is no
                 // file system to open others in.
-                if !matches!(&*name, "%stdout" | "%stderr" | "%stdin" | "%lineedit" | "%statementedit") {
+                if !["%stdout", "%stderr", "%stdin", "%lineedit", "%statementedit"].iter().any(|f| name.is(f)) {
                     return ps_err("invalidfileaccess", "file");
                 }
+                self.alloc(std::mem::size_of::<Stream>())?;
                 self.push(Obj::File { stream: Rc::new(RefCell::new(Stream::Buf { data: vec![], pos: 0, rgb: None })), exec: false })?;
             }
             Status => match self.pop()? {
@@ -219,13 +226,15 @@ impl Interp<'_> {
                     let bytes = s.borrow();
                     let mut lex = Lexer::new(&bytes);
                     // The whitespace after the token is read with it.
-                    lex.next()?.map(|o| {
+                    lex.next().map(|o| {
                         let immediate = lex.immediate;
                         let rest = lex.data().len();
-                        (o, immediate, bytes.len() - rest, rest)
+                        o.map(|o| (o, immediate, bytes.len() - rest, rest))
                     })
                 };
-                let Some((o, immediate, used, rest)) = read else { return self.push(Obj::Bool(false)) };
+                // The bytes gone through: up to the end when there is no token, or a broken one.
+                self.spend_bytes(if let Ok(Some((_, _, used, _))) = &read { *used } else { s.len() })?;
+                let Some((o, immediate, used, rest)) = read? else { return self.push(Obj::Bool(false)) };
                 let o = self.scanned(o, immediate)?;
                 self.push_interval(Obj::Str(s), used, rest)?;
                 self.push(o)?;
@@ -238,6 +247,10 @@ impl Interp<'_> {
             }
             _ => return ps_err("typecheck", "token"),
         }
+        // An executable name is given to the program here instead of being run.
+        if let Some(Obj::Exec(name)) = self.stack.last().cloned() {
+            self.count_name(&name)?;
+        }
         self.push(Obj::Bool(true))
     }
 
@@ -245,17 +258,29 @@ impl Interp<'_> {
     /// after it, and whether it has `//name`s in it.
     pub(in super::super) fn next_in(&mut self, f: &Rc<RefCell<Stream>>) -> Res<(Option<Obj>, bool)> {
         self.materialize(f)?;
-        Ok(match &mut *f.borrow_mut() {
-            Stream::Current => (self.lex.next()?, self.lex.immediate),
+        let (o, immediate, scanned) = match &mut *f.borrow_mut() {
+            Stream::Current => {
+                let left = self.lex.rest().len();
+                let o = self.lex.next();
+                let scanned = if o.is_ok() { left.saturating_sub(self.lex.rest().len()) } else { left };
+                (o, self.lex.immediate, scanned)
+            }
             Stream::Buf { data, pos, .. } => {
                 let rest = data.get(*pos..).unwrap_or_default();
                 let mut lex = Lexer::new(rest);
-                let o = lex.next()?;
-                *pos += rest.len() - lex.data().len();
-                (o, lex.immediate)
+                let o = lex.next();
+                // A broken token leaves the file where it was, after a scan of up to all the rest.
+                let mut scanned = rest.len();
+                if o.is_ok() {
+                    scanned -= lex.data().len();
+                    *pos += scanned;
+                }
+                (o, lex.immediate, scanned)
             }
-            Stream::Pending { .. } => (None, false),
-        })
+            Stream::Pending { .. } => return Ok((None, false)),
+        };
+        self.spend_bytes(scanned)?;
+        Ok((o?, immediate))
     }
 
     /// Up to `n` bytes of file `f`.
@@ -265,6 +290,7 @@ impl Interp<'_> {
             Stream::Current => {
                 let rest = self.lex.data();
                 let k = n.min(rest.len());
+                self.spend_bytes(k)?;
                 let v = rest.get(..k).unwrap_or_default().to_vec();
                 self.lex.advance(k);
                 v
@@ -272,6 +298,7 @@ impl Interp<'_> {
             Stream::Buf { data, pos, .. } => {
                 let start = (*pos).min(data.len());
                 let end = start.saturating_add(n).min(data.len());
+                self.spend_bytes(end - start)?;
                 *pos = end;
                 data.get(start..end).unwrap_or_default().to_vec()
             }
@@ -280,23 +307,26 @@ impl Interp<'_> {
     }
 
     /// Run `scan` over the bytes left in file `f`, in one slice, and consume as many of them as
-    /// it says it used. A file still pending after `materialize` has no bytes left.
+    /// it says it used, which count against the operation budget. A file still pending after
+    /// `materialize` has no bytes left.
     fn scan<T>(&mut self, f: &Rc<RefCell<Stream>>, scan: impl FnOnce(&[u8]) -> (T, usize)) -> Res<T> {
         self.materialize(f)?;
-        Ok(match &mut *f.borrow_mut() {
+        let (found, used) = match &mut *f.borrow_mut() {
             Stream::Current => {
                 let (found, used) = scan(self.lex.data());
                 self.lex.advance(used);
-                found
+                (found, used)
             }
             Stream::Buf { data, pos, .. } => {
                 let start = (*pos).min(data.len());
                 let (found, used) = scan(data.get(start..).unwrap_or_default());
                 *pos = start.saturating_add(used).min(data.len());
-                found
+                (found, used)
             }
-            Stream::Pending { .. } => scan(&[]).0,
-        })
+            Stream::Pending { .. } => scan(&[]),
+        };
+        self.spend_bytes(used)?;
+        Ok(found)
     }
 
     /// `readline` from `f` into a string of `n` bytes: the line, and whether it ended at a line
@@ -351,13 +381,14 @@ impl Interp<'_> {
     pub(in super::super) fn skip_hex_end(&mut self, f: &Rc<RefCell<Stream>>) -> Res {
         self.materialize(f)?;
         let blank = |b: &u8| b.is_ascii_whitespace() || *b == 0;
-        match &mut *f.borrow_mut() {
+        let blanks = match &mut *f.borrow_mut() {
             Stream::Current => {
                 let rest = self.lex.data();
                 let n = rest.iter().take_while(|b| blank(b)).count();
                 if rest.get(n) == Some(&b'>') {
                     self.lex.advance(n + 1);
                 }
+                n
             }
             Stream::Buf { data, pos, .. } => {
                 let rest = data.get(*pos..).unwrap_or_default();
@@ -365,17 +396,16 @@ impl Interp<'_> {
                 if rest.get(n) == Some(&b'>') {
                     *pos += n + 1;
                 }
+                n
             }
-            Stream::Pending { .. } => {}
-        }
-        Ok(())
+            Stream::Pending { .. } => 0,
+        };
+        self.spend_bytes(blanks)
     }
 
     /// Read bytes `got` into string `s` and push the part of `s` they fill.
     fn fill(&mut self, s: Shared<u8>, got: &[u8]) -> Res {
-        if !s.write(0, got) {
-            return ps_err("rangecheck", "");
-        }
+        self.write_str(&s, 0, got)?;
         self.push_interval(Obj::Str(s), 0, got.len())
     }
 
@@ -385,12 +415,35 @@ impl Interp<'_> {
         self.spend((n / 4096) as u64)
     }
 
+    /// The result of running a filter, `decoded`, once the work it did is counted against the
+    /// operation budget: what each run costs, and one operation for each 64 bytes of `cost`. That
+    /// has all the bytes a run that failed had made by then: a program catches the error, so one
+    /// that fails in a loop has to end too. A run past a limit ends the program, or leaves out an
+    /// image whose data is then measured and charged for ([`MEASURED_PER_OP`]): one operation for
+    /// each 512 bytes it made.
+    fn charge_run<T>(&mut self, cost: Cost, decoded: Res<T>) -> Res<T> {
+        let made = match &decoded {
+            Ok(_) => 0, // `charge_decoded` counts them, against the memory budget too.
+            Err(PsError::Limit(_)) => cost.made / 512,
+            Err(_) => cost.made / 64,
+        };
+        self.spend((RUN_OPS + made + cost.searched / 64) as u64)?;
+        decoded
+    }
+
     /// `filter`: a file that decodes its source. Over the program's own data it decodes when
     /// first read (the data follows the operator that reads it); over other data, at once.
     fn filter(&mut self) -> Res {
-        let name = self.pop()?.text().ok_or(PsError::Ps("typecheck", "filter".into()))?;
+        // The filter keeps its name and its delimiter: both are counted before they are copied.
+        let name = self.pop()?;
+        self.alloc(name.text_len())?;
+        self.spend_bytes(name.text_len())?;
+        let name = name.text().ok_or(PsError::Ps("typecheck", "filter".into()))?;
         let sub = if &*name == "SubFileDecode" {
-            let eod = self.pop_str()?.to_vec();
+            let eod = self.pop_str()?;
+            self.alloc(eod.len())?;
+            self.spend_bytes(eod.len())?;
+            let eod = eod.to_vec();
             // The count bounds what the filter reads, not what it allocates: a stream of several
             // megabytes read through `currentfile N () /SubFileDecode filter` gives its length.
             let count = usize::try_from(self.pop_int()?).map_err(|_| PsError::Ps("rangecheck", "a count".into()))?;
@@ -444,7 +497,9 @@ impl Interp<'_> {
                     None => {
                         let mut b = f.borrow_mut();
                         let Stream::Buf { data, pos, .. } = &mut *b else { return io("filter") };
-                        let (out, used, rgb) = decode(&spec, data.get(*pos..).unwrap_or_default())?;
+                        let mut cost = Cost::default();
+                        let run = decode(&spec, data.get(*pos..).unwrap_or_default(), &mut cost);
+                        let (out, used, rgb) = self.charge_run(cost, run)?;
                         self.charge_decoded(out.len())?;
                         *pos = pos.saturating_add(used);
                         Stream::Buf { data: out, pos: 0, rgb }
@@ -453,18 +508,24 @@ impl Interp<'_> {
             }
             Obj::Str(s) => {
                 self.alloc(s.borrow().len())?;
-                let (data, _, rgb) = decode(&spec, &s.borrow())?;
+                let mut cost = Cost::default();
+                let run = decode(&spec, &s.borrow(), &mut cost);
+                let (data, _, rgb) = self.charge_run(cost, run)?;
                 self.charge_decoded(data.len())?;
                 Stream::Buf { data, pos: 0, rgb }
             }
             p @ Obj::Array { .. } => {
                 let raw = self.gather(&p, max_data())?;
-                let (data, _, rgb) = decode(&spec, &raw)?;
+                let mut cost = Cost::default();
+                let run = decode(&spec, &raw, &mut cost);
+                let (data, _, rgb) = self.charge_run(cost, run)?;
                 self.charge_decoded(data.len())?;
                 Stream::Buf { data, pos: 0, rgb }
             }
             _ => return ps_err("typecheck", "filter"),
         };
+        // The file object itself, and the filter it may keep.
+        self.alloc(std::mem::size_of::<Stream>() + std::mem::size_of::<Filter>())?;
         let stream = Rc::new(RefCell::new(stream));
         // A reusable stream reads its source when it is made: the data follows the operator.
         if &*spec_name == "ReusableStreamDecode" {
@@ -477,7 +538,11 @@ impl Interp<'_> {
     pub(in super::super) fn peek_all(&mut self, f: &Rc<RefCell<Stream>>) -> Res<Vec<u8>> {
         self.materialize(f)?;
         Ok(match &*f.borrow() {
-            Stream::Buf { data, pos, .. } => data.get(*pos..).unwrap_or_default().to_vec(),
+            Stream::Buf { data, pos, .. } => {
+                let left = data.get(*pos..).unwrap_or_default();
+                self.spend_bytes(left.len())?;
+                left.to_vec()
+            }
             _ => vec![],
         })
     }
@@ -512,18 +577,21 @@ impl Interp<'_> {
         };
         let mut buf: Option<(Vec<u8>, Option<u8>)> = None;
         for spec in &chain {
+            let mut cost = Cost::default();
             buf = Some(match buf.take() {
                 None => {
                     let (data, rgb) = match &from {
                         Some(r) => {
                             let mut b = r.borrow_mut();
                             let Stream::Buf { data, pos, .. } = &mut *b else { return io("filter") };
-                            let (out, used, rgb) = decode(spec, data.get(*pos..).unwrap_or_default())?;
+                            let run = decode(spec, data.get(*pos..).unwrap_or_default(), &mut cost);
+                            let (out, used, rgb) = self.charge_run(cost, run)?;
                             *pos = pos.saturating_add(used);
                             (out, rgb)
                         }
                         None => {
-                            let (out, used, rgb) = decode(spec, self.lex.data())?;
+                            let run = decode(spec, self.lex.data(), &mut cost);
+                            let (out, used, rgb) = self.charge_run(cost, run)?;
                             self.lex.advance(used);
                             (out, rgb)
                         }
@@ -532,7 +600,8 @@ impl Interp<'_> {
                     (data, rgb)
                 }
                 Some((prev, was)) => {
-                    let (data, _, rgb) = decode(spec, &prev)?;
+                    let run = decode(spec, &prev, &mut cost);
+                    let (data, _, rgb) = self.charge_run(cost, run)?;
                     self.charge_decoded(data.len())?;
                     (data, rgb.or(was))
                 }
@@ -656,8 +725,8 @@ impl Interp<'_> {
     /// program's data with Flate or LZW last among its filters (and no predictor): the filters
     /// before it are decoded as usual, and it decodes into the rows read alone, dropping the
     /// others as it goes. `None` (nothing read) for other data, or rows read that would still be
-    /// more than the reader holds.
-    fn read_rows(&mut self, s: &Spec, row: usize, step: usize) -> Res<Option<Vec<u8>>> {
+    /// more than the reader holds. `held` is the bytes counted for them, also when it fails.
+    fn read_rows(&mut self, s: &Spec, row: usize, step: usize, held: &mut usize) -> Res<Option<Vec<u8>>> {
         let ([Source::File(f)], oh) = (s.sources.as_slice(), s.h.div_ceil(step)) else { return Ok(None) };
         let (chain, from) = match &*f.borrow() {
             Stream::Pending { chain, from } => (chain.clone(), from.clone()),
@@ -669,6 +738,7 @@ impl Interp<'_> {
         }
         let Some(kept) = row.checked_mul(oh).filter(|k| *k <= max_data()) else { return Ok(None) };
         self.alloc(kept)?;
+        *held = kept;
         // The compressed data: what the filters before the last one decode, or the file itself.
         let compressed = if head.is_empty() {
             None
@@ -729,13 +799,14 @@ impl Interp<'_> {
         self.spend_bytes(seen)?;
         used?;
         *f.borrow_mut() = Stream::Buf { data: vec![], pos: 0, rgb: None };
-        rows.resize(kept, 0);
+        self.pad(&mut rows, kept);
         Ok(Some(rows))
     }
 
     /// Leave out image `s` (too large to read), skipping its data: `None`, the image it gives.
     fn leave_out(&mut self, s: &Spec) -> Res<Option<Pixels>> {
         self.out.warn(TOO_LARGE);
+        self.out.leave_out();
         let n = if s.stencil.is_some() { 1 } else { s.space.n() };
         let per_source = if s.sources.len() > 1 { 1 } else { n };
         let bytes = (s.w.saturating_mul(per_source).saturating_mul(usize::from(s.bpc))).div_ceil(8).saturating_mul(s.h);
@@ -751,7 +822,7 @@ impl Interp<'_> {
     /// `n` bytes of image data from `src` (zeros past its end).
     fn source_bytes(&mut self, src: &Source, n: usize) -> Res<Vec<u8>> {
         let mut v = self.read_sources(std::slice::from_ref(src), n, n)?.pop().unwrap_or_default();
-        v.resize(n, 0);
+        self.pad(&mut v, n);
         Ok(v)
     }
 
@@ -765,6 +836,12 @@ impl Interp<'_> {
             self.unalloc(n);
         }
         read
+    }
+
+    /// Fill image data `v` up to `n` bytes with zeros, and note how many its source didn't have.
+    fn pad(&mut self, v: &mut Vec<u8>, n: usize) {
+        self.out.miss(n.saturating_sub(v.len()));
+        v.resize(n, 0);
     }
 
     /// Up to `n` bytes from each of `sources`, read in turn as an image reads several data sources
@@ -794,10 +871,11 @@ impl Interp<'_> {
                     }
                     Source::Proc(p) => {
                         self.call(p.clone())?;
-                        let s = self.pop_str()?.to_vec();
+                        let s = self.pop_str()?;
                         self.alloc(s.len())?;
+                        self.spend_bytes(s.len())?;
                         copied = s.len();
-                        s
+                        s.to_vec()
                     }
                 };
                 *e = chunk.is_empty();
@@ -819,9 +897,12 @@ impl Interp<'_> {
         let src = self.pop()?;
         let mut font = None;
         if let Some(Obj::Dict(d)) = self.stack.last().cloned() {
-            let name = d.borrow().get(&Key::name("FontName")).cloned();
-            if let Some(k) = name.and_then(|n| n.key()) {
+            let name = d.borrow().get(&Key::name("FontName")).cloned().unwrap_or(Obj::Null);
+            if let Some(k) = self.key_of(&name)? {
                 self.pop()?;
+                if !self.fonts.borrow().contains_key(&k) {
+                    self.keep_key(&name, &k)?;
+                }
                 self.fonts.borrow_mut().insert(k, Obj::Dict(d.clone()));
                 font = Some(d);
             }
@@ -838,25 +919,31 @@ impl Interp<'_> {
         // Copied only when the font can still be kept (it is dropped otherwise).
         let room = font.is_some() && self.type1_room();
         let keep = |part: &[u8]| (room && part.len() <= super::super::type1::MAX_PROGRAM).then(|| part.to_vec());
-        let (encrypted, scanned) = match &mut *f.borrow_mut() {
+        // The part of `rest` before `cleartomark`, and how much of `rest` the search for it read.
+        let split = |rest: &[u8]| match find(rest, b"cleartomark") {
+            Some(at) => (Some(keep(rest.get(..at).unwrap_or_default())), at),
+            None => (None, rest.len()),
+        };
+        let (part, scanned) = match &mut *f.borrow_mut() {
             Stream::Buf { data, pos, .. } => {
-                let rest = data.get(*pos..).unwrap_or_default();
-                let at = find(rest, b"cleartomark").ok_or_else(missing)?;
-                let part = keep(rest.get(..at).unwrap_or_default());
-                *pos += at;
-                (part, at)
+                let (part, scanned) = split(data.get(*pos..).unwrap_or_default());
+                if part.is_some() {
+                    *pos += scanned;
+                }
+                (part, scanned)
             }
             _ => {
-                let rest = self.lex.data();
-                let at = find(rest, b"cleartomark").ok_or_else(missing)?;
-                let part = keep(rest.get(..at).unwrap_or_default());
-                self.lex.advance(at);
-                (part, at)
+                let (part, scanned) = split(self.lex.data());
+                if part.is_some() {
+                    self.lex.advance(scanned);
+                }
+                (part, scanned)
             }
         };
-        // The search for `cleartomark` read the part: charged by its length (as `search` is), so `eexec` on a
-        // large reusable file in a loop runs out of the budget.
+        // Charged by its length (as `search` is), found or not, so `eexec` on a large reusable
+        // file in a loop runs out of the budget.
         self.spend((scanned / 64) as u64)?;
+        let encrypted = part.ok_or_else(missing)?;
         if let (Some(d), Some(part)) = (font, encrypted) {
             self.attach_type1(&d, &part)?;
         }
@@ -933,7 +1020,14 @@ impl Interp<'_> {
         let decoded = self.decode_image(image);
         self.unalloc(charged.1);
         let decoded = match decoded {
-            Ok(Some(img)) => self.decode_image(stencil).map(|m| Some((img, m))),
+            Ok(Some(img)) => match self.decode_image(stencil) {
+                Ok(m) => Ok(Some((img, m))),
+                Err(e) => {
+                    // The image goes with its mask: its pixels stop counting too.
+                    self.unalloc(img.rgba.len() + img.inks.as_ref().map_or(0, Vec::len));
+                    Err(e)
+                }
+            },
             // The mask's own data (`InterleaveType` 3) is skipped with the image's.
             Ok(None) => self.leave_out(&stencil).map(|_| None),
             Err(e) => Err(e),
@@ -942,6 +1036,19 @@ impl Interp<'_> {
         let Some((mut img, m)) = decoded? else { return Ok(None) };
         let Some(m) = m else { return Ok(Some(img)) };
         let (w, h, mw, mh) = (img.w as usize, img.h as usize, m.w as usize, m.h as usize);
+        // The mask covers the image's area with its own samples.
+        img.mask_reduced = Affine::scale_non_uniform(w as f64 / mw.max(1) as f64, h as f64 / mh.max(1) as f64) * m.reduced;
+        img.mask_interpolate = m.interpolate;
+        // The mask's pixels stop counting: the image keeps only what they make of its own, or the
+        // alpha of a finer one. (A CMYK JPEG as the mask's data has ink amounts too.)
+        let mask_bytes = m.rgba.len() + m.inks.as_ref().map_or(0, Vec::len);
+        // A finer mask keeps its own resolution, as an image's soft mask does in PDF import.
+        if mw > w || mh > h {
+            let alpha: Vec<u8> = m.rgba.iter().step_by(4).map(|v| if *v < 128 { 255 } else { 0 }).collect();
+            self.unalloc(mask_bytes - alpha.len());
+            img.fine_mask = Some((alpha, m.w, m.h));
+            return Ok(Some(img));
+        }
         for (i, px) in img.rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let (x, y) = (i % w, i / w);
             // The mask's pixel over this one (in 64 bits: rows times rows overflow 32).
@@ -952,6 +1059,7 @@ impl Interp<'_> {
                 *a = 0;
             }
         }
+        self.unalloc(mask_bytes);
         Ok(Some(img))
     }
 
@@ -971,6 +1079,7 @@ impl Interp<'_> {
             return Err(PsError::Limit("decoded data is too large"));
         }
         self.out.warn(TOO_LARGE);
+        self.out.leave_out();
         self.skip_data(std::slice::from_ref(src), total)?;
         Ok(true)
     }
@@ -995,6 +1104,7 @@ impl Interp<'_> {
         if kind != 1.0 && kind != 4.0 {
             return ps_err("rangecheck", "ImageType");
         }
+        self.spend_numbers(d, if kind == 4.0 { &["Decode", "MaskColor"] } else { &["Decode"] })?;
         let size = |k: &str| num(k).filter(|v| *v >= 1.0 && *v <= 65_535.0).map(|v| v as usize).ok_or(PsError::Ps("rangecheck", k.to_string()));
         let (w, h) = (size("Width")?, size("Height")?);
         let bpc = if mask { 1 } else { num("BitsPerComponent").unwrap_or(8.0) as u8 };
@@ -1007,8 +1117,14 @@ impl Interp<'_> {
             (None, _) => vec![],
             // An image has a data source for each of its components, so many more is no image: refused before any copy.
             (Some(Obj::Array { items, exec: false }), true) if items.len() > MAX_SOURCES => return ps_err("rangecheck", "DataSource"),
-            (Some(Obj::Array { items, exec: false }), true) => items.borrow().iter().map(source).collect::<Res<Vec<_>>>()?,
-            (Some(src), _) => vec![source(&src)?],
+            (Some(Obj::Array { items, exec: false }), true) => {
+                self.spend_bytes(items.borrow().iter().map(Obj::text_len).sum())?;
+                items.borrow().iter().map(source).collect::<Res<Vec<_>>>()?
+            }
+            (Some(src), _) => {
+                self.spend_bytes(src.text_len())?;
+                vec![source(&src)?]
+            }
         };
         let mask_color: Option<Vec<u32>> = (kind == 4.0)
             .then(|| {
@@ -1017,7 +1133,8 @@ impl Interp<'_> {
             .flatten();
         // An image mask paints its 0 bits with Decode [0 1], its 1 bits with [1 0].
         let stencil = mask.then(|| decode.first().is_some_and(|v| *v > 0.5));
-        Ok(Spec { w, h, bpc, space, decode, matrix, sources, mask_color, stencil })
+        let interpolate = get("Interpolate").and_then(|o| if let Obj::Bool(on) = o { Some(on) } else { None });
+        Ok(Spec { w, h, bpc, space, decode, matrix, sources, mask_color, stencil, interpolate })
     }
 
     /// The operand forms: `w h bpc matrix src image`, `w h polarity matrix src imagemask`, and
@@ -1038,6 +1155,7 @@ impl Interp<'_> {
         let mut sources = vec![];
         for _ in 0..if multi { n } else { 1 } {
             let o = self.pop()?;
+            self.spend_bytes(o.text_len())?;
             sources.push(source(&o)?);
         }
         sources.reverse();
@@ -1046,7 +1164,7 @@ impl Interp<'_> {
         let size = |v: i64| usize::try_from(v).ok().filter(|v| (1..=65_535).contains(v)).ok_or(PsError::Ps("rangecheck", "image".into()));
         let h = size(self.pop_int()?)?;
         let w = size(self.pop_int()?)?;
-        Ok(Spec { w, h, bpc, space, decode: vec![], matrix, sources, mask_color: None, stencil })
+        Ok(Spec { w, h, bpc, space, decode: vec![], matrix, sources, mask_color: None, stencil, interpolate: None })
     }
 
     /// Decode the filters image source `f` waits to run. `false` when the decoded data is past
@@ -1071,8 +1189,17 @@ impl Interp<'_> {
     }
 
     /// The image's pixels, straight RGBA, rows from the first one read, and a CMYK image's ink
-    /// amounts.
+    /// amounts. Only the pixels it gives still count against the memory the program may use.
     fn decode_image(&mut self, s: Spec) -> Res<Option<Pixels>> {
+        let mut held = 0;
+        let img = self.decode_holding(s, &mut held);
+        self.unalloc(held);
+        img
+    }
+
+    /// [`Self::decode_image`], with the bytes counted for buffers that are dropped when it returns,
+    /// also when it fails, in `held`.
+    fn decode_holding(&mut self, s: Spec, held: &mut usize) -> Res<Option<Pixels>> {
         if !DEPTHS.contains(&s.bpc) {
             return ps_err("rangecheck", "BitsPerComponent");
         }
@@ -1084,11 +1211,14 @@ impl Interp<'_> {
         let bpc = usize::from(s.bpc);
         // A reduced image compressed last with Flate or LZW keeps only the rows it reads, as they
         // are decoded: its whole data can be more than the reader holds.
-        let streamed = match if step > 1 { self.read_rows(&s, (s.w * n * bpc).div_ceil(8), step) } else { Ok(None) } {
+        let streamed = match if step > 1 { self.read_rows(&s, (s.w * n * bpc).div_ceil(8), step, held) } else { Ok(None) } {
             Ok(rows) => rows,
             Err(PsError::Limit(_)) => return self.leave_out(&s),
             Err(e) => return Err(e),
         };
+        if streamed.is_none() {
+            self.unalloc(std::mem::take(held));
+        }
         for src in s.sources.iter().filter(|_| streamed.is_none()) {
             // Decoded data past the cap: a reduced image is left out (its data skipped) rather
             // than failing the file, as an image too large to read at all is.
@@ -1143,17 +1273,21 @@ impl Interp<'_> {
                 };
                 let plane_bytes = plane.saturating_mul(sources.len());
                 self.alloc(plane_bytes)?;
+                *held = plane_bytes;
                 let mut planes = self.read_sources(sources, row * s.h, if multi { row } else { row * s.h })?;
                 for p in &mut planes {
-                    p.resize(row * s.h, 0);
+                    self.pad(p, row * s.h);
                 }
                 (planes, plane_bytes)
             }
         };
         // An image mask comes in as a grayscale image of what it paints (black, the rest white).
+        // The art it becomes counts the memory of its copy of the paint, when it becomes any.
         let paint = s.stencil.map(|_| self.g.paint.clone());
+        self.spend_bytes(paint.as_ref().map_or(0, paint_bytes))?;
         let px_bytes = if paint.is_some() { 1 } else { 4 };
         self.alloc(ow * oh * px_bytes)?;
+        *held += ow * oh * px_bytes;
         if step > 1 {
             self.out.warn(REDUCED);
         }
@@ -1182,6 +1316,7 @@ impl Interp<'_> {
         // CMYK samples keep their ink amounts, as the Decode array reads them.
         let mut inks = if matches!(space, Space::Cmyk) && s.stencil.is_none() {
             self.alloc(ow * oh * 4)?;
+            *held += ow * oh * 4;
             Some(Vec::with_capacity(ow * oh * 4))
         } else {
             None
@@ -1227,11 +1362,24 @@ impl Interp<'_> {
                 rgba.extend([rgb[0], rgb[1], rgb[2], if masked { 0 } else { 255 }]);
             }
         }
-        drop(planes);
-        self.unalloc(plane_bytes);
+        // The pixels are the image's from here: they still count.
+        *held = plane_bytes;
         // The reduced samples cover the image's area: image space scaled to them.
-        let matrix = Affine::scale_non_uniform(ow as f64 / s.w as f64, oh as f64 / s.h as f64) * s.matrix;
-        Ok(Some(Pixels { w: ow as u32, h: oh as u32, rgba, inks, paint, matrix }))
+        let reduced = Affine::scale_non_uniform(ow as f64 / s.w as f64, oh as f64 / s.h as f64);
+        let (matrix, interpolate) = (reduced * s.matrix, s.interpolate);
+        Ok(Some(Pixels {
+            w: ow as u32,
+            h: oh as u32,
+            rgba,
+            inks,
+            paint,
+            matrix,
+            reduced,
+            mask_reduced: reduced,
+            fine_mask: None,
+            interpolate,
+            mask_interpolate: interpolate,
+        }))
     }
 
     /// One pixel's colour in `space` as display RGB.
@@ -1248,7 +1396,7 @@ impl Interp<'_> {
     }
 
     /// Place decoded pixels in user space (its unit square through the image matrix).
-    fn place_image(&mut self, img: Pixels) -> Res {
+    fn place_image(&mut self, mut img: Pixels) -> Res {
         let m = img.matrix;
         if m.determinant().abs() < 1e-12 {
             return Ok(());
@@ -1260,13 +1408,33 @@ impl Interp<'_> {
         if self.g.null {
             return Ok(());
         }
+        // A coarse image is drawn with hard pixels, and so is its mask, each by its own samples
+        // and `Interpolate`. A file VectorCraft wrote says `Interpolate false` for its pixelated
+        // images, whatever their size, and nothing for the others.
+        let (drawn, own) = (self.out.cell * xf, self.own_file);
+        let mut hard = |interpolate: Option<bool>, samples: Affine| match interpolate {
+            Some(true) => false,
+            Some(false) if own => true,
+            None if own => false,
+            _ => {
+                self.out.measure(xf * samples);
+                coarse(drawn * samples)
+            }
+        };
+        let (pixelated, mask_pixelated) = (hard(img.interpolate, img.reduced), hard(img.mask_interpolate, img.mask_reduced));
+        // An image keeps its transparent pixels in itself, unless it has no room for them (CMYK) or
+        // they are drawn otherwise than its colors: then they are its opacity mask, as a mask finer
+        // than the image is.
+        let apart = img.inks.is_some() || pixelated != mask_pixelated;
+        let alpha = img.fine_mask.take().or_else(|| apart.then(|| (alpha_of(&img.rgba), img.w, img.h)));
+        let mask = alpha.and_then(|(alpha, w, h)| {
+            let grid = Affine::scale_non_uniform(f64::from(img.w) / f64::from(w), f64::from(img.h) / f64::from(h));
+            self.alpha_mask(&alpha, w, h, xf * grid, mask_pixelated)
+        });
         // CMYK samples keep their ink amounts as a CMYK TIFF, as the PDF importer keeps an 8- or
-        // 16-bit CMYK image's samples, and transparent pixels (`MaskColor`, an ImageType 3 mask)
-        // become its opacity mask.
+        // 16-bit CMYK image's samples.
         if let Some(blob) = img.inks.and_then(|i| Inks::new(img.w, img.h, i)).and_then(|i| i.into_cmyk_tiff(None, None)) {
-            let alpha: Vec<u8> = img.rgba.iter().skip(3).step_by(4).copied().collect();
-            let mask = self.alpha_mask(&alpha, img.w, img.h, xf);
-            return self.add_image(blob, img.w, img.h, xf, mask);
+            return self.add_image(blob, img.w, img.h, xf, mask, pixelated);
         }
         if let Some(paint) = img.paint {
             // What it paints with a gradient or a pattern is its area, seen through the mask: all of
@@ -1291,7 +1459,7 @@ impl Interp<'_> {
             // spot color keeps its ink. The opacity mask of another paint is the same image in
             // white, so both show the same pixels.
             if !solid {
-                let mut art = self.image_node(ImageBlob::new("image/png", png), img.w, img.h, xf);
+                let mut art = self.image_node(ImageBlob::new("image/png", png), img.w, img.h, xf, pixelated);
                 art.id = self.out.doc.alloc_id();
                 art.extras_mut().colorize = Some(Box::new(Paint::solid(Color::WHITE)));
                 return self.fill_area(paint, area, Some(OpacityMask::new(art, true)));
@@ -1299,7 +1467,12 @@ impl Interp<'_> {
             // Not counted toward the document's color mode, as the PDF reader doesn't count
             // images: an image mask alone leaves it as the program's other art makes it.
             let overprint = self.g.overprint;
-            return self.add_colorized_image(ImageBlob::new("image/png", png), (img.w, img.h), xf, paint, overprint);
+            return self.add_colorized_image(ImageBlob::new("image/png", png), (img.w, img.h), xf, paint, overprint, pixelated);
+        }
+        if mask.is_some() {
+            for a in img.rgba.iter_mut().skip(3).step_by(4) {
+                *a = 255;
+            }
         }
         let Ok(rgba) =
             craft_image_codecs::Image::from_raw(img.w, img.h, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, img.rgba)
@@ -1310,50 +1483,77 @@ impl Interp<'_> {
             self.out.warn("an image that couldn't be read was left out");
             return Ok(());
         };
-        self.add_image(ImageBlob::new("image/png", png), img.w, img.h, xf, None)
+        self.add_image(ImageBlob::new("image/png", png), img.w, img.h, xf, mask, pixelated)
     }
 
     /// Add image `blob` (`w` × `h` pixels, mapped into user space by `xf`) with `mask` as its
-    /// opacity mask.
-    fn add_image(&mut self, blob: ImageBlob, w: u32, h: u32, xf: Affine, mask: Option<OpacityMask>) -> Res {
-        let node = self.image_node(blob, w, h, xf).with_mask(mask.map(Box::new));
+    /// opacity mask, drawn with hard pixels when `pixelated`.
+    fn add_image(&mut self, blob: ImageBlob, w: u32, h: u32, xf: Affine, mask: Option<OpacityMask>, pixelated: bool) -> Res {
+        let node = self.image_node(blob, w, h, xf, pixelated).with_mask(mask.map(Box::new));
         let clips = self.g.clips.clone();
         self.out.push(node, &clips);
         Ok(())
     }
 
     /// Add grayscale image `blob` (`w` × `h` pixels, mapped into user space by `xf`) colorized by
-    /// `paint`, which overprints when `overprint` is on.
-    fn add_colorized_image(&mut self, blob: ImageBlob, (w, h): (u32, u32), xf: Affine, paint: Paint, overprint: bool) -> Res {
-        let mut node = self.image_node(blob, w, h, xf);
+    /// `paint`, which overprints when `overprint` is on, drawn with hard pixels when `pixelated`.
+    fn add_colorized_image(&mut self, blob: ImageBlob, (w, h): (u32, u32), xf: Affine, paint: Paint, overprint: bool, pixelated: bool) -> Res {
+        let bytes = paint_bytes(&paint);
+        self.keep(bytes)?;
+        let mut node = self.image_node(blob, w, h, xf, pixelated);
         node.extras_mut().colorize = Some(Box::new(paint));
         node.extras_mut().colorize_overprint = overprint;
         let clips = self.g.clips.clone();
-        self.out.push(node, &clips);
+        if self.out.push(node, &clips).is_none() {
+            self.unalloc(bytes);
+        }
         Ok(())
     }
 
-    /// An image node of `blob`, which joins the document's images.
-    fn image_node(&mut self, blob: ImageBlob, w: u32, h: u32, xf: Affine) -> Node {
+    /// An image node of `blob`, which joins the document's images, drawn with hard pixels when
+    /// `pixelated`.
+    fn image_node(&mut self, blob: ImageBlob, w: u32, h: u32, xf: Affine, pixelated: bool) -> Node {
         let key = blob.content_key();
         self.out.doc.images.entry(key.clone()).or_insert(blob);
         let im = ImageObject { key, width: w, height: h, xf, link: None, placement: Default::default(), pixels: None };
-        Node::new(NodeId(0), NodeKind::Image(Box::new(im)))
+        let mut node = Node::new(NodeId(0), NodeKind::Image(Box::new(im)));
+        if pixelated {
+            node.extras_mut().pixelated = true;
+        }
+        node
     }
 
     /// An image's alpha (`w` × `h` bytes) as a grayscale image over the image (`xf`): its opacity
-    /// mask, as in PDF import. `None` when it hides nothing.
-    fn alpha_mask(&mut self, alpha: &[u8], w: u32, h: u32, xf: Affine) -> Option<OpacityMask> {
+    /// mask, as in PDF import, drawn with hard pixels when `pixelated`. `None` when it hides nothing.
+    fn alpha_mask(&mut self, alpha: &[u8], w: u32, h: u32, xf: Affine, pixelated: bool) -> Option<OpacityMask> {
         if alpha.iter().all(|v| *v == 255) {
             return None;
         }
         let png = gray_png(w, h, alpha.to_vec())?;
-        let blob = ImageBlob::new("image/png", png);
-        let key = blob.content_key();
-        self.out.doc.images.entry(key.clone()).or_insert(blob);
-        let im = ImageObject { key, width: w, height: h, xf, link: None, placement: Default::default(), pixels: None };
-        Some(OpacityMask::new(Node::new(self.out.doc.alloc_id(), NodeKind::Image(Box::new(im))), true))
+        let mut art = self.image_node(ImageBlob::new("image/png", png), w, h, xf, pixelated);
+        art.id = self.out.doc.alloc_id();
+        Some(OpacityMask::new(art, true))
     }
+}
+
+/// Points across an image's samples from which they are coarse ([`coarse`]): 36 samples an inch.
+const COARSE_SAMPLE: f64 = 2.0;
+
+/// Are the samples of an image coarse, which `xf` maps into the document: each at least
+/// [`COARSE_SAMPLE`] across both ways? PostScript paints an enlarged image without `Interpolate`
+/// (PLRM 3rd ed. §4.10, false when an image dictionary leaves it out) with hard pixels, which show
+/// in such an image at the document's own size. A finer one (a photo) is smoothed when the view
+/// enlarges it, as placed images are, and keeps its smooth reduced views.
+pub(crate) fn coarse(xf: Affine) -> bool {
+    let [a, b, c, d, ..] = xf.as_coeffs();
+    // `xf` comes from inverted matrices: a size within rounding of the limit counts as at it.
+    let wide = |v: f64| v >= COARSE_SAMPLE - 1e-6;
+    wide(a.hypot(b)) && wide(c.hypot(d))
+}
+
+/// The alpha of straight RGBA pixels, a byte a pixel.
+fn alpha_of(rgba: &[u8]) -> Vec<u8> {
+    rgba.iter().skip(3).step_by(4).copied().collect()
 }
 
 /// `w` × `h` gray samples as a grayscale PNG, with the reader's fast compression.

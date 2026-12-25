@@ -1142,6 +1142,7 @@ fn placed_instances(
                 without_nodes(doc, brushes, &art, picked, None, &mut Vec::new()).unwrap_or(art)
             };
             let mut g = (**n).clone();
+            g.appearance.effects = vectorcraft_doc::symbol_overrides::art_effects(n);
             g.kind = NodeKind::Group { children: vec![art], clip: false };
             Some(Arc::new(g))
         }

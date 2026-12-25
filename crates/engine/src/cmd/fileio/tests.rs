@@ -1856,7 +1856,7 @@ fn first_pixel_at(orientation: u16) -> (bool, bool) {
 /// A little-endian EXIF block (a TIFF header and directory, as a PNG `eXIf` chunk or a WebP
 /// `EXIF` chunk holds it) with an Orientation of `orientation` and an XResolution and YResolution
 /// of `x` and `y` pixels per inch.
-fn exif_block(orientation: u16, (x, y): (u32, u32)) -> Vec<u8> {
+pub(super) fn exif_block(orientation: u16, (x, y): (u32, u32)) -> Vec<u8> {
     let entry = |tag: u16, kind: u16, value: u32| [&tag.to_le_bytes()[..], &kind.to_le_bytes(), &1u32.to_le_bytes(), &value.to_le_bytes()].concat();
     // Orientation, XResolution, YResolution, ResolutionUnit inches; the two rationals follow.
     [

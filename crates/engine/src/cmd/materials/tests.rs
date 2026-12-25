@@ -300,6 +300,64 @@ fn user_material_library_files_are_separate_from_document_entries() {
     assert!(command(&mut s, "material.library.list", json!({}))["materials"].as_array().unwrap().is_empty());
 }
 
+/// An object with a library material and mapped graphics exports with the material's maps and
+/// without the graphics, on every face, and the reply says so.
+#[test]
+fn graphics_on_a_library_material_are_left_out_of_the_export_with_a_warning() {
+    let mut s = set_up();
+    let name = import(&mut s);
+    let mark = command(&mut s, "path.create", json!({"d":"M0 0 L10 0 L10 10 L0 10 Z"}))["id"].clone();
+    command(&mut s, "threeD.addGraphic", json!({"name":"Mark","ids":[mark]}));
+    let id = command(&mut s, "path.create", json!({"d":"M10 10 L90 10 L90 90 L10 90 Z"}))["id"].as_u64().unwrap();
+    command(&mut s, "effect.apply", json!({"effect":"threeD.extrude","params":{"depth":20}}));
+    command(&mut s, "material.apply", json!({"name":name,"ids":[id]}));
+    let assets = command(&mut s, "assets.add3D", json!({"ids":[id]}))["assets"].clone();
+    let plain = command(&mut s, "assets.export3D", json!({"assets":assets}));
+    assert!(plain["files"].is_array() && plain["warnings"].is_null(), "{}", plain["warnings"]);
+    // A graphic past the end of the side does not show, so nothing is left out.
+    command(&mut s, "threeD.mapGraphic", json!({"symbol":"Mark","face":"side","y":5000,"ids":[id]}));
+    let past = command(&mut s, "assets.export3D", json!({"assets":assets}));
+    assert!(past["files"].is_array() && past["warnings"].is_null(), "{}", past["warnings"]);
+    for face in ["side", "front"] {
+        // The graphic of this face alone: `threeD.mapGraphic` would keep the one on the face before it.
+        let graphics = json!([{"symbol":"Mark","face":face,"x":0,"y":0,"scale":100}]);
+        command(&mut s, "select.set", json!({"ids":[id]}));
+        command(&mut s, "effect.setParams", json!({"index":0,"params":{"graphics":graphics}}));
+        for format in ["gltf", "usda", "usdz", "obj"] {
+            command(&mut s, "assets.set3DFormat", json!({"assets":assets,"format":format}));
+            let exported = command(&mut s, "assets.export3D", json!({"assets":assets}));
+            assert!(!exported["files"].as_array().unwrap().is_empty());
+            let warnings: Vec<&str> = exported["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+            assert!(warnings.iter().any(|w| w.contains("Graphics on a surface with a library material")), "{face} {format}: {warnings:?}");
+        }
+    }
+}
+
+/// A graphic in a hole of the front shows on nothing, so the export with a library material gives no
+/// warning until the graphic reaches past the hole's edge.
+#[test]
+fn a_graphic_in_a_hole_of_a_library_material_surface_gives_no_warning() {
+    let mut s = set_up();
+    let name = import(&mut s);
+    let mark = command(&mut s, "path.create", json!({"d":"M0 0 L10 0 L10 10 L0 10 Z"}))["id"].clone();
+    command(&mut s, "threeD.addGraphic", json!({"name":"Mark","ids":[mark]}));
+    let holed = "M0 0 L100 0 L100 100 L0 100 Z M40 40 L40 60 L60 60 L60 40 Z";
+    let id = command(&mut s, "path.create", json!({"d":holed}))["id"].as_u64().unwrap();
+    command(&mut s, "effect.apply", json!({"effect":"threeD.extrude","params":{"depth":20}}));
+    command(&mut s, "material.apply", json!({"name":name,"ids":[id]}));
+    let assets = command(&mut s, "assets.add3D", json!({"ids":[id]}))["assets"].clone();
+    // The hole reaches 10 pt from the center of the front, and the graphic 5 pt from its own.
+    for (x, shows) in [(0, false), (8, true)] {
+        let graphics = json!([{"symbol":"Mark","face":"front","x":x,"y":0,"scale":100}]);
+        command(&mut s, "select.set", json!({"ids":[id]}));
+        command(&mut s, "effect.setParams", json!({"index":0,"params":{"graphics":graphics}}));
+        let exported = command(&mut s, "assets.export3D", json!({"assets":assets}));
+        assert!(!exported["files"].as_array().unwrap().is_empty());
+        let warned = exported["warnings"].to_string().contains("Graphics on a surface with a library material");
+        assert_eq!(warned, shows, "{x}: {}", exported["warnings"]);
+    }
+}
+
 /// Asset Export carries the actual material and its transformed UV coordinates with the mesh.
 #[test]
 fn material_asset_export_keeps_textures_and_mapping() {

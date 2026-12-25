@@ -399,6 +399,13 @@ fn strip_one(art: &mut Arc<Node>, bad: &dyn Fn(Def, usize) -> bool) -> bool {
 }
 
 impl Document {
+    /// Is anything in the layers nested deeper than [`MAX_DEPTH`], so that [`Self::limit_depth`]
+    /// merges some of their objects into the group around them? How deep their symbols and patterns
+    /// draw doesn't count.
+    pub fn layers_too_deep(&self) -> bool {
+        nested_deeper(&self.layers, 1)
+    }
+
     /// Is anything nested deeper than [`MAX_DEPTH`], or drawn deeper than [`MAX_DRAWN_DEPTH`]
     /// (a symbol or pattern that uses itself is), in the art of the layers, symbols, patterns,
     /// graph designs or the original of the pattern being edited? With `before` (this document
@@ -559,9 +566,9 @@ mod tests {
     fn deeper_objects_are_merged_into_the_group_around_them() {
         for levels in [MAX_DEPTH - 1, MAX_DEPTH + 5, 100_000] {
             let mut d = doc(nested(levels));
-            assert!(d.too_deep(None), "{levels}");
+            assert!(d.too_deep(None) && d.layers_too_deep(), "{levels}");
             assert!(d.limit_depth(), "{levels}");
-            assert!(!d.too_deep(None), "{levels}");
+            assert!(!d.too_deep(None) && !d.layers_too_deep(), "{levels}");
             // Every path is kept, under the layer and the groups down to the cap.
             assert_eq!(d.node_count(), 1 + (MAX_DEPTH - 2) + (levels + 1), "{levels}");
             assert!(!d.limit_depth(), "nothing more to merge");
@@ -609,6 +616,21 @@ mod tests {
             }
         });
         assert_eq!(leaves, [false], "the clipping path is gone, what it clipped is still hidden");
+        assert!(d.node(NodeId(8000)).is_some_and(|n| n.extras().mask.is_none()));
+    }
+
+    /// An object at the cap whose opacity mask's art is a level deeper stays, without its mask.
+    #[test]
+    fn an_object_at_the_cap_stays_when_its_mask_is_left_out() {
+        let mut masked = Node::path(NodeId(8000), Default::default(), Default::default());
+        masked.extras_mut().mask = Some(Box::new(OpacityMask::new((*nested(0)).clone(), true)));
+        let mut art = Arc::new(masked);
+        for i in 0..MAX_DEPTH - 2 {
+            art = Arc::new(Node::group(NodeId(9000 + i as u64), vec![art]));
+        }
+        let mut d = doc(art);
+        assert!(d.limit_depth());
+        assert!(!d.too_deep(None));
         assert!(d.node(NodeId(8000)).is_some_and(|n| n.extras().mask.is_none()));
     }
 
@@ -708,7 +730,7 @@ mod tests {
     fn symbols_and_patterns_are_limited_too() {
         let mut d = Document::new(10.0, 10.0);
         d.symbols.push(crate::Symbol { dynamic: false, name: "s".into(), art: nested(MAX_DEPTH + 3) });
-        assert!(d.too_deep(None));
+        assert!(d.too_deep(None) && !d.layers_too_deep(), "only the symbol is too deep");
         assert!(d.limit_depth());
         assert!(!d.too_deep(None));
         assert!(d.symbols.first().is_some_and(|s| s.art.children().is_some()), "still one object");

@@ -179,6 +179,12 @@ pub struct ImportOptions {
     /// file's own, kept with the document (default); off, it is set in the fallback font, with the
     /// missing-font warning, as before.
     pub embedded_fonts: bool,
+    /// The weights and dashes of the strokes of paths are kept within the ranges a document takes
+    /// ([`vectorcraft_doc::StrokeLayer::keep_in_range`]) (default); off, they are as the file sets
+    /// them, for a caller that scales the art and then keeps them in range itself
+    /// ([`vectorcraft_doc::Node::keep_strokes_in_range`]). A dash phase too large for the reader's
+    /// numbers gives a solid stroke either way.
+    pub strokes_in_range: bool,
 }
 
 impl Default for ImportOptions {
@@ -193,6 +199,7 @@ impl Default for ImportOptions {
             layers: true,
             uncalibrated_rgb: false,
             embedded_fonts: true,
+            strokes_in_range: true,
         }
     }
 }

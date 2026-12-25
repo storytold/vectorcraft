@@ -173,6 +173,20 @@ pub(super) fn header<'a>(r: &mut Reader<'a>) -> Result<Header<'a>, String> {
     Ok(Header { psb, channels, width, height, depth, mode, palette, resources, layers })
 }
 
+/// The size of a Photoshop document, from its header.
+pub(super) fn size(bytes: &[u8]) -> Option<(u32, u32)> {
+    header(&mut Reader::new(bytes)).ok().map(|h| (h.width, h.height))
+}
+
+/// Whether a Photoshop document's merged image is black-and-white or gray, or has a palette of grays.
+pub(super) fn is_gray(bytes: &[u8]) -> bool {
+    header(&mut Reader::new(bytes)).is_ok_and(|h| match h.mode {
+        Mode::Bitmap | Mode::Gray => true,
+        Mode::Indexed => h.palette.get(..768).is_some_and(|p| p[..256] == p[256..512] && p[256..512] == p[512..]),
+        Mode::Rgb | Mode::Cmyk | Mode::Lab | Mode::Multichannel => false,
+    })
+}
+
 /// The resolution a Photoshop document declares (pixels per inch, across and down), from its
 /// ResolutionInfo resource (1005).
 pub fn resolution(bytes: &[u8]) -> Option<(f64, f64)> {

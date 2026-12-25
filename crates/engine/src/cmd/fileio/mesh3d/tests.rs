@@ -1,5 +1,6 @@
+use craft_geom::FillRule;
 use serde_json::Value;
-use vectorcraft_render::effects::{Mesh, MeshPart, SolidMesh};
+use vectorcraft_render::effects::{MAX_REACH_STEPS, Mesh, MeshPart, SolidMesh};
 
 use super::*;
 
@@ -172,7 +173,7 @@ fn prim_names_are_usd_identifiers() {
 /// A red square, then a blue one whose corners show picture `png` (u to the right, v down).
 fn textured(png: &[u8]) -> (Vec<SolidMesh>, Vec<Option<Texture>>) {
     let uv = vec![[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
-    let texture = Texture { png: Arc::new(png.to_vec()), opacity: None, uv };
+    let texture = Texture { png: Arc::new(png.to_vec()), opacity: None, uv, map_art: false };
     // The picture's coordinates replace the mesh's own.
     let mut blue = square(BLUE);
     blue.mesh.uvs = vec![[0.25, 0.25]; 6];
@@ -367,6 +368,93 @@ fn the_faces_of_one_effect_share_one_symbol_work_limit() {
     assert_eq!(drawn(json!([{"symbol": "A"}, {"symbol": "B", "face": "back"}])), (vec![front, back], vec![front]));
 }
 
+/// A graphic shows on a face where its filled area overlaps the face, not where its bounds do.
+#[test]
+fn a_graphic_reaches_a_face_with_its_filled_area() {
+    let face = [(0.0, 0.0), (100.0, 0.0), (100.0, 40.0), (0.0, 40.0)].map(|(x, y)| Point::new(x, y));
+    let shows = |d: &str, rule: FillRule| reaches(&area(d, rule), &face, &[[0, 1, 2], [0, 2, 3]], &mut 0);
+    let (nonzero, even_odd) = (FillRule::NonZero, FillRule::EvenOdd);
+    assert!(shows("M90 30L110 30L110 50Z", nonzero), "a corner of the area is on the face");
+    assert!(!shows("M110 32L110 50L92 50Z", nonzero), "only the bounds overlap the face");
+    assert!(!shows("M100 0L120 0L120 60L0 60L0 40L100 40Z", nonzero), "along the edges only");
+    // Around the whole face: filled over it, or with the face in a hole.
+    let around = "M-50 -50L150 -50L150 90L-50 90Z M-20 -20L120 -20L120 60L-20 60Z";
+    assert!(shows(around, nonzero) && !shows(around, even_odd));
+    // The line from the end of an open path back to its start is the area's only edge on the face.
+    assert!(shows("M50 -10L150 -10L150 90", nonzero));
+    // A band of the area thinner than 1/1,000,000 of the face still overlaps it.
+    assert!(shows("M99.99995 10L110 10L110 20L99.99995 20Z", nonzero), "just inside the right edge");
+    assert!(shows("M10 39.99998L20 39.99998L20 50L10 50Z", nonzero), "just inside the bottom edge");
+    // The area is the lower triangle, so all of its edges run along edges of the face's triangles.
+    assert!(shows("M0 0L100 40L0 40Z", nonzero));
+    assert!(shows("M60 20C60 -10 90 -10 90 20C90 50 60 50 60 20Z", nonzero), "a curved area");
+}
+
+/// Contours that lie on each other can leave no filled area between them, and then their edges on a
+/// face are no overlap.
+#[test]
+fn contours_that_cancel_each_other_do_not_reach_a_face() {
+    let face = [(0.0, 0.0), (100.0, 0.0), (100.0, 40.0), (0.0, 40.0)].map(|(x, y)| Point::new(x, y));
+    let shows = |d: &str, rule: FillRule| reaches(&area(d, rule), &face, &[[0, 1, 2], [0, 2, 3]], &mut 0);
+    let (nonzero, even_odd) = (FillRule::NonZero, FillRule::EvenOdd);
+    let (once, back) = ("M10 10L60 10L60 30L10 30Z", "M10 10L10 30L60 30L60 10Z");
+    let twice = format!("{once} {once}");
+    assert!(!shows(&twice, even_odd), "the same contour twice");
+    assert!(shows(&twice, nonzero), "the same contour twice, filled wherever it goes around");
+    let undone = format!("{once} {back}");
+    assert!(!shows(&undone, nonzero) && !shows(&undone, even_odd), "a contour and its reverse");
+    assert!(shows(&format!("{twice} {once}"), even_odd), "the same contour three times");
+    // Turned, the corners' coordinates are rounded.
+    for degrees in 0..180 {
+        let (sin, cos) = f64::from(degrees).to_radians().sin_cos();
+        let corner = |x: f64, y: f64| format!("{} {}", 50.0 + x * cos - y * sin, 20.0 + x * sin + y * cos);
+        let [a, b, c, d] = [corner(-8.0, -5.0), corner(8.0, -5.0), corner(8.0, 5.0), corner(-8.0, 5.0)];
+        let turned = format!("M{a}L{b}L{c}L{d}Z M{a}L{d}L{c}L{b}Z");
+        assert!(!shows(&turned, nonzero), "a contour and its reverse, turned {degrees} degrees");
+    }
+    // The same square with more corners has the same edges in shorter pieces.
+    assert!(!shows(&format!("{once} M10 10L25 10L60 10L60 22L60 30L10 30Z"), even_odd), "split edges");
+    let parts = "M20 10L60 10L60 30L20 30Z M10 10L20 10L20 30L10 30Z";
+    assert!(!shows(&format!("{once} {parts}"), even_odd), "two parts that add up to the first");
+    let other = "M40 5L80 5L80 20L40 20Z";
+    assert!(!shows(&format!("{twice} {other} {other}"), even_odd), "two canceled squares that cross");
+    // Two bars that cross and the outline of both leave the 10 x 10 square where the bars cross. It
+    // lies beside parts of the bars' edges, away from the middle of every edge.
+    let bars = "M10 10L90 10L90 20L10 20Z M70 2L80 2L80 98L70 98Z";
+    let outline = "M70 2L80 2L80 10L90 10L90 20L80 20L80 98L70 98L70 20L10 20L10 10L70 10Z";
+    let corners = [(0.0, 0.0), (200.0, 0.0), (0.0, 200.0)].map(|(x, y)| Point::new(x, y));
+    let crossing = area(&format!("{bars} {outline}"), even_odd);
+    assert!(reaches(&crossing, &corners, &[[0, 1, 2]], &mut 0), "the square where the bars cross");
+}
+
+/// A group of one path `d`, filled by `rule`.
+fn area(d: &str, rule: FillRule) -> Node {
+    let path = PathData::from_bezpath(&craft_geom::BezPath::from_svg(d).unwrap());
+    let mut node = Node::path(NodeId(0), path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    if let NodeKind::Path { rule: own, .. } = &mut node.kind {
+        *own = rule;
+    }
+    Node::group(NodeId(0), vec![Arc::new(node)])
+}
+
+/// A graphic in a hole of a face does not show on it, and one that crosses the hole's edge or
+/// covers the hole does.
+#[test]
+fn a_graphic_in_a_hole_of_a_face_does_not_reach_it() {
+    // A 100 × 100 square around a 20 × 20 hole: the outer corners, then the hole's.
+    let square = |lo: f64, hi: f64| [(lo, lo), (hi, lo), (hi, hi), (lo, hi)].map(|(x, y)| Point::new(x, y));
+    let corners = [square(0.0, 100.0), square(40.0, 60.0)].concat();
+    let triangles: Vec<[u32; 3]> = (0..4).flat_map(|k| [[k, (k + 1) % 4, k + 4], [(k + 1) % 4, (k + 1) % 4 + 4, k + 4]]).collect();
+    let shows = |d: &str| reaches(&area(d, FillRule::NonZero), &corners, &triangles, &mut 0);
+    assert!(!shows("M45 45L55 45L55 55L45 55Z"), "inside the hole");
+    assert!(!shows("M40 40L60 40L60 60L40 60Z"), "as large as the hole");
+    assert!(shows("M45 45L61 45L61 55L45 55Z"), "across the hole's edge");
+    assert!(shows("M-10 -10L110 -10L110 110L-10 110Z"), "over the whole face");
+    // Past the limit of steps the bounds decide.
+    let past = |d: &str| reaches(&area(d, FillRule::NonZero), &corners, &triangles, &mut { MAX_REACH_STEPS });
+    assert!(past("M45 45L55 45L55 55L45 55Z") && !past("M145 45L155 45L155 55L145 55Z"));
+}
+
 /// The points of a freeform gradient spread by the size of the box it fits, also where the picture
 /// covers only a part of that box, and past the picture's own size.
 #[test]
@@ -414,13 +502,15 @@ fn texture_reads_keep_the_readers_used_last() {
             scale: 100.0,
             rotation: 0.0,
         }],
+        map: None,
         center: craft_geom::Point::ZERO,
+        unrolled: false,
         art: vec![],
         opacity: 1.0,
         object: 1.0,
     };
     let mut reads = TextureReads::default();
-    let kept = |reads: &TextureReads<'_>| reads.readers.iter().map(|(l, _)| l.first().map_or(-1.0, |g| g.x)).collect::<Vec<_>>();
+    let kept = |reads: &TextureReads<'_>| reads.readers.iter().map(|((l, _), _)| l.first().map_or(-1.0, |g| g.x)).collect::<Vec<_>>();
     for x in [1.0, 2.0, 3.0, 1.0] {
         reads.reader(&doc, &list(x));
     }

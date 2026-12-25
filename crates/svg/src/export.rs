@@ -34,7 +34,7 @@ mod variables;
 
 pub(crate) use images::SHARED_IMAGE;
 use images::{ImageLog, ImageTag};
-pub(crate) use nodes::{MASK_FLAGS, MIXES, Reuse};
+pub(crate) use nodes::{MASK_FLAGS, MIXES, Reuse, UNPAINTED};
 use nodes::{MaskLog, SharedMasks, SymbolDef, SymbolKey};
 use output::{entity_value, latin1_refs, valid_xml_value, xml_attr_escape, xml_text};
 pub(crate) use output::{object_id_name, sanitize_id};

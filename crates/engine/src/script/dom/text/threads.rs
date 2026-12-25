@@ -520,10 +520,10 @@ fn has_room(h: &Host, doc: Doc, [id, next]: [NodeId; 2], insert: &str, style: &C
 /// place while the frames after it flow again. New text at the place where one frame's text ends and
 /// the next one's starts goes into the first, or into the next when a paragraph break ends the
 /// first; it takes the character style of the character before it in both. When that break ends the
-/// story's text, the next frame is empty, and it takes the text only when the first is protected and
-/// has no room for it, so that the text does not flow back into a protected frame. Throws `Cannot
-/// edit`, with nothing changed, when a frame that holds some of the text is protected as for an edit
-/// of its own text.
+/// story's text, the next frame is empty, and it takes the text only when it is not protected itself
+/// and the first is protected and has no room for the text, so that the text does not flow back into
+/// a protected frame. Throws `Cannot edit`, with nothing changed, when a frame that holds some of the
+/// text is protected as for an edit of its own text.
 fn replace(h: &Host, story: Item, a: usize, mut b: usize, insert: &str) -> std::result::Result<(), HostError> {
     let protected = |id: NodeId| refuse_protected(h, Item { doc: story.doc, id }, "TextFrame").is_err();
     let mut checked = false;

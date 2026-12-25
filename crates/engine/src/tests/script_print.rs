@@ -613,11 +613,12 @@ fn disabling_fit_preserves_other_base_scaling_modes() {
     let base = folder("fit-false");
     let mut s = session(&base);
     let dir = data_folder(&mut s, &base);
+    // The bounds of each path, and whether it draws.
     let boxes = |path: &Path| {
         let mut boxes = Vec::new();
         vectorcraft_pdf::import(&std::fs::read(path).unwrap()).unwrap().walk(|node| {
             if let Some(bounds) = node.path_data().and_then(|p| p.bounds()) {
-                boxes.push(bounds);
+                boxes.push((bounds, node.appearance.has_drawn_fill() || node.appearance.has_drawn_stroke()));
             }
         });
         boxes
@@ -644,7 +645,7 @@ fn disabling_fit_preserves_other_base_scaling_modes() {
                 ),
             );
             let expected = boxes(&dir.join("want.pdf"));
-            assert!(!expected.is_empty());
+            assert!(expected.iter().any(|(_, draws)| *draws), "{mode}: nothing on the page draws: {expected:?}");
             assert_eq!(boxes(&out), expected, "{mode}, preset: {preset}");
             assert_eq!(pages(&out).len() as u64, want["pages"].as_u64().unwrap());
         }
