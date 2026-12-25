@@ -462,10 +462,15 @@ impl Writer<'_> {
 
     /// Whether the type `n` in a copy, which would be written as its outlines, is left out before it
     /// is laid out: its outlines are taken to hold more anchors than fit ([`OUTLINE_ANCHORS`]) and it is
-    /// no longer tried ([`Self::last_room`]). It is then counted as left out.
+    /// no longer tried ([`Self::last_room`]). It is then counted as left out. Type whose ink wasn't
+    /// measured and whose bounds the clip cuts away is laid out: its letters may all be cut away.
     pub(super) fn outlines_left_out(&mut self, n: &Node) -> bool {
         let NodeKind::Text(t) = &n.kind else { return false };
-        self.path_left_out(type_size(t).saturating_mul(OUTLINE_ANCHORS))
+        let anchors = type_size(t).saturating_mul(OUTLINE_ANCHORS);
+        if self.last_room().is_none_or(|room| anchors <= room) || (t.ink().is_none() && self.out_of_clip(n, None)) {
+            return false;
+        }
+        self.path_left_out(anchors)
     }
 
     /// The anchors of `pieces`, the outlines of type. In a copy of art they count as made.
@@ -482,12 +487,12 @@ impl Writer<'_> {
     }
 
     /// Write `pieces`, outlines of type. False once one of them in a copy of art is left out for its
-    /// anchors.
+    /// anchors ([`Writer::missing_anchors`]).
     pub(super) fn glyphs(&mut self, pieces: &[Arc<Node>]) -> bool {
-        let left_out = self.left_out_anchors;
+        let missing = self.missing_anchors;
         for n in pieces {
             self.node(n);
-            if self.copied > 0 && self.left_out_anchors != left_out {
+            if self.copied > 0 && self.missing_anchors != missing {
                 return false;
             }
         }
@@ -551,6 +556,11 @@ impl Writer<'_> {
             }
             _ => None,
         };
+        self.out_of_clip(n, ink)
+    }
+
+    /// Whether the region the art is cut to doesn't reach the bounds `n` paints in, nor `ink`.
+    fn out_of_clip(&mut self, n: &Node, ink: Option<Rect>) -> bool {
         let Some(region) = self.clip.as_ref().and_then(Region::new) else { return false };
         let reach = self.measured(|boxes| vectorcraft_render::painted_bounds_with(boxes, n));
         reach.map(|r| ink.map_or(r, |ink| r.union(ink))).is_some_and(|r| !region.meets(r))

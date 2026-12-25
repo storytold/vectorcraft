@@ -2296,7 +2296,7 @@ impl<'a> Writer<'a> {
     /// graphics as their symbols' art where the layout places them, as the PDF page draws them;
     /// last, with text wrap options, the rectangle of its bounds ([`Self::wrap_bounds`]). The group
     /// has the type's transparency `xy`. In a copy of art, type whose glyphs and inline graphics
-    /// don't all fit the limits on copies is left out whole, before it is laid out where that is known
+    /// don't all fit the limit on its anchors is left out whole, before it is laid out where that is known
     /// ([`Self::outlines_left_out`]), and type cut away whole is passed over.
     fn outlined_text(&mut self, n: &Node, xy: Xy) {
         if self.copied > 0 && (self.cut_away(n) || self.outlines_left_out(n)) {
@@ -2342,13 +2342,16 @@ impl<'a> Writer<'a> {
             for ig in &layout.inlines {
                 let Some(art) = t.runs.get(ig.run).and_then(|r| r.inline.as_ref()) else { continue };
                 let Some(sym) = doc.symbols.iter().find(|x| x.name == art.symbol) else { continue };
-                let out = self.copy_left_out([&*sym.art], true);
-                if out || !self.take_symbol(&sym.art) {
+                if self.copy_left_out([&*sym.art], true) {
                     // Type in a copy goes with a graphic there is no room for, not with one that shows nothing.
-                    if self.copied > 0 && (!out || self.missing_anchors != missing) {
-                        whole = false;
-                        break;
+                    whole = self.copied == 0 || self.missing_anchors == missing;
+                    if whole {
+                        continue;
                     }
+                    break;
+                }
+                // The limit on symbol art leaves out the graphic alone, as it does a symbol instance.
+                if !self.take_symbol(&sym.art) {
                     continue;
                 }
                 self.warn(LIVE);
@@ -2377,10 +2380,7 @@ impl<'a> Writer<'a> {
         if !whole {
             // The stories of its inline graphics' type go with it.
             self.take_out(written);
-            // A graphic past the limit on symbol art leaves out no anchors.
-            if self.missing_anchors != missing {
-                self.refuse_outlines(refused, anchors);
-            }
+            self.refuse_outlines(refused, anchors);
             return;
         }
         // Type wraps by its bounds.
