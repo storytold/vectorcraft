@@ -341,6 +341,27 @@ fn the_box_in_properties_shows_the_setting_of_the_running_trace() {
     }
 }
 
+/// The box changed while the object is traced with another preset keeps that preset, and it shows a saved preset's own
+/// setting.
+#[test]
+fn the_box_in_properties_keeps_the_preset_that_is_traced() {
+    let (mut app, _) = app(20, true, Does::Takes);
+    app.run("imageTrace.make", json!({"preset": "Default", "params": {"enlarge": false}})).unwrap();
+    app.run("imageTrace.presets.save", json!({"name": "Mine", "params": {"enlarge": true}})).unwrap();
+    app.trace_runs.off_the_ui_thread = true;
+    let mut panel = Panel::new(app, properties::show);
+    for (preset, shown) in [("6 Colors", false), ("Mine", true)] {
+        crate::trace_runs::start(&mut panel.app(), "imageTrace.make", json!({"preset": preset}), false).unwrap();
+        panel.frame();
+        assert_eq!(on(&panel), shown, "{preset}");
+        panel.click(ROW);
+        assert!(crate::trace_runs::wait_until_done(&mut panel.app(), GIVE_UP), "the traces end");
+        crate::trace_runs::poll(&mut panel.app());
+        let stored = stored(&panel);
+        assert_eq!((&stored["preset"], &stored["params"]["enlarge"]), (&json!(preset), &json!(!shown)));
+    }
+}
+
 /// A saved preset keeps the box as it shows.
 #[test]
 fn a_saved_preset_brings_its_box() {

@@ -229,7 +229,7 @@ fn selected(app: &mut VectorcraftApp) -> (std::sync::Arc<Target>, Value) {
     (target, params)
 }
 
-/// The setting that a person's trace of the Image Trace object `target` runs with, when it has one.
+/// The setting that a person's trace of the Image Trace object `target` runs with, when one runs.
 fn running(app: &VectorcraftApp, target: &Target) -> Option<bool> {
     let (doc, id) = target.object.filter(|_| target.is_trace)?;
     crate::trace_runs::asked_enlarge(app, doc, id)

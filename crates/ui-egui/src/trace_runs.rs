@@ -54,6 +54,8 @@ pub struct Running {
     from_panel: bool,
     /// The command a person traces with and its params, for [`set_enlarge`].
     asked: Option<(String, Value)>,
+    /// AI Enlarge is on in its settings.
+    enlarge: bool,
     /// Continue in Background: the progress window no longer shows it.
     pub hidden: bool,
     done: Receiver<Done>,
@@ -123,6 +125,7 @@ pub fn start(app: &mut VectorcraftApp, command: &str, p: Value, from_panel: bool
         r.token.cancel();
         r.superseded = true;
     }
+    let enlarge = run.enlarge_on();
     let (tx, done) = channel();
     let token = CancelToken::new();
     let stop = token.clone();
@@ -148,7 +151,20 @@ pub fn start(app: &mut VectorcraftApp, command: &str, p: Value, from_panel: bool
         .map_err(|e| e.to_string())?;
     let started = crate::export_progress::now(app);
     let asked = person.then(|| (command.to_string(), p));
-    app.trace_runs.running.push(Running { started, doc, target, token, superseded: false, steps, enlarging, from_panel, asked, hidden: false, done });
+    app.trace_runs.running.push(Running {
+        started,
+        doc,
+        target,
+        token,
+        superseded: false,
+        steps,
+        enlarging,
+        from_panel,
+        asked,
+        enlarge,
+        hidden: false,
+        done,
+    });
     // This frame may have asked for its next one before the trace started (`tick`): ask now.
     if let Some(ctx) = &app.ui_ctx {
         ctx.request_repaint();
@@ -163,21 +179,17 @@ fn latest(app: &VectorcraftApp, doc: u64, target: NodeId) -> Option<&Running> {
     app.trace_runs.running.iter().rfind(|r| r.doc == doc && r.target == target && !r.token.is_cancelled())
 }
 
-/// The AI Enlarge setting that a person's trace of the object `target` of the document `doc` runs with, when its
-/// params have one.
+/// Whether AI Enlarge is on in the trace that runs for a person on the object `target` of the document `doc`, when there
+/// is one.
 pub(crate) fn asked_enlarge(app: &VectorcraftApp, doc: u64, target: NodeId) -> Option<bool> {
-    let (_, p) = latest(app, doc, target)?.asked.as_ref()?;
-    p["params"]["enlarge"].as_bool()
+    latest(app, doc, target).filter(|r| r.asked.is_some()).map(|r| r.enlarge)
 }
 
 /// The person set AI Enlarge to `on` while the object `target` of the document `doc` is traced for them: the trace
 /// starts again with it, with the rest of its params as they were.
 pub(crate) fn set_enlarge(app: &mut VectorcraftApp, doc: u64, target: NodeId, on: bool) {
-    let Some((from_panel, Some((command, mut p)))) = latest(app, doc, target).map(|r| (r.from_panel, r.asked.clone())) else { return };
-    // (Without a value the preset may have its own.)
-    if p["params"]["enlarge"] == on {
-        return;
-    }
+    let Some(running) = latest(app, doc, target).filter(|r| r.enlarge != on) else { return };
+    let (from_panel, Some((command, mut p))) = (running.from_panel, running.asked.clone()) else { return };
     p["params"]["enlarge"] = json!(on);
     if let Err(e) = start(app, &command, p, from_panel) {
         app.status(e);

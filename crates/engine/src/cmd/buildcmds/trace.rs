@@ -1734,9 +1734,14 @@ impl TraceRun {
         (self.prepared.inputs.image.width, self.prepared.inputs.image.height)
     }
 
+    /// Whether AI Enlarge is on in its settings, the preset's included.
+    pub fn enlarge_on(&self) -> bool {
+        self.prepared.trace.enlarge == Some(true)
+    }
+
     /// Whether AI Enlarge is on and takes this image with these settings.
     pub fn enlarges(&self) -> bool {
-        self.prepared.trace.enlarge == Some(true) && self.prepared.trace.not_enlarged(self.image_size()).is_none()
+        self.enlarge_on() && self.prepared.trace.not_enlarged(self.image_size()).is_none()
     }
 
     /// Does it still apply: would the command trace the same object, image, pixels and settings
