@@ -1193,15 +1193,11 @@ pub(super) fn convert_color_mode(c: Color, mode: &str) -> Color {
     use vectorcraft_color::cms;
     match mode {
         "grayscale" if matches!(c, Color::Gray { .. }) => c,
-        "cmyk" if matches!(c, Color::Cmyk { .. }) => c,
+        "cmyk" => c.separated(),
         "rgb" if matches!(c, Color::Rgb { .. }) => c,
         "grayscale" => {
             let [r, g, b] = c.to_rgb();
             Color::gray((1.0 - (0.3 * r + 0.59 * g + 0.11 * b)).clamp(0.0, 1.0))
-        }
-        "cmyk" => {
-            let [c, m, y, k] = c.to_cmyk();
-            Color::cmyk(c, m, y, k)
         }
         _ => {
             let cms = cms::active();

@@ -297,6 +297,46 @@ fn puppet_turn_rehovers_only_after_a_canvas_release() {
     assert!(!ring(&mut app), "release outside the canvas restores no hover");
 }
 
+/// The number keys reach the Paintbrush on the canvas with a Bristle brush, 0 and those past the perspective planes'
+/// included, and set the brush's paint opacity. In Presentation Mode they leave it.
+#[test]
+fn the_canvas_gives_the_paintbrush_the_number_keys_with_a_bristle_brush() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", serde_json::json!({"width": 400, "height": 300})).unwrap();
+    app.run("brush.setCurrent", serde_json::json!({"name": "Bristle Round"})).unwrap();
+    app.select_tool("paintbrush");
+    let ctx = crate::testing::ui_context();
+    frame(&mut app, &ctx, vec![]);
+    for (screen_mode, key, opacity) in
+        [(0, egui::Key::Num2, 20.0), (0, egui::Key::Num8, 80.0), (0, egui::Key::Num0, 100.0), (3, egui::Key::Num3, 100.0)]
+    {
+        app.ui.screen_mode = screen_mode;
+        frame(&mut app, &ctx, vec![]);
+        let press = |pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        frame(&mut app, &ctx, vec![press(true), press(false)]);
+        frame(&mut app, &ctx, vec![]);
+        let brush = app.run("brush.get", serde_json::json!({"name": "Bristle Round"})).unwrap();
+        assert_eq!(brush["opacity"].as_f64(), Some(opacity), "{key:?}");
+    }
+}
+
+/// A plain number key pressed before Cmd in the same frame still sets the opacity.
+#[test]
+fn a_number_key_pressed_just_before_cmd_is_not_lost() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", serde_json::json!({"width": 400, "height": 300})).unwrap();
+    app.run("brush.setCurrent", serde_json::json!({"name": "Bristle Round"})).unwrap();
+    app.select_tool("paintbrush");
+    let ctx = crate::testing::ui_context();
+    frame(&mut app, &ctx, vec![]);
+    frame(&mut app, &ctx, vec![]);
+    let key = egui::Event::Key { key: egui::Key::Num3, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+    frame(&mut app, &ctx, vec![key, egui::Event::ModifiersChanged(egui::Modifiers::COMMAND)]);
+    frame(&mut app, &ctx, vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
+    let brush = app.run("brush.get", serde_json::json!({"name": "Bristle Round"})).unwrap();
+    assert_eq!(brush["opacity"].as_f64(), Some(30.0));
+}
+
 /// What a press of a Liquify tool on a rectangle's edge did.
 struct HeldPress {
     /// The points of the stroke the release committed.

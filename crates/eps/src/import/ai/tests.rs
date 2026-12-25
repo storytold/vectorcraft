@@ -1101,6 +1101,122 @@ fn pattern_names_are_shown_up_to_their_newline() {
     assert!(matches!(fill(&art(&doc)[0]), Paint::Pattern { pattern, .. } if pattern == "Outer Ink 2"));
 }
 
+/// Gradient and pattern names past 1,024 bytes are shortened in the definitions, the palette and the
+/// art alike: each path stays linked to its own swatch, also where two names start alike, and one
+/// warning says so. Names of 1,024 bytes are kept as they are.
+#[test]
+fn long_names_of_gradients_and_patterns_stay_linked() {
+    let gradient = |name: &str| GRADIENT_G.replace("(G)", &format!("({name})"));
+    let dots = |name: &str| DOTS.replace("(Dots)", &format!("({name})"));
+    let shaded = |name: &str| format!("Bb\n1 ({name}) 0 0 0 10 1 0 0 1 0 0 Bg\n{}f\n0 BB\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    let tiled = |name: &str| format!("({name}) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n{}f\n", rect_path(10.0, 20.0, 70.0, 80.0));
+    for (len, warnings) in [(1024, 0), (1025, 1)] {
+        let names = |c: &str| ["1", "2"].map(|end| c.repeat(len - 1) + end);
+        let ([g1, g2], [p1, p2]) = (names("g"), names("p"));
+        // The first gradient and pattern name their swatches again, the others leave it to the paint.
+        let palette = format!(
+            "%AI5_BeginPalette\n0 0 Pb\nBb\n2 ({g1}) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB\n({g1})\nPc\nBb\n2 ({g2}) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB\nPc\n\
+             ({p1}) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n({p1})\nPc\n({p2}) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\nPc\nPB\n%AI5_EndPalette\n"
+        );
+        let defs = [gradient(&g1), gradient(&g2), dots(&p1), dots(&p2)].concat();
+        let paths = [shaded(&g1), shaded(&g2), tiled(&p1), tiled(&p2)].concat();
+        let r = read_ok(&format!("{defs}{palette}{}", layer(&paths)));
+        let kept = [g1, g2, p1, p2].map(|name| short_swatch_name(&name).unwrap_or(name));
+        let swatches: Vec<&str> = r.doc.swatches.iter().map(|s| s.name.as_str()).filter(|n| *n != "[None]").collect();
+        assert_eq!(swatches, kept, "{len}");
+        assert_eq!(r.doc.patterns.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), kept[2..], "{len}");
+        let links: Vec<Option<String>> = art(&r.doc)
+            .iter()
+            .map(|n| match fill(n) {
+                Paint::Gradient(g) => g.swatch.clone(),
+                Paint::Pattern { pattern, .. } => Some(pattern),
+                p => panic!("{len}: {p:?}"),
+            })
+            .collect();
+        assert_eq!(links, kept.map(Some), "{len}");
+        assert_eq!(r.warnings.iter().filter(|w| *w == SWATCH_NAMES_SHORTENED).count(), warnings, "{len}: {:?}", r.warnings);
+    }
+}
+
+/// The part of a long pattern name before its newline is shortened by itself, so two patterns that
+/// only what follows it tells apart are still shown as "Name" and "Name 2". The number is within
+/// the limit too, so the names stay the same when they are read again.
+#[test]
+fn a_long_pattern_name_is_shortened_up_to_its_newline() {
+    let long = "p".repeat(1025);
+    let short = short_swatch_name(&long).unwrap();
+    let def = |n: u32| DOTS.replace("(Dots)", &format!("({long}\\n{n})"));
+    let filled = |n: u32| format!("({long}\\n{n}) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n{}f\n", rect_path(10.0, 20.0, 70.0, 80.0));
+    let doc = read_ok(&format!("{}{}{}", def(1), def(2), layer(&(filled(2) + &filled(1))))).doc;
+    let second = format!("{} 2", &short[..1003]);
+    assert_eq!(doc.patterns.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), [short.as_str(), second.as_str()]);
+    let fills: Vec<_> = art(&doc).iter().map(|n| if let Paint::Pattern { pattern, .. } = fill(n) { pattern } else { String::new() }).collect();
+    assert_eq!(fills, [second, short]);
+}
+
+/// Long gradient and pattern names are shortened in graphic styles and in type too: the styles find
+/// their gradient and pattern, and each text object holds the short name.
+#[test]
+fn long_names_of_gradients_and_patterns_stay_linked_in_styles_and_type() {
+    let (gradient, pattern) = ("g".repeat(1025), "p".repeat(1025));
+    let short = short_swatch_name(&pattern).unwrap();
+    let painted = format!("({pattern}) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n");
+    let shaded = format!("Bb\n2 ({gradient}) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB\n");
+    let defs = DOTS.replace("(Dots)", &format!("({pattern})")) + &GRADIENT_G.replace("(G)", &format!("({gradient})"));
+    let styles = styles_and_list(&[fill_style("Tiles", &painted), fill_style("Shade", &shaded)], &["Tiles", "Shade"]);
+    let doc = read_ok(&format!("{defs}{styles}{}", layer(""))).doc;
+    let paint = |name: &str| doc.graphic_styles.iter().find(|s| s.name == name).unwrap_or_else(|| panic!("{name}")).appearance.fill_paint();
+    assert!(matches!(paint("Tiles"), Paint::Pattern { pattern, .. } if pattern == short));
+    assert!(matches!(paint("Shade"), Paint::Gradient(_)));
+
+    // Type in the older form, painted with a pattern in the version 7 form.
+    let text = |s: &str| format!("0 To\n1 0 0 1 10 50 0 Tp\nTP\n0 Tr\n{painted}/_Helvetica 12 Tf\n({s}) Tx\nTO\n");
+    let setup = format!("%%BeginSetup\n{}%%EndSetup", pattern7(&pattern, "(0 g) @ _ &\n"));
+    let source = type_stream7(&["One", "Two", "Three"].map(text).concat()).replace("%%BeginSetup\n%%EndSetup", &setup);
+    let doc = read(source.as_bytes()).unwrap().doc;
+    assert!(doc.pattern(&short).is_some());
+    let texts = art_texts(&doc);
+    let names: Vec<&str> = texts
+        .iter()
+        .flat_map(|t| &t.runs)
+        .map(|run| match &run.style.fill {
+            Paint::Pattern { pattern, .. } => pattern.as_str(),
+            p => panic!("{p:?}"),
+        })
+        .collect();
+    assert_eq!(names, [short.as_str(); 3]);
+}
+
+/// The art of symbols and brushes read without the layers holds the short name of its gradient, and
+/// the warning says that it was shortened, also where no swatch and no object has the name. A long
+/// name that nothing kept uses leaves none.
+#[test]
+fn a_long_gradient_name_in_a_librarys_art_leaves_the_warning() {
+    let long = "g".repeat(1025);
+    let short = short_swatch_name(&long).unwrap();
+    let defs = [long.as_str(), "Sky"].map(|name| GRADIENT_G.replace("(G)", &format!("({name})"))).concat();
+    for (name, kept, notes) in [(long.as_str(), short.as_str(), &[SWATCH_NAMES_SHORTENED][..]), ("Sky", "Sky", &[][..])] {
+        let shaded = format!("Bb\n1 ({name}) 0 0 0 10 1 0 0 1 0 0 Bg\n{}f\n0 BB\n", rect_path(0.0, 0.0, 10.0, 10.0));
+        let links = |art: &Node| {
+            let mut links = vec![];
+            art.walk(&mut |n| links.extend(if let Paint::Gradient(g) = fill(n) { g.swatch } else { None }));
+            links
+        };
+        let mut names = obj::Names::default();
+        let data = stream(&format!("{defs}{}", symbols(&symbol("Shade", &shaded, 5))));
+        let read = super::symbols(data.as_bytes(), &Document::new(1.0, 1.0), &mut names).expect("the symbol");
+        assert_eq!(links(&read.symbols[0].0.art), [kept], "symbol");
+        assert_eq!(names.notes(), notes, "symbol");
+
+        let mut names = obj::Names::default();
+        let section = format!("%AI8_BeginBrushPattern\n(Dot art)\n0 A\n{shaded}%AI8_EndBrushPattern\n");
+        let data = stream(&format!("{defs}{section}{}", plugin_object(SCATTER, "Spray", SPRAY)));
+        let read = super::brushes(data.as_bytes(), &[], &mut names).expect("the brush");
+        assert_eq!(read.brushes.iter().flat_map(|b| b.art()).flat_map(links).collect::<Vec<_>>(), [kept], "brush");
+        assert_eq!(names.notes(), notes, "brush");
+    }
+}
+
 /// A pattern shown as the name of one of the document's other swatches is numbered: a swatch or a
 /// color group of the palette the reader keeps (under any version's prefix, a swatch it names by
 /// its values too), Registration, and a custom color of the editing data's own header. A pattern

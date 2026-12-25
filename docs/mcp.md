@@ -4764,6 +4764,7 @@ refuse a negative or fractional number with
 `` `at` must be a whole number ``, naming the key, and change nothing. `2.0` is read as `2`, and a null as the key left out.
 `start` and `end` in `type.changeCase` must fall between characters: an offset inside a character is refused with
 `` `start` and `end` must not fall inside a character ``, and the text and the undo history stay as they were.
+Ruby stays over the same characters when the new case takes more or fewer bytes.
 
 Without `ids`, `id`, `start` and `end`, `type.changeCase` changes the characters the Type tool has selected and keeps
 them selected, or every frame of the story after Select All in threaded text. When the changed characters flow into a
@@ -6396,8 +6397,9 @@ through `$`:
   outline and the command removes it), `convertPointObjectToAreaObject()` and
   `convertAreaObjectToPointObject()`. A `TextRange` (https://ai-scripting.docsforadobe.dev/jsobjref/TextRange/) has
   `contents`, `start`, `end`, `characterOffset` (the same as `start`), `length`, `parent` (its frame), `characters`,
-  `words`, `paragraphs`, `characterAttributes`, `paragraphAttributes`, `getParagraphLength()`, `getTextRunLength()` and
-  `remove()`, and the character and paragraph attributes themselves. `contents` takes a string, or a number as
+  `words`, `paragraphs`, `characterAttributes`, `paragraphAttributes`, `getParagraphLength()`, `getTextRunLength()`,
+  `remove()`, `changeCaseTo(type)`, `duplicate(relativeObject?, insertionLocation?)` and
+  `move(relativeObject, insertionLocation?)`, and the character and paragraph attributes themselves. `contents` takes a string, or a number as
   `String(number)` writes it. Setting `length` to a whole number from 0 to the units left in the frame moves the range's
   end and leaves the text as it is. The `characters`, `words` and `paragraphs` collections
   (https://ai-scripting.docsforadobe.dev/jsobjref/Words/) have `length`, `parent`, `[i]`, `index(key)`,
@@ -6417,7 +6419,8 @@ through `$`:
   (https://ai-scripting.docsforadobe.dev/jsobjref/TextFonts/) lists every style of every family in the font menu, with
   `length`, `[i]`, `index(key)` and `getByName(name)`, which takes the PostScript name of a bundled or installed font, or
   the family and style joined by a space; a `TextFont` has `name` (its PostScript name), `family` and `style`. The enumerations `TextType`,
-  `TextOrientation` and `Justification` hold strings such as `"Justification.CENTER"`.
+  `TextOrientation`, `Justification` and `CaseChangeType` (`LOWERCASE`, `SENTENCECASE`, `TITLECASE`, `UPPERCASE`) hold
+  strings such as `"Justification.CENTER"`.
   VectorCraft's own rules: offsets and lengths count UTF-16 code units, as a JavaScript string does, and an offset
   inside a surrogate pair takes in its whole character; one item of `characters` is one code point. `contents` gives a
   paragraph break as `\r` and a forced line break as `\u0003`, and takes `\r`, `\n` or `\r\n` for a paragraph break. A
@@ -6425,7 +6428,8 @@ through `$`:
   paragraphs it touches, a paragraph's break belonging to it; the empty paragraph after a break at the end of the text
   belongs only to an empty range there. A range keeps its place while the script edits the frame
   through these objects: an edit before it moves it, an edit over one of its ends takes that end to the edge of the
-  edit's new text, so a range the edit covers holds the new text, and an insertion at one of its ends joins it. When a
+  edit's new text, so a range the edit covers holds the new text, and an insertion at one of its ends joins it, except text
+  that `duplicate` or `move` puts there. When a
   member finds the frame's text different from the text these objects last saw, because `vc.run` or an undo changed
   it, a range made before throws `Stale text range`, and so does its `typename`; a change that was reversed before
   that read leaves the text as the range knew it, and the range keeps working. After `file.revert`, a range made
@@ -6447,8 +6451,24 @@ through `$`:
   `addBefore` before its first; with one, a text range or the text frame of the same frame, `PLACEBEFORE` and
   `PLACEATBEGINNING` insert at its start and `PLACEAFTER`, `PLACEATEND` or no location at its end. An added word is
   kept apart from the characters next to it by a space, and an added paragraph by a paragraph break; adding an empty
-  string runs no command. Members the help pages list that are not here, such as
-  `TextFrame.textPath` and `TextRange.changeCaseTo`, throw an error that says they are not available yet, and `start`,
+  string runs no command. `changeCaseTo` runs `type.changeCase` on the range's characters; the words and sentences
+  around them decide the capitals of title and sentence case, and a range it leaves as it is makes no undo step.
+  `duplicate` and `move` put the range's text, with its character and paragraph attributes and its ruby, before or after
+  a text range or a text frame of the same document, the locations meaning what they mean for `add`, with no space or
+  paragraph break added. `duplicate` without a relative object puts the copy directly after the range. Both return the
+  range of the text in its new place, which is a range of the frame's story when the text flows out of the frame it was
+  put into. The range that is duplicated keeps its text, and the range that is moved is empty afterward, where its text
+  was, unless it is moved to its own start or end; a range that starts or ends at the place, such as the relative object, does not take in the text put there. The
+  paragraph after the place, and the one after the text a move takes away, keep their own attributes. Text put into a
+  paragraph that has text takes that paragraph's attributes: a centered word put before a left-aligned paragraph becomes
+  left-aligned text of it. Text put into an empty paragraph, such as an empty text frame, keeps its own. Of text with paragraph breaks, only the first and last paragraphs join the text around the place in this
+  way. When an edit
+  makes text flow into or out of a threaded frame, the ranges made of that frame before throw `Stale text range`.
+  Moving a range to its own start or end leaves the range and its text as they are, and moving it to a place inside
+  itself throws. Such a move, a copy or move of an empty range and a case change that changes no character add no step
+  for `app.undo()`, which then takes back the edit before them. Every other call is one step, and one that throws
+  changes nothing. Members the help pages list that are not here, such as
+  `TextFrame.textPath` and `TextRange.select`, throw an error that says they are not available yet, and `start`,
   `end`, `characterOffset` and `orientation` cannot be set yet.
 - `Document.characterStyles` and `Document.paragraphStyles`
   (https://ai-scripting.docsforadobe.dev/jsobjref/CharacterStyles/,
@@ -6515,14 +6535,20 @@ through `$`:
   the story of the frame it was read from, as that frame is threaded now, and throws `Stale story` once that frame is
   deleted. The text of a story of one frame is that frame's text, with its ranges. The text of a longer story is its
   frames' text in thread order, counted in UTF-16 units: its `textRange` reads and writes across the frames, and
-  writing it edits the frames from the last one it reaches back to the first, inside the run's one undo step, and the
+  writing it edits the frames from the last one it reaches back to the first, as one step for `app.undo()` inside the
+  run's one undo step (writing the text it already holds edits nothing and adds no step), and the
   story then flows through its frames again; when one of the frames whose text the edit replaces is hidden or locked,
   in a hidden or locked layer or group, or on a locked artboard, it throws `Cannot edit` with nothing changed. The
   story flows through its other frames even when they are hidden or locked, as after typing. Such a range has `contents`,
   `start`, `end`, `characterOffset`, `length`, `parent` and `story` (its story), `characters`, `words`, `paragraphs`,
-  `lines`, `insertionPoints`, `textRanges`, `getParagraphLength()` and `remove()`; its character and paragraph
-  attributes and the other members are not available yet. `add` and `addBefore` on its `characters`, `words` and
-  `paragraphs` insert text as on a frame's; `relativeObject` is then a text range of the story, or a frame of it or
+  `lines`, `insertionPoints`, `textRanges`, `getParagraphLength()`, `remove()`, `changeCaseTo`, `duplicate` and `move`;
+  its character and paragraph attributes and the other members are not available yet. `changeCaseTo` and `move` throw
+  `Cannot edit` in the same way when a frame that holds some of the range's text is hidden or locked, and `duplicate`
+  and `move` when the frame that takes the text is: the one with the character before the place, the next one with text
+  when a paragraph break ends that frame there, or the first frame at the start of the story. When the break ends the
+  story's text, the text goes past a hidden or locked frame into the empty one after it as text added there does
+  (below). `add` and `addBefore` on
+  its `characters`, `words` and `paragraphs` insert text as on a frame's; `relativeObject` is then a text range of the story, or a frame of it or
   text of that frame. Text added where one frame's text ends and the next one's starts goes into the first of the two,
   or into the second after a paragraph break, and takes the character attributes of the character before it. When
   the break ends the story's text and its frame is hidden or locked, text goes into the empty frame that follows if
@@ -6544,7 +6570,8 @@ through `$`:
   its end and leaves out the paragraph break or forced line break that ends it; the parts of a line on two sides of an
   object the text wraps around are two lines, and type on a path is one line. The empty line after a break at the end
   of the text belongs only to an empty range there. `insertionPoints` has one point before each character of the range
-  and one after the last. An insertion point stays after text inserted at it; its lists are those of an empty range
+  and one after the last. An insertion point stays after text inserted at it, except text that
+  `duplicate` or `move` puts there, which goes after it; its lists are those of an empty range
   there, and its `parent` is the text range of its whole frame or story. `textRanges` has one range for each
   character. The items of these lists have no names: `index` with a number gives that item, and with a number past the
   end or a string it throws `Not found`. `removeAll()` on `characters`, `paragraphs`, `lines` or `textRanges` deletes
@@ -11410,6 +11437,17 @@ hides pixels, because a CMYK image can't be masked. `edit.colors.toCMYK`, and `e
 `changed`. `warning`, which the app shows in the status bar, then gives the number of images left as they are, and
 `warningDetails` lists each warning on its own. A pass that also changes the colors, such as `recolor.apply`, shows the new inks in the image's RGB pixels.
 `edit.colors.toRGB`, and any other pass that gives RGB colors, stores a CMYK image as an RGB image.
+`edit.colors.toCMYK` gives an RGB color the inks `file.documentColorMode` gives it, through the document's CMYK profile (the
+working CMYK space where none is assigned) and the rendering intent of the color settings: an RGB black takes the inks of
+that space. A CMYK color keeps its inks. A Lab color is separated the same way and a gray becomes black ink alone, while
+`file.documentColorMode` leaves Lab and gray colors as they are. The inks `edit.colors.adjustBalance` moves with
+`mode: "cmyk"` are the same ones; without `convert`, a color of another model goes the same share of the way to black or
+white in each of red, green and blue as the look of those inks, and stays as it is when none of them move. Both read an
+image's pixels from a table of these separations, so a pixel's inks can differ slightly from a fill's.
+`recolor.apply` separates a new color the same way for CMYK art, and for `model: "document"` in a CMYK document. The other
+CMYK colors it works out (Hue Shift and `globalAdjust`), and those of `color.harmony` with a CMYK base, are separated
+through the same profile with the relative colorimetric intent. A color of black ink alone that stays neutral there stays
+black ink alone, and `preserve` recognizes the CMYK colors that RGB black and grays separate to.
 A recolored image, and one `edit.colors.toIndexed` converts, declares the resolution its original declares (a
 PNG rounds it to whole pixels per meter), so `file.place` with `replace: true` sizes the new art by that resolution, as
 it does in place of the original.
@@ -13614,7 +13652,8 @@ colours and leaves the rest alone.
 of each targeted gradient. Each object and text run keeps its other stops, placement, gradient kind and
 appearance rows. `stop` also accepts `swatch` with optional `tint` (%), `opacity`,
 `offset` (0 to 1), or `colorMode` (`rgb`, `cmyk`, `grayscale`, `websafe`). A mode converts each stop's
-own color and removes its color-swatch link. A color or swatch replaces that stop's color and link.
+own color, `cmyk` through the color settings as `edit.colors.toCMYK` does, and removes its
+color-swatch link. A color or swatch replaces that stop's color and link.
 Changing `offset` can reorder stops and change their indices. The command returns object IDs.
 Callers should read the stops again before another indexed edit.
 The `opacity` field takes a fraction from `0` through `1` or a percentage above `1` through `100`.
@@ -14521,6 +14560,19 @@ stroke did not follow the pen's pressure. For Windows it says to install the tab
 Windows Ink in the tablet settings: the app reads the pen through Windows Ink, or, except in the Windows 7 build,
 through the driver's Wintab interface when Windows Ink is off. The next such stroke that reads pressure clears the message. In Tool Options and Brush Options, a value on a mode other than Fixed with a Variation
 of 0 shows "At a Variation of 0, the value does not change." under its Variation field. These are VectorCraft's own rules.
+
+With the Paintbrush and a Bristle brush, the number keys (`press_key {key: "3"}`, without modifiers) set the brush's
+paint opacity: 1 to 9 set 10% to 90%, and 0 sets 100% ([painting keys](https://web.archive.org/web/20220911143322/https://helpx.adobe.com/pdf/cs6/illustrator_reference.pdf#page=498)).
+The key runs `brush.options {name, params: {opacity}}` on the brush the tool paints with, so strokes that already use
+the brush update too. That is one undo step, and none when the brush already has that opacity. While a stroke
+is being painted, no number key sets the opacity. While the perspective grid shows, 1 to 4 pick its planes, also during
+a stroke, and the other number keys do nothing. In Presentation Mode the number keys do nothing, also with the grid
+shown. The page does not cover those cases, so these are VectorCraft's own rules. With a modifier, a
+number key keeps its shortcut, such as Cmd+3 (Hide Selection), also while the perspective grid shows. While the
+tool is busy with a gesture of its own (a stroke or a move being dragged, or a tool waiting for its next click),
+headless `press_key` gives a number key to the tool whatever modifiers are held, so with the grid shown Cmd+3 picks
+the right plane and does not run Hide Selection. As with the other tools' keys, the tool takes a plain number key
+before a command assigned to it in Keyboard Shortcuts.
 
 `path.eraseRegion {rect: [x, y, width, height]}` takes a rectangle in place of `points` and erases everything inside
 it from the paths (selected, or all), as an Alt-drag with the Eraser does ([Eraser tool
@@ -19449,14 +19501,29 @@ margin.
 An RTF file (any file but a `.txt` that starts with `{\rtf`) is placed the same way, without `text` options, and keeps
 its formatting: each run's font, size, bold and italic, underline, strikethrough, all caps, small caps, superscript or
 subscript, baseline shift and color, and each paragraph's alignment, indents, space before and after and direction.
-Table cells are separated by tabs and each row is a paragraph; hidden text, pictures, headers, footers and notes are
-left out. The file's 8-bit text (its bytes and `\'hh` escapes) is read in the code page of the font it is set in, which
+Table cells are separated by tabs and each row is a paragraph; hidden text, deleted text (with a warning) and pictures
+are left out.
+The file's 8-bit text (its bytes and `\'hh` escapes) is read in the code page of the font it is set in, which
 the font table names with `\cpg` or `\fcharset`, or else in the document's (`\ansicpg`, or the page of `\ansi`, `\mac`,
 `\pc` or `\pca`). The code pages read are 874 and 1250 to 1258 (Windows), 437, 737, 850, 852, 857 and 866 (DOS), 10000
 (Mac Roman) and the double-byte 932, 936, 949 and 950; another one counts as not named. When a font names
 no `\cpg` that is read, text in a symbol font (`\fcharset2`) is read as Windows-1252, in a Mac font (`\fcharset77`) as
 Mac Roman, in a Vietnamese font (`\fcharset163`) in 1258 and in a PC or OEM font (`\fcharset254`, `\fcharset255`) in
-437. `file.place` answers `format: "rtf"`.
+437.
+The footnotes and then the endnotes follow the text, each from a new paragraph. A note's automatic number is
+placed as text only where the file marks it (`\chftn`): at the reference, in the note, or in both places. The numbers
+are 1, 2, 3 for footnotes and i, ii, iii for endnotes, counted through the document; a note without an automatic number
+keeps the mark its text has. The footnotes in headers and footers follow the other
+footnotes, and their endnotes the other endnotes. `warnings` says when notes in hidden or deleted text, in other
+notes or in groups nested more than 512 deep were left out, and when the file numbers its notes in another way. The
+headers and footers come last, each from a new paragraph and once, not once for each page: for each section its headers
+and then its footers, those of the first page, of odd pages (every page, when even pages have none of their own) and of
+even pages. One that a section takes from the section before it, or that has the same text and formatting as an earlier
+one, with automatic note numbers in the same places, is not placed again. One that no page shows is left out with a warning, unless it is blank or the same as a placed
+one, and so are one in a note or in another header or footer, and fields, page numbers, section numbers, dates and
+times that the file stores without a result. The limits of 100,000 paragraphs and 100,000 runs of one formatting count
+the notes, headers and footers too, and a file whose automatic numbers take more than 4 MB is refused. `file.place`
+answers `format: "rtf"`.
 
 A Word document (a ZIP package named `.docx`, or one that holds `word/document.xml`, except a `.txt` file) is placed
 the same way and keeps the same formatting, taken from the document defaults, the paragraph style and the character
@@ -19638,18 +19705,33 @@ A Word 97-2003 document (a compound file named `.doc`, or one that holds a `Word
 font, the paragraph style and the character style (and the styles each is based on) and direct formatting, but its list
 numbers and bullets are left out. Its main
 text is read, then the text of its text boxes, each from a new paragraph after the main text, in the order of their
-anchors (text boxes in a group have none of their own and come last); table cells are separated by tabs and each row is
-a paragraph, and a field places as its result. Hidden and deleted text, field instructions, floating pictures and
-shapes, shapes drawn in the text, headers, footers, notes and comments are left out, and so are a text box anchored in text that is left out and
-text boxes that can't be read. A text box whose anchor can't be read is placed after the text boxes with an anchor, among
-the ones in a group in the order the document lists them all, even when it is anchored in hidden or deleted text, and a
-warning says that such text boxes were placed. That holds for every text box when the list of anchors has a wrong size,
-or is missing or empty though the main text has anchors, and otherwise for the text boxes whose own entry gives a position
-that holds no anchor; anchors in placed text that no text box takes count as floating pictures. A text box with only blank text places
-nothing, and no warning says that it was placed. `warnings` names the kinds of content left out or changed (floating
-pictures and drawn shapes, fields, tracked changes, tables, text boxes, and the other stories the document has), each
-warning once; when some text boxes were placed and others were left out, there is a warning for each, and a field with
-no result is left out with its own warning. An inline picture, and the picture
+anchors (text boxes in a group have none of their own and come last), then its footnotes and then its endnotes, each
+from a new paragraph in the order of their references. The reference of an automatically numbered note, and the place of
+the number in the note's text, are placed as numbers counted through the document: 1, 2, 3 for footnotes and i, ii, iii
+for endnotes (in digits past 3,999, as in numbered lists), whatever number format, starting number or restarts the
+document sets. A note whose own text is blank or hidden still counts when its reference is placed. The headers and footers come last, each from a new paragraph and each one once, not once for each page: for each section its headers and then its footers,
+those of the first page, of odd pages (every page, when even pages have none of their own) and of even pages. One that a
+section takes from the section before it is not placed again, a header that several sections each hold a copy of places
+once for each copy, and one for first or even pages that no section uses is left out, with a warning when it has text.
+The text of the text boxes in headers and footers follows them by the same rules as that of the main text's text boxes; a
+text box anchored in a header or footer that is not placed is left out with it, under the warning about that header or
+footer and with none of its own, and one in a group, which has no anchor of its own, is always placed. The headers and
+footers of a section whose text is hidden or deleted are placed like those of any other section. Table cells are separated by tabs and each row is a paragraph, and a field, a page number included,
+places as its result. Hidden and deleted text, field instructions, floating pictures and shapes, shapes drawn in the
+text, symbols that name their own font and comments are left out, and so are a text box anchored in text that is left out, a note referred to in
+such text or at the start of a field with no result, and text boxes, notes, headers and footers that can't be read (one damaged text box leaves out every text box of the main text, or every one of the headers and footers, one damaged note every note of its kind, and one damaged header or footer all headers and footers); the text boxes of headers and footers that
+can't be read are left out with them, and so are the headers and footers of a document with more than 100,000 sections.
+A text box whose anchor can't be read is placed after the text boxes with an anchor, among the ones in a group in the
+order the document lists them all, even when it is anchored in hidden or deleted text or in a header that is not placed,
+and a warning says that such text boxes were placed. That holds for every text box when the list of anchors has a wrong
+size, or is missing or empty though the main text has anchors, and otherwise for the text boxes whose own entry gives a
+position that holds no anchor; the text boxes of headers and footers have a list of their own. Anchors in placed text
+that no text box takes count as floating pictures. A text box, note, header or footer with only blank text places nothing, and no
+warning says that it was placed; an automatic number that shows in a note's own text is not blank.
+`warnings` names the kinds of content left out or changed (floating pictures and drawn shapes, symbols, fields, tracked
+changes, tables, text boxes, footnotes, endnotes, headers and footers, and comments), each warning once; content of one kind
+that was partly placed and partly left out has a warning for each, except the text boxes left out with a header or
+footer that is not placed, and a field with no result is left out with its own warning. An inline picture, and the picture
 an embedded object shows, is an inline graphic as in a `.docx` document, with the same rules, limits and warnings; the
 stream that holds the document's pictures counts towards their 2 GB or 512 MB too. One rule differs: a metafile that the
 document itself holds compressed says what it unpacks to, and takes the larger of that and its compressed size from the
@@ -19662,9 +19744,10 @@ as linked, and one whose crop leaves less than a thousandth of the image has no 
 last saved, with the formatting its piece table gives the changed text. Documents saved by Word 6.0 or Word 95 and encrypted or password-protected documents
 are refused, and so are a stream of text or formatting larger than 64 MiB, a document with more than 4 MiB of text, 100,000 pieces,
 16,384 pages of properties, 100,000 runs of character or of paragraph properties, 16 MiB of properties in its styles,
-property runs and piece table (a piece's paragraph properties count once for each paragraph they change, and properties
-that depend on the text's own formatting once for each run), or 100,000 paragraphs (hidden and deleted ones and those in field instructions counted) or runs of
-placed type (in the text and the runs that are placed, blank paragraphs dropped at the end of the main text or of a text box count toward the limits of that one alone; the characters the document stores are added up over the main text and the text boxes before anything is dropped, so a blank text box can still take a document past the most it may store, 4,194,304 UTF-16 code units), one whose 16-bit text holds half of a surrogate pair, one whose structures lie outside their streams, one whose property pages are out of order, listed twice or overlap, one whose
+sections, property runs and piece table (a piece's paragraph properties count once for each paragraph they change, and
+properties that depend on the text's own formatting once for each run), or 100,000 paragraphs (hidden and deleted ones
+and those in field instructions counted) or runs of
+placed type (blank paragraphs dropped at the end of the main text, of a text box, of a note or of a header or footer count toward the paragraphs of the whole document, and toward the placed characters and runs of that one alone; the characters the document stores are added up over all of these before anything is dropped, so a blank one, or a header or footer that no section uses, can still take a document past the most it may store, 4,194,304 UTF-16 code units, but text boxes, footnotes, endnotes, or headers and footers whose own lists are missing or damaged are left out before their characters are counted), one whose main text holds half of a surrogate pair in 16-bit text, one whose structures lie outside their streams (text boxes, footnotes, endnotes, or headers and footers with either fault are left out as ones that can't be read, and the rest is placed with a warning), one whose property pages are out of order, listed twice or overlap, one whose
 style sheet counts 4,094 styles or more or holds fewer styles than it counts, and one whose styles are based on each
 other in a loop.
 `file.place` answers `format: "doc"`.
