@@ -19,8 +19,8 @@ mod width;
 
 use std::sync::Arc;
 
-use craft_geom::{Homography, Point, Rect};
-use vectorcraft_doc::{Node, NodeKind, SymbolBoxes};
+use craft_geom::{Affine, Homography, Point, Rect};
+use vectorcraft_doc::{BlendSpec, Node, NodeKind, SymbolBoxes};
 
 use crate::Tool;
 
@@ -139,6 +139,11 @@ fn drawn_members(n: &Node) -> Option<impl Iterator<Item = &Arc<Node>>> {
 /// when the blend cannot be laid out.
 fn blend_spine(n: &Node) -> Option<(craft_geom::PathData, Vec<u32>)> {
     let NodeKind::Blend { children, spec } = &n.kind else { return None };
+    spine_of(children, spec)
+}
+
+/// [`blend_spine`] of a blend of `children`.
+fn spine_of(children: &[Arc<Node>], spec: &BlendSpec) -> Option<(craft_geom::PathData, Vec<u32>)> {
     let stored = spec.spine.as_ref().filter(|_| !spec.no_spine)?;
     Some(match vectorcraft_doc::blend::pin_spine_for_edit(children, spec) {
         Some(drawn) => (drawn.path, drawn.anchors.iter().map(|a| u32::try_from(*a).unwrap_or(u32::MAX)).collect()),
@@ -174,6 +179,9 @@ fn warp_node(n: &mut Node, f: &dyn Fn(Point) -> Point, h: Option<&Homography>, s
     let bounds = bounds_in(n, symbols);
     // Finite-difference step: 5% of the object (at least half a point).
     let eps = bounds.map_or(0.5, |b| (b.width().max(b.height()) * 0.05).max(0.5));
+    // A step from a point in front of the viewer can reach past the horizon, so a projection gives
+    // its own derivative there.
+    let near = |p: Point| h.and_then(|h| projection_near(h, p)).unwrap_or_else(|| affine_near(f, p, eps));
     n.pin_gradients();
     // The steps follow the spine onto the plane. A puppet mesh does not cover the spine.
     let spine = h.and_then(|_| blend_spine(n));
@@ -195,16 +203,36 @@ fn warp_node(n: &mut Node, f: &dyn Fn(Point) -> Point, h: Option<&Homography>, s
                 warp_path(&mut path, f);
                 spec.spine = Some(path);
                 spec.key_anchors = key_anchors;
+                // The center of a key object's box on the page is not where the center of its flat box
+                // projects to. The stored anchors go where the blend draws them.
+                if let Some((path, key_anchors)) = spine_of(children, spec) {
+                    spec.spine = Some(path);
+                    spec.key_anchors = key_anchors;
+                }
             }
         }
         _ => {
             if let Some(b) = bounds {
-                n.transform(affine_near(f, b.center(), eps), false);
+                n.transform(near(b.center()), false);
             }
             return;
         }
     }
-    n.appearance.warp_gradients(&|p| affine_near(f, p, eps));
+    n.appearance.warp_gradients(&near);
+}
+
+/// The affine map that matches `h` at `p`: its value and its derivative there. `None` when `p` has no
+/// place in front of the viewer, or when the derivative is not finite.
+fn projection_near(h: &Homography, p: Point) -> Option<Affine> {
+    let q = h.apply(p)?;
+    // The map is the same at any scale of its entries.
+    let largest = h.0.iter().flatten().fold(0.0_f64, |k, v| k.max(v.abs()));
+    let [x, y, w] = h.0.map(|row| row.map(|v| v / largest));
+    let depth = w[0] * p.x + w[1] * p.y + w[2];
+    let along = |i: usize| [(x[i] - q.x * w[i]) / depth, (y[i] - q.y * w[i]) / depth];
+    let ([a, b], [c, d]) = (along(0), along(1));
+    let near = Affine::translate(q.to_vec2()) * Affine::new([a, b, c, d, 0.0, 0.0]) * Affine::translate(-p.to_vec2());
+    near.is_finite().then_some(near)
 }
 
 /// Apply a point map to every anchor and handle of `path`.
@@ -286,7 +314,7 @@ pub(crate) fn ellipse_path(c: Point, rx: f64, ry: f64, angle_deg: f64) -> craft_
 #[cfg(test)]
 mod tests {
     use super::*;
-    use craft_geom::{Affine, PathData, shapes};
+    use craft_geom::{PathData, shapes};
     use vectorcraft_color::{Gradient, GradientPaint, Paint};
     use vectorcraft_doc::Appearance;
 
@@ -340,6 +368,40 @@ mod tests {
         for (x, y) in a.as_coeffs().iter().zip(got.as_coeffs()) {
             assert!((x - y).abs() < 1e-9);
         }
+    }
+
+    /// A tall image and a tall path with a gradient, 10 pt in front of the horizon, follow the
+    /// projection at their centers. 5% of their height is 50 pt, which reaches past the horizon.
+    #[test]
+    fn a_tall_object_beside_the_horizon_follows_the_projection_at_its_center() {
+        // Points to the right of x = 100 are behind the viewer. At (80, 500) the page point is
+        // (400, 2500), x grows by 25 and y by 125 for each point to the right, and y by 5 for each
+        // point down.
+        let h = Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [-0.01, 0.0, 1.0]]);
+        let near = |got: Point, want: (f64, f64)| assert!(got.distance(want.into()) < 1e-6, "{got:?}, not {want:?}");
+        let image = vectorcraft_doc::ImageObject {
+            key: "tall".into(),
+            width: 20,
+            height: 1000,
+            xf: Affine::translate((70.0, 0.0)),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let mut n = Node::new(vectorcraft_doc::NodeId(1), NodeKind::Image(Box::new(image)));
+        assert!(project_node(&mut n, &h));
+        let NodeKind::Image(image) = &n.kind else { panic!("an image") };
+        near(image.xf * Point::new(0.0, 0.0), (150.0, -1250.0));
+        near(image.xf * Point::new(20.0, 1000.0), (650.0, 6250.0));
+
+        let grad = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+        let tall = shapes::rectangle(Rect::new(70.0, 0.0, 90.0, 1000.0));
+        let mut n = Node::path(vectorcraft_doc::NodeId(2), tall, Appearance::basic(grad, Paint::None, 0.0));
+        assert!(project_node(&mut n, &h));
+        let Paint::Gradient(g) = n.appearance.fill_paint() else { panic!("a gradient") };
+        let geom = g.geom.expect("pinned before the projection");
+        near(geom.start, (150.0, 1250.0));
+        near(geom.end, (650.0, 3750.0));
     }
 
     /// An envelope is measured by what it draws while an instance in it that is projected partly

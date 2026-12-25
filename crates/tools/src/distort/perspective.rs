@@ -796,8 +796,9 @@ pub fn release(n: &mut Node) {
 /// the corners of the box their art is drawn in ([`Node::projected_corners`]), or of
 /// [`Node::geometric_bounds`] when their projection puts part of that box behind the viewer, clip
 /// groups by their clipping path, other objects by the corners of [`super::bounds_in_perspective`].
-/// When its clip groups and layers show none of it, those are measured by all of their members
-/// instead, so that it can still be moved. `None` when part of it maps beyond the horizon.
+/// When its shown objects and clipping paths have no box, its clip groups and layers are measured by
+/// all of their members instead, so that it can still be moved. `None` when part of it maps beyond
+/// the horizon.
 fn mapped_bounds(n: &Node, hi: &Homography, symbols: &SymbolBoxes) -> Option<Rect> {
     let mut mapped = MappedBounds { hi, symbols, shown: true, bounds: None };
     mapped.add(n)?;
@@ -820,17 +821,19 @@ struct MappedBounds<'a, 'd> {
 
 impl MappedBounds<'_, '_> {
     fn add(&mut self, n: &Node) -> Option<()> {
-        match &n.kind {
-            NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } if !self.shown => {
-                return children.iter().try_for_each(|c| self.add(c));
-            }
-            // The steps lie along this line, which can reach past the key objects.
-            NodeKind::Blend { children, spec } => {
-                if let Some(line) = vectorcraft_doc::live::blend_layout_line(children, spec) {
-                    self.add_path(&line)?;
-                }
-            }
-            _ => {}
+        if !self.shown
+            && let NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } = &n.kind
+        {
+            return children.iter().try_for_each(|c| self.add(c));
+        }
+        // The steps lie along a blend's own spine, which can reach past the key objects. Without one
+        // they lie between the key objects, and with a single key object there are none.
+        if let NodeKind::Blend { children, spec } = &n.kind
+            && spec.spine.is_some()
+            && !spec.no_spine
+            && let Some(line) = vectorcraft_doc::live::blend_layout_line(children, spec)
+        {
+            self.add_path(&line)?;
         }
         if let Some(mut members) = super::drawn_members(n) {
             return members.try_for_each(|c| self.add(c));
@@ -1705,6 +1708,41 @@ mod tests {
                 assert!((a - b).abs() < 1e-6, "{what}: {got:?}, not {want:?}");
             }
         }
+        // A blend with a single key object left has no steps, so its spine does not count.
+        let one = keys[..1].to_vec();
+        let alone = plane_box(NodeKind::Group { children: one.clone(), clip: false });
+        let spec = vectorcraft_doc::BlendSpec { spine: Some(line(end)), ..Default::default() };
+        assert_eq!(plane_box(NodeKind::Blend { children: one, spec: Box::new(spec) }), alone);
+    }
+
+    /// The perspective box of a blend without a spine of its own is that of its key objects. The art of
+    /// these instances lies 200 pt to the right of the line between their origins, and 300 pt below it.
+    #[test]
+    fn plane_bounds_of_a_blend_without_a_spine_are_those_of_its_key_objects() {
+        let mut d = Document::new(800.0, 600.0);
+        let layer = d.layers[0].id;
+        let art = craft_geom::shapes::rectangle(Rect::new(200.0, 300.0, 300.0, 340.0));
+        let art = Node::path(d.alloc_id(), art, vectorcraft_doc::Appearance::default_art());
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Art".into(), art: Arc::new(art) });
+        grid(2).store(&mut d);
+        let g = PerspectiveGrid::current(&d);
+        let keys = [250.0, 290.0].map(|x| {
+            let xf = Affine::translate((x, 60.0));
+            Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Art".into(), xf }))
+        });
+        let mut plane_box = |kind: NodeKind| {
+            let mut n = Node::new(d.alloc_id(), kind);
+            set_attachment(&mut n, Plane::Right, 0.0);
+            let id = d.insert(Some(layer), 0, n).unwrap();
+            g.plane_bounds(&d, &[id]).map(|b| b.2)
+        };
+        let want = plane_box(NodeKind::Group { children: keys.to_vec(), clip: false });
+        assert!(want.is_some());
+        for no_spine in [false, true] {
+            let spec = vectorcraft_doc::BlendSpec { no_spine, ..Default::default() };
+            let got = plane_box(NodeKind::Blend { children: keys.to_vec(), spec: Box::new(spec) });
+            assert_eq!(got, want, "no_spine {no_spine}");
+        }
     }
 
     /// A layer on a plane keeps its perspective box when all of its objects are hidden, and a hidden
@@ -1762,14 +1800,19 @@ mod tests {
                 assert!(points.iter().any(|q| q.distance(*p) < 0.01), "{what}: {points:?} hold {p:?}");
             }
             assert!(super::super::project_node(&mut n, &h));
-            let NodeKind::Blend { spec, .. } = &n.kind else { panic!("a blend") };
+            let NodeKind::Blend { children, spec } = &n.kind else { panic!("a blend") };
+            let drawn = vectorcraft_doc::live::blend_layout_line(children, spec).unwrap();
+            let [stored, drawn] = [spec.spine.as_ref(), Some(&drawn)].map(|p| p.unwrap().bounds().unwrap());
+            for (a, b) in [(stored.x0, drawn.x0), (stored.y0, drawn.y0), (stored.x1, drawn.x1), (stored.y1, drawn.y1)] {
+                assert!((a - b).abs() < 1e-9, "{what}: the stored spine is the drawn one, {stored:?} and {drawn:?}");
+            }
             let anchors = &spec.spine.as_ref().unwrap().subpaths[0].anchors;
             assert_eq!(anchors.len(), centers.len(), "{what}");
             assert_eq!(spec.key_anchors, (0..).take(centers.len()).collect::<Vec<u32>>(), "{what}");
-            for (a, p) in anchors.iter().zip(centers) {
-                let on_plane = h.apply(p).unwrap();
-                assert!(a.p.distance(on_plane) < 0.01, "{what}: {:?}, not {on_plane:?}", a.p);
-                assert!(on_plane.distance(p) > 1.0, "{what}: {p:?} moves");
+            for ((a, key), p) in anchors.iter().zip(children).zip(centers) {
+                let on_plane = key.geometric_bounds().unwrap().center();
+                assert!(a.p.distance(on_plane) < 1e-9, "{what}: {:?}, not {on_plane:?}", a.p);
+                assert!(h.apply(p).unwrap().distance(p) > 1.0, "{what}: {p:?} moves");
             }
         }
     }
