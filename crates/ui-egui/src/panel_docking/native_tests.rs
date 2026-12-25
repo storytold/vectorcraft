@@ -1424,6 +1424,10 @@ fn a_new_image_trace_window_grows_to_its_advanced_heading() {
     assert!(shown.height() > start.y, "{shown:?} is taller than {start:?}");
     h.frames(3);
     assert_eq!(h.host.borrow().windows[&viewport].rect, shown);
+    // The heading as it is painted: the accessibility bounds of a cut off control end at the scroll area.
+    let advanced = crate::i18n::tr(crate::i18n::Lang::from_code("de").unwrap(), "Advanced");
+    let heading = h.host.borrow().windows[&viewport].texts.iter().find(|(text, _)| text == advanced).expect("the heading is painted").1;
+    assert!(heading.bottom() <= shown.height(), "{heading:?} ends inside the window, {} tall", shown.height());
     let window = floating_window(layout_of(&h.app.ui), "imageTrace").unwrap();
     assert!((window.rect.height() - shown.height()).abs() < 1.0, "the layout records the new height: {:?}", window.rect);
 }

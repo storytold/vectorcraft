@@ -2255,15 +2255,57 @@ fn a_float_with_a_height_of_its_own_does_not_grow() {
     h.app.run("window.panel.float", given).unwrap();
     h.frames(4);
     assert_eq!(float_rect(&h, "imageTrace"), window);
-    // The same by a layout action, which may give the default height too.
+    // The same by each layout action that gives a rect, which may have the default height too.
     for height in [300.0, floating_size("imageTrace").y] {
         let window = Rect::from_min_size(pos2(200.0, 100.0), vec2(260.0, height));
+        let panel = || "imageTrace".to_owned();
+        let mut location = craft::behavior::dock::Location::new(None, DockPlacement::tab(None));
+        location.floating = Some(window);
+        for action in [
+            Action::float(panel(), window),
+            Action::move_floating(panel(), window),
+            Action::move_panel(panel(), Target::float(window)),
+            Action::move_group(panel(), Target::float(window)),
+            Action::move_column(panel(), Target::float(window)),
+            Action::move_window(panel(), Target::float(window)),
+            Action::restore(panel(), location),
+        ] {
+            let mut h = tall_trace_harness();
+            h.app.run("window.panel", json!({"panel": "imageTrace"})).unwrap();
+            h.app.run("window.panel.layout", json!({"action": action})).unwrap();
+            h.frames(4);
+            assert_eq!(float_rect(&h, "imageTrace"), window, "{action:?}");
+        }
+    }
+}
+
+/// A window closed and opened again before it was first drawn still grows: nothing gave it the default height it had.
+#[test]
+fn a_new_float_closed_before_it_is_drawn_grows_when_it_opens_again() {
+    let start = floating_size("imageTrace").y;
+    for show in ["window.panel", "window.panel.activate"] {
         let mut h = tall_trace_harness();
         h.app.run("window.panel", json!({"panel": "imageTrace"})).unwrap();
-        h.app.run("window.panel.layout", json!({"action": Action::move_floating("imageTrace".to_owned(), window)})).unwrap();
+        h.app.run("window.panel.close", json!({"panel": "imageTrace"})).unwrap();
+        h.app.run(show, json!({"panel": "imageTrace"})).unwrap();
         h.frames(4);
-        assert_eq!(float_rect(&h, "imageTrace"), window);
+        let height = float_rect(&h, "imageTrace").height();
+        assert!(height > start, "{show}: the window grew from {start} to {height}");
     }
+}
+
+/// An OS window keeps the size of the placement a layout action gives it.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_new_os_float_given_a_placement_does_not_grow() {
+    let panel = "imageTrace";
+    let mut h = super::native_tests::Harness::new();
+    assert!(float_host(&h.app), "the host opens OS windows");
+    h.app.run("window.panel.float", json!({"panel": panel})).unwrap();
+    assert!(h.app.dock_rt.float_growth.is_some(), "a new window waits to grow");
+    let placement = float_placement(Rect::from_min_size(pos2(200.0, 100.0), floating_size(panel)));
+    h.app.run("window.panel.layout", json!({"action": Action::set_native(panel.to_owned(), Some(placement))})).unwrap();
+    assert!(h.app.dock_rt.float_growth.is_none(), "the placement gives the window its height");
 }
 
 /// A new window keeps the top a command gives it, whether before or after it opens: it grows down to the bottom of the

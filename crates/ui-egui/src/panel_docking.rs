@@ -1384,9 +1384,16 @@ fn shared_command_with(app: &mut VectorcraftApp, id: &str, params: &Value, extra
             Action::OpenAt { panel, .. } => Some(panel.clone()),
             _ => None,
         };
-        // A whole rect is a height and a place of the window's own.
+        // A whole rect is a height and a place of the window's own, and so is the placement of an OS window.
         let placed = match &action {
-            Action::Float { panel, .. } | Action::MoveFloating { panel, .. } => Some(panel.clone()),
+            Action::Float { panel, .. }
+            | Action::MoveFloating { panel, .. }
+            | Action::MovePanel { panel, to: Target::Float { .. }, .. }
+            | Action::MoveGroup { panel, to: Target::Float { .. }, .. }
+            | Action::MoveColumn { panel, to: Target::Float { .. }, .. }
+            | Action::MoveWindow { panel, to: Target::Float { .. }, .. } => Some(panel.clone()),
+            Action::SetNative { panel, placement: Some(_), .. } if float_host(app) => Some(panel.clone()),
+            Action::Restore { panel, location, .. } if location.floating.is_some() => Some(panel.clone()),
             _ => None,
         };
         let value = run(app, vec![action], reveal)?;
