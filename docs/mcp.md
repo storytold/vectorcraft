@@ -17447,9 +17447,9 @@ the text of a note, was left out, and when the footnotes or the endnotes were le
 damaged or too large. The main text's part, the footnotes part and the endnotes part share 16 MiB unpacked, in that
 order: a notes part that doesn't fit in what the parts before it leave is left out. With a main text's part of 4 MiB and
 notes parts of 7 MiB each, the footnotes are placed and the endnotes are left out. A notes part that the text doesn't
-refer to, or that is itself left out for its size, takes none of the 16 MiB. A reference in deleted text, or in a run
-with its own hidden formatting, doesn't count as one here; a reference that a style hides or that is in a field's
-instructions does.
+refer to, or that is itself left out for its size, takes none of the 16 MiB. References in hidden or deleted text and
+in a field's instructions don't count here; one in content that the file holds for programs that can't show a picture
+(`mc:AlternateContent`) does, even when the picture is placed.
 
 Each picture in a Word document, inline or anchored, is an inline graphic (see
 [Inline graphics in type](#inline-graphics-in-type)) where the picture or its anchor is in the text, and shows a symbol
