@@ -423,6 +423,8 @@ impl Writer<'_> {
         let saved_stroke_space = std::mem::take(&mut self.stroke_space);
         let enclosing_filter = std::mem::take(&mut self.filter_context);
         let masks = std::mem::take(&mut self.masks);
+        // The region of a mask that a clipping path's parts share doesn't cover the tile's art.
+        let shared_masks = std::mem::take(&mut self.shared_masks);
         // The tile takes no part in a knockout group around the object.
         let knockout = std::mem::take(&mut self.knockout);
         self.depth = 3;
@@ -442,6 +444,7 @@ impl Writer<'_> {
         self.pattern_reach = self.pattern_reach.max(reach);
         self.patterns.entry(key).or_default().push((id.clone(), nesting));
         self.masks = masks;
+        self.shared_masks = shared_masks;
         self.filter_context = enclosing_filter;
         self.suppress_identity = suppressed;
         self.knockout = knockout;

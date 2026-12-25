@@ -1036,8 +1036,8 @@ fn placement(geom: &GradientGeom, radial: bool, path: &BezPath, canvas: Affine) 
 }
 
 /// How deep the tiles of pattern `name` of `doc` and those of the patterns in its art nest, the
-/// symbols and brushes its art uses included: at most one past [`MAX_TILE_DEPTH`], also for a
-/// pattern that holds itself.
+/// symbols, brushes and placed documents its art uses included: at most one past
+/// [`MAX_TILE_DEPTH`], also for a pattern that holds itself.
 pub(super) fn tile_levels(doc: &Document, name: &str) -> u32 {
     #[derive(Clone, PartialEq, Eq, Hash)]
     enum Used {
@@ -1058,7 +1058,7 @@ pub(super) fn tile_levels(doc: &Document, name: &str) -> u32 {
             }
         }
     }
-    let uses = |art: &Node, used: &mut Vec<Used>| {
+    fn uses(doc: &Document, art: &Node, used: &mut Vec<Used>) {
         vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| {
             items(&n.appearance.items, used);
             match &n.kind {
@@ -1077,10 +1077,11 @@ pub(super) fn tile_levels(doc: &Document, name: &str) -> u32 {
                         o.fill.iter().chain(&o.stroke).for_each(|p| paint(p, used));
                     }
                 }
+                NodeKind::PlacedDocument(p) => p.art_in(n, Some(doc)).iter().for_each(|shown| uses(doc, shown, used)),
                 _ => {}
             }
         });
-    };
+    }
     let brushes = OnceCell::new();
     let mut levels = 0;
     let mut seen = HashSet::new();
@@ -1098,11 +1099,11 @@ pub(super) fn tile_levels(doc: &Document, name: &str) -> u32 {
         }
         let mut used = vec![];
         match &next {
-            Used::Pattern(name) => doc.pattern(name).into_iter().flat_map(|d| &d.art).for_each(|a| uses(a, &mut used)),
-            Used::Symbol(name) => doc.symbols.iter().filter(|s| &s.name == name).for_each(|s| uses(&s.art, &mut used)),
+            Used::Pattern(name) => doc.pattern(name).into_iter().flat_map(|d| &d.art).for_each(|a| uses(doc, a, &mut used)),
+            Used::Symbol(name) => doc.symbols.iter().filter(|s| &s.name == name).for_each(|s| uses(doc, &s.art, &mut used)),
             Used::Brush(name) => {
                 let brushes: &Vec<vectorcraft_brush::Brush> = brushes.get_or_init(|| vectorcraft_brush::library(doc));
-                brushes.iter().filter(|b| &b.name == name).flat_map(|b| b.art()).for_each(|a| uses(a, &mut used));
+                brushes.iter().filter(|b| &b.name == name).flat_map(|b| b.art()).for_each(|a| uses(doc, a, &mut used));
             }
         }
         todo.extend(used.into_iter().map(|u| (u, depth)));
@@ -1373,6 +1374,35 @@ mod tests {
             defs.push(PatternOut { name: name.into(), written: name.into(), text: String::new(), height: 10.0, used: false });
         }
         assert_eq!((defs.find("Dots"), defs.find("Checks"), defs.find("Stripes")), (Some(0), Some(1), None));
+    }
+
+    /// A tile that shows a placed document nests as deep as the patterns of that file take it.
+    #[test]
+    fn the_patterns_of_a_placed_document_count_toward_a_tiles_depth() {
+        use vectorcraft_doc::placed_document::{PlacedDocument, prime};
+        let mut file = Document::new(20.0, 20.0);
+        file.patterns.push(PatternDef::new("Inner", vec![Arc::new(dot())]));
+        let mut art = dot();
+        art.appearance = Appearance::basic(Paint::Pattern { pattern: "Inner".into(), xf: Affine::IDENTITY }, Paint::None, 0.0).into();
+        let placed = PlacedDocument {
+            link: vectorcraft_doc::LinkInfo::new("tile.vectorcraft"),
+            key: "a tile's placed document".into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 20.0,
+            height: 20.0,
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let blob = vectorcraft_doc::ImageBlob::new("application/json", vec![48]);
+        prime(&placed, blob.bytes.clone(), (file, art, Rect::new(0.0, 0.0, 20.0, 20.0)));
+        let mut doc = Document::new(100.0, 100.0);
+        doc.images.insert(placed.key.clone(), blob);
+        let shown = Node::new(NodeId(1), NodeKind::PlacedDocument(Box::new(placed)));
+        doc.patterns.push(PatternDef::new("Plain", vec![Arc::new(dot())]));
+        doc.patterns.push(PatternDef::new("Outer", vec![Arc::new(shown)]));
+        let doc = doc.with_placed_art();
+        assert_eq!((tile_levels(&doc, "Plain"), tile_levels(&doc, "Outer")), (1, 2));
     }
 
     /// A 2 × 2 square.

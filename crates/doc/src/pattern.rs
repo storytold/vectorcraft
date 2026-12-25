@@ -516,11 +516,13 @@ impl PatternDef {
     }
 
     /// The instances covering `region`, once `reserve` takes the number of their objects. `None` when
-    /// it refuses, and when the region takes too many tiles.
+    /// it refuses, and when the region takes too many tiles ([`Self::exceeds_tile_limit`]). A
+    /// placement that can't be inverted gives no instances.
     fn place_tiles(&self, paint_xf: Affine, region: Rect, scaling: Scaling, reserve: impl FnOnce(&dyn Fn() -> usize) -> bool) -> Option<Vec<Node>> {
-        let region = paint_xf.inverse().transform_rect_bbox(region);
-        self.covering_ranges(region)?;
-        let offsets = self.offsets_covering(region);
+        if self.exceeds_tile_limit(paint_xf, region) {
+            return None;
+        }
+        let offsets = self.offsets_covering(paint_xf.inverse().transform_rect_bbox(region));
         let count = || {
             let tile_size = self.art.iter().map(|a| a.count_with_masks()).fold(0usize, usize::saturating_add);
             offsets.len().saturating_mul(tile_size)
@@ -834,12 +836,12 @@ impl<'a> Extent<'a> {
             Self::Line => has_length(path),
             Self::Dashes(s) => {
                 let dots = s.cap != LineCap::Butt;
-                if !has_length(path) {
-                    return dots && !path.elements().is_empty();
+                match s.dash.as_ref().and_then(|d| crate::stroke_geometry::dash(path, d)) {
+                    // A point has no length for a dash, so only the dots of the pattern draw there.
+                    Some(d) => !d.path.elements().is_empty() || (dots && !d.dots.is_empty()),
+                    // Without dashes that can be drawn, the line is solid.
+                    None => has_length(path) || (dots && !path.elements().is_empty()),
                 }
-                // Without dashes that can be drawn, the line is solid.
-                let dashed = s.dash.as_ref().and_then(|d| crate::stroke_geometry::dash(path, d));
-                dashed.is_none_or(|d| !d.path.elements().is_empty() || (dots && !d.dots.is_empty()))
             }
             Self::Area => has_area(path) && crate::repeater::may_fill_area(path, rule),
         }
@@ -6151,6 +6153,16 @@ mod tests {
             let stroke = line.appearance.stroke_mut().unwrap();
             (stroke.cap, stroke.dash) = (cap, Some(crate::Dash { pattern: dashes.clone(), offset, align_corners: false }));
             assert_eq!(&stand_in(line), want, "dashes {dashes:?} from {offset} with the cap {cap:?}");
+        }
+        // A point has no length for a dash to cover. Only a dot of the pattern draws there, and a pattern
+        // that can't be drawn leaves the solid stroke's own dot.
+        for (dashes, offset, want) in
+            [(vec![5.0, 100.0], 20.0, &red), (vec![5.0, 100.0], 0.0, &red), (vec![0.0, 4.0], 0.0, &blue), (vec![0.0, 0.0], 0.0, &blue)]
+        {
+            let mut dot = path("M5 5L5 5", &Paint::None, &blue);
+            let stroke = dot.appearance.stroke_mut().unwrap();
+            (stroke.cap, stroke.dash) = (LineCap::Round, Some(crate::Dash { pattern: dashes.clone(), offset, align_corners: false }));
+            assert_eq!(&stand_in(dot), want, "dashes {dashes:?} from {offset} at a point");
         }
         // The stroke of a clip group runs along its clipping path, which needs a length for a butt cap.
         for (frame, cap, want) in [("M5 5L5 5", LineCap::Butt, &red), ("M5 5L5 5", LineCap::Round, &blue), ("M0 5L10 5", LineCap::Butt, &blue)] {
