@@ -65,12 +65,13 @@ impl Copies {
     /// Take the copies graph `g` draws of its designs, `objects` giving the number of objects in the
     /// art of each with the art of its opacity masks ([`Node::count_with_masks`]): one for each value and
     /// legend swatch, two for a sliding design, and for a repeating one as many as the value holds. A
-    /// design of a type `g` doesn't draw counts too, since changing the graph's type draws it. False,
-    /// taking none, past a graph's limit or the file's.
+    /// design of a type `g` doesn't draw counts too, since changing the graph's type draws it;
+    /// one kept for a column past the table doesn't. False, taking none, past a graph's limit or the file's.
     pub(crate) fn take(&mut self, g: &GraphSpec, objects: impl Fn(&str) -> usize) -> bool {
         let points = g.rows.len() + 1;
-        let markers = g.series_markers.iter().flatten().map(|name| (name, points));
-        let columns = g.series_columns.iter().enumerate().filter_map(|(s, c)| {
+        let width = g.series_count();
+        let markers = g.series_markers.iter().take(width).flatten().map(|name| (name, points));
+        let columns = g.series_columns.iter().take(width).enumerate().filter_map(|(s, c)| {
             let c = c.as_ref()?;
             let copies = match c.column_type {
                 ColumnType::Vertical | ColumnType::Uniform => points,
@@ -320,16 +321,21 @@ mod tests {
     }
 
     /// A graph's copies are counted by their objects: one copy for each value and the legend swatch, two
-    /// when sliding, and for a repeating design also as many as each value holds, whatever its sign.
+    /// when sliding, and for a repeating design also as many as each value holds, whatever its sign. Designs kept
+    /// for series past the table draw none.
     #[test]
     fn copies_are_counted_by_design_type() {
-        let marked = GraphSpec { series_markers: vec![None, Some("Star".into())], ..graph(ColumnType::Vertical, &[1.0, 2.0]) };
+        let star = || Some("Star".to_string());
+        let marked = GraphSpec { series_markers: vec![star()], ..graph(ColumnType::Vertical, &[1.0, 2.0]) };
+        let mut past = GraphSpec { series_markers: vec![star(), star()], ..marked.clone() };
+        past.series_columns.push(past.series_columns[0].clone());
         for (g, want) in [
             (graph(ColumnType::Vertical, &[1.0, 2.0]), 3),
             (graph(ColumnType::Uniform, &[1.0, 2.0]), 3),
             (graph(ColumnType::Sliding, &[1.0, 2.0]), 6),
             (graph(ColumnType::Repeating, &[2.5, -4.0]), 3 + 3 + 4),
             (marked, 6),
+            (past, 6),
         ] {
             let mut copies = Copies::default();
             assert!(copies.take(&g, |_| 8), "{:?}", g.series_columns);
