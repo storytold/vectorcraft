@@ -1842,8 +1842,10 @@ pub(crate) fn clean_saved_sets(sets: &mut Profiles) {
         .filter_map(|(name, overrides)| {
             let mut overrides = overrides.clone();
             let platform = crate::keymap::platform();
-            let copies = move_type_copies(&mut overrides, platform);
+            // The mouse buttons first: a command that had only one keeps its defaults, as with other shortcuts that the
+            // keymap drops, and no copy takes them.
             let clicks = drop_clicks(&mut overrides, platform);
+            let copies = move_type_copies(&mut overrides, platform);
             (copies || clicks).then(|| (name.clone(), overrides))
         })
         .collect();
@@ -2676,6 +2678,26 @@ mod tests {
         }
         let f10 = spelled("Cmd+Alt+Shift+F10");
         assert_eq!(underline_after(&[&undo], Some(("edit.undo", f10.as_str()))), Some(vec![undo.clone()]));
+    }
+
+    /// Saved settings lose a mouse button before a copy's shortcut moves: Undo, left with none, has its default again,
+    /// which a copy saved with that chord does not take. A command with only a mouse button takes its copy's shortcut.
+    #[test]
+    fn a_type_tool_copy_takes_no_default_of_a_command_that_loses_its_mouse_button() {
+        let undo = keymap_with(Overrides::new()).default_bindings(&command_of("edit.undo"))[0].to_string();
+        let f10 = spelled("Cmd+Alt+Shift+F10");
+        let mut saved = Overrides::new();
+        for (key, text) in [("edit.undo", "MMB"), ("typeEditor.underline", undo.as_str())] {
+            assert!(saved.insert(key, vec![text.to_string()]));
+        }
+        for (key, text) in [("type.hyphenate", "MMB"), ("typeEditor.hyphenate", f10.as_str())] {
+            assert!(saved.insert(key, vec![text.to_string()]));
+        }
+        let mut ui = crate::state::UiState::default();
+        ui.shortcut_sets.save_as("Mouse", saved, &BUILTINS).unwrap();
+        let ui = ui.sanitized();
+        let cleaned = ui.shortcut_sets.get("Mouse", &BUILTINS).unwrap_or_else(|| panic!("no set Mouse"));
+        assert_eq!(cleaned.iter().collect::<Vec<_>>(), [("type.hyphenate", &[f10][..])]);
     }
 
     /// A hold shortcut given to Underline leaves the shortcut of the Type tool's own command that has Underline's chord.

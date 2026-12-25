@@ -238,7 +238,7 @@ pub(crate) fn app_keys(defs: &[CommandDef], overrides: &Overrides) -> Vec<(&'sta
 }
 
 /// The shortcuts, as [`Trigger::effective`] gives them on this platform, that `overrides` give to the editor's own
-/// commands (Step, Commit) while the tool types.
+/// commands (Step, Commit) while the tool types, without the ones the keymap drops.
 pub(crate) fn own_keys(overrides: &Overrides) -> HashSet<Trigger> {
     let platform = crate::keymap::platform();
     // A chord a set gives such a command in another scope is free while the tool types.
@@ -250,7 +250,7 @@ pub(crate) fn own_keys(overrides: &Overrides) -> HashSet<Trigger> {
         let Some(def) = defs.iter().find(|def| def.command.key() == command.key()) else { continue };
         let has_defaults = !no_default.contains(&(def.command.id.as_str(), platform));
         let is_default = |trigger: &Trigger| has_defaults && def.defaults.iter().any(|default| default.trigger.effective(platform) == *trigger);
-        let bindings = texts.iter().filter_map(|text| Binding::parse(text).ok()).filter(|binding| !binding.trigger.is_hold());
+        let bindings = crate::keymap::usable_bindings(texts, platform).filter(|binding| !binding.trigger.is_hold());
         let given: HashSet<Trigger> = bindings.filter(while_typing).map(|binding| binding.trigger.effective(platform)).collect();
         // An entry of several shortcuts lists the defaults the command kept too, which the user did not choose over an app
         // command. The only shortcut of an entry, also when the entry lists it twice, is the user's choice.
