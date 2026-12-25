@@ -1409,7 +1409,7 @@ impl Writer<'_> {
             }
             let Some(bytes) = self.style_image_bytes(orig, &shown) else { return false };
             let (twice, limit) = (self.payload_bytes.saturating_add(bytes.saturating_mul(2)), super::images::max_image_data());
-            self.image_effects_short |= twice > limit && twice.saturating_sub(self.image_shape_bytes) <= limit;
+            self.image_effects_short += usize::from(twice > limit && twice.saturating_sub(self.image_shape_bytes) <= limit);
             return twice <= limit;
         }
         let map_changes = orig.appearance.effects.iter().any(warp_map_changes);
@@ -1745,7 +1745,7 @@ impl Writer<'_> {
         self.image_effects_written |= raster_effects_image(orig);
         self.image_shapes_written |= shaped;
         let mut own_bytes = 0;
-        let (images, shortfalls) = ((self.image_left_out, self.image_effects_short), self.shortfalls);
+        let (images, shortfalls) = (self.image_left_out, self.shortfalls);
         self.copies_left = copies_left;
         let start = self.body.len();
         let (state, gs, block_start, block_end) = (self.state, self.gs, self.block_start, self.block_end);
@@ -1899,19 +1899,17 @@ impl Writer<'_> {
 
     /// `orig`, cut short since `c` ([`Styling::Cut`]), is written again without its style. An image
     /// without its effects needs less room, so nothing is missing yet: art and images left out since
-    /// then no longer count, and the warning about images goes. A definition written since stays, and has
-    /// all of its art, but an image in one may have had no room for its shadow. Not when one fell short,
-    /// which may not be tried again. At `c`, `image_left_out` was whether an image was left out,
-    /// `effects_short` whether Transforms and Warps took the room of another image's effects
-    /// ([`Self::image_effects_short`]), and `shortfalls` how often definitions fell short.
-    fn image_effects_back(&mut self, orig: &Node, c: super::Charges, (image_left_out, effects_short): (bool, bool), shortfalls: usize) {
+    /// then no longer count, nor do the images written without their shadows since
+    /// ([`Self::image_effects_short`]), and the warning about images goes. A definition written since
+    /// stays, and has all of its art, but the images in it that had no room for their shadows still
+    /// count. Not when one fell short, which may not be tried again. At `c`, `image_left_out` was whether
+    /// an image was left out, and `shortfalls` how often definitions fell short.
+    fn image_effects_back(&mut self, orig: &Node, c: super::Charges, image_left_out: bool, shortfalls: usize) {
         if !live_effects_image(orig) || self.shortfalls != shortfalls {
             return;
         }
         self.forget_left_out(c);
-        if self.definition_objects == c.kept_objects {
-            self.image_effects_short = effects_short;
-        }
+        self.image_effects_short = c.image_effects_short + (self.definition_image_effects_short - c.kept_image_effects_short);
         if !image_left_out {
             self.image_left_out = false;
             self.warnings.retain(|w| w != super::images::IMAGE_DATA);

@@ -240,6 +240,9 @@ struct Charges {
     /// [`Writer::image_shape_bytes`], and those in the definitions written.
     image_shape_bytes: usize,
     kept_image_shape_bytes: usize,
+    /// [`Writer::image_effects_short`], and those of them in the definitions written.
+    image_effects_short: usize,
+    kept_image_effects_short: usize,
     /// [`Writer::painted`], and the Repeaters written without their distortion with those of them in
     /// the definitions written.
     painted: usize,
@@ -388,9 +391,11 @@ pub(super) struct Writer<'a> {
     image_shape_bytes: usize,
     /// Those bytes in the pattern and symbol definitions written.
     definition_image_shape_bytes: usize,
-    /// An image with shadows, glows, feathers and blurs alone was written without them for the limit
-    /// on image data, which has room for them without [`Self::image_shape_bytes`].
-    image_effects_short: bool,
+    /// How many images with shadows, glows, feathers and blurs alone were written without them for the
+    /// limit on image data, which has room for them without [`Self::image_shape_bytes`].
+    image_effects_short: usize,
+    /// How many of those are in the pattern and symbol definitions written.
+    definition_image_effects_short: usize,
     /// An image was left out for the limit on image data.
     image_left_out: bool,
     /// How many times a definition fell short of a limit ([`Self::shortfall`]).
@@ -848,7 +853,8 @@ impl<'a> Writer<'a> {
             image_shapes_written: false,
             image_shape_bytes: 0,
             definition_image_shape_bytes: 0,
-            image_effects_short: false,
+            image_effects_short: 0,
+            definition_image_effects_short: 0,
             image_left_out: false,
             shortfalls: 0,
             definition_objects: 0,
@@ -996,6 +1002,8 @@ impl<'a> Writer<'a> {
             kept_drawn_warps: self.definition_drawn_warps,
             image_shape_bytes: self.image_shape_bytes,
             kept_image_shape_bytes: self.definition_image_shape_bytes,
+            image_effects_short: self.image_effects_short,
+            kept_image_effects_short: self.definition_image_effects_short,
             painted: self.painted,
             undistorted: self.undistorted,
             kept_undistorted: self.definition_undistorted,
@@ -1025,7 +1033,7 @@ impl<'a> Writer<'a> {
     /// left no room for the shadows, glows, feathers and blurs of another image.
     pub(super) fn image_effects_cut(&self) -> Option<ImageEffects> {
         let cut = self.image_left_out || self.payload_bytes > images::max_image_data();
-        let short = self.image_shapes_written && self.image_effects_short;
+        let short = self.image_shapes_written && self.image_effects_short > 0;
         self.fewer_image_effects().filter(|_| cut || short)
     }
 
@@ -1068,6 +1076,7 @@ impl<'a> Writer<'a> {
         self.definition_checks = c.kept_checks + (c.checks_left - self.checks_left);
         self.definition_drawn_warps = c.kept_drawn_warps + (self.drawn_warps - c.drawn_warps);
         self.definition_image_shape_bytes = c.kept_image_shape_bytes + (self.image_shape_bytes - c.image_shape_bytes);
+        self.definition_image_effects_short = c.kept_image_effects_short + (self.image_effects_short - c.image_effects_short);
         self.definition_undistorted = c.kept_undistorted + (self.undistorted - c.undistorted);
         self.definition_freeform_patches = c.kept_freeform_patches + (c.freeform_patches - self.freeform_patches);
         self.definition_piece_stops = c.kept_piece_stops + (c.piece_stops - self.piece_stops);

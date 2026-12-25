@@ -3307,6 +3307,7 @@ mod tests {
             sections: &HashMap::new(),
             art: &HashMap::new(),
             arrowheads: &HashMap::new(),
+            copies: None,
             space: Affine::IDENTITY,
             turn: 0.0,
         };

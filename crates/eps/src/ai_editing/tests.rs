@@ -18749,7 +18749,8 @@ fn a_transformed_image_with_room_for_its_drawn_images_alone_is_those_images() {
 
 /// An image with a Transform keeps it when a second one, above it, is written moved for the image in
 /// its opacity mask: written once, the second one has room for its mask, and no image is missing. A
-/// small shadowed image in the mask then has room for its shadow too.
+/// small shadowed image in the mask then has room for its shadow too, also beside a symbol, whose
+/// definition stays.
 #[test]
 fn a_transformed_image_written_again_with_its_mask_leaves_the_others_their_transforms() {
     let copy = SPECKLED_WHOLE - 2;
@@ -18758,12 +18759,16 @@ fn a_transformed_image_written_again_with_its_mask_leaves_the_others_their_trans
         n.appearance.effects = vec![fx("distort.transform", serde_json::json!({"moveH": 20.0}))];
         n
     };
-    // The image in the mask, `None` for the image below, by its seed and its size, and its effects;
-    // then a limit with no room for the second image's mask beside its Transform.
-    for (what, inside, effects, short) in [
-        ("a copy", None, 0, 5 * copy - 1),
-        ("another image", Some((3, 64)), 0, 5 * copy - 1),
-        ("a small image with a shadow", Some((3, 16)), 1, 4 * copy),
+    // The image in the mask, `None` for the image below, by its seed and its size, its effects, and
+    // whether a symbol is under it; then a limit with no room for the second image's mask beside its
+    // Transform.
+    for (what, inside, effects, symbol, short) in [
+        ("a copy", None, 0, false, 5 * copy - 1),
+        ("another image", Some((3, 64)), 0, false, 5 * copy - 1),
+        ("a small image with a shadow", Some((3, 16)), 1, false, 4 * copy),
+        // GUARDS: the definition kept the first try's count of the small image, so the first image
+        // lost its Transform.
+        ("a small image with a shadow and a symbol", Some((3, 16)), 1, true, 4 * copy),
     ] {
         let mut doc = photo_doc(moved);
         let n = moved(&mut doc);
@@ -18775,6 +18780,12 @@ fn a_transformed_image_written_again_with_its_mask_leaves_the_others_their_trans
             None => speckled_photo(&mut doc),
         };
         art.appearance.effects = vec![drop_shadow(); effects];
+        if symbol {
+            let dot = square(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0), SKY);
+            doc.symbols.push(Symbol { name: "Dot".into(), art: Arc::new(dot), dynamic: false });
+            let dot = instance(&mut doc, "Dot", Affine::translate((30.0, 20.0)));
+            art = group(&mut doc, vec![dot, art], false);
+        }
         put(&mut doc, with_mask(n, art));
         for (limit, fits) in [(5 * copy, true), (short, false)] {
             let was = writer::IMAGE_DATA_LIMIT.with(|l| l.replace(limit));
@@ -18788,6 +18799,8 @@ fn a_transformed_image_written_again_with_its_mask_leaves_the_others_their_trans
             let mask = art[1].extras().mask.as_ref().expect("the opacity mask");
             let inside: Vec<usize> = images_under(&mask.art).iter().map(|n| n.appearance.effects.len()).collect();
             assert_eq!(inside, [effects], "{what}, {limit}: {:?}", mask.art);
+            assert_eq!(instances(&mask.art), usize::from(symbol), "{what}, {limit}: {:?}", mask.art);
+            assert_eq!(back.symbols.len(), usize::from(symbol), "{what}, {limit}: {:?}", back.symbols);
         }
     }
 }
