@@ -496,8 +496,8 @@ fn as_drawn(n: &Node) -> bool {
 /// without a stroke, keeps no stroke at all, so when the graph draws thin lines, its line has the
 /// series color at 1 pt, as for a graph drawn here, unless [`keep_empty_lines`] keeps it empty. `None`
 /// when they differ, a band has another outline or dashes, or the group, its own appearance or a path
-/// is drawn otherwise than [`as_drawn`].
-fn series_paints(art: &Node, tags: &HashMap<NodeId, u32>, line: bool, bands: bool) -> Option<Vec<SeriesPaint>> {
+/// is drawn otherwise than [`as_drawn`]. `cmyk`: the file says it is a CMYK document's.
+fn series_paints(art: &Node, tags: &HashMap<NodeId, u32>, line: bool, bands: bool, cmyk: bool) -> Option<Vec<SeriesPaint>> {
     let mut paints = vec![SeriesPaint::default(); tags.len()];
     for group in art.children().into_iter().flatten() {
         let Some(slot) = tags.get(&group.id).and_then(|i| paints.get_mut(usize::try_from(*i).ok()?)) else { continue };
@@ -509,7 +509,7 @@ fn series_paints(art: &Node, tags: &HashMap<NodeId, u32>, line: bool, bands: boo
             as_drawn(p).then_some(())?;
             let filled = shown(p, true).ok()?;
             let outline = shown(p, false).ok()?;
-            if bands && filled.is_some() && band_outline(outline.as_ref()) {
+            if bands && filled.is_some() && band_outline(outline.as_ref(), cmyk) {
                 // A band, or a mark outlined as one: the graph keeps no stroke for a series that draws bands, and
                 // draws their outline again without dashes.
                 (!dashed(outline.as_ref())).then_some(())?;
@@ -684,7 +684,7 @@ impl<'a> Reader<'a> {
                 return false;
             }
             let line = spec.kind == GraphKind::Line;
-            let Some(paints) = series_paints(art, &tags, line, line && spec.filled_lines) else { return false };
+            let Some(paints) = series_paints(art, &tags, line, line && spec.filled_lines, self.color_model == Some(true)) else { return false };
             spec.series_paints = paints;
             if line {
                 keep_empty_lines(&mut spec);
@@ -707,6 +707,23 @@ mod tests {
     use craft_geom::shapes;
     use vectorcraft_color::Color;
     use vectorcraft_doc::{Dash, FILLED_LINE_OUTLINE_WIDTH, LineCap, LineJoin, StrokeLayer};
+
+    /// [`super::series_paints`] of a file that doesn't say it is a CMYK document's.
+    fn series_paints(art: &Node, tags: &HashMap<NodeId, u32>, line: bool, bands: bool) -> Option<Vec<SeriesPaint>> {
+        super::series_paints(art, tags, line, bands, false)
+    }
+
+    /// Only in a CMYK document's file is a mark outlined in a thin rich black a band, whose outline is
+    /// not the series' stroke.
+    #[test]
+    fn a_thin_rich_black_outline_is_a_bands_in_cmyk_documents_alone() {
+        let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+        let rich = Paint::solid(Color::cmyk(0.75, 0.68, 0.67, 0.9));
+        let marks = art(Appearance::basic(red, rich.clone(), FILLED_LINE_OUTLINE_WIDTH), |_| {});
+        let tags = HashMap::from([(NodeId(2), 0)]);
+        let stroke = |cmyk: bool| super::series_paints(&marks, &tags, true, true, cmyk).expect("one mark")[0].stroke.clone();
+        assert_eq!((stroke(true), stroke(false)), (None, Some(rich)));
+    }
 
     /// A graph's art: one series group (id 2) holding one mark painted `ap`, the group changed by
     /// `group`.

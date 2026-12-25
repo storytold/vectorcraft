@@ -260,7 +260,7 @@ fn settings_kept(g: &GraphSpec) -> bool {
         && g.line_width.is_none_or(|w| (MIN_FILLED_LINE_WIDTH..=MAX_LINE_WIDTH).contains(&w))
         && !(g.kind == GraphKind::Line
             && g.filled_lines
-            && g.series_paints.iter().any(|p| p.stroke.as_ref().zip(p.stroke_width).is_some_and(|(s, w)| outlines_band(s, w))))
+            && g.series_paints.iter().any(|p| p.stroke.as_ref().zip(p.stroke_width).is_some_and(|(s, w)| outlines_band(s, w, false))))
         && g.series_markers.iter().all(Option::is_none)
         && g.series_columns.iter().all(Option::is_none)
         && g.label_styles == LabelStyles::default()
@@ -369,7 +369,7 @@ fn series_groups(children: &[std::sync::Arc<Node>], series: usize, first_col: us
         for p in paths {
             (as_drawn(p) && held_by_series(p)).then_some(())?;
             let (fill, outline) = plain_paint(p)?;
-            if bands && fill.is_some() && band_outline(outline.as_ref()) {
+            if bands && fill.is_some() && band_outline(outline.as_ref(), false) {
                 // A band, or a mark outlined as one, which the reader reads as a band.
                 (!dashed(outline.as_ref())).then_some(())?;
             } else if bands && fill.is_some() && !square(p) {
@@ -390,18 +390,20 @@ fn series_groups(children: &[std::sync::Arc<Node>], series: usize, first_col: us
 }
 
 /// Whether `stroke`, a path's line, has the paint and weight of the thin black outline Draw Filled
-/// Lines draws around a band, whatever the series' own line.
-pub(crate) fn band_outline(stroke: Option<&Line>) -> bool {
-    stroke.is_some_and(|(paint, width, _)| outlines_band(paint, *width))
+/// Lines draws around a band, whatever the series' own line. `cmyk`: the line is as the editing data
+/// of a CMYK document holds it.
+pub(crate) fn band_outline(stroke: Option<&Line>, cmyk: bool) -> bool {
+    stroke.is_some_and(|(paint, width, _)| outlines_band(paint, *width, cmyk))
 }
 
-/// Whether `paint` at weight `width` is the outline of a band ([`band_outline`]): black, or a rich
-/// black (all four inks, showing at most [`RICH_BLACK`] of a channel), the CMYK equivalent of black
-/// that the editing data of a CMYK document holds ([`crate::ai_ops::in_mode`]).
-fn outlines_band(paint: &Paint, width: f64) -> bool {
+/// Whether `paint` at weight `width` is the outline of a band ([`band_outline`]): black, or with
+/// `cmyk` also a rich black (cyan, magenta and yellow with any black, showing at most [`RICH_BLACK`]
+/// of a channel), the CMYK equivalent of black that the editing data of a CMYK document holds
+/// ([`crate::ai_ops::in_mode`]).
+fn outlines_band(paint: &Paint, width: f64, cmyk: bool) -> bool {
     let black = |c: &Color| {
         let shown = c.to_rgb_uncalibrated();
-        let rich = matches!(c, Color::Cmyk { c, m, y, .. } if c.min(*m).min(*y) > 0.0);
+        let rich = cmyk && matches!(c, Color::Cmyk { c, m, y, .. } if c.min(*m).min(*y) > 0.0);
         shown == [0.0; 3] || (rich && shown.iter().all(|v| *v <= RICH_BLACK))
     };
     width == FILLED_LINE_OUTLINE_WIDTH && paint.color().is_some_and(|c| black(&c))
@@ -411,7 +413,7 @@ fn outlines_band(paint: &Paint, width: f64) -> bool {
 /// written for a CMYK document ([`in_mode`]): without filled lines there are none; with them, the
 /// black outline is still one of a band ([`band_outline`]), and no series' stroke is one.
 pub(crate) fn bands_kept_in_cmyk(g: &GraphSpec) -> bool {
-    let band = |c: Color, width: f64| outlines_band(&Paint::solid(in_mode(c, ColorMode::Cmyk)), width);
+    let band = |c: Color, width: f64| outlines_band(&Paint::solid(in_mode(c, ColorMode::Cmyk)), width, true);
     let series = |p: &SeriesPaint| p.stroke.as_ref().and_then(Paint::color).zip(p.stroke_width).is_some_and(|(c, w)| band(c, w));
     g.kind != GraphKind::Line || !g.filled_lines || (band(Color::BLACK, FILLED_LINE_OUTLINE_WIDTH) && !g.series_paints.iter().any(series))
 }
