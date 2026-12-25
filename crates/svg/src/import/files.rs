@@ -1031,8 +1031,8 @@ impl Files {
             Some(edited) => match self.measure_edited(edited, cost, spent) {
                 Ok(cost) => cost,
                 // An image that nests too deep is left out, whatever other limit it is past, except the
-                // selector tests: past those, how deep it nests can't be measured.
-                Err(e) if !matches!(e, SvgError::StylesTooComplex) && depth::height(edited, left).is_none() => {
+                // selector tests and the parts of the styles: past those, how deep it nests can't be measured.
+                Err(e) if !matches!(e, SvgError::StylesTooComplex | SvgError::TooManyStyles(_)) && depth::height(edited, left).is_none() => {
                     return leave_out(&self.too_deep, true);
                 }
                 past => self.within_limits(past)?,
@@ -2036,6 +2036,24 @@ mod tests {
             assert_eq!(files.left_out().len(), 1, "{:?}", files.left_out());
             assert_eq!(read(&files), (false, 1, text));
         }
+    }
+
+    /// An SVG image whose `style` gets past the limit on parts with what is written in it before usvg
+    /// reads it is refused, as one past it as it came is.
+    #[test]
+    fn a_style_written_past_the_limit_on_parts_is_refused() {
+        let mixes = crate::export::MIXES;
+        let read = |parts: usize| {
+            let svg = doc(&format!(r#"<g {mixes}="true" style="{}"><rect width="1" height="1"/></g>"#, ";".repeat(parts)));
+            let files = Files::default();
+            let kind = (files.resolver(1).resolve_data)("image/svg+xml", Arc::new(svg.into_bytes()), &usvg::Options::default());
+            (matches!(kind, Some(ImageKind::SVG(_))), files.refused())
+        };
+        // `;clip-path:…` after a last `;` makes two parts more.
+        let (shown, refused) = read(budget::MAX_STYLE_PARTS - 2);
+        assert!(shown && refused.is_none(), "{refused:?}");
+        let (shown, refused) = read(budget::MAX_STYLE_PARTS - 1);
+        assert!(!shown && matches!(refused, Some(SvgError::TooManyStyles(budget::MAX_STYLE_PARTS))), "{refused:?}");
     }
 
     /// Styles written for an element an entity repeats count each time, though the text holds them once.

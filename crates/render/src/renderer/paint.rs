@@ -17,10 +17,14 @@ pub(crate) fn coverage_item<'a>(f: &Frame, item: &'a AppearanceItem) -> std::bor
 }
 
 impl Renderer {
-    /// The object's opacity and blend as drawn, including coverage and knockout shape draws.
+    /// The object's opacity and blend as drawn, including coverage and knockout shape draws. Over
+    /// transparency a blend mode shows as Normal, which draws the content once; editor marks still
+    /// follow the mode.
     pub(crate) fn object_composite(&self, f: &Frame, n: &Node) -> (f32, vectorcraft_color::BlendMode) {
         let opacity = if self.is_shape(n) { 1.0 } else { n.opacity };
-        if f.opts.coverage_opacity { vectorcraft_doc::coverage::composite(opacity, n.blend) } else { (opacity, n.blend) }
+        let apart = self.apart_of == n as *const Node as usize && !f.follows_marks();
+        let blend = if apart { vectorcraft_color::BlendMode::Normal } else { n.blend };
+        if f.opts.coverage_opacity { vectorcraft_doc::coverage::composite(opacity, blend) } else { (opacity, blend) }
     }
 
     pub(crate) fn hairline(&mut self, ctx: &mut RenderContext, f: &Frame, bp: &BezPath, rgba: [u8; 4]) {
