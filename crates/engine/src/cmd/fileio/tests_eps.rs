@@ -87,6 +87,32 @@ fn eps_covers_the_art_y_up_from_the_first_artboard_with_a_preview_and_the_docume
     assert_eq!(dsc(&ps, "LanguageLevel").as_deref(), Some("2"));
 }
 
+/// The bounding box of type with a 10 pt stroke ends half the weight past its letters: room for the
+/// longest miter the stroke allows is not in it. Export Selection crops to the same art.
+#[test]
+fn the_bounding_box_of_stroked_type_ends_at_its_strokes() {
+    let mut s = session(400.0, 300.0, 1);
+    let id = s.execute("text.create", &json!({"x": 60, "y": 150, "text": "HOME", "size": 60})).unwrap()["id"].as_u64().unwrap();
+    s.execute("text.setStyle", &json!({"ids": [id], "style": "Bold"})).unwrap();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let rect = |v: &[f64]| craft_geom::Rect::new(v[0], v[1], v[2], v[3]);
+    let boxes = |s: &mut Session| {
+        let r = s.execute("document.exportEps", &json!({"previewFormat": "none"})).unwrap();
+        let eps: Vec<f64> = dsc(&postscript(&b64(&r)), "BoundingBox").unwrap().split(' ').map(|v| v.parse().unwrap()).collect();
+        let r = s.execute("document.exportSelection", &json!({"format": "png"})).unwrap();
+        let b: Vec<f64> = r["bounds"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+        [rect(&eps), craft_geom::Rect::new(b[0], b[1], b[0] + b[2], b[1] + b[3])]
+    };
+    let letters = boxes(&mut s);
+    s.execute("text.setStyle", &json!({"ids": [id], "stroke": "#000000", "strokeWidth": 10})).unwrap();
+    // The sides of a bounding box are whole points.
+    let (half, rounding) = (5.0, 1.5);
+    for (what, (letters, stroked)) in ["EPS", "Export Selection"].into_iter().zip(letters.into_iter().zip(boxes(&mut s))) {
+        let (least, most) = (letters.inflate(half - rounding, half - rounding), letters.inflate(half + rounding, half + rounding));
+        assert!(stroked.contains_rect(least) && most.contains_rect(stroked), "{what}: {letters:?} became {stroked:?}");
+    }
+}
+
 #[test]
 fn use_artboards_writes_a_file_per_artboard_named_with_an_underscore() {
     let mut s = session(100.0, 100.0, 2);

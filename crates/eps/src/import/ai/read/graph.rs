@@ -41,8 +41,8 @@ use super::types::{GRAPH_OPS, GRAPH_PLAIN, GRAPH_UNENDED, Kind, MAX_NODES};
 use super::{Affine, AppearanceItem, BlendMode, Node, NodeId, NodeKind, Paint, Reader, Rect, V, obj};
 use crate::ai_graph::{
     CATEGORIES, Edges, LEGEND, Line, PerKind, UNCLIPPED, VALUES, axis_edges, axis_rows, axis_stroke, band_outline, columns_per_series,
-    default_strokes, drawn_line_style, drawn_styles, draws_any, draws_design, draws_lines, edges_drawn, edges_without_axis, flat, framed_by, members,
-    one_stroke, pie_layout, series_overprint, square, stroke_shows,
+    default_strokes, drawn_line_style, drawn_styles, draws_any, draws_design, draws_lines, edges_drawn, edges_without_axis, flat, framed_by, masked,
+    members, one_stroke, pie_layout, series_overprint, square, stroke_shows,
 };
 
 /// Most cells of a graph's table, its label row and column included.
@@ -165,8 +165,8 @@ struct Records {
     /// `Gz`: rows, columns, first data row and first data column.
     size: Option<[usize; 4]>,
     cells: Vec<Cell>,
-    /// The groups `Go` tags as one series, the column each names, and whether it names the right axis.
-    series: Vec<(NodeId, usize, bool)>,
+    /// The groups `Go` tags as one series, the column each names, and whether the axis it names, if any, is the right one.
+    series: Vec<(NodeId, usize, Option<bool>)>,
     /// The customizations' parameters.
     custom: Custom,
     /// The graph's style (`Gy` before the table), and those the customizations set for its series.
@@ -882,14 +882,14 @@ impl Records {
         read.all(|other| other == tags).then_some(tags)
     }
 
-    /// Whether each group tagged on the right axis, by `tags` one series, is of a series whose graph style
-    /// is measured against it.
-    fn tagged_right(&self, tags: &HashMap<NodeId, u32>) -> bool {
+    /// Whether each group tagged on an axis, by `tags` one series, is of a series whose graph style is measured
+    /// against that axis.
+    fn tagged_as_measured(&self, tags: &HashMap<NodeId, u32>) -> bool {
         let on_right = |id: &NodeId| {
             let series = tags.get(id).and_then(|s| usize::try_from(*s).ok());
             series.and_then(|s| self.styles.get(s).or(self.style.as_ref())).is_some_and(|s| s.right)
         };
-        self.series.iter().filter(|(.., tagged)| *tagged).all(|(id, ..)| on_right(id))
+        self.series.iter().all(|(id, _, tagged)| tagged.is_none_or(|right| right == on_right(id)))
     }
 }
 
@@ -899,8 +899,9 @@ fn draws_axes(art: &Node, plot: Rect, needed: Edges) -> bool {
     let mut drawn = Edges::default();
     let mut stack = vec![(art, UNCLIPPED)];
     while let Some((n, window)) = stack.pop() {
-        // Only shown objects draw the axes, and a path only with a stroke that a clip group doesn't hide.
-        if !n.visible || n.opacity <= 0.0 || drawn.cover(needed) {
+        // Only shown objects draw the axes, those that an opacity mask may hide aside, and a path only with a
+        // stroke that a clip group doesn't hide. The whole graph's mask stays with it.
+        if !n.visible || n.opacity <= 0.0 || (masked(n) && !std::ptr::eq(n, art)) || drawn.cover(needed) {
             continue;
         }
         if stroke_shows(n) {
@@ -1166,8 +1167,8 @@ impl<'a> Reader<'a> {
                 // A series is the whole column, measured on the left axis (2), on the right one (4) or with no
                 // axis given (0): the model keeps no series on a row.
                 let right = match axis {
-                    Some(0 | 2) if row == Some(0) => Some(false),
-                    Some(4) if row == Some(0) => Some(true),
+                    Some(0) if row == Some(0) => Some(None),
+                    Some(axis @ (2 | 4)) if row == Some(0) => Some(Some(axis == 4)),
                     _ => None,
                 };
                 int(target).filter(|t| TARGETS.contains(t) && row.is_some() && axis.is_some()).zip(int(column)).map(|(t, c)| (t, c, right))
@@ -1196,7 +1197,7 @@ impl<'a> Reader<'a> {
         let copies = self.design_copies;
         let spec = live.as_ref().and_then(|r| {
             let (mut spec, tags) = r.finish(&mut self.names).zip(r.series_tags())?;
-            r.tagged_right(&tags).then_some(())?;
+            r.tagged_as_measured(&tags).then_some(())?;
             let designs = self.designs_used(r, &mut spec)?;
             Some((spec, tags, designs))
         });

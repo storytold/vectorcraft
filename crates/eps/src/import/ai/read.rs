@@ -184,6 +184,7 @@ mod types;
 
 pub(crate) use art::join_and;
 use art::{included_document, preview_png};
+pub(crate) use containers::with_parts;
 pub use document::{
     BindingRef, Brushes, GraphicStyles, PaletteSwatches, Symbols, VariableRead, active_artboard, artboards, bindings_note, brushes, graphic_styles,
     palette, symbols, variables,
@@ -412,7 +413,7 @@ impl<'a> Reader<'a> {
     /// Whether the graph designs made took the room of other art: the data has more than [`MAX_NODES`]
     /// objects with them, or art was left out for that limit that has room without them.
     fn designs_cut_art(&self) -> bool {
-        self.design_objects > 0 && (self.nodes > MAX_NODES || self.refused_nodes.saturating_sub(self.design_objects) <= MAX_NODES)
+        self.design_objects > 0 && (self.nodes > MAX_NODES || self.refused_nodes <= MAX_NODES)
     }
 
     /// The reader `new` gives, run over its data. When the graph designs it made took the room of other art
@@ -994,8 +995,8 @@ struct Reader<'a> {
     /// Groups of a text object and its look (see [`Self::style_marker`]), which aren't a look, each
     /// with the text object's slot id.
     text_looks: HashMap<NodeId, NodeId>,
-    /// [`Structure::type_left_plain`].
-    type_left_plain: Vec<TypeLeftPlain>,
+    /// [`Structure::type_left_plain`]: the [`TypeLeftPlain::beside`] list of each slot.
+    type_left_plain: HashMap<NodeId, Vec<NodeId>>,
     /// How many more slots the [`TypeLeftPlain::beside`] lists of `type_left_plain` may hold in all.
     type_beside: usize,
     /// The text slots in [`Self::hidden_ids`] that came in with an object that replaced or joined its
@@ -1148,7 +1149,8 @@ struct Reader<'a> {
     /// The objects counted for the graph designs made.
     design_objects: usize,
     /// How many objects there would have been with art that was left out because they are past
-    /// [`MAX_NODES`], the fewest of all such art; `usize::MAX` when there was none.
+    /// [`MAX_NODES`], less those of the graph designs made before it, the fewest of all such art;
+    /// `usize::MAX` when there was none.
     refused_nodes: usize,
     /// Graph designs aren't made: the graphs that use them come in as their art ([`Self::read_whole`]).
     designs_plain: bool,
@@ -1388,7 +1390,7 @@ impl<'a> Reader<'a> {
             ruler_guides: HashMap::new(),
             compound_groups: HashSet::new(),
             text_looks: HashMap::new(),
-            type_left_plain: Vec::new(),
+            type_left_plain: HashMap::new(),
             type_beside: types::MAX_NODES,
             kept_type: HashSet::new(),
             pen_samples: HashSet::new(),

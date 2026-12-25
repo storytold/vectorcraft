@@ -2915,6 +2915,122 @@ fn a_text_s_slot_holds_the_paint_of_its_frame() {
     assert!((x(second) - x(first) - 20.0).abs() < 1e-6, "each where its own text is");
 }
 
+/// The slots of text objects in an opacity mask, whose art is on `%_` lines, hold the paint of their
+/// frames as those on the layers do, and the art after them goes on from it. So do those in the mask
+/// of an object in the mask.
+#[test]
+fn a_text_s_slot_in_an_opacity_mask_holds_the_paint_of_its_frame() {
+    let mask = |art: &str| {
+        let start = "/ArtDictionary :\n/Mask :\nX=\n";
+        format!("{start}{art}X+\n(Art) ,\n1 /Bool (Clipping) ,\n; (AI9_Mask) ,\n;\n")
+    };
+    let mask_art = |n: &Node| -> Vec<Arc<Node>> { n.extras().mask.as_ref().unwrap().art.children().unwrap().clone() };
+    let inner = mask(&format!("{}{}f\n", framed_text(1, 0.0, RED, "f"), rect_path(40.0, 0.0, 50.0, 10.0)));
+    let outer = mask(&format!("{}{}f\n{inner}", framed_text(0, 0.0, RED, "f"), rect_path(20.0, 0.0, 30.0, 10.0)));
+    let body = format!("0 0 1 0 0 0 1 Xa\n{}f\n{}", rect_path(0.0, 0.0, 80.0, 80.0), on_hidden_lines(&outer));
+    let a = art(&read_ok(&layer(&body)).doc);
+    assert_eq!(a.len(), 1, "{a:#?}");
+    let outer = mask_art(&a[0]);
+    assert_eq!(outer.len(), 2, "{outer:#?}");
+    let inner = mask_art(&outer[1]);
+    assert_eq!(inner.len(), 2, "{inner:#?}");
+    for in_mask in [outer, inner] {
+        let frames = frame_paints(&in_mask);
+        let [Some(frame)] = frames.as_slice() else { panic!("{frames:#?}") };
+        assert_eq!(fill(frame).color(), Some(Color::rgb(1.0, 0.0, 0.0)));
+        assert_eq!(in_mask[1].appearance.items, frame.appearance.items, "the next object");
+    }
+}
+
+/// In an opacity mask the drawn look of a text object is on `%_` lines as the object is. Where the
+/// look stays, it draws the frame, so the object's slot doesn't hold the frame's paint as well. A look
+/// that holds no copy of the type is told by the `1 (…) XW` after the object, and one that draws
+/// nothing leaves the frame its paint.
+#[test]
+fn a_text_s_slot_after_its_look_in_an_opacity_mask_does_not_paint_its_frame_again() {
+    let square = rect_path(0.0, 0.0, 10.0, 10.0);
+    let typed = format!("u\n{RED}{square}f\n/AI11Text :\n1 /FreeUndo ,\n;\nU\n");
+    let paths = format!("u\n{RED}{square}f\nU\n");
+    // An effect that rasterizes leaves the look as one image.
+    let image = raster7("() 1 XG\n/DeviceRGB XN\n", "[ 10 0 0 10 0 10 ]", (1, 1), "XI", "%FF0000\n") + "N\n";
+    let unpainted = format!("u\n{square}n\nU\n");
+    let object = framed_text(0, 0.0, RED, "f");
+    let cases = [
+        (&typed, "", true),
+        (&typed, "6 () XW\n", false),
+        (&typed, "1 () XW\n", false),
+        (&typed, "1 (Unlisted) XW\n", false),
+        (&paths, "", true),
+        (&paths, "6 () XW\n", true),
+        (&paths, "1 () XW\n", false),
+        (&paths, "1 (Unlisted) XW\n", false),
+        (&image, "", true),
+        (&image, "1 () XW\n", false),
+        (&unpainted, "1 () XW\n", true),
+    ];
+    for (look, style, painted) in cases {
+        let mask = format!("/ArtDictionary :\n/Mask :\nX=\n{look}{object}{style}X+\n(Art) ,\n1 /Bool (Clipping) ,\n; (AI9_Mask) ,\n;\n");
+        let a = art(&read_ok(&layer(&format!("{RED}{}f\n{}", rect_path(0.0, 0.0, 80.0, 80.0), on_hidden_lines(&mask)))).doc);
+        let in_mask = a[0].extras().mask.as_ref().unwrap().art.children().unwrap().clone();
+        assert_eq!(in_mask.len(), 2, "{look}{style:?}: {in_mask:#?}");
+        let frames = frame_paints(&in_mask);
+        assert_eq!(frames.iter().map(Option::is_some).collect::<Vec<_>>(), [painted], "{look}{style:?}: {frames:#?}");
+    }
+}
+
+/// The opacity mask of an object among an envelope's contents holds the paint of its text frames too,
+/// and so does the copy of a clipping path's mask on the path that keeps its fill.
+#[test]
+fn copied_and_enveloped_opacity_masks_hold_the_paint_of_their_text_frames() {
+    let mask_art = format!("{}{}f\n", framed_text(0, 0.0, RED, "f"), rect_path(20.0, 0.0, 30.0, 10.0));
+    let mask = format!("/ArtDictionary :\n/Mask :\nX=\n{mask_art}X+\n(Art) ,\n1 /Bool (Clipping) ,\n; (AI9_Mask) ,\n;\n");
+    // A disabled mask, which leaves the envelope as its drawn art shows it.
+    let content = format!("{}{}", envelope_content(), mask.replace("1 /Bool (Clipping) ,\n", "1 /Bool (Clipping) ,\n1 /Bool (Disabled) ,\n"));
+    let mesh = straight_mesh(1, 1, (120.0, 60.0));
+    let envelope = envelope_of(&mesh, ENVELOPE_KEYS, &content, 2, &envelope_content());
+    // With the mask in effect the envelope can't be compared before the type is made.
+    let shaped = envelope_of(&mesh, ENVELOPE_KEYS, &format!("{}{mask}", envelope_content()), 2, &envelope_content());
+    let shaped = read_ok(&layer(&shaped)).doc;
+    assert!(!art(&shaped).iter().any(|n| matches!(n.kind, NodeKind::Envelope { .. })), "{:#?}", art(&shaped));
+    let (a, b) = (rect_path(20.0, 20.0, 60.0, 60.0), rect_path(25.0, 25.0, 70.0, 55.0));
+    let clips = format!("0 Ae\nq\n*u\n{RED}{a}h\nW\nf\n{}0 0 1 0 0 0 1 Xa\n{b}h\nW\nf\n*U\n{RED}{a}f\nQ\n", on_hidden_lines(&mask));
+    // The clipping path's mask is on it and on its fill.
+    for (body, masks) in [(envelope, 1), (clips, 2)] {
+        let doc = read_ok(&layer(&body)).doc;
+        let mut found = vec![];
+        doc.walk(|n| found.extend(n.extras().mask.as_deref().map(|m| frame_paints(m.art.children().unwrap()))));
+        assert_eq!(found.len(), masks, "{found:#?}");
+        for frames in found {
+            let [Some(frame)] = frames.as_slice() else { panic!("{frames:#?}") };
+            assert_eq!(fill(frame).color(), Some(Color::rgb(1.0, 0.0, 0.0)));
+        }
+    }
+}
+
+/// Type in an opacity mask that comes in without its art style is noted in each copy the reader makes
+/// of the mask: the one on the path that keeps a clipping path's fill, and those of a multi-layer mask.
+#[test]
+fn copied_opacity_masks_note_the_type_that_lost_its_style() {
+    let look = "u\n/AI11Text :\n1 /FreeUndo ,\n;\nU\n";
+    let mask_art = format!("{look}{}1 (Unlisted) XW\n{RED}{}f\n", slot_object(0), rect_path(20.0, 0.0, 30.0, 10.0));
+    let mask = on_hidden_lines(&format!("/ArtDictionary :\n/Mask :\nX=\n{mask_art}X+\n(Art) ,\n1 /Bool (Clipping) ,\n; (AI9_Mask) ,\n;\n"));
+    let (a, b) = (rect_path(20.0, 20.0, 60.0, 60.0), rect_path(25.0, 25.0, 70.0, 55.0));
+    let filled = layer(&format!("0 Ae\nq\n*u\n{RED}{a}h\nW\nf\n{mask}0 0 1 0 0 0 1 Xa\n{b}h\nW\nf\n*U\n{RED}{a}f\nQ\n"));
+    let layers = layer(&format!("0 Ae\nMb\n{a}h\nW\nn\n{mask}Md\n{RED}{b}f\n")) + &layer(&format!("{RED}{b}f\nMB"));
+    for (what, body) in [("a clipping path's fill", filled), ("a multi-layer mask", layers)] {
+        let r = read_ok(&body);
+        let mut slots = vec![];
+        for l in &r.doc.layers {
+            vectorcraft_doc::swatches::walk_with_masks(l, &mut |n| slots.extend(slot_of(n.name.as_deref()).map(|_| n.id)));
+        }
+        assert_eq!(slots.len(), 2, "{what}: {:#?}", r.doc.layers);
+        assert_ne!(slots[0], slots[1], "{what}");
+        for slot in slots {
+            assert!(r.type_left_plain.iter().any(|t| t.slot == slot && t.beside.is_empty()), "{what}: {slot:?}");
+        }
+    }
+}
+
 #[test]
 fn a_text_s_frame_takes_the_transparency_of_its_text_object() {
     // GUARDS: half-opaque each on its own, the frame would show through the text in front of it; and
@@ -19705,6 +19821,12 @@ fn a_graphs_series_on_both_axes_have_separate_scales() {
         assert_eq!((g.value_axis, g.separate_scales, g.right_series.as_slice()), (vectorcraft_doc::ValueAxisSide::Both, true, &[1][..]), "{what}");
         assert_eq!(g.series_kinds.len(), 0, "{what}");
     }
+    // A tag that names the other axis doesn't fit the style.
+    for (tag, plain) in [("%_2 1 0 2 Go", false), ("%_2 2 0 2 Go", true)] {
+        let text = one.replace(&tag.replace("0 2 Go", "0 0 Go"), tag);
+        let r = read(stream7(&layer7("Graph", &text)).as_bytes()).unwrap();
+        assert_eq!((r.warnings.len(), live_graphs(&r.doc).0.is_empty()), (usize::from(plain), plain), "{tag}: {:?}", r.warnings);
+    }
 }
 
 /// A graph with every series on one axis (`whichAxis` 44 left, 45 right) has its value axis on that side, or
@@ -20321,6 +20443,20 @@ fn a_graph_design_takes_no_room_from_a_placed_pdf_after_the_graph() {
         assert_eq!(live_graphs(&s.doc).0.len() == 1, live, "{room} of {whole}: {:?}", s.warnings);
         assert!(!s.warnings.iter().any(|w| w.starts_with(read::NON_NATIVE_ART_UNREAD)), "{room} of {whole}: {:?}", s.warnings);
     }
+    // One before the graph that has no room is left out whether the design is made or not, so the graph is live.
+    let squares: String = (0..200).map(|i| format!("0.{i:03} 0 1 rg 1 {} 4 1 re f ", 2 + i % 5)).collect();
+    let before = placed_pdf(&tiny_pdf(10.0, &squares), 0.0, 30.0);
+    let graph = designed_columns("%_(Bars) 6 16 0 GD\n%_1 2 Gx\n%_GX\n");
+    let data = pattern_stream7(&pattern7("Bars", DESIGN_LAYERS), &layer7("Graph", &(before + &graph)));
+    let mut left_out = 0;
+    for room in 190..210 {
+        let Ok(s) = super::read::read_after(data.as_bytes(), MAX_EDITING_OBJECTS - room) else { continue };
+        if s.warnings.iter().any(|w| w.starts_with(read::NON_NATIVE_ART_UNREAD)) {
+            left_out += 1;
+            assert_eq!(live_graphs(&s.doc).0.len(), 1, "room for {room}: {:?}", s.warnings);
+        }
+    }
+    assert!((1..20).contains(&left_out), "{left_out}");
 }
 
 /// Editing data in the legacy format (`%AI5_FileFormat 2.0`, ten `Lb` operands), then `body`.

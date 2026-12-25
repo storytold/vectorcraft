@@ -8,7 +8,7 @@ use vectorcraft_doc::placed_document::MAX_DEPTH;
 use vectorcraft_doc::symbol_overrides::dynamic_art;
 
 use super::apply::stroked;
-use super::{Document, EngineError, Node, NodeId, NodeKind, PlacedDocument, Result};
+use super::{Document, EngineError, Node, NodeId, NodeKind, PlacedDocument, Result, effects};
 use crate::cmd::brushsym::{MAX_EXPAND_NODES, expand_drawn_instance, expands_as_drawn};
 use crate::cmd::place::document::{box_nodes, expand_read};
 
@@ -309,19 +309,20 @@ fn places_files(d: &Document, art: &Node, seen: &mut HashSet<String>) -> bool {
 /// Whether the box of object `id` of `d` is measured, and no object on the way would draw an
 /// unpainted path of that box: `id` is in an envelope, which maps its content by the box around it,
 /// or area type wraps around it or a group that holds it, and it is held only by envelopes and by
-/// groups and layers without effects or paint of their own that are not compound shapes.
+/// groups and layers without effects or paint of their own that are not compound shapes. A Pathfinder
+/// effect counts only on a layer or a group that does not clip: on the others it combines nothing.
 fn is_measured(d: &Document, id: NodeId) -> bool {
-    let plain = |n: &Node| {
-        !n.is_compound_shape()
-            && !n.appearance.effects.iter().any(|e| e.visible)
-            && !n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none())
+    let changed = |n: &Node| {
+        let combines = matches!(n.kind, NodeKind::Group { clip: false, .. } | NodeKind::Layer { .. });
+        n.appearance.effects.iter().any(|e| e.visible && (combines || !effects::is_pathfinder(&e.id)))
     };
+    let plain = |n: &Node| !n.is_compound_shape() && !changed(n) && !n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none());
     let Some(path) = d.ancestry(id) else { return false };
     let mut measured = false;
     for n in path.into_iter().filter_map(|holder| d.node(holder)) {
         measured |= n.extras().wrap.is_some() && !n.is_layer();
         if n.id == id {
-            return measured && !n.appearance.effects.iter().any(|e| e.visible);
+            return measured && !changed(n);
         }
         match n.kind {
             NodeKind::Envelope { .. } => measured = true,
@@ -473,6 +474,57 @@ mod tests {
         apply(&mut d, &mut Default::default(), plan, &o, &mut HashSet::new(), &mut unread).unwrap();
         assert!(matches!(d.node(id).unwrap().kind, NodeKind::PlacedDocument(_)));
         assert_eq!(unread, 1);
+    }
+
+    /// A Pathfinder effect on a placed document does nothing. The art that takes its place leaves the
+    /// visible one off, which would combine that art, and keeps a hidden one listed.
+    #[test]
+    fn an_opened_file_leaves_out_the_placed_documents_pathfinder_effect() {
+        let dir = Folder::new("flatten-files-pathfinder");
+        let (mut d, id) = linked_frame(&dir.file("frame.vectorcraft"), "flatten-files-pathfinder");
+        let effect = |id: &str, visible| Effect { id: id.into(), params: json!({}), visible };
+        let kept = [effect("pathfinder.divide", false), effect("stylize.dropShadow", true)];
+        let n = d.node_mut(id).unwrap();
+        n.appearance.effects = vec![effect("pathfinder.add", true)];
+        n.appearance.effects.extend(kept.clone());
+        Files::new().open(&mut d, id, None).unwrap();
+        let group = d.node(id).unwrap();
+        assert!(matches!(group.kind, NodeKind::Group { .. }));
+        assert_eq!(group.appearance.effects, kept);
+    }
+
+    /// The art of a file in an envelope gets the box that the envelope measures also when the placed
+    /// document or the envelope has a Pathfinder effect, which does nothing there.
+    #[test]
+    fn a_pathfinder_effect_keeps_the_box_a_file_gets_in_an_envelope() {
+        let dir = Folder::new("flatten-files-pathfinder-box");
+        let src = dir.file("frame.vectorcraft");
+        linked_frame(&src, "flatten-files-pathfinder-box");
+        let mut s = session();
+        let placed = s.execute("file.place", &json!({"path": src, "at": [200, 150], "crop": "bounding"})).unwrap()["ids"][0].clone();
+        let id = NodeId(placed.as_u64().unwrap());
+        s.execute("select.set", &json!({"ids": [placed]})).unwrap();
+        s.execute("object.envelope.makeWithWarp", &json!({"style": "arch", "bend": 20})).unwrap();
+        let d = Document::clone(&s.doc().unwrap().doc);
+        let (envelope, ..) = d.position(id).unwrap();
+        let envelope = envelope.unwrap();
+        assert!(matches!(d.node(envelope).unwrap().kind, NodeKind::Envelope { .. }));
+
+        let opened = |on: Option<NodeId>| {
+            let mut d = d.clone();
+            if let Some(on) = on {
+                d.node_mut(on).unwrap().appearance.effects.push(Effect { id: "pathfinder.add".into(), params: json!({}), visible: true });
+            }
+            Files::new().open(&mut d, id, None).unwrap();
+            d.node(id).unwrap().clone()
+        };
+        let plain = opened(None);
+        let first = &plain.children().unwrap()[0];
+        assert!(matches!(first.kind, NodeKind::Path { .. }), "the box");
+        assert!(*first.appearance == Appearance::basic(Paint::None, Paint::None, 0.0), "the box has no paint");
+        for on in [id, envelope] {
+            assert!(opened(Some(on)) == plain, "{on:?}");
+        }
     }
 
     /// A placed document without a height draws nothing: nothing in its file is outlined, and it

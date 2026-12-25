@@ -376,10 +376,10 @@ pub(crate) const UNCLIPPED: Window = {
     Window { around: all, whole: all }
 };
 
-/// Whether the strokes of path `n` may paint something inside `window` along a level or upright line of it, given
-/// by its box: as far beside the line as they are wide, no farther than they paint past the whole path, and
-/// over the miter spikes at the line's ends.
-fn may_show(n: &Node, window: Window) -> impl Fn(Rect) -> bool {
+/// Whether the strokes of path `n` may paint something inside `window` along one of its level or upright lines
+/// `lines`, given by their boxes: as far beside a line as they are wide, no farther than they paint past the
+/// whole path, and over the miter spikes at the lines' ends, the corners `ends` picks.
+fn may_show(n: &Node, window: Window, mut lines: impl Iterator<Item = Rect>, ends: &dyn Fn(Point) -> bool) -> bool {
     let wide = |s: &StrokeLayer| (s.body(true).0.max(s.body(false).0) * s.profile_max()).max(s.arrow_reach()) + s.paint.contour_outset();
     let reach = n.appearance.painted_strokes().map(wide).fold(EDGE, f64::max);
     let painted = n.visual_bounds();
@@ -387,22 +387,31 @@ fn may_show(n: &Node, window: Window) -> impl Fn(Rect) -> bool {
         let b = b.inflate(reach, reach);
         in_window(painted.map_or(b, |p| b.intersect(p)), window.around)
     };
-    // The corners whose spike the window may show.
-    let mut spiked = vec![];
-    if let NodeKind::Path { path, .. } = &n.kind {
-        for sp in &path.subpaths {
-            for (a, b) in joints(sp) {
-                let tips = n.appearance.painted_strokes().filter_map(|s| s.miter_tip(sp.closed, &a, &b));
-                let corner = a.end();
-                if tips.map(|tip| Rect::from_points(corner, tip)).any(shows) {
-                    spiked.push(corner);
-                }
-            }
-        }
+    if lines.any(shows) {
+        return true;
     }
-    move |line| {
-        let ends = line.inflate(EDGE, EDGE);
-        shows(line) || spiked.iter().any(|p| ends.contains(*p))
+    let NodeKind::Path { path, .. } = &n.kind else { return false };
+    path.subpaths.iter().any(|sp| {
+        joints(sp).into_iter().filter(|(a, _)| ends(a.end())).any(|(a, b)| {
+            let tips = n.appearance.painted_strokes().filter_map(|s| s.miter_tip(sp.closed, &a, &b));
+            tips.map(|tip| Rect::from_points(a.end(), tip)).any(shows)
+        })
+    })
+}
+
+/// Whether a height is within one of the boxes `lines`, or [`EDGE`] above or below it.
+fn beside_lines(lines: &[Rect]) -> impl Fn(f64) -> bool + use<> {
+    // From the top down, each with the lowest end of those up to it.
+    let mut spans: Vec<(f64, f64)> = lines.iter().map(|b| (b.y0, b.y1)).collect();
+    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut lowest = f64::NEG_INFINITY;
+    for (_, end) in &mut spans {
+        lowest = lowest.max(*end);
+        *end = lowest;
+    }
+    move |y| {
+        let started = spans.partition_point(|(start, _)| *start <= y + EDGE);
+        started.checked_sub(1).and_then(|i| spans.get(i)).is_some_and(|(_, end)| y <= end + EDGE)
     }
 }
 
@@ -512,11 +521,12 @@ pub(crate) fn axis_edges(g: &GraphSpec, series: usize) -> Edges {
 /// The left or right plot edge the value axis of graph `g` isn't on: its art has an axis line there only when
 /// it draws an axis the graph doesn't have. None when full-length category tick marks lie on both edges: those
 /// between the labels, or at the labels of a graph of `series` series that all go from edge to edge, whose first
-/// and last labels are at the edges.
+/// and last labels are at the edges, and the label of a single category in the middle.
 pub(crate) fn edges_without_axis(g: &GraphSpec, series: usize) -> Edges {
     let spans = |k| k == GraphKind::Area || (k == GraphKind::Line && g.edge_to_edge);
     let labels_at_edges = (0..series).all(|s| spans(g.series_kind(s)));
-    if g.category_tick_length == TickLength::Full && g.kind != GraphKind::Scatter && g.ticks_between_labels != labels_at_edges {
+    let ticks_at_edges = if g.ticks_between_labels { !labels_at_edges } else { labels_at_edges && g.rows.len() > 1 };
+    if g.category_tick_length == TickLength::Full && g.kind != GraphKind::Scatter && ticks_at_edges {
         return Edges::default();
     }
     Edges { left: g.value_axis == ValueAxisSide::Right, right: g.value_axis == ValueAxisSide::Left, bottom: false }
@@ -564,7 +574,9 @@ pub(crate) fn draws_any(art: &Node, plot: Rect, unwanted: Edges, series: &dyn Fn
                 if lines.is_empty() {
                     continue;
                 }
-                *shown |= window == UNCLIPPED || lines.iter().copied().any(may_show(n, window));
+                let level_with = beside_lines(&lines);
+                let on_line = |p: Point| (p.x - *x).abs() <= EDGE && level_with(p.y);
+                *shown = *shown || window == UNCLIPPED || may_show(n, window, lines.iter().copied(), &on_line);
                 pieces.extend(lines);
             }
         }
@@ -632,12 +644,9 @@ pub(crate) fn axis_stroke(
         if filled || !path.segments().all(level) {
             continue;
         }
-        if window != UNCLIPPED {
-            // Two lines of a path may go around the window, so each is looked at by itself.
-            let shows = may_show(n, window);
-            if !path.segments().any(|s| shows(s.bounding_box())) {
-                continue;
-            }
+        // Two lines of a path may go around the window, so each is looked at by itself. Every corner ends one.
+        if window != UNCLIPPED && !may_show(n, window, path.segments().map(|s| s.bounding_box()), &|_| true) {
+            continue;
         }
         let (_, line) = plain_layers(n)?;
         let Some(line) = line else { continue };
@@ -1406,13 +1415,19 @@ fn wedge(p: &Node, series: usize) -> Result<Option<Wedge>, ()> {
     Ok(Some(Wedge { center, radius, series, ends, through, turned }))
 }
 
+/// Whether an opacity mask is applied to `n`, which may hide any part of it.
+pub(crate) fn masked(n: &Node) -> bool {
+    n.extras().mask.as_ref().is_some_and(|m| !m.disabled)
+}
+
 /// Whether `art` draws the edges `needed` of plot `plot` as straight lines, each a shown path of one
-/// subpath with a plain line ([`plain_paint`]) in a shown group, as the reader finds the axes.
+/// subpath with a plain line ([`plain_paint`]) in a shown group, as the reader finds the axes. A line under
+/// an opacity mask ([`masked`]) doesn't count.
 fn draws_axes(art: &Node, plot: Rect, needed: Edges) -> bool {
     let mut drawn = Edges::default();
     let mut stack = vec![art];
     while let Some(n) = stack.pop() {
-        if !n.visible || n.opacity <= 0.0 || drawn.cover(needed) {
+        if !n.visible || n.opacity <= 0.0 || (masked(n) && !std::ptr::eq(n, art)) || drawn.cover(needed) {
             continue;
         }
         match &n.kind {
@@ -2429,6 +2444,55 @@ mod tests {
             let hidden = group(hidden.to_vec(), true);
             let art = group(vec![&axis, &hidden], false);
             assert_eq!(axis_stroke(&art, (plot, Edges::default()), &|_| false, &|_| true), Some((red.clone(), 1.0)), "{what}");
+        }
+    }
+
+    /// An axis line that an opacity mask may hide, its own or that of the group it is in, doesn't count as drawn,
+    /// unless the mask is disabled. The mask of the whole graph stays with the graph.
+    #[test]
+    fn an_axis_line_under_an_opacity_mask_does_not_count() {
+        use craft_geom::shapes;
+        let mut doc = vectorcraft_doc::Document::new(400.0, 300.0);
+        let plot = Rect::new(100.0, 100.0, 300.0, 250.0);
+        let black = Paint::solid(vectorcraft_color::Color::BLACK);
+        let mut path = |p, fill, stroke| Node::path(doc.alloc_id(), p, Appearance::basic(fill, stroke, 1.0));
+        let line = path(shapes::line(Point::new(300.0, 100.0), Point::new(300.0, 250.0)), Paint::None, black.clone());
+        let hiding = path(shapes::rectangle(plot), black, Paint::None);
+        let mask = |mut n: Node, disabled| {
+            let mut mask = vectorcraft_doc::OpacityMask::new(hiding.clone(), true);
+            mask.disabled = disabled;
+            n.extras_mut().mask = Some(Box::new(mask));
+            n
+        };
+        let mut group = |n: Node| Node::group(doc.alloc_id(), vec![std::sync::Arc::new(n)]);
+        let right = Edges { right: true, ..Edges::default() };
+        let axes = group(line.clone());
+        for (what, art, drawn) in [
+            ("no mask", group(line.clone()), true),
+            ("a masked line", group(mask(line.clone(), false)), false),
+            ("a masked group", group(mask(axes, false)), false),
+            ("a disabled mask", group(mask(line.clone(), true)), true),
+            ("a masked graph", mask(group(line.clone()), false), true),
+        ] {
+            assert_eq!(draws_axes(&art, plot, right), drawn, "{what}");
+        }
+    }
+
+    /// Full-length tick marks at the labels lie on both edges when the labels go from edge to edge, and in the
+    /// middle when there is one label. Those between the labels lie on the edges of a graph of columns.
+    #[test]
+    fn category_tick_marks_explain_lines_on_the_edges_they_lie_on() {
+        let right = Edges { right: true, ..Edges::default() };
+        for (kind, rows, between, unwanted) in [
+            (GraphKind::Area, 3, false, Edges::default()),
+            (GraphKind::Area, 1, false, right),
+            (GraphKind::Area, 3, true, right),
+            (GraphKind::Column, 1, true, Edges::default()),
+            (GraphKind::Column, 3, false, right),
+        ] {
+            let mut g = GraphSpec { kind, category_tick_length: TickLength::Full, ticks_between_labels: between, ..GraphSpec::default() };
+            g.set_cells(vec![vec![Some(5.0)]; rows]);
+            assert_eq!(edges_without_axis(&g, 1), unwanted, "{kind:?}, {rows} categories, between the labels: {between}");
         }
     }
 

@@ -648,6 +648,22 @@ pub fn requires_complete_outlines() -> bool {
 /// Evaluate live geometry for an edit that requires complete outlines. Report failures from the
 /// geometry pass itself, including effects evaluated inside transformed copies.
 pub fn try_live_outlines<T>(evaluate: impl FnOnce() -> T) -> Result<T, stroke::TooComplex> {
+    match with_outline_state(Some(false), evaluate) {
+        (_, Some(true)) => Err(stroke::TooComplex),
+        (output, _) => Ok(output),
+    }
+}
+
+/// Evaluate live geometry as the canvas draws it, inside an evaluation that requires complete
+/// outlines too: a stroke too complex to outline completely has the outline it is drawn with, and
+/// does not fail the enclosing evaluation ([`try_live_outlines`]).
+pub(crate) fn with_drawn_outlines<T>(evaluate: impl FnOnce() -> T) -> T {
+    with_outline_state(None, evaluate).0
+}
+
+/// `evaluate` with [`LIVE_OUTLINE_FAILED`] at `state`, and what it leaves there. The state before is
+/// put back.
+fn with_outline_state<T>(state: Option<bool>, evaluate: impl FnOnce() -> T) -> (T, Option<bool>) {
     struct Restore(Option<bool>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -655,9 +671,9 @@ pub fn try_live_outlines<T>(evaluate: impl FnOnce() -> T) -> Result<T, stroke::T
         }
     }
 
-    let _restore = Restore(LIVE_OUTLINE_FAILED.replace(Some(false)));
+    let _restore = Restore(LIVE_OUTLINE_FAILED.replace(state));
     let output = evaluate();
-    if LIVE_OUTLINE_FAILED.get() == Some(true) { Err(stroke::TooComplex) } else { Ok(output) }
+    (output, LIVE_OUTLINE_FAILED.get())
 }
 
 thread_local! {
