@@ -116,8 +116,7 @@ fn jobs() -> MutexGuard<'static, Jobs> {
 pub fn set_backend(backend: Option<Arc<dyn Backend>>) {
     let dir = backend.as_ref().map(|b| b.packs_dir());
     *BACKEND.write().unwrap_or_else(PoisonError::into_inner) = backend;
-    craft_proof::packs::set_packs_dir(dir);
-    changed();
+    changed(|| craft_proof::packs::set_packs_dir(dir));
 }
 
 /// The backend [`set_backend`] set.
@@ -156,10 +155,14 @@ fn fetched<T>(r: T) -> T {
     r
 }
 
-/// Read the packs folder again: spelling and hyphenation in its languages change.
-fn changed() {
-    craft_proof::packs::reload();
+/// Runs `read`, which has craft-proof read the packs folder again: spelling and hyphenation in its
+/// languages change, and what was laid out before is laid out again. Type measured before may break
+/// its lines elsewhere, so it is measured again as after a change of the fonts
+/// ([`crate::Session::poll_fonts`]).
+fn changed(read: impl FnOnce()) {
+    hyphen::change_language_packs(read);
     GENERATION.fetch_add(1, Ordering::Relaxed);
+    crate::cmd::fonts::packs_changed();
 }
 
 /// Whether an install or an index fetch is running.
@@ -332,7 +335,7 @@ pub fn install(locale: &str) -> Result<Outcome, String> {
             // craft-proof reads the new pack before the job ends, so a caller that sees no
             // install running sees the pack installed (`proof.packs`, `busy`).
             if r.is_ok() {
-                changed();
+                changed(craft_proof::packs::reload);
             }
             let mut j = jobs();
             j.installing.remove(&l);
@@ -377,7 +380,7 @@ pub fn remove(locale: &str) -> Result<(), String> {
         return Err(format!("the {locale} pack is still installing"));
     }
     let r = b.remove(locale);
-    changed();
+    changed(craft_proof::packs::reload);
     let mut j = jobs();
     match &r {
         Ok(()) => j.errors.remove(locale),
@@ -404,9 +407,9 @@ pub struct Missing {
 
 /// Whether type in the language `tag` hyphenates only once its Language pack is installed: it has
 /// no break points of its own in this build, and `pack` gives it some. With no `pack`, before the
-/// index is first fetched, whether a pack's patterns would be read decides.
+/// index is first fetched, that is only known of the languages whose pack is known to have patterns.
 pub fn needs_pack_to_hyphenate(tag: &str, pack: Option<&Pack>) -> bool {
-    !hyphen::language_has_patterns(Some(tag)) && pack.map_or_else(|| hyphen::language_reads_pack_patterns(Some(tag)), Pack::hyphenates)
+    !hyphen::language_has_patterns(Some(tag)) && pack.map_or_else(|| hyphen::language_pack_has_patterns(Some(tag)), Pack::hyphenates)
 }
 
 /// Of the language tags `tags` (a document's type's, in order, repeats allowed), those with no

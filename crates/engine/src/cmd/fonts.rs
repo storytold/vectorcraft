@@ -2116,10 +2116,10 @@ fn glyph_categories(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"family": face.family, "style": face.style, "categories": categories}))
 }
 
-/// A count of the changes of the fonts every open document may draw in (Refresh Font List), in
-/// every session of the process. A document whose [`vectorcraft_doc::Document::type_measured`] is
-/// another value has type laid out in other fonts ([`Session::poll_fonts`]). It starts at 1, so 0
-/// stays "not measured yet".
+/// A count of the changes of the fonts every open document may draw in (Refresh Font List) and of
+/// the Language packs its type may hyphenate with, in every session of the process. A document whose
+/// [`vectorcraft_doc::Document::type_measured`] is another value has type laid out in other fonts or
+/// with other packs ([`Session::poll_fonts`]). It starts at 1, so 0 stays "not measured yet".
 static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// [`GENERATION`] now.
@@ -2133,9 +2133,27 @@ pub(crate) fn fonts_changed() {
     GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 }
 
-/// Lay the type of every open document out again after [`fonts_changed`], keeping the selected text
-/// `before` ([`super::font_reflow_selection`], read before the fonts changed) → whether that
-/// selection was lost.
+/// [`GENERATION`] as the Language packs last changed: type measured before it was laid out with
+/// other packs.
+static PACKS_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`PACKS_GENERATION`] now.
+pub(crate) fn packs_generation() -> u64 {
+    PACKS_GENERATION.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// The Language packs changed, and craft-proof reads them: every open document's type is measured
+/// again, as after [`fonts_changed`].
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn packs_changed() {
+    // Set first, so a document measured once the count moved was compared with it.
+    PACKS_GENERATION.fetch_max(generation() + 1, std::sync::atomic::Ordering::AcqRel);
+    fonts_changed();
+}
+
+/// Lay the type of every open document out again after [`fonts_changed`] or a change of the Language
+/// packs, keeping the selected text `before` ([`super::font_reflow_selection`], read before the
+/// change) → whether that selection was lost.
 pub(crate) fn measure_again(s: &mut Session, before: Option<(NodeId, usize, usize)>) -> bool {
     // The Type tool takes the text that flowed as it is now, as no edit of its own or a command's.
     if !s.measure_type_in_fonts_now(false).0 {

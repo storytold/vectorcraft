@@ -396,8 +396,10 @@ fn the_bar_names_hyphenation_only_where_it_needs_the_pack() {
 #[test]
 fn a_pack_row_names_hyphenation_only_where_type_gets_it() {
     let pack = |locale: &str, hyphenation| Pack { locale: locale.into(), hyphenation, ..konkani() };
-    assert_eq!(provides(&pack("de", true)), "Spelling and hyphenation");
-    assert_eq!(provides(&pack("de", false)), "Spelling");
+    for locale in ["de", "nl", "tr"] {
+        assert_eq!(provides(&pack(locale, true)), "Spelling and hyphenation", "{locale}");
+        assert_eq!(provides(&pack(locale, false)), "Spelling", "{locale}");
+    }
     assert_eq!(provides(&pack("hi", true)), "Spelling");
 }
 

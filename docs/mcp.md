@@ -6309,8 +6309,8 @@ through `$`:
   the word was, and ranges of the white space still hold it. Ruby goes with the words it is over, and stays when some
   of them stay. Each frame that holds some of the words is edited with one `text.editRange`, and when one of them is
   hidden or locked, in a hidden or locked layer or group, or on a locked artboard, the call throws `Cannot edit` with
-  nothing changed. A run lays a frame out again for `lines` only after the frame, the
-  fonts or the hyphenation exceptions changed, or when the lines it keeps would hold more than 64 MB, which gives
+  nothing changed. A run lays a frame out again for `lines` only after the frame, the fonts, the hyphenation
+  exceptions or the Language packs changed, or when the lines it keeps would hold more than 64 MB, which gives
   up all but those of the text read last, whatever their size; it lays a threaded frame out once for its own lines and
   once for its story's. Each byte laid out counts as 64 bytes of the data the run passes.
 - A `Document` also has `variables`, `dataSets`, `activeDataset`, `variablesLocked`, `importVariables(file)` and
@@ -22362,13 +22362,21 @@ installed packs; the web app has none, and no `proof.*` commands.
   used instead of the pinned one (`indexOverride`, from `CRAFT_LANGUAGE_PACK_INDEX`) and whether there is a store to
   install into (`available`), and the languages of the front document's visible, unlocked type that have no
   dictionary (`missing`: each `lang` with the `locale` of the pack that has one, `null` before the index is first
-  fetched, and `hyphenation`, `true` when the language has no break points without the pack and gets them from it; a
-  language the fetched index has no dictionary for is left out). `refresh: true` fetches the index again.
+  fetched, and `hyphenation`, `true` when the language has no break points without the pack and gets them from it,
+  which before the index is first fetched is known only for German, Italian, Polish and Portuguese; a language the
+  fetched index has no dictionary for is left out). `refresh: true` fetches the index again.
 - `proof.installPack {locale}` downloads a pack, checks its sha256 and installs it (fetching the index first when it
   doesn't list the locale). Every open document is laid out and checked again with it: spelling uses its dictionary,
-  and German, Italian, Polish and Portuguese type hyphenates with its patterns, if it has any. In other languages it
-  adds no break points. `locale` is the pack's tag, like `nl` or `pt-br` (`pt_BR` reads as `pt-br`).
-- `proof.removePack {locale}` removes an installed pack, not while it installs.
+  and type in its language hyphenates with its patterns, if it has any, within the paragraph's hyphenation settings.
+  A word with a letter that the patterns don't have stays whole, except in Bulgarian, Turkish and Russian, where
+  VectorCraft's own rules break it, as they break every word while no pack with patterns is installed. English, and
+  Hindi, Marathi, Gujarati, Bengali, Punjabi, Tamil, Telugu, Kannada, Malayalam, Odia and Assamese, keep the break
+  points VectorCraft has for them, with or without a pack. A pack adds no break points in Sanskrit, Nepali, Konkani,
+  Maithili, Bhojpuri and Kashmiri, written in Devanagari. `locale` is the pack's tag, like `nl` or `pt-br` (`pt_BR`
+  reads as `pt-br`). Text in linked frames flows between them again; the reply has a `warning` when that moved the
+  selected characters to another frame, which leaves nothing selected.
+- `proof.removePack {locale}` removes an installed pack, not while it installs. Every open document is laid out and
+  checked again without it, with the same `warning`.
 
 Installs and index fetches need downloading on. Only the person using a Craft app turns it on, with their own click
 (in VectorCraft: Install, Refresh List or Get Language Pack in Edit › Preferences › Language Packs, or in the bar over

@@ -1,31 +1,32 @@
-//! Break points from craft-proof for the languages it has rules or patterns of its own for:
-//! German, Polish, Portuguese and Italian (hyph-utf8's TeX patterns, embedded only when craft-proof
-//! is built with `CRAFT_I18N_DIR`), Bulgarian and Turkish (syllable rules) and Russian (word-division
-//! rules). craft-proof hyphenates any other word as English; those points are dropped here, so a
-//! word outside its language's script, or one these rules don't cover, stays whole.
+//! Break points from craft-proof, for every language but English and those [`super::indic`] has
+//! patterns for. The break points of an installed Language pack come first. Seven languages also have
+//! rules or patterns of their own: German, Polish, Portuguese and Italian (hyph-utf8's TeX patterns,
+//! embedded only when craft-proof is built with `CRAFT_I18N_DIR`), Bulgarian and Turkish (syllable
+//! rules) and Russian (word-division rules). craft-proof hyphenates any other word as English; those
+//! points are dropped here, so a word outside its language's script, or one that neither a pack nor
+//! these rules cover, stays whole.
+//!
+//! craft-proof keeps the patterns of a pack in memory until the installed packs change. It reads no
+//! pattern file over 64 MB, and gives no break points for a word of more than 4,096 characters.
 
-use craft_proof::hyphen::{Patterns, ProofLang, Source, word_breaks_in};
+use craft_proof::hyphen::{Patterns, ProofLang, Source, installed_run_breaks, word_breaks_in};
 use unicode_normalization::UnicodeNormalization;
 use unicode_script::{Script, UnicodeScript};
 
-pub(super) const TAGS: [&str; 7] = ["de", "pl", "pt", "it", "bg", "tr", "ru"];
-
-fn lang(index: usize) -> Option<ProofLang> {
-    Some(match *TAGS.get(index)? {
-        "de" => ProofLang::De,
-        "pl" => ProofLang::Pl,
-        "pt" => ProofLang::Pt,
-        "it" => ProofLang::It,
-        "bg" => ProofLang::Bg,
-        "tr" => ProofLang::Tr,
-        "ru" => ProofLang::Ru,
-        _ => return None,
-    })
+/// The language whose rules or patterns `lang` shares: German for Swiss German and Portuguese for
+/// European Portuguese, which craft-proof keeps as languages of their own. Any other language is
+/// itself.
+fn family(lang: ProofLang) -> ProofLang {
+    match lang {
+        ProofLang::Pack(l) if l.primary() == "de" => ProofLang::De,
+        ProofLang::Pack(l) if l.primary() == "pt" => ProofLang::Pt,
+        other => other,
+    }
 }
 
-/// The pattern file of a pattern language, `None` for the languages with rules.
+/// The pattern file of a pattern language, `None` for any other language.
 fn patterns(lang: ProofLang) -> Option<&'static Patterns> {
-    match lang {
+    match family(lang) {
         ProofLang::De => Some(Patterns::de()),
         ProofLang::Pl => Some(Patterns::pl()),
         ProofLang::Pt => Some(Patterns::pt()),
@@ -34,16 +35,22 @@ fn patterns(lang: ProofLang) -> Option<&'static Patterns> {
     }
 }
 
-/// Whether the language has break points in this build: the rule languages always, the pattern
-/// languages when their patterns are embedded.
-pub(super) fn available(index: usize) -> bool {
-    lang(index).is_some_and(|l| patterns(l).is_none_or(|p| !p.is_empty()))
+/// Whether the language has break points in this build without a Language pack: the rule languages
+/// always, the pattern languages when their patterns are embedded.
+pub(super) fn available(lang: ProofLang) -> bool {
+    matches!(lang, ProofLang::Bg | ProofLang::Tr | ProofLang::Ru) || patterns(lang).is_some_and(|p| !p.is_empty())
 }
 
-/// Whether [`points`] takes break points from the patterns of an installed Language pack: only in
-/// the pattern languages ([`fits`]).
-pub(super) fn reads_pack_patterns(index: usize) -> bool {
-    lang(index).is_some_and(|l| patterns(l).is_some())
+/// Whether the language is one of the four that hyph-utf8 patterns hyphenate, which are known to be
+/// in its Language pack before the pack index is read.
+pub(super) fn is_pattern_language(lang: ProofLang) -> bool {
+    patterns(lang).is_some()
+}
+
+/// Whether [`points`] takes break points from the patterns of an installed Language pack. craft-proof
+/// reads none in the languages it breaks between aksharas, such as Sanskrit, Nepali and Konkani.
+pub(super) fn reads_pack_patterns(lang: ProofLang) -> bool {
+    craft_proof::indic::Script::of(lang).is_none()
 }
 
 /// A Latin letter or a combining mark.
@@ -56,27 +63,53 @@ fn cyrillic(c: char) -> bool {
     matches!(c, '\u{0400}'..='\u{052F}') && c.is_alphabetic()
 }
 
-/// Whether `word` is written in the language's script, and the sources of points that come from
-/// the language's own rules or patterns. A Cyrillic word is checked composed, as craft-proof
-/// hyphenates it: `и` + U+0306 is `й`, while a stress mark, which composes with nothing, is not a
-/// letter.
+/// Whether the letters of `word` are of the language's script, and the sources of points that come
+/// from the language's own rules or patterns. A language that only a pack hyphenates has no such
+/// source, and the pack's patterns name its letters. A Cyrillic word is checked composed, as
+/// craft-proof hyphenates it: `и` + U+0306 is `й`, while a stress mark, which composes with
+/// nothing, is not a letter.
 fn fits(lang: ProofLang, word: &str) -> Option<&'static [Source]> {
-    let all = |f: fn(char) -> bool| word.chars().all(f);
-    let composed_cyrillic = || word.nfc().all(cyrillic);
-    match lang {
-        ProofLang::De | ProofLang::Pl | ProofLang::Pt | ProofLang::It => all(latin).then_some(&[Source::Patterns, Source::Dictionary]),
-        ProofLang::Tr => word.chars().all(|c| latin(c) || matches!(c, '\'' | '’')).then_some(&[Source::Rules]),
-        ProofLang::Bg => composed_cyrillic().then_some(&[Source::Rules]),
-        ProofLang::Ru => composed_cyrillic().then_some(&[Source::Heuristic]),
-        _ => None,
-    }
+    let all_latin = || word.chars().all(|c| latin(c) || super::is_apostrophe(c));
+    let all_cyrillic = || word.nfc().all(|c| cyrillic(c) || super::is_apostrophe(c));
+    let (fits, own): (bool, &'static [Source]) = match family(lang) {
+        ProofLang::De | ProofLang::Pl | ProofLang::Pt | ProofLang::It => (all_latin(), &[Source::Patterns, Source::Dictionary]),
+        ProofLang::Tr => (all_latin(), &[Source::Rules]),
+        ProofLang::Bg => (all_cyrillic(), &[Source::Rules]),
+        ProofLang::Ru => (all_cyrillic(), &[Source::Heuristic]),
+        _ => (true, &[]),
+    };
+    fits.then_some(own)
 }
 
 /// Character-index candidates for one language, before the paragraph's limits; empty when the
-/// word isn't in the language's script or the language's own rules give it none.
-pub(super) fn points(word: &str, index: usize) -> Vec<usize> {
-    let Some(lang) = lang(index) else { return vec![] };
-    let Some(sources) = fits(lang, word) else { return vec![] };
-    let (points, source) = word_breaks_in(word, lang);
-    if sources.contains(&source) { points } else { vec![] }
+/// word isn't in the language's script, or when neither an installed pack nor the language's own
+/// rules give it any. The letters on each side of an apostrophe hyphenate by themselves: those in
+/// capitals only stay whole ("l’UNESCO"), and so do those that start with a capital unless
+/// `capitalized` ("l’Allemagne"). Letters that the pack's patterns don't cover are left to the
+/// language's own rules.
+pub(super) fn points(word: &str, lang: ProofLang, capitalized: bool) -> Vec<usize> {
+    if !reads_pack_patterns(lang) {
+        return vec![];
+    }
+    let Some(own) = fits(lang, word) else { return vec![] };
+    let mut out = vec![];
+    let mut start = 0;
+    for part in word.split(super::is_apostrophe) {
+        let whole = super::all_capitals(part) || (!capitalized && part.starts_with(char::is_uppercase));
+        if !whole {
+            let points = installed_run_breaks(part, lang).unwrap_or_else(|| own_points(part, lang, own));
+            out.extend(points.into_iter().map(|p| start + p));
+        }
+        start += part.chars().count() + 1;
+    }
+    out
+}
+
+/// The break points craft-proof gives `part` from one of the sources in `own`.
+fn own_points(part: &str, lang: ProofLang, own: &[Source]) -> Vec<usize> {
+    if own.is_empty() {
+        return vec![];
+    }
+    let (points, source) = word_breaks_in(part, lang);
+    if own.contains(&source) { points } else { vec![] }
 }

@@ -254,8 +254,8 @@ fn lay_out(h: &Host, st: &DocState, id: NodeId, node: &Arc<Node>) -> std::result
 }
 
 /// The lines of the text of `ids`, the frames of one text in order, whose index is `index`. While
-/// they are kept, a frame is laid out again only after it, the fonts or the hyphenation exceptions
-/// changed. A frame's own lines and its story's are kept apart.
+/// they are kept, a frame is laid out again only after it, the fonts, the hyphenation exceptions or
+/// the Language packs changed. A frame's own lines and its story's are kept apart.
 fn lines_of(h: &Host, doc: Doc, ids: &[NodeId], index: &Index) -> std::result::Result<Rc<Lines>, HostError> {
     let Some(first) = ids.first() else { return Err(HostError::Error(STALE_ITEM.into())) };
     with_doc(h, doc, |_, st| {
