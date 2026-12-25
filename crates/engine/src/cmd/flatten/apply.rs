@@ -52,7 +52,8 @@ impl Plan {
         self.work.retain(|k| layer(&k.id).is_none());
         if !art.is_empty() {
             let art = flattenable(d, art).roots;
-            self.work.extend(art.iter().map(|id| Kept::of(d, *id, o)));
+            let mut files = Files::new();
+            self.work.extend(art.iter().map(|id| Kept::of(d, *id, o, &mut files)));
             self.kept.extend(art);
             self.kept.sort_by_cached_key(|id| d.index_path(*id));
             self.work.sort_by_cached_key(|k| d.index_path(k.id));
@@ -352,6 +353,7 @@ fn plan_keeping(
     // Baking above stopped early when cancelled; each group is a place to stop (a plan changes nothing).
     vectorcraft_doc::cancel::check()?;
     let groups = groups(src, roots, &plain, &reaches, &see_through, o)?;
+    let tops: Vec<Vec<usize>> = groups.iter().filter(|g| o.in_layers && g.len() > 1).cloned().collect();
     // The fills of clipping paths go behind the art as the canvas shows them.
     let as_drawn = src.with_open_fills_hidden();
     let mut queue = if preserve_source_order {
@@ -365,6 +367,15 @@ fn plan_keeping(
     // clipping layers, and the layers that flatten with transparency of their own.
     let own = |id: &NodeId| o.in_layers && src.node(*id).is_some_and(|n| n.is_layer() && n.shows_own_transparency());
     let layered: Vec<NodeId> = roots.iter().copied().filter(|id| o.clip_layer_groups.contains(id) || own(id)).collect();
+    // An export puts no art back in layers.
+    let opaque_apart = o.in_layers.then_some(see_through.as_slice());
+    // Would parts of group `g` that stay at their own places lie under another group that they
+    // touch? Its place is that of its topmost object, between two objects of `g`.
+    let crossed = |g: &[usize]| {
+        let touch = |i: usize, k: usize| reaches[i].zip(reaches[k]).is_some_and(|(a, b)| a.intersect(b).area() > 0.0);
+        let between = |t: usize| g.first().is_some_and(|&first| first < t) && g.last().is_some_and(|&top| t < top);
+        tops.iter().filter(|h| h.last().is_some_and(|&t| between(t))).flatten().any(|&k| g.iter().any(|&i| touch(i, k)))
+    };
     let mut backdrops = vec![];
     while let Some((g, keep_layer_alpha)) = queue.pop() {
         vectorcraft_doc::cancel::check()?;
@@ -379,7 +390,10 @@ fn plan_keeping(
         // replaces only the objects inside them, over the others, which are flattened on their own.
         // What is left of the group can still hold art that keeps apart, so it is split until it does not.
         let (mut g, mut under) = (g, vec![]);
-        while let Some((inside, below)) = inside_and_under(src, roots, &g).or_else(|| in_layer_and_under(src, roots, &g, &layered)) {
+        while let Some((inside, below)) = inside_and_under(src, roots, &g)
+            .or_else(|| opaque_and_under(src, roots, &g, &layered, opaque_apart?).filter(|_| !crossed(&g)))
+            .or_else(|| in_layer_and_under(src, roots, &g, &layered))
+        {
             under.extend(below);
             g = inside;
         }
@@ -1270,11 +1284,40 @@ fn in_layer_and_under(src: &Document, roots: &[NodeId], g: &[usize], groups: &[N
     let top = roots[*g.last()?];
     let highest = g.iter().rposition(|&i| groups.contains(&roots[i]))?;
     let state = layer_state(src, top);
-    let changes = |a: &&Node| !draws_as_is(a) || masked(a) || has_effects(a);
-    let changed = |id: NodeId, other: NodeId| own_layers(src, id, Some(other)).iter().any(changes);
-    let apart =
-        |id: NodeId| layer_state(src, id) != state || ((groups.contains(&top) || groups.contains(&id)) && (changed(top, id) || changed(id, top)));
+    let apart = |id: NodeId| layer_state(src, id) != state || ((groups.contains(&top) || groups.contains(&id)) && changed_apart(src, top, id));
     let (under, inside) = g.split_at(g[..=highest].iter().rposition(|&i| apart(roots[i]))? + 1);
+    Some((inside.to_vec(), under.to_vec()))
+}
+
+/// Whether a layer or group with opacity, a blend mode, isolation, an opacity mask or effects holds
+/// one of objects `a` and `b` of `src` without the other.
+fn changed_apart(src: &Document, a: NodeId, b: NodeId) -> bool {
+    let changes = |n: &&Node| !draws_as_is(n) || masked(n) || has_effects(n);
+    own_layers(src, a, Some(b)).iter().any(changes) || own_layers(src, b, Some(a)).iter().any(changes)
+}
+
+/// For group `g` (indices of `roots` of `src`, in paint order) that holds one of `groups`
+/// ([`in_layer_and_under`]) with opaque objects over all of it and of the see-through art: the
+/// opaque objects that stay as they are, which paint the same on their own, and the objects under
+/// them. The latter start at the first opaque object in a layer that prints, shows or is a template
+/// where the topmost object's differs, or that has opacity or the like where that one has none
+/// ([`changed_apart`]), else at the see-through art, when some of it outside `groups` is in such a
+/// layer. `None` when there is no such object.
+fn opaque_and_under(src: &Document, roots: &[NodeId], g: &[usize], groups: &[NodeId], see_through: &[bool]) -> Option<(Vec<usize>, Vec<usize>)> {
+    let top = roots[*g.last()?];
+    let state = layer_state(src, top);
+    let differs = |i: usize| layer_state(src, roots[i]) != state || changed_apart(src, top, roots[i]);
+    let grouped = |i: usize| groups.contains(&roots[i]);
+    if !g.iter().any(|&i| grouped(i)) {
+        return None;
+    }
+    let (see, opaque) = g.split_at(g.iter().rposition(|&i| see_through[i] || grouped(i))? + 1);
+    let under = match opaque.iter().rposition(|&i| differs(i)) {
+        Some(k) => see.len() + k + 1,
+        None if !opaque.is_empty() && see.iter().any(|&i| see_through[i] && !grouped(i) && differs(i)) => see.len(),
+        None => return None,
+    };
+    let (under, inside) = g.split_at(under);
     Some((inside.to_vec(), under.to_vec()))
 }
 

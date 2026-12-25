@@ -11742,7 +11742,9 @@ shows or is a template where this one differs, or when one of the two layers or 
 opacity, a blend mode, isolation, an opacity mask or effects. When art of another layer on top is flattened with them,
 the art below stays out only when its layer prints, shows or is a template where that one differs. The art of the
 clipping layer stays out of a layer above in all of these cases. A layer flattened with its own transparency keeps
-apart from the art of other layers in the same cases. The clipping layer's hidden objects and paths made into guides stay,
+apart from the art of other layers in the same cases. Opaque art over all of the transparency in the group that is in such
+a layer stays as it is, and so does the opaque art over it, unless art of another group would then cover it. Opaque art
+on top also stays as it is when see-through art under it is in such a layer. The clipping layer's hidden objects and paths made into guides stay,
 those in its sublayers and groups too: they move to a clip group with an unpainted copy of the path and the layer's
 effects, above the flat art, so a hidden object that is shown again covers that art. Hidden parts of a live object, such as the
 source image of an Image Trace object, are not kept. Ruler guides stay in the layer. A locked object in the layer, or a
@@ -12885,7 +12887,9 @@ the preferences and work as `preset` in `object.flattenTransparency` (and anywhe
 `flattener.preview {highlight?, overprints?, preset?, …options, ids?|id?, trimInnerStrokeLobes?}` reports what flattening the document (or
 `ids`, or one `id`) would do without changing it. A report on the whole document leaves the art of template layers and
 template sublayers out of its `counts`, its `regions` and their bounds. It counts each sublayer directly in a layer as
-one object, and each layer with transparency of its own as one object, as a PDF file without transparency flattens them. It takes a layer in
+one object, and each layer with transparency of its own as one object, as a PDF file without transparency flattens them.
+A layer whose art paints nothing is not counted, with transparency of its own or without: the objects in it are. With `overprints: "discard"`,
+for example, the affected object is a path with a hidden overprinting fill, and not its layer. The report takes a layer in
 `ids` as `object.flattenTransparency` does. A report on `ids` can include the art of template
 layers. The command returns `counts` of transparent objects, all affected objects, patterns, outlined strokes and type, rasterized
 complex regions (areas the raster/vector balance rasterizes whole), all rasterized areas and flat-colour regions, plus
