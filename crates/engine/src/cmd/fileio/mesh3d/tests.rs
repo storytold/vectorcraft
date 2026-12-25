@@ -650,6 +650,34 @@ fn a_pixel_beside_the_art_takes_the_nearest_covered_one() {
     assert_eq!(nearest_covered(&[0; 4], 2), None);
 }
 
+/// The nearest covered pixel is the one at the shortest straight line, also where another one is
+/// fewer steps along the rows and columns away.
+#[test]
+fn the_nearest_covered_pixel_is_measured_in_a_straight_line() {
+    let covered = |width: usize, height: usize, at: &[(usize, usize)]| {
+        let mut coverage = vec![0; width * height];
+        for (x, y) in at {
+            coverage[y * width + x] = 255;
+        }
+        coverage
+    };
+    // From the corner, (2, 2) is 2.8 pixels away in 4 steps, and (0, 3) is 3 pixels away in 3 steps.
+    let source = nearest_covered(&covered(5, 5, &[(2, 2), (0, 3)]), 5).unwrap();
+    assert_eq!((source[0], source[5], source[10]), (12, 15, 15));
+
+    let (width, height) = (23, 17);
+    let scattered = [(3, 2), (4, 9), (9, 5), (10, 16), (15, 0), (16, 11), (21, 7), (21, 8)];
+    for at in [&scattered[..], &scattered[..1], &scattered[7..]] {
+        let source = nearest_covered(&covered(width, height, at), width).unwrap();
+        for (k, from) in source.iter().enumerate() {
+            let far = |(x, y): (usize, usize)| (k % width).abs_diff(x).pow(2) + (k / width).abs_diff(y).pow(2);
+            let from = (*from as usize % width, *from as usize / width);
+            assert!(at.contains(&from), "pixel {k} takes {from:?}, which is not covered");
+            assert_eq!(Some(far(from)), at.iter().map(|p| far(*p)).min(), "pixel {k} takes {from:?}");
+        }
+    }
+}
+
 /// An export keeps the symbol readers of the last effects only, however many lists of graphics
 /// their parts carry, and a list read again keeps its reader.
 #[test]

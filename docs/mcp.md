@@ -21688,7 +21688,9 @@ shows the gradient as it is drawn on that flat art. On art that a clipping path 
 whole art. They are exported in one color when an effect other than a move, a turn or an even scale reshapes art after a
 clipping path cuts it, for a contour gradient on the characters of stretched or sheared type, and when the outline of a
 contour gradient is too complex to draw. The outlines that these gradients follow take at most 262,144 straight lines in
-one export (VectorCraft's own value), curves counted as the lines they are drawn with; past that, the gradient is
+one export (VectorCraft's own value), curves counted as the lines they are drawn with. Each texture of such a gradient
+counts as 64 more lines, and each subpath of its outline as another 64 and one for each point of the stroke's width
+profile, so an export with many simple outlines can pass the limit with fewer lines. Past the limit, the gradient is
 exported in one color and `warnings` says that its picture passes the limits. A freeform gradient on art that an effect before the 3D effect moves, on type that any effect reshapes before the 3D
 effect, on art that any effect reshapes after a clipping path cuts it, on type in perspective or on the characters of
 stretched or sheared type, and the paint of a Revolve's or an Extrude & Bevel's side that shows graphics are
