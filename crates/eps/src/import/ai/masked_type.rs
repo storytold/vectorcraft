@@ -131,7 +131,7 @@ impl Replace {
     }
 
     /// `from` with the looks in the places of objects in it and in its mask, and without the objects
-    /// taken out; `None` when it has none of either.
+    /// taken out of it; `None` when it has none of either.
     fn parts(&mut self, from: &Node, in_mask: bool) -> Option<Node> {
         let mask = from.extras().mask.as_deref().and_then(|m| self.art(&m.art));
         let (mut changed, mut fewer) = (vec![], false);
