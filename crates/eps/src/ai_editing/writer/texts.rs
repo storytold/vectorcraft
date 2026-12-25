@@ -2569,9 +2569,16 @@ mod tests {
         (doc, ids)
     }
 
+    /// Whether the thread `ids` of `doc`, whose frames have no appearance of their own, is written.
+    fn add_thread(w: &mut TextDoc, doc: &Document, ids: &[NodeId]) -> bool {
+        let members = ids.iter().map(|id| doc.node(*id)).collect();
+        w.thread(ids, members, &HashMap::new(), Affine::IDENTITY, &|_| true, &HashSet::new())
+    }
+
     /// Writes the thread `ids` of `doc`, and whether it is reported to lose attributes of its type.
     fn write_thread(w: &mut TextDoc, doc: &Document, ids: &[NodeId]) -> bool {
-        assert_eq!(w.thread(doc, ids, ids[0], Affine::IDENTITY, &|_| true, &HashSet::new()), Some((0, 0)), "written as a story");
+        assert!(add_thread(w, doc, ids), "written as a story");
+        assert_eq!(w.threaded(ids[0]), Some((0, 0)), "the first story, its first frame");
         w.take_lost()
     }
 
@@ -2699,7 +2706,7 @@ mod tests {
                     return w.add(&frames[0], Affine::IDENTITY).is_some();
                 }
                 let (doc, ids) = threaded(frames.to_vec());
-                w.thread(&doc, &ids, ids[0], Affine::IDENTITY, &|_| true, &HashSet::new()).is_some()
+                add_thread(w, &doc, &ids)
             };
             let alone = |frames: &[TextObject; 2]| {
                 let mut w = TextDoc::default();
@@ -2889,7 +2896,8 @@ mod tests {
         let (mark, own, counted) = (w.written(), story_text(&w, 0), (w.doc_bytes, w.doc_values, w.tab_stops));
         assert_eq!((w.add(&plain, Affine::IDENTITY), w.options_dropped(), w.tab_stops), (Some(1), true, 0));
         let (doc, blank) = frames([" ", "\n"]);
-        assert_eq!(w.thread(&doc, &blank, blank[0], Affine::IDENTITY, &|_| true, &HashSet::new()), None);
+        assert!(!add_thread(&mut w, &doc, &blank));
+        assert_eq!(w.threaded(blank[0]), None);
         w.take_back(mark);
         assert_eq!((w.options_dropped(), w.stories.len(), story_text(&w, 0)), (false, 1, own));
         assert_eq!((w.doc_bytes, w.doc_values, w.tab_stops), counted);

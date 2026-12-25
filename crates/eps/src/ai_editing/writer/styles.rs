@@ -1164,15 +1164,20 @@ impl Writer<'_> {
     /// again (false), and the group is written as its pieces alone from here on, without its other
     /// effects: the reader would take a copy with pieces missing for the whole group. Its opacity mask
     /// is such a part, because the pieces alone may leave room for it. Groups in one another's masks
-    /// aren't each tried again.
+    /// aren't each tried again. A group whose Transform's copies the reader's checks have no room for
+    /// ([`Self::copies_after`]) is written as its pieces alone too.
     fn with_applied_style(&mut self, n: &Node, applied: &Node, name: &str) -> bool {
         // The definitions that the group's masks ask for stay when it is taken out again, so they are
         // written before the marks: the stories of type in those masks go with the group.
         self.define_asked_symbols(n);
+        let Some(copies_left) = self.copies_after(applied) else {
+            self.applied_groups.remove(&n.id);
+            return false;
+        };
         let (charges, body, state, gs) = (self.charges(), self.body.len(), self.state, self.gs);
         let (bound, assets) = (self.bound.len(), self.asset_order.len());
         let (texts, typed) = (self.texts.written(), self.typed_definitions);
-        if self.styled_object(&pieces(n), applied, name, None) && !self.left_out_since(charges) {
+        if self.styled_object(&pieces(n), applied, name, None, copies_left) && !self.left_out_since(charges) {
             return true;
         }
         let lines = self.body.split_off(body);

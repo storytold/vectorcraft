@@ -474,7 +474,7 @@ impl<'a> Reader<'a> {
 /// How many objects [`read`] counts against [`MAX_NODES`] in the editing data `data`.
 #[cfg(test)]
 pub(crate) fn objects_read(data: &[u8]) -> Result<usize, String> {
-    let mut r = Reader::with_names(data, NameEncoding::default());
+    let mut r = Reader::with_program_header(data, NameEncoding::default(), &[]);
     r.run()?;
     Ok(r.nodes)
 }
@@ -609,7 +609,7 @@ type SwatchNames<'a> = (ShownNames, Option<&'a [u8]>, Option<f64>, obj::Names);
 /// first art styles section and the raster effects resolution, when the data has them, and the
 /// [`obj::Names`] to read the data with, which hold the document's color model and, in a CMYK
 /// document, the colors of its named colors, those only symbols' art has too
-/// ([`Reader::with_names`] adds the header and style colors).
+/// ([`Reader::with_program_header`] adds the header and style colors).
 fn swatch_names(data: &[u8], encoding: NameEncoding) -> SwatchNames<'_> {
     let (found, complete) = scan_swatch_names(data, encoding, None);
     if complete { found } else { scan_swatch_names(data, encoding, Some(true)).0 }
@@ -1254,13 +1254,9 @@ impl<'a> Reader<'a> {
     /// get in the document and its art styles found first ([`swatch_names`]): the symbols defined
     /// before the art styles section use them too. The document's color model and the CMYK colors its
     /// named colors have are found first as well: an image or a mesh can use an ink before the art
-    /// that gives its CMYK values. Names that aren't UTF-8 are read in `encoding`.
-    fn with_names(data: &'a [u8], encoding: NameEncoding) -> Self {
-        Self::with_program_header(data, encoding, &[])
-    }
-
-    /// [`Self::with_names`] for editing data kept apart from its program, whose header gives the custom
-    /// colors `program_colors`: they count after those of the data's own header.
+    /// that gives its CMYK values. Names that aren't UTF-8 are read in `encoding`. For editing data kept
+    /// apart from its program, `program_colors` are the custom colors of the program's header: they
+    /// count after those of the data's own header.
     fn with_program_header(data: &'a [u8], encoding: NameEncoding, program_colors: &[Named]) -> Self {
         let mut r = Self::new(data);
         let (names, styles, ppi, colors) = swatch_names(data, encoding);

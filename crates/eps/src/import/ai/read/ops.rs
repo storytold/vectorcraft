@@ -7,8 +7,9 @@ use super::types::{
     default_black, line_width,
 };
 use super::{
-    Affine, Appearance, AppearanceItem, Arc, BlendMode, ColorMode, CustomArrowhead, Dash, FillLayer, FillRule, Global, Gradient, GradientDef, HashMap,
-    HashSet, Instance, Knockout, LayerColor, LineCap, LineJoin, Node, NodeId, NodeKind, Paint, Reader, Rect, ShownNames, StrokeLayer, V, obj, paint,
+    Affine, Appearance, AppearanceItem, Arc, BlendMode, ColorMode, CustomArrowhead, Dash, FillLayer, FillRule, Global, Gradient, GradientDef,
+    HashMap, HashSet, Instance, Knockout, LayerColor, LineCap, LineJoin, Node, NodeId, NodeKind, Paint, Reader, Rect, ShownNames, StrokeLayer, V,
+    obj, paint,
 };
 use crate::import::ai::envelope::{WeighedStroke, show_members};
 use craft_geom::PathData;
@@ -2007,36 +2008,20 @@ fn only_images(look: &Node, depth: usize) -> bool {
     }
 }
 
-/// `object`'s appearance with style `st`, its drawn look `look`: `None` when the style isn't one
-/// this reads, asks a group for fills or strokes, has Pathfinder effects on anything but a group
-/// with no fills or strokes, moves the outline of an object it isn't read on ([`moves_with`]), or
-/// paints an object other than type with a gradient of its own that an image look can't place.
-fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, paints: &StylePaints) -> Option<Appearance> {
+/// Where `look`, the drawn look of an object with style `st`, has its gradients and patterns, and
+/// those it places in more than one way ([`placed_paints`]). A style's gradients are written in a
+/// space of the object's bounds that isn't documented; its drawn look has each where the app placed
+/// it. `stacked` is for several fills and strokes, `as_look` for Zig Zag with a look that draws.
+fn look_placements(
+    look: &Node,
+    st: &crate::import::ai::style::ArtStyle,
+    paints: &StylePaints,
+    stacked: bool,
+    as_look: bool,
+) -> (HashMap<String, Paint>, HashSet<String>) {
     use crate::import::ai::style::StyleItem;
-    // A text object's slot (an empty group standing for it) takes the style as the type will.
-    let slot = slot_of(object.name.as_deref()).is_some();
-    // Several fills and strokes, on a path or a compound path.
-    let stacked = !slot && !st.simple && st.stacked && matches!(object.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
-    // One Warp on an image, checked against its drawn look by the caller ([`look_alike`]).
-    let image_warp = !st.simple && image_warps(object, st);
-    // A symbol instance draws its symbol's art: it keeps its drawn look.
-    if !st.plain
-        || matches!(object.kind, NodeKind::SymbolInstance { .. })
-        // The caller checks a stroke with one centered width array against a look that draws.
-        || (!slot && !st.simple && !stacked && !image_warp && !st.uneven)
-        || (object.is_container() && !slot && !matches!(object.kind, NodeKind::Compound { .. }) && !st.items.is_empty())
-        || (st.pathfinder
-            && (slot || !st.items.is_empty() || object.is_compound_shape() || !matches!(object.kind, NodeKind::Group { clip: false, .. })))
-        || (!slot && st.moves_outline() && !moves_with(object, st))
-    {
-        return None;
-    }
-    // Zig Zag on an object other than type. The live effect leaves a gradient where it is placed, so
-    // the drawn look says where that is, unless it draws nothing: the object then keeps its own.
-    let zig_zag = !slot && st.effects.iter().any(|e| e.id == "distort.zigZag");
     let none = HashSet::new();
     let copies = paints.copies.unwrap_or(&none);
-    let as_look = zig_zag && draws_as_shown(look, copies);
     // A copy on `%_` lines, or a compound path of such copies only.
     let copied = |n: &Node| {
         copies.contains(&n.id) || matches!(&n.kind, NodeKind::Compound { children, .. } if children.iter().all(|c| copies.contains(&c.id)))
@@ -2044,17 +2029,6 @@ fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, p
     // The objects the look draws (as `draws_as_shown` has them, a hidden look with every object in
     // it shown).
     let drawn = |n: &Node| !copied(n) && (n.visible || !look.visible);
-    // A style with one gradient fill: the object's own gradient, placed as the object's fill is.
-    let gradients = st.items.iter().filter(|i| matches!(i, StyleItem::Gradient { .. })).count();
-    let own_gradient = object.appearance.fill().filter(|f| matches!(f.paint, Paint::Gradient(_)));
-    let rasterized = st.effects.iter().any(|e| e.visible && e.id == "blur.gaussian") || only_images(look, 0);
-    // What the drawn look calls that gradient when the style doesn't name it.
-    let own_name = match own_gradient.map(|f| &f.paint) {
-        Some(Paint::Gradient(g)) if as_look && gradients == 1 => g.swatch.as_deref(),
-        _ => None,
-    };
-    // A style's gradients are written in a space of the object's bounds that isn't documented; its
-    // drawn look has each where the app placed it.
     let (mut placed, mut moved) = (HashMap::new(), HashSet::new());
     placed_paints(look, &mut placed, &mut moved, stacked, &drawn, 0);
     // What the look only has on copies and hidden objects is placed as they have it, except under
@@ -2085,6 +2059,49 @@ fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, p
             placed.entry(key).or_insert(paint);
         }
     }
+    (placed, moved)
+}
+
+/// `object`'s appearance with style `st`, its drawn look `look`: `None` when the style isn't one
+/// this reads, asks a group for fills or strokes, has Pathfinder effects on anything but a group
+/// with no fills or strokes, moves the outline of an object it isn't read on ([`moves_with`]), or
+/// paints an object other than type with a gradient of its own that an image look can't place.
+fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, paints: &StylePaints) -> Option<Appearance> {
+    use crate::import::ai::style::StyleItem;
+    // A text object's slot (an empty group standing for it) takes the style as the type will.
+    let slot = slot_of(object.name.as_deref()).is_some();
+    // Several fills and strokes, on a path or a compound path.
+    let stacked = !slot && !st.simple && st.stacked && matches!(object.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
+    // One Warp on an image, checked against its drawn look by the caller ([`look_alike`]).
+    let image_warp = !st.simple && image_warps(object, st);
+    // A symbol instance draws its symbol's art: it keeps its drawn look.
+    if !st.plain
+        || matches!(object.kind, NodeKind::SymbolInstance { .. })
+        // The caller checks a stroke with one centered width array against a look that draws.
+        || (!slot && !st.simple && !stacked && !image_warp && !st.uneven)
+        || (object.is_container() && !slot && !matches!(object.kind, NodeKind::Compound { .. }) && !st.items.is_empty())
+        || (st.pathfinder
+            && (slot || !st.items.is_empty() || object.is_compound_shape() || !matches!(object.kind, NodeKind::Group { clip: false, .. })))
+        || (!slot && st.moves_outline() && !moves_with(object, st))
+    {
+        return None;
+    }
+    // Zig Zag on an object other than type. The live effect leaves a gradient where it is placed, so
+    // the drawn look says where that is, unless it draws nothing: the object then keeps its own.
+    let zig_zag = !slot && st.effects.iter().any(|e| e.id == "distort.zigZag");
+    let none = HashSet::new();
+    let copies = paints.copies.unwrap_or(&none);
+    let as_look = zig_zag && draws_as_shown(look, copies);
+    // A style with one gradient fill: the object's own gradient, placed as the object's fill is.
+    let gradients = st.items.iter().filter(|i| matches!(i, StyleItem::Gradient { .. })).count();
+    let own_gradient = object.appearance.fill().filter(|f| matches!(f.paint, Paint::Gradient(_)));
+    let rasterized = st.effects.iter().any(|e| e.visible && e.id == "blur.gaussian") || only_images(look, 0);
+    // What the drawn look calls that gradient when the style doesn't name it.
+    let own_name = match own_gradient.map(|f| &f.paint) {
+        Some(Paint::Gradient(g)) if as_look && gradients == 1 => g.swatch.as_deref(),
+        _ => None,
+    };
+    let (placed, moved) = look_placements(look, st, paints, stacked, as_look);
     // A stack's gradients are each its own swatch, placed where the drawn look has it: one fitted
     // to the object's bounds instead could lie elsewhere, so such a stack keeps its drawn look. So
     // are its patterns, each once, and each placed one way in the look: `placed_paints` keeps the

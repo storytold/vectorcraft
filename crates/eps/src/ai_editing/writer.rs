@@ -2508,7 +2508,6 @@ impl<'a> Writer<'a> {
         // that the text document can hold it but for those sizes, and that there is room for it.
         let unfitted = texts::before_fitting(t);
         let wrap_held = self.wraps_held.contains(&n.id);
-        let doc = self.doc;
         // A symbol definition is read as self-contained, single-frame stories.
         let thread = if self.in_symbol { None } else { self.thread_of(n.id) };
         let contents = self.contents_level.filter(|contents| contents.level == (self.hidden, self.nest));
