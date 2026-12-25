@@ -316,6 +316,11 @@ pub struct NodeExtras {
     /// The clip group holds the tiles of a pattern fill that an envelope bent. Only art expanded
     /// with [`crate::live::Hooks::mark_pattern_tiles`] has the mark; documents do not save it.
     pub pattern_tiles: bool,
+    /// Whether the meshes of a 3D effect show the gradients, the freeform gradients and the patterns
+    /// that paint this path in one color each: a piece that a clipping path left of a shape does not
+    /// tell where they are on that shape. Only the pieces that meshes are built from have the marks;
+    /// documents do not save them.
+    pub mesh_one_color: [bool; 3],
     /// The group holds the art given in place of a symbol instance. Pathfinder operations draw
     /// its paths with the group's opacity and blend mode, as they do an instance's. Expand Envelope
     /// keeps such groups in the document, so files save it.
@@ -412,6 +417,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     object_pieces: false,
     bent_type: None,
     pattern_tiles: false,
+    mesh_one_color: [false; 3],
     instance_art: false,
     placed_around: None,
     slicing_box: None,
