@@ -428,6 +428,8 @@ struct Import {
     name: String,
     /// The path it stands for; for `*`, the path of the module.
     path: Vec<String>,
+    /// The `use` statement.
+    span: Span,
 }
 
 /// The names of the `use` tree in `m[from..to]`, each with the path it stands for.
@@ -475,6 +477,9 @@ struct Seen {
     open: usize,
     /// All lookups so far.
     count: usize,
+    /// The `use` statements that the lookups went through. A `*` and the scope around a block give what no
+    /// other import of the scope names, so each import there is one of them.
+    uses: BTreeSet<Span>,
 }
 
 /// The statics and imports of a file, to work out which static a path names.
@@ -516,6 +521,14 @@ impl Scope {
     pub(super) fn leads_to(&self, file: &File, path: &str, at: usize) -> Option<Vec<String>> {
         let parts: Vec<String> = path.split("::").map(str::to_owned).collect();
         self.follow(&scope_at(&file.m, at), &parts, true, &mut Seen::default()).ok()
+    }
+
+    /// The `use` statements that lead `path` at `at` to an item. Empty when the file leads to none.
+    pub(super) fn led_by(&self, file: &File, path: &str, at: usize) -> BTreeSet<Span> {
+        let parts: Vec<String> = path.split("::").map(str::to_owned).collect();
+        let mut seen = Seen::default();
+        let found = self.follow(&scope_at(&file.m, at), &parts, true, &mut seen);
+        found.map_or(BTreeSet::new(), |_| seen.uses)
     }
 
     /// Whether an import that writes `name` out is in scope at `at`: in its module, or in a block
@@ -570,9 +583,10 @@ impl Scope {
                 continue;
             }
             let mut names = vec![];
-            use_tree(m, (from, statement_end(m, from)), &[], &mut names);
+            let span = (at, statement_end(m, from));
+            use_tree(m, (from, span.1), &[], &mut names);
             let scope = scope_at(m, at);
-            imports.extend(names.into_iter().map(|(name, path)| Import { scope: scope.clone(), name, path }));
+            imports.extend(names.into_iter().map(|(name, path)| Import { scope: scope.clone(), name, path, span }));
         }
         // `tests/it/sub.rs` is the module `sub` of the crate that `tests/it/main.rs` starts.
         let beside = || file.path.split_once("tests/").and_then(|(_, path)| path.split_once('/'));
@@ -638,7 +652,16 @@ impl Scope {
             return Ok([&self.crate_path(&child), rest].concat());
         }
         let imported = self.imported(here, path, globs, seen);
-        if imported.is_err() && in_block(here) { self.find(&here[..here.len() - 1], path, true, seen) } else { imported }
+        if imported.is_ok() || !in_block(here) {
+            return imported;
+        }
+        seen.uses.extend(self.uses_in(here));
+        self.find(&here[..here.len() - 1], path, true, seen)
+    }
+
+    /// The `use` statements written in the scope `here`.
+    fn uses_in(&self, here: &[String]) -> impl Iterator<Item = Span> {
+        self.imports.iter().filter(move |i| i.scope == here).map(|i| i.span)
     }
 
     /// The one static that `path` names through the imports written in `here`. An import that names
@@ -649,6 +672,7 @@ impl Scope {
         if by_name.is_empty() {
             return if globs { self.starred(here, path, seen) } else { Err(Miss::Unknown) };
         }
+        seen.uses.extend(by_name.iter().map(|import| import.span));
         let named = by_name.into_iter().map(|import| {
             let target = [&import.path, rest].concat();
             let inside = if import.path.first() == Some(first) {
@@ -676,6 +700,9 @@ impl Scope {
             if inside(&[String::new()]).is_err() {
                 named.push(inside(path));
             }
+        }
+        if named.iter().any(Result::is_ok) {
+            seen.uses.extend(self.uses_in(here));
         }
         the_one(named)
     }

@@ -1,6 +1,8 @@
 //! Where a value in a test comes from: the `let` or the parameter behind a name, and the functions
 //! and closures of a file with their calls.
 
+use std::collections::BTreeSet;
+
 use super::shared_process::{Scope, type_head};
 use super::{
     File, angle_end, annotation_start, arm_binding, block_close, calls_at, closure_binding, closure_body_end, closure_body_start,
@@ -224,6 +226,45 @@ fn type_name(m: &[u8], (from, open): Span) -> String {
     let start = if m[after] == b'<' { skip_ws(m, angle_end(m, after)) } else { after };
     let path = m[start.min(open)..open].split(|&c| !is_ident(c) && c != b':').next().unwrap_or_default();
     String::from_utf8_lossy(path.rsplit(|&c| c == b':').next().unwrap_or_default()).into_owned()
+}
+
+/// The lines of the `use` statements that lead a name in `code` to the function it stands for, among the names
+/// that a function of the file has. `run` is the source, or the part of it that runs.
+pub(super) fn import_lines(file: &File, run: &[u8], all: &[Callable], code: &[Span]) -> Vec<usize> {
+    let m = &file.m;
+    let names: BTreeSet<&str> = all.iter().filter(|c| c.scope.is_none()).map(|c| c.name.as_str()).collect();
+    let bound = |name: &str, at: usize| binding(m, all, name, at).filter(|_| path_start(m, at) == at).map(|(_, source)| source);
+    let mut code = code.to_vec();
+    let mut next = 0;
+    while let Some(&(from, to)) = code.get(next) {
+        next += 1;
+        for (at, name, _) in calls_at(run, from, to).into_iter().filter(|(_, _, method)| !method) {
+            // `let run = opened;` before a call of `run`.
+            if let Some(Some(Source::Let(value))) = bound(&name, at)
+                && !code.contains(&value)
+            {
+                code.push(value);
+            }
+        }
+    }
+    let mut uses: BTreeSet<Span> = BTreeSet::new();
+    for name in names {
+        let mut places: Vec<usize> = code.iter().flat_map(|&(from, to)| words(run, name.as_bytes(), from, to)).collect();
+        places.retain(|&at| {
+            let head = m[..at].trim_ascii_end();
+            let member = head.ends_with(b".") && !head.ends_with(b"..");
+            !member && !head.ends_with(b"fn") && !binds(m, at) && bound(name, at).is_none()
+        });
+        if places.is_empty() {
+            continue;
+        }
+        let scope = Scope::of_functions(file, name);
+        for at in places {
+            let path = format!("{}{name}", String::from_utf8_lossy(&m[path_start(m, at)..at]));
+            uses.extend(scope.led_by(file, &path, at));
+        }
+    }
+    uses.into_iter().flat_map(|(from, to)| file.lines.of(from)..=file.lines.of(to)).collect()
 }
 
 /// Where the path that ends with the name at `at` starts: `a::b::name`.

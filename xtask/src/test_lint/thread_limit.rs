@@ -29,8 +29,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::flow::{
-    Callable, Source, Span, arguments, callables, called, holder, is_method, locals, path_start, runs, source, unborrowed, unnamed, value_of,
-    value_runs,
+    Callable, Source, Span, arguments, callables, called, holder, import_lines, is_method, locals, path_start, runs, source, unborrowed, unnamed,
+    value_of, value_runs,
 };
 use super::{
     File, Hit, Rule, calls_at, crate_of, in_regions, is_ident, is_test_file, mask, matching, norm, parallel, skip_ws, statement_end, test_regions,
@@ -217,8 +217,9 @@ enum Use {
     Read,
 }
 
-/// The closure that is the value of `argument`, or that a block there ends with (`{ let n = 1; || read(n) }`).
-/// The code before it in the block, and any other argument, runs on the thread that makes the call.
+/// The closure that is the value of `argument`, or that a block there ends with (`{ let n = 1; || read(n) }`),
+/// each also in parentheses. The code before it in the block, and any other argument, runs on the thread that
+/// makes the call.
 fn given_closure(m: &[u8], argument: Span) -> Option<Span> {
     let (mut from, mut to) = unborrowed(m, argument);
     while m[from..to].starts_with(b"{") && matching(m, from).is_some_and(|close| close + 1 == to) {
@@ -230,14 +231,23 @@ fn given_closure(m: &[u8], argument: Span) -> Option<Span> {
         }
         (from, to) = unborrowed(m, (from, to));
     }
+    // A loop or an `if` can stand before the closure without a `;`.
+    let starts = |before: &[u8]| before.is_empty() || before.ends_with(b"}");
     let mut pipe = from;
     while pipe < to && m[pipe] != b'|' {
-        pipe = if matches!(m[pipe], b'(' | b'[' | b'{') { matching(m, pipe)? + 1 } else { pipe + 1 };
+        if !matches!(m[pipe], b'(' | b'[' | b'{') {
+            pipe += 1;
+            continue;
+        }
+        let close = matching(m, pipe)?;
+        if m[pipe] == b'(' && close + 1 == to && starts(m[from..pipe].trim_ascii_end()) {
+            return given_closure(m, (pipe + 1, close));
+        }
+        pipe = close + 1;
     }
     let head = m[from..pipe.min(to)].trim_ascii_end();
     let before = head.strip_suffix(b"move").unwrap_or(head).trim_ascii_end();
-    // A loop or an `if` can stand before the closure without a `;`.
-    (pipe < to && (before.is_empty() || before.ends_with(b"}"))).then_some((from + before.len(), to))
+    (pipe < to && starts(before)).then_some((from + before.len(), to))
 }
 
 /// The code that runs while a limit of the test is in effect, or between two reads of a counter, with the
@@ -334,7 +344,8 @@ pub(super) fn hits(file: &File, threads: &Threads) -> Vec<Hit> {
         let note = format!("{limit} holds on this thread, and `{name}` does its work on another one");
         let mut hit = file.hit(at, Rule::ThreadLimit, file.test_at(at), note);
         (hit.first, hit.last) = (file.lines.of(first), file.lines.of(span.1).max(hit.line));
-        hit.gates.extend(through.into_iter().flat_map(|(from, to)| file.lines.of(from)..=file.lines.of(to)));
+        hit.gates.extend(through.iter().flat_map(|&(from, to)| file.lines.of(from)..=file.lines.of(to)));
+        hit.gates.extend(import_lines(file, m, &all, &[through, vec![span]].concat()));
         hits.push(hit);
     };
     for (name, first, span) in spans(m, &all, &known.limits).into_iter().filter(|&(_, first, _)| in_regions(&file.regions, first)) {
@@ -495,8 +506,11 @@ mod tests {
 
     #[test]
     fn a_limit_set_in_an_argument_holds_after_the_call() {
-        let calls =
-            ["vectorcraft_testkit::with_stack({ TEST_MAX.set(2); 8 << 20 }, || read(&b, 0))", "with_deep_stack({ TEST_MAX.set(2); || read(&b, 0) })"];
+        let calls = [
+            "vectorcraft_testkit::with_stack({ TEST_MAX.set(2); 8 << 20 }, || read(&b, 0))",
+            "with_deep_stack({ TEST_MAX.set(2); || read(&b, 0) })",
+            "with_deep_stack(({ TEST_MAX.set(2); (|| read(&b, 0)) }))",
+        ];
         for call in calls {
             let found = hits(&format!("{call};\n    open(&b);\n    TEST_MAX.set(MAX);"));
             assert!(found.iter().any(|h| h.line == 4), "{call}: {found:?}");
@@ -556,6 +570,17 @@ mod tests {
             );
             assert_eq!(hits(&format!("let a = {block};\n    let c = {block};\n    open(&b);\n    assert_eq!(a, c);")), [], "{before}");
         }
+        // The closure of each call in parentheses.
+        let count = "move || {\n            READS.set(0);\n            READS.get()\n        }";
+        for closure in [
+            format!("({count})"),
+            format!("&(({count}))"),
+            format!("({{\n        let b = &b;\n        ({count})\n    }})"),
+            format!("{{\n        for b in &list {{\n            check(b);\n        }}\n        ({count})\n    }}"),
+        ] {
+            let both = format!("let a = with_stack(9, {closure});\n    let c = with_stack(9, {closure});\n    assert_eq!(a, c);");
+            assert_eq!(hits(&both), [], "{closure}");
+        }
         assert_eq!(hits("WRITES.set(0);\n    let d = open(&write(&d));\n    assert_eq!(WRITES.get(), 1);"), [], "a counter of writing files");
     }
 
@@ -586,5 +611,37 @@ mod tests {
                      #[test]\nfn t() {\n    usual(2, { let _ = open(&b); 9 }, || read(&b, 0));\n}\n";
         assert_eq!(hits_in(usual), []);
         assert_eq!(hits_in(&usual.replace("|| read(&b, 0)", "|| open(&b)")).len(), 1);
+    }
+
+    #[test]
+    fn a_change_of_the_import_that_leads_to_a_helper_is_a_change_of_the_hit() {
+        let module = |name: &str, call: &str| format!("mod {name} {{\n    pub fn opened(b: &[u8]) -> D {{\n        {call}\n    }}\n}}\n");
+        let modules = [module("deep", "open(b)"), module("near", "read(b, 0)")].concat();
+        let far = "mod far {\n    use super::near::*;\n}\n";
+        for (import, second, call, both) in [
+            ("use deep::opened;", "use near::other;", "opened(&b)", false),
+            ("use deep::opened;", "use near::other;", "let run = opened; run(&b)", false),
+            ("use deep::opened;", "use near::other;", "for _ in 0..opened(&b) {}", false),
+            ("use deep as kit;", "use near::other;", "self::kit::opened(&b)", false),
+            ("use deep as kit;", "use kit::opened;", "opened(&b)", true),
+            // The second line can have named the function before the change.
+            ("use deep::*;", "use near::other;", "opened(&b)", true),
+        ] {
+            let body = format!("let old = TEST_MAX.replace(2);\n    {call};\n    TEST_MAX.set(old);");
+            let test = format!("{modules}{import}\n{second}\n#[test]\nfn t() {{\n    {body}\n}}\n{far}");
+            let found = hits_in(&test);
+            assert_eq!(found.iter().map(|h| h.line).collect::<Vec<_>>(), [16], "{import} {call}");
+            for (line, own) in [(3, true), (8, false), (11, true), (12, both), (20, false)] {
+                assert_eq!(touches(&found[0], Some(&BTreeSet::from([line]))), own, "{import} {call} line {line}");
+            }
+            assert_eq!(hits_in(&test.replace("use deep", "use near")), [], "{import} {call}");
+        }
+        // The import of the test no longer names the helper, so the one of the module does.
+        let body = "use near::other;\n    let run = opened;\n    let old = TEST_MAX.replace(2);\n    run(&b);\n    TEST_MAX.set(old);";
+        let test = format!("{modules}use deep::opened;\n#[test]\nfn t() {{\n    {body}\n}}\n");
+        let found = hits_in(&test);
+        assert_eq!(found.iter().map(|h| h.line).collect::<Vec<_>>(), [17]);
+        assert!(touches(&found[0], Some(&BTreeSet::from([14]))));
+        assert_eq!(hits_in(&test.replace("near::other", "near::opened")), []);
     }
 }

@@ -12,7 +12,7 @@
 //! name. The tests of the snapping itself, which have no tool around it (`snap.guides()`), are left out, as
 //! are what the code under test reads and what a method of the test code reads.
 
-use super::flow::{Callable, Span, callables, called, is_method, receiver};
+use super::flow::{Callable, Span, callables, called, import_lines, is_method, receiver};
 use super::reach::run_code;
 use super::{File, Hit, Rule, calls_at, contains, in_regions, norm};
 
@@ -45,8 +45,11 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
         }
         let note = "checks the private guides of the tool's snapping, and not what the tool draws".to_owned();
         let mut hit = super::shared_process::anywhere_in(file, t, file.hit(at, Rule::PrivateGuides, &t.name, note));
-        // A change of any of them can add the read, or take away the last call of `overlays`.
-        hit.gates.extend(helpers.into_iter().flat_map(|own| file.lines.of(all[own].span.0)..=file.lines.of(all[own].span.1)));
+        // A change of any of them, or of an import that leads to one, can add the read, or take away the last
+        // call of `overlays`.
+        hit.gates.extend(helpers.iter().flat_map(|&own| file.lines.of(all[own].span.0)..=file.lines.of(all[own].span.1)));
+        let code: Vec<Span> = helpers.iter().map(|&own| all[own].body).chain([body]).collect();
+        hit.gates.extend(import_lines(file, &run, &all, &code));
         hits.push(hit);
     }
     hits
@@ -184,6 +187,29 @@ mod tests {
         assert_eq!(found.len(), 1);
         for (line, own) in [(7, true), (10, true), (13, false)] {
             assert_eq!(touches(&found[0], Some(&BTreeSet::from([line]))), own, "line {line}");
+        }
+    }
+
+    #[test]
+    fn a_change_of_the_import_that_led_to_the_overlays_is_a_change_of_the_hit() {
+        let module = |name: &str, value: &str| format!("mod {name} {{\n    pub fn shown(t: &Tool) -> bool {{\n        {value}\n    }}\n}}\n");
+        let modules = [module("plain", "true"), module("drawn", "!t.overlays(&cx()).is_empty()")].concat();
+        let far = "mod far {\n    use super::drawn::*;\n}\n";
+        for (import, second, call, both) in [
+            ("use plain::shown;", "use drawn::other;", "shown", false),
+            ("use plain as kit;", "use drawn::other;", "self::kit::shown", false),
+            ("use plain as kit;", "use kit::shown;", "shown", true),
+            // The second line can have named the function before the change.
+            ("use plain::*;", "use drawn::other;", "shown", true),
+        ] {
+            let body = format!("assert!({call}(&t));\n    assert!(!t.snap.guides().is_empty());");
+            let test = format!("{modules}{import}\n{second}\n#[test]\nfn t() {{\n    {body}\n}}\n{far}");
+            let found = hits(&test);
+            assert_eq!(found.iter().map(|h| h.line).collect::<Vec<_>>(), [16], "{import} {call}");
+            for (line, own) in [(3, true), (8, false), (11, true), (12, both), (19, false)] {
+                assert_eq!(touches(&found[0], Some(&BTreeSet::from([line]))), own, "{import} {call} line {line}");
+            }
+            assert_eq!(hits(&test.replace("use plain", "use drawn")), [], "{import} {call}");
         }
     }
 
