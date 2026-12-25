@@ -9943,6 +9943,15 @@ fn styles_too_large_for_the_text_document_are_left_out() {
         assert_eq!(character_style_names(&back), [NORMAL_CHARACTER, written, "Small"], "{letter}");
     }
 
+    // Of two styles named alike the app applies the first. Without room for it the second isn't written
+    // in its place, and type in the style keeps its look without a style, which is reported too.
+    let run = vectorcraft_doc::CharStyle { style_name: Some("Body".into()), size: 24.0, ..style(12.0, Color::BLACK) };
+    let (warnings, back) = read(&[("Body", font("H", 8_000_000)), ("Body", small.clone()), ("Small", small.clone())], vec![run]);
+    assert_eq!(warnings, [writer::CHARACTER_STYLES, writer::TYPE_ATTRIBUTES]);
+    assert_eq!(character_style_names(&back), [NORMAL_CHARACTER, "Small"]);
+    let run = &first_type(&back).runs[0].style;
+    assert_eq!((run.style_name.as_deref(), r3(run.size)), (None, r3(24.0)));
+
     // Type beside them is written as type, and a Normal style without room for its font is the app's.
     let run = vectorcraft_doc::CharStyle { style_name: Some("Small".into()), size: 30.0, ..style(12.0, Color::BLACK) };
     let (warnings, back) = read(&[(NORMAL_CHARACTER, font("H", 8_000_000)), ("Small", small)], vec![run]);

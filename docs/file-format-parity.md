@@ -311,7 +311,7 @@ private editing data. VectorCraft:
   Vertical Roman Alignment, solid fill and solid stroke with its weight, cap, join, miter limit and overprint are
   written, the colors with their links to spot colors, global process colors and Registration. Another manual kerning,
   small caps and a position at other proportions than Document Setup's, stroke attributes without a stroke and the
-  Normal style's Standard Vertical Roman Alignment are not held. A style without a name, with the name of an earlier one, with a
+  Normal style's Standard Vertical Roman Alignment are not held. A style without a name, with the name of an earlier one (written or left out), with a
   name longer than 256 bytes, past the 4,095th or past half of the size the reader reads of the text document (counted
   with the fonts the styles name; VectorCraft's own limit), and attributes of a style that its sheet doesn't hold are left out
   with a warning; an attribute that a character style sets to the value type has without it, such as No Break off, is

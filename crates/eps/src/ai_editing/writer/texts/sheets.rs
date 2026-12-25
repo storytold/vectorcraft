@@ -4,7 +4,7 @@
 //! style, the sheet it is based on (Normal). A run names its style's sheet by its place in the list
 //! and keeps the attributes that differ from it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::{Map, Value};
 use vectorcraft_doc::{Document, NodeKind, TextStyleDef};
@@ -41,15 +41,19 @@ impl Sheets {
 
     /// The sheets of the styles `defs` after Normal's, `sheet` giving the attributes a style sets
     /// and whether they are all of the style's, or `None` for a style the text document has no room
-    /// for ([`super::TextDoc::style_room`]), which is left out. Of styles that share a name, the first
-    /// is written, the one the app applies; the reader keeps no style whose name is on two sheets.
+    /// for ([`super::TextDoc::style_room`]), which is left out. Of styles that share a name, only
+    /// the first, the one the app applies, can be written: without room for it, none of them is. The
+    /// reader keeps no style whose name is on two sheets.
     pub(super) fn add<'d>(
         &mut self,
         defs: impl Iterator<Item = &'d TextStyleDef>,
         mut sheet: impl FnMut(&TextStyleDef) -> Option<(Attributes, bool)>,
     ) {
+        // The names met, those of styles left out as well: a later style of the name isn't the one the
+        // app applies.
+        let mut met = HashSet::new();
         for def in defs {
-            let named = !def.name.is_empty() && def.name.len() <= MAX_STYLE_NAME_BYTES && !self.places.contains_key(&def.name);
+            let named = !def.name.is_empty() && def.name.len() <= MAX_STYLE_NAME_BYTES && met.insert(def.name.as_str());
             if !named || self.sheets.len() >= MAX_TEXT_SHEETS {
                 self.lost = true;
                 continue;
