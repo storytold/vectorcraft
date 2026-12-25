@@ -627,6 +627,9 @@ fn mojikumi_sets(doc: &Val) -> Vec<Option<Mojikumi>> {
         "GyomatsuYakumonoHankaku" => Some(Mojikumi::GyomatsuYakumonoHankaku),
         "GyomatsuYakumonoZenkaku" => Some(Mojikumi::GyomatsuYakumonoZenkaku),
         "YakumonoZenkaku" => Some(Mojikumi::YakumonoZenkaku),
+        "GyomatsuYakumonoZenkakuOrHankaku" => Some(Mojikumi::GyomatsuYakumonoZenkakuOrHankaku),
+        "TsumeGumi" => Some(Mojikumi::TsumeGumi),
+        "BetaGumi" => Some(Mojikumi::BetaGumi),
         _ => None,
     })
 }
@@ -2750,7 +2753,7 @@ fn char_style(s: &Style, scale: f64, to_text: Affine) -> CharStyle {
     // Type without a stroke keeps the stroke's defaults, as its weight is 0.
     let (stroke_cap, stroke_join, stroke_miter_limit) =
         if s.stroke.is_some() { (s.stroke_cap, s.stroke_join, s.stroke_miter_limit) } else { (LineCap::Butt, LineJoin::Miter, 10.0) };
-    CharStyle {
+    let mut style = CharStyle {
         style_name: s.style_name.clone(),
         font_family: family,
         font_style: style,
@@ -2786,7 +2789,9 @@ fn char_style(s: &Style, scale: f64, to_text: Affine) -> CharStyle {
         aki_left: s.aki_left,
         aki_right: s.aki_right,
         ..CharStyle::default()
-    }
+    };
+    style.keep_stroke_in_range();
+    style
 }
 
 /// How many document points one unit of the art is: `to_doc`'s scale, which carries the art's
@@ -3123,7 +3128,8 @@ mod tests {
         let doc = read(
             b"/0 << /3 << /0 [ << /0 << /0 (YakumonoHankaku) >> >> << /0 << /0 (GyomatsuYakumonoHankaku) >> >> \
               << /0 << /0 (GyomatsuYakumonoZenkaku) >> >> << /0 << /0 (YakumonoZenkaku) >> >> \
-              << /0 << /0 (TsumeGumi) >> >> << /0 << >> >> ] >> >>",
+              << /0 << /0 (GyomatsuYakumonoZenkakuOrHankaku) >> >> << /0 << /0 (TsumeGumi) >> >> << /0 << /0 (BetaGumi) >> >> \
+              << /0 << /0 (Editorial) >> >> << /0 << >> >> ] >> >>",
         )
         .unwrap();
         assert_eq!(
@@ -3133,6 +3139,9 @@ mod tests {
                 Some(Mojikumi::GyomatsuYakumonoHankaku),
                 Some(Mojikumi::GyomatsuYakumonoZenkaku),
                 Some(Mojikumi::YakumonoZenkaku),
+                Some(Mojikumi::GyomatsuYakumonoZenkakuOrHankaku),
+                Some(Mojikumi::TsumeGumi),
+                Some(Mojikumi::BetaGumi),
                 None,
                 None
             ]

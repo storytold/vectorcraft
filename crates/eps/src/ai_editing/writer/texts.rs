@@ -903,10 +903,10 @@ fn story_tabs(t: &TextObject, scale: f64, room: usize) -> Option<(Vec<Vec<TabSto
     Some((held, count))
 }
 
-/// Paragraph attributes `p` as the sheet of a paragraph style holds them, in the paragraph style
-/// `style_name`: every other attribute at its default. A paragraph holds its hyphenation and
-/// justification options and its tab stops besides ([`loses`]). `hangul`: they are for type with
-/// Hangul in it.
+/// Paragraph attributes `p` as the text document's paragraph styles hold them, in the paragraph style
+/// `style_name`: every other attribute at its default, the hyphenation options, justification options
+/// and tab stops that only a paragraph's own attributes hold ([`loses`]) among them. `hangul`: they
+/// are for type with Hangul in it.
 fn held_para(p: &ParaStyle, hangul: bool, style_name: Option<String>) -> ParaStyle {
     ParaStyle {
         justify: p.justify,

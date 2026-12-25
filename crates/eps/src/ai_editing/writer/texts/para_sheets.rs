@@ -56,11 +56,11 @@ impl ParaSheets {
         self.0.any() || !attributes(&ParaStyle::default(), &[], 1.0).iter().all(|(k, v)| self.0.gives(0, *k, v))
     }
 
-    /// The sheet a paragraph styled `p` names and the attributes its run keeps at `scale`: those
-    /// that differ from its style's, or all of them for a paragraph in no style that is written.
-    /// Type scaled by its matrix has the scale put into its lengths, so its paragraphs keep the
-    /// lengths their style sets as their own, and the style stays at the size it is defined at.
-    /// `tabs`: its tab stops ([`super::held_tabs`]).
+    /// The sheet a paragraph styled `p` names and the attributes its run keeps at `scale`, with the
+    /// tab stops `tabs` ([`super::held_tabs`]): those that differ from its style's, or all of them for
+    /// a paragraph in no style that is written. Type scaled by its matrix has the scale put into its
+    /// lengths, so its paragraphs keep the lengths their style sets as their own, and the style stays
+    /// at the size it is defined at.
     pub(super) fn run(&self, p: &ParaStyle, tabs: &[TabStop], scale: f64) -> (V, usize) {
         let place = self.0.place(p.style_name.as_deref());
         let at = place.unwrap_or(0);
@@ -75,7 +75,7 @@ impl ParaSheets {
     }
 }
 
-/// Every paragraph attribute of `p`, with the tab stops `tabs`, at `scale` as the text document holds
+/// Every paragraph attribute of `p` at `scale`, with the tab stops `tabs`, as the text document holds
 /// it, its direction too when it is left-to-right (which the reader takes from any value but 1).
 fn attributes(p: &ParaStyle, tabs: &[TabStop], scale: f64) -> Attributes {
     let V::Dict(mut d) = TextDoc::para_features(p, tabs, scale) else { return vec![] };
