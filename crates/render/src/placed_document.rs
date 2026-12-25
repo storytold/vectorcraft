@@ -442,6 +442,9 @@ thread_local! {
 }
 
 impl LayerMode {
+    /// How an export draws art: in Preview, without Layer Options.
+    pub(crate) const EXPORT: Self = Self { options: false, outline: false, images: false };
+
     /// The mode layer `n` draws its art in when its Layer Options change it: a template layer stays
     /// in Preview in Outline mode (#1486), and a layer whose Preview is off draws in outline.
     /// `None` for other objects and for a layer that draws in this mode.

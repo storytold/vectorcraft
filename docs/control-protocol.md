@@ -58,6 +58,81 @@ token never crosses the wire, or `auth {token}`. Every request on it runs inside
 Preferences › AI Integrations, as with `--automation-read-root` and `--automation-write-root`, and
 `prefs.agents` refuses to change them from there. See [Agents in the open window](mcp.md#agents-in-the-open-window).
 
+## AppleScript
+
+On macOS, AppleScript and other programs that send Apple events control the open window with these commands:
+
+| Command | What it does |
+|---|---|
+| `open artwork` *file* | Opens a file, or a list of files, and gives the document or documents. |
+| `save` *document* `in` *file* | Saves the document. With `in`, that file becomes the document's file. A document that was never saved needs `in`. |
+| `close` *document* `saving` `yes`, `no` or `ask`, `saving in` *file* | Closes the document. With unsaved changes it needs `saving yes`, `saving no` or `saving in`. |
+| `export` *document* `to` *file* `as` *format* | Writes a copy in the format of the file's extension, or in the one `as` names, such as `"pdf"`. |
+| `do script` *text or file* | Runs a JavaScript script as `script.run` does, waits until it ends, and gives the lines it wrote to the Script Console. |
+| `count`, `exists`, `get` | Work on documents, on the application's `name` and `version`, and on a document's `name`, `id`, `modified` and `file`. |
+
+```applescript
+tell application "VectorCraft"
+	set art to open artwork POSIX file "/Users/me/Documents/ArtCraft/Agents/VectorCraft/logo.svg"
+	export art to POSIX file "/Users/me/Documents/ArtCraft/Agents/VectorCraft/logo.pdf"
+	close art saving no
+end tell
+```
+
+`document 1` is the document that is in front when the command starts, and the others follow in the order of their tabs.
+A document can also be named by its name or its `id`, which stays the same while the document is open, and
+`every document` names them all. Filters (`whose`) and ranges are not supported. `make` and `set` are not supported
+either. A command that brings another document to the front puts the previous one back when it ends, except
+`open artwork`.
+
+AppleScript's own `open` is not one of these commands. It opens a file as the Finder does, without the rules below, and
+gives no document.
+
+These commands follow the rules of the control channel. They work only while **Let AI agents use this window** and
+**Allow Agent Control** are on in Preferences › AI Integrations, or while the app runs with `--control`, and otherwise
+fail with error -10004. With the suite's `AI-MCP` flag, Preferences does not show those two switches, and the ArtCraft
+Launcher's *Settings › AI agents* switch lets the commands in instead ([Agents in the open window](#agents-in-the-open-window)).
+Allow Agent Control saved as off still refuses them then. The commands read and write only inside the automation folders ([Confining file access](#confining-file-access)).
+With `--control` and no automation folders they are not confined, as other control requests are not. A document's `file`
+is `missing value` when the document was never saved or its file is outside the read folders. A command that arrives
+while the app starts waits up to a minute for the control channel, the plug-ins and the startup scripts. `count`,
+`exists` and `get` do not wait for the startup scripts. Commands run in the order they arrive, so one behind a command
+that waits also waits. A started `do script` does not hold back the commands behind it. A command that has not started a minute after VectorCraft received it fails and does not run.
+
+Except for the dialogs of a script, a command does not wait for an answer in a dialog:
+
+- `open artwork` uses the import choices saved in Preferences, such as how a PDF's text comes in, the default for every
+  other import option, and the choice Color Settings makes about a color profile. It does not ask about missing fonts or
+  linked files.
+- `save`, `close` and `export` fail with an error where the menu command would ask. That is the case when another program
+  changed the file, when opening the file left something out that a save would lose, and when files written beside the
+  named one would replace others.
+- While a dialog is open, a drag goes on or a script runs, a command that opens, writes, closes or changes to a document fails.
+- `do script` waits while its script shows an `alert`, a `confirm` or another dialog, until a person answers it in the window.
+
+`save` applies an edit waiting in the SVG Source panel first, as the window's Save does. When that edit cannot be applied, `save`
+writes the drawing without it and gives no error, and the document's `modified` stays true.
+
+`save`, `export` and a `close` that saves first wait for every file VectorCraft is writing. Any other `close` waits only
+while a file of its own document is being written or is queued behind other files, and fails when that file cannot be
+written yet.
+
+A command on several documents or files stops at the first one that fails. The ones before it stay opened, written or closed.
+`open artwork` checks its whole list first. When an item is not a file or a full path, it opens nothing.
+
+The Script Console keeps the last 2,048 lines of up to 4,096 bytes each, and at most 1 MiB. `do script` fails when the
+script wrote more than that. The script has run to its end by then.
+
+AppleScript reads the names of these commands from the dictionary `VectorCraft.sdef`
+(`crates/ui-egui/src/apple_events/`), which `VectorCraft.app` holds in `Contents/Resources`. Its `Info.plist` names the file in
+[`OSAScriptingDefinition`](https://developer.apple.com/documentation/bundleresources/information-property-list/osascriptingdefinition)
+and sets
+[`NSAppleScriptEnabled`](https://developer.apple.com/documentation/bundleresources/information-property-list/nsapplescriptenabled)
+to true. VectorCraft Nightly has no dictionary and refuses these commands, as it has no control channel. macOS asks the
+person to allow the program that sends the events, the first time it controls VectorCraft. A sender with the hardened runtime needs the
+[Apple events entitlement](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.security.automation.apple-events)
+and an [`NSAppleEventsUsageDescription`](https://developer.apple.com/documentation/bundleresources/information-property-list/nsappleeventsusagedescription).
+
 ## Synthetic input budgets
 
 `ui.drag` accepts at most **256** `steps`; `ui.click` and `ui.drag` accept at most **16** `count`.
@@ -200,8 +275,10 @@ panel's trash, its menu's Delete Selection and Delete or Backspace run) opens a 
 those rows with `layer.delete` in the document the question was asked in. `layer.delete` itself deletes at once.
 
 New swatches and colour groups: `ui.newSwatch {spot?, global?, group?}` opens the `newSwatch` dialog prefilled from the active
-fill or stroke (fields as in `swatchOptions` plus `group`; a gradient or pattern only takes `name`) and
-`ui.newColorGroup {swatches?}` opens `newColorGroup` (fields `name`, `fromArtwork`, `toGlobal`, `includeTints`,
+fill or stroke (fields as in `swatchOptions`; of those, a gradient, a pattern or a tint only takes `name`). Its
+`addToLibrary` (false each time it opens), `library` (a library's id, or `/new` for Create New Library) and `newLibrary`
+(the new library's name) also add the swatch to a library, only on `ui.dialog.confirm`; when the library can't be saved,
+or no library has its id and the name it had when the dialog opened, no swatch is made and the dialog stays open. `ui.newColorGroup {swatches?}` opens `newColorGroup` (fields `name`, `fromArtwork`, `toGlobal`, `includeTints`,
 `swatches`); `ui.dialog.confirm` runs `swatch.new` / `swatch.newGroup`. `ui.colorGroupOptions {group?}` opens
 `colorGroupOptions` (field `name`) for `group`, or without it for the
 color group selected alone in the Swatches panel; its `ui.dialog.confirm` runs `swatch.renameGroup`. A refused name keeps
