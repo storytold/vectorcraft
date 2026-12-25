@@ -35,8 +35,8 @@ use vectorcraft_doc::{Node, NodeId, NodeKind};
 use crate::direct::hit_handle_over;
 use crate::draw2::{anchor_in, hit_segment, segment_in, shown_paths};
 use crate::guides::{DrawSnap, Leave};
-use crate::pen::{PulledHandles, active_path, close_drag, continue_from, first_anchor, open_end_at};
-use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey, drawn};
+use crate::pen::{PulledHandles, active_path, close_drag, continue_from, end_point, first_anchor, open_end_at};
+use crate::{Action, Cursor, Mods, Overlay, PixelOp, PointerEvent, PointerKind, Tool, ToolContext, ToolKey, drawn};
 
 /// The tool's id.
 pub const ID: &str = "smartPen";
@@ -275,6 +275,27 @@ impl SmartPenTool {
         // Drawing, only the shown paths' segments take a press; else any path's.
         let seg = if active.is_some() { segment_in(cx, shown, p, cx.pick_tol()) } else { hit_segment(cx, p, cx.pick_tol()) };
         seg.map_or(Hit::Nothing, |(id, si, seg, t)| Hit::Segment(id, si, seg, t))
+    }
+
+    /// Where the anchor that a press at `p` takes is, if it takes one ([`Self::hit`]).
+    fn anchor_under(&self, cx: &ToolContext, p: Point) -> Option<Point> {
+        match self.hit(cx, p) {
+            Hit::Close(_, _, at) => Some(at),
+            Hit::Anchor(id, si, ai) => drawn::anchor(cx.doc, id, si, ai).map(|a| a.p),
+            Hit::Join(id, si, first) | Hit::Continue(id, si, first) => end_point(cx, (id, si, first)),
+            Hit::Handle(..) | Hit::Segment(..) | Hit::Nothing => None,
+        }
+    }
+
+    /// With Snap to Pixel on, label the anchor that a press at `p` takes: the press goes there, not to
+    /// the whole pixel beside it.
+    fn label_anchor(&mut self, cx: &ToolContext, p: Point) {
+        if cx.smart_guides
+            && cx.snaps_to_pixel(PixelOp::Drawing)
+            && let Some(at) = self.anchor_under(cx, p)
+        {
+            self.snap.label(at, "anchor");
+        }
     }
 
     /// The command that previews the anchor being placed: with its handles once `dragged`.
@@ -533,12 +554,14 @@ impl Tool for SmartPenTool {
         match ev.kind {
             PointerKind::Move => {
                 self.hover = Some(self.snap.hover(cx, ev.pos, path.as_slice(), from.as_ref()));
+                self.label_anchor(cx, ev.pos);
                 self.update_handle_hover(cx, ev.pos, active.as_ref());
                 vec![]
             }
             PointerKind::Down => {
                 self.last = ev.pos;
                 let p = self.snap.press(cx, ev.pos, path.as_slice(), from.as_ref());
+                self.label_anchor(cx, ev.pos);
                 self.press_down(cx, ev, p)
             }
             PointerKind::Drag => self.press_drag(cx, ev),

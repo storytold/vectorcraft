@@ -44,6 +44,7 @@ use super::ate::{Story, Texts};
 mod build;
 pub(super) mod compare;
 pub(super) mod layers;
+mod mask_type;
 mod plan;
 mod slots;
 mod symbol_type;

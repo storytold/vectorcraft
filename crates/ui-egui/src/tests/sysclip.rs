@@ -56,12 +56,21 @@ pub(super) struct Board {
     copy_before_bitmap_read: Option<Vec<Flavour>>,
     /// Another app copies this right before the app's next read of text alone.
     copy_before_text_read: Option<Vec<Flavour>>,
+    /// Another app copies this right after the app's next read that gives this type.
+    copy_after_type: Option<(&'static str, Vec<Flavour>)>,
+    /// The work of every read prepared for later reads what the clipboard holds when it runs.
+    defer_reads: bool,
     /// A read of a bitmap alone moves the change counter and leaves what the clipboard holds as it
     /// is, as when the app that copied supplies the bitmap only once it is asked for (delayed
     /// rendering).
     render_on_bitmap_read: bool,
     /// Start the bitmap transfer only when the returned work runs.
     defer_bitmap_read: bool,
+    /// The other apps' formats and the text are read only when the returned work runs, as the
+    /// clipboards of macOS and Linux read them.
+    defer_public_reads: bool,
+    /// Once the app has read the text, asking for these formats finds the clipboard busy.
+    busy_after_text_read: Option<&'static [&'static str]>,
     /// The file-list transfer started by the deferred paste still occupies the text reader.
     busy_text_probe: bool,
     /// Text observation made after a deferred bitmap transfer fails.
@@ -162,6 +171,12 @@ impl ClipboardBackend for Fake {
                 b.copy_elsewhere(copied);
             }
         }
+        if let Some(f) = &found {
+            let mut b = self.board();
+            if let Some((_, copied)) = b.copy_after_type.take_if(|(mime, _)| *mime == f.mime) {
+                b.copy_elsewhere(copied);
+            }
+        }
         Ok(found.map(|f| {
             // A bitmap found as "any bitmap" comes back raw, as a backend reads one.
             let any_bitmap = f.mime.starts_with("image/") && f.mime != SVG && mimes.contains(&BITMAP) && !mimes.contains(&f.mime);
@@ -173,9 +188,25 @@ impl ClipboardBackend for Fake {
     }
 
     fn try_read_later(&mut self, mimes: &[&str], limit: u64) -> Result<Option<TryLaterRead>, ClipboardError> {
+        {
+            let b = self.board();
+            if b.text_reads > 0 && b.busy_after_text_read.is_some_and(|busy| mimes == busy) {
+                return Err(ClipboardError::Busy);
+            }
+        }
         if mimes == [BITMAP] && self.board().defer_bitmap_read {
             let mut backend = Fake(Arc::clone(&self.0));
             return Ok(Some(Box::new(move || backend.read(&[BITMAP], limit))));
+        }
+        let defer = {
+            let b = self.board();
+            b.defer_reads || (b.defer_public_reads && (mimes == PUBLIC_ORDER || mimes == [TEXT]))
+        };
+        if defer {
+            let held = self.find(mimes).is_some();
+            let mut backend = Fake(Arc::clone(&self.0));
+            let mimes: Vec<String> = mimes.iter().map(|m| (*m).to_string()).collect();
+            return Ok(held.then(|| -> TryLaterRead { Box::new(move || backend.read(&mimes.iter().map(String::as_str).collect::<Vec<_>>(), limit)) }));
         }
         Ok(self.read(mimes, limit)?.map(|f| -> TryLaterRead { Box::new(move || Ok(Some(f))) }))
     }
@@ -213,6 +244,10 @@ impl ClipboardBackend for Fake {
             return mimes.contains(&TEXT) && self.find(&[TEXT]).is_some();
         }
         self.find(mimes).is_some()
+    }
+
+    fn formats(&mut self) -> Vec<String> {
+        self.board().flavours.iter().map(|f| f.mime.to_string()).collect()
     }
 }
 
@@ -295,12 +330,39 @@ pub(super) fn set_busy(board: &Arc<Mutex<Board>>, busy: bool) {
     board.lock().unwrap().busy_text_probe = busy;
 }
 
+/// Another app copies `flavours` right before the app's next read of text alone.
+pub(super) fn copy_before_next_text_read(board: &Arc<Mutex<Board>>, flavours: Vec<(&'static str, Vec<u8>)>) {
+    let flavours = flavours.into_iter().map(|(mime, data)| Flavour { mime, data }).collect();
+    board.lock().unwrap().copy_before_text_read = Some(flavours);
+}
+
+/// The other apps' formats and the text are read only when the work of a deferred read runs.
+pub(super) fn defer_public_reads(board: &Arc<Mutex<Board>>) {
+    board.lock().unwrap().defer_public_reads = true;
+}
+
+/// Another app opens the clipboard once the app has read its text: asking for `mimes` is then busy.
+pub(super) fn busy_after_text_read(board: &Arc<Mutex<Board>>, mimes: &'static [&'static str]) {
+    board.lock().unwrap().busy_after_text_read = Some(mimes);
+}
+
 /// The app's writes empty the clipboard and then fail, as when one format can't be written; with
 /// `keep_others`, the formats other than text are written.
 pub(super) fn fail_writes_after_emptying(board: &Arc<Mutex<Board>>, keep_others: bool) {
     let mut b = board.lock().unwrap();
     b.partial = true;
     b.partial_keeps_others = keep_others;
+}
+
+/// Another app copies `flavours` right after the app's next read that gives data of type `mime`.
+pub(super) fn copy_after_read_of(board: &Arc<Mutex<Board>>, mime: &'static str, flavours: Vec<(&'static str, Vec<u8>)>) {
+    let flavours = flavours.into_iter().map(|(mime, data)| Flavour { mime, data }).collect();
+    board.lock().unwrap().copy_after_type = Some((mime, flavours));
+}
+
+/// With `defer`, the reads the app prepares for later give what the clipboard holds as they run.
+pub(super) fn defer_reads(board: &Arc<Mutex<Board>>, defer: bool) {
+    board.lock().unwrap().defer_reads = defer;
 }
 
 /// Another app copies `data` of type `mime` while the app's next write tries to open the
@@ -1827,7 +1889,7 @@ fn an_image_copied_in_a_browser_pastes_as_the_picture_not_its_address() {
 
 /// The flavour Paste reads from the system clipboard, at once or (`defer`) through the work that
 /// finishes the read off the UI thread.
-fn system_read(app: &mut VectorcraftApp, defer: bool) -> Result<Option<Flavour>, String> {
+pub(super) fn system_read(app: &mut VectorcraftApp, defer: bool) -> Result<Option<Flavour>, String> {
     match app.adopt_system_clipboard_or_defer(defer)? {
         Some(make) => make().0.map(|f| f.map(SystemPaste::into_flavour)),
         None => Ok(None),

@@ -97,7 +97,12 @@ fn glyph_path(c: char, x: f64, y: f64) -> BezPath {
 
 /// [`glyph_path`] in PDF operators (y up), stroked.
 fn outline(c: char, x: f64, y: f64) -> String {
-    let pt = |q: Point| format!("{:.3} {:.3}", q.x, 100.0 - q.y);
+    outline_under(c, x, y, 1.0)
+}
+
+/// [`outline`] to be drawn under a matrix that stretches `wide` times across.
+pub(super) fn outline_under(c: char, x: f64, y: f64, wide: f64) -> String {
+    let pt = |q: Point| format!("{:.3} {:.3}", q.x / wide, 100.0 - q.y);
     let ops: String = glyph_path(c, x, y)
         .elements()
         .iter()
@@ -200,6 +205,136 @@ fn a_stroke_on_the_type_of_a_moved_ai_page_is_still_the_types_stroke() {
     let art = d.layers[1].children().unwrap();
     assert_eq!(art.len(), 2, "the note and the type: {art:?}");
     assert!(matches!(art[1].appearance.items.as_slice(), [AppearanceItem::Stroke(_)]), "{:?}", art[1].appearance);
+}
+
+/// So does type whose glyphs are stroked under a matrix that stretches: it takes the stroke of the
+/// mean weight, on a page that stays where it is and on one that moves right.
+#[test]
+fn a_stretched_stroke_on_the_types_glyphs_is_the_types_stroke() {
+    let strokes = outline_under('H', 10.0, 50.0, 2.25) + &outline_under('i', 10.0 + 0.722 * 24.0, 50.0, 2.25);
+    let content = format!("BT 1 0 0 rg /F1 24 Tf 10 50 Td (Hi) Tj ET q 2.25 0 0 1 0 0 cm 0 0 1 RG 0.5 w {strokes}Q");
+    let types_stroke = |art: &Node| {
+        assert!(matches!(&art.kind, NodeKind::Text(t) if t.plain_text() == "Hi"), "{art:?}");
+        let [AppearanceItem::Stroke(st)] = art.appearance.items.as_slice() else { panic!("{:?}", art.appearance) };
+        assert!(st.paint.color() == Some(Color::rgb(0.0, 0.0, 1.0)) && (st.width - 0.75).abs() < 1e-6, "{st:?}");
+    };
+    let d = import(&page(&content)).unwrap();
+    let art = d.layers[0].children().unwrap();
+    assert_eq!(art.len(), 1, "one object: {art:?}");
+    types_stroke(&art[0]);
+    let ai = "/PieceInfo << /Illustrator << /Private << /AIPrivateData1 7 /NumBlock 1 >> >> >>";
+    let pages = ["0 g 10 10 20 20 re f".to_string(), format!("0 g -70 10 80 20 re f {content}")].map(|c| PdfPage {
+        entries: ai.into(),
+        resources: HELVETICA.into(),
+        ..PdfPage::new(100.0, 100.0, &c)
+    });
+    let d = import(&vectorcraft_testkit::pdf::pdf(&pages, None)).unwrap();
+    assert!(d.artboards[1].rect.x0 > d.artboards[0].rect.x1 + 36.0 + 1.0, "page 2 moved: {:?}", d.artboards);
+    let art = d.layers[1].children().unwrap();
+    assert_eq!(art.len(), 2, "the note and the type: {art:?}");
+    types_stroke(&art[1]);
+}
+
+/// A frame with the bounds of a glyph's ink isn't its stroke under a matrix that stretches either,
+/// whether its line paints or lies in a gap of its dashes.
+#[test]
+fn a_stretched_frame_around_a_glyph_is_not_the_types_stroke() {
+    let b = glyph_path('H', 10.0, 50.0).bounding_box();
+    let frame = format!("{:.3} {:.3} {:.3} {:.3} re S", b.x0 / 2.25, 100.0 - b.y1, b.width() / 2.25, b.height());
+    for (dash, left) in [("", 1), ("[1 500] 250 d", 0)] {
+        let content = format!("BT 1 0 0 rg /F1 24 Tf 10 50 Td (H) Tj ET q 2.25 0 0 1 0 0 cm 0 0 1 RG 0.5 w {dash} {frame} Q");
+        let d = import(&page(&content)).unwrap();
+        let art = d.layers[0].children().unwrap();
+        assert!(matches!(art[0].kind, NodeKind::Text(_)) && art[0].appearance.items.is_empty(), "the type has no stroke: {art:?}");
+        assert_eq!(art.len(), 1 + left, "the frame as it is drawn: {art:?}");
+    }
+}
+
+/// A glyph whose line lies in a gap of the dashes counts as stroked with the others. When the type
+/// doesn't take the strokes, nothing is left of the line that paints nothing.
+#[test]
+fn a_glyph_in_a_gap_of_the_dashes_is_stroked_with_its_type() {
+    let period = 10.0 + 0.722 * 24.0;
+    let open = |period_color: &str| {
+        let (h, dot) = (outline_under('H', 10.0, 50.0, 2.25), outline_under('.', period, 50.0, 2.25));
+        let lines = format!("q 2.25 0 0 1 0 0 cm 0.5 w [5 20] 10 d 0 0 1 RG {h}{period_color} {dot}Q");
+        import(&page(&format!("BT 1 0 0 rg /F1 24 Tf 10 50 Td (H.) Tj ET {lines}"))).unwrap()
+    };
+    let d = open("0 0 1 RG");
+    let art = d.layers[0].children().unwrap();
+    assert_eq!(art.len(), 1, "one object: {art:?}");
+    assert!(matches!(&art[0].kind, NodeKind::Text(t) if t.plain_text() == "H."), "{art:?}");
+    let [AppearanceItem::Stroke(st)] = art[0].appearance.items.as_slice() else { panic!("{:?}", art[0].appearance) };
+    assert!((st.width - 0.75).abs() < 1e-6, "{st:?}");
+    let d = open("0 1 0 RG");
+    let art = d.layers[0].children().unwrap();
+    assert!(art.len() == 2 && art[0].appearance.items.is_empty(), "the type and the line of H: {art:?}");
+}
+
+/// Nor is anything left of such a line when its type is on another artboard, in a clip round all of
+/// them that cuts the type.
+#[test]
+fn a_line_that_paints_nothing_leaves_no_clip_without_its_type() {
+    let ai = "/PieceInfo << /Illustrator << /Private << /AIPrivateData1 7 /NumBlock 1 >> >> >>";
+    let line = outline_under('H', 10.0, 50.0, 2.25);
+    let clipped =
+        format!("q -5 -5 310 110 re W n BT 1 0 0 rg /F1 24 Tf 301 50 Td (H) Tj ET q 2.25 0 0 1 291 0 cm 0 0 1 RG 0.5 w [1 500] 250 d {line}Q Q");
+    let pages = [clipped.clone(), format!("1 0 0 1 -200 0 cm {clipped}")].map(|c| PdfPage {
+        entries: ai.into(),
+        resources: HELVETICA.into(),
+        ..PdfPage::new(100.0, 100.0, &c)
+    });
+    let d = import(&vectorcraft_testkit::pdf::pdf(&pages, None)).unwrap();
+    let mut left = vec![];
+    d.walk(|n| {
+        if !matches!(n.kind, NodeKind::Layer { .. }) {
+            left.push(n.clone());
+        }
+    });
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// The gradient of such a stroke moves with the page the type is on.
+#[test]
+fn the_gradient_of_a_stretched_stroke_on_type_moves_with_its_page() {
+    let ai = "/PieceInfo << /Illustrator << /Private << /AIPrivateData1 7 /NumBlock 1 >> >> >>";
+    let shading = "/Pattern << /P0 << /PatternType 2 /Shading << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [10 0 90 0] /Extend [true true] \
+                   /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> >> >>";
+    let line = outline_under('H', 10.0, 50.0, 2.25);
+    let content = format!("BT 1 0 0 rg /F1 24 Tf 10 50 Td (H) Tj ET q /Pattern CS /P0 SCN 2.25 0 0 1 0 0 cm 0.5 w {line}Q");
+    // Where the gradient starts on page 2, from the left of its artboard, and how far right of
+    // page 1 the artboard is.
+    let start = |before: &str| {
+        let pages = ["0 g 10 10 20 20 re f".to_string(), format!("{before}{content}")].map(|c| PdfPage {
+            entries: ai.into(),
+            resources: format!("{HELVETICA} {shading}"),
+            ..PdfPage::new(100.0, 100.0, &c)
+        });
+        let d = import(&vectorcraft_testkit::pdf::pdf(&pages, None)).unwrap();
+        let text = d.layers[1].children().unwrap().iter().find(|n| matches!(n.kind, NodeKind::Text(_))).unwrap();
+        let [AppearanceItem::Stroke(st)] = text.appearance.items.as_slice() else { panic!("{:?}", text.appearance) };
+        let Paint::Gradient(g) = &st.paint else { panic!("{:?}", st.paint) };
+        let left = d.artboards[1].rect.x0;
+        (g.geom.unwrap().start.x - left, left)
+    };
+    let ((there, kept), (moved, right)) = (start(""), start("0 g -70 10 80 20 re f "));
+    assert!(right > kept + 1.0, "page 2 moved: {kept} {right}");
+    assert!((there - moved).abs() < 1e-3, "{there} {moved}");
+}
+
+/// The stretched stroke of type past the edge of a page keeps the part that reaches the page, which
+/// the type's stroke of the mean weight would lose.
+#[test]
+fn a_stretched_stroke_that_reaches_the_page_from_the_type_past_it_stays_as_drawn() {
+    let content = format!("BT 1 0 0 rg /F1 24 Tf -17 50 Td (H) Tj ET q 4 0 0 1 -27 0 cm 0 0 1 RG 2 w {}Q", outline_under('H', 10.0, 50.0, 4.0));
+    let ai = "/PieceInfo << /Illustrator << /Private << /AIPrivateData1 7 /NumBlock 1 >> >> >>";
+    let page = PdfPage { entries: ai.into(), resources: HELVETICA.into(), ..PdfPage::new(100.0, 100.0, &content) };
+    let d = import(&vectorcraft_testkit::pdf::pdf(&[page], None)).unwrap();
+    let art = d.layers[0].children().unwrap();
+    let [text, line] = &art[..] else { panic!("the type and the line: {art:?}") };
+    let NodeKind::Text(t) = &text.kind else { panic!("{text:?}") };
+    assert!(t.plain_text() == "H" && text.appearance.items.is_empty(), "{text:?}");
+    assert!(line.appearance.stroke().is_none() && line.geometric_bounds().unwrap().x1 > 1.0, "{line:?}");
 }
 
 #[test]
@@ -588,11 +723,72 @@ fn lines_filled_with_a_tiling_pattern_stay_lines() {
         "/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 /Resources << >>",
         "1 0 0 rg 0 0 5 5 re f",
     );
-    let content = "BT /Pattern cs /P0 scn /F1 10 Tf 20 60 Td (H) Tj 0 -12 Td (H) Tj ET";
+    let content = "BT /Pattern cs /P0 scn /F1 10 Tf 20 60 Td (HHH) Tj 0 -12 Td (HHH) Tj ET";
     let page = PdfPage { resources: format!("/Pattern << /P0 {p} 0 R >> {SOURCE_SANS_H}"), ..PdfPage::new(100.0, 100.0, content) };
     let t = texts(&import(&vectorcraft_testkit::pdf::pdf_with(&[page], &[&cell], None)).unwrap());
-    assert_eq!(plain(&t), ["H", "H"]);
+    // The pattern's cell, read for each glyph, doesn't end the line.
+    assert_eq!(plain(&t), ["HHH", "HHH"]);
     assert_eq!(t.iter().filter(|t| matches!(t.first_style().fill, Paint::Pattern { .. })).count(), 2);
+}
+
+/// See-through letters filled and stroked with a tiling pattern, whose cell is read for each fill and
+/// each stroke: the strokes are a line over the fills that takes no letter filled after them.
+#[test]
+fn see_through_strokes_over_letters_filled_with_a_tiling_pattern_are_a_line_of_their_own() {
+    let p = first_extra(1);
+    let cell = crate::tests_import_fidelity::stream(
+        "/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 /Resources << >>",
+        "1 0 0 rg 0 0 5 5 re f",
+    );
+    let content = "/G0 gs 0.5 w BT /Pattern cs /P0 scn /Pattern CS /P0 SCN /F1 10 Tf 20 60 Td 2 Tr (HH) Tj 0 Tr (H) Tj ET";
+    let resources = format!("/ExtGState << /G0 << /ca 0.5 /CA 0.5 >> >> /Pattern << /P0 {p} 0 R >> {SOURCE_SANS_H}");
+    let page = PdfPage { resources, ..PdfPage::new(100.0, 100.0, content) };
+    let t = texts(&import(&vectorcraft_testkit::pdf::pdf_with(&[page], &[&cell], None)).unwrap());
+    let drawn: Vec<_> = t.iter().flat_map(|t| &t.runs).map(|r| (r.text.as_str(), !r.style.fill.is_none(), !r.style.stroke.is_none())).collect();
+    assert_eq!(drawn, [("HH", true, false), ("HH", false, true), ("H", true, false)]);
+    assert_eq!(plain(&t), ["HH", "HH", "H"]);
+}
+
+/// The cell read for the second letter of a line leaves the object that the line itself needs.
+#[test]
+fn a_pattern_cell_leaves_the_open_line_its_object() {
+    let p = first_extra(1);
+    let cell = crate::tests_import_fidelity::stream(
+        "/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 /Resources << >>",
+        "1 0 0 rg 0 0 5 5 re f",
+    );
+    // The letters of a span wait for its end, and the line they will be on needs its object too.
+    for (tag, end, want) in [("", "", "HH"), ("/Span << /ActualText (Hi) >> BDC", "EMC", "Hi")] {
+        let content = format!("{tag} BT /Pattern cs /P0 scn /F1 10 Tf 20 60 Td (HH) Tj ET {end}");
+        let page = PdfPage { resources: format!("/Pattern << /P0 {p} 0 R >> {SOURCE_SANS_H}"), ..PdfPage::new(100.0, 100.0, &content) };
+        let bytes = vectorcraft_testkit::pdf::pdf_with(&[page], &[&cell], None);
+        // The cell read for the first letter takes one of the two objects. The limit is this
+        // thread's, and `import_with_report` may read the file on another.
+        let old = crate::import::TEST_MAX_OBJECTS.replace(2);
+        let r = crate::import::read(&bytes, &ImportOptions::default());
+        crate::import::TEST_MAX_OBJECTS.set(old);
+        let r = r.unwrap();
+        assert_eq!(plain(&texts(&r.document)), [want], "{:?}", r.warnings);
+        let left_out = "the file draws more objects than can be imported: the rest were left out";
+        assert!(r.warnings.iter().any(|w| w == left_out), "{want}: {:?}", r.warnings);
+    }
+}
+
+/// The letters of a span wait for its end while the cell of their pattern is read for each of them:
+/// they stay one line with the span's replacement text, and none goes into the pattern.
+#[test]
+fn a_span_filled_with_a_tiling_pattern_keeps_its_replacement_text() {
+    let p = first_extra(1);
+    let cell = crate::tests_import_fidelity::stream(
+        "/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 /Resources << >>",
+        "1 0 0 rg 0 0 5 5 re f",
+    );
+    let content = "/Span << /ActualText (Hi) >> BDC BT /Pattern cs /P0 scn /F1 10 Tf 20 60 Td (HHH) Tj ET EMC";
+    let page = PdfPage { resources: format!("/Pattern << /P0 {p} 0 R >> {SOURCE_SANS_H}"), ..PdfPage::new(100.0, 100.0, content) };
+    let d = import(&vectorcraft_testkit::pdf::pdf_with(&[page], &[&cell], None)).unwrap();
+    let t = texts(&d);
+    assert_eq!(plain(&t), ["Hi"]);
+    assert!(matches!(t[0].first_style().fill, Paint::Pattern { .. }), "{:?}", t[0].first_style().fill);
 }
 
 #[test]

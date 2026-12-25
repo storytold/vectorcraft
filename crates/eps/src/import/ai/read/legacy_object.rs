@@ -141,7 +141,7 @@ impl Reader<'_> {
     /// object is not kept.
     pub(super) fn legacy_text(&mut self, children: Vec<Node>, clips: Vec<usize>) -> Result<(), String> {
         let hidden = self.obj_hidden;
-        let left_out = !children.iter().any(|n| holds_art(n) || self.unread.last().is_some_and(|(id, _)| *id == n.id));
+        let left_out = !children.iter().any(|n| holds_art(n) || self.unread.last_is(n.id));
         if left_out {
             self.legacy_text_left_out(hidden);
         }
@@ -181,6 +181,8 @@ impl Reader<'_> {
             }
         }
         for n in &mut art {
+            // The state around the object is not the one its art was read with.
+            self.own_states.insert(n.id, n.visible);
             n.visible &= !self.gs.hidden;
             n.locked |= self.gs.locked;
         }
@@ -251,6 +253,9 @@ impl Reader<'_> {
     /// A clipping text paints nothing, so its own transparency stays. Keep the other state of
     /// the object that the group stood for, with its name separate from the slot's story.
     pub(super) fn legacy_clipping_slot(&mut self, group: &Node, mut slot: Node) -> Node {
+        if let Some(own) = self.own_states.get(&group.id).copied() {
+            self.own_states.insert(slot.id, own && slot.visible);
+        }
         slot.visible &= group.visible;
         slot.locked |= group.locked;
         if self.hidden_ids.remove(&group.id) {
@@ -267,11 +272,7 @@ impl Reader<'_> {
         }
         self.legacy_slot_ids.insert(group.id, slot.id);
         // The group's unread mark, if any, is last in reading order.
-        if let Some((id, _)) = self.unread.last_mut()
-            && *id == group.id
-        {
-            *id = slot.id;
-        }
+        self.unread.move_last(group.id, slot.id);
         slot
     }
 
@@ -283,7 +284,7 @@ impl Reader<'_> {
         }
         let ids: HashSet<NodeId> = children.iter().map(|n| n.id).collect();
         let mut kinds: Vec<String> = Vec::new();
-        while let Some((_, unread)) = self.unread.pop_if(|(id, _)| ids.contains(id)) {
+        while let Some(unread) = self.unread.pop_of(&ids) {
             for kind in unread {
                 if !kinds.contains(&kind) {
                     kinds.push(kind);
@@ -291,7 +292,7 @@ impl Reader<'_> {
             }
         }
         if !kinds.is_empty() {
-            self.unread.push((group, kinds));
+            self.unread.push(group, kinds);
         }
     }
 

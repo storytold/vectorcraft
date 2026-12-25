@@ -3,7 +3,7 @@
 use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_doc::{AngleProfile, Document, Node, NodeKind, PressureProfile};
-use vectorcraft_tools::{Mods, PenPose, PointerEvent, PointerKind};
+use vectorcraft_tools::{Mods, PenPose, PointerEvent, PointerKind, ToolKey};
 
 use crate::*;
 
@@ -795,6 +795,24 @@ fn brush_rename_reaches_the_tile_that_pattern_cancel_puts_back() {
         n.walk(&mut |m| brushes.extend(m.appearance.stroke().and_then(|st| st.brush.clone())));
     }
     assert_eq!(brushes, ["Chalk"]);
+}
+
+/// A number key with the Paintbrush and a Bristle brush edits the brush in one undo step, and the
+/// key of the opacity the brush has adds none.
+#[test]
+fn a_number_key_sets_the_bristle_brushs_paint_opacity_in_one_undo_step() {
+    let mut s = session();
+    let view = ViewInfo::default();
+    let opacity = |s: &mut Session| s.execute("brush.get", &json!({"name": "Bristle Round"})).unwrap()["opacity"].as_f64().unwrap();
+    s.execute("brush.setCurrent", &json!({"name": "Bristle Round"})).unwrap();
+    s.select_tool("paintbrush", view).unwrap();
+    let (before, steps) = (opacity(&mut s), undo_steps(&s));
+    for _ in 0..2 {
+        s.tool_key(ToolKey::Digit(4), Mods::default(), view).unwrap();
+        assert_eq!((opacity(&mut s), undo_steps(&s)), (40.0, steps + 1));
+    }
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!((opacity(&mut s), undo_steps(&s)), (before, steps));
 }
 
 /// `brush.selectionArt` gives the art `brush.new` takes: the selected object, a group of the selected
@@ -2904,6 +2922,28 @@ fn place_and_break_link_round_trip_geometry() {
     assert!(matches!(n.kind, NodeKind::Path { .. }));
     assert!(close(n.geometric_bounds().unwrap(), Rect::new(260.0, 180.0, 340.0, 220.0), 1e-6));
     assert_eq!(n.appearance.stroke_width(), 1.0, "strokes are not scaled by normalisation");
+}
+
+/// Break Link leaves out the Pathfinder effect that `effect.apply` puts on one selected instance,
+/// which the instance does not draw. The art needs no group for it, and a group made for another
+/// effect carries that effect alone.
+#[test]
+fn break_link_leaves_out_an_instances_pathfinder_effect() {
+    for shadowed in [false, true] {
+        let mut s = session();
+        let (inst, ..) = make_symbol(&mut s);
+        select(&mut s, &[inst]);
+        s.execute("effect.apply", &json!({"effect": "pathfinder.add", "item": null})).unwrap();
+        if shadowed {
+            s.execute("effect.apply", &json!({"effect": "stylize.dropShadow", "item": null})).unwrap();
+        }
+        let effects = |n: &Node| n.appearance.effects.iter().map(|e| e.id.clone()).collect::<Vec<_>>();
+        assert!(effects(&node(&s, inst)).contains(&"pathfinder.add".to_string()), "the effect is on the instance");
+        let r = s.execute("symbol.breakLink", &json!({"ids": [inst.0]})).unwrap();
+        let art = node(&s, NodeId(r["ids"][0].as_u64().unwrap()));
+        assert_eq!(matches!(art.kind, NodeKind::Group { .. }), shadowed);
+        assert_eq!(effects(&art), if shadowed { vec!["stylize.dropShadow"] } else { vec![] });
+    }
 }
 
 /// In Draw Behind, Place Symbol Instance puts the instance directly below the bottommost selected

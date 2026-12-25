@@ -8,6 +8,11 @@ use super::opacity::Knockout;
 use super::{Affine, Appearance, Arc, BlendMode, EnvelopeKind, FillRule, Node, PathData, Point, Rect, RepeatSpec, SYMBOL_SQUARE, Shape, SymbolBoxes};
 use craft_geom::Vec2;
 
+/// Do `effects` hold a visible 3D effect?
+fn three_d(effects: &[crate::Effect]) -> bool {
+    effects.iter().any(|e| e.visible && e.id.starts_with("threeD."))
+}
+
 /// The blend keys of composite art that one transform has already transformed. On a separation
 /// plate, the source keys of a blend ([`crate::BlendSpec::plate_source_keys`]) hold the keys of the
 /// blends inside them, and those blends' own source keys are the same shared nodes. Each is
@@ -80,8 +85,9 @@ impl Node {
     }
 
     /// Separate drawable type-path artwork from the characters for export preparation.
-    /// The enclosing group owns the source identity, effects and transparency. Frame effects
-    /// enclose only the path.
+    /// The enclosing group owns the source identity, transparency and effects, but for a visible
+    /// Pathfinder effect with no 3D faces to combine, which does nothing on type
+    /// ([`Self::take_effects_on_pieces`]). Frame effects enclose only the path.
     pub fn separate_type_path(&self) -> Option<Node> {
         let frame = self.type_path_shape()?;
         let mut text = self.clone();
@@ -98,8 +104,91 @@ impl Node {
         group.kind = NodeKind::Group { children: vec![Arc::new(frame), Arc::new(text)], clip: false };
         // The frame and characters still composite as one element inside a knockout group.
         group.knockout = Knockout::Off;
-        group.appearance = Appearance { effects: self.appearance.effects.clone(), ..Default::default() }.into();
+        group.appearance = Appearance::default().into();
+        group.take_effects_on_pieces(self);
         Some(group)
+    }
+
+    /// The effects that a plain group carries when it takes the place of this object, which is no
+    /// group or layer: the ones that go on its art ([`Appearance::effects_on_art`]), or all of them
+    /// when it has 3D faces ([`Node::has_faces`]) for a Pathfinder effect to combine.
+    pub fn effects_as_group(&self) -> Vec<crate::Effect> {
+        if self.has_faces() { self.appearance.effects.clone() } else { self.appearance.effects_on_art() }
+    }
+
+    /// Give this group, which takes the place of `from`, the effects of `from` in place of its own
+    /// ([`Self::effects_as_group`]). With a 3D effect on `from` itself the group is marked so that a
+    /// Pathfinder effect among them combines only faces ([`crate::NodeExtras::object_pieces`]). A
+    /// document does not save the mark: a group stored in one is settled first
+    /// (`settle_object_pieces` of the effects crate).
+    pub fn take_effects_as_group(&mut self, from: &Node) {
+        self.appearance.effects = from.effects_as_group();
+        let combines = !self.appearance.effects.iter().all(crate::Effect::goes_on_art);
+        let marked = combines && three_d(&self.appearance.effects);
+        if self.extras().object_pieces != marked {
+            self.extras_mut().object_pieces = marked;
+        }
+    }
+
+    /// The effects that a group of flat pieces of this object, which is no group or layer, carries:
+    /// type as its outlines, a symbol instance as its art, pattern tiles or a type path's frame. A
+    /// visible 3D effect on the object itself builds faces from the pieces, and the Pathfinder effects
+    /// of any object but a symbol instance then combine those, listed before or after it, so the group
+    /// carries all of the object's effects. Otherwise it carries the ones that go on its art
+    /// ([`Appearance::effects_on_art`]): with a 3D effect only on a fill or stroke, the group would
+    /// combine the flat pieces before their faces are built.
+    pub(crate) fn effects_on_pieces(&self) -> Vec<crate::Effect> {
+        if three_d(&self.appearance.effects) { self.effects_as_group() } else { self.appearance.effects_on_art() }
+    }
+
+    /// Give this group of flat pieces the effects of `from`, the object they are pieces of
+    /// ([`Self::effects_on_pieces`]), marked so that a Pathfinder effect among them combines only
+    /// faces ([`crate::NodeExtras::object_pieces`]).
+    pub(crate) fn take_effects_on_pieces(&mut self, from: &Node) {
+        self.appearance.effects.clear();
+        self.add_effects_on_pieces(from);
+    }
+
+    /// [`Self::take_effects_on_pieces`] after the effects that this group has already.
+    pub(crate) fn add_effects_on_pieces(&mut self, from: &Node) {
+        let effects = from.effects_on_pieces();
+        if !effects.iter().all(crate::Effect::goes_on_art) {
+            self.extras_mut().object_pieces = true;
+        }
+        self.appearance.effects.extend(effects);
+    }
+
+    /// Does this group hold the flat pieces of one object, with a visible 3D effect still to build
+    /// faces from them ([`crate::NodeExtras::object_pieces`])?
+    pub fn awaits_faces(&self) -> bool {
+        self.extras().object_pieces && three_d(&self.appearance.effects)
+    }
+
+    /// Would a visible Pathfinder effect on this object combine anything? On a group or layer that
+    /// is no clip group it combines the members. A clip group gives it faces to combine only with a
+    /// visible 3D effect of its own, and any other object when it has 3D faces ([`Node::has_faces`]).
+    pub(crate) fn runs_pathfinder(&self) -> bool {
+        match self.kind {
+            NodeKind::Group { clip: false, .. } | NodeKind::Layer { .. } => true,
+            NodeKind::Group { clip: true, .. } => three_d(&self.appearance.effects),
+            _ => self.has_faces(),
+        }
+    }
+
+    /// Does a visible 3D effect build faces from this object, which is no group or layer? That is
+    /// one on a path, a compound path or type, or on a visible fill or stroke of it, and one on a
+    /// blend, an envelope or a repeat itself. Other objects have no faces. Those of a symbol
+    /// instance are not counted: its Pathfinder effects do nothing, on its 3D art either
+    /// ([`crate::symbol_overrides::drop_instance_pathfinder`]).
+    fn has_faces(&self) -> bool {
+        let on_object = three_d(&self.appearance.effects);
+        match self.kind {
+            NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. } | NodeKind::Text(_) => {
+                on_object || self.appearance.items.iter().any(|i| i.visible() && three_d(i.effects()))
+            }
+            NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) => on_object,
+            _ => false,
+        }
     }
 
     pub fn group(id: NodeId, children: Vec<Arc<Node>>) -> Self {
@@ -305,6 +394,45 @@ impl Node {
         }
     }
 
+    /// How many anchors this object itself stores, without those of its members, Intertwine areas and
+    /// opacity mask: a path's with its uncut outline, the frame or path of type with the outlines it
+    /// wraps around, a blend's spine, the outline or points of an envelope, the points of a gradient
+    /// mesh, and the reshaped outline a Repeater keeps of its boundary.
+    pub(crate) fn own_anchors(&self) -> usize {
+        use crate::live::EnvelopeKind;
+
+        match &self.kind {
+            NodeKind::Path { path, live, .. } => {
+                let uncut = match live.as_deref() {
+                    Some(LiveShape::Path { base, .. }) => base.anchor_count(),
+                    _ => 0,
+                };
+                path.anchor_count().saturating_add(uncut)
+            }
+            NodeKind::Text(t) => {
+                let own = match &t.kind {
+                    crate::TextKind::Point => 0,
+                    crate::TextKind::Area { frame: path } | crate::TextKind::OnPath { path, .. } => path.anchor_count(),
+                };
+                t.wrap.iter().map(|w| w.path.anchor_count()).fold(own, usize::saturating_add)
+            }
+            NodeKind::Blend { spec, .. } => spec.spine.as_ref().map_or(0, |p| p.anchor_count()),
+            NodeKind::Mesh(m) => m.points.len(),
+            NodeKind::Envelope { kind, .. } => match &**kind {
+                EnvelopeKind::Mesh { points, handles, .. } => points.len().saturating_add(handles.len()),
+                EnvelopeKind::TopObject { path, .. } => path.anchor_count(),
+                EnvelopeKind::Warp { .. } => 0,
+            },
+            NodeKind::Repeat(r) => match &r.kind {
+                crate::RepeatKind::Repeater(g) => {
+                    g.boundary_distortion.as_ref().and_then(|d| d.outline.as_ref()).map_or(0, |(path, _)| path.anchor_count())
+                }
+                _ => 0,
+            },
+            _ => 0,
+        }
+    }
+
     /// The path whose anchors the anchor tools edit, in document space: a path's, or the path of
     /// type on a path outside perspective (Add, Delete and Anchor Point tools, Pen + Alt).
     pub fn anchor_path(&self) -> Option<std::borrow::Cow<'_, PathData>> {
@@ -362,11 +490,14 @@ pub(crate) fn presized_bezpath<'a>(paths: impl Iterator<Item = &'a PathData> + C
 impl Node {
     /// How far the letters of the area type and type on a path in this object, at any depth, can
     /// stand from their frames and paths ([`crate::TextObject::letters_past_bounds`]), stretched as
-    /// the cells of the Repeaters in it place them. Type in perspective is left out, as
-    /// [`Self::reach_bounds`] measures it by its frame or path.
+    /// the cells of the Repeaters in it place them. With `symbols` the letters in the art of the
+    /// symbols its instances show count too, stretched as the instances place it. Type and symbols in
+    /// perspective are left out, as [`Self::reach_bounds`] measures them by their frame, path or art
+    /// box.
     pub(crate) fn letters_past_bounds(&self, symbols: Option<&SymbolBoxes>) -> f64 {
         match &self.kind {
             NodeKind::Text(t) if self.projection().is_none() => t.letters_past_bounds(),
+            NodeKind::SymbolInstance { .. } => symbols.map_or(0.0, |s| s.instance_letters_past(self)),
             NodeKind::Repeat(r) => {
                 let past: Vec<f64> = r.repeated().iter().map(|n| n.letters_past_bounds(symbols)).collect();
                 let most = past.iter().copied().fold(0.0, f64::max);
@@ -409,7 +540,10 @@ impl Node {
     /// instance whose art holds a clipping path with live geometry effects also takes in the region
     /// they give it ([`crate::hit::set_clip_region`]): moved with the instance when it only moves its
     /// art, otherwise placed by it and grown by as far as the region reaches past the art, times √2
-    /// and the larger of 1 and the Frobenius norm of the transform's linear part.
+    /// and the larger of 1 and the Frobenius norm of the transform's linear part. An instance whose
+    /// art holds area type or type on a path with letters that stand out of the frame or away from the
+    /// path ([`crate::TextObject::letters_box`]) grows by as far as they can stand from it, times the
+    /// most the instance stretches its art ([`SymbolBoxes::placed_stretch`]).
     pub fn reach_bounds_with(&self, symbols: &SymbolBoxes) -> Option<Rect> {
         symbols.quickly(|| self.reach(Some(symbols)))
     }
@@ -452,13 +586,16 @@ impl Node {
             }
             // The live geometry effects of the clipping paths in the art can draw it past its box,
             // and the box takes in each shape the art paints with the geometry effects of the
-            // instance's own fill or stroke.
+            // instance's own fill or stroke. The visual box holds the frames and paths of the type in
+            // the art, and the letters can stand out of them.
             NodeKind::SymbolInstance { symbol, xf } => {
+                let letters = self.letters_past_bounds(symbols);
+                let drawn = self.visual(symbols).map(|b| b.inflate(letters, letters));
                 let Some((s, art, region)) = symbols.and_then(|s| {
                     let a = s.art(symbol)?;
                     Some((s, a, a.reshaped?))
                 }) else {
-                    return self.with_own_paint(self.visual(symbols), symbols);
+                    return self.with_own_paint(drawn, symbols);
                 };
                 let map = s.document().symbol_slice_map_of(symbol, art.frame, *xf);
                 let placed = if moves_only(*xf) && map.is_none() {
@@ -474,7 +611,7 @@ impl Node {
                     map.map_or_else(|| xf.transform_rect_bbox(all), |m| m.placement_bounds(all)).inflate(grow, grow)
                 };
                 let o = self.appearance.outset();
-                self.with_own_paint(craft_geom::union_opt(self.visual(symbols), self.projected(Some(placed)).map(|b| b.inflate(o, o))), symbols)
+                self.with_own_paint(craft_geom::union_opt(drawn, self.projected(Some(placed)).map(|b| b.inflate(o, o))), symbols)
             }
             // The letters can stand out of area type's frame or away from the path of type on a
             // path, with inline graphics among them whose strokes paint past their room. Type in
@@ -717,19 +854,20 @@ impl Node {
     /// ([`crate::NodeExtras::clip_intersect`]) the box of the region where its visible members
     /// overlap, measured when the engine has registered how ([`crate::hit::set_clip_region`]), else
     /// the box all of its visible members' boxes share. Symbol instances, guides and the hidden
-    /// members of a group add nothing. `None` when no object shapes the region or the members share
-    /// no box: the clipped art is then hidden.
+    /// members of a group add nothing, also in a blend, envelope, Repeat or Intertwine group, unless
+    /// it is too large to evaluate for its box. `None` when no object shapes the region or the
+    /// members share no box: the clipped art is then hidden.
     pub fn clip_box(&self, symbols: Option<&SymbolBoxes>) -> Option<Rect> {
         let measure = |n: &Node| n.geometric(symbols);
         match &self.kind {
             NodeKind::Group { children, clip: true } => return children.first()?.clip_box(symbols),
             NodeKind::Group { clip: false, .. } if self.extras().clip_intersect => {}
-            _ => return self.clip_shapes_box(&measure),
+            _ => return self.clip_geometric_box(&measure),
         }
         if let Some(measured) = crate::hit::overlap_clip_box(self) {
             return measured;
         }
-        let mut boxes = self.children()?.iter().filter(|c| c.visible).map(|c| c.clip_shapes_box(&measure));
+        let mut boxes = self.children()?.iter().filter(|c| c.visible).map(|c| c.clip_geometric_box(&measure));
         let first = boxes.next()??;
         boxes.try_fold(first, |acc, b| {
             let b = b?;
@@ -783,14 +921,22 @@ impl Node {
                 });
                 craft_geom::union_opt(b, spec.spine.as_ref().and_then(|s| s.bounds()).map(|r| r.inflate(o, o)))
             }
-            NodeKind::Envelope { content, .. } => {
+            NodeKind::Envelope { content, kind, frame, options, .. } => {
                 let o = crate::live::max_outset_enveloped(content, symbols);
-                self.geometric(symbols).map(|b| b.inflate(o, o))
+                let b = match symbols {
+                    Some(symbols) => crate::live::envelope_drawn_bounds(content, kind, **frame, *options, symbols),
+                    None => self.geometric(None),
+                };
+                b.map(|b| b.inflate(o, o))
             }
             NodeKind::Repeat(r) if symbols.is_some_and(SymbolBoxes::measures_exact_geometry) => r.bounds_in_frame(symbols?, Affine::IDENTITY, true),
             NodeKind::Repeat(r) => {
                 let o = crate::live::max_outset_turned(r.repeated(), symbols, r.turns_copies());
-                self.geometric(symbols).map(|b| b.inflate(o, o))
+                let b = match symbols {
+                    Some(symbols) => crate::live::geometric_with_drawn_envelopes(self, symbols),
+                    None => self.geometric(None),
+                };
+                b.map(|b| b.inflate(o, o))
             }
             NodeKind::Path { .. } | NodeKind::Compound { .. } => self.stroked_by(&self.appearance, symbols),
             NodeKind::SymbolInstance { symbol, xf } => {
@@ -1410,8 +1556,8 @@ impl Node {
     /// off a node that is not a plain group, [`crate::NodeExtras::clip_wrapper`] off one that is not
     /// a clip group, [`crate::NodeExtras::clip_paint_bounds`] off a node that has no matching direct clipping child,
     /// [`crate::NodeExtras::image_quad`] and [`crate::NodeExtras::embedded_profile`] off one that is
-    /// not an image, and [`crate::NodeExtras::art_stroke_scale`] off one that is
-    /// not a symbol instance. The native reader clears the same marks by kind, and also
+    /// not an image, [`crate::NodeExtras::instance_art`] off one that is not a group, and
+    /// [`crate::NodeExtras::art_stroke_scale`] off one that is not a symbol instance. The native reader clears the same marks by kind, and also
     /// checks an image's corners against its pixels. Call it after changing a node's kind in place.
     pub fn drop_marks_of_other_kinds(&mut self) {
         let plain_group = matches!(self.kind, NodeKind::Group { clip: false, .. });
@@ -1424,11 +1570,13 @@ impl Node {
             || (e.clip_wrapper && !clip_group)
             || (e.clip_paint_bounds.is_some() && !valid_clip_bounds)
             || (!image && (e.image_quad.is_some() || e.embedded_profile))
+            || (e.instance_art && !(plain_group || clip_group))
             || (!instance && e.art_stroke_scale.is_some());
         if stray {
             let mut e = self.extras_mut();
             e.clip_intersect &= plain_group;
             e.clip_wrapper &= clip_group;
+            e.instance_art &= plain_group || clip_group;
             if !valid_clip_bounds {
                 e.clip_paint_bounds = None;
             }
@@ -1556,8 +1704,7 @@ impl Node {
 
     /// The object's own transparency, as [`Self::shows_transparency_with`] counts it.
     fn own_transparency(&self, colorize: &dyn Fn(&Node) -> bool) -> bool {
-        use vectorcraft_color::Paint;
-        let see_through = |p: &Paint| matches!(p, Paint::Gradient(g) if g.gradient.stops.iter().any(|s| s.opacity < 1.0));
+        let see_through = crate::coverage::paint_shows_below;
         let effects = |fx: &[crate::Effect]| fx.iter().any(|e| e.visible);
         self.opacity < 1.0
             || self.type_path_shape().is_some_and(|shape| shape.shows_transparency_with(colorize))
