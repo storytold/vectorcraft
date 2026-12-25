@@ -433,7 +433,9 @@ impl Writer<'_> {
         let limited = self.left_out_since(mark.charges);
         let symbols_limited = self.symbols_left_out != mark.charges.symbols_left_out;
         let removed = self.patterns.truncate(mark.patterns);
-        // No definition written since `mark` stays: nothing it was charged is kept.
+        // No definition written since `mark` stays: nothing it was charged is kept. A tile's art
+        // defines no symbol here. Styles with pattern fills are written after [`Self::symbols`], which
+        // tried every symbol, and one that found no room then finds none now.
         self.definition_objects = mark.charges.kept_objects;
         self.definition_symbol_nodes = mark.charges.kept_symbol_nodes;
         self.definition_links = mark.charges.kept_links;
