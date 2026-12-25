@@ -1038,12 +1038,17 @@ thread_local! {
 /// Until it is dropped, [`members_as_drawn`] gives a compound shape as the one path it takes part in
 /// an operation as ([`compound_shape_operand`]), not as the art it draws. [`leaves`] and [`shape_art`]
 /// hold it for all the art they make, the inline graphics of type and the live objects in a symbol
-/// included.
+/// included. The art of an opacity mask is no operand ([`as_painted`]).
 struct OperandArt(bool);
 
 impl OperandArt {
     fn enter() -> Self {
         Self(OPERAND_ART.replace(true))
+    }
+
+    /// The other way round: until it is dropped, a compound shape is given as the art it draws.
+    fn leave() -> Self {
+        Self(OPERAND_ART.replace(false))
     }
 }
 
@@ -2175,6 +2180,35 @@ pub fn evaluate_container_rows(doc: Option<&Document>, n: &Node, keep: fn(&Appea
     evaluate_container_carrying(doc, n, keep).map(|(art, _)| art)
 }
 
+/// `solids`, the art that a 3D effect of an object builds, after the geometry effects listed after
+/// the 3D effect ([`evaluate_container`]). When each copy that a Transform effect makes of the solids
+/// carries the raster effects listed before that Transform effect ([`crate::copies_carry_raster`]),
+/// also the effects left to draw once around all the copies. With `None`, the object's own raster
+/// effects draw around the art and no copy carries them.
+pub fn finish_solids(doc: Option<&Document>, solids: Node) -> (Node, Option<Vec<Effect>>) {
+    let carried = crate::copies_carry_raster(&solids);
+    let art = evaluate_container(doc, &solids).unwrap_or(solids);
+    let around = carried.then(|| art.appearance.effects.clone());
+    (art, around)
+}
+
+/// Do the copies of the solids that `n`'s own 3D effect builds carry raster effects of `n`
+/// ([`finish_solids`])? They do when the 3D effect builds solids and the effects it leaves on them
+/// split at a Transform effect listed after it ([`crate::copies_carry_raster`]). This does not build
+/// the solids.
+pub fn solids_may_carry_raster(n: &Node) -> bool {
+    let effects = &n.appearance.effects;
+    // Checked first: this runs for every object measured or drawn.
+    if !effects.iter().any(|e| e.visible && crate::raster::follows(&e.id)) {
+        return false;
+    }
+    let at = |found: fn(&str) -> bool| effects.iter().position(|e| e.visible && found(&e.id));
+    // Revolve builds the solids of an object that also has another 3D effect.
+    let Some(index) = at(crate::is_revolve).or_else(|| at(crate::is_three_d)) else { return false };
+    crate::geometry_makes_copies(effects.get(index..).unwrap_or_default())
+        && crate::copies_carry_raster(&crate::solids::built_group(n, index, vec![]))
+}
+
 /// [`evaluate_container_rows`], and the Transform effects of `n` left out of the art
 /// ([`crate::Carry::hide_skipped`]).
 fn evaluate_container_carrying(doc: Option<&Document>, n: &Node, keep: fn(&AppearanceItem) -> bool) -> Option<(Node, crate::Carry)> {
@@ -2790,8 +2824,10 @@ pub(crate) fn in_region<T>(region: bool, f: impl FnOnce() -> T) -> T {
 }
 
 /// Run `f` for painted art, such as that of an opacity mask, also inside a clipping path that an export
-/// bakes ([`crate::bake::with_clipping_path`]) or that other art is made for ([`in_region`]).
+/// bakes ([`crate::bake::with_clipping_path`]) or that other art is made for ([`in_region`]). A compound
+/// shape in it draws its art, also while the art of an operand is made ([`OperandArt`]).
 pub(crate) fn as_painted<T>(f: impl FnOnce() -> T) -> T {
+    let _operand = OperandArt::leave();
     in_region(false, || crate::bake::with_clipping_path(false, f))
 }
 

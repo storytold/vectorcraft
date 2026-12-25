@@ -566,6 +566,34 @@ fn each_copys_shadow_on_a_group_flattens_under_that_copy() {
     assert_eq!(seen.len(), count, "each object has an id of its own");
 }
 
+/// The shadow at half opacity of a path or a group with a 3D effect is as dark in the PDF, drawn
+/// again, as on the canvas, under the square (20..60) and under the copy that a Transform effect
+/// listed after the shadow makes 80 pt down: each has one shadow, 70 pt to its right.
+#[test]
+fn the_shadow_of_a_copied_solid_is_written_to_pdf_once() {
+    let effect = |id: &str, params: serde_json::Value| Effect { id: id.into(), params, visible: true };
+    for grouped in [false, true] {
+        let mut d = Document::new(200.0, 200.0);
+        let square = rect(&mut d, Rect::new(20.0, 30.0, 60.0, 70.0), Color::rgb(1.0, 0.0, 0.0));
+        let mut n = if grouped { Node::group(d.alloc_id(), vec![Arc::new(square)]) } else { square };
+        n.appearance.effects = vec![
+            effect("threeD.extrude", json!({"depth": 10, "rotationX": 0, "rotationY": 0, "rotationZ": 0})),
+            effect("stylize.dropShadow", json!({"x": 70, "y": 0, "blur": 0, "opacity": 50, "mode": "normal", "color": "#000000"})),
+            effect("distort.transform", json!({"moveV": 80, "copies": 1})),
+        ];
+        add(&mut d, n);
+        let written = crate::cmd::rasterfx::export_pdf_with_report(&d, &Default::default()).unwrap();
+        for (what, img) in [("the canvas", render(&d)), ("the PDF", render(&vectorcraft_pdf::import(&written.bytes).unwrap()))] {
+            for y in [50, 130] {
+                let gray = img.pixel(110, y);
+                assert!((116..=140).contains(&gray[0]), "grouped {grouped}, {what} at y {y}: {gray:?} is not one shadow");
+                let past = img.pixel(180, y);
+                assert!(past[0] > 250, "grouped {grouped}, {what} at y {y}: {past:?} past the shadow");
+            }
+        }
+    }
+}
+
 #[test]
 fn pdf_resolution_cap_warns_once_for_original_object_when_appearance_items_split() {
     let mut d = Document::new(300.0, 300.0);

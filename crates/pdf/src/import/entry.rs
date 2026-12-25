@@ -64,6 +64,11 @@ pub(super) const GLYPHS_PARTED: &str =
 pub(super) const GROUP_TAKEN_APART: &str = "a see-through group that hides the art below it in a knockout group was taken apart: \
      its objects hide each other where they overlap";
 
+/// Warning: the limits of an import left no room for a copy of a soft mask on each of two objects that
+/// overlap.
+pub(super) const MASK_SHARED: &str = "the file draws too many objects through soft masks, or too long ones, to mask each one alone: \
+     some that overlap hide each other where they are see-through";
+
 /// [`MAX_OBJECTS`], lowered by tests that need an import past it.
 #[cfg(not(test))]
 pub(super) fn max_objects() -> usize {
@@ -498,6 +503,7 @@ fn read_opened(
     b.warnings = notes;
     b.line_outlines = opts.line_outlines;
     b.intent_cmyk = crate::import_image::output_intent_cmyk(pdf);
+    b.written_here = crate::file_info::written_here(original);
     b.colors.uncalibrated_rgb = opts.uncalibrated_rgb && picked.iter().filter_map(|&n| pages.get(n)).any(crate::pages::has_private_data);
     let cache = InterpreterCache::new();
     let mut x = 0.0;
@@ -775,11 +781,13 @@ fn read_opened(
 fn drop_page_fill(parts: &mut Vec<(Option<usize>, Vec<Arc<Node>>)>, page: Rect) {
     let layered = parts.iter().any(|(g, _)| g.is_some());
     let Some((None, art)) = parts.first_mut() else { return };
-    // Not a spot colour: a white ink is art. So is a shape whose line comes next, as its outline.
+    // Not a spot colour: a white ink is art. So is a shape whose line comes next, as its outline, and
+    // one that isolates its blending.
     let fill = art.first().is_some_and(|n| {
         layered
             && n.name.as_deref() != Some(STROKED_FILL)
             && n.blend == BlendMode::Normal
+            && !n.isolate
             && white_cover(n, page)
             && n.appearance.fill().is_some_and(|f| matches!(f.paint, Paint::Solid { swatch: None, .. }))
             && n.geometric_bounds().is_some_and(|b| contains(page.inflate(0.5, 0.5), b))
