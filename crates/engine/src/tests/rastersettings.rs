@@ -1239,3 +1239,117 @@ fn blending_that_changes_white_uses_a_process_image_without_changing_the_art() {
         assert!(off <= 3, "{mode:?}: fallback differs by {off}");
     }
 }
+
+/// A document of its own holding black 1 pt strokes under a brush whose 20 pt nib paints 10 pt past
+/// each path, and the object made of them: `what` is a path that a Transform effect moves, a clip
+/// group whose clipping path is brushed, a blend or a repeat.
+fn nib_art(what: &str) -> (Session, NodeId) {
+    use craft_geom::{Point, Rect, shapes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Effect, Node};
+    let mut d = Document::new(300.0, 300.0);
+    let mut lib = vectorcraft_brush::library(&d);
+    let Some(vectorcraft_brush::BrushKind::Calligraphic(c)) = lib.iter_mut().find(|b| b.name == "3 pt. Round").map(|b| &mut b.kind) else {
+        panic!("the 3 pt. Round brush")
+    };
+    c.size = 20.0;
+    vectorcraft_brush::store(&mut d, &lib);
+    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    look.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+    let layer = d.layers[0].id;
+    let mut add = |path, look: &Appearance| {
+        let id = d.alloc_id();
+        d.insert(Some(layer), 0, Node::path(id, path, look.clone())).unwrap();
+        id
+    };
+    let line = |x: f64| shapes::line(Point::new(x, 140.0), Point::new(x, 160.0));
+    let (ids, command, params) = match what {
+        "a moved path" => {
+            look.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 100}), visible: true });
+            (vec![add(line(100.0), &look)], None, json!({}))
+        }
+        "a clip group" => {
+            let fill = Appearance::basic(Paint::solid(Color::rgb(0.2, 0.4, 0.6)), Paint::None, 0.0);
+            let art = add(shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)), &fill);
+            let clip = add(shapes::rectangle(Rect::new(140.0, 140.0, 160.0, 160.0)), &look);
+            let (mut children, id) = (vec![], d.alloc_id());
+            for n in [clip, art] {
+                children.push(d.remove(n).unwrap());
+            }
+            if let Some(clip) = children.first_mut() {
+                std::sync::Arc::make_mut(clip).set_clipping_path(true);
+            }
+            d.insert(Some(layer), 0, Node::new(id, NodeKind::Group { children, clip: true })).unwrap();
+            (vec![id], None, json!({}))
+        }
+        "a blend" => (vec![add(line(100.0), &look), add(line(200.0), &look)], Some("object.blend.make"), json!({"steps": 1})),
+        "a repeat" => (vec![add(line(150.0), &look)], Some("object.repeat.radial"), json!({"instances": 4, "radius": 40})),
+        _ => panic!("{what}"),
+    };
+    let mut s = Session::new();
+    s.add_document(d, None);
+    s.execute("select.set", &json!({"ids": ids})).unwrap();
+    let n = match command {
+        Some(command) => id(&s.execute(command, &params).unwrap()),
+        None => ids[0],
+    };
+    (s, n)
+}
+
+/// The box of the pixels that the canvas paints at least half opaque, a pixel a point.
+fn painted_box(s: &Session) -> craft_geom::Rect {
+    let area = craft_geom::Rect::new(0.0, 0.0, 300.0, 300.0);
+    let r = vectorcraft_render::Renderer::new().render_region(&s.doc().unwrap().doc, area, 1.0, false);
+    let mut b: Option<craft_geom::Rect> = None;
+    for (i, p) in r.pixels.chunks(4).enumerate() {
+        if p[3] >= 128 {
+            let (x, y) = ((i % 300) as f64, (i / 300) as f64);
+            b = craft_geom::union_opt(b, Some(craft_geom::Rect::new(x, y, x + 1.0, y + 1.0)));
+        }
+    }
+    b.expect("painted pixels")
+}
+
+/// The farthest a side of `a` lies from the same side of `b`.
+fn apart(a: craft_geom::Rect, b: craft_geom::Rect) -> f64 {
+    [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().fold(0.0, |most: f64, d| most.max(d.abs()))
+}
+
+/// Object › Rasterize, Effect › Rasterize on the canvas and Expand Appearance make an image that
+/// holds the brush art of a path that a geometry effect moves, of a clipping path, and of the paths
+/// in a blend and in a repeat: each paints the area the art painted before.
+#[test]
+fn rasterize_holds_brush_art_of_moved_clipping_blended_and_repeated_paths() {
+    for what in ["a moved path", "a clip group", "a blend", "a repeat"] {
+        let (mut s, n) = nib_art(what);
+        let before = painted_box(&s);
+        assert!(before.width() > 18.0 && before.height() > 38.0, "{what}: the nib paints, {before:?}");
+        s.execute("object.rasterize", &json!({"ids": [n.0], "ppi": 72, "background": "transparent"})).unwrap();
+        let after = painted_box(&s);
+        assert!(apart(before, after) <= 2.0, "{what}, Object › Rasterize: {after:?}, {before:?} before");
+
+        let (mut s, n) = nib_art(what);
+        let params = json!({"useDocumentResolution": false, "resolution": 72, "background": "transparent"});
+        s.execute("effect.apply", &json!({"effect": "rasterize", "params": params, "ids": [n.0]})).unwrap();
+        let after = painted_box(&s);
+        assert!(apart(before, after) <= 2.0, "{what}, Effect › Rasterize: {after:?}, {before:?} before");
+        s.execute("effect.expandAppearance", &json!({"ids": [n.0]})).unwrap();
+        let after = painted_box(&s);
+        assert!(apart(before, after) <= 2.0, "{what}, Expand Appearance: {after:?}, {before:?} before");
+    }
+}
+
+/// The raster budget charges the Rasterize image of a hidden clip group with a brushed clipping
+/// path as many pixels as the image of the same group when it is shown.
+#[test]
+fn the_rasterize_image_of_hidden_brush_art_counts_its_whole_size() {
+    let (mut s, n) = nib_art("a clip group");
+    s.execute("effect.apply", &json!({"effect": "rasterize", "params": {"background": "transparent"}, "ids": [n.0]})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    let shown = d.node(n).cloned().unwrap();
+    let mut hidden = shown.clone();
+    hidden.visible = false;
+    let pixels = |n| crate::cmd::rasterfx::raster_pixels(d, n, false, true);
+    assert!(pixels(&shown) > 0);
+    assert_eq!(pixels(&hidden), pixels(&shown));
+}
