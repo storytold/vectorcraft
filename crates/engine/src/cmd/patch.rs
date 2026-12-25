@@ -297,15 +297,19 @@ fn apply(doc: &mut Document, ops: &mut Ops) -> Result<Vec<Option<u64>>> {
     for node in sent {
         doc.tidy_tags_of(node);
     }
-    // Images, patterns and symbols first, so the objects can use the new ones:
+    // Images, symbols and patterns first, so the objects can use the new ones. The symbols come before
+    // the patterns: a tile sized to its art measures type that can show a symbol inline.
     for image in &ops.images {
         doc.images.entry(image.content_key()).or_insert_with(|| image.clone());
     }
-    for PatternEntry { name, tile, art, options } in &ops.patterns {
-        super::patterncmds::set_pattern(doc, name, *tile, art.as_deref(), options).map_err(|e| bad(CMD, format!("patterns: {e}")))?;
-    }
     for (name, art) in &ops.symbols {
         super::brushsym::set_symbol(doc, name, art).map_err(|e| bad(CMD, format!("symbols: {e}")))?;
+    }
+    // A symbol sent before one that its type shows inline was laid out without that symbol's size.
+    let sized = (!ops.symbols.is_empty() && ops.patterns.iter().any(|p| p.art.is_some())).then(|| super::inline::symbols_sized(doc));
+    for PatternEntry { name, tile, art, options } in &ops.patterns {
+        let set = super::patterncmds::set_pattern(doc, name, *tile, art.as_deref(), options, sized.as_ref());
+        set.map_err(|e| bad(CMD, format!("patterns: {e}")))?;
     }
     doc.remove_many(&ops.remove).map_err(|e| bad(CMD, format!("remove: {e}")))?;
     // Before the inserts, so a container sent with its children keeps the new ones put in it.

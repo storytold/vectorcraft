@@ -6353,6 +6353,80 @@ fn a_symbol_a_loaded_look_or_text_style_brings_draws_its_graph_with_the_document
     }
 }
 
+/// A graph saved without the bounds of its art alone is placed by the box of all its art, labels
+/// included. Drawn again with the document's design as its symbol comes in from a file, it has the
+/// plot it has when its labels were laid out already, and the symbol is not added again. Block type
+/// beside the graph, sized with the inline graphic it shows, does not make it another symbol.
+#[test]
+fn a_files_symbol_with_an_older_graph_keeps_its_plot_and_is_added_once() {
+    fn forget_art_bounds(n: &mut vectorcraft_doc::Node) {
+        if let Some(g) = n.extras_if_any().and_then(|e| e.graph.as_deref_mut()) {
+            g.placed_art = None;
+        }
+        for c in n.children_mut().into_iter().flatten() {
+            forget_art_bounds(std::sync::Arc::make_mut(c));
+        }
+    }
+    let mut src = Session::new();
+    src.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    save_coin_design(&mut src);
+    let id = graph(&mut src, "column");
+    src.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    src.execute("graph.column", &json!({"design": "Coin"})).unwrap();
+    src.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let instance = src.execute("symbol.new", &json!({"name": "Chart"})).unwrap()["id"].clone();
+    src.execute("object.pattern.make", &json!({"name": "Charts", "edit": false, "ids": [instance]})).unwrap();
+    let r = src.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+    src.execute("paint.setFill", &json!({"swatch": "Charts", "ids": [r]})).unwrap();
+    let mut open = (*src.doc().unwrap().doc).clone();
+    for symbol in &mut open.symbols {
+        forget_art_bounds(std::sync::Arc::make_mut(&mut symbol.art));
+    }
+    let rect = |w: f64, h: f64| craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, w, h));
+    let style = CharStyle { font_family: "Source Sans 3".into(), size: 20.0, ..CharStyle::default() };
+    let mut block = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "block ", style.clone());
+    block.runs.push(vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new("Bar"), style));
+    block.kind = vectorcraft_doc::TextKind::Area { frame: rect(180.0, 150.0) };
+    block.dynamic_text = true;
+    let top = open.alloc_id();
+    let block = vectorcraft_doc::Node::new(open.alloc_id(), NodeKind::Text(Box::new(block)));
+    let chart = open.symbols.iter_mut().find(|x| x.name == "Chart").unwrap();
+    chart.art = std::sync::Arc::new(vectorcraft_doc::Node::group(top, vec![chart.art.clone(), std::sync::Arc::new(block)]));
+    let bar = vectorcraft_doc::Node::path(open.alloc_id(), rect(60.0, 10.0), vectorcraft_doc::Appearance::default_art());
+    open.symbols.push(vectorcraft_doc::Symbol { name: "Bar".into(), art: std::sync::Arc::new(bar), dynamic: false });
+    let read = vectorcraft_format::load(&vectorcraft_format::save_file(&open)).unwrap();
+    let look = open.node(NodeId(r)).unwrap().appearance.clone();
+
+    let plots = |source: &vectorcraft_doc::Document| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        save_design(&mut s, "Coin");
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        for _ in 0..2 {
+            crate::cmd::clipboard::resources::import_looks(source, d, &look, &serde_json::Map::new()).unwrap();
+            // As the end of an edit does.
+            d.resolve_inline_art_with(&mut crate::cmd::typecmd::refresh_bounds);
+        }
+        let charts: Vec<_> = d.symbols.iter().filter(|x| x.name.starts_with("Chart")).collect();
+        assert_eq!(charts.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(), ["Chart"]);
+        let mut sized = vec![];
+        charts[0].art.walk(&mut |m| {
+            if let NodeKind::Text(t) = &m.kind {
+                sized.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|i| i.bounds.is_some()));
+            }
+        });
+        assert_eq!(sized, [true], "the Block type shows the bar");
+        let mut plots = vec![];
+        charts[0].art.walk(&mut |m| plots.extend(m.extras().graph.as_deref().map(|g| g.rect)));
+        plots
+    };
+    let (laid, from_file) = (plots(&open), plots(&read));
+    assert_eq!((laid.len(), from_file.len()), (1, 1));
+    let (a, b) = (laid[0], from_file[0]);
+    let far = [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].into_iter().map(f64::abs).fold(0.0, f64::max);
+    assert!(far < 1e-6, "{a:?} {b:?}");
+}
+
 /// A pattern whose tile holds a graph drawn with another design of the same name is another
 /// library item, also when the item the library has holds no thumbnail to tell them apart.
 #[test]

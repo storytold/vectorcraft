@@ -193,8 +193,8 @@ fn follow_connectors_in(old: &Node, new: &mut Arc<Node>, ids: &std::collections:
 /// opacity-mask art included, are numbered by their place, and what names them by id follows
 /// ([`renumber`]), so art still differs when, say, another child is the path of an Objects on Path
 /// group. A link to an object outside `art` keeps the id it names. Blends take the matches they draw
-/// with. Two things files do not keep are left out: the measurements of type and the session state
-/// of an expanded mesh.
+/// with. Two things files do not keep are left out: the measurements of type, with the sizes its
+/// inline graphics take from their symbols, and the session state of an expanded mesh.
 pub fn comparable_art(art: &Node) -> Node {
     let mut art = art.clone();
     settle(&mut art);
@@ -213,6 +213,7 @@ fn settle(n: &mut Node) {
         t.cached_bounds = None;
         t.cached_baselines.clear();
         t.cached_ink = None;
+        t.runs.iter_mut().filter_map(|r| r.inline.as_mut()).for_each(|a| a.bounds = None);
     }
     if let Some(e) = n.extras_if_any() {
         e.mesh_ink_sources = None;
@@ -804,6 +805,9 @@ mod tests {
     fn comparable_art_leaves_out_what_files_do_not_keep() {
         let type_in_mask = |id: u64, measured: bool| {
             let mut t = crate::TextObject::point(craft_geom::Point::new(0.0, 10.0), "Hi", crate::CharStyle::default());
+            let mut mark = crate::InlineArt::new("Mark");
+            mark.bounds = measured.then_some(Rect::new(0.0, 0.0, 5.0, 5.0));
+            t.runs.push(crate::TextRun::inline(mark, crate::CharStyle::default()));
             if measured {
                 t.cached_bounds = Some(Rect::new(0.0, 0.0, 10.0, 10.0));
                 t.cached_baselines = vec![(craft_geom::Point::ZERO, craft_geom::Point::new(10.0, 0.0))];

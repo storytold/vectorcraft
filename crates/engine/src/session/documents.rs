@@ -1221,7 +1221,7 @@ fn text_trees_mut(doc: &mut Document) -> impl Iterator<Item = &mut Arc<Node>> {
 }
 
 /// Whether tree `n` (opacity mask art included) holds type that `pick` picks.
-fn has_text_where(n: &Node, pick: &mut dyn FnMut(&TextObject) -> bool) -> bool {
+pub(crate) fn has_text_where(n: &Node, pick: &mut dyn FnMut(&TextObject) -> bool) -> bool {
     matches!(&n.kind, NodeKind::Text(t) if pick(t))
         || n.extras().mask.as_deref().is_some_and(|m| has_text_where(&m.art, pick))
         || n.children().is_some_and(|ch| ch.iter().any(|c| has_text_where(c, pick)))
@@ -1229,11 +1229,14 @@ fn has_text_where(n: &Node, pick: &mut dyn FnMut(&TextObject) -> bool) -> bool {
 
 /// Run `act` on the type in tree `n` (opacity mask art included) that `pick` picks. Only the nodes
 /// on the way to such type are copied.
-fn each_text_where(n: &mut Arc<Node>, pick: &mut dyn FnMut(&TextObject) -> bool, act: &mut dyn FnMut(&mut TextObject)) {
-    if !has_text_where(n, pick) {
-        return;
+pub(crate) fn each_text_where(n: &mut Arc<Node>, pick: &mut dyn FnMut(&TextObject) -> bool, act: &mut dyn FnMut(&mut TextObject)) {
+    if has_text_where(n, pick) {
+        each_text_in(Arc::make_mut(n), pick, act);
     }
-    let n = Arc::make_mut(n);
+}
+
+/// [`each_text_where`] for a node that is already the caller's to change.
+pub(crate) fn each_text_in(n: &mut Node, pick: &mut dyn FnMut(&TextObject) -> bool, act: &mut dyn FnMut(&mut TextObject)) {
     if let NodeKind::Text(t) = &mut n.kind
         && pick(t)
     {
