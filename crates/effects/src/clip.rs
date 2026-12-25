@@ -515,7 +515,7 @@ fn transform_art_pieces(n: &Node) -> Option<Node> {
     for p in [part(true), part(false)].into_iter().flatten() {
         let art = if crate::has_transform_art(&p) { crate::reshape(None, &p, None)? } else { p };
         // The art keeps the other geometry effects of the fills and strokes live.
-        let art = clip_effects_applied(&art, true, || true).unwrap_or(art);
+        let art = clip_effects_applied(&art, true, || true, false, false, None).unwrap_or(art);
         children.push(std::sync::Arc::new(art));
     }
     let mut group = n.clone();

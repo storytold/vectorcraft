@@ -396,8 +396,10 @@ fn a_reference_point_stays_for_solids_and_images() {
         let want: Vec<PathData> = reshaped(std::slice::from_ref(&effect), Affine::IDENTITY).iter().map(|p| p.transformed(a)).collect();
         assert_same_paths(&reshaped(&followed, a), &want, &format!("members, {a:?}"));
 
-        let maps =
-            |e: &Effect, a: Affine| crate::stage_maps(&[fx(crate::RASTERIZE, json!({})), e.clone()], &[1], &file[1].transformed(a), 1).unwrap();
+        let maps = |e: &Effect, a: Affine| {
+            let made = |_: &[Effect]| (file[1].transformed(a), crate::geometry::Carry::default());
+            crate::stage_maps(&[fx(crate::RASTERIZE, json!({})), e.clone()], &[1], &made, 1).unwrap()
+        };
         assert_same(maps(&followed[0], a)[0], a * maps(&effect, Affine::IDENTITY)[0] * a.inverse(), &format!("image, {a:?}"));
     }
 }
