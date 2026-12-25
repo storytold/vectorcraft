@@ -688,6 +688,14 @@ fn exports_that_flatten_outline_the_type_of_linked_files_and_keep_the_link() {
     assert_eq!((tally(doc(&s)).placed, steps(&s)), (1, start), "the open document keeps its link");
 }
 
+/// An instance of a new symbol `name` that holds `art`, with an effect on its fill.
+fn instance_with_a_fill_effect(d: &mut Document, name: &str, art: Node) -> Node {
+    let mut n = instance(d, name, art);
+    *n.appearance = Appearance::basic(Paint::None, Paint::None, 0.0);
+    n.appearance.items[0].effects_mut().push(Effect { id: "path.offsetPath".into(), params: json!({"offset": 3}), visible: true });
+    n
+}
+
 /// Write a file at `src` with a symbol instance that has an effect on its fill and whose symbol
 /// holds the linked file `card`; with `beside`, large type too.
 fn poster_with_a_live_symbol(src: &str, card: &str, beside: bool) {
@@ -697,9 +705,7 @@ fn poster_with_a_live_symbol(src: &str, card: &str, beside: bool) {
         let layer = d.layers[0].id;
         let link = d.remove(link)?;
         let art = Node::group(d.alloc_id(), vec![link]);
-        let mut n = instance(d, "Card", art);
-        *n.appearance = Appearance::basic(Paint::None, Paint::None, 0.0);
-        n.appearance.items[0].effects_mut().push(Effect { id: "path.offsetPath".into(), params: json!({"offset": 3}), visible: true });
+        let n = instance_with_a_fill_effect(d, "Card", art);
         d.insert(Some(layer), usize::MAX, n)?;
         if beside {
             let n = letters(d);
@@ -792,6 +798,48 @@ fn an_eps_warns_about_strokes_left_with_type_in_a_symbol_of_a_linked_file() {
             let warns = !live_warnings(&mut s, "document.exportEps", &params).is_empty();
             assert_eq!(warns, art != "plain type" && text, "{art}, text to outlines: {text}");
         }
+    }
+}
+
+/// The strokes of type count too when that type is in an inline graphic, in a symbol instance that
+/// has an effect on its fill and holds a linked file of its own.
+#[test]
+fn an_eps_warns_about_stroked_type_in_a_live_symbol_of_an_inline_graphic() {
+    let _g = settings_lock();
+    let dir = Folder::new("flatten-live-inline-instance");
+    let [plain, card, src] = ["plain", "card", "poster"].map(|name| dir.file(&format!("{name}.vectorcraft")));
+    source(&plain, "flatten-live-inline-instance", |d| vec![filled(d, Rect::new(20.0, 20.0, 60.0, 60.0), solid(BLUE))]);
+    let mut file = session();
+    let link = place(&mut file, &plain);
+    file.edit("Put the link in an inline graphic", |d, _| {
+        let layer = d.layers[0].id;
+        let link = d.remove(link)?;
+        let mut stroked = letters(d);
+        if let NodeKind::Text(t) = &mut stroked.kind {
+            (t.runs[0].style.stroke, t.runs[0].style.stroke_width) = (solid(RED), 4.0);
+        }
+        let art = Node::group(d.alloc_id(), vec![link, Arc::new(stroked)]);
+        let live = instance_with_a_fill_effect(d, "Pin", art);
+        let mark = Node::group(d.alloc_id(), vec![Arc::new(live)]);
+        d.symbols.push(Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(mark) });
+        let mut n = letters(d);
+        if let NodeKind::Text(t) = &mut n.kind {
+            let style = t.runs[0].style.clone();
+            t.runs.push(TextRun::inline(InlineArt::new("Mark"), style));
+        }
+        d.insert(Some(layer), usize::MAX, n)?;
+        Ok(())
+    })
+    .unwrap();
+    save(&mut file, &card);
+    poster_with_a_live_symbol(&src, &card, false);
+    let mut s = session();
+    place(&mut s, &src);
+    for text in [false, true] {
+        let flattener = json!({"textToOutlines": text, "strokesToOutlines": true});
+        let params = json!({"previewFormat": "none", "thumbnails": false, "flattener": flattener});
+        let want: Vec<_> = crate::cmd::flatten::live_instance_warning(false, text).into_iter().collect();
+        assert_eq!(live_warnings(&mut s, "document.exportEps", &params), want, "text to outlines: {text}");
     }
 }
 

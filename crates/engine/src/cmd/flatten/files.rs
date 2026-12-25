@@ -248,7 +248,7 @@ impl Files {
                 h.text_strokes |= frame || paints_stroke(&n.appearance) || t.runs.iter().any(|r| r.style.has_stroke());
                 for inline in t.runs.iter().filter_map(|r| r.inline.as_ref()) {
                     let graphic = self.symbol_in(d, n, &inline.symbol, symbols);
-                    h.text_strokes |= graphic.any_strokes || graphic.text_strokes;
+                    h.text_strokes |= graphic.any_strokes || graphic.text_strokes || graphic.live_strokes_with_text;
                 }
                 return;
             }
