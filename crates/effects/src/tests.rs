@@ -344,8 +344,17 @@ fn new_warps_take_the_nets_version() {
 fn transform_copies_and_move() {
     let out = run("distort.transform", json!({"moveH": 20, "copies": 3}), &square());
     assert_eq!(out.subpaths.len(), 4);
-    let b = out.bounds().unwrap();
-    assert!(close(b.x1, 160.0, 1e-9));
+    // The square, then three copies, each 20 to the right of the one before.
+    for (k, copy) in out.subpaths.iter().enumerate() {
+        let want = square().transformed(Affine::translate((20.0 * k as f64, 0.0)));
+        assert_eq!(copy.closed, want.subpaths[0].closed, "copy {k}");
+        let (got, want) = (&copy.anchors, &want.subpaths[0].anchors);
+        assert_eq!(got.len(), want.len(), "copy {k}: {got:?}");
+        for (a, b) in got.iter().zip(want) {
+            let off = [(a.p, b.p), (a.h_in, b.h_in), (a.h_out, b.h_out)].map(|(got, want)| got.distance(want));
+            assert!(off.iter().all(|&d| d < 1e-9), "copy {k}: {a:?} is not {b:?}");
+        }
+    }
     let r = run("distort.transform", json!({"scaleH": 50, "scaleV": 50}), &square()).bounds().unwrap();
     assert!(close(r.width(), 50.0, 1e-9) && close(r.center().x, 50.0, 1e-9));
     let f = run("distort.transform", json!({"reflectX": true, "moveV": 5}), &square()).bounds().unwrap();
@@ -1917,6 +1926,30 @@ fn zigzag_ridge_count_and_amplitude() {
     assert_eq!(out.anchor_count(), 4 * 5);
     let b = out.bounds().unwrap();
     assert!(b.width() > 100.0 && b.width() <= 120.0 + 1e-6, "{b:?}");
+    // A ridge at each corner and four between, a fifth of the side apart, each 10 out and across the side from the
+    // one before. A ridge of the side points straight out, and one of a corner halfway between its two sides.
+    let corners: Vec<Point> = square().subpaths[0].anchors.iter().map(|a| a.p).collect();
+    let ridges: Vec<Point> = out.subpaths[0].anchors.iter().map(|a| a.p).collect();
+    // Square to a side, to the same hand of each.
+    let normal = |side: usize| {
+        let along = (corners[(side + 1) % 4] - corners[side % 4]).normalize();
+        craft_geom::Vec2::new(-along.y, along.x)
+    };
+    for side in 0..4 {
+        let (from, to) = (corners[side], corners[(side + 1) % 4]);
+        let along = (to - from).normalize();
+        // From the ridge of the first corner to the one of the next.
+        let off: Vec<_> = (0..=5).map(|j| ridges[(side * 5 + j) % ridges.len()] - from.lerp(to, j as f64 / 5.0)).collect();
+        assert!(off.iter().all(|v| close(v.hypot(), 10.0, 1e-3)), "side {side}: {off:?}");
+        assert!(off[1..5].iter().all(|v| close(v.dot(along), 0.0, 1e-3)), "side {side}: {off:?}");
+        // As far out of the side as out of the one it meets there, or as far in. The other diagonal of the corner goes
+        // out of one side and into the other.
+        for (corner, beside) in [(off[0], side + 3), (off[5], side + 1)] {
+            let (out_of_side, out_of_beside) = (corner.dot(normal(side)), corner.dot(normal(beside)));
+            assert!(close(out_of_side.abs(), 50f64.sqrt(), 1e-3) && close(out_of_side, out_of_beside, 1e-3), "side {side}: {corner:?} in {off:?}");
+        }
+        assert!(off.windows(2).all(|pair| pair[0].dot(pair[1]) < 0.0), "side {side}: {off:?}");
+    }
 }
 
 #[test]

@@ -293,8 +293,8 @@ fn read_one(x: &mut Ctx<'_, '_>, name: &str) -> Result<Rec, Error> {
         "RadialFillX" => radial_x(x, 0, GradNote::None),
         "NewRadialFill" => radial_x(x, 23, GradNote::None),
         "RadialFill" => radial(x),
-        "NewContourFill" => contour(x, x.version == 11),
-        "ContourFill" => contour(x, false),
+        "ContourFill" if x.version == 10 => contour(x, 2),
+        "NewContourFill" if x.version == 11 => contour(x, 14),
         "MultiColorList" => stops(x),
         "LensFill" => lens(x),
         "PatternFill" => {
@@ -999,23 +999,15 @@ fn radial(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
     Ok(Rec::Fill(FillRec::Radial { c1, c2, cx, cy, stops: 0, note: GradNote::None }))
 }
 
-fn contour(x: &mut Ctx<'_, '_>, mx_layout: bool) -> Result<Rec, Error> {
-    if x.version < 10 {
-        return unknown_record("NewContourFill");
-    }
+/// A contour gradient: two colors, the center, four words and the stop list, then `tail` bytes.
+fn contour(x: &mut Ctx<'_, '_>, tail: usize) -> Result<Rec, Error> {
     let c1 = x.c.id()?;
     let c2 = x.c.id()?;
     let cx = x.c.fixed()?;
     let cy = x.c.fixed()?;
     x.c.skip(8)?;
-    if !mx_layout {
-        x.c.skip(2)?;
-    }
     let stops = x.c.id()?;
-    x.c.skip(2)?;
-    let _ = x.c.fixed()?;
-    let _ = x.c.fixed()?;
-    x.c.skip(4)?;
+    x.c.skip(tail)?;
     Ok(Rec::Fill(FillRec::Radial { c1, c2, cx, cy, stops, note: GradNote::Contour }))
 }
 
@@ -1556,6 +1548,31 @@ mod tests {
     }
 
     #[test]
+    fn a_contour_gradient_leaves_the_next_record_aligned() {
+        for (name, version, tail) in [("ContourFill", 10, 2), ("NewContourFill", 11, 14)] {
+            for (first, c1) in [(&[0, 5][..], 5), (&[0xff, 0xff, 0xf0, 0x00], 0x1_0F00)] {
+                let mut bytes = first.to_vec();
+                bytes.extend_from_slice(&[0, 6]);
+                bytes.extend_from_slice(&[0, 0, 0x40, 0, 0, 0, 0xc0, 0]);
+                bytes.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 0]);
+                bytes.extend_from_slice(&[0, 9]);
+                bytes.extend(std::iter::repeat_n(0x5a, tail));
+                bytes.extend_from_slice(&[0, 0, 0, 7]);
+                let mut cursor = Cur::new(&bytes);
+                let mut ctx = Ctx { c: &mut cursor, version, limits: &Limits::default(), nodes: 0, arrow_nodes: 0, items: 0 };
+                match read_one(&mut ctx, name) {
+                    Ok(Rec::Fill(FillRec::Radial { c1: a, c2: 6, cx, cy, stops: 9, note: GradNote::Contour })) => {
+                        assert_eq!((a, cx, cy), (c1, 0.25, 0.75), "{name} {first:?}");
+                    }
+                    other => panic!("{name} {first:?}: {other:?}"),
+                }
+                assert!(matches!(read_one(&mut ctx, "AttributeHolder"), Ok(Rec::Holder { parent: 0, value: 7 })), "{name} {first:?}");
+                assert_eq!(cursor.remaining(), 0, "{name} {first:?}");
+            }
+        }
+    }
+
+    #[test]
     fn a_tint_with_an_extended_color_id_leaves_the_next_record_aligned() {
         for (version, tail) in [(8, 18), (9, 18), (10, 20), (11, 20)] {
             for base in [&[0, 5][..], &[0xff, 0xff, 0xf0, 0x00]] {
@@ -1691,7 +1708,9 @@ mod tests {
             ("PathTextLineInfo", 8, "text on a path"),
             ("TextEffs", 11, "text effects"),
             ("ContourFill", 9, "a contour gradient"),
+            ("ContourFill", 11, "a contour gradient"),
             ("NewContourFill", 9, "a contour gradient"),
+            ("NewContourFill", 10, "a contour gradient"),
             ("Other", 11, "a record whose size is not known"),
         ] {
             let bytes = [0; 128];

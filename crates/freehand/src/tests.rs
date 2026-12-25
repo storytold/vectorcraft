@@ -98,6 +98,39 @@ fn gradient_angle_and_centre_follow_the_group_transform() {
 }
 
 #[test]
+fn a_contour_gradient_opens_with_its_last_color_at_the_center() {
+    for version in [10, 11] {
+        let doc = read(&synth::contour_gradient(version), Limits::default()).unwrap_or_else(|e| panic!("v{version}: {e}"));
+        let mut items = Vec::new();
+        flat(&doc.layers[0].items, &mut items);
+        let radial: Vec<_> = items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Path(Path { fill: Fill::Radial { cx, cy, stops }, .. }) => Some((*cx, *cy, stops)),
+                _ => None,
+            })
+            .collect();
+        let [(cx, cy, stops)] = radial.as_slice() else { panic!("v{version}: expected one radial fill, got {}", radial.len()) };
+        assert!(near(*cx, 0.25) && near(*cy, 0.375), "v{version}: center {cx}, {cy}");
+        let [center, outline] = stops.as_slice() else { panic!("v{version}: expected two stops, got {}", stops.len()) };
+        assert!(near(center.offset, 0.0) && near(center.color.b, 1.0) && near(center.color.r, 0.0), "v{version}: {center:?}");
+        assert!(near(outline.offset, 1.0) && near(outline.color.r, 1.0) && near(outline.color.b, 0.0), "v{version}: {outline:?}");
+        assert!(doc.warnings.iter().any(|w| w.contains("contour gradients were drawn as radial gradients")), "v{version}: {:?}", doc.warnings);
+    }
+}
+
+#[test]
+fn a_contour_gradient_in_freehand_8_and_9_is_refused_by_name() {
+    for version in [8, 9] {
+        assert_eq!(
+            message(&synth::contour_gradient(version)),
+            "the FreeHand file has a contour gradient, which cannot be read from this FreeHand version",
+            "v{version}"
+        );
+    }
+}
+
+#[test]
 fn linear_gradient_is_normal_to_the_transformed_bands() {
     // The local square is 10 by 10. Its origin maps to (80, 95) on the y-down page.
     for (matrix, input, degrees, from, to) in [

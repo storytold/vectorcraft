@@ -177,6 +177,8 @@
 //!   ([`command_reads`]).
 //! - `session-fonts`: a test about composite fonts that lays out type of two sessions without
 //!   lending the fonts of each document ([`session_fonts`]).
+//! - `bare-refusal`: a loop over commands that checks the refusal of a bad parameter without the
+//!   parameters that the commands need ([`bare_refusal`]).
 //! - `set-compare`: an `assert_eq!` of a list collected into a set with another set the test builds,
 //!   which passes when an item is there twice ([`set_compare`]).
 //! - `silent-font-skip`: a test that returns when a font is missing without printing or asserting
@@ -202,8 +204,12 @@
 //!   a texture ([`dropped_frame`]).
 //! - `held-wait`: a test waits for all of the background work while its own gate still holds a part of
 //!   it ([`held_wait`]).
+//! - `unheld-answer`: a test turns `hold_answers` off and then asserts that the comparison of a save is
+//!   still pending ([`unheld_answer`]).
 //! - `written-id`: an object looked up by an id the test wrote out, in a document that can give the id
 //!   to another object ([`written_id`]).
+//! - `last-by-name`: the last control of a name in an accessibility tree, which lists the controls in no
+//!   order ([`last_by_name`]).
 //! - `empty-maximum`: an upper bound on the maximum of a collection that can be empty, which the start
 //!   value of the maximum passes ([`empty_maximum`]).
 //! - `fill-presence`: a check that some path of a list is filled, whatever its shape
@@ -213,6 +219,10 @@
 //! - `unpainted-stroke`: an edit of the stroke of an object that has no stroke ([`unpainted_stroke`]).
 //! - `unpainted-bounds`: a list of the bounds of every path in some art, with the paths that draw
 //!   nothing ([`unpainted_bounds`]).
+//! - `thread-limit`: a test lowers a limit of its own thread, or reads a counter of it, around a call
+//!   that does its work on another thread ([`thread_limit`]).
+//! - `private-guides`: a test of a tool that checks the guides its snapping keeps, and not what the tool
+//!   draws ([`private_guides`]).
 //!
 //! Two rules read code that ships, for work that grows with the square of what a file holds:
 //! - `name-scan-in-loop`: a loop that searches a list by name and adds to the same list
@@ -247,6 +257,7 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+mod bare_refusal;
 mod cache_key;
 mod clock_step;
 mod color_presence;
@@ -269,6 +280,7 @@ mod font_scan;
 mod font_skip;
 mod font_version;
 mod held_wait;
+mod last_by_name;
 mod link_time;
 mod loops;
 mod memo;
@@ -280,6 +292,7 @@ mod paired_search;
 mod panel_dialog;
 mod parallel;
 mod path_word;
+mod private_guides;
 mod reach;
 mod render_origin;
 mod section_name;
@@ -288,8 +301,10 @@ mod set_compare;
 mod shared_process;
 mod shared_state;
 mod tag_count;
+mod thread_limit;
 mod timed_gate;
 mod unbounded_wait;
+mod unheld_answer;
 mod unpainted_bounds;
 mod unpainted_stroke;
 mod value_skip;
@@ -380,6 +395,7 @@ pub enum Rule {
     CacheKey,
     UnlistedParam,
     SessionFonts,
+    BareRefusal,
     SetCompare,
     SilentFontSkip,
     DialogBeforePanel,
@@ -393,18 +409,22 @@ pub enum Rule {
     MessageBorrow,
     DroppedFrame,
     HeldWait,
+    UnheldAnswer,
     WrittenId,
+    LastByName,
     EmptyMaximum,
     FillPresence,
     ColorPresence,
     UnpaintedStroke,
     UnpaintedBounds,
+    ThreadLimit,
+    PrivateGuides,
     NameScanInLoop,
     PairedSearch,
 }
 
 impl Rule {
-    pub const ALL: [Rule; 60] = [
+    pub const ALL: [Rule; 65] = [
         Rule::AllUnguarded,
         Rule::OnlyWeak,
         Rule::SelfCompare,
@@ -444,6 +464,7 @@ impl Rule {
         Rule::CacheKey,
         Rule::UnlistedParam,
         Rule::SessionFonts,
+        Rule::BareRefusal,
         Rule::SetCompare,
         Rule::SilentFontSkip,
         Rule::DialogBeforePanel,
@@ -457,12 +478,16 @@ impl Rule {
         Rule::MessageBorrow,
         Rule::DroppedFrame,
         Rule::HeldWait,
+        Rule::UnheldAnswer,
         Rule::WrittenId,
+        Rule::LastByName,
         Rule::EmptyMaximum,
         Rule::FillPresence,
         Rule::ColorPresence,
         Rule::UnpaintedStroke,
         Rule::UnpaintedBounds,
+        Rule::ThreadLimit,
+        Rule::PrivateGuides,
         Rule::NameScanInLoop,
         Rule::PairedSearch,
     ];
@@ -508,6 +533,7 @@ impl Rule {
             Rule::CacheKey => "cache-key",
             Rule::UnlistedParam => "unlisted-param",
             Rule::SessionFonts => "session-fonts",
+            Rule::BareRefusal => "bare-refusal",
             Rule::SetCompare => "set-compare",
             Rule::SilentFontSkip => "silent-font-skip",
             Rule::DialogBeforePanel => "dialog-before-panel",
@@ -521,12 +547,16 @@ impl Rule {
             Rule::MessageBorrow => "message-borrow",
             Rule::DroppedFrame => "dropped-frame",
             Rule::HeldWait => "held-wait",
+            Rule::UnheldAnswer => "unheld-answer",
             Rule::WrittenId => "written-id",
+            Rule::LastByName => "last-by-name",
             Rule::EmptyMaximum => "empty-maximum",
             Rule::FillPresence => "fill-presence",
             Rule::ColorPresence => "color-presence",
             Rule::UnpaintedStroke => "unpainted-stroke",
             Rule::UnpaintedBounds => "unpainted-bounds",
+            Rule::ThreadLimit => "thread-limit",
+            Rule::PrivateGuides => "private-guides",
             Rule::NameScanInLoop => "name-scan-in-loop",
             Rule::PairedSearch => "paired-search",
         }
@@ -613,6 +643,9 @@ impl Rule {
             Rule::SessionFonts => {
                 "hold `FontDb::global().lend_document_composite_fonts(&doc.composite_fonts)` while the type of a document is laid out: the font database keeps those of the session before"
             }
+            Rule::BareRefusal => {
+                "clone the parameters of the row and change only the one that has to be refused, or assert that the error names it: a missing parameter is refused too"
+            }
             Rule::SetCompare => "compare a sorted `Vec` on each side, or assert the length of the list too",
             Rule::SilentFontSkip => {
                 "use a bundled font and require it, or print `SKIPPED: …` before the return, after an assertion that `CRAFT_FONTS_REQUIRED` is not 1 when craft-fonts supplies the font"
@@ -644,8 +677,14 @@ impl Rule {
             Rule::HeldWait => {
                 "let the held work go on first, or wait only for the work that is not held (`font_downloads.join_list()`): the test's thread waits for a thread that waits for the test"
             }
+            Rule::UnheldAnswer => {
+                "set `hold_answers = true` before the save or the pick that starts the comparison, and take the answer with `wait_for_checks` after the assertion: the thread can answer first"
+            }
             Rule::WrittenId => {
                 "give the object an id other than 1, and call `d.fix_next_id()` after the last `insert`, or `d.raise_next_id(10_000)` on the new document, so that no other object gets its id"
+            }
+            Rule::LastByName => {
+                "look for the control among the nodes inside its dialog, or keep the controls of the name in a local and assert that `found.len()` is 1: the tree lists its nodes in the order of a hash map"
             }
             Rule::EmptyMaximum => {
                 "also assert the number of entries, or that there are some: the maximum of an empty collection is the start value of the `fold`"
@@ -661,6 +700,12 @@ impl Rule {
             }
             Rule::UnpaintedBounds => {
                 "take only the paths that draw, or assert that each path draws: `n.appearance.has_drawn_fill() || n.appearance.has_drawn_stroke()`; for the members of a compound path, look at the compound"
+            }
+            Rule::ThreadLimit => {
+                "call the function that does the work on the thread that asks, such as `crate::import::read` instead of `import_with_report`; or set the limit, or set and read the counter, inside the closure that the other thread runs"
+            }
+            Rule::PrivateGuides => {
+                "compare the labels and the lines that `overlays(&cx)` returns; it can take the place of `snap.guides()`, or stand next to it"
             }
             Rule::NameScanInLoop => {
                 "keep the names in a `HashSet` next to the list, or their places in a `HashMap`, filled before the loop: a file with many names makes the loop take the square of their number. If the list stays short, say what limits it in an allow comment"
@@ -720,8 +765,8 @@ impl Hit {
 
 /// What the rules need beyond the file: asserting helper names by crate, the variables CI sets, the
 /// `cfg` predicates each file's module inherits from the `mod` declarations above it, by module the
-/// titles of the collapsible sections with whether each starts open, and the parameters each command
-/// lists.
+/// titles of the collapsible sections with whether each starts open, the parameters each command
+/// lists, and by crate the limits of a thread with the functions that work on another one.
 #[derive(Default)]
 pub struct Ctx {
     pub helpers: HashMap<String, HashSet<String>>,
@@ -729,6 +774,7 @@ pub struct Ctx {
     pub module_cfgs: HashMap<String, Vec<String>>,
     pub sections: HashMap<String, HashMap<String, Option<bool>>>,
     pub params: HashMap<String, BTreeSet<String>>,
+    pub threads: thread_limit::Threads,
 }
 
 /// Whether a parent file's changed lines touch a `mod` declaration or `cfg` attribute that `gates`
@@ -819,7 +865,8 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         let overrides = with_root_routes(path_overrides(sources.iter().map(|(p, s)| (p.as_str(), s.as_str()))), &files);
         let module_cfgs = module_cfgs(&files, &read_work, &overrides);
         let params = command_params::listed(&sources);
-        let ctx = Ctx { helpers: asserting_helpers(&sources), ci_env, module_cfgs, sections: section_name::titles(&sources), params };
+        let (sections, threads) = (section_name::titles(&sources), thread_limit::threads(&sources));
+        let ctx = Ctx { helpers: asserting_helpers(&sources), ci_env, module_cfgs, sections, params, threads };
         let hits: Vec<Hit> = parallel::map(&sources, |(p, s)| lint_file(p, s, &ctx)).into_iter().flatten().collect();
         print!("{}", report(&hits, sources.len()));
         return Ok(());
@@ -858,7 +905,8 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     // A test of any crate can run a command, so the commands are read wherever the change is.
     let commands: Vec<String> = files.iter().filter(|p| command_specs::declares(p)).cloned().collect();
     let params = command_params::listed(&read_all(root, &commands)?);
-    let ctx = Ctx { helpers: asserting_helpers(&beside), ci_env, module_cfgs, sections: section_name::titles(&beside), params };
+    let (sections, threads) = (section_name::titles(&beside), thread_limit::threads(&beside));
+    let ctx = Ctx { helpers: asserting_helpers(&beside), ci_env, module_cfgs, sections, params, threads };
     // The gates the parent declarations gave at the base: a parent edit counts against a child's
     // test when it becomes newly off or moves from report-only to failing.
     let base_gates = module_gates(&gated, &read_base, &base_overrides);
@@ -3086,6 +3134,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(cache_key::hits(&file));
     hits.extend(command_params::hits(&file, &ctx.params));
     hits.extend(session_fonts::hits(&file));
+    hits.extend(bare_refusal::hits(&file));
     hits.extend(set_compare::hits(&file));
     hits.extend(font_skip::hits(&file));
     hits.extend(panel_dialog::hits(&file));
@@ -3099,12 +3148,16 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(message_borrow::hits(&file));
     hits.extend(dropped_frame::hits(&file));
     hits.extend(held_wait::hits(&file));
+    hits.extend(unheld_answer::hits(&file));
     hits.extend(written_id::hits(&file));
+    hits.extend(last_by_name::hits(&file));
     hits.extend(empty_maximum::hits(&file));
     hits.extend(fill_presence::hits(&file));
     hits.extend(color_presence::hits(&file));
     hits.extend(unpainted_stroke::hits(&file));
     hits.extend(unpainted_bounds::hits(&file));
+    hits.extend(thread_limit::hits(&file, &ctx.threads));
+    hits.extend(private_guides::hits(&file));
     hits.extend(name_scan::hits(&file, inherited_cfgs));
     hits.extend(paired_search::hits(&file, inherited_cfgs));
     let allows = allows(src, &file.m);

@@ -33,13 +33,15 @@ These are skipped or approximated. Each kind is named once in the warnings, with
 
 Files with text effects (`TextEffs`), and FreeHand 8 files with text on a path
 (`PathTextLineInfo`), are refused, because the size of those records is not confirmed.
-So are FreeHand 8 and 9 files with a contour gradient (`ContourFill`, `NewContourFill`).
+A contour gradient is read from a FreeHand 10 file as `ContourFill` (24 bytes) and from a version
+11 file as `NewContourFill` (36 bytes). A file with either record in another version is refused.
 Placed images are left out when the drawing only links to them, when they have no size, or when
 they are damaged or in a format VectorCraft does not read. A shape filled with such an image shows
 its own fill. Placed Flash movies (`SwfImport`) are left out. Tile fills are left unfilled. Pattern
 fills and pattern strokes become their solid colour. Procedure (custom) paints and PostScript
 paints become a solid colour. Lens fills become a flat colour (or nothing, for magnify and
-invert). Conic gradients become linear. Contour gradients become radial. Tapered gradients
+invert). Conic gradients become linear. Contour gradients become radial, with the
+color of the outline on the outside and the color of the middle at the center. Tapered gradients
 without a stop list become linear. A content fill (the `contents` paint, a drawing used as a
 fill) becomes a clip group: the shape clips that drawing, and a stroke on the shape is kept.
 When the referenced art is missing or empty, the shape stays and one warning is recorded. A
