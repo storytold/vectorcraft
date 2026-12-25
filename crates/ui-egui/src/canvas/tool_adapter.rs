@@ -1316,6 +1316,9 @@ pub fn dispatch(app: &mut VectorcraftApp, ev: &PointerEvent, view: ViewInfo) {
     if ev.kind == PointerKind::Down && crate::panels::image_trace::discard_stale_ignore_click(app) {
         return;
     }
+    if ev.kind == PointerKind::Down {
+        crate::panels::settle_corner_edit_before_press(app);
+    }
     // A press lent to a selection tool (Cmd/Ctrl held) does not use the tool of a held key.
     if ev.kind == PointerKind::Down && !app.session.press_lends_tool(ev, view) {
         crate::shortcuts::note_tool_use(app);

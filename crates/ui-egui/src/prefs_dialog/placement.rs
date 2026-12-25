@@ -51,6 +51,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "easeArcEnds",
                     "keepEllipseAnchorsLive",
                     "paintbrushClickDrawsDot",
+                    "cornerToolUsesLastRadius",
                 ],
             ),
             section(
