@@ -1,0 +1,1 @@
+Plug-in parameter dialogs save named presets, and the open Preset list renames and deletes a saved one, also when an update of the plug-in left it with values that can no longer be applied. In Flatten Transparency, Rename and Delete on a saved preset now change the saved flattener presets; before, they did nothing.

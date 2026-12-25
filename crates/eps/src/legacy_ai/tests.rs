@@ -647,6 +647,7 @@ fn a_rotated_image_keeps_its_place() {
         }
     });
     let back = found.unwrap();
+    // test-lint: allow all-unguarded an affine transform has 6 coefficients
     assert!(back.as_coeffs().iter().zip(xf.as_coeffs()).all(|(a, b)| (a - b).abs() < 1e-6), "{back:?}");
 }
 
@@ -704,14 +705,25 @@ fn picture(doc: &mut Document, r: Rect) -> Node {
 fn a_distorted_image_nested_as_deep_as_the_limit_is_written_as_its_nearest_placement() {
     let mut doc = Document::new(200.0, 100.0);
     let mut art = picture(&mut doc, Rect::new(10.0, 10.0, 90.0, 90.0));
+    let mut placed = art.clone();
     art.set_image_corners([(40.0, 10.0), (60.0, 10.0), (90.0, 90.0), (10.0, 90.0)].map(|(x, y)| craft_geom::Point::new(x, y))).unwrap();
-    for i in 0..8 {
-        let name = format!("S{i}");
-        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: name.clone(), art: Arc::new(art) });
-        art = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: name, xf: Affine::IDENTITY });
-    }
-    doc.insert(doc.default_layer(), usize::MAX, art).unwrap();
-    let out = write(&doc);
+    let near = vectorcraft_doc::image_quad::nearest_affine(&art).unwrap();
+    let NodeKind::Image(im) = &mut placed.kind else { panic!("an image") };
+    im.xf = near;
+    let nested = |mut art: Node| {
+        let mut doc = doc.clone();
+        for i in 0..8 {
+            let name = format!("S{i}");
+            doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: name.clone(), art: Arc::new(art) });
+            art = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: name, xf: Affine::IDENTITY });
+        }
+        doc.insert(doc.default_layer(), usize::MAX, art).unwrap();
+        doc
+    };
+    let o = LegacyAiOptions { title: "Sample".into(), created: Some(0), ..Default::default() };
+    let out = export_legacy_ai(&nested(art), &o).unwrap();
+    // The file draws the undistorted image at that placement, not the distorted one.
+    prints_as(&out.bytes, &nested(placed), &o);
     assert!(out.warnings.iter().any(|w| w == DEEP_DISTORTED), "{:?}", out.warnings);
     let text = String::from_utf8(out.bytes).unwrap();
     assert_eq!(text.lines().filter(|l| l.ends_with(" XI")).count(), 1, "the one image");
@@ -1337,6 +1349,7 @@ fn a_lab_fill_reads_back_as_the_same_color_in_a_wide_gamut_working_space() {
     };
     for (got, w, what) in [(got, lab.to_rgb(), "Lab fill"), (avg, average, "freeform gradient's average")] {
         let g = got.to_rgb();
+        // test-lint: allow all-unguarded g and w are [f32; 3]
         assert!(g.iter().zip(w).all(|(a, b)| (a - b).abs() < 2e-3), "{what} {got:?} shows as {g:?}, not {w:?}");
     }
 }
@@ -1601,6 +1614,101 @@ fn spot_colours_are_custom_colours() {
     let Paint::Solid { swatch, tint, .. } = n.appearance.fill_paint() else { panic!() };
     assert_eq!(swatch.as_deref(), Some("Spot Test"));
     assert!((tint - 0.5).abs() < 1e-6);
+}
+
+/// A spot color defined in RGB is an RGB custom color in an RGB document (`Xx` and `XX`, the stop
+/// color style 4 and `%%RGBCustomColor`), beside one defined in CMYK. The file opens with the
+/// swatch's RGB values, and its program paints a tint of them mixed toward white.
+#[test]
+fn a_spot_color_defined_in_rgb_is_written_in_rgb() {
+    let (ink, plate) = (Color::rgb(0.2, 0.4, 0.8), Color::cmyk(0.0, 0.5, 1.0, 0.0));
+    let mut doc = Document::new(200.0, 100.0);
+    for (name, color) in [("Ink", ink), ("Plate", plate)] {
+        doc.swatches.push(vectorcraft_color::Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: true });
+    }
+    let solid = |name: &str, color: Color, tint: f32| Paint::Solid { color: color.tinted(tint), swatch: Some(name.into()), tint };
+    let mut first = GradientStop::new(0.0, ink);
+    first.swatch = Some("Ink".into());
+    let blend = GradientPaint::new(Gradient::new(GradientKind::Linear, vec![first, GradientStop::new(1.0, Color::rgb(1.0, 1.0, 1.0))]));
+    let layer = doc.layers[0].id;
+    for (i, (fill, stroke)) in [
+        (solid("Ink", ink, 0.5), Paint::None),
+        (Paint::None, solid("Ink", ink, 1.0)),
+        (solid("Plate", plate, 1.0), Paint::None),
+        (Paint::Gradient(Box::new(blend)), Paint::None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let x = 10.0 + 45.0 * i as f64;
+        let n = shape(&mut doc, shapes::rectangle(Rect::new(x, 10.0, x + 30.0, 40.0)), fill, stroke);
+        doc.insert(Some(layer), usize::MAX, n).unwrap();
+    }
+    let out = write(&doc);
+    let text = String::from_utf8(out.bytes.clone()).unwrap();
+    for needle in [
+        "%%DocumentCustomColors: (Ink)\n%%+ (Plate)\n%%CMYKCustomColor: 0 0.5 1 0 (Plate)\n%%RGBCustomColor: 0.2 0.4 0.8 (Ink)\n",
+        "\n0.2 0.4 0.8 (Ink) 0.5 1 Xx\n",
+        "\n0.2 0.4 0.8 (Ink) 0 1 XX\n",
+        "\n0 0.5 1 0 (Plate) 0 x\n",
+    ] {
+        assert!(text.contains(needle), "missing {needle:?} in\n{text}");
+    }
+    // The stop has the ink's CMYK equivalent before its RGB values: ten values, then the style.
+    let stop = text.lines().find(|l| l.ends_with("%_Bs") && l.contains("(Ink)")).unwrap();
+    assert!(stop.ends_with(" 0.2 0.4 0.8 (Ink) 0 1 4 50 0 %_Bs"), "{stop}");
+    assert_eq!(stop.split_whitespace().count(), 14, "{stop}");
+
+    let read = crate::import(&out.bytes).unwrap().document;
+    assert_eq!(read.swatch("Ink").map(|s| (s.spot, s.paint.clone())), Some((true, Paint::solid(ink))));
+    assert_eq!(read.swatch("Plate").map(|s| (s.spot, s.paint.clone())), Some((true, Paint::solid(plate))));
+    let art = children(&read.layers[0]);
+    let Paint::Solid { color, swatch, tint } = art[0].appearance.fill_paint() else { panic!("{:?}", art[0].appearance) };
+    assert_eq!((color, swatch.as_deref(), tint), (ink.tinted(0.5), Some("Ink"), 0.5));
+    let Paint::Gradient(g) = art[3].appearance.fill_paint() else { panic!("{:?}", art[3].appearance) };
+    let stop = g.gradient.stops.first().unwrap();
+    assert_eq!((stop.color, stop.swatch.as_deref()), (ink, Some("Ink")));
+
+    // Run as its program, which has no swatches.
+    let page = crate::import_with(&out.bytes, false).unwrap().document;
+    let (mut fills, mut strokes) = (vec![], vec![]);
+    page.walk(|n| {
+        fills.extend(n.appearance.fill_paint().color());
+        strokes.extend(n.appearance.stroke_paint().color());
+    });
+    for (painted, want) in [(fills, [0.6, 0.7, 0.9]), (strokes, [0.2, 0.4, 0.8])] {
+        let near = |c: &Color| matches!(*c, Color::Rgb { r, g, b } if [r, g, b].iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-3));
+        assert!(painted.iter().any(near), "no {want:?} in {painted:?}");
+    }
+}
+
+/// A spot color is written in RGB only where a plain fill of its color is, in an RGB document: a
+/// Lab one while the document's spot colors use Lab values, with the fill's RGB values. It is a
+/// CMYK custom color when they use CMYK values, when it is gray, and in a CMYK document.
+#[test]
+fn a_spot_color_is_written_in_rgb_as_a_plain_fill_is() {
+    let lab = Color::lab(60.0, 20.0, -30.0);
+    let rgb = Color::rgb(0.2, 0.4, 0.8);
+    let written = |color: Color, mode: ColorMode, use_lab: bool| {
+        let mut doc = Document::new(100.0, 100.0);
+        (doc.color_mode, doc.spot_use_lab) = (mode, use_lab);
+        doc.swatches.push(vectorcraft_color::Swatch { name: "Ink".into(), paint: Paint::solid(color), global: true, spot: true });
+        let w = super::writer::Writer::new(&doc, Affine::IDENTITY, &LegacyAiOptions::default());
+        let encoding::Ink::Spot { full, .. } = w.ink(&Paint::Solid { color, swatch: Some("Ink".into()), tint: 1.0 }) else {
+            panic!("a spot color: {color:?}")
+        };
+        (full, w.ink(&Paint::solid(color)))
+    };
+    for color in [rgb, lab] {
+        let (full, plain) = written(color, ColorMode::Rgb, true);
+        let encoding::Ink::Rgb(cmyk, rgb) = plain else { panic!("{plain:?}") };
+        assert_eq!(full, encoding::SpotColor { cmyk, rgb: Some(rgb) });
+    }
+    for (color, mode, use_lab) in [(lab, ColorMode::Rgb, false), (Color::gray(0.5), ColorMode::Rgb, true), (rgb, ColorMode::Cmyk, true)] {
+        let (full, _) = written(color, mode, use_lab);
+        assert_eq!(full.rgb, None, "{color:?} in {mode:?}, Lab values {use_lab}");
+        assert!(full.cmyk.iter().any(|v| *v > 0.0), "{full:?}");
+    }
 }
 
 /// A document with a spot color swatch for each of `spots`, a square filled with each at half
@@ -2214,6 +2322,34 @@ fn type_is_written_as_text_objects() {
     // The area's frame in art space, painted with nothing.
     assert!(text.contains("20 120 m\n"), "{text}");
     assert!(!out.warnings.iter().any(|w| w == TYPE), "{:?}", out.warnings);
+}
+
+/// Type whose font isn't available is written under that font's name, not the name of the fallback
+/// font that draws it. A family name without ASCII letters takes the fallback font's name.
+#[test]
+fn type_in_an_unavailable_font_names_that_font() {
+    let drawn = vectorcraft_text::FontDb::global().face("Nonexistent Sans Probe", "Bold").expect("a fallback font").postscript_name();
+    for (family, name) in [("Nonexistent Sans Probe", "NonexistentSansProbe-Bold"), ("不在書体", drawn.as_str())] {
+        let mut doc = typed();
+        let id = texts(&doc)[0].0.id;
+        let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) else { panic!("type") };
+        (t.runs[0].style.font_family, t.runs[0].style.font_style) = (family.into(), "Bold".into());
+        let text = String::from_utf8(write(&doc).bytes).unwrap();
+        assert!(text.contains(&format!("\n/_{name} 18 ")), "{family}: {text}");
+        // The bundled fallback font is TrueType; the font that isn't available takes the file's encoding.
+        assert_eq!(text.contains(&format!("\n[/_{name}/{name} 0 0 1 TZ\n")), name != drawn, "{family}: {text}");
+    }
+}
+
+/// Accented Latin type in a font with a Chinese font's name that isn't installed is written in the
+/// file's encoding (`useDefault` 1), and reopens as the same characters, not as GBK.
+#[test]
+fn latin_type_in_an_unavailable_chinese_font_reopens_unchanged() {
+    let text = String::from_utf8(write(&typed_in("SimSun Unavailable Probe", "ÖÐÎÄ", |_| ())).bytes).unwrap();
+    assert!(text.contains("/_SimSunUnavailableProbe") && text.contains(" 0 0 1 TZ\n"), "{text}");
+    assert!(text.contains("(\\326\\320\\316\\304) Tx\n"), "{text}");
+    let back = crate::import(text.as_bytes()).unwrap().document;
+    assert_eq!(texts(&back).iter().map(|(_, t)| t.plain_text()).collect::<Vec<_>>(), ["ÖÐÎÄ"]);
 }
 
 /// A legacy `.ai` text object names a font, not a setting of its variation axes: type with
@@ -2959,6 +3095,201 @@ fn typed_in(family: &str, text: &str, change: impl FnOnce(&mut vectorcraft_doc::
     let n = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
     doc.insert(Some(layer), usize::MAX, n).unwrap();
     doc
+}
+
+/// The art of `doc` with its type written as outlines: the file from its setup on.
+fn outlined_art(doc: &Document) -> String {
+    let o = LegacyAiOptions { outline_text: true, created: Some(0), ..LegacyAiOptions::default() };
+    let text = String::from_utf8(export_legacy_ai(doc, &o).unwrap().bytes).unwrap();
+    text.split_once("%%BeginSetup\n").unwrap().1.to_string()
+}
+
+/// Type of two runs under a quarter turn that doubles its size, written as outlines, is written as
+/// a group of its glyphs' paths with the type's paints placed by the same transform: a pattern, a
+/// gradient fitted across both runs, a gradient placed in the type's space, and a dashed stroke.
+#[test]
+fn outlined_type_takes_its_paints_through_its_transform() {
+    let xf = Affine::new([0.0, 2.0, -2.0, 0.0, 120.0, 20.0]);
+    let own = Affine::translate((3.0, 1.0));
+    let striped = |xf: Affine| Paint::Pattern { pattern: "Stripes".into(), xf };
+    let placed = vectorcraft_color::GradientGeom { start: (0.0, -10.0).into(), end: (20.0, -10.0).into(), aspect: 1.0, focal: None };
+    for fill in [striped(own), white_to_navy(GradientKind::Linear, None), white_to_navy(GradientKind::Linear, Some(placed))] {
+        let mut st = style(20.0, fill.clone());
+        st.stroke = red();
+        st.stroke_width = 1.0;
+        st.stroke_dash = Some(vectorcraft_doc::Dash { pattern: vec![3.0, 2.0], offset: 1.0, align_corners: false });
+        let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "HH", st.clone());
+        t.runs.push(vectorcraft_doc::TextRun::new("E", vectorcraft_doc::CharStyle { overprint_fill: true, ..st.clone() }));
+        t.xf = xf;
+        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+
+        let mut doc = Document::new(200.0, 200.0);
+        let bar = shape(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 8.0)), red(), Paint::None);
+        let mut stripes = vectorcraft_doc::PatternDef::new("Stripes", vec![Arc::new(bar)]);
+        stripes.tile = Rect::new(0.0, 0.0, 8.0, 8.0);
+        doc.patterns.push(stripes);
+        let mut paths = doc.clone();
+
+        let paint = match &fill {
+            Paint::Gradient(g) => {
+                let geom = g.resolve(layout.bounds);
+                let geom = vectorcraft_color::GradientGeom { start: xf * geom.start, end: xf * geom.end, ..geom };
+                Paint::Gradient(Box::new(GradientPaint { geom: Some(geom), ..(**g).clone() }))
+            }
+            _ => striped(xf * own),
+        };
+        let mut stroke = vectorcraft_doc::StrokeLayer::new(red(), 2.0);
+        stroke.dash = Some(vectorcraft_doc::Dash { pattern: vec![6.0, 4.0], offset: 2.0, align_corners: false });
+        let glyphs = (0..2).map(|run| {
+            let mut bp = kurbo::BezPath::new();
+            for g in layout.glyphs.iter().filter(|g| g.run == run) {
+                bp.extend(g.outline.iter());
+            }
+            assert!(!bp.elements().is_empty(), "run {run} has ink");
+            let mut n = Node::path(vectorcraft_doc::NodeId(0), PathData::from_bezpath(&bp).transformed(xf), Appearance::default());
+            let fill = vectorcraft_doc::FillLayer { overprint: run == 1, ..vectorcraft_doc::FillLayer::new(paint.clone()) };
+            n.appearance =
+                Appearance { items: vec![AppearanceItem::Fill(fill), AppearanceItem::Stroke(stroke.clone())], ..Default::default() }.into();
+            Arc::new(n)
+        });
+        let group = Node::group(paths.alloc_id(), glyphs.collect());
+        let layer = paths.layers[0].id;
+        paths.insert(Some(layer), usize::MAX, group).unwrap();
+
+        let n = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), usize::MAX, n).unwrap();
+        assert_eq!(outlined_art(&doc), outlined_art(&paths), "{fill:?}");
+    }
+}
+
+/// A character stroke under a transform that widens the type three times is as thick as the canvas
+/// draws it in each direction: a filled path over the run's fill, or alone for a run without a fill.
+#[test]
+fn a_stretched_character_stroke_is_written_as_its_outline() {
+    let blue = Color::rgb(0.0, 0.0, 1.0);
+    let xf = Affine::translate((20.0, 60.0)) * Affine::scale_non_uniform(3.0, 1.0);
+    for fill in [red(), Paint::None] {
+        let mut st = style(20.0, fill.clone());
+        st.stroke = Paint::solid(blue);
+        st.stroke_width = 2.0;
+        let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "HH", st);
+        t.xf = xf;
+        let mut glyphs = kurbo::BezPath::new();
+        for g in &vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).glyphs {
+            glyphs.extend(g.outline.iter());
+        }
+        // Half the weight past the glyphs on every side in the type's space, then stretched.
+        let half = t.runs[0].style.stroke_width / 2.0;
+        let want = xf.transform_rect_bbox(PathData::from_bezpath(&glyphs).to_bezpath().bounding_box().inflate(half, half));
+
+        let mut doc = Document::new(200.0, 100.0);
+        let layer = doc.layers[0].id;
+        let n = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
+        doc.insert(Some(layer), usize::MAX, n).unwrap();
+        let out = export_legacy_ai(&doc, &LegacyAiOptions { outline_text: true, ..LegacyAiOptions::default() }).unwrap();
+        assert!(out.warnings.iter().any(|w| w == STROKES), "{:?}", out.warnings);
+
+        let back = crate::import(&out.bytes).unwrap().document;
+        let runs = children(&children(&back.layers[0])[0]);
+        let colors: Vec<_> = runs.iter().map(|n| n.appearance.fill_paint().color()).collect();
+        let expected: Vec<_> = fill.color().into_iter().chain([blue]).map(Some).collect();
+        assert_eq!(colors, expected);
+        assert!(runs.iter().all(|n| n.appearance.stroke_paint().is_none()), "no plain line");
+        let drawn = runs.last().unwrap().visual_bounds().unwrap();
+        for (got, want) in [(drawn.x0, want.x0), (drawn.y0, want.y0), (drawn.x1, want.x1), (drawn.y1, want.y1)] {
+            assert!((got - want).abs() < 0.05, "{drawn:?} {want}");
+        }
+    }
+}
+
+/// A character stroke whose outline fails under a transform that widens the type four times stays a
+/// stroke, its weight scaled by the transform's mean, with a warning. Its alignment would need an
+/// outline, so the file has it as a line centered on the path over the fill. A stroke that is
+/// outlined does not give that warning.
+#[test]
+fn a_character_stroke_too_complex_to_outline_stays_a_stroke() {
+    let doc = Document::new(100.0, 100.0);
+    let mut st = style(20.0, red());
+    st.stroke = Paint::solid(Color::BLACK);
+    st.stroke_width = 4.0;
+    st.stroke_align = vectorcraft_doc::StrokeAlign::Inside;
+    st.stroke_dash = Some(vectorcraft_doc::Dash { pattern: vec![20.0, 1_000_000.0], ..Default::default() });
+    let triangle: [craft_geom::Point; 3] = [(0.0, 0.0).into(), (100.0, 0.0).into(), (0.0, 100.0).into()];
+    // The triangle repeated on itself has too many overlapping edges to keep its stroke inside.
+    for (times, outlined) in [(1, true), (1024, false)] {
+        let path = PathData::single(craft_geom::SubPath::polyline(&triangle.repeat(times), true));
+        let bounds = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let mut w = Writer::new(&doc, Affine::IDENTITY, &LegacyAiOptions::default());
+        let xf = Affine::scale_non_uniform(4.0, 1.0);
+        let paths = w.run_paths(path.clone(), &st, bounds, xf);
+        assert_eq!(paths.len(), if outlined { 2 } else { 1 });
+        let stroke = paths[0].appearance.stroke().map(|s| (s.width, s.align));
+        assert_eq!(stroke, (!outlined).then_some((2.0 * st.stroke_width, vectorcraft_doc::StrokeAlign::Center)));
+
+        w.run_art(path, &st, bounds, xf);
+        assert_eq!(w.warnings, [if outlined { STROKES } else { TYPE_STROKES }]);
+        let painted = |op: &str| w.body.lines().filter(|l| *l == op).count();
+        assert_eq!(painted("b"), usize::from(!outlined), "one path, filled and stroked:\n{}", w.body);
+        assert_eq!(painted("f") > 0, outlined, "filled paths");
+    }
+}
+
+/// A character stroke whose dashes are too thin to outline in the type's space stays a stroke, with
+/// its dashes scaled by the transform's mean, instead of being left out. A gradient on it, which a
+/// line can't have, is written as the average of its colors, with the warning about transparency
+/// for a stop that isn't opaque, and a dash pattern longer than the format holds as a solid line.
+#[test]
+fn a_character_stroke_too_thin_to_outline_stays_a_stroke() {
+    let doc = Document::new(100.0, 100.0);
+    let faded = GradientStop { opacity: 0.5, ..GradientStop::new(1.0, Color::BLACK) };
+    let fade = Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.0, Color::BLACK), faded]);
+    let fade = Paint::Gradient(Box::new(GradientPaint::new(fade)));
+    let even = vec![1.0, 1.0];
+    let long = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+    for (paint, pattern, line, dashes, warnings) in [
+        (red(), even.clone(), red(), Some(vec![2.0, 2.0]), vec![TYPE_STROKES]),
+        (fade, even, Paint::solid(Color::BLACK), Some(vec![2.0, 2.0]), vec![TYPE_STROKES, TRANSPARENCY]),
+        (red(), long, red(), None, vec![TYPE_STROKES]),
+    ] {
+        let mut st = style(20.0, Paint::None);
+        st.stroke = paint;
+        st.stroke_width = 0.001;
+        st.stroke_dash = Some(vectorcraft_doc::Dash { pattern, ..Default::default() });
+        let bounds = Rect::new(0.0, 0.0, 1000.0, 100.0);
+        let xf = Affine::scale_non_uniform(4.0, 1.0);
+        let mut w = Writer::new(&doc, Affine::IDENTITY, &LegacyAiOptions::default());
+        let paths = w.run_paths(shapes::rectangle(bounds), &st, bounds, xf);
+        let [path] = paths.as_slice() else { panic!("{} paths", paths.len()) };
+        let stroke = path.appearance.stroke().unwrap();
+        assert_eq!(stroke.paint, line);
+        assert_eq!(stroke.width, 2.0 * st.stroke_width);
+        assert_eq!(stroke.dash.as_ref().map(|d| d.pattern.clone()), dashes);
+
+        w.run_art(shapes::rectangle(bounds), &st, bounds, xf);
+        assert_eq!(w.warnings, warnings);
+        assert_eq!(w.body.lines().filter(|l| *l == "s").count(), 1, "one stroked path:\n{}", w.body);
+    }
+}
+
+/// A character stroke whose dashes all miss the glyph is left out without a warning, as on the
+/// canvas: the 40 points around the square lie in the 42-point gap. The square stretched to a
+/// quarter of its height would be long enough for a dash of the evenly scaled pattern.
+#[test]
+fn a_character_stroke_whose_dashes_miss_the_glyph_is_left_out() {
+    let doc = Document::new(100.0, 100.0);
+    let bounds = Rect::new(0.0, 0.0, 10.0, 10.0);
+    let mut st = style(20.0, red());
+    st.stroke = Paint::solid(Color::BLACK);
+    st.stroke_width = 1.0;
+    // With no offset the first dash is on the square, and the stroke is outlined.
+    for (offset, drawn) in [(2.0, false), (0.0, true)] {
+        st.stroke_dash = Some(vectorcraft_doc::Dash { pattern: vec![1.0, 42.0], offset, align_corners: false });
+        let mut w = Writer::new(&doc, Affine::IDENTITY, &LegacyAiOptions::default());
+        w.run_art(shapes::rectangle(bounds), &st, bounds, Affine::scale_non_uniform(1.0, 0.25));
+        assert_eq!(w.warnings, if drawn { vec![STROKES] } else { vec![] }, "offset {offset}");
+        assert_eq!(w.body.lines().filter(|l| *l == "f").count(), if drawn { 2 } else { 1 }, "the filled paths:\n{}", w.body);
+    }
 }
 
 /// Horizontal Japanese type is written as text in its font's Japanese form (`name-83pv-RKSJ-H`,

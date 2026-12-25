@@ -152,7 +152,7 @@ pub struct CanvasCache {
     pub spelling: canvas::marks::SpellingMarks,
     /// The active document's visible text objects for (document uid, revision), which Show Hidden
     /// Characters and Auto Spell Check draw over. A pass that draws neither drops them
-    /// ([`canvas::marks::marks_of`]).
+    /// ([`canvas::marks::marks_in`]).
     pub text_nodes: canvas::marks::TextNodes,
     /// What live-effect plug-ins show besides geometry, for the frame shown
     /// ([`canvas::plugin_overlays`]).
@@ -183,6 +183,12 @@ pub struct CanvasCache {
     pub(crate) selection_document_uid: Option<u64>,
     /// The selection's outlines, anchors and dots the canvas drew last ([`canvas::selection::SelectionMarks`]).
     pub(crate) selection_marks: Option<canvas::selection::SelectionMarks>,
+    /// By document uid: what the panes of the documents other than the current one draw their marks from
+    /// ([`canvas::marks::PaneMemos`]).
+    pub(crate) pane_memos: HashMap<u64, canvas::marks::PaneMemos>,
+    /// By document uid and view number: what the windows other than the current one draw their marks from, for the part
+    /// of the document each shows ([`canvas::marks::WindowMemos`]).
+    pub(crate) window_memos: HashMap<(u64, u32), canvas::marks::WindowMemos>,
     /// [`VectorcraftApp::content_bounds_of`] for (document uid, revision), one entry for each open document.
     pub content_bounds: Vec<((u64, u64), Option<craft_geom::Rect>)>,
     /// Drawing snapshots corresponding to the values in `content_bounds`.
@@ -221,12 +227,24 @@ pub struct CanvasCache {
     /// Where the press of the gesture running on the canvas landed, in document points: a move carried out of the
     /// canvas drops its art there relative to the pointer (`canvas::drops`).
     pub grab: Option<Point>,
+    /// Art this gesture carried off the canvas has shown a copy, which Alt-Drag Keeps the Copy When Alt Is Released
+    /// First keeps: its drop on another view of its document copies with Alt up too (`canvas::drops`).
+    pub(crate) kept_copy: bool,
     /// The uid of the document a tab rest showed while art carried off the canvas waits over it: only its canvas takes
     /// the art, so a target closed or left by other means carries nothing (`canvas::drops`).
     pub carry_target: Option<u64>,
+    /// The window with the pane that would take the art carried off the canvas, the main window's frame it was held
+    /// over it in, and the cursor that says what a release there does (`canvas::drops`).
+    pub carry_cursor: Option<(egui::ViewportId, u64, craft::behavior::CursorIcon)>,
     /// The last drag the tool was sent and the screen point it was at: when the view scrolls under the held
     /// pointer, the drag goes on at that point in the scrolled view.
     pub last_drag: Option<(egui::Pos2, vectorcraft_tools::PointerEvent)>,
+    /// Where in the document the pointer came to rest during a press of a tool that works on while the button is held
+    /// (Twirl, Pucker, Bloat), the view it rests in, and for how long it has rested there, in seconds.
+    pub brush_rest: Option<(Point, canvas::ViewKey, f64)>,
+    /// The press the tool works on is the one the canvas gave it, not one a control request (`ui.pointer`) sent while
+    /// the button was down: only the canvas's own press gets the time the button is held.
+    pub brush_press: bool,
     /// Escape cancelled the tool's press while the button is still down: its release still sends the tool its Up,
     /// which gives back a selection tool Cmd lent.
     pub escaped_press: bool,

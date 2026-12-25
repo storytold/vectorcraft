@@ -22,7 +22,7 @@ use std::collections::HashMap;
 
 use vectorcraft_doc::text::NumberStyle;
 
-use super::{Archive, El, Reader, attr, font_name, local, parse, part, reason, relationship};
+use super::{Archive, El, Reader, attr, font_name, local, parse, part, pictures, reason, relationship};
 
 /// The names and the numbering of footnotes or endnotes.
 struct Kind {
@@ -194,15 +194,20 @@ fn id(n: &El) -> Option<i64> {
 impl<'a> Reader<'a> {
     /// The kinds of notes that `body`, the main text, refers to where it is read: not in hidden or
     /// deleted text or in a field's instructions, for example. The text is read for this in a reader of
-    /// its own with these styles, which tell the hidden text. Pictures aren't read there, so a reference
-    /// in the form of a drawing that is shown when its picture can't be counts too.
+    /// its own with these styles, which tell the hidden text, and with these fonts, so that it has no
+    /// more runs of one formatting than the text placed. Pictures are read there only when they can
+    /// decide which form of a drawing is placed, and so which text boxes are.
     pub(super) fn refers(&self, body: &'a El) -> Referred {
         let held = KINDS.map(|kind| body.descendants().any(|n| local(n) == Some(kind.reference)));
         if held == Referred::default() {
             return held;
         }
         let mut text = Reader {
+            theme: self.theme.clone(),
+            fonts: self.fonts.clone(),
+            font_numbers: self.font_numbers.clone(),
             styles: self.styles.clone(),
+            pictures: if pictures::decide_text_boxes(body) { self.pictures.unread() } else { pictures::Drawings::default() },
             default_run: self.default_run,
             default_style: self.default_style.clone(),
             default_char_style: self.default_char_style.clone(),
@@ -210,8 +215,7 @@ impl<'a> Reader<'a> {
         };
         text.block(body, 0);
         text.text_boxes();
-        // That reader can come to a limit first, since it has no fonts and no pictures: what it read of
-        // the text doesn't tell then.
+        // What is read up to a limit doesn't tell what is after it.
         if text.full {
             return held;
         }
@@ -256,7 +260,7 @@ impl<'a> Reader<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{MAX_BOXES, MAX_FILES, MAX_PARAGRAPHS, MAX_PART, W, child, import, import_within, pictures};
+    use super::super::{MAX_BOXES, MAX_FILES, MAX_PARAGRAPHS, MAX_PART, MAX_RUNS, W, child, import, import_within};
     use super::*;
     use crate::cmd::fileio::zip;
     use crate::tests_links::png;
@@ -415,6 +419,74 @@ mod tests {
         };
         assert_eq!(referred(1), [true, false]);
         assert_eq!(referred(MAX_BOXES + 1), [true, false]);
+    }
+
+    /// Reading the text for its references tells its fonts apart as placing it does: runs that name one
+    /// font in a style and in their own formatting are one run, and don't come to the limit on runs.
+    #[test]
+    fn reading_the_text_for_references_takes_the_fonts_of_its_styles() {
+        let fonts = |name: &str| format!(r#"<w:rPr><w:rFonts w:ascii="{name}"/></w:rPr>"#);
+        let style = |id: &str| format!(r#"<w:style w:type="character" w:styleId="{id}">{}</w:style>"#, fonts(id));
+        let styles = format!(r#"<w:styles xmlns:w="{}">{}{}</w:styles>"#, W[0], style("First"), style("Second"));
+        let mut reader = Reader::default();
+        reader.styles(&parse(&styles, "word/styles.xml", "test").unwrap());
+        let referred = |own: &str| {
+            let pair = format!(r#"<w:r><w:rPr><w:rStyle w:val="Second"/></w:rPr><w:t>a</w:t></w:r><w:r>{}<w:t>a</w:t></w:r>"#, fonts(own))
+                .repeat(MAX_RUNS / 2);
+            let hidden = r#"<w:r><w:rPr><w:vanish/></w:rPr><w:footnoteReference w:id="1"/></w:r>"#;
+            let main = format!(r#"<w:document xmlns:w="{}"><w:body><w:p>{pair}<w:r><w:t>b</w:t></w:r>{hidden}</w:p></w:body></w:document>"#, W[0]);
+            reader.refers(child(&parse(&main, "part", "test").unwrap(), "body").unwrap())
+        };
+        assert_eq!(referred("Second"), [false, false]);
+        assert_eq!(referred("Third"), [true, false], "the limit on runs");
+    }
+
+    /// A reference in a form of a drawing counts when that form is placed: when the picture of the form
+    /// before it can't be read.
+    #[test]
+    fn references_in_a_form_that_a_picture_takes_the_place_of_do_not_count() {
+        let ns = |kind: &str| format!("http://schemas.openxmlformats.org/drawingml/2006/{kind}");
+        let picture = r#"<w:drawing><wp:inline><a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="a"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing>"#;
+        let boxed = r#"<w:pict><w:txbxContent><w:p><w:r><w:footnoteReference w:id="1"/></w:r></w:p></w:txbxContent></w:pict>"#;
+        let forms = |first: &str, second: &str| {
+            format!("<mc:AlternateContent><mc:Choice>{first}</mc:Choice><mc:Fallback>{second}</mc:Fallback></mc:AlternateContent>")
+        };
+        let image = png(4, 4, [9, 9, 9]);
+        // The references that count, and whether the text's pictures are read to tell.
+        let referred = |drawing: &str, image: &[u8]| {
+            let main = format!(
+                r#"<w:document xmlns:w="{}" xmlns:wp="{}" xmlns:a="{}" xmlns:pic="{}" xmlns:v="urn:schemas-microsoft-com:vml" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><w:body><w:p><w:r>{drawing}</w:r></w:p></w:body></w:document>"#,
+                W[0],
+                ns("wordprocessingDrawing"),
+                ns("main"),
+                ns("picture")
+            );
+            let rels = r#"<Relationships><Relationship Id="a" Type="image" Target="a.png"/></Relationships>"#;
+            let files = [("word/document.xml", main.as_bytes()), ("word/_rels/document.xml.rels", rels.as_bytes()), ("word/a.png", image)];
+            let zip = zip::store(&files).unwrap();
+            let zip = Archive::open(&zip, MAX_FILES).unwrap();
+            let drawings = pictures::Drawings::new(&zip, "word/document.xml", pictures::Limits::default(), "test").unwrap();
+            let reader = Reader { pictures: drawings, ..Reader::default() };
+            let doc = parse(&main, "word/document.xml", "test").unwrap();
+            let body = child(&doc, "body").unwrap();
+            (reader.refers(body), pictures::decide_text_boxes(body))
+        };
+        assert_eq!(referred(&forms(picture, boxed), &image), ([false, false], true));
+        assert_eq!(referred(&forms(picture, boxed), b"damaged"), ([true, false], true));
+        let object = format!(r#"<w:object><v:shape><v:imagedata r:id="a"/></v:shape>{}</w:object>"#, forms(boxed, ""));
+        assert_eq!(referred(&object, &image), ([false, false], true));
+        assert_eq!(referred(&object, b"damaged"), ([true, false], true));
+        // A text box that isn't read, in a frame that isn't shown or a shape's definition, is none of its form's.
+        let frame = "<wp:inline><a:graphic><a:graphicData><w:txbxContent/></a:graphicData></a:graphic></wp:inline>";
+        let framed = picture.replacen("<w:drawing>", &format!("<w:drawing>{frame}"), 1);
+        assert_eq!(referred(&forms(&framed, boxed), &image), ([false, false], true));
+        let defined = format!("<w:pict><v:shapetype><w:txbxContent/></v:shapetype></w:pict>{picture}");
+        assert_eq!(referred(&forms(&defined, boxed), &image), ([false, false], true));
+        // A picture doesn't decide on a text box next to the drawing or in its own form, or on the one it is in.
+        assert_eq!(referred(&format!("{picture}{boxed}"), &image), ([true, false], false));
+        assert_eq!(referred(&forms(&format!("{picture}{boxed}"), boxed), &image), ([true, false], false));
+        let inside = format!("<w:pict><w:txbxContent><w:p><w:r>{picture}<w:footnoteReference w:id=\"1\"/></w:r></w:p></w:txbxContent></w:pict>");
+        assert_eq!(referred(&forms(&inside, boxed), &image), ([true, false], false));
     }
 
     /// However often the text and the notes refer to a note, it is read once.

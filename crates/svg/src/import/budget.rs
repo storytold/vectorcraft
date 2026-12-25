@@ -42,6 +42,7 @@ use std::collections::{HashMap, HashSet};
 
 use usvg::roxmltree;
 
+use super::circles::Listed;
 use super::{MAX_NODES, SVG_NS, XNode, css};
 use crate::{MAX_ELEMENT_DEPTH, SvgError};
 
@@ -51,7 +52,7 @@ pub(crate) const MAX_SVG_ELEMENTS: usize = if MAX_NODES < 999_999 { MAX_NODES } 
 
 /// Memory an element takes, about, from reading the SVG to drawing what is made of it (bytes): a
 /// 400,000-path SVG converted to PNG peaked at about 4.4 KB a path (#10165), with room to spare.
-const ELEMENT_BYTES: u64 = 8 << 10;
+pub(super) const ELEMENT_BYTES: u64 = 8 << 10;
 
 /// Most elements usvg may make of an SVG on this machine: [`MAX_SVG_ELEMENTS`], fewer when the
 /// installed memory (or the process's cgroup limit) has room for fewer, so a large SVG is refused
@@ -74,6 +75,16 @@ fn too_many_elements() -> SvgError {
         _ => SvgError::TooLarge(MAX_SVG_ELEMENTS),
     }
 }
+
+/// Most elements usvg may make converting the patterns, masks, clip paths, filters and markers of
+/// an SVG and the SVG images it shows, all together, one converted at each use counted each time:
+/// [`MAX_NODES`], the most objects the import makes.
+const MAX_CONVERTED: u64 = MAX_NODES as u64;
+
+/// Most elements usvg may read in the patterns, masks, clip paths, filters and markers of an SVG
+/// and the SVG images it shows, all together, each at every use, with what counts as reading
+/// elements (`circles`): VectorCraft's own limit, the same as [`MAX_SELECTOR_TESTS`].
+pub(super) const MAX_WALKED: u64 = MAX_SELECTOR_TESTS;
 
 /// Most bytes of style values usvg may copy into the elements of an SVG and the SVG images it
 /// shows, all together: VectorCraft's own limit.
@@ -103,7 +114,7 @@ const RESET_VALUE: u64 = 6;
 /// The longhands a `font` shorthand sets from its own text.
 const FONT_PARTS: u64 = 6;
 
-const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
+pub(super) const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
 
 /// The elements usvg reads (`EId` in usvg's `parser/svgtree/names.rs`); it skips the others with
 /// everything inside them.
@@ -165,9 +176,31 @@ const ELEMENTS: [&str; 53] = [
 
 /// The name of element `n` when usvg reads it: in the SVG namespace or none, and one of
 /// [`ELEMENTS`].
-fn svg_name<'a>(n: XNode<'a, '_>) -> Option<&'a str> {
+pub(super) fn svg_name<'a>(n: XNode<'a, '_>) -> Option<&'a str> {
     let name = n.tag_name();
     (n.is_element() && matches!(name.namespace(), None | Some(SVG_NS)) && ELEMENTS.contains(&name.name())).then(|| name.name())
+}
+
+/// Does usvg take `n` for a part of the element it stands in? It skips the elements it doesn't
+/// read with all they hold, and a `<style>` is part of the whole document.
+pub(super) fn is_part(n: &XNode) -> bool {
+    svg_name(*n).is_some_and(|name| name != "style")
+}
+
+/// The link of `n`, as usvg reads it: its `href`, else its `xlink:href`, whichever comes first.
+pub(super) fn link_of<'a>(n: XNode<'a, '_>) -> Option<&'a str> {
+    let given = |ns: Option<&str>| n.attributes().find(|a| a.name() == "href" && a.namespace() == ns);
+    given(None).or_else(|| given(Some(XLINK_NS))).map(|a| a.value())
+}
+
+/// The id `<use>` `u` refers to, as usvg reads it.
+pub(super) fn shown_id<'a>(u: XNode<'a, '_>) -> Option<&'a str> {
+    Some(svgtypes::IRI::from_str(link_of(u)?).ok()?.0)
+}
+
+/// The element `<use>` `u` refers to, as usvg resolves it: `ids` holds the first element of each id.
+pub(super) fn link_target<'a, 'i>(u: XNode<'a, 'i>, ids: &HashMap<&'a str, XNode<'a, 'i>>) -> Option<XNode<'a, 'i>> {
+    ids.get(shown_id(u)?).copied()
 }
 
 #[cfg(test)]
@@ -264,6 +297,12 @@ impl simplecss::Element for Element<'_, '_, '_> {
     }
 }
 
+/// Does usvg apply `rule` to `n`? For an SVG [`check`] passed, which bounds the tests this makes.
+pub(super) fn rule_matches(rule: &simplecss::Rule, n: XNode) -> bool {
+    let tests = Tests { most_rules: u64::MAX, most_steps: u64::MAX, ..Tests::default() };
+    rule.selector.matches(&Element { node: n, tests: &tests, subject: true })
+}
+
 /// The bytes usvg copies for one declaration: three markers for `marker`, the resets and longhands
 /// for `font`, its value for any other. Counted for every declaration, the ones usvg then drops (a
 /// property it doesn't read, a value an earlier one overrides) too.
@@ -286,12 +325,32 @@ pub(crate) struct Cost {
     pub(crate) tests: u64,
     /// The tests of each rule against the element it is tested on.
     pub(crate) rule_tests: u64,
+    /// The elements made converting patterns, masks, clip paths, filters and markers
+    /// ([`circles`](super::circles)).
+    pub(crate) converted: u64,
+    /// The elements read in them, at each use.
+    pub(crate) walked: u64,
+    /// The elements read searching the SVG for resources that use themselves, before anything is
+    /// converted.
+    pub(crate) searched: u64,
+    /// The patterns, gradients, clip paths, masks and filters usvg lists, which count as elements
+    /// read once all are known.
+    pub(crate) listed: Listed,
 }
 
 impl Cost {
     /// The most an SVG and the SVG images it shows may cost together.
     pub(crate) fn limits() -> Cost {
-        Cost { elements: max_elements(), bytes: MAX_COPIED_STYLES, tests: MAX_SELECTOR_TESTS, rule_tests: MAX_RULE_TESTS }
+        Cost {
+            elements: max_elements(),
+            bytes: MAX_COPIED_STYLES,
+            tests: MAX_SELECTOR_TESTS,
+            rule_tests: MAX_RULE_TESTS,
+            converted: MAX_CONVERTED,
+            walked: MAX_WALKED,
+            searched: MAX_WALKED,
+            listed: Listed::MOST,
+        }
     }
 
     pub(crate) fn add(self, other: Cost) -> Cost {
@@ -300,16 +359,48 @@ impl Cost {
             bytes: self.bytes.saturating_add(other.bytes),
             tests: self.tests.saturating_add(other.tests),
             rule_tests: self.rule_tests.saturating_add(other.rule_tests),
+            converted: self.converted.saturating_add(other.converted),
+            walked: self.walked.saturating_add(other.walked),
+            searched: self.searched.saturating_add(other.searched),
+            listed: self.listed.with(other.listed),
         }
     }
 
-    /// What is left of `self` after `spent`.
+    /// What is left of `self` after `spent`: `listed`, which has no limit of its own, stays.
     pub(crate) fn less(self, spent: Cost) -> Cost {
         Cost {
             elements: self.elements.saturating_sub(spent.elements),
             bytes: self.bytes.saturating_sub(spent.bytes),
             tests: self.tests.saturating_sub(spent.tests),
             rule_tests: self.rule_tests.saturating_sub(spent.rule_tests),
+            converted: self.converted.saturating_sub(spent.converted),
+            walked: self.walked.saturating_sub(spent.walked),
+            searched: self.searched.saturating_sub(spent.searched),
+            listed: self.listed,
+        }
+    }
+
+    /// `self`, of an SVG image in `svgs` SVGs, one inside the other: usvg goes over the resources in
+    /// the tree of each of them too, to list them.
+    pub(super) fn inside(self, svgs: u64) -> Cost {
+        Cost { walked: self.walked.saturating_mul(svgs), listed: self.listed.inside(svgs), ..self }
+    }
+
+    /// `self`, all that was spent, when what usvg makes of patterns, masks, clip paths, filters and
+    /// markers is within the limits, and `memory` bytes (`None` or 0: not known) have room for that
+    /// with the elements.
+    pub(super) fn conversions_within(self, memory: Option<u64>) -> Result<Cost, SvgError> {
+        if self.converted > MAX_CONVERTED {
+            return Err(SvgError::TooLarge(MAX_CONVERTED as usize));
+        }
+        if self.walked.saturating_add(self.searched).saturating_add(self.listed.compared()) > MAX_WALKED {
+            return Err(SvgError::TooLarge(MAX_WALKED as usize));
+        }
+        match memory.filter(|&m| m > 0) {
+            Some(memory) if self.converted > 0 && self.elements.saturating_add(self.converted) > memory / ELEMENT_BYTES => {
+                Err(SvgError::TooLargeForMemory((memory / ELEMENT_BYTES) as usize, memory >> 20))
+            }
+            _ => Ok(self),
         }
     }
 
@@ -321,13 +412,13 @@ impl Cost {
 
 /// What a `<use>` shows: nothing, the element it refers to with all it holds, or only that
 /// element (a `<use>` whose own reference leads back to the `<use>` showing it).
-enum Shows<'a, 'i> {
+pub(super) enum Shows<'a, 'i> {
     Nothing,
     All(XNode<'a, 'i>),
     Bare(XNode<'a, 'i>),
 }
 
-struct Measure<'a, 'i> {
+pub(super) struct Measure<'a, 'i> {
     /// The first element of each id.
     ids: HashMap<&'a str, XNode<'a, 'i>>,
     sheet: simplecss::StyleSheet<'a>,
@@ -337,7 +428,7 @@ struct Measure<'a, 'i> {
     /// The selector tests the import's own cascade made ([`Measure::cascade`]).
     cascade_tests: Cell<u64>,
     /// The import's own style cascade of the same style sheets.
-    cascade: css::Styles,
+    pub(super) cascade: css::Styles,
     /// The elements that hold a `<use>` of themselves.
     holds_use_of_itself: HashSet<roxmltree::NodeId>,
     /// The `<use>`s of each element, by the element.
@@ -350,7 +441,7 @@ struct Measure<'a, 'i> {
 }
 
 impl<'a, 'i> Measure<'a, 'i> {
-    fn new(xml: &'a roxmltree::Document<'i>) -> Self {
+    pub(super) fn new(xml: &'a roxmltree::Document<'i>) -> Self {
         #[cfg(test)]
         USVG_TESTS.set((0, 0));
         let mut ids = HashMap::new();
@@ -390,20 +481,21 @@ impl<'a, 'i> Measure<'a, 'i> {
         m
     }
 
+    /// The style sheets' rules, in the order usvg applies them.
+    pub(super) fn rules(&self) -> &[simplecss::Rule<'a>] {
+        &self.sheet.rules
+    }
+
     /// The element `<use>` `u` refers to, as usvg resolves it.
-    fn target(&self, u: XNode<'a, 'i>) -> Option<XNode<'a, 'i>> {
-        let link = u
-            .attributes()
-            .find(|a| a.name() == "href" && a.namespace().is_none())
-            .or_else(|| u.attributes().find(|a| a.name() == "href" && a.namespace() == Some(XLINK_NS)))?;
-        let id = svgtypes::IRI::from_str(link.value()).ok()?.0;
-        self.ids.get(id).copied()
+    pub(super) fn target(&self, u: XNode<'a, 'i>) -> Option<XNode<'a, 'i>> {
+        link_target(u, &self.ids)
     }
 
     /// What `<use>` `u` shows: see the module docs.
-    fn shows(&self, u: XNode<'a, 'i>) -> Shows<'a, 'i> {
+    pub(super) fn shows(&self, u: XNode<'a, 'i>) -> Shows<'a, 'i> {
         let Some(link) = self.target(u) else { return Shows::Nothing };
-        if link == u || svg_name(link).is_none() {
+        // usvg skips a `<style>` it links to, with all it holds.
+        if link == u || !is_part(&link) {
             return Shows::Nothing;
         }
         let inside = |v: &XNode| v.ancestors().skip(1).any(|a| a == link);
@@ -436,7 +528,8 @@ impl<'a, 'i> Measure<'a, 'i> {
         if let Some(style) = n.attribute("style") {
             bytes = simplecss::DeclarationTokenizer::from(style).map(|d| copied(&d)).fold(bytes, u64::saturating_add);
         }
-        Cost { elements: 1, bytes, tests: self.tests.steps.get().saturating_sub(steps), rule_tests: self.tests.rules.get().saturating_sub(rules) }
+        let (tests, rule_tests) = (self.tests.steps.get().saturating_sub(steps), self.tests.rules.get().saturating_sub(rules));
+        Cost { elements: 1, bytes, tests, rule_tests, ..Cost::default() }
     }
 
     /// What the import's own style cascade keeps for the elements of `xml`, each once, up to
@@ -489,6 +582,21 @@ impl<'a, 'i> Measure<'a, 'i> {
         *self.tref_text.entry(target.id()).or_insert_with(|| {
             target.descendants().filter(|n| n.is_text()).filter_map(|n| n.text()).map(|t| t.len() as u64).fold(0, u64::saturating_add)
         })
+    }
+
+    /// The rules usvg reads with a declaration `picked` picks.
+    pub(super) fn rules_setting(&self, picked: impl Fn(&simplecss::Declaration) -> bool) -> Vec<&simplecss::Rule<'a>> {
+        self.sheet.rules.iter().filter(|rule| rule.declarations.iter().any(&picked)).collect()
+    }
+
+    /// Have the tests [`Measure::applies`] made passed a limit? No rule applied from there on.
+    pub(super) fn tests_past(&self) -> bool {
+        self.tests.past()
+    }
+
+    /// Does usvg use `rule` for element `n`? [`Measure::tests_past`] says whether to rely on it.
+    pub(super) fn applies(&self, rule: &simplecss::Rule, n: XNode) -> bool {
+        rule.selector.matches(&Element { node: n, tests: &self.tests, subject: true })
     }
 }
 
@@ -604,7 +712,7 @@ fn walk<'a, 'i>(m: &mut Measure<'a, 'i>, xml: &'a roxmltree::Document<'i>, left:
                         Shows::Bare(link) => (vec![], Some(link)),
                         Shows::Nothing => (vec![], None),
                     },
-                    _ => (n.children().filter(|c| svg_name(*c).is_some_and(|name| name != "style")).collect(), None),
+                    _ => (n.children().filter(is_part).collect(), None),
                 };
                 stack.push(Step::Leave(n, parts.clone(), bare));
                 stack.extend(parts.into_iter().map(Step::Enter));
@@ -649,7 +757,16 @@ mod tests {
         format!(r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="10" height="10">{body}</svg>"#)
     }
 
-    const NO_LIMITS: Cost = Cost { elements: u64::MAX, bytes: u64::MAX, tests: u64::MAX, rule_tests: u64::MAX };
+    const NO_LIMITS: Cost = Cost {
+        elements: u64::MAX,
+        bytes: u64::MAX,
+        tests: u64::MAX,
+        rule_tests: u64::MAX,
+        converted: u64::MAX,
+        walked: u64::MAX,
+        searched: u64::MAX,
+        listed: Listed::MOST,
+    };
 
     /// What [`measure`] makes of `text` with no limits, as (elements, bytes).
     fn cost(text: &str) -> (u64, u64) {
@@ -701,6 +818,19 @@ mod tests {
         assert!(small < 400_000, "{small}");
         assert!(elements_for(Some(512 << 20)) < small);
         assert!(max_elements() <= most);
+    }
+
+    #[test]
+    fn what_conversions_make_shares_the_memory_with_the_elements() {
+        let spent = |converted: u64, walked: u64| Cost { elements: 1000, converted, walked, ..Cost::default() };
+        let room = |elements: u64| Some(elements * ELEMENT_BYTES);
+        assert!(spent(MAX_CONVERTED, MAX_WALKED).conversions_within(None).is_ok());
+        assert!(matches!(spent(MAX_CONVERTED + 1, 0).conversions_within(None), Err(SvgError::TooLarge(n)) if n == MAX_NODES));
+        assert!(matches!(spent(0, MAX_WALKED + 1).conversions_within(None), Err(SvgError::TooLarge(50_000_000))));
+        assert!(spent(500, 500).conversions_within(room(1500)).is_ok());
+        assert!(matches!(spent(501, 501).conversions_within(room(1500)), Err(SvgError::TooLargeForMemory(1500, _))));
+        // The elements alone have their own limit.
+        assert!(spent(0, 500).conversions_within(room(10)).is_ok());
     }
 
     #[test]
