@@ -4120,7 +4120,9 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   space when the policy is Convert to Working Space, and Cancel leaves the file closed. Files opened
   together ask one at a time, each opening only after its own answer. When Color Settings change the question
   while it is open (another working space, or another profile loaded under its name), OK asks the new question
-  instead of opening, and the status bar says that Color Settings changed. A document that had no
+  instead of opening, and the status bar says that Color Settings changed. When the change leaves no question,
+  because the file's own profile is now the working space, OK opens the file without asking again and without that
+  message. A document that had no
   question when it was read asks too when Color Settings change before it opens so that it has one and the policies
   would change it, and an image file asks when it then has one. `document.open` never asks: `profileChoice` (`useEmbedded`, `convert`, `discard`; `leave`,
   `assignWorking`, `assign` with `assignProfile`) states the answer, else the policy applies. The reply's `profileChoice` names the choice given
