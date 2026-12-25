@@ -21681,11 +21681,18 @@ Patterns off, the copies are one solid. One Transform makes at most 64 such soli
 Extrude & Bevel or Inflate would have more faces than one object takes, when the group would pass the 4,096 shapes that
 an effect takes, and before a 3D (Classic) effect, the copies are one solid. They are one solid too, however
 many there are, when the 3D effect is on a fill or stroke, with the Transform on the object or on that fill or stroke. A
-paint that would differ between copies that are one solid is one color: a gradient, and a pattern with Transform Patterns on. A contour gradient, a gradient along or across a
-stroke, a freeform gradient on art that one of these effects moves, on type that any effect reshapes before the 3D
+paint that would differ between copies that are one solid is one color: a gradient, and a pattern with Transform Patterns on.
+A contour gradient and a gradient along or across a stroke follow the outline of the art as the effects before the 3D
+effect leave it, so each copy of a Transform effect with one is a solid of its own, within the same limits. The texture
+shows the gradient as it is drawn on that flat art. On art that a clipping path cuts, they follow the outline of the
+whole art. They are exported in one color when an effect other than a move, a turn or an even scale reshapes art after a
+clipping path cuts it, for a contour gradient on the characters of stretched or sheared type, and when the outline of a
+contour gradient is too complex to draw. The outlines that these gradients follow take at most 262,144 straight lines in
+one export (VectorCraft's own value), curves counted as the lines they are drawn with; past that, the gradient is
+exported in one color and `warnings` says that its picture passes the limits. A freeform gradient on art that an effect before the 3D effect moves, on type that any effect reshapes before the 3D
 effect, on art that any effect reshapes after a clipping path cuts it, on type in perspective or on the characters of
 stretched or sheared type, and the paint of a Revolve's or an Extrude & Bevel's side that shows graphics are
-exported in one color, the average of the gradient's stops, or gray for a pattern, and `warnings` says so. A pattern that the document does not have is gray
+exported in one color. The one color is the average of the gradient's stops, or gray for a pattern, and `warnings` says so. A pattern that the document does not have is gray
 without a warning, except where copies that are one solid would each have it in a different place: `warnings` then
 reports it as a paint in one color. A solid with a library surface has no texture of its
 gradient or pattern either: the surface's own base color replaces the paint, and a surface without one takes the paint's

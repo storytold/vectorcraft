@@ -445,7 +445,7 @@ fn a_freeform_gradients_points_spread_by_the_box_it_fits() {
         g.pin(fit);
         // The corners of the 100 × 100 square at the top left of the box.
         let art = [(0.0, 100.0), (100.0, 100.0), (100.0, 0.0), (0.0, 100.0), (100.0, 0.0), (0.0, 0.0)].map(|(x, y)| craft_geom::Point::new(x, y));
-        let paint = MeshPaint { paint: Paint::Gradient(Box::new(g)), fit: Some(fit), art: art.to_vec(), opacity: 1.0, object: 1.0 };
+        let paint = MeshPaint { paint: Paint::Gradient(Box::new(g)), fit: Some(fit), traced: None, art: art.to_vec(), opacity: 1.0, object: 1.0 };
         SolidMesh { paint: Some(paint), ..square(RED) }
     };
     let made = |parts: &[SolidMesh]| textures(&doc, parts, 100, &mut TextureBudget::default(), &mut TextureReads::default()).unwrap();
@@ -570,6 +570,84 @@ fn a_freeform_gradient_on_type_is_exported_as_the_canvas_draws_it() {
         let shows = |channel: usize| covered.iter().filter(|(made, _)| made[channel] > 200).count();
         assert!(shows(0) > 100 && shows(2) > 0, "{what}: {} red, {} blue", shows(0), shows(2));
     }
+}
+
+/// The square from (100, 100) to (200, 200) with a gradient from red to blue: along or across its
+/// stroke of 20 pt, or without a mode a contour gradient over 40 pt inward from its outline.
+fn ramped_square(mode: Option<vectorcraft_doc::StrokeGradientMode>) -> Node {
+    use vectorcraft_doc::color::{ContourGradient, Gradient, GradientPaint, GradientStop};
+    let stops = vec![GradientStop::new(0.0, Color::rgb(1.0, 0.0, 0.0)), GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0))];
+    let kind = if mode.is_some() { GradientKind::Linear } else { GradientKind::Contour };
+    let mut g = GradientPaint::new(Gradient::new(kind, stops));
+    g.contour = mode.is_none().then(|| ContourGradient { distance: 40.0, ..Default::default() });
+    let paint = Paint::Gradient(Box::new(g));
+    let (fill, stroke) = if mode.is_some() { (Paint::None, paint) } else { (paint, Paint::None) };
+    let mut look = Appearance::basic(fill, stroke, 20.0);
+    for item in &mut look.items {
+        if let (AppearanceItem::Stroke(s), Some(mode)) = (item, mode) {
+            s.gradient_mode = mode;
+        }
+    }
+    Node::path(NodeId(3), craft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)), look)
+}
+
+/// A contour gradient and gradients along and across a stroke are exported as the canvas draws them,
+/// on whole art and on art that a clipping path cuts, where they follow the outline of the whole art.
+#[test]
+fn a_gradient_that_follows_an_outline_is_exported_as_the_canvas_draws_it() {
+    use vectorcraft_doc::StrokeGradientMode;
+    let cut = |art: Node| {
+        let mut clip = Node::path(NodeId(2), craft_geom::shapes::rectangle(Rect::new(80.0, 80.0, 150.0, 150.0)), Appearance::default());
+        if let NodeKind::Path { clipping, .. } = &mut clip.kind {
+            *clipping = true;
+        }
+        Node::new(NodeId(1), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art)], clip: true })
+    };
+    for mode in [None, Some(StrokeGradientMode::Along), Some(StrokeGradientMode::Across)] {
+        for (what, art) in [("whole", ramped_square(mode)), ("cut", cut(ramped_square(mode)))] {
+            let (picture, drawn) = exported_and_drawn(&art);
+            assert_eq!(picture.dimensions(), (256, 256), "{mode:?} {what}");
+            assert_eq!(picture.pixels().filter(|p| p.0[3] != 255).count(), 0, "{mode:?} {what}: pixels that are not opaque");
+            // The pixels that the art covers wholly.
+            let covered: Vec<([u8; 4], [u8; 4])> =
+                picture.enumerate_pixels().map(|(x, y, p)| (p.0, drawn.pixel(x, y))).filter(|(_, canvas)| canvas[3] == 255).collect();
+            assert!(covered.len() > 10_000, "{mode:?} {what}: {}", covered.len());
+            let most = covered.iter().map(|(made, canvas)| apart(*made, *canvas)).max();
+            assert!(most.is_some_and(|most| most <= 8), "{mode:?} {what}: {most:?}");
+            let shows = |channel: usize| covered.iter().filter(|(made, _)| made[channel] > 200).count();
+            assert!(shows(0) > 100 && shows(2) > 100, "{mode:?} {what}: {} red, {} blue", shows(0), shows(2));
+        }
+    }
+}
+
+/// The outlines that gradients follow count toward a limit before anything is drawn. Past it the
+/// solid is written in its one color, and the budget tells that a picture was left out.
+#[test]
+fn an_outline_past_the_line_limit_takes_no_picture() {
+    let doc = Document::new(612.0, 792.0);
+    let parts = extruded(&ramped_square(Some(vectorcraft_doc::StrokeGradientMode::Along)));
+    let made = |lines: usize| {
+        let mut budget = TextureBudget { lines, ..Default::default() };
+        let made = textures(&doc, &parts, 256, &mut budget, &mut TextureReads::default()).unwrap();
+        (made.iter().flatten().count(), budget)
+    };
+    let (pictures, budget) = made(0);
+    assert_eq!((pictures, budget.plain, budget.pixels), (1, false, 256 * 256));
+    // The four sides, and what each outline counts beside them.
+    assert!((4..=4 + 2 * TRACED_LINES).contains(&budget.lines), "{}", budget.lines);
+    let (pictures, budget) = made(MAX_TRACED_LINES);
+    assert_eq!((pictures, budget.plain, budget.averaged), (0, true, false));
+    assert_eq!((budget.pixels, budget.lines), (0, MAX_TRACED_LINES));
+}
+
+/// A clear or faint pixel takes the nearest pixel that is covered more. A thin part of the art keeps
+/// its own pixels beside a thick one, and an image that is faint all over keeps its strongest pixels.
+#[test]
+fn a_pixel_beside_the_art_takes_the_nearest_covered_one() {
+    let thin_and_thick = [0, 60, 0, 0, 10, 0, 0, 0, 255];
+    assert_eq!(nearest_covered(&thin_and_thick, 3), Some(vec![1, 1, 1, 1, 1, 8, 8, 8, 8]));
+    assert_eq!(nearest_covered(&[0, 9, 0, 0], 2), Some(vec![1; 4]));
+    assert_eq!(nearest_covered(&[0; 4], 2), None);
 }
 
 /// An export keeps the symbol readers of the last effects only, however many lists of graphics

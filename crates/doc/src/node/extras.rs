@@ -341,6 +341,11 @@ pub struct NodeExtras {
     /// size the gradient's points spread. A 3D effect sets it on the pieces its meshes are built
     /// from; documents do not save it.
     pub gradient_box: Option<Rect>,
+    /// For a piece that a clipping path leaves of a shape, the whole shape with the one fill or
+    /// stroke that paints the piece, when its gradient follows the outline: a contour gradient, or
+    /// one along or across a stroke. A 3D effect sets it on the pieces its meshes are built from;
+    /// documents do not save it.
+    pub gradient_art: Option<std::sync::Arc<Node>>,
 }
 
 /// No extras: what [`Node::extras`] gives for a node without any.
@@ -423,6 +428,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     slicing_box: None,
     layout_box: None,
     gradient_box: None,
+    gradient_art: None,
 };
 
 /// A node's [`NodeExtras`], if it has any ([`Node::extras`]). Extras that are all unset equal

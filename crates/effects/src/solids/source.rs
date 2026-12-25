@@ -13,7 +13,7 @@ use craft_geom::{FillRule, PathData, Rect, SubPath};
 use craft_pathops as po;
 use vectorcraft_doc::{Appearance, AppearanceItem, BlendSpacing, Document, FillLayer, Node, NodeKind, RepeatKind};
 
-use super::{Adrift, MAX_MEMBERS, Profile, Room, Scope, bent_type, carried, is_container, members_apart, mesh_paint, profile, region, solid_paints};
+use super::{Adrift, MAX_MEMBERS, Room, Scope, bent_type, carried, is_container, members_apart, mesh_paint, profile, region, solid_paints};
 use crate::{GeomContext, is_geometry, is_pathfinder};
 
 /// The deepest nesting of objects that [`resolves`] takes resolved for one 3D effect.
@@ -533,7 +533,7 @@ impl Resolver<'_> {
                     if let Some(b) = fit {
                         mesh_paint::before_cut(&mut s.items, b);
                     }
-                    let whole = one_color.on(mesh_paint::cut_from(shape(n, s.path, s.rule, s.items), fit));
+                    let whole = one_color.on(mesh_paint::cut_from(shape(n, s.path, s.rule, s.items), fit, s.whole));
                     if let Some(c) = self.clipped(&whole, clip, depth + 1)? {
                         cut.push((s.scopes, c));
                     }
@@ -583,7 +583,10 @@ impl Resolver<'_> {
             if let Some(b) = fit {
                 mesh_paint::before_cut(&mut art.items, b);
             }
-            let Profile { path, rule, items, .. } = art;
+            let (path, rule, items) = (&art.path, art.rule, &art.items);
+            // The cut leaves an area to fill without the outline that a contour gradient, or one
+            // along or across a stroke, follows.
+            let whole = |item: &AppearanceItem| if self.place { mesh_paint::traced(item, &art) } else { None };
             let fills: Vec<AppearanceItem> = items.iter().filter(|i| matches!(i, AppearanceItem::Fill(_))).cloned().collect();
             // Every fill paints the same area: it is cut once.
             let mut fill_area: Option<Option<PathData>> = None;
@@ -592,25 +595,23 @@ impl Resolver<'_> {
                     AppearanceItem::Fill(_) if self.every_fill || Some(k) == top_fill => {
                         let area = match &fill_area {
                             Some(area) => area.clone(),
-                            None => fill_area.insert(cut(&path, rule)?).clone(),
+                            None => fill_area.insert(cut(path, rule)?).clone(),
                         };
                         if let Some(area) = area {
                             let painted = if self.every_fill { vec![item.clone()] } else { fills.clone() };
                             let piece = shape(n, area, FillRule::NonZero, painted);
-                            pieces.push(Arc::new(one_color.on(mesh_paint::cut_from(piece, fit))));
+                            pieces.push(Arc::new(one_color.on(mesh_paint::cut_from(piece, fit, whole(item)))));
                         }
                     }
                     AppearanceItem::Fill(_) => {}
                     AppearanceItem::Stroke(s) => {
-                        let (outline, outline_rule) = region(&path, rule, item);
+                        let (outline, outline_rule) = region(path, rule, item);
                         if let Some(area) = cut(&outline, outline_rule)? {
                             let mut fill = FillLayer::new(s.paint.stroke_as_fill());
                             fill.opacity = s.opacity;
                             fill.blend = s.blend;
-                            // The cut leaves an area to fill in place of the stroke that a gradient runs along or across.
-                            let one_color = if self.place && s.path_gradient().is_some() { one_color.with_gradients() } else { one_color };
                             let piece = shape(n, area, FillRule::NonZero, vec![AppearanceItem::Fill(fill)]);
-                            pieces.push(Arc::new(one_color.on(mesh_paint::cut_from(piece, fit.map(|b| s.paint_bounds(b))))));
+                            pieces.push(Arc::new(one_color.on(mesh_paint::cut_from(piece, fit.map(|b| s.paint_bounds(b)), whole(item)))));
                         }
                     }
                 }
