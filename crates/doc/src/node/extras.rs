@@ -67,6 +67,28 @@ pub struct ShapeSource {
     pub stroke: bool,
 }
 
+/// How the images that Transform effects place are counted for an object in evaluated art
+/// ([`NodeExtras::image_marks`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageMarks {
+    /// How often the placed images around the object draw it: at least 1.
+    pub draws: usize,
+    /// How many placed images the object is in.
+    pub images: usize,
+    /// The indices, in order, of the Transform effects of the object that move the art a later
+    /// Rasterize effect makes its image of, not the image of an earlier one.
+    pub moves_art: Vec<usize>,
+    /// No image that a fill's or stroke's own Rasterize effect makes is moved: the Transform effects
+    /// after it move the art the image is made of.
+    pub items_stay: bool,
+}
+
+impl Default for ImageMarks {
+    fn default() -> Self {
+        Self { draws: 1, images: 0, moves_art: Vec::new(), items_stay: false }
+    }
+}
+
 /// The parts of a [`Node`] that few objects have: kept out of line, so that the nodes without
 /// them stay small ([`Node::extras`]).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -89,7 +111,7 @@ pub struct NodeExtras {
     /// Copies keep it. Documents do not save it.
     pub mask_copied_whole: Option<bool>,
     /// While an effect runs on the art of a group: this group is what one path, image or symbol
-    /// instance draws with its own geometry effects. A Transform effect treats it as that object: it
+    /// instance draws with its own geometry and 3D effects. A Transform effect treats it as that object: it
     /// copies an image, a symbol instance ([`Self::drawn_instance`]), and a path with a linked
     /// opacity mask, whole, mask included, and without copies it scales its raster
     /// effects and moves its SVG filters. Copies keep it. Documents do not save it.
@@ -97,6 +119,14 @@ pub struct NodeExtras {
     /// With [`Self::drawn_object`]: the object is a symbol instance, whose pieces have the ids of its
     /// symbol's art. Copies keep it. Documents do not save it.
     pub drawn_instance: bool,
+    /// While the images that Transform effects place are measured, drawn or exported: how often those
+    /// around this object draw it, and which of its Transform effects place none. Copies keep it.
+    /// Documents do not save it, and nothing in a document sets it.
+    pub image_marks: Option<Box<ImageMarks>>,
+    /// While a group's effects run on the art for clicks: this group holds an object that keeps its 3D
+    /// effect and, last, the art that effect draws. The effects around it take only that art into their
+    /// reference box. Copies keep it. Documents do not save it.
+    pub measured_by_last: bool,
     /// While a Pathfinder operation makes the art of symbols: the names of the symbols, outermost
     /// first, whose art this symbol instance is in, for an instance drawn after the effects around it.
     /// Copies keep them. Documents do not save them.
@@ -336,6 +366,11 @@ pub struct NodeExtras {
     /// ([`Node::geometric_bounds`]), so the guide path that stands for a template layer has the box
     /// with those squares here. Documents do not save it.
     pub layout_box: Option<Rect>,
+    /// The box that the freeform gradients painting this path fit, when it is not the box of the
+    /// path: a piece that a clipping path leaves of a shape has the box of the whole shape, by whose
+    /// size the gradient's points spread. A 3D effect sets it on the pieces its meshes are built
+    /// from; documents do not save it.
+    pub gradient_box: Option<Rect>,
 }
 
 /// No extras: what [`Node::extras`] gives for a node without any.
@@ -347,6 +382,8 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     mask_copied_whole: None,
     drawn_object: false,
     drawn_instance: false,
+    image_marks: None,
+    measured_by_last: false,
     inside_symbols: None,
     kept_shape: false,
     mesh_grid: None,
@@ -417,6 +454,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     placed_around: None,
     slicing_box: None,
     layout_box: None,
+    gradient_box: None,
 };
 
 /// A node's [`NodeExtras`], if it has any ([`Node::extras`]). Extras that are all unset equal

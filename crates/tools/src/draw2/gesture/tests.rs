@@ -48,7 +48,7 @@ fn pencil_follows_the_hand_and_shows_no_smart_guides() {
         t.pointer(cx, &PointerEvent::new(PointerKind::Down, hand[0].0, hand[0].1));
         for &(x, y) in &hand[1..] {
             t.pointer(cx, &PointerEvent::new(PointerKind::Drag, x, y));
-            assert!(t.snap.guides().is_empty(), "drawing: {:?}", t.snap.guides());
+            assert!(t.overlays(cx).is_empty(), "drawing: {:?}", t.overlays(cx));
         }
         let last = hand[hand.len() - 1];
         let acts = t.pointer(cx, &PointerEvent::new(PointerKind::Up, last.0, last.1));
@@ -130,13 +130,13 @@ fn pencil_ends_on_whole_pixels_show_no_smart_guides() {
             [(PointerKind::Move, 100.2, 99.8), (PointerKind::Down, 100.2, 99.8), (PointerKind::Drag, 151.4, 300.0), (PointerKind::Drag, 200.3, 199.9)]
         {
             t.pointer(&c, &PointerEvent::new(kind, x, y).with_mods(mods));
-            assert!(t.snap.guides().is_empty(), "alt={alt} {kind:?}: {:?}", t.snap.guides());
+            assert!(t.overlays(&c).is_empty(), "alt={alt} {kind:?}: {:?}", t.overlays(&c));
         }
         let acts = t.pointer(&c, &PointerEvent::new(PointerKind::Up, 200.3, 199.9).with_mods(mods));
         let Some(Action::Preview(_, v)) = acts.first() else { panic!("{acts:?}") };
         let points = v["points"].as_array().unwrap();
         assert_eq!(points.last(), Some(&json!([200.0, 200.0])), "alt={alt}: {v}");
-        assert!(t.snap.guides().is_empty(), "alt={alt}: {:?}", t.snap.guides());
+        assert!(t.overlays(&c).is_empty(), "alt={alt}: {:?}", t.overlays(&c));
     }
 }
 
@@ -942,7 +942,7 @@ fn pencil_shift_line_shows_no_guides_and_stays_open_with_alt() {
     let shift = Mods { shift: true, ..Default::default() };
     let mut t = GestureTool::new("pencil");
     t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 102.0, 98.0).with_mods(shift));
-    assert!(t.snap.guides().is_empty(), "the press: {:?}", t.snap.guides());
+    assert!(t.overlays(&cx).is_empty(), "the press: {:?}", t.overlays(&cx));
     t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 300.0, 140.0).with_mods(shift));
     assert!(t.overlays(&cx).is_empty(), "{:?}", t.overlays(&cx));
     let shift_alt = Mods { shift: true, alt: true, ..Default::default() };
