@@ -1926,7 +1926,6 @@ pub(crate) fn reshape_area_with(t: &mut TextObject, f: impl FnOnce(&mut TextObje
         && let Some(a) = area_frame_affine(old, new)
             .map(|a| t.xf * a * t.xf.inverse())
             .or_else(|| area_frame_affine(&old.transformed(t.xf), &new.transformed(t.xf)))
-            .filter(|a| a.determinant().abs() > 1e-12)
     {
         let changed = std::mem::replace(&mut t.kind, before.clone());
         t.transform_type_path_paint(a, &vectorcraft_doc::Scaling::default());
@@ -1950,7 +1949,7 @@ pub(crate) fn reshape_area_with(t: &mut TextObject, f: impl FnOnce(&mut TextObje
 pub(crate) fn replace_on_path(t: &mut TextObject, path: &craft_geom::PathData) -> bool {
     let Some(old) = t.type_path_outline() else { return false };
     let mut changed = t.clone();
-    if let Some(a) = area_frame_affine(&old, path).filter(|a| a.determinant().abs() > 1e-12) {
+    if let Some(a) = area_frame_affine(&old, path) {
         changed.transform_type_path_paint(a, &vectorcraft_doc::Scaling::default());
     }
     if !changed.set_type_path(path) || !type_path_in_reach(&changed) {
@@ -1969,11 +1968,17 @@ pub(crate) fn replace_on_path(t: &mut TextObject, path: &craft_geom::PathData) -
 }
 
 /// Recover an axis-aligned affine only when it maps every anchor and handle of a type path. A side
-/// with no length takes the other side's scale, so a gradient fitted to a line stays fitted.
+/// with no length takes the other side's scale, so a gradient fitted to a line stays fitted. None
+/// when a side loses its length: at most 1e-9 of the old one, or 1e-9 pt, is left of it, as rounding
+/// leaves of a frame flattened far from the origin. None as well when a side gets it back, so the
+/// gradient that stayed as it was fits again.
 fn area_frame_affine(old: &craft_geom::PathData, new: &craft_geom::PathData) -> Option<Affine> {
     let (a, b) = (old.bounds()?, new.bounds()?);
-    let scale = |old: f64, new: f64| (old > 1e-9).then_some(new / old);
-    let (sx, sy) = (scale(a.width(), b.width()), scale(a.height(), b.height()));
+    let sides = [(a.width(), b.width()), (a.height(), b.height())];
+    if sides.iter().any(|&(old, new)| old > 1e-9 && (new <= 1e-9 * old.max(1.0) || old <= 1e-9 * new)) {
+        return None;
+    }
+    let [sx, sy] = sides.map(|(old, new)| (old > 1e-9).then_some(new / old));
     let xf = Affine::translate(b.origin().to_vec2())
         * Affine::scale_non_uniform(sx.or(sy).unwrap_or(1.0), sy.or(sx).unwrap_or(1.0))
         * Affine::translate(-a.origin().to_vec2());
