@@ -2006,9 +2006,7 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
     range.extend(para_members(l));
     range.extend(styles::range_members(l));
     range.extend(lists::members(l));
-    range.extend(
-        ["kerning", "getLocalCharOverridesJSON", "getLocalParaOverridesJSON"].into_iter().map(|m| super::later(l, "TextRange", m)),
-    );
+    range.extend(["kerning", "getLocalCharOverridesJSON", "getLocalParaOverridesJSON"].into_iter().map(|m| super::later(l, "TextRange", m)));
     let part = |name: &'static str| {
         let members = named(vec![
             ("typename", get(l, part_typename), typed("string")),

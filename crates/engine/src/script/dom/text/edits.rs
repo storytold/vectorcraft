@@ -249,11 +249,7 @@ fn copied(h: &Host, p: &Place) -> TypeFragment {
 fn insert(h: &Host, w: &Whole, at: usize, f: TypeFragment) -> std::result::Result<(), HostError> {
     let params = with_doc(h, w.item.doc, |_, st| {
         let spans = spans_of(st, &w.frames);
-        let target = if w.story {
-            frame_before(&spans, at)
-        } else {
-            spans.iter().find(|(id, ..)| *id == w.item.id)
-        };
+        let target = if w.story { frame_before(&spans, at) } else { spans.iter().find(|(id, ..)| *id == w.item.id) };
         let &(id, x, _) = target?;
         let (t, at) = (text_of(st, id)?, at.checked_sub(x)?);
         let next = w.frames.iter().skip_while(|f| **f != id).nth(1).and_then(|f| text_of(st, *f));
