@@ -1892,6 +1892,34 @@ fn nine_slice_guides_of_art_that_draws_past_their_box_are_reported() {
     }
 }
 
+/// A stroke that is written as its outline is part of the box the symbol's art has when it is read
+/// back. An outside stroke on the 40 × 20 frame makes that box 44 × 24, where the same guides are other
+/// fractions, so they are left out with a warning, also those of a symbol that shows this one. An
+/// inside stroke on the filled frame, or an outside one on the square in the middle, leaves the box as
+/// it is, and the guides are kept.
+#[test]
+fn nine_slice_guides_of_art_that_outlined_strokes_enlarge_are_reported() {
+    use vectorcraft_doc::StrokeAlign;
+    for (part, align, kept) in [(0, StrokeAlign::Outside, false), (0, StrokeAlign::Inside, true), (1, StrokeAlign::Outside, true)] {
+        let what = format!("{align:?} on part {part}");
+        let mut doc = sliced_document(Affine::translate((20.0, 20.0)));
+        let art = Arc::make_mut(&mut doc.symbols[0].art);
+        let stroked = Arc::make_mut(&mut art.children_mut().unwrap()[part]);
+        stroked.appearance = Appearance::basic(solid(LEAF), solid(Color::BLACK), 2.0).into();
+        stroked.appearance.stroke_mut().unwrap().align = align;
+        let outer = instance(&mut doc, "S", Affine::IDENTITY);
+        doc.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(outer) });
+        doc.set_symbol_nine_slice("Outer", vectorcraft_doc::SymbolNineSlice::new(0.25, 0.1, 0.1, 0.25));
+        let warnings = export_ai_editing(&doc, &opts()).unwrap().warnings;
+        assert_eq!(warnings.iter().any(|w| w == writer::SYMBOL_GUIDES), !kept, "{what}: {warnings:?}");
+        let back = read_back(&doc);
+        for name in ["S", "Outer"] {
+            let near = |g: [f64; 4]| g.iter().zip([0.25, 0.1, 0.1, 0.25]).all(|(a, b)| (a - b).abs() < 1e-3);
+            assert_eq!(slices(&back, name).map(near), kept.then_some(true), "{what}: {name}, {:?}", slices(&back, name));
+        }
+    }
+}
+
 /// Nested symbols whose instances multiply, written as their art (on a large canvas), stop at
 /// [`vectorcraft_doc::MAX_SYMBOL_NODES`] objects of symbol art in all, with a warning.
 #[test]
