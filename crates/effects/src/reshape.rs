@@ -8410,7 +8410,7 @@ fn for_each_leaf(n: &mut Node, f: &mut dyn FnMut(&mut Node)) {
 
 /// What the paths under `n` that [`for_each_leaf`] visits cost together, as [`leaf_geometry`]
 /// gives them.
-fn art_cost(n: &Node) -> Budget {
+pub(crate) fn art_cost(n: &Node) -> Budget {
     let none = Budget { anchors: 0, lines: 0 };
     match &n.kind {
         NodeKind::Path { guide: false, path, .. } => Budget::of(path),

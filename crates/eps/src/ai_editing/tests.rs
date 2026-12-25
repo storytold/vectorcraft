@@ -16661,6 +16661,63 @@ fn paths_with_effects_on_their_fills_share_the_checks() {
     assert_eq!(live, want, "{notes:?}");
 }
 
+/// Paths linked to a graphic style with Zig Zag, whose outline is compared with the drawn look's, take
+/// what the effect makes from one budget, on saving and on opening: with just enough for three all stay
+/// live, and with an anchor less the last is its drawn look, with a warning from the save.
+#[test]
+fn paths_with_zig_zag_share_one_budget_for_their_effects() {
+    use crate::import::{OPEN_WORK_LIMIT, SAVE_WORK_LIMIT};
+    use vectorcraft_effects::EffectWork;
+    let mut doc = Document::new(200.0, 100.0);
+    let zigzag = fx("distort.zigZag", serde_json::json!({"size": 3.0, "relative": false, "ridges": 6, "points": "corner"}));
+    let jagged = Appearance { items: vec![AppearanceItem::Fill(FillLayer::new(solid(SKY)))], effects: vec![zigzag], contents_index: None };
+    // An object's own style holds no Zig Zag; a style of the Graphic Styles panel does.
+    let mut style = vectorcraft_doc::GraphicStyle::new("Jagged", jagged.clone());
+    style.id = 7;
+    doc.graphic_styles.push(style);
+    for i in 0..3 {
+        let at = Rect::new(10.0 + 60.0 * f64::from(i), 20.0, 50.0 + 60.0 * f64::from(i), 60.0);
+        let mut n = Node::path(doc.alloc_id(), shapes::rectangle(at), jagged.clone());
+        n.extras_mut().graphic_style = Some(7);
+        put(&mut doc, n);
+    }
+    let live = |doc: &Document| doc.layers[0].children().unwrap().iter().map(|n| n.appearance.effects.len()).collect::<Vec<usize>>();
+    let save = |work: EffectWork| {
+        let before = SAVE_WORK_LIMIT.replace(work);
+        let (p, warnings) = private_data(&doc, &opts()).unwrap();
+        SAVE_WORK_LIMIT.set(before);
+        (p.data, warnings.iter().any(|w| w == writer::OUTLINE_WORK))
+    };
+    let open = |data: &[u8], work: EffectWork| {
+        let before = OPEN_WORK_LIMIT.replace(work);
+        let (back, _) = crate::ai_alone(data).unwrap();
+        OPEN_WORK_LIMIT.set(before);
+        back
+    };
+    let cost = |doc: &Document| {
+        let mut plenty = EffectWork::new(100_000, 100_000);
+        let paths = doc.layers[0].children().unwrap();
+        paths.iter().map(|n| plenty.work_out(n).unwrap()).fold(EffectWork::new(0, 0), EffectWork::plus)
+    };
+    let less = |work: EffectWork| EffectWork::new(work.anchors() - 1, work.lines());
+    let plenty = EffectWork::new(100_000, 100_000);
+
+    // Each has 4 anchors, and 7 on each of its 4 sides with the effect.
+    let all = cost(&doc);
+    assert_eq!(all.anchors(), 3 * (4 + 28));
+    let (data, warned) = save(all);
+    assert!(!warned);
+    let back = open(&data, plenty);
+    assert_eq!(live(&back), [1, 1, 1]);
+    let (short, warned) = save(less(all));
+    assert!(warned);
+    assert_eq!(live(&open(&short, plenty)), [1, 1, 0]);
+
+    let all = cost(&back);
+    assert_eq!(live(&open(&data, all)), [1, 1, 1]);
+    assert_eq!(live(&open(&data, less(all))), [1, 1, 0]);
+}
+
 /// How many effects the fills and strokes of `n` and of the objects in it have.
 fn row_effects_in(n: &Node) -> usize {
     let own: usize = n.appearance.items.iter().map(|i| i.effects().len()).sum();

@@ -37,7 +37,8 @@ pub(in crate::ai_editing) const PANEL_STYLES: &str = "graphic styles with gradie
 pub(in crate::ai_editing) const PANEL_EMPTY: &str =
     "a Graphic Styles panel with no style written opens from the editing data with a new document's styles";
 pub(in crate::ai_editing) const WARPED_IMAGES: &str = "images with a Warp after the first 256 envelopes, images with a Warp, paths with a Warp or an effect on a fill or stroke and objects of type with a Warp are written as their drawn look, without their Warp, in the editing data for other apps";
-pub(in crate::ai_editing) const WARPED_PATHS: &str = "paths and compound paths with a Warp on the object, or a Warp or another geometry effect on a fill or stroke, are written as their drawn look, without these effects, in the editing data for other apps when a Warp is one an earlier version of VectorCraft made, when one of these effects moves a gradient, when a fill or stroke has Roughen, Tweak, a Transform with copies or Random, a Free Distort whose corners don't make a parallelogram, a Scribble whose seed isn't 0, a Convert to Shape ellipse sized from the object, an Outline Stroke with a width of its own, an effect of a plug-in or add-on or an effect that isn't a geometry effect, when they have patterns, a gradient on a stroke or more than one, a gradient that repeats, reflects, is a freeform or contour gradient or has no stops or more than 256, brushes, arrowheads, dashes aligned to corners, or shadows, glows, feathers, blurs or Distort & Transform effects on the object, when they define a knockout shape or are clipping paths, when they are in a graph, blend, envelope, repeat, intertwine object or compound shape, in the art of a symbol or pattern, in an opacity mask of a symbol's art or a pattern's tile that is written as a copy of its art, in art cut to a clipping object that isn't a path, or in a group or layer whose own fills, strokes or effects change its objects, when they have more than 32 Warps on the object and effects on their fills and strokes in all or draw unlike their drawn look, and past the first 256 envelopes, images with a Warp, paths with a Warp or an effect on a fill or stroke and objects of type with a Warp or 1,024 comparisons with artboards";
+pub(in crate::ai_editing) const WARPED_PATHS: &str = "paths and compound paths with a Warp on the object, or a Warp or another geometry effect on a fill or stroke, are written as their drawn look, without these effects, in the editing data for other apps when a Warp is one an earlier version of VectorCraft made, when one of these effects moves a gradient, when a fill or stroke has Roughen, Tweak, a Transform with copies or Random, a Free Distort whose corners don't make a parallelogram, a Scribble whose seed isn't 0, a Convert to Shape ellipse sized from the object, an Outline Stroke with a width of its own, an effect of a plug-in or add-on or an effect that isn't a geometry effect, when they have patterns, a gradient on a stroke or more than one, a gradient that repeats, reflects, is a freeform or contour gradient or has no stops or more than 256, brushes, arrowheads, dashes aligned to corners, or shadows, glows, feathers, blurs or Distort & Transform effects on the object, when they define a knockout shape or are clipping paths, when they are in a graph, blend, envelope, repeat, intertwine object or compound shape, in the art of a symbol or pattern, in an opacity mask of a symbol's art or a pattern's tile that is written as a copy of its art, in art cut to a clipping object that isn't a path, or in a group or layer whose own fills, strokes or effects change its objects, when they have more than 32 Warps on the object and effects on their fills and strokes in all or draw unlike their drawn look, and past the first 256 envelopes, images with a Warp, paths with a Warp or an effect on a fill or stroke and objects of type with a Warp or 1,024 comparisons with artboards, or once the effects compared have made 8 million points or 32 million lines";
+pub(in crate::ai_editing) const OUTLINE_WORK: &str = "paths, compound paths and groups with Zig Zag or Pucker & Bloat are written as their drawn look, without their live effects, in the editing data for other apps once the effects compared with drawn looks have made 8 million points or 32 million lines";
 pub(in crate::ai_editing) const STYLE_LINKS: &str = "links to graphic styles are left out of the editing data for other apps on type written as its outlines, images, symbol instances, knockout shapes and other objects that aren't written with their graphic style";
 
 /// Where a symbol's art is written ([`Writer::live_envelopes`]).
@@ -560,6 +561,14 @@ pub(super) fn copy_loses_warp(styled: Option<&StyledMap>) -> bool {
 /// stroke that paints: one the reader compares with its drawn look, with one of its checks?
 fn compared_path(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && crate::import::bends_path(&n.appearance)
+}
+
+/// Has `n`, which isn't type, a Zig Zag or Pucker & Bloat that shows on the object: one whose outline
+/// the reader compares with the drawn look's? (The other objects it compares that aren't under a Warp,
+/// with dashes aligned to corners or one centered width array, are never written with a style.)
+fn outline_compared(n: &Node) -> bool {
+    !matches!(n.kind, NodeKind::Text(_))
+        && n.appearance.effects.iter().any(|e| e.visible && matches!(e.id.as_str(), "distort.zigZag" | "distort.puckerBloat"))
 }
 
 /// Is `n` a path or compound path whose appearance the reader reads with its Warps and the effects on
@@ -1517,8 +1526,39 @@ impl Writer<'_> {
     /// take. The gradients of type are placed where the type draws them, and only type has a style with
     /// patterns ([`type_paints`]). A style of its own that isn't written leaves no gradient or
     /// pattern definition, no objects counted for one and no warning behind
-    /// ([`Self::definitions_rollback`]).
+    /// ([`Self::definitions_rollback`]). `None` too, with a warning, for an object that the reader has
+    /// no room left to compare ([`Self::outline_fits`]).
     pub(in crate::ai_editing) fn object_style(&mut self, n: &Node, orig: &Node) -> Option<String> {
+        if !outline_compared(orig) {
+            return self.style_read(n, orig);
+        }
+        let mark = self.definitions_mark();
+        let name = self.style_read(n, orig)?;
+        if self.outline_fits(orig) {
+            return Some(name);
+        }
+        self.definitions_rollback(mark);
+        self.warn(OUTLINE_WORK);
+        None
+    }
+
+    /// Do the geometry effects of `orig` fit in what is left for this file's comparisons with drawn
+    /// looks ([`crate::import::save_work`])? What they make is taken from it, once for each object.
+    fn outline_fits(&mut self, orig: &Node) -> bool {
+        if let Some(fits) = self.outlines_fit.get(&orig.id) {
+            return *fits;
+        }
+        let work = match &mut self.warped_type {
+            Some(save) => &mut save.work,
+            None => &mut self.effect_work,
+        };
+        let fits = work.work_out(orig).is_some();
+        self.outlines_fit.insert(orig.id, fits);
+        fits
+    }
+
+    /// [`Self::object_style`], whatever the reader's comparisons have left.
+    fn style_read(&mut self, n: &Node, orig: &Node) -> Option<String> {
         if let NodeKind::Group { children, .. } = &orig.kind
             && bakes_members(orig)
             && (!children.iter().all(|c| self.member_keeps_outline(c)) || pathfinder_changes(orig, children))
@@ -1906,7 +1946,9 @@ impl Writer<'_> {
         let mut warped: Vec<Option<Rect>> = self.styled.values().filter(|n| !drawn_alone.contains(&n.id)).filter(paths).map(place).collect();
         warped.extend(definitions.clone().filter(paths).map(|_| no_page));
         others.extend(definitions.filter(|n| warped_image(n)).map(|_| None));
-        crate::import::WarpedTypeSave::new(doc.artboards.iter().map(|a| a.rect).chain(art), &others, &warped)
+        let mut save = crate::import::WarpedTypeSave::new(doc.artboards.iter().map(|a| a.rect).chain(art), &others, &warped);
+        save.work = self.effect_work;
+        save
     }
 
     /// Does a clipping path in `n`, or in the symbols that it shows, cut one of the [`envelopes`] there

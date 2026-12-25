@@ -101,7 +101,7 @@ pub use ai::blend_work;
 #[cfg(test)]
 pub(crate) use ai::objects_read;
 #[cfg(test)]
-pub(crate) use ai::{ART_STYLE_PARSES, ENVELOPE_DRAWN, ENVELOPE_TYPE_DRAWN, PAINTED_VISITS, WARPED_TYPE_DRAWN};
+pub(crate) use ai::{ART_STYLE_PARSES, ENVELOPE_DRAWN, ENVELOPE_TYPE_DRAWN, OPEN_WORK_LIMIT, PAINTED_VISITS, SAVE_WORK_LIMIT, WARPED_TYPE_DRAWN};
 pub(crate) use ai::{
     BLEND_BUDGET, BLEND_PLUGIN, BRUSH_MANAGER, BrushesRead, DEFORM_PLUGIN, EnvelopeGridPoint, MAX_ASSET_ARTS, MAX_ASSET_MEMBERS, MAX_ASSET_TAGGED,
     MAX_ASSETS, MAX_BLEND_KEYS, MAX_BLEND_OBJECTS, MAX_CHECKED as ENVELOPE_CHECKS, MAX_EDITING_OBJECTS, MAX_GRADIENT_STOPS, MAX_KEY_SLOTS,
@@ -111,7 +111,7 @@ pub(crate) use ai::{
     read_style_list, symbol_art_member, texts_in, turn_brush_art_over, type_as_read, warp_number, wrapped_around,
 };
 pub use ai::{LINKED_PLACEHOLDERS, LINKED_PREVIEWS, NameEncoding, STYLES_UNREAD};
-pub(crate) use ai::{WarpedTypeSave, bends_path, path_row_takes, warps};
+pub(crate) use ai::{WarpedTypeSave, bends_path, path_row_takes, save_work, warps};
 pub(crate) use ate::{
     MAX_BYTES as MAX_TEXT_DOCUMENT, MAX_FRAMES, MAX_KERN_RUNS, MAX_SEGMENTS, MAX_SHEETS as MAX_TEXT_SHEETS, MAX_SPACING_NUMBER, MAX_STORY,
     MAX_STYLE_NAME_BYTES, MAX_TAB_POSITION, MAX_TABS, MAX_VALUES as MAX_TEXT_VALUES, NORMAL_CHAR_STYLE, NORMAL_PARA_STYLE, STRAIGHT_TURN,

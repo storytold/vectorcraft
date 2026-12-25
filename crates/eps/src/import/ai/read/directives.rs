@@ -1047,7 +1047,8 @@ impl<'a> Reader<'a> {
     /// Lend `sub`, a reader of a definition, what this import may still spend on laying out blends,
     /// checking envelopes, aligned dashes, the colors of drawn looks and groups with drawn looks put
     /// back in them, listing the type beside type that lost its look, keeping placed PDFs in
-    /// symbols, cutting type into horizontal blocks and the styles of its runs
+    /// symbols, cutting type into horizontal blocks and the styles of its runs, and what geometry
+    /// effects may still make for the comparisons with drawn looks
     /// ([`Reader::take_back_budgets`] takes back what is left).
     fn lend_budgets(&mut self, sub: &mut Reader<'_>) {
         sub.type_state.totals = self.type_state.totals;
@@ -1737,6 +1738,28 @@ mod tests {
         let mut reader = Reader::new(b"");
         reader.define_brush_art(format!("(A)\n0 A\n{}", blend()).as_bytes());
         assert!(reader.blend_budget < super::super::types::BLEND_BUDGET, "a brush's blend");
+    }
+
+    /// The readers of definitions, one inside another too, take what geometry effects make for their
+    /// comparisons from the import's one budget.
+    #[test]
+    fn readers_of_definitions_share_the_budget_for_effects() {
+        use vectorcraft_effects::EffectWork;
+        let mut reader = Reader::new(b"");
+        reader.envelope_spent.work = EffectWork::new(100, 200);
+        let mut outer = Reader::new(b"");
+        reader.lend_budgets(&mut outer);
+        assert!(outer.envelope_spent.work.take(EffectWork::new(30, 30)));
+        let mut inner = Reader::new(b"");
+        outer.lend_budgets(&mut inner);
+        assert!(inner.envelope_spent.work.take(EffectWork::new(50, 50)));
+        outer.take_back_budgets(&mut inner);
+        reader.take_back_budgets(&mut outer);
+        assert_eq!(reader.envelope_spent.work, EffectWork::new(20, 120));
+        let mut next = Reader::new(b"");
+        reader.lend_budgets(&mut next);
+        assert!(!next.envelope_spent.work.take(EffectWork::new(21, 21)), "an anchor more than is left");
+        assert!(next.envelope_spent.work.take(EffectWork::new(20, 21)));
     }
 
     /// Envelopes in symbols' definitions are checked within the import's one count of checks.

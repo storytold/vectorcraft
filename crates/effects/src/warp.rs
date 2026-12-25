@@ -20,8 +20,12 @@ pub fn map_version(p: &Value) -> u32 {
 
 /// Apply a warp to `path` using box `b`, making at most `max` anchors ([`map_nonlinear_within`]).
 pub fn warp(path: &PathData, b: Rect, style: WarpStyle, p: &Value, max: usize) -> PathData {
-    let piece = b.width().hypot(b.height()) / 24.0;
-    map_nonlinear_within(path, piece, max, warp_map(b, style, p))
+    map_nonlinear_within(path, piece(b), max, warp_map(b, style, p))
+}
+
+/// About how long the pieces are that [`warp`] splits a path into for box `b`.
+pub(crate) fn piece(b: Rect) -> f64 {
+    b.width().hypot(b.height()) / 24.0
 }
 
 /// The point map a warp of `style` with params `p` applies to box `b`: what [`warp`] moves each

@@ -1001,10 +1001,11 @@ impl Reader<'_> {
 /// array, no colors and no group with drawn looks put back in it against a drawn look, so it spends
 /// none of the import's checks ([`super::MAX_CHECKED`], [`super::MAX_DASH_CHECKS`],
 /// [`super::super::brush::MAX_LOOK_COMPARISONS`], [`super::member_looks::MAX_WORK`]), which are the
-/// layers' reader's. It reads no placed PDF in a symbol.
+/// layers' reader's, and works out no geometry effect for one. It reads no placed PDF in a symbol.
 fn reader_aside(data: &[u8]) -> Reader<'_> {
     let mut r = Reader::new(data);
     (r.envelope_checks, r.dash_checks, r.look_comparisons, r.member_looks.left) = (0, 0, 0, 0);
+    r.envelope_spent.work = vectorcraft_effects::EffectWork::new(0, 0);
     r.symbol_pdfs = SymbolPdfs::none();
     r
 }

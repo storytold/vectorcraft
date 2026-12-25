@@ -146,6 +146,27 @@ impl Budget {
     pub(crate) fn plus(self, cost: Self) -> Self {
         Self { anchors: self.anchors.saturating_add(cost.anchors), lines: self.lines.saturating_add(cost.lines) }
     }
+
+    /// This cost `times` over.
+    pub(crate) fn times(self, times: usize) -> Self {
+        Self { anchors: self.anchors.saturating_mul(times), lines: self.lines.saturating_mul(times) }
+    }
+
+    /// Spend `cost` when it fits; nothing is spent when it doesn't (`false`).
+    pub(crate) fn take(&mut self, cost: Self) -> bool {
+        let fits = self.fits(cost);
+        if fits {
+            *self = self.minus(cost);
+        }
+        fits
+    }
+
+    /// Spend `cost`, or all that is left when it is more (`false`).
+    fn spend(&mut self, cost: Self) -> bool {
+        let fits = self.fits(cost);
+        *self = self.minus(cost);
+        fits
+    }
 }
 
 /// Evaluate the visible geometry effects of `effects` on `path`, in order. `bounds` is the
@@ -416,7 +437,7 @@ pub(crate) fn apply_geometry_carrying_within(
     carry: Option<&mut Carry>,
 ) -> PathData {
     // Without overlays to show, the chain runs its plug-ins and always comes to its end.
-    chain(effects, path, bounds, ctx, budget, (carry, None)).unwrap_or_else(|| path.clone())
+    chain(effects, path, bounds, ctx, budget, (carry, None, None)).unwrap_or_else(|| path.clone())
 }
 
 /// [`apply_geometry_bez_carrying`], also gathering what its live-effect plug-ins show besides
@@ -432,7 +453,7 @@ pub fn apply_geometry_bez_showing(
     (overlays, steps): (&mut Vec<Arc<Overlay>>, &mut Steps),
 ) -> Option<(BezPath, Carry)> {
     let mut carry = Carry::default();
-    let out = chain(effects, &PathData::from_bezpath(path), bounds, ctx, Budget::EFFECTS, (Some(&mut carry), Some((overlays, steps))))?;
+    let out = chain(effects, &PathData::from_bezpath(path), bounds, ctx, Budget::EFFECTS, (Some(&mut carry), Some((overlays, steps)), None))?;
     Some((out.to_bezpath(), carry))
 }
 
@@ -491,30 +512,27 @@ pub(crate) type Showing<'a> = (&'a mut Vec<Arc<Overlay>>, &'a mut Steps);
 /// [`apply_geometry_carrying_within`]. Given `showing`, it gathers what its live-effect plug-ins
 /// show besides geometry into its overlays and takes their results from their cache alone
 /// ([`vectorcraft_plugins::effect::cached`]): `None` when one isn't there. The other effects' results
-/// then come from its [`Steps`] when they ran on the same input before.
+/// then come from its [`Steps`] when they ran on the same input before. Given `work`, it takes what
+/// `path` and each effect's result cost from it: `None` once one doesn't fit, before that effect is
+/// worked out where [`expected`] tells.
 pub(crate) fn chain(
     effects: &[Effect],
     path: &PathData,
     bounds: Rect,
     ctx: &GeomContext,
     budget: Budget,
-    (mut carry, mut showing): (Option<&mut Carry>, Option<Showing<'_>>),
+    (mut carry, mut showing, mut work): (Option<&mut Carry>, Option<Showing<'_>>, Option<&mut Budget>),
 ) -> Option<PathData> {
-    // `budget` raised to what `path` costs, measured once, and only for a path that has geometry
-    // effects.
-    let has_stroke = match (ctx.item, ctx.appearance) {
-        (Some(idx), Some(app)) => match app.items.get(idx) {
-            Some(AppearanceItem::Stroke(s)) => !s.paint.is_none() && s.width > 0.0,
-            Some(AppearanceItem::Fill(_)) => false,
-            None => ctx.stroke.is_some_and(|s| !s.paint.is_none() && s.width > 0.0),
-        },
-        _ => ctx.stroke.is_some_and(|s| !s.paint.is_none() && s.width > 0.0),
-    };
-    let style_safe = ctx.rule == FillRule::NonZero && !has_stroke;
+    let style_safe = ctx.rule == FillRule::NonZero && !strokes(ctx);
     let visible_fx: Vec<&Effect> = effects.iter().filter(|e| e.visible && is_geometry(&e.id)).collect();
     let fx = optimize_geometry_effects(&visible_fx, style_safe);
+    if !fx.is_empty() && work.as_deref_mut().is_some_and(|left| !left.take(Budget::of(path))) {
+        return None;
+    }
     // What the object's own Transform effects do to the raster effects of the fill or stroke.
     let owner = ctx.item.and(ctx.appearance).and_then(|a| ctx.ran.or_else(|| crate::raster::contents_step(&a.effects, ctx.seed)));
+    // `budget` raised to what `path` costs, measured once, and only for a path that has geometry
+    // effects.
     let mut limit = None;
     let mut cur = path.clone();
     let mut b = bounds;
@@ -534,6 +552,9 @@ pub(crate) fn chain(
         let mut p = crate::raster::geometry_params(&ran, index.and_then(|i| ran.get(i)).unwrap_or(e), owner, ctx.seed);
         distort::pin_reference(&e.id, &mut p, ctx.seed, |back| cur.transformed(back).bounds());
         let limit = *limit.get_or_insert_with(|| budget.at_least(Budget::of(path)));
+        if work.as_deref().is_some_and(|left| !left.fits(expected(&e.id, &p, &cur, b, ctx.seed, limit))) {
+            return None;
+        }
         let next = match (showing.as_mut(), vectorcraft_plugins::effect::plugin_id(&e.id)) {
             (Some((out, _)), Some(plugin)) => {
                 let ran = vectorcraft_plugins::effect::cached(plugin, &p, &cur, b, ctx.rule, ctx.paints())?;
@@ -551,6 +572,10 @@ pub(crate) fn chain(
             }
             (None, _) => apply_one(&e.id, &p, &cur, b, &ctx.at(effects, e), limit, false),
         };
+        // A result past the limit is left out, and took as much work as one that reaches it.
+        if work.as_deref_mut().is_some_and(|left| !left.spend(next.as_ref().map_or(limit, Budget::of))) {
+            return None;
+        }
         if let Some(next) = next {
             if let Some(c) = carry.as_deref_mut() {
                 c.push(Carry::of(&e.id, &p, b, cur.bounds(), next.bounds(), ctx.seed));
@@ -568,6 +593,38 @@ pub(crate) fn chain(
         }
     }
     Some(cur)
+}
+
+/// Does what the effects of `ctx` are on have a stroke that paints: the stroke they sit on, or the
+/// object's?
+fn strokes(ctx: &GeomContext) -> bool {
+    let paints = |s: &StrokeLayer| !s.paint.is_none() && s.width > 0.0;
+    match ctx.item.and_then(|at| ctx.appearance?.items.get(at)) {
+        Some(AppearanceItem::Stroke(s)) => paints(s),
+        Some(AppearanceItem::Fill(_)) => false,
+        None => ctx.stroke.is_some_and(paints),
+    }
+}
+
+/// What geometry effect `id` with params `p` is expected to make of `path`, whose reference box is
+/// `b`, within `limit`: its anchors and lines, counted without making them. Distort & Transform and
+/// Warp effects have the anchors they place counted, and Convert to Shape a rectangle's; the others
+/// count as leaving `path` its own number, and can make more. Copies count the lines `path` is drawn
+/// with for each; any other result one line between each two anchors, which can be drawn with more.
+fn expected(id: &str, p: &Value, path: &PathData, b: Rect, seed: u64, limit: Budget) -> Budget {
+    let anchors = if id.starts_with("convertToShape.") {
+        4
+    } else if id.starts_with("warp.") {
+        util::mapped_anchors(path, warp::piece(b))
+    } else {
+        distort::counted_anchors(id, p, path, b, seed, limit.anchors).unwrap_or_else(|| path.anchor_count())
+    };
+    let lines = if id == "distort.transform" {
+        util::line_estimate(path).saturating_mul(distort::transform_map(b, p, seed).1.saturating_add(1))
+    } else {
+        anchors.saturating_sub(path.subpaths.len())
+    };
+    Budget { anchors: anchors.min(limit.anchors), lines: lines.min(limit.lines) }
 }
 
 /// Convenience wrapper on kurbo paths.

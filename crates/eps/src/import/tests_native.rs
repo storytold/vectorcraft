@@ -12033,6 +12033,35 @@ fn warped_paths_past_the_checks_keep_the_look() {
     assert_eq!(warped_paths(&d), (n, 1), "{notes:?}");
 }
 
+/// What the Warps of all paths make to compare them with their looks comes out of one budget for the
+/// import: with just enough for three paths all come in live, and with an anchor less the last keeps
+/// its look.
+#[test]
+fn warped_paths_share_one_budget_for_their_effects() {
+    use crate::import::OPEN_WORK_LIMIT;
+    use vectorcraft_effects::EffectWork;
+    let look = warped_rect_look();
+    let open = |n: usize, work: EffectWork| {
+        let before = OPEN_WORK_LIMIT.replace(work);
+        let (d, _) = crate::ai_alone(&private(&warped_paths_file(WarpOn::Object, n, &look))).unwrap();
+        OPEN_WORK_LIMIT.set(before);
+        d
+    };
+    let times = |work: EffectWork, n: usize| EffectWork::new(work.anchors() * n, work.lines() * n);
+    let mut plenty = EffectWork::new(1_000_000, 1_000_000);
+    let one = open(1, plenty);
+    let drawn = plenty.work_out(&one.layers[0].children().unwrap()[0]).unwrap();
+    assert!(drawn.anchors() > 8, "{drawn:?}");
+    // A path is drawn once by itself, and once more on each page it is compared with.
+    let each = (1..=4).map(|n| times(drawn, n)).find(|work| warped_paths(&open(1, *work)) == (1, 0)).unwrap();
+    let all = times(each, 3);
+    assert_eq!(warped_paths(&open(3, all)), (3, 0));
+    let short = open(3, EffectWork::new(all.anchors() - 1, all.lines()));
+    assert_eq!(warped_paths(&short), (2, 1));
+    let art = short.layers[0].children().unwrap();
+    assert!(matches!(art[2].kind, NodeKind::Group { .. }), "the last one keeps its look: {:?}", art[2]);
+}
+
 /// An art style section with style `Dashed`: a black stroke 2 units wide with butt caps, miter joins
 /// and dashes of 6 and gaps of 4, aligned to corners and path ends (`BSDashAdj`).
 fn aligned_dash_style() -> String {

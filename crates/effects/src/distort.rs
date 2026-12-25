@@ -8,7 +8,8 @@ use vectorcraft_doc::segment_length::{segment_length, segment_param, segment_poi
 use vectorcraft_doc::{Appearance, Effect};
 
 use crate::util::{
-    catmull_rom, fit_piece, flag, map_handles_within, map_nonlinear_within, mean_size, noise, normal_at, num, pieces, seed, smooth_points,
+    catmull_rom, fit_piece, flag, map_handles_within, map_nonlinear_within, mapped_anchors, mean_size, noise, normal_at, num, pieces, seed,
+    smooth_points,
 };
 
 fn diag(b: Rect) -> f64 {
@@ -27,7 +28,35 @@ pub fn free_distort(path: &PathData, b: Rect, p: &Value, max: usize) -> PathData
         let bot = c[3].lerp(c[2], u);
         top.lerp(bot, v)
     };
-    map_nonlinear_within(path, diag(b) / 16.0, max, f)
+    map_nonlinear_within(path, free_distort_piece(b), max, f)
+}
+
+/// About how long the pieces are that Free Distort splits a path into for bounding box `b`.
+fn free_distort_piece(b: Rect) -> f64 {
+    diag(b) / 16.0
+}
+
+/// How many anchors Distort & Transform effect `id` with params `p` makes of `path`, whose reference
+/// box is `b`, within `max`: counted, without making them. `None` for an effect that doesn't add
+/// anchors.
+pub(crate) fn counted_anchors(id: &str, p: &Value, path: &PathData, b: Rect, seed: u64, max: usize) -> Option<usize> {
+    match id {
+        "distort.freeDistort" => Some(mapped_anchors(path, free_distort_piece(b))),
+        "distort.roughen" => {
+            let (lens, spacing) = roughen_pieces(path, p, max);
+            Some(lens.iter().map(|&len| pieces(len, spacing, MAX_ROUGHEN_POINTS) - 1).fold(path.anchor_count(), usize::saturating_add))
+        }
+        "distort.transform" => Some(path.anchor_count().saturating_mul(transform_map(b, p, seed).1.saturating_add(1))),
+        "distort.twist" => {
+            let ang = twist_angle(num(p, "angle", 10.0));
+            (ang != 0.0).then(|| mapped_anchors(path, twist_piece(b, ang)))
+        }
+        "distort.zigZag" => {
+            let (segs, ends, ridges) = zig_zag_points(path, p, max);
+            Some(segs.saturating_mul(ridges + 1).saturating_add(ends))
+        }
+        _ => None,
+    }
 }
 
 /// The four corners (top left, top right, bottom right, bottom left) Free Distort with params `p`
@@ -80,6 +109,18 @@ fn cut_at(sp: &SubPath, places: &[(usize, f64)]) -> SubPath {
 /// Most points Roughen resamples one segment into.
 const MAX_ROUGHEN_POINTS: usize = 2000;
 
+/// The length of each segment of `path`, and how far apart [`roughen`] with params `p` spaces its
+/// points on them to make at most `max` anchors.
+fn roughen_pieces(path: &PathData, p: &Value, max: usize) -> (Vec<f64>, f64) {
+    let detail = num(p, "detail", 10.0).clamp(0.0, 100.0);
+    let spacing = if detail > 0.0 { 72.0 / detail } else { f64::INFINITY };
+    // A segment of k points adds k - 1 anchors to the path.
+    let lens: Vec<f64> =
+        path.subpaths.iter().flat_map(|sp| (0..sp.segment_count()).map(|i| segment_length(&PathSeg::Cubic(sp.segment(i)), 0.1))).collect();
+    let spacing = fit_piece(&lens, spacing, MAX_ROUGHEN_POINTS, max.saturating_sub(path.anchor_count()));
+    (lens, spacing)
+}
+
 /// Roughen: resample at `detail` points per inch and jitter each point by up to `size`. Where
 /// that would make more than `max` anchors, the points are spaced further apart until it doesn't
 /// (stacked Roughens multiply their points, #3578). At size 0 no point moves: each segment is
@@ -87,12 +128,7 @@ const MAX_ROUGHEN_POINTS: usize = 2000;
 pub fn roughen(path: &PathData, b: Rect, p: &Value, max: usize) -> PathData {
     let size = num(p, "size", 5.0).clamp(0.0, 1e4);
     let amp = if flag(p, "relative", true) { size / 100.0 * mean_size(b) } else { size };
-    let detail = num(p, "detail", 10.0).clamp(0.0, 100.0);
-    let spacing = if detail > 0.0 { 72.0 / detail } else { f64::INFINITY };
-    // A segment of k points adds k - 1 anchors to the path.
-    let lens: Vec<f64> =
-        path.subpaths.iter().flat_map(|sp| (0..sp.segment_count()).map(|i| segment_length(&PathSeg::Cubic(sp.segment(i)), 0.1))).collect();
-    let spacing = fit_piece(&lens, spacing, MAX_ROUGHEN_POINTS, max.saturating_sub(path.anchor_count()));
+    let (lens, spacing) = roughen_pieces(path, p, max);
     let mut lens = lens.iter();
     if amp == 0.0 {
         // Each segment's pieces, cut at equal lengths as `pathtools::add_points` cuts them.
@@ -654,11 +690,23 @@ pub fn tweak(path: &PathData, b: Rect, p: &Value) -> PathData {
     out
 }
 
+/// The angle, in radians, that [`twist`] turns the center by for `angle` degrees.
+fn twist_angle(angle: f64) -> f64 {
+    angle.clamp(-3600.0, 3600.0).to_radians()
+}
+
+/// About how long the pieces are that [`twist`] splits a path into for box `b` and an angle of `ang`
+/// radians.
+fn twist_piece(b: Rect, ang: f64) -> f64 {
+    let r = diag(b) / 2.0;
+    (r / 8.0).min(r / (1.0 + ang.abs() * 2.0))
+}
+
 /// Twist: rotation that is strongest at the centre and fades to zero at the bounding circle,
 /// clockwise on the page for a positive `angle`, making at most `max` anchors. Its handles follow
 /// the rotation's directional derivative, including each side of the outer circle.
 pub fn twist(path: &PathData, b: Rect, angle: f64, max: usize) -> PathData {
-    let ang = angle.clamp(-3600.0, 3600.0).to_radians();
+    let ang = twist_angle(angle);
     if ang == 0.0 {
         return path.clone();
     }
@@ -687,8 +735,7 @@ pub fn twist(path: &PathData, b: Rect, angle: f64, max: usize) -> PathData {
         let (s, co) = a.sin_cos();
         c + Vec2::new(d.x * co - d.y * s, d.x * s + d.y * co)
     };
-    let piece = (r / 8.0).min(r / (1.0 + ang.abs() * 2.0));
-    map_handles_within(path, piece, max, f, |p, h| {
+    map_handles_within(path, twist_piece(b, ang), max, f, |p, h| {
         let v = h - p;
         if !v.hypot().is_finite() {
             return f(p);
@@ -730,6 +777,17 @@ struct Ridge {
     h_out: f64,
 }
 
+/// The segments of `path`, the points [`zig_zag`] adds at the ends of its open subpaths, and the
+/// ridges it gives each segment with params `p`: as many as make at most `max` anchors.
+fn zig_zag_points(path: &PathData, p: &Value, max: usize) -> (usize, usize, usize) {
+    // Each segment makes `ridges + 1` points, and an open path's end one more (all its anchors
+    // when it has no segment). With no ridges, that is at most the path's own anchors.
+    let segs = path.subpaths.iter().map(SubPath::segment_count).fold(0, usize::saturating_add);
+    let ends: usize = path.subpaths.iter().filter(|sp| !sp.closed).map(|sp| if sp.segment_count() > 0 { 1 } else { sp.anchors.len() }).sum();
+    let fit = (max.saturating_sub(ends) / segs.max(1)).saturating_sub(1);
+    (segs, ends, (num(p, "ridges", 4.0).clamp(0.0, 100.0) as usize).min(fit))
+}
+
 /// Zig Zag: `ridges` extra points per segment, evenly spaced along its length and alternately
 /// displaced along the normal. The ridge on a corner between straight segments stands square to the
 /// line between the points one step before and after it, so it leans toward the segment with the
@@ -744,12 +802,7 @@ struct Ridge {
 pub fn zig_zag(path: &PathData, b: Rect, p: &Value, max: usize) -> PathData {
     let size = num(p, "size", 10.0).clamp(-1e4, 1e4);
     let amp = if flag(p, "relative", false) { size / 100.0 * mean_size(b) } else { size };
-    // Each segment makes `ridges + 1` points, and an open path's end one more (all its anchors
-    // when it has no segment). With no ridges, that is at most the path's own anchors.
-    let segs = path.subpaths.iter().map(SubPath::segment_count).fold(0, usize::saturating_add);
-    let ends: usize = path.subpaths.iter().filter(|sp| !sp.closed).map(|sp| if sp.segment_count() > 0 { 1 } else { sp.anchors.len() }).sum();
-    let fit = (max.saturating_sub(ends) / segs.max(1)).saturating_sub(1);
-    let ridges = (num(p, "ridges", 4.0).clamp(0.0, 100.0) as usize).min(fit);
+    let (_, _, ridges) = zig_zag_points(path, p, max);
     let smooth = smooth_points(p);
     let mut subs = vec![];
     for sp in &path.subpaths {

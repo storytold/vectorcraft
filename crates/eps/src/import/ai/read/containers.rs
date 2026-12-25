@@ -1804,6 +1804,7 @@ impl<'a> Reader<'a> {
         // In Edit Contents, a grid that draws the contents elsewhere than the drawn art is checked
         // again moved onto that art.
         if !alike
+            && !self.envelope_spent.refused
             && self.envelope_checks > 0
             && let Some(kind) = crate::import::ai::envelope::moved_onto(&shown, &plain)
         {

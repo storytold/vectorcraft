@@ -961,7 +961,7 @@ fn an_overlay_is_left_out_with_geometry_past_the_budget() {
     let (bounds, ctx) = (square.bounds().unwrap(), GeomContext::default());
     let shown = |budget: Budget| {
         let mut overlays = Vec::new();
-        let path = crate::geometry::chain(&effects, &square, bounds, &ctx, budget, (None, Some((&mut overlays, &mut Steps::default()))));
+        let path = crate::geometry::chain(&effects, &square, bounds, &ctx, budget, (None, Some((&mut overlays, &mut Steps::default())), None));
         (path, overlays.iter().map(|o| (**o).clone()).collect::<Vec<Overlay>>())
     };
     // Drawing runs the plug-in, which leaves its result in the cache the canvas reads.

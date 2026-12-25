@@ -13,6 +13,7 @@ use super::{
 use crate::import::ai::envelope::WeighedStroke;
 use craft_geom::{PathData, Vec2};
 use vectorcraft_doc::{ArrowAlign, Arrowhead};
+use vectorcraft_effects::EffectWork;
 
 #[cfg(test)]
 thread_local! {
@@ -999,8 +1000,8 @@ impl<'a> Reader<'a> {
         let appearance = read.and_then(|st| {
             // Inside a copy on `%_` lines everything is, so nothing tells the look's own copies apart.
             let copies = (!hidden).then_some(&self.hidden_ids);
-            let appearance =
-                styled(object, look, st, &paints).filter(|_| shaded_as_look(object, look, st, &paints, copies, &mut self.look_comparisons));
+            let appearance = styled(object, look, st, &paints, &mut self.envelope_spent.work);
+            let appearance = appearance.filter(|_| shaded_as_look(object, look, st, &paints, copies, &mut self.look_comparisons));
             appearance.map(|mut appearance| {
                 // Strokes and effects at the document's scale, as the art (a Large Canvas copy's is scaled up).
                 let k = space.determinant().abs().sqrt();
@@ -1018,8 +1019,11 @@ impl<'a> Reader<'a> {
         // A group with drawn looks put back in it is read only where it draws as its own drawn look:
         // the file can draw its effect unlike VectorCraft's on outlines. The check is paid for in
         // [`super::member_looks::MAX_WORK`].
-        let appearance = appearance
-            .filter(|ap| put_back.as_ref().is_none_or(|p| !unread_around && put_back_alike(p, ap, look, ids, states, hidden, self.doc.alloc_id())));
+        let appearance = appearance.filter(|ap| {
+            put_back.as_ref().is_none_or(|p| {
+                !unread_around && put_back_alike(p, ap, look, ids, states, hidden, (self.doc.alloc_id(), &mut self.envelope_spent.work))
+            })
+        });
         // An image, path or compound path with a Warp, or a path or compound path with an effect on a
         // fill or stroke, is the object only where these draw live as its drawn look, and while the
         // import has a check left for it, one however many of them it has; otherwise its drawn look
@@ -1062,8 +1066,10 @@ impl<'a> Reader<'a> {
                     crate::import::ai::DASH_CHECKS_MADE.set(crate::import::ai::DASH_CHECKS_MADE.get() + 1);
                     let layer = self.doc.alloc_id();
                     let shared = crate::import::ai::envelope::Shared { patterns: &self.doc.patterns, images: &self.doc.images, brushes: &[] };
-                    let mut spent = crate::import::ai::envelope::Spent::default();
-                    look_alike(object, &ap, look, varied.as_ref(), ids, states, hidden, layer, &shared, &[], &mut spent)
+                    let mut spent = crate::import::ai::envelope::Spent::with_work(self.envelope_spent.work);
+                    let alike = look_alike(object, &ap, look, varied.as_ref(), ids, states, hidden, layer, &shared, &[], &mut spent);
+                    self.envelope_spent.work = spent.work;
+                    alike
                 };
                 alike.then_some(ap)
             }
@@ -1874,7 +1880,8 @@ fn moves_of(st: &crate::import::ai::style::ArtStyle) -> Moves {
 }
 
 /// [`look_alike`] for a group with drawn looks put back in it, which paints with solid colors only.
-/// A hidden one is compared with every object in it shown, as its drawn look is.
+/// A hidden one is compared with every object in it shown, as its drawn look is. What geometry effects
+/// make for the comparison is taken from `work`.
 fn put_back_alike(
     put_back: &PutBack,
     appearance: &Appearance,
@@ -1882,16 +1889,18 @@ fn put_back_alike(
     copies: (&HashSet<NodeId>, &HashSet<NodeId>),
     states: (&HashMap<NodeId, bool>, &HashSet<NodeId>),
     hidden: bool,
-    layer: NodeId,
+    (layer, work): (NodeId, &mut EffectWork),
 ) -> bool {
     let shared = crate::import::ai::envelope::Shared { patterns: &[], images: &Default::default(), brushes: &[] };
-    let mut spent = crate::import::ai::envelope::Spent::default();
+    let mut spent = crate::import::ai::envelope::Spent::with_work(*work);
     let weighed = put_back.weighed(appearance, !look.visible);
     let mut group = put_back.group.clone();
     if !look.visible {
         show_members(&mut group);
     }
-    look_alike(&group, appearance, look, weighed.as_ref(), copies, states, hidden, layer, &shared, &[], &mut spent)
+    let alike = look_alike(&group, appearance, look, weighed.as_ref(), copies, states, hidden, layer, &shared, &[], &mut spent);
+    *work = spent.work;
+    alike
 }
 
 /// Does `appearance` stroke with dashes aligned to corners and path ends?
@@ -2048,8 +2057,10 @@ fn only_images(look: &Node, depth: usize) -> bool {
 /// `object`'s appearance with style `st`, its drawn look `look`: `None` when the style isn't one
 /// this reads, asks a group for fills or strokes, has Pathfinder effects on anything but a group
 /// with no fills or strokes, moves the outline of an object it isn't read on ([`moves_with`]), or
-/// paints an object other than type with a gradient of its own that an image look can't place.
-fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, paints: &StylePaints) -> Option<Appearance> {
+/// paints an object other than type with a gradient of its own that an image look can't place. `None`
+/// also when its outline is compared with the drawn look's and its geometry effects need more than
+/// `work` has left; what they make for that is taken from it.
+fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, paints: &StylePaints, work: &mut EffectWork) -> Option<Appearance> {
     use crate::import::ai::style::StyleItem;
     // A text object's slot (an empty group standing for it) takes the style as the type will.
     let slot = slot_of(object.name.as_deref()).is_some();
@@ -2196,11 +2207,19 @@ fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, p
     let puckers = st.effects.iter().any(|e| e.id == "distort.puckerBloat" && e.params["amount"].as_f64() != Some(0.0));
     if !slot && (puckers || has("distort.zigZag")) {
         let read = if puckers { puckers_whole(object, &appearance) } else { !matches!(object.kind, NodeKind::Group { .. }) };
-        if !read || !draws_look_outline(object, &appearance, look) {
+        if !read || !fits_work(object, &appearance, work) || !draws_look_outline(object, &appearance, look) {
             return None;
         }
     }
     heads_placed(object, look, appearance, paints.space)
+}
+
+/// Does what the geometry effects of `object` with `appearance` make fit in what is left of `work`?
+/// It is taken from it.
+fn fits_work(object: &Node, appearance: &Appearance, work: &mut EffectWork) -> bool {
+    let mut live = object.clone();
+    live.appearance = appearance.clone().into();
+    work.work_out(&live).is_some()
 }
 
 /// Does everything `object` paints with `appearance` move with its outline under Pucker & Bloat: is
@@ -2937,6 +2956,11 @@ mod tests {
     use super::*;
     use craft_geom::shapes;
     use vectorcraft_doc::ImageObject;
+
+    /// [`super::styled`] with plenty left for geometry effects.
+    fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, paints: &StylePaints) -> Option<Appearance> {
+        super::styled(object, look, st, paints, &mut EffectWork::new(1_000_000, 4_000_000))
+    }
 
     /// Radial gradients lie at the same place when their ellipses do, whichever of its points or axes
     /// each gives, and not when the ellipses are further apart than the numbers round to; the same
