@@ -511,17 +511,25 @@ pub(super) fn use_artboards(cmd: &str, p: &Value) -> Result<Option<bool>> {
 /// with one artboard, the bounds of its visible art, and `p` without the artboard choice. `None`
 /// when `useArtboards` is absent, null or true. The objects that `left_out` picks (layers or
 /// objects the format leaves out, see [`hidden_nodes`]) are not measured, and a document with no
-/// other visible art is refused. `objects` says whether `left_out` can pick more than layers. A
-/// layer's own appearance is measured without its template sublayers
+/// other visible art is refused. `objects` says whether `left_out` can pick more than layers. The
+/// bounds hold brush art unless the format measures its page by paths ([`page_bounds`]). A layer's
+/// own appearance is measured without its template sublayers
 /// ([`Document::without_template_sublayers`]). The document returned keeps their art, on the page or
 /// off it.
-pub(super) fn art_page(cmd: &str, doc: &Document, p: &Value, objects: bool, left_out: impl Fn(&Node) -> bool) -> Result<Option<(Document, Value)>> {
+pub(super) fn art_page(
+    cmd: &str,
+    format: &str,
+    doc: &Document,
+    p: &Value,
+    objects: bool,
+    left_out: impl Fn(&Node) -> bool,
+) -> Result<Option<(Document, Value)>> {
     if use_artboards(cmd, p)? != Some(false) {
         return Ok(None);
     }
     let doc = &*doc.without_edit_modes();
     let doc = &*doc.with_open_fills_hidden();
-    let bounds = bounds_without(&doc.without_template_sublayers(), objects, &left_out)
+    let bounds = bounds_without(&doc.without_template_sublayers(), format, objects, &left_out)
         .ok_or_else(|| bad(cmd, "nothing to export: the document has no visible art"))?;
     let mut q = super::export::without_artboards(p);
     if let Some(o) = q.as_object_mut() {
@@ -542,10 +550,22 @@ pub fn export_art_bounds(doc: &Document, format: &str) -> Option<Rect> {
     let doc = &*doc.with_open_fills_hidden();
     let brushes = vectorcraft_brush::BrushLookup::default();
     let plot = format == "hpgl";
-    bounds_without(doc, plot, &|n| plot && vectorcraft_cad::hpgl::write::plots_nothing(doc, &brushes, n))
+    bounds_without(doc, format, plot, &|n| plot && vectorcraft_cad::hpgl::write::plots_nothing(doc, &brushes, n))
 }
 
-/// The bounds of the visible art of `doc` with the objects that `left_out` picks hidden
+/// Whether the page of a format is measured by plain paths and strokes. HP-GL plots the paths;
+/// DXF and DWG use the region to set the drawing's origin and omit objects wholly outside it.
+pub(super) fn page_uses_paths(format: &str) -> bool {
+    matches!(format, "hpgl" | "dxf" | "dwg")
+}
+
+/// The bounds of the art of `doc` as it is held for a `format` file, including brush art unless the
+/// page uses paths.
+fn page_bounds(doc: &Document, format: &str) -> Option<Rect> {
+    if page_uses_paths(format) { vectorcraft_render::encode::art_bounds_as_held(doc) } else { vectorcraft_render::encode::output_bounds_as_held(doc) }
+}
+
+/// The bounds ([`page_bounds`]) of the visible art of `doc` with the objects that `left_out` picks hidden
 /// ([`hidden_nodes`]) and the ones in the art of the symbols that instances show taken out
 /// ([`without_nodes`]: symbol art is measured with its hidden objects). An instance of a symbol
 /// whose art is all picked or hidden inside its root is hidden too, and so is a repeat of only such
@@ -565,7 +585,7 @@ pub fn export_art_bounds(doc: &Document, format: &str) -> Option<Rect> {
 /// instance whose own effect uses its art, or whose art a compound shape or an effect around it is
 /// made from, is then measured on a copy of its symbol ([`with_used_symbols`]) with only picked
 /// layers taken out, and stays an instance when its symbol has 9-slice guides.
-fn bounds_without(doc: &Document, objects: bool, left_out: &dyn Fn(&Node) -> bool) -> Option<Rect> {
+fn bounds_without(doc: &Document, format: &str, objects: bool, left_out: &dyn Fn(&Node) -> bool) -> Option<Rect> {
     let brushes = vectorcraft_brush::BrushLookup::default();
     let (with_used, used) = objects.then(|| with_used_symbols(doc, &brushes)).flatten().unzip();
     let (doc, used) = (with_used.as_ref().unwrap_or(doc), used.unwrap_or_default());
@@ -677,7 +697,7 @@ fn bounds_without(doc: &Document, objects: bool, left_out: &dyn Fn(&Node) -> boo
         })
         .collect();
     if layers.is_none() && symbols.is_empty() {
-        return vectorcraft_render::encode::art_bounds_as_held(src);
+        return page_bounds(src, format);
     }
     let copy = |symbol: &str| format!("{symbol}{separator}placed");
     let boxed = boxed_art(src);
@@ -713,7 +733,7 @@ fn bounds_without(doc: &Document, objects: bool, left_out: &dyn Fn(&Node) -> boo
         copy_placement(&mut d, &from, &s.name);
         d.symbols.push(s);
     }
-    vectorcraft_render::encode::art_bounds_as_held(&d)
+    page_bounds(&d, format)
 }
 
 /// The shortest run of NUL characters that no symbol name of `doc` holds: a symbol's name followed
@@ -1771,7 +1791,7 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
     let plot = f.id == "hpgl";
     let left_out = |n: &Node| plot && vectorcraft_cad::hpgl::write::plots_nothing(doc, &brushes, n);
     if use_artboards == Some(false)
-        && let Some((art, q)) = art_page(C, doc, p, plot, left_out)?
+        && let Some((art, q)) = art_page(C, f.id, doc, p, plot, left_out)?
     {
         return encode_files(&art, f, &q, base);
     }

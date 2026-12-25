@@ -1891,7 +1891,7 @@ fn items(
         // SVG of one artboard takes the artboard's name as its title (#3544), and this one stands
         // for the whole document.
         let (whole, region) = if art && rows.iter().any(|r| r.format.id != "pdf") {
-            let bounds = vectorcraft_render::encode::art_bounds(doc).ok_or_else(|| bad(C, "nothing to export: the document has no visible art"))?;
+            let bounds = vectorcraft_render::encode::output_bounds(doc).ok_or_else(|| bad(C, "nothing to export: the document has no visible art"))?;
             (Arc::new(single_artboard(doc, bounds, &doc.title)), bounds)
         } else {
             (doc.clone(), Rect::ZERO)

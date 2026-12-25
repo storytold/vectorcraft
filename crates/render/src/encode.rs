@@ -272,8 +272,9 @@ fn vp8_partition_at_limit(file: &[u8]) -> bool {
 /// each measured by [`crate::effect_bounds`]: with its strokes and its effects (the effects of
 /// groups, layers, type and images included), symbol instances by their art, and a Shaper group
 /// without effects of its own by the art it shows. A layer's own fills, strokes and effects are
-/// measured without its template sublayers ([`Document::without_template_sublayers`]). `None` when
-/// nothing would be drawn.
+/// measured without its template sublayers ([`Document::without_template_sublayers`]). A brushed
+/// stroke is measured by its width: [`output_bounds`] holds the brush art too. `None` when nothing
+/// would be drawn.
 pub fn art_bounds(doc: &Document) -> Option<Rect> {
     art_bounds_as_held(&doc.without_template_sublayers())
 }
@@ -286,12 +287,26 @@ pub fn art_bounds_as_held(doc: &Document) -> Option<Rect> {
     drawn.layers.iter().fold(None, |acc, l| craft_geom::union_opt(acc, drawn_bounds(&symbols, l)))
 }
 
-/// The first artboard (else the art, [`art_bounds`]) rendered with a transparent background, its
+/// [`art_bounds`] grown to the brush art that brushed strokes draw: the page of an export that is
+/// the size of its art. `None` when nothing would be drawn.
+pub fn output_bounds(doc: &Document) -> Option<Rect> {
+    output_bounds_as_held(&doc.without_template_sublayers())
+}
+
+/// [`output_bounds`] of `doc` with the art of its template sublayers, as [`art_bounds_as_held`]
+/// measures it.
+pub fn output_bounds_as_held(doc: &Document) -> Option<Rect> {
+    let drawn = doc.with_open_fills_hidden();
+    let symbols = drawn.symbol_boxes();
+    drawn.layers.iter().fold(art_bounds_as_held(&drawn), |acc, l| craft_geom::union_opt(acc, fx::brush_art_bounds(&symbols, l)))
+}
+
+/// The first artboard (else the art, [`output_bounds`]) rendered with a transparent background, its
 /// longer side `max_side` pixels: the picture of a native file's embedded preview, and of the
 /// thumbnail `vectorcraft-cli thumbnail` writes for file managers. `None` when the document has
 /// no artboard and no art, or the region can't be rendered at that size ([`crate::raster_size`]).
 pub fn first_artboard(doc: &Document, max_side: u32) -> Option<Rendered> {
-    let r = doc.artboards.first().map(|a| a.rect).or_else(|| art_bounds(doc))?;
+    let r = doc.artboards.first().map(|a| a.rect).or_else(|| output_bounds(doc))?;
     let scale = f64::from(max_side) / r.width().max(r.height());
     crate::raster_size(r, scale).ok()?;
     Some(Renderer::new().render_region(&doc.without_template_sublayers(), r, scale, false))
@@ -770,19 +785,9 @@ fn drawn_bounds_with(symbols: &SymbolBoxes, n: &Node, held: Option<&Arc<Node>>, 
 
 /// `n`, a group or layer that doesn't clip, without the hidden objects, guides and template layers
 /// in it and in the groups and layers in it that don't clip, or `None` when it holds none of them
-/// or is anything else. A Shaper group keeps all its members, and so does a group or layer with a
-/// visible geometry, Pathfinder, Crop Marks or 3D effect, or with a visible effect on one of its
-/// own visible fills or strokes.
+/// or is anything else. One whose own effects read them ([`fx::keeps_undrawn`]) keeps all its members.
 fn without_undrawn(n: &Node) -> Option<Node> {
-    use crate::effects;
-    let keeps_all = n.extras().shaper.is_some()
-        || effects::has_geometry(&n.appearance.effects)
-        || effects::has_pathfinder(n)
-        || effects::has_crop_marks(n)
-        || effects::has_revolve(n)
-        || effects::has_solid(n)
-        || n.appearance.items.iter().any(|i| i.visible() && i.effects().iter().any(|e| e.visible));
-    if keeps_all || !matches!(n.kind, NodeKind::Layer { clip: false, .. } | NodeKind::Group { clip: false, .. }) {
+    if fx::keeps_undrawn(n) || !matches!(n.kind, NodeKind::Layer { clip: false, .. } | NodeKind::Group { clip: false, .. }) {
         return None;
     }
     let undrawn = |c: &Node| !c.visible || c.is_guide() || c.is_template();

@@ -1017,6 +1017,14 @@ fn pictures_and_bounds_leave_template_sublayers_out_of_a_layers_appearance() {
         let crop = |doc: &vectorcraft_doc::Document| super::export::export_crop(doc, &[template.1]);
         assert_eq!(crop(&template.0), crop(&empty.0), "{look}: crop of a selection");
         assert_ne!(crop(&art.0), crop(&empty.0), "{look}: an ordinary sublayer counts");
+        // The crops that CSS rules use, of the layer and of an object of the template.
+        for id in [template.1, template.2] {
+            let drawn = template.0.without_template_sublayers();
+            let expected = super::export::export_crop(&template.0, &[id]);
+            assert!(expected.is_some(), "{look}: {id:?}");
+            let crop = super::export::ObjectCrops::new(&template.0, &drawn).get(id, false).map(|(crop, _)| crop);
+            assert_eq!(crop, expected, "{look}: {id:?}");
+        }
         let exported = |doc: &vectorcraft_doc::Document, id| super::isolated(doc, &[id], "Part").unwrap().0;
         assert!(exported(&template.0, template.1).node(template.2).is_some(), "{look}: the layer keeps its template for editing");
         assert!(exported(&template.0, template.2).node(template.2).is_some(), "{look}: an object of the template, chosen itself");
@@ -1055,7 +1063,7 @@ fn a_page_of_the_arts_bounds_measures_no_template_sublayers() {
     for look in LOOKS {
         let page = |sublayer| {
             let doc = dressed_layer(look, sublayer).0;
-            super::encode::art_page("document.export", &doc, &json!({"useArtboards": false}), false, |_| false).unwrap().unwrap().0.artboards[0].rect
+            super::encode::art_page("document.export", "ai", &doc, &json!({"useArtboards": false}), false, |_| false).unwrap().unwrap().0.artboards[0].rect
         };
         assert_eq!(page(Sublayer::Template), page(Sublayer::EmptyTemplate), "{look}: a template sublayer is left out");
         assert_ne!(page(Sublayer::Template), page(Sublayer::Art), "{look}: an ordinary sublayer counts");
@@ -2242,7 +2250,7 @@ fn template_type_in_a_missing_font_gives_no_substitution_warning() {
 
 /// The crop of an exported instance that has an effect leaves the template sublayer of its symbol out,
 /// as the file does, also when an instance without one, which isn't exported, shows the symbol, on its
-/// own or in a repeat that its box places.
+/// own or in a repeat that its box places. The CSS rule of the instance's picture has the crop's size.
 #[test]
 fn a_symbol_instance_crop_leaves_out_template_art_that_another_instance_keeps() {
     let crop = |sublayer, beside: &str| {
@@ -2260,12 +2268,17 @@ fn a_symbol_instance_crop_leaves_out_template_art_that_another_instance_keeps() 
             let layer = doc.layers[0].id;
             doc.insert(Some(layer), 0, other).unwrap();
         }
-        super::export::export_crop(&doc, &[id]).unwrap()
+        let css = session_of(&doc).execute("css.selection", &json!({"ids": [id.0], "rasterize": true})).unwrap()["css"].clone();
+        (super::export::export_crop(&doc, &[id]).unwrap(), css)
     };
-    let empty = crop(Sublayer::EmptyTemplate, "nothing");
-    assert_ne!(crop(Sublayer::Art, "nothing"), empty, "an ordinary sublayer counts");
+    let (empty, empty_css) = crop(Sublayer::EmptyTemplate, "nothing");
+    let (art, art_css) = crop(Sublayer::Art, "nothing");
+    assert_ne!(art, empty, "an ordinary sublayer counts");
+    assert_ne!(art_css, empty_css, "an ordinary sublayer counts in the CSS rule");
     for beside in ["nothing", "an instance", "a repeat"] {
-        assert_eq!(crop(Sublayer::Template, beside), empty, "beside it: {beside}");
+        let (template, template_css) = crop(Sublayer::Template, beside);
+        assert_eq!(template, empty, "beside it: {beside}");
+        assert_eq!(template_css, empty_css, "the CSS rule, beside it: {beside}");
     }
 }
 

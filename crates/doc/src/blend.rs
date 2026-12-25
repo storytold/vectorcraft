@@ -7911,14 +7911,20 @@ fn step_position(spec: &BlendSpec, railed: bool, j: usize, n: usize) -> (f64, f6
 /// The steps are not placed on the spine, and their objects keep the ids of the objects of the keys
 /// they are made from ([`Lerp::step`]). A pair without hidden objects gives none: its steps draw
 /// only what its keys show.
-pub fn blend_steps_from_hidden(keys: &[Arc<Node>], spec: &BlendSpec, mut each: impl FnMut(Node)) {
-    // Whether each key holds a hidden object, and type that can overflow.
+pub fn blend_steps_from_hidden(keys: &[Arc<Node>], spec: &BlendSpec, each: impl FnMut(Node)) {
+    blend_steps_from_undrawn(keys, spec, |n| !n.visible, each);
+}
+
+/// [`blend_steps_from_hidden`] for the pairs of keys that hold an object `undrawn` picks, such as one
+/// at 0% opacity: its steps draw above 0% next to a key that is not.
+pub fn blend_steps_from_undrawn(keys: &[Arc<Node>], spec: &BlendSpec, undrawn: impl Fn(&Node) -> bool, mut each: impl FnMut(Node)) {
+    // Whether each key holds an undrawn object, and type that can overflow.
     let (hides, flows): (Vec<bool>, Vec<bool>) = keys
         .iter()
         .map(|key| {
             let (mut hidden, mut flows) = (false, false);
             key.walk(&mut |n| {
-                hidden |= !n.visible;
+                hidden |= undrawn(n);
                 flows |= matches!(&n.kind, NodeKind::Text(t) if !matches!(t.kind, crate::TextKind::Point));
             });
             (hidden, flows)

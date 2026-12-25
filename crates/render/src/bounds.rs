@@ -34,6 +34,22 @@ pub fn effect_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     effect_bounds_with(symbols, n, None, None)
 }
 
+/// [`effect_bounds`] of `n` without any brush art, in live objects, symbol art, placed documents and
+/// under effects too: each brushed stroke is measured by its width. The dots of a Vector Halftone
+/// still count where the brush art they are made from puts them.
+pub fn effect_bounds_without_brush_art(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    // `symbols` may have kept measures of symbol art with its brush art.
+    let symbols = symbols.unmeasured();
+    brush_fx::without_brush_art(|| effect_bounds(&symbols, n))
+}
+
+/// [`effect_bounds`] of `n` grown to the brush art its brushed strokes draw, and to that of the
+/// objects, symbol instances and placed documents in it: what an export crops to so that it holds
+/// all of `n`.
+pub fn output_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    craft_geom::union_opt(effect_bounds(symbols, n), fx::brush_art_bounds(symbols, n))
+}
+
 impl crate::Renderer {
     /// [`effect_bounds`] of `n`, its 3D art measured as this renderer draws and keeps it
     /// (`Renderer::bounds_of`): a pass that measures the same objects again, over each
