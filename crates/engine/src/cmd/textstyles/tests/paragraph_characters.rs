@@ -513,7 +513,7 @@ fn a_character_style_replaces_the_language_and_alignment_nobody_set() {
     assert_eq!(language_and_align(&s, id), made_with());
     assert_eq!(define(&mut s, "Emphasis", given.clone()), body_gives());
     assert_eq!(define(&mut s, "Emphasis", json!({"tracking": 20.0})), made_with());
-    s.execute("text.setFormat", &json!({"ids": [id], "tracking": 70.0})).unwrap();
+    s.execute("text.setStyle", &json!({"ids": [id], "tracking": 70.0})).unwrap();
     s.execute("charStyle.apply", &json!({"name": "Emphasis", "id": id, "clearOverrides": true})).unwrap();
     assert_eq!(language_and_align(&s, id), made_with());
     assert_eq!(runs(&s, id)[0].style.tracking, 20.0);
@@ -546,7 +546,8 @@ fn a_redefined_character_style_reaches_type_in_the_documents_language() {
 fn clearing_character_overrides_keeps_the_documents_language() {
     let (mut s, id) = session_with_text("One two");
     s.execute("document.setup", &json!({"language": "German"})).unwrap();
-    s.execute("text.setFormat", &json!({"ids": [id], "language": "de", "tracking": 70.0})).unwrap();
+    s.execute("text.setFormat", &json!({"ids": [id], "language": "de"})).unwrap();
+    s.execute("text.setStyle", &json!({"ids": [id], "tracking": 70.0})).unwrap();
     s.execute("charStyle.apply", &json!({"name": NORMAL_CHAR, "id": id, "clearOverrides": true})).unwrap();
     let style = runs(&s, id)[0].style.clone();
     assert_eq!((style.language.as_deref(), style.tracking), (Some("de"), 0.0));
