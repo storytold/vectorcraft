@@ -12316,6 +12316,45 @@ fn warped_type_in_a_thread_stays_type() {
     assert!(matches!(doc.node(second).unwrap().kind, NodeKind::Text(_)));
 }
 
+/// `look` with a red square of `side` points at (2, 98 - `side`), which its type doesn't draw. On
+/// [`MARKED_PAGE`], drawn at 4 pixels a point, a square of half a point has no pixel whose neighbors
+/// all differ, and one of a point has 4 of 12,800: more than a quarter of what the page check allows
+/// of them, less than half.
+fn marked_look(look: &Node, side: f64) -> Node {
+    let mark = read_ok(&layer(&format!("{RED}{}f\n", rect_path(2.0, 2.0, 2.0 + side, 2.0 + side))));
+    let mark = art(&mark.doc)[0].clone();
+    let mut look = look.clone();
+    look.visible = true;
+    Node::group(vectorcraft_doc::NodeId(u64::MAX - 10), vec![Arc::new(look), mark])
+}
+
+/// A page that shows the square of [`marked_look`] and little of the second type object of
+/// [`warped_type_doc`].
+const MARKED_PAGE: Rect = Rect::new(0.0, 80.0, 40.0, 100.0);
+
+/// Type under a Warp on a page with an envelope opens live after the envelope spent all it may of the
+/// page's share exactly when the save kept it as type beside the envelope: with up to a quarter of
+/// what the page check allows. Without an envelope it has half.
+#[test]
+fn a_save_keeps_the_type_that_the_reader_keeps_beside_an_envelope() {
+    use super::envelope::{Spent, WarpedLook, WarpedType, WarpedTypeSave};
+    use crate::import::native::compare::{MAX_DIFFERENCE, MAX_SOLID_DIFFERENCE};
+    let (doc, looks) = warped_type_doc(2);
+    let text = doc.node(looks[1].slot).unwrap();
+    for (side, envelope, live) in [(0.5, true, true), (1.0, true, false), (1.0, false, true)] {
+        let look = marked_look(&looks[1].look, side);
+        let others: &[Option<Rect>] = if envelope { &[None] } else { &[] };
+        let mut save = WarpedTypeSave::new([MARKED_PAGE], others);
+        assert_eq!(save.opens_live(&doc, text, &look, true), live, "saved: {side} {envelope}");
+        let spent = if envelope { vec![(MARKED_PAGE, MAX_DIFFERENCE / 2.0, MAX_SOLID_DIFFERENCE / 2.0)] } else { vec![] };
+        let looks = vec![WarpedLook { slot: text.id, look, left_out: None }];
+        let spent = Spent { pages: spent, ..Default::default() };
+        let warped = WarpedType { looks, checks: 1, spent, pages: vec![MARKED_PAGE], ..Default::default() };
+        let replaced = warped.settle(&mut doc.clone(), Some, &Default::default(), &mut vec![]);
+        assert_eq!(replaced, usize::from(!live), "opened: {side} {envelope}");
+    }
+}
+
 /// What is left of the page's share of the budget decides, and the page's share counts only for
 /// what the document shows.
 #[test]
@@ -12323,14 +12362,11 @@ fn warped_type_on_the_page_spends_what_is_left_of_the_budget() {
     use crate::import::native::compare::{MAX_DIFFERENCE, MAX_SOLID_DIFFERENCE};
     let (doc, mut looks) = warped_type_doc(2);
     // The second object shows; the first is hidden. Each look draws a little more than its object.
-    let mark = read_ok(&layer(&format!("{RED}{}f\n", rect_path(2.0, 2.0, 2.6, 2.6))));
-    let mark = art(&mark.doc)[0].clone();
-    for (i, w) in looks.iter_mut().enumerate() {
-        w.look.visible = true;
-        w.look = Node::group(vectorcraft_doc::NodeId(u64::MAX - 10 - i as u64), vec![Arc::new(w.look.clone()), mark.clone()]);
+    for w in &mut looks {
+        w.look = marked_look(&w.look, 1.0);
     }
     let copy = |w: &super::envelope::WarpedLook| super::envelope::WarpedLook { slot: w.slot, look: w.look.clone(), left_out: None };
-    let page = Rect::new(0.0, 60.0, 60.0, 100.0);
+    let page = MARKED_PAGE;
     let settle = |w: &super::envelope::WarpedLook, spent| {
         let warped = super::envelope::WarpedType { looks: vec![copy(w)], checks: 1, spent, pages: vec![page], ..Default::default() };
         warped.settle(&mut doc.clone(), Some, &Default::default(), &mut vec![])
@@ -12348,11 +12384,9 @@ fn warped_type_on_a_later_page_spends_that_pages_share_of_the_budget() {
     use crate::import::native::compare::{MAX_DIFFERENCE, MAX_SOLID_DIFFERENCE};
     let (doc, mut looks) = warped_type_doc(2);
     // The second object shows. Its look draws a little more than it.
-    let mark = read_ok(&layer(&format!("{RED}{}f\n", rect_path(2.0, 2.0, 2.6, 2.6))));
-    let mark = art(&mark.doc)[0].clone();
     let w = looks.remove(1);
-    let look = Node::group(vectorcraft_doc::NodeId(u64::MAX - 10), vec![Arc::new(w.look.clone()), mark]);
-    let (first, second) = (Rect::new(200.0, 0.0, 260.0, 40.0), Rect::new(0.0, 60.0, 60.0, 100.0));
+    let look = marked_look(&w.look, 1.0);
+    let (first, second) = (Rect::new(200.0, 0.0, 260.0, 40.0), MARKED_PAGE);
     let settle = |spent| {
         let looks = vec![super::envelope::WarpedLook { slot: w.slot, look: look.clone(), left_out: None }];
         let warped = super::envelope::WarpedType { looks, checks: 1, spent, pages: vec![first, second], ..Default::default() };
