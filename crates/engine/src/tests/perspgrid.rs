@@ -3,7 +3,7 @@
 
 use craft_geom::Shape as _;
 use serde_json::{Value, json};
-use vectorcraft_tools::distort::perspective::{PerspectiveGrid, Rgb};
+use vectorcraft_tools::distort::perspective::{GridDefinition, PerspectiveGrid, Rgb};
 
 use crate::*;
 
@@ -259,6 +259,158 @@ fn presets_export_import_and_live_in_the_preferences() {
     assert!(serde_json::from_value::<Prefs>(json!({})).unwrap().perspective_presets.is_empty());
 }
 
+/// `names` picks the presets an import adds: in any case, each once, in the order named. A name the
+/// file does not have, an empty list and a value that is not a list of names are errors, and
+/// nothing is added.
+#[test]
+fn presets_import_takes_the_named_presets() {
+    let mut s = session();
+    let names = |s: &Session| s.prefs.perspective_presets.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+    let text = json!({"format": "vcperspective", "presets": [{"name": "Street"}, {"name": "[2P-High View]"}, {"name": "Tower"}]}).to_string();
+    let r = run(&mut s, "perspective.presets.import", json!({"data": text, "names": ["TOWER", "2p-high view", "tower"]}));
+    assert_eq!(r["imported"], json!(["Tower", "2P-High View"]));
+    assert_eq!(names(&s), ["Tower", "2P-High View"]);
+    for bad in [json!(["Street", "Avenue"]), json!([" "]), json!([]), json!("Street"), json!([5])] {
+        assert!(s.execute("perspective.presets.import", &json!({"data": text, "names": bad})).is_err(), "{bad}");
+        assert_eq!(names(&s), ["Tower", "2P-High View"], "{bad}");
+    }
+    run(&mut s, "perspective.presets.import", json!({"data": text, "names": null}));
+    assert_eq!(names(&s), ["Tower", "2P-High View", "Street", "2P-High View 2", "Tower 2"]);
+    // An export takes the same list.
+    for bad in [json!("Street"), json!([5])] {
+        assert!(s.execute("perspective.presets.export", &json!({"names": bad})).is_err(), "{bad}");
+    }
+}
+
+/// A name in `names` takes the preset that has it exactly before one that differs in case, and that
+/// one before a built-in view's, whose brackets the name leaves out.
+#[test]
+fn presets_import_prefers_the_exact_name() {
+    let presets = json!([
+        {"name": "[1P-Low View]", "gridline": 10},
+        {"name": "1p-low view", "gridline": 20},
+        {"name": "1P-Low View ", "gridline": 30},
+    ]);
+    let text = json!({"format": "vcperspective", "presets": presets}).to_string();
+    for (name, gridline) in [("1P-Low View", 30.0), ("1p-low view", 20.0), ("1P-LOW VIEW", 20.0), ("[1P-Low View]", 10.0), ("[1p-low view]", 10.0)] {
+        let mut s = session();
+        run(&mut s, "perspective.presets.import", json!({"data": text, "names": [name]}));
+        assert_eq!(s.prefs.perspective_presets.iter().map(|p| p.gridline).collect::<Vec<_>>(), [gridline], "{name}");
+    }
+}
+
+/// Preset names match in any case with letters outside ASCII too: in an import's `names`, for a name
+/// that is taken, and for saving and deleting. Of two saved presets whose names differ only in
+/// case, each name finds its own.
+#[test]
+fn preset_names_match_accented_letters_in_any_case() {
+    let mut s = session();
+    let names = |s: &Session| s.prefs.perspective_presets.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+    let text = json!({"format": "vcperspective", "presets": [{"name": "Rue"}, {"name": "[Étage]"}, {"name": "ÉTAGE"}]}).to_string();
+    let r = run(&mut s, "perspective.presets.import", json!({"data": text, "names": ["étage", "[étage]"]}));
+    assert_eq!(r["imported"], json!(["ÉTAGE", "Étage 2"]));
+    // Without the brackets, when no name matches with them.
+    let text = json!({"format": "vcperspective", "presets": [{"name": "[Été]"}]}).to_string();
+    assert_eq!(run(&mut s, "perspective.presets.import", json!({"data": text, "names": ["été"]}))["imported"], json!(["Été"]));
+    let r = run(&mut s, "perspective.presets.save", json!({"name": "étage", "gridline": 7}));
+    assert_eq!((&r["name"], &r["created"]), (&json!("ÉTAGE"), &json!(false)));
+    assert!(s.execute("perspective.presets.save", &json!({"name": "été", "newName": "étage"})).is_err());
+    assert_eq!(run(&mut s, "perspective.presets.delete", json!({"name": "ÉTAGE 2"}))["deleted"], json!("Étage 2"));
+    assert_eq!(names(&s), ["ÉTAGE", "Été"]);
+    // Preferences may hold both spellings.
+    s.prefs.perspective_presets[1].name = "étage".into();
+    assert_eq!(s.perspective_preset("étage").unwrap().name, "étage");
+    let r = run(&mut s, "perspective.presets.save", json!({"name": "étage", "newName": "étage", "gridline": 9}));
+    assert_eq!(r["name"], json!("étage"));
+    assert_eq!(run(&mut s, "perspective.presets.delete", json!({"name": "étage"}))["deleted"], json!("étage"));
+    assert_eq!(names(&s), ["ÉTAGE"]);
+    // A final sigma is a sigma.
+    run(&mut s, "perspective.presets.save", json!({"name": "Δρόμος"}));
+    assert_eq!(run(&mut s, "perspective.presets.delete", json!({"name": "ΔΡΌΜΟΣ"}))["deleted"], json!("Δρόμος"));
+}
+
+/// An import with `replace` replaces the saved preset that has a name exactly, else the one that has
+/// it in any case, so importing a file again adds nothing.
+#[test]
+fn presets_import_replaces_the_exact_name_first() {
+    let presets = json!([{"name": "Étage", "gridline": 10}, {"name": "étage", "gridline": 20}]);
+    let p = json!({"data": json!({"format": "vcperspective", "presets": presets}).to_string(), "replace": true});
+    let saved = |s: &Session| s.prefs.perspective_presets.iter().map(|p| (p.name.clone(), p.gridline)).collect::<Vec<_>>();
+    let mut s = session();
+    for _ in 0..2 {
+        assert_eq!(run(&mut s, "perspective.presets.import", p.clone())["imported"], json!(["Étage", "Étage"]));
+        assert_eq!(saved(&s), [("Étage".into(), 20.0)]);
+    }
+    // Preferences that hold both spellings.
+    let lower = GridDefinition { name: "étage".into(), ..s.prefs.perspective_presets[0].clone() };
+    s.prefs.perspective_presets.insert(0, lower);
+    assert_eq!(run(&mut s, "perspective.presets.import", p)["imported"], json!(["Étage", "étage"]));
+    assert_eq!(saved(&s), [("étage".into(), 20.0), ("Étage".into(), 10.0)]);
+}
+
+/// With `replace`, the last of several imported presets of one name stays: the last in the file, or
+/// with `names` the last in the order `names` first lists them. A name in `names` imports only the
+/// first preset that has it.
+#[test]
+fn presets_import_keeps_the_last_of_one_name() {
+    let presets = json!([{"name": "Street", "gridline": 10}, {"name": "STREET", "gridline": 20}, {"name": "Street", "gridline": 30}]);
+    let text = json!({"format": "vcperspective", "presets": presets}).to_string();
+    let cases = [(json!(null), 30.0), (json!(["Street"]), 10.0), (json!(["STREET", "Street"]), 10.0), (json!(["Street", "STREET", "Street"]), 20.0)];
+    for (names, gridline) in cases {
+        let mut s = session();
+        run(&mut s, "perspective.presets.import", json!({"data": text, "names": names, "replace": true}));
+        assert_eq!(s.prefs.perspective_presets.iter().map(|p| p.gridline).collect::<Vec<_>>(), [gridline], "{names}");
+    }
+}
+
+/// An export writes only files an import takes: a preset's name is at most 4,000 bytes, with the
+/// number a taken name gets, and a file has at most 1,000 presets.
+#[test]
+fn presets_files_that_are_written_can_be_imported() {
+    let mut s = session();
+    let long = "é".repeat(2000);
+    run(&mut s, "perspective.presets.save", json!({"name": long}));
+    let text = run(&mut s, "perspective.presets.export", json!({}))["data"].clone();
+    run(&mut s, "perspective.presets.import", json!({"data": text}));
+    let numbered = format!("{} 2", "é".repeat(1996));
+    assert_eq!(s.prefs.perspective_presets.iter().map(|p| p.name.clone()).collect::<Vec<_>>(), [long.clone(), numbered]);
+    let text = run(&mut s, "perspective.presets.export", json!({}))["data"].clone();
+    run(&mut session(), "perspective.presets.import", json!({"data": text}));
+    // A longer name is not saved, and one saved before is not exported.
+    for p in [json!({"name": format!("{long}x")}), json!({"name": long, "newName": format!("{long}x")})] {
+        let e = s.execute("perspective.presets.save", &p).unwrap_err().to_string();
+        assert!(e.contains("longer than 4000 bytes"), "{e}");
+    }
+    assert_eq!(s.prefs.perspective_presets.len(), 2);
+    s.prefs.perspective_presets[0].name = format!("{long}x");
+    let e = s.execute("perspective.presets.export", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("longer than 4000 bytes"), "{e}");
+    let one = s.prefs.perspective_presets[1].clone();
+    s.prefs.perspective_presets[0] = GridDefinition { name: "Steep".into(), angle: 120.0, ..one.clone() };
+    let e = s.execute("perspective.presets.export", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("`Steep`: the viewing angle"), "{e}");
+    s.prefs.perspective_presets = (0..1001).map(|i| GridDefinition { name: format!("P{i}"), ..one.clone() }).collect();
+    let e = s.execute("perspective.presets.export", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("more than 1000 presets"), "{e}");
+    s.prefs.perspective_presets.pop();
+    assert_eq!(run(&mut s, "perspective.presets.export", json!({}))["count"], json!(1000));
+}
+
+/// Import Perspective Grid Presets refuses a file given as text or as base64 that is over 8 MB.
+#[test]
+fn presets_import_refuses_a_large_file() {
+    let mut s = session();
+    let text = format!("{}{}", json!({"format": "vcperspective", "presets": [{"name": "Street"}]}), " ".repeat(8 << 20));
+    let encoded = vectorcraft_format::base64_encode(text.as_bytes());
+    for p in [json!({"data": text}), json!({"dataBase64": encoded})] {
+        let e = s.execute("perspective.presets.import", &p).unwrap_err().to_string();
+        assert!(e.contains("larger than 8 MB"), "{e}");
+    }
+    assert!(s.prefs.perspective_presets.is_empty());
+    run(&mut s, "perspective.presets.import", json!({"data": text.trim_end()}));
+    assert_eq!(s.prefs.perspective_presets.len(), 1);
+}
+
 /// Import Perspective Grid Presets refuses a `replace` given as text or as another value that is not
 /// true or false: the saved presets stay as they were. Null is read as the key left out, so the
 /// imported presets whose names are taken get a number.
@@ -443,6 +595,28 @@ fn lock_grid_keeps_the_widgets_still_but_planes_switch() {
     run(&mut s, "perspective.grid.lock", json!({"on": false}));
     drag(&mut s, "perspectiveGrid", Point::new(g.vp_left, g.horizon), Point::new(g.vp_left - 50.0, g.horizon));
     assert!((grid(&s).vp_left - (g.vp_left - 50.0)).abs() < 1e-6);
+}
+
+/// Neither the moves of a handle drag nor its release bring back the plane that was active at the press.
+#[test]
+fn a_plane_key_during_a_handle_drag_keeps_its_plane() {
+    let v = ViewInfo::default();
+    for ends in [&[(PointerKind::Drag, 60.0), (PointerKind::Up, 60.0)][..], &[(PointerKind::Up, 60.0)]] {
+        let mut s = session();
+        run(&mut s, "perspective.grid.preset", json!({"kind": 2}));
+        run(&mut s, "perspective.plane.set", json!({"plane": "right"}));
+        s.select_tool("perspectiveGrid", v).unwrap();
+        let g = grid(&s);
+        let send = |s: &mut Session, kind, by: f64| s.pointer(&PointerEvent::new(kind, g.vp_left - by, g.horizon), v).unwrap();
+        send(&mut s, PointerKind::Down, 0.0);
+        send(&mut s, PointerKind::Drag, 40.0);
+        s.tool_key(ToolKey::Digit(2), Mods::default(), v).unwrap();
+        for (kind, by) in ends {
+            send(&mut s, *kind, *by);
+        }
+        assert_eq!(grid(&s).plane, Plane::Ground, "{ends:?}");
+        assert!(near(grid(&s).vp_left, g.vp_left - 60.0), "{ends:?}");
+    }
 }
 
 #[test]
@@ -842,6 +1016,25 @@ fn click(s: &mut Session, p: Point, view: ViewInfo) {
     for k in [PointerKind::Down, PointerKind::Up] {
         s.pointer(&PointerEvent::new(k, p.x, p.y), view).unwrap();
     }
+}
+
+/// The Eyedropper's press can sample the screen; one on the Plane Switching Widget, one lent to a selection tool with
+/// Cmd or Ctrl, and one with another tool cannot.
+#[test]
+fn only_a_press_the_eyedropper_gets_samples_the_screen() {
+    let mut s = session();
+    run(&mut s, "perspective.grid.preset", json!({"kind": 2}));
+    let view = windowed();
+    let on_widget = face(&s, view, WidgetCorner::TopLeft, Plane::Right);
+    let press = |p: Point| PointerEvent::new(PointerKind::Down, p.x, p.y);
+    let art = Point::new(350.0, 225.0);
+    s.select_tool("eyedropper", view).unwrap();
+    assert!(s.press_samples_screen(&press(art), view));
+    assert!(!s.press_samples_screen(&press(on_widget), view), "the widget takes it");
+    let cmd = vectorcraft_tools::Mods { cmd: true, ..Default::default() };
+    assert!(!s.press_samples_screen(&press(art).with_mods(cmd), view), "a selection tool takes it");
+    s.select_tool("rectangle", view).unwrap();
+    assert!(!s.press_samples_screen(&press(art), view));
 }
 
 #[test]

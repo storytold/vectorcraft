@@ -425,7 +425,7 @@ pub(crate) fn with_three_d_members_drawn<T>(doc: Option<&Document>, n: &Node, ev
         DRAWN.set(counts.0);
         DRAWN_PLACED.set(counts.1);
         DRAWN_IMAGES.set(counts.2);
-        crate::bake::set_nested_counts(nested);
+        crate::bake::restore_nested(nested);
         crate::reshape::set_inline_counts(inlines);
         note_members_left();
         keeping_three_d_members(|| evaluate(n))

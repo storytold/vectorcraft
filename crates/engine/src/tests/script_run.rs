@@ -488,6 +488,31 @@ fn a_js_script_runs_async_functions_and_a_jsx_script_does_not_read_them() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// An async function returns a collection, and `await` gives it, without looking up an object named
+/// `then` in it.
+#[test]
+fn async_functions_return_and_await_collections() {
+    let dir = fresh_folder("await-collections");
+    let file = dir.join("await.js");
+    std::fs::write(
+        &file,
+        "var d = app.activeDocument;\n\
+         var lists = [app.documents, d.pageItems, d.symbolItems, d.placedItems, d.rasterItems, d.textFrames, app.textFonts,\n\
+                      d.swatches, d.brushes, d.characterStyles, d.variables, d.dataSets, d.tags];\n\
+         async function same(list) { return list; }\n\
+         (async function () {\n\
+           var n = 0;\n\
+           for (var i = 0; i < lists.length; i++) { var got = await same(lists[i]); if (got.typename === lists[i].typename) n++; }\n\
+           vc.log(n === lists.length);\n\
+         })().then(null, function (e) { vc.log(e.message); });\n",
+    )
+    .unwrap();
+    let mut s = two_docs();
+    let r = s.execute("script.run", &json!({"path": file.to_string_lossy()})).unwrap();
+    assert_eq!(r["log"], json!([true]), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_js_script_reads_optional_chains_and_coalescing_and_a_jsx_script_does_not() {
     let dir = fresh_folder("es2020");
@@ -1201,6 +1226,7 @@ fn between_slices_every_change_is_refused_and_readers_see_the_committed_art() {
         ("clipboard.importPdf", json!({})),
         ("clipboard.importEmf", json!({})),
         ("clipboard.importEps", json!({})),
+        ("clipboard.importFreeHand", json!({})),
         ("object.repeater.geometry.copy", json!({})),
         ("edit.undo", json!({})),
         ("file.new", json!({})),

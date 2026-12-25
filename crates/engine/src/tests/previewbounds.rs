@@ -641,6 +641,23 @@ fn reflected_group_copies_carry_their_own_shadows() {
 }
 
 #[test]
+fn reflected_group_copies_carry_their_fills_shadows() {
+    let mut s = session();
+    let id = rect(&mut s, 100.0, 100.0, 0.0);
+    let g = NodeId(run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap());
+    run(&mut s, "appearance.addFill", json!({"ids": [g.0]}));
+    run(&mut s, "paint.setFill", json!({"ids": [g.0], "item": 0, "color": "#000000"}));
+    run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "params": shadow(30.0, 0.0, 0.0), "ids": [g.0], "item": 0}));
+    let copies = json!({"moveH": 200, "reflectX": true, "copies": 1});
+    run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": copies, "ids": [g.0], "item": null}));
+    preview(&mut s, true);
+    // The reflected copy's shadow falls to its left, inside the box.
+    let art = geometric(&s, id).union(geometric(&s, id) + craft_geom::Vec2::new(200.0, 0.0));
+    let v = s.transform_bounds(&[g]).unwrap();
+    assert!(near(v, art, 1e-6), "{v:?}");
+}
+
+#[test]
 fn a_group_fill_shadow_follows_the_group_transform_and_its_own_offset_path() {
     let mut s = session();
     rect(&mut s, 100.0, 100.0, 0.0);
@@ -1019,7 +1036,6 @@ fn a_groups_own_contour_fill_is_measured_where_it_paints() {
     run(&mut s, "shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 100}));
     run(&mut s, "paint.setStroke", json!({"none": true}));
     let g = NodeId(run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap());
-    run(&mut s, "prefs.set", json!({"key": "showContourGradient", "value": true}));
     run(&mut s, "appearance.addFill", json!({"ids": [g.0]}));
     let gradient = json!({"kind": "contour", "contour": {"direction": "outward", "distance": 14.0}});
     run(&mut s, "paint.setFill", json!({"ids": [g.0], "item": 0, "gradient": gradient}));
@@ -1228,6 +1244,30 @@ fn blends_envelopes_and_repeats_are_measured_with_the_geometry_effects_of_their_
 }
 
 #[test]
+fn blends_envelopes_and_repeats_are_measured_with_the_raster_effects_of_their_objects() {
+    // Each 100 pt square casts a shadow without blur 30 pt below it.
+    let shadowed = |s: &mut Session, x: f64| square_with(s, x, "stylize.dropShadow", shadow(0.0, 30.0, 0.0), None);
+    let makes = [
+        ("object.repeat.grid", json!({})),
+        ("object.blend.make", json!({"steps": 1})),
+        ("object.envelope.makeWithWarp", json!({"style": "arc", "bend": 0})),
+    ];
+    for (command, params) in makes {
+        let mut s = session();
+        let mut ids = vec![shadowed(&mut s, 0.0).0];
+        if command == "object.blend.make" {
+            ids.push(shadowed(&mut s, 200.0).0);
+        }
+        run(&mut s, "select.set", json!({"ids": ids}));
+        let id = NodeId(run(&mut s, command, params)["id"].as_u64().unwrap());
+        let plain = s.transform_bounds(&[id]).unwrap();
+        preview(&mut s, true);
+        let v = s.transform_bounds(&[id]).unwrap();
+        assert!(near(v, Rect::new(plain.x0, plain.y0, plain.x1, plain.y1 + 30.0), 1e-6), "{command}: {v:?}, without the shadows {plain:?}");
+    }
+}
+
+#[test]
 fn an_object_has_the_art_of_at_most_4096_symbol_instances_drawn() {
     // Symbol S0 is a filled 10 pt square with Offset Path 1, drawn from -1 to 11. Each of S1 to S12
     // holds two instances of the symbol before it, the second 20 × 2^(k - 1) pt to the right, so an
@@ -1377,21 +1417,21 @@ fn the_w_field_fits_a_hidden_nested_group_by_its_editing_bounds() {
 }
 
 #[test]
-fn a_size_below_what_a_kept_stroke_adds_gives_the_path_no_width_or_height() {
+fn a_size_below_what_a_kept_stroke_adds_gives_the_path_its_least_width_or_height() {
     // The 10 pt stroke adds 10 pt to the width and the height. With strokes kept, a width or height
-    // of 0 or more below 10 pt gives the path no width or height, and the visual box is the
-    // stroke's 10 pt: the path does not turn over. A size of 10 pt or more scales the path to it,
+    // of 0 to 10 pt gives the path the least width or height, 0.001 pt, and the visual box is the
+    // stroke's 10 pt around it: the path does not turn over. A larger size scales the path to it,
     // and a negative size turns the path over.
     let mut wrong = vec![];
     for (key, size, path, visual) in [
-        ("width", 5.0, 0.0, 10.0),
-        ("width", 0.0, 0.0, 10.0),
-        ("width", 10.0, 0.0, 10.0),
+        ("width", 5.0, 0.001, 10.001),
+        ("width", 0.0, 0.001, 10.001),
+        ("width", 10.0, 0.001, 10.001),
         ("width", 30.0, 20.0, 30.0),
         ("width", -10.0, 20.0, 30.0),
-        ("height", 5.0, 0.0, 10.0),
-        ("height", 0.0, 0.0, 10.0),
-        ("height", 10.0, 0.0, 10.0),
+        ("height", 5.0, 0.001, 10.001),
+        ("height", 0.0, 0.001, 10.001),
+        ("height", 10.0, 0.001, 10.001),
         ("height", 30.0, 20.0, 30.0),
         ("height", -10.0, 20.0, 30.0),
     ] {
@@ -1484,16 +1524,17 @@ fn set_bounds_measures_paths_turned_together_square_to_their_box() {
 }
 
 #[test]
-fn a_size_below_what_the_kept_strokes_of_several_paths_add_gives_them_no_width() {
-    // With no width, the paths have a visual box 10 pt wide, the width of the thick stroke. A width
-    // of 0 or more below 10 gives both paths no width, and the left edge of the visual box stays at
-    // -2. With no width each path turns back at its top and bottom, where the miter join bevels,
-    // so the visual box runs from y 100 to 150. A negative width turns the paths over, as it does
-    // one path: the visual box is 37 pt and twice the 7 pt the strokes add to the width, 51 pt.
+fn a_size_below_what_the_kept_strokes_of_several_paths_add_gives_them_the_least_width() {
+    // At their least width, 0.001 pt together, the paths scale by 1e-4 and have a visual box that is
+    // the 10 pt thick stroke around the thicker path, 0.0007 pt wide. A width of 0 or more below 10
+    // gives both paths that scale, and the left edge of the visual box stays at -2. A negative width
+    // turns the paths over, as it does one path: the visual box is 37 pt and twice the 7 pt the
+    // strokes add to the width, 51 pt.
+    let least = [Rect::new(2.9997, 100.0, 3.0007, 150.0), Rect::new(3.0, 100.0, 3.0007, 150.0)];
     let mut wrong = vec![];
     for (width, paths, visual) in [
-        (8.0, [Rect::new(3.0, 100.0, 3.0, 150.0); 2], Rect::new(-2.0, 100.0, 8.0, 150.0)),
-        (0.0, [Rect::new(3.0, 100.0, 3.0, 150.0); 2], Rect::new(-2.0, 100.0, 8.0, 150.0)),
+        (8.0, least, Rect::new(-2.0, 95.0, 8.0007, 155.0)),
+        (0.0, least, Rect::new(-2.0, 95.0, 8.0007, 155.0)),
         (-37.0, [Rect::new(-45.0, 100.0, 0.0, 150.0), Rect::new(-45.0, 100.0, -13.5, 150.0)], Rect::new(-50.0, 95.0, 1.0, 155.0)),
     ] {
         let (mut s, ids) = thin_and_thick();
@@ -2157,6 +2198,61 @@ fn transform_review_requires_exact_symbol_sizing_but_allows_a_move() {
     run(&mut s, "object.setBounds", json!({"x": target}));
     let moved = s.transform_box(&[id]).unwrap();
     assert!((moved.center().x - target).abs() < 1e-6, "{moved:?}");
+}
+
+/// Replace with Top Object, Match Objects and Swap Objects refuse to size an object by an estimated
+/// box, under their own name and before anything changes. A copy that keeps its size and a match of the rotation alone still work.
+#[test]
+fn arrange_commands_do_not_size_objects_by_an_estimated_box() {
+    let (d, estimated) = expensive_symbol_group();
+    let mut s = Session::new();
+    s.add_document(d, None);
+    preview(&mut s, false);
+    let top = rect(&mut s, 250.0, 50.0, 0.0);
+    run(&mut s, "select.set", json!({"ids": [estimated.0, top.0]}));
+    let was = (s.transform_box(&[estimated]).unwrap(), s.transform_box(&[top]).unwrap());
+    let steps = s.active().unwrap().history.undo.len();
+    for (cmd, params) in [
+        ("addon.arrange.replace", json!({"fit": "bounds"})),
+        ("addon.arrange.replace", json!({"fit": "proportional", "keep": true})),
+        ("addon.arrange.match", json!({"size": "both", "source": "bottom"})),
+        ("addon.arrange.match", json!({"size": "width", "source": "bottom", "rotate": true})),
+        ("addon.arrange.match", json!({"size": "both", "source": "top"})),
+        ("addon.arrange.swap", json!({"size": true})),
+    ] {
+        let err = s.execute(cmd, &params).unwrap_err().to_string();
+        assert!(err.contains(cmd) && err.contains("exact bounds exceed the work limit"), "{cmd} {params}: {err}");
+        assert_eq!((s.transform_box(&[estimated]).unwrap(), s.transform_box(&[top]).unwrap()), was, "{cmd} {params}");
+        assert_eq!(s.active().unwrap().history.undo.len(), steps, "{cmd} {params}");
+    }
+
+    run(&mut s, "addon.arrange.match", json!({"rotate": true, "source": "bottom"}));
+    assert!((s.doc().unwrap().doc.bbox_angle(&[top]) - 15.0).abs() < 1e-6);
+    run(&mut s, "edit.undo", json!({}));
+
+    let ids = run(&mut s, "addon.arrange.replace", json!({"fit": "keep"}))["ids"].clone();
+    let copy = NodeId(ids[0].as_u64().unwrap());
+    let copied = s.transform_box(&[copy]).unwrap();
+    assert!((copied.rect.width() - 50.0).abs() < 1e-6 && (copied.rect.height() - 50.0).abs() < 1e-6, "{copied:?}");
+    assert!((copied.center() - was.0.center()).hypot() < 1e-6, "{copied:?} at {:?}", was.0);
+    assert!(s.doc().unwrap().doc.node(estimated).is_none(), "the copy replaces the object");
+}
+
+/// Match Objects checks the size it gives with the measurement that gave it. The stroke of the small
+/// square stays inside the wide one's sides, so the Repeat is no wider for it.
+#[test]
+fn match_objects_gives_a_repeat_the_size_that_its_strokes_reach() {
+    let mut s = session();
+    let small = rect(&mut s, 90.0, 20.0, 10.0);
+    let wide = rect(&mut s, 50.0, 100.0, 0.0);
+    run(&mut s, "select.set", json!({"ids": [small.0, wide.0]}));
+    let repeat = NodeId(run(&mut s, "object.repeat.grid", json!({"rows": 1, "cols": 2, "hSpacing": 5}))["id"].as_u64().unwrap());
+    let source = rect(&mut s, 400.0, 300.0, 0.0);
+    preview(&mut s, true);
+    run(&mut s, "select.set", json!({"ids": [repeat.0, source.0]}));
+    run(&mut s, "addon.arrange.match", json!({"size": "both", "source": "top", "scaleStrokes": false}));
+    let matched = s.transform_box(&[repeat]).unwrap().rect;
+    assert!((matched.width() - 300.0).abs() < 1e-6 && (matched.height() - 50.0).abs() < 1e-6, "{matched:?}");
 }
 
 #[test]
