@@ -68,7 +68,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Other Library…",
             ["Window", "Graphic Style Libraries"],
             None,
-            "{path? | data?: file text | dataBase64?, name?: file name (default: the path's)} load a .vcstyles library, or the graphic styles of any document VectorCraft opens (see document.formats), for the library panel (Window → Graphic Style Libraries lists it until the app quits; a file of the user library folder, or a file with the same extension and bytes as one there, opens as that User Defined library; a .ai or EPS style painting with one of the file's gradients by name takes it at the style's angle, fitted to each object it is applied to, VectorCraft's own placement; a .ai or EPS whose style list names styles none of which can be read is refused with its import notes; a brush whose art graphicStyle.saveLibrary would refuse is left out, and adding its style warns when the document has no brush of that name) → {library: id, name, count}",
+            "{path? | data?: file text | dataBase64?, name?: file name (default: the path's)} load a .vcstyles library, or the graphic styles of any document VectorCraft opens (see document.formats), for the library panel (Window → Graphic Style Libraries lists it until the app quits; a file of the user library folder, or a file with the same extension and bytes as one there, opens as that User Defined library; a .ai or EPS style painting with one of the file's gradients by name takes it at the style's angle, fitted to each object it is applied to, VectorCraft's own placement; a .ai or EPS whose style list names styles none of which can be read is refused with its import notes; a brush whose art graphicStyle.saveLibrary would refuse is left out, and adding its style warns when the document has no brush of that name) → {library: id, name, count, warnings: [the document's import notes, those of what was left out first (none for a .vcstyles file); path finds the files an SVG, DXF or DWG links to]}",
             always,
             load
         ),
@@ -472,12 +472,13 @@ fn check_library_tiles(lib: &StyleLibrary, cmd: &str, recovery: &str) -> Result<
 
 fn load(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "graphicStyle.loadLibrary";
+    let mut warnings = vec![];
     let (info, lib) = s.style_libraries.load(p, C, |bytes, file| {
         // A library file, or a document whose graphic styles become the library.
         match std::str::from_utf8(bytes).ok().filter(|t| style_libs::sniff(t)) {
             Some(t) => read_library(t, stem(file)).map_err(|e| bad(C, e)),
             None => {
-                let loaded = super::fileio::load(file, bytes).map_err(|e| bad(C, e.to_string()))?;
+                let mut loaded = super::fileio::load_library_document(file, bytes, p).map_err(|e| bad(C, e.to_string()))?;
                 if loaded.preview_only {
                     return Err(bad(C, "only this Affinity file's embedded preview could be read; use File › Open to see it with its warning"));
                 }
@@ -499,11 +500,12 @@ fn load(s: &mut Session, p: &Value) -> Result<Value> {
                 if check_tiles {
                     check_library_tiles(&library, C, "Open the source file as a document to use this style.")?;
                 }
+                warnings = loaded.take_library_notes();
                 Ok(library)
             }
         }
     })?;
-    Ok(json!({"library": shown_library_id(s, &info.id), "name": info.name, "count": lib.len()}))
+    Ok(json!({"library": shown_library_id(s, &info.id), "name": info.name, "count": lib.len(), "warnings": warnings}))
 }
 
 #[cfg(test)]

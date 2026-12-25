@@ -152,8 +152,9 @@ proptest::proptest! {
     #[test]
     fn mutated_demo_never_panics(
         edits in proptest::collection::vec((0usize..4000, proptest::prelude::any::<u8>()), 0..12),
+        macbinary in proptest::prelude::any::<bool>(),
     ) {
-        let mut bytes = synth::demo();
+        let mut bytes = if macbinary { synth::macbinary(b"Drawing", &synth::demo()) } else { synth::demo() };
         let n = bytes.len().max(1);
         for (at, b) in edits {
             if let Some(slot) = bytes.get_mut(at % n) {
@@ -273,6 +274,7 @@ fn count_cubics(items: &[Item]) -> usize {
         .map(|item| match item {
             Item::Group(kids) => count_cubics(kids),
             Item::ClipGroup { clip, children } => path_cubics(clip) + count_cubics(children),
+            Item::Blend { ends, .. } => count_cubics(&ends[..]),
             Item::Path(path) | Item::Compound(path) => path_cubics(path),
             Item::Text(_) | Item::Image(_) => 0,
         })
@@ -285,6 +287,7 @@ fn count_paths(items: &[Item]) -> usize {
         .map(|item| match item {
             Item::Path(_) => 1,
             Item::Group(kids) | Item::ClipGroup { children: kids, .. } => count_paths(kids),
+            Item::Blend { ends, .. } => count_paths(&ends[..]),
             Item::Compound(_) | Item::Text(_) | Item::Image(_) => 0,
         })
         .sum()
@@ -343,6 +346,69 @@ fn a_wrapped_header_is_visible_before_the_whole_chunk_arrives() {
     assert!(crate::has_header(&wrapped[..13]));
     assert!(is_freehand(&wrapped));
     assert!(read(&wrapped, Limits::default()).is_err(), "a truncated wrapper must still be rejected");
+}
+
+fn chunk_wrapped(drawing: &[u8]) -> Vec<u8> {
+    let mut file = vec![0x1C, 0x08, 0x0A, 0x80, 0x04];
+    file.extend(u32::try_from(drawing.len()).unwrap().to_be_bytes());
+    file.extend(drawing);
+    file
+}
+
+#[test]
+fn a_drawing_in_a_macbinary_file_opens_like_the_drawing_itself() {
+    // Version 8 stores its records raw and later versions compress them.
+    for version in [8, 11] {
+        let drawing = synth::demo_at(version);
+        let bare = read(&drawing, Limits::default()).unwrap();
+        for inner in [chunk_wrapped(&drawing), drawing] {
+            let file = synth::macbinary(b"Drawing", &inner);
+            assert!(is_freehand(&file) && crate::has_header(&file), "v{version}");
+            assert!(has_drawing_structure(&file) && may_be_drawing(&file), "v{version}");
+            let doc = read(&file, Limits::default()).unwrap_or_else(|e| panic!("v{version}: {e}"));
+            assert_eq!((&doc.pages, &doc.layers, &doc.warnings), (&bare.pages, &bare.layers, &bare.warnings), "v{version}");
+        }
+    }
+}
+
+#[test]
+fn a_macbinary_file_reports_what_is_wrong_with_its_data_fork() {
+    let drawing = synth::demo_at(11);
+    let file = synth::macbinary(b"Drawing", &drawing);
+    let cut = &file[..128 + 40];
+    assert!(is_freehand(cut) && may_be_drawing(cut) && !has_drawing_structure(cut));
+    assert_eq!(message(cut), "the FreeHand file's data block runs past the end of the file");
+    assert_eq!(message(&file[..128]), "the FreeHand file is cut off in the header");
+    assert!(message(&synth::macbinary(b"Drawing", b"AGD2")).starts_with("unsupported FreeHand version 7:"));
+
+    // The drawing is looked for at the start of the data fork only.
+    let mut later = vec![0; 16];
+    later.extend(&drawing);
+    let later = synth::macbinary(b"Drawing", &later);
+    assert!(!is_freehand(&later) && !may_be_drawing(&later));
+    assert_eq!(message(&later), "not a FreeHand file");
+    // Nor does a damaged header lead to it.
+    let mut damaged = file;
+    damaged[2] ^= 1;
+    assert!(!is_freehand(&damaged));
+    assert_eq!(message(&damaged), "not a FreeHand file");
+}
+
+#[test]
+fn a_macbinary_file_named_after_freehand_is_not_a_drawing() {
+    let file = synth::macbinary(b"FreeHand11 notes", b"plain text");
+    assert!(!is_freehand(&file));
+    assert_eq!(message(&file), "not a FreeHand file");
+    assert!(is_freehand(&synth::macbinary(b"Drawing", b"FreeHand11")), "the product text of the data fork still counts");
+
+    // The name does not count either when the rest of the header is invalid.
+    let empty = synth::macbinary(b"FreeHand11 notes", b"");
+    let mut damaged = file;
+    damaged[124] ^= 1;
+    for (case, file) in [("an empty data fork", empty), ("a wrong checksum", damaged)] {
+        assert!(!is_freehand(&file), "{case}");
+        assert_eq!(message(&file), "not a FreeHand file", "{case}");
+    }
 }
 
 #[test]
@@ -513,6 +579,7 @@ fn has_path(items: &[Item]) -> bool {
     items.iter().any(|item| match item {
         Item::Path(_) => true,
         Item::Group(kids) | Item::ClipGroup { children: kids, .. } => has_path(kids),
+        Item::Blend { ends, .. } => has_path(&ends[..]),
         Item::Compound(_) | Item::Text(_) | Item::Image(_) => false,
     })
 }
@@ -666,6 +733,7 @@ fn text_of(doc: &crate::Document) -> String {
                     }
                 }
                 Item::Group(kids) | Item::ClipGroup { children: kids, .. } => walk(kids, out),
+                Item::Blend { ends, .. } => walk(&ends[..], out),
                 Item::Path(_) | Item::Compound(_) | Item::Image(_) => {}
             }
         }
@@ -795,12 +863,13 @@ fn a_blend_of_groups_opens_with_the_art_stored_after_it() {
             Item::Path(path) => path.subpaths[0].start,
             other => panic!("v{version}: {other:?}"),
         };
-        let [Item::Group(first), Item::Group(second), triangle] = doc.layers[0].items.as_slice() else { panic!("v{version}: {:?}", doc.layers) };
+        let [Item::Blend { ends, steps: 3 }, triangle] = doc.layers[0].items.as_slice() else { panic!("v{version}: {:?}", doc.layers) };
+        let [Item::Group(first), Item::Group(second)] = &**ends else { panic!("v{version}: {ends:?}") };
         let starts = |items: &[Item]| items.iter().map(start).collect::<Vec<_>>();
         assert_eq!(starts(first), [[10.0, 80.0], [10.0, 60.0]], "v{version}");
         assert_eq!(starts(second), [[100.0, 80.0], [100.0, 60.0]], "v{version}");
         assert_eq!(start(triangle), [0.0, 100.0], "v{version}");
-        assert_eq!(doc.warnings, ["blends were drawn without their steps (1)"], "v{version}");
+        assert!(doc.warnings.is_empty(), "v{version}: {:?}", doc.warnings);
     }
 }
 
@@ -834,7 +903,9 @@ fn raw_stream_len(bytes: &[u8]) -> usize {
 #[test]
 fn fuzz_seeds_have_complete_drawing_containers() {
     let seeds = synth::fuzz_seeds();
-    assert_eq!(seeds.len(), 17);
+    for version in 8..=11 {
+        assert!(seeds.iter().any(|(name, _)| *name == format!("demo-v{version}.fh")), "version {version}");
+    }
     for (name, bytes) in seeds {
         assert!(has_drawing_structure(&bytes), "{name}");
     }

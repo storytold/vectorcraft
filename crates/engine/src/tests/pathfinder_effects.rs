@@ -4,7 +4,7 @@
 use craft_geom::{Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, AppearanceItem, Effect, Node, NodeKind};
+use vectorcraft_doc::{Appearance, AppearanceItem, Effect, Knockout, Node, NodeKind};
 
 use crate::cmd::pathops::{node_path, operated_leaves, shape_count, shown_pf_leaves};
 use crate::*;
@@ -842,7 +842,10 @@ fn a_blend_without_3d_faces_stays_apart_when_it_is_taken_apart() {
 }
 
 /// Expanding a blend draws what the blend did, with a 3D effect that builds solids from it and with
-/// one that builds nothing.
+/// one that builds nothing. Expand leaves a knockout group. Where no solids are built, its flat
+/// steps are drawn in erase and add passes, which round a partly covered pixel at most one level
+/// away from the blend, whose opaque steps are drawn over each other. With the knockout off, the
+/// group draws exactly what the blend did.
 #[test]
 fn an_expanded_blend_with_a_3d_effect_draws_as_the_blend() {
     let pixels = |s: &Session| {
@@ -854,8 +857,12 @@ fn an_expanded_blend_with_a_3d_effect_draws_as_the_blend() {
         let id = extruded_blend(&mut s, image);
         let before = pixels(&s);
         run_in_one_step(&mut s, id, "object.blend.expand");
-        assert!(pixels(&s) == before, "image: {image}");
+        assert!(apart(&pixels(&s), &before) <= u8::from(image), "image: {image}");
         assert_eq!(combining(&s), usize::from(!image), "image: {image}: the faces of the solids are combined");
+        if image {
+            edit(&mut s, id, |n| n.knockout = Knockout::Off);
+            assert!(pixels(&s) == before, "the steps are the blend's");
+        }
     }
 }
 

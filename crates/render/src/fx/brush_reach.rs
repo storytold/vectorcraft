@@ -14,7 +14,7 @@ use vectorcraft_doc::{Document, SymbolOverride, symbol_overrides::dynamic_art};
 
 use super::bounds::{
     apply, effect_cull_bounds, effected_path, item_effects, item_raster, node_bezpath, painted_art, painted_reach, paints, ran, rasterize_stage,
-    spread, staged_reach, with_own_raster_reach, with_raster_reach,
+    spread, staged_reach, stages_art, with_own_raster_reach, with_raster_reach,
 };
 use super::predicates::{has_fx, has_object_fx, keeps_undrawn};
 use super::{Affine, AppearanceItem, GeomContext, Node, NodeKind, Rect, Shape, SymbolBoxes, effects};
@@ -212,6 +212,11 @@ impl Measure<'_, '_> {
         // placed.
         if let Some(group) = effects::placed_image_group(n) {
             return self.art(&group);
+        }
+        if stages_art(n)
+            && let Some((stage, maps)) = rasterize_stage(doc, n)
+        {
+            return staged_reach(&maps, self.object(&stage)?);
         }
         if has_object_fx(n)
             && !matches!(n.kind, NodeKind::SymbolInstance { .. })

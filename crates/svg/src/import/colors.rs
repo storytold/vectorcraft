@@ -493,9 +493,9 @@ struct Pass<'s> {
     changed: bool,
     /// The document's [`selectors`].
     selectors: Option<Vec<simplecss::Selector<'s>>>,
-    /// The document's cascade, and the properties the rules it doesn't support set to a color that can
-    /// be read, made when they are asked for.
-    styles: OnceCell<(Styles, HashSet<String>)>,
+    /// The document's cascade, and which of [`COLORS`] each of its rules, and any of those it doesn't
+    /// support, sets to a color that can be read, made when they are asked for.
+    styles: OnceCell<(Styles, Vec<[bool; COLORS.len()]>, [bool; COLORS.len()])>,
     /// The document's [`servers`].
     servers: HashSet<&'s str>,
     /// The document's [`important`] properties.
@@ -539,13 +539,24 @@ impl Pass<'_> {
     /// May a rule give element `n` a color for `prop` that can be read? One whose selector [`Styles`]
     /// doesn't support may match any element.
     fn in_sheets(&self, n: XNode, prop: &str) -> bool {
-        let fits = |prop: &str, v: &str| read_in(&self.servers, prop, v) != Reading::Unread;
-        let (styles, others) = self.styles.get_or_init(|| {
+        let Some(at) = COLORS.iter().position(|c| *c == prop) else { return false };
+        let sets = |block: &[(String, String, bool)]| {
+            let mut set = [false; COLORS.len()];
+            for (k, v, _) in css::counted(block.iter()) {
+                if let Some((_, set)) = COLORS.iter().zip(&mut set).find(|(c, set)| **c == k && !**set) {
+                    *set = read_in(&self.servers, k, v) != Reading::Unread;
+                }
+            }
+            set
+        };
+        let (styles, by_rule, others) = self.styles.get_or_init(|| {
             let styles = Styles::new(n.document());
-            let others = styles.unsupported().filter(|(k, v, _)| is_color(k) && fits(k, v)).map(|(k, ..)| k.clone()).collect();
-            (styles, others)
+            let (by_rule, unsupported) = styles.of_rules(sets);
+            let others = std::array::from_fn(|at| unsupported.iter().any(|set| set.get(at) == Some(&true)));
+            (styles, by_rule, others)
         });
-        others.contains(prop) || styles.sets(n, prop, |v| fits(prop, v))
+        let has = |set: &[bool; COLORS.len()]| set.get(at) == Some(&true);
+        has(others) || styles.matches_any(n, |i| by_rule.get(i).is_some_and(has))
     }
 
     /// Edit the style sheet `<style>` element `n` holds.
@@ -1092,6 +1103,31 @@ mod tests {
         for id in ["empty", "p", "round", "self", "mixed", "flat", "sizeless", "titled", "round-flat", "flat-2"] {
             assert_eq!(named(&format!("#{id}")), [format!("url(#{id}) lab(1 2 3)")]);
         }
+    }
+
+    /// Whether a rule gives an element a color is found with each block of the style sheets read once,
+    /// however many selectors share it and elements ask, and is still found for a selector that matches
+    /// and for one the cascade doesn't support.
+    #[test]
+    fn the_rules_for_a_color_are_read_once() {
+        let list = |n: usize, selector: &str| (0..n).map(|i| format!("{selector}{i}")).collect::<Vec<_>>().join(",");
+        // Selectors `[a0]`, `[a1]`… that match no stop unless `stops` has the attribute, and others.
+        let changed = |n: usize, stops: &str, other: &str| {
+            let (block, others) = ("stop-color:red;".repeat(50), format!("{other}:red;").repeat(50));
+            let sheet = format!("{}{{{block}}}{}{{{others}}}", list(n, "stop[a").replace(',', "],") + "]", list(n, "stop:x"));
+            let stops = format!(r#"<stop {stops} style="stop-color:lab(1 2 3)"/>"#).repeat(n);
+            let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg"><style>{sheet}</style><linearGradient>{stops}</linearGradient></svg>"#);
+            let xml = super::super::parse(&svg).unwrap();
+            let before = css::declarations_read();
+            let (text, unread) = readable(&svg, &xml);
+            assert!(unread);
+            (text.is_some(), css::declarations_read() - before)
+        };
+        let (kept, read) = changed(20, "", "flood-color");
+        assert!(!kept, "no rule gives the stops a color");
+        assert_eq!(changed(40, "", "flood-color"), (false, read));
+        assert!(changed(2, r#"a1="""#, "flood-color").0, "a rule that matches does");
+        assert!(changed(2, "", "stop-color").0, "a rule that may match does");
     }
 
     /// The SVG as it is written is within the limit on styles, and with an `inherit` in each `style` past
