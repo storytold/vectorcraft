@@ -324,25 +324,35 @@ fn parts(art: &Node) -> Vec<(&'static str, usize, BezPath)> {
     rows
 }
 
-/// The points of each contour of `outline`, its curves flattened.
-fn contours(outline: &BezPath) -> Vec<Vec<Point>> {
-    let mut contours: Vec<Vec<Point>> = vec![];
+/// The points of each contour of `outline`, its curves flattened, and whether the contour is closed.
+fn contours(outline: &BezPath) -> Vec<(Vec<Point>, bool)> {
+    let mut contours: Vec<(Vec<Point>, bool)> = vec![];
     flatten(outline, 0.001, |el| match el {
-        PathEl::MoveTo(p) => contours.push(vec![p]),
-        PathEl::LineTo(p) => contours.last_mut().unwrap().push(p),
+        PathEl::MoveTo(p) => contours.push((vec![p], false)),
+        PathEl::LineTo(p) => contours.last_mut().unwrap().0.push(p),
+        PathEl::ClosePath => contours.last_mut().unwrap().1 = true,
         _ => {}
     });
     contours
 }
 
-/// The area a closed contour through `points` goes around, whichever way it goes.
-fn area(points: &[Point]) -> f64 {
+/// The area a closed contour through `points` goes around, below zero when it goes the other way.
+fn signed_area(points: &[Point]) -> f64 {
     let next = points.iter().cycle().skip(1);
-    (points.iter().zip(next).map(|(a, b)| a.to_vec2().cross(b.to_vec2())).sum::<f64>() / 2.0).abs()
+    points.iter().zip(next).map(|(a, b)| a.to_vec2().cross(b.to_vec2())).sum::<f64>() / 2.0
+}
+
+/// Do the two edges of a closed stroke's outline go opposite ways? The outline is filled nonzero, so
+/// two edges that go the same way fill the inside of the stroke too.
+fn leaves_its_inside_open(outline: &BezPath) -> bool {
+    match contours(outline).as_slice() {
+        [(a, _), (b, _)] => signed_area(a) * signed_area(b) < 0.0,
+        _ => false,
+    }
 }
 
 /// Does the closed contour through `points` go once around `ring`: does each of its segments run
-/// along one side, with a point at each corner? It may have more points along a side.
+/// along one side, with a point at each corner? It may go either way and have more points along a side.
 fn follows(points: &[Point], ring: &[Point; 4]) -> bool {
     const NEAR: f64 = 0.02;
     let sides = [(ring[0], ring[1]), (ring[1], ring[2]), (ring[2], ring[3]), (ring[3], ring[0])];
@@ -355,7 +365,7 @@ fn follows(points: &[Point], ring: &[Point; 4]) -> bool {
     let at_corners = ring.iter().all(|corner| points.iter().any(|p| p.distance(*corner) < NEAR));
     // A contour that turns back along the sides goes around no area.
     let around = sides.iter().map(|(a, b)| a.distance(*b)).sum::<f64>();
-    along_sides && at_corners && (area(points) - area(ring)).abs() < NEAR * around
+    along_sides && at_corners && (signed_area(points).abs() - signed_area(ring).abs()).abs() < NEAR * around
 }
 
 /// `outline` is made of `rings`, moved right by `by`: one contour for each ring, going once around it.
@@ -364,7 +374,7 @@ fn assert_rings(outline: &BezPath, rings: &[Ring], by: f64, what: &str) {
     assert_eq!(contours.len(), rings.len(), "{what}: {outline:?}");
     for ring in rings {
         let ring = ring.map(|(x, y)| Point::new(x + by, y));
-        assert!(contours.iter().any(|points| follows(points, &ring)), "{what}: no contour goes around {ring:?}: {contours:?}");
+        assert!(contours.iter().any(|(points, _)| follows(points, &ring)), "{what}: no contour goes around {ring:?}: {contours:?}");
     }
 }
 
@@ -388,13 +398,46 @@ fn an_outline_follows_a_ring_only_along_its_sides() {
     }
 }
 
-/// [`parts`] of `art` are `expected`, moved right by `by`.
+/// The outline of a stroke is refused when both its edges go the same way, and a contour without its
+/// closing side is told from a closed one, which a stroke draws differently.
+#[test]
+fn an_outline_is_checked_for_its_open_inside_and_its_closing_side() {
+    let edges = |inner_reversed: bool, closed: bool| {
+        let mut path = BezPath::new();
+        for (ring, reversed) in BENT_LINE.into_iter().zip([false, inner_reversed]) {
+            let mut points = ring.map(Point::from);
+            if reversed {
+                points.reverse();
+            }
+            path.move_to(points[0]);
+            points[1..].iter().for_each(|&p| path.line_to(p));
+            if closed {
+                path.close_path();
+            }
+        }
+        path
+    };
+    assert!(leaves_its_inside_open(&edges(true, true)));
+    assert!(!leaves_its_inside_open(&edges(false, true)));
+    for closed in [true, false] {
+        let found: Vec<bool> = contours(&edges(true, closed)).into_iter().map(|(_, closed)| closed).collect();
+        assert_eq!(found, [closed, closed]);
+    }
+}
+
+/// [`parts`] of `art` are `expected`, moved right by `by`. A stroke runs along closed contours, and
+/// the outline of one leaves its inside open.
 fn assert_parts(art: &Node, expected: &[Part], by: f64, what: &str) {
     let rows = parts(art);
     let drawn: Vec<(&str, usize)> = rows.iter().map(|&(kind, depth, _)| (kind, depth)).collect();
     assert_eq!(drawn, expected.iter().map(|&(kind, depth, _)| (kind, depth)).collect::<Vec<_>>(), "{what}");
     for ((kind, _, outline), (_, _, rings)) in rows.iter().zip(expected) {
         assert_rings(outline, rings, by, &format!("{what}, {kind}"));
+        match *kind {
+            "stroke" => assert!(contours(outline).iter().all(|(_, closed)| *closed), "{what}: the stroke has no closing side: {outline:?}"),
+            "line" => assert!(leaves_its_inside_open(outline), "{what}: the outline fills the inside of the stroke: {outline:?}"),
+            _ => {}
+        }
     }
 }
 
