@@ -176,6 +176,20 @@ fn mirrored_copies_are_offset_together() {
     }
 }
 
+/// A part of a path covers the copy of a part that winds the other way, and they are offset as one.
+#[test]
+fn parts_that_wind_opposite_ways_are_offset_with_their_copies() {
+    let ctx = GeomContext { rule: FillRule::EvenOdd, ..GeomContext::default() };
+    for (d, by) in [("M0 0h20v20h-20zM30 0v20h20v-20zM100 0h40v20h-40z", 30.0), ("M0 0h20v20h-20zM30 0v20h20v-20z", 25.0)] {
+        let parts = path(d);
+        let effects = [fx("distort.transform", json!({"moveH": by, "copies": 1})), fx("path.offsetPath", json!({"offset": 2}))];
+        let out = apply_geometry_with(&effects, &parts, parts.bounds().unwrap(), &ctx).to_bezpath();
+        for x in [10.0, 29.0, 40.0, 51.0, 70.0] {
+            assert_ne!(out.winding(Point::new(x, 10.0)), 0, "{d}: {x}");
+        }
+    }
+}
+
 /// An Offset Path of 0 leaves the copies before it as they are.
 #[test]
 fn an_offset_of_zero_changes_no_copies() {

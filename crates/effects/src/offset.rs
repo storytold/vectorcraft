@@ -64,12 +64,37 @@ pub(crate) fn offsets<'a>(later: impl IntoIterator<Item = &'a Effect>) -> bool {
 }
 
 /// `path`, filled by `rule`, as a Transform effect copies it when an Offset Path comes later: the outline
-/// of what it fills, which [`united`] can put together with its copies. Without the subpaths that have no
-/// anchors, which the copies leave out, so that each copy has as many subpaths as the path.
+/// of what it fills, which [`united`] can put together with its copies. All it fills winds one way, so
+/// that a part doesn't cancel the copy of another part. Without the subpaths that have no anchors, which
+/// the copies leave out, so that each copy has as many subpaths as the path.
 pub(crate) fn to_copy(path: PathData, rule: FillRule) -> PathData {
-    let mut outline = fill_outline(&path, rule, false).unwrap_or(path);
+    let mut outline = fill_outline(&path, rule, false).or_else(|| wound_alike(&path, rule)).unwrap_or(path);
     crate::distort::drop_empty_subpaths(&mut outline);
     outline
+}
+
+/// The outline of what the even-odd rule fills in `path`, with its lines and open subpaths, when parts of
+/// it wind opposite ways. `None` when none do, or when it can't be told.
+fn wound_alike(path: &PathData, rule: FillRule) -> Option<PathData> {
+    if rule == FillRule::NonZero {
+        return None;
+    }
+    let (closed, open): (Vec<SubPath>, Vec<SubPath>) = path.subpaths.iter().cloned().partition(|sp| sp.closed || ends_meet(sp));
+    // Parts that wind opposite ways take from each other here, as a hole does from the shape around it.
+    let areas: Vec<f64> = closed.iter().map(SubPath::area).collect();
+    let mixed = areas.iter().any(|a| *a > 0.0) && areas.iter().any(|a| *a < 0.0);
+    let closed = PathData::new(closed);
+    let filled = try_area(&closed, rule).ok()?;
+    // Two measurements of a curve can differ by more than the first. A path with a hole then only gets
+    // an outline that it didn't need.
+    let least = if mixed { rounding(filled) } else { 1e-6 * filled };
+    if filled - areas.iter().sum::<f64>().abs() <= least {
+        return None;
+    }
+    let mut outline = try_normalize(&closed, rule).ok().filter(|outline| !outline.is_empty())?;
+    outline.subpaths.extend(closed.subpaths.into_iter().filter(has_no_area));
+    outline.subpaths.extend(open);
+    Some(outline)
 }
 
 /// `copies`, which a Transform effect made of a path from [`to_copy`] filled by `rule`, for an Offset
