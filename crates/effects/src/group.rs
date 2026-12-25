@@ -1119,11 +1119,7 @@ struct CountedArt {
 
 impl CountedArt {
     fn now(nodes: &SymbolNodes) -> Self {
-        Self {
-            nodes: crate::SYMBOL_ART_MAX_NODES.saturating_sub(nodes.left()),
-            placed: DrawnPlaced::around(),
-            frames_refused: FRAMES_REFUSED.get(),
-        }
+        Self { nodes: crate::SYMBOL_ART_MAX_NODES.saturating_sub(nodes.left()), placed: DrawnPlaced::around(), frames_refused: FRAMES_REFUSED.get() }
     }
 
     /// Is a shape refused with `self` counted refused with `now` counted too? One whose symbol art did
