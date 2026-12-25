@@ -7,8 +7,10 @@
 //!   continues a set to its left is no cell of its own and adds no tab, and one that continues a set
 //!   above it is blank. The specification says that the contents of merged cells are merged, and not
 //!   what a covered cell shows: these are VectorCraft's own rules.
-//! - What a covered cell holds is left out: text, list markers, which are not counted either, and the
-//!   rows of the tables in it.
+//! - What a covered cell holds is left out: text, list markers and notes, which are not counted either,
+//!   and the rows of the tables in it.
+//! - The tables in a note, a header or a footer are its own, and those of the text around a note go on
+//!   after it.
 //! - The cell above is the one with the same edges: `\cellx` is a cell's right edge, and the edge of the
 //!   cell before it, or the row's `\trleft`, is its left one. A cell that continues no set keeps its
 //!   contents, and the cells after it can continue the set that it starts.
@@ -68,7 +70,7 @@ type Edges = (i32, i32);
 
 /// The table being read at one depth.
 #[derive(Default)]
-struct Table {
+pub(super) struct Table {
     /// A `\trowd` has come since the last row's end.
     begun: bool,
     /// The definitions of its rows' cells, until the next `\trowd`.
@@ -212,13 +214,25 @@ pub(super) struct Cells {
 
 impl Cells {
     /// For the first reading, which finds the covered cells and places nothing.
-    pub(super) fn first_reading() -> Self {
+    fn first_reading() -> Self {
         Self { scan: Some(Scan::default()), ..Self::default() }
     }
 
     /// For the second reading, with what the first one found.
-    pub(super) fn second_reading(self) -> Self {
+    fn second_reading(self) -> Self {
         Self { texts: self.scan.unwrap_or_default().texts, ..Self::default() }
+    }
+
+    /// A note starts. Gives the tables around it; the note has none yet.
+    pub(super) fn start_note(&mut self) -> Vec<Table> {
+        self.scan.as_mut().map(|scan| std::mem::take(&mut scan.tables)).unwrap_or_default()
+    }
+
+    /// The note has ended, and `tables`, those around it, go on.
+    pub(super) fn end_note(&mut self, tables: Vec<Table>) {
+        if let Some(scan) = &mut self.scan {
+            scan.tables = tables;
+        }
     }
 
     /// What the text being read is.
@@ -230,15 +244,26 @@ impl Cells {
     }
 }
 
-/// May the RTF file `bytes` have a covered cell?
-pub(super) fn has_covered_cells(bytes: &[u8]) -> bool {
+/// May the RTF text `bytes` have a covered cell?
+fn has_covered_cells(bytes: &[u8]) -> bool {
     let has = |word: &[u8]| bytes.windows(word.len()).any(|w| w == word);
     has(b"\\clmrg") || has(b"\\clvmrg")
 }
 
+/// The covered cells of the RTF text `bytes`, for the second reading of it by a reader that starts as
+/// `reader` gives it. The words that say which cells are covered can come after the cells.
+pub(super) fn covered_cells(bytes: &[u8], reader: impl FnOnce() -> Reader) -> Cells {
+    if !has_covered_cells(bytes) {
+        return Cells::default();
+    }
+    let mut first = Reader { cells: Cells::first_reading(), ..reader() };
+    first.read(bytes);
+    first.cells.second_reading()
+}
+
 impl Reader {
-    /// Is the text being read left out: that of a covered cell?
-    pub(super) fn left_out(&self) -> bool {
+    /// Is the text being read that of a covered cell, which is left out?
+    pub(super) fn covered(&self) -> bool {
         self.cells.text() != Text::Placed
     }
 
@@ -252,7 +277,7 @@ impl Reader {
     pub(super) fn table_word(&mut self, w: &str, n: Option<i32>, starred: bool) -> bool {
         let depth = match self.group.dest {
             Dest::Body if w == "nesttableprops" => {
-                self.begin(Dest::NestedRow);
+                self.set_dest(Dest::NestedRow);
                 return true;
             }
             _ if starred => return false,
@@ -290,54 +315,57 @@ impl Reader {
         true
     }
 
-    /// Ends the cell being read at `\cell`, or at `\nestcell` (`nested`). A hidden mark ends no cell of
-    /// the text, but it has a definition.
+    /// Ends the cell being read at `\cell`, or at `\nestcell` (`nested`). A hidden or deleted mark ends no
+    /// cell of the text, but it has a definition.
     pub(super) fn end_table_cell(&mut self, nested: bool) {
         self.finish_bytes();
         let Group { para, chars, .. } = self.group;
+        let hidden = self.left_out();
         let depth = if nested { self.table_depth().max(2) } else { 1 };
         match self.cells.text() {
             Text::Placed => {
-                self.hidden_end = chars.hidden.then_some(depth);
+                self.flow.hidden_end = hidden.then_some(depth);
                 // Hidden characters don't format the cell: the text before its hidden mark does. The
                 // paragraph of that text has the formatting at its mark, as in `join_line`.
-                let format = if chars.hidden { self.spans.last().filter(|_| self.cell_text).map(|(_, c)| *c) } else { Some(chars) };
-                if !chars.hidden {
-                    self.end_cell();
-                    if self.cell_tab {
-                        self.push('\t');
-                    }
-                    self.cell_tab = true;
+                let format = if !hidden {
+                    Some(chars)
+                } else if self.flow.cell_text {
+                    self.flow.spans.last().map(|(_, c)| *c)
+                } else {
+                    self.flow.cell_note
+                };
+                if !hidden {
+                    self.end_cell_line();
+                    self.cell_tab();
+                    (self.flow.cell_tab, self.flow.cell_depth) = (true, depth);
                 }
                 if let Some(format) = format {
                     // No line is drawn along the tab to a blank cell.
-                    self.cell_end = (para, Chars { underline: false, strike: false, ..format });
+                    self.flow.cell_end = (para, Chars { underline: false, strike: false, ..format });
                 }
             }
-            Text::Blank if chars.hidden => self.hidden_end = Some(depth),
+            Text::Blank if hidden => self.flow.hidden_end = Some(depth),
             // A cell merged into the one to its left ends that one when the mark of that one is hidden.
-            text if text == Text::Blank || (!chars.hidden && self.hidden_end == Some(depth)) => {
-                self.hidden_end = None;
+            text if text == Text::Blank || (!hidden && self.flow.hidden_end == Some(depth)) => {
+                self.flow.hidden_end = None;
                 // The tab, and the end of the text of a cell with a hidden mark, are not formatted as the
                 // text that is left out.
-                (self.group.para, self.group.chars) = self.cell_end;
-                if self.line.begun {
-                    self.end_cell();
+                (self.group.para, self.group.chars) = self.flow.cell_end;
+                if self.flow.line.begun {
+                    self.end_cell_line();
                 } else {
                     // The marker of a cell without visible text isn't that of the next one.
-                    self.lists.drawn.clear();
+                    self.flow.drawn.clear();
                 }
-                if self.cell_tab {
-                    self.push('\t');
-                }
-                self.cell_tab = true;
+                self.cell_tab();
+                (self.flow.cell_tab, self.flow.cell_depth) = (true, depth);
                 (self.group.para, self.group.chars) = (para, chars);
             }
             _ => {}
         }
-        self.cell_text = false;
+        (self.flow.cell_text, self.flow.cell_note) = (false, None);
         // The text after a hidden mark can go on in the formatting of the text before it.
-        self.covered_end = self.left_out().then_some((para, Chars { hidden: false, ..chars }));
+        self.flow.covered_end = self.covered().then_some((para, Chars { hidden: false, ..chars }));
         match &mut self.cells.scan {
             Some(scan) => scan.end_cell(depth),
             None => self.cells.ended += 1,
@@ -348,24 +376,28 @@ impl Reader {
     /// the row's definitions.
     pub(super) fn end_table_row(&mut self, w: &str) {
         self.finish_bytes();
-        if !self.left_out() {
+        let depth = if w == "nestrow" { self.table_depth().max(2) } else { 1 };
+        if !self.covered() {
             let group = self.group;
             self.group.dest = Dest::Body;
             // A row that ends in the formatting of a covered cell takes that of the cell before it.
-            if let Some((para, chars)) = self.covered_end.take() {
+            if let Some((para, chars)) = self.flow.covered_end.take() {
                 let last = Some(self.cells.ended);
                 if para == group.para && group.pard != last {
-                    self.group.para = self.cell_end.0;
+                    self.group.para = self.flow.cell_end.0;
                 }
                 if chars == group.chars && group.plain != last {
-                    self.group.chars = self.cell_end.1;
+                    self.group.chars = self.flow.cell_end.1;
                 }
+            }
+            // The tab after a cell of the row around a nested one isn't that of the nested row's last cell.
+            if self.flow.cell_depth < depth && !self.left_out() {
+                self.cell_tab();
             }
             self.end_paragraph(w);
             self.group = group;
-            (self.cell_tab, self.cell_text, self.hidden_end) = (false, false, None);
+            (self.flow.cell_text, self.flow.cell_note, self.flow.hidden_end) = (false, None, None);
         }
-        let depth = if w == "nestrow" { self.table_depth().max(2) } else { 1 };
         // The last definitions in the text may be those of a nested row that ends in the text.
         let unclear = depth > 1 && self.group.dest == Dest::Body;
         match &mut self.cells.scan {
@@ -589,6 +621,67 @@ mod tests {
         let inner = nested(2, &[("", 50), ("", 90)], &["x", "y"]) + &nested(2, &[("", 50), ("", 90)], &["z", "w"]);
         let table = row(&[(D, 100), ("", 200)], &["a", "b"]) + &defs(&[(DOWN, 100), ("", 200)]) + &inner + r"\pard\intbl v\cell c\cell\row ";
         assert_eq!(text(&table), "a\tb\n\tc");
+    }
+
+    #[test]
+    fn a_covered_cell_gives_no_warnings_and_its_notes_do_not_count() {
+        for held in [
+            r"x\chftn{\footnote\chftn n}",
+            r"x\chftn{\footnote\ftnalt\trowd\cellx50\pard\intbl\chftn n\cell m\cell\row}y",
+            r"{\footnote{\footnote n}{\header h}}",
+            r"{\v{\footnote n}}{\deleted d}{\revised r}",
+            r"\chpgn{\field{\*\fldinst PAGE}}",
+        ] {
+            let table = row(&[(A, 100), (ACROSS, 200), ("", 300)], &["a", held, r"\pard\intbl b\chftn{\footnote\chftn  m}"]);
+            let (story, warnings) = import(format!(r"{{\rtf1\ansi {table}}}").as_bytes(), "file.place").unwrap();
+            assert_eq!(story.plain_text(), "a\tb1\n1 m", "{held}");
+            assert_eq!(warnings, Vec::<String>::new(), "{held}");
+        }
+    }
+
+    #[test]
+    fn the_tables_in_a_note_or_a_header_are_its_own() {
+        let inner = r"\trowd\clmgf\cellx50\clmrg\cellx90\pard\intbl n\cell y\cell\row";
+        let first = format!(r"a{{\footnote{inner}}}");
+        assert_eq!(text(&row(&[(A, 100), (ACROSS, 200), ("", 300)], &[&first, "x", "b"])), "a\tb\nn");
+        // The note's rows end no set of the table around it.
+        let table = [row(&[(D, 100), ("", 200)], &["a", &format!(r"b{{\footnote{inner}\pard z}}")]), row(&[(DOWN, 100), ("", 200)], &["x", "c"])];
+        assert_eq!(text(&table.concat()), "a\tb\n\tc\nn\nz");
+        let header = row(&[(A, 100), (ACROSS, 200), ("", 300)], &["a", "x", "b"]);
+        assert_eq!(text(&format!(r"{{\header {header}}}t")), "t\na\tb");
+    }
+
+    #[test]
+    fn a_blank_paragraph_or_a_hidden_nested_row_keeps_the_tab_before_it() {
+        let table = [row(&[(D, 100), ("", 200)], &["a", "b"]), row(&[(DOWN, 100), ("", 200)], &["x", r"\par c"])];
+        assert_eq!(text(&table.concat()), "a\tb\n\t\nc");
+        assert_eq!(text(&row(&[("", 100), ("", 200)], &["a", r"\line b"])), "a\t\nb");
+        let inner = r"\pard\intbl\itap2{\v x\nestcell}{\*\nesttableprops\trowd\cellx50\nestrow}\pard\intbl b";
+        assert_eq!(text(&row(&[("", 100), ("", 200)], &["a", inner])), "a\t\nb");
+    }
+
+    #[test]
+    fn a_cell_with_only_a_note_keeps_its_own_paragraph() {
+        // The mark of the cell with the note is hidden, and a covered cell's mark ends it.
+        let item = r"\pard\intbl{\*\pn\pnlvlbody\pndec\pnstart1{\pntxta .}}a";
+        let table = row(&[("", 100), (A, 200), (ACROSS, 300)], &[item, r"\pard\intbl{\footnote n}{\v\cell}x"]);
+        assert_eq!(text(&(table + r"\pard b")), "1. a\t\nb\nn");
+        // Neither the text before the cell nor the hidden mark formats it.
+        let cell = r"\pard\plain\intbl\fs20{\footnote n}{\v\fs96 h\cell}x\cell\row\pard\plain b";
+        let body = [r"\pard\fs96 a\par ", &defs(&[(A, 100), (ACROSS, 200)]), cell].concat();
+        let (story, _) = import(format!(r"{{\rtf1\ansi {body}}}").as_bytes(), "file.place").unwrap();
+        let runs: Vec<_> = story.runs.iter().take(2).map(|r| (r.text.as_str(), r.style.size)).collect();
+        assert_eq!(runs, [("a\n", 48.0), ("\n", 10.0)]);
+    }
+
+    #[test]
+    fn deleted_marks_keep_the_place_of_their_cells() {
+        let across = [(A, 100), (ACROSS, 200), ("", 300)];
+        assert_eq!(text(&row(&across, &[r"a{\deleted\cell}x", "c"])), "a\tc");
+        assert_eq!(text(&row(&across, &["a", r"x{\deleted\cell}c"])), "a\tc");
+        // The cells of two rows stay apart when the mark between them is deleted.
+        let table = defs(&across) + &cells(&["a", "x", "b"]) + r"{\deleted\row}" + &row(&across, &["c", "y", "d"]);
+        assert_eq!(text(&table), "a\tb\tc\td");
     }
 
     #[test]

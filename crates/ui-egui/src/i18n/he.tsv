@@ -1698,7 +1698,7 @@ file-filter	All placeable files	כל הקבצים הניתנים למיקום
 	All printer's marks	כל סימני הדפוס
 	All Rasterized Regions	כל האזורים שהומרו לרסטר
 file-filter	All readable files	כל הקבצים הקריאים
-	All Scripts	כל הסקריפטים
+	All Scripts	כל הכתבים
 	All shortcuts reset to defaults.	כל קיצורי הדרך אופסו לברירות המחדל.
 	All Slices	כל הפרוסות
 	All Text Objects	כל אובייקטי הטקסט
@@ -4889,6 +4889,14 @@ file-filter	Flattener presets	הגדרות קבועות מראש למשטח שק
 	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	לגופן שהותקן מחוץ למאגר הגופנים יש שם זהה. כדי להתקין את הגופן הזה, יש להסיר את הגופן האחר באמצעות כלי הגופנים של המערכת.
 	Sample Text	טקסט לדוגמה
 @id	fontsBrowse.script	כתב
+	Browse	עיון
+@id	fontsBrowse.tabInstalled	מותקנים
+	Source	מקור
+@id	fontsBrowse.cardSample	דוגמה
+@id	fontsPanel.display	גופני ראווה
+@id	fontPicker.scriptFilter	כתב
+@id	fontPicker.classScript	קליגרפי
+@id	fontPicker.sample	דוגמה
 	Search fonts	חיפוש גופנים
 	Search installed fonts	חיפוש בגופנים מותקנים
 	Selected text	הטקסט שנבחר

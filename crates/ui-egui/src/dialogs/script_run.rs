@@ -559,16 +559,13 @@ pub(crate) fn can_ask(app: &VectorcraftApp) -> bool {
 }
 
 /// Opens `dialog` over the script's ScriptUI dialog when that is the top dialog, so the ScriptUI
-/// dialog keeps its queued events and typed text under it; otherwise over nothing.
-fn open_over_window<D: StackDialog>(app: &VectorcraftApp, dialog: D) {
+/// dialog keeps its queued events and typed text under it; otherwise over nothing. → its id, or
+/// `None` without a window.
+pub(crate) fn open_over_window<D: StackDialog>(app: &VectorcraftApp, dialog: D) -> Option<DialogId> {
     with_host(app, |host, _| match host.get::<ScriptWindow>().map(StackDialog::id).filter(|id| host.stack().is_top(*id)) {
-        Some(parent) => {
-            host.open_child(dialog, parent);
-        }
-        None => {
-            host.open(dialog);
-        }
-    });
+        Some(parent) => host.open_child(dialog, parent),
+        None => host.open(dialog),
+    })
 }
 
 /// Closes the open `D` the run no longer waits at, and drops its result: only answers the person

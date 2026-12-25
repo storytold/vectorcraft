@@ -77,7 +77,7 @@ use craft_xml::{Canonical, Doctype, El, Limits, Names, Options};
 use vectorcraft_doc::text::{INLINE_CHAR, Kashida, ParaList};
 use vectorcraft_doc::{CharPosition, CharStyle, Justify, ParaDirection, ParaStyle, ScriptMetrics, TextRun};
 
-pub(super) use self::lists::{Format, Level, Lists, MAX_MARKER, Marker, marker_stop, settle, symbol_font};
+pub(super) use self::lists::{Format, Legal, Level, Lists, MAX_MARKER, Marker, marker_stop, settle, symbol_font};
 use super::text::{self, Story};
 use super::{EngineError, Paint, Result, bad, fileio};
 use crate::cmd::fileio::zip::{self, Archive, ReadError};

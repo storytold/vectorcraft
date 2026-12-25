@@ -22,6 +22,11 @@
 //!   line-end codes (`\'0a`, `\'0d`) are left out, and a tab in it is a space in a table and in a
 //!   right-aligned or right-to-left paragraph.
 //!
+//! A list counts its paragraphs in the document's text, in the footnotes and in the endnotes by
+//! themselves, so a note doesn't change the numbers after it, and the numbering of `\pn` is one of a
+//! single note. The lists of a header or footer are its own, and the list tables are not read for it,
+//! so that its markers are those of `\pn`, `\listtext` and `\pntext`.
+//!
 //! The markers of lists are counted, written and placed as those of a Word document are
 //! ([`Lists`](docx::Lists)), and the same limits hold. A file with more than [`text::MAX_TEXT`]
 //! bytes of markers is refused. One whose list definitions are past the most that are kept is placed
@@ -33,7 +38,7 @@ use std::rc::Rc;
 use craft_rtf::TextDecoder;
 use vectorcraft_doc::text::{LIST_LEVELS, NumberStyle};
 
-use super::super::docx::{self, Format, Level, MAX_MARKER, ParaProps, RunProps, symbol_font};
+use super::super::docx::{self, Format, Legal, Level, MAX_MARKER, ParaProps, RunProps, symbol_font};
 use super::{Chars, Dest, Justify, MAX_RUNS, MAX_TABLE, Para, Reader, Script, text};
 
 /// The most bytes and characters read of a `\leveltext` group: its length and up to 255 UTF-16 code
@@ -63,7 +68,13 @@ fn decoded(units: &[Unit], page: Option<u16>) -> String {
     let (mut decoder, mut out) = (TextDecoder::default(), String::new());
     for &unit in units {
         match unit {
-            Unit::Byte(b, own) => decoder.byte(b, page.unwrap_or(own), &mut out),
+            Unit::Byte(b, own) => {
+                // A digit is no trail byte ([`Reader::byte`]).
+                if b.is_ascii_digit() {
+                    decoder.finish(&mut out);
+                }
+                decoder.byte(b, page.unwrap_or(own), &mut out);
+            }
             Unit::Char(c) => decoder.char(c, &mut out),
         }
     }
@@ -243,6 +254,21 @@ struct Simple {
     num: usize,
 }
 
+/// The numberings of `\pn` in the document's text or in a note.
+#[derive(Default)]
+pub(super) struct Older {
+    /// The simple ones, at most [`LIST_LEVELS`]. The first [`Self::simple_used`] have had paragraphs
+    /// since one without simple numbering.
+    simple: Vec<Simple>,
+    simple_used: usize,
+    /// The list instance that counts the paragraphs with multilevel numbering, and its levels.
+    level_list: Option<usize>,
+    /// The number of the `\pn` that set those levels last; None: the section, or its levels, have
+    /// changed since.
+    level_id: Option<usize>,
+    levels: [PnLevel; LIST_LEVELS],
+}
+
 /// A level of the multilevel numbering of `\pn`.
 #[derive(Default)]
 struct PnLevel {
@@ -261,6 +287,9 @@ struct PnLevel {
 #[derive(Default)]
 pub(super) struct FileLists {
     lists: docx::Lists,
+    /// Counts the bytes of the `\pn` in covered table cells, so that those of the other paragraphs are
+    /// kept as they are without them. It has no lists.
+    covered: docx::Lists,
     /// The definition of each `\listid`, and the kinds of its levels.
     defined: HashMap<i32, (usize, Kinds)>,
     /// The list instance of each `\ls`, and the kinds of its levels.
@@ -276,16 +305,7 @@ pub(super) struct FileLists {
     section: usize,
     /// The `\pn` of paragraphs, which [`Para::pn`] numbers.
     pns: Vec<Pn>,
-    /// The simple numberings, at most [`LIST_LEVELS`]. The first [`Self::simple_used`] have had
-    /// paragraphs since one without simple numbering.
-    simple: Vec<Simple>,
-    simple_used: usize,
-    /// The list instance that counts the paragraphs with multilevel numbering, and its levels.
-    level_list: Option<usize>,
-    /// The number of the `\pn` that set those levels last; None: the section, or its levels, have
-    /// changed since.
-    level_id: Option<usize>,
-    pn_levels: [PnLevel; LIST_LEVELS],
+    older: Older,
     /// The font table's number and the name of each font of a marker or paragraph mark, and the
     /// place of each number there.
     font_numbers: Vec<i32>,
@@ -293,8 +313,6 @@ pub(super) struct FileLists {
     font_places: HashMap<i32, usize>,
     /// The color table's number of each color of a marker.
     colors: HashMap<[u8; 3], i32>,
-    /// The text of `\listtext` or `\pntext` of the paragraph being read.
-    pub(super) drawn: Vec<(String, Chars)>,
     /// The bytes of the markers read so far, blank and hidden ones and those that a list draws
     /// included: of each one's level text, or of its own text where that is longer.
     marker_bytes: usize,
@@ -317,7 +335,40 @@ impl FileLists {
     /// A section break follows the paragraphs read so far.
     pub(super) fn end_section(&mut self) {
         self.section += 1;
-        self.level_id = None;
+        self.older.level_id = None;
+    }
+
+    /// A footnote starts. Gives the numberings of `\pn` of the text around it; the note has none yet.
+    pub(super) fn start_note(&mut self) -> Older {
+        self.lists.set_story(1);
+        std::mem::take(&mut self.older)
+    }
+
+    /// The note being read is an endnote. The lists of endnotes, of footnotes and of the text count
+    /// by themselves.
+    pub(super) fn in_endnote(&mut self) {
+        self.lists.set_story(2);
+    }
+
+    /// The note has ended, and the text's lists and `older`, its numberings of `\pn`, go on.
+    pub(super) fn end_note(&mut self, older: Older) {
+        self.lists.set_story(0);
+        // The section, or its levels, can have changed.
+        self.older = Older { level_id: None, ..older };
+    }
+
+    /// What the reader of a header or footer starts with: its markers are counted with those of the
+    /// text.
+    pub(super) fn for_header(&self) -> FileLists {
+        FileLists { marker_bytes: self.marker_bytes, ..FileLists::default() }
+    }
+
+    /// Takes over what the header or footer that was read with `own` counted and changed.
+    pub(super) fn end_header(&mut self, own: &FileLists) {
+        self.lists.tell_of(&own.lists);
+        self.picture_bullets |= own.picture_bullets;
+        self.marker_bytes = own.marker_bytes;
+        self.too_long |= own.too_long;
     }
 
     /// Adds `unit` to the text that part `part` holds.
@@ -351,7 +402,7 @@ pub(super) struct Line {
     added: bool,
     /// Where its first character is: the span and the byte in it.
     at: (usize, usize),
-    /// The paragraph goes on after a line break: the place in [`Reader::paras`] of its first line
+    /// The paragraph goes on after a line break: the place in [`super::Flow::paras`] of its first line
     /// with text, where [`Self::at`] is too.
     first: Option<usize>,
     /// The formatting of the paragraph with a marker that the line starts with, when a hidden
@@ -360,6 +411,25 @@ pub(super) struct Line {
     /// The line starts with a paragraph without a marker, which a hidden paragraph mark joins to
     /// the paragraph being read.
     unmarked: bool,
+}
+
+impl Line {
+    /// Whether a character or a note began the line at `at`, the end of the text: it has no text yet.
+    pub(super) fn is_at(&self, at: (usize, usize)) -> bool {
+        self.begun && self.at == at
+    }
+
+    /// The line's text starts at `at`.
+    pub(super) fn start_at(&mut self, at: (usize, usize)) {
+        self.at = at;
+    }
+
+    /// A note's number of `len` bytes was put at `(span, at)`, before the end of the text.
+    pub(super) fn number_inserted(&mut self, (span, at): (usize, usize), len: usize) {
+        if self.at.0 == span && self.at.1 > at {
+            self.at.1 += len;
+        }
+    }
 }
 
 /// The list instance and level that count a paragraph.
@@ -393,8 +463,12 @@ impl Reader {
         let opened = match (part, w) {
             (None, "listtable" | "listoverridetable") => Part::Table,
             (None, "listtext" | "pntext") if !starred => {
-                if !self.left_out() {
-                    self.lists.drawn.clear();
+                if !self.covered() {
+                    self.flow.drawn.clear();
+                }
+                if self.left_out() {
+                    self.set_dest(Dest::Skip);
+                    return true;
                 }
                 Part::Drawn
             }
@@ -461,15 +535,15 @@ impl Reader {
             }
             (Some(Part::Level), _) if !starred => return self.level_word(w, n),
             (Some(Part::Pn), _) if !starred => return self.pn_word(w, n),
-            // The section's own defaults follow `\sectd`.
-            (None, "sectd") => {
+            // The section's own defaults follow `\sectd`, which sets more than those.
+            (None, "sectd") if self.note.is_none() => {
                 self.lists.sections = Default::default();
-                self.lists.level_id = None;
-                return true;
+                self.lists.older.level_id = None;
+                return false;
             }
             _ => return false,
         };
-        self.begin(Dest::List(opened));
+        self.set_dest(Dest::List(opened));
         true
     }
 
@@ -612,14 +686,13 @@ impl Reader {
             self.lists.unit(part, Unit::Char(c));
             return;
         }
-        if self.left_out() {
+        if self.left_out() || matches!(c, '\n' | '\r') || self.covered() {
             return;
         }
         let chars = self.group.chars;
-        match self.lists.drawn.last_mut() {
-            _ if chars.hidden || matches!(c, '\n' | '\r') => {}
+        match self.flow.drawn.last_mut() {
             Some((s, f)) if *f == chars => s.push(c),
-            _ => self.lists.drawn.push((c.to_string(), chars)),
+            _ => self.flow.drawn.push((c.to_string(), chars)),
         }
     }
 
@@ -693,14 +766,20 @@ impl Reader {
                     pn.text = self.pn_text(&pn);
                     if let Some(defaults) = self.lists.sections.get_mut(section) {
                         *defaults = Some(pn);
-                        self.lists.level_id = None;
+                        self.lists.older.level_id = None;
                     }
-                } else if self.lists.lists.keep(size_of::<Pn>() + size_of_val(&**pn.before) + size_of_val(&**pn.after)) {
+                    return;
+                }
+                let covered = self.covered();
+                let bytes = size_of::<Pn>() + size_of_val(&**pn.before) + size_of_val(&**pn.after);
+                // The paragraph after a covered cell can go on with its numbering.
+                let kept = if covered { &mut self.lists.covered } else { &mut self.lists.lists };
+                if kept.keep(bytes) {
                     pn.text = self.pn_text(&pn);
                     (pn.before, pn.after) = Default::default();
                     self.group.para.pn = Some(self.lists.pns.len());
-                    if !self.left_out() {
-                        self.last.pn = self.group.para.pn;
+                    if !covered {
+                        self.flow.last.pn = self.group.para.pn;
                     }
                     self.lists.pns.push(pn);
                 }
@@ -759,7 +838,7 @@ impl Reader {
                 _ => "\t",
             },
             right: draft.align.1.or(draft.align.0) == Some(2),
-            legal: draft.legal,
+            legal: if draft.legal { Legal::Before } else { Legal::No },
             restart: draft.no_restart.then_some(0),
             para: ParaProps::indents(draft.left.map(f64::from), draft.first.map(f64::from)),
             run: draft.run,
@@ -800,7 +879,7 @@ impl Reader {
         // Simple numbers go on only in paragraphs that follow each other, or that are in the same
         // table. A paragraph at level 12 has no number and doesn't end them.
         if !table && para.ilvl != 12 {
-            self.lists.simple_used = 0;
+            self.lists.older.simple_used = 0;
         }
         let (num, kinds) = instance?;
         Some(List { num, level, kind: kinds.get(level).copied().unwrap_or_default(), older: false, bullet: false, other: false })
@@ -823,41 +902,41 @@ impl Reader {
 
     /// The list instance that counts the paragraphs with simple numbering `pn`, number `id`.
     fn simple_list(&mut self, id: usize, pn: Pn) -> Option<usize> {
-        let used = self.lists.simple_used;
-        if let Some(s) = self.lists.simple.iter().take(used).find(|s| s.id == id) {
+        let used = self.lists.older.simple_used;
+        if let Some(s) = self.lists.older.simple.iter().take(used).find(|s| s.id == id) {
             return Some(s.num);
         }
-        let same = self.lists.simple.iter().take(used).position(|s| s.pn.goes_on(&pn));
+        let same = self.lists.older.simple.iter().take(used).position(|s| s.pn.goes_on(&pn));
         // Past the most, the last one gives its place up.
         let at = same.unwrap_or(used.min(LIST_LEVELS - 1));
-        let num = match self.lists.simple.get(at) {
+        let num = match self.lists.older.simple.get(at) {
             Some(s) => s.num,
             None => self.new_list()?,
         };
         self.lists.lists.set_level(num, pn.level(pn.level_text("")), same.is_none());
         let simple = Simple { pn, id, num };
-        match self.lists.simple.get_mut(at) {
+        match self.lists.older.simple.get_mut(at) {
             Some(s) => *s = simple,
-            None => self.lists.simple.push(simple),
+            None => self.lists.older.simple.push(simple),
         }
-        self.lists.simple_used = used.max(at + 1);
+        self.lists.older.simple_used = used.max(at + 1);
         Some(num)
     }
 
     /// The list instance that counts the paragraphs with multilevel numbering, with `pn`, number
     /// `id`, as one of its levels.
     fn multilevel_list(&mut self, id: usize, pn: Pn) -> Option<usize> {
-        self.lists.simple_used = 0;
-        let num = match self.lists.level_list {
-            Some(num) if self.lists.level_id == Some(id) => return Some(num),
+        self.lists.older.simple_used = 0;
+        let num = match self.lists.older.level_list {
+            Some(num) if self.lists.older.level_id == Some(id) => return Some(num),
             Some(num) => num,
             None => self.new_list()?,
         };
-        (self.lists.level_list, self.lists.level_id) = (Some(num), Some(id));
+        (self.lists.older.level_list, self.lists.older.level_id) = (Some(num), Some(id));
         let index = pn.index;
         for i in 0..=index {
             let defaults = self.lists.sections.get(i).cloned().flatten();
-            let (Some(defaults), Some(level)) = (defaults, self.lists.pn_levels.get_mut(i)) else { continue };
+            let (Some(defaults), Some(level)) = (defaults, self.lists.older.levels.get_mut(i)) else { continue };
             let known = level.defaults.as_ref().is_some_and(|d| d.goes_on(&defaults));
             level.defaults = Some(defaults.clone());
             // A level before this one is the section's when no paragraph has set it, or when the
@@ -867,13 +946,13 @@ impl Reader {
             }
         }
         for i in 0..=index {
-            let own = if i == index { Some(pn.clone()) } else { self.lists.pn_levels.get(i).filter(|l| l.stale).and_then(|l| l.pn.clone()) };
+            let own = if i == index { Some(pn.clone()) } else { self.lists.older.levels.get(i).filter(|l| l.stale).and_then(|l| l.pn.clone()) };
             if let Some(own) = own {
                 self.set_pn_level(num, own);
             }
             let section = self.lists.section;
             let restarts = self.lists.sections.get(i).and_then(|defaults| defaults.as_ref()?.restarts);
-            if let Some(level) = self.lists.pn_levels.get_mut(i)
+            if let Some(level) = self.lists.older.levels.get_mut(i)
                 && std::mem::replace(&mut level.section, section) != section
                 && level.pn.as_ref().and_then(|pn| pn.restarts).or(restarts) == Some(true)
             {
@@ -911,18 +990,18 @@ impl Reader {
     fn set_pn_level(&mut self, num: usize, pn: Pn) {
         let index = pn.index;
         let is_set = |l: &PnLevel| !l.stale && l.pn.as_ref().is_some_and(|set| Rc::ptr_eq(&set.text, &pn.text));
-        if self.lists.pn_levels.get(index).is_none_or(is_set) {
+        if self.lists.older.levels.get(index).is_none_or(is_set) {
             return;
         }
-        let before = index.checked_sub(1).filter(|_| pn.previous).and_then(|i| self.lists.pn_levels.get(i));
+        let before = index.checked_sub(1).filter(|_| pn.previous).and_then(|i| self.lists.older.levels.get(i));
         let text = pn.level_text(before.map_or("", |l| &l.number));
         // A level of bullets has no number for the levels after it.
         let number = if pn.format == Some(Format::Bullet) || text.len() > MAX_MARKER { String::new() } else { text.clone() };
         let level = pn.level(text);
-        let Some(set) = self.lists.pn_levels.get_mut(index) else { return };
+        let Some(set) = self.lists.older.levels.get_mut(index) else { return };
         let restart = set.pn.as_ref().is_some_and(|old| !old.goes_on(&pn));
         (set.pn, set.number, set.stale) = (Some(pn), number, false);
-        if let Some(next) = self.lists.pn_levels.get_mut(index + 1) {
+        if let Some(next) = self.lists.older.levels.get_mut(index + 1) {
             next.stale = true;
         }
         self.lists.lists.set_level(num, level, restart);
@@ -950,18 +1029,18 @@ impl Reader {
         !self.lists.too_long
     }
 
-    /// Remembers where the line's text starts, before a character of it is read.
+    /// Remembers where the line's text starts, before a character of it or a note in it is read.
     pub(super) fn begin_line(&mut self) {
-        self.line.added = true;
-        if !self.line.begun {
-            self.line.begun = true;
-            self.line.at = self.end();
+        self.flow.line.added = true;
+        if !self.flow.line.begun {
+            self.flow.line.begun = true;
+            self.flow.line.at = self.end();
         }
     }
 
     /// Where the text read so far ends.
-    fn end(&self) -> (usize, usize) {
-        self.spans.last().map_or((0, 0), |(s, _)| (self.spans.len() - 1, s.len()))
+    pub(super) fn end(&self) -> (usize, usize) {
+        self.flow.spans.last().map_or((0, 0), |(s, _)| (self.flow.spans.len() - 1, s.len()))
     }
 
     /// Ends the line being read at control word `w`, places its paragraph's marker where the
@@ -972,78 +1051,81 @@ impl Reader {
             // The marker is on the paragraph's first line with text, in the formatting of the mark
             // that ends the paragraph.
             "line" => {
-                if self.line.begun && self.line.first.is_none() {
-                    self.line.first = Some(self.paras.len());
+                if self.flow.line.begun && self.flow.line.first.is_none() {
+                    self.flow.line.first = Some(self.flow.paras.len());
                 }
                 para
             }
             // The cells of a row have their markers.
             "row" | "nestrow" => {
-                if self.line.begun {
+                if self.flow.line.begun {
                     self.end_marked(para, mark, true);
                 }
-                self.lists.drawn.clear();
-                self.line = Line::default();
+                self.flow.drawn.clear();
+                self.flow.line = Line::default();
                 para
             }
             _ => {
                 let (para, _) = self.end_marked(para, mark, para.table);
-                self.line = Line::default();
+                self.flow.line = Line::default();
                 para
             }
         }
     }
 
-    /// Ends the paragraph being read at a hidden paragraph mark: the next one goes on in its line,
-    /// or starts one after a line break.
+    /// Ends the paragraph being read at a hidden or deleted paragraph mark: the next one goes on in
+    /// its line, or starts one after a line break.
     pub(super) fn join_line(&mut self) {
         // A paragraph that is all hidden has no marker.
-        if !self.line.added {
-            self.lists.drawn.clear();
+        if !self.flow.line.added {
+            self.flow.drawn.clear();
             return;
         }
         let para = self.group.para;
         let (para, marked) = self.end_marked(para, self.group.chars, para.table);
-        if self.spans.last().is_some_and(|(s, _)| s.ends_with('\n')) {
-            self.line = Line::default();
+        // A line of a note alone has no text, but the next paragraph goes on in it.
+        let after_break = self.flow.spans.last().is_some_and(|(s, _)| s.ends_with('\n')) && !self.flow.line.is_at(self.end());
+        if after_break {
+            self.flow.line = Line::default();
             return;
         }
-        (self.line.first, self.line.added) = (None, false);
-        self.line.joined = marked.then_some(para);
-        self.line.unmarked = !marked;
+        (self.flow.line.first, self.flow.line.added) = (None, false);
+        self.flow.line.joined = marked.then_some(para);
+        self.flow.line.unmarked = !marked;
     }
 
-    /// Ends the cell being read and places its marker.
-    pub(super) fn end_cell(&mut self) {
+    /// Places the marker of the cell that ends, and ends its line.
+    pub(super) fn end_cell_line(&mut self) {
         self.end_marked(self.group.para, self.group.chars, true);
-        self.line = Line::default();
+        self.flow.line = Line::default();
     }
 
-    /// The formatting of the document's last paragraph, which no paragraph mark ends, with its
-    /// marker placed.
+    /// The formatting of the last paragraph of the document's text, a note, a header or a footer,
+    /// which no paragraph mark ends, with its marker placed.
     pub(super) fn end_text(&mut self) -> Para {
-        if !self.line.begun && self.lists.drawn.is_empty() {
-            return self.last;
+        let last = self.flow.last;
+        if !self.flow.line.begun && self.flow.drawn.is_empty() {
+            return last;
         }
-        let mark = self.spans.last().map(|(_, chars)| *chars).unwrap_or_default();
-        self.end_marked(self.last, mark, self.last.table).0
+        let mark = self.flow.spans.last().map(|(_, chars)| *chars).unwrap_or_default();
+        self.end_marked(last, mark, last.table).0
     }
 
     /// Places the marker of the paragraph being read on its first line with text, as
     /// [`Self::place_marker`] does. Gives the formatting of its last line, and whether it has a
     /// marker.
     fn end_marked(&mut self, mut para: Para, mark: Chars, table: bool) -> (Para, bool) {
-        let first = self.line.first.and_then(|first| Some((first, *self.paras.get(first)?)));
+        let first = self.flow.line.first.and_then(|first| Some((first, *self.flow.paras.get(first)?)));
         let Some((first, line)) = first else { return self.place_marker(para, mark, table) };
         let (line, marked) = self.place_marker(Para { ls: para.ls, ilvl: para.ilvl, pn: para.pn, ..line }, mark, table);
         if marked && !table {
             // The text after a line break starts at the start indent.
-            for later in self.paras.iter_mut().skip(first + 1).chain([&mut para]) {
+            for later in self.flow.paras.iter_mut().skip(first + 1).chain([&mut para]) {
                 (later.left, later.right, later.first) = (later.left.or(line.left), later.right.or(line.right), Some(0));
                 later.rtl = later.rtl.or(line.rtl);
             }
         }
-        if let Some(p) = self.paras.get_mut(first) {
+        if let Some(p) = self.flow.paras.get_mut(first) {
             *p = line;
         }
         (para, marked)
@@ -1053,8 +1135,8 @@ impl Reader {
     /// with formatting `mark`. Gives the paragraph's formatting with its list, and whether the
     /// paragraph has a marker. `table`: it is in a table.
     fn place_marker(&mut self, mut para: Para, mark: Chars, table: bool) -> (Para, bool) {
-        let mut drawn = std::mem::take(&mut self.lists.drawn);
-        if let Some(line) = self.line.joined {
+        let mut drawn = std::mem::take(&mut self.flow.drawn);
+        if let Some(line) = self.flow.line.joined {
             // The line keeps its marker and the indents that go with it.
             (para.list, para.marker_tab, para.right_marker) = (line.list, line.marker_tab, line.right_marker);
             (para.left, para.right, para.first, para.rtl) = (line.left, line.right, line.first, line.rtl.or(para.rtl));
@@ -1075,12 +1157,13 @@ impl Reader {
             para.first = para.first.or(if own.is_some() { Some(0) } else { first });
             *own = own.or(start);
         }
-        let begun = self.line.begun;
+        let begun = self.flow.line.begun;
+        // The tab still waits in a cell that has no text.
+        if (table && list.is_some()) || !drawn.is_empty() {
+            self.cell_tab();
+        }
         if !begun {
-            if ((table && list.is_some()) || !drawn.is_empty()) && std::mem::take(&mut self.cell_tab) {
-                self.push('\t');
-            }
-            self.line.at = self.end();
+            self.flow.line.at = self.end();
         }
         let rtl = para.rtl == Some(true);
         // In right-aligned type a tab would leave the marker at the left edge, away from its text,
@@ -1088,6 +1171,11 @@ impl Reader {
         let spaced = table || rtl || para.justify == Justify::Right;
         let font = self.marker_font(mark.font.unwrap_or(self.default_font));
         let marker = list.and_then(|l| Some((l, self.marker(l, font, &drawn)?)));
+        // Numbers can make a marker longer than its level's text, also one that a list draws.
+        let marker_bytes = marker.as_ref().map_or(level_bytes, |(_, m)| m.text.len().max(level_bytes));
+        if !self.count_marker(marker_bytes - level_bytes) {
+            return (para, true);
+        }
         // The first-line indent of a line without a marker to hang before the start indent, and of a
         // right-to-left one with its marker placed as text: only a list hangs at the right.
         let indented = para.first.map(|v| v.max(0));
@@ -1097,10 +1185,10 @@ impl Reader {
             if !self.count_marker(bytes.saturating_sub(level_bytes)) {
                 return (para, marked);
             }
-            if marked && !table && (self.line.unmarked || rtl) {
+            if marked && !table && (self.flow.line.unmarked || rtl) {
                 para.first = indented;
             }
-            if self.line.unmarked {
+            if self.flow.line.unmarked {
                 return (para, marked);
             }
             para.marker_tab = !spaced && drawn.last().is_some_and(|(s, _)| s.ends_with('\t'));
@@ -1132,7 +1220,7 @@ impl Reader {
         }
         // A marker in the middle of a line, after a hidden paragraph mark, is left out, and the line
         // has none to hang before the start indent.
-        if self.line.unmarked {
+        if self.flow.line.unmarked {
             if !table {
                 para.first = indented;
             }
@@ -1160,7 +1248,7 @@ impl Reader {
             s => s,
         };
         let text = m.text + suffix;
-        if !self.count_marker(text.len().saturating_sub(level_bytes)) {
+        if !self.count_marker(text.len().saturating_sub(marker_bytes)) {
             return (para, true);
         }
         self.insert(vec![(text, chars)]);
@@ -1169,8 +1257,11 @@ impl Reader {
 
     /// The formatting of the first character of the line being read.
     fn first_chars(&self) -> Option<Chars> {
-        let (span, at) = self.line.at;
-        self.spans.get(span).filter(|(s, _)| at < s.len()).or_else(|| self.spans.get(span + 1)).map(|(_, chars)| *chars)
+        let (span, at) = self.flow.line.at;
+        let spans = &self.flow.spans;
+        let own = spans.get(span).filter(|(s, _)| at < s.len());
+        // A note's place can be in an empty run.
+        own.or_else(|| spans.iter().skip(span + 1).find(|(s, _)| !s.is_empty())).map(|(_, chars)| *chars)
     }
 
     /// Applies a marker's own formatting `run` over that of its paragraph's mark. The marker isn't
@@ -1199,30 +1290,57 @@ impl Reader {
         (chars.underline, chars.hidden) = (run.underline.unwrap_or_default(), false);
     }
 
-    /// Puts `runs` before the first character of the line being read.
+    /// Puts `runs` before the first character of the line being read. The places of a note's number
+    /// and of those written after that point move with their text.
     fn insert(&mut self, runs: Vec<(String, Chars)>) {
         if runs.is_empty() {
             return;
         }
-        let (mut span, at) = self.line.at;
+        let (span, at) = self.flow.line.at;
         let mut after = vec![];
-        if let Some((s, chars)) = self.spans.get_mut(span)
+        // The place of the first run after the marker, and its bytes that stay before the marker.
+        let (mut from, mut cut) = (span, 0);
+        if let Some((s, chars)) = self.flow.spans.get_mut(span)
             && at > 0
         {
-            if let Some(rest) = s.get(at..).filter(|rest| !rest.is_empty()) {
-                after.push((rest.to_string(), *chars));
-                s.truncate(at);
-            }
-            span += 1;
-        }
-        after.extend(self.spans.drain(span.min(self.spans.len())..));
-        for (text, chars) in runs.into_iter().chain(after) {
-            match self.spans.last_mut() {
-                Some((s, f)) if *f == chars => s.push_str(&text),
-                _ => self.spans.push((text, chars)),
+            match s.get(at..) {
+                Some(rest) if !rest.is_empty() || self.reference == Some((span, at)) => {
+                    after.push((rest.to_string(), *chars));
+                    s.truncate(at);
+                    cut = at;
+                }
+                _ => from += 1,
             }
         }
-        self.full |= self.spans.len() > MAX_RUNS;
+        let next = (from + after.len()).min(self.flow.spans.len());
+        after.extend(self.flow.spans.drain(next..));
+        for (text, chars) in runs {
+            self.add_run(text, chars);
+        }
+        // Where each run after the marker went: a run, and the bytes in it before them.
+        let moved: Vec<_> = after.into_iter().map(|(text, chars)| self.add_run(text, chars)).collect();
+        let place = |(run, byte): (usize, usize)| {
+            let own = if run == from { byte.checked_sub(cut)? } else { byte };
+            let &(to, before) = moved.get(run.checked_sub(from)?)?;
+            Some((to, before + own))
+        };
+        self.reference = self.reference.map(|r| place(r).unwrap_or(r));
+        for (run, bytes) in self.flow.numbers.iter_mut().rev() {
+            let Some((to, start)) = place((*run, bytes.start)) else { break };
+            (*run, *bytes) = (to, start..start + bytes.len());
+        }
+        self.full |= self.total(|f| f.spans.len()) > MAX_RUNS;
+    }
+
+    /// Adds `text` in formatting `chars` at the end of the text being read, and gives its place there.
+    fn add_run(&mut self, text: String, chars: Chars) -> (usize, usize) {
+        if let Some((s, _)) = self.flow.spans.last_mut().filter(|(_, f)| *f == chars) {
+            let before = s.len();
+            s.push_str(&text);
+            return (self.flow.spans.len() - 1, before);
+        }
+        self.flow.spans.push((text, chars));
+        (self.flow.spans.len() - 1, 0)
     }
 }
 
@@ -1553,6 +1671,19 @@ mod tests {
     }
 
     #[test]
+    fn older_numberings_in_covered_cells_leave_room_for_the_others() {
+        let numbered = r"{\*\pn\pnlvlbody\pndec\pnstart1{\pntxta .}}";
+        let many = r"{\pn}".repeat((16 << 20) / size_of::<Pn>() + 1);
+        let table = format!(r"\trowd\clmgf\cellx100\clmrg\cellx200\pard\intbl a\cell {many}x\cell\row ");
+        let (story, warnings) = read(&file(&[], "", &format!(r"{table}\pard{numbered}b\par ")));
+        assert_eq!(shown(&story), ["- a", "1. b"]);
+        assert_eq!(warnings, Vec::<String>::new());
+        // The cell after a covered one goes on with its numbering, whose first number it has.
+        let next = format!(r"\trowd\clmgf\cellx100\clmrg\cellx200\cellx300\pard\intbl a\cell{numbered}x\cell b\cell\row");
+        assert_eq!(read(&file(&[], "", &next)).0.plain_text(), "a\t1. b");
+    }
+
+    #[test]
     fn older_letters_and_roman_numbers_past_3999_go_on_from_their_digits() {
         for format in [r"\pnucltr", r"\pnlcltr", r"\pnucrm", r"\pnlcrm"] {
             let item = |drawn: &str| format!(r"\pard{drawn}{{\*\pn\pnlvlbody{format}\pnstart1{{\pntxta .}}}}x\par ");
@@ -1641,12 +1772,101 @@ mod tests {
     }
 
     #[test]
-    fn line_end_codes_in_text_and_markers_end_no_paragraph() {
-        let body = concat!(r"\pard{\*\pn\pnlvlblt{\pntxtb x\'0ay}}one\par\pard{\listtext z\'0d\tab}t\'0awo\par", r"\pard\qc three\par");
+    fn line_end_codes_in_markers_end_no_paragraph() {
+        let body = concat!(
+            r"\pard{\*\pn\pnlvlblt{\pntxtb x\'0ay}}one\par\pard{\listtext z\'0d\'0a\tab}t\'0dwo\par",
+            r"\pard{\listtext w\tab}th\'0aree\par\pard\qc four\par"
+        );
         let (story, _) = read(&file(&[], "", body));
-        assert_eq!(shown(&story), ["- xy\tone", "- z\ttwo", "- three"]);
+        assert_eq!(shown(&story), ["- xy\tone", "- z\ttwo", "- w\tth", "- ree", "- four"], "a line feed in the text ends a paragraph");
         let justify: Vec<_> = story.paras.iter().map(|p| p.justify).collect();
-        assert_eq!(justify, [Justify::Left, Justify::Left, Justify::Center]);
+        assert_eq!(justify, [Justify::Left, Justify::Left, Justify::Left, Justify::Left, Justify::Center]);
+    }
+
+    #[test]
+    fn legal_numbering_writes_only_the_numbers_of_the_levels_before_in_arabic_digits() {
+        let levels = [
+            level(r"\levelnfcn1", "", r"\'02\'00."),
+            level(r"\levelnfcn2\levellegal1", "", r"\'04\'00.\'01."),
+            level(r"\levelnfcn4\levellegal1", "", r"\'02\'02."),
+        ];
+        let body = [para(1, 0, "x"), para(1, 1, "y"), para(1, 2, "z")].concat();
+        let (story, warnings) = read(&file(&[levels.concat()], "", &body));
+        assert_eq!(shown(&story), ["I. x", "- 1.i.\ty", "a. z"], "a level's own number keeps its format");
+        assert_eq!(warnings, Vec::<String>::new());
+        let own = levels.concat().replace(r"\levellegal1", r"\levellegal0");
+        assert_eq!(shown(&read(&file(&[own], "", &body)).0), ["I. x", "- I.i.\ty", "a. z"]);
+    }
+
+    #[test]
+    fn lists_in_notes_count_apart_from_those_of_the_text() {
+        let body = concat!(
+            r"\pard\ls1 one{\footnote\pard\ls1 a\par\pard\ls1 b}\par\pard\ls1 two{\footnote\ftnalt\pard\ls1 d}\par",
+            r"\pard\ls1 three{\footnote\pard\ls1 c}\par"
+        );
+        let (story, _) = read(&file(&[nested()], "", body));
+        assert_eq!(shown(&story), ["1. one", "2. two", "3. three", "1. a", "2. b", "3. c", "1. d"]);
+        // Simple numbering goes on after a note, also one with a paragraph without it.
+        let pn = r"\pard{\*\pn\pnlvlbody\pndec{\pntxta .}}";
+        let body = format!(r"{pn}one{{\footnote{pn}a\par\pard b}}\par{pn}two\par");
+        assert_eq!(shown(&read(&file(&[], "", &body)).0), ["1. one", "2. two", "1. a", "- b"]);
+    }
+
+    #[test]
+    fn a_notes_number_stays_in_its_place_when_the_marker_is_put_before_it() {
+        let list = [level(r"\levelnfcn0", "", r"\'02\'00)")];
+        // The number starts the paragraph; and a hidden paragraph mark is between it and its note.
+        for (body, text) in [
+            (r"\pard\ls1\chftn{\footnote x}a\par", "- 1)\t1a"),
+            (r"\pard\ls1 a\chftn{\v\par}{\footnote x}b\par", "- 1)\ta1b"),
+            (r"\pard\ls1 a\b\chftn{\v\par}{\footnote x}b\par", "- 1)\ta1b"),
+        ] {
+            assert_eq!(shown(&read(&file(&list, "", body)).0), [text, "- x"], "{body}");
+        }
+    }
+
+    #[test]
+    fn list_items_in_headers_have_the_markers_written_in_the_file() {
+        let header = r"{\header\pard\ls1{\listtext 7.\tab}h\par}";
+        let body = format!(r"{header}\pard\ls1 a\sect{header}\pard\ls1 b\par");
+        let (story, _) = read(&file(&[nested()], "", &body));
+        assert_eq!(shown(&story), ["1. a", "2. b", "- 7.\th"], "the same header is placed once");
+    }
+
+    #[test]
+    fn a_deleted_list_item_gives_no_marker_and_no_number() {
+        let body = r"\pard\ls1 one\par{\deleted\pard\ls1{\listtext 2.\tab}gone\par}\pard\ls1 two\par";
+        assert_eq!(shown(&read(&file(&[nested()], "", body)).0), ["1. one", "2. two"]);
+    }
+
+    /// A digit is no trail byte, though the code page's four-byte characters have one there.
+    #[test]
+    fn a_digit_after_a_lead_byte_stays_in_a_marker() {
+        let list = level(r"\levelnfcn0", "", r"\'03\'b51\'00");
+        let (story, _) = read(&file(&[list], "", &para(1, 0, "x")).replace(r"\ansi", r"\ansi\ansicpg936"));
+        assert_eq!(shown(&story), ["- \u{FFFD}11\tx"]);
+    }
+
+    /// The letters of the second level's number make its marker longer than the level's text.
+    #[test]
+    fn markers_that_lists_draw_count_with_their_numbers() {
+        let letters = level(r"\levelnfcn4", "", r"\'02\'01.").replace(r"\levelstartat1", r"\levelstartat3888");
+        let list = [level(r"\levelnfcn0", "", r"\'02\'00.") + &letters];
+        let rtf = |pairs: usize| file(&list, "", &r"\pard\ls1 a\par\ilvl1 b\par".repeat(pairs));
+        let long = format!("{}.", "n".repeat(150));
+        let (story, _) = read(&rtf(2));
+        assert_eq!(shown(&story), ["1. a".into(), format!("{long} b"), "2. a".into(), format!("{long} b")]);
+        assert!(story.paras.iter().all(|p| p.list.is_some()), "the lists draw them");
+        // A marker counts as its level's text (`%1.`) when that is longer.
+        let mut bytes = 0;
+        let fits = |n: &usize| {
+            bytes += long.len() + format!("{n}.").len().max(3);
+            bytes <= text::MAX_TEXT
+        };
+        let most = (1..).take_while(fits).count();
+        assert_eq!(read(&rtf(most)).0.paras.len(), 2 * most);
+        let error = import(rtf(most + 1).as_bytes(), "file.place").err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(error.contains("the RTF file's list numbers and bullets are too much text to place as type (at most 4 MB)"), "{error}");
     }
 
     #[test]
