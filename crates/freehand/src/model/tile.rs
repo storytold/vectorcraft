@@ -25,6 +25,25 @@ pub(super) struct BuiltTile {
     tile: Option<Arc<Tile>>,
     /// How many objects are nested in its art, those of the tiles inside it included.
     levels: usize,
+    /// Set when objects were left out of its art because of an object around the tile.
+    cut: Option<Cut>,
+}
+
+/// Why a tile lacks some of its art.
+struct Cut {
+    /// The place in the stack of the first object that was the reason, and its id.
+    at: usize,
+    id: u32,
+    /// How many objects were around the tile.
+    base: usize,
+}
+
+impl Cut {
+    /// Whether the tile can be used again inside the objects of `stack`: the object is still around
+    /// it, and there is no more room than there was.
+    fn applies(&self, stack: &[u32]) -> bool {
+        stack.get(self.at) == Some(&self.id) && stack.len() >= self.base
+    }
 }
 
 impl Builder<'_> {
@@ -48,9 +67,12 @@ impl Builder<'_> {
 
     /// The tile made of record `art`. `None` when it draws nothing, has no size, or is nested too
     /// deep. A tile is built once, unless objects were left out of it because of where it is used:
-    /// another place may show them.
+    /// it is then built again outside the object that was the reason, which may show them.
     fn tile(&mut self, art: u32) -> Result<Option<Arc<Tile>>, Error> {
-        if let Some(BuiltTile { tile, levels }) = self.tiles.get(&art) {
+        let kept = self.tiles.get(&art).filter(|kept| kept.cut.as_ref().is_none_or(|cut| cut.applies(&self.stack)));
+        if let Some(BuiltTile { tile, levels, cut }) = kept {
+            // A tile around this one lacks the same art.
+            self.cut_at = self.cut_at.min(cut.as_ref().map_or(usize::MAX, |cut| cut.at));
             // A kept tile counts as deep as it would if it were built here.
             let deepest = self.stack.len() + levels;
             if deepest > usize::from(self.depth_cap) {
@@ -85,10 +107,10 @@ impl Builder<'_> {
         if tile.as_ref().is_some_and(|tile| has_text(&tile.items)) {
             self.note("the size of a tile with text in it was taken from the text's frame");
         }
-        // Art cut off by an object inside the tile is cut off everywhere.
-        if cut_at >= base {
-            self.tiles.insert(art, BuiltTile { tile: tile.clone(), levels });
-        }
+        // Art cut off by an object inside the tile, past the end of the stack here, is cut off
+        // everywhere.
+        let cut = self.stack.get(cut_at).map(|&id| Cut { at: cut_at, id, base });
+        self.tiles.insert(art, BuiltTile { tile: tile.clone(), levels, cut });
         Ok(tile)
     }
 }
@@ -336,6 +358,30 @@ mod tests {
         assert_eq!(drawn.iter().map(tiles_deep).sum::<usize>(), 0);
         let (tile, _) = filled(&mut builder, rec(14), false).expect("a tile");
         assert_eq!(tile.bounds, [0.0, -44.0, 34.0, 0.0], "both squares");
+    }
+
+    /// Eight groups hold eight squares each, filled with the art of the next group, and the last
+    /// group leads back to the first. Building every tile again for each square takes millions of
+    /// visits.
+    #[test]
+    fn tiles_in_a_ring_are_not_built_again_for_each_shape() {
+        let groups = 8u32;
+        let id = |group: u32, record: u32| 10 + 5 * (group % groups) + record;
+        let recs = (0..groups).flat_map(|g| {
+            [
+                Rec::Fill(FillRec::Tile(rec(id(g + 1, 4)))),
+                Rec::Pairs { parent: 0, pairs: vec![(2, id(g, 0))] },
+                rect(id(g, 1), [0.0, 0.0, 9.0, 9.0]),
+                Rec::List { ids: [vec![5], vec![id(g, 2); 8]].concat() },
+                group(id(g, 3)),
+            ]
+        });
+        let file = tile_file(recs.collect());
+        let mut builder = Builder::new(&file, &Limits { max_items: 1_000, ..Limits::default() });
+        let (tile, _) = filled(&mut builder, rec(id(0, 4)), false).expect("a tile");
+        assert_eq!(tile.bounds, [0.0, -44.0, 34.0, 0.0], "all its squares");
+        assert_eq!(tile.items.iter().map(tiles_deep).sum::<usize>(), 7, "one tile for each of the other groups");
+        assert!(builder.notes.contains_key("cyclic or deeply nested objects were left out"), "{:?}", builder.notes);
     }
 
     #[test]
