@@ -182,10 +182,21 @@ pub(super) fn numbered_name(base: &str, number: usize) -> String {
     format!("{} {number}", numbered_stem(base))
 }
 
-/// The hashes [`Names`] keeps for the shortened name `short`: its own, and that of the part of it
-/// before a number, which a name numbered from it still has.
-fn shortened_hashes(short: &str) -> [u64; 2] {
-    [hash(short), hash(numbered_stem(short))]
+/// What [`Names`] keeps of a shortened name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Shortened {
+    /// The hash of the name as it is after it was shortened.
+    Name(u64),
+    /// The hash of its [`numbered_stem`], which only a name with a number after it is compared with: a
+    /// name that is the stem itself wasn't shortened.
+    Stem(u64),
+}
+
+impl Shortened {
+    /// Both for the shortened name `short`.
+    fn both(short: &str) -> [Self; 2] {
+        [Self::Name(hash(short)), Self::Stem(hash(numbered_stem(short)))]
+    }
 }
 
 /// The names read in a [`NameEncoding`], and the notes on those that weren't UTF-8: one for each
@@ -198,10 +209,9 @@ pub struct Names {
     noted: Vec<(String, bool)>,
     /// Hashes of the other names.
     more: HashSet<u64>,
-    /// Hashes of the names that [`Self::swatch`] and [`Self::paint`] shortened, as they are after it
-    /// ([`shortened_hashes`]): at most 24 bytes for each name of more than [`MAX_SWATCH_NAME`] in the
-    /// data.
-    shortened: HashSet<u64>,
+    /// The names that [`Self::swatch`] and [`Self::paint`] shortened: at most three hashes for each
+    /// name of more than [`MAX_SWATCH_NAME`] in the data.
+    shortened: HashSet<Shortened>,
     /// The document is CMYK (`%AI9_ColorModel: 2`): a named color defined in RGB takes the CMYK
     /// values the file gives beside its RGB ones.
     pub(super) cmyk: bool,
@@ -292,7 +302,7 @@ impl Names {
 
     fn short(&mut self, name: String) -> String {
         let Some(short) = short_swatch_name(&name) else { return name };
-        self.shortened.extend(shortened_hashes(&short));
+        self.shortened.extend(Shortened::both(&short));
         short
     }
 
@@ -326,23 +336,23 @@ impl Names {
         let whole = format!("{}\n{}", short.as_deref().unwrap_or(shown), short_apart.as_deref().unwrap_or(apart));
         if let Some(short) = short {
             // The name in use is the shown one, or the whole for a palette swatch's own name.
-            self.shortened.extend(shortened_hashes(&short));
-            self.shortened.insert(hash(&whole));
+            self.shortened.extend(Shortened::both(&short));
+            self.shortened.insert(Shortened::Name(hash(&whole)));
         }
         whole
     }
 
     /// The names shortened so far, taken out until [`Self::keep_shortened`] puts them back.
-    pub(super) fn take_shortened(&mut self) -> HashSet<u64> {
+    pub(super) fn take_shortened(&mut self) -> HashSet<Shortened> {
         std::mem::take(&mut self.shortened)
     }
 
     /// Put back `before` ([`Self::take_shortened`]) with those of the names shortened since then that
     /// are in `used`: names read but then not used leave no note.
-    pub(super) fn keep_shortened<'a>(&mut self, before: HashSet<u64>, used: impl Iterator<Item = &'a str>) {
+    pub(super) fn keep_shortened<'a>(&mut self, before: HashSet<Shortened>, used: impl Iterator<Item = &'a str>) {
         let since = std::mem::replace(&mut self.shortened, before);
         if !since.is_empty() {
-            self.shortened.extend(used.filter(|n| since.contains(&hash(n))).flat_map(shortened_hashes));
+            self.shortened.extend(used.filter(|n| since.contains(&Shortened::Name(hash(n)))).flat_map(Shortened::both));
         }
     }
 
@@ -412,13 +422,15 @@ impl Names {
             if other.more.contains(&h) {
                 self.count(h);
             }
-            if other.shortened.contains(&h) {
-                self.shortened.extend(shortened_hashes(n));
+            if other.shortened.contains(&Shortened::Name(h)) {
+                self.shortened.extend(Shortened::both(n));
             } else if let Some((stem, number)) = n.rsplit_once(' ')
                 && number.parse::<usize>().is_ok()
-                && other.shortened.contains(&hash(stem))
             {
-                self.shortened.insert(hash(stem));
+                let stem = Shortened::Stem(hash(stem));
+                if other.shortened.contains(&stem) {
+                    self.shortened.insert(stem);
+                }
             }
         }
     }
@@ -746,6 +758,8 @@ mod tests {
             (numbered_name(&short, 12), true),
             (format!("{}y", numbered_name(&short, 2)), false),
             (numbered_name(&"y".repeat(MAX_SWATCH_NAME), 2), false),
+            // A name of its own that is what a number goes after.
+            (numbered_stem(&short).to_string(), false),
         ] {
             let notes: Vec<&str> = noted.then_some(SWATCH_NAMES_SHORTENED).into_iter().collect();
             for name in [long.clone(), format!("{long}\n1")] {
@@ -757,7 +771,13 @@ mod tests {
                 assert_eq!(whole.notes(), notes, "{used}");
             }
         }
-        // A palette keeps it for the names of its swatches, which may take a number later.
+        // A palette leaves none for a swatch whose own name is what a number goes after.
+        let mut names = Names::default();
+        let before = names.take_shortened();
+        names.swatch_bytes(long.as_bytes());
+        names.keep_shortened(before, [numbered_stem(&short)].into_iter());
+        assert!(names.notes().is_empty());
+        // It keeps it for the names of its swatches, which may take a number later.
         let mut names = Names::default();
         let before = names.take_shortened();
         names.swatch_bytes(long.as_bytes());

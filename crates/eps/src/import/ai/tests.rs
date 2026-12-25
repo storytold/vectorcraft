@@ -1187,6 +1187,36 @@ fn long_names_of_gradients_and_patterns_stay_linked_in_styles_and_type() {
     assert_eq!(names, [short.as_str(); 3]);
 }
 
+/// The art of symbols and brushes read without the layers holds the short name of its gradient, and
+/// the warning says that it was shortened, also where no swatch and no object has the name. A long
+/// name that nothing kept uses leaves none.
+#[test]
+fn a_long_gradient_name_in_a_librarys_art_leaves_the_warning() {
+    let long = "g".repeat(1025);
+    let short = short_swatch_name(&long).unwrap();
+    let defs = [long.as_str(), "Sky"].map(|name| GRADIENT_G.replace("(G)", &format!("({name})"))).concat();
+    for (name, kept, notes) in [(long.as_str(), short.as_str(), &[SWATCH_NAMES_SHORTENED][..]), ("Sky", "Sky", &[][..])] {
+        let shaded = format!("Bb\n1 ({name}) 0 0 0 10 1 0 0 1 0 0 Bg\n{}f\n0 BB\n", rect_path(0.0, 0.0, 10.0, 10.0));
+        let links = |art: &Node| {
+            let mut links = vec![];
+            art.walk(&mut |n| links.extend(if let Paint::Gradient(g) = fill(n) { g.swatch } else { None }));
+            links
+        };
+        let mut names = obj::Names::default();
+        let data = stream(&format!("{defs}{}", symbols(&symbol("Shade", &shaded, 5))));
+        let read = super::symbols(data.as_bytes(), &Document::new(1.0, 1.0), &mut names).expect("the symbol");
+        assert_eq!(links(&read.symbols[0].0.art), [kept], "symbol");
+        assert_eq!(names.notes(), notes, "symbol");
+
+        let mut names = obj::Names::default();
+        let section = format!("%AI8_BeginBrushPattern\n(Dot art)\n0 A\n{shaded}%AI8_EndBrushPattern\n");
+        let data = stream(&format!("{defs}{section}{}", plugin_object(SCATTER, "Spray", SPRAY)));
+        let read = super::brushes(data.as_bytes(), &[], &mut names).expect("the brush");
+        assert_eq!(read.brushes.iter().flat_map(|b| b.art()).flat_map(links).collect::<Vec<_>>(), [kept], "brush");
+        assert_eq!(names.notes(), notes, "brush");
+    }
+}
+
 /// A pattern shown as the name of one of the document's other swatches is numbered: a swatch or a
 /// color group of the palette the reader keeps (under any version's prefix, a swatch it names by
 /// its values too), Registration, and a custom color of the editing data's own header. A pattern
