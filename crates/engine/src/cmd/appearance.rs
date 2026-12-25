@@ -24,7 +24,7 @@ use std::{
     sync::Arc,
 };
 
-use craft_geom::Rect;
+use craft_geom::{Affine, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::appearance::SharedStack;
@@ -130,7 +130,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Eyedropper",
             [],
             None,
-            "{source: id, ids?, pickUp?, apply? (trees as eyedropper.setOptions, merged over the Eyedropper Options for this call), reverse?: bool, append?: bool, defaultsOnly?: bool} copy the attributes both picked up and applied (by default the whole appearance stack (except selected type with an active object paint row), opacity and blend mode, and from type to type the character and paragraph attributes using effective character dimensions while preserving target transforms) from `source` to ids (default: highlighted characters while editing type, after Select All in a frame of threaded text the text of the story's frames, leaving out `source`, otherwise the object selection; highlighted characters reject enabled non-neutral object transparency), the fill, stroke and weight also to the paint defaults; a copy of some fill or stroke attributes without append onto the selection writes each selected object's focal fill and stroke: the active Appearance row (appearance.setActiveItem) where it is a row of that kind (in the other selected objects, the row equal to it, else the row at the same place), else the topmost row of that kind (always for a selected group's members and on a part of a graph, whose topmost rows the graph keeps), and leaves the other rows; without append, type takes the paints on its characters, except a kind its own stack has rows of (except on a graph label, whose characters take them without append): a copy of some attributes writes its focal row of that kind and keeps the characters' paint of that kind; a whole copy onto the selection with an active object paint row also writes the focal rows and keeps the characters' paint of the kinds its stack holds; other whole copies put the picked rows below the characters, which keep no fill or stroke; type with rows of its own as `source` gives those rows, with its characters' painted fill or stroke for a kind it has no row of; `defaultsOnly` updates only paint defaults and cannot be combined with ids, reverse or append; `reverse` (Alt-click) copies from the first selected object (or ids) onto `source` instead, or with nothing selected what the Eyedropper picked up last (a click without Alt); `append` (Shift+Alt-click) adds the source's fills, strokes and effects on top of each target's stack; a whole Live Paint group (selected, in ids, or `source` with `reverse`) takes the fill attributes on its faces and the stroke attributes on its edges (a whole-appearance pick: every fill row on each face and every stroke row on each edge, which keep their rows of the other kind and their effects; `append` adds the source's rows but not its object effects to them), and its hidden source paths keep their paint; a whole Live Paint group picked up (`source`, or selected first with `reverse`) gives its first face's fills with its first edge's strokes above them and the group's own opacity, blend mode and effects; placed gradients land at the same place relative to each target's bounds (defaults: fitted to new art); with an object of a dynamic symbol instance selected by Direct Selection and no ids, reverse, append or defaultsOnly, that object takes the source's fill and stroke (solid, none, gradient or pattern) for this instance only, as the Eyedropper Options allow, and a source that is not a path, compound path or type, or options that pick up neither color, are refused. On a path directly in a graph series, the graph also stores the paint, weight, opacity and blend mode of the topmost visible fill and stroke and the object's opacity and blend mode (exceptions, and the art of a graph design in a series, which is left out: docs/mcp.md); on a graph label, the graph stores, for every label of its kind, the character attributes the pick gives all of its text, its object opacity and blend mode when transparency is applied, and with `append` its topmost visible fill and stroke rows of the kinds it adds; on a graph's axis line, tick mark or radar ring, its topmost visible fill and stroke rows, and when transparency is applied its object opacity and blend mode, for every line of its kind (a pick of some attributes without `append`: what it changes, and the paint, stroke weight and row transparency it applies to the topmost visible rows; with `append`: only the kinds of row it adds) → {ids}",
+            "{source: id, ids?, pickUp?, apply? (trees as eyedropper.setOptions, merged over the Eyedropper Options for this call), reverse?: bool, append?: bool, defaultsOnly?: bool} copy the attributes both picked up and applied (by default the whole appearance stack (except selected type with an active object paint row), opacity and blend mode, and from type to type the character and paragraph attributes using effective character dimensions while preserving target transforms) from `source` to ids (default: highlighted characters while editing type, after Select All in a frame of threaded text the text of the story's frames, leaving out `source`, otherwise the object selection; highlighted characters reject enabled non-neutral object transparency), the fill, stroke and weight also to the paint defaults; a copy of some fill or stroke attributes without append onto the selection writes each selected object's focal fill and stroke: the active Appearance row (appearance.setActiveItem) where it is a row of that kind (in the other selected objects, the row equal to it, else the row at the same place), else the topmost row of that kind (always for a selected group's members and on a part of a graph, whose topmost rows the graph keeps), and leaves the other rows; without append, type takes the paints on its characters, except a kind its own stack has rows of (except on a graph label, whose characters take them without append): a copy of some attributes writes its focal row of that kind and keeps the characters' paint of that kind; a whole copy onto the selection with an active object paint row also writes the focal rows and keeps the characters' paint of the kinds its stack holds; other whole copies from type to type (except onto a graph label) give the characters the fill and stroke of the source's first characters and replace the stack and effects with the source's own, each row on its side of the characters, and those from other objects put the picked rows below the characters of type with rows, which keep no fill or stroke; otherwise type with rows of its own as `source` gives those rows, with its characters' painted fill or stroke for a kind it has no row of; `defaultsOnly` updates only paint defaults and cannot be combined with ids, reverse or append; `reverse` (Alt-click) copies from the first selected object (or ids) onto `source` instead, or with nothing selected what the Eyedropper picked up last (a click without Alt); `append` (Shift+Alt-click) adds the source's fills, strokes and effects on top of each target's stack (from type to type, except onto a graph label, the rows below the source's characters go right below the target's characters); type without rows of its own as `source` gives its object effects, with or without `append`, only to other type, not to a path or a graph label; a whole Live Paint group (selected, in ids, or `source` with `reverse`) takes the fill attributes on its faces and the stroke attributes on its edges (a whole-appearance pick: every fill row on each face and every stroke row on each edge, which keep their rows of the other kind and their effects; `append` adds the source's rows but not its object effects to them), and its hidden source paths keep their paint; a whole Live Paint group picked up (`source`, or selected first with `reverse`) gives its first face's fills with its first edge's strokes above them and the group's own opacity, blend mode and effects; placed gradients land at the same place relative to each target's bounds (defaults: fitted to new art); with an object of a dynamic symbol instance selected by Direct Selection and no ids, reverse, append or defaultsOnly, that object takes the source's fill and stroke (solid, none, gradient or pattern) for this instance only, as the Eyedropper Options allow, and a source that is not a path, compound path or type, or options that pick up neither color, are refused. On a path directly in a graph series, the graph also stores the paint, weight, opacity and blend mode of the topmost visible fill and stroke and the object's opacity and blend mode (exceptions, and the art of a graph design in a series, which is left out: docs/mcp.md); on a graph label, the graph stores, for every label of its kind, the character attributes the pick gives all of its text, its object opacity and blend mode when transparency is applied, and with `append` its topmost visible fill and stroke rows of the kinds it adds; on a graph's axis line, tick mark or radar ring, its topmost visible fill and stroke rows, and when transparency is applied its object opacity and blend mode, for every line of its kind (a pick of some attributes without `append`: what it changes, and the paint, stroke weight and row transparency it applies to the topmost visible rows; with `append`: only the kinds of row it adds) → {ids}",
             has_doc,
             copy_from
         ),
@@ -365,9 +365,20 @@ impl Session {
             && !a.type_paths
             && ids.contains(&a.owner)
         {
+            let before = changed.then(|| a.clone());
             match f(a.index) {
                 Some(i) => a.index = i,
                 None => self.active_appearance_item = None,
+            }
+            // A command run during a preview is dropped when the preview is canceled or replaced, so the row goes back.
+            let after = self.active_appearance_item.clone();
+            if before.is_some()
+                && let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut())
+            {
+                match &mut it.active_appearance_item {
+                    Some(row) if row.after == before => row.after = after,
+                    row => *row = Some(crate::interaction::PreviewAppearanceItem { before, after }),
+                }
             }
         }
         if changed && let Some(st) = self.active_mut() {
@@ -1285,6 +1296,7 @@ fn set_active_item(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn clear_preview_item(s: &mut Session) {
     if !s.previewing {
+        s.appearance_item_writes = s.appearance_item_writes.wrapping_add(1);
         if let Some(it) = s.active_mut().and_then(|st| st.interaction.as_mut()) {
             it.active_appearance_item = None;
         }
@@ -1461,10 +1473,11 @@ fn top_opacity_changed(before: &vectorcraft_doc::Document, d: &vectorcraft_doc::
 }
 
 /// Each of `ids` with each kind of row (fill `true`, stroke `false`) whose topmost visible row has another paint, or a
-/// stroke another weight, in `d` than in `before` (no row counts as no paint), for
+/// stroke another weight, caps, joins, miter limit or dashes, in `d` than in `before` (no row counts as no paint), for
 /// [`super::graph::capture_series_top_paints`].
 fn top_paint_changed(before: &vectorcraft_doc::Document, d: &vectorcraft_doc::Document, ids: &[NodeId]) -> Vec<(NodeId, bool)> {
-    let top = |d: &vectorcraft_doc::Document, id: NodeId, fill: bool| d.node(id).map(|n| super::graph::shown_paint(n, fill));
+    let style = |n: &Node, fill: bool| if fill { None } else { super::graph::shown_stroke_style(n) };
+    let top = |d: &vectorcraft_doc::Document, id: NodeId, fill: bool| d.node(id).map(|n| (super::graph::shown_paint(n, fill), style(n, fill)));
     ids.iter().flat_map(|id| [(*id, true), (*id, false)]).filter(|(id, fill)| top(before, *id, *fill) != top(d, *id, *fill)).collect()
 }
 
@@ -1512,9 +1525,10 @@ pub(super) fn capture_series_writes(
 }
 
 /// Store on the graph what an edit of `ids` (from `before` to `d`) changed on the series marks among them: the paint,
-/// weight, opacity or blend mode of the topmost visible fill and stroke, and the object opacity and blend mode. Rows
-/// and objects the edit left as they were keep what the graph stores. When the edit changes several marks of one series,
-/// the frontmost one sets what the graph stores, whatever order `ids` are in. Returns whether the stored paint changed.
+/// weight, caps, joins, miter limit, dashes, opacity or blend mode of the topmost visible fill and stroke, and the object
+/// opacity and blend mode. Rows and objects the edit left as they were keep what the graph stores. When the edit changes
+/// several marks of one series, the frontmost one sets what the graph stores, whatever order `ids` are in. Returns whether
+/// the stored paint changed.
 pub(crate) fn capture_series_changes(before: &vectorcraft_doc::Document, d: &mut vectorcraft_doc::Document, ids: &[NodeId]) -> bool {
     let marks = series_children_in_paint_order(d, ids);
     !marks.is_empty() && capture_series_writes(before, d, &marks, (false, false), (false, false), false, false)
@@ -1630,15 +1644,12 @@ fn transfer(s: &mut Session, p: &Value) -> Result<Value> {
         let src = d.node(read).cloned().ok_or(EngineError::NoNode(read))?;
         for id in &targets {
             let to = d.node_mut(*id).ok_or(EngineError::NoNode(*id))?;
-            let mut ap = src.appearance.clone();
-            if let (Some(f), Some(t)) = (src.geometric_bounds(), to.geometric_bounds()) {
-                ap.rebase_gradients(f, t);
-            }
+            let mut ap = rebased(&src.appearance, src.geometric_bounds(), to.geometric_bounds());
             // Only groups, layers, type and images have a Contents (Characters) row to keep a slot for.
             if to.contents_label().is_none() {
                 ap.contents_index = None;
             }
-            to.appearance = ap;
+            to.appearance = ap.into();
             (to.opacity, to.blend, to.isolate, to.knockout, to.knockout_shape) =
                 (src.opacity, src.blend, src.isolate, src.knockout, src.knockout_shape);
             super::object::snap_if_aligned(to);
@@ -2460,7 +2471,10 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
     // characters, with a picked gradient fitted to each label, and the picked paragraph attributes.
     let source_rows = picked.placed(None);
     let kept_text = |id: NodeId, st: &mut CharStyle| {
-        Picked::run(st, &source_rows, &attrs, characters.get(&id));
+        if let Some(cs) = characters.get(&id) {
+            Picked::characters(st, cs);
+        }
+        run_attrs(st, &source_rows, &attrs.appearance);
         if attrs.appearance.fill.color {
             st.fill = super::gradient::unplaced(&st.fill);
         }
@@ -2500,11 +2514,9 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
             for &(id, range) in &ranges {
                 let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) else { return Err(EngineError::NoNode(id)) };
                 let (start, end) = range.unwrap_or((0, vectorcraft_text::edit::runs_len(&t.runs)));
+                picked.type_attrs(t, Some((start, end)), &attrs, characters.get(&id));
                 let placed = picked.placed(Some(t.local_bounds()));
-                vectorcraft_text::edit::style_range(&mut t.runs, start, end, |st| Picked::run(st, &placed, &attrs, characters.get(&id)));
-                if let Some((_, para)) = picked.text.as_ref().filter(|_| attrs.paragraph) {
-                    t.edit_paras(Some(t.paragraphs_in(start, end)), |p| *p = para.clone());
-                }
+                vectorcraft_text::edit::style_range(&mut t.runs, start, end, |st| run_attrs(st, &placed, &attrs.appearance));
                 super::typecmd::refresh_bounds(t);
             }
             check_text_bounds(d)?;
@@ -2638,9 +2650,13 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         vec![]
     };
-    // Appending keeps the index but still records its baseline for undoing the added rows.
+    // Appending adds rows above the active row, or right below the Characters row, which moves an active row above the
+    // characters up. It records the baseline for undoing the added rows either way.
     if append {
-        s.remap_appearance_item(&before, &changed_stacks, Some);
+        let first = s.first_appearance_subject().map(|owner| owner.id);
+        let slot = |d: &Document| first.and_then(|id| d.node_uncached(id)).map_or(0, |n| n.appearance.contents_at());
+        let (was, now) = (slot(&before), slot(&s.doc()?.doc));
+        s.remap_appearance_item(&before, &changed_stacks, |i| Some(if i >= was { i + now.saturating_sub(was) } else { i }));
     }
     // Replacing a stack invalidates its row even when explicit targets bypass focal-row selection.
     if whole && !append {
@@ -2648,9 +2664,8 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
             .into_iter()
             .filter(|id| {
                 paths.get(id).and_then(|path| before.node_at(path)).is_some_and(|n| match &n.kind {
-                    NodeKind::Text(_) => {
-                        !labels.contains(id) && !n.appearance.items.is_empty() && focal.get(id).copied().unwrap_or_default() == Focal::default()
-                    }
+                    // Type without rows can get some from other type.
+                    NodeKind::Text(_) => !labels.contains(id) && focal.get(id).copied().unwrap_or_default() == Focal::default(),
                     _ => true,
                 })
             })
@@ -2788,11 +2803,49 @@ struct Picked {
     blend: BlendMode,
     /// Type's first character style and its paragraph attributes.
     text: Option<(CharStyle, ParaStyle)>,
+    /// Type's rows and character paints apart, for a pick onto other type.
+    own: Option<TypeLook>,
+}
+
+/// The look of type with its characters and its own rows apart, each on its side of the characters.
+struct TypeLook {
+    /// The type's own stack: its rows, effects and the place of its Characters row.
+    stack: Appearance,
+    /// The type's bounds, which the placed gradients of its rows are relative to.
+    bounds: Option<Rect>,
+    /// The first run's fill and stroke.
+    characters: Appearance,
+    /// The text's local box, which the placed gradients of its characters are relative to.
+    text_box: Rect,
+    /// How many of the characters' paints are at the bottom of [`Picked::appearance`], under the type's rows.
+    lead: usize,
+}
+
+impl TypeLook {
+    /// Is item `i` of [`Picked::appearance`] a row below the type's characters?
+    fn is_below(&self, i: usize) -> bool {
+        (self.lead..self.lead + self.stack.contents_at()).contains(&i)
+    }
+}
+
+/// A copy of `ap`, from an object whose box is `from`, for one whose box is `to`: placed gradients land at the same
+/// place relative to it, and the user space of an SVG filter starts as far from its top left corner.
+fn rebased(ap: &Appearance, from: Option<Rect>, to: Option<Rect>) -> Appearance {
+    let mut ap = ap.clone();
+    if let (Some(f), Some(t)) = (from, to) {
+        ap.rebase_gradients(f, t);
+        let moved = t.origin() - f.origin();
+        if ap.has_svg_filter() && moved != Vec2::ZERO {
+            ap.transform_svg_filters(Affine::translate(moved));
+        }
+    }
+    ap
 }
 
 impl Picked {
     fn of(n: &Node) -> Self {
-        let (appearance, bounds, text) = match &n.kind {
+        let mut lead = 0;
+        let (mut appearance, bounds, text) = match &n.kind {
             NodeKind::Text(t) if !t.runs.is_empty() => {
                 let st = &t.runs[0].style;
                 let own = |fill: bool| n.appearance.items.iter().any(|it| it.is_fill() == fill);
@@ -2809,6 +2862,7 @@ impl Picked {
                     }
                     if let Some(f) = chars.fill().filter(|f| !own(true) && !f.paint.is_none()) {
                         ap.items.insert(0, AppearanceItem::Fill(f.clone()));
+                        lead = 1;
                     }
                     if let Some(k) = chars.stroke().filter(|k| !own(false) && !k.paint.is_none()) {
                         ap.items.push(AppearanceItem::Stroke(k.clone()));
@@ -2818,17 +2872,22 @@ impl Picked {
             }
             _ => ((*n.appearance).clone(), n.geometric_bounds(), None),
         };
-        Self { appearance, bounds, opacity: n.opacity, blend: n.blend, text }
+        let own = match &n.kind {
+            NodeKind::Text(t) => t.runs.first().map(|r| {
+                let mut stack = (*n.appearance).clone();
+                stack.set_contents_at(stack.contents_at());
+                vectorcraft_render::effects::forget_reference_maps(&mut stack);
+                TypeLook { stack, bounds: n.geometric_bounds(), characters: r.style.basic_appearance(), text_box: t.local_bounds(), lead }
+            }),
+            _ => None,
+        };
+        vectorcraft_render::effects::forget_reference_maps(&mut appearance);
+        Self { appearance, bounds, opacity: n.opacity, blend: n.blend, text, own }
     }
 
-    /// The appearance placed on an object whose box (in its paint space) is `to`: placed gradients
-    /// land at the same place relative to it.
+    /// The appearance placed on an object whose box (in its paint space) is `to` ([`rebased`]).
     fn placed(&self, to: Option<Rect>) -> Appearance {
-        let mut ap = self.appearance.clone();
-        if let (Some(f), Some(t)) = (self.bounds, to) {
-            ap.rebase_gradients(f, t);
-        }
-        ap
+        rebased(&self.appearance, self.bounds, to)
     }
 
     /// The paint defaults for new art take the picked-up fill, stroke and weight.
@@ -2845,36 +2904,60 @@ impl Picked {
         }
     }
 
-    /// Copy character attributes and the enabled paint attributes through the same path for
-    /// whole text objects and highlighted character ranges.
-    fn run(st: &mut CharStyle, placed: &Appearance, a: &EyedropperAttrs, character: Option<&CharStyle>) {
+    /// Copy the character attributes of `cs`, leaving the paints of `st`.
+    fn characters(st: &mut CharStyle, cs: &CharStyle) {
+        *st = CharStyle {
+            fill: std::mem::take(&mut st.fill),
+            stroke: std::mem::take(&mut st.stroke),
+            stroke_width: st.stroke_width,
+            stroke_cap: st.stroke_cap,
+            stroke_join: st.stroke_join,
+            stroke_miter_limit: st.stroke_miter_limit,
+            stroke_dash: st.stroke_dash.clone(),
+            stroke_align: st.stroke_align,
+            overprint_fill: st.overprint_fill,
+            overprint_stroke: st.overprint_stroke,
+            // The space before a line's first character belongs to where the character is,
+            // not to how it looks: a sample from one doesn't move the target's (#5111).
+            kerning_before: st.kerning_before,
+            ..cs.clone()
+        };
+    }
+
+    /// Give the bytes `range` of `t` (None: all of it) the picked character attributes and their paragraphs the picked
+    /// paragraph attributes. When the pick has a gradient with a place, lay the text out again, so that the gradient is
+    /// placed on the box the text has with those attributes.
+    fn type_attrs(&self, t: &mut vectorcraft_doc::TextObject, range: Option<(usize, usize)>, a: &EyedropperAttrs, character: Option<&CharStyle>) {
         if let Some(cs) = character {
-            *st = CharStyle {
-                fill: std::mem::take(&mut st.fill),
-                stroke: std::mem::take(&mut st.stroke),
-                stroke_width: st.stroke_width,
-                stroke_cap: st.stroke_cap,
-                stroke_join: st.stroke_join,
-                stroke_miter_limit: st.stroke_miter_limit,
-                stroke_dash: st.stroke_dash.clone(),
-                stroke_align: st.stroke_align,
-                overprint_fill: st.overprint_fill,
-                overprint_stroke: st.overprint_stroke,
-                // The space before a line's first character belongs to where the character is,
-                // not to how it looks: a sample from one doesn't move the target's (#5111).
-                kerning_before: st.kerning_before,
-                ..cs.clone()
-            };
+            match range {
+                Some((start, end)) => vectorcraft_text::edit::style_range(&mut t.runs, start, end, |st| Self::characters(st, cs)),
+                None => t.runs.iter_mut().for_each(|r| Self::characters(&mut r.style, cs)),
+            }
         }
-        run_attrs(st, placed, &a.appearance);
+        let para = self.text.as_ref().filter(|_| a.paragraph).map(|(_, para)| para);
+        if let Some(para) = para {
+            // The source's first paragraph's attributes, on every one of these paragraphs.
+            match range {
+                Some((start, end)) => t.edit_paras(Some(t.paragraphs_in(start, end)), |p| *p = para.clone()),
+                None => t.set_all_paras(para.clone()),
+            }
+        }
+        let positioned = self.appearance.has_positioned_gradient() || self.own.as_ref().is_some_and(|o| o.characters.has_positioned_gradient());
+        if positioned && (character.is_some() || para.is_some()) {
+            super::typecmd::refresh_bounds(t);
+        }
     }
 
     /// Apply attributes `a` to `n`. `append` adds the fills and strokes (and effects) on top of its
-    /// stack instead. A pick of some attributes writes the `focal` fill and stroke rows. Type takes the
+    /// stack instead, the rows below a type source's characters going right below the characters of type (with
+    /// `type_rows`).
+    /// A pick of some attributes writes the `focal` fill and stroke rows. Type takes the
     /// paints on its characters, except, with `type_rows`, a kind of row its own stack holds: a pick of
     /// some attributes writes its focal row of that kind and leaves the characters' paint of that kind,
     /// and a whole pick without a focal row puts the picked rows below the characters and leaves the characters without
-    /// fill and stroke. Type takes character and paragraph attributes from type.
+    /// fill and stroke. From type, that whole pick (with `type_rows`) gives the characters the source's character paints
+    /// and replaces the stack with the source's own, its Characters row in the same place. Type takes character and
+    /// paragraph attributes from type.
     fn apply(&self, n: &mut Node, a: &EyedropperAttrs, append: bool, character: Option<&CharStyle>, focal: Focal, type_rows: bool) {
         let ap = &a.appearance;
         if ap.transparency {
@@ -2882,41 +2965,57 @@ impl Picked {
             n.blend = self.blend;
         }
         if append {
-            let placed = self.placed(n.geometric_bounds());
-            n.appearance.items.extend(placed.items.into_iter().filter(|it| if it.is_fill() { ap.fill.color } else { ap.stroke.color }));
+            let mut placed = self.placed(n.geometric_bounds());
+            // A graph keeps only the topmost row of each kind for its labels, so those take every row on top.
+            let own = self.own.as_ref().filter(|_| type_rows && matches!(n.kind, NodeKind::Text(_)));
+            let rows = placed.items.into_iter().enumerate().filter(|(_, it)| if it.is_fill() { ap.fill.color } else { ap.stroke.color });
+            let (below, above): (Vec<_>, Vec<_>) = rows.partition(|(i, _)| own.is_some_and(|o| o.is_below(*i)));
+            if let Some(own) = own {
+                // The rows below the source's characters join those below these ones.
+                let at = n.appearance.contents_at();
+                let added = below.len();
+                n.appearance.items.splice(at..at, below.into_iter().map(|(_, it)| it));
+                n.appearance.set_contents_at(at + added);
+                placed.effects = rebased(&own.stack, own.bounds, n.geometric_bounds()).effects;
+            }
+            n.appearance.items.extend(above.into_iter().map(|(_, it)| it));
             n.appearance.effects.extend(placed.effects);
             super::object::snap_if_aligned(n);
             return;
         }
         let whole = ap.fill == FillAttrs::ALL && ap.stroke == StrokeAttrs::ALL;
         if let NodeKind::Text(t) = &mut n.kind {
+            // A whole pick from type to type keeps the source's rows on their side of the characters.
+            let look = self.own.as_ref().filter(|_| type_rows && whole && focal == Focal::default());
             let own = |fill: bool| type_rows && n.appearance.items.iter().any(|it| it.is_fill() == fill);
             let (own_fill, own_stroke) = (own(true), own(false));
-            let rows_replaced = whole && focal == Focal::default() && (own_fill || own_stroke);
-            // The paints the characters take: of the kinds the type's own stack holds no row of, and none when a
-            // whole pick replaces those rows.
+            let rows_replaced = look.is_none() && whole && focal == Focal::default() && (own_fill || own_stroke);
+            // The paints the characters take: all of them from the characters of a type source whose stack replaces
+            // this one, else of the kinds the type's own stack holds no row of, and none when a whole pick replaces
+            // those rows.
             let mut on_characters = *a;
-            if rows_replaced || own_fill {
+            if rows_replaced || (look.is_none() && own_fill) {
                 on_characters.appearance.fill = FillAttrs::NONE;
             }
-            if rows_replaced || own_stroke {
+            if rows_replaced || (look.is_none() && own_stroke) {
                 on_characters.appearance.stroke = StrokeAttrs::NONE;
             }
-            let placed = self.placed(Some(t.local_bounds()));
-            let text = self.text.as_ref();
+            self.type_attrs(t, None, a, character);
+            let to = Some(t.local_bounds());
+            let placed = look.map_or_else(|| self.placed(to), |l| rebased(&l.characters, Some(l.text_box), to));
             for r in &mut t.runs {
-                Self::run(&mut r.style, &placed, &on_characters, character);
+                run_attrs(&mut r.style, &placed, &on_characters.appearance);
                 if rows_replaced {
                     r.style.fill = Paint::None;
                     r.style.stroke = Paint::None;
                 }
             }
-            if let Some((_, para)) = text.filter(|_| a.paragraph) {
-                // The source's first paragraph's attributes, on every paragraph.
-                t.set_all_paras(para.clone());
-            }
-            if text.is_some() && (a.character || a.paragraph) {
+            if self.text.is_some() && (a.character || a.paragraph) {
                 super::typecmd::refresh_bounds(t);
+            }
+            if let Some(look) = look {
+                n.appearance = rebased(&look.stack, look.bounds, n.geometric_bounds()).into();
+                return;
             }
             if !(own_fill || own_stroke) {
                 return;
@@ -2937,8 +3036,12 @@ impl Picked {
             }
             return;
         }
-        let placed = self.placed(n.geometric_bounds());
+        let mut placed = self.placed(n.geometric_bounds());
         if whole {
+            // Only type and images have a Contents (Characters) row to keep a slot for.
+            if n.contents_label().is_none() {
+                placed.contents_index = None;
+            }
             n.appearance = placed.into();
         } else {
             focal_attrs(&mut n.appearance, &placed, ap, focal);
@@ -2981,13 +3084,12 @@ fn live_paint_look(n: &Node) -> Option<Node> {
     let rows = |part: Option<&Arc<Node>>, fill: bool| -> Vec<AppearanceItem> {
         part.map(|p| p.appearance.items.iter().filter(|it| it.is_fill() == fill).cloned().collect()).unwrap_or_default()
     };
-    // The edge's stroke gradients, placed relative to the look's bounds as they are to the edge's.
-    let mut strokes = Appearance { items: rows(edge, false), ..Default::default() };
-    if let (Some(from), Some(to)) = (edge.and_then(|e| e.geometric_bounds()), look.geometric_bounds()) {
-        strokes.rebase_gradients(from, to);
-    }
+    // The edge's strokes and the group's effects, placed relative to the look's bounds as they are to their own object's.
+    let to = look.geometric_bounds();
+    let strokes = Appearance { items: rows(edge, false), ..Default::default() };
+    let strokes = rebased(&strokes, edge.and_then(|e| e.geometric_bounds()), to);
     look.appearance.items = rows(face, true).into_iter().chain(strokes.items).collect();
-    look.appearance.effects = n.appearance.effects.clone();
+    look.appearance.effects = rebased(&n.appearance, n.geometric_bounds(), to).effects;
     look.opacity = n.opacity;
     look.blend = n.blend;
     Some(look)

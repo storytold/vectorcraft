@@ -60,7 +60,9 @@ mod import_profile;
 pub use import_profile::is_cmyk_profile_note;
 mod import_scan;
 mod import_shading;
+mod import_syllables;
 mod import_text;
+mod import_transfer;
 mod lab_spot;
 mod linearize;
 mod marks;
@@ -78,14 +80,15 @@ mod streams;
 mod surface;
 mod syntax;
 mod tags;
+mod unpainted;
 
 pub use editing::{EDITING_FILE, Editing, LEGACY_EDITING_FILE, editing, editing_with};
-pub use export::{CMYK_DOCUMENT, check_page_sizes, export, export_with_report, page_areas};
+pub use export::{CMYK_DOCUMENT, check_page_sizes, export, export_with_report, page_areas, writes_hidden_layers};
 pub use file_info::{FileInfo, MAX_TEMPLATE_BYTES, file_info, metadata_template, read_template};
 pub use import::{
-    CONFLICTING_GLYPHS_NOTE, INVISIBLE_TEXT_NOTE, MIXED_INKS_NOTE, OFF_ARTBOARD_NOTE, OUTLINED_TEXT_NOTE, PAGE_STEP, PAST_PAGE_NOTE,
-    RESHAPED_TEXT_NOTE, STOP_INKS_NOTE, UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE, holds_outlines, import, import_opened, import_with_report,
-    is_glyph_outlines, is_inks_note, is_outlines_note, page_step,
+    CONFLICTING_GLYPHS_NOTE, INVISIBLE_TEXT_NOTE, MIXED_INKS_NOTE, OFF_ARTBOARD_NOTE, OUTLINED_TEXT_NOTE, PAGE_EDGE_TOLERANCE, PAGE_STEP,
+    PAST_PAGE_NOTE, RESHAPED_TEXT_NOTE, STOP_INKS_NOTE, UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE, holds_outlines, import, import_opened,
+    import_with_report, is_glyph_line_outlines, is_glyph_outlines, is_inks_note, is_outlines_note, page_step,
 };
 #[cfg(any(test, feature = "read-count"))]
 pub use import::{form_content_of, function_evaluations_of, imports_of};
@@ -176,6 +179,16 @@ pub struct ImportOptions {
     /// file's own, kept with the document (default); off, it is set in the fallback font, with the
     /// missing-font warning, as before.
     pub embedded_fonts: bool,
+    /// A stroke that the file draws wider in one direction than in another, as no stroke of one
+    /// weight is, becomes a filled path of its outline (default); off, it is a stroke of its mean
+    /// weight, so the bounds of the art are those of its paths.
+    pub line_outlines: bool,
+    /// The weights and dashes of the strokes of paths are kept within the ranges a document takes
+    /// ([`vectorcraft_doc::StrokeLayer::keep_in_range`]) (default); off, they are as the file sets
+    /// them, for a caller that scales the art and then keeps them in range itself
+    /// ([`vectorcraft_doc::Node::keep_strokes_in_range`]). A dash phase too large for the reader's
+    /// numbers gives a solid stroke either way.
+    pub strokes_in_range: bool,
 }
 
 impl Default for ImportOptions {
@@ -190,6 +203,8 @@ impl Default for ImportOptions {
             layers: true,
             uncalibrated_rgb: false,
             embedded_fonts: true,
+            line_outlines: true,
+            strokes_in_range: true,
         }
     }
 }

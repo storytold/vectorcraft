@@ -102,18 +102,19 @@ pub(crate) struct TileInputs {
     colors: u64,
     /// The documents the pattern swatches draw from, by swatch name.
     patterns: PatternSources,
-    /// The spot inks the gradient swatches print over each other.
+    /// The swatches the gradient swatches link to, whose spot inks print over each other.
     inks: LinkedInks,
 }
 
-/// The color of each spot ink that a library's gradients between two swatches link to, by swatch name.
-struct LinkedInks(BTreeMap<String, Color>);
+/// The swatches that a library's gradients between two swatches link to, by the name the library gives them: the name
+/// each has in the active document once the gradient is added, and its color when it is a spot ink.
+struct LinkedInks(BTreeMap<String, (String, Option<Color>)>);
 
 impl LinkedInks {
-    /// The spot inks that `gradients`, swatches of `lib`, link to under the names they have there: a name is the
-    /// library's first swatch of it when that is a global or spot color, else the first one of `doc`, the active
-    /// document, as `swatch.library.add` links them. A spot color named like a process plate prints on that plate
-    /// unless the library's own color takes a numbered name because of a conflicting swatch or color group in `doc`.
+    /// The swatches that `gradients`, swatches of `lib`, link to: a name is the library's first swatch of it when that
+    /// is a global or spot color, else the first one of `doc`, the active document, as `swatch.library.add` links them.
+    /// The library's own color goes by the name it gets in `doc` ([`swatchlib::LinkNames`]). A spot color named like a
+    /// process plate there prints on that plate and is no ink of its own.
     fn of<'a>(doc: Option<&Document>, lib: &'a SwatchLibrary, gradients: impl Iterator<Item = &'a Gradient>) -> Self {
         let mut names: HashSet<&str> = gradients.flat_map(|g| g.stops.iter().filter_map(|s| s.swatch.as_deref())).collect();
         if names.is_empty() {
@@ -123,19 +124,14 @@ impl LinkedInks {
         let (own, process): (Vec<_>, Vec<_>) = first.into_iter().partition(|w| w.global || w.spot);
         names.extend(process.iter().map(|w| w.name.as_str()));
         let others = doc.into_iter().flat_map(|d| d.swatches_iter()).filter(|w| names.remove(w.name.as_str()));
-        let own_ink = |w: &Swatch| {
-            inks::swatch_ink(w).or_else(|| {
-                let color = w.paint.color()?;
-                let d = doc?;
-                (w.spot
-                    && vectorcraft_color::cms::PROCESS_PLATES.contains(&w.name.as_str())
-                    && d.swatch(&w.name).map_or_else(|| d.swatch_name_taken(&w.name), |existing| existing != w))
-                .then_some(color)
-            })
-        };
-        let shown = |ink| doc.map_or(ink, |d| d.linked_color(ink, true));
-        let own = own.into_iter().filter_map(|w| Some((w.name.clone(), shown(own_ink(w)?))));
-        Self(own.chain(others.filter_map(|w| Some((w.name.clone(), shown(inks::swatch_ink(w)?))))).collect())
+        let link_names = doc.filter(|_| !own.is_empty()).map(|d| swatchlib::LinkNames::new(d, lib, &own));
+        let own = own.into_iter().map(|w| {
+            let name = link_names.as_ref().map_or_else(|| w.name.clone(), |names| names.name_of(w));
+            (w.name.clone(), Swatch { name, ..w.clone() })
+        });
+        let ink = |w: &Swatch| inks::swatch_ink(w).map(|ink| doc.map_or(ink, |d| d.linked_color(ink, true)));
+        let links = own.chain(others.map(|w| (w.name.clone(), w.clone())));
+        Self(links.map(|(from, w)| (from, (w.name.clone(), ink(&w)))).collect())
     }
 
     /// `paint` with a gradient's spot inks side by side printed over each other, in CMYK for a document in CMYK color
@@ -145,12 +141,21 @@ impl LinkedInks {
         if self.0.is_empty() || !g.gradient.links_two_inks() {
             return None;
         }
-        let gradient = inks::SpotInks::among(&g.gradient, cmyk, |name| self.0.get(name).copied())?.mixed(&g.gradient)?;
+        // Linked by the names in the document, where two names of the library can be one ink.
+        let mut linked = g.gradient.clone();
+        let mut colors = HashMap::new();
+        for link in linked.stops.iter_mut().filter_map(|s| s.swatch.as_mut()) {
+            if let Some((name, color)) = self.0.get(link) {
+                link.clone_from(name);
+                colors.insert(name.as_str(), *color);
+            }
+        }
+        let gradient = inks::SpotInks::among(&linked, cmyk, |name| colors.get(name).copied().flatten())?.mixed(&linked)?;
         Some(Paint::Gradient(Box::new(GradientPaint { gradient, ..(**g).clone() })))
     }
 }
 
-/// By every ink's name and color, as `Debug` writes them.
+/// By every swatch's names and ink color, as `Debug` writes them.
 impl MemoProps for LinkedInks {
     fn key(&self, key: &mut MemoKey) {
         format!("{:?}", self.0).key(key);
@@ -252,7 +257,7 @@ impl LibraryKind for SwatchLibraries {
     fn thumb(inputs: &TileInputs, cx: &ContentPainterCx<'_>, rect: Rect, w: &Swatch) {
         let shown = inputs.inks.shown(&w.paint, inputs.cmyk);
         let paint = shown.as_ref().unwrap_or(&w.paint);
-        paint_swatch(cx, rect, paint, inputs.cmyk, false, (w.global, w.spot), inputs.patterns.0.get(&w.name).map(|d| &**d));
+        paint_swatch(cx, rect, paint, inputs.cmyk, false, (w.global, w.spot), inputs.patterns.0.get(&w.name));
     }
     fn drags() -> bool {
         true

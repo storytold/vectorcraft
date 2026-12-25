@@ -34,6 +34,10 @@ pub fn crop_marks_art(n: &Node) -> Option<Node> {
     g.isolate = std::mem::take(&mut object.isolate);
     g.extras_mut().mask = object.extras_mut().mask.take();
     g.extras_mut().design_mask_link = object.extras_mut().design_mask_link.take();
+    // The group of a graph's copy of a design is still that copy, so its mask follows the graph.
+    if n.extras().graph_design_art {
+        g.extras_mut().graph_design_art = true;
+    }
     g.extras_mut().attrs = object.extras_mut().attrs.take();
     if let Some(ch) = g.children_mut() {
         *ch = vec![Arc::new(object), Arc::new(marks)];
@@ -67,5 +71,27 @@ mod tests {
         n.transform(craft_geom::Affine::translate((40.0, 0.0)), false);
         let b2 = crop_marks_art(&n).unwrap().visual_bounds().unwrap();
         assert!((b2.x0 - b.x0 - 40.0).abs() < 1e-6);
+    }
+
+    /// The unlinked mask of a graph's copy of a design moves with the graph when the copy has become
+    /// its art with crop marks. The mask of another object, and of a copy outside a graph, stays.
+    #[test]
+    fn the_unlinked_mask_of_a_design_copy_with_crop_marks_follows_the_graph() {
+        let square = |id| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        for (in_graph, design) in [(true, true), (true, false), (false, true)] {
+            let mut copy = square(1);
+            let mut mask = vectorcraft_doc::OpacityMask::new(square(2), true);
+            mask.linked = false;
+            copy.extras_mut().mask = Some(Box::new(mask));
+            copy.extras_mut().graph_design_art = design;
+            copy.appearance.effects.push(Effect { id: CROP_MARKS.into(), params: json!({}), visible: true });
+            let mut graph = Node::group(NodeId(3), vec![Arc::new(crop_marks_art(&copy).unwrap())]);
+            graph.extras_mut().graph = in_graph.then(Default::default);
+            graph.transform(craft_geom::Affine::translate((40.0, 0.0)), false);
+            let mask = graph.children().unwrap()[0].extras().mask.as_deref().unwrap();
+            let want = if in_graph && design { 40.0 } else { 0.0 };
+            assert_eq!(mask.art.geometric_bounds().unwrap().x0, want, "in a graph: {in_graph}, a design's copy: {design}");
+            assert!(!mask.linked, "the mask stays unlinked");
+        }
     }
 }

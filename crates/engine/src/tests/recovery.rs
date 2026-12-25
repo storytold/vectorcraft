@@ -117,6 +117,31 @@ fn recovered_carried_fonts_bind_after_their_resources_are_restored() {
 }
 
 #[test]
+fn a_recovered_document_uses_fonts_beside_its_original_file() {
+    let dir = vectorcraft_testkit::TempDir::new("recovered-beside-font");
+    let folder = dir.join("Fonts");
+    std::fs::create_dir(&folder).unwrap();
+    let family = "Beside Recovered Sans";
+    let bytes = vectorcraft_text::test_fonts::named_copy(true, (family, "Regular", "Version 1.000", "BesideRecoveredSans-Regular")).unwrap();
+    std::fs::write(folder.join("Recovered.ttf"), bytes).unwrap();
+    std::fs::write(folder.join("Broken.ttf"), b"bad font").unwrap();
+    let (mut s, store) = session();
+    s.doc_mut().unwrap().links_from = Some(dir.join("original.vectorcraft").to_string_lossy().into_owned());
+    s.execute("text.create", &json!({"x": 10, "y": 40, "text": "Recovered", "font": family})).unwrap();
+    let saved = s.execute("file.recovery.save", &json!({})).unwrap();
+    assert_eq!(saved["saved"].as_array().unwrap().len(), 1);
+    drop(s);
+
+    let mut s = relaunch(&store);
+    s.execute("prefs.set", &json!({"key": "loadDocumentFonts", "value": true})).unwrap();
+    let reply = s.execute("file.recovery.restore", &json!({})).unwrap();
+    assert!(reply["restored"][0]["warnings"].to_string().contains("Broken.ttf"), "{reply}");
+    let fonts = s.execute("text.documentFonts", &json!({})).unwrap();
+    assert_eq!(fonts["fonts"][0]["family"], family);
+    assert_eq!(fonts["looked"], true);
+}
+
+#[test]
 fn recovered_missing_or_corrupt_carried_fonts_report_the_actual_refusal() {
     for missing in [true, false] {
         let (store, id) = carried_font_copy();
@@ -1922,6 +1947,89 @@ fn switching_folders_preserves_valid_drafts_but_refuses_a_stale_writer() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// A copy that waits for its turn on another thread is not written over a copy the app made of the
+/// same document since, and its completion leaves the document with the newer one.
+#[test]
+fn a_late_copy_does_not_replace_a_newer_one() {
+    let (mut s, memory) = session();
+    let store: Arc<dyn RecoveryStore> = memory.clone();
+    let (late, _) = cmd::recovery::jobs(&mut s, &store).unwrap();
+    s.execute("shape.ellipse", &json!({"x": 10, "y": 10, "width": 5, "height": 5})).unwrap();
+    s.execute("file.recovery.save", &json!({})).unwrap();
+    for job in late {
+        assert_eq!(job.write().unwrap()["superseded"], true);
+        job.finish(&mut s);
+    }
+    assert_eq!(copies(memory.as_ref()).len(), 1);
+    let st = s.doc().unwrap();
+    let copy = st.recovery.as_ref().unwrap();
+    assert!(st.same_content(&copy.doc));
+    let stored = memory.read(&format!("{}.vectorcraft", copy.file)).unwrap();
+    assert_eq!(vectorcraft_format::load(&stored).unwrap().node_count(), st.doc.node_count());
+}
+
+/// The name of a copy that is not written yet is taken: another document of the same title gets a
+/// name of its own.
+#[test]
+fn a_copy_that_waits_keeps_its_name() {
+    let (mut s, memory) = session();
+    s.doc_mut().unwrap().path = Some("/a/poster.vectorcraft".into());
+    let store: Arc<dyn RecoveryStore> = memory.clone();
+    let (late, _) = cmd::recovery::jobs(&mut s, &store).unwrap();
+    s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 20})).unwrap();
+    s.doc_mut().unwrap().path = Some("/b/poster.vectorcraft".into());
+    let (own, _) = cmd::recovery::jobs(&mut s, &store).unwrap();
+    let second = own.iter().find(|job| job.uid != late[0].uid).unwrap();
+    assert_ne!(second.file, late[0].file);
+}
+
+/// A store in memory that can't write the copies of `bad` drawings.
+#[derive(Default)]
+struct RefusesBad(MemoryStore);
+
+impl RecoveryStore for RefusesBad {
+    fn list(&self) -> std::result::Result<Vec<String>, String> {
+        self.0.list()
+    }
+    fn read(&self, name: &str) -> std::result::Result<Vec<u8>, String> {
+        self.0.read(name)
+    }
+    fn write(&self, name: &str, bytes: &[u8]) -> std::result::Result<(), String> {
+        if name.contains("/bad") {
+            return Err("disk error".into());
+        }
+        self.0.write(name, bytes)
+    }
+    fn remove(&self, name: &str) -> std::result::Result<(), String> {
+        self.0.remove(name)
+    }
+    fn location(&self) -> String {
+        self.0.location()
+    }
+    fn lock(&self, area: &str) -> std::result::Result<cmd::recovery::Lock, String> {
+        self.0.lock(area)
+    }
+}
+
+/// The copies made before the app closes: one that can't be written is reported, and the documents
+/// after it get theirs.
+#[test]
+fn a_copy_that_fails_before_closing_leaves_the_others_theirs() {
+    let store = Arc::new(RefusesBad::default());
+    let mut s = Session::new();
+    s.recovery.set_store(store.clone());
+    for path in ["/a/bad.vectorcraft", "/a/good.vectorcraft"] {
+        s.execute("file.new", &json!({"width": 50, "height": 50})).unwrap();
+        s.doc_mut().unwrap().path = Some(path.into());
+        s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 5, "height": 5})).unwrap();
+    }
+    let failed = cmd::recovery::save_within(&mut s, std::time::Duration::from_secs(60)).unwrap_err();
+    assert!(failed.contains("disk error"), "{failed}");
+    let copies = copies(store.as_ref());
+    assert!(copies.len() == 1 && copies[0].starts_with("good"), "{copies:?}");
+}
+
 /// A pending save writes an older snapshot. Its completion must keep the newer recovery copy,
 /// including when the next save (such as Save in the close prompt) fails.
 #[test]
@@ -2026,6 +2134,212 @@ fn undoing_back_to_the_saved_state_drops_the_copy() {
     let r = s.execute("file.recovery.save", &json!({})).unwrap();
     assert!(r["saved"].as_array().unwrap().is_empty() && r["skipped"].as_array().unwrap().is_empty(), "{r}");
     assert!(copies(store.as_ref()).is_empty());
+}
+
+/// Puts the live preview of a dialog on show that adds a copy of the selected objects.
+fn preview_a_copy(s: &mut Session) {
+    let before = s.doc().unwrap().doc.node_count();
+    s.begin_interaction("Move").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+    s.preview("object.move", &json!({"dx": 30, "dy": 0, "copy": true})).unwrap();
+    assert!(s.doc().unwrap().doc.node_count() > before, "the preview is on show");
+}
+
+/// A crash while a dialog previews its values restores the document without them. The preview is
+/// not a change to copy either, until OK keeps it.
+#[test]
+fn a_copy_written_during_a_dialog_preview_leaves_the_preview_out() {
+    let (mut s, store) = session();
+    let confirmed = s.doc().unwrap().doc.clone();
+    preview_a_copy(&mut s);
+    let shown = s.doc().unwrap().doc.node_count();
+    let r = s.execute("file.recovery.save", &json!({})).unwrap();
+    assert_eq!(r["saved"].as_array().unwrap().len(), 1, "{r}");
+    assert_eq!(s.doc().unwrap().doc.node_count(), shown, "the preview stays on show");
+    let copy = store.read(&format!("{}.vectorcraft", r["saved"][0]["file"].as_str().unwrap())).unwrap();
+    assert_eq!(vectorcraft_format::load(&copy).unwrap().node_count(), confirmed.node_count());
+
+    let again = s.execute("file.recovery.save", &json!({})).unwrap();
+    assert!(again["saved"].as_array().unwrap().is_empty(), "{again}");
+    assert_eq!(again["skipped"][0]["reason"], "unchanged since its last recovery copy");
+    s.commit_interaction().unwrap();
+    let kept = s.execute("file.recovery.save", &json!({})).unwrap();
+    assert_eq!(kept["saved"].as_array().unwrap().len(), 1, "OK makes the preview a change: {kept}");
+
+    // The same crash, after Cancel in a second dialog: the copy from before it is still current.
+    preview_a_copy(&mut s);
+    s.cancel_interaction().unwrap();
+    let canceled = s.execute("file.recovery.save", &json!({})).unwrap();
+    assert!(canceled["saved"].as_array().unwrap().is_empty(), "{canceled}");
+    drop(s);
+    let mut recovered = relaunch(&store);
+    assert_eq!(restored(recovered.execute("file.recovery.restore", &json!({})).unwrap()), 1);
+    assert_eq!(recovered.doc().unwrap().doc.node_count(), shown);
+}
+
+/// A document with no unsaved changes gets no copy for what a dialog previews on it, and a copy
+/// from before the changes were undone goes.
+#[test]
+fn a_dialog_preview_on_a_saved_document_writes_no_copy() {
+    let (mut s, store) = session();
+    s.doc_mut().unwrap().mark_saved();
+    s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+    s.execute("file.recovery.save", &json!({})).unwrap();
+    assert_eq!(copies(store.as_ref()).len(), 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    preview_a_copy(&mut s);
+    assert!(s.doc().unwrap().is_dirty() && !s.doc().unwrap().has_unsaved_work());
+    let r = s.execute("file.recovery.save", &json!({})).unwrap();
+    assert!(r["saved"].as_array().unwrap().is_empty() && r["skipped"].as_array().unwrap().is_empty(), "{r}");
+    assert!(copies(store.as_ref()).is_empty());
+}
+
+/// Type laid out again after a font change replaces the document on show and the saved one, not the
+/// one a dialog's preview started from: that still counts as saved.
+#[test]
+fn a_change_that_is_no_edit_during_a_dialog_preview_needs_no_copy() {
+    let (mut s, store) = session();
+    s.doc_mut().unwrap().mark_saved();
+    s.begin_interaction("Move").unwrap();
+    let st = s.doc_mut().unwrap();
+    st.interaction.as_mut().unwrap().dialog_preview = true;
+    let next = st.doc.peek_next_id() + 10;
+    st.change_unsaved(|d| Arc::make_mut(d).raise_next_id(next));
+    assert!(!Arc::ptr_eq(st.confirmed_doc(), &st.doc));
+    assert!(!st.has_unsaved_work());
+    let r = s.execute("file.recovery.save", &json!({})).unwrap();
+    assert!(r["saved"].as_array().unwrap().is_empty(), "{r}");
+    assert!(copies(store.as_ref()).is_empty());
+}
+
+/// A save written in the background, or a recovery copy, that finishes while a dialog previews its
+/// values on the saved document leaves no copy behind.
+#[test]
+fn a_save_during_a_dialog_preview_removes_the_copy() {
+    use crate::cmd::fileio::{SaveMode, save_job, save_plan};
+
+    let dir = crate::tests_links::Folder::new("preview-recovery");
+    let (mut s, store) = session();
+    let uid = s.doc().unwrap().uid;
+    s.execute("file.recovery.save", &json!({})).unwrap();
+    assert_eq!(copies(store.as_ref()).len(), 1);
+    let plan = save_plan(&s, SaveMode::Save, &json!({"path": dir.file("preview.vectorcraft"), "pdfCompatible": false})).unwrap();
+    let saving = save_job(&mut s, plan).unwrap();
+    saving.write(|_, _| Ok(())).unwrap();
+    preview_a_copy(&mut s);
+    saving.complete(&mut s, uid);
+    assert!(s.doc().unwrap().recovery.is_none());
+    assert!(copies(store.as_ref()).is_empty(), "the file holds everything confirmed");
+    s.cancel_interaction().unwrap();
+    assert!(!s.doc().unwrap().is_dirty());
+
+    // A copy still being written when the document was saved.
+    s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+    let shared: Arc<dyn RecoveryStore> = store.clone();
+    let (mut jobs, _) = cmd::recovery::jobs(&mut s, &shared).unwrap();
+    let job = jobs.pop().unwrap();
+    job.write().unwrap();
+    s.doc_mut().unwrap().mark_saved();
+    preview_a_copy(&mut s);
+    job.finish(&mut s);
+    assert!(s.doc().unwrap().recovery.is_none());
+    assert!(copies(store.as_ref()).is_empty());
+}
+
+/// A copy that finishes after its changes were undone goes, with the earlier copy it was written
+/// over. The document keeps no record of that copy, so redone changes do not count as copied.
+#[test]
+fn a_copy_finished_after_undo_leaves_no_record_of_the_earlier_one() {
+    for preview in [false, true] {
+        let (mut s, store) = session();
+        s.doc_mut().unwrap().mark_saved();
+        s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+        s.execute("file.recovery.save", &json!({})).unwrap();
+        let earlier = s.doc().unwrap().recovery.as_ref().unwrap().file.clone();
+        s.execute("object.move", &json!({"dx": 0, "dy": 5})).unwrap();
+        let shared: Arc<dyn RecoveryStore> = store.clone();
+        let (mut jobs, _) = cmd::recovery::jobs(&mut s, &shared).unwrap();
+        let job = jobs.pop().unwrap();
+        assert_eq!(job.file, earlier, "written over the earlier copy");
+        job.write().unwrap();
+        while s.doc().unwrap().has_unsaved_work() {
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+        if preview {
+            preview_a_copy(&mut s);
+        }
+        job.finish(&mut s);
+        assert!(copies(store.as_ref()).is_empty());
+        assert!(s.doc().unwrap().recovery.is_none(), "preview: {preview}");
+        if !preview {
+            s.execute("edit.redo", &json!({})).unwrap();
+            assert!(!cmd::recovery::nothing_to_lose(s.doc().unwrap()), "the redone change has no copy");
+        }
+    }
+}
+
+/// The artboard an SVG save remembers is named by its place in the document the copy holds, not by
+/// its place in the order a dialog previews.
+#[test]
+fn a_copy_written_during_an_artboard_preview_keeps_the_svg_artboard() {
+    let dir = crate::tests_links::Folder::new("preview-recovery-artboard");
+    let (mut s, store) = session();
+    s.execute("artboard.new", &json!({"x": 300, "y": 0, "width": 150, "height": 100, "name": "B"})).unwrap();
+    s.execute("file.saveAs", &json!({"path": dir.file("boards.svg"), "artboard": 1})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 310, "y": 10, "width": 20, "height": 20})).unwrap();
+    s.begin_interaction("Reorder Artboards").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+    s.preview("artboard.reorder", &json!({"index": 1, "to": 0})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.artboards[0].name, "B", "the preview is on show");
+    s.execute("file.recovery.save", &json!({})).unwrap();
+    drop(s);
+
+    let mut recovered = relaunch(&store);
+    assert_eq!(restored(recovered.execute("file.recovery.restore", &json!({})).unwrap()), 1);
+    let st = recovered.doc().unwrap();
+    let artboard = st.save_options["artboard"].as_u64().unwrap() as usize;
+    assert_eq!(st.doc.artboards[artboard].name, "B");
+}
+
+/// A copy left under another instance's lock goes once its document is saved, also while a dialog
+/// previews its values.
+#[cfg(unix)]
+#[test]
+fn a_copy_left_behind_goes_after_a_save_during_a_dialog_preview() {
+    use cmd::recovery::Lock;
+    let base = crate::tests_links::Folder::new("preview-recovery-left");
+    let dir = std::path::PathBuf::from(base.file("recovery"));
+    let (mut s, area) = saved_in(&dir);
+    let left = dir.join(&area).join("Untitled-1-1.vectorcraft");
+    std::fs::remove_file(dir.join(&area).join(".lock")).unwrap();
+    let Ok(Lock::Held(other)) = FolderStore::new(&dir).lock(&area) else { panic!("the other app locks the area") };
+    cmd::recovery::heartbeat(&mut s);
+    s.doc_mut().unwrap().mark_saved();
+    preview_a_copy(&mut s);
+    assert!(left.is_file());
+    drop(other);
+    cmd::recovery::heartbeat(&mut s);
+    assert!(!left.exists());
+}
+
+/// Data Recovery off for complex documents counts the objects a copy would hold, without those a
+/// dialog previews.
+#[test]
+fn a_dialog_preview_does_not_make_a_document_complex() {
+    let (mut s, _) = session();
+    s.prefs.recovery_off_for_complex = true;
+    s.begin_interaction("Move").unwrap();
+    let st = s.doc_mut().unwrap();
+    st.interaction.as_mut().unwrap().dialog_preview = true;
+    let doc = Arc::make_mut(&mut st.doc);
+    let layer = doc.layers[0].id;
+    for i in 0..=cmd::recovery::COMPLEX_OBJECTS {
+        let id = doc.alloc_id();
+        let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 1.0, 1.0));
+        doc.insert(Some(layer), i, vectorcraft_doc::Node::path(id, path, vectorcraft_doc::Appearance::default_art())).unwrap();
+    }
+    let r = s.execute("file.recovery.save", &json!({})).unwrap();
+    assert_eq!(r["saved"].as_array().unwrap().len(), 1, "{r}");
 }
 
 #[test]

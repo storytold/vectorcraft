@@ -511,6 +511,8 @@ fn a_run_that_leaves_new_type_ends_its_edit() {
             true,
             Some(true),
         ),
+        // The layer's art is selected already.
+        ("var d = app.activeDocument, l = d.layers[0]; d.pathItems[0].locked = true; l.hasSelectedArtwork = true;".to_string(), true, Some(true)),
         ("app.selectTool('pen'); vc.run('command.batch', {commands: [{command: 'select.set', params: {ids: [ID]}}]});".to_string(), true, Some(true)),
         // Objects chosen in another document are not a choice in this one.
         (
@@ -533,6 +535,46 @@ fn a_run_that_leaves_new_type_ends_its_edit() {
         };
         assert_eq!(st.selection.objects, now, "{change}");
         assert_eq!(s.tool_options()["editing"], Value::Null, "{change}");
+    }
+}
+
+/// `hasSelectedArtwork = true` on a layer with no art to select leaves the person's text selected.
+#[test]
+fn a_layer_without_art_keeps_the_persons_text_selected() {
+    let (mut s, id) = editing(4, 7);
+    log(&mut s, "app.activeDocument.layers.add().hasSelectedArtwork = true;");
+    assert_eq!(in_tool(&s), [json!(id.0), json!(4), json!(7)]);
+}
+
+/// New type a run empties is discarded in the run's undo step, whether the script or the person
+/// chose the other tool: one Undo takes back the run and the discard, and one Redo makes both again.
+#[test]
+fn discarding_the_new_type_a_run_emptied_is_part_of_its_undo_step() {
+    const EMPTY: &str = "app.activeDocument.textFrames[0].contents = '';";
+    const MOVE: &str = "app.activeDocument.pathItems[0].translate(10, 0);";
+    for (script_picks, moves) in [(true, true), (true, false), (false, true), (false, false)] {
+        let (mut s, id, _) = new_type();
+        s.tool_text("new", ViewInfo::default()).unwrap();
+        // A run applies the typing in progress as its own step first.
+        assert_eq!(log(&mut s, "vc.log(app.selection.typename);"), [json!("TextRange")]);
+        let (steps, before) = (undo_steps(&s), s.active().unwrap().doc.clone());
+        s.script_frames = true;
+        let pick = if script_picks { "app.selectTool('pen');" } else { "" };
+        let source = format!("{EMPTY}{}{pick}", if moves { MOVE } else { "" });
+        assert_eq!(run(&mut s, &source).unwrap()["running"], true, "{source}");
+        if !script_picks {
+            s.select_tool("selection", ViewInfo::default()).unwrap();
+        }
+        (0..10_000).find_map(|_| s.script_pump()).expect("the run ends").unwrap();
+        let after = s.active().unwrap().doc.clone();
+        assert!(after.node(id).is_none(), "{script_picks}");
+        assert_eq!(undo_steps(&s), steps + 1, "{script_picks}");
+        assert_eq!(s.active().unwrap().history.undo.last().unwrap().label, crate::script::STEP_LABEL);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(s.active().unwrap().doc == before, "{script_picks}");
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert!(s.active().unwrap().doc == after, "{script_picks}");
+        assert_eq!(undo_steps(&s), steps + 1, "{script_picks}");
     }
 }
 

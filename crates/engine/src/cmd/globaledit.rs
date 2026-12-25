@@ -990,7 +990,7 @@ fn give_item(a: &AppearanceItem, b: &AppearanceItem, m: &AppearanceItem, n: &mut
     use AppearanceItem::{Fill, Stroke};
     match (a, b, m, n) {
         (Fill(a), Fill(b), Fill(m), Fill(n)) => {
-            let FillLayer { paint, opacity, blend, visible, effects, overprint, source_inks: _, plate_source: _ } = m;
+            let FillLayer { paint, opacity, blend, visible, effects, overprint, source_inks: _, plate_source: _, open: _ } = m;
             give_fields!(a, b, n: paint, opacity, blend, visible, effects, overprint);
         }
         (Stroke(a), Stroke(b), Stroke(m), Stroke(n)) => give_stroke(a, b, m, n),
@@ -1206,7 +1206,7 @@ struct GiveContext<'a> {
     check_outline: &'a OutlineCheck<'a>,
 }
 
-type OutlineCheck<'a> = dyn Fn(&Node, &Node) -> Result<()> + 'a;
+pub(crate) type OutlineCheck<'a> = dyn Fn(&Node, &Node) -> Result<()> + 'a;
 type MeshTransform<'a> = dyn Fn(&Document, NodeId) -> Option<(Affine, Scaling)> + 'a;
 
 fn expanded_here(n: &Node, session_id: u64) -> bool {

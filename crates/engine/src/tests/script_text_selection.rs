@@ -333,6 +333,17 @@ fn selected_text_that_flows_into_another_frame_selects_that_frame() {
     assert!(s.active().unwrap().doc.node(a).is_some());
     assert_eq!(selected(&s), vec![]);
     assert_eq!(s.tool_id(), "selection");
+    // So it is with a frame that was selected as an object before `select(true)`, and the other
+    // objects stay selected.
+    let (mut s, (a, _), _) = threaded();
+    let out = log(&mut s, &format!("{story} b.locked = true; d.selection = a; st.words[1].select(true); {push} {read} app.cut();"));
+    assert_eq!(out, [json!([false, false, 0])]);
+    assert!(s.active().unwrap().doc.node(a).is_some());
+    assert_eq!(selected(&s), vec![]);
+    let (mut s, ..) = threaded();
+    let both = "var p = d.pathItems.rectangle(50, 50, 10, 10); d.selection = [a, p]; st.words[1].select(true);";
+    let out = log(&mut s, &format!("{story} b.locked = true; {both} {push} {read} vc.log(p.selected);"));
+    assert_eq!(out, [json!([false, false, 0]), json!(true)]);
 }
 
 #[test]

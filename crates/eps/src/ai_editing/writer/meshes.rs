@@ -1,14 +1,14 @@
 //! Gradient meshes: a mesh as the `.ai` reader reads one ([`crate::import`]'s `.ai` reader,
 //! `mesh.rs` and `read/art.rs`' `end_mesh`).
 //!
-//! `/Mesh X!`, then on `%_` lines `value /key X#` entries: `2 /Version` (corners with an opacity),
-//! `/Cartesian /Type`, `[rows cols] /Size`, `/Data` (the patches follow), and for each patch, row by
-//! row, its place `[row col] /P`, the color space (`/DeviceGray`,
-//! `/DeviceRGB` or `/DeviceCMYK`) with `/CS` where it changes, its four corners with `/N` and `/E`;
-//! then `/End X!`. A corner is `[color… opacity x y nx ny 1 px py 1]` in art space (in a symbol's
-//! art, in the canvas's space turned y up about art space's origin there, as an image's matrix in
-//! it is): its color (gray as lightness), its opacity, the point, the
-//! handle towards the next corner and the handle towards the one before it, each with a weight of 1.
+//! `/Mesh X!`, then on `%_` lines `value /key X#` entries: `2 /Version` (corners with an opacity; in
+//! version 14 data `1 /Version`, corners without one), `/Cartesian /Type`, `[rows cols] /Size`,
+//! `/Data` (the patches follow), and for each patch, row by row, its place `[row col] /P`, the color
+//! space (`/DeviceGray`, `/DeviceRGB` or `/DeviceCMYK`) with `/CS` where it changes, its four
+//! corners with `/N` and `/E`; then `/End X!`. A corner is `[color… opacity x y nx ny 1 px py 1]` in
+//! art space (in a symbol's art, in the canvas's space turned y up about art space's origin there,
+//! as an image's matrix in it is): its color (gray as lightness), its opacity, the point, the handle
+//! towards the next corner and the handle towards the one before it, each with a weight of 1.
 //! The corners go from the patch's top left mesh point to the one below it, then to the right, then
 //! up: the first index of `/P` runs along the first edge. The mesh's transparency is set before it
 //! (`0 XR`, `Xy`), its name and opacity mask follow `/End X!` in an `/ArtDictionary`, then `0 0 Xd`
@@ -16,30 +16,64 @@
 //!
 //! Each record is read back with the reader's mesh reading ([`crate::import::mesh_reads`], the
 //! patches and how they join; not the rest of the `.ai` reader) before it is written: a mesh it
-//! would read otherwise is written as its drawn look, as are folded meshes (patches whose corners
-//! turn different ways, along the handles there, or a corner with no angle), meshes in pattern
-//! tiles and in art cut to a clipping object, and every mesh on a large canvas. A reflected mesh,
-//! whose patches all turn the negative way, is written with its columns in reverse order: it draws
-//! the same patches, and reads back with each row's points in reverse order.
+//! would read otherwise is written as its drawn look, as are meshes in a pattern's tiles. A mesh in
+//! art cut to a clipping object is written whole, in a clipping group of the region it is cut to, as
+//! an image there is. On a large canvas a mesh is written at the canvas's scale, as paths are. A
+//! point in a Lab color is written in RGB, as a Lab fill is, and points are written without their
+//! swatches; a mesh with a Lab point whose
+//! colors then mix to clearly other ones ([`same_between`]), or with a point in a Lab spot color or
+//! in a Lab swatch's color that RGB can't show, is written as its drawn look. A reflected mesh, whose
+//! patches all turn the negative way, is written with its columns in reverse order: it draws the
+//! same patches, and reads back with each row's points in reverse order. A folded mesh, whose
+//! corners turn different ways, is written as it is: where it covers itself, the patches and the
+//! parts of a patch that come later in its order paint over the earlier ones. Reversing its columns
+//! would change which part shows, so a folded mesh most of whose corners turn the negative way is
+//! written as its drawn look.
 
+use std::collections::HashMap;
 use std::fmt::Write;
 
-use craft_geom::{Affine, Point, Vec2};
+use craft_geom::{Affine, FillRule, PathData, Point, Rect, SubPath, Vec2};
+use craft_pathops::BoolOp;
 use vectorcraft_color::Color;
+use vectorcraft_color::cms::delta_e76;
 use vectorcraft_doc::live::{GradientMesh, H_DOWN, H_LEFT, H_RIGHT, H_UP, MeshPoint};
+use vectorcraft_doc::swatches::walk_with_masks;
+use vectorcraft_doc::{Document, NodeId, NodeKind};
 
 use super::{Writer, Xy};
-use crate::ai_ops::unit;
+use crate::ai_ops::{self, unit};
 use crate::import::{MAX_MESH_SIDE, mesh_reads};
 use crate::ps;
 
-pub(in crate::ai_editing) const MESHES: &str = "gradient meshes with a point in a Lab color, with more than 128 rows or columns, folded meshes, meshes that would not open as they are drawn, meshes in pattern tiles and in art cut to a clipping object, and every gradient mesh on a large canvas are written as their drawn look in the editing data for other apps";
+pub(in crate::ai_editing) const MESHES: &str = "gradient meshes with a point in a Lab spot color or in a Lab swatch's color that RGB can't show, with more than 256 rows or columns, folded meshes that are mostly turned over, meshes that would not open as they are drawn, and meshes in pattern tiles are written as their drawn look in the editing data for other apps";
+
+const MESH_OPACITY_14: &str = "gradient meshes with a see-through point are written as their drawn look in the editing data for other apps: version 14 files hold no opacity for the points of a mesh";
+
+/// The most anchors a region that clips a mesh holds before it is cut to where the mesh can paint
+/// ([`region_over`]): many meshes in one clipping group each write their region.
+const MAX_WHOLE_REGION: usize = 1000;
+
+#[cfg(test)]
+thread_local! {
+    /// How many mesh records [`Writer::mesh_record`] has built on this thread.
+    pub(in crate::ai_editing) static MESH_RECORDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Does `m` have a point that isn't opaque?
+fn see_through(m: &GradientMesh) -> bool {
+    m.points.iter().any(|p| unit(p.opacity) < 1.0)
+}
 
 /// How far (in the document's units, at a scale of 1) a written point or handle's end may move:
 /// coordinates are written to 4 decimals, which moves a point at most 0.00005 along each axis.
 const SETTLE_POINT: f64 = 1e-4;
 /// How far a written color channel or opacity may move: they are written to 4 decimals too.
 const SETTLE_COLOR: f32 = 1e-4;
+/// How far a color shown between two points may move: three 8-bit steps.
+const SETTLE_SHOWN: f32 = 3.0 / 255.0;
+/// How far (a CIE76 difference) a Lab swatch's color may move when it is written in RGB.
+const SETTLE_LAB: f32 = 2.0;
 
 /// The color space a corner's color is written in.
 #[derive(Clone, Copy, PartialEq)]
@@ -60,31 +94,72 @@ impl Space {
 }
 
 impl Writer<'_> {
-    /// Mesh `m`'s record as the reader reads it, or `None` when it would read it otherwise (the
-    /// mesh is then written as its drawn look).
-    pub(super) fn mesh_record(&self, m: &GradientMesh) -> Option<String> {
-        // Art cut to a clipping object is written cut, which a mesh can't be. Meshes in pattern
-        // tiles and on a large canvas are written as their drawn look too. (A mesh holds no objects,
-        // so it is written as a mesh however deep it is nested.) A grid the reader doesn't read as
-        // one mesh is left before its record is built.
-        if !self.meshes_live
-            || self.clip.is_some()
-            || !self.defining.is_empty()
+    /// The warning for mesh `m`, written as its drawn look.
+    pub(super) fn mesh_drawn_why(&self, m: &GradientMesh) -> &'static str {
+        if self.v14 && see_through(m) { MESH_OPACITY_14 } else { MESHES }
+    }
+
+    /// How mesh `m`, object `id`, is written as a mesh, or `None` when the reader would read it
+    /// otherwise (it is then written as its drawn look). The room for it is worked out before its
+    /// record is built, so a copy of a mesh past the object limit costs no record.
+    pub(super) fn mesh_art(&self, id: NodeId, m: &GradientMesh) -> Option<MeshArt> {
+        // Meshes in a pattern's definition are written as their drawn look: the reader reads a mesh
+        // there in the tile's own space and an image there about the canvas point of art space's
+        // origin, and no file at hand shows which of the two other apps read a mesh in. So are
+        // meshes in a pattern's tiles cut to the shape they fill. (A mesh holds no objects, so it is
+        // written as a mesh however deep it is nested.) A grid the reader doesn't read as one mesh is
+        // left before its record is built.
+        if !self.defining.is_empty()
+            || (self.pattern_mask_art && self.clip.is_some())
             || !m.is_valid()
             || m.rows as usize > MAX_MESH_SIDE
             || m.cols as usize > MAX_MESH_SIDE
+            || (self.v14 && see_through(m))
         {
+            return None;
+        }
+        // A point is written without its swatch. The drawn look keeps the ink of a Lab spot color, and
+        // the Lab values of a Lab swatch that RGB can't show.
+        let lost = |p: &MeshPoint| {
+            p.swatch.as_deref().and_then(|name| self.doc.swatch(name)).is_some_and(|sw| {
+                let [r, g, b] = ai_ops::rgb_values(p.color);
+                sw.spot || delta_e76(Color::rgb(r, g, b).to_lab(), p.color.to_lab()) > SETTLE_LAB
+            })
+        };
+        if m.points.iter().any(|p| matches!(p.color, Color::Lab { .. }) && lost(p)) {
             return None;
         }
         // In a symbol's art, corners are written in the space an image's matrix is written in there.
         let to_art = if self.in_symbol { self.instance_space } else { self.to_art };
-        // Every patch turns the positive way where it is written: from its first corner, the second
+        // A mesh turns the positive way where it is written: from a patch's first corner, the second
         // (below it) then the fourth (beside it) go anticlockwise, y up. A reflected mesh, whose
         // patches all turn the other way, is written with its columns in reverse order, which turns
-        // each of them the positive way and draws the same mesh; any other mesh with a patch that
-        // doesn't turn the positive way is written as its drawn look.
+        // each of them the positive way and draws the same mesh.
+        let positive = turns(m, to_art)?;
+        let region = self.clip.as_ref().map(|c| region_over(c, m));
+        let first = self.drawn == 0 && self.own_meshes.get(&id).and_then(|l| l.get(self.mesh_place())).is_some_and(|left| *left > 0);
+        let own = if first { 1 } else { (m.rows as usize).saturating_mul(m.cols as usize).max(1) };
+        let objects = own.saturating_add(region.as_ref().map_or(0, Self::cut_objects));
+        let unseen = region.as_ref().is_some_and(|r| r.subpaths.is_empty());
+        let record = if unseen || !self.has_room(objects) { None } else { Some(self.mesh_record(m, positive, to_art)?) };
+        Some(MeshArt { region, objects, first, record })
+    }
+
+    /// Where the art being written is, as an index of an entry of [`Writer::own_meshes`]: 0 on the
+    /// layers, 2 in a symbol's definition (an instance baked into art on a layer keeps the ids of
+    /// its symbol's objects), and 1 more in the drawn look of an object with an art style, which is
+    /// written beside the object.
+    fn mesh_place(&self) -> usize {
+        2 * usize::from(self.in_symbol) + usize::from(self.in_look)
+    }
+
+    /// The record of mesh `m`, whose patches turn the positive way (`positive`) or the other way
+    /// where `to_art` takes them, or `None` when the reader would read it otherwise.
+    fn mesh_record(&self, m: &GradientMesh, positive: bool, to_art: Affine) -> Option<String> {
+        #[cfg(test)]
+        MESH_RECORDS.with(|c| c.set(c.get() + 1));
         let reversed;
-        let m = match turns(m, to_art)? {
+        let m = match positive {
             true => m,
             false => {
                 reversed = columns_reversed(m);
@@ -93,9 +168,10 @@ impl Writer<'_> {
         };
         let (rows, cols) = (m.rows as usize, m.cols as usize);
         let at = |r: usize, c: usize| m.points.get(r * (cols + 1) + c);
-        // Version 2: each corner has an opacity.
-        let mut s = String::from("/Mesh X!\n%_2 /Version X#\n%_/Cartesian /Type X#\n");
-        let _ = writeln!(s, "%_[{rows} {cols}] /Size X#\n%_/Data X#");
+        // Version 2: each corner has an opacity. Version 14 data has version 1, without them.
+        let version = if self.v14 { 1 } else { 2 };
+        let mut s = String::from("/Mesh X!\n");
+        let _ = writeln!(s, "%_{version} /Version X#\n%_/Cartesian /Type X#\n%_[{rows} {cols}] /Size X#\n%_/Data X#");
         let mut space = None;
         for r in 0..rows {
             for c in 0..cols {
@@ -105,41 +181,142 @@ impl Writer<'_> {
                 for (p, next, prev) in
                     [(at(r, c)?, H_DOWN, H_RIGHT), (at(r + 1, c)?, H_RIGHT, H_UP), (at(r + 1, c + 1)?, H_UP, H_LEFT), (at(r, c + 1)?, H_LEFT, H_DOWN)]
                 {
-                    corner(&mut s, &mut space, to_art, p, next, prev)?;
+                    corner(&mut s, &mut space, to_art, p, (next, prev), !self.v14)?;
                 }
                 s.push_str("%_/E X#\n");
             }
         }
         s.push_str("/End X!\n");
         let read = mesh_reads(s.as_bytes(), to_art.inverse())?;
-        same_mesh(&read, m, SETTLE_POINT * to_art.inverse().determinant().abs().sqrt().max(1.0)).then_some(s)
+        let tol = SETTLE_POINT * to_art.inverse().determinant().abs().sqrt().max(1.0);
+        (same_mesh(&read, m, tol) && same_between(&read, m)).then_some(s)
     }
 
-    /// Mesh `n` written as `record`: its transparency before it (`xy`), the record, and the block
-    /// its name and opacity mask go before ([`Self::node`]). The mesh is one object
-    /// ([`Self::take_objects`]); nothing is written when there is no room for it.
-    pub(super) fn write_mesh(&mut self, record: &str, xy: Xy) {
-        if !self.take_objects(1) {
-            return;
+    /// Mesh `id` written as `art` ([`Self::mesh_art`]): its transparency before it (`xy`), its
+    /// record, and the block its name and opacity mask go before ([`Self::node`]). Where the art is
+    /// cut to a region, the mesh is in a clipping group (`q`) of the part of it the mesh reaches
+    /// ([`region_over`]), which is returned: it is ended ([`Self::end_mesh_cut`]) after the mesh's
+    /// dictionary, which is written uncut. The group is shown and unlocked, and the mesh in it has
+    /// its own state, so a hidden mesh that is shown again shows. A mesh the document holds is one
+    /// object the first time it is written, besides the group's ([`Self::take_objects`]), and one the
+    /// first time it is in the drawn look written beside an object with an art style. Each other copy
+    /// of it (in a symbol instance written as its art, a live object's art, or the copies a
+    /// Transform effect makes) counts as its patches, so the data of the copies stays bounded. So
+    /// does a mesh that stands for a gradient along or across a stroke in distorted art. Nothing is
+    /// written when there is no room, or when the mesh reaches none of the region, which hides it.
+    pub(super) fn write_mesh(&mut self, id: NodeId, art: Option<MeshArt>, xy: Xy) -> Option<MeshCut> {
+        let MeshArt { region, objects, first, record } = art?;
+        if region.as_ref().is_some_and(|r| r.subpaths.is_empty()) || !self.take_objects(objects) {
+            return None;
         }
+        // Built whenever there is room ([`Self::mesh_art`]).
+        let record = record?;
+        let place = self.mesh_place();
+        if first && let Some(left) = self.own_meshes.get_mut(&id).and_then(|l| l.get_mut(place)) {
+            *left = left.saturating_sub(1);
+            self.mesh_order.push((id, place));
+        }
+        let cut = region.map(|region| {
+            let (locked, hidden) = self.state.unwrap_or_default();
+            self.state(false, false);
+            let at_q = self.state;
+            self.line("q");
+            self.state(locked, hidden);
+            MeshCut { region, clip: self.clip.take(), at_q }
+        });
         self.set_object_xy(xy.object());
-        self.body.push_str(record);
+        self.body.push_str(&record);
         self.block_start = self.body.len();
         self.line("0 0 Xd\n6 () XW");
         self.block_end = self.body.len();
+        cut
+    }
+
+    /// End the clipping group of the mesh just written ([`Self::write_mesh`]), when it is in one: the
+    /// region it is cut to, opaque, as its clipping path. The art after it is cut again.
+    pub(super) fn end_mesh_cut(&mut self, cut: Option<MeshCut>) {
+        let Some(MeshCut { region, clip, at_q }) = cut else { return };
+        self.state(false, false);
+        self.set_object_xy(Xy::OPAQUE);
+        self.end_cut(&region, at_q);
+        self.block_end = usize::MAX;
+        self.clip = clip;
     }
 }
 
-/// Which way every patch of `m` turns where `to_art` takes it, at each of its four corners, from
-/// its top left point to the one below it, then right and up, y up: `Some(true)` when all turn
-/// anticlockwise, `Some(false)` when all turn clockwise, and `None` when they differ (a patch
-/// folded across itself, or patches folded over each other) or a corner has no angle. Each corner
-/// is measured twice: along the straight lines to the next corners, and along its handles (towards
-/// the next corners where a handle is zero), where the patch's edges leave it.
+/// How many meshes `doc` holds on its layers and in its symbols' art, their opacity masks' art
+/// included, by id, in each place one is written ([`Writer::mesh_place`]).
+pub(in crate::ai_editing) fn own_meshes(doc: &Document) -> HashMap<NodeId, [usize; 4]> {
+    let mut own = HashMap::new();
+    let roots = doc.layers.iter().map(|n| (n, 0)).chain(doc.symbols.iter().map(|s| (&s.art, 2)));
+    for (n, place) in roots {
+        walk_with_masks(n, &mut |n| {
+            if matches!(n.kind, NodeKind::Mesh(_)) {
+                own.entry(n.id).or_insert([0; 4]).iter_mut().skip(place).take(2).for_each(|left| *left += 1);
+            }
+        });
+    }
+    own
+}
+
+/// A mesh to be written as a mesh ([`Writer::mesh_art`]).
+pub(super) struct MeshArt {
+    /// The part of the region the art is cut to that the mesh reaches.
+    region: Option<PathData>,
+    /// How many objects it counts as, its clipping group's included.
+    objects: usize,
+    /// The document's own mesh, written for the first time.
+    first: bool,
+    /// Its record: `None` when there is no room for it, or when it reaches none of its region.
+    record: Option<String>,
+}
+
+/// The clipping group a mesh is written in: the region that clips it, the region the art around it
+/// is cut to ([`Writer::clip`]), and the locked and hidden state the group's `Q` sets back.
+pub(super) struct MeshCut {
+    region: PathData,
+    clip: Option<PathData>,
+    at_q: Option<(bool, bool)>,
+}
+
+/// The subpaths of `region` whose boxes (of their points and handles) meet the box `m` can paint in.
+/// A subpath encloses only points in its box, so the mesh shows the same cut to these alone; without
+/// any, it doesn't show. A patch is the sum of its two pairs of sides less its corners, each in the
+/// box of the mesh's points and handles, so it stays within that box's size of it on every side.
+/// Subpaths of more than [`MAX_WHOLE_REGION`] anchors in all are cut to that box, and kept whole
+/// where they can't be.
+fn region_over(region: &PathData, m: &GradientMesh) -> PathData {
+    let Some(b) = m.bounds() else { return PathData::new(vec![]) };
+    let reach = b.inflate(b.width(), b.height());
+    let meets = |sp: &SubPath| {
+        let points = sp.anchors.iter().flat_map(|a| [a.p, a.h_in, a.h_out]);
+        points
+            .map(|p| Rect::from_points(p, p))
+            .reduce(|a, b| a.union(b))
+            .is_some_and(|s| s.x0 <= reach.x1 && s.x1 >= reach.x0 && s.y0 <= reach.y1 && s.y1 >= reach.y0)
+    };
+    let near = PathData::new(region.subpaths.iter().filter(|sp| meets(sp)).cloned().collect());
+    if near.subpaths.iter().map(|sp| sp.anchors.len()).sum::<usize>() <= MAX_WHOLE_REGION {
+        return near;
+    }
+    let reach = craft_geom::shapes::rectangle(reach);
+    craft_pathops::try_boolean(&near, FillRule::NonZero, &reach, FillRule::NonZero, BoolOp::Intersect, craft_pathops::DEFAULT_PRECISION)
+        .unwrap_or(near)
+}
+
+/// Whether `m` can be written as it is where `to_art` takes it (`Some(true)`) or with its columns
+/// in reverse order (`Some(false)`), by which way each patch turns at each of its four corners, from
+/// its top left point to the one below it, then right and up, y up. As it is, when at least as many
+/// turn anticlockwise as clockwise (both in a mesh with a patch folded across itself, or patches
+/// folded over each other); reversed, when they turn clockwise only. `None` when most, but not all,
+/// turn clockwise, or no corner has an angle. Each corner is measured twice: along the straight lines
+/// to the next corners, and along its handles (towards the next corners where a handle is zero),
+/// where the patch's edges leave it. A corner with no angle, as in a patch of no width, counts for
+/// neither way.
 fn turns(m: &GradientMesh, to_art: Affine) -> Option<bool> {
     let (rows, cols) = (m.rows as usize, m.cols as usize);
     let at = |r: usize, c: usize| m.points.get(r * (cols + 1) + c);
-    let mut way = None;
+    let (mut positive, mut negative) = (0usize, 0usize);
     for r in 0..rows {
         for c in 0..cols {
             // Each corner with the slots of its handles towards the next corner and the one before it.
@@ -153,19 +330,17 @@ fn turns(m: &GradientMesh, to_art: Affine) -> Option<bool> {
                     Some(if h == Vec2::ZERO { line(to) } else { to_art * (here.p + h) - to_art * here.p })
                 };
                 for cross in [line(after).cross(line(before)), along(next, after)?.cross(along(prev, before)?)] {
-                    let positive = match cross {
-                        x if x > 0.0 => true,
-                        x if x < 0.0 => false,
-                        _ => return None,
-                    };
-                    if *way.get_or_insert(positive) != positive {
-                        return None;
-                    }
+                    positive += usize::from(cross > 0.0);
+                    negative += usize::from(cross < 0.0);
                 }
             }
         }
     }
-    way
+    match (positive, negative) {
+        (0, 0) => None,
+        (0, _) => Some(false),
+        _ => (positive >= negative).then_some(true),
+    }
 }
 
 /// `m` with its columns in reverse order: each row's points from the last to the first, each
@@ -187,16 +362,16 @@ fn columns_reversed(m: &GradientMesh) -> GradientMesh {
 }
 
 /// A corner `p` of a patch: its color space when it changes (in `space`), then `[color… opacity x y
-/// nx ny 1 px py 1] /N X#` with its handles `next` and `prev`, `to_art` taking the document to the
-/// space the corners are written in.
-fn corner(s: &mut String, space: &mut Option<Space>, to_art: Affine, p: &MeshPoint, next: usize, prev: usize) -> Option<()> {
+/// nx ny 1 px py 1] /N X#` (the opacity only `with_opacity`) with its handles `next` and `prev`,
+/// `to_art` taking the document to the space the corners are written in.
+fn corner(s: &mut String, space: &mut Option<Space>, to_art: Affine, p: &MeshPoint, (next, prev): (usize, usize), with_opacity: bool) -> Option<()> {
     let (sp, values): (Space, Vec<f32>) = match p.color {
         // The format's gray is lightness.
         Color::Gray { k } => (Space::Gray, vec![1.0 - unit(k)]),
-        Color::Rgb { r, g, b } => (Space::Rgb, vec![unit(r), unit(g), unit(b)]),
+        // The reader reads no Lab mesh colors: a Lab color is written in the working RGB space, as a
+        // Lab fill is.
+        color @ (Color::Rgb { .. } | Color::Lab { .. }) => (Space::Rgb, ai_ops::rgb_values(color).to_vec()),
         Color::Cmyk { c, m, y, k } => (Space::Cmyk, vec![unit(c), unit(m), unit(y), unit(k)]),
-        // The reader reads no Lab mesh colors.
-        Color::Lab { .. } => return None,
     };
     if *space != Some(sp) {
         let _ = writeln!(s, "%_{} /CS X#", sp.name());
@@ -209,12 +384,15 @@ fn corner(s: &mut String, space: &mut Option<Space>, to_art: Affine, p: &MeshPoi
         ps::push_num(s, f64::from(v));
         s.push(' ');
     }
-    ps::push_num(s, f64::from(unit(p.opacity)));
-    for v in [at.x, at.y, n.x, n.y] {
+    if with_opacity {
+        ps::push_num(s, f64::from(unit(p.opacity)));
         s.push(' ');
-        ps::push_num(s, v);
     }
-    s.push_str(" 1");
+    for v in [at.x, at.y, n.x, n.y] {
+        ps::push_num(s, v);
+        s.push(' ');
+    }
+    s.push('1');
     for v in [b.x, b.y] {
         s.push(' ');
         ps::push_num(s, v);
@@ -225,8 +403,7 @@ fn corner(s: &mut String, space: &mut Option<Space>, to_art: Affine, p: &MeshPoi
 
 /// Whether `read` is `m` as written: the same grid, each point within `tol` of its place, each
 /// handle that points into the grid within `tol` (the reader gives the others none, and they draw
-/// nothing), each color in the same model and within [`SETTLE_COLOR`] a channel, and each opacity
-/// within it.
+/// nothing), each color as written ([`same_color`]), and each opacity within [`SETTLE_COLOR`].
 fn same_mesh(read: &GradientMesh, m: &GradientMesh, tol: f64) -> bool {
     if (read.rows, read.cols) != (m.rows, m.cols) || read.points.len() != m.points.len() {
         return false;
@@ -243,14 +420,79 @@ fn same_mesh(read: &GradientMesh, m: &GradientMesh, tol: f64) -> bool {
     })
 }
 
-/// Whether `a` is `b` as written: the same model, each channel within [`SETTLE_COLOR`] of `b`'s
-/// clamped to 0 to 1.
-fn same_color(a: &Color, b: &Color) -> bool {
+/// Whether `read`, whose points are `m`'s as written ([`same_mesh`]), shows the colors of `m`'s
+/// patches with both a swatch-linked point and a Lab point between their points, within
+/// [`SETTLE_SHOWN`] a channel at every eighth of the way along and across each patch. Points linked
+/// to one swatch, and white ones beside them, mix in the swatch's color model, and as written they
+/// mix in RGB: a dark, saturated Lab swatch beside a light tint of it mixes to other colors there.
+fn same_between(read: &GradientMesh, m: &GradientMesh) -> bool {
+    let (rows, cols) = (m.rows as usize, m.cols as usize);
+    let at = |r: usize, c: usize| m.points.get(r * (cols + 1) + c);
+    (0..rows).all(|r| {
+        (0..cols).all(|c| {
+            let corners = [at(r, c), at(r, c + 1), at(r + 1, c), at(r + 1, c + 1)];
+            let any = |is: fn(&MeshPoint) -> bool| corners.iter().any(|p| p.is_some_and(is));
+            let one_color = corners.windows(2).all(|w| w[0].map(|p| p.color) == w[1].map(|p| p.color));
+            if one_color || !any(|p| p.swatch.is_some()) || !any(|p| matches!(p.color, Color::Lab { .. })) {
+                return true;
+            }
+            (0..81u8).all(|i| {
+                let (u, v) = (f64::from(i % 9) / 8.0, f64::from(i / 9) / 8.0);
+                let (shown, want) = (read.color_at(r, c, u, v).0.to_rgb(), m.color_at(r, c, u, v).0.to_rgb());
+                shown.iter().zip(want).all(|(a, b)| (a - b).abs() <= SETTLE_SHOWN)
+            })
+        })
+    })
+}
+
+/// Whether `a` is `color` as written: the same model (RGB for a Lab color), each channel within
+/// [`SETTLE_COLOR`] of `color`'s clamped to 0 to 1.
+fn same_color(a: &Color, color: &Color) -> bool {
     let close = |x: &[f32], y: &[f32]| x.iter().zip(y).all(|(x, y)| (x - unit(*y)).abs() <= SETTLE_COLOR);
-    match (a, b) {
+    match (a, color) {
         (Color::Gray { k }, Color::Gray { k: k2 }) => close(&[*k], &[*k2]),
-        (Color::Rgb { r, g, b }, Color::Rgb { r: r2, g: g2, b: b2 }) => close(&[*r, *g, *b], &[*r2, *g2, *b2]),
+        (Color::Rgb { r, g, b }, Color::Rgb { .. } | Color::Lab { .. }) => close(&[*r, *g, *b], &ai_ops::rgb_values(*color)),
         (Color::Cmyk { c, m, y, k }, Color::Cmyk { c: c2, m: m2, y: y2, k: k2 }) => close(&[*c, *m, *y, *k], &[*c2, *m2, *y2, *k2]),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A mesh's clipping group holds the subpaths of its region that the mesh may paint in: the box
+    /// around it and one in it, not the ones farther from the mesh than it is wide or high.
+    #[test]
+    fn a_mesh_is_cut_to_the_parts_of_its_region_it_reaches() {
+        let square = |x: f64, y: f64, side: f64| craft_geom::shapes::rectangle(Rect::new(x, y, x + side, y + side)).subpaths;
+        let points = (0..4)
+            .map(|i| MeshPoint::new(Point::new(f64::from(i % 2) * 20.0, f64::from(i / 2) * 30.0), Color::BLACK, 1.0, [Vec2::ZERO; 4]))
+            .collect();
+        let mesh = GradientMesh { rows: 1, cols: 1, points };
+        let (around, inside) = (square(-100.0, -100.0, 300.0), square(5.0, 5.0, 5.0));
+        let far = [square(45.0, 0.0, 10.0), square(0.0, 65.0, 10.0), square(-35.0, 0.0, 10.0), square(0.0, -45.0, 10.0)];
+        let near = [around, inside].concat();
+        let region = PathData::new([far.concat(), near.clone()].concat());
+        assert_eq!(region_over(&region, &mesh), PathData::new(near));
+        assert_eq!(region_over(&PathData::new(far.concat()), &mesh), PathData::new(vec![]));
+    }
+
+    /// A region of more anchors than [`MAX_WHOLE_REGION`] is cut to the box a mesh can paint in: a
+    /// saw 4,000 wide with a tooth every 2 keeps the part of it over a mesh 20 wide.
+    #[test]
+    fn a_detailed_region_is_cut_to_where_its_mesh_paints() {
+        let teeth = (0..=4000).map(|x| Point::new(f64::from(x), if x % 2 == 0 { 0.0 } else { 5.0 }));
+        let saw: Vec<Point> = teeth.chain([Point::new(4000.0, 200.0), Point::new(0.0, 200.0)]).collect();
+        let region = PathData::new(vec![SubPath::polyline(&saw, true)]);
+        let points = (0..4)
+            .map(|i| MeshPoint::new(Point::new(f64::from(i % 2) * 20.0 + 1000.0, f64::from(i / 2) * 30.0), Color::BLACK, 1.0, [Vec2::ZERO; 4]))
+            .collect();
+        let cut = region_over(&region, &GradientMesh { rows: 1, cols: 1, points });
+        let anchors: usize = cut.subpaths.iter().map(|sp| sp.anchors.len()).sum();
+        assert!((60..=100).contains(&anchors), "{anchors} anchors");
+        let b = cut.bounds().unwrap();
+        // The mesh's box and its size again on every side.
+        assert!((b.x0 - 980.0).abs() < 0.1 && (b.x1 - 1040.0).abs() < 0.1 && b.y0.abs() < 0.1 && (b.y1 - 60.0).abs() < 0.1, "{b:?}");
     }
 }

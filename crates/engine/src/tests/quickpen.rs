@@ -1,9 +1,9 @@
 //! The Quick Pen tool driven through the session, and `path.quickPen`.
 
-use craft_geom::{PathData, Point, SubPath};
+use craft_geom::{ParamCurve, PathData, Point, SubPath};
 use serde_json::{Value, json};
-use vectorcraft_doc::{NodeId, NodeKind};
-use vectorcraft_tools::{Mods, Overlay, PointerEvent, PointerKind, ToolKey};
+use vectorcraft_doc::{Node, NodeId, NodeKind};
+use vectorcraft_tools::{Cursor, Mods, Overlay, PointerEvent, PointerKind, ToolKey};
 
 use crate::tooling::ViewInfo;
 use crate::*;
@@ -578,13 +578,357 @@ fn a_click_on_an_open_end_continues_the_path() {
     assert_eq!(ends, [pt(200.0, 100.0), pt(100.0, 100.0), pt(100.0, 200.0)]);
 }
 
+/// A path made of the path data `d`, with nothing selected.
+fn unselected_path(s: &mut Session, d: &str) -> NodeId {
+    let r = s.execute("path.create", &json!({"d": d})).unwrap();
+    s.execute("select.set", &json!({"ids": []})).unwrap();
+    NodeId(r["id"].as_u64().unwrap())
+}
+
+/// While a path is being drawn, a click on either end of another open path draws the piece the
+/// action asks for up to that end and joins the two in one undo step. The piece keeps its shape, the
+/// anchor where they meet keeps the other path's handle, and the next click starts a new path.
+#[test]
+fn a_click_on_an_end_of_another_path_joins_the_two() {
+    use vectorcraft_tools::quickpen::{DEFAULT_TURN, Piece, Stroke, build};
+    let (first, last) = (pt(300.0, 200.0), pt(400.0, 200.0));
+    for stroke in Stroke::ALL {
+        for (click_x, end, own_handle, far) in [(301.0, first, pt(330.0, 150.0), last), (399.0, last, pt(370.0, 150.0), first)] {
+            let mut s = session();
+            unselected_path(&mut s, "M300 200 C330 150 370 150 400 200");
+            quick_pen(&mut s);
+            click(&mut s, 100.0, 100.0);
+            click(&mut s, 200.0, 100.0);
+            s.set_tool_option_cmd(&json!({"tool": "quickPen", "key": "action", "value": stroke.name()})).unwrap();
+            let drawn = s.doc().unwrap().selection.objects[0];
+            let (before, undo) = (stored_path(&s, drawn), undo_steps(&s));
+            click(&mut s, click_x, 200.0);
+            assert_eq!(undo_steps(&s), undo + 1, "{stroke:?} to {end:?}");
+            assert_eq!(s.doc().unwrap().selection.objects.as_slice(), [drawn]);
+            let sp = only_path(&s);
+            let piece = build(&before, &[Piece { to: end, stroke, turn: DEFAULT_TURN, flip: false }], false);
+            assert_eq!(sp.anchors.len(), piece.anchors.len() + 1, "one anchor where they meet");
+            assert!(piece.anchors.iter().zip(sp.anchors.iter()).all(|(a, b)| (a.p, a.h_in) == (b.p, b.h_in)), "{stroke:?}: {sp:?}");
+            let meet = sp.anchors.get(piece.anchors.len() - 1).unwrap();
+            assert_eq!((meet.p, meet.h_out), (end, own_handle));
+            assert_eq!(sp.anchors.last().unwrap().p, far);
+            assert!(!sp.closed);
+
+            click(&mut s, 600.0, 500.0);
+            assert_eq!(paths(&s).len(), 2, "the drawing ended");
+            s.execute("edit.undo", &json!({})).unwrap();
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!((paths(&s).len(), stored_path(&s, drawn)), (2, before), "the piece and the join are one step");
+        }
+    }
+}
+
+/// A press on an end of another path, or on the first point of the path being drawn, that drags adds a
+/// piece to where it is let go: nothing joins or closes, one undo step takes the piece back, and the
+/// drawing goes on. A release past the drag distance without a drag event before it does the same.
+#[test]
+fn a_drag_from_an_end_adds_a_piece_instead_of_joining() {
+    let to = pt(330.0, 300.0);
+    for at in [pt(300.0, 200.0), pt(100.0, 100.0)] {
+        for drags in [true, false] {
+            let mut s = session();
+            let other = unselected_path(&mut s, "M300 200 L400 200");
+            quick_pen(&mut s);
+            for (x, y) in [(100.0, 100.0), (200.0, 100.0), (200.0, 160.0)] {
+                click(&mut s, x, y);
+            }
+            let drawn = s.doc().unwrap().selection.objects[0];
+            let (before, untouched, undo) = (stored_path(&s, drawn), stored_path(&s, other), undo_steps(&s));
+            if drags {
+                press(&mut s, &[(at.x, at.y), (at.x + 10.0, at.y + 10.0), (to.x, to.y)]);
+            } else {
+                s.pointer(&PointerEvent::new(PointerKind::Down, at.x, at.y), view()).unwrap();
+                s.pointer(&PointerEvent::new(PointerKind::Up, to.x, to.y), view()).unwrap();
+            }
+            let sp = stored_path(&s, drawn);
+            assert_eq!((sp.closed, sp.anchors.len()), (false, before.anchors.len() + 1), "from {at:?}, drag events: {drags}");
+            assert_eq!(sp.anchors.last().unwrap().p, to);
+            assert_eq!(stored_path(&s, other), untouched);
+            assert_eq!(undo_steps(&s), undo + 1);
+            click(&mut s, 500.0, 400.0);
+            assert_eq!(stored_path(&s, drawn).anchors.last().unwrap().p, pt(500.0, 400.0), "the drawing goes on");
+            s.execute("edit.undo", &json!({})).unwrap();
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(stored_path(&s, drawn), before);
+        }
+    }
+}
+
+/// A press on a path end that slips past the drag distance, but not off the end, is still a click
+/// there: it joins or closes, with Smart Guides on or off.
+#[test]
+fn a_slip_on_an_end_still_joins_or_closes() {
+    for (at, left) in [(pt(300.0, 200.0), 1), (pt(100.0, 100.0), 2)] {
+        for smart_guides in [false, true] {
+            let v = ViewInfo { smart_guides, ..view() };
+            let mut s = session();
+            unselected_path(&mut s, "M300 200 L400 200");
+            quick_pen(&mut s);
+            for (x, y) in [(100.0, 100.0), (200.0, 100.0), (200.0, 160.0)] {
+                click(&mut s, x, y);
+            }
+            let undo = undo_steps(&s);
+            press_in(&mut s, &[(at.x, at.y), (at.x + 4.0, at.y)], v);
+            let drawn = s.doc().unwrap().selection.objects[0];
+            assert_eq!((paths(&s).len(), stored_path(&s, drawn).closed), (left, left == 2), "at {at:?}, Smart Guides {smart_guides}");
+            assert_eq!(undo_steps(&s), undo + 1);
+        }
+    }
+}
+
+/// While the button is down on a path end, nothing has changed yet, and the cursor and the preview go
+/// on showing the join or the close. Escape then ends the drawing without it.
+#[test]
+fn a_press_on_an_end_waits_for_its_release() {
+    for (at, cursor) in [(pt(300.0, 200.0), Cursor::PenJoin), (pt(100.0, 100.0), Cursor::PenClose)] {
+        let mut s = session();
+        unselected_path(&mut s, "M300 200 L400 200");
+        quick_pen(&mut s);
+        for (x, y) in [(100.0, 100.0), (200.0, 100.0), (200.0, 160.0)] {
+            click(&mut s, x, y);
+        }
+        let (before, undo) = (paths(&s), undo_steps(&s));
+        s.pointer(&PointerEvent::new(PointerKind::Down, at.x + 1.0, at.y), view()).unwrap();
+        assert_eq!((paths(&s), undo_steps(&s)), (before.clone(), undo), "{cursor:?}");
+        assert_eq!(s.cursor(pt(at.x + 1.0, at.y), Mods::default(), view()), cursor);
+        let ends_there = |o: &Overlay| matches!(o, Overlay::Path { path, .. } if path.segments().last().map(|seg| seg.eval(1.0)) == Some(at));
+        assert!(s.overlays(view()).iter().any(ends_there), "the preview ends on {at:?}");
+        key(&mut s, ToolKey::Escape);
+        s.pointer(&PointerEvent::new(PointerKind::Up, at.x + 1.0, at.y), view()).unwrap();
+        assert_eq!((paths(&s), undo_steps(&s)), (before, undo), "{cursor:?}");
+    }
+}
+
+/// The fill of the path being drawn can cover the other path's end: a click there still joins the
+/// two, with the Quick Pen and with the Pen.
+#[test]
+fn a_path_whose_fill_covers_another_paths_end_joins_it() {
+    for tool in ["quickPen", "pen"] {
+        let mut s = session();
+        unselected_path(&mut s, "M150 150 L400 300");
+        s.paint.fill = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+        s.select_tool(tool, view()).unwrap();
+        for (x, y) in [(100.0, 100.0), (300.0, 100.0), (100.0, 300.0), (150.0, 150.0)] {
+            click(&mut s, x, y);
+        }
+        let all = paths(&s);
+        assert_eq!(all.len(), 1, "{tool}");
+        let points: Vec<Point> = all[0].1.subpaths[0].anchors.iter().map(|a| a.p).collect();
+        assert_eq!(points, [pt(100.0, 100.0), pt(300.0, 100.0), pt(100.0, 300.0), pt(150.0, 150.0), pt(400.0, 300.0)], "{tool}");
+    }
+}
+
+/// The other end can be on another open subpath of the path being drawn.
+#[test]
+fn a_click_on_another_subpath_of_the_path_joins_it() {
+    let mut s = session();
+    let id = unselected_path(&mut s, "M100 100 L200 100 M300 200 L300 300");
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    quick_pen(&mut s);
+    click(&mut s, 200.0, 100.0);
+    let undo = undo_steps(&s);
+    click(&mut s, 300.0, 300.0);
+    let all = paths(&s);
+    assert_eq!((all.len(), all[0].1.subpaths.len()), (1, 1));
+    let points: Vec<Point> = only_path(&s).anchors.iter().map(|a| a.p).collect();
+    assert_eq!(points, [pt(100.0, 100.0), pt(200.0, 100.0), pt(300.0, 300.0), pt(300.0, 200.0)]);
+    assert_eq!(undo_steps(&s), undo + 1);
+}
+
+/// A locked or hidden path is not joined: the click adds a point where it is, and drawing goes on.
+/// The click is near enough to the path's end to join it, but too far for Snap to Point.
+#[test]
+fn a_locked_or_hidden_path_is_not_joined() {
+    for command in ["object.lock", "object.hide"] {
+        let mut s = session();
+        let other = unselected_path(&mut s, "M300 200 L400 200");
+        s.execute(command, &json!({"ids": [other.0]})).unwrap();
+        quick_pen(&mut s);
+        click(&mut s, 100.0, 100.0);
+        assert_eq!(s.cursor(pt(303.0, 200.0), Mods::default(), view()), Cursor::PenDrawing, "{command}");
+        click(&mut s, 303.0, 200.0);
+        let drawn = s.doc().unwrap().selection.objects[0];
+        assert_eq!(stored_path(&s, drawn).anchors.last().unwrap().p, pt(303.0, 200.0), "{command}");
+        assert_eq!(paths(&s).len(), 2, "{command}");
+        assert!(s.tool_ends_on_escape(view()), "still drawing, {command}");
+    }
+}
+
+/// Over an end of another open path the cursor shows the join and the preview ends on that end; over
+/// the first point of the path being drawn it shows the close. A held piece shows neither.
+#[test]
+fn hovering_an_end_shows_what_the_click_joins() {
+    let mut s = session();
+    unselected_path(&mut s, "M300 200 L400 200");
+    quick_pen(&mut s);
+    click(&mut s, 100.0, 100.0);
+    click(&mut s, 200.0, 100.0);
+    let preview_end = |s: &mut Session, x: f64, y: f64| {
+        s.pointer(&PointerEvent::new(PointerKind::Move, x, y), view()).unwrap();
+        let shown = s.overlays(view());
+        shown.iter().find_map(|o| match o {
+            Overlay::Path { path, .. } => path.segments().last().map(|seg| seg.eval(1.0)),
+            _ => None,
+        })
+    };
+    assert_eq!(preview_end(&mut s, 302.0, 200.0), Some(pt(300.0, 200.0)));
+    assert_eq!(s.cursor(pt(302.0, 200.0), Mods::default(), view()), Cursor::PenJoin);
+    assert_eq!(preview_end(&mut s, 102.0, 101.0), Some(pt(100.0, 100.0)));
+    assert_eq!(s.cursor(pt(102.0, 101.0), Mods::default(), view()), Cursor::PenClose);
+    assert_eq!(preview_end(&mut s, 350.0, 200.0), Some(pt(350.0, 200.0)), "the middle of the other path");
+    assert_eq!(s.cursor(pt(350.0, 200.0), Mods::default(), view()), Cursor::PenDrawing);
+    s.pointer(&PointerEvent::new(PointerKind::Down, 250.0, 300.0), view()).unwrap();
+    assert_eq!(s.cursor(pt(302.0, 200.0), Mods::default(), view()), Cursor::PenDrawing, "held");
+}
+
+/// `path.quickPen` with `connect` joins the path after its pieces, with a straight segment where
+/// they end elsewhere, in one undo step. Bad params are refused and change nothing.
+#[test]
+fn path_quick_pen_connects_to_another_path() {
+    let mut s = session();
+    let a = unselected_path(&mut s, "M100 100 L200 100").0;
+    let b = unselected_path(&mut s, "M300 200 L400 200").0;
+    let closed = unselected_path(&mut s, "M500 400 L600 400 L600 500 Z").0;
+    let locked = unselected_path(&mut s, "M500 100 L600 100").0;
+    s.execute("object.lock", &json!({"ids": [locked]})).unwrap();
+    let (before, undo) = (paths(&s), undo_steps(&s));
+    let to_b = json!({"id": b, "end": "start"});
+    for bad in [
+        json!({"start": [0, 0], "connect": to_b}),
+        json!({"id": a, "closed": true, "connect": to_b}),
+        json!({"id": a, "connect": true}),
+        json!({"id": a, "connect": {"end": "start"}}),
+        json!({"id": a, "connect": {"id": b}}),
+        json!({"id": a, "connect": {"id": b, "end": "middle"}}),
+        json!({"id": a, "connect": {"id": b, "subpath": 1, "end": "start"}}),
+        json!({"id": a, "connect": {"id": b, "subpath": -1, "end": "start"}}),
+        json!({"id": a, "connect": {"id": a, "end": "start"}}),
+        json!({"id": a, "connect": {"id": closed, "end": "start"}}),
+        json!({"id": a, "connect": {"id": locked, "end": "start"}}),
+        json!({"id": a, "connect": {"id": 999_999, "end": "start"}}),
+    ] {
+        assert!(s.execute("path.quickPen", &bad).is_err(), "{bad}");
+        assert_eq!((paths(&s), undo_steps(&s)), (before.clone(), undo), "{bad}");
+    }
+    let r = s.execute("path.quickPen", &json!({"id": a, "pieces": [[200, 150]], "connect": {"id": b, "end": "end"}})).unwrap();
+    assert_eq!(r["id"], json!(a));
+    let points: Vec<Point> = stored_path(&s, NodeId(a)).anchors.iter().map(|a| a.p).collect();
+    assert_eq!(points, [pt(100.0, 100.0), pt(200.0, 100.0), pt(200.0, 150.0), pt(400.0, 200.0), pt(300.0, 200.0)]);
+    assert!(s.doc().unwrap().doc.node(NodeId(b)).is_none(), "nothing of it is left");
+    assert_eq!(undo_steps(&s), undo + 1);
+}
+
+/// Where the pieces do not reach the other end, or the first point of a path being closed, the segment
+/// between them is straight, whatever handles the two points had. Their handles on the other side stay.
+#[test]
+fn path_quick_pen_joins_and_closes_with_a_straight_segment() {
+    let mut s = session();
+    let a = unselected_path(&mut s, "M100 100 C100 50 150 150 200 100").0;
+    let b = unselected_path(&mut s, "M300 200 C330 150 370 150 400 200").0;
+    let set_handles = |s: &mut Session, id: u64, first_in: Point, last_out: Point| {
+        s.edit("Handles", |d, _| {
+            let NodeKind::Path { path, .. } = &mut d.node_mut(NodeId(id)).unwrap().kind else { panic!("a path") };
+            path.subpaths[0].anchors.first_mut().unwrap().h_in = first_in;
+            path.subpaths[0].anchors.last_mut().unwrap().h_out = last_out;
+            Ok(())
+        })
+        .unwrap();
+    };
+    set_handles(&mut s, a, pt(80.0, 160.0), pt(250.0, 50.0));
+    set_handles(&mut s, b, pt(270.0, 250.0), pt(430.0, 250.0));
+
+    s.execute("path.quickPen", &json!({"id": a, "closed": true})).unwrap();
+    let closed = stored_path(&s, NodeId(a));
+    let (first, last) = (closed.anchors.first().unwrap(), closed.anchors.last().unwrap());
+    assert_eq!((closed.closed, first.h_in, first.h_out), (true, first.p, pt(100.0, 50.0)));
+    assert_eq!((last.h_in, last.h_out), (pt(150.0, 150.0), last.p));
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    s.execute("path.quickPen", &json!({"id": a, "connect": {"id": b, "end": "start"}})).unwrap();
+    let joined = stored_path(&s, NodeId(a));
+    let handles: Vec<_> = joined.anchors.iter().map(|a| (a.p, a.h_in, a.h_out)).collect();
+    assert_eq!(
+        handles,
+        [
+            (pt(100.0, 100.0), pt(80.0, 160.0), pt(100.0, 50.0)),
+            (pt(200.0, 100.0), pt(150.0, 150.0), pt(200.0, 100.0)),
+            (pt(300.0, 200.0), pt(300.0, 200.0), pt(330.0, 150.0)),
+            (pt(400.0, 200.0), pt(370.0, 150.0), pt(430.0, 250.0)),
+        ]
+    );
+}
+
+/// A guide is not joined, by a click on its end or by `connect`. The click is near enough to the end
+/// to join a path there, but too far for Snap to Point, which takes the ends of guides too.
+#[test]
+fn a_guide_is_not_joined() {
+    let mut s = session();
+    let guide = unselected_path(&mut s, "M300 200 L400 200");
+    s.edit("Guide", |d, _| {
+        let NodeKind::Path { guide, .. } = &mut d.node_mut(guide).unwrap().kind else { panic!("a path") };
+        *guide = true;
+        Ok(())
+    })
+    .unwrap();
+    quick_pen(&mut s);
+    click(&mut s, 100.0, 100.0);
+    click(&mut s, 303.0, 200.0);
+    let drawn = s.doc().unwrap().selection.objects[0];
+    assert_eq!(stored_path(&s, drawn).anchors.last().unwrap().p, pt(303.0, 200.0));
+    let (before, undo) = (paths(&s), undo_steps(&s));
+    let p = json!({"id": drawn.0, "connect": {"id": guide.0, "end": "start"}});
+    assert!(s.execute("path.quickPen", &p).unwrap_err().to_string().contains("is a guide"));
+    assert_eq!((paths(&s), undo_steps(&s)), (before, undo));
+}
+
+/// The clipping path of a group is not joined, by a click on its end or by `connect`, also when it is a
+/// member of a compound clipping path. The join would remove it, and the group would clip to the art in it.
+#[test]
+fn a_clipping_path_is_not_joined() {
+    for compound in [false, true] {
+        let mut s = session();
+        let clip = unselected_path(&mut s, "M300 200 L400 200");
+        let art = unselected_path(&mut s, "M320 180 L380 220");
+        s.edit("Clip", |d, _| {
+            let layer = d.layers[0].id;
+            let mut mask = d.remove(clip)?;
+            if compound {
+                let look = mask.appearance.clone();
+                let mut whole = Node::new(d.alloc_id(), NodeKind::Compound { children: vec![mask], rule: Default::default() });
+                whole.appearance = look;
+                mask = std::sync::Arc::new(whole);
+            }
+            std::sync::Arc::make_mut(&mut mask).set_clipping_path(true);
+            let children = vec![mask, d.remove(art)?];
+            let group = d.alloc_id();
+            d.insert(Some(layer), 0, Node::new(group, NodeKind::Group { children, clip: true }))?;
+            Ok(())
+        })
+        .unwrap();
+        quick_pen(&mut s);
+        click(&mut s, 100.0, 100.0);
+        click(&mut s, 303.0, 200.0);
+        let drawn = s.doc().unwrap().selection.objects[0];
+        assert_eq!(stored_path(&s, drawn).anchors.last().unwrap().p, pt(303.0, 200.0), "compound: {compound}");
+        let (before, undo) = (paths(&s), undo_steps(&s));
+        let p = json!({"id": drawn.0, "connect": {"id": clip.0, "end": "start"}});
+        assert!(s.execute("path.quickPen", &p).unwrap_err().to_string().contains("is a clipping path"));
+        assert_eq!((paths(&s), undo_steps(&s)), (before, undo));
+    }
+}
+
 /// With Smart Guides on, a click near another path's anchor puts the point on that anchor; with
 /// them off, the point stays where the click was.
 #[test]
 fn a_point_snaps_to_a_smart_guide() {
     for (guides, want) in [(true, pt(300.0, 300.0)), (false, pt(302.0, 301.0))] {
         let mut s = session();
-        s.execute("shape.line", &json!({"x1": 300, "y1": 300, "x2": 500, "y2": 450})).unwrap();
+        s.execute("path.create", &json!({"d": "M250 380 L300 300 L500 450"})).unwrap();
         s.execute("select.set", &json!({"ids": []})).unwrap();
         quick_pen(&mut s);
         let v = ViewInfo { smart_guides: guides, ..Default::default() };
@@ -2010,6 +2354,23 @@ fn drawing_goes_on_from_the_shown_end_of_a_turned_key() {
     assert_near(&drawn_points(&s, line), &want);
 }
 
+/// A turned blend key joined to a path outside the blend keeps its points where they are drawn, and
+/// the two meet where the canvas shows the other path's end.
+#[test]
+fn a_turned_key_joins_another_path_where_the_canvas_shows_it() {
+    let mut s = session();
+    let (line, _) = quarter_turned_line(&mut s, true);
+    let other = unselected_path(&mut s, "M270 280 L290 260");
+    s.execute("select.set", &json!({"ids": [line.0]})).unwrap();
+    quick_pen(&mut s);
+    click(&mut s, 250.0, 280.0);
+    let undo = undo_steps(&s);
+    click(&mut s, 270.0, 280.0);
+    assert!(s.doc().unwrap().doc.node(other).is_none(), "joined");
+    assert_near(&drawn_points(&s, line), &[pt(250.0, 220.0), pt(250.0, 280.0), pt(270.0, 280.0), pt(290.0, 260.0)]);
+    assert_eq!(undo_steps(&s), undo + 1);
+}
+
 /// The length handles of a turned blend key stand beyond the ends the canvas shows, and a drag moves
 /// the end with the pointer, with the key selected and while its path is being drawn.
 #[test]
@@ -2069,6 +2430,301 @@ fn c_flips_an_arc_that_took_the_turn_of_its_key_away() {
     assert_near(&stored, &shown);
     key(&mut s, ToolKey::Letter('c'));
     assert_near(&drawn_points(&s, line), &[pt(880.0, 510.0), pt(940.0, 510.0), pt(1400.0, 50.0), pt(940.0, -410.0)]);
+}
+
+/// The pens pass over an end that art above it hides, as the canvas draws that art: each case is
+/// rendered with the object below and without it, and the art hides it where that makes no difference.
+#[test]
+fn art_hides_what_is_below_it_as_the_canvas_draws_it() {
+    use std::sync::Arc;
+    use vectorcraft_color::{BlendMode, Color, Paint};
+    use vectorcraft_doc::hit::{HitOptions, hit_test_hiding_art, still_hides};
+    use vectorcraft_doc::{Appearance, Document, ImageBlob, ImageObject, Knockout, Node, OpacityMask};
+
+    // The hit tests ask the renderer which images decode.
+    let _registers = Session::new();
+    let square = |id| Node::path(id, craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
+    let mut blank = Document::new(100.0, 100.0);
+    let bottom = blank.layers[0].id;
+    let layer = blank.add_layer(Some("Above"));
+    let [below, sheet, element, both, mask] = std::array::from_fn(|_| blank.alloc_id());
+    let red = {
+        let mut n = square(below);
+        n.appearance = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 1.0).into();
+        n
+    };
+    let masked = |mut n: Node, id| {
+        let mut dark = square(id);
+        dark.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 1.0).into();
+        n.extras_mut().mask = Some(Box::new(OpacityMask::new(dark, true)));
+        n
+    };
+    // Off the diagonals, where the box of an image without pixels has its cross.
+    let p = pt(30.0, 50.0);
+    let check = |name: &str, d: &Document, hides: bool| {
+        let shot = |d: &Document| {
+            let opts = vectorcraft_render::RenderOptions { background: Some([255; 4]), dim_templates: true, ..Default::default() };
+            vectorcraft_render::Renderer::new().render(d, 100, 100, craft_geom::Affine::IDENTITY, &opts).pixel(30, 50)
+        };
+        let mut without = d.clone();
+        without.node_mut(below).unwrap().visible = false;
+        assert_eq!(shot(d) == shot(&without), hides, "{name}: the pixels");
+        // After the document was drawn, which finds the images that do not decode.
+        assert_eq!(hit_test_hiding_art(d, below, p, HitOptions::default(), &|id| id == below).is_some(), hides, "{name}: the hit test");
+    };
+
+    // Above the object, on a layer of its own.
+    let above = |art: Node| {
+        let mut d = blank.clone();
+        d.insert(Some(bottom), 0, red.clone()).unwrap();
+        d.insert(Some(layer), 0, art).unwrap();
+        d
+    };
+    check("a filled shape", &above(square(sheet)), true);
+    check("an opacity mask", &above(masked(square(sheet), mask)), false);
+    for (name, bytes, hides) in [
+        ("an image without pixels", None, false),
+        ("an image that does not decode", Some(b"not the pixels of the image over the end".to_vec()), false),
+        ("an image", Some(super::links::png(4, 4, [0, 90, 170])), true),
+    ] {
+        let xf = craft_geom::Affine::scale(25.0);
+        let im = ImageObject { key: "k".into(), width: 4, height: 4, xf, link: None, placement: Default::default(), pixels: None };
+        let mut d = above(Node::new(sheet, NodeKind::Image(Box::new(im))));
+        if let Some(bytes) = bytes {
+            d.images.insert("k".into(), ImageBlob::new("image/png", bytes));
+        }
+        check(name, &d, hides);
+    }
+    for (name, on, hides) in [("a layer with Preview off", false, false), ("a template layer with Preview off", true, true)] {
+        let mut d = above(square(sheet));
+        if let NodeKind::Layer { preview, template, .. } = &mut d.node_mut(layer).unwrap().kind {
+            (*preview, *template) = (false, on);
+        }
+        check(name, &d, hides);
+    }
+
+    // The own fill of a group or a layer paints the shape of a member that alone shows the object.
+    let faded = {
+        let mut gradient = vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default());
+        gradient.gradient.stops.iter_mut().for_each(|s| s.opacity = 0.5);
+        let mut n = square(sheet);
+        n.appearance = Appearance::basic(Paint::Gradient(Box::new(gradient)), Paint::None, 1.0).into();
+        n
+    };
+    check("a gradient that fades", &above(faded.clone()), false);
+    let own_fill = |n: &mut Node, opacity| {
+        let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(Color::BLACK));
+        fill.opacity = opacity;
+        n.appearance.insert_item(0, vectorcraft_doc::AppearanceItem::Fill(fill));
+    };
+    for (opacity, hides) in [(1.0, true), (0.5, false)] {
+        let mut group = Node::group(element, vec![Arc::new(faded.clone())]);
+        own_fill(&mut group, opacity);
+        let d = above(group.clone());
+        check(&format!("a group's own fill at {opacity}"), &d, hides);
+        assert_eq!(still_hides(&d, element, below, p, HitOptions::default()), hides, "asked again about the fill at {opacity}");
+        check(&format!("the same in another group, at {opacity}"), &above(Node::group(both, vec![Arc::new(group)])), hides);
+        let mut d = above(faded.clone());
+        own_fill(d.node_mut(layer).unwrap(), opacity);
+        check(&format!("a layer's own fill at {opacity}"), &d, hides);
+        // Under a second fill that fades and a stroke, which paint the same shapes over it.
+        let mut group = Node::group(element, vec![Arc::new(faded.clone())]);
+        let stroke = vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+        group.appearance.insert_item(0, vectorcraft_doc::AppearanceItem::Stroke(stroke));
+        own_fill(&mut group, 0.5);
+        own_fill(&mut group, opacity);
+        check(&format!("a group's own fill at {opacity} under others"), &above(group), hides);
+        let mut art = Node::group(NodeId(0), vec![Arc::new(faded.clone())]);
+        own_fill(&mut art, opacity);
+        let placed = |art: &Node| {
+            let instance = Node::new(sheet, NodeKind::SymbolInstance { symbol: "Sheet".into(), xf: craft_geom::Affine::IDENTITY });
+            let mut d = above(instance);
+            let art = Arc::new(d.reid(art));
+            d.symbols.push(vectorcraft_doc::Symbol { name: "Sheet".into(), art, dynamic: false });
+            d
+        };
+        check(&format!("the own fill of a group in a symbol, at {opacity}"), &placed(&art), hides);
+        // Two members without a fill, and a geometry effect that moves the group off the point or not.
+        for (by, over) in [(2, true), (60, false)] {
+            let empty = || {
+                let mut n = square(NodeId(0));
+                n.appearance = Appearance::basic(Paint::None, Paint::None, 1.0).into();
+                Arc::new(n)
+            };
+            let mut art = Node::group(NodeId(0), vec![empty(), empty()]);
+            own_fill(&mut art, opacity);
+            let params = json!({"moveH": by});
+            art.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+            check(&format!("the own fill of a group in a symbol moved by {by}, at {opacity}"), &placed(&art), over && hides);
+        }
+        // The same effect on the fill itself, in a clip group whose clipping path has a stroke that an
+        // effect moves: its members and its fill are then tested without the drawn art of the group.
+        for (by, over) in [(2, true), (60, false)] {
+            let shift = |by| vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": by}), visible: true };
+            let mut clip = square(mask);
+            clip.set_clipping_path(true);
+            clip.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).into();
+            clip.appearance.items.iter_mut().filter(|i| !i.is_fill()).for_each(|i| i.effects_mut().push(shift(2)));
+            let mut group = Node::group(element, vec![Arc::new(clip), Arc::new(faded.clone())]);
+            if let NodeKind::Group { clip, .. } = &mut group.kind {
+                *clip = true;
+            }
+            own_fill(&mut group, opacity);
+            group.appearance.items.iter_mut().for_each(|i| i.effects_mut().push(shift(by)));
+            let d = above(group);
+            check(&format!("a clip group's own fill that its effect moves by {by}, at {opacity}"), &d, over && hides);
+            // Asked again elsewhere: inside the clipping path the moved fill covers, past it nothing is drawn.
+            let again = |x| still_hides(&d, element, below, pt(x, 50.0), HitOptions::default());
+            assert_eq!([again(30.0), again(80.0), again(101.0)], [over && hides, hides, false], "asked again, moved by {by}, at {opacity}");
+        }
+    }
+    // The fill of a group that holds the object paints the object's shape too, so it covers no end of it,
+    // and neither does that of a group with a member that is passed over.
+    let mut group = Node::group(element, vec![Arc::new(red.clone()), Arc::new(faded.clone())]);
+    own_fill(&mut group, 1.0);
+    let mut d = blank.clone();
+    d.insert(Some(layer), 0, group).unwrap();
+    assert!(hit_test_hiding_art(&d, below, p, HitOptions::default(), &|id| id == below).is_none(), "the group that holds the object");
+    let mut group = Node::group(element, vec![Arc::new(faded.clone())]);
+    own_fill(&mut group, 1.0);
+    let passed = |id: NodeId| id == below || id == sheet;
+    assert!(hit_test_hiding_art(&above(group), below, p, HitOptions::default(), &passed).is_none(), "a group with a member passed over");
+
+    // In a knockout group with the object: `edit` changes the shape and the group that holds it.
+    let knockout = |edit: &dyn Fn(&mut Node, &mut Node)| {
+        let mut art = square(sheet);
+        let mut held = Node::group(element, vec![]);
+        held.knockout = Knockout::Off;
+        edit(&mut art, &mut held);
+        if let NodeKind::Group { children, .. } = &mut held.kind {
+            children.push(Arc::new(art));
+        }
+        let mut group = Node::group(both, vec![Arc::new(red.clone()), Arc::new(held)]);
+        group.knockout = Knockout::On;
+        let mut d = blank.clone();
+        d.insert(Some(layer), 0, group).unwrap();
+        d
+    };
+    let multiplied = knockout(&|art, _| art.appearance.fill_mut().unwrap().blend = BlendMode::Multiply);
+    check("a fill that multiplies in a knockout group", &multiplied, true);
+    let member = knockout(&|art, held| (art.blend, held.opacity) = (BlendMode::Multiply, 0.5));
+    check("a member that multiplies in a faded element", &member, true);
+    check("a faded member of an element", &knockout(&|art, _| art.opacity = 0.5), false);
+    // The own fill of an element that a geometry effect moves, over two members without a fill. An
+    // opaque fill that its own effect moves off the point does not make up for a faded one.
+    for (opacity, beside, hides) in [(1.0, false, true), (0.5, false, false), (0.5, true, false)] {
+        let moved = knockout(&|art, held| {
+            art.appearance = Appearance::basic(Paint::None, Paint::None, 1.0).into();
+            if let NodeKind::Group { children, .. } = &mut held.kind {
+                children.push(Arc::new(Node { id: mask, ..art.clone() }));
+            }
+            own_fill(held, opacity);
+            let shift = |by| vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": by}), visible: true };
+            if beside {
+                let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(Color::BLACK));
+                fill.effects.push(shift(60));
+                held.appearance.insert_item(0, vectorcraft_doc::AppearanceItem::Fill(fill));
+            }
+            held.appearance.effects.push(shift(2));
+        });
+        check(&format!("an element's own fill with a geometry effect, at {opacity}, beside another: {beside}"), &moved, hides);
+    }
+    let shaped = |defines| {
+        knockout(&|_, held| {
+            *held = masked(held.clone(), mask);
+            held.knockout_shape = defines;
+        })
+    };
+    check("a mask that defines the knockout shape", &shaped(true), false);
+    check("a mask that does not", &shaped(false), true);
+}
+
+/// A live-effect plug-in on a group's own fill gives the piece it returns a paint of its own, so an
+/// opaque piece covers an end that the fill's own gradient, which fades, would show. The piece keeps
+/// the opacity of the fill, unless the plug-in gives it one.
+#[test]
+fn an_opaque_piece_of_a_faded_group_fill_hides_what_is_below_it() {
+    use std::sync::Arc;
+    use vectorcraft_color::{Color, Gradient, GradientPaint, Paint};
+    use vectorcraft_doc::hit::{HitOptions, hit_test_hiding_art, still_hides};
+    use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, Node, Symbol};
+
+    const KEEPS: &str = "test.engine.quickpen.opaquepaint";
+    const GIVES: &str = "test.engine.quickpen.opaquelook";
+    // The hit tests ask the renderer for the shapes that the fills paint.
+    let _registers = Session::new();
+    let sheet = || craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0));
+    let black = serde_json::to_value(Paint::solid(Color::BLACK)).unwrap();
+    for (id, fill) in [(KEEPS, black.clone()), (GIVES, json!({"paint": black, "opacity": 1.0}))] {
+        let manifest = json!({
+            "id": id, "name": id, "version": "1", "kind": "effect", "api": 3, "paintOutput": true, "appearanceOutput": true, "params": {}
+        });
+        let output = json!({"objects": [{"path": sheet(), "fills": [fill]}]});
+        let wat = vectorcraft_plugins::wat::returning(&manifest.to_string(), &output.to_string());
+        vectorcraft_plugins::registry::install_bytes(&wat::parse_str(wat).unwrap()).unwrap();
+    }
+
+    let mut blank = Document::new(100.0, 100.0);
+    let bottom = blank.layers[0].id;
+    let layer = blank.add_layer(Some("Above"));
+    let [below, group, clip, member] = std::array::from_fn(|_| blank.alloc_id());
+    blank.insert(Some(bottom), 0, Node::path(below, sheet(), Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 1.0))).unwrap();
+    let above = |art: Node| {
+        let mut d = blank.clone();
+        d.insert(Some(layer), 0, art).unwrap();
+        d
+    };
+    let faded = || {
+        let mut gradient = GradientPaint::new(Gradient::default());
+        gradient.gradient.stops.iter_mut().for_each(|s| s.opacity = 0.5);
+        Paint::Gradient(Box::new(gradient))
+    };
+    let filled = |plugin: &str, opacity: f32, clips: bool| {
+        let mut children = vec![Arc::new(Node::path(member, sheet(), Appearance::basic(Paint::None, Paint::None, 1.0)))];
+        if clips {
+            // An effect moves the stroke of the clipping path: the fill of the group is then tested
+            // without the drawn art of the group.
+            let mut path = Node::path(clip, sheet(), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0));
+            path.set_clipping_path(true);
+            let shift = Effect { id: "distort.transform".into(), params: json!({"moveH": 2}), visible: true };
+            path.appearance.items.iter_mut().filter(|i| !i.is_fill()).for_each(|i| i.effects_mut().push(shift.clone()));
+            children.insert(0, Arc::new(path));
+        }
+        let mut n = Node::group(group, children);
+        if let NodeKind::Group { clip, .. } = &mut n.kind {
+            *clip = clips;
+        }
+        let mut fill = FillLayer::new(faded());
+        fill.opacity = opacity;
+        fill.effects.push(Effect { id: vectorcraft_plugins::effect::effect_id(plugin), params: json!({}), visible: true });
+        n.appearance.insert_item(0, AppearanceItem::Fill(fill));
+        n
+    };
+    let p = pt(30.0, 50.0);
+    for (plugin, opacity, hides) in [(KEEPS, 1.0, true), (KEEPS, 0.5, false), (GIVES, 0.5, true)] {
+        for clips in [false, true] {
+            let art = filled(plugin, opacity, clips);
+            let direct = above(art.clone());
+            let again = still_hides(&direct, group, below, p, HitOptions::default());
+            assert_eq!(again, hides, "{plugin}, asked again at {opacity}, clips: {clips}");
+            let mut placed = above(Node::new(group, NodeKind::SymbolInstance { symbol: "Sheet".into(), xf: craft_geom::Affine::IDENTITY }));
+            let art = Arc::new(placed.reid(&art));
+            placed.symbols.push(Symbol { name: "Sheet".into(), art, dynamic: false });
+            for (name, d) in [("in a layer", &direct), ("in a symbol", &placed)] {
+                let shot = |d: &Document| {
+                    let opts = vectorcraft_render::RenderOptions { background: Some([255; 4]), ..Default::default() };
+                    vectorcraft_render::Renderer::new().render(d, 100, 100, craft_geom::Affine::IDENTITY, &opts).pixel(30, 50)
+                };
+                let mut without = d.clone();
+                without.node_mut(below).unwrap().visible = false;
+                assert_eq!(shot(d) == shot(&without), hides, "{plugin}, {name} at {opacity}, clips: {clips}: the pixels");
+                let hit = hit_test_hiding_art(d, below, p, HitOptions::default(), &|id| id == below);
+                assert_eq!(hit.is_some(), hides, "{plugin}, {name} at {opacity}, clips: {clips}: the hit test");
+            }
+        }
+    }
+    vectorcraft_plugins::registry::remove(KEEPS);
+    vectorcraft_plugins::registry::remove(GIVES);
 }
 
 /// When another command bends the spine of the blend, the path being drawn, which the canvas then

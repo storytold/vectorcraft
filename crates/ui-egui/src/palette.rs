@@ -571,9 +571,10 @@ fn tool_homes(app: &VectorcraftApp) -> Vec<String> {
     vectorcraft_tools::catalog::tools().map(|t| tool_home(app, t.id)).collect()
 }
 
-/// Whether `e` is a tool's result.
-fn is_tool(e: &HelpEntry) -> bool {
-    e.ids().first().is_some_and(|id| id.starts_with("tool:"))
+/// The tool whose result, or whose options' setting, `e` is.
+fn tool_of(e: &HelpEntry) -> Option<&str> {
+    let tool = e.ids().first()?.strip_prefix("tool:")?;
+    Some(tool.split_once('#').map_or(tool, |(tool, _)| tool))
 }
 
 /// The palette's entries in `lang`, one per [`named_drafts`] result. A pick runs the entry's
@@ -629,6 +630,10 @@ fn entries_with(app: &VectorcraftApp, lang: Lang, every: bool) -> Vec<HelpEntry>
             let mut words = description(params);
             if english != plain {
                 words = if words.is_empty() { english } else { format!("{words}\n{english}") };
+            }
+            // A tool is also found by the settings of its options, listed as their own results or not.
+            for name in settings::tool_option_names(&d.id, lang) {
+                words = if words.is_empty() { name } else { format!("{words}\n{name}") };
             }
             if words.is_empty() { entry } else { entry.with_words(words) }
         })
@@ -871,8 +876,11 @@ fn kept_build(app: &mut VectorcraftApp, ui: &egui::Ui) -> Arc<Built> {
     let homes = tool_homes(app);
     if built.tool_homes != homes {
         let b = Arc::make_mut(&mut built);
-        for (entry, home) in b.entries.iter_mut().filter(|e| is_tool(e)).zip(&homes) {
-            *entry = entry.clone().with_home(home.clone());
+        let home_of: HashMap<&str, &String> = vectorcraft_tools::catalog::tools().map(|t| t.id).zip(&homes).collect();
+        for entry in &mut b.entries {
+            if let Some(home) = tool_of(entry).and_then(|tool| home_of.get(tool)) {
+                *entry = entry.clone().with_home((*home).clone());
+            }
         }
         b.tool_homes = homes;
     }
@@ -1318,13 +1326,13 @@ mod tests {
     }
 
     /// A pick of a "…" command whose menu bar item gives params opens that item's dialog, Smart
-    /// Punctuation opens its dialog and Smooth opens its slider; nothing changes until the dialog
-    /// is confirmed.
+    /// Punctuation opens its dialog, Smooth opens its slider and Cut… opens Cut; nothing changes
+    /// until the dialog is confirmed.
     #[test]
     fn a_pick_opens_the_dialog_its_menu_item_opens() {
         type Opened = fn(&VectorcraftApp) -> bool;
         let any: Opened = |app| app.any_dialog_open();
-        let expected: [(&str, Opened); 6] = [
+        let expected: [(&str, Opened); 7] = [
             ("object.path.cleanUp", any),
             ("object.mesh.create", any),
             ("type.smartPunctuation", |app| {
@@ -1338,6 +1346,10 @@ mod tests {
                 app.dialogs()
                     .is_some_and(|d| d.with(|h| h.open_dialogs().iter().any(|d| d.key.as_deref() == Some(crate::dialogs::pixel_snap_options::KIND))))
             }),
+            // File › Cut… stands in for Export Cut File, which is no result: its OK asks where to save.
+            ("ui.cutDialog", |app| {
+                app.dialogs().is_some_and(|d| d.with(|h| h.open_dialogs().iter().any(|d| d.key.as_deref() == Some(crate::dialogs::cut::KIND))))
+            }),
         ];
         for (id, opened) in expected {
             assert!(items().iter().any(|(_, item)| item == id), "{id} is in the palette");
@@ -1349,6 +1361,40 @@ mod tests {
             assert_eq!(app.session.active().unwrap().history.undo.len(), before, "{id} changes nothing yet");
             assert!(app.ui.status.is_empty(), "{id}: {}", app.ui.status);
         }
+    }
+
+    /// A pick of Snapping Preset opens a dialog on the preset in use, and OK applies the one chosen. For switches that match
+    /// no preset it opens on Custom, and OK waits for a preset. The command run directly reports the preset in use and opens
+    /// nothing.
+    #[test]
+    fn a_pick_of_snapping_preset_asks_for_the_preset() {
+        let command = menus::snapping_presets::COMMAND;
+        let mut app = app_on(Session::new());
+        let in_use = |app: &mut VectorcraftApp| app.run(command, json!({})).unwrap()["preset"].clone();
+        app.run(command, json!({"preset": "grid"})).unwrap();
+        assert_eq!(in_use(&mut app), "grid");
+        assert!(!app.any_dialog_open());
+
+        pick(&mut app, command);
+        assert!(app.any_dialog_open(), "{}", app.ui.status);
+        close_dialogs(&mut app, true);
+        assert_eq!(in_use(&mut app), "grid", "OK with nothing changed keeps the preset in use");
+
+        pick(&mut app, command);
+        let dialog = crate::tests::picks::open_dialogs(&app).pop().expect("the dialog").id;
+        crate::tests::picks::answer_dialog(&mut app, dialog, &[("preset", json!("glyph"))], true);
+        assert!(!app.any_dialog_open());
+        assert_eq!(in_use(&mut app), "glyph");
+
+        app.run("view.snapToPixel", json!({})).unwrap();
+        assert_eq!(in_use(&mut app), "custom");
+        pick(&mut app, command);
+        close_dialogs(&mut app, true);
+        assert_eq!(in_use(&mut app), "custom", "OK with no preset chosen changes no switch");
+        let dialog = crate::tests::picks::open_dialogs(&app).pop().expect("the dialog waits for a preset").id;
+        crate::tests::picks::answer_dialog(&mut app, dialog, &[("preset", json!("default"))], true);
+        assert!(!app.any_dialog_open());
+        assert_eq!(in_use(&mut app), "default");
     }
 
     /// Every palette command whose menu bar items all give it the same params does what a click on
@@ -1967,12 +2013,12 @@ mod tests {
     }
 
     /// The commands that write nothing when they run with no params (the library saves, Export for
-    /// Screens, Save Metadata Template, and Save Color Table), the ones that change
+    /// Screens, Save Metadata Template, Save Color Table and Export Cut File), the ones that change
     /// nothing (Automatic Plane Positioning without `at` or `clear`, Set New Art Appearance without
     /// a setting), and Apply Repeater Geometry (which fails without a `name` or `data`) are no
     /// results, and Add Command cannot add a toolbar button for them. The UI commands that open
-    /// the dialogs of the four library saves and of Export for Screens stay results, and toolbars
-    /// hold them.
+    /// the dialogs of the four library saves, of Export for Screens and of Cut stay results, and
+    /// toolbars hold them.
     #[test]
     fn commands_that_need_a_path_or_a_name_are_no_results() {
         let listed: std::collections::HashSet<String> = items().into_iter().map(|(_, id)| id).collect();
@@ -1987,12 +2033,20 @@ mod tests {
             "document.exportForWeb.saveColorTable",
             "perspective.plane.infer",
             "object.repeater.geometry.apply",
+            "cut.export",
         ] {
             assert!(crate::shortcut_editor::needs_a_value(id), "{id} needs a value");
             assert!(!listed.contains(id), "{id} is no result");
             assert!(!crate::custom_toolbars::items::can_hold(id), "a toolbar holds no {id} button");
         }
-        for id in ["ui.saveSymbolLibrary", "ui.saveBrushLibrary", "ui.saveSwatchLibrary", "ui.saveGraphicStyleLibrary", "file.exportForScreens"] {
+        for id in [
+            "ui.saveSymbolLibrary",
+            "ui.saveBrushLibrary",
+            "ui.saveSwatchLibrary",
+            "ui.saveGraphicStyleLibrary",
+            "file.exportForScreens",
+            "ui.cutDialog",
+        ] {
             assert!(listed.contains(id), "{id} stays");
             assert!(crate::custom_toolbars::items::can_hold(id), "a toolbar holds {id}");
         }
@@ -2069,7 +2123,9 @@ mod tests {
             assert!(ids.contains(*ui) && !ids.contains(*engine), "{ui} listed, {engine} not");
         }
         let skipped = ["plugin.dialog", crate::scripts_menu::COMMAND, PALETTE_TOGGLE];
-        assert!(menus::UI_COMMANDS.iter().filter(|c| !skipped.contains(&c.0)).all(|c| ids.contains(c.0)));
+        let kept: Vec<&str> = menus::UI_COMMANDS.iter().map(|c| c.0).filter(|c| !skipped.contains(c)).collect();
+        assert_eq!(kept.len(), menus::UI_COMMANDS.len() - 3, "each skipped command is a UI command");
+        assert!(kept.iter().all(|c| ids.contains(*c)));
     }
 
     /// Each panel is a result under Window › Show Panel. A pick shows the panel, and a second pick
@@ -2317,8 +2373,10 @@ mod tests {
             assert_eq!(home(&format!("tool:{tool}")), tool_home(&app, tool), "{tool}");
         }
         assert!(!label("tool:knife").contains(" › "), "{}", label("tool:knife"));
-        let none =
-            entries.iter().find(|e| !is_tool(e) && e.home().is_some_and(|h| h.as_str() == tl!("No menu item"))).expect("a command with no menu item");
+        let none = entries
+            .iter()
+            .find(|e| tool_of(e).is_none() && e.home().is_some_and(|h| h.as_str() == tl!("No menu item")))
+            .expect("a command with no menu item");
         assert_eq!(none.label().as_str(), name_of(&names(Lang::EN), id_of(none)), "a row with no home keeps its whole name");
     }
 
@@ -2688,6 +2746,8 @@ mod tests {
         assert_eq!(first("ea"), "file.exportAs", "the initials of Export As…");
         assert_eq!(first("save"), "file.save");
         assert!(within("export", "file.exportAs", 3));
+        assert_eq!(first("export selection as multiple assets"), "file.exportSelectionMultiple");
+        assert!(place("multiple assets", "file.exportSelectionMultiple").is_some());
         assert_eq!(first("rect"), "tool:rectangle");
         let (tool, effect) = (place("rect", "tool:rectangle"), place("rect", "effect:convertToShape.rectangle"));
         assert!(effect.is_some() && tool < effect, "{tool:?} {effect:?}");
