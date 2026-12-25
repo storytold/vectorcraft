@@ -101,10 +101,11 @@ impl Builder<'_> {
             Some(_) => self.masked.art.last_mut(),
             None => self.stack.last_mut().and_then(|f| f.children.last_mut()),
         }?;
-        // Opacity or a mask of its own came from a transparency group the fill was drawn in and the
-        // stroke wasn't.
+        // Opacity, isolation or a mask of its own came from a transparency group the fill was drawn in
+        // and the stroke wasn't.
         let same = last.id == id
             && last.blend == blend
+            && !last.isolate
             && last.opacity == 1.0
             && last.extras().mask.is_none()
             && last.appearance.stroke().is_none()

@@ -112,6 +112,7 @@ pub mod shortcuts;
 pub mod state;
 pub mod stylus;
 pub mod sysclip;
+mod tab_picks;
 pub mod theme;
 pub mod thumb_worker;
 pub mod toolbar;
