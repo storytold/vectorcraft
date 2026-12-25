@@ -1055,6 +1055,11 @@ impl<'a> Reader<'a> {
             n.extras_mut().colorize_clear_on_screen = kind == 2.0;
         }
         self.constraint_art(o);
+        if let Some(turn) = o.text("BBAccumRotation")
+            && let Some(id) = self.last_object().map(|n| n.id)
+        {
+            self.turned = Some((id, turn.trim().parse().unwrap_or(f64::NAN)));
+        }
         self.asset_art(o);
         self.placed_page(o);
         // A blend's key object or spine.

@@ -952,6 +952,7 @@ impl<'a> Reader<'a> {
         // or a compound path, in a brush's art, and once no check is left.
         let centered = self.styles.get(&style).is_some_and(|st| centered_with_look(object, look, st));
         let unchecked = centered && !can_check_widths(object, self.in_brush_art, self.dash_checks);
+        let turn = self.turned.filter(|(id, _)| *id == object.id).map_or(0.0, |(_, turn)| turn);
         let appearance = self.styles.get(&style).filter(|st| !unchecked && !(sampled && follows_pen(st))).and_then(|st| {
             styled(
                 object,
@@ -967,6 +968,7 @@ impl<'a> Reader<'a> {
                     bending: &self.brushes_kept.bending,
                     arrowheads: &self.arrowheads,
                     space,
+                    turn,
                 },
             )
             .map(|mut appearance| {
@@ -1326,6 +1328,8 @@ struct StylePaints<'a> {
     /// The heads of the arrowhead symbols strokes name ([`Reader::arrowheads`]).
     arrowheads: &'a HashMap<String, Option<Arc<CustomArrowhead>>>,
     space: Affine,
+    /// How far the object is turned ([`Reader::turned`]), which places a freeform gradient.
+    turn: f64,
 }
 
 /// A placed file's `` ` `` operands → its matrix, its box and its path: an array of six numbers, four
@@ -1488,7 +1492,7 @@ fn moves_with(object: &Node, st: &crate::import::ai::style::ArtStyle) -> bool {
     use crate::import::ai::style::StyleItem;
     let stroked = st.items.iter().any(|i| matches!(i, StyleItem::Stroke { paint, .. } if !paint.is_none()))
         || object.children().into_iter().flatten().any(|c| strokes(c, 1));
-    !st.items.iter().any(|i| matches!(i, StyleItem::Gradient { .. }))
+    !st.items.iter().any(|i| matches!(i, StyleItem::Gradient { .. } | StyleItem::Freeform(_)))
         && outlines_only(object)
         && object.children().into_iter().flatten().all(|c| moves_alike(c, 1))
         && st.effects.iter().all(|e| match e.id.as_str() {
@@ -1603,6 +1607,21 @@ pub(super) fn show_members(n: &mut Node) {
     }
 }
 
+/// The effects a freeform gradient is read beside: they draw around or over the object's own outline.
+const KEEPS_OUTLINE: [&str; 4] = ["stylize.dropShadow", "stylize.innerGlow", "stylize.outerGlow", "stylize.feather"];
+
+/// The outline of path or compound path `object`, all its subpaths together, and its fill rule.
+/// `None` for another object.
+fn whole_path(object: &Node) -> Option<(PathData, FillRule)> {
+    match &object.kind {
+        NodeKind::Path { path, rule, .. } => Some((path.clone(), *rule)),
+        NodeKind::Compound { children, rule } => {
+            Some((PathData::new(children.iter().filter_map(|c| c.path_data()).flat_map(|p| p.subpaths.iter().cloned()).collect()), *rule))
+        }
+        _ => None,
+    }
+}
+
 /// What [`placed_paints`] keys a pattern's name with, apart from the gradients' names.
 const PATTERN_KEY: &str = "\u{1}pattern ";
 
@@ -1667,6 +1686,17 @@ fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, p
     for (n, item) in st.items.iter().enumerate() {
         let mut layer = match item {
             StyleItem::Fill(paint) => AppearanceItem::Fill(FillLayer::new(paint.clone())),
+            // Placed by the object's own outline: beside an effect that draws another one, where
+            // the file has the gradient isn't known. Nor is which way an object is turned in art
+            // written y down, as a symbol's is.
+            StyleItem::Freeform(fill) => {
+                let turned_y_down = paints.turn != 0.0 && paints.space.determinant() > 0.0;
+                if turned_y_down || !st.effects.iter().all(|e| KEEPS_OUTLINE.contains(&e.id.as_str())) {
+                    return None;
+                }
+                let (path, _) = whole_path(object)?;
+                AppearanceItem::Fill(FillLayer::new(fill.placed(&path, paints.turn)?))
+            }
             StyleItem::Gradient { name, angle } => {
                 // The drawn look's gradients are keyed by the names they got in the document.
                 let paint = match (name.as_ref().and_then(|n| placed.get(paints.names.get(Global::Gradient, n))), gradients, own_gradient) {
@@ -1751,13 +1781,7 @@ fn puckers_whole(object: &Node, appearance: &Appearance) -> bool {
 /// areas, heads included, measured exactly (a node's visual bounds allow a head its whole reach on
 /// every side). `None` for another object or an appearance that paints nothing.
 fn painted_bounds(object: &Node, appearance: &Appearance) -> Option<Rect> {
-    let (path, rule) = match &object.kind {
-        NodeKind::Path { path, rule, .. } => (path.clone(), *rule),
-        NodeKind::Compound { children, rule } => {
-            (PathData::new(children.iter().filter_map(|c| c.path_data()).flat_map(|p| p.subpaths.iter().cloned()).collect()), *rule)
-        }
-        _ => return None,
-    };
+    let (path, rule) = whole_path(object)?;
     let mut out = None;
     for item in &appearance.items {
         let painted = match item {
@@ -2082,6 +2106,8 @@ pub(super) fn appearance_from_art_style(
                 }
                 layer
             }
+            // Its points are fractions of an object's box, and a graphic style has no object.
+            StyleItem::Freeform(_) => return None,
             StyleItem::Gradient { name, angle } => AppearanceItem::Fill(FillLayer::new(named_gradient(name.as_deref()?, *angle, gradients)?)),
             StyleItem::Pattern { name, matrix, controls } => AppearanceItem::Fill(FillLayer::new(pattern(name, *matrix, controls)?)),
         };
@@ -2637,6 +2663,7 @@ mod tests {
             bending: &bending,
             arrowheads: &HashMap::new(),
             space: Affine::IDENTITY,
+            turn: 0.0,
         };
         let look = Node::group(NodeId(1), vec![square(2, Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0)))]);
         assert!(styled(&square(3, Paint::None), &look, st, &paints).is_some(), "a path takes the style");
@@ -2684,6 +2711,7 @@ mod tests {
             bending: &bending,
             arrowheads: &HashMap::new(),
             space: Affine::IDENTITY,
+            turn: 0.0,
         };
         let look = Node::group(NodeId(1), vec![square(2, Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0)))]);
         let image =

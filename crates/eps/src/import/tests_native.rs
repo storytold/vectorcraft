@@ -10962,6 +10962,144 @@ fn type_with_a_stacked_art_style_comes_in_as_type_with_that_appearance() {
     check(&r.document, &r.warnings);
 }
 
+/// An art style section with style `Blend`: `effects` over a freeform gradient of a red point at a
+/// quarter of the box's width and a fifth of its height, and a blue one at its top left corner.
+fn freeform_style(effects: &[(&str, &str)]) -> String {
+    let basic = |name: &str, body: &str| {
+        format!("/BasicFilter :\n({name}) 0 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n{body}; /Dict ;\n /Part ,\n")
+    };
+    let gradient = basic(
+        "Smooth Shading Style Filter",
+        "0 /Bool (UseEvenOdd) ,\n/SmoothShadingStyle : (S) 2 /ColorPoints ,\n0 O\n0 1 1 0 1 0 0 Xa\n1 1 0.5 0.25 0.2\n/ColorPoint ,\n\
+         1 1 0 0 0 0 1 Xa\n1 1 0 0 0\n/ColorPoint ,\n0 /ColorCurves ,\n0 /InterpolationType ,\n;\n (SmoothShadingStyle) ,\n",
+    );
+    let effects: String = effects.iter().map(|(name, keys)| basic(name, keys)).collect();
+    format!(
+        "%AI9_BeginArtStyles\n/KnownStyle :\n(Blend) /Name ,\n/ActiveStyle :\n/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n{gradient}{effects};\n /Part ,\n%AI9_EndArtStyles\n"
+    )
+}
+
+/// The gradient paints of `d`'s objects, and whether a yellow path (their drawn look) is in it.
+fn gradients_and_look(d: &Document) -> (Vec<vectorcraft_color::GradientPaint>, bool) {
+    use vectorcraft_color::Paint;
+    let (mut paints, mut look) = (vec![], false);
+    d.walk(|n| match n.appearance.fill().map(|f| &f.paint) {
+        Some(Paint::Gradient(g)) => paints.push((**g).clone()),
+        Some(p) => look |= p.color() == Some(vectorcraft_color::Color::cmyk(0.0, 0.0, 1.0, 0.0)),
+        None => {}
+    });
+    (paints, look)
+}
+
+/// `path`'s object with style `Blend`, its look drawn in yellow, its dictionary holding `tags`.
+fn freeform_object(path: &str, tags: &str) -> String {
+    let own: String = path.lines().chain(["n"]).map(|l| format!("%_{l}\n")).collect();
+    let tags = if tags.is_empty() { String::new() } else { format!("%_/ArtDictionary :\n%_{tags} ,\n%_;\n%_\n") };
+    format!("u\n0 0 1 0 k\n{path}\nf\nU\n6 () XW\n{own}{tags}1 (Blend) XW\n")
+}
+
+#[test]
+fn a_freeform_gradient_of_an_art_style_is_placed_on_the_objects_box() {
+    // GUARDS: a style with a freeform gradient left the object as its drawn look, whose colors
+    // can't be edited.
+    let rect = "20 30 m\n60 30 L\n60 80 L\n20 80 L\n20 30 L";
+    let diamond = "50 20 m\n80 50 L\n50 80 L\n20 50 L\n50 20 L";
+    let quarter = std::f64::consts::FRAC_PI_2;
+    let turned = |angle: f64| format!("({angle}) /String (BBAccumRotation)");
+    // The object, its dictionary, where its red and blue points lie on the page, down from its top,
+    // and the red one's spread there.
+    let cases = [
+        (rect, String::new(), [(30.0, 30.0), (20.0, 20.0)], 0.5),
+        // Turned a quarter: the box's top left is the object's bottom left.
+        (rect, turned(quarter), [(28.0, 57.5), (20.0, 70.0)], 0.5),
+        // A square turned an eighth: its top left corner is the diamond's left one, and its side is
+        // the page's box's by 1/√2, so the same disc is that much less of the page's box.
+        (diamond, turned(quarter / 2.0), [(33.5, 48.5), (20.0, 50.0)], 0.5 * std::f32::consts::FRAC_1_SQRT_2),
+    ];
+    for (path, tags, [red, blue], spread) in cases {
+        let art = native(&(freeform_style(&[]) + &layer("Art", true, &freeform_object(path, &tags))));
+        let (d, notes) = crate::ai_alone(&private(&art)).unwrap();
+        let (paints, look) = gradients_and_look(&d);
+        let [paint] = paints.as_slice() else { panic!("{tags}: {paints:?} {notes:?}") };
+        assert!(!look, "{tags}: the drawn look is still there");
+        assert!(paint.is_placed(), "{tags}: {paint:?}");
+        let points = &paint.freeform.as_ref().unwrap().points;
+        assert_eq!(points.len(), 2, "{tags}");
+        for (p, (x, y)) in points.iter().zip([red, blue]) {
+            assert!(p.at.distance(craft_geom::Point::new(x, y)) < 1e-3, "{tags}: {p:?} isn't at ({x}, {y})");
+        }
+        assert_eq!(points[0].color, vectorcraft_color::Color::rgb(1.0, 0.0, 0.0));
+        assert!((points[0].spread - spread).abs() < 1e-5, "{tags}: {:?}", points[0]);
+    }
+}
+
+/// A symbol's art is written y down, unlike a layer's: its gradient is placed from the same corner.
+#[test]
+fn a_freeform_gradient_in_a_symbols_art_is_placed_from_the_top_of_the_box() {
+    fn paints(n: &Node, out: &mut Vec<vectorcraft_color::GradientPaint>) {
+        if let Some(vectorcraft_color::Paint::Gradient(g)) = n.appearance.fill().map(|f| &f.paint) {
+            out.push((**g).clone());
+        }
+        for c in n.children().into_iter().flatten() {
+            paints(c, out);
+        }
+    }
+    let read = |tags: &str| {
+        let object = freeform_object("20 30 m\n60 30 L\n60 80 L\n20 80 L\n20 30 L", tags);
+        let symbol = format!("%AI14_BeginSymbol\n(Dot) 0 Ae\n{object}\n%AI10_EndSymbol\n");
+        let instance = "/SymbolInstance :\n(Dot) /SymbolRef ,\n[1 0 0 1 50 10] /Matrix ,\n;";
+        let art = native(&(freeform_style(&[]) + &symbol + &layer("Art", true, instance)));
+        let (d, _) = crate::ai_alone(&private(&art)).unwrap();
+        let mut read = vec![];
+        paints(&d.symbols[0].art, &mut read);
+        read
+    };
+    let upright = read("");
+    let [paint] = upright.as_slice() else { panic!("{upright:?}") };
+    let red = paint.freeform.as_ref().unwrap().points[0].at;
+    assert!(red.distance(craft_geom::Point::new(30.0, 40.0)) < 1e-6, "{red:?}");
+    // Which way a turned object is turned there isn't known: it keeps its drawn look.
+    assert_eq!(read("(0.5) /String (BBAccumRotation)"), []);
+}
+
+#[test]
+fn a_compound_paths_freeform_gradient_is_placed_on_the_box_of_all_its_paths() {
+    let compound = "*u\n20 30 m\n30 30 L\n30 40 L\n20 40 L\n20 30 L\nf\n50 70 m\n60 70 L\n60 80 L\n50 80 L\n50 70 L\nf\n*U";
+    let own: String = compound.lines().map(|l| format!("%_{l}\n")).collect();
+    let object = format!("u\n0 0 1 0 k\n{compound}\nU\n6 () XW\n{own}1 (Blend) XW\n");
+    let art = native(&(freeform_style(&[]) + &layer("Art", true, &object)));
+    let (d, notes) = crate::ai_alone(&private(&art)).unwrap();
+    let (paints, _) = gradients_and_look(&d);
+    let [paint] = paints.as_slice() else { panic!("{paints:?} {notes:?}") };
+    let red = paint.freeform.as_ref().unwrap().points[0].at;
+    assert!(red.distance(craft_geom::Point::new(30.0, 30.0)) < 1e-6, "{red:?}");
+}
+
+#[test]
+fn a_freeform_gradient_whose_place_isnt_known_keeps_the_drawn_look() {
+    let rect = "20 30 m\n60 30 L\n60 80 L\n20 80 L\n20 30 L";
+    let read = |effects: &[(&str, &str)], tags: &str| {
+        let art = native(&(freeform_style(effects) + &layer("Art", true, &freeform_object(rect, tags))));
+        let (d, _) = crate::ai_alone(&private(&art)).unwrap();
+        let (paints, look) = gradients_and_look(&d);
+        (paints.len(), look)
+    };
+    let feather = ("Adobe Fuzzy Mask", "5 /Real (Radius) ,\n"); // brand-ok: the filter's name in the files
+    let offset = ("Adobe Offset Path", "3 /Real (ofst) ,\n0 /Int (jntp) ,\n4 /Real (mlim) ,\n"); // brand-ok: the filter's name in the files
+    assert_eq!(read(&[feather], ""), (1, false), "an effect that keeps the outline");
+    assert_eq!(read(&[offset], ""), (0, true), "an effect that draws another outline");
+    assert_eq!(read(&[], "(left) /String (BBAccumRotation)"), (0, true), "a turn that isn't a number");
+}
+
+#[test]
+fn type_with_a_freeform_gradient_style_stays_type_without_it() {
+    // The gradient's points are fractions of the type's outlines' box, which the layers don't give.
+    let body = format!("{}0 0 Xd\n6 () XW\n{}1 (Blend) XW\n", drawn_look(), on_comment_lines(&text_object(0)));
+    let (found, paths, _, notes) = open_styled_type(&freeform_style(&[]), &body);
+    assert!(matches!(found.as_slice(), [(t, _)] if t == "Bang"), "{found:?} {notes:?}");
+    assert_eq!(paths, 1, "the style's drawing stays beside the type: {notes:?}");
+}
+
 #[test]
 fn type_whose_art_style_has_a_pattern_stroke_keeps_its_whole_appearance() {
     // GUARDS: a stroke painting with a pattern swatch (`P`) made the whole style unread, and type
