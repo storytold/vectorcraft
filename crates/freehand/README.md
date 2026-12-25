@@ -48,9 +48,10 @@ When the referenced art is missing or empty, the shape stays and one warning is 
 zero id is no paint. A blend opens as the objects it blends, without its steps and with a warning,
 when it has more than two objects, when its objects are not made of the same paths, compound paths
 and groups in the same order, when a compound path has more subpaths in one object than in the
-other, when an object holds text, an image or a blend, when its first or last step is not spaced
-like the others, when it has more than 1000 steps, when it is nested deeper than a VectorCraft
-document allows, or when its steps are past the safety limit.
+other, when an object holds text, an image or a blend, when a part of an object was left out and
+the rest was kept, when its first or last step is not spaced like the others, when it has more than
+1000 steps, when it is nested deeper than a VectorCraft document allows, or when its steps are past
+the safety limit.
 Arrowheads are left off: `ArrowPath` has a known size and is a closed cubic, and the description
 does not say how that art is placed, scaled or rotated onto the stroke. Brushes, other envelopes
 (`Envelope`), extrusion, shadows, glows and other filters are not applied. Guides are not drawn.
@@ -226,11 +227,12 @@ their length before traversal. Local text frames, font properties and graphic st
 are decoded once per source record. Each instance keeps its transform and overrides.
 A compound path's children spend the same object budget and the same geometry budget
 as any other path, before their points are allocated. A curve in a perspective envelope is cut in
-at most 64 pieces. The added pieces have an allowance as large as the segment limit. When it is
-spent, a curve stays in one piece, with a warning. Each envelope also counts the objects, subpaths
-and segments of its art. Together the envelopes may project twice as many as the object and segment
-limits allow. The art of an envelope past that is left out, with a warning. The blends of one
-drawing may make 100_000 steps in all. Their art has an allowance as large as the segment limit.
+at most 64 pieces. One that needs more is approximated, with a warning. The added pieces have an
+allowance as large as the segment limit. When it is spent, a curve stays in one piece, with a warning. Each
+envelope also counts the objects, subpaths and segments of its art. Together the envelopes may
+project twice as many as the object and segment limits allow. The art of an envelope past that is
+left out, with a warning. The blends of one drawing may make 100_000 steps in all. Their art has an
+allowance as large as the segment limit.
 Each step counts its objects, the subpaths, segments, gradient stops and dash lengths of the two
 objects it goes between, and the work of giving two paths the same number of segments and of
 choosing where two closed ones start. Layer names, gradient stops and dash arrays share an additional attribute byte budget of 256 MiB. The text budget covers expanded text,

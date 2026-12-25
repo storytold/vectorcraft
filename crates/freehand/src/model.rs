@@ -507,8 +507,11 @@ impl<'a> Builder<'a> {
                 let mut between = Vec::new();
                 // Whether an end went to the page as text, out of a perspective envelope.
                 let mut moved = [false; 2];
+                // Whether an end lost a part and kept another one. The parts that are left could
+                // match the wrong parts of the other end.
+                let mut partial = false;
                 for (i, &id) in objects.iter().enumerate() {
-                    let texts = self.page_text.len();
+                    let (texts, lost) = (self.page_text.len(), self.lost);
                     let items = self.one(id, matrix)?;
                     let end = match i {
                         0 => 0,
@@ -518,6 +521,7 @@ impl<'a> Builder<'a> {
                             continue;
                         }
                     };
+                    partial |= self.lost != lost && has_art(&items);
                     ends[end] = items;
                     moved[end] = self.page_text.len() > texts;
                 }
@@ -527,8 +531,10 @@ impl<'a> Builder<'a> {
                     if moved || has_art(end) {
                         continue;
                     }
+                    let lost = self.lost;
                     let stand_in = self.children(paths, matrix)?;
                     if has_art(&stand_in) {
+                        partial |= self.lost != lost;
                         *end = stand_in;
                     }
                 }
@@ -539,7 +545,7 @@ impl<'a> Builder<'a> {
                 let nested = self.blends != blends;
                 // Envelopes in the two objects cut their curves apart, so the corners no longer pair up.
                 let uneven = self.halvings != halvings;
-                let whole = objects.len() == 2 && !nested && !uneven && has_art(&out);
+                let whole = objects.len() == 2 && !nested && !uneven && !partial && has_art(&out);
                 let size = if whole { step_size(&out, &last) } else { None };
                 match steps.zip(size) {
                     Some((steps, size)) => {
@@ -807,8 +813,11 @@ impl<'a> Builder<'a> {
         if self.mask_only || content == 0 {
             return Ok(plain(path));
         }
+        let lost = self.lost;
         let art = self.one(content, matrix)?;
         if !has_drawable(&art) {
+            // Only the fill is missing. The shape itself is whole.
+            self.lost = lost;
             self.note("content fills were left unfilled");
             return Ok(plain(path));
         }
@@ -2161,6 +2170,75 @@ mod tests {
             assert_eq!(items.iter().map(outline).collect::<Vec<_>>().join(" "), expected, "record {id}");
             assert!(builder.notes.keys().map(String::as_str).eq(warning), "record {id}: {:?}", builder.notes);
         }
+    }
+
+    #[test]
+    fn a_blend_of_an_object_that_lost_a_part_has_no_steps() {
+        let path = |x| {
+            let node = |a| Node3 { a, cin: a, cout: a };
+            Rec::Path { style: 0, closed: false, even_odd: false, nodes: vec![node([x, 0.0]), node([x, 9.0])] }
+        };
+        let list = |ids: &[u32]| Rec::List { ids: ids.to_vec() };
+        let group = |elements| Rec::Group { style: 0, elements, xform: 0, clip: false };
+        let blend = |lists| Rec::Blend { lists, steps: Some(3) };
+        let corners = Some([[50.0, 10.0], [150.0, 30.0], [150.0, 70.0], [50.0, 90.0]]);
+        let recs = vec![
+            path(1.0),
+            path(2.0),
+            Rec::Movie,
+            // A group of a movie and a path (5), and a group of a path (7).
+            list(&[3, 1]),
+            group(4),
+            list(&[2]),
+            group(6),
+            list(&[5, 7]),
+            blend([8, 0, 0]),
+            list(&[7, 5]),
+            blend([10, 0, 0]),
+            // A movie and a path. The copies stand in for the movie: all of them (14), or without a
+            // part (15).
+            list(&[3, 2]),
+            list(&[1]),
+            blend([12, 13, 0]),
+            blend([12, 4, 0]),
+            Rec::Perspective(PerspectiveRec { style: 0, art: 9, corners, plain: true }),
+        ];
+        let file = RawFile { version: 10, names: vec![], block_id: 0, props_id: 0, fallback: None, recs };
+        let without = "blends were drawn without their steps";
+        for (id, expected, live) in [(9, "[1] [2]", false), (11, "[2] [1]", false), (14, "3(1 2)", true), (15, "1 2", false)] {
+            let mut builder = Builder::new(&file, &Limits::default());
+            let items = builder.one(id, IDENTITY).expect("blend");
+            assert_eq!(items.iter().map(outline).collect::<Vec<_>>().join(" "), expected, "record {id}");
+            assert_eq!(builder.notes.contains_key(without), !live, "record {id}: {:?}", builder.notes);
+        }
+        let mut builder = Builder::new(&file, &Limits::default());
+        let items = builder.one(16, IDENTITY).expect("envelope");
+        assert!(matches!(items.as_slice(), [Item::Group(_), Item::Group(_)]), "{items:?}");
+        assert!(builder.notes.contains_key(without), "{:?}", builder.notes);
+    }
+
+    #[test]
+    fn a_blend_of_shapes_without_their_content_fills_keeps_its_steps() {
+        let path = |x| {
+            let node = |a| Node3 { a, cin: a, cout: a };
+            Rec::Path { style: 2, closed: false, even_odd: false, nodes: vec![node([x, 0.0]), node([x, 9.0])] }
+        };
+        // The fill of both paths is a movie, which is left out.
+        let recs = vec![
+            Rec::Str("contents".into()),
+            Rec::Pairs { parent: 0, pairs: vec![(1, 3)] },
+            Rec::Movie,
+            path(1.0),
+            path(2.0),
+            Rec::List { ids: vec![4, 5] },
+            Rec::Blend { lists: [6, 0, 0], steps: Some(3) },
+        ];
+        let file = RawFile { version: 10, names: vec!["MName".into()], block_id: 0, props_id: 0, fallback: None, recs };
+        let mut builder = Builder::new(&file, &Limits::default());
+        let items = builder.one(7, IDENTITY).expect("blend");
+        assert_eq!(items.iter().map(outline).collect::<Vec<_>>().join(" "), "3(1 2)");
+        assert!(builder.notes.contains_key("placed Flash movies were left out"), "{:?}", builder.notes);
+        assert!(builder.notes.contains_key("content fills were left unfilled"), "{:?}", builder.notes);
     }
 
     #[test]

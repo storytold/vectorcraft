@@ -15,6 +15,8 @@ use crate::records::Matrix;
 const TOLERANCE: f64 = 0.01;
 /// How often one segment may be halved to stay inside [`TOLERANCE`].
 const HALVINGS: u8 = 6;
+/// The warning for a curve that is still outside [`TOLERANCE`] after [`HALVINGS`].
+const TOO_ROUGH: &str = "curves in perspective that need more than 64 pieces were approximated";
 
 /// A projection of the plane, with y down on both sides.
 pub(crate) struct Projection {
@@ -175,7 +177,7 @@ pub(crate) struct Bend<'a> {
     /// How often every segment is halved, so that the ends of a blend still match. `None` when each
     /// curve is halved as often as it needs.
     even: Option<u8>,
-    /// Whether an evenly halved curve is not near enough to the projected one.
+    /// Whether a curve is not near enough to the projected one and was not halved again.
     rough: bool,
     /// Whether the halvings ran out.
     spent: bool,
@@ -222,11 +224,9 @@ impl<'a> Bend<'a> {
     /// or when the added segments make the steps too large.
     fn blend(&mut self, ends: [Item; 2], steps: u32) -> Item {
         let size = |ends: &[Item]| if let [first, last] = ends { step_size(from_ref(first), from_ref(last)) } else { None };
-        let (before, lost) = (size(&ends).unwrap_or(0), self.lost);
-        let ends = self.even_ends(&ends);
-        // An end that lost a part, or was cut in other pieces, could still match the other one and
-        // blend the wrong parts.
-        let after = if self.lost == lost && !self.spent { size(&ends) } else { None };
+        let before = size(&ends).unwrap_or(0);
+        let (ends, alike) = self.even_ends(&ends);
+        let after = if alike { size(&ends) } else { None };
         let steps_art = after.map(|size| size.saturating_sub(before).saturating_mul(usize::try_from(steps).unwrap_or(usize::MAX)));
         let room = steps_art.and_then(|art| self.step_art.checked_sub(art));
         let (room, ends) = match (room, <Box<[Item; 2]>>::try_from(ends)) {
@@ -244,27 +244,50 @@ impl<'a> Bend<'a> {
     }
 
     /// The ends of a blend, with every segment cut in as many pieces as the one that needs the most.
-    /// Straight sides are cut too, so that the corners of the two ends stay together.
-    fn even_ends(&mut self, ends: &[Item; 2]) -> Vec<Item> {
-        if self.even.is_some() {
-            return self.items(ends.to_vec());
-        }
+    /// Straight sides are cut too, so that the corners of the two ends stay together. False when a
+    /// part was left out or the halvings ran out. The ends could still match then, and blend the
+    /// wrong parts.
+    fn even_ends(&mut self, ends: &[Item; 2]) -> (Vec<Item>, bool) {
         let (halvings, lost) = (*self.halvings, self.lost);
+        if self.even.is_some() {
+            let bent = self.items(ends.to_vec());
+            return (bent, self.lost == lost && !self.spent);
+        }
+        let notes = self.notes.clone();
         let mut halve = 0;
         let bent = loop {
             (self.even, self.rough, self.spent, *self.halvings) = (Some(halve), false, false, halvings);
             let bent = self.items(ends.to_vec());
-            if !self.rough || self.lost != lost || halve == HALVINGS || self.spent {
+            if self.lost != lost {
+                // These ends do not blend, so each curve is cut only as often as it needs. What this
+                // try spent stays spent, so that a file cannot ask for the work again and again.
+                (self.even, self.rough, self.spent) = (None, false, false);
+                (self.notes, self.lost) = (notes, lost);
+                return (self.items(ends.to_vec()), false);
+            }
+            if !self.rough || halve == HALVINGS || self.spent {
                 break bent;
             }
             halve += 1;
         };
         self.even = None;
-        bent
+        // Halvings that ran out have a warning of their own.
+        if std::mem::take(&mut self.rough) && !self.spent {
+            self.notes.insert(TOO_ROUGH);
+        }
+        (bent, !self.spent)
     }
 
     fn path(&mut self, path: Path) -> Option<Path> {
-        let subpaths = path.subpaths.iter().map(|sub| self.subpath(sub)).collect::<Option<Vec<_>>>()?;
+        let rough = self.rough;
+        let Some(subpaths) = path.subpaths.iter().map(|sub| self.subpath(sub)).collect::<Option<Vec<_>>>() else {
+            // The curves of a path that is left out do not count.
+            self.rough = rough;
+            return None;
+        };
+        if self.even.is_none() && std::mem::take(&mut self.rough) {
+            self.notes.insert(TOO_ROUGH);
+        }
         let fill = self.fill(path.fill, &path.subpaths, &subpaths);
         if path.stroke.is_some() {
             self.notes.insert("strokes in perspective kept one width");
@@ -523,6 +546,45 @@ mod tests {
         let warning = "curves in perspective past the safety limit were approximated";
         assert_eq!(run(1000 - left - 1), (cubics - 1, vec![warning], 0));
         assert_eq!(run(0), (4, vec![warning], 0));
+    }
+
+    #[test]
+    fn a_curve_that_needs_more_than_64_pieces_is_approximated_with_a_warning() {
+        let curved = || {
+            let cubics = vec![[[10.0, 10.0], [50.0, 10.0], [50.0, 40.0]]];
+            Item::Path(Path { subpaths: vec![Subpath { start: [10.0, 40.0], cubics, closed: false }], ..square(0.0, 0.0, 1.0) })
+        };
+        let blend = || Item::Blend { ends: Box::new([curved(), curved()]), steps: 1 };
+        // A million times as large, the last pieces are still about 10 pt off.
+        let large = Projection::new(BOX, SLANTED.map(|p| p.map(|v| v * 1e6))).expect("a convex shape");
+        let (items, notes) = bend(&large, vec![curved()]);
+        let [Item::Path(path)] = items.as_slice() else { panic!("{items:?}") };
+        assert_eq!((path.subpaths[0].cubics.len(), notes), (64, vec![TOO_ROUGH]));
+        let even = "the steps of blends in perspective were spaced evenly";
+        let (items, notes) = bend(&large, vec![blend()]);
+        assert!(matches!(items.as_slice(), [Item::Blend { steps: 1, .. }]), "{items:?}");
+        assert_eq!(notes, [TOO_ROUGH, even]);
+        // The first tries at a blend are too rough. Only the last one counts.
+        assert_eq!(bend(&slanted(), vec![blend(), curved()]).1, [even]);
+    }
+
+    #[test]
+    fn a_blend_that_loses_an_object_shows_the_other_one_as_it_is_drawn_alone() {
+        // The left side is ten times as high as the right side, and the square is past the horizon.
+        let map = Projection::new(BOX, [[0.0, 100.0], [100.0, 55.0], [100.0, 45.0], [0.0, 0.0]]).expect("a convex shape");
+        let cubics = vec![[[20.0, 20.0], [20.0, 30.0], [12.0, 30.0]], [[12.0, 38.0]; 3]];
+        let path = Path { subpaths: vec![Subpath { start: [12.0, 20.0], cubics, closed: false }], ..square(0.0, 0.0, 1.0) };
+        let run = |item: Item| {
+            let (mut halvings, mut step_art) = (1000, 1000);
+            let mut bend = Bend::new(&map, &mut halvings, &mut step_art);
+            let items = bend.items(vec![item]);
+            let lost = bend.lost;
+            (items, lost, halvings)
+        };
+        let (alone, _, left) = run(Item::Path(path.clone()));
+        assert!(left < 1000, "the curve was halved");
+        let ends = Box::new([Item::Path(path), Item::Path(square(0.0, 25.0, 5.0))]);
+        assert_eq!(run(Item::Blend { ends, steps: 3 }), (vec![Item::Group(alone)], 1, left));
     }
 
     #[test]
