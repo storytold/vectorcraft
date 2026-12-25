@@ -6,8 +6,9 @@
 //! adds a color group as a color theme. A click on a color, gradient or pattern paints the selection
 //! through the active Fill/Stroke proxy, a style click applies it to the selected type, a double
 //! click on a color theme adds it to the document's swatches, and a graphic or a text item is dragged
-//! onto the canvas (or double-clicked) to place a copy. A text item's menu also places it without its
-//! styles, or inline in the type being edited. Libraries are kept on this machine.
+//! onto the canvas (or double-clicked) to place a copy. A text item dropped on type goes into its text
+//! at the character under the pointer, and its menu also places it without its styles, or inline in the
+//! type being edited. Libraries are kept on this machine.
 //!
 //! The search field filters the items by name; items move into user-named groups, shown as
 //! sections after the ungrouped items that drag to reorder; and the panel menu exports the library
