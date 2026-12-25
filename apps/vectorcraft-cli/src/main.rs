@@ -317,7 +317,8 @@ fn main() -> ExitCode {
 /// (`script.listInstalled`) and finds its Startup Scripts folder (`script.startup.run`, never run on its own), keeps each
 /// script's `Folder.userData` in the Script Data folder there, keeps File Info's
 /// metadata templates there and starts new documents from the New Document profiles there. `VECTORCRAFT_NO_PREFS` and
-/// `VECTORCRAFT_CONFIG_DIR` apply as they do there.
+/// `VECTORCRAFT_CONFIG_DIR` apply as they do there. `document.installFont` installs into the font store the Craft apps
+/// share.
 fn with_stores(mut h: Headless) -> Headless {
     prefs_dir::attach_scripts_dir(&mut h.session);
     prefs_dir::attach_startup_scripts_dir(&mut h.session);
@@ -332,6 +333,7 @@ fn with_stores(mut h: Headless) -> Headless {
     prefs_dir::attach_custom_dictionary(&mut h.session);
     prefs_dir::attach_arrowheads(&mut h.session);
     prefs_dir::attach_bevels(&mut h.session);
+    prefs_dir::attach_own_fonts(&mut h.session);
     h
 }
 

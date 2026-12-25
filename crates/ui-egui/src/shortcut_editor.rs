@@ -300,6 +300,15 @@ fn fixed_entries() -> &'static (Vec<Entry>, Vec<Entry>) {
             shows_key: false,
             english: None,
         }));
+        // Each item of Type › Change Case is an entry: they differ only in the `case` they give (#14628).
+        v.extend(crate::keymap::CHANGE_CASES.iter().map(|(label, case)| Entry {
+            key: crate::keymap::change_case(case).key(),
+            label: label.to_string(),
+            group: "Type › Change Case".into(),
+            is_tool: false,
+            shows_key: false,
+            english: None,
+        }));
         // Each effect of the Effect menu comes next, by its own key (#3296): see [`snapshot`].
         let mut tail = vec![];
         for (id, label, sc, params) in menus::UI_COMMANDS {
@@ -2545,6 +2554,38 @@ mod tests {
         assert!(app.run("shortcuts.import", json!({"data": {"overrides": {"x": "Cmd+Nope+Q"}}})).is_err());
         assert!(app.run("shortcuts.import", json!({"data": {}})).is_err());
         assert_eq!(app.ui.shortcut_sets, sets);
+    }
+
+    /// An item of Type › Change Case is a row of its own, without a default shortcut. Its shortcut survives a save and
+    /// load of the settings and an export and import of the set. `shortcuts.list` leaves out the command without a case,
+    /// and a case no item has is refused (#14628).
+    #[test]
+    fn a_change_case_item_keeps_its_shortcut_in_the_settings_and_an_exported_set() {
+        let (mut app, _ctx) = app();
+        let written = writer(&mut app);
+        let (upper, chord) = (r#"type.changeCase {"case":"upper"}"#, "Cmd+Alt+Shift+F10");
+        let listed = row(&mut app, upper).unwrap();
+        assert_eq!((&listed["group"], &listed["label"]), (&json!("Type › Change Case"), &json!("UPPERCASE")));
+        assert_eq!((&listed["shortcut"], &listed["default"]), (&Value::Null, &Value::Null));
+        app.run("shortcuts.set", json!({"id": upper, "shortcut": chord})).unwrap();
+
+        let saved = serde_json::to_value(&app.ui).unwrap();
+        let loaded = serde_json::from_value::<crate::state::UiState>(saved).unwrap().sanitized();
+        let texts = loaded.shortcut_sets.active_overrides(&BUILTINS).get(upper).map(<[String]>::to_vec);
+        assert_eq!(texts, Some(vec![spelled(chord)]));
+
+        app.run("shortcuts.export", json!({"path": "/sets/Case.json"})).unwrap();
+        let file: Value = serde_json::from_slice(&written.borrow()[0].1).unwrap();
+        app.run("shortcuts.reset", json!({})).unwrap();
+        assert_eq!(row(&mut app, upper).unwrap()["shortcut"], Value::Null);
+        app.run("shortcuts.import", json!({ "data": file })).unwrap();
+        assert_eq!(row(&mut app, upper).unwrap()["shortcut"], spelled(chord));
+        assert_eq!(row(&mut app, r#"type.changeCase {"case":"lower"}"#).unwrap()["shortcut"], Value::Null);
+
+        assert!(row(&mut app, "type.changeCase").is_none(), "the command needs a case");
+        let weird = r#"type.changeCase {"case":"weird"}"#;
+        let refused = app.run("shortcuts.set", json!({"id": weird, "shortcut": "Cmd+Alt+Shift+F11"}));
+        assert_eq!(refused, Err(format!("unknown tool or command `{weird}`")));
     }
 
     /// `shortcuts.exportText` writes the set in use with its name, and a path that can't be
