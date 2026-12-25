@@ -53,8 +53,8 @@ pub(super) fn text(bytes: &[u8]) -> String {
 
 /// The encoding names in the editing data that aren't UTF-8 are read in (layers, objects,
 /// artboards, colors, gradients, patterns, graphic styles, swatches, brushes, symbols, variables
-/// and data sets, and data sets' text values). Legacy files store them in the code page of the
-/// system that wrote them and don't say which.
+/// and data sets, and data sets' text values and graph labels). Legacy files store them in the code
+/// page of the system that wrote them and don't say which.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NameEncoding {
     /// Windows-1252, Latin-1 for its gaps.

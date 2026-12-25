@@ -265,7 +265,10 @@ fn writer_cases() -> Vec<(&'static str, Document, crate::ExportOptions, u64, u64
     inside.runs.push(TextRun::new(" plain", style()));
     inside.runs[0].style = CharStyle { underline: true, ..stroked(StrokeAlign::Inside) };
     let outside = TextObject::point(Point::new(20.0, 20.0), "Outside", stroked(StrokeAlign::Outside));
+    let mut unpainted = point("Filled type");
+    unpainted.runs[0].style.fill = Paint::None;
     vec![
+        ("unpainted point type with a fill", doc_of(unpainted, red_fill()), opts(), 1, 1),
         ("point type", doc_of(point("Plain type"), vec![]), opts(), 1, 1),
         ("point type with a fill", doc_of(point("Filled type"), red_fill()), opts(), 1, 2),
         ("type on a path", doc_of(on_path("Type on a path", style()), vec![]), opts(), 1, 2),
@@ -532,6 +535,31 @@ fn svg_source_does_not_mark_synthetic_text_paths_as_editable() {
     let source = crate::source::project(&doc).source;
     assert_eq!(source.matches("<path ").count(), 2, "{source}");
     assert!(!source.contains(crate::source::PATH_KEY), "{source}");
+}
+
+/// The element SVG Source marks for a type object shows the object's own opacity, and the text
+/// inside it that of the object's fill.
+#[test]
+fn svg_source_keeps_the_opacity_of_an_own_fill_off_the_object() {
+    let mut t = point("A");
+    t.runs[0].style.fill = Paint::None;
+    let mut items = red_fill();
+    if let Some(AppearanceItem::Fill(f)) = items.first_mut() {
+        f.opacity = 0.5;
+    }
+    let mut doc = doc_of(t, items);
+    doc.node_mut_at(&[0, 0]).unwrap().opacity = 0.75;
+
+    let source = crate::source::project(&doc).source;
+    let tag = |name: &str| {
+        let tag = source.split(name).nth(1).unwrap_or_else(|| panic!("no {name}: {source}"));
+        &tag[..tag.find('>').unwrap()]
+    };
+    let text = tag("<text ");
+    assert!(text.contains("opacity=\"0.5\"") && text.contains("fill=\"#ff0000\"") && !text.contains("data-vc-source-node"), "{source}");
+    let object = source.lines().rfind(|l| l.contains("data-vc-source-node")).unwrap();
+    assert!(object.contains("<g ") && object.contains(" opacity=\"0.75\""), "{source}");
+    assert!(!source.contains("<path "), "{source}");
 }
 
 /// A line end or the start of a run splits a joined word where Arabic letters stand on both sides of

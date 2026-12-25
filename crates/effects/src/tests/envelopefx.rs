@@ -641,12 +641,18 @@ fn a_pathfinder_effect_on_a_path_with_a_bent_pattern_fill_combines_nothing() {
     assert_moved(&moved, &want, 0.0, "the tiles");
 }
 
-/// With a visible 3D effect before it, the Pathfinder effect of an object in an envelope stays on the
-/// group of its bent art, whose faces it combines: type, a symbol instance, and a path with a bent
-/// pattern fill. It stays off that art when the 3D effect is hidden, comes after it, or is on the
-/// pattern fill, which leaves flat tiles.
+/// With a visible 3D effect before or after it, the Pathfinder effect of type in an envelope stays on
+/// the group of its bent art and combines its faces, not its flat pieces. A symbol instance's stays
+/// off its art, since it does nothing on the faces either. A path with a pattern fill that Distort
+/// Appearance bends is bent as those faces, with a 3D effect on its fill too. The effect stays off that
+/// art when the 3D effect is hidden, which leaves flat pieces and tiles.
 #[test]
-fn a_pathfinder_effect_after_a_3d_effect_stays_on_the_art_of_an_object() {
+fn a_pathfinder_effect_with_a_3d_effect_stays_on_the_art_of_an_object() {
+    let carrying = |art: &Node| {
+        let mut count = 0;
+        art.walk(&mut |n| count += usize::from(n.appearance.effects.iter().any(|e| e.visible && crate::is_pathfinder(&e.id))));
+        count
+    };
     let (mut doc, instance) = with_instance();
     let dot = shapes::rectangle(Rect::new(5.0, 5.0, 15.0, 15.0));
     let dot = Node::path(NodeId(109), dot, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
@@ -655,27 +661,24 @@ fn a_pathfinder_effect_after_a_3d_effect_stays_on_the_art_of_an_object() {
     doc.patterns.push(dots);
     let mut patterned = stroked();
     patterned.appearance = Appearance::basic(pattern_paint("Dots"), Paint::None, 0.0).into();
-    let tiles = EnvelopeOptions { distort_pattern_fills: true, ..Default::default() };
-    let (extrude, add) = (fx("threeD.extrude", json!({})), fx("pathfinder.add", json!({})));
+    let (extrude, add) = (extrude(), fx("pathfinder.add", json!({})));
     let hidden = Effect { visible: false, ..extrude.clone() };
     for (order, effects, kept) in [
         ("after it", [extrude.clone(), add.clone()], 1),
-        ("before it", [add.clone(), extrude.clone()], 0),
+        ("before it", [add.clone(), extrude.clone()], 1),
         ("after a hidden one", [hidden, add.clone()], 0),
     ] {
-        for (what, object, options) in [
-            ("type", two_run_type(102), EnvelopeOptions::default()),
-            ("a symbol instance", instance.clone(), EnvelopeOptions::default()),
-            ("a path with a pattern fill", patterned.clone(), tiles),
-        ] {
-            let art = expand_live_deep(Some(&doc), &squeezed(with_effects(&object, &effects), options));
-            assert_eq!(combining(&art), kept, "{what}, {order}");
+        for (what, object, kept) in [("type", two_run_type(102), kept), ("a symbol instance", instance.clone(), 0)] {
+            let art = expand_live_deep(Some(&doc), &squeezed(with_effects(&object, &effects), EnvelopeOptions::default()));
+            assert_eq!((carrying(&art), combining(&art)), (kept, 0), "{what}, {order}");
         }
+        let art = expand_live_deep(Some(&doc), &squeezed(with_effects(&patterned, &effects), bending()));
+        assert_eq!((carrying(&art), combining(&art)), (kept, kept), "a path with a pattern fill, {order}");
     }
     let mut on_fill = with_effects(&patterned, &[add]);
     on_fill.appearance.items[0].effects_mut().push(extrude);
-    let art = expand_live_deep(Some(&doc), &squeezed(on_fill, tiles));
-    assert_eq!(combining(&art), 0, "the 3D effect on the pattern fill");
+    let art = expand_live_deep(Some(&doc), &squeezed(on_fill, bending()));
+    assert_eq!((carrying(&art), combining(&art)), (1, 1), "the 3D effect on the pattern fill");
 }
 
 /// A group in an envelope keeps its Pathfinder effect, which combines its members.
@@ -721,6 +724,284 @@ fn a_pathfinder_effect_on_one_object_with_a_geometry_effect_combines_nothing() {
     let hidden = Effect { visible: false, ..fx("pathfinder.add", json!({})) };
     let art = reshape(Some(&doc), &with_effects(&two_run_type(102), &[offset(), hidden.clone()]), None).unwrap();
     assert_eq!(art.appearance.effects, [hidden]);
+}
+
+fn extrude() -> Effect {
+    fx("threeD.extrude", json!({ "depth": 20, "position": "isometricTop" }))
+}
+
+/// `n` with Extrude & Bevel on the object itself, or `on_fill` on a red fill of its own.
+fn extruded(n: &Node, on_fill: bool) -> Node {
+    let mut n = n.clone();
+    if on_fill {
+        n.appearance = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0).into();
+        n.appearance.items[0].effects_mut().push(extrude());
+    } else {
+        n.appearance.effects.push(extrude());
+    }
+    n
+}
+
+/// What the 3D effects in `art` paint, as the canvas draws it: the faces of each object with one,
+/// combined by the Pathfinder effects that object has.
+fn painted_faces(doc: &Document, art: &Node) -> Vec<(Rect, bool)> {
+    let mut rows = vec![];
+    art.walk(&mut |n| {
+        if crate::has_solid(n) {
+            let faces = crate::solid_art_drawn_in(Some(doc), n).expect("the solids build");
+            rows.extend(painted(&evaluate_container(Some(doc), &faces).unwrap_or(faces)));
+        }
+    });
+    rows
+}
+
+/// A Pathfinder effect combines the faces that a 3D effect builds from an object in an envelope,
+/// as from the object outside one: on the object itself, and on a fill of type.
+#[test]
+fn a_pathfinder_effect_combines_the_faces_of_a_bent_object() {
+    let doc = Document::new(400.0, 400.0);
+    for (what, object, on_fill) in [("type", two_run_type(102), false), ("type, on its fill", two_run_type(102), true)] {
+        let without = extruded(&object, on_fill);
+        let with = with_effects(&without, &[fx("pathfinder.add", json!({}))]);
+        let drawn = |n: Node| expand_live_deep(Some(&doc), &squeezed(n, EnvelopeOptions::default()));
+        let (art, plain) = (drawn(with), drawn(without));
+        assert_eq!(combining(&art), 0, "{what}: its flat pieces are not combined");
+        let (combined, apart) = (painted_faces(&doc, &art), painted_faces(&doc, &plain));
+        assert!(!combined.is_empty() && combined.len() < apart.len(), "{what}: {} and {}", combined.len(), apart.len());
+
+        // Expanded into a document, it draws the same faces.
+        let mut settled = art;
+        crate::settle_object_pieces(&doc, &mut settled, false);
+        assert_eq!(painted_faces(&doc, &settled), combined, "{what}");
+
+        // So does the Pathfinder effect listed before the 3D effect, and a second 3D effect after the
+        // one that is drawn leaves the faces combined.
+        if !on_fill {
+            let before = extruded(&with_effects(&object, &[fx("pathfinder.add", json!({}))]), false);
+            assert_eq!(painted_faces(&doc, &drawn(before)), combined, "{what}, the Pathfinder effect first");
+            let later = [fx("pathfinder.add", json!({})), fx("threeD.rotate", json!({}))];
+            let twice = painted_faces(&doc, &drawn(with_effects(&extruded(&object, false), &later)));
+            assert_eq!(twice, combined, "{what}, with a second 3D effect");
+        }
+    }
+}
+
+/// The Pathfinder effect of a symbol instance does nothing on its 3D faces, in an envelope as outside
+/// one: the bent instance draws the faces it has without that effect, which its art does not carry.
+#[test]
+fn a_pathfinder_effect_leaves_the_faces_of_a_bent_symbol_instance_apart() {
+    let (doc, instance) = with_instance();
+    let add = || fx("pathfinder.add", json!({}));
+    let drawn = |n: Node| expand_live_deep(Some(&doc), &squeezed(n, EnvelopeOptions::default()));
+    let plain = painted_faces(&doc, &drawn(extruded(&instance, false)));
+    assert!(plain.len() > 1);
+    for (order, n) in [
+        ("after the 3D effect", with_effects(&extruded(&instance, false), &[add()])),
+        ("before it", extruded(&with_effects(&instance, &[add()]), false)),
+    ] {
+        let art = drawn(n);
+        art.walk(&mut |n| assert!(n.appearance.effects.iter().all(|e| !crate::is_pathfinder(&e.id)), "{order}"));
+        assert_eq!(painted_faces(&doc, &art), plain, "{order}");
+    }
+}
+
+/// When the 3D effect of bent type builds nothing (Revolve of more points than it takes), the type's
+/// Pathfinder effect leaves its flat characters apart, as outside an envelope.
+#[test]
+fn a_pathfinder_effect_leaves_the_flat_pieces_of_a_bent_object_apart() {
+    let doc = Document::new(400.0, 400.0);
+    let mut large = two_run_type(102);
+    let NodeKind::Text(t) = &mut large.kind else { panic!("type") };
+    for run in &mut t.runs {
+        run.style.size = 800.0;
+    }
+    let (roughen, revolve) = (fx("distort.roughen", json!({ "size": 1, "detail": 100 })), fx(crate::REVOLVE, json!({ "segments": 128 })));
+    let bent = with_effects(&large, &[roughen, revolve, fx("pathfinder.add", json!({}))]);
+    let art = expand_live_deep(Some(&doc), &squeezed(bent, EnvelopeOptions::default()));
+
+    let mut drawn = vec![];
+    art.walk(&mut |n| {
+        if crate::has_revolve(n) {
+            assert!(crate::revolve_art_drawn_in(Some(&doc), n).is_none(), "too many points for faces");
+            drawn.push(painted(&evaluate_container(Some(&doc), n).unwrap_or_else(|| n.clone())).len());
+        }
+    });
+    assert_eq!(drawn, [2], "the blue and the green characters are left");
+
+    // Expanded into a document, which saves no mark of the pieces, the group has no Pathfinder effect.
+    let mut settled = art;
+    crate::settle_object_pieces(&doc, &mut settled, false);
+    let mut revolved = 0;
+    settled.walk(&mut |n| {
+        assert!(!n.extras().object_pieces);
+        assert!(n.appearance.effects.iter().all(|e| !crate::is_pathfinder(&e.id)));
+        revolved += usize::from(crate::has_revolve(n));
+    });
+    assert_eq!(revolved, 1);
+}
+
+/// Settling the group of an expanded blend builds its solids once more to learn whether there are
+/// faces to combine. The evaluation around it is not charged for them: it can still make all the
+/// objects it was allowed, and nothing was refused.
+#[test]
+fn settling_an_expanded_blend_takes_nothing_from_the_budget() {
+    use vectorcraft_doc::live::{BlendSpacing, BlendSpec, charge_generated, generation_refusals, with_generation_budget};
+    let doc = Document::new(400.0, 400.0);
+    let bar = |id: u64, x: f64, color: Color| {
+        let shape = shapes::rectangle(Rect::new(x, 0.0, x + 40.0, 40.0));
+        Arc::new(Node::path(NodeId(id), shape, Appearance::basic(Paint::solid(color), Paint::None, 0.0)))
+    };
+    let blend = |id: u64, children: Vec<Arc<Node>>| {
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(20), ..Default::default() };
+        Node::new(NodeId(id), NodeKind::Blend { children, spec: Box::new(spec) })
+    };
+    let (red, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+    let inner = Arc::new(blend(110, vec![bar(111, 0.0, red), bar(112, 200.0, blue)]));
+    let picture = vectorcraft_doc::ImageObject {
+        key: "picture".into(),
+        width: 40,
+        height: 40,
+        xf: Affine::translate((300.0, 0.0)),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    // A 3D effect builds nothing from art that holds an image.
+    for (member, faces) in [(bar(113, 300.0, blue), true), (Arc::new(Node::new(NodeId(113), NodeKind::Image(Box::new(picture)))), false)] {
+        let outer = with_effects(&blend(120, vec![inner.clone(), member]), &[extrude(), fx("pathfinder.add", json!({}))]);
+        let NodeKind::Blend { children, .. } = &outer.kind else { panic!("a blend") };
+        let mut group = Node::group(NodeId(121), children.clone());
+        group.take_effects_as_group(&outer);
+        assert!(group.awaits_faces());
+        with_generation_budget(10, || {
+            let refusals = generation_refusals();
+            crate::settle_object_pieces(&doc, &mut group, false);
+            assert_eq!(generation_refusals(), refusals, "faces: {faces}");
+            assert!(charge_generated(10), "faces: {faces}: the budget is whole");
+        });
+        assert!(!group.extras().object_pieces);
+        let combines = group.appearance.effects.iter().any(|e| crate::is_pathfinder(&e.id));
+        assert_eq!(combines, faces, "a blend of more objects than the budget has left is built whole");
+    }
+}
+
+/// Learning whether a 3D effect builds faces does not fail an edit that requires complete stroke
+/// outlines: one too complex, which Outline Stroke before the 3D effect makes, is only measured.
+#[test]
+fn settling_a_group_does_not_report_a_stroke_outline_it_only_measures() {
+    let doc = Document::new(400.0, 400.0);
+    let mut path = craft_geom::BezPath::new();
+    for _ in 0..2048 {
+        path.move_to((0.0, 0.0));
+        path.line_to((1.0, 0.0));
+        path.line_to((1.0, 1.0));
+    }
+    let mut look = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::BLACK), 20.0);
+    for item in &mut look.items {
+        match item {
+            AppearanceItem::Stroke(stroke) => {
+                stroke.profile = Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] });
+            }
+            AppearanceItem::Fill(_) => item.effects_mut().extend([fx("path.outlineStroke", json!({})), extrude()]),
+        }
+    }
+    look.effects.push(fx("pathfinder.add", json!({})));
+    let from = Node::path(NodeId(102), craft_geom::PathData::from_bezpath(&path), look);
+    let measured = crate::try_live_outlines(|| crate::three_d_bounds_art_in(Some(&doc), &from));
+    assert!(measured.is_err(), "the outline is too complex");
+
+    let mut group = Node::group(NodeId(103), vec![Arc::new(stroked())]);
+    let settled = crate::try_live_outlines(|| crate::take_group_effects(&doc, &mut group, &from, || false));
+    assert!(settled.is_ok());
+}
+
+/// Bent type that clips a group clips by its flat characters, which have no 3D faces: expanded into a
+/// document, it has no Pathfinder effect, which would intersect them.
+#[test]
+fn a_pathfinder_effect_leaves_the_region_of_bent_clipping_type() {
+    let doc = Document::new(400.0, 400.0);
+    let rotate = fx("threeD.rotate", json!({}));
+    let clip = with_effects(&two_run_type(102), &[rotate.clone(), fx("pathfinder.intersect", json!({}))]);
+    let shown = shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 100.0));
+    let shown = Node::path(NodeId(103), shown, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    let group = Node::new(NodeId(104), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(shown)], clip: true });
+    let clips = |art: &Node| {
+        let mut found = vec![];
+        art.walk(&mut |n| found.extend(n.children().filter(|_| n.clips()).and_then(|c| c.first()).cloned()));
+        found
+    };
+    let art = expand_live_deep(Some(&doc), &squeezed(group, EnvelopeOptions::default()));
+    let settled = |art: &Node| {
+        let mut art = art.clone();
+        crate::settle_object_pieces(&doc, &mut art, false);
+        art
+    };
+    let (bent, stored) = (clips(&art), clips(&settled(&art)));
+    assert_eq!((bent.len(), stored.len()), (1, 1));
+    assert!(bent[0].awaits_faces());
+    assert_eq!(stored[0].appearance.effects, [rotate]);
+    assert_eq!(crate::clip_outline(&stored[0]), crate::clip_outline(&bent[0]));
+
+    // The art that a clip group clips keeps its effects, also when that clip group is a clipping path.
+    let bent_type = with_effects(&two_run_type(105), &[extrude(), fx("pathfinder.intersect", json!({}))]);
+    let bent_type = expand_live_deep(Some(&doc), &squeezed(bent_type, EnvelopeOptions::default()));
+    let square = Node::path(NodeId(106), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 100.0)), Appearance::default());
+    let clip_group =
+        |id: u64, children: Vec<Node>| Node::new(NodeId(id), NodeKind::Group { children: children.into_iter().map(Arc::new).collect(), clip: true });
+    let nested = settled(&clip_group(107, vec![clip_group(108, vec![square.clone(), bent_type]), square]));
+    let mut kept = 0;
+    nested.walk(&mut |n| kept += usize::from(n.appearance.effects.iter().any(|e| crate::is_pathfinder(&e.id))));
+    assert_eq!(kept, 1);
+}
+
+/// Area type with a painted frame that has an effect of its own is exported with the faces the
+/// canvas draws, built from the frame and the characters together and combined by the type's
+/// Pathfinder effect. Without a 3D effect that builds faces, its frame and characters are separate.
+#[test]
+fn a_pathfinder_effect_combines_the_faces_of_exported_area_type() {
+    let mut area = two_run_type(102);
+    let NodeKind::Text(t) = &mut area.kind else { panic!("type") };
+    t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 300.0, 100.0)) };
+    let mut frame = Appearance::basic(Paint::solid(Color::rgb(1.0, 1.0, 0.0)), Paint::None, 0.0);
+    frame.effects.push(fx("path.offsetPath", json!({ "offset": 10 })));
+    t.type_path_paint = Some(Box::new(frame));
+    let mut doc = Document::new(400.0, 400.0);
+    doc.raise_next_id(10_000);
+    let layer = doc.layers[0].id;
+
+    assert!(crate::separate_type_path(&doc, &area).is_some());
+    let mut hidden = extruded(&area, false);
+    hidden.appearance.effects[0].visible = false;
+    assert!(crate::separate_type_path(&doc, &hidden).is_some());
+
+    // Revolve builds nothing from as many points as Roughen gives the outlines: the frame and the
+    // characters stay flat, and no Pathfinder effect joins them.
+    let (roughen, revolve) = (fx("distort.roughen", json!({ "size": 1, "detail": 100 })), fx(crate::REVOLVE, json!({ "segments": 128 })));
+    let mut tall = area.clone();
+    let NodeKind::Text(t) = &mut tall.kind else { panic!("type") };
+    t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 300.0, 300.0)) };
+    let flat = with_effects(&tall, &[roughen.clone(), revolve.clone(), fx("pathfinder.add", json!({}))]);
+    let group = crate::separate_type_path(&doc, &flat).expect("no faces are built");
+    assert_eq!(group.appearance.effects, [roughen, revolve]);
+    assert!(!group.extras().object_pieces);
+
+    for (what, on_fill) in [("on the type", false), ("on its fill", true)] {
+        let without = extruded(&area, on_fill);
+        let with = with_effects(&without, &[fx("pathfinder.add", json!({}))]);
+        assert!(crate::separate_type_path(&doc, &with).is_none(), "{what}");
+        let (canvas, apart) = (painted_faces(&doc, &with), painted_faces(&doc, &without));
+        assert!(!canvas.is_empty() && canvas.len() < apart.len(), "{what}: {} and {}", canvas.len(), apart.len());
+
+        let mut exported = doc.clone();
+        exported.insert(Some(layer), 0, with).unwrap();
+        let exported = painted(&bake_document(&exported).unwrap().layers[0]);
+        assert_eq!(exported.len(), canvas.len(), "{what}: {exported:?} and {canvas:?}");
+        for ((b, stroke), (want, want_stroke)) in exported.iter().zip(&canvas) {
+            let edges = [b.x0 - want.x0, b.x1 - want.x1, b.y0 - want.y0, b.y1 - want.y1];
+            assert!(edges.iter().all(|e| e.abs() < 1e-6), "{what}: {b:?} and {want:?}");
+            assert_eq!(stroke, want_stroke, "{what}");
+        }
+    }
 }
 
 /// An envelope in a linked opacity mask is projected with its strokes bent, in print artwork, which
