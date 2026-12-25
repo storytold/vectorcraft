@@ -61,6 +61,24 @@ fn envelopes(n: &Node, doc: &Document, f: &mut dyn FnMut(&Node)) {
     }
 }
 
+/// Does a clipping path in `n`, or in the symbols that it shows, cut one of the [`envelopes`] there,
+/// at any depth? With `cut`, one cuts `n` itself. `seen` holds the symbols looked at, by name, each
+/// with whether the art was cut.
+fn cuts_envelope<'a>(n: &'a Node, doc: &'a Document, cut: bool, seen: &mut HashSet<(&'a str, bool)>) -> bool {
+    let mut in_symbol = |name: &'a str| {
+        seen.insert((name, cut)) && doc.symbols.iter().find(|s| s.name == name).is_some_and(|s| cuts_envelope(&s.art, doc, cut, seen))
+    };
+    match &n.kind {
+        NodeKind::Envelope { .. } => cut && super::envelopes::recorded(n, doc),
+        NodeKind::SymbolInstance { symbol, .. } => in_symbol(symbol),
+        NodeKind::Text(t) => t.runs.iter().filter_map(|r| r.inline.as_ref()).any(|i| in_symbol(&i.symbol)),
+        NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
+            children.first().is_some_and(|c| super::clip_path(c).is_some()) && children.iter().any(|c| cuts_envelope(c, doc, true, seen))
+        }
+        _ => n.children().into_iter().flatten().any(|c| cuts_envelope(c, doc, cut, seen)),
+    }
+}
+
 /// How many objects of `doc`'s layers, opacity masks, symbols and pattern tiles are linked to a
 /// graphic style.
 pub(in crate::ai_editing) fn style_links(doc: &Document) -> usize {
@@ -1291,7 +1309,10 @@ impl Writer<'_> {
                 let count = self.live_envelopes(n, Place { moved: true, in_symbol: false, nest: 0 }, &mut held);
                 let room = limit.saturating_sub(others.len());
                 if count > 0 && room > 0 {
-                    others.extend(std::iter::repeat_n(reach(n), count.min(room)));
+                    // The reader compares an envelope in a symbol's art whole. Where a clipping path in
+                    // that art cuts it, the box of what shows can miss pages the envelope is on.
+                    let at = if cuts_envelope(n, doc, false, &mut HashSet::new()) { None } else { reach(n) };
+                    others.extend(std::iter::repeat_n(at, count.min(room)));
                 }
             });
         }
