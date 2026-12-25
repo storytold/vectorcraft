@@ -27,6 +27,7 @@ mod alternates_bar;
 mod artboards;
 pub(crate) mod bar_place;
 mod context_menu;
+pub(crate) mod context_widget;
 pub(crate) mod contour_bar;
 mod cursor;
 mod drops;
@@ -68,7 +69,8 @@ pub use selection::HoverObjectKey;
 pub(crate) use task_bar::{TASK_BAR_ACTIONS, TASK_BAR_CHIPS, has_colors, is_task_bar_action, read_hidden_task_bar_actions};
 pub use text_highlight::InvertTriangles;
 pub(crate) use tool_adapter::{
-    RotateViewCanvasTool, busy_tool, canvas_has_keys, drop_press, edit_in_progress, end_picks, in_gesture, pose_on_page, tool_enter, view_tool_held,
+    RotateViewCanvasTool, busy_tool, canvas_has_keys, drop_press, edit_in_progress, end_picks, in_gesture, pose_on_page, press_in_progress,
+    tool_enter, view_tool_held,
 };
 pub use tool_adapter::{apply_requests, dispatch, mods};
 
@@ -144,6 +146,10 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         crate::panels::retain_task_bar_paint_popover(app, ui, false, false);
         // No type editor shows to lose the keys: the marked text stays as typed.
         crate::type_editing::keep_marked_text(app);
+        // The canvas is not drawn, so the release of a press it gave the tool never reaches the tool.
+        if app.canvas.grab.is_some() && !ui.input(|i| i.pointer.any_down()) {
+            drop_press(app);
+        }
         home(app, ui, full);
         return;
     }
@@ -438,6 +444,8 @@ fn show_document_body(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: Bod
         return pressed;
     }
     if let Some(space) = output.space.as_ref() {
+        let held = context_widget::held(app, ui, canvas_id(win), output.press.phase);
+        let request = request.or(held.and_then(|at| context_widget::open(app, ui, space, at)));
         context_menu::show(app, ui, space, &output.response, request);
     }
     if let Some(tap) = output.multi_tap
@@ -621,7 +629,12 @@ fn show_body(
             // The bars give way to a drag, not to a click.
             let dragging = in_gesture(app, ui.ctx()) && ui.input(|i| i.pointer.is_decidedly_dragging());
             let comparing = font_comparison::active(app);
-            let task_bar = app.ui.task_bar && !revolve_editing(app) && !strip && !comparing && !dragging;
+            // The Context widget takes the task bar's place.
+            let context_widget = context_widget::showing(app);
+            if let Some(at) = context_widget::show(app, ui, space) {
+                (out.context_at, out.context_key) = (Some(at), false);
+            }
+            let task_bar = app.ui.task_bar && !revolve_editing(app) && !strip && !comparing && !dragging && !context_widget;
             let task_bar = task_bar.then(|| task_bar::task_bar(app, ui, space, !was_visible)).flatten();
             task_bar_visible = task_bar.is_some();
             PaintSlot::reserve(ui.painter()).extend(ui.ctx(), bar_shapes);

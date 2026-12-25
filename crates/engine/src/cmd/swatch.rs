@@ -8,11 +8,13 @@ use vectorcraft_doc::pattern::pattern_paint;
 use vectorcraft_doc::swatches::{LinkFn, PaintFn, color_name, map_node_paints, map_node_solid_paints, node_colors, visit_node_paints};
 use vectorcraft_doc::{Document, ImageBlob, NodeId, Selection};
 
+use super::library::{SwatchTarget, add_swatches};
 use super::paint::paint_from;
 use super::{
     CommandSpec, Result, Session, bad, bool_or, check_numbers, check_switches, cmd, color_value, has_doc, index, ok, str_param, switch_or, text_param,
 };
 use crate::EngineError;
+use crate::session::EditValidation;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -21,7 +23,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "New Swatch",
             ["Window", "Swatches"],
             None,
-            "{name?, color? | colors?: [colour | {swatch, tint?}] (one swatch each, in one undo step; #rrggbbaa and #rgba are refused; `{swatch, tint}` is the paint paint.setFill gives, so a tint of a global or spot color becomes a tint swatch) | swatch? | gradient? | pattern?: name (default: the current fill, an error when it is None), tint?: 0..100 (% of the global or spot `swatch`, or of the one the current fill links to), mode?: \"gray\"|\"rgb\"|\"hsb\"|\"lab\"|\"cmyk\"|\"web\" (convert the colour; lab: CIE L*a*b*, how spot colours are usually defined), global?, spot? (a spot colour, always global), group?: colour group name (solid colours only; default: ungrouped), none?: true (the None paint), paint?: {color | swatch, tint? | gradient} as paint.setFill takes them or {pattern: name} (instead of color, colors, swatch, tint, gradient, pattern and none: giving both is an error, as is a `paint` that gives none of them), keepModel?: bool (as paint.setFill; `paint` may hold its own, which goes before this one)} save a colour, gradient or pattern as a swatch. A tint of a global or spot colour (below 100%, without mode, global or spot) becomes a tint swatch, \"Name 40%\", linked to its base: it follows edits to the base and applies as that tint of it. A gradient swatch keeps the gradient's aspect (with or without start/end) and holds no link to the swatch its gradient came from, and a pattern swatch holds the pattern untransformed. Names are unique (\"Sky 2\"); a colour's default name is its values (\"C=10 M=20 Y=30 K=0\", \"R=255 G=128 B=0\", \"Gray K=40\", \"L=55 a=60 b=40\") → {name, names: [every new swatch]}",
+            "{name?, color? | colors?: [colour | {swatch, tint?}] (one swatch each, in one undo step; #rrggbbaa and #rgba are refused; `{swatch, tint}` is the paint paint.setFill gives, so a tint of a global or spot color becomes a tint swatch) | swatch? | gradient? | pattern?: name (default: the current fill, an error when it is None), tint?: 0..100 (% of the global or spot `swatch`, or of the one the current fill links to), mode?: \"gray\"|\"rgb\"|\"hsb\"|\"lab\"|\"cmyk\"|\"web\" (convert the colour; lab: CIE L*a*b*, how spot colours are usually defined), global?, spot? (a spot colour, always global), group?: colour group name (solid colours only; default: ungrouped), none?: true (the None paint), paint?: {color | swatch, tint? | gradient} as paint.setFill takes them or {pattern: name} (instead of color, colors, swatch, tint, gradient, pattern and none: giving both is an error, as is a `paint` that gives none of them), keepModel?: bool (as paint.setFill; `paint` may hold its own, which goes before this one), addToLibrary?: true (the current library, a new \"My Library\" when there is none) | id or name of a library (an unknown one is an error), newLibrary?: name of a library to make and make current (blank: \"My Library\"; instead of addToLibrary: asking for a library with both is an error); false for addToLibrary and null for either ask for none} save a colour, gradient or pattern as a swatch. addToLibrary and newLibrary also add each new swatch to that library under the swatch's name, numbered when another item of its kind there has it: a spot swatch, and a tint of one, as a spot color with its ink name, any other tint as the color it shows, a gradient without its placement, freeform points or swatch links, a pattern with the resources its art uses. An item with the same contents is not added again and keeps its name. The library is saved first, so when that fails the command is an error and makes no swatch; the undo step holds the swatches only, and undoing it, or a command.batch that rolls back, leaves the library as it is. An action records and plays the swatches without the library. Scripts and plug-ins can't ask for a library. A tint of a global or spot colour (below 100%, without mode, global or spot) becomes a tint swatch, \"Name 40%\", linked to its base: it follows edits to the base and applies as that tint of it. A gradient swatch keeps the gradient's aspect (with or without start/end) and holds no link to the swatch its gradient came from, and a pattern swatch holds the pattern untransformed. Names are unique (\"Sky 2\"); a colour's default name is its values (\"C=10 M=20 Y=30 K=0\", \"R=255 G=128 B=0\", \"Gray K=40\", \"L=55 a=60 b=40\") → {name, names: [every new swatch], library?: {id, items: [{kind: \"color\"|\"gradient\"|\"pattern\", name: its name in the library, existing: true for one that was there}]} (with addToLibrary or newLibrary)}",
             has_doc,
             swatch_new
         ),
@@ -215,28 +217,59 @@ fn swatch_new(s: &mut Session, p: &Value) -> Result<Value> {
         .collect::<Result<Vec<_>>>()?;
     // A name applies to a single new swatch.
     let requested = name_param(p, "name", C)?.filter(|_| paints.len() == 1);
-    let names = s.edit("New Swatch", |d, _| {
-        let mut names = vec![];
-        let mut free = d.free_swatch_names();
-        for paint in paints {
+    // Saved steps make the swatches only: they don't depend on a library, or add to one again.
+    let library = if s.replaying() { None } else { SwatchTarget::of(p, C)? };
+    if library.is_some() && s.script_in_run {
+        return Err(bad(C, "a script cannot change a library"));
+    }
+    let doc = &s.doc()?.doc;
+    let no_group = |g: &str| bad(C, format!("no colour group `{g}`"));
+    if let Some(g) = group.filter(|g| !doc.swatch_groups.iter().any(|x| x.name == *g)) {
+        return Err(no_group(g));
+    }
+    let mut free = doc.free_swatch_names();
+    let swatches: Vec<Swatch> = paints
+        .into_iter()
+        .map(|paint| {
             let name = match &requested {
                 Some(n) => free.take(n),
                 None => free.take_new(&paint),
             };
             // A tint swatch's kind is its base's.
             let tint = matches!(paint, Paint::Solid { swatch: Some(_), .. });
-            let swatch = Swatch { name: name.clone(), paint, global: global && !tint, spot: spot && !tint };
-            match group {
-                Some(g) => {
-                    d.swatch_groups.iter_mut().find(|x| x.name == g).ok_or_else(|| bad(C, format!("no colour group `{g}`")))?.swatches.push(swatch)
-                }
-                None => d.swatches.push(swatch),
-            }
-            names.push(name);
+            Swatch { name, paint, global: global && !tint, spot: spot && !tint }
+        })
+        .collect();
+    let names: Vec<String> = swatches.iter().map(|w| w.name.clone()).collect();
+    let put = |d: &mut Document, swatches: Vec<Swatch>| {
+        match group {
+            Some(g) => d.swatch_groups.iter_mut().find(|x| x.name == g).ok_or_else(|| no_group(g))?.swatches.extend(swatches),
+            None => d.swatches.extend(swatches),
         }
-        Ok(names)
-    })?;
-    Ok(json!({ "name": names[0], "names": names }))
+        Ok(())
+    };
+    // The library is saved first: one that can't be leaves the document without the swatches and
+    // without an undo step. Before that, the same edit is tried and not kept, so that one the
+    // document refuses leaves the library as it is.
+    let added = match library {
+        None => None,
+        Some(to) => {
+            let drop_edit = |stage: EditValidation<'_>| {
+                if let EditValidation::BeforeCommit { commit, .. } = stage {
+                    *commit = false;
+                }
+                Ok(())
+            };
+            s.edit_validated("New Swatch", |d, _| put(d, swatches.clone()), drop_edit)?;
+            Some(add_swatches(s, &to, &swatches, C)?)
+        }
+    };
+    s.edit("New Swatch", |d, _| put(d, swatches))?;
+    let mut r = json!({ "name": names[0], "names": names });
+    if let Some(added) = added {
+        r["library"] = added;
+    }
+    Ok(r)
 }
 
 /// A `colors` entry of `swatch.new` or `swatch.newGroup` that names a color swatch,
