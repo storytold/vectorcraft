@@ -447,6 +447,7 @@ fn advanced_fields_show_set_values_and_keep_untouched_ones() {
     assert_eq!((val(&d, "h_scale"), val(&d, "v_scale")), (json!("100.0"), json!("")));
     assert_eq!(val(&d, "language"), json!("English: USA"));
     assert_eq!(val(&dialog_for(json!({"language": "de"})).0, "language"), json!("German"));
+    assert_eq!(val(&dialog_for(json!({"language": "pt-BR"})).0, "language"), json!("Portuguese: Brazilian"));
     assert_eq!(val(&dialog_for(json!({"language": "x-file"})).0, "language"), json!("x-file"));
 
     let (mut d, o) = dialog_for(json!({"h_scale": 100.0, "language": "de"}));

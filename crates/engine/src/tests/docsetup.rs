@@ -199,13 +199,18 @@ fn the_further_indian_languages_are_document_and_text_languages() {
 }
 
 /// Icelandic, Estonian, Latvian, Lithuanian, Slovak, Slovenian, Hungarian, Romanian, Greek and
-/// Ukrainian: each is a document language that types its own quotes, new type takes its tag, each can
-/// be set on a text by name or tag, and a saved document keeps both.
+/// Ukrainian, and Canadian English and French, Brazilian Portuguese and Nynorsk: each is a document
+/// language that types its own quotes, new type takes its tag, each can be set on a text by name or
+/// tag, and a saved document keeps both.
 #[test]
 fn the_further_european_languages_are_document_and_text_languages() {
     let mut s = session();
     let id = create_text(&mut s, "a");
     for (name, tag, quoted) in [
+        ("English: Canadian", "en-CA", "“a ‘b’”"),
+        ("French: Canadian", "fr-CA", "«a “b”»"),
+        ("Portuguese: Brazilian", "pt-BR", "“a ‘b’”"),
+        ("Norwegian: Nynorsk", "nn", "«a ‘b’»"),
         ("Icelandic", "is", "„a ‚b‘“"),
         ("Estonian", "et", "„a ‚b‘“"),
         ("Latvian", "lv", "“a ‘b’”"),

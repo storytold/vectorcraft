@@ -1608,7 +1608,7 @@ fn catalog_lang(pdf: &[u8]) -> Option<String> {
 #[test]
 fn the_catalog_gives_the_document_language() {
     let mut d = doc(100.0, 100.0);
-    for (language, tag) in [(None, "en-US"), (Some("French"), "fr"), (Some("German: Swiss"), "de-CH")] {
+    for (language, tag) in [(None, "en-US"), (Some("French"), "fr"), (Some("German: Swiss"), "de-CH"), (Some("Portuguese: Brazilian"), "pt-BR")] {
         if let Some(language) = language {
             d.setup.language = language.into();
         }

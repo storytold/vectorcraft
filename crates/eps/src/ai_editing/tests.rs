@@ -9381,13 +9381,22 @@ fn the_language_of_type_comes_back() {
     let out = export_ai_editing(&doc, &opts()).unwrap();
     assert!(out.warnings.is_empty(), "{:?}", out.warnings);
     let languages = |t: &TextObject| t.runs.iter().map(|r| (r.text.clone(), r.style.language.clone())).collect::<Vec<_>>();
-    assert_eq!(languages(&only_text(&read_back(&doc))), languages(&t));
+    let back = only_text(&read_back(&doc));
+    assert_eq!(languages(&back), languages(&t));
+    // The regional languages come back as entries of the Language menus.
+    let regional: Vec<_> = back
+        .runs
+        .iter()
+        .filter(|r| matches!(r.style.language.as_deref(), Some("fr-CA" | "nn" | "pt-BR")))
+        .map(|r| vectorcraft_doc::setup::char_language_name(r.style.language.as_deref()))
+        .collect();
+    assert_eq!(regional, [Some("French: Canadian"), Some("Norwegian: Nynorsk"), Some("Portuguese: Brazilian")]);
     let decoded = text_document(&program(&doc));
     for (language, code) in held {
         assert_eq!(decoded.matches(&format!("/38 {code} ")).count(), 1, "{language}: {decoded}");
     }
     assert_eq!(decoded.matches("/38 ").count(), held.len(), "{decoded}");
-    for language in ["hr", "sr-Cyrl", "ur", "EN-gb", ""] {
+    for language in ["hr", "sr-Cyrl", "ur", "en-CA", "EN-gb", ""] {
         let doc = one_text(TextObject::point(craft_geom::Point::new(20.0, 40.0), "word", spoken(language)));
         assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::TYPE_ATTRIBUTES], "{language:?}");
         assert_eq!(only_text(&read_back(&doc)).runs[0].style.language, None, "{language:?}");

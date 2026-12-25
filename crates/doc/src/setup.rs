@@ -227,18 +227,28 @@ impl Quotes {
 pub const LANGUAGES: &[(&str, &str, Quotes)] = &[
     ("English: USA", "en-US", Quotes::ENGLISH),
     ("English: UK", "en-GB", Quotes { double: ['“', '”'], single: ['‘', '’'] }),
+    // The quotes of Canadian English, Brazilian Portuguese and Nynorsk: CLDR (`delimiters` in
+    // en_CA.xml, pt.xml and nn.xml of https://github.com/unicode-org/cldr/blob/main/common/main/),
+    // which inherit them (`↑↑↑`) from en.xml, root.xml and no.xml.
+    ("English: Canadian", "en-CA", Quotes::ENGLISH),
     ("German", "de", Quotes { double: ['„', '“'], single: ['‚', '‘'] }),
     ("German: Swiss", "de-CH", Quotes { double: ['«', '»'], single: ['‹', '›'] }),
     ("French", "fr", Quotes { double: ['«', '»'], single: ['‹', '›'] }),
+    // «…» outside, “…” inside: Office québécois de la langue française
+    // (https://vitrinelinguistique.oqlf.gouv.qc.ca/23363/la-ponctuation/guillemets/generalites-sur-les-guillemets).
+    // CLDR's fr_CA.xml has the inner pair the other way round (”…“).
+    ("French: Canadian", "fr-CA", Quotes { double: ['«', '»'], single: ['“', '”'] }),
     ("Italian", "it", Quotes { double: ['«', '»'], single: ['‘', '’'] }),
     ("Spanish", "es", Quotes { double: ['«', '»'], single: ['‘', '’'] }),
     ("Catalan", "ca", Quotes { double: ['«', '»'], single: ['‘', '’'] }),
     ("Portuguese", "pt", Quotes { double: ['«', '»'], single: ['‘', '’'] }),
+    ("Portuguese: Brazilian", "pt-BR", Quotes::ENGLISH),
     ("Dutch", "nl", Quotes { double: ['“', '”'], single: ['‘', '’'] }),
     ("Danish", "da", Quotes { double: ['»', '«'], single: ['›', '‹'] }),
     ("Swedish", "sv", Quotes { double: ['”', '”'], single: ['’', '’'] }),
     ("Finnish", "fi", Quotes { double: ['”', '”'], single: ['’', '’'] }),
     ("Norwegian", "nb", Quotes { double: ['«', '»'], single: ['‘', '’'] }),
+    ("Norwegian: Nynorsk", "nn", Quotes { double: ['«', '»'], single: ['‘', '’'] }),
     // The quotes of Icelandic, Estonian, Latvian, Lithuanian, Slovak, Slovenian, Hungarian,
     // Romanian, Greek and Ukrainian: CLDR (`delimiters` in is.xml, et.xml, lv.xml, lt.xml, sk.xml,
     // sl.xml, hu.xml, ro.xml, el.xml and uk.xml of
@@ -541,6 +551,30 @@ mod tests {
         }
     }
 
+    /// Canadian English and French, Brazilian Portuguese and Nynorsk have entries of their own, found
+    /// by name or tag, with their quotes; the languages they are variants of keep their names, tags
+    /// and quotes.
+    #[test]
+    fn regional_languages_stand_beside_their_languages() {
+        for (name, tag, expected) in [
+            ("English: Canadian", "en-CA", "“a ‘b’ c”"),
+            ("French: Canadian", "fr-CA", "«a “b” c»"),
+            ("Portuguese: Brazilian", "pt-BR", "“a ‘b’ c”"),
+            ("Norwegian: Nynorsk", "nn", "«a ‘b’ c»"),
+            ("English: UK", "en-GB", "“a ‘b’ c”"),
+            ("French", "fr", "«a ‹b› c»"),
+            ("Portuguese", "pt", "«a ‘b’ c»"),
+            ("Norwegian", "nb", "«a ‘b’ c»"),
+        ] {
+            assert_eq!((char_language(name), char_language(&tag.to_uppercase())), (Ok(Some(tag)), Ok(Some(tag))), "{name}");
+            assert_eq!((char_language_name(Some(tag)), language_tag(name)), (Some(name), Some(tag)));
+            let quotes = language_quotes(name).unwrap();
+            assert_eq!(quoted(quotes, "\"a 'b' c\""), expected, "{name}");
+            assert!(Quotes::DOUBLE_CHOICES.contains(&quotes.double) && Quotes::SINGLE_CHOICES.contains(&quotes.single), "{name}: {quotes:?}");
+        }
+        assert_eq!(LANGUAGES.first().map(|(name, tag, _)| (*name, *tag)), Some(("English: USA", "en-US")));
+    }
+
     /// Straight quotes become the language's: opening or closing by what comes before, inner
     /// quotes as single ones, and the context carried across pieces converted apart.
     #[test]
@@ -600,6 +634,7 @@ mod tests {
             // A stress mark of its own between the letter and the apostrophe.
             ("Ukrainian", "а\u{301}'я", "а\u{301}’я"),
             ("French", "l'eau 'non' d'or", "l’eau ‹non› d’or"),
+            ("French: Canadian", "l'eau 'non' d'or", "l’eau “non” d’or"),
             ("German", "Geht's 'gut'?", "Geht’s ‚gut‘?"),
             ("German", "'Guten\nMorgen'", "‚Guten\nMorgen‘"),
             ("Bulgarian", "'a \"b\" c'", "„a „b“ c“"),
