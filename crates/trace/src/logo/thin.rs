@@ -102,6 +102,16 @@ fn along(c: Rgb, a: Rgb, b: Rgb) -> (f64, f64) {
     (t, dist2(ac, ab.map(|v| t * v)))
 }
 
+/// The light that the pixel values `v` stand for, 0 to 255 as well.
+fn light(v: Rgb) -> Rgb {
+    v.map(|k| (k / 255.0).max(0.0).powf(GAMMA) * 255.0)
+}
+
+/// The pixel values that stand for `light`.
+fn pixel_values(light: Rgb) -> Rgb {
+    light.map(|k| (k / 255.0).max(0.0).powf(1.0 / GAMMA) * 255.0)
+}
+
 /// The squared distance from `c` to the nearest blend of `a` and `b`.
 fn off_blend2(c: Rgb, a: Rgb, b: Rgb) -> f64 {
     match along(c, a, b) {
@@ -113,26 +123,40 @@ fn off_blend2(c: Rgb, a: Rgb, b: Rgb) -> f64 {
 
 /// The same, whether the pixel values were blended or the light they stand for.
 fn off_any_blend2(c: Rgb, a: Rgb, b: Rgb) -> f64 {
-    let light = |v: Rgb| v.map(|k| (k / 255.0).max(0.0).powf(GAMMA));
     let (la, lb) = (light(a), light(b));
     let t = along(light(c), la, lb).0.clamp(0.0, 1.0);
-    let mix = [0, 1, 2].map(|k| (la[k] + t * (lb[k] - la[k])).powf(1.0 / GAMMA) * 255.0);
+    let mix = pixel_values([0, 1, 2].map(|k| la[k] + t * (lb[k] - la[k])));
     off_blend2(c, a, b).min(dist2(c, mix))
 }
 
-/// Whether `c` lies within `off2` (squared) of a mix of three of `colors`.
+/// Whether `c` lies within `off2` (squared) of a mix of three of `colors`, whether the pixel values
+/// were blended or the light they stand for.
 fn mix_of_three(c: Rgb, colors: &[Rgb], off2: f64) -> bool {
-    pairs(colors).any(|(a, b)| {
-        colors.iter().any(|&o| {
+    // A step of light changes a dark pixel value more than a bright one. Each channel counts by how much
+    // the value `c` has there changes, so that the nearest mix in light is about the nearest in values.
+    let slope = c.map(|k| (k.max(16.0) / 255.0).powf(1.0 - GAMMA));
+    let weighed = |v: Rgb| {
+        let l = light(v);
+        [0, 1, 2].map(|k| l[k] * slope[k])
+    };
+    let lights: Vec<Rgb> = colors.iter().map(|q| weighed(*q)).collect();
+    let of_light = |mix: Rgb| dist2(c, pixel_values([0, 1, 2].map(|k| mix[k] / slope[k]))) < off2;
+    mixes_of_three(c, colors).any(|mix| dist2(c, mix) < off2) || mixes_of_three(weighed(c), &lights).any(of_light)
+}
+
+/// For every three of `colors`, the point on their plane nearest to `c`, where that is a mix of them.
+fn mixes_of_three(c: Rgb, colors: &[Rgb]) -> impl Iterator<Item = Rgb> + '_ {
+    pairs(colors).flat_map(move |(a, b)| {
+        colors.iter().filter_map(move |&o| {
             // The weights of `a`, `b` and `o` nearest to `c`, on the plane of the three.
             let (u, v, p) = (sub(a, o), sub(b, o), sub(c, o));
             let (uu, uv, vv, pu, pv) = (dot(u, u), dot(u, v), dot(v, v), dot(p, u), dot(p, v));
             let det = uu * vv - uv * uv;
             if det < 1.0 {
-                return false;
+                return None;
             }
             let (s, t) = ((pu * vv - pv * uv) / det, (pv * uu - pu * uv) / det);
-            s >= 0.0 && t >= 0.0 && s + t <= 1.0 && dist2(p, [0, 1, 2].map(|k| s * u[k] + t * v[k])) < off2
+            (s >= 0.0 && t >= 0.0 && s + t <= 1.0).then(|| [0, 1, 2].map(|k| o[k] + s * u[k] + t * v[k]))
         })
     })
 }
@@ -886,6 +910,35 @@ mod tests {
         };
         assert!(thin_colours(&line([177, 138, 177]), 60, 40, &[red, blue], 8).is_empty());
         assert_eq!(thin_colours(&line(green), 60, 40, &[red, blue], 8), vec![green]);
+    }
+
+    /// A gray line that mixes the light of pure red, green and blue beside it is no color of its own,
+    /// though no blend of their pixel values comes near it. A dark gray one is.
+    #[test]
+    fn a_mix_of_the_light_of_three_colors_beside_it_is_no_color() {
+        let (red, green, blue) = ([255, 0, 0], [0, 255, 0], [0, 0, 255]);
+        let line = |gray: u8| {
+            image(|x, _| match x {
+                20..27 => red,
+                27 => green,
+                30 => [gray; 3],
+                33..41 => blue,
+                _ => [255; 3],
+            })
+        };
+        // A third of the light in each channel.
+        assert!(thin_colours(&line(155), 60, 40, &[red, green, blue], 8).is_empty());
+        assert_eq!(thin_colours(&line(30), 60, 40, &[red, green, blue], 8), vec![[30; 3]]);
+    }
+
+    /// A color six RGB steps from a mix of the light of three colors is such a mix, also where it has
+    /// little of one channel. One no mix comes near is not.
+    #[test]
+    fn a_mix_of_the_light_of_three_colors_may_be_some_levels_off() {
+        let pure = [[255.0, 0.0, 0.0], [0.0, 255.0, 0.0], [0.0, 0.0, 255.0]];
+        assert!(mix_of_three([189.0, 189.0, 43.0], &pure, BLEND_OFF.powi(2)));
+        assert!(mix_of_three([244.0, 162.0, 45.0], &[[230.0, 0.0, 18.0], [255.0, 220.0, 0.0], [0.0, 60.0, 160.0]], BLEND_OFF.powi(2)));
+        assert!(!mix_of_three([30.0; 3], &pure, BLEND_OFF.powi(2)));
     }
 
     /// Four rules a pixel wide down a tall image, in two colors by turns: every row has the same four
