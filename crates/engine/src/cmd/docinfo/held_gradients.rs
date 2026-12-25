@@ -18,18 +18,68 @@ pub(super) struct Gradients {
     pub sources: Vec<String>,
 }
 
+impl Gradients {
+    fn extend(&mut self, more: Self) {
+        self.names.extend(more.names);
+        self.sources.extend(more.sources);
+    }
+}
+
 /// The objects of a symbol's art that an instance changes, as it shows them, by the address of the
 /// object in the art.
 type Changes = HashMap<*const Node, Node>;
 
-/// An object still to be read.
-struct Pending<'a> {
-    node: &'a Node,
-    changes: Option<Rc<Changes>>,
-    /// The root of a mask's or a symbol's art, which draws even when it is hidden.
-    root: bool,
-    /// Whether a Repeater paints the object in one solid color. Its opacity mask still applies.
+/// The names and the sources found so far.
+#[derive(Default)]
+struct Seen {
+    names: HashSet<String>,
+    sources: HashSet<String>,
+}
+
+impl Seen {
+    /// Those of `more` not found before, which count as found from now on.
+    fn new_in(&mut self, more: &Gradients) -> Gradients {
+        Gradients {
+            names: more.names.iter().filter(|n| self.names.insert((*n).clone())).cloned().collect(),
+            sources: more.sources.iter().filter(|s| self.sources.insert((*s).clone())).cloned().collect(),
+        }
+    }
+}
+
+/// The art of a symbol of the document, as an instance that changes no part of it shows it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct SymbolArt<'a> {
+    name: &'a str,
+    /// Whether a Repeater paints the art in one solid color. The opacity masks in it still apply.
     colored: bool,
+}
+
+/// An object, or the art of a symbol, still to be read.
+enum Pending<'a> {
+    Object {
+        node: &'a Node,
+        changes: Option<Rc<Changes>>,
+        /// The root of a mask's or a symbol's art, which draws even when it is hidden.
+        root: bool,
+        /// Whether a Repeater paints the object in one solid color. Its opacity mask still applies.
+        colored: bool,
+    },
+    Symbol(SymbolArt<'a>),
+}
+
+/// A part of some art, in paint order.
+#[derive(Clone)]
+enum Part<'a> {
+    /// The gradients an object paints that no object before it in the art does.
+    Own(Rc<Gradients>),
+    /// A symbol the art shows.
+    Symbol(SymbolArt<'a>),
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: how many objects [`HeldGradients::parts`] read on this thread.
+    static OBJECTS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The members of `n` that draw what they contain, as `changes` shows them. A compound path and a
@@ -60,7 +110,8 @@ fn colors_members(n: &Node) -> bool {
     matches!(&n.kind, NodeKind::Repeat(spec) if spec.samples_colors())
 }
 
-/// Finds the gradients objects contain in masks and symbols, reading each object of that art once.
+/// Finds the gradients objects contain in masks and symbols. The art of a symbol is read once for all
+/// the instances that change no part of it, whatever masks they have and wherever they are.
 pub(super) struct HeldGradients<'a> {
     d: &'a Document,
     spots: &'a HashSet<&'a str>,
@@ -76,8 +127,11 @@ pub(super) struct HeldGradients<'a> {
     /// The symbols each type object read so far shows inline.
     inline: HashMap<*const Node, Rc<[&'a str]>>,
     changes: HashMap<*const Node, Rc<Changes>>,
-    /// The gradients in the whole art of each symbol, for an instance that changes no part of it.
-    whole: HashMap<&'a str, Rc<Gradients>>,
+    /// The parts of each symbol's art read so far ([`Self::parts`]).
+    art: HashMap<SymbolArt<'a>, Rc<[Part<'a>]>>,
+    /// The gradients in the art of each symbol that an object on the layers shows, those of the
+    /// symbols in that art included.
+    whole: HashMap<SymbolArt<'a>, Rc<Gradients>>,
 }
 
 impl<'a> HeldGradients<'a> {
@@ -92,7 +146,18 @@ impl<'a> HeldGradients<'a> {
             drawn.insert(std::ptr::from_ref(n), colored);
             pending.extend(drawn_members(n, None).into_iter().map(|c| (c, colored || colors_members(n))));
         }
-        Self { d, spots, members, drawn, symbols, own: HashMap::new(), inline: HashMap::new(), changes: HashMap::new(), whole: HashMap::new() }
+        Self {
+            d,
+            spots,
+            members,
+            drawn,
+            symbols,
+            own: HashMap::new(),
+            inline: HashMap::new(),
+            changes: HashMap::new(),
+            art: HashMap::new(),
+            whole: HashMap::new(),
+        }
     }
 
     /// Adds to `names` and `sources`, the gradients object `n` paints itself, those it contains
@@ -113,39 +178,75 @@ impl<'a> HeldGradients<'a> {
     /// The gradients that `n` contains in its opacity mask and in the art of the symbols it shows,
     /// those nested in that art included. A Repeater around `n` paints it in one solid color when
     /// `colored`.
-    fn of(&mut self, n: &'a Node, colored: bool) -> Rc<Gradients> {
-        let extras = n.extras();
-        let symbol = match &n.kind {
-            NodeKind::SymbolInstance { symbol, .. }
-                if !colored && extras.mask.is_none() && extras.repeater_color.is_none() && extras.symbol_overrides.is_empty() =>
-            {
-                Some(symbol.as_str())
-            }
-            _ => None,
-        };
-        if let Some(found) = symbol.and_then(|s| self.whole.get(s)) {
-            return found.clone();
-        }
+    fn of(&mut self, n: &'a Node, colored: bool) -> Gradients {
         let mut pending = vec![];
         self.push_held(n, colored, &mut pending);
-        let found = Rc::new(self.read(pending));
-        if let Some(s) = symbol {
-            self.whole.insert(s, found.clone());
+        let (mut found, mut seen) = (Gradients::default(), Seen::default());
+        for part in self.parts(pending) {
+            let more = match part {
+                Part::Own(own) => own,
+                Part::Symbol(s) => self.whole(s),
+            };
+            found.extend(seen.new_in(&more));
         }
         found
     }
 
-    /// The gradients of `pending` and of everything in it, in paint order. An object that a symbol
-    /// shows inside itself is read once.
-    fn read(&mut self, mut pending: Vec<Pending<'a>>) -> Gradients {
-        let mut found = Gradients::default();
-        let (mut names, mut sources) = (HashSet::new(), HashSet::new());
+    /// The gradients in the art of symbol `s` and of the symbols in it, in paint order. A symbol that
+    /// shows itself is taken once.
+    fn whole(&mut self, s: SymbolArt<'a>) -> Rc<Gradients> {
+        if let Some(found) = self.whole.get(&s) {
+            return found.clone();
+        }
+        let (mut found, mut seen) = (Gradients::default(), Seen::default());
+        let mut taken = HashSet::new();
+        let mut pending = vec![Part::Symbol(s)];
+        while let Some(part) = pending.pop() {
+            match part {
+                Part::Own(own) => found.extend(seen.new_in(&own)),
+                Part::Symbol(s) if taken.insert(s) => pending.extend(self.art_parts(s).iter().rev().cloned()),
+                Part::Symbol(_) => {}
+            }
+        }
+        let found = Rc::new(found);
+        self.whole.insert(s, found.clone());
+        found
+    }
+
+    /// The parts of the art of symbol `s`; none when the document has no such symbol.
+    fn art_parts(&mut self, s: SymbolArt<'a>) -> Rc<[Part<'a>]> {
+        if let Some(parts) = self.art.get(&s) {
+            return parts.clone();
+        }
+        let root = self.symbols.get(s.name).map(|&node| Pending::Object { node, changes: None, root: true, colored: s.colored });
+        let parts: Rc<[Part<'a>]> = self.parts(root.into_iter().collect()).into();
+        self.art.insert(s, parts.clone());
+        parts
+    }
+
+    /// The parts of `pending` and of everything in it but the art of the symbols it shows unchanged,
+    /// in paint order, each gradient and each symbol once. An object that a changed instance shows
+    /// inside itself is read once.
+    fn parts(&mut self, mut pending: Vec<Pending<'a>>) -> Vec<Part<'a>> {
+        let mut parts = vec![];
+        let (mut seen, mut symbols) = (Seen::default(), HashSet::new());
         let mut read = HashSet::new();
-        while let Some(Pending { node, changes, root, colored }) = pending.pop() {
+        while let Some(next) = pending.pop() {
+            let (node, changes, root, colored) = match next {
+                Pending::Object { node, changes, root, colored } => (node, changes, root, colored),
+                Pending::Symbol(s) => {
+                    if symbols.insert(s) {
+                        parts.push(Part::Symbol(s));
+                    }
+                    continue;
+                }
+            };
             let at = std::ptr::from_ref(node);
             if !read.insert((at, changes.as_ref().map(Rc::as_ptr), colored)) {
                 continue;
             }
+            #[cfg(test)]
+            OBJECTS_READ.with(|n| n.set(n.get() + 1));
             let changed = changes.as_ref().and_then(|c| c.get(&at));
             let shown = changed.unwrap_or(node);
             if !draws(shown) && !(root && shown.opacity > 0.0) {
@@ -163,15 +264,17 @@ impl<'a> HeldGradients<'a> {
                         }
                     },
                 };
-                found.names.extend(own.names.iter().filter(|n| names.insert((*n).clone())).cloned());
-                found.sources.extend(own.sources.iter().filter(|s| sources.insert((*s).clone())).cloned());
+                let own = seen.new_in(&own);
+                if !own.names.is_empty() || !own.sources.is_empty() {
+                    parts.push(Part::Own(Rc::new(own)));
+                }
             }
             for child in drawn_members(node, changes.as_deref()).into_iter().rev() {
-                pending.push(Pending { node: child, changes: changes.clone(), root: false, colored: colored || colors_members(node) });
+                pending.push(Pending::Object { node: child, changes: changes.clone(), root: false, colored: colored || colors_members(node) });
             }
             self.push_held(node, colored, &mut pending);
         }
-        found
+        parts
     }
 
     fn gradients_of(&self, n: &Node) -> Gradients {
@@ -188,20 +291,21 @@ impl<'a> HeldGradients<'a> {
         }
         let extras = n.extras();
         if let Some(mask) = extras.mask.as_deref().filter(|m| !m.disabled) {
-            pending.push(Pending { node: &mask.art, changes: None, root: true, colored: false });
+            pending.push(Pending::Object { node: &mask.art, changes: None, root: true, colored: false });
         }
         match &n.kind {
             NodeKind::SymbolInstance { symbol, .. } => {
                 if let Some(art) = self.symbols.get(symbol.as_str()).copied() {
                     let colored = colored || extras.repeater_color.is_some();
-                    pending.push(Pending { node: art, changes: self.changes_of(art, n), root: true, colored });
+                    pending.push(match self.changes_of(art, n) {
+                        Some(changes) => Pending::Object { node: art, changes: Some(changes), root: true, colored },
+                        None => Pending::Symbol(SymbolArt { name: symbol, colored }),
+                    });
                 }
             }
             NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()) => {
-                for symbol in self.inline_symbols(n, t).iter().rev() {
-                    if let Some(art) = self.symbols.get(symbol).copied() {
-                        pending.push(Pending { node: art, changes: None, root: true, colored: false });
-                    }
+                for &name in self.inline_symbols(n, t).iter().rev() {
+                    pending.push(Pending::Symbol(SymbolArt { name, colored: false }));
                 }
             }
             _ => {}
@@ -245,6 +349,7 @@ mod tests {
     use serde_json::{Value, json};
     use vectorcraft_doc::{NodeId, OpacityMask, SymbolOverride};
 
+    use super::OBJECTS_READ;
     use crate::Session;
 
     fn ramp(kind: &str) -> Value {
@@ -367,6 +472,38 @@ mod tests {
         })
         .unwrap();
         assert_eq!(listed(&mut s), [entry(outer), entry(word)]);
+    }
+
+    /// The art of a symbol is read once for all its instances: those with opacity masks of their own,
+    /// a plain one and those in the art of two other symbols.
+    #[test]
+    fn instances_with_masks_and_other_symbols_read_a_symbol_s_art_once() {
+        let objects_read = |squares: usize| {
+            let mut s = session();
+            let art: Vec<u64> = (0..squares).map(|_| square(&mut s, "Art").0).collect();
+            fill(&mut s, NodeId(art[0]), "radial");
+            s.execute("select.set", &json!({"ids": art})).unwrap();
+            let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+            let mark = symbol(&mut s, "Mark", group);
+            symbol(&mut s, "First", mark);
+            let place =
+                |s: &mut Session| NodeId(s.execute("symbol.place", &json!({"name": "Mark", "x": 100, "y": 100})).unwrap()["id"].as_u64().unwrap());
+            let again = place(&mut s);
+            symbol(&mut s, "Second", again);
+            place(&mut s);
+            for _ in 0..3 {
+                let (masked, art) = (place(&mut s), square(&mut s, "Mask"));
+                fill(&mut s, art, "conic");
+                mask(&mut s, masked, art);
+            }
+            OBJECTS_READ.set(0);
+            let i = info(&mut s, false);
+            let gradients: Vec<_> = i["gradientObjects"].as_array().unwrap().iter().map(|o| o["gradients"].clone()).collect();
+            let (plain, masked) = (json!(["Radial gradient"]), json!(["Radial gradient", "Conic gradient"]));
+            assert_eq!(gradients, [plain.clone(), plain.clone(), plain, masked.clone(), masked.clone(), masked]);
+            OBJECTS_READ.get()
+        };
+        assert_eq!(objects_read(6) - objects_read(2), 4);
     }
 
     /// An instance of a dynamic symbol is listed with the gradients it shows: a part it paints in a
