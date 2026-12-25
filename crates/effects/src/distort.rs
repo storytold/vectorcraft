@@ -369,14 +369,16 @@ pub(crate) fn reference(p: &Value) -> usize {
     num(p, "reference", 4.0).clamp(0.0, 8.0) as usize
 }
 
-/// The [`REFERENCE_MAP`] of params `p`, scaled so that its largest coefficient is 1: the point it
-/// gives does not depend on its scale. `None` when there is none, or it has no inverse.
+/// The [`REFERENCE_MAP`] of params `p`, at its own scale: a raster effect whose distance does not
+/// scale adds to the bounds what it adds in the file. One with extreme coefficients is scaled so that
+/// the largest is 1, to have a finite inverse. `None` when there is none, or it has no inverse.
 pub(crate) fn reference_map(p: &Value) -> Option<Affine> {
     let m: [f64; 4] = numbers(p.get(REFERENCE_MAP)?)?;
     let largest = m.iter().fold(0.0, |most: f64, v| most.max(v.abs()));
     let [a, b, c, d] = m.map(|v| v / largest);
     let map = Affine::new([a, b, c, d, 0.0, 0.0]);
-    (map.is_finite() && map.determinant().abs() > 1e-9).then_some(map)
+    let sized = if (1e-100..1e100).contains(&largest) { Affine::new([m[0], m[1], m[2], m[3], 0.0, 0.0]) } else { map };
+    (map.is_finite() && map.determinant().abs() > 1e-9).then_some(sized)
 }
 
 /// Finds the reference point of effect `id` with merged params `p` when it is a Transform effect in
