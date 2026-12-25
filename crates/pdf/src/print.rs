@@ -699,7 +699,7 @@ impl Placing {
         self.check_limit((left >= 0).then_some(()))?;
         self.check_limit((level.is_none_or(|at| self.heights.deepest(doc, &g, at) <= vectorcraft_doc::depth::MAX_DRAWN_DEPTH)).then_some(()))?;
         self.undistorted |= vectorcraft_effects::holds_distorted_repeater(doc, n, Default::default());
-        g.appearance.effects = n.appearance.effects.clone();
+        g.appearance.effects = n.effects_as_group();
         g.extras_mut().attrs = n.extras().attrs.clone();
         self.budget = left;
         Some(g)
@@ -1419,6 +1419,38 @@ mod repeater_review_tests {
             }
             assert!(matches!(doc.node(hidden_id).unwrap().kind, NodeKind::Repeat(_)));
         }
+    }
+
+    /// The group that separations make of a repainting Repeater leaves out the Repeater's visible
+    /// Pathfinder effect and keeps the hidden one. A real group around a Repeater keeps its effect.
+    #[test]
+    fn separations_do_not_combine_a_repeaters_art_by_its_pathfinder_effect() {
+        use craft_geom::shapes;
+        use vectorcraft_doc::{Appearance, Effect, RepeatKind, RepeatSpec};
+
+        let effect = |id: &str, visible| Effect { id: id.into(), params: serde_json::json!({}), visible };
+        let effects = vec![effect("pathfinder.add", true), effect("pathfinder.divide", false)];
+        let mut doc = Document::new(100.0, 100.0);
+        let square = |id| Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default_art());
+        let mut repeat = RepeatSpec::repeater(vec![Arc::new(square(doc.alloc_id()))], Arc::new(square(doc.alloc_id())));
+        let RepeatKind::Repeater(grid) = &mut repeat.kind else { panic!("Repeater") };
+        grid.backdrop.colorizer = vectorcraft_doc::repeater::BackdropMode::BackdropContent;
+        let repeater = |doc: &mut Document| Node::new(doc.alloc_id(), NodeKind::Repeat(repeat.clone()));
+
+        let member = Arc::new(repeater(&mut doc));
+        let objects = [repeater(&mut doc), Node::group(doc.alloc_id(), vec![member])];
+        let ids = objects.map(|mut n| {
+            n.appearance.effects = effects.clone();
+            let id = n.id;
+            doc.insert(doc.default_layer(), usize::MAX, n).unwrap();
+            id
+        });
+
+        assert!(!place_repainted_instances(&mut doc, false).placement_limited);
+        let [placed, group] = ids.map(|id| doc.node(id).unwrap());
+        assert!(matches!(placed.kind, NodeKind::Group { .. }), "the art is placed");
+        assert_eq!(placed.appearance.effects, effects[1..]);
+        assert_eq!(group.appearance.effects, effects, "a real group");
     }
 
     #[test]

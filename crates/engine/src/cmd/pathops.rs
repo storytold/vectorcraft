@@ -6,7 +6,7 @@ use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
-use craft_geom::{Affine, FillRule, PathData, Rect, SubPath};
+use craft_geom::{Affine, BezPath, FillRule, Line, PathData, Rect, Shape as _, SubPath};
 use craft_pathops as po;
 use craft_pathops::{BoolOp, PathfinderOp};
 use serde_json::{Value, json};
@@ -179,7 +179,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Divide Objects Below",
             ["Object", "Path"],
             None,
-            "{} cut the objects below with the selected path (which is removed); a key of a blend stays one path, with the pieces as its subpaths → {ids}",
+            "{} cut the objects below with the selected path, which is removed, or stays with an error when it cuts none; an open path cuts along the line that is drawn, without closing it; a key of a blend stays one path, with the pieces as its subpaths → {ids, warning?: an object could not be cut}",
             has_selected_path,
             divide_objects_below
         ),
@@ -2029,7 +2029,7 @@ fn makes_art_with_others(d: &Document, n: &Node) -> bool {
 
 /// Does a Pathfinder operation make what group `n` draws from the paths in it, without the looks of
 /// the groups in it: is it a compound shape, or has it a Pathfinder effect other than Trap?
-fn cuts_members(n: &Node) -> bool {
+pub(super) fn cuts_members(n: &Node) -> bool {
     let cuts = |e: &Effect| e.visible && vectorcraft_render::effects::takes_pathfinder_options(&e.id);
     n.is_compound_shape() || (vectorcraft_render::effects::has_pathfinder(n) && n.appearance.effects.iter().any(cuts))
 }
@@ -2817,7 +2817,9 @@ pub(crate) fn styled_copy(d: &mut Document, l: &Node, items: Vec<AppearanceItem>
 
 /// What stands for object `l` once its appearance became `parts` (paint order): the one part (in a
 /// group when it has effects of its own) or a group of them, with `l`'s transparency, name, opacity
-/// mask, effects, and hidden, locked and knockout-shape states. `None` without parts.
+/// mask, effects, and hidden, locked and knockout-shape states. A group leaves out `l`'s visible
+/// Pathfinder effects, which do nothing on `l` and would combine the parts
+/// ([`Node::effects_as_group`]). `None` without parts.
 pub(crate) fn assemble(d: &mut Document, l: &Node, mut parts: Vec<Node>) -> Option<Node> {
     let root = match parts.len() {
         0 => return None,
@@ -2828,7 +2830,8 @@ pub(crate) fn assemble(d: &mut Document, l: &Node, mut parts: Vec<Node>) -> Opti
     (root.visible, root.locked, root.knockout_shape) = (l.visible, l.locked, l.knockout_shape);
     root.name = l.name.clone();
     root.extras_mut().mask = l.extras().mask.clone();
-    root.appearance.effects = l.appearance.effects.clone();
+    let group = matches!(root.kind, NodeKind::Group { .. });
+    root.appearance.effects = if group { l.effects_as_group() } else { l.appearance.effects.clone() };
     Some(root)
 }
 
@@ -3443,15 +3446,110 @@ fn clean_up(s: &mut Session, p: &Value) -> Result<Value> {
 
 // ---------- Divide Objects Below ----------
 
+/// Whether `sp` is an open path that Divide Objects Below cuts along as a line. One whose last anchor
+/// sits on its first, as near as path operations tell points apart, cuts out the area inside it as a
+/// closed path does.
+fn is_open_line(sp: &SubPath) -> bool {
+    !sp.closed && sp.anchors.first().zip(sp.anchors.last()).is_some_and(|(a, b)| a.p.distance(b.p) >= po::DEFAULT_PRECISION)
+}
+
+/// A cutter with open lines ([`is_open_line`]).
+struct Lines {
+    /// The path and its fill rule.
+    path: PathData,
+    rule: FillRule,
+    /// Its open lines, and the outline of what its closed subpaths fill.
+    cuts: PathData,
+    /// The straight line between the ends of each open line, which closes it.
+    closings: Vec<Line>,
+}
+
+impl Lines {
+    /// The two sides of `part` when the cutter, closed, divides it and no line that closes it enters
+    /// `part`: then the drawn lines alone make the cut. The planar map leaves out the piece that some
+    /// curves cut off (#14849), and it refuses very complex paths.
+    fn closed_cut(&self, part: &PathData, outline: &BezPath) -> Option<[PathData; 2]> {
+        if self.closings.iter().any(|line| enters(*line, outline)) {
+            return None;
+        }
+        let side = |op| po::try_boolean(part, FillRule::NonZero, &self.path, self.rule, op, po::DEFAULT_PRECISION).ok().filter(|p| !p.is_empty());
+        let inside = side(BoolOp::Intersect)?;
+        Some([side(BoolOp::Difference)?, inside])
+    }
+}
+
+/// Whether `line` meets the closed `outline` or starts inside it.
+fn enters(line: Line, outline: &BezPath) -> bool {
+    outline.winding(line.p0) != 0 || outline.segments().any(|s| !s.intersect_line(line).is_empty())
+}
+
+/// The pieces of the area `rule` fills in `path`, cut along every line of `cutter`: one for each
+/// piece of a part that the cutter cuts in two or more, after one with the parts it doesn't. `None`
+/// when it cuts none.
+fn cut_along(path: &PathData, rule: FillRule, cutter: &Lines) -> std::result::Result<Option<Vec<PathData>>, String> {
+    // Lines inside the fill, where the path crosses itself, don't cut it.
+    let whole = po::try_normalize(path, rule).map_err(|e| e.to_string())?;
+    let shapes = [po::Shape::new(cutter.cuts.clone(), FillRule::NonZero, 1), po::Shape::new(whole.clone(), FillRule::NonZero, 0)];
+    let faces = po::try_pathfinder_with(PathfinderOp::Divide, &shapes, po::DEFAULT_PRECISION);
+    let refused = faces.as_ref().err().map(|e| format!("{e} to cut with the open path"));
+    let parts: Vec<(Rect, BezPath, PathData)> =
+        super::draw2::components(&whole).into_iter().filter_map(|part| Some((part.bounds()?, part.to_bezpath(), part))).collect();
+    let mut faces_of = vec![vec![]; parts.len()];
+    for face in faces.unwrap_or_default().into_iter().filter(|face| face.key == 0) {
+        let Some(at) = po::interior_point(&face.path) else { continue };
+        if let Some(part) = parts.iter().position(|(bounds, outline, _)| bounds.contains(at) && outline.winding(at) != 0) {
+            // A line that runs into a loop of the cutter would stay in the outline around the loop.
+            faces_of[part].push(po::try_normalize(&face.path, FillRule::NonZero).map_err(|e| e.to_string())?);
+        }
+    }
+    let reach = cutter.path.bounds().unwrap_or_default();
+    let (mut uncut, mut pieces) = (vec![], vec![]);
+    for ((bounds, outline, part), faces) in parts.into_iter().zip(faces_of) {
+        let area: f64 = faces.iter().map(|face| face.to_bezpath().area().abs()).sum();
+        let adds_up = (area - outline.area().abs()).abs() <= po::DEFAULT_PRECISION * (part.length() + cutter.cuts.length());
+        if faces.len() > 1 && adds_up {
+            pieces.extend(faces);
+        } else if !bounds.overlaps(reach) {
+            uncut.extend(part.subpaths);
+        } else if let Some(sides) = cutter.closed_cut(&part, &outline) {
+            pieces.extend(sides.iter().flat_map(super::draw2::components));
+        } else if let Some(e) = &refused {
+            return Err(e.clone());
+        } else if faces.len() > 1 {
+            return Err("the pieces don't add up to the object".into());
+        } else {
+            uncut.extend(part.subpaths);
+        }
+    }
+    if pieces.is_empty() {
+        return Ok(None);
+    }
+    if !uncut.is_empty() {
+        pieces.insert(0, PathData::new(uncut));
+    }
+    Ok(Some(pieces))
+}
+
 fn divide_objects_below(s: &mut Session, _: &Value) -> Result<Value> {
     let roots = selected_roots(s)?;
     let [cutter_id] = roots[..] else { return Err(EngineError::Other("Divide Objects Below: select exactly one path".into())) };
-    let ids = s.edit("Divide Objects Below", |d, sel| {
+    let failure = |e: &str| format!("Divide Objects Below: {e}");
+    let (ids, failed) = s.edit("Divide Objects Below", |d, sel| {
         let cutter = d.node(cutter_id).cloned().ok_or(EngineError::NoNode(cutter_id))?;
         let Some((cpath, crule)) = node_path(&cutter).filter(|_| !matches!(cutter.kind, NodeKind::Text(_))) else {
             return Err(EngineError::Other("Divide Objects Below: select a path".into()));
         };
         let Some(cb) = cpath.bounds() else { return Err(EngineError::Other("empty cutter".into())) };
+        // An open path cuts as it is drawn. Its closed subpaths, if any, cut along the outline of what they fill.
+        let (open, closed): (Vec<SubPath>, Vec<SubPath>) = cpath.subpaths.iter().cloned().partition(is_open_line);
+        let lines = if open.is_empty() {
+            None
+        } else {
+            let mut cuts = po::try_normalize(&PathData::new(closed), crule).map_err(|e| EngineError::Other(failure(&e.to_string())))?;
+            let closings = open.iter().filter_map(|sp| Some(Line::new(sp.anchors.first()?.p, sp.anchors.last()?.p))).collect();
+            cuts.subpaths.extend(open);
+            Some(Lines { path: cpath.clone(), rule: crule, cuts, closings })
+        };
         let cutter_pos = d.index_path(cutter_id).unwrap_or_default();
         let mut targets = vec![];
         for l in &d.layers {
@@ -3474,30 +3572,50 @@ fn divide_objects_below(s: &mut Session, _: &Value) -> Result<Value> {
                 && editable(*id)
                 && d.is_visible(*id)
                 && d.index_path(*id).is_some_and(|ip| ip < cutter_pos)
-                && d.node(*id).and_then(Node::geometric_bounds).is_some_and(|b| b.intersect(cb).area() > 0.0)
+                && d.node(*id).and_then(Node::geometric_bounds).is_some_and(|b| b.overlaps(cb))
         });
         drop(editable);
         let mut out = vec![];
+        let mut failed = None;
         let mut cut = Beside::replacing(d, &[targets.as_slice(), &[cutter_id]].concat());
         for t in targets {
             let Some(n) = d.node(t).cloned() else { continue };
             let Some((tp, tr)) = node_path(&n) else { continue };
-            let inside = po::boolean(&tp, tr, &cpath, crule, BoolOp::Intersect);
-            let outside = po::boolean(&tp, tr, &cpath, crule, BoolOp::Difference);
-            if inside.is_empty() || outside.is_empty() {
-                continue;
-            }
-            let pieces: Vec<Node> = [outside, inside].into_iter().map(|piece| shape_node(d, piece, Some(&n))).collect();
+            let pieces = if let Some(lines) = &lines {
+                match cut_along(&tp, tr, lines) {
+                    Ok(Some(pieces)) => pieces,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        failed.get_or_insert(e);
+                        continue;
+                    }
+                }
+            } else {
+                let inside = po::boolean(&tp, tr, &cpath, crule, BoolOp::Intersect);
+                let outside = po::boolean(&tp, tr, &cpath, crule, BoolOp::Difference);
+                if inside.is_empty() || outside.is_empty() {
+                    continue;
+                }
+                vec![outside, inside]
+            };
+            let pieces: Vec<Node> = pieces.into_iter().map(|piece| shape_node(d, piece, Some(&n))).collect();
             let pieces = as_one_key(d, t, pieces);
             out.extend(pieces.iter().map(|p| p.id));
             cut.put(d, t, pieces)?;
         }
+        if out.is_empty() {
+            return Err(EngineError::Other(failure(failed.as_deref().unwrap_or("the path cuts no object below it"))));
+        }
         cut.put(d, cutter_id, vec![])?;
         cut.finish(d)?;
         sel.set(out.iter().copied());
-        Ok(out)
+        Ok((out, failed))
     })?;
-    Ok(ids_json(&ids))
+    let mut reply = ids_json(&ids);
+    if let Some(e) = failed {
+        reply["warning"] = json!(failure(&format!("an object was not cut: {e}")));
+    }
+    Ok(reply)
 }
 
 #[cfg(test)]

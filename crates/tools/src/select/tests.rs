@@ -3186,6 +3186,164 @@ fn a_shift_move_snapped_to_pixels_stays_on_its_line() {
     assert!(moved_by(m, (13.6, 13.6)), "{m:?}");
 }
 
+/// With Snap to Pixel on, a selection moved freely, with Shift or as a copy goes to whole pixels,
+/// and Smart Guides show the other square's edge it lines up with there, but not one between pixels.
+#[test]
+fn a_move_to_whole_pixels_shows_the_guides_of_what_it_lines_up_with() {
+    let p = paint();
+    for edge in [280.0, 280.4] {
+        let (mut d, id) = doc_with_rect();
+        let (l, other) = (d.layers[0].id, d.alloc_id());
+        let square = craft_geom::shapes::rectangle(Rect::new(edge, 400.0, edge + 50.0, 450.0));
+        d.insert(Some(l), 1, vectorcraft_doc::Node::path(other, square, vectorcraft_doc::Appearance::default_art())).unwrap();
+        let mut s = Selection::default();
+        s.add(id);
+        for smart_guides in [true, false] {
+            let c = ToolContext { snap_to_pixel: true, smart_guides, ..cx(&d, &s, &p) };
+            for (shift, alt) in [(false, false), (true, false), (false, true)] {
+                let mods = Mods { shift, alt, ..Mods::default() };
+                let case = format!("edge={edge} smart_guides={smart_guides} shift={shift} alt={alt}");
+                let mut snap = MoveSnap::new(&c);
+                let (start, drag) = (Point::new(150.0, 150.0), Vec2::new(80.3, 20.2));
+                let (moved, guides) = match mods.shift {
+                    true => snap.snap_along(&c, start, Vec2::new(drag.x, 0.0), mods.alt),
+                    false => snap.snap(&c, start, drag, mods.alt),
+                };
+                assert!(moved_by(moved, (80.0, if shift { 0.0 } else { 20.0 })), "{case}: {moved:?}");
+                let xs: Vec<(f64, f64)> =
+                    guides.iter().filter_map(|o| if let Overlay::Line { a, b, .. } = o { Some((a.x, b.x)) } else { None }).collect();
+                assert_eq!(!xs.is_empty(), smart_guides && edge == 280.0, "{case}: {guides:?}");
+                for (a, b) in xs {
+                    assert!((a - 280.0).abs() < 1e-9 && (b - 280.0).abs() < 1e-9, "{case}: {guides:?}");
+                }
+            }
+        }
+    }
+}
+
+/// With Snap to Pixel on, a square grabbed by its center and moved freely, with Shift or as a copy
+/// shows the label of another path's anchor that the center lies on, on a whole pixel, but not of one
+/// between pixels.
+#[test]
+fn a_grabbed_point_moved_to_a_whole_pixel_shows_the_anchor_it_lies_on() {
+    let p = paint();
+    let start = Point::new(150.0, 150.0);
+    for (shift, alt) in [(false, false), (true, false), (false, true)] {
+        for fraction in [0.0, 0.4] {
+            let (to, anchor_y) = if shift { (Vec2::new(110.0, 0.0), 150.0) } else { (Vec2::new(110.0, 120.0), 270.0) };
+            let corners = [Point::new(230.0, 410.0), Point::new(260.0 + fraction, anchor_y), Point::new(400.0, 240.0)];
+            let (mut d, id) = doc_with_rect();
+            let (l, other) = (d.layers[0].id, d.alloc_id());
+            let triangle = craft_geom::PathData::single(craft_geom::SubPath::polyline(&corners, true));
+            d.insert(Some(l), 1, vectorcraft_doc::Node::path(other, triangle, vectorcraft_doc::Appearance::default_art())).unwrap();
+            let mut s = Selection::default();
+            s.add(id);
+            for smart_guides in [true, false] {
+                let c = ToolContext { snap_to_pixel: true, smart_guides, ..cx(&d, &s, &p) };
+                let case = format!("shift={shift} alt={alt} fraction={fraction} smart_guides={smart_guides}");
+                let mut snap = MoveSnap::new(&c);
+                let (moved, guides) = match shift {
+                    true => snap.snap_along(&c, start, Vec2::new(109.8, 0.0), alt),
+                    false => snap.snap(&c, start, Vec2::new(109.8, 119.8), alt),
+                };
+                assert!(moved_by(moved, (to.x, to.y)), "{case}: {moved:?}");
+                let labels: Vec<(Point, &str)> =
+                    guides.iter().filter_map(|o| if let Overlay::Label { p, text, .. } = o { Some((*p, text.as_str())) } else { None }).collect();
+                let on_anchor = smart_guides && fraction == 0.0;
+                assert_eq!(labels, if on_anchor { vec![(start + to, "anchor")] } else { vec![] }, "{case}");
+            }
+            // The level move also puts the square's center in line with the top of the triangle, which
+            // shows with the labels off.
+            if shift {
+                let c = ToolContext { snap_to_pixel: true, anchor_path_labels: false, ..cx(&d, &s, &p) };
+                let (_, guides) = MoveSnap::new(&c).snap_along(&c, start, Vec2::new(109.8, 0.0), alt);
+                let level = |o: &Overlay| matches!(o, Overlay::Line { a, b, .. } if a.y == 150.0 && b.y == 150.0);
+                assert!(!guides.is_empty() && guides.iter().all(level), "fraction={fraction}: {guides:?}");
+            }
+        }
+    }
+}
+
+/// With Use Preview Bounds on, Snap to Pixel puts the drawn edge of a 1 pt stroke on a whole pixel,
+/// and Smart Guides show the geometric edges half a point beside it that line up, for a move and for
+/// a resize. With it off, the geometric edge goes to a whole pixel, and the other one lies between.
+#[test]
+fn stroked_art_on_whole_pixels_shows_the_guides_of_its_geometric_edges() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Node};
+    // An artboard whose edges and center are out of reach.
+    let mut d = Document::new(2000.0, 2000.0);
+    let l = d.layers[0].id;
+    let mut add = |r: Rect| {
+        let id = d.alloc_id();
+        let hairline = Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 1.0);
+        d.insert(Some(l), 0, Node::path(id, craft_geom::shapes::rectangle(r), hairline)).unwrap();
+        id
+    };
+    let a = add(Rect::new(100.5, 100.5, 200.5, 200.5));
+    add(Rect::new(300.5, 400.5, 350.5, 450.5));
+    let s = Selection { objects: vec![a], ..Default::default() };
+    let p = paint();
+    for preview_bounds in [true, false] {
+        let c = ToolContext { snap_to_pixel: true, preview_bounds, ..cx(&d, &s, &p) };
+        let right = if preview_bounds { 201.0 } else { 200.5 };
+        for (what, from) in [("move", 150.0), ("resize", right)] {
+            let mut t = SelectionTool::default();
+            t.pointer(&c, &ev(PointerKind::Down, from, 150.5));
+            t.pointer(&c, &ev(PointerKind::Drag, from + 99.8, 150.5));
+            let overlays = t.overlays(&c);
+            let at = |x: f64| (x - 300.5).abs() < 1e-6;
+            let shown = overlays.iter().any(|o| matches!(o, Overlay::Line { a, b, .. } if at(a.x) && at(b.x)));
+            assert_eq!(shown, preview_bounds, "{what}, preview {preview_bounds}: {overlays:?}");
+        }
+    }
+}
+
+/// With Measure Type by Glyph Bounds, Snap to Pixel puts the ink of moved point type on whole pixels,
+/// and Smart Guides show an edge the ink meets there, but nothing for one between pixels that the em
+/// box meets, with Use Preview Bounds on or off. An edge in reach of the ink alone does not pull the
+/// type off the whole pixel it goes to.
+#[test]
+fn type_measured_by_glyph_bounds_lines_up_on_whole_pixels_by_its_ink() {
+    use vectorcraft_doc::{Appearance, CharStyle, Node, NodeKind, TextObject};
+    // An artboard whose edges and center are out of reach.
+    let mut d = Document::new(2000.0, 2000.0);
+    let (l, id) = (d.layers[0].id, d.alloc_id());
+    let text = TextObject::point(Point::new(100.0, 300.0), "Hg", CharStyle { size: 60.0, ..Default::default() });
+    d.insert(Some(l), 0, Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();
+    let s = Selection { objects: vec![id], ..Default::default() };
+    let p = paint();
+    let left = |glyph_bounds| selection_bounds(&ToolContext { glyph_bounds, ..cx(&d, &s, &p) }).unwrap().x0;
+    let (em, ink) = (left(false), left(true));
+    let on_pixel = (ink + 80.2).round();
+    let between = em + (on_pixel - ink);
+    assert!((between - between.round()).abs() > 1e-3, "the em box lies between pixels: {between}");
+    let with_edge_at = |x: f64| {
+        let mut d = d.clone();
+        let other = d.alloc_id();
+        let square = craft_geom::shapes::rectangle(Rect::new(x, 700.0, x + 500.0, 760.0));
+        d.insert(Some(l), 0, Node::path(other, square, Appearance::default_art())).unwrap();
+        d
+    };
+    let start = Point::new(120.0, 290.0);
+    let beside = on_pixel + 3.0;
+    let reach = cx(&d, &s, &p).snap_tol();
+    assert!((beside - ink - 80.2).abs() < reach && (beside - em - 80.2).abs() > reach, "in reach of the ink alone: {beside}");
+    for (edge, lines_up) in [(on_pixel, true), (between, false), (beside, false)] {
+        let d = with_edge_at(edge);
+        for (preview_bounds, shift) in [(false, false), (false, true), (true, false), (true, true)] {
+            let c = ToolContext { snap_to_pixel: true, glyph_bounds: true, preview_bounds, ..cx(&d, &s, &p) };
+            let mut snap = MoveSnap::new(&c);
+            let by = Vec2::new(80.2, 0.0);
+            let (moved, guides) = if shift { snap.snap_along(&c, start, by, false) } else { snap.snap(&c, start, by, false) };
+            assert!((ink + moved.x - on_pixel).abs() < 1e-6, "edge {edge}, preview {preview_bounds}, shift {shift}: {moved:?}");
+            let at = |p: &Point| (p.x - edge).abs() < 1e-6;
+            let shown = guides.iter().any(|o| matches!(o, Overlay::Line { a, b, .. } if at(a) && at(b)));
+            assert_eq!(shown, lines_up, "edge {edge}, preview {preview_bounds}, shift {shift}: {guides:?}");
+        }
+    }
+}
+
 /// A Shift-constrained move that Smart Guides line up with another object stays on its line:
 /// a level or upright one lines up along its own axis only, with the guide of that axis, and
 /// a diagonal one slides along the diagonal to the target that needs the shorter way.

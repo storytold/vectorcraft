@@ -965,6 +965,11 @@ fn is_drawn(name: &str, place: Place, clip: bool, hidden: bool) -> bool {
     }
 }
 
+/// Is the `display` an element gives itself `none`?
+fn is_hidden(own: &[Own; PROPS.len()]) -> bool {
+    own[DISPLAY].value == Some("none") && !own[DISPLAY].inherits
+}
+
 /// The ids `value` of the property at index `prop` refers to, as usvg parses it.
 fn urls(prop: usize, value: &str) -> Vec<&str> {
     match prop {
@@ -1092,6 +1097,12 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
     /// What reading the long values of the element at `id` counts as.
     fn reads_of(&self, id: roxmltree::NodeId) -> Reads {
         self.reads.get(&id).copied().unwrap_or_default()
+    }
+
+    /// Does usvg read what is in `n`, standing at `place`, in a clip path when `clip` ([`is_drawn`])?
+    fn is_made(&mut self, n: XNode<'a, 'i>, place: Place, clip: bool) -> bool {
+        // The name before the values, which are found by matching the style sheets' rules.
+        svg_name(n).is_some_and(|name| is_drawn(name, place, clip, is_hidden(&self.own(n))))
     }
 
     /// What reading the long values of `n` counts as each time usvg converts it, in [`SHARES`] of an
@@ -1329,7 +1340,12 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
                 let own = self.size(step.node, filter);
                 size = size.add(own, times);
                 self.add_more(&mut more, step.node, filter, times);
-                more.converting = more.converting.saturating_add(self.read_values(step.node).saturating_mul(times));
+                // usvg passes over the others by their names, such as a resource among what is drawn. A
+                // `<switch>` reads the conditions of each element in it before that.
+                let tested = step.place == Place::Child && step.node.parent_element().is_some_and(|p| svg_name(p) == Some("switch"));
+                if tested || self.is_made(step.node, step.place, clip) {
+                    more.converting = more.converting.saturating_add(self.read_values(step.node).saturating_mul(times));
+                }
                 if at == 0 {
                     let made = if step.copied { (own.made - 1).saturating_mul(SHARES) } else { shares_of(self.shared(step.node, false)) };
                     more.size = more.size.add(Size { made, read: 0 }, times);
@@ -1712,13 +1728,9 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
     /// inherited properties it takes, by index, with what gives each.
     fn element(&mut self, at: usize, step: Step<'a, 'i>, clip: bool, times: Times, next: &mut Vec<Step<'a, 'i>>) -> Vec<(usize, Giver<'a, 'i>)> {
         let Step { node: n, place, mut around, taken, copied } = step;
-        // Before the values, which are found by matching the style sheets' rules.
-        let Some(name) = svg_name(n) else { return vec![] };
+        let Some(name) = svg_name(n).filter(|_| self.is_made(n, place, clip)) else { return vec![] };
         let own = self.own(n);
-        let hidden = own[DISPLAY].value == Some("none") && !own[DISPLAY].inherits;
-        if !is_drawn(name, place, clip, hidden) {
-            return vec![];
-        }
+        let hidden = is_hidden(&own);
         let (inside, copy): (Vec<_>, _) = match name {
             "use" => match self.measure.shows(n) {
                 Shows::All(target) if !(clip && svg_name(target) == Some("symbol")) => (vec![(target, Place::Used)], true),
@@ -3283,6 +3295,22 @@ mod tests {
         let chain = format!("{}<linearGradient id='g160'><stop/><stop offset='1'/></linearGradient>", (0..160).map(into).collect::<String>());
         let along = |id: &str| counted(&format!("{chain}{}", filled(id))).1;
         assert_eq!(along("g0") - along("g160"), 160 * 10 / 16, "hrefs");
+    }
+
+    /// The conditions of an element in a `<switch>` are read each time the `<switch>` is made, also of
+    /// one that is never drawn. Outside a `<switch>`, usvg doesn't read those of such an element.
+    #[test]
+    fn long_conditions_of_what_a_switch_holds_count() {
+        let long = long_value();
+        let shown = |held: &str, name: &str| {
+            let uses = "<use href='#s'/>".repeat(5);
+            counted(&format!("<defs><{name} id='s'>{held}<rect width='2' height='2'/></{name}></defs>{uses}")).1
+        };
+        for undrawn in ["defs", "clipPath", "rect display='none'"] {
+            let held = |languages: &str| format!("<{undrawn} systemLanguage='{languages}'/>");
+            assert_eq!(shown(&held(&long), "switch") - shown(&held("xx"), "switch"), 5 * 100, "{undrawn}");
+            assert_eq!(shown(&held(&long), "g") - shown(&held("xx"), "g"), 0, "{undrawn}");
+        }
     }
 
     /// For each length of a font size usvg goes through all the elements around it, 16 looks counting

@@ -72,7 +72,8 @@ pub(crate) struct Exporter<'a> {
     /// ([`SymbolBoxes::with_brush_art`]).
     symbols: SymbolBoxes<'a>,
     warnings: Vec<String>,
-    images: HashMap<String, Option<Image>>,
+    /// The images made so far (`None`: left out), by what they were made from.
+    images: HashMap<images::ImageKey, Option<Image>>,
     /// `Some` while opacity mask art is written: whether an image in it was left out.
     image_left_out: Option<bool>,
     /// While a part a clipping path paints is drawn: the opacity masks its parts share
@@ -84,7 +85,7 @@ pub(crate) struct Exporter<'a> {
     piece_image: Option<images::PieceImage>,
     /// Soft masks for seam checks on distorted images, keyed by the cached image. An opaque mask
     /// has a `None` entry.
-    mask_alphas: HashMap<String, crate::images::WrittenAlpha>,
+    mask_alphas: HashMap<images::ImageKey, crate::images::WrittenAlpha>,
     /// While the pieces of a mesh-warped image are written: the size its pixels are resampled for
     /// ([`Exporter::warp_image_size`]).
     warp_size: Option<images::SharedSize>,
