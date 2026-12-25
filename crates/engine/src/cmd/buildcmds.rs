@@ -735,10 +735,11 @@ fn lp_too_many(e: po::TooManyPieces) -> EngineError {
     EngineError::Other(format!("Live Paint: {e} to paint"))
 }
 
-/// The Shape Builder and Fill Area status when the gap search passes its work limit
-/// ([`b::gap_search_limited`]), so some gaps up to the Gap Length would stay open.
+/// The Shape Builder and Fill Area error when the gap search passes its work limit
+/// ([`b::gap_search_limited`]), so some gaps up to the Gap Length would stay open: what their tools
+/// show while hovering ([`b::GAPS_LIMITED`]).
 fn sb_gaps_too_many() -> EngineError {
-    EngineError::Other(format!("Shape Builder: {} to close every gap", po::TooManyPieces))
+    EngineError::Other(b::GAPS_LIMITED.into())
 }
 
 /// Planar map children (sources group, faces, edges) for `sources`; with `max_gap` (Gap

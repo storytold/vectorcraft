@@ -1,0 +1,3 @@
+# Shape Builder and Fill Area: the reason a region is refused shows while hovering
+
+With Gap Detection on, a selection whose paths have too many segments or pieces to close every gap is refused by `shapeBuilder.merge`, and such an area is refused by `shapeBuilder.copyRegion`. The Shape Builder and Fill Area tools no longer highlight a region, edge, stroke or area there. The pointer shows that a click is not allowed, a tooltip gives the command's reason, and a click or a drag gives the same reason in the status bar and changes nothing (#15023). Fill Area answers for the point under the pointer, so crowded paths elsewhere in the document do not stop it. This behavior is VectorCraft's own.

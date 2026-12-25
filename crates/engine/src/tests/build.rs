@@ -1881,6 +1881,161 @@ fn gap_search_past_its_work_limit_is_an_error() {
     assert_eq!(history_state(&s).0, applied, "Gap Detection on changes nothing");
 }
 
+/// The Shape Builder and Fill Area tools agree with their commands past the gap search's work
+/// limit: over an area the command refuses, nothing is highlighted and a tooltip gives the
+/// command's reason, and a click gives it as the status and changes nothing. With Gap Detection off
+/// the same area highlights, and a click there runs the command.
+#[test]
+fn builder_tools_refuse_while_hovering_what_a_limited_gap_search_refuses() {
+    use vectorcraft_tools::builder::GAPS_LIMITED;
+    use vectorcraft_tools::{Cursor, Overlay};
+    let v = ViewInfo::default();
+    // Inside a square around the circles, and outside every circle.
+    let at = Point::new(70.0, 70.0);
+    for (tool, cmd) in [("shapeBuilder", "shapeBuilder.merge"), ("fillArea", "shapeBuilder.copyRegion")] {
+        let mut s = session();
+        let mut ids = crowded_circles(&mut s);
+        ids.push(rect(&mut s, 60.0, 60.0, 80.0, 80.0));
+        let all: Vec<u64> = ids.iter().map(|i| i.0).collect();
+        s.execute("select.set", &json!({"ids": all})).unwrap();
+        let params = match tool {
+            "fillArea" => json!({"point": [at.x, at.y], "gap": 0.05}),
+            _ => json!({"ids": all, "points": [[at.x, at.y]], "gap": 0.05}),
+        };
+        let refused = s.execute(cmd, &params).expect_err("the gap search passes its work limit").to_string();
+        assert!(refused.contains(GAPS_LIMITED), "{cmd}: {refused}");
+        s.select_tool(tool, v).unwrap();
+        let hover = |s: &mut Session| {
+            s.pointer(&PointerEvent::new(PointerKind::Move, at.x, at.y), v).unwrap();
+            s.tool_poll(v, true).unwrap();
+            let overlays = s.overlays(v);
+            let tips: Vec<&str> = overlays.iter().filter_map(|o| if let Overlay::HoverText { text, .. } = o { Some(*text) } else { None }).collect();
+            (tips, overlays.iter().any(|o| matches!(o, Overlay::Path { .. })))
+        };
+        let click = |s: &mut Session| {
+            let mut asks = s.pointer(&PointerEvent::new(PointerKind::Down, at.x, at.y), v).unwrap();
+            asks.extend(s.pointer(&PointerEvent::new(PointerKind::Up, at.x, at.y), v).unwrap());
+            asks.extend(s.tool_poll(v, true).unwrap());
+            asks
+        };
+        s.set_tool_option_cmd(&json!({"tool": "shapeBuilder", "values": {"gapDetection": true, "gapLength": 0.05}})).unwrap();
+        let before = snapshot(&s);
+        assert_eq!(hover(&mut s), (vec![GAPS_LIMITED], false), "{tool}");
+        assert_eq!(s.cursor(at, Mods::default(), v), Cursor::NotAllowed, "{tool}");
+        assert_eq!(click(&mut s), vec![UiRequest::Status(GAPS_LIMITED.into())], "{tool}");
+        assert!(*s.doc().unwrap().doc == before.0, "{tool}: a refused click changes nothing");
+        assert_eq!(history_state(&s), before.1, "{tool}");
+
+        s.set_tool_option_cmd(&json!({"tool": "shapeBuilder", "values": {"gapDetection": false}})).unwrap();
+        assert_eq!(hover(&mut s), (vec![], true), "{tool}: Gap Detection off");
+        let clear = if tool == "fillArea" { UiRequest::ClearStatus(GAPS_LIMITED.into()) } else { UiRequest::Status(String::new()) };
+        assert_eq!(click(&mut s), vec![clear], "{tool}: the click clears the reason");
+        assert_eq!(s.journal.last().unwrap().0, cmd);
+    }
+}
+
+/// Hovering an empty place maps every path, and past the gap search's work limit that map does not
+/// make Fill Area refuse an area far from the crowded paths, which the command fills. The next
+/// search that needs every path takes that map again.
+#[test]
+fn fill_area_fills_away_from_a_limited_gap_search_after_hovering_an_empty_place() {
+    use vectorcraft_tools::builder::{AreaFinder, GAPS_LIMITED, maps_built};
+    let v = ViewInfo::default();
+    let mut s = session();
+    let mut ids = crowded_circles(&mut s);
+    ids.push(rect(&mut s, 400.0, 400.0, 40.0, 40.0));
+    let (empty, inside) = (Point::new(250.0, 250.0), Point::new(420.0, 420.0));
+
+    let mut finder = AreaFinder::new(&s.doc().unwrap().doc, &ids, None, 0.05, true);
+    assert!(finder.find(empty).is_none() && finder.gaps_limited(), "the map of every path passes the limit");
+    assert!(finder.find(inside).is_some_and(|a| !a.gaps_limited) && !finder.gaps_limited());
+    let maps = maps_built();
+    assert!(finder.find(empty).is_none() && finder.gaps_limited());
+    assert_eq!(maps_built(), maps, "the map of every path is not made again");
+
+    s.set_tool_option_cmd(&json!({"tool": "shapeBuilder", "values": {"gapDetection": true, "gapLength": 0.05}})).unwrap();
+    s.select_tool("fillArea", v).unwrap();
+    for at in [empty, inside] {
+        s.pointer(&PointerEvent::new(PointerKind::Move, at.x, at.y), v).unwrap();
+        s.tool_poll(v, true).unwrap();
+    }
+    assert_ne!(s.cursor(inside, Mods::default(), v), vectorcraft_tools::Cursor::NotAllowed);
+    let mut asks = s.pointer(&PointerEvent::new(PointerKind::Down, inside.x, inside.y), v).unwrap();
+    asks.extend(s.pointer(&PointerEvent::new(PointerKind::Up, inside.x, inside.y), v).unwrap());
+    assert!(!asks.contains(&UiRequest::Status(GAPS_LIMITED.into())), "{asks:?}");
+    assert_eq!(s.journal.last().unwrap().0, "shapeBuilder.copyRegion");
+}
+
+/// Searches from an empty place whose larger and larger windows each reach one more square map each
+/// window once: a search from next to it takes the maps of the first one, with the crowded paths
+/// far off in the map of every path.
+#[test]
+fn fill_area_keeps_the_maps_of_the_windows_around_a_point() {
+    use vectorcraft_tools::builder::{AreaFinder, maps_built};
+    let mut s = session();
+    let mut ids = crowded_circles(&mut s);
+    let empty = Point::new(6100.0, 100.0);
+    for away in [40.0, 200.0, 800.0, 3000.0] {
+        ids.push(rect(&mut s, empty.x + away, empty.y, 5.0, 5.0));
+    }
+    let mut finder = AreaFinder::new(&s.doc().unwrap().doc, &ids, None, 0.05, true);
+    let maps = maps_built();
+    assert!(finder.find(empty).is_none() && finder.gaps_limited());
+    assert_eq!(maps_built() - maps, 5, "one map for each window that reaches another square, and one of every path");
+    let maps = maps_built();
+    assert!(finder.find(Point::new(empty.x + 1.0, empty.y)).is_none() && finder.gaps_limited());
+    assert_eq!(maps_built(), maps, "no map is made again");
+}
+
+/// The command maps the paths near the point it gets, so one end of a square may be refused, near
+/// a line that reaches the crowded paths, and the other end not. Fill Area answers for the point
+/// under the pointer in either, whichever it hovers first and whether or not it hovers the point
+/// before the click.
+#[test]
+fn fill_area_refuses_a_point_and_fills_another_of_the_same_area() {
+    use vectorcraft_tools::{Cursor, builder::GAPS_LIMITED};
+    let v = ViewInfo::default();
+    let (refused, filled) = (Point::new(240.0, 215.0), Point::new(280.0, 280.0));
+    for hovered in [true, false] {
+        let mut s = session();
+        crowded_circles(&mut s);
+        rect(&mut s, 200.0, 200.0, 100.0, 100.0);
+        line(&mut s, (100.0, 100.0), (250.0, 250.0));
+        let err = s.execute("shapeBuilder.copyRegion", &json!({"point": [refused.x, refused.y], "gap": 0.05})).unwrap_err().to_string();
+        assert!(err.contains(GAPS_LIMITED), "{err}");
+        s.set_tool_option_cmd(&json!({"tool": "shapeBuilder", "values": {"gapDetection": true, "gapLength": 0.05}})).unwrap();
+        s.select_tool("fillArea", v).unwrap();
+        let hover = |s: &mut Session, at: Point| {
+            s.pointer(&PointerEvent::new(PointerKind::Move, at.x, at.y), v).unwrap();
+            s.tool_poll(v, true).unwrap();
+            s.cursor(at, Mods::default(), v)
+        };
+        assert_eq!(hover(&mut s, refused), Cursor::NotAllowed);
+        if hovered {
+            assert_eq!(hover(&mut s, filled), Cursor::LivePaintBucketFace);
+            assert_eq!(hover(&mut s, refused), Cursor::NotAllowed, "after the point that fills");
+            assert_eq!(hover(&mut s, filled), Cursor::LivePaintBucketFace);
+        }
+        let mut asks = s.pointer(&PointerEvent::new(PointerKind::Down, filled.x, filled.y), v).unwrap();
+        asks.extend(s.pointer(&PointerEvent::new(PointerKind::Up, filled.x, filled.y), v).unwrap());
+        assert!(asks.is_empty(), "hovered first: {hovered}: {asks:?}");
+        assert_eq!(s.journal.last().unwrap().0, "shapeBuilder.copyRegion", "hovered first: {hovered}");
+    }
+    // A press before the search for the point that fills is done: the pointer shows the refusal.
+    let mut s = session();
+    crowded_circles(&mut s);
+    rect(&mut s, 200.0, 200.0, 100.0, 100.0);
+    line(&mut s, (100.0, 100.0), (250.0, 250.0));
+    s.set_tool_option_cmd(&json!({"tool": "shapeBuilder", "values": {"gapDetection": true, "gapLength": 0.05}})).unwrap();
+    s.select_tool("fillArea", v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Move, filled.x, filled.y), v).unwrap();
+    let asks = s.pointer(&PointerEvent::new(PointerKind::Down, refused.x, refused.y), v).unwrap();
+    assert_eq!(asks, vec![UiRequest::Status(GAPS_LIMITED.into())]);
+    s.pointer(&PointerEvent::new(PointerKind::Up, refused.x, refused.y), v).unwrap();
+    assert_eq!(s.cursor(refused, Mods::default(), v), Cursor::NotAllowed);
+    assert!(!s.overlays(v).iter().any(|o| matches!(o, vectorcraft_tools::Overlay::Path { .. })), "no outline");
+}
+
 /// Shape Builder and its regions query run the checked gap search once, before building a map,
 /// and past the work limit build no map. A map keeps the answer, so asking it again does not
 /// search again.

@@ -1381,6 +1381,162 @@ fn shape_builder_map_arriving_after_hover_ended_highlights_nothing() {
     assert!(t.hover.is_none() && t.overlays(&cx).is_empty(), "{:?}", t.hover);
 }
 
+/// Marks the map the tool has as one whose gap search passed its work limit.
+fn limit_gaps(t: &mut ShapeBuilderTool) {
+    Arc::get_mut(&mut t.cache.map).expect("only the tool holds its map").gaps_limited = std::sync::OnceLock::from(true);
+}
+
+/// Over a map whose gap search passed its work limit, a region, an edge in erase mode and a stroke
+/// that a click would split do not highlight: a tooltip at the pointer gives the reason and the
+/// pointer shows that a click is refused. Away from them there is neither.
+#[test]
+fn shape_builder_hover_says_why_a_limited_gap_search_refuses_it() {
+    let (d, a, b) = two_rects();
+    let mut s = Selection::default();
+    s.set([a, b]);
+    let p = paint();
+    let cx = cx(&d, &s, &p);
+    let mut t = ShapeBuilderTool::default();
+    t.set_option("clickStrokeSplitsPath", &json!(true));
+    t.pointer(&cx, &ev(PointerKind::Move, 75.0, 50.0));
+    limit_gaps(&mut t);
+    let alt = Mods { alt: true, ..Default::default() };
+    for (what, at, mods) in [
+        ("a region", Point::new(75.0, 50.0), Mods::default()),
+        ("a stroke to split", Point::new(-1.0, 50.0), Mods::default()),
+        ("an edge to erase", Point::new(-1.0, 50.0), alt),
+    ] {
+        t.pointer(&cx, &ev(PointerKind::Move, at.x, at.y).with_mods(mods));
+        assert_eq!(t.overlays(&cx), vec![gaps_limited_tip(&cx, at)], "{what}");
+        assert_eq!(t.cursor(&cx, at, mods), Cursor::NotAllowed, "{what}");
+    }
+    let away = Point::new(300.0, 300.0);
+    t.pointer(&cx, &ev(PointerKind::Move, away.x, away.y));
+    assert!(t.overlays(&cx).is_empty());
+    assert_eq!(t.cursor(&cx, away, Mods::default()), Cursor::ShapeBuilder);
+    t.pointer(&cx, &ev(PointerKind::Move, 75.0, 50.0));
+    t.hover_ended(&cx);
+    assert!(t.overlays(&cx).is_empty(), "the tooltip goes with the hover");
+}
+
+/// A drag or a marquee over a map whose gap search passed its work limit highlights no region,
+/// runs no command and gives the reason when it is released. A gesture that touches nothing keeps
+/// its own status, and the next one that merges clears the reason.
+#[test]
+fn shape_builder_gesture_over_a_limited_gap_search_gives_the_reason() {
+    let (d, a, b) = two_rects();
+    let mut s = Selection::default();
+    s.set([a, b]);
+    let p = paint();
+    let cx = cx(&d, &s, &p);
+    let mut t = ShapeBuilderTool::default();
+    t.pointer(&cx, &ev(PointerKind::Move, 25.0, 50.0));
+    limit_gaps(&mut t);
+    let to = Point::new(75.0, 50.0);
+    for shift in [false, true] {
+        let mods = Mods { shift, ..Default::default() };
+        t.pointer(&cx, &ev(PointerKind::Down, 25.0, 40.0).with_mods(mods));
+        t.pointer(&cx, &ev(PointerKind::Drag, to.x, to.y).with_mods(mods));
+        assert_eq!(t.touched.regions.len(), 2, "shift: {shift}");
+        let ov = t.overlays(&cx);
+        assert!(matches!(ov.as_slice(), [Overlay::Path { .. } | Overlay::Marquee(_)]), "only the drag's own line or marquee: {ov:?}");
+        assert_eq!(t.cursor(&cx, to, mods), Cursor::NotAllowed);
+        assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, to.x, to.y).with_mods(mods)), status(GAPS_LIMITED), "shift: {shift}");
+    }
+    t.pointer(&cx, &ev(PointerKind::Down, 300.0, 300.0));
+    assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, 300.0, 300.0)), status(NO_REGION));
+    t.pointer(&cx, &ev(PointerKind::Down, to.x, to.y));
+    assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, to.x, to.y)), status(GAPS_LIMITED));
+    // The map is built again, within the limit.
+    t.cache.clear();
+    t.pointer(&cx, &ev(PointerKind::Down, to.x, to.y));
+    let acts = t.pointer(&cx, &ev(PointerKind::Up, to.x, to.y));
+    let [Action::Status(clear), Action::Exec(id, _)] = acts.as_slice() else { panic!("{acts:?}") };
+    assert_eq!((clear.as_str(), id.as_str()), ("", "shapeBuilder.merge"));
+}
+
+/// Over a map whose gap search passed its work limit, the tooltip and the pointer follow where the
+/// pointer is after a refused drag, and go when Escape cancels one or an option puts the map away.
+#[test]
+fn shape_builder_refusal_goes_with_what_the_pointer_is_over() {
+    let (d, a, b) = two_rects();
+    let mut s = Selection::default();
+    s.set([a, b]);
+    let p = paint();
+    let cx = cx(&d, &s, &p);
+    let mut t = ShapeBuilderTool::default();
+    t.set_option("clickStrokeSplitsPath", &json!(true));
+    let (region, stroke, away) = (Point::new(75.0, 50.0), Point::new(-1.0, 50.0), Point::new(300.0, 300.0));
+    t.pointer(&cx, &ev(PointerKind::Move, region.x, region.y));
+    limit_gaps(&mut t);
+    for (from, to, over) in [(region, away, false), (away, region, true)] {
+        t.pointer(&cx, &ev(PointerKind::Move, from.x, from.y));
+        t.pointer(&cx, &ev(PointerKind::Down, from.x, from.y));
+        t.pointer(&cx, &ev(PointerKind::Drag, to.x, to.y));
+        assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, to.x, to.y)), status(GAPS_LIMITED));
+        assert_eq!(t.overlays(&cx).contains(&gaps_limited_tip(&cx, to)), over, "released at {to:?}");
+        assert_eq!(t.cursor(&cx, to, Mods::default()) == Cursor::NotAllowed, over, "released at {to:?}");
+    }
+    t.pointer(&cx, &ev(PointerKind::Move, stroke.x, stroke.y));
+    t.pointer(&cx, &ev(PointerKind::Down, stroke.x, stroke.y));
+    t.pointer(&cx, &ev(PointerKind::Drag, away.x, away.y));
+    t.key(&cx, ToolKey::Escape, Mods::default());
+    assert!(t.overlays(&cx).is_empty(), "Escape");
+    assert_eq!(t.cursor(&cx, away, Mods::default()), Cursor::ShapeBuilder);
+    t.pointer(&cx, &ev(PointerKind::Move, region.x, region.y));
+    assert_eq!(t.cursor(&cx, region, Mods::default()), Cursor::NotAllowed);
+    t.set_option("gapDetection", &json!(false));
+    assert!(t.overlays(&cx).is_empty(), "an option changed");
+    assert_eq!(t.cursor(&cx, region, Mods::default()), Cursor::ShapeBuilder);
+    // An option changed during a press: the release is over the map with the new option.
+    t.pointer(&cx, &ev(PointerKind::Move, region.x, region.y));
+    limit_gaps(&mut t);
+    t.pointer(&cx, &ev(PointerKind::Down, region.x, region.y));
+    t.set_option("gapDetection", &json!(false));
+    let acts = t.pointer(&cx, &ev(PointerKind::Up, region.x, region.y));
+    assert!(matches!(acts.last(), Some(Action::Exec(id, _)) if id == "shapeBuilder.merge"), "{acts:?}");
+}
+
+/// A gesture made while the map was being built, over one whose gap search passes its work limit,
+/// gives the reason once the map is there; the tooltip is for where the pointer has moved since.
+#[test]
+fn shape_builder_refuses_a_gesture_made_while_a_limited_map_was_built() {
+    let (d, s) = square_row(200);
+    let p = paint();
+    let cx1 = ToolContext { revision: (1, 1), ..cx(&d, &s, &p) };
+    let mut t = ShapeBuilderTool::default();
+    t.pointer(&cx1, &ev(PointerKind::Move, 15.0, 10.0));
+    for e in [ev(PointerKind::Down, 15.0, 10.0), ev(PointerKind::Drag, 35.0, 10.0), ev(PointerKind::Up, 35.0, 10.0)] {
+        assert!(t.pointer(&cx1, &e).is_empty());
+    }
+    let away = Point::new(35.0, 300.0);
+    t.pointer(&cx1, &ev(PointerKind::Move, away.x, away.y));
+    t.cache.get(&cx1, t.opts.open_filled_as_closed);
+    limit_gaps(&mut t);
+    assert_eq!(t.poll(&cx1, false), status(GAPS_LIMITED));
+    assert!(t.overlays(&cx1).is_empty(), "the pointer has left the squares");
+    assert_eq!(t.cursor(&cx1, away, Mods::default()), Cursor::ShapeBuilder);
+}
+
+/// A finder that has found an area gives another point of it the same area, and a point of the next
+/// region that region's own, as a new finder does.
+#[test]
+fn area_finder_gives_each_region_its_own_area_after_another() {
+    let (d, a, b) = two_rects();
+    let new = || AreaFinder::new(&d, &[a, b], None, 0.0, true);
+    let mut kept = new();
+    let mut found = vec![];
+    for x in [25.0, 30.0, 75.0, 125.0, 25.0] {
+        let p = Point::new(x, 50.0);
+        let area = kept.find(p).expect("the squares enclose it");
+        assert_eq!(Some(&area), new().find(p).as_ref(), "{p:?}");
+        found.push(area);
+    }
+    assert_eq!(found[0], found[1]);
+    assert_ne!(found[1], found[2]);
+    assert_ne!(found[2], found[3]);
+}
+
 #[test]
 fn shape_builder_stroke_options_round_trip_and_pick_the_side_under_the_pointer() {
     let (d, s) = corner_rects();

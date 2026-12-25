@@ -189,7 +189,9 @@ fn swatch_chips(cx: &ToolContext, at: Point, paint: &Paint, last: Option<usize>,
 /// (outline pieces between the points where paths meet) it passes over. With Shift held at the
 /// press, the drag draws a rectangular marquee and touches the regions it reaches (see
 /// [`BuilderMap::regions_in_marquee`]): they merge, or with Alt they are deleted. Escape during a
-/// drag cancels it. Its options are [`ShapeBuilderOptions`].
+/// drag cancels it. When the gap search passes its work limit, the command refuses every gesture:
+/// nothing highlights, a tooltip over what a click would touch gives the reason ([`GAPS_LIMITED`]),
+/// and so does the status bar after a gesture. Its options are [`ShapeBuilderOptions`].
 #[derive(Default)]
 pub struct ShapeBuilderTool {
     cache: RegionCache,
@@ -235,8 +237,18 @@ pub const SELECT_ALL_PATHS: &str = "Shape Builder: select all paths you want to 
 /// The status a Shape Builder gesture that touched nothing gives anywhere else.
 pub const NO_REGION: &str = "Shape Builder: no region under the pointer";
 
+/// Why the Shape Builder and Fill Area refuse a region or an area when the gap search passes its
+/// work limit ([`BuilderMap::gaps_limited`]): the tools' tooltip and status, and their commands'
+/// error.
+pub const GAPS_LIMITED: &str = "Shape Builder: the paths have too many segments or pieces to close every gap";
+
 /// The status messages the Shape Builder tool gives.
-pub const SHAPE_BUILDER_STATUS: [&str; 3] = [SELECT_PATHS, SELECT_ALL_PATHS, NO_REGION];
+pub const SHAPE_BUILDER_STATUS: [&str; 4] = [SELECT_PATHS, SELECT_ALL_PATHS, NO_REGION, GAPS_LIMITED];
+
+/// The [`GAPS_LIMITED`] tooltip for the pointer at `at`.
+fn gaps_limited_tip(cx: &ToolContext, at: Point) -> Overlay {
+    Overlay::HoverText { center: at, radius: cx.tol(10.0), text: GAPS_LIMITED }
+}
 
 /// A Shape Builder gesture made while the map of the selection was being built on another
 /// thread: the map key and the inputs it was made over, its pointer events, which [`Tool::poll`]
@@ -379,6 +391,21 @@ impl ShapeBuilderTool {
         };
     }
 
+    /// Hovers where the pointer is now ([`Self::hover_at`]); nothing when it hovers nothing.
+    fn rehover(&mut self, cx: &ToolContext) {
+        (self.hover, self.stroke) = (None, None);
+        if let Some(at) = self.at {
+            self.hover_at(cx, at);
+        }
+    }
+
+    /// Would the command refuse what the pointer is over, or what the drag has touched, because the
+    /// map's gap search passed its work limit? Not over a map that an option change put away.
+    fn refused(&self) -> bool {
+        let over = if self.dragging { !self.touched.is_empty() } else { self.hover.is_some() || self.stroke.is_some() };
+        over && self.cache.key.is_some() && self.cache.map.gaps_limited()
+    }
+
     fn line_tol(cx: &ToolContext, alt: bool) -> Option<f64> {
         alt.then(|| cx.tol(LINE_TOL_PX))
     }
@@ -500,8 +527,14 @@ impl ShapeBuilderTool {
         }
         let Some(d) = self.deferred.take() else { return vec![] };
         let mut acts = vec![];
+        let at = self.at;
         for ev in &d.events {
             acts.extend(self.pointer(cx, ev));
+        }
+        // The pointer may have moved on since the gesture.
+        self.at = at;
+        if self.cache.map.gaps_limited() {
+            self.rehover(cx);
         }
         if wait {
             acts.extend(self.poll_merge(cx, true));
@@ -673,8 +706,17 @@ impl Tool for ShapeBuilderTool {
                 // where the press was; a marquee splits nothing.
                 let press = points.first().copied().filter(|s| marquee.is_none() && !self.far && s.distance(p) <= cx.tol(CLICK_TOL_PX));
                 let split = press.filter(|q| self.stroke_at(cx, *q, erase).is_some());
+                let limited = self.cache.get(cx, self.opts.open_filled_as_closed).gaps_limited();
+                if limited {
+                    // Nothing is built, so the tooltip is for where the drag ended.
+                    self.rehover(cx);
+                }
                 if std::mem::take(&mut self.touched).is_empty() && split.is_none() {
                     return vec![self.nothing_built(cx, p)];
+                }
+                if limited {
+                    self.diagnosed = true;
+                    return vec![Action::Status(GAPS_LIMITED.into())];
                 }
                 self.stroke = None;
                 let roots = sorted_roots(cx.doc, &cx.selection.objects);
@@ -725,7 +767,10 @@ impl Tool for ShapeBuilderTool {
         let alt = self.merging.as_ref().filter(|_| !self.dragging).map_or(self.alt, |m| m.params["erase"] == json!(true));
         let color = if alt { HIGHLIGHT_RED } else { HATCH };
         let touched = if self.dragging { Some(&self.touched) } else { self.merging.as_ref().map(|m| &m.touched) };
-        let show: Vec<Hit> = if let Some(t) = touched {
+        let limited = map.gaps_limited();
+        let show: Vec<Hit> = if limited {
+            vec![]
+        } else if let Some(t) = touched {
             let regions = t.regions.iter().map(|&i| Hit::Region(i));
             regions.chain(t.lines.iter().map(|&i| Hit::Line(i))).chain(map.erased_edges(t).into_iter().map(Hit::Edge)).collect()
         } else {
@@ -766,10 +811,13 @@ impl Tool for ShapeBuilderTool {
             out.extend(self.swatch_chips(cx));
         }
         // Highlight Stroke When Editable draws the stroke a click would split.
-        if let Some(run) = self.stroke.as_ref().filter(|_| self.opts.highlight_stroke && !self.dragging) {
+        if let Some(run) = self.stroke.as_ref().filter(|_| self.opts.highlight_stroke && !self.dragging && !limited) {
             let mut path = BezPath::new();
             run.to_bezpath_into(&mut path);
             out.push(Overlay::Path { path, color: self.opts.stroke_color, width: 3.0, dashed: false });
+        }
+        if !self.dragging && !self.editing() && self.refused() {
+            out.extend(self.at.map(|at| gaps_limited_tip(cx, at)));
         }
         out
     }
@@ -780,6 +828,8 @@ impl Tool for ShapeBuilderTool {
         if self.editing() {
             // The merge of the last gesture, or the map it waits for, is being computed.
             Cursor::Busy
+        } else if self.refused() {
+            Cursor::NotAllowed
         } else if erase {
             Cursor::ShapeBuilderErase
         } else if self.stroke.is_some() && !self.dragging {
@@ -878,7 +928,7 @@ impl Tool for ShapeBuilderTool {
             self.touched = Touched::default();
             // A gesture recorded while the map is being built is canceled with it.
             self.deferred = None;
-            (self.marquee, self.hover, self.far) = (None, None, false);
+            (self.marquee, self.hover, self.stroke, self.far) = (None, None, None, false);
             return vec![];
         }
         let Some((i, name)) = pick_swatch(cx.doc, &cx.paint.fill, self.picked, key == ToolKey::Right) else {
