@@ -38,7 +38,7 @@ pub use graphics::{
 };
 pub use graphics::{
     MAX_OFFSET as GRAPHIC_MAX_OFFSET, NOT_TAKEN as GRAPHICS_NOT_TAKEN, SCALE_RANGE as GRAPHIC_SCALE_RANGE, appearance_graphic_symbols,
-    fitting as graphic_fitting_scale, rename_appearance_graphic_symbol,
+    fitting as graphic_fitting_scale, graphics_work, rename_appearance_graphic_symbol,
 };
 pub use vectorcraft_three_d::SurfaceKind;
 

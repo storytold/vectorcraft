@@ -423,6 +423,7 @@ impl<'a> Reader<'a> {
         // the rest of the file still reads.
         let nodes = art.iter().fold(self.nodes.saturating_add(brought.objects()), |sum, n| sum.saturating_add(n.count_with_masks()));
         if nodes >= MAX_NODES {
+            self.refused_nodes = self.refused_nodes.min(nodes.saturating_add(1).saturating_sub(self.design_objects));
             self.foreign_left_out(&format!("{NON_NATIVE_ART_UNREAD} (the file has more than {MAX_NODES} objects with it)"));
             return Ok(());
         }

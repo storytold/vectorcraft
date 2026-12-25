@@ -812,7 +812,7 @@ fn add_fonts_status(r: &Value) -> Option<String> {
 #[cfg(test)]
 #[test]
 fn add_fonts_status_preserves_the_warning_and_skipped_file_details() {
-    let warning = "The selected characters moved to another frame when the fonts changed. Select them again.";
+    let warning = "The selected characters moved to another frame when the type was laid out again. Select them again.";
     let mut result = json!({"folder": "Fonts", "copied": [{}], "kept": [], "skipped": []});
     assert!(add_fonts_status(&result).is_some());
     result["warning"] = json!("");

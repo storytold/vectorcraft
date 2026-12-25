@@ -1764,6 +1764,27 @@ impl<'a> Reader<'a> {
         Some((swatches, groups))
     }
 
+    /// Whether art, a swatch of the file's palette or a graphic style paints with pattern `name`, as the
+    /// file names it.
+    fn paints_with(&self, name: &str) -> bool {
+        use crate::import::ai::palette::Cell;
+        let swatch = |e: &crate::import::ai::palette::Entry| matches!(&e.cell, Cell::Pattern(p) if p == name);
+        self.painted_patterns.contains(name)
+            || self.palette.swatches.iter().chain(self.palette.groups.iter().flat_map(|(_, s)| s)).any(swatch)
+            || self.style_patterns().any(|p| p == name)
+    }
+
+    /// The patterns the file's art styles paint with, by their names in the file.
+    pub(super) fn style_patterns(&self) -> impl Iterator<Item = &String> {
+        use crate::import::ai::style::StyleItem;
+        self.styles.values().flat_map(|st| st.items.iter().chain(&st.simple_pattern).chain(st.one_paint.iter().flatten().flatten())).filter_map(|i| {
+            match i {
+                StyleItem::Pattern { name, .. } | StyleItem::Stroke { pattern: Some((name, ..)), .. } => Some(name),
+                _ => None,
+            }
+        })
+    }
+
     /// The swatches of the file's named colors and patterns, added to `doc`'s, and the new name of
     /// each color that took a numbered one.
     ///
@@ -2041,15 +2062,16 @@ impl<'a> Reader<'a> {
         used
     }
 
-    /// Links the colors of `doc`, of the art of `brushes` and of the art kept beside the layers (drawn
-    /// looks and envelopes) to the names `renamed` has for theirs, and makes the images there show
-    /// those that `keys` has for their keys.
+    /// Links the colors of `doc`, of the art of `brushes`, of the patterns of graph designs (`designs`)
+    /// and of the art kept beside the layers (drawn looks and envelopes) to the names `renamed` has for
+    /// theirs, and makes the images there show those that `keys` has for their keys.
     fn follow_names(
         &mut self,
         renamed: &HashMap<String, String>,
         keys: &HashMap<String, String>,
         doc: &mut Document,
         brushes: Option<&mut Vec<vectorcraft_brush::Brush>>,
+        designs: &mut [(String, PatternDef)],
     ) {
         if renamed.is_empty() && keys.is_empty() {
             return;
@@ -2064,6 +2086,12 @@ impl<'a> Reader<'a> {
         for n in self.art_apart(brushes) {
             vectorcraft_doc::swatches::map_node_solid_paints(n, &mut follow);
             plates::show(n, keys);
+        }
+        for n in designs.iter_mut().flat_map(|(_, p)| &mut p.art) {
+            vectorcraft_doc::swatches::map_shared_solid_paints(n, &mut follow);
+            if !keys.is_empty() {
+                plates::show(Arc::make_mut(n), keys);
+            }
         }
     }
 
@@ -2115,7 +2143,8 @@ impl<'a> Reader<'a> {
             .chain(self.envelopes_drawn.iter_mut().map(|(_, drawn)| drawn))
     }
 
-    pub(super) fn finish(mut self) -> Result<Structure, Unread> {
+    /// Settle the objects that the data never closed, each with a warning.
+    fn settle_unclosed(&mut self) {
         if self.graph.is_some() {
             self.graph_plain();
             self.graph = None;
@@ -2129,6 +2158,10 @@ impl<'a> Reader<'a> {
         if self.trace.take().is_some() {
             self.warn(super::trace::DRAWN);
         }
+    }
+
+    pub(super) fn finish(mut self) -> Result<Structure, Unread> {
+        self.settle_unclosed();
         self.check_supported()?;
         if self.doc.layers.is_empty() {
             return Err("it has no layers".to_string().into());
@@ -2242,6 +2275,19 @@ impl<'a> Reader<'a> {
             doc.units = u;
             doc.units_from_file = true;
         }
+        // A pattern only graphs use, as a design, is a graph design and no pattern.
+        let designs: HashMap<String, String> = self
+            .graph_designs
+            .iter()
+            .filter(|(name, _)| !self.paints_with(name))
+            .map(|(name, (design, _))| (self.global_names.get(Global::Pattern, name).to_string(), design.clone()))
+            .collect();
+        let mut graph_labels = std::mem::take(&mut self.graph_labels);
+        doc.patterns.retain(|p| {
+            let design = designs.get(&p.name);
+            graph_labels.patterns.extend(design.filter(|_| !graph_labels.styled.is_empty()).map(|design| (design.clone(), p.clone())));
+            design.is_none()
+        });
         // The file's own swatches in place of the defaults, in its order and colour groups.
         let own_palette = match self.palette_swatches(&doc.patterns) {
             Some((swatches, groups)) => {
@@ -2281,6 +2327,10 @@ impl<'a> Reader<'a> {
         for n in self.art_apart(brushes.as_mut().map(|(lib, _)| lib)) {
             unset += vectorcraft_doc::swatches::map_node_paints(n, &mut |p| settle_black(p, black));
         }
+        // The patterns of graph designs, which can be patterns of the document again.
+        for n in graph_labels.patterns.iter_mut().flat_map(|(_, p)| &mut p.art) {
+            unset += vectorcraft_doc::swatches::map_shared_paints(n, &mut |p| settle_black(p, black));
+        }
         // The file's graphic styles in place of the defaults, and the objects linked to them.
         let (styles, ids, warning) = self.graphic_styles(to_doc);
         self.warnings.extend(warning);
@@ -2292,7 +2342,7 @@ impl<'a> Reader<'a> {
                 for symbol in &mut doc.symbols {
                     link_styles(std::slice::from_mut(&mut symbol.art), &links, &styles, 0);
                 }
-                for pattern in &mut doc.patterns {
+                for pattern in doc.patterns.iter_mut().chain(graph_labels.patterns.iter_mut().map(|(_, p)| p)) {
                     link_styles(&mut pattern.art, &links, &styles, 0);
                 }
             }
@@ -2307,7 +2357,7 @@ impl<'a> Reader<'a> {
         // The colors linked to a color that took a free name follow it, and so do the plates of images
         // with such an ink. The plates of inks that aren't kept take no other color's name.
         let keys = parts.name_plates(&renamed, &swatch_names(&doc), &mut doc.images);
-        self.follow_names(&renamed, &keys, &mut doc, brushes.as_mut().map(|(lib, _)| lib));
+        self.follow_names(&renamed, &keys, &mut doc, brushes.as_mut().map(|(lib, _)| lib), &mut graph_labels.patterns);
         let mut warnings = self.warnings;
         if let Some((lib, notes)) = brushes {
             vectorcraft_brush::store(&mut doc, &lib);
@@ -2409,6 +2459,7 @@ impl<'a> Reader<'a> {
             bindings,
             bindings_skipped,
             mixed_inks: self.mixed_inks,
+            graph_labels,
             line_strokes: HashMap::new(),
             unset_black: left_out || self.color_model.is_none() && black_set && (unset > 0 || self.unset_black_dropped),
             warnings,

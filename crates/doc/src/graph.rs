@@ -4,8 +4,9 @@ use std::collections::HashSet;
 
 use craft_geom::Rect;
 use serde::{Deserialize, Serialize};
+use vectorcraft_color::Color;
 
-use crate::{Dash, LineCap, LineJoin, StrokeAlign, StrokeLayer};
+use crate::{ColorMode, Dash, LineCap, LineJoin, StrokeAlign, StrokeLayer};
 
 /// Most categories (rows) and series (columns) a graph's data grid holds: the grid is built in full for drawing and
 /// for the data window, so a file can't make it allocate without bound.
@@ -121,6 +122,15 @@ impl GraphDesign {
         }
         n
     }
+
+    /// The frame design art `art` is drawn around: its backmost object's bounds (the whole art's when the design is a
+    /// single object). `None` for art with no area.
+    pub fn frame(art: &crate::Node) -> Option<Rect> {
+        let usable = |b: &Rect| b.width() > 1e-9 && b.height() > 1e-9 && b.width().is_finite() && b.height().is_finite();
+        let group = matches!(art.kind, crate::NodeKind::Group { .. });
+        let backmost = art.children().filter(|_| group).and_then(|c| c.first()).and_then(|c| c.geometric_bounds()).filter(usable);
+        backmost.or_else(|| art.geometric_bounds().filter(usable))
+    }
 }
 
 impl crate::Document {
@@ -222,10 +232,12 @@ impl LabelStyles {
 
     /// Is the kept legend fill the legend labels' own: set on them ([`Self::legend_fill_set`]), or not the default black
     /// of either color mode (a file saved without the mark)? Otherwise it is the default black, which edits that map the
-    /// kept paints leave as it is and which the graph draws in the document's color mode.
+    /// kept paints leave as it is and which the graph draws in the document's color mode. An RGB color with no component
+    /// above 0 is that black too: a reader keeps one so until it knows the color mode.
     pub fn legend_fill_is_own(&self) -> bool {
-        use vectorcraft_color::{Color, Paint};
-        let default = |fill: &Paint| [Color::BLACK, Color::cmyk(0.0, 0.0, 0.0, 1.0)].into_iter().any(|black| *fill == Paint::solid(black));
+        use vectorcraft_color::Paint;
+        let black = |c: Color| c == Color::cmyk(0.0, 0.0, 0.0, 1.0) || matches!(c, Color::Rgb { r, g, b } if r <= 0.0 && g <= 0.0 && b <= 0.0);
+        let default = |fill: &Paint| fill.color().is_some_and(|c| black(c) && *fill == Paint::solid(c));
         self.legend.as_ref().is_some_and(|st| self.legend_fill_set || !default(&st.fill))
     }
 
@@ -706,6 +718,27 @@ pub const MAX_FILLED_LINE_WIDTH: f64 = 1000.0;
 
 /// The weight of the black outline Draw Filled Lines draws around each band, in points.
 pub const FILLED_LINE_OUTLINE_WIDTH: f64 = 0.25;
+
+/// The weight of the line joining a series' data points when the series keeps no stroke of its own, in points.
+pub const SERIES_LINE_WIDTH: f64 = 1.0;
+
+/// A gray a graph draws with by default: `level` of red, green and blue, or in a CMYK document `ink` of black alone.
+pub fn default_gray(level: f32, ink: f32, mode: ColorMode) -> Color {
+    match mode {
+        ColorMode::Rgb => Color::rgb(level, level, level),
+        ColorMode::Cmyk => Color::cmyk(0.0, 0.0, 0.0, ink),
+    }
+}
+
+/// The level and ink of each default series color ([`default_gray`]): black, then grays (graphs start in grayscale).
+pub const SERIES_GRAYS: [(f32, f32); 8] = [(0.0, 1.0), (0.55, 0.45), (0.8, 0.2), (0.3, 0.7), (0.68, 0.32), (0.15, 0.85), (0.9, 0.1), (0.42, 0.58)];
+
+/// The color of series `i` when it keeps no paint of its own, in a document of color mode `mode`: [`SERIES_GRAYS`] in
+/// turn.
+pub fn default_series_color(i: usize, mode: ColorMode) -> Color {
+    let (level, ink) = SERIES_GRAYS[i % SERIES_GRAYS.len()];
+    default_gray(level, ink, mode)
+}
 
 impl GraphSpec {
     /// The number of series drawn from the rows, bounded by the supported graph size.
