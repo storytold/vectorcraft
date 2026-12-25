@@ -4,6 +4,7 @@
 
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
+use vectorcraft_doc::Node;
 
 use crate::*;
 
@@ -1106,6 +1107,203 @@ fn rgb_documents_keep_colours_as_given_and_edits_keep_the_source_model() {
     run(&mut s, "select.set", json!({"ids": [a.0, c.0, b.0]}));
     run(&mut s, "edit.colors.blendFrontToBack", json!({}));
     assert!(matches!(fill(&s, c).color(), Some(Color::Rgb { .. })));
+}
+
+const PIE_CSV: &str = ",North,South\nP,1,1";
+
+/// A pie with Legends in Wedges whose North wedge is filled with the new global swatch "Brand", light yellow, drawn
+/// again so its label is black.
+fn branded_pie(s: &mut Session) -> NodeId {
+    run(s, "swatch.new", json!({"name": "Brand", "color": "#ffff66", "global": true}));
+    let g = run(s, "graph.create", json!({"type": "pie", "x": 50, "y": 50, "width": 200, "height": 200, "csv": PIE_CSV}));
+    let g = NodeId(g["id"].as_u64().unwrap());
+    run(s, "graph.setType", json!({"id": g.0, "pieLegend": "wedges"}));
+    let mut wedges = vec![];
+    for c in doc(s).node(g).unwrap().children().unwrap().iter().filter(|c| c.extras().series_index == Some(0)) {
+        c.walk(&mut |m| {
+            if matches!(m.kind, NodeKind::Path { .. }) {
+                wedges.push(m.id.0);
+            }
+        });
+    }
+    assert!(!wedges.is_empty());
+    run(s, "paint.setFill", json!({"ids": wedges, "swatch": "Brand"}));
+    run(s, "graph.setData", json!({"id": g.0, "csv": PIE_CSV}));
+    g
+}
+
+/// The legend label in `art` that says `name`: its object and its fill.
+fn legend_label(art: &Node, name: &str) -> (NodeId, Paint) {
+    let mut out = None;
+    art.walk(&mut |n| {
+        if let NodeKind::Text(t) = &n.kind
+            && t.plain_text() == name
+        {
+            out = Some((n.id, t.first_style().fill.clone()));
+        }
+    });
+    out.unwrap_or_else(|| panic!("no label {name}"))
+}
+
+/// Editing a global swatch that fills a pie's wedge gives the legend label in the wedge the color a redraw gives it,
+/// in the same undo step: white when the wedge turns dark, black when it turns light again. The other label stays.
+#[test]
+fn a_swatch_edit_keeps_the_contrast_of_legend_labels_in_wedges() {
+    for (mode, black, white) in [("rgb", Color::BLACK, Color::WHITE), ("cmyk", Color::cmyk(0.0, 0.0, 0.0, 1.0), Color::cmyk(0.0, 0.0, 0.0, 0.0))] {
+        let (black, white) = (Paint::solid(black), Paint::solid(white));
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 400, "height": 300, "colorMode": mode}));
+        let g = branded_pie(&mut s);
+        let label = |s: &Session, name: &str| legend_label(doc(s).node(g).unwrap(), name).1;
+        let south = label(&s, "South");
+        assert_eq!(label(&s, "North"), black, "{mode}: on the light wedge");
+
+        let undo = undo_len(&s);
+        run(&mut s, "swatch.edit", json!({"name": "Brand", "color": "#202020"}));
+        assert_eq!(undo_len(&s), undo + 1, "{mode}");
+        assert_eq!(label(&s, "North"), white, "{mode}: on the dark wedge");
+        assert_eq!(label(&s, "South"), south, "{mode}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(label(&s, "North"), black, "{mode}: undone");
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(label(&s, "North"), white, "{mode}: redone");
+        run(&mut s, "graph.setData", json!({"id": g.0, "csv": PIE_CSV}));
+        assert_eq!(label(&s, "North"), white, "{mode}: as a redraw sets it");
+
+        run(&mut s, "swatch.edit", json!({"name": "Brand", "color": "#ffff66"}));
+        assert_eq!(label(&s, "North"), black, "{mode}: light again");
+    }
+}
+
+/// Merging a wedge's swatch into a dark one and recoloring its color group change the wedge as a swatch edit does, and
+/// the legend label in it follows.
+#[test]
+fn swatch_merge_and_group_edits_keep_the_contrast_of_legend_labels_in_wedges() {
+    let mut s = session();
+    let g = branded_pie(&mut s);
+    let north = |s: &Session| legend_label(doc(s).node(g).unwrap(), "North").1;
+    run(&mut s, "swatch.newGroup", json!({"name": "Kit", "swatches": ["Brand"]}));
+    run(&mut s, "swatch.editGroup", json!({"group": "Kit", "colors": ["#202020"]}));
+    assert_eq!(north(&s), Paint::solid(Color::WHITE), "the group turned dark");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(north(&s), Paint::solid(Color::BLACK));
+    run(&mut s, "swatch.new", json!({"name": "Night", "color": "#101030", "global": true}));
+    run(&mut s, "swatch.merge", json!({"names": ["Night", "Brand"]}));
+    assert_eq!(north(&s), Paint::solid(Color::WHITE), "merged into a dark swatch");
+}
+
+/// Legend labels given a fill of their own keep it when a swatch edit turns their wedge dark.
+#[test]
+fn a_swatch_edit_leaves_legend_labels_with_a_fill_of_their_own() {
+    let mut s = session();
+    let g = branded_pie(&mut s);
+    let label = |s: &Session, name: &str| legend_label(doc(s).node(g).unwrap(), name);
+    let ids = [label(&s, "North").0.0, label(&s, "South").0.0];
+    run(&mut s, "paint.setFill", json!({"ids": ids, "color": "#ff0000"}));
+    let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    assert_eq!(label(&s, "North").1, red);
+    run(&mut s, "swatch.edit", json!({"name": "Brand", "color": "#202020"}));
+    assert_eq!(label(&s, "North").1, red);
+}
+
+/// Characters of a legend label in another color, which the graph does not store, keep it when a swatch edit turns a
+/// wedge of the pie dark. The black characters turn white in that wedge and stay black in the other one.
+#[test]
+fn a_swatch_edit_leaves_colored_characters_of_legend_labels() {
+    let mut s = session();
+    let g = branded_pie(&mut s);
+    let labels = ["North", "South"].map(|name| legend_label(doc(&s).node(g).unwrap(), name).0);
+    let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    s.edit("Color characters", |d, _| {
+        for id in labels {
+            if let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) {
+                let mut rest = t.runs[0].clone();
+                rest.text = t.runs[0].text.split_off(2);
+                t.runs[0].style.fill = red.clone();
+                t.runs.push(rest);
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+    let fills = |s: &Session, id: NodeId| match &doc(s).node(id).unwrap().kind {
+        NodeKind::Text(t) => t.runs.iter().map(|r| r.style.fill.clone()).collect::<Vec<_>>(),
+        _ => vec![],
+    };
+    let (black, white) = (Paint::solid(Color::BLACK), Paint::solid(Color::WHITE));
+    let [north, south] = labels;
+    assert_eq!(fills(&s, north), [red.clone(), black.clone()]);
+    run(&mut s, "swatch.edit", json!({"name": "Brand", "color": "#202020"}));
+    assert_eq!(fills(&s, north), [red.clone(), white]);
+    assert_eq!(fills(&s, south), [red, black]);
+}
+
+/// A legend label whose black was linked to a new global swatch, as New Color Group links the selected art's colors,
+/// still turns white when a swatch edit turns its wedge dark, as a redraw sets it.
+#[test]
+fn a_swatch_edit_keeps_the_contrast_of_a_legend_label_linked_to_black() {
+    let mut s = session();
+    let g = branded_pie(&mut s);
+    let north = |s: &Session| legend_label(doc(s).node(g).unwrap(), "North").1;
+    run(&mut s, "select.set", json!({"ids": [g.0]}));
+    run(&mut s, "swatch.newGroup", json!({"name": "From art", "fromArtwork": true}));
+    assert_eq!(north(&s).color(), Some(Color::BLACK));
+    assert!(matches!(north(&s), Paint::Solid { swatch: Some(_), .. }), "{:?}", north(&s));
+    run(&mut s, "swatch.edit", json!({"name": "Brand", "color": "#202020"}));
+    assert_eq!(north(&s), Paint::solid(Color::WHITE));
+}
+
+/// The black ink of a legend label in a CMYK document turns white on a wedge that a swatch edit turns dark also with a
+/// CMYK profile that shows black ink alone as a gray.
+#[test]
+fn a_swatch_edit_keeps_the_contrast_of_legend_labels_with_a_light_black_ink() {
+    use vectorcraft_color::cms::{Cms, ColorSettings, FOGRA52_CMYK, with_active};
+    let settings = ColorSettings { cmyk: FOGRA52_CMYK.into(), bpc: false, ..Default::default() };
+    with_active(std::sync::Arc::new(Cms::new(&settings).unwrap()), || {
+        let black = Color::cmyk(0.0, 0.0, 0.0, 1.0);
+        assert!(black.to_rgb().into_iter().all(|v| v > 0.2), "{:?}", black.to_rgb());
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 400, "height": 300, "colorMode": "cmyk"}));
+        let g = branded_pie(&mut s);
+        let north = |s: &Session| legend_label(doc(s).node(g).unwrap(), "North").1;
+        assert_eq!(north(&s), Paint::solid(black));
+        run(&mut s, "swatch.edit", json!({"name": "Brand", "color": "#202020"}));
+        assert_eq!(north(&s), Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0)));
+    });
+}
+
+/// Pies in an opacity mask and in the art of a symbol, a pattern and a brush follow a swatch edit as one on a layer does.
+#[test]
+fn a_swatch_edit_keeps_the_contrast_of_legend_labels_in_masks_and_library_art() {
+    let mut s = session();
+    let g = branded_pie(&mut s);
+    let masked = rect_filled(&mut s, json!({"color": "#00ff00"}));
+    s.edit("Mask", |d, _| {
+        let pie = d.node(g).unwrap().clone();
+        let art = d.reid(&pie);
+        d.node_mut(masked).unwrap().extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+        Ok(())
+    })
+    .unwrap();
+    run(&mut s, "symbol.new", json!({"name": "Chart", "keepArt": true, "ids": [g.0]}));
+    run(&mut s, "object.pattern.make", json!({"name": "Chart tile", "edit": false, "ids": [g.0]}));
+    run(&mut s, "brush.new", json!({"type": "scatter", "name": "Chart brush", "ids": [g.0]}));
+    let norths = |s: &Session| {
+        let d = doc(s);
+        let brush = vectorcraft_brush::find(d, "Chart brush").unwrap();
+        let tile = &d.pattern("Chart tile").unwrap().art;
+        [
+            ("mask", legend_label(&d.node(masked).unwrap().extras().mask.as_ref().unwrap().art, "North").1),
+            ("symbol", legend_label(&d.symbols.iter().find(|x| x.name == "Chart").unwrap().art, "North").1),
+            ("pattern", legend_label(tile.iter().find(|n| matches!(n.kind, NodeKind::Group { .. })).unwrap(), "North").1),
+            ("brush", legend_label(brush.art()[0], "North").1),
+        ]
+    };
+    assert!(norths(&s).iter().all(|(_, fill)| *fill == Paint::solid(Color::BLACK)), "{:?}", norths(&s));
+    run(&mut s, "swatch.edit", json!({"name": "Brand", "color": "#202020"}));
+    for (place, fill) in norths(&s) {
+        assert_eq!(fill, Paint::solid(Color::WHITE), "{place}");
+    }
 }
 
 #[test]

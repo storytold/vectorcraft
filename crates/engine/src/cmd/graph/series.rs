@@ -927,7 +927,7 @@ pub(crate) fn plain_labels(n: &mut Node, other: &dyn Fn(&mut Node)) {
     for c in n.children_mut().into_iter().flatten() {
         visit(Arc::make_mut(c), &p);
     }
-    set_legend_fills(n, &on_dark, ColorMode::Rgb);
+    set_legend_fills(n, &on_dark, ColorMode::Rgb, |_, _| true);
 }
 
 /// Give the labels of each graph in `n` that [`plain_labels`] set the black and white of color mode `mode`, once a paste
@@ -955,8 +955,9 @@ pub(crate) fn plain_label_colors(n: &mut Node, mode: ColorMode) {
 }
 
 /// Give each legend label of graph `n` in `on_dark` characters in color mode `mode`'s white (`true`) or black. White ones
-/// knock out, and black ones overprint when the graph keeps that for its legend labels, as a redraw draws them.
-fn set_legend_fills(n: &mut Node, on_dark: &HashMap<NodeId, bool>, mode: ColorMode) {
+/// knock out, and black ones overprint when the graph keeps that for its legend labels, as a redraw draws them. Only the
+/// characters whose fill, given with whether their label is on a dark wedge, `takes` accepts change.
+fn set_legend_fills(n: &mut Node, on_dark: &HashMap<NodeId, bool>, mode: ColorMode, takes: impl Fn(&Paint, bool) -> bool) {
     if on_dark.is_empty() {
         return;
     }
@@ -969,19 +970,22 @@ fn set_legend_fills(n: &mut Node, on_dark: &HashMap<NodeId, bool>, mode: ColorMo
         for t in Arc::make_mut(c).children_mut().into_iter().flatten() {
             let Some(dark) = on_dark.get(&t.id) else { continue };
             let fill = Paint::solid(if *dark { default_white(mode) } else { default_black(mode) });
-            if matches!(&t.kind, NodeKind::Text(text) if text.runs.iter().all(|r| r.style.fill == fill)) {
+            let changes = |now: &Paint| *now != fill && takes(now, *dark);
+            if !matches!(&t.kind, NodeKind::Text(text) if text.runs.iter().any(|r| changes(&r.style.fill))) {
                 continue;
             }
             if let NodeKind::Text(text) = &mut Arc::make_mut(t).kind {
-                text.runs.iter_mut().for_each(|r| (r.style.fill, r.style.overprint_fill) = (fill.clone(), overprint && !dark));
+                for r in text.runs.iter_mut().filter(|r| changes(&r.style.fill)) {
+                    (r.style.fill, r.style.overprint_fill) = (fill.clone(), overprint && !dark);
+                }
             }
         }
     }
 }
 
 /// Whether each wedge shows a dark fill, for each pie in `n` (`n` itself or one inside it, opacity-mask art included)
-/// with Legends in Wedges whose legend labels' fill is not their own, so a redraw sets it by its wedge. Read before a
-/// paste links the pie's colors to the document's swatches, for [`follow_wedge_shades`].
+/// with Legends in Wedges whose legend labels' fill is not their own, so a redraw sets it by its wedge. Read before the
+/// colors linked to a swatch change (a paste, a swatch edit), for [`follow_wedge_shades`].
 pub(crate) fn wedge_shades(n: &Node) -> HashMap<NodeId, Vec<bool>> {
     let mut out = HashMap::new();
     walk_with_masks(n, &mut |m| {
@@ -1001,7 +1005,18 @@ pub(crate) fn wedge_shades(n: &Node) -> HashMap<NodeId, Vec<bool>> {
 /// wedge now shows a fill of the other darkness: white on a dark wedge, black on a light one, in color mode `mode`. Pies
 /// whose wedges all kept their darkness keep their labels as they are.
 pub(crate) fn follow_wedge_shades(n: &mut Node, was: &HashMap<NodeId, Vec<bool>>, mode: ColorMode) {
+    let changed = reshaded_pies(n, was);
+    if !changed.is_empty() {
+        restore_contrast(n, &changed, mode);
+    }
+}
+
+/// The pies in `n` that [`wedge_shades`] read as `was` with a wedge that now shows a fill of the other darkness.
+fn reshaded_pies(n: &Node, was: &HashMap<NodeId, Vec<bool>>) -> Vec<NodeId> {
     let mut changed = vec![];
+    if was.is_empty() {
+        return changed;
+    }
     walk_with_masks(n, &mut |m| {
         if let Some(before) = was.get(&m.id)
             && pie_wedges(m).iter().map(|w| w.dark).ne(before.iter().copied())
@@ -1009,20 +1024,37 @@ pub(crate) fn follow_wedge_shades(n: &mut Node, was: &HashMap<NodeId, Vec<bool>>
             changed.push(m.id);
         }
     });
-    if !changed.is_empty() {
-        restore_contrast(n, &changed, mode);
+    changed
+}
+
+/// Run `recolor`, which changes paints in the art of `d` and adds, removes or moves no object, then give the legend
+/// labels of each pie in that art ([`Document::art_roots`]) the contrast of its wedges ([`follow_wedge_shades`]). Only
+/// trees holding a pie whose labels change are copied. Returns what `recolor` does, the number of paints it changed.
+pub(crate) fn recolor_with_wedge_labels(d: &mut Document, recolor: impl FnOnce(&mut Document) -> usize) -> usize {
+    let was: Vec<HashMap<NodeId, Vec<bool>>> = d.art_roots().map(|n| wedge_shades(n)).collect();
+    let recolored = recolor(d);
+    if recolored > 0 && was.iter().any(|w| !w.is_empty()) {
+        let mode = d.color_mode;
+        for (n, was) in d.art_roots_mut().zip(&was) {
+            let changed = reshaded_pies(n, was);
+            if !changed.is_empty() {
+                restore_contrast(Arc::make_mut(n), &changed, mode);
+            }
+        }
     }
+    recolored
 }
 
 /// Set the legend labels of the pies `ids` in `n` (`n` itself or ones inside it, opacity-mask art included) as a redraw
-/// in a document of color mode `mode` sets them on their wedges.
+/// in a document of color mode `mode` sets them on their wedges. Only black characters on a dark wedge and white ones on
+/// a light wedge change ([`black_or_white`]); characters in another color keep it.
 fn restore_contrast(n: &mut Node, ids: &[NodeId], mode: ColorMode) {
     if ids.contains(&n.id) {
         let on_dark = match n.extras().graph.as_deref() {
             Some(g) => redrawn_on_dark(n, g).unwrap_or_else(|| legend_on_dark(n, g)),
             None => HashMap::new(),
         };
-        set_legend_fills(n, &on_dark, mode);
+        set_legend_fills(n, &on_dark, mode, |fill, dark| black_or_white(fill) && is_dark(fill) == dark);
     }
     let holds = |c: &Node| {
         let mut found = false;
@@ -1039,6 +1071,20 @@ fn restore_contrast(n: &mut Node, ids: &[NodeId], mode: ColorMode) {
             restore_contrast(Arc::make_mut(c), ids, mode);
         }
     }
+}
+
+/// Whether `fill` is a solid color, linked to a swatch or not, of the black or white a graph draws its legend labels in:
+/// the default black or white of either color mode, however it shows, or a neutral that shows with every channel at most
+/// 0.2 or at least 0.9, since a color conversion can turn a label's black into a dark gray.
+fn black_or_white(fill: &Paint) -> bool {
+    fill.color().is_some_and(|c| {
+        if [ColorMode::Rgb, ColorMode::Cmyk].into_iter().any(|mode| c == default_black(mode) || c == default_white(mode)) {
+            return true;
+        }
+        let [r, g, b] = c.to_rgb();
+        let (low, high) = (r.min(g).min(b), r.max(g).max(b));
+        high - low <= 0.1 && (high <= 0.2 || low >= 0.9)
+    })
 }
 
 /// The legend labels of graph `n`: the type in its Legend group, as [`own_labels`] finds them.
