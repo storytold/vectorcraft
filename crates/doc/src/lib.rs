@@ -83,6 +83,7 @@ pub mod ppi;
 pub mod profiles;
 mod pucker_bloat;
 pub mod puppet;
+pub mod random_transform;
 pub mod range;
 pub mod rastersettings;
 mod reach;
