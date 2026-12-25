@@ -1399,6 +1399,18 @@ mod tests {
         panel.frame();
         panel.click("Smart Guides Options");
         assert!(!panel.menu_item_enabled("Construction Guide Angles"));
+
+        // Construction Guides goes off while the submenu is open: its rows are dimmed at once.
+        panel.app().session.prefs.construction_guides = true;
+        panel.frame();
+        panel.click_menu_item("Construction Guide Angles");
+        panel.frame();
+        panel.frame();
+        panel.hover("45° Angles");
+        assert!(panel.menu_item_enabled("45° Angles"));
+        panel.app().session.prefs.construction_guides = false;
+        panel.frame();
+        assert!(!panel.menu_item_enabled("45° Angles"));
     }
 
     /// Hide Snapping Controls in the Status Bar takes the three snapping buttons and the Smart Guides and Snapping menus

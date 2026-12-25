@@ -335,7 +335,8 @@ fn angle_rows(construction: bool, checks: &SnapChecks, ui: &mut Ui) -> Option<(&
     Menu::show_submenu_for(ui, label, head, |ui, _| {
         for (i, (set, name)) in smart_guides::ANGLE_SETS.iter().enumerate() {
             // A single `&` in a row's label marks its letter key.
-            let row = MenuItem::new(tl!(name).replace('&', "&&")).check(i == checks.angle_set);
+            // The rows dim too when Construction Guides goes off while the submenu is open.
+            let row = MenuItem::new(tl!(name).replace('&', "&&")).check(i == checks.angle_set).enabled(construction);
             let params = json!({ "angles": set });
             if with_shortcut(row, smart_guides::ANGLES, &params, ui).show(ui).ran {
                 ran = Some((smart_guides::ANGLES, params));

@@ -1463,15 +1463,17 @@ mod tests {
             assert_eq!(opens, Some(on), "the submenu with Construction Guides {on}");
 
             app.ui.status.clear();
-            let key = egui::Event::Key {
-                key: egui::Key::F11,
-                physical_key: Some(egui::Key::F11),
-                pressed: true,
-                repeat: false,
-                modifiers: egui::Modifiers::SHIFT,
-            };
-            crate::testing::app_frame(&mut app, &ctx, egui::RawInput { events: vec![key], ..Default::default() });
-            crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default());
+            // The key goes down in one frame and up in the next, so the next press is a new one.
+            for pressed in [true, false] {
+                let key = egui::Event::Key {
+                    key: egui::Key::F11,
+                    physical_key: Some(egui::Key::F11),
+                    pressed,
+                    repeat: false,
+                    modifiers: egui::Modifiers::SHIFT,
+                };
+                crate::testing::app_frame(&mut app, &ctx, egui::RawInput { events: vec![key], ..Default::default() });
+            }
             assert_eq!(app.session.prefs.construction_angles, set, "the key with Construction Guides {on}");
             assert_eq!(app.ui.status.contains("turn on Construction Guides first"), !on, "{}", app.ui.status);
         }
