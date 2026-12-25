@@ -4420,7 +4420,7 @@ fn project_placed_mask(art: &mut Node, h: &craft_geom::Homography, reserve: Opti
 /// effects, and outlined type and what effects add when they are made.
 /// The mask is painted art, also that of an object in a clipping path.
 pub(crate) fn outlined_mask_art(doc: Option<&Document>, art: &Node, reserve: Option<ReserveArtwork<'_>>) -> Node {
-    crate::group::as_painted(||outlined_painted_art(doc, art, reserve))
+    crate::group::as_painted(|| outlined_painted_art(doc, art, reserve))
 }
 
 fn outlined_painted_art(doc: Option<&Document>, art: &Node, reserve: Option<ReserveArtwork<'_>>) -> Node {
