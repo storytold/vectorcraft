@@ -89,28 +89,43 @@ pub(super) struct Letters {
     selected: Option<char>,
     /// A letter selected from outside the grid, which the keys start from once the grid has shown it.
     start: Option<char>,
-    /// The active artboard and its letter, as they were selected last.
-    followed: Option<(u32, char)>,
+    /// The active artboard the selection follows.
+    followed: Option<Followed>,
     /// A change since the last job, with the time it is read when nothing else changes until then.
     changed: Option<(Key, f64)>,
     /// Whether an inline job is to read the letters again.
     requested: bool,
 }
 
+/// An artboard that became active.
+#[derive(Clone, Copy, Debug)]
+struct Followed {
+    board: u32,
+    /// The letter of the artboard; `None` where it has none, or none that was read yet.
+    character: Option<char>,
+    /// The letter that was selected when the selection last followed the artboard.
+    selected: Option<char>,
+}
+
 impl Letters {
     /// Selects the letter of the active artboard `board` when another artboard became active, or when the artboard has
-    /// another letter.
+    /// another letter and the user has selected none since.
     fn follow(&mut self, board: Option<u32>) {
-        let (Some(shown), Some(board)) = (&self.shown, board) else { return };
-        let of_board = |entry: &Entry| entry.letter.as_ref().is_some_and(|letter| letter.artboard == board);
-        if self.followed.is_some_and(|(followed, character)| followed == board && find(shown, character).is_some_and(of_board)) {
+        let Some(board) = board else { return };
+        let of_board = |entry: &&Entry| entry.letter.as_ref().is_some_and(|letter| letter.artboard == board);
+        let entries = self.shown.as_deref().map_or(&[][..], Vec::as_slice);
+        let last = self.followed.filter(|followed| followed.board == board);
+        let known = last.and_then(|followed| followed.character).and_then(|character| find(entries, character)).filter(of_board);
+        let character = known.or_else(|| entries.iter().find(of_board)).map(|entry| entry.character);
+        if last.is_some_and(|followed| followed.character == character) {
             return;
         }
-        self.followed = shown.iter().find(|entry| of_board(entry)).map(|entry| (board, entry.character));
-        if let Some((_, character)) = self.followed {
-            self.selected = Some(character);
-            self.start = Some(character);
+        let kept = last.map(|followed| followed.selected).filter(|selected| *selected != self.selected);
+        if kept.is_none() && character.is_some() {
+            self.selected = character;
+            self.start = character;
         }
+        self.followed = Some(Followed { board, character, selected: kept.unwrap_or(self.selected) });
     }
 }
 
@@ -650,6 +665,40 @@ mod tests {
         assert!(panel.selected("Letter Q, not drawn"));
         panel.app().run("edit.undo", serde_json::json!({})).unwrap();
         assert_eq!(panel.app().session.active().unwrap().doc.artboards.len(), 1);
+    }
+
+    /// A letter picked after an artboard was added stays selected when the new letter is read, so the next one can be added.
+    #[test]
+    fn several_letters_get_artboards_one_after_the_other() {
+        let mut panel = window(&["A"]);
+        panel.click("Letter Q, not drawn");
+        for name in ["U+0051", "U+0052", "U+0053"] {
+            panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+            panel.frame();
+            assert_eq!(active_board(&panel).as_deref(), Some(name));
+            panel.key(egui::Key::ArrowRight, egui::Modifiers::NONE);
+            settle_preview(&mut panel);
+        }
+        assert!(panel.selected("Letter T, not drawn"));
+    }
+
+    /// A letter picked before the first read reports stays selected.
+    #[test]
+    fn a_letter_picked_before_the_letters_are_read_stays() {
+        let read = |letters: Vec<Letter>| Some(Arc::new(entries(letters)));
+        let letter = |character, artboard| Letter { character, artboard, drawn: false, art: None };
+        let mut letters = Letters::default();
+        letters.follow(Some(7));
+        letters.selected = Some('z');
+        letters.shown = read(vec![letter('A', 7)]);
+        letters.follow(Some(7));
+        assert_eq!((letters.selected, letters.start), (Some('z'), None));
+        letters.shown = read(vec![letter('A', 7), letter('B', 8)]);
+        letters.follow(Some(8));
+        assert_eq!((letters.selected, letters.start.take()), (Some('B'), Some('B')), "another artboard became active");
+        letters.shown = read(vec![letter('A', 7), letter('C', 8)]);
+        letters.follow(Some(8));
+        assert_eq!((letters.selected, letters.start), (Some('C'), Some('C')), "the artboard has another letter");
     }
 
     /// With a character sequence no artboard can be added, and the window says why.

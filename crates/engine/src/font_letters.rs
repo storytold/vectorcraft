@@ -8,7 +8,7 @@ use craft_geom::{Affine, BezPath, FillRule, PathData, PathEl, Point, Rect, Shape
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Node, NodeKind};
 
-use crate::font_components::targets;
+use crate::font_components::built;
 use crate::font_export::{OutlineSource, glyph_artboards, outline_path, outline_sources};
 
 /// A character with an artboard of its own.
@@ -18,7 +18,7 @@ pub struct Letter {
     pub character: char,
     /// The id of its artboard.
     pub artboard: u32,
-    /// Whether the letter is there: its artboard has artwork, or a component recipe builds it.
+    /// Whether the letter is there: its artboard has artwork, or a component recipe builds it from letters that are.
     pub drawn: bool,
     /// The outlines on the artboard; `None` where the artwork has none, as live type and strokes.
     pub art: Option<Arc<LetterArt>>,
@@ -38,13 +38,11 @@ pub struct LetterArt {
 pub fn letters(doc: &Document, sequence: &str, components: &str) -> Result<Vec<Letter>, String> {
     let doc = &*doc.without_edit_modes();
     let mapped = glyph_artboards(doc, sequence)?;
-    // The preview reports recipes that cannot be read.
-    let composed = targets(components).unwrap_or_default();
     let mut boards: Vec<_> = mapped
         .iter()
         .filter_map(|&(character, index)| {
             let board = doc.artboards.get(index)?;
-            Some((Letter { character, artboard: board.id, drawn: composed.contains(&character), art: None }, board.rect))
+            Some((Letter { character, artboard: board.id, drawn: false, art: None }, board.rect))
         })
         .collect();
     let mut found: HashMap<char, Vec<(BezPath, FillRule)>> = HashMap::new();
@@ -58,6 +56,12 @@ pub fn letters(doc: &Document, sequence: &str, components: &str) -> Result<Vec<L
                 found.entry(letter.character).or_default().push((outline, rule));
             }
         }
+    }
+    let drawn = boards.iter().filter(|(letter, _)| letter.drawn).map(|(letter, _)| letter.character).collect();
+    // The preview reports recipes that cannot be read.
+    let built = built(components, &mapped, drawn).unwrap_or_default();
+    for (letter, _) in &mut boards {
+        letter.drawn |= built.contains(&letter.character);
     }
     Ok(boards
         .into_iter()
@@ -200,12 +204,20 @@ mod tests {
         Ok(())
     }
 
-    /// A recipe builds its letter, so the letter is not missing. A recipe that cannot be read leaves the letters.
+    /// A recipe builds its letter from letters that are drawn or built, so the letter is not missing. A part without artwork
+    /// or without an artboard leaves it missing, as does a recipe that cannot be read.
     #[test]
-    fn a_composed_letter_needs_no_artwork() -> Result<(), String> {
-        let doc = drawing(&["A", "\u{C1}"]);
-        assert_eq!(found(&doc, "", "\u{C1}=A")?, [('A', false, false), ('\u{C1}', true, false)]);
-        assert_eq!(found(&doc, "", "no recipe")?, [('A', false, false), ('\u{C1}', false, false)]);
+    fn a_composed_letter_needs_its_parts_drawn() -> Result<(), String> {
+        let mut doc = drawing(&["A", "\u{C1}", "\u{1EA4}"]);
+        let composed =
+            |doc: &Document, components| Ok::<_, String>(letters(doc, "", components)?.iter().map(|letter| letter.drawn).collect::<Vec<_>>());
+        assert_eq!(composed(&doc, "\u{C1}=A")?, [false, false, false], "A has no artwork");
+        add(&mut doc, Rect::new(100., 100., 500., 800.), filled())?;
+        assert_eq!(composed(&doc, "\u{C1}=A")?, [true, true, false]);
+        assert_eq!(composed(&doc, "\u{1EA4}=\u{C1}@0:20, \u{C1}=A")?, [true, true, true], "a recipe on a recipe");
+        assert_eq!(composed(&doc, "\u{C1}=A+z")?, [true, false, false], "z has no artboard");
+        assert_eq!(composed(&doc, "z=A, \u{C1}=z")?, [true, false, false], "neither does a recipe for z give it one");
+        assert_eq!(composed(&doc, "no recipe")?, [true, false, false]);
         Ok(())
     }
 
