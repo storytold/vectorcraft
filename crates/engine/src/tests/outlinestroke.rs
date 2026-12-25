@@ -732,11 +732,11 @@ fn expand_appearance_refuses_incomplete_pattern_renders() {
     for (effect, params) in [("blur.gaussian", json!({"radius": 3})), ("addon.color.halftone", json!({"frequency": 6, "clip": false}))] {
         let mut s = session();
         let id = NodeId(s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 72, "height": 72})).unwrap()["id"].as_u64().unwrap());
-        s.edit("Create four nested pattern tiles", |d, _| {
+        s.edit("Create five nested pattern tiles", |d, _| {
             let pattern = |depth| Paint::Pattern { pattern: format!("Tile {depth}"), xf: craft_geom::Affine::IDENTITY };
             let tile = Rect::new(0.0, 0.0, 12.0, 12.0);
-            for depth in (1..=4).rev() {
-                let paint = if depth == 4 { Paint::solid(Color::BLACK) } else { pattern(depth + 1) };
+            for depth in (1..=5).rev() {
+                let paint = if depth == 5 { Paint::solid(Color::BLACK) } else { pattern(depth + 1) };
                 let member = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(tile), Appearance::basic(paint, Paint::None, 0.0));
                 d.patterns.push(PatternDef::new(&format!("Tile {depth}"), vec![Arc::new(member)]));
             }

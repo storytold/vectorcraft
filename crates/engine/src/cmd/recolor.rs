@@ -8,6 +8,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use craft_geom::{Point, Rect};
 use serde_json::{Value, json};
+use vectorcraft_color::cms::without_ink_table;
 use vectorcraft_color::recolor::{
     ColorKey, GlobalAdjust, Method, Preserve, Rng, RowMap, WeighUnit, cluster, row_shares, same_color, same_ink, unrounded, weigh as weigh_rows,
 };
@@ -1675,6 +1676,10 @@ struct GroupSwatch {
     changes: bool,
 }
 
+/// The current colors, color keys and hexes together, a map separates one by one also for an image's
+/// pixels, at most.
+const MAX_SEPARATED: usize = 4096;
+
 /// A parsed map ready to recolour: the row of each current colour, and the swatch of each row's
 /// new colour.
 struct ColorMap {
@@ -1756,7 +1761,10 @@ impl ColorMap {
         if r.converts(c) {
             self.converted.set(true);
         }
-        let new = self.adjust.apply(r.map(c));
+        // An image's pixels take the same inks as a fill of their color, unless the colors are too
+        // many to separate one by one.
+        let mapped = || self.adjust.apply(r.map(c));
+        let new = if self.keys.len() + self.hexes.len() <= MAX_SEPARATED { without_ink_table(mapped) } else { mapped() };
         // Keys round, so a color its row leaves as it is keeps the value the art stores.
         if same_color(new, c) { c } else { new }
     }
@@ -1927,11 +1935,11 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     let model = ModelRule::param(p, C)?.unwrap_or(ModelRule::Keep);
     let mode_model = s.doc()?.doc.color_mode.model();
     for r in rows.iter_mut().filter(|r| r.model.unwrap_or(model) == ModelRule::Document) {
-        r.to = r.to.map(|c| c.in_model(mode_model));
+        r.to = r.to.map(|c| c.in_model_separated(mode_model));
     }
     let doc_model = (model == ModelRule::Document).then_some(mode_model);
     // The colours a colour group takes follow the model too (`document` converts them).
-    let in_doc_model = |c: Color| doc_model.map_or(c, |m| c.in_model(m));
+    let in_doc_model = |c: Color| doc_model.map_or(c, |m| c.in_model_separated(m));
     let group_colors = match crate::cmd::given(p, "groupColors") {
         None => None,
         Some(Value::Array(cs)) => Some(cs),
@@ -2145,6 +2153,38 @@ mod tests {
     fn square(d: &mut Document, x: f64, fill: Paint) -> Arc<Node> {
         let p = shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0));
         Arc::new(Node::path(d.alloc_id(), p, Appearance::basic(fill, Paint::None, 0.0)))
+    }
+
+    /// Past the limit, a map reads an image's pixels from the ink table, whether its rows hold color
+    /// keys, hexes or both.
+    #[test]
+    fn a_map_of_many_hexes_or_keys_reads_the_ink_table() {
+        use vectorcraft_color::cms::{Cms, ColorSettings, with_active, with_ink_table};
+        let to = Color::cmyk(0.0, 1.0, 1.0, 0.0);
+        // The most saturated color, which the hue shift turns the others from, then the one tested and
+        // paler ones that fill the map up.
+        let color = Color::rgb8(83, 170, 223);
+        let current = |n: usize| {
+            let fill = (0..n - 2).map(|i| Color::rgb8(128, 128 + (i / 100) as u8, 128 + (i % 100) as u8));
+            [Color::rgb8(255, 0, 255), color].into_iter().chain(fill).collect::<Vec<_>>()
+        };
+        let pixel = |n: usize, hexes: usize| {
+            let from =
+                current(n).iter().enumerate().map(|(i, c)| if i < hexes { Match::Hex(c.to_hex()) } else { Match::Key(ColorKey::of(c)) }).collect();
+            let row = Row { from, to: Some(to), exclude: false, tint: 1.0, model: None, added: false, swatch: None };
+            let map = ColorMap::new(&[row], Method::HueShift, ModelRule::New, &[None], vec![], GlobalAdjust::default());
+            assert_eq!(map.keys.len() + map.hexes.len(), n);
+            with_ink_table(|| map.map(color))
+        };
+        with_active(Arc::new(Cms::new(&ColorSettings::default()).unwrap()), || {
+            let row = RowMap::new(Method::HueShift, &current(2), to).with_own_model(true);
+            let (exact, table) = (row.map(color), with_ink_table(|| row.map(color)));
+            assert_ne!(exact, table, "the table mixes this color");
+            for hexes in [0, 2048, usize::MAX] {
+                assert_eq!(pixel(MAX_SEPARATED, hexes), exact, "{hexes} hexes, at the limit");
+                assert_eq!(pixel(MAX_SEPARATED + 1, hexes), table, "{hexes} hexes, past the limit");
+            }
+        });
     }
 
     /// Exhausted clipping work excludes unchecked art, empty masks and counters.

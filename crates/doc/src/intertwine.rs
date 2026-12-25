@@ -72,7 +72,7 @@ pub(crate) fn expand_budgeted(children: &[Arc<Node>], reserve: Option<&dyn Fn(us
             let count = child.count();
             total.saturating_add(count).saturating_add(raised.saturating_mul(count.saturating_add(2)))
         });
-        crate::live::generation_left().saturating_sub(made)
+        crate::live::generation_left().unwrap_or(crate::live::MAX_GENERATED).saturating_sub(made)
     };
     let left: Cell<Option<usize>> = Cell::new(None);
     // `reserve` cannot give objects back: what it took for a blend that stays a blend pays for the next.

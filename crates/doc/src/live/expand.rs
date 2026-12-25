@@ -28,7 +28,8 @@ impl<'a> DepthOutliner<'a> {
 }
 
 /// Distort Pattern Fills: the tiles pattern swatch `name` painted with placement `xf` lays over
-/// `region` (see [`crate::PatternDef::instances_in`]); `None` without such a swatch.
+/// `region` (see [`crate::PatternDef::instances_in_for_warp`]). `None` without such a swatch, and for
+/// a fill that needs too many tiles, which stays a pattern fill.
 pub type PatternTiles<'a> = &'a dyn Fn(&str, Affine, Rect) -> Option<Vec<Node>>;
 
 /// The art a live object at a drawing level draws with its own effects (see [`Hooks::live_member`]).
@@ -107,6 +108,9 @@ pub struct Hooks<'a> {
     pub in_knockout: Option<bool>,
     /// A placed document's art evaluated in its file's coordinates, then placed.
     pub placed_art: Option<crate::placed_document::FileArtHook<'a>>,
+    /// How finely distorted images are cut (`None`: [`crate::image_quad::Density::PAGE`]), for art
+    /// that is drawn larger or smaller than it is.
+    pub density: Option<crate::image_quad::Density>,
     /// An envelope gives each placed document in it as a clip group of its art, clipped to its frame
     /// ([`Node::with_framed_placed_art`]): Expand in a clipping path. Art that a clip group in the
     /// envelope clips adds nothing to the region, so it is given as elsewhere.
@@ -349,6 +353,51 @@ fn carry_look(from: &Node, mut to: Node) -> Node {
     to
 }
 
+/// `art`, what an envelope bends in place of `from`, with the look of `from` ([`carry_look`]), marked
+/// when `from` is type ([`mark_bent_type`]), but not in a clipping path, which clips by flat outlines.
+fn art_to_bend(from: &Node, art: Node, clipping: bool) -> Node {
+    let art = carry_look(from, art);
+    if matches!(from.kind, NodeKind::Text(_)) && !clipping { mark_bent_type(from, art) } else { art }
+}
+
+/// `outlines`, the group of the outlines of type `from`, marked as such, with the outlines that the
+/// type's own fills and strokes paint and its painted frame marked too
+/// ([`crate::NodeExtras::bent_type`]). The frame comes first, then the outline of the fills and
+/// strokes below the characters. That of those above them comes last.
+fn mark_bent_type(from: &Node, mut outlines: Node) -> Node {
+    let (below, above) = from.appearance.split_contents();
+    let own_paint = usize::from(!below.is_empty()) + usize::from(!above.is_empty());
+    outlines.extras_mut().bent_type = Some(crate::BentType::Outlines { own_paint });
+    let children = outlines.children().map(Vec::as_slice).unwrap_or_default();
+    let frame = from.type_path_shape();
+    let framed = frame.as_ref().and_then(Node::path_data).is_some_and(|path| children.first().and_then(|c| c.path_data()) == Some(path));
+    let paints = |i: usize, items: &[AppearanceItem]| children.get(i).is_some_and(|c| paints_as(c, items));
+    let first = Some(usize::from(framed)).filter(|i| paints(*i, below));
+    let last = children.len().checked_sub(1).filter(|i| paints(*i, above));
+    for (i, c) in outlines.children_mut().into_iter().flatten().enumerate() {
+        let mark = if framed && i == 0 {
+            crate::BentType::Frame
+        } else if first == Some(i) || last == Some(i) {
+            crate::BentType::OwnPaint
+        } else {
+            continue;
+        };
+        Arc::make_mut(c).extras_mut().bent_type = Some(mark);
+    }
+    outlines
+}
+
+/// Is `piece` a path with the paints of `items`, a type's own fills and strokes? Its gradients can be
+/// placed where those of `items` are not.
+fn paints_as(piece: &Node, items: &[AppearanceItem]) -> bool {
+    let painted = &piece.appearance.items;
+    let same = |a: &AppearanceItem, b: &AppearanceItem| {
+        let paint = a.paint() == b.paint() || matches!((a.paint(), b.paint()), (Paint::Gradient(_), Paint::Gradient(_)));
+        paint && a.is_fill() == b.is_fill() && a.visible() == b.visible() && a.opacity() == b.opacity()
+    };
+    !items.is_empty() && piece.path_data().is_some() && painted.len() == items.len() && painted.iter().zip(items).all(|(a, b)| same(a, b))
+}
+
 /// Give `to`, the group of the flat pieces of `from`, the effects of `from`
 /// ([`Node::effects_on_pieces`]). With a 3D effect only on a fill or stroke of `from`, each piece
 /// that carries it builds faces of its own, and the visible Pathfinder effects of `from` go on
@@ -486,7 +535,7 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
                 && let Some(o) = w.hooks.outline_node(n)
             {
                 let d = Warper { type_outlines: d.type_outlines || matches!(n.kind, NodeKind::Text(_)), ..d };
-                return d.map_generated(&carry_look(n, o), before);
+                return d.map_generated(&art_to_bend(n, o, w.hooks.clipping), before);
             }
         }
         // Its art is plain, so it warps at this depth.
@@ -949,8 +998,8 @@ fn grown_triangle(t: [Point; 3], g: f64) -> Vec<Point> {
 /// Distort Pattern Fills: path or compound path `n` with each visible pattern fill turned into the
 /// tiles it paints in a clip group shaped like `n` (with the fill's opacity, blend mode and effects), its
 /// other fills and strokes on copies of it, in paint order, under `n`'s transparency and the effects
-/// of `n` that go on its pieces ([`dress_pieces`]). `None` without a pattern fill whose
-/// definition `tiles` finds. `mark` marks the clip groups ([`crate::NodeExtras::pattern_tiles`]),
+/// of `n` that go on its pieces ([`dress_pieces`]). `None` without a pattern fill that `tiles`
+/// gives tiles for. `mark` marks the clip groups ([`crate::NodeExtras::pattern_tiles`]),
 /// those of an outlined text stroke as such too.
 fn pattern_art(n: &Node, tiles: PatternTiles, mark: bool) -> Option<Node> {
     let (path, rule, _) = crate::blend::node_path(n)?;
@@ -1182,7 +1231,8 @@ pub fn expand_live_hooks(n: &Node, hooks: Hooks) -> Vec<Node> {
         }
         NodeKind::Intertwine { children } => crate::intertwine::expand_budgeted(children, hooks.reserve),
         NodeKind::Image(_) if n.is_distorted_image() => {
-            crate::image_quad::distorted_art_budgeted(n, crate::image_quad::Density::PAGE, hooks.reserve).into_iter().collect()
+            let density = hooks.density.unwrap_or(crate::image_quad::Density::PAGE);
+            crate::image_quad::distorted_art_budgeted(n, density, hooks.reserve).into_iter().collect()
         }
         _ => vec![n.clone()],
     }
@@ -1591,6 +1641,23 @@ pub fn generation_refusals() -> u64 {
     GENERATION_REFUSALS.get()
 }
 
+/// Set the count back to `refusals`, its [`generation_refusals`] before art that was made again and is
+/// complete now.
+pub fn forget_generation_refusals(refusals: u64) {
+    GENERATION_REFUSALS.set(refusals);
+}
+
+/// What is left of the budget around the caller, `None` outside one: for [`restore_generation`].
+pub fn generation_left() -> Option<usize> {
+    GENERATED_LEFT.get()
+}
+
+/// Set the budget around the caller back to `left`, its [`generation_left`] before art that is made
+/// again. Every use must be followed by at most one more evaluation of that art.
+pub fn restore_generation(left: Option<usize>) {
+    GENERATED_LEFT.set(left);
+}
+
 std::thread_local! {
     static PLACEMENT_BUDGET: std::cell::Cell<Option<PlacementWork>> = const { std::cell::Cell::new(None) };
 }
@@ -1938,12 +2005,6 @@ pub fn reserve_copy_work(subpaths: usize) -> bool {
 /// ([`counts_work`])? Takes nothing from it, and does not make it refuse art.
 pub fn has_work_room(count: usize) -> bool {
     !counts_work() || PlacementBudget::left() >= count && !PlacementBudget::refused()
-}
-
-/// The objects that the live evaluation running on this thread may still make, [`MAX_GENERATED`] when
-/// none runs.
-pub(crate) fn generation_left() -> usize {
-    GENERATED_LEFT.get().unwrap_or(MAX_GENERATED)
 }
 
 /// The objects that the placement limit running here still takes, `usize::MAX` when none runs.
