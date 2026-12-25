@@ -324,4 +324,40 @@ mod tests {
             assert!((x - y).abs() < 1e-9);
         }
     }
+
+    /// An envelope is measured by what it draws while an instance in it that is projected partly
+    /// behind the viewer is hidden, and as its [`Node::geometric_bounds`] once that instance is shown.
+    #[test]
+    fn a_hidden_instance_behind_the_viewer_does_not_change_how_an_envelope_is_measured() {
+        let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+        // The art reaches 100 pt to each side of the 20 pt square that stands for the symbol.
+        let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(-100.0, -10.0, 100.0, 10.0)), Appearance::default_art());
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Long".into(), art: Arc::new(art) });
+        let mut instance = || Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Long".into(), xf: Affine::translate((50.0, 50.0)) });
+        let shown = instance();
+        let mut behind = instance();
+        // Points to the right of x = 100 are behind the viewer.
+        let projection = Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, -0.01, 0.0, 1.0]);
+        behind.extras_mut().perspective = Some(Box::new(vectorcraft_doc::PerspectiveAttachment { projection, ..Default::default() }));
+        let id = d.alloc_id();
+        let symbols = d.symbol_boxes();
+        assert!(shown.projected_corners(&symbols).is_some() && behind.projected_corners(&symbols).is_none());
+        for visible in [false, true] {
+            let mut behind = behind.clone();
+            behind.visible = visible;
+            let points = [(40.0, 40.0), (60.0, 40.0), (40.0, 60.0), (60.0, 60.0)].map(Point::from).to_vec();
+            let envelope = NodeKind::Envelope {
+                content: vec![Arc::new(shown.clone()), Arc::new(behind)],
+                kind: Box::new(vectorcraft_doc::EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] }),
+                fidelity: 50.0,
+                editing: false,
+                options: vectorcraft_doc::live::EnvelopeOptions::NEW,
+                frame: Box::new(Affine::IDENTITY),
+            };
+            let n = Node::new(id, envelope);
+            let (drawn, surface) = (n.envelope_drawn_box(&symbols), n.geometric_bounds());
+            assert_ne!(drawn, surface, "the envelope draws the art past its surface");
+            assert_eq!(bounds_in_perspective(&n, &symbols), if visible { surface } else { drawn });
+        }
+    }
 }

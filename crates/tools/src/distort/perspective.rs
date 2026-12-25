@@ -1618,6 +1618,75 @@ mod tests {
         }
     }
 
+    /// The perspective box of a clip group that clips to where its members overlap is that of the
+    /// overlap once the group has been projected onto the plane, as for a path projected with it. The
+    /// page box of the projected overlap covers more of the plane.
+    #[test]
+    fn plane_bounds_of_a_projected_overlap_clip_are_those_of_the_overlap() {
+        let mut d = Document::new(800.0, 600.0);
+        let layer = d.layers[0].id;
+        grid(2).store(&mut d);
+        let g = PerspectiveGrid::current(&d);
+        let mut boxed = |r: Rect| Node::path(d.alloc_id(), craft_geom::shapes::rectangle(r), vectorcraft_doc::Appearance::default_art());
+        let whole = Rect::new(440.0, 350.0, 560.0, 410.0);
+        // The two members overlap at (450, 360)–(550, 400), where the path lies.
+        let members = [Rect::new(440.0, 360.0, 550.0, 410.0), Rect::new(450.0, 350.0, 560.0, 400.0)].map(|r| Arc::new(boxed(r))).to_vec();
+        let clipped = Arc::new(boxed(whole));
+        let path = boxed(Rect::new(450.0, 360.0, 550.0, 400.0));
+        let mut overlap = Node::group(d.alloc_id(), members);
+        overlap.extras_mut().clip_intersect = true;
+        let clip = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(overlap), clipped], clip: true });
+        let h = g.keep_shape_homography(Plane::Right, whole).unwrap();
+        let [clip, path] = [clip, path].map(|mut n| {
+            assert!(super::super::project_node(&mut n, &h));
+            set_attachment(&mut n, Plane::Right, 0.0);
+            d.insert(Some(layer), 0, n).unwrap()
+        });
+        let want = g.plane_bounds(&d, &[path]).unwrap().2;
+        let hi = g.homography_at(Plane::Right, 0.0).unwrap().inverse().unwrap();
+        let page = hi.map_rect_bbox(d.node(path).unwrap().geometric_bounds().unwrap()).unwrap();
+        assert!(page.height() > want.height() + 1.0, "{page:?} covers more than {want:?}");
+        let got = g.plane_bounds(&d, &[clip]).unwrap().2;
+        for (a, b) in [(got.x0, want.x0), (got.y0, want.y0), (got.x1, want.x1), (got.y1, want.y1)] {
+            assert!((a - b).abs() < 1e-6, "{got:?}, not {want:?}");
+        }
+    }
+
+    /// The perspective box of a blend takes in the line its steps follow, which here bows past the key
+    /// objects. An end of a stored spine that lies away from its key object is measured at the key
+    /// object, where the blend draws it.
+    #[test]
+    fn plane_bounds_of_a_blend_take_in_its_spine() {
+        let mut d = Document::new(800.0, 600.0);
+        let layer = d.layers[0].id;
+        grid(2).store(&mut d);
+        let g = PerspectiveGrid::current(&d);
+        let (start, bow, end) = (Point::new(120.0, 120.0), Point::new(160.0, 220.0), Point::new(200.0, 120.0));
+        let line = |end: Point| craft_geom::PathData::single(craft_geom::SubPath::polyline(&[start, bow, end], false));
+        let keys = [start, end].map(|p| {
+            let key = craft_geom::shapes::rectangle(Rect::from_center_size(p, (20.0, 20.0)));
+            Arc::new(Node::path(d.alloc_id(), key, vectorcraft_doc::Appearance::default_art()))
+        });
+        let spine = Node::path(d.alloc_id(), line(end), vectorcraft_doc::Appearance::default_art());
+        let mut plane_box = |kind: NodeKind| {
+            let mut n = Node::new(d.alloc_id(), kind);
+            set_attachment(&mut n, Plane::Left, 0.0);
+            let id = d.insert(Some(layer), 0, n).unwrap();
+            g.plane_bounds(&d, &[id]).unwrap().2
+        };
+        let keys_alone = plane_box(NodeKind::Group { children: keys.to_vec(), clip: false });
+        let [first, last] = keys.clone();
+        let want = plane_box(NodeKind::Group { children: vec![first, last, Arc::new(spine)], clip: false });
+        assert!(want.height() > keys_alone.height() + 1.0, "{want:?} reaches past {keys_alone:?}");
+        for (what, spine, key_anchors) in [("spread keys", line(end), vec![]), ("a pinned end", line(Point::new(320.0, 120.0)), vec![0, 2])] {
+            let spec = vectorcraft_doc::BlendSpec { spine: Some(spine), key_anchors, ..Default::default() };
+            let got = plane_box(NodeKind::Blend { children: keys.to_vec(), spec: Box::new(spec) });
+            for (a, b) in [(got.x0, want.x0), (got.y0, want.y0), (got.x1, want.x1), (got.y1, want.y1)] {
+                assert!((a - b).abs() < 1e-6, "{what}: {got:?}, not {want:?}");
+            }
+        }
+    }
+
     /// A layer on a plane keeps its perspective box when all of its objects are hidden, and a hidden
     /// object beside a shown one does not count.
     #[test]
@@ -1656,7 +1725,9 @@ mod tests {
         let mut n = Node::new(d.alloc_id(), NodeKind::Blend { children: keys.to_vec(), spec: Box::new(spec) });
         let mut points = vec![];
         super::super::collect_points_with(&n, &d.symbol_boxes(), &mut points);
-        assert!(ends.iter().all(|p| points.contains(p)), "{points:?} hold the ends of the spine");
+        for p in ends {
+            assert!(points.contains(&p), "{points:?} hold {p:?}, an end of the spine");
+        }
         let h = grid(2).keep_shape_homography(Plane::Right, Rect::new(450.0, 360.0, 550.0, 400.0)).unwrap();
         assert!(super::super::project_node(&mut n, &h));
         let NodeKind::Blend { spec, .. } = &n.kind else { panic!("a blend") };
